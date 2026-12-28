@@ -148,7 +148,7 @@ pub fn op_encode_id(
     lpb_va: u64,
     cb: u32,
     lpsz_va: u64,
-) needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if lpsz_va == 0u64 { return }
     let n = cb.to_u64()
     if n == 0u64 {
@@ -168,7 +168,7 @@ pub fn op_fdecode_id(
     lpsz_va: u64,
     lpb_va: u64,
     lpcb_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if lpcb_va == 0u64 || !writable(lpcb_va, 4u64) { return FALSE }
     guest_wr_u32(lpcb_va, 0u32)
     if lpsz_va == 0u64 { return FALSE }
@@ -185,13 +185,24 @@ pub fn op_fdecode_id(
     TRUE
 }
 
+/// Cross-slice helper alias for `FDecodeID@12` routing caller-buffer I/O through `win32_rt_base.GuestIo`.
+pub fn fdecode_id_io(
+    lpsz_va: u64,
+    lpb_va: u64,
+    lpcb_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
+    op_fdecode_id(lpsz_va, lpb_va, lpcb_va)
+}
+
 /// Cross-slice helper alias for `FDecodeID@12` (used by `win32_mapi32_core` `BMAPIDetails`).
 pub fn fdecode_id(
     lpsz_va: u64,
     lpb_va: u64,
     lpcb_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
-    op_fdecode_id(lpsz_va, lpb_va, lpcb_va)
+    provide { win32_rt_base.GuestIo.Direct } {
+        fdecode_id_io(lpsz_va, lpb_va, lpcb_va)
+    }
 }
 
 /// Compute the upper 64 bits of unsigned `a * b` (exact 128-bit product `>> 64`).
@@ -222,7 +233,7 @@ pub fn op_ft_div_ft_bogus(ft_left: u64, ft_right: u64, shift: u32) -> u64 {
 priv fn read_unkinst_field(
     punkobj: u64,
     offset: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if punkobj == 0u64 { return .Err(MAPI_E_INVALID_PARAMETER) }
     let .Some(inst_field) = checked_add64(punkobj, UNKOBJ_UNKINST_OFF) else {
         return .Err(MAPI_E_INVALID_PARAMETER)
@@ -250,7 +261,7 @@ priv fn check_unk_cb(
 
 priv fn ensure_unk_co_heap(
     punkobj: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if punkobj == 0u64 { return .Err(MAPI_E_INVALID_PARAMETER) }
     let .Some(field) = checked_add64(punkobj, UNKOBJ_HEAP_OFF) else {
         return .Err(MAPI_E_INVALID_PARAMETER)
@@ -271,7 +282,7 @@ pub fn op_unkobj_sc_allocate(
     punkobj: u64,
     cb: u32,
     lppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if lppv == 0u64 || !writable(lppv, 8u64) { return MAPI_E_INVALID_PARAMETER }
     let alloc_fn = match read_unkinst_field(punkobj, UNKINST_ALLOC_OFF) {
         .Ok(p) => p
@@ -291,7 +302,7 @@ pub fn op_unkobj_sc_allocate_more(
     cb: u32,
     lp_orig: u64,
     lppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if lppv == 0u64 || !writable(lppv, 8u64) { return MAPI_E_INVALID_PARAMETER }
     if lp_orig == 0u64 { return op_unkobj_sc_allocate(mut state, punkobj, cb, lppv) }
     let more_fn = match read_unkinst_field(punkobj, UNKINST_ALLOC_MORE_OFF) {
@@ -310,7 +321,7 @@ pub fn op_unkobj_free(
     state: Mapi32ExtState,
     punkobj: u64,
     pv: u64,
-) needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if pv == 0u64 { return }
     let .Ok(free_fn) = read_unkinst_field(punkobj, UNKINST_FREE_OFF) else { return }
     if check_unk_cb(state, free_fn, BUILTIN_ALLOC_FREE) is .Err(_) { return }
@@ -325,7 +336,7 @@ pub fn op_unkobj_free_rows(
     state: Mapi32ExtState,
     punkobj: u64,
     lprows: u64,
-) needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if lprows == 0u64 || punkobj == 0u64 || !readable(lprows, 8u64) { return }
     let c_rows = guest_rd_u32(lprows).to_u64()
     let .Some(rb) = checked_mul64(c_rows, SROW_SIZE) else { return }
@@ -363,7 +374,7 @@ pub fn op_unkobj_sc_co_allocate(
     punkobj: u64,
     cb: u32,
     lppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if lppv == 0u64 || !writable(lppv, 8u64) { return MAPI_E_INVALID_PARAMETER }
     if cb == 0u32 {
         let ok = if punkobj == 0u64 {
@@ -390,7 +401,7 @@ pub fn op_unkobj_sc_co_reallocate(
     punkobj: u64,
     cb: u32,
     lppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if lppv == 0u64 || !readable(lppv, 8u64) || !writable(lppv, 8u64) {
         return MAPI_E_INVALID_PARAMETER
     }
@@ -416,7 +427,7 @@ pub fn op_unkobj_sc_co_reallocate(
 pub fn op_unkobj_co_free(
     punkobj: u64,
     pv: u64,
-) needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if pv == 0u64 || punkobj == 0u64 { return }
     let .Some(field) = checked_add64(punkobj, UNKOBJ_HEAP_OFF) else { return }
     if !readable(field, 8u64) { return }
@@ -434,7 +445,7 @@ pub fn op_unkobj_sc_sz_from_ids_alloc(
     ul_flags: u32,
     cb: u32,
     lppsz: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if lppsz == 0u64 || !writable(lppsz, 8u64) { return MAPI_E_INVALID_PARAMETER }
     let unicode = (ul_flags & MAPI_UNICODE) != 0u32
     if cb == 0u32 || cb > 0x7FFF_FFFFu32 || (unicode && cb < 2u32) {

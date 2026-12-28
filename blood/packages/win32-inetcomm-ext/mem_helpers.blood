@@ -60,15 +60,15 @@ priv fn ranges_overlap(a: u64, a_len: u64, b: u64, b_len: u64) -> bool {
     a < b_end && b < a_end
 }
 
-priv fn accessible(addr: u64, len: u64, write: bool) -> bool needs { InetcommExtHost } {
+priv fn accessible(addr: u64, len: u64, write: bool) -> bool needs { InetcommExtHost, win32_rt_base.GuestIo } {
     if len == 0u64 { return true }
     if addr < GUEST_ADDR_MIN { return false }
     let .Some(end) = checked_add64(addr, len) else { return false }
     if end > GUEST_ADDR_MAX { return false }
-    if InetcommExtHost.check_memory(addr, len, write) is .Some(ok) {
-        return ok
+    if InetcommExtHost.check_memory(addr, len, write) is .Some(ok) && !ok {
+        return false
     }
-    true
+    win32_rt_base.GuestIo.probe(addr, len, write)
 }
 
 priv fn overlaps_own_com_header(st: InetcommExtState, addr: u64, len: u64) -> bool {
@@ -85,76 +85,68 @@ priv fn overlaps_own_com_header(st: InetcommExtState, addr: u64, len: u64) -> bo
     false
 }
 
-priv fn valid_out_bytes(st: InetcommExtState, addr: u64, len: u64) -> bool needs { InetcommExtHost } {
+priv fn valid_out_bytes(st: InetcommExtState, addr: u64, len: u64) -> bool needs { InetcommExtHost, win32_rt_base.GuestIo } {
     accessible(addr, len, true) && !overlaps_own_com_header(st, addr, len)
 }
 
-priv fn guest_rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
-    (try port_guest_mem.rd_u8(addr)).ok()
+priv fn guest_rd_u8(addr: u64) -> Option<u8> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u8_io(addr)
 }
 
-priv fn guest_rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
-    (try port_guest_mem.rd_u16(addr)).ok()
+priv fn guest_rd_u16(addr: u64) -> Option<u16> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u16_io(addr)
 }
 
-priv fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
-    (try port_guest_mem.rd_u32(addr)).ok()
+priv fn guest_rd_u32(addr: u64) -> Option<u32> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u32_io(addr)
 }
 
-priv fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
-    (try port_guest_mem.rd_u64(addr)).ok()
+priv fn guest_rd_u64(addr: u64) -> Option<u64> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u64_io(addr)
 }
 
-priv fn guest_wr_u8(addr: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
-    (try port_guest_mem.wr_u8(addr, v)).is_ok()
+priv fn guest_wr_u8(addr: u64, v: u8) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u8_io(addr, v)
 }
 
-priv fn guest_wr_u16(addr: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
-    (try port_guest_mem.wr_u16(addr, v)).is_ok()
+priv fn guest_wr_u16(addr: u64, v: u16) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u16_io(addr, v)
 }
 
-priv fn guest_wr_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
-    (try port_guest_mem.wr_u32(addr, v)).is_ok()
+priv fn guest_wr_u32(addr: u64, v: u32) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u32_io(addr, v)
 }
 
-priv fn guest_wr_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
-    (try port_guest_mem.wr_u64(addr, v)).is_ok()
+priv fn guest_wr_u64(addr: u64, v: u64) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u64_io(addr, v)
 }
 
-priv fn guest_zero(addr: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
-    if len == 0u64 { return true }
-    (try port_guest_mem.zero(addr, len)).is_ok()
+priv fn guest_zero(addr: u64, len: u64) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.zero_io(addr, len)
 }
 
 priv fn guest_read_bytes(addr: u64, len: u64) -> Option<Vec<u8>> needs {
-    port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     if len == 0u64 { return .Some([]) }
     if !accessible(addr, len, false) { return .None }
-    let out: Vec<u8> = Vec.with_capacity(len)
-    for _ in 0u64..len {
-        out.push(0u8)
-    }
-    let slice = out.items.slice_mut(0u64, len)
-    if (try port_guest_mem.read_into(addr, mut slice)).is_err() {
-        return .None
-    }
-    .Some(move out)
+    win32_rt_base.read_bytes_io(addr, len)
 }
 
 priv fn guest_write_bytes(addr: u64, data: [u8]) -> bool needs {
-    port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     if data.len() == 0u64 { return true }
     if !accessible(addr, data.len(), true) { return false }
-    (try port_guest_mem.write_from(addr, data)).is_ok()
+    win32_rt_base.write_bytes_io(addr, data)
 }
 
 priv fn guest_rd_guid(addr: u64) -> Option<port_bytes.Guid> needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     let .Some(raw) = guest_read_bytes(addr, 16u64) else { return .None }
     (try port_bytes.Guid.from_le_slice(raw.view_of())).ok()
@@ -163,6 +155,7 @@ priv fn guest_rd_guid(addr: u64) -> Option<port_bytes.Guid> needs {
 priv fn guest_wr_guid(addr: u64, g: port_bytes.Guid) -> bool needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     let raw = g.to_le_bytes()
     guest_write_bytes(addr, raw)
@@ -171,6 +164,7 @@ priv fn guest_wr_guid(addr: u64, g: port_bytes.Guid) -> bool needs {
 priv fn read_terminated_u8(addr: u64, max_len: u64) -> Option<Vec<u8>> needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     if addr <= 0xFFFFu64 { return .None }
     let out: Vec<u8> = []
@@ -188,6 +182,7 @@ priv fn read_terminated_u8(addr: u64, max_len: u64) -> Option<Vec<u8>> needs {
 priv fn read_terminated_u16(addr: u64, max_units: u64) -> Option<Vec<u16>> needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     if addr <= 0xFFFFu64 { return .None }
     let out: Vec<u16> = []
@@ -206,6 +201,7 @@ priv fn read_terminated_u16(addr: u64, max_units: u64) -> Option<Vec<u16>> needs
 priv fn read_wide_checked(addr: u64, max_units: u64) -> Result<Option<Vec<u16>>, ()> needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     if addr == 0u64 { return .Ok(.None) }
     if addr <= 0xFFFFu64 { return .Err(()) }
@@ -213,7 +209,7 @@ priv fn read_wide_checked(addr: u64, max_units: u64) -> Result<Option<Vec<u16>>,
     .Ok(.Some(move units))
 }
 
-priv fn write_wide_slice(dst: u64, cap: u64, units: [u16]) needs { port_guest_mem.GuestMemSys } {
+priv fn write_wide_slice(dst: u64, cap: u64, units: [u16]) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if cap == 0u64 || dst == 0u64 { return }
     let n = if units.len() < cap - 1u64 { units.len() } else { cap - 1u64 }
     for i in 0u64..n {
@@ -222,7 +218,7 @@ priv fn write_wide_slice(dst: u64, cap: u64, units: [u16]) needs { port_guest_me
     let _ = guest_wr_u16(dst + n * 2u64, 0u16)
 }
 
-priv fn write_wide_fixed_at(dst: u64, cap: u64, units: [u16]) needs { port_guest_mem.GuestMemSys } {
+priv fn write_wide_fixed_at(dst: u64, cap: u64, units: [u16]) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_zero(dst, cap * 2u64)
     write_wide_slice(dst, cap, units)
 }
@@ -289,12 +285,13 @@ priv fn task_free(mut st: InetcommExtState, ptr: u64) needs {
 priv fn alloc_cotask_bytes_z(mut st: InetcommExtState, data: [u8]) -> u64 needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     let .Some(total) = checked_add64(data.len(), 1u64) else { return 0u64 }
     let p = task_alloc(mut st, total)
     if p == 0u64 { return 0u64 }
     if data.len() > 0u64 {
-        let _ = (try port_guest_mem.write_from(p, data)).is_ok()
+        let _ = win32_rt_base.write_bytes_io(p, data)
     }
     let _ = guest_wr_u8(p + data.len(), 0u8)
     p
@@ -303,6 +300,7 @@ priv fn alloc_cotask_bytes_z(mut st: InetcommExtState, data: [u8]) -> u64 needs 
 priv fn alloc_cotask_ansi(mut st: InetcommExtState, s: str) -> u64 needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     let raw: [u8] = s
     alloc_cotask_bytes_z(mut st, raw)
@@ -311,17 +309,19 @@ priv fn alloc_cotask_ansi(mut st: InetcommExtState, s: str) -> u64 needs {
 priv fn alloc_cotask_wide(mut st: InetcommExtState, s: str) -> u64 needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     let raw = win32_rt_base.utf8_to_utf16le_z(s)
     let p = task_alloc(mut st, raw.len())
     if p == 0u64 { return 0u64 }
-    let _ = (try port_guest_mem.write_from(p, raw.view_of())).is_ok()
+    let _ = win32_rt_base.write_bytes_io(p, raw.view_of())
     p
 }
 
 priv fn alloc_cotask_wide_units(mut st: InetcommExtState, units: [u16]) -> u64 needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     let bytes = std.bytes.Bytes.with_capacity((units.len() + 1u64) * 2u64)
     for i in 0u64..units.len() {
@@ -331,13 +331,14 @@ priv fn alloc_cotask_wide_units(mut st: InetcommExtState, units: [u16]) -> u64 n
     let raw = std.bytes.Bytes.into_vec(move bytes)
     let p = task_alloc(mut st, raw.len())
     if p == 0u64 { return 0u64 }
-    let _ = (try port_guest_mem.write_from(p, raw.view_of())).is_ok()
+    let _ = win32_rt_base.write_bytes_io(p, raw.view_of())
     p
 }
 
 priv fn bstr_alloc(mut st: InetcommExtState, s: str) -> u64 needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     if st.destroyed { return 0u64 }
     if InetcommExtHost.bstr_alloc(s) is .Some(p) {
@@ -351,7 +352,7 @@ priv fn bstr_alloc(mut st: InetcommExtState, s: str) -> u64 needs {
     if hdr == 0u64 { return 0u64 }
     let _ = guest_wr_u32(hdr, byte_len.to_u32())
     let bstr = hdr + 4u64
-    let _ = (try port_guest_mem.write_from(bstr, raw.view_of())).is_ok()
+    let _ = win32_rt_base.write_bytes_io(bstr, raw.view_of())
     st.local_bstrs.insert(bstr, hdr)
     bstr
 }
@@ -368,6 +369,7 @@ priv fn bstr_free(mut st: InetcommExtState, bstr: u64) needs {
 priv fn read_bstr_checked(addr: u64) -> Option<str> needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     if addr == 0u64 { return .None }
     let .Some(units) = read_terminated_u16(addr, MAX_SCAN_CHARS) else { return .None }
@@ -377,6 +379,7 @@ priv fn read_bstr_checked(addr: u64) -> Option<str> needs {
 priv fn read_bstr_arg(addr: u64) -> Result<str, i32> needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     if addr == 0u64 { return .Ok("") }
     let .Some(s) = read_bstr_checked(addr) else { return .Err(E_INVALIDARG) }
@@ -386,6 +389,7 @@ priv fn read_bstr_arg(addr: u64) -> Result<str, i32> needs {
 priv fn write_bstr_out(mut st: InetcommExtState, out_va: u64, s: str) -> i32 needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     if out_va == 0u64 || !valid_out_bytes(st, out_va, 8u64) {
         return E_POINTER
@@ -422,7 +426,7 @@ priv fn ensure_static_page(mut st: InetcommExtState) -> bool needs { port_guest_
         let slots = VTABLE_SLOT_COUNTS[i.to_u64()]
         for s in 0u32..slots {
             let thunk = vtable_slot_va_at(st.dispatch_base, i, s) ?? 0u64
-            let _ = guest_wr_u64(cursor, thunk)
+            let _ = (try port_guest_mem.wr_u64(cursor, thunk)).is_ok()
             cursor += 8u64
         }
     }
@@ -434,7 +438,7 @@ priv fn ensure_static_page(mut st: InetcommExtState) -> bool needs { port_guest_
         if raw.len() > 0u64 {
             let _ = (try port_guest_mem.write_from(cursor, raw)).is_ok()
         }
-        let _ = guest_wr_u8(cursor + raw.len(), 0u8)
+        let _ = (try port_guest_mem.wr_u8(cursor + raw.len(), 0u8)).is_ok()
         cursor += raw.len() + 1u64
     }
 
@@ -457,7 +461,7 @@ priv fn get_static_str_addr(mut st: InetcommExtState, id: u64) -> u64 needs { po
     st.static_str_addrs[id]
 }
 
-priv fn write_unknown_oid_buf(mut st: InetcommExtState, oid: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn write_unknown_oid_buf(mut st: InetcommExtState, oid: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if st.unknown_oid_buf_va == 0u64 {
         let p = heap_alloc_raw(mut st, UNKNOWN_OID_BUF_LEN)
         if p == 0u64 { return get_static_str_addr(mut st, STR_ID_UNKNOWN) }
@@ -466,7 +470,7 @@ priv fn write_unknown_oid_buf(mut st: InetcommExtState, oid: str) -> u64 needs {
     let raw: [u8] = oid
     let n = if raw.len() < UNKNOWN_OID_BUF_LEN - 1u64 { raw.len() } else { UNKNOWN_OID_BUF_LEN - 1u64 }
     if n > 0u64 {
-        let _ = (try port_guest_mem.write_from(st.unknown_oid_buf_va, raw[0u64..n])).is_ok()
+        let _ = win32_rt_base.write_bytes_io(st.unknown_oid_buf_va, raw[0u64..n])
     }
     let _ = guest_wr_u8(st.unknown_oid_buf_va + n, 0u8)
     st.unknown_oid_buf_va
@@ -481,6 +485,7 @@ priv fn alloc_next_id(mut st: InetcommExtState) -> u32 {
 
 priv fn alloc_com_header_1(mut st: InetcommExtState, kind: u32, iface: u32, id: u32) -> u64 needs {
     port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo,
 } {
     let vt = get_vtbl_addr(mut st, iface)
     if vt == 0u64 { return 0u64 }
@@ -498,7 +503,7 @@ priv fn alloc_com_header_2(
     iface0: u32,
     iface1: u32,
     id: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let vt0 = get_vtbl_addr(mut st, iface0)
     let vt1 = get_vtbl_addr(mut st, iface1)
     if vt0 == 0u64 || vt1 == 0u64 { return 0u64 }
@@ -541,6 +546,7 @@ priv fn lookup_own_com(st: InetcommExtState, obj: u64, slot: u32) -> Option<ComE
 priv fn is_valid_com_slot(st: InetcommExtState, obj: u64, slot: u32) -> bool needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     if obj <= 0xFFFFu64 { return false }
     if lookup_own_com(st, obj, slot).is_some() { return true }
@@ -560,7 +566,7 @@ priv fn call_com_slot(
     a2: u64,
     a3: u64,
     a4: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost, win32_rt_base.GuestIo } {
     if st.destroyed || obj <= 0xFFFFu64 { return E_INVALIDARG }
     if lookup_own_com(st, obj, slot) is .Some(entry) {
         if st.com_call_depth >= MAX_COM_CALL_DEPTH { return E_FAIL }
@@ -577,7 +583,7 @@ priv fn call_com_slot(
             let _ = guest_wr_u64(scratch + 0x28u64, a4)
         }
         let args = Win64Args { rcx: obj, rdx: a0, r8: a1, r9: a2, rsp: scratch }
-        let rax = dispatch_com_vtable(mut st, entry.iface, slot, args)
+        let rax = dispatch_com_vtable_io(mut st, entry.iface, slot, args)
         if scratch != 0u64 { heap_free_raw(mut st, scratch) }
         st.com_call_depth -= 1u32
         return (rax & 0xFFFF_FFFFu64).to_u32().cast_signed()
@@ -603,7 +609,7 @@ priv fn call_com_slot(
             let _ = guest_wr_u64(scratch + 0x28u64, a4)
         }
         let args = Win64Args { rcx: obj, rdx: a0, r8: a1, r9: a2, rsp: scratch }
-        let rax = dispatch_va_with_host(mut st, method, args) ?? E_INVALIDARG.cast_unsigned().to_u64()
+        let rax = dispatch_va_with_host_io(mut st, method, args) ?? E_INVALIDARG.cast_unsigned().to_u64()
         if scratch != 0u64 { heap_free_raw(mut st, scratch) }
         st.com_call_depth -= 1u32
         return (rax & 0xFFFF_FFFFu64).to_u32().cast_signed()
@@ -615,6 +621,7 @@ priv fn call_com_slot(
 priv fn safe_com_add_ref(mut st: InetcommExtState, obj: u64) needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     if obj != 0u64 {
         let _ = call_com_slot(mut st, obj, 1u32, 0u64, 0u64, 0u64, 0u64, 0u64)
@@ -624,6 +631,7 @@ priv fn safe_com_add_ref(mut st: InetcommExtState, obj: u64) needs {
 priv fn safe_com_release(mut st: InetcommExtState, obj: u64) needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     if obj != 0u64 {
         let _ = call_com_slot(mut st, obj, 2u32, 0u64, 0u64, 0u64, 0u64, 0u64)
@@ -634,12 +642,12 @@ priv fn safe_com_qi(
     mut st: InetcommExtState,
     obj: u64,
     iid: port_bytes.Guid,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, InetcommExtHost, win32_rt_base.GuestIo } {
     if obj == 0u64 { return .Err(E_INVALIDARG) }
     let buf = heap_alloc_raw(mut st, 24u64)
     if buf == 0u64 { return .Err(E_OUTOFMEMORY) }
     let raw = iid.to_le_bytes()
-    let _ = (try port_guest_mem.write_from(buf, raw)).is_ok()
+    let _ = win32_rt_base.write_bytes_io(buf, raw)
     let out_slot = buf + 16u64
     let _ = guest_wr_u64(out_slot, 0u64)
     let hr = call_com_slot(mut st, obj, 0u32, buf, out_slot, 0u64, 0u64, 0u64)
@@ -654,6 +662,7 @@ priv fn safe_com_qi(
 priv fn istream_seek(mut st: InetcommExtState, stm: u64, rel: i64, origin: u32) -> Result<u64, i32> needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     let out_slot = heap_alloc_raw(mut st, 8u64)
     if out_slot == 0u64 { return .Err(E_OUTOFMEMORY) }
@@ -667,6 +676,7 @@ priv fn istream_seek(mut st: InetcommExtState, stm: u64, rel: i64, origin: u32) 
 priv fn istream_read_chunk(mut st: InetcommExtState, stm: u64, max_len: u64) -> Result<(Vec<u8>, i32), i32> needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     let buf = heap_alloc_raw(mut st, max_len + 8u64)
     if buf == 0u64 { return .Err(E_OUTOFMEMORY) }
@@ -686,7 +696,7 @@ priv fn istream_read_chunk(mut st: InetcommExtState, stm: u64, max_len: u64) -> 
     if n > 0u64 {
         for _ in 0u64..n { chunk.push(0u8) }
         let sl = chunk.items.slice_mut(0u64, n)
-        let _ = (try port_guest_mem.read_into(buf, mut sl)).is_ok()
+        let _ = win32_rt_base.GuestIo.read_into(buf, mut sl)
     }
     heap_free_raw(mut st, buf)
     .Ok((move chunk, hr))
@@ -695,6 +705,7 @@ priv fn istream_read_chunk(mut st: InetcommExtState, stm: u64, max_len: u64) -> 
 priv fn istream_read_all_err(mut st: InetcommExtState, stm: u64, max_bytes: u64, rewind: bool) -> Result<Vec<u8>, i32> needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     if !is_valid_com_slot(st, stm, 3u32) { return .Err(E_INVALIDARG) }
     if rewind {
@@ -719,6 +730,7 @@ priv fn istream_read_all_err(mut st: InetcommExtState, stm: u64, max_bytes: u64,
 priv fn istream_write_all(mut st: InetcommExtState, stm: u64, data: [u8]) -> i32 needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     if data.len() > std.u32.MAX.to_u64() { return E_OUTOFMEMORY }
     if !is_valid_com_slot(st, stm, 4u32) { return E_INVALIDARG }
@@ -728,7 +740,7 @@ priv fn istream_write_all(mut st: InetcommExtState, stm: u64, data: [u8]) -> i32
         let chunk_len = if rem < 65536u64 { rem } else { 65536u64 }
         let buf = heap_alloc_raw(mut st, chunk_len + 8u64)
         if buf == 0u64 { return E_OUTOFMEMORY }
-        let _ = (try port_guest_mem.write_from(buf, data[off..off + chunk_len])).is_ok()
+        let _ = win32_rt_base.write_bytes_io(buf, data[off..off + chunk_len])
         let pcb = buf + chunk_len
         let _ = guest_wr_u32(pcb, 0u32)
         let hr = call_com_slot(mut st, stm, 4u32, buf, chunk_len, pcb, 0u64, 0u64)
@@ -744,6 +756,7 @@ priv fn istream_write_all(mut st: InetcommExtState, stm: u64, data: [u8]) -> i32
 priv fn create_temp_mem_stream(mut st: InetcommExtState, data: [u8]) -> u64 needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     if InetcommExtHost.create_memory_stream(data) is .Some(p) {
         if p != 0u64 { return p }

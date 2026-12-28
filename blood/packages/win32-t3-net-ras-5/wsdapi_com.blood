@@ -184,7 +184,7 @@ priv fn wsd_com_qi(
     this_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return win32_abi_core.E_POINTER }
     guest_zero_u64(ppv_va)
     if this_va == 0u64 || riid_va == 0u64 { return win32_abi_core.E_INVALIDARG }
@@ -196,7 +196,7 @@ priv fn wsd_com_qi(
     win32_abi_core.S_OK
 }
 
-priv fn wsd_com_add_ref(mut st: NetRas5State, ptr: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+priv fn wsd_com_add_ref(mut st: NetRas5State, ptr: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return 0u32 }
     if st.wsd_com_objs.remove(ptr) is .Some(ent) {
         let next = std.u32.saturating_add(ent.refs, 1u32)
@@ -273,7 +273,7 @@ priv fn wsd_com_drop_payload(
     }
 }
 
-priv fn wsd_com_release_many(mut st: NetRas5State, move initial: Vec<u64>) needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+priv fn wsd_com_release_many(mut st: NetRas5State, move initial: Vec<u64>) needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     let stack = move initial
     while !stack.is_empty() {
         let .Ok(cur) = try stack.pop() else { break }
@@ -296,7 +296,7 @@ priv fn wsd_com_release_many(mut st: NetRas5State, move initial: Vec<u64>) needs
     }
 }
 
-priv fn wsd_com_release(mut st: NetRas5State, ptr: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+priv fn wsd_com_release(mut st: NetRas5State, ptr: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return 0u32 }
     if st.wsd_com_objs.remove(ptr) is .Some(ent) {
         if ent.refs > 1u32 {
@@ -321,7 +321,7 @@ priv fn wsd_retain_or_create_ctx(
     mut st: NetRas5State,
     ctx_va: u64,
     register_defaults: bool,
-) -> (i32, u64) needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+) -> (i32, u64) needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     let out_ctx: u64 = 0u64
     if ctx_va == 0u64 {
         let .Some(va) = wsd_spawn_com_header(mut st, .XmlCtx, VT_BASE_WSD_XML_CTX) else {
@@ -339,7 +339,7 @@ priv fn wsd_retain_or_create_ctx(
     (win32_abi_core.S_OK, out_ctx)
 }
 
-priv fn wsd_write_wide_to_buf(dst_va: u64, cch_len: u32, text: str) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn wsd_write_wide_to_buf(dst_va: u64, cch_len: u32, text: str) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = win32_rt_base.utf8_to_utf16le_z(text)
     if (cch_len.to_u64()) * 2u64 < raw.len() {
         return HR_INSUFFICIENT_BUFFER
@@ -437,7 +437,7 @@ priv fn wsd_sa_eq(a: [u8; 128], b: [u8; 128]) -> bool {
     true
 }
 
-priv fn wsd_udp_set_sa(mut st: NetRas5State, mut u: WsdUdpAddrState, sa: [u8; 128]) needs { port_guest_mem.GuestMemSys } {
+priv fn wsd_udp_set_sa(mut st: NetRas5State, mut u: WsdUdpAddrState, sa: [u8; 128]) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if wsd_sa_eq(u.sockaddr, sa) { return }
     u.sockaddr = sa
     let nu = wsd_format_sockaddr(sa, false)
@@ -456,7 +456,7 @@ priv fn wsd_udp_addr_dispatch(
     mut st: NetRas5State,
     slot: u64,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     let tv = a.rcx
     if slot == 0u64 { return ret_hr(wsd_com_qi(mut st, tv, a.rdx, a.r8)) }
     if slot == 1u64 { return ret_u32(wsd_com_add_ref(mut st, tv)) }
@@ -585,7 +585,7 @@ priv fn wsd_udp_addr_dispatch(
     ret_hr(hr)
 }
 
-priv fn wsd_create_udp_address(mut st: NetRas5State, pp_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn wsd_create_udp_address(mut st: NetRas5State, pp_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pp_va == 0u64 { return win32_abi_core.E_POINTER }
     guest_zero_u64(pp_va)
     let .Some(va) = wsd_spawn_com_header(mut st, .UdpAddr, VT_BASE_WSD_UDP_ADDR) else {
@@ -615,7 +615,7 @@ priv fn wsd_http_addr_dispatch(
     mut st: NetRas5State,
     slot: u64,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     let tv = a.rcx
     if slot == 0u64 { return ret_hr(wsd_com_qi(mut st, tv, a.rdx, a.r8)) }
     if slot == 1u64 { return ret_u32(wsd_com_add_ref(mut st, tv)) }
@@ -753,7 +753,7 @@ priv fn wsd_http_addr_dispatch(
     ret_hr(hr)
 }
 
-priv fn wsd_create_http_address(mut st: NetRas5State, pp_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn wsd_create_http_address(mut st: NetRas5State, pp_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pp_va == 0u64 { return win32_abi_core.E_POINTER }
     guest_zero_u64(pp_va)
     let .Some(va) = wsd_spawn_com_header(mut st, .HttpAddr, VT_BASE_WSD_HTTP_ADDR) else {
@@ -779,7 +779,7 @@ priv fn wsd_mp_get_addr(
     mut st: NetRas5State,
     ptr: u64,
     pp_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if pp_out == 0u64 { return win32_abi_core.E_POINTER }
     if ptr == 0u64 { return HR_E_ABORT }
     let _ = wsd_com_add_ref(mut st, ptr)
@@ -791,7 +791,7 @@ priv fn wsd_udp_mp_dispatch(
     mut st: NetRas5State,
     slot: u64,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     let tv = a.rcx
     if slot == 0u64 { return ret_hr(wsd_com_qi(mut st, tv, a.rdx, a.r8)) }
     if slot == 1u64 { return ret_u32(wsd_com_add_ref(mut st, tv)) }
@@ -856,7 +856,7 @@ priv fn wsd_udp_mp_dispatch(
     ret_hr(hr)
 }
 
-priv fn wsd_create_udp_mp(mut st: NetRas5State, pp_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn wsd_create_udp_mp(mut st: NetRas5State, pp_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pp_va == 0u64 { return win32_abi_core.E_POINTER }
     guest_zero_u64(pp_va)
     let .Some(va) = wsd_spawn_com_header(mut st, .UdpMp, VT_BASE_WSD_UDP_MP) else {
@@ -877,7 +877,7 @@ priv fn wsd_create_udp_mp(mut st: NetRas5State, pp_va: u64) -> i32 needs { port_
     win32_abi_core.S_OK
 }
 
-priv fn wsd_set_opt_cached_wstr(mut st: NetRas5State, old_va: u64, src_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn wsd_set_opt_cached_wstr(mut st: NetRas5State, old_va: u64, src_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if src_va == 0u64 {
         return wsd_replace_cached_wide(mut st, old_va, .None)
     }
@@ -889,7 +889,7 @@ priv fn wsd_http_mp_dispatch(
     mut st: NetRas5State,
     slot: u64,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     let tv = a.rcx
     if slot == 0u64 { return ret_hr(wsd_com_qi(mut st, tv, a.rdx, a.r8)) }
     if slot == 1u64 { return ret_u32(wsd_com_add_ref(mut st, tv)) }
@@ -970,7 +970,7 @@ priv fn wsd_http_mp_dispatch(
     ret_hr(hr)
 }
 
-priv fn wsd_create_http_mp(mut st: NetRas5State, pp_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn wsd_create_http_mp(mut st: NetRas5State, pp_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pp_va == 0u64 { return win32_abi_core.E_POINTER }
     guest_zero_u64(pp_va)
     let .Some(va) = wsd_spawn_com_header(mut st, .HttpMp, VT_BASE_WSD_HTTP_MP) else {

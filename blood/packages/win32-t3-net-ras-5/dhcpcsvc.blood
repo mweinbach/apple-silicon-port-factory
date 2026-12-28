@@ -192,7 +192,7 @@ priv fn dhcp_has_reg_capacity(mut st: NetRas5State) -> bool needs { NetRas5Host 
     st.dhcp_regs.len() < 4096u64
 }
 
-priv fn dhcp_capi_initialize(mut st: NetRas5State, ver_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn dhcp_capi_initialize(mut st: NetRas5State, ver_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ver_va == 0u64 { return win32_abi_core.ERROR_INVALID_PARAMETER }
     let _ = guest_wr_u32(ver_va, DHCP_CAPI_VERSION)
     st.dhcp_init_refcount = std.u32.saturating_add(st.dhcp_init_refcount, 1u32)
@@ -213,7 +213,7 @@ priv fn dhcp_request_params(
     buf_va: u64,
     psize_va: u64,
     req_id_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if reserved != 0u64 || psize_va == 0u64 || !guest_accessible(psize_va, 4u64, true) {
         return win32_abi_core.ERROR_INVALID_PARAMETER
     }
@@ -329,7 +329,7 @@ priv fn dhcp_undo_request_params(
     reserved: u64,
     adapter_va: u64,
     req_id_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if flags != 0u32 || reserved != 0u64 || req_id_va == 0u64 { return win32_abi_core.ERROR_INVALID_PARAMETER }
     let .Some(req_id) = guest_rd_wstr_checked(req_id_va, DEFAULT_MAX_STR_LEN) else {
         return win32_abi_core.ERROR_INVALID_PARAMETER
@@ -369,7 +369,7 @@ priv fn dhcp_register_param_change(
     adapter_va: u64,
     params_va: u64,
     out_h_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if flags != DHCPCAPI_REGISTER_HANDLE_EVENT || reserved != 0u64
         || out_h_va == 0u64 || !guest_accessible(out_h_va, 8u64, true)
     {
@@ -420,7 +420,7 @@ priv fn dhcp_deregister_param_change(
     win32_abi_core.ERROR_SUCCESS
 }
 
-priv fn dhcp_notify_config_change(mut st: NetRas5State, adapter_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+priv fn dhcp_notify_config_change(mut st: NetRas5State, adapter_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     let .Some(adapter_str) = guest_rd_wstr_checked(adapter_va, DEFAULT_MAX_STR_LEN) else {
         return win32_abi_core.ERROR_INVALID_PARAMETER
     }
@@ -448,7 +448,7 @@ priv fn dhcp_notify_config_change(mut st: NetRas5State, adapter_va: u64) -> u32 
     win32_abi_core.ERROR_SUCCESS
 }
 
-priv fn dhcp_refresh_params(adapter_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+priv fn dhcp_refresh_params(adapter_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if adapter_va == 0u64 { return win32_abi_core.ERROR_INVALID_PARAMETER }
     let .Some(s) = guest_rd_wstr_checked(adapter_va, DEFAULT_MAX_STR_LEN) else {
         return win32_abi_core.ERROR_INVALID_PARAMETER
@@ -476,7 +476,7 @@ priv fn dhcp_service_handler_cb(mut st: NetRas5State, control: u32, token: u64) 
     win32_abi_core.ERROR_CALL_NOT_IMPLEMENTED
 }
 
-priv fn dhcp_service_main(mut st: NetRas5State, argc: u32, argv_va: u64) needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+priv fn dhcp_service_main(mut st: NetRas5State, argc: u32, argv_va: u64) needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     let done_ev = NetRas5Host.create_event(true, false, .None)
     if done_ev == 0u64 { return }
     let svc_name = "Dhcp"

@@ -16,7 +16,7 @@ namespace win32_inetcomm_core
 // IMimeAllocator cleanup helpers for ADDRESSLIST / ADDRESSPROPS / THUMBBLOB
 // ---------------------------------------------------------------------------
 
-pub fn alloc_free_thumbprint(p_thumb: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+pub fn alloc_free_thumbprint(p_thumb: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if writable_non_null(p_thumb, THUMBBLOB_SIZE) {
         let pb = guest_rd_u64(p_thumb + 8u64) ?? 0u64
         host_cotask_free(pb)
@@ -26,7 +26,7 @@ pub fn alloc_free_thumbprint(p_thumb: u64) -> i32 needs { port_guest_mem.GuestMe
     S_OK
 }
 
-pub fn alloc_free_address_props(p_addr: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+pub fn alloc_free_address_props(p_addr: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if !writable_non_null(p_addr, ADDRESSPROPS_SIZE) { return S_OK }
     // Offsets in x64 ADDRESSPROPS (120 bytes):
     // +0 dwProps(4), +8 hAddress(8), +16 ietFriendly(4), +24 hCharset(8),
@@ -45,7 +45,7 @@ pub fn alloc_free_address_props(p_addr: u64) -> i32 needs { port_guest_mem.Guest
     S_OK
 }
 
-pub fn alloc_free_address_list(p_list: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+pub fn alloc_free_address_list(p_list: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if !writable_non_null(p_list, ADDRESSLIST_SIZE) { return S_OK }
     let cnt = (guest_rd_u32(p_list) ?? 0u32).to_u64()
     let arr = guest_rd_u64(p_list + 8u64) ?? 0u64
@@ -68,7 +68,7 @@ pub fn api_mime_ole_parse_mhtml_url(
     url_va: u64,
     root_out: u64,
     body_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if root_out != 0u64 {
         if !writable(root_out, 8u64) { return E_INVALIDARG }
         let _ = guest_wr_u64(root_out, 0u64)
@@ -229,7 +229,7 @@ pub fn api_mime_ole_get_file_extension(
     path_va: u64,
     ext_va: u64,
     cch_max: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if ext_va == 0u64 || cch_max == 0u32 || !writable(ext_va, cch_max.to_u64()) { return E_INVALIDARG }
     let p = match read_ansi_str_checked(path_va) {
         .Ok(s) => move s
@@ -249,7 +249,7 @@ pub fn api_mime_ole_get_file_extension(
 pub fn api_mime_ole_get_content_type_ext(
     ct_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if !writable_non_null(out_va, 8u64) { return E_INVALIDARG }
     let _ = guest_wr_u64(out_va, 0u64)
     let ct = match read_ansi_str_checked(ct_va) {
@@ -266,7 +266,7 @@ pub fn api_mime_ole_get_content_type_ext(
 pub fn api_mime_ole_get_ext_content_type(
     ext_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if !writable_non_null(out_va, 8u64) { return E_INVALIDARG }
     let _ = guest_wr_u64(out_va, 0u64)
     let ext = match read_ansi_str_checked(ext_va) {
@@ -302,7 +302,7 @@ priv fn mime_ole_get_file_info_common(
     path_va: u64,
     o0: u64, o1: u64, o2: u64, o3: u64, o4: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     let outs: [u64; 5] = [o0, o1, o2, o3, o4]
     for i in 0u64..5u64 {
         if outs[i] != 0u64 {
@@ -333,11 +333,11 @@ priv fn mime_ole_get_file_info_common(
     S_OK
 }
 
-pub fn api_mime_ole_get_file_info_a(p: u64, o0: u64, o1: u64, o2: u64, o3: u64, o4: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+pub fn api_mime_ole_get_file_info_a(p: u64, o0: u64, o1: u64, o2: u64, o3: u64, o4: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     mime_ole_get_file_info_common(p, o0, o1, o2, o3, o4, false)
 }
 
-pub fn api_mime_ole_get_file_info_w(p: u64, o0: u64, o1: u64, o2: u64, o3: u64, o4: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+pub fn api_mime_ole_get_file_info_w(p: u64, o0: u64, o1: u64, o2: u64, o3: u64, o4: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     mime_ole_get_file_info_common(p, o0, o1, o2, o3, o4, true)
 }
 
@@ -367,7 +367,7 @@ pub fn api_mime_ole_generate_file_name(
     sug_va: u64,
     def_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if !writable_non_null(out_va, 8u64) { return E_INVALIDARG }
     let _ = guest_wr_u64(out_va, 0u64)
     let suggest: str = if sug_va == 0u64 {
@@ -428,7 +428,7 @@ pub fn api_mime_ole_open_file_stream(
     creation_disp: u32,
     access: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if !writable_non_null(out_va, 8u64) { return E_INVALIDARG }
     let _ = guest_wr_u64(out_va, 0u64)
     let .Ok(p) = read_ansi_str_checked(path_va) else { return E_INVALIDARG }
@@ -677,7 +677,7 @@ pub fn api_mime_ole_parse_rfc822_address(
     in_va: u64,
     list_va: u64,
     wide_friendly: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     let input = match (if wide_friendly { read_wide_str_checked(in_va) } else { read_ansi_str_checked(in_va) }) {
         .Ok(s) => move s
         .Err(hr) => return hr
@@ -898,7 +898,7 @@ pub fn api_mime_ole_convert_enriched_to_html(
     cp: u32,
     p_in: u64,
     p_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if p_in == 0u64 || p_out == 0u64 { return E_INVALIDARG }
     let raw = match stream_read_remaining(mut st, p_in, MAX_MESSAGE) {
         .Ok(v) => move v
@@ -924,7 +924,7 @@ pub fn api_mime_ole_convert_enriched_to_html(
 // MimeOleGetRelatedSection & MimeOleStripHeaders
 // ---------------------------------------------------------------------------
 
-priv fn tree_get_body_com(mut st: InetCommCoreState, tree: u64, loc: u32, pivot: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+priv fn tree_get_body_com(mut st: InetCommCoreState, tree: u64, loc: u32, pivot: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     let .Some(sc) = scratch_alloc(mut st, 8u64) else { return .Err(E_OUTOFMEMORY) }
     let hr = stream_call(mut st, tree, 19u32, [loc.to_u64(), pivot, sc])
     let h = guest_rd_u64(sc) ?? 0u64
@@ -932,7 +932,7 @@ priv fn tree_get_body_com(mut st: InetCommCoreState, tree: u64, loc: u32, pivot:
     if hr < 0 { .Err(hr) } else { .Ok(h) }
 }
 
-priv fn tree_is_ct_com(mut st: InetCommCoreState, tree: u64, body: u64, pri: str, sub: str) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+priv fn tree_is_ct_com(mut st: InetCommCoreState, tree: u64, body: u64, pri: str, sub: str) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     let pb = str_to_bytes_vec(pri)
     pb.push(0u8)
     let sb = str_to_bytes_vec(sub)
@@ -951,7 +951,7 @@ pub fn api_mime_ole_get_related_section(
     f_create: u8,
     ph_rel: u64,
     pf_mult: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if tree_va == 0u64 || !writable_non_null(ph_rel, 8u64) { return E_INVALIDARG }
     let _ = guest_wr_u64(ph_rel, 0u64)
     if pf_mult != 0u64 {
@@ -1091,7 +1091,7 @@ pub fn api_mime_ole_strip_headers(
     del_va: u64,
     add_va: u64,
     pp_stm: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if msg_va == 0u64 || !writable_non_null(pp_stm, 8u64) { return E_INVALIDARG }
     let _ = guest_wr_u64(pp_stm, 0u64)
     let del_opt: Option<str> = if del_va == 0u64 {
@@ -1169,7 +1169,7 @@ pub fn api_mime_ole_get_certs_from_thumbprints(
     p_res: u64,
     rgh_store: u64,
     c_store: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if rg_thumb == 0u64 || p_res == 0u64 || !readable(p_res, X509CERTRESULT_SIZE) { return E_INVALIDARG }
     let count = (guest_rd_u32(p_res) ?? 0u32).to_u64()
     if count == 0u64 { return S_OK }
@@ -1208,7 +1208,7 @@ pub fn api_mime_ole_get_certs_from_thumbprints(
     S_OK
 }
 
-pub fn api_mime_ole_unescape_string_in_place(psz_in: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+pub fn api_mime_ole_unescape_string_in_place(psz_in: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if psz_in == 0u64 { return E_INVALIDARG }
     let .Ok(raw) = read_cstr_checked(psz_in, DEFAULT_MAX_STR_LEN) else { return E_INVALIDARG }
     if !writable(psz_in, raw.len() + 1u64) { return E_INVALIDARG }

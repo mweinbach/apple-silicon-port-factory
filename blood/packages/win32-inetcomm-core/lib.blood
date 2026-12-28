@@ -179,7 +179,7 @@ pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.Gue
             if a.stack_args_va == 0u64 { return 0u64 }
             let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
             let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
-            guest_rd_u64(va) ?? 0u64
+            (try port_guest_mem.rd_u64(va)).ok() ?? 0u64
         }
     }
 }
@@ -368,7 +368,7 @@ pub fn InetCommCoreState.destroy(mut st: InetCommCoreState) needs { port_guest_m
 /// Safe to call repeatedly.
 pub fn InetCommCoreState.destroy_with_host(
     mut st: InetCommCoreState,
-) needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if st.destroyed { return }
     let ext: Vec<u64> = []
     let bkeys = st.bodies.keys_view()
@@ -554,7 +554,7 @@ priv fn lookup_com_checked(
     st: InetCommCoreState,
     this_va: u64,
     expected_kind: u32,
-) -> Option<ComEntry> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> Option<ComEntry> needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, this_va, expected_kind) else { return .None }
     if !readable(this_va, 8u64) { return .None }
     let .Some(vt) = guest_rd_u64(this_va) else { return .None }
@@ -562,7 +562,7 @@ priv fn lookup_com_checked(
     .Some(e)
 }
 
-priv fn is_own_transport_va(st: InetCommCoreState, obj_va: u64) -> bool needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+priv fn is_own_transport_va(st: InetCommCoreState, obj_va: u64) -> bool needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if obj_va == 0u64 { return false }
     if st.com_map.lookup(obj_va) is .Some(e) {
         if e.kind == KIND_IMAP || e.kind == KIND_NNTP || e.kind == KIND_RAS || e.kind == KIND_RAS_FACTORY {
@@ -584,7 +584,7 @@ priv fn is_own_transport_va(st: InetCommCoreState, obj_va: u64) -> bool needs { 
     false
 }
 
-priv fn is_own_com_va(st: InetCommCoreState, obj_va: u64) -> bool needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+priv fn is_own_com_va(st: InetCommCoreState, obj_va: u64) -> bool needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if obj_va == 0u64 { return false }
     if st.com_map.contains(obj_va) { return true }
     if st.vtbl_page_va != 0u64 && readable(obj_va, 8u64) {

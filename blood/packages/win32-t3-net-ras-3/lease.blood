@@ -39,6 +39,7 @@ priv fn pcap_live_step_unlocked(
     port_guest_mem.GuestMemSys,
     NetRas3Host,
     Win32T3NetRas3StateLease,
+    win32_rt_base.GuestIo,
 } {
     let .Some(st0) = Win32T3NetRas3StateLease.take() else { return (-98i32, 0u64, 0u64) }
     if st0.destroyed {
@@ -117,6 +118,7 @@ priv fn pcap_loop_unlocked(
     port_guest_mem.GuestMemSys,
     NetRas3Host,
     Win32T3NetRas3StateLease,
+    win32_rt_base.GuestIo,
 } {
     let .Some(is_live) = pcap_is_live_handle(a.rcx) else { return .StateUnavailable }
     if !is_live { return .Fallback }
@@ -143,7 +145,8 @@ priv fn pcap_loop_unlocked(
     .Handled(ret_i32(processed))
 }
 
-/// Dispatch live `pcap` capture-read exports without holding `SLOT_T3_NET_RAS_3`.
+/// Dispatch live `pcap` capture-read exports without holding `SLOT_T3_NET_RAS_3`
+/// under `win32_rt_base.GuestIo.Direct`.
 pub fn try_dispatch_unlocked(
     va: u64,
     a: Win64Args,
@@ -151,6 +154,22 @@ pub fn try_dispatch_unlocked(
     port_guest_mem.GuestMemSys,
     NetRas3Host,
     Win32T3NetRas3StateLease,
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
+    }
+}
+
+/// Dispatch live `pcap` capture-read exports without holding `SLOT_T3_NET_RAS_3`,
+/// routing caller-buffer I/O through `win32_rt_base.GuestIo`.
+pub fn try_dispatch_unlocked_io(
+    va: u64,
+    a: Win64Args,
+) -> NetRas3UnlockedResult needs {
+    port_guest_mem.GuestMemSys,
+    NetRas3Host,
+    Win32T3NetRas3StateLease,
+    win32_rt_base.GuestIo,
 } {
     if va < DISPATCH_BASE || DISPATCH_STRIDE == 0u64 || ((va - DISPATCH_BASE) % DISPATCH_STRIDE) != 0u64 {
         return .Fallback

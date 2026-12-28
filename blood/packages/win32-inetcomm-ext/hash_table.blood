@@ -18,6 +18,7 @@ priv const HT_MAX_INITIAL_RESERVE: u64 = 65_536u64
 priv fn ht_read_key(psz: u64) -> Result<Vec<u8>, i32> needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     if psz == 0u64 { return .Err(E_INVALIDARG) }
     let .Some(k) = read_terminated_u8(psz, DEFAULT_MAX_STR_LEN) else {
@@ -29,6 +30,7 @@ priv fn ht_read_key(psz: u64) -> Result<Vec<u8>, i32> needs {
 priv fn ht_qi(mut st: InetcommExtState, this: u64, riid: u64, ppv: u64) -> i32 needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     if ppv == 0u64 || !valid_out_bytes(st, ppv, 8u64) { return E_POINTER }
     let _ = guest_wr_u64(ppv, 0u64)
@@ -86,6 +88,7 @@ priv fn ht_init(mut st: InetcommExtState, this: u64, dw_size: u32, f_dupe_keys: 
 priv fn ht_insert(mut st: InetcommExtState, this: u64, psz: u64, pv: u64, dw_flags: u32) -> i32 needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     let .Some(entry) = st.com_map.lookup(this) else { return E_INVALIDARG }
     if entry.kind != KIND_HASH_TABLE { return E_INVALIDARG }
@@ -130,6 +133,7 @@ priv fn ht_insert(mut st: InetcommExtState, this: u64, psz: u64, pv: u64, dw_fla
 priv fn ht_replace(mut st: InetcommExtState, this: u64, psz: u64, pv: u64) -> i32 needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     let .Some(entry) = st.com_map.lookup(this) else { return E_INVALIDARG }
     if entry.kind != KIND_HASH_TABLE { return E_INVALIDARG }
@@ -156,6 +160,7 @@ priv fn ht_replace(mut st: InetcommExtState, this: u64, psz: u64, pv: u64) -> i3
 priv fn ht_find(mut st: InetcommExtState, this: u64, psz: u64, f_remove: i32, ppv: u64) -> i32 needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     if this == 0u64 || !valid_out_bytes(st, ppv, 8u64) { return E_INVALIDARG }
     let _ = guest_wr_u64(ppv, 0u64)
@@ -221,6 +226,7 @@ priv fn ht_reset(mut st: InetcommExtState, this: u64) -> i32 {
 priv fn ht_next(mut st: InetcommExtState, this: u64, c_fetch: u32, prgpv: u64, pc_fetched: u64) -> i32 needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     if this == 0u64 || !valid_out_bytes(st, prgpv, 8u64) || !valid_out_bytes(st, pc_fetched, 4u64) {
         return E_INVALIDARG
@@ -267,6 +273,7 @@ priv fn ht_next(mut st: InetcommExtState, this: u64, c_fetch: u32, prgpv: u64, p
 priv fn dispatch_hash_table_slot(mut st: InetcommExtState, slot: u32, a: Win64Args) -> u64 needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     match slot {
         0u32 => hr_to_rax(ht_qi(mut st, a.rcx, a.rdx, a.r8))
@@ -283,10 +290,11 @@ priv fn dispatch_hash_table_slot(mut st: InetcommExtState, slot: u32, a: Win64Ar
 }
 
 /// Cross-slice helper for `win32_inetcomm_core` (`0x78`) `DllGetClassObject`
-/// (`CLSID_IHASH_TABLE`): creates an uninitialized `IHashTable` COM object.
-pub fn create_hash_table_uninitialized(mut st: InetcommExtState, pp_hash_table: u64) -> i32 needs {
+/// (`CLSID_IHASH_TABLE`) routing caller-buffer writes through `win32_rt_base.GuestIo`.
+pub fn create_hash_table_uninitialized_io(mut st: InetcommExtState, pp_hash_table: u64) -> i32 needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     if !valid_out_bytes(st, pp_hash_table, 8u64) { return E_INVALIDARG }
     let _ = guest_wr_u64(pp_hash_table, 0u64)
@@ -305,18 +313,29 @@ pub fn create_hash_table_uninitialized(mut st: InetcommExtState, pp_hash_table: 
     S_OK
 }
 
+/// Cross-slice helper for `win32_inetcomm_core` (`0x78`) `DllGetClassObject`
+/// (`CLSID_IHASH_TABLE`): creates an uninitialized `IHashTable` COM object.
+pub fn create_hash_table_uninitialized(mut st: InetcommExtState, pp_hash_table: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        create_hash_table_uninitialized_io(mut st, pp_hash_table)
+    }
+}
+
 /// `MimeOleCreateHashTable(dwSize, fDupeKeys, ppHashTable)`.
 pub fn op_mime_ole_create_hash_table(
     mut st: InetcommExtState,
     dw_size: u32,
     f_dupe_keys: i32,
     pp_hash_table: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost, win32_rt_base.GuestIo } {
     if !valid_out_bytes(st, pp_hash_table, 8u64) { return E_INVALIDARG }
     let _ = guest_wr_u64(pp_hash_table, 0u64)
     let slot = heap_alloc_raw(mut st, 8u64)
     if slot == 0u64 { return E_OUTOFMEMORY }
-    let hr = create_hash_table_uninitialized(mut st, slot)
+    let hr = create_hash_table_uninitialized_io(mut st, slot)
     let obj_va = guest_rd_u64(slot) ?? 0u64
     heap_free_raw(mut st, slot)
     if hr < 0i32 { return hr }

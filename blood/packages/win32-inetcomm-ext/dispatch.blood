@@ -153,7 +153,7 @@ priv fn dispatch_export_id(
     mut st: InetcommExtState,
     id: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, InetcommExtHost, win32_rt_base.GuestIo } {
     match id {
         0u64 => .Some(hr_to_rax(op_hr_ath_get_file_name(mut st, a.rcx, a.i32(1u64))))
         1u64 => .Some(hr_to_rax(op_hr_ath_get_file_name_w(mut st, a.rcx, a.i32(1u64))))
@@ -171,13 +171,13 @@ priv fn dispatch_export_id(
         13u64 => .Some(hr_to_rax(op_mime_edit_create_mime_document(mut st, a.rcx, a.rdx, a.u32(2u64), a.r9)))
         14u64 => .Some(hr_to_rax(op_mime_edit_document_from_stream(mut st, a.rcx, a.rdx, a.r8)))
         15u64 => .Some(hr_to_rax(op_mime_edit_get_background_image_url(mut st, a.rcx, a.rdx)))
-        16u64 => .Some(hr_to_rax(op_mime_edit_is_safe_to_run(a.rcx, a.rdx)))
+        16u64 => .Some(hr_to_rax(op_mime_edit_is_safe_to_run_io(a.rcx, a.rdx)))
         17u64 => .Some(hr_to_rax(op_mime_edit_view_source(mut st, a.rcx, a.rdx)))
         18u64 => .Some(hr_to_rax(op_mime_ole_alg_name_from_smime_cap(mut st, a.rcx, a.u32(1u64), a.r8)))
         19u64 => .Some(hr_to_rax(op_mime_ole_alg_strength_from_smime_cap(a.rcx, a.u32(1u64), a.i32(2u64), a.r9)))
         20u64 => .Some(hr_to_rax(op_mime_ole_create_hash_table(mut st, a.u32(0u64), a.i32(1u64), a.r8)))
         21u64 => .Some(hr_to_rax(op_mime_ole_create_header_table(mut st, a.rcx)))
-        22u64 => .Some(hr_to_rax(op_mime_ole_create_message_parts(mut st, a.rcx)))
+        22u64 => .Some(hr_to_rax(op_mime_ole_create_message_parts_io(mut st, a.rcx)))
         23u64 => .Some(hr_to_rax(op_mime_ole_decode_header(mut st, a.rcx, a.rdx, a.r8, a.r9)))
         24u64 => .Some(hr_to_rax(op_mime_ole_encode_header(mut st, a.rcx, a.rdx, a.r8, a.r9)))
         25u64 => .Some(hr_to_rax(op_mime_ole_smime_cap_add_cert(a.rcx, a.u32(1u64), a.i32(2u64), a.r9)))
@@ -204,13 +204,14 @@ priv fn dispatch_callbacks_slot(mut st: InetcommExtState, slot: u32, a: Win64Arg
     }
 }
 
-/// Dispatch an internal COM vtable or callback `(iface, slot)` with active `InetcommExtHost`.
-pub fn dispatch_com_vtable(
+/// Dispatch an internal COM vtable or callback `(iface, slot)` with active
+/// `InetcommExtHost` and `win32_rt_base.GuestIo`.
+pub fn dispatch_com_vtable_io(
     mut st: InetcommExtState,
     iface: u32,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, InetcommExtHost, win32_rt_base.GuestIo } {
     if st.destroyed { return hr_to_rax(E_INVALIDARG) }
     match iface {
         0u32 => dispatch_hash_table_slot(mut st, slot, a)
@@ -231,14 +232,37 @@ pub fn dispatch_com_vtable(
     }
 }
 
+/// Dispatch an internal COM vtable or callback `(iface, slot)` with active `InetcommExtHost`.
+pub fn dispatch_com_vtable(
+    mut st: InetcommExtState,
+    iface: u32,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_com_vtable_io(mut st, iface, slot, a)
+    }
+}
+
+/// Dispatch dense export ID `0..34` using active `InetcommExtHost` and `win32_rt_base.GuestIo`.
+pub fn dispatch_by_id_with_host_io(
+    mut st: InetcommExtState,
+    id: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, InetcommExtHost, win32_rt_base.GuestIo } {
+    if st.destroyed || id >= EXPORT_COUNT { return .None }
+    dispatch_export_id(mut st, id, a)
+}
+
 /// Dispatch dense export ID `0..34` using active `InetcommExtHost`.
 pub fn dispatch_by_id_with_host(
     mut st: InetcommExtState,
     id: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
-    if st.destroyed || id >= EXPORT_COUNT { return .None }
-    dispatch_export_id(mut st, id, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut st, id, a)
+    }
 }
 
 /// Dispatch dense export ID `0..34` using `InetcommExtHost.Unavailable`.
@@ -253,6 +277,25 @@ pub fn dispatch_by_id(
 }
 
 /// Dispatch a primary export VA or internal COM vtable / callback token relative
+/// to `(base_va, stride)` using active `InetcommExtHost` and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_at_with_host_io(
+    mut st: InetcommExtState,
+    base_va: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, InetcommExtHost, win32_rt_base.GuestIo } {
+    if st.destroyed { return .None }
+    if export_id_from_va_at(base_va, stride, va) is .Some(id) {
+        return dispatch_export_id(mut st, id, a)
+    }
+    if decode_vtable_va_at(base_va, va) is .Some(target) {
+        return .Some(dispatch_com_vtable_io(mut st, target.iface, target.slot, a))
+    }
+    .None
+}
+
+/// Dispatch a primary export VA or internal COM vtable / callback token relative
 /// to `(base_va, stride)` using active `InetcommExtHost`.
 pub fn dispatch_va_at_with_host(
     mut st: InetcommExtState,
@@ -261,14 +304,9 @@ pub fn dispatch_va_at_with_host(
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
-    if st.destroyed { return .None }
-    if export_id_from_va_at(base_va, stride, va) is .Some(id) {
-        return dispatch_export_id(mut st, id, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut st, base_va, stride, va, a)
     }
-    if decode_vtable_va_at(base_va, va) is .Some(target) {
-        return .Some(dispatch_com_vtable(mut st, target.iface, target.slot, a))
-    }
-    .None
 }
 
 /// Dispatch relative to `(base_va, stride)` using `InetcommExtHost.Unavailable`.
@@ -284,13 +322,25 @@ pub fn dispatch_va_at(
     }
 }
 
+/// Dispatch a default-band synthetic VA using active `InetcommExtHost` and
+/// `win32_rt_base.GuestIo`.
+pub fn dispatch_va_with_host_io(
+    mut st: InetcommExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, InetcommExtHost, win32_rt_base.GuestIo } {
+    dispatch_va_at_with_host_io(mut st, st.dispatch_base, DISPATCH_STRIDE, va, a)
+}
+
 /// Dispatch a default-band synthetic VA using active `InetcommExtHost`.
 pub fn dispatch_va_with_host(
     mut st: InetcommExtState,
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
-    dispatch_va_at_with_host(mut st, st.dispatch_base, DISPATCH_STRIDE, va, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut st, va, a)
+    }
 }
 
 /// Dispatch a default-band synthetic VA using `InetcommExtHost.Unavailable`.
@@ -330,7 +380,7 @@ pub fn dispatch_by_name_with_host(
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
     if st.destroyed { return .None }
     let .Some(id) = export_id_by_name(name) else { return .None }
-    dispatch_export_id(mut st, id, a)
+    dispatch_by_id_with_host(mut st, id, a)
 }
 
 /// Dispatch an exact case-sensitive `inetcomm.dll` export name using `InetcommExtHost.Unavailable`.

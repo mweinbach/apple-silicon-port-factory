@@ -406,7 +406,7 @@ pub fn nsi_sec_check_write(
     evaluate_access(sd, desired)
 }
 
-priv fn read_guest_sid(va: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+priv fn read_guest_sid(va: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if va == 0u64 { return .Ok([]) }
     if !accessible_bytes(va, 8u64, false) { return .Err(ERROR_NOACCESS) }
     let rev = rd_u8(va)
@@ -419,7 +419,7 @@ priv fn read_guest_sid(va: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.G
     .Ok(move bytes)
 }
 
-priv fn read_guest_acl(va: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+priv fn read_guest_acl(va: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if va == 0u64 { return .Ok([]) }
     if !accessible_bytes(va, 8u64, false) { return .Err(ERROR_NOACCESS) }
     let acl_len = rd_u16(va + 2u64).to_u64()
@@ -433,7 +433,7 @@ priv fn read_guest_acl(va: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.G
 priv fn read_guest_sd(
     sd_va: u64,
     declared_len: u32,
-) -> Result<ParsedSd, u32> needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> Result<ParsedSd, u32> needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if sd_va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
     if !accessible_bytes(sd_va, RELATIVE_SD_HEADER_LEN, false) { return .Err(ERROR_NOACCESS) }
     if rd_u8(sd_va) != 1u8 { return .Err(ERROR_INVALID_PARAMETER) }
@@ -549,7 +549,7 @@ priv fn sec_resolve_target(
     module_handle: u32,
     module_id: u64,
     table: u32,
-) -> Result<(u8, port_bytes.Guid), u32> needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> Result<(u8, port_bytes.Guid), u32> needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if module_handle != 0u32 { return .Err(ERROR_NOT_SUPPORTED) }
     let (kind, g) = match nsi_read_module_id(module_id, true) {
         .Ok(v) => v
@@ -588,7 +588,7 @@ priv fn validate_set_sec_info(raw_info: u32) -> Result<(u32, u32), u32> {
 pub fn nsi_get_object_security(
     mut st: Win32T3NetRas1State,
     params_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if params_va == 0u64 { return ERROR_INVALID_PARAMETER }
     if !accessible_bytes(params_va, NSI_OBJ_SEC_PARAMS_LEN, true) { return ERROR_NOACCESS }
     let mod_h = rd_u32(params_va)
@@ -631,7 +631,7 @@ pub fn nsi_get_object_security(
 pub fn nsi_set_object_security(
     mut st: Win32T3NetRas1State,
     params_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if params_va == 0u64 { return ERROR_INVALID_PARAMETER }
     if !accessible_bytes(params_va, NSI_OBJ_SEC_PARAMS_LEN, false) { return ERROR_NOACCESS }
     let mod_h = rd_u32(params_va)

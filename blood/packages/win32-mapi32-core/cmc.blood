@@ -42,7 +42,7 @@ priv const CMC_RECIP_SIZE: u64 = 40u64
 priv const CMC_SUMMARY_SIZE: u64 = 64u64
 priv const CMC_MESSAGE_SIZE: u64 = 80u64
 
-priv fn cmc_extensions(raw: u64, err_code: u32) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+priv fn cmc_extensions(raw: u64, err_code: u32) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if raw == 0u64 { return .Ok(()) }
     for i in 0u64..1024u64 {
         let p = wrap_add_u64(raw, i * 24u64 + 16u64)
@@ -54,7 +54,7 @@ priv fn cmc_extensions(raw: u64, err_code: u32) -> Result<(), u32> needs { port_
     .Err(CMC_E_INVALID_PARAMETER)
 }
 
-priv fn cmc_check(flags: u32, mask: u32, ext: u64) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+priv fn cmc_check(flags: u32, mask: u32, ext: u64) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     let allowed = mask | CMC_ERROR_UI_ALLOWED
     if (flags & (0xFFFF_FFFFu32 ^ allowed)) != 0u32 { return .Err(CMC_E_INVALID_FLAG) }
     cmc_extensions(ext, CMC_E_UNSUPPORTED_FUNCTION_EXT)
@@ -64,7 +64,7 @@ priv fn cmc_valid_session(state: Mapi32CoreState, session: u32) -> bool {
     session != 0u32 && state.sessions.contains(session.to_u64())
 }
 
-priv fn cmc_publish(mut state: Mapi32CoreState, root: u64, out_va: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn cmc_publish(mut state: Mapi32CoreState, root: u64, out_va: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = state.cmc_roots.insert(root)
     guest_wr_u64(out_va, root)
 }
@@ -88,7 +88,7 @@ pub fn cmc_logon(
     flags: u32,
     result_va: u64,
     ext: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if !writable_ptr(result_va, 4u64) { return CMC_E_INVALID_PARAMETER }
     if version != CMC_VERSION { return CMC_E_UNSUPPORTED_VERSION }
     if cmc_check(flags, CMC_LOGON_UI_ALLOWED | CMC_COUNTED_STRING, ext) is .Err(e) { return e }
@@ -121,7 +121,7 @@ pub fn cmc_logoff(
     _ui: u32,
     flags: u32,
     ext: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if cmc_check(flags, 1u32, ext) is .Err(e) { return e }
     if state.sessions.remove(session.to_u64()).is_none() { return CMC_E_INVALID_SESSION }
     0u32
@@ -133,7 +133,7 @@ pub fn cmc_query_configuration(
     item: i32,
     output: u64,
     ext: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if session != 0u32 && !cmc_valid_session(state, session) { return CMC_E_INVALID_SESSION }
     if cmc_check(0u32, 0u32, ext) is .Err(e) { return e }
     if item == 1i32 || item == 3i32 || item == 4i32 {
@@ -171,7 +171,7 @@ pub fn cmc_query_configuration(
     CMC_E_INVALID_ENUM
 }
 
-priv fn cmc_read_ref(p: u64) -> Result<Option<Vec<u8>>, u32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+priv fn cmc_read_ref(p: u64) -> Result<Option<Vec<u8>>, u32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if p == 0u64 { return .Ok(.None) }
     if !readable_ptr(p, 4u64) { return .Err(CMC_E_INVALID_REFERENCE) }
     let n = guest_rd_u32(p).to_u64()
@@ -185,7 +185,7 @@ priv fn cmc_make_ref(
     mut state: Mapi32CoreState,
     root: u64,
     id: [u8],
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     let .Some(len) = checked_add64(id.len(), 4u64) else { return .None }
     let .Some(p) = mbuf_more_zeroed(mut state, root, len) else { return .None }
     guest_wr_u32(p, low_u32(id.len()))
@@ -201,7 +201,7 @@ pub fn cmc_act_on(
     flags: u32,
     _ui: u32,
     ext: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if cmc_check(flags, 0u32, ext) is .Err(e) { return e }
     if operation != 1i32 {
         return if operation == 0i32 { CMC_E_UNSUPPORTED_ACTION } else { CMC_E_INVALID_ENUM }
@@ -272,7 +272,7 @@ priv fn cmc_put_recipient(
     dst: u64,
     r: MailRecipient,
     flags: u32,
-) -> bool needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     let .Some(np) = mbuf_more_cstr(mut state, root, r.name) else { return false }
     let .Some(ap) = mbuf_more_cstr(mut state, root, r.address) else { return false }
     let role: u32 = if r.class == 0u32 { 3u32 } else { r.class - 1u32 }
@@ -290,7 +290,7 @@ priv fn cmc_build_summaries(
     mut state: Mapi32CoreState,
     items: [StoredSimpleMail],
     refs_only: bool,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     let .Some(root) = mbuf_new_zeroed(mut state, items.len() * CMC_SUMMARY_SIZE) else { return .None }
     for i in 0u64..items.len() {
         let p = root + i * CMC_SUMMARY_SIZE
@@ -344,7 +344,7 @@ pub fn cmc_list(
     _ui: u32,
     out_va: u64,
     ext: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if cmc_check(flags, 7u32, ext) is .Err(e) { return e }
     let count_only = (flags & 4u32) != 0u32
     if !writable_ptr(count_va, 4u64) || (!count_only && !writable_ptr(out_va, 8u64)) {
@@ -402,7 +402,7 @@ pub fn cmc_list(
 priv fn cmc_make_message(
     mut state: Mapi32CoreState,
     m: StoredSimpleMail,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     let .Some(root) = mbuf_new_zeroed(mut state, CMC_MESSAGE_SIZE) else { return .None }
     let all_recips: Vec<MailRecipient> = []
     if m.originator is .Some(orig) { all_recips.push(orig.clone()) }
@@ -463,7 +463,7 @@ pub fn cmc_read(
     out_va: u64,
     _ui: u32,
     ext: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if cmc_check(flags, 7u32, ext) is .Err(e) { return e }
     if !writable_ptr(out_va, 8u64) { return CMC_E_INVALID_PARAMETER }
     if ref_in != 0u64 && (flags & 4u32) != 0u32 { return CMC_E_INVALID_FLAG }
@@ -527,7 +527,7 @@ pub fn cmc_look_up(
     count_va: u64,
     out_va: u64,
     ext: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if cmc_check(flags, 0x1Fu32 | CMC_COUNTED_STRING, ext) is .Err(e) { return e }
     if !cmc_valid_session(state, session) { return CMC_E_INVALID_SESSION }
     if (flags & (4u32 | 8u32 | 16u32)) != 0u32 { return CMC_E_NOT_SUPPORTED }
@@ -614,7 +614,7 @@ pub fn cmc_send(
     flags: u32,
     _ui: u32,
     ext: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if cmc_check(flags, 1u32 | CMC_LOGON_UI_ALLOWED | CMC_COUNTED_STRING, ext) is .Err(e) { return e }
     if !cmc_valid_session(state, session) { return CMC_E_INVALID_SESSION }
     if (flags & 1u32) != 0u32 { return CMC_E_NOT_SUPPORTED }
@@ -669,7 +669,7 @@ pub fn cmc_send_documents(
     names_va: u64,
     delimiter: u64,
     _ui: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     let allowed = CMC_COUNTED_STRING | 2u32
     if (flags & (0xFFFF_FFFFu32 ^ allowed)) != 0u32 { return CMC_E_INVALID_FLAG }
     if (flags & CMC_COUNTED_STRING) != 0u32 { return CMC_E_UNSUPPORTED_COUNTED_STRING }

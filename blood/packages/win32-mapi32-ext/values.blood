@@ -64,7 +64,7 @@ pub fn MapiProp.new(tag: u32, move data: Vec<u8>) -> Result<MapiProp, i32> {
     .Ok(MapiProp { tag, data: move data })
 }
 
-priv fn capture_prop(va: u64) -> Result<MapiProp, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+priv fn capture_prop(va: u64) -> Result<MapiProp, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     let tag = guest_rd_u32(va)
     let ty = prop_type(tag)
     let val_va = va + 8u64
@@ -106,7 +106,7 @@ priv fn capture_prop(va: u64) -> Result<MapiProp, i32> needs { port_guest_mem.Gu
 priv fn capture_prop_array(
     va: u64,
     n_u32: u32,
-) -> Result<Vec<MapiProp>, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> Result<Vec<MapiProp>, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     let n = n_u32.to_u64()
     if n > 65535u64 || !readable(va, n * SPROP_VALUE_SIZE) {
         return .Err(E_INVALIDARG)
@@ -125,7 +125,7 @@ priv fn capture_prop_array(
     .Ok(move out)
 }
 
-priv fn read_prop_tag_array(va: u64) -> Result<Vec<u32>, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+priv fn read_prop_tag_array(va: u64) -> Result<Vec<u32>, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if !readable(va, 4u64) { return .Err(E_INVALIDARG) }
     let n = guest_rd_u32(va).to_u64()
     if n > 65535u64 || !readable(va, 4u64 * (n + 1u64)) {
@@ -138,8 +138,8 @@ priv fn read_prop_tag_array(va: u64) -> Result<Vec<u32>, i32> needs { port_guest
     .Ok(move out)
 }
 
-priv fn out_u32_ok(va: u64) -> bool needs { Mapi32ExtHost } { writable(va, 4u64) && va != 0u64 }
-priv fn out_ptr_ok(va: u64) -> bool needs { Mapi32ExtHost } { writable(va, 8u64) && va != 0u64 }
+priv fn out_u32_ok(va: u64) -> bool needs { Mapi32ExtHost, win32_rt_base.GuestIo } { writable(va, 4u64) && va != 0u64 }
+priv fn out_ptr_ok(va: u64) -> bool needs { Mapi32ExtHost, win32_rt_base.GuestIo } { writable(va, 8u64) && va != 0u64 }
 
 priv fn make_prop_u32(tag: u32, val: u32) -> MapiProp {
     let b: Vec<u8> = Vec.with_capacity(4u64)
@@ -157,7 +157,7 @@ priv fn make_prop_bytes(tag: u32, move data: Vec<u8>) -> MapiProp {
     MapiProp { tag, data: move data }
 }
 
-priv fn write_error_prop_at(dst_va: u64, tag: u32, hr: i32) needs { port_guest_mem.GuestMemSys } {
+priv fn write_error_prop_at(dst_va: u64, tag: u32, hr: i32) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_zero(dst_va, SPROP_VALUE_SIZE)
     guest_wr_u32(dst_va, change_prop_type(tag, PT_ERROR))
     guest_wr_u32(dst_va + 8u64, hr.cast_unsigned())
@@ -221,7 +221,7 @@ pub fn MapiAllocators.allocate(
     a: MapiAllocators,
     mut state: Mapi32ExtState,
     len: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if len > VAL_LIMIT { return .Err(E_OUTOFMEMORY) }
     let req = if len == 0u64 { 1u32 } else { len.to_u32() }
     let ptr_va: u64 = 0u64
@@ -252,7 +252,7 @@ pub fn MapiAllocators.alloc_more(
     mut state: Mapi32ExtState,
     root_va: u64,
     len: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if len > VAL_LIMIT { return .Err(E_OUTOFMEMORY) }
     let req = if len == 0u64 { 1u32 } else { len.to_u32() }
     let ptr_va: u64 = 0u64
@@ -280,7 +280,7 @@ pub fn MapiAllocators.copy_prop_at(
     root_va: u64,
     dst_va: u64,
     prop: MapiProp,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     guest_zero(dst_va, SPROP_VALUE_SIZE)
     guest_wr_u32(dst_va, prop.tag)
     let ty = prop_type(prop.tag)
@@ -306,7 +306,7 @@ pub fn MapiAllocators.tag_array(
     a: MapiAllocators,
     mut state: Mapi32ExtState,
     tags: [u32],
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     let n = tags.len()
     let buf = match a.allocate(mut state, 4u64 + 4u64 * n) {
         .Ok(p) => p
@@ -331,7 +331,7 @@ pub fn MapiAllocators.finish_problems(
     mut state: Mapi32ExtState,
     problems: [PropProblem],
     result_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if problems.is_empty() || result_va == 0u64 { return S_OK }
     let n = problems.len()
     let buf = match a.allocate(mut state, 4u64 + n * SPROP_PROBLEM_SIZE) {
@@ -357,7 +357,7 @@ pub fn MapiAllocators.finish_problems(
 priv fn istream_read_all(
     mut state: Mapi32ExtState,
     stream_va: u64,
-) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     let chunk_cap: u64 = 8192u64
     let scratch = heap_alloc_zero(mut state, chunk_cap + 8u64)
     if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
@@ -392,7 +392,7 @@ priv fn istream_write_all(
     mut state: Mapi32ExtState,
     stream_va: u64,
     data: [u8],
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     let n = data.len()
     if n > 0xFFFF_FFFFu64 { return .Err(E_OUTOFMEMORY) }
     let scratch = heap_alloc_zero(mut state, n + 8u64)

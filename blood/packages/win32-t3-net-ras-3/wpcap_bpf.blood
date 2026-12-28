@@ -164,8 +164,8 @@ pub fn init_pcap_static_slab(
     ]
     for i in 0u64..6u64 {
         let .Some(s_va) = alloc_heap_cstr(mut heap, names[i].0) else { return .None }
-        wr_u64(ep_va + i * 16u64, s_va)
-        wr_u16(ep_va + i * 16u64 + 8u64, names[i].1)
+        port_guest_mem.GuestMemSys.wr_u64(ep_va + i * 16u64, s_va)
+        port_guest_mem.GuestMemSys.wr_u16(ep_va + i * 16u64 + 8u64, names[i].1)
     }
     let .Ok(img_va) = (try heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, 128u64)) else { return .None }
     let .Ok(st_va) = (try heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, 64u64)) else { return .None }
@@ -589,7 +589,7 @@ pub fn compile_filter_expr(
 // Exported bpf_* & lookup table functions
 // ---------------------------------------------------------------------------
 
-pub fn rd_bpf_insn(addr: u64) -> BpfInsn needs { port_guest_mem.GuestMemSys } {
+pub fn rd_bpf_insn(addr: u64) -> BpfInsn needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     BpfInsn {
         code: rd_u16(addr)
         jt: rd_u8(addr + 2u64)
@@ -598,14 +598,14 @@ pub fn rd_bpf_insn(addr: u64) -> BpfInsn needs { port_guest_mem.GuestMemSys } {
     }
 }
 
-pub fn wr_bpf_insn(addr: u64, ins: BpfInsn) needs { port_guest_mem.GuestMemSys } {
+pub fn wr_bpf_insn(addr: u64, ins: BpfInsn) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     wr_u16(addr, ins.code)
     wr_u8(addr + 2u64, ins.jt)
     wr_u8(addr + 3u64, ins.jf)
     wr_u32(addr + 4u64, ins.k)
 }
 
-pub fn bpf_validate(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+pub fn bpf_validate(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let f_va = a.rcx
     let len = low_u32(a.rdx).cast_signed()
     if f_va == 0u64 || len <= 0i32 || len > 4096i32 { return 0u64 }
@@ -621,7 +621,7 @@ pub fn bpf_filter_impl(
     p_va: u64,
     wirelen: u32,
     buflen: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if pc_va == 0u64 { return std.u32.MAX }
     let insns: Vec<BpfInsn> = []
     let max_insns = 4096u64
@@ -657,7 +657,7 @@ pub fn bpf_filter_impl(
 pub fn bpf_image(
     mut st: Win32T3NetRas3State,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rcx, 8u64, false) { return cached_cstr(mut st, "(null)") }
     let ins = rd_bpf_insn(a.rcx)
     let n = low_u32(a.rdx).cast_signed()
@@ -666,7 +666,7 @@ pub fn bpf_image(
     st.pcap_bpf_img_va
 }
 
-pub fn pcap_datalink_name_to_val(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+pub fn pcap_datalink_name_to_val(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let .Some(s) = read_cstr_opt(a.rcx, 256u64) else { return ret_i32(PCAP_ERROR) }
     let upper = ascii_upper(s)
     let stripped = strip_prefix_str(upper, "DLT_") ?? upper
@@ -695,14 +695,14 @@ pub fn pcap_datalink_val_to_description(mut st: Win32T3NetRas3State, dlt: i32) -
 pub fn pcap_datalink_val_to_description_or_dlt(
     mut st: Win32T3NetRas3State,
     dlt: i32,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let p = pcap_datalink_val_to_description(mut st, dlt)
     if p != 0u64 { return p }
     write_cstr_trunc(st.pcap_dlt_desc_va, 64u64, "DLT $dlt")
     st.pcap_dlt_desc_va
 }
 
-pub fn pcap_tstamp_type_name_to_val(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+pub fn pcap_tstamp_type_name_to_val(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let .Some(s) = read_cstr_opt(a.rcx, 256u64) else { return ret_i32(PCAP_ERROR) }
     for i in 0u64..6u64 {
         if std.text.eq_ignore_ascii_case(TSTAMP_TABLE[i].1, s) {
@@ -729,7 +729,7 @@ pub fn pcap_tstamp_type_val_to_description(mut st: Win32T3NetRas3State, tt: i32)
 pub fn pcap_statustostr(
     mut st: Win32T3NetRas3State,
     status: i32,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let msg: Option<str> = .Some(match status {
         0i32 => "Success"
         PCAP_WARNING => "Generic warning"
@@ -758,7 +758,7 @@ pub fn pcap_statustostr(
 pub fn pcap_strerror(
     mut st: Win32T3NetRas3State,
     err: i32,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let msg = match err {
         0i32 => "Undefined error: 0"
         1i32 => "Operation not permitted"

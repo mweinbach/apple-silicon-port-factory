@@ -58,7 +58,8 @@ priv fn lease_free_buf(ptr: u64) needs {
 }
 
 priv fn lease_free_prows(ptr: u64) needs {
-    port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease
+    port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease,
+    win32_rt_base.GuestIo
 } {
     if ptr == 0u64 { return }
     if Mapi32CoreStateLease.take() is .Some(st) {
@@ -77,7 +78,8 @@ priv fn lease_is_valid_code_ptr(fn_va: u64) -> bool needs {
 }
 
 priv fn lease_com_method_checked(obj: u64, slot: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease
+    port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Mapi32CoreStateLease.take() else { return .Err(E_UNEXPECTED) }
     let res = com_method_checked(st, obj, slot)
@@ -89,7 +91,7 @@ priv fn invoke_fn8_unlocked(
     fn_va: u64,
     a0: u64, a1: u64, a2: u64, a3: u64,
     a4: u64, a5: u64, a6: u64, a7: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease, win32_rt_base.GuestIo } {
     if fn_va == 0u64 { return .None }
     let .Some(st) = Mapi32CoreStateLease.take() else { return .None }
     if st.destroyed || st.call_depth >= MAX_CALL_DEPTH {
@@ -111,7 +113,7 @@ priv fn invoke_fn8_unlocked(
         } else {
             Win64Args { rcx: a0, rdx: a1, r8: a2, r9: a3, stack_args_va: 0u64 }
         }
-        let r = dispatch_va_at_with_host(mut st, base, stride, fn_va, args)
+        let r = dispatch_va_at_with_host_io(mut st, base, stride, fn_va, args)
         if stack_va != 0u64 { scratch_free(mut st, stack_va) }
         st.call_depth -= 1u32
         Mapi32CoreStateLease.put(move st)
@@ -132,7 +134,7 @@ priv fn invoke_fn9_unlocked(
     fn_va: u64,
     a0: u64, a1: u64, a2: u64, a3: u64,
     a4: u64, a5: u64, a6: u64, a7: u64, a8: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease, win32_rt_base.GuestIo } {
     if fn_va == 0u64 { return .None }
     let .Some(st) = Mapi32CoreStateLease.take() else { return .None }
     if st.destroyed || st.call_depth >= MAX_CALL_DEPTH {
@@ -155,7 +157,7 @@ priv fn invoke_fn9_unlocked(
         } else {
             Win64Args { rcx: a0, rdx: a1, r8: a2, r9: a3, stack_args_va: 0u64 }
         }
-        let r = dispatch_va_at_with_host(mut st, base, stride, fn_va, args)
+        let r = dispatch_va_at_with_host_io(mut st, base, stride, fn_va, args)
         if stack_va != 0u64 { scratch_free(mut st, stack_va) }
         st.call_depth -= 1u32
         Mapi32CoreStateLease.put(move st)
@@ -176,7 +178,7 @@ priv fn com_call_slot_unlocked(
     obj: u64,
     slot: u64,
     a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease, win32_rt_base.GuestIo } {
     if obj == 0u64 || !readable_ptr(obj, 8u64) { return .None }
     let vtbl = guest_rd_u64(obj)?
     if vtbl == 0u64 { return .None }
@@ -192,7 +194,7 @@ priv fn val_call_unlocked(
     obj: u64,
     slot: u64,
     a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64,
-) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease } {
+) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease, win32_rt_base.GuestIo } {
     let target = lease_com_method_checked(obj, slot)?
     let .Some(rv) = invoke_fn8_unlocked(target, obj, a0, a1, a2, a3, a4, a5, a6) else {
         return .Err(E_FAIL)
@@ -202,7 +204,8 @@ priv fn val_call_unlocked(
 }
 
 priv fn com_release_unlocked(obj: u64) needs {
-    port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease
+    port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease,
+    win32_rt_base.GuestIo
 } {
     if obj != 0u64 {
         let _ = com_call_slot_unlocked(obj, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
@@ -210,7 +213,8 @@ priv fn com_release_unlocked(obj: u64) needs {
 }
 
 priv fn call_alloc_cb_unlocked(fn_va: u64, cb: u32) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease
+    port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease,
+    win32_rt_base.GuestIo
 } {
     if fn_va == 0u64 { return .Err(MAPI_E_INVALID_PARAMETER) }
     let .Some(st) = Mapi32CoreStateLease.take() else { return .Err(MAPI_E_CALL_FAILED) }
@@ -234,7 +238,8 @@ priv fn call_alloc_cb_unlocked(fn_va: u64, cb: u32) -> Result<u64, i32> needs {
 }
 
 priv fn call_free_cb_unlocked(fn_va: u64, buf_va: u64) needs {
-    port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease
+    port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease,
+    win32_rt_base.GuestIo
 } {
     if fn_va == 0u64 || buf_va == 0u64 { return }
     let .Some(st) = Mapi32CoreStateLease.take() else { return }
@@ -254,7 +259,8 @@ priv fn call_free_cb_unlocked(fn_va: u64, buf_va: u64) needs {
 }
 
 priv fn hr_get_one_prop_unlocked(lp_iprop: u64, ul_prop_tag: u32, lpp_prop: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease
+    port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease,
+    win32_rt_base.GuestIo
 } {
     if lp_iprop == 0u64 || lpp_prop == 0u64 { return MAPI_E_INVALID_PARAMETER }
     write_null_out(lpp_prop)
@@ -277,7 +283,8 @@ priv fn hr_get_one_prop_unlocked(lp_iprop: u64, ul_prop_tag: u32, lpp_prop: u64)
 }
 
 priv fn hr_set_one_prop_unlocked(lp_iprop: u64, lp_prop: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease
+    port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease,
+    win32_rt_base.GuestIo
 } {
     if lp_iprop == 0u64 || lp_prop == 0u64 { return MAPI_E_INVALID_PARAMETER }
     let .Some(rv) = com_call_slot_unlocked(lp_iprop, 8u64, 1u64, lp_prop, 0u64, 0u64, 0u64, 0u64, 0u64) else {
@@ -287,7 +294,8 @@ priv fn hr_set_one_prop_unlocked(lp_iprop: u64, lp_prop: u64) -> i32 needs {
 }
 
 priv fn f_prop_exists_unlocked(lp_iprop: u64, ul_prop_tag: u32) -> i32 needs {
-    port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease
+    port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease,
+    win32_rt_base.GuestIo
 } {
     if lp_iprop == 0u64 { return FALSE }
     let out_va = lease_scratch_alloc(8u64)
@@ -320,7 +328,7 @@ priv fn hr_query_all_rows_unlocked(
     lp_sort_order: u64,
     crows_max: i32,
     lpp_rows: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease, win32_rt_base.GuestIo } {
     if lpp_rows == 0u64 { return MAPI_E_INVALID_PARAMETER }
     write_null_out(lpp_rows)
     if lp_table == 0u64 || crows_max < 0i32 { return MAPI_E_INVALID_PARAMETER }
@@ -420,7 +428,7 @@ priv fn hr_add_columns_ex_unlocked(
     alloc_va: u64,
     free_va: u64,
     filter_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease, win32_rt_base.GuestIo } {
     if !lease_is_valid_code_ptr(alloc_va) || !lease_is_valid_code_ptr(free_va) {
         return MAPI_E_INVALID_PARAMETER
     }
@@ -513,7 +521,7 @@ priv fn att_read_image_unlocked(
     is_stream: bool,
     backing_va: u64,
     base: u64,
-) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease } {
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease, win32_rt_base.GuestIo } {
     let sc = lease_scratch_alloc(STATSTG_SIZE)
     if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
     let stat_slot = if is_stream { 12u64 } else { 9u64 }
@@ -566,7 +574,8 @@ priv fn att_read_image_unlocked(
 }
 
 priv fn att_win_release_unlocked(wid: u32) needs {
-    port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease
+    port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Mapi32CoreStateLease.take() else { return }
     let .Some(w) = st.att_wins.remove(wid) else {
@@ -586,7 +595,8 @@ priv fn att_win_release_unlocked(wid: u32) needs {
 }
 
 priv fn att_make_attachment_unlocked(owner_va: u64, actual_va: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease
+    port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Mapi32CoreStateLease.take() else {
         com_release_unlocked(actual_va)
@@ -611,7 +621,7 @@ priv fn hr_istorage_from_stream_unlocked(
     iid_va: u64,
     flags: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease, win32_rt_base.GuestIo } {
     if !writable_ptr(out_va, 8u64) { return E_POINTER }
     write_null_out(out_va)
     let allowed = STGSTRM_CURRENT | STGSTRM_MODIFY | STGSTRM_CREATE
@@ -758,7 +768,7 @@ priv fn subtree_open_entry_unlocked(
     mdb: u64,
     eid: [u8],
     flags: u32,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease, win32_rt_base.GuestIo } {
     let sc = lease_scratch_alloc(16u64 + eid.len())
     if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
     let obj_ty_va = sc
@@ -777,7 +787,7 @@ priv fn subtree_open_entry_unlocked(
 
 priv fn subtree_get_entry_id_unlocked(
     folder: u64,
-) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease } {
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease, win32_rt_base.GuestIo } {
     let sc = lease_scratch_alloc(24u64)
     if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
     guest_wr_u32(sc, 1u32)
@@ -805,7 +815,7 @@ priv fn subtree_create_subfolder_unlocked(
     parent: u64,
     ftype: u32,
     name: str,
-) -> Result<(u64, Vec<u8>), i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease } {
+) -> Result<(u64, Vec<u8>), i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease, win32_rt_base.GuestIo } {
     let nb = str_to_bytes(name)
     let sc = lease_scratch_alloc(8u64 + nb.len() + 1u64)
     if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
@@ -833,7 +843,7 @@ priv fn hr_validate_ipm_subtree_unlocked(
     lpc_values: u64,
     lpp_values: u64,
     lpp_err: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease, win32_rt_base.GuestIo } {
     if lpp_err != 0u64 {
         if !writable_ptr(lpp_err, 8u64) { return E_INVALIDARG }
         write_null_out(lpp_err)
@@ -1021,7 +1031,7 @@ priv fn omi_forward5_unlocked(
     name: Option<str>,
     ord: u16,
     a0: u64, a1: u64, a2: u64, a3: u64, a4: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease, win32_rt_base.GuestIo } {
     let .Some(pair) = omi_resolve_proc_unlocked(name, ord) else { return E_FAIL }
     let rv = invoke_fn8_unlocked(pair.1, a0, a1, a2, a3, a4, 0u64, 0u64, 0u64)
     omi_release_in_flight_unlocked(pair.0)
@@ -1031,7 +1041,7 @@ priv fn omi_forward5_unlocked(
 priv fn hr_get_omi_providers_flags_unlocked(
     dw_flags: u64,
     lpdw_flags: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease, win32_rt_base.GuestIo } {
     let .Some(pair) = omi_resolve_proc_unlocked(.Some("HrGetOmiProvidersFlags"), 0u16) else { return E_FAIL }
     if lpdw_flags != 0u64 && !writable_ptr(lpdw_flags, 4u64) {
         omi_release_in_flight_unlocked(pair.0)
@@ -1048,7 +1058,7 @@ priv fn hr_get_omi_providers_flags_unlocked(
 
 priv fn hr_set_omi_providers_flags_invalid_unlocked(
     dw_flags: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease, win32_rt_base.GuestIo } {
     let .Some(pair) = omi_resolve_proc_unlocked(.Some("HrSetOmiProvidersFlagsInvalid"), 0u16) else { return E_FAIL }
     if !Mapi32CoreHost.is_valid_provider_proc(pair.0, pair.1) {
         omi_release_in_flight_unlocked(pair.0)
@@ -1061,7 +1071,7 @@ priv fn hr_set_omi_providers_flags_invalid_unlocked(
 
 priv fn pr_provider_init_unlocked(
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease, win32_rt_base.GuestIo } {
     let .Some(pair) = omi_resolve_proc_unlocked(.Some("PRProviderInit"), 0u16) else { return E_FAIL }
     let lpul_ver = a.arg(7u64)
     let lpp_prov = a.arg(8u64)
@@ -1084,9 +1094,20 @@ priv fn pr_provider_init_unlocked(
     match rv { .Some(v) => u32_to_hr(v), .None => E_FAIL }
 }
 
-/// Dispatch callback-invoking `mapi32` exports via `Mapi32CoreStateLease`.
+/// Dispatch callback-invoking `mapi32` exports via `Mapi32CoreStateLease` under
+/// `win32_rt_base.GuestIo.Direct`.
 pub fn try_dispatch_unlocked(va: u64, a: Win64Args) -> Mapi32CoreUnlockedResult needs {
     port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
+    }
+}
+
+/// Dispatch callback-invoking `mapi32` exports via `Mapi32CoreStateLease`,
+/// routing caller-buffer I/O through `win32_rt_base.GuestIo`.
+pub fn try_dispatch_unlocked_io(va: u64, a: Win64Args) -> Mapi32CoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease, win32_rt_base.GuestIo
 } {
     let base = DISPATCH_BASE
     let stride = DISPATCH_STRIDE

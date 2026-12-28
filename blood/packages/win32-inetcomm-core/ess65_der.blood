@@ -19,25 +19,25 @@ pub struct AllocPair {
     pub free_fn: u64
 }
 
-pub fn ess_rd_u32(base: u64, off: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+pub fn ess_rd_u32(base: u64, off: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_rd_u32(base + off) ?? 0u32
 }
 
-pub fn ess_rd_i32(base: u64, off: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn ess_rd_i32(base: u64, off: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     (guest_rd_u32(base + off) ?? 0u32).cast_signed()
 }
 
-pub fn ess_rd_u64(base: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn ess_rd_u64(base: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_rd_u64(base + off) ?? 0u64
 }
 
-pub fn ess_rd_filetime(base: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn ess_rd_filetime(base: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let lo = (guest_rd_u32(base + off) ?? 0u32).to_u64()
     let hi = (guest_rd_u32(base + off + 4u64) ?? 0u32).to_u64()
     lo | (hi << 32u64)
 }
 
-pub fn ess_read_guest_bytes(ptr_addr: u64, len: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+pub fn ess_read_guest_bytes(ptr_addr: u64, len: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if len == 0u64 { return .Ok([]) }
     if len > MAX_ESS_ENCODED_BYTES || !readable(ptr_addr, len) {
         return .Err(ERROR_INVALID_PARAMETER)
@@ -46,13 +46,13 @@ pub fn ess_read_guest_bytes(ptr_addr: u64, len: u64) -> Result<Vec<u8>, u32> nee
     .Ok(move v)
 }
 
-pub fn ess_read_guest_blob(base: u64, off: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+pub fn ess_read_guest_blob(base: u64, off: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     let cb = ess_rd_u32(base, off).to_u64()
     let pb = ess_rd_u64(base, off + 8u64)
     ess_read_guest_bytes(pb, cb)
 }
 
-pub fn ess_read_guest_cstr(ptr_addr: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+pub fn ess_read_guest_cstr(ptr_addr: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if ptr_addr == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
     let .Ok(raw) = read_cstr_checked(ptr_addr, MAX_ESS_OID_STR_LEN) else {
         return .Err(ERROR_INVALID_PARAMETER)
@@ -60,7 +60,7 @@ pub fn ess_read_guest_cstr(ptr_addr: u64) -> Result<str, u32> needs { port_guest
     .Ok(bytes_to_utf8_lossy(raw.view_of()))
 }
 
-pub fn ess_read_guest_wstr(ptr_addr: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+pub fn ess_read_guest_wstr(ptr_addr: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if ptr_addr == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
     let .Ok(units) = read_wstr_units_checked(ptr_addr, MAX_ESS_WSTR_UNITS) else {
         return .Err(ERROR_INVALID_PARAMETER)
@@ -75,7 +75,7 @@ priv fn ess_valid_cb(fn_va: u64) -> bool needs { InetCommCoreHost } {
             || InetCommCoreHost.is_callable(fn_va))
 }
 
-pub fn ess_resolve_alloc_para(para: u64) -> Result<AllocPair, u32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+pub fn ess_resolve_alloc_para(para: u64) -> Result<AllocPair, u32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if para == 0u64 {
         return .Ok(AllocPair { alloc_fn: 0u64, free_fn: 0u64 })
     }
@@ -107,7 +107,7 @@ pub fn ess_guest_alloc(
     mut st: InetCommCoreState,
     pfn_alloc: u64,
     size: u64,
-) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     let count = if size == 0u64 { 1u64 } else { size }
     if pfn_alloc != 0u64 {
         match call_fn_raw(mut st, pfn_alloc, [count]) {
@@ -126,7 +126,7 @@ pub fn ess_guest_free(
     mut st: InetCommCoreState,
     pfn_free: u64,
     mem: u64,
-) needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if mem == 0u64 { return }
     if pfn_free != 0u64 {
         let _ = call_fn_raw(mut st, pfn_free, [mem])
@@ -141,7 +141,7 @@ pub fn ess_fail_output(
     pv_out: u64,
     pcb_out: u64,
     code: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if (dw_flags & alloc_flag) != 0u32 && pv_out != 0u64 && writable(pv_out, 8u64) {
         let _ = guest_wr_u64(pv_out, 0u64)
     }
@@ -159,7 +159,7 @@ pub fn ess_finish_encode(
     p_encode_para: u64,
     pv_encoded: u64,
     pcb_encoded: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if der.len() > std.u32.MAX.to_u64() {
         return ess_fail_output(dw_flags, CRYPT_ENCODE_ALLOC_FLAG, pv_encoded, pcb_encoded, CRYPT_E_ASN1_OVERFLOW)
     }
@@ -339,7 +339,7 @@ priv fn arena_rd_u64(buf: [u8], off: u64) -> u64 {
     v
 }
 
-priv fn arena_copy_relocated(a: DecodeArena, dst: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn arena_copy_relocated(a: DecodeArena, dst: u64) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if a.buf.len() > 0u64 && !guest_write_slice(dst, a.buf.view_of()) {
         return false
     }
@@ -360,7 +360,7 @@ pub fn arena_finish(
     p_decode_para: u64,
     pv_struct_info: u64,
     pcb_struct_info: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if a.buf.len() > std.u32.MAX.to_u64() {
         return ess_fail_output(dw_flags, CRYPT_DECODE_ALLOC_FLAG, pv_struct_info, pcb_struct_info, CRYPT_E_ASN1_OVERFLOW)
     }

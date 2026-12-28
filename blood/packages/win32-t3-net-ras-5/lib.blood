@@ -288,7 +288,7 @@ pub fn NetRas5State.destroy(mut st: NetRas5State) needs { port_guest_mem.GuestMe
 // Sealed `PROT_READ` COM vtable page (122 slots, strict W^X)
 // ---------------------------------------------------------------------------
 
-priv fn wsd_ensure_vtbl_page(mut st: NetRas5State) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+priv fn wsd_ensure_vtbl_page(mut st: NetRas5State) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if st.vtbl_page_va != 0u64 {
         return .Some(st.vtbl_page_va)
     }
@@ -335,7 +335,7 @@ priv fn wsd_size_class(req: u64, ps: u64) -> Option<u64> {
     if cls >= req { .Some(cls) } else { .None }
 }
 
-priv fn wsd_alloc_aligned(mut st: NetRas5State, size: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn wsd_alloc_aligned(mut st: NetRas5State, size: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let req = if size == 0u64 { 16u64 } else { size }
     let ps = host_page_size()
     if wsd_size_class(req, ps) is .Some(cls) {
@@ -393,7 +393,7 @@ priv fn wsd_free_aligned(mut st: NetRas5State, va: u64) needs { port_guest_mem.G
     }
 }
 
-priv fn wsd_alloc_wide_z(mut st: NetRas5State, text: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn wsd_alloc_wide_z(mut st: NetRas5State, text: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = win32_rt_base.utf8_to_utf16le_z(text)
     let va = wsd_alloc_aligned(mut st, raw.len())
     if va == 0u64 { return 0u64 }
@@ -404,7 +404,7 @@ priv fn wsd_alloc_wide_z(mut st: NetRas5State, text: str) -> u64 needs { port_gu
     va
 }
 
-priv fn wsd_replace_cached_wide(mut st: NetRas5State, old_va: u64, next: Option<str>) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn wsd_replace_cached_wide(mut st: NetRas5State, old_va: u64, next: Option<str>) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if old_va != 0u64 { wsd_free_aligned(mut st, old_va) }
     match next {
         .Some(s) => wsd_alloc_wide_z(mut st, s)
@@ -416,7 +416,7 @@ priv fn wsd_spawn_com_header(
     mut st: NetRas5State,
     kind: WsdComKind,
     vtbl_base_slot: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let vpage = wsd_ensure_vtbl_page(mut st)?
     let obj_va = wsd_alloc_aligned(mut st, WSD_COM_SLOT_BYTES)
     if obj_va == 0u64 { return .None }

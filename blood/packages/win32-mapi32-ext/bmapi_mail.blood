@@ -38,7 +38,7 @@ pub fn op_bmapi_save_mail(
     _flags: u32,
     _reserved: u32,
     pbstr_msg_id: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if pbstr_msg_id == 0u64 || !span_rw(pbstr_msg_id, 8u64) { return MAPI_E_INVALID_MESSAGE }
     let budget = ByteBudget.new(MAX_MESSAGE_BYTES)
     let old_id_bstr = guest_rd_u64(pbstr_msg_id)
@@ -261,7 +261,7 @@ pub fn op_bmapi_read_mail(
     pbstr_msg_id: u64,
     flags: u32,
     _reserved: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if lpl_message == 0u64 || !span_rw(lpl_message, 8u64) { return MAPI_E_FAILURE }
     if pbstr_msg_id != 0u64 && ranges_overlap(lpl_message, 8u64, pbstr_msg_id, 8u64) {
         return MAPI_E_FAILURE
@@ -316,7 +316,7 @@ pub fn op_bmapi_get_read_mail(
     pp_recips: u64,
     pp_files: u64,
     vb_originator: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if l_message == 0u32 { return MAPI_E_INSUFFICIENT_MEMORY }
     let .Some(raw_msg) = take_read_handle(mut state, l_message) else { return MAPI_E_INVALID_MESSAGE }
     let rc = bmapi_unpack_read_mail(mut state, raw_msg, vb_msg, pp_recips, pp_files, vb_originator)
@@ -324,7 +324,7 @@ pub fn op_bmapi_get_read_mail(
     rc
 }
 
-priv fn close_opt_sa(sa: Option<SafeArrayAccess>) needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+priv fn close_opt_sa(sa: Option<SafeArrayAccess>) needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if sa is .Some(g) { g.close() }
 }
 
@@ -335,7 +335,7 @@ priv fn bmapi_unpack_read_mail(
     pp_recips: u64,
     pp_files: u64,
     vb_originator: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     let m_resv = guest_rd_u32(raw_msg)
     let m_subj = guest_rd_u64(raw_msg + 8u64)
     let m_note = guest_rd_u64(raw_msg + 16u64)
@@ -607,7 +607,7 @@ pub fn op_bmapi_find_next(
     flags: u32,
     _reserved: u32,
     pbstr_msg_id: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if pbstr_msg_id == 0u64 || !span_rw(pbstr_msg_id, 8u64) { return MAPI_E_FAILURE }
     if pbstr_msg_type != 0u64 && pbstr_msg_type != pbstr_msg_id
         && ranges_overlap(pbstr_msg_type, 8u64, pbstr_msg_id, 8u64)
@@ -689,7 +689,7 @@ pub fn op_bmapi_resolve_name(
     flags: u32,
     reserved: u32,
     vb_recip: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if vb_recip == 0u64 || !span_rw(vb_recip, VB_RECIP_SIZE) { return MAPI_E_FAILURE }
     let in_budget = ByteBudget.new(MAX_BSTR_BYTES + 1u64)
     let name_opt = match read_bstr_ansi(bstr_name, mut in_budget) {
@@ -744,7 +744,7 @@ pub fn op_bmapi_send_mail(
     files_va: u64,
     flags: u32,
     reserved: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if reserved != 0u32 { return MAPI_E_FAILURE }
     if flags != 0u32 { return MAPI_E_NOT_SUPPORTED }
     if session > 0xFFFF_FFFFu64 { return MAPI_E_INVALID_SESSION }

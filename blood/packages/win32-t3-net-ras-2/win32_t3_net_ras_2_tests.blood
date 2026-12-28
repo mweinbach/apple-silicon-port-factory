@@ -166,14 +166,14 @@ priv fn t_alloc(mut st: Win32T3NetRas2State, n: u64) -> u64 needs { port_guest_m
     p
 }
 
-priv fn t_astr(mut st: Win32T3NetRas2State, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_astr(mut st: Win32T3NetRas2State, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = encode_ansi_z(s)
     let p = t_alloc(mut st, raw.len())
     wr_bytes(p, raw.view_of())
     p
 }
 
-priv fn t_wstr(mut st: Win32T3NetRas2State, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_wstr(mut st: Win32T3NetRas2State, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = encode_wide_z(s)
     let p = t_alloc(mut st, raw.len())
     wr_bytes(p, raw.view_of())
@@ -197,6 +197,66 @@ priv fn t_call(
     r
 }
 
+priv fn t_calls_io(
+    mut st: Win32T3NetRas2State,
+    dll: str,
+    name: str,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    extra: [u64],
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
+    let .Some(id) = export_id_by_name(dll, name) else { assert false; return 0u64 }
+    let rsp = t_alloc(mut st, 0x20u64 + max_u64(extra.len(), 1u64) * 8u64)
+    for i in 0u64..extra.len() {
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20u64 + i * 8u64, extra[i])
+    }
+    let .Some(r) = dispatch_by_id_with_host_io(mut st, id, Win64Args.from_host_call(a0, a1, a2, a3, rsp)) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+priv layer SimGuestIo(sim_base: u64, sim_rw_len: u64, sim_back: u64): win32_rt_base.GuestIo needs { port_guest_mem.GuestMemSys } {
+    fn probe(addr: u64, len: u64, write: bool) -> bool {
+        let .Some(real) = sim_map(MockCfg { sim_base, sim_rw_len, sim_back }, addr, len) else { return false }
+        win32_rt_base.direct_probe_span(real, len, write)
+    }
+    fn read_into(addr: u64, mut dst: [u8]) -> bool {
+        let .Some(real) = sim_map(MockCfg { sim_base, sim_rw_len, sim_back }, addr, dst.len()) else { return false }
+        win32_rt_base.direct_read_into(real, mut dst)
+    }
+    fn write_from(addr: u64, src: [u8]) -> bool {
+        let .Some(real) = sim_map(MockCfg { sim_base, sim_rw_len, sim_back }, addr, src.len()) else { return false }
+        win32_rt_base.direct_write_from(real, src)
+    }
+    fn read_cstr_z(addr: u64, unit_bytes: u64, max_units: u64) -> Option<Vec<u8>> {
+        if (unit_bytes != 1u64 && unit_bytes != 2u64) || addr < 0x10000u64 || max_units == 0u64 { return .None }
+        if addr < sim_base || addr >= sim_base + 0x2000u64 {
+            return win32_rt_base.direct_read_cstr_z(addr, unit_bytes, max_units)
+        }
+        let out: Vec<u8> = []
+        let cur = addr
+        for _ in 0u64..max_units {
+            let .Some(real) = sim_map(MockCfg { sim_base, sim_rw_len, sim_back }, cur, unit_bytes) else { return .None }
+            let b0 = port_guest_mem.GuestMemSys.rd_u8(real)
+            if unit_bytes == 1u64 {
+                if b0 == 0u8 { return .Some(move out) }
+                out.push(b0)
+            } else {
+                let b1 = port_guest_mem.GuestMemSys.rd_u8(real + 1u64)
+                if b0 == 0u8 && b1 == 0u8 { return .Some(move out) }
+                out.push(b0)
+                out.push(b1)
+            }
+            cur += unit_bytes
+        }
+        .None
+    }
+}
+
 priv fn t_calls(
     mut st: Win32T3NetRas2State,
     dll: str,
@@ -206,7 +266,7 @@ priv fn t_calls(
     a2: u64,
     a3: u64,
     extra: [u64],
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     let .Some(id) = export_id_by_name(dll, name) else { assert false; return 0u64 }
     let rsp = t_alloc(mut st, 0x20u64 + max_u64(extra.len(), 1u64) * 8u64)
     for i in 0u64..extra.len() {
@@ -312,7 +372,7 @@ test "contract, registration, overlap, ordinals, forwarders, destroy" {
     assert ndf_t is .FnPtr(_)
 
     // Idempotent destroy and post-destroy dispatch.
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = new()?
         assert !st.is_destroyed()
         assert dispatch_va(mut st, DISPATCH_END, Win64Args {}).is_none()
@@ -324,7 +384,7 @@ test "contract, registration, overlap, ordinals, forwarders, destroy" {
 }
 
 test "dhcpcsvc6, fwpuclnt, ndfapi, netutils core paths" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = new()?
         defer st.destroy()
         provide { MockHost(MockCfg { has_ipv6: true }) } {
@@ -392,7 +452,7 @@ test "dhcpcsvc6, fwpuclnt, ndfapi, netutils core paths" {
 }
 
 test "tapi32 and wsnmp32 core paths" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = new()?
         defer st.destroy()
         provide { MockHost(MockCfg {}) } {
@@ -446,7 +506,7 @@ test "tapi32 and wsnmp32 core paths" {
 }
 
 test "mpr core, nps, cache, format, perf, retail, provider, dialogs" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = new()?
         defer st.destroy()
         provide { MockHost(MockCfg { has_loopback: true, expand_home: 1u8 }) } {
@@ -627,7 +687,7 @@ test "register_mpr_replacements registers and dispatches 13 mpr exports opt-in" 
     assert (try reg.resolve_ordinal("mpr.dll", 15u16)) == .Ok(.FnPtr(MPR_REPL_BASE + 9u64 * DISPATCH_STRIDE))
     assert (try reg.resolve_ordinal("mpr.dll", 16u16)) == .Ok(.FnPtr(MPR_REPL_BASE + 10u64 * DISPATCH_STRIDE))
 
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = new()?
         defer st.destroy()
         provide { MockHost(MockCfg {}) } {
@@ -693,7 +753,7 @@ test "register_mpr_replacements registers and dispatches 13 mpr exports opt-in" 
 }
 
 test "netutils NetpIsRemote uses host read_guest/write_guest across subpage boundary" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = new()?
         let back = t_alloc(mut st, 0x1000u64)
         let flag = t_alloc(mut st, 4u64)
@@ -705,20 +765,22 @@ test "netutils NetpIsRemote uses host read_guest/write_guest across subpage boun
         wr_u16(back + 0xFFAu64, 111u16)
         wr_u16(back + 0xFFCu64, 115u16)
         wr_u16(back + 0xFFEu64, 116u16)
-        provide { MockHost(MockCfg { sim_base, sim_rw_len: 0x1000u64, sim_back: back }) } {
-            wr_u32(flag, 0x7777_7777u32)
-            assert t_calls(mut st, "netutils.dll", "NetpIsRemote", guard - 8u64, flag, out, 32u64, [0u64]) == ERR_NOACCESS.to_u64()
-            assert rd_u32(flag) == 0x7777_7777u32
-            // Empty L"" at guard - 2 succeeds without crossing guard.
-            wr_u16(back + 0xFFEu64, 0u16)
-            assert t_calls(mut st, "netutils.dll", "NetpIsRemote", guard - 2u64, flag, out, 32u64, [0u64]) == 0u64
-            assert rd_u32(flag) == 0u32
-            // Output writes via write_guest at guard - 4 and guard - 12 succeed; guard - 10 fails.
-            let abc = t_wstr(mut st, "abc")
-            assert t_calls(mut st, "netutils.dll", "NetpIsRemote", abc, flag, guard - 10u64, 16u64, [0u64]) == ERR_NOACCESS.to_u64()
-            assert t_calls(mut st, "netutils.dll", "NetpIsRemote", abc, guard - 4u64, guard - 16u64, 16u64, [0u64]) == 0u64
-            assert rd_u32(back + 0xFFCu64) == 0xFFFF_FFFFu32
-            assert read_wide_z(back + 0xFF0u64, 16u64) == r"\\abc"
+        provide { SimGuestIo(sim_base, 0x1000u64, back) } {
+            provide { MockHost(MockCfg { sim_base, sim_rw_len: 0x1000u64, sim_back: back }) } {
+                wr_u32(flag, 0x7777_7777u32)
+                assert t_calls_io(mut st, "netutils.dll", "NetpIsRemote", guard - 8u64, flag, out, 32u64, [0u64]) == ERR_NOACCESS.to_u64()
+                assert rd_u32(flag) == 0x7777_7777u32
+                // Empty L"" at guard - 2 succeeds without crossing guard.
+                wr_u16(back + 0xFFEu64, 0u16)
+                assert t_calls_io(mut st, "netutils.dll", "NetpIsRemote", guard - 2u64, flag, out, 32u64, [0u64]) == 0u64
+                assert rd_u32(flag) == 0u32
+                // Output writes via GuestIo at guard - 4 and guard - 12 succeed; guard - 10 fails.
+                let abc = t_wstr(mut st, "abc")
+                assert t_calls_io(mut st, "netutils.dll", "NetpIsRemote", abc, flag, guard - 10u64, 16u64, [0u64]) == ERR_NOACCESS.to_u64()
+                assert t_calls_io(mut st, "netutils.dll", "NetpIsRemote", abc, guard - 4u64, guard - 16u64, 16u64, [0u64]) == 0u64
+                assert rd_u32(back + 0xFFCu64) == 0xFFFF_FFFFu32
+                assert read_wide_z(back + 0xFF0u64, 16u64) == r"\\abc"
+            }
         }
         st.destroy()
     }

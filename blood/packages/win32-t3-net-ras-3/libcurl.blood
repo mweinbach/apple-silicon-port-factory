@@ -25,7 +25,7 @@ priv fn pull_read_cb(
     read_fn: u64,
     readdata: u64,
     infilesize: i64,
-) -> ReadCbRes needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> ReadCbRes needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let chunk_cap = 16384u64
     let buf_va = state_heap_alloc(mut st, chunk_cap, false)
     if buf_va == 0u64 { return .Err(CURLE_OUT_OF_MEMORY, "Out of memory") }
@@ -61,7 +61,7 @@ priv fn invoke_buf_cb(
     fn_va: u64,
     userdata: u64,
     data: [u8],
-) -> bool needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> bool needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let va = state_heap_alloc(mut st, data.len(), false)
     if va == 0u64 { return false }
     wr_bytes(va, data)
@@ -77,7 +77,7 @@ priv fn invoke_header_cb(
     mut st: Win32T3NetRas3State,
     cb: CurlCallbackConfig,
     line: [u8],
-) -> i32 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if line.is_empty() { return CURLE_OK }
     if cb.header_fn != 0u64 {
         if !invoke_buf_cb(mut st, cb.header_fn, cb.headerdata, line) {
@@ -96,7 +96,7 @@ priv fn invoke_write_cb(
     mut st: Win32T3NetRas3State,
     cb: CurlCallbackConfig,
     data: [u8],
-) -> i32 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if data.is_empty() || cb.write_fn == 0u64 { return CURLE_OK }
     if !invoke_buf_cb(mut st, cb.write_fn, cb.writedata, data) {
         return CURLE_WRITE_ERROR
@@ -171,7 +171,7 @@ priv fn apply_outcome_easy(
     easy_id: u64,
     err_buf: u64,
     outcome: CurlTransferOutcome,
-) needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if st.curl_easy.remove(easy_id) is .Some(e) {
         e.info.size_download = outcome.size_download
         e.info.size_upload = outcome.size_upload
@@ -197,7 +197,7 @@ priv enum PrepareRes {
 priv fn prepare_curl_transfer(
     mut st: Win32T3NetRas3State,
     easy_id: u64,
-) -> PrepareRes needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> PrepareRes needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let .Some(e) = st.curl_easy.remove(easy_id) else { return .BadHandle }
     let opts = clone_curl_opts(e.opts)
     free_info_cstrs(mut st, e.info)
@@ -385,7 +385,7 @@ pub fn curl_version(mut st: Win32T3NetRas3State) -> u64 needs { port_guest_mem.G
     va
 }
 
-pub fn curl_version_info(mut st: Win32T3NetRas3State) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+pub fn curl_version_info(mut st: Win32T3NetRas3State) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if st.curl_ver_info_va != 0u64 { return st.curl_ver_info_va }
     let caps = NetRas3Host.curl_version_caps()
     let ver_s = cached_cstr(mut st, "8.7.1")
@@ -463,7 +463,7 @@ priv fn detach_easy_from_multi(
     mut st: Win32T3NetRas3State,
     multi_id: u64,
     easy_id: u64,
-) needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let .Some(m) = st.curl_multi.remove(multi_id) else { return }
     let kept: Vec<CurlMultiEntry> = []
     for i in 0u64..m.entries.len() {
@@ -501,7 +501,7 @@ priv fn detach_easy_from_multi(
 pub fn curl_easy_cleanup(
     mut st: Win32T3NetRas3State,
     easy_id: u64,
-) needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if easy_id == 0u64 { return }
     let .Some(e) = st.curl_easy.remove(easy_id) else { return }
     let attached = e.attached_multi
@@ -593,7 +593,7 @@ priv fn setopt_obj_fn_off(
     mut opts: CurlEasyOpts,
     option: i32,
     param: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let ov = param.cast_signed()
     match option {
         CURLOPT_URL => { opts.url = read_cstr_opt(param, MAX_STR_UNITS) }
@@ -676,7 +676,7 @@ priv fn setopt_obj_fn_off(
 pub fn curl_easy_setopt(
     mut st: Win32T3NetRas3State,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let .Some(e) = st.curl_easy.remove(a.rcx) else { return ret_i32(CURLE_BAD_FUNCTION_ARGUMENT) }
     let option = low_u32(a.rdx).cast_signed()
     let rc = if option < 10000i32 {
@@ -691,7 +691,7 @@ pub fn curl_easy_setopt(
 pub fn curl_easy_perform(
     mut st: Win32T3NetRas3State,
     easy_id: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let (req, cb) = match prepare_curl_transfer(mut st, easy_id) {
         .Ready(r, c) => (move r, move c)
         .Failed(code, msg, c) => {
@@ -736,7 +736,7 @@ pub fn curl_easy_perform(
 pub fn curl_easy_getinfo(
     mut st: Win32T3NetRas3State,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let out_va = a.r8
     if out_va == 0u64 { return ret_i32(CURLE_BAD_FUNCTION_ARGUMENT) }
     let info_id = low_u32(a.rdx).cast_signed()
@@ -877,7 +877,7 @@ priv fn is_unreserved_uri(b: u8) -> bool {
 pub fn curl_easy_escape(
     mut st: Win32T3NetRas3State,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let s_va = a.rdx
     let length = low_u32(a.r8).cast_signed()
     if s_va == 0u64 { return 0u64 }
@@ -910,7 +910,7 @@ pub fn curl_easy_escape(
 pub fn curl_easy_unescape(
     mut st: Win32T3NetRas3State,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let s_va = a.rdx
     let length = low_u32(a.r8).cast_signed()
     let outlen_va = a.r9
@@ -954,7 +954,7 @@ pub fn curl_easy_unescape(
 pub fn curl_slist_append(
     mut st: Win32T3NetRas3State,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let list_va = a.rcx
     let s_va = a.rdx
     let raw: Vec<u8> = if s_va == 0u64 {
@@ -992,7 +992,7 @@ pub fn curl_slist_append(
 pub fn curl_slist_free_all(
     mut st: Win32T3NetRas3State,
     list_va: u64,
-) needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let cur = list_va
     let steps = 0u64
     while cur != 0u64 && steps < 65536u64 {
@@ -1014,7 +1014,7 @@ priv fn alloc_curl_msg(
     mut st: Win32T3NetRas3State,
     easy_id: u64,
     code: i32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let va = state_heap_alloc(mut st, 24u64, true)
     if va == 0u64 { return 0u64 }
     wr_i32(va, CURLMSG_DONE)
@@ -1080,7 +1080,7 @@ pub fn curl_multi_add_handle(mut st: Win32T3NetRas3State, a: Win64Args) -> u64 {
 pub fn curl_multi_remove_handle(
     mut st: Win32T3NetRas3State,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let multi_id = a.rcx
     let easy_id = a.rdx
     if !st.curl_multi.contains(multi_id) { return ret_i32(CURLM_BAD_HANDLE) }
@@ -1101,7 +1101,7 @@ priv fn multi_finish_entry(
     idx: u64,
     easy_id: u64,
     code: i32,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     m.entries[idx].state = MULTI_STATE_DONE
     m.entries[idx].host_transfer_id = 0u64
     let msg_va = alloc_curl_msg(mut st, easy_id, code)
@@ -1111,7 +1111,7 @@ priv fn multi_finish_entry(
 pub fn curl_multi_perform(
     mut st: Win32T3NetRas3State,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let multi_id = a.rcx
     let running_va = a.rdx
     let .Some(m) = st.curl_multi.remove(multi_id) else {
@@ -1219,7 +1219,7 @@ pub fn curl_multi_wait_impl(
     mut st: Win32T3NetRas3State,
     a: Win64Args,
     is_poll: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let multi_id = a.rcx
     let extra_nfds = low_u32(a.r8)
     let timeout_ms = low_u32(a.r9).cast_signed()
@@ -1261,7 +1261,7 @@ pub fn curl_multi_wakeup(mut st: Win32T3NetRas3State, multi_id: u64) -> u64 {
 pub fn curl_multi_info_read(
     mut st: Win32T3NetRas3State,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let multi_id = a.rcx
     let rem_va = a.rdx
     let .Some(m) = st.curl_multi.remove(multi_id) else {

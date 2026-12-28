@@ -148,7 +148,7 @@ priv fn istg_open_child(
     wide_z: [u8],
     slot: u64,
     mode: u32,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     let scratch = heap_alloc_zero(mut state, wide_z.len() + 8u64)
     if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
     let out_va = scratch + wide_z.len()
@@ -172,7 +172,7 @@ priv fn istg_read_stream(
     mut state: Mapi32ExtState,
     storage_va: u64,
     wide_z: [u8],
-) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     let strm = match istg_open_child(mut state, storage_va, wide_z, 4u64, STGM_READ_EXCLUSIVE) {
         .Ok(p) => p
         .Err(e) => return .Err(e)
@@ -187,7 +187,7 @@ priv fn istg_write_stream(
     storage_va: u64,
     wide_z: [u8],
     data: [u8],
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     let strm = match istg_open_child(mut state, storage_va, wide_z, 3u64, STGM_CREATE_EXCLUSIVE) {
         .Ok(p) => p
         .Err(e) => return .Err(e)
@@ -201,7 +201,7 @@ priv fn istg_destroy_element(
     mut state: Mapi32ExtState,
     storage_va: u64,
     wide_z: [u8],
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     let scratch = heap_alloc_zero(mut state, wide_z.len())
     if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
     guest_write_bytes(scratch, wide_z)
@@ -222,7 +222,7 @@ priv struct LoadedStore {
 priv fn msg_store_load(
     mut state: Mapi32ExtState,
     storage_va: u64,
-) -> Result<LoadedStore, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> Result<LoadedStore, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     let stat_va = heap_alloc_zero(mut state, STATSTG_SIZE)
     if stat_va == 0u64 { return .Err(E_OUTOFMEMORY) }
     let sres = com_call7(mut state, storage_va, 17u64, stat_va, 1u64, 0u64, 0u64, 0u64, 0u64, 0u64)
@@ -308,7 +308,7 @@ priv fn msg_store_save(
     props: Map<u32, MessageItem>,
     prev_streams: [u32],
     commit: bool,
-) -> Result<Set<u32>, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> Result<Set<u32>, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     let keys = sorted_u32_keys(props)
     let body_len = 32u64 + 16u64 * keys.len()
     let body: Vec<u8> = Vec.with_capacity(body_len)
@@ -407,7 +407,7 @@ pub fn op_open_imsg_session(
     malloc_va: u64,
     flags: u32,
     result_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if !out_ptr_ok(result_va) || malloc_va == 0u64 { return E_INVALIDARG }
     if (flags & (0xFFFF_FFFFu32 ^ MAPI_UNICODE)) != 0u32 { return MAPI_E_UNKNOWN_FLAGS }
     let retained = match com_retain_va(mut state, malloc_va) {
@@ -430,7 +430,7 @@ pub fn op_open_imsg_session(
 pub fn op_close_imsg_session(
     mut state: Mapi32ExtState,
     session_handle: u64,
-) needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if session_handle == 0u64 || session_handle > 0xFFFF_FFFFu64 { return }
     let sid = session_handle.to_u32()
     let .Some(sess) = state.imsg_sessions.remove(sid) else { return }
@@ -458,7 +458,7 @@ pub fn op_close_imsg_session(
 pub fn op_open_imsg_on_istg(
     mut state: Mapi32ExtState,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     let session_h = a.rcx
     let alloc_fn = a.rdx
     let more_fn = a.r8
@@ -568,7 +568,7 @@ pub fn op_get_attrib_imsg_on_istg(
     obj_va: u64,
     req_va: u64,
     result_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if !out_ptr_ok(result_va) { return E_INVALIDARG }
     let mid = match lookup_active_msg(state, obj_va) {
         .Ok(id) => id
@@ -607,7 +607,7 @@ pub fn op_set_attrib_imsg_on_istg(
     req_va: u64,
     attrs_va: u64,
     results_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if results_va != 0u64 && !out_ptr_ok(results_va) { return E_INVALIDARG }
     let mid = match lookup_active_msg(state, obj_va) {
         .Ok(id) => id
@@ -657,7 +657,7 @@ priv fn dispatch_message(
     mut state: Mapi32ExtState,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     let this_va = a.rcx
     let .Some(mid) = lookup_com_obj(state, this_va, KIND_MESSAGE) else {
         return hr_ret(E_INVALIDARG)
@@ -857,7 +857,7 @@ priv fn msg_get_props(
     flags: u32,
     count_va: u64,
     result_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if !out_u32_ok(count_va) || !out_ptr_ok(result_va) { return E_INVALIDARG }
     if (flags & (0xFFFF_FFFFu32 ^ MAPI_UNICODE)) != 0u32 { return MAPI_E_UNKNOWN_FLAGS }
     let amid = match lookup_active_msg(state, this_va) {
@@ -931,7 +931,7 @@ priv fn msg_set_props(
     count: u32,
     values_va: u64,
     results_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if results_va != 0u64 && !out_ptr_ok(results_va) { return E_INVALIDARG }
     write_null_out(results_va)
     let amid = match lookup_active_msg(state, this_va) {
@@ -973,7 +973,7 @@ priv fn msg_delete_props(
     this_va: u64,
     req_va: u64,
     results_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if results_va != 0u64 && !out_ptr_ok(results_va) { return E_INVALIDARG }
     write_null_out(results_va)
     let amid = match lookup_active_msg(state, this_va) {

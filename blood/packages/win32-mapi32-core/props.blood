@@ -8,7 +8,7 @@
 /// (`HrGetOneProp`, `HrSetOneProp`, `FPropExists`, `HrQueryAllRows`).
 namespace win32_mapi32_core
 
-pub fn f_bad_rglpsz_a(lppsz: u64, ul_count: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn f_bad_rglpsz_a(lppsz: u64, ul_count: u32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ul_count == 0u32 { return FALSE }
     if lppsz == 0u64 { return TRUE }
     for i in 0u64..ul_count.to_u64() {
@@ -18,18 +18,18 @@ pub fn f_bad_rglpsz_a(lppsz: u64, ul_count: u32) -> i32 needs { port_guest_mem.G
     FALSE
 }
 
-pub fn f_bad_rglpsz_w(lppsz: u64, ul_count: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn f_bad_rglpsz_w(lppsz: u64, ul_count: u32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     f_bad_rglpsz_a(lppsz, ul_count)
 }
 
-pub fn f_bad_entry_list(lp_entry_list: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn f_bad_entry_list(lp_entry_list: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lp_entry_list == 0u64 { return TRUE }
     let c_values = guest_rd_u32(lp_entry_list)
     let lpbin = guest_rd_u64(lp_entry_list + 8u64) ?? 0u64
     f_bad_entry_list_parts(c_values, lpbin)
 }
 
-priv fn f_bad_entry_list_parts(c_values: u32, lpbin: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn f_bad_entry_list_parts(c_values: u32, lpbin: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if c_values > 0u32 && lpbin == 0u64 { return TRUE }
     for i in 0u64..c_values.to_u64() {
         let cb = guest_rd_u32(lpbin + i * SBINARY_SIZE)
@@ -39,7 +39,7 @@ priv fn f_bad_entry_list_parts(c_values: u32, lpbin: u64) -> i32 needs { port_gu
     FALSE
 }
 
-pub fn f_bad_prop(lp_prop: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+pub fn f_bad_prop(lp_prop: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lp_prop == 0u64 { return 1u32 }
     let prop = rd_raw_prop(lp_prop)
     if f_bad_prop_tag_val(prop.tag) != 0u32 { return 1u32 }
@@ -63,7 +63,7 @@ pub fn f_bad_prop(lp_prop: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
     0u32
 }
 
-pub fn f_bad_row(lp_row: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+pub fn f_bad_row(lp_row: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lp_row == 0u64 { return 1u32 }
     let c_values = guest_rd_u32(lp_row + 4u64)
     let lp_props = guest_rd_u64(lp_row + 8u64) ?? 0u64
@@ -74,7 +74,7 @@ pub fn f_bad_row(lp_row: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
     0u32
 }
 
-pub fn f_bad_row_set(lp_row_set: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn f_bad_row_set(lp_row_set: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lp_row_set == 0u64 { return TRUE }
     let c_rows = guest_rd_u32(lp_row_set)
     let rows_base = lp_row_set + 8u64
@@ -84,7 +84,7 @@ pub fn f_bad_row_set(lp_row_set: u64) -> i32 needs { port_guest_mem.GuestMemSys 
     FALSE
 }
 
-pub fn f_bad_column_set(lp_cols: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+pub fn f_bad_column_set(lp_cols: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lp_cols == 0u64 { return 1u32 }
     let c_values = guest_rd_u32(lp_cols)
     let tags = lp_cols + 4u64
@@ -95,7 +95,7 @@ pub fn f_bad_column_set(lp_cols: u64) -> u32 needs { port_guest_mem.GuestMemSys 
     0u32
 }
 
-priv fn ul_prop_size_raw(prop: RawProp) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn ul_prop_size_raw(prop: RawProp) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let ty = prop_type(prop.tag)
     let cnt = rp_bin_cb(prop)
     let mvp = rp_bin_ptr(prop)
@@ -145,7 +145,7 @@ priv fn ul_prop_size_raw(prop: RawProp) -> u32 needs { port_guest_mem.GuestMemSy
     }
 }
 
-pub fn ul_prop_size(lp_prop: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+pub fn ul_prop_size(lp_prop: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lp_prop == 0u64 { return 0u32 }
     ul_prop_size_raw(rd_raw_prop(lp_prop))
 }
@@ -156,7 +156,7 @@ pub fn prop_copy_more(
     lp_src: u64,
     lp_more: u64,
     lp_orig: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if lp_dest == 0u64 || f_bad_prop(lp_src) != 0u32 || lp_more == 0u64 {
         return MAPI_E_INVALID_PARAMETER
     }
@@ -262,7 +262,7 @@ pub fn prop_copy_more(
     sc
 }
 
-pub fn l_prop_compare_prop(lp_left: u64, lp_right: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn l_prop_compare_prop(lp_left: u64, lp_right: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lp_left == 0u64 || lp_right == 0u64 {
         if lp_left < lp_right { return -1i32 }
         if lp_left > lp_right { return 1i32 }
@@ -338,7 +338,7 @@ pub fn f_prop_compare_prop(
     lp_left: u64,
     ul_op: u32,
     lp_right: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ul_op > RELOP_RE || f_bad_prop(lp_left) != 0u32 || f_bad_prop(lp_right) != 0u32 {
         return FALSE
     }
@@ -370,7 +370,7 @@ pub fn f_prop_contains_prop(
     lp_hay: u64,
     lp_needle: u64,
     ul_fuzzy: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if f_bad_prop(lp_hay) != 0u32 || f_bad_prop(lp_needle) != 0u32 { return FALSE }
     let hay = rd_raw_prop(lp_hay)
     let needle = rd_raw_prop(lp_needle)
@@ -428,7 +428,7 @@ pub fn f_prop_contains_prop(
     FALSE
 }
 
-pub fn pprop_find_prop(lp_props: u64, c_values: u32, ul_prop_tag: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn pprop_find_prop(lp_props: u64, c_values: u32, ul_prop_tag: u32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lp_props == 0u64 || c_values == 0u32 { return 0u64 }
     let want_unspec = prop_type(ul_prop_tag) == PT_UNSPECIFIED
     let want_id = prop_id(ul_prop_tag)
@@ -443,7 +443,7 @@ pub fn pprop_find_prop(lp_props: u64, c_values: u32, ul_prop_tag: u32) -> u64 ne
     0u64
 }
 
-pub fn lp_val_find_prop(ul_prop_tag: u32, c_values: u32, lp_props: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn lp_val_find_prop(ul_prop_tag: u32, c_values: u32, lp_props: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lp_props == 0u64 || c_values == 0u32 { return 0u64 }
     let want_id = prop_id(ul_prop_tag)
     for i in 0u64..c_values.to_u64() {
@@ -456,7 +456,7 @@ pub fn lp_val_find_prop(ul_prop_tag: u32, c_values: u32, lp_props: u64) -> u64 n
 pub fn free_prows(
     mut state: Mapi32CoreState,
     lp_row_set: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if lp_row_set == 0u64 { return 0u64 }
     let c_rows = guest_rd_u32(lp_row_set)
     let rows_base = lp_row_set + 8u64
@@ -474,7 +474,7 @@ pub fn sc_count_props(
     i_count: i32,
     lp_props: u64,
     pc_bytes: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if i_count <= 0i32 || lp_props == 0u64 { return MAPI_E_INVALID_PARAMETER }
     let prop_sz: u32 = 24u32
     let total: u32 = 0u32
@@ -514,7 +514,7 @@ pub fn sc_copy_props(
     lp_props: u64,
     lp_dst: u64,
     lp_count: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lp_props == 0u64 || c_values < 0i32 || lp_dst == 0u64 {
         return MAPI_E_INVALID_PARAMETER
     }
@@ -599,7 +599,7 @@ pub fn sc_reloc_props(
     lp_old: u64,
     lp_new: u64,
     lp_count: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lp_props == 0u64 || c_values < 0i32 || lp_old == 0u64 || lp_new == 0u64 {
         return MAPI_E_INVALID_PARAMETER
     }
@@ -672,7 +672,7 @@ pub fn sc_dup_propset(
     lp_props: u64,
     lp_alloc: u64,
     lp_new_prop: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if lp_alloc == 0u64 || lp_new_prop == 0u64 { return MAPI_E_INVALID_PARAMETER }
     write_null_out(lp_new_prop)
     let cb_va = scratch_alloc(mut state, 8u64)
@@ -707,7 +707,7 @@ pub fn hr_get_one_prop(
     lp_iprop: u64,
     ul_prop_tag: u32,
     lpp_prop: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if lp_iprop == 0u64 || lpp_prop == 0u64 { return MAPI_E_INVALID_PARAMETER }
     write_null_out(lpp_prop)
     let sc = scratch_alloc(mut state, 16u64)
@@ -732,7 +732,7 @@ pub fn hr_set_one_prop(
     mut state: Mapi32CoreState,
     lp_iprop: u64,
     lp_prop: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if lp_iprop == 0u64 || lp_prop == 0u64 { return MAPI_E_INVALID_PARAMETER }
     let .Some(rv) = com_call_slot(mut state, lp_iprop, 8u64, 1u64, lp_prop, 0u64, 0u64, 0u64, 0u64, 0u64) else {
         return MAPI_E_INVALID_PARAMETER
@@ -744,7 +744,7 @@ pub fn f_prop_exists(
     mut state: Mapi32CoreState,
     lp_iprop: u64,
     ul_prop_tag: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if lp_iprop == 0u64 { return FALSE }
     let out_va = scratch_alloc(mut state, 8u64)
     if out_va == 0u64 { return FALSE }
@@ -784,7 +784,7 @@ pub fn hr_query_all_rows(
     lp_sort_order: u64,
     crows_max: i32,
     lpp_rows: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if lpp_rows == 0u64 { return MAPI_E_INVALID_PARAMETER }
     write_null_out(lpp_rows)
     if lp_table == 0u64 || crows_max < 0i32 { return MAPI_E_INVALID_PARAMETER }

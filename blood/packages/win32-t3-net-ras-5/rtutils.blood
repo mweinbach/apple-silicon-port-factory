@@ -146,7 +146,7 @@ priv fn rt_error_code_message(code: u32) -> str {
     }
 }
 
-priv fn rt_trace_register(mut st: NetRas5State, name_va: u64, flags: u32, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn rt_trace_register(mut st: NetRas5State, name_va: u64, flags: u32, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if name_va == 0u64 {
         set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
         return INVALID_TRACEID
@@ -176,7 +176,7 @@ priv fn rt_trace_deregister(mut st: NetRas5State, trace_id: u32) -> u32 {
     }
 }
 
-priv fn rt_trace_vprintf(mut st: NetRas5State, trace_id: u32, fmt_va: u64, move cur: VaCursor, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn rt_trace_vprintf(mut st: NetRas5State, trace_id: u32, fmt_va: u64, move cur: VaCursor, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if trace_id == INVALID_TRACEID || fmt_va == 0u64 { return 0u32 }
     let fmt_opt = if wide { guest_rd_wstr(fmt_va, MAX_GUEST_STR_UNITS) } else { guest_rd_cstr(fmt_va, MAX_GUEST_STR_UNITS) }
     let .Some(fmt) = fmt_opt else { return 0u32 }
@@ -185,7 +185,7 @@ priv fn rt_trace_vprintf(mut st: NetRas5State, trace_id: u32, fmt_va: u64, move 
     rt_record_trace_line(mut st, trace_id, move text)
 }
 
-priv fn rt_trace_puts(mut st: NetRas5State, trace_id: u32, str_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn rt_trace_puts(mut st: NetRas5State, trace_id: u32, str_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if trace_id == INVALID_TRACEID || str_va == 0u64 { return 0u32 }
     let s_opt = if wide { guest_rd_wstr(str_va, MAX_GUEST_STR_UNITS) } else { guest_rd_cstr(str_va, MAX_GUEST_STR_UNITS) }
     let .Some(s) = s_opt else { return 0u32 }
@@ -201,7 +201,7 @@ priv fn rt_trace_dump(
     addr_prefix: u32,
     prefix_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if trace_id == INVALID_TRACEID || bytes_va == 0u64 || byte_count == 0u32 { return 0u32 }
     let prefix = if prefix_va == 0u64 {
         ""
@@ -222,14 +222,14 @@ priv fn rt_trace_dump(
     total
 }
 
-priv fn rt_trace_get_console(st: NetRas5State, trace_id: u32, out_h_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn rt_trace_get_console(st: NetRas5State, trace_id: u32, out_h_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_h_va == 0u64 { return win32_abi_core.ERROR_INVALID_PARAMETER }
     let _ = guest_wr_u64(out_h_va, 0u64)
     if !st.rt_traces.contains(trace_id) { return win32_abi_core.ERROR_INVALID_PARAMETER }
     win32_abi_core.ERROR_NOT_SUPPORTED
 }
 
-priv fn rt_router_log_register(mut st: NetRas5State, src_va: u64, wide: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn rt_router_log_register(mut st: NetRas5State, src_va: u64, wide: bool) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if src_va == 0u64 {
         set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
         return 0u64
@@ -255,7 +255,7 @@ priv fn rt_router_log_deregister(mut st: NetRas5State, h_log: u64) {
     if h_log != 0u64 { let _ = st.rt_router_logs.remove(h_log) }
 }
 
-priv fn rt_rd_substrings(arr_va: u64, count: u32, wide: bool) -> Vec<str> needs { port_guest_mem.GuestMemSys } {
+priv fn rt_rd_substrings(arr_va: u64, count: u32, wide: bool) -> Vec<str> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let subs: Vec<str> = []
     if arr_va == 0u64 { return move subs }
     let n = if count.to_u64() > 64u64 { 64u64 } else { count.to_u64() }
@@ -277,7 +277,7 @@ priv fn rt_router_log_event(
     sub_arr_va: u64,
     error_code: u32,
     wide: bool,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let subs = rt_rd_substrings(sub_arr_va, sub_count, wide)
     rt_record_router_event(mut st, h_log, msg_id, subs.view_of(), error_code)
 }
@@ -290,7 +290,7 @@ priv fn rt_router_log_event_valist(
     fmt_va: u64,
     move cur: VaCursor,
     wide: bool,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let subs: Vec<str> = []
     if fmt_va != 0u64 {
         let fmt_opt = if wide { guest_rd_wstr(fmt_va, MAX_GUEST_STR_UNITS) } else { guest_rd_cstr(fmt_va, MAX_GUEST_STR_UNITS) }
@@ -302,7 +302,7 @@ priv fn rt_router_log_event_valist(
     rt_record_router_event(mut st, h_log, msg_id, subs.view_of(), error_code)
 }
 
-priv fn rt_router_get_error_string(code: u32, out_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+priv fn rt_router_get_error_string(code: u32, out_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return win32_abi_core.ERROR_INVALID_PARAMETER }
     let msg = rt_error_code_message(code)
     if wide {

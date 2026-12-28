@@ -101,7 +101,7 @@ priv fn write_lease_info(
     dst: u64,
     iface: Ipv6InterfaceInfo,
     now: i64,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     wr_zero(dst, DHCPV6_LEASE_INFO_SIZE)
     wr_u32(dst, iface.index)
     wr_bytes16(dst + 4u64, iface.addr)
@@ -115,7 +115,7 @@ priv fn write_lease_info(
 priv fn dhcp_capi_initialize(
     mut st: Win32T3NetRas2State,
     version_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if version_va != 0u64 && accessible(version_va, 4u64, true) {
         wr_u32(version_va, DHCPV6_CAPI_VERSION)
     }
@@ -137,7 +137,7 @@ priv fn dhcp_request_params(
     recd_params_va: u64,
     buffer_va: u64,
     p_size_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if reserved != 0u64 || p_size_va == 0u64 || recd_params_va == 0u64 {
         return ERR_INVALID_PARAMETER
     }
@@ -234,7 +234,7 @@ priv fn dhcp_is_enabled(
     st: Win32T3NetRas2State,
     adapter_name_va: u64,
     enabled_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if adapter_name_va == 0u64 || enabled_va == 0u64 || !accessible(enabled_va, 4u64, true) {
         return ERR_INVALID_PARAMETER
     }
@@ -254,7 +254,7 @@ priv fn dhcp_enable_dhcp(
     mut st: Win32T3NetRas2State,
     adapter_name_va: u64,
     enable: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if adapter_name_va == 0u64 { return ERR_INVALID_PARAMETER }
     let key = ascii_to_lower(read_wide_z(adapter_name_va, DEFAULT_MAX_STR_LEN))
     st.dhcp_enabled_adapters.insert(move key, enable != 0u32)
@@ -265,7 +265,7 @@ priv fn dhcp_query_lease_info(
     mut st: Win32T3NetRas2State,
     adapter_name_va: u64,
     lease_info_out: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if adapter_name_va == 0u64 || lease_info_out == 0u64 || !accessible(lease_info_out, 8u64, true) {
         return ERR_INVALID_PARAMETER
     }
@@ -287,7 +287,7 @@ priv fn dhcp_query_lease_info_array(
     mut st: Win32T3NetRas2State,
     count_va: u64,
     array_out: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if count_va == 0u64 || array_out == 0u64
         || !accessible(count_va, 4u64, true)
         || !accessible(array_out, 8u64, true)
@@ -318,7 +318,7 @@ priv fn dhcp_set_user_class(
     mut st: Win32T3NetRas2State,
     adapter_name_va: u64,
     class_id_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if adapter_name_va == 0u64 { return ERR_INVALID_PARAMETER }
     let key = ascii_to_lower(read_wide_z(adapter_name_va, DEFAULT_MAX_STR_LEN))
     let bytes: Vec<u8> = []
@@ -341,7 +341,7 @@ priv fn dhcp_get_user_classes(
     adapter_name_va: u64,
     count_va: u64,
     classes_out: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if adapter_name_va == 0u64 || count_va == 0u64 || !accessible(count_va, 4u64, true) {
         return ERR_INVALID_PARAMETER
     }
@@ -382,7 +382,7 @@ pub fn dispatch_dhcpcsvc6(
     mut st: Win32T3NetRas2State,
     id: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     match id {
         0u32 => ret_u32(if a.rcx == 0u64 { ERR_INVALID_PARAMETER } else { ERR_SUCCESS }) // Dhcpv6AcquireParameters
         1u32 => { dhcp_capi_cleanup(mut st); 0u64 } // Dhcpv6CApiCleanup

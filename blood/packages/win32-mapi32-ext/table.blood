@@ -74,7 +74,7 @@ priv fn validate_table_columns(columns: [u32]) -> Result<(), i32> {
 priv fn capture_table_row(
     key_tag: u32,
     row_va: u64,
-) -> Result<TableRow, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> Result<TableRow, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if row_va == 0u64 || !readable(row_va, SROW_SIZE) { return .Err(E_INVALIDARG) }
     let c_values = guest_rd_u32(row_va + 4u64)
     let lp_props = guest_rd_u64(row_va + 8u64)
@@ -96,7 +96,7 @@ priv fn capture_table_row(
 priv fn capture_table_rows(
     key_tag: u32,
     set_va: u64,
-) -> Result<Vec<TableRow>, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> Result<Vec<TableRow>, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if !readable(set_va, 8u64) { return .Err(E_INVALIDARG) }
     let n = guest_rd_u32(set_va).to_u64()
     if n > 65535u64 || !readable(set_va, 8u64 + n * SROW_SIZE) { return .Err(E_INVALIDARG) }
@@ -119,7 +119,7 @@ priv fn capture_table_rows(
 priv fn capture_table_key(
     key_tag: u32,
     prop_va: u64,
-) -> Result<MapiProp, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> Result<MapiProp, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if prop_va == 0u64 || !readable(prop_va, SPROP_VALUE_SIZE) { return .Err(E_INVALIDARG) }
     let tag = guest_rd_u32(prop_va)
     if tag != key_tag { return .Err(MAPI_E_COMPUTED) }
@@ -130,7 +130,7 @@ priv fn table_owned_row(
     mut state: Mapi32ExtState,
     alloc: MapiAllocators,
     row: TableRow,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     let root = match alloc.allocate(mut state, SROW_SIZE) {
         .Ok(p) => p
         .Err(e) => return .Err(e)
@@ -239,7 +239,7 @@ pub fn op_create_table(
     key_tag: u32,
     columns_va: u64,
     result_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if !out_ptr_ok(result_va) { return E_INVALIDARG }
     write_null_out(result_va)
     if iid_va != 0u64 {
@@ -268,7 +268,7 @@ priv fn dispatch_table_data(
     mut state: Mapi32ExtState,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     let this_va = a.rcx
     let .Some(tid) = lookup_com_obj(state, this_va, KIND_TABLE_DATA) else {
         return hr_ret(E_INVALIDARG)
@@ -493,7 +493,7 @@ priv fn ctl_string_end(
     base_va: u64,
     offset: u32,
     unicode: bool,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if offset == 0u32 { return .Ok(0u64) }
     let off = offset.to_u64()
     if off >= MAX_DT_CTL_BLOB { return .Err(E_INVALIDARG) }
@@ -511,7 +511,7 @@ priv fn serialize_dt_ctl(
     ctl_type: u32,
     ctl_va: u64,
     unicode: bool,
-) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if ctl_va == 0u64 { return .Err(E_INVALIDARG) }
     let (fixed_sz, off0, off1): (u64, u64, u64) = match ctl_type {
         0u32 | 6u32 => (8u64, 0u64, 0xFFFF_FFFFu64)   // DTCT_LABEL, DTCT_GROUPBOX
@@ -564,7 +564,7 @@ pub fn op_build_display_table(
     ul_flags: u32,
     lpp_table_va: u64,
     lpp_tbl_data_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if !out_ptr_ok(lpp_table_va) { return E_INVALIDARG }
     write_null_out(lpp_table_va)
     if lpp_tbl_data_va != 0u64 {

@@ -75,7 +75,7 @@ priv fn mcast_ipng_to_addr(raw: [u8], family: u16) -> Addr128 {
     }
 }
 
-priv fn mcast_rd_ipng(va: u64, family: u16) -> Option<Addr128> needs { port_guest_mem.GuestMemSys } {
+priv fn mcast_rd_ipng(va: u64, family: u16) -> Option<Addr128> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = guest_rd_bytes(va, 16u64)?
     .Some(mcast_ipng_to_addr(raw.view_of(), family))
 }
@@ -217,7 +217,7 @@ priv fn mcast_purge_expired(mut st: NetRas5State, now: i64) {
     st.mcast_leases = move kept
 }
 
-priv fn mcast_rd_client_uid(req_va: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+priv fn mcast_rd_client_uid(req_va: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if req_va == 0u64 || !guest_accessible(req_va, 12u64, false) { return .None }
     let ptr = guest_rd_u64(req_va)?
     let len = (guest_rd_u32(req_va + 8u64)?).to_u64()
@@ -227,7 +227,7 @@ priv fn mcast_rd_client_uid(req_va: u64) -> Option<Vec<u8>> needs { port_guest_m
     guest_rd_bytes(ptr, len)
 }
 
-priv fn mcast_rd_addr_list(family: u16, buf_va: u64, count: u64) -> Option<Vec<Addr128>> needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+priv fn mcast_rd_addr_list(family: u16, buf_va: u64, count: u64) -> Option<Vec<Addr128>> needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     let elem = mcast_family_len(family)?
     let total = checked_mul64(count, elem)?
     if count == 0u64 || buf_va == 0u64 || !guest_accessible(buf_va, total, false) { return .None }
@@ -246,7 +246,7 @@ priv fn mcast_rd_addr_list(family: u16, buf_va: u64, count: u64) -> Option<Vec<A
     .Some(move out)
 }
 
-priv fn mcast_wr_addr_list(family: u16, buf_va: u64, addrs: [Addr128]) -> bool needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+priv fn mcast_wr_addr_list(family: u16, buf_va: u64, addrs: [Addr128]) -> bool needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     let .Some(elem) = mcast_family_len(family) else { return false }
     let .Some(total) = checked_mul64(addrs.len(), elem) else { return false }
     if buf_va == 0u64 || !guest_accessible(buf_va, total, true) { return false }
@@ -336,7 +336,7 @@ priv fn mcast_allocate_from_scope(
     (win32_abi_core.ERROR_SUCCESS, move picked)
 }
 
-priv fn mcast_api_startup(mut st: NetRas5State, ver_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+priv fn mcast_api_startup(mut st: NetRas5State, ver_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if ver_va == 0u64 || !guest_accessible(ver_va, 4u64, true) { return win32_abi_core.ERROR_INVALID_PARAMETER }
     let req = guest_rd_u32(ver_va) ?? 0u32
     let _ = guest_wr_u32(ver_va, MCAST_API_CURRENT_VERSION)
@@ -358,7 +358,7 @@ priv fn mcast_api_cleanup(mut st: NetRas5State) {
     }
 }
 
-priv fn mcast_gen_uid(st: NetRas5State, req_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+priv fn mcast_gen_uid(st: NetRas5State, req_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if st.mcast_users == 0u32 { return ERR_NOT_READY }
     if req_va == 0u64 || !guest_accessible(req_va, 12u64, true) { return win32_abi_core.ERROR_INVALID_PARAMETER }
     let dst = guest_rd_u64(req_va) ?? 0u64
@@ -381,7 +381,7 @@ priv fn mcast_enumerate_scopes(
     list_va: u64,
     len_va: u64,
     cnt_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if st.mcast_users == 0u32 { return ERR_NOT_READY }
     if mcast_family_len(family).is_none()
         || len_va == 0u64 || !guest_accessible(len_va, 4u64, true)
@@ -442,7 +442,7 @@ priv fn mcast_request_address(
     ctx_va: u64,
     req_va: u64,
     resp_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if st.mcast_users == 0u32 { return ERR_NOT_READY }
     if mcast_family_len(family).is_none() { return win32_abi_core.ERROR_INVALID_PARAMETER }
     let .Some(uid) = mcast_rd_client_uid(req_id_va) else { return win32_abi_core.ERROR_INVALID_PARAMETER }
@@ -524,7 +524,7 @@ priv fn mcast_renew_address(
     req_id_va: u64,
     req_va: u64,
     resp_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if st.mcast_users == 0u32 { return ERR_NOT_READY }
     if mcast_family_len(family).is_none() { return win32_abi_core.ERROR_INVALID_PARAMETER }
     let .Some(uid) = mcast_rd_client_uid(req_id_va) else { return win32_abi_core.ERROR_INVALID_PARAMETER }
@@ -587,7 +587,7 @@ priv fn mcast_release_address(
     family: u16,
     req_id_va: u64,
     req_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if st.mcast_users == 0u32 { return ERR_NOT_READY }
     if mcast_family_len(family).is_none() { return win32_abi_core.ERROR_INVALID_PARAMETER }
     let .Some(uid) = mcast_rd_client_uid(req_id_va) else { return win32_abi_core.ERROR_INVALID_PARAMETER }

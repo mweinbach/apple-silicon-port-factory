@@ -319,7 +319,7 @@ priv fn ws_encode_frame(
 priv fn ws_parse_wire_frames(
     mut st: Win32T3NetRas1State,
     mut sess: WsSession,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     while sess.wire_in.len() >= 2u64 {
         let w = sess.wire_in.view_of()
         let b0 = w[0u64]
@@ -447,7 +447,7 @@ priv fn ws_parse_wire_frames(
 priv fn ws_read_headers(
     headers_va: u64,
     count: u32,
-) -> Result<Vec<(str, str)>, i32> needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> Result<Vec<(str, str)>, i32> needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     let n = count.to_u64()
     if n > 0u64 && headers_va == 0u64 { return .Err(E_INVALIDARG) }
     if n > WS_MAX_HEADERS { return .Err(E_INVALIDARG) }
@@ -478,7 +478,7 @@ priv fn ws_read_headers(
 priv fn ws_alloc_headers(
     mut st: Win32T3NetRas1State,
     pairs: [(str, str)],
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let n = pairs.len()
     let arr_bytes = n * 32u64
     let str_bytes: u64 = 0u64
@@ -535,7 +535,7 @@ priv fn ws_write_buf_struct(
     ptr_va: u64,
     len: u64,
     status: u16,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     wr_u64(dst_va, ptr_va)
     wr_u32(dst_va + 8u64, low_u32(len))
     wr_u16(dst_va + 12u64, status)
@@ -552,7 +552,7 @@ pub fn ws_create_handle(
     props_va: u64,
     prop_count: u32,
     out_handle_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if out_handle_va == 0u64 || !accessible_bytes(out_handle_va, 8u64, true) { return E_INVALIDARG }
     wr_u64(out_handle_va, 0u64)
     if prop_count > 0u32 && (props_va == 0u64 || !accessible_units(props_va, prop_count.to_u64(), 24u64, false)) {
@@ -651,7 +651,7 @@ pub fn ws_get_global_property(
     prop_type: u32,
     pv_value: u64,
     p_size_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if p_size_va == 0u64 || !accessible_bytes(p_size_va, 4u64, true) { return E_INVALIDARG }
     let val = match prop_type {
         WS_PROP_SUPPORTED_VERSIONS => 13u32
@@ -669,7 +669,7 @@ pub fn ws_get_global_property(
 priv fn ws_read_ansi_ptr_list(
     arr_va: u64,
     count: u32,
-) -> Result<Vec<str>, i32> needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> Result<Vec<str>, i32> needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     let n = count.to_u64()
     if (n > 0u64 && arr_va == 0u64) || n > WS_MAX_HEADERS { return .Err(E_INVALIDARG) }
     if n > 0u64 && !accessible_units(arr_va, n, 8u64, false) { return .Err(E_INVALIDARG) }
@@ -685,7 +685,7 @@ priv fn ws_read_ansi_ptr_list(
 pub fn ws_begin_client_handshake(
     mut st: Win32T3NetRas1State,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     let h_ws = a.rcx
     let sub_va = a.rdx
     let sub_cnt = low_u32(a.r8)
@@ -756,7 +756,7 @@ pub fn ws_begin_client_handshake(
 pub fn ws_end_client_handshake(
     mut st: Win32T3NetRas1State,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     let h_ws = a.rcx
     let resp_va = a.rdx
     let resp_cnt = low_u32(a.r8)
@@ -836,7 +836,7 @@ pub fn ws_end_client_handshake(
 pub fn ws_begin_server_handshake(
     mut st: Win32T3NetRas1State,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     let h_ws = a.rcx
     let sub_sel_va = a.rdx
     let req_va = a.arg(4u64)
@@ -932,7 +932,7 @@ pub fn ws_send(
     buffer_type: u32,
     p_buf_va: u64,
     context: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if h_ws == 0u64 { return E_INVALIDARG }
     let payload: Vec<u8> = []
     let close_status: u16 = 0u16
@@ -987,7 +987,7 @@ pub fn ws_receive(
     h_ws: u64,
     p_buf_va: u64,
     context: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if h_ws == 0u64 { return E_INVALIDARG }
     let c_va: u64 = 0u64
     let c_cap: u64 = 0u64
@@ -1019,7 +1019,7 @@ pub fn ws_receive(
 pub fn ws_get_action(
     mut st: Win32T3NetRas1State,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     let h_ws = a.rcx
     let queue_mask = low_u32(a.rdx)
     let bufs_va = a.r8
@@ -1205,7 +1205,7 @@ pub fn ws_complete_action(
     h_ws: u64,
     action_ctx_raw: u64,
     bytes_transferred: u32,
-) needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     let .Some(id) = ws_handle_id(h_ws) else { return }
     let .Some(ctx) = ws_handle_id(action_ctx_raw) else { return }
     let .Some(sess) = st.ws_sessions.remove(id) else { return }

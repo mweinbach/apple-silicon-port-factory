@@ -267,7 +267,7 @@ priv fn sample_scope(st: Win32T3NetRas1State, scope: u8) -> Result<u64, u32> nee
 priv fn publish_one_notify(
     req: NsiPendingNotify,
     ntstatus: u64,
-) needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if req.ov == 0u64 { return }
     if accessible_bytes(req.ov, 8u64, true) {
         wr_u64(req.ov, ntstatus)
@@ -279,7 +279,7 @@ priv fn publish_one_notify(
 priv fn complete_pending_batch(
     mut st: Win32T3NetRas1State,
     move claimed: Vec<(NsiPendingNotify, u64)>,
-) -> bool needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> bool needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if claimed.is_empty() { return false }
     let _ = st.destroyed
     for i in 0u64..claimed.len() {
@@ -292,7 +292,7 @@ priv fn complete_pending_batch(
 pub fn nsi_route_changed(
     mut st: Win32T3NetRas1State,
     restricted: bool,
-) needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     st.nsi_all_route_changes = wrap_add64(st.nsi_all_route_changes, 1u64)
     if !restricted {
         st.nsi_subset_route_changes = wrap_add64(st.nsi_subset_route_changes, 1u64)
@@ -314,7 +314,7 @@ pub fn nsi_route_changed(
 /// Poll all armed one-shot watches and complete any whose snapshot changed or errored.
 pub fn nsi_poll_one_shot_watches(
     mut st: Win32T3NetRas1State,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if st.nsi_pending_notifies.is_empty() { return 0u32 }
     let has_sample: [bool; 7] = [false; 7]
     let sample_ok: [bool; 7] = [false; 7]
@@ -361,7 +361,7 @@ pub fn nsi_cancel_io(
     device_h: u64,
     ov_va: u64,
     ex: bool,
-) -> bool needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> bool needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     let tid = effective_tid()
     let keep: Vec<NsiPendingNotify> = []
     let claimed: Vec<(NsiPendingNotify, u64)> = []
@@ -385,7 +385,7 @@ pub fn nsi_cancel_io(
 pub fn nsi_cancel_change_notification(
     mut st: Win32T3NetRas1State,
     ov_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if ov_va == 0u64 { return ERROR_NOT_FOUND }
     let keep: Vec<NsiPendingNotify> = []
     let claimed: Vec<(NsiPendingNotify, u64)> = []
@@ -430,7 +430,7 @@ priv fn arm_notify(
     scope: u8,
     ov_va: u64,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if ov_va == 0u64 {
         let route_gen = st.nsi_all_route_changes
         let baseline = match sample_scope(st, scope) {
@@ -522,7 +522,7 @@ pub fn nsi_legacy_route_change(
     out_va: u64,
     ov_va: u64,
     subset: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     let scope = if subset { SCOPE_LEGACY_SUBSET } else { SCOPE_LEGACY_ROUTES }
     let status = match nsi_sec_check_read(mut st, NSI_MOD_IPV4, NSI_IP_FORWARD_TABLE) {
         .Err(code) => code
@@ -544,7 +544,7 @@ priv fn nsi_request_impl(
     table_raw: u64,
     ov_va: u64,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     let (module, _) = match nsi_read_module_id(mod_va, false) {
         .Ok(v) => v
         .Err(e) => return e
@@ -580,7 +580,7 @@ priv fn nsi_request_impl(
 pub fn nsi_request_change_notification_ex(
     mut st: Win32T3NetRas1State,
     params_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if params_va == 0u64 { return ERROR_INVALID_PARAMETER }
     if !accessible_bytes(params_va, NSI_REQ_EX_SIZE, false) { return ERROR_NOACCESS }
     nsi_request_impl(
@@ -595,7 +595,7 @@ pub fn nsi_request_change_notification_ex(
 pub fn nsi_request_change_notification(
     mut st: Win32T3NetRas1State,
     a: Win64Args,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     nsi_request_impl(mut st, a.rdx, low_u32(a.r8).to_u64(), a.r9, a.arg(4u64))
 }
 
@@ -622,7 +622,7 @@ priv fn chg_resolve_module_table(
     module_handle: u32,
     module_va: u64,
     table: u32,
-) -> Result<u8, u32> needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> Result<u8, u32> needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if module_handle != 0u32 { return .Err(ERROR_NOT_SUPPORTED) }
     let (module, _) = match nsi_read_module_id(module_va, true) {
         .Ok(v) => v
@@ -720,7 +720,7 @@ priv fn chg_invoke_one(
     notification: u32,
     tid: u32,
     prev_depth: u32,
-) needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     st.nsi_chg_dispatch_depth = prev_depth + 1u32
     if NetRas1Host.is_valid_callback(callback) {
         let scratch = state_heap_alloc(mut st, CALLBACK_SCRATCH_BYTES, true)
@@ -765,7 +765,7 @@ priv fn dispatch_table_change(
     param_type: u32,
     param_bytes: [u8],
     param_offset: u32,
-) needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     let prev_depth = st.nsi_chg_dispatch_depth
     if prev_depth >= MAX_REENTRY_DEPTH || st.nsi_chg_active.is_empty() { return }
     let keys = st.nsi_chg_active.keys_view()
@@ -845,7 +845,7 @@ priv fn nsi_register_impl(
     comp_id: u32,
     flags: u32,
     out_handle_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if out_handle_va == 0u64 { return ERROR_INVALID_PARAMETER }
     if !accessible_bytes(out_handle_va, 8u64, true) { return ERROR_NOACCESS }
     if params_va != 0u64 && spans_overlap(out_handle_va, 8u64, params_va, NSI_REG_EX_SIZE) {
@@ -912,7 +912,7 @@ priv fn nsi_register_impl(
 pub fn nsi_register_change_notification_ex(
     mut st: Win32T3NetRas1State,
     params_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if params_va == 0u64 { return ERROR_INVALID_PARAMETER }
     if !accessible_bytes(params_va, NSI_REG_EX_SIZE, false) { return ERROR_NOACCESS }
     nsi_register_impl(
@@ -934,7 +934,7 @@ pub fn nsi_register_change_notification_ex(
 pub fn nsi_register_change_notification(
     mut st: Win32T3NetRas1State,
     a: Win64Args,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     nsi_register_impl(
         mut st,
         0u64,
@@ -958,7 +958,7 @@ priv fn nsi_deregister_impl(
     table: u32,
     raw_handle: u64,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if raw_handle == 0u64 || flags != 0u32 { return ERROR_INVALID_PARAMETER }
     let module = match chg_resolve_module_table(mod_h, mod_va, table) {
         .Ok(m) => m
@@ -982,7 +982,7 @@ priv fn nsi_deregister_impl(
 pub fn nsi_deregister_change_notification_ex(
     mut st: Win32T3NetRas1State,
     params_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if params_va == 0u64 { return ERROR_INVALID_PARAMETER }
     if !accessible_bytes(params_va, NSI_DEREG_EX_SIZE, false) { return ERROR_NOACCESS }
     nsi_deregister_impl(
@@ -1000,7 +1000,7 @@ pub fn nsi_deregister_change_notification(
     mod_va: u64,
     table: u32,
     raw_handle: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     nsi_deregister_impl(mut st, 0u32, mod_va, table, raw_handle, 0u32)
 }
 
@@ -1013,7 +1013,7 @@ pub fn nsi_notify_ipv4_unicast(
     luid: u64,
     addr: [u8; 4],
     notification: u32,
-) needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     let key = Vec.zeroed_u8(16u64)
     put_u64_le(mut key, 0u64, luid)
     put_slice(mut key, 8u64, addr)
@@ -1026,7 +1026,7 @@ pub fn nsi_notify_ipv6_unicast(
     luid: u64,
     addr: [u8; 16],
     notification: u32,
-) needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     let key = Vec.zeroed_u8(24u64)
     put_u64_le(mut key, 0u64, luid)
     put_slice(mut key, 8u64, addr)
@@ -1041,7 +1041,7 @@ priv fn dispatch_ipv4_route_chg(
     prefix_len: u8,
     next_hop: [u8; 4],
     notification: u32,
-) needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     let key = Vec.zeroed_u8(48u64)
     put_slice(mut key, 4u64, prefix)
     key[8u64] = prefix_len
@@ -1059,7 +1059,7 @@ pub fn nsi_notify_ipv4_route(
     prefix_len: u8,
     next_hop: [u8; 4],
     notification: u32,
-) needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     nsi_route_changed(mut st, false)
     dispatch_ipv4_route_chg(mut st, luid, prefix, prefix_len, next_hop, notification)
 }
@@ -1071,7 +1071,7 @@ pub fn nsi_notify_ipv4_route_restricted(
     prefix_len: u8,
     next_hop: [u8; 4],
     notification: u32,
-) needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     nsi_route_changed(mut st, true)
     dispatch_ipv4_route_chg(mut st, luid, prefix, prefix_len, next_hop, notification)
 }
@@ -1083,7 +1083,7 @@ pub fn nsi_notify_ipv6_route(
     prefix_len: u8,
     next_hop: [u8; 16],
     notification: u32,
-) needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     let key = Vec.zeroed_u8(72u64)
     put_slice(mut key, 4u64, prefix)
     key[20u64] = prefix_len
@@ -1099,7 +1099,7 @@ pub fn nsi_notify_ipv4_neighbour(
     luid: u64,
     addr: [u8; 4],
     notification: u32,
-) needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     let key = Vec.zeroed_u8(24u64)
     put_u64_le(mut key, 0u64, luid)
     put_u64_le(mut key, 8u64, luid)
@@ -1113,7 +1113,7 @@ pub fn nsi_notify_ipv6_neighbour(
     luid: u64,
     addr: [u8; 16],
     notification: u32,
-) needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     let key = Vec.zeroed_u8(32u64)
     put_u64_le(mut key, 0u64, luid)
     put_u64_le(mut key, 8u64, luid)
@@ -1127,7 +1127,7 @@ pub fn nsi_notify_ip_interface(
     ipv6: bool,
     luid: u64,
     notification: u32,
-) needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     let key = Vec.zeroed_u8(8u64)
     put_u64_le(mut key, 0u64, luid)
     let empty: [u8; 0] = []
@@ -1140,7 +1140,7 @@ pub fn nsi_notify_ndis_interface(
     luid: u64,
     admin_status: u32,
     notification: u32,
-) needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     let key = Vec.zeroed_u8(8u64)
     put_u64_le(mut key, 0u64, luid)
     let val = Vec.zeroed_u8(4u64)
@@ -1157,7 +1157,7 @@ pub fn nsi_notify_ip_compartment(
     compartment_id: u32,
     default_ttl: u32,
     notification: u32,
-) needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     let key = Vec.zeroed_u8(4u64)
     put_u32_le(mut key, 0u64, compartment_id)
     let val = Vec.zeroed_u8(4u64)

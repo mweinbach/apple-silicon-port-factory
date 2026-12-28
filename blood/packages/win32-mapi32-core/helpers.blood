@@ -153,111 +153,110 @@ priv fn valid_span_raw(addr: u64, len: u64) -> bool {
     checked_add64(addr, len - 1u64).is_some()
 }
 
-priv fn can_access(addr: u64, len: u64, write: bool) -> bool needs { Mapi32CoreHost } {
+priv fn can_access(addr: u64, len: u64, write: bool) -> bool needs { Mapi32CoreHost, win32_rt_base.GuestIo } {
     if len == 0u64 { return true }
     if !valid_span_raw(addr, len) { return false }
-    if Mapi32CoreHost.probe_memory(addr, len, write) is .Some(ok) {
-        return ok
+    if Mapi32CoreHost.probe_memory(addr, len, write) is .Some(ok) && !ok {
+        return false
     }
-    true
+    win32_rt_base.GuestIo.probe(addr, len, write)
 }
 
-priv fn readable_span(addr: u64, len: u64) -> bool needs { Mapi32CoreHost } {
+priv fn readable_span(addr: u64, len: u64) -> bool needs { Mapi32CoreHost, win32_rt_base.GuestIo } {
     len == 0u64 || (addr != 0u64 && can_access(addr, len, false))
 }
 
-priv fn writable_span(addr: u64, len: u64) -> bool needs { Mapi32CoreHost } {
+priv fn writable_span(addr: u64, len: u64) -> bool needs { Mapi32CoreHost, win32_rt_base.GuestIo } {
     len == 0u64 || (addr != 0u64 && can_access(addr, len, true))
 }
 
-priv fn readable_ptr(addr: u64, len: u64) -> bool needs { Mapi32CoreHost } {
+priv fn readable_ptr(addr: u64, len: u64) -> bool needs { Mapi32CoreHost, win32_rt_base.GuestIo } {
     addr != 0u64 && can_access(addr, len, false)
 }
 
-priv fn writable_ptr(addr: u64, len: u64) -> bool needs { Mapi32CoreHost } {
+priv fn writable_ptr(addr: u64, len: u64) -> bool needs { Mapi32CoreHost, win32_rt_base.GuestIo } {
     addr != 0u64 && can_access(addr, len, true)
 }
 
-priv fn guest_rd_u8(addr: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.rd_u8(addr)
+priv fn guest_rd_u8(addr: u64) -> u8 needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u8_io(addr) ?? 0u8
 }
 
-priv fn guest_rd_u16(addr: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.rd_u16(addr)
+priv fn guest_rd_u16(addr: u64) -> u16 needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u16_io(addr) ?? 0u16
 }
 
-priv fn guest_rd_u32(addr: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.rd_u32(addr)
+priv fn guest_rd_u32(addr: u64) -> u32 needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u32_io(addr) ?? 0u32
 }
 
-priv fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
-    if !valid_span_raw(addr, 8u64) { return .None }
-    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+priv fn guest_rd_u64(addr: u64) -> Option<u64> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u64_io(addr)
 }
 
-priv fn guest_wr_u8(addr: u64, v: u8) needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.wr_u8(addr, v)
+priv fn guest_wr_u8(addr: u64, v: u8) needs { win32_rt_base.GuestIo } {
+    let _ = win32_rt_base.wr_u8_io(addr, v)
 }
 
-priv fn guest_wr_u16(addr: u64, v: u16) needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.wr_u16(addr, v)
+priv fn guest_wr_u16(addr: u64, v: u16) needs { win32_rt_base.GuestIo } {
+    let _ = win32_rt_base.wr_u16_io(addr, v)
 }
 
-priv fn guest_wr_u32(addr: u64, v: u32) needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.wr_u32(addr, v)
+priv fn guest_wr_u32(addr: u64, v: u32) needs { win32_rt_base.GuestIo } {
+    let _ = win32_rt_base.wr_u32_io(addr, v)
 }
 
-priv fn guest_wr_u64(addr: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.wr_u64(addr, v)
+priv fn guest_wr_u64(addr: u64, v: u64) needs { win32_rt_base.GuestIo } {
+    let _ = win32_rt_base.wr_u64_io(addr, v)
 }
 
-priv fn write_null_out(out_va: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn write_null_out(out_va: u64) needs { win32_rt_base.GuestIo } {
     if out_va != 0u64 {
         guest_wr_u64(out_va, 0u64)
     }
 }
 
-priv fn guest_copy(dst: u64, src: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
-    if len > 0u64 && dst != 0u64 && src != 0u64 {
-        let _ = (try port_guest_mem.copy(dst, src, len)).is_ok()
+priv fn guest_copy(dst: u64, src: u64, len: u64) needs { win32_rt_base.GuestIo } {
+    if len == 0u64 || dst == 0u64 || src == 0u64 || dst == src { return }
+    if !valid_span_raw(dst, len) || !valid_span_raw(src, len) { return }
+    if !win32_rt_base.GuestIo.probe(dst, len, true) || !win32_rt_base.GuestIo.probe(src, len, false) { return }
+    let backward = dst > src && (dst - src) < len
+    let tmp: [u8; 4096] = [0u8; 4096]
+    let rem = len
+    let off: u64 = 0u64
+    while rem > 0u64 {
+        let step = if rem > 4096u64 { 4096u64 } else { rem }
+        let cur = if backward { rem - step } else { off }
+        if !win32_rt_base.GuestIo.read_into(src + cur, mut tmp[0u64..step]) { return }
+        if !win32_rt_base.GuestIo.write_from(dst + cur, tmp[0u64..step]) { return }
+        off += step
+        rem -= step
     }
 }
 
-priv fn guest_zero(dst: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
-    if len > 0u64 && dst != 0u64 {
-        let _ = (try port_guest_mem.zero(dst, len)).is_ok()
-    }
+priv fn guest_zero(dst: u64, len: u64) needs { win32_rt_base.GuestIo } {
+    let _ = win32_rt_base.zero_io(dst, len)
 }
 
-priv fn guest_read_vec(src: u64, len: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys } {
-    if len == 0u64 || src == 0u64 { return [] }
-    let out: Vec<u8> = Vec.with_capacity(len)
-    for _ in 0u64..len { out.push(0u8) }
-    let _ = (try port_guest_mem.read_into(src, mut out)).is_ok()
-    out
+priv fn guest_read_vec(src: u64, len: u64) -> Vec<u8> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.read_bytes_io(src, len) ?? []
 }
 
-priv fn guest_write_slice(dst: u64, src: [u8]) needs { port_guest_mem.GuestMemSys } {
-    if src.len() > 0u64 && dst != 0u64 {
-        let _ = (try port_guest_mem.write_from(dst, src)).is_ok()
-    }
+priv fn guest_write_slice(dst: u64, src: [u8]) needs { win32_rt_base.GuestIo } {
+    let _ = win32_rt_base.write_bytes_io(dst, src)
 }
 
-priv fn guest_read_guid(addr: u64) -> Option<port_bytes.Guid> needs { port_guest_mem.GuestMemSys } {
+priv fn guest_read_guid(addr: u64) -> Option<port_bytes.Guid> needs { win32_rt_base.GuestIo } {
     if !valid_span_raw(addr, 16u64) { return .None }
     let raw: [u8; 16] = [0u8; 16]
-    for i in 0u64..16u64 {
-        raw[i] = guest_rd_u8(addr + i)
-    }
+    if !win32_rt_base.GuestIo.read_into(addr, mut raw) { return .None }
     .Some(port_bytes.Guid.from_le_bytes(raw))
 }
 
-priv fn guest_write_guid(addr: u64, g: port_bytes.Guid) needs { port_guest_mem.GuestMemSys } {
+priv fn guest_write_guid(addr: u64, g: port_bytes.Guid) needs { win32_rt_base.GuestIo } {
     if addr == 0u64 { return }
     let raw = g.to_le_bytes()
-    for i in 0u64..16u64 {
-        guest_wr_u8(addr + i, raw[i])
-    }
+    let _ = win32_rt_base.write_bytes_io(addr, raw)
 }
 
 priv fn rd_u16_le(b: [u8], off: u64) -> u16 {
@@ -322,7 +321,7 @@ priv fn bytes_slice(b: [u8], start: u64, end: u64) -> Vec<u8> {
 // Strings, terminated reads, ASCII case folding, CP1252, UTF-16, hex, GUID
 // ---------------------------------------------------------------------------
 
-priv fn cstr_len_raw(p: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn cstr_len_raw(p: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if p == 0u64 { return 0u64 }
     let n: u64 = 0u64
     while guest_rd_u8(p + n) != 0u8 {
@@ -331,7 +330,7 @@ priv fn cstr_len_raw(p: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
     n
 }
 
-priv fn wstr_len_raw(p: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn wstr_len_raw(p: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if p == 0u64 { return 0u64 }
     let n: u64 = 0u64
     while guest_rd_u16(p + n * 2u64) != 0u16 {
@@ -342,7 +341,7 @@ priv fn wstr_len_raw(p: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
 
 /// Read up to `max_bytes` non-NUL bytes from `addr`, probing page chunks.
 /// Returns `.None` on unmapped memory, null, overflow, or missing NUL.
-priv fn read_terminated_u8(addr: u64, max_bytes: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+priv fn read_terminated_u8(addr: u64, max_bytes: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if addr == 0u64 { return .None }
     let out: Vec<u8> = []
     let cur = addr
@@ -366,7 +365,7 @@ priv fn read_terminated_u8(addr: u64, max_bytes: u64) -> Option<Vec<u8>> needs {
 }
 
 /// Read up to `max_units` non-NUL UTF-16LE code units as raw LE bytes (`2 * len`).
-priv fn read_terminated_u16_bytes(addr: u64, max_units: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+priv fn read_terminated_u16_bytes(addr: u64, max_units: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if addr == 0u64 { return .None }
     let out: Vec<u8> = []
     let cur = addr
@@ -391,18 +390,18 @@ priv fn read_terminated_u16_bytes(addr: u64, max_units: u64) -> Option<Vec<u8>> 
     .None
 }
 
-priv fn read_ansi_opt(p: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+priv fn read_ansi_opt(p: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if p == 0u64 { return .Some([]) }
     read_terminated_u8(p, MAX_FIELD_BYTES)
 }
 
-priv fn read_ansi_raw(p: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys } {
+priv fn read_ansi_raw(p: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if p == 0u64 { return [] }
     let n = cstr_len_raw(p)
     guest_read_vec(p, n)
 }
 
-priv fn read_wide_units_raw(p: u64) -> Vec<u16> needs { port_guest_mem.GuestMemSys } {
+priv fn read_wide_units_raw(p: u64) -> Vec<u16> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if p == 0u64 { return [] }
     let n = wstr_len_raw(p)
     let out: Vec<u16> = Vec.with_capacity(n)
@@ -739,7 +738,7 @@ priv fn parse_i32_auto(s: str) -> Option<i32> {
     .Some(v.to_i32())
 }
 
-priv fn cmp_ansi_raw(a: u64, b: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn cmp_ansi_raw(a: u64, b: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if a == b { return 0i32 }
     if a == 0u64 { return -1i32 }
     if b == 0u64 { return 1i32 }
@@ -753,7 +752,7 @@ priv fn cmp_ansi_raw(a: u64, b: u64) -> i32 needs { port_guest_mem.GuestMemSys }
     }
 }
 
-priv fn cmp_wide_raw(a: u64, b: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn cmp_wide_raw(a: u64, b: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if a == b { return 0i32 }
     if a == 0u64 { return -1i32 }
     if b == 0u64 { return 1i32 }
@@ -790,7 +789,7 @@ priv fn raw_prop_zero(tag: u32) -> RawProp {
     RawProp { tag, pad: 0u32, val_lo: 0u64, val_hi: 0u64 }
 }
 
-priv fn rd_raw_prop(addr: u64) -> RawProp needs { port_guest_mem.GuestMemSys } {
+priv fn rd_raw_prop(addr: u64) -> RawProp needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     RawProp {
         tag: guest_rd_u32(addr)
         pad: guest_rd_u32(addr + 4u64)
@@ -799,7 +798,7 @@ priv fn rd_raw_prop(addr: u64) -> RawProp needs { port_guest_mem.GuestMemSys } {
     }
 }
 
-priv fn wr_raw_prop(addr: u64, p: RawProp) needs { port_guest_mem.GuestMemSys } {
+priv fn wr_raw_prop(addr: u64, p: RawProp) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_wr_u32(addr, p.tag)
     guest_wr_u32(addr + 4u64, p.pad)
     guest_wr_u64(addr + 8u64, p.val_lo)
@@ -837,21 +836,21 @@ priv fn rp_error(req_tag: u32, hr: i32) -> RawProp {
 // Linked MAPI buffer builder (MAPIAllocateBuffer + MAPIAllocateMore)
 // ---------------------------------------------------------------------------
 
-priv fn mbuf_new_zeroed(mut state: Mapi32CoreState, bytes: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+priv fn mbuf_new_zeroed(mut state: Mapi32CoreState, bytes: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if bytes > 0xFFFF_FFFFu64 { return .None }
     let .Ok(p) = mapi_alloc_buf_inner(mut state, bytes.to_u32()) else { return .None }
     guest_zero(p, if bytes == 0u64 { 1u64 } else { bytes })
     .Some(p)
 }
 
-priv fn mbuf_more_zeroed(mut state: Mapi32CoreState, root: u64, bytes: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+priv fn mbuf_more_zeroed(mut state: Mapi32CoreState, root: u64, bytes: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if bytes > 0xFFFF_FFFFu64 { return .None }
     let .Ok(p) = mapi_alloc_more_inner(mut state, bytes.to_u32(), root) else { return .None }
     guest_zero(p, if bytes == 0u64 { 1u64 } else { bytes })
     .Some(p)
 }
 
-priv fn mbuf_more_cstr(mut state: Mapi32CoreState, root: u64, raw: [u8]) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+priv fn mbuf_more_cstr(mut state: Mapi32CoreState, root: u64, raw: [u8]) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     let .Some(len) = checked_add64(raw.len(), 1u64) else { return .None }
     let .Some(p) = mbuf_more_zeroed(mut state, root, len) else { return .None }
     guest_write_slice(p, raw)
@@ -859,12 +858,12 @@ priv fn mbuf_more_cstr(mut state: Mapi32CoreState, root: u64, raw: [u8]) -> Opti
     .Some(p)
 }
 
-priv fn mbuf_more_str(mut state: Mapi32CoreState, root: u64, s: str) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+priv fn mbuf_more_str(mut state: Mapi32CoreState, root: u64, s: str) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     let b = str_to_bytes(s)
     mbuf_more_cstr(mut state, root, b)
 }
 
-priv fn mbuf_more_wstr(mut state: Mapi32CoreState, root: u64, s: str) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+priv fn mbuf_more_wstr(mut state: Mapi32CoreState, root: u64, s: str) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     let units = str_to_utf16_le_z(s)
     let .Some(len) = checked_mul64(units.len(), 2u64) else { return .None }
     let .Some(p) = mbuf_more_zeroed(mut state, root, len) else { return .None }
@@ -874,11 +873,11 @@ priv fn mbuf_more_wstr(mut state: Mapi32CoreState, root: u64, s: str) -> Option<
     .Some(p)
 }
 
-priv fn mbuf_more_tstr(mut state: Mapi32CoreState, root: u64, s: str, unicode: bool) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+priv fn mbuf_more_tstr(mut state: Mapi32CoreState, root: u64, s: str, unicode: bool) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if unicode { mbuf_more_wstr(mut state, root, s) } else { mbuf_more_str(mut state, root, s) }
 }
 
-priv fn mbuf_more_bytes(mut state: Mapi32CoreState, root: u64, raw: [u8]) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+priv fn mbuf_more_bytes(mut state: Mapi32CoreState, root: u64, raw: [u8]) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     let .Some(p) = mbuf_more_zeroed(mut state, root, raw.len()) else { return .None }
     guest_write_slice(p, raw)
     .Some(p)
@@ -915,7 +914,7 @@ priv fn invoke_fn8(
     fn_va: u64,
     a0: u64, a1: u64, a2: u64, a3: u64,
     a4: u64, a5: u64, a6: u64, a7: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if fn_va == 0u64 || state.destroyed || state.call_depth >= MAX_CALL_DEPTH { return .None }
     state.call_depth += 1u32
     let res = if is_dispatch_va_at(state.dispatch_base, state.dispatch_stride, fn_va) {
@@ -926,12 +925,12 @@ priv fn invoke_fn8(
             guest_wr_u64(stack_va + 16u64, a6)
             guest_wr_u64(stack_va + 24u64, a7)
             let args = Win64Args { rcx: a0, rdx: a1, r8: a2, r9: a3, stack_args_va: stack_va }
-            let r = dispatch_va_at_with_host(mut state, state.dispatch_base, state.dispatch_stride, fn_va, args)
+            let r = dispatch_va_at_with_host_io(mut state, state.dispatch_base, state.dispatch_stride, fn_va, args)
             scratch_free(mut state, stack_va)
             r
         } else {
             let args = Win64Args { rcx: a0, rdx: a1, r8: a2, r9: a3, stack_args_va: 0u64 }
-            dispatch_va_at_with_host(mut state, state.dispatch_base, state.dispatch_stride, fn_va, args)
+            dispatch_va_at_with_host_io(mut state, state.dispatch_base, state.dispatch_stride, fn_va, args)
         }
     } else {
         Mapi32CoreHost.call_guest8(fn_va, a0, a1, a2, a3, a4, a5, a6, a7)
@@ -945,7 +944,7 @@ priv fn invoke_fn9(
     fn_va: u64,
     a0: u64, a1: u64, a2: u64, a3: u64,
     a4: u64, a5: u64, a6: u64, a7: u64, a8: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if fn_va == 0u64 || state.destroyed || state.call_depth >= MAX_CALL_DEPTH { return .None }
     state.call_depth += 1u32
     let res = if is_dispatch_va_at(state.dispatch_base, state.dispatch_stride, fn_va) {
@@ -957,7 +956,7 @@ priv fn invoke_fn9(
             guest_wr_u64(stack_va + 24u64, a7)
             guest_wr_u64(stack_va + 32u64, a8)
             let args = Win64Args { rcx: a0, rdx: a1, r8: a2, r9: a3, stack_args_va: stack_va }
-            let r = dispatch_va_at_with_host(mut state, state.dispatch_base, state.dispatch_stride, fn_va, args)
+            let r = dispatch_va_at_with_host_io(mut state, state.dispatch_base, state.dispatch_stride, fn_va, args)
             scratch_free(mut state, stack_va)
             r
         } else {
@@ -971,7 +970,7 @@ priv fn invoke_fn9(
 }
 
 /// Checked COM vtable slot resolution (`combase::interface::method` equivalent).
-priv fn com_method_checked(state: Mapi32CoreState, obj: u64, slot: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+priv fn com_method_checked(state: Mapi32CoreState, obj: u64, slot: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if obj == 0u64 || !readable_ptr(obj, 8u64) { return .Err(E_INVALIDARG) }
     let .Some(vtbl) = guest_rd_u64(obj) else { return .Err(E_INVALIDARG) }
     if vtbl == 0u64 { return .Err(E_INVALIDARG) }
@@ -989,7 +988,7 @@ priv fn com_call_slot(
     obj: u64,
     slot: u64,
     a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if obj == 0u64 || !readable_ptr(obj, 8u64) { return .None }
     let .Some(vtbl) = guest_rd_u64(obj) else { return .None }
     if vtbl == 0u64 { return .None }
@@ -1001,12 +1000,12 @@ priv fn com_call_slot(
     invoke_fn8(mut state, m, obj, a0, a1, a2, a3, a4, a5, a6)
 }
 
-priv fn com_call_add_ref(mut state: Mapi32CoreState, obj: u64) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+priv fn com_call_add_ref(mut state: Mapi32CoreState, obj: u64) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     let .Some(r) = com_call_slot(mut state, obj, 1u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) else { return 0u32 }
     low_u32(r)
 }
 
-priv fn com_call_release(mut state: Mapi32CoreState, obj: u64) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+priv fn com_call_release(mut state: Mapi32CoreState, obj: u64) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if obj == 0u64 { return 0u32 }
     let .Some(r) = com_call_slot(mut state, obj, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) else { return 0u32 }
     low_u32(r)
@@ -1041,7 +1040,7 @@ priv fn call_alloc_buf_cb(
     mut state: Mapi32CoreState,
     fn_va: u64,
     cb: u32,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if fn_va == 0u64 { return .Err(MAPI_E_INVALID_PARAMETER) }
     if is_builtin_alloc_buf(state, fn_va)
         || is_host_builtin_alloc_va(fn_va, "MAPIAllocateBuffer", "MAPIAllocateBuffer@8")
@@ -1065,7 +1064,7 @@ priv fn call_alloc_more_cb(
     fn_va: u64,
     cb: u32,
     orig: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if fn_va == 0u64 { return .Err(MAPI_E_INVALID_PARAMETER) }
     if is_builtin_alloc_more(state, fn_va)
         || is_host_builtin_alloc_va(fn_va, "MAPIAllocateMore", "MAPIAllocateMore@12")
@@ -1088,7 +1087,7 @@ priv fn call_free_buf_cb(
     mut state: Mapi32CoreState,
     fn_va: u64,
     buf_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if fn_va == 0u64 || buf_va == 0u64 { return 0u32 }
     if is_builtin_free_buf(state, fn_va)
         || is_host_builtin_alloc_va(fn_va, "MAPIFreeBuffer", "MAPIFreeBuffer@4")

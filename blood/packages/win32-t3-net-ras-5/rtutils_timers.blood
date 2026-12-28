@@ -77,7 +77,7 @@ priv fn wt_compute_due(raw_time: i64) -> u64 needs { NetRas5Host } {
     checked_add64(now, nanos) ?? std.u64.MAX
 }
 
-priv fn wt_copy_context(ctx: u64, sz: u32) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+priv fn wt_copy_context(ctx: u64, sz: u32) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if sz == 0u32 || ctx == 0u64 { return .Some((ctx, 0u64)) }
     let len = sz.to_u64()
     if len > MAX_CONTEXT_COPY || !guest_accessible(ctx, len, false) { return .None }
@@ -91,12 +91,12 @@ priv fn wt_copy_context(ctx: u64, sz: u32) -> Option<(u64, u64)> needs { port_gu
     .Some((copy, copy))
 }
 
-priv fn wt_init_list_head(head_va: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn wt_init_list_head(head_va: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_wr_u64(head_va, head_va)
     let _ = guest_wr_u64(head_va + 8u64, head_va)
 }
 
-priv fn wt_walk_list(head_va: u64, link_off: u64) -> Option<Vec<u64>> needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+priv fn wt_walk_list(head_va: u64, link_off: u64) -> Option<Vec<u64>> needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if head_va == 0u64 { return .Some([]) }
     if !guest_accessible(head_va, 16u64, false) { return .None }
     let out: Vec<u64> = []
@@ -123,7 +123,7 @@ priv fn wt_next_id(mut st: NetRas5State) -> u32 {
 /// `NetRas5Host.now_unix_nanos` / `wait_for_single_object(..., 0)` and queue
 /// expired/signaled callbacks via `NetRas5Host.queue_user_work`.
 /// Returns the number of callbacks queued.
-pub fn poll_wait_timers_and_events(mut st: NetRas5State) -> u64 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+pub fn poll_wait_timers_and_events(mut st: NetRas5State) -> u64 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     let jobs: Vec<(u64, u64)> = []
     let now = wt_now_nanos()
 
@@ -176,7 +176,7 @@ priv fn wt_create_timer(
     ctx_va: u64,
     ctx_sz: u32,
     run_in_server: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if fn_va == 0u64 || !NetRas5Host.valid_callback(fn_va) {
         set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
         return 0u64
@@ -210,7 +210,7 @@ priv fn wt_create_timer(
     mem
 }
 
-priv fn wt_update_timer(mut st: NetRas5State, pte: u64, time_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+priv fn wt_update_timer(mut st: NetRas5State, pte: u64, time_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if pte == 0u64 || time_va == 0u64 || !guest_accessible(time_va, 8u64, false) {
         return win32_abi_core.ERROR_INVALID_PARAMETER
     }
@@ -246,7 +246,7 @@ priv fn wt_create_event(
     ctx_va: u64,
     ctx_sz: u32,
     run_in_server: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if fn_va != 0u64 && !NetRas5Host.valid_callback(fn_va) {
         set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
         return 0u64
@@ -304,7 +304,7 @@ priv fn wt_create_event_binding(
     ctx_va: u64,
     ctx_sz: u32,
     run_in_server: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if pee == 0u64 || fn_va == 0u64 || !NetRas5Host.valid_callback(fn_va) {
         set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
         return 0u64
@@ -356,7 +356,7 @@ priv fn wt_register_event_binding(mut st: NetRas5State, pwi: u64) -> u32 needs {
     win32_abi_core.ERROR_SUCCESS
 }
 
-priv fn wt_deregister_event_binding(mut st: NetRas5State, pwi: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+priv fn wt_deregister_event_binding(mut st: NetRas5State, pwi: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if pwi == 0u64 { return win32_abi_core.ERROR_INVALID_PARAMETER }
     let .Some(rec) = st.rt_bindings.remove(pwi) else { return win32_abi_core.ERROR_INVALID_PARAMETER }
     if st.rt_events.remove(rec.event_ptr) is .Some(ev) {
@@ -389,7 +389,7 @@ priv fn wt_free_event(mut st: NetRas5State, pee: u64) needs { NetRas5Host } {
     NetRas5Host.rtutils_notify_waiter()
 }
 
-priv fn wt_register_events_timers(mut st: NetRas5State, ev_list: u64, tm_list: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+priv fn wt_register_events_timers(mut st: NetRas5State, ev_list: u64, tm_list: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     let .Some(events) = wt_walk_list(ev_list, WT_EVENT_LINKS_OFF) else { return win32_abi_core.ERROR_INVALID_PARAMETER }
     let .Some(timers) = wt_walk_list(tm_list, WT_TIMER_LINKS_OFF) else { return win32_abi_core.ERROR_INVALID_PARAMETER }
     for ep in events { if !st.rt_events.contains(ep) { return win32_abi_core.ERROR_INVALID_PARAMETER } }
@@ -420,7 +420,7 @@ priv fn wt_register_events_timers(mut st: NetRas5State, ev_list: u64, tm_list: u
     win32_abi_core.ERROR_SUCCESS
 }
 
-priv fn wt_deregister_events_timers(mut st: NetRas5State, ev_list: u64, tm_list: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+priv fn wt_deregister_events_timers(mut st: NetRas5State, ev_list: u64, tm_list: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     let .Some(events) = wt_walk_list(ev_list, WT_EVENT_LINKS_OFF) else { return win32_abi_core.ERROR_INVALID_PARAMETER }
     let .Some(timers) = wt_walk_list(tm_list, WT_TIMER_LINKS_OFF) else { return win32_abi_core.ERROR_INVALID_PARAMETER }
     for ep in events {
@@ -480,7 +480,7 @@ priv fn wt_mpr_setup_protocol_enum(
     transport_id: u32,
     out_buf_va: u64,
     out_cnt_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if out_buf_va == 0u64 || out_cnt_va == 0u64
         || !guest_accessible(out_buf_va, 8u64, true)
         || !guest_accessible(out_cnt_va, 4u64, true)
@@ -520,8 +520,8 @@ priv fn wt_mpr_setup_protocol_enum(
         let base = mem + i * MPR_PROTOCOL_0_SIZE
         let rec = entries[i]
         let _ = guest_wr_u32(base, rec.proto_id)
-        let _ = (try win32_rt_base.write_wstr_u16_trunc(base + 4u64, 41u64, rec.title)).is_ok()
-        let _ = (try win32_rt_base.write_wstr_u16_trunc(base + 86u64, 49u64, rec.dll_name)).is_ok()
+        let _ = guest_write_wstr_trunc(base + 4u64, 41u64, rec.title)
+        let _ = guest_write_wstr_trunc(base + 86u64, 49u64, rec.dll_name)
     }
     let _ = guest_wr_u64(out_buf_va, mem)
     let _ = guest_wr_u32(out_cnt_va, entries.len().to_u32())

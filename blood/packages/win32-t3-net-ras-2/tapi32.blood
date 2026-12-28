@@ -134,7 +134,7 @@ priv fn tapi_line_init(
     lph_va: u64,
     name_va: u64,
     ndevs_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if lph_va == 0u64 || ndevs_va == 0u64 || !accessible(lph_va, 8u64, true) || !accessible(ndevs_va, 4u64, true) {
         return LINEERR_INVALPOINTER
     }
@@ -156,7 +156,7 @@ priv fn tapi_line_init_ex(
     ver_va: u64,
     params_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if lph_va == 0u64 || ndevs_va == 0u64 || ver_va == 0u64 || params_va == 0u64
         || !accessible(lph_va, 8u64, true)
         || !accessible(ndevs_va, 4u64, true)
@@ -226,7 +226,7 @@ priv fn tapi_line_get_dev_caps(
     dev_id: u32,
     caps_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if caps_va == 0u64 || !accessible(caps_va, 4u64, false) { return LINEERR_INVALPOINTER }
     let .Some(ak) = tapi_key(h_app) else { return LINEERR_INVALAPPHANDLE }
     if !st.tapi_line_apps.contains(ak) { return LINEERR_INVALAPPHANDLE }
@@ -272,7 +272,7 @@ priv fn tapi_line_open(
     lph_line: u64,
     cb_inst: u64,
     media_modes: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if lph_line == 0u64 || !accessible(lph_line, 8u64, true) { return LINEERR_INVALPOINTER }
     if dev_id >= VIRTUAL_LINE_COUNT { return LINEERR_BADDEVICEID }
     let .Some(ak) = tapi_key(h_app) else { return LINEERR_INVALAPPHANDLE }
@@ -291,7 +291,7 @@ priv fn tapi_line_make_call(
     lph_call: u64,
     dest_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if lph_call == 0u64 || !accessible(lph_call, 8u64, true) { return LINEERR_INVALPOINTER }
     let .Some(lk) = tapi_key(h_line) else { return LINEERR_INVALLINEHANDLE }
     let .Some(line) = st.tapi_lines.get_cloned(lk) else { return LINEERR_INVALLINEHANDLE }
@@ -345,7 +345,7 @@ priv fn tapi_line_get_message(
     mut st: Win32T3NetRas2State,
     h_app: u64,
     msg_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if msg_va == 0u64 || !accessible(msg_va, LINEMESSAGE_SIZE, true) { return LINEERR_INVALPOINTER }
     let .Some(ak) = tapi_key(h_app) else { return LINEERR_INVALAPPHANDLE }
     let .Some(app) = st.tapi_line_apps.remove(ak) else { return LINEERR_INVALAPPHANDLE }
@@ -449,7 +449,7 @@ priv fn tapi_translate_address(
     addr_va: u64,
     out_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !accessible(out_va, 4u64, false) { return LINEERR_INVALPOINTER }
     if addr_va == 0u64 { return LINEERR_INVALADDRESS }
     let total = rd_u32(out_va).to_u64()
@@ -494,7 +494,7 @@ priv fn tapi_get_translate_caps(
     h_app: u64,
     caps_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if caps_va == 0u64 || !accessible(caps_va, 4u64, false) { return LINEERR_INVALPOINTER }
     let total = rd_u32(caps_va).to_u64()
     if total < LINETRANSLATECAPS_SIZE { return LINEERR_STRUCTURETOOSMALL }
@@ -567,7 +567,7 @@ priv fn tapi_get_country(
     country_id: u32,
     list_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if list_va == 0u64 || !accessible(list_va, 4u64, false) { return LINEERR_INVALPOINTER }
     let total = rd_u32(list_va).to_u64()
     if total < LINECOUNTRYLIST_SIZE { return LINEERR_STRUCTURETOOSMALL }
@@ -627,7 +627,7 @@ priv fn tapi_get_location_info(
     cc_va: u64,
     city_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     let loc = tapi_current_loc(st)
     let cc = u32_to_dec(loc.country_code)
     let area = loc.area_code
@@ -649,7 +649,7 @@ priv fn tapi_phone_init_ex(
     ver_va: u64,
     params_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if lph_va == 0u64 || ndevs_va == 0u64 || ver_va == 0u64 || params_va == 0u64
         || !accessible(lph_va, 8u64, true)
         || !accessible(ndevs_va, 4u64, true)
@@ -679,7 +679,7 @@ priv fn dispatch_tapi32_0(
     mut st: Win32T3NetRas2State,
     rel: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     match rel {
         0u32 | 5u32 => ret_u32(tapi_set_call_state(mut st, a.rcx, LINECALLSTATE_CONNECTED)) // lineAccept, lineAnswer
         1u32 | 2u32 | 3u32 | 53u32 | 54u32 | 55u32 | 64u32 | 65u32 | 66u32 => ret_u32(LINEERR_OPERATIONFAILED) // lineAddProvider*, lineGetID*, lineGetProviderList*
@@ -851,7 +851,7 @@ priv fn dispatch_tapi32_1(
     mut st: Win32T3NetRas2State,
     rel: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     match rel {
         96u32 | 97u32 | 98u32 | 99u32 | 100u32 | 101u32 | 102u32 | 103u32
         | 117u32 | 120u32 | 121u32 | 122u32 | 123u32 | 125u32 | 129u32 | 130u32
@@ -979,7 +979,7 @@ pub fn dispatch_tapi32(
     mut st: Win32T3NetRas2State,
     rel: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if rel < 96u32 { dispatch_tapi32_0(mut st, rel, a) }
     else { dispatch_tapi32_1(mut st, rel, a) }
 }

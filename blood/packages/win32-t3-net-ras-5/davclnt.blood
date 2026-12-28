@@ -114,12 +114,12 @@ priv fn dav_is_lpt(name: str) -> bool {
     port.len() == 4u64 && starts_with_ascii_ci(port, "LPT") && port.byte(3u64) >= 49u8 && port.byte(3u64) <= 57u8
 }
 
-priv fn dav_rd_wstr_req(p: u64) -> Option<str> needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+priv fn dav_rd_wstr_req(p: u64) -> Option<str> needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if p == 0u64 { return .None }
     guest_rd_wstr_checked(p, DEFAULT_MAX_STR_LEN)
 }
 
-priv fn dav_rd_wstr_opt(p: u64) -> (bool, Option<str>) needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+priv fn dav_rd_wstr_opt(p: u64) -> (bool, Option<str>) needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if p == 0u64 { return (true, .None) }
     match guest_rd_wstr_checked(p, DEFAULT_MAX_STR_LEN) {
         .Some(s) => (true, .Some(move s))
@@ -127,7 +127,7 @@ priv fn dav_rd_wstr_opt(p: u64) -> (bool, Option<str>) needs { port_guest_mem.Gu
     }
 }
 
-priv fn dav_write_wide_sized(s: str, dst: u64, cap_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+priv fn dav_write_wide_sized(s: str, dst: u64, cap_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if cap_va == 0u64 || !guest_accessible(cap_va, 4u64, true) { return WN_BAD_POINTER }
     let cap = (guest_rd_u32(cap_va) ?? 0u32).to_u64()
     if dst == 0u64 && cap > 0u64 { return WN_BAD_POINTER }
@@ -488,7 +488,7 @@ priv fn dav_find_prefix_conn(p: DavPath) -> Option<(str, str)> needs { NetRas5Ho
     if best_score == 0u64 { .None } else { .Some((move best_conn, move best_rem)) }
 }
 
-priv fn dav_rd_nr(va: u64) -> Option<(u32, u64, u64, u64)> needs { port_guest_mem.GuestMemSys } {
+priv fn dav_rd_nr(va: u64) -> Option<(u32, u64, u64, u64)> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     // Returns (dw_type, lp_local_name, lp_remote_name, lp_provider).
     let dw_type = guest_rd_u32(va + 4u64)?
     let lp_local = guest_rd_u64(va + 16u64)?
@@ -506,7 +506,7 @@ priv fn dav_wr_nr(
     p_local: u64,
     p_remote: u64,
     p_prov: u64,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_wr_u32(va, scope)
     let _ = guest_wr_u32(va + 4u64, ty)
     let _ = guest_wr_u32(va + 8u64, disp)
@@ -542,7 +542,7 @@ priv fn dav_np_format_network_name(
     len_va: u64,
     flags: u32,
     ave_cpl: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if (flags & (WNFMT_VALID_MASK ^ 0xFFFF_FFFFu32)) != 0u32 { return dav_finish_wnet(WN_BAD_VALUE) }
     if remote_va == 0u64 || len_va == 0u64 || !guest_accessible(len_va, 4u64, true) {
         return dav_finish_wnet(WN_BAD_POINTER)
@@ -561,7 +561,7 @@ priv fn dav_np_get_resource_info(
     buf_va: u64,
     cb_va: u64,
     sys_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if nr_va == 0u64 || cb_va == 0u64 || !guest_accessible(nr_va, NET_RESOURCE_W_SIZE, false) || !guest_accessible(cb_va, 4u64, true) {
         return dav_finish_wnet(WN_BAD_POINTER)
     }
@@ -636,7 +636,7 @@ priv fn dav_np_get_resource_parent(
     nr_va: u64,
     buf_va: u64,
     cb_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if nr_va == 0u64 || cb_va == 0u64 || !guest_accessible(nr_va, NET_RESOURCE_W_SIZE, false) || !guest_accessible(cb_va, 4u64, true) {
         return dav_finish_wnet(WN_BAD_POINTER)
     }
@@ -686,7 +686,7 @@ priv fn dav_np_get_universal_name(
     level: u32,
     buf_va: u64,
     cb_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if local_va == 0u64 || cb_va == 0u64 || !guest_accessible(cb_va, 4u64, true) {
         return dav_finish_wnet(WN_BAD_POINTER)
     }
@@ -744,7 +744,7 @@ priv fn dav_np_get_connection(
     local_va: u64,
     remote_va: u64,
     len_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if local_va == 0u64 || len_va == 0u64 || !guest_accessible(len_va, 4u64, true) {
         return dav_finish_wnet(WN_BAD_POINTER)
     }
@@ -763,7 +763,7 @@ priv fn dav_np_get_user(
     name_va: u64,
     user_va: u64,
     len_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if len_va == 0u64 || !guest_accessible(len_va, 4u64, true) { return dav_finish_wnet(WN_BAD_POINTER) }
     let cap = guest_rd_u32(len_va) ?? 0u32
     if user_va == 0u64 && cap > 0u32 { return dav_finish_wnet(WN_BAD_POINTER) }
@@ -789,7 +789,7 @@ priv fn dav_np_add_connection3(
     password_va: u64,
     user_va: u64,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if nr_va == 0u64 || !guest_accessible(nr_va, NET_RESOURCE_W_SIZE, false) {
         return dav_finish_wnet(WN_BAD_POINTER)
     }
@@ -811,7 +811,7 @@ priv fn dav_np_add_connection3(
     dav_finish_wnet(NetRas5Host.mpr_alias_disk(drive, source.remote, user_opt, DAV_PROVIDER_NAME))
 }
 
-priv fn dav_cancel_connections_to_server(name_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+priv fn dav_cancel_connections_to_server(name_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     let .Some(name) = dav_rd_wstr_req(name_va) else { return WN_BAD_VALUE }
     if name.is_empty() { return WN_BAD_VALUE }
     let bare = dav_valid_host(name)
@@ -841,7 +841,7 @@ priv fn dav_cancel_connections_to_server(name_va: u64) -> u32 needs { port_guest
     if removed_any { WN_SUCCESS } else { WN_NOT_CONNECTED }
 }
 
-priv fn dav_np_cancel_connection(name_va: u64, force_flag: u32) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+priv fn dav_np_cancel_connection(name_va: u64, force_flag: u32) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     let .Some(name) = dav_rd_wstr_req(name_va) else { return dav_finish_wnet(WN_BAD_POINTER) }
     if name.is_empty() { return dav_finish_wnet(WN_NOT_CONNECTED) }
     let .Some(m) = dav_find_mapping(name) else { return dav_finish_wnet(WN_NOT_CONNECTED) }
@@ -858,7 +858,7 @@ priv fn dav_np_open_enum(
     usage: u32,
     nr_va: u64,
     out_h_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if out_h_va == 0u64 || !guest_accessible(out_h_va, 8u64, true) { return dav_finish_wnet(WN_BAD_POINTER) }
     let _ = guest_wr_u64(out_h_va, 0u64)
     if ty != RESOURCETYPE_ANY && ty != RESOURCETYPE_DISK && ty != RESOURCETYPE_PRINT {
@@ -913,7 +913,7 @@ priv fn dav_np_enum_resource(
     count_va: u64,
     buf_va: u64,
     size_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if h_enum == 0u64 { return dav_finish_wnet(WN_BAD_HANDLE) }
     if count_va == 0u64 || buf_va == 0u64 || size_va == 0u64
         || !guest_accessible(count_va, 4u64, true)

@@ -23,7 +23,7 @@ priv fn NotifBlock.at(b: NotifBlock, index: u64) -> NotifBlock {
     NotifBlock { address: b.address + index, offset: b.offset + index }
 }
 
-priv fn NotifBlock.word(b: NotifBlock, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn NotifBlock.word(b: NotifBlock, index: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_rd_u32(b.address + index)
 }
 
@@ -69,7 +69,7 @@ priv fn NotifLayout.block(
     mut l: NotifLayout,
     address: u64,
     size: u64,
-) -> Result<NotifBlock, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> Result<NotifBlock, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     let offset = l.total
     let .Some(next) = checked_add64(offset, size) else { return .Err(MAPI_E_INVALID_PARAMETER) }
     if next > 0xFFFF_FFFFu64 { return .Err(MAPI_E_INVALID_PARAMETER) }
@@ -95,7 +95,7 @@ priv fn NotifLayout.pointer(
     l: NotifLayout,
     parent: NotifBlock,
     field: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = guest_rd_u64(parent.address + field)
     if raw != 0u64 && l.kind == ACT_RELOC {
         let .Some(delta) = checked_sub64(raw, l.old_base) else { return .Err(MAPI_E_INVALID_PARAMETER) }
@@ -124,7 +124,7 @@ priv fn NotifLayout.link(
     field: u64,
     source: u64,
     size: u64,
-) -> Result<NotifBlock, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> Result<NotifBlock, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     let child = if size == 0u64 {
         NotifBlock { address: 0u64, offset: 0u64 }
     } else {
@@ -163,7 +163,7 @@ priv fn NotifLayout.array(
     count_at: u64,
     pointer_at: u64,
     stride: u64,
-) -> Result<ArraySpan, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> Result<ArraySpan, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     let count = parent.word(count_at).to_u64()
     let address = if count == 0u64 {
         0u64
@@ -187,7 +187,7 @@ priv fn NotifLayout.text(
     field: u64,
     wide: bool,
     optional: bool,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     let address = match l.pointer(parent, field) {
         .Ok(p) => p
         .Err(hr) => return .Err(hr)
@@ -201,7 +201,7 @@ priv fn NotifLayout.text(
 priv fn NotifLayout.property(
     mut l: NotifLayout,
     block: NotifBlock,
-) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     let ty = prop_type(block.word(0u64))
     let value = block.at(8u64)
     match ty {
@@ -259,7 +259,7 @@ priv fn NotifLayout.properties(
     block: NotifBlock,
     count_at: u64,
     pointer_at: u64,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     let span = match l.array(block, count_at, pointer_at, SPROP_VALUE_SIZE) {
         .Ok(s) => s
         .Err(hr) => return .Err(hr)
@@ -273,7 +273,7 @@ priv fn NotifLayout.properties(
 priv fn NotifLayout.notification(
     mut l: NotifLayout,
     record: NotifBlock,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     let body = record.at(8u64)
     let event = record.word(0u64)
     match event {
@@ -347,7 +347,7 @@ priv fn NotifLayout.notification(
 priv fn NotifLayout.commit(
     l: NotifLayout,
     count_va: u64,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if l.kind == ACT_COPY {
         if !writable(l.dst, l.total) { return .Err(MAPI_E_INVALID_PARAMETER) }
         guest_write_bytes(l.dst, l.data.view_of())
@@ -368,7 +368,7 @@ priv fn NotifLayout.commit(
 
 priv fn notif_property_type(
     address: u64,
-) -> Option<u32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     let layout = notif_layout_new(ACT_COUNT)
     let .Ok(prop_b) = layout.block(address, SPROP_VALUE_SIZE) else { return .None }
     let .Ok(ty) = layout.property(prop_b) else { return .None }
@@ -379,7 +379,7 @@ priv fn notif_walk(
     n: i32,
     input_va: u64,
     move layout: NotifLayout,
-) -> Result<NotifLayout, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> Result<NotifLayout, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if n < 0i32 || input_va == 0u64 { return .Err(MAPI_E_INVALID_PARAMETER) }
     let cnt = n.cast_unsigned().to_u64()
     let .Ok(root) = layout.block(input_va, cnt * NOTIF_RECORD_SIZE) else {
@@ -398,7 +398,7 @@ priv fn notif_visit(
     input_va: u64,
     count_va: u64,
     move layout: NotifLayout,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if count_va != 0u64 && !writable(count_va, 4u64) {
         return MAPI_E_INVALID_PARAMETER
     }
@@ -424,7 +424,7 @@ pub struct NotificationSnapshot {
 pub fn snapshot_notifications(
     n: u32,
     input_va: u64,
-) -> Result<NotificationSnapshot, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> Result<NotificationSnapshot, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if n == 0u32 || n > 0x7FFF_FFFFu32 {
         return .Err(MAPI_E_INVALID_PARAMETER)
     }
@@ -441,7 +441,7 @@ pub fn snapshot_notifications(
 priv fn write_rebased_snapshot(
     base_va: u64,
     snap: NotificationSnapshot,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let buf = clone_bytes(snap.data.view_of())
     for i in 0u64..snap.fixups.len() {
         let off = snap.fixups[i]
@@ -456,7 +456,7 @@ pub fn op_sc_count_notifications(
     n: i32,
     input_va: u64,
     count_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if n == 0i32 { return MAPI_E_INVALID_PARAMETER }
     notif_visit(n, input_va, count_va, notif_layout_new(ACT_COUNT))
 }
@@ -467,7 +467,7 @@ pub fn op_sc_copy_notifications(
     input_va: u64,
     dst_va: u64,
     count_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if dst_va == 0u64 { return MAPI_E_INVALID_PARAMETER }
     if count_va == 0u64 {
         return notif_visit(n, input_va, 0u64, notif_layout_new(ACT_COUNT))
@@ -484,7 +484,7 @@ pub fn op_sc_reloc_notifications(
     old_va: u64,
     new_va: u64,
     count_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if old_va == 0u64 || new_va == 0u64 || n < 0i32 {
         return MAPI_E_INVALID_PARAMETER
     }

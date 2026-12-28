@@ -10,7 +10,7 @@
 /// `MimeOle{Get,Set}{Body,}Prop{A,W}` wrappers.
 namespace win32_inetcomm_core
 
-pub fn prop_read_text(addr: u64, wide: bool) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+pub fn prop_read_text(addr: u64, wide: bool) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if wide {
         read_wide_str_checked(addr)
     } else {
@@ -18,7 +18,7 @@ pub fn prop_read_text(addr: u64, wide: bool) -> Result<str, i32> needs { port_gu
     }
 }
 
-pub fn prop_readable_name(ps: PropSchemaState, name_va: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+pub fn prop_readable_name(ps: PropSchemaState, name_va: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 { return .Err(E_INVALIDARG) }
     if name_va <= 0xFFFFu64 {
         return match ps.by_id.lookup(name_va.to_u32()) {
@@ -43,7 +43,7 @@ pub fn prop_readable_name(ps: PropSchemaState, name_va: u64) -> Result<str, i32>
     .Ok(name)
 }
 
-pub fn prop_header_name(ps: PropSchemaState, name_va: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+pub fn prop_header_name(ps: PropSchemaState, name_va: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     let name = match prop_readable_name(ps, name_va) {
         .Ok(s) => move s
         .Err(hr) => return .Err(hr)
@@ -192,7 +192,7 @@ pub fn prop_put_native(
     flags: u32,
     input_va: u64,
     append: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if input_va == 0u64 || !readable(input_va, PROPVARIANT_SIZE) { return E_INVALIDARG }
     if (flags & (0xFFFF_FFFFu32 ^ PDF_ENCODED)) != 0u32 { return MIME_E_INVALID_PROP_FLAGS }
     let name = match prop_header_name(st.schema, name_va) {
@@ -261,7 +261,7 @@ pub fn prop_get_native(
     name_va: u64,
     flags: u32,
     output_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if !writable_non_null(output_va, PROPVARIANT_SIZE) { return E_INVALIDARG }
     let valid_flags = PDF_ENCODED | PDF_NAMEINDATA | PDF_NOCOMMENTS | PDF_VECTOR
     if (flags & (0xFFFF_FFFFu32 ^ valid_flags)) != 0u32 { return MIME_E_INVALID_PROP_FLAGS }
@@ -341,7 +341,7 @@ priv fn prop_invoke_com(
     flags: u32,
     pv_va: u64,
     is_set: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if object_va == 0u64 || name_va == 0u64 || !readable(object_va, 8u64) { return E_INVALIDARG }
     let has_body = body_opt.is_some()
     let body_h = body_opt ?? 0u64
@@ -369,7 +369,7 @@ pub fn api_mime_ole_get_string_prop(
     flags: u32,
     vt: u16,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if !writable_non_null(out_va, 8u64) { return E_INVALIDARG }
     let _ = guest_wr_u64(out_va, 0u64)
     let .Some(pv_va) = scratch_alloc(mut st, PROPVARIANT_SIZE) else { return E_OUTOFMEMORY }
@@ -396,7 +396,7 @@ pub fn api_mime_ole_set_string_prop(
     flags: u32,
     vt: u16,
     data_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if data_va == 0u64 { return E_INVALIDARG }
     let .Some(pv_va) = scratch_alloc(mut st, PROPVARIANT_SIZE) else { return E_OUTOFMEMORY }
     let _ = write_pv_mini(pv_va, vt, data_va, 0u64)

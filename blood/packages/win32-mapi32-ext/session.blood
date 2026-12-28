@@ -66,7 +66,7 @@ priv fn build_single_row_session_table(
     mut state: Mapi32ExtState,
     move cols: Vec<u32>,
     move props: Vec<MapiProp>,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     let tid = match create_table_internal(mut state, MapiAllocators.builtin(), TBLTYPE_KEYSET, PR_ROWID, move cols) {
         .Ok(id) => id
         .Err(e) => return .Err(e)
@@ -102,7 +102,7 @@ priv fn dispatch_session(
     mut state: Mapi32ExtState,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     let this_va = a.rcx
     let .Some(sid) = lookup_com_obj(state, this_va, KIND_SESSION) else {
         return hr_ret(MAPI_E_INVALID_PARAMETER)
@@ -304,7 +304,7 @@ priv fn sess_open_profile_section(
     uid_va: u64,
     iface_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if !out_ptr_ok(out_va) { return MAPI_E_INVALID_PARAMETER }
     write_null_out(out_va)
     if sess_check_active(state, sid) is .Err(e) { return e }
@@ -362,7 +362,7 @@ priv fn sess_compare_entry_ids(
     cb2: u32, lp2: u64,
     flags: u32,
     res_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if !out_u32_ok(res_va) { return MAPI_E_INVALID_PARAMETER }
     guest_wr_u32(res_va, 0u32)
     if sess_check_active(state, sid) is .Err(e) { return e }
@@ -374,7 +374,7 @@ priv fn sess_compare_entry_ids(
     {
         return MAPI_E_INVALID_PARAMETER
     }
-    let eq = n1 == n2 && (n1 == 0u64 || port_guest_mem.GuestMemSys.cmp(lp1, lp2, n1) == 0i32)
+    let eq = n1 == n2 && (n1 == 0u64 || guest_cmp_eq(lp1, lp2, n1))
     guest_wr_u32(res_va, if eq { 1u32 } else { 0u32 })
     S_OK
 }
@@ -386,7 +386,7 @@ priv fn sess_advise(
     lp_eid: u64,
     sink_va: u64,
     conn_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if !out_u32_ok(conn_va) { return MAPI_E_INVALID_PARAMETER }
     guest_wr_u32(conn_va, 0u32)
     if sess_check_active(state, sid) is .Err(e) { return e }
@@ -421,7 +421,7 @@ priv fn sess_enum_adr_types(
     flags: u32,
     cnt_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if !out_u32_ok(cnt_va) || !out_ptr_ok(out_va) { return MAPI_E_INVALID_PARAMETER }
     guest_wr_u32(cnt_va, 0u32)
     write_null_out(out_va)
@@ -451,7 +451,7 @@ priv fn sess_query_identity(
     sid: u32,
     cb_va: u64,
     eid_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if !out_u32_ok(cb_va) || !out_ptr_ok(eid_va) { return MAPI_E_INVALID_PARAMETER }
     guest_wr_u32(cb_va, 0u32)
     write_null_out(eid_va)
@@ -474,7 +474,7 @@ priv fn bridge_mapi_session(
     flags: u32,
     iface_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if !out_ptr_ok(out_va) { return MAPI_E_INVALID_PARAMETER }
     write_null_out(out_va)
     if flags != 0u32 { return MAPI_E_UNKNOWN_FLAGS }
@@ -512,7 +512,7 @@ pub fn op_sc_mapix_from_smapi(
     flags: u32,
     iface_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     bridge_mapi_session(mut state, lh_session, flags, iface_va, out_va)
 }
 
@@ -523,6 +523,6 @@ pub fn op_sc_mapix_from_cmc(
     flags: u32,
     iface_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     bridge_mapi_session(mut state, cmc_session.to_u64(), flags, iface_va, out_va)
 }

@@ -21,7 +21,7 @@ pub fn dll_get_class_object(
     _rclsid: u64,
     _riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_null_out(ppv)
     CLASS_E_CLASSNOTAVAILABLE
 }
@@ -33,7 +33,7 @@ pub fn dll_can_unload_now(state: Mapi32CoreState) -> i32 {
 pub fn mapi_initialize(
     mut state: Mapi32CoreState,
     lp_init: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lp_init != 0u64 {
         let version = guest_rd_u32(lp_init)
         if version != 0u32 { return MAPI_E_INVALID_PARAMETER }
@@ -70,7 +70,7 @@ pub fn deinit_mapi_util(mut state: Mapi32CoreState) -> u64 {
 
 pub fn sc_generate_muid(
     lp_muid: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if lp_muid == 0u64 { return MAPI_E_INVALID_PARAMETER }
     let g = if Mapi32CoreHost.new_guid() is .Some(host_g) {
         host_g
@@ -104,7 +104,7 @@ pub fn mapi_logon_inner(mut state: Mapi32CoreState) -> u64 {
 pub fn mapi_logon(
     mut state: Mapi32CoreState,
     session_out: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if session_out == 0u64 { return MAPI_E_FAILURE }
     let id = mapi_logon_inner(mut state)
     guest_wr_u64(session_out, id)
@@ -118,12 +118,12 @@ pub fn mapi_logoff(mut state: Mapi32CoreState, session: u64) -> u32 {
     SUCCESS_SUCCESS
 }
 
-pub fn mapi_logon_ex(session_out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn mapi_logon_ex(session_out: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_null_out(session_out)
     MAPI_E_LOGON_FAILED
 }
 
-pub fn mapi_admin_profiles(lpp_prof_admin: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn mapi_admin_profiles(lpp_prof_admin: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_null_out(lpp_prof_admin)
     MAPI_E_NO_SUPPORT
 }
@@ -132,7 +132,7 @@ pub fn mapi_delete_mail(
     mut state: Mapi32CoreState,
     session: u64,
     msg_id_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if msg_id_va == 0u64 { return MAPI_E_INVALID_MESSAGE }
     let .Some(id) = read_ansi_opt(msg_id_va) else { return MAPI_E_INVALID_MESSAGE }
     let .Some(msgs) = state.sessions.remove(session) else { return MAPI_E_INVALID_SESSION }
@@ -161,6 +161,16 @@ pub fn mapi_resolve_name(
     name_va: u64,
     lpp_recip: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        mapi_resolve_name_io(mut state, name_va, lpp_recip)
+    }
+}
+
+pub fn mapi_resolve_name_io(
+    mut state: Mapi32CoreState,
+    name_va: u64,
+    lpp_recip: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if lpp_recip == 0u64 { return MAPI_E_FAILURE }
     write_null_out(lpp_recip)
     if name_va == 0u64 { return MAPI_E_UNKNOWN_RECIPIENT }
@@ -201,7 +211,7 @@ pub fn mapi_resolve_name(
 // 3. Hex, Swap, FILETIME math, Strings, NLS, Stream
 // ---------------------------------------------------------------------------
 
-pub fn f_bin_from_hex(lpsz_hex: u64, lp_out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn f_bin_from_hex(lpsz_hex: u64, lp_out: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lpsz_hex == 0u64 || lp_out == 0u64 { return FALSE }
     let src = lpsz_hex
     let dst = lp_out
@@ -222,7 +232,7 @@ pub fn sc_bin_from_hex_bounded(
     lpsz_hex: u64,
     lp_out: u64,
     cb_max: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lpsz_hex == 0u64 || lp_out == 0u64 { return MAPI_E_INVALID_PARAMETER }
     let src = lpsz_hex
     let written: u32 = 0u32
@@ -244,7 +254,7 @@ pub fn hex_from_bin(
     lp_hex: u64,
     i_count: i32,
     lpsz_out: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lpsz_out == 0u64 { return 0u64 }
     let dst = lpsz_out
     if lp_hex != 0u64 && i_count > 0i32 {
@@ -260,7 +270,7 @@ pub fn hex_from_bin(
     0u64
 }
 
-pub fn swap_plong(lp_data: u64, ul_len: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn swap_plong(lp_data: u64, ul_len: u32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lp_data == 0u64 { return 0u64 }
     let n = ul_len.to_u64()
     for i in 0u64..n {
@@ -270,7 +280,7 @@ pub fn swap_plong(lp_data: u64, ul_len: u32) -> u64 needs { port_guest_mem.Guest
     0u64
 }
 
-pub fn swap_pword(lp_data: u64, ul_len: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn swap_pword(lp_data: u64, ul_len: u32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lp_data == 0u64 { return 0u64 }
     let n = ul_len.to_u64()
     for i in 0u64..n {
@@ -288,7 +298,7 @@ pub fn ft_adc_ft(
     left: u64,
     right: u64,
     pw_carry: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let carry_in: u64 = if pw_carry == 0u64 { 0u64 } else { guest_rd_u16(pw_carry).to_u64() }
     let s1 = wrap_add_u64(left, right)
     let c1 = s1 < left
@@ -319,7 +329,7 @@ pub fn ft_neg_ft(ft: u64) -> u64 {
 pub fn ul_add_ref(
     mut state: Mapi32CoreState,
     lp_unk: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if lp_unk == 0u64 { return 0u32 }
     com_call_add_ref(mut state, lp_unk)
 }
@@ -327,20 +337,20 @@ pub fn ul_add_ref(
 pub fn ul_release(
     mut state: Mapi32CoreState,
     lp_unk: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if lp_unk == 0u64 { return 0u32 }
     com_call_release(mut state, lp_unk)
 }
 
-pub fn mnls_lstrlen_w(lpsz: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+pub fn mnls_lstrlen_w(lpsz: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     low_u32(wstr_len_raw(lpsz))
 }
 
-pub fn mnls_lstrcmp_w(left: u64, right: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn mnls_lstrcmp_w(left: u64, right: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     cmp_wide_raw(left, right)
 }
 
-pub fn mnls_lstrcpy_w(dest: u64, src: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+pub fn mnls_lstrcpy_w(dest: u64, src: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if dest == 0u64 || src == 0u64 { return 0u32 }
     let len_bytes = (wstr_len_raw(src) + 1u64) * 2u64
     guest_copy(dest, src, len_bytes)
@@ -351,7 +361,7 @@ pub fn mnls_is_bad_string_ptr_w(lpsz: u64, ucch_max: u64) -> i32 {
     if lpsz == 0u64 || ucch_max == 0u64 { TRUE } else { FALSE }
 }
 
-pub fn sz_find_ch(lpsz: u64, ch: u16) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn sz_find_ch(lpsz: u64, ch: u16) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lpsz == 0u64 { return 0u64 }
     let target = (ch & 0xFFu16).to_u8()
     let i: u64 = 0u64
@@ -363,7 +373,7 @@ pub fn sz_find_ch(lpsz: u64, ch: u16) -> u64 needs { port_guest_mem.GuestMemSys 
     }
 }
 
-pub fn sz_find_last_ch(lpsz: u64, ch: u16) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn sz_find_last_ch(lpsz: u64, ch: u16) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lpsz == 0u64 { return 0u64 }
     let target = (ch & 0xFFu16).to_u8()
     let found: u64 = 0u64
@@ -376,7 +386,7 @@ pub fn sz_find_last_ch(lpsz: u64, ch: u16) -> u64 needs { port_guest_mem.GuestMe
     }
 }
 
-pub fn sz_find_sz(lpsz: u64, lpsz_key: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn sz_find_sz(lpsz: u64, lpsz_key: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lpsz == 0u64 || lpsz_key == 0u64 { return 0u64 }
     let h_len = cstr_len_raw(lpsz)
     let n_len = cstr_len_raw(lpsz_key)
@@ -392,7 +402,7 @@ pub fn sz_find_sz(lpsz: u64, lpsz_key: u64) -> u64 needs { port_guest_mem.GuestM
     0u64
 }
 
-pub fn u_from_sz(lpsz_str: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+pub fn u_from_sz(lpsz_str: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lpsz_str == 0u64 { return 0u32 }
     let ret: u32 = 0u32
     let i: u64 = 0u64
@@ -405,7 +415,7 @@ pub fn u_from_sz(lpsz_str: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
     ret
 }
 
-pub fn ul_from_sz_hex(lpsz_hex: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+pub fn ul_from_sz_hex(lpsz_hex: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lpsz_hex == 0u64 { return 0u32 }
     let src = lpsz_hex
     let ret: u32 = 0u32
@@ -418,13 +428,13 @@ pub fn ul_from_sz_hex(lpsz_hex: u64) -> u32 needs { port_guest_mem.GuestMemSys }
     ret
 }
 
-pub fn cb_of_encoded(lpsz_enc: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+pub fn cb_of_encoded(lpsz_enc: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lpsz_enc == 0u64 { return 0u32 }
     let len = low_u32(cstr_len_raw(lpsz_enc))
     wrap_mul_u32(wrap_add_u32((len | 3u32) >> 2u32, 1u32), 3u32)
 }
 
-pub fn is_bad_bounded_string_ptr(lpsz_str: u64, ul_len: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn is_bad_bounded_string_ptr(lpsz_str: u64, ul_len: u32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lpsz_str == 0u64 || ul_len == 0u32 { return TRUE }
     let n = ul_len.to_u64()
     for i in 0u64..n {
@@ -433,7 +443,7 @@ pub fn is_bad_bounded_string_ptr(lpsz_str: u64, ul_len: u32) -> i32 needs { port
     TRUE
 }
 
-pub fn f_equal_names(lp_name1: u64, lp_name2: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn f_equal_names(lp_name1: u64, lp_name2: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lp_name1 == 0u64 || lp_name2 == 0u64 { return FALSE }
     let g1_va = guest_rd_u64(lp_name1) ?? 0u64
     let g2_va = guest_rd_u64(lp_name2) ?? 0u64
@@ -459,7 +469,7 @@ pub fn open_stream_on_file(
     ul_flags: u32,
     lpsz_path: u64,
     lpp_stream: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     write_null_out(lpp_stream)
     if (ul_flags & SOF_UNIQUEFILENAME) != 0u32 || lpsz_path == 0u64 || lpp_stream == 0u64 {
         return E_INVALIDARG
@@ -492,12 +502,12 @@ pub fn open_stream_on_file(
     S_OK
 }
 
-pub fn wrap_compressed_rtf_stream(uncompressed: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn wrap_compressed_rtf_stream(uncompressed: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_null_out(uncompressed)
     MAPI_E_NO_SUPPORT
 }
 
-pub fn f_get_component_path(dll_path: u64, dll_path_length: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn f_get_component_path(dll_path: u64, dll_path_length: u32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if dll_path != 0u64 && dll_path_length > 0u32 {
         guest_wr_u8(dll_path, 0u8)
     }

@@ -338,6 +338,16 @@ pub fn dispatch_by_id_with_host(
     id: u32,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut state, id, a)
+    }
+}
+
+pub fn dispatch_by_id_with_host_io(
+    mut state: Mapi32ExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if state.destroyed { return .None }
     match id {
         0u32 => .Some(op_bmapi_address(mut state, a).to_u64())
@@ -408,7 +418,7 @@ priv fn dispatch_vtable_slot(
     mut state: Mapi32ExtState,
     vslot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if state.destroyed { return .None }
     let s = vslot.to_u64()
     if s < VT_TABLE_VIEW_BASE { return .Some(dispatch_table_data(mut state, s - VT_TABLE_DATA_BASE, a)) }
@@ -425,16 +435,16 @@ priv fn dispatch_vtable_slot(
 // Uniform VA dispatch entry points
 // ---------------------------------------------------------------------------
 
-pub fn dispatch_va_at_with_host(
+pub fn dispatch_va_at_with_host_io(
     mut state: Mapi32ExtState,
     base: u64,
     stride: u64,
     va: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if state.destroyed { return .None }
     if export_id_from_va_at(base, stride, va) is .Some(id) {
-        return dispatch_by_id_with_host(mut state, id, a)
+        return dispatch_by_id_with_host_io(mut state, id, a)
     }
     if vtable_slot_from_va_at(base, stride, va) is .Some(vs) {
         return dispatch_vtable_slot(mut state, vs, a)
@@ -445,6 +455,18 @@ pub fn dispatch_va_at_with_host(
         }
     }
     .None
+}
+
+pub fn dispatch_va_at_with_host(
+    mut state: Mapi32ExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut state, base, stride, va, a)
+    }
 }
 
 pub fn dispatch_va_at(
@@ -459,12 +481,22 @@ pub fn dispatch_va_at(
     }
 }
 
+pub fn dispatch_va_with_host_io(
+    mut state: Mapi32ExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
+    dispatch_va_at_with_host_io(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
 pub fn dispatch_va_with_host(
     mut state: Mapi32ExtState,
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
-    dispatch_va_at_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut state, va, a)
+    }
 }
 
 pub fn dispatch_va(

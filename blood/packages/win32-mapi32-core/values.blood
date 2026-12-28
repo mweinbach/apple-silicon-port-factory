@@ -18,7 +18,7 @@ priv fn val_call(
     obj: u64,
     slot: u64,
     a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64,
-) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     let target = match com_method_checked(state, obj, slot) {
         .Ok(m) => m
         .Err(hr) => return .Err(hr)
@@ -33,7 +33,7 @@ priv fn val_call(
 priv fn val_retain(
     mut state: Mapi32CoreState,
     obj: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if com_method_checked(state, obj, 1u64) is .Err(hr) { return .Err(hr) }
     if com_method_checked(state, obj, 2u64) is .Err(hr) { return .Err(hr) }
     let _ = com_call_add_ref(mut state, obj)
@@ -45,7 +45,7 @@ priv fn val_seek(
     stream: u64,
     offset: u64,
     origin: u32,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     let pos_va = scratch_alloc(mut state, 8u64)
     if pos_va == 0u64 { return .Err(E_OUTOFMEMORY) }
     guest_wr_u64(pos_va, 0u64)
@@ -61,7 +61,7 @@ priv fn val_seek(
 priv fn val_read_stream(
     mut state: Mapi32CoreState,
     stream: u64,
-) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     let chunk_va = scratch_alloc(mut state, 8192u64 + 8u64)
     if chunk_va == 0u64 { return .Err(E_OUTOFMEMORY) }
     let n_va = chunk_va + 8192u64
@@ -95,7 +95,7 @@ priv fn val_write_stream(
     mut state: Mapi32CoreState,
     stream: u64,
     data: [u8],
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if data.len() > 0xFFFF_FFFFu64 { return .Err(E_OUTOFMEMORY) }
     let buf_va = scratch_alloc(mut state, data.len() + 8u64)
     if buf_va == 0u64 { return .Err(E_OUTOFMEMORY) }
@@ -110,7 +110,7 @@ priv fn val_write_stream(
     .Ok(())
 }
 
-priv fn val_tags(p: u64) -> Result<Vec<u32>, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+priv fn val_tags(p: u64) -> Result<Vec<u32>, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if !readable_ptr(p, 4u64) { return .Err(E_INVALIDARG) }
     let n = guest_rd_u32(p).to_u64()
     if n > 65535u64 || !readable_ptr(p, 4u64 * (n + 1u64)) { return .Err(E_INVALIDARG) }
@@ -151,7 +151,7 @@ priv fn val_prop_new(tag: u32, move data: Vec<u8>) -> Result<MapiProperty, i32> 
     .Ok(MapiProperty { tag, data: move data })
 }
 
-priv fn val_prop_capture(p: RawProp) -> Result<MapiProperty, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+priv fn val_prop_capture(p: RawProp) -> Result<MapiProperty, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     let ty = prop_type(p.tag)
     let raw: Vec<u8> = if ty == PT_BINARY {
         let cb = rp_bin_cb(p).to_u64()
@@ -194,7 +194,7 @@ priv fn val_prop_capture(p: RawProp) -> Result<MapiProperty, i32> needs { port_g
     val_prop_new(p.tag, move raw)
 }
 
-priv fn val_prop_array(p: u64, n: u32) -> Result<Vec<MapiProperty>, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+priv fn val_prop_array(p: u64, n: u32) -> Result<Vec<MapiProperty>, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if n > 65535u32 || !readable_span(p, n.to_u64() * SPROPVALUE_SIZE) {
         return .Err(E_INVALIDARG)
     }
@@ -216,7 +216,7 @@ priv fn val_read_prop(
     mut state: Mapi32CoreState,
     message: u64,
     tag: u32,
-) -> Result<MapiProperty, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> Result<MapiProperty, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     let sc = scratch_alloc(mut state, 24u64)
     if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
     guest_wr_u32(sc, 1u32)
@@ -247,7 +247,7 @@ priv fn val_read_prop(
 priv fn val_read_tags(
     mut state: Mapi32CoreState,
     message: u64,
-) -> Result<Vec<u32>, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> Result<Vec<u32>, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     let out_va = scratch_alloc(mut state, 8u64)
     if out_va == 0u64 { return .Err(E_OUTOFMEMORY) }
     guest_wr_u64(out_va, 0u64)
@@ -264,7 +264,7 @@ priv fn val_set_props(
     mut state: Mapi32CoreState,
     message: u64,
     props: [MapiProperty],
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if props.is_empty() { return .Ok(()) }
     let arr_bytes = props.len() * SPROPVALUE_SIZE
     let extra: u64 = 0u64

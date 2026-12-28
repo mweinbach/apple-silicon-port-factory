@@ -11,7 +11,7 @@ namespace win32_t3_net_ras_1
 
 priv const HRESULT_ERROR_FILE_NOT_FOUND: i32 = -2147024894i32 // 0x8007_0002
 
-priv fn qmgr_remove_manager_job(mut st: Win32T3NetRas1State, target_jid: u32) needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+priv fn qmgr_remove_manager_job(mut st: Win32T3NetRas1State, target_jid: u32) needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     let kept: Vec<u32> = Vec.with_capacity(st.qmgr_manager_jobs.len())
     let removed = false
     for i in 0u64..st.qmgr_manager_jobs.len() {
@@ -29,7 +29,7 @@ priv fn qmgr_execute_job_transfers(
     mut st: Win32T3NetRas1State,
     job_va: u64,
     jid: u32,
-) needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     let (file_ids, custom_headers) = match st.qmgr_jobs.get_view(jid) {
         .Some(j) => {
             let ids: Vec<u32> = Vec.with_capacity(j.file_ids.len())
@@ -234,7 +234,7 @@ priv fn qmgr_record_job_error(
     fid: u32,
     ctx: u32,
     hr: i32,
-) needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     let cb_err: u64 = 0u64
     let old_efid: u32 = 0u32
     if st.qmgr_jobs.remove(jid) is .Some(j) {
@@ -314,7 +314,7 @@ priv fn qmgr_job_set_notify_interface(
     mut st: Win32T3NetRas1State,
     jid: u32,
     cb_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if st.qmgr_jobs.get_view(jid) is .Some(j) {
         if qmgr_job_is_done(j) { return BG_E_INVALID_STATE }
     } else {
@@ -360,7 +360,7 @@ pub fn dispatch_qmgr_job(
     jid: u32,
     m: u16,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if m < 25u16 {
         return match m {
             3u16 => { // AddFileSet
@@ -890,7 +890,7 @@ pub fn dispatch_qmgr_http_opts(
     jid: u32,
     m: u16,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     match m {
         3u16 | 4u16 | 5u16 | 6u16 => E_NOTIMPL // client cert methods
         7u16 => { // SetCustomHeaders

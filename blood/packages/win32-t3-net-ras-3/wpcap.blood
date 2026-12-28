@@ -15,13 +15,13 @@ namespace win32_t3_net_ras_3
 // Internal handle & buffer helpers
 // ---------------------------------------------------------------------------
 
-priv fn pcap_write_errbuf(errbuf_va: u64, msg: str) needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+priv fn pcap_write_errbuf(errbuf_va: u64, msg: str) needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if errbuf_va != 0u64 {
         write_cstr_trunc(errbuf_va, PCAP_ERRBUF_SIZE, msg)
     }
 }
 
-priv fn pcap_set_err(ph: PcapHandleData, msg: str) needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+priv fn pcap_set_err(ph: PcapHandleData, msg: str) needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     pcap_write_errbuf(ph.errbuf_va, msg)
 }
 
@@ -100,7 +100,7 @@ priv fn host_iface_exists(name: str) -> bool needs { NetRas3Host } {
     false
 }
 
-priv fn alloc_sockaddr_in(mut st: Win32T3NetRas3State, ip: [u8; 4]) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn alloc_sockaddr_in(mut st: Win32T3NetRas3State, ip: [u8; 4]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = state_heap_alloc(mut st, 16u64, true)
     if p == 0u64 { return 0u64 }
     wr_u16(p, WIN_AF_INET)
@@ -115,7 +115,7 @@ priv fn alloc_sockaddr_in6(
     mut st: Win32T3NetRas3State,
     ip: [u8; 16],
     scope_id: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = state_heap_alloc(mut st, 28u64, true)
     if p == 0u64 { return 0u64 }
     wr_u16(p, WIN_AF_INET6)
@@ -124,7 +124,7 @@ priv fn alloc_sockaddr_in6(
     p
 }
 
-priv fn wr_pcap_stats(dst: u64, s: PcapStats) needs { port_guest_mem.GuestMemSys } {
+priv fn wr_pcap_stats(dst: u64, s: PcapStats) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     wr_u32(dst, s.ps_recv)
     wr_u32(dst + 4u64, s.ps_drop)
     wr_u32(dst + 8u64, s.ps_ifdrop)
@@ -156,7 +156,7 @@ priv fn ensure_last_pkt_buf(
     true
 }
 
-priv fn wr_pkthdr(hdr_va: u64, tv_sec: i32, tv_usec: i32, caplen: u32, origlen: u32) needs { port_guest_mem.GuestMemSys } {
+priv fn wr_pkthdr(hdr_va: u64, tv_sec: i32, tv_usec: i32, caplen: u32, origlen: u32) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     wr_i32(hdr_va, tv_sec)
     wr_i32(hdr_va + 4u64, tv_usec)
     wr_u32(hdr_va + 8u64, caplen)
@@ -171,7 +171,7 @@ priv fn append_pcap_addr(
     mask: u64,
     broad: u64,
     dst: u64,
-) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+) -> (u64, u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let anode = state_heap_alloc(mut st, 40u64, true)
     if anode == 0u64 {
         state_heap_free(mut st, addr)
@@ -197,7 +197,7 @@ priv fn find_all_devs_impl(
     prefix: str,
     alldevsp: u64,
     errbuf: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(alldevsp, 8u64, true) {
         pcap_write_errbuf(errbuf, "Invalid output pointer")
         return PCAP_ERROR
@@ -273,7 +273,7 @@ priv fn find_all_devs_impl(
 // Init, discovery, and source strings
 // ---------------------------------------------------------------------------
 
-pub fn pcap_init(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+pub fn pcap_init(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if low_u32(a.rcx) > 2u32 {
         pcap_write_errbuf(a.rdx, "Unsupported pcap_init option")
         return ret_i32(PCAP_ERROR)
@@ -284,14 +284,14 @@ pub fn pcap_init(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas
 pub fn pcap_findalldevs(
     mut st: Win32T3NetRas3State,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     ret_i32(find_all_devs_impl(mut st, "", a.rcx, a.rdx))
 }
 
 pub fn pcap_findalldevs_ex(
     mut st: Win32T3NetRas3State,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let prefix = match read_cstr_opt(a.rcx, MAX_STR_UNITS) {
         .Some(s) if s.starts_with("rpcap://") => "rpcap://"
         _ => ""
@@ -302,7 +302,7 @@ pub fn pcap_findalldevs_ex(
 pub fn pcap_freealldevs(
     mut st: Win32T3NetRas3State,
     alldevs_va: u64,
-) needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let cur = alldevs_va
     let steps = 0u64
     while cur != 0u64 && steps < 4096u64 {
@@ -332,7 +332,7 @@ pub fn pcap_freealldevs(
 pub fn pcap_lookupdev(
     mut st: Win32T3NetRas3State,
     errbuf: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if st.pcap_lookupdev_va != 0u64 { return st.pcap_lookupdev_va }
     let .Some(ifaces) = NetRas3Host.list_network_interfaces() else {
         pcap_write_errbuf(errbuf, "Network interface enumeration unavailable")
@@ -344,7 +344,7 @@ pub fn pcap_lookupdev(
     va
 }
 
-pub fn pcap_lookupnet(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+pub fn pcap_lookupnet(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let .Some(dev_str) = read_cstr_opt(a.rcx, MAX_STR_UNITS) else {
         pcap_write_errbuf(a.r9, "No device specified")
         return ret_i32(PCAP_ERROR)
@@ -383,7 +383,7 @@ pub fn pcap_lookupnet(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, N
     ret_i32(PCAP_ERROR)
 }
 
-pub fn pcap_parsesrcstr(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+pub fn pcap_parsesrcstr(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let host_va = a.r8
     let port_va = a.r9
     let name_va = a.arg(4u64)
@@ -413,7 +413,7 @@ pub fn pcap_parsesrcstr(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys,
     0u64
 }
 
-pub fn pcap_createsrcstr(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+pub fn pcap_createsrcstr(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let src_va = a.rcx
     let src_type = low_u32(a.rdx).cast_signed()
     let errbuf = a.arg(5u64)
@@ -460,7 +460,7 @@ pub fn pcap_open_dead_prec(
 pub fn pcap_create(
     mut st: Win32T3NetRas3State,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let src = read_cstr_opt(a.rcx, MAX_STR_UNITS) ?? "any"
     if src.is_empty() {
         pcap_write_errbuf(a.rdx, "Empty source string")
@@ -472,7 +472,7 @@ pub fn pcap_create(
 pub fn pcap_activate(
     mut st: Win32T3NetRas3State,
     pcap_id: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let .Some(ph) = st.pcap_handles.remove(pcap_id) else { return ret_i32(PCAP_ERROR) }
     if ph.kind != PCAP_KIND_UNACTIVATED {
         st.pcap_handles.insert(pcap_id, move ph)
@@ -513,7 +513,7 @@ pub fn pcap_open_live_impl(
     promisc: i32,
     to_ms: i32,
     errbuf: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let .Some(src_str) = read_cstr_opt(src_va, MAX_STR_UNITS) else {
         pcap_write_errbuf(errbuf, "No capture device specified")
         return 0u64
@@ -553,7 +553,7 @@ pub fn pcap_open_offline_impl(
     fname_va: u64,
     prec: i32,
     errbuf: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let .Some(win_path) = read_cstr_opt(fname_va, MAX_STR_UNITS) else {
         pcap_write_errbuf(errbuf, "Null filename")
         return 0u64
@@ -631,7 +631,7 @@ pub fn pcap_breakloop(mut st: Win32T3NetRas3State, pcap_id: u64) needs { NetRas3
 pub fn pcap_compile(
     mut st: Win32T3NetRas3State,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let pcap_id = a.rcx
     let fp_va = a.rdx
     if !accessible_bytes(fp_va, 16u64, true) { return ret_i32(PCAP_ERROR) }
@@ -664,7 +664,7 @@ pub fn pcap_compile(
 pub fn pcap_compile_nopcap(
     mut st: Win32T3NetRas3State,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let snap = low_u32(a.rcx).cast_signed()
     let lt = low_u32(a.rdx).cast_signed()
     let dead = pcap_open_dead_prec(mut st, lt, snap, PCAP_TSTAMP_PRECISION_MICRO)
@@ -684,7 +684,7 @@ pub fn pcap_compile_nopcap(
 pub fn pcap_freecode(
     mut st: Win32T3NetRas3State,
     fp_va: u64,
-) needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(fp_va, 16u64, true) { return }
     let buf = rd_u64(fp_va + 8u64)
     state_heap_free(mut st, buf)
@@ -694,7 +694,7 @@ pub fn pcap_freecode(
 pub fn pcap_setfilter(
     mut st: Win32T3NetRas3State,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 16u64, false) { return ret_i32(PCAP_ERROR) }
     let .Some(ph) = st.pcap_handles.remove(a.rcx) else { return ret_i32(PCAP_ERROR) }
     let count = rd_u32(a.rdx).to_u64()
@@ -729,7 +729,7 @@ pub fn pcap_setfilter(
     0u64
 }
 
-pub fn pcap_offline_filter(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+pub fn pcap_offline_filter(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 16u64, false) { return 0u64 }
     let caplen = rd_u32(a.rdx + 8u64)
     let origlen = rd_u32(a.rdx + 12u64)
@@ -765,7 +765,7 @@ priv fn pcap_list_single_i32(
     out_va: u64,
     require_act: bool,
     val_is_dlt: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(out_va, 8u64, true) { return ret_i32(PCAP_ERROR) }
     let .Some(ph) = st.pcap_handles.get_view(pcap_id) else { return ret_i32(PCAP_ERROR) }
     if require_act && !pcap_is_activated(ph) { return ret_i32(PCAP_ERROR_NOT_ACTIVATED) }
@@ -830,7 +830,7 @@ pub fn pcap_set_field(mut st: Win32T3NetRas3State, pcap_id: u64, val: i32, which
     ret_i32(rc)
 }
 
-pub fn pcap_stats(st: Win32T3NetRas3State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+pub fn pcap_stats(st: Win32T3NetRas3State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 24u64, true) { return ret_i32(PCAP_ERROR) }
     let .Some(ph) = st.pcap_handles.get_view(a.rcx) else { return ret_i32(PCAP_ERROR) }
     if !pcap_is_activated(ph) { return ret_i32(PCAP_ERROR_NOT_ACTIVATED) }
@@ -841,7 +841,7 @@ pub fn pcap_stats(st: Win32T3NetRas3State, a: Win64Args) -> u64 needs { port_gue
 pub fn pcap_stats_ex(
     mut st: Win32T3NetRas3State,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if accessible_bytes(a.rdx, 4u64, true) { wr_i32(a.rdx, 24i32) }
     let .Some(ph) = st.pcap_handles.get_view(a.rcx) else { return 0u64 }
     let stats = ph.stats
@@ -853,7 +853,7 @@ pub fn pcap_stats_ex(
 pub fn pcap_setnonblock(
     mut st: Win32T3NetRas3State,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let .Some(ph) = st.pcap_handles.remove(a.rcx) else {
         pcap_write_errbuf(a.r8, "Invalid pcap handle")
         return ret_i32(PCAP_ERROR)
@@ -873,7 +873,7 @@ pub fn pcap_setnonblock(
 pub fn pcap_getnonblock(
     st: Win32T3NetRas3State,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let .Some(ph) = st.pcap_handles.get_view(a.rcx) else {
         pcap_write_errbuf(a.rdx, "Invalid pcap handle")
         return ret_i32(PCAP_ERROR)
@@ -893,7 +893,7 @@ pub fn pcap_next_ex_impl(
     pcap_id: u64,
     hdr_out: u64,
     data_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let .Some(ph) = st.pcap_handles.remove(pcap_id) else { return PCAP_ERROR }
     if ph.break_loop {
         ph.break_loop = false
@@ -1003,7 +1003,7 @@ pub fn pcap_next_ex_impl(
 pub fn pcap_next(
     mut st: Win32T3NetRas3State,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let tmp = state_heap_alloc(mut st, 16u64, true)
     if tmp == 0u64 { return 0u64 }
     defer { state_heap_free(mut st, tmp) }
@@ -1022,7 +1022,7 @@ pub fn pcap_loop_impl(
     mut st: Win32T3NetRas3State,
     a: Win64Args,
     is_loop: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let cb = a.r8
     if cb == 0u64 { return ret_i32(PCAP_ERROR) }
     let cnt = low_u32(a.rdx).cast_signed()
@@ -1053,7 +1053,7 @@ pub fn pcap_sendpacket_impl(
     pcap_id: u64,
     buf_va: u64,
     size: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if buf_va == 0u64 || size < 0i32 { return PCAP_ERROR }
     let n = size.cast_unsigned().to_u64()
     if !accessible_bytes(buf_va, n, false) { return PCAP_ERROR }
@@ -1077,7 +1077,7 @@ pub fn pcap_sendpacket_impl(
 pub fn pcap_dump_open(
     mut st: Win32T3NetRas3State,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let .Some(win_path) = read_cstr_opt(a.rdx, MAX_STR_UNITS) else { return 0u64 }
     let .Some(ph) = st.pcap_handles.get_view(a.rcx) else { return 0u64 }
     let lt = ph.linktype
@@ -1115,7 +1115,7 @@ pub fn pcap_dump_open(
 pub fn pcap_dump_open_append(
     mut st: Win32T3NetRas3State,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let .Some(win_path) = read_cstr_opt(a.rdx, MAX_STR_UNITS) else { return 0u64 }
     if !NetRas3Host.pcap_file_exists(win_path) {
         return pcap_dump_open(mut st, a)
@@ -1129,7 +1129,7 @@ pub fn pcap_dump_open_append(
     did
 }
 
-pub fn pcap_dump(st: Win32T3NetRas3State, a: Win64Args) needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+pub fn pcap_dump(st: Win32T3NetRas3State, a: Win64Args) needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 16u64, false) || a.r8 == 0u64 { return }
     let .Some(fid) = st.pcap_dumpers.get_cloned(a.rcx) else { return }
     let caplen = rd_u32(a.rdx + 8u64)
@@ -1161,7 +1161,7 @@ pub fn pcap_dump_close(mut st: Win32T3NetRas3State, dumper_id: u64) needs { NetR
 pub fn pcap_sendqueue_alloc(
     mut st: Win32T3NetRas3State,
     memsize: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let q = state_heap_alloc(mut st, 16u64, true)
     if q == 0u64 { return 0u64 }
     let buf = if memsize > 0u32 { state_heap_alloc(mut st, memsize.to_u64(), false) } else { 0u64 }
@@ -1178,13 +1178,13 @@ pub fn pcap_sendqueue_alloc(
 pub fn pcap_sendqueue_destroy(
     mut st: Win32T3NetRas3State,
     q_va: u64,
-) needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(q_va, 16u64, false) { return }
     state_heap_free(mut st, rd_u64(q_va + 8u64))
     state_heap_free(mut st, q_va)
 }
 
-pub fn pcap_sendqueue_queue(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+pub fn pcap_sendqueue_queue(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rcx, 16u64, true) || !accessible_bytes(a.rdx, 16u64, false) || a.r8 == 0u64 {
         return ret_i32(-1i32)
     }
@@ -1210,7 +1210,7 @@ pub fn pcap_sendqueue_queue(a: Win64Args) -> u64 needs { port_guest_mem.GuestMem
 pub fn pcap_sendqueue_transmit(
     mut st: Win32T3NetRas3State,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 16u64, false) { return 0u64 }
     let qlen = rd_u32(a.rdx + 4u64)
     let buf = rd_u64(a.rdx + 8u64)
@@ -1233,7 +1233,7 @@ pub fn pcap_sendqueue_transmit(
 pub fn pcap_ether_aton(
     st: Win32T3NetRas3State,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let .Some(text) = read_cstr_opt(a.rcx, 64u64) else { return 0u64 }
     let parts = text.split(":")
     if parts.len() != 6u64 { return 0u64 }
@@ -1252,12 +1252,12 @@ pub fn pcap_ether_aton(
     st.pcap_ether_va
 }
 
-pub fn pcap_remote_unsupported(errbuf: u64, ret_val: i64) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+pub fn pcap_remote_unsupported(errbuf: u64, ret_val: i64) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     pcap_write_errbuf(errbuf, "Remote capture daemon not supported")
     ret_i64(ret_val)
 }
 
-pub fn pcap_hopen_unsupported(errbuf: u64, msg: str) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+pub fn pcap_hopen_unsupported(errbuf: u64, msg: str) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     pcap_write_errbuf(errbuf, msg)
     0u64
 }

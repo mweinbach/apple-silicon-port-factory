@@ -38,6 +38,20 @@ pub fn create_iprop(
     lp_reserved: u64,
     lpp_prop_data: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        create_iprop_io(mut state, iid_va, lp_alloc, lp_more, lp_free, lp_reserved, lpp_prop_data)
+    }
+}
+
+pub fn create_iprop_io(
+    mut state: Mapi32CoreState,
+    iid_va: u64,
+    lp_alloc: u64,
+    lp_more: u64,
+    lp_free: u64,
+    lp_reserved: u64,
+    lpp_prop_data: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_null_out(lpp_prop_data)
     if iid_va != 0u64 {
         let .Some(g) = guest_read_guid(iid_va) else { return MAPI_E_INVALID_PARAMETER }
@@ -64,7 +78,7 @@ priv fn dispatch_iprop_slot(
     mut state: Mapi32CoreState,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     let this = a.arg(0u64)
     let .Some(face) = lookup_com_face(state, this) else { return hr_ret(MAPI_E_INVALID_PARAMETER) }
     if face.kind != KIND_IPROP { return hr_ret(MAPI_E_INVALID_PARAMETER) }
@@ -176,7 +190,7 @@ priv fn iprop_get_props(
     ul_flags: u32,
     lp_count: u64,
     lpp_props: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if (ul_flags & (0xFFFF_FFFFu32 ^ MAPI_UNICODE)) != 0u32
         || lp_tags == 0u64 || lp_count == 0u64 || lpp_props == 0u64 {
         return MAPI_E_INVALID_PARAMETER
@@ -229,7 +243,7 @@ priv fn iprop_get_prop_list(
     id: u32,
     ul_flags: u32,
     lpp_tags: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if (ul_flags & (0xFFFF_FFFFu32 ^ MAPI_UNICODE)) != 0u32 || lpp_tags == 0u64 {
         return MAPI_E_INVALID_PARAMETER
     }
@@ -262,7 +276,7 @@ priv fn iprop_set_props(
     ul_values: u32,
     lp_props: u64,
     lpp_probs: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if lp_props == 0u64 { return MAPI_E_INVALID_PARAMETER }
     write_null_out(lpp_probs)
     for i in 0u64..ul_values.to_u64() {
@@ -328,7 +342,7 @@ priv fn iprop_delete_props(
     id: u32,
     lp_tags: u64,
     lpp_probs: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if lp_tags == 0u64 { return MAPI_E_INVALID_PARAMETER }
     write_null_out(lpp_probs)
     let c_values = guest_rd_u32(lp_tags)
@@ -401,7 +415,7 @@ priv fn iprop_set_prop_access(
     id: u32,
     lp_tags: u64,
     lp_access: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lp_tags == 0u64 || lp_access == 0u64 { return MAPI_E_INVALID_PARAMETER }
     let c_values = guest_rd_u32(lp_tags)
     for i in 0u64..c_values.to_u64() {
@@ -431,7 +445,7 @@ priv fn iprop_get_prop_access(
     id: u32,
     lpp_tags: u64,
     lpp_access: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if lpp_tags == 0u64 || lpp_access == 0u64 { return MAPI_E_INVALID_PARAMETER }
     write_null_out(lpp_tags)
     write_null_out(lpp_access)

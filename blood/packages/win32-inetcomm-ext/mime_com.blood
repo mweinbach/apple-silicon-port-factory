@@ -31,7 +31,7 @@ priv fn release_html_state(mut st: InetcommExtState, html_id: u32) {
     }
 }
 
-priv fn new_mime_style(mut st: InetcommExtState, html_id: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn new_mime_style(mut st: InetcommExtState, html_id: u32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let id = alloc_next_id(mut st)
     let base = alloc_com_header_1(mut st, KIND_HTML_STYLE, IFACE_HTML_STYLE, id)
     if base == 0u64 { return 0u64 }
@@ -46,7 +46,7 @@ priv fn new_mime_element(
     is_body: bool,
     move src_attr: str,
     html_id: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let id = alloc_next_id(mut st)
     let base = alloc_com_header_2(mut st, KIND_HTML_ELEM, IFACE_HTML_ELEM, IFACE_HTML_BODY, id)
     if base == 0u64 { return 0u64 }
@@ -67,7 +67,7 @@ priv fn new_mime_collection(
     tag_name: str,
     move items: Vec<str>,
     html_id: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let id = alloc_next_id(mut st)
     let base = alloc_com_header_1(mut st, KIND_HTML_COLL, IFACE_HTML_COLL, id)
     if base == 0u64 { return 0u64 }
@@ -84,6 +84,7 @@ priv fn new_mime_collection(
 
 priv fn new_mime_html_doc(mut st: InetcommExtState, move state: MimeHtmlState) -> u64 needs {
     port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo,
 } {
     let html_id = alloc_next_id(mut st)
     let doc_id = alloc_next_id(mut st)
@@ -116,6 +117,7 @@ priv fn lookup_own_doc_html_id(st: InetcommExtState, va: u64) -> Option<u32> {
 priv fn dispatch_html_style_slot(mut st: InetcommExtState, slot: u32, a: Win64Args) -> u64 needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     let this = a.rcx
     match slot {
@@ -195,6 +197,7 @@ priv fn dispatch_html_style_slot(mut st: InetcommExtState, slot: u32, a: Win64Ar
 priv fn elem_qi(mut st: InetcommExtState, this: u64, require_body: bool, riid: u64, ppv: u64) -> i32 needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     if ppv == 0u64 || !valid_out_bytes(st, ppv, 8u64) { return E_POINTER }
     let _ = guest_wr_u64(ppv, 0u64)
@@ -262,6 +265,7 @@ priv fn elem_release(mut st: InetcommExtState, this: u64, require_body: bool) ->
 priv fn dispatch_html_elem_slot(mut st: InetcommExtState, slot: u32, a: Win64Args) -> u64 needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     let this = a.rcx
     if slot == 0u32 { return hr_to_rax(elem_qi(mut st, this, false, a.rdx, a.r8)) }
@@ -459,6 +463,7 @@ priv fn dispatch_html_elem_slot(mut st: InetcommExtState, slot: u32, a: Win64Arg
 priv fn dispatch_html_body_slot(mut st: InetcommExtState, slot: u32, a: Win64Args) -> u64 needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     let this = a.rcx
     if slot == 0u32 { return hr_to_rax(elem_qi(mut st, this, true, a.rdx, a.r8)) }
@@ -519,6 +524,7 @@ priv fn clone_strs(src: [str]) -> Vec<str> {
 priv fn dispatch_html_coll_slot(mut st: InetcommExtState, slot: u32, a: Win64Args) -> u64 needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     let this = a.rcx
     match slot {
@@ -620,6 +626,7 @@ priv fn dispatch_html_coll_slot(mut st: InetcommExtState, slot: u32, a: Win64Arg
 priv fn doc_qi(mut st: InetcommExtState, this: u64, riid: u64, ppv: u64) -> i32 needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     if ppv == 0u64 || !valid_out_bytes(st, ppv, 8u64) { return E_POINTER }
     let _ = guest_wr_u64(ppv, 0u64)
@@ -672,6 +679,7 @@ priv fn doc_release(mut st: InetcommExtState, this: u64) -> u32 needs { port_gue
 
 priv fn doc_write_impl(mut st: InetcommExtState, hid: u32, psa: u64, newline: bool) -> i32 needs {
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     let appended = std.bytes.Bytes.new()
     if psa != 0u64 {
@@ -708,6 +716,7 @@ priv fn doc_write_impl(mut st: InetcommExtState, hid: u32, psa: u64, newline: bo
 priv fn dispatch_html_doc_slot(mut st: InetcommExtState, slot: u32, a: Win64Args) -> u64 needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     let this = a.rcx
     if slot == 0u32 { return hr_to_rax(doc_qi(mut st, this, a.rdx, a.r8)) }
@@ -838,6 +847,7 @@ priv fn dispatch_html_doc_slot(mut st: InetcommExtState, slot: u32, a: Win64Args
 priv fn dispatch_html_doc_persist_slot(mut st: InetcommExtState, slot: u32, a: Win64Args) -> u64 needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     let this = a.rcx
     if slot == 0u32 { return hr_to_rax(doc_qi(mut st, this, a.rdx, a.r8)) }

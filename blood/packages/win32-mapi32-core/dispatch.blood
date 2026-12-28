@@ -13,7 +13,7 @@
 /// or pointer arguments and returns only (max 12 args; zero XMM).
 namespace win32_mapi32_core
 
-priv fn omi_install_filter_hook(mut state: Mapi32CoreState, flags: u32) -> u64 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+priv fn omi_install_filter_hook(mut state: Mapi32CoreState, flags: u32) -> u64 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     let _ = omi_forward5(mut state, .Some("InstallFilterHook"), 0u16, flags.to_u64(), 0u64, 0u64, 0u64, 0u64)
     0u64
 }
@@ -22,13 +22,13 @@ priv fn dispatch_export_chunk0(
     mut state: Mapi32CoreState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     let rv: u64 = match id {
         0u32 => bmapi_details(mut state, a.arg(0u64), a.u32(1u64), a.arg(2u64), a.u32(3u64), a.u32(4u64)).to_u64() // BMAPIDetails
         1u32 => cb_of_encoded(a.arg(0u64)).to_u64() // CbOfEncoded
         2u32 => cb_of_encoded(a.arg(0u64)).to_u64() // CbOfEncoded@4
-        3u32 => hr_ret(create_iprop(mut state, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64), a.arg(5u64))) // CreateIProp
-        4u32 => hr_ret(create_iprop(mut state, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64), a.arg(5u64))) // CreateIProp@24
+        3u32 => hr_ret(create_iprop_io(mut state, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64), a.arg(5u64))) // CreateIProp
+        4u32 => hr_ret(create_iprop_io(mut state, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64), a.arg(5u64))) // CreateIProp@24
         5u32 => deinit_mapi_util(mut state) // DeinitMapiUtil
         6u32 => deinit_mapi_util(mut state) // DeinitMapiUtil@0
         7u32 => hr_ret(dll_can_unload_now(state)) // DllCanUnloadNow
@@ -81,7 +81,7 @@ priv fn dispatch_export_chunk1(
     mut state: Mapi32CoreState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     let rv: u64 = match id {
         48u32 => ft_mul_dw(a.u32(0u64), a.arg(1u64)) // FtMulDw@12
         49u32 => ft_mul_dw_dw(a.u32(0u64), a.u32(1u64)) // FtMulDwDw
@@ -126,10 +126,10 @@ priv fn dispatch_export_chunk1(
         88u32 => lp_val_find_prop(a.u32(0u64), a.u32(1u64), a.arg(2u64)) // LpValFindProp@12
         89u32 => hr_ret(mapi_admin_profiles(a.arg(1u64))) // MAPIAdminProfiles
         90u32 => hr_ret(mapi_admin_profiles(a.arg(1u64))) // MAPIAdminProfiles@8
-        91u32 => hr_ret(mapi_allocate_buffer(mut state, a.u32(0u64), a.arg(1u64))) // MAPIAllocateBuffer
-        92u32 => hr_ret(mapi_allocate_buffer(mut state, a.u32(0u64), a.arg(1u64))) // MAPIAllocateBuffer@8
-        93u32 => hr_ret(mapi_allocate_more(mut state, a.u32(0u64), a.arg(1u64), a.arg(2u64))) // MAPIAllocateMore
-        94u32 => hr_ret(mapi_allocate_more(mut state, a.u32(0u64), a.arg(1u64), a.arg(2u64))) // MAPIAllocateMore@12
+        91u32 => hr_ret(mapi_allocate_buffer_io(mut state, a.u32(0u64), a.arg(1u64))) // MAPIAllocateBuffer
+        92u32 => hr_ret(mapi_allocate_buffer_io(mut state, a.u32(0u64), a.arg(1u64))) // MAPIAllocateBuffer@8
+        93u32 => hr_ret(mapi_allocate_more_io(mut state, a.u32(0u64), a.arg(1u64), a.arg(2u64))) // MAPIAllocateMore
+        94u32 => hr_ret(mapi_allocate_more_io(mut state, a.u32(0u64), a.arg(1u64), a.arg(2u64))) // MAPIAllocateMore@12
         95u32 => mapi_delete_mail(mut state, a.arg(0u64), a.arg(2u64)).to_u64() // MAPIDeleteMail
         _ => return .None
     }
@@ -140,7 +140,7 @@ priv fn dispatch_export_chunk2(
     mut state: Mapi32CoreState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     let rv: u64 = match id {
         96u32 => mapi_free_buffer(mut state, a.arg(0u64)).to_u64() // MAPIFreeBuffer
         97u32 => mapi_free_buffer(mut state, a.arg(0u64)).to_u64() // MAPIFreeBuffer@4
@@ -156,7 +156,7 @@ priv fn dispatch_export_chunk2(
         107u32 => hr_ret(mapi_open_form_mgr(mut state, a.arg(0u64), a.arg(1u64))) // MAPIOpenFormMgr@8
         108u32 => hr_ret(mapi_open_local_form_container(mut state, a.arg(0u64))) // MAPIOpenLocalFormContainer
         109u32 => hr_ret(mapi_open_local_form_container(mut state, a.arg(0u64))) // MAPIOpenLocalFormContainer@4
-        110u32 => mapi_resolve_name(mut state, a.arg(2u64), a.arg(5u64)).to_u64() // MAPIResolveName
+        110u32 => mapi_resolve_name_io(mut state, a.arg(2u64), a.arg(5u64)).to_u64() // MAPIResolveName
         111u32 => mapi_uninitialize(mut state) // MAPIUninitialize
         112u32 => mapi_uninitialize(mut state) // MAPIUninitialize@0
         113u32 => hr_ret(Mapi32CoreHost.compare_string_w(a.u32(0u64), a.u32(1u64), a.arg(2u64), a.i32(3u64), a.arg(4u64), a.i32(5u64))) // MNLS_CompareStringW
@@ -199,7 +199,7 @@ priv fn dispatch_export_chunk3(
     mut state: Mapi32CoreState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     let rv: u64 = match id {
         144u32 => hr_ret(sc_count_props(a.i32(0u64), a.arg(1u64), a.arg(2u64))) // ScCountProps
         145u32 => hr_ret(sc_count_props(a.i32(0u64), a.arg(1u64), a.arg(2u64))) // ScCountProps@12
@@ -252,12 +252,13 @@ priv fn dispatch_export_chunk3(
     .Some(rv)
 }
 
-/// Dispatch primary export slot ID `0..EXPORT_COUNT` with active `Mapi32CoreHost`.
-pub fn dispatch_by_id_with_host(
+/// Dispatch primary export slot ID `0..EXPORT_COUNT` with active `Mapi32CoreHost`
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_by_id_with_host_io(
     mut state: Mapi32CoreState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if state.destroyed { return .None }
     if id < 48u32 { return dispatch_export_chunk0(mut state, id, a) }
     if id < 96u32 { return dispatch_export_chunk1(mut state, id, a) }
@@ -269,11 +270,22 @@ pub fn dispatch_by_id_with_host(
     .None
 }
 
+/// Dispatch primary export slot ID `0..EXPORT_COUNT` with active `Mapi32CoreHost`.
+pub fn dispatch_by_id_with_host(
+    mut state: Mapi32CoreState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut state, id, a)
+    }
+}
+
 priv fn dispatch_vtable_slot(
     mut state: Mapi32CoreState,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     let s = slot.to_u64()
     if s < VT_IPROP_BASE { return .Some(dispatch_malloc_slot(mut state, s - VT_MALLOC_BASE, a.arg(0u64), a.arg(1u64), a.arg(2u64))) }
     if s < VT_ADVISE_BASE { return .Some(dispatch_iprop_slot(mut state, s - VT_IPROP_BASE, a)) }
@@ -428,16 +440,16 @@ pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> u64 {
 // Uniform VA dispatch entry points
 // ---------------------------------------------------------------------------
 
-pub fn dispatch_va_at_with_host(
+pub fn dispatch_va_at_with_host_io(
     mut state: Mapi32CoreState,
     base: u64,
     stride: u64,
     va: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if state.destroyed { return .None }
     if export_id_from_va_at(base, stride, va) is .Some(id) {
-        return dispatch_by_id_with_host(mut state, id, a)
+        return dispatch_by_id_with_host_io(mut state, id, a)
     }
     if vtable_slot_from_va_at(base, stride, va) is .Some(vslot) {
         return dispatch_vtable_slot(mut state, vslot, a)
@@ -448,6 +460,18 @@ pub fn dispatch_va_at_with_host(
         }
     }
     .None
+}
+
+pub fn dispatch_va_at_with_host(
+    mut state: Mapi32CoreState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut state, base, stride, va, a)
+    }
 }
 
 pub fn dispatch_va_at(
@@ -462,12 +486,22 @@ pub fn dispatch_va_at(
     }
 }
 
+pub fn dispatch_va_with_host_io(
+    mut state: Mapi32CoreState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
+    dispatch_va_at_with_host_io(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
 pub fn dispatch_va_with_host(
     mut state: Mapi32CoreState,
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
-    dispatch_va_at_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut state, va, a)
+    }
 }
 
 pub fn dispatch_va(

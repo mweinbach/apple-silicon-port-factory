@@ -15,7 +15,7 @@ namespace win32_inetcomm_core
 // Shared callback retention & disconnected IInternetTransport helpers
 // ---------------------------------------------------------------------------
 
-pub fn retain_transport_callback(mut st: InetCommCoreState, ptr_va: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+pub fn retain_transport_callback(mut st: InetCommCoreState, ptr_va: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if ptr_va == 0u64 { return .Err(E_INVALIDARG) }
     if is_own_transport_va(st, ptr_va) || overlaps_own_com_header(st, ptr_va, 8u64) {
         return .Err(E_INVALIDARG)
@@ -36,7 +36,7 @@ pub fn retain_transport_callback(mut st: InetCommCoreState, ptr_va: u64) -> Resu
     .Ok(ptr_va)
 }
 
-pub fn release_transport_callback(mut st: InetCommCoreState, ptr_va: u64) needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+pub fn release_transport_callback(mut st: InetCommCoreState, ptr_va: u64) needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if ptr_va != 0u64 {
         if validated_com_method(ptr_va, 2u32) is .Ok(rel_fn) {
             let _ = call_fn_raw(mut st, rel_fn, [ptr_va])
@@ -48,27 +48,27 @@ pub fn disconnected_is_state(isstate: u32) -> i32 {
     if isstate == IXP_IS_READY { S_OK } else { S_FALSE }
 }
 
-pub fn disconnected_get_server_info(st: InetCommCoreState, p_srv: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+pub fn disconnected_get_server_info(st: InetCommCoreState, p_srv: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if p_srv == 0u64 { return E_INVALIDARG }
     if !writable_guest(st, p_srv, INETSERVER_SIZE) { return E_POINTER }
     let _ = guest_zero(p_srv, INETSERVER_SIZE)
     S_OK
 }
 
-pub fn disconnected_inet_server_from_account(st: InetCommCoreState, p_acc: u64, p_srv: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+pub fn disconnected_inet_server_from_account(st: InetCommCoreState, p_acc: u64, p_srv: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if p_acc == 0u64 || p_srv == 0u64 { return E_INVALIDARG }
     if !writable_guest(st, p_srv, INETSERVER_SIZE) { return E_POINTER }
     let _ = guest_zero(p_srv, INETSERVER_SIZE)
     E_NOTIMPL
 }
 
-pub fn disconnected_connect(initialized: bool, p_srv: u64) -> i32 needs { InetCommCoreHost } {
+pub fn disconnected_connect(initialized: bool, p_srv: u64) -> i32 needs { InetCommCoreHost, win32_rt_base.GuestIo } {
     if p_srv == 0u64 { return E_INVALIDARG }
     if !readable(p_srv, INETSERVER_SIZE) { return E_POINTER }
     if !initialized { IXP_E_NOT_INIT } else { IXP_E_FAILED_TO_CONNECT }
 }
 
-priv fn check_optional_ansi_path(ptr_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+priv fn check_optional_ansi_path(ptr_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if ptr_va == 0u64 { return S_OK }
     match read_cstr_transport(ptr_va, MAX_LOG_PATH_UNITS) {
         .Ok(_) => S_OK
@@ -76,7 +76,7 @@ priv fn check_optional_ansi_path(ptr_va: u64) -> i32 needs { port_guest_mem.Gues
     }
 }
 
-priv fn check_optional_wide_path(ptr_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+priv fn check_optional_wide_path(ptr_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if ptr_va == 0u64 { return S_OK }
     match read_wstr_units_transport(ptr_va, MAX_LOG_PATH_UNITS) {
         .Ok(_) => S_OK
@@ -271,7 +271,7 @@ pub struct ImapTransportObj {
     pub option45: u32
 }
 
-pub fn api_create_imap_transport2(mut st: InetCommCoreState, pp_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+pub fn api_create_imap_transport2(mut st: InetCommCoreState, pp_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if pp_va == 0u64 { return E_INVALIDARG }
     if !writable_guest(st, pp_va, 8u64) { return E_POINTER }
     let _ = guest_wr_u64(pp_va, 0u64)
@@ -287,7 +287,7 @@ pub fn api_create_imap_transport2(mut st: InetCommCoreState, pp_va: u64) -> i32 
     S_OK
 }
 
-priv fn imap_replace_callback(mut st: InetCommCoreState, this_va: u64, id: u32, p_cb: u64, mark_init: bool) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+priv fn imap_replace_callback(mut st: InetCommCoreState, this_va: u64, id: u32, p_cb: u64, mark_init: bool) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     let new_cb = match retain_transport_callback(mut st, p_cb) {
         .Ok(v) => v
         .Err(hr) => return hr
@@ -312,7 +312,7 @@ priv fn imap_replace_callback(mut st: InetCommCoreState, this_va: u64, id: u32, 
     S_OK
 }
 
-priv fn dispatch_imap_slot(mut st: InetCommCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+priv fn dispatch_imap_slot(mut st: InetCommCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com_checked(st, a.rcx, KIND_IMAP) else {
         if slot == 1u32 || slot == 2u32 { return 0u64 }
         if slot == 4u32 { return std.u32.MAX.to_u64() }
@@ -573,7 +573,7 @@ priv fn dispatch_imap_slot(mut st: InetCommCoreState, slot: u32, a: Win64Args) -
     hr_to_rax(hr)
 }
 
-priv fn imap_mailbox_to_utf7(st: InetCommCoreState, src_va: u64, dst_va: u64, cp: u32) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+priv fn imap_mailbox_to_utf7(st: InetCommCoreState, src_va: u64, dst_va: u64, cp: u32) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if dst_va == 0u64 { return E_INVALIDARG }
     if !writable_guest(st, dst_va, 8u64) { return E_POINTER }
     if src_va == 0u64 {
@@ -606,7 +606,7 @@ priv fn imap_mailbox_to_utf7(st: InetCommCoreState, src_va: u64, dst_va: u64, cp
     S_OK
 }
 
-priv fn imap_utf7_to_mailbox(st: InetCommCoreState, id: u32, src_va: u64, dst_va: u64, cp: u32) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+priv fn imap_utf7_to_mailbox(st: InetCommCoreState, id: u32, src_va: u64, dst_va: u64, cp: u32) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if dst_va == 0u64 { return E_INVALIDARG }
     if !writable_guest(st, dst_va, 8u64) { return E_POINTER }
     if src_va == 0u64 {
@@ -667,7 +667,7 @@ pub struct NntpTransportObj {
     pub callback: u64
 }
 
-pub fn api_create_nntp_transport(mut st: InetCommCoreState, pp_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+pub fn api_create_nntp_transport(mut st: InetCommCoreState, pp_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if pp_va == 0u64 { return E_INVALIDARG }
     if !writable_guest(st, pp_va, 8u64) { return E_POINTER }
     let _ = guest_wr_u64(pp_va, 0u64)
@@ -680,7 +680,7 @@ pub fn api_create_nntp_transport(mut st: InetCommCoreState, pp_va: u64) -> i32 n
     S_OK
 }
 
-priv fn nntp_init_common(mut st: InetCommCoreState, this_va: u64, id: u32, p_cb: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+priv fn nntp_init_common(mut st: InetCommCoreState, this_va: u64, id: u32, p_cb: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     let new_cb = match retain_transport_callback(mut st, p_cb) {
         .Ok(v) => v
         .Err(hr) => return hr
@@ -705,7 +705,7 @@ priv fn nntp_init_common(mut st: InetCommCoreState, this_va: u64, id: u32, p_cb:
     S_OK
 }
 
-priv fn dispatch_nntp_slot(mut st: InetCommCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+priv fn dispatch_nntp_slot(mut st: InetCommCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com_checked(st, a.rcx, KIND_NNTP) else {
         if slot == 1u32 || slot == 2u32 { return 0u64 }
         if slot == 4u32 { return std.u32.MAX.to_u64() }

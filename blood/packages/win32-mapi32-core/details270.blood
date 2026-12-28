@@ -36,7 +36,7 @@ priv struct ResolvedDetails {
     entry_id: Vec<u8>
 }
 
-priv fn det_span_readable(addr: u64, len: u64) -> bool needs { Mapi32CoreHost } {
+priv fn det_span_readable(addr: u64, len: u64) -> bool needs { Mapi32CoreHost, win32_rt_base.GuestIo } {
     if len == 0u64 { return true }
     if addr == 0u64 || checked_add64(addr, len).is_none() || !readable_span(addr, len) { return false }
     if Mapi32CoreHost.heap_block_size(addr) is .Some(sz) {
@@ -48,7 +48,7 @@ priv fn det_span_readable(addr: u64, len: u64) -> bool needs { Mapi32CoreHost } 
 priv fn det_read_bstr_ansi(
     bstr: u64,
     used: u64,
-) -> Result<(Option<Vec<u8>>, u64), u32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> Result<(Option<Vec<u8>>, u64), u32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if bstr == 0u64 { return .Ok((.None, used)) }
     let .Some(base) = checked_sub64(bstr, 4u64) else { return .Err(MAPI_E_INVALID_RECIPS) }
     if !det_span_readable(base, 6u64) { return .Err(MAPI_E_INVALID_RECIPS) }
@@ -218,7 +218,7 @@ priv fn det_resolve_recipient(
 priv fn det_ansi_display(
     mut state: Mapi32CoreState,
     bytes: [u8],
-) -> str needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> str needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if bytes.is_empty() { return "(none)" }
     let truncated = bytes.len() > DET_MAX_DISPLAY_FIELD
     let slice = if truncated { bytes_slice(bytes, 0u64, DET_MAX_DISPLAY_FIELD) } else { bytes_slice(bytes, 0u64, bytes.len()) }
@@ -274,7 +274,7 @@ pub fn bmapi_details(
     vb_recip: u64,
     flags: u32,
     reserved: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     let tid = Mapi32CoreHost.current_thread_id()
     if state.in_details_tids.contains(tid) { return MAPI_E_FAILURE }
     let _ = state.in_details_tids.insert(tid)
@@ -290,7 +290,7 @@ priv fn bmapi_details_inner(
     vb_recip: u64,
     flags: u32,
     reserved: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if reserved != 0u32 { return MAPI_E_FAILURE }
     if (flags & (0xFFFF_FFFFu32 ^ DET_SUPPORTED_FLAGS)) != 0u32 { return MAPI_E_NOT_SUPPORTED }
     if vb_recip == 0u64 || !det_span_readable(vb_recip, VB_RECIP_SIZE) { return MAPI_E_FAILURE }
@@ -399,7 +399,7 @@ pub fn bmapi_details_unlocked(
     vb_recip: u64,
     flags: u32,
     reserved: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease, win32_rt_base.GuestIo } {
     if reserved != 0u32 { return MAPI_E_FAILURE }
     if (flags & (0xFFFF_FFFFu32 ^ DET_SUPPORTED_FLAGS)) != 0u32 { return MAPI_E_NOT_SUPPORTED }
     if vb_recip == 0u64 || !det_span_readable(vb_recip, VB_RECIP_SIZE) { return MAPI_E_FAILURE }

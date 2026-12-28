@@ -21,7 +21,7 @@ priv fn dispatch_npptools(
     mut st: Win32T3NetRas1State,
     id: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     match id {
         28u32 => 0u64 // ClearEventData
         29u32 => ret_u32(npp_create_blob(mut st, a.rcx))
@@ -93,7 +93,7 @@ priv fn dispatch_nsi(
     mut st: Win32T3NetRas1State,
     id: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     match id {
         88u32 => ret_u32(nsi_alloc_get_persistent_with_mask_table(mut st, a))
         89u32 => ret_u32(nsi_allocate_and_get_table(mut st, a))
@@ -134,7 +134,7 @@ priv fn dispatch_qmgr_srvsvc(
     mut st: Win32T3NetRas1State,
     id: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     match id {
         114u32 => ret_i32(qmgr_dll_can_unload_now(st))
         115u32 => ret_i32(qmgr_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8))
@@ -159,7 +159,7 @@ priv fn dispatch_traffic_websocket(
     mut st: Win32T3NetRas1State,
     id: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     match id {
         130u32 => ret_u32(ERROR_NOT_SUPPORTED) // TcAddClassMap
         131u32 => ret_u32(tc_add_filter(mut st, a.rcx, a.rdx, a.r8))
@@ -207,18 +207,30 @@ priv fn dispatch_traffic_websocket(
     }
 }
 
-/// Dispatch a public export by dense slot ID (`0..164`) under an active `NetRas1Host`.
-pub fn dispatch_by_id_with_host(
+/// Dispatch a public export by dense slot ID (`0..164`) under an active `NetRas1Host`
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_by_id_with_host_io(
     mut st: Win32T3NetRas1State,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if id.to_u64() >= EXPORT_COUNT || st.destroyed { return .None }
     if id < 28u32 { return .Some(dispatch_nddeapi(id)) }
     if id < 88u32 { return .Some(dispatch_npptools(mut st, id, a)) }
     if id < 114u32 { return .Some(dispatch_nsi(mut st, id, a)) }
     if id < 130u32 { return .Some(dispatch_qmgr_srvsvc(mut st, id, a)) }
     .Some(dispatch_traffic_websocket(mut st, id, a))
+}
+
+/// Dispatch a public export by dense slot ID (`0..164`) under an active `NetRas1Host`.
+pub fn dispatch_by_id_with_host(
+    mut st: Win32T3NetRas1State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut st, id, a)
+    }
 }
 
 /// Dispatch a public export by dense slot ID under `NetRas1Host.Unavailable`.
@@ -232,6 +244,24 @@ pub fn dispatch_by_id(
     }
 }
 
+/// Dispatch a public export or internal `qmgr.dll` COM vtable VA relative to `(base, stride)`
+/// with active `NetRas1Host` and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_at_with_host_io(
+    mut st: Win32T3NetRas1State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
+    if export_id_from_va_at(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host_io(mut st, id, a)
+    }
+    if com_slot_from_va_at(base, stride, va) is .Some(slot) {
+        return qmgr_dispatch_com_slot(mut st, slot, a)
+    }
+    .None
+}
+
 /// Dispatch a public export or internal `qmgr.dll` COM vtable VA relative to `(base, stride)`.
 pub fn dispatch_va_at_with_host(
     mut st: Win32T3NetRas1State,
@@ -240,13 +270,9 @@ pub fn dispatch_va_at_with_host(
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas1Host } {
-    if export_id_from_va_at(base, stride, va) is .Some(id) {
-        return dispatch_by_id_with_host(mut st, id, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut st, base, stride, va, a)
     }
-    if com_slot_from_va_at(base, stride, va) is .Some(slot) {
-        return qmgr_dispatch_com_slot(mut st, slot, a)
-    }
-    .None
 }
 
 pub fn dispatch_va_at(
@@ -261,12 +287,22 @@ pub fn dispatch_va_at(
     }
 }
 
+pub fn dispatch_va_with_host_io(
+    mut st: Win32T3NetRas1State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
+    dispatch_va_at_with_host_io(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
 pub fn dispatch_va_with_host(
     mut st: Win32T3NetRas1State,
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas1Host } {
-    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut st, va, a)
+    }
 }
 
 pub fn dispatch_va(

@@ -13,7 +13,7 @@ pub fn try_get_class_object(
     mut st: Win32T3NetRas3State,
     dll_hint: str,
     a: Win64Args,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if st.destroyed { return .None }
     if dll_hint.is_empty() || std.text.eq_ignore_ascii_case(dll_hint, "hnetcfg.dll") {
         let hr = low_u32(hnetcfg_dll_get_class_object(mut st, a)).cast_signed()
@@ -34,7 +34,7 @@ priv fn dispatch_0_71(
     mut st: Win32T3NetRas3State,
     id: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if id < 23u32 {
         return match id {
             2u32 => ret_i32(S_OK) // connect!DllCanUnloadNow
@@ -109,7 +109,7 @@ priv fn dispatch_wlan(
     mut st: Win32T3NetRas3State,
     id: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     match id {
         72u32 => wlan_allocate_memory(mut st, low_u32(a.rcx))
         73u32 => wlan_close_handle(mut st, a)
@@ -157,7 +157,7 @@ priv fn dispatch_wpcap_lo(
     mut st: Win32T3NetRas3State,
     id: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     match id {
         111u32 => 0u64 // bpf_dump
         112u32 => ret_u32(bpf_filter_impl(a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9)))
@@ -215,7 +215,7 @@ priv fn dispatch_wpcap_hi(
     mut st: Win32T3NetRas3State,
     id: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let iv = low_u32(a.rdx).cast_signed()
     match id {
         165u32 => pcap_lookupdev(mut st, a.rcx)
@@ -271,17 +271,29 @@ priv fn dispatch_wpcap_hi(
     }
 }
 
+/// Dispatch a public export by dense slot ID (`0..220`) under an active `NetRas3Host`
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_by_id_with_host_io(
+    mut st: Win32T3NetRas3State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
+    if id.to_u64() >= EXPORT_COUNT || st.destroyed { return .None }
+    if id < 72u32 { return .Some(dispatch_0_71(mut st, id, a)) }
+    if id < 111u32 { return .Some(dispatch_wlan(mut st, id, a)) }
+    if id < 165u32 { return .Some(dispatch_wpcap_lo(mut st, id, a)) }
+    .Some(dispatch_wpcap_hi(mut st, id, a))
+}
+
 /// Dispatch a public export by dense slot ID (`0..220`) under an active `NetRas3Host`.
 pub fn dispatch_by_id_with_host(
     mut st: Win32T3NetRas3State,
     id: u32,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas3Host } {
-    if id.to_u64() >= EXPORT_COUNT || st.destroyed { return .None }
-    if id < 72u32 { return .Some(dispatch_0_71(mut st, id, a)) }
-    if id < 111u32 { return .Some(dispatch_wlan(mut st, id, a)) }
-    if id < 165u32 { return .Some(dispatch_wpcap_lo(mut st, id, a)) }
-    .Some(dispatch_wpcap_hi(mut st, id, a))
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut st, id, a)
+    }
 }
 
 /// Dispatch a public export by dense slot ID under `NetRas3Host.Unavailable`.
@@ -305,6 +317,17 @@ pub fn dispatch_com_slot_with_host(
     slot: u32,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_com_slot_with_host_io(mut st, slot, a)
+    }
+}
+
+/// Dispatch an internal COM vtable method token index (`0..264`) with `win32_rt_base.GuestIo`.
+pub fn dispatch_com_slot_with_host_io(
+    mut st: Win32T3NetRas3State,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if st.destroyed || slot.to_u64() >= COM_METHOD_COUNT { return .None }
     if slot < 3u32 {
         return .Some(match slot {
@@ -344,6 +367,22 @@ pub fn dispatch_com_slot_with_host(
 // VA, name, and HostCall dispatch entry points
 // ---------------------------------------------------------------------------
 
+pub fn dispatch_va_at_with_host_io(
+    mut st: Win32T3NetRas3State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
+    if export_id_from_va_at(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host_io(mut st, id, a)
+    }
+    if com_slot_from_va_at(base, stride, va) is .Some(slot) {
+        return dispatch_com_slot_with_host_io(mut st, slot, a)
+    }
+    .None
+}
+
 pub fn dispatch_va_at_with_host(
     mut st: Win32T3NetRas3State,
     base: u64,
@@ -351,13 +390,9 @@ pub fn dispatch_va_at_with_host(
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas3Host } {
-    if export_id_from_va_at(base, stride, va) is .Some(id) {
-        return dispatch_by_id_with_host(mut st, id, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut st, base, stride, va, a)
     }
-    if com_slot_from_va_at(base, stride, va) is .Some(slot) {
-        return dispatch_com_slot_with_host(mut st, slot, a)
-    }
-    .None
 }
 
 pub fn dispatch_va_at(
@@ -372,12 +407,22 @@ pub fn dispatch_va_at(
     }
 }
 
+pub fn dispatch_va_with_host_io(
+    mut st: Win32T3NetRas3State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
+    dispatch_va_at_with_host_io(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
 pub fn dispatch_va_with_host(
     mut st: Win32T3NetRas3State,
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas3Host } {
-    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut st, va, a)
+    }
 }
 
 pub fn dispatch_va(

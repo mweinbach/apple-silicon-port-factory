@@ -132,7 +132,7 @@ priv fn t_build_min_cfb_v3() -> Vec<u8> {
 // ---------------------------------------------------------------------------
 
 test "mapi32_core HrAllocAdviseSink and HrAddColumnsEx" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let sh = std.sync.Shared.new_mutex(t_mock_state())
         defer t_release_mock(move sh)
         let st = Mapi32CoreState.new()?
@@ -191,7 +191,7 @@ test "mapi32_core forms cfg, container, and form manager" {
     let .Ok(rec2) = parse_cfg(ser) else { assert false; return }
     assert rec2.message_class == "IPM.Note.Custom" && rec2.props.len() == 1u64
 
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let sh = std.sync.Shared.new_mutex(t_mock_state())
         defer t_release_mock(move sh)
         std.sync.Shared.with_mutex(sh) { mut m => {
@@ -289,7 +289,7 @@ test "mapi32_core tnef and rtf sync roundtrips" {
     push_u32_le(mut lz, 0x1234_5678u32)
     assert rtf_decompress(lz) == .Err(MAPI_E_CORRUPT_DATA)
 
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let sh = std.sync.Shared.new_mutex(t_mock_state())
         defer t_release_mock(move sh)
         let st = Mapi32CoreState.new()?
@@ -331,7 +331,7 @@ test "mapi32_core tnef and rtf sync roundtrips" {
 // ---------------------------------------------------------------------------
 
 test "mapi32_core subtree validation, unc paths, and entry ids" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let sh = std.sync.Shared.new_mutex(t_mock_state())
         defer t_release_mock(move sh)
         std.sync.Shared.with_mutex(sh) { mut m => {
@@ -425,7 +425,7 @@ test "mapi32_core FixMAPI PE classification and omi196 dispatch" {
     assert verify_provider_pe_bytes(ord_pe)
     assert !verify_provider_pe_bytes(stub_pe)
 
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let sh = std.sync.Shared.new_mutex(t_mock_state())
         defer t_release_mock(move sh)
         std.sync.Shared.with_mutex(sh) { mut m => {
@@ -447,9 +447,11 @@ test "mapi32_core FixMAPI PE classification and omi196 dispatch" {
             assert t_hr(t_call(mut st, "HrGetOmiProvidersFlags", Win64Args { rdx: f_out })) == S_OK
             assert guest_rd_u32(f_out) == 0x1357_2468u32
             assert t_hr(t_call(mut st, "HrSetOmiProvidersFlagsInvalid", Win64Args {})) == S_OK
-            let is = t_stack(mut st, [1u64, 2u64, 3u64, 4u64, 0xCAFEu64])
+            let ver_out = test_heap_alloc(mut st, 4u64)
+            let prov_out = test_heap_alloc(mut st, 8u64)
+            let is = t_stack(mut st, [1u64, 2u64, 3u64, ver_out, prov_out])
             assert t_hr(t_call(mut st, "PRProviderInit", Win64Args { stack_args_va: is })) == S_OK
-            assert std.sync.Shared.with_mutex(sh) { mut m => m.last_init_a8 } == 0xCAFEu64
+            assert std.sync.Shared.with_mutex(sh) { mut m => m.last_init_a8 } == prov_out
             assert t_hr(dispatch_va_with_host(mut st, DISPATCH_BASE + 190u64 * 16u64, Win64Args {}) ?? 1u64) == S_OK
             let ws = t_stack(mut st, [0u64])
             assert t_hr(t_call(mut st, "LaunchWizard@20", Win64Args { stack_args_va: ws })) == S_OK
@@ -477,7 +479,7 @@ test "mapi32_core BMAPIDetails and HrIStorageFromStream" {
     bad_cfb[0x1Cu64] = 0u8
     assert !validate_compound_cfb(bad_cfb)
 
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let sh = std.sync.Shared.new_mutex(t_mock_state())
         defer t_release_mock(move sh)
         let st = Mapi32CoreState.new()?

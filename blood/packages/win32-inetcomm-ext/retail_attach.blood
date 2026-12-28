@@ -72,7 +72,7 @@ priv fn create_display_name_with_size(units: [u16], file_size: u64, cap: u64) ->
     .Ok(move display)
 }
 
-priv fn clear_first_wchar(dst: u64, cap: u64) needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+priv fn clear_first_wchar(dst: u64, cap: u64) needs { port_guest_mem.GuestMemSys, InetcommExtHost, win32_rt_base.GuestIo } {
     if dst != 0u64 && cap > 0u64 && accessible(dst, 2u64, true) {
         let _ = guest_wr_u16(dst, 0u16)
     }
@@ -83,7 +83,7 @@ pub fn op_hr_get_display_name_with_size_for_file(
     psz_path: u64,
     psz_display: u64,
     cch_display: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost, win32_rt_base.GuestIo } {
     let display_writable = psz_display != 0u64
         && cch_display > 0u64
         && cch_display <= STRSAFE_MAX_CCH
@@ -149,6 +149,7 @@ priv fn get_attach_icon_by_units(file_opt: Option<Vec<u16>>, f_large: bool) -> u
 pub fn op_hr_get_attach_icon_by_file(psz_file: u64, f_large: i32, ph_icon: u64) -> i32 needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     if ph_icon == 0u64 || !accessible(ph_icon, 8u64, true) { return E_INVALIDARG }
     let file_units = match read_wide_checked(psz_file, MAX_SCAN_CHARS) {
@@ -163,6 +164,7 @@ pub fn op_hr_get_attach_icon_by_file(psz_file: u64, f_large: i32, ph_icon: u64) 
 priv fn query_body_filename_w(st: InetcommExtState, p_msg: u64, h_body: u64) -> Option<str> needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     let pids: [u32; 3] = [PID_ATT_GENFNAME, PID_PAR_FILENAME, PID_PAR_NAME]
     for i in 0u64..3u64 {
@@ -184,7 +186,7 @@ pub fn op_hr_get_attach_icon(
     h_body: u64,
     f_large: i32,
     ph_icon: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost, win32_rt_base.GuestIo } {
     if ph_icon == 0u64
         || !accessible(ph_icon, 8u64, true)
         || p_msg == 0u64
@@ -219,7 +221,7 @@ priv fn publish_attachment(
     stream_va: u64,
     icon_handle: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost, win32_rt_base.GuestIo } {
     if !accessible(out_va, 8u64, true) {
         if icon_handle != 0u64 { InetcommExtHost.destroy_icon(icon_handle) }
         if stream_va != 0u64 { safe_com_release(mut st, stream_va) }
@@ -237,7 +239,7 @@ pub fn op_hr_attach_data_from_file(
     p_stm: u64,
     psz_file: u64,
     pp_attach: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost, win32_rt_base.GuestIo } {
     if pp_attach == 0u64 || !accessible(pp_attach, 8u64, true) { return E_INVALIDARG }
     let (has_file, file_units) = match read_wide_checked(psz_file, MAX_SCAN_CHARS) {
         .Ok(.Some(u)) => (true, move u)
@@ -286,7 +288,7 @@ pub fn op_hr_attach_data_from_body_part(
     h_body: u64,
     pp_attach: u64,
     _f_unsafe: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost, win32_rt_base.GuestIo } {
     if p_msg == 0u64
         || h_body == 0u64
         || pp_attach == 0u64
@@ -304,7 +306,7 @@ pub fn op_hr_attach_data_from_body_part(
     if iid_buf != 0u64 {
         let out_ptr = iid_buf + 16u64
         let str_ptr = iid_buf + 24u64
-        let _ = (try port_guest_mem.write_from(iid_buf, IID_IMIME_BODY_W.to_le_bytes())).is_ok()
+        let _ = win32_rt_base.write_bytes_io(iid_buf, IID_IMIME_BODY_W.to_le_bytes())
         let _ = guest_wr_u64(out_ptr, 0u64)
         let hr_bw = call_com_slot(mut st, p_msg, 16u32, h_body, iid_buf, out_ptr, 0u64, 0u64)
         let p_body_w = guest_rd_u64(out_ptr) ?? 0u64
@@ -321,7 +323,7 @@ pub fn op_hr_attach_data_from_body_part(
             }
             safe_com_release(mut st, p_body_w)
         } else {
-            let _ = (try port_guest_mem.write_from(iid_buf, IID_IMIME_BODY.to_le_bytes())).is_ok()
+            let _ = win32_rt_base.write_bytes_io(iid_buf, IID_IMIME_BODY.to_le_bytes())
             let _ = guest_wr_u64(out_ptr, 0u64)
             let hr_b = call_com_slot(mut st, p_msg, 16u32, h_body, iid_buf, out_ptr, 0u64, 0u64)
             let p_body = guest_rd_u64(out_ptr) ?? 0u64
@@ -370,6 +372,7 @@ pub fn op_hr_attach_data_from_body_part(
 pub fn op_hr_free_attach_data(mut st: InetcommExtState, p_attach: u64) -> i32 needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     if p_attach == 0u64 { return S_OK }
     let .Some(rec) = st.attachments.remove(p_attach) else { return E_INVALIDARG }
@@ -394,7 +397,7 @@ pub fn op_hr_get_last_open_file_directory_w(
     mut st: InetcommExtState,
     cch_max: i32,
     psz_dir: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost, win32_rt_base.GuestIo } {
     if cch_max <= 0i32 || psz_dir == 0u64 { return E_INVALIDARG }
     let cap = cch_max.to_u64()
     let .Some(bytes) = checked_mul64(cap, 2u64) else { return E_INVALIDARG }
@@ -410,7 +413,7 @@ pub fn op_hr_get_last_open_file_directory(
     mut st: InetcommExtState,
     cch_max: i32,
     psz_dir: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost, win32_rt_base.GuestIo } {
     if cch_max <= 0i32 || psz_dir == 0u64 { return E_INVALIDARG }
     let cap = cch_max.to_u64()
     if !accessible(psz_dir, cap, true) { return E_INVALIDARG }
@@ -427,7 +430,7 @@ pub fn op_hr_get_last_open_file_directory(
         }
         let n = if bytes_vec.len() < cap - 1u64 { bytes_vec.len() } else { cap - 1u64 }
         if n > 0u64 {
-            let _ = (try port_guest_mem.write_from(psz_dir, bytes_vec.view_of()[0u64..n])).is_ok()
+            let _ = win32_rt_base.write_bytes_io(psz_dir, bytes_vec.view_of()[0u64..n])
         }
         let _ = guest_wr_u8(psz_dir + n, 0u8)
     }
@@ -479,17 +482,18 @@ priv fn prepend_html_motw(raw: [u8], max_bytes: u64) -> Result<Vec<u8>, i32> {
 priv fn bind_body_stream(mut st: InetcommExtState, p_msg: u64, h_attach: u64) -> Result<u64, i32> needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     let buf = heap_alloc_raw(mut st, 32u64)
     if buf == 0u64 { return .Err(E_OUTOFMEMORY) }
     let out_slot = buf + 16u64
     let body_slot = buf + 24u64
-    let _ = (try port_guest_mem.write_from(buf, IID_ISTREAM.to_le_bytes())).is_ok()
+    let _ = win32_rt_base.write_bytes_io(buf, IID_ISTREAM.to_le_bytes())
     let _ = guest_wr_u64(out_slot, 0u64)
     let hr = call_com_slot(mut st, p_msg, 16u32, h_attach, buf, out_slot, 0u64, 0u64)
     let p_src = guest_rd_u64(out_slot) ?? 0u64
     if hr == E_NOINTERFACE || p_src == 0u64 {
-        let _ = (try port_guest_mem.write_from(buf, IID_IMIME_BODY.to_le_bytes())).is_ok()
+        let _ = win32_rt_base.write_bytes_io(buf, IID_IMIME_BODY.to_le_bytes())
         let _ = guest_wr_u64(body_slot, 0u64)
         let hr_body = call_com_slot(mut st, p_msg, 16u32, h_attach, buf, body_slot, 0u64, 0u64)
         let p_body = guest_rd_u64(body_slot) ?? 0u64
@@ -515,7 +519,7 @@ pub fn op_hr_save_attach_to_file(
     p_msg: u64,
     h_attach: u64,
     psz_file: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost, win32_rt_base.GuestIo } {
     if p_msg == 0u64 || h_attach == 0u64 || psz_file == 0u64 || !is_valid_com_slot(st, p_msg, 16u32) {
         return E_INVALIDARG
     }

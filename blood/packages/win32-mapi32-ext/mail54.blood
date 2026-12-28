@@ -50,40 +50,40 @@ priv const METHOD_ARG_COUNTS: [u8; 138] = [
     2u8,
 ]
 
-priv fn m54_slot(base: u64, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn m54_slot(base: u64, index: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_rd_u64(base + index * 8u64)
 }
 
-priv fn m54_bad_guid(addr: u64) -> bool needs { Mapi32ExtHost } { !readable(addr, 16u64) }
-priv fn m54_bad_opt_guid(addr: u64) -> bool needs { Mapi32ExtHost } { addr != 0u64 && !readable(addr, 16u64) }
+priv fn m54_bad_guid(addr: u64) -> bool needs { Mapi32ExtHost, win32_rt_base.GuestIo } { !readable(addr, 16u64) }
+priv fn m54_bad_opt_guid(addr: u64) -> bool needs { Mapi32ExtHost, win32_rt_base.GuestIo } { addr != 0u64 && !readable(addr, 16u64) }
 
-priv fn m54_bad_guids(count: u32, addr: u64) -> bool needs { Mapi32ExtHost } {
+priv fn m54_bad_guids(count: u32, addr: u64) -> bool needs { Mapi32ExtHost, win32_rt_base.GuestIo } {
     if count == 0u32 { return false }
     let .Some(bytes) = checked_mul64(count.to_u64(), 16u64) else { return true }
     !readable(addr, bytes)
 }
 
-priv fn m54_bad_out_ptr(addr: u64) -> bool needs { Mapi32ExtHost } { !writable(addr, 8u64) }
-priv fn m54_bad_opt_out_ptr(addr: u64) -> bool needs { Mapi32ExtHost } { addr != 0u64 && !writable(addr, 8u64) }
-priv fn m54_bad_out_u32(addr: u64) -> bool needs { Mapi32ExtHost } { !writable(addr, 4u64) }
-priv fn m54_bad_opt_out_u32(addr: u64) -> bool needs { Mapi32ExtHost } { addr != 0u64 && !writable(addr, 4u64) }
-priv fn m54_bad_in_out_u32(addr: u64) -> bool needs { Mapi32ExtHost } { !readable(addr, 4u64) || !writable(addr, 4u64) }
-priv fn m54_bad_opt_in_out_u32(addr: u64) -> bool needs { Mapi32ExtHost } { addr != 0u64 && m54_bad_in_out_u32(addr) }
-priv fn m54_bad_opt_out_u64(addr: u64) -> bool needs { Mapi32ExtHost } { addr != 0u64 && !writable(addr, 8u64) }
-priv fn m54_bad_bytes(cb: u32, addr: u64) -> bool needs { Mapi32ExtHost } { cb != 0u32 && !readable(addr, cb.to_u64()) }
+priv fn m54_bad_out_ptr(addr: u64) -> bool needs { Mapi32ExtHost, win32_rt_base.GuestIo } { !writable(addr, 8u64) }
+priv fn m54_bad_opt_out_ptr(addr: u64) -> bool needs { Mapi32ExtHost, win32_rt_base.GuestIo } { addr != 0u64 && !writable(addr, 8u64) }
+priv fn m54_bad_out_u32(addr: u64) -> bool needs { Mapi32ExtHost, win32_rt_base.GuestIo } { !writable(addr, 4u64) }
+priv fn m54_bad_opt_out_u32(addr: u64) -> bool needs { Mapi32ExtHost, win32_rt_base.GuestIo } { addr != 0u64 && !writable(addr, 4u64) }
+priv fn m54_bad_in_out_u32(addr: u64) -> bool needs { Mapi32ExtHost, win32_rt_base.GuestIo } { !readable(addr, 4u64) || !writable(addr, 4u64) }
+priv fn m54_bad_opt_in_out_u32(addr: u64) -> bool needs { Mapi32ExtHost, win32_rt_base.GuestIo } { addr != 0u64 && m54_bad_in_out_u32(addr) }
+priv fn m54_bad_opt_out_u64(addr: u64) -> bool needs { Mapi32ExtHost, win32_rt_base.GuestIo } { addr != 0u64 && !writable(addr, 8u64) }
+priv fn m54_bad_bytes(cb: u32, addr: u64) -> bool needs { Mapi32ExtHost, win32_rt_base.GuestIo } { cb != 0u32 && !readable(addr, cb.to_u64()) }
 
-priv fn m54_bad_req_str(addr: u64, unicode: bool) -> bool needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+priv fn m54_bad_req_str(addr: u64, unicode: bool) -> bool needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     addr == 0u64 || string_bytes(addr, unicode).is_none()
 }
 
-priv fn m54_bad_opt_str(addr: u64, unicode: bool) -> bool needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+priv fn m54_bad_opt_str(addr: u64, unicode: bool) -> bool needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     addr != 0u64 && string_bytes(addr, unicode).is_none()
 }
 
 priv fn m54_bad_unknown(
     state: Mapi32ExtState,
     obj: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if !readable(obj, 8u64) { return true }
     let vtbl = guest_rd_u64(obj)
     if !readable(vtbl, 24u64) { return true }
@@ -93,32 +93,32 @@ priv fn m54_bad_unknown(
 priv fn m54_bad_opt_unknown(
     state: Mapi32ExtState,
     obj: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     obj != 0u64 && m54_bad_unknown(state, obj)
 }
 
-priv fn m54_bad_tag_array(addr: u64) -> bool needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+priv fn m54_bad_tag_array(addr: u64) -> bool needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if !readable(addr, 4u64) { return true }
     let count = guest_rd_u32(addr).to_u64()
     let .Some(bytes) = checked_mul64(count + 1u64, 4u64) else { return true }
     !readable(addr, bytes)
 }
 
-priv fn m54_bad_opt_tag_array(addr: u64) -> bool needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+priv fn m54_bad_opt_tag_array(addr: u64) -> bool needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     addr != 0u64 && m54_bad_tag_array(addr)
 }
 
-priv fn m54_bad_column_set(addr: u64) -> bool needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+priv fn m54_bad_column_set(addr: u64) -> bool needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if m54_bad_tag_array(addr) { return true }
     fbad_column_set(addr)
 }
 
-priv fn m54_bad_prop_tag_pp(addr: u64) -> bool needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+priv fn m54_bad_prop_tag_pp(addr: u64) -> bool needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if !readable(addr, 8u64) { return true }
     m54_bad_opt_tag_array(guest_rd_u64(addr))
 }
 
-priv fn m54_bad_prop_value(addr: u64) -> bool needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+priv fn m54_bad_prop_value(addr: u64) -> bool needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     let tag = guest_rd_u32(addr)
     if tag_type(tag).is_none() { return true }
     let ty = prop_type(tag)
@@ -174,7 +174,7 @@ priv fn m54_bad_prop_value(addr: u64) -> bool needs { port_guest_mem.GuestMemSys
     false
 }
 
-priv fn m54_bad_prop_vals(count: u32, addr: u64) -> bool needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+priv fn m54_bad_prop_vals(count: u32, addr: u64) -> bool needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if count == 0u32 { return false }
     let n = count.to_u64()
     let .Some(bytes) = checked_mul64(n, SPROP_VALUE_SIZE) else { return true }
@@ -185,7 +185,7 @@ priv fn m54_bad_prop_vals(count: u32, addr: u64) -> bool needs { port_guest_mem.
     false
 }
 
-priv fn m54_bad_entry_list(addr: u64) -> bool needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+priv fn m54_bad_entry_list(addr: u64) -> bool needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if !readable(addr, 16u64) { return true }
     let count = guest_rd_u32(addr).to_u64()
     if count == 0u64 { return false }
@@ -199,7 +199,7 @@ priv fn m54_bad_entry_list(addr: u64) -> bool needs { port_guest_mem.GuestMemSys
     false
 }
 
-priv fn m54_bad_adr_list(addr: u64) -> bool needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+priv fn m54_bad_adr_list(addr: u64) -> bool needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if !readable(addr, 8u64) { return true }
     let rows = guest_rd_u32(addr).to_u64()
     let .Some(rb) = checked_mul64(rows, SROW_SIZE) else { return true }
@@ -212,7 +212,7 @@ priv fn m54_bad_adr_list(addr: u64) -> bool needs { port_guest_mem.GuestMemSys, 
     false
 }
 
-priv fn m54_bad_notifications(count: u32, addr: u64) -> bool needs { Mapi32ExtHost } {
+priv fn m54_bad_notifications(count: u32, addr: u64) -> bool needs { Mapi32ExtHost, win32_rt_base.GuestIo } {
     if count == 0u32 { return false }
     let .Some(bytes) = checked_mul64(count.to_u64(), NOTIF_RECORD_SIZE) else { return true }
     !readable(addr, bytes)
@@ -222,7 +222,7 @@ priv fn m54_invalid_low(
     state: Mapi32ExtState,
     idx: u64,
     args: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     match idx {
         0u64 => m54_bad_guid(m54_slot(args, 0u64)) || m54_bad_out_ptr(m54_slot(args, 1u64))
         1u64 | 2u64 | 4u64 | 16u64 | 27u64 | 31u64 | 62u64 => false
@@ -311,7 +311,7 @@ priv fn m54_invalid_high(
     state: Mapi32ExtState,
     idx: u64,
     args: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     match idx {
         70u64 | 74u64 | 78u64 | 92u64 => m54_bad_out_ptr(m54_slot(args, 1u64))
         71u64 => m54_bad_unknown(state, m54_slot(args, 0u64))
@@ -386,7 +386,7 @@ priv fn validate_method_args(
     state: Mapi32ExtState,
     e_method: u32,
     args_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     let idx = e_method.to_u64()
     if idx >= METHOD_COUNT { return MAPI_E_INVALID_PARAMETER }
     let argc = METHOD_ARG_COUNTS[idx].to_u64()
@@ -405,7 +405,7 @@ pub fn op_validate_parameters(
     state: Mapi32ExtState,
     e_method: u32,
     pp_this_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if e_method.to_u64() >= METHOD_COUNT { return MAPI_E_INVALID_PARAMETER }
     if !readable(pp_this_va, 8u64) { return MAPI_E_INVALID_PARAMETER }
     let this_obj = guest_rd_u64(pp_this_va)
@@ -419,6 +419,6 @@ pub fn op_cpp_validate_parameters(
     state: Mapi32ExtState,
     e_method: u32,
     pp_first_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     validate_method_args(state, e_method, pp_first_va)
 }

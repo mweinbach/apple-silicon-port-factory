@@ -65,6 +65,7 @@ priv fn update_last_open_dir_from_str(mut st: InetcommExtState, path: str) needs
 priv fn ath_get_file_name_impl(mut st: InetcommExtState, pofn: u64, f_open: i32, wide: bool) -> i32 needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     if pofn == 0u64 || !valid_out_bytes(st, pofn, OFN_SIZE_V400) { return E_INVALIDARG }
     let sz = (guest_rd_u32(pofn) ?? 0u32).to_u64()
@@ -144,6 +145,7 @@ priv fn ath_get_file_name_impl(mut st: InetcommExtState, pofn: u64, f_open: i32,
 pub fn op_hr_ath_get_file_name(mut st: InetcommExtState, pofn: u64, f_open: i32) -> i32 needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     ath_get_file_name_impl(mut st, pofn, f_open, false)
 }
@@ -152,6 +154,7 @@ pub fn op_hr_ath_get_file_name(mut st: InetcommExtState, pofn: u64, f_open: i32)
 pub fn op_hr_ath_get_file_name_w(mut st: InetcommExtState, pofn: u64, f_open: i32) -> i32 needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     ath_get_file_name_impl(mut st, pofn, f_open, true)
 }
@@ -166,7 +169,7 @@ pub fn op_mime_edit_document_from_stream(
     pstm: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost, win32_rt_base.GuestIo } {
     if pstm == 0u64 || ppv == 0u64 { return E_FAIL }
     if !valid_out_bytes(st, ppv, 8u64) || ranges_overlap(ppv, 8u64, pstm, 8u64) { return E_INVALIDARG }
     let _ = guest_wr_u64(ppv, 0u64)
@@ -187,7 +190,7 @@ pub fn op_mime_edit_document_from_stream(
         let _ = doc_release(mut st, doc)
         return E_OUTOFMEMORY
     }
-    let _ = (try port_guest_mem.write_from(iid_buf, target_iid.to_le_bytes())).is_ok()
+    let _ = win32_rt_base.write_bytes_io(iid_buf, target_iid.to_le_bytes())
     let hr = doc_qi(mut st, doc, iid_buf, ppv)
     heap_free_raw(mut st, iid_buf)
     let _ = doc_release(mut st, doc)
@@ -218,6 +221,7 @@ priv fn combine_with_base_url(base: str, rel: str) -> str needs { InetcommExtHos
 priv fn read_and_cleanup_variant_bstr(mut st: InetcommExtState, var_va: u64) -> Option<str> needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     let vt = guest_rd_u16(var_va) ?? 0u16
     if vt == VT_BSTR {
@@ -236,6 +240,7 @@ priv fn read_and_cleanup_variant_bstr(mut st: InetcommExtState, var_va: u64) -> 
 priv fn read_com_bstr_prop(mut st: InetcommExtState, obj: u64, slot: u32) -> Option<str> needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     let out_va = heap_alloc_raw(mut st, 8u64)
     if out_va == 0u64 { return .None }
@@ -252,6 +257,7 @@ priv fn read_com_bstr_prop(mut st: InetcommExtState, obj: u64, slot: u32) -> Opt
 priv fn read_com_ptr_prop(mut st: InetcommExtState, obj: u64, slot: u32) -> u64 needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     let out_va = heap_alloc_raw(mut st, 8u64)
     if out_va == 0u64 { return 0u64 }
@@ -265,6 +271,7 @@ priv fn read_com_ptr_prop(mut st: InetcommExtState, obj: u64, slot: u32) -> u64 
 priv fn read_doc_via_persist_stream(mut st: InetcommExtState, p_doc: u64) -> Option<str> needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     let .Ok(p_ps) = safe_com_qi(mut st, p_doc, IID_IPERSIST_STREAM_INIT) else { return .None }
     let stm = create_temp_mem_stream(mut st, [])
@@ -289,6 +296,7 @@ priv fn read_doc_via_persist_stream(mut st: InetcommExtState, p_doc: u64) -> Opt
 priv fn extract_background_from_doc(mut st: InetcommExtState, p_doc: u64) -> Option<str> needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     let candidate: Option<str> = .None
     let p_body_elem = read_com_ptr_prop(mut st, p_doc, 9u32)
@@ -365,7 +373,7 @@ pub fn op_mime_edit_get_background_image_url(
     mut st: InetcommExtState,
     p_unk: u64,
     pbstr_url: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost, win32_rt_base.GuestIo } {
     if p_unk == 0u64
         || pbstr_url == 0u64
         || !valid_out_bytes(st, pbstr_url, 8u64)
@@ -464,6 +472,7 @@ priv fn file_url_to_guest_path(url: str) -> Option<str> {
 priv fn read_src_prop_a(st: InetcommExtState, p_msg: u64, h_body: u64, header: str) -> Option<str> needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     if !is_valid_com_slot(st, p_msg, 33u32) { return .None }
     match InetcommExtHost.mime_get_body_prop_a(p_msg, h_body, header) {
@@ -480,7 +489,7 @@ priv fn find_part_in_src_message(
     p_msg_src: u64,
     target_url: str,
     max_bytes: u64,
-) -> Option<(Vec<u8>, str, Option<str>)> needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+) -> Option<(Vec<u8>, str, Option<str>)> needs { port_guest_mem.GuestMemSys, InetcommExtHost, win32_rt_base.GuestIo } {
     if max_bytes == 0u64 || p_msg_src == 0u64
         || !is_valid_com_slot(st, p_msg_src, 19u32)
         || !is_valid_com_slot(st, p_msg_src, 16u32)
@@ -574,6 +583,7 @@ priv fn find_part_in_src_message(
 priv fn collect_collection_src_urls(mut st: InetcommExtState, p_doc: u64, slot: u32, mut out: Vec<str>) needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     let p_coll = read_com_ptr_prop(mut st, p_doc, slot)
     if p_coll == 0u64 { return }
@@ -644,7 +654,7 @@ priv fn collect_local_resources(
     dw_flags: u32,
     html: str,
     base_url: str,
-) -> Vec<PackagedResource> needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+) -> Vec<PackagedResource> needs { port_guest_mem.GuestMemSys, InetcommExtHost, win32_rt_base.GuestIo } {
     if (dw_flags & (MHTML_IMAGES | MHTML_BGSOUNDS | MHTML_ACTIVEMOVIE)) == 0u32 { return [] }
     let parsed = html_state_empty()
     html_state_parse(mut parsed, html)
@@ -818,7 +828,7 @@ pub fn op_mime_edit_create_mime_document(
     p_msg_src: u64,
     dw_flags: u32,
     pp_msg: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost, win32_rt_base.GuestIo } {
     if p_unk == 0u64 || pp_msg == 0u64
         || !valid_out_bytes(st, pp_msg, 8u64)
         || ranges_overlap(pp_msg, 8u64, p_unk, 8u64)
@@ -957,10 +967,11 @@ priv fn valid_attachment_filename(path: str) -> bool {
     !leaf.is_empty() && !leaf.contains(":")
 }
 
-/// `MimeEditIsSafeToRun(hwnd, lpszPath)`.
-pub fn op_mime_edit_is_safe_to_run(_hwnd: u64, lpsz_path: u64) -> i32 needs {
+/// `MimeEditIsSafeToRun(hwnd, lpszPath)` routing caller-buffer reads through `win32_rt_base.GuestIo`.
+pub fn op_mime_edit_is_safe_to_run_io(_hwnd: u64, lpsz_path: u64) -> i32 needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     if lpsz_path == 0u64 { return E_INVALIDARG }
     let .Some(bytes) = read_terminated_u8(lpsz_path, MAX_SCAN_CHARS) else { return E_INVALIDARG }
@@ -974,6 +985,16 @@ pub fn op_mime_edit_is_safe_to_run(_hwnd: u64, lpsz_path: u64) -> i32 needs {
         }
     }
     MIMEEDIT_S_OPENFILE
+}
+
+/// `MimeEditIsSafeToRun(hwnd, lpszPath)`.
+pub fn op_mime_edit_is_safe_to_run(hwnd: u64, lpsz_path: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    InetcommExtHost,
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        op_mime_edit_is_safe_to_run_io(hwnd, lpsz_path)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1095,6 +1116,7 @@ priv fn build_view_source_template() -> Vec<u8> {
 pub fn op_mime_edit_view_source(mut st: InetcommExtState, hwnd: u64, p_msg: u64) -> i32 needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     if hwnd != 0u64 && !InetcommExtHost.is_window(hwnd) { return E_INVALIDARG }
     let source_text: str = ""

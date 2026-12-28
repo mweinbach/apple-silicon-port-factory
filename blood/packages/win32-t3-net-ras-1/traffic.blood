@@ -65,7 +65,7 @@ pub fn tc_register_client(
     cl_reg_ctx: u64,
     handler_list_va: u64,
     out_handle_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if out_handle_va == 0u64 || handler_list_va == 0u64 {
         return ERROR_INVALID_PARAMETER
     }
@@ -104,7 +104,7 @@ pub fn tc_enumerate_interfaces(
     client_h: u64,
     p_buf_size_va: u64,
     buf_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if p_buf_size_va == 0u64 { return ERROR_INVALID_PARAMETER }
     if !accessible_bytes(p_buf_size_va, 4u64, true) { return ERROR_NOACCESS }
     let .Some(cid) = tc_handle_id(client_h) else { return ERROR_INVALID_HANDLE }
@@ -175,7 +175,7 @@ priv fn tc_open_interface_impl(
     move name: str,
     client_h: u64,
     out_ifc_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if out_ifc_va == 0u64 { return ERROR_INVALID_PARAMETER }
     if !accessible_bytes(out_ifc_va, 8u64, true) { return ERROR_NOACCESS }
     let .Some(cid) = tc_handle_id(client_h) else { return ERROR_INVALID_HANDLE }
@@ -196,7 +196,7 @@ pub fn tc_open_interface_a(
     name_va: u64,
     client_h: u64,
     out_ifc_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if name_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let name = read_ansi_z_lossy(name_va, DEFAULT_MAX_STR_LEN)
     tc_open_interface_impl(mut st, move name, client_h, out_ifc_va)
@@ -207,7 +207,7 @@ pub fn tc_open_interface_w(
     name_va: u64,
     client_h: u64,
     out_ifc_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if name_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let name = read_wide_z_lossy(name_va, DEFAULT_MAX_STR_LEN)
     tc_open_interface_impl(mut st, move name, client_h, out_ifc_va)
@@ -234,7 +234,7 @@ priv fn tc_write_param_out(
     data: [u8],
     p_buf_size_va: u64,
     buf_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     let needed = low_u32(data.len())
     let avail = rd_u32(p_buf_size_va)
     wr_u32(p_buf_size_va, needed)
@@ -254,7 +254,7 @@ pub fn tc_query_interface(
     guid_va: u64,
     p_buf_size_va: u64,
     buf_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if guid_va == 0u64 || p_buf_size_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(guid) = rd_checked_guid(guid_va) else { return ERROR_NOACCESS }
     if !accessible_bytes(p_buf_size_va, 4u64, true) { return ERROR_NOACCESS }
@@ -270,7 +270,7 @@ pub fn tc_set_interface(
     guid_va: u64,
     buf_size: u32,
     buf_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if guid_va == 0u64 || (buf_va == 0u64 && buf_size > 0u32) { return ERROR_INVALID_PARAMETER }
     if buf_size.to_u64() > TC_MAX_PARAM_BYTES { return ERROR_OUTOFMEMORY }
     let .Some(guid) = rd_checked_guid(guid_va) else { return ERROR_NOACCESS }
@@ -290,7 +290,7 @@ pub fn tc_add_flow(
     ifc_h: u64,
     generic_flow_va: u64,
     out_flow_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if generic_flow_va == 0u64 || out_flow_va == 0u64 { return ERROR_INVALID_PARAMETER }
     if !accessible_bytes(out_flow_va, 8u64, true) { return ERROR_NOACCESS }
     let .Some(ifc_id) = tc_handle_id(ifc_h) else { return ERROR_INVALID_HANDLE }
@@ -336,7 +336,7 @@ pub fn tc_get_flow_name_a(
     flow_h: u64,
     str_size: u32,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if out_va == 0u64 || str_size == 0u32 { return ERROR_INVALID_PARAMETER }
     let .Some(fid) = tc_handle_id(flow_h) else { return ERROR_INVALID_HANDLE }
     let .Some(flow) = st.tc_flows.get_view(fid) else { return ERROR_INVALID_HANDLE }
@@ -353,7 +353,7 @@ pub fn tc_get_flow_name_w(
     flow_h: u64,
     str_size: u32,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if out_va == 0u64 || str_size == 0u32 { return ERROR_INVALID_PARAMETER }
     let .Some(fid) = tc_handle_id(flow_h) else { return ERROR_INVALID_HANDLE }
     let .Some(flow) = st.tc_flows.get_view(fid) else { return ERROR_INVALID_HANDLE }
@@ -371,7 +371,7 @@ pub fn tc_enumerate_flows(
     p_token_va: u64,
     p_count_va: u64,
     p_buf_size_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if p_token_va == 0u64 || p_count_va == 0u64 || p_buf_size_va == 0u64 {
         return ERROR_INVALID_PARAMETER
     }
@@ -404,7 +404,7 @@ priv fn tc_query_flow_impl(
     guid: port_bytes.Guid,
     p_buf_size_va: u64,
     buf_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     let .Some(fid) = tc_find_flow_by_name(st, name) else { return ERROR_NOT_FOUND }
     let .Some(flow) = st.tc_flows.get_view(fid) else { return ERROR_NOT_FOUND }
     let .Some(data) = flow.params.get_view(guid) else { return ERROR_NOT_FOUND }
@@ -430,7 +430,7 @@ pub fn tc_query_flow_a(
     guid_va: u64,
     p_buf_size_va: u64,
     buf_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if name_va == 0u64 || guid_va == 0u64 || p_buf_size_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(guid) = rd_checked_guid(guid_va) else { return ERROR_NOACCESS }
     if !accessible_bytes(p_buf_size_va, 4u64, true) { return ERROR_NOACCESS }
@@ -444,7 +444,7 @@ pub fn tc_query_flow_w(
     guid_va: u64,
     p_buf_size_va: u64,
     buf_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if name_va == 0u64 || guid_va == 0u64 || p_buf_size_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(guid) = rd_checked_guid(guid_va) else { return ERROR_NOACCESS }
     if !accessible_bytes(p_buf_size_va, 4u64, true) { return ERROR_NOACCESS }
@@ -458,7 +458,7 @@ pub fn tc_set_flow_a(
     guid_va: u64,
     buf_size: u32,
     buf_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if name_va == 0u64 || guid_va == 0u64 || (buf_va == 0u64 && buf_size > 0u32) {
         return ERROR_INVALID_PARAMETER
     }
@@ -476,7 +476,7 @@ pub fn tc_set_flow_w(
     guid_va: u64,
     buf_size: u32,
     buf_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if name_va == 0u64 || guid_va == 0u64 || (buf_va == 0u64 && buf_size > 0u32) {
         return ERROR_INVALID_PARAMETER
     }
@@ -493,7 +493,7 @@ pub fn tc_add_filter(
     flow_h: u64,
     generic_filter_va: u64,
     out_filter_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if generic_filter_va == 0u64 || out_filter_va == 0u64 { return ERROR_INVALID_PARAMETER }
     if !accessible_bytes(out_filter_va, 8u64, true) { return ERROR_NOACCESS }
     let .Some(fid) = tc_handle_id(flow_h) else { return ERROR_INVALID_HANDLE }

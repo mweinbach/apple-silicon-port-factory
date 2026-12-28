@@ -14,12 +14,12 @@ priv const NETSETUP_IGNORE_UNSUPPORTED_FLAGS: u32 = 0x1000_0000
 priv const NET_IGNORE_UNSUPPORTED_FLAGS: u32 = 1
 priv const STAT_WORKSTATION_0_SIZE: u64 = 216
 
-priv fn wks_read_wide_or_empty(ptr: u64) -> Option<str> needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+priv fn wks_read_wide_or_empty(ptr: u64) -> Option<str> needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return .Some("") }
     guest_rd_wstr_checked(ptr, DEFAULT_MAX_STR_LEN)
 }
 
-priv fn wks_local_request(server_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+priv fn wks_local_request(server_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     let .Some(input) = wks_read_wide_or_empty(server_va) else {
         return win32_abi_core.ERROR_INVALID_NAME
     }
@@ -39,7 +39,7 @@ priv fn wks_local_request(server_va: u64) -> u32 needs { port_guest_mem.GuestMem
     }
 }
 
-priv fn wks_authorized(server_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+priv fn wks_authorized(server_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     let rc = wks_local_request(server_va)
     if rc != NERR_SUCCESS { return rc }
     if NetRas5Host.net_can_write() { NERR_SUCCESS } else { win32_abi_core.ERROR_ACCESS_DENIED }
@@ -68,7 +68,7 @@ priv fn wks_valid_group(value: str, local: str) -> u32 {
     NERR_SUCCESS
 }
 
-priv fn wks_controller(server_va: u64, domain: str) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+priv fn wks_controller(server_va: u64, domain: str) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     let srv_opt: Option<str> = if server_va == 0u64 {
         .None
     } else {
@@ -86,7 +86,7 @@ priv fn wks_net_join_domain(
     account_va: u64,
     password_va: u64,
     options: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if domain_va == 0u64 || (account_va == 0u64 && password_va != 0u64) {
         return win32_abi_core.ERROR_INVALID_PARAMETER
     }
@@ -116,7 +116,7 @@ priv fn wks_net_unjoin_domain(
     server_va: u64,
     account_va: u64,
     password_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if account_va == 0u64 && password_va != 0u64 {
         return win32_abi_core.ERROR_INVALID_PARAMETER
     }
@@ -130,7 +130,7 @@ priv fn wks_net_rename_machine_in_domain(
     name_va: u64,
     account_va: u64,
     password_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if name_va == 0u64 || (account_va == 0u64 && password_va != 0u64) {
         return win32_abi_core.ERROR_INVALID_PARAMETER
     }
@@ -146,7 +146,7 @@ priv fn wks_net_get_joinable_ous(
     password_va: u64,
     count_va: u64,
     output_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if (account_va == 0u64) != (password_va == 0u64)
         || count_va == 0u64
         || output_va == 0u64
@@ -164,7 +164,7 @@ priv fn wks_net_get_joinable_ous(
     wks_controller(server_va, domain)
 }
 
-priv fn wks_alternate(server_va: u64, reserved: u32) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+priv fn wks_alternate(server_va: u64, reserved: u32) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if reserved != 0u32 && (reserved & NET_IGNORE_UNSUPPORTED_FLAGS) == 0u32 {
         return win32_abi_core.ERROR_INVALID_FLAGS
     }
@@ -176,7 +176,7 @@ priv fn wks_alternate(server_va: u64, reserved: u32) -> u32 needs { port_guest_m
     NERR_WKSTA_NOT_STARTED
 }
 
-priv fn wks_net_alt_name_op(server_va: u64, name_va: u64, reserved: u32) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+priv fn wks_net_alt_name_op(server_va: u64, name_va: u64, reserved: u32) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if name_va == 0u64 { return win32_abi_core.ERROR_INVALID_PARAMETER }
     wks_alternate(server_va, reserved)
 }
@@ -187,7 +187,7 @@ priv fn wks_net_enum_computer_names(
     reserved: u32,
     count_va: u64,
     output_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if kind >= 3u32
         || count_va == 0u64
         || output_va == 0u64
@@ -220,7 +220,7 @@ priv fn wks_net_wksta_statistics_get(
     level: u32,
     options: u32,
     bufptr_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if bufptr_va == 0u64 || !guest_accessible(bufptr_va, 8u64, true) {
         return win32_abi_core.ERROR_INVALID_PARAMETER
     }

@@ -125,7 +125,7 @@ pub fn param_find(text: str, key: str) -> Option<str> {
     .None
 }
 
-pub fn params_free_array(count: u32, array_va: u64, free_array: u8) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+pub fn params_free_array(count: u32, array_va: u64, free_array: u8) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     let n = count.to_u64()
     if n != 0u64 {
         let .Some(bytes) = checked_mul64(n, MIMEPROP_PARAM_SIZE) else { return E_INVALIDARG }
@@ -154,7 +154,7 @@ pub fn params_get_for_body(
     name_va: u64,
     count_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 || !writable_non_null(count_va, 4u64) || !writable_non_null(out_va, 8u64) {
         return E_INVALIDARG
     }
@@ -501,7 +501,7 @@ pub struct ReadHeadersResult {
 pub fn stream_read_headers(
     mut st: InetCommCoreState,
     stream: u64,
-) -> Result<ReadHeadersResult, i32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> Result<ReadHeadersResult, i32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     let seek_res = stream_seek(mut st, stream, 0i64, 1u32)
     let base: u64 = match seek_res {
         .Ok(p) => p
@@ -589,7 +589,7 @@ pub fn metadata_get(
     body_id: u32,
     name_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 || !writable_non_null(out_va, MIMEPROPINFO_SIZE) { return E_INVALIDARG }
     let name = match prop_header_name(st.schema, name_va) {
         .Ok(s) => move s
@@ -642,7 +642,7 @@ pub fn metadata_set(
     body_id: u32,
     name_va: u64,
     in_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 || in_va == 0u64 || !readable(in_va, MIMEPROPINFO_SIZE) { return E_INVALIDARG }
     let name = match prop_header_name(st.schema, name_va) {
         .Ok(s) => move s
@@ -725,7 +725,7 @@ pub fn metadata_set(
 // Batch ops (CopyProps / MoveProps / DeleteExcept)
 // ---------------------------------------------------------------------------
 
-priv fn capture_selected_names(ps: PropSchemaState, count: u32, names_va: u64) -> Result<Set<str>, i32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+priv fn capture_selected_names(ps: PropSchemaState, count: u32, names_va: u64) -> Result<Set<str>, i32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if (count == 0u32) != (names_va == 0u64) { return .Err(E_INVALIDARG) }
     let out = Set.new<str>()
     if count != 0u32 {
@@ -748,7 +748,7 @@ pub fn batch_delete_except(
     body_id: u32,
     count: u32,
     names_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     let sel = match capture_selected_names(st.schema, count, names_va) {
         .Ok(s) => move s
         .Err(hr) => return hr
@@ -786,7 +786,7 @@ pub fn batch_transfer(
     names_va: u64,
     dst_va: u64,
     remove: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if dst_va == 0u64 { return E_INVALIDARG }
     let sel = match capture_selected_names(st.schema, count, names_va) {
         .Ok(s) => move s

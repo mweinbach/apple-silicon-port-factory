@@ -38,7 +38,7 @@ priv fn nsi_register_unlocked_impl(
     comp_id: u32,
     flags: u32,
     out_handle_va: u64,
-) -> NetRas1UnlockedResult needs { port_guest_mem.GuestMemSys, NetRas1Host, Win32T3NetRas1StateLease } {
+) -> NetRas1UnlockedResult needs { port_guest_mem.GuestMemSys, NetRas1Host, Win32T3NetRas1StateLease, win32_rt_base.GuestIo } {
     if out_handle_va == 0u64 { return .Handled(ret_u32(ERROR_INVALID_PARAMETER)) }
     if !accessible_bytes(out_handle_va, 8u64, true) { return .Handled(ret_u32(ERROR_NOACCESS)) }
     if params_va != 0u64 && spans_overlap(out_handle_va, 8u64, params_va, NSI_REG_EX_SIZE) {
@@ -130,9 +130,21 @@ priv fn nsi_register_unlocked_impl(
 }
 
 /// Dispatch `NsiRegisterChangeNotification` (`104`) and
-/// `NsiRegisterChangeNotificationEx` (`105`) unlocked via `Win32T3NetRas1StateLease`.
+/// `NsiRegisterChangeNotificationEx` (`105`) unlocked via `Win32T3NetRas1StateLease`
+/// under `win32_rt_base.GuestIo.Direct`.
 pub fn try_dispatch_unlocked(va: u64, a: Win64Args) -> NetRas1UnlockedResult needs {
     port_guest_mem.GuestMemSys, NetRas1Host, Win32T3NetRas1StateLease
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
+    }
+}
+
+/// Dispatch `NsiRegisterChangeNotification` (`104`) and
+/// `NsiRegisterChangeNotificationEx` (`105`) unlocked via `Win32T3NetRas1StateLease`,
+/// routing caller-buffer I/O through `win32_rt_base.GuestIo`.
+pub fn try_dispatch_unlocked_io(va: u64, a: Win64Args) -> NetRas1UnlockedResult needs {
+    port_guest_mem.GuestMemSys, NetRas1Host, Win32T3NetRas1StateLease, win32_rt_base.GuestIo
 } {
     let base = DISPATCH_BASE
     let stride = DISPATCH_STRIDE

@@ -380,7 +380,7 @@ priv fn nu_canonicalize_path(path: [u16]) -> Result<(Vec<u16>, u32), u32> {
 priv fn nu_valid_lm_name(
     name_va: u64,
     kind: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if name_va == 0u64 || !accessible(name_va, 2u64, false) { return 0u32 }
     let limit: u64 = match kind {
         1u32 | 3u32 => 256u64
@@ -395,7 +395,7 @@ priv fn nu_valid_lm_name(
 
 priv fn nu_is_remote_name_valid(
     remote_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if remote_va == 0u64 || !accessible(remote_va, 2u64, false) { return 0u32 }
     let units = read_wide_units_z(remote_va, 261u64)
     if nu_classify_path(units.view_of()) != .Ok(NU_ITYPE_UNC) { return 0u32 }
@@ -432,7 +432,7 @@ priv fn nu_list_traverse(
     reserved: u64,
     list_va: u64,
     flags: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if reserved != 0u64 || flags != 0u32 || !accessible(list_va, 8u64, true) {
         return 0u64
     }
@@ -464,7 +464,7 @@ priv fn nu_parse_list(
     source_va: u64,
     sep_va: u64,
     multiple: bool,
-) -> Result<Vec<Vec<u16>>, u32> needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> Result<Vec<Vec<u16>>, u32> needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     let delims: Vec<u16> = if sep_va == 0u64 {
         []
     } else {
@@ -531,7 +531,7 @@ priv fn nu_list_canonicalize(
     types_va: u64,
     type_cap: u32,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if !safe_wr_u32(count_va, 0u32) { return ERR_INVALID_PARAMETER }
     if source_va == 0u64 || (flags & ~(NU_NAME_LM2 | 0xFFFu32)) != 0u32 {
         return ERR_INVALID_PARAMETER
@@ -621,7 +621,7 @@ priv fn nu_is_remote_write_outputs(
     canon_va: u64,
     canon_len: u32,
     canon_bare: [u16],
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if !accessible(local_or_remote_va, 4u64, true) { return ERR_NOACCESS }
     if canon_va == 0u64 {
         if !safe_wr_u32(local_or_remote_va, result_flag) { return ERR_NOACCESS }
@@ -661,7 +661,7 @@ priv fn nu_is_remote(
     canon_va: u64,
     canon_len: u32,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if local_or_remote_va == 0u64 { return ERR_INVALID_PARAMETER }
     let raw_opt: Option<Vec<u16>> = if computer_name_va == 0u64 {
         .None
@@ -709,7 +709,7 @@ priv fn nu_is_remote(
 pub fn dispatch_netutils(
     rel: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     match rel {
         0u32 => ret_u32(nu_valid_lm_name(a.rcx, NU_NAMETYPE_COMPUTER)) // NetpIsComputerNameValid
         1u32 => ret_u32(nu_valid_lm_name(a.rcx, NU_NAMETYPE_DOMAIN)) // NetpIsDomainNameValid

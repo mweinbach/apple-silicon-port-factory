@@ -31,7 +31,7 @@ priv fn clone_net_rec(r: view NetworkRecord) -> NetworkRecord {
     }
 }
 
-priv fn write_dataplan_status(out_va: u64, adapter_id: Guid) needs { port_guest_mem.GuestMemSys } {
+priv fn write_dataplan_status(out_va: u64, adapter_id: Guid) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     // NlmDataPlanStatus (56 B): Guid@0, usage_mb@16, last_sync@20..28, limit@28,
     // in_kbps@32, out_kbps@36, next_billing@40..48, max_xfer@48, reserved@52.
     wr_zero(out_va, 56u64)
@@ -79,7 +79,7 @@ priv fn discover_networks() -> Vec<NetworkRecord> needs { NetRas3Host } {
     }]
 }
 
-priv fn create_net_conn(mut st: Win32T3NetRas3State, move rec: NetworkRecord) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn create_net_conn(mut st: Win32T3NetRas3State, move rec: NetworkRecord) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((id, va)) = alloc_com_obj(
         mut st,
         OBJ_NET_CONN,
@@ -94,7 +94,7 @@ priv fn create_net_conn(mut st: Win32T3NetRas3State, move rec: NetworkRecord) ->
     va
 }
 
-priv fn create_network(mut st: Win32T3NetRas3State, move rec: NetworkRecord) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn create_network(mut st: Win32T3NetRas3State, move rec: NetworkRecord) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((id, va)) = alloc_com_obj(
         mut st, OBJ_NETWORK, [IF_NETWORK], [IID_INETWORK],
         DLL_OWNER_NETPROFM, true, 0i32, false,
@@ -103,7 +103,7 @@ priv fn create_network(mut st: Win32T3NetRas3State, move rec: NetworkRecord) -> 
     va
 }
 
-priv fn create_enum_conns(mut st: Win32T3NetRas3State, move items: Vec<NetworkRecord>, pos: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn create_enum_conns(mut st: Win32T3NetRas3State, move items: Vec<NetworkRecord>, pos: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((id, va)) = alloc_com_obj(
         mut st, OBJ_ENUM_NET_CONNS, [IF_ENUM_NET_CONNS], [IID_IENUM_NETWORK_CONNECTIONS],
         DLL_OWNER_NETPROFM, true, 0i32, false,
@@ -112,7 +112,7 @@ priv fn create_enum_conns(mut st: Win32T3NetRas3State, move items: Vec<NetworkRe
     va
 }
 
-priv fn create_enum_nets(mut st: Win32T3NetRas3State, move items: Vec<NetworkRecord>, pos: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn create_enum_nets(mut st: Win32T3NetRas3State, move items: Vec<NetworkRecord>, pos: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((id, va)) = alloc_com_obj(
         mut st, OBJ_ENUM_NETS, [IF_ENUM_NETS], [IID_IENUM_NETWORKS],
         DLL_OWNER_NETPROFM, true, 0i32, false,
@@ -121,7 +121,7 @@ priv fn create_enum_nets(mut st: Win32T3NetRas3State, move items: Vec<NetworkRec
     va
 }
 
-pub fn nlm_create_list_manager(mut st: Win32T3NetRas3State) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+pub fn nlm_create_list_manager(mut st: Win32T3NetRas3State) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let nets = discover_networks()
     let .Some((id, va)) = alloc_com_obj(
         mut st,
@@ -140,7 +140,7 @@ pub fn nlm_create_list_manager(mut st: Win32T3NetRas3State) -> u64 needs { port_
 pub fn netprofm_dll_get_class_object(
     mut st: Win32T3NetRas3State,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.r8, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(a.r8, 0u64)
     let .Some(clsid) = read_checked_guid(a.rcx) else { return ret_i32(E_INVALIDARG) }
@@ -157,7 +157,7 @@ priv fn dispatch_enum_net_common(
     is_conns: bool,
     m: u16,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     match m {
         7u16 => { write_null_out(a.rdx); ret_i32(E_NOTIMPL) }
         8u16 => {
@@ -215,7 +215,7 @@ priv fn dispatch_nlm_iface(
     obj_id: u32,
     m: u16,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     match m {
         7u16 => {
             if !accessible_bytes(a.r8, 8u64, true) { return ret_i32(E_POINTER) }
@@ -311,7 +311,7 @@ pub fn dispatch_netprofm_com(
     iface_id: u16,
     m: u16,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if iface_id == IF_NET_CONN {
         let .Some(rec) = st.net_objs.get_view(obj_id) else { return .Some(ret_i32(E_FAIL)) }
         let copy = clone_net_rec(rec)

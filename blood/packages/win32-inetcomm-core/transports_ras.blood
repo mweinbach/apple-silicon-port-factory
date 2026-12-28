@@ -28,7 +28,7 @@ priv fn ras_interface_with_iid(
     existing_va: u64,
     requested: port_bytes.Guid,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !writable_guest(st, out_va, 8u64) { return E_POINTER }
     if !guest_wr_u64(out_va, 0u64) { return E_POINTER }
     if requested != IID_IUNKNOWN && requested != IID_IINTERNET_TRANSPORT && requested != IID_IRAS_TRANSPORT {
@@ -57,7 +57,7 @@ priv fn ras_interface(
     existing_va: u64,
     iid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !writable_guest(st, out_va, 8u64) { return E_POINTER }
     // Snapshot iid before zeroing *out in case iid and out alias.
     let parsed = read_guest_guid(iid_va)
@@ -67,12 +67,12 @@ priv fn ras_interface(
 }
 
 /// `CreateRASTransport(IRASTransport **ppTransport)` (ordinal `8`).
-pub fn api_create_ras_transport(mut st: InetCommCoreState, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+pub fn api_create_ras_transport(mut st: InetCommCoreState, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     ras_interface_with_iid(mut st, 0u64, IID_IRAS_TRANSPORT, out_va)
 }
 
-priv fn ras_connectoid_is_empty(addr: u64) -> Result<bool, i32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+priv fn ras_connectoid_is_empty(addr: u64) -> Result<bool, i32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     for off in 0u64..CCHMAX_CONNECTOID {
         let .Some(p) = checked_add64(addr, off) else { return .Err(E_POINTER) }
         if !readable(p, 1u64) { return .Err(E_POINTER) }
@@ -85,7 +85,7 @@ priv fn ras_connectoid_is_empty(addr: u64) -> Result<bool, i32> needs { port_gue
     .Ok(true)
 }
 
-priv fn dispatch_ras_slot(mut st: InetCommCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+priv fn dispatch_ras_slot(mut st: InetCommCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if slot == 0u32 { return hr_to_rax(ras_interface(mut st, a.rcx, a.rdx, a.r8)) }
     let .Some(e) = lookup_com_checked(st, a.rcx, KIND_RAS) else {
         if slot == 1u32 || slot == 2u32 { return 0u64 }
@@ -278,7 +278,7 @@ priv fn ras_factory_interface(
     existing_va: u64,
     iid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !writable_guest(st, out_va, 8u64) { return E_POINTER }
     let parsed = read_guest_guid(iid_va)
     let _ = guest_wr_u64(out_va, 0u64)
@@ -302,11 +302,11 @@ priv fn ras_factory_interface(
     S_OK
 }
 
-pub fn ras_factory_get(mut st: InetCommCoreState, iid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+pub fn ras_factory_get(mut st: InetCommCoreState, iid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     ras_factory_interface(mut st, 0u64, iid_va, out_va)
 }
 
-priv fn dispatch_ras_factory_slot(mut st: InetCommCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+priv fn dispatch_ras_factory_slot(mut st: InetCommCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     match slot {
         0u32 => hr_to_rax(ras_factory_interface(mut st, a.rcx, a.rdx, a.r8))
         1u32 => {

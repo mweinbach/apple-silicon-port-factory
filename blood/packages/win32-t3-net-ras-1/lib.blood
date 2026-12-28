@@ -138,8 +138,8 @@ pub fn Win64Args.try_arg(
             let .Some(slot) = checked_mul64(index - 4u64, 8u64) else { return .None }
             let .Some(off) = checked_add64(WIN64_STACK_ARG_OFFSET, slot) else { return .None }
             let .Some(va) = checked_add64(a.rsp, off) else { return .None }
-            if !accessible_bytes(va, 8u64, false) { return .None }
-            .Some(rd_u64(va))
+            if va == 0u64 || checked_add64(va, 8u64).is_none() || !NetRas1Host.is_accessible(va, 8u64, false) { return .None }
+            (try port_guest_mem.rd_u64(va)).ok()
         }
     }
 }
@@ -320,7 +320,7 @@ pub fn Win32T3NetRas1State.is_destroyed(st: Win32T3NetRas1State) -> bool {
 /// callback pointers when a host is wired).
 pub fn Win32T3NetRas1State.destroy_with_host(
     mut st: Win32T3NetRas1State,
-) needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if st.destroyed { return }
     let cbs: Vec<u64> = []
     for j in st.qmgr_jobs.values_view() {
@@ -374,7 +374,7 @@ pub fn Win32T3NetRas1State.destroy_with_host(
 pub fn Win32T3NetRas1State.destroy(
     mut st: Win32T3NetRas1State,
 ) needs { port_guest_mem.GuestMemSys } {
-    provide { NetRas1Host.Unavailable } {
+    provide { NetRas1Host.Unavailable, win32_rt_base.GuestIo.Direct } {
         st.destroy_with_host()
     }
 }
@@ -405,7 +405,7 @@ pub fn state_heap_free(
 pub fn state_alloc_bytes(
     mut st: Win32T3NetRas1State,
     data: [u8],
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let va = state_heap_alloc(mut st, data.len(), data.is_empty())
     if va != 0u64 && !data.is_empty() {
         wr_bytes(va, data)
@@ -492,7 +492,7 @@ pub fn co_dup_wide(
     mut st: Win32T3NetRas1State,
     text: str,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(out_va, 8u64, true) { return E_INVALIDARG }
     let raw = win32_rt_base.utf8_to_utf16le_z(text)
     let p = alloc_co_task(mut st, raw.len())

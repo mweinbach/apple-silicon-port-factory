@@ -38,7 +38,7 @@ pub struct MimeEnumObj {
     pub cursor: u64
 }
 
-pub fn enum_free_rows(count: u32, array_va: u64, free_array: u8) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+pub fn enum_free_rows(count: u32, array_va: u64, free_array: u8) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     let n = count.to_u64()
     if n != 0u64 {
         let .Some(bytes) = checked_mul64(n, ENUMHEADERROW_SIZE) else { return E_INVALIDARG }
@@ -61,7 +61,7 @@ pub fn enum_free_rows(count: u32, array_va: u64, free_array: u8) -> i32 needs { 
     S_OK
 }
 
-pub fn enum_free_properties(count: u32, array_va: u64, free_array: u8) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+pub fn enum_free_properties(count: u32, array_va: u64, free_array: u8) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     let n = count.to_u64()
     if n != 0u64 {
         let .Some(bytes) = checked_mul64(n, ENUMPROPERTY_SIZE) else { return E_INVALIDARG }
@@ -98,7 +98,7 @@ pub fn enumerate_body_properties(
     body_id: u32,
     flags: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if !writable_non_null(out_va, 8u64) { return E_INVALIDARG }
     let _ = guest_wr_u64(out_va, 0u64)
     if (flags & (0xFFFF_FFFFu32 ^ EPF_NONAME)) != 0u32 { return MIME_E_INVALID_PROP_FLAGS }
@@ -135,7 +135,7 @@ priv fn dispatch_enum_slot(
     mut st: InetCommCoreState,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if slot == 0u32 {
         if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
         write_null_out(a.r8)
@@ -342,7 +342,7 @@ pub struct HeaderTableObj {
     pub body_id: u32
 }
 
-pub fn header_table_from_body(mut st: InetCommCoreState, body_id: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+pub fn header_table_from_body(mut st: InetCommCoreState, body_id: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if !writable_non_null(out_va, 8u64) { return E_INVALIDARG }
     if !body_add_ref_by_id(mut st, body_id) { return E_INVALIDARG }
     let .Some(id) = alloc_obj_id(mut st) else {
@@ -358,7 +358,7 @@ pub fn header_table_from_body(mut st: InetCommCoreState, body_id: u32, out_va: u
     S_OK
 }
 
-priv fn table_filter_name(name_va: u64) -> Result<Option<str>, i32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+priv fn table_filter_name(name_va: u64) -> Result<Option<str>, i32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 { return .Ok(.None) }
     let raw = match read_cstr_checked(name_va, DEFAULT_MAX_STR_LEN) {
         .Ok(v) => move v
@@ -377,7 +377,7 @@ priv struct CapturedTableInput {
     data: Vec<u8>
 }
 
-priv fn table_capture_input(flags: u32, in_va: u64, count: u32) -> Result<CapturedTableInput, i32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+priv fn table_capture_input(flags: u32, in_va: u64, count: u32) -> Result<CapturedTableInput, i32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if (flags & (0xFFFF_FFFFu32 ^ HTF_NAMEINDATA)) != 0u32 { return .Err(MIME_E_INVALID_ITEM_FLAGS) }
     let bytes: Vec<u8> = if count == 0u32 {
         []
@@ -409,7 +409,7 @@ priv fn dispatch_header_table_slot(
     mut st: InetCommCoreState,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if slot == 0u32 {
         if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
         write_null_out(a.r8)

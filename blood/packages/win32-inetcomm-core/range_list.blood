@@ -163,7 +163,7 @@ priv fn rl_decode(bytes: [u8]) -> Result<Vec<RangeInterval>, i32> {
     .Ok(move out)
 }
 
-priv fn rl_read_other(mut st: InetCommCoreState, other: u64) -> Result<Vec<RangeInterval>, i32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+priv fn rl_read_other(mut st: InetCommCoreState, other: u64) -> Result<Vec<RangeInterval>, i32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if other == 0u64 { return .Err(E_INVALIDARG) }
     let .Some(sc) = scratch_alloc(mut st, 16u64) else { return .Err(E_OUTOFMEMORY) }
     let hr = stream_call(mut st, other, 7u32, [sc, sc + 8u64])
@@ -187,7 +187,7 @@ priv fn rl_read_other(mut st: InetCommCoreState, other: u64) -> Result<Vec<Range
 pub fn api_create_range_list(
     mut st: InetCommCoreState,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if !writable_non_null(out_va, 8u64) { return E_INVALIDARG }
     let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
     let .Some(base) = alloc_com_header(mut st, KIND_RANGE_LIST, VT_RANGE_LIST, id) else { return E_OUTOFMEMORY }
@@ -200,7 +200,7 @@ priv fn dispatch_range_list_slot(
     mut st: InetCommCoreState,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if slot == 0u32 { // QueryInterface
         if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
         write_null_out(a.r8)

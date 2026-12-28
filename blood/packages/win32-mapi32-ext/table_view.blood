@@ -106,7 +106,7 @@ priv fn cmp_relation(c: Ordering, op: u32) -> bool {
     }
 }
 
-priv fn capture_view_filter(raw_va: u64) -> Result<ViewFilter, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+priv fn capture_view_filter(raw_va: u64) -> Result<ViewFilter, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if raw_va == 0u64 { return .Ok(.All) }
     if !readable(raw_va, RESTRICTION_SIZE) { return .Err(E_INVALIDARG) }
     let ty = guest_rd_u32(raw_va)
@@ -153,7 +153,7 @@ priv fn filter_accepts(f: ViewFilter, row: TableRow) -> bool {
     }
 }
 
-priv fn capture_sort_keys(raw_va: u64) -> Result<Vec<SortKey>, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+priv fn capture_sort_keys(raw_va: u64) -> Result<Vec<SortKey>, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if raw_va == 0u64 { return .Ok([]) }
     if !readable(raw_va, 12u64) { return .Err(E_INVALIDARG) }
     if guest_rd_u32(raw_va + 4u64) != 0u32 || guest_rd_u32(raw_va + 8u64) != 0u32 {
@@ -260,7 +260,7 @@ priv fn view_create_for_table(
     callback_va: u64,
     context: u32,
     result_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if !out_ptr_ok(result_va) { return E_INVALIDARG }
     if callback_va != 0u64 && !is_valid_fn_target(state, callback_va) { return E_INVALIDARG }
     let order = match capture_sort_keys(sort_va) {
@@ -321,7 +321,7 @@ priv fn iprop_get_last_error_common(
     h_res: i32,
     ul_flags: u32,
     lpp_error: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if lpp_error == 0u64 || h_res >= 0i32 || (ul_flags & (0xFFFF_FFFFu32 ^ MAPI_UNICODE)) != 0u32 {
         return MAPI_E_INVALID_PARAMETER
     }
@@ -333,7 +333,7 @@ priv fn dispatch_table_view(
     mut state: Mapi32ExtState,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     let this_va = a.rcx
     let .Some(vid) = lookup_com_obj(state, this_va, KIND_TABLE_VIEW) else {
         return hr_ret(E_INVALIDARG)
@@ -676,7 +676,7 @@ priv fn view_query_rows(
     requested: i32,
     flags: u32,
     result_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if (flags & (0xFFFF_FFFFu32 ^ 1u32)) != 0u32 || !out_ptr_ok(result_va) {
         return E_INVALIDARG
     }

@@ -153,7 +153,7 @@ pub fn internat_set_default_charset(mut st: InetCommCoreState, h: u64) -> i32 {
     S_OK
 }
 
-pub fn internat_get_default_charset(st: InetCommCoreState, ph_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn internat_get_default_charset(st: InetCommCoreState, ph_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ph_va == 0u64 { return E_INVALIDARG }
     let _ = guest_wr_u64(ph_va, st.charsets.default_handle)
     S_OK
@@ -164,7 +164,7 @@ pub fn internat_get_codepage_charset(
     cp: u32,
     cset_type: u32,
     ph_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ph_va == 0u64 { return E_INVALIDARG }
     write_null_out(ph_va)
     if cset_type != CHARSET_BODY && cset_type != CHARSET_HEADER && cset_type != CHARSET_WEB {
@@ -179,7 +179,7 @@ pub fn internat_find_charset(
     st: InetCommCoreState,
     name_va: u64,
     ph_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if ph_va == 0u64 { return E_INVALIDARG }
     write_null_out(ph_va)
     if name_va == 0u64 { return E_INVALIDARG }
@@ -196,7 +196,7 @@ pub fn internat_get_charset_info(
     st: InetCommCoreState,
     h: u64,
     info_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if info_va == 0u64 { return E_INVALIDARG }
     let .Some(info) = charset_get_info_val(st.charsets, h) else { return MIME_E_INVALID_HANDLE }
     let _ = guest_zero(info_va, INETCSETINFO_SIZE)
@@ -211,7 +211,7 @@ pub fn internat_get_charset_info(
 pub fn internat_get_codepage_info(
     cp: u32,
     info_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if info_va == 0u64 { return E_INVALIDARG }
     let found_idx: i64 = -1i64
     for i in 0u64..BUILTIN_CHARSET_COUNT {
@@ -248,7 +248,7 @@ priv fn internat_convert_buffer(
     p_in: u64,
     p_out: u64,
     pcb_read: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if p_in == 0u64 || p_out == 0u64 || pcb_read == 0u64 { return E_INVALIDARG }
     let _ = guest_wr_u32(pcb_read, 0u32)
     let in_cb = (guest_rd_u32(p_in) ?? 0u32).to_u64()
@@ -296,7 +296,7 @@ priv fn internat_mlang_convert(
     pn_src: u64,
     p_dst: u64,
     pn_dst: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if pn_src == 0u64 || pn_dst == 0u64 { return E_INVALIDARG }
     let src_len_i = (guest_rd_u32(pn_src) ?? 0u32).cast_signed()
     let dst_len_i = (guest_rd_u32(pn_dst) ?? 0u32).cast_signed()
@@ -321,7 +321,7 @@ priv fn dispatch_internat_slot(
     mut st: InetCommCoreState,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     match slot {
         0u32 => { // QueryInterface
             if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
@@ -378,7 +378,7 @@ priv fn dispatch_security_slot(
     mut st: InetCommCoreState,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     match slot {
         0u32 => {
             if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
@@ -439,7 +439,7 @@ priv fn dispatch_allocator_slot(
     mut st: InetCommCoreState,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     match slot {
         0u32 => {
             if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
@@ -658,7 +658,7 @@ priv fn schema_register_or_modify(
     kind: u16,
     out_va: u64,
     modify: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if name_va <= 0xFFFFu64 || (out_va != 0u64 && !writable(out_va, 4u64)) {
         return E_INVALIDARG
     }
@@ -689,7 +689,7 @@ priv fn dispatch_schema_slot(
     mut st: InetCommCoreState,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     match slot {
         0u32 => {
             if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }

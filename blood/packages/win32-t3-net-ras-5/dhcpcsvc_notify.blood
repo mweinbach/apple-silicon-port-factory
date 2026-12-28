@@ -194,7 +194,7 @@ priv fn dhcp_sync_adapter_class(mut st: NetRas5State, caller_key: str, adapter: 
     move cur
 }
 
-priv fn dhcp_read_class_id(class_id_va: u64) -> (u32, Option<Vec<u8>>) needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+priv fn dhcp_read_class_id(class_id_va: u64) -> (u32, Option<Vec<u8>>) needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if class_id_va == 0u64 { return (0u32, .None) }
     if !guest_accessible(class_id_va, DHCP_CLASS_ID_SIZE, false) { return (win32_abi_core.ERROR_INVALID_PARAMETER, .None) }
     let flags = guest_rd_u32(class_id_va) ?? 1u32
@@ -327,7 +327,7 @@ priv fn dhcp_reg_conn_state_notif(
     notif_type: u32,
     out_ev_va: u64,
     out_name_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if out_ev_va == 0u64 || out_name_va == 0u64
         || !guest_accessible(out_ev_va, 8u64, true)
         || !guest_accessible(out_name_va, 8u64, true)
@@ -376,7 +376,7 @@ priv fn dhcp_reg_conn_state_notif(
     win32_abi_core.ERROR_SUCCESS
 }
 
-priv fn dhcp_dereg_conn_state_notif(mut st: NetRas5State, notif_type: u32, name_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+priv fn dhcp_dereg_conn_state_notif(mut st: NetRas5State, notif_type: u32, name_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if (notif_type & DHCP_NOTIFICATION_TYPE_MASK) == 0u32 { return win32_abi_core.ERROR_INVALID_PARAMETER }
     let .Some(name) = guest_rd_wstr_checked(name_va, DEFAULT_MAX_STR_LEN) else {
         return win32_abi_core.ERROR_INVALID_PARAMETER
@@ -400,7 +400,7 @@ priv fn dhcp_dereg_conn_state_notif(mut st: NetRas5State, notif_type: u32, name_
     if removed_any { win32_abi_core.ERROR_SUCCESS } else { win32_abi_core.ERROR_INVALID_PARAMETER }
 }
 
-priv fn dhcp_get_notif_status(mut st: NetRas5State, name_va: u64, arr_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+priv fn dhcp_get_notif_status(mut st: NetRas5State, name_va: u64, arr_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     let .Some(name) = guest_rd_wstr_checked(name_va, DEFAULT_MAX_STR_LEN) else {
         return win32_abi_core.ERROR_INVALID_PARAMETER
     }
@@ -465,7 +465,7 @@ priv fn dhcp_enum_classes(
     adapter_va: u64,
     size_va: u64,
     buf_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if flags != 0u32 || size_va == 0u64 || !guest_accessible(size_va, 4u64, true) {
         return win32_abi_core.ERROR_INVALID_PARAMETER
     }
@@ -514,7 +514,7 @@ priv fn dhcp_handle_pnp_event(
     adapter_va: u64,
     changes_va: u64,
     reserved: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if flags != 0u32 || caller != DHCP_CALLER_TCPUI || reserved != 0u64
         || changes_va == 0u64 || !guest_accessible(changes_va, DHCP_PNP_CHANGE_SIZE, false)
     {
@@ -585,7 +585,7 @@ priv fn dhcp_set_msft_vendor_options(
     class_id_va: u64,
     params_arr_va: u64,
     rem_size_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if flags < MSFT_VENDOR_FLAG_SET || flags > MSFT_VENDOR_FLAG_DELETE {
         return win32_abi_core.ERROR_INVALID_PARAMETER
     }
@@ -717,7 +717,7 @@ priv fn dhcp_get_serviced_connections(
     flags: u32,
     out_names_va: u64,
     out_cnt_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if flags != 0u32 || out_names_va == 0u64 || out_cnt_va == 0u64
         || !guest_accessible(out_names_va, 8u64, true)
         || !guest_accessible(out_cnt_va, 4u64, true)

@@ -291,7 +291,7 @@ priv fn apply_tcp_delete(
     NetRas1Host.tcp_abort_loopback(local, remote)
 }
 
-priv fn read_set_bytes(addr: u64, len: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+priv fn read_set_bytes(addr: u64, len: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if len == 0u64 { return .Ok([]) }
     if addr == 0u64 || !accessible_bytes(addr, len, false) {
         return .Err(ERROR_INVALID_PARAMETER)
@@ -309,7 +309,7 @@ priv fn nsi_set_all_impl(
     key_size: u64,
     rw_va: u64,
     rw_size: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if validate_store_and_action(store, action) is .Err(c) { return c }
     let mod_bytes = match read_set_bytes(mod_va, NPI_MODULE_ID_SIZE) {
         .Ok(b) => move b
@@ -349,7 +349,7 @@ priv fn nsi_set_all_impl(
 pub fn nsi_set_all_params_ex(
     mut st: Win32T3NetRas1State,
     params_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if params_va == 0u64 || !accessible_bytes(params_va, 72u64, false) {
         return ERROR_INVALID_PARAMETER
     }
@@ -369,7 +369,7 @@ pub fn nsi_set_all_params_ex(
 pub fn nsi_set_all_params(
     mut st: Win32T3NetRas1State,
     a: Win64Args,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     nsi_set_all_impl(
         mut st,
         low_u32(a.rcx),
@@ -395,7 +395,7 @@ priv fn nsi_set_param_impl(
     data_va: u64,
     data_size: u64,
     data_offset: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if validate_store_and_action(store, action) is .Err(c) { return c }
     if param_type != NSI_PARAM_TYPE_RW.to_u64() || data_size == 0u64 || data_va == 0u64 {
         return ERROR_INVALID_PARAMETER
@@ -429,7 +429,7 @@ priv fn nsi_set_param_impl(
 pub fn nsi_set_param_ex(
     mut st: Win32T3NetRas1State,
     params_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if params_va == 0u64 || !accessible_bytes(params_va, 80u64, false) {
         return ERROR_INVALID_PARAMETER
     }
@@ -451,7 +451,7 @@ pub fn nsi_set_param_ex(
 pub fn nsi_set_param(
     mut st: Win32T3NetRas1State,
     a: Win64Args,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     nsi_set_param_impl(
         mut st,
         low_u32(a.rcx),
@@ -549,7 +549,7 @@ priv fn retail_table_subkey(g: port_bytes.Guid, table: u32) -> str {
 priv fn retail_read_module_schema(
     mod_va: u64,
     table: u32,
-) -> Result<(u8, port_bytes.Guid, PersistentSchema), u32> needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> Result<(u8, port_bytes.Guid, PersistentSchema), u32> needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     let (kind, g) = match nsi_read_module_id(mod_va, false) {
         .Ok(v) => v
         .Err(e) => return .Err(e)
@@ -560,14 +560,14 @@ priv fn retail_read_module_schema(
     .Ok((kind, g, schema))
 }
 
-priv fn retail_read_guest(va: u64, len: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+priv fn retail_read_guest(va: u64, len: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if len == 0u64 { return .Ok([]) }
     if va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
     if !accessible_bytes(va, len, false) { return .Err(ERROR_NOACCESS) }
     .Ok(rd_bytes(va, len))
 }
 
-priv fn retail_check_writable(va: u64, len: u64) -> Result<(), u32> needs { NetRas1Host } {
+priv fn retail_check_writable(va: u64, len: u64) -> Result<(), u32> needs { NetRas1Host, win32_rt_base.GuestIo } {
     if len == 0u64 { return .Ok(()) }
     if va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
     if !accessible_bytes(va, len, true) { return .Err(ERROR_NOACCESS) }
@@ -730,7 +730,7 @@ priv fn copy_persistent_rows(
     rw_va: u64,
     mask_va: u64,
     rw_len: u64,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     for i in 0u64..count {
         if key_len > 0u64 && key_va != 0u64 {
             wr_bytes(key_va + i * key_len, entries[i].key.view_of()[0u64..key_len])
@@ -766,7 +766,7 @@ pub fn nsi_free_persistent_with_mask_table(
 pub fn nsi_set_persistent_with_mask(
     mut st: Win32T3NetRas1State,
     a: Win64Args,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     let action = low_u32(a.rcx)
     let mod_va = a.rdx
     let table = low_u32(a.r8)
@@ -914,7 +914,7 @@ pub fn nsi_set_persistent_with_mask(
 pub fn nsi_get_persistent_with_mask(
     mut st: Win32T3NetRas1State,
     a: Win64Args,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     let mod_va = a.rcx
     let table = low_u32(a.rdx)
     let key_va = a.r8
@@ -965,7 +965,7 @@ pub fn nsi_get_persistent_with_mask(
 pub fn nsi_enumerate_persistent_with_mask(
     mut st: Win32T3NetRas1State,
     a: Win64Args,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     let flags = low_u32(a.rcx)
     let mod_va = a.rdx
     let table = low_u32(a.r8)
@@ -1033,7 +1033,7 @@ pub fn nsi_enumerate_persistent_with_mask(
 pub fn nsi_alloc_get_persistent_with_mask_table(
     mut st: Win32T3NetRas1State,
     a: Win64Args,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     let mod_va = a.rcx
     let table = low_u32(a.rdx)
     let key_table_va = a.r8

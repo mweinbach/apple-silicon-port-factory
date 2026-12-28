@@ -64,7 +64,7 @@ priv fn qos_apply_socket_dscp(socket: u64, dscp: u32) needs { NetRas5Host } {
     let _ = NetRas5Host.ws2_setsockopt(socket, IPPROTO_IP, IP_TOS, b.view_of())
 }
 
-priv fn qos_create_handle(mut st: NetRas5State, version_va: u64, out_handle_va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn qos_create_handle(mut st: NetRas5State, version_va: u64, out_handle_va: u64) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if version_va == 0u64 || out_handle_va == 0u64 {
         set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
         return false
@@ -99,7 +99,7 @@ priv fn qos_add_socket_to_flow(
     socket: u64,
     traffic_type: u32,
     flow_id_va: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+) -> bool needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if flow_id_va == 0u64 || traffic_type > QOS_TRAFFIC_CONTROL {
         set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
         return false
@@ -190,7 +190,7 @@ priv fn qos_enumerate_flows(
     qos_handle: u64,
     size_va: u64,
     buf_va: u64,
-) -> bool needs { port_guest_mem.GuestMemSys } {
+) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if size_va == 0u64 {
         set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
         return false
@@ -223,7 +223,7 @@ priv fn qos_query_flow(
     operation: u32,
     size_va: u64,
     buf_va: u64,
-) -> bool needs { port_guest_mem.GuestMemSys } {
+) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if size_va == 0u64 {
         set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
         return false
@@ -292,7 +292,7 @@ priv fn qos_set_flow(
     operation: u32,
     size: u32,
     buf_va: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+) -> bool needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if buf_va == 0u64 {
         set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
         return false
@@ -389,7 +389,7 @@ priv fn qos_cancel(st: NetRas5State, qos_handle: u64) -> bool needs { port_guest
     true
 }
 
-priv fn qos_extract_client_ip_key(dest_va: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+priv fn qos_extract_client_ip_key(dest_va: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if dest_va == 0u64 { return .None }
     let family = guest_rd_u16(dest_va)?
     if family == WIN_AF_INET {
@@ -412,7 +412,7 @@ priv fn qos_track_client(
     qos_handle: u64,
     dest_va: u64,
     start: bool,
-) -> bool needs { port_guest_mem.GuestMemSys } {
+) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(hs) = st.qos_handles.remove(qos_handle) else {
         set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
         return false

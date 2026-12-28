@@ -24,7 +24,8 @@ pub enum Mapi32ExtUnlockedResult {
 }
 
 priv fn mapi_com_method_ptr_u(obj_va: u64, slot: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, Mapi32ExtHost, Mapi32ExtStateLease
+    port_guest_mem.GuestMemSys, Mapi32ExtHost, Mapi32ExtStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Mapi32ExtStateLease.take() else { return .Err(E_FAIL) }
     let r = com_method_ptr(st, obj_va, slot)
@@ -37,7 +38,7 @@ priv fn mapi_com_invoke_u(
     obj_va: u64,
     a1: u64,
     a2: u64,
-) needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, Mapi32ExtStateLease } {
+) needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, Mapi32ExtStateLease, win32_rt_base.GuestIo } {
     if fn_va == 0u64 { return }
     let local_slot: Option<u32> = .None
     let self_va: u64 = 0u64
@@ -57,14 +58,15 @@ priv fn mapi_com_invoke_u(
         return
     }
     if self_va != 0u64 {
-        let _ = try_dispatch_unlocked(self_va, Win64Args.from_regs(obj_va, a1, a2, 0u64, 0u64))
+        let _ = try_dispatch_unlocked_io(self_va, Win64Args.from_regs(obj_va, a1, a2, 0u64, 0u64))
         return
     }
     let _ = Mapi32ExtHost.call_guest8(fn_va, obj_va, a1, a2, 0u64, 0u64, 0u64, 0u64, 0u64)
 }
 
 priv fn mapi_com_release_u(obj_va: u64) needs {
-    port_guest_mem.GuestMemSys, Mapi32ExtHost, Mapi32ExtStateLease
+    port_guest_mem.GuestMemSys, Mapi32ExtHost, Mapi32ExtStateLease,
+    win32_rt_base.GuestIo
 } {
     if !readable(obj_va, 8u64) { return }
     let vtbl = guest_rd_u64(obj_va)
@@ -74,7 +76,8 @@ priv fn mapi_com_release_u(obj_va: u64) needs {
 }
 
 priv fn mapi_com_retain_u(obj_va: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, Mapi32ExtHost, Mapi32ExtStateLease
+    port_guest_mem.GuestMemSys, Mapi32ExtHost, Mapi32ExtStateLease,
+    win32_rt_base.GuestIo
 } {
     if obj_va == 0u64 { return .Err(E_INVALIDARG) }
     let add_fn = match mapi_com_method_ptr_u(obj_va, 1u64) {
@@ -109,7 +112,8 @@ priv fn mapi_advise_pop_front(mut r: AdviseRouteObj) -> Option<NotificationSnaps
 }
 
 priv fn mapi_advise_deliver_one_u(rid: u32) -> i32 needs {
-    port_guest_mem.GuestMemSys, Mapi32ExtHost, Mapi32ExtStateLease
+    port_guest_mem.GuestMemSys, Mapi32ExtHost, Mapi32ExtStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Mapi32ExtStateLease.take() else { return E_FAIL }
     let .Some(r) = st.advise_routes.remove(rid) else {
@@ -151,7 +155,8 @@ priv fn mapi_advise_deliver_one_u(rid: u32) -> i32 needs {
 }
 
 priv fn mapi_advise_wrap_release_u(this_va: u64) -> Mapi32ExtUnlockedResult needs {
-    port_guest_mem.GuestMemSys, Mapi32ExtHost, Mapi32ExtStateLease
+    port_guest_mem.GuestMemSys, Mapi32ExtHost, Mapi32ExtStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Mapi32ExtStateLease.take() else { return .StateUnavailable }
     if st.destroyed {
@@ -185,7 +190,8 @@ priv fn mapi_advise_wrap_release_u(this_va: u64) -> Mapi32ExtUnlockedResult need
 }
 
 priv fn mapi_notify_wndproc_u(hwnd: u64, msg: u32, wp: u64, lp: u64) -> Mapi32ExtUnlockedResult needs {
-    port_guest_mem.GuestMemSys, Mapi32ExtHost, Mapi32ExtStateLease
+    port_guest_mem.GuestMemSys, Mapi32ExtHost, Mapi32ExtStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Mapi32ExtStateLease.take() else { return .StateUnavailable }
     if st.destroyed {
@@ -219,7 +225,8 @@ priv fn mapi_notify_wndproc_u(hwnd: u64, msg: u32, wp: u64, lp: u64) -> Mapi32Ex
 }
 
 priv fn mapi_hr_this_thread_advise_sink_u(original_va: u64, out_va: u64) -> Mapi32ExtUnlockedResult needs {
-    port_guest_mem.GuestMemSys, Mapi32ExtHost, Mapi32ExtStateLease
+    port_guest_mem.GuestMemSys, Mapi32ExtHost, Mapi32ExtStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st0) = Mapi32ExtStateLease.take() else { return .StateUnavailable }
     let dead = st0.destroyed
@@ -276,7 +283,8 @@ priv fn mapi_hr_this_thread_advise_sink_u(original_va: u64, out_va: u64) -> Mapi
 }
 
 priv fn mapi_hr_dispatch_notifications_u(flags: u32) -> Mapi32ExtUnlockedResult needs {
-    port_guest_mem.GuestMemSys, Mapi32ExtHost, Mapi32ExtStateLease
+    port_guest_mem.GuestMemSys, Mapi32ExtHost, Mapi32ExtStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st0) = Mapi32ExtStateLease.take() else { return .StateUnavailable }
     let dead = st0.destroyed
@@ -413,11 +421,24 @@ pub fn dispatch_idle_tick_unlocked() -> Option<u64> needs {
 }
 
 /// Dispatch threaded advise-sink entry points and `WNDPROC_NOTIFY_VA` without
-/// holding `Mapi32ExtState` across window creation/destruction or `OnNotify`.
+/// holding `Mapi32ExtState` across window creation/destruction or `OnNotify`,
+/// under `win32_rt_base.GuestIo.Direct`.
 pub fn try_dispatch_unlocked(
     va: u64,
     a: Win64Args,
 ) -> Mapi32ExtUnlockedResult needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, Mapi32ExtStateLease } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
+    }
+}
+
+/// Dispatch threaded advise-sink entry points and `WNDPROC_NOTIFY_VA` without
+/// holding `Mapi32ExtState` across window creation/destruction or `OnNotify`,
+/// routing caller-buffer I/O through `win32_rt_base.GuestIo`.
+pub fn try_dispatch_unlocked_io(
+    va: u64,
+    a: Win64Args,
+) -> Mapi32ExtUnlockedResult needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, Mapi32ExtStateLease, win32_rt_base.GuestIo } {
     if export_id_from_va(va) is .Some(id) {
         if id == 0u32 {
             return op_bmapi_address_u(a)

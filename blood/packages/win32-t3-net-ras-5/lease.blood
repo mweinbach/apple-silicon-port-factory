@@ -36,6 +36,16 @@ pub fn rtutils_poll_step(mut st: NetRas5State) -> (Vec<(u64, u64)>, u32, bool) n
     port_guest_mem.GuestMemSys,
     NetRas5Host,
 } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        rtutils_poll_step_io(mut st)
+    }
+}
+
+pub fn rtutils_poll_step_io(mut st: NetRas5State) -> (Vec<(u64, u64)>, u32, bool) needs {
+    port_guest_mem.GuestMemSys,
+    NetRas5Host,
+    win32_rt_base.GuestIo,
+} {
     let jobs: Vec<(u64, u64)> = []
     let now = wt_now_nanos()
     let wait_ms: u32 = 250u32
@@ -125,6 +135,7 @@ priv fn dhcp_service_main_unlocked(argc: u32, argv_va: u64) needs {
     port_guest_mem.GuestMemSys,
     NetRas5Host,
     NetRas5StateLease,
+    win32_rt_base.GuestIo,
 } {
     let done_ev = NetRas5Host.create_event(true, false, .None)
     if done_ev == 0u64 { return }
@@ -170,11 +181,24 @@ priv fn dhcp_service_main_unlocked(argc: u32, argv_va: u64) needs {
 }
 
 /// Dispatch blocking/callback `dhcpcsvc.dll` service entry points via
-/// `NetRas5StateLease`.
+/// `NetRas5StateLease` under `win32_rt_base.GuestIo.Direct`.
 pub fn try_dispatch_unlocked(va: u64, a: Win64Args) -> NetRas5UnlockedResult needs {
     port_guest_mem.GuestMemSys,
     NetRas5Host,
     NetRas5StateLease,
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
+    }
+}
+
+/// Dispatch blocking/callback `dhcpcsvc.dll` service entry points via
+/// `NetRas5StateLease`, routing caller-buffer I/O through `win32_rt_base.GuestIo`.
+pub fn try_dispatch_unlocked_io(va: u64, a: Win64Args) -> NetRas5UnlockedResult needs {
+    port_guest_mem.GuestMemSys,
+    NetRas5Host,
+    NetRas5StateLease,
+    win32_rt_base.GuestIo,
 } {
     let is_svc_main = export_id_from_va(va) == .Some(ID_DHCP_SERVICE_MAIN)
     let is_svc_cb = !is_svc_main && callback_slot_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va) == .Some(CB_DHCP_SERVICE_HANDLER)

@@ -87,6 +87,7 @@ priv fn is_valid_def_ext(units: [u16]) -> bool {
 priv fn read_fixed_wide_field(addr: u64, cap: u64) -> Option<Vec<u16>> needs {
     port_guest_mem.GuestMemSys,
     InetcommExtHost,
+    win32_rt_base.GuestIo,
 } {
     let .Some(bytes) = guest_read_bytes(addr, cap * 2u64) else { return .None }
     let out: Vec<u16> = []
@@ -104,7 +105,7 @@ priv fn run_attachment_execute_save(
     mut st: InetcommExtState,
     dst_win: str,
     restricted: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost, win32_rt_base.GuestIo } {
     let p_ae = match InetcommExtHost.co_create_attachment_execute() {
         .Ok(p) => if p == 0u64 { return E_FAIL } else { p }
         .Err(hr) => {
@@ -117,7 +118,7 @@ priv fn run_attachment_execute_save(
         safe_com_release(mut st, p_ae)
         return E_OUTOFMEMORY
     }
-    let _ = (try port_guest_mem.write_from(guid_buf, GUID_OE_CLIENT.to_le_bytes())).is_ok()
+    let _ = win32_rt_base.write_bytes_io(guid_buf, GUID_OE_CLIENT.to_le_bytes())
     let hr_guid = call_com_slot(mut st, p_ae, 4u32, guid_buf, 0u64, 0u64, 0u64, 0u64)
     heap_free_raw(mut st, guid_buf)
     if hr_guid < 0i32 {
@@ -194,7 +195,7 @@ pub fn op_hr_save_attachment_as(
     p_msg: u64,
     p_attach: u64,
     f_restricted: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost, win32_rt_base.GuestIo } {
     if p_msg == 0u64 || p_attach == 0u64 || !accessible(p_attach, ATTACHDATA_SIZE, false) {
         return E_INVALIDARG
     }
@@ -245,8 +246,8 @@ pub fn op_hr_save_attachment_as(
     // "All Files (*.*)\0*.*\0\0"
     let f1 = win32_rt_base.utf8_to_utf16le_z("All Files (*.*)")
     let f2 = win32_rt_base.utf8_to_utf16le_z("*.*")
-    let _ = (try port_guest_mem.write_from(filter_va, f1.view_of())).is_ok()
-    let _ = (try port_guest_mem.write_from(filter_va + f1.len(), f2.view_of())).is_ok()
+    let _ = win32_rt_base.write_bytes_io(filter_va, f1.view_of())
+    let _ = win32_rt_base.write_bytes_io(filter_va + f1.len(), f2.view_of())
     let _ = guest_wr_u16(filter_va + f1.len() + f2.len(), 0u16)
 
     let flags = OFN_SAVE_ATTACH_FLAGS
@@ -381,7 +382,7 @@ pub fn op_hr_do_attachment_verb(
     p_attach: u64,
     f_restricted: i32,
     _f_use_aes: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost, win32_rt_base.GuestIo } {
     if u_verb == AV_PROPERTIES { return E_NOTIMPL }
     if p_attach == 0u64 || !accessible(p_attach, ATTACHDATA_SIZE, false) { return E_INVALIDARG }
     if u_verb == AV_SAVEAS {

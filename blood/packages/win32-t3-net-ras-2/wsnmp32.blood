@@ -66,7 +66,7 @@ priv fn snmp_null_value() -> SnmpStoredValue {
     SnmpStoredValue { syntax: SNMP_SYNTAX_NULL, raw: [0u8; 16], bytes: [], oids: [] }
 }
 
-priv fn snmp_read_oid(oid_va: u64) -> Option<Vec<u32>> needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+priv fn snmp_read_oid(oid_va: u64) -> Option<Vec<u32>> needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if oid_va == 0u64 || !accessible(oid_va, SMI_OID_SIZE, false) { return .None }
     let len = rd_u32(oid_va).to_u64()
     let ptr = rd_u64(oid_va + 8u64)
@@ -83,7 +83,7 @@ priv fn snmp_alloc_oid_out(
     mut st: Win32T3NetRas2State,
     src: [u32],
     dst_va: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> bool needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if dst_va == 0u64 || !accessible(dst_va, SMI_OID_SIZE, true) { return false }
     let .Some(bytes) = checked_mul64(src.len(), 4u64) else { return false }
     let mem = alloc_mem(mut st, max_u64(bytes, 4u64), false)
@@ -97,7 +97,7 @@ priv fn snmp_alloc_oid_out(
     true
 }
 
-priv fn snmp_read_value(val_va: u64) -> SnmpStoredValue needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+priv fn snmp_read_value(val_va: u64) -> SnmpStoredValue needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if val_va == 0u64 || !accessible(val_va, SMI_VALUE_SIZE, false) {
         return snmp_null_value()
     }
@@ -127,7 +127,7 @@ priv fn snmp_write_value(
     mut st: Win32T3NetRas2State,
     stored: SnmpStoredValue,
     dst_va: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> bool needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if dst_va == 0u64 || !accessible(dst_va, SMI_VALUE_SIZE, true) { return false }
     wr_u32(dst_va, stored.syntax)
     wr_u32(dst_va + 4u64, 0u32)
@@ -153,7 +153,7 @@ priv fn snmp_write_value(
     true
 }
 
-priv fn snmp_write_cstr_fixed(dst: u64, cap: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+priv fn snmp_write_cstr_fixed(dst: u64, cap: u64, s: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     wr_zero(dst, cap)
     let n = min_u64(s.len(), cap - 1u64)
     for i in 0u64..n {
@@ -168,7 +168,7 @@ priv fn snmp_startup(
     level: u64,
     tmode: u64,
     rmode: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if st.snmp_init_count < std.u32.MAX { st.snmp_init_count += 1u32 }
     if major != 0u64 && accessible(major, 4u64, true) { wr_u32(major, 2u32) }
     if minor != 0u64 && accessible(minor, 4u64, true) { wr_u32(minor, 0u32) }
@@ -220,7 +220,7 @@ priv fn snmp_str_to_entity(
     mut st: Win32T3NetRas2State,
     session: u64,
     str_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     let .Some(sk) = snmp_key(session) else {
         snmp_set_err(mut st, session, SNMPAPI_SESSION_INVALID)
         return 0u64
@@ -244,7 +244,7 @@ priv fn snmp_entity_to_str(
     entity: u64,
     size: u32,
     str_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if str_va == 0u64 || size == 0u32 || !accessible(str_va, size.to_u64(), true) {
         st.snmp_last_global_error = SNMPAPI_SIZE_INVALID
         return SNMPAPI_FAILURE
@@ -271,7 +271,7 @@ priv fn snmp_str_to_context(
     mut st: Win32T3NetRas2State,
     session: u64,
     oct_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     let .Some(sk) = snmp_key(session) else {
         snmp_set_err(mut st, session, SNMPAPI_SESSION_INVALID)
         return 0u64
@@ -300,7 +300,7 @@ priv fn snmp_context_to_str(
     mut st: Win32T3NetRas2State,
     ctx: u64,
     oct_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if oct_va == 0u64 || !accessible(oct_va, SMI_OCTETS_SIZE, true) {
         st.snmp_last_global_error = SNMPAPI_CONTEXT_INVALID
         return SNMPAPI_FAILURE
@@ -330,7 +330,7 @@ priv fn snmp_create_vbl(
     session: u64,
     name_va: u64,
     val_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     let .Some(sk) = snmp_key(session) else {
         snmp_set_err(mut st, session, SNMPAPI_SESSION_INVALID)
         return 0u64
@@ -356,7 +356,7 @@ priv fn snmp_get_vb(
     index: u32,
     name_va: u64,
     val_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     let .Some(vk) = snmp_key(vbl) else {
         st.snmp_last_global_error = SNMPAPI_VBL_INVALID
         return SNMPAPI_FAILURE
@@ -385,7 +385,7 @@ priv fn snmp_set_vb(
     index: u32,
     name_va: u64,
     val_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if name_va == 0u64 {
         st.snmp_last_global_error = SNMPAPI_OID_INVALID
         return SNMPAPI_FAILURE
@@ -443,7 +443,7 @@ priv fn snmp_str_to_oid(
     mut st: Win32T3NetRas2State,
     str_va: u64,
     dst_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if str_va == 0u64 || dst_va == 0u64 || !accessible(dst_va, SMI_OID_SIZE, true) {
         st.snmp_last_global_error = SNMPAPI_OID_INVALID
         return SNMPAPI_FAILURE
@@ -491,7 +491,7 @@ priv fn snmp_oid_to_str(
     src_va: u64,
     size: u32,
     dst_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if src_va == 0u64 || dst_va == 0u64 || size == 0u32 || !accessible(dst_va, size.to_u64(), true) {
         st.snmp_last_global_error = SNMPAPI_OID_INVALID
         return SNMPAPI_FAILURE
@@ -525,7 +525,7 @@ priv fn snmp_oid_compare(
     y_va: u64,
     maxlen: u32,
     res_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if x_va == 0u64 || y_va == 0u64 || res_va == 0u64 || !accessible(res_va, 4u64, true) {
         st.snmp_last_global_error = SNMPAPI_OID_INVALID
         return SNMPAPI_FAILURE
@@ -559,7 +559,7 @@ pub fn dispatch_wsnmp32(
     mut st: Win32T3NetRas2State,
     rel: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     match rel {
         0u32 => { // SnmpCancelMsg
             if snmp_key(a.rcx) is .Some(sk) && st.snmp_sessions.contains(sk) {

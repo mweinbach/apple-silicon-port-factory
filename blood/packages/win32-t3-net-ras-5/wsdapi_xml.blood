@@ -93,7 +93,7 @@ priv fn wsd_linked_detach_from_parent(mut st: NetRas5State, parent_va: u64, chil
     }
 }
 
-priv fn wsd_alloc_linked(mut st: NetRas5State, parent_va: u64, cb_size: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn wsd_alloc_linked(mut st: NetRas5State, parent_va: u64, cb_size: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let alloc_sz = if cb_size == 0u64 { 1u64 } else { cb_size }
     let va = wsd_alloc_aligned(mut st, alloc_sz)
     if va == 0u64 { return 0u64 }
@@ -159,7 +159,7 @@ priv fn wsd_free_linked(mut st: NetRas5State, root_va: u64) needs { port_guest_m
     }
 }
 
-priv fn wsd_dup_wide_linked(mut st: NetRas5State, parent_va: u64, text: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn wsd_dup_wide_linked(mut st: NetRas5State, parent_va: u64, text: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = win32_rt_base.utf8_to_utf16le_z(text)
     let va = wsd_alloc_linked(mut st, parent_va, raw.len())
     if va != 0u64 && !guest_wr_bytes(va, raw.view_of()) {
@@ -169,7 +169,7 @@ priv fn wsd_dup_wide_linked(mut st: NetRas5State, parent_va: u64, text: str) -> 
     va
 }
 
-priv fn wsd_dup_wide_ptr_linked(mut st: NetRas5State, parent_va: u64, src_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn wsd_dup_wide_ptr_linked(mut st: NetRas5State, parent_va: u64, src_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if src_va == 0u64 { return 0u64 }
     let s = guest_rd_wstr(src_va, MAX_GUEST_STR_UNITS) ?? ""
     wsd_dup_wide_linked(mut st, parent_va, s)
@@ -181,7 +181,7 @@ priv fn wsd_dup_namespace_linked(
     uri: str,
     prefix: str,
     encoding: u16,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let ns = wsd_alloc_linked(mut st, parent_va, SZ_WSDXML_NAMESPACE)
     if ns == 0u64 { return 0u64 }
     let uri_p = wsd_dup_wide_linked(mut st, ns, uri)
@@ -202,7 +202,7 @@ priv fn wsd_dup_name_raw_linked(
     mut st: NetRas5State,
     parent_va: u64,
     src_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if src_va == 0u64 { return 0u64 }
     let .Some(space_va) = guest_rd_u64(src_va) else { return 0u64 }
     let .Some(local_va) = guest_rd_u64(src_va + 8u64) else { return 0u64 }
@@ -237,7 +237,7 @@ priv fn wsd_make_name_linked(
     prefix: str,
     encoding: u16,
     local: str,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let nm = wsd_alloc_linked(mut st, 0u64, SZ_WSDXML_NAME)
     if nm == 0u64 { return 0u64 }
     let sp = wsd_dup_namespace_linked(mut st, nm, uri, prefix, encoding)
@@ -251,7 +251,7 @@ priv fn wsd_make_name_linked(
     nm
 }
 
-priv fn wsd_wstr_too_long(va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn wsd_wstr_too_long(va: u64) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if va == 0u64 { return false }
     match guest_wcslen(va, WSD_MAX_TEXT_LENGTH + 1u64) {
         .Some(n) => n > WSD_MAX_TEXT_LENGTH
@@ -335,7 +335,7 @@ priv fn wsd_bytes_to_utf8_lossy(src: [u8]) -> str {
 // 2. WSD XML DOM helpers
 // ---------------------------------------------------------------------------
 
-priv fn wsd_xml_add_sibling(mut st: NetRas5State, first_va: u64, second_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn wsd_xml_add_sibling(mut st: NetRas5State, first_va: u64, second_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if first_va == 0u64 || second_va == 0u64 { return win32_abi_core.E_INVALIDARG }
     let shared_parent = guest_rd_u64(first_va + 8u64) ?? 0u64
     let first_next = guest_rd_u64(first_va + 16u64) ?? 0u64
@@ -360,7 +360,7 @@ priv fn wsd_xml_add_sibling(mut st: NetRas5State, first_va: u64, second_va: u64)
     win32_abi_core.S_OK
 }
 
-priv fn wsd_xml_add_child(mut st: NetRas5State, parent_va: u64, child_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn wsd_xml_add_child(mut st: NetRas5State, parent_va: u64, child_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if parent_va == 0u64 || child_va == 0u64 { return win32_abi_core.E_INVALIDARG }
     let child_parent = guest_rd_u64(child_va + 8u64) ?? 0u64
     if child_parent != 0u64 { return win32_abi_core.E_INVALIDARG }
@@ -381,7 +381,7 @@ priv fn wsd_xml_build_any_single(
     elem_name_va: u64,
     text_va: u64,
     pp_any_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if elem_name_va == 0u64 || wsd_wstr_too_long(text_va) {
         return win32_abi_core.E_INVALIDARG
     }
@@ -433,7 +433,7 @@ priv fn wsd_xml_get_value_from_any(
     name_va: u64,
     any_va: u64,
     ppsz_val_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if any_va == 0u64 { return win32_abi_core.E_INVALIDARG }
     if ppsz_val_va == 0u64 { return win32_abi_core.E_POINTER }
     if ns_va == 0u64 || name_va == 0u64 || wsd_wstr_too_long(ns_va) || wsd_wstr_too_long(name_va) {
@@ -474,7 +474,7 @@ priv fn wsd_xml_get_value_from_any(
     win32_abi_core.E_FAIL
 }
 
-priv fn wsd_xml_compare_names(n1_va: u64, n2_va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn wsd_xml_compare_names(n1_va: u64, n2_va: u64) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if n1_va == 0u64 || n2_va == 0u64 { return false }
     let s1_va = guest_rd_u64(n1_va) ?? 0u64
     let l1_va = guest_rd_u64(n1_va + 8u64) ?? 0u64
@@ -506,7 +506,7 @@ priv fn wsd_xml_get_name_builtin(
     ns_va: u64,
     name_va: u64,
     pp_name_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pp_name_va == 0u64 { return win32_abi_core.E_POINTER }
     guest_zero_u64(pp_name_va)
     if ns_va == 0u64 || name_va == 0u64 { return win32_abi_core.E_INVALIDARG }
@@ -607,7 +607,7 @@ priv fn wsd_xml_ctx_dispatch(
     mut st: NetRas5State,
     slot: u64,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     let this_va = a.rcx
     match slot {
         0u64 => ret_hr(wsd_com_qi(mut st, this_va, a.rdx, a.r8))
@@ -703,7 +703,7 @@ priv fn wsd_xml_ctx_dispatch(
     }
 }
 
-priv fn wsd_xml_create_context(mut st: NetRas5State, pp_ctx_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn wsd_xml_create_context(mut st: NetRas5State, pp_ctx_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pp_ctx_va == 0u64 { return win32_abi_core.E_POINTER }
     guest_zero_u64(pp_ctx_va)
     let .Some(va) = wsd_spawn_com_header(mut st, .XmlCtx, VT_BASE_WSD_XML_CTX) else {
@@ -721,7 +721,7 @@ priv fn wsd_ctx_call_slot3(
     a1: u64,
     a2: u64,
     a3: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if ctx_va == 0u64 { return win32_abi_core.E_INVALIDARG }
     if st.wsd_com_objs.get_cloned(ctx_va) is .Some(ent) {
         if ent.kind is .XmlCtx {
@@ -738,7 +738,7 @@ priv fn wsd_ctx_call_slot3(
     }
 }
 
-priv fn wsd_register_default_namespaces(mut st: NetRas5State, ctx_va: u64) needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+priv fn wsd_register_default_namespaces(mut st: NetRas5State, ctx_va: u64) needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if ctx_va == 0u64 { return }
     let pairs: [(str, str); 3] = [
         (WSD_SOAP_ENVELOPE_NS, "soap")
@@ -767,7 +767,7 @@ priv fn wsd_generate_fault_ex(
     reasons_va: u64,
     detail_va: u64,
     pp_fault_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pp_fault_va == 0u64 { return win32_abi_core.E_POINTER }
     guest_zero_u64(pp_fault_va)
     if code_va == 0u64 || reasons_va == 0u64 { return win32_abi_core.E_INVALIDARG }
@@ -897,7 +897,7 @@ priv fn wsd_generate_fault(
     psz_detail: u64,
     ctx_va: u64,
     pp_fault_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if pp_fault_va == 0u64 { return win32_abi_core.E_POINTER }
     guest_zero_u64(pp_fault_va)
     if psz_code == 0u64 || psz_reason == 0u64 || ctx_va == 0u64 {
@@ -951,7 +951,7 @@ priv fn wsd_generate_fault(
     res
 }
 
-priv fn wsd_process_fault(fault_va: u64, p_hr_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn wsd_process_fault(fault_va: u64, p_hr_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if fault_va == 0u64 { return win32_abi_core.E_INVALIDARG }
     if p_hr_va != 0u64 {
         let _ = guest_wr_i32(p_hr_va, win32_abi_core.E_FAIL)
@@ -963,7 +963,7 @@ priv fn wsd_process_fault(fault_va: u64, p_hr_va: u64) -> i32 needs { port_guest
 // 5. Configuration options, URI encode/decode, copy/compare, random delay
 // ---------------------------------------------------------------------------
 
-priv fn wsd_get_config_option(st: NetRas5State, opt: u32, buf_va: u64, cb_buf: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn wsd_get_config_option(st: NetRas5State, opt: u32, buf_va: u64, cb_buf: u32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if buf_va == 0u64 { return win32_abi_core.E_INVALIDARG }
     match opt {
         WSDAPI_OPTION_MAX_INBOUND_MESSAGE_SIZE => {
@@ -986,7 +986,7 @@ priv fn wsd_get_config_option(st: NetRas5State, opt: u32, buf_va: u64, cb_buf: u
     }
 }
 
-priv fn wsd_set_config_option(mut st: NetRas5State, opt: u32, buf_va: u64, cb_buf: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn wsd_set_config_option(mut st: NetRas5State, opt: u32, buf_va: u64, cb_buf: u32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if buf_va == 0u64 { return win32_abi_core.E_INVALIDARG }
     match opt {
         WSDAPI_OPTION_MAX_INBOUND_MESSAGE_SIZE => {
@@ -1020,7 +1020,7 @@ priv fn wsd_uri_encode(
     cch_src: u32,
     dest_out_va: u64,
     cch_out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if dest_out_va == 0u64 { return win32_abi_core.E_POINTER }
     guest_zero_u64(dest_out_va)
     guest_zero_u32(cch_out_va)
@@ -1053,7 +1053,7 @@ priv fn wsd_uri_decode(
     cch_src: u32,
     dest_out_va: u64,
     cch_out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if dest_out_va == 0u64 { return win32_abi_core.E_POINTER }
     guest_zero_u64(dest_out_va)
     guest_zero_u32(cch_out_va)
@@ -1086,7 +1086,7 @@ priv fn wsd_uri_decode(
     win32_abi_core.S_OK
 }
 
-priv fn wsd_copy_name_list(mut st: NetRas5State, src_va: u64, pp_dst_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn wsd_copy_name_list(mut st: NetRas5State, src_va: u64, pp_dst_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pp_dst_va == 0u64 { return win32_abi_core.E_POINTER }
     guest_zero_u64(pp_dst_va)
     if src_va == 0u64 { return win32_abi_core.E_INVALIDARG }
@@ -1118,7 +1118,7 @@ priv fn wsd_copy_name_list(mut st: NetRas5State, src_va: u64, pp_dst_va: u64) ->
     win32_abi_core.S_OK
 }
 
-priv fn wsd_copy_endpoint(mut st: NetRas5State, src_va: u64, pp_dst_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn wsd_copy_endpoint(mut st: NetRas5State, src_va: u64, pp_dst_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pp_dst_va == 0u64 { return win32_abi_core.E_POINTER }
     guest_zero_u64(pp_dst_va)
     if src_va == 0u64 { return win32_abi_core.E_INVALIDARG }
@@ -1140,7 +1140,7 @@ priv fn wsd_copy_endpoint(mut st: NetRas5State, src_va: u64, pp_dst_va: u64) -> 
     win32_abi_core.S_OK
 }
 
-priv fn wsd_compare_endpoints(ep1_va: u64, ep2_va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn wsd_compare_endpoints(ep1_va: u64, ep2_va: u64) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ep1_va == 0u64 || ep2_va == 0u64 { return false }
     let a1 = guest_rd_u64(ep1_va) ?? 0u64
     let a2 = guest_rd_u64(ep2_va) ?? 0u64
@@ -1155,7 +1155,7 @@ priv fn wsd_generate_random_delay(max_delay: u32) -> u32 needs { port_guest_mem.
     low_u32(port_guest_mem.random_u64()) % max_delay
 }
 
-priv fn wsd_notimpl_out(pp_out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn wsd_notimpl_out(pp_out: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_zero_u64(pp_out)
     win32_abi_core.E_NOTIMPL
 }

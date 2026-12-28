@@ -169,7 +169,7 @@ priv fn mock_release(move sh: std.sync.Shared<std.sync.Mutex<MockHost>>) {
 
 priv layer MockNetRas1Host(
     move sh: std.sync.Shared<std.sync.Mutex<MockHost>>,
-): NetRas1Host needs { port_guest_mem.GuestMemSys } {
+): NetRas1Host needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     defer mock_release(move sh)
 
     fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
@@ -530,21 +530,21 @@ priv layer MockNetRas1Host(
     }
 }
 
-priv fn t_cstr(mut st: Win32T3NetRas1State, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_cstr(mut st: Win32T3NetRas1State, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let b = std.bytes.of_str(s)
     let p = state_heap_alloc(mut st, b.len() + 1u64, true)
     wr_bytes(p, b.view_of())
     p
 }
 
-priv fn t_wstr(mut st: Win32T3NetRas1State, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_wstr(mut st: Win32T3NetRas1State, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let b = win32_rt_base.utf8_to_utf16le_z(s)
     let p = state_heap_alloc(mut st, b.len(), true)
     wr_bytes(p, b.view_of())
     p
 }
 
-priv fn t_args(mut st: Win32T3NetRas1State, vals: [u64]) -> Win64Args needs { port_guest_mem.GuestMemSys } {
+priv fn t_args(mut st: Win32T3NetRas1State, vals: [u64]) -> Win64Args needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let rcx = if vals.len() > 0u64 { vals[0u64] } else { 0u64 }
     let rdx = if vals.len() > 1u64 { vals[1u64] } else { 0u64 }
     let r8 = if vals.len() > 2u64 { vals[2u64] } else { 0u64 }
@@ -577,7 +577,7 @@ priv fn t_call_com(
     obj: u64,
     slot: u64,
     vals: [u64],
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     let vtbl = rd_u64(obj)
     let tok = rd_u64(vtbl + slot * 8u64)
     let full: Vec<u64> = [obj]
@@ -590,7 +590,7 @@ priv fn t_call_com(
     r
 }
 
-priv fn t_make_mod(mut st: Win32T3NetRas1State, kind: u8) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_make_mod(mut st: Win32T3NetRas1State, kind: u8) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = state_heap_alloc(mut st, NPI_MODULE_ID_SIZE, true)
     wr_u16(p, low_u16(NPI_MODULE_ID_SIZE))
     wr_u32(p + 4u64, MIT_GUID)
@@ -688,7 +688,7 @@ test "registration counts, ordinals, forwards, upgrade/preserve, and errors" {
 // ---------------------------------------------------------------------------
 
 test "nddeapi, srvsvc, and idempotent destroy" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = try Win32T3NetRas1State.new() else { assert false; return }
         assert !st.is_destroyed()
         for i in 0u32..28u32 {
@@ -730,7 +730,7 @@ test "nddeapi, srvsvc, and idempotent destroy" {
 // ---------------------------------------------------------------------------
 
 test "traffic.dll client/interface/flow/filter lifecycle" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = try Win32T3NetRas1State.new() else { assert false; return }
         let ch_va = state_heap_alloc(mut st, 8u64, true)
         let handlers_va = state_heap_alloc(mut st, 32u64, true)
@@ -786,7 +786,7 @@ test "traffic.dll client/interface/flow/filter lifecycle" {
 // ---------------------------------------------------------------------------
 
 test "websocket.dll fail-closed crypto and RFC 6455 handshake/frame round-trip" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = try Win32T3NetRas1State.new() else { assert false; return }
         let ver_va = state_heap_alloc(mut st, 4u64, true)
         let vsz_va = state_heap_alloc(mut st, 4u64, true)
@@ -884,7 +884,7 @@ test "websocket.dll fail-closed crypto and RFC 6455 handshake/frame round-trip" 
 // ---------------------------------------------------------------------------
 
 test "npptools.dll heap, blob CRUD, marshal, file/reg fail-closed and mock" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = try Win32T3NetRas1State.new() else { assert false; return }
         assert dispatch_by_name(mut st, "npptools.dll", "NmHeapSetMaxSize", t_args(mut st, [64u64])) == .Some(std.u32.MAX.to_u64())
         assert dispatch_by_name(mut st, "npptools.dll", "NmHeapAllocate", t_args(mut st, [128u64])) == .Some(0u64)
@@ -972,7 +972,7 @@ test "npptools.dll heap, blob CRUD, marshal, file/reg fail-closed and mock" {
 // ---------------------------------------------------------------------------
 
 test "qmgr.dll exports, manager, job, local transfer, HTTP error, and release" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = try Win32T3NetRas1State.new() else { assert false; return }
         assert dispatch_by_name(mut st, "qmgr.dll", "DllCanUnloadNow", Win64Args.default()) == .Some(ret_i32(S_OK))
         assert dispatch_by_name(mut st, "qmgr.dll", "DllRegisterServer", Win64Args.default()) == .Some(ret_i32(S_OK))

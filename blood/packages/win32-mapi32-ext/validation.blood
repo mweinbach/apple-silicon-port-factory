@@ -9,17 +9,17 @@
 /// and `FBadRestriction@4` (iterative, cycle-detecting).
 namespace win32_mapi32_ext
 
-priv fn readable(addr: u64, len: u64) -> bool needs { Mapi32ExtHost } {
+priv fn readable(addr: u64, len: u64) -> bool needs { Mapi32ExtHost, win32_rt_base.GuestIo } {
     len == 0u64 || (addr != 0u64 && can_access(addr, len, false))
 }
 
-priv fn writable(addr: u64, len: u64) -> bool needs { Mapi32ExtHost } {
+priv fn writable(addr: u64, len: u64) -> bool needs { Mapi32ExtHost, win32_rt_base.GuestIo } {
     len == 0u64 || (addr != 0u64 && can_access(addr, len, true))
 }
 
 /// Probe one readable page chunk at a time (including straddling `WCHAR`) and
 /// return total byte count including the NUL terminator, capped at `u32::MAX`.
-priv fn string_bytes(start: u64, wide: bool) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+priv fn string_bytes(start: u64, wide: bool) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     let width = if wide { 2u64 } else { 1u64 }
     let addr = start
     loop {
@@ -50,7 +50,7 @@ priv fn string_bytes(start: u64, wide: bool) -> Option<u64> needs { port_guest_m
 pub fn op_fbad_rglp_name_id(
     names_va: u64,
     count: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     let n = count.to_u64()
     if !readable(names_va, n * 8u64) {
         return TRUE
@@ -101,7 +101,7 @@ priv fn tag_type(tag: u32) -> Option<u32> {
 /// `FBadSortOrderSet@4` (ord 189).
 pub fn op_fbad_sort_order_set(
     set_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if !readable(set_va, 12u64) { return 1u32 }
     let sorts = guest_rd_u32(set_va).to_u64()
     let categories = guest_rd_u32(set_va + 4u64).to_u64()
@@ -140,7 +140,7 @@ priv struct RestrFrame {
 
 priv fn restriction_children(
     addr: u64,
-) -> Option<RestrChild> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> Option<RestrChild> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if !readable(addr, RESTRICTION_SIZE) { return .None }
     let ty = guest_rd_u32(addr)
     let arg = guest_rd_u32(addr + 8u64)
@@ -200,7 +200,7 @@ priv fn restriction_children(
     }
 }
 
-priv fn restriction_tree_ok(root: u64) -> bool needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+priv fn restriction_tree_ok(root: u64) -> bool needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     let stack: Vec<RestrFrame> = [RestrFrame { addr: root, remaining: 1u64, has_parent: false, parent: 0u64 }]
     let complete: Map<u64, bool> = Map.new()
     while !stack.is_empty() {
@@ -240,6 +240,6 @@ priv fn restriction_tree_ok(root: u64) -> bool needs { port_guest_mem.GuestMemSy
 /// `FBadRestriction@4` (ord 191).
 pub fn op_fbad_restriction(
     restriction_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if restriction_tree_ok(restriction_va) { 0u32 } else { 1u32 }
 }

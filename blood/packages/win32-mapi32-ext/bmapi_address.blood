@@ -452,7 +452,7 @@ pub fn dispatch_address_dlgproc(
     msg: u32,
     wp: u64,
     lp: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     let tok_opt: Option<u32> = if msg == WM_INITDIALOG {
         if lp == 0u64 || lp > 0xFFFF_FFFFu64 {
             .None
@@ -657,7 +657,7 @@ pub fn dispatch_address_dlgproc(
 priv fn read_bstr_ptr_ansi(
     pbstr: u64,
     mut budget: ByteBudget,
-) -> Result<Option<Vec<u8>>, u32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> Result<Option<Vec<u8>>, u32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if pbstr == 0u64 || !span_readable(pbstr, 8u64) { return .Err(MAPI_E_FAILURE) }
     read_bstr_ansi(guest_rd_u64(pbstr), mut budget)
 }
@@ -672,7 +672,7 @@ priv fn snapshot_initial_recips(
     in_count: u64,
     pp_recips: u64,
     mut budget: ByteBudget,
-) -> Result<Vec<InitRecip>, u32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> Result<Vec<InitRecip>, u32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if in_count == 0u64 {
         if pp_recips != 0u64 && !span_readable(pp_recips, 8u64) { return .Err(MAPI_E_FAILURE) }
         return .Ok([])
@@ -720,7 +720,7 @@ priv fn snapshot_initial_recips(
 pub fn op_bmapi_address(
     mut state: Mapi32ExtState,
     a: Win64Args,
-) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     let tid = Mapi32ExtHost.current_thread_id()
     if !state.addr_in_progress.insert(tid) { return MAPI_E_FAILURE }
     let rc = bmapi_address_inner(mut state, a)
@@ -731,7 +731,7 @@ pub fn op_bmapi_address(
 priv fn bmapi_address_inner(
     mut state: Mapi32ExtState,
     a: Win64Args,
-) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     let lpl_info = a.rcx
     let session = a.rdx
     let ui_param = a.u32(2u64)
@@ -781,7 +781,7 @@ priv fn bmapi_address_body(
     pbstr_label: u64,
     lpn_recipients: u64,
     pp_recips: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     let owner = ui_param.to_u64()
     let orig_owner_id: u64 = match Mapi32ExtHost.validate_owner_window(owner) {
         .None => 0u64
@@ -945,7 +945,7 @@ pub fn op_bmapi_get_address(
     ul_recipient_data: u32,
     c_recipients: u32,
     pp_recips: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if c_recipients == 0u32 {
         let _ = take_address_handle(mut state, ul_recipient_data)
         return SUCCESS_SUCCESS

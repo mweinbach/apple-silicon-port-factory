@@ -43,7 +43,7 @@ pub fn stored_mail_bytes(m: StoredMail) -> u64 {
     total
 }
 
-priv fn mb_alloc_more_zero(root_va: u64, bytes: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+priv fn mb_alloc_more_zero(root_va: u64, bytes: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if bytes > 0xFFFF_FFFFu64 { return .None }
     let r = Mapi32ExtHost.mapi_alloc_more(bytes.to_u32(), root_va)
     if r.hr != S_OK || r.ptr == 0u64 { return .None }
@@ -51,14 +51,14 @@ priv fn mb_alloc_more_zero(root_va: u64, bytes: u64) -> Option<u64> needs { port
     .Some(r.ptr)
 }
 
-priv fn mb_alloc_text(root_va: u64, bytes: [u8]) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+priv fn mb_alloc_text(root_va: u64, bytes: [u8]) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     let .Some(need) = checked_add64(bytes.len(), 1u64) else { return .None }
     let .Some(p) = mb_alloc_more_zero(root_va, need) else { return .None }
     guest_write_bytes(p, bytes)
     .Some(p)
 }
 
-priv fn mb_alloc_recips(root_va: u64, recips: [MailRecipient]) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+priv fn mb_alloc_recips(root_va: u64, recips: [MailRecipient]) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     let n = recips.len()
     if n == 0u64 { return .Some(0u64) }
     let .Some(arr_bytes) = checked_mul64(n, MAPI_RECIP_DESC_SIZE) else { return .None }
@@ -86,7 +86,7 @@ priv fn mb_alloc_recips(root_va: u64, recips: [MailRecipient]) -> Option<u64> ne
     .Some(arr_va)
 }
 
-priv fn mb_serialize_message(m: StoredMail, envelope_only: bool) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+priv fn mb_serialize_message(m: StoredMail, envelope_only: bool) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     let root_r = Mapi32ExtHost.mapi_alloc_buffer(MAPI_MESSAGE_SIZE.to_u32())
     if root_r.hr != S_OK || root_r.ptr == 0u64 { return .None }
     let root = root_r.ptr
@@ -144,7 +144,7 @@ priv fn mb_serialize_message(m: StoredMail, envelope_only: bool) -> Option<u64> 
 priv fn mb_capture_recipient(
     va: u64,
     originator: bool,
-) -> Option<MailRecipient> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> Option<MailRecipient> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if va == 0u64 || !readable(va, MAPI_RECIP_DESC_SIZE) { return .None }
     let resv = guest_rd_u32(va)
     let cls = guest_rd_u32(va + 4u64)
@@ -174,7 +174,7 @@ priv fn mb_capture_recipient(
 priv fn mb_capture_message(
     va: u64,
     move id: Vec<u8>,
-) -> Result<StoredMail, u32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> Result<StoredMail, u32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if va == 0u64 || !readable(va, MAPI_MESSAGE_SIZE) { return .Err(MAPI_E_INVALID_MESSAGE) }
     let resv = guest_rd_u32(va)
     if resv != 0u32 { return .Err(MAPI_E_INVALID_MESSAGE) }
@@ -227,7 +227,7 @@ priv fn mb_capture_message(
     })
 }
 
-priv fn mb_copy_id(out_va: u64, bytes: [u8]) -> bool needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+priv fn mb_copy_id(out_va: u64, bytes: [u8]) -> bool needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !can_access(out_va, bytes.len() + 1u64, true) { return false }
     guest_write_bytes(out_va, bytes)
     guest_wr_u8(out_va + bytes.len(), 0u8)
@@ -242,7 +242,7 @@ pub fn op_mapi_save_mail(
     _flags: u32,
     _reserved: u32,
     out_id_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if out_id_va == 0u64 { return MAPI_E_INVALID_MESSAGE }
     let .Some(existing_id) = read_terminated_raw(out_id_va, false, 512u64) else {
         return MAPI_E_INVALID_MESSAGE
@@ -275,7 +275,7 @@ pub fn op_mapi_find_next(
     flags: u32,
     _reserved: u32,
     out_id_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if out_id_va == 0u64 { return MAPI_E_FAILURE }
     let .Some(filter) = read_cstr_opt(msg_type_va, MAILBOX_MAX_FIELD) else { return MAPI_E_INVALID_MESSAGE }
     let .Some(seed) = read_cstr_opt(seed_id_va, MAILBOX_MAX_FIELD) else { return MAPI_E_INVALID_MESSAGE }
@@ -294,7 +294,7 @@ pub fn op_mapi_read_mail(
     flags: u32,
     _reserved: u32,
     out_msg_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if out_msg_va == 0u64 || !writable(out_msg_va, 8u64) { return MAPI_E_FAILURE }
     write_null_out(out_msg_va)
     if (flags & MAPI_BODY_AS_FILE) != 0u32 { return MAPI_E_NOT_SUPPORTED }

@@ -294,7 +294,7 @@ pub fn qmgr_job_inc(mut st: Win32T3NetRas1State, jid: u32) {
 pub fn qmgr_job_dec(
     mut st: Win32T3NetRas1State,
     jid: u32,
-) needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if jid == 0u32 { return }
     let .Some(j) = st.qmgr_jobs.remove(jid) else { return }
     if j.refs > 1u32 {
@@ -312,7 +312,7 @@ pub fn qmgr_job_dec(
     }
 }
 
-pub fn qmgr_ensure_vtables(mut st: Win32T3NetRas1State) -> bool needs { port_guest_mem.GuestMemSys } {
+pub fn qmgr_ensure_vtables(mut st: Win32T3NetRas1State) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if st.qmgr_vtables_ready { return true }
     if st.destroyed { return false }
     let smap: Vec<u32> = Vec.with_capacity(COM_METHOD_COUNT)
@@ -349,7 +349,7 @@ pub fn qmgr_alloc_com(
     kind: u16,
     ifaces: [u16],
     target_id: u32,
-) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys } {
+) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !qmgr_ensure_vtables(mut st) || ifaces.is_empty() { return .None }
     let base_va = state_heap_alloc(mut st, ifaces.len() * 8u64, false)
     if base_va == 0u64 { return .None }
@@ -380,7 +380,7 @@ pub fn qmgr_add_ref_id(mut st: Win32T3NetRas1State, oid: u32) -> u32 {
 pub fn qmgr_release_id(
     mut st: Win32T3NetRas1State,
     oid: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     let .Some(obj) = st.qmgr_objs.remove(oid) else { return 0u32 }
     if obj.refs > 1u32 {
         obj.refs -= 1u32
@@ -423,7 +423,7 @@ pub fn qmgr_invoke_com_fn(
     rdx: u64,
     r8: u64,
     r9: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if st.qmgr_com_depth >= QMGR_MAX_COM_DEPTH { return .None }
     if com_slot_from_va_at(st.dispatch_base, st.dispatch_stride, fn_va) is .Some(slot) {
         st.qmgr_com_depth += 1u32
@@ -441,7 +441,7 @@ pub fn qmgr_com_call_slot(
     a1: u64,
     a2: u64,
     a3: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(obj_va, 8u64, false) { return E_POINTER }
     let vtbl = rd_u64(obj_va)
     let .Some(need) = checked_mul64(slot + 1u64, 8u64) else { return E_POINTER }
@@ -457,7 +457,7 @@ pub fn qmgr_com_call_slot(
 pub fn qmgr_com_call_add_ref(
     mut st: Win32T3NetRas1State,
     obj_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if obj_va == 0u64 { return 0u32 }
     if st.qmgr_ifaces.get_cloned(obj_va) is .Some(ie) {
         return qmgr_add_ref_id(mut st, ie.obj_id)
@@ -469,7 +469,7 @@ pub fn qmgr_com_call_add_ref(
 pub fn qmgr_com_call_release(
     mut st: Win32T3NetRas1State,
     obj_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if obj_va == 0u64 { return 0u32 }
     if st.qmgr_ifaces.get_cloned(obj_va) is .Some(ie) {
         return qmgr_release_id(mut st, ie.obj_id)
@@ -483,7 +483,7 @@ pub fn qmgr_com_call_qi(
     obj_va: u64,
     riid: port_bytes.Guid,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if st.qmgr_ifaces.get_cloned(obj_va) is .Some(_) {
         return qmgr_qi_guid(mut st, obj_va, riid, out_va)
     }
@@ -500,7 +500,7 @@ pub fn qmgr_qi_guid(
     this_va: u64,
     iid: port_bytes.Guid,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 || !accessible_bytes(ppv_va, 8u64, true) { return E_POINTER }
     wr_u64(ppv_va, 0u64)
     let .Some(ie) = st.qmgr_ifaces.get_cloned(this_va) else { return E_INVALIDARG }
@@ -546,7 +546,7 @@ pub fn qmgr_qi_guid(
 pub fn qmgr_create_file_obj(
     mut st: Win32T3NetRas1State,
     fid: u32,
-) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys } {
+) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(pair) = qmgr_alloc_com(mut st, IF_QMGR_FILE, [IF_QMGR_FILE], fid) else { return .None }
     qmgr_file_inc(mut st, fid)
     .Some(pair)
@@ -557,7 +557,7 @@ pub fn qmgr_create_error_obj(
     ctx: u32,
     code: i32,
     fid: u32,
-) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys } {
+) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((oid, va)) = qmgr_alloc_com(mut st, IF_QMGR_ERR, [IF_QMGR_ERR], 0u32) else { return .None }
     qmgr_file_inc(mut st, fid)
     st.qmgr_errors.insert(oid, QmgrErrorObj { context: ctx, code, file_id: fid })
@@ -567,7 +567,7 @@ pub fn qmgr_create_error_obj(
 pub fn qmgr_create_job_obj(
     mut st: Win32T3NetRas1State,
     jid: u32,
-) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys } {
+) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(pair) = qmgr_alloc_com(mut st, IF_QMGR_JOB, [IF_QMGR_JOB, IF_QMGR_HTTP_OPTS], jid) else {
         return .None
     }
@@ -579,7 +579,7 @@ pub fn qmgr_create_enum_files(
     mut st: Win32T3NetRas1State,
     fids: [u32],
     start_idx: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((oid, va)) = qmgr_alloc_com(mut st, IF_QMGR_ENUM_FILES, [IF_QMGR_ENUM_FILES], 0u32) else {
         return .None
     }
@@ -596,7 +596,7 @@ pub fn qmgr_create_enum_jobs(
     mut st: Win32T3NetRas1State,
     jids: [u32],
     start_idx: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((oid, va)) = qmgr_alloc_com(mut st, IF_QMGR_ENUM_JOBS, [IF_QMGR_ENUM_JOBS], 0u32) else {
         return .None
     }
@@ -693,7 +693,7 @@ pub fn qmgr_try_get_class_object(
     clsid: port_bytes.Guid,
     riid: port_bytes.Guid,
     ppv_va: u64,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if st.destroyed || !qmgr_is_bits_clsid(clsid) { return .None }
     if ppv_va == 0u64 || !accessible_bytes(ppv_va, 8u64, true) { return .Some(E_POINTER) }
     wr_u64(ppv_va, 0u64)
@@ -710,7 +710,7 @@ pub fn qmgr_dll_get_class_object(
     rclsid_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 || !accessible_bytes(ppv_va, 8u64, true) { return E_POINTER }
     wr_u64(ppv_va, 0u64)
     let .Some(clsid) = rd_checked_guid(rclsid_va) else { return E_INVALIDARG }
@@ -730,7 +730,7 @@ priv fn dispatch_qmgr_cf(
     mut st: Win32T3NetRas1State,
     m: u16,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     match m {
         3u16 => { // CreateInstance
             let outer = a.rdx
@@ -762,7 +762,7 @@ priv fn dispatch_qmgr_mgr(
     mut st: Win32T3NetRas1State,
     m: u16,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     match m {
         3u16 => { // CreateJob
             let name_va = a.rdx
@@ -872,7 +872,7 @@ priv fn dispatch_qmgr_file(
     fid: u32,
     m: u16,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     match m {
         3u16 => { // GetRemoteName
             let .Some(f) = st.qmgr_files.get_view(fid) else { return E_INVALIDARG }
@@ -933,7 +933,7 @@ priv fn dispatch_qmgr_err(
     oid: u32,
     m: u16,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     let .Some(eo) = st.qmgr_errors.get_cloned(oid) else { return E_INVALIDARG }
     match m {
         3u16 => { // GetError
@@ -974,7 +974,7 @@ priv fn dispatch_qmgr_enum(
     is_jobs: bool,
     m: u16,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     let en = if is_jobs {
         let .Some(e) = st.qmgr_enum_jobs.remove(oid) else { return E_INVALIDARG }
         move e
@@ -1073,7 +1073,7 @@ pub fn qmgr_dispatch_com_slot(
     mut st: Win32T3NetRas1State,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if st.destroyed || slot.to_u64() >= COM_METHOD_COUNT { return .None }
     if slot == 0u32 {
         if a.rcx == 0u64 {

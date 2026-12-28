@@ -40,7 +40,7 @@ priv fn call_com_slot_unlocked(
     a2: u64,
     a3: u64,
     a4: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease, win32_rt_base.GuestIo } {
     if obj <= 0xFFFFu64 { return E_INVALIDARG }
     let .Some(st) = InetcommExtStateLease.take() else { return E_FAIL }
     if st.destroyed {
@@ -91,7 +91,8 @@ priv fn call_com_slot_unlocked(
 }
 
 priv fn safe_com_release_unlocked(obj: u64) needs {
-    port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease
+    port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease,
+    win32_rt_base.GuestIo
 } {
     if obj != 0u64 {
         let _ = call_com_slot_unlocked(obj, 2u32, 0u64, 0u64, 0u64, 0u64, 0u64)
@@ -101,14 +102,14 @@ priv fn safe_com_release_unlocked(obj: u64) needs {
 priv fn safe_com_qi_unlocked(
     obj: u64,
     iid: port_bytes.Guid,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease, win32_rt_base.GuestIo } {
     if obj == 0u64 { return .Err(E_INVALIDARG) }
     let .Some(st) = InetcommExtStateLease.take() else { return .Err(E_FAIL) }
     let buf = heap_alloc_raw(mut st, 24u64)
     InetcommExtStateLease.put(move st)
     if buf == 0u64 { return .Err(E_OUTOFMEMORY) }
     let raw = iid.to_le_bytes()
-    let _ = (try port_guest_mem.write_from(buf, raw)).is_ok()
+    let _ = win32_rt_base.write_bytes_io(buf, raw)
     let out_slot = buf + 16u64
     let _ = guest_wr_u64(out_slot, 0u64)
     let hr = call_com_slot_unlocked(obj, 0u32, buf, out_slot, 0u64, 0u64, 0u64)
@@ -124,7 +125,8 @@ priv fn safe_com_qi_unlocked(
 }
 
 priv fn read_com_bstr_prop_unlocked(obj: u64, slot: u32) -> Option<str> needs {
-    port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease
+    port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = InetcommExtStateLease.take() else { return .None }
     let out_va = heap_alloc_raw(mut st, 8u64)
@@ -147,7 +149,8 @@ priv fn read_com_bstr_prop_unlocked(obj: u64, slot: u32) -> Option<str> needs {
 }
 
 priv fn read_com_ptr_prop_unlocked(obj: u64, slot: u32) -> u64 needs {
-    port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease
+    port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = InetcommExtStateLease.take() else { return 0u64 }
     let out_va = heap_alloc_raw(mut st, 8u64)
@@ -164,7 +167,8 @@ priv fn read_com_ptr_prop_unlocked(obj: u64, slot: u32) -> u64 needs {
 }
 
 priv fn read_variant_bstr_unlocked(var_va: u64) -> Option<str> needs {
-    port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease
+    port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease,
+    win32_rt_base.GuestIo
 } {
     let vt = guest_rd_u16(var_va) ?? 0u16
     if vt == VT_BSTR {
@@ -184,7 +188,8 @@ priv fn read_variant_bstr_unlocked(var_va: u64) -> Option<str> needs {
 }
 
 priv fn read_doc_persist_unlocked(p_doc: u64) -> Option<str> needs {
-    port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease
+    port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Ok(p_ps) = safe_com_qi_unlocked(p_doc, IID_IPERSIST_STREAM_INIT) else { return .None }
     let stm = if InetcommExtStateLease.take() is .Some(st) {
@@ -219,7 +224,8 @@ priv fn read_doc_persist_unlocked(p_doc: u64) -> Option<str> needs {
 }
 
 priv fn extract_bg_unlocked(p_doc: u64) -> Option<str> needs {
-    port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease
+    port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease,
+    win32_rt_base.GuestIo
 } {
     let candidate: Option<str> = .None
     let p_body_elem = read_com_ptr_prop_unlocked(p_doc, 9u32)
@@ -305,7 +311,7 @@ priv fn extract_bg_unlocked(p_doc: u64) -> Option<str> needs {
 priv fn mime_edit_get_bg_url_unlocked(
     p_unk: u64,
     pbstr_url: u64,
-) -> InetcommExtUnlockedResult needs { port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease } {
+) -> InetcommExtUnlockedResult needs { port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease, win32_rt_base.GuestIo } {
     if p_unk == 0u64 || pbstr_url == 0u64 { return .Handled(hr_to_rax(E_INVALIDARG)) }
     let .Some(st) = InetcommExtStateLease.take() else { return .StateUnavailable }
     if st.destroyed {
@@ -358,7 +364,7 @@ priv fn istream_read_all_err_unlocked(
     stm: u64,
     max_bytes: u64,
     rewind: bool,
-) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease } {
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease, win32_rt_base.GuestIo } {
     let .Some(st) = InetcommExtStateLease.take() else { return .Err(E_FAIL) }
     let valid = is_valid_com_slot(st, stm, 3u32)
     InetcommExtStateLease.put(move st)
@@ -392,7 +398,7 @@ priv fn istream_read_all_err_unlocked(
         if hr >= 0i32 && n > 0u64 && n <= max_len {
             for _ in 0u64..n { chunk.push(0u8) }
             let sl = chunk.items.slice_mut(0u64, n)
-            let _ = (try port_guest_mem.read_into(buf, mut sl)).is_ok()
+            let _ = win32_rt_base.GuestIo.read_into(buf, mut sl)
         }
         if InetcommExtStateLease.take() is .Some(st_r) {
             heap_free_raw(mut st_r, buf)
@@ -527,7 +533,7 @@ priv fn dispatch_view_source_dlg_proc_unlocked(
 priv fn op_mime_edit_view_source_unlocked(
     hwnd: u64,
     p_msg: u64,
-) -> InetcommExtUnlockedResult needs { port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease } {
+) -> InetcommExtUnlockedResult needs { port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease, win32_rt_base.GuestIo } {
     let .Some(st0) = InetcommExtStateLease.take() else { return .StateUnavailable }
     let dead = st0.destroyed
     InetcommExtStateLease.put(move st0)
@@ -622,11 +628,11 @@ priv fn op_mime_edit_view_source_unlocked(
 /// Dispatch `MimeEditGetBackgroundImageUrl` (export ID `15`),
 /// `MimeEditViewSource` (export ID `17`), and its modeless dialog procedure
 /// callback without holding the `InetcommExtState` slot lease across external
-/// COM or `user32` calls.
-pub fn try_dispatch_unlocked(
+/// COM or `user32` calls, routing caller-buffer I/O through `win32_rt_base.GuestIo`.
+pub fn try_dispatch_unlocked_io(
     va: u64,
     a: Win64Args,
-) -> InetcommExtUnlockedResult needs { port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease } {
+) -> InetcommExtUnlockedResult needs { port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease, win32_rt_base.GuestIo } {
     if va == DISPATCH_BASE + (0u64 * DISPATCH_STRIDE) {
         return ath_get_file_name_unlocked_entry(a.rcx, a.i32(1u64), false)
     }
@@ -653,4 +659,14 @@ pub fn try_dispatch_unlocked(
     }
     let _ = EXPORT_ID_MIME_EDIT_DOC_FROM_STREAM
     .Fallback
+}
+
+/// Dispatch unlocked `win32_inetcomm_ext` entry points under `win32_rt_base.GuestIo.Direct`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> InetcommExtUnlockedResult needs { port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
+    }
 }

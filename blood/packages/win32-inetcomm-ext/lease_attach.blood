@@ -25,7 +25,8 @@ priv fn ic_heap_free_ul(ptr: u64) needs { port_guest_mem.GuestMemSys, InetcommEx
 }
 
 priv fn ic_alloc_cotask_wide_ul(text: str) -> u64 needs {
-    port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease
+    port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = InetcommExtStateLease.take() else { return 0u64 }
     let p = if st.destroyed { 0u64 } else { alloc_cotask_wide(mut st, text) }
@@ -41,7 +42,7 @@ priv fn ic_task_free_ul(ptr: u64) needs { port_guest_mem.GuestMemSys, InetcommEx
     }
 }
 
-priv fn ic_valid_out_ul(addr: u64, len: u64) -> bool needs { InetcommExtHost, InetcommExtStateLease } {
+priv fn ic_valid_out_ul(addr: u64, len: u64) -> bool needs { InetcommExtHost, InetcommExtStateLease, win32_rt_base.GuestIo } {
     let .Some(st) = InetcommExtStateLease.take() else { return false }
     let ok = !st.destroyed && valid_out_bytes(st, addr, len)
     InetcommExtStateLease.put(move st)
@@ -49,7 +50,8 @@ priv fn ic_valid_out_ul(addr: u64, len: u64) -> bool needs { InetcommExtHost, In
 }
 
 priv fn ic_valid_com_slot_ul(obj: u64, slot: u32) -> bool needs {
-    port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease
+    port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = InetcommExtStateLease.take() else { return false }
     let ok = !st.destroyed && is_valid_com_slot(st, obj, slot)
@@ -58,7 +60,8 @@ priv fn ic_valid_com_slot_ul(obj: u64, slot: u32) -> bool needs {
 }
 
 priv fn ath_get_file_name_impl_ul(pofn: u64, f_open: i32, wide: bool) -> i32 needs {
-    port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease
+    port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease,
+    win32_rt_base.GuestIo
 } {
     if pofn == 0u64 || !ic_valid_out_ul(pofn, OFN_SIZE_V400) { return E_INVALIDARG }
     let sz = (guest_rd_u32(pofn) ?? 0u32).to_u64()
@@ -145,7 +148,7 @@ priv fn ath_get_file_name_unlocked_entry(
     pofn: u64,
     f_open: i32,
     wide: bool,
-) -> InetcommExtUnlockedResult needs { port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease } {
+) -> InetcommExtUnlockedResult needs { port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease, win32_rt_base.GuestIo } {
     let .Some(st) = InetcommExtStateLease.take() else { return .StateUnavailable }
     let dead = st.destroyed
     InetcommExtStateLease.put(move st)
@@ -154,18 +157,19 @@ priv fn ath_get_file_name_unlocked_entry(
 }
 
 priv fn bind_body_stream_ul(p_msg: u64, h_attach: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease
+    port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease,
+    win32_rt_base.GuestIo
 } {
     let buf = ic_heap_alloc_ul(32u64)
     if buf == 0u64 { return .Err(E_OUTOFMEMORY) }
     let out_slot = buf + 16u64
     let body_slot = buf + 24u64
-    let _ = (try port_guest_mem.write_from(buf, IID_ISTREAM.to_le_bytes())).is_ok()
+    let _ = win32_rt_base.write_bytes_io(buf, IID_ISTREAM.to_le_bytes())
     let _ = guest_wr_u64(out_slot, 0u64)
     let hr = call_com_slot_unlocked(p_msg, 16u32, h_attach, buf, out_slot, 0u64, 0u64)
     let p_src = guest_rd_u64(out_slot) ?? 0u64
     if hr == E_NOINTERFACE || p_src == 0u64 {
-        let _ = (try port_guest_mem.write_from(buf, IID_IMIME_BODY.to_le_bytes())).is_ok()
+        let _ = win32_rt_base.write_bytes_io(buf, IID_IMIME_BODY.to_le_bytes())
         let _ = guest_wr_u64(body_slot, 0u64)
         let hr_body = call_com_slot_unlocked(p_msg, 16u32, h_attach, buf, body_slot, 0u64, 0u64)
         let p_body = guest_rd_u64(body_slot) ?? 0u64
@@ -186,7 +190,8 @@ priv fn bind_body_stream_ul(p_msg: u64, h_attach: u64) -> Result<u64, i32> needs
 }
 
 priv fn run_attachment_execute_save_ul(dst_win: str, restricted: bool) -> i32 needs {
-    port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease
+    port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease,
+    win32_rt_base.GuestIo
 } {
     let p_ae = match InetcommExtHost.co_create_attachment_execute() {
         .Ok(p) => if p == 0u64 { return E_FAIL } else { p }
@@ -197,7 +202,7 @@ priv fn run_attachment_execute_save_ul(dst_win: str, restricted: bool) -> i32 ne
     }
     let guid_buf = ic_heap_alloc_ul(16u64)
     if guid_buf == 0u64 { safe_com_release_unlocked(p_ae); return E_OUTOFMEMORY }
-    let _ = (try port_guest_mem.write_from(guid_buf, GUID_OE_CLIENT.to_le_bytes())).is_ok()
+    let _ = win32_rt_base.write_bytes_io(guid_buf, GUID_OE_CLIENT.to_le_bytes())
     let hr_guid = call_com_slot_unlocked(p_ae, 4u32, guid_buf, 0u64, 0u64, 0u64, 0u64)
     ic_heap_free_ul(guid_buf)
     if hr_guid < 0i32 { safe_com_release_unlocked(p_ae); return hr_guid }
@@ -243,7 +248,7 @@ priv fn op_hr_save_attachment_as_inner_ul(
     src_str: str,
     f_restricted: i32,
     bridge_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease, win32_rt_base.GuestIo } {
     let ofn_va = ic_heap_alloc_ul(OFN_SIZE_MODERN)
     let dst_va = ic_heap_alloc_ul(MAX_PATH_WCHARS * 2u64)
     let filter_va = ic_heap_alloc_ul(64u64)
@@ -268,8 +273,8 @@ priv fn op_hr_save_attachment_as_inner_ul(
     write_wide_fixed_at(dst_va, MAX_PATH_WCHARS, src_units)
     let f1 = win32_rt_base.utf8_to_utf16le_z("All Files (*.*)")
     let f2 = win32_rt_base.utf8_to_utf16le_z("*.*")
-    let _ = (try port_guest_mem.write_from(filter_va, f1.view_of())).is_ok()
-    let _ = (try port_guest_mem.write_from(filter_va + f1.len(), f2.view_of())).is_ok()
+    let _ = win32_rt_base.write_bytes_io(filter_va, f1.view_of())
+    let _ = win32_rt_base.write_bytes_io(filter_va + f1.len(), f2.view_of())
     let _ = guest_wr_u16(filter_va + f1.len() + f2.len(), 0u16)
 
     let flags = OFN_SAVE_ATTACH_FLAGS
@@ -357,7 +362,7 @@ priv fn op_hr_save_attachment_as_unlocked(
     p_msg: u64,
     p_attach: u64,
     f_restricted: i32,
-) -> InetcommExtUnlockedResult needs { port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease } {
+) -> InetcommExtUnlockedResult needs { port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease, win32_rt_base.GuestIo } {
     let .Some(probe) = InetcommExtStateLease.take() else { return .StateUnavailable }
     let dead = probe.destroyed
     InetcommExtStateLease.put(move probe)
@@ -407,7 +412,7 @@ priv fn op_hr_do_attachment_verb_unlocked(
     p_attach: u64,
     f_restricted: i32,
     _f_use_aes: i32,
-) -> InetcommExtUnlockedResult needs { port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease } {
+) -> InetcommExtUnlockedResult needs { port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease, win32_rt_base.GuestIo } {
     if u_verb == AV_PROPERTIES { return .Handled(hr_to_rax(E_NOTIMPL)) }
     if p_attach == 0u64 || !accessible(p_attach, ATTACHDATA_SIZE, false) {
         return .Handled(hr_to_rax(E_INVALIDARG))

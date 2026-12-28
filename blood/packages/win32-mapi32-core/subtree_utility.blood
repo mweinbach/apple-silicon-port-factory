@@ -58,7 +58,7 @@ priv fn subtree_open_entry(
     mdb: u64,
     eid: [u8],
     flags: u32,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     let sc = scratch_alloc(mut state, 16u64 + eid.len())
     if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
     let obj_ty_va = sc
@@ -78,7 +78,7 @@ priv fn subtree_open_entry(
 priv fn subtree_get_entry_id(
     mut state: Mapi32CoreState,
     folder: u64,
-) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     let sc = scratch_alloc(mut state, 24u64)
     if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
     guest_wr_u32(sc, 1u32)
@@ -107,7 +107,7 @@ priv fn subtree_create_subfolder(
     parent: u64,
     ftype: u32,
     name: str,
-) -> Result<(u64, Vec<u8>), i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> Result<(u64, Vec<u8>), i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     let nb = str_to_bytes(name)
     let sc = scratch_alloc(mut state, 8u64 + nb.len() + 1u64)
     if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
@@ -136,7 +136,7 @@ pub fn hr_validate_ipm_subtree(
     lpc_values: u64,
     lpp_values: u64,
     lpp_err: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if lpp_err != 0u64 {
         if !writable_ptr(lpp_err, 8u64) { return E_INVALIDARG }
         write_null_out(lpp_err)
@@ -353,7 +353,7 @@ pub fn sc_convert_unc_path(
     dest: u64,
     capacity: u32,
     to_local: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if source == 0u64 || dest == 0u64 { return E_INVALIDARG }
     let .Some(raw) = read_terminated_u8(source, 32768u64) else { return E_INVALIDARG }
     if raw.is_empty() { return E_INVALIDARG }
@@ -376,7 +376,7 @@ pub fn hr_compose_eid(
     message: u64,
     length_va: u64,
     result_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if !writable_ptr(length_va, 4u64) || !writable_ptr(result_va, 8u64) || message == 0u64
         || !readable_span(message, msg_len.to_u64()) || !readable_span(store, store_len.to_u64()) {
         return E_INVALIDARG
@@ -395,7 +395,7 @@ pub fn hr_sz_from_entry_id(
     cb: u32,
     pentry: u64,
     psz_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if !writable_ptr(psz_va, 8u64) { return E_INVALIDARG }
     write_null_out(psz_va)
     if cb == 0u32 || pentry == 0u64 || !readable_span(pentry, cb.to_u64()) { return E_INVALIDARG }
@@ -417,7 +417,7 @@ pub fn hr_entry_id_from_sz(
     sz: u64,
     pcb_va: u64,
     ppentry_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if !writable_ptr(pcb_va, 4u64) || !writable_ptr(ppentry_va, 8u64) || sz == 0u64 { return E_INVALIDARG }
     guest_wr_u32(pcb_va, 0u32)
     write_null_out(ppentry_va)
@@ -449,7 +449,7 @@ pub fn hr_decompose_eid(
     pp_store: u64,
     pcb_msg: u64,
     pp_msg: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if !writable_ptr(pcb_store, 4u64) || !writable_ptr(pp_store, 8u64)
         || !writable_ptr(pcb_msg, 4u64) || !writable_ptr(pp_msg, 8u64)
         || p_eid == 0u64 || !readable_span(p_eid, cb_eid.to_u64()) {
@@ -474,7 +474,7 @@ pub fn hr_compose_msg_id(
     cb_msg: u32,
     p_msg: u64,
     psz_msg_id: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if !writable_ptr(psz_msg_id, 8u64) { return E_INVALIDARG }
     write_null_out(psz_msg_id)
     let sc = scratch_alloc(mut state, 16u64)
@@ -496,7 +496,7 @@ pub fn hr_decompose_msg_id(
     pp_store: u64,
     pcb_msg: u64,
     pp_msg: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if !writable_ptr(pcb_store, 4u64) || !writable_ptr(pp_store, 8u64)
         || !writable_ptr(pcb_msg, 4u64) || !writable_ptr(pp_msg, 8u64)
         || sz_msg_id == 0u64 {

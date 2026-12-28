@@ -46,7 +46,7 @@ pub struct AddrSpan {
     len: u64
 }
 
-priv fn span_readable(addr: u64, len: u64) -> bool needs { Mapi32ExtHost } {
+priv fn span_readable(addr: u64, len: u64) -> bool needs { Mapi32ExtHost, win32_rt_base.GuestIo } {
     if len == 0u64 { return true }
     if addr == 0u64 || checked_add64(addr, len).is_none() || !readable(addr, len) {
         return false
@@ -57,7 +57,7 @@ priv fn span_readable(addr: u64, len: u64) -> bool needs { Mapi32ExtHost } {
     true
 }
 
-priv fn span_rw(addr: u64, len: u64) -> bool needs { Mapi32ExtHost } {
+priv fn span_rw(addr: u64, len: u64) -> bool needs { Mapi32ExtHost, win32_rt_base.GuestIo } {
     if len == 0u64 { return true }
     if addr == 0u64 || checked_add64(addr, len).is_none() || !readable(addr, len) || !writable(addr, len) {
         return false
@@ -150,7 +150,7 @@ priv fn take_read_handle(mut state: Mapi32ExtState, token: u32) -> Option<u64> {
 // Safe BSTR validation, reading, and staging
 // ---------------------------------------------------------------------------
 
-priv fn freeable_bstr_span(bstr: u64) -> Option<AddrSpan> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+priv fn freeable_bstr_span(bstr: u64) -> Option<AddrSpan> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if bstr == 0u64 { return .None }
     let .Some(base) = checked_sub64(bstr, 4u64) else { return .None }
     let .Some(alloc_len) = Mapi32ExtHost.heap_size_process(base) else { return .None }
@@ -170,7 +170,7 @@ priv fn old_bstr_record(
     mut set: Set<u64>,
     bstr: u64,
     protected: [AddrSpan],
-) needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     let .Some(sp) = freeable_bstr_span(bstr) else { return }
     for i in 0u64..protected.len() {
         let p = protected[i]
@@ -197,7 +197,7 @@ priv fn map_recip_bstr_err(err: u32) -> u32 {
 priv fn read_bstr_ansi(
     bstr: u64,
     mut budget: ByteBudget,
-) -> Result<Option<Vec<u8>>, u32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> Result<Option<Vec<u8>>, u32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if bstr == 0u64 { return .Ok(.None) }
     let .Some(base) = checked_sub64(bstr, 4u64) else { return .Err(MAPI_E_FAILURE) }
     if !span_readable(base, 6u64) { return .Err(MAPI_E_FAILURE) }
@@ -221,7 +221,7 @@ priv fn read_bstr_ansi(
 priv fn read_bstr_wide_to_ansi(
     bstr: u64,
     mut budget: ByteBudget,
-) -> Result<Option<Vec<u8>>, u32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> Result<Option<Vec<u8>>, u32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if bstr == 0u64 { return .Ok(.None) }
     let .Some(base) = checked_sub64(bstr, 4u64) else { return .Err(MAPI_E_FAILURE) }
     if !span_readable(base, 6u64) { return .Err(MAPI_E_FAILURE) }
@@ -257,7 +257,7 @@ priv fn alloc_bstr_a_bytes(
     mut state: Mapi32ExtState,
     bytes_no_nul: [u8],
     mut budget: ByteBudget,
-) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     let len = bytes_no_nul.len()
     if len > MAX_BSTR_BYTES { return .Err(MAPI_E_INSUFFICIENT_MEMORY) }
     let bstr_alloc = 4u64 + len + 2u64 + (len & 1u64)
@@ -279,7 +279,7 @@ priv fn alloc_bstr_a_bytes(
 priv fn alloc_bstr_a_va(
     src_va: u64,
     mut budget: ByteBudget,
-) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     let len: u64 = if src_va == 0u64 {
         0u64
     } else {
@@ -297,7 +297,7 @@ priv fn alloc_bstr_a_va(
 priv fn alloc_opt_bstr_a_va(
     src_va: u64,
     mut budget: ByteBudget,
-) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if src_va == 0u64 { return .Ok(0u64) }
     alloc_bstr_a_va(src_va, mut budget)
 }
@@ -306,7 +306,7 @@ priv fn alloc_bstr_w_bytes(
     mut state: Mapi32ExtState,
     bytes_no_nul: [u8],
     mut budget: ByteBudget,
-) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     let len = bytes_no_nul.len()
     if len > MAX_BSTR_BYTES { return .Err(MAPI_E_INSUFFICIENT_MEMORY) }
     if len == 0u64 {
@@ -333,7 +333,7 @@ priv fn alloc_bstr_w_va(
     mut state: Mapi32ExtState,
     src_va: u64,
     mut budget: ByteBudget,
-) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if src_va == 0u64 { return .Ok(0u64) }
     let .Some(bwn) = string_bytes(src_va, false) else { return .Err(MAPI_E_FAILURE) }
     let len = bwn - 1u64
@@ -406,7 +406,7 @@ pub fn SafeArrayAccess.data_span(sa: SafeArrayAccess, count: u64) -> AddrSpan {
     AddrSpan { start: sa.data, len: sat_mul64(count, sa.elem_size) }
 }
 
-pub fn SafeArrayAccess.close(sa: SafeArrayAccess) needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+pub fn SafeArrayAccess.close(sa: SafeArrayAccess) needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if sa.psa == 0u64 { return }
     let alive = if sa.heap_owned_desc {
         match Mapi32ExtHost.heap_size_process(sa.desc_start) {
@@ -427,7 +427,7 @@ pub fn SafeArrayAccess.open(
     elem_size: u64,
     for_write: bool,
     bounds_err: u32,
-) -> Result<Option<SafeArrayAccess>, u32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> Result<Option<SafeArrayAccess>, u32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if needed == 0u64 {
         if ppsa != 0u64 && !span_readable(ppsa, 8u64) { return .Err(MAPI_E_FAILURE) }
         return .Ok(.None)
@@ -562,7 +562,7 @@ priv fn stage_recip_fields(
     wide_bstr: bool,
     force_originator_class: bool,
     mut budget: ByteBudget,
-) -> Result<StagedVbRecip, u32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> Result<StagedVbRecip, u32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     let name: u64 = if wide_bstr {
         if name_is_va {
             match alloc_bstr_w_va(mut state, name_va, mut budget) {
@@ -657,7 +657,7 @@ priv fn stage_mapi_recip_va(
     wide_bstr: bool,
     force_originator_class: bool,
     mut budget: ByteBudget,
-) -> Result<StagedVbRecip, u32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> Result<StagedVbRecip, u32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     let resv = guest_rd_u32(src_va)
     let cls = guest_rd_u32(src_va + 4u64)
     let name_va = guest_rd_u64(src_va + 8u64)
@@ -682,7 +682,7 @@ priv fn stage_mapi_recip_va(
     )
 }
 
-priv fn commit_vb_file(s: StagedVbFile, dst: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn commit_vb_file(s: StagedVbFile, dst: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_wr_u32(dst, s.ul_reserved)
     guest_wr_u32(dst + 4u64, s.fl_flags)
     guest_wr_u32(dst + 8u64, s.n_position)
@@ -691,7 +691,7 @@ priv fn commit_vb_file(s: StagedVbFile, dst: u64) needs { port_guest_mem.GuestMe
     guest_wr_u64(dst + 32u64, s.file_type)
 }
 
-priv fn commit_vb_recip(s: StagedVbRecip, dst: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn commit_vb_recip(s: StagedVbRecip, dst: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_wr_u32(dst, s.ul_reserved)
     guest_wr_u32(dst + 4u64, s.ul_recip_class)
     guest_wr_u64(dst + 8u64, s.name)
@@ -700,7 +700,7 @@ priv fn commit_vb_recip(s: StagedVbRecip, dst: u64) needs { port_guest_mem.Guest
     guest_wr_u64(dst + 32u64, s.eid)
 }
 
-priv fn commit_vb_msg(s: StagedVbMessage, dst: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn commit_vb_msg(s: StagedVbMessage, dst: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_wr_u32(dst, s.ul_reserved)
     guest_wr_u64(dst + 8u64, s.subject)
     guest_wr_u64(dst + 16u64, s.note_text)

@@ -69,7 +69,7 @@ priv fn wfp_write_sublayer_at(
     sl: WfpSubLayer,
     name_va: u64,
     desc_va: u64,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     wr_zero(slot, FWPM_SUBLAYER0_SIZE)
     wr_guid(slot, sl.key)
     wr_u64(slot + 16u64, name_va)
@@ -84,7 +84,7 @@ priv fn wfp_write_provider_at(
     name_va: u64,
     desc_va: u64,
     svc_va: u64,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     wr_zero(slot, FWPM_PROVIDER0_SIZE)
     wr_guid(slot, p.key)
     wr_u64(slot + 16u64, name_va)
@@ -98,7 +98,7 @@ priv fn wfp_write_callout_at(
     c: WfpCallout,
     name_va: u64,
     desc_va: u64,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     wr_zero(slot, FWPM_CALLOUT0_SIZE)
     wr_guid(slot, c.key)
     wr_u64(slot + 16u64, name_va)
@@ -113,7 +113,7 @@ priv fn wfp_write_filter_at(
     f: WfpFilter,
     name_va: u64,
     desc_va: u64,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     wr_zero(slot, FWPM_FILTER0_SIZE)
     wr_guid(slot, f.key)
     wr_u64(slot + 16u64, name_va)
@@ -133,7 +133,7 @@ priv fn wfp_write_filter_at(
 priv fn wfp_free_memory(
     mut st: Win32T3NetRas2State,
     pp_va: u64,
-) needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if pp_va == 0u64 || !accessible(pp_va, 8u64, true) { return }
     let ptr = rd_u64(pp_va)
     if ptr != 0u64 {
@@ -145,7 +145,7 @@ priv fn wfp_free_memory(
 priv fn wfp_engine_open(
     mut st: Win32T3NetRas2State,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !accessible(out_va, 8u64, true) { return FWP_E_NULL_POINTER }
     let h = wfp_alloc_handle(mut st)
     st.wfp_engines.insert(h, WfpEngine { in_txn: false, options: Map.new() })
@@ -171,7 +171,7 @@ priv fn wfp_engine_get_option(
     h: u64,
     option: u32,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !accessible(out_va, 8u64, true) { return FWP_E_NULL_POINTER }
     let .Some(ek) = wfp_key(h) else { return FWP_E_SESSION_ABORTED }
     let .Some(eng) = st.wfp_engines.get_view(ek) else { return FWP_E_SESSION_ABORTED }
@@ -201,7 +201,7 @@ priv fn wfp_engine_set_option(
     h: u64,
     option: u32,
     new_val_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if new_val_va == 0u64 || !accessible(new_val_va, 16u64, false) { return FWP_E_NULL_POINTER }
     let ty = rd_u32(new_val_va)
     let val: u64 = match ty {
@@ -251,7 +251,7 @@ priv fn wfp_get_app_id(
     mut st: Win32T3NetRas2State,
     file_name_va: u64,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if file_name_va == 0u64 || out_va == 0u64 || !accessible(out_va, 8u64, true) {
         return FWP_E_NULL_POINTER
     }
@@ -281,7 +281,7 @@ priv fn wfp_sublayer_add(
     mut st: Win32T3NetRas2State,
     h: u64,
     sl_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if sl_va == 0u64 || !accessible(sl_va, FWPM_SUBLAYER0_SIZE, false) { return FWP_E_NULL_POINTER }
     let raw_key = rd_guid(sl_va)
     let name = read_wide_z(rd_u64(sl_va + 16u64), DEFAULT_MAX_STR_LEN)
@@ -302,7 +302,7 @@ priv fn wfp_sublayer_get_by_key(
     h: u64,
     key_va: u64,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if key_va == 0u64 || out_va == 0u64 || !accessible(key_va, 16u64, false) || !accessible(out_va, 8u64, true) {
         return FWP_E_NULL_POINTER
     }
@@ -331,7 +331,7 @@ priv fn wfp_sublayer_delete_by_key(
     mut st: Win32T3NetRas2State,
     h: u64,
     key_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if key_va == 0u64 || !accessible(key_va, 16u64, false) { return FWP_E_NULL_POINTER }
     if wfp_engine_valid(st, h).is_none() { return FWP_E_SESSION_ABORTED }
     let g = rd_guid(key_va)
@@ -349,7 +349,7 @@ priv fn wfp_sublayer_create_enum(
     mut st: Win32T3NetRas2State,
     h: u64,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !accessible(out_va, 8u64, true) { return FWP_E_NULL_POINTER }
     let .Some(ek) = wfp_engine_valid(st, h) else { return FWP_E_SESSION_ABORTED }
     let eh = wfp_alloc_handle(mut st)
@@ -366,7 +366,7 @@ priv fn wfp_sublayer_enum(
     req: u32,
     entries_va: u64,
     ret_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if entries_va == 0u64 || ret_va == 0u64 || !accessible(entries_va, 8u64, true) || !accessible(ret_va, 4u64, true) {
         return FWP_E_NULL_POINTER
     }
@@ -420,7 +420,7 @@ priv fn wfp_filter_add(
     h: u64,
     f_va: u64,
     id_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if f_va == 0u64 || !accessible(f_va, FWPM_FILTER0_SIZE, false) { return FWP_E_NULL_POINTER }
     let raw_key = rd_guid(f_va)
     let name = read_wide_z(rd_u64(f_va + 16u64), DEFAULT_MAX_STR_LEN)
@@ -449,7 +449,7 @@ priv fn wfp_filter_write_single(
     mut st: Win32T3NetRas2State,
     f: WfpFilter,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     let nw = encode_wide_z(f.name)
     let dw = encode_wide_z(f.description)
     let base = alloc_mem(mut st, FWPM_FILTER0_SIZE + nw.len() + dw.len(), true)
@@ -468,7 +468,7 @@ priv fn wfp_filter_get_by_id(
     h: u64,
     fid: u64,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !accessible(out_va, 8u64, true) { return FWP_E_NULL_POINTER }
     wr_u64(out_va, 0u64)
     if wfp_engine_valid(st, h).is_none() { return FWP_E_SESSION_ABORTED }
@@ -485,7 +485,7 @@ priv fn wfp_filter_get_by_key(
     h: u64,
     key_va: u64,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if key_va == 0u64 || out_va == 0u64 || !accessible(key_va, 16u64, false) || !accessible(out_va, 8u64, true) {
         return FWP_E_NULL_POINTER
     }
@@ -516,7 +516,7 @@ priv fn wfp_filter_delete_by_key(
     mut st: Win32T3NetRas2State,
     h: u64,
     key_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if key_va == 0u64 || !accessible(key_va, 16u64, false) { return FWP_E_NULL_POINTER }
     if wfp_engine_valid(st, h).is_none() { return FWP_E_SESSION_ABORTED }
     let g = rd_guid(key_va)
@@ -534,7 +534,7 @@ priv fn wfp_filter_create_enum(
     mut st: Win32T3NetRas2State,
     h: u64,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !accessible(out_va, 8u64, true) { return FWP_E_NULL_POINTER }
     let .Some(ek) = wfp_engine_valid(st, h) else { return FWP_E_SESSION_ABORTED }
     let eh = wfp_alloc_handle(mut st)
@@ -551,7 +551,7 @@ priv fn wfp_filter_enum(
     req: u32,
     entries_va: u64,
     ret_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if entries_va == 0u64 || ret_va == 0u64 || !accessible(entries_va, 8u64, true) || !accessible(ret_va, 4u64, true) {
         return FWP_E_NULL_POINTER
     }
@@ -604,7 +604,7 @@ priv fn wfp_provider_add(
     mut st: Win32T3NetRas2State,
     h: u64,
     p_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if p_va == 0u64 || !accessible(p_va, FWPM_PROVIDER0_SIZE, false) { return FWP_E_NULL_POINTER }
     let raw_key = rd_guid(p_va)
     let name = read_wide_z(rd_u64(p_va + 16u64), DEFAULT_MAX_STR_LEN)
@@ -625,7 +625,7 @@ priv fn wfp_provider_get_by_key(
     h: u64,
     key_va: u64,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if key_va == 0u64 || out_va == 0u64 || !accessible(key_va, 16u64, false) || !accessible(out_va, 8u64, true) {
         return FWP_E_NULL_POINTER
     }
@@ -657,7 +657,7 @@ priv fn wfp_provider_delete_by_key(
     mut st: Win32T3NetRas2State,
     h: u64,
     key_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if key_va == 0u64 || !accessible(key_va, 16u64, false) { return FWP_E_NULL_POINTER }
     if wfp_engine_valid(st, h).is_none() { return FWP_E_SESSION_ABORTED }
     let g = rd_guid(key_va)
@@ -675,7 +675,7 @@ priv fn wfp_provider_create_enum(
     mut st: Win32T3NetRas2State,
     h: u64,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !accessible(out_va, 8u64, true) { return FWP_E_NULL_POINTER }
     let .Some(ek) = wfp_engine_valid(st, h) else { return FWP_E_SESSION_ABORTED }
     let eh = wfp_alloc_handle(mut st)
@@ -692,7 +692,7 @@ priv fn wfp_provider_enum(
     req: u32,
     entries_va: u64,
     ret_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if entries_va == 0u64 || ret_va == 0u64 || !accessible(entries_va, 8u64, true) || !accessible(ret_va, 4u64, true) {
         return FWP_E_NULL_POINTER
     }
@@ -746,7 +746,7 @@ priv fn wfp_callout_add(
     h: u64,
     c_va: u64,
     id_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if c_va == 0u64 || !accessible(c_va, FWPM_CALLOUT0_SIZE, false) { return FWP_E_NULL_POINTER }
     let raw_key = rd_guid(c_va)
     let name = read_wide_z(rd_u64(c_va + 16u64), DEFAULT_MAX_STR_LEN)
@@ -768,7 +768,7 @@ priv fn wfp_callout_write_single(
     mut st: Win32T3NetRas2State,
     c: WfpCallout,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     let nw = encode_wide_z(c.name)
     let dw = encode_wide_z(c.description)
     let base = alloc_mem(mut st, FWPM_CALLOUT0_SIZE + nw.len() + dw.len(), true)
@@ -787,7 +787,7 @@ priv fn wfp_callout_get_by_id(
     h: u64,
     cid: u32,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !accessible(out_va, 8u64, true) { return FWP_E_NULL_POINTER }
     wr_u64(out_va, 0u64)
     if wfp_engine_valid(st, h).is_none() { return FWP_E_SESSION_ABORTED }
@@ -804,7 +804,7 @@ priv fn wfp_callout_get_by_key(
     h: u64,
     key_va: u64,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if key_va == 0u64 || out_va == 0u64 || !accessible(key_va, 16u64, false) || !accessible(out_va, 8u64, true) {
         return FWP_E_NULL_POINTER
     }
@@ -835,7 +835,7 @@ priv fn wfp_callout_delete_by_key(
     mut st: Win32T3NetRas2State,
     h: u64,
     key_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if key_va == 0u64 || !accessible(key_va, 16u64, false) { return FWP_E_NULL_POINTER }
     if wfp_engine_valid(st, h).is_none() { return FWP_E_SESSION_ABORTED }
     let g = rd_guid(key_va)
@@ -853,7 +853,7 @@ priv fn wfp_callout_create_enum(
     mut st: Win32T3NetRas2State,
     h: u64,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !accessible(out_va, 8u64, true) { return FWP_E_NULL_POINTER }
     let .Some(ek) = wfp_engine_valid(st, h) else { return FWP_E_SESSION_ABORTED }
     let eh = wfp_alloc_handle(mut st)
@@ -870,7 +870,7 @@ priv fn wfp_callout_enum(
     req: u32,
     entries_va: u64,
     ret_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if entries_va == 0u64 || ret_va == 0u64 || !accessible(entries_va, 8u64, true) || !accessible(ret_va, 4u64, true) {
         return FWP_E_NULL_POINTER
     }
@@ -923,7 +923,7 @@ priv fn wfp_create_empty_enum(
     mut st: Win32T3NetRas2State,
     h: u64,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !accessible(out_va, 8u64, true) { return FWP_E_NULL_POINTER }
     let .Some(ek) = wfp_engine_valid(st, h) else { return FWP_E_SESSION_ABORTED }
     let eh = wfp_alloc_handle(mut st)
@@ -938,7 +938,7 @@ priv fn wfp_next_empty_enum(
     eh_raw: u64,
     entries_va: u64,
     ret_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if entries_va == 0u64 || ret_va == 0u64 || !accessible(entries_va, 8u64, true) || !accessible(ret_va, 4u64, true) {
         return FWP_E_NULL_POINTER
     }
@@ -960,7 +960,7 @@ priv fn wfp_subscribe(
     mut st: Win32T3NetRas2State,
     h: u64,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !accessible(out_va, 8u64, true) { return FWP_E_NULL_POINTER }
     let .Some(ek) = wfp_engine_valid(st, h) else { return FWP_E_SESSION_ABORTED }
     let ch = wfp_alloc_handle(mut st)
@@ -980,7 +980,7 @@ priv fn wfp_get_empty_subs(
     h: u64,
     entries_va: u64,
     num_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if entries_va == 0u64 || num_va == 0u64 || !accessible(entries_va, 8u64, true) || !accessible(num_va, 4u64, true) {
         return FWP_E_NULL_POINTER
     }
@@ -992,7 +992,7 @@ priv fn wfp_get_empty_subs(
 
 priv fn wfp_wsa_query_security(
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     let info_len_va = a.arg(4u64)
     if info_len_va == 0u64 || !accessible(info_len_va, 4u64, true) {
         NetRas2Host.ws_set_last_error(WSAEFAULT)
@@ -1017,7 +1017,7 @@ priv fn dispatch_fwpuclnt_0(
     mut st: Win32T3NetRas2State,
     rel: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     match rel {
         0u32 => ret_u32(wfp_callout_add(mut st, a.rcx, a.rdx, a.r9)) // FwpmCalloutAdd0
         1u32 => ret_u32(wfp_callout_create_enum(mut st, a.rcx, a.r8)) // FwpmCalloutCreateEnumHandle0
@@ -1093,7 +1093,7 @@ priv fn dispatch_fwpuclnt_1(
     mut st: Win32T3NetRas2State,
     rel: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     match rel {
         80u32 => ret_u32(wfp_sublayer_add(mut st, a.rcx, a.rdx)) // FwpmSubLayerAdd0
         81u32 => ret_u32(wfp_sublayer_create_enum(mut st, a.rcx, a.r8)) // FwpmSubLayerCreateEnumHandle0
@@ -1145,7 +1145,7 @@ pub fn dispatch_fwpuclnt(
     mut st: Win32T3NetRas2State,
     rel: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if rel < 80u32 { dispatch_fwpuclnt_0(mut st, rel, a) }
     else { dispatch_fwpuclnt_1(mut st, rel, a) }
 }

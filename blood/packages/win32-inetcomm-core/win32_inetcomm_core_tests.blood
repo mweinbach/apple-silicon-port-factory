@@ -48,15 +48,15 @@ priv fn t_fn(kind: u64, slot: u64) -> u64 {
     T_FN_BASE + kind * T_FN_STRIDE + slot * 8u64
 }
 
-priv fn tc_rd(ctrl: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn tc_rd(ctrl: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_rd_u64(ctrl + off) ?? 0u64
 }
 
-priv fn tc_wr(ctrl: u64, off: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn tc_wr(ctrl: u64, off: u64, v: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_wr_u64(ctrl + off, v)
 }
 
-priv fn tc_bump(ctrl: u64, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn tc_bump(ctrl: u64, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let payload = if bytes == 0u64 { 8u64 } else { (bytes + 7u64) & (std.u64.MAX ^ 7u64) }
     let total = 8u64 + payload
     let cur = tc_rd(ctrl, TC_POOL_CUR)
@@ -68,7 +68,7 @@ priv fn tc_bump(ctrl: u64, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys
     cur + 8u64
 }
 
-priv fn tc_realloc(ctrl: u64, ptr: u64, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn tc_realloc(ctrl: u64, ptr: u64, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return tc_bump(ctrl, bytes) }
     if bytes == 0u64 { return 0u64 }
     let old_len = guest_rd_u64(ptr - 8u64) ?? 0u64
@@ -81,7 +81,7 @@ priv fn tc_realloc(ctrl: u64, ptr: u64, bytes: u64) -> u64 needs { port_guest_me
     np
 }
 
-priv fn tc_make_stream(ctrl: u64, initial: [u8]) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn tc_make_stream(ctrl: u64, initial: [u8]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let obj = tc_bump(ctrl, 48u64)
     if obj == 0u64 { return 0u64 }
     let cap = if initial.len() < 256u64 { 256u64 } else { initial.len() * 2u64 }
@@ -99,14 +99,14 @@ priv fn tc_make_stream(ctrl: u64, initial: [u8]) -> u64 needs { port_guest_mem.G
     obj
 }
 
-priv fn t_stream_read_all(stm: u64) -> str needs { port_guest_mem.GuestMemSys } {
+priv fn t_stream_read_all(stm: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let buf = guest_rd_u64(stm + 8u64) ?? 0u64
     let len = guest_rd_u64(stm + 16u64) ?? 0u64
     let raw = guest_read_vec(buf, len) ?? []
     bytes_to_utf8_lossy(raw.view_of())
 }
 
-priv fn mock_call_stream(ctrl: u64, obj: u64, slot: u32, args: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn mock_call_stream(ctrl: u64, obj: u64, slot: u32, args: [u64]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let buf = guest_rd_u64(obj + 8u64) ?? 0u64
     let len = guest_rd_u64(obj + 16u64) ?? 0u64
     let pos = guest_rd_u64(obj + 24u64) ?? 0u64
@@ -199,7 +199,7 @@ priv fn mock_call_stream(ctrl: u64, obj: u64, slot: u32, args: [u64]) -> u64 nee
     }
 }
 
-priv layer MockInetCommHost(ctrl: u64): InetCommCoreHost needs { port_guest_mem.GuestMemSys } {
+priv layer MockInetCommHost(ctrl: u64): InetCommCoreHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
         if !is_valid_span(addr, len) { return false }
         let blo = tc_rd(ctrl, TC_BAD_LO)
@@ -363,7 +363,7 @@ priv fn t_alloc(mut st: InetCommCoreState, bytes: u64) -> u64 needs { port_guest
     p
 }
 
-priv fn t_cstr(mut st: InetCommCoreState, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_cstr(mut st: InetCommCoreState, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = t_alloc(mut st, s.len() + 1u64)
     let raw = str_to_bytes_vec(s)
     let _ = guest_write_slice(p, raw.view_of())
@@ -371,7 +371,7 @@ priv fn t_cstr(mut st: InetCommCoreState, s: str) -> u64 needs { port_guest_mem.
     p
 }
 
-priv fn t_wstr(mut st: InetCommCoreState, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_wstr(mut st: InetCommCoreState, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let units = str_to_utf16_units(s)
     let p = t_alloc(mut st, (units.len() + 1u64) * 2u64)
     for i in 0u64..units.len() {
@@ -381,19 +381,19 @@ priv fn t_wstr(mut st: InetCommCoreState, s: str) -> u64 needs { port_guest_mem.
     p
 }
 
-priv fn t_guid(mut st: InetCommCoreState, g: port_bytes.Guid) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_guid(mut st: InetCommCoreState, g: port_bytes.Guid) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = t_alloc(mut st, GUID_SIZE)
     let _ = write_guid(p, g)
     p
 }
 
-priv fn t_bytes(mut st: InetCommCoreState, data: [u8]) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_bytes(mut st: InetCommCoreState, data: [u8]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = t_alloc(mut st, if data.len() == 0u64 { 8u64 } else { data.len() })
     if data.len() > 0u64 { let _ = guest_write_slice(p, data) }
     p
 }
 
-priv fn t_rd_cstr(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+priv fn t_rd_cstr(va: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let out: Vec<u8> = []
     let i: u64 = 0u64
     while i < 4096u64 {
@@ -405,7 +405,7 @@ priv fn t_rd_cstr(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
     bytes_to_utf8_lossy(out.view_of())
 }
 
-priv fn t_rd_wstr(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+priv fn t_rd_wstr(va: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let out: Vec<u16> = []
     let i: u64 = 0u64
     while i < 4096u64 {
@@ -417,7 +417,7 @@ priv fn t_rd_wstr(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
     units_to_utf8_lossy(out.view_of())
 }
 
-priv fn t_make_vtbl(mut st: InetCommCoreState, kind: u64, slots: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_make_vtbl(mut st: InetCommCoreState, kind: u64, slots: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let v = t_alloc(mut st, slots * 8u64)
     for i in 0u64..slots {
         let _ = guest_wr_u64(v + i * 8u64, t_fn(kind, i))
@@ -425,7 +425,7 @@ priv fn t_make_vtbl(mut st: InetCommCoreState, kind: u64, slots: u64) -> u64 nee
     v
 }
 
-priv fn t_make_ctrl(mut st: InetCommCoreState) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_make_ctrl(mut st: InetCommCoreState) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let ctrl = t_alloc(mut st, TC_SIZE)
     let pool = t_alloc(mut st, 262_144u64)
     tc_wr(ctrl, TC_POOL_CUR, pool)
@@ -444,13 +444,13 @@ priv fn t_make_ctrl(mut st: InetCommCoreState) -> u64 needs { port_guest_mem.Gue
     ctrl
 }
 
-priv fn t_make_cb(mut st: InetCommCoreState, ctrl: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_make_cb(mut st: InetCommCoreState, ctrl: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let obj = t_alloc(mut st, 8u64)
     let _ = guest_wr_u64(obj, tc_rd(ctrl, TC_CB_VTBL))
     obj
 }
 
-priv fn t_call(mut st: InetCommCoreState, name: str, args: [u64]) -> u64 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+priv fn t_call(mut st: InetCommCoreState, name: str, args: [u64]) -> u64 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     let .Some(id) = export_id_by_name(name) else { assert(false); return 0u64 }
     let a0 = if args.len() > 0u64 { args[0u64] } else { 0u64 }
     let a1 = if args.len() > 1u64 { args[1u64] } else { 0u64 }
@@ -472,11 +472,11 @@ priv fn t_call(mut st: InetCommCoreState, name: str, args: [u64]) -> u64 needs {
     rax
 }
 
-priv fn t_call_hr(mut st: InetCommCoreState, name: str, args: [u64]) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+priv fn t_call_hr(mut st: InetCommCoreState, name: str, args: [u64]) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     (t_call(mut st, name, args) & 0xFFFF_FFFFu64).to_u32().cast_signed()
 }
 
-priv fn t_com(mut st: InetCommCoreState, obj: u64, slot: u32, args: [u64]) -> u64 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+priv fn t_com(mut st: InetCommCoreState, obj: u64, slot: u32, args: [u64]) -> u64 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     let vtbl = guest_rd_u64(obj) ?? 0u64
     let fn_va = guest_rd_u64(vtbl + slot.to_u64() * 8u64) ?? 0u64
     let a1 = if args.len() > 0u64 { args[0u64] } else { 0u64 }
@@ -498,7 +498,7 @@ priv fn t_com(mut st: InetCommCoreState, obj: u64, slot: u32, args: [u64]) -> u6
     rax
 }
 
-priv fn t_com_hr(mut st: InetCommCoreState, obj: u64, slot: u32, args: [u64]) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+priv fn t_com_hr(mut st: InetCommCoreState, obj: u64, slot: u32, args: [u64]) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     (t_com(mut st, obj, slot, args) & 0xFFFF_FFFFu64).to_u32().cast_signed()
 }
 
@@ -580,7 +580,7 @@ test "inetcomm_exports_registration_ordinals_and_destroy" {
     assert((try register_exports_at(mut reg, DISPATCH_BASE, 0u64)).is_err())
     assert((try register_exports_at(mut reg, std.u64.MAX - 8u64, 16u64)).is_err())
 
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = (try new()) else { assert(false); return }
         assert(data_exports(st).is_empty())
         assert(dispatch_by_name(mut st, "GetDllMajorVersion", Win64Args {}) == .Some(6u64))
@@ -642,7 +642,7 @@ test "inetcomm_exports_registration_ordinals_and_destroy" {
 // ---------------------------------------------------------------------------
 
 test "inetcomm_dates_roundtrip_and_edge_cases" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = (try InetCommCoreState.new()) else { assert(false); return }
         let ctrl = t_make_ctrl(mut st)
         provide { MockInetCommHost(ctrl) } {
@@ -678,7 +678,7 @@ test "inetcomm_dates_roundtrip_and_edge_cases" {
 // ---------------------------------------------------------------------------
 
 test "inetcomm_charsets_schema_security_and_allocator" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = (try InetCommCoreState.new()) else { assert(false); return }
         let ctrl = t_make_ctrl(mut st)
         provide { MockInetCommHost(ctrl) } {
@@ -744,7 +744,7 @@ test "inetcomm_charsets_schema_security_and_allocator" {
 // ---------------------------------------------------------------------------
 
 test "inetcomm_range_list_operations" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = (try InetCommCoreState.new()) else { assert(false); return }
         let ctrl = t_make_ctrl(mut st)
         provide { MockInetCommHost(ctrl) } {
@@ -797,7 +797,7 @@ test "inetcomm_range_list_operations" {
 // ---------------------------------------------------------------------------
 
 test "inetcomm_message_body_parts_props_and_factory" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = (try InetCommCoreState.new()) else { assert(false); return }
         let ctrl = t_make_ctrl(mut st)
         provide { MockInetCommHost(ctrl) } {
@@ -931,7 +931,7 @@ priv const IET_DECODED_TEST: u64 = 0u64
 // ---------------------------------------------------------------------------
 
 test "inetcomm_helpers_suite" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = (try InetCommCoreState.new()) else { assert(false); return }
         let ctrl = t_make_ctrl(mut st)
         provide { MockInetCommHost(ctrl) } {
@@ -1027,7 +1027,7 @@ test "inetcomm_helpers_suite" {
 // ---------------------------------------------------------------------------
 
 test "inetcomm_transports_imap_nntp_and_ras" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = (try InetCommCoreState.new()) else { assert(false); return }
         let ctrl = t_make_ctrl(mut st)
         provide { MockInetCommHost(ctrl) } {

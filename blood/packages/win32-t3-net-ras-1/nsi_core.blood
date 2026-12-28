@@ -107,7 +107,7 @@ pub fn nsi_identify_module(mod_type: u32, g: port_bytes.Guid) -> Option<u8> {
 pub fn nsi_read_module_id(
     mod_va: u64,
     check_len: bool,
-) -> Result<(u8, port_bytes.Guid), u32> needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> Result<(u8, port_bytes.Guid), u32> needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if mod_va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
     if !accessible_bytes(mod_va, NPI_MODULE_ID_SIZE, false) { return .Err(ERROR_NOACCESS) }
     let len = rd_u16(mod_va)
@@ -532,7 +532,7 @@ priv fn query_nsi_table(
     mod_va: u64,
     table_raw: u64,
     q: NsiQuery,
-) -> Result<NsiTableSpec, u32> needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> Result<NsiTableSpec, u32> needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if mod_va == 0u64 || table_raw > std.u32.MAX.to_u64() { return .Err(ERROR_INVALID_PARAMETER) }
     let table = low_u32(table_raw)
     let (kind, _) = match nsi_read_module_id(mod_va, false) { .Ok(v) => v, .Err(e) => return .Err(e) }
@@ -544,7 +544,7 @@ priv fn write_slice_padded(
     dst: u64,
     req_size: u64,
     src: [u8],
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let n = min_u64(req_size, src.len())
     if n > 0u64 { wr_bytes(dst, src[0u64..n]) }
     if req_size > n { wr_zero(dst + n, req_size - n) }
@@ -555,7 +555,7 @@ priv fn copy_nsi_rows(
     count: u64,
     cols: [u64; 4],
     widths: [u64; 4],
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     for i in 0u64..count {
         let r = rows[i]
         if widths[0u64] > 0u64 { write_slice_padded(cols[0u64] + widths[0u64] * i, widths[0u64], r.key.view_of()) }
@@ -583,7 +583,7 @@ priv fn nsi_enum_impl(
     cols: [u64; 4],
     widths: [u64; 4],
     cap: u64,
-) -> Result<(u64, bool), u32> needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> Result<(u64, bool), u32> needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     for c in 0u64..4u64 {
         if widths[c] > 0u64 && cols[c] == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
     }
@@ -608,7 +608,7 @@ priv fn nsi_enum_impl(
 pub fn nsi_enumerate_all_params_ex(
     mut st: Win32T3NetRas1State,
     params_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if params_va == 0u64 { return ERROR_INVALID_PARAMETER }
     if !accessible_bytes(params_va, 112u64, true) { return ERROR_NOACCESS }
     let mod_va = rd_u64(params_va + 0x10u64)
@@ -638,7 +638,7 @@ pub fn nsi_enumerate_all_params_ex(
 pub fn nsi_enumerate_all_params(
     mut st: Win32T3NetRas1State,
     a: Win64Args,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     let count_va = a.arg(12u64)
     if count_va == 0u64 { return ERROR_INVALID_PARAMETER }
     if !accessible_bytes(count_va, 4u64, true) { return ERROR_NOACCESS }
@@ -662,7 +662,7 @@ pub fn nsi_enumerate_all_params(
 pub fn nsi_allocate_and_get_table(
     mut st: Win32T3NetRas1State,
     a: Win64Args,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     let mod_va = a.rdx
     let table = low_u32(a.r8)
     let outs: [u64; 4] = [a.r9, a.arg(5u64), a.arg(7u64), a.arg(9u64)]
@@ -740,7 +740,7 @@ priv fn nsi_get_all_impl(
     key_va: u64,
     widths: [u64; 4],
     cols: [u64; 4],
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if widths[0u64] > 0u64 && key_va == 0u64 { return ERROR_INVALID_PARAMETER }
     for c in 1u64..4u64 {
         if widths[c] > 0u64 && cols[c] == 0u64 { return ERROR_INVALID_PARAMETER }
@@ -767,7 +767,7 @@ priv fn nsi_get_all_impl(
 pub fn nsi_get_all_params_ex(
     mut st: Win32T3NetRas1State,
     params_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if params_va == 0u64 { return ERROR_INVALID_PARAMETER }
     if !accessible_bytes(params_va, 104u64, false) { return ERROR_NOACCESS }
     let widths: [u64; 4] = [
@@ -788,7 +788,7 @@ pub fn nsi_get_all_params_ex(
 pub fn nsi_get_all_params(
     mut st: Win32T3NetRas1State,
     a: Win64Args,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     let widths: [u64; 4] = [
         a.arg_u32(4u64).to_u64()
         a.arg_u32(6u64).to_u64()
@@ -809,7 +809,7 @@ priv fn nsi_get_param_impl(
     data_va: u64,
     data_size: u32,
     data_offset: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if data_va == 0u64 || data_size == 0u32 || (key_size > 0u64 && key_va == 0u64) {
         return ERROR_INVALID_PARAMETER
     }
@@ -838,7 +838,7 @@ priv fn nsi_get_param_impl(
 pub fn nsi_get_param_ex(
     mut st: Win32T3NetRas1State,
     params_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     if params_va == 0u64 { return ERROR_INVALID_PARAMETER }
     if !accessible_bytes(params_va, 80u64, false) { return ERROR_NOACCESS }
     nsi_get_param_impl(
@@ -857,7 +857,7 @@ pub fn nsi_get_param_ex(
 pub fn nsi_get_param(
     mut st: Win32T3NetRas1State,
     a: Win64Args,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host, win32_rt_base.GuestIo } {
     nsi_get_param_impl(
         mut st,
         a.rdx,

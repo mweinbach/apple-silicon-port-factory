@@ -31,13 +31,13 @@ priv fn body_source_clone_ref(src: BodySource) -> (BodySource, u64) {
     }
 }
 
-priv fn body_source_drop(mut st: InetCommCoreState, src: BodySource) needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+priv fn body_source_drop(mut st: InetCommCoreState, src: BodySource) needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if src is .Stream(va) {
         let _ = stream_call(mut st, va, 2u32, [])
     }
 }
 
-priv fn body_source_read_bytes(mut st: InetCommCoreState, src: BodySource) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+priv fn body_source_read_bytes(mut st: InetCommCoreState, src: BodySource) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     match src {
         .None => .Ok([])
         .Loaded(v) => .Ok(vec_clone_u8(v))
@@ -140,7 +140,7 @@ pub fn body_add_ref_by_id(mut st: InetCommCoreState, body_id: u32) -> bool {
     true
 }
 
-pub fn body_release_by_id(mut st: InetCommCoreState, body_id: u32) needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+pub fn body_release_by_id(mut st: InetCommCoreState, body_id: u32) needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     let .Some(b) = st.bodies.remove(body_id) else { return }
     if b.refs <= 1u32 {
         let base = b.base
@@ -155,7 +155,7 @@ pub fn body_release_by_id(mut st: InetCommCoreState, body_id: u32) needs { port_
     st.bodies.insert(body_id, move b)
 }
 
-priv fn alloc_mime_message(mut st: InetCommCoreState) -> Option<u64> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+priv fn alloc_mime_message(mut st: InetCommCoreState) -> Option<u64> needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     let .Some(root_bid) = alloc_mime_body(mut st, 1u64) else { return .None }
     let .Some(id) = alloc_obj_id(mut st) else {
         body_release_by_id(mut st, root_bid)
@@ -202,7 +202,7 @@ pub fn body_read_converted_data(
     mut st: InetCommCoreState,
     body_id: u32,
     requested: u32,
-) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     let .Some(b) = st.bodies.remove(body_id) else { return .Err(E_INVALIDARG) }
     let current = b.encoding
     let pair = body_source_clone_ref(b.data)
@@ -223,7 +223,7 @@ pub fn body_read_converted_data(
     transfer_convert(raw.view_of(), current, requested)
 }
 
-pub fn body_get_data(mut st: InetCommCoreState, body_id: u32, encoding: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+pub fn body_get_data(mut st: InetCommCoreState, body_id: u32, encoding: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if !writable_non_null(out_va, 8u64) { return E_INVALIDARG }
     let _ = guest_wr_u64(out_va, 0u64)
     let data = match body_read_converted_data(mut st, body_id, encoding) {
@@ -239,7 +239,7 @@ pub fn body_get_data(mut st: InetCommCoreState, body_id: u32, encoding: u32, out
     }
 }
 
-priv fn body_get_data_here(mut st: InetCommCoreState, body_id: u32, encoding: u32, dst_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+priv fn body_get_data_here(mut st: InetCommCoreState, body_id: u32, encoding: u32, dst_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if dst_va == 0u64 { return E_INVALIDARG }
     let data = match body_read_converted_data(mut st, body_id, encoding) {
         .Ok(v) => move v
@@ -248,7 +248,7 @@ priv fn body_get_data_here(mut st: InetCommCoreState, body_id: u32, encoding: u3
     stream_write_all(mut st, dst_va, data.view_of())
 }
 
-priv fn body_estimate(mut st: InetCommCoreState, body_id: u32, encoding: u32, size_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+priv fn body_estimate(mut st: InetCommCoreState, body_id: u32, encoding: u32, size_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if !writable_non_null(size_va, 4u64) { return E_INVALIDARG }
     let data = match body_read_converted_data(mut st, body_id, encoding) {
         .Ok(v) => move v
@@ -283,7 +283,7 @@ pub fn body_set_data_str(
     subtype: str,
     iid: port_bytes.Guid,
     object_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if object_va == 0u64 { return E_INVALIDARG }
     if iid != IID_ISTREAM { return E_INVALIDARG }
     let .Some(label) = transfer_label(encoding) else { return E_INVALIDARG }
@@ -332,7 +332,7 @@ priv fn body_set_data(
     sub_va: u64,
     iid_va: u64,
     obj_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if obj_va == 0u64 { return E_INVALIDARG }
     let .Some(iid) = read_guest_guid(iid_va) else { return E_INVALIDARG }
     let pri: str = if pri_va == 0u64 {
@@ -354,7 +354,7 @@ priv fn body_set_data(
     body_set_data_str(mut st, body_id, encoding, pri, sub, iid, obj_va)
 }
 
-priv fn body_empty(mut st: InetCommCoreState, body_id: u32) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+priv fn body_empty(mut st: InetCommCoreState, body_id: u32) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     let .Some(b) = st.bodies.remove(body_id) else { return E_INVALIDARG }
     if b.membership != MEMBERSHIP_FREE {
         st.bodies.insert(body_id, move b)
@@ -374,7 +374,7 @@ priv fn body_empty(mut st: InetCommCoreState, body_id: u32) -> i32 needs { port_
     S_OK
 }
 
-priv fn body_reset(mut st: InetCommCoreState, body_id: u32, is_message: bool) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+priv fn body_reset(mut st: InetCommCoreState, body_id: u32, is_message: bool) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     let default_cs = st.charsets.default_handle
     let .Some(b) = st.bodies.remove(body_id) else { return E_INVALIDARG }
     if !is_message && b.membership != MEMBERSHIP_FREE {
@@ -404,7 +404,7 @@ priv fn body_reset(mut st: InetCommCoreState, body_id: u32, is_message: bool) ->
     S_OK
 }
 
-priv fn body_load_into(mut st: InetCommCoreState, body_id: u32, input_va: u64, is_message: bool) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+priv fn body_load_into(mut st: InetCommCoreState, body_id: u32, input_va: u64, is_message: bool) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if input_va == 0u64 { return E_INVALIDARG }
     let rev = match st.bodies.get_view(body_id) {
         .Some(b) => b.revision
@@ -507,7 +507,7 @@ priv struct BodySnapshot {
     header_size: u32
 }
 
-priv fn body_snapshot(mut st: InetCommCoreState, body_id: u32, is_message: bool) -> Result<BodySnapshot, i32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+priv fn body_snapshot(mut st: InetCommCoreState, body_id: u32, is_message: bool) -> Result<BodySnapshot, i32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     let .Some(b) = st.bodies.remove(body_id) else { return .Err(E_INVALIDARG) }
     let rev = b.revision
     let has_data = b.has_data
@@ -556,7 +556,7 @@ priv fn body_snapshot_update(mut st: InetCommCoreState, body_id: u32, rev: u64, 
     }
 }
 
-priv fn body_save(mut st: InetCommCoreState, body_id: u32, dst_va: u64, clear_dirty: bool, is_message: bool) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+priv fn body_save(mut st: InetCommCoreState, body_id: u32, dst_va: u64, clear_dirty: bool, is_message: bool) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if dst_va == 0u64 { return E_INVALIDARG }
     let snap = match body_snapshot(mut st, body_id, is_message) {
         .Ok(s) => move s
@@ -569,7 +569,7 @@ priv fn body_save(mut st: InetCommCoreState, body_id: u32, dst_va: u64, clear_di
     hr
 }
 
-priv fn body_size_max(mut st: InetCommCoreState, body_id: u32, out_va: u64, is_message: bool) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+priv fn body_size_max(mut st: InetCommCoreState, body_id: u32, out_va: u64, is_message: bool) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if !writable_non_null(out_va, 8u64) { return E_INVALIDARG }
     let snap = match body_snapshot(mut st, body_id, is_message) {
         .Ok(s) => move s
@@ -623,7 +623,7 @@ priv fn body_is_content_type_va(
     body_id: u32,
     pri_va: u64,
     sub_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     let wp: Option<str> = if pri_va == 0u64 {
         .None
     } else {
@@ -667,7 +667,7 @@ pub fn body_qi_by_id(
     body_id: u32,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     write_null_out(ppv_va)
     let .Some(iid) = read_guest_guid(riid_va) else { return E_POINTER }
@@ -688,7 +688,7 @@ priv fn body_bind_to_object_by_id(
     body_id: u32,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if read_guest_guid(riid_va) is .Some(iid) {
         if iid == IID_IMIME_HEADER_TABLE {
             return header_table_from_body(mut st, body_id, ppv_va)
@@ -697,7 +697,7 @@ priv fn body_bind_to_object_by_id(
     body_qi_by_id(mut st, body_id, riid_va, ppv_va)
 }
 
-priv fn body_get_offsets_by_id(st: InetCommCoreState, body_id: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+priv fn body_get_offsets_by_id(st: InetCommCoreState, body_id: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if !writable_non_null(out_va, BODYOFFSETS_SIZE) { return E_INVALIDARG }
     let .Some(b) = st.bodies.get_view(body_id) else { return E_INVALIDARG }
     let _ = guest_wr_u32(out_va, b.off_boundary)
@@ -707,7 +707,7 @@ priv fn body_get_offsets_by_id(st: InetCommCoreState, body_id: u32, out_va: u64)
     if b.off_body_end == 0u32 { MIME_E_NO_DATA } else { S_OK }
 }
 
-priv fn body_delete_prop_by_id(mut st: InetCommCoreState, body_id: u32, name_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+priv fn body_delete_prop_by_id(mut st: InetCommCoreState, body_id: u32, name_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     let key = match prop_header_name(st.schema, name_va) {
         .Ok(s) => ascii_lower(s)
         .Err(_) => return E_INVALIDARG
@@ -737,7 +737,7 @@ priv fn body_query_prop_by_id(
     crit_va: u64,
     sub_str: u8,
     case_sens: u8,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if crit_va == 0u64 { return E_INVALIDARG }
     let key = match prop_readable_name(st.schema, name_va) {
         .Ok(s) => move s
@@ -764,7 +764,7 @@ priv fn body_query_prop_by_id(
     if matched { S_OK } else { S_FALSE }
 }
 
-priv fn body_get_charset_by_id(st: InetCommCoreState, body_id: u32, ph_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+priv fn body_get_charset_by_id(st: InetCommCoreState, body_id: u32, ph_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if !writable_non_null(ph_va, 8u64) { return E_INVALIDARG }
     let .Some(b) = st.bodies.get_view(body_id) else { return E_INVALIDARG }
     let _ = guest_wr_u64(ph_va, b.charset)
@@ -787,7 +787,7 @@ priv fn body_set_charset_by_id(mut st: InetCommCoreState, body_id: u32, h_cs: u6
     S_OK
 }
 
-priv fn body_set_option_by_id(mut st: InetCommCoreState, body_id: u32, oid: u32, pv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+priv fn body_set_option_by_id(mut st: InetCommCoreState, body_id: u32, oid: u32, pv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if pv_va == 0u64 || !readable(pv_va, PROPVARIANT_SIZE) { return E_INVALIDARG }
     let val = guest_rd_u64(pv_va + 8u64) ?? 0u64
     let .Some(b) = st.bodies.remove(body_id) else { return E_INVALIDARG }
@@ -800,7 +800,7 @@ priv fn body_set_option_by_id(mut st: InetCommCoreState, body_id: u32, oid: u32,
     S_OK
 }
 
-priv fn body_get_option_by_id(st: InetCommCoreState, body_id: u32, oid: u32, pv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+priv fn body_get_option_by_id(st: InetCommCoreState, body_id: u32, oid: u32, pv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if !writable_non_null(pv_va, PROPVARIANT_SIZE) { return E_INVALIDARG }
     let .Some(b) = st.bodies.get_view(body_id) else { return E_INVALIDARG }
     let .Some(val) = b.options.lookup(oid) else { return MIME_E_INVALID_OPTION_ID }
@@ -816,7 +816,7 @@ priv fn dispatch_body_slot(
     mut st: InetCommCoreState,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_BODY) else {
         if slot == 1u32 || slot == 2u32 { return 0u64 }
         return hr_to_rax(E_INVALIDARG)
@@ -952,7 +952,7 @@ priv fn dispatch_body_slot(
 // IMimeMessage / IMimeMessageTree vtable (56 slots)
 // ---------------------------------------------------------------------------
 
-priv fn msg_commit_common(mut st: InetCommCoreState, root_bid: u32, flags: u32) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+priv fn msg_commit_common(mut st: InetCommCoreState, root_bid: u32, flags: u32) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if (flags & (0xFFFF_FFFFu32 ^ COMMIT_ONLYIFDIRTY)) != 0u32 { return .Err(E_NOTIMPL) }
     let snap = match body_snapshot(mut st, root_bid, true) {
         .Ok(s) => move s
@@ -968,7 +968,7 @@ priv fn dispatch_message_slot(
     mut st: InetCommCoreState,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_MESSAGE) else {
         if slot == 1u32 || slot == 2u32 { return 0u64 }
         return hr_to_rax(E_INVALIDARG)
@@ -1153,7 +1153,7 @@ priv fn dispatch_class_factory_slot(
     mut st: InetCommCoreState,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if slot == 0u32 {
         if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
         write_null_out(a.r8)
@@ -1204,7 +1204,7 @@ priv fn dispatch_class_factory_slot(
         }
         let .Some(out_slot) = scratch_alloc(mut st, 8u64) else { return hr_to_rax(E_OUTOFMEMORY) }
         let hr: i32 = match cf_kind {
-            1u32 => api_mime_ole_create_message(mut st, p_outer, out_slot)
+            1u32 => api_mime_ole_create_message_io(mut st, p_outer, out_slot)
             2u32 => api_mime_ole_create_body(mut st, out_slot)
             3u32 => api_mime_ole_create_security(mut st, out_slot)
             4u32 => api_mime_ole_get_allocator(mut st, out_slot)
@@ -1253,7 +1253,7 @@ pub fn api_dll_get_class_object(
     rclsid_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     let .Some(clsid) = read_guest_guid(rclsid_va) else {
         if !writable(ppv_va, 8u64) { return E_POINTER }
@@ -1281,7 +1281,11 @@ pub fn api_dll_get_class_object(
     (hr & 0xFFFF_FFFFu64).to_u32().cast_signed()
 }
 
-pub fn api_mime_ole_create_message(mut st: InetCommCoreState, p_outer: u64, pp_msg: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+pub fn api_mime_ole_create_message_io(
+    mut st: InetCommCoreState,
+    p_outer: u64,
+    pp_msg: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if pp_msg == 0u64 { return E_POINTER }
     write_null_out(pp_msg)
     if p_outer != 0u64 { return CLASS_E_NOAGGREGATION }
@@ -1290,7 +1294,13 @@ pub fn api_mime_ole_create_message(mut st: InetCommCoreState, p_outer: u64, pp_m
     S_OK
 }
 
-pub fn api_mime_ole_clear_dirty_tree(mut st: InetCommCoreState, tree_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+pub fn api_mime_ole_create_message(mut st: InetCommCoreState, p_outer: u64, pp_msg: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        api_mime_ole_create_message_io(mut st, p_outer, pp_msg)
+    }
+}
+
+pub fn api_mime_ole_clear_dirty_tree(mut st: InetCommCoreState, tree_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if tree_va == 0u64 || !readable(tree_va, 8u64) { return E_INVALIDARG }
     if (tree_va & 7u64) != 0u64 || !readable(tree_va, 16u64) { return E_INVALIDARG }
     let .Some(e) = lookup_com(st, tree_va, KIND_MESSAGE) else { return E_NOINTERFACE }
@@ -1305,7 +1315,7 @@ pub fn api_mime_ole_clear_dirty_tree(mut st: InetCommCoreState, tree_va: u64) ->
     S_OK
 }
 
-pub fn api_mime_ole_create_body(mut st: InetCommCoreState, pp_body: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn api_mime_ole_create_body(mut st: InetCommCoreState, pp_body: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pp_body == 0u64 { return E_POINTER }
     write_null_out(pp_body)
     let .Some(bid) = alloc_mime_body(mut st, 0u64) else { return E_OUTOFMEMORY }
@@ -1313,7 +1323,7 @@ pub fn api_mime_ole_create_body(mut st: InetCommCoreState, pp_body: u64) -> i32 
     S_OK
 }
 
-pub fn api_mime_ole_create_property_set(mut st: InetCommCoreState, p_outer: u64, pp_ps: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn api_mime_ole_create_property_set(mut st: InetCommCoreState, p_outer: u64, pp_ps: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pp_ps == 0u64 { return E_POINTER }
     write_null_out(pp_ps)
     if p_outer != 0u64 { return CLASS_E_NOAGGREGATION }
@@ -1322,7 +1332,7 @@ pub fn api_mime_ole_create_property_set(mut st: InetCommCoreState, p_outer: u64,
     S_OK
 }
 
-pub fn api_mime_ole_create_byte_stream(pp_stream: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+pub fn api_mime_ole_create_byte_stream(pp_stream: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if !writable_non_null(pp_stream, 8u64) { return E_INVALIDARG }
     let empty: [u8; 0] = []
     match host_make_memory_stream(empty) {
@@ -1331,7 +1341,7 @@ pub fn api_mime_ole_create_byte_stream(pp_stream: u64) -> i32 needs { port_guest
     }
 }
 
-pub fn api_mime_ole_create_virtual_stream(pp_stream: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+pub fn api_mime_ole_create_virtual_stream(pp_stream: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if pp_stream == 0u64 { return E_POINTER }
     let empty: [u8; 0] = []
     match host_make_memory_stream(empty) {
@@ -1340,7 +1350,7 @@ pub fn api_mime_ole_create_virtual_stream(pp_stream: u64) -> i32 needs { port_gu
     }
 }
 
-pub fn api_mime_ole_create_security(mut st: InetCommCoreState, pp_sec: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn api_mime_ole_create_security(mut st: InetCommCoreState, pp_sec: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pp_sec == 0u64 { return E_POINTER }
     write_null_out(pp_sec)
     let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
@@ -1350,7 +1360,7 @@ pub fn api_mime_ole_create_security(mut st: InetCommCoreState, pp_sec: u64) -> i
     S_OK
 }
 
-pub fn api_mime_ole_get_allocator(mut st: InetCommCoreState, pp_alloc: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn api_mime_ole_get_allocator(mut st: InetCommCoreState, pp_alloc: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pp_alloc == 0u64 { return E_POINTER }
     let va = ensure_allocator_singleton(mut st)
     if va == 0u64 { return E_OUTOFMEMORY }
@@ -1358,7 +1368,7 @@ pub fn api_mime_ole_get_allocator(mut st: InetCommCoreState, pp_alloc: u64) -> i
     S_OK
 }
 
-pub fn api_mime_ole_get_property_schema(mut st: InetCommCoreState, pp_schema: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn api_mime_ole_get_property_schema(mut st: InetCommCoreState, pp_schema: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pp_schema == 0u64 { return E_POINTER }
     let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
     let .Some(base) = alloc_com_header(mut st, KIND_SCHEMA, VT_SCHEMA, id) else { return E_OUTOFMEMORY }
@@ -1367,7 +1377,7 @@ pub fn api_mime_ole_get_property_schema(mut st: InetCommCoreState, pp_schema: u6
     S_OK
 }
 
-pub fn api_mime_ole_get_internat(mut st: InetCommCoreState, pp_internat: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn api_mime_ole_get_internat(mut st: InetCommCoreState, pp_internat: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pp_internat == 0u64 { return E_POINTER }
     let va = ensure_internat_singleton(mut st)
     if va == 0u64 { return E_OUTOFMEMORY }
@@ -1375,7 +1385,7 @@ pub fn api_mime_ole_get_internat(mut st: InetCommCoreState, pp_internat: u64) ->
     S_OK
 }
 
-pub fn api_mime_ole_generate_mid(mut st: InetCommCoreState, out_va: u64, cch_max: u32) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+pub fn api_mime_ole_generate_mid(mut st: InetCommCoreState, out_va: u64, cch_max: u32) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || cch_max < 16u32 { return MIME_E_BUFFER_TOO_SMALL }
     let seq = (st.next_mid_seq & 0xFFFF_FFFFu64).to_u32()
     st.next_mid_seq = wrapping_add_u64(st.next_mid_seq, 1u64)
@@ -1390,23 +1400,23 @@ pub fn api_mime_ole_generate_mid(mut st: InetCommCoreState, out_va: u64, cch_max
     S_OK
 }
 
-pub fn api_mime_get_address_format_w(addr_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn api_mime_get_address_format_w(addr_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_null_out(addr_va)
     E_NOTIMPL
 }
 
-pub fn api_mime_ole_object_from_moniker(out_va: u64, mk_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn api_mime_ole_object_from_moniker(out_va: u64, mk_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_null_out(out_va)
     write_null_out(mk_va)
     E_NOTIMPL
 }
 
-pub fn api_create_smtp_transport(pp_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn api_create_smtp_transport(pp_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_null_out(pp_va)
     E_NOTIMPL
 }
 
-pub fn api_create_pop3_transport(pp_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn api_create_pop3_transport(pp_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_null_out(pp_va)
     E_NOTIMPL
 }

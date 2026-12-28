@@ -155,7 +155,7 @@ priv struct PartsBuilder {
     parts: Vec<MimePartEntry>
 }
 
-priv fn release_part_list(mut st: InetCommCoreState, parts: [MimePartEntry]) needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+priv fn release_part_list(mut st: InetCommCoreState, parts: [MimePartEntry]) needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     for i in 0u64..parts.len() {
         body_release_by_id(mut st, parts[i].body_id)
     }
@@ -256,7 +256,7 @@ pub fn parse_multipart_message(
     rows_len: u64,
     start: u32,
     move bytes: Vec<u8>,
-) -> Result<ParsedMultipart, i32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> Result<ParsedMultipart, i32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     let marker_opt = match parse_boundary_marker(content_type, encoding) {
         .Ok(opt) => move opt
         .Err(hr) => return .Err(hr)
@@ -334,7 +334,7 @@ pub fn msg_get_body(
     location: u32,
     pivot: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if !writable_non_null(out_va, 8u64) { return E_INVALIDARG }
     let _ = guest_wr_u64(out_va, 0u64)
     let .Some(snap) = part_snapshot_for_msg(st, msg_id) else { return E_INVALIDARG }
@@ -400,7 +400,7 @@ pub fn msg_count_bodies(
     parent: u64,
     recurse: u8,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if !writable_non_null(out_va, 4u64) { return E_INVALIDARG }
     let .Some(snap) = part_snapshot_for_msg(st, msg_id) else { return E_INVALIDARG }
     let parts = snap.1
@@ -425,7 +425,7 @@ pub fn msg_get_attachments(
     msg_id: u32,
     count_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if !writable_non_null(count_va, 4u64) || !writable_non_null(out_va, 8u64) { return E_INVALIDARG }
     let _ = guest_wr_u32(count_va, 0u32)
     let _ = guest_wr_u64(out_va, 0u64)
@@ -465,7 +465,7 @@ pub fn msg_find_body(
     input_va: u64,
     out_va: u64,
     first: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if !writable_non_null(input_va, FINDBODY_SIZE) || !writable_non_null(out_va, 8u64) {
         return E_INVALIDARG
     }
@@ -535,7 +535,7 @@ pub fn msg_get_text_body(
     encoding: u32,
     out_va: u64,
     handle_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if !writable_non_null(out_va, 8u64) || !writable_non_null(handle_va, 8u64) { return E_INVALIDARG }
     let _ = guest_wr_u64(out_va, 0u64)
     let _ = guest_wr_u64(handle_va, 0u64)
@@ -596,7 +596,7 @@ pub fn msg_set_text_body(
     alt_hbody: u64,
     input_stm: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if input_stm == 0u64 || !writable_non_null(out_va, 8u64) { return E_INVALIDARG }
     let _ = guest_wr_u64(out_va, 0u64)
     let sub = if kind == TXT_PLAIN { "plain" } else if kind == TXT_HTML { "html" } else { return MIME_E_INVALID_TEXT_TYPE }

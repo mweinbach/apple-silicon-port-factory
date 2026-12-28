@@ -25,13 +25,13 @@ priv fn alloc_test_buf(pages: u64) -> (u64, u64) needs { port_guest_mem.GuestMem
     (va, len)
 }
 
-priv fn write_test_wstr(dst: u64, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn write_test_wstr(dst: u64, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = win32_rt_base.utf8_to_utf16le_z(s)
     assert guest_wr_bytes(dst, raw.view_of())
     dst
 }
 
-priv fn write_test_cstr(dst: u64, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn write_test_cstr(dst: u64, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let out: Vec<u8> = Vec.with_capacity(s.len() + 1u64)
     for i in 0u64..s.len() { out.push(s.byte(i)) }
     out.push(0u8)
@@ -61,7 +61,7 @@ priv const MFLAG_WG_OK: u64 = 8
 priv const MFLAG_VALID_CB: u64 = 16
 priv const MFLAG_EV_SIG: u64 = 32
 
-priv fn mock_bump(cfg: u64, size: u64, zero: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn mock_bump(cfg: u64, size: u64, zero: bool) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let cur = guest_rd_u64(cfg) ?? 0u64
     let end = guest_rd_u64(cfg + 8u64) ?? 0u64
     if cur == 0u64 { return 0u64 }
@@ -73,17 +73,17 @@ priv fn mock_bump(cfg: u64, size: u64, zero: bool) -> u64 needs { port_guest_mem
     cur
 }
 
-priv fn mock_inc(cfg: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn mock_inc(cfg: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let v = (guest_rd_u64(cfg + off) ?? 0u64) + 1u64
     let _ = guest_wr_u64(cfg + off, v)
     v
 }
 
-priv fn mock_flag(cfg: u64, bit: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn mock_flag(cfg: u64, bit: u64) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     ((guest_rd_u64(cfg + 32u64) ?? 0u64) & bit) != 0u64
 }
 
-priv layer MockNetRas5Host(cfg: u64): NetRas5Host needs { port_guest_mem.GuestMemSys } {
+priv layer MockNetRas5Host(cfg: u64): NetRas5Host needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn heap_alloc(size: u64, zero: bool) -> u64 { mock_bump(cfg, size, zero) }
     fn heap_free(_ptr: u64) {}
     fn local_alloc(size: u64, zero: bool) -> u64 { mock_bump(cfg, size, zero) }
@@ -195,7 +195,7 @@ priv layer MockNetRas5Host(cfg: u64): NetRas5Host needs { port_guest_mem.GuestMe
     fn mpr_remove_if_remote(_key: str, _force: u32, _expected_remote: Option<str>) -> u32 { 0u32 }
 }
 
-priv fn setup_mock_mem() -> (u64, u64, u64, u64) needs { port_guest_mem.GuestMemSys } {
+priv fn setup_mock_mem() -> (u64, u64, u64, u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let (base, len) = alloc_test_buf(8u64)
     let cfg = base
     let heap = base + 4096u64
@@ -323,7 +323,7 @@ test "net_ras_5 registry registration, bounds errors, preservation, and ordinals
 }
 
 test "net_ras_5 fail-closed unavailable and destroyed state behavior" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
     let st = NetRas5State.new()
     let r57 = dispatch_by_name(mut st, "msnet32.dll", "MSNET32_57", Win64Args.zero())
     assert r57 is .Some(res) && res.rax == 0xFFFF_FFFFu64
@@ -359,7 +359,7 @@ test "net_ras_5 fail-closed unavailable and destroyed state behavior" {
 }
 
 test "net_ras_5 mgmtapi qwave davclnt wkscli mprapi dhcpcsvc rtutils flows" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
     let (base, len, cfg, scratch) = setup_mock_mem()
     defer free_vm_region(base, len)
     let st = NetRas5State.new()
@@ -461,7 +461,7 @@ test "net_ras_5 mgmtapi qwave davclnt wkscli mprapi dhcpcsvc rtutils flows" {
 }
 
 test "net_ras_5 wsdapi linked memory, xml, uri, config, faults, and COM objects" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
     let (base, len) = alloc_test_buf(2u64)
     defer free_vm_region(base, len)
     let st = NetRas5State.new()
@@ -548,7 +548,7 @@ test "net_ras_5 wsdapi linked memory, xml, uri, config, faults, and COM objects"
 }
 
 test "net_ras_5 wsdapi http/disco/host, mcast, mpr config, wks join, and context dispatch" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let (base, len, cfg, s) = setup_mock_mem()
         defer free_vm_region(base, len)
         let st = NetRas5State.new()

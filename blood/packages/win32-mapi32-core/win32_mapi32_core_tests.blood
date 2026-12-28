@@ -151,7 +151,7 @@ priv fn t_mock_dispatch_call(
     mut m: MockHostState,
     fn_va: u64,
     a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a8: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if fn_va == MFN_NOOP_OK { return .Some(0u64) }
     if fn_va == MFN_ADVISE {
         m.advise_calls += 1u64
@@ -317,7 +317,7 @@ priv fn t_mock_dispatch_call(
 
 priv layer MockMapiHost(
     move sh: std.sync.Shared<std.sync.Mutex<MockHostState>>,
-): Mapi32CoreHost needs { port_guest_mem.GuestMemSys } {
+): Mapi32CoreHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     defer t_release_mock(move sh)
 
     fn probe_memory(addr: u64, _len: u64, _write: bool) -> Option<bool> {
@@ -543,7 +543,7 @@ priv fn t_call(mut st: Mapi32CoreState, name: str, a: Win64Args) -> u64 needs { 
 
 priv fn t_hr(v: u64) -> i32 { low_u32(v).cast_signed() }
 
-priv fn t_com(mut st: Mapi32CoreState, obj: u64, slot: u64, a1: u64, a2: u64, a3: u64, stack: [u64]) -> u64 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+priv fn t_com(mut st: Mapi32CoreState, obj: u64, slot: u64, a1: u64, a2: u64, a3: u64, stack: [u64]) -> u64 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     let vt = guest_rd_u64(obj) ?? 0u64
     assert vt != 0u64
     let mva = guest_rd_u64(vt + slot * 8u64) ?? 0u64
@@ -560,27 +560,27 @@ priv fn t_com(mut st: Mapi32CoreState, obj: u64, slot: u64, a1: u64, a2: u64, a3
     rv ?? 0xDEADu64
 }
 
-priv fn t_stack(mut st: Mapi32CoreState, vals: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_stack(mut st: Mapi32CoreState, vals: [u64]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let b = test_heap_alloc(mut st, vals.len() * 8u64)
     for i in 0u64..vals.len() { guest_wr_u64(b + i * 8u64, vals[i]) }
     b
 }
 
-priv fn t_cstr(mut st: Mapi32CoreState, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_cstr(mut st: Mapi32CoreState, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let b = test_heap_alloc(mut st, s.len() + 2u64) + 1u64 // intentionally odd-aligned
     for i in 0u64..s.len() { guest_wr_u8(b + i, s.byte(i)) }
     guest_wr_u8(b + s.len(), 0u8)
     b
 }
 
-priv fn t_wstr(mut st: Mapi32CoreState, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_wstr(mut st: Mapi32CoreState, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let us = str_to_utf16_le_z(s)
     let b = test_heap_alloc(mut st, us.len() * 2u64 + 1u64) + 1u64
     for i in 0u64..us.len() { guest_wr_u16(b + i * 2u64, us[i]) }
     b
 }
 
-priv fn t_bstr_ansi(mut st: Mapi32CoreState, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_bstr_ansi(mut st: Mapi32CoreState, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let b = test_heap_alloc(mut st, 4u64 + s.len() + 2u64)
     guest_wr_u32(b, low_u32(s.len()))
     for i in 0u64..s.len() { guest_wr_u8(b + 4u64 + i, s.byte(i)) }
@@ -588,7 +588,7 @@ priv fn t_bstr_ansi(mut st: Mapi32CoreState, s: str) -> u64 needs { port_guest_m
     b + 4u64
 }
 
-priv fn t_make_vtable_obj(mut st: Mapi32CoreState, slots: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_make_vtable_obj(mut st: Mapi32CoreState, slots: [u64]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let vt = test_heap_alloc(mut st, slots.len() * 8u64)
     for i in 0u64..slots.len() { guest_wr_u64(vt + i * 8u64, slots[i]) }
     let obj = test_heap_alloc(mut st, 8u64)
@@ -683,7 +683,7 @@ test "mapi32_core contract, ordinals, registration, and destroy" {
     assert clean.resolve_name(MAPI32_DLL, "CreateIProp")? == clean.resolve_name(MAPI32_DLL, "CreateIProp@24")?
     assert clean.resolve_name(MAPI32_DLL, "LAUNCHWIZARD")? == clean.resolve_name(MAPI32_DLL, "LaunchWizard@20")?
 
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         assert (try Mapi32CoreState.with_dispatch_base(0u64, 16u64)).is_err()
         assert (try Mapi32CoreState.with_dispatch_base(0x1000u64, 0u64)).is_err()
         let st = Mapi32CoreState.new()?
@@ -705,7 +705,7 @@ test "mapi32_core contract, ordinals, registration, and destroy" {
 // ---------------------------------------------------------------------------
 
 test "mapi32_core fail-closed Unavailable surface" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = Mapi32CoreState.new()?
         let out_va = test_heap_alloc(mut st, 16u64) + 3u64
         let path_va = t_cstr(mut st, "C:\\missing.bin")
@@ -748,7 +748,7 @@ test "mapi32_core fail-closed Unavailable surface" {
 // ---------------------------------------------------------------------------
 
 test "mapi32_core init, muid, allocator chains, IMalloc, and simple mapi" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let sh = std.sync.Shared.new_mutex(t_mock_state())
         defer t_release_mock(move sh)
         let st = Mapi32CoreState.new()?
@@ -837,7 +837,7 @@ test "mapi32_core init, muid, allocator chains, IMalloc, and simple mapi" {
 // ---------------------------------------------------------------------------
 
 test "mapi32_core hex, swap, filetime, string, and nls helpers" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let sh = std.sync.Shared.new_mutex(t_mock_state())
         defer t_release_mock(move sh)
         let st = Mapi32CoreState.new()?
@@ -914,7 +914,7 @@ test "mapi32_core hex, swap, filetime, string, and nls helpers" {
 // ---------------------------------------------------------------------------
 
 test "mapi32_core property helpers and IPropData lifecycle" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let sh = std.sync.Shared.new_mutex(t_mock_state())
         defer t_release_mock(move sh)
         let st = Mapi32CoreState.new()?
@@ -987,7 +987,7 @@ test "mapi32_core property helpers and IPropData lifecycle" {
 // ---------------------------------------------------------------------------
 
 test "mapi32_core cmc config, logon, mailbox, lookup, and send" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let sh = std.sync.Shared.new_mutex(t_mock_state())
         defer t_release_mock(move sh)
         let st = Mapi32CoreState.new()?

@@ -91,19 +91,19 @@ priv fn put_bstr_out(
     mut st: Win32T3NetRas3State,
     out_va: u64,
     text: str,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(out_va, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(out_va, alloc_bstr(mut st, text))
     ret_i32(S_OK)
 }
 
-priv fn put_vbool_out(out_va: u64, val: bool) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+priv fn put_vbool_out(out_va: u64, val: bool) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(out_va, 2u64, true) { return ret_i32(E_POINTER) }
     wr_i16(out_va, if val { VARIANT_TRUE } else { VARIANT_FALSE })
     ret_i32(S_OK)
 }
 
-priv fn put_i32_out(out_va: u64, val: i32) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+priv fn put_i32_out(out_va: u64, val: i32) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(out_va, 4u64, true) { return ret_i32(E_POINTER) }
     wr_i32(out_va, val)
     ret_i32(S_OK)
@@ -113,7 +113,7 @@ priv fn call_get_bstr(
     mut st: Win32T3NetRas3State,
     obj_va: u64,
     slot: u64,
-) -> str needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> str needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let tmp = state_heap_alloc(mut st, 8u64, true)
     if tmp == 0u64 { return "" }
     let _ = com_call_slot(mut st, obj_va, slot, tmp, 0u64, 0u64)
@@ -129,7 +129,7 @@ priv fn call_get_i32(
     obj_va: u64,
     slot: u64,
     fallback: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let tmp = state_heap_alloc(mut st, 4u64, true)
     if tmp == 0u64 { return fallback }
     wr_i32(tmp, fallback)
@@ -144,7 +144,7 @@ priv fn call_get_vbool(
     obj_va: u64,
     slot: u64,
     fallback: bool,
-) -> bool needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> bool needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let tmp = state_heap_alloc(mut st, 2u64, true)
     if tmp == 0u64 { return fallback }
     wr_i16(tmp, if fallback { VARIANT_TRUE } else { VARIANT_FALSE })
@@ -158,7 +158,7 @@ priv fn call_get_vbool(
 // Object constructors & DllGetClassObject
 // ---------------------------------------------------------------------------
 
-priv fn create_fw_app(mut st: Win32T3NetRas3State, move d: FwAppData) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn create_fw_app(mut st: Win32T3NetRas3State, move d: FwAppData) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((id, va)) = alloc_com_obj(
         mut st, OBJ_FW_APP, [IF_FW_APP], [IID_INET_FW_AUTHORIZED_APPLICATION],
         DLL_OWNER_HNETCFG, true, 0i32, false,
@@ -167,7 +167,7 @@ priv fn create_fw_app(mut st: Win32T3NetRas3State, move d: FwAppData) -> u64 nee
     va
 }
 
-priv fn create_fw_apps(mut st: Win32T3NetRas3State) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn create_fw_apps(mut st: Win32T3NetRas3State) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((_, va)) = alloc_com_obj(
         mut st, OBJ_FW_APPS, [IF_FW_APPS], [IID_INET_FW_AUTHORIZED_APPLICATIONS],
         DLL_OWNER_HNETCFG, true, 0i32, false,
@@ -175,7 +175,7 @@ priv fn create_fw_apps(mut st: Win32T3NetRas3State) -> u64 needs { port_guest_me
     va
 }
 
-priv fn create_fw_port(mut st: Win32T3NetRas3State, move d: FwPortData) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn create_fw_port(mut st: Win32T3NetRas3State, move d: FwPortData) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((id, va)) = alloc_com_obj(
         mut st, OBJ_FW_PORT, [IF_FW_PORT], [IID_INET_FW_OPEN_PORT],
         DLL_OWNER_HNETCFG, true, 0i32, false,
@@ -184,7 +184,7 @@ priv fn create_fw_port(mut st: Win32T3NetRas3State, move d: FwPortData) -> u64 n
     va
 }
 
-priv fn create_fw_ports(mut st: Win32T3NetRas3State) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn create_fw_ports(mut st: Win32T3NetRas3State) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((_, va)) = alloc_com_obj(
         mut st, OBJ_FW_PORTS, [IF_FW_PORTS], [IID_INET_FW_OPEN_PORTS],
         DLL_OWNER_HNETCFG, true, 0i32, false,
@@ -192,7 +192,7 @@ priv fn create_fw_ports(mut st: Win32T3NetRas3State) -> u64 needs { port_guest_m
     va
 }
 
-priv fn create_fw_rule(mut st: Win32T3NetRas3State, move d: FwRuleData) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn create_fw_rule(mut st: Win32T3NetRas3State, move d: FwRuleData) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((id, va)) = alloc_com_obj(
         mut st, OBJ_FW_RULE, [IF_FW_RULE], [IID_INET_FW_RULE],
         DLL_OWNER_HNETCFG, true, 0i32, false,
@@ -201,7 +201,7 @@ priv fn create_fw_rule(mut st: Win32T3NetRas3State, move d: FwRuleData) -> u64 n
     va
 }
 
-priv fn create_fw_rules(mut st: Win32T3NetRas3State) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn create_fw_rules(mut st: Win32T3NetRas3State) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((_, va)) = alloc_com_obj(
         mut st, OBJ_FW_RULES, [IF_FW_RULES], [IID_INET_FW_RULES],
         DLL_OWNER_HNETCFG, true, 0i32, false,
@@ -209,7 +209,7 @@ priv fn create_fw_rules(mut st: Win32T3NetRas3State) -> u64 needs { port_guest_m
     va
 }
 
-priv fn create_fw_profile(mut st: Win32T3NetRas3State, pt: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn create_fw_profile(mut st: Win32T3NetRas3State, pt: i32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((_, va)) = alloc_com_obj(
         mut st, OBJ_FW_PROFILE, [IF_FW_PROFILE], [IID_INET_FW_PROFILE],
         DLL_OWNER_HNETCFG, true, pt, false,
@@ -217,7 +217,7 @@ priv fn create_fw_profile(mut st: Win32T3NetRas3State, pt: i32) -> u64 needs { p
     va
 }
 
-priv fn create_spm(mut st: Win32T3NetRas3State, move d: UpnpMappingData) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn create_spm(mut st: Win32T3NetRas3State, move d: UpnpMappingData) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((id, va)) = alloc_com_obj(
         mut st, OBJ_STATIC_MAPPING, [IF_STATIC_MAPPING], [IID_ISTATIC_PORT_MAPPING],
         DLL_OWNER_HNETCFG, true, 0i32, false,
@@ -229,7 +229,7 @@ priv fn create_spm(mut st: Win32T3NetRas3State, move d: UpnpMappingData) -> u64 
 pub fn hnet_create_for_factory(
     mut st: Win32T3NetRas3State,
     factory_kind: i32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match factory_kind {
         CF_HNET_MGR => {
             let .Some((_, va)) = alloc_com_obj(mut st, OBJ_FW_MGR, [IF_FW_MGR], [IID_INET_FW_MGR], DLL_OWNER_HNETCFG, true, 0i32, false) else { return 0u64 }
@@ -253,7 +253,7 @@ pub fn hnet_create_for_factory(
 pub fn hnetcfg_dll_get_class_object(
     mut st: Win32T3NetRas3State,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.r8, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(a.r8, 0u64)
     let .Some(clsid) = read_checked_guid(a.rcx) else { return ret_i32(E_INVALIDARG) }
@@ -282,7 +282,7 @@ pub fn hnetcfg_dll_get_class_object(
 // Dispatch helpers
 // ---------------------------------------------------------------------------
 
-priv fn dispatch_fw_app(mut st: Win32T3NetRas3State, obj_id: u32, m: u16, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+priv fn dispatch_fw_app(mut st: Win32T3NetRas3State, obj_id: u32, m: u16, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let .Some(d) = st.fw_apps.remove(obj_id) else { return ret_i32(E_FAIL) }
     let rc = match m {
         7u16 => put_bstr_out(mut st, a.rdx, d.name)
@@ -306,7 +306,7 @@ priv fn dispatch_fw_app(mut st: Win32T3NetRas3State, obj_id: u32, m: u16, a: Win
     rc
 }
 
-priv fn dispatch_fw_apps(mut st: Win32T3NetRas3State, m: u16, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+priv fn dispatch_fw_apps(mut st: Win32T3NetRas3State, m: u16, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     match m {
         7u16 => put_i32_out(a.rdx, low_u32(st.fw_db.apps.len()).cast_signed())
         8u16 => {
@@ -362,7 +362,7 @@ priv fn dispatch_fw_apps(mut st: Win32T3NetRas3State, m: u16, a: Win64Args) -> u
     }
 }
 
-priv fn dispatch_fw_port(mut st: Win32T3NetRas3State, obj_id: u32, m: u16, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+priv fn dispatch_fw_port(mut st: Win32T3NetRas3State, obj_id: u32, m: u16, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let .Some(d) = st.fw_ports.remove(obj_id) else { return ret_i32(E_FAIL) }
     let rc = match m {
         7u16 => put_bstr_out(mut st, a.rdx, d.name)
@@ -386,7 +386,7 @@ priv fn dispatch_fw_port(mut st: Win32T3NetRas3State, obj_id: u32, m: u16, a: Wi
     rc
 }
 
-priv fn dispatch_fw_ports(mut st: Win32T3NetRas3State, m: u16, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+priv fn dispatch_fw_ports(mut st: Win32T3NetRas3State, m: u16, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     match m {
         7u16 => put_i32_out(a.rdx, low_u32(st.fw_db.ports.len()).cast_signed())
         8u16 => {
@@ -459,7 +459,7 @@ priv fn clone_rule(d: view FwRuleData) -> FwRuleData {
     }
 }
 
-priv fn dispatch_fw_rule(mut st: Win32T3NetRas3State, obj_id: u32, m: u16, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+priv fn dispatch_fw_rule(mut st: Win32T3NetRas3State, obj_id: u32, m: u16, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let .Some(d) = st.fw_rules.remove(obj_id) else { return ret_i32(E_FAIL) }
     let rc = match m {
         7u16 => put_bstr_out(mut st, a.rdx, d.name)
@@ -521,7 +521,7 @@ priv fn dispatch_fw_rule(mut st: Win32T3NetRas3State, obj_id: u32, m: u16, a: Wi
     rc
 }
 
-priv fn dispatch_fw_rules(mut st: Win32T3NetRas3State, m: u16, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+priv fn dispatch_fw_rules(mut st: Win32T3NetRas3State, m: u16, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     match m {
         7u16 => put_i32_out(a.rdx, low_u32(st.fw_db.rules.len()).cast_signed())
         8u16 => {
@@ -581,7 +581,7 @@ priv fn dispatch_fw_service_and_misc(
     iface_id: u16,
     m: u16,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if iface_id == IF_FW_SERVICE {
         return match m {
             7u16 => {
@@ -684,7 +684,7 @@ priv fn dispatch_fw_profile_mgr(
     iface_id: u16,
     m: u16,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if iface_id == IF_FW_PROFILE {
         let pt = obj.meta
         return match m {
@@ -873,7 +873,7 @@ priv fn dispatch_upnp(
     iface_id: u16,
     m: u16,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if iface_id == IF_STATIC_MAPPING {
         let .Some(d) = st.spm_objs.remove(obj_id) else { return ret_i32(E_FAIL) }
         let rc = match m {
@@ -966,7 +966,7 @@ pub fn dispatch_hnetcfg_com(
     iface_id: u16,
     m: u16,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     .Some(match iface_id {
         IF_FW_APP => dispatch_fw_app(mut st, obj_id, m, a)
         IF_FW_APPS => dispatch_fw_apps(mut st, m, a)

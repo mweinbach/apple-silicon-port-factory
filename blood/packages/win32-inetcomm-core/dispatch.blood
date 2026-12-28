@@ -15,7 +15,7 @@ priv fn dispatch_export_id(
     mut st: InetCommCoreState,
     id: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     match id {
         0u32 => hr_to_rax(api_create_imap_transport2(mut st, a.rcx)) // CreateIMAPTransport
         1u32 => hr_to_rax(api_create_imap_transport2(mut st, a.rcx)) // CreateIMAPTransport2
@@ -46,7 +46,7 @@ priv fn dispatch_export_id(
         26u32 => hr_to_rax(api_mime_ole_convert_enriched_to_html(mut st, a.u32(0u64), a.rdx, a.r8)) // MimeOleConvertEnrichedToHTML
         27u32 => hr_to_rax(api_mime_ole_create_body(mut st, a.rcx)) // MimeOleCreateBody
         28u32 => hr_to_rax(api_mime_ole_create_byte_stream(a.rcx)) // MimeOleCreateByteStream
-        29u32 => hr_to_rax(api_mime_ole_create_message(mut st, a.rcx, a.rdx)) // MimeOleCreateMessage
+        29u32 => hr_to_rax(api_mime_ole_create_message_io(mut st, a.rcx, a.rdx)) // MimeOleCreateMessage
         30u32 => hr_to_rax(api_mime_ole_create_property_set(mut st, a.rcx, a.rdx)) // MimeOleCreatePropertySet
         31u32 => hr_to_rax(api_mime_ole_create_security(mut st, a.rcx)) // MimeOleCreateSecurity
         32u32 => hr_to_rax(api_mime_ole_create_virtual_stream(a.rcx)) // MimeOleCreateVirtualStream
@@ -94,13 +94,13 @@ priv fn dispatch_export_id(
     }
 }
 
-/// Dispatch an internal COM vtable call `(iface, slot)`.
-pub fn dispatch_com_vtable(
+/// Dispatch an internal COM vtable call `(iface, slot)` with `win32_rt_base.GuestIo`.
+pub fn dispatch_com_vtable_io(
     mut st: InetCommCoreState,
     iface: u32,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if st.destroyed { return hr_to_rax(E_INVALIDARG) }
     match iface {
         0u32 => dispatch_internat_slot(mut st, slot, a)
@@ -121,14 +121,38 @@ pub fn dispatch_com_vtable(
     }
 }
 
+/// Dispatch an internal COM vtable call `(iface, slot)`.
+pub fn dispatch_com_vtable(
+    mut st: InetCommCoreState,
+    iface: u32,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_com_vtable_io(mut st, iface, slot, a)
+    }
+}
+
+/// Dispatch a primary export by dense ID (`0..70`) with active `InetCommCoreHost`
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_by_id_with_host_io(
+    mut st: InetCommCoreState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
+    if st.destroyed || id.to_u64() >= EXPORT_COUNT { return .None }
+    .Some(dispatch_export_id(mut st, id, a))
+}
+
 /// Dispatch a primary export by dense ID (`0..70`) with active `InetCommCoreHost`.
 pub fn dispatch_by_id_with_host(
     mut st: InetCommCoreState,
     id: u32,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
-    if st.destroyed || id.to_u64() >= EXPORT_COUNT { return .None }
-    .Some(dispatch_export_id(mut st, id, a))
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut st, id, a)
+    }
 }
 
 /// Dispatch a primary export by dense ID (`0..70`) with `InetCommCoreHost.Unavailable`.
@@ -143,6 +167,25 @@ pub fn dispatch_by_id(
 }
 
 /// Dispatch a primary export VA (relative to `base`/`stride`) or COM vtable token
+/// with active `InetCommCoreHost` and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_at_with_host_io(
+    mut st: InetCommCoreState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
+    if st.destroyed { return .None }
+    if export_id_from_va(base, stride, va) is .Some(id) {
+        return .Some(dispatch_export_id(mut st, id, a))
+    }
+    if decode_vtable_va(va) is .Some(target) {
+        return .Some(dispatch_com_vtable_io(mut st, target.iface, target.slot, a))
+    }
+    .None
+}
+
+/// Dispatch a primary export VA (relative to `base`/`stride`) or COM vtable token
 /// with active `InetCommCoreHost`. Returns `.None` when destroyed or out of band.
 pub fn dispatch_va_at_with_host(
     mut st: InetCommCoreState,
@@ -151,14 +194,9 @@ pub fn dispatch_va_at_with_host(
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
-    if st.destroyed { return .None }
-    if export_id_from_va(base, stride, va) is .Some(id) {
-        return .Some(dispatch_export_id(mut st, id, a))
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut st, base, stride, va, a)
     }
-    if decode_vtable_va(va) is .Some(target) {
-        return .Some(dispatch_com_vtable(mut st, target.iface, target.slot, a))
-    }
-    .None
 }
 
 /// Dispatch relative to `(base, stride)` with `InetCommCoreHost.Unavailable`.
@@ -175,13 +213,25 @@ pub fn dispatch_va_at(
 }
 
 /// Dispatch a synthetic export VA or COM vtable token at default `(DISPATCH_BASE,
+/// DISPATCH_STRIDE)` with active `InetCommCoreHost` and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_with_host_io(
+    mut st: InetCommCoreState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
+    dispatch_va_at_with_host_io(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch a synthetic export VA or COM vtable token at default `(DISPATCH_BASE,
 /// DISPATCH_STRIDE)` with active `InetCommCoreHost`.
 pub fn dispatch_va_with_host(
     mut st: InetCommCoreState,
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
-    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut st, va, a)
+    }
 }
 
 /// Dispatch a synthetic export VA or COM vtable token with `InetCommCoreHost.Unavailable`.

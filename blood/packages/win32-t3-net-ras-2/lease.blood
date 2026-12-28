@@ -36,7 +36,7 @@ priv fn mpr_nps_invoke_unlocked(
     phase: u32,
     status: u32,
     record_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host, Win32T3NetRas2StateLease } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host, Win32T3NetRas2StateLease, win32_rt_base.GuestIo } {
     if !NetRas2Host.is_valid_callback(callback) { return context }
     let .Some(st) = Win32T3NetRas2StateLease.take() else { return context }
     let info_va = local_heap_alloc(mut st, NPS_INFO_SIZE, true)
@@ -71,7 +71,8 @@ priv fn mpr_nps_invoke_unlocked(
 }
 
 priv fn mpr_notify_begin_unlocked(kind: u32, record_va: u64) -> Vec<(u64, u64)> needs {
-    port_guest_mem.GuestMemSys, NetRas2Host, Win32T3NetRas2StateLease
+    port_guest_mem.GuestMemSys, NetRas2Host, Win32T3NetRas2StateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Win32T3NetRas2StateLease.take() else { return [] }
     let cbs: Vec<u64> = []
@@ -103,7 +104,8 @@ priv fn mpr_notify_begin_unlocked(kind: u32, record_va: u64) -> Vec<(u64, u64)> 
 }
 
 priv fn mpr_notify_end_unlocked(pairs: [(u64, u64)], record_va: u64, status: u32) needs {
-    port_guest_mem.GuestMemSys, NetRas2Host, Win32T3NetRas2StateLease
+    port_guest_mem.GuestMemSys, NetRas2Host, Win32T3NetRas2StateLease,
+    win32_rt_base.GuestIo
 } {
     for i in 0u64..pairs.len() {
         let _ = mpr_nps_invoke_unlocked(pairs[i].0, pairs[i].1, 1u32, status, record_va)
@@ -115,7 +117,8 @@ priv fn mpr_notify_add_unlocked(
     local: Option<str>, remote: Option<str>, comment: Option<str>,
     provider: Option<str>, user: Option<str>, flags: u32,
 ) -> Result<(Option<str>, str, u64), u32> needs {
-    port_guest_mem.GuestMemSys, NetRas2Host, Win32T3NetRas2StateLease
+    port_guest_mem.GuestMemSys, NetRas2Host, Win32T3NetRas2StateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Win32T3NetRas2StateLease.take() else { return .Err(WN_OUT_OF_MEMORY) }
     if st.mpr_nps_cb_add.is_empty() {
@@ -186,7 +189,7 @@ priv fn mpr_notify_add_unlocked(
 priv fn mpr_use_connection_unlocked(
     owner: u64, nr_va: u64, user_va: u64, flags: u32,
     access_va: u64, buf_size_va: u64, result_va: u64, wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, Win32T3NetRas2StateLease } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, Win32T3NetRas2StateLease, win32_rt_base.GuestIo } {
     if nr_va == 0u64 || !accessible(nr_va, MPR_NETRESOURCE_SIZE, false) {
         return mpr_finish(WN_BAD_VALUE)
     }
@@ -230,7 +233,8 @@ priv fn mpr_use_connection_unlocked(
 }
 
 priv fn mpr_add_simple_unlocked(remote_va: u64, local_va: u64, wide: bool) -> u32 needs {
-    port_guest_mem.GuestMemSys, NetRas2Host, Win32T3NetRas2StateLease
+    port_guest_mem.GuestMemSys, NetRas2Host, Win32T3NetRas2StateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Win32T3NetRas2StateLease.take() else { return mpr_finish(WN_OUT_OF_MEMORY) }
     let nr_va = local_heap_alloc(mut st, MPR_NETRESOURCE_SIZE, true)
@@ -248,7 +252,8 @@ priv fn mpr_add_simple_unlocked(remote_va: u64, local_va: u64, wide: bool) -> u3
 }
 
 priv fn mpr_cancel_unlocked(name_va: u64, flags: u32, force: u32, wide: bool) -> u32 needs {
-    port_guest_mem.GuestMemSys, NetRas2Host, Win32T3NetRas2StateLease
+    port_guest_mem.GuestMemSys, NetRas2Host, Win32T3NetRas2StateLease,
+    win32_rt_base.GuestIo
 } {
     let opt = if wide { mpr_read_wide_opt(name_va) } else { mpr_read_ansi_opt(name_va) }
     let .Some(name) = opt else { return mpr_finish(WN_NOT_CONNECTED) }
@@ -292,7 +297,8 @@ priv fn mpr_cancel_unlocked(name_va: u64, flags: u32, force: u32, wide: bool) ->
 }
 
 priv fn mpr_multinet_perf_unlocked(nr_va: u64, info_va: u64, wide: bool) -> u32 needs {
-    port_guest_mem.GuestMemSys, NetRas2Host, Win32T3NetRas2StateLease
+    port_guest_mem.GuestMemSys, NetRas2Host, Win32T3NetRas2StateLease,
+    win32_rt_base.GuestIo
 } {
     if nr_va == 0u64 || info_va == 0u64
         || !accessible(nr_va, MPR_NETRESOURCE_SIZE, false)
@@ -382,9 +388,19 @@ priv fn mpr_multinet_perf_unlocked(nr_va: u64, info_va: u64, wide: bool) -> u32 
 }
 
 /// Dispatch MPR notify-invoking exports (primary + replacement band) via
-/// `Win32T3NetRas2StateLease`.
+/// `Win32T3NetRas2StateLease` under `win32_rt_base.GuestIo.Direct`.
 pub fn try_dispatch_unlocked(va: u64, a: Win64Args) -> NetRas2UnlockedResult needs {
     port_guest_mem.GuestMemSys, NetRas2Host, Win32T3NetRas2StateLease
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
+    }
+}
+
+/// Dispatch MPR notify-invoking exports (primary + replacement band) via
+/// `Win32T3NetRas2StateLease`, routing caller-buffer I/O through `win32_rt_base.GuestIo`.
+pub fn try_dispatch_unlocked_io(va: u64, a: Win64Args) -> NetRas2UnlockedResult needs {
+    port_guest_mem.GuestMemSys, NetRas2Host, Win32T3NetRas2StateLease, win32_rt_base.GuestIo
 } {
     if va == INTERNAL_MPR_USE_ADD_VA { return mpr_use_add_u(a.rcx, a.rdx, a.u32_at(2u64), a.r9) }
     if va == INTERNAL_MPR_USE_DEL_VA { return mpr_use_del_u(a.rcx, a.u32_at(1u64)) }

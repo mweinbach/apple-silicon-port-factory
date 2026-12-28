@@ -21,7 +21,7 @@ pub fn hr_alloc_advise_sink(
     callback: u64,
     context: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if !writable_ptr(out_va, 8u64) { return MAPI_E_INVALID_PARAMETER }
     guest_wr_u64(out_va, 0u64)
     if !is_valid_code_ptr(state, callback) { return MAPI_E_INVALID_PARAMETER }
@@ -39,7 +39,7 @@ priv fn dispatch_advise_slot(
     mut state: Mapi32CoreState,
     slot: u64,
     this: u64, a0: u64, a1: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     let .Some(face) = lookup_com_face(state, this) else { return hr_ret(E_POINTER) }
     if face.kind != KIND_ADVISE { return hr_ret(E_POINTER) }
     let id = face.id
@@ -109,7 +109,7 @@ priv fn col_array_bytes(n: u64) -> Option<u32> {
     checked_mul32(n1, 4u32)
 }
 
-priv fn col_count(arr_va: u64, limit: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+priv fn col_count(arr_va: u64, limit: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if !readable_ptr(arr_va, 4u64) { return .Err(MAPI_E_INVALID_PARAMETER) }
     let n = guest_rd_u32(arr_va).to_u64()
     if n > limit { return .Err(MAPI_E_INVALID_PARAMETER) }
@@ -123,7 +123,7 @@ priv fn col_append(
     arr_va: u64,
     n: u64,
     exclude: Set<u32>,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     for i in 0u64..n {
         let ptag = guest_rd_u32(arr_va + (i + 1u64) * 4u64)
         let .Some(base) = tag_type(ptag) else { return .Err(MAPI_E_INVALID_PARAMETER) }
@@ -139,7 +139,7 @@ priv fn col_release_buf(
     mut state: Mapi32CoreState,
     free_va: u64,
     data_va: u64,
-) needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if data_va != 0u64 && is_valid_code_ptr(state, free_va) {
         let _ = call_free_buf_cb(mut state, free_va, data_va)
     }
@@ -152,7 +152,7 @@ pub fn hr_add_columns_ex(
     alloc_va: u64,
     free_va: u64,
     filter_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if !is_valid_code_ptr(state, alloc_va) || !is_valid_code_ptr(state, free_va) {
         return MAPI_E_INVALID_PARAMETER
     }

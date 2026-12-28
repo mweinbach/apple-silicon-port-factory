@@ -30,7 +30,7 @@ pub fn internal_com_token(st: Win32T3NetRas3State, slot: u32) -> u64 {
 
 /// Lazily materialize all 29 COM vtables in `st.heap`.
 /// Shared slots `0..3` serve `IUnknown` and `3..7` serve generic `IDispatch`.
-pub fn ensure_com_vtables(mut st: Win32T3NetRas3State) -> bool needs { port_guest_mem.GuestMemSys } {
+pub fn ensure_com_vtables(mut st: Win32T3NetRas3State) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if st.vtables_ready { return true }
     if st.destroyed { return false }
     let slot_map: Vec<u32> = Vec.with_capacity(COM_METHOD_COUNT)
@@ -70,7 +70,7 @@ priv fn alloc_com_obj(
     is_dispatch: bool,
     meta: i32,
     flag: bool,
-) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys } {
+) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !ensure_com_vtables(mut st) || ifaces.is_empty() { return .None }
     let n = ifaces.len()
     let base_va = state_heap_alloc(mut st, n * 8u64, false)
@@ -136,11 +136,11 @@ pub fn invoke_com_fn(
     rdx: u64,
     r8: u64,
     r9: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if st.com_depth >= MAX_COM_DEPTH { return .None }
     if com_slot_from_va_at(st.dispatch_base, st.dispatch_stride, fn_va) is .Some(slot) {
         st.com_depth += 1u32
-        let res = dispatch_com_slot_with_host(
+        let res = dispatch_com_slot_with_host_io(
             mut st,
             slot,
             Win64Args.from_host_call(rcx, rdx, r8, r9, 0u64),
@@ -158,7 +158,7 @@ pub fn com_call_slot(
     a1: u64,
     a2: u64,
     a3: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(obj_va, 8u64, false) { return E_POINTER }
     let vtbl = rd_u64(obj_va)
     let .Some(need) = checked_mul64(slot + 1u64, 8u64) else { return E_POINTER }
@@ -174,7 +174,7 @@ pub fn com_call_slot(
 pub fn com_call_add_ref(
     mut st: Win32T3NetRas3State,
     obj_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if obj_va == 0u64 { return 0u32 }
     if lookup_iface(st, obj_va) is .Some(ie) {
         return com_add_ref_id(mut st, ie.obj_id)
@@ -193,7 +193,7 @@ pub fn com_call_add_ref(
 pub fn com_call_release(
     mut st: Win32T3NetRas3State,
     obj_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if obj_va == 0u64 { return 0u32 }
     if lookup_iface(st, obj_va) is .Some(ie) {
         return com_release_id(mut st, ie.obj_id)
@@ -214,7 +214,7 @@ pub fn com_call_qi(
     obj_va: u64,
     riid: Guid,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if lookup_iface(st, obj_va) is .Some(_) {
         return com_qi_with_guid(mut st, obj_va, riid, out_va)
     }
@@ -237,7 +237,7 @@ pub fn com_add_ref_id(mut st: Win32T3NetRas3State, obj_id: u32) -> u32 {
 pub fn com_release_id(
     mut st: Win32T3NetRas3State,
     obj_id: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let .Some(obj) = st.objects.remove(obj_id) else { return 0u32 }
     if obj.refs > 1u32 {
         obj.refs -= 1u32
@@ -289,7 +289,7 @@ pub fn com_qi_with_guid(
     this_va: u64,
     iid: Guid,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(ppv_va, 8u64, true) { return E_POINTER }
     wr_u64(ppv_va, 0u64)
     let .Some(ie) = lookup_iface(st, this_va) else { return E_INVALIDARG }
@@ -322,14 +322,14 @@ pub fn com_qi_with_guid(
     E_NOINTERFACE
 }
 
-pub fn com_qi(mut st: Win32T3NetRas3State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+pub fn com_qi(mut st: Win32T3NetRas3State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.r8, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(a.r8, 0u64)
     let .Some(iid) = read_checked_guid(a.rdx) else { return ret_i32(E_INVALIDARG) }
     ret_i32(com_qi_with_guid(mut st, a.rcx, iid, a.r8))
 }
 
-pub fn com_disp_shared(slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+pub fn com_disp_shared(slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     match slot {
         3u32 => {
             if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
@@ -349,7 +349,7 @@ pub fn qi_new_obj(
     obj_va: u64,
     riid: Guid,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let hr = com_qi_with_guid(mut st, obj_va, riid, out_va)
     let _ = com_call_release(mut st, obj_va)
     hr
@@ -363,7 +363,7 @@ pub fn create_enum_variant(
     mut st: Win32T3NetRas3State,
     move items: Vec<u64>,
     pos: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((id, va)) = alloc_com_obj(
         mut st,
         OBJ_ENUM_VARIANT,
@@ -383,7 +383,7 @@ pub fn dispatch_enum_variant(
     obj_id: u32,
     m: u16,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     match m {
         3u16 => {
             let celt = low_u32(a.rdx).to_u64()
@@ -451,7 +451,7 @@ pub const CF_NLM: i32 = 100i32
 pub fn create_class_factory(
     mut st: Win32T3NetRas3State,
     factory_kind: i32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     // Class factories do not increment ACTIVE_OBJECTS (matches hnetcfg.rs / netprofm.rs).
     let .Some((_, va)) = alloc_com_obj(
         mut st,
@@ -471,7 +471,7 @@ pub fn dispatch_class_factory(
     obj: ComObj,
     m: u16,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     match m {
         3u16 => {
             if !accessible_bytes(a.r9, 8u64, true) { return ret_i32(E_POINTER) }

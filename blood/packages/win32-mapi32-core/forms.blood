@@ -345,13 +345,13 @@ priv fn resolve_across_registries(
     .None
 }
 
-priv fn form_read_ansi(p: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+priv fn form_read_ansi(p: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if p == 0u64 { return .Err(MAPI_E_INVALID_PARAMETER) }
     let .Some(b) = read_terminated_u8(p, 4096u64) else { return .Err(MAPI_E_INVALID_PARAMETER) }
     .Ok(bytes_to_str_lossy(b))
 }
 
-priv fn form_read_tstr(p: u64, unicode: bool) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+priv fn form_read_tstr(p: u64, unicode: bool) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if p == 0u64 { return .Err(MAPI_E_INVALID_PARAMETER) }
     if unicode {
         let .Some(b) = read_terminated_u16_bytes(p, 8192u64) else { return .Err(MAPI_E_INVALID_PARAMETER) }
@@ -366,7 +366,7 @@ priv fn alloc_form_prop_array(
     mut state: Mapi32CoreState,
     props: [FormPropDef],
     unicode: bool,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     let .Some(arr_sz) = checked_mul64(props.len(), SMAPIFORMPROP_SIZE) else { return .Err(E_OUTOFMEMORY) }
     let .Some(total) = checked_add64(8u64, arr_sz) else { return .Err(E_OUTOFMEMORY) }
     let .Some(root) = mbuf_new_zeroed(mut state, total) else { return .Err(E_OUTOFMEMORY) }
@@ -409,7 +409,7 @@ priv fn alloc_form_verb_array(
     mut state: Mapi32CoreState,
     verbs: [FormVerbDef],
     unicode: bool,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     let .Some(arr_sz) = checked_mul64(verbs.len(), SMAPIVERB_SIZE) else { return .Err(E_OUTOFMEMORY) }
     let .Some(total) = checked_add64(8u64, arr_sz) else { return .Err(E_OUTOFMEMORY) }
     let .Some(root) = mbuf_new_zeroed(mut state, total) else { return .Err(E_OUTOFMEMORY) }
@@ -431,7 +431,7 @@ priv fn alloc_form_verb_array(
     .Ok(root)
 }
 
-priv fn capture_form_props_from_array(raw: u64) -> Result<Vec<FormPropDef>, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+priv fn capture_form_props_from_array(raw: u64) -> Result<Vec<FormPropDef>, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if raw == 0u64 || !readable_ptr(raw, 8u64) { return .Err(MAPI_E_INVALID_PARAMETER) }
     let count = guest_rd_u32(raw).to_u64()
     if count > MAX_FORM_ITEMS { return .Err(MAPI_E_INVALID_PARAMETER) }
@@ -490,7 +490,7 @@ priv fn form_fill_str_prop(
     unicode: bool,
     text: str,
     root: u64,
-) -> Result<Option<RawProp>, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> Result<Option<RawProp>, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if req_ty != PT_UNSPECIFIED && req_ty != PT_STRING8 && req_ty != PT_UNICODE { return .Ok(.None) }
     let want_wide = req_ty == PT_UNICODE || (req_ty == PT_UNSPECIFIED && unicode)
     let ptag = (base_id << 16u32) | (if want_wide { PT_UNICODE } else { PT_STRING8 })
@@ -504,7 +504,7 @@ priv fn form_record_fill_prop(
     req_tag: u32,
     unicode: bool,
     root: u64,
-) -> Result<Option<RawProp>, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> Result<Option<RawProp>, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     let pid = prop_id(req_tag)
     let rty = prop_type(req_tag)
     match pid {

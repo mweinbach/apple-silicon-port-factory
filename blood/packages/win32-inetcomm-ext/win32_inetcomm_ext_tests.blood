@@ -76,7 +76,7 @@ priv fn t_rd_bytes(va: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.
     }
 }
 
-priv fn t_wr_a(va: u64, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_wr_a(va: u64, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let b: [u8] = s
     t_wr_bytes(va, b)
     let _ = guest_wr_u8(va + b.len(), 0u8)
@@ -89,7 +89,7 @@ priv fn t_wr_w(va: u64, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
     va
 }
 
-priv fn t_rd_a(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+priv fn t_rd_a(va: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let out = std.bytes.Bytes.new()
     for i in 0u64..4096u64 {
         let b = guest_rd_u8(va + i) ?? 0u8
@@ -107,7 +107,7 @@ priv fn t_hr(rax: u64) -> i32 {
     (rax & 0xFFFF_FFFFu64).to_u32().cast_signed()
 }
 
-priv fn t_setup_fake_com(cfg: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn t_setup_fake_com(cfg: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     // Place 4 fake COM objects (each holds vtable pointer + 20 vtable slots).
     let base = cfg + 0x4000u64
     let objs: [u64; 4] = [CFG_FAKE_MSG, CFG_FAKE_SRC, CFG_FAKE_DST, CFG_FAKE_AE]
@@ -123,20 +123,20 @@ priv fn t_setup_fake_com(cfg: u64) needs { port_guest_mem.GuestMemSys } {
     }
 }
 
-priv fn t_wr_stack(rsp: u64, vals: [u64]) needs { port_guest_mem.GuestMemSys } {
+priv fn t_wr_stack(rsp: u64, vals: [u64]) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     for i in 0u64..vals.len() {
         let _ = guest_wr_u64(rsp + WIN64_STACK_ARG_BASE + i * 8u64, vals[i])
     }
 }
 
-priv fn t_rd_bstr(bstr: u64) -> str needs { port_guest_mem.GuestMemSys } {
+priv fn t_rd_bstr(bstr: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if bstr <= 0x1000u64 { return "" }
     let byte_len = (guest_rd_u32(bstr - 4u64) ?? 0u32).to_u64()
     let units = byte_len / 2u64
     (try win32_rt_base.read_wstr_u16_lossy(bstr, units + 1u64)).ok() ?? ""
 }
 
-priv layer MockHost(cfg: u64): InetcommExtHost needs { port_guest_mem.GuestMemSys } {
+priv layer MockHost(cfg: u64): InetcommExtHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn check_memory(addr: u64, len: u64, _write: bool) -> Option<bool> {
         if addr == T_BAD_VA || addr < 0x1000u64 { return .Some(false) }
         .Some(checked_add64(addr, len).is_some())
@@ -463,7 +463,7 @@ test "catalog constants hresults guids registration and destroy lifecycle" {
     let .Some(enc_hdr_id) = export_id_by_name("MimeOleEncodeHeader") else { assert false }
     assert upg.target == .FnPtr(export_va(enc_hdr_id) ?? 0u64)
 
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = InetcommExtState.new()
         assert data_exports(st).is_empty()
         assert !st.is_destroyed()
@@ -480,7 +480,7 @@ test "catalog constants hresults guids registration and destroy lifecycle" {
 }
 
 test "hash table uninitialized init insert duplicate replace find cursor and next" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let mem = t_alloc()
         assert mem != 0u64
         let st = InetcommExtState.new()
@@ -553,7 +553,7 @@ test "hash table uninitialized init insert duplicate replace find cursor and nex
 }
 
 test "rfc2047 encode and decode header b q folding overrides and errors" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let mem = t_alloc()
         let st = InetcommExtState.new()
         let pv_in = mem + 0x20u64
@@ -627,7 +627,7 @@ test "rfc2047 encode and decode header b q folding overrides and errors" {
 }
 
 test "header table rows find sort clone persist stream parameters and properties" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let mem = t_alloc()
         let st = InetcommExtState.new()
         let pp = mem + 0x10u64
@@ -770,7 +770,7 @@ test "header table rows find sort clone persist stream parameters and properties
 }
 
 test "message parts container enumeration and rfc2046 partial reassembly" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let mem = t_alloc()
         let st = InetcommExtState.new()
         let pp = mem + 0x10u64
@@ -825,7 +825,7 @@ test "message parts container enumeration and rfc2046 partial reassembly" {
 }
 
 test "smime capability der codecs alg name strength init add get full and dialogs" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let mem = t_alloc()
         let st = InetcommExtState.new()
         let e_3des = smime_entry(0u64)
@@ -923,7 +923,7 @@ test "smime capability der codecs alg name strength init add get full and dialog
 }
 
 test "attachment metadata display name icons attach data and last open directory" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let mem = t_alloc()
         let st = InetcommExtState.new()
         let path_ok = t_wr_w(mem + 0x100u64, "C:\\Docs\\sample.bin")
@@ -993,7 +993,7 @@ test "save attach to file html motw bom preservation and fail closed errors" {
     assert m_u16[0] == 0xFFu8 && m_u16[1] == 0xFEu8 && m_u16[2] == '<' && m_u16[3] == 0u8
     assert prepend_html_motw(u8_bom, 10u64) == .Err(E_OUTOFMEMORY)
 
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let mem = t_alloc()
         t_setup_fake_com(mem)
         let st = InetcommExtState.new()
@@ -1029,7 +1029,7 @@ test "save attach to file html motw bom preservation and fail closed errors" {
 }
 
 test "save attachment as do attachment verb and strict local guest path validation" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let mem = t_alloc()
         t_setup_fake_com(mem)
         let st = InetcommExtState.new()
@@ -1097,7 +1097,7 @@ test "save attachment as do attachment verb and strict local guest path validati
 }
 
 test "ath get file name ansi wide open and save dialog state updates" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let mem = t_alloc()
         let st = InetcommExtState.new()
         let ofn = mem + 0x100u64
@@ -1145,7 +1145,7 @@ test "ath get file name ansi wide open and save dialog state updates" {
 }
 
 test "mime edit document from stream com interfaces background image and compose" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let mem = t_alloc()
         let st = InetcommExtState.new()
         let iid_va = mem + 0x10u64
@@ -1218,7 +1218,7 @@ test "mime edit document from stream com interfaces background image and compose
 }
 
 test "mime edit is safe to run view source template and dialog procedure" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let mem = t_alloc()
         let st = InetcommExtState.new()
         let p_txt = t_wr_a(mem + 0x100u64, "C:\\Docs\\readme.txt")

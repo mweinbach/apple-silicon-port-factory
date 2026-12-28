@@ -9,7 +9,7 @@
 /// ESS65 ASN.1 DER codec and MIME transfer-encoding tests for `win32_inetcomm_core`.
 namespace win32_inetcomm_core
 
-priv fn t_wr_blob(base: u64, off: u64, data_va: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn t_wr_blob(base: u64, off: u64, data_va: u64, len: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_wr_u32(base + off, len.to_u32())
     let _ = guest_wr_u64(base + off + 8u64, data_va)
 }
@@ -20,7 +20,7 @@ priv fn t_ess_encode_buf(
     src_va: u64,
     flags: u32,
     para_va: u64,
-) -> (u64, u32) needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> (u64, u32) needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     let pcb = t_alloc(mut st, 4u64)
     if (flags & CRYPT_ENCODE_ALLOC_FLAG) != 0u32 {
         let ppv = t_alloc(mut st, 8u64)
@@ -42,7 +42,7 @@ priv fn t_ess_decode_buf(
     der_len: u32,
     flags: u32,
     para_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     let pcb = t_alloc(mut st, 4u64)
     if (flags & CRYPT_DECODE_ALLOC_FLAG) != 0u32 {
         let ppv = t_alloc(mut st, 8u64)
@@ -57,7 +57,7 @@ priv fn t_ess_decode_buf(
 }
 
 test "inetcomm_ess_content_hint_receipt_and_allocators" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = (try InetCommCoreState.new()) else { assert(false); return }
         let ctrl = t_make_ctrl(mut st)
         provide { MockInetCommHost(ctrl) } {
@@ -128,7 +128,7 @@ test "inetcomm_ess_content_hint_receipt_and_allocators" {
 }
 
 test "inetcomm_ess_key_exch_ml_history_request_and_security_label" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = (try InetCommCoreState.new()) else { assert(false); return }
         let ctrl = t_make_ctrl(mut st)
         provide { MockInetCommHost(ctrl) } {

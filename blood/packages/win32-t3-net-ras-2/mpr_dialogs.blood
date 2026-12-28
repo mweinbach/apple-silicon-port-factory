@@ -204,7 +204,7 @@ pub fn mpr_broadcast_drive(
     local_va: u64,
     remove: i32,
     luid: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if local_va == 0u64 || !accessible(local_va, 2u64, false) {
         set_last_error(ERR_NOACCESS)
         return 0u64
@@ -225,7 +225,7 @@ pub fn mpr_broadcast_drive(
 
 priv fn mpr_read_reconnect_label(
     ptr: u64,
-) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return .Ok("") }
     let units = match read_term_wide_units(ptr, RECONNECT_LABEL_LIMIT) {
         .Ok(u) => u
@@ -244,7 +244,7 @@ pub fn mpr_reconnect_profile(
     remote_va: u64,
     prov_va: u64,
     code: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     let orig_tok = match NetRas2Host.validate_owner(owner) {
         .Ok(t) => t
         .Err(e) => {
@@ -318,7 +318,7 @@ priv fn mpr_reconnect_run(
     owner: u64,
     key: u64,
     ready: u64,
-) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     let orig_tok = match NetRas2Host.validate_owner(owner) {
         .Ok(t) => t
         .Err(e) => return .Err(e)
@@ -376,7 +376,7 @@ pub fn mpr_reconnect_show(
     mut st: Win32T3NetRas2State,
     owner: u64,
     params_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if params_va == 0u64 || !accessible(params_va, RECONNECT_PARAM_SIZE, false) {
         return ERR_NOACCESS
     }
@@ -398,7 +398,7 @@ pub fn mpr_reconnect_show(
 priv fn mpr_reconnect_session_hwnd(
     st: Win32T3NetRas2State,
     key: u64,
-) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if key == 0u64 { return .Err(ERR_INVALID_HANDLE) }
     let .Some(sess) = st.mpr_reconnects.get_view(key) else { return .Err(ERR_INVALID_HANDLE) }
     if sess.closed { return .Err(ERR_INVALID_WINDOW_HANDLE) }
@@ -412,7 +412,7 @@ priv fn mpr_reconnect_session_hwnd(
 pub fn mpr_reconnect_end(
     st: Win32T3NetRas2State,
     params_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     match mpr_reconnect_session_hwnd(st, params_va) {
         .Ok(hwnd) => { let _ = NetRas2Host.end_reconnect_dialog(hwnd, 0i64) }
         .Err(code) => set_last_error(code)
@@ -424,7 +424,7 @@ pub fn mpr_reconnect_update(
     st: Win32T3NetRas2State,
     params_va: u64,
     text_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     match mpr_reconnect_session_hwnd(st, params_va) {
         .Ok(hwnd) => { let _ = NetRas2Host.post_reconnect_update(hwnd, RECONNECT_UPDATE_MSG, text_va) }
         .Err(code) => set_last_error(code)
@@ -491,7 +491,7 @@ pub fn mpr_property_dialog_a(
     prop_sel: u32,
     name_va: u64,
     n_type: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     let tid = effective_tid()
     if !st.mpr_in_prop_dialog.insert(tid) { return mpr_finish(ERR_BUSY) }
     let rc = mpr_property_dialog_inner(st, owner, i_button, prop_sel, name_va, n_type)
@@ -506,7 +506,7 @@ priv fn mpr_property_dialog_inner(
     prop_sel: u32,
     name_va: u64,
     n_type: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if n_type != WNTYPE_FILE { return mpr_finish(WN_NOT_SUPPORTED) }
     let has_btn = match mpr_classify_property_button(prop_sel, i_button) {
         .Ok(h) => h
@@ -595,7 +595,7 @@ priv fn mpr_validate_unc_disk_remote(raw: str) -> Result<str, u32> {
 priv fn mpr_read_opt_net_str(
     ptr: u64,
     wide: bool,
-) -> Result<Option<str>, u32> needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> Result<Option<str>, u32> needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return .Ok(.None) }
     match read_term_text(ptr, wide, DEFAULT_MAX_STR_LEN) {
         .Ok(s) => .Ok(.Some(s))
@@ -680,7 +680,7 @@ priv fn mpr_run_connect_dialog(
     ro_path: bool,
     persist: bool,
     dev_num_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     let ro_opt: Option<str> = if ro_path {
         match initial_remote { .Some(s) => .Some(s.clone()), .None => .None }
     } else {
@@ -743,7 +743,7 @@ pub fn mpr_dialog_connect(
     mut st: Win32T3NetRas2State,
     owner: u64,
     kind: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     let tid = effective_tid()
     if !st.mpr_in_net_dialog.insert(tid) { return mpr_finish(ERR_BUSY) }
     let rc = match mpr_validate_dlg_res_type(kind) {
@@ -761,7 +761,7 @@ pub fn mpr_dialog_connect1(
     mut st: Win32T3NetRas2State,
     packet_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     let tid = effective_tid()
     if !st.mpr_in_net_dialog.insert(tid) { return mpr_finish(ERR_BUSY) }
     let rc = mpr_dialog_connect1_inner(mut st, packet_va, wide)
@@ -773,7 +773,7 @@ priv fn mpr_dialog_connect1_inner(
     mut st: Win32T3NetRas2State,
     packet_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if packet_va == 0u64 || !accessible(packet_va, CONNECTDLGSTRUCT_SIZE, false) {
         return mpr_finish(WN_BAD_POINTER)
     }
@@ -835,7 +835,7 @@ priv fn mpr_dialog_cancel_checked(
     flags: u32,
     owner: u64,
     orig_tok: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     let key = mpr_canonical_key(local)
     let rec_va: u64 = 0u64
     let p_name: u64 = 0u64
@@ -882,7 +882,7 @@ pub fn mpr_dialog_disconnect(
     mut st: Win32T3NetRas2State,
     owner: u64,
     kind: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     let tid = effective_tid()
     if !st.mpr_in_net_dialog.insert(tid) { return mpr_finish(ERR_BUSY) }
     let rc = mpr_dialog_disconnect_inner(mut st, owner, kind)
@@ -894,7 +894,7 @@ priv fn mpr_dialog_disconnect_inner(
     mut st: Win32T3NetRas2State,
     owner: u64,
     kind: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if mpr_validate_dlg_res_type(kind) is .Err(e) { return mpr_finish(e) }
     let orig_tok = match NetRas2Host.validate_owner(owner) {
         .Ok(t) => t
@@ -938,7 +938,7 @@ pub fn mpr_dialog_disconnect1(
     mut st: Win32T3NetRas2State,
     packet_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     let tid = effective_tid()
     if !st.mpr_in_net_dialog.insert(tid) { return mpr_finish(ERR_BUSY) }
     let rc = mpr_dialog_disconnect1_inner(mut st, packet_va, wide)
@@ -950,7 +950,7 @@ priv fn mpr_dialog_disconnect1_inner(
     mut st: Win32T3NetRas2State,
     packet_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host, win32_rt_base.GuestIo } {
     if packet_va == 0u64 || !accessible(packet_va, DISCDLGSTRUCT_SIZE, false) {
         return mpr_finish(WN_BAD_POINTER)
     }

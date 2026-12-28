@@ -19,7 +19,7 @@ priv fn dhcp_free_mem(ptr: u64) needs { NetRas5Host } {
     if ptr != 0u64 { NetRas5Host.heap_free(ptr) }
 }
 
-priv fn mpr_info_block_remove_rc(hdr_va: u64, info_type: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+priv fn mpr_info_block_remove_rc(hdr_va: u64, info_type: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return win32_abi_core.ERROR_INVALID_PARAMETER }
     let res = mpr_info_block_remove(hdr_va, info_type, out_va)
     res.0
@@ -29,7 +29,7 @@ priv fn dispatch_band_0(
     mut st: NetRas5State,
     id: u64,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     match id {
         0u64 => .Some(ret_u32(dav_cancel_connections_to_server(a.rcx))) // davclnt.dll!DavCancelConnectionsToServer
         1u64 => .Some(ret_u32(dav_np_add_connection3(a.rcx, a.rdx, a.r8, 0u32))) // davclnt.dll!NPAddConnection
@@ -135,7 +135,7 @@ priv fn dispatch_band_1(
     mut st: NetRas5State,
     id: u64,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     match id {
         96u64 => .Some(mpr_unsup_pd(a.arg(5u64), a.arg(6u64))) // mprapi.dll!MprAdminMIBEntryGet
         97u64 => .Some(mpr_unsup_pd(a.arg(5u64), a.arg(6u64))) // mprapi.dll!MprAdminMIBEntryGetFirst
@@ -241,7 +241,7 @@ priv fn dispatch_band_2(
     mut st: NetRas5State,
     id: u64,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     match id {
         192u64 => .Some(ret_i32(msnet32_57())) // msnet32.dll!MSNET32_57
         193u64 => .Some(ret_i32(msnet32_unsupported())) // msnet32.dll!MSNET32_Unsupported
@@ -347,7 +347,7 @@ priv fn dispatch_band_3(
     mut st: NetRas5State,
     id: u64,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     match id {
         288u64 => .Some(ret_hr(wsd_create_publisher(mut st, a.rcx, a.rdx))) // wsdapi.dll!WSDCreateDiscoveryPublisher
         289u64 => .Some(ret_hr(wsd_create_publisher2(mut st, a.rcx, a.rdx, a.u32_arg(2u64), a.r9))) // wsdapi.dll!WSDCreateDiscoveryPublisher2
@@ -395,18 +395,30 @@ priv fn dispatch_callback_slot(
     }
 }
 
-/// Dispatch export slot `id` (`0..EXPORT_COUNT`) with active `NetRas5Host`.
-pub fn dispatch_by_id_with_host(
+/// Dispatch export slot `id` (`0..EXPORT_COUNT`) with active `NetRas5Host`
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_by_id_with_host_io(
     mut st: NetRas5State,
     id: u64,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if st.destroyed { return .None }
     if id < 96u64 { return dispatch_band_0(mut st, id, a) }
     if id < 192u64 { return dispatch_band_1(mut st, id, a) }
     if id < 288u64 { return dispatch_band_2(mut st, id, a) }
     if id < EXPORT_COUNT { return dispatch_band_3(mut st, id, a) }
     .None
+}
+
+/// Dispatch export slot `id` (`0..EXPORT_COUNT`) with active `NetRas5Host`.
+pub fn dispatch_by_id_with_host(
+    mut st: NetRas5State,
+    id: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut st, id, a)
+    }
 }
 
 /// Dispatch export slot `id` (`0..EXPORT_COUNT`) using `NetRas5Host.Unavailable`.
@@ -421,17 +433,17 @@ pub fn dispatch_by_id(
 }
 
 /// Dispatch an export, COM vtable, or internal callback VA relative to `(base, stride)`
-/// with active `NetRas5Host`.
-pub fn dispatch_va_at_with_host(
+/// with active `NetRas5Host` and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_at_with_host_io(
     mut st: NetRas5State,
     base: u64,
     stride: u64,
     va: u64,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
     if st.destroyed { return .None }
     if export_id_from_va_at(base, stride, va) is .Some(id) {
-        return dispatch_by_id_with_host(mut st, id, a)
+        return dispatch_by_id_with_host_io(mut st, id, a)
     }
     if vtable_slot_from_va_at(base, stride, va) is .Some(slot) {
         return wsd_dispatch_vtable_slot(mut st, slot, a)
@@ -440,6 +452,20 @@ pub fn dispatch_va_at_with_host(
         return dispatch_callback_slot(mut st, slot, a)
     }
     .None
+}
+
+/// Dispatch an export, COM vtable, or internal callback VA relative to `(base, stride)`
+/// with active `NetRas5Host`.
+pub fn dispatch_va_at_with_host(
+    mut st: NetRas5State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, NetRas5Host } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut st, base, stride, va, a)
+    }
 }
 
 /// Dispatch an export, COM vtable, or internal callback VA relative to `(base, stride)`
@@ -456,13 +482,24 @@ pub fn dispatch_va_at(
     }
 }
 
+/// Dispatch a default-band VA with active `NetRas5Host` and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_with_host_io(
+    mut st: NetRas5State,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, NetRas5Host, win32_rt_base.GuestIo } {
+    dispatch_va_at_with_host_io(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
 /// Dispatch a default-band VA with active `NetRas5Host`.
 pub fn dispatch_va_with_host(
     mut st: NetRas5State,
     va: u64,
     a: Win64Args,
 ) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, NetRas5Host } {
-    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut st, va, a)
+    }
 }
 
 /// Dispatch a default-band VA using `NetRas5Host.Unavailable`.

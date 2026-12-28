@@ -72,7 +72,7 @@ priv fn srv_is_valid_computer_name(s: str) -> bool {
     !all_space_dot
 }
 
-priv fn srv_local_request(server_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+priv fn srv_local_request(server_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if server_va == 0u64 { return NERR_SUCCESS }
     let .Some(name) = read_wide_strict(server_va, 263u64) else { return ERROR_INVALID_NAME }
     if name.is_empty() { return NERR_SUCCESS }
@@ -91,13 +91,13 @@ priv fn srv_local_request(server_va: u64) -> u32 needs { port_guest_mem.GuestMem
     }
 }
 
-priv fn srv_read_opt_wide(addr: u64) -> Result<Option<str>, u32> needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+priv fn srv_read_opt_wide(addr: u64) -> Result<Option<str>, u32> needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if addr == 0u64 { return .Ok(.None) }
     let .Some(s) = read_wide_strict(addr, MAX_WIDE_UNITS) else { return .Err(ERROR_NOACCESS) }
     .Ok(.Some(move s))
 }
 
-priv fn srv_read_req_wide(addr: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+priv fn srv_read_req_wide(addr: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if addr == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
     let .Some(s) = read_wide_strict(addr, MAX_WIDE_UNITS) else { return .Err(ERROR_NOACCESS) }
     if s.is_empty() { return .Err(ERROR_INVALID_PARAMETER) }
@@ -111,7 +111,7 @@ priv fn srv_is_unscoped(opt: Option<str>) -> bool {
     }
 }
 
-priv fn srv_check_out(addr: u64, size: u64, required: bool) -> u32 needs { NetRas3Host } {
+priv fn srv_check_out(addr: u64, size: u64, required: bool) -> u32 needs { NetRas3Host, win32_rt_base.GuestIo } {
     if addr == 0u64 {
         return if required { ERROR_INVALID_PARAMETER } else { NERR_SUCCESS }
     }
@@ -126,7 +126,7 @@ priv struct PackBuf {
     cap: u64
 }
 
-priv fn pack_push_wstr(mut p: PackBuf, s: str) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+priv fn pack_push_wstr(mut p: PackBuf, s: str) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = win32_rt_base.utf8_to_utf16le_z(s)
     let .Some(end) = checked_add64(p.cursor, raw.len()) else { return .None }
     if end > p.cap { return .None }
@@ -139,7 +139,7 @@ priv fn pack_push_wstr(mut p: PackBuf, s: str) -> Option<u64> needs { port_guest
 priv fn pack_local_shares(
     mut st: Win32T3NetRas3State,
     rows: [Share503Record],
-) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if rows.is_empty() { return .Ok(0u64) }
     let .Some(hdr_bytes) = checked_mul64(rows.len(), LOCAL_SHARE_INFO_SIZE) else {
         return .Err(ERROR_NOT_ENOUGH_MEMORY)
@@ -195,7 +195,7 @@ priv fn validate_share_sd(
     share_info: u64,
     sd_va: u64,
     parm_err: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if sd_va == 0u64 {
         wr_u32(share_info + 0x40u64, 0u32)
         return NERR_SUCCESS
@@ -213,7 +213,7 @@ priv fn validate_share_sd(
     }
 }
 
-priv fn has_unsupported_share_ext(share_info: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn has_unsupported_share_ext(share_info: u64) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let any = rd_u32(share_info + 0x50u64)
         | rd_u32(share_info + 0x54u64)
         | rd_u32(share_info + 0x58u64)
@@ -228,7 +228,7 @@ priv fn has_unsupported_share_ext(share_info: u64) -> bool needs { port_guest_me
 // NetServerAliasAdd / Del / Enum & LocalAliasGet
 // ---------------------------------------------------------------------------
 
-priv fn read_alias_input(bufptr: u64) -> Result<(str, Option<str>, bool), u32> needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+priv fn read_alias_input(bufptr: u64) -> Result<(str, Option<str>, bool), u32> needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(bufptr, SERVER_ALIAS_INFO0_SIZE, false) { return .Err(ERROR_INVALID_PARAMETER) }
     let alias_va = rd_u64(bufptr + 0x00u64)
     let target_va = rd_u64(bufptr + 0x08u64)
@@ -251,7 +251,7 @@ priv fn read_alias_input(bufptr: u64) -> Result<(str, Option<str>, bool), u32> n
     .Ok((move alias, move target, is_def))
 }
 
-pub fn srv_net_server_alias_add(mut st: Win32T3NetRas3State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+pub fn srv_net_server_alias_add(mut st: Win32T3NetRas3State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if a.u32_arg(1u64) != 0u32 { return ret_u32(ERROR_INVALID_LEVEL) }
     if a.r8 == 0u64 { return ret_u32(ERROR_INVALID_PARAMETER) }
     let lc = srv_local_request(a.rcx)
@@ -275,7 +275,7 @@ pub fn srv_net_server_alias_add(mut st: Win32T3NetRas3State, a: Win64Args) -> u6
     ret_u32(NERR_SUCCESS)
 }
 
-pub fn srv_net_server_alias_del(mut st: Win32T3NetRas3State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+pub fn srv_net_server_alias_del(mut st: Win32T3NetRas3State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if a.u32_arg(1u64) != 0u32 { return ret_u32(ERROR_INVALID_LEVEL) }
     if a.r8 == 0u64 { return ret_u32(ERROR_INVALID_PARAMETER) }
     let lc = srv_local_request(a.rcx)
@@ -302,7 +302,7 @@ pub fn srv_net_server_alias_del(mut st: Win32T3NetRas3State, a: Win64Args) -> u6
     if found { ret_u32(NERR_SUCCESS) } else { ret_u32(ERROR_NOT_FOUND) }
 }
 
-pub fn srv_net_server_alias_enum(mut st: Win32T3NetRas3State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+pub fn srv_net_server_alias_enum(mut st: Win32T3NetRas3State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let bufptr = a.r8
     let prefmaxlen = a.u32_arg(3u64)
     let entriesread = a.arg(4u64)
@@ -370,7 +370,7 @@ pub fn srv_net_server_alias_enum(mut st: Win32T3NetRas3State, a: Win64Args) -> u
     }
 }
 
-pub fn srv_local_alias_get(mut st: Win32T3NetRas3State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+pub fn srv_local_alias_get(mut st: Win32T3NetRas3State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let saved_le = win32_rt_base.tls_get_last_error()
     defer { win32_rt_base.tls_set_last_error(saved_le) }
     let c0 = srv_check_out(a.rdx, 8u64, true)
@@ -416,7 +416,7 @@ pub fn srv_local_share_enum_ex(
     entriesread: u64,
     totalentries: u64,
     resume_handle: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let saved_le = win32_rt_base.tls_get_last_error()
     defer { win32_rt_base.tls_set_last_error(saved_le) }
     let c1 = srv_check_out(bufptr, 8u64, true)
@@ -459,7 +459,7 @@ pub fn srv_local_share_get_info_ex(
     netname_va: u64,
     options: u32,
     bufptr: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let saved_le = win32_rt_base.tls_get_last_error()
     defer { win32_rt_base.tls_set_last_error(saved_le) }
     let c0 = srv_check_out(bufptr, 8u64, true)
@@ -489,7 +489,7 @@ pub fn srv_local_share_get_info_ex(
 priv fn read_share503_from_local(
     share_info: u64,
     require_netname: bool,
-) -> Result<Share503Record, u32> needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> Result<Share503Record, u32> needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let nn_va = rd_u64(share_info + 0x00u64)
     let netname = if require_netname {
         match srv_read_req_wide(nn_va) { .Ok(s) => move s, .Err(c) => return .Err(c) }
@@ -530,7 +530,7 @@ priv fn read_share503_from_local(
     })
 }
 
-pub fn srv_local_share_add(mut st: Win32T3NetRas3State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+pub fn srv_local_share_add(mut st: Win32T3NetRas3State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let saved_le = win32_rt_base.tls_get_last_error()
     defer { win32_rt_base.tls_set_last_error(saved_le) }
     let share_info = a.rcx
@@ -572,7 +572,7 @@ pub fn srv_local_share_add(mut st: Win32T3NetRas3State, a: Win64Args) -> u64 nee
     ret_u32(NERR_SUCCESS)
 }
 
-pub fn srv_local_share_set_info(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+pub fn srv_local_share_set_info(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let saved_le = win32_rt_base.tls_get_last_error()
     defer { win32_rt_base.tls_set_last_error(saved_le) }
     let share_info = a.rcx
@@ -594,7 +594,7 @@ pub fn srv_local_share_set_info(a: Win64Args) -> u64 needs { port_guest_mem.Gues
     ret_u32(mr.status)
 }
 
-pub fn srv_local_share_del_ex(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+pub fn srv_local_share_del_ex(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let saved_le = win32_rt_base.tls_get_last_error()
     defer { win32_rt_base.tls_set_last_error(saved_le) }
     let scope = match srv_read_opt_wide(a.rcx) {
@@ -609,7 +609,7 @@ pub fn srv_local_share_del_ex(a: Win64Args) -> u64 needs { port_guest_mem.GuestM
     ret_u32(NetRas3Host.share_del_ex(netname))
 }
 
-pub fn srv_net_server_statistics_get(mut st: Win32T3NetRas3State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+pub fn srv_net_server_statistics_get(mut st: Win32T3NetRas3State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let server = a.rcx
     let level = a.u32_arg(1u64)
     let options = a.u32_arg(2u64)

@@ -54,7 +54,7 @@ priv fn encode_open_type_seq(
     outer_tag: u8,
     count: u32,
     rg_addr: u64,
-) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     let n = count.to_u64()
     if n > MAX_ESS_SEQ_ELEMENTS { return .Err(CRYPT_E_ASN1_OVERFLOW) }
     if n == 0u64 { return .Ok(der_tlv(outer_tag, [])) }
@@ -109,7 +109,7 @@ priv fn decode_open_type_seq_into(
 priv fn read_decode_input(
     pb_encoded: u64,
     cb_encoded: u32,
-) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     let len = cb_encoded.to_u64()
     if pb_encoded == 0u64 || len == 0u64 || len > MAX_ESS_ENCODED_BYTES || !readable(pb_encoded, len) {
         return .Err(if len == 0u64 { CRYPT_E_ASN1_EOD } else { ERROR_INVALID_PARAMETER })
@@ -127,7 +127,7 @@ priv fn run_ess_decode(
     p_decode_para: u64,
     pv_struct_info: u64,
     pcb_struct_info: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if pcb_struct_info == 0u64 || !writable(pcb_struct_info, 4u64) {
         win32_rt_base.tls_set_last_error(ERROR_INVALID_PARAMETER)
         return WIN32_FALSE
@@ -161,7 +161,7 @@ priv fn run_ess_encode(
     p_encode_para: u64,
     pv_encoded: u64,
     pcb_encoded: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     if pcb_encoded == 0u64 || !writable(pcb_encoded, 4u64) {
         win32_rt_base.tls_set_last_error(ERROR_INVALID_PARAMETER)
         return WIN32_FALSE
@@ -236,7 +236,7 @@ priv fn decode_content_hint(root: [u8], mut arena: DecodeArena) -> Result<(), u3
     .Ok(())
 }
 
-priv fn encode_content_hint(src: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+priv fn encode_content_hint(src: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     let desc_ptr = ess_rd_u64(src, 0x00u64)
     let oid_ptr = ess_rd_u64(src, 0x08u64)
     let body: Vec<u8> = []
@@ -337,7 +337,7 @@ priv fn decode_key_exch_pref(root: [u8], mut arena: DecodeArena) -> Result<(), u
     }
 }
 
-priv fn encode_key_exch_pref(src: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+priv fn encode_key_exch_pref(src: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     let choice = ess_rd_u32(src, 0x00u64)
     if choice == KEY_EXCH_CHOICE_ISSUER_SERIAL {
         let issuer = match ess_read_guest_blob(src, 0x08u64) {
@@ -478,7 +478,7 @@ priv fn decode_ml_history(root: [u8], mut arena: DecodeArena) -> Result<(), u32>
     .Ok(())
 }
 
-priv fn encode_ml_history(src: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+priv fn encode_ml_history(src: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     let count = ess_rd_u32(src, 0x00u64).to_u64()
     let rg_addr = ess_rd_u64(src, 0x08u64)
     if count > MAX_ESS_SEQ_ELEMENTS { return .Err(CRYPT_E_ASN1_OVERFLOW) }
@@ -601,7 +601,7 @@ priv fn decode_receipt(root: [u8], mut arena: DecodeArena) -> Result<(), u32> {
     .Ok(())
 }
 
-priv fn encode_receipt(src: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+priv fn encode_receipt(src: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     let version = ess_rd_i32(src, 0x00u64)
     let oid_str = match ess_read_guest_cstr(ess_rd_u64(src, 0x08u64)) {
         .Ok(s) => move s
@@ -668,7 +668,7 @@ priv fn decode_receipt_request(root: [u8], mut arena: DecodeArena) -> Result<(),
     decode_open_type_seq_into(root, kids[2u64], mut arena, root_off + 0x20u64, root_off + 0x28u64)
 }
 
-priv fn encode_receipt_request(src: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+priv fn encode_receipt_request(src: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     let cid = match ess_read_guest_blob(src, 0x00u64) {
         .Ok(v) => move v
         .Err(e) => return .Err(e)
@@ -837,7 +837,7 @@ priv fn sort_encoded_cats(mut items: Vec<Vec<u8>>) {
     }
 }
 
-priv fn encode_security_label(src: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+priv fn encode_security_label(src: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     let policy_oid = match ess_read_guest_cstr(ess_rd_u64(src, 0x00u64)) {
         .Ok(s) => move s
         .Err(e) => return .Err(e)
@@ -920,39 +920,39 @@ priv fn encode_security_label(src: u64) -> Result<Vec<u8>, u32> needs { port_gue
 // Public entry points wired from dispatch.blood
 // ---------------------------------------------------------------------------
 
-pub fn api_ess_content_hint_decode(mut st: InetCommCoreState, pb: u64, cb: u32, fl: u32, para: u64, pv: u64, pcb: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+pub fn api_ess_content_hint_decode(mut st: InetCommCoreState, pb: u64, cb: u32, fl: u32, para: u64, pv: u64, pcb: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     run_ess_decode(mut st, 1u32, pb, cb, fl, para, pv, pcb)
 }
-pub fn api_ess_content_hint_encode(mut st: InetCommCoreState, pv_in: u64, fl: u32, para: u64, pv: u64, pcb: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+pub fn api_ess_content_hint_encode(mut st: InetCommCoreState, pv_in: u64, fl: u32, para: u64, pv: u64, pcb: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     run_ess_encode(mut st, 1u32, ESS_CONTENT_HINTS_SIZE, pv_in, fl, para, pv, pcb)
 }
-pub fn api_ess_key_exch_pref_decode(mut st: InetCommCoreState, pb: u64, cb: u32, fl: u32, para: u64, pv: u64, pcb: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+pub fn api_ess_key_exch_pref_decode(mut st: InetCommCoreState, pb: u64, cb: u32, fl: u32, para: u64, pv: u64, pcb: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     run_ess_decode(mut st, 2u32, pb, cb, fl, para, pv, pcb)
 }
-pub fn api_ess_key_exch_pref_encode(mut st: InetCommCoreState, pv_in: u64, fl: u32, para: u64, pv: u64, pcb: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+pub fn api_ess_key_exch_pref_encode(mut st: InetCommCoreState, pv_in: u64, fl: u32, para: u64, pv: u64, pcb: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     run_ess_encode(mut st, 2u32, ESS_KEY_EXCH_PREF_SIZE, pv_in, fl, para, pv, pcb)
 }
-pub fn api_ess_ml_history_decode(mut st: InetCommCoreState, pb: u64, cb: u32, fl: u32, para: u64, pv: u64, pcb: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+pub fn api_ess_ml_history_decode(mut st: InetCommCoreState, pb: u64, cb: u32, fl: u32, para: u64, pv: u64, pcb: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     run_ess_decode(mut st, 3u32, pb, cb, fl, para, pv, pcb)
 }
-pub fn api_ess_ml_history_encode(mut st: InetCommCoreState, pv_in: u64, fl: u32, para: u64, pv: u64, pcb: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+pub fn api_ess_ml_history_encode(mut st: InetCommCoreState, pv_in: u64, fl: u32, para: u64, pv: u64, pcb: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     run_ess_encode(mut st, 3u32, ESS_ML_HISTORY_SIZE, pv_in, fl, para, pv, pcb)
 }
-pub fn api_ess_receipt_decode(mut st: InetCommCoreState, pb: u64, cb: u32, fl: u32, para: u64, pv: u64, pcb: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+pub fn api_ess_receipt_decode(mut st: InetCommCoreState, pb: u64, cb: u32, fl: u32, para: u64, pv: u64, pcb: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     run_ess_decode(mut st, 4u32, pb, cb, fl, para, pv, pcb)
 }
-pub fn api_ess_receipt_encode(mut st: InetCommCoreState, pv_in: u64, fl: u32, para: u64, pv: u64, pcb: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+pub fn api_ess_receipt_encode(mut st: InetCommCoreState, pv_in: u64, fl: u32, para: u64, pv: u64, pcb: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     run_ess_encode(mut st, 4u32, ESS_RECEIPT_SIZE, pv_in, fl, para, pv, pcb)
 }
-pub fn api_ess_receipt_request_decode(mut st: InetCommCoreState, pb: u64, cb: u32, fl: u32, para: u64, pv: u64, pcb: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+pub fn api_ess_receipt_request_decode(mut st: InetCommCoreState, pb: u64, cb: u32, fl: u32, para: u64, pv: u64, pcb: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     run_ess_decode(mut st, 5u32, pb, cb, fl, para, pv, pcb)
 }
-pub fn api_ess_receipt_request_encode(mut st: InetCommCoreState, pv_in: u64, fl: u32, para: u64, pv: u64, pcb: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+pub fn api_ess_receipt_request_encode(mut st: InetCommCoreState, pv_in: u64, fl: u32, para: u64, pv: u64, pcb: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     run_ess_encode(mut st, 5u32, ESS_RECEIPT_REQUEST_SIZE, pv_in, fl, para, pv, pcb)
 }
-pub fn api_ess_security_label_decode(mut st: InetCommCoreState, pb: u64, cb: u32, fl: u32, para: u64, pv: u64, pcb: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+pub fn api_ess_security_label_decode(mut st: InetCommCoreState, pb: u64, cb: u32, fl: u32, para: u64, pv: u64, pcb: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     run_ess_decode(mut st, 6u32, pb, cb, fl, para, pv, pcb)
 }
-pub fn api_ess_security_label_encode(mut st: InetCommCoreState, pv_in: u64, fl: u32, para: u64, pv: u64, pcb: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost } {
+pub fn api_ess_security_label_encode(mut st: InetCommCoreState, pv_in: u64, fl: u32, para: u64, pv: u64, pcb: u64) -> i32 needs { port_guest_mem.GuestMemSys, InetCommCoreHost, win32_rt_base.GuestIo } {
     run_ess_encode(mut st, 6u32, ESS_SECURITY_LABEL_SIZE, pv_in, fl, para, pv, pcb)
 }

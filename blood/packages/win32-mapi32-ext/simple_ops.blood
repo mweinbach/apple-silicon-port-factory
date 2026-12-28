@@ -77,7 +77,7 @@ pub fn op_sc_create_conversation_index(
     parent_va: u64,
     size_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if !writable(size_va, 4u64) || !writable(out_va, 8u64) {
         return MAPI_E_INVALID_PARAMETER
     }
@@ -151,7 +151,7 @@ priv const EMSMDB_HEADER: [u8; 36] = [
 priv fn check_store_provider(
     addr: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     let name: Vec<u8> = if wide {
         let .Some(raw) = read_terminated_raw(addr, true, 32768u64) else { return E_INVALIDARG }
         let .Some(utf8) = decode_utf16le_strict(raw.view_of()) else { return E_INVALIDARG }
@@ -210,7 +210,7 @@ pub fn op_wrap_store_entry_id(
     original_va: u64,
     size_va: u64,
     result_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if result_va == 0u64 || size_va == 0u64 || !can_access(size_va, 4u64, true) || !can_access(result_va, 8u64, true) {
         return MAPI_E_INVALID_PARAMETER
     }
@@ -251,7 +251,7 @@ pub fn op_mapistub_dll_get_class_object(
     _rclsid_va: u64,
     _riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     write_null_out(ppv_va)
     CLASS_E_CLASSNOTAVAILABLE
 }
@@ -277,7 +277,7 @@ pub fn op_winemapi_resolve_name(
     _flags: u32,
     _reserved: u32,
     result_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 || result_va == 0u64 || !can_access(result_va, 8u64, true) {
         return MAPI_E_FAILURE
     }
@@ -313,7 +313,7 @@ pub fn op_winemapi_resolve_name(
 pub fn op_mapi_address(
     new_recips_va: u64,
     lpp_new_recips_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if new_recips_va != 0u64 && can_access(new_recips_va, 4u64, true) {
         guest_wr_u32(new_recips_va, 0u32)
     }
@@ -333,7 +333,7 @@ pub fn op_mapi_send_mail(message_va: u64) -> u32 {
 /// `MAPI_E_FAILURE` before returning `MAPI_E_NOT_SUPPORTED`.
 pub fn op_winemapi_send_mail(
     message_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     if message_va == 0u64 || !can_access(message_va, MAPI_MESSAGE_SIZE, false) {
         return MAPI_E_FAILURE
     }

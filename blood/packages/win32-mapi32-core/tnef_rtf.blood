@@ -132,7 +132,7 @@ pub fn get_tnef_stream_codepage(
     stream: u64,
     page_va: u64,
     subpage_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if !writable_ptr(page_va, 4u64) || !writable_ptr(subpage_va, 4u64) || stream == 0u64 {
         return E_INVALIDARG
     }
@@ -269,7 +269,7 @@ priv fn tnef_decode(raw: [u8], message_only: bool) -> Result<(Vec<MapiProperty>,
     .Ok((move props, key))
 }
 
-priv fn tnef_parse_selection(flags: u32, tags_va: u64) -> Result<TnefSelection, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+priv fn tnef_parse_selection(flags: u32, tags_va: u64) -> Result<TnefSelection, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     let allowed = TNEF_INCLUDE | TNEF_EXCLUDE | TNEF_MESSAGE_ONLY
     if (flags & (0xFFFF_FFFFu32 ^ allowed)) != 0u32 { return .Err(MAPI_E_NO_SUPPORT) }
     let mode = flags & 3u32
@@ -300,7 +300,7 @@ priv fn open_tnef_common(
     key: u16,
     book: u64,
     result_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if !writable_ptr(result_va, 8u64) { return E_INVALIDARG }
     write_null_out(result_va)
     if stream == 0u64 || message == 0u64 || count_mode_bits(flags) > 1u32 { return E_INVALIDARG }
@@ -365,14 +365,14 @@ priv fn open_tnef_common(
 pub fn open_tnef_stream(
     mut state: Mapi32CoreState,
     support: u64, stream: u64, name: u64, flags: u32, message: u64, key: u16, result: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     open_tnef_common(mut state, support, stream, name, flags, message, key, 0u64, result)
 }
 
 pub fn open_tnef_stream_ex(
     mut state: Mapi32CoreState,
     support: u64, stream: u64, name: u64, flags: u32, message: u64, key: u16, book: u64, result: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if (book == 0u64 && support == 0u64) || ((flags & TNEF_ENCODE) != 0u32 && key == 0u16) {
         if writable_ptr(result, 8u64) { write_null_out(result) }
         return E_INVALIDARG
@@ -384,7 +384,7 @@ priv fn dispatch_tnef_slot(
     mut state: Mapi32CoreState,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     let this = a.arg(0u64)
     let .Some(face) = lookup_com_face(state, this) else { return hr_ret(E_INVALIDARG) }
     if face.kind != KIND_TNEF { return hr_ret(E_INVALIDARG) }
@@ -525,7 +525,7 @@ priv fn tnef_finish(
     flags: u32,
     key_va: u64,
     probs_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if flags != 0u32 || (key_va != 0u64 && !writable_ptr(key_va, 2u64))
         || (probs_va != 0u64 && !writable_ptr(probs_va, 8u64)) {
         return E_INVALIDARG
@@ -844,7 +844,7 @@ priv fn rtf_optional(
     mut state: Mapi32CoreState,
     message: u64,
     ptag: u32,
-) -> Result<Option<MapiProperty>, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> Result<Option<MapiProperty>, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     match val_read_prop(mut state, message, ptag) {
         .Ok(p) => .Ok(.Some(move p))
         .Err(e) => if e == MAPI_E_NOT_FOUND { .Ok(.None) } else { .Err(e) }
@@ -856,7 +856,7 @@ pub fn rtf_sync(
     message: u64,
     flags: u32,
     updated_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, win32_rt_base.GuestIo } {
     if !writable_ptr(updated_va, 4u64) || message == 0u64 || flags < 1u32 || flags > 3u32 {
         return E_INVALIDARG
     }

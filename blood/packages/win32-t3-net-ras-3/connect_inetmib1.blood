@@ -26,13 +26,13 @@ pub fn connect_is_internet_connected() -> u64 needs { NetRas3Host } {
     if has_active_network_interface() { ret_i32(S_OK) } else { ret_i32(S_FALSE) }
 }
 
-pub fn connect_is_unique_connection_name(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+pub fn connect_is_unique_connection_name(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if a.rcx == 0u64 || !accessible_bytes(a.rcx, 2u64, false) { return 0u64 }
     let name = read_wide_z(a.rcx, MAX_STR_UNITS)
     if name.trim().is_empty() { 0u64 } else { 1u64 }
 }
 
-pub fn connect_dll_get_class_object(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+pub fn connect_dll_get_class_object(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.r8, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(a.r8, 0u64)
     ret_i32(CLASS_E_CLASSNOTAVAILABLE)
@@ -106,7 +106,7 @@ priv fn snmp_mem_free(
 priv fn snmp_oid_free(
     mut st: Win32T3NetRas3State,
     oid_va: u64,
-) needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let ids = rd_u64(oid_va + 4u64)
     if ids != 0u64 { snmp_mem_free(mut st, ids) }
     wr_u32(oid_va, 0u32)
@@ -117,7 +117,7 @@ priv fn snmp_oid_cpy(
     mut st: Win32T3NetRas3State,
     dst_va: u64,
     src: [u32],
-) -> bool needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> bool needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if src.is_empty() {
         wr_u32(dst_va, 0u32)
         wr_u64(dst_va + 4u64, 0u64)
@@ -139,7 +139,7 @@ priv fn snmp_write_octet_val(
     dst_any: u64,
     asn_type: u8,
     data: [u8],
-) needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     wr_zero(dst_any, 20u64)
     wr_u8(dst_any, asn_type)
     if data.is_empty() {
@@ -163,7 +163,7 @@ priv fn snmp_write_mib_val(
     mut st: Win32T3NetRas3State,
     dst_any: u64,
     val: MibVal,
-) needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     wr_zero(dst_any, 20u64)
     match val {
         .Int(n) => {
@@ -278,7 +278,7 @@ priv fn build_mib2_entries(
 pub fn snmp_extension_init(
     mut st: Win32T3NetRas3State,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     if accessible_bytes(a.rdx, 8u64, true) {
         wr_u64(a.rdx, 0u64)
     }
@@ -292,7 +292,7 @@ pub fn snmp_extension_init(
 pub fn snmp_extension_query(
     mut st: Win32T3NetRas3State,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host, win32_rt_base.GuestIo } {
     let pdu = low_u8(a.rcx)
     if !accessible_bytes(a.rdx, 12u64, false)
         || !accessible_bytes(a.r8, 4u64, true)
