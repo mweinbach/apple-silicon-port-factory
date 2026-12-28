@@ -62,7 +62,10 @@ stage=$(mktemp -d "$(dirname "$dest")/.runtime.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 
 CDPATH='' cd "$(dirname "$0")/.."
-unset PORT_RUNTIME_SDK BLOOD_DB
+# blood 0.0.25 compiles package c_sources strictly from package.blood c_flags
+# (ignoring CFLAGS/env), so embedded markers always carry blood-<CLI_VERSION>.
+# Unset PORT_SHADER_BUILD so sdk-info and sdk-verify stay aligned with them.
+unset PORT_RUNTIME_SDK BLOOD_DB PORT_SHADER_BUILD
 BLOOD="${BLOOD:-blood}"
 
 copy_prebuilt() {

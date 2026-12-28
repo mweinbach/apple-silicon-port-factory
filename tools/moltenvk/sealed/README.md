@@ -21,7 +21,7 @@ Git and Python 3.8 or newer. Choose fresh directories. The first build downloads
 the pinned sources. Subsequent builds can reuse the checked archives offline.
 
 ```sh
-tools=crates/dxil-metal/tools/moltenvk
+tools=tools/moltenvk
 work="$PWD/out/mvk-proof"
 "$tools/build.sh" "$work/reference"
 "$tools/build.sh" --sealed --archives "$work/reference/downloads" "$work/sealed"
