@@ -848,6 +848,13 @@ EXIT:
 }
 "#))
 
+    let big_suld = ".version 8.2\n.target sm_89\n.address_size 64\n.visible .entry sb16(.param .u64 s, .param .u64 out_ptr) {\n    .reg .u32 %r<4>; .reg .u64 %rd<4>;\n    ld.param.u64 %rd0, [s]; ld.param.u64 %rd1, [out_ptr];\n    mov.u32 %r0, %tid.x; mov.u32 %r1, %tid.y; mov.u64 %rd3, 0;\n"
+    for i in 0u64..16u64 {
+        big_suld.push("    add.u32 %r2, %r0, ${i * 8u64};\n    suld.b.2d.b64.zero {%rd2}, [%rd0, {%r2, %r1}];\n    xor.b64 %rd3, %rd3, %rd2;\n")
+    }
+    big_suld.push("    st.global.u64 [%rd1], %rd3; ret;\n}\n")
+    cases.push(kcase("noinline_16_suld_b64", big_suld))
+
     cases
 }
 
@@ -862,7 +869,7 @@ test "live xcrun metal -std=metal4.0 compiles every translated kernel" {
         }
         let cases = build_live_kernel_cases()
         let total = cases.len()
-        assert total == 28u64
+        assert total == 29u64
         let compiled: u64 = 0u64
         let failures: Vec<str> = []
         for c in cases {

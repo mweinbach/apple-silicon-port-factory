@@ -616,7 +616,10 @@ static inline uint4 ptx_surf_pack_texel(device const CudaSurfSlot& s, uint32_t f
     }
 }
 
-static inline uint4 ptx_suld_bytes_2d(constant CudaObjTable& objs, uint64_t h, int32_t bx, int32_t y, uint32_t nbytes, uint32_t fallback_fmt, bool clamp) {
+// Keep out of line: callers pass constant `nbytes` (1..16), and inlining/unrolling
+// the loop duplicates the multi-format `ptx_surf_pack_texel` switch per byte across
+// every call site, triggering severe CFG blowup in AGXCompilerCore's backend passes.
+static __attribute__((noinline)) uint4 ptx_suld_bytes_2d(constant CudaObjTable& objs, uint64_t h, int32_t bx, int32_t y, uint32_t nbytes, uint32_t fallback_fmt, bool clamp) {
     uint32_t idx = uint32_t(h);
     if (idx == 0u || idx >= objs.surf_cap) return uint4(0u);
     device const CudaSurfSlot& s = objs.surf[idx];
