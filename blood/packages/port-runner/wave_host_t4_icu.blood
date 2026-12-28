@@ -401,6 +401,7 @@ priv const W25_SHK_XMSG_NEXT: u64 = 0x2501_0010u64
 priv const W25_SHK_XMSG_SLOT: u64 = 0x2501_0011u64
 priv const W25_SHK_XMSG_QUEUE: u64 = 0x2501_0012u64
 priv const W25_SHK_XMSG_REPLY: u64 = 0x2501_0013u64
+priv const W25_XMSG_PAYLOAD_LEN: u64 = 40u64
 
 priv fn runner_query_user_default_lcid(
     h: RunnerHandle,
@@ -603,19 +604,23 @@ priv fn runner_is_sys32_builtin_dep(dep: str, tsv_builtins: Set<str>) -> bool {
         || tsv_builtins.contains(lo)
 }
 
-priv fn runner_xmsg_enqueue(
+priv fn runner_xmsg_enqueue_rc(
     owner_tid: u64,
     cur_tid: u64,
     move payload: Vec<u8>,
-) -> Option<u64> needs { RunnerHostServices, RunnerThreadLocal } {
-    let .Some(ctx) = wave_host_ctx_clone(RunnerThreadLocal.get_wave_ctx()) else { return .None }
+) -> (i32, u64) needs { RunnerHostServices, RunnerThreadLocal } {
+    let .Some(ctx) = wave_host_ctx_clone(RunnerThreadLocal.get_wave_ctx()) else {
+        return (port_wave_abi.WAVE_HOST_UNAVAILABLE, 0u64)
+    }
     defer close_wave_host_ctx(move ctx)
     let dh = shard_table_direct_handle(ctx.shards)
-    if dh == 0u64 { return .None }
-    let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return .None }
+    if dh == 0u64 { return (port_wave_abi.WAVE_HOST_UNAVAILABLE, 0u64) }
+    let .Some(sh) = port_wave_abi.shared_table_clone(dh) else {
+        return (port_wave_abi.WAVE_HOST_UNAVAILABLE, 0u64)
+    }
     defer port_wave_abi.shared_table_release(move sh)
-    let out: Option<u64> = sh.with { tbl =>
-        match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 10_000_000u64) {
+    let out: (i32, u64) = sh.with { tbl =>
+        match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, WAVE_SHARED_HANDLES_WAIT_NS) {
             .Claimed { lease, value } => {
                 let nk = wave_shared_handle_key(W25_SHK_XMSG_NEXT, 0u64)
                 let id: u64 = match value.entries.get_view(nk) {
@@ -625,21 +630,39 @@ priv fn runner_xmsg_enqueue(
                 let use_id = if id == 0u64 { 1u64 } else { id }
                 value.entries.insert(nk, WaveSharedHandleEntry { native_val: use_id, flags: 0u64, extra: [] })
                 let sk = wave_shared_handle_key(W25_SHK_XMSG_SLOT, use_id)
-                value.entries.insert(sk, WaveSharedHandleEntry { native_val: owner_tid, flags: cur_tid, extra: payload.clone() })
+                value.entries.insert(sk, WaveSharedHandleEntry {
+                    native_val: owner_tid
+                    flags: cur_tid
+                    extra: std.mem.replace(mut payload, [])
+                })
                 let qk = wave_shared_handle_key(W25_SHK_XMSG_QUEUE, owner_tid)
                 let qbuf = std.bytes.Bytes.new()
                 if value.entries.remove(qk.clone()) is .Some(qe) {
                     qbuf.push_bytes(qe.extra.view_of())
                 }
                 qbuf.push_u64_le(use_id)
-                value.entries.insert(qk, WaveSharedHandleEntry { native_val: 0u64, flags: 0u64, extra: std.bytes.Bytes.into_vec(move qbuf) })
+                value.entries.insert(qk, WaveSharedHandleEntry {
+                    native_val: 0u64
+                    flags: 0u64
+                    extra: std.bytes.Bytes.into_vec(move qbuf)
+                })
                 tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
-                .Some(use_id)
+                (port_wave_abi.WAVE_HOST_OK, use_id)
             }
-            .Reentrant | .Contended | .Invalid => .None
+            .Reentrant | .Contended => (port_wave_abi.WAVE_HOST_BUSY_REENTRANT, 0u64)
+            .Invalid => (port_wave_abi.WAVE_HOST_UNAVAILABLE, 0u64)
         }
     }
     out
+}
+
+priv fn runner_xmsg_enqueue(
+    owner_tid: u64,
+    cur_tid: u64,
+    move payload: Vec<u8>,
+) -> Option<u64> needs { RunnerHostServices, RunnerThreadLocal } {
+    let (rc, id) = runner_xmsg_enqueue_rc(owner_tid, cur_tid, move payload)
+    if rc == port_wave_abi.WAVE_HOST_OK { .Some(id) } else { .None }
 }
 
 priv fn runner_try_xthread_send_message(
