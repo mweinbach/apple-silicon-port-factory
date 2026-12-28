@@ -389,7 +389,7 @@ priv fn dispatch_ngx_export(
                     UpscalerBackendHook.create_spatial(cdesc)
                 }
                 NVSDK_NGX_FEATURE_RAY_RECONSTRUCTION => UpscalerBackendHook.create_temporal_denoised(cdesc)
-                NVSDK_NGX_FEATURE_FRAME_GENERATION => UpscalerBackendHook.create_frame_interp(cdesc)
+                NVSDK_NGX_FEATURE_FRAME_GENERATION => .Ok(0u64)
                 _ => .Err(E_NOTIMPL)
             }
             let .Ok(bh) = created else { return NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_SUPPORTED }
@@ -446,19 +446,29 @@ priv fn dispatch_ngx_export(
             let pb = take_ngx_param(mut state, pslot.body_idx)
             let rw = ngx_param_get_i64(pb, "DLSS.Render.Subrect.Dimensions.Width", f.width.to_i64()).cast_unsigned().to_u32()
             let rh = ngx_param_get_i64(pb, "DLSS.Render.Subrect.Dimensions.Height", f.height.to_i64()).cast_unsigned().to_u32()
+            let is_fg = f.feature_id == NVSDK_NGX_FEATURE_FRAME_GENERATION
+            let color_va = ngx_param_get_ptr(pb, "Color")
+            if is_fg && color_va == 0u64 { color_va = ngx_param_get_ptr(pb, "HUDLessColor") }
+            let depth_va = ngx_param_get_ptr(pb, "Depth")
+            let motion_va = ngx_param_get_ptr(pb, "MotionVectors")
+            let output_va = ngx_param_get_ptr(pb, "Output")
+            let prev_color_va = if is_fg { ngx_param_get_ptr(pb, "PrevColor") } else { 0u64 }
+            let ui_color_va = if is_fg { ngx_param_get_ptr(pb, "UI") } else { 0u64 }
             let eval = UpscalerEvalDesc {
                 context_id: f.guest_handle_va
                 cmd_list_va: args.rcx
-                color_va: ngx_param_get_ptr(pb, "Color")
-                depth_va: ngx_param_get_ptr(pb, "Depth")
-                motion_va: ngx_param_get_ptr(pb, "MotionVectors")
+                color_va
+                depth_va
+                motion_va
                 exposure_va: ngx_param_get_ptr(pb, "ExposureTexture")
                 reactive_va: ngx_param_get_ptr(pb, "DLSS.Input.Bias.Current.Color.Mask")
-                output_va: ngx_param_get_ptr(pb, "Output")
+                output_va
                 diffuse_albedo_va: ngx_param_get_ptr(pb, "DiffuseAlbedo")
                 specular_albedo_va: ngx_param_get_ptr(pb, "SpecularAlbedo")
                 normal_va: ngx_param_get_ptr(pb, "Normals")
                 roughness_va: ngx_param_get_ptr(pb, "Roughness")
+                prev_color_va
+                ui_color_va
                 render_width: rw
                 render_height: rh
                 output_width: f.out_width
@@ -477,8 +487,41 @@ priv fn dispatch_ngx_export(
                 ..UpscalerEvalDesc.default()
             }
             put_ngx_param(mut state, pslot.body_idx, move pb)
-            if UpscalerBackendHook.evaluate(f.backend_handle, eval) >= 0i32 {
+            let bh = f.backend_handle
+            if bh == 0u64 && is_fg {
+                let fi_flags = (if eval.depth_reversed { UPSCALER_FLAG_DEPTH_REVERSED } else { 0u32 })
+                    | (if prev_color_va == 0u64 { UPSCALER_FLAG_INTERNAL_HISTORY } else { 0u32 })
+                let fi_desc = UpscalerCreateDesc {
+                    input_width: rw
+                    input_height: rh
+                    output_width: if f.out_width != 0u32 { f.out_width } else { rw }
+                    output_height: if f.out_height != 0u32 { f.out_height } else { rh }
+                    color_format: UpscalerBackendHook.resource_dxgi_format(color_va)
+                    depth_format: UpscalerBackendHook.resource_dxgi_format(depth_va)
+                    motion_format: UpscalerBackendHook.resource_dxgi_format(motion_va)
+                    output_format: UpscalerBackendHook.resource_dxgi_format(output_va)
+                    ui_format: UpscalerBackendHook.resource_dxgi_format(ui_color_va)
+                    flags: fi_flags
+                    device_va: state.ngx_device_va
+                    ..UpscalerCreateDesc.default()
+                }
+                match UpscalerBackendHook.create_frame_interp(fi_desc) {
+                    .Ok(nh) => {
+                        bh = nh
+                        state.ngx_features[found_idx].backend_handle = nh
+                    }
+                    .Err(hr) => return if hr == E_INVALIDARG {
+                        NVSDK_NGX_RESULT_FAIL_INVALID_PARAMETER
+                    } else {
+                        NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_SUPPORTED
+                    }
+                }
+            }
+            let hr = UpscalerBackendHook.evaluate(bh, eval)
+            if hr >= 0i32 {
                 NVSDK_NGX_RESULT_SUCCESS
+            } else if hr == E_INVALIDARG {
+                NVSDK_NGX_RESULT_FAIL_INVALID_PARAMETER
             } else {
                 NVSDK_NGX_RESULT_FAIL_PLATFORM_ERROR
             }

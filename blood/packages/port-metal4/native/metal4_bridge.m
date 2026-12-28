@@ -8257,6 +8257,14 @@ uint32_t aspf_darwin_logical_cpu_count(void) {
     }
 }
 
+int32_t aspf_darwin_is_ios(void) {
+#if !TARGET_OS_OSX && TARGET_OS_IPHONE
+    return 1;
+#else
+    return 0;
+#endif
+}
+
 // --- MTLDevice capability & timestamp calibration queries ---
 
 int32_t aspf_mtl_device_sample_timestamps(aspf_mtl_t dev_h, uint64_t *out_cpu, uint64_t *out_gpu) {

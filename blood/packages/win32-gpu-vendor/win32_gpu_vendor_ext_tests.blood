@@ -1915,3 +1915,137 @@ test "ffx resolves resource dxgi formats and falls back temporal to spatial" {
         st3.destroy()
     }
 }
+
+priv layer MockFrameInterpProbe(log_va: u64): UpscalerBackendHook needs { port_guest_mem.GuestMemSys } {
+    fn is_available(mode: UpscalerMode) -> bool { mode is .FrameInterp | .Temporal }
+    fn create_spatial(_desc: UpscalerCreateDesc) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn create_temporal(_desc: UpscalerCreateDesc) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn create_temporal_denoised(_desc: UpscalerCreateDesc) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn create_frame_interp(desc: UpscalerCreateDesc) -> Result<u64, i32> {
+        let n = (guest_rd_u32(log_va + 0u64) ?? 0u32) + 1u32
+        let _ = guest_wr_u32(log_va + 0u64, n)
+        let _ = guest_wr_u32(log_va + 4u64, desc.color_format)
+        let _ = guest_wr_u32(log_va + 8u64, desc.depth_format)
+        let _ = guest_wr_u32(log_va + 12u64, desc.motion_format)
+        let _ = guest_wr_u32(log_va + 16u64, desc.output_format)
+        let _ = guest_wr_u32(log_va + 20u64, desc.ui_format)
+        let _ = guest_wr_u32(log_va + 24u64, desc.flags)
+        let _ = guest_wr_u32(log_va + 28u64, desc.input_width)
+        let _ = guest_wr_u32(log_va + 32u64, desc.output_width)
+        if desc.color_format == 0u32 { .Err(E_INVALIDARG) } else { .Ok(MOCK_HANDLE_FRAME_INTERP) }
+    }
+    fn destroy(_handle: u64) {
+        let n = (guest_rd_u32(log_va + 36u64) ?? 0u32) + 1u32
+        let _ = guest_wr_u32(log_va + 36u64, n)
+    }
+    fn evaluate(handle: u64, desc: UpscalerEvalDesc) -> i32 {
+        if handle != MOCK_HANDLE_FRAME_INTERP { return E_INVALIDARG }
+        let _ = guest_wr_u64(log_va + 40u64, desc.color_va)
+        let _ = guest_wr_u64(log_va + 48u64, desc.prev_color_va)
+        let _ = guest_wr_u32(log_va + 56u64, desc.near_plane_bits)
+        let _ = guest_wr_u32(log_va + 60u64, desc.fov_y_deg_bits)
+        S_OK
+    }
+    fn generate_reactive_mask(_desc: UpscalerReactiveMaskDesc) -> i32 { E_NOTIMPL }
+    fn resource_dxgi_format(resource_va: u64) -> u32 {
+        if resource_va == 0xC100u64 || resource_va == 0xC200u64 { 10u32 }
+        else if resource_va == 0xD100u64 { 40u32 }
+        else if resource_va == 0xE100u64 { 34u32 }
+        else if resource_va == 0xF100u64 { 28u32 }
+        else { 0u32 }
+    }
+}
+
+test "w27_frame_interp_streamline_and_ngx_formats" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.MemFs,
+        DStorageGpuCopyHook.Unsupported,
+        DStorageCodecHook.Unsupported,
+        DStorageSyncHook.Unsupported,
+        D3dForwardHook.Unsupported,
+        DmlBufferHook.Unsupported,
+    } {
+        let .Some((page, plen)) = alloc_rw_page(4096u64) else { assert false; return }
+        defer { let _ = (try port_guest_mem.vm_free(page, plen)).is_ok() }
+        let _ = guest_zero(page, plen)
+        let log_va = page + 0x000u64
+        let tags_va = page + 0x100u64
+        let res_base = page + 0x300u64
+        let consts_va = page + 0x600u64
+        let key_va = page + 0x800u64
+        let out_va = page + 0x900u64
+        provide { MockFrameInterpProbe(log_va) } {
+            // Streamline DLSS-G resolves formats, prefers hudless color, forwards camera params, and sets INTERNAL_HISTORY.
+            let st = GpuVendorState.new()
+            let tok = page + 0xB00u64
+            let _ = guest_wr_u64(res_base + 0x028u64, 0xC100u64)
+            let _ = guest_wr_u32(res_base + 0x044u64, 1920u32)
+            let _ = guest_wr_u32(res_base + 0x048u64, 1080u32)
+            let _ = guest_wr_u64(res_base + 0x078u64, 0xD100u64)
+            let _ = guest_wr_u32(res_base + 0x094u64, 1280u32)
+            let _ = guest_wr_u32(res_base + 0x098u64, 720u32)
+            let _ = guest_wr_u64(res_base + 0x0C8u64, 0xE100u64)
+            let _ = guest_wr_u64(res_base + 0x118u64, 0xC200u64)
+            let _ = guest_wr_u32(res_base + 0x134u64, 1920u32)
+            let _ = guest_wr_u32(res_base + 0x138u64, 1080u32)
+            let _ = guest_wr_u64(res_base + 0x168u64, 0xF100u64)
+            let _ = guest_wr_u64(tags_va + 0x020u64, res_base + 0x000u64)
+            let _ = guest_wr_u32(tags_va + 0x028u64, SL_BUF_HUDLESS_COLOR)
+            let _ = guest_wr_u64(tags_va + 0x060u64, res_base + 0x050u64)
+            let _ = guest_wr_u32(tags_va + 0x068u64, SL_BUF_DEPTH)
+            let _ = guest_wr_u64(tags_va + 0x0A0u64, res_base + 0x0A0u64)
+            let _ = guest_wr_u32(tags_va + 0x0A8u64, SL_BUF_MOTION_VECTORS)
+            let _ = guest_wr_u64(tags_va + 0x0E0u64, res_base + 0x0F0u64)
+            let _ = guest_wr_u32(tags_va + 0x0E8u64, SL_BUF_SCALING_OUTPUT_COLOR)
+            let _ = guest_wr_u64(tags_va + 0x120u64, res_base + 0x140u64)
+            let _ = guest_wr_u32(tags_va + 0x128u64, SL_BUF_UI_COLOR_AND_ALPHA)
+            assert sl_set_tag(mut st, 0u64, tags_va, 5u32, 0x9000u64) == SL_RESULT_OK
+            let near_b = std.f32.to_bits(0.25f32)
+            let fov_b = std.f32.to_bits(75.0f32)
+            let _ = guest_wr_u32(consts_va + 0x1A8u64, near_b)
+            let _ = guest_wr_u32(consts_va + 0x1B0u64, fov_b)
+            assert sl_set_constants(mut st, consts_va, tok, 0u64) == SL_RESULT_OK
+            assert sl_evaluate_feature(mut st, SL_FEATURE_DLSS_G, tok, 0u64, 0u32, 0x9000u64) == SL_RESULT_OK
+            assert (guest_rd_u32(log_va + 0u64) ?? 0u32) == 1u32
+            assert (guest_rd_u32(log_va + 4u64) ?? 0u32) == 10u32
+            assert (guest_rd_u32(log_va + 8u64) ?? 0u32) == 40u32
+            assert (guest_rd_u32(log_va + 12u64) ?? 0u32) == 34u32
+            assert (guest_rd_u32(log_va + 16u64) ?? 0u32) == 10u32
+            assert (guest_rd_u32(log_va + 20u64) ?? 0u32) == 28u32
+            assert ((guest_rd_u32(log_va + 24u64) ?? 0u32) & UPSCALER_FLAG_INTERNAL_HISTORY) != 0u32
+            assert (guest_rd_u32(log_va + 28u64) ?? 0u32) == 1280u32
+            assert (guest_rd_u32(log_va + 32u64) ?? 0u32) == 1920u32
+            assert (guest_rd_u64(log_va + 40u64) ?? 0u64) == 0xC100u64
+            assert (guest_rd_u64(log_va + 48u64) ?? 0u64) == 0u64
+            assert (guest_rd_u32(log_va + 56u64) ?? 0u32) == near_b
+            assert (guest_rd_u32(log_va + 60u64) ?? 0u32) == fov_b
+            assert sl_shutdown(mut st) == SL_RESULT_OK
+            assert (guest_rd_u32(log_va + 36u64) ?? 0u32) == 1u32
+            st.destroy()
+
+            // NGX Frame Generation lazily creates backend handle on EvaluateFeature and destroys it on ReleaseFeature.
+            let _ = guest_zero(log_va, 64u64)
+            let st2 = GpuVendorState.new()
+            assert ext_call_exp(mut st2, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_Init", Win64Args.from_host_call(1, 0, 0xD000u64, 0, 0)) == 1u64
+            assert ext_call_exp(mut st2, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_AllocateParameters", Win64Args.from_host_call(out_va, 0, 0, 0, 0)) == 1u64
+            let p = guest_rd_u64(out_va) ?? 0u64
+            write_cstr(key_va, "Width"); let _ = ext_call_vtbl(mut st2, p, 4u32, Win64Args.from_host_call(p, key_va, 1280, 0, 0))
+            write_cstr(key_va, "Height"); let _ = ext_call_vtbl(mut st2, p, 4u32, Win64Args.from_host_call(p, key_va, 720, 0, 0))
+            assert ext_call_exp(mut st2, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_CreateFeature", Win64Args.from_host_call(0x9000u64, NVSDK_NGX_FEATURE_FRAME_GENERATION.to_u64(), p, out_va, 0)) == 1u64
+            let feat = guest_rd_u64(out_va) ?? 0u64
+            assert feat != 0u64 && (guest_rd_u32(log_va + 0u64) ?? 0u32) == 0u32
+            write_cstr(key_va, "HUDLessColor"); let _ = ext_call_vtbl(mut st2, p, 2u32, Win64Args.from_host_call(p, key_va, 0xC100u64, 0, 0))
+            write_cstr(key_va, "Depth"); let _ = ext_call_vtbl(mut st2, p, 2u32, Win64Args.from_host_call(p, key_va, 0xD100u64, 0, 0))
+            write_cstr(key_va, "MotionVectors"); let _ = ext_call_vtbl(mut st2, p, 2u32, Win64Args.from_host_call(p, key_va, 0xE100u64, 0, 0))
+            write_cstr(key_va, "Output"); let _ = ext_call_vtbl(mut st2, p, 2u32, Win64Args.from_host_call(p, key_va, 0xC200u64, 0, 0))
+            assert ext_call_exp(mut st2, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_EvaluateFeature", Win64Args.from_host_call(0x9000u64, feat, p, 0, 0)) == 1u64
+            assert (guest_rd_u32(log_va + 0u64) ?? 0u32) == 1u32
+            assert (guest_rd_u32(log_va + 4u64) ?? 0u32) == 10u32
+            assert ((guest_rd_u32(log_va + 24u64) ?? 0u32) & UPSCALER_FLAG_INTERNAL_HISTORY) != 0u32
+            assert ext_call_exp(mut st2, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_ReleaseFeature", Win64Args.from_host_call(feat, 0, 0, 0, 0)) == 1u64
+            assert (guest_rd_u32(log_va + 36u64) ?? 0u32) == 1u32
+            st2.destroy()
+        }
+    }
+}

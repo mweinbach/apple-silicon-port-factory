@@ -8,15 +8,26 @@ priv const UPSCALER_MODE_OFF: u8 = 0u8
 priv const UPSCALER_MODE_SPATIAL: u8 = 1u8
 priv const UPSCALER_MODE_TEMPORAL: u8 = 2u8
 
+@derive(Copy, Eq)
+priv struct FrameInterpMeta {
+    internal_history: bool
+    has_ui: bool
+    first_eval: bool
+    out_w: u32
+    out_h: u32
+}
+
 priv struct UpscalerTable {
     next_id: u64
     scalers: Map<u64, d3d12_extras.MetalFxScaler>
+    fi_meta: Map<u64, FrameInterpMeta>
 }
 
 priv fn new_upscaler_table() -> UpscalerTable {
     UpscalerTable {
         next_id: 1u64
         scalers: Map.new()
+        fi_meta: Map.new()
     }
 }
 
@@ -29,6 +40,7 @@ priv fn destroy_upscaler_table(
         keys.push(k)
     }
     for k in keys {
+        let _ = tbl.fi_meta.remove(k)
         if tbl.scalers.remove(k) is .Some(sc) {
             let s = sc
             s.destroy(mut dev)
@@ -332,13 +344,36 @@ priv layer RunnerDStorageSyncHook(
     }
 }
 
-priv fn insert_upscaler_handle(ext: ExtHandle, sc: d3d12_extras.MetalFxScaler) -> u64 {
+priv fn insert_upscaler_handle(
+    ext: ExtHandle,
+    sc: d3d12_extras.MetalFxScaler,
+    fi_meta: Option<FrameInterpMeta>,
+) -> u64 {
     with_upscalers_ext(ext) { mut tbl =>
         let id = tbl.next_id
         tbl.next_id = if id == std.u64.MAX { 1u64 } else { id + 1u64 }
         tbl.scalers.insert(id, sc)
+        if fi_meta is .Some(fm) { tbl.fi_meta.insert(id, fm) }
         id
     }
+}
+
+priv fn extras_err_to_hr(e: d3d12_extras.ExtrasError) -> i32 {
+    match e {
+        .InvalidArg { .. } | .OutOfBounds { .. } => win32_abi_core.E_INVALIDARG
+        .Unsupported { .. } | .UnsupportedBridge(_) => win32_abi_core.E_NOTIMPL
+        _ => win32_abi_core.E_FAIL
+    }
+}
+
+priv fn sanitize_pos_f32(bits: u32, fallback: f32) -> f32 {
+    let v = std.f32.from_bits(bits)
+    if std.f32.is_finite(v) && v > 0.0f32 { v } else { fallback }
+}
+
+priv fn sanitize_finite_f32(bits: u32, fallback: f32) -> f32 {
+    let v = std.f32.from_bits(bits)
+    if std.f32.is_finite(v) { v } else { fallback }
 }
 
 priv fn build_spatial_scaler_desc(
@@ -433,6 +468,8 @@ priv fn create_upscaler_with_desc(
     let depth_fmt = dxgi_to_mtl_format(d.depth_format, true)
     let motion_fmt = dxgi_to_mtl_format(d.motion_format, false)
     let out_fmt = dxgi_to_mtl_format(d.output_format, false)
+    let ui_fmt = dxgi_to_mtl_format(d.ui_format, false)
+    let fi_internal = (d.flags & win32_gpu_vendor.UPSCALER_FLAG_INTERNAL_HISTORY) != 0u32
     let allow_spatial_fallback = mode is .Temporal
     let desc_opt: Option<d3d12_extras.MetalFxScalerDesc> = match mode {
         .Spatial => .Some(build_spatial_scaler_desc(d, color_fmt, out_fmt))
@@ -452,7 +489,25 @@ priv fn create_upscaler_with_desc(
                 roughness_format: port_metal4.PIXEL_FORMAT_R16_FLOAT
             }))
         }
-        .FrameInterp => .None
+        .FrameInterp => if policy == UPSCALER_MODE_SPATIAL {
+            .None
+        } else {
+            .Some(.FrameInterpolator {
+                desc: d3d12_extras.FrameInterpolatorDesc {
+                    input_width: d.input_width
+                    input_height: d.input_height
+                    output_width: d.output_width
+                    output_height: d.output_height
+                    color_format: color_fmt
+                    depth_format: depth_fmt
+                    motion_format: motion_fmt
+                    output_format: out_fmt
+                    ui_texture_format: ui_fmt
+                    internal_history: fi_internal
+                }
+                scaler: port_metal4.MtlHandle.null()
+            })
+        }
     }
     let created: Result<d3d12_extras.MetalFxScaler, i32> = match move desc_opt {
         .Some(md) => match win32_d3d12_com.with_backend_mut(mut st.backend, { mut be =>
@@ -463,10 +518,10 @@ priv fn create_upscaler_with_desc(
                     let sdesc = build_spatial_scaler_desc(d, color_fmt, out_fmt)
                     match (try d3d12_extras.create_metalfx_scaler(mut be.dev, compiler, sdesc)) {
                         .Ok(sc) => Result.Ok(sc)
-                        .Err(_) => Result.Err(win32_abi_core.E_FAIL)
+                        .Err(e) => Result.Err(extras_err_to_hr(e))
                     }
                 }
-                .Err(_) => Result.Err(win32_abi_core.E_FAIL)
+                .Err(e) => Result.Err(extras_err_to_hr(e))
             }
         }) {
             .Some(r) => r
@@ -476,7 +531,15 @@ priv fn create_upscaler_with_desc(
     }
     put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
     match created {
-        .Ok(sc) => .Ok(insert_upscaler_handle(ext, sc))
+        .Ok(sc) => {
+            let fm: Option<FrameInterpMeta> = if sc is .FrameInterpolator(_) {
+                .Some(FrameInterpMeta {
+                    internal_history: fi_internal, has_ui: ui_fmt != 0u32,
+                    first_eval: true, out_w: d.output_width, out_h: d.output_height,
+                })
+            } else { .None }
+            .Ok(insert_upscaler_handle(ext, sc, fm))
+        }
         .Err(hr) => .Err(hr)
     }
 }
@@ -486,9 +549,10 @@ priv fn evaluate_upscaler_handle(
     handle: u64,
     desc: win32_gpu_vendor.UpscalerEvalDesc,
 ) -> i32 needs { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi } {
-    let .Some(sc) = with_upscalers_ext(ext, { mut tbl => tbl.scalers.lookup(handle) }) else {
-        return win32_abi_core.E_INVALIDARG
+    let (sc_opt, fm_opt) = with_upscalers_ext(ext) { mut tbl =>
+        (tbl.scalers.lookup(handle), tbl.fi_meta.lookup(handle))
     }
+    let .Some(sc) = sc_opt else { return win32_abi_core.E_INVALIDARG }
     let .Some(st) = try_take_ready_d3d12_com(ext) else { return win32_abi_core.E_FAIL }
     let .Some(cmd_id) = resolve_d3d12_cmdlist_id(st, desc.cmd_list_va) else {
         put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
@@ -569,9 +633,64 @@ priv fn evaluate_upscaler_handle(
                 }
             }) ?? win32_abi_core.E_FAIL
         }
-        .FrameInterpolator(_) => win32_abi_core.E_NOTIMPL
+        .FrameInterpolator(_) => {
+            let meta = fm_opt ?? FrameInterpMeta {
+                internal_history: false, has_ui: false, first_eval: true, out_w: desc.output_width, out_h: desc.output_height,
+            }
+            let c_tex = resolve_d3d12_mtl_tex_st(st, desc.color_va)
+            let d_tex = resolve_d3d12_mtl_tex_st(st, desc.depth_va)
+            let m_tex = resolve_d3d12_mtl_tex_st(st, desc.motion_va)
+            let o_tex = resolve_d3d12_mtl_tex_st(st, desc.output_va)
+            let p_tex = if meta.internal_history {
+                port_metal4.Texture.null()
+            } else {
+                resolve_d3d12_mtl_tex_st(st, desc.prev_color_va)
+            }
+            if c_tex.is_null() || d_tex.is_null() || m_tex.is_null() || o_tex.is_null()
+                || (!meta.internal_history && p_tex.is_null())
+            {
+                win32_abi_core.E_INVALIDARG
+            } else {
+                let ui_tex = if meta.has_ui { resolve_d3d12_mtl_tex_st(st, desc.ui_color_va) } else { port_metal4.Texture.null() }
+                let aw = if desc.output_width > 0u32 { desc.output_width } else { meta.out_w }
+                let ah = if desc.output_height > 0u32 { desc.output_height } else { meta.out_h }
+                let def_aspect = if aw > 0u32 && ah > 0u32 { aw.to_f32() / ah.to_f32() } else { 16.0f32 / 9.0f32 }
+                let enc = port_metal4.FrameInterpolatorEncode.basic(
+                    c_tex, p_tex, d_tex, m_tex, o_tex,
+                    sanitize_pos_f32(desc.delta_time_bits, 1.0f32 / 60.0f32),
+                    sanitize_pos_f32(desc.aspect_ratio_bits, def_aspect),
+                )
+                let near_p = sanitize_pos_f32(desc.near_plane_bits, 0.1f32)
+                let far_raw = sanitize_pos_f32(desc.far_plane_bits, 1000.0f32)
+                let fov_raw = sanitize_pos_f32(desc.fov_y_deg_bits, 60.0f32)
+                enc.ui_tex = ui_tex
+                enc.near_plane = near_p
+                enc.far_plane = if far_raw != near_p { far_raw } else if near_p == 1000.0f32 { 2000.0f32 } else { 1000.0f32 }
+                enc.field_of_view_deg = if fov_raw < 180.0f32 { fov_raw } else { 60.0f32 }
+                enc.jitter_offset_x = sanitize_finite_f32(desc.jitter_x_bits, 0.0f32)
+                enc.jitter_offset_y = sanitize_finite_f32(desc.jitter_y_bits, 0.0f32)
+                enc.motion_vector_scale_x = sanitize_finite_f32(desc.mv_scale_x_bits, 1.0f32)
+                enc.motion_vector_scale_y = sanitize_finite_f32(desc.mv_scale_y_bits, 1.0f32)
+                enc.flags = (if desc.reset || meta.first_eval { port_metal4.FX_INTERP_ENC_RESET_HISTORY } else { 0u32 })
+                    | (if desc.depth_reversed { port_metal4.FX_INTERP_ENC_DEPTH_REVERSED } else { 0u32 })
+                    | (if meta.has_ui && !ui_tex.is_null() && desc.ui_composited { port_metal4.FX_INTERP_ENC_UI_COMPOSITED } else { 0u32 })
+                win32_d3d12_com.with_backend_mut(mut st.backend, { mut be =>
+                    match (try sc.encode_frame_interpolator(mut be.cmd, be.dev, cmd_id, enc)) {
+                        .Ok(_) => win32_abi_core.S_OK
+                        .Err(e) => extras_err_to_hr(e)
+                    }
+                }) ?? win32_abi_core.E_FAIL
+            }
+        }
     }
     put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+    if hr >= 0i32 && sc is .FrameInterpolator(_) {
+        with_upscalers_ext(ext) { mut tbl =>
+            if tbl.fi_meta.lookup(handle) is .Some(fm) && fm.first_eval {
+                tbl.fi_meta.insert(handle, FrameInterpMeta { first_eval: false, ..fm })
+            }
+        }
+    }
     hr
 }
 
@@ -595,7 +714,9 @@ priv layer RunnerUpscalerBackendHook(
             .TemporalDenoised => if policy == UPSCALER_MODE_SPATIAL { false } else {
                 (try d3d12_extras.device_supports_temporal_denoised_scaler(dev)).ok() ?? false
             }
-            .FrameInterp => false
+            .FrameInterp => if policy == UPSCALER_MODE_SPATIAL { false } else {
+                (try d3d12_extras.device_supports_frame_interpolator(dev)).ok() ?? false
+            }
         }
     }
 
@@ -611,12 +732,15 @@ priv layer RunnerUpscalerBackendHook(
         create_upscaler_with_desc(h, ext, .TemporalDenoised, desc)
     }
 
-    fn create_frame_interp(_desc: win32_gpu_vendor.UpscalerCreateDesc) -> Result<u64, i32> {
-        .Err(win32_abi_core.E_NOTIMPL)
+    fn create_frame_interp(desc: win32_gpu_vendor.UpscalerCreateDesc) -> Result<u64, i32> {
+        create_upscaler_with_desc(h, ext, .FrameInterp, desc)
     }
 
     fn destroy(handle: u64) {
-        let sc_opt = with_upscalers_ext(ext) { mut tbl => tbl.scalers.remove(handle) }
+        let sc_opt = with_upscalers_ext(ext) { mut tbl =>
+            let _ = tbl.fi_meta.remove(handle)
+            tbl.scalers.remove(handle)
+        }
         if sc_opt is .Some(sc) {
             if (try d3d12_resources.D3d12Device.open_shared()) is .Ok(dev) {
                 let s = sc

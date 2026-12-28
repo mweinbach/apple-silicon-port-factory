@@ -35,6 +35,7 @@ pub struct StageCache {
     priv cache_only: bool
     priv cache_only_override: Option<bool>
     priv stage_compiler_box: u64
+    priv prefer_online_over_rw_disk: bool
     pub hits: u64
     pub misses: u64
     pub disk_hits: u64
@@ -66,6 +67,7 @@ pub fn StageCache.new() -> StageCache {
         cache_only: false
         cache_only_override: .None
         stage_compiler_box: 0u64
+        prefer_online_over_rw_disk: false
         hits: 0u64
         misses: 0u64
         disk_hits: 0u64
@@ -95,6 +97,7 @@ pub fn StageCache.set_stage_cache_dirs(
 ) {
     c.rw_dir = normalize_opt_dir(rw_dir)
     c.fallback_dir = normalize_opt_dir(fallback_dir)
+    c.prefer_online_over_rw_disk = false
 }
 
 /// Snapshot of Tier-1 `StageCache` initialization state and counters (48 B, `Copy`).
@@ -236,10 +239,46 @@ priv fn ensure_stage_coord(
     metal_core.clone_shared_box<StageCoord>(c.coord_box)
 }
 
+/// Minimum and maximum default concurrent cold `MTL4Compiler` jobs on desktop hosts.
+pub const DEFAULT_MIN_COMPILE_CONCURRENCY: u64 = 6u64
+pub const DEFAULT_MAX_COMPILE_CONCURRENCY: u64 = 16u64
+
+/// Default incremental Tier-2 archive flush threshold on desktop hosts (iOS
+/// retains `metal_core.pipeline.DEFAULT_PSO_FLUSH_THRESHOLD` to bound memory;
+/// 128 cuts `compile_lock` write-lock flush barriers 4x during bulk warming).
+pub const DEFAULT_DESKTOP_FLUSH_THRESHOLD: u64 = 128u64
+
+/// Compute the default compile concurrency bound: `1` on iOS (matching Rust
+/// `CompileLimiter` to avoid Jetsam spikes), else `clamp(cpus / 2, 6, 16)`.
+pub fn default_compile_concurrency_for(cpu_count: u32, is_ios: bool) -> u64 {
+    if is_ios {
+        return 1u64
+    }
+    let half = (cpu_count / 2u32).to_u64()
+    if half < DEFAULT_MIN_COMPILE_CONCURRENCY {
+        DEFAULT_MIN_COMPILE_CONCURRENCY
+    } else if half > DEFAULT_MAX_COMPILE_CONCURRENCY {
+        DEFAULT_MAX_COMPILE_CONCURRENCY
+    } else {
+        half
+    }
+}
+
+/// Resolve compile concurrency from `PORT_MAX_PSO_COMPILES` (`0` = unlimited),
+/// falling back to `default_compile_concurrency_for(logical_cpu_count(), is_ios())`.
+pub fn resolve_compile_concurrency() -> u64 needs { port_metal4.Metal4Ffi, std.sys.Env } {
+    if std.sys.Env.var(metal_core.pipeline.ENV_MAX_PSO_COMPILES) is .Some(raw) {
+        if metal_core.parse_u64_opt(raw) is .Some(v) {
+            return v
+        }
+    }
+    default_compile_concurrency_for(port_metal4.logical_cpu_count(), port_metal4.is_ios())
+}
+
 priv fn get_stage_coord(
     cache: std.sync.Shared<std.sync.Mutex<StageCache>>,
 ) -> Option<std.sync.Shared<StageCoord>> needs { port_metal4.Metal4Ffi } {
-    let default_lim = metal_core.pipeline.default_compile_concurrency(port_metal4.logical_cpu_count())
+    let default_lim = default_compile_concurrency_for(port_metal4.logical_cpu_count(), port_metal4.is_ios())
     std.sync.Shared.with_mutex(cache) { mut c => ensure_stage_coord(mut c, default_lim) }
 }
 
@@ -373,6 +412,26 @@ pub fn load_stage_library_from_disk(
     .None
 }
 
+priv fn load_stage_library_from_disk_tagged(
+    dev: port_metal4.Device,
+    rw_dir: Option<str>,
+    fallback_dir: Option<str>,
+    key: shader_types.Hash128,
+) -> Option<(port_metal4.Library, bool)> needs { port_metal4.Metal4Ffi } {
+    if dev.is_null() { return .None }
+    if rw_dir.is_some() {
+        if load_stage_library_from_disk(dev, rw_dir, .None, key) is .Some(lib) {
+            return .Some((lib, true))
+        }
+    }
+    if fallback_dir.is_some() {
+        if load_stage_library_from_disk(dev, .None, fallback_dir, key) is .Some(lib) {
+            return .Some((lib, false))
+        }
+    }
+    .None
+}
+
 /// Load a precompiled `MTLLibrary` via bounded nofollow read + `newLibraryWithData:`.
 pub fn load_stage_library_from_disk_bytes(
     dev: port_metal4.Device,
@@ -492,6 +551,15 @@ pub fn ensure_pso_disk_cache(
     let cache = try { metal_core.pipeline.ensure_pso_disk_cache(dev, root_dir, fallback_root)? } catch {
         e => fail err_from_core(e)
     }
+    if metal_core.pipeline.global_compile_concurrency().is_none() {
+        let target = resolve_compile_concurrency()
+        if cache.compile_concurrency() != target {
+            cache.set_compile_concurrency(target)
+        }
+    }
+    if !port_metal4.is_ios() {
+        cache.set_flush_threshold(DEFAULT_DESKTOP_FLUSH_THRESHOLD)
+    }
     let (cur_rw, cur_fb) = metal_core.pipeline.global_stage_cache_dirs()
     if cur_rw.is_none() && cur_fb.is_none() {
         let rw_stage = cache.dir().map { move d => default_stage_cache_dir_from_pso_dir(d) }
@@ -598,6 +666,7 @@ priv fn clone_compiled_stage_retained(s: CompiledStage) -> CompiledStage needs {
         dxbc_translation: s.dxbc_translation.clone()
         dxbc_decl_threadgroup: s.dxbc_decl_threadgroup
         dxil_numthreads: s.dxil_numthreads
+        from_rw_disk: s.from_rw_disk
     }
 }
 
@@ -922,6 +991,160 @@ priv fn with_stage_compile_gate<R>(
     with_stage_compile_gate_ex(stage_cache, false, f)?
 }
 
+priv fn is_sync_stage_compiler_box(sc_box: u64) -> bool {
+    sc_box != 0u64 && metal_core.pipeline.stage_compiler_box_is_sync(sc_box)
+}
+
+priv fn is_archive_miss_err(e: PipelineError) -> bool {
+    match e {
+        .Unavailable { message } => message.contains("archive-only mode")
+        _ => false
+    }
+}
+
+priv fn should_reconcile_rw_disk(
+    warm_pso: bool,
+    cache_only: bool,
+    has_rw_disk_stage: bool,
+    stage_cache: std.sync.Shared<std.sync.Mutex<StageCache>>,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !warm_pso || cache_only || !has_rw_disk_stage || metal_core.pipeline.is_archive_only_mode() {
+        return false
+    }
+    std.sync.Shared.with_mutex(stage_cache) { mut c =>
+        !c.cache_only && !is_sync_stage_compiler_box(c.stage_compiler_box)
+    }
+}
+
+/// Mark Tier-1 read-write `.metallib` entries as producer-mismatched against
+/// the loaded Tier-2 `MTL4Archive` (e.g. background `.Async` offline `metal`
+/// output paired with an archive built online via `MTL4Compiler`), bypass
+/// `rw_dir` for the remainder of this `StageCache` lifetime, and evict cached
+/// `from_rw_disk` entries (releasing their `MTLLibrary` handles outside the
+/// mutex).
+priv fn mark_rw_disk_mismatched_and_evict(
+    stage_cache: std.sync.Shared<std.sync.Mutex<StageCache>>,
+) -> u64 needs { port_metal4.Metal4Ffi } {
+    let evicted: Vec<port_metal4.Library> = []
+    std.sync.Shared.with_mutex(stage_cache) { mut c =>
+        if !c.cache_only && !is_sync_stage_compiler_box(c.stage_compiler_box) {
+            c.prefer_online_over_rw_disk = true
+            let keys = c.entries.keys_view()
+            let to_drop: Vec<shader_types.Hash128> = []
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                if c.entries.get_view(k) is .Some(cs) {
+                    if cs.from_rw_disk {
+                        to_drop.push(k)
+                    }
+                }
+            }
+            for i in 0u64..to_drop.len() {
+                if c.entries.remove(to_drop[i]) is .Some(st) {
+                    evicted.push(st.lib)
+                }
+            }
+        }
+    }
+    let count = evicted.len()
+    for i in 0u64..count {
+        port_metal4.release(evicted[i].handle())
+    }
+    count
+}
+
+priv fn graphics_has_rw_disk_stage(prep: PreparedGraphics) -> bool {
+    if prep.vs_stage.from_rw_disk {
+        return true
+    }
+    match prep.ps_stage {
+        .Some(ps) => ps.from_rw_disk
+        .None => false
+    }
+}
+
+priv fn probe_or_compile_prepared_graphics(
+    cache: metal_core.pipeline.PipelineCache,
+    prep: PreparedGraphics,
+    vs_spec: StageSpecMasks,
+    ps_spec: StageSpecMasks,
+    lbl: str,
+) -> (port_metal4.RenderPipeline, shader_types.CacheOutcomeKind) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { PipelineError } {
+    if graphics_needs_v4(prep) {
+        return compile_graphics_specialized_with_cache(cache, prep, vs_spec, ps_spec, lbl)?
+    }
+    let (fs_lib, fs_name): (port_metal4.Library, str) = match prep.ps_stage {
+        .Some(ps) => (ps.lib, ps.entry.clone())
+        .None => (port_metal4.Library.null(), "")
+    }
+    try {
+        let (p, meta) = cache.probe_or_compile_render_v2(
+            .Some(prep.key),
+            prep.vs_stage.lib, prep.vs_stage.entry,
+            fs_lib, fs_name,
+            prep.input_layout.attributes.view_of(),
+            prep.input_layout.layouts.view_of(),
+            prep.colors.view_of(),
+            prep.opts,
+            lbl,
+        )?
+        (p, meta.outcome)
+    } catch {
+        e => fail err_from_core(e)
+    }
+}
+
+priv fn create_graphics_pso_with_reconcile(
+    dev: port_metal4.Device,
+    compiler: port_metal4.Compiler,
+    cache: metal_core.pipeline.PipelineCache,
+    stage_cache: std.sync.Shared<std.sync.Mutex<StageCache>>,
+    desc: GraphicsPipelineDesc,
+    move initial_prep: PreparedGraphics,
+    pso_key: shader_types.Hash128,
+    warm_pso: bool,
+    co: bool,
+    initial_t2: u64,
+    mut stats: PsoBuildStats,
+) -> (PreparedGraphics, u64, port_metal4.RenderPipeline, shader_types.CacheOutcomeKind) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { PipelineError } {
+    let prep = move initial_prep
+    let t2 = initial_t2
+    let lbl = non_empty_label(desc.label, "d3d12-gfx")
+    if should_reconcile_rw_disk(warm_pso, co, graphics_has_rw_disk_stage(prep), stage_cache) {
+        let first = try metal_core.pipeline.run_archive_only() {
+            probe_or_compile_prepared_graphics(cache, prep, desc.vs_spec, desc.ps_spec, lbl)?
+        }
+        match first {
+            .Ok((pso, outcome)) => return (move prep, t2, pso, outcome)
+            .Err(e) if is_archive_miss_err(e) => {
+                let _ = mark_rw_disk_mismatched_and_evict(stage_cache)
+                release_prepared_graphics_libs(prep)
+                let retry_stats = PsoBuildStats.zero()
+                let (re_prep, re_t2) = prepare_graphics_with_stage_cache(
+                    dev, compiler, stage_cache, desc, pso_key, warm_pso, mut retry_stats,
+                )?
+                stats.lower_ns = std.u64.saturating_add(stats.lower_ns, retry_stats.lower_ns)
+                stats.lib_ns = std.u64.saturating_add(stats.lib_ns, retry_stats.lib_ns)
+                prep = move re_prep
+                t2 = re_t2
+            }
+            .Err(e) => {
+                release_prepared_graphics_libs(prep)
+                fail e
+            }
+        }
+    }
+    match (try run_with_cache_only_guard(co) {
+        probe_or_compile_prepared_graphics(cache, prep, desc.vs_spec, desc.ps_spec, lbl)?
+    }) {
+        .Ok((pso, outcome)) => (move prep, t2, pso, outcome)
+        .Err(e) => {
+            release_prepared_graphics_libs(prep)
+            fail e
+        }
+    }
+}
+
 priv fn finish_lowered_stage_cached(
     dev: port_metal4.Device,
     compiler: port_metal4.Compiler,
@@ -934,11 +1157,14 @@ priv fn finish_lowered_stage_cached(
     match move lowered {
         .Cached(cs) => (move cs, .None)
         .ReadyMsl { key, source, entry, producer_tag, reflection, dxbc_translation, dxbc_decl_threadgroup, dxil_numthreads, math_mode } => {
-            let (rw_dir, fb_dir, ver_tag, cache_only, sc_box) = std.sync.Shared.with_mutex(stage_cache) { mut c =>
-                (c.rw_dir.clone(), c.fallback_dir.clone(), c.compiler_version_tag.clone(), c.cache_only, c.stage_compiler_box)
+            let (rw_dir, fb_dir, ver_tag, cache_only, sc_box, prefer_online) = std.sync.Shared.with_mutex(stage_cache) { mut c =>
+                (c.rw_dir.clone(), c.fallback_dir.clone(), c.compiler_version_tag.clone(), c.cache_only, c.stage_compiler_box, c.prefer_online_over_rw_disk)
             }
+            let skip_rw_disk = !cache_only && prefer_online && !is_sync_stage_compiler_box(sc_box)
+            let eff_rw_dir: Option<str> = if skip_rw_disk { .None } else { rw_dir.clone() }
             let async_job: Option<(u32, bool, str)> = .None
-            let lib_opt: Option<port_metal4.Library> = if rw_dir.is_some() || fb_dir.is_some() {
+            let from_rw_disk = false
+            let lib_opt: Option<port_metal4.Library> = if eff_rw_dir.is_some() || fb_dir.is_some() {
                 let sdk = if ver_tag.is_empty() {
                     metal_core.pipeline.device_os_version_string()
                 } else {
@@ -947,14 +1173,15 @@ priv fn finish_lowered_stage_cached(
                 let lang = resolve_lang_version(compile_opts.lang_version)
                 let rtz = compile_opts.round_to_zero && port_metal4.supports_rtz_fp_conversion()
                 let dkey = stage_disk_key(source, entry, lang, math_mode, rtz, producer_tag, sdk)
-                match load_stage_library_from_disk(dev, rw_dir, fb_dir, dkey) {
-                    .Some(hit) => {
+                match load_stage_library_from_disk_tagged(dev, eff_rw_dir, fb_dir, dkey) {
+                    .Some((hit, hit_from_rw)) => {
+                        from_rw_disk = hit_from_rw
                         std.sync.Shared.with_mutex(stage_cache) { mut c => c.disk_hits += 1u64 }
                         .Some(hit)
                     }
                     .None => {
                         std.sync.Shared.with_mutex(stage_cache) { mut c => c.disk_misses += 1u64 }
-                        if !cache_only && sc_box != 0u64 {
+                        if !cache_only && !skip_rw_disk && sc_box != 0u64 {
                             if normalize_opt_dir(rw_dir.clone()) is .Some(rw) {
                                 let dst = std.path.join(rw, stage_disk_rel_path(dkey))
                                 if metal_core.pipeline.stage_compiler_box_is_sync(sc_box) {
@@ -962,7 +1189,12 @@ priv fn finish_lowered_stage_cached(
                                         sc_box, source, lang, math_mode, rtz, dst,
                                     )
                                     if rc == 1i32 {
-                                        load_stage_library_from_disk(dev, rw_dir, .None, dkey)
+                                        if load_stage_library_from_disk(dev, rw_dir, .None, dkey) is .Some(sync_lib) {
+                                            from_rw_disk = true
+                                            .Some(sync_lib)
+                                        } else {
+                                            .None
+                                        }
                                     } else {
                                         .None
                                     }
@@ -1005,6 +1237,7 @@ priv fn finish_lowered_stage_cached(
                 dxbc_translation: move dxbc_translation
                 dxbc_decl_threadgroup
                 dxil_numthreads
+                from_rw_disk
             }
             (move cs, .Some(key))
         }
@@ -1055,7 +1288,7 @@ priv fn begin_stage_claim(
     cache: std.sync.Shared<std.sync.Mutex<StageCache>>,
     key: shader_types.Hash128,
 ) -> StageClaim needs { port_metal4.Metal4Ffi } {
-    let default_lim = metal_core.pipeline.default_compile_concurrency(port_metal4.logical_cpu_count())
+    let default_lim = default_compile_concurrency_for(port_metal4.logical_cpu_count(), port_metal4.is_ios())
     loop {
         let (hit, coord_opt): (Option<CompiledStage>, Option<std.sync.Shared<StageCoord>>) =
             std.sync.Shared.with_mutex(cache) { mut c =>
@@ -1129,7 +1362,11 @@ priv fn insert_stage_cache(
         match std.mem.take(mut pending) {
             .None => .None
             .Some(st) => {
-                if c.entries.contains(key) {
+                let reject_stale_rw = st.from_rw_disk
+                    && c.prefer_online_over_rw_disk
+                    && !c.cache_only
+                    && !is_sync_stage_compiler_box(c.stage_compiler_box)
+                if c.entries.contains(key) || reject_stale_rw {
                     .Some(st.lib)
                 } else {
                     let evicted: Option<port_metal4.Library> = if c.entries.len() >= MAX_STAGE_CACHE_ENTRIES {

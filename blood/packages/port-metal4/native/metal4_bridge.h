@@ -1427,6 +1427,7 @@ void       aspf_mtl4_end_activity(aspf_mtl_t token);
 // Returns 0 on success, -1 on invalid qos_class or pthread failure.
 int32_t    aspf_darwin_set_thread_qos(uint32_t qos_class, int32_t rel_priority);
 uint32_t   aspf_darwin_logical_cpu_count(void);
+int32_t    aspf_darwin_is_ios(void);
 
 // --- MTLDevice capability & timestamp calibration queries ---
 int32_t    aspf_mtl_device_sample_timestamps(aspf_mtl_t dev, uint64_t *out_cpu, uint64_t *out_gpu);

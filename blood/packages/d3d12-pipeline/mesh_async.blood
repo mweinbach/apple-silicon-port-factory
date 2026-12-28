@@ -354,6 +354,49 @@ pub fn MeshPipeline.create_with_cache(
     (move built, outcome)
 }
 
+priv fn mesh_has_rw_disk_stage(prep: PreparedMesh) -> bool {
+    if prep.ms_stage.from_rw_disk {
+        return true
+    }
+    if prep.as_stage is .Some(a) {
+        if a.from_rw_disk { return true }
+    }
+    if prep.ps_stage is .Some(p) {
+        if p.from_rw_disk { return true }
+    }
+    false
+}
+
+priv fn probe_or_compile_prepared_mesh(
+    cache: metal_core.pipeline.PipelineCache,
+    prep: PreparedMesh,
+    pso_key: shader_types.Hash128,
+    desc: MeshPipelineDesc,
+    base_lbl: str,
+) -> (port_metal4.RenderPipeline, shader_types.CacheOutcomeKind) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { PipelineError } {
+    let (obj_fd, mesh_fd, fs_fd) = build_mesh_fn_descs(
+        prep,
+        port_metal4.FunctionConstants.null(),
+        port_metal4.FunctionConstants.null(),
+        port_metal4.FunctionConstants.null(),
+        desc,
+    )?
+    defer {
+        if !obj_fd.is_null() { port_metal4.release(obj_fd.handle()) }
+        port_metal4.release(mesh_fd.handle())
+        if !fs_fd.is_null() { port_metal4.release(fs_fd.handle()) }
+    }
+    try {
+        let (p, meta) = cache.probe_or_compile_mesh_v4(
+            .Some(pso_key), obj_fd, mesh_fd, fs_fd, desc.linking,
+            prep.colors.view_of(), prep.opts, base_lbl,
+        )?
+        (p, meta.outcome)
+    } catch {
+        e => fail err_from_core(e)
+    }
+}
+
 /// Compile a `MeshPipeline` backed by both `stage_cache` (Tier-1 `.metallib`
 /// disk probe + single-flight) and `cache` (Tier-2 `MTL4Archive` probe),
 /// emitting a `records.p2m` entry when a global `RecipeWriter` is configured.
@@ -379,38 +422,45 @@ pub fn MeshPipeline.create_with_disk_cache(
         dev, compiler, stage_cache, desc, pso_key, warm_pso, mut stats,
     )?
     let base_lbl = non_empty_label(desc.label, "d3d12-mesh")
-    let (obj_fd, mesh_fd, fs_fd) = match (try build_mesh_fn_descs(
-        prep,
-        port_metal4.FunctionConstants.null(),
-        port_metal4.FunctionConstants.null(),
-        port_metal4.FunctionConstants.null(),
-        desc,
-    )) {
-        .Ok(fds) => fds
-        .Err(e) => {
-            release_prepared_mesh_libs(prep)
-            fail e
+    let matched: Option<(port_metal4.RenderPipeline, shader_types.CacheOutcomeKind)> = .None
+    if should_reconcile_rw_disk(warm_pso, co, mesh_has_rw_disk_stage(prep), stage_cache) {
+        let first = try metal_core.pipeline.run_archive_only() {
+            probe_or_compile_prepared_mesh(cache, prep, pso_key, desc, base_lbl)?
+        }
+        match first {
+            .Ok(pair) => matched = .Some(pair)
+            .Err(e) if is_archive_miss_err(e) => {
+                let _ = mark_rw_disk_mismatched_and_evict(stage_cache)
+                release_prepared_mesh_libs(prep)
+                let retry_stats = PsoBuildStats.zero()
+                let (re_prep, re_t2) = prepare_mesh_with_stage_cache(
+                    dev, compiler, stage_cache, desc, pso_key, warm_pso, mut retry_stats,
+                )?
+                stats.lower_ns = std.u64.saturating_add(stats.lower_ns, retry_stats.lower_ns)
+                stats.lib_ns = std.u64.saturating_add(stats.lib_ns, retry_stats.lib_ns)
+                prep = move re_prep
+                t2 = re_t2
+            }
+            .Err(e) => {
+                release_prepared_mesh_libs(prep)
+                fail e
+            }
         }
     }
-    defer {
-        if !obj_fd.is_null() { port_metal4.release(obj_fd.handle()) }
-        port_metal4.release(mesh_fd.handle())
-        if !fs_fd.is_null() { port_metal4.release(fs_fd.handle()) }
-    }
-    let (pso, meta) = run_with_cache_only_guard(co) {
-        match (try cache.probe_or_compile_mesh_v4(
-            .Some(pso_key), obj_fd, mesh_fd, fs_fd, desc.linking,
-            prep.colors.view_of(), prep.opts, base_lbl,
-        )) {
+    let (pso, outcome): (port_metal4.RenderPipeline, shader_types.CacheOutcomeKind) = match matched {
+        .Some(pair) => pair
+        .None => match (try run_with_cache_only_guard(co) {
+            probe_or_compile_prepared_mesh(cache, prep, pso_key, desc, base_lbl)?
+        }) {
             .Ok(pair) => pair
             .Err(e) => {
                 release_prepared_mesh_libs(prep)
-                fail err_from_core(e)
+                fail e
             }
         }
-    }?
-    stats.archive_hit = meta.outcome == .ArchiveHit
-    if meta.outcome == .Compiled {
+    }
+    stats.archive_hit = outcome == .ArchiveHit
+    if outcome == .Compiled {
         if (try cache.flush_if_threshold()) is .Err(fe) {
             let _ = fe.message()
         }

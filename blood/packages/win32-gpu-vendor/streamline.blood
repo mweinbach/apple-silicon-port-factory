@@ -47,6 +47,8 @@ pub const SL_BUF_SPECULAR_ALBEDO: u32 = 8
 pub const SL_BUF_EXPOSURE: u32 = 13
 pub const SL_BUF_UI_COLOR_AND_ALPHA: u32 = 23
 pub const SL_BUF_REACTIVE_MASK_HINT: u32 = 36
+pub const SL_BUF_LINEAR_DEPTH: u32 = 49
+pub const SL_BUF_BACKBUFFER: u32 = 53
 
 pub const SL_FRAME_TOKEN_RING_LEN: u64 = 64
 pub const SL_FRAME_TOKEN_STRIDE: u64 = 48
@@ -105,6 +107,10 @@ priv struct SlViewportConsts {
     jitter_y_bits: u32 = 0
     mv_scale_x_bits: u32 = 0x3F80_0000
     mv_scale_y_bits: u32 = 0x3F80_0000
+    camera_near_bits: u32 = 0
+    camera_far_bits: u32 = 0
+    camera_fov_bits: u32 = 0
+    camera_aspect_bits: u32 = 0
     depth_inverted: bool = false
     reset: bool = false
     mv_jittered: bool = false
@@ -479,6 +485,10 @@ pub fn sl_set_constants(
         jitter_y_bits: guest_rd_u32(values_va + 0x164u64) ?? 0u32
         mv_scale_x_bits: guest_rd_u32(values_va + 0x168u64) ?? 0x3F80_0000u32
         mv_scale_y_bits: guest_rd_u32(values_va + 0x16Cu64) ?? 0x3F80_0000u32
+        camera_near_bits: guest_rd_u32(values_va + 0x1A8u64) ?? 0u32
+        camera_far_bits: guest_rd_u32(values_va + 0x1ACu64) ?? 0u32
+        camera_fov_bits: guest_rd_u32(values_va + 0x1B0u64) ?? 0u32
+        camera_aspect_bits: guest_rd_u32(values_va + 0x1B4u64) ?? 0u32
         depth_inverted: (guest_rd_u8(values_va + 0x1BCu64) ?? 0u8) != 0u8
         reset: (guest_rd_u8(values_va + 0x1BFu64) ?? 0u8) != 0u8
         mv_jittered: (guest_rd_u8(values_va + 0x1C2u64) ?? 0u8) != 0u8
@@ -683,7 +693,7 @@ pub fn sl_evaluate_feature(
     let vp_id = sl_extract_viewport_from_inputs(inputs_va, num_inputs)
     let (color_va, cw, ch) = sl_lookup_tag(state, vp_id, SL_BUF_SCALING_INPUT_COLOR)
     let (out_va, ow0, oh0) = sl_lookup_tag(state, vp_id, SL_BUF_SCALING_OUTPUT_COLOR)
-    let (depth_va, _, _) = sl_lookup_tag(state, vp_id, SL_BUF_DEPTH)
+    let (depth_va, dw, dh) = sl_lookup_tag(state, vp_id, SL_BUF_DEPTH)
     let (mv_va, _, _) = sl_lookup_tag(state, vp_id, SL_BUF_MOTION_VECTORS)
     let (exp_va, _, _) = sl_lookup_tag(state, vp_id, SL_BUF_EXPOSURE)
     let (react_va, _, _) = sl_lookup_tag(state, vp_id, SL_BUF_REACTIVE_MASK_HINT)
@@ -691,7 +701,7 @@ pub fn sl_evaluate_feature(
     let (spec_va, _, _) = sl_lookup_tag(state, vp_id, SL_BUF_SPECULAR_ALBEDO)
     let (norm_va, _, _) = sl_lookup_tag(state, vp_id, SL_BUF_NORMALS)
     let (rough_va, _, _) = sl_lookup_tag(state, vp_id, SL_BUF_ROUGHNESS)
-    let (hudless_va, _, _) = sl_lookup_tag(state, vp_id, SL_BUF_HUDLESS_COLOR)
+    let (hudless_va, hw, hh) = sl_lookup_tag(state, vp_id, SL_BUF_HUDLESS_COLOR)
     let (ui_va, _, _) = sl_lookup_tag(state, vp_id, SL_BUF_UI_COLOR_AND_ALPHA)
 
     let opts = state.sl.dlss_opts.lookup(vp_id) ?? SlViewportOptions.default()
@@ -777,17 +787,66 @@ pub fn sl_evaluate_feature(
             if UpscalerBackendHook.evaluate(bh, eval) >= 0i32 { SL_RESULT_OK } else { SL_RESULT_ERROR_D3D_API }
         }
         SL_FEATURE_DLSS_G => {
+            let (bb_va, bbw, bbh) = sl_lookup_tag(state, vp_id, SL_BUF_BACKBUFFER)
+            let (ld_va, ldw, ldh) = sl_lookup_tag(state, vp_id, SL_BUF_LINEAR_DEPTH)
+            let fg_color_va = if hudless_va != 0u64 { hudless_va } else if color_va != 0u64 { color_va } else { bb_va }
+            let fg_out_va = if out_va != 0u64 { out_va } else if bb_va != 0u64 { bb_va } else { color_va }
+            let fg_depth_va = if depth_va != 0u64 { depth_va } else { ld_va }
+            let fg_in_w = if dw != 0u32 { dw } else if ldw != 0u32 { ldw } else if hw != 0u32 { hw } else if cw != 0u32 { cw } else { bbw }
+            let fg_in_h = if dh != 0u32 { dh } else if ldh != 0u32 { ldh } else if hh != 0u32 { hh } else if ch != 0u32 { ch } else { bbh }
+            let fg_out_w = if ow != 0u32 { ow } else if bbw != 0u32 { bbw } else if hw != 0u32 { hw } else { cw }
+            let fg_out_h = if oh != 0u32 { oh } else if bbh != 0u32 { bbh } else if hh != 0u32 { hh } else { ch }
+            let fg_cdesc = UpscalerCreateDesc {
+                input_width: fg_in_w
+                input_height: fg_in_h
+                output_width: fg_out_w
+                output_height: fg_out_h
+                color_format: UpscalerBackendHook.resource_dxgi_format(fg_color_va)
+                depth_format: UpscalerBackendHook.resource_dxgi_format(fg_depth_va)
+                motion_format: UpscalerBackendHook.resource_dxgi_format(mv_va)
+                output_format: UpscalerBackendHook.resource_dxgi_format(fg_out_va)
+                ui_format: UpscalerBackendHook.resource_dxgi_format(ui_va)
+                flags: cdesc.flags | UPSCALER_FLAG_INTERNAL_HISTORY
+                ..cdesc
+            }
             let bh = match state.sl.dlss_g_handles.lookup(vp_id) {
                 .Some(h) => h
-                .None => {
-                    let .Ok(nh) = UpscalerBackendHook.create_frame_interp(cdesc) else {
-                        return SL_RESULT_ERROR_FEATURE_NOT_SUPPORTED
+                .None => match UpscalerBackendHook.create_frame_interp(fg_cdesc) {
+                    .Ok(nh) => {
+                        state.sl.dlss_g_handles.insert(vp_id, nh)
+                        nh
                     }
-                    state.sl.dlss_g_handles.insert(vp_id, nh)
-                    nh
+                    .Err(hr) => return if hr == E_INVALIDARG {
+                        SL_RESULT_ERROR_INVALID_PARAMETER
+                    } else {
+                        SL_RESULT_ERROR_FEATURE_NOT_SUPPORTED
+                    }
                 }
             }
-            if UpscalerBackendHook.evaluate(bh, eval) >= 0i32 { SL_RESULT_OK } else { SL_RESULT_ERROR_D3D_API }
+            let fg_eval = UpscalerEvalDesc {
+                color_va: fg_color_va
+                depth_va: fg_depth_va
+                output_va: fg_out_va
+                prev_color_va: 0u64
+                render_width: fg_in_w
+                render_height: fg_in_h
+                output_width: fg_out_w
+                output_height: fg_out_h
+                near_plane_bits: consts.camera_near_bits
+                far_plane_bits: consts.camera_far_bits
+                fov_y_deg_bits: consts.camera_fov_bits
+                aspect_ratio_bits: consts.camera_aspect_bits
+                ui_composited: hudless_va == 0u64 && ui_va != 0u64
+                ..eval
+            }
+            let hr = UpscalerBackendHook.evaluate(bh, fg_eval)
+            if hr >= 0i32 {
+                SL_RESULT_OK
+            } else if hr == E_INVALIDARG {
+                SL_RESULT_ERROR_INVALID_PARAMETER
+            } else {
+                SL_RESULT_ERROR_D3D_API
+            }
         }
         _ => SL_RESULT_ERROR_FEATURE_NOT_SUPPORTED
     }

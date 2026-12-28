@@ -2507,3 +2507,139 @@ test "warm archive PSO bypasses saturated StageCache CompileLimiter, lower_ns ex
         assert fg_lo == 0u64
     }
 }
+
+test "w27_default_compile_concurrency_and_env_override" {
+    // iOS stays capped at 1 to avoid Jetsam spikes regardless of core count.
+    assert default_compile_concurrency_for(1u32, true) == 1u64
+    assert default_compile_concurrency_for(6u32, true) == 1u64
+    assert default_compile_concurrency_for(32u32, true) == 1u64
+    // macOS scales as clamp(ncpu / 2, 6, 16).
+    assert default_compile_concurrency_for(1u32, false) == 6u64
+    assert default_compile_concurrency_for(8u32, false) == 6u64
+    assert default_compile_concurrency_for(12u32, false) == 6u64
+    assert default_compile_concurrency_for(16u32, false) == 8u64
+    assert default_compile_concurrency_for(24u32, false) == 12u64
+    assert default_compile_concurrency_for(32u32, false) == 16u64
+    assert default_compile_concurrency_for(128u32, false) == 16u64
+    provide { port_metal4.Metal4Ffi, std.sys.Env.Test } {
+        let want_def = default_compile_concurrency_for(port_metal4.logical_cpu_count(), port_metal4.is_ios())
+        assert resolve_compile_concurrency() == want_def
+        std.sys.Env.Test.set("PORT_MAX_PSO_COMPILES", "24")
+        assert resolve_compile_concurrency() == 24u64
+        std.sys.Env.Test.set("PORT_MAX_PSO_COMPILES", "0")
+        assert resolve_compile_concurrency() == 0u64
+        std.sys.Env.Test.set("PORT_MAX_PSO_COMPILES", "not-a-number")
+        assert resolve_compile_concurrency() == want_def
+    }
+    assert DEFAULT_DESKTOP_FLUSH_THRESHOLD == 128u64
+}
+
+test "w27_rw_disk_mismatch_eviction_and_reconcile" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let dev = open_metal_device()?
+        defer port_metal4.release(dev.handle())
+        if !dev.supports_metal4() { return }
+        let tmp = std.r#test.TempDir.with_prefix("w27-rw-reconcile-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cfg = pso_manifest.PipelineCacheConfig {
+            dir: .Some(tmp.path())
+            max_archives: 8
+            flush_on_drop: false
+        }
+        let c1 = try { metal_core.pipeline.PipelineCache.open(dev, cfg)? } catch { e => fail err_from_core(e) }
+        let sc1 = std.sync.Shared.new_mutex(StageCache.new())
+        defer close_stage_cache_box(move sc1)
+
+        let src_a = "#include <metal_stdlib>\nusing namespace metal;\nkernel void rec_cs(device uint *o [[buffer(0)]]) { o[0] = 11u; }\n"
+        let src_b = "#include <metal_stdlib>\nusing namespace metal;\nkernel void rec_cs(device uint *o [[buffer(0)]]) { o[0] = 99u; }\n"
+        let src_c = "#include <metal_stdlib>\nusing namespace metal;\nkernel void rec_keep(device uint *o [[buffer(0)]]) { o[0] = 7u; }\n"
+        let src_d = "#include <metal_stdlib>\nusing namespace metal;\nkernel void rec_probe(device uint *o [[buffer(0)]]) { o[0] = 3u; }\n"
+        let desc_a = ComputePipelineDesc {
+            shader: .Msl { source: src_a, entry: "rec_cs" }
+            label: "rec-a"
+        }
+        let (p1, st1) = ComputePipeline.create_with_disk_cache(dev, c1, sc1, desc_a)?
+        assert !st1.archive_hit
+        p1.close()
+        let flushed = try { c1.flush()? } catch { e => fail err_from_core(e) }
+        assert flushed.is_some()
+        c1.close()
+
+        let c2 = try { metal_core.pipeline.PipelineCache.open(dev, cfg)? } catch { e => fail err_from_core(e) }
+        defer c2.close()
+        assert c2.is_warm_compute_key(desc_a.cache_key())
+        let comp = c2.retain_compiler()
+        defer port_metal4.release(comp.handle())
+        let sc2 = std.sync.Shared.new_mutex(StageCache.new())
+        defer close_stage_cache_box(move sc2)
+
+        // Seed a mismatched `from_rw_disk` library under `src_a`'s stage key,
+        // plus an online library (`from_rw_disk == false`) that must survive eviction.
+        let lopts = shader_types.CompileOptions.default()
+        let copts = desc_a.compile_opts
+        let key_a = compute_stage_key(desc_a.shader, .Compute, .Absent, shader_types.Hash128.zero(), lopts, copts)
+        let key_c = compute_stage_key(.Msl { source: src_c.clone(), entry: "rec_keep" }, .Compute, .Absent, shader_types.Hash128.zero(), lopts, copts)
+        let lib_b = compile_msl_library(comp, "rec-b", src_b, copts.lang_version, copts.math_mode, copts.round_to_zero)?
+        let st_b = CompiledStage { lib: lib_b, entry: "rec_cs", reflection: .None, dxbc_translation: .None, dxbc_decl_threadgroup: .None, from_rw_disk: true }
+        insert_stage_cache(sc2, key_a, st_b)
+        let lib_c = compile_msl_library(comp, "rec-c", src_c, copts.lang_version, copts.math_mode, copts.round_to_zero)?
+        let st_c = CompiledStage { lib: lib_c, entry: "rec_keep", reflection: .None, dxbc_translation: .None, dxbc_decl_threadgroup: .None, from_rw_disk: false }
+        insert_stage_cache(sc2, key_c, st_c)
+        port_metal4.release(lib_c.handle())
+
+        assert !should_reconcile_rw_disk(false, false, true, sc2)
+        assert !should_reconcile_rw_disk(true, true, true, sc2)
+        assert !should_reconcile_rw_disk(true, false, false, sc2)
+        assert should_reconcile_rw_disk(true, false, true, sc2)
+        let in_ao = metal_core.pipeline.run_archive_only() { should_reconcile_rw_disk(true, false, true, sc2) }
+        assert !in_ao
+        assert is_archive_miss_err(.Unavailable { message: "missed loaded MTL4 archives in archive-only mode" })
+        assert !is_archive_miss_err(.Unavailable { message: "shader cache miss in cache-only mode" })
+
+        let (p2, st2) = ComputePipeline.create_with_disk_cache(dev, c2, sc2, desc_a)?
+        assert st2.archive_hit
+        p2.close()
+
+        let key_stale = shader_types.hash128(std.bytes.of_str("stale-rw-entry").view_of())
+        insert_stage_cache(sc2, key_stale, st_b)
+        port_metal4.release(lib_b.handle())
+
+        let (pref, keep_ok, a_online, stale_absent, dm_before) = std.sync.Shared.with_mutex(sc2) { mut c =>
+            let a_is_online = match c.entries.get_view(key_a) {
+                .Some(s) => !s.from_rw_disk
+                .None => false
+            }
+            (c.prefer_online_over_rw_disk, c.entries.contains(key_c), a_is_online, !c.entries.contains(key_stale), c.disk_misses)
+        }
+        assert pref && keep_ok && a_online && stale_absent
+
+        // Once `prefer_online_over_rw_disk` is set, `rw_dir` probes are skipped
+        // (no extra `disk_misses`), while `fallback_dir` is still probed.
+        let desc_d = ComputePipelineDesc { shader: .Msl { source: src_d, entry: "rec_probe" }, label: "rec-d" }
+        let (p3, _) = ComputePipeline.create_with_disk_cache(dev, c2, sc2, desc_d)?
+        p3.close()
+        let dm_after_rw = std.sync.Shared.with_mutex(sc2) { mut c =>
+            let dm = c.disk_misses
+            c.fallback_dir = .Some(std.path.join(tmp.path(), "nonexistent-fb"))
+            dm
+        }
+        assert dm_after_rw == dm_before
+        let desc_e = ComputePipelineDesc {
+            shader: .Msl { source: "#include <metal_stdlib>\nusing namespace metal;\nkernel void rec_fb(device uint *o [[buffer(0)]]) { o[0] = 4u; }\n", entry: "rec_fb" }
+            label: "rec-e"
+        }
+        let (p4, _) = ComputePipeline.create_with_disk_cache(dev, c2, sc2, desc_e)?
+        p4.close()
+        let dm_after_fb = std.sync.Shared.with_mutex(sc2) { mut c => c.disk_misses }
+        assert dm_after_fb == dm_before + 1u64
+
+        // `cache_only` caches never flip `prefer_online_over_rw_disk` or evict.
+        let sc_co = std.sync.Shared.new_mutex(StageCache.new())
+        defer close_stage_cache_box(move sc_co)
+        std.sync.Shared.with_mutex(sc_co) { mut c => c.set_cache_only(true) }
+        assert mark_rw_disk_mismatched_and_evict(sc_co) == 0u64
+        assert std.sync.Shared.with_mutex(sc_co) { mut c => !c.prefer_online_over_rw_disk }
+    }
+}

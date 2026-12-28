@@ -1368,43 +1368,10 @@ pub fn GraphicsPipeline.create_with_disk_cache(
     }
     let pso_key = desc.cache_key()
     let warm_pso = cache.is_warm_render_key(pso_key)
-    let (prep, t2) = prepare_graphics_with_stage_cache(dev, compiler, stage_cache, desc, pso_key, warm_pso, mut stats)?
-    let (fs_lib, fs_name): (port_metal4.Library, str) = match prep.ps_stage {
-        .Some(ps) => (ps.lib, ps.entry.clone())
-        .None => (port_metal4.Library.null(), "")
-    }
-    let lbl = non_empty_label(desc.label, "d3d12-gfx")
-    let (pso, outcome): (port_metal4.RenderPipeline, shader_types.CacheOutcomeKind) =
-        run_with_cache_only_guard(co) {
-            if graphics_needs_v4(prep) {
-                match (try compile_graphics_specialized_with_cache(
-                    cache, prep, desc.vs_spec, desc.ps_spec, lbl,
-                )) {
-                    .Ok(pair) => pair
-                    .Err(e) => {
-                        release_prepared_graphics_libs(prep)
-                        fail e
-                    }
-                }
-            } else {
-                match (try cache.probe_or_compile_render_v2(
-                    .Some(prep.key),
-                    prep.vs_stage.lib, prep.vs_stage.entry,
-                    fs_lib, fs_name,
-                    prep.input_layout.attributes.view_of(),
-                    prep.input_layout.layouts.view_of(),
-                    prep.colors.view_of(),
-                    prep.opts,
-                    lbl,
-                )) {
-                    .Ok((p, meta)) => (p, meta.outcome)
-                    .Err(e) => {
-                        release_prepared_graphics_libs(prep)
-                        fail err_from_core(e)
-                    }
-                }
-            }
-        }?
+    let (init_prep, init_t2) = prepare_graphics_with_stage_cache(dev, compiler, stage_cache, desc, pso_key, warm_pso, mut stats)?
+    let (prep, t2, pso, outcome) = create_graphics_pso_with_reconcile(
+        dev, compiler, cache, stage_cache, desc, move init_prep, pso_key, warm_pso, co, init_t2, mut stats,
+    )?
     stats.archive_hit = outcome == .ArchiveHit
     if outcome == .Compiled {
         if (try cache.flush_if_threshold()) is .Err(fe) {

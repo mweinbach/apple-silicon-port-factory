@@ -882,3 +882,258 @@ test "w26_runner_dstorage_sync_and_gpu_copy_hooks" {
         }
     }
 }
+
+test "w27_runner_frame_interp_lifecycle_and_dispatch" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        port_wave_abi.WaveHostSys,
+        RunnerSyms,
+        WaveShardFfi,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+        win32_d2d.DWriteAppleFfi,
+        shader_tools.DxcDylibSys,
+        win32_vulkan.MoltenVkSys,
+        OutputSink.Discard,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("pr-w27-fi-")?
+        defer { let _ = (try tmp.close()).is_ok() }
+        let lim = RunLimits.new(.Some(100_000u64), .None, std.sys.Clock.now())
+        let root = tmp.path()
+        let nt_state = win32_ntdll.NtdllState.new(win32_ntdll.NtdllConfig {
+            vfs: win32_rt_base.VfsConfig.new(root, "C:\\Game", .None)
+            processor_count: 2u32
+            physical_memory_bytes: win32_ntdll.DEFAULT_PHYSICAL_MEMORY_BYTES
+            initial_sync_bytes: win32_ntdll.DEFAULT_SYNC_REGION_BYTES
+            command_line: "C:\\Game\\test.exe"
+        })?
+        let k32_state = win32_kernel32.Kernel32State.new(win32_kernel32.Kernel32Config.new("C:\\Game\\test.exe"))
+        let crt_state = win32_crt.CrtState.new(win32_crt.CrtConfig.new(["C:\\Game\\test.exe"], []))?
+        let com_state = win32_com_shell.ComShellState.new(win32_com_shell.ComShellConfig {
+            vfs: win32_rt_base.VfsConfig.new(root, "C:\\Game", .None)
+            module_image_path: "C:\\Game\\test.exe"
+        })?
+        let mcfg = port_mapper.MapperConfig.default()
+        mcfg.preload_core_builtins = false
+        let routing = port_manifest.manifest.GameManifest.new().routing_table([], .None)
+        let mapper = port_mapper.ImageMapper.new(move mcfg, move routing, win32_abi_core.DllRegistry.new())?
+        let meta = make_empty_meta(0u64, 0u64, 0u64, "C:\\Game", [], false, true, true, false, lim)
+        let spawn_ch: std.sync.Channel<SpawnMsg> = std.sync.Channel.new(0u64)
+        let spawn_tx = spawn_ch.sink()
+        let h = new_runner_handle(
+            .Some(move nt_state),
+            .Some(move k32_state),
+            .Some(move crt_state),
+            new_crt_file_table(),
+            .Some(win32_winmm.WinmmState.new()),
+            .Some(win32_user_gdi_advapi.UserGdiAdvapiState.new()),
+            .Some(win32_ws2.Ws2State.new()),
+            .Some(win32_registry.RegistryState.new()),
+            .Some(move com_state),
+            new_ext_states(.None),
+            new_aot_runtime(false, false, false, false, 0u8, 0u8, false, false, AotLoadPolicy {}, false, Set.new(), .None, .None, .None),
+            .Some(move mapper),
+            move meta,
+            2u32,
+            true,
+            lim,
+            move spawn_tx,
+        )
+        defer {
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_runner_state(h)
+            close_runner_handle(move h)
+        }
+        let ext = new_ext_handle()
+        defer {
+            destroy_ext_cold_states(ext, false)
+            close_ext_handle(move ext)
+        }
+        let ps = host_page_bytes()
+        let scratch = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(scratch, ps)).is_ok() }
+
+        provide {
+            RunnerUpscalerBackendHook(share_runner_handle(h), share_ext_handle(ext)),
+        } {
+            let probe_dev = d3d12_resources.D3d12Device.open_shared()?
+            let hw_sup = (try d3d12_extras.device_supports_frame_interpolator(probe_dev)).ok() ?? false
+            probe_dev.destroy()
+            assert win32_gpu_vendor.UpscalerBackendHook.is_available(.FrameInterp) == hw_sup
+
+            // Missing dimensions/formats fail honestly with `E_INVALIDARG`.
+            let bad = win32_gpu_vendor.UpscalerCreateDesc.default()
+            assert win32_gpu_vendor.UpscalerBackendHook.create_frame_interp(bad) == .Err(win32_abi_core.E_INVALIDARG)
+            assert win32_gpu_vendor.UpscalerBackendHook.evaluate(9999u64, win32_gpu_vendor.UpscalerEvalDesc.default()) == win32_abi_core.E_INVALIDARG
+
+            if hw_sup {
+                let .Some(st) = take_or_init_d3d12_com(h, ext) else {
+                    assert false
+                    return
+                }
+                let iid_dev = scratch + 0x00u64
+                let out_dev = scratch + 0x20u64
+                let iid_al = scratch + 0x40u64
+                let out_al = scratch + 0x60u64
+                let iid_cl = scratch + 0x80u64
+                let out_cl = scratch + 0xA0u64
+                assert win32_d3d12_com.iid_id3d12_device().write_guest(iid_dev)
+                assert win32_d3d12_com.d3d12_create_device(mut st, 0u64, 0xC100u32, iid_dev, out_dev) == 0u32
+                let dev_va = port_guest_mem.GuestMemSys.rd_u64(out_dev)
+                assert win32_d3d12_com.iid_id3d12_command_allocator().write_guest(iid_al)
+                assert win32_d3d12_com.device_create_command_allocator(mut st, dev_va, 0u32, iid_al, out_al) == 0u32
+                let al_va = port_guest_mem.GuestMemSys.rd_u64(out_al)
+                assert win32_d3d12_com.iid_id3d12_graphics_command_list().write_guest(iid_cl)
+                assert win32_d3d12_com.device_create_command_list(mut st, dev_va, 0u32, 0u32, al_va, 0u64, iid_cl, out_cl) == 0u32
+                let cl_va = port_guest_mem.GuestMemSys.rd_u64(out_cl)
+                let .Some(cl_id) = resolve_d3d12_cmdlist_id(st, cl_va) else {
+                    put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+                    assert false
+                    return
+                }
+                let .Some(be) = (try st.backend.pop()).ok() else {
+                    put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+                    assert false
+                    return
+                }
+                let cq = be.cmd.create_command_queue(
+                    be.dev,
+                    d3d12_types.CommandQueueDesc { list_type: d3d12_cmdlist.CMD_LIST_TYPE_DIRECT },
+                    "pr-fi-q",
+                )?
+                let c_id = be.dev.create_committed_resource(
+                    d3d12_resources.heap_props_default(), d3d12_resources.HEAP_FLAG_NONE,
+                    d3d12_resources.texture_2d_desc(10u32, 128u32, 128u32, 1u16, 1u16, 1u32, d3d12_types.RESOURCE_FLAG_ALLOW_RENDER_TARGET),
+                    d3d12_resources.STATE_COMMON, .None, "pr-fi-color",
+                )?
+                let p_id = be.dev.create_committed_resource(
+                    d3d12_resources.heap_props_default(), d3d12_resources.HEAP_FLAG_NONE,
+                    d3d12_resources.texture_2d_desc(10u32, 128u32, 128u32, 1u16, 1u16, 1u32, d3d12_types.RESOURCE_FLAG_ALLOW_RENDER_TARGET),
+                    d3d12_resources.STATE_COMMON, .None, "pr-fi-prev",
+                )?
+                let d_id = be.dev.create_committed_resource(
+                    d3d12_resources.heap_props_default(), d3d12_resources.HEAP_FLAG_NONE,
+                    d3d12_resources.texture_2d_desc(40u32, 128u32, 128u32, 1u16, 1u16, 1u32, d3d12_types.RESOURCE_FLAG_ALLOW_DEPTH_STENCIL),
+                    d3d12_resources.STATE_COMMON, .None, "pr-fi-depth",
+                )?
+                let m_id = be.dev.create_committed_resource(
+                    d3d12_resources.heap_props_default(), d3d12_resources.HEAP_FLAG_NONE,
+                    d3d12_resources.texture_2d_desc(34u32, 128u32, 128u32, 1u16, 1u16, 1u32, d3d12_types.RESOURCE_FLAG_ALLOW_RENDER_TARGET),
+                    d3d12_resources.STATE_COMMON, .None, "pr-fi-mv",
+                )?
+                let o_id = be.dev.create_committed_resource(
+                    d3d12_resources.heap_props_default(), d3d12_resources.HEAP_FLAG_NONE,
+                    d3d12_resources.texture_2d_desc(10u32, 128u32, 128u32, 1u16, 1u16, 1u32, d3d12_types.RESOURCE_FLAG_ALLOW_RENDER_TARGET | d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                    d3d12_resources.STATE_COMMON, .None, "pr-fi-out",
+                )?
+                st.backend.push(move be)
+                let c_va = st.wrap_external_resource(c_id, d3d12_resources.STATE_COMMON)
+                let p_va = st.wrap_external_resource(p_id, d3d12_resources.STATE_COMMON)
+                let d_va = st.wrap_external_resource(d_id, d3d12_resources.STATE_COMMON)
+                let m_va = st.wrap_external_resource(m_id, d3d12_resources.STATE_COMMON)
+                let o_va = st.wrap_external_resource(o_id, d3d12_resources.STATE_COMMON)
+                put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+
+                let cdesc = win32_gpu_vendor.UpscalerCreateDesc {
+                    input_width: 128u32, input_height: 128u32
+                    output_width: 128u32, output_height: 128u32
+                    color_format: 10u32, depth_format: 40u32, motion_format: 34u32, output_format: 10u32
+                    device_va: dev_va
+                    ..win32_gpu_vendor.UpscalerCreateDesc.default()
+                }
+                let .Ok(fh) = win32_gpu_vendor.UpscalerBackendHook.create_frame_interp(cdesc) else {
+                    assert false
+                    return
+                }
+                let eval_missing_prev = win32_gpu_vendor.UpscalerEvalDesc {
+                    cmd_list_va: cl_va, color_va: c_va, depth_va: d_va, motion_va: m_va, output_va: o_va
+                    render_width: 128u32, render_height: 128u32, output_width: 128u32, output_height: 128u32
+                    ..win32_gpu_vendor.UpscalerEvalDesc.default()
+                }
+                assert win32_gpu_vendor.UpscalerBackendHook.evaluate(fh, eval_missing_prev) == win32_abi_core.E_INVALIDARG
+                let eval_ok = win32_gpu_vendor.UpscalerEvalDesc {
+                    prev_color_va: p_va
+                    delta_time_bits: std.f32.to_bits(1.0f32 / 60.0f32)
+                    ..eval_missing_prev
+                }
+                // Frame 1 (auto-reset), frame 2 (steady-state), frame 3 (explicit reset).
+                assert win32_gpu_vendor.UpscalerBackendHook.evaluate(fh, eval_ok) == win32_abi_core.S_OK
+                assert win32_gpu_vendor.UpscalerBackendHook.evaluate(fh, eval_ok) == win32_abi_core.S_OK
+                let eval_reset = win32_gpu_vendor.UpscalerEvalDesc { reset: true, ..eval_ok }
+                assert win32_gpu_vendor.UpscalerBackendHook.evaluate(fh, eval_reset) == win32_abi_core.S_OK
+
+                // Internal-history path (`requiresPrevColorTexture = NO`, macOS 27+).
+                let ih_desc = win32_gpu_vendor.UpscalerCreateDesc {
+                    flags: win32_gpu_vendor.UPSCALER_FLAG_INTERNAL_HISTORY
+                    ..cdesc
+                }
+                let ih_opt: Option<u64> = match win32_gpu_vendor.UpscalerBackendHook.create_frame_interp(ih_desc) {
+                    .Ok(ih) => {
+                        assert win32_gpu_vendor.UpscalerBackendHook.evaluate(ih, eval_missing_prev) == win32_abi_core.S_OK
+                        assert win32_gpu_vendor.UpscalerBackendHook.evaluate(ih, eval_missing_prev) == win32_abi_core.S_OK
+                        .Some(ih)
+                    }
+                    .Err(hr) => {
+                        assert hr == win32_abi_core.E_NOTIMPL
+                        .None
+                    }
+                }
+
+                // Close, submit, wait idle, and tear down cleanly under `MTL_DEBUG_LAYER=1`.
+                let .Some(st2) = try_take_ready_d3d12_com(ext) else {
+                    assert false
+                    return
+                }
+                assert win32_d3d12_com.cmdlist_close(mut st2, cl_va) == 0u32
+                let .Some(be2) = (try st2.backend.pop()).ok() else {
+                    put_ext_lazy_with(ext, move st2) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+                    assert false
+                    return
+                }
+                be2.cmd.execute_command_lists(mut be2.dev, cq, [cl_id])?
+                be2.cmd.queue_wait_idle(be2.dev, cq)?
+                be2.cmd.destroy_command_queue(cq)?
+                be2.dev.destroy_resource(o_id)?
+                be2.dev.destroy_resource(m_id)?
+                be2.dev.destroy_resource(d_id)?
+                be2.dev.destroy_resource(p_id)?
+                be2.dev.destroy_resource(c_id)?
+                st2.backend.push(move be2)
+                let _ = win32_d3d12_com.com_release(mut st2, cl_va)
+                let _ = win32_d3d12_com.com_release(mut st2, al_va)
+                let _ = win32_d3d12_com.com_release(mut st2, dev_va)
+                put_ext_lazy_with(ext, move st2) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+
+                win32_gpu_vendor.UpscalerBackendHook.destroy(fh)
+                assert win32_gpu_vendor.UpscalerBackendHook.evaluate(fh, eval_ok) == win32_abi_core.E_INVALIDARG
+                if ih_opt is .Some(ih) {
+                    win32_gpu_vendor.UpscalerBackendHook.destroy(ih)
+                }
+
+                // Policy gating (`SPATIAL` and `OFF` decline `.FrameInterp` honestly).
+                with_meta(h) { mut m => m.upscaler_mode = UPSCALER_MODE_SPATIAL }
+                assert !win32_gpu_vendor.UpscalerBackendHook.is_available(.FrameInterp)
+                assert win32_gpu_vendor.UpscalerBackendHook.create_frame_interp(cdesc) == .Err(win32_abi_core.E_NOTIMPL)
+                with_meta(h) { mut m => m.upscaler_mode = UPSCALER_MODE_OFF }
+                assert !win32_gpu_vendor.UpscalerBackendHook.is_available(.FrameInterp)
+                assert win32_gpu_vendor.UpscalerBackendHook.create_frame_interp(cdesc) == .Err(win32_abi_core.E_NOTIMPL)
+            }
+        }
+    }
+}
