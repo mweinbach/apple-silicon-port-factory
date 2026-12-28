@@ -27,7 +27,7 @@ pub const MAX_TEXTURE_ARRAY_SIZE: u32 = 2048
 pub const MAX_TEXTURE_BUFFER_WIDTH: u64 = 1u64 << 28
 /// `MTLTextureUsageShaderAtomic` (`MTLTexture.h`, `0x20`), kept local to avoid
 /// editing unowned `port-metal4/consts.blood`.
-priv const TEXTURE_USAGE_SHADER_ATOMIC: u32 = 32u32
+pub const TEXTURE_USAGE_SHADER_ATOMIC: u32 = 32u32
 
 // `D3D12_RESOURCE_STATES`
 pub const STATE_COMMON: u32 = 0x0
@@ -277,6 +277,18 @@ pub struct TextureViewKey {
     pub min_lod_bits: u32
 }
 
+/// Metadata resolved for a base Metal texture or one of its cached/pooled views (28 bytes).
+@derive(Copy, Eq, Hash, Show)
+pub struct TextureViewInfo {
+    pub base_format: u32
+    pub view_format: u32
+    pub mtl_usage: u32
+    pub texture_type: u32
+    pub sample_count: u32
+    pub mip_level: u32
+    pub array_slice: u32
+}
+
 /// Cache key for typed-buffer / counter texture-buffer views (32 bytes).
 @derive(Copy, Eq, Hash, Show)
 pub struct BufferViewKey {
@@ -410,6 +422,12 @@ priv fn build_texture_descriptor(
         fail .Unsupported { message: "unsupported MSAA sample count ${desc.sample_count}" }
     }
     let samples = desc.sample_count
+    if allow_uav && samples == 1 && !allow_depth && desc.format == 15 {
+        // Promote UAV-capable R32G32_TYPELESS to RG32Uint so Metal allows
+        // ShaderAtomic for native 64-bit texture2d<ulong> atomics; non-UAV
+        // R32G32_TYPELESS remains RG32Float and PIXEL_FORMAT_VIEW preserves casts.
+        fmt = d3d12_types.PIXEL_FORMAT_RG32_UINT
+    }
     let arr = desc.array_size()
     let depth = desc.depth()
     let mips = desc.resolved_mip_levels()
@@ -1269,6 +1287,55 @@ priv fn resolve_effective_min_lod(level_loc: u32, level_len: u32, min_lod: f32, 
     }
     // `port_metal4` treats `min_lod < 0.0` as "omit setMinLOD:".
     (-1.0f32, 0u32)
+}
+
+fn Resource.resolve_view_info(
+    r: Resource,
+    mtl_resource_id: u64,
+) -> Option<TextureViewInfo> needs { port_metal4.Metal4Ffi } {
+    let .Texture(tex) = r.backing else { return .None }
+    if tex.gpu_resource_id() == mtl_resource_id {
+        return .Some(TextureViewInfo {
+            base_format: r.mtl_format
+            view_format: r.mtl_format
+            mtl_usage: r.mtl_usage
+            texture_type: r.mtl_texture_type
+            sample_count: r.desc.sample_count
+            mip_level: 0u32
+            array_slice: 0u32
+        })
+    }
+    let cv_keys = r.cached_views.keys_view()
+    for i in 0u64..cv_keys.len() {
+        let k = cv_keys[i]
+        if r.cached_views.lookup(k) is .Some(cv) && cv.gpu_resource_id() == mtl_resource_id {
+            return .Some(TextureViewInfo {
+                base_format: r.mtl_format
+                view_format: k.pixel_format
+                mtl_usage: r.mtl_usage
+                texture_type: k.texture_type
+                sample_count: r.desc.sample_count
+                mip_level: k.level_loc
+                array_slice: k.slice_loc
+            })
+        }
+    }
+    let pv_keys = r.pooled_views.keys_view()
+    for i in 0u64..pv_keys.len() {
+        let k = pv_keys[i]
+        if r.pooled_views.lookup(k) is .Some(pv) && pv.id == mtl_resource_id {
+            return .Some(TextureViewInfo {
+                base_format: r.mtl_format
+                view_format: k.pixel_format
+                mtl_usage: r.mtl_usage
+                texture_type: k.texture_type
+                sample_count: r.desc.sample_count
+                mip_level: k.level_loc
+                array_slice: k.slice_loc
+            })
+        }
+    }
+    .None
 }
 
 fn Resource.get_or_create_texture_view_id(

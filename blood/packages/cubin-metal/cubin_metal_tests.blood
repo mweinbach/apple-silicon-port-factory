@@ -857,3 +857,66 @@ D:
     assert tk_surf.msl.contains(", 16u, 2u, true)")
     assert tk_surf.msl.contains("ptx_sust_b64_2d(_objs,")
 }
+
+test "sured.p.{min,max}.2d.b64.zero lowering, bar.sync mem_texture, and strict rejection" {
+    assert TRANSLATOR_VERSION == "v22"
+    let p_ok = r#"
+.version 8.2
+.target sm_89
+.address_size 64
+.visible .entry e_sured(.param .u64 s, .param .u32 x, .param .u32 y, .param .u64 v) {
+    .reg .u32 %r<2>;
+    .reg .u64 %rd<2>;
+    ld.param.u64 %rd0, [s];
+    ld.param.u32 %r0, [x];
+    ld.param.u32 %r1, [y];
+    ld.param.u64 %rd1, [v];
+    sured.p.max.2d.b64.zero [%rd0, {%r0, %r1}], %rd1;
+    sured.p.min.2d.b64.zero [%rd0, {%r0, %r1}], {%rd1};
+    bar.sync 0;
+    bar.warp.sync 0xffffffff;
+    ret;
+}
+"#
+    let tk = match (try translate_entry(p_ok, .Some("e_sured"))) {
+        .Ok(v) => move v
+        .Err(e) => { std.r#test.fail_msg("p_ok failed: $e"); return }
+    }
+    assert tk.msl_name.starts_with("ptx_v22_")
+    assert tk.msl.contains("ptx_sured_b64_2d(_objs,")
+    assert tk.msl.contains(", true);")
+    assert tk.msl.contains(", false);")
+    assert tk.msl.contains("texture2d<ulong, access::read_write> ulrw;")
+    assert tk.msl.contains("device metal::atomic_uint* sured_faults;")
+    assert tk.msl.contains("threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup | mem_flags::mem_texture);")
+    assert tk.msl.contains("simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup | mem_flags::mem_texture);")
+
+    let bad_unsup: [str; 11] = [
+        "sured.b.min.2d.u64.zero [%rd0, {%r0, %r1}], %rd1;",
+        "sured.p.add.2d.b64.zero [%rd0, {%r0, %r1}], %rd1;",
+        "sured.p.min.2d.b32.zero [%rd0, {%r0, %r1}], %r0;",
+        "sured.p.min.2d.u64.zero [%rd0, {%r0, %r1}], %rd1;",
+        "sured.p.min.2d.s64.zero [%rd0, {%r0, %r1}], %rd1;",
+        "sured.p.min.3d.b64.zero [%rd0, {%r0, %r1}], %rd1;",
+        "sured.p.min.2d.b64.clamp [%rd0, {%r0, %r1}], %rd1;",
+        "sured.p.min.2d.b64.zero.trap [%rd0, {%r0, %r1}], %rd1;",
+        "sured.p.min.max.2d.b64.zero [%rd0, {%r0, %r1}], %rd1;",
+        "sured.p.2d.b64.zero [%rd0, {%r0, %r1}], %rd1;",
+        "sured.p.min.2d.b64.zero.zero [%rd0, {%r0, %r1}], %rd1;",
+    ]
+    for stmt in bad_unsup {
+        let p = ".version 8.2\n.target sm_89\n.address_size 64\n.visible .entry e() { .reg .u32 %r<3>; .reg .u64 %rd<2>; $stmt ret; }\n"
+        assert (try translate_entry(p, .Some("e"))) is .Err(.Unsupported { .. })
+    }
+
+    let bad_malformed: [str; 4] = [
+        "sured.p.min.2d.b64.zero [%rd0, {%r0, %r1}];",
+        "sured.p.min.2d.b64.zero [%rd0, {%r0, %r1}], %rd1, %rd1;",
+        "sured.p.min.2d.b64.zero [%rd0, {%r0}], %rd1;",
+        "sured.p.min.2d.b64.zero [%rd0, {%r0, %r1}], {%rd1, %rd1};",
+    ]
+    for stmt in bad_malformed {
+        let p = ".version 8.2\n.target sm_89\n.address_size 64\n.visible .entry e() { .reg .u32 %r<3>; .reg .u64 %rd<2>; $stmt ret; }\n"
+        assert (try translate_entry(p, .Some("e"))) is .Err(.Malformed { .. })
+    }
+}

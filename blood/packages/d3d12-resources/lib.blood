@@ -1143,6 +1143,25 @@ pub fn D3d12Device.resolve_texture_id(dev: D3d12Device, mtl_resource_id: u64) ->
     dev.tex_id_index.lookup(mtl_resource_id)
 }
 
+/// Resolve a Metal texture or cached/pooled view `MTLResourceID` to its format,
+/// usage, dimension, sample count, and subresource origin.
+pub fn D3d12Device.resolve_texture_view_info(
+    dev: D3d12Device,
+    mtl_resource_id: u64,
+) -> Option<TextureViewInfo> needs { port_metal4.Metal4Ffi } {
+    if dev.destroyed || dev.removed_reason != S_OK || dev.core.is_none() { return .None }
+    let .Some(rid) = dev.resolve_texture_id(mtl_resource_id) else { return .None }
+    if rid.generation == 0u32 { return .None }
+    let i = rid.index.to_u64()
+    if i >= dev.resources.slots.len() || dev.resources.slots[i].generation != rid.generation {
+        return .None
+    }
+    match dev.resources.slots[i].value {
+        .Some(r) => r.resolve_view_info(mtl_resource_id)
+        .None => .None
+    }
+}
+
 priv fn D3d12Device.release_deferred_heap_ref(mut dev: D3d12Device, heap_raw: u64) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
     if heap_raw == 0 { return }
     let .Some(dh) = dev.deferred_heaps.lookup(heap_raw) else { return }

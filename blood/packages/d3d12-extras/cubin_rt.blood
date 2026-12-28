@@ -6,8 +6,8 @@
 /// slots and without direct filesystem writes (`d3d12_extras` declares
 /// `caps: []`).
 ///
-/// - `ObjTable` packs `CudaObjTableHeader` (40 B padded to 64 B),
-///   `CudaTexSlot` (32 B), and `CudaSurfSlot` (24 B) byte-for-byte to match
+/// - `ObjTable` packs `CudaObjTableHeader` (48 B padded to 64 B),
+///   `CudaTexSlot` (32 B), and `CudaSurfSlot` (32 B) byte-for-byte to match
 ///   `cubin_metal`'s MSL preamble (`msl_preamble.blood`), backed by a resident
 ///   shared object-table buffer, a resident zero-initialized `atom_locks`
 ///   buffer (262,144 striped 32-bit seqlocks), and a fallback argument-buffer
@@ -44,23 +44,29 @@ pub const CUBIN_ATOM_LOCK_COUNT: u32 = 262_144u32
 pub const CUBIN_PARAM_ALIGN: u64 = 256u64
 
 /// Unpadded byte size of `CudaObjTableHeader` (matches MSL `CudaObjTable`).
-pub const CUBIN_OBJ_TABLE_HEADER_RAW_BYTES: u64 = 40u64
+pub const CUBIN_OBJ_TABLE_HEADER_RAW_BYTES: u64 = 48u64
 /// Padded header region preceding the `CudaTexSlot` array.
 pub const CUBIN_OBJ_TABLE_HEADER_BYTES: u64 = 64u64
 /// Byte size of one `CudaTexSlot` entry.
 pub const CUBIN_TEX_SLOT_BYTES: u64 = 32u64
 /// Byte size of one `CudaSurfSlot` entry.
-pub const CUBIN_SURF_SLOT_BYTES: u64 = 24u64
+pub const CUBIN_SURF_SLOT_BYTES: u64 = 32u64
 /// Byte offset of `CudaTexSlot[0]` in the default `ObjTable` buffer.
 pub const CUBIN_OBJ_TABLE_TEX_OFFSET: u64 = CUBIN_OBJ_TABLE_HEADER_BYTES
 /// Byte offset of `CudaSurfSlot[0]` in the default `ObjTable` buffer.
 pub const CUBIN_OBJ_TABLE_SURF_OFFSET: u64 =
     CUBIN_OBJ_TABLE_TEX_OFFSET + CUBIN_MAX_TEX_SLOTS.to_u64() * CUBIN_TEX_SLOT_BYTES
-/// Total byte length of the default `ObjTable` buffer (`360,512` B).
+/// Total byte length of the default `ObjTable` buffer (`393,280` B).
 pub const CUBIN_OBJ_TABLE_TOTAL_BYTES: u64 =
     CUBIN_OBJ_TABLE_SURF_OFFSET + CUBIN_MAX_SURF_SLOTS.to_u64() * CUBIN_SURF_SLOT_BYTES
-/// Total byte length of the `atom_locks` buffer (`1,048,576` B).
+/// Total byte length of the `atom_locks` region (`1,048,576` B).
 pub const CUBIN_ATOM_LOCKS_BYTES: u64 = CUBIN_ATOM_LOCK_COUNT.to_u64() * 4u64
+/// Zero-initialized tail appended to `atom_locks_buf` holding `sured_faults`.
+pub const CUBIN_SURED_FAULTS_BYTES: u64 = 16u64
+/// `CudaSurfSlot.valid` bit 0: surface slot is populated.
+pub const CUBIN_SURF_VALID: u32 = 1u32
+/// `CudaSurfSlot.valid` bit 1: `ulrw` supports native 64-bit unsigned `atomic_{min,max}`.
+pub const CUBIN_SURF_VALID_ATOMIC64: u32 = 2u32
 /// Byte size of the `CubinSmemInfo` struct staged at `[[buffer(2)]]`.
 pub const CUBIN_SMEM_INFO_BYTES: u64 = 16u64
 
@@ -73,7 +79,7 @@ priv const CUBIN_ARG_TABLE_BUF_COUNT: u32 = 4u32
 // Wire-exact GPU structs (all `<= 64 B`, `@derive(Copy)`)
 // ---------------------------------------------------------------------------
 
-/// GPU header at offset `0` of `ObjTable` (40 B raw; padded to 64 B in the
+/// GPU header at offset `0` of `ObjTable` (48 B raw; padded to 64 B in the
 /// buffer). Matches `struct CudaObjTable` in `cubin_metal/msl_preamble.blood`.
 @repr(C, nopad)
 @derive(Copy, Eq, Hash, Show)
@@ -85,11 +91,12 @@ pub struct CudaObjTableHeader {
     pub surf_cap: u32 = 0u32
     pub atom_lock_mask: u32 = 0u32
     pub _pad: u32 = 0u32
+    pub sured_faults_va: u64 = 0u64
 }
 
-/// Serialize `h` to its exact 40-byte little-endian layout.
-pub fn CudaObjTableHeader.pack(h: CudaObjTableHeader) -> [u8; 40] {
-    let out: [u8; 40] = [0u8; 40]
+/// Serialize `h` to its exact 48-byte little-endian layout.
+pub fn CudaObjTableHeader.pack(h: CudaObjTableHeader) -> [u8; 48] {
+    let out: [u8; 48] = [0u8; 48]
     std.bytes.store_u64_le_slice(mut out, 0u64, h.tex_va)
     std.bytes.store_u64_le_slice(mut out, 8u64, h.surf_va)
     std.bytes.store_u64_le_slice(mut out, 16u64, h.atom_locks_va)
@@ -97,10 +104,11 @@ pub fn CudaObjTableHeader.pack(h: CudaObjTableHeader) -> [u8; 40] {
     std.bytes.store_u32_le_slice(mut out, 28u64, h.surf_cap)
     std.bytes.store_u32_le_slice(mut out, 32u64, h.atom_lock_mask)
     std.bytes.store_u32_le_slice(mut out, 36u64, h._pad)
+    std.bytes.store_u64_le_slice(mut out, 40u64, h.sured_faults_va)
     out
 }
 
-/// Serialize `h` into the 64-byte zero-padded header slot (`40..64` are zero).
+/// Serialize `h` into the 64-byte zero-padded header slot (`48..64` are zero).
 pub fn CudaObjTableHeader.pack_padded(h: CudaObjTableHeader) -> [u8; 64] {
     let out: [u8; 64] = [0u8; 64]
     std.bytes.store_u64_le_slice(mut out, 0u64, h.tex_va)
@@ -110,10 +118,11 @@ pub fn CudaObjTableHeader.pack_padded(h: CudaObjTableHeader) -> [u8; 64] {
     std.bytes.store_u32_le_slice(mut out, 28u64, h.surf_cap)
     std.bytes.store_u32_le_slice(mut out, 32u64, h.atom_lock_mask)
     std.bytes.store_u32_le_slice(mut out, 36u64, h._pad)
+    std.bytes.store_u64_le_slice(mut out, 40u64, h.sured_faults_va)
     out
 }
 
-/// Deserialize a 40-byte little-endian `CudaObjTableHeader` at `data[offset..]`.
+/// Deserialize a 48-byte little-endian `CudaObjTableHeader` at `data[offset..]`.
 pub fn CudaObjTableHeader.unpack(data: [u8], offset: u64) -> CudaObjTableHeader fails { ExtrasError } {
     let _ = checked_range_u64(offset, CUBIN_OBJ_TABLE_HEADER_RAW_BYTES, data.len(), "CudaObjTableHeader")?
     CudaObjTableHeader {
@@ -124,6 +133,7 @@ pub fn CudaObjTableHeader.unpack(data: [u8], offset: u64) -> CudaObjTableHeader 
         surf_cap: std.bytes.load_u32_le(data, offset + 28u64)
         atom_lock_mask: std.bytes.load_u32_le(data, offset + 32u64)
         _pad: std.bytes.load_u32_le(data, offset + 36u64)
+        sured_faults_va: std.bytes.load_u64_le(data, offset + 40u64)
     }
 }
 
@@ -162,35 +172,38 @@ pub fn CudaTexSlot.unpack(data: [u8], offset: u64) -> CudaTexSlot fails { Extras
     }
 }
 
-/// One CUDA surface-object entry (24 B). Matches `struct CudaSurfSlot` in
+/// One CUDA surface-object entry (32 B). Matches `struct CudaSurfSlot` in
 /// `cubin_metal/msl_preamble.blood`.
 @repr(C, nopad)
 @derive(Copy, Eq, Hash, Show)
 pub struct CudaSurfSlot {
     pub rw_id: u64 = 0u64
     pub urw_id: u64 = 0u64
+    pub ulrw_id: u64 = 0u64
     pub valid: u32 = 0u32
     pub fmt: u32 = 0u32
 }
 
-/// Serialize `s` to its exact 24-byte little-endian layout.
-pub fn CudaSurfSlot.pack(s: CudaSurfSlot) -> [u8; 24] {
-    let out: [u8; 24] = [0u8; 24]
+/// Serialize `s` to its exact 32-byte little-endian layout.
+pub fn CudaSurfSlot.pack(s: CudaSurfSlot) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
     std.bytes.store_u64_le_slice(mut out, 0u64, s.rw_id)
     std.bytes.store_u64_le_slice(mut out, 8u64, s.urw_id)
-    std.bytes.store_u32_le_slice(mut out, 16u64, s.valid)
-    std.bytes.store_u32_le_slice(mut out, 20u64, s.fmt)
+    std.bytes.store_u64_le_slice(mut out, 16u64, s.ulrw_id)
+    std.bytes.store_u32_le_slice(mut out, 24u64, s.valid)
+    std.bytes.store_u32_le_slice(mut out, 28u64, s.fmt)
     out
 }
 
-/// Deserialize a 24-byte little-endian `CudaSurfSlot` at `data[offset..]`.
+/// Deserialize a 32-byte little-endian `CudaSurfSlot` at `data[offset..]`.
 pub fn CudaSurfSlot.unpack(data: [u8], offset: u64) -> CudaSurfSlot fails { ExtrasError } {
     let _ = checked_range_u64(offset, CUBIN_SURF_SLOT_BYTES, data.len(), "CudaSurfSlot")?
     CudaSurfSlot {
         rw_id: std.bytes.load_u64_le(data, offset)
         urw_id: std.bytes.load_u64_le(data, offset + 8u64)
-        valid: std.bytes.load_u32_le(data, offset + 16u64)
-        fmt: std.bytes.load_u32_le(data, offset + 20u64)
+        ulrw_id: std.bytes.load_u64_le(data, offset + 16u64)
+        valid: std.bytes.load_u32_le(data, offset + 24u64)
+        fmt: std.bytes.load_u32_le(data, offset + 28u64)
     }
 }
 
@@ -478,6 +491,7 @@ pub struct ObjTable {
     atom_locks_buf: port_metal4.Buffer
     gpu_va: u64
     atom_locks_va: u64
+    sured_faults_va: u64
     total_bytes: u64
     default_sampler: port_metal4.SamplerState
     default_sampler_id: u64
@@ -488,6 +502,7 @@ pub struct ObjTable {
     tex_next: u32
     surf_map: Map<u64, u32>
     surf_next: u32
+    owned_surf_views: Vec<port_metal4.Texture>
     destroyed: bool
 }
 
@@ -536,16 +551,18 @@ pub fn ObjTable.new_with_caps(
     errdefer port_metal4.release(buf.handle())
     zero_shared_buffer(buf, total_bytes)?
 
+    let locks_alloc_bytes = CUBIN_ATOM_LOCKS_BYTES + CUBIN_SURED_FAULTS_BYTES
     let atom_locks_buf = try {
-        port_metal4.Buffer.new(mtl, CUBIN_ATOM_LOCKS_BYTES, shared_opts, "port cubin atomic64 locks")?
+        port_metal4.Buffer.new(mtl, locks_alloc_bytes, shared_opts, "port cubin atomic64 locks")?
     } catch {
         e => fail err_from_metal(e)
     }
     errdefer port_metal4.release(atom_locks_buf.handle())
-    zero_shared_buffer(atom_locks_buf, CUBIN_ATOM_LOCKS_BYTES)?
+    zero_shared_buffer(atom_locks_buf, locks_alloc_bytes)?
 
     let gpu_va = buf.gpu_address()
     let atom_locks_va = atom_locks_buf.gpu_address()
+    let sured_faults_va = checked_add_u64(atom_locks_va, CUBIN_ATOM_LOCKS_BYTES, "ObjTable sured_faults_va")?
     let hdr = CudaObjTableHeader {
         tex_va: checked_add_u64(gpu_va, CUBIN_OBJ_TABLE_TEX_OFFSET, "ObjTable tex_va")?
         surf_va: checked_add_u64(gpu_va, surf_offset, "ObjTable surf_va")?
@@ -554,6 +571,7 @@ pub fn ObjTable.new_with_caps(
         surf_cap
         atom_lock_mask: CUBIN_ATOM_LOCK_COUNT - 1u32
         _pad: 0u32
+        sured_faults_va
     }
     try { buf.write(0u64, hdr.pack_padded())? } catch { e => fail err_from_metal(e) }
 
@@ -584,6 +602,7 @@ pub fn ObjTable.new_with_caps(
         atom_locks_buf
         gpu_va
         atom_locks_va
+        sured_faults_va
         total_bytes
         default_sampler
         default_sampler_id
@@ -594,6 +613,7 @@ pub fn ObjTable.new_with_caps(
         tex_next: 1u32
         surf_map: Map.new()
         surf_next: 1u32
+        owned_surf_views: []
         destroyed: false
     }
 }
@@ -606,6 +626,7 @@ priv fn ObjTable.require_alive(tbl: ObjTable) fails { ExtrasError } {
 
 pub fn ObjTable.gpu_va(tbl: ObjTable) -> u64 { tbl.gpu_va }
 pub fn ObjTable.atom_locks_va(tbl: ObjTable) -> u64 { tbl.atom_locks_va }
+pub fn ObjTable.sured_faults_va(tbl: ObjTable) -> u64 { tbl.sured_faults_va }
 pub fn ObjTable.total_bytes(tbl: ObjTable) -> u64 { tbl.total_bytes }
 pub fn ObjTable.surf_offset(tbl: ObjTable) -> u64 { tbl.surf_offset }
 pub fn ObjTable.tex_cap(tbl: ObjTable) -> u32 { tbl.tex_cap }
@@ -617,6 +638,19 @@ pub fn ObjTable.buffer_handle(tbl: ObjTable) -> port_metal4.MtlHandle { tbl.buf.
 pub fn ObjTable.atom_locks_handle(tbl: ObjTable) -> port_metal4.MtlHandle { tbl.atom_locks_buf.handle() }
 pub fn ObjTable.default_sampler_handle(tbl: ObjTable) -> port_metal4.MtlHandle { tbl.default_sampler.handle() }
 pub fn ObjTable.is_destroyed(tbl: ObjTable) -> bool { tbl.destroyed }
+
+/// Read the sticky GPU `sured` fault bitmask stored in the `atom_locks_buf` tail
+/// (bit 0 = `sured.p.2d.b64` hit a valid slot without `CUBIN_SURF_VALID_ATOMIC64`).
+pub fn ObjTable.sured_fault_mask(
+    tbl: ObjTable,
+) -> u32 needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    tbl.require_alive()?
+    let raw: [u8; 4] = [0u8; 4]
+    try { tbl.atom_locks_buf.read(CUBIN_ATOM_LOCKS_BYTES, mut raw)? } catch {
+        e => fail err_from_metal(e)
+    }
+    std.bytes.load_u32_le(raw, 0u64)
+}
 
 /// Read a bounded slice of raw bytes from the backing `ObjTable` GPU buffer.
 pub fn ObjTable.read_bytes(
@@ -633,7 +667,7 @@ pub fn ObjTable.read_bytes(
 pub fn ObjTable.read_header(
     tbl: ObjTable,
 ) -> CudaObjTableHeader needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
-    let raw: [u8; 40] = [0u8; 40]
+    let raw: [u8; 48] = [0u8; 48]
     tbl.read_bytes(0u64, mut raw)?
     CudaObjTableHeader.unpack(raw, 0u64)?
 }
@@ -663,7 +697,7 @@ pub fn ObjTable.read_surf_slot(
         fail .OutOfBounds { message: "cubin: surface slot $idx out of bounds (cap ${tbl.surf_cap})" }
     }
     let off = tbl.surf_offset + idx.to_u64() * CUBIN_SURF_SLOT_BYTES
-    let raw: [u8; 24] = [0u8; 24]
+    let raw: [u8; 32] = [0u8; 32]
     try { tbl.buf.read(off, mut raw)? } catch { e => fail err_from_metal(e) }
     CudaSurfSlot.unpack(raw, 0u64)?
 }
@@ -704,12 +738,23 @@ pub fn ObjTable.insert_tex(
     idx
 }
 
-/// Register UAV resource ID `rw_id` with optional `DXGI_FORMAT` `fmt`,
-/// deduplicating on `rw_id` (and backfilling `fmt` if the existing slot had
-/// `fmt == 0` and the new `fmt != 0`, matching Rust `ObjTable::insert_surf`).
-pub fn ObjTable.insert_surf(
+priv fn cubin_dxgi_from_mtl_format(mtl_fmt: u32) -> u32 {
+    match mtl_fmt {
+        103u32 => 17u32 // RG32Uint -> DXGI_FORMAT_R32G32_UINT
+        104u32 => 18u32 // RG32Sint -> DXGI_FORMAT_R32G32_SINT
+        105u32 => 16u32 // RG32Float -> DXGI_FORMAT_R32G32_FLOAT
+        113u32 => 12u32 // RGBA16Uint -> DXGI_FORMAT_R16G16B16A16_UINT
+        114u32 => 14u32 // RGBA16Sint -> DXGI_FORMAT_R16G16B16A16_SINT
+        115u32 => 10u32 // RGBA16Float -> DXGI_FORMAT_R16G16B16A16_FLOAT
+        _ => 0u32
+    }
+}
+
+priv fn ObjTable.insert_surf_entry(
     mut tbl: ObjTable,
     rw_id: u64,
+    ulrw_id: u64,
+    valid: u32,
     fmt: u32,
 ) -> u32 needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
     tbl.require_alive()?
@@ -719,7 +764,7 @@ pub fn ObjTable.insert_surf(
     if tbl.surf_map.lookup(rw_id) is .Some(idx) {
         if fmt != 0u32 {
             let off = tbl.surf_offset + idx.to_u64() * CUBIN_SURF_SLOT_BYTES
-            let raw: [u8; 24] = [0u8; 24]
+            let raw: [u8; 32] = [0u8; 32]
             try { tbl.buf.read(off, mut raw)? } catch { e => fail err_from_metal(e) }
             let cur = CudaSurfSlot.unpack(raw, 0u64)?
             if cur.fmt == 0u32 {
@@ -738,7 +783,8 @@ pub fn ObjTable.insert_surf(
     let slot = CudaSurfSlot {
         rw_id
         urw_id: rw_id
-        valid: 1u32
+        ulrw_id
+        valid
         fmt
     }
     let off = tbl.surf_offset + idx.to_u64() * CUBIN_SURF_SLOT_BYTES
@@ -746,6 +792,111 @@ pub fn ObjTable.insert_surf(
     tbl.surf_next = idx + 1u32
     tbl.surf_map.insert(rw_id, idx)
     idx
+}
+
+priv fn ObjTable.insert_surf_resolved(
+    mut tbl: ObjTable,
+    dev: d3d12_resources.D3d12Device,
+    rw_id: u64,
+    dxgi_fmt: u32,
+) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    tbl.require_alive()?
+    if rw_id == 0u64 {
+        return 0u32
+    }
+    let view_info = dev.resolve_texture_view_info(rw_id)
+    let eff_fmt = if dxgi_fmt != 0u32 {
+        dxgi_fmt
+    } else {
+        match view_info {
+            .Some(vi) => cubin_dxgi_from_mtl_format(vi.view_format)
+            .None => 0u32
+        }
+    }
+    if tbl.surf_map.contains(rw_id) {
+        return tbl.insert_surf_entry(rw_id, 0u64, CUBIN_SURF_VALID, eff_fmt)?
+    }
+    if tbl.surf_next >= tbl.surf_cap {
+        fail .OutOfMemory {
+            message: "cubin: CUDA surface object table exhausted (${tbl.surf_cap} slots)"
+        }
+    }
+    let ulrw_id: u64 = 0u64
+    let valid: u32 = CUBIN_SURF_VALID
+    let owned_view = port_metal4.Texture.null()
+    if view_info is .Some(vi) {
+        let has_atomic = (vi.mtl_usage & d3d12_resources.TEXTURE_USAGE_SHADER_ATOMIC) != 0u32
+        let is_2d_1x = vi.texture_type == port_metal4.TEXTURE_TYPE_2D && vi.sample_count == 1u32
+        let unsigned_ok = eff_fmt != 18u32
+        let rg32u = d3d12_types.PIXEL_FORMAT_RG32_UINT
+        if has_atomic && is_2d_1x && unsigned_ok && vi.view_format == rg32u {
+            ulrw_id = rw_id
+            valid = CUBIN_SURF_VALID | CUBIN_SURF_VALID_ATOMIC64
+        } else if has_atomic && is_2d_1x && unsigned_ok && vi.base_format == rg32u && vi.view_format != rg32u {
+            let base_tex_opt: Option<port_metal4.Texture> = match dev.resolve_texture_id(rw_id) {
+                .Some(rid) => try { dev.get_resource(rid)?.mtl_texture() } catch {
+                    d3d12_resources.D3d12Error.StaleHandle { .. } => .None
+                    d3d12_resources.D3d12Error.DeviceRemoved { .. } => .None
+                    e => fail err_from_resource(e)
+                }
+                .None => .None
+            }
+            if base_tex_opt is .Some(base_tex) {
+                let vt = try {
+                    base_tex.new_view(
+                        rg32u,
+                        port_metal4.TEXTURE_TYPE_2D,
+                        vi.mip_level,
+                        1u32,
+                        vi.array_slice,
+                        1u32,
+                        port_metal4.SWIZZLE_IDENTITY,
+                        -1.0f32,
+                    )?
+                } catch {
+                    e => fail err_from_metal(e)
+                }
+                let vid = vt.gpu_resource_id()
+                if vid == 0u64 {
+                    port_metal4.release(vt.handle())
+                    fail .Failed { message: "cubin: RG32Uint atomic surface view returned null gpuResourceID" }
+                }
+                if (try dev.add_resident(vt.handle())) is .Err(e) {
+                    port_metal4.release(vt.handle())
+                    fail err_from_resource(e)
+                }
+                owned_view = vt
+                ulrw_id = vid
+                valid = CUBIN_SURF_VALID | CUBIN_SURF_VALID_ATOMIC64
+            }
+        }
+    }
+    match (try tbl.insert_surf_entry(rw_id, ulrw_id, valid, eff_fmt)) {
+        .Ok(idx) => {
+            if !owned_view.is_null() {
+                tbl.owned_surf_views.push(owned_view)
+            }
+            idx
+        }
+        .Err(e) => {
+            if !owned_view.is_null() {
+                let _ = (try dev.remove_resident(owned_view.handle())).is_ok()
+                port_metal4.release(owned_view.handle())
+            }
+            fail e
+        }
+    }
+}
+
+/// Register UAV resource ID `rw_id` with optional `DXGI_FORMAT` `fmt`,
+/// deduplicating on `rw_id` (and backfilling `fmt` if the existing slot had
+/// `fmt == 0` and the new `fmt != 0`, matching Rust `ObjTable::insert_surf`).
+pub fn ObjTable.insert_surf(
+    mut tbl: ObjTable,
+    rw_id: u64,
+    fmt: u32,
+) -> u32 needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    tbl.insert_surf_entry(rw_id, 0u64, CUBIN_SURF_VALID, fmt)?
 }
 
 /// Remove `ObjTable` buffers from device residency (when `dev` is still alive)
@@ -775,8 +926,17 @@ pub fn ObjTable.destroy(
         port_metal4.release(tbl.default_sampler.handle())
         tbl.default_sampler = port_metal4.SamplerState.null()
     }
+    while (try tbl.owned_surf_views.pop()) is .Ok(vt) {
+        if !vt.is_null() {
+            if alive {
+                let _ = (try dev.remove_resident(vt.handle())).is_ok()
+            }
+            port_metal4.release(vt.handle())
+        }
+    }
     tbl.gpu_va = 0u64
     tbl.atom_locks_va = 0u64
+    tbl.sured_faults_va = 0u64
     tbl.default_sampler_id = 0u64
     tbl.tex_map = Map.new()
     tbl.surf_map = Map.new()
@@ -1049,6 +1209,19 @@ pub fn CubinRuntime.obj_table(rt: CubinRuntime) -> Option<view ObjTable> from { 
     match rt.obj_table {
         .Some(tbl) => .Some(tbl)
         .None => .None
+    }
+}
+
+/// Read the sticky GPU `sured` fault bitmask (bit 0 = `sured.p.2d.b64` hit a
+/// valid surface slot lacking `CUBIN_SURF_VALID_ATOMIC64`), or `0` before the
+/// `ObjTable` is initialized.
+pub fn CubinRuntime.sured_fault_mask(
+    rt: CubinRuntime,
+) -> u32 needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    rt.require_alive()?
+    match rt.obj_table {
+        .Some(tbl) => tbl.sured_fault_mask()?
+        .None => 0u32
     }
 }
 
@@ -1498,8 +1671,10 @@ pub fn CubinRuntime.register_surface_id(
     rt.register_surface_id_with_format(dev, rw_id, 0u32)?
 }
 
-/// Register a UAV `MTLResourceID` and optional `DXGI_FORMAT` (so raw
-/// `sust.b.2d.b32` byte-addressed stores unpack packed 32-bit formats accurately).
+/// Register a UAV `MTLResourceID` and optional `DXGI_FORMAT` (backfilling
+/// 64-bpp formats from `D3d12Device` when `dxgi_fmt == 0` and enabling native
+/// `texture2d<ulong>` `sured` atomics only when `RG32Uint` + `ShaderAtomic` +
+/// unsigned 2D single-sample).
 pub fn CubinRuntime.register_surface_id_with_format(
     mut rt: CubinRuntime,
     dev: d3d12_resources.D3d12Device,
@@ -1512,7 +1687,7 @@ pub fn CubinRuntime.register_surface_id_with_format(
     let .Some(tbl) = std.mem.replace(mut rt.obj_table, .None) else {
         fail .Failed { message: "cubin: missing ObjTable after initialization" }
     }
-    let res = try tbl.insert_surf(rw_id, dxgi_fmt)
+    let res = try tbl.insert_surf_resolved(dev, rw_id, dxgi_fmt)
     rt.obj_table = .Some(move tbl)
     res?
 }

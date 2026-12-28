@@ -16,6 +16,7 @@ struct CudaTexSlot {
 struct CudaSurfSlot {
     texture2d<float, access::read_write> rw;
     texture2d<uint, access::read_write> urw;
+    texture2d<ulong, access::read_write> ulrw;
     uint32_t valid;
     uint32_t fmt;
 };
@@ -28,6 +29,7 @@ struct CudaObjTable {
     uint32_t surf_cap;
     uint32_t atom_lock_mask;
     uint32_t _pad;
+    device metal::atomic_uint* sured_faults;
 };
 
 static inline uint16_t ptx_shl16(uint16_t a, uint32_t s) { return s >= 16u ? uint16_t(0u) : uint16_t(uint32_t(a) << s); }
@@ -455,11 +457,17 @@ static inline bool ptx_is_int_dxgi_fmt(uint32_t fmt) {
         || fmt == 12u || fmt == 14u || fmt == 30u || fmt == 32u || fmt == 25u || fmt == 3u || fmt == 4u;
 }
 
+static inline void ptx_surf_atomic64_fence(device const CudaSurfSlot& s) {
+    if ((s.valid & 2u) != 0u) {
+        metal::atomic_thread_fence(metal::mem_flags::mem_texture, metal::memory_order_seq_cst, metal::thread_scope_device);
+    }
+}
+
 static inline float4 ptx_suld_2d(constant CudaObjTable& objs, uint64_t h, int32_t x, int32_t y, bool clamp) {
     uint32_t idx = uint32_t(h);
     if (idx == 0u || idx >= objs.surf_cap) return float4(0.0f);
     device const CudaSurfSlot& s = objs.surf[idx];
-    if (s.valid == 0u) return float4(0.0f);
+    if ((s.valid & 1u) == 0u) return float4(0.0f);
     int32_t w = int32_t(s.rw.get_width());
     int32_t hh = int32_t(s.rw.get_height());
     if (w <= 0 || hh <= 0) return float4(0.0f);
@@ -468,6 +476,7 @@ static inline float4 ptx_suld_2d(constant CudaObjTable& objs, uint64_t h, int32_
         x = metal::clamp(x, 0, w - 1);
         y = metal::clamp(y, 0, hh - 1);
     }
+    ptx_surf_atomic64_fence(s);
     return s.rw.read(uint2(x, y));
 }
 
@@ -475,7 +484,7 @@ static inline bool ptx_sust_2d(constant CudaObjTable& objs, uint64_t h, int32_t 
     uint32_t idx = uint32_t(h);
     if (idx == 0u || idx >= objs.surf_cap) return true;
     device const CudaSurfSlot& s = objs.surf[idx];
-    if (s.valid == 0u) return true;
+    if ((s.valid & 1u) == 0u) return true;
     bool is_int = ptx_is_int_dxgi_fmt(s.fmt);
     uint32_t w = is_int ? s.urw.get_width() : s.rw.get_width();
     uint32_t hh = is_int ? s.urw.get_height() : s.rw.get_height();
@@ -490,6 +499,7 @@ static inline bool ptx_sust_2d(constant CudaObjTable& objs, uint64_t h, int32_t 
     } else {
         s.rw.write(val, uint2(x, y));
     }
+    ptx_surf_atomic64_fence(s);
     return true;
 }
 
@@ -610,7 +620,7 @@ static inline uint4 ptx_suld_bytes_2d(constant CudaObjTable& objs, uint64_t h, i
     uint32_t idx = uint32_t(h);
     if (idx == 0u || idx >= objs.surf_cap) return uint4(0u);
     device const CudaSurfSlot& s = objs.surf[idx];
-    if (s.valid == 0u) return uint4(0u);
+    if ((s.valid & 1u) == 0u) return uint4(0u);
     uint32_t fmt = (s.fmt != 0u) ? s.fmt : fallback_fmt;
     uint32_t shift = ptx_dxgi_bpt_shift(fmt);
     if (shift == 255u) return uint4(0u);
@@ -628,6 +638,7 @@ static inline uint4 ptx_suld_bytes_2d(constant CudaObjTable& objs, uint64_t h, i
     uint32_t out[4] = { 0u, 0u, 0u, 0u };
     int32_t cached_tx = -1;
     uint4 cached_val = uint4(0u);
+    ptx_surf_atomic64_fence(s);
     for (uint32_t i = 0u; i < nbytes; ++i) {
         int64_t px = int64_t(bx) + int64_t(i);
         int32_t tx = int32_t(px >> shift);
@@ -651,7 +662,7 @@ static inline bool ptx_sust_b32_2d(constant CudaObjTable& objs, uint64_t h, int3
     uint32_t idx = uint32_t(h);
     if (idx == 0u || idx >= objs.surf_cap) return true;
     device const CudaSurfSlot& s = objs.surf[idx];
-    if (s.valid == 0u) return true;
+    if ((s.valid & 1u) == 0u) return true;
     bool is_int = ptx_is_int_dxgi_fmt(s.fmt);
     uint32_t w = is_int ? s.urw.get_width() : s.rw.get_width();
     uint32_t hh = is_int ? s.urw.get_height() : s.rw.get_height();
@@ -663,24 +674,28 @@ static inline bool ptx_sust_b32_2d(constant CudaObjTable& objs, uint64_t h, int3
             half2 hv = as_type<half2>(bits);
             if (tx < w) s.rw.write(float4(float(hv.x), 0.0f, 0.0f, 1.0f), uint2(tx, y));
             if (tx + 1u < w) s.rw.write(float4(float(hv.y), 0.0f, 0.0f, 1.0f), uint2(tx + 1u, y));
+            if (tx < w) ptx_surf_atomic64_fence(s);
             return tx + 1u < w;
         }
         case 56u: { // DXGI_FORMAT_R16_UNORM (2 B/texel)
             uint32_t tx = uint32_t(bx) >> 1u;
             if (tx < w) s.rw.write(float4(float(bits & 0xffffu) * (1.0f / 65535.0f), 0.0f, 0.0f, 1.0f), uint2(tx, y));
             if (tx + 1u < w) s.rw.write(float4(float(bits >> 16u) * (1.0f / 65535.0f), 0.0f, 0.0f, 1.0f), uint2(tx + 1u, y));
+            if (tx < w) ptx_surf_atomic64_fence(s);
             return tx + 1u < w;
         }
         case 58u: { // DXGI_FORMAT_R16_SNORM (2 B/texel)
             uint32_t tx = uint32_t(bx) >> 1u;
             if (tx < w) s.rw.write(float4(metal::clamp(float(int16_t(bits & 0xffffu)) / 32767.0f, -1.0f, 1.0f), 0.0f, 0.0f, 1.0f), uint2(tx, y));
             if (tx + 1u < w) s.rw.write(float4(metal::clamp(float(int16_t(bits >> 16u)) / 32767.0f, -1.0f, 1.0f), 0.0f, 0.0f, 1.0f), uint2(tx + 1u, y));
+            if (tx < w) ptx_surf_atomic64_fence(s);
             return tx + 1u < w;
         }
         case 49u: { // DXGI_FORMAT_R8G8_UNORM (2 B/texel)
             uint32_t tx = uint32_t(bx) >> 1u;
             if (tx < w) s.rw.write(float4(float(bits & 0xffu) * (1.0f / 255.0f), float((bits >> 8u) & 0xffu) * (1.0f / 255.0f), 0.0f, 1.0f), uint2(tx, y));
             if (tx + 1u < w) s.rw.write(float4(float((bits >> 16u) & 0xffu) * (1.0f / 255.0f), float((bits >> 24u) & 0xffu) * (1.0f / 255.0f), 0.0f, 1.0f), uint2(tx + 1u, y));
+            if (tx < w) ptx_surf_atomic64_fence(s);
             return tx + 1u < w;
         }
         case 61u: { // DXGI_FORMAT_R8_UNORM (1 B/texel)
@@ -688,6 +703,7 @@ static inline bool ptx_sust_b32_2d(constant CudaObjTable& objs, uint64_t h, int3
             for (uint32_t k = 0u; k < 4u; ++k) {
                 if (tx + k < w) s.rw.write(float4(float((bits >> (k * 8u)) & 0xffu) * (1.0f / 255.0f), 0.0f, 0.0f, 1.0f), uint2(tx + k, y));
             }
+            if (tx < w) ptx_surf_atomic64_fence(s);
             return tx + 3u < w;
         }
         default: break;
@@ -720,6 +736,7 @@ static inline bool ptx_sust_b32_2d(constant CudaObjTable& objs, uint64_t h, int3
         } break;
         case 42u: case 43u: { // R32_UINT / SINT
             s.urw.write(uint4(bits, 0u, 0u, 0u), uint2(x, y));
+            ptx_surf_atomic64_fence(s);
             return true;
         }
         case 41u: { // R32_FLOAT
@@ -735,6 +752,7 @@ static inline bool ptx_sust_b32_2d(constant CudaObjTable& objs, uint64_t h, int3
     } else {
         s.rw.write(val, uint2(x, y));
     }
+    ptx_surf_atomic64_fence(s);
     return true;
 }
 
@@ -742,7 +760,7 @@ static inline bool ptx_sust_b64_2d(constant CudaObjTable& objs, uint64_t h, int3
     uint32_t idx = uint32_t(h);
     if (idx == 0u || idx >= objs.surf_cap) return true;
     device const CudaSurfSlot& s = objs.surf[idx];
-    if (s.valid == 0u) return true;
+    if ((s.valid & 1u) == 0u) return true;
     uint32_t lo = uint32_t(bits);
     uint32_t hi = uint32_t(bits >> 32u);
     uint32_t shift = (s.fmt != 0u) ? ptx_dxgi_bpt_shift(s.fmt) : 3u;
@@ -768,6 +786,7 @@ static inline bool ptx_sust_b64_2d(constant CudaObjTable& objs, uint64_t h, int3
             if (upper) { cur.z = as_type<float>(lo); cur.w = as_type<float>(hi); } else { cur.x = as_type<float>(lo); cur.y = as_type<float>(hi); }
             s.rw.write(cur, uint2(tx, uint32_t(y)));
         }
+        ptx_surf_atomic64_fence(s);
         return true;
     }
     uint32_t tx = uint32_t(bx) >> 3u;
@@ -775,29 +794,53 @@ static inline bool ptx_sust_b64_2d(constant CudaObjTable& objs, uint64_t h, int3
     switch (s.fmt) {
         case 12u: case 14u:
             s.urw.write(uint4(lo & 0xffffu, lo >> 16u, hi & 0xffffu, hi >> 16u), uint2(tx, uint32_t(y)));
-            return true;
+            break;
         case 17u: case 18u:
             s.urw.write(uint4(lo, hi, 0u, 0u), uint2(tx, uint32_t(y)));
-            return true;
+            break;
         case 10u: {
             half2 h0 = as_type<half2>(lo);
             half2 h1 = as_type<half2>(hi);
             s.rw.write(float4(float(h0.x), float(h0.y), float(h1.x), float(h1.y)), uint2(tx, uint32_t(y)));
-            return true;
+            break;
         }
         case 11u:
             s.rw.write(float4(float(lo & 0xffffu), float(lo >> 16u), float(hi & 0xffffu), float(hi >> 16u)) * (1.0f / 65535.0f), uint2(tx, uint32_t(y)));
-            return true;
+            break;
         case 13u:
             s.rw.write(float4(
                 metal::clamp(float(int16_t(lo & 0xffffu)) / 32767.0f, -1.0f, 1.0f),
                 metal::clamp(float(int16_t(lo >> 16u)) / 32767.0f, -1.0f, 1.0f),
                 metal::clamp(float(int16_t(hi & 0xffffu)) / 32767.0f, -1.0f, 1.0f),
                 metal::clamp(float(int16_t(hi >> 16u)) / 32767.0f, -1.0f, 1.0f)), uint2(tx, uint32_t(y)));
-            return true;
+            break;
         default:
             s.rw.write(float4(as_type<float>(lo), as_type<float>(hi), 0.0f, 1.0f), uint2(tx, uint32_t(y)));
-            return true;
+            break;
+    }
+    ptx_surf_atomic64_fence(s);
+    return true;
+}
+
+static inline void ptx_sured_b64_2d(constant CudaObjTable& objs, uint64_t h, int32_t x, int32_t y, uint64_t val, bool is_max) {
+    uint32_t idx = uint32_t(h);
+    if (idx == 0u || idx >= objs.surf_cap) return;
+    device const CudaSurfSlot& s = objs.surf[idx];
+    if ((s.valid & 1u) == 0u) return;
+    if ((s.valid & 2u) == 0u) {
+        if (objs.sured_faults != nullptr) {
+            metal::atomic_fetch_or_explicit(objs.sured_faults, 1u, metal::memory_order_relaxed);
+        }
+        return;
+    }
+    uint32_t w = s.ulrw.get_width();
+    uint32_t hh = s.ulrw.get_height();
+    if (x < 0 || y < 0 || uint32_t(x) >= w || uint32_t(y) >= hh) return;
+    ulong4 v = ulong4(val, 0ul, 0ul, 0ul);
+    if (is_max) {
+        s.ulrw.atomic_max(uint2(uint32_t(x), uint32_t(y)), v);
+    } else {
+        s.ulrw.atomic_min(uint2(uint32_t(x), uint32_t(y)), v);
     }
 }
 

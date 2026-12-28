@@ -1106,9 +1106,96 @@ test "uav textures on atomic-capable 32/64-bit formats set ShaderAtomic usage" {
                 assert (dev.get_resource(rid)?.mtl_usage() & want_bits) == want_bits
             }
         }
-        // RGBA16F (10), R32G32_TYPELESS (15), R32G32_SINT (18), R32_TYPELESS (39) must NOT set ShaderAtomic
-        // (Metal API validation restricts ShaderAtomic to R32Uint, R32Sint, and RG32Uint).
-        for fmt in [10u32, 15u32, 18u32, 39u32] {
+        // R32G32_TYPELESS (15) with UAV (committed & placed) promotes to RG32Uint + ShaderAtomic + PixelFormatView.
+        let want_typeless = want_bits | port_metal4.TEXTURE_USAGE_PIXEL_FORMAT_VIEW
+        let r_tl = dev.create_committed_resource(
+            heap_props_default(), HEAP_FLAG_NONE,
+            texture_2d_desc(15u32, 8u32, 8u32, 2u16, 2u16, 1u32, uav_flag),
+            STATE_UNORDERED_ACCESS, .None, "uav-rg32-typeless",
+        )?
+        assert dev.get_resource(r_tl)?.mtl_format() == d3d12_types.PIXEL_FORMAT_RG32_UINT
+        assert (dev.get_resource(r_tl)?.mtl_usage() & want_typeless) == want_typeless
+
+        let heap_id = dev.create_heap(d3d12_types.HeapDesc {
+            size_in_bytes: 512u64 * 1024u64
+            properties: heap_props_default()
+            alignment: 0u64
+            flags: HEAP_FLAG_NONE
+        }, "uav-tl-heap")?
+        let r_tl_placed = dev.create_placed_resource(
+            heap_id, 0u64,
+            texture_2d_desc(15u32, 8u32, 8u32, 2u16, 1u16, 1u32, uav_flag),
+            STATE_UNORDERED_ACCESS, .None, "uav-rg32-typeless-placed",
+        )?
+        assert dev.get_resource(r_tl_placed)?.mtl_format() == d3d12_types.PIXEL_FORMAT_RG32_UINT
+        assert (dev.get_resource(r_tl_placed)?.mtl_usage() & want_typeless) == want_typeless
+
+        // Cast views on promoted R32G32_TYPELESS (UINT/FLOAT/SINT) succeed.
+        let dheap = dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc {
+            heap_type: DESC_HEAP_TYPE_CBV_SRV_UAV, num_descriptors: 8u32, flags: 0u32,
+        }, "uav-tl-desc")?
+        let dbase = dev.get_desc_heap(dheap)?.cpu_descriptor_handle_for_heap_start()
+        let inc = RESOURCE_DESCRIPTOR_SIZE
+        let r_tl_base_id = dev.get_resource(r_tl)?.mtl_texture().unwrap_or(port_metal4.Texture.null()).gpu_resource_id()
+        assert r_tl_base_id != 0u64
+        for idx_fmt in [(0u32, 17u32, 103u32), (1u32, 16u32, 105u32), (2u32, 18u32, 104u32)] {
+            let (slot, dxgi_f, mtl_f) = idx_fmt
+            dev.create_uav(.Some(r_tl), .None, .Some(UavDesc {
+                format: dxgi_f, view_dimension: UAV_DIM_TEXTURE2DARRAY,
+                mip_slice: 1u32, first_array_slice: 1u32, array_size: 1u32,
+            }), dbase.offset(slot, inc)?)?
+            let vid = dev.read_descriptor_entry(dbase.offset(slot, inc)?)?.texture_view_id
+            assert vid != 0u64
+            let .Some(vi) = dev.resolve_texture_view_info(vid) else { assert false; return }
+            assert vi.base_format == d3d12_types.PIXEL_FORMAT_RG32_UINT
+            assert vi.view_format == mtl_f
+            assert (vi.mtl_usage & want_typeless) == want_typeless
+            assert vi.texture_type == port_metal4.TEXTURE_TYPE_2D_ARRAY
+            assert vi.sample_count == 1u32
+            assert vi.mip_level == 1u32
+            assert vi.array_slice == 1u32
+        }
+
+        // Identity UAV and pixel-format-cast fallback cached_views (with view pool disabled).
+        let r_u17 = dev.create_committed_resource(
+            heap_props_default(), HEAP_FLAG_NONE,
+            texture_2d_desc(17u32, 8u32, 8u32, 1u16, 1u16, 1u32, uav_flag),
+            STATE_UNORDERED_ACCESS, .None, "uav-rg32u-id",
+        )?
+        dev.create_uav(.Some(r_u17), .None, .Some(UavDesc {
+            format: 17u32, view_dimension: UAV_DIM_TEXTURE2D,
+        }), dbase.offset(3u32, inc)?)?
+        let id_vid = dev.read_descriptor_entry(dbase.offset(3u32, inc)?)?.texture_view_id
+        let .Some(vi_id) = dev.resolve_texture_view_info(id_vid) else { assert false; return }
+        assert vi_id.base_format == 103u32 && vi_id.view_format == 103u32
+        assert vi_id.texture_type == port_metal4.TEXTURE_TYPE_2D
+        assert vi_id.sample_count == 1u32 && vi_id.mip_level == 0u32 && vi_id.array_slice == 0u32
+
+        dev.disable_view_pool()
+        dev.create_srv(.Some(r_tl), .Some(SrvDesc {
+            format: 16u32, view_dimension: SRV_DIM_TEXTURE2D,
+            shader_4_component_mapping: DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            most_detailed_mip: 0u32, mip_levels: 2u32,
+        }), dbase.offset(5u32, inc)?)?
+        let srv_f_id = dev.read_descriptor_entry(dbase.offset(5u32, inc)?)?.texture_view_id
+        let .Some(vi_f) = dev.resolve_texture_view_info(srv_f_id) else { assert false; return }
+        assert vi_f.base_format == 103u32 && vi_f.view_format == 105u32
+        assert vi_f.texture_type == port_metal4.TEXTURE_TYPE_2D
+        assert vi_f.mip_level == 0u32 && vi_f.array_slice == 0u32
+        assert dev.resolve_texture_view_info(0u64).is_none()
+        assert dev.resolve_texture_view_info(0xDEAD_BEEFu64).is_none()
+
+        // Non-UAV R32G32_TYPELESS (15) stays RG32Float without ShaderAtomic.
+        let r_tl_nouav = dev.create_committed_resource(
+            heap_props_default(), HEAP_FLAG_NONE,
+            texture_2d_desc(15u32, 8u32, 8u32, 1u16, 1u16, 1u32, 0u32),
+            STATE_COMMON, .None, "srv-rg32-typeless",
+        )?
+        assert dev.get_resource(r_tl_nouav)?.mtl_format() == d3d12_types.PIXEL_FORMAT_RG32_FLOAT
+        assert (dev.get_resource(r_tl_nouav)?.mtl_usage() & TEXTURE_USAGE_SHADER_ATOMIC) == 0u32
+
+        // RGBA16F (10), R32G32_SINT (18), R32_TYPELESS (39) must NOT set ShaderAtomic.
+        for fmt in [10u32, 18u32, 39u32] {
             let r_other = dev.create_committed_resource(
                 heap_props_default(), HEAP_FLAG_NONE,
                 texture_2d_desc(fmt, 8u32, 8u32, 1u16, 1u16, 1u32, uav_flag),

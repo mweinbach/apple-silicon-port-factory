@@ -138,14 +138,17 @@ test "cubin_rt struct layouts constants and config helpers" {
     assert CUBIN_MAX_SURF_SLOTS == 4096u32
     assert CUBIN_ATOM_LOCK_COUNT == 262_144u32
     assert (CUBIN_ATOM_LOCK_COUNT & (CUBIN_ATOM_LOCK_COUNT - 1u32)) == 0u32
-    assert CUBIN_OBJ_TABLE_HEADER_RAW_BYTES == 40u64
+    assert CUBIN_OBJ_TABLE_HEADER_RAW_BYTES == 48u64
     assert CUBIN_OBJ_TABLE_HEADER_BYTES == 64u64
     assert CUBIN_TEX_SLOT_BYTES == 32u64
-    assert CUBIN_SURF_SLOT_BYTES == 24u64
+    assert CUBIN_SURF_SLOT_BYTES == 32u64
     assert CUBIN_OBJ_TABLE_TEX_OFFSET == 64u64
     assert CUBIN_OBJ_TABLE_SURF_OFFSET == 262_208u64
-    assert CUBIN_OBJ_TABLE_TOTAL_BYTES == 360_512u64
+    assert CUBIN_OBJ_TABLE_TOTAL_BYTES == 393_280u64
     assert CUBIN_ATOM_LOCKS_BYTES == 1_048_576u64
+    assert CUBIN_SURED_FAULTS_BYTES == 16u64
+    assert CUBIN_SURF_VALID == 1u32
+    assert CUBIN_SURF_VALID_ATOMIC64 == 2u32
     assert CUBIN_MAX_SPILLED_SMEM_POOL_BYTES == 268_435_456u64
 
     let hdr = CudaObjTableHeader {
@@ -156,23 +159,25 @@ test "cubin_rt struct layouts constants and config helpers" {
         surf_cap: 4096u32
         atom_lock_mask: 262_143u32
         _pad: 0u32
+        sured_faults_va: 0xCAFE_BABE_DEBD_BEEFu64
     }
-    let hp40 = hdr.pack()
-    assert hp40.len() == 40u64
-    assert std.bytes.load_u64_le(hp40, 0u64) == hdr.tex_va
-    assert std.bytes.load_u64_le(hp40, 8u64) == hdr.surf_va
-    assert std.bytes.load_u64_le(hp40, 16u64) == hdr.atom_locks_va
-    assert std.bytes.load_u32_le(hp40, 24u64) == 8192u32
-    assert std.bytes.load_u32_le(hp40, 28u64) == 4096u32
-    assert std.bytes.load_u32_le(hp40, 32u64) == 262_143u32
-    assert std.bytes.load_u32_le(hp40, 36u64) == 0u32
-    assert CudaObjTableHeader.unpack(hp40, 0u64)? == hdr
-    assert (try CudaObjTableHeader.unpack(hp40, 1u64)) is .Err(.OutOfBounds { .. })
+    let hp48 = hdr.pack()
+    assert hp48.len() == 48u64
+    assert std.bytes.load_u64_le(hp48, 0u64) == hdr.tex_va
+    assert std.bytes.load_u64_le(hp48, 8u64) == hdr.surf_va
+    assert std.bytes.load_u64_le(hp48, 16u64) == hdr.atom_locks_va
+    assert std.bytes.load_u32_le(hp48, 24u64) == 8192u32
+    assert std.bytes.load_u32_le(hp48, 28u64) == 4096u32
+    assert std.bytes.load_u32_le(hp48, 32u64) == 262_143u32
+    assert std.bytes.load_u32_le(hp48, 36u64) == 0u32
+    assert std.bytes.load_u64_le(hp48, 40u64) == hdr.sured_faults_va
+    assert CudaObjTableHeader.unpack(hp48, 0u64)? == hdr
+    assert (try CudaObjTableHeader.unpack(hp48, 1u64)) is .Err(.OutOfBounds { .. })
 
     let hp64 = hdr.pack_padded()
     assert hp64.len() == 64u64
-    for i in 0u64..40u64 { assert hp64[i] == hp40[i] }
-    for i in 40u64..64u64 { assert hp64[i] == 0u8 }
+    for i in 0u64..48u64 { assert hp64[i] == hp48[i] }
+    for i in 48u64..64u64 { assert hp64[i] == 0u8 }
 
     let ts = CudaTexSlot {
         tex_id: 0x0102_0304_0506_0708u64
@@ -194,15 +199,17 @@ test "cubin_rt struct layouts constants and config helpers" {
     let ss = CudaSurfSlot {
         rw_id: 0x1020_3040_5060_7080u64
         urw_id: 0x1020_3040_5060_7080u64
-        valid: 1u32
-        fmt: 28u32
+        ulrw_id: 0x1121_3141_5161_7181u64
+        valid: CUBIN_SURF_VALID | CUBIN_SURF_VALID_ATOMIC64
+        fmt: 17u32
     }
     let sp = ss.pack()
-    assert sp.len() == 24u64
+    assert sp.len() == 32u64
     assert std.bytes.load_u64_le(sp, 0u64) == ss.rw_id
     assert std.bytes.load_u64_le(sp, 8u64) == ss.urw_id
-    assert std.bytes.load_u32_le(sp, 16u64) == 1u32
-    assert std.bytes.load_u32_le(sp, 20u64) == 28u32
+    assert std.bytes.load_u64_le(sp, 16u64) == ss.ulrw_id
+    assert std.bytes.load_u32_le(sp, 24u64) == 3u32
+    assert std.bytes.load_u32_le(sp, 28u64) == 17u32
     assert CudaSurfSlot.unpack(sp, 0u64)? == ss
     assert (try CudaSurfSlot.unpack(sp, 1u64)) is .Err(.OutOfBounds { .. })
 
@@ -272,7 +279,10 @@ test "cubin_rt ObjTable GPU buffer layout dedup and bounds" {
         assert hdr.surf_cap == CUBIN_MAX_SURF_SLOTS
         assert hdr.atom_lock_mask == CUBIN_ATOM_LOCK_COUNT - 1u32
         assert hdr._pad == 0u32
-        for i in 40u64..64u64 { assert raw_hdr[i] == 0u8 }
+        assert hdr.sured_faults_va == tbl.atom_locks_va() + CUBIN_ATOM_LOCKS_BYTES
+        assert tbl.sured_faults_va() == hdr.sured_faults_va
+        assert tbl.sured_fault_mask()? == 0u32
+        for i in 48u64..64u64 { assert raw_hdr[i] == 0u8 }
 
         // Slot 0 reserved invalid.
         assert tbl.read_tex_slot(0u32)?.valid == 0u32
@@ -315,10 +325,10 @@ test "cubin_rt ObjTable GPU buffer layout dedup and bounds" {
         assert u2 == 2u32
         assert tbl.surf_count() == 2u32
 
-        let raw_u2: [u8; 24] = [0u8; 24]
+        let raw_u2: [u8; 32] = [0u8; 32]
         tbl.read_bytes(CUBIN_OBJ_TABLE_SURF_OFFSET + 2u64 * CUBIN_SURF_SLOT_BYTES, mut raw_u2)?
         let su2 = CudaSurfSlot.unpack(raw_u2, 0u64)?
-        assert su2.rw_id == 0x301u64 && su2.urw_id == 0x301u64 && su2.valid == 1u32 && su2.fmt == 10u32
+        assert su2.rw_id == 0x301u64 && su2.urw_id == 0x301u64 && su2.ulrw_id == 0u64 && su2.valid == 1u32 && su2.fmt == 10u32
 
         assert (try tbl.read_tex_slot(CUBIN_MAX_TEX_SLOTS)) is .Err(.OutOfBounds { .. })
         assert (try tbl.read_surf_slot(CUBIN_MAX_SURF_SLOTS)) is .Err(.OutOfBounds { .. })
@@ -839,5 +849,465 @@ DONE:
         crt.destroy(mut dev)
         crt.destroy(mut dev)
         assert crt.is_destroyed()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Live GPU `sured.p.{min,max}.2d.b64.zero` via native `texture2d<ulong>`
+// ---------------------------------------------------------------------------
+
+priv fn cubin_read_surf_slot_or_fail(
+    crt: CubinRuntime,
+    idx: u32,
+) -> CudaSurfSlot needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let .Some(tbl) = crt.obj_table() else {
+        fail .Failed { message: "cubin_rt test: expected initialized ObjTable" }
+    }
+    tbl.read_surf_slot(idx)?
+}
+
+test "cubin_rt live GPU sured.p.min/max.2d.b64.zero coherency OOB and fail-closed faults" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let (dev, cmd_rt) = cubin_open_ctx()?
+        defer dev.destroy()
+        defer cmd_rt.destroy()
+
+        let crt = CubinRuntime.new()
+        defer crt.destroy(mut dev)
+        assert crt.sured_fault_mask()? == 0u32
+
+        let q = try { cmd_rt.create_command_queue(dev, d3d12_types.CommandQueueDesc.default(), "sured-q")? } catch {
+            e => fail err_from_cmd(e)
+        }
+        let alloc = try { cmd_rt.create_command_allocator(dev, .Direct)? } catch { e => fail err_from_cmd(e) }
+        let fence = try { dev.create_fence(0u64, 0u32)? } catch { e => fail err_from_resource(e) }
+        let cl = try { cmd_rt.create_command_list(dev, .Direct, alloc, .None)? } catch { e => fail err_from_cmd(e) }
+
+        let uav_flag = d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+        let dheap = try {
+            dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc {
+                heap_type: d3d12_resources.DESC_HEAP_TYPE_CBV_SRV_UAV
+                num_descriptors: 16u32
+                flags: 0u32
+            }, "sured-desc")?
+        } catch { e => fail err_from_resource(e) }
+        let dbase = try { dev.get_desc_heap(dheap)?.cpu_descriptor_handle_for_heap_start() } catch {
+            e => fail err_from_resource(e)
+        }
+        let inc = d3d12_resources.RESOURCE_DESCRIPTOR_SIZE
+
+        // 1. Committed R32G32_TYPELESS (15) 4x4 -> R32G32_UINT UAV + R32G32_FLOAT SRV + R32G32_FLOAT UAV.
+        let r_tl = try {
+            dev.create_committed_resource(
+                d3d12_resources.heap_props_default(),
+                d3d12_resources.HEAP_FLAG_NONE,
+                d3d12_resources.texture_2d_desc(15u32, 4u32, 4u32, 1u16, 1u16, 1u32, uav_flag),
+                d3d12_resources.STATE_UNORDERED_ACCESS,
+                .None,
+                "sured-tl",
+            )?
+        } catch { e => fail err_from_resource(e) }
+        let h_tl_uav_u = try { dbase.offset(0u32, inc)? } catch { e => fail err_from_resource(e) }
+        let h_tl_srv_f = try { dbase.offset(1u32, inc)? } catch { e => fail err_from_resource(e) }
+        let h_tl_uav_f = try { dbase.offset(2u32, inc)? } catch { e => fail err_from_resource(e) }
+        let h_tl_uav_s = try { dbase.offset(3u32, inc)? } catch { e => fail err_from_resource(e) }
+        try {
+            dev.create_uav(.Some(r_tl), .None, .Some(d3d12_resources.UavDesc {
+                format: 17u32, view_dimension: d3d12_resources.UAV_DIM_TEXTURE2D,
+            }), h_tl_uav_u)?
+            dev.create_srv(.Some(r_tl), .Some(d3d12_resources.SrvDesc {
+                format: 16u32, view_dimension: d3d12_resources.SRV_DIM_TEXTURE2D,
+                shader_4_component_mapping: d3d12_resources.DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                most_detailed_mip: 0u32, mip_levels: 1u32,
+            }), h_tl_srv_f)?
+            dev.create_uav(.Some(r_tl), .None, .Some(d3d12_resources.UavDesc {
+                format: 16u32, view_dimension: d3d12_resources.UAV_DIM_TEXTURE2D,
+            }), h_tl_uav_f)?
+            dev.create_uav(.Some(r_tl), .None, .Some(d3d12_resources.UavDesc {
+                format: 18u32, view_dimension: d3d12_resources.UAV_DIM_TEXTURE2D,
+            }), h_tl_uav_s)?
+        } catch { e => fail err_from_resource(e) }
+
+        // 2. Placed R32G32_UINT (17) 8x8 mipmapped (2 mips) -> UAV on mip=1 (4x4).
+        let heap_id = try {
+            dev.create_heap(d3d12_types.HeapDesc {
+                size_in_bytes: 512u64 * 1024u64
+                properties: d3d12_resources.heap_props_default()
+                alignment: 0u64
+                flags: d3d12_resources.HEAP_FLAG_NONE
+            }, "sured-heap")?
+        } catch { e => fail err_from_resource(e) }
+        let r_mip = try {
+            dev.create_placed_resource(
+                heap_id, 0u64,
+                d3d12_resources.texture_2d_desc(17u32, 8u32, 8u32, 2u16, 1u16, 1u32, uav_flag),
+                d3d12_resources.STATE_UNORDERED_ACCESS,
+                .None,
+                "sured-mip",
+            )?
+        } catch { e => fail err_from_resource(e) }
+        let h_mip1_uav = try { dbase.offset(4u32, inc)? } catch { e => fail err_from_resource(e) }
+        try {
+            dev.create_uav(.Some(r_mip), .None, .Some(d3d12_resources.UavDesc {
+                format: 17u32, view_dimension: d3d12_resources.UAV_DIM_TEXTURE2D, mip_slice: 1u32,
+            }), h_mip1_uav)?
+        } catch { e => fail err_from_resource(e) }
+
+        // 3. Dedicated committed R32G32_UINT (17) 4x4 for same-dispatch coherency,
+        //    plus RGBA16_FLOAT (10) 4x4 for fail-closed check.
+        let r_coh = try {
+            dev.create_committed_resource(
+                d3d12_resources.heap_props_default(),
+                d3d12_resources.HEAP_FLAG_NONE,
+                d3d12_resources.texture_2d_desc(17u32, 4u32, 4u32, 1u16, 1u16, 1u32, uav_flag),
+                d3d12_resources.STATE_UNORDERED_ACCESS,
+                .None,
+                "sured-coh",
+            )?
+        } catch { e => fail err_from_resource(e) }
+        let r_f16 = try {
+            dev.create_committed_resource(
+                d3d12_resources.heap_props_default(),
+                d3d12_resources.HEAP_FLAG_NONE,
+                d3d12_resources.texture_2d_desc(10u32, 4u32, 4u32, 1u16, 1u16, 1u32, uav_flag),
+                d3d12_resources.STATE_UNORDERED_ACCESS,
+                .None,
+                "sured-f16",
+            )?
+        } catch { e => fail err_from_resource(e) }
+        let h_coh_uav = try { dbase.offset(5u32, inc)? } catch { e => fail err_from_resource(e) }
+        let h_f16_uav = try { dbase.offset(6u32, inc)? } catch { e => fail err_from_resource(e) }
+        try {
+            dev.create_uav(.Some(r_coh), .None, .Some(d3d12_resources.UavDesc {
+                format: 17u32, view_dimension: d3d12_resources.UAV_DIM_TEXTURE2D,
+            }), h_coh_uav)?
+            dev.create_uav(.Some(r_f16), .None, .Some(d3d12_resources.UavDesc {
+                format: 10u32, view_dimension: d3d12_resources.UAV_DIM_TEXTURE2D,
+            }), h_f16_uav)?
+        } catch { e => fail err_from_resource(e) }
+
+        // Register with dxgi_fmt = 0 to verify backfill and atomic64 slot bits.
+        let s_tl = crt.register_surface_from_cpu_handle(dev, h_tl_uav_u)?
+        let t_tl_f = crt.register_texture_from_cpu_handles(dev, h_tl_srv_f, d3d12_resources.CpuDescriptorHandle.null())?
+        let s_tl_f = crt.register_surface_from_cpu_handle(dev, h_tl_uav_f)?
+        assert crt.register_surface_from_cpu_handle(dev, h_tl_uav_f)? == s_tl_f
+        let s_mip1 = crt.register_surface_from_cpu_handle(dev, h_mip1_uav)?
+        let s_coh = crt.register_surface_from_cpu_handle(dev, h_coh_uav)?
+
+        let slot_tl = cubin_read_surf_slot_or_fail(crt, s_tl)?
+        assert slot_tl.fmt == 17u32 && slot_tl.valid == 3u32 && slot_tl.ulrw_id == slot_tl.rw_id && slot_tl.ulrw_id != 0u64
+        let slot_tl_f = cubin_read_surf_slot_or_fail(crt, s_tl_f)?
+        assert slot_tl_f.fmt == 16u32 && slot_tl_f.valid == 3u32 && slot_tl_f.ulrw_id != 0u64 && slot_tl_f.ulrw_id != slot_tl_f.rw_id
+        let slot_mip1 = cubin_read_surf_slot_or_fail(crt, s_mip1)?
+        assert slot_mip1.fmt == 17u32 && slot_mip1.valid == 3u32 && slot_mip1.ulrw_id == slot_mip1.rw_id
+        let slot_coh = cubin_read_surf_slot_or_fail(crt, s_coh)?
+        assert slot_coh.fmt == 17u32 && slot_coh.valid == 3u32
+
+        // Also check R32G32_SINT (18) on promoted R32G32_TYPELESS & RGBA16_FLOAT (10) in separate runtimes.
+        let crt_sint = CubinRuntime.new()
+        defer crt_sint.destroy(mut dev)
+        let s_sint = crt_sint.register_surface_from_cpu_handle(dev, h_tl_uav_s)?
+        let slot_sint = cubin_read_surf_slot_or_fail(crt_sint, s_sint)?
+        assert slot_sint.fmt == 18u32 && slot_sint.valid == 1u32 && slot_sint.ulrw_id == 0u64
+
+        let crt_f16 = CubinRuntime.new()
+        defer crt_f16.destroy(mut dev)
+        let s_f16 = crt_f16.register_surface_from_cpu_handle(dev, h_f16_uav)?
+        let slot_f16 = cubin_read_surf_slot_or_fail(crt_f16, s_f16)?
+        assert slot_f16.fmt == 10u32 && slot_f16.valid == 1u32 && slot_f16.ulrw_id == 0u64
+
+        // Clear kernel: writes 4x4 texels of `s` with `val` via sust.b.2d.b64.zero.
+        let ptx_clear = r#"
+.version 8.2
+.target sm_89
+.address_size 64
+.visible .entry sr_clear(.param .u64 s, .param .u64 val) {
+    .reg .u32 %r<3>; .reg .u64 %rd<2>;
+    ld.param.u64 %rd0, [s]; ld.param.u64 %rd1, [val];
+    mov.u32 %r0, %tid.x; mov.u32 %r1, %tid.y;
+    shl.b32 %r2, %r0, 3;
+    sust.b.2d.b64.zero [%rd0, {%r2, %r1}], %rd1;
+    ret;
+}
+"#
+        // Single-pixel write + single-pixel sured + single-pixel suld kernel.
+        let ptx_one_sured = r#"
+.version 8.2
+.target sm_89
+.address_size 64
+.visible .entry sr_one(.param .u64 s, .param .u32 x, .param .u32 y, .param .u64 val, .param .u64 out_ptr) {
+    .reg .u32 %r<3>; .reg .u64 %rd<5>;
+    ld.param.u64 %rd0, [s]; ld.param.u32 %r0, [x]; ld.param.u32 %r1, [y];
+    ld.param.u64 %rd1, [val]; ld.param.u64 %rd2, [out_ptr];
+    sured.p.max.2d.b64.zero [%rd0, {%r0, %r1}], %rd1;
+    shl.b32 %r2, %r0, 3;
+    suld.b.2d.v2.b64.clamp {%rd3, %rd4}, [%rd0, {%r2, %r1}];
+    st.global.u64 [%rd2], %rd3;
+    ret;
+}
+"#
+        // 64 x 256 contending scatter kernel matching bit-63 unsigned ordering, packed payload, and OOB .zero on mip=1.
+        let ptx_scatter = r#"
+.version 8.2
+.target sm_89
+.address_size 64
+.visible .entry sr_scatter(.param .u64 s_tl, .param .u64 s_mip1) {
+    .reg .pred %p<5>;
+    .reg .u32 %r<8>;
+    .reg .s32 %rs<2>;
+    .reg .u64 %rd<12>;
+    ld.param.u64 %rd0, [s_tl];
+    ld.param.u64 %rd1, [s_mip1];
+    mov.u32 %r0, %ctaid.x;
+    mov.u32 %r1, %ntid.x;
+    mov.u32 %r2, %tid.x;
+    mad.lo.s32 %r3, %r0, %r1, %r2;
+    and.b32 %r4, %r3, 1;
+    setp.eq.u32 %p0, %r4, 1;
+    cvt.u64.u32 %rd2, %r3;
+    mov.u64 %rd3, 0x8000000000000000;
+    mov.u64 %rd4, 0x3f80000000000000;
+    selp.b64 %rd5, %rd3, %rd4, %p0;
+    or.b64 %rd5, %rd5, %rd2;
+    mov.u32 %r5, 0;
+    sured.p.max.2d.b64.zero [%rd0, {%r5, %r5}], %rd5;
+    add.s32 %r6, %r3, 4096;
+    cvt.u64.u32 %rd6, %r6;
+    mov.u64 %rd7, 0x0000000100000000;
+    or.b64 %rd6, %rd6, %rd7;
+    or.b64 %rd8, %rd3, %rd2;
+    selp.b64 %rd9, %rd8, %rd6, %p0;
+    mov.u32 %r7, 1;
+    sured.p.min.2d.b64.zero [%rd0, {%r7, %r5}], %rd9;
+    mov.u64 %rd10, 0x3f00000000000000;
+    add.s32 %r6, %r3, 7;
+    cvt.u64.u32 %rd11, %r6;
+    or.b64 %rd10, %rd10, %rd11;
+    mov.u32 %r6, 2;
+    sured.p.min.2d.b64.zero [%rd1, {%r7, %r6}], %rd10;
+    setp.eq.u32 %p1, %r3, 0;
+    @%p1 bra DO_PACK0;
+    setp.eq.u32 %p2, %r3, 1;
+    @%p2 bra DO_PACK1;
+    setp.eq.u32 %p3, %r3, 2;
+    @%p3 bra DO_PACK2;
+    bra DONE;
+DO_PACK0:
+    mov.u64 %rd11, 0x3f8000003c004000;
+    sured.p.max.2d.b64.zero [%rd0, {%r6, %r5}], %rd11;
+    mov.u64 %rd11, 1;
+    mov.s32 %rs0, -1;
+    sured.p.min.2d.b64.zero [%rd1, {%rs0, %r5}], %rd11;
+    sured.p.min.2d.b64.zero [%rd1, {%r5, %rs0}], %rd11;
+    mov.s32 %rs1, 4;
+    sured.p.min.2d.b64.zero [%rd1, {%rs1, %r5}], %rd11;
+    sured.p.min.2d.b64.zero [%rd1, {%r5, %rs1}], %rd11;
+    mov.b32 %rs0, 0x80000000;
+    sured.p.min.2d.b64.zero [%rd1, {%rs0, %r5}], %rd11;
+    bra DONE;
+DO_PACK1:
+    mov.u64 %rd11, 0x4020000042004400;
+    sured.p.max.2d.b64.zero [%rd0, {%r6, %r5}], %rd11;
+    bra DONE;
+DO_PACK2:
+    mov.u64 %rd11, 0x3f00000045004600;
+    sured.p.max.2d.b64.zero [%rd0, {%r6, %r5}], %rd11;
+DONE:
+    ret;
+}
+"#
+        // Resolve kernel: reads via suld.b.2d.v2.b64.clamp + tex.level.2d.v4.f32.f32 on R32G32_FLOAT SRV.
+        let ptx_resolve = r#"
+.version 8.2
+.target sm_89
+.address_size 64
+.visible .entry sr_resolve(.param .u64 s_tl, .param .u64 t_tl_f, .param .u64 s_mip1, .param .u64 out_ptr) {
+    .reg .u32 %r<4>; .reg .f32 %f<4>; .reg .u64 %rd<14>;
+    ld.param.u64 %rd0, [s_tl];
+    ld.param.u64 %rd1, [t_tl_f];
+    ld.param.u64 %rd2, [s_mip1];
+    ld.param.u64 %rd3, [out_ptr];
+    mov.u32 %r0, 0;
+    suld.b.2d.v2.b64.clamp {%rd4, %rd5}, [%rd0, {%r0, %r0}];
+    st.global.u64 [%rd3+0], %rd4;
+    mov.u32 %r1, 8;
+    suld.b.2d.v2.b64.clamp {%rd6, %rd7}, [%rd0, {%r1, %r0}];
+    st.global.u64 [%rd3+8], %rd6;
+    mov.u32 %r2, 16;
+    suld.b.2d.v2.b64.clamp {%rd8, %rd9}, [%rd0, {%r2, %r0}];
+    st.global.u64 [%rd3+16], %rd8;
+    tex.level.2d.v4.f32.f32 {%f0, %f1, %f2, %f3}, [%rd1, {0f3f200000, 0f3e000000}], 0f00000000;
+    mov.b32 %r1, %f0;
+    mov.b32 %r2, %f1;
+    st.global.u32 [%rd3+24], %r1;
+    st.global.u32 [%rd3+28], %r2;
+    mov.u32 %r1, 8; mov.u32 %r2, 2;
+    suld.b.2d.v2.b64.clamp {%rd10, %rd11}, [%rd2, {%r1, %r2}];
+    st.global.u64 [%rd3+32], %rd10;
+    suld.b.2d.v2.b64.clamp {%rd12, %rd13}, [%rd2, {%r0, %r0}];
+    st.global.u64 [%rd3+40], %rd12;
+    mov.u32 %r1, 24; mov.u32 %r2, 3;
+    suld.b.2d.v2.b64.clamp {%rd12, %rd13}, [%rd2, {%r1, %r2}];
+    st.global.u64 [%rd3+48], %rd12;
+    ret;
+}
+"#
+        // Same-dispatch coherency: same-thread (no bar.sync) at (0,0) and 64-thread CTA (with bar.sync) at (1,0).
+        let ptx_coh = r#"
+.version 8.2
+.target sm_89
+.address_size 64
+.visible .entry sr_coh(.param .u64 s, .param .u64 out_ptr) {
+    .reg .pred %p0; .reg .u32 %r<4>; .reg .u64 %rd<8>;
+    ld.param.u64 %rd0, [s]; ld.param.u64 %rd1, [out_ptr];
+    mov.u32 %r0, %tid.x;
+    mov.u32 %r1, 0;
+    mov.u32 %r2, 1;
+    mov.u32 %r3, 8;
+    setp.eq.u32 %p0, %r0, 0;
+    @!%p0 bra AFTER_T0;
+    mov.u64 %rd2, 0x3f80000012345678;
+    sust.b.2d.b64.zero [%rd0, {%r1, %r1}], %rd2;
+    mov.u64 %rd3, 0x3f80000599999999;
+    sured.p.max.2d.b64.zero [%rd0, {%r1, %r1}], %rd3;
+    suld.b.2d.v2.b64.clamp {%rd4, %rd5}, [%rd0, {%r1, %r1}];
+    st.global.u64 [%rd1+0], %rd4;
+    mov.u64 %rd2, 0x3f80000000000000;
+    sust.b.2d.b64.zero [%rd0, {%r3, %r1}], %rd2;
+AFTER_T0:
+    bar.sync 0;
+    cvt.u64.u32 %rd6, %r0;
+    mov.u64 %rd7, 0x3f80000400000000;
+    or.b64 %rd6, %rd6, %rd7;
+    sured.p.max.2d.b64.zero [%rd0, {%r2, %r1}], %rd6;
+    bar.sync 0;
+    @!%p0 bra DONE;
+    suld.b.2d.v2.b64.clamp {%rd4, %rd5}, [%rd0, {%r3, %r1}];
+    st.global.u64 [%rd1+8], %rd4;
+DONE:
+    ret;
+}
+"#
+        let k_clear = crt.create_shader(dev, std.bytes.of_str(ptx_clear).view_of(), [4u32, 4u32, 1u32], .Some("sr_clear"), 0u32)?
+        let k_one = crt.create_shader(dev, std.bytes.of_str(ptx_one_sured).view_of(), [1u32, 1u32, 1u32], .Some("sr_one"), 0u32)?
+        let k_scatter = crt.create_shader(dev, std.bytes.of_str(ptx_scatter).view_of(), [256u32, 1u32, 1u32], .Some("sr_scatter"), 0u32)?
+        let k_resolve = crt.create_shader(dev, std.bytes.of_str(ptx_resolve).view_of(), [1u32, 1u32, 1u32], .Some("sr_resolve"), 0u32)?
+        let k_coh = crt.create_shader(dev, std.bytes.of_str(ptx_coh).view_of(), [64u32, 1u32, 1u32], .Some("sr_coh"), 0u32)?
+
+        let out_res = cubin_mk_shared_buf(dev, 64u64, "sured-out-res")?
+        defer cubin_release_buf(dev, out_res)
+        let out_coh = cubin_mk_shared_buf(dev, 32u64, "sured-out-coh")?
+        defer cubin_release_buf(dev, out_coh)
+        let out_cast = cubin_mk_shared_buf(dev, 16u64, "sured-out-cast")?
+        defer cubin_release_buf(dev, out_cast)
+        let out_sint = cubin_mk_shared_buf(dev, 16u64, "sured-out-sint")?
+        defer cubin_release_buf(dev, out_sint)
+        let out_f16 = cubin_mk_shared_buf(dev, 16u64, "sured-out-f16")?
+        defer cubin_release_buf(dev, out_f16)
+
+        // Dispatch 1: clear s_tl to 0, set s_tl(1,0) via sured.max to 0xFFFF_FFFF_FFFF_FFFF, clear s_mip1 to 0x4A9B_A3C0_0000_0000.
+        let p_clr: [u8; 16] = [0u8; 16]
+        std.bytes.store_u64_le_slice(mut p_clr, 0u64, s_tl.to_u64())
+        std.bytes.store_u64_le_slice(mut p_clr, 8u64, 0u64)
+        crt.launch_cubin(dev, mut cmd_rt, cl, k_clear, [1u32, 1u32, 1u32], p_clr)?
+        let p_one: [u8; 32] = [0u8; 32]
+        std.bytes.store_u64_le_slice(mut p_one, 0u64, s_tl.to_u64())
+        std.bytes.store_u32_le_slice(mut p_one, 8u64, 1u32)
+        std.bytes.store_u32_le_slice(mut p_one, 12u64, 0u32)
+        std.bytes.store_u64_le_slice(mut p_one, 16u64, 0xFFFF_FFFF_FFFF_FFFFu64)
+        std.bytes.store_u64_le_slice(mut p_one, 24u64, out_cast.gpu_address())
+        crt.launch_cubin(dev, mut cmd_rt, cl, k_one, [1u32, 1u32, 1u32], p_one)?
+        std.bytes.store_u64_le_slice(mut p_clr, 0u64, s_mip1.to_u64())
+        std.bytes.store_u64_le_slice(mut p_clr, 8u64, 0x4A9B_A3C0_0000_0000u64)
+        crt.launch_cubin(dev, mut cmd_rt, cl, k_clear, [1u32, 1u32, 1u32], p_clr)?
+
+        // Dispatch 2: scatter (64 x 256 = 16,384 threads).
+        let p_sc: [u8; 16] = [0u8; 16]
+        std.bytes.store_u64_le_slice(mut p_sc, 0u64, s_tl.to_u64())
+        std.bytes.store_u64_le_slice(mut p_sc, 8u64, s_mip1.to_u64())
+        crt.launch_cubin(dev, mut cmd_rt, cl, k_scatter, [64u32, 1u32, 1u32], p_sc)?
+
+        // Dispatch 3: resolve s_tl + t_tl_f (R32G32_FLOAT SRV) + s_mip1.
+        let p_rs: [u8; 32] = [0u8; 32]
+        std.bytes.store_u64_le_slice(mut p_rs, 0u64, s_tl.to_u64())
+        std.bytes.store_u64_le_slice(mut p_rs, 8u64, t_tl_f.to_u64())
+        std.bytes.store_u64_le_slice(mut p_rs, 16u64, s_mip1.to_u64())
+        std.bytes.store_u64_le_slice(mut p_rs, 24u64, out_res.gpu_address())
+        crt.launch_cubin(dev, mut cmd_rt, cl, k_resolve, [1u32, 1u32, 1u32], p_rs)?
+
+        // Dispatch 4: R32G32_FLOAT UAV on R32G32_TYPELESS (uses synthesized RG32Uint ulrw view) at (3, 3).
+        std.bytes.store_u64_le_slice(mut p_one, 0u64, s_tl_f.to_u64())
+        std.bytes.store_u32_le_slice(mut p_one, 8u64, 3u32)
+        std.bytes.store_u32_le_slice(mut p_one, 12u64, 3u32)
+        std.bytes.store_u64_le_slice(mut p_one, 16u64, 0x4000_0000_3333_4444u64)
+        std.bytes.store_u64_le_slice(mut p_one, 24u64, out_cast.gpu_address())
+        crt.launch_cubin(dev, mut cmd_rt, cl, k_one, [1u32, 1u32, 1u32], p_one)?
+
+        // Dispatch 5: same-dispatch coherency (same-thread & bar.sync CTA).
+        let p_ch: [u8; 16] = [0u8; 16]
+        std.bytes.store_u64_le_slice(mut p_ch, 0u64, s_coh.to_u64())
+        std.bytes.store_u64_le_slice(mut p_ch, 8u64, out_coh.gpu_address())
+        crt.launch_cubin(dev, mut cmd_rt, cl, k_coh, [1u32, 1u32, 1u32], p_ch)?
+
+        // Dispatch 6: fail-closed R32G32_SINT (18) UAV.
+        let ks_clr = crt_sint.create_shader(dev, std.bytes.of_str(ptx_clear).view_of(), [4u32, 4u32, 1u32], .Some("sr_clear"), 0u32)?
+        let ks_one = crt_sint.create_shader(dev, std.bytes.of_str(ptx_one_sured).view_of(), [1u32, 1u32, 1u32], .Some("sr_one"), 0u32)?
+        std.bytes.store_u64_le_slice(mut p_clr, 0u64, s_sint.to_u64())
+        std.bytes.store_u64_le_slice(mut p_clr, 8u64, 0x0000_0001_0000_0002u64)
+        crt_sint.launch_cubin(dev, mut cmd_rt, cl, ks_clr, [1u32, 1u32, 1u32], p_clr)?
+        std.bytes.store_u64_le_slice(mut p_one, 0u64, s_sint.to_u64())
+        std.bytes.store_u32_le_slice(mut p_one, 8u64, 0u32)
+        std.bytes.store_u32_le_slice(mut p_one, 12u64, 0u32)
+        std.bytes.store_u64_le_slice(mut p_one, 16u64, 0x0000_0009_0000_0009u64)
+        std.bytes.store_u64_le_slice(mut p_one, 24u64, out_sint.gpu_address())
+        crt_sint.launch_cubin(dev, mut cmd_rt, cl, ks_one, [1u32, 1u32, 1u32], p_one)?
+
+        // Dispatch 7: fail-closed RGBA16_FLOAT (10) UAV.
+        let kf_clr = crt_f16.create_shader(dev, std.bytes.of_str(ptx_clear).view_of(), [4u32, 4u32, 1u32], .Some("sr_clear"), 0u32)?
+        let kf_one = crt_f16.create_shader(dev, std.bytes.of_str(ptx_one_sured).view_of(), [1u32, 1u32, 1u32], .Some("sr_one"), 0u32)?
+        std.bytes.store_u64_le_slice(mut p_clr, 0u64, s_f16.to_u64())
+        std.bytes.store_u64_le_slice(mut p_clr, 8u64, 0x3C00_3C00_3C00_3C00u64)
+        crt_f16.launch_cubin(dev, mut cmd_rt, cl, kf_clr, [1u32, 1u32, 1u32], p_clr)?
+        std.bytes.store_u64_le_slice(mut p_one, 0u64, s_f16.to_u64())
+        std.bytes.store_u32_le_slice(mut p_one, 8u64, 0u32)
+        std.bytes.store_u32_le_slice(mut p_one, 12u64, 0u32)
+        std.bytes.store_u64_le_slice(mut p_one, 16u64, 0x4000_4000_4000_4000u64)
+        std.bytes.store_u64_le_slice(mut p_one, 24u64, out_f16.gpu_address())
+        crt_f16.launch_cubin(dev, mut cmd_rt, cl, kf_one, [1u32, 1u32, 1u32], p_one)?
+
+        cubin_submit_and_wait(mut dev, mut cmd_rt, q, cl, fence, 1u64)?
+
+        let rr: [u8; 56] = [0u8; 56]
+        try { out_res.read(0u64, mut rr)? } catch { e => fail err_from_metal(e) }
+        assert std.bytes.load_u64_le(rr, 0u64) == 0x8000_0000_0000_3FFFu64
+        assert std.bytes.load_u64_le(rr, 8u64) == 0x0000_0001_0000_1000u64
+        assert std.bytes.load_u64_le(rr, 16u64) == 0x4020_0000_4200_4400u64
+        assert std.bytes.load_u32_le(rr, 24u64) == 0x4200_4400u32
+        assert std.bytes.load_u32_le(rr, 28u64) == 0x4020_0000u32
+        assert std.bytes.load_u64_le(rr, 32u64) == 0x3F00_0000_0000_0007u64
+        assert std.bytes.load_u64_le(rr, 40u64) == 0x4A9B_A3C0_0000_0000u64
+        assert std.bytes.load_u64_le(rr, 48u64) == 0x4A9B_A3C0_0000_0000u64
+
+        let cr: [u8; 8] = [0u8; 8]
+        try { out_cast.read(0u64, mut cr)? } catch { e => fail err_from_metal(e) }
+        assert std.bytes.load_u64_le(cr, 0u64) == 0x4000_0000_3333_4444u64
+
+        let chr: [u8; 16] = [0u8; 16]
+        try { out_coh.read(0u64, mut chr)? } catch { e => fail err_from_metal(e) }
+        assert std.bytes.load_u64_le(chr, 0u64) == 0x3F80_0005_9999_9999u64
+        assert std.bytes.load_u64_le(chr, 8u64) == 0x3F80_0004_0000_003Fu64
+        assert crt.sured_fault_mask()? == 0u32
+
+        let sr: [u8; 8] = [0u8; 8]
+        try { out_sint.read(0u64, mut sr)? } catch { e => fail err_from_metal(e) }
+        assert std.bytes.load_u64_le(sr, 0u64) == 0x0000_0001_0000_0002u64
+        assert crt_sint.sured_fault_mask()? != 0u32
+
+        let fr: [u8; 8] = [0u8; 8]
+        try { out_f16.read(0u64, mut fr)? } catch { e => fail err_from_metal(e) }
+        assert std.bytes.load_u64_le(fr, 0u64) == 0x3C00_3C00_3C00_3C00u64
+        assert crt_f16.sured_fault_mask()? != 0u32
     }
 }

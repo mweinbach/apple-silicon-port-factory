@@ -13,7 +13,7 @@ priv fn lower_bar(mods: [str], args: [str], op: str) -> str fails { CubinError }
         if !is_full {
             fail err_unsup("unsupported partial-warp barrier $op ${format_mods(args)}")
         }
-        return "simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);"
+        return "simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup | mem_flags::mem_texture);"
     }
     let is_cta_sync = args.len() == 1u64 && (
         (mods.len() == 1u64 && mods[0u64] == "sync")
@@ -22,7 +22,7 @@ priv fn lower_bar(mods: [str], args: [str], op: str) -> str fails { CubinError }
         || (mods.len() == 3u64 && mods[0u64] == "cta" && mods[1u64] == "sync" && mods[2u64] == "aligned")
     )
     if is_cta_sync {
-        return "threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);"
+        return "threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup | mem_flags::mem_texture);"
     }
     fail err_unsup("unsupported barrier $op ${format_mods(args)}")
 }
@@ -935,4 +935,38 @@ priv fn lower_sust(mut ctx: EmitCtx, env: KernelEnv, mods: [str], args: [str], o
     }
     let call = "ptx_sust_2d(_objs, $h, $px, $y, float4(${comps[0u64]}, ${comps[1u64]}, ${comps[2u64]}, ${comps[3u64]}), ${bool_msl(clamp)})"
     emit_sust_call(call, is_trap, fe)
+}
+
+priv fn lower_sured(mut ctx: EmitCtx, env: KernelEnv, mods: [str], args: [str], op: str) -> str fails { CubinError } {
+    let allow: [str; 6] = ["p", "min", "max", "2d", "b64", "zero"]
+    check_mods_list(op, mods, false, allow)?
+    let is_min = has_mod(mods, "min")
+    let is_max = has_mod(mods, "max")
+    if mods.len() != 5u64
+        || !has_mod(mods, "p")
+        || !has_mod(mods, "2d")
+        || !has_mod(mods, "b64")
+        || !has_mod(mods, "zero")
+        || (is_min == is_max)
+    {
+        fail err_unsup("unsupported sured form $op")
+    }
+    if args.len() != 2u64 {
+        fail err_malformed("$op: expected 2 operands, got ${args.len()}")
+    }
+    let (handle_op, coord_op) = split_tex_bracket(arg_at(args, 0u64, op)?)?
+    let coords = parse_vec_operands(coord_op)?
+    if coords.len() != 2u64 {
+        fail err_malformed("$op: expected 2 coordinates, got ${coords.len()}")
+    }
+    let val_op = arg_at(args, 1u64, op)?.trim()
+    let vs: Vec<str> = if val_op.starts_with("{") { parse_vec_operands(val_op)? } else { [val_op] }
+    if vs.len() != 1u64 {
+        fail err_malformed("$op: expected 1 value operand, got ${vs.len()}")
+    }
+    let h = read_val(mut ctx, env, handle_op, .U64)?
+    let x = read_val(mut ctx, env, coords[0u64], .S32)?
+    let y = read_val(mut ctx, env, coords[1u64], .S32)?
+    let val = read_val(mut ctx, env, vs[0u64], .U64)?
+    "ptx_sured_b64_2d(_objs, $h, $x, $y, $val, ${bool_msl(is_max)});"
 }
