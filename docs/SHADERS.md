@@ -1,15 +1,18 @@
-# Shader Pipeline (`crates/dxil-metal`) & Metal 4 PSO Cache
+# Shader Pipeline (`blood/packages/dxil-*`, `native-*`, `shader-*`) & Metal 4 PSO Cache
 
-`crates/dxil-metal` translates Windows GPU shaders into Apple Metal `.metallib` libraries and
-caches compiled Metal 4 pipeline archives (`MTL4Archive`) on disk. Its default build
-(`features = ["metal"]`) is 100% game-agnostic and has no dependency on `aw2-data`; the optional
-`tools` feature adds the Northlight `.binrfx` prewarm CLI for Alan Wake 2.
+The Blood `0.0.25` shader packages (`llvm-bitcode`, `dxil-*`, `dxbc-core`, `hlsl-dxbc`,
+`native-dxil`, `native-dxbc`, `native-sm13`, `spirv-decode`, `spirv-msl`, `shader-*`, and
+`pso-manifest`) translate Windows GPU shaders into Apple Metal `.metallib` libraries and cache
+compiled Metal 4 pipeline archives (`MTL4Archive`) on disk. All packages are 100% game-agnostic
+(the legacy Rust `crates/dxil-metal`, `aw2-data` `.binrfx` CLI, `dxil-metald` daemon, and `9`
+Rust-only offline shader-kit tools are archived on `legacy-rust`).
 
-Start with the **[shader kit guide](SHADER_KIT.md)** for the native compilers,
-per-API controls, capture replay, optimization and packaging. This page describes
-the historical compatibility path and its measurements. The [initial proposal](design/NATIVE_SHADER_PIPELINE.md)
-and [capture analysis](design/SHADER_PIPELINE_EVIDENCE.md) explain why the
-project measures complete pipelines before changing producer selection.
+*(See [SHADER_READINESS.md](SHADER_READINESS.md), [OFFLINE_SHADERS.md](OFFLINE_SHADERS.md), and
+[PORTABLE_SHADER_COMPILERS.md](PORTABLE_SHADER_COMPILERS.md). Note: `docs/SHADER_KIT.md` and
+`docs/VULKAN_PROGRAMS.md` are archived references for retired Rust-only tools on `legacy-rust`.
+Do **not** rename `KeyHasher` cache domain tags `"dxil-metal/compile/v1"`,
+`"dxil-metal/pso-manifest-digest/v1"`, or `"port-factory/vulkan-program/v1"` in `shader-types` /
+`pso-manifest` — they keep on-disk caches valid.)*
 
 For the current [native results and limits](design/SHADER_KIT_COVERAGE.md),
 check both pipeline links and GPU readbacks. Vulkan has two consumers.
@@ -22,8 +25,9 @@ layouts through MoltenVK, with optional [offline playback](VULKAN_PACKAGING.md).
 ## 1. Native inputs and optional reference tools
 
 `PORT_SHADER_COMPILER=native` is the default for macOS and iOS builds.
-The in-process and `dxil-metald` backends use Xcode’s Metal tools without
-Apple Metal Shader Converter (MSC) or DXILConv. Unsupported requests fail.
+The in-process Blood compilers and `port-runner-cli`'s async `xcrun metal`/`metallib` pool use
+Xcode's Metal tools without Apple Metal Shader Converter (MSC) or DXILConv (the legacy
+`dxil-metald` daemon was retired to `legacy-rust`). Unsupported requests fail honestly.
 Use `ios-bundle --from-mac-capture DIR` to prepare target libraries for iOS.
 No device-side compilation is required.
 
@@ -37,9 +41,9 @@ Existing sealed inventories identify their own compiler namespace.
 | Supported DXIL (SM 6.x) | NativeDxil → MSL | Xcode `metal` and `metallib` |
 | Supported FXC DXBC (SM 4/5) | NativeDxbc → MSL | Xcode Metal tools |
 | Supported SM 1–3 tokens | NativeSm13 → MSL | Xcode Metal tools |
-| Runtime HLSL (`D3DCompile*`, supported VS/PS/GS/HS/DS/CS SM 4.0/4.1/5.0 + `rootsig_1_0`/`1_1`) | Pure-Rust HLSL compiler → signed SM 4/5 DXBC → NativeDxbc → MSL | Built in (macOS & iOS when unsealed); optional `libdxcompiler.dylib` / `dxc` on macOS only for profiles/constructs outside the native subset (SM 6.x DXIL, `lib_*` / `ID3D11Linker` / `D3DLoadModule`, SM 1–3, SM 5.1, `double`) unless `PORT_HLSL_COMPILER=native` |
-| Desktop OpenGL GLSL | Naga with the project’s programmable GL linker | Xcode Metal tools for libraries |
-| **Vulkan SPIR-V (`.spv`) & WebGPU WGSL (`.wgsl`)** | `naga` (`spv-in`/`wgsl-in` → IR → `msl-out`) → `.metal` → `xcrun -sdk macosx metal` + `metallib` → `.metallib` | `naga` is built in. Offline `.metallib` emission requires Xcode's Metal Toolchain; when absent, returns honest `Error::Load` (never fake `MTLB` bytes). Live Vulkan defaults to forwarding SPIR-V to MoltenVK. See [live Vulkan](VULKAN_SHADERS.md) for optional processing. |
+| Runtime HLSL (`D3DCompile*`, supported VS/PS/GS/HS/DS/CS SM 4.0/4.1/5.0 + `rootsig_1_0`/`1_1`) | Pure-Blood `hlsl-dxbc` → signed SM 4/5 DXBC → `native-dxbc` → MSL | Built in (macOS & iOS when unsealed); optional `libdxcompiler.dylib` / `dxc` on macOS only for profiles/constructs outside the native subset (SM 6.x DXIL, `lib_*` / `ID3D11Linker` / `D3DLoadModule`, SM 1–3, SM 5.1, `double`) unless `PORT_HLSL_COMPILER=native` |
+| Desktop OpenGL GLSL | `opengl-metal` / `win32-opengl32` programmable GL path | Xcode Metal tools for libraries |
+| **Vulkan SPIR-V (`.spv`)** | `spirv-decode` + `spirv-msl` → `.metal` → `xcrun -sdk macosx metal` + `metallib` → `.metallib` | Offline `.metallib` emission requires Xcode's Metal Toolchain; when absent, fails honestly (never fake `MTLB` bytes). Live Vulkan defaults to `vulkan-*` (optional MoltenVK via `PORT_VULKAN_BACKEND=moltenvk`). See [live Vulkan](VULKAN_SHADERS.md). |
 
 ---
 
@@ -59,13 +63,11 @@ Existing sealed inventories identify their own compiler namespace.
    - Can synthesize covering root signatures (`RootSignatureDesc::covering_dxil` /
      `covering_bindings`) from `PSV0`/`RDAT` metadata for offline prewarming and standalone tests.
 
-3. **Compilation, out-of-process worker & portable Tier-1 disk cache (`src/compiler.rs`, `src/cache.rs`, `src/ffi.rs`, `src/bin/dxil-metald.rs`)**
-   - Native builds emit MSL. The MSC reference path calls `IRCompilerAllocCompileAndLink` (or `IRCompilerAllocCombineCompileAndLink` for fused DXR
-     hit groups).
-   - For crash isolation or x86-64 Rosetta runs (where `libmetalirconverter.dylib` is arm64-only),
-     `dxil-metal` spawns the native arm64 worker binary `dxil-metald`
-     (`cargo build --release -p dxil-metal --bin dxil-metald`, override `PORT_SHADERD` /
-     `AW2_SHADERD`).
+3. **Compilation, async worker pool & portable Tier-1 disk cache (`shader-hub`, `shader-cache`, `port-runner-cli`)**
+   - Native builds emit MSL and compile via Xcode `metal`/`metallib`. On macOS, `port-runner-cli`
+     runs a non-blocking async `xcrun metal`/`metallib` pool (keeping `port-runner` and
+     `port-ios-host` `.Process`-free). *(The legacy `dxil-metald` out-of-process Rust worker and
+     MSC wrapping are retired to `legacy-rust`.)*
    - Native and mixed caches use `pf2-native-…` and `pf2-mixed-…` respectively.
      The MSC reference path fingerprints `libmetalirconverter.dylib` by its immutable Mach-O `LC_UUID` (with automatic
      prefix fallback to legacy `mtime`-suffixed directories), so prewarmed `.aw2s` `.metallib`
@@ -74,7 +76,7 @@ Existing sealed inventories identify their own compiler namespace.
      `Contents/Resources/ShaderCache`) while writing new entries to the writable user cache
      (`PORT_SHADER_CACHE` / `AW2_SHADER_CACHE`, default `~/Translator/ShaderCache`).
 
-4. **Metal 4 PSO Archive Cache, Cold-Device Prewarming & Warm Hydration (`src/pso_cache.rs`, `src/pso_manifest.rs`, `crates/d3d12-metal/src/metal/pso_manifest.rs`)**
+4. **Metal 4 PSO Archive Cache, Cold-Device Prewarming & Warm Hydration (`shader-cache`, `pso-manifest`)**
    - Wraps `MTL4Compiler` and `MTL4Archive` (`PORT_PSO_CACHE` / `AW2_PSO_CACHE`, default
      `<shader cache>/pso/<gpu>-<hash(MTLDevice.name | macOS build)>/`) so compiled
      `MTLComputePipelineState` and `MTLRenderPipelineState` binaries persist per GPU + macOS build
@@ -98,15 +100,15 @@ Existing sealed inventories identify their own compiler namespace.
      pipelines immediately.
    - Offline prewarm, portable bundle export (portable Tier-1 `.aw2s` + `PsoManifest` inside `.app`,
      zero host-specific `*.mtl4a`), and strict archive-only cache-hit validation are exposed via
-     `cargo opsdb -- pso-prewarm` (and `port-runner --prewarm-shaders --verify-pso-cache`).
+     `tools/opsdb.sh pso-prewarm` (and `port-runner --prewarm-shaders --verify-pso-cache`).
 
-5. **Function-constant specialization (`crates/d3d12-metal/src/metal/pipeline.rs`)**
+5. **Function-constant specialization (`blood/packages/d3d12-pipeline/`)**
    - When the converter emits Metal function constants (`reflection.needs_function_constants`, e.g.
      from `dual_source_blending = DecideAtRuntime` or `depth_feedback = DecideAtRuntime`),
      `d3d12-metal` automatically wraps `MTL4LibraryFunctionDescriptor` in
      `MTL4SpecializedFunctionDescriptor` across compute, graphics, and mesh pipelines.
 
-6. **Opt-in Metal 4.1 / MSL 4.1 compiler controls (`crates/dxil-metal/src/{pso_cache,spirv_metal}.rs`)**
+6. **Opt-in Metal 4.1 / MSL 4.1 compiler controls (`shader-cache`, `spirv-msl`)**
    - `PORT_METAL41_RTZ_FP` (follows `PORT_METAL41`): enables MSL 4.1
      `MTLFloatingPointConversionRoundingModeTowardZero` / `-fmetal-rtz-fp-conversion` on runtime
      MSL source compiles and `spirv_metal` compilations so FP32→FP16 narrowing saturates to
@@ -123,22 +125,21 @@ Existing sealed inventories identify their own compiler namespace.
 
 - **Universal shader & Metal 4 PSO prewarming (`port-factory` / `port-runner`):**
   ```sh
-  cargo opsdb -- shader-inspect path/to/shader.dxil
-  cargo opsdb -- shader-convert path/to/shader.spv --msl-out out.metal --out out.metallib
-  cargo opsdb -- precompile-shaders /path/to/game/
+  tools/opsdb.sh shader-inspect path/to/shader.dxil
+  tools/opsdb.sh shader-convert path/to/shader.spv --msl-out out.metal --out out.metallib
+  tools/opsdb.sh precompile-shaders /path/to/game/
 
   # Inspect, offline-prewarm into MTL4Archive, and verify 100% archive-only cache hits
-  cargo opsdb -- pso-prewarm --manifest games/<id>/game.toml --verify
-  cargo opsdb -- pso-prewarm --pso-manifest /path/to/pso_manifest --export-bundle out/apps/Game.app --verify
-  cargo opsdb -- pso-prewarm --pso-manifest /path/to/pso_manifest --verify-only --json
-  cargo opsdb -- aot-prewarm --manifest games/<id>/game.toml --game-dir /path/to/game --with-pso-prewarm --verify
-  cargo runner -- --prewarm-shaders --pso-manifest /path/to/pso_manifest --verify-pso-cache --json
+  tools/opsdb.sh pso-prewarm --manifest games/<id>/game.toml --verify
+  tools/opsdb.sh pso-prewarm --pso-manifest /path/to/pso_manifest --export-bundle out/apps/Game.app --verify
+  tools/opsdb.sh pso-prewarm --pso-manifest /path/to/pso_manifest --verify-only --json
+  tools/opsdb.sh aot-prewarm --manifest games/<id>/game.toml --game-dir /path/to/game --with-pso-prewarm --verify
+  ./out/port-runner --prewarm-shaders --pso-manifest /path/to/pso_manifest --verify-pso-cache --json
   ```
-- **Alan Wake 2 `.binrfx` corpus prewarming (`dxil-metal --features tools`):**
-  ```sh
-  cargo run --release -p dxil-metal --features tools --bin dxil-metal -- prewarm [--manifest]
-  ```
-- **Build `libdxilconv.dylib` & test fixtures:** see [crates/dxil-metal/tools/README.md](../crates/dxil-metal/tools/README.md).
+- **Test fixtures & DXIL corpus:** relocated to `tests/fixtures/` (`590` `.dxil` files; run
+  `(cd blood && DXIL_REQUIRE_METAL=1 blood --db /tmp/aspf-test test packages/native-dxil)`).
+  *(The legacy `dxil-metal --features tools` CLI and `dxilconv` build helper are archived on
+  `legacy-rust`.)*
 
 ---
 
@@ -161,20 +162,16 @@ all remaining uses. A partial record, a possible scalar alias, an atomic
 access or an intervening synchronization prevents grouping that array.
 The pass does not require fast math.
 
-```sh
-cargo test --locked -p dxil-metal --lib --features experimental-shared-vectors \
-  --target aarch64-apple-darwin -- shared_vectors --test-threads=1
-cargo test --locked -p dxil-metal --lib --features experimental-shared-vectors \
-  --target aarch64-apple-darwin -- shared_vectors --ignored --test-threads=1
-```
+*(Note: the legacy Rust `experimental-shared-vectors` Cargo feature matrix and
+`legacy-rust:crates/d3d12-replay/MEASUREMENT.md` are archived on `legacy-rust`.)*
 
 The second command needs a physical GPU and the reference converter.
 Both the native and reference kernels exchange words between lanes and
 check the output and guard region against a CPU calculation. Repeat with
 the feature disabled. For a workload comparison, build each variant into
 a fresh destination and confirm that their compiler namespaces differ.
-Use the original dispatch inputs for correctness, then run the
-[measurement procedure](../crates/d3d12-replay/MEASUREMENT.md). Compiling
+Use the original dispatch inputs for correctness (see `legacy-rust:crates/d3d12-replay/MEASUREMENT.md`
+for the archived measurement procedure). Compiling
 additional entry points does not establish output parity.
 
 ### Verify standalone requests that share an input
@@ -188,7 +185,7 @@ walk rechecks the raw hashes of the records, inputs and serialized root
 signatures, including files whose canonical request hashes differ from
 their stored representation. It refuses files that change between reads.
 
-The [offline comparison](../crates/d3d12-replay/README.md#compare-standalone-libraries)
+The offline comparison (`./out/d3d12-replay --compare-standalone`)
 uses the same verification pass to explain differences between compiler
 versions. It builds request and library maps only when requested. Keep
 standalone coverage, linked recipes and physical pipeline hits separate.
@@ -205,7 +202,7 @@ replacement archives before retiring the old file.
 Existing v1 indexes still accelerate lookup. Their writers did not record
 the flag, so compaction retains those archives. A missing or unreadable
 sidecar also protects an archive from compaction. Inspect cache membership
-with [the recipe key report](../crates/d3d12-replay/README.md#explain-device-pipeline-counts)
+with `./out/d3d12-replay --pipeline-keys`
 and use archive-only replay to verify execution on the destination.
 
 ## 4. Benchmark Validation (Alan Wake 2 Corpus)

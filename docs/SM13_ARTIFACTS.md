@@ -1,5 +1,7 @@
 # Offline Direct3D 8 and 9 shaders
 
+> **Blood `0.0.25` note:** Active SM 1–3 artifact support lives in `blood/packages/native-sm13/`, `shader-cache/`, and `port-factory/`. Historical `cargo` test commands below refer to the archived `legacy-rust` branch; run sequential `blood --db <isolated> test packages/native-sm13` from `blood/`.
+
 The native SM1–3 path can record shader creation and draw state, build target
 Metal libraries on a Mac, then draw from those libraries on a player with the
 compiler disabled. The same [language, resource and render-state limits](SM13.md)

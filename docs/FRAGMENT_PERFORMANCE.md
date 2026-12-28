@@ -1,5 +1,7 @@
 # Fragment branch costs on Apple Silicon
 
+> **Archived (`legacy-rust`):** Pre-cutover shader investigation referencing the retired Rust `tools/shader-promotion/` harness and `crates/` archived on the deletion-protected `legacy-rust` branch (`archive/legacy-rust` tag).
+
 On the M3 Ultra, the first G-buffer fragment entry in this investigation
 had 1,804 static AIR branches. Its source DXIL had 89. Metal Shader
 Converter 4.0.1 produced 82. The original native path recreated descriptor

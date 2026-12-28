@@ -1,5 +1,7 @@
 # Signed AOT follow-up for REP MOVSQ, VADDPS and XCHG
 
+> **Archived (`legacy-rust`):** Pre-cutover benchmark measurements recorded against the legacy Rust runtime archived on the deletion-protected `legacy-rust` branch (`archive/legacy-rust` tag).
+
 For the subsequent measurements on a newer translator, see
 [Signed AOT against Rosetta 2 on 100 x86-64 loops](SIGNED_AOT_ROSETTA.md).
 

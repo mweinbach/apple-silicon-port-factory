@@ -1,33 +1,29 @@
 ---
 name: implement-x86-op
-description: Add, promote, or fix x86-64 to ARM64/NEON instruction translation across crates/x86-runtime (generic iced-x86 interpreter, FastOp, ARM64 JIT, relocatable .aot cache, static Mach-O .aot.o) and crates/port-factory/src/ops_db. Use when a binary hits an unimplemented or hot GENERIC_INTERP instruction, a verify-x86 mismatch, or an x86-64 flag/SIMD/MXCSR semantic bug.
+description: Add, promote, or fix x86-64 to ARM64/NEON instruction translation across blood/packages/x86-* (decoder, IR, interpreter, ARM64 JIT, relocatable .aot cache, static Mach-O .aot.o) and factory-catalogs. Use when a binary hits an unimplemented or hot GENERIC_INTERP instruction, a verify-x86 mismatch, or an x86-64 flag/SIMD/MXCSR semantic bug.
 ---
 
-# Implement or Fix an x86-64 → ARM64 Instruction (`crates/x86-runtime`)
+# Implement or Fix an x86-64 → ARM64 Instruction (`blood/packages/x86-*`)
 
-`x86-runtime` executes guest x86-64 code across **four tiers** that must agree bit-for-bit
-(GPRs, partial registers, RFLAGS, XMM/YMM upper halves, and `MXCSR`/`FPCR`):
+The `x86-*` Blood packages execute guest x86-64 code across tiers that must agree bit-for-bit
+(GPRs, partial registers, RFLAGS incl. `AF`, XMM/YMM upper halves, and `MXCSR`/`FPCR`):
 
-1. **Generic `iced-x86` interpreter** (`crates/x86-runtime/src/emu/{mod.rs,simd_fp.rs,simd_mov.rs}`)
-   — internal reference semantics (NEON-accelerated via `simd_mov::vops`).
-2. **`FastOp` pre-decoded interpreter** (`emu/{fast.rs,fast_ext.rs,fast_more.rs}`) — compact
-   **32-byte** decoded IR (`K_*` kinds + `VS_*`/`VI_*`/`VF_*` sub-ops).
-3. **ARM64/NEON Live JIT** (`emu/{jit.rs,jit_ext.rs,jit_more.rs,jit_vec.rs,jit_xmm.rs,jit_lazy.rs}`)
-   — compiles `FastOp` block prefixes into per-thread `MAP_JIT` code buffers.
-4. **Relocatable `.aot` v6 & Static Mach-O `.aot.o`** (`emu/{aot.rs,jit_aot.rs,static_macho.rs}`)
-   — multi-bank (up to 2 GiB / 112 MiB stub banks) disk caches and zero-`MAP_JIT` iOS objects.
+1. **Decoder & IR** (`x86-decode-mini`, `x86-decode-ext`, `x86-ir`, `x86-cpu`).
+2. **Interpreter** (`x86-interp`, `x86-x87-sse`, `x86-avx`, `x86-avx512`, `x86-exec`).
+3. **ARM64/NEON Live JIT** (`x86-jit`, `x86-jit-exec`, `x86-jit-ext`, `a64-encode`).
+4. **Relocatable `.aot` & Static Mach-O `.aot.o`** (`x86-aot-cache`, `aot-format`, `factory-bundle`).
 
 Read [cpu_and_aot_invariants.md](./references/cpu_and_aot_invariants.md) before touching FP/NaN,
 `MXCSR`/`FPCR`, AVX narrowing, FMA, stubs, or multi-bank `.aot` codegen!
 
 ## Checklist
 
-1. **Inspect current coverage and scaffold the op.**
+1. **Inspect current coverage.**
    ```sh
-   cargo opsdb -- explain <mnemonic>
-   cargo opsdb -- scaffold-op --from-pe /path/to/Game.exe
-   cargo opsdb -- scaffold-op <mnemonic> --category <CAT> --arm64 "<arm64 pattern>"
+   tools/opsdb.sh explain <mnemonic>
    ```
+   *(Note: `tools/opsdb.sh scaffold-op` targeted the archived Rust `crates/` tree and returns an
+   honest error when `crates/` is absent.)*
    - Find hot `GENERIC_INTERP` mnemonics in a real run via `AW2_EMU_PROF=2`
      (`out/hitch/emu-prof-<pid>.log`).
 
@@ -50,41 +46,40 @@ Read [cpu_and_aot_invariants.md](./references/cpu_and_aot_invariants.md) before 
        unbounded integers!
 
 3. **Implement bottom-up across tiers.**
-   - **Tier 1 (Generic):** `emu/{mod.rs,simd_fp.rs,simd_mov.rs}` first (always keep Generic right).
-   - **Tier 2 (`FastOp`):** `emu/{fast.rs,fast_ext.rs,fast_more.rs}` (reuse existing `K_*` kinds
-     where possible; keep `size_of::<FastOp>() == 32`).
-   - **Tier 3 (ARM64 JIT):** `emu/{jit.rs,jit_ext.rs,jit_more.rs,jit_vec.rs,jit_xmm.rs}` +
-     flag/XMM liveness (`jit_lazy.rs`, `jit_xmm.rs`).
-   - **Tier 4 (AOT / Static Mach-O):** update `emu/{aot.rs,jit_aot.rs,static_macho.rs}` if adding
-     stubs, relocations, or terminators; verify `codegen_hash()` invalidates stale caches.
+   - **Decoder & IR:** `x86-decode-mini`, `x86-decode-ext`, `x86-ir`.
+   - **Interpreter:** `x86-interp`, `x86-x87-sse`, `x86-avx`, `x86-avx512`, `x86-exec`.
+   - **ARM64 JIT:** `x86-jit`, `x86-jit-exec`, `x86-jit-ext`, `a64-encode`.
+   - **AOT / Static Mach-O:** `x86-aot-cache`, `aot-format`, `factory-bundle`; regenerate the
+     codegen digest via `python3 tools/gen_blood_codegen_hash.py --check` (or `--write`) so stale
+     `.aot` caches invalidate automatically.
 
 4. **Update the Ops DB catalog.**
-   - Update `crates/port-factory/src/ops_db/catalog_gp.rs` or `catalog_simd.rs` with honest
-     `TranslationTier` (`JitArm64`, `FastInterp`, `GenericInterp`, `TrapOrBoundary`).
-   - Sync TSVs and verify zero drift:
+   - Update `blood/packages/factory-catalogs/ops_db_gp.blood` or `ops_db_simd.blood` with honest
+     tier metadata.
+   - Sync `db/ops_x86_to_arm64.tsv` and verify zero drift:
      ```sh
-     cargo opsdb -- sync
-     cargo opsdb -- doctor
+     tools/opsdb.sh ops-db --sync
+     tools/opsdb.sh doctor --repo .
      ```
+   - *(Note: `db/isa_coverage.tsv` exhaustive `iced_x86` regeneration is frozen from `legacy-rust`;
+     `doctor` validates schema, `ops_db`, and live `x86-jit` `942/942` mnemonics.)*
 
 5. **Prove bit-for-bit parity across all tiers and targets.**
-   - Add targeted unit/differential tests in `emu/jit_tests.rs`, `emu/fast.rs` (`fast_tests`),
-     or `emu/tests.rs` covering all operand forms, edge values (`0`, `-0.0`, subnormals, `±Inf`,
-     dual `SNaN`/`QNaN`, `i32::MIN`, shift-by-0, unaligned pointers, `VEX.128` upper-half zeroing),
-     checking Generic == FastOp == Live JIT == AOT.
-   - Run tests + iOS cross-check + offline 4-tier verifier (`--oracle` checks Rosetta 2 hardware!):
+   - Add targeted unit/differential tests covering all operand forms and edge values (`0`, `-0.0`,
+     subnormals, `±Inf`, dual `SNaN`/`QNaN`, `i32.MIN`, shift-by-0, unaligned pointers, `VEX.128`
+     upper-half zeroing), checking Interpreter == Live JIT == AOT.
+   - Run sequential `blood test` from `blood/` with an isolated `BLOOD_DB` (one `packages/<name>`
+     per call, separate DB from `blood lint`), plus offline verification (`--oracle` checks Rosetta 2):
      ```sh
-     cargo test -p x86-runtime --lib --target aarch64-apple-darwin -- --test-threads=1
-     cargo test -p x86-runtime --test aot_multi_module_verify --target aarch64-apple-darwin -- --test-threads=1
-     cargo check -p x86-runtime --lib --target aarch64-apple-ios
-     cargo opsdb -- verify-x86 /path/to/target.dll --trials 4 --oracle --oracle-sample 64
-     cargo runner-build
-     cargo factory-test -- --test-threads=1
+     (cd blood && for p in a64-encode x86-cpu x86-decode-mini x86-decode-ext x86-ir x86-interp x86-x87-sse x86-avx x86-jit x86-jit-exec x86-jit-ext x86-aot-cache x86-verify; do
+       blood --db /tmp/aspf-x86-test test "packages/$p" || exit 1
+     done)
+     for g in tools/gen_*.py; do python3 "$g" --check; done
+     tools/opsdb.sh verify-x86 /path/to/target.dll --trials 4 --oracle --oracle-sample 64
+     scripts/build_port_runner.sh --release --db /tmp/aspf-runner-db -o out/port-runner
      ```
-   - Live sanity checks: `AW2_EMU_VERIFY=1` (shadow-checks `FastOp` vs Generic) and
-     `PORT_AOT_VERIFY=1` (re-translates & checks `.aot` blocks on load).
-   - Check Rust 2024 lints (`dangerous_implicit_autorefs`) and `cargo check -p aw2-game --no-default-features --target aarch64-apple-darwin`.
+   - Live sanity checks: `AW2_EMU_VERIFY=1` and `PORT_AOT_VERIFY=1`.
 
 6. **Commit cleanly.**
-   - Commit `x86-runtime`, tests, `ops_db`, and `db/ops_x86_to_arm64.tsv` together:
-     `x86-runtime: lower <mnemonic/family> in ARM64 JIT`.
+   - Commit `x86-*`, tests, `factory-catalogs`, `codegen_digest`, and `db/ops_x86_to_arm64.tsv`
+     together: `x86: lower <mnemonic/family> in ARM64 JIT`.

@@ -62,9 +62,9 @@ Related docs: [End Goal](END_GOAL.md) · [Diagnostics](DIAGNOSTICS.md) · [ToDos
 > itself prove a standalone macOS `arm64` EAC client protection module is publicly
 > distributed or usable from a translated Windows game.
 
-### 2. Local Game Install Audit (`cargo opsdb -- scan` & `anticheat-audit`)
+### 2. Local Game Install Audit (`tools/opsdb.sh scan` & `anticheat-audit`)
 
-| Title | Platform | EasyAntiCheat Files (`EasyAntiCheat/`, `start_protected_game.exe`, `EasyAntiCheat_EOS*`, `Settings.json`) | EAC Variant | `cargo opsdb -- scan` (Primary Binary) | `cargo opsdb -- anticheat-audit` Summary |
+| Title | Platform | EasyAntiCheat Files (`EasyAntiCheat/`, `start_protected_game.exe`, `EasyAntiCheat_EOS*`, `Settings.json`) | EAC Variant | `tools/opsdb.sh scan` (Primary Binary) | `tools/opsdb.sh anticheat-audit` Summary |
 |---|---|---|---|---|---|
 | **Alan Wake 2** | Windows x86-64 | None (ships `EOSSDK-Win64-Shipping.dll` only) | None | 48 PEs; `AlanWake2.exe` 8,417,416 / 8,417,429 active (99.9998%, 13 unmapped) | 48/48 `COMPATIBLE (User-Mode Anti-Cheat / Integrity / Syscall / VEH)`; 0 direct syscalls, 0 kernel driver APIs |
 | **Marvel's Spider-Man 2** | Windows x86-64 | None (ships `EOSSDK-Win64-Shipping.dll` only) | None | 35 PEs; `Spider-Man2.exe` 17,308,638 / 17,308,676 active (99.9998%, 38 unmapped) | 35/35 `COMPATIBLE (User-Mode Anti-Cheat / Integrity / Syscall / VEH)`; 30 direct `syscall`/`sysenter` sites in `Spider-Man2.exe`, VEH/SEH imports, 0 kernel driver APIs |
@@ -86,9 +86,9 @@ legacy non-EOS variant).
 - Valve documents that Windows kernel-mode anti-cheat drivers are unsupported under
   Proton; only user-mode client modules enabled by the game developer work.
 - Port Factory already preserves unpatched guest `.text` bytes for self-CRC, implements
-  Windows 10 22H2 direct `syscall` dispatch (`crates/win32-rt/src/ntsyscall.rs`) and VEH/SEH
-  exception handling, flags kernel-driver dependencies honestly via
-  `cargo opsdb -- anticheat-audit`, and exports zero Wine markers.
+  Windows 10 22H2 direct `syscall` dispatch (`blood/packages/win32-ntdll*` / `port-runner`) and
+  VEH/SEH exception handling, flags kernel-driver dependencies honestly via
+  `tools/opsdb.sh anticheat-audit`, and exports zero Wine markers.
 - `libEOSSDK-Mac-Shipping.dylib` exists as a universal (`x86_64` + `arm64`) macOS library
   in Unreal Engine 5.7 and native macOS titles, exporting the EOS SDK C API including
   `EOS_AntiCheatClient_*` entry points.
@@ -133,18 +133,15 @@ Without implementing any EAC-specific protocol or handoff, Port Factory provides
 game-agnostic host primitive for loading user-supplied native macOS `.dylib` modules from
 declarative `game.toml` manifests:
 
-- **Manifest (`crates/port-manifest`):** `[native_modules."<guest.dll>"]` specifies a
+- **Manifest (`blood/packages/port-manifest`):** `[native_modules."<guest.dll>"]` specifies a
   user-supplied host `.dylib` `path` and explicit `exports` mapping (`"GuestExport"` or
   `"GuestExport -> host_c_symbol"`).
-- **Host loader & thunks (`crates/win32-rt/src/native_module.rs`):**
-  - `NativeModule` wraps `dlopen(RTLD_NOW | RTLD_LOCAL)` / `dlsym` / `dlclose` with
-    Mach-O architecture inspection and honest errors (`MissingModule`, `WrongArchitecture`,
-    `SymbolMissing`, `LoadFailed`) that set documented Win32 last-error codes and record
-    through the stub/failing telemetry pipeline.
+- **Host loader & thunks (`blood/packages/port-runner`, `port-dll-tables`, `win32-abi-core`):**
+  - Wraps `dlopen(RTLD_NOW | RTLD_LOCAL)` / `dlsym` / `dlclose` with Mach-O architecture inspection
+    and honest errors that set documented Win32 last-error codes and record through the runtime's
+    stub/failing telemetry.
   - `HostIdentity` exposes the real host (`os = "macos"`, `arch = "aarch64"`, runtime
     version, `translator = true`) and never reports Wine, Linux, or Windows.
-  - W^X-safe static-slot Win64 ↔ AAPCS64 forwarding thunks (lowered via `crates/win64-abi`)
-    plus unaligned-safe guest memory marshaling helpers (`guest_rd`, `guest_wr`,
-    `with_guest_in`, `with_guest_out`, `with_guest_inout`).
-  - `DllRegistry` (`crates/win32-rt/src/lib.rs`) registers manifest-configured native
-    modules and their forwarded exports cleanly without editing `win32-rt` call sites.
+  - W^X-safe static-slot Win64 ↔ AAPCS64 forwarding thunks plus unaligned-safe guest memory
+    marshaling helpers (`port-guest-mem` / `port-bytes`).
+  - `DllRegistry` registers manifest-configured native modules and their forwarded exports cleanly.

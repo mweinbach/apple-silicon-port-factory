@@ -1,7 +1,7 @@
 # iOS Reference Host (`ios/PortHost`)
 
-Reference UIKit / `CAMetalLayer` wrapper that embeds the universal Apple runtime stack
-(`libport_loader.a`) into an iOS / iPadOS app bundle.
+Reference UIKit / `CAMetalLayer` wrapper that embeds the universal Blood Apple runtime stack
+(`libport_ios_host_ios.a` and `libaspf_cryptokit.a`) into an iOS / iPadOS app bundle.
 
 ## Architecture
 
@@ -23,7 +23,7 @@ Reference UIKit / `CAMetalLayer` wrapper that embeds the universal Apple runtime
 - **Touch-Overlay Controls (`TouchOverlayView.swift`)**:
   - Full multi-touch translucent XInput overlay (dual analog sticks, 4-way D-pad, ABXY diamond,
     LB/LT/RB/RT shoulders & triggers, L3/R3, View/Menu) pushing live state directly into
-    `win32-rt`'s `xinput1_4` virtual slot 0 via `port_ios_gamepad_state`.
+    `win32-input`'s `xinput1_4` virtual slot 0 via `port_ios_gamepad_state`.
   - Compact top-center HUD pill (safe-area aware around Dynamic Island) with mode cycle
     (`Pad` → `Touch` → `Hide`), `⌨` native keyboard toggle, and live peripheral badge
     (`XINPUT`, `CTRL`, `HW KB`, `SOFT KB`, `MOUSE`).
@@ -37,28 +37,32 @@ Reference UIKit / `CAMetalLayer` wrapper that embeds the universal Apple runtime
     `Done` accessory toolbar), forwarding Unicode text via `port_ios_text_input` and reporting
     `port_ios_keyboard_state(hardware_connected, software_visible, software_height_px)`.
 - **Background runtime thread (`port_ios_start_background`)**: boots the Windows PE loader,
-  `win32-rt` (UIKit host surface, `RemoteIO` + `AVAudioSession`, `GameController` + `CoreHaptics`,
-  `~/Library/Application Support/Translator` sandboxed `C:\`), `d3d12-metal` (Metal 4 + MetalFX), `dxil-metal`
-  (`BackendKind::CacheOnly`), and `x86-runtime`.
+  `win32-*` (UIKit host surface, `RemoteIO` + `AVAudioSession`, `GameController` + `CoreHaptics`,
+  `~/Library/Application Support/Translator` sandboxed `C:\`), `d3d12-*` (Metal 4 + MetalFX),
+  `shader-hub` / `shader-cache` (cache-only backend), and `x86-*`.
 - **Flat iOS `.app` bundle layout**:
   - `<App>.app/game.toml` — declarative game manifest
   - `<App>.app/Game/` — Windows game binaries & assets
-  - `<App>.app/ShaderCache/ir4.0.1-.../` — Tier-1 Metal shaders precompiled on macOS via `dxil-metal prewarm`
+  - `<App>.app/ShaderCache/ir4.0.1-.../` — Tier-1 Metal shaders precompiled on macOS via `tools/opsdb.sh precompile-shaders`
   - `<App>.app/AotCache/` — optional `.aot` cache (used only if `MAP_JIT` is granted; see Milestone #2 below)
 
-## Building `libport_loader.a`
+## Building `libport_ios_host_ios.a` and `libaspf_cryptokit.a`
+
+*(The legacy Rust `libport_loader.a` staticlib is archived on `legacy-rust`. Because `blood 0.0.25`
+lacks `Ffi.ios` and rejects `frameworks`/`libs` in `staticlib` `Link` blocks, use
+`scripts/build_ios_staticlibs.sh`, which stages an APFS-CoW shadow workspace and emits
+`ios_link_flags.txt`. Peak RSS is `~60.4 GiB`, so build on a high-RAM Apple Silicon Mac.)*
 
 ```sh
-# iOS device (ARM64)
-IPHONEOS_DEPLOYMENT_TARGET=26.0 cargo ios-lib
-
-# iOS Simulator (Apple Silicon Mac)
-IPHONEOS_DEPLOYMENT_TARGET=26.0 cargo ios-sim-lib
+# iOS device (ARM64) — outputs out/ios-staticlibs/libport_ios_host_ios.a + libaspf_cryptokit.a
+scripts/build_ios_staticlibs.sh --core --core-pkg port-ios-host --target ios-arm64 --opt s
 ```
 
-Static library output:
-- Device: `target/aarch64-apple-ios/release/libport_loader.a`
-- Simulator: `target/aarch64-apple-ios-sim/release/libport_loader.a`
+Static library output (default `--out-dir out/ios-staticlibs`):
+- Device: `out/ios-staticlibs/libport_ios_host_ios.a`, `out/ios-staticlibs/libaspf_cryptokit.a`,
+  and `out/ios-staticlibs/ios_link_flags.txt` (in the Runtime SDK these are staged under `lib/ios/`)
+- Optional simulator flags: pass `--target ios-arm64-sim` if supported by the current script/SDK
+  (omit `-framework MetalFX` on Simulator)
 
 Link against these system libraries & frameworks in Xcode:
 - Frameworks: `Metal`, `QuartzCore`, `UIKit`, `Foundation`, `CoreFoundation`,
@@ -69,18 +73,19 @@ Link against these system libraries & frameworks in Xcode:
 Configure Xcode build settings:
 - Objective-C Bridging Header: `ios/PortHost/PortHost-Bridging-Header.h`
 - Optional large-memory entitlements for provisioned devices only: `ios/PortHost/PortHost.entitlements`
-- Library Search Paths: `target/aarch64-apple-ios/release` (or simulator path)
+- Library Search Paths: `out/ios-staticlibs` (or `lib/ios` in a staged Runtime SDK)
 - Set `ENABLE_DEBUG_DYLIB = NO` to link the runtime into the main executable.
-- For a manual ARM64 link, add each line below to **Other Linker Flags**.
+- For a manual ARM64 link, pass `@ios_link_flags.txt` and add each line below to **Other Linker Flags**.
   The iOS bundler and its generated XcodeGen project supply these automatically.
 
 ```text
--lport_loader
+-lport_ios_host_ios
+-laspf_cryptokit
 -lz
 -Wl,-rename_section,__PFIMAGES,__pfimages,__TEXT_EXEC,__pfimages,-segprot,__TEXT_EXEC,rw,rw,-rename_section,__TEXT,__const,__PFRO,__const,-segprot,__PFRO,r,r
 ```
 
-Use Apple ld for the final link. The [shared linker options](../../crates/port-loader/src/builtin_image/apple_link.rs)
+Use Apple ld for the final link. The [shared linker options](../../blood/packages/port-builtin-pe/apple_link.blood)
 place a 16 MiB zero-fill reservation below the data exported by builtin DLLs.
 This lets each PE export table point directly at its provider's storage using
 an unsigned 32-bit offset. The reservation is writable and non-executable.
@@ -96,10 +101,10 @@ For a manual Xcode build, generate the objects first.
 
 ```sh
 # 1. Precompile all mapped PEs directly to iOS ARM64 Mach-O `.aot.o` objects
-cargo runner -- --pe /path/to/Game.exe --emit-static-o out/ios-aot --static-platform ios
+./out/port-runner --pe /path/to/Game.exe --emit-static-o out/ios-aot --static-platform ios
 
-# Or via port-factory (also accepts an existing v5 `.aot` file directly)
-cargo opsdb -- aot-static-obj /path/to/Game.exe --out out/ios-aot --platform ios
+# Or via port-factory (also accepts an existing `.aot` file directly)
+tools/opsdb.sh aot-static-obj /path/to/Game.exe --out out/ios-aot --platform ios
 ```
 
 Each emitted `<module>.aot.o` contains:
@@ -121,12 +126,12 @@ or specify an `.ipa` output for export. Building an archive verifies the staged 
 zipping it. Only standalone verification of an archive extracts the payload.
 
 ```sh
-cargo opsdb -- ios-devices --json
-cargo opsdb -- ios-identities --json
-cargo opsdb -- ios-bundle /path/to/Game --team "$TEAM_ID" --device "$UDID" \
+tools/opsdb.sh ios-devices --json
+tools/opsdb.sh ios-identities --json
+tools/opsdb.sh ios-bundle /path/to/Game --team "$TEAM_ID" --device "$UDID" \
   --out out/ios/Game.app --install --launch
-cargo opsdb -- ios-verify out/ios/Game.app
-cargo opsdb -- ios-install out/ios/Game.app --device "$UDID" --launch --json
+tools/opsdb.sh ios-verify out/ios/Game.app
+tools/opsdb.sh ios-install out/ios/Game.app --device "$UDID" --launch --json
 ```
 
 Select the full Xcode installation and sign in under Xcode Accounts. Unlock the paired phone
@@ -160,15 +165,17 @@ interruptions and resumption on the target device before relying on them.
 
 ## Current Execution Status (Milestones #1–#3)
 
-- **Milestone #1 (Complete)**: Every universal runtime crate (`win64-abi`, `pe-image`, `wwise-audio`,
-  `dxil-metal`, `d3d12-metal`, `win32-rt`, `x86-runtime`, `port-loader`) cross-compiles cleanly to
-  `aarch64-apple-ios` and `aarch64-apple-ios-sim` with zero `MAP_JIT` crashes, cache-only precompiled
-  shaders, UIKit surface/touch/pasteboard, RemoteIO audio, and GameController+CoreHaptics support.
-- **Milestone #2 (Complete)**: Offline v5 `.aot` -> ARM64 Mach-O `.o` static compiler
-  (`x86_runtime::emu::static_macho`, `port-runner --emit-static-o` / `--aot-to-o`,
-  `port-factory aot-static-obj`) plus zero-`MAP_JIT` `JitCache` static-AOT execution
-  (`PORT_EXEC_MODE=static-aot` / locked-down iOS) running natively out of Apple-signed `__TEXT`.
+- **Milestone #1 (Complete)**: Every universal Blood runtime package (`pe-image`, `wwise-*`,
+  `dxil-*` / `native-*` / `shader-*`, `d3d12-*`, `win32-*`, `x86-*`, `port-runner`,
+  `port-ios-host`) cross-compiles to `ios-arm64` via `scripts/build_ios_staticlibs.sh` with zero
+  `MAP_JIT` crashes, cache-only precompiled shaders, UIKit surface/touch/pasteboard, RemoteIO
+  audio, and GameController+CoreHaptics support. *(Note: `port-ios-host` stays strictly
+  `.Process`-free; see `blood/README.md` for `blood 0.0.25` staticlib caveats such as `--lto off`
+  and `llvm-objcopy --globalize-symbol` for static AOT registration symbols.)*
+- **Milestone #2 (Complete)**: Offline `.aot` -> ARM64 Mach-O `.o` static compiler
+  (`port-runner --emit-static-o`, `tools/opsdb.sh aot-static-obj`, alias `aot-to-o`) plus
+  zero-`MAP_JIT` static-AOT execution (`PORT_EXEC_MODE=static-aot` / locked-down iOS) running
+  natively out of Apple-signed `__TEXT`.
 - **Milestone #3 (Complete)**: One-command iOS `.app` / `.ipa` packager, verifier, and XcodeGen
-  emitter (`port-factory ios-bundle` / `ios-verify`) bundling static `.aot.o` modules, flat
-  `game.toml` + `Game/` + portable Tier-1 `ShaderCache/`, and code signing for both physical
-  iOS devices and Apple Silicon iOS Simulators.
+  emitter (`tools/opsdb.sh ios-bundle` / `ios-verify`) bundling static `.aot.o` modules, flat
+  `game.toml` + `Game/` + portable Tier-1 `ShaderCache/`, and code signing.

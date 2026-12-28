@@ -1,5 +1,7 @@
 # Programmable OpenGL through WGL
 
+> **Blood `0.0.25` note:** Active programmable OpenGL support lives in `blood/packages/opengl-metal/` and `blood/packages/win32-opengl32/`, and the guest fixture was relocated to `tests/guest-corpus/opengl/guest.c` (run via `tools/blood_guest_corpus.py`). Historical `crates/` links and `cargo` commands below refer to the archived `legacy-rust` branch.
+
 Set `PORT_GL_PROGRAMMABLE=1` **before creating a context** to try a checked
 subset of vertex, fragment and compute GLSL on Metal 4. With the variable
 unset, WGL keeps the existing software OpenGL 1.1 path. The version and
@@ -11,7 +13,7 @@ Make a context current and resolve each required procedure by name through
 `wglGetProcAddress`. The same lookup is available through
 `wglGetDefaultProcAddress`. The [procedure table](../crates/win32-rt/src/misc/opengl32/programmable/mod.rs)
 lists the supported names. They are context-dependent and add no static DLL
-exports. The [Windows test program](../crates/port-loader/tests/opengl/guest.c)
+exports. The [Windows test program](../tests/guest-corpus/opengl/guest.c)
 shows source submission, queries, linking, buffer and texture setup, drawing,
 dispatch and readback.
 

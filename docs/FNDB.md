@@ -1,5 +1,7 @@
 # Function Ownership Classifier (`tools/fndb.sh` — Alan Wake 2)
 
+> **Archived (`legacy-rust`):** The bespoke Alan Wake 2 `aw2-game` decompilation target, `tools/fndb.sh` / `tools/fndb/`, and Git LFS analysis tables (`db/progress.tsv`, `db/throws.tsv`, etc.) are archived on the deletion-protected `legacy-rust` branch (`archive/legacy-rust` tag). Alan Wake 2 now runs on the universal Blood `port-runner` via `games/alan-wake-2/game.toml`.
+
 > **Scope:** Alan Wake 2–specific reverse-engineering tool for `games/alan-wake-2/crates/aw2-game`.
 > Universal games running on `port-runner` do not use `fndb`.
 

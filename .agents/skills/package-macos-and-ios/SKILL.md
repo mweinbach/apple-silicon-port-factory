@@ -27,48 +27,50 @@ table, multi-bank `.aot.o` linker rules, and `KB2v` HEVC container layout.
 
 ```sh
 # One-time setup: install native ARM64 SteamRE/DepotDownloader
-cargo opsdb -- steam-setup
+tools/opsdb.sh steam-setup
 
 # Scan local libraries or download/repair a Win64 Steam depot (Steam Mobile QR supported)
-cargo opsdb -- steam-scan
-cargo opsdb -- steam-download <AppID_or_Title> --qr --validate
+tools/opsdb.sh steam-scan
+tools/opsdb.sh steam-download <AppID_or_Title> --qr --validate
 
 # One-command full pipeline (or convert an existing game directory)
-cargo opsdb -- steam-port <AppID_or_Title> --qr --copy-to /Volumes/MySSD
-cargo opsdb -- steam-convert /path/to/Game --format app --copy-game --max-fns 0 \
+tools/opsdb.sh steam-port <AppID_or_Title> --qr --copy-to /Volumes/MySSD
+tools/opsdb.sh steam-convert /path/to/Game --format app --copy-game --max-fns 0 \
   --bundle-shader-cache --out out/apps/MyGame.app
 
-# Verify portability & export to SSD (or launch interactive UI: `cargo opsdb -- launcher`)
-cargo opsdb -- bundles
-cargo opsdb -- bundle-verify out/apps/MyGame.app
-cargo opsdb -- bundle-export out/apps/MyGame.app /Volumes/MySSD
+# Verify portability & export to SSD (or launch interactive UI: `tools/opsdb.sh launcher`)
+tools/opsdb.sh bundles
+tools/opsdb.sh bundle-verify out/apps/MyGame.app
+tools/opsdb.sh bundle-export out/apps/MyGame.app /Volumes/MySSD
 ```
 
-- Native macOS builds stage `port-runner` and `dxil-metald` without MSC or DXILConv.
-  Check `native-no-msc` and cold launch with a clean environment. Sealed builds omit the
-  helper and report `sealed-no-msc`. Only explicit `msc` or `prefer-native` local builds
-  may use `--bundle-msc`. Keep reference libraries out of Runtime and distributed apps.
+- Native macOS builds stage `port-runner` without MSC or DXILConv (the legacy `dxil-metald` daemon
+  and `port-game-launcher` binary were retired to `legacy-rust`; `port-runner-cli` drives async
+  `xcrun metal`/`metallib` compilation in-process). Check `native-no-msc` and cold launch with a
+  clean environment. Sealed builds report `sealed-no-msc`. Only explicit `msc` or `prefer-native`
+  local builds may use `--bundle-msc`. Keep reference libraries out of Runtime and distributed apps.
 - Use `ios-bundle --from-mac-capture DIR` to build target AIR from the original requests.
-- *(For the bespoke Alan Wake 2 macOS bundle, use `./scripts/package_app.sh [--copy-to ...]`.)*
+- *(The legacy AW2-specific `scripts/package_app.sh` and `aw2-loader` are archived on `legacy-rust`;
+  Alan Wake 2 bundles through universal `steam-convert` / `bundle-app`.)*
 
 ## 3. iOS / iPadOS Zero-`MAP_JIT` `.app` / `.ipa` & Physical Device Deploy
 
 Non-jailbroken iOS apps cannot map `MAP_JIT` pages. Compile every guest `.exe`/`.dll` offline on
-macOS into Apple-signed ARM64 Mach-O `.aot.o` objects (`x86-runtime/src/emu/static_macho.rs`)
+macOS into Apple-signed ARM64 Mach-O `.aot.o` objects (`blood/packages/factory-bundle/static_aot.blood`)
 linked directly into signed `__TEXT`:
 
 ```sh
-# 1. Build universal runner + release iOS static library
-cargo runner-build
-IPHONEOS_DEPLOYMENT_TARGET=26.0 cargo ios-lib       # target/aarch64-apple-ios/release/libport_loader.a
-# (Or `cargo ios-sim-lib` for Apple Silicon iOS Simulator)
+# 1. Build universal runner (~50.7 GiB RSS) + release iOS staticlibs (~60.4 GiB RSS)
+scripts/build_port_runner.sh --release --db /tmp/aspf-runner-db -o out/port-runner
+scripts/build_ios_staticlibs.sh --core --core-pkg port-ios-host --target ios-arm64 --opt s
+# Outputs: out/ios-staticlibs/libport_ios_host_ios.a + libaspf_cryptokit.a + ios_link_flags.txt
 
 # 2. Emit signed static ARM64 .aot.o objects (multi-bank GOT veneers, zero BRANCH26)
-cargo opsdb -- aot-static-obj /path/to/Game.exe --out out/ios-aot --platform ios
-# (or: cargo runner -- --manifest games/<id>/game.toml --game-dir /path/to/Game --emit-static-o out/ios-aot --static-platform ios)
+tools/opsdb.sh aot-static-obj /path/to/Game.exe --out out/ios-aot --platform ios
+# (or: ./out/port-runner --manifest games/<id>/game.toml --game-dir /path/to/Game --emit-static-o out/ios-aot --static-platform ios)
 
-# 3. One-command iOS device .ipa (+ optional XcodeGen project.yml) or Simulator .app
-cargo opsdb -- ios-bundle /path/to/Game \
+# 3. One-command iOS device .ipa (+ optional XcodeGen project.yml)
+tools/opsdb.sh ios-bundle /path/to/Game \
   --target device --release \
   --manifest games/<id>/game.toml \
   --bundle-shader-cache \
@@ -77,36 +79,36 @@ cargo opsdb -- ios-bundle /path/to/Game \
   --provisioning-profile /path/to/profile.mobileprovision \
   --out out/ios/MyGame.ipa --xcode-project
 
-cargo opsdb -- ios-verify out/ios/MyGame.ipa
+tools/opsdb.sh ios-verify out/ios/MyGame.ipa
 
 # 4. Install onto connected physical iPhone / iPad via devicectl
 xcrun devicectl list devices
 xcrun devicectl device install app --device <DEVICE_UDID> /path/to/MyGame.app
 ```
 
-Keep `crates/port-loader/src/ios_host.rs` and `ios/PortHost/PortHost-Bridging-Header.h` in exact
-lockstep when editing the Swift host. On iOS, `dxil-metal` runs in `BackendKind::CacheOnly` (all
-shaders must be precompiled on macOS into `ShaderCache/`).
+Keep `blood/packages/port-ios-host/` and `ios/PortHost/PortHost-Bridging-Header.h` in exact
+lockstep when editing the Swift host. On iOS, `port-ios-host` stays strictly `.Process`-free and
+shaders run in cache-only mode (all shaders must be precompiled on macOS into `ShaderCache/`).
 
 ## 4. Universal Storage Optimization (`optimize-assets` & `bink2-codec`)
 
 ```sh
-cargo opsdb -- optimize-assets /path/to/Game --out /path/to/Game_Opt \
+tools/opsdb.sh optimize-assets /path/to/Game --out /path/to/Game_Opt \
   --manifest games/<id>/game.toml --profile compact --dry-run
 ```
 
 - **Profiles:** `none`, `lossless`, `high` (1080p `KB2v` VideoToolbox HEVC + 2K DDS mip cap),
-  `compact` (720p `KB2v` HEVC + 1K DDS mip cap).
+  `compact` (720p `KB2v` VideoToolbox HEVC + 1K DDS mip cap).
 - Always preserves static `.aot.o` DLLs, negative `[runtime].builtin_overrides`, and
-  `[storage].keep_dlls`; delegates game-specific archive repacking via `[storage].archive_repacker`.
+  `[storage].keep_dlls`.
 
 ## Verification Checklist
 
 ```sh
-cargo opsdb -- bundle-verify out/apps/MyGame.app
-cargo opsdb -- ios-verify out/ios/MyGame.ipa
-cargo test -p port-factory --test bundle_cold_launch --target aarch64-apple-darwin -- --test-threads=1
-cargo test -p bink2-codec --target aarch64-apple-darwin
-IPHONEOS_DEPLOYMENT_TARGET=26.0 cargo ios-sim-lib
-cargo factory-test -- --test-threads=1
+tools/opsdb.sh bundle-verify out/apps/MyGame.app
+tools/opsdb.sh ios-verify out/ios/MyGame.ipa
+(cd blood && blood --db /tmp/aspf-test-db test packages/factory-bundle)
+(cd blood && blood --db /tmp/aspf-test-db test packages/port-factory)
+(cd blood && blood --db /tmp/aspf-test-db test packages/bink2-codec)
+scripts/build_ios_staticlibs.sh --core --core-pkg port-ios-host --target ios-arm64 --opt s
 ```

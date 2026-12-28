@@ -2,24 +2,24 @@
 
 ## 1. Physical iPhone / iPad Build & Deploy Pipeline (`devicectl`)
 
-Use this exact 4-step workflow when building and deploying updated Rust/AOT changes to a connected
+Use this exact 4-step workflow when building and deploying updated Blood/AOT changes to a connected
 iPhone or iPad (zero `MAP_JIT` pages):
 
 ```sh
 # 1. Rebuild host universal runner (emits the static Mach-O .aot.o objects)
-cargo runner-build
+scripts/build_port_runner.sh --release --db /tmp/aspf-runner-db -o out/port-runner
 
-# 2. Build release aarch64-apple-ios static library (target-cpu=apple-a14 in .cargo/config.toml)
-IPHONEOS_DEPLOYMENT_TARGET=26.0 cargo ios-lib
-# Output: target/aarch64-apple-ios/release/libport_loader.a
+# 2. Build release ios-arm64 staticlibs (legacy libport_loader.a is on legacy-rust)
+scripts/build_ios_staticlibs.sh --core --core-pkg port-ios-host --target ios-arm64 --opt s
+# Outputs: out/ios-staticlibs/libport_ios_host_ios.a + libaspf_cryptokit.a + ios_link_flags.txt
 
 # 3. Regenerate signed static ARM64 .aot.o objects for the game PE + mapped DLLs
-cargo runner -- --manifest games/<id>/game.toml --game-dir /path/to/Game \
+./out/port-runner --manifest games/<id>/game.toml --game-dir /path/to/Game \
   --emit-static-o /path/to/out_aot --static-platform ios
-# (Or: cargo opsdb -- aot-static-obj /path/to/Game.exe --out /path/to/out_aot --platform ios)
+# (Or: tools/opsdb.sh aot-static-obj /path/to/Game.exe --out /path/to/out_aot --platform ios)
 
 # 4. Package + sign via `ios-bundle` (or XcodeGen + `xcodebuild`), then verify & install:
-cargo opsdb -- ios-bundle /path/to/Game \
+tools/opsdb.sh ios-bundle /path/to/Game \
   --manifest games/<id>/game.toml \
   --target device --release \
   --bundle-shader-cache \
@@ -29,7 +29,7 @@ cargo opsdb -- ios-bundle /path/to/Game \
   --out out/ios/MyGame.ipa \
   --xcode-project
 
-cargo opsdb -- ios-verify out/ios/MyGame.ipa
+tools/opsdb.sh ios-verify out/ios/MyGame.ipa
 
 # Discover attached device UDID and install signed .app:
 xcrun devicectl list devices
@@ -51,9 +51,9 @@ xcrun devicectl device install app --device <DEVICE_UDID> /path/to/DerivedData/B
   cleanly. If archiving into `libgame_aot.a`, link with `-Wl,-force_load,$(SRCROOT)/libgame_aot.a`
   so `__DATA,__mod_init_func` constructors (`port_static_aot_register_desc`) are never dead-stripped.
 
-## 2. `ios/PortHost` Swift ↔ Rust C FFI Contract
+## 2. `ios/PortHost` Swift ↔ Blood C FFI Contract
 
-Keep `ios/PortHost/PortHost-Bridging-Header.h` and `crates/port-loader/src/ios_host.rs` in strict
+Keep `ios/PortHost/PortHost-Bridging-Header.h` and `blood/packages/port-ios-host/` in strict
 lockstep whenever changing signatures:
 
 | Function | Direction / Purpose |
@@ -77,7 +77,7 @@ Required iOS frameworks: `Metal`, `QuartzCore`, `UIKit`, `Foundation`, `CoreFoun
   - `high`: `lossless` + 1080p `KB2v` VideoToolbox HEVC + 2K lossless DDS mip cap (`--max-tex-dim`).
   - `compact`: `lossless` + 720p `KB2v` VideoToolbox HEVC + 1K lossless DDS mip cap (reduces iOS
     Jetsam VRAM & bundle size).
-- **`KB2v` container (`crates/bink2-codec/src/hevc_container.rs`):** Preserves the exact 44-byte
+- **`KB2v` container (`blood/packages/bink2-codec/`):** Preserves the exact 44-byte
   `Bk2FileHeader` (`magic = "KB2v"`, matching `"KB2*"` engine sniffers) followed by a 24-byte
   `Kb2vMeta` (`"HEVC"`, VPS/SPS/PPS NAL lengths), standard Bink2 32-bit frame offset table, and
   4-byte-aligned HVCC access units decoded at ~0% CPU via Apple `VideoToolbox`.

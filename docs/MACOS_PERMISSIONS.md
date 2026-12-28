@@ -71,7 +71,7 @@ Inspected directly on macOS 27.3 (`Darwin 27.3.0`) against `MacOSX27.3.sdk`, Xco
      RAII) or prompts the user with a native `NSOpenPanel` folder picker and persists the scoped
      bookmark.
 4. **Minimal entitlements & honest code signing**:
-   - `Contents/Frameworks/*.dylib` and `Contents/MacOS/dxil-metald`: zero entitlements.
+   - `Contents/Frameworks/*.dylib`: zero entitlements *(the legacy `dxil-metald` helper was retired to `legacy-rust`)*.
    - `Contents/MacOS/port-runner` and the outer `.app`: minimal
      `com.apple.security.cs.allow-jit` only (needed by `x86-runtime`'s `MAP_JIT` ARM64 block
      pages). Zero `disable-library-validation`, `allow-dyld-environment-variables`,
@@ -85,7 +85,7 @@ Inspected directly on macOS 27.3 (`Darwin 27.3.0`) against `MacOSX27.3.sdk`, Xco
    - `privacy_usage_descriptions`: verifies real `NSRemovableVolumesUsageDescription` and rejects
      broad/unused privacy keys.
    - `entitlements`: verifies minimal `allow-jit` on runtime/bundle, zero entitlements on
-     `dxil-metald` and bundled dylibs, zero forbidden entitlements, and consistent Hardened Runtime
+     bundled dylibs, zero forbidden entitlements, and consistent Hardened Runtime
      flags for the chosen signing identity.
    - `no_quarantine_stripping`: verifies zero `com.apple.quarantine` stripping code or `xattr`
      deletion scripts are shipped inside the `.app` bundle.

@@ -7,18 +7,18 @@ write a cache or require a GPU.
 ```sh
 # CACHE is the packaged Contents/Resources/ShaderCache or an equivalent capture root.
 recipes="$CACHE/pso/pso_manifest"
-cargo opsdb -- frame-report "$REPORT" --pso-manifest "$recipes" --scene route-a --top 5
-cargo opsdb -- frame-report "$REPORT" --pso-manifest "$recipes" --scene route-a --json > joined.json
+tools/opsdb.sh frame-report "$REPORT" --pso-manifest "$recipes" --scene route-a --top 5
+tools/opsdb.sh frame-report "$REPORT" --pso-manifest "$recipes" --scene route-a --json > joined.json
 
 # If the pilot list is nonempty, inspect its first candidate and the corresponding frame.
 jq '.data.pso_join | .rows[.pilot_row_ids[0] // empty]' joined.json
 frame=$(jq -r '.data.pso_join | .rows[.pilot_row_ids[0] // empty].example.frame' joined.json)
 if [ -n "$frame" ]; then
-    cargo opsdb -- frame-report "$REPORT" --pso-manifest "$recipes" --frame "$frame"
+    tools/opsdb.sh frame-report "$REPORT" --pso-manifest "$recipes" --frame "$frame"
 fi
 
 # Optional. Narrow the pilot list using the results of a separate instruction review.
-cargo opsdb -- frame-report "$REPORT" --pso-manifest "$recipes" --cs-shortlist selected.txt
+tools/opsdb.sh frame-report "$REPORT" --pso-manifest "$recipes" --cs-shortlist selected.txt
 ```
 
 The manifest argument accepts a directory or its `records.p2m` file. The scene
@@ -199,6 +199,6 @@ flags, cache format changes or additional libraries are needed to read a capture
 Run the authored fixture and CLI checks with
 
 ```sh
-cargo test -p port-factory --lib --target aarch64-apple-darwin -- frame_report --test-threads=1
-cargo test -p port-factory --test frame_report --target aarch64-apple-darwin -- --test-threads=1
+(cd blood && blood --db /tmp/aspf-test test packages/factory-report)
+(cd blood && blood --db /tmp/aspf-test test packages/port-factory)
 ```

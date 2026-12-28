@@ -7,21 +7,19 @@ Use `port-factory shader-inspect` to identify inputs and `shader-convert` to wor
 From the repository root on a build Mac, create a fresh scratch directory. The example writes project-owned shaders and matching test roots. The cache stays inside that directory.
 
 ```sh
-export CARGO_BUILD_JOBS=4 CARGO_TARGET_DIR="$PWD/target"
-cargo build --locked --target aarch64-apple-darwin -p port-factory \
-  --bin port-factory --example shader_inputs
-bin="$CARGO_TARGET_DIR/aarch64-apple-darwin/debug"
-pf="$bin/port-factory"
+(cd blood && blood --db /tmp/aspf-pf-db build port_factory.main --release --opt s -o ../out/port-factory)
+pf="$PWD/out/port-factory"
 d=$(mktemp -d)
-"$bin/examples/shader_inputs" "$d/src"
 export PORT_SHADER_BACKEND=inprocess PORT_SHADER_CACHE="$d/cache" PORT_SHADER_CACHE_FALLBACK=0
 
 "$pf" shader-formats
-"$pf" shader-inspect "$d/src" --json
+"$pf" shader-inspect tests/fixtures/dxil-metal --json
 "$pf" shader-convert --help
 ```
+*(The legacy Rust `shader_inputs` example was retired to `legacy-rust`; tracked shader fixtures live
+under `tests/fixtures/`.)*
 
-`cargo opsdb -- shader-convert …` accepts the same arguments. Use `--msl-only` to run a supported importer without Apple tools. It prints source unless you pass `--msl-out`. With `--json`, inline source goes in `data.msl`. Building a library from MSL requires Xcode's Metal tools. The MSC path requires Apple's Metal Shader Converter and also DXILConv for legacy DXBC.
+`tools/opsdb.sh shader-convert …` accepts the same arguments. Use `--msl-only` to run a supported importer without Apple tools. It prints source unless you pass `--msl-out`. With `--json`, inline source goes in `data.msl`. Building a library from MSL requires Xcode's Metal tools. The MSC path requires Apple's Metal Shader Converter and also DXILConv for legacy DXBC.
 
 ## Scan an offline batch
 
@@ -206,7 +204,7 @@ Use `--compiler naga` for unambiguous selection, checked indexing and the direct
 ```
 
 * Repeat `--constant` with a decimal specialization ID or unnumbered WGSL override name. Repeat `--bind` with `SET:BINDING=buffer:N`, `texture:N` or `sampler:N`. Read the reported slots, runtime array sizes and push constant requirements before dispatch. `--no-optimize` disables optional passes for Naga and SM1–3.
-* For each record in `reflection.producer_metadata.threadgroup_memory`, call Metal's `setThreadgroupMemoryLength:atIndex:` with its byte `length` and `index` before dispatch. Use the reported lengths after specialization. See the [Naga binding contract](../crates/dxil-metal/SPIRV_METAL.md) for sizes and access rules.
+* For each record in `reflection.producer_metadata.threadgroup_memory`, call Metal's `setThreadgroupMemoryLength:atIndex:` with its byte `length` and `index` before dispatch. Use the reported lengths after specialization. See the Naga binding contract (`legacy-rust:crates/dxil-metal/SPIRV_METAL.md`) for sizes and access rules.
 * `--spirv-out` is a separate binary operation. It uses the shared conservative SPIR-V pass and reports the removed instructions. The empty fixture should report `unchanged`.
 * Self-contained Metal source compiles as a whole library. Entry and stage select a real public export after compilation. Other functions remain in the file. Raw Metal inputs provide public names and function types only. Resource and constant reflection are unknown.
 * Choose `macos-X.Y`, `ios-X.Y` or `ios-simulator-X.Y`, or pair the corresponding SDK with `--deployment X.Y`. For DXIL and SM4/5, MSC and mixed mode require macOS. Without an explicit target, native uses the runtime default and the original Naga and Metal paths keep their macOS defaults. `PORT_SHADER_TARGET` also selects a destination. Source-only translation cannot check SDK availability. Explicit library builds verify the deployment tag in the emitted MTLB. Cross-compilation alone gives no evidence of execution on iOS.
@@ -273,9 +271,9 @@ cmp "$d/sample.metallib" "$d/cached.metallib"
 Run the ordinary CLI tests without invoking Apple shader tools. On a build Mac with both Apple compilers, all three SDKs, Swift and a physical GPU, include the opt-in tests. These also load exported libraries in a separate process and check compute output words for DXIL, SPIR-V, WGSL, GLSL and Metal. The DXIL check runs `Guard` using the two GPU addresses in its root. The SPIR-V check uses remapped storage buffers, push constants and a specialized integer. The WGSL check sets the reflected threadgroup allocation. The OpenGL check binds the reported uniform, storage buffer, byte lengths and shared memory and verifies the bounded stores.
 
 ```sh
-cargo test --locked --target aarch64-apple-darwin -p port-factory --test shader_kit -- --test-threads=1
-MTL_DEBUG_LAYER=1 cargo test --locked --target aarch64-apple-darwin -p port-factory \
-  --test shader_kit -- --include-ignored --test-threads=1 --nocapture
+(cd blood && blood --db /tmp/aspf-test test packages/port-factory)
+(cd blood && MTL_DEBUG_LAYER=1 blood --db /tmp/aspf-test test packages/shader-tools)
+(cd blood && MTL_DEBUG_LAYER=1 blood --db /tmp/aspf-test test packages/shader-hub)
 ```
 
 ### Check a local capture
@@ -285,9 +283,8 @@ Set `capture` to a read-only `ShaderCache` directory and keep `PORT_SHADER_CACHE
 ```bash
 PORT_SHADER_BACKEND=cache-only find "$capture" -type f -name '*.aw2s' \
   -exec "$pf" shader-inspect {} +
-PORT_DXBC_PSO_MANIFEST="$capture/pso/pso_manifest" MTL_DEBUG_LAYER=1 \
-  cargo test --locked --target aarch64-apple-darwin -p dxil-metal --test native_dxbc \
-  -- captured_shader_pipelines --ignored --test-threads=1 --nocapture
+(cd blood && PORT_DXBC_PSO_MANIFEST="$capture/pso/pso_manifest" MTL_DEBUG_LAYER=1 \
+  blood --db /tmp/aspf-test test packages/native-dxbc)
 ```
 
 For an original DXIL or DXBC stage, use `dxil_metal::pso_manifest::PortablePsoManifest::load` on the manifest directory. Select a compute or graphics recipe. Its stage hash and `rs_hash` must come from the same recipe. `read_blob(hash)` checks the bytes of each nonzero hash. Pass the stage file as the command input and the root file to `--root-signature`. Use `--linear` for an absent root. Compare the chosen producer, root hash and Metal entry before using the exported library. A successful single-stage build cannot establish compatibility with all the other stages in that recipe.

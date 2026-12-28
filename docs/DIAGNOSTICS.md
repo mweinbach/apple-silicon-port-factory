@@ -2,11 +2,11 @@
 
 Every diagnostic tool we use to hunt down CPU translation divergences, floating-point `NaN` / `MXCSR`
 issues, AOT linking bugs, and reproducible gameplay regressions lives in the universal **Port
-Factory** toolkit (`crates/port-factory`, `crates/x86-runtime`, `crates/port-loader`, and
+Factory** toolkit (`blood/packages/port-factory`, `x86-verify`, `port-loader-diag`, and
 `tools/debug/`). All commands work on **any** Windows x86-64 `.exe`, `.dll`, or game install with
 zero game-specific code.
 
-Run every tool through the unified factory CLI (`cargo opsdb -- <cmd>` or `./tools/opsdb.sh <cmd>`):
+Run every tool through the unified factory CLI (`./tools/opsdb.sh <cmd>` or `port-factory <cmd>`):
 
 ---
 
@@ -22,8 +22,8 @@ approximate `rcp`/`rsqrt`, `loopcc` branches, `LOCK` atomics, `WaitOnAddress` im
 sections):
 
 ```sh
-cargo opsdb -- runtime-audit /path/to/GameDir
-cargo opsdb -- runtime-audit /path/to/GameDir --only PhysX
+tools/opsdb.sh runtime-audit /path/to/GameDir
+tools/opsdb.sh runtime-audit /path/to/GameDir --only PhysX
 ```
 
 ### Stage 2 — Whole-Binary 4-Tier Differential Verification + Hardware Oracle (`verify-x86`)
@@ -54,13 +54,13 @@ x86-64 hardware semantics via Rosetta 2:
 
 ```sh
 # Scan an entire game install (defaults to exact-NaN mode PORT_JIT_FAST_NAN=0)
-cargo opsdb -- verify-x86 /path/to/GameDir
+tools/opsdb.sh verify-x86 /path/to/GameDir
 
 # Scan one DLL + cross-check samples on real Rosetta 2 x86-64 hardware in one command
-cargo opsdb -- verify-x86 /path/to/PhysX3_x64.dll --trials 4 --oracle --oracle-sample 64
+tools/opsdb.sh verify-x86 /path/to/PhysX3_x64.dll --trials 4 --oracle --oracle-sample 64
 
-# Direct Cargo alias
-cargo x86-verify /path/to/Game.exe --fp-only --rva 0x1000..0x200000
+# Focused RVA / FP-only sweep (legacy standalone x86-verify bin is on legacy-rust)
+tools/opsdb.sh verify-x86 /path/to/Game.exe --fp-only --rva 0x1000..0x200000
 ```
 
 #### Guest timestamp counter
@@ -95,14 +95,14 @@ its `load_tscp` export from a verified cache. The returned tick count divided by
 the iteration count gives nanoseconds per read-and-load pair.
 
 ```sh
-cargo runner-build
+scripts/build_port_runner.sh --release --db /tmp/aspf-runner-db -o out/port-runner
 bench_dir=$(mktemp -d)
 xcrun clang -target x86_64-pc-windows-msvc -c tools/perf/guest_tsc.s -o "$bench_dir/probe.obj"
 lld-link /dll /noentry /nodefaultlib "/out:$bench_dir/probe.dll" "$bench_dir/probe.obj"
 (
     export PORT_AOT=1 PORT_AOT_VERIFY=1 PORT_HEADLESS=1 PORT_AOT_DIR="$bench_dir/cache"
     export TRANSLATOR_HOME="$bench_dir/vfs" AW2_EMU_VERIFY=0
-    runner=target/aarch64-apple-darwin/debug/port-runner
+    runner=./out/port-runner
     "$runner" --pe "$bench_dir/probe.dll" --prewarm-aot
     "$runner" --pe "$bench_dir/probe.dll" --call-export load_tscp -- 250000
 )
@@ -111,8 +111,8 @@ lld-link /dll /noentry /nodefaultlib "/out:$bench_dir/probe.dll" "$bench_dir/pro
 `use_tsc` and `use_tscp` consume four full timestamps per iteration. `load_tsc` closes
 each indexed load with an additional ordered read. `bench_rdtsc`, `bench_rdtscp` and
 `bench_empty` measure eight back-to-back instructions per iteration. The same PE can
-be compiled with `cargo opsdb -- aot-crate` for standalone Rust measurements.
-Regenerate Rust AOT crates and dylibs with `cargo opsdb -- aot-crate FILE --out DIR` to
+be compiled with `tools/opsdb.sh aot-crate` for standalone Rust measurements.
+Regenerate Rust AOT crates and dylibs with `tools/opsdb.sh aot-crate FILE --out DIR` to
 pick up the live clock and the loader's differential-verification mode.
 
 #### Check the A64 words emitted by the JIT
@@ -129,7 +129,7 @@ emit them.
 ```sh
 awk -F '\t' '$1 == "lslv"' db/a64_encodings.tsv
 awk -F '\t' '$5 == "lslv"' db/a64_emitter_matches.tsv
-cargo test -p x86-runtime --lib --target aarch64-apple-darwin -- a64_emitter_matches
+(cd blood && blood --db /tmp/aspf-test test packages/a64-encode)
 ```
 
 The test re-emits the corpus and checks the committed matches offline. Clang independently
@@ -140,7 +140,7 @@ run from the repository root on Apple Silicon with the Xcode command-line tools 
 ```sh
 out_dir="$(mktemp -d)"
 PORT_A64_MATCHES_OUT="$out_dir/matches.tsv" \
-  cargo test -p x86-runtime --lib --target aarch64-apple-darwin -- a64_emitter_matches --nocapture &&
+  (cd blood && blood --db /tmp/aspf-test test packages/a64-encode) &&
   mv "$out_dir/matches.tsv" db/a64_emitter_matches.tsv
 ```
 
@@ -177,7 +177,7 @@ mkdir -p "$ref_dir"
 python3 tools/debug/arm_encoding_table.py /path/to/ISA_A64_xml_A_profile-2026-09 > "$ref_dir/encodings.tsv.tmp" &&
   mv "$ref_dir/encodings.tsv.tmp" "$ref_dir/encodings.tsv"
 PORT_A64_ENCODINGS="$ref_dir/encodings.tsv" \
-  cargo test -p x86-runtime --lib --target aarch64-apple-darwin -- a64_opcode_encodings --nocapture
+  (cd blood && blood --db /tmp/aspf-test test packages/a64-encode)
 ```
 
 ### Stage 3 — Automated Reproducer & Frame Capture (`live-probe`)
@@ -188,7 +188,7 @@ captures, `nantrace on/off`, frame waits), and returns a clean exit code (`0 = C
 `2 = ERROR/TIMEOUT`):
 
 ```sh
-cargo opsdb -- live-probe \
+tools/opsdb.sh live-probe \
   --manifest games/<id>/game.toml \
   --game-dir /path/to/Game \
   --ready-regex "Present #10" \
@@ -212,7 +212,7 @@ knob flips it clean, binary-searches `--bisect-range` via `PORT_AOT_SKIP` / `POR
 the exact guilty basic block:
 
 ```sh
-cargo opsdb -- bisect-runtime \
+tools/opsdb.sh bisect-runtime \
   --cmd "python3 tools/debug/live_probe.py --manifest games/<id>/game.toml --game-dir /path/to/Game --script repro.txt" \
   --bisect-range "Game.exe:0x1000..0x2000000" \
   --confirm-clean 3 \
@@ -226,7 +226,7 @@ guest backtraces, and full pre/post CPU + `MXCSR` snapshots, then replay them on
 
 ```sh
 # Launch under PORT_NAN_TRACE + PORT_NAN_BOUNDARY (arm mid-run via PORT_CONTROL_DIR `nantrace on`, or pass --armed)
-cargo opsdb -- nan-trace games/<id>/game.toml \
+tools/opsdb.sh nan-trace games/<id>/game.toml \
   --game-dir /path/to/Game \
   --module Game.exe \
   --dump-dir out/nan_snaps \
@@ -235,9 +235,9 @@ cargo opsdb -- nan-trace games/<id>/game.toml \
   --run-oracle
 
 # Or replay existing snapshots under their captured MXCSR (or override --mxcsr to compare FTZ|DAZ vs IEEE-754)
-cargo opsdb -- oracle out/nan_snaps/ --quiet-matches
-cargo opsdb -- oracle out/nan_snaps/ --mxcsr 0x9fc0
-cargo opsdb -- oracle out/nan_snaps/ --mxcsr 0x1f80
+tools/opsdb.sh oracle out/nan_snaps/ --quiet-matches
+tools/opsdb.sh oracle out/nan_snaps/ --mxcsr 0x9fc0
+tools/opsdb.sh oracle out/nan_snaps/ --mxcsr 0x1f80
 ```
 
 ---
@@ -247,7 +247,7 @@ cargo opsdb -- oracle out/nan_snaps/ --mxcsr 0x1f80
 Run the CPU fixtures on Apple Silicon.
 
 ```sh
-cargo test -p x86-runtime --features rosetta-oracle --lib --target aarch64-apple-darwin -- cpu_basics_tests --test-threads=1
+(cd blood && blood --db /tmp/aspf-test test packages/x86-verify)
 ```
 
 The fixtures run the same guest code with generic interpretation, FastOp, live JIT, and a
@@ -292,9 +292,7 @@ When `--json` is passed:
 - Diagnostics, progress logs, warnings, and (in `port-runner --json`) guest stdout
   (`STD_OUTPUT_HANDLE` / fd `1`) are routed to **stderr** while the original stdout fd is reserved
   exclusively (`FD_CLOEXEC`) for the JSON envelope so chatty guests can never interleave with JSON.
-- Shared types and payload builders live in `crates/port-factory/src/json_output.rs`
-  (`port_factory::json_output`), intended for direct reuse by composite commands such as
-  `audit-game`.
+- Shared types and payload builders live in `blood/packages/factory-json/`.
 
 ### Top-Level Envelope (`schema_version = 1`)
 
@@ -346,9 +344,8 @@ When `--json` is passed:
 
 ## 4. Exit-Code Table
 
-Every command in `port-factory` (`cargo opsdb`), `x86-verify`, `tools/debug/x86_oracle.py`, and
-`port-loader` (`port-runner`) follows this exit-code contract (constants exported at
-`port_factory::json_output::exit_codes` and `port_loader::run_limits::exit_codes`):
+Every command in `port-factory` (`tools/opsdb.sh`), `tools/debug/x86_oracle.py`, and
+`port-runner` follows this exit-code contract:
 
 | Exit Code | Constant | Meaning | Commands |
 |---:|---|---|---|
@@ -368,11 +365,11 @@ Every command in `port-factory` (`cargo opsdb`), `x86-verify`, `tools/debug/x86_
 
 ```sh
 # Stop cleanly (exit 0) after 60 presented frames, or abort (exit 124) after 45 seconds
-cargo runner -- --manifest games/<id>/game.toml --game-dir /path/to/Game \
+./out/port-runner --manifest games/<id>/game.toml --game-dir /path/to/Game \
   --max-frames 60 --timeout-secs 45 --json
 
 # Fast offline import check (exits 0 if all resolved, 3 if any unresolved)
-cargo runner -- --pe /path/to/Game.exe --no-run --ops-report --json
+./out/port-runner --pe /path/to/Game.exe --no-run --ops-report --json
 ```
 
 - `--timeout-secs SECS` (positive finite float/integer): starts a wall-clock watchdog thread that
@@ -391,20 +388,20 @@ special-float raster outputs, PSO/static-linking mismatches, and PTX/cubin regre
 
 ```sh
 # Unified auto-detecting scan (game dirs, shaders, manifests, DLLs/cubins, PNGs, boot reports)
-cargo opsdb -- graphics-audit /path/to/GameDir /path/to/ShaderCache/manifests/<id> --deep --json
+tools/opsdb.sh graphics-audit /path/to/GameDir /path/to/ShaderCache/manifests/<id> --deep --json
 
 # Individual offline scanners (all support --json and --fail-on error|warn)
-cargo opsdb -- shader-audit /path/to/ShaderCache/manifests/<id> --deep [--profile strict|compat|both] [--compile-msl] [--embedded]
-cargo opsdb -- pso-audit /path/to/pso_manifest --verify-blobs [--check-native]
-cargo opsdb -- cubin-audit /path/to/GameDir [--no-compile] [--nax auto|0|1|both]
-cargo opsdb -- frame-audit /path/to/captures/ [--ref /path/to/baseline/] [--tile 64]
+tools/opsdb.sh shader-audit /path/to/ShaderCache/manifests/<id> --deep [--profile strict|compat|both] [--compile-msl] [--embedded]
+tools/opsdb.sh pso-audit /path/to/pso_manifest --verify-blobs [--check-native]
+tools/opsdb.sh cubin-audit /path/to/GameDir [--no-compile] [--nax auto|0|1|both]
+tools/opsdb.sh frame-audit /path/to/captures/ [--ref /path/to/baseline/] [--tile 64]
 
 # Single-frame live compute barrier/resource hazard audit (zero overhead when off)
 PORT_DIAG_HAZARD_AUDIT=120 PORT_DIAG_HAZARD_AUDIT_LOG=out/hazard.log \
-  cargo runner -- --manifest games/<id>/game.toml --game-dir /path/to/Game --report-json out/report.json
+  ./out/port-runner --manifest games/<id>/game.toml --game-dir /path/to/Game --report-json out/report.json
 
 # Offline D3D12 binary call-trace barrier/view/resource/PSO audit
-cargo run -p d3d12-replay -- out/d3d12.trace --audit-barriers [--json]
+./out/d3d12-replay out/d3d12.trace --audit-barriers [--json]
 ```
 
 - `port-runner --report-json` also records deduplicated `shaders.pso_failure_samples`
@@ -413,21 +410,21 @@ cargo run -p d3d12-replay -- out/d3d12.trace --audit-barriers [--json]
 
 ---
 
-## 6. Source Files
+## 6. Source Packages
 
 | Tool | Source |
 |---|---|
-| Shared JSON output schema & exit-code table | `crates/port-factory/src/json_output.rs` |
-| Bounded run limits & present hook seam | `crates/port-loader/src/run_limits.rs` |
-| Static hazard auditor & CLI integration | `crates/port-factory/src/diag_toolkit.rs`, `crates/port-factory/src/bin/port-factory.rs` |
-| Graphics/shader/PSO/cubin/frame hazard scanners | `crates/port-factory/src/gpu_audit/`, `crates/port-factory/src/bin/port_factory/gpu_audit.rs` |
-| Live single-frame barrier auditor & PSO failure telemetry | `crates/d3d12-metal/src/metal/hazard_audit.rs` |
-| Offline trace barrier/resource auditor | `crates/d3d12-replay/src/audit.rs` |
-| Headless boot-triage runner & blocker classifier | `crates/port-factory/src/boot_triage.rs`, `crates/port-factory/src/bin/port_factory/diag.rs` |
-| Offline 4-tier PE/DLL verifier (`x86-verify`) | `crates/x86-runtime/src/emu/verify.rs`, `crates/x86-runtime/src/bin/x86-verify.rs` |
-| Live `NaN`-birth / watchpoint / host tracer | `crates/x86-runtime/src/diag.rs` |
-| Live frame-paced controller (`PORT_CONTROL_DIR`) | `crates/port-loader/src/live_ctl.rs` |
-| Offline D3D12 trace replay, Metal 4 `--bench` & `--golden` | `crates/d3d12-replay/` ([D3D12.md](D3D12.md#binary-trace--offline-replay-tracers-cratesd3d12-replay)) |
+| Shared JSON output schema & exit-code table | `blood/packages/factory-json/` |
+| Bounded run limits & present hook seam | `blood/packages/port-runner/`, `port-loader-diag/` |
+| Static hazard auditor & CLI integration | `blood/packages/port-factory/`, `factory-report/` |
+| Graphics/shader/PSO/cubin/frame hazard scanners | `blood/packages/port-factory/` |
+| Live single-frame barrier auditor & PSO failure telemetry | `blood/packages/d3d12-cmdlist/` |
+| Offline trace barrier/resource auditor | `blood/packages/d3d12-replay/` |
+| Headless boot-triage runner & blocker classifier | `blood/packages/port-factory/` |
+| Offline PE/DLL verifier (`verify-x86`) | `blood/packages/x86-verify/`, `x86-audit/` |
+| Live `NaN`-birth / watchpoint / host tracer | `blood/packages/x86-exec/`, `port-runner/` |
+| Live frame-paced controller (`PORT_CONTROL_DIR`) | `blood/packages/port-loader-diag/live_ctl.blood` |
+| Offline D3D12 trace replay, Metal 4 `--bench` & `--golden` | `blood/packages/d3d12-replay/` ([D3D12.md](D3D12.md)) |
 | Self-hosted Apple Silicon GPU, audio & E2E CI lane | `.github/workflows/gpu-e2e.yml` ([GPU_CI.md](GPU_CI.md)) |
 | Universal game-agnostic probe harness | `tools/debug/live_probe.py` |
 | Execution-mode matrix & VA bisector | `tools/debug/bisect_runtime.py` |

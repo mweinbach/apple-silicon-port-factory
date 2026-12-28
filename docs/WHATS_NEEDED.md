@@ -13,18 +13,17 @@ Related docs: [End Goal](END_GOAL.md) · [What's Next](WHATS_NEXT.md) · [ToDos]
 
 ### Required for the universal factory
 - **Apple Silicon Mac** running macOS with **Metal 4** support and Xcode Command Line Tools.
-- **Rust toolchain** with `aarch64-apple-darwin` target (`rustup target add aarch64-apple-darwin`).
-- Install Xcode’s **Metal Toolchain** for [native compilation](SHADER_KIT.md) and run
+  *(Full `port-runner` and iOS staticlib builds under `blood 0.0.25` peak at `50.71 GiB` and
+  `60.40 GiB` RSS respectively, and `blood check` peaks at `18.58 GiB`, so `>= 64 GiB` RAM is
+  recommended for full local builds; `port-factory` peaks at `5.47 GiB`.)*
+- **Blood `0.0.25` toolchain** (`blood-0.0.25-macos-arm64.tar.gz` from
+  [anomalyco/blood v0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25)).
+- Install Xcode’s **Metal Toolchain** for [native compilation](SHADERS.md) and run
   `./scripts/setup.sh`. macOS and iOS builds default to `PORT_SHADER_COMPILER=native`.
   Only explicit `msc` or `prefer-native` comparisons need Apple Metal Shader Converter.
-- **Git LFS** (optional; only the large Alan Wake 2 analysis tables such as `db/progress.tsv` and
-  `db/throws.tsv` live there — the catalogs that `cargo opsdb -- doctor` checks are plain text):
-  ```sh
-  brew install git-lfs && git lfs install && git lfs pull
-  ```
-- **Optional `third_party/` reference repos** (no git submodules; `vgmstream` is used at build time
-  by `wwise-audio` for Wwise Vorbis codebook tables, and `directx-headers` is used when regenerating
-  D3D12 vtables):
+- **No Git LFS required** — all active `db/*.tsv` catalogs checked by `tools/opsdb.sh doctor` are
+  plain text (the legacy large Alan Wake 2 analysis tables live on `legacy-rust`).
+- **Optional `third_party/` reference repos** (no git submodules; shallow clones only):
   ```sh
   ./scripts/third_party.sh        # minimal: directx-headers + vgmstream (~35 MB)
   ```
@@ -33,12 +32,11 @@ Related docs: [End Goal](END_GOAL.md) · [What's Next](WHATS_NEXT.md) · [ToDos]
 ### Optional host libraries (needed for specific backends)
 | Backend / Feature | What you need | How to get it |
 |---|---|---|
-| **Optional runtime HLSL fallback & `lib_*` linking (`D3DCompile*` / `ID3D11Linker`)** | `libdxcompiler.dylib` or `dxc` CLI | Only needed outside the built-in pure-Rust SM 4.0/4.1/5.0 VS/PS/GS/HS/DS/CS + `rootsig_1_0`/`1_1` subset (override `DXC_DYLIB` or install to `~/.local/lib` / Homebrew; disabled by `PORT_HLSL_COMPILER=native`) |
-| **Compatibility conversion of FXC shader model 4/5** | `libdxilconv.dylib` | `crates/dxil-metal/tools/dxilconv/build.sh` (installs to `~/.local/lib`, override `AW2_DXILCONV`) |
-| **Live Vulkan games** | `libMoltenVK.dylib` | `brew install molten-vk` (override `PORT_VULKAN_DYLIB`) |
-| **Native Direct3D, OpenGL and offline SPIR-V / WGSL → `.metallib`** | Xcode Metal Toolchain (`xcrun -sdk macosx metal`) | `xcodebuild -downloadComponent MetalToolchain` |
-| **Out-of-process shader worker** | `dxil-metald` binary | `cargo build --release -p dxil-metal --bin dxil-metald` |
-| **Alan Wake 2 reverse engineering** | Ghidra + OpenJDK 21, optional Rosetta `x86_64-apple-darwin` target | `brew install ghidra` and `rustup target add x86_64-apple-darwin` |
+| **Optional runtime HLSL fallback & `lib_*` linking (`D3DCompile*` / `ID3D11Linker`)** | `libdxcompiler.dylib` or `dxc` CLI | Only needed outside the built-in pure-Blood SM 4.0/4.1/5.0 VS/PS/GS/HS/DS/CS + `rootsig_1_0`/`1_1` subset (override `DXC_DYLIB` or install to `~/.local/lib` / Homebrew; disabled by `PORT_HLSL_COMPILER=native`) |
+| **Compatibility conversion of FXC shader model 4/5** | `libdxilconv.dylib` | Archived build script at `legacy-rust:crates/dxil-metal/tools/dxilconv/build.sh` (installs to `~/.local/lib`, override `AW2_DXILCONV`) |
+| **Optional MoltenVK backend for Vulkan** | `libMoltenVK.dylib` | `brew install molten-vk` (or build with `tools/moltenvk/build.sh`; override `PORT_VULKAN_DYLIB`) |
+| **Native Direct3D, OpenGL and offline SPIR-V → `.metallib`** | Xcode Metal Toolchain (`xcrun -sdk macosx metal`) | `xcodebuild -downloadComponent MetalToolchain` |
+| **Windows guest corpus (`tools/blood_guest_corpus.py`)** | Zig 0.16.0 | On `PATH` or set `ZIG=/path/to/zig` |
 
 ---
 

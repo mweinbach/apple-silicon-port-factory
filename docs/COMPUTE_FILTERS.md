@@ -1,5 +1,7 @@
 # Lighting compute shaders on Apple Silicon
 
+> **Archived (`legacy-rust`):** Pre-cutover shader investigation referencing the retired Rust `tools/shader-promotion/` harness and `crates/` archived on the deletion-protected `legacy-rust` branch (`archive/legacy-rust` tag).
+
 The two lighting captures test different kernels from the
 [fragment comparison](FRAGMENT_PERFORMANCE.md). A is
 `fillLightBufferDirectLightCS` and reads the environment through `t15`.

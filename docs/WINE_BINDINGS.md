@@ -1,5 +1,7 @@
 # Wine 12 binding coverage
 
+> **Blood `0.0.25` note:** Active Wine-derived Win32 packages live under `blood/packages/win32-*/` (plus the 6 allowlisted `blood/packages/port-manifest/` files), and the guest corpus was relocated to `tests/guest-corpus/` (run via `tools/blood_guest_corpus.py`). Historical `crates/` links and the 2026-12 Rust verification steps below refer to the archived `legacy-rust` branch; `db/win32_apis.tsv` is the canonical catalog validated by `tools/opsdb.sh doctor --repo .`.
+
 The previous pass used [Wine 11.23](https://github.com/wine-mirror/wine/tree/wine-11.23).
 This refresh uses [12.0-rc2](https://github.com/wine-mirror/wine/tree/wine-12.0-rc2)
 as a source and ABI reference. The runtime implements the bindings in Rust and runs without
@@ -183,7 +185,7 @@ anonymous ordinals. Of those, 490 have restricted implementations.
 `ad71abfe4` had 3,811 exceptions. Commit `56df7b0b5` replaced 2,355 of
 those routes across 112 DLLs, including 315 anonymous ordinals. The catalog
 classifies 2,318 replacements as `partial` and 37 as `real`.
-The [Win64 guests](../crates/port-loader/tests/os_guests/wine/ordinal_pass/providers)
+The [Win64 guests](../tests/guest-corpus/os_guests/wine/ordinal_pass/providers)
 exercise the supported cases and check rejection paths. Examples:
 
 | Guest | Behavior under test |
@@ -290,8 +292,8 @@ Compatibility-only lookups such as Kernel32's `NtAllocateVirtualMemory` stay out
 
 Builtin PE synthesis now reserves dedicated disjoint process-lifetime address space for
 data-bearing synthetic modules via
-[placement.rs](../crates/port-loader/src/builtin_image/placement.rs) and shared Apple linker
-flags in [apple_link.rs](../crates/port-loader/src/builtin_image/apple_link.rs) (a 16 MiB
+[placement.blood](../blood/packages/port-builtin-pe/placement.blood) and shared Apple linker
+flags in [apple_link.blood](../blood/packages/port-builtin-pe/apple_link.blood) (a 16 MiB
 RW-only zero-fill arena at 64 KiB alignment, keeping host text and signed `__saot_code` RX and
 read-only constants in NX `__PFRO`). Impossible external placements fail with
 `ERROR_INVALID_ADDRESS` without publishing a module or file; legacy x86-64 builds retain a
@@ -437,7 +439,7 @@ entry has no public name. The spelling `#2582` is a catalog key only.
 
 [Wine's input tests](https://github.com/wine-mirror/wine/blob/a2dbe4e6354dfa797077a08d9674ddd274530a98/dlls/user32/tests/input.c#L6852-L6873)
 check return values 0 for a null handle and 2 for a live window. The
-[Windows guest test](../crates/port-loader/tests/os_guests/wine/desktop/dispatch_notification.c)
+[Windows guest test](../tests/guest-corpus/os_guests/wine/desktop/dispatch_notification.c)
 also checks a destroyed window and confirms that pending messages and queue
 flags survive dispatch notification. The local dispatcher wakes existing
 waiters. Windows scheduling and notification coalescing still need comparison.
@@ -563,7 +565,7 @@ return an error. Tests on a memory DC do not establish display driver or hardwar
 
 ## How to check a change
 
-1. Regenerate the TSV with `cargo opsdb -- win32-sync` and run `cargo opsdb -- doctor`.
+1. Validate `db/win32_apis.tsv` with `tools/opsdb.sh doctor --repo .` (note `win32-sync` targeted archived `crates/win32-rt/src` and returns an honest error when `crates/` is absent).
    Review the provider limits when an operation gains or loses support.
 2. Run the [reference audit](THIRD_PARTY.md#wine-reference-and-export-audit).
    The Python scanner checks literal DLL tables. The

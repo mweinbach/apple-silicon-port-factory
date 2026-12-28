@@ -1,11 +1,12 @@
-# Windowing & Input (`crates/win32-rt`)
+# Windowing & Input (`blood/packages/win32-*`)
 
-Win32 windowing, messaging, and input are split cleanly across two layers in `crates/win32-rt`:
-- `src/user32/` — the Win32 model (window classes, message queues, focus, cursors, raw input,
-  monitors, `DefWindowProc`).
-- `src/macos/` — the native macOS backend (AppKit `NSWindow` + `CAMetalLayer`, `NSEvent` /
-  `GCMouse` input, `GameController` XInput + CoreHaptics rumble, `IOHIDManager` raw HID).
-- `src/misc/{xinput1_4,hid,setupapi}.rs` — gamepad and HID Win32 DLL exports.
+Win32 windowing, messaging, and input live across `blood/packages/win32-*` (legacy Rust
+`crates/win32-rt` paths are archived on `legacy-rust`):
+- `win32-window`, `win32-user32-*`, `win32-win32u-*`, `win32-user-gdi-advapi` — Win32 window
+  classes, message queues, focus, cursors, raw input, monitors, `DefWindowProc`, plus package-local
+  AppKit/UIKit `native/` shims (`NSWindow` / `CAMetalLayer`, `NSEvent` / `GCMouse`).
+- `win32-input`, `win32-dinput`, `win32-setupapi*` — `GameController` XInput + CoreHaptics rumble,
+  DirectInput 8, `GameInput`, and `IOHIDManager` raw HID / SetupDi exports.
 
 ---
 
@@ -199,8 +200,9 @@ presentation modes map cleanly onto `NSWindow`:
 | `AW2_EXIT_HOLD=<s>` | Keep windows alive for `s` seconds on fatal fault / trap |
 | `AW2_TEST_GAMEPAD=1` | Enable live physical controller test (`AW2_TEST_GAMEPAD_SECS`, default `10`) |
 
-Run tests:
+Run tests (sequentially from `blood/`, isolated `BLOOD_DB`):
 ```sh
-cargo test -p win32-rt --lib --target aarch64-apple-darwin -- user32 macos misc::hid misc::setupapi misc::xinput1_4 --test-threads=1
-AW2_TEST_GAMEPAD=1 cargo test -p win32-rt --test gamepad_device --target aarch64-apple-darwin
+(cd blood && for p in win32-window win32-input win32-dinput win32-setupapi win32-imm32-ext win32-msctf-ext; do
+  blood --db /tmp/aspf-win-test test "packages/$p" || exit 1
+done)
 ```

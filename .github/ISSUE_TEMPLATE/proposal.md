@@ -8,7 +8,7 @@ labels: enhancement
 > Check the [project board](https://mweinbach.craft.me/aspc-whats-next) first; the idea may already be a card.
 
 ### Where
-<!-- File paths and line numbers of the code this touches, e.g. `crates/x86-runtime/src/emu/jit/more.rs:1266`. -->
+<!-- File paths and line numbers of the code this touches, e.g. `blood/packages/x86-jit/lib.blood`. -->
 
 ### Today
 <!-- What the code does now. Quote or link the lines you read. -->

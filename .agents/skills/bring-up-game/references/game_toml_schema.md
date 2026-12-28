@@ -1,9 +1,9 @@
 # `game.toml` Manifest Schema & `BUILTIN_OVERRIDES` Reference
 
 Source of truth:
-- `crates/port-loader/src/target.rs` (`TargetManifest::parse`)
-- `crates/port-loader/src/loader.rs` (`BUILTIN_OVERRIDES`, `is_builtin_override_with`)
-- `crates/port-factory/src/storage_opt.rs` (`parse_manifest_storage_config`)
+- `blood/packages/port-manifest/` (`TargetManifest` parsing)
+- `blood/packages/port-dll-tables/` and `blood/packages/port-runner/` (`BUILTIN_OVERRIDES` policy)
+- `blood/packages/factory-bundle/` and `blood/packages/port-factory/` (manifest storage config)
 
 ## Supported `game.toml` Keys
 
@@ -23,7 +23,7 @@ Source of truth:
 | `[runtime] aot_dylibs` | string | Optional prototype static Rust AOT dylib list |
 | `[runtime] args` *(alias `game_args`)* | string | Default Windows guest CLI arguments (supports double-quoted tokens) |
 | `[storage] keep_dlls` | `[string]` | DLL filenames preserved during `optimize-assets --strip-unused-dlls` (negative `builtin_overrides` and static `.aot.o` modules are preserved automatically) |
-| `[storage] archive_repacker` | string | Optional external archive repacker binary name (e.g. `"aw2-data"`) — keeps `crates/` game-agnostic |
+| `[storage] archive_repacker` | string | Optional external archive repacker metadata (kept inert for legacy `aw2-data` archived on `legacy-rust`) |
 | `[storage] archive_dir` | string | Optional relative asset directory delegated to `archive_repacker` (e.g. `"data_pack2"`) |
 | `[ios] seed_file` | string (repeatable) | `"<bundle_rel> -> <drive_c_rel>"` copied into `drive_c` on first iOS launch only when destination is absent |
 
@@ -34,10 +34,10 @@ Source of truth:
 3. `<exe_dir>/game.toml` (flat iOS `.app` bundle)
 4. `<exe_dir>/../Resources/game.toml` (macOS `.app` bundle)
 
-## Default `BUILTIN_OVERRIDES` Policy (`crates/port-loader/src/loader.rs`)
+## Default `BUILTIN_OVERRIDES` Policy (`blood/packages/port-runner/`)
 
 When a DLL exists in the game directory **and** is in `BUILTIN_OVERRIDES`, `port-runner` uses our
-native ARM64 Rust implementation instead of JITing the x86-64 PE:
+native ARM64 Blood implementation instead of JITing the x86-64 PE:
 
 - **Graphics/Upscaler/Vendor bridges:** `sl.interposer.dll`, `nvapi64.dll`, `nvapi.dll`,
   `amd_ags_x64.dll`, `nvngx_dlss.dll`, `_nvngx.dll`, `nvngx_dlssg.dll`, `nvngx_dlssd.dll`,

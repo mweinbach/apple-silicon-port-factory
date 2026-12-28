@@ -1,5 +1,8 @@
 # Packaging direct Vulkan for Apple silicon macOS
 
+> **Blood `0.0.25` note:** MoltenVK build/patch scripts were relocated from `legacy-rust`
+> (`crates/dxil-metal/tools/moltenvk/`) to `tools/moltenvk/`. The standalone Rust `vulkan-store` binary was retired to `legacy-rust`; historical `crates/` links and `cargo` commands below refer to `legacy-rust`.
+
 Use this profile when you have a Windows x64 application, its captured Vulkan
 requests and permission to make the local copy. It runs the original guest
 against a specific MoltenVK build through the builtin Windows Vulkan bridge.
@@ -25,21 +28,21 @@ driver, copy a Vulkan SDK or search the host for a substitute.
   the examples use `MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS=0`.
 * Ordinary compatible builds can run supported compute requests. The
   illustrated graphics path needs the optional metadata v1 interface. Build
-  it privately with [the driver helper](../crates/dxil-metal/tools/moltenvk/build.sh)
+  it privately with [the driver helper](../tools/moltenvk/build.sh)
   or supply a compatible build. Direct compiled modules use
   [MoltenVK's private interface](https://github.com/KhronosGroup/MoltenVK/blob/v1.4.0/MoltenVK/MoltenVK/API/mvk_private_api.h).
   A generic Vulkan loader cannot substitute for the checked driver.
 * Ordinary drivers can compile their own internal Metal command shaders at
   runtime. For a driver with offline utilities, capture with the matching
   source-capable metadata driver first. To build the offline variant, run
-  `crates/dxil-metal/tools/moltenvk/build.sh --sealed NEW_DIRECTORY` explicitly.
+  `tools/moltenvk/build.sh --sealed NEW_DIRECTORY` explicitly.
   The helper fetches pinned upstream sources unless supplied local archives.
   Supply the resulting dylib when packaging. Preflight reports its
   `portSealedUtilitiesMVK1` declaration. Measure actual compilation and
   readbacks independently.
 * The [paired kit build](SHADER_KIT.md#include-the-vulkan-drivers) collects a
   separate `MoltenVK-notices.txt` for each signed driver. For a fresh
-  standalone build, run `python3 crates/dxil-metal/tools/moltenvk/notices.py BUILD_DIRECTORY`
+  standalone build, run `python3 tools/moltenvk/notices.py BUILD_DIRECTORY`
   with the same checkout. Review the collected materials and include any
   additional notices for your build.
 * Pass one UTF-8 `--moltenvk-notices` file for **that exact binary**. Combine
@@ -381,7 +384,7 @@ and runs `spirv-val` for Vulkan 1.3 on the originals and the driver's SPIR-V
 dumps. Keep the inputs, guest and app archives private with the upstream
 license and notices.
 
-The [guest](../crates/port-loader/tests/vulkan/timeline.h) runs both the GLSL
+The [guest](../tests/guest-corpus/vulkan/timeline.h) runs both the GLSL
 and Slang versions of three compute stages and one vertex/fragment pair.
 It initializes a board, computes one generation with wraparound, then alternates
 two storage images through four mutations. A decreasing push constant checks
@@ -463,7 +466,7 @@ uses the project optimizer, Naga and the project's Metal interface code.
 [Offline preparation](../crates/dxil-metal/src/vulkan_store/build.rs) compiles
 the emitted MSL with Apple's `metal` and `metallib` tools. Sealed playback
 retains the original guest SPIR-V and loads ten guest libraries plus one
-command library. The [sealed driver](../crates/dxil-metal/tools/moltenvk/sealed/README.md)
+command library. The [sealed driver](../tools/moltenvk/sealed/README.md)
 still contains SPIRV-Cross code and supports reflection.
 
 For loose playback set `PORT_VULKAN_SHADER_MODE=cache-only` and
@@ -474,7 +477,7 @@ alone, that setting leaves Vulkan passthrough active. A packaged launch
 selects its own store and driver. The tests check that both loose and signed
 playback report the disabled probe.
 
-In separate loose runs the [Metal test observer](../crates/dxil-metal/tools/moltenvk/sealed/tests/observe.mm)
+In separate loose runs the [Metal test observer](../tools/moltenvk/sealed/tests/observe.mm)
 counted 12 public source calls during capture, including the startup probe.
 It counted one with the ordinary store driver and zero with the sealed driver.
 All eleven sealed binary loads matched the expected library sizes. The signed

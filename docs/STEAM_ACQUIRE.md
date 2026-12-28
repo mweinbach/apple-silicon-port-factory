@@ -23,7 +23,7 @@ The `steam` backend (`tools/port_acquire/backends/steam.py`) uses **SteamRE/Depo
 
 - **Install (one command via Port Factory):**
   ```sh
-  cargo opsdb -- steam-setup
+  tools/opsdb.sh steam-setup
   ```
   This downloads the official standalone `DepotDownloader-macos-arm64.zip` release from
   `SteamRE/DepotDownloader` into `~/.local/opt/depotdownloader/DepotDownloader` and symlinks
@@ -74,7 +74,7 @@ The `steam` backend (`tools/port_acquire/backends/steam.py`) uses **SteamRE/Depo
    Private branches are disabled with the stock binary. Legacy script adapters can read
    `PORT_STEAM_BRANCH_PASSWORD` when invoked with `--branch-password-env MY_BETA_PW`.
 
-### Registered `PORT_*` Environment Knobs (`crates/port-manifest/src/knobs.rs`)
+### Registered `PORT_*` Environment Knobs (`blood/packages/port-manifest/`)
 
 | Knob | Purpose |
 |---|---|
@@ -97,7 +97,7 @@ tools/port-acquire --store steam status --json
 
 - If `backend_available` is `false`, install native `arm64` `DepotDownloader`:
   ```sh
-  cargo opsdb -- steam-setup
+  tools/opsdb.sh steam-setup
   ```
 - If `logged_in` is `false`, **stop** and give the user the exact native login command to
   run in their own terminal:
@@ -183,24 +183,24 @@ Once downloaded, follow the standard game-agnostic pipeline (see
 
 ```sh
 # 1. Single-pass offline PE, Win32 import, shader, anti-cheat, and .NET audit
-cargo opsdb -- audit-game ~/Games/PortFactory/steam/<GameName> --json --init-manifest
+tools/opsdb.sh audit-game ~/Games/PortFactory/steam/<GameName> --json --init-manifest
 
 # 2. Extract Steam installscript.vdf registry keys & inspect _CommonRedist
-cargo opsdb -- steam-postinstall ~/Games/PortFactory/steam/<GameName>
+tools/opsdb.sh steam-postinstall ~/Games/PortFactory/steam/<GameName>
 
 # 3. Build universal runner and prewarm ARM64 .aot block caches
-cargo runner-build
-cargo runner -- --manifest games/<id>/game.toml \
+scripts/build_port_runner.sh --release --db /tmp/aspf-runner-db -o out/port-runner
+./out/port-runner --manifest games/<id>/game.toml \
   --game-dir ~/Games/PortFactory/steam/<GameName> --prewarm-aot
 
 # 4. Boot headless, then windowed
-PORT_HEADLESS=1 cargo runner -- --manifest games/<id>/game.toml \
+PORT_HEADLESS=1 ./out/port-runner --manifest games/<id>/game.toml \
   --game-dir ~/Games/PortFactory/steam/<GameName>
 
 # 5. Package a self-contained macOS .app bundle and verify portability
-cargo opsdb -- steam-convert ~/Games/PortFactory/steam/<GameName> \
+tools/opsdb.sh steam-convert ~/Games/PortFactory/steam/<GameName> \
   --format app --copy-game --max-fns 0 --out out/apps/<GameName>.app
-cargo opsdb -- bundle-verify out/apps/<GameName>.app
+tools/opsdb.sh bundle-verify out/apps/<GameName>.app
 ```
 
 ---
@@ -219,7 +219,7 @@ Key fields recorded for macOS and iOS packaging include
 - `dlcs` (AppIDs with honest `owned` and `installed` flags)
 - `redistributables` and `downloaded_redists` (each tagged with `native_in_win32_rt: true/false`
   so `.app` bundling knows VC++, DirectX, and OpenAL `228980` depots are satisfied natively by
-  `crates/win32-rt` while `.NET` and `PhysX` stay flagged for audit)
+  `blood/packages/win32-*` while `.NET` and `PhysX` stay flagged for audit)
 - `proton_redist_info` (`shared_redist_app_id: "228980"`, `shared_depots`, `common_redist_dirs`,
   `install_scripts`, and `proton_notes`)
 - `compatibility_signals` (`requires_steamworks`, `steamworks_signals`, `anticheat`, `drm` —
@@ -229,7 +229,7 @@ Key fields recorded for macOS and iOS packaging include
   {
     "format": "port-acquire-manifest-v1",
     "expected_bundle_resource": "Contents/Resources/port-acquire-manifest.json",
-    "notes": "Consumed by .app packaging (`crates/port-factory/src/steam_library/macos_bundle.rs` & `vdf.rs`) ..."
+    "notes": "Consumed by .app packaging (`blood/packages/factory-bundle/` & `factory-store/`) ..."
   }
   ```
 

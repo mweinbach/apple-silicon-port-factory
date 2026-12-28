@@ -1,10 +1,14 @@
 # Self-Hosted Apple Silicon GPU, Audio & E2E CI
 
-GitHub-hosted macOS runners (`macos-26` in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml))
-have no physical Apple Silicon GPU, no CoreAudio output hardware, no Metal Shader Converter, and no
-MoltenVK. To validate Metal 4 rendering, offline shader compilation, WASAPI→CoreAudio, live Windows
-x86-64 graphics guests, `d3d12-replay`, and benchmarks continuously, the repository includes a
-dedicated self-hosted workflow: [`.github/workflows/gpu-e2e.yml`](../.github/workflows/gpu-e2e.yml).
+GitHub-hosted macOS runners (`macos-26` in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml),
+**`7 GiB` RAM**) have no physical Apple Silicon GPU, no CoreAudio output hardware, and insufficient
+RAM for full `blood 0.0.25` builds. Hosted `ci.yml` therefore runs hygiene/Python/generator checks
+on `ubuntu-latest` plus `swift test --package-path macos/ASPF` and `port-factory` (`5.47 GiB` peak
+RSS) + `doctor` on `macos-26`. Full `blood check` (`18.58 GiB` RSS), `port-runner` (`50.71 GiB`
+RSS), `port-runner -k --release` tests (`20.2–75.1 GiB` RSS), and iOS staticlibs (`60.40 GiB` RSS)
+— alongside Metal 4 rendering, offline shader compilation, WASAPI→CoreAudio, live Windows x86-64
+graphics guests, `d3d12-replay`, and benchmarks — run on a dedicated high-RAM (`>= 64 GiB`)
+self-hosted Apple Silicon workflow: [`.github/workflows/gpu-e2e.yml`](../.github/workflows/gpu-e2e.yml).
 
 ---
 
@@ -84,43 +88,51 @@ Install the following on the self-hosted Apple Silicon runner:
 
 | Dependency | Purpose | Install / Location |
 |---|---|---|
-| **macOS 26+ / 27+ (Apple Silicon)** | Physical Metal 4 GPU + CoreAudio HAL | Hardware requirement |
-| **Xcode + Metal Toolchain** | Compiles MSL → `.metallib` offline (`xcrun -sdk macosx metal`) | `xcode-select --install` + `xcodebuild -downloadComponent MetalToolchain` |
-| **Rust (`aarch64-apple-darwin`)** | Builds and tests all workspace crates | `rustup target add aarch64-apple-darwin` |
-| **Zig 0.16.0** | Cross-compiles Windows x86-64 test guests (`d3d11_e2e`, `d3d12_e2e`, `vulkan_e2e`, `bench`) | On `PATH` or set `ZIG=/path/to/zig` |
-| **Metal Shader Converter 4.x** | DXIL SM 6.x → Metal AIR (`libmetalirconverter.dylib`) | `~/.local/opt/metal-shaderconverter/lib/libmetalirconverter.dylib` (or `METAL_IRCONVERTER_DYLIB`) |
-| **`libdxilconv.dylib`** | FXC SM 4/5 → DXIL for `d3d11_e2e`, `d3d12_e2e`, and `dxbc_sm5` | `~/.local/lib/libdxilconv.dylib` (or `AW2_DXILCONV`; see `crates/dxil-metal/tools/dxilconv/build.sh`) |
-| **MoltenVK (`libMoltenVK.dylib`)** | Vulkan 1.3 driver for `win32-rt` `misc::vulkan_1` and `vulkan_e2e` | `brew install molten-vk` (or `PORT_VULKAN_DYLIB`) |
+| **macOS 26+ / 27+ (Apple Silicon, `>= 64 GiB` RAM)** | Physical Metal 4 GPU + CoreAudio HAL + headroom for `blood 0.0.25` `port-runner` (`50.71 GiB`) & iOS staticlib (`60.40 GiB`) builds | Hardware requirement |
+| **Xcode + Metal Toolchain + iPhoneOS SDK** | Compiles MSL → `.metallib` offline (`xcrun -sdk macosx metal`) and iOS staticlibs | `xcode-select --install` + `xcodebuild -downloadComponent MetalToolchain` |
+| **Blood `0.0.25`** | Builds and tests the 317-package `blood/` workspace | `blood-0.0.25-macos-arm64.tar.gz` (from `anomalyco/blood` `v0.0.25`) |
+| **Zig 0.16.0** | Cross-compiles Windows x86-64 test guests (`tools/blood_guest_corpus.py`, `bench`) | On `PATH` or set `ZIG=/path/to/zig` |
+| **MoltenVK (`libMoltenVK.dylib`)** *(optional)* | Optional MoltenVK driver for `PORT_VULKAN_BACKEND=moltenvk` tests | `brew install molten-vk` or `tools/moltenvk/build.sh` (override `PORT_VULKAN_DYLIB`) |
+| **Metal Shader Converter 4.x** *(optional reference)* | Only for explicit `msc` / `prefer-native` comparisons | `~/.local/opt/metal-shaderconverter/lib/libmetalirconverter.dylib` (or `METAL_IRCONVERTER_DYLIB`) |
+
+*(Note: `dxilconv`'s legacy build helper is archived on `legacy-rust:crates/dxil-metal/tools/dxilconv/`.)*
 
 ---
 
 ## 4. Suites Executed by `gpu-e2e.yml`
 
-All GPU and graphics tests execute with `MTL_DEBUG_LAYER=1` and `--test-threads=1`:
+Every `blood 0.0.25` step uses its own **isolated `BLOOD_DB`** under `$RUNNER_TEMP` (never reusing
+a DB across worktrees, across `blood lint` and `blood test`, or across `--release` and
+`--release --opt s --lto off`), and passes strictly **one `packages/<name>`** per `blood test` call:
 
-1. **`cargo runner-build`** — builds the universal `port-runner` binary for E2E guests and `bench`.
-2. **`d3d12-metal`** — library unit/GPU tests plus integration targets `gpu_clear_resolve`,
-   `gpu_mesh`, and `gpu_rayquery`.
-3. **`dxil-metal`** — `--features metal` unit, converter, and `MTL4Archive` PSO cache tests, plus
-   explicit offline SPIR-V and WGSL `.metallib` compilation verification when `xcrun -sdk macosx metal`
-   is installed.
-4. **`win32-rt`** — `d3d11`, `misc::vulkan_1` (`PORT_TEST_MOLTENVK=1`), and `audio` (WASAPI → CoreAudio).
-5. **`port-loader` E2E** — live Windows x86-64 PE guests for `d3d11_e2e`, `d3d12_e2e`, and
-   `vulkan_e2e` (`PORT_TEST_MOLTENVK=1`).
-6. **`d3d12-replay`** — Metal 4 execution backend, synthetic trace generators, benchmark timing, and
-   golden pixel hash tests.
-7. **`cargo opsdb -- bench`** — guest CPU/SIMD/lock/D3D12 benchmark suite against `db/bench_baselines.json`.
+1. **`blood check --all-errors`** (`~18.58 GiB` RSS).
+2. **Build binaries** (separate DBs): `scripts/build_port_runner.sh --release` (`port-runner`,
+   `~50.71 GiB` RSS), `port_factory.main --release --opt s` (`~5.47 GiB`), and
+   `d3d12_replay.main --release --opt s` (`~5.09 GiB`).
+3. **Sequential `blood test` packages** — including `DXIL_REQUIRE_METAL=1` `packages/native-dxil`
+   (`588/590` in `tests/fixtures/`), `shader-hub`, `d3d12-*`, `d3d12-replay`, `win32-d3d11`,
+   `win32-audio`, `port-manifest`, `factory-catalogs`, `factory-doctor`, and `port-factory`.
+4. **iOS ARM64 staticlibs** — `scripts/build_ios_staticlibs.sh --core --core-pkg port-ios-host --target ios-arm64 --opt s`
+   (`libport_ios_host_ios.a` + `libaspf_cryptokit.a`, `~60.40 GiB` RSS).
+5. **Windows guest corpus** — `python3 tools/blood_guest_corpus.py --runner "$PORT_RUNNER"`
+   (using `tests/guest-corpus/manifest.json`, `tests/fixtures/`, and `tools/moltenvk/`).
+6. **`port-factory doctor --repo .` and `bench`** — catalog/schema validation plus guest benchmark
+   suite against `db/bench_baselines.json`.
 
 ### Running the exact GPU CI suite locally
 
 ```sh
-export MTL_DEBUG_LAYER=1 PORT_TEST_MOLTENVK=1
-cargo runner-build
-cargo test -p d3d12-metal --lib --target aarch64-apple-darwin -- --test-threads=1
-cargo test -p d3d12-metal --target aarch64-apple-darwin --test gpu_clear_resolve --test gpu_mesh --test gpu_rayquery -- --test-threads=1
-cargo test -p dxil-metal --features metal --target aarch64-apple-darwin -- --test-threads=1
-cargo test -p win32-rt --lib --target aarch64-apple-darwin -- d3d11 misc::vulkan_1 audio --test-threads=1
-cargo test -p port-loader --target aarch64-apple-darwin --test d3d11_e2e --test d3d12_e2e --test vulkan_e2e -- --test-threads=1
-cargo test -p d3d12-replay --target aarch64-apple-darwin -- --test-threads=1
-cargo opsdb -- bench
+export MTL_DEBUG_LAYER=1
+(cd blood && blood --db /tmp/aspf-ci-check check --all-errors)
+scripts/build_port_runner.sh --release --db /tmp/aspf-ci-runner -o out/port-runner
+(cd blood && blood --db /tmp/aspf-ci-pf build port_factory.main --release --opt s -o ../out/port-factory)
+(cd blood && blood --db /tmp/aspf-ci-replay build d3d12_replay.main --release --opt s -o ../out/d3d12-replay)
+(cd blood && DXIL_REQUIRE_METAL=1 blood --db /tmp/aspf-ci-test test packages/native-dxil)
+(cd blood && for p in shader-hub d3d12-resources d3d12-pipeline d3d12-cmdlist d3d12-extras d3d12-replay win32-d3d11 win32-audio port-manifest factory-catalogs factory-doctor port-factory; do
+  blood --db /tmp/aspf-ci-test test "packages/$p" || exit 1
+done)
+scripts/build_ios_staticlibs.sh --core --core-pkg port-ios-host --target ios-arm64 --opt s
+python3 tools/blood_guest_corpus.py --runner ./out/port-runner
+PORT_FACTORY=./out/port-factory tools/opsdb.sh doctor --repo .
+PORT_FACTORY=./out/port-factory tools/opsdb.sh bench
 ```

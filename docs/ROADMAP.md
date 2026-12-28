@@ -28,18 +28,20 @@ Related docs: [End Goal](END_GOAL.md) · [What's Needed](WHATS_NEEDED.md) ·
   GPU; WASAPI → CoreAudio shim verified sample-exact; `wwise-audio` native Wwise 2022.1 runtime
   implemented across 21 DSP plugins.
 
-### Phase 2 — Universal Port Factory Extraction ✅
-- **De-branded universal core (`crates/`):** Ten game-agnostic crates (`win64-abi`, `pe-image`,
-  `x86-runtime`, `win32-rt`, `dxil-metal`, `d3d12-metal`, `d3d12-replay`, `wwise-audio`,
-  `port-factory`, `port-loader`) with zero Alan Wake 2 code or `aw2-data` in default builds.
-- **Thin universal runner (`port-runner`):** ~17 MB ARM64 binary (~15s build) with declarative
-  `games/<id>/game.toml` manifests and offline `.aot` block-cache prewarming (`--prewarm-aot`).
-- **Clean boundaries:** `objc2-metal` completely removed from `win32-rt`; native
-  `MTL4FXSpatialScaler` MetalFX upscaling wired in `d3d12-metal`; Alan Wake 2 isolated under
-  `games/alan-wake-2/`.
-- **Multi-API graphics:** Real Direct3D 11.0/11.1 runtime in `win32-rt/src/d3d11` (backed by
-  `d3d12-metal` + `dxil-metal`) and dynamic Vulkan → `libMoltenVK.dylib` bridge in
-  `win32-rt/src/misc/vulkan_1.rs`.
+### Phase 2 — Universal Port Factory Extraction ✅ *(archived on `legacy-rust`)*
+- Extracted the game-agnostic Rust core under `crates/`, the standalone `port-runner` binary,
+  Metal-free `win32-rt`, D3D11/Vulkan support, and `games/<id>/game.toml` manifests.
+
+### Phase 3 — Blood `0.0.25` Rewrite & Cutover ✅
+- **Sole active runtime (`blood/`, `317` packages):** Rewrote the universal runtime, `port-runner`,
+  `port-runner-cli`, `port-ios-host`, `port-factory`, `d3d12-replay`, `x86-*`, `win32-*` (`19`
+  Stage-3 `staticlib` domain shards), `d3d12-*`, `vulkan-*`, `dxil-*` / `native-*`, `cubin-metal`,
+  `dlss45-metal`, and `wwise-*` in Blood `0.0.25`.
+- **Legacy Rust archive:** Preserved the final intact Rust workspace, `aw2-game`/`aw2-data`,
+  Rust-only shader-kit tools, and large Alan Wake 2 Git LFS tables on the deletion-protected
+  `legacy-rust` branch and `archive/legacy-rust` tag. Relocated shader fixtures to
+  `tests/fixtures/`, the Windows guest corpus to `tests/guest-corpus/`, and MoltenVK build/patch
+  scripts to `tools/moltenvk/`.
 
 ---
 
@@ -52,13 +54,13 @@ offline `.aot` prewarming, and general Win32/graphics fixes.
 - Bring up at least one D3D11 title, one D3D12 title (non-Northlight), and one Vulkan title
   (with MoltenVK installed) through `port-runner --manifest games/<id>/game.toml`.
 - Close real Win32 / UCRT / COM / DirectInput / Steam API gaps discovered during bring-up, adding
-  unit tests and syncing `db/win32_apis.tsv` as we go.
-- Harden `x86-runtime`'s ARM64 block JIT and `.aot` cache for common Windows idioms (AVX2/FMA
-  patterns, indirect jump tables, TLS/SEH edge cases, dynamic codegen hooks).
+  unit tests and updating `db/win32_apis.tsv` / generated tables as we go.
+- Harden `blood/packages/x86-*`'s ARM64 block JIT and `.aot` cache for common Windows idioms
+  (AVX2/FMA patterns, indirect jump tables, TLS/SEH edge cases, dynamic codegen hooks).
 - **Exit:** Three distinct engines (D3D12, D3D11, Vulkan) boot to rendered gameplay frames on
-  `port-runner` with zero game-specific Rust code in `crates/`.
+  `port-runner` with zero game-specific code in `blood/packages/`.
 
-### Track B — Graphics & Upscaling Hardening (`d3d12-metal`, `d3d11`, `vulkan_1`, `dxil-metal`)
+### Track B — Graphics & Upscaling Hardening (`d3d12-*`, `win32-d3d11`, `vulkan-*`, `dxil-*` / `native-*`)
 - **D3D11:** Exercise deferred contexts, dynamic constant buffers, mip generation, cubemaps,
   depth/stencil edge cases, and SM 4/5 shader variants on real D3D11 games; add GPU tests for each
   bug fixed.
@@ -68,16 +70,17 @@ offline `.aot` prewarming, and general Win32/graphics fixes.
   DLSS / XeSS input/output resource patterns), expand temporal upscaling evaluation if MetalFX
   temporal inputs (depth + motion vectors + jitter) are available cleanly, and keep barrier
   coalescing sound across all engines.
-- **Shaders:** Smooth out `dxil-metald` worker lifecycle, `libdxilconv` distribution inside
-  packaged `.app` bundles, and SPIR-V/WGSL compilation when Xcode Metal Toolchain is present.
+- **Shaders:** Expand native DXIL/DXBC/SM 1–3/SPIR-V coverage, implement
+  `create_raytracing_pipeline()` (currently `NotImplemented`), and smooth out `port-runner-cli`'s
+  async `xcrun metal`/`metallib` worker pool.
 - **Exit:** Zero Metal validation layer errors across all D3D12, D3D11, and MetalFX GPU tests,
-  plus verified live Vulkan rendering through MoltenVK.
+  plus verified live Vulkan rendering.
 
 ### Track C — Packaging & Developer Experience (`port-factory`)
-- Make `cargo opsdb -- steam-convert <game> --format app` produce a reliable self-contained macOS
-  `.app` bundle (with `port-runner`, `dxil-metald`, `libmetalirconverter.dylib`, optional
-  `libdxilconv.dylib`, `game.toml`, and prewarmed `AotCache`).
-- Keep `cargo opsdb -- doctor` catching stale `db/*.tsv` files or broken assumptions early.
+- Make `tools/opsdb.sh steam-convert <game> --format app` produce a reliable self-contained macOS
+  `.app` bundle (with `port-runner`, `game.toml`, and prewarmed `AotCache` / `ShaderCache`; the
+  legacy `dxil-metald` daemon and `port-game-launcher` are retired).
+- Keep `tools/opsdb.sh doctor --repo .` catching stale `db/*.tsv` files or broken assumptions early.
 - **Exit:** One command converts an installed Windows game directory into a double-clickable `.app`
   that boots straight into prewarmed ARM64 code.
 

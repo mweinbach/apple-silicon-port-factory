@@ -1,5 +1,7 @@
 # Checked gradient filters on Apple Silicon
 
+> **Archived (`legacy-rust`):** Pre-cutover shader investigation referencing the retired Rust `tools/shader-promotion/` harness and `crates/` archived on the deletion-protected `legacy-rust` branch (`archive/legacy-rust` tag).
+
 The ordinary and checked fragment functions come from the same linked
 DXIL, with the same mesh stage, root layout, raster state, depth tests
 and color attachments. The checked function is useful when a draw uses

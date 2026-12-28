@@ -1,13 +1,13 @@
 ---
 name: bring-up-game
-description: Bring up a new Windows x86-64 game on the universal port-runner using offline PE audits, a declarative games/<id>/game.toml manifest, ARM64 .aot prewarming, and iterative blocker triage with zero game-specific Rust code in crates/. Use when porting or adding a new Windows game, auditing a game install, or triaging why a title fails to boot or render.
+description: Bring up a new Windows x86-64 game on the universal port-runner using offline PE audits, a declarative games/<id>/game.toml manifest, ARM64 .aot prewarming, and iterative blocker triage with zero game-specific code in blood/packages/. Use when porting or adding a new Windows game, auditing a game install, or triaging why a title fails to boot or render.
 ---
 
 # Bring Up a New Windows Game (`port-runner` + `game.toml`)
 
-Universal rule: **normal games require zero custom Rust code in `crates/`.** Configure per-game
+Universal rule: **normal games require zero custom code in `blood/packages/`.** Configure per-game
 metadata and override policies declaratively in `games/<id>/game.toml`, and fix genuinely missing
-Win32, x86-64, shader, or graphics behavior in the universal crates so every game benefits.
+Win32, x86-64, shader, or graphics behavior in the universal Blood packages so every game benefits.
 
 **Hard policy:** Never commit copyrighted game binaries/assets or personal machine paths, and never
 bypass kernel anti-cheat or DRM. Flag anti-cheat/DRM honestly.
@@ -18,9 +18,9 @@ Run the unified single-pass offline audit on the user's legally owned Windows ga
 booting (parses every PE32+ file once and optionally pre-fills `games/<id>/game.toml`):
 
 ```sh
-cargo opsdb -- audit-game /path/to/Game --init-manifest
+tools/opsdb.sh audit-game /path/to/Game --init-manifest
 # Machine-readable JSON output + manifest generation:
-cargo opsdb -- audit-game /path/to/Game --json --init-manifest
+tools/opsdb.sh audit-game /path/to/Game --json --init-manifest
 # Or via the convenience wrapper script:
 .agents/skills/bring-up-game/scripts/audit_game.sh /path/to/Game [MainGame.exe] [--record] [--json] [--init-manifest]
 ```
@@ -44,12 +44,12 @@ What to inspect in the output:
 - **.NET / Unity & runtime hazards:** Pure-IL/R2R/Mono/IL2CPP counts (`--strip-r2r` via
   `dotnet-audit` if needed), plus `ldmxcsr` FTZ/DAZ, x87, AVX 256→128 narrowing, approx FP, `LOCK`
   atomics, and RWX/V8/Cohtml (`v8_jitless = true` is pre-filled automatically when detected).
-- **Steam installs:** Run `cargo opsdb -- steam-postinstall /path/to/Game` to extract
+- **Steam installs:** Run `tools/opsdb.sh steam-postinstall /path/to/Game` to extract
   `installscript.vdf` registry keys and check `_CommonRedist`.
 
 ## Step 2 — Review Pre-Filled `games/<id>/game.toml`
 
-`cargo opsdb -- audit-game /path/to/Game --init-manifest` writes a pre-filled `games/<id>/game.toml`
+`tools/opsdb.sh audit-game /path/to/Game --init-manifest` writes a pre-filled `games/<id>/game.toml`
 with detected `[app]` metadata, `steam_app_id` (from `steam_appid.txt`), `v8_jitless`, and
 `[middleware.*]` entries (or copy `games/_template/game.toml` manually if starting from scratch;
 see `games/overwatch/game.toml`, `games/alan-wake-2/game.toml`, and
@@ -78,42 +78,43 @@ legacy_remedy_migration = false
 
 ## Step 3 — Dry-Run Imports & Prewarm ARM64 `.aot` Cache
 
-Build the thin universal runner (~15 s, zero AW2 shards) and precompile ARM64 `.aot` blocks:
+Build the universal Blood runner (requires a high-RAM Apple Silicon Mac; `~50.7 GiB` peak RSS) and
+precompile ARM64 `.aot` blocks:
 
 ```sh
-cargo runner-build
-cargo runner -- --manifest games/<id>/game.toml --game-dir /path/to/Game --ops-report --no-run
-cargo runner -- --manifest games/<id>/game.toml --game-dir /path/to/Game --prewarm-aot
+scripts/build_port_runner.sh --release --db /tmp/aspf-runner-db -o out/port-runner
+./out/port-runner --manifest games/<id>/game.toml --game-dir /path/to/Game --ops-report --no-run
+./out/port-runner --manifest games/<id>/game.toml --game-dir /path/to/Game --prewarm-aot
 ```
 
 - Control thread count with `PORT_AOT_THREADS=<N>` or cache directory with `--aot-dir` /
-  `PORT_AOT_DIR`. Test VFS mappings without booting via `cargo opsdb -- vfs-resolve "<WIN_PATH>"`.
+  `PORT_AOT_DIR`. Test VFS mappings without booting via `tools/opsdb.sh vfs-resolve "<WIN_PATH>"`.
 
 ## Step 4 — Boot & Triage Blockers One at a Time
 
 Start headless first, then windowed:
 
 ```sh
-PORT_HEADLESS=1 cargo runner -- --manifest games/<id>/game.toml --game-dir /path/to/Game
-cargo runner -- --manifest games/<id>/game.toml --game-dir /path/to/Game
+PORT_HEADLESS=1 ./out/port-runner --manifest games/<id>/game.toml --game-dir /path/to/Game
+./out/port-runner --manifest games/<id>/game.toml --game-dir /path/to/Game
 ```
 
-Add `--trace` to log resolved imports (`RUST_LOG=trace=info`). Check `out/crash/crash-*.txt` and
+Add `-v` / `--trace` to log resolved imports. Check `out/crash/crash-*.txt` and
 `out/hitch/hitch-*.log`. Route each blocker to the appropriate skill:
 
 | Symptom | Skill & Action |
 |---|---|
-| `UNIMPLEMENTED foo.dll!Bar`, wrong ABI/COM/middleware behavior | `implement-win32-api` (`crates/win32-rt` + `cargo opsdb -- win32-sync`) |
-| Unhandled or hot `GENERIC_INTERP` x86 opcode | `implement-x86-op` (`crates/x86-runtime` + `cargo opsdb -- sync`) |
+| `UNIMPLEMENTED foo.dll!Bar`, wrong ABI/COM/middleware behavior | `implement-win32-api` (`blood/packages/win32-*/` + `tools/gen_*.py --check`) |
+| Unhandled or hot `GENERIC_INTERP` x86 opcode | `implement-x86-op` (`blood/packages/x86-*` + `tools/opsdb.sh ops-db --sync`) |
 | Wrong math, NaN physics/geometry, AOT/JIT crash, hang | `debug-runtime-and-nan` (`verify-x86`, `live-probe`, `bisect-runtime`, `nan-trace`) |
-| Shader conversion / `D3DCompile` / PSO stutter | `shader-pipeline` (`crates/dxil-metal`, `dxil-metald`, `d3dcompiler_47`) |
-| Metal validation error (`MTL_DEBUG_LAYER=1`), black frame, D3D11/D3D12/Vulkan/upscaler bug | `graphics-metal4` (`crates/d3d12-metal`, `win32-rt/src/{d3d11,d3d12,misc/vulkan_1.rs}`) |
-| Window freeze, broken mouse/gamepad/IME, silent/glitchy audio | `audio-and-windowing` (`win32-rt/src/{user32,macos,audio,misc/{fmod,xaudio2_9redist}}`) |
+| Shader conversion / `D3DCompile` / PSO stutter | `shader-pipeline` (`blood/packages/dxil-*`, `native-*`, `shader-*`, `win32-d3dcompiler`) |
+| Metal validation error (`MTL_DEBUG_LAYER=1`), black frame, D3D11/D3D12/Vulkan/upscaler bug | `graphics-metal4` (`blood/packages/d3d12-*`, `win32-d3d11`, `win32-d3d12-com`, `vulkan-*`, `win32-vulkan*`) |
+| Window freeze, broken mouse/gamepad/IME, silent/glitchy audio | `audio-and-windowing` (`blood/packages/win32-{window,input,audio,xaudio2,fmod-openal-ext}`) |
 
 Once frames render, capture repeatable smoke verification with `live-probe`:
 
 ```sh
-cargo opsdb -- live-probe \
+tools/opsdb.sh live-probe \
   --manifest games/<id>/game.toml \
   --game-dir /path/to/Game \
   --ready-regex "Present #10" \
@@ -125,8 +126,8 @@ cargo opsdb -- live-probe \
 ## Step 5 — Verify & Land Cleanly
 
 ```sh
-cargo runner-build
-cargo factory-test -- --test-threads=1
+scripts/build_port_runner.sh --release --db /tmp/aspf-runner-db -o out/port-runner
+(cd blood && blood --db /tmp/aspf-test-db test packages/port-manifest)
 scripts/audit_repo_hygiene.sh --staged --doctor
 ```
 

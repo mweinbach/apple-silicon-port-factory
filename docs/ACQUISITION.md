@@ -42,7 +42,7 @@ pip3 install --user legendary-gl
 # `port-acquire` auto-discovers Heroic's bundled arm64/x64 `legendary` binary.
 ```
 
-### Environment Knobs (Registered in `crates/port-manifest/src/knobs.rs`)
+### Environment Knobs (Registered in `blood/packages/port-manifest/`)
 
 | Variable | Default | Purpose |
 |---|---|---|
@@ -161,8 +161,8 @@ Once the Windows build is on disk at `<game-dir>`, switch to the standard Port F
 
 ```sh
 # 1. Offline single-pass PE, Win32, shader, anti-cheat & instruction readiness audit
-cargo opsdb -- audit-game "<game-dir>" --json --init-manifest
-cargo opsdb -- readiness "<game-dir>" --json
+tools/opsdb.sh audit-game "<game-dir>" --json --init-manifest
+tools/opsdb.sh readiness "<game-dir>" --json
 
 # 2. (Optional) Export sanitized launch args + starter game.toml
 tools/port-acquire launch-args <app_id> --store epic --json \
@@ -170,17 +170,17 @@ tools/port-acquire launch-args <app_id> --store epic --json \
   --export-game-toml "games/<id>/game.toml"
 
 # 3. Build universal runner and prewarm ARM64 .aot cache
-cargo runner-build
-cargo runner -- --manifest "games/<id>/game.toml" --game-dir "<game-dir>" --ops-report --no-run
-cargo runner -- --manifest "games/<id>/game.toml" --game-dir "<game-dir>" --prewarm-aot
+scripts/build_port_runner.sh --release --db /tmp/aspf-runner-db -o out/port-runner
+./out/port-runner --manifest "games/<id>/game.toml" --game-dir "<game-dir>" --ops-report --no-run
+./out/port-runner --manifest "games/<id>/game.toml" --game-dir "<game-dir>" --prewarm-aot
 
 # 4. Boot headless first, then windowed
-PORT_HEADLESS=1 cargo runner -- --manifest "games/<id>/game.toml" --game-dir "<game-dir>"
-cargo runner -- --manifest "games/<id>/game.toml" --game-dir "<game-dir>"
+PORT_HEADLESS=1 ./out/port-runner --manifest "games/<id>/game.toml" --game-dir "<game-dir>"
+./out/port-runner --manifest "games/<id>/game.toml" --game-dir "<game-dir>"
 
 # 5. Once playable, package into a self-contained macOS .app bundle and verify portability
-cargo opsdb -- steam-convert "<game-dir>" --format app --max-fns 0 --out "out/apps/<Title>.app"
-cargo opsdb -- bundle-verify "out/apps/<Title>.app"
+tools/opsdb.sh steam-convert "<game-dir>" --format app --max-fns 0 --out "out/apps/<Title>.app"
+tools/opsdb.sh bundle-verify "out/apps/<Title>.app"
 ```
 
 ---
@@ -238,7 +238,7 @@ schema-v1 JSON file named `port-acquire-manifest.json` in the downloaded game di
       "args": "/install /quiet /norestart",
       "native_in_win32_rt": true,
       "present_on_disk": true,
-      "notes": "Satisfied natively by crates/win32-rt UCRT/MSVC runtime"
+      "notes": "Satisfied natively by blood/packages/win32-* UCRT/MSVC runtime"
     }
   ],
   "compatibility_signals": {
@@ -257,7 +257,7 @@ schema-v1 JSON file named `port-acquire-manifest.json` in the downloaded game di
 
 ### How macOS and iOS packaging consume the manifest
 
-Both bundlers use the [shared build plan](../crates/port-factory/src/steam_library/build_plan.rs).
+Both bundlers use the shared build plan (`blood/packages/factory-bundle/`).
 An explicit PE or curated executable takes priority over a valid acquisition executable.
 Otherwise the scanner prefers a PE32+ shipping binary over launchers and installers.
 

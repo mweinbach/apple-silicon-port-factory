@@ -1,6 +1,10 @@
 # Live Windows Vulkan shader processing
 
-> **Default native backend (`crates/vulkan-metal`):** Unless `PORT_VULKAN_DYLIB`
+*(MoltenVK helpers live under `tools/moltenvk/` and Windows Vulkan guest headers live under
+`tests/guest-corpus/vulkan/`. The standalone Rust `vulkan-store` binary and historical `crates/`
+links/`cargo` commands below are archived on `legacy-rust`.)*
+
+> **Default native backend (`blood/packages/vulkan-*`):** Unless `PORT_VULKAN_DYLIB`
 > (or a signed `vulkan-bundle` / legacy `moltenvk` bundle) is set, or
 > `PORT_VULKAN_BACKEND=moltenvk` is selected explicitly, `vulkan-1.dll` now runs
 > on the built-in `vulkan-metal` Metal 4 runtime with **zero MoltenVK** on both
@@ -139,9 +143,9 @@ Windows Vulkan executable with either policy below.
 
 ```sh
 PORT_VULKAN_SHADER_MODE=spirv-required RUST_LOG=vulkan=info \
-  cargo run -p port-loader --bin port-runner --target aarch64-apple-darwin -- --pe /path/to/application.exe
+  ./out/port-runner --pe /path/to/application.exe
 MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS=0 PORT_VULKAN_SHADER_MODE=mixed-msl \
-  RUST_LOG=vulkan=info cargo run -p port-loader --bin port-runner --target aarch64-apple-darwin -- --pe /path/to/application.exe
+  ./out/port-runner -v --pe /path/to/application.exe
 ```
 
 Set `RUST_LOG=vulkan=info` for `PORT_VK_SHADER` records. A `submitted` record
@@ -254,9 +258,9 @@ no SPIR-V for that library.
 
 ### Optional driver for macOS arm64
 
-The [build script](../crates/dxil-metal/tools/moltenvk/build.sh) fetches
+The [build script](../tools/moltenvk/build.sh) fetches
 hash-pinned upstream 1.4.0 sources and dependencies into a fresh private
-directory, applies the [metadata patch](../crates/dxil-metal/tools/moltenvk/metadata-v1.patch)
+directory, applies the [metadata patch](../tools/moltenvk/metadata-v1.patch)
 and builds the normal MoltenVK dylib with Xcode. It gives the modified
 sources a distinct pipeline cache UUID. It installs nothing. Keep build
 inputs, logs and captures outside source control. Use the resulting library
@@ -264,7 +268,7 @@ explicitly in an individual launch. Preserve the upstream licenses and
 notices from the fetched sources when distributing a build.
 
 ```sh
-crates/dxil-metal/tools/moltenvk/build.sh "$PWD/out/mvk-direct"
+tools/moltenvk/build.sh "$PWD/out/mvk-direct"
 export PORT_VULKAN_DYLIB="$PWD/out/mvk-direct/libMoltenVK.dylib"
 CARGO_BUILD_JOBS=2 cargo build --locked -p port-loader --bin port-runner --target aarch64-apple-darwin
 PORT_VULKAN_SHADER_MODE=direct-msl-required RUST_LOG=vulkan=info \
@@ -402,7 +406,7 @@ Use the optional driver above, Zig, Xcode with the Metal tools, SPIRV-Tools
 and the original [Khronos Vulkan-Samples shaders at 65d2ec56](https://github.com/KhronosGroup/Vulkan-Samples/tree/65d2ec562c5d34ab025e208b4588be102b9f86b7/shaders).
 The [test](../crates/port-loader/tests/vulkan/direct.rs) pins the external
 input hashes, generates the authored controls and builds a
-[Win64 guest](../crates/port-loader/tests/vulkan/direct.h) at test time.
+[Win64 guest](../tests/guest-corpus/vulkan/direct.h) at test time.
 Set the optional output directory to retain binaries, captures, inventories,
 driver dumps and combined logs. Omit it for temporary storage.
 
@@ -604,7 +608,7 @@ static imports and both proc lookups. It selects required SPIR-V through a
 temporary manifest and exercises the other modes through the environment.
 It checks complete pre/post-resize frame
 hashes against passthrough and compares all 192 words after each of four
-[compute dispatches](../crates/port-loader/tests/vulkan/compute.h) with a CPU
+[compute dispatches](../tests/guest-corpus/vulkan/compute.h) with a CPU
 reference. The test reads the driver's actual SPIR-V dumps, exercises two
 layouts and specialization variants, and checks argument-buffer, disabled
 optimization, cache-only and direct vertex failure cases. The final vertex

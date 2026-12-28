@@ -10,17 +10,20 @@ Application signature, a notarized and stapled DMG, and the matching source.
 
 ## Build and sign
 
-Use a clean, tagged checkout on an arm64 Mac with macOS 27, Xcode 27 (including
-Metal tools and the iPhoneOS SDK), Swift 6, Python 3 and Rust. Install the
-`aarch64-apple-ios` Rust target. Leave optional vgmstream inputs out of release
-checkouts. The developer tools build the SDK. The installed product runs its own
-CLI without Cargo, rustc, Python or a source checkout. Apple developer tools are
-still needed to link device apps and inspect Mach-O inputs.
+Use a clean, tagged checkout on an arm64 Mac with **`>= 64 GiB` RAM**, macOS 27, Xcode 27
+(including Metal tools and the iPhoneOS SDK), Swift 6, Python 3, and **Blood `0.0.25`**
+(`blood-0.0.25-macos-arm64.tar.gz`). Leave optional vgmstream inputs out of release checkouts.
+The developer tools build the SDK (staging Blood's `3` binaries `bin/port-runner`,
+`bin/port-factory`, `bin/d3d12-replay`, plus `lib/ios/libport_ios_host_ios.a` and
+`lib/ios/libaspf_cryptokit.a` when iOS is included — the `9` Rust-only shader-kit/launcher tools
+and `libport_loader.a` are retired to `legacy-rust`). The installed product runs its own CLI
+without `blood`, Cargo, rustc, Python, or a source checkout. Apple developer tools are still needed
+to link device apps and inspect Mach-O inputs.
 
 ```sh
-scripts/audit_repo_hygiene.sh
-cargo opsdb -- doctor
-cargo factory-test -- --test-threads=1
+scripts/audit_repo_hygiene.sh --doctor
+(cd blood && blood --db /tmp/aspf-rel-check check --all-errors)
+(cd blood && blood --db /tmp/aspf-rel-test test packages/port-factory)
 swift test --package-path macos/ASPF
 scripts/release_macos.sh --version 0.1.0 --build-runtime-sdk --allow-unsigned-dmg
 (cd out/release && shasum -a 256 -c SHA256SUMS.txt)
@@ -66,9 +69,10 @@ The release workflow runs on v-prefixed tags or manual dispatch. The version inp
 omits the v. Tags require all credentials. A manual run with notarize disabled
 always creates a draft. The draft input also allows holding a notarized release.
 Prerelease versions are flagged. Protect the tag namespace and limit access to
-release secrets. The runner currently matches CI (macos-26). Confirm availability
-of Xcode 27, Metal and execution of the macOS 27 tools before publication, moving
-to a macos-27 image or a suitable private runner when necessary.
+release secrets. Because building `port-runner` (`50.71 GiB` RSS) and `libport_ios_host_ios.a`
+(`60.40 GiB` RSS) exceeds standard GitHub-hosted `macos-26` (`7 GiB` RAM), `.github/workflows/release.yml`
+targets a high-RAM self-hosted Apple Silicon runner (`[self-hosted, macOS, ARM64]`, `>= 64 GiB`).
+Confirm availability of `blood 0.0.25`, Xcode 27, and Metal tools before publication.
 
 | GitHub secret | Value |
 | --- | --- |
@@ -90,7 +94,7 @@ Wine and ReactOS adaptations are linked statically. Provide equivalent access to
 the exact corresponding library source, modifications, application source or
 relinkable objects, and the data and scripts needed to rebuild. Preserve notices
 and allow user modification and reverse engineering for debugging modifications.
-The workflow attaches an archive of the matching commit, including Cargo.lock
+The workflow attaches an archive of the matching commit, including `blood/workspace.blood`
 and build scripts. Verify that it rebuilds before publishing. Keep the matching
 source accessible wherever the binaries are mirrored. A checksum alone does
 not satisfy these obligations.
@@ -104,7 +108,8 @@ redistributing modified builds.
 
 Check LICENSE-LGPL-2.1, LICENSE-MIT, LICENSE-APACHE and THIRD_PARTY_NOTICES.md in
 Runtime/licenses, Contents/Resources/Licenses in ASPF and macOS game apps, and
-Licenses in iOS apps. SDK builds append locked Cargo package notices. Keep
+Licenses in iOS apps. SDK builds generate notices covering the Blood `0.0.25` toolchain and
+`blood/packages/` `LGPL-2.1` / `THIRD_PARTY_NOTICES.md` entries via `scripts/runtime_notices.py`. Keep
 store tools, Apple Metal Shader Converter, signing credentials and games out of
 the release. Local game packaging does not grant redistribution rights.
 
@@ -164,7 +169,7 @@ bundled copy. The app never downloads or runs the archive automatically.
 
 ```sh
 PORT_RUNTIME_SDK="$copied_app/Contents/Resources/Runtime" \
-  cargo test -p port-factory --test bundle_cold_launch runtime_sdk_off_checkout -- --ignored --test-threads=1
+  (cd blood && blood --db /tmp/aspf-rel-sdk-test test packages/port-factory -k runtime_sdk)
 ```
 
 ## Evidence and external gates

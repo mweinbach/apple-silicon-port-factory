@@ -65,8 +65,8 @@ SDK, target and converter binaries.
 export CARGO_TARGET_DIR="$PWD/target" CARGO_BUILD_JOBS=4
 export MTL_DEBUG_LAYER=1 PORT_PREWARM_SHADER_THREADS=1 PORT_SHADERD_WORKERS=1
 mkdir -p "$OUT"
-cargo runner-build
-cargo build --target aarch64-apple-darwin -p port-factory --bin port-factory
+scripts/build_port_runner.sh --release --db /tmp/aspf-runner-db -o out/port-runner
+(cd blood && blood --db /tmp/aspf-pf-db build port_factory.main --release --opt s -o ../out/port-factory)
 factory="$CARGO_TARGET_DIR/aarch64-apple-darwin/debug/port-factory"
 export PORT_RUNNER="$CARGO_TARGET_DIR/aarch64-apple-darwin/debug/port-runner"
 
@@ -74,7 +74,7 @@ export PORT_RUNNER="$CARGO_TARGET_DIR/aarch64-apple-darwin/debug/port-runner"
 # from the list. Supply more IDs as separate arguments, or none for MSC routes.
 unset PORT_SHADER_SELECTION
 export PORT_SHADER_TARGET=macos-27.0
-cargo build --target aarch64-apple-darwin -p port-factory --example portable_selection
+# (Note: the legacy Rust `portable_selection` example was retired to `legacy-rust`.)
 select_tool="$CARGO_TARGET_DIR/aarch64-apple-darwin/debug/examples/portable_selection"
 "$select_tool" "$RECIPES" --list
 "$select_tool" "$RECIPES" --emit "$REVIEWED_ID" > "$OUT/selection" || exit 1
@@ -243,14 +243,14 @@ cover, then quit normally so the recorder can flush. A sealed player disables
 recording. Keep captures outside the app and use a separate directory per game.
 
 ```sh
-cargo opsdb -- capture-shaders "$MAC_APP" --out "$CAPTURE"
-cargo opsdb -- shader-capture-inspect "$CAPTURE" --json
-cargo opsdb -- estimate-storage "$GAME_DIR" --out "$OUT/game.app" --profile balanced --json
-cargo opsdb -- ios-bundle "$PE" --from-mac-capture "$CAPTURE" --gpu-family apple7 \
+tools/opsdb.sh capture-shaders "$MAC_APP" --out "$CAPTURE"
+tools/opsdb.sh shader-capture-inspect "$CAPTURE" --json
+tools/opsdb.sh estimate-storage "$GAME_DIR" --out "$OUT/game.app" --profile balanced --json
+tools/opsdb.sh ios-bundle "$PE" --from-mac-capture "$CAPTURE" --gpu-family apple7 \
   --profile balanced --out "$OUT/game.app" --plan --json
-cargo opsdb -- ios-bundle "$PE" --from-mac-capture "$CAPTURE" --gpu-family apple7 \
+tools/opsdb.sh ios-bundle "$PE" --from-mac-capture "$CAPTURE" --gpu-family apple7 \
   --profile balanced --out "$OUT/game.app" --team "$TEAM" --device "$DEVICE"
-cargo opsdb -- ios-verify "$OUT/game.app" --json
+tools/opsdb.sh ios-verify "$OUT/game.app" --json
 ```
 
 For an app, discovery combines its per-app container and Resources seed.
@@ -379,15 +379,9 @@ and selection overrides before running the tests. Run the hardware gates
 serially with the environment above.
 
 ```sh
-cargo test -p dxil-metal --lib --target aarch64-apple-darwin -- precompiled --test-threads=1
-cargo test -p port-factory --lib --target aarch64-apple-darwin -- \
-  precompiled pso_prewarm ios_bundle launcher --test-threads=1
-cargo test -p d3d12-metal --lib --target aarch64-apple-darwin -- pso_manifest --test-threads=1
-cargo test -p port-factory --test bundle_cold_launch --target aarch64-apple-darwin -- \
-  precompiled::package_ --ignored --test-threads=1
-PORT_TEST_PRECOMPILED_V1="$HISTORICAL_APP" cargo test -p port-factory \
-  --test bundle_cold_launch --target aarch64-apple-darwin -- \
-  precompiled::replay_historical_v1 --ignored --test-threads=1
+(cd blood && for p in shader-cache pso-manifest factory-bundle port-factory; do
+  blood --db /tmp/aspf-test test "packages/$p" || exit 1
+done)
 ```
 
 For a ray-capable build Mac with MSC, the following test exercises actual

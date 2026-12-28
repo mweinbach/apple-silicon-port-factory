@@ -1,13 +1,13 @@
 ---
 name: profile-and-verify
-description: Profile boot latency, CPU/AOT/interpreter hotspots, hitches/stalls, and Metal 4 GPU pass/encoder timing, and run the targeted pre-commit and pre-PR verification matrix (architectural boundaries, cargo opsdb -- doctor catalog drift check, and fast universal test suites). Use when optimizing performance, diagnosing stutters/hitches, or validating changes before committing or opening a PR.
+description: Profile boot latency, CPU/AOT/interpreter hotspots, hitches/stalls, and Metal 4 GPU pass/encoder timing, and run the targeted pre-commit and pre-PR verification matrix (architectural boundaries, tools/opsdb.sh doctor catalog drift check, and sequential Blood test suites). Use when optimizing performance, diagnosing stutters/hitches, or validating changes before committing or opening a PR.
 ---
 
 # Profile Performance & Run Pre-PR Verification
 
-See [verification_matrix.md](./references/verification_matrix.md) for the complete per-subsystem test
-commands (including `aw2-core`, `aarch64-apple-ios`, `x86_64-apple-darwin`, and Rust 2024 lint
-checks) and full profiler env-var reference.
+See [verification_matrix.md](./references/verification_matrix.md) for the complete per-subsystem Blood
+`0.0.25` test commands (with isolated `BLOOD_DB` rules and CI RAM limits) and full profiler env-var
+reference.
 
 ## 1. Profiling Toolkit (Pick the Right Profiler)
 
@@ -21,7 +21,7 @@ checks) and full profiler env-var reference.
 | **GPU pass duration & idle bubbles** | `AW2_PASS_TIMING=1` (`d3d12-metal/src/metal/passtiming.rs`) | Relaxed encoder boundary timestamps via 8 pooled 4096-entry `MTL4CounterHeap`s; reports GPU busy time, bubbles, and costliest encoders. |
 | **MetalFX quality / perf A/B** | Compare `PORT_METALFX=1` (`PORT_METALFX_TEMPORAL=1\|0`) vs `PORT_METALFX=0` | Paired frame-time & `live-probe` PNG sharpness comparison. |
 | **ECS / job scheduler timeline** | `AW2_JOB_PROF=<start_s>[,<dur_s>]` (`x86-runtime/src/jobprof.rs`) | Writes `out/hitch/jobprof-<pid>.bin`; analyze with `tools/jobprof{,_frame,_gpu,_passes,_sys}.py`. |
-| **macOS thread sampling & boot time** | Invoke `/usr/bin/sample <pid> <secs> -file out/perf/sample.txt` explicitly (a Python `sample` package can shadow it!). Legacy Rosetta boot timer: `tools/perf/boot_time.sh -n 3 -m CreateDXGIFactory -s 5:10` | Summarize any macOS `sample` dump with `tools/perf/busy.py out/perf/sample.txt [--top 8] [--paths 6]`. |
+| **macOS thread sampling** | Invoke `/usr/bin/sample <pid> <secs> -file out/perf/sample.txt` explicitly (a Python `sample` package can shadow it!). *(Legacy `tools/perf/boot_time.sh` is archived on `legacy-rust`.)* | Summarize any macOS `sample` dump with `tools/perf/busy.py out/perf/sample.txt [--top 8] [--paths 6]`. |
 
 ### Reading Sample Profiles
 - Busy `com.apple.rosetta.exceptionserver` → writes hitting executable pages (W^X / SMC trap). Keep
@@ -36,25 +36,29 @@ checks) and full profiler env-var reference.
 
 ## 2. Pre-Commit & Pre-PR Fast Verification Gate
 
-Avoid rebuilding full `aw2-loader` shards (~8+ min) unless you actually edited generated shards.
-Use `port-runner` (~15 s) and `aw2-core` (~15 s):
+Always run `blood` commands **from `blood/`** with **isolated `BLOOD_DB` directories** (never reuse
+a `BLOOD_DB` across worktrees or run `blood test` in the same DB after `blood lint`; pass strictly
+one `packages/<name>` per `blood test` invocation):
 
 ```sh
-# 1. Universal runner builds cleanly (~15 s)
-cargo runner-build
+# 1. Repo hygiene, boundaries, generators & canonical db/*.tsv drift gate
+bash scripts/audit_repo_hygiene.sh --staged --doctor
+for g in tools/gen_*.py; do python3 "$g" --check; done
 
-# 2. Universal factory unit tests (always pass --test-threads=1)
-cargo factory-test -- --test-threads=1
+# 2. Targeted package tests & lint (separate isolated DBs!)
+(cd blood && blood --db /tmp/aspf-test-db test packages/<name>)
+(cd blood && blood --db /tmp/aspf-lint-db lint packages/<name>/<file>.blood)
 
-# 3. Repo hygiene, boundaries, LFS & canonical db/*.tsv drift gate
-scripts/audit_repo_hygiene.sh --staged --doctor
+# 3. Full check (~18.6 GiB RSS) and universal runner build (~50.7 GiB RSS, cross-cutting edits)
+(cd blood && blood --db /tmp/aspf-check-db check --all-errors)
+scripts/build_port_runner.sh --release --db /tmp/aspf-runner-db -o out/port-runner
 ```
 
 Then run the subsystem-specific tests from [verification_matrix.md](./references/verification_matrix.md)
-(e.g., `MTL_DEBUG_LAYER=1` for GPU edits, `cargo check -p win32-rt --target aarch64-apple-ios` for
-Win32 edits, `cargo check -p aw2-game --no-default-features` + `cargo check -p port-loader
---features aw2-core` for shared-trait edits, and `-W rust-2024-compatibility` for raw-pointer edits).
+(e.g., `MTL_DEBUG_LAYER=1` for GPU edits, `DXIL_REQUIRE_METAL=1` for `native-dxil`, `swift test
+--package-path macos/ASPF` for launcher/CLI contract edits).
 
-Commit format: `<area>: <imperative summary>` (`factory`, `x86-runtime`, `win32`, `loader`, `d3d12`,
-`d3d11`, `vulkan`, `shaders`, `audio`, `pe`, `ios`, `games`, `game/<ns>`, `tools`, `docs`, `build`).
-Update `docs/TODOS.md` / `docs/STATUS.md` when closing tracked items.
+Commit format: `<area>: <imperative summary>` (`factory`, `x86`, `win32`, `loader`, `d3d12`,
+`d3d11`, `vulkan`, `shaders`, `audio`, `pe`, `ios`, `games`, `tools`, `docs`, `build`).
+Update `docs/TODOS.md` / `docs/STATUS.md` when closing tracked items (preserving `<!-- opsdb:catalog -->`
+markers in `docs/STATUS.md`).

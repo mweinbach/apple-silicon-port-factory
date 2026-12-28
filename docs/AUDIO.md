@@ -1,19 +1,20 @@
-# Audio: WASAPI on CoreAudio & Native Wwise 2022.1 (`win32-rt`, `wwise-audio`)
+# Audio: WASAPI on CoreAudio & Native Wwise 2022.1 (`win32-audio`, `wwise-*`)
 
-Audio is split into two cleanly separated layers:
+Audio is split into two cleanly separated layers in the Blood `0.0.25` workspace (legacy Rust
+`crates/` paths from earlier phases are archived on `legacy-rust`):
 
-1. **Universal Windows audio (`crates/win32-rt/src/audio/`, `misc/{mmdevapi,avrt}.rs`)** — A
+1. **Universal Windows audio (`blood/packages/win32-audio`, `win32-xaudio2`, `win32-fmod-openal-ext`, `win32-dsound`, `win32-bink2`)** — A
    CoreAudio-backed WASAPI shared-mode implementation, real-time Mach thread scheduling, and
    `mmdevapi`/`avrt` support so any Windows game using WASAPI or XAudio2 plays natively on macOS.
-2. **Universal Wwise 2022.1 runtime (`crates/wwise-audio`)** — A pure-Rust reimplementation of
-   Audiokinetic Wwise 2022.1 (bank format v145): `.bnk` parser, `.wem` Wwise Vorbis/PCM decoder,
-   3D spatializer, interactive music engine, and 21 source/effect DSP plugins. It takes any
-   `AudioDataSource` (Alan Wake 2's Northlight VFS is behind an optional `northlight` feature, and
-   the `AK::` hook bridge in `win32-rt` is behind the optional `wwise-bridge` feature).
+2. **Universal Wwise 2022.1 runtime (`blood/packages/wwise-{format,vorbis,dsp,engine}`)** — A
+   pure-Blood reimplementation of Audiokinetic Wwise 2022.1 (bank format v145): `.bnk` parser, `.wem`
+   Wwise Vorbis/PCM decoder, 3D spatializer, interactive music engine, and 21 source/effect DSP
+   plugins. *(The legacy Rust `northlight` VFS feature and `aw2-loader` `wwise-bridge` live on
+   `legacy-rust`.)*
 
 ---
 
-## 1. Universal WASAPI → CoreAudio Layer (`crates/win32-rt/src/audio/`)
+## 1. Universal WASAPI → CoreAudio Layer (`blood/packages/win32-audio/`)
 
 ### Implemented COM & DLL surface
 - **WASAPI / MMDevice (`audio/{mmdevapi,audioclient,propsys,backend,ring,tap}.rs`, `misc/ole32.rs`):**
@@ -57,7 +58,7 @@ liveness (`livn`) and signal a dedicated Win32 worker thread (100 ms debounce):
   (`AW2_AUDIO_TEST_DEVICES=1`), simulated unplugs (`AW2_AUDIO_SIMULATE_UNPLUG=3,3`), and external
   macOS Sound-setting switches.
 
-### Thread scheduling (`crates/win32-rt/src/thread.rs`)
+### Thread scheduling (`blood/packages/win32-kernel32*`, `win32-audio`)
 - `SetThreadPriority` maps Win32 priorities (`IDLE`..`TIME_CRITICAL`) to Darwin pthread QoS classes
   (`QOS_CLASS_UTILITY`..`QOS_CLASS_USER_INTERACTIVE`). Disable with `PORT_THREAD_PRIORITY=0`.
 - Both the internal CoreAudio event pump (`wwise-audio-pump`) and client render/mixer threads
@@ -80,16 +81,14 @@ liveness (`livn`) and signal a dedicated Win32 worker thread (100 ms debounce):
 | `PORT_AUDIO_VERBOSE=1` | Enable CoreAudio/WASAPI underrun, pump-latency, HAL-overload, and client-timing logs |
 | `PORT_AUDIO_TEST_DEVICES=1` | Enable the live CoreAudio hotplug test (briefly switches system default) |
 
-**Test caveat:** Always run `win32-rt` audio tests with `-- --test-threads=1` (they share
-process-global CoreAudio / recorder state).
+**Test caveat:** Run audio package tests sequentially from `blood/` with an isolated `BLOOD_DB`
+(one `packages/<name>` per call).
 
 ---
 
-## 2. Universal Wwise 2022.1 Runtime (`crates/wwise-audio`)
+## 2. Universal Wwise 2022.1 Runtime (`blood/packages/wwise-*`)
 
-Pure Rust, decoupled from any single game via `AudioDataSource` (enable `--features northlight`
-for Alan Wake 2's `.rmdtoc` VFS integration). Codebook tables are generated at build time from
-`third_party/vgmstream`.
+Pure Blood, decoupled from any single game. Codebook tables are embedded via `wwise-vorbis`.
 
 ### What's implemented
 - **Bank parser (`src/bnk/`):** Full v145 parser for `BKHD`, `DIDX`, `DATA`, `HIRC` (all 22 object
@@ -127,16 +126,21 @@ for Alan Wake 2's `.rmdtoc` VFS integration). Codebook tables are generated at b
 - **Realtime runtime (`src/runtime.rs`):** `NativeSoundEngine` renders 512-sample 48 kHz frames
   directly into `win32-rt`'s CoreAudio output ring buffer.
 
-### CLI & tests
+### Tests
 ```sh
-cargo test -p wwise-audio --lib --target aarch64-apple-darwin
-# With Alan Wake 2 VFS enabled:
-cargo run --release -p wwise-audio --features northlight --bin aw2-audio -- validate --per-class 3
+(cd blood && for p in win32-audio win32-xaudio2 win32-fmod-openal-ext win32-dsound win32-bink2 wwise-format wwise-vorbis wwise-dsp wwise-engine; do
+  blood --db /tmp/aspf-audio-test test "packages/$p" || exit 1
+done)
 ```
 
 ---
 
-## 3. Alan Wake 2 Integration & Oracle Harness (`win32-rt/wwise-bridge`)
+## 3. Historical Alan Wake 2 `wwise-bridge` & Oracle Harness (`legacy-rust`)
+
+*(The bespoke `aw2-loader --audio-harness`, `wwise-audio` CLI, `tools/audio_harness.sh`, and
+`tools/audio_oracle.sh` are archived on `legacy-rust`. The standalone `tools/audio_dc_bank.py` and
+`tools/audio_dc_analyze.py` helpers remain active. Alan Wake 2 runs on universal `port-runner` over
+WASAPI.)*
 
 Alan Wake 2 statically links Wwise 2022.1.4 and exports 330 `AK::` symbols. `aw2-loader` supports
 switching modes via `AW2_AUDIO`:

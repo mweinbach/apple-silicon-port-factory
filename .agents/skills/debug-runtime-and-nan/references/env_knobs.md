@@ -30,7 +30,7 @@ If a bug:
 2. Reproduces under `PORT_JIT_FAST_NAN=0`, `PORT_JIT_LSE2_TRAP=0`, `PORT_JIT_STACK_TSO=1`, AND
 3. Passes offline single-threaded `x86-verify` with 0 mismatches,
 
-then **JIT and the Rust reference interpreter agree with each other while diverging from real
+then **JIT and the Blood reference interpreter agree with each other while diverging from real
 Windows x86-64 hardware**, or the bug is in host-call/Win32/multi-thread code! Run these 3 sharp
 discriminators immediately:
 1. **Check `MXCSR` / `FPCR` parity** (`ldmxcsr` `0x9FC0` FTZ|DAZ vs `0x1F80`) via `runtime-audit` +
@@ -48,13 +48,13 @@ discriminators immediately:
   - `range=mod:lo..hi` (or `ranges=mod1:lo..hi,mod2:lo..hi`) — RVA ranges forced through tracer
   - `watch=lo..hi` — memory watchpoint address range
   - `host=sym` — trace calls to a host symbol
-  - `dump_dir=DIR` — write pre/post CPU + `MXCSR` `snap_*.json` files for `cargo opsdb -- oracle`
+  - `dump_dir=DIR` — write pre/post CPU + `MXCSR` `snap_*.json` files for `tools/opsdb.sh oracle`
   - `log=FILE` — JSONL trace log
   - `stores=1` — also check floating-point memory stores for NaNs
   - `max=N` — stop dumping after `N` events
   - `armed=0|1` (or `on=0|1`) — start disarmed (`0`) for fast boot, arm mid-run via `nantrace on`!
 
-## 4. `PORT_CONTROL_DIR` Command Grammar (`crates/port-loader/src/live_ctl.rs`)
+## 4. `PORT_CONTROL_DIR` Command Grammar (`blood/packages/port-loader-diag/live_ctl.blood`)
 
 Set `PORT_CONTROL_DIR=/path/to/dir`; write commands atomically via `cmd.tmp` → rename to `cmd.txt`
 (polled on every `Present`; reads `<dir>/status.json` for frame count / elapsed time):

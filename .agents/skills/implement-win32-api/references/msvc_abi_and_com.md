@@ -1,4 +1,4 @@
-# MSVC x64 C++ ABI, COM Vtables & `win32-rt` Middleware Reference
+# MSVC x64 C++ ABI, COM Vtables & `win32-*` Middleware Reference
 
 Battle-tested lessons learned from binary-verifying retail Windows x64 DLLs (NvCloth 1.1.6,
 DirectStorage 1.2, DirectML, XAudio2/XAPO, FMOD Studio, D3DReflect, Bink2, XeSS, CLR/Mono).
@@ -23,10 +23,9 @@ DirectStorage 1.2, DirectML, XAudio2/XAPO, FMOD Studio, D3DReflect, Bink2, XeSS,
    - Example: `void setSolverFrequency(this, float)` puts `this` in `rcx` (slot 0) and `float` in
      **`xmm1`** (slot 1 — NOT `xmm0`!).
    - On `aarch64`, `extern "C" fn(*mut T, f32)` expects `f32` in **`s0`**, NOT `s1`!
-   - **Fix:** Wrap EVERY mixed int+float Win64 function in `win64_bridge!` + `bridge_entry!` (from
-     `crates/win32-rt/src/macros.rs`, exposed via `EXTRA_EXPORTS` or COM vtables), OR for pure-math
-     functions in `ucrt/math.rs` (`frexp`, `ldexp`, `scalbn`, `modf`), add `#[cfg(target_arch = "aarch64")]`
-     dummy GPR slot parameters so `rdx` (`x1`) and `xmm0` (`s0`/`d0`) align.
+   - **Fix:** Route EVERY mixed int+float Win64 function through the explicit Win64↔AAPCS64
+     marshaling in `port-wave-abi` / `win32-abi-core` / package-local `native/` trampolines (see
+     `blood/README.md` §7), never relying on implicit AAPCS64 float-register assignment.
 5. **MSVC virtual scalar deleting destructor.**
    - Slot 0 of a polymorphic C++ class is `virtual ~Class()`, whose MSVC x64 signature is
      `unsafe extern "win64" fn(this: *mut T, flags: u32) -> *mut T` (frees memory when `(flags & 1) != 0`).
@@ -45,38 +44,35 @@ DirectStorage 1.2, DirectML, XAudio2/XAPO, FMOD Studio, D3DReflect, Bink2, XeSS,
      on a `Condvar` until another thread calls `ResumeThread`, and use a lifecycle guard (`mark_exiting`)
      so exiting threads never leak Mach suspend counts.
 
-## 2. Fast-Path Dispatch Tables (`crates/win32-rt/src/lib.rs`)
+## 2. Fast-Path Dispatch & Builtin Tables (`blood/packages/port-dll-tables`, `port-runner`)
 
-JIT and static-AOT `lookup_call`/`lookup_jmp` bypass `jit_host_xfer` spills for two strictly
-**disjoint** tables in `crates/win32-rt/src/lib.rs`:
+JIT and static-AOT dispatch bypass full host-transfer spills for inline `APFT` fast thunks and
+pure-integer / pure-float-math leaf builtins registered via `port-dll-tables` and
+`port-builtin-pe`. Keep pure-integer leaves free of guest callbacks or unwinding, and preserve
+explicit float-slot alignment for pure-float math entries.
 
-- **`plain_builtin_fns()`**: Pure-integer leaf functions that **NEVER** invoke `call_guest8` or
-  throw/unwind (CRT string/mem/ctype `*_s`, RTTI helpers, pointer-taking float tests).
-- **`pure_float_math_fns()`**: Pure floating-point `ucrt::math` functions (any entry mixing ints
-  and floats MUST have `#[cfg(target_arch = "aarch64")]` dummy GPR slot alignment).
-
-Verify additions with:
+Verify tables & generators with:
 ```sh
-cargo test -p win32-rt --lib --target aarch64-apple-darwin -- plain_and_pure_math_tables_cover_crt_exports --test-threads=1
+for g in tools/gen_*.py; do python3 "$g" --check; done
 ```
 
-## 3. Native Middleware Builtins Already Implemented (`crates/win32-rt/src/misc/`)
+## 3. Native Middleware Builtins (`blood/packages/win32-*`)
 
-Before writing a new shim or assuming a DLL is a stub, check the real native runtimes already built:
+Before writing a new shim or assuming a DLL is a stub, check the native packages already built
+under `blood/packages/`:
 
-| Domain | Modules | Real Capability |
+| Domain | Blood Packages | Real Capability |
 |---|---|---|
-| **GPU Upscalers & Vendor** | `amd_fidelityfx_loader_dx12.rs`, `nvngx_dlss.rs`, `libxess.rs`, `libxess_dx11.rs`, `amd_ags_x64.rs` | MetalFX Temporal/Spatial/bilinear upscale (D3D12 & D3D11), honest refusal of FrameGen/RayRecon/DeepDVC, real Apple Silicon `AGSGPUInfo` |
-| **GPU Compute / Streaming / Shaders** | `dstorage.rs`, `directml.rs`, `d3dcompiler_47.rs`, `nri.rs`, `nrd.rs`, `opencl.rs` | GDeflate v1 + D3D12 CopyQueue uploads, CPU-backed D3D12 DirectML ops, pure-Rust `D3DReflect`/`D3DPreprocess` + DXC `D3DCompile`, D3D12 NRI, 7-shader DXIL NRD, macOS OpenCL framework |
-| **Video, 2D & Text** | `bink2w64.rs`, `mediadecoders_windowsdesktop.rs`, `mfplat.rs`, `dwrite.rs`, `d2d1.rs`, `msctf.rs`, `cohtml_icuuc.rs` | 80-export Bink2 + Bink Audio DCT/RDFT + `KB2v` VideoToolbox HEVC, Media Foundation buffers/samples/DXGI manager, DirectWrite + Direct2D software rasterizer, TSF (`CLSID_TF_ThreadMgr`), Apple `libicucore` |
-| **Audio** | `audio/`, `xaudio2_9redist.rs`, `fmod.rs`, `dsound.rs`, `openal32.rs`, `mmdevapi.rs`, `avrt.rs` | WASAPI render/capture/`ISpatialAudioClient`, XAudio2.9 + X3DAudio + live XAPO chains, FMOD Core + Studio `.bank`/`FSB5` live CoreAudio mixer, DirectSound 8, OpenAL 1.1 |
-| **Physics & Cloth** | `nvcloth_x64.rs` | Native ARM64 NvCloth 1.1.6 CPU solver (`PhysX3*` runs retail PE via ARM64 JIT) |
-| **.NET / Mono CLR** | `clr/{metadata,vm,mod}.rs`, `hostfxr.rs`, `coreclr.rs`, `mscoree.rs`, `mono_2_0_bdwgc.rs` | Host `dlopen` first, seamless pure-Rust ECMA-335 CLR/CIL interpreter fallback on macOS & iOS |
-| **Networking & Crypto** | `ws2_32.rs`, `secur32.rs`, `crypt32.rs`, `bcrypt.rs`, `wintrust.rs`, `winhttp.rs`, `libcurl.rs` | POSIX Winsock2, statically linked `rustls` Schannel TLS 1.2/1.3, CommonCrypto CNG AES/PBKDF2, CryptoAPI chains, PE Authenticode `WinVerifyTrust`, `rustls` WinHTTP & libcurl |
-| **Input & Platform** | `xinput1_4.rs`, `dinput8.rs`, `gameinput.rs`, `hid.rs`, `setupapi.rs`, `steam_api64.rs` | `GameController` + CoreHaptics, DirectInput 8, live `GameInput`, DualSense `IOHIDManager` + USB container pairing, native arm64 `steamclient.dylib` IPC |
+| **GPU Upscalers & Vendor** | `win32-gpu-vendor`, `cubin-metal`, `dlss45-metal` | MetalFX Temporal/Spatial/bilinear upscale (D3D12 & D3D11), PTX-to-MSL `cubin-metal` / `dlss45-metal`, real Apple Silicon `AGSGPUInfo` |
+| **GPU Compute / Streaming / Shaders** | `win32-gpu-vendor`, `win32-d3dcompiler`, `win32-d3dx*` | GDeflate v1 + D3D12 CopyQueue uploads, CPU-backed D3D12 DirectML ops, `D3DReflect`/`D3DPreprocess`, NRI/NRD, shaders (`tests/fixtures/win32-rt/nrd_shaders/`) |
+| **Video, 2D & Text** | `win32-bink2`, `bink2-codec`, `bink2-vt`, `win32-mf*`, `win32-d2d*`, `win32-msctf-ext`, `win32-icu-*` | Bink2 + Bink Audio + `KB2v` VideoToolbox HEVC, Media Foundation, DirectWrite + Direct2D, TSF (`CLSID_TF_ThreadMgr`), ICU |
+| **Audio** | `win32-audio`, `win32-xaudio2`, `win32-fmod-openal-ext`, `win32-dsound`, `win32-winmm*` | WASAPI render/capture/`ISpatialAudioClient`, XAudio2.9 + X3DAudio + live XAPO chains, FMOD Core + Studio `.bank`/`FSB5` live CoreAudio mixer, DirectSound 8, OpenAL 1.1 |
+| **Physics & Cloth** | `win32-t3-gaming-*` / `win32-system-misc` | Native NvCloth solver (`PhysX3*` runs retail PE via ARM64 JIT) |
+| **.NET / Mono CLR** | `win32-mscoree-*`, `win32-mscorwks-*`, `win32-t3-dotnet-aux` | Host/ECMA-335 CLR/CIL interpreter fallback |
+| **Networking & Crypto** | `win32-ws2`, `win32-net`, `win32-bcrypt*`, `win32-crypt32*`, `win32-crypt-extra`, `win32-wintrust-ext`, `win32-winhttp-ext`, `win32-wininet-ext` | POSIX Winsock2, Apple `CryptoKit` (`blood/native/cryptokit/`), `CommonCrypto`, `Security.framework`, and `Network.framework` (never unaudited `std.crypto`/`pkg/tls`!) |
+| **Input & Platform** | `win32-input`, `win32-dinput`, `win32-setupapi*`, `win32-steam`, `win32-eos`, `win32-pspc` | `GameController` + CoreHaptics, DirectInput 8, live `GameInput`, DualSense `IOHIDManager` + USB container pairing, Steam / EOS / PSPC SDK shims |
 
-## 4. Rust 2024 & Multi-Target Hygiene
-- Avoid `dangerous_implicit_autorefs` (`(*ptr).field.method()` → `(&mut (*ptr).field).method()`)
-  and `static mut` references (`rustc 1.97+` enforces these).
-- Always check `aarch64-apple-darwin`, `aarch64-apple-ios`, and `x86_64-apple-darwin` compilation
-  with `-D warnings` clean on files you touch.
+## 4. Blood `0.0.25` Hygiene
+- Run `blood --db <isolated> lint` (separate DB from `blood test`) with `0` warnings on touched files.
+- Keep `blood/packages/win32-*/` free of Metal/`port-metal4`/`objc2`, unique in top-byte handle
+  tags, and annotated with `LGPL-2.1-or-later` headers when ported from Wine (`scripts/audit_repo_hygiene.sh`).

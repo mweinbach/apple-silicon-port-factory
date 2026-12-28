@@ -8,6 +8,11 @@ yielding the combined workspace SPDX expression `(MIT OR Apache-2.0) AND LGPL-2.
 This file documents embedded/ported third-party code, third-party data, and optional external
 tool integrations.
 
+> **Path note (Rust → Blood cutover):** The active runtime lives in Blood `0.0.25` packages under
+> `blood/packages/`. Historical `crates/` provenance paths below refer to the archived legacy Rust
+> workspace preserved on the deletion-protected `legacy-rust` branch (`archive/legacy-rust` tag),
+> alongside the corresponding active Blood ports under `blood/packages/`.
+
 ## Embedded and Ported Third-Party Code
 
 ### Wine 11.23 and 12.0-rc2 (ported and adapted Windows API and NT implementations)

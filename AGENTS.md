@@ -4,15 +4,21 @@ This repo (**Apple Silicon Port Factory**) is an **experimental** native Apple S
 (`aarch64-apple-darwin` / `aarch64-apple-ios`) porting runtime and research toolkit for running
 **legitimate Windows x86-64 games that you already legally own**. It loads user-supplied Windows
 `.exe` and `.dll` files, translates x86-64 machine code into ARM64, handles Win32/CRT/COM calls in
-Rust, converts shaders to Metal, and renders on Metal 4 with **no Wine, CrossOver, or D3DMetal at
-runtime**.
+**Blood `0.0.25`** (plus small package-local C/ObjC/ARM64-ASM shims), converts shaders to Metal,
+and renders on Metal 4 with **no Wine, CrossOver, or D3DMetal at runtime**.
 
 It started as an Alan Wake 2 port and grew into a general-purpose, single-repo runtime (zero git
-submodules; `db/` catalogs are plain text, with only the large Alan Wake 2 analysis tables in Git
-LFS). The universal engine lives under `crates/`; everything
-specific to a single game lives under `games/<id>/` (including `games/overwatch/`,
-`games/alan-wake-2/`, and starter template `games/_template/game.toml`). Nothing in this repo
-distributes game binaries or assets.
+submodules; `db/` catalogs are plain text). **Blood `0.0.25` under `blood/` (`317` packages, kept
+in place under `blood/`) is the sole active runtime.** The legacy Rust workspace (`crates/`,
+`games/alan-wake-2/crates/`, Rust-only tooling, and the large Alan Wake 2 Git LFS analysis tables)
+is archived on the deletion-protected `legacy-rust` branch and `archive/legacy-rust` tag.
+
+Everything specific to a single game lives in declarative `games/<id>/game.toml` manifests
+(including `games/overwatch/`, `games/alan-wake-2/`, `games/spider-man-2/`, and starter template
+`games/_template/game.toml`). Nothing in this repo distributes game binaries or assets.
+
+*(Note: `GEMINI.md` and `CLAUDE.md` are symlinks to `AGENTS.md`. Always edit `AGENTS.md` in place
+and never unlink or replace those symlinks.)*
 
 ---
 
@@ -20,29 +26,38 @@ distributes game binaries or assets.
 
 When you run `port-runner` on a Windows `.exe`, five layers do the work:
 
-1. **PE loading (`crates/pe-image`, `crates/port-loader`)** — Maps the `.exe` and its non-builtin
-   DLLs into memory, applies relocations, sets up static TLS, and synthesizes minimal fake PE
-   headers/export tables for our builtin DLLs (some middleware walks PE export directories by hand
-   instead of calling `GetProcAddress`).
-2. **CPU execution (`crates/x86-runtime`)** — Translates guest x86-64 code into ARM64/NEON blocks
-   via an `iced-x86` decoder, block JIT, and persistent `.aot` cache on disk (`--prewarm-aot`
-   compiles blocks ahead of time). Handles Win64 ↔ AAPCS64 calls, `VA_DISPATCH`, and MSVC
-   FH4/SEH exceptions.
-3. **Win32 & OS layer (`crates/win32-rt`)** — Implements Windows and middleware DLL exports ([catalog totals](docs/STATUS.md#catalog-totals))
-   directly on macOS primitives: Mach/POSIX threads and waits, AppKit windows and HID/
-   GameController input, CoreAudio for WASAPI, a `~/Translator` virtual `C:\` filesystem, plus
-   Direct3D 12, Direct3D 11, and Vulkan entry points.
-4. **Shaders (`crates/dxil-metal`)** — Defaults to `PORT_SHADER_COMPILER=native` for macOS
-   and iOS builds. NativeDxil, NativeDxbc and NativeSm13 lower supported Direct3D shaders.
-   Naga handles portable SPIR-V, WGSL and GLSL. Build libraries with Xcode’s Metal tools.
-   Keep unsupported inputs visible and preserve the producer in sealed caches.
-5. **GPU execution (`crates/d3d12-metal`)** — Drives Metal 4 directly: command queues/lists,
-   residency sets, descriptor tables, mesh shaders, DXR 1.1 ray tracing, GPU indirect command
-   buffers, and `MTL4FXSpatialScaler` MetalFX upscaling.
+1. **PE loading (`blood/packages/pe-image`, `port-mapper`, `port-builtin-pe`, `port-runner`, `port-runner-cli`)** —
+   Maps the `.exe` and its non-builtin DLLs into memory, applies relocations, sets up static TLS,
+   and synthesizes minimal fake PE headers/export tables for our builtin DLLs (some middleware walks
+   PE export directories by hand instead of calling `GetProcAddress`). `port-runner` and
+   `port-ios-host` stay `.Process`-free for iOS sandbox safety; `port-runner-cli` wraps
+   `port-runner` on macOS for async `xcrun metal`/`metallib` compilation and `CreateProcess`.
+2. **CPU execution (`blood/packages/x86-*`, `a64-encode`, `aot-format`, `port-guest-mem`, `port-signals`)** —
+   Translates guest x86-64 code into ARM64/NEON blocks via the decoder, interpreter, block JIT,
+   and persistent `.aot` cache on disk (`--prewarm-aot` compiles blocks ahead of time). Handles
+   Win64 ↔ AAPCS64 calls, `VA_DISPATCH`, and MSVC FH4/SEH exceptions.
+3. **Win32 & OS layer (`blood/packages/win32-*`, `232` packages incl. `19` Stage-3 `staticlib` domain shards `win32-shard-*`)** —
+   Implements Windows and middleware DLL exports ([catalog totals](docs/STATUS.md#catalog-totals))
+   directly on macOS/iOS primitives: Mach/POSIX threads and waits, AppKit/UIKit windows and HID/
+   GameController input, CoreAudio for WASAPI, Apple `CryptoKit` (`blood/native/cryptokit/`) /
+   `Security.framework` / `CommonCrypto` for crypto and TLS, a `~/Translator` virtual `C:\`
+   filesystem, plus Direct3D 12, Direct3D 11, Direct3D 10/9, OpenGL, and Vulkan entry points.
+4. **Shaders (`blood/packages/dxil-*`, `dxbc-core`, `hlsl-dxbc`, `llvm-bitcode`, `native-{dxil,dxbc,sm13}`, `spirv-{decode,msl}`, `shader-*`, `pso-manifest`)** —
+   Defaults to `PORT_SHADER_COMPILER=native` for macOS and iOS builds. `native-dxil`, `native-dxbc`,
+   and `native-sm13` lower supported Direct3D shaders in-process; `spirv-decode` / `spirv-msl`
+   handle SPIR-V. Libraries build with Xcode's `metal` and `metallib` tools. Keep unsupported inputs
+   visible and preserve the producer in sealed caches (do **not** rename `KeyHasher` cache domain
+   tags containing legacy crate names in `shader-types` or `pso-manifest`).
+5. **GPU execution (`blood/packages/metal-core`, `port-metal4`, `d3d12-*`, `vulkan-*`, `opengl-metal`, `sm13-metal`, `cubin-metal`, `dlss45-metal`)** —
+   Drives Metal 4 directly: command queues/lists, residency sets, descriptor tables, mesh shaders,
+   geometry shader emulation, inline ray query (`create_raytracing_pipeline()` remains
+   `NotImplemented`), GPU indirect command buffers, `MTL4FXSpatialScaler` /
+   `MTL4FXTemporalScaler` MetalFX upscaling, and PTX-to-MSL `cubin-metal` / `dlss45-metal`.
 
-Per-game overrides sit on top of this stack. Most games only need a declarative `games/<id>/game.toml`
-manifest (see `games/overwatch/game.toml`). Alan Wake 2 also has an optional bespoke decompilation
-target (`games/alan-wake-2/`, enabled via `port-loader --features aw2 --bin aw2-loader`).
+Per-game overrides sit on top of this stack via declarative `games/<id>/game.toml` manifests
+(see `games/overwatch/game.toml`, `games/alan-wake-2/game.toml`, `games/spider-man-2/game.toml`).
+Alan Wake 2 runs on the universal `port-runner`; the legacy bespoke `aw2-game` decompilation and
+`aw2-data` crates live on `legacy-rust`.
 
 ---
 
@@ -50,26 +65,24 @@ target (`games/alan-wake-2/`, enabled via `port-loader --features aw2 --bin aw2-
 
 Read these before changing code. Every rule here comes from something that actually broke.
 
-1. **Keep `crates/` completely game-agnostic.**
+1. **Keep `blood/packages/` completely game-agnostic.**
    Never put game-specific virtual addresses, hardcoded game names, autoplay bots, or engine-specific
-   asset parsers in `crates/`. Configure per-game behavior through `TargetManifest` (`game.toml`),
-   `win32_rt::config::AppConfig`, `DllRegistry`/`ComRegistry`, `x86_runtime::hooks`, or middleware
-   hook traits (`CohtmlViewHook`, `CompletionTaskHook`, `PresentHook`). All Alan Wake 2 code lives
-   under `games/alan-wake-2/`.
+   asset parsers in `blood/packages/` (outside the catalog metadata in `factory-catalogs`).
+   Configure per-game behavior through `port-manifest` (`game.toml`), runtime config/knobs, or
+   universal registry/hook interfaces.
 
-2. **Never import `objc2-metal` in `win32-rt`.**
-   All Metal 4 calls belong inside `metal-core` (shared primitives), the API backend crates
-   (`d3d12-metal`, `vulkan-metal`, `opengl-metal`, `sm13-metal`), and `dxil-metal` (PSO archives).
-   Even D3D11 runs through `d3d12-metal`'s safe Rust types, and `vulkan-1.dll` defaults to
-   `vulkan-metal` (with optional `PORT_VULKAN_BACKEND=moltenvk` / `PORT_VULKAN_DYLIB`).
-   Keeping Metal behind those crates stops COM shims from turning into a tangle of raw Objective-C
-   calls.
+2. **Never use Metal or `objc2` in `blood/packages/win32-*`.**
+   All Metal 4 calls belong inside `port-metal4` / `metal-core` (shared primitives), the API backend
+   packages (`d3d12-*`, `vulkan-*`, `opengl-metal`, `sm13-metal`), and `shader-cache` /
+   `pso-manifest` (PSO archives). Even D3D11 runs through `d3d12-*`'s backend types, and
+   `vulkan-1.dll` defaults to `vulkan-*` (with optional `PORT_VULKAN_BACKEND=moltenvk` /
+   `PORT_VULKAN_DYLIB`). Enforced by `scripts/audit_repo_hygiene.sh` `[8/10]`.
 
 3. **Be honest about stubs, errors, and test results.**
    Never fake success, silently `memcpy` past an unimplemented API, fabricate telemetry, or inflate
-   coverage numbers. If an API isn't implemented yet, log it through `stub!` / `failing!` and return
-   the documented Windows failure code. Never claim a fix works without running the relevant build
-   or test and reporting what actually happened.
+   coverage numbers. If an API isn't implemented yet, report it honestly and return the documented
+   Windows failure code. Never claim a fix works without running the relevant build or test and
+   reporting what actually happened.
 
 4. **Never write mutable data to executable pages.**
    ARM64 enforces W^X and kills the process; Rosetta treats writes to code pages as self-modifying
@@ -77,19 +90,21 @@ Read these before changing code. Every rule here comes from something that actua
    Keep JIT/AOT code pages strictly separate from RW data, counters, and vtables.
 
 5. **Assume all guest memory is unaligned.**
-   x86-64 doesn't care if a `u64` sits at a 4-byte offset or a `u16` sits at an odd address. Rust
-   does, and debug builds abort on misaligned typed derefs. Always read and write guest memory via
-   `exe::rd::<T>`, `exe::wr::<T>`, `ptr::read_unaligned` / `write_unaligned`, or `#[repr(C, packed)]`.
+   x86-64 doesn't care if a `u64` sits at a 4-byte offset or a `u16` sits at an odd address. Always
+   read and write guest memory through unaligned-safe helpers (`port-guest-mem` / `port-bytes`, or
+   `memcpy` in C shims). Note: in Blood `0.0.25`, `@repr(C, nopad)` asserts zero padding and does
+   **not** pack fields.
 
 6. **Never stub out shipping decompressors or swap game shaders.**
    Let real compression DLLs (`oo2core_*`, `zstd`, `lz4` when shipped) run through the ARM64 JIT
    unless you have a real, tested native implementation. Never substitute game shaders, and keep
    engine-specific GPU barrier shortcuts (like `AW2_IB_BINDLESS_WAR`) **OFF by default**.
 
-7. **Every line of decompiled game code must trace to the binary.**
-   In `games/alan-wake-2/crates/aw2-game`, never guess behavior or copy from old prototypes without
-   re-verifying. Check the original disassembly/Ghidra output and prove parity with a differential
-   test against the x86-64 oracle.
+7. **Never use unaudited Blood crypto/TLS packages in production paths.**
+   Per `blood/README.md`, never use `pkg/tls`, `std.crypto`, `std.hash` BLAKE3, or
+   `pkg/{bls,jwt,kzg,merkle,secp256k1}` for Schannel, certificate validation, or production crypto.
+   Use Apple `CommonCrypto`, `arc4random_buf`, `blood/native/cryptokit/`, `Security.framework`, and
+   `Network.framework`.
 
 8. **Never commit game files, `.app` bundles, or personal machine paths.**
    No `.exe`, `.dll`, `.rmdblob`, `.rmdtoc`, `.binrfx`, `.bnk`, `.wem`, `.bk2`, `*.app/`, Steam HTML
@@ -103,106 +118,117 @@ Use this lookup table before you create or edit a file:
 
 | Problem or task | Where it goes |
 |---|---|
-| Missing or broken Win32/CRT/COM/middleware export (`UNIMPLEMENTED foo.dll!Bar`) | `crates/win32-rt/src/` (then run `cargo opsdb -- win32-sync`) |
-| Windowing, AppKit, mouse/keyboard/raw input, XInput, DualSense HID | `crates/win32-rt/src/user32/`, `macos/`, `misc/{xinput1_4,hid,setupapi}.rs` |
-| WASAPI / CoreAudio / `mmdevapi` / `avrt` | `crates/win32-rt/src/audio/`, `misc/{mmdevapi,avrt}.rs` |
-| Shared Metal 4 device, residency set, lifecycle, `SharedEvent`, PSO cache, recipe hooks | `crates/metal-core/` |
-| Direct3D 12 COM shim vs Metal 4 implementation | COM vtables in `crates/win32-rt/src/d3d12/`; Metal 4 + MetalFX in `crates/d3d12-metal/` |
-| Direct3D 11.0/11.1 runtime | `crates/win32-rt/src/d3d11/` (backed by `d3d12-metal` + `dxil-metal`) |
-| Direct3D 8/9 SM 1–3 & desktop OpenGL backends | `crates/sm13-metal/` and `crates/opengl-metal/` (backed by `metal-core` + `dxil-metal`) |
-| Vulkan runtime & `VK_KHR_win32_surface` bridge | Native Metal 4 runtime in `crates/vulkan-metal/`; Win64 bridge in `crates/win32-rt/src/misc/vulkan_1.rs` |
-| Shader translation (DXIL, FXC SM 4/5, SPIR-V, WGSL) or PSO cache | `crates/dxil-metal/` |
-| x86-64 decoder, ARM64/NEON block JIT, `.aot` cache, FH4/SEH unwinding | `crates/x86-runtime/` |
-| PE32+ / .NET metadata parsing | `crates/pe-image/` |
-| Win64 ↔ AAPCS64 proc-macro ABI shims | `crates/win64-abi/` |
-| Universal Wwise 2022.1 `.bnk`/`.wem` parser, Vorbis decoder, DSP engine | `crates/wwise-audio/` |
-| Universal runner CLI (`port-runner`), `game.toml` loading, PE mapping | `crates/port-loader/` |
-| Ops DB, Win32 DB, PE scanner, `aot-prewarm`, Steam `.app` bundler | `crates/port-factory/` (`cargo opsdb`) |
-| Offline D3D12 trace inspector & Metal 4 replay | `crates/d3d12-replay/` |
-| Adding a new game target | `games/<id>/game.toml` (start declarative; don't add Rust crates unless truly needed) |
-| Alan Wake 2 decomp, lifted shards, Northlight VFS, AW2 hooks/perf logs | `games/alan-wake-2/` |
+| Missing or broken Win32/CRT/COM/middleware export (`UNIMPLEMENTED foo.dll!Bar`) | `blood/packages/win32-*/` (shared base `win32-rt-base`, `win32-abi-core`; sharded W2–W5 leaves feed `win32-shard-*` via `blood/data/win32_shards.json` and `tools/gen_win32_shards.py`) |
+| Windowing, AppKit/UIKit, mouse/keyboard/raw input, XInput, DualSense HID | `blood/packages/win32-window/`, `win32-user32-*`, `win32-win32u-*`, `win32-input/`, `win32-dinput/`, `win32-setupapi*`, `win32-imm32-ext/`, `win32-msctf-ext/` |
+| WASAPI / CoreAudio / XAudio2 / FMOD / DirectSound / Bink2 | `blood/packages/win32-audio/`, `win32-xaudio2/`, `win32-fmod-openal-ext/`, `win32-dsound/`, `win32-bink2/`, `win32-winmm*` |
+| Shared Metal 4 device, residency set, lifecycle, `SharedEvent`, PSO cache | `blood/packages/port-metal4/`, `blood/packages/metal-core/` |
+| Direct3D 12 COM shim vs Metal 4 implementation | COM vtables in `blood/packages/win32-d3d12-com/`, `win32-dxgi/`; Metal 4 + MetalFX in `blood/packages/d3d12-{types,resources,pipeline,cmdlist,extras}/`, `cubin-metal/`, `dlss45-metal/` |
+| Direct3D 10/11 runtimes & shader compiler DLL | `blood/packages/win32-d3d10/`, `win32-d3d11/`, `win32-d3dcompiler/`, `win32-d3dx*` (backed by `d3d12-*` + `shader-hub`) |
+| Direct3D 8/9 SM 1–3 & desktop OpenGL backends | `blood/packages/sm13-metal/`, `win32-d3d9/`, `opengl-metal/`, `win32-opengl32/` (backed by `metal-core` + `native-sm13`) |
+| Vulkan runtime & `VK_KHR_win32_surface` bridge | Native Metal 4 runtime in `blood/packages/vulkan-{types,resources,pipeline,ext,shader-hub}/`; Win64 bridge in `blood/packages/win32-vulkan*`, `win32-winevulkan/`; MoltenVK scripts in `tools/moltenvk/` |
+| Shader translation (DXIL, FXC SM 4/5, SM 1–3, SPIR-V) or PSO cache | `blood/packages/llvm-bitcode/`, `dxil-{parse,bind,opt,emit,ray,stages,wave}/`, `dxbc-core/`, `hlsl-dxbc/`, `native-{dxil,dxbc,sm13}/`, `spirv-{decode,msl}/`, `shader-{types,cache,hub,tools}/`, `pso-manifest/` |
+| x86-64 decoder, ARM64/NEON block JIT, `.aot` cache, FH4/SEH unwinding | `blood/packages/x86-{cpu,decode-mini,decode-ext,ir,interp,x87-sse,avx,avx512,jit,jit-exec,jit-ext,exec,eh,aot-cache,audit,verify}/`, `a64-encode/`, `aot-format/`, `port-signals/` |
+| PE32+ / .NET metadata parsing, mapping, builtin PE synthesis | `blood/packages/pe-image/`, `port-mapper/`, `port-builtin-pe/`, `port-dll-tables/` |
+| Guest memory & Win64 ↔ AAPCS64 wave ABI | `blood/packages/port-guest-mem/`, `port-bytes/`, `port-wave-abi/`, `port-zlib/` |
+| Universal Wwise 2022.1 `.bnk`/`.wem` parser, Vorbis decoder, DSP engine | `blood/packages/wwise-{format,vorbis,dsp,engine}/` |
+| Manifests, API sets, forwarders, runtime knobs | `blood/packages/port-manifest/`, `blood/data/{versioned_forwards.tsv,win32_shards.json}` |
+| Universal runner (`port-runner`), macOS CLI, diagnostics, iOS host library | `blood/packages/port-runner/`, `port-runner-cli/`, `port-loader-diag/`, `port-ios-host/` |
+| Factory CLI, Ops/Win32 catalogs, doctor, PE scanner, `aot-prewarm`, bundlers | `blood/packages/port-factory/`, `factory-{catalogs,doctor,bundle,ios-sign,json,report,store}/` (`tools/opsdb.sh`) |
+| Offline D3D12 trace inspector & Metal 4 replay | `blood/packages/d3d12-replay/`, `blood/packages/trace-format/` |
+| Apple CryptoKit bridge & Swift UI / iOS hosts | `blood/native/cryptokit/`, `macos/ASPF/`, `ios/PortHost/` |
+| Shader fixtures & Windows guest C/C++ corpus | `tests/fixtures/`, `tests/guest-corpus/` (driven by `tools/blood_guest_corpus.py`) |
+| Adding a new game target | `games/<id>/game.toml` (declarative; see `games/_template/game.toml`) |
 
 ---
 
-## Fast build, run, and test commands
+## Blood `0.0.25` build, run, and test commands
 
-The default universal runner (`port-runner`) builds without compiling the Alan Wake 2 shards. Stay on `port-runner` and `cargo factory-test` unless
-you are explicitly working on Alan Wake 2.
+The Blood `0.0.25` workspace lives under `blood/` (`317` packages; see
+[`blood/README.md`](blood/README.md) and [`blood/workspace.blood`](blood/workspace.blood)).
+Run `blood` commands **from `blood/`** (never inside `blood/packages/<name>`). Run `blood guide`
+for syntax and laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all
+topics.
+
+**Critical `BLOOD_DB` isolation rules (`blood 0.0.25`):**
+- Always pass a dedicated `--db <isolated>` (or `BLOOD_DB`) per checkout/worker and per build
+  profile. **Never reuse a `BLOOD_DB` across worktrees** or run concurrent `blood` invocations
+  against the same store (aborts with exit `2`).
+- **Never run `blood test` in the same `BLOOD_DB` after `blood lint`**, and never mix `--release`
+  with `--release --opt s --lto off` in one DB (can stall or trigger a retired-K2 refusal in
+  `0.0.25`).
+- Run strictly **one `packages/<name>` per `blood test` invocation** (workspace-wide
+  `blood test --list` hangs and multi-package cohorts cause `memo.a` bloat).
+- Never commit `.blood/` stores or `blood/packages/port-runner/prebuilt/` archives.
 
 ```sh
-# Build & run the universal runner
-cargo runner-build
-cargo runner -- --manifest games/overwatch/game.toml --game-dir /path/to/Overwatch
-cargo runner -- --pe /path/to/any.exe --prewarm-aot          # offline ARM64 .aot block precompile
-cargo runner -- --pe /path/to/any.exe --ops-report --no-run  # audit instructions + unresolved imports
+# Build & run the universal macOS runner (stages 19 Win32 domain shards + CryptoKit; ~50.7 GiB peak RSS)
+scripts/build_port_runner.sh --release --db /tmp/aspf-runner-db -o out/port-runner
+./out/port-runner --manifest games/overwatch/game.toml --game-dir /path/to/Overwatch --prewarm-aot
+./out/port-runner --manifest games/overwatch/game.toml --game-dir /path/to/Overwatch
+./out/port-runner --pe /path/to/any.exe --ops-report --no-run  # audit instructions + unresolved imports
 
-# Fast test suites (always pass --test-threads=1 for win32-rt / factory-test)
-cargo factory-test -- --test-threads=1
-cargo test -p d3d12-metal --lib --target aarch64-apple-darwin -- --test-threads=1
-cargo test -p win32-rt --lib --target aarch64-apple-darwin -- d3d11 misc::vulkan_1 --test-threads=1
+# Build iOS ARM64 staticlibs (libport_ios_host_ios.a + libaspf_cryptokit.a; ~60.4 GiB peak RSS)
+scripts/build_ios_staticlibs.sh --core --core-pkg port-ios-host --target ios-arm64 --opt s
 
-# Factory CLI (crates/port-factory) & Diagnostic Toolkit
-cargo opsdb -- stats
-cargo opsdb -- win32-sync
-cargo opsdb -- win32-audit /path/to/game/
-cargo opsdb -- runtime-audit /path/to/game/        # static MXCSR/x87/AVX-narrow/sync/RWX hazard scan
-cargo opsdb -- verify-x86 /path/to/game/ --oracle  # offline 4-tier diff verify + Rosetta 2 oracle
-cargo opsdb -- aot-prewarm /path/to/game.exe
-cargo opsdb -- scan /path/to/game/ --record
+# Check, lint, and test from blood/ (separate isolated DBs!)
+(cd blood && blood --db /tmp/aspf-check-db check --all-errors)          # ~18.6 GiB peak RSS
+(cd blood && blood --db /tmp/aspf-lint-db lint packages/<name>/file.blood)
+(cd blood && blood --db /tmp/aspf-test-db test packages/port-manifest)  # one package per call
+(cd blood && blood --db /tmp/aspf-test-db test packages/port-factory)
+# For packages/port-runner tests, stage shards first and filter to one test with -k (~20–49 GiB RSS):
+(cd blood && blood --db /tmp/aspf-rtest-db test packages/port-runner --release --timeout 300 -k 'tier1')
 
-# Alan Wake 2 full target (links aw2-game shards + Wwise native bridge)
-cargo loader-build
-cargo loader -- --game-dir "$AW2_GAME_DIR"
-cargo check -p aw2-game --no-default-features --target aarch64-apple-darwin  # fast check of ns/ (~12s)
-cargo data status
-tools/fndb.sh report
+# Factory CLI (blood/packages/port-factory) & Diagnostic Toolkit (~5.5 GiB RSS to build)
+(cd blood && blood --db /tmp/aspf-pf-db build port_factory.main --release --opt s -o ../out/port-factory)
+export PORT_FACTORY="$PWD/out/port-factory"
+tools/opsdb.sh stats
+tools/opsdb.sh doctor --repo .
+tools/opsdb.sh win32-audit /path/to/game/
+tools/opsdb.sh runtime-audit /path/to/game/        # static MXCSR/x87/AVX-narrow/sync/RWX hazard scan
+tools/opsdb.sh verify-x86 /path/to/game/ --oracle  # offline 4-tier diff verify + Rosetta 2 oracle
+tools/opsdb.sh aot-prewarm /path/to/game.exe
+tools/opsdb.sh scan /path/to/game/ --record
 
-# Legacy Rosetta 2 x86_64 build (kept for differential testing)
-cargo rosetta-build
-cargo hybrid-test
+# Build offline D3D12 replay CLI (~5.1 GiB RSS)
+(cd blood && blood --db /tmp/aspf-replay-db build d3d12_replay.main --release --opt s -o ../out/d3d12-replay)
+
+# Generators, hygiene, and macOS SwiftUI host tests
+for g in tools/gen_*.py; do python3 "$g" --check; done
+bash scripts/audit_repo_hygiene.sh
+swift test --package-path macos/ASPF
+
+# Alan Wake 2 (universal runner; bespoke aw2-game/aw2-data archived on legacy-rust)
+./out/port-runner --manifest games/alan-wake-2/game.toml --game-dir "$AW2_GAME_DIR"
 ```
 
 Key host paths and env vars:
 - **Shader tooling** uses `metal` and `metallib`. Neither Apple MSC nor DXILConv is required.
   `PORT_SHADER_COMPILER=msc` and `prefer-native` explicitly opt into reference tooling on macOS.
-  Build the optional worker with `cargo build --release -p dxil-metal --bin dxil-metald`.
+  On macOS, `port-runner-cli` drives an async `xcrun metal`/`metallib` pool (the legacy
+  `dxil-metald` daemon was retired to `legacy-rust`).
 - **Virtual Windows root (`C:\`)**: `~/Translator` (`TRANSLATOR_HOME` or `AW2_DRIVE_C`).
 - **AOT block cache**: `~/Library/Caches/port-factory/aot` (`PORT_AOT_DIR`, fallback `AW2_DLL_AOT_DIR`).
-- **Primary env prefix**: use `PORT_*` for new knobs (`PORT_METALFX=0`, `PORT_D3D11=0`, `PORT_AOT_DIR`, `PORT_HEADLESS=1`, `PORT_MANIFEST`, `PORT_GAME_DIR`). Legacy `AW2_*` aliases still work where kept for compatibility.
-
-### Blood packages
-
-The incremental Blood `0.0.25` rewrite workspace lives under `blood/` (`317` packages; see
-[`blood/README.md`](blood/README.md) and [`blood/workspace.blood`](blood/workspace.blood) for
-layout, `BLOOD_DB` store isolation, and FFI rules). Blood packages use `package.blood` /
-`workspace.blood` manifests alongside `.blood` source files (the local `.blood/` compiler store and
-native build objects are gitignored):
-
-- Run `blood guide` for syntax and laws, `blood guide std` for typed stdlib signatures, and
-  `blood guide list` for all topics.
-- Run `blood check` and `blood test packages/<name>` after edits from `blood/` with an isolated
-  `BLOOD_DB` per checkout (one `packages/<name>` per invocation; pass `-k` for a single
-  `packages/port-runner` test, and use `scripts/build_port_runner.sh` /
-  `scripts/build_ios_staticlibs.sh` for runner and iOS builds).
-- Run `blood check`, `blood lint`, and `blood build` as the finish gate for Blood changes.
+- **Primary env prefix**: use `PORT_*` for new knobs (`PORT_METALFX=0`, `PORT_D3D11=0`, `PORT_AOT_DIR`, `PORT_HEADLESS=1`, `PORT_MANIFEST`, `PORT_GAME_DIR`). Legacy `AW2_*` aliases (including `AW2_GAME_DIR`) still work where kept for compatibility.
 
 ---
 
 ## Repo gotchas (save yourself an hour)
 
-- **`win32-rt/build.rs` stops at the first `#[cfg(test)]`.**
-  The export scanner splits every source file on the first `#[cfg(test)]` token. If you put a
-  `#[cfg(test)]` helper above an `extern "win64"` export, every export below it silently disappears
-  from the DLL table. Keep `#[cfg(test)]` modules at the bottom of the file.
-- **Always run `win32-rt` audio tests with `-- --test-threads=1`.**
-  CoreAudio / `akrec` tests share process-global audio state and deadlock under Rust's default
-  parallel test runner.
-- **Sync `db/win32_apis.tsv` whenever you add or move `win32-rt` exports.**
-  Run `cargo opsdb -- win32-sync` and commit the updated TSV alongside your Rust change.
-- **Avoid building `aw2-loader` unless you touched AW2.**
-  `aw2-game` links hundreds of generated shard files. For universal changes, build `port-runner`
-  (`cargo runner-build`) and run `cargo check -p aw2-game --no-default-features` if you changed a
-  shared trait or signature in `x86-runtime` or `win32-rt`.
+- **Isolate `BLOOD_DB` and keep `blood test` sequential.**
+  Never reuse a `BLOOD_DB` across worktrees, never run `blood test` in the same DB after
+  `blood lint`, never mix `--release` and `--release --opt s --lto off` in one DB, and pass only
+  one `packages/<name>` per `blood test` call.
+- **Do not run `blood` inside `blood/packages/<name>`.**
+  When `BLOOD_DB` is unset, `blood 0.0.25` writes `.blood/` into CWD instead of `blood/.blood/`.
+- **Do not edit `blood/packages/port-runner/prebuilt/` or rename cache hash domain tags.**
+  The 19 shard archives under `prebuilt/` are gitignored build outputs from
+  `scripts/build_port_runner.sh`. Keep `"dxil-metal/compile/v1"`,
+  `"dxil-metal/pso-manifest-digest/v1"`, and `"port-factory/vulkan-program/v1"` unchanged in
+  `shader-types` and `pso-manifest` so on-disk `.metallib`/PSO caches stay valid.
+- **Catalog sync after the Rust cutover.**
+  `db/win32_apis.tsv` is the canonical catalog and `db/isa_coverage.tsv` exhaustive `iced_x86`
+  regeneration is frozen from `legacy-rust`. Keep `tools/opsdb.sh doctor --repo .` and
+  `for g in tools/gen_*.py; do python3 "$g" --check; done` green.
 - **Zsh `$path` trap.**
   The shell is zsh, where lowercase `path` is tied to `$PATH`. Never write `path=...` in shell
   commands.
@@ -210,8 +236,8 @@ native build objects are gitignored):
   Launching an x86-64 binary directly under lldb can wedge Apple's `oahd` daemon machine-wide. Use
   `tools/lldb.sh`, which attaches by PID after the image is mapped.
 - **Read the actual code before trusting old comments or memos.**
-  `docs/design/` contains historical design notes from earlier phases.
-  Treat current source files and tests as the source of truth.
+  `docs/design/` contains historical design notes referencing pre-cutover `crates/` paths archived
+  on `legacy-rust`. Treat current `blood/packages/` sources and tests as the source of truth.
 
 ---
 
@@ -222,52 +248,45 @@ Detailed step-by-step runbooks live in `.agents/skills/`:
 | Skill | When to use it |
 |---|---|
 | `bring-up-game` | Auditing a new Windows game, writing `games/<id>/game.toml`, prewarming `.aot`, and triaging boot blockers |
-| `implement-win32-api` | Implementing or fixing Win32, CRT, COM, or middleware exports in `crates/win32-rt` |
-| `implement-x86-op` | Adding, promoting, or fixing x86-64 → ARM64/NEON instructions in `crates/x86-runtime` and `ops_db` |
+| `implement-win32-api` | Implementing or fixing Win32, CRT, COM, or middleware exports in `blood/packages/win32-*/` |
+| `implement-x86-op` | Adding, promoting, or fixing x86-64 → ARM64/NEON instructions in `blood/packages/x86-*` and `factory-catalogs` |
 | `debug-runtime-and-nan` | Hunting CPU/NaN/MXCSR/AOT/crash bugs with `runtime-audit`, `verify-x86`, `live-probe`, `bisect-runtime`, `nan-trace`, Rosetta `oracle`, and `tools/lldb.sh` |
-| `graphics-metal4` | Working on D3D12, D3D11, Vulkan (`vulkan-metal` default, optional MoltenVK), Metal 4, MetalFX, or `d3d12-replay` |
-| `shader-pipeline` | Working on `crates/dxil-metal` (native DXIL/DXBC/SM 1–3 default, optional `msc` / `prefer-native`), `dxil-metald`, `naga`, Tier-1/Tier-2 PSO caches, and `PsoManifest` |
+| `graphics-metal4` | Working on D3D12, D3D11, Vulkan (`vulkan-*` default, optional MoltenVK), Metal 4, MetalFX, `cubin-metal`, or `d3d12-replay` |
+| `shader-pipeline` | Working on `blood/packages/dxil-*`, `native-{dxil,dxbc,sm13}`, `spirv-{decode,msl}`, `shader-{hub,cache,tools}`, and `pso-manifest` |
 | `package-macos-and-ios` | Building & verifying portable macOS `.app` bundles, iOS `.app`/`.ipa` (static `.aot.o`), Steam ports, `optimize-assets`, and `ios/PortHost` |
-| `audio-and-windowing` | Working on AppKit/UIKit windowing & deadlock rules, raw input, gamepads/DualSense HID, WASAPI→CoreAudio, and `wwise-audio` |
-| `profile-and-verify` | Profiling boot/CPU/hitches/GPU passes and running pre-PR boundary, `cargo opsdb -- doctor`, and test gates |
-| `audit-repo-hygiene` | Auditing copyright/privacy hygiene, crate boundaries, `db/*.tsv` storage (plain-text catalogs, Git LFS for large tables), and zero-submodule cleanliness before PRs or pushes |
-| `decompile-function` | Bespoke Alan Wake 2 function decompilation under `games/alan-wake-2/crates/aw2-game` |
+| `audio-and-windowing` | Working on AppKit/UIKit windowing & deadlock rules, raw input, gamepads/DualSense HID, WASAPI→CoreAudio, and `wwise-*` |
+| `profile-and-verify` | Profiling boot/CPU/hitches/GPU passes and running pre-PR boundary, `tools/opsdb.sh doctor`, and Blood test gates |
+| `audit-repo-hygiene` | Auditing copyright/privacy hygiene, package boundaries, `db/*.tsv` plain-text storage, handle tags, LGPL headers, and zero-submodule cleanliness before PRs or pushes |
 
 ### Bringing up a new Windows game
 
 See `.agents/skills/bring-up-game/SKILL.md`. In short:
 1. Audit the install first:
    ```sh
-   cargo opsdb -- scan /path/to/game/
-   cargo opsdb -- win32-audit /path/to/game/
-   cargo opsdb -- anticheat-audit /path/to/game/Game.exe
-   cargo opsdb -- app-audit /path/to/game/Game.exe
-   cargo opsdb -- runtime-audit /path/to/game/
+   tools/opsdb.sh scan /path/to/game/
+   tools/opsdb.sh win32-audit /path/to/game/
+   tools/opsdb.sh anticheat-audit /path/to/game/Game.exe
+   tools/opsdb.sh app-audit /path/to/game/Game.exe
+   tools/opsdb.sh runtime-audit /path/to/game/
    ```
 2. Create `games/<id>/game.toml` (copy `games/_template/game.toml` as a template). Set `name`,
    `exe`, `win_dir`, optional `steam_app_id`, and runtime flags.
 3. Prewarm the ARM64 `.aot` cache and boot with `port-runner`:
    ```sh
-   cargo runner -- --manifest games/<id>/game.toml --game-dir /path/to/game --prewarm-aot
-   cargo runner -- --manifest games/<id>/game.toml --game-dir /path/to/game
+   ./out/port-runner --manifest games/<id>/game.toml --game-dir /path/to/game --prewarm-aot
+   ./out/port-runner --manifest games/<id>/game.toml --game-dir /path/to/game
    ```
-4. Fix the real blockers you hit, one at a time. Missing Win32 APIs go in `crates/win32-rt` with a
-   unit test + `cargo opsdb -- win32-sync`. Missing x86 instructions go in `crates/x86-runtime`. Do
-   not hardcode game workarounds in universal crates.
+4. Fix the real blockers you hit, one at a time. Missing Win32 APIs go in `blood/packages/win32-*/`
+   with a unit test (and shard regen if needed). Missing x86 instructions go in
+   `blood/packages/x86-*`. Do not hardcode game workarounds in universal packages.
 
 ### Adding or fixing a Win32 API
 
 See `.agents/skills/implement-win32-api/SKILL.md` for the step-by-step checklist. In short:
-reproduce the missing/failing call, verify the exact Windows ABI and types, implement real macOS
-behavior (or an honest `stub!` failure), add a unit test, run `cargo opsdb -- win32-sync`, and
-verify with `cargo test -p win32-rt --lib --target aarch64-apple-darwin -- <module> --test-threads=1`.
-
-### Decompiling an Alan Wake 2 function
-
-See `.agents/skills/decompile-function/SKILL.md`. In short: inspect via `tools/fndb.sh show` and
-`tools/ghidra_decompile.sh`, implement under `games/alan-wake-2/crates/aw2-game/src/ns/` using
-`exe::rd`/`exe::wr`, register with accurate `Throws::{No, Discard, Caught}`, prove parity with
-`--diff-test`, run `tools/fndb.sh sync`, and commit code + `db/progress.tsv` + `db/throws.tsv`.
+reproduce the missing/failing call, verify the exact Windows ABI and types, implement real macOS/iOS
+behavior (or an honest failure), include a `LGPL-2.1-or-later` SPDX + upstream attribution header if
+ported from Wine, add a unit test, and verify with `blood --db <isolated> test packages/<name>`
+(and `tools/gen_*.py --check` if changing DLL tables, ordinals, forwards, or shards).
 
 ---
 
@@ -275,19 +294,22 @@ See `.agents/skills/decompile-function/SKILL.md`. In short: inspect via `tools/f
 
 Before you finish a change or commit:
 
-1. **Right crate, clean boundary** — Universal code stays in `crates/`; `win32-rt` has zero
-   `objc2-metal` and zero `aw2-data`; `port-runner` has zero `aw2-game` or `aw2-data`.
-2. **Real verification** — Run the narrowest tests that cover your change, plus `cargo factory-test
-   -- --test-threads=1` and `cargo runner-build` for cross-cutting edits. If you touched `win32-rt`
-   exports, run `cargo opsdb -- win32-sync`. CI (`.github/workflows/ci.yml`) repeats the hygiene
-   audit, `doctor`, `runner-build`, `factory-test`, the AOT verify test, the `aw2-game` check and
-   an iOS library check on every pull request, but it has no physical GPU: Metal 4, audio and
-   end-to-end tests still have to be run locally.
-3. **Zero warnings in code you touched** — Fix unused helpers, dead code, and compiler warnings
+1. **Right package, clean boundary** — Universal code stays in `blood/packages/`; `win32-*` has
+   zero Metal/`port-metal4`/`objc2` imports; `port-runner` and `port-ios-host` stay `.Process`-free;
+   `win32-*` handle top bytes remain unique; `LGPL-2.1-or-later` attribution headers stay valid.
+2. **Real verification** — Run the narrowest `blood test packages/<name>` covering your change
+   (sequential, isolated `BLOOD_DB`), plus `blood lint` (in a separate `BLOOD_DB`),
+   `blood check --all-errors`, `scripts/audit_repo_hygiene.sh`, `tools/opsdb.sh doctor --repo .`,
+   and `scripts/build_port_runner.sh` for cross-cutting edits.
+   Hosted GitHub `macos-26` CI (`7 GiB` RAM) runs hygiene, Python/generator checks, `swift test`,
+   and `port-factory` (`5.47 GiB` RSS); full `blood check` (`18.58 GiB`), `port-runner`
+   (`50.71 GiB`), and iOS staticlibs (`60.40 GiB`) run on high-RAM self-hosted Apple Silicon runners
+   (`>= 64 GiB`) or locally.
+3. **Zero warnings in code you touched** — Fix unused helpers, dead code, and compiler/lint warnings
    before committing.
-4. **Small, clear commits** — Format: `<area>: <imperative summary>` (`factory`, `x86-runtime`,
-   `win32`, `loader`, `d3d12`, `d3d11`, `vulkan`, `shaders`, `audio`, `pe`, `game/<ns>`, `tools`,
-   `docs`, `build`). Keep `main` green on every commit.
+4. **Small, clear commits** — Format: `<area>: <imperative summary>` (`factory`, `x86`, `win32`,
+   `loader`, `d3d12`, `d3d11`, `vulkan`, `shaders`, `audio`, `pe`, `games`, `tools`, `docs`,
+   `build`). Keep `main` green on every commit.
 
 ---
 
@@ -300,22 +322,21 @@ next task, and update `docs/TODOS.md` / `docs/STATUS.md` when you finish a track
 |---|---|
 | `README.md` | High-level project overview and quick start |
 | [`docs/README.md`](docs/README.md) | Full index of top-level guides in `docs/` grouped by subsystem |
-| [`blood/README.md`](blood/README.md) | Incremental Blood `0.0.25` workspace layout, store workflow, FFI, and manifest rules |
+| [`blood/README.md`](blood/README.md) | Blood `0.0.25` workspace layout, `BLOOD_DB` store workflow, FFI, and manifest rules |
 | `docs/END_GOAL.md` | What "done" looks like, finish-line criteria, and explicit non-goals |
-| `docs/WHATS_NEEDED.md` | Host machine prerequisites plus remaining engineering gaps across crates |
+| `docs/WHATS_NEEDED.md` | Host machine prerequisites plus remaining engineering gaps |
 | `docs/WHATS_NEXT.md` | Ordered immediate execution plan from right now forward |
-| `docs/TODOS.md` | Live checkboxed engineering backlog grouped by crate and priority |
+| `docs/TODOS.md` | Live checkboxed engineering backlog grouped by subsystem and priority |
 | `docs/STATUS.md` | Honest current state of every subsystem |
 | `docs/ROADMAP.md` | Completed milestones and active medium-term tracks |
-| `docs/D3D12.md` | Graphics stack: Metal 4 D3D12 + MetalFX, D3D11-on-Metal 4, Vulkan (`vulkan-metal` default, optional MoltenVK), trace/replay |
-| `docs/SHADERS.md` | `dxil-metal` compiler pipeline (DXIL, FXC SM 4/5, SPIR-V, WGSL), `dxil-metald`, PSO cache |
-| `docs/WINDOWING.md` | AppKit threading/deadlock rules, Retina/DPI, raw input, XInput, DualSense HID |
-| `docs/AUDIO.md` | WASAPI→CoreAudio shim, device hotplug, RT scheduling, `wwise-audio`, AW2 native Wwise |
+| `docs/D3D12.md` | Graphics stack: Metal 4 D3D12 + MetalFX, D3D11-on-Metal 4, Vulkan (`vulkan-*` default, optional MoltenVK), trace/replay |
+| `docs/SHADERS.md` | Native shader compiler pipeline (DXIL, FXC SM 4/5, SM 1–3, SPIR-V), `shader-hub`, PSO cache |
+| `docs/WINDOWING.md` | AppKit/UIKit threading/deadlock rules, Retina/DPI, raw input, XInput, DualSense HID |
+| `docs/AUDIO.md` | WASAPI→CoreAudio shim, device hotplug, RT scheduling, `wwise-*` |
 | `docs/OPS_DB.md` | `port-factory` CLI: Ops DB, Win32 DB, PE scanner, `.aot` prewarm, Steam packager, `~/Translator` VFS |
 | `docs/DIAGNOSTICS.md` | Port Factory Diagnostic & Verification Toolkit: `runtime-audit`, `verify-x86`, `oracle`, `bisect-runtime`, `live-probe`, `nan-trace` |
 | `docs/ANTICHEAT.md` | Anti-cheat guardrails, local EOS/EAC inventory, external blockers, and generic native-module host primitive |
 | `docs/THIRD_PARTY.md` | External tools, optional `third_party/` references (`./scripts/third_party.sh`), and proprietary middleware status |
-| `crates/port-loader/README.md` | `port-runner` vs `aw2-loader`, `game.toml`, CLI flags |
-| `tools/README.md` | Factory scripts, profiling, LLDB attach workflow, and AW2 `fndb`/Ghidra tools |
-| `docs/FNDB.md` · `docs/FORMATS.md` | Alan Wake 2–specific function ownership classifier and Northlight `.rmdtoc`/`.binrfx` specs |
-| [`docs/design/README.md`](docs/design/README.md) | Index of historical design memos, audits, and experiment notes in `docs/design/` |
+| `tools/README.md` | Factory scripts, profiling, guest corpus harness, and LLDB attach workflow |
+| `docs/FNDB.md` · `docs/FORMATS.md` | Archived (`legacy-rust`) Alan Wake 2 `fndb` classifier and Northlight `.rmdtoc`/`.binrfx` specs |
+| [`docs/design/README.md`](docs/design/README.md) | Index of historical design memos, audits, and experiment notes in `docs/design/` (`legacy-rust` paths) |

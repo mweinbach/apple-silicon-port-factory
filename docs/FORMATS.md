@@ -1,5 +1,7 @@
 # Northlight Engine Asset & Shader Formats (Alan Wake 2)
 
+> **Archived (`legacy-rust`):** The bespoke Alan Wake 2 `aw2-data` crate and `dxil-metal --features tools` `.binrfx` CLI are archived on the deletion-protected `legacy-rust` branch (`archive/legacy-rust` tag). Alan Wake 2 now runs on the universal Blood `port-runner` via `games/alan-wake-2/game.toml`.
+
 > **Scope:** Alan Wake 2–specific Northlight Engine binary formats parsed by
 > `games/alan-wake-2/crates/aw2-data` (and `crates/dxil-metal --features tools` for `.binrfx`
 > prewarming). Universal crates do not depend on these formats.

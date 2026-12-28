@@ -4,8 +4,12 @@ Thank you for your interest in contributing! This is an **experimental** project
 running legitimate Windows x86-64 games that users already legally own on Apple Silicon (macOS and
 iOS) via Metal 4, MetalFX, and native ARM64 translation.
 
-Please read [AGENTS.md](AGENTS.md) alongside this guide for detailed crate boundaries, build
-commands, and repo conventions.
+Please read [AGENTS.md](AGENTS.md) and [blood/README.md](blood/README.md) alongside this guide
+for detailed package boundaries, build commands, and repo conventions.
+
+The sole active runtime is the **Blood `0.0.25`** workspace under `blood/` (`317` packages). The
+legacy Rust workspace (`crates/` and `games/alan-wake-2/crates/`) is archived on the
+deletion-protected `legacy-rust` branch and `archive/legacy-rust` tag.
 
 ---
 
@@ -19,33 +23,34 @@ commands, and repo conventions.
    code, tests, scripts, or docs. Always read game locations from CLI flags (`--game-dir`, `--pe`)
    or environment variables (`PORT_GAME_DIR`, `AW2_GAME_DIR`), and make tests that depend on a local
    game install skip cleanly when the env var is unset.
-3. **Keep `crates/` completely game-agnostic.**
+3. **Keep `blood/packages/` completely game-agnostic.**
    Do not add game-specific virtual addresses, hardcoded game names, or engine-specific hacks to
-   `crates/`. Configure per-game behavior declaratively in `games/<id>/game.toml` or via universal
-   traits and configuration (`AppConfig`, `DllRegistry`, `ComRegistry`, `x86_runtime::hooks`).
+   `blood/packages/` (outside catalog metadata in `factory-catalogs`). Configure per-game behavior
+   declaratively in `games/<id>/game.toml` or via universal configuration and hook interfaces.
 4. **No anti-cheat or DRM bypasses.**
    Anti-cheat and DRM requirements must be detected and reported honestly. PRs that attempt to
    circumvent kernel anti-cheat or DRM protections will not be accepted.
 5. **Be honest about stubs and errors.**
    Never fake success or silently `memcpy` past an unimplemented API. Unimplemented exports should
-   log via `stub!` / `failing!` and return the documented Windows failure code.
-6. **Keep Metal calls inside `d3d12-metal` / `dxil-metal`.**
-   Never import `objc2-metal` inside `crates/win32-rt`.
+   report the gap honestly and return the documented Windows failure code.
+6. **Keep Metal calls inside `port-metal4` / `metal-core` / backend packages.**
+   Never reference Metal, `port-metal4`, or `objc2` inside `blood/packages/win32-*` (enforced by
+   `scripts/audit_repo_hygiene.sh` `[8/10]`).
 
 ---
 
 ## Adding a New Game Target
 
-Most games need **zero custom Rust code** — just a declarative manifest plus any genuinely missing
-Win32, x86-64, or graphics fixes in the universal crates:
+Most games need **zero custom code** — just a declarative manifest plus any genuinely missing
+Win32, x86-64, or graphics fixes in the universal Blood packages:
 
 1. **Audit your legally owned Windows install:**
    ```sh
-   cargo opsdb -- scan /path/to/Game
-   cargo opsdb -- win32-audit /path/to/Game
-   cargo opsdb -- anticheat-audit /path/to/Game/Game.exe
-   cargo opsdb -- app-audit /path/to/Game/Game.exe
-   cargo opsdb -- runtime-audit /path/to/Game
+   tools/opsdb.sh scan /path/to/Game
+   tools/opsdb.sh win32-audit /path/to/Game
+   tools/opsdb.sh anticheat-audit /path/to/Game/Game.exe
+   tools/opsdb.sh app-audit /path/to/Game/Game.exe
+   tools/opsdb.sh runtime-audit /path/to/Game
    ```
 2. **Create a manifest from the starter template:**
    ```sh
@@ -56,25 +61,22 @@ Win32, x86-64, or graphics fixes in the universal crates:
    optional `steam_app_id`, and runtime flags (`builtin_overrides`, `args`, etc.).
 3. **Prewarm the ARM64 `.aot` block cache and test booting:**
    ```sh
-   cargo runner-build
-   cargo runner -- --manifest games/<game-id>/game.toml --game-dir /path/to/Game --prewarm-aot
-   cargo runner -- --manifest games/<game-id>/game.toml --game-dir /path/to/Game
+   scripts/build_port_runner.sh --release --db /tmp/aspf-runner-db -o out/port-runner
+   ./out/port-runner --manifest games/<game-id>/game.toml --game-dir /path/to/Game --prewarm-aot
+   ./out/port-runner --manifest games/<game-id>/game.toml --game-dir /path/to/Game
    ```
 4. **Fix universal blockers (when encountered):**
    - **Missing Win32/CRT/COM export (`UNIMPLEMENTED foo.dll!Bar`):**
-     Implement it in `crates/win32-rt/src/` (or scaffold a new DLL module with
-     `cargo opsdb -- scaffold-dll`), add a unit test, and run:
-     ```sh
-     cargo opsdb -- win32-sync
-     ```
-     Commit the updated `db/win32_apis.tsv` with your change (it is plain text, so the diff
-     shows exactly which exports were added).
+     Implement it in `blood/packages/win32-*/` (see `.agents/skills/implement-win32-api/SKILL.md`),
+     add a unit test, and regenerate generated tables/shards if applicable
+     (`for g in tools/gen_*.py; do python3 "$g" --check; done`). Commit any updated plain-text
+     `db/*.tsv` or `blood/data/*.tsv` alongside your change.
    - **Missing or buggy x86-64 instruction:**
-     Implement it in `crates/x86-runtime/`, add unit/differential tests, and sync `db/ops_x86_to_arm64.tsv`
-     if you added a new catalog entry (`cargo opsdb -- sync`).
+     Implement it in `blood/packages/x86-*`, add unit/differential tests, and sync
+     `db/ops_x86_to_arm64.tsv` via `tools/opsdb.sh ops-db --sync` if you added a new catalog entry.
    - **D3D12 / D3D11 / Vulkan / shader bug:**
-     Fix it in `crates/d3d12-metal/`, `crates/win32-rt/src/d3d11/`, `crates/win32-rt/src/misc/vulkan_1.rs`,
-     or `crates/dxil-metal/` with a regression test.
+     Fix it in `blood/packages/d3d12-*`, `win32-d3d11/`, `vulkan-*` / `win32-vulkan*`, or
+     `dxil-*` / `native-*` / `shader-*` with a regression test.
 5. **Document test results honestly in your PR** (what boots/renders, what still fails, macOS
    version, Apple Silicon chip, and what tests you ran).
 
@@ -82,38 +84,43 @@ Win32, x86-64, or graphics fixes in the universal crates:
 
 ## Before Opening a Pull Request
 
-Run the relevant checks and confirm zero compiler warnings in files you touched:
+Run the relevant checks from `blood/` using **isolated `BLOOD_DB` directories** (never reuse a
+`BLOOD_DB` across worktrees or run `blood test` in the same DB after `blood lint`; pass strictly
+one `packages/<name>` per `blood test` invocation), and confirm zero compiler/lint warnings in
+files you touched:
 
 ```sh
-# 1. Universal runner builds cleanly (~15s)
-cargo runner-build
+# 1. Hygiene, generators, and catalog check
+bash scripts/audit_repo_hygiene.sh
+for g in tools/gen_*.py; do python3 "$g" --check; done
+tools/opsdb.sh doctor --repo .
 
-# 2. Universal test suite passes
-cargo factory-test -- --test-threads=1
+# 2. Affected package tests & lint (separate isolated DBs!)
+(cd blood && blood --db /tmp/aspf-test-db test packages/<name>)
+(cd blood && blood --db /tmp/aspf-lint-db lint packages/<name>/<file>.blood)
 
-# 3. Catalog TSVs are in sync with source code
-cargo opsdb -- doctor
+# 3. Full typecheck (~18.6 GiB RSS) and universal runner build (~50.7 GiB RSS)
+(cd blood && blood --db /tmp/aspf-check-db check --all-errors)
+scripts/build_port_runner.sh --release --db /tmp/aspf-runner-db -o out/port-runner
 
-# 4. If you edited graphics, Win32, or shared traits:
-cargo test -p d3d12-metal --lib --target aarch64-apple-darwin -- --test-threads=1
-cargo test -p win32-rt --lib --target aarch64-apple-darwin -- d3d11 misc::vulkan_1 --test-threads=1
-cargo check -p aw2-game --no-default-features --target aarch64-apple-darwin
+# 4. macOS SwiftUI launcher tests (if touching macos/ASPF or CLI JSON contracts)
+swift test --package-path macos/ASPF
 ```
 
-For changes under the incremental Blood `0.0.21` workspace (`blood/`), follow
-[blood/README.md](blood/README.md) (keep `blood/packages/` game-agnostic, run `blood check`,
-`blood lint`, and `blood test` from `blood/` rather than inside a member directory, and never commit
-`.blood/` stores or compiled native artifacts).
+Follow [blood/README.md](blood/README.md) (keep `blood/packages/` game-agnostic, run `blood`
+commands from `blood/` rather than inside a member directory, and never commit `.blood/` stores or
+`blood/packages/port-runner/prebuilt/`).
 
-The headless Win32 corpus builds its Windows x86-64 fixtures with Zig 0.16.0. Install that
-version on your PATH or set `ZIG` to its executable, then run
-`cargo test -p port-loader --target aarch64-apple-darwin --test os_guest_corpus -- --test-threads=1`.
-Each guest must pass with both the live JIT and its prewarmed AOT cache.
+The headless Win32 guest corpus lives under `tests/guest-corpus/` and compiles its Windows x86-64
+fixtures with Zig 0.16.0. Install that version on your PATH or set `ZIG` to its executable, then
+run `python3 tools/blood_guest_corpus.py --runner ./out/port-runner`.
 
-Continuous integration (`.github/workflows/ci.yml`) runs the repo hygiene audit, checks 1–3 above,
-the headless Win32 corpus, the AOT multi-module verification test, the `aw2-game` check and an iOS library check on every
-pull request. It runs on GitHub-hosted runners without a physical GPU, so the Metal 4, audio and
-end-to-end tests in step 4 still need to be run locally on Apple Silicon hardware.
+Continuous integration (`.github/workflows/ci.yml`) runs hygiene, Python/generator checks on
+`ubuntu-latest`, and `swift test` plus `port-factory` (`5.47 GiB` RSS) + `doctor` on standard
+hosted `macos-26` (`7 GiB` RAM, no physical GPU). Because full `blood check` (`18.58 GiB`),
+`port-runner` (`50.71 GiB`), and iOS staticlibs (`60.40 GiB`) exceed `7 GiB`, those builds plus
+hardware Metal 4, audio, and end-to-end suites run on high-RAM self-hosted Apple Silicon runners
+(`>= 64 GiB`; see `.github/workflows/gpu-e2e.yml` and [docs/GPU_CI.md](docs/GPU_CI.md)) or locally.
 
 Use small, focused commits following `<area>: <imperative summary>` (for example:
 `win32: implement GetFileInformationByHandleEx`, `x86-runtime: lower vpermq in ARM64 JIT`,

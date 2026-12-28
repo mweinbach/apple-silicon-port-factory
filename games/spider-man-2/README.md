@@ -5,7 +5,7 @@ The Epic profile supports **signed-out play** with PlayStation PC SDK
 `Spider-Man2.exe`. Launch from the repository root with your own install.
 
 ```sh
-cargo runner -- --manifest games/spider-man-2/game.toml \
+./out/port-runner --manifest games/spider-man-2/game.toml \
   --game-dir "/path/to/Marvels Spider-Man 2" -- -nolauncher
 ```
 
@@ -40,7 +40,7 @@ files and any existing SDK mount.
 
 * Sony's `PsPcSdk.dll` supplies the original exports. The game still runs
   its signature check. The loader routes a small set of named and ordinal
-  lookups to the [signed-out implementation](../../crates/win32-rt/src/middleware/pspc.rs).
+  lookups to the [signed-out implementation](../../blood/packages/win32-pspc/).
   These cover session lifetime, callback registration and polling, local data
   preferences, user queries and sign-in dialog status.
 * Sony's `libScePad.dll` runs through the guest runtime. Keyboard and XInput

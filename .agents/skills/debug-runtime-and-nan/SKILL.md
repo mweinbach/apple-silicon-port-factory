@@ -16,29 +16,29 @@ Scan the game's binaries offline in seconds for known Apple Silicon porting haza
 `loopcc`, `LOCK` atomics, `WaitOnAddress`, RWX sections):
 
 ```sh
-cargo opsdb -- runtime-audit /path/to/GameDir
-cargo opsdb -- runtime-audit /path/to/GameDir --only PhysX
+tools/opsdb.sh runtime-audit /path/to/GameDir
+tools/opsdb.sh runtime-audit /path/to/GameDir --only PhysX
 ```
 
 ## Stage 2 — Offline 4-Tier Verifier + Rosetta 2 Hardware Oracle (`verify-x86`)
 
 Map any PE/DLL offline (no `DllMain`/`WinMain`, no GPU/window) and execute adversarial trials
-(normal, subnormal, `±0`, `±Inf`, `NaN`, boundary ints, unaligned pointers) across all four tiers
+(normal, subnormal, `±0`, `±Inf`, `NaN`, boundary ints, unaligned pointers) across all tiers
 (`Generic` vs `FastOp` vs `Live JIT` vs `AOT` + linked multi-block CFG + `MXCSR` parity):
 
 ```sh
 # Exact-NaN mode (PORT_JIT_FAST_NAN=0 by default) across an entire install:
-cargo opsdb -- verify-x86 /path/to/GameDir
+tools/opsdb.sh verify-x86 /path/to/GameDir
 
 # Focused DLL scan + bit-for-bit Rosetta 2 x86-64 hardware cross-check:
-cargo opsdb -- verify-x86 /path/to/PhysX3_x64.dll --trials 4 --oracle --oracle-sample 64
+tools/opsdb.sh verify-x86 /path/to/PhysX3_x64.dll --trials 4 --oracle --oracle-sample 64
 
-# Direct alias for fast RVA / FP-only / strict-NaN sweeps:
-cargo x86-verify /path/to/Game.exe --fp-only --rva 0x1000..0x200000 --strict-nan-payload
+# Fast RVA / FP-only / strict-NaN sweeps (legacy standalone Rust x86-verify bin is on legacy-rust):
+tools/opsdb.sh verify-x86 /path/to/Game.exe --fp-only --rva 0x1000..0x200000 --strict-nan-payload
 ```
 
 **Critical blind-spot rule:** If `verify-x86` passes with 0 mismatches AND the bug still reproduces
-under 100% Live JIT (`PORT_AOT=0`) and `PORT_JIT_FAST_NAN=0`, then **JIT and the Rust reference
+under 100% Live JIT (`PORT_AOT=0`) and `PORT_JIT_FAST_NAN=0`, then **JIT and the Blood reference
 interpreter agree with each other while diverging from Windows x86-64 hardware** (e.g., `MXCSR`/
 `FPCR.FZ`, host-call ABI, or multi-thread sync). Immediately run:
 1. `AW2_JIT_PLAINCALL=0 AW2_JIT_HOSTCALL=0` (zero-rebuild test eliminating all inline host bridges),
@@ -50,7 +50,7 @@ Turn any manual visual/physics/crash bug into a deterministic exit-code `0/1/2` 
 (`0 = CLEAN`, `1 = BUG`, `2 = ERROR/TIMEOUT`):
 
 ```sh
-cargo opsdb -- live-probe \
+tools/opsdb.sh live-probe \
   --manifest games/<id>/game.toml \
   --game-dir /path/to/Game \
   --ready-regex "Present #10" \
@@ -73,7 +73,7 @@ binary-searches `--bisect-range` via `PORT_AOT_SKIP` / `PORT_JIT_SKIP` down to t
 basic block:
 
 ```sh
-cargo opsdb -- bisect-runtime \
+tools/opsdb.sh bisect-runtime \
   --cmd "python3 tools/debug/live_probe.py --manifest games/<id>/game.toml --game-dir /path/to/Game --script repro.txt" \
   --bisect-range "Game.exe:0x1000..0x2000000" \
   --confirm-clean 3 \
@@ -90,7 +90,7 @@ guest backtrace, and `MXCSR` snapshot (start disarmed so boot runs at full JIT s
 `PORT_CONTROL_DIR` `nantrace on` right before the failing action):
 
 ```sh
-cargo opsdb -- nan-trace games/<id>/game.toml \
+tools/opsdb.sh nan-trace games/<id>/game.toml \
   --game-dir /path/to/Game \
   --module Game.exe \
   --dump-dir out/nan_snaps \
@@ -99,29 +99,27 @@ cargo opsdb -- nan-trace games/<id>/game.toml \
   --run-oracle
 
 # Replay snapshots on real Rosetta 2 x86-64 hardware (or compare FTZ|DAZ vs IEEE-754):
-cargo opsdb -- oracle out/nan_snaps/ --quiet-matches
-cargo opsdb -- oracle out/nan_snaps/ --mxcsr 0x9fc0
-cargo opsdb -- oracle out/nan_snaps/ --mxcsr 0x1f80
-
-# Generate a Rust regression test snippet from a diverging snapshot:
-python3 tools/debug/x86_oracle.py out/nan_snaps/snap_00001_*.json --emit-rust
+tools/opsdb.sh oracle out/nan_snaps/ --quiet-matches
+tools/opsdb.sh oracle out/nan_snaps/ --mxcsr 0x9fc0
+tools/opsdb.sh oracle out/nan_snaps/ --mxcsr 0x1f80
 ```
 
 Pair with `PORT_NAN_BOUNDARY=1` to log `[diag-boundary]` whenever non-finite floats cross
-`win32-rt` middleware boundaries.
+`win32-*` middleware boundaries.
 
 ## Crash Reports & Safe LLDB Debugging
 
-- **Built-in crash reports (`crates/win32-rt/src/crash.rs`):** Writes `out/crash/crash-<pid>-<time>.txt`
-  (override `AW2_CRASH_DIR`) with exception code, registers, `RIP` disassembly, stack scan, and
-  mixed PE (`.pdata`) + host (`rbp`) backtraces for all threads. Pass `PORT_SYMBOLS=<file.syms>`
-  for full symbolication (`tools/debug/export_symbols.py` for AW2) and `AW2_EXIT_HOLD=30` to hold
+- **Built-in crash reports (`blood/packages/port-signals`, `port-loader-diag`):** Writes
+  `out/crash/crash-<pid>-<time>.txt` (override `PORT_CRASH_DIR` / `AW2_CRASH_DIR`) with exception
+  code, registers, `RIP` disassembly, stack scan, and mixed PE (`.pdata`) + host (`rbp`) backtraces
+  for all threads. Pass `PORT_SYMBOLS=<file.syms>` for symbolication and `AW2_EXIT_HOLD=30` to hold
   the window open on fatal fault.
 - **CRITICAL LLDB + Rosetta rule:** **NEVER `process launch` an x86-64 Rosetta binary under
   `lldb`** (especially `--stop-at-entry`) — it can wedge Apple's `oahd` daemon machine-wide until
   `sudo killall -9 oahd`. Always attach by PID via `tools/lldb.sh`:
   ```sh
-  tools/lldb.sh -b 0x1404aa1e0 -- --game-dir "$AW2_GAME_DIR"
+  PORT_RUNNER=./out/port-runner tools/lldb.sh -b 0x1404aa1e0 -- --manifest games/<id>/game.toml --game-dir /path/to/Game
   tools/lldb.sh -p <pid>
   ```
-  Inside LLDB (`tools/debug/lldb_aw2.py`): `aw2sym`, `aw2b`, `aw2bt`, `aw2report [all]`, `aw2info`, `aw2go`.
+  *(Note: the legacy AW2-specific `tools/debug/lldb_aw2.py` and `export_symbols.py` scripts are
+  archived on `legacy-rust`.)*

@@ -1,13 +1,16 @@
 # Apple Silicon Port Factory — Blood Workspace (`0.0.25`)
 
-Incremental Blood `0.0.25` rewrite workspace living alongside the existing Rust `crates/` via
-`blood/workspace.blood` (`members: ["packages/*"]`). Target toolchain: **`blood 0.0.25`**
+The **sole active runtime** for Apple Silicon Port Factory lives here in `blood/` via
+`blood/workspace.blood` (`members: ["packages/*"]`, `317` packages; the legacy Rust `crates/`
+workspace, `games/alan-wake-2/crates/`, and Rust-only tools are archived on the deletion-protected
+`legacy-rust` branch and `archive/legacy-rust` tag). Target toolchain: **`blood 0.0.25`**
 (`blood 0.0.25 (store vintage #e480e909)`), with Clang 16+ on macOS arm64 (default codegen
 targets `apple-m1`, macOS 15.0 deployment target). Because `0.0.25` uses a new store vintage
 (`#e480e909`), build a fresh store via `BLOOD_DB` / `--db` rather than reusing an older
-historical `0.0.23` (`#ce5d0f30`), `0.0.21` (`#84dcf744`), or `0.0.20` (`#c0ae8ad1`) store, and
-**never mix `--release` and `--release --opt s --lto off` in the same `BLOOD_DB`** (see
-[§5 Workflow & Store Rules](#5-workflow--store-rules)).
+historical `0.0.23` (`#ce5d0f30`), `0.0.21` (`#84dcf744`), or `0.0.20` (`#c0ae8ad1`) store,
+**never reuse a `BLOOD_DB` across worktrees or run `blood test` in the same DB after
+`blood lint`**, and **never mix `--release` and `--release --opt s --lto off` in the same
+`BLOOD_DB`** (see [§5 Workflow & Store Rules](#5-workflow--store-rules)).
 
 ```text
 blood/
@@ -55,10 +58,12 @@ likewise labeled.
 | Generators (`tools/gen_*.py --check`) | **`5 / 5`** OK at `8bffc67af` and `14c35655a`: `gen_blood_codegen_hash.py` (`lo=0x3857688b9ac934ac, hi=0x73cbf0d96d8fd912, files=71`), `gen_blood_dll_tables.py` (`7,916` / `4,558` rows), `gen_blood_ordinals.py`, `gen_win32_forwards.py` (`7,916` rows, `max_hops=1`), and `gen_win32_shards.py` (`19` shards, `146` leaves, max generated LOC **`1,270`** [`<= 1,500`]) |
 | `scripts/audit_repo_hygiene.sh --doctor` | **`10 / 10` PASS** at `8bffc67af` (`244.31s`) and **`10 / 10` PASS** at `14c35655a` (`243.82s`, incl. Rust `cargo opsdb -- doctor` **`9/9` `[OK]`**; `3,184` `LGPL-2.1-or-later` files in `win32-*/` + `6` allowlisted `port-manifest` files + exact `"LGPL version 2.1 or later"` string literal in `ffmpeg_opt_bridge.c`) |
 
-- **Kept outside Blood:** `games/` (including the bespoke `games/alan-wake-2/crates/aw2-game`
-  decompilation target, lifted shards, and per-game profiles, which remain separate from universal
-  `port-runner`), `macos/ASPF` (SwiftUI launcher), and `ios/PortHost` (Swift iOS host, embedding
-  `port-ios-host`). The Rust `crates/` tree remains intact alongside `blood/`.
+- **Kept outside Blood:** `games/` (declarative `game.toml` manifests; the legacy bespoke
+  `games/alan-wake-2/crates/aw2-game` decompilation target and `aw2-data` are archived on
+  `legacy-rust`, and Alan Wake 2 runs on universal `port-runner`), `tests/` (relocated shader
+  fixtures under `tests/fixtures/` and Windows guest corpus under `tests/guest-corpus/`),
+  `tools/moltenvk/`, `macos/ASPF` (SwiftUI launcher), and `ios/PortHost` (Swift iOS host, embedding
+  `port-ios-host`).
 - **Retired in Blood:** `win64-abi` proc macro, the legacy `experimental-*` feature matrix, and
   Apple Metal Shader Converter wrapping (`libmetalirconverter.dylib`). *(Primary graphics rendering
   uses the native Metal 4 backends; `wined3d.dll` compatibility exports are provided by
@@ -478,7 +483,7 @@ real `x86_64-windows-gnu` smoke guest calling `CreateDXGIFactory1` + `EnumAdapte
 CRT file I/O guest (including traversal rejection) passed in both `InterpOnly` and `--jit`
 (`0.01s`).
 
-**Unmodified `crates/port-loader/tests/os_guests/*.c` (`10 / 10` passing)** — compiled with
+**Unmodified `tests/guest-corpus/os_guests/*.c` (`10 / 10` passing; relocated from `crates/port-loader/tests/os_guests/`)** — compiled with
 `zig cc -target x86_64-windows-gnu -O2 -Wall -Wextra` (`0` static unresolved imports on all 10
 guests after exposing `kernel32`/`kernelbase!__C_specific_handler`; 100% `InterpOnly` / `--jit`
 parity with `0` diffs):
@@ -576,8 +581,8 @@ Overwatch runs, and explicit per-commit baselines.
   `port-factory precompile-shaders` (`ded5f9b04`), and added sound single-wave convergence
   (`6a044898e`: `dx.op.117`, `OptHints.broadcast_loads` + `simd_broadcast(..., 0u)`,
   barrier-bracketed TGSM broadcast).
-  - **Tracked DXIL (`DXIL_REQUIRE_METAL=1`):** **`390 / 392`** `crates/dxil-metal/` (standalone
-    `380/392`, stage-aware routed `390/392`) and **`588 / 590`** repo-wide (`1a57147a2`, locked by
+  - **Tracked DXIL (`DXIL_REQUIRE_METAL=1`):** **`390 / 392`** `tests/fixtures/dxil-metal/` (formerly
+    `crates/dxil-metal/`; standalone `380/392`, stage-aware routed `390/392`) and **`588 / 590`** repo-wide (`1a57147a2`, locked by
     `native-dxil` `26/26` at `8bffc67af`; all `588` live Metal 4.0 compiled, `0` invalid; `2`
     intentional negative controls — intentionally rejected, not bugs: `split_sync.dxil`,
     `include_helpers.dxil`).
@@ -627,15 +632,15 @@ Run all workspace commands **from `blood/`** (the directory containing `workspac
 ```sh
 cd blood
 export PATH="$HOME/.blood/toolchains/v0.0.25:$PATH"
-export BLOOD_DB=/tmp/aspf-blood-db
-blood --db "$BLOOD_DB" check --all-errors
-blood --db "$BLOOD_DB" lint
-# Run strictly ONE `packages/<name>` per invocation (workspace-wide `--list` still hangs, and
-# multi-package `blood test` cohorts cause `memo.a` bloat in 0.0.25)
-blood --db "$BLOOD_DB" test packages/<name>
+# Use separate isolated BLOOD_DB directories for check, lint, test, and release builds!
+blood --db /tmp/aspf-check-db check --all-errors
+blood --db /tmp/aspf-lint-db lint
+# Run strictly ONE `packages/<name>` per invocation in a DB separate from `blood lint`
+# (workspace-wide `--list` still hangs, and multi-package `blood test` cohorts cause `memo.a` bloat in 0.0.25)
+blood --db /tmp/aspf-test-db test packages/<name>
 # Use a SEPARATE BLOOD_DB for `--release` tests vs. `--release --opt s --lto off` builds!
 # For `packages/port-runner`, filter to a single test with `-k` (20.2–48.5 GiB RSS with --release)
-blood --db /tmp/aspf-blood-rtest-db test packages/port-runner --release --timeout 300 -k 'tier1'
+blood --db /tmp/aspf-rtest-db test packages/port-runner --release --timeout 300 -k 'tier1'
 ```
 
 - **Never run `blood check`, `blood test`, or `blood load` inside a member directory**
@@ -844,9 +849,9 @@ Package {
      the 5 `<prefix>_*` runtime hooks.
    - `staticlib` **refuses** any `Link` block containing `libs`, `lib_dirs`, `frameworks`, or
      `ld_flags`. Omit those from the `staticlib` package manifest (`.c`/`.m`/`.S` `c_sources` and
-     `c_flags` still compile into `.a`) and pass `-l` / `-framework` flags from Cargo `build.rs` or
-     `clang` — or emit `--emit cdylib` (which allows `frameworks` and hides the runtime).
-   - When linking from Rust (`rustc` / `cargo`), set `MACOSX_DEPLOYMENT_TARGET=15.0` to match
+     `c_flags` still compile into `.a`) and pass `-l` / `-framework` flags from `clang` / Xcode —
+     or emit `--emit cdylib` (which allows `frameworks` and hides the runtime).
+   - When linking from an external host toolchain, set `MACOSX_DEPLOYMENT_TARGET=15.0` to match
      Blood's deployment target.
    - For long-lived foreign threads calling into a Blood library, call `<prefix>_thread_enter()`
      (returns `i32`) on entry and `<prefix>_thread_leave()` on exit so thread-local arenas are
@@ -892,10 +897,11 @@ Package {
 
 ### Security & boundary gates (`scripts/audit_repo_hygiene.sh`, `[1/10]`–`[10/10]`)
 
-- `[1/10]`–`[6/10]`: zero submodules/gitlinks, `third_party/` untracked, `db/*.tsv` LFS policy, Rust
-  crate boundaries, zero tracked game binaries/assets/captures, zero personal machine paths or
-  Steam64 IDs, zero new Rust stubs beyond `db/stub_inventory.tsv`.
-- `[7/10]`: optional `cargo opsdb -- doctor` (pass `--doctor`).
+- `[1/10]`–`[6/10]`: zero submodules/gitlinks, `third_party/` untracked, `db/*.tsv` policy,
+  Blood-native package boundaries (and zero tracked `.rs`/`Cargo.toml`/`Cargo.lock` post-cutover),
+  zero tracked game binaries/assets/captures, zero personal machine paths or Steam64 IDs, and
+  `db/stub_inventory.tsv` schema validation.
+- `[7/10]`: optional `tools/opsdb.sh doctor --repo .` (pass `--doctor`).
 - `[8/10]`: zero non-comment `port_metal4`, `Metal`, `MetalFX`, or `objc2` references in
   `blood/packages/win32-*/package.blood` (also verified `0` across non-test, non-comment
   `blood/packages/win32-*/` sources).
@@ -1109,7 +1115,7 @@ as `THREAD_HANDLE_TAG`):
    (`141` pkgs) remain strictly `.Process`-free for iOS sandbox safety; `port-runner-cli` holds
    `.Process` on macOS for the async Tier-1 `.metallib` worker pool and async Windows PE
    `CreateProcess{A,W}` (`0x0908`, `e21d4d7bc`). `c6ec1e78d` added the MoltenVK 1.4.0 `1x1`
-   swapchain `drawableSize` guard and patch (`6` files under `crates/dxil-metal/tools/moltenvk/`);
+   swapchain `drawableSize` guard and patch (`6` files, relocated to `tools/moltenvk/`);
    the full `40`-case GPU corpus passed **`40/40`** in `--mode aot-only` (`MTL_DEBUG_LAYER=1`,
    `127.66s` harness at `14c35655a`, `0` `MTLDebug`).
 3. **`WaveHost` v2, 19-shard bridges & Win32 behavioral parity:** all `184 / 184` frozen `WaveHost`
@@ -1157,7 +1163,7 @@ as `THREAD_HANDLE_TAG`):
    screen `FBSOpenApplicationErrorDomain 7`). **`0`** `Developer ID Application` identities are
    installed (`1` `Apple Development`).
 5. **Hardware shader & compute limits (`8bffc67af` / `14c35655a`):** tracked DXIL is **`390/392`**
-   `crates/dxil-metal/` and **`588/590`** repo-wide (`2` intentional negative controls —
+   `tests/fixtures/dxil-metal/` and **`588/590`** repo-wide (`2` intentional negative controls —
    `split_sync.dxil`, `include_helpers.dxil`). Game scans leave `486` AMD AGS `0x7fff0ade` shaders
    (`330` AW2 + `156` OW) declined and `1` SM2 unsupported entry (`C5c` empty metadata-only
    `lib_6_6` stub `"empty DXIL library (0 functions, no RDAT function table)"`); `lib_6_6` support
@@ -1165,8 +1171,8 @@ as `THREAD_HANDLE_TAG`):
    zero-FFI `cubin-metal` (`v22`) now translates **`1,120/1,120`** (`9` listed) and
    **`1,566/1,566`** (`13` distinct), while raw SASS-only ELF `cubin` payloads (`0` on disk across
    all `13` distinct DLLs) remain declined; OpenDLSS-NR is excluded except `5` numeric helpers
-   (`--nr-*` stay exit-`2` in `d3d12-replay`). `games/alan-wake-2/crates/aw2-game` remains outside
-   `port-runner`.
+   (`--nr-*` stay exit-`2` in `d3d12-replay`, along with `--dispatch` and `--measure-dispatch`).
+   `games/alan-wake-2/crates/aw2-game` is archived on `legacy-rust`.
 
 ### Language & implementation notes
 
@@ -1195,7 +1201,8 @@ as `THREAD_HANDLE_TAG`):
     `_port_static_aot_{register_desc,host_xfer}` as `t` (globalized by
     `scripts/build_ios_staticlibs.sh` via `llvm-objcopy --globalize-symbol` + `ranlib`).
 
-- **`pspc.rs` vs `pspc.blood`:** `crates/port-loader/src/pspc.rs` implements opt-in offline
+- **`pspc.rs` vs `pspc.blood`:** Archived `legacy-rust:crates/port-loader/src/pspc.rs` (ported to
+  `blood/packages/port-loader-diag/pspc_sdk.blood`) implements opt-in offline
   PlayStation PC SDK discovery (not a binary cache), whereas
   `blood/packages/port-loader-diag/pspc.blood` is a standalone, bounds-checked `PSPC` v1
   little-endian precompiled shader pipeline cache binary codec (32-byte header, 56-byte entry rows
@@ -1235,7 +1242,7 @@ as `THREAD_HANDLE_TAG`):
 
 ## 11. Licensing
 
-The Blood workspace follows the root [`Cargo.toml`](../Cargo.toml#L30) combined SPDX expression
+The Blood workspace uses the repository's combined SPDX expression
 **`(MIT OR Apache-2.0) AND LGPL-2.1-or-later`** (original code dual-licensed under
 [`LICENSE-MIT`](../LICENSE-MIT) or [`LICENSE-APACHE`](../LICENSE-APACHE), plus
 [`LICENSE-LGPL-2.1`](../LICENSE-LGPL-2.1) for the Wine-derived portions below; see
@@ -1247,7 +1254,8 @@ terms):
   `MIT OR Apache-2.0` (including the `MIT OR Apache-2.0` `lewton` 0.10.2 Vorbis port under
   `blood/packages/wwise-vorbis/lewton/`).
 - **Wine-derived `LGPL-2.1-or-later` ports (`blood/packages/win32-*/`):** `LGPL-2.1-or-later`
-  ports derived from Wine (or ReactOS/other `LGPL-2.1-or-later` references in `crates/win32-rt/`)
+  ports derived from Wine (or ReactOS/other `LGPL-2.1-or-later` references archived in
+  `legacy-rust:crates/win32-rt/`)
   are permitted under `blood/packages/win32-*/` when the file's first 20 lines contain both
   `// SPDX-License-Identifier: LGPL-2.1-or-later` and a verbatim upstream copyright/origin comment.
   Files written independently remain `MIT OR Apache-2.0`. `SPDX-License-Identifier: GPL-` remains

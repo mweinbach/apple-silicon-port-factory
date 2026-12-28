@@ -1,5 +1,7 @@
 # Optimizing x86-64 translation on Apple Silicon
 
+> **Blood `0.0.25` note:** The active optimizing AOT translator lives in `blood/packages/x86-*` (build `port-runner` with `scripts/build_port_runner.sh`). Historical `crates/` links and `cargo` commands below refer to the archived `legacy-rust` branch; use `tools/opsdb.sh` for `steam-convert`, `bundle-verify`, `ios-bundle`, and `ios-verify`.
+
 Rust decodes the guest program and emits native AArch64. This compiler works on groups of
 decoded x86 instructions before emission, then arranges the generated blocks for direct
 execution. The [interpreter optimizer](INTERPRETER_LOOPS.md) can also execute whole loops
@@ -16,10 +18,10 @@ It fails if the primary executable produces no object or the link loses a module
 Repackage after updating the guest or the translator.
 
 ```sh
-cargo opsdb -- steam-convert /path/to/Game.exe --out out/Game.app --sign-identity -
-cargo opsdb -- bundle-verify out/Game.app --full
-cargo opsdb -- ios-bundle /path/to/Game.exe --target sim --release --out out/GameSim.app --sign -
-cargo opsdb -- ios-verify out/GameSim.app
+tools/opsdb.sh steam-convert /path/to/Game.exe --out out/Game.app --sign-identity -
+tools/opsdb.sh bundle-verify out/Game.app --full
+tools/opsdb.sh ios-bundle /path/to/Game.exe --target sim --release --out out/GameSim.app --sign -
+tools/opsdb.sh ios-verify out/GameSim.app
 ```
 
 These examples use local ad hoc signing. Use the appropriate identity and provisioning

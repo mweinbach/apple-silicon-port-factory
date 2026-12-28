@@ -1,5 +1,7 @@
 # Signed AOT across 100 x86-64 loops
 
+> **Archived (`legacy-rust`):** Pre-cutover benchmark measurements recorded against the legacy Rust runtime archived on the deletion-protected `legacy-rust` branch (`archive/legacy-rust` tag).
+
 See the [follow-up run](SIGNED_AOT_FOLLOWUP.md) for the same 100 operations
 after the REP transfer, packed floating-point and memory exchange changes.
 The results below describe the earlier build used for comparison.

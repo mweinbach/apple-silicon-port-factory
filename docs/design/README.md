@@ -1,8 +1,9 @@
 # Design Notes (`docs/design/`)
 
-> **Historical notes:** Files in this directory are design memos, audits, and experiment notes from
-> earlier development phases. Treat current source files, tests, and the top-level guides (starting
-> with [`docs/STATUS.md`](../STATUS.md)) as the source of truth.
+> **Historical archive:** Files in this directory are design memos, audits, and experiment notes
+> from earlier development phases and reference pre-cutover `crates/` paths archived on the
+> `legacy-rust` branch (`archive/legacy-rust` tag). Treat current `blood/packages/` sources, tests,
+> and the top-level guides (starting with [`docs/STATUS.md`](../STATUS.md)) as the source of truth.
 
 ## Advice & Architecture Memos
 

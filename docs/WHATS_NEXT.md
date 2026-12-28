@@ -15,20 +15,21 @@ anti-tamper or kernel anti-cheat requirement. Overwatch 2 reached its login scre
 next milestone requires interactive gameplay in both the universal runner and a packaged
 app, with all per-game settings in `games/<id>/game.toml`.
 
-1. Run `cargo opsdb -- audit-game /path/to/game --json` on the install. Check the main
+1. Run `tools/opsdb.sh audit-game /path/to/game --json` on the install. Check the main
    executable and its shipped DLLs. Review unresolved imports, stubbed APIs and instruction
    coverage before choosing the first guest test.
 2. Prewarm the manifest and boot with `--timeout-secs`, `--max-frames` and `--report-json`.
    A pre-present stall report gives the last heartbeat and thread stacks. For a fatal
    exception, inspect the crash JSON and the guest frames unwound from `.pdata`.
-3. Reproduce each blocker with a redistributable guest fixture. Verify the fix on the live
-   JIT and a prewarmed AOT run. Compare boot reports with `cargo opsdb -- report-diff`.
+3. Reproduce each blocker with a redistributable guest fixture under `tests/guest-corpus/`. Verify
+   the fix on the live JIT and a prewarmed AOT run. Compare boot reports with
+   `tools/opsdb.sh report-diff`.
 4. Enter gameplay, exercise input and audio, then save, quit and resume. Record the game
    build, manifest and observed result in [Status](STATUS.md).
 
 ## Package and relaunch
 
-Run `cargo opsdb -- steam-port <AppID>` for the selected Steam title, verify the resulting
+Run `tools/opsdb.sh steam-port <AppID>` for the selected Steam title, verify the resulting
 bundle with `bundle-verify`, then launch it cold from Finder and repeat the gameplay check.
 The signed synthetic bundle and headless/windowed graphics fixtures exercise separate parts
 of this path.

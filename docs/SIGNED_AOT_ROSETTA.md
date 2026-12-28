@@ -1,5 +1,7 @@
 # Signed AOT against Rosetta 2 on 100 x86-64 loops
 
+> **Archived (`legacy-rust`):** Pre-cutover benchmark measurements recorded against the legacy Rust runtime archived on the deletion-protected `legacy-rust` branch (`archive/legacy-rust` tag). See [`docs/STATUS.md`](STATUS.md) and [`blood/README.md`](../blood/README.md) for active Blood `0.0.25` results.
+
 **Signed AOT beat Rosetta 2 on 100/100 cases in both 40-round series** on
 an Apple M3 Ultra running macOS 27.3. The [previous comparison](https://github.com/mweinbach/apple-silicon-port-factory/blob/90aed0f60005bf2915588d30f0103a352618a4f4/docs/SIGNED_AOT_FOLLOWUP.md)
 had 54/100 wins. The measured revision was [`e91624d8cf`](https://github.com/mweinbach/apple-silicon-port-factory/commit/e91624d8cfe587ff5e8a1f1e61770b524820e133). The baseline was [`990730d3a4`](https://github.com/mweinbach/apple-silicon-port-factory/commit/990730d3a47f2fc2f09ebd2e5fad44e5acffe0df).

@@ -1,7 +1,9 @@
 # ToDos
 
 Live engineering backlog for the port factory. Check items off as commits land, and link the
-relevant crate/test when you add new ones.
+relevant Blood package/test when you add new ones. *(Historical checked items below may cite
+pre-cutover `crates/` paths archived on the deletion-protected `legacy-rust` branch /
+`archive/legacy-rust` tag.)*
 
 Related docs: [What's Next](WHATS_NEXT.md) · [What's Needed](WHATS_NEEDED.md) ·
 [End Goal](END_GOAL.md) · [Status](STATUS.md) · [Roadmap](ROADMAP.md)
@@ -75,7 +77,7 @@ Related docs: [What's Next](WHATS_NEXT.md) · [What's Needed](WHATS_NEEDED.md) �
 
 ---
 
-## CPU & Runtime (`crates/x86-runtime`, `crates/port-loader`)
+## CPU & Runtime (`blood/packages/x86-*`, `port-runner`)
 
 - [x] Build the first [optimizing AOT compiler](OPTIMIZING_AOT.md) with bounded multi-block
       regions, constant and liveness passes, layout scheduling and bounded parallel assembly.
@@ -157,9 +159,9 @@ Related docs: [What's Next](WHATS_NEXT.md) · [What's Needed](WHATS_NEEDED.md) �
 
 ---
 
-## Graphics & Shaders (`crates/d3d12-metal`, `crates/win32-rt`, `crates/dxil-metal`)
+## Graphics & Shaders (`blood/packages/d3d12-*`, `win32-d3d*`, `dxil-*`, `native-*`, `shader-*`)
 
-### Direct3D 11 (`crates/win32-rt/src/d3d11/`)
+### Direct3D 11 (`blood/packages/win32-d3d11/`)
 - [x] Implement `ID3D11DeviceContext::GenerateMips` (backed by Metal 4 `generateMipmapsForTexture:`
       via safe `d3d12-metal` `CommandList::generate_mips`, supporting immediate + deferred contexts,
       2D / 2D-array / cubemap textures, and mip/slice subranges).
@@ -174,7 +176,7 @@ Related docs: [What's Next](WHATS_NEXT.md) · [What's Needed](WHATS_NEEDED.md) �
       MRT rendering (22/22 `d3d11` GPU tests pass under `MTL_DEBUG_LAYER=1` with 0 validation
       errors).
 
-### Direct3D 12 & MetalFX (`crates/d3d12-metal/`)
+### Direct3D 12 & MetalFX (`blood/packages/d3d12-*`, `metal-core`, `port-metal4`)
 - [x] Verify `MTL4FXSpatialScaler` live inside Alan Wake 2 (`PORT_METALFX=1` vs `PORT_METALFX=0`)
       for visual quality, HDR tonemap output, multi-resolution (`1440x810→1920x1080` and
       `960x540→1280x720`), and frame time: dispatches 1.0×/frame directly in `ColorProcessingMode::Hdr`
@@ -203,7 +205,7 @@ Related docs: [What's Next](WHATS_NEXT.md) · [What's Needed](WHATS_NEEDED.md) �
       `validate_inactive_dsv`, and `metal-core` `39/39`; and at `8bffc67af` [`90s`, cold cache]:
       `63` presents, `pso_ok=633/err=0`, `0` `MTLDebug`, `0` `validate_inactive_dsv`.)*
 
-### Vulkan (`crates/win32-rt/src/misc/vulkan_1.rs`)
+### Vulkan (`blood/packages/vulkan-*`, `win32-vulkan*`)
 - [x] Support [offline guest playback](VULKAN_PACKAGING.md) for checked graphics and
       compute layouts. Verify both descriptor modes with the optional sealed driver.
 - [ ] Extend guest admission one complete host contract at a time. Check bindings,
@@ -221,7 +223,7 @@ Related docs: [What's Next](WHATS_NEXT.md) · [What's Needed](WHATS_NEEDED.md) �
       device address / copy_commands2 / maintenance4, and `VK_KHR_portability_subset` device
       injection).
 
-### Shaders (`crates/dxil-metal/`)
+### Shaders (`blood/packages/dxil-*`, `native-*`, `shader-*`)
 
 - [x] Add the [shader kit](SHADER_KIT.md) with direct imports, checked binding metadata,
       pipeline selection, capture replay and offline libraries. Keep compatibility defaults.
@@ -242,7 +244,7 @@ Related docs: [What's Next](WHATS_NEXT.md) · [What's Needed](WHATS_NEEDED.md) �
       cold-cache frames at `8bffc67af`; frame `10,821` has not yet been reached.)*
 - [x] Repeat device links for all 592 prepared Vulkan sample paths before and after
       optimization. Keep the five alternate inputs and the separately composed group
-      identified in the [recovery procedure](../crates/dxil-metal/tools/spirv-reference/RECOVERY.md).
+      identified in the recovery procedure (`legacy-rust:crates/dxil-metal/tools/spirv-reference/RECOVERY.md`).
 - [ ] Qualify execution on more real inputs. Track submission, readback, rendering and
       timing separately. Keep mismatches and unsupported inputs visible. *(Blood `14c35655a`: GPU
       corpus **`40/40`** in `--mode aot-only` [`MTL_DEBUG_LAYER=1`, `127,657 ms`], `cubin-metal`
@@ -255,12 +257,11 @@ Related docs: [What's Next](WHATS_NEXT.md) · [What's Needed](WHATS_NEEDED.md) �
       `lib_6_6` stub; `dstoragecore.dll` `30/30` live Metal 4.0 `.metallib`], OW **`736/892`**
       [`156` AMD AGS, `100.0%` non-AGS], AW2 **`1,437/1,767`** [`330` AMD AGS].)*
 - [ ] Qualify individual optimizations with controlled output checks and repeated frame runs on
-      each target. Rebuild the selection when compiler inputs change. See the
-      [promotion procedure](../tools/shader-promotion/README.md). *(At `1a57147a2`,
-      `tools/shader-promotion` unit tests pass **`131/131`** [`11.214s`]; controlled output checks
-      and repeated-frame qualification remain open.)*
-- [x] Verify offline SPIR-V and WGSL conversion to Metal libraries. The
-      [CLI tests](../crates/port-factory/tests/shader_kit.rs) dispatch exported functions
+      each target. Rebuild the selection when compiler inputs change. *(Note: the legacy Rust
+      `tools/shader-promotion/` harness is archived on `legacy-rust`; last verified `131/131` at
+      `1a57147a2`.)*
+- [x] Verify offline SPIR-V and WGSL conversion to Metal libraries. The legacy CLI tests
+      (`legacy-rust:crates/port-factory/tests/shader_kit.rs`) dispatched exported functions
       on Metal using the reported names and slots. See the [offline guide](OFFLINE_SHADERS.md).
 - [x] Keep `dxil-metald` worker cleanly managed on process exit (`crates/dxil-metal/src/{bin/dxil-metald.rs,helper.rs}`):
       added macOS `kqueue(EVFILT_PROC | NOTE_EXIT)` parent-death watchdog, async-signal-safe
@@ -282,7 +283,7 @@ Related docs: [What's Next](WHATS_NEXT.md) · [What's Needed](WHATS_NEEDED.md) �
 
 ---
 
-## Win32, Input & Audio (`crates/win32-rt`, `crates/wwise-audio`)
+## Win32, Input & Audio (`blood/packages/win32-*`, `wwise-*`)
 
 - [x] **[Refresh the Wine 11.23 binding reference to Wine 12.0-rc2](WINE_BINDINGS.md).**
       Track changes in x64 export declarations, separate versioned DLL tables, compare the
@@ -360,7 +361,7 @@ Related docs: [What's Next](WHATS_NEXT.md) · [What's Needed](WHATS_NEEDED.md) �
 
 ---
 
-## Factory CLI & Packaging (`crates/port-factory/`)
+## Factory CLI & Packaging (`blood/packages/port-factory/`, `factory-*`)
 
 - [x] **Standalone ASPF engineering (Steps 2–4, 6–10)** — [DMG pipeline](RELEASE.md),
       SDK updates, licensing and release workflow.
@@ -410,20 +411,15 @@ Related docs: [What's Next](WHATS_NEXT.md) · [What's Needed](WHATS_NEEDED.md) �
       `AW2_CAMERA_TRACE=1` forest walk).
 - [ ] Complete a clean native ARM64 playthrough of Return 0 and Chapter 1 (verifying MetalFX,
       audio, gamepad/mouse input, and `~/Translator` save/load).
-- [ ] Keep `cargo check -p aw2-game --no-default-features` and `cargo check -p port-loader
-      --features aw2 --bin aw2-loader` green whenever shared signatures in `x86-runtime` or
-      `win32-rt` change. *(Unchanged `crates/`/`games/` in Wave 29; last verified at `1a57147a2`:
-      `port-factory ios_bundle::device` `7/7`, `port-manifest`
-      `35/35`, `port-loader manifest` `4/4`, `aw2-game --no-default-features` passed **`rc=0`** [`0`
-      warnings, `118.53s`]; `aw2-loader --features aw2` passed **`rc=0`** [`0` errors, `921.42s`,
-      `1` expected `wwise-audio` missing untracked Vorbis codebook warning].)*
-- [ ] Update `db/progress.tsv` and `db/throws.tsv` via `tools/fndb.sh sync` whenever hand-decompiled
-      functions in `aw2-game` change. *(Read-only `tools/fndb.sh report` on CoW copy at
-      `1a57147a2`: `244,796` funcs / `9,322` verified / `235,473` draft.)*
+- [ ] *(Archived on `legacy-rust`)* Legacy `aw2-game` / `aw2-loader` build checks and
+      `tools/fndb.sh sync` (`db/progress.tsv`, `db/throws.tsv`) no longer apply on the Blood-only
+      branch; Alan Wake 2 now runs on universal `port-runner` via `games/alan-wake-2/game.toml`.
+      *(Last dual-tree check at `1a57147a2`: `aw2-game --no-default-features` `rc=0`, `aw2-loader`
+      `rc=0`, `fndb` `244,796` funcs / `9,322` verified / `235,473` draft.)*
 
 ---
 
-## Blood `0.0.25` Workspace (`blood/`)
+## Blood `0.0.25` Workspace (`blood/` — sole active runtime)
 
 - [x] Embed `port-dll-tables` (`7,916` versioned forwards + `4,585` Wine 12 rows via
       `tools/gen_blood_dll_tables.py`), add clean-room `win32-wldap32` and `win32-steam` (`123`
@@ -735,8 +731,8 @@ Related docs: [What's Next](WHATS_NEXT.md) · [What's Needed](WHATS_NEEDED.md) �
       `0xecaa40`, `0x1e2b210`; `1` `atomic_int64_typed_resource`: `0x23858f0`) — exact `100%`
       Rust parity on `1,236 / 1,767` AW2 and `374 / 392` tracked DXIL shaders.
 - [ ] Track remaining upstream/external/hardware shader declines (`8bffc67af` / `14c35655a`):
-      tracked DXIL is **`390 / 392`** `crates/dxil-metal/` (standalone `380/392`, stage-aware routed
-      `390/392`) and **`588 / 590`** repo-wide (`1a57147a2`, locked by `native-dxil` `26/26` at
+      tracked DXIL is **`390 / 392`** `tests/fixtures/dxil-metal/` (formerly `crates/dxil-metal/`;
+      standalone `380/392`, stage-aware routed `390/392`) and **`588 / 590`** repo-wide (`1a57147a2`, locked by `native-dxil` `26/26` at
       `8bffc67af`; all `588` live Metal 4.0 compiled, `0` invalid), leaving only **`2`**
       intentional `.dxil` negative controls (`split_sync.dxil`, `include_helpers.dxil` —
       intentionally rejected, not bugs). Game PE32+ `--translate-only` scans (`8bffc67af`, `0`

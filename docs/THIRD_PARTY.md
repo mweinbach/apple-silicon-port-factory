@@ -20,10 +20,10 @@ and `vgmstream`). Pass `--all` to include every reference checkout.
 | Component | Version | How it's used | Install |
 |---|---|---|---|
 | **Apple Metal Shader Converter** (`libmetalirconverter.dylib`) | 4.0.1 | Optional reference compiler for `msc` and `prefer-native` on macOS. | `./scripts/install_metal_shader_converter.sh` → `~/.local/opt/metal-shaderconverter` (override `METAL_IRCONVERTER_DYLIB`) |
-| **dxilconv** (`libdxilconv.dylib`) | Pinned DXC commit (NCSA) | Optional SM 4/5 FXC DXBC → DXIL converter for the MSC path. Built from open-source Microsoft DXC with a small macOS build patch. | `crates/dxil-metal/tools/dxilconv/build.sh` → `~/.local/lib` (override `AW2_DXILCONV`) |
-| **MoltenVK** (`libMoltenVK.dylib`) | 1.4.0 (or Homebrew / Vulkan SDK) | Optional runtime backend dynamically `dlopen`ed by `crates/win32-rt/src/misc/vulkan_1.rs` for Windows Vulkan games. | `crates/dxil-metal/tools/moltenvk/build.sh` or `brew install molten-vk` (override `PORT_VULKAN_DYLIB`) |
-| **FFmpeg** (`libavutil 61`, `libavcodec 63`, `libavformat 63`, `libswscale 10`, `libswresample 7`) | 9.0.1 (LGPL-2.1+) | Optional media decode/demux runtime dynamically `dlopen`ed by `crates/win32-rt/src/misc/mediadecoders/ffmpeg.rs`. | `./scripts/build_ffmpeg.sh` → `~/.local/opt/ffmpeg-9.0.1/lib` (override `PORT_FFMPEG_LIB_DIR`; auto-discovered before Homebrew) |
-| **Xcode Metal Toolchain** (`xcrun -sdk macosx metal`) | Matching Xcode | Builds native Direct3D and Naga-generated MSL into `.metallib` files. | Xcode / `xcodebuild -downloadComponent MetalToolchain` |
+| **dxilconv** (`libdxilconv.dylib`) | Pinned DXC commit (NCSA) | Optional SM 4/5 FXC DXBC → DXIL converter for the MSC path. Built from open-source Microsoft DXC with a small macOS build patch. | Archived helper at `legacy-rust:crates/dxil-metal/tools/dxilconv/build.sh` → `~/.local/lib` (override `AW2_DXILCONV`) |
+| **MoltenVK** (`libMoltenVK.dylib`) | 1.4.0 (or Homebrew / Vulkan SDK) | Optional runtime backend dynamically `dlopen`ed by `blood/packages/win32-vulkan` for Windows Vulkan games. | `tools/moltenvk/build.sh` or `brew install molten-vk` (override `PORT_VULKAN_DYLIB`) |
+| **FFmpeg** (`libavutil 61`, `libavcodec 63`, `libavformat 63`, `libswscale 10`, `libswresample 7`) | 9.0.1 (LGPL-2.1+) | Optional media decode/demux runtime dynamically `dlopen`ed by `blood/packages/port-runner/native/ffmpeg_opt_bridge.c`. | `./scripts/build_ffmpeg.sh` → `~/.local/opt/ffmpeg-9.0.1/lib` (override `PORT_FFMPEG_LIB_DIR`; auto-discovered before Homebrew) |
+| **Xcode Metal Toolchain** (`xcrun -sdk macosx metal`) | Matching Xcode | Builds native Direct3D and SPIR-V-generated MSL into `.metallib` files. | Xcode / `xcodebuild -downloadComponent MetalToolchain` |
 
 ---
 
@@ -37,10 +37,10 @@ Fetched via `./scripts/third_party.sh` (plain `git clone --depth 1`, no git subm
 | `wine-12` | [wine-mirror/wine](https://github.com/wine-mirror/wine) | Win64 API declarations, conformance tests and implementation references pinned to `wine-12.0-rc2`. |
 | `directx-headers` | `microsoft/DirectX-Headers` | Authoritative D3D12/DXGI COM vtable layouts, structs, and GUIDs for `win32-rt` and `d3d12-metal`. |
 | `faudio` | `FNA-XNA/FAudio` | Reference for XAudio2 semantics (today `xaudio2_9redist.dll` runs on our CoreAudio WASAPI shim). |
-| `vgmstream` | `vgmstream/vgmstream` | Wwise `.wem` Vorbis codebook tables (consumed at build time by `crates/wwise-audio/build.rs`) and decoder reference. |
-| `wwiser` | `bnnm/wwiser` | Wwise 2022.1 (v145) `.bnk` HIRC layout reference for `crates/wwise-audio`. |
-| `opendlss-nr` | `maanHimself/OpenDLSS-NR` (MIT) | Reference implementation and parity specifications for the opt-in Metal 4.1 neural rendering backend in `crates/d3d12-metal/src/metal/nr/` (contains no NVIDIA weights or headers). |
-| `DirectStorage` / `NVIDIA/libdeflate` | `microsoft/DirectStorage` (Apache-2.0) · `NVIDIA/libdeflate` (MIT / Apache-2.0, Eric Biggers & NVIDIA) | Microsoft GDeflate v1 specification, 32-way interleaved Deflate64 bitstream layout, and 2-level Huffman decode-table algorithm referenced by `crates/win32-rt/src/misc/dstorage/gdeflate.rs`. |
+| `vgmstream` | `vgmstream/vgmstream` | Wwise `.wem` Vorbis codebook tables and decoder reference (`blood/packages/wwise-vorbis/`). |
+| `wwiser` | `bnnm/wwiser` | Wwise 2022.1 (v145) `.bnk` HIRC layout reference for `blood/packages/wwise-*`. |
+| `opendlss-nr` | `maanHimself/OpenDLSS-NR` (MIT) | Reference implementation and parity specifications (archived `legacy-rust:crates/d3d12-metal/src/metal/nr/`; deferred in Blood except `5` numeric helpers; `--nr-*` exit `2` in `d3d12-replay`). |
+| `DirectStorage` / `NVIDIA/libdeflate` | `microsoft/DirectStorage` (Apache-2.0) · `NVIDIA/libdeflate` (MIT / Apache-2.0, Eric Biggers & NVIDIA) | Microsoft GDeflate v1 specification, 32-way interleaved Deflate64 bitstream layout, and 2-level Huffman decode-table algorithm referenced by `blood/packages/win32-gpu-vendor/`. |
 
 ### Wine reference and export audit
 
@@ -55,19 +55,13 @@ existing checkout at its current revision. The runtime and ordinary builds work 
 python3 tools/wine_exports.py --since wine-11.23 gdiplus vcomp vcomp90 vcomp100 vcomp110 vcomp120 vcomp140 fwpuclnt
 python3 tools/wine_exports.py --summary shcore shlwapi wininet oleaut32
 python3 -B -W error -m unittest tools.test_wine_exports
-python3 -B tools/wine_nls_bestfit.py --check
-cargo opsdb -- win32-sync
 python3 -B tools/wine_exports.py --all-dlls --check-bound-ordinals
-cargo opsdb -- doctor
-cargo test -p win32-rt --target aarch64-apple-darwin --test export_catalog --test wine_reference -- --include-ignored --test-threads=1 --nocapture
-cargo test -p win32-rt --example wine_gaps -- --test-threads=1
-mkdir -p out
-python3 -B tools/wine_exports.py --all-dlls | cargo run --quiet -p win32-rt --example wine_gaps > out/wine-gaps.tsv
-PORT_TEST_INTERP_LOOPS=1 cargo test -p port-loader --target aarch64-apple-darwin --test os_guest_corpus -- win32_ --test-threads=1
-PORT_TEST_INTERP_LOOPS=1 cargo test -p port-loader --target aarch64-apple-darwin --test wine_guest_corpus -- --test-threads=1
-PORT_TEST_INTERP_LOOPS=1 cargo test -p port-loader --target aarch64-apple-darwin --test wine_abi_guests -- --ignored --test-threads=1
-PORT_TEST_INTERP_LOOPS=1 cargo test -p port-loader --target aarch64-apple-darwin --test wine_stub_exceptions -- --ignored --nocapture
+tools/opsdb.sh doctor --repo .
+for g in tools/gen_*.py; do python3 "$g" --check; done
+python3 tools/blood_guest_corpus.py --runner ./out/port-runner
 ```
+*(The legacy Rust `tools/wine_nls_bestfit.py`, `wine_gaps` example, and `cargo test -p win32-rt`
+commands are archived on `legacy-rust`.)*
 
 The Python scanner compares literal DLLs in `db/win32_apis.tsv` to the optional
 checkout. An `@` means the declaration gives no fixed ordinal. By default
@@ -116,7 +110,7 @@ Pinned to match the versions shipped by Alan Wake 2 v1.2.10:
 
 | Middleware | How we handle it |
 |---|---|
-| **Audiokinetic Wwise 2022.1** | Runs as original guest code over our CoreAudio WASAPI shim for any game, or natively via `crates/wwise-audio` (`AW2_AUDIO=native` for Alan Wake 2). |
+| **Audiokinetic Wwise 2022.1** | Runs as original guest code over our CoreAudio WASAPI shim for any game, or natively via `blood/packages/wwise-*`. |
 | **Compression DLLs (`oo2core_*`, `zstd`, `lz4`)** | Let shipping PE DLLs execute natively through `x86-runtime`'s ARM64 block JIT unless a real, tested native implementation exists — never stub them with `memcpy`. |
 | **Coherent Gameface (`cohtml`, `RenoirCore`, `v8`)** | Runs through `x86-runtime` + `d3d12-metal` (V8 with `--jitless` when configured via `game.toml` to avoid guest RWX codegen). |
 | **Bink 2 (`bink2w64.dll`)** | Runs through `x86-runtime`; historical BinkGPU SM 5.0 shader tests used `libdxilconv` → Metal 4, and Bink audio runs via `xaudio2_9redist.dll` on our WASAPI shim. |

@@ -21,10 +21,10 @@ labels: game-compat
 ### Audit Output
 Paste the output of:
 ```sh
-cargo opsdb -- win32-audit /path/to/Game
-cargo opsdb -- anticheat-audit /path/to/Game/Game.exe
+tools/opsdb.sh win32-audit /path/to/Game
+tools/opsdb.sh anticheat-audit /path/to/Game/Game.exe
 ```
 
 ### Runtime Result & Blockers
-- What happens when launching via `cargo runner -- --manifest games/<id>/game.toml --game-dir /path/to/Game`?
+- What happens when launching via `./out/port-runner --manifest games/<id>/game.toml --game-dir /path/to/Game`?
 - List any `UNIMPLEMENTED dll!Export`, unimplemented x86-64 opcodes, shader errors, or crashes observed.

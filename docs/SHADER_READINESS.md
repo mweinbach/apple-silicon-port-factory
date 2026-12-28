@@ -38,7 +38,7 @@ live bindings and output on each target device.
 The original M3 Ultra qualification ran on macOS 27.3 with locally signed
 apps and guest tools from `82ae2cd1d`. The newer compiler and replay executables
 at `29d0a3954` include a separate opt-in threadgroup optimization and
-[sealed library comparisons](../crates/d3d12-replay/README.md#compare-standalone-libraries).
+`d3d12-replay --compare-standalone` (`legacy-rust:crates/d3d12-replay/README.md`).
 The trace checker introduced at `28ebaad8d` reads saved process logs. The recapture
 planner at `9e6d94f5c` checks register ranges and capture budgets. Running a
 newer checker against an existing app leaves the app's compiler and
@@ -73,7 +73,7 @@ command bridge.
 This full kit predates the static ARM64 host added in `a17f3ef5f`.
 When using that earlier kit with a newer app packager, pass
 `--no-static-aot` to retain its original CPU path. For static app builds,
-use a full kit containing `libport_loader.a` from the same Cargo build
+use a full Runtime SDK containing `libport_ios_host_ios.a` and `libaspf_cryptokit.a` from the same build
 as `port-runner`. Verify the archive, the linked modules and the signed
 app separately. The compiler-only archive excludes the host library.
 
@@ -369,7 +369,7 @@ all five during preparation and traced none at runtime. Both runs warned
 about a missing aliasing barrier after a whole depth copy and unspecified
 stencil contents. The historical command list failed at close after
 present 10,821. It has no recorded recipe identity. Keep the
-[attachment rejection](../crates/d3d12-metal/NATIVE_DEPTH_ATTACHMENT.md#tracing-an-inactive-dsv-refusal)
+attachment rejection (`legacy-rust:crates/d3d12-metal/NATIVE_DEPTH_ATTACHMENT.md`)
 open. Similar frame numbers do not establish that the same draws ran.
 
 A separate check matched 6,646 active fragment stages to their linked
@@ -431,7 +431,7 @@ limits before recording again. A plan leaves the original failure exit
 intact. It cannot reconstruct a missing texture.
 
 For a discrepancy, inspect the snapshot and run the
-[repeat procedure](../crates/d3d12-replay/README.md). The replayer restores
+repeat procedure (`legacy-rust:crates/d3d12-replay/README.md`). The replayer restores
 the same input before each execution. Preserve the exit status when the
 report contains a mismatch. The locator maps the first differing byte to
 a resource, its possible bindings and texture coordinates where available.
@@ -535,7 +535,7 @@ time fell by 71–76%, but the two lighting dispatches still took 4.30–4.90 ti
 the recorded GPU time and retained both byte mismatches. Keep these
 options off. The combined trial cannot isolate individual passes.
 
-A separate [threadgroup optimization](../crates/dxil-metal/src/native_dxil/memory/vectors.rs)
+A separate threadgroup optimization (`legacy-rust:crates/dxil-metal/src/native_dxil/memory/vectors.rs`)
 groups four aligned words after proving the address and use constraints.
 In two prototype runs on a mip-generation dispatch it reduced native time
 from 104.02 to 70.75 µs and from 103.87 to 70.35 µs. All 96 pairs
@@ -551,8 +551,8 @@ device and frame tests.
 #### How much of the depth gap remains?
 
 On one original `darknessFadeAwayDepthCS` dispatch, the guarded
-[level-zero path](../crates/dxil-metal/src/native_dxil/texture/lod.rs)
-saved about a third of native GPU time. The [compiler](../crates/dxil-metal/src/native_dxil/optimize.rs)
+level-zero path (`legacy-rust:crates/dxil-metal/src/native_dxil/texture/lod.rs`)
+saved about a third of native GPU time. The compiler (`legacy-rust:crates/dxil-metal/src/native_dxil/optimize.rs`)
 found one explicit level-zero sample outside a loop. The shader checks
 the live texture and sampler before using the hardware path and keeps
 the full filter for other bindings.

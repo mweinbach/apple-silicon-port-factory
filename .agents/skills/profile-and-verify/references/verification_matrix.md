@@ -2,33 +2,38 @@
 
 ## 1. Fast Targeted Verification Commands (By Subsystem)
 
-Stay on `port-runner` (~15 s) and `aw2-core` (~15 s) rather than rebuilding full `aw2` shards
-(~8+ min) unless you touched generated shards!
+Run all `blood` commands **from `blood/`** with **isolated `BLOOD_DB` directories** (never reuse a
+`BLOOD_DB` across worktrees or run `blood test` in the same DB after `blood lint`; never mix
+`--release` and `--release --opt s --lto off` in one DB; pass strictly **one `packages/<name>`**
+per `blood test` call).
+
+*Memory reference (`blood 0.0.25`):* `port-factory` (`5.47 GiB` RSS) and `d3d12-replay` (`5.09 GiB`)
+fit on hosted `macos-26` (`7 GiB` RAM); `blood check` (`18.58 GiB`), `port-runner` (`50.71 GiB`),
+`port-runner -k --release` tests (`20.2–75.1 GiB`), and `libport_ios_host_ios.a` (`60.40 GiB`)
+require a high-RAM Apple Silicon runner (`>= 64 GiB`).
 
 ### Baseline Universal Gate (Run Before Every Commit / PR)
 ```sh
-cargo runner-build
-cargo factory-test -- --test-threads=1
-cargo opsdb -- doctor
-scripts/audit_repo_hygiene.sh --staged
+bash scripts/audit_repo_hygiene.sh --staged --doctor
+for g in tools/gen_*.py; do python3 "$g" --check; done
+(cd blood && blood --db /tmp/aspf-check-db check --all-errors)
+(cd blood && blood --db /tmp/aspf-lint-db lint <changed.blood>)
 ```
 
 ### Subsystem Gates
 
 | Subsystem Edited | Verification Commands |
 |---|---|
-| **`crates/win32-rt` (any export)** | `python3 .agents/skills/implement-win32-api/scripts/audit_win32_module.py <file.rs>` + `cargo opsdb -- win32-sync && cargo opsdb -- doctor` + `cargo test -p win32-rt --lib --target aarch64-apple-darwin -- <module> --test-threads=1` + `cargo check -p win32-rt --lib --target aarch64-apple-ios` |
-| **`crates/win32-rt` (`plain_builtin_fns` / `handles` / `d3d12::cmdlist`)** | `cargo test -p win32-rt --lib --target aarch64-apple-darwin -- plain_and_pure_math handles d3d12 --test-threads=1` |
-| **`crates/win32-rt` (TLS / Crypto / Authenticode)** | `cargo test -p win32-rt --lib --target aarch64-apple-darwin -- misc::secur32 misc::crypt32 misc::bcrypt misc::wintrust misc::winhttp misc::libcurl --test-threads=1` |
-| **`crates/win32-rt` (CLR / .NET / Mono)** | `cargo test -p win32-rt --lib --target aarch64-apple-darwin -- misc::clr misc::hostfxr misc::coreclr misc::mscoree misc::mono_2_0_bdwgc dotnet_and_mono_runtime_bridges --test-threads=1` |
-| **`crates/win32-rt` (Middleware: Bink2/FMOD/XAudio2/DirectML/DirectStorage/D3DCompiler/XeSS)** | `cargo test -p win32-rt --lib --target aarch64-apple-darwin -- misc::bink2w64 misc::fmod misc::xaudio2_9redist misc::dstorage misc::directml misc::mfplat misc::d3dcompiler_47 misc::libxess --test-threads=1` |
-| **`crates/x86-runtime` / `ops_db`** | `cargo opsdb -- sync && cargo opsdb -- doctor` + `cargo test -p x86-runtime --lib --target aarch64-apple-darwin -- --test-threads=1` + `cargo test -p x86-runtime --test aot_multi_module_verify --target aarch64-apple-darwin -- --test-threads=1` + `cargo check -p x86-runtime --lib --target aarch64-apple-ios` |
-| **`crates/d3d12-metal` / D3D11 / Vulkan / MetalFX** | `MTL_DEBUG_LAYER=1 cargo test -p d3d12-metal --lib --target aarch64-apple-darwin -- --test-threads=1` + `MTL_DEBUG_LAYER=1 cargo test -p win32-rt --lib --target aarch64-apple-darwin -- d3d11 dxgi d3d12::swapchain misc::vulkan_1 --test-threads=1` + `MTL_DEBUG_LAYER=1 cargo test -p port-loader --test d3d11_e2e --target aarch64-apple-darwin -- --test-threads=1` (+ `PORT_TEST_MOLTENVK=1 ... vulkan_e2e`) |
-| **`crates/dxil-metal`** | `cargo test -p dxil-metal --target aarch64-apple-darwin -- --test-threads=1` (+ `cargo opsdb -- shader-formats --sync` if `formats.rs` changed) |
-| **`crates/wwise-audio` / `win32-rt/src/audio`** | `cargo test -p wwise-audio --lib --target aarch64-apple-darwin` + `cargo test -p win32-rt --lib --target aarch64-apple-darwin -- audio misc::setupapi` + `cargo test -p win32-rt --lib --features wwise-bridge --target aarch64-apple-darwin -- audio` |
-| **`crates/port-factory` / `ios/` / `bink2-codec`** | `cargo test -p port-factory --test bundle_cold_launch --target aarch64-apple-darwin -- --test-threads=1` + `cargo test -p bink2-codec --target aarch64-apple-darwin` + `IPHONEOS_DEPLOYMENT_TARGET=17.0 cargo ios-sim-lib` |
-| **Shared traits / signatures (`x86-runtime`, `win32-rt`, `port-loader`)** | `cargo check -p aw2-game --no-default-features --target aarch64-apple-darwin` + `cargo check -p port-loader --features aw2-core --target aarch64-apple-darwin` + `cargo check -p win32-rt --lib --target x86_64-apple-darwin` |
-| **Rust 2024 lint check** | `RUSTFLAGS="-D warnings -W rust-2024-compatibility" cargo check -p <crate> --target aarch64-apple-darwin` (catches `dangerous_implicit_autorefs` and `static_mut_refs`) |
+| **`blood/packages/win32-*`** | `(cd blood && blood --db /tmp/aspf-test test packages/<pkg>)` + `for g in tools/gen_*.py; do python3 "$g" --check; done` + `bash scripts/audit_repo_hygiene.sh` + `tools/opsdb.sh doctor --repo .` |
+| **`blood/packages/x86-*` / `factory-catalogs`** | Sequential `blood --db /tmp/aspf-test test packages/<pkg>` across touched `x86-*` / `a64-encode` / `factory-catalogs` + `python3 tools/gen_blood_codegen_hash.py --check` + `tools/opsdb.sh doctor --repo .` |
+| **`blood/packages/d3d12-*` / `vulkan-*` / `cubin-metal` / `win32-d3d*`** | `MTL_DEBUG_LAYER=1` sequential `blood --db /tmp/aspf-test test packages/<pkg>` + `python3 tools/blood_guest_corpus.py --runner ./out/port-runner` |
+| **`blood/packages/dxil-*` / `native-*` / `shader-*` / `win32-d3dcompiler`** | `DXIL_REQUIRE_METAL=1 blood --db /tmp/aspf-test test packages/native-dxil` (`588/590` in `tests/fixtures/`) + sequential `dxil-*` / `shader-hub` / `shader-tools` / `win32-d3dcompiler` |
+| **`blood/packages/wwise-*` / `win32-audio`** | Sequential `blood --db /tmp/aspf-test test packages/<pkg>` for `wwise-{format,vorbis,dsp,engine}`, `win32-audio`, `win32-xaudio2`, `win32-fmod-openal-ext` |
+| **`blood/packages/port-factory` / `factory-*` / `port-manifest`** | Sequential `blood --db /tmp/aspf-test test packages/{port-manifest,factory-catalogs,factory-doctor,factory-bundle,port-factory}` + `tools/opsdb.sh doctor --repo .` |
+| **`blood/packages/port-runner` / `port-runner-cli`** | `scripts/build_port_runner.sh --release --db /tmp/aspf-runner-db -o out/port-runner` + single-test `-k` in separate DB: `blood --db /tmp/aspf-rtest test packages/port-runner --release --timeout 300 -k '<pat>'` |
+| **`blood/packages/port-ios-host` / `ios/PortHost` / `bink2-codec`** | `scripts/build_ios_staticlibs.sh --core --core-pkg port-ios-host --target ios-arm64 --opt s` + `blood --db /tmp/aspf-test test packages/bink2-codec` |
+| **`macos/ASPF`** | `swift test --package-path macos/ASPF` |
+| **`scripts/` / `tools/` Python** | `bash -n scripts/*.sh tools/*.sh` + `python3 -m unittest discover -s tools/port_acquire/tests -v` + `python3 -m unittest discover -s scripts -p 'test_*.py' -v` + `python3 -m unittest discover -s tools -p 'test_*.py' -v` |
 
 ## 2. Profiling Environment Variable Quick Card
 

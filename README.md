@@ -24,7 +24,7 @@ issues, and proposed optimizations, each tied to the code it would touch.
 >   compatibility gaps. Pull requests adding new game targets, Win32 APIs, x86-64 instructions, or
 >   graphics/audio fixes are welcome (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 > - **No anti-cheat or DRM circumvention.** Kernel anti-cheat requirements are detected and
->   reported honestly (`cargo opsdb -- anticheat-audit`); bypasses are explicitly out of scope.
+>   reported honestly (`tools/opsdb.sh anticheat-audit`); bypasses are explicitly out of scope.
 > - **No affiliation.** This project is independent and is not affiliated with, endorsed by, or
 >   supported by Apple, Microsoft, Remedy Entertainment, Blizzard Entertainment, Valve, NVIDIA, AMD,
 >   Audiokinetic, or RAD Game Tools. All trademarks belong to their respective owners.
@@ -33,77 +33,94 @@ issues, and proposed optimizations, each tied to the code it would touch.
 
 ## Architecture
 
-This is a single, self-contained monorepo (zero git submodules; `db/` catalogs are plain text and
-only the large Alan Wake 2 analysis tables are stored via Git LFS). Universal runtime code lives in `crates/`; an incremental experimental Blood `0.0.21` workspace
-lives alongside it in [`blood/`](blood/README.md) ([`blood/workspace.blood`](blood/workspace.blood));
-per-game manifests and
-opt-in game targets live in `games/<id>/` (currently including **Overwatch** and **Alan Wake 2**,
-plus a starter template at [`games/_template/game.toml`](games/_template/game.toml)).
+This is a single, self-contained monorepo (zero git submodules; `db/` catalogs are plain text).
+The sole active runtime is the **Blood `0.0.25`** workspace under [`blood/`](blood/README.md)
+(**`317`** packages in [`blood/workspace.blood`](blood/workspace.blood), kept in place under
+`blood/`). The legacy Rust workspace (`crates/`, `games/alan-wake-2/crates/`, and Rust-only tools)
+is archived on the deletion-protected `legacy-rust` branch and the `archive/legacy-rust` tag.
+Declarative per-game manifests live in `games/<id>/` (including **Overwatch**, **Alan Wake 2**,
+and **Marvel's Spider-Man 2**, plus a starter template at
+[`games/_template/game.toml`](games/_template/game.toml)).
 
-- **Universal ARM64 execution (`crates/x86-runtime`, `crates/port-loader`, `crates/pe-image`)** —
-  Loads Windows PE32+ executables and DLLs, translates x86-64 to ARM64/NEON through an `iced-x86`
-  interpreter, block JIT, relocatable `.aot` disk cache (`--prewarm-aot`), and MSVC FH4/SEH unwinding.
+- **Universal ARM64 execution (`blood/packages/x86-*`, `port-runner`, `port-runner-cli`, `pe-image`)** —
+  Loads Windows PE32+ executables and DLLs, translates x86-64 to ARM64/NEON through an interpreter,
+  block JIT, relocatable `.aot` disk cache (`--prewarm-aot`), and MSVC FH4/SEH unwinding.
   [macOS and iOS app builds](docs/OPTIMIZING_AOT.md#signed-apps) precompile the guest on a Mac
-  and link ARM64 code into the signed executable by default. The standalone `port-runner`
-  builds independently of game-specific crates.
+  and link ARM64 code into the signed executable by default. The standalone `port-runner` binary
+  (built via `scripts/build_port_runner.sh`) is completely game-agnostic.
   [Current instruction and export counts](docs/STATUS.md#catalog-totals)
-- **Native Win32 & OS layer (`crates/win32-rt`)** — Native Rust Windows and middleware DLL exports
-  built directly on macOS/iOS primitives: Mach/POSIX threads & sync, `~/Translator` virtual `C:\`
-  filesystem, AppKit/UIKit surfaces, raw input, `GameController` XInput + CoreHaptics rumble,
-  `IOHIDManager` DualSense/SetupDi, Winsock2, `rustls`-backed Schannel TLS 1.2/1.3, and WASAPI on
-  CoreAudio.
-- **Multi-API Metal 4 graphics (`crates/d3d12-metal`, `crates/dxil-metal`, `crates/win32-rt`)** —
-  - **Direct3D 12**: Metal 4 backend with DXR 1.1 ray tracing, mesh shaders, geometry shader
-    emulation, GPU indirect command buffers, and native `MTL4FXSpatialScaler` /
-    `MTL4FXTemporalScaler` MetalFX upscaling.
+- **Native Win32 & OS layer (`blood/packages/win32-*`)** — Native Blood Windows and middleware DLL
+  exports (with 19 Stage-3 `staticlib` domain shards `win32-shard-*`) built directly on macOS/iOS
+  primitives: Mach/POSIX threads & sync, `~/Translator` virtual `C:\` filesystem, AppKit/UIKit
+  surfaces, raw input, `GameController` XInput + CoreHaptics rumble, `IOHIDManager`
+  DualSense/SetupDi, Winsock2, Apple `CryptoKit`/`Security.framework`/`Network.framework`-backed
+  cryptography and Schannel TLS, and WASAPI on CoreAudio.
+- **Multi-API Metal 4 graphics (`blood/packages/d3d12-*`, `dxil-*`, `native-*`, `shader-*`, `vulkan-*`, `metal-core`, `win32-d3d*`)** —
+  - **Direct3D 12**: Metal 4 backend with inline ray query (`create_raytracing_pipeline()` remains
+    `NotImplemented`), mesh shaders, geometry shader emulation, GPU indirect command buffers, and
+    native `MTL4FXSpatialScaler` / `MTL4FXTemporalScaler` MetalFX upscaling (plus `cubin-metal` /
+    `dlss45-metal` for user-supplied DLSS DLLs).
   - **[Direct3D 10 and 10.1](docs/D3D10.md)** route supported programmable draws through the
     same renderer while preserving guest interfaces and state.
   - **Direct3D 11.0 / 11.1** supports immediate and deferred contexts and feeds original
     SM 4/5 bytecode to the shared compiler.
-  - **[Vulkan](docs/VULKAN_SHADERS.md)** uses MoltenVK for commands and surfaces. The optional
-    native path captures compatible guest pipelines, compiles their SPIR-V offline and
-    [packages](docs/VULKAN_PACKAGING.md) them with a matching driver for playback.
-  - **[Shader kit](docs/SHADER_KIT.md)** translates supported original Direct3D programs to Metal,
-    processes Vulkan shaders and links opt-in WGL programs. Inspect inputs, replay captured
-    compute work and package checked libraries for another machine. The built-in converter is the default
-    for Direct3D on macOS and for iOS builds. Each destination prepares its own Metal pipeline archives.
-    Build the host tools together with `scripts/build_shader_kit.sh out/shader-kit`.
-    The [coverage report](docs/design/SHADER_KIT_COVERAGE.md) separates the 7,750 linked
-    Direct3D recipes, Vulkan sample results, device tests and remaining differences.
-- **Audio (`crates/win32-rt/src/audio`, `crates/wwise-audio`)** — CoreAudio-backed WASAPI shim
-  with device hotplug and real-time Mach scheduling for any game, plus an optional standalone Rust
-  Wwise 2022.1 (v145) `.bnk`/`.wem` runtime.
-- **iOS / iPadOS host (`ios/PortHost`)** — UIKit + `CAMetalLayer` reference host with touch
-  gamepad overlay, hardware/software keyboard bridge, Taptic Engine rumble passthrough, and
-  zero-`MAP_JIT` static `.aot.o` execution.
-- **Factory CLI & Diagnostic Toolkit (`crates/port-factory`)** — PE scanner, x86-64 → ARM64 ops
-  catalog, Win32 import auditor, anti-cheat / .NET / shader / runtime-hazard auditors, offline
-  `.aot` prewarming, scaffolding tools (`scaffold-op`, `scaffold-dll`), macOS `.app` and iOS
-  `.app`/`.ipa` bundlers, and 4-tier x86 differential verification.
-  Run `cargo opsdb -- readiness /path/to/game` to rank static CPU and import blockers before booting.
+  - **[Vulkan](docs/VULKAN_SHADERS.md)** routes through the native `vulkan-*` Metal 4 backend by
+    default, with optional MoltenVK (`PORT_VULKAN_BACKEND=moltenvk` / `PORT_VULKAN_DYLIB`; helper
+    build/patch scripts live under `tools/moltenvk/`). Captured compatible pipelines can also be
+    [packaged](docs/VULKAN_PACKAGING.md) offline.
+  - **[Shaders](docs/SHADERS.md)** — In-process native converters (`native-dxil`, `native-dxbc`,
+    `native-sm13`, `spirv-decode` / `spirv-msl`) are the default for macOS and iOS builds, backed
+    on macOS by Xcode's `metal` and `metallib` tools via `port-runner-cli`'s async worker pool
+    (the legacy `dxil-metald` daemon and 9 Rust-only offline shader-kit tools were retired to
+    `legacy-rust`; see the archived [shader kit doc](docs/SHADER_KIT.md) and
+    [coverage report](docs/design/SHADER_KIT_COVERAGE.md) for historical notes).
+- **Audio (`blood/packages/win32-audio`, `wwise-*`)** — CoreAudio-backed WASAPI shim with device
+  hotplug and real-time Mach scheduling for any game, native XAudio2/XAPO, FMOD, DirectSound,
+  OpenAL, and Bink Audio, plus a standalone Wwise 2022.1 (v145) `.bnk`/`.wem` runtime
+  (`wwise-format`, `wwise-vorbis`, `wwise-dsp`, `wwise-engine`).
+- **iOS / iPadOS host (`ios/PortHost`)** — UIKit + `CAMetalLayer` reference host embedding
+  `libport_ios_host_ios.a` and `libaspf_cryptokit.a` (built via `scripts/build_ios_staticlibs.sh`),
+  with touch gamepad overlay, hardware/software keyboard bridge, Taptic Engine rumble passthrough,
+  and zero-`MAP_JIT` static `.aot.o` execution.
+- **Factory CLI & Diagnostic Toolkit (`blood/packages/port-factory`, `tools/opsdb.sh`)** — PE
+  scanner, x86-64 → ARM64 ops catalog, Win32 import auditor, anti-cheat / .NET / shader /
+  runtime-hazard auditors, offline `.aot` prewarming, macOS `.app` and iOS `.app`/`.ipa` bundlers,
+  and 4-tier x86 differential verification.
+  Run `tools/opsdb.sh readiness /path/to/game` to rank static CPU and import blockers before booting.
   [Readiness report](docs/OPS_DB.md#readiness-for-one-game)
 - **Per-game targets (`games/`)** — Declarative `game.toml` manifests
   ([`games/_template/game.toml`](games/_template/game.toml),
   [`games/overwatch/game.toml`](games/overwatch/game.toml),
-  [`games/alan-wake-2/game.toml`](games/alan-wake-2/game.toml)), plus Alan Wake 2's opt-in
-  bespoke decompilation/lifting target under `games/alan-wake-2/`.
+  [`games/alan-wake-2/game.toml`](games/alan-wake-2/game.toml),
+  [`games/spider-man-2/game.toml`](games/spider-man-2/game.toml)). Alan Wake 2 now runs on the
+  universal `port-runner`; the legacy bespoke `aw2-game` decompilation and `aw2-data` crates live
+  on `legacy-rust`.
+- **Test fixtures & guest corpus (`tests/`)** — Relocated shader/DXIL fixtures (`tests/fixtures/`),
+  Windows guest C/C++ corpus and manifest (`tests/guest-corpus/`, driven by
+  `tools/blood_guest_corpus.py`), and MoltenVK build/patch scripts (`tools/moltenvk/`).
 
 ---
 
 ## Prerequisites & Quick Start
 
-1. **Clone the repository.** Git LFS is optional: the universal runner, the test suite and
-   `cargo opsdb -- doctor` work from a plain clone. Only the large Alan Wake 2 analysis tables
-   (`db/progress.tsv`, `db/throws.tsv`, `db/dll_progress.tsv`, `db/ret_liveness*.tsv`) live in
-   Git LFS.
+1. **Clone the repository.** No Git LFS is required — all active `db/` catalogs are plain text.
+   (The legacy Rust workspace and large Alan Wake 2 Git LFS analysis tables are preserved on the
+   `legacy-rust` branch / `archive/legacy-rust` tag.)
    ```sh
    git clone https://github.com/mweinbach/apple-silicon-port-factory.git
    cd apple-silicon-port-factory
 
-   # Only for Alan Wake 2 decompilation work:
-   brew install git-lfs && git lfs install && git lfs pull
+   # Optional: check out the archived Rust workspace for historical reference
+   git show legacy-rust:README.md
    ```
-2. **Install the Metal Toolchain in Xcode Components** and check the build host.
+2. **Install `blood 0.0.25` and the Metal Toolchain in Xcode Components**, then check the build
+   host. `blood 0.0.25` binaries are published at
+   [anomalyco/blood releases](https://github.com/anomalyco/blood/releases/tag/v0.0.25)
+   (`blood-0.0.25-macos-arm64.tar.gz`). Building the full `port-runner` or iOS staticlib requires a
+   high-RAM Apple Silicon Mac (`>= 64 GiB` recommended; `blood check` peaks near `18.6 GiB` RSS,
+   `port-runner` near `50.7 GiB`, iOS staticlib near `60.4 GiB`, while `port-factory` peaks near
+   `5.5 GiB`).
+
    ASPF defaults to `PORT_SHADER_COMPILER=native`. Neither macOS nor iOS requires
    an Apple Metal Shader Converter (MSC) download. Use `msc` or `prefer-native`
    only for [reference comparisons and legacy caches](docs/SHADERS.md).
@@ -116,36 +133,43 @@ plus a starter template at [`games/_template/game.toml`](games/_template/game.to
    ./scripts/third_party.sh            # minimal (~35 MB: directx-headers + vgmstream)
    ./scripts/third_party.sh --all      # all optional reference repos
    ```
-3. **Build the universal ARM64 runner (~17 MB, ~15s):**
+3. **Build the universal ARM64 runner and factory CLI:**
+   Always pass an isolated `--db` / `BLOOD_DB` directory per checkout and per workflow profile
+   (never reuse a `BLOOD_DB` across worktrees or run `blood test` in the same DB after
+   `blood lint`; see [`blood/README.md`](blood/README.md#5-workflow--store-rules)).
    ```sh
-   cargo runner-build
+   ./scripts/build_port_runner.sh --release --db /tmp/aspf-runner-db -o out/port-runner
+   (cd blood && blood --db /tmp/aspf-pf-db build port_factory.main --release --opt s -o ../out/port-factory)
+   export PORT_FACTORY="$PWD/out/port-factory"
    ```
 4. **Audit, prewarm, and launch a Windows game you already own:**
    ```sh
    # Audit Win32 imports, x86-64 instruction coverage, and anti-cheat compatibility
-   cargo opsdb -- win32-audit /path/to/YourGame
-   cargo opsdb -- scan /path/to/YourGame
-   cargo opsdb -- anticheat-audit /path/to/YourGame/Game.exe
+   tools/opsdb.sh win32-audit /path/to/YourGame
+   tools/opsdb.sh scan /path/to/YourGame
+   tools/opsdb.sh anticheat-audit /path/to/YourGame/Game.exe
 
    # Prewarm ARM64 .aot block cache and run with a game.toml manifest
-   cargo runner -- --manifest games/overwatch/game.toml --game-dir /path/to/Overwatch --prewarm-aot
-   cargo runner -- --manifest games/overwatch/game.toml --game-dir /path/to/Overwatch
+   ./out/port-runner --manifest games/overwatch/game.toml --game-dir /path/to/Overwatch --prewarm-aot
+   ./out/port-runner --manifest games/overwatch/game.toml --game-dir /path/to/Overwatch
 
    # Or run directly against any Windows x86-64 .exe / .dll without a manifest
-   cargo runner -- --pe /path/to/app.exe --ops-report --no-run
-   cargo runner -- --pe /path/to/library.dll --call-export ExportName
+   ./out/port-runner --pe /path/to/app.exe --ops-report --no-run
+   ./out/port-runner --pe /path/to/library.dll --call-export ExportName
    ```
-5. **Run the universal factory test suite:**
+5. **Run checks and tests** (from `blood/`, one `packages/<name>` per `blood test` call, using a
+   separate `BLOOD_DB` for `lint` vs `test`):
    ```sh
-   cargo factory-test -- --test-threads=1
-   cargo opsdb -- doctor
+   (cd blood && blood --db /tmp/aspf-check-db check --all-errors)
+   (cd blood && blood --db /tmp/aspf-test-db test packages/port-manifest)
+   (cd blood && blood --db /tmp/aspf-test-db test packages/port-factory)
+   tools/opsdb.sh doctor --repo .
+   bash scripts/audit_repo_hygiene.sh
    ```
-6. **Alan Wake 2 opt-in target (`games/alan-wake-2/`):**
+6. **Alan Wake 2 (universal `port-runner`):**
    ```sh
    export AW2_GAME_DIR=/path/to/your/AlanWake2
-   cargo loader -- --game-dir "$AW2_GAME_DIR"
-   cargo data status
-   ./tools/fndb.sh report
+   ./out/port-runner --manifest games/alan-wake-2/game.toml --game-dir "$AW2_GAME_DIR"
    ```
 
 ---
@@ -168,10 +192,10 @@ without Xcode or the Direct3D converters.
 
 ```sh
 # Run from the workspace. The output must be a new path.
-cargo opsdb -- steam-convert "/path/to/Development.app" \
+tools/opsdb.sh steam-convert "/path/to/Development.app" \
   --out "out/precompiled/Game.app" --max-fns 0 \
   --precompiled-shaders
-cargo opsdb -- bundle-verify "out/precompiled/Game.app" --full
+tools/opsdb.sh bundle-verify "out/precompiled/Game.app" --full
 ```
 
 The input app supplies its game directory and the captures under
@@ -255,16 +279,16 @@ temporary cache as well.
 ## Adding a New Game & Contributing
 
 We want this framework to be easy to expand — adding support for a new game usually requires
-**zero game-specific Rust code**:
+**zero game-specific code**:
 
 1. Copy [`games/_template/game.toml`](games/_template/game.toml) to `games/<game-id>/game.toml`
    and fill in `[app]` (`id`, `name`, `exe`, `win_dir`, optional `steam_app_id`) and `[runtime]`.
-2. Audit your install (`cargo opsdb -- win32-audit`, `scan`, `anticheat-audit`, `runtime-audit`).
-3. Prewarm and boot with `cargo runner -- --manifest games/<game-id>/game.toml --game-dir /path/to/Game`.
-4. Fix any real universal blockers you hit in `crates/win32-rt`, `crates/x86-runtime`,
-   `crates/d3d12-metal`, or `crates/dxil-metal` so every future game benefits too.
+2. Audit your install (`tools/opsdb.sh win32-audit`, `scan`, `anticheat-audit`, `runtime-audit`).
+3. Prewarm and boot with `./out/port-runner --manifest games/<game-id>/game.toml --game-dir /path/to/Game`.
+4. Fix any real universal blockers you hit in `blood/packages/win32-*`, `blood/packages/x86-*`,
+   `blood/packages/d3d12-*`, or `blood/packages/dxil-*` / `native-*` so every future game benefits too.
 5. Open a PR! See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) for architecture
-   rules, Win32 API sync steps (`cargo opsdb -- win32-sync`), and the PR checklist.
+   rules, catalog checks (`tools/opsdb.sh doctor --repo .`), and the PR checklist.
 
 ---
 
@@ -273,15 +297,15 @@ We want this framework to be easy to expand — adding support for a new game us
 - **Project board:** [current work, known issues and proposed optimizations](https://mweinbach.craft.me/aspc-whats-next)
 - **Full docs index:** [docs/README.md](docs/README.md)
 - **Contributing & agent guide:** [CONTRIBUTING.md](CONTRIBUTING.md) · [AGENTS.md](AGENTS.md)
-- **Blood workspace (`0.0.21`):** [blood/README.md](blood/README.md) · [blood/workspace.blood](blood/workspace.blood)
+- **Blood workspace (`0.0.25`, sole runtime):** [blood/README.md](blood/README.md) · [blood/workspace.blood](blood/workspace.blood)
 - **Direction & planning:** [End Goal](docs/END_GOAL.md) · [What's Needed](docs/WHATS_NEEDED.md) · [What's Next](docs/WHATS_NEXT.md) · [ToDos](docs/TODOS.md)
 - **Current status & roadmap:** [docs/STATUS.md](docs/STATUS.md) · [docs/ROADMAP.md](docs/ROADMAP.md)
 - **Graphics & shaders:** [docs/D3D12.md](docs/D3D12.md) · [docs/SHADERS.md](docs/SHADERS.md)
 - **Windowing, input & audio:** [docs/WINDOWING.md](docs/WINDOWING.md) · [docs/AUDIO.md](docs/AUDIO.md)
-- **Factory CLI, Ops DB & Diagnostics:** [docs/OPS_DB.md](docs/OPS_DB.md) · [docs/DIAGNOSTICS.md](docs/DIAGNOSTICS.md) · [crates/port-loader/README.md](crates/port-loader/README.md)
+- **Factory CLI, Ops DB & Diagnostics:** [docs/OPS_DB.md](docs/OPS_DB.md) · [docs/DIAGNOSTICS.md](docs/DIAGNOSTICS.md)
 - **iOS host & packaging:** [ios/PortHost/README.md](ios/PortHost/README.md)
 - **Tools & third-party deps:** [tools/README.md](tools/README.md) · [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md) · [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
-- **Alan Wake 2 specs:** [docs/FNDB.md](docs/FNDB.md) · [docs/FORMATS.md](docs/FORMATS.md)
+- **Archived Alan Wake 2 specs (`legacy-rust`):** [docs/FNDB.md](docs/FNDB.md) · [docs/FORMATS.md](docs/FORMATS.md)
 
 ## License
 

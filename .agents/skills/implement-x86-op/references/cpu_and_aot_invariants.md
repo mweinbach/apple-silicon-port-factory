@@ -1,6 +1,6 @@
 # x86-64 → ARM64 CPU, SIMD, FPCR & Multi-Bank AOT Invariants
 
-Hard-won architectural invariants from `crates/x86-runtime/src/emu/` and real game bring-up/NaN hunts.
+Hard-won architectural invariants for `blood/packages/x86-*` and real game bring-up/NaN hunts.
 
 ## 1. Floating-Point, `MXCSR` → `FPCR` & Dual-NaN Parity
 
@@ -73,6 +73,6 @@ Hard-won architectural invariants from `crates/x86-runtime/src/emu/` and real ga
   - Default CFG closure depth (`DEFAULT_AOT_CLOSURE`) is `128`, discovering `.pdata`, entry,
     exports, PE32+ TLS callbacks, Load Config CFG `GuardCFFunctionTable` / `GuardLongJumpTargetTable`,
     `.pdata`-less leaf callees, `.reloc`/LEA leaf roots, and switch/jump tables.
-- **Rust debug-overflow trap in CFG/jump-table discovery:**
-  - Never write `(imm < MAX).then_some(imm + 1)` — `.then_some` eagerly evaluates `imm + 1` and
-    panics when `imm == u64::MAX`! Always use `.then(|| imm + 1)`.
+- **Integer overflow trap in CFG/jump-table discovery:**
+  - Never eagerly evaluate `imm + 1` before checking `imm < MAX` (guards `u64.MAX` overflow; use
+    explicit guarded branches or `@overflow(wrap)` only where wraparound is intended).

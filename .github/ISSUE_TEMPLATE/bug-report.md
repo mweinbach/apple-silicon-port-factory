@@ -1,6 +1,6 @@
 ---
 name: Bug Report
-about: Report a bug in x86-runtime, win32-rt, d3d12-metal, dxil-metal, port-loader, or port-factory
+about: Report a bug in x86, win32, d3d12, shader, port-runner, or port-factory packages
 title: "[Bug] "
 labels: bug
 ---
@@ -8,11 +8,11 @@ labels: bug
 > **Reminder:** Never attach copyrighted game files or assets, and scrub personal paths (`/Users/<name>`) from logs.
 
 ### Component
-- [ ] `x86-runtime` (decoder / JIT / AOT / SEH)
-- [ ] `win32-rt` (Win32 / CRT / D3D11 / Vulkan / audio / input)
-- [ ] `d3d12-metal` / `dxil-metal` (Metal 4 / MetalFX / shaders)
-- [ ] `port-loader` / `port-factory` / `ios/PortHost`
-- [ ] `games/alan-wake-2` / `games/overwatch`
+- [ ] `blood/packages/x86-*` (decoder / JIT / AOT / SEH)
+- [ ] `blood/packages/win32-*` (Win32 / CRT / D3D11 / Vulkan / audio / input)
+- [ ] `blood/packages/d3d12-*` / `dxil-*` / `native-*` / `shader-*` (Metal 4 / MetalFX / shaders)
+- [ ] `port-runner` / `port-factory` / `ios/PortHost` / `macos/ASPF`
+- [ ] `games/*` manifests
 
 ### Environment
 - **Apple Silicon chip & macOS/iOS version:**
@@ -21,4 +21,4 @@ labels: bug
 ### Reproduction Steps & Expected vs. Actual Behavior
 
 ### Logs / Diagnostics
-(Output from `RUST_LOG=info,stub=warn`, `cargo opsdb -- verify-x86`, or `MTL_DEBUG_LAYER=1` if relevant.)
+(Output from `port-runner -v` / `PORT_LOG_DIR`, `tools/opsdb.sh verify-x86`, or `MTL_DEBUG_LAYER=1` if relevant.)

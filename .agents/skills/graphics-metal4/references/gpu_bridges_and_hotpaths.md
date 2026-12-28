@@ -1,9 +1,9 @@
 # GPU Vendor Bridges, MetalFX Upscalers, DXGI & Hot-Path Rules
 
-## 1. Upscaler & GPU Vendor Middleware Bridges (Zero `objc2-metal` in `win32-rt`)
+## 1. Upscaler & GPU Vendor Middleware Bridges (Zero Metal/`objc2` in `win32-*`)
 
-All GPU upscaler and middleware bridges live in `crates/win32-rt/src/misc/` and route strictly
-through `crate::d3d12` / `crate::d3d11` and safe Rust types in `crates/d3d12-metal`:
+All GPU upscaler and middleware bridges live in `blood/packages/win32-gpu-vendor/` (and `win32-d3d12-com`
+/ `win32-d3d11`) and route strictly through `d3d12-*` / `cubin-metal` / `dlss45-metal`:
 
 | Module | Real Behavior | Honest Refusals / Caveats |
 |---|---|---|
@@ -13,11 +13,11 @@ through `crate::d3d12` / `crate::d3d11` and safe Rust types in `crates/d3d12-met
 | `amd_ags_x64.rs` | Exact 32-byte `AGSGPUInfo` & 120-byte `AGSDeviceInfo`, real Apple Silicon Metal adapter info (`vendorId = 0x106B`, `AGSAsicFamily_Unknown`), real `IUnknown::Release`, command-list `BeginEvent`/`EndEvent`/`SetMarker` | `extensionsSupported = 0` |
 | `nri.rs` + `nrd.rs` | D3D12-backed NRI + native NRD v4.3.6 with 7 DXC-compiled signed `cs_6_0` DXIL compute shaders across 21 denoiser modes | `nrd.dll` is intentionally NOT in `BUILTIN_OVERRIDES` (retail PE runs via ARM64 JIT; builtin serves as fallback) |
 | `dstorage.rs` | Real Microsoft GDeflate v1 (`libz` raw DEFLATE `windowBits = -15`, 8B `TileStreamHeader` + `tile_offsets`), FIFO queue, `MEMORY`/`BUFFER`/`TEXTURE_REGION`/`MULTIPLE_SUBRESOURCES*` D3D12 CopyQueue uploads, `ID3D12Fence` & Win32 `SetEvent` sync | Corrupt streams fail honestly with `E_DSTORAGE_DECOMPRESSION_ERROR` (never `memcpy`); unknown compression fails `E_NOTIMPL` |
-| `directml.rs` | Real `IDMLDevice1`/`Operator`/`CompiledOperator`/`BindingTable`/`CommandRecorder` executing CPU-backed D3D12 buffer tensors (Gemm, Conv1D/2D/3D, Pooling, ElementWise, Activations, Reduce, Norm, Cast, Join, Split, Graph) | Runs via `crate::d3d12` + `d3d12_metal` safe Rust wrappers |
+| `directml` | Real `IDMLDevice1`/`Operator`/`CompiledOperator`/`BindingTable`/`CommandRecorder` executing CPU-backed D3D12 buffer tensors (Gemm, Conv1D/2D/3D, Pooling, ElementWise, Activations, Reduce, Norm, Cast, Join, Split, Graph) | Runs via `win32-d3d12-com` + `d3d12-*` Blood packages |
 
 ## 2. DXGI Adapter Reporting, Display Registry & Fullscreen Transitions
 
-- **Adapter & WDDM version (`win32-rt/src/dxgi/adapter.rs`, `d3d11/device.rs`):**
+- **Adapter & WDDM version (`win32-dxgi`, `win32-d3d11`):**
   - Reports non-zero `SubSysId = 0x106B_0001`, `Revision = 1`, and packed WDDM 3.2 Metal 4 UMD
     driver version `32.0.15.4000` (`(32 << 48) | (0 << 32) | (15 << 16) | 4000`) via
     `CheckInterfaceSupport` for `IDXGIDevice[1]` / `ID3D10Device` / `ID3D11Device`.
@@ -34,22 +34,16 @@ through `crate::d3d12` / `crate::d3d11` and safe Rust types in `crates/d3d12-met
 
 Measured via `/usr/bin/sample` on `d3d12-metal-cs` and real 60+ FPS gameplay:
 
-1. **Zero-reallocation `TrackedSet<T>` (`crates/d3d12-metal/src/metal/cmdlist.rs`):**
-   - Never replace `Option<Vec<...>>` with `Some(Vec::new())` or `.clone()` inside per-encoder or
-     per-barrier paths (`ib_reset_tight`, `ib_clear_satisfied`, `note_compute_barriers_tight`).
-   - Always reuse capacity via `TrackedSet<T>` (`clear_exact()`, `invalidate()`, `copy_from()`) or
-     in-place `clear()` + `extend_from_slice()`.
-2. **Coalesced `ResRegistry` lookups (`crates/d3d12-metal/src/metal/resource.rs`, `cmdlist.rs`):**
-   - Acquire `with_resource_registry` **once** per `dispatch()` (or skip when all slots are empty).
-   - Keep `ResRegistry::tex_ids` on `U64MixHasher` (not SipHash) and preserve the single-buffer
-     fast path in `push_buffer_span` (skipping the second `partition_point` when non-aliasing).
-3. **Zero-alloc D3D12 COM recording (`crates/win32-rt/src/d3d12/{cmdlist,descheap}.rs`):**
-   - Use size-tiered inline stack arrays for `ResourceBarrier` (`1`, `2..=8`), `RSSetViewports`
-     (`0`, `1..=2`), `SetDescriptorHeaps` (`1..=2`), `Set*Root32BitConstants` (`0`, `1`, `2..=4`,
-     `5..=16`, `17..=64`), `IASetVertexBuffers` (`0`, `1`, `2..=4`, `5..=24`), and `Clear*` rects
-     (`0`, `1..=4`), falling back to `Vec` only above the inline tier.
-   - Read all guest descriptors/arrays via `ptr::read_unaligned`.
-   - Keep `descriptor_size(ty)` `#[inline(always)]` and coalesce contiguous `CopyDescriptors` runs.
+1. **Zero-reallocation tracking (`blood/packages/d3d12-cmdlist/`):**
+   - Avoid fresh heap allocations or clones inside per-encoder or per-barrier hot paths; reuse
+     backing capacity in place.
+2. **Coalesced resource-registry lookups (`blood/packages/d3d12-resources/`, `d3d12-cmdlist/`):**
+   - Acquire the resource registry once per dispatch (or skip when all slots are empty), and
+     preserve single-buffer fast paths when spans do not alias.
+3. **Zero-alloc D3D12 COM recording (`blood/packages/win32-d3d12-com/`):**
+   - Use small inline buffers/arrays for common barrier, viewport, descriptor-heap, root-constant,
+     vertex-buffer, and clear-rect counts; read all guest descriptors via unaligned-safe helpers
+     (`port-guest-mem` / `port-bytes`), and coalesce contiguous `CopyDescriptors` runs.
 4. **Apple AGX `MTL4CounterHeap` ceiling (~31–32 per process):**
    - Never allocate one `MTL4CounterHeap` per draw or per D3D11 query object! Pool queries into
-     shared 4096-slot heaps (`d3d11` timestamps, `d3d12-metal/src/metal/passtiming.rs`).
+     shared 4096-slot heaps (`win32-d3d11` timestamps, `d3d12-cmdlist` pass timing).
