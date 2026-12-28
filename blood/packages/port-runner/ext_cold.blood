@@ -47,6 +47,8 @@ priv struct ExtColdStates {
     d3d9: LazyCell<win32_d3d9.D3d9State>
     opengl32: LazyCell<win32_opengl32.OpenGl32State>
     upscalers: std.sync.Mutex<UpscalerTable>
+    dlss_cubin: std.sync.Mutex<DlssCubinState>
+    dlss_cubin_has_retired: std.sync.Atomic<u32>
     stage_cache: std.sync.Shared<std.sync.Mutex<d3d12_pipeline.StageCache>>
     d3dx_vfs_gen: std.sync.Atomic<u64>
     gpu_vendor_vfs_gen: std.sync.Atomic<u64>
@@ -93,6 +95,8 @@ priv fn new_ext_cold_states() -> ExtColdStates needs { port_guest_mem.GuestMemSy
         d3d9: new_lazy_cell(.Uninit)
         opengl32: new_lazy_cell(.Uninit)
         upscalers: std.sync.Mutex.new(new_upscaler_table())
+        dlss_cubin: std.sync.Mutex.new(new_dlss_cubin_state())
+        dlss_cubin_has_retired: std.sync.Atomic.new(0u32)
         stage_cache: std.sync.Shared.new_mutex(d3d12_pipeline.StageCache.new())
         d3dx_vfs_gen: std.sync.Atomic.new(0u64)
         gpu_vendor_vfs_gen: std.sync.Atomic.new(0u64)
@@ -108,11 +112,12 @@ priv fn close_ext_cold_states(move c: ExtColdStates) {
         msi, bcrypt, crypt32, crypt_extra, cabinet, net, wldap32, steam, eos, pspc,
         dbghelp, setupapi, system_misc, d2d, mf, d3dcompiler, bink2, d3dx,
         gpu_vendor, gdiplus, media_extra, input, dsound, dxgi, d3d12, d3d11,
-        d3d10, vulkan, d3d9, opengl32, upscalers, stage_cache,
+        d3d10, vulkan, d3d9, opengl32, upscalers, dlss_cubin, dlss_cubin_has_retired: _, stage_cache,
         d3dx_vfs_gen: _, gpu_vendor_vfs_gen: _, d3dcompiler_vfs_gen: _,
         d11_initialized: _, d10_initialized: _, d3d12_trace_enabled: _,
     } = c
     std.sync.Shared.release_mutex(move stage_cache)
+    let _ = std.sync.Mutex.into_inner(move dlss_cubin)
     let _ = std.sync.Mutex.into_inner(move upscalers)
     close_lazy_cell(move opengl32)
     close_lazy_cell(move d3d9)
@@ -186,6 +191,66 @@ priv fn put_ext_lazy_with<T: std.Portable + std.Storable>(
 
 priv fn with_upscalers_ext<R: ?Discard>(ext: ExtHandle, f: |mut UpscalerTable| -> R from { f }) -> R {
     std.sync.Shared.with(ext.inner) { ex => ex.upscalers.with(f) }
+}
+
+priv fn with_dlss_cubin_ext<R: ?Discard>(ext: ExtHandle, f: |mut DlssCubinState| -> R from { f }) -> R {
+    std.sync.Shared.with(ext.inner) { ex => ex.dlss_cubin.with(f) }
+}
+
+priv fn mark_ext_dlss_cubin_retired(ext: ExtHandle) {
+    std.sync.Shared.with(ext.inner) { ex => ex.dlss_cubin_has_retired.store(1u32, .Release) }
+}
+
+priv fn has_ext_dlss_cubin_retired(ext: ExtHandle) -> bool {
+    std.sync.Shared.with(ext.inner) { ex => ex.dlss_cubin_has_retired.load(.Acquire) != 0u32 }
+}
+
+priv fn clear_ext_dlss_cubin_retired(ext: ExtHandle) {
+    std.sync.Shared.with(ext.inner) { ex => ex.dlss_cubin_has_retired.store(0u32, .Release) }
+}
+
+/// Apply resolved `DlssEnvConfig` (`CLI > env > manifest > defaults`) to `ext`.
+/// Resets the lazy DLSS 4.5 load-attempt latch when the effective DLL path or
+/// DLSS 4.5 enable/preset/precision/exposure/reactive knobs change prior to load.
+priv fn set_ext_dlss_cfg(ext: ExtHandle, cfg: DlssEnvConfig) {
+    let staged = std.sync.Mutex.new(Option<DlssEnvConfig>.Some(cfg.clone()))
+    with_dlss_cubin_ext(ext) { mut dc =>
+        if (staged.with { mut s => std.mem.take(mut s) }) is .Some(next) {
+            apply_dlss_cfg_to_state(mut dc, move next)
+        }
+    }
+    let _ = std.sync.Mutex.into_inner(move staged)
+}
+
+/// Construct a fresh `ExtHandle` pre-populated with `cfg`.
+priv fn new_ext_handle_with_dlss(cfg: DlssEnvConfig) -> ExtHandle needs { port_guest_mem.GuestMemSys } {
+    let ext = new_ext_handle()
+    set_ext_dlss_cfg(ext, cfg)
+    move ext
+}
+
+/// Snapshot the `DlssEnvConfig` currently installed on `ext`.
+priv fn get_ext_dlss_cfg(ext: ExtHandle) -> DlssEnvConfig {
+    with_dlss_cubin_ext(ext) { mut dc => dc.dlss_cfg.clone() }
+}
+
+/// Record an auto-discovered `nvngx_dlss.dll` path (used when `PORT_DLSS45_DLL`
+/// and `PORT_DLSS_DLL` are unset, e.g. from `28C-2` `ngx_host.blood`).
+priv fn dlss45_register_discovered_dll(ext: ExtHandle, path: str) {
+    if path.is_empty() { return }
+    let staged = std.sync.Mutex.new(Option<str>.Some(path.clone()))
+    with_dlss_cubin_ext(ext) { mut dc =>
+        if (staged.with { mut s => std.mem.take(mut s) }) is .Some(p) {
+            if dc.dlss45_discovered_dll != .Some(p.clone()) {
+                dc.dlss45_discovered_dll = .Some(move p)
+                if dc.dlss45_engine.is_none() {
+                    dc.dlss45_load_attempted = false
+                    dc.dlss45_load_error = .None
+                }
+            }
+        }
+    }
+    let _ = std.sync.Mutex.into_inner(move staged)
 }
 
 priv fn snapshot_ext_diag_stats(
@@ -267,7 +332,8 @@ priv fn destroy_ext_cold_inner(
     } else if take_lazy_opt(e.d3d11) is .Some(st) {
         st.destroy()
     }
-        let has_upscalers = e.upscalers.with { mut u => u.scalers.len() > 0u64 }
+        let has_upscalers = e.upscalers.with { mut u => u.scalers.len() > 0u64 || !u.retired_scalers.is_empty() }
+        let has_dlss_cubin = e.dlss_cubin.with { mut dc => dlss_cubin_needs_device_destroy(dc) }
         let dxgi_opt = take_lazy_opt(e.dxgi)
         let d3d12_opt = take_lazy_opt(e.d3d12)
         match move dxgi_opt {
@@ -277,6 +343,10 @@ priv fn destroy_ext_cold_inner(
                         if has_upscalers {
                             e.upscalers.with { mut u => destroy_upscaler_table(mut u, mut be.dev) }
                             has_upscalers = false
+                        }
+                        if has_dlss_cubin {
+                            e.dlss_cubin.with { mut dc => destroy_dlss_cubin_state(mut dc, mut be.dev) }
+                            has_dlss_cubin = false
                         }
                         dxgi_st.destroy_with_device(mut be.dev)
                         d3d12_st.backend.push(move be)
@@ -289,10 +359,16 @@ priv fn destroy_ext_cold_inner(
                 .None => dxgi_st.destroy()
             }
             .None => if move d3d12_opt is .Some(d3d12_st) {
-                if has_upscalers {
+                if has_upscalers || has_dlss_cubin {
                     if (try d3d12_st.backend.pop()).ok() is .Some(be) {
-                        e.upscalers.with { mut u => destroy_upscaler_table(mut u, mut be.dev) }
-                        has_upscalers = false
+                        if has_upscalers {
+                            e.upscalers.with { mut u => destroy_upscaler_table(mut u, mut be.dev) }
+                            has_upscalers = false
+                        }
+                        if has_dlss_cubin {
+                            e.dlss_cubin.with { mut dc => destroy_dlss_cubin_state(mut dc, mut be.dev) }
+                            has_dlss_cubin = false
+                        }
                         d3d12_st.backend.push(move be)
                     }
                 }
@@ -300,12 +376,19 @@ priv fn destroy_ext_cold_inner(
                 d3d12_st.destroy()
             }
         }
-        if has_upscalers {
+        if has_upscalers || has_dlss_cubin {
             if (try d3d12_resources.D3d12Device.open_shared()) is .Ok(dev) {
-                e.upscalers.with { mut u => destroy_upscaler_table(mut u, mut dev) }
+                if has_upscalers {
+                    e.upscalers.with { mut u => destroy_upscaler_table(mut u, mut dev) }
+                }
+                if has_dlss_cubin {
+                    e.dlss_cubin.with { mut dc => destroy_dlss_cubin_state(mut dc, mut dev) }
+                }
                 dev.destroy()
             }
         }
+        e.dlss_cubin_has_retired.store(0u32, .Release)
+        e.dlss_cubin.with { mut dc => clear_dlss_cubin_cpu_maps(mut dc) }
         if is_timeout {
             shutdown_pso_cache_nonblocking()
         } else {

@@ -936,6 +936,66 @@ pub struct Engine {
     priv destroyed: bool
 }
 
+/// Like `Engine.from_bytes`, accepting a caller-supplied lowercase hex SHA-256
+/// digest of `dll_bytes` so callers with an existing `CC_SHA256` provider do
+/// not need `Dlss45Sha256Ffi` in their service row.
+pub fn Engine.from_bytes_with_sha(
+    dev: metal_core.device.Device,
+    dll_bytes: [u8],
+    dll_sha256: str,
+    cfg: Dlss45Config,
+) -> Engine needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { Dlss45Error } {
+    let ks = Kernels.compile(dev)?
+    let prefer_fp8 = dev.has_neural_accelerators()
+    if (try ks.resolve_precision(cfg.precision, prefer_fp8)) is .Err(e) {
+        ks.destroy(dev)
+        fail e
+    }
+    let load_res: Result<(str, Option<GpuPreset>, Option<GpuPreset>, Option<Dlss45Weights>), Dlss45Error> = match cfg.preset_mode {
+        .Fixed(p) => {
+            try {
+                let w = load_bytes_with_sha(dll_bytes, p, dll_sha256)?
+                let sha = w.dll_sha256.clone()
+                let gp = GpuPreset.from_weights(dev, w)?
+                match p {
+                    .M => (sha, .Some(gp), .None, .None)
+                    .L => (sha, .None, .Some(gp), .None)
+                }
+            }
+        }
+        .Auto => {
+            try {
+                let (wm, wl) = load_bytes_both_with_sha(dll_bytes, dll_sha256)?
+                let sha = wm.dll_sha256.clone()
+                let gpm = GpuPreset.from_weights(dev, wm)?
+                (sha, .Some(gpm), .None, .Some(wl))
+            }
+        }
+    }
+    let (sha, pm, pl, pending_l) = match load_res {
+        .Ok(tuple) => tuple
+        .Err(e) => {
+            ks.destroy(dev)
+            fail e
+        }
+    }
+    Engine {
+        dll_sha256: sha
+        preset_mode: cfg.preset_mode
+        precision: cfg.precision
+        exposure_mode: cfg.exposure_mode
+        use_reactive: cfg.use_reactive
+        prefer_fp8: prefer_fp8
+        kernels: .Some(ks)
+        preset_m: pm
+        preset_l: pl
+        pending_l: pending_l
+        contexts: []
+        use_tick: 1u64
+        destroyed: false
+    }
+}
+
 /// Validate `dll_bytes` eagerly, compile Metal 4 pipelines, and upload the
 /// initial preset (`M` when `preset_mode` is `.Auto`). For `.Auto`, preset `L`
 /// weights are extracted in the same scan (~1.6 MiB) and uploaded lazily to GPU

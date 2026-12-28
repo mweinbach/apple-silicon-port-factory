@@ -1302,6 +1302,33 @@ priv fn build_preset(
     }
 }
 
+/// Extract and validate one preset (`M` or `L`) from `nvngx_dlss.dll` bytes
+/// using a caller-supplied lowercase hex SHA-256 digest of `bytes` (so callers
+/// that already hold `win32_bcrypt.BcryptAppleFfi` do not need to wire
+/// `Dlss45Sha256Ffi` through their root service bundle).
+pub fn load_bytes_with_sha(
+    bytes: [u8],
+    preset: Preset,
+    dll_sha256: str,
+) -> Dlss45Weights fails { Dlss45Error } {
+    let pe = parse_pe_bytes(bytes)?
+    let scan = scan_dll(pe)?
+    build_preset(pe, dll_sha256, scan, preset)?
+}
+
+/// Extract and validate both presets `(M, L)` from a single scan of
+/// `nvngx_dlss.dll` bytes using a caller-supplied lowercase hex SHA-256 digest.
+pub fn load_bytes_both_with_sha(
+    bytes: [u8],
+    dll_sha256: str,
+) -> (Dlss45Weights, Dlss45Weights) fails { Dlss45Error } {
+    let pe = parse_pe_bytes(bytes)?
+    let scan = scan_dll(pe)?
+    let m = build_preset(pe, dll_sha256, scan, .M)?
+    let l = build_preset(pe, dll_sha256, scan, .L)?
+    (m, l)
+}
+
 /// Extract and validate one preset (`M` or `L`) from `nvngx_dlss.dll` bytes.
 pub fn load_bytes(bytes: [u8], preset: Preset) -> Dlss45Weights needs { Dlss45Sha256Ffi } fails { Dlss45Error } {
     let pe = parse_pe_bytes(bytes)?

@@ -1,0 +1,883 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Integration tests for Wave 28C-1 (`port-runner` `dlss45` + `cubin_rt` +
+/// `RunnerCubinHostHook` + `RunnerEnv.dlss` + `TemporalDenoised` format query).
+namespace port_runner
+
+priv fn dcb_make_runner_and_ext(
+    root: str,
+) -> (RunnerHandle, std.sync.Channel<SpawnMsg>, ExtHandle) needs { port_guest_mem.GuestMemSys, std.sys.Clock } fails { win32_ntdll.NtdllError, win32_crt.CrtError, win32_com_shell.ComShellError, port_mapper.MapperError } {
+    let lim = RunLimits.new(.Some(100_000u64), .None, std.sys.Clock.now())
+    let nt_state = win32_ntdll.NtdllState.new(win32_ntdll.NtdllConfig {
+        vfs: win32_rt_base.VfsConfig.new(root, "C:\\Game", .None)
+        processor_count: 2u32
+        physical_memory_bytes: win32_ntdll.DEFAULT_PHYSICAL_MEMORY_BYTES
+        initial_sync_bytes: win32_ntdll.DEFAULT_SYNC_REGION_BYTES
+        command_line: "C:\\Game\\test.exe"
+    })?
+    let k32_state = win32_kernel32.Kernel32State.new(win32_kernel32.Kernel32Config.new("C:\\Game\\test.exe"))
+    let crt_state = win32_crt.CrtState.new(win32_crt.CrtConfig.new(["C:\\Game\\test.exe"], []))?
+    let com_state = win32_com_shell.ComShellState.new(win32_com_shell.ComShellConfig {
+        vfs: win32_rt_base.VfsConfig.new(root, "C:\\Game", .None)
+        module_image_path: "C:\\Game\\test.exe"
+    })?
+    let mcfg = port_mapper.MapperConfig.default()
+    mcfg.preload_core_builtins = false
+    let routing = port_manifest.manifest.GameManifest.new().routing_table([], .None)
+    let mapper = port_mapper.ImageMapper.new(move mcfg, move routing, win32_abi_core.DllRegistry.new())?
+    let meta = make_empty_meta(0u64, 0u64, 0u64, "C:\\Game", [], false, true, true, false, lim)
+    let spawn_ch: std.sync.Channel<SpawnMsg> = std.sync.Channel.new(0u64)
+    let spawn_tx = spawn_ch.sink()
+    let h = new_runner_handle(
+        .Some(move nt_state),
+        .Some(move k32_state),
+        .Some(move crt_state),
+        new_crt_file_table(),
+        .Some(win32_winmm.WinmmState.new()),
+        .Some(win32_user_gdi_advapi.UserGdiAdvapiState.new()),
+        .Some(win32_ws2.Ws2State.new()),
+        .Some(win32_registry.RegistryState.new()),
+        .Some(move com_state),
+        new_ext_states(.None),
+        new_aot_runtime(false, false, false, false, 0u8, 0u8, false, false, AotLoadPolicy {}, false, Set.new(), .None, .None, .None),
+        .Some(move mapper),
+        move meta,
+        2u32,
+        true,
+        lim,
+        move spawn_tx,
+    )
+    let ext = new_ext_handle()
+    (move h, move spawn_ch, move ext)
+}
+
+priv fn dcb_call_d3d12_vtbl(
+    mut st: win32_d3d12_com.D3d12ComState,
+    obj_va: u64,
+    slot: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let vtbl = port_guest_mem.GuestMemSys.rd_u64(obj_va)
+    let fn_va = port_guest_mem.GuestMemSys.rd_u64(vtbl + slot * 8u64)
+    win32_d3d12_com.dispatch_va(mut st, fn_va, win32_d3d12_com.Win64Args.from_host_call(obj_va, rdx, r8, r9, rsp)) ?? std.u64.MAX
+}
+
+priv fn dcb_create_desc_heap(
+    mut st: win32_d3d12_com.D3d12ComState,
+    dev_va: u64,
+    scratch: u64,
+    rsp: u64,
+    heap_type: u32,
+    count: u32,
+    flags: u32,
+) -> (u64, u64) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let desc_va = scratch + 0x00u64
+    let iid_va = scratch + 0x20u64
+    let out_va = scratch + 0x40u64
+    let sret_va = scratch + 0x50u64
+    port_guest_mem.GuestMemSys.wr_u32(desc_va + 0u64, heap_type)
+    port_guest_mem.GuestMemSys.wr_u32(desc_va + 4u64, count)
+    port_guest_mem.GuestMemSys.wr_u32(desc_va + 8u64, flags)
+    port_guest_mem.GuestMemSys.wr_u32(desc_va + 12u64, 1u32)
+    let _ = win32_d3d12_com.iid_id3d12_descriptor_heap().write_guest(iid_va)
+    let _ = dcb_call_d3d12_vtbl(mut st, dev_va, 14u64, desc_va, iid_va, out_va, rsp)
+    let heap_va = port_guest_mem.GuestMemSys.rd_u64(out_va)
+    port_guest_mem.GuestMemSys.wr_u64(sret_va, 0u64)
+    let _ = dcb_call_d3d12_vtbl(mut st, heap_va, 9u64, sret_va, 0u64, 0u64, rsp)
+    (heap_va, port_guest_mem.GuestMemSys.rd_u64(sret_va))
+}
+
+priv fn dcb_ngx_worker_check(
+    move wh: RunnerHandle,
+    move saw_false: std.sync.Shared<std.sync.Atomic<u64>>,
+    move worker_tid: std.sync.Shared<std.sync.Atomic<u64>>,
+    move done: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { port_guest_mem.GuestMemSys } {
+    defer std.sync.Shared.release_atomic(move done)
+    defer std.sync.Shared.release_atomic(move worker_tid)
+    defer close_runner_handle(move wh)
+    defer std.sync.Shared.release_atomic(move saw_false)
+    let tid = port_guest_mem.thr_self_id()
+    std.sync.Shared.with(worker_tid) { a => a.store(tid, .SeqCst) }
+    if !runner_in_ngx_host_call(wh) {
+        std.sync.Shared.with(saw_false) { a => let _ = a.fetch_add(1u64, .SeqCst) }
+    }
+    std.sync.Shared.with(done) { a => a.store(1u64, .Release) }
+}
+
+priv fn dcb_has_pair(pairs: [(str, str)], key: str, val: str) -> bool {
+    for i in 0u64..pairs.len() {
+        if pairs[i].0 == key && pairs[i].1 == val { return true }
+    }
+    false
+}
+
+test "dlss_cubin_bridge_env_ngx_flag_and_dump_safety" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        port_wave_abi.WaveHostSys,
+        RunnerSyms,
+        WaveShardFfi,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+        win32_d2d.DWriteAppleFfi,
+        shader_tools.DxcDylibSys,
+        win32_vulkan.MoltenVkSys,
+        OutputSink.Discard,
+    } {
+        // 1. RunnerEnv.from_host populates `dlss`, apply_manifest_extra_fields
+        // enforces CLI > env > manifest (and canonical > *_PATH), and knobs snapshot emits pairs.
+        let env = provide {
+            SteamSnapshotEnv([
+                ("PORT_DLSS45", "1"),
+                ("PORT_DLSS45_PRESET", "L"),
+                ("PORT_CUBIN_NAX", "off"),
+            ])
+        } {
+            RunnerEnv.from_host()
+        }
+        assert env.dlss.dlss45 == .Some(true)
+        assert env.dlss.dlss45_preset == .Some("L")
+        assert env.dlss.cubin_nax == .Some("0")
+
+        let man = port_manifest.manifest.GameManifest.parse(
+            "[knobs]\nPORT_DLSS45_PATH = \"/man/alias.dll\"\nPORT_DLSS45_DLL = \"/man/canon.dll\"\nPORT_DLSS45_PRESET = \"M\"\nPORT_CUBIN_DUMP_DIR = \"/man/dumps\"\n",
+        )
+        let .Run(cli) = parse_args(["--dlss45-precision", "half"])? else {
+            assert false
+            return
+        }
+        let _ = apply_manifest_extra_fields(.Some(man), cli, mut env, false)
+        assert env.dlss.dlss45_dll == .Some("/man/canon.dll")
+        assert env.dlss.dlss45_preset == .Some("L")
+        assert env.dlss.dlss45_precision == .Some("half")
+        assert env.dlss.cubin_dump_dir == .Some("/man/dumps")
+        let snap = build_knobs_env_snapshot(env)
+        assert dcb_has_pair(snap.view_of(), "PORT_DLSS45", "1")
+        assert dcb_has_pair(snap.view_of(), "PORT_DLSS45_DLL", "/man/canon.dll")
+        assert dcb_has_pair(snap.view_of(), "PORT_DLSS45_PRECISION", "half")
+        assert dcb_has_pair(snap.view_of(), "PORT_CUBIN_NAX", "0")
+
+        // 2. Per-thread/per-runner `in_ngx_host_call` flag (nesting + isolation).
+        let tmp = std.r#test.TempDir.with_prefix("pr-w28c1-env-")?
+        defer { let _ = (try tmp.close()).is_ok() }
+        let root = (try std.sys.Fs.resolve(tmp.path())).ok() ?? tmp.path()
+        let (h, spawn_ch, ext) = dcb_make_runner_and_ext(root)?
+        defer {
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_ext_cold_states(ext, false)
+            destroy_runner_state(h)
+            close_ext_handle(move ext)
+            close_runner_handle(move h)
+        }
+        assert get_ext_dlss_cfg(ext) == DlssEnvConfig.empty()
+        set_ext_dlss_cfg(ext, env.dlss)
+        assert get_ext_dlss_cfg(ext) == env.dlss
+        let ext_init = new_ext_handle_with_dlss(env.dlss)
+        assert get_ext_dlss_cfg(ext_init) == env.dlss
+        destroy_ext_cold_states(ext_init, false)
+        close_ext_handle(move ext_init)
+        dlss45_register_discovered_dll(ext, "/disc/nvngx_dlss.dll")
+
+        assert !runner_in_ngx_host_call(h)
+        runner_ngx_host_call_leave(h, 0x1234u64) // unmatched leave is a safe no-op
+        assert !runner_in_ngx_host_call(h)
+        let k1 = runner_ngx_host_call_enter(h)
+        let k2 = runner_ngx_host_call_enter(h)
+        assert k1 == k2 && runner_in_ngx_host_call(h)
+        let main_tid = port_guest_mem.thr_self_id()
+        let saw_false = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move saw_false)
+        let worker_tid = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move worker_tid)
+        let worker_done = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move worker_done)
+        let h_mu = std.sync.Mutex.new(share_runner_handle(h))
+        defer close_runner_handle_mutex(move h_mu)
+        scope {
+            let t = fork {
+                let wh = h_mu.with { inner => share_runner_handle(inner) }
+                dcb_ngx_worker_check(
+                    move wh,
+                    std.sync.Shared.share(saw_false),
+                    std.sync.Shared.share(worker_tid),
+                    std.sync.Shared.share(worker_done),
+                )
+            }
+            // Wait before joining so the pool cannot inline-steal the task onto the caller's OS thread.
+            for _ in 0u64..5000u64 {
+                if (std.sync.Shared.with(worker_done) { a => a.load(.Acquire) }) != 0u64 { break }
+                sleep_brief_ns(1_000_000u64)
+            }
+            std.tasks.Task.join_ok(move t)
+        }
+        let wtid = std.sync.Shared.with(worker_tid) { a => a.load(.Acquire) }
+        assert wtid != 0u64 && wtid != main_tid
+        assert std.sync.Shared.with(saw_false) { a => a.load(.Acquire) } == 1u64
+        runner_ngx_host_call_leave(h, k2)
+        assert runner_in_ngx_host_call(h)
+        runner_ngx_host_call_leave(h, k1)
+        assert !runner_in_ngx_host_call(h)
+
+        // 3. `persist_cubin_msl_dumps` writes valid files and rejects traversal & symlinks.
+        let good_dir = std.path.join(root, "dumps")
+        let victim_dir = std.path.join(root, "victim_dir")
+        let victim_file = std.path.join(root, "victim.txt")
+        std.sys.Fs.make_dir_all(victim_dir)?
+        std.sys.write_text(victim_file, "keep")?
+        let link_dir = std.path.join(root, "link_dir")
+        std.sys.Fs.symlink(victim_dir, link_dir)?
+        std.sys.Fs.make_dir_all(good_dir)?
+        let link_file = std.path.join(good_dir, "link.metal")
+        std.sys.Fs.symlink(victim_file, link_file)?
+
+        let dumps: Vec<d3d12_extras.CubinMslDump> = [
+            d3d12_extras.CubinMslDump { dir: good_dir.clone(), filename: "0123_ok.metal", entry_name: "ok", msl: "// ok\n" },
+            d3d12_extras.CubinMslDump { dir: "$good_dir/../victim_dir", filename: "trav_dir.metal", entry_name: "x", msl: "// bad\n" },
+            d3d12_extras.CubinMslDump { dir: good_dir.clone(), filename: "../escape.metal", entry_name: "x", msl: "// bad\n" },
+            d3d12_extras.CubinMslDump { dir: good_dir.clone(), filename: "sub/escape.metal", entry_name: "x", msl: "// bad\n" },
+            d3d12_extras.CubinMslDump { dir: good_dir.clone(), filename: "a\\b.metal", entry_name: "x", msl: "// bad\n" },
+            d3d12_extras.CubinMslDump { dir: good_dir.clone(), filename: "a..b.metal", entry_name: "x", msl: "// bad\n" },
+            d3d12_extras.CubinMslDump { dir: link_dir.clone(), filename: "symdir.metal", entry_name: "x", msl: "// bad\n" },
+            d3d12_extras.CubinMslDump { dir: "$link_dir/", filename: "symdir_slash.metal", entry_name: "x", msl: "// bad\n" },
+            d3d12_extras.CubinMslDump { dir: "$link_dir/nested", filename: "symanc.metal", entry_name: "x", msl: "// bad\n" },
+            d3d12_extras.CubinMslDump { dir: good_dir.clone(), filename: "link.metal", entry_name: "x", msl: "// overwritten\n" },
+        ]
+        assert persist_cubin_msl_dumps(dumps.view_of()) == 1u64
+        assert std.sys.Fs.read_text(std.path.join(good_dir, "0123_ok.metal"))? == "// ok\n"
+        assert std.sys.Fs.read_text(victim_file)? == "keep"
+        assert (try std.sys.Fs.lstat(std.path.join(victim_dir, "trav_dir.metal"))).is_err()
+        assert (try std.sys.Fs.lstat(std.path.join(victim_dir, "symdir.metal"))).is_err()
+        assert (try std.sys.Fs.lstat(std.path.join(victim_dir, "symdir_slash.metal"))).is_err()
+        assert (try std.sys.Fs.lstat(std.path.join(root, "escape.metal"))).is_err()
+    }
+}
+
+test "dlss_cubin_bridge_cubin_hook_live_dispatch_and_uav" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        port_wave_abi.WaveHostSys,
+        RunnerSyms,
+        WaveShardFfi,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+        win32_d2d.DWriteAppleFfi,
+        shader_tools.DxcDylibSys,
+        win32_vulkan.MoltenVkSys,
+        OutputSink.Discard,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("pr-w28c1-cubin-")?
+        defer { let _ = (try tmp.close()).is_ok() }
+        let root = (try std.sys.Fs.resolve(tmp.path())).ok() ?? tmp.path()
+        let dump_dir = std.path.join(root, "msl_dumps")
+        let (h, spawn_ch, ext) = dcb_make_runner_and_ext(root)?
+        defer {
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_ext_cold_states(ext, false)
+            destroy_ext_cold_states(ext, false) // idempotent
+            destroy_runner_state(h)
+            close_ext_handle(move ext)
+            close_runner_handle(move h)
+        }
+        set_ext_dlss_cfg(ext, DlssEnvConfig { cubin_dump_dir: .Some(dump_dir.clone()), cubin_nax: .Some("auto") })
+
+        let ps = host_page_bytes()
+        let scratch = port_guest_mem.vm_alloc(0u64, ps * 2u64, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(scratch, ps * 2u64)).is_ok() }
+        let rsp = scratch + 0x1000u64
+
+        let .Some(st) = take_or_init_d3d12_com(h, ext) else {
+            assert false
+            return
+        }
+        assert win32_d3d12_com.iid_id3d12_device().write_guest(scratch + 0x00u64)
+        assert win32_d3d12_com.d3d12_create_device(mut st, 0u64, 0xC100u32, scratch + 0x00u64, scratch + 0x20u64) == 0u32
+        let dev_va = port_guest_mem.GuestMemSys.rd_u64(scratch + 0x20u64)
+        assert dev_va != 0u64
+
+        assert win32_d3d12_com.iid_id3d12_command_allocator().write_guest(scratch + 0x40u64)
+        assert win32_d3d12_com.device_create_command_allocator(mut st, dev_va, 0u32, scratch + 0x40u64, scratch + 0x60u64) == 0u32
+        let al_va = port_guest_mem.GuestMemSys.rd_u64(scratch + 0x60u64)
+        assert win32_d3d12_com.iid_id3d12_graphics_command_list().write_guest(scratch + 0x80u64)
+        assert win32_d3d12_com.device_create_command_list(mut st, dev_va, 0u32, 0u32, al_va, 0u64, scratch + 0x80u64, scratch + 0xA0u64) == 0u32
+        let cl_va = port_guest_mem.GuestMemSys.rd_u64(scratch + 0xA0u64)
+        let .Some(cl_id) = resolve_d3d12_cmdlist_id(st, cl_va) else {
+            put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+            assert false
+            return
+        }
+
+        let inc = dcb_call_d3d12_vtbl(mut st, dev_va, 15u64, 0u64, 0u64, 0u64, rsp)
+        assert inc >= 24u64
+        let (cbv_heap_va, cbv_cpu0) = dcb_create_desc_heap(mut st, dev_va, scratch + 0x100u64, rsp, 0u32, 8u32, 1u32)
+        let (smp_heap_va, smp_cpu0) = dcb_create_desc_heap(mut st, dev_va, scratch + 0x180u64, rsp, 1u32, 4u32, 1u32)
+        assert cbv_heap_va != 0u64 && cbv_cpu0 != 0u64 && smp_heap_va != 0u64 && smp_cpu0 != 0u64
+
+        let .Some(be) = (try st.backend.pop()).ok() else {
+            put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+            assert false
+            return
+        }
+        let cq = be.cmd.create_command_queue(
+            be.dev,
+            d3d12_types.CommandQueueDesc { list_type: d3d12_cmdlist.CMD_LIST_TYPE_DIRECT },
+            "pr-cubin-q",
+        )?
+        let out_buf_id = be.dev.create_committed_resource(
+            d3d12_resources.heap_props_default(),
+            d3d12_resources.HEAP_FLAG_NONE,
+            d3d12_resources.buffer_desc(256u64, d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+            d3d12_resources.STATE_UNORDERED_ACCESS,
+            .None,
+            "pr-cubin-out",
+        )?
+        let out_gpu_va = be.dev.get_resource(out_buf_id)?.gpu_virtual_address()
+        assert out_gpu_va != 0u64
+        let rb_buf_id = be.dev.create_committed_resource(
+            d3d12_resources.heap_props_readback(),
+            d3d12_resources.HEAP_FLAG_NONE,
+            d3d12_resources.buffer_desc(256u64, d3d12_types.RESOURCE_FLAG_NONE),
+            d3d12_resources.STATE_COPY_DEST,
+            .None,
+            "pr-cubin-rb",
+        )?
+        let src_tex_id = be.dev.create_committed_resource(
+            d3d12_resources.heap_props_default(),
+            d3d12_resources.HEAP_FLAG_NONE,
+            d3d12_resources.texture_2d_desc(2u32, 4u32, 4u32, 1u16, 1u16, 1u32, d3d12_types.RESOURCE_FLAG_NONE),
+            d3d12_resources.STATE_COMMON,
+            .None,
+            "pr-cubin-srv-tex",
+        )?
+        let dst_tex_id = be.dev.create_committed_resource(
+            d3d12_resources.heap_props_default(),
+            d3d12_resources.HEAP_FLAG_NONE,
+            d3d12_resources.texture_2d_desc(28u32, 4u32, 4u32, 1u16, 1u16, 1u32, d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+            d3d12_resources.STATE_UNORDERED_ACCESS,
+            .None,
+            "pr-cubin-uav-tex",
+        )?
+        st.backend.push(move be)
+        let out_buf_va = st.wrap_external_resource(out_buf_id, d3d12_resources.STATE_UNORDERED_ACCESS)
+        let src_tex_va = st.wrap_external_resource(src_tex_id, d3d12_resources.STATE_COMMON)
+        let dst_tex_va = st.wrap_external_resource(dst_tex_id, d3d12_resources.STATE_UNORDERED_ACCESS)
+
+        // Create SRV, sampler, and tracked UAVs (texture + typed buffer).
+        let srv_cpu = cbv_cpu0
+        let uav_tex_cpu = cbv_cpu0 + inc
+        let uav_buf_cpu = cbv_cpu0 + inc * 2u64
+        win32_d3d12_com.device_create_srv(mut st, dev_va, src_tex_va, 0u64, srv_cpu)
+
+        let smp_desc_va = scratch + 0x200u64
+        port_guest_mem.GuestMemSys.zero(smp_desc_va, 52u64)
+        port_guest_mem.GuestMemSys.wr_u32(smp_desc_va + 4u64, 3u32)  // CLAMP
+        port_guest_mem.GuestMemSys.wr_u32(smp_desc_va + 8u64, 3u32)  // CLAMP
+        port_guest_mem.GuestMemSys.wr_u32(smp_desc_va + 12u64, 3u32) // CLAMP
+        port_guest_mem.GuestMemSys.wr_u32(smp_desc_va + 20u64, 1u32) // MaxAnisotropy
+        port_guest_mem.GuestMemSys.wr_u32(smp_desc_va + 24u64, 1u32) // NEVER
+        port_guest_mem.GuestMemSys.wr_u32(smp_desc_va + 48u64, std.f32.to_bits(1000.0f32))
+        win32_d3d12_com.device_create_sampler(mut st, dev_va, smp_desc_va, smp_cpu0)
+
+        st.set_uav_track_enabled(true)
+        win32_d3d12_com.device_create_uav(mut st, dev_va, dst_tex_va, 0u64, 0u64, uav_tex_cpu)
+        let buf_uav_desc_va = scratch + 0x260u64
+        port_guest_mem.GuestMemSys.zero(buf_uav_desc_va, 40u64)
+        port_guest_mem.GuestMemSys.wr_u32(buf_uav_desc_va + 0u64, 42u32) // R32_UINT
+        port_guest_mem.GuestMemSys.wr_u32(buf_uav_desc_va + 4u64, 1u32)  // BUFFER
+        port_guest_mem.GuestMemSys.wr_u32(buf_uav_desc_va + 16u64, 64u32)
+        win32_d3d12_com.device_create_uav(mut st, dev_va, out_buf_va, 0u64, buf_uav_desc_va, uav_buf_cpu)
+        assert st.uav_records_count() == 2u64
+        put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+
+        provide {
+            RunnerCubinHostHook(share_runner_handle(h), share_ext_handle(ext)),
+        } {
+            assert !win32_gpu_vendor.CubinHostHook.in_ngx_host_call()
+            assert !win32_gpu_vendor.CubinHostHook.is_fatbin_ptx_supported(0u64)
+            assert win32_gpu_vendor.CubinHostHook.is_fatbin_ptx_supported(dev_va)
+
+            // Descriptor reads + ObjTable 1-based texture/surface handle registration & dedup.
+            let .Ok(smp_id) = win32_gpu_vendor.CubinHostHook.read_sampler_id(dev_va, smp_cpu0) else {
+                assert false
+                return
+            }
+            assert smp_id != 0u64
+            let .Ok(th1) = win32_gpu_vendor.CubinHostHook.register_texture(dev_va, srv_cpu, smp_cpu0) else {
+                assert false
+                return
+            }
+            let .Ok(th1_dup) = win32_gpu_vendor.CubinHostHook.register_texture(dev_va, srv_cpu, smp_cpu0) else {
+                assert false
+                return
+            }
+            let .Ok(th_def) = win32_gpu_vendor.CubinHostHook.register_texture(dev_va, srv_cpu, 0u64) else {
+                assert false
+                return
+            }
+            assert th1 >= 1u32 && th1_dup == th1 && th_def >= 1u32 && th_def != th1
+
+            let tex_fmt = win32_gpu_vendor.CubinHostHook.lookup_uav_format(uav_tex_cpu)
+            assert tex_fmt == 28u32
+            assert win32_gpu_vendor.CubinHostHook.lookup_uav_format(uav_buf_cpu) == 42u32
+            let .Ok(sh1) = win32_gpu_vendor.CubinHostHook.register_surface_with_format(dev_va, uav_tex_cpu, tex_fmt) else {
+                assert false
+                return
+            }
+            let .Ok(sh1_dup) = win32_gpu_vendor.CubinHostHook.register_surface_with_format(dev_va, uav_tex_cpu, 0u32) else {
+                assert false
+                return
+            }
+            assert sh1 >= 1u32 && sh1_dup == sh1
+
+            // `capture_last_uav` returns the most recent UAV (buffer UAV) from `D3d12ComState`.
+            let .Ok(cap_buf) = win32_gpu_vendor.CubinHostHook.capture_last_uav(dev_va) else {
+                assert false
+                return
+            }
+            assert cap_buf.cpu_handle == uav_buf_cpu
+            assert cap_buf.gpu_va_start == out_gpu_va
+            assert cap_buf.gpu_va_size == 256u64
+
+            // `note_d3d12_uav_created_if_tracked` promotes the texture UAV to per-thread last UAV.
+            port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20u64, uav_tex_cpu)
+            note_d3d12_uav_created_if_tracked(ext, rsp)
+            let .Ok(cap_tex) = win32_gpu_vendor.CubinHostHook.capture_last_uav(dev_va) else {
+                assert false
+                return
+            }
+            assert cap_tex.cpu_handle == uav_tex_cpu && cap_tex.gpu_va_start == 0u64
+
+            // Synthetic PTX create + dump persistence + live GPU dispatch.
+            let ptx = r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .entry write_seq(.param .u64 out_ptr, .param .u32 base) {
+    .reg .u32 %r<4>;
+    .reg .u64 %rd<3>;
+    ld.param.u64 %rd0, [out_ptr];
+    ld.param.u32 %r0, [base];
+    mov.u32 %r1, %tid.x;
+    add.u32 %r2, %r0, %r1;
+    shl.b32 %r3, %r1, 2;
+    cvt.u64.u32 %rd1, %r3;
+    add.u64 %rd2, %rd0, %rd1;
+    st.global.u32 [%rd2], %r2;
+    ret;
+}
+"#
+            let ptx_bytes = std.bytes.of_str(ptx)
+            let .Ok(cubin_h) = win32_gpu_vendor.CubinHostHook.create_shader(
+                dev_va, ptx_bytes.view_of(), 8u32, 1u32, 1u32, 0u32, .Some("write_seq"),
+            ) else {
+                assert false
+                return
+            }
+            assert cubin_h != 0u64
+            let dump_entries = std.sys.Fs.list(dump_dir)?
+            assert dump_entries.len() == 1u64
+            assert dump_entries[0].name.ends_with(".metal")
+
+            let params: [u8; 16] = [0u8; 16]
+            std.bytes.store_u64_le_slice(mut params, 0u64, out_gpu_va)
+            std.bytes.store_u32_le_slice(mut params, 8u64, 1000u32)
+            assert win32_gpu_vendor.CubinHostHook.launch_shader(cl_va, cubin_h, 1u32, 1u32, 1u32, params) == win32_gpu_vendor.NVAPI_OK
+
+            // Verify NVAPI QI + CaptureUAVInfo path through `dispatch_va_with_all_hooks`.
+            let ngx_k = runner_ngx_host_call_enter(h)
+            defer runner_ngx_host_call_leave(h, ngx_k)
+            assert win32_gpu_vendor.CubinHostHook.in_ngx_host_call()
+            let gv = win32_gpu_vendor.GpuVendorState.new()
+            defer gv.destroy()
+            let .Some(qi_va) = win32_gpu_vendor.export_va_for_dll("nvapi64.dll", "nvapi_QueryInterface") else {
+                assert false
+                return
+            }
+            provide {
+                win32_gpu_vendor.DStorageGpuCopyHook.Unsupported,
+                win32_gpu_vendor.DStorageCodecHook.Unsupported,
+                win32_gpu_vendor.DStorageSyncHook.Unsupported,
+                win32_gpu_vendor.UpscalerBackendHook.Unsupported,
+                win32_gpu_vendor.D3dForwardHook.Unsupported,
+                win32_gpu_vendor.DmlBufferHook.Unsupported,
+                win32_gpu_vendor.NgxDllHostHook.Unsupported,
+            } {
+                let cap_fn_va = win32_gpu_vendor.dispatch_va_with_all_hooks(
+                    mut gv, qi_va,
+                    win32_gpu_vendor.Win64Args.from_host_call(win32_gpu_vendor.ID_NVAPI_D3D12_CAPTURE_UAV_INFO.to_u64(), 0u64, 0u64, 0u64, rsp),
+                ) ?? 0u64
+                assert cap_fn_va != 0u64
+                let uav_info_va = scratch + 0x300u64
+                port_guest_mem.GuestMemSys.zero(uav_info_va, 32u64)
+                port_guest_mem.GuestMemSys.wr_u32(uav_info_va, (2u32 << 16u32) | 32u32)
+                let cap_rc = win32_gpu_vendor.dispatch_va_with_all_hooks(
+                    mut gv, cap_fn_va,
+                    win32_gpu_vendor.Win64Args.from_host_call(dev_va, uav_info_va, 0u64, 0u64, rsp),
+                ) ?? 1u64
+                assert cap_rc == 0u64
+                assert port_guest_mem.GuestMemSys.rd_u32(uav_info_va + 4u64) == sh1
+            }
+
+            // Copy buffer to readback, close, submit, wait idle, and verify GPU output.
+            let .Some(st2) = try_take_ready_d3d12_com(ext) else {
+                assert false
+                return
+            }
+            let .Some(be2) = (try st2.backend.pop()).ok() else {
+                put_ext_lazy_with(ext, move st2) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+                assert false
+                return
+            }
+            be2.cmd.copy_buffer_region(be2.dev, cl_id, rb_buf_id, 0u64, out_buf_id, 0u64, 32u64)?
+            be2.cmd.close_command_list(be2.dev, cl_id)?
+            be2.cmd.execute_command_lists(mut be2.dev, cq, [cl_id])?
+            be2.cmd.queue_wait_idle(be2.dev, cq)?
+            let got = Vec.zeroed_u8(32u64)
+            be2.dev.read_buffer(rb_buf_id, 0u64, mut got.view_of_mut())?
+            be2.cmd.destroy_command_queue(cq)?
+            be2.dev.destroy_resource(dst_tex_id)?
+            be2.dev.destroy_resource(src_tex_id)?
+            be2.dev.destroy_resource(rb_buf_id)?
+            be2.dev.destroy_resource(out_buf_id)?
+            st2.backend.push(move be2)
+            put_ext_lazy_with(ext, move st2) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+
+            for i in 0u64..8u64 {
+                assert std.bytes.load_u32_le(got.view_of(), i * 4u64) == 1000u32 + i.to_u32()
+            }
+            // Destroy while `dev_va` is still live (bogus device VA must be rejected).
+            assert !win32_gpu_vendor.CubinHostHook.destroy_shader(0xDEAD_BEEFu64, cubin_h)
+            assert win32_gpu_vendor.CubinHostHook.destroy_shader(dev_va, cubin_h)
+            assert !win32_gpu_vendor.CubinHostHook.destroy_shader(dev_va, cubin_h)
+            assert win32_gpu_vendor.CubinHostHook.launch_shader(cl_va, cubin_h, 1u32, 1u32, 1u32, params) != win32_gpu_vendor.NVAPI_OK
+
+            if try_take_ready_d3d12_com(ext) is .Some(st3) {
+                let _ = win32_d3d12_com.com_release(mut st3, smp_heap_va)
+                let _ = win32_d3d12_com.com_release(mut st3, cbv_heap_va)
+                let _ = win32_d3d12_com.com_release(mut st3, cl_va)
+                let _ = win32_d3d12_com.com_release(mut st3, al_va)
+                let _ = win32_d3d12_com.com_release(mut st3, dev_va)
+                put_ext_lazy_with(ext, move st3) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+            }
+        }
+    }
+}
+
+test "dlss_cubin_bridge_upscaler_dlss45_fallback_and_real_dll" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        port_wave_abi.WaveHostSys,
+        RunnerSyms,
+        WaveShardFfi,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+        win32_d2d.DWriteAppleFfi,
+        shader_tools.DxcDylibSys,
+        win32_vulkan.MoltenVkSys,
+        OutputSink.Discard,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("pr-w28c1-up-")?
+        defer { let _ = (try tmp.close()).is_ok() }
+        let root = (try std.sys.Fs.resolve(tmp.path())).ok() ?? tmp.path()
+        let (h, spawn_ch, ext) = dcb_make_runner_and_ext(root)?
+        defer {
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_ext_cold_states(ext, false)
+            destroy_ext_cold_states(ext, false)
+            destroy_runner_state(h)
+            close_ext_handle(move ext)
+            close_runner_handle(move h)
+        }
+        let ps = host_page_bytes()
+        let scratch = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(scratch, ps)).is_ok() }
+
+        let .Some(st) = take_or_init_d3d12_com(h, ext) else {
+            assert false
+            return
+        }
+        assert win32_d3d12_com.iid_id3d12_device().write_guest(scratch + 0x00u64)
+        assert win32_d3d12_com.d3d12_create_device(mut st, 0u64, 0xC100u32, scratch + 0x00u64, scratch + 0x20u64) == 0u32
+        let dev_va = port_guest_mem.GuestMemSys.rd_u64(scratch + 0x20u64)
+        assert win32_d3d12_com.iid_id3d12_command_allocator().write_guest(scratch + 0x40u64)
+        assert win32_d3d12_com.device_create_command_allocator(mut st, dev_va, 0u32, scratch + 0x40u64, scratch + 0x60u64) == 0u32
+        let al_va = port_guest_mem.GuestMemSys.rd_u64(scratch + 0x60u64)
+        assert win32_d3d12_com.iid_id3d12_graphics_command_list().write_guest(scratch + 0x80u64)
+        assert win32_d3d12_com.device_create_command_list(mut st, dev_va, 0u32, 0u32, al_va, 0u64, scratch + 0x80u64, scratch + 0xA0u64) == 0u32
+        let cl_va = port_guest_mem.GuestMemSys.rd_u64(scratch + 0xA0u64)
+        let .Some(cl_id) = resolve_d3d12_cmdlist_id(st, cl_va) else {
+            put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+            assert false
+            return
+        }
+        let .Some(be) = (try st.backend.pop()).ok() else {
+            put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+            assert false
+            return
+        }
+        let cq = be.cmd.create_command_queue(
+            be.dev,
+            d3d12_types.CommandQueueDesc { list_type: d3d12_cmdlist.CMD_LIST_TYPE_DIRECT },
+            "pr-up-q",
+        )?
+        let c_id = be.dev.create_committed_resource(
+            d3d12_resources.heap_props_default(), d3d12_resources.HEAP_FLAG_NONE,
+            d3d12_resources.texture_2d_desc(10u32, 128u32, 128u32, 1u16, 1u16, 1u32, d3d12_types.RESOURCE_FLAG_ALLOW_RENDER_TARGET),
+            d3d12_resources.STATE_COMMON, .None, "pr-up-color",
+        )?
+        let d_id = be.dev.create_committed_resource(
+            d3d12_resources.heap_props_default(), d3d12_resources.HEAP_FLAG_NONE,
+            d3d12_resources.texture_2d_desc(40u32, 128u32, 128u32, 1u16, 1u16, 1u32, d3d12_types.RESOURCE_FLAG_ALLOW_DEPTH_STENCIL),
+            d3d12_resources.STATE_COMMON, .None, "pr-up-depth",
+        )?
+        let m_id = be.dev.create_committed_resource(
+            d3d12_resources.heap_props_default(), d3d12_resources.HEAP_FLAG_NONE,
+            d3d12_resources.texture_2d_desc(34u32, 128u32, 128u32, 1u16, 1u16, 1u32, d3d12_types.RESOURCE_FLAG_ALLOW_RENDER_TARGET),
+            d3d12_resources.STATE_COMMON, .None, "pr-up-mv",
+        )?
+        let o_id = be.dev.create_committed_resource(
+            d3d12_resources.heap_props_default(), d3d12_resources.HEAP_FLAG_NONE,
+            d3d12_resources.texture_2d_desc(10u32, 256u32, 256u32, 1u16, 1u16, 1u32, d3d12_types.RESOURCE_FLAG_ALLOW_RENDER_TARGET | d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+            d3d12_resources.STATE_COMMON, .None, "pr-up-out",
+        )?
+        let diff_id = be.dev.create_committed_resource(
+            d3d12_resources.heap_props_default(), d3d12_resources.HEAP_FLAG_NONE,
+            d3d12_resources.texture_2d_desc(28u32, 128u32, 128u32, 1u16, 1u16, 1u32, d3d12_types.RESOURCE_FLAG_ALLOW_RENDER_TARGET),
+            d3d12_resources.STATE_COMMON, .None, "pr-up-diff",
+        )?
+        let rough_id = be.dev.create_committed_resource(
+            d3d12_resources.heap_props_default(), d3d12_resources.HEAP_FLAG_NONE,
+            d3d12_resources.texture_2d_desc(61u32, 128u32, 128u32, 1u16, 1u16, 1u32, d3d12_types.RESOURCE_FLAG_ALLOW_RENDER_TARGET),
+            d3d12_resources.STATE_COMMON, .None, "pr-up-rough",
+        )?
+        st.backend.push(move be)
+        let c_va = st.wrap_external_resource(c_id, d3d12_resources.STATE_COMMON)
+        let d_va = st.wrap_external_resource(d_id, d3d12_resources.STATE_COMMON)
+        let m_va = st.wrap_external_resource(m_id, d3d12_resources.STATE_COMMON)
+        let o_va = st.wrap_external_resource(o_id, d3d12_resources.STATE_COMMON)
+        let diff_va = st.wrap_external_resource(diff_id, d3d12_resources.STATE_COMMON)
+        let rough_va = st.wrap_external_resource(rough_id, d3d12_resources.STATE_COMMON)
+
+        // Verify `resolve_td_gbuf_mtl_format` uses queried DXGI format when non-zero and defaults when 0.
+        assert resolve_td_gbuf_mtl_format(st, 0u64, port_metal4.PIXEL_FORMAT_RGBA16_FLOAT) == port_metal4.PIXEL_FORMAT_RGBA16_FLOAT
+        assert resolve_td_gbuf_mtl_format(st, 0u64, port_metal4.PIXEL_FORMAT_R16_FLOAT) == port_metal4.PIXEL_FORMAT_R16_FLOAT
+        assert resolve_td_gbuf_mtl_format(st, diff_va, port_metal4.PIXEL_FORMAT_RGBA16_FLOAT) == d3d12_types.resource_format(28u32, false)
+        assert resolve_td_gbuf_mtl_format(st, rough_va, port_metal4.PIXEL_FORMAT_R16_FLOAT) == d3d12_types.resource_format(61u32, false)
+        put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+
+        provide {
+            RunnerUpscalerBackendHook(share_runner_handle(h), share_ext_handle(ext)),
+        } {
+            assert win32_gpu_vendor.UpscalerBackendHook.is_available(.Temporal)
+            let cdesc = win32_gpu_vendor.UpscalerCreateDesc {
+                input_width: 128u32, input_height: 128u32
+                output_width: 256u32, output_height: 256u32
+                color_format: 10u32, depth_format: 40u32, motion_format: 34u32, output_format: 10u32
+                flags: win32_gpu_vendor.UPSCALER_FLAG_HDR | win32_gpu_vendor.UPSCALER_FLAG_AUTO_EXPOSURE
+                render_preset: 13u32
+                device_va: dev_va
+                ..win32_gpu_vendor.UpscalerCreateDesc.default()
+            }
+            let .Ok(uh) = win32_gpu_vendor.UpscalerBackendHook.create_temporal(cdesc) else {
+                assert false
+                return
+            }
+            let eval_base = win32_gpu_vendor.UpscalerEvalDesc {
+                context_id: 7u64
+                cmd_list_va: cl_va
+                color_va: c_va, depth_va: d_va, motion_va: m_va, output_va: o_va
+                render_width: 128u32, render_height: 128u32
+                output_width: 256u32, output_height: 256u32
+                reset: true
+                is_hdr: true
+                auto_exposure: true
+                ..win32_gpu_vendor.UpscalerEvalDesc.default()
+            }
+
+            // (a) Disabled: falls straight through to MTL4FXTemporalScaler without probing disk.
+            assert win32_gpu_vendor.UpscalerBackendHook.evaluate(uh, eval_base) == win32_abi_core.S_OK
+            let (att0, ev0) = with_dlss_cubin_ext(ext) { mut dc => (dc.dlss45_load_attempts, dc.dlss45_eval_count) }
+            assert att0 == 0u64 && ev0 == 0u64
+
+            // (b) Enabled with missing DLL: records failure once (no per-frame disk spam), falls back to MetalFX.
+            let missing_dll = std.path.join(root, "does_not_exist_nvngx_dlss.dll")
+            set_ext_dlss_cfg(ext, DlssEnvConfig { dlss45: .Some(true), dlss45_dll: .Some(missing_dll) })
+            let eval_f2 = win32_gpu_vendor.UpscalerEvalDesc { reset: false, ..eval_base }
+            assert win32_gpu_vendor.UpscalerBackendHook.evaluate(uh, eval_f2) == win32_abi_core.S_OK
+            assert win32_gpu_vendor.UpscalerBackendHook.evaluate(uh, eval_f2) == win32_abi_core.S_OK
+            let (att1, ev1, has_err1) = with_dlss_cubin_ext(ext) { mut dc =>
+                (dc.dlss45_load_attempts, dc.dlss45_eval_count, dc.dlss45_load_error.is_some())
+            }
+            assert att1 == 1u64 && ev1 == 0u64 && has_err1
+
+            // (c) Enabled with non-PE bogus file: fails once and falls back cleanly.
+            let bogus_dll = std.path.join(root, "bogus.dll")
+            std.sys.write_text(bogus_dll, "not a pe image at all")?
+            set_ext_dlss_cfg(ext, DlssEnvConfig { dlss45: .Some(true), dlss45_dll: .Some(bogus_dll.clone()) })
+            assert win32_gpu_vendor.UpscalerBackendHook.evaluate(uh, eval_f2) == win32_abi_core.S_OK
+            assert win32_gpu_vendor.UpscalerBackendHook.evaluate(uh, eval_f2) == win32_abi_core.S_OK
+            let (att2, ev2, has_err2) = with_dlss_cubin_ext(ext) { mut dc =>
+                (dc.dlss45_load_attempts, dc.dlss45_eval_count, dc.dlss45_load_error.is_some())
+            }
+            assert att2 == 2u64 && ev2 == 0u64 && has_err2
+
+            // (d) Enabled with symlink DLL: rejected by `read_regular_bounded_nofollow`, falls back cleanly.
+            let sym_dll = std.path.join(root, "sym_nvngx_dlss.dll")
+            std.sys.Fs.symlink(bogus_dll, sym_dll)?
+            set_ext_dlss_cfg(ext, DlssEnvConfig { dlss45: .Some(true), dlss45_dll: .Some(sym_dll) })
+            assert win32_gpu_vendor.UpscalerBackendHook.evaluate(uh, eval_f2) == win32_abi_core.S_OK
+            let (att3, ev3) = with_dlss_cubin_ext(ext) { mut dc => (dc.dlss45_load_attempts, dc.dlss45_eval_count) }
+            assert att3 == 3u64 && ev3 == 0u64
+
+            // (e) TemporalDenoised G-buffer format query recreates scaler with non-default formats when supported.
+            let tdh_opt: Option<u64> = if win32_gpu_vendor.UpscalerBackendHook.is_available(.TemporalDenoised) {
+                match win32_gpu_vendor.UpscalerBackendHook.create_temporal_denoised(cdesc) {
+                    .Ok(tdh) => {
+                        let td_eval = win32_gpu_vendor.UpscalerEvalDesc {
+                            diffuse_albedo_va: diff_va
+                            specular_albedo_va: c_va
+                            normal_va: c_va
+                            roughness_va: rough_va
+                            ..eval_base
+                        }
+                        let td_hr = win32_gpu_vendor.UpscalerBackendHook.evaluate(tdh, td_eval)
+                        let (df, rf) = with_upscalers_ext(ext) { mut tbl =>
+                            match tbl.td_meta.lookup(tdh) {
+                                .Some(m) => (m.diffuse_fmt, m.roughness_fmt)
+                                .None => (0u32, 0u32)
+                            }
+                        }
+                        if td_hr == win32_abi_core.S_OK {
+                            assert df == dxgi_to_mtl_format(28u32, false)
+                            assert rf == dxgi_to_mtl_format(61u32, false)
+                        } else {
+                            assert df != 0u32 && rf != 0u32
+                        }
+                        .Some(tdh)
+                    }
+                    .Err(_) => .None
+                }
+            } else {
+                .None
+            }
+
+            // (f) Gated real-DLL DLSS 4.5 eval when `PORT_DLSS45_DLL` is set.
+            if read_opt_env("PORT_DLSS45_DLL") is .Some(real_dll) {
+                set_ext_dlss_cfg(ext, DlssEnvConfig {
+                    dlss45: .Some(true)
+                    dlss45_dll: .Some(real_dll)
+                    dlss45_preset: .Some("M")
+                })
+                let eval_r1 = win32_gpu_vendor.UpscalerEvalDesc {
+                    reset: true
+                    render_preset: 13u32
+                    ..eval_base
+                }
+                let eval_r2 = win32_gpu_vendor.UpscalerEvalDesc {
+                    reset: false
+                    render_preset: 13u32
+                    ..eval_base
+                }
+                assert win32_gpu_vendor.UpscalerBackendHook.evaluate(uh, eval_r1) == win32_abi_core.S_OK
+                assert win32_gpu_vendor.UpscalerBackendHook.evaluate(uh, eval_r2) == win32_abi_core.S_OK
+                let (loaded, att_r, ev_r, has_err_r, sha_len) = with_dlss_cubin_ext(ext) { mut dc =>
+                    let sl: u64 = match dc.dlss45_engine {
+                        .Some(eng) => eng.dll_sha256().len()
+                        .None => 0u64
+                    }
+                    (dc.dlss45_engine.is_some(), dc.dlss45_load_attempts, dc.dlss45_eval_count, dc.dlss45_load_error.is_some(), sl)
+                }
+                assert loaded && att_r == 4u64 && ev_r == 2u64 && !has_err_r && sha_len == 64u64
+                // Also verify explicit `PORT_DLSS45=0` disables DLSS 4.5 even when engine is already loaded.
+                set_ext_dlss_cfg(ext, DlssEnvConfig { dlss45: .Some(false) })
+                assert win32_gpu_vendor.UpscalerBackendHook.evaluate(uh, eval_r2) == win32_abi_core.S_OK
+                assert (with_dlss_cubin_ext(ext) { mut dc => dc.dlss45_eval_count }) == 2u64
+            }
+
+            // Close, submit, wait idle, reclaim any retired items, and tear down cleanly.
+            let .Some(st2) = try_take_ready_d3d12_com(ext) else {
+                assert false
+                return
+            }
+            assert win32_d3d12_com.cmdlist_close(mut st2, cl_va) == 0u32
+            let .Some(be2) = (try st2.backend.pop()).ok() else {
+                put_ext_lazy_with(ext, move st2) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+                assert false
+                return
+            }
+            be2.cmd.execute_command_lists(mut be2.dev, cq, [cl_id])?
+            be2.cmd.queue_wait_idle(be2.dev, cq)?
+            be2.cmd.destroy_command_queue(cq)?
+            be2.dev.destroy_resource(rough_id)?
+            be2.dev.destroy_resource(diff_id)?
+            be2.dev.destroy_resource(o_id)?
+            be2.dev.destroy_resource(m_id)?
+            be2.dev.destroy_resource(d_id)?
+            be2.dev.destroy_resource(c_id)?
+            st2.backend.push(move be2)
+            let _ = win32_d3d12_com.com_release(mut st2, cl_va)
+            let _ = win32_d3d12_com.com_release(mut st2, al_va)
+            let _ = win32_d3d12_com.com_release(mut st2, dev_va)
+            put_ext_lazy_with(ext, move st2) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+
+            mark_ext_dlss_cubin_retired(ext)
+            try_reclaim_dlss_cubin_retired_if_idle(ext)
+            assert !has_ext_dlss_cubin_retired(ext)
+
+            if tdh_opt is .Some(tdh) {
+                win32_gpu_vendor.UpscalerBackendHook.destroy(tdh)
+            }
+            win32_gpu_vendor.UpscalerBackendHook.destroy(uh)
+        }
+    }
+}

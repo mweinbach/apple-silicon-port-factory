@@ -7,6 +7,7 @@ namespace port_runner
 priv const UPSCALER_MODE_OFF: u8 = 0u8
 priv const UPSCALER_MODE_SPATIAL: u8 = 1u8
 priv const UPSCALER_MODE_TEMPORAL: u8 = 2u8
+priv const DLSS45_MAX_DLL_BYTES: u64 = 512u64 * 1024u64 * 1024u64
 
 @derive(Copy, Eq)
 priv struct FrameInterpMeta {
@@ -17,21 +18,55 @@ priv struct FrameInterpMeta {
     out_h: u32
 }
 
+@derive(Copy, Eq)
+priv struct TemporalMeta {
+    flags: u32
+    render_preset: u32
+    out_w: u32
+    out_h: u32
+    has_nonzero_offsets: bool
+}
+
+priv struct TemporalDenoisedMeta {
+    base: d3d12_extras.TemporalScalerDesc
+    diffuse_fmt: u32
+    specular_fmt: u32
+    normal_fmt: u32
+    roughness_fmt: u32
+    ever_encoded: bool
+}
+
 priv struct UpscalerTable {
     next_id: u64
     scalers: Map<u64, d3d12_extras.MetalFxScaler>
+    temporal_meta: Map<u64, TemporalMeta>
+    td_meta: Map<u64, TemporalDenoisedMeta>
     fi_meta: Map<u64, FrameInterpMeta>
     spatial_desc: Map<u64, d3d12_resources.SpatialScalerDesc>
     spatial_fb: Map<u64, d3d12_extras.MetalFxScaler>
+    retired_scalers: Vec<d3d12_extras.MetalFxScaler>
 }
 
 priv fn new_upscaler_table() -> UpscalerTable {
     UpscalerTable {
         next_id: 1u64
         scalers: Map.new()
+        temporal_meta: Map.new()
+        td_meta: Map.new()
         fi_meta: Map.new()
         spatial_desc: Map.new()
         spatial_fb: Map.new()
+        retired_scalers: []
+    }
+}
+
+priv fn reclaim_retired_upscalers(
+    mut tbl: UpscalerTable,
+    mut dev: d3d12_resources.D3d12Device,
+) needs { port_metal4.Metal4Ffi } {
+    while (try tbl.retired_scalers.pop()) is .Ok(old) {
+        let s = old
+        s.destroy(mut dev)
     }
 }
 
@@ -44,6 +79,8 @@ priv fn destroy_upscaler_table(
         keys.push(k)
     }
     for k in keys {
+        let _ = tbl.temporal_meta.remove(k)
+        let _ = tbl.td_meta.remove(k)
         let _ = tbl.fi_meta.remove(k)
         let _ = tbl.spatial_desc.remove(k)
         if tbl.spatial_fb.remove(k) is .Some(fb) { let f = fb; f.destroy(mut dev) }
@@ -52,6 +89,7 @@ priv fn destroy_upscaler_table(
             s.destroy(mut dev)
         }
     }
+    reclaim_retired_upscalers(mut tbl, mut dev)
 }
 
 priv fn dxgi_to_mtl_format(dxgi: u32, is_depth: bool) -> u32 {
@@ -353,17 +391,226 @@ priv layer RunnerDStorageSyncHook(
 priv fn insert_upscaler_handle(
     ext: ExtHandle,
     sc: d3d12_extras.MetalFxScaler,
+    tm_meta: Option<TemporalMeta>,
+    move td_meta: Option<TemporalDenoisedMeta>,
     fi_meta: Option<FrameInterpMeta>,
     fb_desc: Option<d3d12_resources.SpatialScalerDesc>,
 ) -> u64 {
-    with_upscalers_ext(ext) { mut tbl =>
-        let id = tbl.next_id
-        tbl.next_id = if id == std.u64.MAX { 1u64 } else { id + 1u64 }
-        tbl.scalers.insert(id, sc)
-        if fi_meta is .Some(fm) { tbl.fi_meta.insert(id, fm) }
-        if fb_desc is .Some(sd) { tbl.spatial_desc.insert(id, sd) }
-        id
+    let staged_td = std.sync.Mutex.new(move td_meta)
+    let id = with_upscalers_ext(ext) { mut tbl =>
+        let next = tbl.next_id
+        tbl.next_id = if next == std.u64.MAX { 1u64 } else { next + 1u64 }
+        tbl.scalers.insert(next, sc)
+        if tm_meta is .Some(tm) { tbl.temporal_meta.insert(next, tm) }
+        if (staged_td.with { mut s => std.mem.take(mut s) }) is .Some(tdm) {
+            tbl.td_meta.insert(next, move tdm)
+        }
+        if fi_meta is .Some(fm) { tbl.fi_meta.insert(next, fm) }
+        if fb_desc is .Some(sd) { tbl.spatial_desc.insert(next, sd) }
+        next
     }
+    let _ = std.sync.Mutex.into_inner(move staged_td)
+    id
+}
+
+priv fn resolve_td_gbuf_mtl_format(
+    st: win32_d3d12_com.D3d12ComState,
+    va: u64,
+    default_mtl: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let dxgi = resolve_d3d12_resource_dxgi_format_st(st, va)
+    if dxgi == 0u32 { return default_mtl }
+    let mtl = dxgi_to_mtl_format(dxgi, false)
+    if mtl == 0u32 { default_mtl } else { mtl }
+}
+
+priv fn dlss45_is_requested(cfg: DlssEnvConfig, auto_dlss45: bool) -> bool {
+    if cfg.dlss45 == .Some(false) { return false }
+    if cfg.dlss45 == .Some(true) { return true }
+    auto_dlss45 && cfg.dlss != .Some("0")
+}
+
+priv fn dlss45_build_config(cfg: DlssEnvConfig) -> dlss45_metal.Dlss45Config {
+    dlss45_metal.Dlss45Config {
+        preset_mode: dlss45_metal.PresetMode.parse(dlss_env_effective_dlss45_preset(cfg))
+        precision: dlss45_metal.Precision.parse(dlss_env_effective_dlss45_precision(cfg)) ?? .Auto
+        exposure_mode: dlss45_metal.ExposureMode.parse(dlss_env_effective_dlss45_exposure(cfg)) ?? .Auto
+        use_reactive: dlss_env_effective_dlss45_reactive(cfg)
+    }
+}
+
+priv fn dlss45_sha256_hex(bytes: [u8]) -> str needs { win32_bcrypt.BcryptAppleFfi } {
+    let digest = win32_bcrypt.sha256_bytes(bytes)
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0u64..32u64 {
+        let b = digest[i].to_u64()
+        out.push_byte(digits.byte(b >> 4u64))
+        out.push_byte(digits.byte(b & 0x0Fu64))
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn resolve_dlss45_dll_candidate(
+    h: RunnerHandle,
+    cfg: DlssEnvConfig,
+    discovered: Option<str>,
+) -> Option<str> {
+    if dlss_env_effective_dlss45_dll(cfg) is .Some(p) {
+        let t = p.trim()
+        if !t.is_empty() { return .Some(move t) }
+    }
+    if discovered is .Some(p) {
+        let t = p.trim()
+        if !t.is_empty() { return .Some(move t) }
+    }
+    let game_dir = with_meta(h) { mut m => m.runner_game_dir.clone() }
+    if !game_dir.is_empty() {
+        return .Some(std.path.join(game_dir, "nvngx_dlss.dll"))
+    }
+    .None
+}
+
+priv fn record_dlss45_load_failure(ext: ExtHandle, msg: str) {
+    let staged = std.sync.Mutex.new(Option<str>.Some(msg.clone()))
+    with_dlss_cubin_ext(ext) { mut dc =>
+        if dc.dlss45_engine.is_none() && !dc.dlss45_load_attempted {
+            dc.dlss45_load_attempted = true
+            dc.dlss45_load_attempts += 1u64
+            dc.dlss45_load_error = staged.with { mut s => std.mem.take(mut s) }
+        }
+    }
+    let _ = std.sync.Mutex.into_inner(move staged)
+}
+
+priv enum Dlss45LoadPlan {
+    Skip
+    Ready
+    Load { path: str, cfg: dlss45_metal.Dlss45Config }
+}
+
+priv fn plan_dlss45_load(
+    h: RunnerHandle,
+    ext: ExtHandle,
+    auto_dlss45: bool,
+) -> Dlss45LoadPlan {
+    let (want, ready, attempted, cfg_snap, disc_snap) = with_dlss_cubin_ext(ext) { mut dc =>
+        if dc.destroyed {
+            (false, false, true, DlssEnvConfig.empty(), Option<str>.None)
+        } else {
+            (
+                dlss45_is_requested(dc.dlss_cfg, auto_dlss45),
+                dc.dlss45_engine.is_some(),
+                dc.dlss45_load_attempted,
+                dc.dlss_cfg.clone(),
+                dc.dlss45_discovered_dll.clone(),
+            )
+        }
+    }
+    if !want { return .Skip }
+    if ready { return .Ready }
+    if attempted { return .Skip }
+    let .Some(path) = resolve_dlss45_dll_candidate(h, cfg_snap, disc_snap) else {
+        record_dlss45_load_failure(ext, "dlss45: no nvngx_dlss.dll path configured")
+        return .Skip
+    }
+    if str_contains_nul(path) {
+        record_dlss45_load_failure(ext, "dlss45: DLL path contains NUL byte")
+        return .Skip
+    }
+    .Load { path: move path, cfg: dlss45_build_config(cfg_snap) }
+}
+
+priv fn read_dlss45_dll_payload(
+    ext: ExtHandle,
+    path: str,
+) -> Option<(Vec<u8>, str)> needs { std.sys.Fs, win32_bcrypt.BcryptAppleFfi } {
+    let raw = match (try std.sys.Fs.read_regular_bounded_nofollow(path, DLSS45_MAX_DLL_BYTES)) {
+        .Ok(b) => std.bytes.Bytes.into_vec(move b)
+        .Err(e) => {
+            record_dlss45_load_failure(ext, "dlss45: read failed (${e.kind})")
+            return .None
+        }
+    }
+    if raw.len() < 64u64 || raw[0u64] != 'M' || raw[1u64] != 'Z' {
+        record_dlss45_load_failure(ext, "dlss45: file is not a PE image")
+        return .None
+    }
+    let sha = dlss45_sha256_hex(raw.view_of())
+    if sha.len() != 64u64 {
+        record_dlss45_load_failure(ext, "dlss45: SHA-256 computation failed")
+        return .None
+    }
+    .Some((move raw, move sha))
+}
+
+priv fn install_and_try_dlss45(
+    ext: ExtHandle,
+    dev: d3d12_resources.D3d12Device,
+    mut cmd: d3d12_cmdlist.CmdRuntime,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    move pending_bytes: Option<(str, Vec<u8>, str, dlss45_metal.Dlss45Config)>,
+    move params: d3d12_extras.Dlss45UpscaleParams,
+) -> (bool, bool) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let staged_load = std.sync.Mutex.new(move pending_bytes)
+    let staged_params = std.sync.Mutex.new(Option<d3d12_extras.Dlss45UpscaleParams>.Some(move params))
+    let out = with_dlss_cubin_ext(ext) { mut dc =>
+        if dc.destroyed {
+            (false, false)
+        } else {
+            if dc.dlss45_engine.is_none() && !dc.dlss45_load_attempted {
+                if (staged_load.with { mut s => std.mem.take(mut s) }) is .Some((path, bytes, sha, cfg)) {
+                    dc.dlss45_load_attempted = true
+                    dc.dlss45_load_attempts += 1u64
+                    match (try dev.core()) {
+                        .Ok(core) => match (try dlss45_metal.Engine.from_bytes_with_sha(core, bytes.view_of(), sha, cfg)) {
+                            .Ok(eng) => {
+                                let _ = (try dev.commit_residency()).is_ok()
+                                dc.dlss45_engine = .Some(move eng)
+                                dc.dlss45_loaded_path = .Some(move path)
+                                dc.dlss45_load_error = .None
+                                dc.has_gpu_resources = true
+                            }
+                            .Err(e) => {
+                                dc.dlss45_load_error = .Some(e.message())
+                            }
+                        }
+                        .Err(_) => {
+                            dc.dlss45_load_error = .Some("dlss45: Metal device core unavailable")
+                        }
+                    }
+                }
+            }
+            match std.mem.replace(mut dc.dlss45_engine, .None) {
+                .None => (false, false)
+                .Some(eng) => match (staged_params.with { mut s => std.mem.take(mut s) }) {
+                    .None => {
+                        dc.dlss45_engine = .Some(move eng)
+                        (false, false)
+                    }
+                    .Some(p) => {
+                        let e = move eng
+                        let ran = match (try d3d12_extras.try_upscale_temporal_dlss45(
+                            mut e, mut dc.dlss45_scratch, dev, mut cmd, cmd_id, p,
+                        )) {
+                            .Ok(ok) => ok
+                            .Err(_) => false
+                        }
+                        dc.has_gpu_resources = true
+                        if ran {
+                            dc.dlss45_eval_count += 1u64
+                        }
+                        let has_ret = dc.dlss45_scratch.retired_count() > 0u64
+                        dc.dlss45_engine = .Some(move e)
+                        (ran, has_ret)
+                    }
+                }
+            }
+        }
+    }
+    let _ = std.sync.Mutex.into_inner(move staged_load)
+    let _ = std.sync.Mutex.into_inner(move staged_params)
+    out
 }
 
 priv fn extras_err_to_hr(e: d3d12_extras.ExtrasError) -> i32 {
@@ -479,6 +726,11 @@ priv fn create_upscaler_with_desc(
     let ui_fmt = dxgi_to_mtl_format(d.ui_format, false)
     let fi_internal = (d.flags & win32_gpu_vendor.UPSCALER_FLAG_INTERNAL_HISTORY) != 0u32
     let allow_spatial_fallback = mode is .Temporal
+    let td_base_opt: Option<d3d12_extras.TemporalScalerDesc> = if mode is .TemporalDenoised {
+        .Some(build_temporal_scaler_desc(d, color_fmt, depth_fmt, motion_fmt, out_fmt))
+    } else {
+        .None
+    }
     let desc_opt: Option<d3d12_extras.MetalFxScalerDesc> = match mode {
         .Spatial => .Some(build_spatial_scaler_desc(d, color_fmt, out_fmt))
         .Temporal => if policy == UPSCALER_MODE_SPATIAL {
@@ -489,6 +741,9 @@ priv fn create_upscaler_with_desc(
         .TemporalDenoised => if policy == UPSCALER_MODE_SPATIAL {
             .None
         } else {
+            // `UpscalerCreateDesc` (64 B) omits G-buffer resource VAs; initialize
+            // with defaults here and query `resource_dxgi_format` on evaluate,
+            // recreating the scaler when any non-zero G-buffer format differs.
             .Some(.TemporalDenoised(d3d12_extras.TemporalDenoisedScalerDesc {
                 base: build_temporal_scaler_desc(d, color_fmt, depth_fmt, motion_fmt, out_fmt)
                 diffuse_albedo_format: port_metal4.PIXEL_FORMAT_RGBA16_FLOAT
@@ -540,6 +795,28 @@ priv fn create_upscaler_with_desc(
     put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
     match created {
         .Ok(sc) => {
+            let tm: Option<TemporalMeta> = if sc is .Temporal(_) {
+                .Some(TemporalMeta {
+                    flags: d.flags
+                    render_preset: d.render_preset
+                    out_w: d.output_width
+                    out_h: d.output_height
+                    has_nonzero_offsets: false
+                })
+            } else { .None }
+            let tdm: Option<TemporalDenoisedMeta> = if sc is .TemporalDenoised(_) {
+                match td_base_opt {
+                    .Some(tb) => .Some(TemporalDenoisedMeta {
+                        base: tb
+                        diffuse_fmt: port_metal4.PIXEL_FORMAT_RGBA16_FLOAT
+                        specular_fmt: port_metal4.PIXEL_FORMAT_RGBA16_FLOAT
+                        normal_fmt: port_metal4.PIXEL_FORMAT_RGBA16_FLOAT
+                        roughness_fmt: port_metal4.PIXEL_FORMAT_R16_FLOAT
+                        ever_encoded: false
+                    })
+                    .None => .None
+                }
+            } else { .None }
             let fm: Option<FrameInterpMeta> = if sc is .FrameInterpolator(_) {
                 .Some(FrameInterpMeta {
                     internal_history: fi_internal, has_ui: ui_fmt != 0u32,
@@ -549,21 +826,49 @@ priv fn create_upscaler_with_desc(
             let fb_d: Option<d3d12_resources.SpatialScalerDesc> = if sc is .Temporal(_) {
                 match build_spatial_scaler_desc(d, color_fmt, out_fmt) { .Spatial(sd) => .Some(sd), _ => .None }
             } else { .None }
-            .Ok(insert_upscaler_handle(ext, sc, fm, fb_d))
+            .Ok(insert_upscaler_handle(ext, sc, tm, move tdm, fm, fb_d))
         }
         .Err(hr) => .Err(hr)
     }
 }
 
 priv fn evaluate_upscaler_handle(
+    h: RunnerHandle,
     ext: ExtHandle,
     handle: u64,
     desc: win32_gpu_vendor.UpscalerEvalDesc,
-) -> i32 needs { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi } {
-    let (sc_opt, fm_opt, fb_opt, sdesc_opt) = with_upscalers_ext(ext) { mut tbl =>
-        (tbl.scalers.lookup(handle), tbl.fi_meta.lookup(handle), tbl.spatial_fb.lookup(handle), tbl.spatial_desc.lookup(handle))
+) -> i32 needs { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, win32_bcrypt.BcryptAppleFfi, std.sys.Fs } {
+    let (sc_opt, tm_opt, td_opt, fm_opt, fb_opt, sdesc_opt) = with_upscalers_ext(ext) { mut tbl =>
+        (
+            tbl.scalers.lookup(handle),
+            tbl.temporal_meta.lookup(handle),
+            tbl.td_meta.lookup(handle),
+            tbl.fi_meta.lookup(handle),
+            tbl.spatial_fb.lookup(handle),
+            tbl.spatial_desc.lookup(handle),
+        )
     }
     let .Some(sc) = sc_opt else { return win32_abi_core.E_INVALIDARG }
+
+    // For `.Temporal`, plan and read DLSS 4.5 DLL bytes outside `d3d12` and
+    // `dlss_cubin` locks on the first active eval (recording failure once).
+    let try_dlss45 = false
+    let pending_dlss45: Option<(str, Vec<u8>, str, dlss45_metal.Dlss45Config)> = .None
+    if sc is .Temporal(_) && desc.cmd_list_va != 0u64 && desc.color_va != 0u64
+        && desc.depth_va != 0u64 && desc.motion_va != 0u64 && desc.output_va != 0u64
+    {
+        match plan_dlss45_load(h, ext, desc.auto_dlss45) {
+            .Ready => try_dlss45 = true
+            .Load { path, cfg } => {
+                if read_dlss45_dll_payload(ext, path) is .Some((bytes, sha)) {
+                    pending_dlss45 = .Some((move path, move bytes, move sha, cfg))
+                    try_dlss45 = true
+                }
+            }
+            .Skip => {}
+        }
+    }
+
     let .Some(st) = try_take_ready_d3d12_com(ext) else { return win32_abi_core.E_FAIL }
     let .Some(cmd_id) = resolve_d3d12_cmdlist_id(st, desc.cmd_list_va) else {
         put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
@@ -576,6 +881,9 @@ priv fn evaluate_upscaler_handle(
     let flags: u32 = (if desc.reset { port_metal4.FX_TEMPORAL_ENC_RESET } else { 0u32 })
         | (if desc.depth_reversed { port_metal4.FX_TEMPORAL_ENC_DEPTH_REVERSED } else { 0u32 })
     let new_fb_opt: Option<d3d12_extras.MetalFxScaler> = .None
+    let updated_tm_offsets: Option<bool> = .None
+    let new_td_opt: Option<(d3d12_extras.MetalFxScaler, TemporalDenoisedMeta, bool)> = .None
+    let mark_retired = false
     let hr: i32 = match sc {
         .Spatial(_) => {
             let .Some(c_rid) = st.resource_id(desc.color_va) else {
@@ -594,34 +902,165 @@ priv fn evaluate_upscaler_handle(
             }) ?? win32_abi_core.E_FAIL
         }
         .Temporal(_) => {
-            let enc = port_metal4.TemporalScalerEncode.basic(
-                resolve_d3d12_mtl_tex_st(st, desc.color_va),
-                resolve_d3d12_mtl_tex_st(st, desc.depth_va),
-                resolve_d3d12_mtl_tex_st(st, desc.motion_va),
-                resolve_d3d12_mtl_tex_st(st, desc.output_va),
-            )
-            enc.exposure_tex = resolve_d3d12_mtl_tex_st(st, desc.exposure_va)
-            // Scalers are constructed with `reactive_mask_format = 0` (`reactiveMaskTextureEnabled = NO`).
-            enc.reactive_mask_tex = port_metal4.Texture.null()
-            enc.content_width = desc.render_width
-            enc.content_height = desc.render_height
-            enc.pre_exposure = std.f32.from_bits(desc.pre_exposure_bits)
-            enc.jitter_offset_x = std.f32.from_bits(desc.jitter_x_bits)
-            enc.jitter_offset_y = std.f32.from_bits(desc.jitter_y_bits)
-            enc.motion_vector_scale_x = std.f32.from_bits(desc.mv_scale_x_bits)
-            enc.motion_vector_scale_y = std.f32.from_bits(desc.mv_scale_y_bits)
-            enc.flags = flags
+            let tm = tm_opt ?? TemporalMeta {
+                flags: 0u32, render_preset: 0u32, out_w: desc.output_width, out_h: desc.output_height, has_nonzero_offsets: false,
+            }
             let c_rid_opt = st.resource_id(desc.color_va)
+            let d_rid_opt = st.resource_id(desc.depth_va)
+            let m_rid_opt = st.resource_id(desc.motion_va)
             let o_rid_opt = st.resource_id(desc.output_va)
-            win32_d3d12_com.with_backend_mut(mut st.backend, { mut be =>
-                let (r_hr, created_fb) = eval_temporal_or_spatial_fb(
-                    sc, mut be.cmd, mut be.dev, be.psos.compiler(), cmd_id, enc, c_rid_opt, o_rid_opt, fb_opt, sdesc_opt,
+            let dlss45_ran = false
+            if try_dlss45 {
+                if c_rid_opt is .Some(c_rid) && d_rid_opt is .Some(d_rid)
+                    && m_rid_opt is .Some(m_rid) && o_rid_opt is .Some(o_rid)
+                {
+                    let eff_preset = if desc.render_preset != 0u32 { desc.render_preset } else { tm.render_preset }
+                    let eff_ow = if desc.output_width != 0u32 { desc.output_width } else { tm.out_w }
+                    let eff_oh = if desc.output_height != 0u32 { desc.output_height } else { tm.out_h }
+                    let hdr_opt: Option<bool> = if desc.is_hdr || (tm.flags & win32_gpu_vendor.UPSCALER_FLAG_HDR) != 0u32 {
+                        .Some(true)
+                    } else {
+                        .None
+                    }
+                    let dp = d3d12_extras.Dlss45UpscaleParams {
+                        context_id: if desc.context_id != 0u64 { desc.context_id } else { handle }
+                        output: o_rid
+                        color: c_rid
+                        depth: d_rid
+                        motion: m_rid
+                        exposure: if desc.exposure_va != 0u64 { st.resource_id(desc.exposure_va) } else { .None }
+                        reactive_mask: if desc.reactive_va != 0u64 { st.resource_id(desc.reactive_va) } else { .None }
+                        render_size: [desc.render_width, desc.render_height]
+                        upscale_size: [eff_ow, eff_oh]
+                        color_origin: [desc.color_origin_x, desc.color_origin_y]
+                        depth_origin: [desc.depth_origin_x, desc.depth_origin_y]
+                        motion_origin: [desc.motion_origin_x, desc.motion_origin_y]
+                        reactive_origin: [desc.reactive_origin_x, desc.reactive_origin_y]
+                        output_origin: [desc.output_origin_x, desc.output_origin_y]
+                        jitter_offset: [
+                            sanitize_finite_f32(desc.jitter_x_bits, 0.0f32),
+                            sanitize_finite_f32(desc.jitter_y_bits, 0.0f32),
+                        ]
+                        motion_vector_scale: [
+                            sanitize_finite_f32(desc.mv_scale_x_bits, 1.0f32),
+                            sanitize_finite_f32(desc.mv_scale_y_bits, 1.0f32),
+                        ]
+                        pre_exposure: sanitize_pos_f32(desc.pre_exposure_bits, 1.0f32)
+                        exposure_scale: sanitize_pos_f32(desc.exposure_scale_bits, 1.0f32)
+                        auto_exposure: desc.auto_exposure || (tm.flags & win32_gpu_vendor.UPSCALER_FLAG_AUTO_EXPOSURE) != 0u32
+                        reset: desc.reset
+                        depth_reversed: desc.depth_reversed
+                        output_resolution_motion_vectors: desc.output_res_mv || (tm.flags & win32_gpu_vendor.UPSCALER_FLAG_OUTPUT_RES_MV) != 0u32
+                        jittered_motion_vectors: desc.jittered_mv || (tm.flags & win32_gpu_vendor.UPSCALER_FLAG_JITTERED_MV) != 0u32
+                        color_is_hdr: hdr_opt
+                        render_preset: eff_preset
+                    }
+                    let staged_dp = std.sync.Mutex.new(Option<d3d12_extras.Dlss45UpscaleParams>.Some(move dp))
+                    let staged_pl = std.sync.Mutex.new(std.mem.take(mut pending_dlss45))
+                    if win32_d3d12_com.with_backend_mut(mut st.backend, { mut be =>
+                        let pl = staged_pl.with { mut s => std.mem.take(mut s) }
+                        if (staged_dp.with { mut s => std.mem.take(mut s) }) is .Some(dp_v) {
+                            let (ran, has_ret) = install_and_try_dlss45(ext, be.dev, mut be.cmd, cmd_id, move pl, move dp_v)
+                            if has_ret { mark_retired = true }
+                            ran
+                        } else {
+                            false
+                        }
+                    }) == .Some(true) {
+                        dlss45_ran = true
+                    }
+                    let _ = std.sync.Mutex.into_inner(move staged_pl)
+                    let _ = std.sync.Mutex.into_inner(move staged_dp)
+                }
+            }
+            if dlss45_ran {
+                win32_abi_core.S_OK
+            } else {
+                let any_off = desc.color_origin_x != 0u32 || desc.color_origin_y != 0u32
+                    || desc.depth_origin_x != 0u32 || desc.depth_origin_y != 0u32
+                    || desc.motion_origin_x != 0u32 || desc.motion_origin_y != 0u32
+                    || desc.reactive_origin_x != 0u32 || desc.reactive_origin_y != 0u32
+                    || desc.output_origin_x != 0u32 || desc.output_origin_y != 0u32
+                if any_off || tm.has_nonzero_offsets {
+                    let offs = port_metal4.TemporalScalerOffsets {
+                        color_x: desc.color_origin_x
+                        color_y: desc.color_origin_y
+                        depth_x: desc.depth_origin_x
+                        depth_y: desc.depth_origin_y
+                        motion_x: desc.motion_origin_x
+                        motion_y: desc.motion_origin_y
+                        reactive_x: desc.reactive_origin_x
+                        reactive_y: desc.reactive_origin_y
+                        output_x: desc.output_origin_x
+                        output_y: desc.output_origin_y
+                    }
+                    if (try sc.set_offsets(offs)).is_ok() {
+                        updated_tm_offsets = .Some(any_off)
+                    }
+                }
+                let enc = port_metal4.TemporalScalerEncode.basic(
+                    resolve_d3d12_mtl_tex_st(st, desc.color_va),
+                    resolve_d3d12_mtl_tex_st(st, desc.depth_va),
+                    resolve_d3d12_mtl_tex_st(st, desc.motion_va),
+                    resolve_d3d12_mtl_tex_st(st, desc.output_va),
                 )
-                if created_fb is .Some(nfb) { new_fb_opt = .Some(nfb) }
-                r_hr
-            }) ?? win32_abi_core.E_FAIL
+                enc.exposure_tex = resolve_d3d12_mtl_tex_st(st, desc.exposure_va)
+                // Scalers are constructed with `reactive_mask_format = 0` (`reactiveMaskTextureEnabled = NO`).
+                enc.reactive_mask_tex = port_metal4.Texture.null()
+                enc.content_width = desc.render_width
+                enc.content_height = desc.render_height
+                enc.pre_exposure = std.f32.from_bits(desc.pre_exposure_bits)
+                enc.jitter_offset_x = std.f32.from_bits(desc.jitter_x_bits)
+                enc.jitter_offset_y = std.f32.from_bits(desc.jitter_y_bits)
+                enc.motion_vector_scale_x = std.f32.from_bits(desc.mv_scale_x_bits)
+                enc.motion_vector_scale_y = std.f32.from_bits(desc.mv_scale_y_bits)
+                enc.flags = flags
+                win32_d3d12_com.with_backend_mut(mut st.backend, { mut be =>
+                    let (r_hr, created_fb) = eval_temporal_or_spatial_fb(
+                        sc, mut be.cmd, mut be.dev, be.psos.compiler(), cmd_id, enc, c_rid_opt, o_rid_opt, fb_opt, sdesc_opt,
+                    )
+                    if created_fb is .Some(nfb) { new_fb_opt = .Some(nfb) }
+                    r_hr
+                }) ?? win32_abi_core.E_FAIL
+            }
         }
         .TemporalDenoised(_) => {
+            let active_sc = sc
+            if td_opt is .Some(tdm) {
+                let want_diff = resolve_td_gbuf_mtl_format(st, desc.diffuse_albedo_va, port_metal4.PIXEL_FORMAT_RGBA16_FLOAT)
+                let want_spec = resolve_td_gbuf_mtl_format(st, desc.specular_albedo_va, port_metal4.PIXEL_FORMAT_RGBA16_FLOAT)
+                let want_norm = resolve_td_gbuf_mtl_format(st, desc.normal_va, port_metal4.PIXEL_FORMAT_RGBA16_FLOAT)
+                let want_rough = resolve_td_gbuf_mtl_format(st, desc.roughness_va, port_metal4.PIXEL_FORMAT_R16_FLOAT)
+                if want_diff != tdm.diffuse_fmt || want_spec != tdm.specular_fmt
+                    || want_norm != tdm.normal_fmt || want_rough != tdm.roughness_fmt
+                {
+                    let rebuilt_opt: Option<d3d12_extras.MetalFxScaler> = win32_d3d12_com.with_backend_mut(mut st.backend, { mut be =>
+                        let rebuilt_desc = d3d12_extras.TemporalDenoisedScalerDesc {
+                            base: tdm.base
+                            diffuse_albedo_format: want_diff
+                            specular_albedo_format: want_spec
+                            normal_format: want_norm
+                            roughness_format: want_rough
+                        }
+                        (try d3d12_extras.create_metalfx_scaler(mut be.dev, be.psos.compiler(), .TemporalDenoised(rebuilt_desc))).ok()
+                    }) ?? .None
+                    if rebuilt_opt is .Some(nsc) {
+                        active_sc = nsc
+                        new_td_opt = .Some((
+                            nsc,
+                            TemporalDenoisedMeta {
+                                base: tdm.base
+                                diffuse_fmt: want_diff
+                                specular_fmt: want_spec
+                                normal_fmt: want_norm
+                                roughness_fmt: want_rough
+                                ever_encoded: false
+                            },
+                            tdm.ever_encoded,
+                        ))
+                    }
+                }
+            }
             let enc = port_metal4.TemporalDenoisedScalerEncode.basic(
                 resolve_d3d12_mtl_tex_st(st, desc.color_va),
                 resolve_d3d12_mtl_tex_st(st, desc.depth_va),
@@ -642,7 +1081,7 @@ priv fn evaluate_upscaler_handle(
             enc.motion_vector_scale_y = std.f32.from_bits(desc.mv_scale_y_bits)
             enc.flags = flags
             win32_d3d12_com.with_backend_mut(mut st.backend, { mut be =>
-                match (try sc.encode_temporal_denoised(mut be.cmd, be.dev, cmd_id, enc)) {
+                match (try active_sc.encode_temporal_denoised(mut be.cmd, be.dev, cmd_id, enc)) {
                     .Ok(_) => win32_abi_core.S_OK
                     .Err(_) => win32_abi_core.E_FAIL
                 }
@@ -700,6 +1139,54 @@ priv fn evaluate_upscaler_handle(
     }
     put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
     if new_fb_opt is .Some(nfb) { store_temporal_spatial_fb(ext, handle, nfb) }
+    if updated_tm_offsets is .Some(nz) {
+        with_upscalers_ext(ext) { mut tbl =>
+            if tbl.temporal_meta.lookup(handle) is .Some(tm) {
+                tbl.temporal_meta.insert(handle, TemporalMeta { has_nonzero_offsets: nz, ..tm })
+            }
+        }
+    }
+    if move new_td_opt is .Some((nsc, ntdm, old_encoded)) {
+        let drop_now: Option<d3d12_extras.MetalFxScaler> = .None
+        let staged_ntdm = std.sync.Mutex.new(Option<TemporalDenoisedMeta>.Some(move ntdm))
+        let retired_added = false
+        with_upscalers_ext(ext) { mut tbl =>
+            if tbl.scalers.lookup(handle) is .Some(old_sc) {
+                tbl.scalers.insert(handle, nsc)
+                if (staged_ntdm.with { mut s => std.mem.take(mut s) }) is .Some(m) {
+                    tbl.td_meta.insert(handle, TemporalDenoisedMeta { ever_encoded: hr >= 0i32, ..m })
+                }
+                if old_encoded {
+                    // Retire rather than destroy immediately so an in-flight
+                    // Metal command buffer stays valid under `MTL_SHADER_VALIDATION=1`.
+                    tbl.retired_scalers.push(old_sc)
+                    retired_added = true
+                } else {
+                    drop_now = .Some(old_sc)
+                }
+            } else {
+                drop_now = .Some(nsc)
+            }
+        }
+        let _ = std.sync.Mutex.into_inner(move staged_ntdm)
+        if retired_added { mark_retired = true }
+        if drop_now is .Some(d_sc) {
+            if (try d3d12_resources.D3d12Device.open_shared()) is .Ok(dev) {
+                let s = d_sc
+                s.destroy(mut dev)
+                dev.destroy()
+            }
+        }
+    } else if hr >= 0i32 && sc is .TemporalDenoised(_) {
+        with_upscalers_ext(ext) { mut tbl =>
+            if tbl.td_meta.lookup(handle) is .Some(tdm) && !tdm.ever_encoded {
+                tbl.td_meta.insert(handle, TemporalDenoisedMeta { ever_encoded: true, ..tdm })
+            }
+        }
+    }
+    if mark_retired {
+        mark_ext_dlss_cubin_retired(ext)
+    }
     if hr >= 0i32 && sc is .FrameInterpolator(_) {
         with_upscalers_ext(ext) { mut tbl =>
             if tbl.fi_meta.lookup(handle) is .Some(fm) && fm.first_eval {
@@ -713,7 +1200,7 @@ priv fn evaluate_upscaler_handle(
 priv layer RunnerUpscalerBackendHook(
     move h: RunnerHandle,
     move ext: ExtHandle,
-): win32_gpu_vendor.UpscalerBackendHook needs { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, std.sys.Fs } {
+): win32_gpu_vendor.UpscalerBackendHook needs { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, win32_bcrypt.BcryptAppleFfi, std.sys.Fs } {
     defer close_ext_handle(move ext)
     defer close_runner_handle(move h)
 
@@ -754,6 +1241,8 @@ priv layer RunnerUpscalerBackendHook(
 
     fn destroy(handle: u64) {
         let (sc_opt, fb_opt) = with_upscalers_ext(ext) { mut tbl =>
+            let _ = tbl.temporal_meta.remove(handle)
+            let _ = tbl.td_meta.remove(handle)
             let _ = tbl.fi_meta.remove(handle)
             let _ = tbl.spatial_desc.remove(handle)
             (tbl.scalers.remove(handle), tbl.spatial_fb.remove(handle))
@@ -768,7 +1257,7 @@ priv layer RunnerUpscalerBackendHook(
     }
 
     fn evaluate(handle: u64, desc: win32_gpu_vendor.UpscalerEvalDesc) -> i32 {
-        evaluate_upscaler_handle(ext, handle, desc)
+        evaluate_upscaler_handle(h, ext, handle, desc)
     }
 
     fn generate_reactive_mask(_desc: win32_gpu_vendor.UpscalerReactiveMaskDesc) -> i32 {
@@ -1014,7 +1503,7 @@ priv layer RunnerDmlBufferHook(
     }
 }
 
-priv fn dispatch_ext_gpu_vendor(
+priv fn dispatch_ext_gpu_vendor_with_hooks(
     h: RunnerHandle,
     ext: ExtHandle,
     target: DispatchTarget,
@@ -1028,7 +1517,12 @@ priv fn dispatch_ext_gpu_vendor(
     x1: u64,
     x2: u64,
     x3: u64,
-) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+) -> DispatchAction needs {
+    RunnerHostServices,
+    RunnerBaseLayers,
+    win32_gpu_vendor.CubinHostHook,
+    win32_gpu_vendor.NgxDllHostHook,
+} {
     let st = match std.sync.Shared.with(ext.inner, { ex_h => take_lazy(ex_h.gpu_vendor) }) {
         .Ready(s) => {
             let cur_vfs_gen = load_vfs_gen(h)
@@ -1068,7 +1562,7 @@ priv fn dispatch_ext_gpu_vendor(
         RunnerD3dForwardHook(share_runner_handle(h), share_ext_handle(ext)),
         RunnerDmlBufferHook(share_ext_handle(ext)),
     } {
-        win32_gpu_vendor.dispatch_va_with_hooks(mut st, va, args)
+        win32_gpu_vendor.dispatch_va_with_all_hooks(mut st, va, args)
     }
     let retired_evs = st.drain_retired_ds_host_events()
     let ds_log: Option<str> = if trace_ds {

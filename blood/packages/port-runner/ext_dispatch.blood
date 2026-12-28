@@ -477,6 +477,9 @@ priv fn dispatch_d3d12_fence_get_completed_backoff(
                 if has_icb {
                     try_reclaim_d3d12_icb_pool(h, ext, this_va, val)
                 }
+                if has_ext_dlss_cubin_retired(ext) {
+                    try_reclaim_dlss_cubin_retired_if_idle(ext)
+                }
                 if pause_ns > 0u64 {
                     win32_d3d12_com.pause_tight_poll(pause_ns)
                 }
@@ -1362,6 +1365,8 @@ priv struct ExtStates {
     fence_waits: std.sync.Mutex<FenceWaitQueue>
     mixers: std.sync.Mutex<MixerStreams>
     diag: std.sync.Mutex<Option<DiagState>>
+    ngx_call_active: std.sync.Atomic<u32>
+    ngx_call_depths: std.sync.Mutex<Map<u64, u32>>
 }
 
 priv fn new_ext_states(
@@ -1399,14 +1404,17 @@ priv fn new_ext_states_with_w1_w2crt(
         fence_waits: std.sync.Mutex.new(new_fence_wait_queue())
         mixers: std.sync.Mutex.new(new_mixer_streams())
         diag: std.sync.Mutex.new(.None)
+        ngx_call_active: std.sync.Atomic.new(0u32)
+        ngx_call_depths: std.sync.Mutex.new(Map.new())
     }
 }
 
 priv fn close_ext_states(move e: ExtStates) {
     let ExtStates {
         shell_misc, vcomp, msvcp, dinput, xaudio2, audio, audio_com, w1, w2_crt,
-        fence_waits, mixers, diag,
+        fence_waits, mixers, diag, ngx_call_active: _, ngx_call_depths,
     } = e
+    let _ = std.sync.Mutex.into_inner(move ngx_call_depths)
     let _ = std.sync.Mutex.into_inner(move diag)
     let _ = std.sync.Mutex.into_inner(move mixers)
     let _ = std.sync.Mutex.into_inner(move fence_waits)
@@ -1419,6 +1427,69 @@ priv fn close_ext_states(move e: ExtStates) {
     close_lazy_cell(move msvcp)
     std.sync.Shared.release_mutex(move vcomp)
     close_lazy_cell(move shell_misc)
+}
+
+/// Return a per-thread key for scoped NGX host-call tracking without allocating
+/// any `port_guest_mem` TLS slot. Guest TEBs are aligned (bit 0 clear) and are
+/// preserved across `ExtDispatch` hops; host threads without a TEB fall back to
+/// `thr_self_id() | 1` so the two spaces never collide.
+priv fn current_ngx_call_thread_key() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let teb = win32_rt_base.tls_get_teb()
+    if teb != 0u64 && (teb & 1u64) == 0u64 {
+        teb
+    } else {
+        let tid = port_guest_mem.thr_self_id()
+        ((tid & 0x7FFF_FFFF_FFFF_FFFFu64) << 1u64) | 1u64
+    }
+}
+
+/// Return `true` iff the current thread is executing inside a scoped NGX host
+/// DLL call (`with_ngx_host_call` in `28C-2`). Wait-free `false` fast path via
+/// `ExtStates.ngx_call_active` when no thread is inside an NGX host call.
+priv fn runner_in_ngx_host_call(h: RunnerHandle) -> bool needs { port_guest_mem.GuestMemSys } {
+    let any = std.sync.Shared.with(h.inner) { ri => ri.ext.ngx_call_active.load(.Acquire) != 0u32 }
+    if !any { return false }
+    let key = current_ngx_call_thread_key()
+    std.sync.Shared.with(h.inner) { ri =>
+        ri.ext.ngx_call_depths.with { mut m => (m.lookup(key) ?? 0u32) > 0u32 }
+    }
+}
+
+/// Enter a nested scoped NGX host-call frame for the current thread and return
+/// the thread key to pass back to `runner_ngx_host_call_leave` (e.g. in `defer`).
+priv fn runner_ngx_host_call_enter(h: RunnerHandle) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let key = current_ngx_call_thread_key()
+    std.sync.Shared.with(h.inner) { ri =>
+        ri.ext.ngx_call_depths.with { mut m =>
+            let cur = m.lookup(key) ?? 0u32
+            m.insert(key, std.u32.saturating_add(cur, 1u32))
+        }
+        let _ = ri.ext.ngx_call_active.fetch_add(1u32, .AcqRel)
+    }
+    key
+}
+
+/// Leave a scoped NGX host-call frame previously entered with
+/// `runner_ngx_host_call_enter`. Safe against unmatched/extra calls.
+priv fn runner_ngx_host_call_leave(h: RunnerHandle, key: u64) {
+    std.sync.Shared.with(h.inner) { ri =>
+        let dec = ri.ext.ngx_call_depths.with { mut m =>
+            match m.lookup(key) {
+                .Some(cur) if cur > 1u32 => {
+                    m.insert(key, cur - 1u32)
+                    true
+                }
+                .Some(_) => {
+                    let _ = m.remove(key)
+                    true
+                }
+                .None => false
+            }
+        }
+        if dec {
+            let _ = ri.ext.ngx_call_active.fetch_sub(1u32, .AcqRel)
+        }
+    }
 }
 
 priv fn d3d12_va_label(va: u64) -> str {
@@ -3842,7 +3913,12 @@ priv fn dispatch_ext_media_input(
         }
         .Bink2(va) => dispatch_ext_bink2(h, ext, target, va, rcx, rdx, r8, r9, rsp)
         .D3dx(va) => dispatch_ext_d3dx_reentrant(h, ext, target, va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3, mut cpu)
-        .GpuVendor(va) => dispatch_ext_gpu_vendor(h, ext, target, va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3)
+        .GpuVendor(va) => provide {
+            RunnerCubinHostHook(share_runner_handle(h), share_ext_handle(ext)),
+            win32_gpu_vendor.NgxDllHostHook.Unsupported,
+        } {
+            dispatch_ext_gpu_vendor_with_hooks(h, ext, target, va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3)
+        }
         .Gdiplus(va) => {
             if w3c_gdiplus_pre_dispatch(va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3) is .Some(pre_rax) {
                 return .Continue { rax: pre_rax }
@@ -4466,6 +4542,9 @@ priv fn dispatch_ext_d3d12(
     }
     if has_icb {
         note_d3d12_icb_call(h, ext, va, rcx, rdx, r8, res)
+    }
+    if va == win32_d3d12_com.com_slot_va(.Device, 19u64) {
+        note_d3d12_uav_created_if_tracked(ext, rsp)
     }
     if va == win32_d3d12_com.com_slot_va(.Fence, 10u64) {
         wake_fence_watcher(h)

@@ -5,7 +5,8 @@
 ///   `d3d10 -> d3d11` bridging helpers
 /// - `win32-d3d12-com` `RunnerLayeredDeviceHook`, DXGI trace forwarding, and
 ///   `Fence::GetCompletedValue` off-lock backoff helper
-/// - `win32-gpu-vendor` `RunnerDStorageGpuCopyHook`
+/// - `win32-gpu-vendor` `RunnerDStorageGpuCopyHook` & `RunnerCubinHostHook`
+/// - `DlssCubinState` lifecycle & safe MSL dump persistence
 namespace port_runner
 
 priv const D3D_STANDARD_FILE_INCLUDE: u64 = 1u64
@@ -703,6 +704,654 @@ priv fn store_temporal_spatial_fb(
             f.destroy(mut dev)
             dev.destroy()
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DLSS 4.5 + Cubin runtime state & `RunnerCubinHostHook` (Wave 28C-1)
+// ---------------------------------------------------------------------------
+
+priv const CUBIN_UAV_FMT_CACHE_CAP: u64 = 16_384u64
+priv const CUBIN_LAST_UAV_THREADS_CAP: u64 = 4_096u64
+priv const CUBIN_DUMP_MAX_FILENAME_BYTES: u64 = 255u64
+priv const CUBIN_DUMP_MAX_MSL_BYTES: u64 = 32u64 * 1024u64 * 1024u64
+
+/// Per-runner DLSS 4.5 inference engine, scratch cache, cubin runtime, and
+/// resolved DLSS/cubin config stored under `ExtColdStates.dlss_cubin`.
+///
+/// Strict lock order: always acquire `d3d12` before `dlss_cubin` (never lock
+/// `d3d12` while holding `dlss_cubin`), and perform all disk I/O outside both.
+priv struct DlssCubinState {
+    dlss45_engine: Option<dlss45_metal.Engine>
+    dlss45_scratch: d3d12_extras.Dlss45ScratchCache
+    cubin_rt: d3d12_extras.CubinRuntime
+    dlss_cfg: DlssEnvConfig
+    dlss45_discovered_dll: Option<str>
+    dlss45_load_attempted: bool
+    dlss45_load_attempts: u64
+    dlss45_load_error: Option<str>
+    dlss45_loaded_path: Option<str>
+    dlss45_eval_count: u64
+    cubin_config_applied: bool
+    cubin_used: bool
+    has_gpu_resources: bool
+    destroyed: bool
+    last_uav_by_thread: Map<u64, u64>
+    uav_fmt_by_res_id: Map<u64, u32>
+}
+
+priv fn new_dlss_cubin_state() -> DlssCubinState {
+    DlssCubinState {
+        dlss45_engine: .None
+        dlss45_scratch: d3d12_extras.Dlss45ScratchCache.new()
+        cubin_rt: d3d12_extras.CubinRuntime.new()
+        dlss_cfg: DlssEnvConfig.empty()
+        dlss45_discovered_dll: .None
+        dlss45_load_attempted: false
+        dlss45_load_attempts: 0u64
+        dlss45_load_error: .None
+        dlss45_loaded_path: .None
+        dlss45_eval_count: 0u64
+        cubin_config_applied: false
+        cubin_used: false
+        has_gpu_resources: false
+        destroyed: false
+        last_uav_by_thread: Map.new()
+        uav_fmt_by_res_id: Map.new()
+    }
+}
+
+priv fn dlss_cubin_needs_device_destroy(dc: DlssCubinState) -> bool {
+    if dc.destroyed { return false }
+    dc.has_gpu_resources
+        || dc.dlss45_engine.is_some()
+        || !dc.dlss45_scratch.is_empty()
+        || dc.dlss45_scratch.retired_count() > 0u64
+        || !dc.dlss45_scratch.arg_table().is_null()
+        || dc.cubin_rt.cached_shader_count() > 0u64
+        || dc.cubin_rt.live_handle_count() > 0u64
+        || dc.cubin_rt.obj_table().is_some()
+        || !dc.cubin_rt.arg_table().is_null()
+        || dc.cubin_rt.smem_pool_bytes() > 0u64
+}
+
+priv fn clear_dlss_cubin_cpu_maps(mut dc: DlssCubinState) {
+    dc.last_uav_by_thread = Map.new()
+    dc.uav_fmt_by_res_id = Map.new()
+}
+
+priv fn build_cubin_config_from_dlss(cfg: DlssEnvConfig) -> d3d12_extras.CubinConfig {
+    let nax: cubin_metal.NaxMode = match dlss_env_effective_cubin_nax(cfg) {
+        .Auto => .Auto
+        .On => .On
+        .Off => .Off
+    }
+    let dump_dir: Option<str> = match cfg.cubin_dump_dir {
+        .Some(d) => {
+            let t = d.trim()
+            if t.is_empty() { .None } else { .Some(move t) }
+        }
+        .None => .None
+    }
+    d3d12_extras.CubinConfig { nax_mode: nax, dump_dir }
+}
+
+priv fn apply_dlss_cfg_to_state(mut dc: DlssCubinState, move next: DlssEnvConfig) {
+    let path_changed = dlss_env_effective_dlss45_dll(dc.dlss_cfg) != dlss_env_effective_dlss45_dll(next)
+    let knobs_changed = dc.dlss_cfg.dlss45 != next.dlss45
+        || dc.dlss_cfg.dlss45_preset != next.dlss45_preset
+        || dc.dlss_cfg.dlss45_precision != next.dlss45_precision
+        || dc.dlss_cfg.dlss45_exposure != next.dlss45_exposure
+        || dc.dlss_cfg.dlss45_reactive != next.dlss45_reactive
+    let cubin_changed = dc.dlss_cfg.cubin_nax != next.cubin_nax
+        || dc.dlss_cfg.cubin_dump_dir != next.cubin_dump_dir
+    dc.dlss_cfg = move next
+    if dc.dlss45_engine.is_none() && (path_changed || knobs_changed) {
+        dc.dlss45_load_attempted = false
+        dc.dlss45_load_error = .None
+    }
+    if cubin_changed && !dc.cubin_used && !dc.cubin_rt.is_destroyed() {
+        dc.cubin_config_applied = false
+    }
+}
+
+priv fn ensure_cubin_config_applied(mut dc: DlssCubinState) {
+    if dc.cubin_config_applied || dc.cubin_used || dc.cubin_rt.is_destroyed() {
+        return
+    }
+    dc.cubin_config_applied = true
+    dc.cubin_rt = d3d12_extras.CubinRuntime.with_config(build_cubin_config_from_dlss(dc.dlss_cfg))
+}
+
+/// Idempotently destroy `dlss45_engine`, `dlss45_scratch`, and `cubin_rt`
+/// (reclaiming retired scratch textures and spilled shared-memory pools first).
+priv fn destroy_dlss_cubin_state(
+    mut dc: DlssCubinState,
+    mut dev: d3d12_resources.D3d12Device,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if dc.destroyed { return }
+    dc.destroyed = true
+    dc.has_gpu_resources = false
+    dc.cubin_rt.reclaim_retired_smem(dev)
+    dc.dlss45_scratch.reclaim_retired(dev)
+    let commit_engine = false
+    if std.mem.replace(mut dc.dlss45_engine, .None) is .Some(eng) {
+        if (try dev.core()) is .Ok(core) {
+            let e = move eng
+            e.destroy(core)
+            commit_engine = true
+        }
+    }
+    dc.dlss45_scratch.destroy(mut dev)
+    dc.cubin_rt.destroy(mut dev)
+    if commit_engine && !dev.is_destroyed() {
+        let _ = (try dev.commit_residency()).is_ok()
+    }
+    clear_dlss_cubin_cpu_maps(mut dc)
+}
+
+/// Reclaim retired DLSS 4.5 scratch textures, cubin spilled-shared pools, and
+/// retired `MetalFxScaler` instances when `d3d12` is immediately lockable and
+/// has zero in-flight command-list submissions.
+priv fn try_reclaim_dlss_cubin_retired_if_idle(
+    ext: ExtHandle,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if !has_ext_dlss_cubin_retired(ext) { return }
+    let .Some(.Some(st)) = std.sync.Shared.with(ext.inner, { ex_h => take_lazy_if_ready_once(ex_h.d3d12) }) else {
+        return
+    }
+    let idle = match win32_d3d12_com.with_backend_mut(mut st.backend, { mut be =>
+        let _ = be.cmd.reap_completed()
+        if be.cmd.stats().in_flight_submissions == 0u64 {
+            with_dlss_cubin_ext(ext) { mut dc =>
+                if !dc.destroyed {
+                    dc.cubin_rt.reclaim_retired_smem(be.dev)
+                    dc.dlss45_scratch.reclaim_retired(be.dev)
+                }
+            }
+            with_upscalers_ext(ext) { mut u =>
+                reclaim_retired_upscalers(mut u, mut be.dev)
+            }
+            true
+        } else {
+            false
+        }
+    }) {
+        .Some(ok) => ok
+        .None => false
+    }
+    put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+    if idle {
+        clear_ext_dlss_cubin_retired(ext)
+    }
+}
+
+priv fn extras_err_to_nvapi(e: d3d12_extras.ExtrasError) -> i32 {
+    match e {
+        .InvalidArg { .. } | .OutOfBounds { .. } => win32_gpu_vendor.NVAPI_INVALID_ARGUMENT
+        .StaleHandle { .. } => win32_gpu_vendor.NVAPI_INVALID_HANDLE
+        .Unsupported { .. } | .UnsupportedBridge(_) => win32_gpu_vendor.NVAPI_NOT_SUPPORTED
+        _ => win32_gpu_vendor.NVAPI_ERROR
+    }
+}
+
+priv fn is_safe_cubin_dump_dir_path(dir: str) -> bool {
+    let raw: [u8] = dir
+    if raw.is_empty() { return false }
+    let seg_start: u64 = 0u64
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b == 0u8 || b == '\\' { return false }
+        if b == '/' {
+            if i == seg_start + 2u64 && raw[seg_start] == '.' && raw[seg_start + 1u64] == '.' {
+                return false
+            }
+            seg_start = i + 1u64
+        }
+    }
+    !(raw.len() == seg_start + 2u64 && raw[seg_start] == '.' && raw[seg_start + 1u64] == '.')
+}
+
+priv fn is_safe_cubin_dump_filename(name: str) -> bool {
+    let raw: [u8] = name
+    if raw.is_empty() || raw.len() > CUBIN_DUMP_MAX_FILENAME_BYTES || name == "." || name == ".." {
+        return false
+    }
+    let prev_dot = false
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b == 0u8 || b == '/' || b == '\\' { return false }
+        if b == '.' {
+            if prev_dot { return false }
+            prev_dot = true
+        } else {
+            prev_dot = false
+        }
+    }
+    true
+}
+
+priv fn strip_trailing_slashes(p: str) -> str {
+    let end = p.len()
+    while end > 1u64 && p.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    p[0u64..end].clone()
+}
+
+priv fn ensure_safe_cubin_dump_dir(raw_dir: str) -> bool needs { std.sys.Fs } {
+    if !is_safe_cubin_dump_dir_path(raw_dir) { return false }
+    let dir = strip_trailing_slashes(raw_dir)
+    if !is_safe_cubin_dump_dir_path(dir) { return false }
+    match (try std.sys.Fs.lstat(dir)) {
+        .Ok(st) => st.kind == .Dir
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+            // Walk up to the nearest existing ancestor and refuse symlinks/files.
+            let probe = dir.clone()
+            loop {
+                let .Ok(parent) = (try std.path.parent(probe)) else { break }
+                if parent.is_empty() || parent == probe { break }
+                match (try std.sys.Fs.lstat(parent)) {
+                    .Ok(pst) => {
+                        if pst.kind != .Dir { return false }
+                        break
+                    }
+                    .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+                        probe = move parent
+                    }
+                    .Err(_) => return false
+                }
+            }
+            if (try std.sys.Fs.make_dir_all(dir)).is_err() { return false }
+            match (try std.sys.Fs.lstat(dir)) {
+                .Ok(st) => st.kind == .Dir
+                .Err(_) => false
+            }
+        }
+        .Err(_) => false
+    }
+}
+
+/// Persist translated cubin MSL dumps emitted by `CubinRuntime.create_shader_with_dumps`,
+/// strictly rejecting path traversal (`..`, `/`, `\`, NUL) and symlinks at both
+/// directory and target-file positions. Returns the number of dumps written.
+priv fn persist_cubin_msl_dumps(dumps: [d3d12_extras.CubinMslDump]) -> u64 needs { std.sys.Fs } {
+    let written: u64 = 0u64
+    for i in 0u64..dumps.len() {
+        let d = dumps[i]
+        if d.msl.len() > CUBIN_DUMP_MAX_MSL_BYTES { continue }
+        if !is_safe_cubin_dump_filename(d.filename) { continue }
+        if !ensure_safe_cubin_dump_dir(d.dir) { continue }
+        let target = std.path.join(d.dir, d.filename)
+        match (try std.sys.Fs.lstat(target)) {
+            .Ok(st) if st.kind != .File => continue
+            .Ok(_) => {}
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => {}
+            .Err(_) => continue
+        }
+        let bytes = std.bytes.of_str(d.msl)
+        if (try std.sys.Fs.write_atomic(target, bytes.view_of())).is_ok() {
+            written += 1u64
+        }
+    }
+    written
+}
+
+priv fn cubin_cache_uav_fmt(mut dc: DlssCubinState, rw_id: u64, dxgi_fmt: u32) {
+    if rw_id == 0u64 || dxgi_fmt == 0u32 { return }
+    if !dc.uav_fmt_by_res_id.contains(rw_id) && dc.uav_fmt_by_res_id.len() >= CUBIN_UAV_FMT_CACHE_CAP {
+        dc.uav_fmt_by_res_id = Map.new()
+    }
+    dc.uav_fmt_by_res_id.insert(rw_id, dxgi_fmt)
+}
+
+priv fn cubin_record_last_uav_in_cell(
+    cell: view LazyCell<win32_d3d12_com.D3d12ComState>,
+    ext: ExtHandle,
+    rsp: u64,
+) needs { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi } {
+    if rsp == 0u64 { return }
+    let .Ok(arg_addr) = (try port_bytes.checked_add_u64(rsp, 0x20u64)) else { return }
+    std.sync.Shared.with_mutex(cell.mu) { mut inner =>
+        if inner.state != LAZY_READY || inner.val.is_empty() || !inner.val[0].uav_track_enabled {
+            return
+        }
+        let .Ok(dest_ptr) = (try port_guest_mem.rd_u64(arg_addr)) else { return }
+        if dest_ptr == 0u64 { return }
+        let .Some(rec) = inner.val[0].lookup_uav_record(dest_ptr) else { return }
+        let rw_id: u64 = match inner.val[0].backend.get_view(0) {
+            .Some(be) => (try d3d12_extras.read_cubin_texture_id(
+                be.dev,
+                d3d12_resources.CpuDescriptorHandle { ptr: dest_ptr },
+            )).ok() ?? 0u64
+            .None => 0u64
+        }
+        let key = current_ngx_call_thread_key()
+        with_dlss_cubin_ext(ext) { mut dc =>
+            if !dc.last_uav_by_thread.contains(key) && dc.last_uav_by_thread.len() >= CUBIN_LAST_UAV_THREADS_CAP {
+                dc.last_uav_by_thread = Map.new()
+            }
+            dc.last_uav_by_thread.insert(key, dest_ptr)
+            cubin_cache_uav_fmt(mut dc, rw_id, rec.dxgi_format)
+        }
+    }
+}
+
+/// Record the most recently created UAV descriptor handle when `D3d12ComState`
+/// has `uav_track_enabled == true` (zero overhead when disabled).
+priv fn note_d3d12_uav_created_if_tracked(
+    ext: ExtHandle,
+    rsp: u64,
+) needs { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi } {
+    std.sync.Shared.with(ext.inner) { ex_h =>
+        cubin_record_last_uav_in_cell(ex_h.d3d12, ext, rsp)
+    }
+}
+
+priv fn cubin_device_va_valid(
+    st: win32_d3d12_com.D3d12ComState,
+    device_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    device_va != 0u64 && st.is_live_kind(device_va, .Device)
+}
+
+/// Live `win32_gpu_vendor.CubinHostHook` forwarding NVAPI64 D3D12 cubin compute
+/// and CUDA texture/surface/sampler/UAV interop onto `d3d12_extras.CubinRuntime`
+/// and `D3d12ComState` UAV tracking.
+priv layer RunnerCubinHostHook(
+    move h: RunnerHandle,
+    move ext: ExtHandle,
+): win32_gpu_vendor.CubinHostHook needs { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, std.sys.Fs } {
+    defer close_ext_handle(move ext)
+    defer close_runner_handle(move h)
+
+    fn in_ngx_host_call() -> bool {
+        runner_in_ngx_host_call(h)
+    }
+
+    fn is_fatbin_ptx_supported(device_va: u64) -> bool {
+        if device_va == 0u64 { return false }
+        let .Some(st) = try_take_ready_d3d12_com(ext) else { return false }
+        let ok = cubin_device_va_valid(st, device_va) && !st.backend.is_empty()
+        put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+        ok
+    }
+
+    fn create_shader(
+        device_va: u64,
+        blob: [u8],
+        block_x: u32,
+        block_y: u32,
+        block_z: u32,
+        dyn_shared_mem_bytes: u32,
+        entry_name: Option<str>,
+    ) -> Result<u64, i32> {
+        if device_va == 0u64 { return .Err(win32_gpu_vendor.NVAPI_INVALID_HANDLE) }
+        let .Some(st) = try_take_ready_d3d12_com(ext) else {
+            return .Err(win32_gpu_vendor.NVAPI_ERROR)
+        }
+        let (res, dumps): (Result<u64, i32>, Vec<d3d12_extras.CubinMslDump>) = if !cubin_device_va_valid(st, device_va) {
+            (.Err(win32_gpu_vendor.NVAPI_INVALID_HANDLE), [])
+        } else {
+            match st.backend.get_view(0) {
+                .Some(be) => with_dlss_cubin_ext(ext) { mut dc =>
+                    if dc.destroyed {
+                        (.Err(win32_gpu_vendor.NVAPI_ERROR), [])
+                    } else {
+                        ensure_cubin_config_applied(mut dc)
+                        match (try dc.cubin_rt.create_shader_with_dumps(
+                            be.dev,
+                            blob,
+                            [block_x, block_y, block_z],
+                            entry_name,
+                            dyn_shared_mem_bytes,
+                        )) {
+                            .Ok((ch, ds)) => {
+                                dc.cubin_used = true
+                                dc.has_gpu_resources = true
+                                (.Ok(ch.to_raw()), move ds)
+                            }
+                            .Err(e) => (.Err(extras_err_to_nvapi(e)), [])
+                        }
+                    }
+                }
+                .None => (.Err(win32_gpu_vendor.NVAPI_ERROR), [])
+            }
+        }
+        put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+        if !dumps.is_empty() {
+            let _ = persist_cubin_msl_dumps(dumps.view_of())
+        }
+        res
+    }
+
+    fn destroy_shader(device_va: u64, handle: u64) -> bool {
+        if handle == 0u64 { return false }
+        if device_va != 0u64 {
+            let .Some(st) = try_take_ready_d3d12_com(ext) else { return false }
+            let ok_dev = cubin_device_va_valid(st, device_va)
+            let destroyed = if ok_dev {
+                with_dlss_cubin_ext(ext) { mut dc =>
+                    dc.cubin_rt.destroy_shader(d3d12_extras.CubinHandle.from_raw(handle))
+                }
+            } else {
+                false
+            }
+            put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+            return destroyed
+        }
+        with_dlss_cubin_ext(ext) { mut dc =>
+            dc.cubin_rt.destroy_shader(d3d12_extras.CubinHandle.from_raw(handle))
+        }
+    }
+
+    fn launch_shader(
+        cmd_list_va: u64,
+        handle: u64,
+        grid_x: u32,
+        grid_y: u32,
+        grid_z: u32,
+        params: [u8],
+    ) -> i32 {
+        if cmd_list_va == 0u64 || handle == 0u64 {
+            return win32_gpu_vendor.NVAPI_INVALID_ARGUMENT
+        }
+        let .Some(st) = try_take_ready_d3d12_com(ext) else {
+            return win32_gpu_vendor.NVAPI_ERROR
+        }
+        let grew_smem = false
+        let rc: i32 = match resolve_d3d12_cmdlist_id(st, cmd_list_va) {
+            .Some(cmd_id) => match win32_d3d12_com.with_backend_mut(mut st.backend, { mut be =>
+                with_dlss_cubin_ext(ext) { mut dc =>
+                    if dc.destroyed {
+                        win32_gpu_vendor.NVAPI_ERROR
+                    } else {
+                        let prev_pool = dc.cubin_rt.smem_pool_bytes()
+                        match (try dc.cubin_rt.launch_cubin(
+                            be.dev,
+                            mut be.cmd,
+                            cmd_id,
+                            d3d12_extras.CubinHandle.from_raw(handle),
+                            [grid_x, grid_y, grid_z],
+                            params,
+                        )) {
+                            .Ok(_) => {
+                                dc.cubin_used = true
+                                dc.has_gpu_resources = true
+                                if prev_pool > 0u64 && dc.cubin_rt.smem_pool_bytes() > prev_pool {
+                                    grew_smem = true
+                                }
+                                win32_gpu_vendor.NVAPI_OK
+                            }
+                            .Err(e) => extras_err_to_nvapi(e)
+                        }
+                    }
+                }
+            }) {
+                .Some(r) => r
+                .None => win32_gpu_vendor.NVAPI_ERROR
+            }
+            .None => win32_gpu_vendor.NVAPI_INVALID_ARGUMENT
+        }
+        put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+        if grew_smem {
+            mark_ext_dlss_cubin_retired(ext)
+        }
+        rc
+    }
+
+    fn register_texture(device_va: u64, tex_desc_cpu: u64, smp_desc_cpu: u64) -> Result<u32, i32> {
+        if device_va == 0u64 { return .Err(win32_gpu_vendor.NVAPI_INVALID_HANDLE) }
+        let .Some(st) = try_take_ready_d3d12_com(ext) else {
+            return .Err(win32_gpu_vendor.NVAPI_ERROR)
+        }
+        let res: Result<u32, i32> = if !cubin_device_va_valid(st, device_va) {
+            .Err(win32_gpu_vendor.NVAPI_INVALID_HANDLE)
+        } else {
+            match st.backend.get_view(0) {
+                .Some(be) => with_dlss_cubin_ext(ext) { mut dc =>
+                    if dc.destroyed {
+                        .Err(win32_gpu_vendor.NVAPI_ERROR)
+                    } else {
+                        ensure_cubin_config_applied(mut dc)
+                        match (try dc.cubin_rt.register_texture_from_cpu_handles(
+                            be.dev,
+                            d3d12_resources.CpuDescriptorHandle { ptr: tex_desc_cpu },
+                            d3d12_resources.CpuDescriptorHandle { ptr: smp_desc_cpu },
+                        )) {
+                            .Ok(th) => {
+                                dc.cubin_used = true
+                                dc.has_gpu_resources = true
+                                .Ok(th)
+                            }
+                            .Err(e) => .Err(extras_err_to_nvapi(e))
+                        }
+                    }
+                }
+                .None => .Err(win32_gpu_vendor.NVAPI_ERROR)
+            }
+        }
+        put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+        res
+    }
+
+    fn lookup_uav_format(uav_desc_cpu: u64) -> u32 {
+        if uav_desc_cpu == 0u64 { return 0u32 }
+        let .Some(st) = try_take_ready_d3d12_com(ext) else { return 0u32 }
+        let rw_id: u64 = match st.backend.get_view(0) {
+            .Some(be) => (try d3d12_extras.read_cubin_texture_id(
+                be.dev,
+                d3d12_resources.CpuDescriptorHandle { ptr: uav_desc_cpu },
+            )).ok() ?? 0u64
+            .None => 0u64
+        }
+        let fmt: u32 = match st.lookup_uav_record(uav_desc_cpu) {
+            .Some(rec) if rec.dxgi_format != 0u32 => {
+                if rw_id != 0u64 {
+                    with_dlss_cubin_ext(ext) { mut dc => cubin_cache_uav_fmt(mut dc, rw_id, rec.dxgi_format) }
+                }
+                rec.dxgi_format
+            }
+            _ => if rw_id != 0u64 {
+                with_dlss_cubin_ext(ext) { mut dc => dc.uav_fmt_by_res_id.lookup(rw_id) ?? 0u32 }
+            } else {
+                0u32
+            }
+        }
+        put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+        fmt
+    }
+
+    fn register_surface_with_format(device_va: u64, uav_desc_cpu: u64, dxgi_format: u32) -> Result<u32, i32> {
+        if device_va == 0u64 { return .Err(win32_gpu_vendor.NVAPI_INVALID_HANDLE) }
+        let .Some(st) = try_take_ready_d3d12_com(ext) else {
+            return .Err(win32_gpu_vendor.NVAPI_ERROR)
+        }
+        let res: Result<u32, i32> = if !cubin_device_va_valid(st, device_va) {
+            .Err(win32_gpu_vendor.NVAPI_INVALID_HANDLE)
+        } else {
+            match st.backend.get_view(0) {
+                .Some(be) => with_dlss_cubin_ext(ext) { mut dc =>
+                    if dc.destroyed {
+                        .Err(win32_gpu_vendor.NVAPI_ERROR)
+                    } else {
+                        ensure_cubin_config_applied(mut dc)
+                        match (try dc.cubin_rt.register_surface_from_cpu_handle_with_format(
+                            be.dev,
+                            d3d12_resources.CpuDescriptorHandle { ptr: uav_desc_cpu },
+                            dxgi_format,
+                        )) {
+                            .Ok(sh) => {
+                                dc.cubin_used = true
+                                dc.has_gpu_resources = true
+                                .Ok(sh)
+                            }
+                            .Err(e) => .Err(extras_err_to_nvapi(e))
+                        }
+                    }
+                }
+                .None => .Err(win32_gpu_vendor.NVAPI_ERROR)
+            }
+        }
+        put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+        res
+    }
+
+    fn read_sampler_id(device_va: u64, smp_desc_cpu: u64) -> Result<u64, i32> {
+        if device_va == 0u64 { return .Err(win32_gpu_vendor.NVAPI_INVALID_HANDLE) }
+        let .Some(st) = try_take_ready_d3d12_com(ext) else {
+            return .Err(win32_gpu_vendor.NVAPI_ERROR)
+        }
+        let res: Result<u64, i32> = if !cubin_device_va_valid(st, device_va) {
+            .Err(win32_gpu_vendor.NVAPI_INVALID_HANDLE)
+        } else {
+            match st.backend.get_view(0) {
+                .Some(be) => match (try d3d12_extras.read_cubin_sampler_id(
+                    be.dev,
+                    d3d12_resources.CpuDescriptorHandle { ptr: smp_desc_cpu },
+                )) {
+                    .Ok(id) => .Ok(id)
+                    .Err(e) => .Err(extras_err_to_nvapi(e))
+                }
+                .None => .Err(win32_gpu_vendor.NVAPI_ERROR)
+            }
+        }
+        put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+        res
+    }
+
+    fn capture_last_uav(device_va: u64) -> Result<win32_gpu_vendor.CapturedUavInfo, i32> {
+        if device_va == 0u64 { return .Err(win32_gpu_vendor.NVAPI_INVALID_HANDLE) }
+        let .Some(st) = try_take_ready_d3d12_com(ext) else {
+            return .Err(win32_gpu_vendor.NVAPI_ERROR)
+        }
+        let res: Result<win32_gpu_vendor.CapturedUavInfo, i32> = if !cubin_device_va_valid(st, device_va) {
+            .Err(win32_gpu_vendor.NVAPI_INVALID_HANDLE)
+        } else {
+            let key = current_ngx_call_thread_key()
+            let tracked_cpu = with_dlss_cubin_ext(ext) { mut dc => dc.last_uav_by_thread.lookup(key) }
+            let chosen_cpu: u64 = match tracked_cpu {
+                .Some(cpu) if st.lookup_uav_record(cpu).is_some() => cpu
+                _ => {
+                    let keys = st.uav_records.keys_view()
+                    if keys.is_empty() { 0u64 } else { keys[keys.len() - 1u64] }
+                }
+            }
+            if chosen_cpu == 0u64 {
+                .Ok(win32_gpu_vendor.CapturedUavInfo.default())
+            } else {
+                match st.lookup_uav_record(chosen_cpu) {
+                    .Some(rec) => .Ok(win32_gpu_vendor.CapturedUavInfo {
+                        cpu_handle: chosen_cpu
+                        gpu_va_start: rec.gpu_va
+                        gpu_va_size: rec.width.to_u64()
+                    })
+                    .None => .Ok(win32_gpu_vendor.CapturedUavInfo.default())
+                }
+            }
+        }
+        put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+        res
     }
 }
 
