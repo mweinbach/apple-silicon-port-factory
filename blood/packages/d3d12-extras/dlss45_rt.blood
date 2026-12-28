@@ -1,0 +1,1114 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Caller-owned DLSS 4.5 (rrlite preset M / L) command-list runtime and
+/// reusable scratch-texture cache.
+///
+/// Mirrors `crates/d3d12-metal/src/metal/cmdlist/dlss45_rt.rs` over
+/// `d3d12_cmdlist.CmdRuntime`, `d3d12_resources.D3d12Device`, and
+/// `dlss45_metal.Engine` with zero global/TLS slots and zero direct filesystem
+/// writes (`d3d12_extras` declares `caps: []`):
+/// - Validates open compute-capable command lists, 2D single-sample textures,
+///   subrect origins/extents, and the 16,384-texel Metal limit (including the
+///   internal `3/2x` `hi` rounding after even-rounding output dimensions).
+/// - Resolves `view_format` via `d3d12_types.view_format`, creates temporary
+///   mip-0 / slice-0 `Type2D` texture views only when a resource is not an
+///   identity single-mip/single-slice 2D view, retains them via
+///   `CmdRuntime.finish_ext_compute_encoder`, and releases the local owning
+///   reference before returning.
+/// - Detects depth pixel formats (`Depth16Unorm`, `Depth32Float`,
+///   `Depth32Float_Stencil8`) so `Engine` selects its `depth2d<float>` kernels.
+/// - Unwraps `RGBA8Unorm_sRGB` / `BGRA8Unorm_sRGB` outputs to their linear
+///   writable storage equivalents and allocates a private scratch output when
+///   writing sRGB, aliasing any input resource (same `ResourceId`, Metal
+///   texture handle, or overlapping placed heap range), or targeting a texture
+///   lacking `TEXTURE_USAGE_SHADER_WRITE`.
+/// - Stages any input lacking `TEXTURE_USAGE_SHADER_READ` into a dedicated
+///   slot in `Dlss45ScratchCache` (`1` color, `2` depth, `3` motion,
+///   `4` reactive, `7` exposure; `0` output) so concurrently active staging
+///   textures never alias.
+/// - Stages the serialized 1,664-byte `Dlss45Params` payload via
+///   `CmdRuntime.stage_upload_bytes` (256-byte aligned), calls
+///   `Engine.prepare_frame` + `Engine.encode_prepared`, emits `Blit -> Dispatch`
+///   after input staging and `Dispatch -> Blit` before copying a scratch output
+///   back to the destination subrect, retains all referenced textures, scratch
+///   allocations, argument table, and engine-owned `keep` handles via
+///   `CmdRuntime.finish_ext_compute_encoder`, and marks compute state dirty even
+///   if encoding fails midway.
+namespace d3d12_extras
+
+// ---------------------------------------------------------------------------
+// Constants (matching `crates/d3d12-metal/src/metal/{metalfx,cmdlist/dlss45_rt}.rs`)
+// ---------------------------------------------------------------------------
+
+/// Dedicated `Dlss45ScratchCache` slot for scratch output textures.
+pub const DLSS45_SCRATCH_SLOT_OUTPUT: u8 = 0u8
+/// Dedicated `Dlss45ScratchCache` slot for staged non-`ShaderRead` color inputs.
+pub const DLSS45_SCRATCH_SLOT_COLOR: u8 = 1u8
+/// Dedicated `Dlss45ScratchCache` slot for staged non-`ShaderRead` depth inputs.
+pub const DLSS45_SCRATCH_SLOT_DEPTH: u8 = 2u8
+/// Dedicated `Dlss45ScratchCache` slot for staged non-`ShaderRead` motion inputs.
+pub const DLSS45_SCRATCH_SLOT_MOTION: u8 = 3u8
+/// Dedicated `Dlss45ScratchCache` slot for staged non-`ShaderRead` reactive masks.
+pub const DLSS45_SCRATCH_SLOT_REACTIVE: u8 = 4u8
+/// Dedicated `Dlss45ScratchCache` slot for staged non-`ShaderRead` 1x1 exposure.
+pub const DLSS45_SCRATCH_SLOT_EXPOSURE: u8 = 7u8
+
+/// Default maximum live entries kept in a `Dlss45ScratchCache` (LRU-evicted).
+pub const DLSS45_MAX_SCRATCH_CACHE: u64 = 16u64
+/// Maximum 2D texture dimension accepted for DLSS 4.5 (including `3/2x` `hi` grid).
+pub const DLSS45_MAX_TEXTURE_DIM: u32 = 16384u32
+
+/// `MTLPixelFormatBGR10A2Unorm` (verified `MTLPixelFormat.h`, identical on macOS/iOS).
+pub const DLSS45_PIXEL_FORMAT_BGR10A2_UNORM: u32 = 94u32
+
+/// Bitmask flags reported in `Dlss45DispatchInfo.staged_inputs_mask`.
+pub const DLSS45_STAGED_COLOR: u8 = 1u8 << 0u8
+pub const DLSS45_STAGED_DEPTH: u8 = 1u8 << 1u8
+pub const DLSS45_STAGED_MOTION: u8 = 1u8 << 2u8
+pub const DLSS45_STAGED_REACTIVE: u8 = 1u8 << 3u8
+pub const DLSS45_STAGED_EXPOSURE: u8 = 1u8 << 4u8
+
+priv const DLSS45_MIN_LOD_UNSET: f32 = -1.0f32
+
+// ---------------------------------------------------------------------------
+// Pure format, dimension, and reactive-size predicates
+// ---------------------------------------------------------------------------
+
+/// Return `true` when `mtl_format` implies HDR color input when the caller did
+/// not supply an explicit `color_is_hdr` override.
+pub fn dlss45_infer_is_hdr(mtl_format: u32) -> bool {
+    mtl_format is d3d12_types.PIXEL_FORMAT_RGBA16_FLOAT
+        | d3d12_types.PIXEL_FORMAT_RGBA32_FLOAT
+        | d3d12_types.PIXEL_FORMAT_RG11B10_FLOAT
+        | d3d12_types.PIXEL_FORMAT_RGB9E5_FLOAT
+}
+
+/// Return `true` when `mtl_format` is accepted as an optional 1x1 exposure input.
+pub fn dlss45_is_readable_exposure_format(mtl_format: u32) -> bool {
+    mtl_format is d3d12_types.PIXEL_FORMAT_R16_FLOAT
+        | d3d12_types.PIXEL_FORMAT_R32_FLOAT
+        | d3d12_types.PIXEL_FORMAT_RG16_FLOAT
+        | d3d12_types.PIXEL_FORMAT_RG32_FLOAT
+        | d3d12_types.PIXEL_FORMAT_RGBA16_FLOAT
+        | d3d12_types.PIXEL_FORMAT_RGBA32_FLOAT
+        | d3d12_types.PIXEL_FORMAT_RG11B10_FLOAT
+        | d3d12_types.PIXEL_FORMAT_R16_UNORM
+        | d3d12_types.PIXEL_FORMAT_R8_UNORM
+        | d3d12_types.PIXEL_FORMAT_RGBA8_UNORM
+        | d3d12_types.PIXEL_FORMAT_BGRA8_UNORM
+}
+
+/// Return `true` when `mtl_format` is a Metal depth pixel format that must bind
+/// to `depth2d<float>` in `dlss45_metal` (`Depth16Unorm`, `Depth32Float`,
+/// `Depth32Float_Stencil8`).
+pub fn dlss45_is_depth_pixel_format(mtl_format: u32) -> bool {
+    mtl_format is d3d12_types.PIXEL_FORMAT_DEPTH32_FLOAT
+        | d3d12_types.PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8
+        | d3d12_types.PIXEL_FORMAT_DEPTH16_UNORM
+}
+
+/// Return `true` when `mtl_format` is a linear color format supported as a
+/// compute-writable DLSS 4.5 output (after unwrapping sRGB).
+pub fn dlss45_is_writable_color_format(mtl_format: u32) -> bool {
+    mtl_format is d3d12_types.PIXEL_FORMAT_RGBA16_FLOAT
+        | d3d12_types.PIXEL_FORMAT_RG11B10_FLOAT
+        | d3d12_types.PIXEL_FORMAT_RGBA32_FLOAT
+        | d3d12_types.PIXEL_FORMAT_RGBA8_UNORM
+        | d3d12_types.PIXEL_FORMAT_BGRA8_UNORM
+        | d3d12_types.PIXEL_FORMAT_RGB10A2_UNORM
+        | DLSS45_PIXEL_FORMAT_BGR10A2_UNORM
+        | d3d12_types.PIXEL_FORMAT_RGBA16_UNORM
+}
+
+/// Return `true` when `mtl_format` is supported as a reactive-mask input.
+pub fn dlss45_is_reactive_format_supported(mtl_format: u32) -> bool {
+    mtl_format is d3d12_types.PIXEL_FORMAT_R8_UNORM
+        | d3d12_types.PIXEL_FORMAT_R16_UNORM
+        | d3d12_types.PIXEL_FORMAT_R16_FLOAT
+        | d3d12_types.PIXEL_FORMAT_R32_FLOAT
+        | d3d12_types.PIXEL_FORMAT_RGBA8_UNORM
+        | d3d12_types.PIXEL_FORMAT_RGBA16_FLOAT
+}
+
+/// Unwrap `RGBA8Unorm_sRGB` / `BGRA8Unorm_sRGB` to their compute-writable
+/// linear equivalents, returning `(work_format, is_srgb)`.
+pub fn dlss45_unwrap_srgb_format(mtl_format: u32) -> (u32, bool) {
+    match mtl_format {
+        d3d12_types.PIXEL_FORMAT_RGBA8_UNORM_SRGB => (d3d12_types.PIXEL_FORMAT_RGBA8_UNORM, true)
+        d3d12_types.PIXEL_FORMAT_BGRA8_UNORM_SRGB => (d3d12_types.PIXEL_FORMAT_BGRA8_UNORM, true)
+        other => (other, false)
+    }
+}
+
+/// Validate `(render_w, render_h, out_w, out_h)` against DLSS 4.5's non-zero
+/// and 16,384-texel bounds (including even-rounded `3/2x` `hi` dimensions:
+/// `max out_w = out_h = 10922`, since `(ceil_even(10923) / 2) * 3 = 16386`).
+pub fn dlss45_dims_supported(render_w: u32, render_h: u32, out_w: u32, out_h: u32) -> bool {
+    let lim = DLSS45_MAX_TEXTURE_DIM.to_u64()
+    let rw = render_w.to_u64()
+    let rh = render_h.to_u64()
+    let ow = out_w.to_u64()
+    let oh = out_h.to_u64()
+    if rw == 0u64 || rh == 0u64 || ow == 0u64 || oh == 0u64 || rw > lim || rh > lim || ow > lim || oh > lim {
+        return false
+    }
+    let eval_ow = ((ow + 1u64) / 2u64) * 2u64
+    let eval_oh = ((oh + 1u64) / 2u64) * 2u64
+    (eval_ow / 2u64) * 3u64 <= lim && (eval_oh / 2u64) * 3u64 <= lim
+}
+
+/// Select the effective `[width, height]` of an optional reactive mask (render
+/// resolution or output resolution) matching Rust `dlss45_rt.rs`.
+pub fn dlss45_select_reactive_size(
+    tex_w: u32,
+    tex_h: u32,
+    origin: [u32; 2],
+    render_w: u32,
+    render_h: u32,
+    out_w: u32,
+    out_h: u32,
+) -> Option<[u32; 2]> {
+    if render_w == 0u32 || render_h == 0u32 || out_w == 0u32 || out_h == 0u32 {
+        return .None
+    }
+    let rw_av = if tex_w >= origin[0] { tex_w - origin[0] } else { 0u32 }
+    let rh_av = if tex_h >= origin[1] { tex_h - origin[1] } else { 0u32 }
+    if rw_av >= render_w && rh_av >= render_h && ((rw_av == render_w && rh_av == render_h) || (render_w != out_w && rw_av < out_w)) {
+        .Some([render_w, render_h])
+    } else if rw_av >= out_w && rh_av >= out_h {
+        .Some([out_w, out_h])
+    } else if rw_av >= render_w && rh_av >= render_h {
+        .Some([render_w, render_h])
+    } else {
+        .None
+    }
+}
+
+priv fn dlss45_scratch_label(slot: u8) -> str {
+    match slot {
+        DLSS45_SCRATCH_SLOT_OUTPUT => "port dlss45 scratch output"
+        DLSS45_SCRATCH_SLOT_COLOR => "port dlss45 scratch color"
+        DLSS45_SCRATCH_SLOT_DEPTH => "port dlss45 scratch depth"
+        DLSS45_SCRATCH_SLOT_MOTION => "port dlss45 scratch motion"
+        DLSS45_SCRATCH_SLOT_REACTIVE => "port dlss45 scratch reactive"
+        DLSS45_SCRATCH_SLOT_EXPOSURE => "port dlss45 scratch exposure"
+        _ => "port dlss45 scratch"
+    }
+}
+
+priv fn dlss45_subrect_in_bounds(origin_x: u32, origin_y: u32, w: u32, h: u32, tex_w: u32, tex_h: u32) -> bool {
+    origin_x.to_u64() + w.to_u64() <= tex_w.to_u64()
+        && origin_y.to_u64() + h.to_u64() <= tex_h.to_u64()
+}
+
+// ---------------------------------------------------------------------------
+// Public request & dispatch report structs
+// ---------------------------------------------------------------------------
+
+/// Per-frame D3D12 temporal upscale parameters passed to
+/// `try_upscale_temporal_dlss45` (non-`Copy`, `> 64 B`).
+///
+/// When a `render_size` or `upscale_size` axis is `0`, it defaults to the
+/// remaining extent of `color` (from `color_origin`) or `output` (from
+/// `output_origin`).
+pub struct Dlss45UpscaleParams {
+    pub context_id: u64 = 0u64
+    pub output: d3d12_resources.ResourceId
+    pub color: d3d12_resources.ResourceId
+    pub depth: d3d12_resources.ResourceId
+    pub motion: d3d12_resources.ResourceId
+    pub exposure: Option<d3d12_resources.ResourceId> = .None
+    pub reactive_mask: Option<d3d12_resources.ResourceId> = .None
+    pub render_size: [u32; 2] = [0u32, 0u32]
+    pub upscale_size: [u32; 2] = [0u32, 0u32]
+    pub color_origin: [u32; 2] = [0u32, 0u32]
+    pub depth_origin: [u32; 2] = [0u32, 0u32]
+    pub motion_origin: [u32; 2] = [0u32, 0u32]
+    pub reactive_origin: [u32; 2] = [0u32, 0u32]
+    pub output_origin: [u32; 2] = [0u32, 0u32]
+    pub jitter_offset: [f32; 2] = [0.0f32, 0.0f32]
+    pub motion_vector_scale: [f32; 2] = [1.0f32, 1.0f32]
+    pub pre_exposure: f32 = 1.0f32
+    pub exposure_scale: f32 = 1.0f32
+    pub auto_exposure: bool = false
+    pub reset: bool = false
+    pub depth_reversed: bool = false
+    pub output_resolution_motion_vectors: bool = false
+    pub jittered_motion_vectors: bool = false
+    pub color_is_hdr: Option<bool> = .None
+    pub render_preset: u32 = 0u32
+    pub preset_override: Option<dlss45_metal.Preset> = .None
+    pub precision_override: Option<dlss45_metal.Precision> = .None
+}
+
+/// Construct `Dlss45UpscaleParams` with the four required textures and
+/// `[render_w, render_h]` / `[out_w, out_h]` extents; optional fields default
+/// to zero origins, unit scales/exposure, and `.None`.
+pub fn Dlss45UpscaleParams.new(
+    output: d3d12_resources.ResourceId,
+    color: d3d12_resources.ResourceId,
+    depth: d3d12_resources.ResourceId,
+    motion: d3d12_resources.ResourceId,
+    render_size: [u32; 2],
+    upscale_size: [u32; 2],
+) -> Dlss45UpscaleParams {
+    Dlss45UpscaleParams {
+        output
+        color
+        depth
+        motion
+        render_size
+        upscale_size
+    }
+}
+
+/// Summary of an encoded DLSS 4.5 command-list dispatch (40 B, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct Dlss45DispatchInfo {
+    pub preset: dlss45_metal.Preset
+    pub precision: dlss45_metal.Precision
+    pub direct_write: bool
+    pub srgb_unwrapped: bool
+    pub depth_is_depth: bool
+    pub aliases_input: bool
+    pub used_exposure: bool
+    pub used_reactive: bool
+    pub hdr: bool
+    pub staged_inputs_mask: u8
+    pub _pad: u16
+    pub work_format: u32
+    pub render_w: u32
+    pub render_h: u32
+    pub out_w: u32
+    pub out_h: u32
+    pub reactive_w: u32
+    pub reactive_h: u32
+}
+
+// ---------------------------------------------------------------------------
+// Caller-owned `Dlss45ScratchCache` (zero global/TLS slots)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Dlss45ScratchKey {
+    w: u32
+    h: u32
+    pixel_format: u32
+    usage: u32
+    slot: u8
+    _pad0: u8
+    _pad1: u16
+}
+
+@derive(Copy, Eq)
+priv struct Dlss45ScratchEntry {
+    tex: port_metal4.Texture
+    last_used: u64
+}
+
+/// Caller-owned LRU cache of private untracked Metal 4 scratch textures
+/// (keyed by `(w, h, pixel_format, usage, slot)`) plus the lazily allocated
+/// DLSS 4.5 `MTL4ArgumentTable` (non-`Copy`, zero global/TLS slots).
+///
+/// Evicted textures remain alive and resident in `retired` until the caller
+/// invokes `reclaim_retired(dev)` (after referencing GPU work completes) or
+/// `destroy(mut dev)` (idempotent).
+pub struct Dlss45ScratchCache {
+    priv entries: Map<Dlss45ScratchKey, Dlss45ScratchEntry>
+    priv retired: Vec<port_metal4.Texture>
+    priv arg_table: port_metal4.ArgumentTable
+    priv max_entries: u64
+    priv tick: u64
+    priv destroyed: bool
+}
+
+/// Create an empty `Dlss45ScratchCache` with the default limit (`16` entries).
+pub fn Dlss45ScratchCache.new() -> Dlss45ScratchCache {
+    Dlss45ScratchCache.with_max_entries(DLSS45_MAX_SCRATCH_CACHE)
+}
+
+/// Create an empty `Dlss45ScratchCache` keeping at most `max_entries` live
+/// textures (clamped to `>= 1`).
+pub fn Dlss45ScratchCache.with_max_entries(max_entries: u64) -> Dlss45ScratchCache {
+    Dlss45ScratchCache {
+        entries: Map.new()
+        retired: []
+        arg_table: port_metal4.ArgumentTable.null()
+        max_entries: std.num.max(max_entries, 1u64)
+        tick: 0u64
+        destroyed: false
+    }
+}
+
+priv fn Dlss45ScratchCache.require_alive(c: Dlss45ScratchCache) fails { ExtrasError } {
+    if c.destroyed {
+        fail .InvalidCall { message: "dlss45: Dlss45ScratchCache has been destroyed" }
+    }
+}
+
+pub fn Dlss45ScratchCache.len(c: Dlss45ScratchCache) -> u64 { c.entries.len() }
+pub fn Dlss45ScratchCache.is_empty(c: Dlss45ScratchCache) -> bool { c.entries.is_empty() }
+pub fn Dlss45ScratchCache.max_entries(c: Dlss45ScratchCache) -> u64 { c.max_entries }
+pub fn Dlss45ScratchCache.retired_count(c: Dlss45ScratchCache) -> u64 { c.retired.len() }
+pub fn Dlss45ScratchCache.is_destroyed(c: Dlss45ScratchCache) -> bool { c.destroyed }
+pub fn Dlss45ScratchCache.arg_table(c: Dlss45ScratchCache) -> port_metal4.ArgumentTable { c.arg_table }
+
+/// Lazily allocate the shared `5`-buffer / `12`-texture DLSS 4.5 argument table.
+pub fn Dlss45ScratchCache.ensure_arg_table(
+    mut c: Dlss45ScratchCache,
+    dev: d3d12_resources.D3d12Device,
+) -> port_metal4.ArgumentTable needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    c.require_alive()?
+    if !c.arg_table.is_null() {
+        return c.arg_table
+    }
+    let mtl = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+    let tbl = try { dlss45_metal.new_dlss45_table(mtl, "port dlss45 kernels")? } catch {
+        e => fail err_from_dlss45(e)
+    }
+    c.arg_table = tbl
+    tbl
+}
+
+@overflow(wrap)
+priv fn dlss45_next_tick(cur: u64) -> u64 {
+    cur + 1u64
+}
+
+/// Allocate or retrieve a cached private untracked 2D scratch texture for
+/// `slot` with usage `TEXTURE_USAGE_SHADER_READ | required_usage`. Newly
+/// allocated textures are registered in `dev`'s residency set.
+pub fn Dlss45ScratchCache.alloc_or_get(
+    mut c: Dlss45ScratchCache,
+    dev: d3d12_resources.D3d12Device,
+    slot: u8,
+    w: u32,
+    h: u32,
+    pixel_format: u32,
+    required_usage: u32,
+) -> port_metal4.Texture needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    c.require_alive()?
+    if w == 0u32 || h == 0u32 || w > DLSS45_MAX_TEXTURE_DIM || h > DLSS45_MAX_TEXTURE_DIM {
+        fail .InvalidArg {
+            message: "dlss45: scratch texture dimensions ${w}x${h} out of range 1..=$DLSS45_MAX_TEXTURE_DIM"
+        }
+    }
+    if pixel_format == d3d12_types.PIXEL_FORMAT_INVALID {
+        fail .InvalidArg { message: "dlss45: scratch texture pixel_format is invalid" }
+    }
+    let usage = port_metal4.TEXTURE_USAGE_SHADER_READ | required_usage
+    let key = Dlss45ScratchKey {
+        w
+        h
+        pixel_format
+        usage
+        slot
+        _pad0: 0u8
+        _pad1: 0u16
+    }
+    let tick = dlss45_next_tick(c.tick)
+    c.tick = tick
+    if c.entries.lookup(key) is .Some(existing) {
+        c.entries.insert(key, Dlss45ScratchEntry { tex: existing.tex, last_used: tick })
+        return existing.tex
+    }
+    let mtl = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+    let td = port_metal4.TextureDesc {
+        texture_type: port_metal4.TEXTURE_TYPE_2D
+        pixel_format
+        width: w
+        height: h
+        depth: 1u32
+        mipmap_level_count: 1u32
+        sample_count: 1u32
+        array_length: 1u32
+        storage_mode: port_metal4.STORAGE_MODE_PRIVATE
+        usage
+        hazard_tracking_mode: port_metal4.HAZARD_TRACKING_UNTRACKED
+        swizzle_rgba_packed: port_metal4.SWIZZLE_IDENTITY
+        has_swizzle: 0u32
+    }
+    let tex = try { port_metal4.Texture.new(mtl, td, dlss45_scratch_label(slot))? } catch {
+        e => fail err_from_metal(e)
+    }
+    errdefer port_metal4.release(tex.handle())
+    try { dev.add_resident(tex.handle())? } catch { e => fail err_from_resource(e) }
+
+    while c.entries.len() >= c.max_entries {
+        let has_victim = false
+        let victim_key = key
+        let victim_tick = std.u64.MAX
+        let keys = c.entries.keys_view()
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            if c.entries.lookup(k) is .Some(ent) {
+                if !has_victim || ent.last_used < victim_tick {
+                    has_victim = true
+                    victim_key = k
+                    victim_tick = ent.last_used
+                }
+            }
+        }
+        if !has_victim { break }
+        if c.entries.remove(victim_key) is .Some(old) {
+            c.retired.push(old.tex)
+        }
+    }
+    c.entries.insert(key, Dlss45ScratchEntry { tex, last_used: tick })
+    tex
+}
+
+priv fn dlss45_drain_retired(
+    mut c: Dlss45ScratchCache,
+    dev: d3d12_resources.D3d12Device,
+    alive: bool,
+) -> bool needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let removed_any = false
+    while (try c.retired.pop()) is .Ok(t) {
+        if !t.is_null() {
+            if alive {
+                let _ = (try dev.remove_resident(t.handle())).is_ok()
+            }
+            port_metal4.release(t.handle())
+            removed_any = true
+        }
+    }
+    removed_any
+}
+
+/// Remove previously evicted scratch textures from residency and release their
+/// Metal handles. Caller must ensure in-flight GPU work using them has finished.
+pub fn Dlss45ScratchCache.reclaim_retired(
+    mut c: Dlss45ScratchCache,
+    dev: d3d12_resources.D3d12Device,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let alive = !dev.is_destroyed()
+    if dlss45_drain_retired(mut c, dev, alive) && alive {
+        let _ = (try dev.commit_residency()).is_ok()
+    }
+}
+
+/// Remove all cached and retired scratch textures from device residency (when
+/// `dev` is still alive), release all textures and the cached argument table,
+/// and commit residency (idempotent; matches `CubinRuntime.destroy`).
+pub fn Dlss45ScratchCache.destroy(
+    mut c: Dlss45ScratchCache,
+    mut dev: d3d12_resources.D3d12Device,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if c.destroyed { return }
+    c.destroyed = true
+    let alive = !dev.is_destroyed()
+    let removed_any = false
+    let empty_map: Map<Dlss45ScratchKey, Dlss45ScratchEntry> = Map.new()
+    let old_entries = std.mem.replace(mut c.entries, move empty_map)
+    let vals = old_entries.values_view()
+    for i in 0u64..vals.len() {
+        let t = vals[i].tex
+        if !t.is_null() {
+            if alive {
+                let _ = (try dev.remove_resident(t.handle())).is_ok()
+            }
+            port_metal4.release(t.handle())
+            removed_any = true
+        }
+    }
+    if dlss45_drain_retired(mut c, dev, alive) {
+        removed_any = true
+    }
+    if !c.arg_table.is_null() {
+        port_metal4.release(c.arg_table.handle())
+        c.arg_table = port_metal4.ArgumentTable.null()
+    }
+    c.tick = 0u64
+    if alive && removed_any {
+        let _ = (try dev.commit_residency()).is_ok()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal resource inspection, view resolution, and aliasing helpers
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct Dlss45AliasKey {
+    res_raw: u64
+    tex_bits: u64
+    heap_raw: u64
+    heap_offset: u64
+    heap_size: u64
+}
+
+priv struct Dlss45TexSnap {
+    tex: port_metal4.Texture
+    base_handle: port_metal4.MtlHandle
+    alias_key: Dlss45AliasKey
+    pixel_format: u32
+    width: u32
+    height: u32
+    usage: u32
+}
+
+@derive(Copy, Eq)
+priv struct Dlss45StageCopy {
+    src: port_metal4.Texture
+    dst: port_metal4.Texture
+    src_x: u32
+    src_y: u32
+    w: u32
+    h: u32
+}
+
+priv fn dlss45_release_handles(handles: [port_metal4.MtlHandle]) needs { port_metal4.Metal4Ffi } {
+    for i in 0u64..handles.len() {
+        if !handles[i].is_null() {
+            port_metal4.release(handles[i])
+        }
+    }
+}
+
+priv fn dlss45_alias_key_for(
+    id: d3d12_resources.ResourceId,
+    r: d3d12_resources.Resource,
+) -> Dlss45AliasKey {
+    let tex_bits = match r.mtl_texture() {
+        .Some(t) => t.handle().bits()
+        .None => 0u64
+    }
+    let heap_raw = match r.placed_heap() {
+        .Some(hid) => hid.to_raw()
+        .None => 0u64
+    }
+    Dlss45AliasKey {
+        res_raw: id.to_raw()
+        tex_bits
+        heap_raw
+        heap_offset: r.placed_offset()
+        heap_size: r.allocated_bytes()
+    }
+}
+
+priv fn dlss45_alias_keys_overlap(a: Dlss45AliasKey, b: Dlss45AliasKey) -> bool {
+    if a.res_raw != 0u64 && a.res_raw == b.res_raw {
+        return true
+    }
+    if a.tex_bits != 0u64 && a.tex_bits == b.tex_bits {
+        return true
+    }
+    if a.heap_raw != 0u64 && a.heap_raw == b.heap_raw && a.heap_size > 0u64 && b.heap_size > 0u64 {
+        let a_end = std.u64.saturating_add(a.heap_offset, a.heap_size)
+        let b_end = std.u64.saturating_add(b.heap_offset, b.heap_size)
+        return a.heap_offset < b_end && b.heap_offset < a_end
+    }
+    false
+}
+
+/// Resolve a mip-0 / slice-0 single-sample `Type2D` view for `id`.
+/// Returns `.None` when `id` is not a 2D single-sample texture or cannot be
+/// viewed as `Type2D` with its `d3d12_types.view_format`. Any newly created
+/// `MTLTexture` view handle is appended to `temp_views` for caller release.
+priv fn dlss45_resolve_tex2d(
+    dev: d3d12_resources.D3d12Device,
+    id: d3d12_resources.ResourceId,
+    allow_format_filter: u8,
+    mut temp_views: Vec<port_metal4.MtlHandle>,
+) -> Option<Dlss45TexSnap> needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if id.is_null() {
+        return .None
+    }
+    let r = try { dev.get_resource(id)? } catch { e => fail err_from_resource(e) }
+    let desc = r.desc()
+    if desc.dimension != d3d12_types.DIM_TEXTURE2D || desc.sample_count != 1u32 {
+        return .None
+    }
+    let .Some(base_tex) = r.mtl_texture() else {
+        return .None
+    }
+    let base_fmt = r.mtl_format()
+    let base_ty = r.mtl_texture_type()
+    let view_fmt = d3d12_types.view_format(desc.format, base_fmt)
+    if view_fmt == d3d12_types.PIXEL_FORMAT_INVALID {
+        return .None
+    }
+    // allow_format_filter: 0 = any, 1 = exposure, 2 = reactive.
+    if allow_format_filter == 1u8 && !dlss45_is_readable_exposure_format(view_fmt) {
+        return .None
+    }
+    if allow_format_filter == 2u8 && !dlss45_is_reactive_format_supported(view_fmt) {
+        return .None
+    }
+    let is_identity = base_ty == port_metal4.TEXTURE_TYPE_2D
+        && base_fmt == view_fmt
+        && desc.resolved_mip_levels() == 1u32
+        && desc.array_size() == 1u32
+    let view_tex = if is_identity {
+        base_tex
+    } else if base_ty is port_metal4.TEXTURE_TYPE_2D
+        | port_metal4.TEXTURE_TYPE_2D_ARRAY
+        | port_metal4.TEXTURE_TYPE_CUBE
+        | port_metal4.TEXTURE_TYPE_CUBE_ARRAY
+    {
+        match (try base_tex.new_view(
+            view_fmt,
+            port_metal4.TEXTURE_TYPE_2D,
+            0u32,
+            1u32,
+            0u32,
+            1u32,
+            port_metal4.SWIZZLE_IDENTITY,
+            DLSS45_MIN_LOD_UNSET,
+        )) {
+            .Ok(vt) => {
+                temp_views.push(vt.handle())
+                vt
+            }
+            .Err(_) => return .None
+        }
+    } else {
+        return .None
+    }
+    let info = match (try view_tex.info()) {
+        .Ok(ti) => ti
+        .Err(_) => return .None
+    }
+    if info.texture_type != port_metal4.TEXTURE_TYPE_2D || info.sample_count != 1u32 {
+        return .None
+    }
+    .Some(Dlss45TexSnap {
+        tex: view_tex
+        base_handle: base_tex.handle()
+        alias_key: dlss45_alias_key_for(id, r)
+        pixel_format: info.pixel_format
+        width: info.width
+        height: info.height
+        usage: info.usage
+    })
+}
+
+priv fn dlss45_has_usage(usage: u32, flag: u32) -> bool {
+    (usage & flag) == flag
+}
+
+priv fn dlss45_try_alloc_scratch(
+    mut cache: Dlss45ScratchCache,
+    dev: d3d12_resources.D3d12Device,
+    slot: u8,
+    w: u32,
+    h: u32,
+    pixel_format: u32,
+    required_usage: u32,
+) -> Option<port_metal4.Texture> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    (try cache.alloc_or_get(dev, slot, w, h, pixel_format, required_usage)).ok()
+}
+
+// ---------------------------------------------------------------------------
+// Command-list entrypoints
+// ---------------------------------------------------------------------------
+
+/// Attempt to encode a DLSS 4.5 (rrlite M/L) temporal upscale onto the open
+/// compute-capable command list `cmd_id` inside `cmd_rt`.
+///
+/// Returns `true` when DLSS 4.5 encoded the pass, or `false` when the command
+/// list is closed / copy-only, or the textures, formats, origins, dimensions,
+/// or scratch allocation are unsupported (leaving the command list untouched so
+/// callers can fall back to MetalFX).
+///
+/// Fails with `ExtrasError` on destroyed `engine` / `cache` / `dev`, stale
+/// handles, missing preset weights / unsupported precision, or Metal /
+/// command-list encoding errors.
+pub fn try_upscale_temporal_dlss45(
+    mut engine: dlss45_metal.Engine,
+    mut cache: Dlss45ScratchCache,
+    dev: d3d12_resources.D3d12Device,
+    mut cmd_rt: d3d12_cmdlist.CmdRuntime,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    params: Dlss45UpscaleParams,
+) -> bool needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    try_upscale_temporal_dlss45_detailed(mut engine, mut cache, dev, mut cmd_rt, cmd_id, params)?.is_some()
+}
+
+/// Like `try_upscale_temporal_dlss45`, returning `Dlss45DispatchInfo` describing
+/// the resolved preset, precision, direct-vs-scratch write path, sRGB unwrap,
+/// depth binding mode, aliasing, and staged input slots when encoded.
+pub fn try_upscale_temporal_dlss45_detailed(
+    mut engine: dlss45_metal.Engine,
+    mut cache: Dlss45ScratchCache,
+    dev: d3d12_resources.D3d12Device,
+    mut cmd_rt: d3d12_cmdlist.CmdRuntime,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    params: Dlss45UpscaleParams,
+) -> Option<Dlss45DispatchInfo> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    cache.require_alive()?
+    if engine.is_destroyed() {
+        fail .InvalidCall { message: "dlss45: engine has been destroyed" }
+    }
+    if dev.is_destroyed() {
+        fail .InvalidCall { message: "dlss45: device has been destroyed" }
+    }
+    let cl_info = try { cmd_rt.cmdlist_info(cmd_id)? } catch { e => fail err_from_cmd(e) }
+    if cl_info.status != .Open {
+        return .None
+    }
+    if cl_info.list_type is .Copy {
+        return .None
+    }
+
+    let temp_views: Vec<port_metal4.MtlHandle> = []
+    defer dlss45_release_handles(temp_views)
+
+    let .Some(sv) = dlss45_resolve_tex2d(dev, params.color, 0u8, mut temp_views)? else {
+        return .None
+    }
+    let .Some(dv) = dlss45_resolve_tex2d(dev, params.output, 0u8, mut temp_views)? else {
+        return .None
+    }
+    let .Some(depth_v) = dlss45_resolve_tex2d(dev, params.depth, 0u8, mut temp_views)? else {
+        return .None
+    }
+    let .Some(motion_v) = dlss45_resolve_tex2d(dev, params.motion, 0u8, mut temp_views)? else {
+        return .None
+    }
+
+    if params.color_origin[0] >= sv.width
+        || params.color_origin[1] >= sv.height
+        || params.output_origin[0] >= dv.width
+        || params.output_origin[1] >= dv.height
+    {
+        return .None
+    }
+    let x0 = if params.render_size[0] > 0u32 { params.render_size[0] } else { sv.width - params.color_origin[0] }
+    let y0 = if params.render_size[1] > 0u32 { params.render_size[1] } else { sv.height - params.color_origin[1] }
+    let w = if params.upscale_size[0] > 0u32 { params.upscale_size[0] } else { dv.width - params.output_origin[0] }
+    let h = if params.upscale_size[1] > 0u32 { params.upscale_size[1] } else { dv.height - params.output_origin[1] }
+    if !dlss45_dims_supported(x0, y0, w, h) {
+        return .None
+    }
+    let (mv_w, mv_h) = if params.output_resolution_motion_vectors { (w, h) } else { (x0, y0) }
+    if !dlss45_subrect_in_bounds(params.color_origin[0], params.color_origin[1], x0, y0, sv.width, sv.height)
+        || !dlss45_subrect_in_bounds(params.output_origin[0], params.output_origin[1], w, h, dv.width, dv.height)
+        || !dlss45_subrect_in_bounds(params.depth_origin[0], params.depth_origin[1], x0, y0, depth_v.width, depth_v.height)
+        || !dlss45_subrect_in_bounds(params.motion_origin[0], params.motion_origin[1], mv_w, mv_h, motion_v.width, motion_v.height)
+    {
+        return .None
+    }
+
+    let (work_fmt, is_srgb) = dlss45_unwrap_srgb_format(dv.pixel_format)
+    if !dlss45_is_writable_color_format(work_fmt) {
+        return .None
+    }
+    let depth_is_depth = dlss45_is_depth_pixel_format(depth_v.pixel_format)
+
+    // Check aliasing against all supplied inputs (including optional exposure
+    // and reactive mask before format filtering, matching Rust `dlss45_rt.rs`).
+    let aliases_input = dlss45_alias_keys_overlap(dv.alias_key, sv.alias_key)
+        || dlss45_alias_keys_overlap(dv.alias_key, depth_v.alias_key)
+        || dlss45_alias_keys_overlap(dv.alias_key, motion_v.alias_key)
+    let exp_id_opt: Option<d3d12_resources.ResourceId> = match params.exposure {
+        .Some(eid) if !eid.is_null() => .Some(eid)
+        _ => .None
+    }
+    if exp_id_opt is .Some(eid) {
+        let er = try { dev.get_resource(eid)? } catch { e => fail err_from_resource(e) }
+        if dlss45_alias_keys_overlap(dv.alias_key, dlss45_alias_key_for(eid, er)) {
+            aliases_input = true
+        }
+    }
+    let react_id_opt: Option<d3d12_resources.ResourceId> = match params.reactive_mask {
+        .Some(rid) if !rid.is_null() => .Some(rid)
+        _ => .None
+    }
+    if react_id_opt is .Some(rid) {
+        let rr = try { dev.get_resource(rid)? } catch { e => fail err_from_resource(e) }
+        if dlss45_alias_keys_overlap(dv.alias_key, dlss45_alias_key_for(rid, rr)) {
+            aliases_input = true
+        }
+    }
+
+    // Optional 1x1 HDR exposure texture.
+    let exp_raw: Option<Dlss45TexSnap> = match exp_id_opt {
+        .Some(eid) => match dlss45_resolve_tex2d(dev, eid, 1u8, mut temp_views)? {
+            .Some(es) if es.width >= 1u32 && es.height >= 1u32 => .Some(es)
+            _ => .None
+        }
+        .None => .None
+    }
+
+    // Optional reactive / current-color-bias mask (render-res or output-res).
+    let react_raw: Option<Dlss45TexSnap> = match react_id_opt {
+        .Some(rid) => dlss45_resolve_tex2d(dev, rid, 2u8, mut temp_views)?
+        .None => .None
+    }
+    let react_raw_size: Option<[u32; 2]> = match react_raw {
+        .Some(rs) => dlss45_select_reactive_size(
+            rs.width, rs.height, params.reactive_origin, x0, y0, w, h,
+        )
+        .None => .None
+    }
+    if react_raw_size.is_none() {
+        react_raw = .None
+    }
+
+    // Allocate output scratch on sRGB unwrap, aliasing, or missing ShaderWrite.
+    let direct_write = !is_srgb
+        && !aliases_input
+        && dlss45_has_usage(dv.usage, port_metal4.TEXTURE_USAGE_SHADER_WRITE)
+    let scratch_out: Option<port_metal4.Texture> = if direct_write {
+        .None
+    } else {
+        let .Some(st) = dlss45_try_alloc_scratch(
+            mut cache, dev, DLSS45_SCRATCH_SLOT_OUTPUT, w, h, work_fmt,
+            port_metal4.TEXTURE_USAGE_SHADER_WRITE,
+        ) else {
+            return .None
+        }
+        .Some(st)
+    }
+
+    // Plan 5-slot input scratch staging for any input lacking ShaderRead.
+    let stage_copies: Vec<Dlss45StageCopy> = []
+    let staged_mask: u8 = 0u8
+
+    let color_use = sv.tex
+    let color_origin: [i32; 2] = [params.color_origin[0].to_i32(), params.color_origin[1].to_i32()]
+    if !dlss45_has_usage(sv.usage, port_metal4.TEXTURE_USAGE_SHADER_READ) {
+        let .Some(st) = dlss45_try_alloc_scratch(
+            mut cache, dev, DLSS45_SCRATCH_SLOT_COLOR, x0, y0, sv.pixel_format,
+            port_metal4.TEXTURE_USAGE_SHADER_READ,
+        ) else {
+            return .None
+        }
+        stage_copies.push(Dlss45StageCopy {
+            src: sv.tex, dst: st, src_x: params.color_origin[0], src_y: params.color_origin[1], w: x0, h: y0
+        })
+        color_use = st
+        color_origin = [0i32, 0i32]
+        staged_mask |= DLSS45_STAGED_COLOR
+    }
+
+    let depth_use = depth_v.tex
+    let depth_origin: [i32; 2] = [params.depth_origin[0].to_i32(), params.depth_origin[1].to_i32()]
+    if !dlss45_has_usage(depth_v.usage, port_metal4.TEXTURE_USAGE_SHADER_READ) {
+        let .Some(st) = dlss45_try_alloc_scratch(
+            mut cache, dev, DLSS45_SCRATCH_SLOT_DEPTH, x0, y0, depth_v.pixel_format,
+            port_metal4.TEXTURE_USAGE_SHADER_READ,
+        ) else {
+            return .None
+        }
+        stage_copies.push(Dlss45StageCopy {
+            src: depth_v.tex, dst: st, src_x: params.depth_origin[0], src_y: params.depth_origin[1], w: x0, h: y0
+        })
+        depth_use = st
+        depth_origin = [0i32, 0i32]
+        staged_mask |= DLSS45_STAGED_DEPTH
+    }
+
+    let motion_use = motion_v.tex
+    let motion_origin: [i32; 2] = [params.motion_origin[0].to_i32(), params.motion_origin[1].to_i32()]
+    if !dlss45_has_usage(motion_v.usage, port_metal4.TEXTURE_USAGE_SHADER_READ) {
+        let .Some(st) = dlss45_try_alloc_scratch(
+            mut cache, dev, DLSS45_SCRATCH_SLOT_MOTION, mv_w, mv_h, motion_v.pixel_format,
+            port_metal4.TEXTURE_USAGE_SHADER_READ,
+        ) else {
+            return .None
+        }
+        stage_copies.push(Dlss45StageCopy {
+            src: motion_v.tex, dst: st, src_x: params.motion_origin[0], src_y: params.motion_origin[1], w: mv_w, h: mv_h
+        })
+        motion_use = st
+        motion_origin = [0i32, 0i32]
+        staged_mask |= DLSS45_STAGED_MOTION
+    }
+
+    let reactive_use: Option<port_metal4.Texture> = .None
+    let reactive_origin: [i32; 2] = [params.reactive_origin[0].to_i32(), params.reactive_origin[1].to_i32()]
+    let reactive_size: [u32; 2] = [0u32, 0u32]
+    let reactive_raw_handles: [port_metal4.MtlHandle; 2] = [port_metal4.MtlHandle.null(), port_metal4.MtlHandle.null()]
+    if react_raw is .Some(rs) && react_raw_size is .Some(rsize) {
+        if dlss45_has_usage(rs.usage, port_metal4.TEXTURE_USAGE_SHADER_READ) {
+            reactive_use = .Some(rs.tex)
+            reactive_size = rsize
+            reactive_raw_handles = [rs.tex.handle(), rs.base_handle]
+        } else if dlss45_try_alloc_scratch(
+            mut cache, dev, DLSS45_SCRATCH_SLOT_REACTIVE, rsize[0], rsize[1], rs.pixel_format,
+            port_metal4.TEXTURE_USAGE_SHADER_READ,
+        ) is .Some(st) {
+            stage_copies.push(Dlss45StageCopy {
+                src: rs.tex, dst: st, src_x: params.reactive_origin[0], src_y: params.reactive_origin[1], w: rsize[0], h: rsize[1]
+            })
+            reactive_use = .Some(st)
+            reactive_origin = [0i32, 0i32]
+            reactive_size = rsize
+            reactive_raw_handles = [rs.tex.handle(), rs.base_handle]
+            staged_mask |= DLSS45_STAGED_REACTIVE
+        }
+    }
+
+    let exp_use: Option<port_metal4.Texture> = .None
+    let exp_raw_handles: [port_metal4.MtlHandle; 2] = [port_metal4.MtlHandle.null(), port_metal4.MtlHandle.null()]
+    if exp_raw is .Some(es) {
+        if dlss45_has_usage(es.usage, port_metal4.TEXTURE_USAGE_SHADER_READ) {
+            exp_use = .Some(es.tex)
+            exp_raw_handles = [es.tex.handle(), es.base_handle]
+        } else if dlss45_try_alloc_scratch(
+            mut cache, dev, DLSS45_SCRATCH_SLOT_EXPOSURE, 1u32, 1u32, es.pixel_format,
+            port_metal4.TEXTURE_USAGE_SHADER_READ,
+        ) is .Some(st) {
+            stage_copies.push(Dlss45StageCopy {
+                src: es.tex, dst: st, src_x: 0u32, src_y: 0u32, w: 1u32, h: 1u32
+            })
+            exp_use = .Some(st)
+            exp_raw_handles = [es.tex.handle(), es.base_handle]
+            staged_mask |= DLSS45_STAGED_EXPOSURE
+        }
+    }
+
+    let (out_tex, out_origin): (port_metal4.Texture, [i32; 2]) = match scratch_out {
+        .Some(st) => (st, [0i32, 0i32])
+        .None => (dv.tex, [params.output_origin[0].to_i32(), params.output_origin[1].to_i32()])
+    }
+    let hdr = params.color_is_hdr ?? dlss45_infer_is_hdr(sv.pixel_format)
+
+    // Ensure argument table, prepare `Dlss45Params` (1,664 B), and stage upload
+    // bytes before opening the compute encoder so failures leave no partial state.
+    let table = cache.ensure_arg_table(dev)?
+    let core = try { dev.core()? } catch { e => fail err_from_resource(e) }
+    let frame_input = dlss45_metal.FrameInput {
+        context_id: params.context_id
+        render_w: x0
+        render_h: y0
+        out_w: w
+        out_h: h
+        color: color_use
+        depth: depth_use
+        depth_is_depth
+        motion: motion_use
+        exposure: exp_use
+        reactive: reactive_use
+        out_tex
+        color_origin
+        depth_origin
+        motion_origin
+        reactive_origin
+        reactive_size
+        out_origin
+        jitter: params.jitter_offset
+        motion_scale: params.motion_vector_scale
+        pre_exposure: params.pre_exposure
+        exposure_scale: params.exposure_scale
+        auto_exposure: params.auto_exposure
+        reset: params.reset
+        depth_reversed: params.depth_reversed
+        display_motion: params.output_resolution_motion_vectors
+        jittered_motion: params.jittered_motion_vectors
+        hdr
+        srgb_out: is_srgb
+        render_preset: params.render_preset
+        preset_override: params.preset_override
+    }
+    let prep = try { engine.prepare_frame(core, frame_input, params.precision_override)? } catch {
+        e => fail err_from_dlss45(e)
+    }
+    let resolved_preset = prep.preset
+    let resolved_precision = prep.precision
+    let params_va = try {
+        cmd_rt.stage_upload_bytes(dev, cmd_id, prep.params_bytes, DLSS45_PARAM_STRIDE)?
+    } catch {
+        e => fail err_from_cmd(e)
+    }
+
+    let ce = try { cmd_rt.begin_ext_compute_encoder(dev, cmd_id)? } catch {
+        e => fail err_from_cmd(e)
+    }
+
+    let keep: Vec<port_metal4.MtlHandle> = Vec.with_capacity(48u64)
+    keep.push(table.handle())
+    keep.push(sv.tex.handle())
+    keep.push(sv.base_handle)
+    keep.push(dv.tex.handle())
+    keep.push(dv.base_handle)
+    keep.push(depth_v.tex.handle())
+    keep.push(depth_v.base_handle)
+    keep.push(motion_v.tex.handle())
+    keep.push(motion_v.base_handle)
+    keep.push(reactive_raw_handles[0])
+    keep.push(reactive_raw_handles[1])
+    keep.push(exp_raw_handles[0])
+    keep.push(exp_raw_handles[1])
+    for i in 0u64..stage_copies.len() {
+        keep.push(stage_copies[i].dst.handle())
+    }
+    if scratch_out is .Some(st) {
+        keep.push(st.handle())
+    }
+
+    let body_res: Result<(), ExtrasError> = try {
+        if !stage_copies.is_empty() {
+            for i in 0u64..stage_copies.len() {
+                let sc = stage_copies[i]
+                try {
+                    ce.copy_texture(
+                        sc.src, 0u32, 0u32, sc.src_x, sc.src_y, 0u32,
+                        sc.w, sc.h, 1u32,
+                        sc.dst, 0u32, 0u32, 0u32, 0u32, 0u32,
+                    )?
+                } catch {
+                    e => fail err_from_metal(e)
+                }
+            }
+            port_metal4.encoder_barrier_after_encoder_stages(
+                ce.handle(),
+                port_metal4.STAGE_BLIT,
+                port_metal4.STAGE_DISPATCH,
+                port_metal4.VISIBILITY_DEVICE,
+            )
+        }
+
+        try { engine.encode_prepared(ce, table, prep, params_va, mut keep)? } catch {
+            e => fail err_from_dlss45(e)
+        }
+
+        if scratch_out is .Some(st) {
+            port_metal4.encoder_barrier_after_encoder_stages(
+                ce.handle(),
+                port_metal4.STAGE_DISPATCH,
+                port_metal4.STAGE_BLIT,
+                port_metal4.VISIBILITY_DEVICE,
+            )
+            try {
+                ce.copy_texture(
+                    st, 0u32, 0u32, 0u32, 0u32, 0u32,
+                    w, h, 1u32,
+                    dv.tex, 0u32, 0u32, params.output_origin[0], params.output_origin[1], 0u32,
+                )?
+            } catch {
+                e => fail err_from_metal(e)
+            }
+        }
+    }
+
+    // Always finish the external compute encoder so compute state & argument
+    // table bindings are marked dirty and `keep` handles stay retained even if
+    // encoding failed partway through.
+    let fin_res = try cmd_rt.finish_ext_compute_encoder(cmd_id, keep)
+    body_res?
+    try { fin_res? } catch { e => fail err_from_cmd(e) }
+
+    .Some(Dlss45DispatchInfo {
+        preset: resolved_preset
+        precision: resolved_precision
+        direct_write
+        srgb_unwrapped: is_srgb
+        depth_is_depth
+        aliases_input
+        used_exposure: exp_use.is_some()
+        used_reactive: reactive_use.is_some()
+        hdr
+        staged_inputs_mask: staged_mask
+        _pad: 0u16
+        work_format: work_fmt
+        render_w: x0
+        render_h: y0
+        out_w: w
+        out_h: h
+        reactive_w: reactive_size[0]
+        reactive_h: reactive_size[1]
+    })
+}

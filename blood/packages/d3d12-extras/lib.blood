@@ -26,6 +26,11 @@
 ///   (`CubinRuntime`, `CubinConfig`, `CubinMslDump`, `CubinHandle`,
 ///   `CompiledCubin`, `ObjTable`, `CudaObjTableHeader`, `CudaTexSlot`,
 ///   `CudaSurfSlot`, `CubinSmemInfo`, and `launch_cubin` over `d3d12_cmdlist`).
+/// - `dlss45_rt.blood`: caller-owned DLSS 4.5 (rrlite M/L) command-list
+///   runtime (`Dlss45ScratchCache`, `Dlss45UpscaleParams`,
+///   `Dlss45DispatchInfo`, `try_upscale_temporal_dlss45`,
+///   `try_upscale_temporal_dlss45_detailed`, and format/dimension/reactive
+///   helpers over `d3d12_cmdlist`, `d3d12_resources`, and `dlss45_metal`).
 namespace d3d12_extras
 
 /// Public package ABI version.
@@ -52,6 +57,14 @@ pub const CUBIN_TRANSLATOR_VERSION: str = cubin_metal.TRANSLATOR_VERSION
 pub const CUBIN_MAX_THREADGROUP_BYTES: u64 = cubin_metal.MAX_THREADGROUP_BYTES
 pub const CUBIN_MAX_SPILLED_SMEM_PER_TG: u64 = cubin_metal.MAX_SPILLED_SMEM_PER_TG
 pub const CUBIN_MAX_SPILLED_SMEM_POOL_BYTES: u64 = cubin_metal.MAX_SPILLED_SMEM_POOL_BYTES
+
+// ---------------------------------------------------------------------------
+// DLSS 4.5 runtime constants re-exported from `dlss45_metal`
+// ---------------------------------------------------------------------------
+
+pub const DLSS45_PARAMS_BYTES: u64 = dlss45_metal.DLSS45_PARAMS_BYTES
+pub const DLSS45_PARAM_STRIDE: u64 = dlss45_metal.PARAM_STRIDE
+pub const DLSS45_MAX_CONTEXTS: u64 = dlss45_metal.MAX_CONTEXTS
 
 // ---------------------------------------------------------------------------
 // Typed error & HRESULT mapping
@@ -191,6 +204,18 @@ fn err_from_cubin(e: cubin_metal.CubinError) -> ExtrasError {
             .InvalidArg { message: e.message() }
         .UnsupportedSass { .. } | .UnsupportedCompression { .. } | .Unsupported { .. } =>
             .Unsupported { message: e.message() }
+    }
+}
+
+fn err_from_dlss45(e: dlss45_metal.Dlss45Error) -> ExtrasError {
+    match e {
+        .InvalidPe { .. } | .InvalidWeight { .. } | .InvalidArgument { .. } =>
+            .InvalidArg { message: e.message() }
+        .Destroyed { .. } => .InvalidCall { message: e.message() }
+        .Overflow { .. } => .Overflow { message: e.message() }
+        .MissingModel { .. } | .Unavailable { .. } | .UnsupportedPrecision { .. } =>
+            .Unsupported { message: e.message() }
+        .Metal { .. } => .Failed { message: e.message() }
     }
 }
 

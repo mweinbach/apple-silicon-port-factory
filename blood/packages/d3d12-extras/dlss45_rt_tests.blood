@@ -1,0 +1,901 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Unit and live Metal 4 GPU tests for `d3d12_extras` `dlss45_rt.blood`.
+///
+/// Covers format/dimension/reactive predicates, `Dlss45ScratchCache` slot
+/// separation / reuse / LRU eviction / `reclaim_retired` / idempotent destroy,
+/// honest `.Ok(false)` rejections (non-2D, 2DMS, out-of-bounds origins,
+/// unwritable output, null IDs, closed and copy command lists), and live Metal 4
+/// GPU execution across direct UAV, RT-only scratch output with subrect origin,
+/// `D32_FLOAT_S8X24_UINT` and `R32G8X24_TYPELESS` depth views, `R32_FLOAT`
+/// non-depth view, LDR sRGB unwrap (`RGBA8Unorm_sRGB` and `BGRA8Unorm_sRGB`),
+/// aliased input/output, odd dimensions, display-resolution motion vectors,
+/// optional exposure and reactive masks (both supported and ignored formats),
+/// all 5 non-`ShaderRead` input scratch staging slots, and multi-mip view
+/// creation with default zero extents.
+namespace d3d12_extras
+
+// Common DXGI_FORMAT numeric constants for test resources.
+priv const DL45_DXGI_RGBA16_FLOAT: u32 = 10u32
+priv const DL45_DXGI_R32G8X24_TYPELESS: u32 = 19u32
+priv const DL45_DXGI_D32_FLOAT_S8X24_UINT: u32 = 20u32
+priv const DL45_DXGI_RGBA8_UNORM: u32 = 28u32
+priv const DL45_DXGI_RGBA8_UNORM_SRGB: u32 = 29u32
+priv const DL45_DXGI_RG16_FLOAT: u32 = 34u32
+priv const DL45_DXGI_D32_FLOAT: u32 = 40u32
+priv const DL45_DXGI_R32_FLOAT: u32 = 41u32
+priv const DL45_DXGI_R32_UINT: u32 = 42u32
+priv const DL45_DXGI_R16_FLOAT: u32 = 54u32
+priv const DL45_DXGI_R8_UNORM: u32 = 61u32
+priv const DL45_DXGI_RGB9E5_SHAREDEXP: u32 = 67u32
+priv const DL45_DXGI_BGRA8_UNORM_SRGB: u32 = 91u32
+
+// ---------------------------------------------------------------------------
+// Local helpers (prefixed `dl45_` to avoid collisions inside `d3d12_extras`)
+// ---------------------------------------------------------------------------
+
+priv fn dl45_open_ctx() -> (d3d12_resources.D3d12Device, d3d12_cmdlist.CmdRuntime)
+    needs { port_metal4.Metal4Ffi }
+    fails { ExtrasError }
+{
+    let dev = try { d3d12_resources.D3d12Device.open()? } catch { e => fail err_from_resource(e) }
+    (dev, d3d12_cmdlist.CmdRuntime.new())
+}
+
+priv fn dl45_destroy_engine(
+    mut engine: dlss45_metal.Engine,
+    dev: d3d12_resources.D3d12Device,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if !dev.is_destroyed() {
+        if (try dev.core()) is .Ok(core) {
+            engine.destroy(core)
+        }
+    }
+}
+
+priv fn dl45_mk_synth_engine(
+    dev: d3d12_resources.D3d12Device,
+) -> dlss45_metal.Engine needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    let wm = dlss45_metal.synthetic_weights(.M, 7u64)
+    let wl = dlss45_metal.synthetic_weights(.L, 9u64)
+    let core = try { dev.core()? } catch { e => fail err_from_resource(e) }
+    try { dlss45_metal.Engine.from_weights(core, .Some(wm), .Some(wl), .Auto, .Auto)? } catch {
+        e => fail err_from_dlss45(e)
+    }
+}
+
+priv fn dl45_mk_tex2d(
+    mut dev: d3d12_resources.D3d12Device,
+    fmt: u32,
+    w: u32,
+    h: u32,
+    mips: u16,
+    samples: u32,
+    flags: u32,
+    label: str,
+) -> d3d12_resources.ResourceId needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    let desc = d3d12_resources.texture_2d_desc(fmt, w, h, mips, 1u16, samples, flags)
+    try {
+        dev.create_committed_resource(
+            d3d12_resources.heap_props_default(),
+            d3d12_resources.HEAP_FLAG_NONE,
+            desc,
+            d3d12_resources.STATE_COMMON,
+            .None,
+            label,
+        )?
+    } catch {
+        e => fail err_from_resource(e)
+    }
+}
+
+priv fn dl45_mk_readback(
+    mut dev: d3d12_resources.D3d12Device,
+    bytes: u64,
+    label: str,
+) -> d3d12_resources.ResourceId needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    try {
+        dev.create_committed_resource(
+            d3d12_resources.heap_props_readback(),
+            d3d12_resources.HEAP_FLAG_NONE,
+            d3d12_resources.buffer_desc(bytes, d3d12_types.RESOURCE_FLAG_NONE),
+            d3d12_resources.STATE_COPY_DEST,
+            .None,
+            label,
+        )?
+    } catch {
+        e => fail err_from_resource(e)
+    }
+}
+
+priv fn dl45_row_pitch(w: u32, bpp: u32) -> u32 {
+    let raw = w.to_u64() * bpp.to_u64()
+    (((raw + 255u64) / 256u64) * 256u64).to_u32()
+}
+
+priv fn dl45_copy_tex_to_rb(
+    dev: d3d12_resources.D3d12Device,
+    mut cmd_rt: d3d12_cmdlist.CmdRuntime,
+    cl: d3d12_cmdlist.CmdListId,
+    tex: d3d12_resources.ResourceId,
+    rb: d3d12_resources.ResourceId,
+    fmt: u32,
+    w: u32,
+    h: u32,
+    bpp: u32,
+) -> u32 needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let pitch = dl45_row_pitch(w, bpp)
+    let fp = d3d12_types.PlacedFootprint {
+        offset: 0u64
+        format: fmt
+        width: w
+        height: h
+        depth: 1u32
+        row_pitch: pitch
+        pad: 0u32
+    }
+    try {
+        cmd_rt.copy_texture_region(
+            dev,
+            cl,
+            d3d12_cmdlist.TextureCopyLocation.footprint(rb, fp),
+            0u32,
+            0u32,
+            0u32,
+            d3d12_cmdlist.TextureCopyLocation.subresource(tex, 0u32),
+            .None,
+        )?
+    } catch {
+        e => fail err_from_cmd(e)
+    }
+    pitch
+}
+
+priv fn dl45_submit_wait_reset(
+    mut dev: d3d12_resources.D3d12Device,
+    mut cmd_rt: d3d12_cmdlist.CmdRuntime,
+    q: d3d12_cmdlist.QueueId,
+    alloc: d3d12_cmdlist.AllocatorId,
+    cl: d3d12_cmdlist.CmdListId,
+    fence: d3d12_resources.FenceId,
+    mut fence_val: u64,
+    reopen: bool,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    fence_val += 1u64
+    let target = fence_val
+    try { cmd_rt.close_command_list(dev, cl)? } catch { e => fail err_from_cmd(e) }
+    try { cmd_rt.execute_command_lists(mut dev, q, [cl])? } catch { e => fail err_from_cmd(e) }
+    try { cmd_rt.queue_signal(dev, q, fence, target)? } catch { e => fail err_from_cmd(e) }
+    try { dev.fence_wait_forever(fence, target)? } catch { e => fail err_from_resource(e) }
+    if reopen {
+        try { cmd_rt.reset_command_allocator(dev, alloc)? } catch { e => fail err_from_cmd(e) }
+        try { cmd_rt.reset_command_list(dev, cl, alloc, .None)? } catch { e => fail err_from_cmd(e) }
+    }
+}
+
+priv fn dl45_read_rb(
+    dev: d3d12_resources.D3d12Device,
+    rb: d3d12_resources.ResourceId,
+    bytes: u64,
+) -> Vec<u8> needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let out = make_zero_vec(bytes)
+    try { dev.read_buffer(rb, 0u64, mut out)? } catch { e => fail err_from_resource(e) }
+    out
+}
+
+priv fn dl45_rgba16f_pixel(raw: [u8], pitch: u32, x: u32, y: u32) -> (f32, f32, f32) {
+    let off = y.to_u64() * pitch.to_u64() + x.to_u64() * 8u64
+    let r = dlss45_metal.f16_to_f32(std.bytes.load_u16_le(raw, off))
+    let g = dlss45_metal.f16_to_f32(std.bytes.load_u16_le(raw, off + 2u64))
+    let b = dlss45_metal.f16_to_f32(std.bytes.load_u16_le(raw, off + 4u64))
+    (r, g, b)
+}
+
+priv fn dl45_check_rgba16f_rect(
+    raw: [u8],
+    pitch: u32,
+    x0: u32,
+    y0: u32,
+    w: u32,
+    h: u32,
+) -> (bool, u64) {
+    let finite = true
+    let nonzero: u64 = 0u64
+    for dy in 0u32..h {
+        let y = y0 + dy
+        for dx in 0u32..w {
+            let (r, g, b) = dl45_rgba16f_pixel(raw, pitch, x0 + dx, y)
+            if !(std.f32.is_finite(r) && std.f32.is_finite(g) && std.f32.is_finite(b)) {
+                finite = false
+            }
+            if r + g + b > 0.01f32 {
+                nonzero += 1u64
+            }
+        }
+    }
+    (finite, nonzero)
+}
+
+priv fn dl45_count_rgba8_nonzero(raw: [u8], pitch: u32, w: u32, h: u32) -> u64 {
+    let nonzero: u64 = 0u64
+    for y in 0u32..h {
+        for x in 0u32..w {
+            let off = y.to_u64() * pitch.to_u64() + x.to_u64() * 4u64
+            let sum = raw[off].to_u32() + raw[off + 1u64].to_u32() + raw[off + 2u64].to_u32()
+            if sum > 2u32 {
+                nonzero += 1u64
+            }
+        }
+    }
+    nonzero
+}
+
+priv fn dl45_clear_rt(
+    mut dev: d3d12_resources.D3d12Device,
+    mut cmd_rt: d3d12_cmdlist.CmdRuntime,
+    cl: d3d12_cmdlist.CmdListId,
+    rtv_heap: d3d12_resources.DescHeapId,
+    slot: u32,
+    tex: d3d12_resources.ResourceId,
+    color: [f32; 4],
+    rects: [d3d12_types.Rect],
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let h = try { dev.get_desc_heap(rtv_heap)?.cpu_handle(slot)? } catch { e => fail err_from_resource(e) }
+    try { dev.create_rtv(.Some(tex), .None, h)? } catch { e => fail err_from_resource(e) }
+    try { cmd_rt.clear_render_target_view(dev, cl, h, color, rects)? } catch { e => fail err_from_cmd(e) }
+}
+
+priv fn dl45_clear_ds(
+    mut dev: d3d12_resources.D3d12Device,
+    mut cmd_rt: d3d12_cmdlist.CmdRuntime,
+    cl: d3d12_cmdlist.CmdListId,
+    dsv_heap: d3d12_resources.DescHeapId,
+    slot: u32,
+    tex: d3d12_resources.ResourceId,
+    fmt_override: Option<u32>,
+    depth: f32,
+    clear_stencil: bool,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let h = try { dev.get_desc_heap(dsv_heap)?.cpu_handle(slot)? } catch { e => fail err_from_resource(e) }
+    let dsv_desc: Option<d3d12_resources.DsvDesc> = match fmt_override {
+        .Some(fmt) => .Some(d3d12_resources.DsvDesc {
+            format: fmt
+            view_dimension: d3d12_resources.DSV_DIM_TEXTURE2D
+            flags: d3d12_resources.DSV_FLAG_NONE
+            mip_slice: 0u32
+            first_slice: 0u32
+            slice_count: 1u32
+        })
+        .None => .None
+    }
+    try { dev.create_dsv(.Some(tex), dsv_desc, h)? } catch { e => fail err_from_resource(e) }
+    let cflags = if clear_stencil {
+        d3d12_cmdlist.CLEAR_FLAG_DEPTH | d3d12_cmdlist.CLEAR_FLAG_STENCIL
+    } else {
+        d3d12_cmdlist.CLEAR_FLAG_DEPTH
+    }
+    try { cmd_rt.clear_depth_stencil_view(dev, cl, h, cflags, depth, 0u8, [])? } catch { e => fail err_from_cmd(e) }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Pure format predicates, dimensions, sRGB unwrap, and reactive sizing
+// ---------------------------------------------------------------------------
+
+test "dlss45_rt format predicates dimensions srgb unwrap and reactive sizing" {
+    assert DLSS45_PARAMS_BYTES == 1664u64
+    assert DLSS45_PARAM_STRIDE == 256u64
+    assert DLSS45_MAX_CONTEXTS == 8u64
+    assert DLSS45_MAX_SCRATCH_CACHE == 16u64
+    assert DLSS45_MAX_TEXTURE_DIM == 16384u32
+    assert DLSS45_SCRATCH_SLOT_OUTPUT == 0u8
+    assert DLSS45_SCRATCH_SLOT_COLOR == 1u8
+    assert DLSS45_SCRATCH_SLOT_DEPTH == 2u8
+    assert DLSS45_SCRATCH_SLOT_MOTION == 3u8
+    assert DLSS45_SCRATCH_SLOT_REACTIVE == 4u8
+    assert DLSS45_SCRATCH_SLOT_EXPOSURE == 7u8
+    assert DLSS45_PIXEL_FORMAT_BGR10A2_UNORM == 94u32
+
+    // Dimension bounds including `3/2x` `hi` rounding after even-rounding output.
+    assert dlss45_dims_supported(1u32, 1u32, 1u32, 1u32)
+    assert dlss45_dims_supported(16384u32, 16384u32, 10922u32, 10922u32)
+    assert !dlss45_dims_supported(64u32, 64u32, 10923u32, 64u32)
+    assert !dlss45_dims_supported(64u32, 64u32, 64u32, 10924u32)
+    assert !dlss45_dims_supported(16385u32, 64u32, 64u32, 64u32)
+    assert !dlss45_dims_supported(0u32, 64u32, 64u32, 64u32)
+    assert !dlss45_dims_supported(64u32, 0u32, 64u32, 64u32)
+    assert !dlss45_dims_supported(64u32, 64u32, 0u32, 64u32)
+    assert !dlss45_dims_supported(64u32, 64u32, 64u32, 0u32)
+    assert !dlss45_dims_supported(std.u32.MAX, 64u32, std.u32.MAX, 64u32)
+
+    // sRGB unwrap.
+    assert dlss45_unwrap_srgb_format(d3d12_types.PIXEL_FORMAT_RGBA8_UNORM_SRGB) == (d3d12_types.PIXEL_FORMAT_RGBA8_UNORM, true)
+    assert dlss45_unwrap_srgb_format(d3d12_types.PIXEL_FORMAT_BGRA8_UNORM_SRGB) == (d3d12_types.PIXEL_FORMAT_BGRA8_UNORM, true)
+    assert dlss45_unwrap_srgb_format(d3d12_types.PIXEL_FORMAT_RGBA8_UNORM) == (d3d12_types.PIXEL_FORMAT_RGBA8_UNORM, false)
+    assert dlss45_unwrap_srgb_format(d3d12_types.PIXEL_FORMAT_RGBA16_FLOAT) == (d3d12_types.PIXEL_FORMAT_RGBA16_FLOAT, false)
+
+    // HDR inference.
+    assert dlss45_infer_is_hdr(d3d12_types.PIXEL_FORMAT_RGBA16_FLOAT)
+    assert dlss45_infer_is_hdr(d3d12_types.PIXEL_FORMAT_RGBA32_FLOAT)
+    assert dlss45_infer_is_hdr(d3d12_types.PIXEL_FORMAT_RG11B10_FLOAT)
+    assert dlss45_infer_is_hdr(d3d12_types.PIXEL_FORMAT_RGB9E5_FLOAT)
+    assert !dlss45_infer_is_hdr(d3d12_types.PIXEL_FORMAT_RGBA8_UNORM)
+    assert !dlss45_infer_is_hdr(d3d12_types.PIXEL_FORMAT_RGBA8_UNORM_SRGB)
+    assert !dlss45_infer_is_hdr(d3d12_types.PIXEL_FORMAT_BGRA8_UNORM)
+    assert !dlss45_infer_is_hdr(d3d12_types.PIXEL_FORMAT_RGB10A2_UNORM)
+
+    // Depth pixel formats.
+    assert dlss45_is_depth_pixel_format(d3d12_types.PIXEL_FORMAT_DEPTH16_UNORM)
+    assert dlss45_is_depth_pixel_format(d3d12_types.PIXEL_FORMAT_DEPTH32_FLOAT)
+    assert dlss45_is_depth_pixel_format(d3d12_types.PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8)
+    assert !dlss45_is_depth_pixel_format(d3d12_types.PIXEL_FORMAT_R32_FLOAT)
+    assert !dlss45_is_depth_pixel_format(d3d12_types.PIXEL_FORMAT_X32_STENCIL8)
+    assert !dlss45_is_depth_pixel_format(d3d12_types.PIXEL_FORMAT_RGBA16_FLOAT)
+
+    // Writable color formats (all 8).
+    for fmt in [
+        d3d12_types.PIXEL_FORMAT_RGBA16_FLOAT,
+        d3d12_types.PIXEL_FORMAT_RG11B10_FLOAT,
+        d3d12_types.PIXEL_FORMAT_RGBA32_FLOAT,
+        d3d12_types.PIXEL_FORMAT_RGBA8_UNORM,
+        d3d12_types.PIXEL_FORMAT_BGRA8_UNORM,
+        d3d12_types.PIXEL_FORMAT_RGB10A2_UNORM,
+        DLSS45_PIXEL_FORMAT_BGR10A2_UNORM,
+        d3d12_types.PIXEL_FORMAT_RGBA16_UNORM,
+    ] {
+        assert dlss45_is_writable_color_format(fmt)
+    }
+    assert !dlss45_is_writable_color_format(d3d12_types.PIXEL_FORMAT_RGBA8_UNORM_SRGB)
+    assert !dlss45_is_writable_color_format(d3d12_types.PIXEL_FORMAT_BGRA8_UNORM_SRGB)
+    assert !dlss45_is_writable_color_format(d3d12_types.PIXEL_FORMAT_RGB9E5_FLOAT)
+    assert !dlss45_is_writable_color_format(d3d12_types.PIXEL_FORMAT_DEPTH32_FLOAT)
+    assert !dlss45_is_writable_color_format(d3d12_types.PIXEL_FORMAT_R32_UINT)
+
+    // Exposure & reactive formats.
+    for fmt in [
+        d3d12_types.PIXEL_FORMAT_R16_FLOAT,
+        d3d12_types.PIXEL_FORMAT_R32_FLOAT,
+        d3d12_types.PIXEL_FORMAT_RG16_FLOAT,
+        d3d12_types.PIXEL_FORMAT_RG32_FLOAT,
+        d3d12_types.PIXEL_FORMAT_RGBA16_FLOAT,
+        d3d12_types.PIXEL_FORMAT_RGBA32_FLOAT,
+        d3d12_types.PIXEL_FORMAT_RG11B10_FLOAT,
+        d3d12_types.PIXEL_FORMAT_R16_UNORM,
+        d3d12_types.PIXEL_FORMAT_R8_UNORM,
+        d3d12_types.PIXEL_FORMAT_RGBA8_UNORM,
+        d3d12_types.PIXEL_FORMAT_BGRA8_UNORM,
+    ] {
+        assert dlss45_is_readable_exposure_format(fmt)
+    }
+    assert !dlss45_is_readable_exposure_format(d3d12_types.PIXEL_FORMAT_DEPTH32_FLOAT)
+    assert !dlss45_is_readable_exposure_format(d3d12_types.PIXEL_FORMAT_R32_UINT)
+    assert !dlss45_is_readable_exposure_format(d3d12_types.PIXEL_FORMAT_RGBA8_UNORM_SRGB)
+
+    for fmt in [
+        d3d12_types.PIXEL_FORMAT_R8_UNORM,
+        d3d12_types.PIXEL_FORMAT_R16_UNORM,
+        d3d12_types.PIXEL_FORMAT_R16_FLOAT,
+        d3d12_types.PIXEL_FORMAT_R32_FLOAT,
+        d3d12_types.PIXEL_FORMAT_RGBA8_UNORM,
+        d3d12_types.PIXEL_FORMAT_RGBA16_FLOAT,
+    ] {
+        assert dlss45_is_reactive_format_supported(fmt)
+    }
+    assert !dlss45_is_reactive_format_supported(d3d12_types.PIXEL_FORMAT_RG16_FLOAT)
+    assert !dlss45_is_reactive_format_supported(d3d12_types.PIXEL_FORMAT_RGBA32_FLOAT)
+    assert !dlss45_is_reactive_format_supported(d3d12_types.PIXEL_FORMAT_R8_UINT)
+
+    // Reactive size resolution.
+    assert dlss45_select_reactive_size(64u32, 64u32, [0u32, 0u32], 64u32, 64u32, 128u32, 128u32) == .Some([64u32, 64u32])
+    assert dlss45_select_reactive_size(128u32, 128u32, [0u32, 0u32], 64u32, 64u32, 128u32, 128u32) == .Some([128u32, 128u32])
+    assert dlss45_select_reactive_size(96u32, 96u32, [0u32, 0u32], 64u32, 64u32, 128u32, 128u32) == .Some([64u32, 64u32])
+    assert dlss45_select_reactive_size(80u32, 80u32, [16u32, 16u32], 64u32, 64u32, 128u32, 128u32) == .Some([64u32, 64u32])
+    assert dlss45_select_reactive_size(100u32, 100u32, [0u32, 0u32], 128u32, 128u32, 64u32, 64u32) == .Some([64u32, 64u32])
+    assert dlss45_select_reactive_size(32u32, 32u32, [0u32, 0u32], 64u32, 64u32, 128u32, 128u32).is_none()
+    assert dlss45_select_reactive_size(64u32, 64u32, [64u32, 0u32], 64u32, 64u32, 128u32, 128u32).is_none()
+    assert dlss45_select_reactive_size(64u32, 64u32, [0u32, 0u32], 0u32, 64u32, 128u32, 128u32).is_none()
+    assert bridge_selector_inventory().len() == 80u64
+
+    // Error conversion sanity.
+    assert err_from_dlss45(.InvalidArgument { message: "x" }) is .InvalidArg { .. }
+    assert err_from_dlss45(.Destroyed { message: "x" }) is .InvalidCall { .. }
+    assert err_from_dlss45(.Overflow { message: "x" }) is .Overflow { .. }
+    assert err_from_dlss45(.MissingModel { message: "x" }) is .Unsupported { .. }
+    assert err_from_dlss45(.Metal { message: "x" }) is .Failed { .. }
+}
+
+// ---------------------------------------------------------------------------
+// 2. `Dlss45ScratchCache` slot separation, reuse, LRU eviction & destroy
+// ---------------------------------------------------------------------------
+
+test "dlss45_rt scratch cache reuse slot separation eviction and idempotent destroy" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let (dev, cmd_rt) = dl45_open_ctx()?
+        defer dev.destroy()
+        defer cmd_rt.destroy()
+
+        let def_cache = Dlss45ScratchCache.new()
+        assert def_cache.is_empty()
+        assert def_cache.max_entries() == DLSS45_MAX_SCRATCH_CACHE
+        assert def_cache.arg_table().is_null()
+        assert !def_cache.is_destroyed()
+        def_cache.destroy(mut dev)
+        def_cache.destroy(mut dev)
+        assert def_cache.is_destroyed()
+
+        let cache = Dlss45ScratchCache.with_max_entries(2u64)
+        defer cache.destroy(mut dev)
+
+        assert (try cache.alloc_or_get(dev, 0u8, 0u32, 64u32, d3d12_types.PIXEL_FORMAT_RGBA16_FLOAT, port_metal4.TEXTURE_USAGE_SHADER_WRITE))
+            is .Err(.InvalidArg { .. })
+        assert (try cache.alloc_or_get(dev, 0u8, 16385u32, 64u32, d3d12_types.PIXEL_FORMAT_RGBA16_FLOAT, port_metal4.TEXTURE_USAGE_SHADER_WRITE))
+            is .Err(.InvalidArg { .. })
+        assert (try cache.alloc_or_get(dev, 0u8, 64u32, 64u32, d3d12_types.PIXEL_FORMAT_INVALID, port_metal4.TEXTURE_USAGE_SHADER_READ))
+            is .Err(.InvalidArg { .. })
+
+        let t0 = cache.alloc_or_get(dev, DLSS45_SCRATCH_SLOT_OUTPUT, 64u32, 64u32, d3d12_types.PIXEL_FORMAT_RGBA16_FLOAT, port_metal4.TEXTURE_USAGE_SHADER_WRITE)?
+        let t0_again = cache.alloc_or_get(dev, DLSS45_SCRATCH_SLOT_OUTPUT, 64u32, 64u32, d3d12_types.PIXEL_FORMAT_RGBA16_FLOAT, port_metal4.TEXTURE_USAGE_SHADER_WRITE)?
+        assert t0.handle().bits() == t0_again.handle().bits()
+        assert cache.len() == 1u64
+
+        // Distinct slot with identical dimensions, format, and usage must not alias.
+        let t1 = cache.alloc_or_get(dev, DLSS45_SCRATCH_SLOT_COLOR, 64u32, 64u32, d3d12_types.PIXEL_FORMAT_RGBA16_FLOAT, port_metal4.TEXTURE_USAGE_SHADER_WRITE)?
+        assert t1.handle().bits() != t0.handle().bits()
+        assert cache.len() == 2u64
+
+        // Touch `t0` so `t1` becomes LRU, then insert a third distinct entry.
+        let _ = cache.alloc_or_get(dev, DLSS45_SCRATCH_SLOT_OUTPUT, 64u32, 64u32, d3d12_types.PIXEL_FORMAT_RGBA16_FLOAT, port_metal4.TEXTURE_USAGE_SHADER_WRITE)?
+        let t2 = cache.alloc_or_get(dev, DLSS45_SCRATCH_SLOT_DEPTH, 64u32, 64u32, d3d12_types.PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8, port_metal4.TEXTURE_USAGE_SHADER_READ)?
+        assert !t2.is_null()
+        assert cache.len() == 2u64
+        assert cache.retired_count() == 1u64
+
+        // `t0` remained cached.
+        let t0_still = cache.alloc_or_get(dev, DLSS45_SCRATCH_SLOT_OUTPUT, 64u32, 64u32, d3d12_types.PIXEL_FORMAT_RGBA16_FLOAT, port_metal4.TEXTURE_USAGE_SHADER_WRITE)?
+        assert t0_still.handle().bits() == t0.handle().bits()
+        assert cache.retired_count() == 1u64
+
+        cache.reclaim_retired(dev)
+        assert cache.retired_count() == 0u64
+
+        cache.destroy(mut dev)
+        cache.destroy(mut dev)
+        assert cache.is_destroyed()
+        assert cache.is_empty()
+        assert cache.retired_count() == 0u64
+        assert (try cache.alloc_or_get(dev, 0u8, 64u32, 64u32, d3d12_types.PIXEL_FORMAT_RGBA16_FLOAT, port_metal4.TEXTURE_USAGE_SHADER_WRITE))
+            is .Err(.InvalidCall { .. })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Rejections: non-2D, 2DMS, origins, unwritable, closed/copy/destroyed
+// ---------------------------------------------------------------------------
+
+test "dlss45_rt rejects non-2d 2dms out-of-bounds unwritable and non-open cmdlists" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let (dev, cmd_rt) = dl45_open_ctx()?
+        defer dev.destroy()
+        defer cmd_rt.destroy()
+
+        let cache = Dlss45ScratchCache.new()
+        defer cache.destroy(mut dev)
+        let engine = dl45_mk_synth_engine(dev)?
+        defer dl45_destroy_engine(mut engine, dev)
+
+        let alloc = try { cmd_rt.create_command_allocator(dev, .Direct)? } catch { e => fail err_from_cmd(e) }
+        let cl = try { cmd_rt.create_command_list(dev, .Direct, alloc, .None)? } catch { e => fail err_from_cmd(e) }
+        let copy_alloc = try { cmd_rt.create_command_allocator(dev, .Copy)? } catch { e => fail err_from_cmd(e) }
+        let copy_cl = try { cmd_rt.create_command_list(dev, .Copy, copy_alloc, .None)? } catch { e => fail err_from_cmd(e) }
+
+        let rt_f = d3d12_types.RESOURCE_FLAG_ALLOW_RENDER_TARGET
+        let uav_f = d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+        let ds_f = d3d12_types.RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+
+        let color = dl45_mk_tex2d(mut dev, DL45_DXGI_RGBA16_FLOAT, 64u32, 64u32, 1u16, 1u32, rt_f, "r_c")?
+        let depth = dl45_mk_tex2d(mut dev, DL45_DXGI_D32_FLOAT, 64u32, 64u32, 1u16, 1u32, ds_f, "r_d")?
+        let motion = dl45_mk_tex2d(mut dev, DL45_DXGI_RG16_FLOAT, 64u32, 64u32, 1u16, 1u32, rt_f, "r_m")?
+        let out = dl45_mk_tex2d(mut dev, DL45_DXGI_RGBA16_FLOAT, 128u32, 128u32, 1u16, 1u32, uav_f, "r_o")?
+        let out_u32 = dl45_mk_tex2d(mut dev, DL45_DXGI_R32_UINT, 128u32, 128u32, 1u16, 1u32, uav_f, "r_ou32")?
+        let out_9e5 = dl45_mk_tex2d(mut dev, DL45_DXGI_RGB9E5_SHAREDEXP, 128u32, 128u32, 1u16, 1u32, 0u32, "r_o9e5")?
+        let buf = dl45_mk_readback(mut dev, 4096u64, "r_buf")?
+        let tex1d = try {
+            dev.create_committed_resource(
+                d3d12_resources.heap_props_default(),
+                d3d12_resources.HEAP_FLAG_NONE,
+                d3d12_resources.texture_1d_desc(DL45_DXGI_RGBA16_FLOAT, 64u32, 1u16, 1u16, 0u32),
+                d3d12_resources.STATE_COMMON,
+                .None,
+                "r_1d",
+            )?
+        } catch { e => fail err_from_resource(e) }
+        let tex3d = try {
+            dev.create_committed_resource(
+                d3d12_resources.heap_props_default(),
+                d3d12_resources.HEAP_FLAG_NONE,
+                d3d12_resources.texture_3d_desc(DL45_DXGI_RGBA16_FLOAT, 32u32, 32u32, 4u16, 1u16, 0u32),
+                d3d12_resources.STATE_COMMON,
+                .None,
+                "r_3d",
+            )?
+        } catch { e => fail err_from_resource(e) }
+        let tex2dms = dl45_mk_tex2d(mut dev, DL45_DXGI_RGBA16_FLOAT, 64u32, 64u32, 1u16, 4u32, rt_f, "r_ms")?
+
+        let base = Dlss45UpscaleParams.new(out, color, depth, motion, [64u32, 64u32], [128u32, 128u32])
+
+        // Null ResourceId, buffer, 1D, 3D, 2DMS.
+        let p_null = Dlss45UpscaleParams.new(d3d12_resources.ResourceId.null(), color, depth, motion, [64u32, 64u32], [128u32, 128u32])
+        assert !try_upscale_temporal_dlss45(mut engine, mut cache, dev, mut cmd_rt, cl, p_null)?
+        assert !try_upscale_temporal_dlss45(mut engine, mut cache, dev, mut cmd_rt, cl, Dlss45UpscaleParams { color: buf, ..base })?
+        assert !try_upscale_temporal_dlss45(mut engine, mut cache, dev, mut cmd_rt, cl, Dlss45UpscaleParams { color: tex1d, render_size: [64u32, 1u32], ..base })?
+        assert !try_upscale_temporal_dlss45(mut engine, mut cache, dev, mut cmd_rt, cl, Dlss45UpscaleParams { color: tex3d, render_size: [32u32, 32u32], ..base })?
+        assert !try_upscale_temporal_dlss45(mut engine, mut cache, dev, mut cmd_rt, cl, Dlss45UpscaleParams { color: tex2dms, ..base })?
+
+        // Unwritable output formats.
+        assert !try_upscale_temporal_dlss45(mut engine, mut cache, dev, mut cmd_rt, cl, Dlss45UpscaleParams { output: out_u32, ..base })?
+        assert !try_upscale_temporal_dlss45(mut engine, mut cache, dev, mut cmd_rt, cl, Dlss45UpscaleParams { output: out_9e5, ..base })?
+
+        // Out-of-bounds origins / sizes (including u32::MAX overflow and display-res MV mismatch).
+        assert !try_upscale_temporal_dlss45(mut engine, mut cache, dev, mut cmd_rt, cl, Dlss45UpscaleParams { color_origin: [1u32, 0u32], ..base })?
+        assert !try_upscale_temporal_dlss45(mut engine, mut cache, dev, mut cmd_rt, cl, Dlss45UpscaleParams { color_origin: [std.u32.MAX, 0u32], ..base })?
+        assert !try_upscale_temporal_dlss45(mut engine, mut cache, dev, mut cmd_rt, cl, Dlss45UpscaleParams { depth_origin: [0u32, 1u32], ..base })?
+        assert !try_upscale_temporal_dlss45(mut engine, mut cache, dev, mut cmd_rt, cl, Dlss45UpscaleParams { motion_origin: [1u32, 0u32], ..base })?
+        assert !try_upscale_temporal_dlss45(mut engine, mut cache, dev, mut cmd_rt, cl, Dlss45UpscaleParams { output_origin: [1u32, 0u32], ..base })?
+        assert !try_upscale_temporal_dlss45(mut engine, mut cache, dev, mut cmd_rt, cl, Dlss45UpscaleParams { output_resolution_motion_vectors: true, ..base })?
+        assert !try_upscale_temporal_dlss45(mut engine, mut cache, dev, mut cmd_rt, cl, Dlss45UpscaleParams { upscale_size: [10923u32, 128u32], ..base })?
+
+        // Copy command list rejected without poisoning.
+        assert !try_upscale_temporal_dlss45(mut engine, mut cache, dev, mut cmd_rt, copy_cl, base)?
+        let copy_info = try { cmd_rt.cmdlist_info(copy_cl)? } catch { e => fail err_from_cmd(e) }
+        assert !copy_info.has_recorded_error
+        try { cmd_rt.close_command_list(dev, copy_cl)? } catch { e => fail err_from_cmd(e) }
+
+        // Direct command list remains unpoisoned and closes cleanly.
+        let cl_info = try { cmd_rt.cmdlist_info(cl)? } catch { e => fail err_from_cmd(e) }
+        assert !cl_info.has_recorded_error
+        assert cl_info.compute_encoder_count == 0u64
+        try { cmd_rt.close_command_list(dev, cl)? } catch { e => fail err_from_cmd(e) }
+
+        // Closed command list returns `false`.
+        assert !try_upscale_temporal_dlss45(mut engine, mut cache, dev, mut cmd_rt, cl, base)?
+        assert cache.is_empty()
+
+        // Destroyed cache & destroyed engine report `InvalidCall`.
+        cache.destroy(mut dev)
+        assert (try try_upscale_temporal_dlss45(mut engine, mut cache, dev, mut cmd_rt, cl, base))
+            is .Err(.InvalidCall { .. })
+
+        let fresh_cache = Dlss45ScratchCache.new()
+        defer fresh_cache.destroy(mut dev)
+        dl45_destroy_engine(mut engine, dev)
+        assert (try try_upscale_temporal_dlss45(mut engine, mut fresh_cache, dev, mut cmd_rt, cl, base))
+            is .Err(.InvalidCall { .. })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Live Metal 4 GPU end-to-end tests across all runtime paths
+// ---------------------------------------------------------------------------
+
+test "dlss45_rt live GPU direct UAV RT scratch D32S8 sRGB aliasing odd display MV exposure reactive" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let (dev, cmd_rt) = dl45_open_ctx()?
+        defer dev.destroy()
+        defer cmd_rt.destroy()
+
+        let cache = Dlss45ScratchCache.new()
+        defer cache.destroy(mut dev)
+        let engine = dl45_mk_synth_engine(dev)?
+        defer dl45_destroy_engine(mut engine, dev)
+
+        let q = try { cmd_rt.create_command_queue(dev, d3d12_types.CommandQueueDesc.default(), "dl45-q")? } catch {
+            e => fail err_from_cmd(e)
+        }
+        let alloc = try { cmd_rt.create_command_allocator(dev, .Direct)? } catch { e => fail err_from_cmd(e) }
+        let fence = try { dev.create_fence(0u64, 0u32)? } catch { e => fail err_from_resource(e) }
+        let fence_val: u64 = 0u64
+        let cl = try { cmd_rt.create_command_list(dev, .Direct, alloc, .None)? } catch { e => fail err_from_cmd(e) }
+
+        let rtv_heap = try {
+            dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc {
+                heap_type: d3d12_resources.DESC_HEAP_TYPE_RTV
+                num_descriptors: 32u32
+                flags: 0u32
+            }, "dl45-rtv")?
+        } catch { e => fail err_from_resource(e) }
+        let dsv_heap = try {
+            dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc {
+                heap_type: d3d12_resources.DESC_HEAP_TYPE_DSV
+                num_descriptors: 16u32
+                flags: 0u32
+            }, "dl45-dsv")?
+        } catch { e => fail err_from_resource(e) }
+
+        let rt_f = d3d12_types.RESOURCE_FLAG_ALLOW_RENDER_TARGET
+        let uav_f = d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+        let ds_f = d3d12_types.RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+        let deny_f = d3d12_types.RESOURCE_FLAG_DENY_SHADER_RESOURCE
+
+        let color = dl45_mk_tex2d(mut dev, DL45_DXGI_RGBA16_FLOAT, 64u32, 64u32, 1u16, 1u32, rt_f, "c")?
+        let color_mip = dl45_mk_tex2d(mut dev, DL45_DXGI_RGBA16_FLOAT, 64u32, 64u32, 2u16, 1u32, rt_f, "cmip")?
+        let depth_d32 = dl45_mk_tex2d(mut dev, DL45_DXGI_D32_FLOAT, 64u32, 64u32, 1u16, 1u32, ds_f, "d32")?
+        let depth_s8 = dl45_mk_tex2d(mut dev, DL45_DXGI_D32_FLOAT_S8X24_UINT, 64u32, 64u32, 1u16, 1u32, ds_f, "ds8")?
+        let depth_typeless = dl45_mk_tex2d(mut dev, DL45_DXGI_R32G8X24_TYPELESS, 64u32, 64u32, 1u16, 1u32, ds_f, "dtl")?
+        let depth_r32f = dl45_mk_tex2d(mut dev, DL45_DXGI_R32_FLOAT, 64u32, 64u32, 1u16, 1u32, rt_f, "dr32")?
+        let motion = dl45_mk_tex2d(mut dev, DL45_DXGI_RG16_FLOAT, 64u32, 64u32, 1u16, 1u32, rt_f, "mv")?
+        let motion_disp = dl45_mk_tex2d(mut dev, DL45_DXGI_RG16_FLOAT, 128u32, 128u32, 1u16, 1u32, rt_f, "mvd")?
+        let out_uav = dl45_mk_tex2d(mut dev, DL45_DXGI_RGBA16_FLOAT, 128u32, 128u32, 1u16, 1u32, uav_f, "ouav")?
+        let out_rt_sub = dl45_mk_tex2d(mut dev, DL45_DXGI_RGBA16_FLOAT, 144u32, 144u32, 1u16, 1u32, rt_f, "ortsub")?
+        let alias_rw = dl45_mk_tex2d(mut dev, DL45_DXGI_RGBA16_FLOAT, 64u32, 64u32, 1u16, 1u32, rt_f | uav_f, "alias")?
+        let color_ldr = dl45_mk_tex2d(mut dev, DL45_DXGI_RGBA8_UNORM, 64u32, 64u32, 1u16, 1u32, rt_f, "cldr")?
+        let out_ldr_uav = dl45_mk_tex2d(mut dev, DL45_DXGI_RGBA8_UNORM, 128u32, 128u32, 1u16, 1u32, uav_f, "oldr")?
+        let out_srgb = dl45_mk_tex2d(mut dev, DL45_DXGI_RGBA8_UNORM_SRGB, 128u32, 128u32, 1u16, 1u32, rt_f, "osrgb")?
+        let out_bgra_srgb = dl45_mk_tex2d(mut dev, DL45_DXGI_BGRA8_UNORM_SRGB, 128u32, 128u32, 1u16, 1u32, rt_f, "obsrgb")?
+        let out_odd = dl45_mk_tex2d(mut dev, DL45_DXGI_RGBA16_FLOAT, 65u32, 67u32, 1u16, 1u32, uav_f, "oodd")?
+        let exp_r32 = dl45_mk_tex2d(mut dev, DL45_DXGI_R32_FLOAT, 1u32, 1u32, 1u16, 1u32, rt_f, "exp")?
+        let exp_bad = dl45_mk_tex2d(mut dev, DL45_DXGI_R32_UINT, 1u32, 1u32, 1u16, 1u32, rt_f, "expbad")?
+        let react_rnd = dl45_mk_tex2d(mut dev, DL45_DXGI_R8_UNORM, 64u32, 64u32, 1u16, 1u32, rt_f, "rrnd")?
+        let react_disp = dl45_mk_tex2d(mut dev, DL45_DXGI_R16_FLOAT, 128u32, 128u32, 1u16, 1u32, rt_f, "rdisp")?
+        let react_bad = dl45_mk_tex2d(mut dev, DL45_DXGI_RG16_FLOAT, 64u32, 64u32, 1u16, 1u32, rt_f, "rbad")?
+
+        // Non-ShaderRead inputs for all 5 staging slots (1, 2, 3, 4, 7).
+        let c_nsr = dl45_mk_tex2d(mut dev, DL45_DXGI_RGBA16_FLOAT, 80u32, 80u32, 1u16, 1u32, rt_f | deny_f, "cnsr")?
+        let d_nsr = dl45_mk_tex2d(mut dev, DL45_DXGI_D32_FLOAT_S8X24_UINT, 64u32, 64u32, 1u16, 1u32, ds_f | deny_f, "dnsr")?
+        let m_nsr = dl45_mk_tex2d(mut dev, DL45_DXGI_RG16_FLOAT, 64u32, 64u32, 1u16, 1u32, rt_f | deny_f, "mnsr")?
+        let r_nsr = dl45_mk_tex2d(mut dev, DL45_DXGI_R8_UNORM, 64u32, 64u32, 1u16, 1u32, rt_f | deny_f, "rnsr")?
+        let e_nsr = dl45_mk_tex2d(mut dev, DL45_DXGI_R32_FLOAT, 1u32, 1u32, 1u16, 1u32, rt_f | deny_f, "ensr")?
+
+        let rb_big = dl45_mk_readback(mut dev, dl45_row_pitch(144u32, 8u32).to_u64() * 144u64, "rb_big")?
+
+        // Populate inputs via D3D12 clears (also exercises pending-clear flush & barriers).
+        let left_r = [d3d12_types.Rect { left: 0i32, top: 0i32, right: 32i32, bottom: 64i32 }]
+        let right_r = [d3d12_types.Rect { left: 32i32, top: 0i32, right: 64i32, bottom: 64i32 }]
+        dl45_clear_rt(mut dev, mut cmd_rt, cl, rtv_heap, 0u32, color, [1.6f32, 0.4f32, 0.2f32, 1.0f32], left_r)?
+        dl45_clear_rt(mut dev, mut cmd_rt, cl, rtv_heap, 0u32, color, [0.2f32, 0.6f32, 1.4f32, 1.0f32], right_r)?
+        dl45_clear_rt(mut dev, mut cmd_rt, cl, rtv_heap, 1u32, color_mip, [0.9f32, 0.5f32, 0.3f32, 1.0f32], [])?
+        dl45_clear_rt(mut dev, mut cmd_rt, cl, rtv_heap, 2u32, motion, [0.0f32, 0.0f32, 0.0f32, 0.0f32], [])?
+        dl45_clear_rt(mut dev, mut cmd_rt, cl, rtv_heap, 3u32, motion_disp, [0.0f32, 0.0f32, 0.0f32, 0.0f32], [])?
+        dl45_clear_rt(mut dev, mut cmd_rt, cl, rtv_heap, 4u32, out_rt_sub, [7.0f32, 0.0f32, 0.0f32, 1.0f32], [])?
+        dl45_clear_rt(mut dev, mut cmd_rt, cl, rtv_heap, 5u32, alias_rw, [1.2f32, 0.7f32, 0.3f32, 1.0f32], [])?
+        dl45_clear_rt(mut dev, mut cmd_rt, cl, rtv_heap, 6u32, color_ldr, [0.8f32, 0.4f32, 0.2f32, 1.0f32], [])?
+        dl45_clear_rt(mut dev, mut cmd_rt, cl, rtv_heap, 7u32, exp_r32, [1.0f32, 0.0f32, 0.0f32, 0.0f32], [])?
+        dl45_clear_rt(mut dev, mut cmd_rt, cl, rtv_heap, 8u32, react_rnd, [0.25f32, 0.0f32, 0.0f32, 0.0f32], [])?
+        dl45_clear_rt(mut dev, mut cmd_rt, cl, rtv_heap, 9u32, react_disp, [0.5f32, 0.0f32, 0.0f32, 0.0f32], [])?
+        dl45_clear_rt(mut dev, mut cmd_rt, cl, rtv_heap, 10u32, depth_r32f, [0.5f32, 0.0f32, 0.0f32, 0.0f32], [])?
+        dl45_clear_rt(mut dev, mut cmd_rt, cl, rtv_heap, 11u32, c_nsr, [1.1f32, 0.5f32, 0.25f32, 1.0f32], [])?
+        dl45_clear_rt(mut dev, mut cmd_rt, cl, rtv_heap, 12u32, m_nsr, [0.0f32, 0.0f32, 0.0f32, 0.0f32], [])?
+        dl45_clear_rt(mut dev, mut cmd_rt, cl, rtv_heap, 13u32, r_nsr, [0.4f32, 0.0f32, 0.0f32, 0.0f32], [])?
+        dl45_clear_rt(mut dev, mut cmd_rt, cl, rtv_heap, 14u32, e_nsr, [1.0f32, 0.0f32, 0.0f32, 0.0f32], [])?
+        dl45_clear_ds(mut dev, mut cmd_rt, cl, dsv_heap, 0u32, depth_d32, .None, 0.5f32, false)?
+        dl45_clear_ds(mut dev, mut cmd_rt, cl, dsv_heap, 1u32, depth_s8, .None, 0.5f32, true)?
+        dl45_clear_ds(mut dev, mut cmd_rt, cl, dsv_heap, 2u32, depth_typeless, .Some(DL45_DXGI_D32_FLOAT_S8X24_UINT), 0.5f32, true)?
+        dl45_clear_ds(mut dev, mut cmd_rt, cl, dsv_heap, 3u32, d_nsr, .None, 0.5f32, true)?
+
+        // (a) Direct UAV HDR 64x64 -> 128x128 (zero scratch allocations).
+        let p_uav = Dlss45UpscaleParams.new(out_uav, color, depth_d32, motion, [64u32, 64u32], [128u32, 128u32])
+        p_uav.context_id = 0x444C_0001u64
+        p_uav.reset = true
+        p_uav.depth_reversed = true
+        let .Some(i_uav) = try_upscale_temporal_dlss45_detailed(mut engine, mut cache, dev, mut cmd_rt, cl, p_uav)? else {
+            assert false
+            return
+        }
+        assert i_uav.direct_write && !i_uav.srgb_unwrapped && i_uav.depth_is_depth && !i_uav.aliases_input
+        assert i_uav.hdr && i_uav.staged_inputs_mask == 0u8 && i_uav.preset == .M
+        assert cache.is_empty()
+        let pitch_128 = dl45_copy_tex_to_rb(dev, mut cmd_rt, cl, out_uav, rb_big, DL45_DXGI_RGBA16_FLOAT, 128u32, 128u32, 8u32)?
+        dl45_submit_wait_reset(mut dev, mut cmd_rt, q, alloc, cl, fence, mut fence_val, true)?
+        let raw_uav = dl45_read_rb(dev, rb_big, pitch_128.to_u64() * 128u64)?
+        let (fin_uav, nz_uav) = dl45_check_rgba16f_rect(raw_uav, pitch_128, 0u32, 0u32, 128u32, 128u32)
+        assert fin_uav && nz_uav > 1000u64
+
+        // (b) Temporal non-reset frame + RT scratch output w/ subrect origin + D32S8 + typeless D32S8 + R32F depth + Preset L hint.
+        let p_t2 = Dlss45UpscaleParams.new(out_uav, color, depth_s8, motion, [64u32, 64u32], [128u32, 128u32])
+        p_t2.context_id = 0x444C_0001u64
+        p_t2.jitter_offset = [0.25f32, -0.25f32]
+        p_t2.depth_reversed = true
+        let .Some(i_t2) = try_upscale_temporal_dlss45_detailed(mut engine, mut cache, dev, mut cmd_rt, cl, p_t2)? else {
+            assert false
+            return
+        }
+        assert i_t2.direct_write && i_t2.depth_is_depth
+
+        let p_tl = Dlss45UpscaleParams.new(out_uav, color, depth_typeless, motion, [64u32, 64u32], [128u32, 128u32])
+        p_tl.context_id = 0x444C_0002u64
+        p_tl.reset = true
+        let .Some(i_tl) = try_upscale_temporal_dlss45_detailed(mut engine, mut cache, dev, mut cmd_rt, cl, p_tl)? else {
+            assert false
+            return
+        }
+        assert i_tl.depth_is_depth
+
+        let p_r32d = Dlss45UpscaleParams.new(out_uav, color, depth_r32f, motion, [64u32, 64u32], [128u32, 128u32])
+        p_r32d.context_id = 0x444C_0003u64
+        p_r32d.reset = true
+        let .Some(i_r32d) = try_upscale_temporal_dlss45_detailed(mut engine, mut cache, dev, mut cmd_rt, cl, p_r32d)? else {
+            assert false
+            return
+        }
+        assert !i_r32d.depth_is_depth
+
+        let p_rt = Dlss45UpscaleParams.new(out_rt_sub, color, depth_s8, motion, [64u32, 64u32], [128u32, 128u32])
+        p_rt.context_id = 0x444C_0004u64
+        p_rt.output_origin = [8u32, 8u32]
+        p_rt.reset = true
+        p_rt.depth_reversed = true
+        p_rt.render_preset = 12u32
+        let .Some(i_rt) = try_upscale_temporal_dlss45_detailed(mut engine, mut cache, dev, mut cmd_rt, cl, p_rt)? else {
+            assert false
+            return
+        }
+        assert !i_rt.direct_write && !i_rt.srgb_unwrapped && i_rt.depth_is_depth && !i_rt.aliases_input
+        assert i_rt.preset == .L
+        assert cache.len() == 1u64
+        let pitch_144 = dl45_copy_tex_to_rb(dev, mut cmd_rt, cl, out_rt_sub, rb_big, DL45_DXGI_RGBA16_FLOAT, 144u32, 144u32, 8u32)?
+        dl45_submit_wait_reset(mut dev, mut cmd_rt, q, alloc, cl, fence, mut fence_val, true)?
+        let raw_rt = dl45_read_rb(dev, rb_big, pitch_144.to_u64() * 144u64)?
+        let (fin_rt, nz_rt) = dl45_check_rgba16f_rect(raw_rt, pitch_144, 8u32, 8u32, 128u32, 128u32)
+        assert fin_rt && nz_rt > 1000u64
+        let (sr, sg, sb) = dl45_rgba16f_pixel(raw_rt, pitch_144, 0u32, 0u32)
+        assert sr == 7.0f32 && sg == 0.0f32 && sb == 0.0f32
+
+        // (c) LDR sRGB unwrap (`RGBA8_UNORM_SRGB` & `BGRA8_UNORM_SRGB`) + direct LDR UAV.
+        let p_srgb = Dlss45UpscaleParams.new(out_srgb, color_ldr, depth_d32, motion, [64u32, 64u32], [128u32, 128u32])
+        p_srgb.context_id = 0x444C_0005u64
+        p_srgb.reset = true
+        let .Some(i_srgb) = try_upscale_temporal_dlss45_detailed(mut engine, mut cache, dev, mut cmd_rt, cl, p_srgb)? else {
+            assert false
+            return
+        }
+        assert !i_srgb.direct_write && i_srgb.srgb_unwrapped && !i_srgb.hdr
+        assert i_srgb.work_format == d3d12_types.PIXEL_FORMAT_RGBA8_UNORM
+
+        let p_bsrgb = Dlss45UpscaleParams.new(out_bgra_srgb, color_ldr, depth_d32, motion, [64u32, 64u32], [128u32, 128u32])
+        p_bsrgb.context_id = 0x444C_0006u64
+        p_bsrgb.reset = true
+        let .Some(i_bsrgb) = try_upscale_temporal_dlss45_detailed(mut engine, mut cache, dev, mut cmd_rt, cl, p_bsrgb)? else {
+            assert false
+            return
+        }
+        assert !i_bsrgb.direct_write && i_bsrgb.srgb_unwrapped && !i_bsrgb.hdr
+        assert i_bsrgb.work_format == d3d12_types.PIXEL_FORMAT_BGRA8_UNORM
+
+        let p_ldr = Dlss45UpscaleParams.new(out_ldr_uav, color_ldr, depth_d32, motion, [64u32, 64u32], [128u32, 128u32])
+        p_ldr.context_id = 0x444C_0007u64
+        p_ldr.reset = true
+        let .Some(i_ldr) = try_upscale_temporal_dlss45_detailed(mut engine, mut cache, dev, mut cmd_rt, cl, p_ldr)? else {
+            assert false
+            return
+        }
+        assert i_ldr.direct_write && !i_ldr.srgb_unwrapped && !i_ldr.hdr
+
+        let pitch_srgb = dl45_copy_tex_to_rb(dev, mut cmd_rt, cl, out_srgb, rb_big, DL45_DXGI_RGBA8_UNORM_SRGB, 128u32, 128u32, 4u32)?
+        dl45_submit_wait_reset(mut dev, mut cmd_rt, q, alloc, cl, fence, mut fence_val, true)?
+        let raw_srgb = dl45_read_rb(dev, rb_big, pitch_srgb.to_u64() * 128u64)?
+        assert dl45_count_rgba8_nonzero(raw_srgb, pitch_srgb, 128u32, 128u32) > 1000u64
+
+        let pitch_bsrgb = dl45_copy_tex_to_rb(dev, mut cmd_rt, cl, out_bgra_srgb, rb_big, DL45_DXGI_BGRA8_UNORM_SRGB, 128u32, 128u32, 4u32)?
+        dl45_submit_wait_reset(mut dev, mut cmd_rt, q, alloc, cl, fence, mut fence_val, true)?
+        let raw_bsrgb = dl45_read_rb(dev, rb_big, pitch_bsrgb.to_u64() * 128u64)?
+        assert dl45_count_rgba8_nonzero(raw_bsrgb, pitch_bsrgb, 128u32, 128u32) > 1000u64
+
+        // (d) Aliased input/output (`output == color`), 64x64 -> 64x64.
+        let p_alias = Dlss45UpscaleParams.new(alias_rw, alias_rw, depth_d32, motion, [64u32, 64u32], [64u32, 64u32])
+        p_alias.context_id = 0x444C_0008u64
+        p_alias.reset = true
+        let .Some(i_alias) = try_upscale_temporal_dlss45_detailed(mut engine, mut cache, dev, mut cmd_rt, cl, p_alias)? else {
+            assert false
+            return
+        }
+        assert i_alias.aliases_input && !i_alias.direct_write
+        let pitch_64 = dl45_copy_tex_to_rb(dev, mut cmd_rt, cl, alias_rw, rb_big, DL45_DXGI_RGBA16_FLOAT, 64u32, 64u32, 8u32)?
+        dl45_submit_wait_reset(mut dev, mut cmd_rt, q, alloc, cl, fence, mut fence_val, true)?
+        let raw_alias = dl45_read_rb(dev, rb_big, pitch_64.to_u64() * 64u64)?
+        let (fin_alias, nz_alias) = dl45_check_rgba16f_rect(raw_alias, pitch_64, 0u32, 0u32, 64u32, 64u32)
+        assert fin_alias && nz_alias > 500u64
+
+        // (e) Odd dimensions (33x35 -> 65x67).
+        let p_odd = Dlss45UpscaleParams.new(out_odd, color, depth_d32, motion, [33u32, 35u32], [65u32, 67u32])
+        p_odd.context_id = 0x444C_0009u64
+        p_odd.reset = true
+        let .Some(i_odd) = try_upscale_temporal_dlss45_detailed(mut engine, mut cache, dev, mut cmd_rt, cl, p_odd)? else {
+            assert false
+            return
+        }
+        assert i_odd.direct_write && i_odd.out_w == 65u32 && i_odd.out_h == 67u32
+        let pitch_odd = dl45_copy_tex_to_rb(dev, mut cmd_rt, cl, out_odd, rb_big, DL45_DXGI_RGBA16_FLOAT, 65u32, 67u32, 8u32)?
+        dl45_submit_wait_reset(mut dev, mut cmd_rt, q, alloc, cl, fence, mut fence_val, true)?
+        let raw_odd = dl45_read_rb(dev, rb_big, pitch_odd.to_u64() * 67u64)?
+        let (fin_odd, nz_odd) = dl45_check_rgba16f_rect(raw_odd, pitch_odd, 0u32, 0u32, 65u32, 67u32)
+        assert fin_odd && nz_odd > 500u64
+
+        // (f) Display-res motion vectors + optional exposure/reactive (supported & ignored).
+        let p_dmv = Dlss45UpscaleParams.new(out_uav, color, depth_d32, motion_disp, [64u32, 64u32], [128u32, 128u32])
+        p_dmv.context_id = 0x444C_000Au64
+        p_dmv.reset = true
+        p_dmv.output_resolution_motion_vectors = true
+        p_dmv.exposure = .Some(exp_r32)
+        p_dmv.reactive_mask = .Some(react_rnd)
+        let .Some(i_dmv) = try_upscale_temporal_dlss45_detailed(mut engine, mut cache, dev, mut cmd_rt, cl, p_dmv)? else {
+            assert false
+            return
+        }
+        assert i_dmv.used_exposure && i_dmv.used_reactive && i_dmv.reactive_w == 64u32 && i_dmv.reactive_h == 64u32
+
+        let p_rdisp = Dlss45UpscaleParams.new(out_uav, color, depth_d32, motion, [64u32, 64u32], [128u32, 128u32])
+        p_rdisp.context_id = 0x444C_000Bu64
+        p_rdisp.reset = true
+        p_rdisp.reactive_mask = .Some(react_disp)
+        let .Some(i_rdisp) = try_upscale_temporal_dlss45_detailed(mut engine, mut cache, dev, mut cmd_rt, cl, p_rdisp)? else {
+            assert false
+            return
+        }
+        assert i_rdisp.used_reactive && i_rdisp.reactive_w == 128u32 && i_rdisp.reactive_h == 128u32
+
+        let p_ign = Dlss45UpscaleParams.new(out_uav, color, depth_d32, motion, [64u32, 64u32], [128u32, 128u32])
+        p_ign.context_id = 0x444C_000Cu64
+        p_ign.reset = true
+        p_ign.exposure = .Some(exp_bad)
+        p_ign.reactive_mask = .Some(react_bad)
+        let .Some(i_ign) = try_upscale_temporal_dlss45_detailed(mut engine, mut cache, dev, mut cmd_rt, cl, p_ign)? else {
+            assert false
+            return
+        }
+        assert !i_ign.used_exposure && !i_ign.used_reactive
+
+        // (g) All 5 non-ShaderRead input staging slots (color, depth D32S8, motion, reactive, exposure).
+        let p_stage = Dlss45UpscaleParams.new(out_uav, c_nsr, d_nsr, m_nsr, [64u32, 64u32], [128u32, 128u32])
+        p_stage.context_id = 0x444C_000Du64
+        p_stage.color_origin = [8u32, 8u32]
+        p_stage.reset = true
+        p_stage.exposure = .Some(e_nsr)
+        p_stage.reactive_mask = .Some(r_nsr)
+        let all_5 = DLSS45_STAGED_COLOR | DLSS45_STAGED_DEPTH | DLSS45_STAGED_MOTION | DLSS45_STAGED_REACTIVE | DLSS45_STAGED_EXPOSURE
+        let .Some(i_stage) = try_upscale_temporal_dlss45_detailed(mut engine, mut cache, dev, mut cmd_rt, cl, p_stage)? else {
+            assert false
+            return
+        }
+        assert i_stage.staged_inputs_mask == all_5
+        assert i_stage.depth_is_depth && i_stage.used_exposure && i_stage.used_reactive
+        let cache_len_after_stage = cache.len()
+        // Second dispatch with identical staged geometry reuses all 5 scratch textures.
+        let p_stage2 = Dlss45UpscaleParams { reset: false, ..p_stage }
+        assert try_upscale_temporal_dlss45(mut engine, mut cache, dev, mut cmd_rt, cl, p_stage2)?
+        assert cache.len() == cache_len_after_stage
+
+        let pitch_st = dl45_copy_tex_to_rb(dev, mut cmd_rt, cl, out_uav, rb_big, DL45_DXGI_RGBA16_FLOAT, 128u32, 128u32, 8u32)?
+        dl45_submit_wait_reset(mut dev, mut cmd_rt, q, alloc, cl, fence, mut fence_val, true)?
+        let raw_st = dl45_read_rb(dev, rb_big, pitch_st.to_u64() * 128u64)?
+        let (fin_st, nz_st) = dl45_check_rgba16f_rect(raw_st, pitch_st, 0u32, 0u32, 128u32, 128u32)
+        assert fin_st && nz_st > 1000u64
+
+        // (h) Multi-mip input view + default zero render/upscale extents.
+        let p_mip = Dlss45UpscaleParams.new(out_uav, color_mip, depth_d32, motion, [0u32, 0u32], [0u32, 0u32])
+        p_mip.context_id = 0x444C_000Eu64
+        p_mip.reset = true
+        let .Some(i_mip) = try_upscale_temporal_dlss45_detailed(mut engine, mut cache, dev, mut cmd_rt, cl, p_mip)? else {
+            assert false
+            return
+        }
+        assert i_mip.render_w == 64u32 && i_mip.render_h == 64u32 && i_mip.out_w == 128u32 && i_mip.out_h == 128u32
+        let pitch_mip = dl45_copy_tex_to_rb(dev, mut cmd_rt, cl, out_uav, rb_big, DL45_DXGI_RGBA16_FLOAT, 128u32, 128u32, 8u32)?
+        dl45_submit_wait_reset(mut dev, mut cmd_rt, q, alloc, cl, fence, mut fence_val, false)?
+        let raw_mip = dl45_read_rb(dev, rb_big, pitch_mip.to_u64() * 128u64)?
+        let (fin_mip, nz_mip) = dl45_check_rgba16f_rect(raw_mip, pitch_mip, 0u32, 0u32, 128u32, 128u32)
+        assert fin_mip && nz_mip > 1000u64
+
+        // Evict one context and explicitly destroy engine & cache idempotently.
+        let core = try { dev.core()? } catch { e => fail err_from_resource(e) }
+        engine.evict_context(core, 0x444C_0001u64)
+        engine.destroy(core)
+        engine.destroy(core)
+        assert engine.is_destroyed()
+        cache.destroy(mut dev)
+        cache.destroy(mut dev)
+        assert cache.is_destroyed()
+    }
+}
