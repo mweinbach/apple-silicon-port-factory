@@ -64,7 +64,8 @@ priv struct GrabStreamEntry {
 }
 
 priv fn grab_free_item(mut state: MfBState, item: GrabScheduledItem) needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     if item.is_sample {
         com_call_release(mut state, item.sample_va)
@@ -75,7 +76,8 @@ priv fn grab_free_item(mut state: MfBState, item: GrabScheduledItem) needs {
 }
 
 priv fn grab_emit_event(mut state: MfBState, eq: u64, met: u32, hr_status: i32, pv_ptr: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     if eq == 0u64 { return MF_E_SHUTDOWN }
     let g = priv_alloc_zero(mut state, 16u64)
@@ -87,7 +89,8 @@ priv fn grab_emit_event(mut state: MfBState, eq: u64, met: u32, hr_status: i32, 
 }
 
 priv fn grab_abort_pending(mut state: MfBState, items: Vec<GrabScheduledItem>, eq: u64) needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     for item in items {
         if !item.is_sample && eq != 0u64 {
@@ -99,7 +102,8 @@ priv fn grab_abort_pending(mut state: MfBState, items: Vec<GrabScheduledItem>, e
 }
 
 priv fn grab_sink_finalize_if_dead(mut state: MfBState, idx: u64) needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     if !state.grab_sinks[idx].alive { return }
     if state.grab_sinks[idx].refs > 0u32 || state.grab_sinks[idx].pin_count > 0u32 { return }
@@ -135,7 +139,8 @@ priv fn grab_sink_finalize_if_dead(mut state: MfBState, idx: u64) needs {
 }
 
 priv fn grab_maybe_request_next(mut state: MfBState, idx: u64) needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     if !state.grab_sinks[idx].alive || state.grab_sinks[idx].shutdown
         || state.grab_sinks[idx].clock_state != MFCLOCK_STATE_RUNNING
@@ -162,7 +167,7 @@ priv fn grab_invoke_callback(
     data_ptr: u64,
     cur_len: u32,
     sample_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost, win32_rt_base.GuestIo } {
     state.grab_sinks[idx].active_cb_depth += 1u32
     let g_va = priv_alloc_zero(mut state, 16u64)
     let hr = if g_va == 0u64 {
@@ -200,7 +205,7 @@ priv fn grab_deliver_scheduled(
     mut state: MfBState,
     idx: u64,
     item: GrabScheduledItem,
-) needs { port_guest_mem.GuestMemSys, MfBHost } {
+) needs { port_guest_mem.GuestMemSys, MfBHost, win32_rt_base.GuestIo } {
     state.grab_sinks[idx].delivering_scheduled = true
     let cb = state.grab_sinks[idx].callback_va
     let cb2 = state.grab_sinks[idx].callback2_va
@@ -220,8 +225,8 @@ priv fn grab_deliver_scheduled(
                 if lhr < 0i32 {
                     lhr
                 } else {
-                    let dp = port_guest_mem.GuestMemSys.rd_u64(lsc)
-                    let cl = port_guest_mem.GuestMemSys.rd_u32(lsc + 12u64)
+                    let dp = win32_rt_base.rd_u64_io(lsc) ?? 0u64
+                    let cl = win32_rt_base.rd_u32_io(lsc + 12u64) ?? 0u32
                     let r = grab_invoke_callback(
                         mut state, idx, cb, cb2, item.major, item.flags,
                         item.sample_time, item.sample_dur, dp, cl, item.sample_va
@@ -250,7 +255,8 @@ priv fn grab_deliver_scheduled(
 /// Advance the scheduled queue of one sample-grabber sink (`sink_va`).
 /// Returns `true` if a marker or due sample was delivered.
 pub fn pump_grabber_step(mut state: MfBState, sink_va: u64) -> bool needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(idx) = state.grab_sink_by_va.lookup(sink_va) else { return false }
     if !state.grab_sinks[idx].alive || state.grab_sinks[idx].shutdown
@@ -283,13 +289,13 @@ pub fn pump_grabber_step(mut state: MfBState, sink_va: u64) -> bool needs {
             let sc = priv_alloc_zero(mut state, 16u64)
             if sc != 0u64 {
                 let shr = com_call2(mut state, clk, 6u64, 0u64, sc)
-                let cst = port_guest_mem.GuestMemSys.rd_u32(sc)
+                let cst = win32_rt_base.rd_u32_io(sc) ?? 0u32
                 let thr = if shr >= 0i32 && cst == MFCLOCK_STATE_RUNNING {
                     com_call1(mut state, clk, 10u64, sc + 8u64)
                 } else {
                     E_FAIL
                 }
-                let now = port_guest_mem.GuestMemSys.rd_u64(sc + 8u64).cast_signed()
+                let now = (win32_rt_base.rd_u64_io(sc + 8u64) ?? 0u64).cast_signed()
                 priv_free(mut state, sc)
                 if shr >= 0i32 && thr >= 0i32 && cst == MFCLOCK_STATE_RUNNING && now >= front.target_time {
                     due = true
@@ -317,7 +323,8 @@ pub fn pump_grabber_step(mut state: MfBState, sink_va: u64) -> bool needs {
 }
 
 priv fn grab_sink_do_shutdown(mut state: MfBState, idx: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     if state.grab_sinks[idx].shutdown { return S_OK }
     state.grab_sinks[idx].pin_count += 1u32
@@ -363,7 +370,8 @@ priv fn grab_sink_do_shutdown(mut state: MfBState, idx: u64) -> i32 needs {
 }
 
 priv fn grab_sink_qi(mut state: MfBState, base: u64, iid_va: u64, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     if !write_null_out(state, out_va) { return E_POINTER }
     let .Some(idx) = state.grab_sink_by_va.lookup(base) else { return E_INVALIDARG }
@@ -392,7 +400,7 @@ priv fn grab_forward_clock_event(
     clear_pending: bool,
     stream_ev: u32,
     request_sample: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost, win32_rt_base.GuestIo } {
     if state.grab_sinks[idx].shutdown { return MF_E_SHUTDOWN }
     state.grab_sinks[idx].pin_count += 1u32
     state.grab_sinks[idx].clock_state = new_clk_state
@@ -431,7 +439,8 @@ priv fn grab_forward_clock_event(
 }
 
 priv fn dispatch_grab_sink(mut state: MfBState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     let base = a.rcx
     let .Some(idx) = state.grab_sink_by_va.lookup(base) else {
@@ -495,7 +504,7 @@ priv fn dispatch_grab_sink(mut state: MfBState, slot: u64, a: Win64Args) -> u64 
                 let sc = priv_alloc_zero(mut state, 8u64)
                 if sc != 0u64 {
                     if com_call2(mut state, clk, 6u64, 0u64, sc) >= 0i32 {
-                        init_st = port_guest_mem.GuestMemSys.rd_u32(sc)
+                        init_st = win32_rt_base.rd_u32_io(sc) ?? 0u32
                     }
                     priv_free(mut state, sc)
                 }
@@ -545,7 +554,8 @@ priv fn dispatch_grab_sink(mut state: MfBState, slot: u64, a: Win64Args) -> u64 
 }
 
 priv fn dispatch_grab_clock_sink(mut state: MfBState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     if a.rcx < 8u64 {
         return if slot == 1u64 || slot == 2u64 { 0u64 } else { hresult_to_rax(E_INVALIDARG) }
@@ -589,7 +599,8 @@ priv fn dispatch_grab_clock_sink(mut state: MfBState, slot: u64, a: Win64Args) -
 }
 
 priv fn dispatch_grab_shutdown(mut state: MfBState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     if a.rcx < 16u64 {
         return if slot == 1u64 || slot == 2u64 { 0u64 } else { hresult_to_rax(E_INVALIDARG) }
@@ -622,7 +633,8 @@ priv fn dispatch_grab_shutdown(mut state: MfBState, slot: u64, a: Win64Args) -> 
 }
 
 priv fn dispatch_grab_stream(mut state: MfBState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(sidx) = state.grab_stream_by_va.lookup(a.rcx) else {
         return if slot == 1u64 || slot == 2u64 { 0u64 } else { hresult_to_rax(E_INVALIDARG) }
@@ -725,7 +737,8 @@ priv fn dispatch_grab_stream(mut state: MfBState, slot: u64, a: Win64Args) -> u6
 }
 
 priv fn grab_stream_process_sample(mut state: MfBState, idx: u64, sample_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     if sample_va == 0u64 { return E_POINTER }
     state.grab_sinks[idx].pin_count += 1u32
@@ -772,8 +785,8 @@ priv fn grab_stream_process_sample(mut state: MfBState, idx: u64, sample_va: u64
     }
     let lsc = priv_alloc_zero(mut state, 16u64)
     let lock_hr = if lsc == 0u64 { E_OUTOFMEMORY } else { com_call3(mut state, buf, 3u64, lsc, lsc + 8u64, lsc + 12u64) }
-    let data_ptr = if lsc == 0u64 { 0u64 } else { port_guest_mem.GuestMemSys.rd_u64(lsc) }
-    let cur_len = if lsc == 0u64 { 0u32 } else { port_guest_mem.GuestMemSys.rd_u32(lsc + 12u64) }
+    let data_ptr = if lsc == 0u64 { 0u64 } else { win32_rt_base.rd_u64_io(lsc) ?? 0u64 }
+    let cur_len = if lsc == 0u64 { 0u32 } else { win32_rt_base.rd_u32_io(lsc + 12u64) ?? 0u32 }
     priv_free(mut state, lsc)
     if lock_hr < 0i32 {
         com_call_release(mut state, buf)
@@ -795,13 +808,13 @@ priv fn grab_stream_process_sample(mut state: MfBState, idx: u64, sample_va: u64
             let due = false
             if csc != 0u64 {
                 let shr = com_call2(mut state, clk, 6u64, 0u64, csc)
-                let cst = port_guest_mem.GuestMemSys.rd_u32(csc)
+                let cst = win32_rt_base.rd_u32_io(csc) ?? 0u32
                 let thr = if shr >= 0i32 && cst == MFCLOCK_STATE_RUNNING {
                     com_call1(mut state, clk, 10u64, csc + 8u64)
                 } else {
                     E_FAIL
                 }
-                let now = port_guest_mem.GuestMemSys.rd_u64(csc + 8u64).cast_signed()
+                let now = (win32_rt_base.rd_u64_io(csc + 8u64) ?? 0u64).cast_signed()
                 priv_free(mut state, csc)
                 if shr >= 0i32 && thr >= 0i32 && cst == MFCLOCK_STATE_RUNNING && now >= target_time {
                     due = true
@@ -865,7 +878,7 @@ priv fn grab_stream_place_marker(
     idx: u64,
     marker_type: u32,
     pv_context: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost, win32_rt_base.GuestIo } {
     if marker_type > 3u32 { return E_INVALIDARG }
     let has_ctx = pv_context != 0u64
     let pv_copy: u64 = 0u64
@@ -907,7 +920,8 @@ priv fn grab_stream_place_marker(
 }
 
 priv fn dispatch_grab_activate(mut state: MfBState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(idx) = state.grab_act_by_va.lookup(a.rcx) else {
         return if slot == 1u64 || slot == 2u64 { 0u64 } else { hresult_to_rax(E_INVALIDARG) }
@@ -1048,7 +1062,7 @@ pub fn mf_create_sample_grabber_sink_activate(
     media_type_va: u64,
     callback_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     if !write_null_out(state, out_va) { return E_POINTER }
     if media_type_va == 0u64 || callback_va == 0u64 { return E_INVALIDARG }

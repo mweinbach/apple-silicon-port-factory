@@ -48,7 +48,7 @@ pub struct ConfiguredEncoderObj {
     pub shutdown_complete: bool
 }
 
-priv fn copy_property_store_items(mut st: MfCoreState, src: u64, dst: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn copy_property_store_items(mut st: MfCoreState, src: u64, dst: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let count = match com_get_u32(mut st, src, 3u32) {
         .Ok(c) => c
         .Err(hr) => return hr
@@ -58,7 +58,7 @@ priv fn copy_property_store_items(mut st: MfCoreState, src: u64, dst: u64) -> i3
     let val_va = sc + PROPERTYKEY_SIZE
     let err_hr = S_OK
     for i in 0u32..count {
-        let _ = (try port_guest_mem.zero(sc, PROPERTYKEY_SIZE + PROPVARIANT_SIZE)).is_ok()
+        let _ = win32_rt_base.zero_io(sc, PROPERTYKEY_SIZE + PROPVARIANT_SIZE)
         let hr1 = com_call_hr(mut st, src, 4u32, [i.to_u64(), key_va])
         if hr1 < 0 { err_hr = hr1; break }
         let hr2 = com_call_hr(mut st, src, 5u32, [key_va, val_va])
@@ -80,7 +80,7 @@ priv fn new_memory_prop_store(mut st: MfCoreState) -> Result<u64, i32> needs { p
     }
 }
 
-priv fn check_encoder_streams(mut st: MfCoreState, raw: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn check_encoder_streams(mut st: MfCoreState, raw: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let .Some(sc) = scratch_alloc(mut st, 16u64) else { return E_OUTOFMEMORY }
     let hr = com_call_hr(mut st, raw, 4u32, [sc, sc + 4u64])
     let ins = guest_rd_u32(sc) ?? 0u32
@@ -103,7 +103,7 @@ priv fn check_encoder_streams(mut st: MfCoreState, raw: u64) -> i32 needs { port
     S_OK
 }
 
-priv fn set_available_encoder_input(mut st: MfCoreState, raw: u64, target: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn set_available_encoder_input(mut st: MfCoreState, raw: u64, target: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let major = match com_attr_get_guid(mut st, target, MF_MT_MAJOR_TYPE) {
         .Ok(g) => g
         .Err(hr) => return hr
@@ -174,7 +174,7 @@ priv fn set_available_encoder_input(mut st: MfCoreState, raw: u64, target: u64) 
     MF_E_INVALIDMEDIATYPE
 }
 
-priv fn ensure_encoder_input(mut st: MfCoreState, raw: u64, target: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn ensure_encoder_input(mut st: MfCoreState, raw: u64, target: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     match com_get_ptr_1(mut st, raw, 17u32, 0u64) {
         .Ok(cur) => { com_release(mut st, cur); S_OK }
         .Err(hr) => {
@@ -190,7 +190,7 @@ priv fn configure_encoder_mft(
     video: bool,
     target: u64,
     props: u64,
-) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let chr = check_encoder_streams(mut st, raw)
     if chr < 0 { return .Err(chr) }
     let pcnt = match com_get_u32(mut st, props, 3u32) {
@@ -263,7 +263,7 @@ priv fn activate_wm_encoder(
     target: u64,
     props: u64,
     iid: port_bytes.Guid,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     if iid != IID_IUNKNOWN && iid != IID_IMFTRANSFORM && iid != IID_IMFSHUTDOWN && iid != IID_IPROPERTYSTORE {
         return .Err(E_NOINTERFACE)
     }
@@ -335,7 +335,7 @@ priv fn activate_wm_encoder(
 // Shared `IMFActivate` dispatch (36 slots)
 // ---------------------------------------------------------------------------
 
-priv fn dispatch_activate_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn dispatch_activate_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_ACTIVATE) else {
         if slot == 1u32 || slot == 2u32 { return 0u64 }
         return hr_to_rax(E_INVALIDARG)
@@ -442,7 +442,7 @@ priv fn dispatch_activate_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> 
 // `ConfiguredEncoder` dispatch (`IMFTransform` / `IMFShutdown` / `IPropertyStore`)
 // ---------------------------------------------------------------------------
 
-priv fn encoder_qi(mut st: MfCoreState, this_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn encoder_qi(mut st: MfCoreState, this_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 || !writable_guest(st, ppv_va, 8u64) { return E_POINTER }
     write_null_out(ppv_va)
     let .Some(iid) = read_guest_guid(riid_va) else { return E_POINTER }
@@ -463,7 +463,7 @@ priv fn encoder_add_ref(mut st: MfCoreState, this_va: u64) -> u32 {
     } else { 0u32 }
 }
 
-priv fn encoder_release(mut st: MfCoreState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn encoder_release(mut st: MfCoreState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, this_va, KIND_ENCODER) else { return 0u32 }
     let .Some(enc) = st.encoders.remove(e.id) else { return 0u32 }
     if enc.refs > 1u32 { enc.refs -= 1u32; let r = enc.refs; st.encoders.insert(e.id, enc); return r }
@@ -475,7 +475,7 @@ priv fn encoder_release(mut st: MfCoreState, this_va: u64) -> u32 needs { port_g
     0u32
 }
 
-priv fn encoder_shutdown_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn encoder_shutdown_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     if slot == 0u32 { return hr_to_rax(encoder_qi(mut st, a.rcx, a.rdx, a.r8)) }
     if slot == 1u32 { return encoder_add_ref(mut st, a.rcx).to_u64() }
     if slot == 2u32 { return encoder_release(mut st, a.rcx).to_u64() }
@@ -506,7 +506,7 @@ priv fn encoder_shutdown_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u
     hr_to_rax(E_NOTIMPL)
 }
 
-priv fn encoder_prop_store_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn encoder_prop_store_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     if slot == 0u32 { return hr_to_rax(encoder_qi(mut st, a.rcx, a.rdx, a.r8)) }
     if slot == 1u32 { return encoder_add_ref(mut st, a.rcx).to_u64() }
     if slot == 2u32 { return encoder_release(mut st, a.rcx).to_u64() }
@@ -525,7 +525,7 @@ priv fn encoder_prop_store_slot(mut st: MfCoreState, slot: u32, a: Win64Args) ->
     hr_to_rax(hr)
 }
 
-priv fn dispatch_encoder_mft_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn dispatch_encoder_mft_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     if slot == 0u32 { return hr_to_rax(encoder_qi(mut st, a.rcx, a.rdx, a.r8)) }
     if slot == 1u32 { return encoder_add_ref(mut st, a.rcx).to_u64() }
     if slot == 2u32 { return encoder_release(mut st, a.rcx).to_u64() }
@@ -614,7 +614,7 @@ priv fn create_wm_encoder_activate(
     config_va: u64,
     out_va: u64,
     video: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !writable_guest(st, out_va, 8u64) { return E_POINTER }
     write_null_out(out_va)
     if media_type_va == 0u64 || config_va == 0u64 { return E_POINTER }
@@ -682,11 +682,11 @@ priv fn create_wm_encoder_activate(
 }
 
 /// `STDAPI MFCreateWMAEncoderActivate(IMFMediaType *pMediaType, IPropertyStore *pEncodingConfig, IMFActivate **ppActivate);`
-pub fn mf_create_wma_encoder_activate(mut st: MfCoreState, mt: u64, cfg: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+pub fn mf_create_wma_encoder_activate(mut st: MfCoreState, mt: u64, cfg: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     create_wm_encoder_activate(mut st, mt, cfg, out, false)
 }
 
 /// `STDAPI MFCreateWMVEncoderActivate(IMFMediaType *pMediaType, IPropertyStore *pEncodingConfig, IMFActivate **ppActivate);`
-pub fn mf_create_wmv_encoder_activate(mut st: MfCoreState, mt: u64, cfg: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+pub fn mf_create_wmv_encoder_activate(mut st: MfCoreState, mt: u64, cfg: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     create_wm_encoder_activate(mut st, mt, cfg, out, true)
 }

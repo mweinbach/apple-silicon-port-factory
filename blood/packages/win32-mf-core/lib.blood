@@ -241,7 +241,7 @@ pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.Gue
             if a.stack_args_va == 0u64 { return 0u64 }
             let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
             let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
-            guest_rd_u64(va) ?? 0u64
+            (try port_guest_mem.rd_u64(va)).ok() ?? 0u64
         }
     }
 }
@@ -587,7 +587,7 @@ priv fn lookup_com(st: MfCoreState, this_va: u64, expected_kind: u32) -> Option<
 }
 
 /// Return `true` iff `obj_va` is a live own COM view or carries one of our vtable pointers.
-priv fn is_own_com_va(st: MfCoreState, obj_va: u64) -> bool needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn is_own_com_va(st: MfCoreState, obj_va: u64) -> bool needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     if obj_va == 0u64 { return false }
     if st.com_map.contains(obj_va) { return true }
     if st.vtbl_page_va != 0u64 && readable(obj_va, 8u64) {

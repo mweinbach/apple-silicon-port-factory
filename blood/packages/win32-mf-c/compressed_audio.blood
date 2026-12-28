@@ -25,7 +25,7 @@ pub fn detect_audio_framing(
     mut state: MfCState,
     kind: AudioKind,
     mt_va: u64,
-) -> Result<AudioFraming, i32> needs { port_guest_mem.GuestMemSys, MfCHost } {
+) -> Result<AudioFraming, i32> needs { port_guest_mem.GuestMemSys, MfCHost, win32_rt_base.GuestIo } {
     let sub = match get_attr_guid(mut state, mt_va, MF_MT_SUBTYPE) {
         .Ok(g) => g
         .Err(_) => return .Err(MF_E_INVALIDMEDIATYPE)
@@ -41,7 +41,7 @@ pub fn detect_audio_framing(
     if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
     guest_write_guid_raw(scratch, MF_MT_AAC_PAYLOAD_TYPE)
     let hr = com_call_hr(mut state, mt_va, 7u64, [scratch, scratch + 16u64])
-    let payload = port_guest_mem.GuestMemSys.rd_u32(scratch + 16u64)
+    let payload = win32_rt_base.rd_u32_io(scratch + 16u64) ?? 0u32
     if hr < 0i32 && hr != MF_E_ATTRIBUTENOTFOUND {
         priv_free(mut state, scratch)
         return .Err(MF_E_INVALIDMEDIATYPE)
@@ -49,7 +49,7 @@ pub fn detect_audio_framing(
     if hr == MF_E_ATTRIBUTENOTFOUND || payload == 0u32 {
         guest_write_guid_raw(scratch, MF_MT_USER_DATA)
         let shr = com_call_hr(mut state, mt_va, 14u64, [scratch, scratch + 16u64])
-        let size = port_guest_mem.GuestMemSys.rd_u32(scratch + 16u64).to_u64()
+        let size = (win32_rt_base.rd_u32_io(scratch + 16u64) ?? 0u32).to_u64()
         if shr < 0i32 || size < 2u64 || size > 65_535u64 {
             priv_free(mut state, scratch)
             return .Err(MF_E_INVALIDMEDIATYPE)
@@ -66,8 +66,8 @@ pub fn detect_audio_framing(
             return .Err(MF_E_INVALIDMEDIATYPE)
         }
         let asc_off: u64 = if size >= 14u64 { 12u64 } else { 0u64 }
-        let b0 = port_guest_mem.GuestMemSys.rd_u8(buf + asc_off)
-        let b1 = port_guest_mem.GuestMemSys.rd_u8(buf + asc_off + 1u64)
+        let b0 = win32_rt_base.rd_u8_io(buf + asc_off) ?? 0u8
+        let b1 = win32_rt_base.rd_u8_io(buf + asc_off + 1u64) ?? 0u8
         priv_free(mut state, buf)
         let obj_type = b0 >> 3u8
         let freq = ((b0 & 7u8) << 1u8) | (b1 >> 7u8)

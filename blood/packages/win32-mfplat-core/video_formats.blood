@@ -240,7 +240,7 @@ priv fn write_vf_area(mut b: Vec<u8>, off: u64, a0: u32, a1: u32, a2: u32, a3: u
 /// `mfplat.dll!MFInitVideoFormat(pVideoFormat, type)`.
 pub fn mf_init_video_format(
     state: MfplatCoreState, fmt_va: u64, standard: i32
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if fmt_va == 0u64 { return E_INVALIDARG }
     if !can_write(state, fmt_va, VIDEO_FORMAT_SIZE) { return E_POINTER }
     let (w, h, fn_n, fn_d, interlace): (u32, u32, u32, u32, u32) = match standard {
@@ -290,7 +290,7 @@ pub fn mf_init_video_format(
 /// `mfplat.dll!MFInitVideoFormat_RGB(pVideoFormat, dwWidth, dwHeight, D3Dfmt)`.
 pub fn mf_init_video_format_rgb(
     state: MfplatCoreState, fmt_va: u64, width: u32, height: u32, d3d_fmt: u32
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if fmt_va == 0u64 { return E_INVALIDARG }
     if !can_write(state, fmt_va, VIDEO_FORMAT_SIZE) { return E_POINTER }
     let surf = if d3d_fmt == 0u32 { D3DFMT_X8R8G8B8 } else { d3d_fmt }
@@ -321,16 +321,16 @@ pub fn mf_init_video_format_rgb(
 /// `mfplat.dll!MFConvertColorInfoToDXVA(pdwToDXVA, pFromFormat)`.
 pub fn mf_convert_color_info_to_dxva(
     state: MfplatCoreState, dxva_va: u64, fmt_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if dxva_va == 0u64 || fmt_va == 0u64 { return E_POINTER }
     if !can_write(state, dxva_va, 4u64) || !can_read(state, fmt_va, 60u64) { return E_POINTER }
-    let chroma = port_guest_mem.GuestMemSys.rd_u32(fmt_va + 24u64)
-    let interlace = port_guest_mem.GuestMemSys.rd_u32(fmt_va + 28u64)
-    let transfer = port_guest_mem.GuestMemSys.rd_u32(fmt_va + 32u64)
-    let primaries = port_guest_mem.GuestMemSys.rd_u32(fmt_va + 36u64)
-    let matrix = port_guest_mem.GuestMemSys.rd_u32(fmt_va + 40u64)
-    let lighting = port_guest_mem.GuestMemSys.rd_u32(fmt_va + 44u64)
-    let nominal = port_guest_mem.GuestMemSys.rd_u32(fmt_va + 56u64)
+    let chroma = win32_rt_base.rd_u32_io(fmt_va + 24u64) ?? 0u32
+    let interlace = win32_rt_base.rd_u32_io(fmt_va + 28u64) ?? 0u32
+    let transfer = win32_rt_base.rd_u32_io(fmt_va + 32u64) ?? 0u32
+    let primaries = win32_rt_base.rd_u32_io(fmt_va + 36u64) ?? 0u32
+    let matrix = win32_rt_base.rd_u32_io(fmt_va + 40u64) ?? 0u32
+    let lighting = win32_rt_base.rd_u32_io(fmt_va + 44u64) ?? 0u32
+    let nominal = win32_rt_base.rd_u32_io(fmt_va + 56u64) ?? 0u32
     let sample = if interlace == 7u32 { 3u32 } else { interlace & 0xFFu32 }
     let color = sample
         | ((chroma & 0xFu32) << 8u32)
@@ -346,7 +346,7 @@ pub fn mf_convert_color_info_to_dxva(
 /// `mfplat.dll!MFConvertColorInfoFromDXVA(pToFormat, dwFromDXVA)`.
 pub fn mf_convert_color_info_from_dxva(
     state: MfplatCoreState, fmt_va: u64, dxva: u32
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if fmt_va == 0u64 { return E_POINTER }
     if !can_write(state, fmt_va, 60u64) { return E_POINTER }
     let _ = guest_wr_u32(fmt_va + 24u64, (dxva >> 8u32) & 0xFu32)
@@ -361,7 +361,7 @@ pub fn mf_convert_color_info_from_dxva(
 /// `mfplat.dll!MFGetUncompressedVideoFormat(pVideoFormat)`.
 pub fn mf_get_uncompressed_video_format(
     state: MfplatCoreState, fmt_va: u64
-) -> u32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if fmt_va == 0u64 { return 0u32 }
     let .Some(sub) = checked_read_guid(state, fmt_va + 120u64) else { return 0u32 }
     if is_uncompressed_video_fmt(sub) { sub.d1 } else { 0u32 }
@@ -415,7 +415,7 @@ priv fn f32_bits_to_f16(bits: u32) -> u16 {
 /// `mfplat.dll!MFConvertFromFP16Array(pDest, pSrc, dwCount)`.
 pub fn mf_convert_from_fp16_array(
     state: MfplatCoreState, dst_va: u64, src_va: u64, count: u32
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if dst_va == 0u64 || src_va == 0u64 { return E_POINTER }
     let n = count.to_u64()
     if checked_add64(dst_va, n * 4u64).is_none() || checked_add64(src_va, n * 2u64).is_none() {
@@ -425,13 +425,13 @@ pub fn mf_convert_from_fp16_array(
     if !can_write(state, dst_va, n * 4u64) || !can_read(state, src_va, n * 2u64) { return E_POINTER }
     let split = min_u64(sat_sub64(src_va, dst_va) / 2u64, n)
     for i in 0u64..split {
-        let h = port_guest_mem.GuestMemSys.rd_u16(src_va + i * 2u64)
+        let h = win32_rt_base.rd_u16_io(src_va + i * 2u64) ?? 0u16
         let _ = guest_wr_u32(dst_va + i * 4u64, f16_to_f32_bits(h))
     }
     let j = n
     while j > split {
         j -= 1u64
-        let h = port_guest_mem.GuestMemSys.rd_u16(src_va + j * 2u64)
+        let h = win32_rt_base.rd_u16_io(src_va + j * 2u64) ?? 0u16
         let _ = guest_wr_u32(dst_va + j * 4u64, f16_to_f32_bits(h))
     }
     S_OK
@@ -440,7 +440,7 @@ pub fn mf_convert_from_fp16_array(
 /// `mfplat.dll!MFConvertToFP16Array(pDest, pSrc, dwCount)`.
 pub fn mf_convert_to_fp16_array(
     state: MfplatCoreState, dst_va: u64, src_va: u64, count: u32
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if dst_va == 0u64 || src_va == 0u64 { return E_POINTER }
     let n = count.to_u64()
     if checked_add64(dst_va, n * 2u64).is_none() || checked_add64(src_va, n * 4u64).is_none() {
@@ -453,11 +453,11 @@ pub fn mf_convert_to_fp16_array(
     let j = split
     while j > 0u64 {
         j -= 1u64
-        let f = port_guest_mem.GuestMemSys.rd_u32(src_va + j * 4u64)
+        let f = win32_rt_base.rd_u32_io(src_va + j * 4u64) ?? 0u32
         let _ = guest_wr_u16(dst_va + j * 2u64, f32_bits_to_f16(f))
     }
     for i in split..n {
-        let f = port_guest_mem.GuestMemSys.rd_u32(src_va + i * 4u64)
+        let f = win32_rt_base.rd_u32_io(src_va + i * 4u64) ?? 0u32
         let _ = guest_wr_u16(dst_va + i * 2u64, f32_bits_to_f16(f))
     }
     S_OK
@@ -469,19 +469,19 @@ pub fn mf_convert_to_fp16_array(
 
 priv fn mt_get_u32(
     mut state: MfplatCoreState, mt_va: u64, key: Guid
-) -> Option<u32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let sc = alloc_scratch(mut state, 20u64)
     if sc == 0u64 { return .None }
     let _ = checked_write_guid(state, sc, key)
     let hr = call_com2(mut state, mt_va, 7u64, sc, sc + 16u64)
-    let v = port_guest_mem.GuestMemSys.rd_u32(sc + 16u64)
+    let v = win32_rt_base.rd_u32_io(sc + 16u64) ?? 0u32
     free_scratch(mut state, sc)
     if hr >= 0i32 { .Some(v) } else { .None }
 }
 
 priv fn mt_has_item(
     mut state: MfplatCoreState, mt_va: u64, key: Guid
-) -> bool needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let sc = alloc_scratch(mut state, 16u64)
     if sc == 0u64 { return false }
     let _ = checked_write_guid(state, sc, key)
@@ -492,7 +492,7 @@ priv fn mt_has_item(
 
 priv fn mt_set_u32(
     mut state: MfplatCoreState, mt_va: u64, key: Guid, val: u32, mut hr: i32
-) needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if hr < 0i32 { return }
     let sc = alloc_scratch(mut state, 16u64)
     if sc == 0u64 {
@@ -506,7 +506,7 @@ priv fn mt_set_u32(
 
 priv fn mt_set_u64_pair(
     mut state: MfplatCoreState, mt_va: u64, key: Guid, hi: u32, lo: u32, mut hr: i32
-) needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if hr < 0i32 { return }
     let sc = alloc_scratch(mut state, 16u64)
     if sc == 0u64 {
@@ -521,7 +521,7 @@ priv fn mt_set_u64_pair(
 
 priv fn mt_set_guid(
     mut state: MfplatCoreState, mt_va: u64, key: Guid, val: Guid, mut hr: i32
-) needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if hr < 0i32 { return }
     let sc = alloc_scratch(mut state, 32u64)
     if sc == 0u64 {
@@ -536,7 +536,7 @@ priv fn mt_set_guid(
 
 priv fn mt_set_blob_va(
     mut state: MfplatCoreState, mt_va: u64, key: Guid, data_va: u64, len: u32, mut hr: i32
-) needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if hr < 0i32 { return }
     let sc = alloc_scratch(mut state, 16u64)
     if sc == 0u64 {
@@ -550,7 +550,7 @@ priv fn mt_set_blob_va(
 
 priv fn mt_set_blob_slice(
     mut state: MfplatCoreState, mt_va: u64, key: Guid, data: [u8], mut hr: i32
-) needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if hr < 0i32 { return }
     let len = data.len()
     let sc = alloc_scratch(mut state, 16u64 + len)
@@ -566,7 +566,7 @@ priv fn mt_set_blob_slice(
 
 priv fn mt_read_guid_attr(
     mut state: MfplatCoreState, mt_va: u64, key: Guid
-) -> Result<Guid, i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> Result<Guid, i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let sc = alloc_scratch(mut state, 32u64)
     if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
     let _ = checked_write_guid(state, sc, key)
@@ -578,37 +578,37 @@ priv fn mt_read_guid_attr(
 
 priv fn mt_read_pair(
     mut state: MfplatCoreState, mt_va: u64, key: Guid
-) -> (u32, u32) needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> (u32, u32) needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let sc = alloc_scratch(mut state, 24u64)
     if sc == 0u64 { return (0u32, 0u32) }
     let _ = checked_write_guid(state, sc, key)
     let hr = call_com2(mut state, mt_va, 8u64, sc, sc + 16u64)
-    let v = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+    let v = win32_rt_base.rd_u64_io(sc + 16u64) ?? 0u64
     free_scratch(mut state, sc)
     if hr < 0i32 { (0u32, 0u32) } else { ((v >> 32u64).to_u32(), (v & 0xFFFF_FFFFu64).to_u32()) }
 }
 
 priv fn mt_blob_size(
     mut state: MfplatCoreState, mt_va: u64, key: Guid
-) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let sc = alloc_scratch(mut state, 20u64)
     if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
     let _ = checked_write_guid(state, sc, key)
     let hr = call_com2(mut state, mt_va, 14u64, sc, sc + 16u64)
-    let len = port_guest_mem.GuestMemSys.rd_u32(sc + 16u64)
+    let len = win32_rt_base.rd_u32_io(sc + 16u64) ?? 0u32
     free_scratch(mut state, sc)
     if hr == MF_E_ATTRIBUTENOTFOUND { .Ok(0u32) } else if hr < 0i32 { .Err(hr) } else { .Ok(len) }
 }
 
 priv fn mt_copy_blob(
     mut state: MfplatCoreState, mt_va: u64, key: Guid, out_va: u64, size: u32
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if size == 0u32 { return .Ok(()) }
     let sc = alloc_scratch(mut state, 20u64)
     if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
     let _ = checked_write_guid(state, sc, key)
     let hr = call_com4(mut state, mt_va, 15u64, sc, out_va, size.to_u64(), sc + 16u64)
-    let actual = port_guest_mem.GuestMemSys.rd_u32(sc + 16u64)
+    let actual = win32_rt_base.rd_u32_io(sc + 16u64) ?? 0u32
     free_scratch(mut state, sc)
     if hr < 0i32 { .Err(hr) } else if actual != size { .Err(MF_E_INVALIDMEDIATYPE) } else { .Ok(()) }
 }
@@ -619,17 +619,17 @@ priv fn mt_copy_blob(
 
 priv fn init_mt_from_wfx_local(
     mut state: MfplatCoreState, mt_va: u64, wf_va: u64, cb_buf: u32
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if mt_va == 0u64 || wf_va == 0u64 { return E_POINTER }
     if cb_buf < 18u32 { return E_INVALIDARG }
     if !can_read(state, wf_va, cb_buf.to_u64()) { return E_POINTER }
-    let tag = port_guest_mem.GuestMemSys.rd_u16(wf_va)
-    let ch = port_guest_mem.GuestMemSys.rd_u16(wf_va + 2u64)
-    let rate = port_guest_mem.GuestMemSys.rd_u32(wf_va + 4u64)
-    let avg = port_guest_mem.GuestMemSys.rd_u32(wf_va + 8u64)
-    let align = port_guest_mem.GuestMemSys.rd_u16(wf_va + 12u64)
-    let bits = port_guest_mem.GuestMemSys.rd_u16(wf_va + 14u64)
-    let cb_size = port_guest_mem.GuestMemSys.rd_u16(wf_va + 16u64).to_u32()
+    let tag = win32_rt_base.rd_u16_io(wf_va) ?? 0u16
+    let ch = win32_rt_base.rd_u16_io(wf_va + 2u64) ?? 0u16
+    let rate = win32_rt_base.rd_u32_io(wf_va + 4u64) ?? 0u32
+    let avg = win32_rt_base.rd_u32_io(wf_va + 8u64) ?? 0u32
+    let align = win32_rt_base.rd_u16_io(wf_va + 12u64) ?? 0u16
+    let bits = win32_rt_base.rd_u16_io(wf_va + 14u64) ?? 0u16
+    let cb_size = (win32_rt_base.rd_u16_io(wf_va + 16u64) ?? 0u16).to_u32()
     if 18u32 + cb_size > cb_buf { return E_INVALIDARG }
     let pre_sub = if tag == WAVE_FORMAT_EXTENSIBLE {
         if cb_size < 22u32 { return E_INVALIDARG }
@@ -643,8 +643,8 @@ priv fn init_mt_from_wfx_local(
     let ud_va: u64 = wf_va + 18u64
     let ud_sz: u32 = cb_size
     if tag == WAVE_FORMAT_EXTENSIBLE {
-        let valid_bits = port_guest_mem.GuestMemSys.rd_u16(wf_va + 18u64)
-        let ch_mask = port_guest_mem.GuestMemSys.rd_u32(wf_va + 20u64)
+        let valid_bits = win32_rt_base.rd_u16_io(wf_va + 18u64) ?? 0u16
+        let ch_mask = win32_rt_base.rd_u32_io(wf_va + 20u64) ?? 0u32
         if ch_mask != 0u32 { mt_set_u32(mut state, mt_va, MF_MT_AUDIO_CHANNEL_MASK, ch_mask, mut hr) }
         if bits != 0u16 && valid_bits != 0u16 {
             mt_set_u32(mut state, mt_va, MF_MT_AUDIO_VALID_BITS_PER_SAMPLE, valid_bits.to_u32(), mut hr)
@@ -664,8 +664,8 @@ priv fn init_mt_from_wfx_local(
         mt_set_u32(mut state, mt_va, MF_MT_ALL_SAMPLES_INDEPENDENT, 1u32, mut hr)
     }
     if pre_sub == MF_AUDIO_FORMAT_AAC {
-        let payload = port_guest_mem.GuestMemSys.rd_u16(wf_va + 18u64)
-        let profile = port_guest_mem.GuestMemSys.rd_u16(wf_va + 20u64)
+        let payload = win32_rt_base.rd_u16_io(wf_va + 18u64) ?? 0u16
+        let profile = win32_rt_base.rd_u16_io(wf_va + 20u64) ?? 0u16
         mt_set_u32(mut state, mt_va, MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, profile.to_u32(), mut hr)
         mt_set_u32(mut state, mt_va, MF_MT_AAC_PAYLOAD_TYPE, payload.to_u32(), mut hr)
     }
@@ -675,7 +675,7 @@ priv fn init_mt_from_wfx_local(
 
 priv fn create_wfx_from_mt_local(
     mut state: MfplatCoreState, mt_va: u64, flags_in: u32
-) -> Result<(u64, u32), i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> Result<(u64, u32), i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if mt_va == 0u64 { return .Err(E_POINTER) }
     let major = match mt_read_guid_attr(mut state, mt_va, MF_MT_MAJOR_TYPE) {
         .Ok(g) => g
@@ -738,7 +738,7 @@ priv fn create_wfx_from_mt_local(
 
 priv fn init_mt_from_vih2_bytes(
     mut state: MfplatCoreState, mt_va: u64, vih: [u8], subtype_opt: Option<Guid>
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if vih.len() < VIH2_SIZE.to_u64() { return E_INVALIDARG }
     let bi_off: u64 = 72u64
     let bi_w = rd_u32_le(vih, bi_off + 4u64).cast_signed()
@@ -822,7 +822,7 @@ priv fn init_mt_from_vih2_bytes(
 
 priv fn init_mt_from_vih_local(
     mut state: MfplatCoreState, mt_va: u64, vih_va: u64, cb_buf: u32, sub_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if mt_va == 0u64 || vih_va == 0u64 { return E_POINTER }
     if cb_buf < VIH_SIZE { return E_INVALIDARG }
     let .Some(raw) = checked_read_vec(state, vih_va, VIH_SIZE.to_u64()) else { return E_POINTER }
@@ -839,7 +839,7 @@ priv fn init_mt_from_vih_local(
 
 priv fn init_mt_from_vih2_local(
     mut state: MfplatCoreState, mt_va: u64, vih2_va: u64, cb_buf: u32, sub_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if mt_va == 0u64 || vih2_va == 0u64 { return E_POINTER }
     if cb_buf < VIH2_SIZE { return E_INVALIDARG }
     let .Some(raw) = checked_read_vec(state, vih2_va, VIH2_SIZE.to_u64()) else { return E_POINTER }
@@ -851,12 +851,12 @@ priv fn init_mt_from_vih2_local(
     hr
 }
 
-priv fn bitmap_masks_valid(state: MfplatCoreState, bmp_va: u64, bytes: u32, bits: u16) -> Result<(u32, u32, u32), i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+priv fn bitmap_masks_valid(state: MfplatCoreState, bmp_va: u64, bytes: u32, bits: u16) -> Result<(u32, u32, u32), i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if bytes < BITMAP_HEADER_SIZE + 12u32 || (bits != 16u16 && bits != 32u16) { return .Err(E_INVALIDARG) }
     if !can_read(state, bmp_va + 40u64, 12u64) { return .Err(E_POINTER) }
-    let m0 = port_guest_mem.GuestMemSys.rd_u32(bmp_va + 40u64)
-    let m1 = port_guest_mem.GuestMemSys.rd_u32(bmp_va + 44u64)
-    let m2 = port_guest_mem.GuestMemSys.rd_u32(bmp_va + 48u64)
+    let m0 = win32_rt_base.rd_u32_io(bmp_va + 40u64) ?? 0u32
+    let m1 = win32_rt_base.rd_u32_io(bmp_va + 44u64) ?? 0u32
+    let m2 = win32_rt_base.rd_u32_io(bmp_va + 48u64) ?? 0u32
     let masks: [u32; 3] = [m0, m1, m2]
     let used: u32 = 0u32
     for i in 0u64..3u64 {
@@ -881,20 +881,20 @@ priv fn interlace_from_ks(flags: u32) -> u32 {
 /// `mfplat.dll!MFCreateVideoMediaTypeFromVideoInfoHeader2(pVideoInfoHeader, cbVideoInfoHeader, AdditionalVideoFlags, pSubtype, ppIVideoMediaType)`.
 pub fn mf_create_video_mt_from_vih2(
     mut state: MfplatCoreState, input_va: u64, size: u32, flags: u64, sub_va: u64, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     zero_out_ptr(state, out_va)
     if !can_write(state, out_va, 8u64) { return E_POINTER }
     if input_va == 0u64 || size < VIH2_SIZE { return E_INVALIDARG }
     if !can_read(state, input_va, size.to_u64()) { return E_POINTER }
     let vf = make_zero_vec(VIDEO_FORMAT_SIZE)
-    let il = port_guest_mem.GuestMemSys.rd_u32(input_va + 48u64)
-    let bitrate = port_guest_mem.GuestMemSys.rd_u32(input_va + 32u64)
-    let err_rate = port_guest_mem.GuestMemSys.rd_u32(input_va + 36u64)
-    let avg = port_guest_mem.GuestMemSys.rd_u64(input_va + 40u64).cast_signed()
-    let par_x = port_guest_mem.GuestMemSys.rd_u32(input_va + 56u64)
-    let par_y = port_guest_mem.GuestMemSys.rd_u32(input_va + 60u64)
-    let cf = port_guest_mem.GuestMemSys.rd_u32(input_va + 64u64)
+    let il = win32_rt_base.rd_u32_io(input_va + 48u64) ?? 0u32
+    let bitrate = win32_rt_base.rd_u32_io(input_va + 32u64) ?? 0u32
+    let err_rate = win32_rt_base.rd_u32_io(input_va + 36u64) ?? 0u32
+    let avg = (win32_rt_base.rd_u64_io(input_va + 40u64) ?? 0u64).cast_signed()
+    let par_x = win32_rt_base.rd_u32_io(input_va + 56u64) ?? 0u32
+    let par_y = win32_rt_base.rd_u32_io(input_va + 60u64) ?? 0u32
+    let cf = win32_rt_base.rd_u32_io(input_va + 64u64) ?? 0u32
     wr_u32_le(mut vf, 0u64, 176u32)
     wr_u32_le(mut vf, 28u64, interlace_from_ks(il))
     wr_u64_le(mut vf, 112u64, flags)
@@ -915,23 +915,23 @@ pub fn mf_create_video_mt_from_vih2(
     }
     let bmp_va = input_va + 72u64
     let bmp_bytes = size - 72u32
-    let bi_size = port_guest_mem.GuestMemSys.rd_u32(bmp_va)
+    let bi_size = win32_rt_base.rd_u32_io(bmp_va) ?? 0u32
     let hdr_size = if bi_size == 0u32 { BITMAP_HEADER_SIZE } else { bi_size }
     if hdr_size < BITMAP_HEADER_SIZE || hdr_size > bmp_bytes { return E_INVALIDARG }
-    let bi_w = port_guest_mem.GuestMemSys.rd_u32(bmp_va + 4u64).cast_signed()
-    let bi_h = port_guest_mem.GuestMemSys.rd_u32(bmp_va + 8u64).cast_signed()
-    let bi_planes = port_guest_mem.GuestMemSys.rd_u16(bmp_va + 12u64)
-    let bi_bits = port_guest_mem.GuestMemSys.rd_u16(bmp_va + 14u64)
-    let bi_comp = port_guest_mem.GuestMemSys.rd_u32(bmp_va + 16u64)
-    let bi_img = port_guest_mem.GuestMemSys.rd_u32(bmp_va + 20u64)
-    let bi_clr = port_guest_mem.GuestMemSys.rd_u32(bmp_va + 32u64)
+    let bi_w = (win32_rt_base.rd_u32_io(bmp_va + 4u64) ?? 0u32).cast_signed()
+    let bi_h = (win32_rt_base.rd_u32_io(bmp_va + 8u64) ?? 0u32).cast_signed()
+    let bi_planes = win32_rt_base.rd_u16_io(bmp_va + 12u64) ?? 0u16
+    let bi_bits = win32_rt_base.rd_u16_io(bmp_va + 14u64) ?? 0u16
+    let bi_comp = win32_rt_base.rd_u32_io(bmp_va + 16u64) ?? 0u32
+    let bi_img = win32_rt_base.rd_u32_io(bmp_va + 20u64) ?? 0u32
+    let bi_clr = win32_rt_base.rd_u32_io(bmp_va + 32u64) ?? 0u32
     if bi_w <= 0i32 || bi_h == 0i32 || bi_planes > 1u16 { return E_INVALIDARG }
     let w = bi_w.cast_unsigned()
     let h = if bi_h < 0i32 { (0i32 - bi_h).cast_unsigned() } else { bi_h.cast_unsigned() }
-    let sl = port_guest_mem.GuestMemSys.rd_u32(input_va).cast_signed()
-    let st = port_guest_mem.GuestMemSys.rd_u32(input_va + 4u64).cast_signed()
-    let sr = port_guest_mem.GuestMemSys.rd_u32(input_va + 8u64).cast_signed()
-    let sb = port_guest_mem.GuestMemSys.rd_u32(input_va + 12u64).cast_signed()
+    let sl = (win32_rt_base.rd_u32_io(input_va) ?? 0u32).cast_signed()
+    let st = (win32_rt_base.rd_u32_io(input_va + 4u64) ?? 0u32).cast_signed()
+    let sr = (win32_rt_base.rd_u32_io(input_va + 8u64) ?? 0u32).cast_signed()
+    let sb = (win32_rt_base.rd_u32_io(input_va + 12u64) ?? 0u32).cast_signed()
     let cur_flags = flags
     let aw = w
     let ah = h
@@ -1036,7 +1036,7 @@ pub fn mf_create_video_mt_from_vih2(
     if sc == 0u64 { return E_OUTOFMEMORY }
     let _ = guest_write_slice(sc, vf.view_of())
     let hr_c = mf_create_video_media_type(mut state, sc, sc + VIDEO_FORMAT_SIZE)
-    let mt_va = port_guest_mem.GuestMemSys.rd_u64(sc + VIDEO_FORMAT_SIZE)
+    let mt_va = win32_rt_base.rd_u64_io(sc + VIDEO_FORMAT_SIZE) ?? 0u64
     free_scratch(mut state, sc)
     if hr_c < 0i32 { return hr_c }
     let hr: i32 = S_OK

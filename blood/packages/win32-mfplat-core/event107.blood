@@ -23,7 +23,7 @@ priv const MAX_EVENT_VAR_DEPTH: u32 = 16u32
 
 priv fn create_mem_stream_local(
     mut state: MfplatCoreState, move initial: Vec<u8>, read_only: bool
-) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys } {
+) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let bidx = state.mem_streams.len().to_u32()
     state.mem_streams.push(MemStreamBody { alive: true, read_only, data: move initial, pos: 0u64 })
     match create_com_object(mut state, OBJ_MEM_STREAM, FACE_MEM_STREAM, 0u32, bidx) {
@@ -44,7 +44,7 @@ priv fn mem_stream_body_destroy(mut state: MfplatCoreState, bidx: u32) {
 
 priv fn dispatch_mem_stream_vt(
     mut state: MfplatCoreState, slot: u64, a: Win64Args
-) -> MfplatCoreOutcome needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> MfplatCoreOutcome needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let .Some(fe) = lookup_face(state, a.rcx) else { return res_i32(E_POINTER) }
     if fe.face_kind != FACE_MEM_STREAM { return res_i32(E_INVALIDARG) }
     let oid = fe.obj_id
@@ -151,13 +151,13 @@ priv fn ev_write_bytes(mut buf: Vec<u8>, data: [u8]) -> Result<(), i32> {
 priv fn ev_write_variant_value(
     mut state: MfplatCoreState, mut buf: Vec<u8>, vt: u16, pv_va: u64,
     depth: u32, mut budget: u32
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if !can_read(state, pv_va, PROPVARIANT_SIZE) { return .Err(E_POINTER) }
     let p = pv_va + 8u64
     match vt {
         0u16 | 1u16 => .Ok(())
         16u16 | 17u16 => {
-            let b: [u8; 1] = [port_guest_mem.GuestMemSys.rd_u8(p)]
+            let b: [u8; 1] = [win32_rt_base.rd_u8_io(p) ?? 0u8]
             ev_write_bytes(mut buf, b)
         }
         2u16 | 11u16 | 18u16 => {
@@ -173,13 +173,13 @@ priv fn ev_write_variant_value(
             ev_write_bytes(mut buf, b.view_of())
         }
         8u16 => { // VT_BSTR
-            let bstr = port_guest_mem.GuestMemSys.rd_u64(p)
+            let bstr = win32_rt_base.rd_u64_io(p) ?? 0u64
             if bstr == 0u64 {
                 push_u32_le(mut buf, 0u32)
                 return .Ok(())
             }
             if bstr < 4u64 || !can_read(state, bstr - 4u64, 4u64) { return .Err(E_POINTER) }
-            let cb = port_guest_mem.GuestMemSys.rd_u32(bstr - 4u64).to_u64()
+            let cb = (win32_rt_base.rd_u32_io(bstr - 4u64) ?? 0u32).to_u64()
             if cb > MAX_EVENT_STR_BYTES { return .Err(E_OUTOFMEMORY) }
             if cb > 0u64 && !can_read(state, bstr, cb) { return .Err(E_POINTER) }
             if 4u64 + cb > sat_sub64(MAX_EVENT_BYTES, buf.len()) { return .Err(E_OUTOFMEMORY) }
@@ -191,7 +191,7 @@ priv fn ev_write_variant_value(
             .Ok(())
         }
         30u16 => { // VT_LPSTR
-            let s = port_guest_mem.GuestMemSys.rd_u64(p)
+            let s = win32_rt_base.rd_u64_io(p) ?? 0u64
             let .Ok(raw) = read_cstr_bytes(state, s, MAX_EVENT_STR_BYTES) else { return .Err(E_POINTER) }
             let total = raw.len() + 1u64
             if total > std.u32.MAX.to_u64() || 4u64 + total > sat_sub64(MAX_EVENT_BYTES, buf.len()) {
@@ -203,7 +203,7 @@ priv fn ev_write_variant_value(
             .Ok(())
         }
         31u16 => { // VT_LPWSTR
-            let s = port_guest_mem.GuestMemSys.rd_u64(p)
+            let s = win32_rt_base.rd_u64_io(p) ?? 0u64
             let .Ok(u) = read_wstr_units(state, s, MAX_EVENT_STR_CHARS) else { return .Err(E_POINTER) }
             let raw = units_to_le_bytes_z(u.view_of())
             if raw.len() > std.u32.MAX.to_u64() || 4u64 + raw.len() > sat_sub64(MAX_EVENT_BYTES, buf.len()) {
@@ -214,8 +214,8 @@ priv fn ev_write_variant_value(
             .Ok(())
         }
         65u16 => { // VT_BLOB
-            let cb = port_guest_mem.GuestMemSys.rd_u32(p).to_u64()
-            let data = port_guest_mem.GuestMemSys.rd_u64(pv_va + 16u64)
+            let cb = (win32_rt_base.rd_u32_io(p) ?? 0u32).to_u64()
+            let data = win32_rt_base.rd_u64_io(pv_va + 16u64) ?? 0u64
             if cb > MAX_EVENT_BYTES || 4u64 + cb > sat_sub64(MAX_EVENT_BYTES, buf.len()) {
                 return .Err(E_OUTOFMEMORY)
             }
@@ -228,7 +228,7 @@ priv fn ev_write_variant_value(
             .Ok(())
         }
         72u16 => { // VT_CLSID
-            let ptr = port_guest_mem.GuestMemSys.rd_u64(p)
+            let ptr = win32_rt_base.rd_u64_io(p) ?? 0u64
             let .Some(b) = checked_read_vec(state, ptr, 16u64) else { return .Err(E_POINTER) }
             ev_write_bytes(mut buf, b.view_of())
         }
@@ -241,14 +241,14 @@ priv fn ev_write_variant_value(
             } else if vt == VT_VECTOR_I4 || vt == VT_VECTOR_R4 || vt == VT_VECTOR_UI4 {
                 4u64
             } else { 8u64 }
-            let cnt = port_guest_mem.GuestMemSys.rd_u32(p)
+            let cnt = win32_rt_base.rd_u32_io(p) ?? 0u32
             if cnt > budget { return .Err(E_INVALIDARG) }
             budget -= cnt
             let .Some(blen) = checked_mul64(cnt.to_u64(), esz) else { return .Err(E_OUTOFMEMORY) }
             if blen > MAX_EVENT_BYTES || 4u64 + blen > sat_sub64(MAX_EVENT_BYTES, buf.len()) {
                 return .Err(E_OUTOFMEMORY)
             }
-            let elems = port_guest_mem.GuestMemSys.rd_u64(pv_va + 16u64)
+            let elems = win32_rt_base.rd_u64_io(pv_va + 16u64) ?? 0u64
             if blen > 0u64 && !can_read(state, elems, blen) { return .Err(E_POINTER) }
             push_u32_le(mut buf, cnt)
             if blen > 0u64 {
@@ -258,17 +258,17 @@ priv fn ev_write_variant_value(
             .Ok(())
         }
         0x100Cu16 => { // VT_VECTOR_VARIANT
-            let cnt = port_guest_mem.GuestMemSys.rd_u32(p)
+            let cnt = win32_rt_base.rd_u32_io(p) ?? 0u32
             if cnt > budget { return .Err(E_INVALIDARG) }
             budget -= cnt
             let .Some(blen) = checked_mul64(cnt.to_u64(), PROPVARIANT_SIZE) else { return .Err(E_OUTOFMEMORY) }
-            let elems = port_guest_mem.GuestMemSys.rd_u64(pv_va + 16u64)
+            let elems = win32_rt_base.rd_u64_io(pv_va + 16u64) ?? 0u64
             if blen > 0u64 && !can_read(state, elems, blen) { return .Err(E_POINTER) }
             push_u32_le(mut buf, cnt)
             for i in 0u64..cnt.to_u64() {
                 if depth >= MAX_EVENT_VAR_DEPTH { return .Err(E_INVALIDARG) }
                 let ep = elems + i * PROPVARIANT_SIZE
-                let evt = port_guest_mem.GuestMemSys.rd_u16(ep)
+                let evt = win32_rt_base.rd_u16_io(ep) ?? 0u16
                 push_u16_le(mut buf, evt)
                 if ev_write_variant_value(mut state, mut buf, evt, ep, depth + 1u32, mut budget) is .Err(hr) {
                     return .Err(hr)
@@ -277,17 +277,17 @@ priv fn ev_write_variant_value(
             .Ok(())
         }
         0x1041u16 => { // VT_VECTOR_BLOB
-            let cnt = port_guest_mem.GuestMemSys.rd_u32(p)
+            let cnt = win32_rt_base.rd_u32_io(p) ?? 0u32
             if cnt > budget { return .Err(E_INVALIDARG) }
             budget -= cnt
             let .Some(alen) = checked_mul64(cnt.to_u64(), 16u64) else { return .Err(E_OUTOFMEMORY) }
-            let elems = port_guest_mem.GuestMemSys.rd_u64(pv_va + 16u64)
+            let elems = win32_rt_base.rd_u64_io(pv_va + 16u64) ?? 0u64
             if alen > 0u64 && !can_read(state, elems, alen) { return .Err(E_POINTER) }
             push_u32_le(mut buf, cnt)
             for i in 0u64..cnt.to_u64() {
                 let ep = elems + i * 16u64
-                let cb = port_guest_mem.GuestMemSys.rd_u32(ep).to_u64()
-                let dp = port_guest_mem.GuestMemSys.rd_u64(ep + 8u64)
+                let cb = (win32_rt_base.rd_u32_io(ep) ?? 0u32).to_u64()
+                let dp = win32_rt_base.rd_u64_io(ep + 8u64) ?? 0u64
                 if cb > MAX_EVENT_BYTES || 4u64 + cb > sat_sub64(MAX_EVENT_BYTES, buf.len()) {
                     return .Err(E_OUTOFMEMORY)
                 }
@@ -306,11 +306,11 @@ priv fn ev_write_variant_value(
 
 priv fn ev_write_event_variant(
     mut state: MfplatCoreState, mut buf: Vec<u8>, pv_va: u64
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
-    let vt = port_guest_mem.GuestMemSys.rd_u16(pv_va)
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
+    let vt = win32_rt_base.rd_u16_io(pv_va) ?? 0u16
     push_u16_le(mut buf, vt)
     if vt == VT_UNKNOWN {
-        let punk = port_guest_mem.GuestMemSys.rd_u64(pv_va + 8u64)
+        let punk = win32_rt_base.rd_u64_io(pv_va + 8u64) ?? 0u64
         if punk == 0u64 {
             push_u32_le(mut buf, 0u32)
             return .Ok(())
@@ -367,7 +367,7 @@ priv fn ev_write_event_variant(
             let got = (guest_rd_u32(r_sc) ?? 0u32).to_u64()
             let out_p: Vec<u8> = Vec.with_capacity(got)
             for i in 0u64..got {
-                out_p.push(port_guest_mem.GuestMemSys.rd_u8(r_sc + 8u64 + i))
+                out_p.push(win32_rt_base.rd_u8_io(r_sc + 8u64 + i) ?? 0u8)
             }
             free_scratch(mut state, r_sc)
             com_release(mut state, stm_va)
@@ -425,7 +425,7 @@ priv fn ev_slice_copy(data: [u8], off: u64, len: u64) -> Vec<u8> {
 priv fn ev_read_variant_value(
     mut state: MfplatCoreState, data: [u8], mut pos: u64, vt: u16, pv_va: u64,
     depth: u32, mut budget: u32
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let _ = guest_zero(pv_va, PROPVARIANT_SIZE)
     let p = pv_va + 8u64
     match vt {
@@ -689,7 +689,7 @@ priv fn ev_read_variant_value(
 
 priv fn ev_read_event_variant(
     mut state: MfplatCoreState, data: [u8], mut pos: u64, pv_va: u64
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let vt = match ev_take_u16(data, mut pos) {
         .Ok(x) => x
         .Err(hr) => return .Err(hr)
@@ -758,7 +758,7 @@ priv fn ev_read_event_variant(
 
 priv fn is_valid_media_event(
     mut state: MfplatCoreState, p_event: u64
-) -> bool needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if lookup_face(state, p_event) is .Some(fe) {
         return fe.face_kind == FACE_EVENT
     }
@@ -774,7 +774,7 @@ priv fn is_valid_media_event(
 
 priv fn call_event_slot1(
     mut state: MfplatCoreState, obj: u64, slot: u64, arg1: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let fn_va = match validated_com_method(state, obj, slot) {
         .Ok(f) => f
         .Err(hr) => return hr
@@ -793,7 +793,7 @@ priv fn call_event_slot1(
 /// `mfplat.dll!MFSerializeEvent(pEvent, pcbSize, ppbData)`.
 pub fn mf_serialize_event(
     mut state: MfplatCoreState, p_event: u64, pcb_size_va: u64, ppb_data_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if !can_write(state, pcb_size_va, 4u64) || !can_write(state, ppb_data_va, 8u64) {
         return E_POINTER
     }
@@ -817,9 +817,9 @@ pub fn mf_serialize_event(
         com_release(mut state, p_event)
         return hr3
     }
-    let met = port_guest_mem.GuestMemSys.rd_u32(sc + 24u64)
+    let met = win32_rt_base.rd_u32_io(sc + 24u64) ?? 0u32
     let ext_guid = checked_read_guid(state, sc + 32u64) ?? GUID_ZERO
-    let hr_status = port_guest_mem.GuestMemSys.rd_u32(sc + 48u64)
+    let hr_status = win32_rt_base.rd_u32_io(sc + 48u64) ?? 0u32
 
     let buf: Vec<u8> = Vec.new()
     push_u32_le(mut buf, met)
@@ -874,7 +874,7 @@ pub fn mf_serialize_event(
 /// `mfplat.dll!MFDeserializeEvent(pbData, cbData, ppEvent)`.
 pub fn mf_deserialize_event(
     mut state: MfplatCoreState, pb_data_va: u64, cb_data: u32, pp_event_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if !can_write(state, pp_event_va, 8u64) { return E_POINTER }
     let _ = guest_wr_u64(pp_event_va, 0u64)
     if pb_data_va == 0u64 { return E_POINTER }
@@ -969,7 +969,7 @@ pub fn mf_deserialize_event(
 /// `mfplat.dll!MFCreateGuid(pguid)`.
 pub fn mf_create_guid(
     state: MfplatCoreState, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     if !can_write(state, out_va, 16u64) { return E_POINTER }
     let g: Guid = match MfplatCoreHost.co_create_guid() {
@@ -1017,7 +1017,7 @@ priv fn is_own_media_type(state: MfplatCoreState, mt_va: u64) -> bool {
 
 priv fn wrap_media_type_local(
     mut state: MfplatCoreState, orig_va: u64, major: Guid, subtype: Guid
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let encoded = match attr_blob_snapshot(mut state, orig_va) {
         .Ok(blob) => attr_blob_encode(blob)
         .Err(hr) => return .Err(hr)
@@ -1034,7 +1034,7 @@ priv fn wrap_media_type_local(
 /// `mfplat.dll!MFStreamDescriptorProtectMediaType(pSD, pguidSubtype)`.
 pub fn mf_stream_descriptor_protect_media_type(
     mut state: MfplatCoreState, sd_va: u64, sub_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if sd_va == 0u64 || !can_read(state, sd_va, 8u64) { return E_POINTER }
     let .Some(sub) = checked_read_guid(state, sub_va) else { return E_POINTER }
     let snap = match MfplatCoreHost.sd_snapshot_media_types(sd_va) {

@@ -126,7 +126,8 @@ priv fn empty_pump() -> SessionPump {
 }
 
 priv fn clear_resume(mut state: MfBState, r: RouteResumeState) needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     if r.media_stream_va != 0u64 { com_call_release(mut state, r.media_stream_va) }
     for s in r.buffered_samples {
@@ -142,7 +143,8 @@ priv fn u64_vec_contains(xs: [u64], target: u64) -> bool {
 }
 
 priv fn shutdown_sinks(mut state: MfBState, sinks: [u64], keep: [u64]) needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     for s in sinks {
         if s == 0u64 || u64_vec_contains(keep, s) { continue }
@@ -156,7 +158,8 @@ priv fn shutdown_sinks(mut state: MfBState, sinks: [u64], keep: [u64]) needs {
 }
 
 priv fn release_loaded_topology(mut state: MfBState, t: LoadedTopology, shutdown: bool, keep: [u64]) needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     for r in t.routes {
         clear_resume(mut state, r.resume)
@@ -175,7 +178,8 @@ priv fn release_loaded_topology(mut state: MfBState, t: LoadedTopology, shutdown
 }
 
 priv fn stop_and_shutdown_topology_except(mut state: MfBState, t: LoadedTopology, keep: [u64]) needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     for rs in t.sources {
         if rs.source_va != 0u64 { let _ = com_call0(mut state, rs.source_va, 10u64) }
@@ -187,7 +191,8 @@ priv fn stop_and_shutdown_topology_except(mut state: MfBState, t: LoadedTopology
 }
 
 priv fn attach_clock_to_sinks(mut state: MfBState, sinks: [u64], clk: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     let attached: Vec<u64> = []
     for s in sinks {
@@ -210,13 +215,13 @@ priv fn emit_session_event(
     unk_payload: u64,
     has_topo_status: bool,
     topo_status: u32,
-) needs { port_guest_mem.GuestMemSys, MfBHost } {
+) needs { port_guest_mem.GuestMemSys, MfBHost, win32_rt_base.GuestIo } {
     if eq == 0u64 { return }
     let pv: u64 = if unk_payload != 0u64 {
         let p = priv_alloc_zero(mut state, 24u64)
         if p == 0u64 { return }
-        port_guest_mem.GuestMemSys.wr_u16(p, VT_UNKNOWN)
-        port_guest_mem.GuestMemSys.wr_u64(p + 8u64, unk_payload)
+        let _ = win32_rt_base.wr_u16_io(p, VT_UNKNOWN)
+        let _ = win32_rt_base.wr_u64_io(p + 8u64, unk_payload)
         p
     } else {
         0u64
@@ -233,21 +238,22 @@ priv fn emit_session_event(
 }
 
 priv fn resolve_topology_pipeline(mut state: MfBState, topo_va: u64) -> Result<LoadedTopology, i32> needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     let sc = priv_alloc_zero(mut state, 24u64)
     if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
     let nchr = com_call1(mut state, topo_va, 36u64, sc)
-    let node_count = port_guest_mem.GuestMemSys.rd_u16(sc).to_u64()
+    let node_count = (win32_rt_base.rd_u16_io(sc) ?? 0u16).to_u64()
     if nchr < 0i32 {
         priv_free(mut state, sc)
         return .Err(nchr)
     }
     let source_nodes: Vec<u64> = []
     let unsupported = for i in 0u64..node_count {
-        port_guest_mem.GuestMemSys.wr_u64(sc, 0u64)
+        let _ = win32_rt_base.wr_u64_io(sc, 0u64)
         let ghr = com_call2(mut state, topo_va, 37u64, i, sc)
-        let node = port_guest_mem.GuestMemSys.rd_u64(sc)
+        let node = win32_rt_base.rd_u64_io(sc) ?? 0u64
         if ghr < 0i32 || node == 0u64 { continue }
         let ntype = com_read_u32_slot(mut state, node, 35u64).ok() ?? std.u32.MAX
         if ntype == MF_TOPOLOGY_SOURCESTREAM_NODE {
@@ -287,13 +293,13 @@ priv fn resolve_topology_pipeline(mut state: MfBState, topo_va: u64) -> Result<L
         let stream_id = com_read_u32_slot(mut state, sd, 33u64).ok() ?? 0u32
         com_call_release(mut state, sd)
         let out_cnt = com_read_u32_slot(mut state, snode, 39u64).ok() ?? 0u32
-        port_guest_mem.GuestMemSys.wr_u64(sc, 0u64)
+        let _ = win32_rt_base.wr_u64_io(sc, 0u64)
         let ohr = if out_cnt == 1u32 {
             com_call3(mut state, snode, 43u64, 0u64, sc, sc + 8u64)
         } else {
             E_FAIL
         }
-        let out_node = port_guest_mem.GuestMemSys.rd_u64(sc)
+        let out_node = win32_rt_base.rd_u64_io(sc) ?? 0u64
         if out_cnt != 1u32 || ohr < 0i32 || out_node == 0u64 {
             if out_node != 0u64 { com_call_release(mut state, out_node) }
             com_call_release(mut state, src)
@@ -328,9 +334,9 @@ priv fn resolve_topology_pipeline(mut state: MfBState, topo_va: u64) -> Result<L
                 let (aqhr, act) = com_call_qi(mut state, obj, IID_IMFACTIVATE)
                 if aqhr == S_OK && act != 0u64 {
                     guest_write_guid_raw(sc, IID_IMFMEDIA_SINK)
-                    port_guest_mem.GuestMemSys.wr_u64(sc + 16u64, 0u64)
+                    let _ = win32_rt_base.wr_u64_io(sc + 16u64, 0u64)
                     if com_call2(mut state, act, 33u64, sc, sc + 16u64) >= 0i32 {
-                        media_sink = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+                        media_sink = win32_rt_base.rd_u64_io(sc + 16u64) ?? 0u64
                     }
                     com_call_release(mut state, act)
                 }
@@ -339,13 +345,13 @@ priv fn resolve_topology_pipeline(mut state: MfBState, topo_va: u64) -> Result<L
                 let id_res = com_attr_get_u32(mut state, out_node, MF_TOPONODE_STREAMID)
                 let explicit = id_res.is_ok()
                 let sid = id_res.ok() ?? 0u32
-                port_guest_mem.GuestMemSys.wr_u64(sc, 0u64)
+                let _ = win32_rt_base.wr_u64_io(sc, 0u64)
                 let shr = com_call2(mut state, media_sink, 8u64, sid.to_u64(), sc)
-                stream_sink = port_guest_mem.GuestMemSys.rd_u64(sc)
+                stream_sink = win32_rt_base.rd_u64_io(sc) ?? 0u64
                 if (shr < 0i32 || stream_sink == 0u64) && !explicit {
-                    port_guest_mem.GuestMemSys.wr_u64(sc, 0u64)
+                    let _ = win32_rt_base.wr_u64_io(sc, 0u64)
                     let _ = com_call2(mut state, media_sink, 7u64, 0u64, sc)
-                    stream_sink = port_guest_mem.GuestMemSys.rd_u64(sc)
+                    stream_sink = win32_rt_base.rd_u64_io(sc) ?? 0u64
                 }
             }
         }
@@ -413,7 +419,8 @@ priv fn resolve_topology_pipeline(mut state: MfBState, topo_va: u64) -> Result<L
 }
 
 priv fn session_release_pump(mut state: MfBState, s_idx: u64, save_resume: bool) needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     if !state.sessions[s_idx].pump.active { return }
     let pump = std.mem.replace(mut state.sessions[s_idx].pump, empty_pump())
@@ -467,7 +474,7 @@ priv fn session_build_pump(
     move sources: Vec<u64>,
     routes_meta: Vec<(u64, u32, u64)>,
     move resumes: Vec<RouteResumeState>,
-) -> SessionPump needs { port_guest_mem.GuestMemSys, MfBHost } {
+) -> SessionPump needs { port_guest_mem.GuestMemSys, MfBHost, win32_rt_base.GuestIo } {
     let _ = com_call_add_ref(mut state, eq_va)
     let _ = com_call_add_ref(mut state, topo_va)
     let source_ended: Vec<bool> = []
@@ -528,7 +535,8 @@ priv fn session_take_resume_states(mut state: MfBState, s_idx: u64) -> Vec<Route
 /// Advance the demand-driven `IMFMediaSession` sample pump for `session_va`.
 /// Returns `true` if the session pump remains active with more work possible.
 pub fn pump_session_step(mut state: MfBState, session_va: u64) -> bool needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(s_idx) = state.session_by_va.lookup(session_va) else { return false }
     if !state.sessions[s_idx].alive || state.sessions[s_idx].in_pump { return false }
@@ -553,9 +561,9 @@ pub fn pump_session_step(mut state: MfBState, session_va: u64) -> bool needs {
                 if state.sessions[s_idx].pump.routes[ri].ended || fatal_hr < 0i32
                     || state.sessions[s_idx].pump.stop_requested { break }
                 let ssink = state.sessions[s_idx].pump.routes[ri].stream_sink_va
-                port_guest_mem.GuestMemSys.wr_u64(sc, 0u64)
+                let _ = win32_rt_base.wr_u64_io(sc, 0u64)
                 let hr = com_call2(mut state, ssink, 3u64, MF_EVENT_FLAG_NO_WAIT.to_u64(), sc)
-                let ev = port_guest_mem.GuestMemSys.rd_u64(sc)
+                let ev = win32_rt_base.rd_u64_io(sc) ?? 0u64
                 if hr == MF_E_NO_EVENTS_AVAILABLE { break }
                 if hr < 0i32 || ev == 0u64 {
                     if hr < 0i32 && hr != MF_E_SHUTDOWN { fatal_hr = hr }
@@ -571,8 +579,8 @@ pub fn pump_session_step(mut state: MfBState, session_va: u64) -> bool needs {
                         let exp = state.sessions[s_idx].pump.routes[ri].eos_cookie
                         let _ = guest_zero(sc, 24u64)
                         if com_call1(mut state, ev, 36u64, sc) >= 0i32 {
-                            let vt = port_guest_mem.GuestMemSys.rd_u16(sc)
-                            let val = port_guest_mem.GuestMemSys.rd_u64(sc + 8u64).cast_signed()
+                            let vt = win32_rt_base.rd_u16_io(sc) ?? 0u16
+                            let val = (win32_rt_base.rd_u64_io(sc + 8u64) ?? 0u64).cast_signed()
                             let _ = prop_variant_clear(mut state, sc)
                             if vt == VT_I8 && val == exp { matched = true }
                         }
@@ -612,9 +620,9 @@ pub fn pump_session_step(mut state: MfBState, session_va: u64) -> bool needs {
             if state.sessions[s_idx].pump.source_ended[si] || fatal_hr < 0i32
                 || state.sessions[s_idx].pump.stop_requested { continue }
             let src = state.sessions[s_idx].pump.sources[si]
-            port_guest_mem.GuestMemSys.wr_u64(sc, 0u64)
+            let _ = win32_rt_base.wr_u64_io(sc, 0u64)
             let hr = com_call2(mut state, src, 3u64, MF_EVENT_FLAG_NO_WAIT.to_u64(), sc)
-            let ev = port_guest_mem.GuestMemSys.rd_u64(sc)
+            let ev = win32_rt_base.rd_u64_io(sc) ?? 0u64
             if hr == MF_E_NO_EVENTS_AVAILABLE { continue }
             if hr < 0i32 || ev == 0u64 {
                 if hr < 0i32 && hr != MF_E_SHUTDOWN { fatal_hr = hr }
@@ -673,9 +681,9 @@ pub fn pump_session_step(mut state: MfBState, session_va: u64) -> bool needs {
             let ms = state.sessions[s_idx].pump.routes[ri].media_stream_va
             if ms == 0u64 || state.sessions[s_idx].pump.routes[ri].ended || fatal_hr < 0i32
                 || state.sessions[s_idx].pump.stop_requested { continue }
-            port_guest_mem.GuestMemSys.wr_u64(sc, 0u64)
+            let _ = win32_rt_base.wr_u64_io(sc, 0u64)
             let hr = com_call2(mut state, ms, 3u64, MF_EVENT_FLAG_NO_WAIT.to_u64(), sc)
-            let ev = port_guest_mem.GuestMemSys.rd_u64(sc)
+            let ev = win32_rt_base.rd_u64_io(sc) ?? 0u64
             if hr == MF_E_NO_EVENTS_AVAILABLE { continue }
             if hr < 0i32 || ev == 0u64 {
                 if hr < 0i32 && hr != MF_E_SHUTDOWN { fatal_hr = hr }
@@ -769,8 +777,8 @@ pub fn pump_session_step(mut state: MfBState, session_va: u64) -> bool needs {
                 } else if !state.sessions[s_idx].pump.routes[ri].has_eos_cookie {
                     let cookie = alloc_eos_marker_cookie(mut state)
                     let _ = guest_zero(sc, 24u64)
-                    port_guest_mem.GuestMemSys.wr_u16(sc, VT_I8)
-                    port_guest_mem.GuestMemSys.wr_u64(sc + 8u64, cookie.cast_unsigned())
+                    let _ = win32_rt_base.wr_u16_io(sc, VT_I8)
+                    let _ = win32_rt_base.wr_u64_io(sc + 8u64, cookie.cast_unsigned())
                     let ssink = state.sessions[s_idx].pump.routes[ri].stream_sink_va
                     let mhr = com_call3(mut state, ssink, 11u64, MFSTREAMSINK_MARKER_ENDOFSEGMENT.to_u64(), 0u64, sc)
                     progressed = true

@@ -64,7 +64,8 @@ priv fn sr_is_riff_fourcc(h: [u8], c0: u8, c1: u8, c2: u8, c3: u8) -> bool {
 }
 
 priv fn sr_call_peer_ptr_u(va: u64, args: [u64], out_sc: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease,
+    win32_rt_base.GuestIo
 } {
     let _ = guest_wr_u64(out_sc, 0u64)
     let .Some(rv) = invoke_target_unlocked(va, args) else { return .Err(E_NOTIMPL) }
@@ -74,7 +75,8 @@ priv fn sr_call_peer_ptr_u(va: u64, args: [u64], out_sc: u64) -> Result<u64, i32
 }
 
 priv fn sr_open_stream_u(bs_va: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease,
+    win32_rt_base.GuestIo
 } {
     let sc = mfd_alloc_u(48u64)
     if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
@@ -113,7 +115,8 @@ priv fn sr_open_stream_u(bs_va: u64) -> Result<u64, i32> needs {
 }
 
 priv fn sr_resolve_u(stream_va: u64, url_va: u64, flags: u32) -> Result<(u32, u64), i32> needs {
-    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease,
+    win32_rt_base.GuestIo
 } {
     if stream_va == 0u64 && url_va == 0u64 { return .Err(E_POINTER) }
     if (flags & (SR_IGNORE_EXT | SR_KEEP_ALIVE)) == (SR_IGNORE_EXT | SR_KEEP_ALIVE)
@@ -165,7 +168,8 @@ priv fn sr_resolve_u(stream_va: u64, url_va: u64, flags: u32) -> Result<(u32, u6
 }
 
 priv fn sr_publish(res: Result<(u32, u64), i32>, p_kind: u64, pp_obj: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     match res {
         .Ok((k, o)) => { let _ = guest_wr_u32(p_kind, k); let _ = guest_wr_u64(pp_obj, o); S_OK }
@@ -174,7 +178,8 @@ priv fn sr_publish(res: Result<(u32, u64), i32>, p_kind: u64, pp_obj: u64) -> i3
 }
 
 priv fn resolver_dispatch_u(s: u64, a: Win64Args) -> MfDUnlockedResult needs {
-    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease,
+    win32_rt_base.GuestIo
 } {
     let base = a.rcx
     match s {
@@ -283,7 +288,8 @@ priv fn resolver_dispatch_u(s: u64, a: Win64Args) -> MfDUnlockedResult needs {
 }
 
 priv fn mf_create_source_resolver_u(out_va: u64) -> MfDUnlockedResult needs {
-    port_guest_mem.GuestMemSys, MfDStateLease
+    port_guest_mem.GuestMemSys, MfDStateLease,
+    win32_rt_base.GuestIo
 } {
     if out_va == 0u64 { return .Handled(hr_rax(E_POINTER)) }
     let _ = guest_wr_u64(out_va, 0u64)

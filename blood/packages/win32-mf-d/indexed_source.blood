@@ -114,7 +114,8 @@ priv fn mfd_free_u(ptr: u64) needs { port_guest_mem.GuestMemSys, MfDStateLease }
 }
 
 priv fn mfd_com_call_u(obj_va: u64, slot: u64, extra: [u64]) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease,
+    win32_rt_base.GuestIo
 } {
     if obj_va == 0u64 { return E_POINTER }
     let fn_va = match com_method_hr(obj_va, slot) { .Ok(f) => f, .Err(hr) => return hr }
@@ -128,7 +129,8 @@ priv fn mfd_com_call_u(obj_va: u64, slot: u64, extra: [u64]) -> i32 needs {
 }
 
 priv fn mfd_com_retain_u(obj_va: u64) -> bool needs {
-    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease,
+    win32_rt_base.GuestIo
 } {
     if obj_va == 0u64 { return false }
     let .Ok(f) = com_method_hr(obj_va, 1u64) else { return false }
@@ -137,7 +139,8 @@ priv fn mfd_com_retain_u(obj_va: u64) -> bool needs {
 }
 
 priv fn mfd_com_qi_u(obj_va: u64, iid: Guid) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease,
+    win32_rt_base.GuestIo
 } {
     let sc = mfd_alloc_u(24u64)
     if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
@@ -150,7 +153,8 @@ priv fn mfd_com_qi_u(obj_va: u64, iid: Guid) -> Result<u64, i32> needs {
 }
 
 priv fn mfd_com_out_ptr_u(obj_va: u64, slot: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease,
+    win32_rt_base.GuestIo
 } {
     let sc = mfd_alloc_u(8u64)
     if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
@@ -162,7 +166,8 @@ priv fn mfd_com_out_ptr_u(obj_va: u64, slot: u64) -> Result<u64, i32> needs {
 }
 
 priv fn idx_queue_event_param_u(eq_va: u64, met: u32, status: i32, pv_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease,
+    win32_rt_base.GuestIo
 } {
     let sc = mfd_alloc_u(16u64)
     if sc == 0u64 { return E_OUTOFMEMORY }
@@ -174,7 +179,8 @@ priv fn idx_queue_event_param_u(eq_va: u64, met: u32, status: i32, pv_va: u64) -
 }
 
 priv fn idx_queue_obj_event_u(eq_va: u64, met: u32, obj_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease,
+    win32_rt_base.GuestIo
 } {
     let sc = mfd_alloc_u(16u64)
     if sc == 0u64 { return E_OUTOFMEMORY }
@@ -186,7 +192,8 @@ priv fn idx_queue_obj_event_u(eq_va: u64, met: u32, obj_va: u64) -> i32 needs {
 }
 
 priv fn idx_queue_time_event_u(eq_va: u64, met: u32, ts: i64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease,
+    win32_rt_base.GuestIo
 } {
     let sc = mfd_alloc_u(40u64)
     if sc == 0u64 { return E_OUTOFMEMORY }
@@ -242,7 +249,8 @@ priv fn idx_seek_stream(mut s: IdxStream, target: i64) {
 }
 
 priv fn idx_release_u(src_va: u64) -> MfDUnlockedResult needs {
-    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = MfDStateLease.take() else { return .StateUnavailable }
     let .Some(obj) = st.idx_sources.remove(src_va) else {
@@ -273,7 +281,8 @@ priv fn idx_release_u(src_va: u64) -> MfDUnlockedResult needs {
 }
 
 priv fn idx_bs_read_at_u(bs_va: u64, offset: u64, dst_va: u64, total: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease,
+    win32_rt_base.GuestIo
 } {
     let sc = mfd_alloc_u(16u64)
     if sc == 0u64 { return E_OUTOFMEMORY }
@@ -304,7 +313,7 @@ priv fn idx_bs_read_at_u(bs_va: u64, offset: u64, dst_va: u64, total: u64) -> i3
 
 priv fn idx_build_sample_u(
     bs_va: u64, file_off: u64, sz: u32, pts: i64, dts: i64, dur: i64, clean: bool, discont: bool, tok_va: u64
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfDHost, MfDStateLease } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfDHost, MfDStateLease, win32_rt_base.GuestIo } {
     let buf = match MfDHost.mf_create_memory_buffer(sz) { .Ok(p) => p, .Err(hr) => return .Err(hr) }
     let sc = mfd_alloc_u(32u64)
     if sc == 0u64 { com_call_release_unlocked(buf); return .Err(E_OUTOFMEMORY) }
@@ -353,7 +362,8 @@ priv fn idx_build_sample_u(
 }
 
 priv fn idx_start_u(src_va: u64, pd_va: u64, fmt_va: u64, pos_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease,
+    win32_rt_base.GuestIo
 } {
     if pd_va == 0u64 || pos_va == 0u64 { return E_POINTER }
     let .Some(st) = MfDStateLease.take() else { return E_UNEXPECTED }
@@ -460,7 +470,8 @@ priv fn idx_start_u(src_va: u64, pd_va: u64, fmt_va: u64, pos_va: u64) -> i32 ne
 }
 
 priv fn idx_change_phase_u(src_va: u64, next_phase: u8, s_ev: u32, p_ev: u32) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = MfDStateLease.take() else { return E_UNEXPECTED }
     let .Some(obj) = st.idx_sources.remove(src_va) else { MfDStateLease.put(move st); return E_INVALIDARG }
@@ -483,7 +494,8 @@ priv fn idx_change_phase_u(src_va: u64, next_phase: u8, s_ev: u32, p_ev: u32) ->
 }
 
 priv fn idx_request_sample_u(src_va: u64, sidx: u64, tok_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = MfDStateLease.take() else { return E_UNEXPECTED }
     let .Some(obj) = st.idx_sources.remove(src_va) else { MfDStateLease.put(move st); return E_INVALIDARG }
@@ -554,7 +566,8 @@ priv fn idx_request_sample_u(src_va: u64, sidx: u64, tok_va: u64) -> i32 needs {
 }
 
 priv fn idx_dispatch_u(is_stream: bool, s: u64, a: Win64Args) -> MfDUnlockedResult needs {
-    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease,
+    win32_rt_base.GuestIo
 } {
     let this_va = a.rcx
     let .Some(st) = MfDStateLease.take() else { return .StateUnavailable }
@@ -697,7 +710,7 @@ priv fn idx_dispatch_u(is_stream: bool, s: u64, a: Win64Args) -> MfDUnlockedResu
 
 priv fn open_indexed_stream_u(
     stream_va: u64, length: u64, buf_va: u64, buf_len: u64, out_va: u64
-) -> MfDUnlockedResult needs { port_guest_mem.GuestMemSys, MfDHost, MfDStateLease } {
+) -> MfDUnlockedResult needs { port_guest_mem.GuestMemSys, MfDHost, MfDStateLease, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return .Handled(hr_rax(E_POINTER)) }
     let _ = guest_wr_u64(out_va, 0u64)
     if stream_va == 0u64 || buf_va == 0u64 || buf_len < 8u64 { return .Handled(hr_rax(E_INVALIDARG)) }

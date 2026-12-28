@@ -43,7 +43,7 @@ priv fn wrap_mul_i64(a: i64, b: i64) -> i64 { a * b }
 
 priv fn d3d12_create_fence(
     mut state: MfplatCoreState, device_va: u64
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let sc = alloc_scratch(mut state, 24u64)
     if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
     let _ = checked_write_guid(state, sc, IID_ID3D12_FENCE)
@@ -95,7 +95,7 @@ priv fn d3d12_cb_finish(
 
 priv fn d3d12_sync_body_destroy(
     mut state: MfplatCoreState, bidx: u32
-) needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let i = bidx.to_u64()
     if i >= state.d3d12_syncs.len() || !state.d3d12_syncs[i].alive { return }
     let body = state.d3d12_syncs[i]
@@ -107,7 +107,7 @@ priv fn d3d12_sync_body_destroy(
 
 priv fn d3d12_cb_body_destroy(
     mut state: MfplatCoreState, bidx: u32
-) needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let i = bidx.to_u64()
     if i >= state.d3d12_cbs.len() || !state.d3d12_cbs[i].alive { return }
     d3d12_cb_finish(mut state, bidx, true)
@@ -121,7 +121,7 @@ priv fn d3d12_cb_body_destroy(
 
 priv fn d3d12_sync_qi(
     mut state: MfplatCoreState, oid: u32, riid_va: u64, ppv_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 || !can_write(state, ppv_va, 8u64) { return E_POINTER }
     let _ = guest_wr_u64(ppv_va, 0u64)
     let .Some(iid) = checked_read_guid(state, riid_va) else { return E_POINTER }
@@ -138,7 +138,7 @@ priv fn d3d12_sync_qi(
 
 priv fn d3d12_sync_ready_cmd(
     mut state: MfplatCoreState, bidx: u32, queue_va: u64, slot: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if queue_va == 0u64 { return E_INVALIDARG }
     let body = state.d3d12_syncs[bidx.to_u64()]
     if body.lost_wait { return MF_E_SHUTDOWN }
@@ -147,7 +147,7 @@ priv fn d3d12_sync_ready_cmd(
 
 priv fn d3d12_sync_enqueue_release(
     mut state: MfplatCoreState, oid: u32, bidx: u32, queue_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if queue_va == 0u64 { return E_INVALIDARG }
     if !MfplatCoreHost.is_platform_active() { return MF_E_SHUTDOWN }
     let body = state.d3d12_syncs[bidx.to_u64()]
@@ -222,7 +222,7 @@ priv fn d3d12_sync_enqueue_release(
 
 priv fn dispatch_d3d12_sync_vt(
     mut state: MfplatCoreState, slot: u64, a: Win64Args
-) -> MfplatCoreOutcome needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> MfplatCoreOutcome needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let .Some(fe) = lookup_face(state, a.rcx) else { return res_i32(if slot == 0u64 { E_POINTER } else { E_INVALIDARG }) }
     if fe.face_kind != FACE_D3D12_SYNC { return res_i32(E_INVALIDARG) }
     let oid = fe.obj_id
@@ -262,7 +262,7 @@ priv fn dispatch_d3d12_sync_vt(
 
 priv fn dispatch_d3d12_cmd_vt(
     mut state: MfplatCoreState, slot: u64, a: Win64Args
-) -> MfplatCoreOutcome needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> MfplatCoreOutcome needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let .Some(fe) = lookup_face(state, a.rcx) else { return res_i32(if slot == 0u64 { E_POINTER } else { E_INVALIDARG }) }
     if fe.face_kind != FACE_D3D12_CMD { return res_i32(E_INVALIDARG) }
     let oid = fe.obj_id
@@ -285,7 +285,7 @@ priv fn dispatch_d3d12_cmd_vt(
 
 priv fn dispatch_d3d12_cb_vt(
     mut state: MfplatCoreState, slot: u64, a: Win64Args
-) -> MfplatCoreOutcome needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> MfplatCoreOutcome needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let .Some(fe) = lookup_face(state, a.rcx) else { return res_i32(E_POINTER) }
     if fe.face_kind != FACE_D3D12_CB { return res_i32(E_INVALIDARG) }
     let oid = fe.obj_id
@@ -322,7 +322,7 @@ priv fn dispatch_d3d12_cb_vt(
 /// `mfplat.dll!MFCreateD3D12SynchronizationObject(pDevice, riid, ppvSyncObject)`.
 pub fn mf_create_d3d12_sync_object(
     mut state: MfplatCoreState, device_va: u64, iid_va: u64, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     if !can_write(state, out_va, 8u64) { return E_POINTER }
     let _ = guest_wr_u64(out_va, 0u64)
@@ -362,7 +362,7 @@ pub fn mf_create_d3d12_sync_object(
 
 priv fn dxgi_manager_body_destroy(
     mut state: MfplatCoreState, bidx: u32
-) needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let i = bidx.to_u64()
     if i >= state.dxgi_managers.len() || !state.dxgi_managers[i].alive { return }
     state.dxgi_managers[i].alive = false
@@ -374,7 +374,7 @@ priv fn dxgi_manager_body_destroy(
 
 priv fn create_dxgi_manager_local(
     mut state: MfplatCoreState
-) -> Result<(u32, u64), i32> needs { port_guest_mem.GuestMemSys } {
+) -> Result<(u32, u64), i32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let tok = state.next_dxgi_token
     if tok == 0u32 { tok = 1u32 }
     state.next_dxgi_token = if tok == std.u32.MAX { 1u32 } else { tok + 1u32 }
@@ -393,7 +393,7 @@ priv fn create_dxgi_manager_local(
 
 priv fn dispatch_dxgi_mgr_vt(
     mut state: MfplatCoreState, slot: u64, a: Win64Args
-) -> MfplatCoreOutcome needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> MfplatCoreOutcome needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let .Some(fe) = lookup_face(state, a.rcx) else { return res_i32(E_INVALIDARG) }
     if fe.face_kind != FACE_DXGI_MGR { return res_i32(E_INVALIDARG) }
     let oid = fe.obj_id
@@ -535,7 +535,7 @@ priv fn dispatch_dxgi_mgr_vt(
 /// `mfplat.dll!MFLockDXGIDeviceManager(pResetToken, ppManager)`.
 pub fn mf_lock_dxgi_device_manager(
     mut state: MfplatCoreState, token_va: u64, mgr_out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if mgr_out_va == 0u64 || !can_write(state, mgr_out_va, 8u64) { return E_POINTER }
     if token_va != 0u64 && !can_write(state, token_va, 4u64) { return E_POINTER }
     let shared = match state.shared_dxgi {
@@ -563,7 +563,7 @@ pub fn mf_lock_dxgi_device_manager(
 /// `mfplat.dll!MFUnlockDXGIDeviceManager()`.
 pub fn mf_unlock_dxgi_device_manager(
     mut state: MfplatCoreState
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let .Some(shared) = state.shared_dxgi else { return S_OK }
     let next_locks = if shared.locks > 0u64 { shared.locks - 1u64 } else { 0u64 }
     if next_locks != 0u64 {
@@ -601,7 +601,7 @@ priv fn time_source_position_at(ts: TimeSourceBody, now: i64) -> i64 {
 
 priv fn write_clock_properties(
     state: MfplatCoreState, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !can_write(state, out_va, 48u64) { return E_POINTER }
     let _ = guest_zero(out_va, 32u64)
     let _ = guest_wr_u64(out_va + 32u64, MF_TICKS_PER_SECOND)
@@ -612,7 +612,7 @@ priv fn write_clock_properties(
 
 priv fn time_source_body_destroy(
     mut state: MfplatCoreState, bidx: u32
-) needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let i = bidx.to_u64()
     if i >= state.time_sources.len() || !state.time_sources[i].alive { return }
     let ts = state.time_sources[i]
@@ -623,7 +623,7 @@ priv fn time_source_body_destroy(
 
 priv fn time_source_qi(
     mut state: MfplatCoreState, oid: u32, riid_va: u64, ppv_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if !can_write(state, ppv_va, 8u64) { return E_POINTER }
     let _ = guest_wr_u64(ppv_va, 0u64)
     let .Some(iid) = checked_read_guid(state, riid_va) else { return E_POINTER }
@@ -640,7 +640,7 @@ priv fn time_source_qi(
 
 priv fn dispatch_time_src_vt(
     mut state: MfplatCoreState, slot: u64, a: Win64Args
-) -> MfplatCoreOutcome needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> MfplatCoreOutcome needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let .Some(fe) = lookup_face(state, a.rcx) else { return res_i32(E_INVALIDARG) }
     if fe.face_kind != FACE_TIME_SRC { return res_i32(E_INVALIDARG) }
     let oid = fe.obj_id
@@ -687,7 +687,7 @@ priv fn dispatch_time_src_vt(
 
 priv fn dispatch_clock_sink_vt(
     mut state: MfplatCoreState, slot: u64, a: Win64Args
-) -> MfplatCoreOutcome needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> MfplatCoreOutcome needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let .Some(fe) = lookup_face(state, a.rcx) else { return res_i32(E_INVALIDARG) }
     if fe.face_kind != FACE_CLOCK_SINK { return res_i32(E_INVALIDARG) }
     let oid = fe.obj_id
@@ -762,7 +762,7 @@ priv fn dispatch_clock_sink_vt(
 
 priv fn dispatch_clock_vt(
     mut state: MfplatCoreState, slot: u64, a: Win64Args
-) -> MfplatCoreOutcome needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> MfplatCoreOutcome needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let .Some(fe) = lookup_face(state, a.rcx) else { return res_i32(E_INVALIDARG) }
     if fe.face_kind != FACE_CLOCK { return res_i32(E_INVALIDARG) }
     let oid = fe.obj_id
@@ -809,7 +809,7 @@ priv fn dispatch_clock_vt(
 /// `mfplat.dll!MFCreateSystemTimeSource(ppSystemTimeSource)`.
 pub fn mf_create_system_time_source(
     mut state: MfplatCoreState, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !can_write(state, out_va, 8u64) { return E_POINTER }
     let .Some((clk_oid, clk_va)) = create_com_object(mut state, OBJ_CLOCK, FACE_CLOCK, 0u32, 0u32) else {
         return E_OUTOFMEMORY

@@ -9,7 +9,8 @@
 namespace win32_mf_b
 
 priv fn dispatch_block_map(mut state: MfBState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => {
@@ -24,7 +25,7 @@ priv fn dispatch_block_map(mut state: MfBState, slot: u64, a: Win64Args) -> u64 
             }
             if !writable_guest(state, a.r8, 8u64) { return hresult_to_rax(E_POINTER) }
             state.block_maps[idx].refs = next
-            port_guest_mem.GuestMemSys.wr_u64(a.r8, a.rcx)
+            let _ = win32_rt_base.wr_u64_io(a.r8, a.rcx)
             hresult_to_rax(S_OK)
         }
         1u64 => {
@@ -55,12 +56,12 @@ priv fn dispatch_block_map(mut state: MfBState, slot: u64, a: Win64Args) -> u64 
             let want_buf = pp_buf != 0u64
             if want_buf && !writable_guest(state, pp_buf, 8u64) { return hresult_to_rax(E_POINTER) }
             if p_idx == 0u64 || !writable_guest(state, p_idx, 4u64) {
-                if want_buf { port_guest_mem.GuestMemSys.wr_u64(pp_buf, 0u64) }
+                if want_buf { let _ = win32_rt_base.wr_u64_io(pp_buf, 0u64) }
                 return hresult_to_rax(E_POINTER)
             }
             if want_buf && spans_overlap(p_idx, 4u64, pp_buf, 8u64) { return hresult_to_rax(E_INVALIDARG) }
-            port_guest_mem.GuestMemSys.wr_u32(p_idx, 0u32)
-            if want_buf { port_guest_mem.GuestMemSys.wr_u64(pp_buf, 0u64) }
+            let _ = win32_rt_base.wr_u32_io(p_idx, 0u32)
+            if want_buf { let _ = win32_rt_base.wr_u64_io(pp_buf, 0u64) }
             if state.block_maps[idx].lifecycle != MAP_LIFE_OPEN { return hresult_to_rax(MF_E_INVALIDREQUEST) }
             if !state.block_maps[idx].can_write {
                 return hresult_to_rax(hresult_from_win32(ERROR_ACCESS_DENIED))
@@ -99,11 +100,11 @@ priv fn dispatch_block_map(mut state: MfBState, slot: u64, a: Win64Args) -> u64 
                     flushed_gen: 0u64
                 })
                 state.block_maps[idx].block_count = new_cnt
-                port_guest_mem.GuestMemSys.wr_u32(p_idx, next_i)
-                port_guest_mem.GuestMemSys.wr_u64(pp_buf, bva)
+                let _ = win32_rt_base.wr_u32_io(p_idx, next_i)
+                let _ = win32_rt_base.wr_u64_io(pp_buf, bva)
             } else {
                 state.block_maps[idx].block_count = new_cnt
-                port_guest_mem.GuestMemSys.wr_u32(p_idx, next_i)
+                let _ = win32_rt_base.wr_u32_io(p_idx, next_i)
             }
             hresult_to_rax(S_OK)
         }
@@ -194,7 +195,7 @@ priv fn dispatch_block_map(mut state: MfBState, slot: u64, a: Win64Args) -> u64 
             }
             match bmap_load_block_for_async(mut state, idx, b_idx, false) {
                 .Ok(bva) => {
-                    port_guest_mem.GuestMemSys.wr_u64(a.r9, bva)
+                    let _ = win32_rt_base.wr_u64_io(a.r9, bva)
                     hresult_to_rax(S_OK)
                 }
                 .Err(hr) => hresult_to_rax(hr)
@@ -288,7 +289,7 @@ priv fn dispatch_block_map(mut state: MfBState, slot: u64, a: Win64Args) -> u64 
             let pp_buf = a.r8
             if pp_buf == 0u64 || !writable_guest(state, pp_buf, 8u64) { return hresult_to_rax(E_POINTER) }
             if p_res != 0u64 && spans_overlap(pp_buf, 8u64, p_res, 8u64) { return hresult_to_rax(E_INVALIDARG) }
-            port_guest_mem.GuestMemSys.wr_u64(pp_buf, 0u64)
+            let _ = win32_rt_base.wr_u64_io(pp_buf, 0u64)
             if p_res == 0u64 || !MfBHost.mf_is_live_native_async_result(p_res) {
                 return hresult_to_rax(E_INVALIDARG)
             }
@@ -300,7 +301,7 @@ priv fn dispatch_block_map(mut state: MfBState, slot: u64, a: Win64Args) -> u64 
                 return hresult_to_rax(E_INVALIDARG)
             }
             if done.hr < 0i32 { return hresult_to_rax(done.hr) }
-            port_guest_mem.GuestMemSys.wr_u64(pp_buf, done.buf_va)
+            let _ = win32_rt_base.wr_u64_io(pp_buf, done.buf_va)
             hresult_to_rax(S_OK)
         }
         11u64 => { // BeginFlush(pCallback, punkState)
@@ -417,7 +418,7 @@ pub fn mf_create_file_block_map(
     dw_creation_disposition: u32,
     dw_flags_and_attributes: u32,
     pp_block_map: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost, win32_rt_base.GuestIo } {
     if pp_block_map == 0u64 { return E_POINTER }
     let .Some(g_out) = capture_span_gen(state, pp_block_map, 8u64) else { return E_POINTER }
     if lp_security_attributes != 0u64
@@ -429,7 +430,7 @@ pub fn mf_create_file_block_map(
         || lp_file_name == 0u64 || (dw_share_mode & FILE_SHARE_WRITE) != 0u32
     {
         if span_still_valid(state, pp_block_map, 8u64, g_out) {
-            port_guest_mem.GuestMemSys.wr_u64(pp_block_map, 0u64)
+            let _ = win32_rt_base.wr_u64_io(pp_block_map, 0u64)
         }
         return E_INVALIDARG
     }
@@ -437,7 +438,7 @@ pub fn mf_create_file_block_map(
         && !readable_range(lp_security_attributes, SECURITY_ATTRIBUTES_WIN64_SIZE)
     {
         if span_still_valid(state, pp_block_map, 8u64, g_out) {
-            port_guest_mem.GuestMemSys.wr_u64(pp_block_map, 0u64)
+            let _ = win32_rt_base.wr_u64_io(pp_block_map, 0u64)
         }
         return E_POINTER
     }
@@ -445,7 +446,7 @@ pub fn mf_create_file_block_map(
         .Ok(u) => move u
         .Err(hr) => {
             if span_still_valid(state, pp_block_map, 8u64, g_out) {
-                port_guest_mem.GuestMemSys.wr_u64(pp_block_map, 0u64)
+                let _ = win32_rt_base.wr_u64_io(pp_block_map, 0u64)
             }
             return hr
         }
@@ -458,13 +459,13 @@ pub fn mf_create_file_block_map(
         .Ok(s) => move s
         .Err(hr) => {
             if span_still_valid(state, pp_block_map, 8u64, g_out) {
-                port_guest_mem.GuestMemSys.wr_u64(pp_block_map, 0u64)
+                let _ = win32_rt_base.wr_u64_io(pp_block_map, 0u64)
             }
             return hr
         }
     }
     if !span_still_valid(state, pp_block_map, 8u64, g_out) { return E_POINTER }
-    port_guest_mem.GuestMemSys.wr_u64(pp_block_map, 0u64)
+    let _ = win32_rt_base.wr_u64_io(pp_block_map, 0u64)
     if raw_name.is_empty() || is_remote_or_device_path(raw_name) { return E_INVALIDARG }
     let full_name = match MfBHost.get_full_path_name(raw_name) {
         .Ok(f) => move f
@@ -553,7 +554,7 @@ pub fn mf_create_file_block_map(
         drop_block_map_if_dead(mut state, idx)
         return E_POINTER
     }
-    port_guest_mem.GuestMemSys.wr_u64(pp_block_map, va)
+    let _ = win32_rt_base.wr_u64_io(pp_block_map, va)
     S_OK
 }
 
@@ -562,16 +563,22 @@ pub fn mf_create_file_block_map(
 // ---------------------------------------------------------------------------
 
 /// Return the unique non-reusable owner ID of a live, untampered local block map.
-pub fn local_block_map_id(state: MfBState, ptr: u64) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, MfBHost
+pub fn local_block_map_id_io(state: MfBState, ptr: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, MfBHost, win32_rt_base.GuestIo
 } {
     let .Some(idx) = pin_block_map(state, ptr) else { return .None }
     .Some(state.block_maps[idx].owner_id)
 }
 
-/// Exclusively claim a local block map for a byte-cache allocator and add a ref.
-pub fn block_map_claim_cache(mut state: MfBState, ptr: u64) -> i32 needs {
+pub fn local_block_map_id(state: MfBState, ptr: u64) -> Option<u64> needs {
     port_guest_mem.GuestMemSys, MfBHost
+} {
+    provide { win32_rt_base.GuestIo.Direct } { local_block_map_id_io(state, ptr) }
+}
+
+/// Exclusively claim a local block map for a byte-cache allocator and add a ref.
+pub fn block_map_claim_cache_io(mut state: MfBState, ptr: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfBHost, win32_rt_base.GuestIo
 } {
     let .Some(idx) = pin_block_map(state, ptr) else { return E_INVALIDARG }
     if state.block_maps[idx].cache_claimed { return MF_E_INVALIDREQUEST }
@@ -580,9 +587,15 @@ pub fn block_map_claim_cache(mut state: MfBState, ptr: u64) -> i32 needs {
     S_OK
 }
 
-/// Release an exclusive byte-cache claim on a local block map and drop its ref.
-pub fn block_map_release_cache(mut state: MfBState, ptr: u64) needs {
+pub fn block_map_claim_cache(mut state: MfBState, ptr: u64) -> i32 needs {
     port_guest_mem.GuestMemSys, MfBHost
+} {
+    provide { win32_rt_base.GuestIo.Direct } { block_map_claim_cache_io(mut state, ptr) }
+}
+
+/// Release an exclusive byte-cache claim on a local block map and drop its ref.
+pub fn block_map_release_cache_io(mut state: MfBState, ptr: u64) needs {
+    port_guest_mem.GuestMemSys, MfBHost, win32_rt_base.GuestIo
 } {
     if pin_block_map(state, ptr) is .Some(idx) {
         state.block_maps[idx].cache_claimed = false
@@ -590,43 +603,79 @@ pub fn block_map_release_cache(mut state: MfBState, ptr: u64) needs {
     }
 }
 
-/// True iff `ptr` names a live local block map currently in the open state.
-pub fn block_map_is_open(state: MfBState, ptr: u64) -> bool needs {
+pub fn block_map_release_cache(mut state: MfBState, ptr: u64) needs {
     port_guest_mem.GuestMemSys, MfBHost
+} {
+    provide { win32_rt_base.GuestIo.Direct } { block_map_release_cache_io(mut state, ptr) }
+}
+
+/// True iff `ptr` names a live local block map currently in the open state.
+pub fn block_map_is_open_io(state: MfBState, ptr: u64) -> bool needs {
+    port_guest_mem.GuestMemSys, MfBHost, win32_rt_base.GuestIo
 } {
     let .Some(idx) = pin_block_map(state, ptr) else { return false }
     state.block_maps[idx].lifecycle == MAP_LIFE_OPEN
 }
 
-/// True iff `ptr` names a live local block map opened with write permission.
-pub fn block_map_can_write(state: MfBState, ptr: u64) -> bool needs {
+pub fn block_map_is_open(state: MfBState, ptr: u64) -> bool needs {
     port_guest_mem.GuestMemSys, MfBHost
+} {
+    provide { win32_rt_base.GuestIo.Direct } { block_map_is_open_io(state, ptr) }
+}
+
+/// True iff `ptr` names a live local block map opened with write permission.
+pub fn block_map_can_write_io(state: MfBState, ptr: u64) -> bool needs {
+    port_guest_mem.GuestMemSys, MfBHost, win32_rt_base.GuestIo
 } {
     let .Some(idx) = pin_block_map(state, ptr) else { return false }
     state.block_maps[idx].can_write
 }
 
-/// Synchronously load `index` from a live local block map into an `IMFMediaBuffer`.
-pub fn block_map_load_sync(mut state: MfBState, ptr: u64, index: u32) -> Result<u64, i32> needs {
+pub fn block_map_can_write(state: MfBState, ptr: u64) -> bool needs {
     port_guest_mem.GuestMemSys, MfBHost
+} {
+    provide { win32_rt_base.GuestIo.Direct } { block_map_can_write_io(state, ptr) }
+}
+
+/// Synchronously load `index` from a live local block map into an `IMFMediaBuffer`.
+pub fn block_map_load_sync_io(mut state: MfBState, ptr: u64, index: u32) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, MfBHost, win32_rt_base.GuestIo
 } {
     let .Some(idx) = pin_block_map(state, ptr) else { return .Err(E_INVALIDARG) }
     bmap_load_block_for_async(mut state, idx, index, true)
 }
 
-/// Synchronously flush all dirty blocks on a live local block map.
-pub fn block_map_flush_sync(mut state: MfBState, ptr: u64) -> i32 needs {
+pub fn block_map_load_sync(mut state: MfBState, ptr: u64, index: u32) -> Result<u64, i32> needs {
     port_guest_mem.GuestMemSys, MfBHost
+} {
+    provide { win32_rt_base.GuestIo.Direct } { block_map_load_sync_io(mut state, ptr, index) }
+}
+
+/// Synchronously flush all dirty blocks on a live local block map.
+pub fn block_map_flush_sync_io(mut state: MfBState, ptr: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfBHost, win32_rt_base.GuestIo
 } {
     let .Some(idx) = pin_block_map(state, ptr) else { return E_INVALIDARG }
     bmap_flush_internal(mut state, idx, false)
 }
 
-/// Synchronously flush and close a live local block map.
-pub fn block_map_close_sync(mut state: MfBState, ptr: u64) needs {
+pub fn block_map_flush_sync(mut state: MfBState, ptr: u64) -> i32 needs {
     port_guest_mem.GuestMemSys, MfBHost
+} {
+    provide { win32_rt_base.GuestIo.Direct } { block_map_flush_sync_io(mut state, ptr) }
+}
+
+/// Synchronously flush and close a live local block map.
+pub fn block_map_close_sync_io(mut state: MfBState, ptr: u64) needs {
+    port_guest_mem.GuestMemSys, MfBHost, win32_rt_base.GuestIo
 } {
     if pin_block_map(state, ptr) is .Some(idx) {
         bmap_close_now(mut state, idx)
     }
+}
+
+pub fn block_map_close_sync(mut state: MfBState, ptr: u64) needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    provide { win32_rt_base.GuestIo.Direct } { block_map_close_sync_io(mut state, ptr) }
 }

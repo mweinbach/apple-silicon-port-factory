@@ -171,7 +171,7 @@ priv fn release_cancel_cookie_va(mut st: MfCoreState, cookie_va: u64) needs { po
     }
 }
 
-priv fn dispatch_cancel_cookie_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn dispatch_cancel_cookie_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_CANCEL_COOKIE) else {
         if slot == 1u32 || slot == 2u32 { return 0u64 }
         return hr_to_rax(E_INVALIDARG)
@@ -212,7 +212,7 @@ priv fn create_owned_async_result(
     object_type: u32,
     shutdown_on_drop: bool,
     validate_state: bool,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let .Some(id) = alloc_obj_id(mut st) else { return .None }
     let .Some(comp_id) = alloc_progress_id(mut st) else { return .None }
     let .Some(base) = alloc_com_header_sized(mut st, KIND_ASYNC_RESULT, id, [VT_OWNED_ASYNC_RESULT], 64u64) else { return .None }
@@ -231,7 +231,7 @@ priv fn create_owned_async_result(
     .Some(base)
 }
 
-priv fn dispatch_owned_async_result_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn dispatch_owned_async_result_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_ASYNC_RESULT) else {
         if slot == 1u32 || slot == 2u32 || slot == 7u32 { return 0u64 }
         return hr_to_rax(E_INVALIDARG)
@@ -317,7 +317,7 @@ pub fn claim_owned_async_result(
     result_va: u64,
     expected_owner: u64,
     mismatch_hr: i32,
-) -> Result<(u32, u64), i32> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+) -> Result<(u32, u64), i32> needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, result_va, KIND_ASYNC_RESULT) else { return .Err(mismatch_hr) }
     let comp_id = if st.async_results.get_view(e.id) is .Some(r) { r.completion_id } else { return .Err(mismatch_hr) }
     let .Some(comp) = st.completions.remove(comp_id) else { return .Err(mismatch_hr) }
@@ -341,7 +341,7 @@ pub fn claim_owned_async_result(
     .Ok((kind, ov))
 }
 
-priv fn dispatch_guarded_stream_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn dispatch_guarded_stream_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_GUARDED_STREAM) else {
         if slot == 1u32 || slot == 2u32 { return 0u64 }
         return hr_to_rax(E_INVALIDARG)
@@ -436,7 +436,7 @@ priv fn dispatch_guarded_stream_slot(mut st: MfCoreState, slot: u32, a: Win64Arg
     hr_to_rax(hr)
 }
 
-priv fn dispatch_delivery_cb_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn dispatch_delivery_cb_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_DELIVERY_CB) else {
         if slot == 1u32 || slot == 2u32 { return 0u64 }
         return hr_to_rax(E_INVALIDARG)
@@ -506,7 +506,7 @@ priv fn dispatch_delivery_cb_slot(mut st: MfCoreState, slot: u32, a: Win64Args) 
     }
 }
 
-priv fn dispatch_bridge_cb_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn dispatch_bridge_cb_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_BRIDGE_CB) else {
         if slot == 1u32 || slot == 2u32 { return 0u64 }
         return hr_to_rax(E_INVALIDARG)
@@ -637,7 +637,7 @@ priv fn asf_plugin_begin(
     pp_cookie: u64,
     p_cb: u64,
     punk_state: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let .Some(pe) = lookup_com(st, this_va, KIND_ASF_PLUGIN) else { return E_INVALIDARG }
     if pp_cookie != 0u64 && !write_checked_u64(st, pp_cookie, 0u64) { return E_POINTER }
     if p_bs == 0u64 || p_cb == 0u64 { return E_POINTER }
@@ -808,7 +808,7 @@ priv fn asf_plugin_begin(
     S_OK
 }
 
-priv fn asf_plugin_cancel(mut st: MfCoreState, this_va: u64, cookie_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn asf_plugin_cancel(mut st: MfCoreState, this_va: u64, cookie_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let .Some(pe) = lookup_com(st, this_va, KIND_ASF_PLUGIN) else { return E_INVALIDARG }
     if cookie_va == 0u64 { return E_POINTER }
     let .Some(ce) = lookup_com(st, cookie_va, KIND_CANCEL_COOKIE) else { return E_UNEXPECTED }
@@ -831,7 +831,7 @@ priv fn asf_plugin_cancel(mut st: MfCoreState, this_va: u64, cookie_va: u64) -> 
     S_OK
 }
 
-priv fn dispatch_asf_plugin_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn dispatch_asf_plugin_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let .Some(pe) = lookup_com(st, a.rcx, KIND_ASF_PLUGIN) else {
         if slot == 1u32 || slot == 2u32 { return 0u64 }
         return hr_to_rax(E_INVALIDARG)
@@ -900,7 +900,7 @@ pub fn mf_create_asf_byte_stream_plugin(
     mut st: MfCoreState,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_INVALIDARG }
     if !writable_guest(st, ppv_va, 8u64) { return E_POINTER }
     // Snapshot `riid` before zeroing `*ppvHandler` in case they alias.

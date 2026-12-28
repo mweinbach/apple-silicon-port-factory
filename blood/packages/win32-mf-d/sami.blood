@@ -14,7 +14,8 @@ priv const SAMI_READ_CHUNK: u64 = 64u64 * 1024u64
 priv const SAMI_MAX_PROBE_BYTES: u64 = 6u64
 
 priv fn sami_is_own_object(state: MfDState, obj: u64) -> bool needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     if obj == 0u64 { return false }
     if state.sami_plugins.contains(obj) || state.sami_cookie_objs.contains(obj)
@@ -25,13 +26,13 @@ priv fn sami_is_own_object(state: MfDState, obj: u64) -> bool needs {
         return true
     }
     if readable_range(obj, 8u64) {
-        let vt = port_guest_mem.GuestMemSys.rd_u64(obj)
+        let vt = win32_rt_base.rd_u64_io(obj) ?? 0u64
         if is_own_com_vtable_ptr(state, vt) { return true }
     }
     false
 }
 
-priv fn sami_validate_unk(obj: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfDHost } {
+priv fn sami_validate_unk(obj: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     if obj == 0u64 { return .Err(E_POINTER) }
     let af = match com_method_hr(obj, 1u64) { .Ok(f) => f, .Err(hr) => return .Err(hr) }
     if com_method_hr(obj, 2u64) is .Err(hr) { return .Err(hr) }
@@ -39,7 +40,8 @@ priv fn sami_validate_unk(obj: u64) -> Result<u64, i32> needs { port_guest_mem.G
 }
 
 priv fn sami_validate_cb(state: MfDState, cb: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     if cb == 0u64 { return .Err(E_POINTER) }
     let af = match com_method_hr(cb, 1u64) { .Ok(f) => f, .Err(hr) => return .Err(hr) }
@@ -51,7 +53,8 @@ priv fn sami_validate_cb(state: MfDState, cb: u64) -> Result<u64, i32> needs {
 }
 
 priv fn sami_queue_ev_var(mut state: MfDState, q: u64, met: u32, ext: Guid, status: i32, pv_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     let eg = priv_alloc(mut state, 16u64)
     if eg == 0u64 { return E_OUTOFMEMORY }
@@ -62,19 +65,21 @@ priv fn sami_queue_ev_var(mut state: MfDState, q: u64, met: u32, ext: Guid, stat
 }
 
 priv fn sami_queue_ev_i8(mut state: MfDState, q: u64, met: u32, pos_hns: i64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     let pv = priv_alloc_zero(mut state, PROPVARIANT_SIZE)
     if pv == 0u64 { return E_OUTOFMEMORY }
-    port_guest_mem.GuestMemSys.wr_u16(pv, VT_I8)
-    port_guest_mem.GuestMemSys.wr_u64(pv + 8u64, pos_hns.cast_unsigned())
+    let _ = win32_rt_base.wr_u16_io(pv, VT_I8)
+    let _ = win32_rt_base.wr_u64_io(pv + 8u64, pos_hns.cast_unsigned())
     let hr = sami_queue_ev_var(mut state, q, met, GUID_ZERO, S_OK, pv)
     priv_free(mut state, pv)
     hr
 }
 
 priv fn sami_queue_ev_unk(mut state: MfDState, q: u64, met: u32, unk: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     let eg = priv_alloc_zero(mut state, 16u64)
     if eg == 0u64 { return E_OUTOFMEMORY }
@@ -84,7 +89,8 @@ priv fn sami_queue_ev_unk(mut state: MfDState, q: u64, met: u32, unk: u64) -> i3
 }
 
 priv fn sami_src_headers_ok(state: MfDState, s: SamiSourceObj) -> bool needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     s.refs > 0u32
         && header_matches(s.hdr_source, state.vtables.sami_source)
@@ -97,14 +103,15 @@ priv fn sami_src_expected_addr(s: SamiSourceObj, kind: u32) -> u64 {
 }
 
 priv fn sami_src_qi(mut state: MfDState, this: u64, kind: u32, riid: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     if !writable_guest_ptr(state, ppv) { return E_POINTER }
     let iid = match read_guest_guid(riid) {
         .Ok(g) => g
-        .Err(hr) => { port_guest_mem.GuestMemSys.wr_u64(ppv, 0u64); return hr }
+        .Err(hr) => { let _ = win32_rt_base.wr_u64_io(ppv, 0u64); return hr }
     }
-    port_guest_mem.GuestMemSys.wr_u64(ppv, 0u64)
+    let _ = win32_rt_base.wr_u64_io(ppv, 0u64)
     let .Some(primary) = state.sami_source_aliases.get_cloned(this) else { return E_INVALIDARG }
     let .Some(obj) = state.sami_sources.remove(primary) else { return E_INVALIDARG }
     let ok_hdr = obj.refs > 0u32
@@ -126,12 +133,13 @@ priv fn sami_src_qi(mut state: MfDState, this: u64, kind: u32, riid: u64, ppv: u
     if obj.refs == std.u32.MAX { state.sami_sources.insert(primary, move obj); return E_OUTOFMEMORY }
     obj.refs += 1u32
     state.sami_sources.insert(primary, move obj)
-    port_guest_mem.GuestMemSys.wr_u64(ppv, out_ptr)
+    let _ = win32_rt_base.wr_u64_io(ppv, out_ptr)
     S_OK
 }
 
 priv fn sami_src_add_ref(mut state: MfDState, this: u64, kind: u32) -> u32 needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(primary) = state.sami_source_aliases.get_cloned(this) else { return 0u32 }
     let .Some(obj) = state.sami_sources.remove(primary) else { return 0u32 }
@@ -148,7 +156,8 @@ priv fn sami_src_add_ref(mut state: MfDState, this: u64, kind: u32) -> u32 needs
 }
 
 priv fn sami_src_release(mut state: MfDState, this: u64, kind: u32) -> u32 needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(primary) = state.sami_source_aliases.get_cloned(this) else { return 0u32 }
     let .Some(obj) = state.sami_sources.remove(primary) else { return 0u32 }
@@ -195,7 +204,8 @@ priv fn sami_ms_to_hns(ms: u64) -> i64 {
 }
 
 priv fn sami_release_streams_rt(mut state: MfDState, xs: [SamiStreamRt]) needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     for i in 0u64..xs.len() {
         let _ = com_call_release(mut state, xs[i].descriptor_va)
@@ -204,7 +214,8 @@ priv fn sami_release_streams_rt(mut state: MfDState, xs: [SamiStreamRt]) needs {
 }
 
 priv fn sami_build_media_source(mut state: MfDState, parsed: ParsedSami) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     let rts: Vec<SamiStreamRt> = []
     let raw_sds: Vec<u64> = []
@@ -218,7 +229,7 @@ priv fn sami_build_media_source(mut state: MfDState, parsed: ParsedSami) -> Resu
         if hr >= 0i32 { hr = attr_set_u32(mut state, mt, MF_MT_ALL_SAMPLES_INDEPENDENT, 1u32) }
         let mt_arr = priv_alloc(mut state, 8u64)
         if mt_arr == 0u64 { hr = E_OUTOFMEMORY }
-        if hr >= 0i32 { port_guest_mem.GuestMemSys.wr_u64(mt_arr, mt) }
+        if hr >= 0i32 { let _ = win32_rt_base.wr_u64_io(mt_arr, mt) }
         let sd: u64 = if hr >= 0i32 {
             match MfDHost.mf_create_stream_descriptor(sid, mt_arr, 1u32) {
                 .Ok(p) => p, .Err(e) => { hr = e; 0u64 }
@@ -254,7 +265,7 @@ priv fn sami_build_media_source(mut state: MfDState, parsed: ParsedSami) -> Resu
     }
     let sd_arr = priv_alloc(mut state, raw_sds.len() * 8u64)
     if sd_arr == 0u64 { sami_release_streams_rt(mut state, rts.view_of()); return .Err(E_OUTOFMEMORY) }
-    for i in 0u64..raw_sds.len() { port_guest_mem.GuestMemSys.wr_u64(sd_arr + i * 8u64, raw_sds[i]) }
+    for i in 0u64..raw_sds.len() { let _ = win32_rt_base.wr_u64_io(sd_arr + i * 8u64, raw_sds[i]) }
     let pd_res = MfDHost.mf_create_presentation_descriptor(sd_arr, raw_sds.len().to_u32())
     priv_free(mut state, sd_arr)
     let pd = match pd_res { .Ok(p) => p, .Err(hr) => { sami_release_streams_rt(mut state, rts.view_of()); return .Err(hr) } }
@@ -306,7 +317,8 @@ priv fn sami_build_media_source(mut state: MfDState, parsed: ParsedSami) -> Resu
 }
 
 priv fn sami_read_and_open(mut state: MfDState, bs: u64, cookie_id: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     if state.sami_cookies.get_cloned(cookie_id) is .Some(c) && c.cancelled {
         return .Err(MF_E_OPERATION_CANCELLED)
@@ -346,14 +358,14 @@ priv fn sami_read_and_open(mut state: MfDState, bs: u64, cookie_id: u64) -> Resu
                         6u64 - raw.len()
                     } else if rem < SAMI_READ_CHUNK { rem } else { SAMI_READ_CHUNK }
                     let rhr = com_call_slot(mut state, bs, 9u64, chunk_va + 8u64, want, chunk_va)
-                    let got = port_guest_mem.GuestMemSys.rd_u32(chunk_va).to_u64()
+                    let got = (win32_rt_base.rd_u32_io(chunk_va) ?? 0u32).to_u64()
                     if rhr < 0i32 { ok_read = rhr; break }
                     if got > want { ok_read = MF_E_INVALID_FILE_FORMAT; break }
                     if got == 0u64 {
                         if !sig_checked { ok_read = MF_E_CANNOT_PARSE_BYTESTREAM }
                         break
                     }
-                    for i in 0u64..got { raw.push(port_guest_mem.GuestMemSys.rd_u8(chunk_va + 8u64 + i)) }
+                    for i in 0u64..got { raw.push(win32_rt_base.rd_u8_io(chunk_va + 8u64 + i) ?? 0u8) }
                     if !sig_checked && raw.len() >= 6u64 {
                         sig_checked = true
                         let sig: [u8; 6] = [60u8, 83u8, 65u8, 77u8, 73u8, 62u8]
@@ -380,7 +392,8 @@ priv fn sami_read_and_open(mut state: MfDState, bs: u64, cookie_id: u64) -> Resu
 }
 
 priv fn sami_ev_get(mut state: MfDState, q: u64, flags: u32, pp_ev: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     let (hr, ev) = com_call_out_ptr(mut state, q, 3u64, flags.to_u64())
     if hr < 0i32 { return hr }
@@ -391,7 +404,8 @@ priv fn sami_ev_get(mut state: MfDState, q: u64, flags: u32, pp_ev: u64) -> i32 
 }
 
 priv fn sami_ev_begin(mut state: MfDState, q: u64, cb: u64, st: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     let af = match sami_validate_cb(state, cb) { .Ok(f) => f, .Err(hr) => return hr }
     let _ = invoke_target(mut state, af, [cb])
@@ -410,7 +424,8 @@ priv fn sami_ev_begin(mut state: MfDState, q: u64, cb: u64, st: u64) -> i32 need
 }
 
 priv fn sami_ev_end(mut state: MfDState, q: u64, p_res: u64, pp_ev: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     if p_res == 0u64 || !MfDHost.is_native_async_result(p_res) { return E_INVALIDARG }
     let _ = com_call_add_ref(mut state, p_res)
@@ -425,7 +440,8 @@ priv fn sami_ev_end(mut state: MfDState, q: u64, p_res: u64, pp_ev: u64) -> i32 
 }
 
 priv fn sami_src_start(mut state: MfDState, this: u64, p_pd: u64, p_fmt: u64, p_pos: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(primary) = state.sami_source_aliases.get_cloned(this) else { return E_INVALIDARG }
     let .Some(obj) = state.sami_sources.remove(primary) else { return E_INVALIDARG }
@@ -441,10 +457,10 @@ priv fn sami_src_start(mut state: MfDState, this: u64, p_pd: u64, p_fmt: u64, p_
         let fg = match read_guest_guid(p_fmt) { .Ok(g) => g, .Err(hr) => return hr }
         if fg != GUID_ZERO { return MF_E_UNSUPPORTED_TIME_FORMAT }
     }
-    let vt = port_guest_mem.GuestMemSys.rd_u16(p_pos)
+    let vt = win32_rt_base.rd_u16_io(p_pos) ?? 0u16
     let target: Option<i64> = if vt == VT_EMPTY { .None }
     else if vt == VT_I8 {
-        let ts = port_guest_mem.GuestMemSys.rd_u64(p_pos + 8u64).cast_signed()
+        let ts = (win32_rt_base.rd_u64_io(p_pos + 8u64) ?? 0u64).cast_signed()
         if ts < 0i64 || ts > dur { return MF_E_INVALID_POSITION }
         .Some(ts)
     } else { return MF_E_INVALID_POSITION }
@@ -459,8 +475,8 @@ priv fn sami_src_start(mut state: MfDState, this: u64, p_pd: u64, p_fmt: u64, p_
         let sc = priv_alloc_zero(mut state, 16u64)
         if sc == 0u64 { return E_OUTOFMEMORY }
         let hr = com_call_slot(mut state, p_pd, 34u64, i, sc, sc + 8u64)
-        let fl = port_guest_mem.GuestMemSys.rd_u32(sc).cast_signed()
-        let sd = port_guest_mem.GuestMemSys.rd_u64(sc + 8u64)
+        let fl = (win32_rt_base.rd_u32_io(sc) ?? 0u32).cast_signed()
+        let sd = win32_rt_base.rd_u64_io(sc + 8u64) ?? 0u64
         priv_free(mut state, sc)
         if hr < 0i32 { return hr }
         if sd == 0u64 { return E_INVALIDARG }
@@ -528,7 +544,8 @@ priv fn sami_src_start(mut state: MfDState, this: u64, p_pd: u64, p_fmt: u64, p_
 }
 
 priv fn sami_stream_release(mut state: MfDState, this: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     if !header_matches(this, state.vtables.sami_stream) { return 0u32 }
     let .Some(h) = state.sami_streams.remove(this) else { return 0u32 }
@@ -543,7 +560,8 @@ priv fn sami_stream_release(mut state: MfDState, this: u64) -> u32 needs {
 }
 
 priv fn sami_stream_request_sample(mut state: MfDState, this: u64, p_token: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     if !header_matches(this, state.vtables.sami_stream) { return E_INVALIDARG }
     let .Some(h) = state.sami_streams.get_cloned(this) else { return E_INVALIDARG }
@@ -657,7 +675,8 @@ priv fn sami_stream_request_sample(mut state: MfDState, this: u64, p_token: u64)
 }
 
 priv fn sami_plugin_begin(mut state: MfDState, this: u64, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     let p_bs = a.rdx
     let p_url = a.r8
@@ -768,7 +787,8 @@ priv fn sami_plugin_begin(mut state: MfDState, this: u64, a: Win64Args) -> i32 n
 }
 
 priv fn sami_worker_release(mut state: MfDState, this: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     if !header_matches(this, state.vtables.sami_worker) { return 0u32 }
     let .Some(w) = state.sami_workers.remove(this) else { return 0u32 }
@@ -788,18 +808,19 @@ priv fn sami_worker_release(mut state: MfDState, this: u64) -> u32 needs {
 }
 
 priv fn dispatch_sami_plugin(mut state: MfDState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => {
             if !writable_guest_ptr(state, a.r8) { return hr_rax(E_POINTER) }
-            let iid = match read_guest_guid(a.rdx) { .Ok(g) => g, .Err(hr) => { port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64); return hr_rax(hr) } }
-            port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64)
+            let iid = match read_guest_guid(a.rdx) { .Ok(g) => g, .Err(hr) => { let _ = win32_rt_base.wr_u64_io(a.r8, 0u64); return hr_rax(hr) } }
+            let _ = win32_rt_base.wr_u64_io(a.r8, 0u64)
             if !header_matches(a.rcx, state.vtables.sami_plugin) { return hr_rax(E_INVALIDARG) }
             let .Some(p) = state.sami_plugins.get_cloned(a.rcx) else { return hr_rax(E_INVALIDARG) }
             if iid == IID_IUNKNOWN || iid == IID_IMFBYTE_STREAM_HANDLER {
                 state.sami_plugins.insert(a.rcx, SamiPluginObj { refs: sat_add32(p.refs, 1u32), owner_id: p.owner_id })
-                port_guest_mem.GuestMemSys.wr_u64(a.r8, a.rcx); hr_rax(S_OK)
+                let _ = win32_rt_base.wr_u64_io(a.r8, a.rcx); hr_rax(S_OK)
             } else { hr_rax(E_NOINTERFACE) }
         }
         1u64 => {
@@ -825,16 +846,16 @@ priv fn dispatch_sami_plugin(mut state: MfDState, slot: u64, a: Win64Args) -> u6
             let .Some(p) = state.sami_plugins.get_cloned(a.rcx) else { return hr_rax(E_INVALIDARG) }
             if !writable_guest_bytes(state, a.r8, 4u64) || !writable_guest_ptr(state, a.r9) { return hr_rax(E_POINTER) }
             if spans_overlap(a.r8, 4u64, a.r9, 8u64) { return hr_rax(E_INVALIDARG) }
-            port_guest_mem.GuestMemSys.wr_u32(a.r8, MF_OBJECT_INVALID)
-            port_guest_mem.GuestMemSys.wr_u64(a.r9, 0u64)
+            let _ = win32_rt_base.wr_u32_io(a.r8, MF_OBJECT_INVALID)
+            let _ = win32_rt_base.wr_u64_io(a.r9, 0u64)
             if a.rdx == 0u64 { return hr_rax(E_POINTER) }
             let .Some(outc) = state.sami_outcomes.get_cloned(a.rdx) else { return hr_rax(E_UNEXPECTED) }
             if outc.owner_id != p.owner_id { return hr_rax(E_UNEXPECTED) }
             let _ = state.sami_outcomes.remove(a.rdx)
             match outc.val {
                 .Ok(src) => {
-                    port_guest_mem.GuestMemSys.wr_u32(a.r8, MF_OBJECT_MEDIASOURCE)
-                    port_guest_mem.GuestMemSys.wr_u64(a.r9, src)
+                    let _ = win32_rt_base.wr_u32_io(a.r8, MF_OBJECT_MEDIASOURCE)
+                    let _ = win32_rt_base.wr_u64_io(a.r9, src)
                     hr_rax(S_OK)
                 }
                 .Err(hr) => hr_rax(hr)
@@ -855,7 +876,7 @@ priv fn dispatch_sami_plugin(mut state: MfDState, slot: u64, a: Win64Args) -> u6
         6u64 => {
             if !header_matches(a.rcx, state.vtables.sami_plugin) || !state.sami_plugins.contains(a.rcx) { return hr_rax(E_INVALIDARG) }
             if !writable_guest_ptr(state, a.rdx) { return hr_rax(E_POINTER) }
-            port_guest_mem.GuestMemSys.wr_u64(a.rdx, SAMI_MAX_PROBE_BYTES)
+            let _ = win32_rt_base.wr_u64_io(a.rdx, SAMI_MAX_PROBE_BYTES)
             hr_rax(S_OK)
         }
         _ => hr_rax(E_NOTIMPL)
@@ -863,7 +884,8 @@ priv fn dispatch_sami_plugin(mut state: MfDState, slot: u64, a: Win64Args) -> u6
 }
 
 priv fn dispatch_sami_source(mut state: MfDState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => hr_rax(sami_src_qi(mut state, a.rcx, 0u32, a.rdx, a.r8))
@@ -909,7 +931,7 @@ priv fn dispatch_sami_source(mut state: MfDState, slot: u64, a: Win64Args) -> u6
             let sd = o.phase == .Shutdown
             state.sami_sources.insert(pr, move o)
             if sd { return hr_rax(MF_E_SHUTDOWN) }
-            port_guest_mem.GuestMemSys.wr_u32(a.rdx, MFMEDIASOURCE_CAN_SEEK | MFMEDIASOURCE_CAN_PAUSE)
+            let _ = win32_rt_base.wr_u32_io(a.rdx, MFMEDIASOURCE_CAN_SEEK | MFMEDIASOURCE_CAN_PAUSE)
             hr_rax(S_OK)
         }
         8u64 => {
@@ -963,7 +985,8 @@ priv fn dispatch_sami_source(mut state: MfDState, slot: u64, a: Win64Args) -> u6
 }
 
 priv fn dispatch_sami_style(mut state: MfDState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => hr_rax(sami_src_qi(mut state, a.rcx, 2u32, a.rdx, a.r8))
@@ -975,7 +998,7 @@ priv fn dispatch_sami_style(mut state: MfDState, slot: u64, a: Win64Args) -> u64
             let .Some(o) = state.sami_sources.remove(pr) else { return hr_rax(E_INVALIDARG) }
             let c = o.parsed.styles.len().to_u32()
             state.sami_sources.insert(pr, move o)
-            port_guest_mem.GuestMemSys.wr_u32(a.rdx, c)
+            let _ = win32_rt_base.wr_u32_io(a.rdx, c)
             hr_rax(S_OK)
         }
         4u64 => {
@@ -1016,7 +1039,7 @@ priv fn dispatch_sami_style(mut state: MfDState, slot: u64, a: Win64Args) -> u64
             }
             state.sami_sources.insert(pr, move o)
             let mem = match alloc_cotask_wide_str(mut state, txt) { .Ok(p) => p, .Err(hr) => return hr_rax(hr) }
-            port_guest_mem.GuestMemSys.wr_u64(a.rdx, mem)
+            let _ = win32_rt_base.wr_u64_io(a.rdx, mem)
             hr_rax(S_OK)
         }
         _ => hr_rax(E_NOTIMPL)
@@ -1024,18 +1047,19 @@ priv fn dispatch_sami_style(mut state: MfDState, slot: u64, a: Win64Args) -> u64
 }
 
 priv fn dispatch_sami_stream(mut state: MfDState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => {
             if !writable_guest_ptr(state, a.r8) { return hr_rax(E_POINTER) }
-            let iid = match read_guest_guid(a.rdx) { .Ok(g) => g, .Err(hr) => { port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64); return hr_rax(hr) } }
-            port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64)
+            let iid = match read_guest_guid(a.rdx) { .Ok(g) => g, .Err(hr) => { let _ = win32_rt_base.wr_u64_io(a.r8, 0u64); return hr_rax(hr) } }
+            let _ = win32_rt_base.wr_u64_io(a.r8, 0u64)
             if !header_matches(a.rcx, state.vtables.sami_stream) { return hr_rax(E_INVALIDARG) }
             let .Some(h) = state.sami_streams.get_cloned(a.rcx) else { return hr_rax(E_INVALIDARG) }
             if iid == IID_IUNKNOWN || iid == IID_IMFMEDIA_EVENT_GENERATOR || iid == IID_IMFMEDIA_STREAM {
                 state.sami_streams.insert(a.rcx, SamiStreamHandleObj { refs: sat_add32(h.refs, 1u32), source_primary: h.source_primary, stream_index: h.stream_index })
-                port_guest_mem.GuestMemSys.wr_u64(a.r8, a.rcx); hr_rax(S_OK)
+                let _ = win32_rt_base.wr_u64_io(a.r8, a.rcx); hr_rax(S_OK)
             } else { hr_rax(E_NOINTERFACE) }
         }
         1u64 => {
@@ -1086,7 +1110,7 @@ priv fn dispatch_sami_stream(mut state: MfDState, slot: u64, a: Win64Args) -> u6
             let sd = o.phase == .Shutdown
             state.sami_sources.insert(h.source_primary, move o)
             if sd || sami_src_add_ref(mut state, h.source_primary, 0u32) == 0u32 { return hr_rax(MF_E_SHUTDOWN) }
-            port_guest_mem.GuestMemSys.wr_u64(a.rdx, h.source_primary)
+            let _ = win32_rt_base.wr_u64_io(a.rdx, h.source_primary)
             hr_rax(S_OK)
         }
         8u64 => {
@@ -1098,7 +1122,7 @@ priv fn dispatch_sami_stream(mut state: MfDState, slot: u64, a: Win64Args) -> u6
             state.sami_sources.insert(h.source_primary, move o)
             if sd { return hr_rax(MF_E_SHUTDOWN) }
             let _ = com_call_add_ref(mut state, desc)
-            port_guest_mem.GuestMemSys.wr_u64(a.rdx, desc)
+            let _ = win32_rt_base.wr_u64_io(a.rdx, desc)
             hr_rax(S_OK)
         }
         9u64 => hr_rax(sami_stream_request_sample(mut state, a.rcx, a.rdx))
@@ -1107,20 +1131,21 @@ priv fn dispatch_sami_stream(mut state: MfDState, slot: u64, a: Win64Args) -> u6
 }
 
 priv fn dispatch_sami_vtable(mut state: MfDState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     if slot < 7u64 { return dispatch_sami_plugin(mut state, slot, a) }
     if slot < 10u64 {
         let cs = slot - 7u64
         if cs == 0u64 {
             if !writable_guest_ptr(state, a.r8) { return hr_rax(E_POINTER) }
-            let iid = match read_guest_guid(a.rdx) { .Ok(g) => g, .Err(hr) => { port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64); return hr_rax(hr) } }
-            port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64)
+            let iid = match read_guest_guid(a.rdx) { .Ok(g) => g, .Err(hr) => { let _ = win32_rt_base.wr_u64_io(a.r8, 0u64); return hr_rax(hr) } }
+            let _ = win32_rt_base.wr_u64_io(a.r8, 0u64)
             if !header_matches(a.rcx, state.vtables.sami_cookie) { return hr_rax(E_INVALIDARG) }
             let .Some(co) = state.sami_cookie_objs.get_cloned(a.rcx) else { return hr_rax(E_INVALIDARG) }
             if iid == IID_IUNKNOWN {
                 state.sami_cookie_objs.insert(a.rcx, SamiCookieObj { refs: sat_add32(co.refs, 1u32), cookie_id: co.cookie_id })
-                port_guest_mem.GuestMemSys.wr_u64(a.r8, a.rcx); return hr_rax(S_OK)
+                let _ = win32_rt_base.wr_u64_io(a.r8, a.rcx); return hr_rax(S_OK)
             }
             return hr_rax(E_NOINTERFACE)
         }
@@ -1145,8 +1170,8 @@ priv fn dispatch_sami_vtable(mut state: MfDState, slot: u64, a: Win64Args) -> u6
         let ws = slot - 10u64
         if ws == 0u64 {
             if !writable_guest_ptr(state, a.r8) { return hr_rax(E_POINTER) }
-            let iid = match read_guest_guid(a.rdx) { .Ok(g) => g, .Err(hr) => { port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64); return hr_rax(hr) } }
-            port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64)
+            let iid = match read_guest_guid(a.rdx) { .Ok(g) => g, .Err(hr) => { let _ = win32_rt_base.wr_u64_io(a.r8, 0u64); return hr_rax(hr) } }
+            let _ = win32_rt_base.wr_u64_io(a.r8, 0u64)
             if !header_matches(a.rcx, state.vtables.sami_worker) { return hr_rax(E_INVALIDARG) }
             let .Some(w) = state.sami_workers.get_cloned(a.rcx) else { return hr_rax(E_INVALIDARG) }
             if iid == IID_IUNKNOWN || iid == IID_IMFASYNC_CALLBACK {
@@ -1154,7 +1179,7 @@ priv fn dispatch_sami_vtable(mut state: MfDState, slot: u64, a: Win64Args) -> u6
                     refs: sat_add32(w.refs, 1u32), stream_va: w.stream_va, cookie_id: w.cookie_id
                     async_result_va: w.async_result_va, has_permit: w.has_permit
                 })
-                port_guest_mem.GuestMemSys.wr_u64(a.r8, a.rcx); return hr_rax(S_OK)
+                let _ = win32_rt_base.wr_u64_io(a.r8, a.rcx); return hr_rax(S_OK)
             }
             return hr_rax(E_NOINTERFACE)
         }
@@ -1197,9 +1222,9 @@ priv fn dispatch_sami_vtable(mut state: MfDState, slot: u64, a: Win64Args) -> u6
         if gs == 1u64 { return sami_src_add_ref(mut state, a.rcx, 1u32).to_u64() }
         if gs == 2u64 { return sami_src_release(mut state, a.rcx, 1u32).to_u64() }
         if !writable_guest_ptr(state, a.r9) { return hr_rax(E_POINTER) }
-        let svc = match read_guest_guid(a.rdx) { .Ok(g) => g, .Err(hr) => { port_guest_mem.GuestMemSys.wr_u64(a.r9, 0u64); return hr_rax(hr) } }
-        let iid = match read_guest_guid(a.r8) { .Ok(g) => g, .Err(hr) => { port_guest_mem.GuestMemSys.wr_u64(a.r9, 0u64); return hr_rax(hr) } }
-        port_guest_mem.GuestMemSys.wr_u64(a.r9, 0u64)
+        let svc = match read_guest_guid(a.rdx) { .Ok(g) => g, .Err(hr) => { let _ = win32_rt_base.wr_u64_io(a.r9, 0u64); return hr_rax(hr) } }
+        let iid = match read_guest_guid(a.r8) { .Ok(g) => g, .Err(hr) => { let _ = win32_rt_base.wr_u64_io(a.r9, 0u64); return hr_rax(hr) } }
+        let _ = win32_rt_base.wr_u64_io(a.r9, 0u64)
         let .Some(pr) = state.sami_source_aliases.get_cloned(a.rcx) else { return hr_rax(E_INVALIDARG) }
         let .Some(o) = state.sami_sources.remove(pr) else { return hr_rax(E_INVALIDARG) }
         let sd = o.phase == .Shutdown
@@ -1211,7 +1236,7 @@ priv fn dispatch_sami_vtable(mut state: MfDState, slot: u64, a: Win64Args) -> u6
         if o.refs == std.u32.MAX { state.sami_sources.insert(pr, move o); return hr_rax(E_OUTOFMEMORY) }
         o.refs += 1u32
         state.sami_sources.insert(pr, move o)
-        port_guest_mem.GuestMemSys.wr_u64(a.r9, style_ptr)
+        let _ = win32_rt_base.wr_u64_io(a.r9, style_ptr)
         return hr_rax(S_OK)
     }
     if slot < 39u64 { return dispatch_sami_style(mut state, slot - 32u64, a) }
@@ -1222,13 +1247,13 @@ priv fn mf_create_sami_byte_stream_plugin(
     mut state: MfDState,
     riid: u64,
     ppv_handler: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     if !writable_guest_ptr(state, ppv_handler) { return E_POINTER }
     let iid = match read_guest_guid(riid) {
         .Ok(g) => g
-        .Err(hr) => { port_guest_mem.GuestMemSys.wr_u64(ppv_handler, 0u64); return hr }
+        .Err(hr) => { let _ = win32_rt_base.wr_u64_io(ppv_handler, 0u64); return hr }
     }
-    port_guest_mem.GuestMemSys.wr_u64(ppv_handler, 0u64)
+    let _ = win32_rt_base.wr_u64_io(ppv_handler, 0u64)
     if iid != IID_IUNKNOWN && iid != IID_IMFBYTE_STREAM_HANDLER { return E_NOINTERFACE }
     if !ensure_vtables(mut state) { return E_OUTOFMEMORY }
     let owner_id = state.next_sami_owner_id
@@ -1236,6 +1261,6 @@ priv fn mf_create_sami_byte_stream_plugin(
     let base = alloc_com_header(mut state, [state.vtables.sami_plugin])
     if base == 0u64 { return E_OUTOFMEMORY }
     state.sami_plugins.insert(base, SamiPluginObj { refs: 1u32, owner_id })
-    port_guest_mem.GuestMemSys.wr_u64(ppv_handler, base)
+    let _ = win32_rt_base.wr_u64_io(ppv_handler, base)
     S_OK
 }

@@ -97,7 +97,8 @@ pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.Gue
             if a.stack_args_va == 0u64 { return 0u64 }
             let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
             let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
-            guest_rd_u64(va) ?? 0u64
+            if checked_add64(va, 7u64).is_none() { return 0u64 }
+            port_guest_mem.GuestMemSys.rd_u64(va)
         }
     }
 }
@@ -586,11 +587,20 @@ pub fn MfDState.bstr_free(mut state: MfDState, bstr_va: u64) -> bool needs {
 /// Read `(id, offset)` from a live `SegmentOffset` `IUnknown*` allocated by
 /// `MFCreateSequencerSegmentOffset` in this state (helper for sibling `0x33`
 /// sequencer interop via `port-runner`).
+pub fn MfDState.read_segment_offset_io(
+    state: MfDState,
+    punk_va: u64,
+) -> Option<(u32, i64)> needs { win32_rt_base.GuestIo } {
+    own_segment_offset(state, punk_va)
+}
+
 pub fn MfDState.read_segment_offset(
     state: MfDState,
     punk_va: u64,
 ) -> Option<(u32, i64)> needs { port_guest_mem.GuestMemSys } {
-    own_segment_offset(state, punk_va)
+    provide { win32_rt_base.GuestIo.Direct } {
+        state.read_segment_offset_io(punk_va)
+    }
 }
 
 /// Return global `DataPtr` exports (`mf.dll` has none in this slice).

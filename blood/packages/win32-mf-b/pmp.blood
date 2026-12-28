@@ -27,7 +27,8 @@ priv fn create_local_pmp_server(mut state: MfBState) -> u64 needs { port_guest_m
 }
 
 priv fn dispatch_pmp_server(mut state: MfBState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => {
@@ -101,7 +102,7 @@ pub fn mf_create_pmp_server(
     mut state: MfBState,
     dw_creation_flags: u32,
     pp_pmp_server: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost, win32_rt_base.GuestIo } {
     if pp_pmp_server == 0u64 { return E_POINTER }
     if !write_null_out(state, pp_pmp_server) { return E_POINTER }
     if (dw_creation_flags & (0xFFFF_FFFFu32 ^ MFPMPSESSION_VALID_FLAGS)) != 0u32 {
@@ -126,7 +127,7 @@ pub fn mf_create_pmp_media_session(
     p_configuration: u64,
     pp_media_session: u64,
     pp_enabler_activate: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost, win32_rt_base.GuestIo } {
     if pp_enabler_activate != 0u64 {
         let _ = write_null_out(state, pp_enabler_activate)
     }
@@ -149,10 +150,10 @@ pub fn mf_create_pmp_media_session(
             if sc != 0u64 {
                 guest_write_guid_raw(sc, MF_SESSION_SERVER_CONTEXT)
                 let thr = com_call2(mut state, attrs, 4u64, sc, sc + 40u64)
-                if thr >= 0i32 && port_guest_mem.GuestMemSys.rd_u32(sc + 40u64) == 13u32 {
+                if thr >= 0i32 && (win32_rt_base.rd_u32_io(sc + 40u64) ?? 0u32) == 13u32 {
                     let ghr = com_call2(mut state, attrs, 3u64, sc, sc + 16u64)
-                    if ghr >= 0i32 && port_guest_mem.GuestMemSys.rd_u16(sc + 16u64) == 13u16 {
-                        let pk = port_guest_mem.GuestMemSys.rd_u64(sc + 24u64)
+                    if ghr >= 0i32 && (win32_rt_base.rd_u16_io(sc + 16u64) ?? 0u16) == 13u16 {
+                        let pk = win32_rt_base.rd_u64_io(sc + 24u64) ?? 0u64
                         if pk != 0u64 {
                             if state.pmp_by_va.lookup(pk) is .Some(idx) && state.pmp_servers[idx].alive {
                                 state.pmp_servers[idx].refs = sat_add32(state.pmp_servers[idx].refs, 1u32)

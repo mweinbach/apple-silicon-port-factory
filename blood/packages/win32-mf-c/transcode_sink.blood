@@ -49,18 +49,20 @@ priv fn transcode_stream_ids(has_video: bool, has_audio: bool) -> (u32, u32) {
 }
 
 priv fn tc_profile_store(mut state: MfCState, profile_va: u64, slot: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let scratch = priv_alloc_zero(mut state, 8u64)
     if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
     let hr = com_call_hr(mut state, profile_va, slot, [scratch])
-    let ptr = port_guest_mem.GuestMemSys.rd_u64(scratch)
+    let ptr = win32_rt_base.rd_u64_io(scratch) ?? 0u64
     priv_free(mut state, scratch)
     if hr < 0i32 { .Err(hr) } else { .Ok(ptr) }
 }
 
 priv fn tc_copy_type(mut state: MfCState, attrs_va: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let (hr, ty_va) = MfCHost.mf_create_media_type()
     if hr < 0i32 { return .Err(hr) }
@@ -77,7 +79,7 @@ priv fn tc_stream_type_from_attrs(
     mut state: MfCState,
     attrs_va: u64,
     major: Guid,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCHost, win32_rt_base.GuestIo } {
     if attrs_va == 0u64 { return .Ok(0u64) }
     let ty_va = match tc_copy_type(mut state, attrs_va) {
         .Ok(p) => p
@@ -130,7 +132,7 @@ priv fn tc_read_profile_from_stores(
     container_va: u64,
     raw_video_va: u64,
     raw_audio_va: u64,
-) -> Result<TranscodeProfile, i32> needs { port_guest_mem.GuestMemSys, MfCHost } {
+) -> Result<TranscodeProfile, i32> needs { port_guest_mem.GuestMemSys, MfCHost, win32_rt_base.GuestIo } {
     if container_va == 0u64 { return .Err(MF_E_TRANSCODE_NO_CONTAINERTYPE) }
     let kind = match get_attr_guid(mut state, container_va, MF_TRANSCODE_CONTAINERTYPE) {
         .Ok(g) => g
@@ -212,7 +214,8 @@ priv fn tc_read_profile_from_stores(
 }
 
 priv fn tc_read_profile(mut state: MfCState, raw_profile: u64) -> Result<TranscodeProfile, i32> needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let (qhr, profile_va) = com_call_qi(mut state, raw_profile, IID_IMF_TRANSCODE_PROFILE)
     if qhr < 0i32 || profile_va == 0u64 {
@@ -247,7 +250,7 @@ priv fn tc_create_sink(
     mut state: MfCState,
     prof: TranscodeProfile,
     stream_va: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCHost, win32_rt_base.GuestIo } {
     if prof.kind == MF_TRANSCODE_CONTAINER_MPEG4 {
         let (hr, sink) = MfCHost.mp4_create_mpeg4_sink(stream_va, prof.video_va, prof.audio_va)
         return if hr < 0i32 { .Err(hr) } else if sink == 0u64 { .Err(E_UNEXPECTED) } else { .Ok(sink) }
@@ -268,12 +271,12 @@ priv fn tc_create_sink(
             return .Err(E_OUTOFMEMORY)
         }
         let s_hr = com_call_hr(mut state, sink, 7u64, [0u64, scratch])
-        let st_va = port_guest_mem.GuestMemSys.rd_u64(scratch)
+        let st_va = win32_rt_base.rd_u64_io(scratch) ?? 0u64
         let cfg_hr = if s_hr < 0i32 || st_va == 0u64 {
             if s_hr < 0i32 { s_hr } else { E_UNEXPECTED }
         } else {
             let t_hr = com_call_hr(mut state, st_va, 9u64, [scratch + 8u64])
-            let mth_va = port_guest_mem.GuestMemSys.rd_u64(scratch + 8u64)
+            let mth_va = win32_rt_base.rd_u64_io(scratch + 8u64) ?? 0u64
             com_call_release(mut state, st_va)
             if t_hr < 0i32 || mth_va == 0u64 {
                 if t_hr < 0i32 { t_hr } else { E_UNEXPECTED }
@@ -296,7 +299,8 @@ priv fn tc_create_sink(
 }
 
 priv fn tc_qi(mut state: MfCState, this_va: u64, off: u64, riid_va: u64, ppv_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     if ppv_va == 0u64 { return E_POINTER }
     write_null_out(ppv_va)
@@ -330,7 +334,8 @@ priv fn tc_add_ref(mut state: MfCState, this_va: u64, off: u64) -> u32 {
 }
 
 priv fn tc_release(mut state: MfCState, this_va: u64, off: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(base) = base_from_iface(this_va, off) else { return 0u32 }
     let .Some(entry) = state.transcode_activations.remove(base) else { return 0u32 }
@@ -354,7 +359,8 @@ priv fn tc_release(mut state: MfCState, this_va: u64, off: u64) -> u32 needs {
 }
 
 priv fn tc_set_output(mut state: MfCState, base: u64, move new_out: TranscodeOutput) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(entry) = state.transcode_activations.remove(base) else {
         if new_out is .Stream(p) { com_call_release(mut state, p) }
@@ -378,7 +384,8 @@ priv fn tc_set_output(mut state: MfCState, base: u64, move new_out: TranscodeOut
 }
 
 priv fn tc_set_file(mut state: MfCState, this_va: u64, name_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(base) = base_from_iface(this_va, TRANSCODE_PROVIDER_OFF) else { return E_INVALIDARG }
     if !state.transcode_activations.contains(base) { return E_INVALIDARG }
@@ -415,7 +422,8 @@ priv fn tc_set_file(mut state: MfCState, this_va: u64, name_va: u64) -> i32 need
 }
 
 priv fn tc_set_byte_stream(mut state: MfCState, this_va: u64, stream_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(base) = base_from_iface(this_va, TRANSCODE_PROVIDER_OFF) else { return E_INVALIDARG }
     if !state.transcode_activations.contains(base) { return E_INVALIDARG }
@@ -432,7 +440,8 @@ priv fn tc_set_byte_stream(mut state: MfCState, this_va: u64, stream_va: u64) ->
 }
 
 priv fn tc_install_profile(mut state: MfCState, base: u64, prof: TranscodeProfile) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(entry) = state.transcode_activations.remove(base) else {
         com_call_release(mut state, prof.video_va)
@@ -458,13 +467,13 @@ priv fn tc_install_profile(mut state: MfCState, base: u64, prof: TranscodeProfil
 /// Non-exported bridge helper for `MFCreateTranscodeTopology` (`0x36`):
 /// sets a transcode profile from pre-extracted attribute stores without calling
 /// `IMFTranscodeProfile` methods back into the caller's held `0x36` slot.
-pub fn transcode_set_profile_attrs(
+pub fn transcode_set_profile_attrs_io(
     mut state: MfCState,
     this_va: u64,
     container_va: u64,
     video_va: u64,
     audio_va: u64,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, MfCHost } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, MfCHost, win32_rt_base.GuestIo } {
     let .Some(base) = base_from_iface(this_va, TRANSCODE_PROVIDER_OFF) else { return .None }
     if !state.transcode_activations.contains(base) { return .None }
     let prof = match tc_read_profile_from_stores(mut state, container_va, video_va, audio_va) {
@@ -474,8 +483,21 @@ pub fn transcode_set_profile_attrs(
     .Some(tc_install_profile(mut state, base, prof))
 }
 
+pub fn transcode_set_profile_attrs(
+    mut state: MfCState,
+    this_va: u64,
+    container_va: u64,
+    video_va: u64,
+    audio_va: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, MfCHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        transcode_set_profile_attrs_io(mut state, this_va, container_va, video_va, audio_va)
+    }
+}
+
 priv fn tc_set_profile(mut state: MfCState, this_va: u64, profile_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(base) = base_from_iface(this_va, TRANSCODE_PROVIDER_OFF) else { return E_INVALIDARG }
     if !state.transcode_activations.contains(base) { return E_INVALIDARG }
@@ -488,7 +510,8 @@ priv fn tc_set_profile(mut state: MfCState, this_va: u64, profile_va: u64) -> i3
 }
 
 priv fn tc_get_info(mut state: MfCState, this_va: u64, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     if out_va == 0u64 { return E_POINTER }
     if !writable_guest_span(state, out_va, 32u64) { return E_POINTER }
@@ -518,17 +541,18 @@ priv fn tc_get_info(mut state: MfCState, this_va: u64, out_va: u64) -> i32 needs
     }
     let (vid_id, aud_id) = transcode_stream_ids(vid_copy != 0u64, aud_copy != 0u64)
     // MF_TRANSCODE_SINK_INFO (32 bytes): video_id@0, pad@4, video@8, audio_id@16, pad@20, audio@24
-    port_guest_mem.GuestMemSys.wr_u32(out_va, vid_id)
-    port_guest_mem.GuestMemSys.wr_u32(out_va + 4u64, 0u32)
-    port_guest_mem.GuestMemSys.wr_u64(out_va + 8u64, vid_copy)
-    port_guest_mem.GuestMemSys.wr_u32(out_va + 16u64, aud_id)
-    port_guest_mem.GuestMemSys.wr_u32(out_va + 20u64, 0u32)
-    port_guest_mem.GuestMemSys.wr_u64(out_va + 24u64, aud_copy)
+    let _ = win32_rt_base.wr_u32_io(out_va, vid_id)
+    let _ = win32_rt_base.wr_u32_io(out_va + 4u64, 0u32)
+    let _ = win32_rt_base.wr_u64_io(out_va + 8u64, vid_copy)
+    let _ = win32_rt_base.wr_u32_io(out_va + 16u64, aud_id)
+    let _ = win32_rt_base.wr_u32_io(out_va + 20u64, 0u32)
+    let _ = win32_rt_base.wr_u64_io(out_va + 24u64, aud_copy)
     S_OK
 }
 
 priv fn tc_activate(mut state: MfCState, this_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     if ppv_va == 0u64 { return E_POINTER }
     write_null_out(ppv_va)
@@ -575,7 +599,7 @@ priv fn tc_activate(mut state: MfCState, this_va: u64, riid_va: u64, ppv_va: u64
         } else {
             guest_write_guid_raw(scratch, IID_IMF_BYTE_STREAM)
             let hr = com_call_hr(mut state, act_va, 33u64, [scratch, scratch + 16u64])
-            let s = port_guest_mem.GuestMemSys.rd_u64(scratch + 16u64)
+            let s = win32_rt_base.rd_u64_io(scratch + 16u64) ?? 0u64
             priv_free(mut state, scratch)
             if hr < 0i32 { .Err(hr) } else if s == 0u64 { .Err(E_UNEXPECTED) } else { .Ok(s) }
         }
@@ -627,7 +651,8 @@ priv fn tc_activate(mut state: MfCState, this_va: u64, riid_va: u64, ppv_va: u64
 }
 
 priv fn tc_release_instance(mut state: MfCState, this_va: u64, shutdown: bool) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(entry) = state.transcode_activations.remove(this_va) else { return E_INVALIDARG }
     if entry.busy {
@@ -662,7 +687,8 @@ priv fn tc_release_instance(mut state: MfCState, this_va: u64, shutdown: bool) -
 }
 
 priv fn dispatch_transcode_act(mut state: MfCState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     if slot == 0u64 { return hresult_to_rax(tc_qi(mut state, a.rcx, 0u64, a.rdx, a.r8)) }
     if slot == 1u64 { return tc_add_ref(mut state, a.rcx, 0u64).to_u64() }
@@ -682,7 +708,8 @@ priv fn dispatch_transcode_act(mut state: MfCState, slot: u64, a: Win64Args) -> 
 }
 
 priv fn dispatch_transcode_prov(mut state: MfCState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => hresult_to_rax(tc_qi(mut state, a.rcx, TRANSCODE_PROVIDER_OFF, a.rdx, a.r8))
@@ -698,7 +725,8 @@ priv fn dispatch_transcode_prov(mut state: MfCState, slot: u64, a: Win64Args) ->
 
 /// `mf.dll!MFCreateTranscodeSinkActivate(ppActivate)`.
 pub fn mf_create_transcode_sink_activate(mut state: MfCState, pp_out: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     if pp_out == 0u64 { return E_POINTER }
     if !ensure_vtables(mut state) { return E_OUTOFMEMORY }

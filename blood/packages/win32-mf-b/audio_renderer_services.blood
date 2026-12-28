@@ -27,18 +27,20 @@ priv fn sar_check_rate(value: f32) -> i32 {
 }
 
 priv fn sar_write_clock_properties(state: MfBState, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     if out_va == 0u64 || !writable_guest(state, out_va, 48u64) { return E_POINTER }
     let _ = guest_zero(out_va, 48u64)
-    port_guest_mem.GuestMemSys.wr_u64(out_va + 32u64, MF_TICKS_PER_SECOND)
-    port_guest_mem.GuestMemSys.wr_u32(out_va + 40u64, 50_000u32)
-    port_guest_mem.GuestMemSys.wr_u32(out_va + 44u64, 1u32)
+    let _ = win32_rt_base.wr_u64_io(out_va + 32u64, MF_TICKS_PER_SECOND)
+    let _ = win32_rt_base.wr_u32_io(out_va + 40u64, 50_000u32)
+    let _ = win32_rt_base.wr_u32_io(out_va + 44u64, 1u32)
     S_OK
 }
 
 priv fn dispatch_sar_service(mut state: MfBState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => hresult_to_rax(sar_qi(mut state, a.rcx, a.rdx, a.r8))
@@ -70,7 +72,8 @@ priv fn dispatch_sar_service(mut state: MfBState, slot: u64, a: Win64Args) -> u6
 }
 
 priv fn dispatch_sar_clock_sink(mut state: MfBState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => hresult_to_rax(sar_qi(mut state, a.rcx, a.rdx, a.r8))
@@ -122,7 +125,8 @@ priv fn dispatch_sar_clock_sink(mut state: MfBState, slot: u64, a: Win64Args) ->
 }
 
 priv fn dispatch_sar_time_src(mut state: MfBState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => hresult_to_rax(sar_qi(mut state, a.rcx, a.rdx, a.r8))
@@ -162,7 +166,8 @@ priv fn dispatch_sar_time_src(mut state: MfBState, slot: u64, a: Win64Args) -> u
 }
 
 priv fn dispatch_sar_rate(mut state: MfBState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => hresult_to_rax(sar_qi(mut state, a.rcx, a.rdx, a.r8))
@@ -221,7 +226,8 @@ priv fn sar_wasapi_target(state: MfBState, this: u64) -> Result<u64, i32> {
 }
 
 priv fn sar_forward(mut state: MfBState, this: u64, slot: u64, args: [u64]) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     let ptr = match sar_wasapi_target(state, this) {
         .Ok(p) => p
@@ -231,7 +237,8 @@ priv fn sar_forward(mut state: MfBState, this: u64, slot: u64, args: [u64]) -> i
 }
 
 priv fn sar_set_gain(mut state: MfBState, this: u64, has_ch: bool, ch: u32, level: f32) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     if !is_finite_f32(level) || level < 0.0f32 || level > 1.0f32 { return E_INVALIDARG }
     let ptr = match sar_wasapi_target(state, this) {
@@ -256,7 +263,8 @@ priv fn sar_set_gain(mut state: MfBState, this: u64, has_ch: bool, ch: u32, leve
 }
 
 priv fn dispatch_sar_volume(mut state: MfBState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => hresult_to_rax(sar_qi(mut state, a.rcx, a.rdx, a.r8))
@@ -285,7 +293,8 @@ priv fn dispatch_sar_volume(mut state: MfBState, slot: u64, a: Win64Args) -> u64
 }
 
 priv fn dispatch_sar_channels(mut state: MfBState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => hresult_to_rax(sar_qi(mut state, a.rcx, a.rdx, a.r8))
@@ -312,7 +321,7 @@ priv fn dispatch_sar_channels(mut state: MfBState, slot: u64, a: Win64Args) -> u
             if cnt != state.sars[idx].channels.to_u32() { return hresult_to_rax(E_INVALIDARG) }
             if !readable_range(a.r8, cnt.to_u64() * 4u64) { return hresult_to_rax(E_POINTER) }
             for i in 0u64..cnt.to_u64() {
-                let v = f32_from_bits_safe(port_guest_mem.GuestMemSys.rd_u32(a.r8 + i * 4u64))
+                let v = f32_from_bits_safe(win32_rt_base.rd_u32_io(a.r8 + i * 4u64) ?? 0u32)
                 if !is_finite_f32(v) || v < 0.0f32 || v > 1.0f32 {
                     return hresult_to_rax(E_INVALIDARG)
                 }
@@ -330,7 +339,8 @@ priv fn dispatch_sar_channels(mut state: MfBState, slot: u64, a: Win64Args) -> u
 }
 
 priv fn dispatch_sar_policy(mut state: MfBState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => hresult_to_rax(sar_qi(mut state, a.rcx, a.rdx, a.r8))
@@ -371,7 +381,8 @@ priv fn dispatch_sar_policy(mut state: MfBState, slot: u64, a: Win64Args) -> u64
 }
 
 priv fn dispatch_sar_activate(mut state: MfBState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => {
@@ -455,8 +466,8 @@ priv fn dispatch_sar_activate(mut state: MfBState, slot: u64, a: Win64Args) -> u
 
 /// Bridge helper backing `MFCreateAudioRendererActivate(ppActivate)` (not
 /// registered in `EXPORT_NAMES` because `win32_mf` owns the export slot per `#750`).
-pub fn create_audio_renderer_activate(mut state: MfBState, pp_activate: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfBHost
+pub fn create_audio_renderer_activate_io(mut state: MfBState, pp_activate: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfBHost, win32_rt_base.GuestIo
 } {
     if pp_activate == 0u64 { return E_POINTER }
     if !ensure_vtables(mut state) { return E_OUTOFMEMORY }
@@ -482,4 +493,10 @@ pub fn create_audio_renderer_activate(mut state: MfBState, pp_activate: u64) -> 
         return E_POINTER
     }
     S_OK
+}
+
+pub fn create_audio_renderer_activate(mut state: MfBState, pp_activate: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    provide { win32_rt_base.GuestIo.Direct } { create_audio_renderer_activate_io(mut state, pp_activate) }
 }

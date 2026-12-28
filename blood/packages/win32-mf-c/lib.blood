@@ -376,7 +376,8 @@ pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.Gue
             if a.stack_args_va == 0u64 { return 0u64 }
             let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
             let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
-            guest_rd_u64(va) ?? 0u64
+            if checked_add64(va, 7u64).is_none() { return 0u64 }
+            port_guest_mem.GuestMemSys.rd_u64(va)
         }
     }
 }
@@ -656,7 +657,7 @@ pub fn MfCState.destroy_with_host(mut state: MfCState) needs {
 pub fn forget_async_result_with_host(
     mut state: MfCState,
     result_va: u64,
-) needs { port_guest_mem.GuestMemSys, MfCHost } {
+) needs { port_guest_mem.GuestMemSys, MfCHost, win32_rt_base.GuestIo } {
     if state.destroyed || result_va == 0u64 { return }
     if state.net_completions.remove(result_va) is .Some(nc) {
         if !nc.taken && nc.ok && nc.object_va != 0u64 {
@@ -669,7 +670,7 @@ pub fn forget_async_result_with_host(
 }
 
 /// Fail-closed wrapper around `forget_async_result_with_host`.
-pub fn forget_async_result(mut state: MfCState, result_va: u64) needs { port_guest_mem.GuestMemSys } {
+pub fn forget_async_result(mut state: MfCState, result_va: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     provide { MfCHost.Unavailable } {
         forget_async_result_with_host(mut state, result_va)
     }

@@ -38,7 +38,7 @@ priv fn mfc_scratch_free_u(va: u64) needs { port_guest_mem.GuestMemSys, MfCoreHo
     }
 }
 
-priv fn mfc_scratch_wide_z_u(s: str) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease } {
+priv fn mfc_scratch_wide_z_u(s: str) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease, win32_rt_base.GuestIo } {
     let .Some(st) = MfCoreStateLease.take() else { return .None }
     let r = scratch_wide_z(mut st, s)
     MfCoreStateLease.put(move st)
@@ -46,7 +46,8 @@ priv fn mfc_scratch_wide_z_u(s: str) -> Option<u64> needs { port_guest_mem.Guest
 }
 
 priv fn mfc_call_fn_u(fn_va: u64, full_args: [u64]) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease
+    port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     if decode_vtable_va(fn_va) is .Some(target) {
         let a0 = if full_args.len() > 0u64 { full_args[0u64] } else { 0u64 }
@@ -61,7 +62,7 @@ priv fn mfc_call_fn_u(fn_va: u64, full_args: [u64]) -> Option<u64> needs {
             stack_va = sva
         }
         let wa = Win64Args.from_regs(a0, a1, a2, a3, stack_va)
-        if try_dispatch_unlocked(fn_va, wa) is .Handled(v) {
+        if try_dispatch_unlocked_io(fn_va, wa) is .Handled(v) {
             mfc_scratch_free_u(stack_va)
             return .Some(v)
         }
@@ -75,7 +76,8 @@ priv fn mfc_call_fn_u(fn_va: u64, full_args: [u64]) -> Option<u64> needs {
 }
 
 priv fn mfc_com_call_hr_u(obj: u64, slot: u32, args: [u64]) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease
+    port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let fn_va = match validated_com_method(obj, slot) { .Ok(v) => v, .Err(hr) => return hr }
     let full = Vec.with_capacity<u64>(args.len() + 1u64)
@@ -85,16 +87,17 @@ priv fn mfc_com_call_hr_u(obj: u64, slot: u32, args: [u64]) -> i32 needs {
     (rax & 0xFFFF_FFFFu64).to_u32().cast_signed()
 }
 
-priv fn mfc_com_add_ref_u(obj: u64) needs { port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease } {
+priv fn mfc_com_add_ref_u(obj: u64) needs { port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease, win32_rt_base.GuestIo } {
     if obj != 0u64 { let _ = mfc_com_call_hr_u(obj, 1u32, []) }
 }
 
-priv fn mfc_com_release_u(obj: u64) needs { port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease } {
+priv fn mfc_com_release_u(obj: u64) needs { port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease, win32_rt_base.GuestIo } {
     if obj != 0u64 { let _ = mfc_com_call_hr_u(obj, 2u32, []) }
 }
 
 priv fn mfc_com_qi_u(obj: u64, iid: port_bytes.Guid) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease
+    port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     if obj == 0u64 { return .Err(E_POINTER) }
     let .Some(buf) = mfc_scratch_alloc_u(24u64) else { return .Err(E_OUTOFMEMORY) }
@@ -109,7 +112,8 @@ priv fn mfc_com_qi_u(obj: u64, iid: port_bytes.Guid) -> Result<u64, i32> needs {
 }
 
 priv fn mfc_com_get_u32_u(obj: u64, slot: u32) -> Result<u32, i32> needs {
-    port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease
+    port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(buf) = mfc_scratch_alloc_u(8u64) else { return .Err(E_OUTOFMEMORY) }
     let hr = mfc_com_call_hr_u(obj, slot, [buf])
@@ -119,7 +123,8 @@ priv fn mfc_com_get_u32_u(obj: u64, slot: u32) -> Result<u32, i32> needs {
 }
 
 priv fn mfc_com_get_u64_u(obj: u64, slot: u32) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease
+    port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(buf) = mfc_scratch_alloc_u(8u64) else { return .Err(E_OUTOFMEMORY) }
     let hr = mfc_com_call_hr_u(obj, slot, [buf])
@@ -131,7 +136,7 @@ priv fn mfc_com_get_u64_u(obj: u64, slot: u32) -> Result<u64, i32> needs {
 priv fn mfc_create_owned_async_result_u(
     object_va: u64, callback_va: u64, state_va: u64, status_hr: i32,
     owner_id: u64, ok: bool, object_type: u32, shutdown_on_drop: bool, validate_state: bool,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease, win32_rt_base.GuestIo } {
     mfc_com_add_ref_u(callback_va)
     mfc_com_add_ref_u(state_va)
     mfc_com_add_ref_u(object_va)
@@ -162,14 +167,14 @@ priv fn mfc_create_owned_async_result_u(
     out
 }
 
-priv fn mfc_validate_bs_u(bs: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease } {
+priv fn mfc_validate_bs_u(bs: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease, win32_rt_base.GuestIo } {
     let .Some(st) = MfCoreStateLease.take() else { return .Err(E_UNEXPECTED) }
     let r = validate_byte_stream_slots(st, bs)
     MfCoreStateLease.put(move st)
     r
 }
 
-priv fn mfc_validate_cb_u(cb: u64, null_hr: i32) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease } {
+priv fn mfc_validate_cb_u(cb: u64, null_hr: i32) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease, win32_rt_base.GuestIo } {
     let .Some(st) = MfCoreStateLease.take() else { return .Err(E_UNEXPECTED) }
     let r = validate_async_callback(st, cb, null_hr)
     MfCoreStateLease.put(move st)
@@ -177,7 +182,8 @@ priv fn mfc_validate_cb_u(cb: u64, null_hr: i32) -> Result<u64, i32> needs { por
 }
 
 priv fn mfc_retain_cb_u(cb: u64, null_hr: i32) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease
+    port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let add_fn = mfc_validate_cb_u(cb, null_hr)?
     let _ = mfc_call_fn_u(add_fn, [cb])
@@ -186,7 +192,8 @@ priv fn mfc_retain_cb_u(cb: u64, null_hr: i32) -> Result<u64, i32> needs {
 }
 
 priv fn mfc_retain_unk_u(ptr: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease
+    port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let add_fn = validate_unknown_slots(ptr)?
     let _ = mfc_call_fn_u(add_fn, [ptr])
@@ -203,7 +210,8 @@ priv fn mfc_release_cookie_u(cookie_va: u64) needs { port_guest_mem.GuestMemSys,
 }
 
 priv fn mfc_attr_set_str_u(attrs_va: u64, key: port_bytes.Guid, s: str) needs {
-    port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease
+    port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(w) = mfc_scratch_wide_z_u(s) else { return }
     let .Some(k) = mfc_scratch_alloc_u(16u64) else { mfc_scratch_free_u(w); return }
@@ -214,7 +222,8 @@ priv fn mfc_attr_set_str_u(attrs_va: u64, key: port_bytes.Guid, s: str) needs {
 }
 
 priv fn mfc_attr_set_blob_u(attrs_va: u64, key: port_bytes.Guid, bytes: [u8]) needs {
-    port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease
+    port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(k) = mfc_scratch_alloc_u(16u64 + bytes.len()) else { return }
     let _ = write_guid(k, key)
@@ -224,7 +233,8 @@ priv fn mfc_attr_set_blob_u(attrs_va: u64, key: port_bytes.Guid, bytes: [u8]) ne
 }
 
 priv fn mfc_attr_delete_u(attrs_va: u64, key: port_bytes.Guid) needs {
-    port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease
+    port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(k) = mfc_scratch_alloc_u(16u64) else { return }
     let _ = write_guid(k, key)
@@ -233,7 +243,8 @@ priv fn mfc_attr_delete_u(attrs_va: u64, key: port_bytes.Guid) needs {
 }
 
 priv fn asf_plugin_cancel_u(this_va: u64, cookie_va: u64) -> MfCoreUnlockedResult needs {
-    port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease
+    port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = MfCoreStateLease.take() else { return .StateUnavailable }
     let .Some(pe) = lookup_com(st, this_va, KIND_ASF_PLUGIN) else {
@@ -272,7 +283,8 @@ priv fn asf_plugin_cancel_u(this_va: u64, cookie_va: u64) -> MfCoreUnlockedResul
 }
 
 priv fn asf_plugin_begin_u(a: Win64Args) -> MfCoreUnlockedResult needs {
-    port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease
+    port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let this_va = a.rcx; let p_bs = a.rdx; let pwsz_url = a.r8; let flags = a.u32(3u64)
     let p_props = a.arg(4u64); let pp_cookie = a.arg(5u64); let p_cb = a.arg(6u64); let punk_state = a.arg(7u64)
@@ -472,7 +484,8 @@ priv fn asf_plugin_begin_u(a: Win64Args) -> MfCoreUnlockedResult needs {
 }
 
 priv fn bridge_cb_release_u(this_va: u64) -> MfCoreUnlockedResult needs {
-    port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease
+    port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = MfCoreStateLease.take() else { return .StateUnavailable }
     let .Some(e) = lookup_com(st, this_va, KIND_BRIDGE_CB) else {
@@ -501,7 +514,8 @@ priv fn bridge_cb_release_u(this_va: u64) -> MfCoreUnlockedResult needs {
 }
 
 priv fn bridge_cb_invoke_u(this_va: u64, inner_res: u64) -> MfCoreUnlockedResult needs {
-    port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease
+    port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     if inner_res == 0u64 { return .Handled(hr_to_rax(E_POINTER)) }
     let .Some(st) = MfCoreStateLease.take() else { return .StateUnavailable }
@@ -686,7 +700,8 @@ priv fn bridge_cb_invoke_u(this_va: u64, inner_res: u64) -> MfCoreUnlockedResult
 }
 
 priv fn mfc_extract_ssl_cert_manager_u(props_va: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease
+    port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     if props_va == 0u64 { return 0u64 }
     let ps = match mfc_com_qi_u(props_va, IID_IPROPERTYSTORE) {
@@ -733,7 +748,8 @@ priv fn mfc_extract_ssl_cert_manager_u(props_va: u64) -> u64 needs {
 }
 
 priv fn http_work_invoke_u(this_va: u64) -> MfCoreUnlockedResult needs {
-    port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease
+    port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = MfCoreStateLease.take() else { return .StateUnavailable }
     let .Some(e) = lookup_com(st, this_va, KIND_HTTP_WORK) else {
@@ -894,7 +910,8 @@ priv fn http_work_invoke_u(this_va: u64) -> MfCoreUnlockedResult needs {
 }
 
 priv fn http_scheme_begin_u(a: Win64Args) -> MfCoreUnlockedResult needs {
-    port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease
+    port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let p_url = a.rdx; let flags = a.u32(2u64); let p_props = a.r9
     let pp_cookie = a.arg(4u64); let p_cb = a.arg(5u64); let p_state = a.arg(6u64)
@@ -1009,7 +1026,8 @@ priv fn http_scheme_begin_u(a: Win64Args) -> MfCoreUnlockedResult needs {
 }
 
 priv fn http_work_release_u(this_va: u64) -> MfCoreUnlockedResult needs {
-    port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease
+    port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = MfCoreStateLease.take() else { return .StateUnavailable }
     let .Some(e) = lookup_com(st, this_va, KIND_HTTP_WORK) else { MfCoreStateLease.put(move st); return .Handled(0u64) }
@@ -1027,7 +1045,8 @@ priv fn http_work_release_u(this_va: u64) -> MfCoreUnlockedResult needs {
 }
 
 priv fn delivery_cb_slot_u(slot: u32, a: Win64Args) -> MfCoreUnlockedResult needs {
-    port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease
+    port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = MfCoreStateLease.take() else { return .StateUnavailable }
     let .Some(e) = lookup_com(st, a.rcx, KIND_DELIVERY_CB) else {
@@ -1074,7 +1093,8 @@ priv fn delivery_cb_slot_u(slot: u32, a: Win64Args) -> MfCoreUnlockedResult need
 }
 
 priv fn guarded_stream_slot_u(slot: u32, a: Win64Args) -> MfCoreUnlockedResult needs {
-    port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease
+    port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = MfCoreStateLease.take() else { return .StateUnavailable }
     let .Some(e) = lookup_com(st, a.rcx, KIND_GUARDED_STREAM) else {
@@ -1129,7 +1149,8 @@ priv fn guarded_stream_slot_u(slot: u32, a: Win64Args) -> MfCoreUnlockedResult n
 }
 
 priv fn owned_ar_slot_u(slot: u32, a: Win64Args) -> MfCoreUnlockedResult needs {
-    port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease
+    port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = MfCoreStateLease.take() else { return .StateUnavailable }
     let .Some(e) = lookup_com(st, a.rcx, KIND_ASYNC_RESULT) else {
@@ -1176,7 +1197,8 @@ priv fn owned_ar_slot_u(slot: u32, a: Win64Args) -> MfCoreUnlockedResult needs {
 }
 
 priv fn end_create_object_u(is_http: bool, a: Win64Args) -> MfCoreUnlockedResult needs {
-    port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease
+    port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let p_res = a.rdx; let p_type = a.r8; let pp_obj = a.r9
     let .Some(st) = MfCoreStateLease.take() else { return .StateUnavailable }
@@ -1225,7 +1247,8 @@ priv fn end_create_object_u(is_http: bool, a: Win64Args) -> MfCoreUnlockedResult
 }
 
 priv fn asf_plugin_unpin_id_u(id: u32) needs {
-    port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease
+    port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = MfCoreStateLease.take() else { return }
     if st.destroyed { MfCoreStateLease.put(move st); return }
@@ -1245,7 +1268,8 @@ priv fn asf_plugin_unpin_id_u(id: u32) needs {
 }
 
 priv fn asf_plugin_release_u(this_va: u64) -> MfCoreUnlockedResult needs {
-    port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease
+    port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = MfCoreStateLease.take() else { return .StateUnavailable }
     if st.destroyed { MfCoreStateLease.put(move st); return .Fallback }
@@ -1272,11 +1296,11 @@ priv fn asf_plugin_release_u(this_va: u64) -> MfCoreUnlockedResult needs {
 }
 
 /// Dispatch re-entrant ASF plugin and HTTP scheme plugin COM slots without
-/// holding `MfCoreState` across outbound COM or work-item calls.
-pub fn try_dispatch_unlocked(
+/// holding `MfCoreState` across outbound COM or work-item calls, using `GuestIo`.
+pub fn try_dispatch_unlocked_io(
     va: u64,
     a: Win64Args,
-) -> MfCoreUnlockedResult needs { port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease } {
+) -> MfCoreUnlockedResult needs { port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease, win32_rt_base.GuestIo } {
     if va == INTERNAL_CREATE_SPAN_STREAM_VA {
         return create_span_stream_u(a)
     }
@@ -1309,4 +1333,15 @@ pub fn try_dispatch_unlocked(
         if target.slot == 4u32 { return http_work_invoke_u(a.rcx) }
     }
     .Fallback
+}
+
+/// Dispatch re-entrant ASF plugin and HTTP scheme plugin COM slots without
+/// holding `MfCoreState` across outbound COM or work-item calls.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> MfCoreUnlockedResult needs { port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
+    }
 }

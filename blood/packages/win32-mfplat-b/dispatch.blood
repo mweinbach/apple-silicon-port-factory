@@ -11,7 +11,7 @@ namespace win32_mfplat_b
 
 priv fn dispatch_primary(
     mut state: MfplatBState, id: u32, a: Win64Args
-) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     match id {
         0u32 => res_u32(format_tag_from_wfx(a.rcx).to_u32())
         1u32 => res_u64(get_am_subtype_from_d3d_format(a.rcx, a.u32(1u64)))
@@ -83,7 +83,7 @@ priv fn dispatch_primary(
 
 priv fn dispatch_vt_band_0(
     mut state: MfplatBState, slot: u64, a: Win64Args
-) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if slot < VT_MEMBUF_2D_BASE { return membuf_media_dispatch(mut state, slot, a) }
     if slot < VT_MEMBUF_SVC_BASE { return membuf_2d_dispatch(mut state, slot - VT_MEMBUF_2D_BASE, a) }
     if slot < VT_LEGACY_MEDIA_BASE { return membuf_svc_dispatch(mut state, slot - VT_MEMBUF_SVC_BASE, a) }
@@ -94,7 +94,7 @@ priv fn dispatch_vt_band_0(
 
 priv fn dispatch_vt_band_1(
     mut state: MfplatBState, slot: u64, a: Win64Args
-) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if slot < VT_STREAM_DESC_BASE { return mth_dispatch(mut state, slot - VT_MTH_BASE, a) }
     if slot < VT_PRES_DESC_BASE { return stream_desc_dispatch(mut state, slot - VT_STREAM_DESC_BASE, a) }
     if slot < VT_PLUGIN_CTRL_BASE { return pres_desc_dispatch(mut state, slot - VT_PRES_DESC_BASE, a) }
@@ -104,7 +104,7 @@ priv fn dispatch_vt_band_1(
 
 priv fn dispatch_vt_band_2(
     mut state: MfplatBState, slot: u64, a: Win64Args
-) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if slot < VT_SURFBUF_MEDIA_BASE { return mem_stream_dispatch(mut state, slot - VT_MEM_STREAM_BASE, a) }
     if slot < VT_SURFBUF_2D_BASE { return surfbuf_media_dispatch(mut state, slot - VT_SURFBUF_MEDIA_BASE, a) }
     if slot < VT_SURFBUF_SVC_BASE { return surfbuf_2d_dispatch(mut state, slot - VT_SURFBUF_2D_BASE, a) }
@@ -121,7 +121,7 @@ priv fn dispatch_vt_band_2(
 
 priv fn dispatch_com_vtable(
     mut state: MfplatBState, slot: u64, a: Win64Args
-) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if state.destroyed || slot >= COM_VTABLE_COUNT { return .Unimplemented }
     if slot < VT_MTH_BASE {
         dispatch_vt_band_0(mut state, slot, a)
@@ -132,12 +132,21 @@ priv fn dispatch_com_vtable(
     }
 }
 
+/// Dispatch a primary export by dense ID (`0..52`) with active `MfplatBHost` and `GuestIo`.
+pub fn dispatch_by_id_with_host_io(
+    mut state: MfplatBState, id: u32, a: Win64Args
+) -> Option<MfplatBOutcome> needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
+    if state.destroyed || id.to_u64() >= EXPORT_COUNT { return .None }
+    .Some(dispatch_primary(mut state, id, a))
+}
+
 /// Dispatch a primary export by dense ID (`0..52`) with active `MfplatBHost`.
 pub fn dispatch_by_id_with_host(
     mut state: MfplatBState, id: u32, a: Win64Args
 ) -> Option<MfplatBOutcome> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
-    if state.destroyed || id.to_u64() >= EXPORT_COUNT { return .None }
-    .Some(dispatch_primary(mut state, id, a))
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut state, id, a)
+    }
 }
 
 /// Dispatch a primary export by dense ID (`0..52`) with `MfplatBHost.Unavailable`.
@@ -149,13 +158,13 @@ pub fn dispatch_by_id(
     }
 }
 
-/// Dispatch a primary export VA or internal COM vtable token with active `MfplatBHost`.
-pub fn dispatch_va_with_host(
+/// Dispatch a primary export VA or internal COM vtable token with active `MfplatBHost` and `GuestIo`.
+pub fn dispatch_va_with_host_io(
     mut state: MfplatBState, base: u64, stride: u64, va: u64, a: Win64Args
-) -> Option<MfplatBOutcome> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> Option<MfplatBOutcome> needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if state.destroyed { return .None }
     if export_id_from_va(base, stride, va) is .Some(id) {
-        return dispatch_by_id_with_host(mut state, id, a)
+        return dispatch_by_id_with_host_io(mut state, id, a)
     }
     if is_com_vtable_va(va) {
         let slot = (va - COM_VTABLE_BASE) / DISPATCH_STRIDE
@@ -209,6 +218,15 @@ pub fn dispatch_va_with_host(
     .None
 }
 
+/// Dispatch a primary export VA or internal COM vtable token with active `MfplatBHost`.
+pub fn dispatch_va_with_host(
+    mut state: MfplatBState, base: u64, stride: u64, va: u64, a: Win64Args
+) -> Option<MfplatBOutcome> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut state, base, stride, va, a)
+    }
+}
+
 /// Dispatch a primary export VA or internal COM vtable token with `MfplatBHost.Unavailable`.
 pub fn dispatch_va(
     mut state: MfplatBState, base: u64, stride: u64, va: u64, a: Win64Args
@@ -225,11 +243,20 @@ pub fn dispatch_token(
     dispatch_va(mut state, DISPATCH_BASE, DISPATCH_STRIDE, token, a)
 }
 
+/// Dispatch using default `(DISPATCH_BASE, DISPATCH_STRIDE)` and active `MfplatBHost` and `GuestIo`.
+pub fn dispatch_token_with_host_io(
+    mut state: MfplatBState, token: u64, a: Win64Args
+) -> Option<MfplatBOutcome> needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
+    dispatch_va_with_host_io(mut state, DISPATCH_BASE, DISPATCH_STRIDE, token, a)
+}
+
 /// Dispatch using default `(DISPATCH_BASE, DISPATCH_STRIDE)` and active `MfplatBHost`.
 pub fn dispatch_token_with_host(
     mut state: MfplatBState, token: u64, a: Win64Args
 ) -> Option<MfplatBOutcome> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
-    dispatch_va_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, token, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_token_with_host_io(mut state, token, a)
+    }
 }
 
 /// Dispatch an export by exact case-sensitive symbol name with `MfplatBHost.Unavailable`.

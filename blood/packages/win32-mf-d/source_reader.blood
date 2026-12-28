@@ -64,7 +64,8 @@ priv fn reader_resolve_index(streams: [ReaderStream], raw: u32) -> Option<u64> {
 }
 
 priv fn reader_event_unk_u(ev_va: u64) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease,
+    win32_rt_base.GuestIo
 } {
     let sc = mfd_alloc_u(24u64)
     if sc == 0u64 { return .None }
@@ -76,7 +77,8 @@ priv fn reader_event_unk_u(ev_va: u64) -> Option<u64> needs {
 }
 
 priv fn reader_drain_source_events_u(base: u64, src_va: u64, wait_started: bool) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease,
+    win32_rt_base.GuestIo
 } {
     let sc = mfd_alloc_u(24u64)
     if sc == 0u64 { return E_OUTOFMEMORY }
@@ -134,7 +136,8 @@ priv fn reader_drain_source_events_u(base: u64, src_va: u64, wait_started: bool)
 }
 
 priv fn reader_ensure_started_u(base: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = MfDStateLease.take() else { return E_UNEXPECTED }
     let info: Result<(bool, u64, u64), i32> = match st.readers.get_view(base) {
@@ -162,7 +165,7 @@ priv fn reader_ensure_started_u(base: u64) -> i32 needs {
 
 priv fn reader_read_sample_u(
     base: u64, raw_idx: u32, _ctrl: u32, p_actual: u64, p_flags: u64, p_ts: u64, pp_sample: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost, MfDStateLease } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost, MfDStateLease, win32_rt_base.GuestIo } {
     if p_actual != 0u64 { let _ = guest_wr_u32(p_actual, 0u32) }
     if p_flags != 0u64 { let _ = guest_wr_u32(p_flags, 0u32) }
     if p_ts != 0u64 { let _ = guest_wr_u64(p_ts, 0u64) }
@@ -249,7 +252,8 @@ priv fn reader_read_sample_u(
 }
 
 priv fn reader_release_u(base: u64) -> MfDUnlockedResult needs {
-    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = MfDStateLease.take() else { return .StateUnavailable }
     let .Some(r) = st.readers.remove(base) else { MfDStateLease.put(move st); return .Handled(0u64) }
@@ -281,7 +285,8 @@ priv fn reader_release_u(base: u64) -> MfDUnlockedResult needs {
 }
 
 priv fn reader_dispatch_u(s: u64, a: Win64Args) -> MfDUnlockedResult needs {
-    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease,
+    win32_rt_base.GuestIo
 } {
     let base = a.rcx
     match s {
@@ -503,7 +508,8 @@ priv fn reader_dispatch_u(s: u64, a: Win64Args) -> MfDUnlockedResult needs {
 }
 
 priv fn reader_from_source_inner_u(src_va: u64, attrs_va: u64, out_va: u64, owned_src: bool) -> MfDUnlockedResult needs {
-    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease,
+    win32_rt_base.GuestIo
 } {
     if out_va == 0u64 {
         if owned_src { com_call_release_unlocked(src_va) }
@@ -583,7 +589,8 @@ priv fn reader_from_source_inner_u(src_va: u64, attrs_va: u64, out_va: u64, owne
 }
 
 priv fn mf_create_source_reader_from_url_u(url_va: u64, attrs_va: u64, out_va: u64) -> MfDUnlockedResult needs {
-    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease,
+    win32_rt_base.GuestIo
 } {
     if out_va == 0u64 { return .Handled(hr_rax(E_POINTER)) }
     let _ = guest_wr_u64(out_va, 0u64)
@@ -594,7 +601,8 @@ priv fn mf_create_source_reader_from_url_u(url_va: u64, attrs_va: u64, out_va: u
 }
 
 priv fn mf_create_source_reader_from_bs_u(bs_va: u64, attrs_va: u64, out_va: u64) -> MfDUnlockedResult needs {
-    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease,
+    win32_rt_base.GuestIo
 } {
     if out_va == 0u64 { return .Handled(hr_rax(E_POINTER)) }
     let _ = guest_wr_u64(out_va, 0u64)

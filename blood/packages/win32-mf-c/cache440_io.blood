@@ -12,7 +12,8 @@ namespace win32_mf_c
 // ---------------------------------------------------------------------------
 
 priv fn cache_prepare_mutation(mut state: MfCState, file_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(f) = state.cache_files.get_view(file_va) else { return MF_E_INVALIDREQUEST }
     if f.lifecycle != CACHE_LIFE_OPEN || f.block_map_id == 0u64 { return MF_E_INVALIDREQUEST }
@@ -33,7 +34,8 @@ priv fn cache_prepare_mutation(mut state: MfCState, file_va: u64) -> i32 needs {
 }
 
 priv fn cache_cancel_open(mut state: MfCState, file_va: u64, file_owner_id: u64, map_id: u64) needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(f) = state.cache_files.remove(file_va) else { return }
     if f.owner_id != file_owner_id || f.lifecycle != CACHE_LIFE_OPENING || f.block_map_id != map_id {
@@ -55,7 +57,8 @@ priv fn cache_cancel_open(mut state: MfCState, file_va: u64, file_owner_id: u64,
 }
 
 priv fn cache_close_file_state(mut state: MfCState, file_va: u64) needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(f) = state.cache_files.remove(file_va) else { return }
     f.lifecycle = CACHE_LIFE_CLOSED
@@ -87,7 +90,8 @@ priv fn cache_close_file_state(mut state: MfCState, file_va: u64) needs {
 }
 
 priv fn cache_execute_open(mut state: MfCState, file_va: u64, map_id: u64, block_size: u32) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(fv) = state.cache_files.get_view(file_va) else { return E_ABORT }
     if fv.lifecycle != CACHE_LIFE_OPENING || fv.block_map_id != map_id { return E_ABORT }
@@ -153,7 +157,7 @@ priv fn cache_execute_write(
     node_id: u64,
     start: u64,
     payload: [u8],
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost, win32_rt_base.GuestIo } {
     let .Some(fv) = state.cache_files.get_view(file_va) else { return E_ABORT }
     if fv.lifecycle != CACHE_LIFE_OPEN || fv.block_map_id == 0u64 { return E_ABORT }
     let mid = fv.block_map_id
@@ -310,7 +314,7 @@ priv fn cache_execute_read(
     node_id: u64,
     start: u64,
     end: u64,
-) -> Result<Vec<CacheReadChunk>, i32> needs { port_guest_mem.GuestMemSys, MfCHost } {
+) -> Result<Vec<CacheReadChunk>, i32> needs { port_guest_mem.GuestMemSys, MfCHost, win32_rt_base.GuestIo } {
     let .Some(fv) = state.cache_files.get_view(file_va) else { return .Err(E_ABORT) }
     if fv.lifecycle != CACHE_LIFE_OPEN || fv.block_map_id == 0u64 { return .Err(E_ABORT) }
     let mid = fv.block_map_id
@@ -385,7 +389,8 @@ priv fn cache_execute_read(
 }
 
 priv fn cache_execute_flush(mut state: MfCState, file_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(fv) = state.cache_files.get_view(file_va) else { return MF_E_INVALIDREQUEST }
     if fv.lifecycle != CACHE_LIFE_OPEN || fv.block_map_id == 0u64 { return MF_E_INVALIDREQUEST }
@@ -461,7 +466,8 @@ priv fn cache_execute_flush(mut state: MfCState, file_va: u64) -> i32 needs {
 // ---------------------------------------------------------------------------
 
 priv fn cache_work_release_va(mut state: MfCState, this_va: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(j) = state.cache_jobs.remove(this_va) else { return 0u32 }
     if release_u32(j.refs) is .Some(next) {
@@ -478,7 +484,8 @@ priv fn cache_work_release_va(mut state: MfCState, this_va: u64) -> u32 needs {
 }
 
 priv fn cache_work_invoke(mut state: MfCState, this_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(j) = state.cache_jobs.remove(this_va) else { return E_INVALIDARG }
     j.refs = add_ref_u32(j.refs)
@@ -544,7 +551,8 @@ priv fn cache_work_invoke(mut state: MfCState, this_va: u64) -> i32 needs {
 }
 
 priv fn dispatch_cache_work(mut state: MfCState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => {
@@ -597,7 +605,8 @@ priv fn cache_read_buf_release_va(mut state: MfCState, this_va: u64) -> u32 need
 }
 
 priv fn dispatch_cache_read_buf(mut state: MfCState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => {

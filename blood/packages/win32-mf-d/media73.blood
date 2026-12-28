@@ -39,7 +39,7 @@ priv fn m73_validate_owned_scalar(
     state: MfDState,
     pv: [u8],
     owner_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     let vt = m73_bytes_u16(pv, 0u64)
     if (vt & VT_TYPEMASK) != vt { return MF_E_PROPERTY_TYPE_NOT_ALLOWED }
     if m73_var_type_size(vt) is .Err(hr) { return hr }
@@ -57,8 +57,8 @@ priv fn m73_validate_owned_scalar(
             if size < 6u64 || size > MAX_PROPVARIANT_BYTES + 6u64 || !readable_range(start, size) {
                 return E_INVALIDARG
             }
-            let n = port_guest_mem.GuestMemSys.rd_u32(start).to_u64()
-            if (n % 2u64) != 0u64 || n > size - 6u64 || port_guest_mem.GuestMemSys.rd_u16(addr + n) != 0u16 {
+            let n = (win32_rt_base.rd_u32_io(start) ?? 0u32).to_u64()
+            if (n % 2u64) != 0u64 || n > size - 6u64 || (win32_rt_base.rd_u16_io(addr + n) ?? 0u16) != 0u16 {
                 return E_INVALIDARG
             }
             if spans_overlap(start, size, owner_va, PROPVARIANT_SIZE) { return E_INVALIDARG }
@@ -66,11 +66,11 @@ priv fn m73_validate_owned_scalar(
         }
         // `oleaut32` allocates BSTRs from its private `GuestHeap` (not `ntdll` process heap).
         if !readable_range(start, 6u64) { return E_INVALIDARG }
-        let n = port_guest_mem.GuestMemSys.rd_u32(start).to_u64()
+        let n = (win32_rt_base.rd_u32_io(start) ?? 0u32).to_u64()
         if (n % 2u64) != 0u64 || n > MAX_PROPVARIANT_BYTES || !readable_range(start, n + 6u64) {
             return E_INVALIDARG
         }
-        if port_guest_mem.GuestMemSys.rd_u16(addr + n) != 0u16 { return E_INVALIDARG }
+        if (win32_rt_base.rd_u16_io(addr + n) ?? 0u16) != 0u16 { return E_INVALIDARG }
         if spans_overlap(start, n + 6u64, owner_va, PROPVARIANT_SIZE) { return E_INVALIDARG }
         return S_OK
     }
@@ -92,28 +92,32 @@ priv fn m73_validate_owned_scalar(
 }
 
 priv fn m73_read_wide(ptr: u64) -> Result<Vec<u16>, i32> needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     if ptr == 0u64 { return .Err(E_INVALIDARG) }
     read_terminated_wide_units(ptr, MAX_PROPVARIANT_BYTES / 2u64, E_POINTER)
 }
 
 priv fn m73_read_ansi(ptr: u64) -> Result<Vec<u8>, i32> needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     if ptr == 0u64 { return .Err(E_INVALIDARG) }
     read_terminated_ansi_bytes(ptr, MAX_PROPVARIANT_BYTES, E_POINTER)
 }
 
 priv fn m73_invoke0(mut state: MfDState, obj: u64, slot: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     let fn_va = match com_method_hr(obj, slot) { .Ok(f) => f, .Err(hr) => return .Err(hr) }
     .Ok(invoke_target(mut state, fn_va, [obj]) ?? 0u64)
 }
 
 priv fn m73_invoke_hr(mut state: MfDState, obj: u64, slot: u64, a1: u64, a2: u64, n: u64) -> Result<i32, i32> needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     let fn_va = match com_method_hr(obj, slot) { .Ok(f) => f, .Err(hr) => return .Err(hr) }
     let raw = if n == 1u64 {
@@ -134,7 +138,7 @@ priv fn mf_read_sequencer_segment_offset(
     pvar_va: u64,
     pdw_id: u64,
     phns_offset: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     if pvar_va == 0u64 || !readable_range(pvar_va, PROPVARIANT_SIZE) { return E_POINTER }
     let pv = guest_read_bytes_raw(pvar_va, PROPVARIANT_SIZE)
     let vt = m73_bytes_u16(pv.view_of(), 0u64)
@@ -147,7 +151,7 @@ priv fn mf_read_sequencer_segment_offset(
             if sc == 0u64 { return E_OUTOFMEMORY }
             guest_write_guid_raw(sc, CLSID_SEGMENT_OFFSET)
             let qres = m73_invoke_hr(mut state, punk, 0u64, sc, sc + 16u64, 2u64)
-            let seg_obj = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+            let seg_obj = win32_rt_base.rd_u64_io(sc + 16u64) ?? 0u64
             priv_free(mut state, sc)
             let hr = match qres { .Ok(h) => h, .Err(e) => return e }
             if hr < 0i32 { return hr }
@@ -166,8 +170,8 @@ priv fn mf_read_sequencer_segment_offset(
     {
         return E_POINTER
     }
-    if pdw_id != 0u64 { port_guest_mem.GuestMemSys.wr_u32(pdw_id, id) }
-    if phns_offset != 0u64 { port_guest_mem.GuestMemSys.wr_u64(phns_offset, offset.cast_unsigned()) }
+    if pdw_id != 0u64 { let _ = win32_rt_base.wr_u32_io(pdw_id, id) }
+    if phns_offset != 0u64 { let _ = win32_rt_base.wr_u64_io(phns_offset, offset.cast_unsigned()) }
     S_OK
 }
 
@@ -180,14 +184,14 @@ priv fn mf_copy_property_store(
     guid_format_id: u64,
     p_dest: u64,
     p_src: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     if p_src == 0u64 || p_dest == 0u64 { return E_INVALIDARG }
     let filter_guid = match read_guest_guid(guid_format_id) { .Ok(g) => g, .Err(hr) => return hr }
     let sc = priv_alloc_zero(mut state, 80u64)
     if sc == 0u64 { return E_OUTOFMEMORY }
     // [0..4] count, [8..28] key, [32..56] pv, [56..80] owned copy
     let cnt_res = m73_invoke_hr(mut state, p_src, 3u64, sc, 0u64, 1u64)
-    let count = port_guest_mem.GuestMemSys.rd_u32(sc)
+    let count = win32_rt_base.rd_u32_io(sc) ?? 0u32
     let cnt_hr = match cnt_res { .Ok(h) => h, .Err(e) => { priv_free(mut state, sc); return e } }
     if cnt_hr < 0i32 { priv_free(mut state, sc); return cnt_hr }
     if count.to_u64() > MAX_VECTOR_ELEMS { priv_free(mut state, sc); return E_INVALIDARG }
@@ -233,7 +237,7 @@ priv fn mf_extract_prop_variant(
     pvar_va: u64,
     p_data: u64,
     pcb_data: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     if pvar_va == 0u64 || pcb_data == 0u64
         || !readable_range(pvar_va, PROPVARIANT_SIZE) || !writable_range(pcb_data, 4u64)
     {
@@ -267,40 +271,40 @@ priv fn mf_extract_prop_variant(
     } else {
         match m73_var_type_size(vt) { .Ok(sz) => sz, .Err(hr) => return hr }
     }
-    let supplied = port_guest_mem.GuestMemSys.rd_u32(pcb_data)
+    let supplied = win32_rt_base.rd_u32_io(pcb_data) ?? 0u32
     if needed > supplied {
-        port_guest_mem.GuestMemSys.wr_u32(pcb_data, needed)
+        let _ = win32_rt_base.wr_u32_io(pcb_data, needed)
         return MF_E_BUFFERTOOSMALL
     }
     if needed == 0u32 && vt >= 2u16 { return E_INVALIDARG }
     let out_sz: u64 = if base == VT_BOOL && supplied == 4u32 { 4u64 } else { needed.to_u64() }
     if spans_overlap(p_data, out_sz, pcb_data, 4u64) { return E_POINTER }
     if base == VT_EMPTY || base == VT_NULL {
-        port_guest_mem.GuestMemSys.wr_u32(pcb_data, needed)
+        let _ = win32_rt_base.wr_u32_io(pcb_data, needed)
         return S_OK
     }
     if base == VT_BOOL {
         let raw_b = m73_bytes_u16(pv.view_of(), 8u64)
         if supplied == 2u32 {
             if p_data == 0u64 || !writable_range(p_data, 2u64) { return E_POINTER }
-            port_guest_mem.GuestMemSys.wr_u16(p_data, raw_b)
+            let _ = win32_rt_base.wr_u16_io(p_data, raw_b)
         } else if supplied == 4u32 {
             if p_data == 0u64 || !writable_range(p_data, 4u64) { return E_POINTER }
             let wb: u32 = if raw_b == VARIANT_TRUE { 1u32 } else { 0u32 }
-            port_guest_mem.GuestMemSys.wr_u32(p_data, wb)
+            let _ = win32_rt_base.wr_u32_io(p_data, wb)
         } else {
             return E_UNEXPECTED
         }
     } else if base == VT_BSTR || base == VT_LPWSTR {
         if p_data == 0u64 || !writable_range(p_data, needed.to_u64()) { return E_POINTER }
         for i in 0u64..wide_cache.len() {
-            port_guest_mem.GuestMemSys.wr_u16(p_data + i * 2u64, wide_cache[i])
+            let _ = win32_rt_base.wr_u16_io(p_data + i * 2u64, wide_cache[i])
         }
-        port_guest_mem.GuestMemSys.wr_u16(p_data + wide_cache.len() * 2u64, 0u16)
+        let _ = win32_rt_base.wr_u16_io(p_data + wide_cache.len() * 2u64, 0u16)
     } else if base == VT_LPSTR {
         if p_data == 0u64 || !writable_range(p_data, needed.to_u64()) { return E_POINTER }
         guest_write_bytes_raw(p_data, ansi_cache.view_of())
-        port_guest_mem.GuestMemSys.wr_u8(p_data + ansi_cache.len(), 0u8)
+        let _ = win32_rt_base.wr_u8_io(p_data + ansi_cache.len(), 0u8)
     } else if base == VT_BLOB {
         let len = needed.to_u64()
         if len > MAX_PROPVARIANT_BYTES { return E_INVALIDARG }
@@ -327,15 +331,15 @@ priv fn mf_extract_prop_variant(
             if obj != 0u64 { let _ = m73_invoke0(mut state, obj, 2u64) }
             return E_POINTER
         }
-        port_guest_mem.GuestMemSys.wr_u64(p_data, obj)
+        let _ = win32_rt_base.wr_u64_io(p_data, obj)
     } else {
         let len = needed.to_u64()
         if p_data == 0u64 || !writable_range(p_data, len) { return E_POINTER }
         for i in 0u64..len {
-            port_guest_mem.GuestMemSys.wr_u8(p_data + i, pv[8u64 + i])
+            let _ = win32_rt_base.wr_u8_io(p_data + i, pv[8u64 + i])
         }
     }
-    port_guest_mem.GuestMemSys.wr_u32(pcb_data, needed)
+    let _ = win32_rt_base.wr_u32_io(pcb_data, needed)
     S_OK
 }
 
@@ -344,16 +348,17 @@ priv fn mf_extract_prop_variant(
 // ---------------------------------------------------------------------------
 
 priv fn m73_free_vec_elem(mut state: MfDState, base: u16, slot_va: u64) needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     if base == VT_BSTR {
-        bstr_free_va(mut state, port_guest_mem.GuestMemSys.rd_u64(slot_va))
+        bstr_free_va(mut state, win32_rt_base.rd_u64_io(slot_va) ?? 0u64)
     } else if base == VT_LPSTR || base == VT_LPWSTR {
-        task_free(mut state, port_guest_mem.GuestMemSys.rd_u64(slot_va))
+        task_free(mut state, win32_rt_base.rd_u64_io(slot_va) ?? 0u64)
     } else if base == VT_BLOB {
-        task_free(mut state, port_guest_mem.GuestMemSys.rd_u64(slot_va + 8u64))
+        task_free(mut state, win32_rt_base.rd_u64_io(slot_va + 8u64) ?? 0u64)
     } else if base == VT_UNKNOWN || base == VT_DISPATCH {
-        let obj = port_guest_mem.GuestMemSys.rd_u64(slot_va)
+        let obj = win32_rt_base.rd_u64_io(slot_va) ?? 0u64
         if obj != 0u64 { let _ = m73_invoke0(mut state, obj, 2u64) }
     } else if base == VT_VARIANT {
         let _ = prop_variant_clear_guest(mut state, slot_va)
@@ -368,29 +373,29 @@ priv fn m73_clone_elem(
     src_bytes: [u8],
     src_off: u64,
     dst_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     if base == VT_BSTR {
         let sp = m73_bytes_u64(src_bytes, src_off)
-        if sp == 0u64 { port_guest_mem.GuestMemSys.wr_u64(dst_va, 0u64); return S_OK }
+        if sp == 0u64 { let _ = win32_rt_base.wr_u64_io(dst_va, 0u64); return S_OK }
         let u = match m73_read_wide(sp) { .Ok(v) => v, .Err(hr) => return hr }
         let b = match bstr_alloc_units(mut state, u.view_of()) { .Ok(p) => p, .Err(hr) => return hr }
-        port_guest_mem.GuestMemSys.wr_u64(dst_va, b)
+        let _ = win32_rt_base.wr_u64_io(dst_va, b)
         return S_OK
     }
     if base == VT_LPWSTR {
         let sp = m73_bytes_u64(src_bytes, src_off)
-        if sp == 0u64 { port_guest_mem.GuestMemSys.wr_u64(dst_va, 0u64); return S_OK }
+        if sp == 0u64 { let _ = win32_rt_base.wr_u64_io(dst_va, 0u64); return S_OK }
         let u = match m73_read_wide(sp) { .Ok(v) => v, .Err(hr) => return hr }
         let c = match alloc_cotask_wide_units(mut state, u.view_of()) { .Ok(p) => p, .Err(hr) => return hr }
-        port_guest_mem.GuestMemSys.wr_u64(dst_va, c)
+        let _ = win32_rt_base.wr_u64_io(dst_va, c)
         return S_OK
     }
     if base == VT_LPSTR {
         let sp = m73_bytes_u64(src_bytes, src_off)
-        if sp == 0u64 { port_guest_mem.GuestMemSys.wr_u64(dst_va, 0u64); return S_OK }
+        if sp == 0u64 { let _ = win32_rt_base.wr_u64_io(dst_va, 0u64); return S_OK }
         let b = match m73_read_ansi(sp) { .Ok(v) => v, .Err(hr) => return hr }
         let c = match alloc_cotask_ansi(mut state, b.view_of()) { .Ok(p) => p, .Err(hr) => return hr }
-        port_guest_mem.GuestMemSys.wr_u64(dst_va, c)
+        let _ = win32_rt_base.wr_u64_io(dst_va, c)
         return S_OK
     }
     if base == VT_BLOB {
@@ -405,15 +410,15 @@ priv fn m73_clone_elem(
             let raw = guest_read_bytes_raw(dp, len)
             guest_write_bytes_raw(copy, raw.view_of())
         }
-        port_guest_mem.GuestMemSys.wr_u32(dst_va, cb)
-        port_guest_mem.GuestMemSys.wr_u32(dst_va + 4u64, 0u32)
-        port_guest_mem.GuestMemSys.wr_u64(dst_va + 8u64, copy)
+        let _ = win32_rt_base.wr_u32_io(dst_va, cb)
+        let _ = win32_rt_base.wr_u32_io(dst_va + 4u64, 0u32)
+        let _ = win32_rt_base.wr_u64_io(dst_va + 8u64, copy)
         return S_OK
     }
     if base == VT_CLSID {
         if src_is_vec {
             for i in 0u64..GUID_SIZE {
-                port_guest_mem.GuestMemSys.wr_u8(dst_va + i, src_bytes[src_off + i])
+                let _ = win32_rt_base.wr_u8_io(dst_va + i, src_bytes[src_off + i])
             }
         } else {
             let gp = m73_bytes_u64(src_bytes, src_off)
@@ -428,11 +433,11 @@ priv fn m73_clone_elem(
         if obj != 0u64 {
             if m73_invoke0(mut state, obj, 1u64) is .Err(hr) { return hr }
         }
-        port_guest_mem.GuestMemSys.wr_u64(dst_va, obj)
+        let _ = win32_rt_base.wr_u64_io(dst_va, obj)
         return S_OK
     }
     for i in 0u64..elem_size {
-        port_guest_mem.GuestMemSys.wr_u8(dst_va + i, src_bytes[src_off + i])
+        let _ = win32_rt_base.wr_u8_io(dst_va + i, src_bytes[src_off + i])
     }
     S_OK
 }
@@ -446,7 +451,7 @@ priv fn mf_append_prop_variant(
     mut state: MfDState,
     pvar_dest: u64,
     pvar_src: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     if pvar_dest == 0u64 || pvar_src == 0u64
         || spans_overlap(pvar_dest, PROPVARIANT_SIZE, pvar_src, PROPVARIANT_SIZE)
         || !writable_range(pvar_dest, PROPVARIANT_SIZE)
@@ -491,7 +496,7 @@ priv fn mf_append_prop_variant(
     if c_dst == 0u32 && c_src == 1u32 {
         let out_va = priv_alloc_zero(mut state, PROPVARIANT_SIZE)
         if out_va == 0u64 { return E_OUTOFMEMORY }
-        port_guest_mem.GuestMemSys.wr_u16(out_va, base_src)
+        let _ = win32_rt_base.wr_u16_io(out_va, base_src)
         let hr = if base_src == VT_CLSID {
             let gbytes = if src_is_vec {
                 if src_elems_ptr == 0u64 || !readable_range(src_elems_ptr, GUID_SIZE) {
@@ -508,7 +513,7 @@ priv fn mf_append_prop_variant(
             let copy = task_alloc(mut state, GUID_SIZE)
             if copy == 0u64 { priv_free(mut state, out_va); return E_OUTOFMEMORY }
             guest_write_bytes_raw(copy, gbytes.view_of())
-            port_guest_mem.GuestMemSys.wr_u64(out_va + 8u64, copy)
+            let _ = win32_rt_base.wr_u64_io(out_va + 8u64, copy)
             S_OK
         } else if src_is_vec {
             if src_elems_ptr == 0u64 || !readable_range(src_elems_ptr, elem_size) {
@@ -601,7 +606,7 @@ priv fn mf_append_prop_variant(
             old_free = og
         } else {
             for i in 0u64..elem_size {
-                port_guest_mem.GuestMemSys.wr_u8(new_buf + i, dst_pv[8u64 + i])
+                let _ = win32_rt_base.wr_u8_io(new_buf + i, dst_pv[8u64 + i])
             }
         }
     }
@@ -611,9 +616,9 @@ priv fn mf_append_prop_variant(
         return E_POINTER
     }
     let _ = guest_zero(pvar_dest, PROPVARIANT_SIZE)
-    port_guest_mem.GuestMemSys.wr_u16(pvar_dest, VT_VECTOR | base_src)
-    port_guest_mem.GuestMemSys.wr_u32(pvar_dest + 8u64, total)
-    port_guest_mem.GuestMemSys.wr_u64(pvar_dest + 16u64, new_buf)
+    let _ = win32_rt_base.wr_u16_io(pvar_dest, VT_VECTOR | base_src)
+    let _ = win32_rt_base.wr_u32_io(pvar_dest + 8u64, total)
+    let _ = win32_rt_base.wr_u64_io(pvar_dest + 16u64, new_buf)
     task_free(mut state, old_free)
     S_OK
 }
@@ -688,12 +693,13 @@ priv fn parse_mf_f64(s: str) -> f64 {
 }
 
 priv fn write_pv_scalar_u64(pvar_va: u64, vt: u16, val: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     if !writable_range(pvar_va, PROPVARIANT_SIZE) { return E_POINTER }
     let _ = guest_zero(pvar_va, PROPVARIANT_SIZE)
-    port_guest_mem.GuestMemSys.wr_u16(pvar_va, vt)
-    port_guest_mem.GuestMemSys.wr_u64(pvar_va + 8u64, val)
+    let _ = win32_rt_base.wr_u16_io(pvar_va, vt)
+    let _ = win32_rt_base.wr_u64_io(pvar_va + 8u64, val)
     S_OK
 }
 
@@ -701,7 +707,7 @@ priv fn mf_convert_prop_variant(
     mut state: MfDState,
     pvar_va: u64,
     vt: u16,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     if pvar_va == 0u64 || !writable_range(pvar_va, PROPVARIANT_SIZE) { return E_POINTER }
     if (vt & VT_TYPEMASK) != vt { return MF_E_PROPERTY_VECTOR_NOT_ALLOWED }
     let pv = guest_read_bytes_raw(pvar_va, PROPVARIANT_SIZE)
@@ -820,15 +826,15 @@ priv fn mf_convert_prop_variant(
         if bl > std.u32.MAX.to_u64() { return E_OUTOFMEMORY }
         let blob = task_alloc(mut state, bl)
         if blob == 0u64 { return E_OUTOFMEMORY }
-        for i in 0u64..u.len() { port_guest_mem.GuestMemSys.wr_u16(blob + i * 2u64, u[i]) }
-        port_guest_mem.GuestMemSys.wr_u16(blob + u.len() * 2u64, 0u16)
+        for i in 0u64..u.len() { let _ = win32_rt_base.wr_u16_io(blob + i * 2u64, u[i]) }
+        let _ = win32_rt_base.wr_u16_io(blob + u.len() * 2u64, 0u16)
         let chr = prop_variant_clear_guest(mut state, pvar_va)
         if chr < 0i32 { task_free(mut state, blob); return chr }
         if !writable_range(pvar_va, PROPVARIANT_SIZE) { task_free(mut state, blob); return E_POINTER }
         let _ = guest_zero(pvar_va, PROPVARIANT_SIZE)
-        port_guest_mem.GuestMemSys.wr_u16(pvar_va, VT_BLOB)
-        port_guest_mem.GuestMemSys.wr_u32(pvar_va + 8u64, bl.to_u32())
-        port_guest_mem.GuestMemSys.wr_u64(pvar_va + 16u64, blob)
+        let _ = win32_rt_base.wr_u16_io(pvar_va, VT_BLOB)
+        let _ = win32_rt_base.wr_u32_io(pvar_va + 8u64, bl.to_u32())
+        let _ = win32_rt_base.wr_u64_io(pvar_va + 16u64, blob)
         return S_OK
     }
     if vt == VT_CLSID {

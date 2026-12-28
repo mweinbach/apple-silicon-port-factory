@@ -30,19 +30,19 @@ priv fn t_alloc(mut st: MfCState, n: u64) -> u64 needs { port_guest_mem.GuestMem
     p
 }
 
-priv fn t_wide(mut st: MfCState, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_wide(mut st: MfCState, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = alloc_wide_z_str(mut st, s)
     assert(p != 0u64)
     p
 }
 
-priv fn t_guid(mut st: MfCState, g: Guid) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_guid(mut st: MfCState, g: Guid) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = t_alloc(mut st, 16u64)
     guest_write_guid_raw(p, g)
     p
 }
 
-priv fn t_guid_unaligned(mut st: MfCState, g: Guid) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_guid_unaligned(mut st: MfCState, g: Guid) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = t_alloc(mut st, 24u64) + 3u64
     guest_write_guid_raw(p, g)
     p
@@ -79,7 +79,8 @@ priv fn t_call_host_i32(mut st: MfCState, name: str, a: Win64Args) -> i32 needs 
 }
 
 priv fn t_com_call(mut st: MfCState, obj: u64, slot: u64, extra: [u64]) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo,
 } {
     let .Some(v) = com_call_raw(mut st, obj, slot, extra) else {
         assert(false)
@@ -89,19 +90,20 @@ priv fn t_com_call(mut st: MfCState, obj: u64, slot: u64, extra: [u64]) -> u64 n
 }
 
 priv fn t_com_hr(mut st: MfCState, obj: u64, slot: u64, extra: [u64]) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost, win32_rt_base.GuestIo
 } {
     (t_com_call(mut st, obj, slot, extra) & 0xFFFF_FFFFu64).to_u32().cast_signed()
 }
 
 priv fn t_com_u32(mut st: MfCState, obj: u64, slot: u64, extra: [u64]) -> u32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost, win32_rt_base.GuestIo
 } {
     (t_com_call(mut st, obj, slot, extra) & 0xFFFF_FFFFu64).to_u32()
 }
 
 priv fn t_com_hr_xmm2(mut st: MfCState, obj: u64, slot: u64, extra: [u64], xmm2: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo,
 } {
     let .Ok(fn_va) = com_method_hr(obj, slot) else {
         assert(false)
@@ -213,7 +215,7 @@ test "exports table sorting band registration and disjointness" {
 }
 
 test "state lifecycle data exports and idempotent destroy" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = new()
         assert(!st.is_destroyed())
         assert(data_exports(st).is_empty())
@@ -238,7 +240,7 @@ test "state lifecycle data exports and idempotent destroy" {
 }
 
 test "fail closed under unavailable host for all 11 exports" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = MfCState.new()
         let out = t_alloc(mut st, 8u64)
         let bad_iid = t_guid_unaligned(mut st, TEST_IID_UNKNOWN)
@@ -324,7 +326,7 @@ test "fail closed under unavailable host for all 11 exports" {
 }
 
 test "imfattributes standalone store and xmm2 double on activate" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = new()
         provide { MfCHost.Unavailable } {
             let out = t_alloc(mut st, 8u64)
@@ -390,7 +392,7 @@ test "imfattributes standalone store and xmm2 double on activate" {
 }
 
 test "compressed audio framing mul div u64 asf paths and lpcm helpers" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = new()
         // ADTS framing
         let .Ok(pt) = frame_audio_packet(.PassThrough, [1u8, 2u8, 3u8]) else { assert(false); return }

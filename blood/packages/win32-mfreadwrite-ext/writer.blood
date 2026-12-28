@@ -61,7 +61,7 @@ priv struct UrlWriterObj {
 priv fn url_writer_force_release(
     mut state: MfreadwriteExtState,
     move w: UrlWriterObj,
-) needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     while !w.encoders.is_empty() {
         if (try w.encoders.pop()) is .Ok(enc) {
             stream_encoder_close(move enc)
@@ -93,7 +93,7 @@ priv fn url_pin_acquire(mut state: MfreadwriteExtState, id: u32) -> Result<(), i
 priv fn url_release_by_id(
     mut state: MfreadwriteExtState,
     id: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     let .Some(w) = state.url_writers.remove(id) else { return 0u32 }
     if w.refs == 0u32 {
         state.url_writers.insert(id, move w)
@@ -154,7 +154,7 @@ priv fn url_write_encoded_packets(
     mut w: UrlWriterObj,
     stream_idx: u64,
     packets: [EncodedPacket],
-) -> Result<(u64, u64, Option<i64>), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> Result<(u64, u64, Option<i64>), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     if stream_idx < w.encoders.len() {
         let enc = std.mem.replace(mut w.encoders[stream_idx], .Passthrough)
         match enc {
@@ -201,7 +201,7 @@ priv fn url_flush_stream_encoder(
     mut w: UrlWriterObj,
     stream_idx: u64,
     final_eof: bool,
-) -> Result<(u64, u64, Option<i64>), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> Result<(u64, u64, Option<i64>), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     if stream_idx >= w.encoders.len() { return .Ok((0u64, 0u64, .None)) }
     let enc = std.mem.replace(mut w.encoders[stream_idx], .Passthrough)
     let pkts_res: Result<Vec<EncodedPacket>, i32> = match enc {
@@ -282,7 +282,7 @@ priv fn url_take_ready_markers(mut w: UrlWriterObj, stream_idx: u64) -> Vec<u64>
 priv fn url_retain_callback(
     mut state: MfreadwriteExtState,
     id: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     let cb = match state.url_writers.get_view(id) {
         .Some(w) => w.async_callback
         .None => 0u64
@@ -296,7 +296,7 @@ priv fn url_dispatch_markers(
     cb_owned: u64,
     stream_idx: u64,
     contexts: [u64],
-) needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     if cb_owned == 0u64 { return }
     for i in 0u64..contexts.len() {
         // IMFSinkWriterCallback::OnMarker is slot 4.
@@ -308,7 +308,7 @@ priv fn url_dispatch_markers(
 priv fn url_finalize_inner(
     mut state: MfreadwriteExtState,
     id: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     let w = match url_lock_io(mut state, id) {
         .Ok(v) => move v
         .Err(hr) => return hr
@@ -367,7 +367,7 @@ priv fn url_sw_qi(
     id: u32,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     let _ = clear_out_ptr(ppv_va)
     let .Some(iid) = read_guid_opt(riid_va) else { return E_INVALIDARG }
@@ -384,7 +384,7 @@ priv fn url_sw_add_stream(
     id: u32,
     mt_va: u64,
     out_idx_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     if mt_va == 0u64 || out_idx_va == 0u64 { return E_POINTER }
     if url_pin_acquire(mut state, id) is .Err(hr) { return hr }
     let mt_qi = match com_qi(mut state, mt_va, IID_IMF_MEDIA_TYPE) {
@@ -441,7 +441,7 @@ priv fn url_sw_set_input_media_type(
     id: u32,
     stream_idx_u32: u32,
     mt_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     if mt_va == 0u64 { return E_POINTER }
     if url_pin_acquire(mut state, id) is .Err(hr) { return hr }
     let mt_qi = match com_qi(mut state, mt_va, IID_IMF_MEDIA_TYPE) {
@@ -642,7 +642,7 @@ priv fn url_sw_set_input_media_type(
 priv fn url_sw_begin_writing(
     mut state: MfreadwriteExtState,
     id: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     if url_pin_acquire(mut state, id) is .Err(hr) { return hr }
     let w = match url_lock_io(mut state, id) {
         .Ok(v) => move v
@@ -679,7 +679,7 @@ priv fn url_sw_write_sample(
     id: u32,
     stream_idx_u32: u32,
     sample_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     if sample_va == 0u64 { return E_POINTER }
     if url_pin_acquire(mut state, id) is .Err(hr) { return hr }
     let idx = stream_idx_u32.to_u64()
@@ -839,7 +839,7 @@ priv fn url_sw_place_marker(
     id: u32,
     stream_idx_u32: u32,
     ctx_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     if url_pin_acquire(mut state, id) is .Err(hr) { return hr }
     let idx = stream_idx_u32.to_u64()
     let has_cb = match state.url_writers.get_view(id) {
@@ -909,7 +909,7 @@ priv fn url_sw_notify_end_of_segment(
     mut state: MfreadwriteExtState,
     id: u32,
     stream_idx_u32: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     if url_pin_acquire(mut state, id) is .Err(hr) { return hr }
     let idx = stream_idx_u32.to_u64()
     let w = match url_lock_io(mut state, id) {
@@ -948,7 +948,7 @@ priv fn url_sw_flush(
     mut state: MfreadwriteExtState,
     id: u32,
     stream_idx_u32: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     if url_pin_acquire(mut state, id) is .Err(hr) { return hr }
     let w = match url_lock_io(mut state, id) {
         .Ok(v) => move v
@@ -992,7 +992,7 @@ priv fn url_sw_get_service(
     svc_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     let _ = clear_out_ptr(ppv_va)
     if url_pin_acquire(mut state, id) is .Err(hr) { return hr }
@@ -1032,12 +1032,12 @@ priv fn url_sw_get_statistics(
     id: u32,
     stream_idx_u32: u32,
     stats_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     if stats_va == 0u64 { return E_POINTER }
     let .Some(w) = state.url_writers.get_view(id) else { return E_INVALIDARG }
     if w.tearing_down { return MF_E_INVALIDREQUEST }
     if !readable_ptr(stats_va, 4u64) { return E_POINTER }
-    let cb = port_guest_mem.GuestMemSys.rd_u32(stats_va)
+    let .Some(cb) = win32_rt_base.rd_u32_io(stats_va) else { return E_POINTER }
     if cb < MF_SINK_WRITER_STATISTICS_SIZE { return E_INVALIDARG }
     let out = MfSinkWriterStatistics {}
     if stream_idx_u32 == MF_SINK_WRITER_ALL_STREAMS {
@@ -1075,7 +1075,7 @@ priv fn url_sw_get_transform(
     stream_idx_u32: u32,
     cat_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     let _ = clear_out_ptr(out_va)
     if cat_va != 0u64 { let _ = write_guid_checked(cat_va, port_bytes.Guid.nil()) }
@@ -1089,7 +1089,7 @@ priv fn url_writer_dispatch(
     mut state: MfreadwriteExtState,
     slot: u32,
     a0: u64, a1: u64, a2: u64, a3: u64, a4: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     let .Some(face) = lookup_face(state, a0, KIND_URL_WRITER) else {
         return match slot {
             0u32 => {
@@ -1154,7 +1154,7 @@ pub fn mf_create_sink_writer_from_url(
     byte_stream_va: u64,
     attrs_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     if state.destroyed { return MF_E_INVALIDREQUEST }
     if out_va == 0u64 { return E_POINTER }
     let _ = clear_out_ptr(out_va)

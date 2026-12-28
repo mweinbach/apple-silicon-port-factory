@@ -68,7 +68,7 @@ priv fn evr_emit_stream_event(
     met: u32,
     hr_status: i32,
     pv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost, win32_rt_base.GuestIo } {
     if eq_va == 0u64 { return MF_E_SHUTDOWN }
     let scratch = priv_alloc_zero(mut state, 16u64)
     if scratch == 0u64 { return E_OUTOFMEMORY }
@@ -93,7 +93,7 @@ priv fn evr_flush_markers(
     markers: Vec<EvrPendingMarker>,
     eq_va: u64,
     status: i32,
-) needs { port_guest_mem.GuestMemSys, MfCHost } {
+) needs { port_guest_mem.GuestMemSys, MfCHost, win32_rt_base.GuestIo } {
     for m in markers {
         if eq_va != 0u64 {
             let _ = evr_emit_stream_event(mut state, eq_va, ME_STREAM_SINK_MARKER, status, m.pv_va)
@@ -103,7 +103,8 @@ priv fn evr_flush_markers(
 }
 
 priv fn evr_shared_release(mut state: MfCState, shared_id: u64) needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(sh) = state.evr_shared.remove(shared_id) else { return }
     if release_u32(sh.owners) is .Some(next) {
@@ -131,7 +132,7 @@ priv fn evr_shared_get_service(
     guid_svc_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     write_null_out(ppv_va)
     let svc = match read_guest_guid(guid_svc_va) {
@@ -162,7 +163,7 @@ priv fn evr_shared_get_service(
             guest_write_guid_raw(scratch, svc)
             guest_write_guid_raw(scratch + 16u64, iid)
             let r = com_call_hr(mut state, gs_va, 3u64, [scratch, scratch + 16u64, scratch + 32u64])
-            let out = port_guest_mem.GuestMemSys.rd_u64(scratch + 32u64)
+            let out = win32_rt_base.rd_u64_io(scratch + 32u64) ?? 0u64
             priv_free(mut state, scratch)
             if r >= 0i32 { let _ = write_checked_u64(state, ppv_va, out) }
             r
@@ -179,7 +180,8 @@ priv fn evr_shared_get_service(
 }
 
 priv fn evr_init_component_services(mut state: MfCState, sink_base: u64, shared_id: u64) needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let lookup_ptr = sink_base + EVR_OFF_LOOKUP
     let .Some(sh) = state.evr_shared.get_view(shared_id) else { return }
@@ -201,7 +203,8 @@ priv fn evr_init_component_services(mut state: MfCState, sink_base: u64, shared_
 }
 
 priv fn evr_release_component_services(mut state: MfCState, mix: u64, pres: u64) needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let comps: [u64; 2] = [mix, pres]
     for comp in comps {
@@ -217,7 +220,8 @@ priv fn evr_release_component_services(mut state: MfCState, mix: u64, pres: u64)
 }
 
 priv fn evr_do_shutdown(mut state: MfCState, sink_base: u64, shared_id: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(sh) = state.evr_shared.remove(shared_id) else { return S_OK }
     if sh.shutdown {
@@ -264,7 +268,7 @@ priv fn evr_stream_qi(
     off: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     write_null_out(ppv_va)
     let iid = match read_guest_guid(riid_va) {
@@ -299,7 +303,8 @@ priv fn evr_stream_add_ref(mut state: MfCState, this_va: u64, off: u64) -> u32 {
 }
 
 priv fn evr_stream_release(mut state: MfCState, this_va: u64, off: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(base) = base_from_iface(this_va, off) else { return 0u32 }
     let .Some(entry) = state.evr_streams.remove(base) else { return 0u32 }
@@ -319,7 +324,8 @@ priv fn evr_stream_release(mut state: MfCState, this_va: u64, off: u64) -> u32 n
 }
 
 priv fn evr_retain_eq(mut state: MfCState, shared_id: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(sh) = state.evr_shared.get_view(shared_id) else { return .Err(MF_E_SHUTDOWN) }
     if sh.shutdown || sh.event_queue_va == 0u64 { return .Err(MF_E_SHUTDOWN) }
@@ -329,7 +335,8 @@ priv fn evr_retain_eq(mut state: MfCState, shared_id: u64) -> Result<u64, i32> n
 }
 
 priv fn dispatch_evr_stream(mut state: MfCState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     if slot == 0u64 { return hresult_to_rax(evr_stream_qi(mut state, a.rcx, 0u64, a.rdx, a.r8)) }
     if slot == 1u64 { return evr_stream_add_ref(mut state, a.rcx, 0u64).to_u64() }
@@ -402,7 +409,8 @@ priv fn dispatch_evr_stream(mut state: MfCState, slot: u64, a: Win64Args) -> u64
 }
 
 priv fn evr_ss_process_sample(mut state: MfCState, sid: u64, sample_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     if sample_va == 0u64 { return E_POINTER }
     let .Some(sh) = state.evr_shared.remove(sid) else { return E_INVALIDARG }
@@ -457,7 +465,8 @@ priv fn evr_ss_process_sample(mut state: MfCState, sid: u64, sample_va: u64) -> 
 }
 
 priv fn evr_ss_place_marker(mut state: MfCState, sid: u64, marker_type: u32, pv_ctx_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     if marker_type > 3u32 { return E_INVALIDARG }
     let copied_va: u64 = 0u64
@@ -494,7 +503,8 @@ priv fn evr_ss_place_marker(mut state: MfCState, sid: u64, marker_type: u32, pv_
 }
 
 priv fn evr_ss_flush(mut state: MfCState, sid: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(sh) = state.evr_shared.remove(sid) else { return E_INVALIDARG }
     if sh.shutdown {
@@ -524,7 +534,8 @@ priv fn evr_ss_flush(mut state: MfCState, sid: u64) -> i32 needs {
 }
 
 priv fn dispatch_evr_mth(mut state: MfCState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     if slot == 0u64 { return hresult_to_rax(evr_stream_qi(mut state, a.rcx, EVR_SS_OFF_HANDLER, a.rdx, a.r8)) }
     if slot == 1u64 { return evr_stream_add_ref(mut state, a.rcx, EVR_SS_OFF_HANDLER).to_u64() }
@@ -630,7 +641,8 @@ priv fn dispatch_evr_mth(mut state: MfCState, slot: u64, a: Win64Args) -> u64 ne
 }
 
 priv fn dispatch_evr_ss_svc(mut state: MfCState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => hresult_to_rax(evr_stream_qi(mut state, a.rcx, EVR_SS_OFF_GET_SVC, a.rdx, a.r8))
@@ -661,7 +673,7 @@ priv fn evr_sink_qi(
     off: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     write_null_out(ppv_va)
     let iid = match read_guest_guid(riid_va) {
@@ -702,7 +714,8 @@ priv fn evr_sink_add_ref(mut state: MfCState, this_va: u64, off: u64) -> u32 {
 }
 
 priv fn evr_sink_release(mut state: MfCState, this_va: u64, off: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(base) = base_from_iface(this_va, off) else { return 0u32 }
     let .Some(entry) = state.evr_sinks.remove(base) else { return 0u32 }
@@ -744,7 +757,8 @@ priv fn evr_get_or_create_stream_sink(mut state: MfCState, sid: u64) -> Result<u
 }
 
 priv fn dispatch_evr_sink(mut state: MfCState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     if slot == 0u64 { return hresult_to_rax(evr_sink_qi(mut state, a.rcx, 0u64, a.rdx, a.r8)) }
     if slot == 1u64 { return evr_sink_add_ref(mut state, a.rcx, 0u64).to_u64() }
@@ -837,7 +851,8 @@ priv fn dispatch_evr_sink(mut state: MfCState, slot: u64, a: Win64Args) -> u64 n
 }
 
 priv fn dispatch_evr_vr(mut state: MfCState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     if slot == 0u64 { return hresult_to_rax(evr_sink_qi(mut state, a.rcx, EVR_OFF_VR, a.rdx, a.r8)) }
     if slot == 1u64 { return evr_sink_add_ref(mut state, a.rcx, EVR_OFF_VR).to_u64() }
@@ -909,7 +924,7 @@ priv fn evr_clock_transition(
     pres_slot: u64,
     arg0: u64,
     arg1: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost, win32_rt_base.GuestIo } {
     let .Some(sh) = state.evr_shared.remove(sid) else { return E_INVALIDARG }
     if sh.shutdown {
         state.evr_shared.insert(sid, move sh)
@@ -936,7 +951,8 @@ priv fn evr_clock_transition(
 }
 
 priv fn dispatch_evr_clock(mut state: MfCState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     if slot == 0u64 { return hresult_to_rax(evr_sink_qi(mut state, a.rcx, EVR_OFF_CLOCK, a.rdx, a.r8)) }
     if slot == 1u64 { return evr_sink_add_ref(mut state, a.rcx, EVR_OFF_CLOCK).to_u64() }
@@ -959,7 +975,8 @@ priv fn dispatch_evr_clock(mut state: MfCState, slot: u64, a: Win64Args) -> u64 
 }
 
 priv fn dispatch_evr_get_svc(mut state: MfCState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => hresult_to_rax(evr_sink_qi(mut state, a.rcx, EVR_OFF_GET_SVC, a.rdx, a.r8))
@@ -981,7 +998,8 @@ priv fn dispatch_evr_get_svc(mut state: MfCState, slot: u64, a: Win64Args) -> u6
 }
 
 priv fn dispatch_evr_lookup(mut state: MfCState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     if slot == 0u64 { return hresult_to_rax(evr_sink_qi(mut state, a.rcx, EVR_OFF_LOOKUP, a.rdx, a.r8)) }
     if slot == 1u64 { return evr_sink_add_ref(mut state, a.rcx, EVR_OFF_LOOKUP).to_u64() }
@@ -991,7 +1009,7 @@ priv fn dispatch_evr_lookup(mut state: MfCState, slot: u64, a: Win64Args) -> u64
     let pn_va = a.arg(6u64)
     if ppv_va == 0u64 || pn_va == 0u64 { return hresult_to_rax(E_POINTER) }
     if !readable_range(pn_va, 4u64) { return hresult_to_rax(E_POINTER) }
-    let count = port_guest_mem.GuestMemSys.rd_u32(pn_va)
+    let count = win32_rt_base.rd_u32_io(pn_va) ?? 0u32
     if count == 0u32 { return hresult_to_rax(E_INVALIDARG) }
     write_null_out(ppv_va)
     let .Some(base) = base_from_iface(a.rcx, EVR_OFF_LOOKUP) else { return hresult_to_rax(E_INVALIDARG) }
@@ -1018,7 +1036,8 @@ priv fn dispatch_evr_lookup(mut state: MfCState, slot: u64, a: Win64Args) -> u64
 }
 
 priv fn dispatch_evr_shutdown(mut state: MfCState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => hresult_to_rax(evr_sink_qi(mut state, a.rcx, EVR_OFF_SHUTDOWN, a.rdx, a.r8))
@@ -1047,7 +1066,8 @@ priv fn dispatch_evr_shutdown(mut state: MfCState, slot: u64, a: Win64Args) -> u
 // ---------------------------------------------------------------------------
 
 priv fn evr_act_qi(mut state: MfCState, this_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     if ppv_va == 0u64 { return E_POINTER }
     write_null_out(ppv_va)
@@ -1064,7 +1084,8 @@ priv fn evr_act_qi(mut state: MfCState, this_va: u64, riid_va: u64, ppv_va: u64)
 }
 
 priv fn evr_act_release(mut state: MfCState, this_va: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(entry) = state.evr_activations.remove(this_va) else { return 0u32 }
     if release_u32(entry.refs) is .Some(next) {
@@ -1081,7 +1102,8 @@ priv fn evr_act_release(mut state: MfCState, this_va: u64) -> u32 needs {
 }
 
 priv fn evr_act_activate(mut state: MfCState, this_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     if ppv_va == 0u64 { return E_POINTER }
     write_null_out(ppv_va)
@@ -1098,7 +1120,7 @@ priv fn evr_act_activate(mut state: MfCState, this_va: u64, riid_va: u64, ppv_va
     if scratch == 0u64 { return E_OUTOFMEMORY }
     guest_write_guid_raw(scratch, IID_IMF_VIDEO_RENDERER)
     let hr = create_video_renderer_with_hwnd(mut state, hwnd, scratch, scratch + 16u64)
-    let vr_unk = port_guest_mem.GuestMemSys.rd_u64(scratch + 16u64)
+    let vr_unk = win32_rt_base.rd_u64_io(scratch + 16u64) ?? 0u64
     if hr < 0i32 || vr_unk == 0u64 {
         priv_free(mut state, scratch)
         return if hr < 0i32 { hr } else { CLASS_E_CLASSNOTAVAILABLE }
@@ -1108,27 +1130,27 @@ priv fn evr_act_activate(mut state: MfCState, this_va: u64, riid_va: u64, ppv_va
     let custom_pres: u64 = 0u64
     guest_write_guid_raw(scratch, MF_ACTIVATE_CUSTOM_VIDEO_MIXER_ACTIVATE)
     guest_write_guid_raw(scratch + 16u64, IID_IMF_ACTIVATE)
-    port_guest_mem.GuestMemSys.wr_u64(scratch + 32u64, 0u64)
+    let _ = win32_rt_base.wr_u64_io(scratch + 32u64, 0u64)
     if com_call_hr(mut state, this_va, 17u64, [scratch, scratch + 16u64, scratch + 32u64]) >= 0i32 {
-        let act_m = port_guest_mem.GuestMemSys.rd_u64(scratch + 32u64)
+        let act_m = win32_rt_base.rd_u64_io(scratch + 32u64) ?? 0u64
         if act_m != 0u64 {
             guest_write_guid_raw(scratch, IID_IMF_TRANSFORM)
-            port_guest_mem.GuestMemSys.wr_u64(scratch + 40u64, 0u64)
+            let _ = win32_rt_base.wr_u64_io(scratch + 40u64, 0u64)
             let _ = com_call_hr(mut state, act_m, 33u64, [scratch, scratch + 40u64])
-            custom_mix = port_guest_mem.GuestMemSys.rd_u64(scratch + 40u64)
+            custom_mix = win32_rt_base.rd_u64_io(scratch + 40u64) ?? 0u64
             com_call_release(mut state, act_m)
         }
     }
     guest_write_guid_raw(scratch, MF_ACTIVATE_CUSTOM_VIDEO_PRESENTER_ACTIVATE)
     guest_write_guid_raw(scratch + 16u64, IID_IMF_ACTIVATE)
-    port_guest_mem.GuestMemSys.wr_u64(scratch + 32u64, 0u64)
+    let _ = win32_rt_base.wr_u64_io(scratch + 32u64, 0u64)
     if com_call_hr(mut state, this_va, 17u64, [scratch, scratch + 16u64, scratch + 32u64]) >= 0i32 {
-        let act_p = port_guest_mem.GuestMemSys.rd_u64(scratch + 32u64)
+        let act_p = win32_rt_base.rd_u64_io(scratch + 32u64) ?? 0u64
         if act_p != 0u64 {
             guest_write_guid_raw(scratch, IID_IMF_VIDEO_PRESENTER)
-            port_guest_mem.GuestMemSys.wr_u64(scratch + 40u64, 0u64)
+            let _ = win32_rt_base.wr_u64_io(scratch + 40u64, 0u64)
             let _ = com_call_hr(mut state, act_p, 33u64, [scratch, scratch + 40u64])
-            custom_pres = port_guest_mem.GuestMemSys.rd_u64(scratch + 40u64)
+            custom_pres = win32_rt_base.rd_u64_io(scratch + 40u64) ?? 0u64
             com_call_release(mut state, act_p)
         }
     }
@@ -1162,7 +1184,8 @@ priv fn evr_act_activate(mut state: MfCState, this_va: u64, riid_va: u64, ppv_va
 }
 
 priv fn dispatch_evr_activate(mut state: MfCState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     if slot == 0u64 { return hresult_to_rax(evr_act_qi(mut state, a.rcx, a.rdx, a.r8)) }
     if slot == 1u64 {
@@ -1219,7 +1242,7 @@ pub fn create_video_renderer_with_hwnd(
     hwnd_video: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     write_null_out(ppv_va)
     let iid = match read_guest_guid(riid_va) { .Ok(g) => g, .Err(_) => return E_POINTER }
@@ -1283,7 +1306,8 @@ pub fn create_video_renderer_with_hwnd(
 
 /// `mf.dll!MFCreateVideoRenderer(riidRenderer, ppVideoRenderer)`.
 pub fn mf_create_video_renderer(mut state: MfCState, riid_va: u64, ppv_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     create_video_renderer_with_hwnd(mut state, 0u64, riid_va, ppv_va)
 }
@@ -1293,7 +1317,7 @@ pub fn mf_create_video_renderer_activate(
     mut state: MfCState,
     hwnd_video: u64,
     pp_act_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost, win32_rt_base.GuestIo } {
     if pp_act_va == 0u64 { return E_POINTER }
     write_null_out(pp_act_va)
     if !ensure_vtables(mut state) { return E_OUTOFMEMORY }

@@ -16,7 +16,8 @@ priv const PMP_MAX_QUEUE_BYTES: u64 = 16u64 * 1024u64 * 1024u64
 priv const PMP_MAX_READ_SEM: i32 = 0x7FFF_FFFF
 
 priv fn pmp_header_intact(state: MfDState, base: u64) -> bool needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     header_matches(base, state.vtables.pmp_service)
         && header_matches(base + 8u64, state.vtables.pmp_host)
@@ -41,7 +42,8 @@ priv fn pmp_queue_drop(mut q: PmpQueueObj) needs { MfDHost } {
 }
 
 priv fn pmp_queue_open(prefix: str) -> Result<PmpQueueObj, i32> needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     let qname = "$prefix/SessionToEngine"
     let header_id = match MfDHost.pmp_open_signaled_event("$qname/header") {
@@ -68,7 +70,7 @@ priv fn pmp_queue_open(prefix: str) -> Result<PmpQueueObj, i32> needs {
     }
     let (probe_id, probe_va, probe_len) = probe
     let total_opt: Option<u32> = if probe_len >= PMP_HEADER_MAP_SIZE && readable_range(probe_va + PMP_HEADER_TOTAL_OFFSET, 4u64) {
-        .Some(port_guest_mem.GuestMemSys.rd_u32(probe_va + PMP_HEADER_TOTAL_OFFSET))
+        .Some(win32_rt_base.rd_u32_io(probe_va + PMP_HEADER_TOTAL_OFFSET) ?? 0u32)
     } else {
         .None
     }
@@ -94,7 +96,7 @@ priv fn pmp_queue_open(prefix: str) -> Result<PmpQueueObj, i32> needs {
     }
     let ok_recheck = view_len >= PMP_HEADER_MAP_SIZE
         && readable_range(view_va + PMP_HEADER_TOTAL_OFFSET, 4u64)
-        && port_guest_mem.GuestMemSys.rd_u32(view_va + PMP_HEADER_TOTAL_OFFSET) == total
+        && (win32_rt_base.rd_u32_io(view_va + PMP_HEADER_TOTAL_OFFSET) ?? 0u32) == total
     if !ok_recheck {
         MfDHost.pmp_close_section_alias(view_id)
         MfDHost.pmp_close_kernel_obj(section_id)
@@ -124,7 +126,8 @@ priv fn pmp_queue_open(prefix: str) -> Result<PmpQueueObj, i32> needs {
 }
 
 priv fn pmp_drop_lock(mut state: MfDState, w_opt: Option<MethodWatch>) needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     if w_opt is .Some(w) {
         if method_watch_target(w, 2u64) is .Ok(rel_fn) {
@@ -138,7 +141,7 @@ priv fn pmp_service_qi(
     base: u64,
     riid: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     if !writable_guest_ptr(state, out_va) { return E_POINTER }
     let out_gen = MfDHost.span_generation(out_va, 8u64)
     let iid = match read_guest_guid(riid) {
@@ -154,7 +157,7 @@ priv fn pmp_service_qi(
     } else {
         state.pmp_hosts.insert(base, move obj)
         if writable_guest_ptr(state, out_va) && MfDHost.span_generation(out_va, 8u64) == out_gen {
-            port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
+            let _ = win32_rt_base.wr_u64_io(out_va, 0u64)
             return E_NOINTERFACE
         }
         return E_POINTER
@@ -170,12 +173,13 @@ priv fn pmp_service_qi(
     }
     let updated = PmpHostObj { refs: next_refs, has_lock: obj.has_lock, lock_watch: move obj.lock_watch, queue: move obj.queue }
     state.pmp_hosts.insert(base, move updated)
-    port_guest_mem.GuestMemSys.wr_u64(out_va, target)
+    let _ = win32_rt_base.wr_u64_io(out_va, target)
     S_OK
 }
 
 priv fn pmp_add_ref(mut state: MfDState, base: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     if !pmp_header_intact(state, base) { return 0u32 }
     let .Some(obj) = state.pmp_hosts.remove(base) else { return 0u32 }
@@ -185,7 +189,8 @@ priv fn pmp_add_ref(mut state: MfDState, base: u64) -> u32 needs {
 }
 
 priv fn pmp_release(mut state: MfDState, base: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     if !pmp_header_intact(state, base) { return 0u32 }
     let .Some(obj) = state.pmp_hosts.remove(base) else { return 0u32 }
@@ -203,7 +208,8 @@ priv fn pmp_release(mut state: MfDState, base: u64) -> u32 needs {
 }
 
 priv fn pmp_delegate_lock(mut state: MfDState, base: u64, slot: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     if !pmp_header_intact(state, base) { return E_INVALIDARG }
     let (has_lock, w_opt) = {
@@ -227,7 +233,7 @@ priv fn pmp_create_object(
     stream_va: u64,
     iid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     if !writable_guest_ptr(state, out_va) { return E_POINTER }
     let out_gen = MfDHost.span_generation(out_va, 8u64)
     let clsid = match read_guest_guid(clsid_va) { .Ok(g) => g, .Err(hr) => return hr }
@@ -256,7 +262,7 @@ priv fn pmp_create_object(
         let _ = com_call_release(mut state, result)
         return E_POINTER
     }
-    port_guest_mem.GuestMemSys.wr_u64(out_va, result)
+    let _ = win32_rt_base.wr_u64_io(out_va, result)
     S_OK
 }
 
@@ -264,7 +270,7 @@ priv fn dispatch_pmp_vtable(
     mut state: MfDState,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfDHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     if slot < 4u64 {
         let base = a.rcx
         return match slot {
@@ -279,7 +285,7 @@ priv fn dispatch_pmp_vtable(
                     return hr_rax(pmp_service_qi(mut state, base, a.r8, a.r9))
                 }
                 if writable_guest_ptr(state, a.r9) && MfDHost.span_generation(a.r9, 8u64) == out_gen {
-                    port_guest_mem.GuestMemSys.wr_u64(a.r9, 0u64)
+                    let _ = win32_rt_base.wr_u64_io(a.r9, 0u64)
                     hr_rax(E_NOINTERFACE)
                 } else {
                     hr_rax(E_POINTER)
@@ -325,7 +331,7 @@ priv fn mf_create_pmp_host(
     server: u64,
     name_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     if !writable_guest_ptr(state, out_va) { return E_POINTER }
     let out_gen = MfDHost.span_generation(out_va, 8u64)
     if name_va == 0u64 || server == 0u64 || overlaps_own_com_header(state, server, 8u64) {
@@ -383,6 +389,6 @@ priv fn mf_create_pmp_host(
         return E_POINTER
     }
     state.pmp_hosts.insert(base, PmpHostObj { refs: 1u32, has_lock: true, lock_watch: .Some(move watch), queue: move queue })
-    port_guest_mem.GuestMemSys.wr_u64(out_va, base + 8u64)
+    let _ = win32_rt_base.wr_u64_io(out_va, base + 8u64)
     S_OK
 }

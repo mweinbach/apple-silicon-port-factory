@@ -85,7 +85,7 @@ priv fn mock_loopback_v4_bytes(port: u16, is_lo: bool) -> Vec<u8> {
     move raw
 }
 
-priv layer MockMfplatHost(cfg_va: u64): MfplatBHost needs { port_guest_mem.GuestMemSys } {
+priv layer MockMfplatHost(cfg_va: u64): MfplatBHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn is_accessible(addr: u64, len: u64, write: bool) -> bool {
         if addr < 0x1000u64 || !is_valid_guest_span(addr, len) { return false }
         let ro_va = port_guest_mem.GuestMemSys.rd_u64(cfg_va + 64u64)
@@ -615,7 +615,7 @@ priv fn init_test_cfg(mut s: MfplatBState) -> u64 needs { port_guest_mem.GuestMe
 
 priv fn run_host_task_for(
     mut st: MfplatBState, ar: u64, cb: u64, hostname: str, gen: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     assert(ensure_vtables(mut st))
     let tva = alloc_shell_1(mut st, st.vtables.host_task)
     assert(tva != 0u64)
@@ -676,7 +676,7 @@ priv fn make_mock_surf(mut st: MfplatBState) -> u64 needs { port_guest_mem.Guest
     make_mock_vtable_obj(mut st, vt)
 }
 
-priv fn call_vt_hr(mut st: MfplatBState, obj: u64, slot: u64, rdx: u64, r8: u64, r9: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+priv fn call_vt_hr(mut st: MfplatBState, obj: u64, slot: u64, rdx: u64, r8: u64, r9: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     com_call_slot3(mut st, obj, slot, rdx, r8, r9)
 }
 
@@ -733,7 +733,7 @@ test "exports count band registration and idempotent destroy" {
 }
 
 test "fail-closed unavailable host defaults" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
     let .Ok(st) = (try MfplatBState.new()) else { assert(false); return }
     let cfg = init_test_cfg(mut st)
     let out_va = alloc_scratch(mut st, 32u64)
@@ -761,7 +761,7 @@ test "fail-closed unavailable host defaults" {
 }
 
 test "format tables and helpers" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
     let .Ok(st) = (try MfplatBState.new()) else { assert(false); return }
     let cfg = init_test_cfg(mut st)
     let mt = make_mock_mt(mut st)
@@ -837,7 +837,7 @@ test "format tables and helpers" {
 }
 
 test "2d buffer media type buffer and legacy buffer" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
     let .Ok(st) = (try MfplatBState.new()) else { assert(false); return }
     let cfg = init_test_cfg(mut st)
     let mt = make_mock_mt(mut st)
@@ -901,7 +901,7 @@ test "2d buffer media type buffer and legacy buffer" {
 }
 
 test "descriptors attributes and presentation serialization" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
     let .Ok(st) = (try MfplatBState.new()) else { assert(false); return }
     let cfg = init_test_cfg(mut st)
     let mt = make_mock_mt(mut st)
@@ -946,7 +946,7 @@ test "descriptors attributes and presentation serialization" {
 }
 
 test "merit plugin control and mft enum" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
     let .Ok(st) = (try MfplatBState.new()) else { assert(false); return }
     let cfg = init_test_cfg(mut st)
     let sc = alloc_scratch(mut st, 256u64)
@@ -1009,7 +1009,7 @@ test "merit plugin control and mft enum" {
 }
 
 test "retail helpers memory stream and propvariant stream" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
     let .Ok(st) = (try MfplatBState.new()) else { assert(false); return }
     let cfg = init_test_cfg(mut st)
     let sc = alloc_scratch(mut st, 256u64)
@@ -1077,7 +1077,7 @@ test "retail helpers memory stream and propvariant stream" {
 }
 
 test "video surface buffer and sample allocator" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
     let .Ok(st) = (try MfplatBState.new()) else { assert(false); return }
     let cfg = init_test_cfg(mut st)
     let pixels = alloc_scratch(mut st, 32u64)
@@ -1167,7 +1167,7 @@ test "video surface buffer and sample allocator" {
 }
 
 test "work94 clock iocp and platform533 readonly projection" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
     let .Ok(st) = (try MfplatBState.new()) else { assert(false); return }
     let cfg = init_test_cfg(mut st)
     let sc = alloc_scratch(mut st, 128u64)
@@ -1232,10 +1232,12 @@ test "work94 clock iocp and platform533 readonly projection" {
         // Tamper Case A (RW) poisons gen 3
         let p3 = platform_query(mut st, 3u64, 1u32, false, 0x555u64)
         assert(p3 != 0u64 && p3 != p)
+        assert((try port_guest_mem.vm_protect(p3, PLATFORM_PAGE_CHUNK, port_guest_mem.PROT_RW)).is_ok())
         port_guest_mem.GuestMemSys.wr_u64(cfg + 64u64, p3)
         port_guest_mem.GuestMemSys.wr_u64(cfg + 72u64, PLATFORM_PAGE_CHUNK)
         port_guest_mem.GuestMemSys.wr_u32(cfg + 84u64, 1u32)
         assert(platform_query(mut st, 3u64, 1u32, false, 0x555u64) == 0u64)
+        assert((try port_guest_mem.vm_protect(p3, PLATFORM_PAGE_CHUNK, port_guest_mem.PROT_READ)).is_ok())
         port_guest_mem.GuestMemSys.wr_u32(cfg + 84u64, 0u32)
         assert(platform_query(mut st, 3u64, 1u32, false, 0x555u64) == 0u64)
         // Tamper Case B (byte mutation) poisons gen 4
@@ -1252,7 +1254,7 @@ test "work94 clock iocp and platform533 readonly projection" {
 }
 
 test "host115 dns socket listener and udp allocator" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
     let .Ok(st) = (try MfplatBState.new()) else { assert(false); return }
     let cfg = init_test_cfg(mut st)
     let sc = alloc_scratch(mut st, 512u64)

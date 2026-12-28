@@ -10,7 +10,7 @@
 /// `IMFGetService`/`IMFGetMultipleServiceProviders`) and `MFCreateSequencerSource`.
 namespace win32_mf_core
 
-priv fn dispatch_seq_stream_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn dispatch_seq_stream_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_SEQ_STREAM) else {
         if slot == 1u32 || slot == 2u32 { return 0u64 }
         return hr_to_rax(E_INVALIDARG)
@@ -81,7 +81,7 @@ priv fn dispatch_seq_stream_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -
     hr_to_rax(hr)
 }
 
-priv fn dispatch_seq_listener_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn dispatch_seq_listener_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_SEQ_LISTENER) else {
         if slot == 1u32 || slot == 2u32 { return 0u64 }
         return hr_to_rax(E_INVALIDARG)
@@ -157,7 +157,7 @@ priv fn dispatch_seq_listener_slot(mut st: MfCoreState, slot: u32, a: Win64Args)
     }
 }
 
-priv fn seq_push_job(mut st: MfCoreState, seq_id: u32, job: SeqJob) needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn seq_push_job(mut st: MfCoreState, seq_id: u32, job: SeqJob) needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let run = false
     if st.sequencers.remove(seq_id) is .Some(sq) {
         if sq.shutdown {
@@ -177,7 +177,7 @@ priv fn seq_push_job(mut st: MfCoreState, seq_id: u32, job: SeqJob) needs { port
 // Sequencer `IUnknown` & 5 interface views
 // ---------------------------------------------------------------------------
 
-priv fn seq_qi(mut st: MfCoreState, this_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn seq_qi(mut st: MfCoreState, this_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 || !writable_guest(st, ppv_va, 8u64) { return E_POINTER }
     write_null_out(ppv_va)
     let .Some(iid) = read_guest_guid(riid_va) else { return E_POINTER }
@@ -200,7 +200,7 @@ priv fn seq_add_ref(mut st: MfCoreState, this_va: u64) -> u32 {
     } else { 0u32 }
 }
 
-priv fn seq_release(mut st: MfCoreState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn seq_release(mut st: MfCoreState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, this_va, KIND_SEQUENCER) else { return 0u32 }
     let .Some(sq) = st.sequencers.remove(e.id) else { return 0u32 }
     if sq.refs > 1u32 { sq.refs -= 1u32; let r = sq.refs; st.sequencers.insert(e.id, move sq); return r }
@@ -220,7 +220,7 @@ priv fn seq_release(mut st: MfCoreState, this_va: u64) -> u32 needs { port_guest
     0u32
 }
 
-priv fn dispatch_seq_primary_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn dispatch_seq_primary_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     if slot == 0u32 { return hr_to_rax(seq_qi(mut st, a.rcx, a.rdx, a.r8)) }
     if slot == 1u32 { return seq_add_ref(mut st, a.rcx).to_u64() }
     if slot == 2u32 { return seq_release(mut st, a.rcx).to_u64() }
@@ -395,7 +395,7 @@ priv fn dispatch_seq_primary_slot(mut st: MfCoreState, slot: u32, a: Win64Args) 
     hr_to_rax(hr)
 }
 
-priv fn dispatch_seq_source_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn dispatch_seq_source_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     if slot == 0u32 { return hr_to_rax(seq_qi(mut st, a.rcx, a.rdx, a.r8)) }
     if slot == 1u32 { return seq_add_ref(mut st, a.rcx).to_u64() }
     if slot == 2u32 { return seq_release(mut st, a.rcx).to_u64() }
@@ -505,7 +505,7 @@ priv fn dispatch_seq_source_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -
     hr_to_rax(hr)
 }
 
-priv fn seq_play(mut st: MfCoreState, seq_id: u32, pd: u64, fmt_va: u64, pos_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn seq_play(mut st: MfCoreState, seq_id: u32, pd: u64, fmt_va: u64, pos_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     if pd == 0u64 || pos_va == 0u64 { return E_POINTER }
     let (live, req_id) = match seq_context_lookup(mut st, seq_id, pd) {
         .Ok(p) => p
@@ -605,7 +605,7 @@ priv fn seq_play(mut st: MfCoreState, seq_id: u32, pd: u64, fmt_va: u64, pos_va:
     S_OK
 }
 
-priv fn seq_change_phase(mut st: MfCoreState, seq_id: u32, target: u8) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn seq_change_phase(mut st: MfCoreState, seq_id: u32, target: u8) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let (old_phase, cur_id, ev_q) = if st.sequencers.get_view(seq_id) is .Some(sq) {
         if sq.shutdown { return MF_E_SHUTDOWN }
         if target == SEQ_PHASE_PAUSED && sq.phase != SEQ_PHASE_PLAYING { return MF_E_INVALID_STATE_TRANSITION }
@@ -633,7 +633,7 @@ priv fn seq_change_phase(mut st: MfCoreState, seq_id: u32, target: u8) -> i32 ne
     S_OK
 }
 
-priv fn dispatch_seq_topo_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn dispatch_seq_topo_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     if slot == 0u32 { return hr_to_rax(seq_qi(mut st, a.rcx, a.rdx, a.r8)) }
     if slot == 1u32 { return seq_add_ref(mut st, a.rcx).to_u64() }
     if slot == 2u32 { return seq_release(mut st, a.rcx).to_u64() }
@@ -685,7 +685,7 @@ priv fn dispatch_seq_topo_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> 
     hr_to_rax(S_OK)
 }
 
-priv fn dispatch_seq_pres_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn dispatch_seq_pres_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     if slot == 0u32 { return hr_to_rax(seq_qi(mut st, a.rcx, a.rdx, a.r8)) }
     if slot == 1u32 { return seq_add_ref(mut st, a.rcx).to_u64() }
     if slot == 2u32 { return seq_release(mut st, a.rcx).to_u64() }
@@ -705,7 +705,7 @@ priv fn dispatch_seq_pres_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> 
     hr_to_rax(rhr)
 }
 
-priv fn dispatch_seq_service_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn dispatch_seq_service_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     if slot == 0u32 { return hr_to_rax(seq_qi(mut st, a.rcx, a.rdx, a.r8)) }
     if slot == 1u32 { return seq_add_ref(mut st, a.rcx).to_u64() }
     if slot == 2u32 { return seq_release(mut st, a.rcx).to_u64() }
@@ -768,7 +768,7 @@ priv fn dispatch_seq_service_slot(mut st: MfCoreState, slot: u32, a: Win64Args) 
 }
 
 /// `STDAPI MFCreateSequencerSource(IUnknown *pReserved, IMFSequencerSource **ppSequencerSource);`
-pub fn mf_create_sequencer_source(mut st: MfCoreState, reserved_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+pub fn mf_create_sequencer_source(mut st: MfCoreState, reserved_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !writable_guest(st, out_va, 8u64) { return E_POINTER }
     write_null_out(out_va)
     if reserved_va != 0u64 { return E_INVALIDARG }

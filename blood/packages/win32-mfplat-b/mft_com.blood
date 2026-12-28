@@ -63,7 +63,7 @@ priv fn plugin_list_preferred_for(list: PluginList, filter: Option<MftRegisterTy
 /// `HRESULT WINAPI MFGetPluginControl(IMFPluginControl **ppPluginControl)`.
 pub fn mf_get_plugin_control(
     mut state: MfplatBState, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     if state.plugin_ctrl.shell_va == 0u64 {
         if !ensure_vtables(mut state) { return E_OUTOFMEMORY }
@@ -78,7 +78,7 @@ pub fn mf_get_plugin_control(
 
 priv fn plugin_ctrl_dispatch(
     mut state: MfplatBState, slot: u64, a: Win64Args
-) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     let this = a.rcx
     match slot {
         0u64 => {
@@ -213,7 +213,7 @@ priv fn plugin_ctrl_dispatch(
 
 priv fn create_activate_obj(
     mut state: MfplatBState, kind: ActivateKind
-) -> u64 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if !ensure_vtables(mut state) { return 0u64 }
     let shell = alloc_shell_1(mut state, state.vtables.activate)
     if shell == 0u64 { return 0u64 }
@@ -229,7 +229,7 @@ priv fn create_activate_obj(
 /// `HRESULT WINAPI MFCreateTransformActivate(IMFActivate **ppActivate)`.
 pub fn mf_create_transform_activate(
     mut state: MfplatBState, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     let obj = create_activate_obj(mut state, .Transform)
     if obj == 0u64 { return E_OUTOFMEMORY }
@@ -245,7 +245,7 @@ priv fn act_add_ref(mut state: MfplatBState, base: u64) -> u32 {
     next
 }
 
-priv fn act_release(mut state: MfplatBState, base: u64) -> u32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+priv fn act_release(mut state: MfplatBState, base: u64) -> u32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     let .Some(e) = state.activates.remove(base) else { return 0u32 }
     if e.refs <= 1u32 {
         free_scratch(mut state, base)
@@ -262,7 +262,7 @@ priv fn act_release(mut state: MfplatBState, base: u64) -> u32 needs { port_gues
 
 priv fn act_activate_object(
     mut state: MfplatBState, base: u64, iid_va: u64, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     write_null_out(out_va)
     let .Some(e) = state.activates.get_view(base) else { return E_INVALIDARG }
@@ -334,7 +334,7 @@ priv fn act_activate_object(
 
 priv fn activate_dispatch(
     mut state: MfplatBState, slot: u64, a: Win64Args
-) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     let base = a.rcx
     if slot == 0u64 {
         if a.r8 == 0u64 { return res_i32(E_POINTER) }

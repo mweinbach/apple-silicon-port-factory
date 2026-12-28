@@ -50,14 +50,14 @@ priv fn port_iter_next(mut it: PortRangeIter) -> Option<u16> {
     .None
 }
 
-priv fn set_guest_sockaddr_port(addr_va: u64, port: u16) needs { port_guest_mem.GuestMemSys } {
+priv fn set_guest_sockaddr_port(addr_va: u64, port: u16) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_wr_u8(addr_va + 2u64, ((port >> 8u16) & 0xFFu16).to_u8())
     let _ = guest_wr_u8(addr_va + 3u64, (port & 0xFFu16).to_u8())
 }
 
 priv fn close_and_release_sock_obj(
     mut state: MfplatBState, sock_va: u64
-) needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if sock_va == 0u64 { return }
     let _ = com_call_slot3(mut state, sock_va, 9u64, 0u64, 0u64, 0u64)
     com_release(mut state, sock_va)
@@ -65,7 +65,7 @@ priv fn close_and_release_sock_obj(
 
 priv fn query_sock_bound_storage(
     mut state: MfplatBState, sock_va: u64
-) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     let sc = alloc_scratch(mut state, SOCKADDR_STORAGE_SIZE + 8u64)
     if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
     let _ = guest_wr_u32(sc + SOCKADDR_STORAGE_SIZE, SOCKADDR_STORAGE_SIZE.to_u32())
@@ -81,7 +81,7 @@ priv fn query_sock_bound_storage(
 
 priv fn call_nat_create(
     mut state: MfplatBState, nat_va: u64, generation: u64, local_bytes: [u8]
-) -> Result<(Vec<u8>, u64), i32> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> Result<(Vec<u8>, u64), i32> needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     let fns = match validate_nat_manager(state, nat_va) {
         .Ok(f) => f
         .Err(hr) => return .Err(hr)
@@ -112,7 +112,7 @@ priv fn call_nat_create(
 
 priv fn clear_nat_cookies(
     state: MfplatBState, nat_va: u64, c0: u64, c1: u64
-) needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if nat_va == 0u64 { return }
     if c0 != 0u64 {
         if validate_nat_manager(state, nat_va) is .Ok(fns) {
@@ -130,7 +130,7 @@ priv fn clear_nat_cookies(
 
 priv fn create_udp_at_port(
     mut state: MfplatBState, base_raw: [u8], port: u16, flags: u32
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     let sc = alloc_scratch(mut state, SOCKADDR_STORAGE_SIZE + 8u64)
     if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
     let _ = guest_write_slice(sc, base_raw)
@@ -146,7 +146,7 @@ priv fn create_udp_at_port(
 
 priv fn udp_cleanup(
     mut state: MfplatBState, s0: u64, s1: u64, nat_enabled: bool, nat_va: u64, c0: u64, c1: u64
-) needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     close_and_release_sock_obj(mut state, s0)
     close_and_release_sock_obj(mut state, s1)
     if nat_enabled { clear_nat_cookies(state, nat_va, c0, c1) }
@@ -164,7 +164,7 @@ pub fn mf_create_udp_sockets(
     nat_mgr_va: u64,
     ext_addrs_va: u64,
     nat_cookies_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     let generation = match ensure_socket_platform_started() {
         .Ok(g) => g
         .Err(hr) => return hr

@@ -139,7 +139,7 @@ priv fn mp4_description(fmt: TrackFormat) -> (bool, u32, u32, u32, u32) {
 priv fn mp4_begin(
     mut state: MfreadwriteExtState,
     mut muxer: ContainerMuxer,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     let has_hevc = false
     for i in 0u64..muxer.tracks.len() {
         if muxer.tracks[i].format is .VideoHevc { .. } {
@@ -173,7 +173,7 @@ priv fn mp4_begin(
 priv fn mp4_finalize(
     mut state: MfreadwriteExtState,
     mut muxer: ContainerMuxer,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     if mp4_is_fragmented(muxer) {
         return mp4_fragment_header(mut state, mut muxer)
     }
@@ -203,7 +203,7 @@ priv fn mp4_finalize(
 priv fn mp4_fragment_header(
     mut state: MfreadwriteExtState,
     mut muxer: ContainerMuxer,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     if !muxer.has_direct { return .Err(E_FAIL) }
     if muxer.direct.initialized { return .Ok(()) }
     if !mp4_ready_for_metadata(muxer) { return .Err(MF_E_INVALIDMEDIATYPE) }
@@ -239,7 +239,7 @@ priv fn mp4_fragment_write(
     pts_i64: i64,
     dur_i64: i64,
     key: bool,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     if index >= muxer.tracks.len() || index >= 2u64 { return .Err(E_INVALIDARG) }
     if !muxer.has_direct { return .Err(E_FAIL) }
     let (video, scale, default_ticks, _, _) = mp4_description(muxer.tracks[index].format)
@@ -852,7 +852,7 @@ pub fn mp4_sink_open(
     stream_va: u64,
     mode: Mp4Mode,
     type_vas: [u64],
-) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     if state.destroyed { return .Err(MF_E_INVALIDREQUEST) }
     if type_vas.len() < 1u64 || type_vas.len() > 2u64 { return .Err(E_INVALIDARG) }
     let formats: Vec<TrackFormat> = []
@@ -901,7 +901,7 @@ pub fn mp4_sink_started(state: MfreadwriteExtState, sink_id: u32) -> bool {
 priv fn mp4_sink_begin_inner(
     mut state: MfreadwriteExtState,
     mut sink: Mp4SinkState,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     if sink.failure < 0i32 { return .Err(sink.failure) }
     if !sink.muxer.started {
         if muxer_begin(mut state, mut sink.muxer) is .Err(hr) {
@@ -920,7 +920,7 @@ pub fn mp4_sink_sample(
     index: u64,
     sample_va: u64,
     bytes: [u8],
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     if state.destroyed { return .Err(MF_E_INVALIDREQUEST) }
     if bytes.is_empty() { return .Err(E_INVALIDARG) }
     let pts_u = match com_get_u64_0(mut state, sample_va, 35u64) {
@@ -980,7 +980,7 @@ pub fn mp4_sink_sample(
 pub fn mp4_sink_finalize(
     mut state: MfreadwriteExtState,
     sink_id: u32,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     if state.destroyed { return .Err(MF_E_INVALIDREQUEST) }
     let .Some(sink) = state.mp4_sinks.remove(sink_id) else { return .Err(E_INVALIDARG) }
     let res = if mp4_sink_begin_inner(mut state, mut sink) is .Err(hr) {
@@ -998,7 +998,7 @@ pub fn mp4_sink_finalize(
 pub fn mp4_sink_close(
     mut state: MfreadwriteExtState,
     sink_id: u32,
-) needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     if state.mp4_sinks.remove(sink_id) is .Some(sink) {
         muxer_close_target(mut state, move sink.muxer.target)
     }

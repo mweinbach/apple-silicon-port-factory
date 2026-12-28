@@ -29,7 +29,7 @@ priv fn pd_append_dword(mut out: Vec<u8>, v: u32) -> Result<(), i32> {
 
 priv fn pd_append_attrs(
     mut state: MfplatBState, mut out: Vec<u8>, obj_va: u64
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     let blob = match snapshot_attr_blob(mut state, obj_va) {
         .Ok(b) => move b
         .Err(hr) => return .Err(hr)
@@ -41,7 +41,7 @@ priv fn pd_append_attrs(
 
 priv fn pd_encode(
     mut state: MfplatBState, pd_va: u64
-) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     let out: Vec<u8> = Vec.new()
     let remaining = PD_MAX_OBJECTS
     let count = match com_get_u32_slot(mut state, pd_va, 33u64) {
@@ -170,7 +170,7 @@ priv fn pd_encode(
 /// `HRESULT WINAPI MFSerializePresentationDescriptor(IMFPresentationDescriptor *pPD, DWORD *pcbData, BYTE **ppbData)`.
 pub fn mf_serialize_presentation_descriptor(
     mut state: MfplatBState, pd_va: u64, size_va: u64, data_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if size_va == 0u64 || data_va == 0u64 || pd_va == 0u64
         || !writable_bytes(size_va, 4u64)
         || !writable_bytes(data_va, 8u64)
@@ -211,7 +211,7 @@ priv fn pd_take_blob(data: [u8], mut pos: u64) -> Result<Vec<u8>, i32> {
 
 priv fn pd_decode_media_type(
     mut state: MfplatBState, data: [u8], mut pos: u64
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     let vals = match pd_take_blob(data, mut pos) {
         .Ok(v) => move v
         .Err(hr) => return .Err(hr)
@@ -228,7 +228,7 @@ priv fn pd_decode_media_type(
 
 priv fn pd_decode_stream(
     mut state: MfplatBState, data: [u8], mut pos: u64, mut remaining: u32
-) -> Result<(u64, bool), i32> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> Result<(u64, bool), i32> needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     let id = match pd_take_u32(data, mut pos) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
     let sel_raw = match pd_take_u32(data, mut pos) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
     let selected = if sel_raw == 0u32 {
@@ -323,7 +323,7 @@ priv fn pd_decode_stream(
 /// `HRESULT WINAPI MFDeserializePresentationDescriptor(DWORD cbData, BYTE *pbData, IMFPresentationDescriptor **ppPD)`.
 pub fn mf_deserialize_presentation_descriptor(
     mut state: MfplatBState, size32: u32, data_va: u64, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !writable_bytes(out_va, 8u64) || data_va == 0u64 { return E_POINTER }
     let size = size32.to_u64()
     if size < 20u64 || size > PD_MAX_BYTES { return E_INVALIDARG }

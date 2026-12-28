@@ -24,14 +24,14 @@ priv struct OpenedService {
 
 priv fn close_device_handle(
     mut state: MfplatBState, kind: ManagerKind, manager_va: u64, handle: u64
-) needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     let slot: u64 = if kind == .D3d9 { 5u64 } else { 3u64 }
     let _ = com_call_slot3(mut state, manager_va, slot, handle, 0u64, 0u64)
 }
 
 priv fn close_opened_service(
     mut state: MfplatBState, svc: Option<OpenedService>
-) needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if svc is .Some(s) {
         com_release(mut state, s.device_va)
         close_device_handle(mut state, s.kind, s.manager_va, s.handle)
@@ -40,7 +40,7 @@ priv fn close_opened_service(
 
 priv fn open_device_service(
     mut state: MfplatBState, mgr: DeviceManagerRef
-) -> Result<OpenedService, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> Result<OpenedService, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     let open_slot: u64 = if mgr.kind == .D3d9 { 4u64 } else { 6u64 }
     let svc_slot: u64 = if mgr.kind == .D3d9 { 9u64 } else { 4u64 }
     let iid = if mgr.kind == .D3d9 { IID_IDIRECTXVIDEOPROCESSORSERVICE } else { IID_ID3D11DEVICE }
@@ -71,7 +71,7 @@ priv fn open_device_service(
 
 priv fn parse_frame_spec(
     mut state: MfplatBState, media_va: u64, attrs_va: u64, extended: bool, initial: u32
-) -> Result<FrameSpec, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> Result<FrameSpec, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     let major = match com_get_guid_slot(mut state, media_va, 33u64) {
         .Ok(g) => g
         .Err(hr) => return .Err(if extended { hr } else { MF_E_INVALIDMEDIATYPE })
@@ -143,7 +143,7 @@ priv fn parse_frame_spec(
 
 priv fn frame_create_buffer(
     mut state: MfplatBState, frame: FrameSpec, svc: Option<OpenedService>
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if svc is .Some(s) {
         if s.kind == .D3d9 {
             if (guest_rd_u64(s.device_va) ?? 0u64) == 0u64 { return .Err(E_NOINTERFACE) }
@@ -230,7 +230,7 @@ priv fn frame_create_buffer(
 
 priv fn frame_create_sample(
     mut state: MfplatBState, frame: FrameSpec, svc: Option<OpenedService>
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     let (hr, sample_va) = MfplatBHost.evr_new_video_sample(!frame.extended)
     if hr < 0i32 { return .Err(hr) }
     if sample_va == 0u64 { return .Err(E_OUTOFMEMORY) }
@@ -254,7 +254,7 @@ priv fn frame_create_sample(
 
 priv fn release_pool_resources(
     mut state: MfplatBState, move pool: Option<AllocPool>
-) needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     let .Some(p) = pool else { return }
     for s in p.free { com_release(mut state, s) }
     if p.attrs_va != 0u64 { com_release(mut state, p.attrs_va) }
@@ -263,7 +263,7 @@ priv fn release_pool_resources(
 
 priv fn release_format_resources(
     mut state: MfplatBState, move fmt: Option<AllocFormat>
-) needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if fmt is .Some(f) {
         if f.media_va != 0u64 { com_release(mut state, f.media_va) }
     }
@@ -284,7 +284,7 @@ priv fn alloc_add_ref(mut state: MfplatBState, this: u64, offset: u64) -> u32 {
 
 priv fn alloc_release(
     mut state: MfplatBState, this: u64, offset: u64
-) -> u32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     let .Some(base) = alloc_base(this, offset) else { return 0u32 }
     let .Some(e) = state.allocators.remove(base) else { return 0u32 }
     if e.refs <= 1u32 {
@@ -307,7 +307,7 @@ priv fn alloc_release(
 
 priv fn alloc_qi(
     mut state: MfplatBState, this: u64, offset: u64, iid_va: u64, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     write_null_out(out_va)
     let .Some(base) = alloc_base(this, offset) else { return E_INVALIDARG }
@@ -339,7 +339,8 @@ priv fn mgr_retain(mut state: MfplatBState, mgr: DeviceManagerRef) {
 }
 
 priv fn mgr_release(mut state: MfplatBState, mgr: DeviceManagerRef) needs {
-    port_guest_mem.GuestMemSys, MfplatBHost
+    port_guest_mem.GuestMemSys, MfplatBHost,
+    win32_rt_base.GuestIo
 } {
     let cur = state.manager_refs.lookup(mgr.id) ?? 1u32
     if cur > 1u32 {
@@ -360,7 +361,7 @@ priv fn same_manager(a: Option<DeviceManagerRef>, b: Option<DeviceManagerRef>) -
 
 priv fn alloc_initialize(
     mut state: MfplatBState, base: u64, raw_init: u32, raw_max: u32, attrs_va: u64, ty_va: u64, base_init: bool
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if ty_va == 0u64 { return E_POINTER }
     if raw_init > raw_max || raw_max > std.i32.MAX.cast_unsigned() { return E_INVALIDARG }
     let initial = max_u32(raw_init, 1u32)
@@ -478,7 +479,7 @@ priv fn alloc_initialize(
 
 priv fn alloc_checkout(
     mut state: MfplatBState, base: u64
-) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     let .Some(e) = state.allocators.remove(base) else { return .Err(E_INVALIDARG) }
     let .Some(pool) = move e.pool else {
         e.pool = .None
@@ -557,7 +558,7 @@ priv fn alloc_rollback_created(mut state: MfplatBState, base: u64, gen: u64) {
 /// zero. Consumes `lease_id` and takes ownership of one reference on `sample_va`.
 pub fn recycle_sample_lease(
     mut state: MfplatBState, lease_id: u64, sample_va: u64
-) needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     let .Some(lease) = state.leases.remove(lease_id) else {
         com_release(mut state, sample_va)
         return
@@ -592,7 +593,7 @@ pub fn recycle_sample_lease(
 
 priv fn alloc_primary_dispatch(
     mut state: MfplatBState, slot: u64, a: Win64Args, _is_ex: bool
-) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     let base = a.rcx
     match slot {
         0u64 => res_i32(alloc_qi(mut state, base, 0u64, a.rdx, a.r8))
@@ -687,7 +688,7 @@ priv fn alloc_primary_dispatch(
 
 priv fn alloc_cb_dispatch(
     mut state: MfplatBState, slot: u64, a: Win64Args
-) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     let this = a.rcx
     match slot {
         0u64 => res_i32(alloc_qi(mut state, this, ALLOC_OFFSET_CB, a.rdx, a.r8))
@@ -728,7 +729,7 @@ priv fn alloc_cb_dispatch(
 /// video sample allocator.
 pub fn create_video_sample_allocator(
     mut state: MfplatBState, riid_va: u64, out_va: u64, extended: bool
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     write_null_out(out_va)
     if riid_va == 0u64 { return E_INVALIDARG }
@@ -753,6 +754,6 @@ pub fn create_video_sample_allocator(
 /// `HRESULT WINAPI MFCreateVideoSampleAllocatorEx(REFIID riid, void **ppSampleAllocator)`.
 pub fn mf_create_video_sample_allocator_ex(
     mut state: MfplatBState, riid_va: u64, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     create_video_sample_allocator(mut state, riid_va, out_va, true)
 }

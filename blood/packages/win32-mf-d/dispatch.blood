@@ -11,7 +11,7 @@ priv fn dispatch_primary(
     mut state: MfDState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfDHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     let hr = match id {
         0u32 => mf_append_prop_variant(mut state, a.rcx, a.rdx)
         1u32 => mf_convert_prop_variant(mut state, a.rcx, a.u16(1u64))
@@ -44,7 +44,7 @@ priv fn dispatch_com_vtable(
     mut state: MfDState,
     slot: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfDHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     if state.destroyed { return .None }
     if slot < 4u64 { return .Some(dispatch_rdp_vtable(mut state, slot, a)) }
     if slot < 13u64 { return .Some(dispatch_simple_mth_vtable(mut state, slot - 4u64, a)) }
@@ -58,14 +58,25 @@ priv fn dispatch_com_vtable(
     .None
 }
 
+/// Dispatch a primary export by dense ID (`0..22`) with active `MfDHost` and `GuestIo`.
+pub fn dispatch_by_id_with_host_io(
+    mut state: MfDState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
+    if state.destroyed || id.to_u64() >= EXPORT_COUNT { return .None }
+    dispatch_primary(mut state, id, a)
+}
+
 /// Dispatch a primary export by dense ID (`0..22`) with active `MfDHost`.
 pub fn dispatch_by_id_with_host(
     mut state: MfDState,
     id: u32,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfDHost } {
-    if state.destroyed || id.to_u64() >= EXPORT_COUNT { return .None }
-    dispatch_primary(mut state, id, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut state, id, a)
+    }
 }
 
 /// Dispatch a primary export by dense ID (`0..22`) with `MfDHost.Unavailable`.
@@ -80,14 +91,14 @@ pub fn dispatch_by_id(
 }
 
 /// Dispatch a primary export VA relative to `(base, stride)` or an internal
-/// COM vtable token with active `MfDHost`.
-pub fn dispatch_va_at_with_host(
+/// COM vtable token with active `MfDHost` and `GuestIo`.
+pub fn dispatch_va_at_with_host_io(
     mut state: MfDState,
     base: u64,
     stride: u64,
     va: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfDHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     if state.destroyed { return .None }
     if export_id_from_va(base, stride, va) is .Some(id) {
         return dispatch_primary(mut state, id, a)
@@ -97,6 +108,20 @@ pub fn dispatch_va_at_with_host(
         return dispatch_com_vtable(mut state, slot, a)
     }
     .None
+}
+
+/// Dispatch a primary export VA relative to `(base, stride)` or an internal
+/// COM vtable token with active `MfDHost`.
+pub fn dispatch_va_at_with_host(
+    mut state: MfDState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfDHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut state, base, stride, va, a)
+    }
 }
 
 /// Dispatch a primary export VA relative to `(base, stride)` or an internal
@@ -114,13 +139,25 @@ pub fn dispatch_va_at(
 }
 
 /// Dispatch a default-band synthetic VA (`DISPATCH_BASE`, `DISPATCH_STRIDE`)
+/// or internal COM vtable token with active `MfDHost` and `GuestIo`.
+pub fn dispatch_va_with_host_io(
+    mut state: MfDState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
+    dispatch_va_at_with_host_io(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch a default-band synthetic VA (`DISPATCH_BASE`, `DISPATCH_STRIDE`)
 /// or internal COM vtable token with active `MfDHost`.
 pub fn dispatch_va_with_host(
     mut state: MfDState,
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfDHost } {
-    dispatch_va_at_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut state, va, a)
+    }
 }
 
 /// Dispatch a default-band synthetic VA (`DISPATCH_BASE`, `DISPATCH_STRIDE`)

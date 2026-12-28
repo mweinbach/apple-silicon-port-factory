@@ -58,7 +58,7 @@ priv fn alloc_topo_id(mut state: MfplatCoreState) -> u64 {
     if id == 0u64 { 1u64 } else { id }
 }
 
-priv fn topo_retain_va(mut state: MfplatCoreState, va: u64) needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+priv fn topo_retain_va(mut state: MfplatCoreState, va: u64) needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if va == 0u64 { return }
     if lookup_face(state, va) is .Some(fe) {
         let _ = own_add_ref(mut state, fe.obj_id)
@@ -67,7 +67,7 @@ priv fn topo_retain_va(mut state: MfplatCoreState, va: u64) needs { port_guest_m
     com_add_ref(mut state, va)
 }
 
-priv fn topo_release_va(mut state: MfplatCoreState, va: u64) needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+priv fn topo_release_va(mut state: MfplatCoreState, va: u64) needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if va == 0u64 { return }
     if lookup_face(state, va) is .Some(fe) {
         let _ = own_release(mut state, fe.obj_id)
@@ -84,7 +84,8 @@ priv fn own_topo_node_bidx(state: MfplatCoreState, va: u64) -> Option<u64> {
 }
 
 priv fn topo_node_type_of(mut state: MfplatCoreState, node_va: u64) -> Result<u32, i32> needs {
-    port_guest_mem.GuestMemSys, MfplatCoreHost
+    port_guest_mem.GuestMemSys, MfplatCoreHost,
+    win32_rt_base.GuestIo
 } {
     if own_topo_node_bidx(state, node_va) is .Some(bi) {
         return .Ok(state.topo_nodes[bi].node_type)
@@ -99,7 +100,8 @@ priv fn topo_node_type_of(mut state: MfplatCoreState, node_va: u64) -> Result<u3
 }
 
 priv fn topo_node_id_of(mut state: MfplatCoreState, node_va: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, MfplatCoreHost
+    port_guest_mem.GuestMemSys, MfplatCoreHost,
+    win32_rt_base.GuestIo
 } {
     if own_topo_node_bidx(state, node_va) is .Some(bi) {
         return .Ok(state.topo_nodes[bi].topo_id)
@@ -144,7 +146,8 @@ priv fn topo_clear_peer_in(mut state: MfplatCoreState, down_va: u64, in_idx: u64
 }
 
 priv fn topo_disconnect_all(mut state: MfplatCoreState, node_va: u64) needs {
-    port_guest_mem.GuestMemSys, MfplatCoreHost
+    port_guest_mem.GuestMemSys, MfplatCoreHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(bi) = own_topo_node_bidx(state, node_va) else { return }
     let to_rel: Vec<u64> = []
@@ -178,7 +181,8 @@ priv fn topo_disconnect_all(mut state: MfplatCoreState, node_va: u64) needs {
 }
 
 priv fn topo_node_body_destroy(mut state: MfplatCoreState, bidx: u32) needs {
-    port_guest_mem.GuestMemSys, MfplatCoreHost
+    port_guest_mem.GuestMemSys, MfplatCoreHost,
+    win32_rt_base.GuestIo
 } {
     let bi = bidx.to_u64()
     if bi >= state.topo_nodes.len() || !state.topo_nodes[bi].alive { return }
@@ -215,7 +219,8 @@ priv fn topo_node_body_destroy(mut state: MfplatCoreState, bidx: u32) needs {
 }
 
 priv fn topo_body_destroy(mut state: MfplatCoreState, bidx: u32) needs {
-    port_guest_mem.GuestMemSys, MfplatCoreHost
+    port_guest_mem.GuestMemSys, MfplatCoreHost,
+    win32_rt_base.GuestIo
 } {
     let bi = bidx.to_u64()
     if bi >= state.topologies.len() || !state.topologies[bi].alive { return }
@@ -227,7 +232,8 @@ priv fn topo_body_destroy(mut state: MfplatCoreState, bidx: u32) needs {
 }
 
 priv fn topo_copy_attrs_from(mut state: MfplatCoreState, dst_va: u64, dst_aidx: u32, src_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfplatCoreHost
+    port_guest_mem.GuestMemSys, MfplatCoreHost,
+    win32_rt_base.GuestIo
 } {
     if lookup_face(state, src_va) is .Some(sfe) {
         let sk = state.objects[sfe.obj_id.to_u64()].kind
@@ -254,7 +260,8 @@ priv fn topo_copy_attrs_from(mut state: MfplatCoreState, dst_va: u64, dst_aidx: 
 }
 
 priv fn topo_set_pref(mut state: MfplatCoreState, bi: u64, is_out: bool, idx: u64, mt_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfplatCoreHost
+    port_guest_mem.GuestMemSys, MfplatCoreHost,
+    win32_rt_base.GuestIo
 } {
     if idx >= TOPO_MAX_STREAM_INDEX { return E_INVALIDARG }
     if mt_va != 0u64 { topo_retain_va(mut state, mt_va) }
@@ -274,7 +281,7 @@ priv fn topo_set_pref(mut state: MfplatCoreState, bi: u64, is_out: bool, idx: u6
 
 priv fn topo_node_connect_output(
     mut state: MfplatCoreState, up_va: u64, ubi: u64, out_idx: u32, down_va: u64, in_idx: u32
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if down_va == 0u64 { return E_POINTER }
     if down_va == up_va { return E_INVALIDARG }
     let oi = out_idx.to_u64()
@@ -318,7 +325,7 @@ priv fn topo_node_connect_output(
 
 priv fn topo_node_clone_from(
     mut state: MfplatCoreState, dst_va: u64, dbi: u64, dst_aidx: u32, src_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if src_va == 0u64 { return E_POINTER }
     if src_va == dst_va { return S_OK }
     let src_type = match topo_node_type_of(mut state, src_va) { .Ok(t) => t, .Err(hr) => return hr }
@@ -370,7 +377,7 @@ priv fn topo_node_clone_from(
 
 priv fn dispatch_topo_node_vt(
     mut state: MfplatCoreState, slot: u64, a: Win64Args
-) -> MfplatCoreOutcome needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> MfplatCoreOutcome needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let .Some(fe) = lookup_face(state, a.rcx) else { return res_i32(E_INVALIDARG) }
     if fe.face_kind != FACE_TOPO_NODE { return res_i32(E_INVALIDARG) }
     let oid = fe.obj_id
@@ -484,7 +491,8 @@ priv fn dispatch_topo_node_vt(
 }
 
 priv fn topo_add_node_inner(mut state: MfplatCoreState, bi: u64, node_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfplatCoreHost
+    port_guest_mem.GuestMemSys, MfplatCoreHost,
+    win32_rt_base.GuestIo
 } {
     if node_va == 0u64 { return E_POINTER }
     let new_id = match topo_node_id_of(mut state, node_va) { .Ok(v) => v, .Err(hr) => return hr }
@@ -501,7 +509,8 @@ priv fn topo_add_node_inner(mut state: MfplatCoreState, bi: u64, node_va: u64) -
 }
 
 priv fn topo_clear_inner(mut state: MfplatCoreState, bi: u64) needs {
-    port_guest_mem.GuestMemSys, MfplatCoreHost
+    port_guest_mem.GuestMemSys, MfplatCoreHost,
+    win32_rt_base.GuestIo
 } {
     let nodes: Vec<u64> = []
     for i in 0u64..state.topologies[bi].nodes.len() { nodes.push(state.topologies[bi].nodes[i]) }
@@ -514,7 +523,7 @@ priv fn topo_clear_inner(mut state: MfplatCoreState, bi: u64) needs {
 
 priv fn topo_filter_collection(
     mut state: MfplatCoreState, bi: u64, want_type: u32, pp_coll: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if !can_write(state, pp_coll, 8u64) { return E_POINTER }
     let _ = guest_wr_u64(pp_coll, 0u64)
     let entries: Vec<(u32, u64)> = []
@@ -543,7 +552,7 @@ priv fn topo_filter_collection(
 
 priv fn topo_clone_from_inner(
     mut state: MfplatCoreState, dst_va: u64, bi: u64, dst_aidx: u32, src_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if src_va == 0u64 { return E_POINTER }
     if src_va == dst_va { return S_OK }
     topo_clear_inner(mut state, bi)
@@ -631,7 +640,7 @@ priv fn topo_clone_from_inner(
 
 priv fn dispatch_topo_vt(
     mut state: MfplatCoreState, slot: u64, a: Win64Args
-) -> MfplatCoreOutcome needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> MfplatCoreOutcome needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let .Some(fe) = lookup_face(state, a.rcx) else { return res_i32(E_INVALIDARG) }
     if fe.face_kind != FACE_TOPO { return res_i32(E_INVALIDARG) }
     let oid = fe.obj_id
@@ -701,7 +710,8 @@ priv fn dispatch_topo_vt(
 }
 
 priv fn create_topology_node_local(mut state: MfplatCoreState, node_type: u32) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let aidx = alloc_attr_store(mut state)
     let bidx = state.topo_nodes.len().to_u32()
@@ -720,7 +730,8 @@ priv fn create_topology_node_local(mut state: MfplatCoreState, node_type: u32) -
 }
 
 priv fn mf_create_topology_peer(mut state: MfplatCoreState, pp_topo: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfplatCoreHost
+    port_guest_mem.GuestMemSys, MfplatCoreHost,
+    win32_rt_base.GuestIo
 } {
     if !can_write(state, pp_topo, 8u64) { return E_POINTER }
     let _ = guest_wr_u64(pp_topo, 0u64)
@@ -738,7 +749,8 @@ priv fn mf_create_topology_peer(mut state: MfplatCoreState, pp_topo: u64) -> i32
 }
 
 priv fn mf_create_topology_node_peer(mut state: MfplatCoreState, node_type: u32, pp_node: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfplatCoreHost
+    port_guest_mem.GuestMemSys, MfplatCoreHost,
+    win32_rt_base.GuestIo
 } {
     if !can_write(state, pp_node, 8u64) { return E_POINTER }
     let _ = guest_wr_u64(pp_node, 0u64)

@@ -51,7 +51,7 @@ priv fn encode_platform_zero() -> Vec<u8> {
 
 priv fn platform_matches_readonly(
     base: u64, expected: [u8]
-) -> bool needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if !readable_bytes(base, PLATFORM_RECORD_SIZE) { return false }
     if writable_bytes(base, PLATFORM_RECORD_SIZE) { return false }
     let .Some(cur) = guest_read_vec(base, PLATFORM_RECORD_SIZE) else { return false }
@@ -64,7 +64,7 @@ priv fn platform_matches_readonly(
 
 priv fn platform_publish_readonly(
     base: u64, image: [u8], host_vm: bool
-) -> bool needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if host_vm {
         if !MfplatBHost.plat_vm_protect(base, PLATFORM_PAGE_CHUNK, false) { return false }
         let wrote = guest_write_slice(base, image)
@@ -81,7 +81,7 @@ priv fn platform_publish_readonly(
 
 priv fn platform_allocate_page(
     mut state: MfplatBState, generation: u64, count: u32, sockets: bool, port: u64
-) -> Option<PlatformMirror> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> Option<PlatformMirror> needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     let host_vm = false
     let base: u64 = if MfplatBHost.plat_vm_alloc_rw(PLATFORM_PAGE_CHUNK) is .Some(b) {
         host_vm = true
@@ -136,7 +136,7 @@ priv fn platform_retain_tombstone(
 
 priv fn platform_retire_active(
     mut state: MfplatBState, generation: u64
-) needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if generation != 0u64 {
         if state.plat_active is .Some(ref_m) {
             if generation < ref_m.generation { return }
@@ -157,7 +157,7 @@ priv fn platform_retire_active(
 
 priv fn platform_update_active(
     mut state: MfplatBState, count: u32, sockets: bool, port: u64
-) -> u64 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     let cur_opt = move state.plat_active
     state.plat_active = .None
     let .Some(active) = cur_opt else { return 0u64 }
@@ -196,7 +196,7 @@ priv fn platform_update_active(
 /// `generation`, returning its guest VA or `0` when retired, invalid, or tampered.
 pub fn platform_query(
     mut state: MfplatBState, generation: u64, count: u32, sockets: bool, port: u64
-) -> u64 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if state.destroyed { return 0u64 }
     if count == 0u32 {
         platform_retire_active(mut state, generation)
@@ -225,7 +225,7 @@ pub fn platform_query(
 /// or retire and clear the mirror when `count == 0`. Never allocates a page.
 pub fn platform_refresh(
     mut state: MfplatBState, generation: u64, count: u32, sockets: bool
-) needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if state.destroyed { return }
     if count == 0u32 {
         platform_retire_active(mut state, generation)
@@ -320,7 +320,7 @@ priv fn clock_release(
 
 priv fn clock_qi(
     mut state: MfplatBState, base: u64, iid_va: u64, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     if !writable_bytes(out_va, 8u64) { return E_POINTER }
     write_null_out(out_va)
@@ -346,7 +346,7 @@ priv fn abs_diff64(a: u64, b: u64) -> u64 {
 
 priv fn clock_dispatch(
     mut state: MfplatBState, slot: u64, a: Win64Args
-) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     let base = a.rcx
     match slot {
         0u64 => res_i32(clock_qi(mut state, base, a.rdx, a.r8))
@@ -398,7 +398,7 @@ priv fn clock_dispatch(
 
 priv fn rate_match_dispatch(
     mut state: MfplatBState, slot: u64, a: Win64Args
-) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if a.rcx < CLOCK_OFFSET_RM {
         if slot == 1u64 || slot == 2u64 { return res_u32(0u32) }
         return res_i32(E_INVALIDARG)
@@ -429,7 +429,7 @@ priv fn rate_match_dispatch(
 /// `HRESULT WINAPI MFCreateSystemUnderlyingClock(IMFClock **ppClock)`.
 pub fn mf_create_system_underlying_clock(
     mut state: MfplatBState, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     if !writable_bytes(out_va, 8u64) { return E_POINTER }
     write_null_out(out_va)
@@ -464,7 +464,7 @@ pub fn mf_create_system_underlying_clock(
 /// `HRESULT WINAPI MFGetPrivateWorkqueues(DWORD *pdwPrivateWorkqueues)`.
 pub fn mf_get_private_workqueues(
     out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     if !writable_bytes(out_va, 4u64) { return E_POINTER }
     let _ = guest_wr_u32(out_va, if MfplatBHost.private_workqueues() { 1u32 } else { 0u32 })
@@ -482,7 +482,7 @@ pub fn read_queue_assignment() -> bool needs { MfplatBHost } {
 /// Cross-slice helper retiring the active platform I/O port and mirror generation.
 pub fn retire_io_port(
     mut state: MfplatBState, generation: u64
-) needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     platform_retire_active(mut state, generation)
     MfplatBHost.retire_io_port(generation)
 }
@@ -490,7 +490,7 @@ pub fn retire_io_port(
 /// `const void *WINAPI MFGetPlatform(void)`.
 pub fn mf_get_platform(
     mut state: MfplatBState
-) -> u64 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     let .Some(st) = MfplatBHost.started_platform_state() else { return 0u64 }
     let port = MfplatBHost.ensure_io_port(st.generation)
     if port == 0u64 || port == std.u64.MAX { return 0u64 }

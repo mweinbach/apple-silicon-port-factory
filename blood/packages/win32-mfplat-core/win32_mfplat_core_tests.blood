@@ -62,12 +62,12 @@ priv fn t_free_arena(va: u64) needs { port_guest_mem.GuestMemSys } {
     let _ = (try port_guest_mem.vm_free(va, ARENA_BYTES)).is_ok()
 }
 
-priv fn t_write_wstr(dst: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+priv fn t_write_wstr(dst: u64, s: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let u = utf8_to_utf16(s)
     let _ = write_wstr_z(dst, u.view_of())
 }
 
-priv fn t_read_wstr(state: MfplatCoreState, src: u64) -> str needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+priv fn t_read_wstr(state: MfplatCoreState, src: u64) -> str needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     read_wstr_lossy(state, src, 4096u64).ok() ?? ""
 }
 
@@ -118,7 +118,7 @@ priv fn t_vt(
     }
 }
 
-priv layer MockMfHost(cfg: u64): MfplatCoreHost needs { port_guest_mem.GuestMemSys } {
+priv layer MockMfHost(cfg: u64): MfplatCoreHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
         if addr == 0u64 { return false }
         let .Some(end) = checked_add64(addr, len) else { return false }
@@ -473,7 +473,7 @@ test "export table sorted unique registration and lifecycle" {
 // ---------------------------------------------------------------------------
 
 test "addrmf54 sockaddr parse format compare and adapters" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let cfg = t_alloc_arena()
         provide { MockMfHost(cfg) } {
             let state = MfplatCoreState.new()
@@ -524,7 +524,7 @@ test "addrmf54 sockaddr parse format compare and adapters" {
 // ---------------------------------------------------------------------------
 
 test "var54 propvariant random version and config store" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let cfg = t_alloc_arena()
         provide { MockMfHost(cfg) } {
             let state = MfplatCoreState.new()
@@ -610,7 +610,7 @@ test "var54 propvariant random version and config store" {
 // ---------------------------------------------------------------------------
 
 test "attrs blob stream wrap and event107 round trip" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let cfg = t_alloc_arena()
         provide { MockMfHost(cfg) } {
             let state = MfplatCoreState.new()
@@ -711,7 +711,7 @@ test "attrs blob stream wrap and event107 round trip" {
 // ---------------------------------------------------------------------------
 
 test "video formats fp16 and media type representations" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let cfg = t_alloc_arena()
         provide { MockMfHost(cfg) } {
             let state = MfplatCoreState.new()
@@ -784,7 +784,7 @@ test "video formats fp16 and media type representations" {
 // ---------------------------------------------------------------------------
 
 test "byte stream file async ops and wrapper close" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let cfg = t_alloc_arena()
         provide { MockMfHost(cfg) } {
             let state = MfplatCoreState.new()
@@ -865,7 +865,7 @@ test "byte stream file async ops and wrapper close" {
 // ---------------------------------------------------------------------------
 
 test "d3d12 sync dxgi manager and system time source" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let cfg = t_alloc_arena()
         provide { MockMfHost(cfg) } {
             let state = MfplatCoreState.new()
@@ -956,7 +956,7 @@ test "d3d12 sync dxgi manager and system time source" {
 // ---------------------------------------------------------------------------
 
 test "async mmcss collection propstore url and tracked sample" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let cfg = t_alloc_arena()
         t_wr32(cfg, 1u32) // platform active
         t_wr32(cfg + 76u64, MFASYNC_CALLBACK_QUEUE_IO)
@@ -1077,7 +1077,7 @@ test "async mmcss collection propstore url and tracked sample" {
 }
 
 test "extra mmcss async istream byte stream event mt and am media type" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let cfg = t_alloc_arena()
         t_wr32(cfg, 1u32) // platform active
         provide { MockMfHost(cfg) } {

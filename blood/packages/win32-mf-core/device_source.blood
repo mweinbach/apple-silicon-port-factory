@@ -53,7 +53,7 @@ pub struct DeviceWorkObj {
     pub epoch: u64
 }
 
-priv fn parse_device_selection(mut st: MfCoreState, attrs_va: u64) -> Result<(DeviceSelection, str), i32> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn parse_device_selection(mut st: MfCoreState, attrs_va: u64) -> Result<(DeviceSelection, str), i32> needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let kind = match com_attr_get_guid(mut st, attrs_va, MF_DEVSOURCE_SOURCE_TYPE) {
         .Ok(g) => g
         .Err(hr) => return .Err(hr)
@@ -112,7 +112,7 @@ priv fn build_device_activation(
     sel: DeviceSelection,
     sel_id: str,
     ep: HostCaptureEndpoint,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let attrs_inner = match unwrap_host_ptr(MfCoreHost.mf_create_attributes(0u32)) {
         .Ok(v) => v
         .Err(hr) => return .Err(hr)
@@ -136,7 +136,7 @@ priv fn build_device_activation(
     .Ok(base)
 }
 
-priv fn create_device_source_from_ep(mut st: MfCoreState, ep: HostCaptureEndpoint) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn create_device_source_from_ep(mut st: MfCoreState, ep: HostCaptureEndpoint) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let media = match unwrap_host_ptr(MfCoreHost.mf_create_media_type()) {
         .Ok(v) => v
         .Err(hr) => return .Err(hr)
@@ -189,7 +189,7 @@ priv fn create_device_source_from_ep(mut st: MfCoreState, ep: HostCaptureEndpoin
 }
 
 /// Called from `dispatch_activate_slot` (`wm_encoder.blood`) for device activations.
-priv fn activate_device_source_obj(mut st: MfCoreState, has_id: bool, dev_id: str, iid: port_bytes.Guid) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn activate_device_source_obj(mut st: MfCoreState, has_id: bool, dev_id: str, iid: port_bytes.Guid) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let ep = match resolve_capture_endpoint(has_id, dev_id) {
         .Ok(e) => move e
         .Err(hr) => return .Err(hr)
@@ -207,7 +207,7 @@ priv fn map_audio_hr(hr: i32) -> i32 {
     if hr == AUDCLNT_E_DEVICE_INVALIDATED { MF_E_AUDIO_RECORDING_DEVICE_INVALIDATED } else { hr }
 }
 
-priv fn dev_release_capture(mut st: MfCoreState, client_va: u64, svc_va: u64) needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn dev_release_capture(mut st: MfCoreState, client_va: u64, svc_va: u64) needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     if svc_va != 0u64 { com_release(mut st, svc_va) }
     if client_va != 0u64 {
         let _ = com_call_hr(mut st, client_va, 11u32, []) // IAudioClient::Stop
@@ -215,7 +215,7 @@ priv fn dev_release_capture(mut st: MfCoreState, client_va: u64, svc_va: u64) ne
     }
 }
 
-priv fn dev_open_capture(mut st: MfCoreState, endpoint_id: str, wfx: [u8]) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn dev_open_capture(mut st: MfCoreState, endpoint_id: str, wfx: [u8]) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let client = match unwrap_host_ptr(MfCoreHost.open_capture_client(endpoint_id)) {
         .Ok(c) => c
         .Err(hr) => return .Err(hr)
@@ -242,7 +242,7 @@ priv fn dev_open_capture(mut st: MfCoreState, endpoint_id: str, wfx: [u8]) -> Re
     .Ok((client, svc))
 }
 
-priv fn dev_qi(mut st: MfCoreState, this_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn dev_qi(mut st: MfCoreState, this_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 || !writable_guest(st, ppv_va, 8u64) { return E_POINTER }
     write_null_out(ppv_va)
     let .Some(iid) = read_guest_guid(riid_va) else { return E_POINTER }
@@ -271,7 +271,7 @@ priv fn dev_add_ref(mut st: MfCoreState, this_va: u64) -> u32 {
     } else { 0u32 }
 }
 
-priv fn dev_release_by_id(mut st: MfCoreState, id: u32) -> u32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn dev_release_by_id(mut st: MfCoreState, id: u32) -> u32 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let .Some(d) = st.device_sources.remove(id) else { return 0u32 }
     if d.refs > 1u32 { d.refs -= 1u32; let r = d.refs; st.device_sources.insert(id, move d); return r }
     free_com_header(mut st, d.base, 3u32)
@@ -285,7 +285,7 @@ priv fn dev_release_by_id(mut st: MfCoreState, id: u32) -> u32 needs { port_gues
     0u32
 }
 
-priv fn dev_halt(mut st: MfCoreState, id: u32, close: bool) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn dev_halt(mut st: MfCoreState, id: u32, close: bool) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let .Some(d) = st.device_sources.remove(id) else { return E_INVALIDARG }
     if d.closed { st.device_sources.insert(id, move d); return MF_E_SHUTDOWN }
     if !close && !d.capture_active { st.device_sources.insert(id, move d); return MF_E_INVALID_STATE_TRANSITION }
@@ -316,7 +316,7 @@ priv fn dev_halt(mut st: MfCoreState, id: u32, close: bool) -> i32 needs { port_
     host_queue_event_var(mut st, ev, ME_SOURCE_STOPPED, S_OK, 0u64)
 }
 
-priv fn dev_schedule_work(mut st: MfCoreState, id: u32, epoch: u64, delay_ms: i64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn dev_schedule_work(mut st: MfCoreState, id: u32, epoch: u64, delay_ms: i64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let .Some(wid) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
     let .Some(wva) = alloc_com_header(mut st, KIND_DEVICE_WORK, wid, [VT_DEVICE_WORK]) else { return E_OUTOFMEMORY }
     if st.device_sources.remove(id) is .Some(d) { d.refs += 1u32; st.device_sources.insert(id, move d) }
@@ -341,7 +341,7 @@ priv fn dev_schedule_work(mut st: MfCoreState, id: u32, epoch: u64, delay_ms: i6
     }
 }
 
-priv fn dev_pump(mut st: MfCoreState, id: u32, epoch: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn dev_pump(mut st: MfCoreState, id: u32, epoch: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let .Some(d) = st.device_sources.remove(id) else { return S_OK }
     if d.closed || d.epoch != epoch || !d.capture_active { st.device_sources.insert(id, move d); return S_OK }
     d.has_work_key = false; d.work_key = 0u64
@@ -439,7 +439,7 @@ priv fn dev_pump(mut st: MfCoreState, id: u32, epoch: u64) -> i32 needs { port_g
     S_OK
 }
 
-priv fn dispatch_device_work_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn dispatch_device_work_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_DEVICE_WORK) else {
         if slot == 1u32 || slot == 2u32 { return 0u64 }
         return hr_to_rax(E_INVALIDARG)
@@ -496,7 +496,7 @@ priv fn dispatch_device_work_slot(mut st: MfCoreState, slot: u32, a: Win64Args) 
     }
 }
 
-priv fn device_shutdown_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn device_shutdown_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     if slot == 0u32 { return hr_to_rax(dev_qi(mut st, a.rcx, a.rdx, a.r8)) }
     if slot == 1u32 { return dev_add_ref(mut st, a.rcx).to_u64() }
     if slot == 2u32 {
@@ -517,7 +517,7 @@ priv fn device_shutdown_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u6
     hr_to_rax(E_NOTIMPL)
 }
 
-priv fn dispatch_device_source_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn dispatch_device_source_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     if slot == 0u32 { return hr_to_rax(dev_qi(mut st, a.rcx, a.rdx, a.r8)) }
     if slot == 1u32 { return dev_add_ref(mut st, a.rcx).to_u64() }
     if slot == 2u32 {
@@ -614,7 +614,7 @@ priv fn dispatch_device_source_slot(mut st: MfCoreState, slot: u32, a: Win64Args
     hr_to_rax(hr)
 }
 
-priv fn dispatch_device_stream_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn dispatch_device_stream_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     if slot == 0u32 { return hr_to_rax(dev_qi(mut st, a.rcx, a.rdx, a.r8)) }
     if slot == 1u32 { return dev_add_ref(mut st, a.rcx).to_u64() }
     if slot == 2u32 {
@@ -687,7 +687,7 @@ priv fn dispatch_device_stream_slot(mut st: MfCoreState, slot: u32, a: Win64Args
 // ---------------------------------------------------------------------------
 
 /// `STDAPI MFEnumDeviceSources(IMFAttributes *pAttributes, IMFActivate ***pppSourceActivate, UINT32 *pcSourceActivate);`
-pub fn mf_enum_device_sources(mut st: MfCoreState, attrs_va: u64, out_va: u64, count_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+pub fn mf_enum_device_sources(mut st: MfCoreState, attrs_va: u64, out_va: u64, count_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     if attrs_va == 0u64 || out_va == 0u64 || count_va == 0u64 { return E_INVALIDARG }
     if !writable_guest(st, out_va, 8u64) || !writable_guest(st, count_va, 4u64) { return E_POINTER }
     let kind = match com_attr_get_guid(mut st, attrs_va, MF_DEVSOURCE_SOURCE_TYPE) {
@@ -755,7 +755,7 @@ pub fn mf_enum_device_sources(mut st: MfCoreState, attrs_va: u64, out_va: u64, c
 }
 
 /// `STDAPI MFCreateDeviceSource(IMFAttributes *pAttributes, IMFMediaSource **ppSource);`
-pub fn mf_create_device_source(mut st: MfCoreState, attrs_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+pub fn mf_create_device_source(mut st: MfCoreState, attrs_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     if attrs_va == 0u64 || out_va == 0u64 { return E_INVALIDARG }
     if !writable_guest(st, out_va, 8u64) { return E_POINTER }
     write_null_out(out_va)
@@ -774,7 +774,7 @@ pub fn mf_create_device_source(mut st: MfCoreState, attrs_va: u64, out_va: u64) 
 }
 
 /// `STDAPI MFCreateDeviceSourceActivate(IMFAttributes *pAttributes, IMFActivate **ppActivate);`
-pub fn mf_create_device_source_activate(mut st: MfCoreState, attrs_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+pub fn mf_create_device_source_activate(mut st: MfCoreState, attrs_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     if attrs_va == 0u64 || out_va == 0u64 { return E_INVALIDARG }
     if !writable_guest(st, out_va, 8u64) { return E_POINTER }
     write_null_out(out_va)

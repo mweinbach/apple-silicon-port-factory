@@ -8,7 +8,8 @@
 namespace win32_mf_c
 
 priv fn cache_seg_close_internal(mut state: MfCState, this_va: u64) needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(s) = state.cache_segs.remove(this_va) else { return }
     if !s.open {
@@ -56,7 +57,8 @@ priv fn cache_seg_close_internal(mut state: MfCState, this_va: u64) needs {
 }
 
 priv fn cache_seg_release_va(mut state: MfCState, this_va: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(s) = state.cache_segs.remove(this_va) else { return 0u32 }
     if release_u32(s.refs) is .Some(next) {
@@ -88,7 +90,7 @@ priv fn cache_seg_enqueue(
     move st_w: Option<MethodWatch>,
     old_pos: u64,
     rev: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost, win32_rt_base.GuestIo } {
     let hr = cache_enqueue_job(mut state, move kind, move cb_w, move st_w)
     if hr < 0i32 {
         cache_rollback_pending_cursor(mut state, this_va, seg_id, rev, old_pos)
@@ -97,7 +99,8 @@ priv fn cache_seg_enqueue(
 }
 
 priv fn cache_seg_get_limits(state: MfCState, this_va: u64, p_start: u64, p_len: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(s) = state.cache_segs.get_view(this_va) else { return E_INVALIDARG }
     let node_id = s.node_id
@@ -123,7 +126,8 @@ priv fn cache_seg_get_limits(state: MfCState, this_va: u64, p_start: u64, p_len:
 }
 
 priv fn cache_seg_seek(mut state: MfCState, this_va: u64, origin: u32, offset_u64: u64, p_new: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     if !state.cache_segs.contains(this_va) { return E_INVALIDARG }
     let out_pos: Option<OutputSpan> = if p_new == 0u64 {
@@ -153,7 +157,8 @@ priv fn cache_seg_seek(mut state: MfCState, this_va: u64, origin: u32, offset_u6
 }
 
 priv fn cache_seg_begin_write(mut state: MfCState, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let this_va = a.rcx
     let p_bufs = a.rdx
@@ -175,8 +180,8 @@ priv fn cache_seg_begin_write(mut state: MfCState, a: Win64Args) -> i32 needs {
     let d_ptrs: Vec<u64> = []
     let d_lens: Vec<u64> = []
     for i in 0u64..c_bufs.to_u64() {
-        let pb = port_guest_mem.GuestMemSys.rd_u64(p_bufs + i * 16u64)
-        let cb = port_guest_mem.GuestMemSys.rd_u32(p_bufs + i * 16u64 + 8u64)
+        let pb = win32_rt_base.rd_u64_io(p_bufs + i * 16u64) ?? 0u64
+        let cb = win32_rt_base.rd_u32_io(p_bufs + i * 16u64 + 8u64) ?? 0u32
         if cb != 0u32 {
             if pb == 0u64 { return E_INVALIDARG }
             let .Some(next_total) = checked_add32(total_bytes, cb) else {
@@ -195,7 +200,7 @@ priv fn cache_seg_begin_write(mut state: MfCState, a: Win64Args) -> i32 needs {
         let len = d_lens[i]
         if !readable_range(ptr, len) { return E_POINTER }
         for b in 0u64..len {
-            payload.push(port_guest_mem.GuestMemSys.rd_u8(ptr + b))
+            payload.push(win32_rt_base.rd_u8_io(ptr + b) ?? 0u8)
         }
     }
     if !cache_permit_acquire(mut state) { return E_OUTOFMEMORY }
@@ -303,7 +308,8 @@ priv fn cache_seg_end_write(mut state: MfCState, this_va: u64, res_va: u64) -> i
 }
 
 priv fn cache_seg_begin_read(mut state: MfCState, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let this_va = a.rcx
     let cb_read = a.u32(1u64)
@@ -439,7 +445,8 @@ priv fn cache_seg_begin_read(mut state: MfCState, a: Win64Args) -> i32 needs {
 }
 
 priv fn cache_seg_end_read(mut state: MfCState, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let this_va = a.rcx
     let res_va = a.rdx
@@ -526,7 +533,8 @@ priv fn cache_seg_end_read(mut state: MfCState, a: Win64Args) -> i32 needs {
 }
 
 priv fn cache_seg_begin_trim(mut state: MfCState, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let this_va = a.rcx
     let len_to_trim = a.rdx
@@ -604,7 +612,8 @@ priv fn cache_seg_begin_trim(mut state: MfCState, a: Win64Args) -> i32 needs {
 }
 
 priv fn cache_seg_end_trim(mut state: MfCState, this_va: u64, res_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(s) = state.cache_segs.get_view(this_va) else { return E_INVALIDARG }
     let node_id = s.node_id
@@ -673,7 +682,8 @@ priv fn cache_seg_end_trim(mut state: MfCState, this_va: u64, res_va: u64) -> i3
 }
 
 priv fn cache_seg_clone(mut state: MfCState, this_va: u64, access: u32, pp_seg: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(s) = state.cache_segs.get_view(this_va) else { return E_INVALIDARG }
     let file_va = s.file_va
@@ -715,7 +725,8 @@ priv fn cache_seg_clone(mut state: MfCState, this_va: u64, access: u32, pp_seg: 
 }
 
 priv fn dispatch_cache_seg(mut state: MfCState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => {

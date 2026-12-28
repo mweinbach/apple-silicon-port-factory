@@ -247,7 +247,7 @@ priv fn muxer_set_audio_trim(
 pub fn muxer_begin(
     mut state: MfreadwriteExtState,
     mut muxer: ContainerMuxer,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     if muxer.started { return .Ok(()) }
     let res = match muxer.kind {
         .Mp4 => mp4_begin(mut state, mut muxer)
@@ -269,7 +269,7 @@ pub fn muxer_write_sample(
     dur_100ns: i64,
     is_keyframe: bool,
     framing: PacketFraming,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     if !muxer.started || muxer.finalized { return .Err(E_FAIL) }
     if track_idx >= muxer.tracks.len() { return .Err(E_INVALIDARG) }
     match muxer.kind {
@@ -397,7 +397,7 @@ priv fn muxer_write_mp4_sample(
     dur_100ns: i64,
     is_keyframe: bool,
     framing: PacketFraming,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     let (owned_opt, key) = match prepare_mp4_video_payload(mut muxer.tracks[track_idx].format, data, is_keyframe, framing) {
         .Ok(pair) => move pair
         .Err(hr) => return .Err(hr)
@@ -436,7 +436,7 @@ priv fn muxer_write_wave_sample(
     data: [u8],
     pts_100ns: i64,
     dur_100ns: i64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     let .Some(next_total) = checked_add64(muxer.wave_data_bytes, data.len()) else { return .Err(E_FAIL) }
     if next_total > U32_MAX_U64 - 64u64 { return .Err(E_FAIL) }
     let offset = match target_position(muxer.target) {
@@ -594,7 +594,7 @@ priv fn avi_write_gap(
     track_idx: u64,
     chunk_id: [u8; 4],
     pts_100ns: i64,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     if muxer.tracks[track_idx].samples.is_empty() { return .Ok(()) }
     let first_pts = muxer.tracks[track_idx].samples[0u64].pts_100ns
     if pts_100ns <= first_pts { return .Ok(()) }
@@ -692,7 +692,7 @@ priv fn muxer_write_avi_sample(
     dur_100ns: i64,
     is_keyframe: bool,
     framing: PacketFraming,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     let is_first = muxer.tracks[track_idx].samples.is_empty()
     let (owned_opt, key) = match prepare_avi_video_payload(mut muxer.tracks[track_idx].format, data, is_keyframe, is_first, framing) {
         .Ok(pair) => move pair
@@ -751,7 +751,7 @@ priv fn muxer_write_avi_sample(
 pub fn muxer_finalize(
     mut state: MfreadwriteExtState,
     mut muxer: ContainerMuxer,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     if muxer.finalized { return .Ok(()) }
     if !muxer.started { return .Err(E_FAIL) }
     let res = match muxer.kind {
@@ -772,7 +772,7 @@ pub fn muxer_finalize(
 priv fn wave_begin(
     mut state: MfreadwriteExtState,
     mut muxer: ContainerMuxer,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     if muxer.tracks.is_empty() { return .Err(E_INVALIDARG) }
     let (sample_rate, channels, bits_per_sample, is_float) = match muxer.tracks[0u64].format {
         .AudioPcm { sample_rate, channels, bits_per_sample, is_float } => (sample_rate, channels, bits_per_sample, is_float)
@@ -807,7 +807,7 @@ priv fn wave_begin(
 priv fn wave_finalize(
     mut state: MfreadwriteExtState,
     mut muxer: ContainerMuxer,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     if (muxer.wave_data_bytes & 1u64) != 0u64 {
         if target_write_all(mut state, mut muxer.target, [0u8]) is .Err(hr) { return .Err(hr) }
     }
@@ -1041,7 +1041,7 @@ priv fn build_avi_hdrl(muxer: ContainerMuxer) -> Vec<u8> {
 priv fn avi_begin(
     mut state: MfreadwriteExtState,
     mut muxer: ContainerMuxer,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     let hdrl = build_avi_hdrl(muxer)
     let prefix: Vec<u8> = Vec.with_capacity(24u64 + hdrl.len())
     push_fourcc(mut prefix, FC_RIFF)
@@ -1058,7 +1058,7 @@ priv fn avi_begin(
 priv fn avi_finalize(
     mut state: MfreadwriteExtState,
     mut muxer: ContainerMuxer,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     let movi_end = match target_position(muxer.target) {
         .Ok(p) => p
         .Err(hr) => return .Err(hr)

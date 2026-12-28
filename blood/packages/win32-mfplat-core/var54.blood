@@ -37,7 +37,7 @@ priv fn scope_hkey(scope: u32) -> u64 {
 
 priv fn read_wide_reg_arg(
     state: MfplatCoreState, ptr: u64
-) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return .Err(E_INVALIDARG) }
     match read_wstr_lossy(state, ptr, MAX_REG_PATH_CHARS) {
         .Ok(s) => .Ok(move s)
@@ -47,7 +47,7 @@ priv fn read_wide_reg_arg(
 
 priv fn read_opt_wide_reg_arg(
     state: MfplatCoreState, ptr: u64
-) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return .Ok("") }
     match read_wstr_lossy(state, ptr, MAX_REG_PATH_CHARS) {
         .Ok(s) => .Ok(move s)
@@ -101,7 +101,7 @@ priv fn join_config_key(base: str, sub: str) -> str {
 
 priv fn alloc_cotask_wide_str(
     mut state: MfplatCoreState, text: str
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let units = utf8_to_utf16(text)
     let .Some(bytes) = checked_mul64(units.len() + 1u64, 2u64) else { return .Err(E_OUTOFMEMORY) }
     let dst = cotask_alloc(mut state, bytes)
@@ -121,7 +121,7 @@ priv fn supported_var54_vt(vt: u16) -> bool {
 
 priv fn invoke_validated_slot0(
     mut state: MfplatCoreState, obj_va: u64, slot: u64
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if obj_va == 0u64 { return .Ok(0u64) }
     let fn_va = match validated_com_method(state, obj_va, slot) {
         .Ok(f) => f
@@ -154,7 +154,7 @@ pub fn mf_get_platform_version(state: MfplatCoreState) -> u32 needs { MfplatCore
 /// `mfplat.dll!MFGetRandomNumber(pbRandomKey, cbRandomKeyLength)`.
 pub fn mf_get_random_number(
     state: MfplatCoreState, dst_va: u64, len_u32: u32
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if dst_va == 0u64 || len_u32 == 0u32 { return E_INVALIDARG }
     let len = len_u32.to_u64()
     if len > MAX_RANDOM_BYTES { return E_INVALIDARG }
@@ -183,13 +183,13 @@ pub fn mf_get_random_number(
 /// `mfplat.dll!DestroyPropVariant(pvar)`.
 pub fn mf_destroy_prop_variant(
     mut state: MfplatCoreState, pvar_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if !can_write(state, pvar_va, PROPVARIANT_SIZE) { return E_POINTER }
-    let vt = port_guest_mem.GuestMemSys.rd_u16(pvar_va)
+    let vt = win32_rt_base.rd_u16_io(pvar_va) ?? 0u16
     if !supported_var54_vt(vt) { return MF_E_PROPERTY_TYPE_NOT_ALLOWED }
     if vt == VT_VECTOR_BLOB {
-        let cnt = port_guest_mem.GuestMemSys.rd_u32(pvar_va + 8u64).to_u64()
-        let elems = port_guest_mem.GuestMemSys.rd_u64(pvar_va + 16u64)
+        let cnt = (win32_rt_base.rd_u32_io(pvar_va + 8u64) ?? 0u32).to_u64()
+        let elems = win32_rt_base.rd_u64_io(pvar_va + 16u64) ?? 0u64
         if cnt == 0u64 && elems == 0u64 {
             let _ = guest_zero(pvar_va, PROPVARIANT_SIZE)
             return S_OK
@@ -204,8 +204,8 @@ pub fn mf_destroy_prop_variant(
         let to_free: Vec<u64> = Vec.new()
         for i in 0u64..cnt {
             let slot_va = elems + i * 16u64
-            let n = port_guest_mem.GuestMemSys.rd_u32(slot_va).to_u64()
-            let data = port_guest_mem.GuestMemSys.rd_u64(slot_va + 8u64)
+            let n = (win32_rt_base.rd_u32_io(slot_va) ?? 0u32).to_u64()
+            let data = win32_rt_base.rd_u64_io(slot_va + 8u64) ?? 0u64
             if data == 0u64 && n == 0u64 { continue }
             if data == elems || !pv_owns_non_overlapping(state, data, n, pvar_va) { return E_INVALIDARG }
             if !seen.insert(data) { return E_INVALIDARG }
@@ -217,7 +217,7 @@ pub fn mf_destroy_prop_variant(
         return S_OK
     }
     if vt == VT_UNKNOWN || vt == VT_DISPATCH {
-        let obj = port_guest_mem.GuestMemSys.rd_u64(pvar_va + 8u64)
+        let obj = win32_rt_base.rd_u64_io(pvar_va + 8u64) ?? 0u64
         let _ = guest_zero(pvar_va, PROPVARIANT_SIZE)
         if obj == 0u64 { return S_OK }
         return match invoke_validated_slot0(mut state, obj, 2u64) {
@@ -232,7 +232,7 @@ pub fn mf_destroy_prop_variant(
 /// `mfplat.dll!CreatePropVariant(pvar, vt, pData, cbData)`.
 pub fn mf_create_prop_variant(
     mut state: MfplatCoreState, pvar_va: u64, vt: u16, data_va: u64, cb_data: u32
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if !can_write(state, pvar_va, PROPVARIANT_SIZE) { return E_POINTER }
     let len = cb_data.to_u64()
     if len != 0u64 && ranges_overlap(data_va, len, pvar_va, PROPVARIANT_SIZE) {
@@ -386,29 +386,29 @@ pub fn mf_create_prop_variant(
     S_OK
 }
 
-priv fn extract_signed_mag(state: MfplatCoreState, pv_va: u64, vt: u16) -> Option<SignedMag> needs { port_guest_mem.GuestMemSys } {
+priv fn extract_signed_mag(state: MfplatCoreState, pv_va: u64, vt: u16) -> Option<SignedMag> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = state
     let p = pv_va + 8u64
     match vt {
         16u16 => {
-            let b = port_guest_mem.GuestMemSys.rd_u8(p).to_i64()
+            let b = (win32_rt_base.rd_u8_io(p) ?? 0u8).to_i64()
             let v = if b >= 128i64 { b - 256i64 } else { b }
             .Some(if v < 0i64 { SignedMag { neg: true, mag: (0i64 - v).cast_unsigned() } } else { SignedMag { neg: false, mag: v.cast_unsigned() } })
         }
-        17u16 => .Some(SignedMag { neg: false, mag: port_guest_mem.GuestMemSys.rd_u8(p).to_u64() })
+        17u16 => .Some(SignedMag { neg: false, mag: (win32_rt_base.rd_u8_io(p) ?? 0u8).to_u64() })
         2u16 => {
-            let w = port_guest_mem.GuestMemSys.rd_u16(p).to_i64()
+            let w = (win32_rt_base.rd_u16_io(p) ?? 0u16).to_i64()
             let v = if w >= 32768i64 { w - 65536i64 } else { w }
             .Some(if v < 0i64 { SignedMag { neg: true, mag: (0i64 - v).cast_unsigned() } } else { SignedMag { neg: false, mag: v.cast_unsigned() } })
         }
-        18u16 => .Some(SignedMag { neg: false, mag: port_guest_mem.GuestMemSys.rd_u16(p).to_u64() })
+        18u16 => .Some(SignedMag { neg: false, mag: (win32_rt_base.rd_u16_io(p) ?? 0u16).to_u64() })
         3u16 | 22u16 => {
-            let v = port_guest_mem.GuestMemSys.rd_u32(p).cast_signed().to_i64()
+            let v = (win32_rt_base.rd_u32_io(p) ?? 0u32).cast_signed().to_i64()
             .Some(if v < 0i64 { SignedMag { neg: true, mag: (0i64 - v).cast_unsigned() } } else { SignedMag { neg: false, mag: v.cast_unsigned() } })
         }
-        19u16 | 23u16 => .Some(SignedMag { neg: false, mag: port_guest_mem.GuestMemSys.rd_u32(p).to_u64() })
+        19u16 | 23u16 => .Some(SignedMag { neg: false, mag: (win32_rt_base.rd_u32_io(p) ?? 0u32).to_u64() })
         20u16 => {
-            let v = port_guest_mem.GuestMemSys.rd_u64(p).cast_signed()
+            let v = (win32_rt_base.rd_u64_io(p) ?? 0u64).cast_signed()
             if v == std.i64.MIN {
                 .Some(SignedMag { neg: true, mag: 0x8000_0000_0000_0000u64 })
             } else if v < 0i64 {
@@ -417,9 +417,9 @@ priv fn extract_signed_mag(state: MfplatCoreState, pv_va: u64, vt: u16) -> Optio
                 .Some(SignedMag { neg: false, mag: v.cast_unsigned() })
             }
         }
-        21u16 => .Some(SignedMag { neg: false, mag: port_guest_mem.GuestMemSys.rd_u64(p) })
+        21u16 => .Some(SignedMag { neg: false, mag: win32_rt_base.rd_u64_io(p) ?? 0u64 })
         11u16 => {
-            let b = port_guest_mem.GuestMemSys.rd_u16(p)
+            let b = win32_rt_base.rd_u16_io(p) ?? 0u16
             .Some(if b != 0u16 { SignedMag { neg: true, mag: 1u64 } } else { SignedMag { neg: false, mag: 0u64 } })
         }
         _ => .None
@@ -440,7 +440,7 @@ priv fn sm_as_i64(neg: bool, mag: u64) -> i64 {
 
 priv fn write_signed_mag(
     pv_va: u64, vt: u16, sm: SignedMag
-) -> bool needs { port_guest_mem.GuestMemSys } {
+) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let neg = sm.neg && sm.mag != 0u64
     let mag = sm.mag
     let _ = guest_zero(pv_va, PROPVARIANT_SIZE)
@@ -519,9 +519,9 @@ priv fn parse_signed_mag(text: str) -> Option<SignedMag> {
 
 priv fn change_propvariant_type(
     mut state: MfplatCoreState, pv_va: u64, vt_target: u16
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if (vt_target & ~VT_TYPEMASK) != 0u16 { return MF_E_PROPERTY_VECTOR_NOT_ALLOWED }
-    let cur_vt = port_guest_mem.GuestMemSys.rd_u16(pv_va)
+    let cur_vt = win32_rt_base.rd_u16_io(pv_va) ?? 0u16
     if (cur_vt & VT_VECTOR) != 0u16 { return MF_E_PROPERTY_VECTOR_NOT_ALLOWED }
     let cur_base = cur_vt & VT_TYPEMASK
     if cur_base == vt_target { return S_OK }
@@ -533,7 +533,7 @@ priv fn change_propvariant_type(
     }
 
     if cur_base == VT_LPWSTR && vt_target == VT_BSTR {
-        let src = port_guest_mem.GuestMemSys.rd_u64(pv_va + 8u64)
+        let src = win32_rt_base.rd_u64_io(pv_va + 8u64) ?? 0u64
         let text = match read_opt_wide_reg_arg(state, src) {
             .Ok(s) => move s
             .Err(hr) => return hr
@@ -547,7 +547,7 @@ priv fn change_propvariant_type(
         return S_OK
     }
     if cur_base == VT_BSTR && vt_target == VT_LPWSTR {
-        let src = port_guest_mem.GuestMemSys.rd_u64(pv_va + 8u64)
+        let src = win32_rt_base.rd_u64_io(pv_va + 8u64) ?? 0u64
         let text = match read_opt_wide_reg_arg(state, src) {
             .Ok(s) => move s
             .Err(hr) => return hr
@@ -563,7 +563,7 @@ priv fn change_propvariant_type(
         return S_OK
     }
     if cur_base == VT_LPSTR && (vt_target == VT_LPWSTR || vt_target == VT_BSTR) {
-        let src = port_guest_mem.GuestMemSys.rd_u64(pv_va + 8u64)
+        let src = win32_rt_base.rd_u64_io(pv_va + 8u64) ?? 0u64
         let text: str = if src == 0u64 {
             ""
         } else {
@@ -590,7 +590,7 @@ priv fn change_propvariant_type(
         return S_OK
     }
     if cur_base == VT_LPWSTR {
-        let src = port_guest_mem.GuestMemSys.rd_u64(pv_va + 8u64)
+        let src = win32_rt_base.rd_u64_io(pv_va + 8u64) ?? 0u64
         let text = match read_opt_wide_reg_arg(state, src) {
             .Ok(s) => move s
             .Err(hr) => return hr
@@ -628,9 +628,9 @@ priv fn change_propvariant_type(
         let formatted: str = match extract_signed_mag(state, pv_va, cur_base) {
             .Some(sm) => format_signed_mag(sm)
             .None => if cur_base == VT_R4 {
-                std.text.show(std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(pv_va + 8u64)))
+                std.text.show(std.f32.from_bits(win32_rt_base.rd_u32_io(pv_va + 8u64) ?? 0u32))
             } else if cur_base == VT_R8 {
-                std.text.show(std.f64.from_bits(port_guest_mem.GuestMemSys.rd_u64(pv_va + 8u64)))
+                std.text.show(std.f64.from_bits(win32_rt_base.rd_u64_io(pv_va + 8u64) ?? 0u64))
             } else {
                 return MF_E_PROPERTY_TYPE_NOT_ALLOWED
             }
@@ -653,7 +653,7 @@ priv fn change_propvariant_type(
 /// `mfplat.dll!CopyPropVariant(pDst, pSrc, vtTarget)`.
 pub fn mf_copy_prop_variant(
     mut state: MfplatCoreState, dst_va: u64, src_va: u64, vt_target: u16
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if dst_va == 0u64 || src_va == 0u64 { return E_INVALIDARG }
     if !can_write(state, dst_va, PROPVARIANT_SIZE) || !can_read(state, src_va, PROPVARIANT_SIZE) {
         return E_POINTER
@@ -706,7 +706,7 @@ pub fn mf_copy_prop_variant(
 /// `mfplat.dll!MFGetConfigurationDWORD(dwScope, pszName, pdwValue)`.
 pub fn mf_get_configuration_dword(
     state: MfplatCoreState, scope: u32, name_va: u64, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if !can_write(state, out_va, 4u64) { return E_POINTER }
     let _ = guest_wr_u32(out_va, 0u32)
     let name = match read_wide_reg_arg(state, name_va) {
@@ -738,7 +738,7 @@ pub fn mf_get_configuration_dword(
 /// `mfplat.dll!MFGetConfigurationString(dwScope, pszName, pwszValue, pcchValue)`.
 pub fn mf_get_configuration_string(
     state: MfplatCoreState, scope: u32, name_va: u64, out_buf_va: u64, pcch_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if !can_write(state, pcch_va, 4u64) { return E_POINTER }
     let name = match read_wide_reg_arg(state, name_va) {
         .Ok(s) => move s
@@ -757,7 +757,7 @@ pub fn mf_get_configuration_string(
                 let _ = guest_wr_u32(pcch_va, (cb / 2u64).to_u32())
                 S_OK
             } else {
-                let cap_chars = port_guest_mem.GuestMemSys.rd_u32(pcch_va).to_u64()
+                let cap_chars = (win32_rt_base.rd_u32_io(pcch_va) ?? 0u32).to_u64()
                 let .Some(cap_bytes) = checked_mul64(cap_chars, 2u64) else {
                     MfplatCoreHost.reg_close_key(hkey)
                     return E_INVALIDARG
@@ -797,7 +797,7 @@ priv fn config_store_body_destroy(
 
 priv fn create_config_store_local(
     mut state: MfplatCoreState, hkey: u64, flags: u32
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let bidx = state.config_stores.len().to_u32()
     state.config_stores.push(ConfigStoreBody { alive: true, hkey, flags })
     match create_com_object(mut state, OBJ_CONFIG_STORE, FACE_CONFIG_STORE, 0u32, bidx) {
@@ -811,7 +811,7 @@ priv fn create_config_store_local(
 
 priv fn dispatch_config_store_vt(
     mut state: MfplatCoreState, slot: u64, a: Win64Args
-) -> MfplatCoreOutcome needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> MfplatCoreOutcome needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let .Some(fe) = lookup_face(state, a.rcx) else { return res_i32(E_POINTER) }
     if fe.face_kind != FACE_CONFIG_STORE { return res_i32(E_POINTER) }
     let oid = fe.obj_id
@@ -870,7 +870,7 @@ priv fn dispatch_config_store_vt(
                 .Ok(s) => move s
                 .Err(hr) => return res_i32(hr)
             }
-            let vt = port_guest_mem.GuestMemSys.rd_u16(a.r8)
+            let vt = win32_rt_base.rd_u16_io(a.r8) ?? 0u16
             let code: u32 = if vt == VT_EMPTY {
                 if (cs.flags & CONFIG_FLAG_SUBKEYS) != 0u32 {
                     MfplatCoreHost.reg_delete_key(cs.hkey, name)
@@ -879,10 +879,10 @@ priv fn dispatch_config_store_vt(
                 }
             } else if vt == VT_I4 {
                 let raw = make_zero_vec(4u64)
-                wr_u32_le(mut raw, 0u64, port_guest_mem.GuestMemSys.rd_u32(a.r8 + 8u64))
+                wr_u32_le(mut raw, 0u64, win32_rt_base.rd_u32_io(a.r8 + 8u64) ?? 0u32)
                 MfplatCoreHost.reg_set_value(cs.hkey, name, REG_DWORD, raw.view_of())
             } else if vt == VT_LPWSTR {
-                let sp = port_guest_mem.GuestMemSys.rd_u64(a.r8 + 8u64)
+                let sp = win32_rt_base.rd_u64_io(a.r8 + 8u64) ?? 0u64
                 if sp == 0u64 {
                     let empty: Vec<u8> = Vec.new()
                     MfplatCoreHost.reg_set_value(cs.hkey, name, REG_SZ, empty.view_of())
@@ -940,7 +940,7 @@ priv fn dispatch_config_store_vt(
 /// `mfplat.dll!MFGetConfigurationStore(dwScope, pszPath, dwFlags, ppStore)`.
 pub fn mf_get_configuration_store(
     mut state: MfplatCoreState, scope: u32, path_va: u64, flags: u32, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if !can_write(state, out_va, 8u64) { return E_POINTER }
     let _ = guest_wr_u64(out_va, 0u64)
     let sub = match read_opt_wide_reg_arg(state, path_va) {
@@ -964,7 +964,7 @@ pub fn mf_get_configuration_store(
 /// `mfplat.dll!MFGetConfigurationPolicy(dwScope, pszPath, pszEnableValue, ppStore)`.
 pub fn mf_get_configuration_policy(
     mut state: MfplatCoreState, scope: u32, path_va: u64, enable_va: u64, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if !can_write(state, out_va, 8u64) { return E_POINTER }
     let _ = guest_wr_u64(out_va, 0u64)
     let sub = match read_opt_wide_reg_arg(state, path_va) {

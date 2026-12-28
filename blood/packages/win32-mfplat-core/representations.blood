@@ -50,7 +50,7 @@ priv fn subtype_to_mf(sub: Guid) -> Guid {
 
 priv fn set_video_flags(
     mut state: MfplatCoreState, mt_va: u64, flags: u64, mut hr: i32
-) needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if (flags & VF_FLAG_PAN_SCAN) != 0u64 { mt_set_u32(mut state, mt_va, MF_MT_PAN_SCAN_ENABLED, 1u32, mut hr) }
     let pad = (flags & 3u64).to_u32()
     if pad != 0u32 { mt_set_u32(mut state, mt_va, MF_MT_PAD_CONTROL_FLAGS, pad, mut hr) }
@@ -62,14 +62,14 @@ priv fn set_video_flags(
 
 priv fn mt_read_area(
     mut state: MfplatCoreState, mt_va: u64, key: Guid
-) -> (u32, u32, u32, u32) needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> (u32, u32, u32, u32) needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let sc = alloc_scratch(mut state, 16u64)
     if sc == 0u64 { return (0u32, 0u32, 0u32, 0u32) }
     let ok = mt_copy_blob(mut state, mt_va, key, sc, 16u32).is_ok()
-    let a0 = if ok { port_guest_mem.GuestMemSys.rd_u32(sc) } else { 0u32 }
-    let a1 = if ok { port_guest_mem.GuestMemSys.rd_u32(sc + 4u64) } else { 0u32 }
-    let a2 = if ok { port_guest_mem.GuestMemSys.rd_u32(sc + 8u64) } else { 0u32 }
-    let a3 = if ok { port_guest_mem.GuestMemSys.rd_u32(sc + 12u64) } else { 0u32 }
+    let a0 = if ok { win32_rt_base.rd_u32_io(sc) ?? 0u32 } else { 0u32 }
+    let a1 = if ok { win32_rt_base.rd_u32_io(sc + 4u64) ?? 0u32 } else { 0u32 }
+    let a2 = if ok { win32_rt_base.rd_u32_io(sc + 8u64) ?? 0u32 } else { 0u32 }
+    let a3 = if ok { win32_rt_base.rd_u32_io(sc + 12u64) ?? 0u32 } else { 0u32 }
     free_scratch(mut state, sc)
     (a0, a1, a2, a3)
 }
@@ -77,16 +77,16 @@ priv fn mt_read_area(
 /// `mfplat.dll!MFInitMediaTypeFromMFVideoFormat(pMFType, pMFVF, cbBufSize)`.
 pub fn mf_init_media_type_from_mf_video_format(
     mut state: MfplatCoreState, mt_va: u64, input_va: u64, size: u32
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if mt_va == 0u64 || input_va == 0u64 || size.to_u64() < VIDEO_FORMAT_SIZE { return E_INVALIDARG }
     if !can_read(state, input_va, size.to_u64()) { return E_POINTER }
-    let decl_sz = port_guest_mem.GuestMemSys.rd_u32(input_va)
-    let pal_entries = port_guest_mem.GuestMemSys.rd_u32(input_va + 164u64)
+    let decl_sz = win32_rt_base.rd_u32_io(input_va) ?? 0u32
+    let pal_entries = win32_rt_base.rd_u32_io(input_va + 164u64) ?? 0u32
     let .Some(fixed_sz) = video_fixed_size(pal_entries) else { return E_INVALIDARG }
     if decl_sz != size || fixed_sz > size { return E_INVALIDARG }
-    let w = port_guest_mem.GuestMemSys.rd_u32(input_va + 8u64)
-    let h = port_guest_mem.GuestMemSys.rd_u32(input_va + 12u64)
-    let flags = port_guest_mem.GuestMemSys.rd_u64(input_va + 112u64)
+    let w = win32_rt_base.rd_u32_io(input_va + 8u64) ?? 0u32
+    let h = win32_rt_base.rd_u32_io(input_va + 12u64) ?? 0u32
+    let flags = win32_rt_base.rd_u64_io(input_va + 112u64) ?? 0u64
     let sub = checked_read_guid(state, input_va + 120u64) ?? GUID_ZERO
     let known = lookup_video_fmt(sub)
     let hr: i32 = S_OK
@@ -112,11 +112,11 @@ pub fn mf_init_media_type_from_mf_video_format(
             }
         }
     }
-    let ax = port_guest_mem.GuestMemSys.rd_u32(input_va + 16u64)
-    let ay = port_guest_mem.GuestMemSys.rd_u32(input_va + 20u64)
+    let ax = win32_rt_base.rd_u32_io(input_va + 16u64) ?? 0u32
+    let ay = win32_rt_base.rd_u32_io(input_va + 20u64) ?? 0u32
     if ay != 0u32 { mt_set_u64_pair(mut state, mt_va, MF_MT_PIXEL_ASPECT_RATIO, ax, ay, mut hr) }
-    let fn_n = port_guest_mem.GuestMemSys.rd_u32(input_va + 48u64)
-    let fn_d = port_guest_mem.GuestMemSys.rd_u32(input_va + 52u64)
+    let fn_n = win32_rt_base.rd_u32_io(input_va + 48u64) ?? 0u32
+    let fn_d = win32_rt_base.rd_u32_io(input_va + 52u64) ?? 0u32
     if fn_d != 0u32 { mt_set_u64_pair(mut state, mt_va, MF_MT_FRAME_RATE, fn_n, fn_d, mut hr) }
     let u32_fields: [(Guid, u64); 10] = [
         (MF_MT_VIDEO_CHROMA_SITING, 24u64)
@@ -131,7 +131,7 @@ pub fn mf_init_media_type_from_mf_video_format(
         (MF_MT_MAX_KEYFRAME_SPACING, 152u64)
     ]
     for i in 0u64..10u64 {
-        let val = port_guest_mem.GuestMemSys.rd_u32(input_va + u32_fields[i].1)
+        let val = win32_rt_base.rd_u32_io(input_va + u32_fields[i].1) ?? 0u32
         if val != 0u32 { mt_set_u32(mut state, mt_va, u32_fields[i].0, val, mut hr) }
     }
     let areas: [(Guid, u64); 3] = [
@@ -141,8 +141,8 @@ pub fn mf_init_media_type_from_mf_video_format(
     ]
     for i in 0u64..3u64 {
         let off = areas[i].1
-        if port_guest_mem.GuestMemSys.rd_u32(input_va + off + 8u64) != 0u32
-            && port_guest_mem.GuestMemSys.rd_u32(input_va + off + 12u64) != 0u32 {
+        if (win32_rt_base.rd_u32_io(input_va + off + 8u64) ?? 0u32) != 0u32
+            && (win32_rt_base.rd_u32_io(input_va + off + 12u64) ?? 0u32) != 0u32 {
             mt_set_blob_va(mut state, mt_va, areas[i].0, input_va + off, 16u32, mut hr)
         }
     }
@@ -158,7 +158,7 @@ pub fn mf_init_media_type_from_mf_video_format(
 
 priv fn build_video_format_alloc(
     mut state: MfplatCoreState, mt_va: u64, stride_ov: Option<i32>
-) -> Result<(u64, u32), i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> Result<(u64, u32), i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let pal = match mt_blob_size(mut state, mt_va, MF_MT_PALETTE) {
         .Ok(v) => v
         .Err(hr) => return .Err(hr)
@@ -235,7 +235,7 @@ priv fn build_video_format_alloc(
 /// `mfplat.dll!MFCreateMFVideoFormatFromMFMediaType(pMFType, ppMFVF, pcbSize)`.
 pub fn mf_create_mf_video_format_from_mt(
     mut state: MfplatCoreState, mt_va: u64, out_va: u64, size_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || size_va == 0u64 { return E_POINTER }
     if !can_write(state, out_va, 8u64) || !can_write(state, size_va, 4u64) { return E_POINTER }
     let _ = guest_wr_u64(out_va, 0u64)
@@ -253,7 +253,7 @@ pub fn mf_create_mf_video_format_from_mt(
 
 priv fn format_view_get_borrowed(
     mut state: MfplatCoreState, oid: u32, is_audio: bool
-) -> u64 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let pva = state.objects[oid.to_u64()].primary_va
     let bidx = state.objects[oid.to_u64()].body_idx.to_u64()
     let mem: u64 = if is_audio {
@@ -281,7 +281,7 @@ priv fn format_view_get_borrowed(
 
 priv fn finish_create_typed(
     mut state: MfplatCoreState, mt_va: u64, hr_init: i32, iid: Guid, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if hr_init < 0i32 {
         com_release(mut state, mt_va)
         return hr_init
@@ -300,14 +300,14 @@ priv fn finish_create_typed(
 /// `mfplat.dll!MFCreateAudioMediaType(pAudioFormat, ppIAudioMediaType)`.
 pub fn mf_create_audio_media_type(
     mut state: MfplatCoreState, input_va: u64, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     if !can_write(state, out_va, 8u64) { return E_POINTER }
     let _ = guest_wr_u64(out_va, 0u64)
     if input_va == 0u64 { return E_INVALIDARG }
     if !can_read(state, input_va, 18u64) { return E_POINTER }
     let .Some(mt_va) = create_media_type_local(mut state) else { return E_OUTOFMEMORY }
-    let sz = 18u32 + port_guest_mem.GuestMemSys.rd_u16(input_va + 16u64).to_u32()
+    let sz = 18u32 + (win32_rt_base.rd_u16_io(input_va + 16u64) ?? 0u16).to_u32()
     let hr = init_mt_from_wfx_local(mut state, mt_va, input_va, sz)
     finish_create_typed(mut state, mt_va, hr, IID_IMF_AUDIO_MEDIA_TYPE, out_va)
 }
@@ -315,14 +315,14 @@ pub fn mf_create_audio_media_type(
 /// `mfplat.dll!MFCreateVideoMediaType(pVideoFormat, ppIVideoMediaType)`.
 pub fn mf_create_video_media_type(
     mut state: MfplatCoreState, input_va: u64, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     if !can_write(state, out_va, 8u64) { return E_POINTER }
     let _ = guest_wr_u64(out_va, 0u64)
     if input_va == 0u64 { return E_INVALIDARG }
     if !can_read(state, input_va, 4u64) { return E_POINTER }
     let .Some(mt_va) = create_media_type_local(mut state) else { return E_OUTOFMEMORY }
-    let sz = port_guest_mem.GuestMemSys.rd_u32(input_va)
+    let sz = win32_rt_base.rd_u32_io(input_va) ?? 0u32
     let hr = mf_init_media_type_from_mf_video_format(mut state, mt_va, input_va, sz)
     finish_create_typed(mut state, mt_va, hr, IID_IMF_VIDEO_MEDIA_TYPE, out_va)
 }
@@ -330,7 +330,7 @@ pub fn mf_create_video_media_type(
 /// `mfplat.dll!MFCreateVideoMediaTypeFromSubtype(pAMSubtype, ppIVideoMediaType)`.
 pub fn mf_create_video_mt_from_subtype(
     mut state: MfplatCoreState, sub_va: u64, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     if !can_write(state, out_va, 8u64) { return E_POINTER }
     let _ = guest_wr_u64(out_va, 0u64)
@@ -346,14 +346,14 @@ pub fn mf_create_video_mt_from_subtype(
 pub fn mf_create_video_mt_from_vih(
     mut state: MfplatCoreState, hdr_va: u64, size: u32, ax: u32, ay: u32,
     interlace: u32, flags: u64, sub_va: u64, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     if !can_write(state, out_va, 8u64) { return E_POINTER }
     let _ = guest_wr_u64(out_va, 0u64)
     if hdr_va == 0u64 || size < VIH_SIZE { return E_INVALIDARG }
     if !can_read(state, hdr_va, VIH_SIZE.to_u64()) { return E_POINTER }
     let .Some(mt_va) = create_media_type_local(mut state) else { return E_OUTOFMEMORY }
-    let comp = port_guest_mem.GuestMemSys.rd_u32(hdr_va + 64u64)
+    let comp = win32_rt_base.rd_u32_io(hdr_va + 64u64) ?? 0u32
     let sc: u64 = 0u64
     let eff_sub = sub_va
     if sub_va == 0u64 && comp > 3u32 {
@@ -383,12 +383,12 @@ pub fn mf_create_video_mt_from_vih(
 /// `mfplat.dll!MFInitMediaTypeFromMPEG{1,2}VideoInfo`.
 pub fn mf_init_media_type_from_mpeg(
     mut state: MfplatCoreState, mt_va: u64, input_va: u64, size: u32, sub_va: u64, mpeg2: bool
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let (hdr, seq): (u32, u32) = if mpeg2 { (112u32, 132u32) } else { (88u32, 96u32) }
     if mt_va == 0u64 || input_va == 0u64 || size < seq { return E_INVALIDARG }
     if !can_read(state, input_va, size.to_u64()) { return E_POINTER }
-    let start = port_guest_mem.GuestMemSys.rd_u32(input_va + hdr.to_u64())
-    let length = port_guest_mem.GuestMemSys.rd_u32(input_va + hdr.to_u64() + 4u64)
+    let start = win32_rt_base.rd_u32_io(input_va + hdr.to_u64()) ?? 0u32
+    let length = win32_rt_base.rd_u32_io(input_va + hdr.to_u64() + 4u64) ?? 0u32
     if length > size - seq { return E_INVALIDARG }
     let hr = if mpeg2 {
         init_mt_from_vih2_local(mut state, mt_va, input_va, hdr, sub_va)
@@ -400,9 +400,9 @@ pub fn mf_init_media_type_from_mpeg(
         mt_set_blob_va(mut state, mt_va, MF_MT_MPEG_SEQUENCE_HEADER, input_va + seq.to_u64(), length, mut hr)
     }
     if mpeg2 {
-        let p = port_guest_mem.GuestMemSys.rd_u32(input_va + hdr.to_u64() + 8u64)
-        let l = port_guest_mem.GuestMemSys.rd_u32(input_va + hdr.to_u64() + 12u64)
-        let f = port_guest_mem.GuestMemSys.rd_u32(input_va + hdr.to_u64() + 16u64)
+        let p = win32_rt_base.rd_u32_io(input_va + hdr.to_u64() + 8u64) ?? 0u32
+        let l = win32_rt_base.rd_u32_io(input_va + hdr.to_u64() + 12u64) ?? 0u32
+        let f = win32_rt_base.rd_u32_io(input_va + hdr.to_u64() + 16u64) ?? 0u32
         if p != 0u32 { mt_set_u32(mut state, mt_va, MF_MT_MPEG2_PROFILE, p, mut hr) }
         if l != 0u32 { mt_set_u32(mut state, mt_va, MF_MT_MPEG2_LEVEL, l, mut hr) }
         if f != 0u32 { mt_set_u32(mut state, mt_va, MF_MT_MPEG2_FLAGS, f, mut hr) }
@@ -412,7 +412,7 @@ pub fn mf_init_media_type_from_mpeg(
 
 priv fn build_vih2_bytes(
     mut state: MfplatCoreState, mt_va: u64, sub: Guid, stride_ov: Option<i32>
-) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let known = lookup_video_fmt(sub)
     let v = make_zero_vec(VIH2_SIZE.to_u64())
     let bi_off: u64 = 72u64
@@ -483,7 +483,7 @@ priv fn build_vih2_bytes(
 
 priv fn init_am_type_inner(
     mut state: MfplatCoreState, mt_va: u64, fmt_va: u64, out_va: u64, stride_ov: Option<i32>
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     if !can_write(state, out_va, AM_TYPE_SIZE) { return E_POINTER }
     let am = make_zero_vec(AM_TYPE_SIZE)
@@ -646,13 +646,13 @@ priv fn init_am_type_inner(
 /// `mfplat.dll!MFInitAMMediaTypeFromMFMediaType(pMFType, guidFormatBlockType, pAMType)`.
 pub fn mf_init_am_media_type_from_mf(
     mut state: MfplatCoreState, mt_va: u64, fmt_va: u64, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     init_am_type_inner(mut state, mt_va, fmt_va, out_va, .None)
 }
 
 priv fn make_am_type_inner(
     mut state: MfplatCoreState, mt_va: u64, fmt_va: u64, out_va: u64, stride_ov: Option<i32>
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     if !can_write(state, out_va, 8u64) { return E_POINTER }
     let _ = guest_wr_u64(out_va, 0u64)
@@ -666,13 +666,13 @@ priv fn make_am_type_inner(
 /// `mfplat.dll!MFCreateAMMediaTypeFromMFMediaType(pMFType, guidFormatBlockType, ppAMType)`.
 pub fn mf_create_am_media_type_from_mf(
     mut state: MfplatCoreState, mt_va: u64, fmt_va: u64, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     make_am_type_inner(mut state, mt_va, fmt_va, out_va, .None)
 }
 
 priv fn get_representation_local(
     mut state: MfplatCoreState, mt_va: u64, repr_va: u64, out_va: u64, stride_ov: Option<i32>, video_view: bool
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     if !can_write(state, out_va, 8u64) { return E_POINTER }
     let _ = guest_wr_u64(out_va, 0u64)
@@ -691,10 +691,10 @@ priv fn get_representation_local(
 
 priv fn free_representation_local(
     mut state: MfplatCoreState, repr_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if repr_va == 0u64 { return E_INVALIDARG }
     if can_read(state, repr_va, AM_TYPE_SIZE) {
-        let data_va = port_guest_mem.GuestMemSys.rd_u64(repr_va + 80u64)
+        let data_va = win32_rt_base.rd_u64_io(repr_va + 80u64) ?? 0u64
         if data_va != 0u64 { cotask_free(mut state, data_va) }
     }
     cotask_free(mut state, repr_va)
@@ -704,17 +704,17 @@ priv fn free_representation_local(
 /// `mfplat.dll!MFInitMediaTypeFromAMMediaType(pMFType, pAMType)`.
 pub fn mf_init_media_type_from_am(
     mut state: MfplatCoreState, mt_va: u64, input_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if mt_va == 0u64 || input_va == 0u64 { return E_INVALIDARG }
     if !can_read(state, input_va, AM_TYPE_SIZE) { return E_POINTER }
     let major = checked_read_guid(state, input_va) ?? GUID_ZERO
     let raw_sub = checked_read_guid(state, input_va + 16u64) ?? GUID_ZERO
-    let fixed = port_guest_mem.GuestMemSys.rd_u32(input_va + 32u64)
-    let temporal = port_guest_mem.GuestMemSys.rd_u32(input_va + 36u64)
-    let ssz = port_guest_mem.GuestMemSys.rd_u32(input_va + 40u64)
+    let fixed = win32_rt_base.rd_u32_io(input_va + 32u64) ?? 0u32
+    let temporal = win32_rt_base.rd_u32_io(input_va + 36u64) ?? 0u32
+    let ssz = win32_rt_base.rd_u32_io(input_va + 40u64) ?? 0u32
     let fmt = checked_read_guid(state, input_va + 44u64) ?? GUID_ZERO
-    let cb = port_guest_mem.GuestMemSys.rd_u32(input_va + 72u64)
-    let data_va = port_guest_mem.GuestMemSys.rd_u64(input_va + 80u64)
+    let cb = win32_rt_base.rd_u32_io(input_va + 72u64) ?? 0u32
+    let data_va = win32_rt_base.rd_u64_io(input_va + 80u64) ?? 0u64
     if cb > 0u32 && data_va == 0u64 { return E_INVALIDARG }
     let hr = call_com0(mut state, mt_va, 20u64)
     if hr < 0i32 { return hr }
@@ -762,7 +762,7 @@ pub fn mf_init_media_type_from_am(
 /// `mfplat.dll!MFCreateMediaTypeFromRepresentation(guidRepresentation, pvRepresentation, ppIMediaType)`.
 pub fn mf_create_media_type_from_repr(
     mut state: MfplatCoreState, repr_va: u64, data_va: u64, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let .Some(repr) = checked_read_guid(state, repr_va) else { return MF_E_UNSUPPORTED_REPRESENTATION }
     if repr != AM_MEDIA_TYPE_REPRESENTATION { return MF_E_UNSUPPORTED_REPRESENTATION }
     if out_va == 0u64 { return E_INVALIDARG }

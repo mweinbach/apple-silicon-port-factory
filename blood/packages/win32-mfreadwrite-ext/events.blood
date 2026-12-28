@@ -16,7 +16,7 @@ priv fn ms_alloc_listener(
     is_finalize: bool,
     stream_index: u64,
     finalize_sink_va: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     let cb_id = alloc_id(mut state)
     let .Some(face_va) = alloc_com_face(mut state, KIND_ASYNC_CALLBACK, cb_id, VT_ASYNC_CALLBACK_BASE) else {
         com_release(mut state, finalize_sink_va)
@@ -44,7 +44,7 @@ priv fn async_cb_add_ref(mut state: MfreadwriteExtState, cb_id: u32) -> u32 {
 priv fn async_cb_release(
     mut state: MfreadwriteExtState,
     cb_id: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     let .Some(cb) = state.callbacks.remove(cb_id) else { return 0u32 }
     if cb.refs > 1u32 {
         let next = cb.refs - 1u32
@@ -63,7 +63,7 @@ priv fn async_callback_dispatch(
     mut state: MfreadwriteExtState,
     slot: u32,
     a0: u64, a1: u64, a2: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     let .Some(face) = lookup_face(state, a0, KIND_ASYNC_CALLBACK) else {
         return match slot {
             1u32 | 2u32 => 0u64
@@ -118,7 +118,7 @@ priv fn ms_subscribe(
     mut state: MfreadwriteExtState,
     writer_id: u32,
     index: u64,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     let stream_sink = match state.ms_writers.get_view(writer_id) {
         .Some(w) if index < w.streams.len() => w.streams[index].sink
         _ => return .Err(MF_E_SHUTDOWN)
@@ -143,7 +143,7 @@ priv fn ms_handle_event(
     writer_id: u32,
     index: u64,
     result_va: u64,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     let stream_sink = match state.ms_writers.get_view(writer_id) {
         .Some(w) if index < w.streams.len() => w.streams[index].sink
         _ => return .Err(MF_E_SHUTDOWN)
@@ -174,7 +174,7 @@ priv fn ms_process_event(
     writer_id: u32,
     index: u64,
     event_va: u64,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     // IMFMediaEvent::GetType (33) and GetStatus (35).
     let kind = match com_get_u32_0(mut state, event_va, 33u64) {
         .Ok(k) => k
@@ -241,7 +241,7 @@ priv fn ms_drain_sync_events(
     mut state: MfreadwriteExtState,
     writer_id: u32,
     count: u64,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     for i in 0u64..count {
         let stream_sink = match state.ms_writers.get_view(writer_id) {
             .Some(w) if w.phase == .Finishing && w.remaining != 0u64 && i < w.streams.len() => w.streams[i].sink
@@ -276,7 +276,7 @@ priv fn ms_marker_received(
     index: u64,
     marker_id: u64,
     hr: i32,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     let .Some(w) = state.ms_writers.remove(writer_id) else { return .Ok(()) }
     if index >= w.streams.len() {
         state.ms_writers.insert(writer_id, move w)
@@ -323,7 +323,7 @@ priv fn ms_deliver_marker(
     timestamp: i64,
     has_action: bool,
     action: MediaSinkAction,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     let .Some(w) = state.ms_writers.remove(writer_id) else { return .Err(MF_E_SHUTDOWN) }
     let marker_id = w.next_marker
     w.next_marker = sat_add_u64(w.next_marker, 1u64)
@@ -395,7 +395,7 @@ priv fn ms_pump(
     mut state: MfreadwriteExtState,
     writer_id: u32,
     index: u64,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     let .Some(w0) = state.ms_writers.remove(writer_id) else { return .Err(MF_E_SHUTDOWN) }
     if w0.status < 0i32 {
         let st = w0.status
@@ -505,7 +505,7 @@ priv fn ms_pump(
 priv fn ms_finalize(
     mut state: MfreadwriteExtState,
     writer_id: u32,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     if ms_begin_mutation(mut state, writer_id) is .Err(hr) { return .Err(hr) }
     let .Some(w) = state.ms_writers.remove(writer_id) else { return .Err(MF_E_SHUTDOWN) }
     if ms_require_phase(w, .Writing) is .Err(hr) {
@@ -575,7 +575,7 @@ priv fn ms_finalize(
 priv fn ms_begin_finalize(
     mut state: MfreadwriteExtState,
     writer_id: u32,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     let (sink_va, has_callback) = match state.ms_writers.get_view(writer_id) {
         .Some(w) => (w.sink, w.callback != 0u64)
         .None => return .Err(MF_E_SHUTDOWN)
@@ -618,7 +618,7 @@ priv fn ms_fail(
     mut state: MfreadwriteExtState,
     writer_id: u32,
     hr: i32,
-) needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     let finalizing = false
     if state.ms_writers.remove(writer_id) is .Some(w) {
         if w.phase != .Completing && w.phase != .Finished {
@@ -636,7 +636,7 @@ priv fn ms_complete(
     mut state: MfreadwriteExtState,
     writer_id: u32,
     hr: i32,
-) needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     let .Some(w) = state.ms_writers.remove(writer_id) else { return }
     if w.phase != .Finishing {
         state.ms_writers.insert(writer_id, move w)

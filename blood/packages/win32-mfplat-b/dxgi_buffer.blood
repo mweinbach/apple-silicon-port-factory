@@ -118,7 +118,8 @@ priv fn dxgibuf_layout(bits: u64, pitch: i32, row_bytes: u32, height: u32, botto
 }
 
 priv fn dxgibuf_acquire_lock(base: u64) -> Result<(u64, i32, u64, u32, u32), i32> needs {
-    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease
+    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = MfplatBStateLease.take() else { return .Err(E_UNEXPECTED) }
     let .Some(e) = st.dxgi_bufs.remove(base) else {
@@ -216,7 +217,8 @@ priv fn dxgibuf_acquire_lock(base: u64) -> Result<(u64, i32, u64, u32, u32), i32
 }
 
 priv fn dxgibuf_release_lock(base: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease
+    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = MfplatBStateLease.take() else { return E_UNEXPECTED }
     let .Some(e) = st.dxgi_bufs.remove(base) else {
@@ -246,7 +248,7 @@ priv fn dxgibuf_release_lock(base: u64) -> i32 needs {
 
 priv fn dxgibuf_copy_to_2d_dest_unlocked(
     dest_2d: u64, src_va: u64, stride: i32, active: u32, height: u32
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease, win32_rt_base.GuestIo } {
     if height == 0u32 { return E_INVALIDARG }
     let sc = alloc_scratch_u(24u64)
     if sc == 0u64 { return E_OUTOFMEMORY }
@@ -284,7 +286,8 @@ priv fn dxgibuf_copy_to_2d_dest_unlocked(
 }
 
 priv fn dxgibuf_qi(base: u64, riid_va: u64, ppv_va: u64) -> MfplatBUnlockedResult needs {
-    port_guest_mem.GuestMemSys, MfplatBStateLease
+    port_guest_mem.GuestMemSys, MfplatBStateLease,
+    win32_rt_base.GuestIo
 } {
     if ppv_va == 0u64 { return .Handled(res_i32(E_POINTER)) }
     write_null_out(ppv_va)
@@ -315,7 +318,8 @@ priv fn dxgibuf_qi(base: u64, riid_va: u64, ppv_va: u64) -> MfplatBUnlockedResul
 }
 
 priv fn dxgibuf_release(base: u64) -> MfplatBUnlockedResult needs {
-    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease
+    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = MfplatBStateLease.take() else { return .StateUnavailable }
     let .Some(e) = st.dxgi_bufs.remove(base) else {
@@ -347,7 +351,8 @@ priv fn dxgibuf_release(base: u64) -> MfplatBUnlockedResult needs {
 }
 
 priv fn dxgibuf_query_resource(base: u64, iid: Guid, ppv_va: u64, req_unlocked: bool) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease
+    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = MfplatBStateLease.take() else { return E_UNEXPECTED }
     let res_va: Result<u64, i32> = match st.dxgi_bufs.get_view(base) {
@@ -369,7 +374,8 @@ priv fn dxgibuf_query_resource(base: u64, iid: Guid, ppv_va: u64, req_unlocked: 
 }
 
 priv fn dxgibuf_dispatch_unlocked(slot: u64, a: Win64Args) -> MfplatBUnlockedResult needs {
-    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease
+    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease,
+    win32_rt_base.GuestIo
 } {
     let (face, s, off): (u32, u64, u64) = if slot < VT_DXGIBUF_2D_BASE {
         (0u32, slot - VT_DXGIBUF_MEDIA_BASE, 0u64)
@@ -716,7 +722,7 @@ priv fn dxgibuf_dispatch_unlocked(slot: u64, a: Win64Args) -> MfplatBUnlockedRes
 
 priv fn mf_create_dxgi_surface_buffer_unlocked(
     riid_va: u64, surface_va: u64, subresource: u32, bottom_up_i: i32, pp_buffer: u64
-) -> MfplatBUnlockedResult needs { port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease } {
+) -> MfplatBUnlockedResult needs { port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease, win32_rt_base.GuestIo } {
     if pp_buffer == 0u64 { return .Handled(res_i32(E_POINTER)) }
     write_null_out(pp_buffer)
     let .Some(req_iid) = guest_read_guid(riid_va) else { return .Handled(res_i32(E_INVALIDARG)) }
@@ -739,7 +745,7 @@ priv fn mf_create_dxgi_surface_buffer_unlocked(
             com_release_unlocked(dxgi_surf); com_release_unlocked(queried)
             return .Handled(res_i32(E_OUTOFMEMORY))
         }
-        port_guest_mem.GuestMemSys.zero(sc, 24u64)
+        let _ = win32_rt_base.zero_io(sc, 24u64)
         let dhr = com_call_slot3_unlocked(dxgi_surf, 8u64, sc, 0u64, 0u64)
         let dw = guest_rd_u32(sc) ?? 0u32
         let dh = guest_rd_u32(sc + 4u64) ?? 0u32

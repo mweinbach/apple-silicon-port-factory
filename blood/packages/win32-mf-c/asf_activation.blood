@@ -52,7 +52,8 @@ priv fn asf_is_local_path(s: str) -> bool {
 }
 
 priv fn asf_capture_name(ptr: u64) -> Result<str, i32> needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let raw = match read_guest_wide_strict(ptr, 32_768u64, HRESULT_ERROR_INVALID_NAME) {
         .Ok(s) => s
@@ -76,7 +77,8 @@ priv fn asf_capture_name(ptr: u64) -> Result<str, i32> needs {
 }
 
 priv fn asf_dest_release_stream(mut state: MfCState, factory_va: u64, shutdown: bool) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     if factory_va == 0u64 { return S_OK }
     let slot: u64 = if shutdown { 34u64 } else { 35u64 }
@@ -89,7 +91,7 @@ priv fn asf_dest_open(
     is_streaming: bool,
     file_path: str,
     factory_va: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCHost, win32_rt_base.GuestIo } {
     if !is_streaming {
         let w = alloc_wide_z_str(mut state, file_path)
         if w == 0u64 { return .Err(E_OUTOFMEMORY) }
@@ -105,7 +107,7 @@ priv fn asf_dest_open(
     guest_write_guid_raw(scratch, IID_IMF_BYTE_STREAM)
     let args: [u64; 2] = [scratch, scratch + 16u64]
     let hr = com_call_hr(mut state, factory_va, 33u64, args)
-    let created = port_guest_mem.GuestMemSys.rd_u64(scratch + 16u64)
+    let created = win32_rt_base.rd_u64_io(scratch + 16u64) ?? 0u64
     priv_free(mut state, scratch)
     if hr < 0i32 { return .Err(hr) }
     if created == 0u64 { return .Err(E_UNEXPECTED) }
@@ -119,7 +121,8 @@ priv fn asf_dest_open(
 }
 
 priv fn asf_qi(mut state: MfCState, this_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     if ppv_va == 0u64 { return E_POINTER }
     write_null_out(ppv_va)
@@ -147,7 +150,8 @@ priv fn asf_add_ref(mut state: MfCState, this_va: u64) -> u32 {
 }
 
 priv fn asf_release(mut state: MfCState, this_va: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(entry) = state.asf_activations.remove(this_va) else { return 0u32 }
     if release_u32(entry.refs) is .Some(next) {
@@ -172,7 +176,7 @@ priv fn asf_activate_object(
     this_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     write_null_out(ppv_va)
     if !state.asf_activations.contains(this_va) { return E_INVALIDARG }
@@ -251,7 +255,8 @@ priv fn asf_activate_object(
 }
 
 priv fn asf_release_instance(mut state: MfCState, this_va: u64, shutdown: bool) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(entry) = state.asf_activations.remove(this_va) else { return E_INVALIDARG }
     if entry.phase == .Idle {
@@ -296,7 +301,7 @@ priv fn dispatch_asf_activate(
     mut state: MfCState,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCHost, win32_rt_base.GuestIo } {
     if slot == 0u64 { return hresult_to_rax(asf_qi(mut state, a.rcx, a.rdx, a.r8)) }
     if slot == 1u64 { return asf_add_ref(mut state, a.rcx).to_u64() }
     if slot == 2u64 { return asf_release(mut state, a.rcx).to_u64() }
@@ -319,7 +324,7 @@ priv fn asf_create_common(
     move dest: AsfDest,
     info_raw: u64,
     pp_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost, win32_rt_base.GuestIo } {
     let (qhr, info_va) = com_call_qi(mut state, info_raw, IID_IMF_ASF_CONTENT_INFO)
     if qhr < 0i32 || info_va == 0u64 {
         if dest is .Stream(f) { com_call_release(mut state, f) }
@@ -354,7 +359,7 @@ pub fn mf_create_asf_media_sink_activate(
     name_va: u64,
     info_va: u64,
     pp_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost, win32_rt_base.GuestIo } {
     if pp_out == 0u64 { return E_POINTER }
     write_null_out(pp_out)
     if name_va == 0u64 || info_va == 0u64 { return E_POINTER }
@@ -371,7 +376,7 @@ pub fn mf_create_asf_streaming_media_sink_activate(
     stream_act_va: u64,
     info_va: u64,
     pp_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost, win32_rt_base.GuestIo } {
     if pp_out == 0u64 { return E_POINTER }
     write_null_out(pp_out)
     if stream_act_va == 0u64 || info_va == 0u64 { return E_POINTER }

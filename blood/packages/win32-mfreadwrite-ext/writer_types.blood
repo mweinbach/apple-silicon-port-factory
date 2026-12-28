@@ -124,7 +124,7 @@ priv fn clone_parsed_media_type(mt: ParsedMediaType) -> ParsedMediaType {
 priv fn parse_media_type(
     mut state: MfreadwriteExtState,
     mt: u64,
-) -> Result<ParsedMediaType, i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> Result<ParsedMediaType, i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     let .Some(major) = attr_get_guid(mut state, mt, MF_MT_MAJOR_TYPE) else {
         return .Err(MF_E_INVALIDMEDIATYPE)
     }
@@ -181,7 +181,7 @@ priv fn parse_media_type(
 priv fn mp4_sink_track(
     mut state: MfreadwriteExtState,
     mt: u64,
-) -> Result<TrackFormat, i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> Result<TrackFormat, i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     let parsed = match parse_media_type(mut state, mt) {
         .Ok(p) => move p
         .Err(hr) => return .Err(hr)
@@ -364,7 +364,7 @@ priv fn copy_from_2d_buffer(
     h: u64,
     fmt: VideoInputFormat,
     buf_max_len: u64,
-) -> Result<(Vec<u8>, i32), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> Result<(Vec<u8>, i32), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     if w == 0u64 || h == 0u64 { return .Err(E_INVALIDARG) }
     let abs_pitch = abs_i32_u64(pitch)
     match fmt {
@@ -451,7 +451,7 @@ priv fn read_sample_payload(
     sample_va: u64,
     expected_video_dims: Option<(u32, u32, VideoInputFormat)>,
     default_stride: Option<i32>,
-) -> Result<SamplePayload, i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> Result<SamplePayload, i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     let pts_100ns = (com_get_u64_0(mut state, sample_va, 35u64).ok() ?? 0u64).cast_signed()
     let dur_100ns = (com_get_u64_0(mut state, sample_va, 37u64).ok() ?? 0u64).cast_signed()
     let is_keyframe = (attr_get_u32(mut state, sample_va, MF_SAMPLE_EXTENSION_CLEAN_POINT) ?? 0u32) != 0u32

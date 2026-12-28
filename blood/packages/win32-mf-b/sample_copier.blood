@@ -31,7 +31,8 @@ priv struct CopierEntry {
 }
 
 priv fn copier_finalize_if_dead(mut state: MfBState, idx: u64) needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     if !state.copiers[idx].alive { return }
     if state.copiers[idx].refs > 0u32 || state.copiers[idx].pin_count > 0u32 { return }
@@ -58,7 +59,7 @@ priv fn copier_return_type(
     fmt: CopierFormat,
     out_va: u64,
     missing_hr: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !writable_guest(state, out_va, 8u64) { return E_POINTER }
     if !fmt.valid { return missing_hr }
     let mt = match clone_media_type(mut state, fmt.media_type_va) {
@@ -73,7 +74,8 @@ priv fn copier_return_type(
 }
 
 priv fn copier_video_format(mut state: MfBState, mt_in: u64) -> Result<CopierFormat, i32> needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     let mt = match clone_media_type(mut state, mt_in) {
         .Ok(p) => p
@@ -129,7 +131,7 @@ priv fn copier_set_type(
     id: u32,
     mt_va: u64,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost, win32_rt_base.GuestIo } {
     if id != 0u32 { return MF_E_INVALIDSTREAMNUMBER }
     if (flags & (0xFFFF_FFFFu32 ^ MFT_SET_TYPE_TEST_ONLY)) != 0u32 { return E_INVALIDARG }
     state.copiers[idx].pin_count += 1u32
@@ -185,7 +187,8 @@ priv fn copier_set_type(
 }
 
 priv fn copier_copy_sample(mut state: MfBState, src: u64, dst: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     let source_buf = match com_read_ptr_slot(mut state, src, 41u64) {
         .Ok(b) => b
@@ -197,7 +200,7 @@ priv fn copier_copy_sample(mut state: MfBState, src: u64, dst: u64) -> i32 needs
         return E_OUTOFMEMORY
     }
     let ghr = com_call2(mut state, dst, 40u64, 0u64, sc)
-    let target_buf = port_guest_mem.GuestMemSys.rd_u64(sc)
+    let target_buf = win32_rt_base.rd_u64_io(sc) ?? 0u64
     priv_free(mut state, sc)
     if ghr < 0i32 || target_buf == 0u64 {
         com_call_release(mut state, source_buf)
@@ -241,7 +244,8 @@ priv fn copier_copy_sample(mut state: MfBState, src: u64, dst: u64) -> i32 needs
 }
 
 priv fn dispatch_copier(mut state: MfBState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(idx) = state.copier_by_va.lookup(a.rcx) else {
         return if slot == 1u64 || slot == 2u64 { 0u64 } else { hresult_to_rax(E_INVALIDARG) }
@@ -298,7 +302,7 @@ priv fn dispatch_copier(mut state: MfBState, slot: u64, a: Win64Args) -> u64 nee
             if a.r8 == 0u64 || !writable_guest(state, a.r8, 24u64) { return hresult_to_rax(E_POINTER) }
             let sz = if state.copiers[idx].input.valid { state.copiers[idx].input.size } else { 0u32 }
             let _ = guest_zero(a.r8, 24u64)
-            port_guest_mem.GuestMemSys.wr_u32(a.r8 + 12u64, sz)
+            let _ = win32_rt_base.wr_u32_io(a.r8 + 12u64, sz)
             hresult_to_rax(S_OK)
         }
         7u64 => { // GetOutputStreamInfo (12 bytes)
@@ -311,9 +315,9 @@ priv fn dispatch_copier(mut state: MfBState, slot: u64, a: Win64Args) -> u64 nee
             } else {
                 0u32
             }
-            port_guest_mem.GuestMemSys.wr_u32(a.r8, 0u32)
-            port_guest_mem.GuestMemSys.wr_u32(a.r8 + 4u64, sz)
-            port_guest_mem.GuestMemSys.wr_u32(a.r8 + 8u64, 0u32)
+            let _ = win32_rt_base.wr_u32_io(a.r8, 0u32)
+            let _ = win32_rt_base.wr_u32_io(a.r8 + 4u64, sz)
+            let _ = win32_rt_base.wr_u32_io(a.r8 + 8u64, 0u32)
             hresult_to_rax(S_OK)
         }
         8u64 => { // GetAttributes
@@ -418,10 +422,10 @@ priv fn dispatch_copier(mut state: MfBState, slot: u64, a: Win64Args) -> u64 nee
             if !writable_guest(state, bufs_va, 32u64) || !writable_guest(state, status_va, 4u64) {
                 return hresult_to_rax(E_POINTER)
             }
-            port_guest_mem.GuestMemSys.wr_u32(status_va, 0u32)
-            port_guest_mem.GuestMemSys.wr_u32(bufs_va + 16u64, 0u32) // dwStatus
-            port_guest_mem.GuestMemSys.wr_u64(bufs_va + 24u64, 0u64) // pEvents
-            let dest = port_guest_mem.GuestMemSys.rd_u64(bufs_va + 8u64) // pSample
+            let _ = win32_rt_base.wr_u32_io(status_va, 0u32)
+            let _ = win32_rt_base.wr_u32_io(bufs_va + 16u64, 0u32) // dwStatus
+            let _ = win32_rt_base.wr_u64_io(bufs_va + 24u64, 0u64) // pEvents
+            let dest = win32_rt_base.rd_u64_io(bufs_va + 8u64) ?? 0u64 // pSample
             if !state.copiers[idx].output.valid { return hresult_to_rax(MF_E_TRANSFORM_TYPE_NOT_SET) }
             let samp = state.copiers[idx].sample_va
             if dest == 0u64 && samp != 0u64 { return hresult_to_rax(E_INVALIDARG) }
@@ -442,7 +446,7 @@ priv fn dispatch_copier(mut state: MfBState, slot: u64, a: Win64Args) -> u64 nee
 pub fn mf_create_sample_copier_mft(
     mut state: MfBState,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     if !write_null_out(state, out_va) { return E_POINTER }
     let (ahr, attrs) = MfBHost.mf_create_attributes(1u32)

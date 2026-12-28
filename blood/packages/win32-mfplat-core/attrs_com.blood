@@ -78,7 +78,7 @@ priv fn alloc_attr_store(mut state: MfplatCoreState) -> u32 {
 
 priv fn attr_store_destroy(
     mut state: MfplatCoreState, idx: u32
-) needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let i = idx.to_u64()
     if i >= state.attr_stores.len() || !state.attr_stores[i].alive { return }
     state.attr_stores[i].alive = false
@@ -109,7 +109,7 @@ priv fn attr_get_dup(state: MfplatCoreState, idx: u32, key: Guid) -> Option<Attr
 
 priv fn attr_set_owned(
     mut state: MfplatCoreState, idx: u32, key: Guid, move val: AttrValue
-) needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let i = idx.to_u64()
     if i >= state.attr_stores.len() || !state.attr_stores[i].alive { return }
     let old_unk: u64 = 0u64
@@ -124,7 +124,7 @@ priv fn attr_set_owned(
 
 priv fn attr_clear_all(
     mut state: MfplatCoreState, idx: u32
-) needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let i = idx.to_u64()
     if i >= state.attr_stores.len() || !state.attr_stores[i].alive { return }
     let unks: Vec<u64> = Vec.new()
@@ -139,7 +139,7 @@ priv fn attr_clear_all(
 
 priv fn attr_delete_key(
     mut state: MfplatCoreState, idx: u32, key: Guid
-) needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let i = idx.to_u64()
     if i >= state.attr_stores.len() || !state.attr_stores[i].alive { return }
     let .Some(pos) = attr_find(state, idx, key) else { return }
@@ -153,41 +153,41 @@ priv fn attr_delete_key(
 // Read an MF-supported PROPVARIANT from guest memory.
 priv fn read_attr_propvariant(
     state: MfplatCoreState, pv_va: u64, allow_empty: bool
-) -> Result<Option<AttrValue>, i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> Result<Option<AttrValue>, i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if !can_read(state, pv_va, PROPVARIANT_SIZE) { return .Err(E_POINTER) }
-    let vt = port_guest_mem.GuestMemSys.rd_u16(pv_va)
+    let vt = win32_rt_base.rd_u16_io(pv_va) ?? 0u16
     match vt {
         0u16 => if allow_empty { .Ok(.None) } else { .Err(E_INVALIDARG) }
-        19u16 => .Ok(.Some(.U32(port_guest_mem.GuestMemSys.rd_u32(pv_va + 8u64))))
-        21u16 => .Ok(.Some(.U64(port_guest_mem.GuestMemSys.rd_u64(pv_va + 8u64))))
-        5u16 => .Ok(.Some(.DoubleBits(port_guest_mem.GuestMemSys.rd_u64(pv_va + 8u64))))
+        19u16 => .Ok(.Some(.U32(win32_rt_base.rd_u32_io(pv_va + 8u64) ?? 0u32)))
+        21u16 => .Ok(.Some(.U64(win32_rt_base.rd_u64_io(pv_va + 8u64) ?? 0u64)))
+        5u16 => .Ok(.Some(.DoubleBits(win32_rt_base.rd_u64_io(pv_va + 8u64) ?? 0u64)))
         72u16 => {
-            let p = port_guest_mem.GuestMemSys.rd_u64(pv_va + 8u64)
+            let p = win32_rt_base.rd_u64_io(pv_va + 8u64) ?? 0u64
             let .Some(g) = checked_read_guid(state, p) else { return .Err(E_POINTER) }
             .Ok(.Some(.Guid(g)))
         }
         31u16 => {
-            let p = port_guest_mem.GuestMemSys.rd_u64(pv_va + 8u64)
+            let p = win32_rt_base.rd_u64_io(pv_va + 8u64) ?? 0u64
             if p == 0u64 { return .Ok(.Some(.Str(Vec.new()))) }
             let .Ok(u) = read_wstr_units(state, p, MAX_ATTR_STR_UNITS) else { return .Err(E_POINTER) }
             .Ok(.Some(.Str(move u)))
         }
         4113u16 | 65u16 => {
-            let cb = port_guest_mem.GuestMemSys.rd_u32(pv_va + 8u64).to_u64()
-            let p = port_guest_mem.GuestMemSys.rd_u64(pv_va + 16u64)
+            let cb = (win32_rt_base.rd_u32_io(pv_va + 8u64) ?? 0u32).to_u64()
+            let p = win32_rt_base.rd_u64_io(pv_va + 16u64) ?? 0u64
             if cb == 0u64 { return .Ok(.Some(.Blob(Vec.new()))) }
             if cb > MAX_ATTR_BLOB_BYTES { return .Err(E_OUTOFMEMORY) }
             let .Some(b) = checked_read_vec(state, p, cb) else { return .Err(E_POINTER) }
             .Ok(.Some(.Blob(move b)))
         }
-        13u16 => .Ok(.Some(.Unknown(port_guest_mem.GuestMemSys.rd_u64(pv_va + 8u64))))
+        13u16 => .Ok(.Some(.Unknown(win32_rt_base.rd_u64_io(pv_va + 8u64) ?? 0u64)))
         _ => .Err(E_INVALIDARG)
     }
 }
 
 priv fn write_attr_propvariant(
     mut state: MfplatCoreState, pv_va: u64, v: AttrValue
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if !can_write(state, pv_va, PROPVARIANT_SIZE) { return E_POINTER }
     let _ = guest_zero(pv_va, PROPVARIANT_SIZE)
     match v {
@@ -248,44 +248,44 @@ priv fn write_attr_propvariant(
 /// Free out-of-line allocations inside an arbitrary 24-byte `PROPVARIANT` (local).
 priv fn clear_propvariant_local(
     mut state: MfplatCoreState, pv_va: u64
-) needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     clear_propvariant_depth(mut state, pv_va, 0u32)
 }
 
 priv fn clear_propvariant_depth(
     mut state: MfplatCoreState, pv_va: u64, depth: u32
-) needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if depth >= 16u32 || !can_write(state, pv_va, PROPVARIANT_SIZE) { return }
-    let vt = port_guest_mem.GuestMemSys.rd_u16(pv_va)
+    let vt = win32_rt_base.rd_u16_io(pv_va) ?? 0u16
     match vt {
         8u16 => {
-            let p = port_guest_mem.GuestMemSys.rd_u64(pv_va + 8u64)
+            let p = win32_rt_base.rd_u64_io(pv_va + 8u64) ?? 0u64
             let _ = guest_zero(pv_va, PROPVARIANT_SIZE)
             if p != 0u64 { bstr_free(mut state, p) }
         }
         30u16 | 31u16 | 72u16 => {
-            let p = port_guest_mem.GuestMemSys.rd_u64(pv_va + 8u64)
+            let p = win32_rt_base.rd_u64_io(pv_va + 8u64) ?? 0u64
             let _ = guest_zero(pv_va, PROPVARIANT_SIZE)
             if p != 0u64 { cotask_free(mut state, p) }
         }
         65u16 => {
-            let p = port_guest_mem.GuestMemSys.rd_u64(pv_va + 16u64)
+            let p = win32_rt_base.rd_u64_io(pv_va + 16u64) ?? 0u64
             let _ = guest_zero(pv_va, PROPVARIANT_SIZE)
             if p != 0u64 { cotask_free(mut state, p) }
         }
         9u16 | 13u16 => {
-            let p = port_guest_mem.GuestMemSys.rd_u64(pv_va + 8u64)
+            let p = win32_rt_base.rd_u64_io(pv_va + 8u64) ?? 0u64
             let _ = guest_zero(pv_va, PROPVARIANT_SIZE)
             if p != 0u64 { com_release(mut state, p) }
         }
         0x1041u16 => {
-            let cnt = port_guest_mem.GuestMemSys.rd_u32(pv_va + 8u64).to_u64()
-            let elems = port_guest_mem.GuestMemSys.rd_u64(pv_va + 16u64)
+            let cnt = (win32_rt_base.rd_u32_io(pv_va + 8u64) ?? 0u32).to_u64()
+            let elems = win32_rt_base.rd_u64_io(pv_va + 16u64) ?? 0u64
             let _ = guest_zero(pv_va, PROPVARIANT_SIZE)
             if elems != 0u64 {
                 for i in 0u64..cnt {
                     if can_read(state, elems + i * 16u64, 16u64) {
-                        let bp = port_guest_mem.GuestMemSys.rd_u64(elems + i * 16u64 + 8u64)
+                        let bp = win32_rt_base.rd_u64_io(elems + i * 16u64 + 8u64) ?? 0u64
                         if bp != 0u64 { cotask_free(mut state, bp) }
                     }
                 }
@@ -293,8 +293,8 @@ priv fn clear_propvariant_depth(
             }
         }
         0x100Cu16 => {
-            let cnt = port_guest_mem.GuestMemSys.rd_u32(pv_va + 8u64).to_u64()
-            let elems = port_guest_mem.GuestMemSys.rd_u64(pv_va + 16u64)
+            let cnt = (win32_rt_base.rd_u32_io(pv_va + 8u64) ?? 0u32).to_u64()
+            let elems = win32_rt_base.rd_u64_io(pv_va + 16u64) ?? 0u64
             let _ = guest_zero(pv_va, PROPVARIANT_SIZE)
             if elems != 0u64 {
                 for i in 0u64..cnt {
@@ -305,7 +305,7 @@ priv fn clear_propvariant_depth(
         }
         _ => {
             if (vt & VT_VECTOR) != 0u16 {
-                let elems = port_guest_mem.GuestMemSys.rd_u64(pv_va + 16u64)
+                let elems = win32_rt_base.rd_u64_io(pv_va + 16u64) ?? 0u64
                 let _ = guest_zero(pv_va, PROPVARIANT_SIZE)
                 if elems != 0u64 { cotask_free(mut state, elems) }
             } else {
@@ -317,7 +317,7 @@ priv fn clear_propvariant_depth(
 
 priv fn deep_copy_propvariant_bytes(
     mut state: MfplatCoreState, src_bytes: [u8]
-) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if src_bytes.len() < PROPVARIANT_SIZE { return .Err(E_INVALIDARG) }
     let vt = rd_u16_le(src_bytes, 0u64)
     let dst = make_zero_vec(PROPVARIANT_SIZE)
@@ -329,12 +329,12 @@ priv fn deep_copy_propvariant_bytes(
             let p = rd_u64_le(src_bytes, 8u64)
             if p == 0u64 { return .Ok(move dst) }
             if p < 4u64 || !can_read(state, p - 4u64, 4u64) { return .Err(E_POINTER) }
-            let cb = port_guest_mem.GuestMemSys.rd_u32(p - 4u64).to_u64()
+            let cb = (win32_rt_base.rd_u32_io(p - 4u64) ?? 0u32).to_u64()
             let cch = cb / 2u64
             if cch > MAX_ATTR_STR_UNITS { return .Err(E_OUTOFMEMORY) }
             if cb > 0u64 && !can_read(state, p, cb) { return .Err(E_POINTER) }
             let units: Vec<u16> = Vec.with_capacity(cch)
-            for i in 0u64..cch { units.push(port_guest_mem.GuestMemSys.rd_u16(p + i * 2u64)) }
+            for i in 0u64..cch { units.push(win32_rt_base.rd_u16_io(p + i * 2u64) ?? 0u16) }
             let dup = bstr_alloc_units(mut state, units.view_of())
             if dup == 0u64 { return .Err(E_OUTOFMEMORY) }
             wr_u64_le(mut dst, 8u64, dup)
@@ -401,7 +401,7 @@ priv fn deep_copy_propvariant_bytes(
 
 priv fn copy_vector_blob_bytes(
     mut state: MfplatCoreState, src_bytes: [u8]
-) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let count = rd_u32_le(src_bytes, 8u64).to_u64()
     let src_elems = rd_u64_le(src_bytes, 16u64)
     if count > 65_536u64 { return .Err(E_INVALIDARG) }
@@ -410,10 +410,10 @@ priv fn copy_vector_blob_bytes(
     let remaining: u64 = sat_sub64(16u64 * 1024u64 * 1024u64, arr_bytes)
     let payloads: Vec<Vec<u8>> = Vec.with_capacity(count)
     for i in 0u64..count {
-        let cb = port_guest_mem.GuestMemSys.rd_u32(src_elems + i * 16u64).to_u64()
+        let cb = (win32_rt_base.rd_u32_io(src_elems + i * 16u64) ?? 0u32).to_u64()
         if cb > remaining { return .Err(E_INVALIDARG) }
         remaining -= cb
-        let data = port_guest_mem.GuestMemSys.rd_u64(src_elems + i * 16u64 + 8u64)
+        let data = win32_rt_base.rd_u64_io(src_elems + i * 16u64 + 8u64) ?? 0u64
         if cb == 0u64 {
             payloads.push(Vec.new())
         } else {
@@ -451,14 +451,14 @@ priv fn copy_vector_blob_bytes(
 
 priv fn create_attributes_local(
     mut state: MfplatCoreState
-) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys } {
+) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let aidx = alloc_attr_store(mut state)
     create_com_object(mut state, OBJ_ATTRS, FACE_ATTRS, aidx, 0u32)
 }
 
 priv fn create_media_type_local(
     mut state: MfplatCoreState
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let aidx = alloc_attr_store(mut state)
     let bidx = state.media_types.len().to_u32()
     state.media_types.push(MediaTypeBody {
@@ -490,7 +490,7 @@ priv fn media_type_body_destroy(
 
 priv fn create_event_local(
     mut state: MfplatCoreState, met: u32, ext_guid: Guid, hr_status: i32, pv_va: u64
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let pv_raw: Vec<u8> = if pv_va == 0u64 {
         make_zero_vec(PROPVARIANT_SIZE)
     } else {
@@ -511,7 +511,7 @@ priv fn create_event_local(
 
 priv fn event_body_destroy(
     mut state: MfplatCoreState, bidx: u32
-) needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let i = bidx.to_u64()
     if i >= state.events.len() || !state.events[i].alive { return }
     state.events[i].alive = false
@@ -529,7 +529,7 @@ priv fn event_body_destroy(
 
 priv fn create_async_result_local(
     mut state: MfplatCoreState, obj_va: u64, cb_va: u64, st_va: u64
-) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if obj_va != 0u64 { com_add_ref(mut state, obj_va) }
     if cb_va != 0u64 { com_add_ref(mut state, cb_va) }
     if st_va != 0u64 { com_add_ref(mut state, st_va) }
@@ -550,7 +550,7 @@ priv fn create_async_result_local(
 
 priv fn async_result_body_destroy(
     mut state: MfplatCoreState, bidx: u32
-) needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let i = bidx.to_u64()
     if i >= state.async_results.len() || !state.async_results[i].alive { return }
     state.async_results[i].alive = false
@@ -571,7 +571,7 @@ priv fn async_result_body_destroy(
 
 priv fn qi_common_object(
     mut state: MfplatCoreState, oid: u32, riid_va: u64, ppv_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     zero_out_ptr(state, ppv_va)
     let .Some(iid) = checked_read_guid(state, riid_va) else { return E_POINTER }
@@ -654,7 +654,7 @@ priv fn qi_common_object(
 
 priv fn dispatch_attr_slot(
     mut state: MfplatCoreState, oid: u32, aidx: u32, slot: u64, a: Win64Args
-) -> MfplatCoreOutcome needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> MfplatCoreOutcome needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if slot == 0u64 { return res_i32(qi_common_object(mut state, oid, a.rdx, a.r8)) }
     if slot == 1u64 { return res_u32(own_add_ref(mut state, oid)) }
     if slot == 2u64 { return res_u32(own_release(mut state, oid)) }
@@ -666,7 +666,7 @@ priv fn dispatch_attr_slot(
 
 priv fn attr_dispatch_get(
     mut state: MfplatCoreState, aidx: u32, slot: u64, a: Win64Args
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if slot == 6u64 { return attr_compare_impl(mut state, aidx, a.rdx, a.u32(2u64), a.r9) }
     let .Some(key) = checked_read_guid(state, a.rdx) else { return E_POINTER }
     match slot {
@@ -850,7 +850,7 @@ priv fn attr_dispatch_get(
 
 priv fn attr_compare_impl(
     mut state: MfplatCoreState, aidx: u32, other_va: u64, match_type: u32, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if !can_write(state, out_va, 4u64) { return E_POINTER }
     let _ = guest_wr_u32(out_va, 0u32)
     if other_va == 0u64 { return E_POINTER }
@@ -863,7 +863,7 @@ priv fn attr_compare_impl(
         free_scratch(mut state, sc)
         return hr_c
     }
-    let their_cnt = port_guest_mem.GuestMemSys.rd_u32(sc)
+    let their_cnt = win32_rt_base.rd_u32_io(sc) ?? 0u32
     let check_ours = match_type == MF_ATTRIBUTES_MATCH_OUR_ITEMS
         || match_type == MF_ATTRIBUTES_MATCH_ALL_ITEMS
         || match_type == MF_ATTRIBUTES_MATCH_INTERSECTION
@@ -897,7 +897,7 @@ priv fn attr_compare_impl(
                 free_scratch(mut state, sc)
                 return hr_cmp
             }
-            if port_guest_mem.GuestMemSys.rd_u32(sc + 40u64) == 0u32 {
+            if (win32_rt_base.rd_u32_io(sc + 40u64) ?? 0u32) == 0u32 {
                 eq = false
                 break
             }
@@ -940,7 +940,7 @@ priv fn attr_compare_impl(
 
 priv fn attr_dispatch_set(
     mut state: MfplatCoreState, aidx: u32, slot: u64, a: Win64Args
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if slot == 20u64 {
         attr_clear_all(mut state, aidx)
         return S_OK
@@ -1035,7 +1035,7 @@ priv fn attr_dispatch_set(
 
 priv fn attr_copy_all_items_impl(
     mut state: MfplatCoreState, src_aidx: u32, dest_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if dest_va == 0u64 { return E_POINTER }
     // Snapshot entries first.
     let n = state.attr_stores[src_aidx.to_u64()].entries.len()
@@ -1070,7 +1070,7 @@ priv fn attr_copy_all_items_impl(
 
 priv fn dispatch_attrs_vt(
     mut state: MfplatCoreState, slot: u64, a: Win64Args, _expected_face: u32
-) -> MfplatCoreOutcome needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> MfplatCoreOutcome needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let .Some(fe) = lookup_face(state, a.rcx) else { return res_i32(E_INVALIDARG) }
     let aidx = state.objects[fe.obj_id.to_u64()].attr_idx
     dispatch_attr_slot(mut state, fe.obj_id, aidx, slot, a)
@@ -1078,7 +1078,7 @@ priv fn dispatch_attrs_vt(
 
 priv fn dispatch_mt_common(
     mut state: MfplatCoreState, oid: u32, slot: u64, a: Win64Args, video_view: bool
-) -> MfplatCoreOutcome needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> MfplatCoreOutcome needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let aidx = state.objects[oid.to_u64()].attr_idx
     if slot < 33u64 { return dispatch_attr_slot(mut state, oid, aidx, slot, a) }
     let hr = match slot {
@@ -1113,7 +1113,7 @@ priv fn dispatch_mt_common(
 
 priv fn mt_is_equal_impl(
     mut state: MfplatCoreState, aidx: u32, other_va: u64, pflags_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if !can_write(state, pflags_va, 4u64) { return E_POINTER }
     let _ = guest_wr_u32(pflags_va, 0u32)
     if other_va == 0u64 { return E_INVALIDARG }
@@ -1137,7 +1137,7 @@ priv fn mt_is_equal_impl(
     }
     let eq_all: u32 = 0u32
     let _ = attr_compare_impl(mut state, aidx, other_va, MF_ATTRIBUTES_MATCH_ALL_ITEMS, sc)
-    eq_all = port_guest_mem.GuestMemSys.rd_u32(sc)
+    eq_all = win32_rt_base.rd_u32_io(sc) ?? 0u32
     if eq_all != 0u32 {
         flags |= MF_MEDIATYPE_EQUAL_FORMAT_DATA | MF_MEDIATYPE_EQUAL_FORMAT_USER_DATA
     }
@@ -1149,14 +1149,14 @@ priv fn mt_is_equal_impl(
 
 priv fn dispatch_media_type_vt(
     mut state: MfplatCoreState, slot: u64, a: Win64Args
-) -> MfplatCoreOutcome needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> MfplatCoreOutcome needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let .Some(fe) = lookup_face(state, a.rcx) else { return res_i32(E_INVALIDARG) }
     dispatch_mt_common(mut state, fe.obj_id, slot, a, false)
 }
 
 priv fn dispatch_audio_mt_vt(
     mut state: MfplatCoreState, slot: u64, a: Win64Args
-) -> MfplatCoreOutcome needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> MfplatCoreOutcome needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let .Some(fe) = lookup_face(state, a.rcx) else { return res_i32(E_INVALIDARG) }
     if slot == 38u64 {
         return res_u64(format_view_get_borrowed(mut state, fe.obj_id, true))
@@ -1166,7 +1166,7 @@ priv fn dispatch_audio_mt_vt(
 
 priv fn dispatch_video_mt_vt(
     mut state: MfplatCoreState, slot: u64, a: Win64Args
-) -> MfplatCoreOutcome needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> MfplatCoreOutcome needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let .Some(fe) = lookup_face(state, a.rcx) else { return res_i32(E_INVALIDARG) }
     if slot == 38u64 {
         return res_u64(format_view_get_borrowed(mut state, fe.obj_id, false))
@@ -1181,7 +1181,7 @@ priv fn dispatch_video_mt_vt(
 
 priv fn dispatch_event_vt(
     mut state: MfplatCoreState, slot: u64, a: Win64Args
-) -> MfplatCoreOutcome needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> MfplatCoreOutcome needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let .Some(fe) = lookup_face(state, a.rcx) else { return res_i32(E_INVALIDARG) }
     let oid = fe.obj_id
     let aidx = state.objects[oid.to_u64()].attr_idx
@@ -1221,7 +1221,7 @@ priv fn dispatch_event_vt(
 
 priv fn dispatch_async_res_vt(
     mut state: MfplatCoreState, slot: u64, a: Win64Args
-) -> MfplatCoreOutcome needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> MfplatCoreOutcome needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let .Some(fe) = lookup_face(state, a.rcx) else {
         if slot == 1u64 || slot == 2u64 || slot == 7u64 { return res_u64(0u64) }
         return res_i32(E_INVALIDARG)

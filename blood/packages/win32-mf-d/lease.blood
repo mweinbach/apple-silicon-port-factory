@@ -25,7 +25,8 @@ pub enum MfDUnlockedResult {
 }
 
 priv fn invoke_target_unlocked(fn_va: u64, args: [u64]) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease,
+    win32_rt_base.GuestIo
 } {
     if is_com_vtable_va(fn_va) {
         let s_idx = (fn_va - COM_VTABLE_BASE) / DISPATCH_STRIDE
@@ -41,7 +42,7 @@ priv fn invoke_target_unlocked(fn_va: u64, args: [u64]) -> Option<u64> needs {
             MfDStateLease.put(move st)
             if p == 0u64 { return .None }
             for i in 0u64..n {
-                port_guest_mem.GuestMemSys.wr_u64(p + i * 8u64, args[4u64 + i])
+                let _ = win32_rt_base.wr_u64_io(p + i * 8u64, args[4u64 + i])
             }
             stack_va = p
         }
@@ -49,7 +50,7 @@ priv fn invoke_target_unlocked(fn_va: u64, args: [u64]) -> Option<u64> needs {
             rcx, rdx, r8, r9, stack_args_va: stack_va
             xmm0: 0u64, xmm1: 0u64, xmm2: 0u64, xmm3: 0u64
         }
-        let out: Option<u64> = match try_dispatch_unlocked(fn_va, a) {
+        let out: Option<u64> = match try_dispatch_unlocked_io(fn_va, a) {
             .Handled(v) => .Some(v)
             .StateUnavailable => .None
             .Fallback => {
@@ -76,7 +77,8 @@ priv fn invoke_target_unlocked(fn_va: u64, args: [u64]) -> Option<u64> needs {
 }
 
 priv fn com_call_release_unlocked(obj_va: u64) needs {
-    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease,
+    win32_rt_base.GuestIo
 } {
     if obj_va == 0u64 { return }
     let .Ok(fn_va) = com_method_hr(obj_va, 2u64) else { return }
@@ -84,7 +86,8 @@ priv fn com_call_release_unlocked(obj_va: u64) needs {
 }
 
 priv fn pmp_drop_lock_unlocked(w_opt: Option<MethodWatch>) needs {
-    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease,
+    win32_rt_base.GuestIo
 } {
     if w_opt is .Some(w) {
         if method_watch_target(w, 2u64) is .Ok(rel_fn) {
@@ -94,7 +97,8 @@ priv fn pmp_drop_lock_unlocked(w_opt: Option<MethodWatch>) needs {
 }
 
 priv fn pmp_release_unlocked(base: u64) -> MfDUnlockedResult needs {
-    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = MfDStateLease.take() else { return .StateUnavailable }
     if st.destroyed {
@@ -125,7 +129,8 @@ priv fn pmp_release_unlocked(base: u64) -> MfDUnlockedResult needs {
 }
 
 priv fn pmp_delegate_lock_unlocked(base: u64, slot: u64) -> MfDUnlockedResult needs {
-    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = MfDStateLease.take() else { return .StateUnavailable }
     if st.destroyed {
@@ -160,7 +165,7 @@ priv fn pmp_create_object_unlocked(
     stream_va: u64,
     iid_va: u64,
     out_va: u64,
-) -> MfDUnlockedResult needs { port_guest_mem.GuestMemSys, MfDHost, MfDStateLease } {
+) -> MfDUnlockedResult needs { port_guest_mem.GuestMemSys, MfDHost, MfDStateLease, win32_rt_base.GuestIo } {
     let .Some(st) = MfDStateLease.take() else { return .StateUnavailable }
     if st.destroyed {
         MfDStateLease.put(move st)
@@ -209,7 +214,7 @@ priv fn pmp_create_object_unlocked(
         return .StateUnavailable
     }
     let ok = writable_guest_ptr(st2, out_va) && MfDHost.span_generation(out_va, 8u64) == out_gen
-    if ok { port_guest_mem.GuestMemSys.wr_u64(out_va, result) }
+    if ok { let _ = win32_rt_base.wr_u64_io(out_va, result) }
     MfDStateLease.put(move st2)
     if !ok {
         com_call_release_unlocked(result)
@@ -219,7 +224,8 @@ priv fn pmp_create_object_unlocked(
 }
 
 priv fn pmp_shutdown_unlocked(base: u64) -> MfDUnlockedResult needs {
-    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = MfDStateLease.take() else { return .StateUnavailable }
     if st.destroyed {
@@ -247,7 +253,7 @@ priv fn mf_create_pmp_host_unlocked(
     server: u64,
     name_va: u64,
     out_va: u64,
-) -> MfDUnlockedResult needs { port_guest_mem.GuestMemSys, MfDHost, MfDStateLease } {
+) -> MfDUnlockedResult needs { port_guest_mem.GuestMemSys, MfDHost, MfDStateLease, win32_rt_base.GuestIo } {
     let .Some(st) = MfDStateLease.take() else { return .StateUnavailable }
     if st.destroyed {
         MfDStateLease.put(move st)
@@ -326,13 +332,14 @@ priv fn mf_create_pmp_host_unlocked(
         return .Handled(hr_rax(E_POINTER))
     }
     st2.pmp_hosts.insert(base, PmpHostObj { refs: 1u32, has_lock: true, lock_watch: .Some(move watch), queue: move queue })
-    port_guest_mem.GuestMemSys.wr_u64(out_va, base + 8u64)
+    let _ = win32_rt_base.wr_u64_io(out_va, base + 8u64)
     MfDStateLease.put(move st2)
     .Handled(hr_rax(S_OK))
 }
 
 priv fn pl_drop_prop_val_u(v: OwnedPropValue) needs {
-    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease,
+    win32_rt_base.GuestIo
 } {
     if v is .Com { ptr, watch, .. } {
         if ptr != 0u64 {
@@ -346,7 +353,8 @@ priv fn pl_drop_prop_val_u(v: OwnedPropValue) needs {
 }
 
 priv fn pl_release_u(base: u64) -> MfDUnlockedResult needs {
-    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = MfDStateLease.take() else { return .StateUnavailable }
     if st.destroyed { MfDStateLease.put(move st); return .Fallback }
@@ -380,7 +388,8 @@ priv fn pl_release_u(base: u64) -> MfDUnlockedResult needs {
 }
 
 priv fn pl_ps_get_value_u(base: u64, key_va: u64, out_va: u64) -> MfDUnlockedResult needs {
-    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = MfDStateLease.take() else { return .StateUnavailable }
     if st.destroyed { MfDStateLease.put(move st); return .Fallback }
@@ -391,7 +400,7 @@ priv fn pl_ps_get_value_u(base: u64, key_va: u64, out_va: u64) -> MfDUnlockedRes
     if !pl_readable(st, key_va, PROPERTYKEY_SIZE) {
         MfDStateLease.put(move st); return .Handled(hr_rax(E_POINTER))
     }
-    let tk = PropertyKey { fmtid: guest_read_guid_raw(key_va), pid: port_guest_mem.GuestMemSys.rd_u32(key_va + 16u64) }
+    let tk = PropertyKey { fmtid: guest_read_guid_raw(key_va), pid: win32_rt_base.rd_u32_io(key_va + 16u64) ?? 0u32 }
     if !pl_header_intact(st, base) {
         MfDStateLease.put(move st); return .Handled(hr_rax(E_INVALIDARG))
     }
@@ -420,8 +429,8 @@ priv fn pl_ps_get_value_u(base: u64, key_va: u64, out_va: u64) -> MfDUnlockedRes
             let ok = pl_writable(st2, out_va, PROPVARIANT_SIZE) && MfDHost.span_generation(out_va, PROPVARIANT_SIZE) == out_gen
             if ok {
                 let _ = guest_zero(out_va, PROPVARIANT_SIZE)
-                port_guest_mem.GuestMemSys.wr_u16(out_va, vt)
-                port_guest_mem.GuestMemSys.wr_u64(out_va + 8u64, ptr)
+                let _ = win32_rt_base.wr_u16_io(out_va, vt)
+                let _ = win32_rt_base.wr_u64_io(out_va + 8u64, ptr)
             }
             MfDStateLease.put(move st2)
             if !ok {
@@ -440,7 +449,7 @@ priv fn pl_ps_get_value_u(base: u64, key_va: u64, out_va: u64) -> MfDUnlockedRes
 
 priv fn pl_commit_prop(
     mut st: MfDState, base: u64, tk: PropertyKey, move nv: OwnedPropValue
-) -> (i32, Option<OwnedPropValue>) needs { port_guest_mem.GuestMemSys, MfDHost } {
+) -> (i32, Option<OwnedPropValue>) needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     if !pl_header_intact(st, base) { return (E_INVALIDARG, .Some(move nv)) }
     let .Some(obj) = st.cache_managers.remove(base) else { return (E_INVALIDARG, .Some(move nv)) }
     let replaced: Option<OwnedPropValue> = .None
@@ -464,14 +473,15 @@ priv fn pl_commit_prop(
 }
 
 priv fn pl_ps_set_value_u(base: u64, key_va: u64, pv_va: u64) -> MfDUnlockedResult needs {
-    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = MfDStateLease.take() else { return .StateUnavailable }
     if st.destroyed { MfDStateLease.put(move st); return .Fallback }
     if !pl_readable(st, key_va, PROPERTYKEY_SIZE) {
         MfDStateLease.put(move st); return .Handled(hr_rax(E_POINTER))
     }
-    let tk = PropertyKey { fmtid: guest_read_guid_raw(key_va), pid: port_guest_mem.GuestMemSys.rd_u32(key_va + 16u64) }
+    let tk = PropertyKey { fmtid: guest_read_guid_raw(key_va), pid: win32_rt_base.rd_u32_io(key_va + 16u64) ?? 0u32 }
     if !pl_header_intact(st, base) || !st.cache_managers.contains(base) {
         MfDStateLease.put(move st); return .Handled(hr_rax(E_INVALIDARG))
     }
@@ -515,7 +525,7 @@ priv fn pl_ps_set_value_u(base: u64, key_va: u64, pv_va: u64) -> MfDUnlockedResu
 
 priv fn proc_get_multi_svc_u(
     this: u64, guid_svc: u64, riid: u64, ppv: u64
-) -> MfDUnlockedResult needs { port_guest_mem.GuestMemSys, MfDHost, MfDStateLease } {
+) -> MfDUnlockedResult needs { port_guest_mem.GuestMemSys, MfDHost, MfDStateLease, win32_rt_base.GuestIo } {
     let .Some(st) = MfDStateLease.take() else { return .StateUnavailable }
     if st.destroyed { MfDStateLease.put(move st); return .Fallback }
     if !writable_guest_ptr(st, ppv) { MfDStateLease.put(move st); return .Handled(hr_rax(E_POINTER)) }
@@ -524,7 +534,7 @@ priv fn proc_get_multi_svc_u(
     let .Some(self_res) = proc_self_service_slot(svc, iid) else {
         MfDStateLease.put(move st); return .Fallback
     }
-    port_guest_mem.GuestMemSys.wr_u64(ppv, 0u64)
+    let _ = win32_rt_base.wr_u64_io(ppv, 0u64)
     let .Some(base) = proc_pin(mut st, this, PROC_IFACE_SERVICE) else {
         MfDStateLease.put(move st); return .Handled(hr_rax(E_INVALIDARG))
     }
@@ -581,7 +591,8 @@ priv fn proc_get_multi_svc_u(
 }
 
 priv fn proc_set_topology_u(this: u64, p_topology: u64) -> MfDUnlockedResult needs {
-    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = MfDStateLease.take() else { return .StateUnavailable }
     if st.destroyed { MfDStateLease.put(move st); return .Fallback }
@@ -615,11 +626,11 @@ priv fn proc_set_topology_u(this: u64, p_topology: u64) -> MfDUnlockedResult nee
 }
 
 /// Dispatch `MFCreatePMPHost` and re-entrant `CPMPHost` COM methods without
-/// holding `MfDState` across guest lock/server callbacks.
-pub fn try_dispatch_unlocked(
+/// holding `MfDState` across guest lock/server callbacks, using `GuestIo`.
+pub fn try_dispatch_unlocked_io(
     va: u64,
     a: Win64Args,
-) -> MfDUnlockedResult needs { port_guest_mem.GuestMemSys, MfDHost, MfDStateLease } {
+) -> MfDUnlockedResult needs { port_guest_mem.GuestMemSys, MfDHost, MfDStateLease, win32_rt_base.GuestIo } {
     if va == 0xFFFF_4000_36F0_0000u64 {
         return open_indexed_stream_u(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64))
     }
@@ -693,4 +704,15 @@ pub fn try_dispatch_unlocked(
         }
     }
     .Fallback
+}
+
+/// Dispatch `MFCreatePMPHost` and re-entrant `CPMPHost` COM methods without
+/// holding `MfDState` across guest lock/server callbacks.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> MfDUnlockedResult needs { port_guest_mem.GuestMemSys, MfDHost, MfDStateLease } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
+    }
 }

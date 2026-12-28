@@ -269,7 +269,7 @@ priv fn lpcm_hns_to_aligned_byte(
     }
 }
 
-priv fn lpcm_write_time_pv_i8(addr: u64, pos_hns: i64) needs { port_guest_mem.GuestMemSys } {
+priv fn lpcm_write_time_pv_i8(addr: u64, pos_hns: i64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_zero(addr, PROPVARIANT_SIZE)
     let _ = guest_wr_u16(addr, VT_I8)
     let _ = guest_wr_u64(addr + 8u64, pos_hns.cast_unsigned())
@@ -280,21 +280,24 @@ priv fn lpcm_write_time_pv_i8(addr: u64, pos_hns: i64) needs { port_guest_mem.Gu
 // ---------------------------------------------------------------------------
 
 priv fn lpcm_validate_cb(state: MfCState, cb_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     if cb_va == 0u64 || is_own_lpcm_or_ext_object(state, cb_va) { return E_INVALIDARG }
     match validate_com_slots(cb_va, 5u64) { .Ok(()) => S_OK, .Err(hr) => hr }
 }
 
 priv fn lpcm_validate_opt_unk(unk_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     if unk_va == 0u64 { return S_OK }
     match validate_com_slots(unk_va, 3u64) { .Ok(()) => S_OK, .Err(hr) => hr }
 }
 
 priv fn lpcm_query_byte_stream(mut state: MfCState, ptr: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     if ptr == 0u64 || is_own_lpcm_or_ext_object(state, ptr) { return .Err(E_INVALIDARG) }
     let (hr, bs_out) = com_call_qi(mut state, ptr, IID_IMF_BYTE_STREAM)
@@ -309,33 +312,36 @@ priv fn lpcm_query_byte_stream(mut state: MfCState, ptr: u64) -> Result<u64, i32
 }
 
 priv fn lpcm_bs_read_u32(mut state: MfCState, bs: u64, slot: u64) -> Result<u32, i32> needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let f = match com_method_hr(bs, slot) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
     let sc = priv_alloc_zero(mut state, 4u64)
     if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
     let r = invoke_target(mut state, f, [bs, sc]) ?? hresult_to_rax(E_FAIL)
     let hr = (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
-    let val = port_guest_mem.GuestMemSys.rd_u32(sc)
+    let val = win32_rt_base.rd_u32_io(sc) ?? 0u32
     priv_free(mut state, sc)
     if hr < 0i32 { .Err(hr) } else { .Ok(val) }
 }
 
 priv fn lpcm_bs_read_u64(mut state: MfCState, bs: u64, slot: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let f = match com_method_hr(bs, slot) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
     let sc = priv_alloc_zero(mut state, 8u64)
     if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
     let r = invoke_target(mut state, f, [bs, sc]) ?? hresult_to_rax(E_FAIL)
     let hr = (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
-    let val = port_guest_mem.GuestMemSys.rd_u64(sc)
+    let val = win32_rt_base.rd_u64_io(sc) ?? 0u64
     priv_free(mut state, sc)
     if hr < 0i32 { .Err(hr) } else { .Ok(val) }
 }
 
 priv fn lpcm_bs_set_position(mut state: MfCState, bs: u64, pos: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let f = match com_method_hr(bs, 7u64) { .Ok(v) => v, .Err(hr) => return hr }
     let r = invoke_target(mut state, f, [bs, pos]) ?? hresult_to_rax(E_FAIL)
@@ -343,7 +349,8 @@ priv fn lpcm_bs_set_position(mut state: MfCState, bs: u64, pos: u64) -> i32 need
 }
 
 priv fn lpcm_bs_read_content_type(mut state: MfCState, bs: u64) -> Result<str, i32> needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let (qhr, attr_va) = com_call_qi(mut state, bs, IID_IMF_ATTRIBUTES)
     if qhr < 0i32 { return .Err(qhr) }
@@ -363,7 +370,7 @@ priv fn lpcm_bs_read_content_type(mut state: MfCState, bs: u64) -> Result<str, i
     guest_write_guid_raw(sc, MF_BYTESTREAM_CONTENT_TYPE)
     let r1 = invoke_target(mut state, len_fn, [attr_va, sc, sc + 16u64]) ?? hresult_to_rax(E_FAIL)
     let hr1 = (r1 & 0xFFFF_FFFFu64).to_u32().cast_signed()
-    let cch = port_guest_mem.GuestMemSys.rd_u32(sc + 16u64).to_u64()
+    let cch = (win32_rt_base.rd_u32_io(sc + 16u64) ?? 0u32).to_u64()
     if hr1 < 0i32 {
         priv_free(mut state, sc)
         com_call_release(mut state, attr_va)
@@ -395,7 +402,7 @@ priv fn lpcm_bs_read_content_type(mut state: MfCState, bs: u64) -> Result<str, i
     }
     let r2 = invoke_target(mut state, get_fn, [attr_va, sc, buf, cch + 1u64, sc + 20u64]) ?? hresult_to_rax(E_FAIL)
     let hr2 = (r2 & 0xFFFF_FFFFu64).to_u32().cast_signed()
-    let written = port_guest_mem.GuestMemSys.rd_u32(sc + 20u64).to_u64()
+    let written = (win32_rt_base.rd_u32_io(sc + 20u64) ?? 0u32).to_u64()
     priv_free(mut state, sc)
     com_call_release(mut state, attr_va)
     if hr2 < 0i32 {
@@ -405,7 +412,7 @@ priv fn lpcm_bs_read_content_type(mut state: MfCState, bs: u64) -> Result<str, i
     let actual = min_u64(written, cch)
     let raw_bytes: Vec<u8> = Vec.with_capacity(actual * 2u64)
     for i in 0u64..actual {
-        let u = port_guest_mem.GuestMemSys.rd_u16(buf + i * 2u64)
+        let u = win32_rt_base.rd_u16_io(buf + i * 2u64) ?? 0u16
         if u == 0u16 { break }
         raw_bytes.push((u & 0xFFu16).to_u8())
         raw_bytes.push((u >> 8u16).to_u8())
@@ -418,7 +425,8 @@ priv fn lpcm_bs_read_content_type(mut state: MfCState, bs: u64) -> Result<str, i
 }
 
 priv fn lpcm_set_attr_u32(mut state: MfCState, obj: u64, key: Guid, val: u32) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let sc = priv_alloc_zero(mut state, 16u64)
     if sc == 0u64 { return E_OUTOFMEMORY }
@@ -429,7 +437,8 @@ priv fn lpcm_set_attr_u32(mut state: MfCState, obj: u64, key: Guid, val: u32) ->
 }
 
 priv fn lpcm_set_attr_u64(mut state: MfCState, obj: u64, key: Guid, val: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let sc = priv_alloc_zero(mut state, 16u64)
     if sc == 0u64 { return E_OUTOFMEMORY }
@@ -440,7 +449,8 @@ priv fn lpcm_set_attr_u64(mut state: MfCState, obj: u64, key: Guid, val: u64) ->
 }
 
 priv fn lpcm_set_attr_str(mut state: MfCState, obj: u64, key: Guid, val: str) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let sc = priv_alloc_zero(mut state, 16u64)
     let w = alloc_wide_z_str(mut state, val)
@@ -459,7 +469,7 @@ priv fn lpcm_set_attr_str(mut state: MfCState, obj: u64, key: Guid, val: str) ->
 priv fn lpcm_cleanup_open(
     mut state: MfCState,
     bs: u64, mt: u64, sd: u64, h: u64, pd: u64, ev: u64, sev: u64,
-) needs { port_guest_mem.GuestMemSys, MfCHost } {
+) needs { port_guest_mem.GuestMemSys, MfCHost, win32_rt_base.GuestIo } {
     com_call_release(mut state, sev)
     com_call_release(mut state, ev)
     com_call_release(mut state, pd)
@@ -470,7 +480,8 @@ priv fn lpcm_cleanup_open(
 }
 
 priv fn lpcm_open_source(mut state: MfCState, bs_va: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let caps = match lpcm_bs_read_u32(mut state, bs_va, 3u64) {
         .Ok(c) => c
@@ -535,7 +546,7 @@ priv fn lpcm_open_source(mut state: MfCState, bs_va: u64) -> Result<u64, i32> ne
         return .Err(E_OUTOFMEMORY)
     }
     let hhr = com_call_hr(mut state, sd_va, 34u64, [sc])
-    let h_va = port_guest_mem.GuestMemSys.rd_u64(sc)
+    let h_va = win32_rt_base.rd_u64_io(sc) ?? 0u64
     priv_free(mut state, sc)
     if hhr < 0i32 || h_va == 0u64 {
         lpcm_cleanup_open(mut state, bs_va, mt_va, sd_va, h_va, 0u64, 0u64, 0u64)
@@ -627,7 +638,8 @@ priv fn lpcm_open_source(mut state: MfCState, bs_va: u64) -> Result<u64, i32> ne
 // ---------------------------------------------------------------------------
 
 priv fn lpcm_source_intact(state: MfCState, base: u64) -> bool needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     header_intact(base, [
         state.vtables.lpcm_source,
@@ -638,7 +650,8 @@ priv fn lpcm_source_intact(state: MfCState, base: u64) -> bool needs {
 }
 
 priv fn lpcm_source_pin_base(state: MfCState, this_va: u64, slot: u64) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(base) = base_from_iface(this_va, slot * 8u64) else { return .None }
     let .Some(s) = state.lpcm_sources.get_view(base) else { return .None }
@@ -647,7 +660,8 @@ priv fn lpcm_source_pin_base(state: MfCState, this_va: u64, slot: u64) -> Option
 }
 
 priv fn lpcm_source_add_ref_base(mut state: MfCState, base: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     if base == 0u64 || !lpcm_source_intact(state, base) { return 0u32 }
     let .Some(s) = state.lpcm_sources.remove(base) else { return 0u32 }
@@ -665,7 +679,8 @@ priv fn lpcm_source_add_ref_base(mut state: MfCState, base: u64) -> u32 needs {
 }
 
 priv fn lpcm_source_release_base(mut state: MfCState, base: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     if base == 0u64 || !lpcm_source_intact(state, base) { return 0u32 }
     let .Some(s) = state.lpcm_sources.remove(base) else { return 0u32 }
@@ -689,7 +704,8 @@ priv fn lpcm_source_release_base(mut state: MfCState, base: u64) -> u32 needs {
 }
 
 priv fn lpcm_source_qi(mut state: MfCState, this_va: u64, slot: u64, riid_va: u64, ppv_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     if ppv_va == 0u64 || !writable_guest_span(state, ppv_va, 8u64) { return E_POINTER }
     let iid = match read_guest_guid(riid_va) {
@@ -718,7 +734,8 @@ priv fn lpcm_source_qi(mut state: MfCState, this_va: u64, slot: u64, riid_va: u6
 }
 
 priv fn lpcm_forget_completion(mut state: MfCState, result_va: u64) needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     if state.lpcm_completions.remove(result_va) is .Some(c) {
         if c.source_va != 0u64 {
@@ -733,7 +750,8 @@ priv fn lpcm_forget_completion(mut state: MfCState, result_va: u64) needs {
 // ---------------------------------------------------------------------------
 
 priv fn lpcm_plugin_begin_create_object(mut state: MfCState, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let this_va = a.rcx
     let bs_va = a.rdx
@@ -857,7 +875,8 @@ priv fn lpcm_plugin_begin_create_object(mut state: MfCState, a: Win64Args) -> i3
 }
 
 priv fn lpcm_plugin_end_create_object(mut state: MfCState, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let this_va = a.rcx
     let res_va = a.rdx
@@ -899,7 +918,8 @@ priv fn lpcm_plugin_end_create_object(mut state: MfCState, a: Win64Args) -> i32 
 }
 
 priv fn dispatch_lpcm_plugin(mut state: MfCState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => {
@@ -958,7 +978,7 @@ pub fn mf_create_lpcm_byte_stream_plugin(
     mut state: MfCState,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_INVALIDARG }
     if !writable_guest_span(state, ppv_va, 8u64) { return E_POINTER }
     let iid = match read_guest_guid(riid_va) {

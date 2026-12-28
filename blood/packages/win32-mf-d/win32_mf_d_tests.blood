@@ -65,7 +65,7 @@ priv fn t_alloc(mut st: MfDState, n: u64) -> u64 needs { port_guest_mem.GuestMem
     p
 }
 
-priv fn t_wide(mut st: MfDState, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_wide(mut st: MfDState, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Ok(p) = alloc_priv_wide_str(mut st, s) else {
         assert(false)
         return 0u64
@@ -85,7 +85,7 @@ priv fn t_read_wide(ptr: u64) -> str needs { port_guest_mem.GuestMemSys } {
     decode_utf16_lossy(units.view_of())
 }
 
-priv fn t_guid(mut st: MfDState, g: Guid) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_guid(mut st: MfDState, g: Guid) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = t_alloc(mut st, 16u64)
     guest_write_guid_raw(p, g)
     p
@@ -138,7 +138,8 @@ priv fn t_call(mut st: MfDState, name: str, a: Win64Args) -> i32 needs {
 }
 
 priv fn t_vcall(mut st: MfDState, obj: u64, slot: u64, extra: [u64]) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo,
 } {
     let raw = com_call_raw(mut st, obj, slot, extra)
     if raw.is_none() { return -0x7FFF_0000 }
@@ -146,7 +147,8 @@ priv fn t_vcall(mut st: MfDState, obj: u64, slot: u64, extra: [u64]) -> i32 need
 }
 
 priv fn t_vcall_u32(mut st: MfDState, obj: u64, slot: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo,
 } {
     let empty: [u64; 0] = []
     let .Some(v) = com_call_raw(mut st, obj, slot, empty) else {
@@ -157,7 +159,7 @@ priv fn t_vcall_u32(mut st: MfDState, obj: u64, slot: u64) -> u32 needs {
 }
 
 // Up to 5 (Guid, u64) attrs live at obj + 0x80 (each 24 bytes: +0 Guid, +16 val).
-priv fn t_attr_set(obj: u64, key: Guid, val: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn t_attr_set(obj: u64, key: Guid, val: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     for i in 0u64..5u64 {
         let p = obj + 0x80u64 + i * 24u64
         let g = guest_read_guid_raw(p)
@@ -169,7 +171,7 @@ priv fn t_attr_set(obj: u64, key: Guid, val: u64) needs { port_guest_mem.GuestMe
     }
 }
 
-priv fn t_attr_get(obj: u64, key: Guid) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+priv fn t_attr_get(obj: u64, key: Guid) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     for i in 0u64..5u64 {
         let p = obj + 0x80u64 + i * 24u64
         let g = guest_read_guid_raw(p)
@@ -179,7 +181,7 @@ priv fn t_attr_get(obj: u64, key: Guid) -> Option<u64> needs { port_guest_mem.Gu
 }
 
 // Separate 2 GUID-valued attrs (major/subtype/container) at obj + 0x48 (32 bytes each).
-priv fn t_gattr_set(obj: u64, key: Guid, val: Guid) needs { port_guest_mem.GuestMemSys } {
+priv fn t_gattr_set(obj: u64, key: Guid, val: Guid) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if key == MF_MT_MAJOR_TYPE || key == MF_TRANSCODE_CONTAINERTYPE {
         guest_write_guid_raw(obj + 0x48u64, val)
     } else if key == MF_MT_SUBTYPE {
@@ -189,7 +191,7 @@ priv fn t_gattr_set(obj: u64, key: Guid, val: Guid) needs { port_guest_mem.Guest
     }
 }
 
-priv fn t_gattr_get(obj: u64, key: Guid) -> Option<Guid> needs { port_guest_mem.GuestMemSys } {
+priv fn t_gattr_get(obj: u64, key: Guid) -> Option<Guid> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let g = if key == MF_MT_MAJOR_TYPE || key == MF_TRANSCODE_CONTAINERTYPE {
         guest_read_guid_raw(obj + 0x48u64)
     } else if key == MF_MT_SUBTYPE {
@@ -231,7 +233,8 @@ priv fn t_eq_pop(eq: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
 }
 
 priv fn t_dispatch_mock(cfg: u64, obj: u64, slot: u64, args: [u64], xmm: [u64; 4]) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo,
 } {
     let kind = t_rd(obj, 0x08u64)
     let a1 = if args.len() > 1u64 { args[1u64] } else { 0u64 }
@@ -665,7 +668,7 @@ priv fn t_dispatch_mock(cfg: u64, obj: u64, slot: u64, args: [u64], xmm: [u64; 4
     0u64
 }
 
-priv layer MockMfHost(cfg: u64): MfDHost needs { port_guest_mem.GuestMemSys } {
+priv layer MockMfHost(cfg: u64): MfDHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
         is_valid_guest_span(addr, len) && addr != T_BAD_VA
     }
@@ -891,7 +894,7 @@ test "lifecycle destroy idempotent and fail closed unavailable host" { provide {
 // 2. Simple helpers (6 exports)
 // ---------------------------------------------------------------------------
 
-test "simple helpers rdp mth protected seg offset mime and schemes" { provide { port_guest_mem.GuestMemSys } {
+test "simple helpers rdp mth protected seg offset mime and schemes" { provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
     let st = new()
     let cfg = t_make_cfg(mut st)
     provide { MockMfHost(cfg) } {
@@ -977,7 +980,7 @@ test "simple helpers rdp mth protected seg offset mime and schemes" { provide { 
 // 3. media73 property helpers (4 exports; MFReadSequencerSegmentOffset above)
 // ---------------------------------------------------------------------------
 
-test "media73 copy extract append and convert propvariant" { provide { port_guest_mem.GuestMemSys } {
+test "media73 copy extract append and convert propvariant" { provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
     let st = new()
     let cfg = t_make_cfg(mut st)
     provide { MockMfHost(cfg) } {
@@ -1064,7 +1067,7 @@ test "media73 copy extract append and convert propvariant" { provide { port_gues
 // 4. topo_loader (4 exports) & transcode (3 exports)
 // ---------------------------------------------------------------------------
 
-test "topo loader and transcode exports" { provide { port_guest_mem.GuestMemSys } {
+test "topo loader and transcode exports" { provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
     let st = new()
     let cfg = t_make_cfg(mut st)
     provide { MockMfHost(cfg) } {
@@ -1154,7 +1157,7 @@ test "topo loader and transcode exports" { provide { port_guest_mem.GuestMemSys 
 // 5. PMPHost, CacheManager, and SAMIByteStreamPlugin (3 exports)
 // ---------------------------------------------------------------------------
 
-test "pmp host validation lock delegation and shutdown" { provide { port_guest_mem.GuestMemSys } {
+test "pmp host validation lock delegation and shutdown" { provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
     let st = new()
     let cfg = t_make_cfg(mut st)
     provide { MockMfHost(cfg) } {
@@ -1200,7 +1203,7 @@ test "pmp host validation lock delegation and shutdown" { provide { port_guest_m
     st.destroy()
 } }
 
-test "cache manager url normalization complete playlist and property store" { provide { port_guest_mem.GuestMemSys } {
+test "cache manager url normalization complete playlist and property store" { provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
     let st = new()
     let cfg = t_make_cfg(mut st)
     provide { MockMfHost(cfg) } {
@@ -1258,7 +1261,7 @@ test "cache manager url normalization complete playlist and property store" { pr
     st.destroy()
 } }
 
-test "sami byte stream plugin open style and sample lifecycle" { provide { port_guest_mem.GuestMemSys } {
+test "sami byte stream plugin open style and sample lifecycle" { provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
     let st = new()
     let cfg = t_make_cfg(mut st)
     provide { MockMfHost(cfg) } {
@@ -1314,7 +1317,7 @@ test "sami byte stream plugin open style and sample lifecycle" { provide { port_
 // 6. MFCreateMediaProcessor (full 5-iface + stream lifecycle + xmm2 rates)
 // ---------------------------------------------------------------------------
 
-test "media processor qi topology start sample rate xmm2 attrs and shutdown" { provide { port_guest_mem.GuestMemSys } {
+test "media processor qi topology start sample rate xmm2 attrs and shutdown" { provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
     let st = new()
     let cfg = t_make_cfg(mut st)
     t_wr(cfg, 0x18u64, 1u64) // active rtworkq generation

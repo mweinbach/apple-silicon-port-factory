@@ -80,7 +80,7 @@ priv fn is_invalid_mf_filename(name: str) -> bool {
 
 priv fn snapshot_mf_filename(
     state: MfplatCoreState, path_va: u64
-) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if path_va == 0u64 { return .Err(E_POINTER) }
     match read_wstr_lossy(state, path_va, 32_768u64) {
         .Ok(s) => .Ok(move s)
@@ -112,7 +112,7 @@ priv fn bs_create_object(
     origin_units: Option<Vec<u16>>,
     has_modified: bool,
     modified_ft: u64
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let aidx = alloc_attr_store(mut state)
     if origin_units is .Some(u) {
         attr_set_owned(mut state, aidx, MF_BYTESTREAM_ORIGIN_NAME, .Str(clone_u16_vec(u.view_of())))
@@ -150,7 +150,7 @@ priv fn bs_create_object(
 
 priv fn bs_open_file_inner(
     mut state: MfplatCoreState, access: u32, mode: u32, flags: u32, name: str, temporary: bool
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let desired: u32 = match access {
         1u32 => GENERIC_READ
         2u32 => GENERIC_WRITE
@@ -206,7 +206,7 @@ priv fn bs_open_file_inner(
 
 priv fn byte_stream_body_destroy(
     mut state: MfplatCoreState, bidx: u32
-) needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let i = bidx.to_u64()
     if i >= state.byte_streams.len() || !state.byte_streams[i].alive { return }
     state.byte_streams[i].alive = false
@@ -223,7 +223,7 @@ priv fn byte_stream_body_destroy(
 
 priv fn bs_stat_inner(
     mut state: MfplatCoreState, stm_va: u64, no_name: bool
-) -> Result<(Option<Vec<u16>>, u64, u32), i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> Result<(Option<Vec<u16>>, u64, u32), i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let sc = alloc_scratch(mut state, 80u64)
     if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
     let hr = call_com2(mut state, stm_va, 12u64, sc, if no_name { 1u64 } else { 0u64 })
@@ -253,7 +253,7 @@ priv fn bs_is_open(state: MfplatCoreState, bidx: u64) -> bool {
 
 priv fn bs_get_len(
     mut state: MfplatCoreState, bidx: u64
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if !bs_is_open(state, bidx) { return .Err(MF_E_INVALIDREQUEST) }
     if state.byte_streams[bidx].is_file {
         match MfplatCoreHost.file_len(state.byte_streams[bidx].file_handle) {
@@ -275,7 +275,7 @@ priv fn bs_get_len(
 priv fn bs_transfer(
     mut state: MfplatCoreState, bidx: u64, has_epoch: bool, expected_epoch: u64,
     is_write: bool, data_va: u64, size: u32
-) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if data_va == 0u64 && size != 0u32 { return .Err(E_INVALIDARG) }
     if size != 0u32 && !can_access(state, data_va, size.to_u64(), !is_write) { return .Err(E_POINTER) }
     if !state.byte_streams[bidx].alive { return .Err(MF_E_INVALIDREQUEST) }
@@ -387,7 +387,7 @@ priv fn bs_queue_file_op(
     cb_va: u64,
     st_va: u64,
     cookie_out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if cb_va == 0u64 { return E_INVALIDARG }
     if cookie_out_va != 0u64 && !can_write(state, cookie_out_va, 8u64) { return E_POINTER }
     let .Some((ar_oid, ar_va)) = create_async_result_local(mut state, owner_va, cb_va, st_va) else {
@@ -420,7 +420,7 @@ priv fn bs_find_file_op(state: MfplatCoreState, result_va: u64) -> Option<u64> {
 
 priv fn async_file_op_drop(
     mut state: MfplatCoreState, op_idx: u32
-) needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let i = op_idx.to_u64()
     if i >= state.async_file_ops.len() || !state.async_file_ops[i].alive { return }
     state.async_file_ops[i].alive = false
@@ -431,13 +431,13 @@ priv fn async_file_op_drop(
 
 priv fn file_op_run(
     mut state: MfplatCoreState, op_idx: u32
-) needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let _ = file_op_run_inner(mut state, op_idx, true)
 }
 
 priv fn file_op_run_inner(
     mut state: MfplatCoreState, op_idx: u32, invoke_now: bool
-) -> u64 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let i = op_idx.to_u64()
     if i >= state.async_file_ops.len() || !state.async_file_ops[i].alive { return 1u64 }
     let res_va = state.async_file_ops[i].result_va
@@ -500,7 +500,7 @@ priv fn file_op_run_inner(
 /// thread to invoke and release after leaving slot `0x37`.
 pub fn pump_async_op_detached(
     mut state: MfplatCoreState
-) -> u64 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if state.destroyed || state.pending_ops.is_empty() { return 0u64 }
     let entry = state.pending_ops[0u64]
     let _ = try { state.pending_ops.remove(0u64)? } catch { NotFound => entry }
@@ -518,7 +518,7 @@ pub fn pump_async_op_detached(
 /// Returns `true` if one operation was popped and processed.
 pub fn pump_async_op(
     mut state: MfplatCoreState
-) -> bool needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if state.destroyed || state.pending_ops.is_empty() { return false }
     let entry = state.pending_ops[0u64]
     let _ = try { state.pending_ops.remove(0u64)? } catch { NotFound => entry }
@@ -533,7 +533,7 @@ pub fn pump_async_op(
 priv fn bs_begin_transfer(
     mut state: MfplatCoreState, this_va: u64, bidx: u32, is_write: bool,
     data_va: u64, size: u32, cb_va: u64, st_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if cb_va == 0u64 || (data_va == 0u64 && size != 0u32) { return E_INVALIDARG }
     if !bs_is_open(state, bidx.to_u64()) { return MF_E_INVALIDREQUEST }
     let epoch = state.byte_streams[bidx.to_u64()].epoch
@@ -548,7 +548,7 @@ priv fn bs_begin_transfer(
 
 priv fn bs_end_transfer(
     mut state: MfplatCoreState, this_va: u64, is_write: bool, result_va: u64, count_out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if count_out_va == 0u64 || !can_write(state, count_out_va, 4u64) { return E_INVALIDARG }
     let .Some(oi) = bs_find_file_op(state, result_va) else { return E_INVALIDARG }
     if state.async_file_ops[oi].is_open
@@ -566,7 +566,7 @@ priv fn bs_end_transfer(
 
 priv fn dispatch_byte_stream_vt(
     mut state: MfplatCoreState, slot: u64, a: Win64Args
-) -> MfplatCoreOutcome needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> MfplatCoreOutcome needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let .Some(fe) = lookup_face(state, a.rcx) else { return res_i32(E_INVALIDARG) }
     if fe.face_kind != FACE_BYTE_STREAM { return res_i32(E_INVALIDARG) }
     let oid = fe.obj_id
@@ -704,7 +704,7 @@ priv fn dispatch_byte_stream_vt(
 
 priv fn dispatch_bs_svc_vt(
     mut state: MfplatCoreState, slot: u64, a: Win64Args
-) -> MfplatCoreOutcome needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> MfplatCoreOutcome needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let .Some(fe) = lookup_face(state, a.rcx) else { return res_i32(E_INVALIDARG) }
     if fe.face_kind != FACE_BS_SVC { return res_i32(E_INVALIDARG) }
     match slot {
@@ -728,7 +728,7 @@ priv fn dispatch_bs_svc_vt(
 /// `mfplat.dll!MFCreateFile(AccessMode, OpenMode, fFlags, pwszFileURL, ppIByteStream)`.
 pub fn mf_create_file(
     mut state: MfplatCoreState, access: u32, mode: u32, flags: u32, path_va: u64, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !can_write(state, out_va, 8u64) { return E_POINTER }
     let _ = guest_wr_u64(out_va, 0u64)
     let name = match snapshot_mf_filename(state, path_va) {
@@ -747,7 +747,7 @@ pub fn mf_create_file(
 /// `mfplat.dll!MFCreateTempFile(AccessMode, OpenMode, fFlags, ppIByteStream)`.
 pub fn mf_create_temp_file(
     mut state: MfplatCoreState, access: u32, mode: u32, flags: u32, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !can_write(state, out_va, 8u64) { return E_POINTER }
     let _ = guest_wr_u64(out_va, 0u64)
     let dir = match MfplatCoreHost.file_temp_dir() {
@@ -779,7 +779,7 @@ pub fn mf_create_temp_file(
 pub fn mf_begin_create_file(
     mut state: MfplatCoreState, access: u32, mode: u32, flags: u32,
     path_va: u64, cb_va: u64, st_va: u64, cookie_out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if cookie_out_va != 0u64 {
         if !can_write(state, cookie_out_va, 8u64) { return E_POINTER }
         let _ = guest_wr_u64(cookie_out_va, 0u64)
@@ -800,7 +800,7 @@ pub fn mf_begin_create_file(
 /// `mfplat.dll!MFEndCreateFile(pResult, ppFile)`.
 pub fn mf_end_create_file(
     mut state: MfplatCoreState, result_va: u64, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !can_write(state, out_va, 8u64) { return E_POINTER }
     let _ = guest_wr_u64(out_va, 0u64)
     let .Some(oi) = bs_find_file_op(state, result_va) else { return MF_E_UNEXPECTED }
@@ -820,7 +820,7 @@ pub fn mf_end_create_file(
 /// `mfplat.dll!MFCancelCreateFile(pIUnknownCancelCookie)`.
 pub fn mf_cancel_create_file(
     mut state: MfplatCoreState, cookie_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let .Some(oi) = bs_find_file_op(state, cookie_va) else { return MF_E_UNEXPECTED }
     if !state.async_file_ops[oi].is_open { return MF_E_UNEXPECTED }
     let phase = state.async_file_ops[oi].phase
@@ -839,7 +839,7 @@ pub fn mf_cancel_create_file(
 
 priv fn bs_on_stream_owned(
     mut state: MfplatCoreState, stm_va: u64, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let hr = call_com3(mut state, stm_va, 5u64, 0u64, 0u64, 0u64)
     if hr < 0i32 {
         com_release(mut state, stm_va)
@@ -864,7 +864,7 @@ priv fn bs_on_stream_owned(
 /// `mfplat.dll!MFCreateMFByteStreamOnStream(pStream, ppByteStream)`.
 pub fn mf_create_byte_stream_on_stream(
     mut state: MfplatCoreState, stm_va: u64, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !can_write(state, out_va, 8u64) { return E_POINTER }
     let _ = guest_wr_u64(out_va, 0u64)
     if stm_va == 0u64 { return E_POINTER }
@@ -875,7 +875,7 @@ pub fn mf_create_byte_stream_on_stream(
 /// `mfplat.dll!MFCreateMFByteStreamOnStreamEx(punkStream, ppByteStream)`.
 pub fn mf_create_byte_stream_on_stream_ex(
     mut state: MfplatCoreState, unk_va: u64, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !can_write(state, out_va, 8u64) { return E_POINTER }
     let _ = guest_wr_u64(out_va, 0u64)
     let stm_va = match MfplatCoreHost.stream_over_ras(unk_va) {
@@ -892,7 +892,7 @@ pub fn mf_create_byte_stream_on_stream_ex(
 
 priv fn bs_wrap_body_destroy(
     mut state: MfplatCoreState, bidx: u32
-) needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let i = bidx.to_u64()
     if i >= state.bs_wraps.len() || !state.bs_wraps[i].alive { return }
     state.bs_wraps[i].alive = false
@@ -973,7 +973,7 @@ priv fn bs_wrap_arity(iid: Guid, slot: u64) -> Option<u64> {
 
 priv fn dispatch_bs_wrap_vt(
     mut state: MfplatCoreState, slot: u64, a: Win64Args
-) -> MfplatCoreOutcome needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> MfplatCoreOutcome needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     let .Some(fe) = lookup_face(state, a.rcx) else { return res_i32(E_INVALIDARG) }
     if fe.face_kind != FACE_BS_WRAP { return res_i32(E_INVALIDARG) }
     let oid = fe.obj_id
@@ -1024,7 +1024,7 @@ priv fn dispatch_bs_wrap_vt(
 /// `mfplat.dll!MFCreateMFByteStreamWrapper(pStream, ppStreamWrapper)`.
 pub fn mf_create_byte_stream_wrapper(
     mut state: MfplatCoreState, stream_va: u64, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !can_write(state, out_va, 8u64) { return E_POINTER }
     let _ = guest_wr_u64(out_va, 0u64)
     if stream_va == 0u64 { return E_POINTER }

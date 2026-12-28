@@ -358,7 +358,7 @@ priv fn create_ro_stream(mut st: MfCoreState, move data: Vec<u8>, pos: u64) -> O
     .Some(base)
 }
 
-priv fn dispatch_ro_stream_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn dispatch_ro_stream_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_RO_STREAM) else {
         if slot == 1u32 || slot == 2u32 { return 0u64 }
         return hr_to_rax(E_INVALIDARG)
@@ -448,7 +448,7 @@ priv fn dispatch_ro_stream_slot(mut st: MfCoreState, slot: u32, a: Win64Args) ->
             if a.rdx == 0u64 || !writable_guest(st, a.rdx, STATSTG_SIZE) { STG_E_INVALIDPOINTER }
             else if st.ro_streams.get_view(e.id) is .Some(s) {
                 let sz = s.data.len()
-                let _ = (try port_guest_mem.zero(a.rdx, STATSTG_SIZE)).is_ok()
+                let _ = win32_rt_base.zero_io(a.rdx, STATSTG_SIZE)
                 let _ = guest_wr_u32(a.rdx + 8u64, STGTY_STREAM)
                 let _ = guest_wr_u64(a.rdx + 16u64, sz)
                 let _ = guest_wr_u32(a.rdx + 48u64, STGM_READ)
@@ -480,7 +480,7 @@ priv fn dispatch_ro_stream_slot(mut st: MfCoreState, slot: u32, a: Win64Args) ->
 // SSL cert manager extraction & HTTP work execution
 // ---------------------------------------------------------------------------
 
-priv fn extract_ssl_cert_manager(mut st: MfCoreState, props_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn extract_ssl_cert_manager(mut st: MfCoreState, props_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     if props_va == 0u64 { return 0u64 }
     let ps = match com_qi(mut st, props_va, IID_IPROPERTYSTORE) {
         .Ok(p) => p
@@ -527,7 +527,7 @@ priv fn open_http_target(
     flags: u32,
     props_va: u64,
     progress_id: u64,
-) -> Result<(u32, u64), i32> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+) -> Result<(u32, u64), i32> needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let ssl_mgr = if secure { extract_ssl_cert_manager(mut st, props_va) } else { 0u64 }
     let current = ParsedLoopbackUrl {
         secure: initial.secure, host: initial.host.clone(), authority: initial.authority.clone(),
@@ -641,7 +641,7 @@ priv fn open_http_target(
     .Ok((MF_OBJECT_BYTESTREAM, bs_va))
 }
 
-priv fn dispatch_http_work_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn dispatch_http_work_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_HTTP_WORK) else {
         if slot == 1u32 || slot == 2u32 { return 0u64 }
         return hr_to_rax(E_INVALIDARG)
@@ -729,7 +729,7 @@ priv fn dispatch_http_work_slot(mut st: MfCoreState, slot: u32, a: Win64Args) ->
 // `IMFSchemeHandler` (6 slots)
 // ---------------------------------------------------------------------------
 
-priv fn dispatch_http_scheme_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn dispatch_http_scheme_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     if slot == 3u32 {
         let pp_cookie = a.arg(4u64)
         if pp_cookie != 0u64 && !write_checked_u64(st, pp_cookie, 0u64) { return hr_to_rax(E_POINTER) }
@@ -882,7 +882,7 @@ priv fn dispatch_http_scheme_slot(mut st: MfCoreState, slot: u32, a: Win64Args) 
     }
 }
 
-priv fn create_http_scheme(mut st: MfCoreState, secure: bool, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn create_http_scheme(mut st: MfCoreState, secure: bool, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_INVALIDARG }
     if !writable_guest(st, ppv_va, 8u64) { return E_POINTER }
     let .Some(iid) = read_guest_guid(riid_va) else {
@@ -901,11 +901,11 @@ priv fn create_http_scheme(mut st: MfCoreState, secure: bool, riid_va: u64, ppv_
 }
 
 /// `STDAPI MFCreateHttpSchemePlugin(REFIID riid, LPVOID *ppvHandler);`
-pub fn mf_create_http_scheme_plugin(mut st: MfCoreState, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+pub fn mf_create_http_scheme_plugin(mut st: MfCoreState, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     create_http_scheme(mut st, false, riid_va, ppv_va)
 }
 
 /// `STDAPI MFCreateSecureHttpSchemePlugin(REFIID riid, LPVOID *ppvHandler);`
-pub fn mf_create_secure_http_scheme_plugin(mut st: MfCoreState, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+pub fn mf_create_secure_http_scheme_plugin(mut st: MfCoreState, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     create_http_scheme(mut st, true, riid_va, ppv_va)
 }

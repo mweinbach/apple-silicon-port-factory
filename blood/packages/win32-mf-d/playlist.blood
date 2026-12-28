@@ -28,13 +28,13 @@ priv const PL_MAX_PROPS: u64 = 256u64
 priv const PL_MAX_PROP_STR: u64 = 8192u64
 priv const PL_MAX_PROP_BLOB: u64 = 65_536u64
 
-priv fn pl_writable(state: MfDState, addr: u64, len: u64) -> bool needs { MfDHost } {
+priv fn pl_writable(state: MfDState, addr: u64, len: u64) -> bool needs { MfDHost, win32_rt_base.GuestIo } {
     if !writable_guest_bytes(state, addr, len) { return false }
     if task_extent(state, addr) is .Some(sz) && sz < len { return false }
     true
 }
 
-priv fn pl_readable(state: MfDState, addr: u64, len: u64) -> bool needs { MfDHost } {
+priv fn pl_readable(state: MfDState, addr: u64, len: u64) -> bool needs { MfDHost, win32_rt_base.GuestIo } {
     if len == 0u64 { return true }
     if !readable_range(addr, len) { return false }
     if task_extent(state, addr) is .Some(sz) && sz < len { return false }
@@ -42,7 +42,8 @@ priv fn pl_readable(state: MfDState, addr: u64, len: u64) -> bool needs { MfDHos
 }
 
 priv fn pl_header_intact(state: MfDState, base: u64) -> bool needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     header_matches(base, state.vtables.cache_mgr) && header_matches(base + 8u64, state.vtables.cache_ps)
 }
@@ -203,7 +204,8 @@ priv fn pl_is_complete(flags: u32, entries: [PlaylistEntryState]) -> bool {
 }
 
 priv fn pl_drop_prop_val(mut state: MfDState, v: OwnedPropValue) needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     if v is .Com { ptr, watch, .. } {
         if ptr != 0u64 {
@@ -219,7 +221,7 @@ priv fn pl_drop_prop_val(mut state: MfDState, v: OwnedPropValue) needs {
 priv fn pl_prop_from_guest(
     mut state: MfDState,
     pv_va: u64,
-) -> Result<OwnedPropValue, i32> needs { port_guest_mem.GuestMemSys, MfDHost } {
+) -> Result<OwnedPropValue, i32> needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     if pv_va == 0u64 || !pl_readable(state, pv_va, PROPVARIANT_SIZE) { return .Err(E_POINTER) }
     let raw = guest_read_bytes_raw(pv_va, PROPVARIANT_SIZE)
     let vt = std.bytes.load_u16_le(raw.view_of(), 0u64)
@@ -294,7 +296,7 @@ priv fn pl_publish_prop(
     val: OwnedPropValue,
     dst: u64,
     out_gen: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     match val {
         .Inline(raw) => {
             if !pl_writable(state, dst, PROPVARIANT_SIZE) || MfDHost.span_generation(dst, PROPVARIANT_SIZE) != out_gen {
@@ -311,8 +313,8 @@ priv fn pl_publish_prop(
                 task_free(mut state, ap); return E_POINTER
             }
             let _ = guest_zero(dst, PROPVARIANT_SIZE)
-            port_guest_mem.GuestMemSys.wr_u16(dst, VT_LPSTR)
-            port_guest_mem.GuestMemSys.wr_u64(dst + 8u64, ap)
+            let _ = win32_rt_base.wr_u16_io(dst, VT_LPSTR)
+            let _ = win32_rt_base.wr_u64_io(dst + 8u64, ap)
             S_OK
         }
         .LpWStr(opt) => {
@@ -323,8 +325,8 @@ priv fn pl_publish_prop(
                 task_free(mut state, ap); return E_POINTER
             }
             let _ = guest_zero(dst, PROPVARIANT_SIZE)
-            port_guest_mem.GuestMemSys.wr_u16(dst, VT_LPWSTR)
-            port_guest_mem.GuestMemSys.wr_u64(dst + 8u64, ap)
+            let _ = win32_rt_base.wr_u16_io(dst, VT_LPWSTR)
+            let _ = win32_rt_base.wr_u64_io(dst + 8u64, ap)
             S_OK
         }
         .Clsid(g) => {
@@ -335,8 +337,8 @@ priv fn pl_publish_prop(
                 task_free(mut state, ap); return E_POINTER
             }
             let _ = guest_zero(dst, PROPVARIANT_SIZE)
-            port_guest_mem.GuestMemSys.wr_u16(dst, VT_CLSID)
-            port_guest_mem.GuestMemSys.wr_u64(dst + 8u64, ap)
+            let _ = win32_rt_base.wr_u16_io(dst, VT_CLSID)
+            let _ = win32_rt_base.wr_u64_io(dst + 8u64, ap)
             S_OK
         }
         .Blob(b) => {
@@ -350,9 +352,9 @@ priv fn pl_publish_prop(
                 task_free(mut state, ap); return E_POINTER
             }
             let _ = guest_zero(dst, PROPVARIANT_SIZE)
-            port_guest_mem.GuestMemSys.wr_u16(dst, VT_BLOB)
-            port_guest_mem.GuestMemSys.wr_u32(dst + 8u64, b.len().to_u32())
-            port_guest_mem.GuestMemSys.wr_u64(dst + 16u64, ap)
+            let _ = win32_rt_base.wr_u16_io(dst, VT_BLOB)
+            let _ = win32_rt_base.wr_u32_io(dst + 8u64, b.len().to_u32())
+            let _ = win32_rt_base.wr_u64_io(dst + 16u64, ap)
             S_OK
         }
         .Com { vt, ptr, watch } => {
@@ -375,8 +377,8 @@ priv fn pl_publish_prop(
                 return E_POINTER
             }
             let _ = guest_zero(dst, PROPVARIANT_SIZE)
-            port_guest_mem.GuestMemSys.wr_u16(dst, vt)
-            port_guest_mem.GuestMemSys.wr_u64(dst + 8u64, ptr)
+            let _ = win32_rt_base.wr_u16_io(dst, vt)
+            let _ = win32_rt_base.wr_u64_io(dst + 8u64, ptr)
             S_OK
         }
     }
@@ -386,7 +388,7 @@ priv fn pl_ensure_entry_label(
     mut state: MfDState,
     base: u64,
     dw_seq: u32,
-) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, MfDHost } {
+) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     if !pl_header_intact(state, base) { return .Err(E_INVALIDARG) }
     let .Some(obj) = state.cache_managers.remove(base) else { return .Err(E_INVALIDARG) }
     let found_idx: Option<u64> = .None
@@ -490,18 +492,19 @@ priv fn pl_ensure_entry_label(
 }
 
 priv fn pl_qi(mut state: MfDState, base: u64, riid: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     if !pl_writable(state, ppv, 8u64) { return E_POINTER }
     let out_gen = MfDHost.span_generation(ppv, 8u64)
     if !pl_readable(state, riid, GUID_SIZE) {
         if pl_writable(state, ppv, 8u64) && MfDHost.span_generation(ppv, 8u64) == out_gen {
-            port_guest_mem.GuestMemSys.wr_u64(ppv, 0u64)
+            let _ = win32_rt_base.wr_u64_io(ppv, 0u64)
         }
         return E_POINTER
     }
     let iid = guest_read_guid_raw(riid)
-    port_guest_mem.GuestMemSys.wr_u64(ppv, 0u64)
+    let _ = win32_rt_base.wr_u64_io(ppv, 0u64)
     if !pl_header_intact(state, base) { return E_INVALIDARG }
     let .Some(obj) = state.cache_managers.remove(base) else { return E_INVALIDARG }
     let target: u64 = if iid == IID_IUNKNOWN { base }
@@ -510,11 +513,11 @@ priv fn pl_qi(mut state: MfDState, base: u64, riid: u64, ppv: u64) -> i32 needs 
     if obj.refs == std.u32.MAX { state.cache_managers.insert(base, move obj); return E_INVALIDARG }
     obj.refs += 1u32
     state.cache_managers.insert(base, move obj)
-    port_guest_mem.GuestMemSys.wr_u64(ppv, target)
+    let _ = win32_rt_base.wr_u64_io(ppv, target)
     S_OK
 }
 
-priv fn pl_add_ref(mut state: MfDState, base: u64) -> u32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+priv fn pl_add_ref(mut state: MfDState, base: u64) -> u32 needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     if !pl_header_intact(state, base) { return 0u32 }
     let .Some(obj) = state.cache_managers.remove(base) else { return 0u32 }
     let next = sat_add32(obj.refs, 1u32)
@@ -523,7 +526,7 @@ priv fn pl_add_ref(mut state: MfDState, base: u64) -> u32 needs { port_guest_mem
     next
 }
 
-priv fn pl_release(mut state: MfDState, base: u64) -> u32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+priv fn pl_release(mut state: MfDState, base: u64) -> u32 needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     if !pl_header_intact(state, base) { return 0u32 }
     let .Some(obj) = state.cache_managers.remove(base) else { return 0u32 }
     if obj.refs > 1u32 {
@@ -549,7 +552,8 @@ priv fn pl_release(mut state: MfDState, base: u64) -> u32 needs { port_guest_mem
 }
 
 priv fn dispatch_cache_mgr(mut state: MfDState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     let base = a.rcx
     match slot {
@@ -562,7 +566,7 @@ priv fn dispatch_cache_mgr(mut state: MfDState, slot: u64, a: Win64Args) -> u64 
             let .Some(obj) = state.cache_managers.remove(base) else { return hr_rax(E_INVALIDARG) }
             let p = if obj.playlist_location_va != 0u64 { obj.playlist_location_va } else { obj.empty_view_va }
             state.cache_managers.insert(base, move obj)
-            port_guest_mem.GuestMemSys.wr_u64(a.rdx, p)
+            let _ = win32_rt_base.wr_u64_io(a.rdx, p)
             hr_rax(S_OK)
         }
         4u64 => {
@@ -571,7 +575,7 @@ priv fn dispatch_cache_mgr(mut state: MfDState, slot: u64, a: Win64Args) -> u64 
             let .Some(obj) = state.cache_managers.remove(base) else { return hr_rax(E_INVALIDARG) }
             let c = obj.entries.len().to_u32()
             state.cache_managers.insert(base, move obj)
-            port_guest_mem.GuestMemSys.wr_u32(a.rdx, c)
+            let _ = win32_rt_base.wr_u32_io(a.rdx, c)
             hr_rax(S_OK)
         }
         5u64 => {
@@ -581,7 +585,7 @@ priv fn dispatch_cache_mgr(mut state: MfDState, slot: u64, a: Win64Args) -> u64 
                 .Ok(p) => p, .Err(hr) => return hr_rax(hr)
             }
             if !pl_writable(state, a.r8, 8u64) || MfDHost.span_generation(a.r8, 8u64) != gen { return hr_rax(E_POINTER) }
-            port_guest_mem.GuestMemSys.wr_u64(a.r8, gp)
+            let _ = win32_rt_base.wr_u64_io(a.r8, gp)
             hr_rax(S_OK)
         }
         6u64 => {
@@ -591,7 +595,7 @@ priv fn dispatch_cache_mgr(mut state: MfDState, slot: u64, a: Win64Args) -> u64 
                 .Ok(p) => p, .Err(hr) => return hr_rax(hr)
             }
             if !pl_writable(state, a.r8, 8u64) || MfDHost.span_generation(a.r8, 8u64) != gen { return hr_rax(E_POINTER) }
-            port_guest_mem.GuestMemSys.wr_u64(a.r8, lp)
+            let _ = win32_rt_base.wr_u64_io(a.r8, lp)
             hr_rax(S_OK)
         }
         7u64 => {
@@ -631,7 +635,8 @@ priv fn dispatch_cache_mgr(mut state: MfDState, slot: u64, a: Win64Args) -> u64 
 }
 
 priv fn dispatch_cache_ps(mut state: MfDState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(base) = checked_sub64(a.rcx, 8u64) else {
         return if slot == 1u64 || slot == 2u64 { 0u64 } else { hr_rax(E_INVALIDARG) }
@@ -647,7 +652,7 @@ priv fn dispatch_cache_ps(mut state: MfDState, slot: u64, a: Win64Args) -> u64 n
             let .Some(obj) = state.cache_managers.remove(base) else { return hr_rax(E_INVALIDARG) }
             let c = obj.properties.len().to_u32()
             state.cache_managers.insert(base, move obj)
-            port_guest_mem.GuestMemSys.wr_u32(a.rdx, c)
+            let _ = win32_rt_base.wr_u32_io(a.rdx, c)
             hr_rax(S_OK)
         }
         4u64 => {
@@ -662,14 +667,14 @@ priv fn dispatch_cache_ps(mut state: MfDState, slot: u64, a: Win64Args) -> u64 n
             let k = obj.properties[idx].key
             state.cache_managers.insert(base, move obj)
             guest_write_guid_raw(a.r8, k.fmtid)
-            port_guest_mem.GuestMemSys.wr_u32(a.r8 + 16u64, k.pid)
+            let _ = win32_rt_base.wr_u32_io(a.r8 + 16u64, k.pid)
             hr_rax(S_OK)
         }
         5u64 => {
             if !pl_writable(state, a.r8, PROPVARIANT_SIZE) { return hr_rax(E_POINTER) }
             let out_gen = MfDHost.span_generation(a.r8, PROPVARIANT_SIZE)
             if !pl_readable(state, a.rdx, PROPERTYKEY_SIZE) { return hr_rax(E_POINTER) }
-            let tk = PropertyKey { fmtid: guest_read_guid_raw(a.rdx), pid: port_guest_mem.GuestMemSys.rd_u32(a.rdx + 16u64) }
+            let tk = PropertyKey { fmtid: guest_read_guid_raw(a.rdx), pid: win32_rt_base.rd_u32_io(a.rdx + 16u64) ?? 0u32 }
             if !pl_header_intact(state, base) { return hr_rax(E_INVALIDARG) }
             let .Some(obj) = state.cache_managers.remove(base) else { return hr_rax(E_INVALIDARG) }
             let snap: Option<OwnedPropValue> = .None
@@ -682,7 +687,7 @@ priv fn dispatch_cache_ps(mut state: MfDState, slot: u64, a: Win64Args) -> u64 n
         }
         6u64 => {
             if !pl_readable(state, a.rdx, PROPERTYKEY_SIZE) { return hr_rax(E_POINTER) }
-            let tk = PropertyKey { fmtid: guest_read_guid_raw(a.rdx), pid: port_guest_mem.GuestMemSys.rd_u32(a.rdx + 16u64) }
+            let tk = PropertyKey { fmtid: guest_read_guid_raw(a.rdx), pid: win32_rt_base.rd_u32_io(a.rdx + 16u64) ?? 0u32 }
             if !pl_header_intact(state, base) || !state.cache_managers.contains(base) { return hr_rax(E_INVALIDARG) }
             let nv = match pl_prop_from_guest(mut state, a.r8) { .Ok(v) => v, .Err(hr) => return hr_rax(hr) }
             if !pl_header_intact(state, base) {
@@ -723,7 +728,8 @@ priv fn dispatch_cache_ps(mut state: MfDState, slot: u64, a: Win64Args) -> u64 n
 }
 
 priv fn dispatch_cache_vtable(mut state: MfDState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     if slot < 11u64 { dispatch_cache_mgr(mut state, slot, a) } else { dispatch_cache_ps(mut state, slot - 11u64, a) }
 }
@@ -732,21 +738,21 @@ priv fn mf_create_cache_manager(
     mut state: MfDState,
     psz_url: u64,
     pp_mgr: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     if !pl_writable(state, pp_mgr, 8u64) { return E_POINTER }
     let out_gen = MfDHost.span_generation(pp_mgr, 8u64)
     if psz_url == 0u64 {
-        port_guest_mem.GuestMemSys.wr_u64(pp_mgr, 0u64)
+        let _ = win32_rt_base.wr_u64_io(pp_mgr, 0u64)
         return E_INVALIDARG
     }
     let units = match read_terminated_wide_units(psz_url, PL_MAX_URL_CHARS, E_INVALIDARG) {
         .Ok(u) => u
         .Err(hr) => {
-            port_guest_mem.GuestMemSys.wr_u64(pp_mgr, 0u64)
+            let _ = win32_rt_base.wr_u64_io(pp_mgr, 0u64)
             return hr
         }
     }
-    port_guest_mem.GuestMemSys.wr_u64(pp_mgr, 0u64)
+    let _ = win32_rt_base.wr_u64_io(pp_mgr, 0u64)
     let url_str = match decode_utf16_strict(units.view_of()) { .Ok(s) => s, .Err(_) => return E_INVALIDARG }
     let cache_key = match pl_normalize_url(url_str) { .Ok(k) => k, .Err(hr) => return hr }
     if state.cache_managers.len() >= PL_MAX_MANAGERS { return E_OUTOFMEMORY }
@@ -791,6 +797,6 @@ priv fn mf_create_cache_manager(
         refs: 1u32, shutdown: false, playlist_location_va: loc_va, empty_view_va: empty_va
         retired_views: [], entries: move entries, properties: []
     })
-    port_guest_mem.GuestMemSys.wr_u64(pp_mgr, base)
+    let _ = win32_rt_base.wr_u64_io(pp_mgr, base)
     res_hr
 }

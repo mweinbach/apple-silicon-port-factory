@@ -30,7 +30,7 @@ priv fn type_info_matches(list: [MftRegisterTypeInfo], filter: MftRegisterTypeIn
 
 priv fn read_type_info(
     ptr: u64
-) -> Result<Option<MftRegisterTypeInfo>, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> Result<Option<MftRegisterTypeInfo>, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return .Ok(.None) }
     if !readable_bytes(ptr, 32u64) { return .Err(E_POINTER) }
     let .Some(major) = guest_read_guid(ptr) else { return .Err(E_POINTER) }
@@ -40,7 +40,7 @@ priv fn read_type_info(
 
 priv fn copy_type_infos(
     count: u32, ptr: u64
-) -> Result<Vec<MftRegisterTypeInfo>, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> Result<Vec<MftRegisterTypeInfo>, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if count != 0u32 && ptr == 0u64 { return .Err(E_INVALIDARG) }
     if checked_mul32(count, 32u32).is_none() { return .Err(E_INVALIDARG) }
     let out: Vec<MftRegisterTypeInfo> = Vec.with_capacity(count.to_u64())
@@ -99,7 +99,7 @@ pub fn mft_register_local_impl(
     mut state: MfplatBState,
     factory_va: u64, clsid_va: u64, category_va: u64, name_va: u64,
     flags: u32, in_count: u32, in_va: u64, out_count: u32, out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     let .Some(category) = guest_read_guid(category_va) else { return E_INVALIDARG }
     let key: LocalMftKey = if factory_va != 0u64 {
         .Factory(factory_va)
@@ -158,13 +158,13 @@ pub fn mf_mft_register_local_by_clsid(
     mut state: MfplatBState,
     clsid_va: u64, category_va: u64, name_va: u64,
     flags: u32, in_count: u32, in_va: u64, out_count: u32, out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     mft_register_local_impl(mut state, 0u64, clsid_va, category_va, name_va, flags, in_count, in_va, out_count, out_va)
 }
 
 priv fn unregister_local(
     mut state: MfplatBState, target: Option<LocalMftKey>
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if target is .Some(k) {
         let idx: Option<u64> = .None
         for i in 0u64..state.local_mfts.len() {
@@ -191,7 +191,7 @@ priv fn unregister_local(
 /// `HRESULT WINAPI MFTUnregisterLocal(IClassFactory *pClassFactory)`.
 pub fn mf_mft_unregister_local(
     mut state: MfplatBState, factory_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if factory_va == 0u64 {
         unregister_local(mut state, .None)
     } else {
@@ -202,7 +202,7 @@ pub fn mf_mft_unregister_local(
 /// `HRESULT WINAPI MFTUnregisterLocalByCLSID(CLSID clsidMFT)`.
 pub fn mf_mft_unregister_local_by_clsid(
     mut state: MfplatBState, clsid_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     let .Some(clsid) = guest_read_guid(clsid_va) else { return E_POINTER }
     unregister_local(mut state, .Some(.Clsid(clsid)))
 }
@@ -362,7 +362,7 @@ pub fn mf_mft_register(
     mut state: MfplatBState,
     clsid_va: u64, category_va: u64, name_va: u64, flags: u32,
     in_count: u32, in_va: u64, out_count: u32, out_va: u64, attrs_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     let .Some(clsid) = guest_read_guid(clsid_va) else { return E_POINTER }
     let .Some(category) = guest_read_guid(category_va) else { return E_POINTER }
     if name_va == 0u64 { return E_INVALIDARG }
@@ -418,7 +418,7 @@ pub fn mf_mft_register(
 }
 
 /// `HRESULT WINAPI MFTUnregister(CLSID clsidMFT)`.
-pub fn mf_mft_unregister(clsid_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+pub fn mf_mft_unregister(clsid_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     let .Some(clsid) = guest_read_guid(clsid_va) else { return E_POINTER }
     let id = format_guid_lower(clsid)
     let del_err = MfplatBHost.hkcr_delete(reg_path_2(HKCR_TRANSFORMS, id))
@@ -445,7 +445,7 @@ pub fn mf_mft_get_info(
     mut state: MfplatBState,
     clsid_va: u64, name_out: u64, in_out: u64, in_count_out: u64,
     out_out: u64, out_count_out: u64, attrs_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     let .Some(clsid) = guest_read_guid(clsid_va) else { return E_POINTER }
     if (in_out != 0u64 && in_count_out == 0u64) || (out_out != 0u64 && out_count_out == 0u64) {
         return E_INVALIDARG
@@ -529,7 +529,7 @@ pub fn mf_mft_enum(
     mut state: MfplatBState,
     category_va: u64, _flags: u32, in_va: u64, out_va: u64,
     _attrs_va: u64, clsids_out: u64, count_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if clsids_out == 0u64 || count_out == 0u64 { return E_INVALIDARG }
     write_null_out(clsids_out)
     let _ = guest_wr_u32(count_out, 0u32)
@@ -556,7 +556,7 @@ pub fn mf_mft_enum(
 
 priv fn requested_adapter(
     mut state: MfplatBState, attrs_va: u64, flags: u32
-) -> Result<Option<[u8; 8]>, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> Result<Option<[u8; 8]>, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if attrs_va == 0u64 { return .Ok(.None) }
     let sc = alloc_scratch(mut state, 28u64)
     if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
@@ -601,7 +601,7 @@ priv fn mft_sel_comes_before(a: MftSelection, b: MftSelection, pref_in: [Guid], 
 
 priv fn create_mft_activate(
     mut state: MfplatBState, sel: MftSelection
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     let e = sel.entry
     let kind: ActivateKind = if e.factory_va != 0u64 { .LocalFactory(e.factory_va) } else { .Transform }
     let raw = create_activate_obj(mut state, kind)
@@ -656,7 +656,7 @@ pub fn mf_mft_enum2(
     mut state: MfplatBState,
     category_va: u64, flags_in: u32, in_va: u64, out_va: u64,
     attrs_va: u64, acts_out: u64, count_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if acts_out != 0u64 { write_null_out(acts_out) }
     if count_out != 0u64 { let _ = guest_wr_u32(count_out, 0u32) }
     if acts_out == 0u64 || count_out == 0u64 { return E_POINTER }

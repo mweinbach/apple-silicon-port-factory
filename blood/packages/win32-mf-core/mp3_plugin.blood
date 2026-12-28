@@ -248,7 +248,7 @@ pub fn parse_mp3_bytes(data: [u8]) -> Result<Mp3Index, i32> {
     .Ok(Mp3Index { format_wfx: move wfx, file_length: length, sample_rate: fmt_rate.to_u64(), samples_per_packet: spp, frame_count, packets: move packets })
 }
 
-priv fn mp3_read_at(mut st: MfCoreState, stream_va: u64, offset: u64, len: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn mp3_read_at(mut st: MfCoreState, stream_va: u64, offset: u64, len: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     if len == 0u64 { return .Ok([]) }
     if len > MAX_BODY_BYTES { return .Err(E_OUTOFMEMORY) }
     let shr = com_call_hr(mut st, stream_va, 7u32, [offset])
@@ -276,7 +276,7 @@ priv fn mp3_time_for_frame(sample_rate: u64, frame: u64) -> u64 {
     if t > 0x7FFF_FFFF_FFFF_FFFFu64 { 0x7FFF_FFFF_FFFF_FFFFu64 } else { t }
 }
 
-priv fn mp3_open_source(mut st: MfCoreState, stream_va: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn mp3_open_source(mut st: MfCoreState, stream_va: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let caps = match com_get_u32(mut st, stream_va, 3u32) {
         .Ok(c) => c
         .Err(hr) => return .Err(hr)
@@ -367,7 +367,7 @@ priv fn mp3_open_source(mut st: MfCoreState, stream_va: u64) -> Result<u64, i32>
     .Ok(sbase)
 }
 
-priv fn mp3_source_release(mut st: MfCoreState, id: u32) -> u32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn mp3_source_release(mut st: MfCoreState, id: u32) -> u32 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let .Some(s) = st.mp3_sources.remove(id) else { return 0u32 }
     if s.refs > 1u32 { s.refs -= 1u32; let r = s.refs; st.mp3_sources.insert(id, move s); return r }
     free_com_header(mut st, s.base, 1u32)
@@ -382,7 +382,7 @@ priv fn mp3_source_release(mut st: MfCoreState, id: u32) -> u32 needs { port_gue
     0u32
 }
 
-priv fn dispatch_mp3_source_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn dispatch_mp3_source_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_MP3_SOURCE) else {
         if slot == 1u32 || slot == 2u32 { return 0u64 }
         return hr_to_rax(E_INVALIDARG)
@@ -500,7 +500,7 @@ priv fn dispatch_mp3_source_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -
     hr_to_rax(hr)
 }
 
-priv fn dispatch_mp3_stream_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn dispatch_mp3_stream_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_MP3_STREAM) else {
         if slot == 1u32 || slot == 2u32 { return 0u64 }
         return hr_to_rax(E_INVALIDARG)
@@ -599,7 +599,7 @@ priv fn dispatch_mp3_stream_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -
     hr_to_rax(hr)
 }
 
-priv fn dispatch_mp3_work_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn dispatch_mp3_work_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_MP3_WORK) else {
         if slot == 1u32 || slot == 2u32 { return 0u64 }
         return hr_to_rax(E_INVALIDARG)
@@ -661,7 +661,7 @@ priv fn dispatch_mp3_work_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> 
     }
 }
 
-priv fn dispatch_mp3_plugin_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn dispatch_mp3_plugin_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_MP3_PLUGIN) else {
         if slot == 1u32 || slot == 2u32 { return 0u64 }
         return hr_to_rax(E_INVALIDARG)
@@ -761,7 +761,7 @@ priv fn dispatch_mp3_plugin_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -
 }
 
 /// `STDAPI MFCreateMP3ByteStreamPlugin(REFIID riid, LPVOID *ppvHandler);`
-pub fn mf_create_mp3_byte_stream_plugin(mut st: MfCoreState, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+pub fn mf_create_mp3_byte_stream_plugin(mut st: MfCoreState, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 || !writable_guest(st, ppv_va, 8u64) { return E_POINTER }
     let .Some(iid) = read_guest_guid(riid_va) else {
         write_null_out(ppv_va)

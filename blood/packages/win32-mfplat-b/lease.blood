@@ -46,7 +46,8 @@ priv fn alloc_id_u() -> Option<u64> needs { MfplatBStateLease } {
 }
 
 priv fn validate_com_u(obj_va: u64, slot: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease
+    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = MfplatBStateLease.take() else { return .Err(E_POINTER) }
     let r = validate_com_method(st, obj_va, slot, true)
@@ -58,7 +59,7 @@ priv fn com_call_raw_unlocked(
     obj_va: u64,
     slot: u64,
     extra: [u64],
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease, win32_rt_base.GuestIo } {
     let fn_va = match validate_com_u(obj_va, slot) {
         .Ok(f) => f
         .Err(hr) => return .Err(hr)
@@ -74,7 +75,7 @@ priv fn com_call_raw_unlocked(
             let p = alloc_scratch_u(n * 8u64)
             if p == 0u64 { return .Err(E_POINTER) }
             for i in 0u64..n {
-                port_guest_mem.GuestMemSys.wr_u64(p + i * 8u64, extra[3u64 + i])
+                let _ = win32_rt_base.wr_u64_io(p + i * 8u64, extra[3u64 + i])
             }
             stack_va = p
         }
@@ -82,7 +83,7 @@ priv fn com_call_raw_unlocked(
             rcx: obj_va, rdx, r8, r9, stack_args_va: stack_va
             xmm0: 0u64, xmm1: 0u64, xmm2: 0u64, xmm3: 0u64
         }
-        let out: Option<u64> = match try_dispatch_unlocked(fn_va, a) {
+        let out: Option<u64> = match try_dispatch_unlocked_io(fn_va, a) {
             .Handled(o) => o.to_rax()
             .StateUnavailable => .None
             .Fallback => {
@@ -108,7 +109,8 @@ priv fn com_call_raw_unlocked(
 }
 
 priv fn com_call_hr_unlocked(obj_va: u64, slot: u64, extra: [u64]) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease
+    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease,
+    win32_rt_base.GuestIo
 } {
     match com_call_raw_unlocked(obj_va, slot, extra) {
         .Ok(v) => (v & 0xFFFF_FFFFu64).to_u32().cast_signed()
@@ -117,14 +119,16 @@ priv fn com_call_hr_unlocked(obj_va: u64, slot: u64, extra: [u64]) -> i32 needs 
 }
 
 priv fn com_call_slot3_unlocked(obj_va: u64, slot: u64, a1: u64, a2: u64, a3: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease
+    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease,
+    win32_rt_base.GuestIo
 } {
     let args: [u64; 3] = [a1, a2, a3]
     com_call_hr_unlocked(obj_va, slot, args)
 }
 
 priv fn com_add_ref_unlocked(obj_va: u64) -> Result<u32, i32> needs {
-    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease
+    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease,
+    win32_rt_base.GuestIo
 } {
     let empty: [u64; 0] = []
     match com_call_raw_unlocked(obj_va, 1u64, empty) {
@@ -134,7 +138,8 @@ priv fn com_add_ref_unlocked(obj_va: u64) -> Result<u32, i32> needs {
 }
 
 priv fn com_release_unlocked(obj_va: u64) needs {
-    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease
+    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease,
+    win32_rt_base.GuestIo
 } {
     if obj_va == 0u64 { return }
     let empty: [u64; 0] = []
@@ -142,7 +147,8 @@ priv fn com_release_unlocked(obj_va: u64) needs {
 }
 
 priv fn com_retain_unlocked(obj_va: u64) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease
+    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease,
+    win32_rt_base.GuestIo
 } {
     if obj_va == 0u64 { return .None }
     if validate_com_u(obj_va, 2u64).is_err() { return .None }
@@ -151,7 +157,8 @@ priv fn com_retain_unlocked(obj_va: u64) -> Option<u64> needs {
 }
 
 priv fn com_qi_unlocked(obj_va: u64, iid: Guid) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease
+    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease,
+    win32_rt_base.GuestIo
 } {
     if obj_va == 0u64 { return .Err(E_POINTER) }
     let sc = alloc_scratch_u(24u64)
@@ -168,7 +175,8 @@ priv fn com_qi_unlocked(obj_va: u64, iid: Guid) -> Result<u64, i32> needs {
 }
 
 priv fn com_get_guid_slot_unlocked(obj_va: u64, slot: u64) -> Result<Guid, i32> needs {
-    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease
+    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease,
+    win32_rt_base.GuestIo
 } {
     let sc = alloc_scratch_u(16u64)
     if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
@@ -179,7 +187,8 @@ priv fn com_get_guid_slot_unlocked(obj_va: u64, slot: u64) -> Result<Guid, i32> 
 }
 
 priv fn attr_get_u32_any_unlocked(obj_va: u64, key: Guid) -> Option<u32> needs {
-    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease
+    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease,
+    win32_rt_base.GuestIo
 } {
     if obj_va == 0u64 { return .None }
     let sc = alloc_scratch_u(20u64)
@@ -192,7 +201,8 @@ priv fn attr_get_u32_any_unlocked(obj_va: u64, key: Guid) -> Option<u32> needs {
 }
 
 priv fn attr_get_u64_any_unlocked(obj_va: u64, key: Guid) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease
+    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease,
+    win32_rt_base.GuestIo
 } {
     if obj_va == 0u64 { return .Err(E_POINTER) }
     let sc = alloc_scratch_u(24u64)
@@ -205,7 +215,8 @@ priv fn attr_get_u64_any_unlocked(obj_va: u64, key: Guid) -> Result<u64, i32> ne
 }
 
 priv fn attr_get_guid_any_unlocked(obj_va: u64, key: Guid) -> Result<Guid, i32> needs {
-    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease
+    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease,
+    win32_rt_base.GuestIo
 } {
     if obj_va == 0u64 { return .Err(E_POINTER) }
     let sc = alloc_scratch_u(32u64)
@@ -218,14 +229,16 @@ priv fn attr_get_guid_any_unlocked(obj_va: u64, key: Guid) -> Result<Guid, i32> 
 }
 
 priv fn close_device_handle_unlocked(kind: ManagerKind, manager_va: u64, handle: u64) needs {
-    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease
+    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease,
+    win32_rt_base.GuestIo
 } {
     let slot: u64 = if kind == .D3d9 { 5u64 } else { 3u64 }
     let _ = com_call_slot3_unlocked(manager_va, slot, handle, 0u64, 0u64)
 }
 
 priv fn close_opened_service_unlocked(svc: Option<OpenedService>) needs {
-    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease
+    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease,
+    win32_rt_base.GuestIo
 } {
     if svc is .Some(s) {
         com_release_unlocked(s.device_va)
@@ -234,7 +247,8 @@ priv fn close_opened_service_unlocked(svc: Option<OpenedService>) needs {
 }
 
 priv fn open_device_service_unlocked(mgr: DeviceManagerRef) -> Result<OpenedService, i32> needs {
-    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease
+    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease,
+    win32_rt_base.GuestIo
 } {
     let open_slot: u64 = if mgr.kind == .D3d9 { 4u64 } else { 6u64 }
     let svc_slot: u64 = if mgr.kind == .D3d9 { 9u64 } else { 4u64 }
@@ -262,7 +276,7 @@ priv fn open_device_service_unlocked(mgr: DeviceManagerRef) -> Result<OpenedServ
 
 priv fn parse_frame_spec_unlocked(
     media_va: u64, attrs_va: u64, extended: bool, initial: u32
-) -> Result<FrameSpec, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease } {
+) -> Result<FrameSpec, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease, win32_rt_base.GuestIo } {
     let major = match com_get_guid_slot_unlocked(media_va, 33u64) {
         .Ok(g) => g
         .Err(hr) => return .Err(if extended { hr } else { MF_E_INVALIDMEDIATYPE })
@@ -310,7 +324,7 @@ priv fn parse_frame_spec_unlocked(
 
 priv fn mf_create_dx_surface_buffer_unlocked(
     riid_va: u64, surface_va: u64, bottom_up: i32, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     write_null_out(out_va)
     if guest_read_guid(riid_va) != .Some(IID_IDIRECT3DSURFACE9) || surface_va == 0u64 {
@@ -355,7 +369,7 @@ priv fn mf_create_dx_surface_buffer_unlocked(
 
 priv fn frame_create_buffer_unlocked(
     frame: FrameSpec, svc: Option<OpenedService>
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease, win32_rt_base.GuestIo } {
     if svc is .Some(s) {
         if s.kind == .D3d9 {
             if (guest_rd_u64(s.device_va) ?? 0u64) == 0u64 { return .Err(E_NOINTERFACE) }
@@ -423,7 +437,7 @@ priv fn frame_create_buffer_unlocked(
 
 priv fn frame_create_sample_unlocked(
     frame: FrameSpec, svc: Option<OpenedService>
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease, win32_rt_base.GuestIo } {
     let (hr, sample_va) = MfplatBHost.evr_new_video_sample(!frame.extended)
     if hr < 0i32 { return .Err(hr) }
     if sample_va == 0u64 { return .Err(E_OUTOFMEMORY) }
@@ -447,7 +461,8 @@ priv fn mgr_retain_u(mgr: DeviceManagerRef) -> bool needs { MfplatBStateLease } 
 }
 
 priv fn mgr_release_u(mgr: DeviceManagerRef) needs {
-    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease
+    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease,
+    win32_rt_base.GuestIo
 } {
     let drop_va: u64 = if MfplatBStateLease.take() is .Some(st) {
         let cur = st.manager_refs.lookup(mgr.id) ?? 1u32
@@ -467,7 +482,8 @@ priv fn mgr_release_u(mgr: DeviceManagerRef) needs {
 }
 
 priv fn release_pool_resources_unlocked(move pool: Option<AllocPool>) needs {
-    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease
+    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(p) = pool else { return }
     for s in p.free { com_release_unlocked(s) }
@@ -476,7 +492,8 @@ priv fn release_pool_resources_unlocked(move pool: Option<AllocPool>) needs {
 }
 
 priv fn release_format_resources_unlocked(move fmt: Option<AllocFormat>) needs {
-    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease
+    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease,
+    win32_rt_base.GuestIo
 } {
     if fmt is .Some(f) {
         if f.media_va != 0u64 { com_release_unlocked(f.media_va) }
@@ -484,7 +501,8 @@ priv fn release_format_resources_unlocked(move fmt: Option<AllocFormat>) needs {
 }
 
 priv fn alloc_release_unlocked(this: u64, offset: u64) -> Option<u32> needs {
-    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease
+    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(base) = alloc_base(this, offset) else { return .Some(0u32) }
     let .Some(st) = MfplatBStateLease.take() else { return .None }
@@ -521,7 +539,7 @@ priv fn alloc_rollback_created_u(base: u64, gen: u64) needs { MfplatBStateLease 
 
 priv fn alloc_initialize_unlocked(
     base: u64, raw_init: u32, raw_max: u32, attrs_va: u64, ty_va: u64, base_init: bool
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease, win32_rt_base.GuestIo } {
     if ty_va == 0u64 { return .Some(E_POINTER) }
     if raw_init > raw_max || raw_max > std.i32.MAX.cast_unsigned() { return .Some(E_INVALIDARG) }
     let initial = max_u32(raw_init, 1u32)
@@ -651,7 +669,8 @@ priv fn alloc_initialize_unlocked(
 }
 
 priv fn alloc_checkout_unlocked(base: u64) -> Option<Result<(u64, u64), i32>> needs {
-    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease
+    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = MfplatBStateLease.take() else { return .None }
     let .Some(e) = st.allocators.remove(base) else {
@@ -729,7 +748,8 @@ priv fn alloc_checkout_unlocked(base: u64) -> Option<Result<(u64, u64), i32>> ne
 /// Unlocked `recycle_sample_lease`: returns `sample_va` to its allocator and
 /// invokes `IMFVideoSampleAllocatorNotify::NotifyRelease` with `MfplatBStateLease` released.
 pub fn recycle_sample_lease_unlocked(lease_id: u64, sample_va: u64) needs {
-    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease
+    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = MfplatBStateLease.take() else {
         com_release_unlocked(sample_va)
@@ -769,7 +789,8 @@ pub fn recycle_sample_lease_unlocked(lease_id: u64, sample_va: u64) needs {
 }
 
 priv fn alloc_primary_unlocked(s: u64, a: Win64Args) -> MfplatBUnlockedResult needs {
-    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease
+    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease,
+    win32_rt_base.GuestIo
 } {
     let base = a.rcx
     match s {
@@ -906,11 +927,11 @@ priv fn alloc_primary_unlocked(s: u64, a: Win64Args) -> MfplatBUnlockedResult ne
 }
 
 /// Dispatch video sample allocator COM methods (and `MFCreateDXSurfaceBuffer`)
-/// without holding `MfplatBState` across COM/host callbacks.
-pub fn try_dispatch_unlocked(
+/// without holding `MfplatBState` across COM/host callbacks, using `GuestIo`.
+pub fn try_dispatch_unlocked_io(
     va: u64,
     a: Win64Args,
-) -> MfplatBUnlockedResult needs { port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease } {
+) -> MfplatBUnlockedResult needs { port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease, win32_rt_base.GuestIo } {
     if va == 0xFFFF_4000_38F0_0050u64 {
         MfplatBHost.set_queue_thread(a.u32(0u64))
         return .Handled(.Return(1u32))
@@ -919,10 +940,10 @@ pub fn try_dispatch_unlocked(
         return mf_create_dxgi_surface_buffer_unlocked(a.rcx, a.rdx, a.u32(2u64), a.i32(3u64), a.arg(4u64))
     }
     if va == PEER_COMPLETE_SOCKET_OP_VA {
-        return complete_socket_op_unlocked(a.rcx, a.i32(1u64), a.u32(2u64))
+        return complete_socket_op_unlocked_io(a.rcx, a.i32(1u64), a.u32(2u64))
     }
     if va == PEER_COMPLETE_ACCEPT_OP_VA {
-        return complete_accept_op_unlocked(a.rcx, a.rdx, a.i32(2u64))
+        return complete_accept_op_unlocked_io(a.rcx, a.rdx, a.i32(2u64))
     }
     if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
         if id == 8u32 {
@@ -992,4 +1013,15 @@ pub fn try_dispatch_unlocked(
         return .Handled(res_i32(S_OK))
     }
     .Fallback
+}
+
+/// Dispatch video sample allocator COM methods (and `MFCreateDXSurfaceBuffer`)
+/// without holding `MfplatBState` across COM/host callbacks.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> MfplatBUnlockedResult needs { port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
+    }
 }

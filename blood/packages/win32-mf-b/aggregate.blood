@@ -126,7 +126,8 @@ priv fn agg_pending_empty() -> AggPending {
 }
 
 priv fn agg_release_notices(mut state: MfBState, list: Vec<AggNotice>) needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     for n in list {
         if n.kind_tag == 0u8 || n.kind_tag == 1u8 {
@@ -136,7 +137,8 @@ priv fn agg_release_notices(mut state: MfBState, list: Vec<AggNotice>) needs {
 }
 
 priv fn agg_source_finalize_if_dead(mut state: MfBState, idx: u64) needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     if !state.agg_sources[idx].alive { return }
     if state.agg_sources[idx].refs > 0u32 || state.agg_sources[idx].pin_count > 0u32 { return }
@@ -171,7 +173,7 @@ priv fn agg_copy_attrs_into(
     src_va: u64,
     dst_va: u64,
     dst_attr_idx: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost, win32_rt_base.GuestIo } {
     let sc = priv_alloc_zero(mut state, 48u64)
     if sc == 0u64 { return E_OUTOFMEMORY }
     let chr = com_call1(mut state, src_va, 30u64, sc) // GetCount
@@ -179,14 +181,14 @@ priv fn agg_copy_attrs_into(
         priv_free(mut state, sc)
         return chr
     }
-    let count = port_guest_mem.GuestMemSys.rd_u32(sc)
+    let count = win32_rt_base.rd_u32_io(sc) ?? 0u32
     let key_va = sc + 8u64
     let pv_va = sc + 24u64
     let hr = S_OK
     for i in 0u32..count {
-        port_guest_mem.GuestMemSys.wr_u64(pv_va, 0u64)
-        port_guest_mem.GuestMemSys.wr_u64(pv_va + 8u64, 0u64)
-        port_guest_mem.GuestMemSys.wr_u64(pv_va + 16u64, 0u64)
+        let _ = win32_rt_base.wr_u64_io(pv_va, 0u64)
+        let _ = win32_rt_base.wr_u64_io(pv_va + 8u64, 0u64)
+        let _ = win32_rt_base.wr_u64_io(pv_va + 16u64, 0u64)
         let ghr = com_call3(mut state, src_va, 31u64, i.to_u64(), key_va, pv_va) // GetItemByIndex
         if ghr < 0i32 {
             hr = ghr
@@ -209,7 +211,7 @@ pub fn expose_stream_descriptor(
     mut state: MfBState,
     original_sd_va: u64,
     stream_id: u32,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfBHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfBHost, win32_rt_base.GuestIo } {
     if original_sd_va == 0u64 { return .Err(E_POINTER) }
     if !ensure_vtables(mut state) { return .Err(E_OUTOFMEMORY) }
     let vts: [u64; 1] = [state.vtables.agg_desc]
@@ -237,7 +239,8 @@ pub fn expose_stream_descriptor(
 }
 
 priv fn dispatch_agg_desc(mut state: MfBState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(idx) = state.agg_desc_by_va.lookup(a.rcx) else {
         return if slot == 1u64 || slot == 2u64 { 0u64 } else { hresult_to_rax(E_INVALIDARG) }
@@ -297,14 +300,15 @@ priv fn agg_desc_refs_sum(state: MfBState) -> u64 {
 }
 
 priv fn agg_descriptor_at(mut state: MfBState, pd_va: u64, i: u64) -> Result<(bool, u64), i32> needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     let sc = priv_alloc_zero(mut state, 16u64)
     if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
     let before = agg_desc_refs_sum(state)
     let hr = com_call3(mut state, pd_va, 34u64, i, sc, sc + 8u64)
-    let sel = port_guest_mem.GuestMemSys.rd_u32(sc).cast_signed() != 0i32
-    let item = port_guest_mem.GuestMemSys.rd_u64(sc + 8u64)
+    let sel = (win32_rt_base.rd_u32_io(sc) ?? 0u32).cast_signed() != 0i32
+    let item = win32_rt_base.rd_u64_io(sc + 8u64) ?? 0u64
     priv_free(mut state, sc)
     if hr < 0i32 { return .Err(hr) }
     if item == 0u64 { return .Err(E_UNEXPECTED) }
@@ -319,7 +323,8 @@ priv fn agg_descriptor_at(mut state: MfBState, pd_va: u64, i: u64) -> Result<(bo
 }
 
 priv fn agg_member_flags(mut state: MfBState, src_va: u64) -> Result<u32, i32> needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     let flags = match com_read_u32_slot(mut state, src_va, 7u64) {
         .Ok(f) => f
@@ -383,7 +388,7 @@ priv fn agg_complete(mut state: MfBState, idx: u64, m_idx: u64, kind: u32, statu
     agg_finish(mut state, idx)
 }
 
-priv fn agg_drain(mut state: MfBState, idx: u64) needs { port_guest_mem.GuestMemSys, MfBHost } {
+priv fn agg_drain(mut state: MfBState, idx: u64) needs { port_guest_mem.GuestMemSys, MfBHost, win32_rt_base.GuestIo } {
     if state.agg_sources[idx].draining || state.agg_sources[idx].issuing || state.agg_sources[idx].shutdown {
         return
     }
@@ -422,8 +427,8 @@ priv fn agg_drain(mut state: MfBState, idx: u64) needs { port_guest_mem.GuestMem
         } else {
             let pv_ptr = if notice.has_time {
                 let _ = guest_zero(ext_sc + 16u64, 24u64)
-                port_guest_mem.GuestMemSys.wr_u16(ext_sc + 16u64, VT_I8)
-                port_guest_mem.GuestMemSys.wr_u64(ext_sc + 24u64, notice.time_val.cast_unsigned())
+                let _ = win32_rt_base.wr_u16_io(ext_sc + 16u64, VT_I8)
+                let _ = win32_rt_base.wr_u64_io(ext_sc + 24u64, notice.time_val.cast_unsigned())
                 ext_sc + 16u64
             } else {
                 0u64
@@ -436,7 +441,8 @@ priv fn agg_drain(mut state: MfBState, idx: u64) needs { port_guest_mem.GuestMem
 }
 
 priv fn agg_arm_listener(mut state: MfBState, l_idx: u64, o_idx: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     if state.agg_listeners[l_idx].calling {
         state.agg_listeners[l_idx].again = true
@@ -470,7 +476,8 @@ priv fn agg_arm_listener(mut state: MfBState, l_idx: u64, o_idx: u64) -> i32 nee
 }
 
 priv fn agg_listen(mut state: MfBState, o_idx: u64, m_idx: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     if state.agg_sources[o_idx].shutdown { return MF_E_SHUTDOWN }
     if state.agg_sources[o_idx].subscribed[m_idx] { return S_OK }
@@ -515,7 +522,8 @@ priv fn agg_failed(mut state: MfBState, o_idx: u64, m_idx: u64, hr: i32, disconn
 }
 
 priv fn agg_announce(mut state: MfBState, o_idx: u64, m_idx: u64, ev_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     let child = match extract_event_unknown(mut state, ev_va, IID_IMFMEDIA_STREAM) {
         .Ok(c) => c
@@ -587,7 +595,8 @@ priv fn agg_announce(mut state: MfBState, o_idx: u64, m_idx: u64, ev_va: u64) ->
 }
 
 priv fn dispatch_agg_listener(mut state: MfBState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(l_idx) = state.agg_listener_by_va.lookup(a.rcx) else {
         return if slot == 1u64 || slot == 2u64 { 0u64 } else { hresult_to_rax(E_INVALIDARG) }
@@ -635,7 +644,7 @@ priv fn dispatch_agg_listener(mut state: MfBState, slot: u64, a: Win64Args) -> u
             let member_src = state.agg_sources[o_idx].members[m_idx].source_va
             let sc = priv_alloc_zero(mut state, 8u64)
             let ehr = if sc == 0u64 { E_OUTOFMEMORY } else { com_call2(mut state, member_src, 5u64, a.rdx, sc) }
-            let ev_va = if sc == 0u64 { 0u64 } else { port_guest_mem.GuestMemSys.rd_u64(sc) }
+            let ev_va = if sc == 0u64 { 0u64 } else { win32_rt_base.rd_u64_io(sc) ?? 0u64 }
             priv_free(mut state, sc)
             if ehr < 0i32 || ev_va == 0u64 {
                 agg_failed(mut state, o_idx, m_idx, if ehr < 0i32 { ehr } else { E_UNEXPECTED }, true)
@@ -700,7 +709,8 @@ priv fn dispatch_agg_listener(mut state: MfBState, slot: u64, a: Win64Args) -> u
 }
 
 priv fn dispatch_agg_stream(mut state: MfBState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(idx) = state.agg_stream_by_va.lookup(a.rcx) else {
         return if slot == 1u64 || slot == 2u64 { 0u64 } else { hresult_to_rax(E_INVALIDARG) }
@@ -784,7 +794,8 @@ priv fn dispatch_agg_stream(mut state: MfBState, slot: u64, a: Win64Args) -> u64
 }
 
 priv fn agg_rollback(mut state: MfBState, idx: u64, running: [bool], move prev_announced: Vec<bool>) needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     if state.agg_sources[idx].shutdown { return }
     state.agg_sources[idx].announced = move prev_announced
@@ -824,7 +835,7 @@ priv fn agg_apply(
     pos_va: u64,
     has_target: bool,
     target_val: i64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost, win32_rt_base.GuestIo } {
     let prior = state.agg_sources[idx].phase
     let running = state.agg_sources[idx].active.clone()
     let announced = state.agg_sources[idx].announced.clone()
@@ -879,7 +890,8 @@ priv fn agg_apply(
 }
 
 priv fn agg_plan(mut state: MfBState, idx: u64, pd_va: u64) -> Result<Vec<u64>, i32> needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     let scount = match com_read_u32_slot(mut state, pd_va, 33u64) {
         .Ok(c) => c.to_u64()
@@ -948,14 +960,15 @@ priv fn agg_begin_issue(mut state: MfBState, idx: u64, next: AggPhase) -> i32 {
     S_OK
 }
 
-priv fn agg_end_issue(mut state: MfBState, idx: u64) needs { port_guest_mem.GuestMemSys, MfBHost } {
+priv fn agg_end_issue(mut state: MfBState, idx: u64) needs { port_guest_mem.GuestMemSys, MfBHost, win32_rt_base.GuestIo } {
     state.agg_sources[idx].issuing = false
     agg_finish(mut state, idx)
     agg_drain(mut state, idx)
 }
 
 priv fn dispatch_agg_source(mut state: MfBState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(idx) = state.agg_source_by_va.lookup(a.rcx) else {
         if slot == 0u64 { let _ = write_null_out(state, a.r8) }
@@ -1040,12 +1053,12 @@ priv fn dispatch_agg_source(mut state: MfBState, slot: u64, a: Win64Args) -> u64
                 if !readable_range(a.r9, 16u64) {
                     hr = E_POINTER
                 } else {
-                    let vt = port_guest_mem.GuestMemSys.rd_u16(a.r9)
+                    let vt = win32_rt_base.rd_u16_io(a.r9) ?? 0u16
                     if vt == VT_EMPTY {
                         has_t = false
                     } else if vt == VT_I8 {
                         has_t = true
-                        tv = port_guest_mem.GuestMemSys.rd_u64(a.r9 + 8u64).cast_signed()
+                        tv = (win32_rt_base.rd_u64_io(a.r9 + 8u64) ?? 0u64).cast_signed()
                     } else {
                         hr = MF_E_INVALID_POSITION
                     }
@@ -1110,7 +1123,7 @@ priv fn agg_cleanup_partial(
     streams: Vec<AggBinding>,
     master: u64,
     queue: u64,
-) needs { port_guest_mem.GuestMemSys, MfBHost } {
+) needs { port_guest_mem.GuestMemSys, MfBHost, win32_rt_base.GuestIo } {
     for m in members {
         com_call_release(mut state, m.source_va)
         com_call_release(mut state, m.original_pd_va)
@@ -1125,7 +1138,7 @@ pub fn mf_create_aggregate_source(
     mut state: MfBState,
     collection_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     if !write_null_out(state, out_va) { return E_POINTER }
     if collection_va == 0u64 { return E_POINTER }
@@ -1147,9 +1160,9 @@ pub fn mf_create_aggregate_source(
     if sc == 0u64 { return E_OUTOFMEMORY }
 
     for m in 0u64..count.to_u64() {
-        port_guest_mem.GuestMemSys.wr_u64(sc, 0u64)
+        let _ = win32_rt_base.wr_u64_io(sc, 0u64)
         let ehr = com_call2(mut state, collection_va, 4u64, m, sc)
-        let val = port_guest_mem.GuestMemSys.rd_u64(sc)
+        let val = win32_rt_base.rd_u64_io(sc) ?? 0u64
         if ehr < 0i32 || val == 0u64 {
             priv_free(mut state, sc)
             agg_cleanup_partial(mut state, members, streams, 0u64, 0u64)

@@ -57,7 +57,8 @@ priv fn quality_reset(mut state: MfBState, idx: u64) {
 }
 
 priv fn quality_release_graph(mut state: MfBState, g: QualityGraph) needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     let keys = g.nodes.keys_view()
     for k in keys {
@@ -69,7 +70,8 @@ priv fn quality_release_graph(mut state: MfBState, g: QualityGraph) needs {
 }
 
 priv fn quality_finalize_if_dead(mut state: MfBState, idx: u64) needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     if !state.quality_mgrs[idx].alive { return }
     if state.quality_mgrs[idx].refs > 0u32 || state.quality_mgrs[idx].pin_count > 0u32 { return }
@@ -123,7 +125,8 @@ priv fn quality_blocked_remove_sender(mut state: MfBState, idx: u64, sender: u64
 }
 
 priv fn quality_build_graph(mut state: MfBState, topo_va: u64) -> Result<QualityGraph, i32> needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     if topo_va == 0u64 { return .Err(E_POINTER) }
     let _ = com_call_add_ref(mut state, topo_va)
@@ -138,12 +141,12 @@ priv fn quality_build_graph(mut state: MfBState, topo_va: u64) -> Result<Quality
         com_call_release(mut state, topo_va)
         return .Err(chr)
     }
-    let count = port_guest_mem.GuestMemSys.rd_u16(sc).to_u64()
+    let count = (win32_rt_base.rd_u16_io(sc) ?? 0u16).to_u64()
     let nodes: Map<u64, QualityNode> = Map.new()
     for i in 0u64..count {
-        port_guest_mem.GuestMemSys.wr_u64(sc, 0u64)
+        let _ = win32_rt_base.wr_u64_io(sc, 0u64)
         let ghr = com_call2(mut state, topo_va, 37u64, i, sc)
-        let node = port_guest_mem.GuestMemSys.rd_u64(sc)
+        let node = win32_rt_base.rd_u64_io(sc) ?? 0u64
         if ghr < 0i32 || node == 0u64 {
             priv_free(mut state, sc)
             quality_release_graph(mut state, QualityGraph { topology_va: topo_va, nodes: move nodes })
@@ -169,7 +172,8 @@ priv fn quality_build_graph(mut state: MfBState, topo_va: u64) -> Result<Quality
 }
 
 priv fn quality_read_event(mut state: MfBState, ev_va: u64) -> Result<(port_bytes.Guid, i64), i32> needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     let kind = match com_read_u32_slot(mut state, ev_va, 33u64) {
         .Ok(k) => k
@@ -192,8 +196,8 @@ priv fn quality_read_event(mut state: MfBState, ev_va: u64) -> Result<(port_byte
         priv_free(mut state, pv)
         return .Err(vhr)
     }
-    let vt = port_guest_mem.GuestMemSys.rd_u16(pv)
-    let ticks = port_guest_mem.GuestMemSys.rd_u64(pv + 8u64).cast_signed()
+    let vt = win32_rt_base.rd_u16_io(pv) ?? 0u16
+    let ticks = (win32_rt_base.rd_u64_io(pv + 8u64) ?? 0u64).cast_signed()
     let _ = prop_variant_clear(mut state, pv)
     priv_free(mut state, pv)
     if vt != VT_I8
@@ -206,7 +210,8 @@ priv fn quality_read_event(mut state: MfBState, ev_va: u64) -> Result<(port_byte
 }
 
 priv fn quality_is_video_sink(mut state: MfBState, obj_va: u64) -> bool needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     let (qhr, sink) = com_call_qi(mut state, obj_va, IID_IMFSTREAM_SINK)
     if qhr < 0i32 || sink == 0u64 { return false }
@@ -222,7 +227,8 @@ priv fn quality_is_video_sink(mut state: MfBState, obj_va: u64) -> bool needs {
 }
 
 priv fn quality_qi(mut state: MfBState, base: u64, iid_va: u64, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     if !write_null_out(state, out_va) { return E_POINTER }
     let .Some(idx) = state.quality_by_va.lookup(base) else { return E_INVALIDARG }
@@ -246,7 +252,7 @@ priv fn quality_notify_sample(
     node_va: u64,
     stream_idx: i32,
     sample_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost, win32_rt_base.GuestIo } {
     if state.quality_mgrs[idx].shutdown { return MF_E_SHUTDOWN }
     if node_va == 0u64 || sample_va == 0u64 { return E_POINTER }
     if stream_idx < 0i32 { return E_INVALIDARG }
@@ -315,7 +321,7 @@ priv fn quality_notify_quality_event(
     idx: u64,
     obj_va: u64,
     ev_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost, win32_rt_base.GuestIo } {
     if state.quality_mgrs[idx].shutdown { return MF_E_SHUTDOWN }
     if obj_va == 0u64 || ev_va == 0u64 { return E_POINTER }
     if !state.quality_mgrs[idx].has_graph { return MF_E_INVALIDREQUEST }
@@ -357,7 +363,7 @@ priv fn quality_handle_feedback(
     obj_va: u64,
     ev_va: u64,
     nodes: Map<u64, QualityNode>,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost, win32_rt_base.GuestIo } {
     let (ext, ticks) = match quality_read_event(mut state, ev_va) {
         .Ok(p) => p
         .Err(hr) => return hr
@@ -438,7 +444,7 @@ priv fn quality_handle_feedback(
                         break
                     }
                     let nqhr = com_call2(mut state, adv2, 8u64, ev_va, fsc)
-                    let flags = port_guest_mem.GuestMemSys.rd_u32(fsc)
+                    let flags = win32_rt_base.rd_u32_io(fsc) ?? 0u32
                     priv_free(mut state, fsc)
                     com_call_release(mut state, adv2)
                     if nqhr < 0i32 {
@@ -495,9 +501,9 @@ priv fn quality_handle_feedback(
             break
         }
         for ii in 0u64..in_cnt.to_u64() {
-            port_guest_mem.GuestMemSys.wr_u64(isc, 0u64)
+            let _ = win32_rt_base.wr_u64_io(isc, 0u64)
             let gihr = com_call3(mut state, qn.node_va, 42u64, ii, isc, isc + 8u64)
-            let up = port_guest_mem.GuestMemSys.rd_u64(isc)
+            let up = win32_rt_base.rd_u64_io(isc) ?? 0u64
             if gihr >= 0i32 && up != 0u64 {
                 queue.push(up)
                 com_call_release(mut state, up)
@@ -534,7 +540,8 @@ priv fn quality_handle_feedback(
 }
 
 priv fn dispatch_quality_mgr(mut state: MfBState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     let base = a.rcx
     let .Some(idx) = state.quality_by_va.lookup(base) else {
@@ -675,7 +682,8 @@ priv fn dispatch_quality_mgr(mut state: MfBState, slot: u64, a: Win64Args) -> u6
 }
 
 priv fn dispatch_quality_sink(mut state: MfBState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     if a.rcx < 8u64 {
         return if slot == 1u64 || slot == 2u64 { 0u64 } else { hresult_to_rax(E_INVALIDARG) }
@@ -741,7 +749,7 @@ priv fn dispatch_quality_sink(mut state: MfBState, slot: u64, a: Win64Args) -> u
 pub fn mf_create_standard_quality_manager(
     mut state: MfBState,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     if !write_null_out(state, out_va) { return E_POINTER }
     if !ensure_vtables(mut state) { return E_OUTOFMEMORY }

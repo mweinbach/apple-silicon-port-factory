@@ -154,7 +154,7 @@ priv fn target_is_seekable_bytestream(target: OutputTarget) -> bool {
 priv fn target_from_byte_stream(
     mut state: MfreadwriteExtState,
     ptr: u64,
-) -> Result<OutputTarget, i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> Result<OutputTarget, i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     // IMFByteStream::GetCapabilities is slot 3.
     let (hr, caps) = match com_get_u32_0(mut state, ptr, 3u64) {
         .Ok(c) => (S_OK, c)
@@ -181,7 +181,7 @@ priv fn com_bytestream_write_all(
     mut state: MfreadwriteExtState,
     ptr: u64,
     data: [u8],
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     if data.is_empty() { return .Ok(0u64) }
     let scratch_len = min_u64(data.len(), STREAM_WRITE_CHUNK)
     let buf_va = heap_alloc_zero(mut state, scratch_len)
@@ -251,7 +251,7 @@ priv fn target_write_all(
     mut state: MfreadwriteExtState,
     mut target: OutputTarget,
     data: [u8],
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     if data.is_empty() { return .Ok(()) }
     let cur = std.mem.replace(mut target, .Memory { buf: [], pos: 0u64 })
     match cur {
@@ -312,7 +312,7 @@ priv fn target_seek_start(
     mut state: MfreadwriteExtState,
     mut target: OutputTarget,
     offset: u64,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     let cur = std.mem.replace(mut target, .Memory { buf: [], pos: 0u64 })
     match cur {
         .HostFile { handle } => {
@@ -367,7 +367,7 @@ priv fn target_seek_start(
 priv fn target_flush_final(
     mut state: MfreadwriteExtState,
     target: OutputTarget,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     match target {
         .HostFile { handle } => {
             if MfreadwriteExtHost.file_flush(handle) < 0i32 { .Err(E_FAIL) } else { .Ok(()) }
@@ -389,7 +389,7 @@ priv fn target_flush_final(
 priv fn muxer_close_target(
     mut state: MfreadwriteExtState,
     move target: OutputTarget,
-) needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+) needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost, win32_rt_base.GuestIo } {
     match target {
         .HostFile { handle } => {
             if handle != 0u64 { MfreadwriteExtHost.file_close(handle) }

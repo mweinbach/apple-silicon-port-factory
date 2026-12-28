@@ -19,11 +19,11 @@ pub const PEER_SOCKET_WORKER_VA: u64 = 0xFFFF_4000_38F0_0090u64
 /// Complete a pending `ISocket` async op without holding `MfplatBStateLease`
 /// across `mf_publish_and_invoke_async` or `IUnknown::Release`.
 /// Returns `.StateUnavailable` when `SLOT_MFPLAT_B` is currently contended.
-pub fn complete_socket_op_unlocked(
+pub fn complete_socket_op_unlocked_io(
     op_id: u64,
     status: i32,
     bytes: u32,
-) -> MfplatBUnlockedResult needs { port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease } {
+) -> MfplatBUnlockedResult needs { port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease, win32_rt_base.GuestIo } {
     let .Some(state) = MfplatBStateLease.take() else { return .StateUnavailable }
     if state.destroyed {
         MfplatBStateLease.put(move state)
@@ -66,15 +66,25 @@ pub fn complete_socket_op_unlocked(
     .Handled(res_i32(hr))
 }
 
+pub fn complete_socket_op_unlocked(
+    op_id: u64,
+    status: i32,
+    bytes: u32,
+) -> MfplatBUnlockedResult needs { port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        complete_socket_op_unlocked_io(op_id, status, bytes)
+    }
+}
+
 /// Complete a pending `ISocketListener` accept op without holding
 /// `MfplatBStateLease` across `mf_publish_and_invoke_async` or `Release`.
 /// Returns `.StateUnavailable` when `SLOT_MFPLAT_B` is currently contended
 /// (leaving `accepted_sock` open for the caller to retry).
-pub fn complete_accept_op_unlocked(
+pub fn complete_accept_op_unlocked_io(
     op_id: u64,
     accepted_sock: u64,
     status: i32,
-) -> MfplatBUnlockedResult needs { port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease } {
+) -> MfplatBUnlockedResult needs { port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease, win32_rt_base.GuestIo } {
     let .Some(state) = MfplatBStateLease.take() else { return .StateUnavailable }
     if state.destroyed {
         MfplatBStateLease.put(move state)
@@ -168,4 +178,14 @@ pub fn complete_accept_op_unlocked(
     }
     com_release_unlocked(result_va)
     .Handled(res_i32(hr))
+}
+
+pub fn complete_accept_op_unlocked(
+    op_id: u64,
+    accepted_sock: u64,
+    status: i32,
+) -> MfplatBUnlockedResult needs { port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        complete_accept_op_unlocked_io(op_id, accepted_sock, status)
+    }
 }

@@ -38,17 +38,28 @@ priv fn planar_contiguous_bytes(p: PlanarLayout, row_bytes: u32, height: u32) ->
 /// Strided 2D image copy supporting positive and negative pitches (overlap-safe).
 pub fn copy_image_rows(
     dst: u64, dst_stride: i32, src: u64, src_stride: i32, width_bytes: u32, lines: u32
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if width_bytes == 0u32 || lines == 0u32 { return S_OK }
     if dst == 0u64 || src == 0u64 { return E_INVALIDARG }
     let w = width_bytes.to_u64()
     let ds = dst_stride.to_i64()
     let ss = src_stride.to_i64()
+    let tmp: Vec<u8> = []
     for y in 0u32..lines {
         let yi = y.to_i64()
         let .Some(d_row) = checked_add_signed64(dst, yi * ds) else { return E_INVALIDARG }
         let .Some(s_row) = checked_add_signed64(src, yi * ss) else { return E_INVALIDARG }
-        port_guest_mem.GuestMemSys.move_bytes(d_row, s_row, w)
+        if tmp.is_empty() {
+            if !win32_rt_base.GuestIo.probe(s_row, w, false) || !win32_rt_base.GuestIo.probe(d_row, w, true) {
+                return E_POINTER
+            }
+            tmp = Vec.zeroed_u8(w)
+        }
+        if !win32_rt_base.GuestIo.read_into(s_row, mut tmp.view_of_mut())
+            || !win32_rt_base.GuestIo.write_from(d_row, tmp.view_of())
+        {
+            return E_POINTER
+        }
     }
     S_OK
 }
@@ -56,7 +67,7 @@ pub fn copy_image_rows(
 priv fn copy_planar_image(
     planar: PlanarLayout, dst: u64, dst_stride: i32, src: u64, src_stride: i32,
     row_bytes: u32, height: u32
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let hr = copy_image_rows(dst, dst_stride, src, src_stride, row_bytes, height)
     if hr < 0i32 || planar == .Packed { return hr }
     let .Some(dst_next) = checked_add_signed64(dst, dst_stride.to_i64() * height.to_i64()) else { return E_INVALIDARG }
@@ -149,7 +160,7 @@ pub fn media_buffer_2d_size(width: u32, height: u32, fourcc: u32) -> Result<u32,
 /// `HRESULT WINAPI MFCreate2DMediaBuffer(DWORD dwWidth, DWORD dwHeight, DWORD dwFourCC, BOOL fBottomUp, IMFMediaBuffer **ppBuffer)`.
 pub fn mf_create_2d_media_buffer(
     mut state: MfplatBState, width: u32, height: u32, fourcc: u32, bottom_up: i32, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     write_null_out(out_va)
     let (row_bytes, stride, planar) = match layout_2d_media_buffer(width, fourcc, bottom_up) {
@@ -183,7 +194,7 @@ pub fn mf_create_2d_media_buffer(
 /// `HRESULT WINAPI MFCreateMediaBufferFromMediaType(IMFMediaType *pMediaType, LONGLONG llDuration, DWORD dwMinLength, DWORD dwMinAlignment, IMFMediaBuffer **ppBuffer)`.
 pub fn mf_create_media_buffer_from_media_type(
     mut state: MfplatBState, media_va: u64, duration: i64, min_length: u32, min_alignment: u32, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if media_va == 0u64 { return E_INVALIDARG }
     if out_va == 0u64 { return E_POINTER }
     write_null_out(out_va)
@@ -280,7 +291,7 @@ priv fn membuf_release(mut state: MfplatBState, base: u64) -> u32 needs { port_g
     left
 }
 
-priv fn membuf_qi(mut state: MfplatBState, base: u64, iid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn membuf_qi(mut state: MfplatBState, base: u64, iid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     write_null_out(out_va)
     let .Some(e) = state.membufs.get_view(base) else { return E_INVALIDARG }
@@ -303,7 +314,7 @@ priv fn membuf_qi(mut state: MfplatBState, base: u64, iid_va: u64, out_va: u64) 
 
 priv fn membuf_media_dispatch(
     mut state: MfplatBState, slot: u64, a: Win64Args
-) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys } {
+) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let base = a.rcx
     match slot {
         0u64 => res_i32(membuf_qi(mut state, base, a.rdx, a.r8))
@@ -399,7 +410,7 @@ priv fn membuf_media_dispatch(
 
 priv fn membuf_2d_dispatch(
     mut state: MfplatBState, slot: u64, a: Win64Args
-) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if a.rcx < 8u64 {
         if slot == 0u64 { write_null_out(a.r8); return res_i32(E_INVALIDARG) }
         if slot == 1u64 || slot == 2u64 { return res_u32(0u32) }
@@ -529,7 +540,7 @@ priv fn membuf_2d_dispatch(
 
 priv fn membuf_svc_dispatch(
     mut state: MfplatBState, slot: u64, a: Win64Args
-) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys } {
+) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let base = sat_sub64(a.rcx, 16u64)
     match slot {
         0u64 => res_i32(membuf_qi(mut state, base, a.rdx, a.r8))
@@ -550,18 +561,18 @@ priv fn membuf_svc_dispatch(
 }
 
 // Shared `IMFMediaBuffer` COM call helpers
-priv fn buf_unlock_any(mut state: MfplatBState, buf_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+priv fn buf_unlock_any(mut state: MfplatBState, buf_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     com_call_slot3(mut state, buf_va, 4u64, 0u64, 0u64, 0u64)
 }
 
-priv fn buf_get_current_len_any(mut state: MfplatBState, buf_va: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+priv fn buf_get_current_len_any(mut state: MfplatBState, buf_va: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     com_get_u32_slot(mut state, buf_va, 5u64)
 }
 
-priv fn buf_set_current_len_any(mut state: MfplatBState, buf_va: u64, len: u32) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+priv fn buf_set_current_len_any(mut state: MfplatBState, buf_va: u64, len: u32) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     com_call_slot3(mut state, buf_va, 6u64, len.to_u64(), 0u64, 0u64)
 }
 
-priv fn buf_get_max_len_any(mut state: MfplatBState, buf_va: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+priv fn buf_get_max_len_any(mut state: MfplatBState, buf_va: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     com_get_u32_slot(mut state, buf_va, 7u64)
 }

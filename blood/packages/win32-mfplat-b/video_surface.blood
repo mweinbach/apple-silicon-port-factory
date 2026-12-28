@@ -26,13 +26,13 @@ priv fn is_planar_d3d9_fourcc(fmt: u32) -> bool {
 
 priv fn surfbuf_unmap(
     mut state: MfplatBState, surface_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     com_call_slot3(mut state, surface_va, 14u64, 0u64, 0u64, 0u64)
 }
 
 priv fn surfbuf_map(
     mut state: MfplatBState, surface_va: u64, active: u32, height: u32
-) -> Result<SurfaceMap, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> Result<SurfaceMap, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     let sc = alloc_scratch(mut state, 16u64)
     if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
     let hr = com_call_slot3(mut state, surface_va, 13u64, sc, 0u64, 0u64)
@@ -80,7 +80,7 @@ priv fn surfbuf_transfer(
     bottom_up: bool,
     linear_va: u64,
     to_surface: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     let rect = match surfbuf_map(mut state, surface_va, active, height) {
         .Ok(r) => r
         .Err(hr) => return hr
@@ -111,7 +111,7 @@ priv fn surfbuf_add_ref(mut state: MfplatBState, this: u64, offset: u64) -> u32 
 
 priv fn surfbuf_release(
     mut state: MfplatBState, this: u64, offset: u64
-) -> u32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     let .Some(base) = surfbuf_base(this, offset) else { return 0u32 }
     let .Some(e) = state.surfbufs.remove(base) else { return 0u32 }
     if e.refs <= 1u32 {
@@ -132,7 +132,7 @@ priv fn surfbuf_release(
 
 priv fn surfbuf_qi(
     mut state: MfplatBState, this: u64, offset: u64, iid_va: u64, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     write_null_out(out_va)
     let .Some(base) = surfbuf_base(this, offset) else { return E_INVALIDARG }
@@ -154,7 +154,7 @@ priv fn surfbuf_qi(
 
 priv fn surfbuf_lock_linear(
     mut state: MfplatBState, base: u64, data_out: u64, max_out: u64, cur_out: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if data_out == 0u64 { return E_POINTER }
     let .Some(e) = state.surfbufs.remove(base) else { return E_INVALIDARG }
     if e.mode == .Linear {
@@ -216,7 +216,7 @@ priv fn surfbuf_lock_linear(
 
 priv fn surfbuf_unlock_linear(
     mut state: MfplatBState, base: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     let .Some(e) = state.surfbufs.remove(base) else { return E_INVALIDARG }
     if e.mode != .Linear {
         state.surfbufs.insert(base, move e)
@@ -249,7 +249,7 @@ priv fn surfbuf_unlock_linear(
 
 priv fn surfbuf_lock_2d_inner(
     mut state: MfplatBState, this: u64, flags: u32
-) -> Result<SurfaceMap, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> Result<SurfaceMap, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     let .Some(base) = surfbuf_base(this, SURF_OFFSET_2D) else { return .Err(E_INVALIDARG) }
     let .Some(e) = state.surfbufs.remove(base) else { return .Err(E_INVALIDARG) }
     match e.mode {
@@ -309,7 +309,7 @@ priv fn surfbuf_lock_2d_inner(
 
 priv fn surfbuf_copy_2d(
     mut state: MfplatBState, this: u64, data_va: u64, bytes: u32, to_surface: bool
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if data_va == 0u64 { return E_POINTER }
     let .Some(base) = surfbuf_base(this, SURF_OFFSET_2D) else { return E_INVALIDARG }
     let .Some(e) = state.surfbufs.remove(base) else { return E_INVALIDARG }
@@ -341,7 +341,7 @@ priv fn surfbuf_copy_2d(
 /// rectangle with the right pitch but insufficient height cannot overrun.
 pub fn copy_to_2d_destination(
     mut state: MfplatBState, destination: u64, src_va: u64, stride: i32, active: u32, height: u32
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if height == 0u32 { return E_INVALIDARG }
     let sc = alloc_scratch(mut state, 24u64)
     if sc == 0u64 { return E_OUTOFMEMORY }
@@ -383,7 +383,7 @@ pub fn copy_to_2d_destination(
 
 priv fn surfbuf_media_dispatch(
     mut state: MfplatBState, slot: u64, a: Win64Args
-) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     let base = a.rcx
     match slot {
         0u64 => res_i32(surfbuf_qi(mut state, base, 0u64, a.rdx, a.r8))
@@ -416,7 +416,7 @@ priv fn surfbuf_media_dispatch(
 
 priv fn surfbuf_2d_dispatch(
     mut state: MfplatBState, slot: u64, a: Win64Args
-) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     let this = a.rcx
     match slot {
         0u64 => res_i32(surfbuf_qi(mut state, this, SURF_OFFSET_2D, a.rdx, a.r8))
@@ -538,7 +538,7 @@ priv fn surfbuf_2d_dispatch(
 
 priv fn surfbuf_svc_dispatch(
     mut state: MfplatBState, slot: u64, a: Win64Args
-) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     let this = a.rcx
     match slot {
         0u64 => res_i32(surfbuf_qi(mut state, this, SURF_OFFSET_SVC, a.rdx, a.r8))
@@ -568,7 +568,7 @@ priv fn surfbuf_svc_dispatch(
 /// `HRESULT WINAPI MFCreateDXSurfaceBuffer(REFIID riid, IUnknown *punkSurface, BOOL fBottomUpWhenLinear, IMFMediaBuffer **ppBuffer)`.
 pub fn mf_create_dx_surface_buffer(
     mut state: MfplatBState, riid_va: u64, surface_va: u64, bottom_up: i32, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     write_null_out(out_va)
     if guest_read_guid(riid_va) != .Some(IID_IDIRECT3DSURFACE9) || surface_va == 0u64 {

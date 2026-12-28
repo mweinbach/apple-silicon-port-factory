@@ -77,7 +77,7 @@ priv fn asf_mask(num: u16) -> Result<U128Mask, i32> {
     .Ok(U128Mask.bit(num.to_u32()) ?? U128Mask.zero())
 }
 
-priv fn asf_attr_nonzero_u32(mut st: MfCoreState, obj: u64, key: port_bytes.Guid) -> Result<Option<u32>, i32> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn asf_attr_nonzero_u32(mut st: MfCoreState, obj: u64, key: port_bytes.Guid) -> Result<Option<u32>, i32> needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     match com_attr_get_u32(mut st, obj, key) {
         .Ok(.Some(v)) => .Ok(if v != 0u32 { .Some(v) } else { .None })
         .Ok(.None) => .Ok(.None)
@@ -85,7 +85,7 @@ priv fn asf_attr_nonzero_u32(mut st: MfCoreState, obj: u64, key: port_bytes.Guid
     }
 }
 
-priv fn asf_read_track(mut st: MfCoreState, profile: u64, index: u32) -> Result<AsfTrack, i32> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn asf_read_track(mut st: MfCoreState, profile: u64, index: u32) -> Result<AsfTrack, i32> needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let .Some(sc) = scratch_alloc(mut st, 16u64) else { return .Err(E_OUTOFMEMORY) }
     let hr = com_call_hr(mut st, profile, 34u32, [index.to_u64(), sc, sc + 8u64])
     let number = guest_rd_u16(sc) ?? 0u16
@@ -141,7 +141,7 @@ priv fn asf_read_track(mut st: MfCoreState, profile: u64, index: u32) -> Result<
     .Ok(AsfTrack { number, mask, has_average: has_avg, average: avg_v, has_maximum: has_max, maximum: max_v, priority: std.u64.MAX })
 }
 
-priv fn asf_read_exclusion(mut st: MfCoreState, profile: u64, index: u32, known: U128Mask) -> Result<AsfExclusion, i32> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn asf_read_exclusion(mut st: MfCoreState, profile: u64, index: u32, known: U128Mask) -> Result<AsfExclusion, i32> needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let obj = match com_get_ptr_1(mut st, profile, 40u32, index.to_u64()) {
         .Ok(p) => p
         .Err(e) => return .Err(e)
@@ -205,7 +205,7 @@ priv fn asf_read_exclusion(mut st: MfCoreState, profile: u64, index: u32, known:
     .Ok(AsfExclusion { object_va: obj, members, records: move records, kind })
 }
 
-priv fn asf_read_priorities(mut st: MfCoreState, profile: u64, mut tracks: Vec<AsfTrack>) -> Result<U128Mask, i32> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn asf_read_priorities(mut st: MfCoreState, profile: u64, mut tracks: Vec<AsfTrack>) -> Result<U128Mask, i32> needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let obj = match com_get_ptr_0(mut st, profile, 44u32) {
         .Ok(p) => p
         .Err(hr) => {
@@ -377,7 +377,7 @@ priv fn asf_compute_steps(sel: AsfSelectorObj) -> Result<Vec<AsfStep>, i32> {
     .Ok(move steps)
 }
 
-priv fn dispatch_asf_selector_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn dispatch_asf_selector_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let .Some(entry) = lookup_com(st, a.rcx, KIND_ASF_SELECTOR) else {
         if slot == 1u32 || slot == 2u32 { return 0u64 }
         return hr_to_rax(E_INVALIDARG)
@@ -612,7 +612,7 @@ pub fn mf_create_asf_stream_selector(
     mut st: MfCoreState,
     profile_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !writable_guest(st, out_va, 8u64) { return E_POINTER }
     write_null_out(out_va)
     if profile_va == 0u64 { return E_POINTER }

@@ -155,7 +155,7 @@ priv fn create_mf_socket_from_existing(
 
 priv fn gather_io_buffers(
     bufs_va: u64, count: u32
-) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if bufs_va == 0u64 || count == 0u32 || count > MAX_IO_BUFFERS { return .Err(E_INVALIDARG) }
     let .Some(table_bytes) = checked_mul64(count.to_u64(), MFNETIOBUFFER_SIZE) else {
         return .Err(E_INVALIDARG)
@@ -203,7 +203,7 @@ priv fn begin_socket_op(
     permit_bytes: u64,
     callback_va: u64,
     unk_state_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     let .Some(generation) = MfplatBHost.active_generation() else { return MF_E_SHUTDOWN }
     let (socket_id, sock, protocol, flags, _) = match verify_socket_live(mut state, base, check_peer) {
         .Ok(v) => move v
@@ -255,7 +255,7 @@ priv fn begin_socket_op(
 /// checks before copying received data into `recv_buf_va`/`remote_out_va`.
 pub fn complete_socket_op(
     mut state: MfplatBState, op_id: u64, status: i32, bytes: u32
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     let .Some(result_va) = state.socket_op_by_id.remove(op_id) else { return E_INVALIDARG }
     let .Some(op) = state.socket_ops.remove(result_va) else { return E_INVALIDARG }
     let callback_va = op.callback_va
@@ -288,7 +288,7 @@ pub fn release_socket_op(mut state: MfplatBState, result_va: u64) {
 
 priv fn take_socket_op(
     mut state: MfplatBState, socket_id: u64, expected: SocketOpKind, result_va: u64
-) -> Result<(i32, u32), i32> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> Result<(i32, u32), i32> needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if result_va == 0u64 { return .Err(E_INVALIDARG) }
     if !state.socket_ops.contains(result_va) { return .Err(E_INVALIDARG) }
     let .Some(pin) = com_retain(mut state, result_va) else { return .Err(E_INVALIDARG) }
@@ -323,7 +323,7 @@ priv fn take_socket_op(
 priv fn sock_begin_recv_kind(
     mut state: MfplatBState, base: u64, kind: SocketOpKind,
     buf_va: u64, cb_buf: u32, remote_out_va: u64, cb_va: u64, unk_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     let .Some(e) = state.sockets.get_view(base) else { return E_INVALIDARG }
     let protocol = e.protocol
     let len = cb_buf.to_u64()
@@ -343,7 +343,7 @@ priv fn sock_begin_recv_kind(
 
 priv fn sock_end_recv_kind(
     mut state: MfplatBState, base: u64, kind: SocketOpKind, result_va: u64, out_bytes_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     let .Some(e) = state.sockets.get_view(base) else { return E_INVALIDARG }
     let sid = e.id
     let protocol = e.protocol
@@ -362,7 +362,7 @@ priv fn sock_end_recv_kind(
 
 priv fn sock_get_options(
     mut state: MfplatBState, base: u64, option: u32, val_va: u64, len_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if !state.sockets.contains(base) { return E_INVALIDARG }
     if val_va == 0u64 || len_va == 0u64 { return E_INVALIDARG }
     if !writable_bytes(len_va, 4u64) { return E_POINTER }
@@ -429,7 +429,7 @@ priv fn sock_get_options(
 
 priv fn sock_set_options(
     mut state: MfplatBState, base: u64, option: u32, val_va: u64, val_len: u32
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if !state.sockets.contains(base) { return E_INVALIDARG }
     if val_va == 0u64 { return E_INVALIDARG }
     let (_, sock, _, _, _) = match verify_socket_live(mut state, base, false) {
@@ -464,7 +464,7 @@ priv fn sock_set_options(
 
 priv fn sock_multicast(
     mut state: MfplatBState, base: u64, group_va: u64, source_va: u64, join: bool
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     let (_, sock, protocol, _, local) = match verify_socket_live(mut state, base, false) {
         .Ok(v) => move v
         .Err(hr) => return hr
@@ -507,7 +507,7 @@ priv fn sock_multicast(
 
 priv fn socket_dispatch(
     mut state: MfplatBState, slot: u64, a: Win64Args
-) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     let base = a.rcx
     match slot {
         0u64 => {
@@ -667,7 +667,7 @@ priv fn socket_dispatch(
 /// `HRESULT WINAPI MFCreateSocket(int protocol, const SOCKADDR_STORAGE *pLocalAddr, DWORD dwFlags, ISocket **ppSocket)`.
 pub fn mf_create_socket(
     mut state: MfplatBState, protocol: i32, local_addr_va: u64, flags: u32, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if ensure_socket_platform_started() is .Err(hr) { return hr }
     if local_addr_va == 0u64 || out_va == 0u64 { return E_INVALIDARG }
     if !writable_bytes(out_va, 8u64) { return E_POINTER }
@@ -765,7 +765,7 @@ priv fn verify_listener_live(
 /// Host completion hook for a pending `submit_accept_op(op_id, ...)`.
 pub fn complete_accept_op(
     mut state: MfplatBState, op_id: u64, accepted_sock: u64, status: i32
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     let .Some(result_va) = state.accept_op_by_id.remove(op_id) else {
         if accepted_sock != INVALID_SOCKET && accepted_sock != 0u64 {
             let _ = MfplatBHost.wsa_closesocket(accepted_sock)
@@ -865,7 +865,7 @@ pub fn release_accept_op(
 
 priv fn listener_dispatch(
     mut state: MfplatBState, slot: u64, a: Win64Args
-) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     let base = a.rcx
     match slot {
         0u64 => {
@@ -1069,7 +1069,7 @@ priv fn listener_dispatch(
 /// `HRESULT WINAPI MFCreateSocketListener(int fUseSocketSvc, const SOCKADDR_STORAGE *pLocalAddr, ISocketListener **ppListener)`.
 pub fn mf_create_socket_listener(
     mut state: MfplatBState, _use_svc: i32, local_addr_va: u64, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if ensure_socket_platform_started() is .Err(hr) { return hr }
     if local_addr_va == 0u64 || out_va == 0u64 { return E_INVALIDARG }
     if !writable_bytes(out_va, 8u64) { return E_POINTER }

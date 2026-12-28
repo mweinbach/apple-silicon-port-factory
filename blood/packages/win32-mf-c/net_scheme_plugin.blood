@@ -72,7 +72,8 @@ priv fn net_release_progress(mut state: MfCState, progress_id: u64) {
 }
 
 priv fn net_qi(mut state: MfCState, this_va: u64, off: u64, riid_va: u64, ppv_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     if ppv_va == 0u64 { return E_POINTER }
     write_null_out(ppv_va)
@@ -122,7 +123,7 @@ priv fn net_release(mut state: MfCState, this_va: u64, off: u64) -> u32 needs {
 priv fn net_parse_local_url(
     mut state: MfCState,
     url_va: u64,
-) -> Result<(Vec<u16>, Vec<u16>), i32> needs { port_guest_mem.GuestMemSys, MfCHost } {
+) -> Result<(Vec<u16>, Vec<u16>), i32> needs { port_guest_mem.GuestMemSys, MfCHost, win32_rt_base.GuestIo } {
     if url_va == 0u64 { return .Err(E_POINTER) }
     let (units, name) = match read_guest_wide_lossy(url_va, 32_768u64) {
         .Ok(pair) => pair
@@ -159,7 +160,8 @@ priv fn net_parse_local_url(
 }
 
 priv fn net_begin_create_object(mut state: MfCState, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let this_va = a.rcx
     let url_va = a.rdx
@@ -228,7 +230,8 @@ priv fn net_begin_create_object(mut state: MfCState, a: Win64Args) -> i32 needs 
 }
 
 priv fn net_end_create_object(mut state: MfCState, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let this_va = a.rcx
     let result_va = a.rdx
@@ -276,7 +279,8 @@ priv fn net_cancel_object_creation(mut state: MfCState, this_va: u64, cookie_va:
 }
 
 priv fn net_work_release(mut state: MfCState, this_va: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(job) = state.net_jobs.remove(this_va) else { return 0u32 }
     if release_u32(job.refs) is .Some(next) {
@@ -302,7 +306,7 @@ priv fn net_open_local_target(
     original_url: [u16],
     flags: u32,
     props_va: u64,
-) -> Result<(u32, u64), i32> needs { port_guest_mem.GuestMemSys, MfCHost } {
+) -> Result<(u32, u64), i32> needs { port_guest_mem.GuestMemSys, MfCHost, win32_rt_base.GuestIo } {
     let access: u32 = if (flags & NET_WRITE) != 0u32 { 3u32 } else { 1u32 }
     let w_path = alloc_wide_z_units(mut state, path_units)
     if w_path == 0u64 { return .Err(E_OUTOFMEMORY) }
@@ -327,7 +331,7 @@ priv fn net_open_local_target(
         com_call_release(mut state, stream_va)
         return .Err(E_OUTOFMEMORY)
     }
-    port_guest_mem.GuestMemSys.wr_u32(scratch, NET_OBJECT_INVALID)
+    let _ = win32_rt_base.wr_u32_io(scratch, NET_OBJECT_INVALID)
     let args: [u64; 6] = [stream_va, w_url, flags.to_u64(), props_va, scratch, scratch + 8u64]
     let .Some(raw) = com_call_raw(mut state, resolver_va, 4u64, args) else {
         priv_free(mut state, w_url)
@@ -337,8 +341,8 @@ priv fn net_open_local_target(
         return .Err(E_UNEXPECTED)
     }
     let chr = (raw & 0xFFFF_FFFFu64).to_u32().cast_signed()
-    let kind = port_guest_mem.GuestMemSys.rd_u32(scratch)
-    let obj_va = port_guest_mem.GuestMemSys.rd_u64(scratch + 8u64)
+    let kind = win32_rt_base.rd_u32_io(scratch) ?? 0u32
+    let obj_va = win32_rt_base.rd_u64_io(scratch + 8u64) ?? 0u64
     priv_free(mut state, w_url)
     priv_free(mut state, scratch)
     com_call_release(mut state, resolver_va)
@@ -349,7 +353,8 @@ priv fn net_open_local_target(
 }
 
 priv fn net_work_invoke(mut state: MfCState, this_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(job) = state.net_jobs.remove(this_va) else { return E_INVALIDARG }
     let owner_id = job.owner_id
@@ -421,7 +426,8 @@ priv fn net_work_invoke(mut state: MfCState, this_va: u64) -> i32 needs {
 }
 
 priv fn dispatch_net_scheme(mut state: MfCState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => hresult_to_rax(net_qi(mut state, a.rcx, 0u64, a.rdx, a.r8))
@@ -435,7 +441,8 @@ priv fn dispatch_net_scheme(mut state: MfCState, slot: u64, a: Win64Args) -> u64
 }
 
 priv fn dispatch_net_config(mut state: MfCState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => hresult_to_rax(net_qi(mut state, a.rcx, NET_OFF_CONFIG, a.rdx, a.r8))
@@ -469,7 +476,8 @@ priv fn dispatch_net_config(mut state: MfCState, slot: u64, a: Win64Args) -> u64
 }
 
 priv fn dispatch_net_cookie(mut state: MfCState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => {
@@ -513,7 +521,8 @@ priv fn dispatch_net_cookie(mut state: MfCState, slot: u64, a: Win64Args) -> u64
 }
 
 priv fn dispatch_net_work(mut state: MfCState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => {
@@ -553,7 +562,7 @@ pub fn mf_create_net_scheme_plugin(
     mut state: MfCState,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     write_null_out(ppv_va)
     if riid_va == 0u64 { return E_POINTER }

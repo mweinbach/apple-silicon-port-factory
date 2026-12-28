@@ -45,7 +45,7 @@ priv fn validate_service_args(
     guid_svc_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> Result<(Guid, Guid), i32> needs { port_guest_mem.GuestMemSys, MfCHost } {
+) -> Result<(Guid, Guid), i32> needs { port_guest_mem.GuestMemSys, MfCHost, win32_rt_base.GuestIo } {
     if !writable_guest_span(state, ppv_va, 8u64) { return .Err(E_POINTER) }
     let svc = match read_guest_guid(guid_svc_va) {
         .Ok(g) => g
@@ -93,7 +93,8 @@ priv fn coll_insert_slot(mut entry: CollectionEntry, index: u32, ptr: u64) -> i3
 }
 
 priv fn coll_alloc(mut state: MfCState, items: [u64]) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     if items.len() > MF182_MAX_COLLECTION_ELEMENTS
         || state.collections.len() >= MF182_MAX_LIVE_COLLECTIONS
@@ -125,7 +126,8 @@ priv fn coll_alloc(mut state: MfCState, items: [u64]) -> Result<u64, i32> needs 
 }
 
 priv fn coll_release(mut state: MfCState, this_va: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     if this_va == 0u64 { return 0u32 }
     let .Some(entry) = state.collections.remove(this_va) else { return 0u32 }
@@ -147,7 +149,8 @@ priv fn coll_release(mut state: MfCState, this_va: u64) -> u32 needs {
 }
 
 priv fn dispatch_collection(mut state: MfCState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => {
@@ -155,11 +158,11 @@ priv fn dispatch_collection(mut state: MfCState, slot: u64, a: Win64Args) -> u64
             let iid = match read_guest_guid(a.rdx) {
                 .Ok(g) => g
                 .Err(hr) => {
-                    port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64)
+                    let _ = win32_rt_base.wr_u64_io(a.r8, 0u64)
                     return hresult_to_rax(hr)
                 }
             }
-            port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64)
+            let _ = win32_rt_base.wr_u64_io(a.r8, 0u64)
             let .Some(entry) = state.collections.remove(a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
             if entry.refs == 0u32 || !header_intact(a.rcx, [entry.expected_vtbl]) {
                 state.collections.insert(a.rcx, move entry)
@@ -172,7 +175,7 @@ priv fn dispatch_collection(mut state: MfCState, slot: u64, a: Win64Args) -> u64
                 }
                 entry.refs = next
                 state.collections.insert(a.rcx, move entry)
-                port_guest_mem.GuestMemSys.wr_u64(a.r8, a.rcx)
+                let _ = win32_rt_base.wr_u64_io(a.r8, a.rcx)
                 hresult_to_rax(S_OK)
             } else {
                 state.collections.insert(a.rcx, move entry)
@@ -197,12 +200,12 @@ priv fn dispatch_collection(mut state: MfCState, slot: u64, a: Win64Args) -> u64
             if entry.refs == 0u32 || !header_intact(a.rcx, [entry.expected_vtbl]) {
                 return hresult_to_rax(E_INVALIDARG)
             }
-            port_guest_mem.GuestMemSys.wr_u32(a.rdx, entry.count)
+            let _ = win32_rt_base.wr_u32_io(a.rdx, entry.count)
             hresult_to_rax(S_OK)
         }
         4u64 => {
             if !writable_guest_span(state, a.r8, 8u64) { return hresult_to_rax(E_POINTER) }
-            port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64)
+            let _ = win32_rt_base.wr_u64_io(a.r8, 0u64)
             let idx = a.u32(1u64)
             let .Some(entry) = state.collections.get_view(a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
             if entry.refs == 0u32 || !header_intact(a.rcx, [entry.expected_vtbl]) {
@@ -246,7 +249,7 @@ priv fn dispatch_collection(mut state: MfCState, slot: u64, a: Win64Args) -> u64
         }
         6u64 => {
             if !writable_guest_span(state, a.r8, 8u64) { return hresult_to_rax(E_POINTER) }
-            port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64)
+            let _ = win32_rt_base.wr_u64_io(a.r8, 0u64)
             let idx = a.u32(1u64)
             let .Some(entry) = state.collections.remove(a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
             if entry.refs == 0u32 || !header_intact(a.rcx, [entry.expected_vtbl]) || idx >= entry.count {
@@ -315,7 +318,7 @@ pub fn mf_get_multiple_service_providers(
     guid_svc_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost, win32_rt_base.GuestIo } {
     if punk_va == 0u64 { return E_POINTER }
     let .Some(tid) = svc_enter_depth(mut state) else { return E_UNEXPECTED }
     let (svc, iid) = match validate_service_args(state, guid_svc_va, riid_va, ppv_va) {
@@ -362,7 +365,7 @@ pub fn mf_get_multiple_service_providers(
     guest_write_guid_raw(scratch + 16u64, iid)
     let raw = invoke_target(mut state, slot4, [p_multi, scratch, scratch + 16u64, scratch + 32u64]) ?? hresult_to_rax(E_FAIL)
     let hr = (raw & 0xFFFF_FFFFu64).to_u32().cast_signed()
-    let result = port_guest_mem.GuestMemSys.rd_u64(scratch + 32u64)
+    let result = win32_rt_base.rd_u64_io(scratch + 32u64) ?? 0u64
     priv_free(mut state, scratch)
     com_call_release(mut state, p_multi)
     if hr < 0i32 && result != 0u64 {
@@ -382,7 +385,7 @@ priv fn append_collection_elements(
     mut state: MfCState,
     sub_coll: u64,
     mut dest: Vec<u64>,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost, win32_rt_base.GuestIo } {
     if com_method_hr(sub_coll, 2u64) is .Err(hr) { return hr }
     let get_count = match com_method_hr(sub_coll, 3u64) {
         .Ok(f) => f
@@ -398,7 +401,7 @@ priv fn append_collection_elements(
     }
     let raw = invoke_target(mut state, get_count, [sub_coll, scratch]) ?? hresult_to_rax(E_FAIL)
     let hr = (raw & 0xFFFF_FFFFu64).to_u32().cast_signed()
-    let count = port_guest_mem.GuestMemSys.rd_u32(scratch).to_u64()
+    let count = (win32_rt_base.rd_u32_io(scratch) ?? 0u32).to_u64()
     if hr < 0i32 {
         priv_free(mut state, scratch)
         com_call_release(mut state, sub_coll)
@@ -422,10 +425,10 @@ priv fn append_collection_elements(
                 return ehr
             }
         }
-        port_guest_mem.GuestMemSys.wr_u64(scratch + 8u64, 0u64)
+        let _ = win32_rt_base.wr_u64_io(scratch + 8u64, 0u64)
         let eraw = invoke_target(mut state, get_elem, [sub_coll, idx, scratch + 8u64]) ?? hresult_to_rax(E_FAIL)
         let ehr = (eraw & 0xFFFF_FFFFu64).to_u32().cast_signed()
-        let elem = port_guest_mem.GuestMemSys.rd_u64(scratch + 8u64)
+        let elem = win32_rt_base.rd_u64_io(scratch + 8u64) ?? 0u64
         if ehr < 0i32 {
             com_call_release(mut state, elem)
             for p in batch { com_call_release(mut state, p) }
@@ -456,9 +459,9 @@ pub fn collect_service_providers(
     svc: Guid,
     iid: Guid,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost, win32_rt_base.GuestIo } {
     if !writable_guest_span(state, ppv_va, 8u64) { return E_POINTER }
-    port_guest_mem.GuestMemSys.wr_u64(ppv_va, 0u64)
+    let _ = win32_rt_base.wr_u64_io(ppv_va, 0u64)
     let .Some(tid) = svc_enter_depth(mut state) else { return E_UNEXPECTED }
     let unique: Vec<u64> = []
     for p in providers {
@@ -486,12 +489,12 @@ pub fn collect_service_providers(
         if com_method_hr(provider, 0u64).is_err() { continue }
         let (mq_hr, p_multi) = com_call_qi(mut state, provider, IID_IMF_GET_MULTIPLE_SERVICE_PROVIDERS)
         if mq_hr >= 0i32 && p_multi != 0u64 {
-            port_guest_mem.GuestMemSys.wr_u64(scratch + 32u64, 0u64)
+            let _ = win32_rt_base.wr_u64_io(scratch + 32u64, 0u64)
             let ghr = match com_method_hr(p_multi, 4u64) {
                 .Ok(f) => ((invoke_target(mut state, f, [p_multi, scratch, scratch + 16u64, scratch + 32u64]) ?? hresult_to_rax(E_FAIL)) & 0xFFFF_FFFFu64).to_u32().cast_signed()
                 .Err(e) => e
             }
-            let sub = port_guest_mem.GuestMemSys.rd_u64(scratch + 32u64)
+            let sub = win32_rt_base.rd_u64_io(scratch + 32u64) ?? 0u64
             com_call_release(mut state, p_multi)
             if ghr >= 0i32 && sub != 0u64 {
                 let ahr = append_collection_elements(mut state, sub, mut collected)
@@ -518,12 +521,12 @@ pub fn collect_service_providers(
         if com_method_hr(provider, 0u64).is_err() { continue }
         let (sq_hr, p_single) = com_call_qi(mut state, provider, IID_IMF_GET_SERVICE)
         if sq_hr >= 0i32 && p_single != 0u64 {
-            port_guest_mem.GuestMemSys.wr_u64(scratch + 32u64, 0u64)
+            let _ = win32_rt_base.wr_u64_io(scratch + 32u64, 0u64)
             let ghr = match com_method_hr(p_single, 3u64) {
                 .Ok(f) => ((invoke_target(mut state, f, [p_single, scratch, scratch + 16u64, scratch + 32u64]) ?? hresult_to_rax(E_FAIL)) & 0xFFFF_FFFFu64).to_u32().cast_signed()
                 .Err(e) => e
             }
-            let svc_obj = port_guest_mem.GuestMemSys.rd_u64(scratch + 32u64)
+            let svc_obj = win32_rt_base.rd_u64_io(scratch + 32u64) ?? 0u64
             com_call_release(mut state, p_single)
             if ghr >= 0i32 && svc_obj != 0u64 {
                 if collected.len() >= MF182_MAX_COLLECTION_ELEMENTS {
@@ -580,13 +583,13 @@ pub fn collect_service_providers(
 
 /// Wrap an already-`QI`'d and retained `IUnknown*` into an `IMFCollection`
 /// without calling `QueryInterface` or `AddRef` back into the caller's shard.
-pub fn wrap_single_service_provider(
+pub fn wrap_single_service_provider_io(
     mut state: MfCState,
     obj_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost, win32_rt_base.GuestIo } {
     if !writable_guest_span(state, ppv_va, 8u64) { return E_POINTER }
-    port_guest_mem.GuestMemSys.wr_u64(ppv_va, 0u64)
+    let _ = win32_rt_base.wr_u64_io(ppv_va, 0u64)
     if obj_va == 0u64 { return E_POINTER }
     if com_method_hr(obj_va, 2u64) is .Err(ehr) { return ehr }
     let coll_va = match coll_alloc(mut state, [obj_va]) {
@@ -600,17 +603,27 @@ pub fn wrap_single_service_provider(
     S_OK
 }
 
+pub fn wrap_single_service_provider(
+    mut state: MfCState,
+    obj_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        wrap_single_service_provider_io(mut state, obj_va, ppv_va)
+    }
+}
+
 /// Non-exported bridge helper for `CMediaSession::GetMultipleServiceProviders` (`0x34`).
-pub fn collect_session_service_providers(
+pub fn collect_session_service_providers_io(
     mut state: MfCState,
     pmp_server_va: u64,
     providers: [u64],
     svc: Guid,
     iid: Guid,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost, win32_rt_base.GuestIo } {
     if !writable_guest_span(state, ppv_va, 8u64) { return E_POINTER }
-    port_guest_mem.GuestMemSys.wr_u64(ppv_va, 0u64)
+    let _ = win32_rt_base.wr_u64_io(ppv_va, 0u64)
     if svc == MF_PMP_SERVER_CONTEXT {
         if pmp_server_va == 0u64 { return MF_E_UNSUPPORTED_SERVICE }
         if com_method_hr(pmp_server_va, 0u64) is .Err(hr) { return hr }
@@ -632,4 +645,17 @@ pub fn collect_session_service_providers(
         return S_OK
     }
     collect_service_providers(mut state, providers, svc, iid, ppv_va)
+}
+
+pub fn collect_session_service_providers(
+    mut state: MfCState,
+    pmp_server_va: u64,
+    providers: [u64],
+    svc: Guid,
+    iid: Guid,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        collect_session_service_providers_io(mut state, pmp_server_va, providers, svc, iid, ppv_va)
+    }
 }

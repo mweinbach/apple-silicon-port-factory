@@ -46,7 +46,8 @@ priv fn priv_free_u(ptr: u64) needs { port_guest_mem.GuestMemSys, MfCStateLease 
 }
 
 priv fn publish_u64_u(span: OutputSpan, v: u64) -> bool needs {
-    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = MfCStateLease.take() else { return false }
     let ok = publish_u64(st, span, v)
@@ -55,7 +56,8 @@ priv fn publish_u64_u(span: OutputSpan, v: u64) -> bool needs {
 }
 
 priv fn invoke_target_unlocked(fn_va: u64, args: [u64]) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease,
+    win32_rt_base.GuestIo
 } {
     if is_com_vtable_va(fn_va) {
         let s_idx = (fn_va - COM_VTABLE_BASE) / DISPATCH_STRIDE
@@ -69,12 +71,12 @@ priv fn invoke_target_unlocked(fn_va: u64, args: [u64]) -> Option<u64> needs {
             let p = priv_alloc_u(n * 8u64)
             if p == 0u64 { return .None }
             for i in 0u64..n {
-                port_guest_mem.GuestMemSys.wr_u64(p + i * 8u64, args[4u64 + i])
+                let _ = win32_rt_base.wr_u64_io(p + i * 8u64, args[4u64 + i])
             }
             stack_va = p
         }
         let a = Win64Args { rcx, rdx, r8, r9, stack_args_va: stack_va, xmm2: 0u64 }
-        let out: Option<u64> = match try_dispatch_unlocked(fn_va, a) {
+        let out: Option<u64> = match try_dispatch_unlocked_io(fn_va, a) {
             .Handled(v) => .Some(v)
             .StateUnavailable => .None
             .Fallback => {
@@ -94,7 +96,8 @@ priv fn invoke_target_unlocked(fn_va: u64, args: [u64]) -> Option<u64> needs {
 }
 
 priv fn com_call_raw_unlocked(obj_va: u64, slot: u64, extra_args: [u64]) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Ok(fn_va) = com_method_hr(obj_va, slot) else { return .None }
     let all: Vec<u64> = Vec.with_capacity(1u64 + extra_args.len())
@@ -104,14 +107,16 @@ priv fn com_call_raw_unlocked(obj_va: u64, slot: u64, extra_args: [u64]) -> Opti
 }
 
 priv fn com_call_hr_unlocked(obj_va: u64, slot: u64, extra_args: [u64]) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(raw) = com_call_raw_unlocked(obj_va, slot, extra_args) else { return E_FAIL }
     (raw & 0xFFFF_FFFFu64).to_u32().cast_signed()
 }
 
 priv fn com_call_add_ref_unlocked(obj_va: u64) -> Option<u32> needs {
-    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease,
+    win32_rt_base.GuestIo
 } {
     if obj_va == 0u64 { return .None }
     let empty: [u64; 0] = []
@@ -120,7 +125,8 @@ priv fn com_call_add_ref_unlocked(obj_va: u64) -> Option<u32> needs {
 }
 
 priv fn com_call_release_unlocked(obj_va: u64) needs {
-    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease,
+    win32_rt_base.GuestIo
 } {
     if obj_va == 0u64 { return }
     let empty: [u64; 0] = []
@@ -128,7 +134,8 @@ priv fn com_call_release_unlocked(obj_va: u64) needs {
 }
 
 priv fn com_call_qi_unlocked(obj_va: u64, iid: Guid) -> (i32, u64) needs {
-    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease,
+    win32_rt_base.GuestIo
 } {
     if obj_va == 0u64 { return (E_INVALIDARG, 0u64) }
     let .Some(st) = MfCStateLease.take() else { return (E_UNEXPECTED, 0u64) }
@@ -144,14 +151,15 @@ priv fn com_call_qi_unlocked(obj_va: u64, iid: Guid) -> (i32, u64) needs {
     }
     let hr = (raw & 0xFFFF_FFFFu64).to_u32().cast_signed()
     let out = if readable_range(scratch, 24u64) {
-        port_guest_mem.GuestMemSys.rd_u64(scratch + 16u64)
+        win32_rt_base.rd_u64_io(scratch + 16u64) ?? 0u64
     } else { 0u64 }
     priv_free_u(scratch)
     (hr, out)
 }
 
 priv fn watch_release_unlocked(w: MethodWatch) needs {
-    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Ok(rel) = watch_target(w, 2u64) else { return }
     let args: [u64; 1] = [w.ptr]
@@ -159,7 +167,8 @@ priv fn watch_release_unlocked(w: MethodWatch) needs {
 }
 
 priv fn retain_watched_unknown_unlocked(ptr: u64) -> Result<MethodWatch, i32> needs {
-    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease,
+    win32_rt_base.GuestIo
 } {
     let w = match capture_watch(ptr, [1u64, 2u64]) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
     let add_ref = match watch_target(w, 1u64) { .Ok(f) => f, .Err(hr) => return .Err(hr) }
@@ -190,7 +199,7 @@ priv fn nsc_leave_depth_u(tid: u32) needs { MfCStateLease } {
 priv fn mf_create_nsc_byte_stream_plugin_unlocked(
     riid_va: u64,
     ppv_va: u64,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, MfCHost, MfCStateLease } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, MfCHost, MfCStateLease, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return .Some(E_INVALIDARG) }
     let .Some(st) = MfCStateLease.take() else { return .None }
     let .Some(out_span) = capture_out(st, ppv_va, 8u64) else {
@@ -248,7 +257,8 @@ priv fn mf_create_nsc_byte_stream_plugin_unlocked(
 }
 
 priv fn coll_release_unlocked(this_va: u64) -> Option<u32> needs {
-    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease,
+    win32_rt_base.GuestIo
 } {
     if this_va == 0u64 { return .Some(0u32) }
     let .Some(st) = MfCStateLease.take() else { return .None }
@@ -274,7 +284,8 @@ priv fn coll_release_unlocked(this_va: u64) -> Option<u32> needs {
 }
 
 priv fn dispatch_collection_unlocked(slot: u64, a: Win64Args) -> MfCUnlockedResult needs {
-    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease,
+    win32_rt_base.GuestIo
 } {
     match slot {
         2u64 => match coll_release_unlocked(a.rcx) {
@@ -286,7 +297,7 @@ priv fn dispatch_collection_unlocked(slot: u64, a: Win64Args) -> MfCUnlockedResu
             if !writable_guest_span(st, a.r8, 8u64) {
                 MfCStateLease.put(move st); return .Handled(hresult_to_rax(E_POINTER))
             }
-            port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64)
+            let _ = win32_rt_base.wr_u64_io(a.r8, 0u64)
             let idx = a.u32(1u64)
             let ptr_res: Result<u64, i32> = match st.collections.get_view(a.rcx) {
                 .None => .Err(E_INVALIDARG)
@@ -345,7 +356,7 @@ priv fn dispatch_collection_unlocked(slot: u64, a: Win64Args) -> MfCUnlockedResu
             if !writable_guest_span(st, a.r8, 8u64) {
                 MfCStateLease.put(move st); return .Handled(hresult_to_rax(E_POINTER))
             }
-            port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64)
+            let _ = win32_rt_base.wr_u64_io(a.r8, 0u64)
             let idx = a.u32(1u64)
             let .Some(entry) = st.collections.remove(a.rcx) else {
                 MfCStateLease.put(move st); return .Handled(hresult_to_rax(E_INVALIDARG))
@@ -393,7 +404,7 @@ priv fn mf_get_multiple_service_providers_unlocked(
     guid_svc_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, MfCHost, MfCStateLease } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, MfCHost, MfCStateLease, win32_rt_base.GuestIo } {
     if punk_va == 0u64 { return .Some(E_POINTER) }
     let .Some(st) = MfCStateLease.take() else { return .None }
     let .Some(tid) = svc_enter_depth(mut st) else { MfCStateLease.put(move st); return .Some(E_UNEXPECTED) }
@@ -428,7 +439,7 @@ priv fn mf_get_multiple_service_providers_unlocked(
     guest_write_guid_raw(scratch + 16u64, iid)
     let raw = invoke_target_unlocked(slot4, [p_multi, scratch, scratch + 16u64, scratch + 32u64]) ?? hresult_to_rax(E_FAIL)
     let hr = (raw & 0xFFFF_FFFFu64).to_u32().cast_signed()
-    let result = port_guest_mem.GuestMemSys.rd_u64(scratch + 32u64)
+    let result = win32_rt_base.rd_u64_io(scratch + 32u64) ?? 0u64
     priv_free_u(scratch)
     com_call_release_unlocked(p_multi)
     if hr < 0i32 && result != 0u64 {
@@ -446,7 +457,8 @@ priv fn mf_get_multiple_service_providers_unlocked(
 }
 
 priv fn asf_dest_release_stream_unlocked(factory_va: u64, shutdown: bool) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease,
+    win32_rt_base.GuestIo
 } {
     if factory_va == 0u64 { return S_OK }
     let slot: u64 = if shutdown { 34u64 } else { 35u64 }
@@ -458,7 +470,7 @@ priv fn asf_dest_open_unlocked(
     is_streaming: bool,
     file_path: str,
     factory_va: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCHost, MfCStateLease } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCHost, MfCStateLease, win32_rt_base.GuestIo } {
     if !is_streaming {
         let .Some(st) = MfCStateLease.take() else { return .Err(E_UNEXPECTED) }
         let w = alloc_wide_z_str(mut st, file_path)
@@ -477,7 +489,7 @@ priv fn asf_dest_open_unlocked(
     let args: [u64; 2] = [scratch, scratch + 16u64]
     let hr = com_call_hr_unlocked(factory_va, 33u64, args)
     let created = if readable_range(scratch, 24u64) {
-        port_guest_mem.GuestMemSys.rd_u64(scratch + 16u64)
+        win32_rt_base.rd_u64_io(scratch + 16u64) ?? 0u64
     } else { 0u64 }
     priv_free_u(scratch)
     if hr < 0i32 { return .Err(hr) }
@@ -495,7 +507,7 @@ priv fn asf_activate_object_unlocked(
     this_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, MfCHost, MfCStateLease } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, MfCHost, MfCStateLease, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return .Some(E_POINTER) }
     write_null_out(ppv_va)
     let .Some(st) = MfCStateLease.take() else { return .None }
@@ -607,7 +619,7 @@ priv fn asf_activate_object_unlocked(
 priv fn asf_release_instance_unlocked(
     this_va: u64,
     shutdown: bool,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, MfCHost, MfCStateLease } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, MfCHost, MfCStateLease, win32_rt_base.GuestIo } {
     let .Some(st1) = MfCStateLease.take() else { return .None }
     let .Some(entry) = st1.asf_activations.remove(this_va) else {
         MfCStateLease.put(move st1)
@@ -660,11 +672,11 @@ priv fn asf_release_instance_unlocked(
 /// Dispatch `MFCreateSequencerSourceRemoteStream`, `MFGetMultipleServiceProviders`,
 /// `IMFCollection` mutating/element slots, ASF `IMFActivate` slots `33..=35`, and
 /// `CSeqSourceRemoteStream` / pump callback slots without holding `MfCState`
-/// across guest COM callbacks or waits.
-pub fn try_dispatch_unlocked(
+/// across guest COM callbacks or waits, using `GuestIo`.
+pub fn try_dispatch_unlocked_io(
     va: u64,
     a: Win64Args,
-) -> MfCUnlockedResult needs { port_guest_mem.GuestMemSys, MfCHost, MfCStateLease } {
+) -> MfCUnlockedResult needs { port_guest_mem.GuestMemSys, MfCHost, MfCStateLease, win32_rt_base.GuestIo } {
     if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
         if id != 4u32 && id != 6u32 && id != 10u32 { return .Fallback }
         let .Some(st) = MfCStateLease.take() else { return .StateUnavailable }
@@ -773,4 +785,14 @@ pub fn try_dispatch_unlocked(
         return .Handled(hresult_to_rax(S_OK))
     }
     .Fallback
+}
+
+/// Dispatch unlocked `win32_mf_c` slots without holding `MfCState` across callbacks.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> MfCUnlockedResult needs { port_guest_mem.GuestMemSys, MfCHost, MfCStateLease } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
+    }
 }

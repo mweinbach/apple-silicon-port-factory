@@ -49,7 +49,8 @@ priv fn clock_current_time_100ns(mut state: MfBState, idx: u64) -> i64 needs {
 }
 
 priv fn clock_finalize_if_dead(mut state: MfBState, idx: u64) needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     if idx >= state.clocks.len() || !state.clocks[idx].alive { return }
     if state.clocks[idx].refs != 0u32 || state.clocks[idx].pin_count != 0u32 { return }
@@ -71,7 +72,8 @@ priv fn clock_finalize_if_dead(mut state: MfBState, idx: u64) needs {
 }
 
 priv fn clock_retain_ts_source(mut state: MfBState, idx: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     let ts = state.clocks[idx].ts_source_va
     if ts != 0u64 { let _ = com_call_add_ref(mut state, ts) }
@@ -79,7 +81,8 @@ priv fn clock_retain_ts_source(mut state: MfBState, idx: u64) -> u64 needs {
 }
 
 priv fn clock_snapshot_sinks(mut state: MfBState, idx: u64) -> Vec<ClockSinkEntry> needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     let raw = state.clocks[idx].sinks.clone()
     let out: Vec<ClockSinkEntry> = []
@@ -93,7 +96,8 @@ priv fn clock_snapshot_sinks(mut state: MfBState, idx: u64) -> Vec<ClockSinkEntr
 }
 
 priv fn dispatch_clock(mut state: MfBState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => {
@@ -250,7 +254,7 @@ priv fn dispatch_clock(mut state: MfBState, slot: u64, a: Win64Args) -> u64 need
                     return hresult_to_rax(E_OUTOFMEMORY)
                 }
                 let hr = com_call3(mut state, ts, 4u64, 0u64, sc, sc + 8u64)
-                let ct = port_guest_mem.GuestMemSys.rd_u64(sc).cast_signed()
+                let ct = (win32_rt_base.rd_u64_io(sc) ?? 0u64).cast_signed()
                 priv_free(mut state, sc)
                 com_call_release(mut state, ts)
                 if hr < 0i32 { return hresult_to_rax(hr) }
@@ -265,9 +269,9 @@ priv fn dispatch_clock(mut state: MfBState, slot: u64, a: Win64Args) -> u64 need
             let retained = com_call_add_ref(mut state, a.rdx).is_some()
             if !retained {
                 let is_held_codec = if MfBHost.is_accessible(a.rdx, 8u64, false) {
-                    let vt = port_guest_mem.GuestMemSys.rd_u64(a.rdx)
+                    let vt = win32_rt_base.rd_u64_io(a.rdx) ?? 0u64
                     if vt != 0u64 && MfBHost.is_accessible(vt + 8u64, 8u64, false) {
-                        let ar = port_guest_mem.GuestMemSys.rd_u64(vt + 8u64)
+                        let ar = win32_rt_base.rd_u64_io(vt + 8u64) ?? 0u64
                         let hi = ar >> 32u32
                         let sl = (ar >> 24u32) & 0xFFu64
                         hi == 0xFFFF_4000u64 && sl >= 0x93u64 && sl <= 0x96u64
@@ -313,7 +317,8 @@ priv fn dispatch_clock(mut state: MfBState, slot: u64, a: Win64Args) -> u64 need
 }
 
 priv fn clock_start(mut state: MfBState, this: u64, start_offset: i64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(idx) = state.clock_by_va.lookup(this) else { return E_INVALIDARG }
     state.clocks[idx].pin_count = sat_add32(state.clocks[idx].pin_count, 1u32)
@@ -334,7 +339,7 @@ priv fn clock_start(mut state: MfBState, this: u64, start_offset: i64) -> i32 ne
         let sc = priv_alloc_zero(mut state, 16u64)
         if sc != 0u64 {
             if com_call3(mut state, ts_src, 4u64, 0u64, sc, sc + 8u64) >= 0i32 {
-                eff_offset = port_guest_mem.GuestMemSys.rd_u64(sc).cast_signed()
+                eff_offset = (win32_rt_base.rd_u64_io(sc) ?? 0u64).cast_signed()
             }
             priv_free(mut state, sc)
         }
@@ -379,7 +384,8 @@ priv fn clock_start(mut state: MfBState, this: u64, start_offset: i64) -> i32 ne
 }
 
 priv fn clock_stop(mut state: MfBState, this: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(idx) = state.clock_by_va.lookup(this) else { return E_INVALIDARG }
     state.clocks[idx].pin_count = sat_add32(state.clocks[idx].pin_count, 1u32)
@@ -412,7 +418,8 @@ priv fn clock_stop(mut state: MfBState, this: u64) -> i32 needs {
 }
 
 priv fn clock_pause(mut state: MfBState, this: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(idx) = state.clock_by_va.lookup(this) else { return E_INVALIDARG }
     state.clocks[idx].pin_count = sat_add32(state.clocks[idx].pin_count, 1u32)
@@ -472,7 +479,8 @@ priv fn create_presentation_clock_internal(mut state: MfBState) -> u64 needs {
 
 /// `mf.dll!MFCreatePresentationClock(ppPresentationClock)`.
 pub fn mf_create_presentation_clock(mut state: MfBState, pp_clock: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     if !write_null_out(state, pp_clock) { return E_POINTER }
     let va = create_presentation_clock_internal(mut state)

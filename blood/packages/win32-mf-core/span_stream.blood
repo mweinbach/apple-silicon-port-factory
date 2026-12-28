@@ -32,6 +32,7 @@ pub struct SpanStreamObj {
 priv fn read_span_table(spans_va: u64, span_count: u64) -> Result<(Vec<SpanRange>, u64), i32> needs {
     port_guest_mem.GuestMemSys,
     MfCoreHost,
+    win32_rt_base.GuestIo,
 } {
     if span_count > SPAN_STREAM_MAX_SPANS { return .Err(E_OUTOFMEMORY) }
     if span_count == 0u64 { return .Ok(([], 0u64)) }
@@ -82,7 +83,7 @@ priv fn create_span_stream_sync(
     spans_va: u64,
     span_count: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !writable_guest(st, out_va, 8u64) { return E_POINTER }
     write_null_out(out_va)
     if parent_va == 0u64 { return E_POINTER }
@@ -104,6 +105,7 @@ priv fn create_span_stream_u(a: Win64Args) -> MfCoreUnlockedResult needs {
     port_guest_mem.GuestMemSys,
     MfCoreHost,
     MfCoreStateLease,
+    win32_rt_base.GuestIo,
 } {
     let parent_va = a.rcx
     let spans_va = a.rdx
@@ -157,6 +159,7 @@ priv fn span_stream_slot_u(slot: u32, a: Win64Args) -> MfCoreUnlockedResult need
     port_guest_mem.GuestMemSys,
     MfCoreHost,
     MfCoreStateLease,
+    win32_rt_base.GuestIo,
 } {
     let .Some(st) = MfCoreStateLease.take() else { return .StateUnavailable }
     let .Some(entry) = lookup_com(st, a.rcx, KIND_SPAN_STREAM) else {

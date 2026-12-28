@@ -33,7 +33,8 @@ priv const PROC_RATE_ONE_BITS: u32 = 0x3F80_0000u32
 // ---------------------------------------------------------------------------
 
 priv fn proc_adopt_com(ptr: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     if ptr == 0u64 { return .Err(E_POINTER) }
     if com_method_hr(ptr, 2u64).is_err() { return .Err(E_POINTER) }
@@ -41,7 +42,8 @@ priv fn proc_adopt_com(ptr: u64) -> Result<u64, i32> needs {
 }
 
 priv fn proc_retain_com(mut state: MfDState, ptr: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     if ptr == 0u64 { return .Err(E_POINTER) }
     let .Ok(add_fn) = com_method_hr(ptr, 1u64) else { return .Err(E_POINTER) }
@@ -53,7 +55,8 @@ priv fn proc_retain_com(mut state: MfDState, ptr: u64) -> Result<u64, i32> needs
 }
 
 priv fn proc_validate_com_slots(ptr: u64, last_slot: u64) -> bool needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     if ptr == 0u64 { return false }
     let s: u64 = 0u64
@@ -65,7 +68,8 @@ priv fn proc_validate_com_slots(ptr: u64, last_slot: u64) -> bool needs {
 }
 
 priv fn proc_call_qi_adopt(mut state: MfDState, ptr: u64, iid: Guid) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     let .Ok(qi_fn) = com_method_hr(ptr, 0u64) else { return .Err(E_POINTER) }
     let scratch = priv_alloc_zero(mut state, 24u64)
@@ -73,7 +77,7 @@ priv fn proc_call_qi_adopt(mut state: MfDState, ptr: u64, iid: Guid) -> Result<u
     guest_write_guid_raw(scratch, iid)
     let raw_opt = invoke_target(mut state, qi_fn, [ptr, scratch, scratch + 16u64])
     let out = if readable_range(scratch, 24u64) {
-        port_guest_mem.GuestMemSys.rd_u64(scratch + 16u64)
+        win32_rt_base.rd_u64_io(scratch + 16u64) ?? 0u64
     } else {
         0u64
     }
@@ -95,7 +99,7 @@ priv fn proc_safe_get_service(
     provider: u64,
     service: Guid,
     iid: Guid,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfDHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     let gs = match proc_call_qi_adopt(mut state, provider, IID_IMFGET_SERVICE) {
         .Ok(p) => p
         .Err(hr) => return .Err(hr)
@@ -112,7 +116,7 @@ priv fn proc_safe_get_service(
     guest_write_guid_raw(scratch, service)
     guest_write_guid_raw(scratch + 16u64, iid)
     let raw_opt = invoke_target(mut state, slot3, [gs, scratch, scratch + 16u64, scratch + 32u64])
-    let out = port_guest_mem.GuestMemSys.rd_u64(scratch + 32u64)
+    let out = win32_rt_base.rd_u64_io(scratch + 32u64) ?? 0u64
     priv_free(mut state, scratch)
     let _ = com_call_release(mut state, gs)
     let .Some(raw) = raw_opt else {
@@ -133,7 +137,7 @@ priv fn proc_safe_call_is_rate_supported(
     thin: u32,
     rate_bits: u32,
     nearest_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     let .Ok(func) = com_method_hr(rate_sup, 5u64) else { return E_POINTER }
     let b64 = rate_bits.to_u64()
     let xmm: [u64; 4] = [0u64, 0u64, b64, 0u64]
@@ -154,7 +158,7 @@ priv fn proc_safe_call_set_rate(
     rate_ctl: u64,
     thin: u32,
     rate_bits: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     let .Ok(func) = com_method_hr(rate_ctl, 3u64) else { return E_POINTER }
     let b64 = rate_bits.to_u64()
     let xmm: [u64; 4] = [0u64, 0u64, b64, 0u64]
@@ -180,7 +184,8 @@ priv fn proc_base_from_iface(this: u64, iface_slot: u64) -> Option<u64> {
 }
 
 priv fn proc_header_intact(state: MfDState, base: u64) -> bool needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     if !state.vtables.initialized { return false }
     header_matches(base, state.vtables.proc_primary)
@@ -191,7 +196,8 @@ priv fn proc_header_intact(state: MfDState, base: u64) -> bool needs {
 }
 
 priv fn proc_pin(mut state: MfDState, this: u64, iface_slot: u64) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(base) = proc_base_from_iface(this, iface_slot) else { return .None }
     if !proc_header_intact(state, base) { return .None }
@@ -218,7 +224,8 @@ priv fn proc_add_ref_slot(mut state: MfDState, base: u64, slot: u64) -> Result<u
 }
 
 priv fn proc_release_topology(mut state: MfDState, topo: ActiveTopology) needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     for i in 0u64..topo.outputs.len() {
         let _ = com_call_release(mut state, topo.outputs[i].source_node_va)
@@ -235,7 +242,8 @@ priv fn proc_release_topology(mut state: MfDState, topo: ActiveTopology) needs {
 }
 
 priv fn proc_release_streams(mut state: MfDState, streams: [ActiveStreamSlot]) needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     for i in 0u64..streams.len() {
         proc_stream_shutdown(mut state, streams[i].stream_va)
@@ -246,7 +254,8 @@ priv fn proc_release_streams(mut state: MfDState, streams: [ActiveStreamSlot]) n
 }
 
 priv fn proc_release_base(mut state: MfDState, base: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(obj) = state.proc_objs.remove(base) else { return 0u32 }
     if obj.refs > 1u32 {
@@ -292,7 +301,8 @@ priv fn proc_is_retired(state: MfDState, base: u64) -> bool needs { MfDHost } {
 }
 
 priv fn proc_retire_internals(mut state: MfDState, base: u64) needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(obj) = state.proc_objs.remove(base) else { return }
     if obj.shutdown && obj.topology.is_none() && obj.quality_manager_va == 0u64
@@ -322,7 +332,8 @@ priv fn proc_retire_internals(mut state: MfDState, base: u64) needs {
 }
 
 priv fn proc_check_alive(mut state: MfDState, base: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     let (plat_gen, is_sd, gen) = {
         let .Some(obj) = state.proc_objs.get_view(base) else { return .Err(MF_E_SHUTDOWN) }
@@ -368,7 +379,8 @@ priv fn proc_control_release(mut state: MfDState, base: u64) {
 }
 
 priv fn proc_clone_sources(mut state: MfDState, base: u64) -> Result<Vec<u64>, i32> needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     let raw: Vec<u64> = []
     {
@@ -393,7 +405,8 @@ priv fn proc_clone_sources(mut state: MfDState, base: u64) -> Result<Vec<u64>, i
 }
 
 priv fn proc_release_ptr_vec(mut state: MfDState, ptrs: [u64]) needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     for i in 0u64..ptrs.len() {
         let _ = com_call_release(mut state, ptrs[i])
@@ -401,7 +414,8 @@ priv fn proc_release_ptr_vec(mut state: MfDState, ptrs: [u64]) needs {
 }
 
 priv fn proc_stream_pin(mut state: MfDState, this: u64) -> bool needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     if this == 0u64 || !state.vtables.initialized { return false }
     if !header_matches(this, state.vtables.proc_stream) { return false }
@@ -416,7 +430,8 @@ priv fn proc_stream_pin(mut state: MfDState, this: u64) -> bool needs {
 }
 
 priv fn proc_stream_release_base(mut state: MfDState, this: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(s) = state.proc_streams.remove(this) else { return 0u32 }
     if s.refs > 1u32 {
@@ -433,7 +448,8 @@ priv fn proc_stream_release_base(mut state: MfDState, this: u64) -> u32 needs {
 }
 
 priv fn proc_stream_shutdown(mut state: MfDState, this: u64) needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(s) = state.proc_streams.remove(this) else { return }
     let src_va = s.source_stream_va
@@ -464,7 +480,7 @@ priv fn proc_queue_event_empty(
     queue_va: u64,
     met: u32,
     hr_status: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     let g = priv_alloc_zero(mut state, 16u64)
     if g == 0u64 { return E_OUTOFMEMORY }
     let hr = com_call_slot4(
@@ -480,7 +496,7 @@ priv fn proc_queue_event_unk(
     met: u32,
     hr_status: i32,
     unk_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     let g = priv_alloc_zero(mut state, 16u64)
     if g == 0u64 { return E_OUTOFMEMORY }
     let hr = com_call_slot4(
@@ -496,11 +512,11 @@ priv fn proc_queue_event_f32_bits(
     met: u32,
     hr_status: i32,
     bits: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     let scratch = priv_alloc_zero(mut state, 40u64)
     if scratch == 0u64 { return E_OUTOFMEMORY }
-    port_guest_mem.GuestMemSys.wr_u16(scratch + 16u64, VT_R4)
-    port_guest_mem.GuestMemSys.wr_u32(scratch + 24u64, bits)
+    let _ = win32_rt_base.wr_u16_io(scratch + 16u64, VT_R4)
+    let _ = win32_rt_base.wr_u32_io(scratch + 24u64, bits)
     let hr = com_call_slot4(
         mut state, queue_va, 7u64, met.to_u64(), scratch, hr_rax(hr_status), scratch + 16u64,
     )
@@ -514,11 +530,11 @@ priv fn proc_queue_event_i8(
     met: u32,
     hr_status: i32,
     val: i64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     let scratch = priv_alloc_zero(mut state, 40u64)
     if scratch == 0u64 { return E_OUTOFMEMORY }
-    port_guest_mem.GuestMemSys.wr_u16(scratch + 16u64, VT_I8)
-    port_guest_mem.GuestMemSys.wr_u64(scratch + 24u64, val.cast_unsigned())
+    let _ = win32_rt_base.wr_u16_io(scratch + 16u64, VT_I8)
+    let _ = win32_rt_base.wr_u64_io(scratch + 24u64, val.cast_unsigned())
     let hr = com_call_slot4(
         mut state, queue_va, 7u64, met.to_u64(), scratch, hr_rax(hr_status), scratch + 16u64,
     )
@@ -529,7 +545,7 @@ priv fn proc_queue_event_i8(
 priv fn proc_queue_notify_presentation_time(
     mut state: MfDState,
     queue_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     let ev_raw = match MfDHost.mf_create_media_event(
         ME_SESSION_NOTIFY_PRESENTATION_TIME, GUID_ZERO, S_OK, 0u64,
     ) {
@@ -554,7 +570,7 @@ priv fn proc_get_node_unk(
     node_va: u64,
     key: Guid,
     iid: Guid,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfDHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     let (hr, raw) = attr_get_unk(mut state, node_va, key, iid)
     if hr < 0i32 || raw == 0u64 {
         if raw != 0u64 { let _ = com_call_release(mut state, raw) }
@@ -565,7 +581,8 @@ priv fn proc_get_node_unk(
 }
 
 priv fn proc_check_bare_output(mut state: MfDState, node_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     let (hr, raw) = com_call_out_ptr0(mut state, node_va, 34u64)
     if raw != 0u64 {
@@ -578,7 +595,8 @@ priv fn proc_check_bare_output(mut state: MfDState, node_va: u64) -> i32 needs {
 }
 
 priv fn proc_get_sd_id(mut state: MfDState, sd_va: u64) -> Option<u32> needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     let (hr, id) = com_call_out_u32(mut state, sd_va, 33u64)
     if hr >= 0i32 { .Some(id) } else { .None }
@@ -589,15 +607,15 @@ priv fn proc_node_get_link(
     node_va: u64,
     slot: u64,
     index: u32,
-) -> (i32, u64, u32) needs { port_guest_mem.GuestMemSys, MfDHost } {
+) -> (i32, u64, u32) needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     let scratch = priv_alloc_zero(mut state, 12u64)
     if scratch == 0u64 { return (E_OUTOFMEMORY, 0u64, std.u32.MAX) }
-    port_guest_mem.GuestMemSys.wr_u32(scratch + 8u64, std.u32.MAX)
+    let _ = win32_rt_base.wr_u32_io(scratch + 8u64, std.u32.MAX)
     let hr = com_call_slot4(
         mut state, node_va, slot, index.to_u64(), scratch, scratch + 8u64, 0u64,
     )
-    let peer = port_guest_mem.GuestMemSys.rd_u64(scratch)
-    let peer_idx = port_guest_mem.GuestMemSys.rd_u32(scratch + 8u64)
+    let peer = win32_rt_base.rd_u64_io(scratch) ?? 0u64
+    let peer_idx = win32_rt_base.rd_u32_io(scratch + 8u64) ?? 0u32
     priv_free(mut state, scratch)
     (hr, peer, peer_idx)
 }
@@ -624,7 +642,7 @@ priv fn proc_cleanup_snap_temps(
     src_nodes: [ProcSrcNodeInfo],
     out_nodes: [ProcOutNodeInfo],
     outputs: [OutputRoute],
-) needs { port_guest_mem.GuestMemSys, MfDHost } {
+) needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     for i in 0u64..outputs.len() {
         let _ = com_call_release(mut state, outputs[i].source_node_va)
         let _ = com_call_release(mut state, outputs[i].output_node_va)
@@ -648,7 +666,7 @@ priv fn proc_cleanup_snap_temps(
 priv fn proc_snapshot_topology(
     mut state: MfDState,
     p_topology: u64,
-) -> Result<ActiveTopology, i32> needs { port_guest_mem.GuestMemSys, MfDHost } {
+) -> Result<ActiveTopology, i32> needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     let topo_va = match proc_call_qi_adopt(mut state, p_topology, IID_IMFTOPOLOGY) {
         .Ok(p) => p
         .Err(hr) => return .Err(hr)
@@ -955,7 +973,8 @@ priv fn proc_snapshot_topology(
 }
 
 priv fn proc_validate_routes(mut state: MfDState, base: u64, expected_gen: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     let (topo_va, topo_id, exp_sources, exp_outputs) = {
         let .Some(obj) = state.proc_objs.get_view(base) else { return MF_E_SHUTDOWN }
@@ -1015,7 +1034,8 @@ priv struct DrainedStream {
 }
 
 priv fn proc_release_drained(mut state: MfDState, items: [DrainedStream]) needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     for i in 0u64..items.len() {
         if !items[i].taken && items[i].stream_va != 0u64 {
@@ -1028,7 +1048,7 @@ priv fn proc_drain_source_start(
     mut state: MfDState,
     source_va: u64,
     mut out_streams: Vec<DrainedStream>,
-) -> Result<Option<i64>, i32> needs { port_guest_mem.GuestMemSys, MfDHost } {
+) -> Result<Option<i64>, i32> needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     let start_len = out_streams.len()
     let started_time: Option<i64> = .None
     let stream_transition: Option<u32> = .None
@@ -1078,8 +1098,8 @@ priv fn proc_drain_source_start(
                 priv_free(mut state, pv)
                 return .Err(vhr)
             }
-            let vt = port_guest_mem.GuestMemSys.rd_u16(pv)
-            let unk = port_guest_mem.GuestMemSys.rd_u64(pv + 8u64)
+            let vt = win32_rt_base.rd_u16_io(pv) ?? 0u16
+            let unk = win32_rt_base.rd_u64_io(pv + 8u64) ?? 0u64
             let ms_res: Result<u64, i32> = if vt == VT_UNKNOWN && unk != 0u64 {
                 proc_call_qi_adopt(mut state, unk, IID_IMFMEDIA_STREAM)
             } else {
@@ -1171,9 +1191,9 @@ priv fn proc_drain_source_start(
                 priv_free(mut state, pv)
                 return .Err(vhr)
             }
-            let vt = port_guest_mem.GuestMemSys.rd_u16(pv)
+            let vt = win32_rt_base.rd_u16_io(pv) ?? 0u16
             if vt == VT_I8 {
-                started_time = .Some(port_guest_mem.GuestMemSys.rd_u64(pv + 8u64).cast_signed())
+                started_time = .Some((win32_rt_base.rd_u64_io(pv + 8u64) ?? 0u64).cast_signed())
             }
             let _ = prop_variant_clear_guest(mut state, pv)
             priv_free(mut state, pv)
@@ -1198,7 +1218,7 @@ priv fn proc_drain_transition_event(
     mut state: MfDState,
     obj_va: u64,
     expected_met: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     let saw_expected = false
     for _ in 0u64..PROC_MAX_DRAIN_EVENTS {
         let (hr, ev_raw) = com_call_out_ptr(mut state, obj_va, 3u64, MF_EVENT_FLAG_NO_WAIT.to_u64())
@@ -1238,7 +1258,7 @@ priv fn proc_drain_transition_event(
 priv fn proc_find_connected_source_node(
     mut state: MfDState,
     start_node_va: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfDHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     let cur = start_node_va
     let visited: Vec<u64> = []
     for _ in 0u64..PROC_MAX_TOPO_CHAIN_DEPTH {
@@ -1276,7 +1296,7 @@ priv fn proc_append_collection_elements(
     mut state: MfDState,
     sub_coll: u64,
     mut dest: Vec<u64>,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     if proc_adopt_com(sub_coll).is_err() { return E_POINTER }
     let (chr, count) = com_call_out_u32(mut state, sub_coll, 3u64)
     if chr < 0i32 {
@@ -1321,7 +1341,7 @@ priv fn proc_collect_service_providers(
     providers: [u64],
     svc: Guid,
     iid: Guid,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfDHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     if state.service_depth >= PROC_MAX_SERVICE_DEPTH { return .Err(E_UNEXPECTED) }
     let unique: Vec<u64> = []
     for i in 0u64..providers.len() {
@@ -1350,18 +1370,18 @@ priv fn proc_collect_service_providers(
                 .Ok(f) => {
                     guest_write_guid_raw(scratch, svc)
                     guest_write_guid_raw(scratch + 16u64, iid)
-                    port_guest_mem.GuestMemSys.wr_u64(scratch + 32u64, 0u64)
+                    let _ = win32_rt_base.wr_u64_io(scratch + 32u64, 0u64)
                     match invoke_target(mut state, f, [p_multi, scratch, scratch + 16u64, scratch + 32u64]) {
                         .Some(r) => (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
                         .None => E_POINTER
                     }
                 }
                 .Err(e) => {
-                    port_guest_mem.GuestMemSys.wr_u64(scratch + 32u64, 0u64)
+                    let _ = win32_rt_base.wr_u64_io(scratch + 32u64, 0u64)
                     e
                 }
             }
-            let sub_coll = port_guest_mem.GuestMemSys.rd_u64(scratch + 32u64)
+            let sub_coll = win32_rt_base.rd_u64_io(scratch + 32u64) ?? 0u64
             let _ = com_call_release(mut state, p_multi)
             if ghr >= 0i32 && sub_coll != 0u64 {
                 let ahr = proc_append_collection_elements(mut state, sub_coll, mut collected)
@@ -1388,18 +1408,18 @@ priv fn proc_collect_service_providers(
                 .Ok(f) => {
                     guest_write_guid_raw(scratch, svc)
                     guest_write_guid_raw(scratch + 16u64, iid)
-                    port_guest_mem.GuestMemSys.wr_u64(scratch + 32u64, 0u64)
+                    let _ = win32_rt_base.wr_u64_io(scratch + 32u64, 0u64)
                     match invoke_target(mut state, f, [p_single, scratch, scratch + 16u64, scratch + 32u64]) {
                         .Some(r) => (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
                         .None => E_POINTER
                     }
                 }
                 .Err(e) => {
-                    port_guest_mem.GuestMemSys.wr_u64(scratch + 32u64, 0u64)
+                    let _ = win32_rt_base.wr_u64_io(scratch + 32u64, 0u64)
                     e
                 }
             }
-            let svc_obj = port_guest_mem.GuestMemSys.rd_u64(scratch + 32u64)
+            let svc_obj = win32_rt_base.rd_u64_io(scratch + 32u64) ?? 0u64
             let _ = com_call_release(mut state, p_single)
             if ghr >= 0i32 && svc_obj != 0u64 {
                 if collected.len() >= PROC_MAX_COLLECTION_ELEMENTS {

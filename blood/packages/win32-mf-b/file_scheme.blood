@@ -115,12 +115,12 @@ priv struct FlushCompletion {
 // Output-span generation checks & `BlockDataEntry` refcounting
 // ---------------------------------------------------------------------------
 
-priv fn capture_span_gen(state: MfBState, addr: u64, len: u64) -> Option<u64> needs { MfBHost } {
+priv fn capture_span_gen(state: MfBState, addr: u64, len: u64) -> Option<u64> needs { MfBHost, win32_rt_base.GuestIo } {
     if !writable_guest(state, addr, len) { return .None }
     .Some(MfBHost.span_generation(addr, len))
 }
 
-priv fn span_still_valid(state: MfBState, addr: u64, len: u64, gen0: u64) -> bool needs { MfBHost } {
+priv fn span_still_valid(state: MfBState, addr: u64, len: u64, gen0: u64) -> bool needs { MfBHost, win32_rt_base.GuestIo } {
     writable_guest(state, addr, len) && MfBHost.span_generation(addr, len) == gen0
 }
 
@@ -152,18 +152,17 @@ priv fn block_data_release(mut state: MfBState, idx: u64) needs { port_guest_mem
     }
 }
 
-priv fn block_data_load_from(state: MfBState, idx: u64, src: [u8]) needs { port_guest_mem.GuestMemSys } {
+priv fn block_data_load_from(state: MfBState, idx: u64, src: [u8]) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let dst = state.block_datas[idx].data_va
     let cap = state.block_datas[idx].len.to_u64()
     let n = if src.len() < cap { src.len() } else { cap }
-    for i in 0u64..n {
-        port_guest_mem.GuestMemSys.wr_u8(dst + i, src[i])
-    }
+    if n > 0u64 { let _ = win32_rt_base.write_bytes_io(dst, src[0u64..n]) }
     if cap > n { let _ = guest_zero(dst + n, cap - n) }
 }
 
 priv fn block_data_snapshot(state: MfBState, idx: u64) -> Result<Vec<u8>, i32> needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let src = state.block_datas[idx].data_va
     let len = state.block_datas[idx].len.to_u64()
@@ -176,7 +175,8 @@ priv fn block_data_snapshot(state: MfBState, idx: u64) -> Result<Vec<u8>, i32> n
 // ---------------------------------------------------------------------------
 
 priv fn pin_file_scheme(state: MfBState, this: u64) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     if this == 0u64 { return .None }
     let .Some(idx) = state.file_scheme_by_va.lookup(this) else { return .None }
@@ -185,7 +185,7 @@ priv fn pin_file_scheme(state: MfBState, this: u64) -> Option<u64> needs {
     .Some(idx)
 }
 
-priv fn drop_file_scheme_if_dead(mut state: MfBState, idx: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn drop_file_scheme_if_dead(mut state: MfBState, idx: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !state.file_schemes[idx].alive { return }
     if state.file_schemes[idx].refs != 0u32 || state.file_schemes[idx].pin_count != 0u32 { return }
     let va = state.file_schemes[idx].va
@@ -195,7 +195,8 @@ priv fn drop_file_scheme_if_dead(mut state: MfBState, idx: u64) needs { port_gue
 }
 
 priv fn pin_block_map(state: MfBState, this: u64) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     if this == 0u64 { return .None }
     let .Some(idx) = state.block_map_by_va.lookup(this) else { return .None }
@@ -205,7 +206,8 @@ priv fn pin_block_map(state: MfBState, this: u64) -> Option<u64> needs {
 }
 
 priv fn pin_file_buffer(state: MfBState, this: u64) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     if this == 0u64 { return .None }
     let .Some(idx) = state.file_buf_by_va.lookup(this) else { return .None }
@@ -215,7 +217,8 @@ priv fn pin_file_buffer(state: MfBState, this: u64) -> Option<u64> needs {
 }
 
 priv fn pin_get_block_job(state: MfBState, this: u64) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     if this == 0u64 { return .None }
     let .Some(idx) = state.get_block_job_by_va.lookup(this) else { return .None }
@@ -225,7 +228,8 @@ priv fn pin_get_block_job(state: MfBState, this: u64) -> Option<u64> needs {
 }
 
 priv fn pin_flush_job(state: MfBState, this: u64) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     if this == 0u64 { return .None }
     let .Some(idx) = state.flush_job_by_va.lookup(this) else { return .None }
@@ -239,7 +243,8 @@ priv fn pin_flush_job(state: MfBState, this: u64) -> Option<u64> needs {
 // ---------------------------------------------------------------------------
 
 priv fn dispatch_file_scheme(mut state: MfBState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => {
@@ -254,7 +259,7 @@ priv fn dispatch_file_scheme(mut state: MfBState, slot: u64, a: Win64Args) -> u6
             }
             if !writable_guest(state, a.r8, 8u64) { return hresult_to_rax(E_POINTER) }
             state.file_schemes[idx].refs = next
-            port_guest_mem.GuestMemSys.wr_u64(a.r8, a.rcx)
+            let _ = win32_rt_base.wr_u64_io(a.r8, a.rcx)
             hresult_to_rax(S_OK)
         }
         1u64 => {
@@ -285,7 +290,7 @@ priv fn dispatch_file_scheme(mut state: MfBState, slot: u64, a: Win64Args) -> u6
             {
                 return hresult_to_rax(E_INVALIDARG)
             }
-            port_guest_mem.GuestMemSys.wr_u64(pp_obj, 0u64)
+            let _ = win32_rt_base.wr_u64_io(pp_obj, 0u64)
             if p_res == 0u64 || !MfBHost.mf_is_live_native_async_result(p_res) {
                 return hresult_to_rax(MF_E_UNEXPECTED)
             }
@@ -301,8 +306,8 @@ priv fn dispatch_file_scheme(mut state: MfBState, slot: u64, a: Win64Args) -> u6
                 urlmon_safe_release_guest(mut state, obj)
                 return hresult_to_rax(E_POINTER)
             }
-            port_guest_mem.GuestMemSys.wr_u32(p_ty, MF_OBJECT_BYTESTREAM)
-            port_guest_mem.GuestMemSys.wr_u64(pp_obj, obj)
+            let _ = win32_rt_base.wr_u32_io(p_ty, MF_OBJECT_BYTESTREAM)
+            let _ = win32_rt_base.wr_u64_io(pp_obj, obj)
             hresult_to_rax(S_OK)
         }
         5u64 => { // CancelObjectCreation(pCancelCookie)
@@ -323,7 +328,8 @@ priv fn dispatch_file_scheme(mut state: MfBState, slot: u64, a: Win64Args) -> u6
 }
 
 priv fn file_scheme_begin_create_object(mut state: MfBState, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(idx) = pin_file_scheme(state, a.rcx) else { return E_INVALIDARG }
     let owner_id = state.file_schemes[idx].owner_id
@@ -347,7 +353,7 @@ priv fn file_scheme_begin_create_object(mut state: MfBState, a: Win64Args) -> i3
     }
     if url_va == 0u64 || cb_va == 0u64 {
         if has_cookie && span_still_valid(state, pp_cookie, 8u64, g_cookie) {
-            port_guest_mem.GuestMemSys.wr_u64(pp_cookie, 0u64)
+            let _ = win32_rt_base.wr_u64_io(pp_cookie, 0u64)
         }
         return E_POINTER
     }
@@ -358,7 +364,7 @@ priv fn file_scheme_begin_create_object(mut state: MfBState, a: Win64Args) -> i3
         .Ok(u) => move u
         .Err(hr) => {
             if has_cookie && span_still_valid(state, pp_cookie, 8u64, g_cookie) {
-                port_guest_mem.GuestMemSys.wr_u64(pp_cookie, 0u64)
+                let _ = win32_rt_base.wr_u64_io(pp_cookie, 0u64)
             }
             return hr
         }
@@ -371,14 +377,14 @@ priv fn file_scheme_begin_create_object(mut state: MfBState, a: Win64Args) -> i3
         .Ok(s) => move s
         .Err(hr) => {
             if has_cookie && span_still_valid(state, pp_cookie, 8u64, g_cookie) {
-                port_guest_mem.GuestMemSys.wr_u64(pp_cookie, 0u64)
+                let _ = win32_rt_base.wr_u64_io(pp_cookie, 0u64)
             }
             return hr
         }
     }
     if has_cookie {
         if !span_still_valid(state, pp_cookie, 8u64, g_cookie) { return E_POINTER }
-        port_guest_mem.GuestMemSys.wr_u64(pp_cookie, 0u64)
+        let _ = win32_rt_base.wr_u64_io(pp_cookie, 0u64)
     }
     let resolved = match validate_and_decode_file_url(url_str) {
         .Ok(p) => move p
@@ -452,7 +458,7 @@ priv fn file_scheme_begin_create_object(mut state: MfBState, a: Win64Args) -> i3
         return E_POINTER
     }
     if has_cookie {
-        port_guest_mem.GuestMemSys.wr_u64(pp_cookie, cookie)
+        let _ = win32_rt_base.wr_u64_io(pp_cookie, cookie)
     }
     S_OK
 }
@@ -462,20 +468,20 @@ pub fn mf_create_file_scheme_plugin(
     mut state: MfBState,
     riid: u64,
     ppv_handler: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost, win32_rt_base.GuestIo } {
     if ppv_handler == 0u64 { return E_INVALIDARG }
     let .Some(g_out) = capture_span_gen(state, ppv_handler, 8u64) else { return E_POINTER }
     let iid = match read_guest_guid(riid) {
         .Ok(g) => g
         .Err(hr) => {
             if span_still_valid(state, ppv_handler, 8u64, g_out) {
-                port_guest_mem.GuestMemSys.wr_u64(ppv_handler, 0u64)
+                let _ = win32_rt_base.wr_u64_io(ppv_handler, 0u64)
             }
             return hr
         }
     }
     if !span_still_valid(state, ppv_handler, 8u64, g_out) { return E_POINTER }
-    port_guest_mem.GuestMemSys.wr_u64(ppv_handler, 0u64)
+    let _ = win32_rt_base.wr_u64_io(ppv_handler, 0u64)
     if iid != IID_IUNKNOWN && iid != IID_IMFSCHEME_HANDLER { return E_NOINTERFACE }
     if state.file_scheme_by_va.len() >= MAX_LIVE_SCHEME_PLUGINS { return E_OUTOFMEMORY }
     if !ensure_vtables(mut state) { return E_OUTOFMEMORY }
@@ -492,7 +498,7 @@ pub fn mf_create_file_scheme_plugin(
         free_com_header(mut state, va)
         return E_POINTER
     }
-    port_guest_mem.GuestMemSys.wr_u64(ppv_handler, va)
+    let _ = win32_rt_base.wr_u64_io(ppv_handler, va)
     S_OK
 }
 

@@ -61,7 +61,8 @@ priv struct UrlmonCompletionEntry {
 }
 
 priv fn urlmon_safe_release_guest(mut state: MfBState, ptr: u64) needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     if ptr == 0u64 || state.destroyed { return }
     if validate_com_method(ptr, 2u64) is .Ok(fn_va) {
@@ -71,7 +72,8 @@ priv fn urlmon_safe_release_guest(mut state: MfBState, ptr: u64) needs {
 }
 
 priv fn urlmon_retain_callback(mut state: MfBState, ptr: u64, null_hr: i32) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     let add_fn = match validate_async_callback(state, ptr, null_hr) {
         .Ok(f) => f
@@ -87,7 +89,8 @@ priv fn urlmon_retain_callback(mut state: MfBState, ptr: u64, null_hr: i32) -> R
 }
 
 priv fn urlmon_retain_unknown(mut state: MfBState, ptr: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     let add_fn = match validate_unknown_slots(ptr) {
         .Ok(f) => f
@@ -115,7 +118,8 @@ priv fn urlmon_prog_release(mut state: MfBState, idx: u64) {
 }
 
 priv fn urlmon_pin_scheme(state: MfBState, this: u64) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     if this == 0u64 { return .None }
     let .Some(idx) = state.urlmon_scheme_by_va.lookup(this) else { return .None }
@@ -125,7 +129,8 @@ priv fn urlmon_pin_scheme(state: MfBState, this: u64) -> Option<u64> needs {
 }
 
 priv fn urlmon_pin_cookie(state: MfBState, this: u64) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     if this == 0u64 { return .None }
     let .Some(idx) = state.urlmon_cookie_by_va.lookup(this) else { return .None }
@@ -135,7 +140,8 @@ priv fn urlmon_pin_cookie(state: MfBState, this: u64) -> Option<u64> needs {
 }
 
 priv fn urlmon_pin_job(state: MfBState, this: u64) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     if this == 0u64 { return .None }
     let .Some(idx) = state.urlmon_job_by_va.lookup(this) else { return .None }
@@ -145,7 +151,8 @@ priv fn urlmon_pin_job(state: MfBState, this: u64) -> Option<u64> needs {
 }
 
 priv fn urlmon_drop_job_if_dead(mut state: MfBState, idx: u64) needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     if idx >= state.urlmon_jobs.len() || !state.urlmon_jobs[idx].alive { return }
     if state.urlmon_jobs[idx].refs != 0u32 || state.urlmon_jobs[idx].pin_count != 0u32 { return }
@@ -169,7 +176,7 @@ priv fn urlmon_drop_job_if_dead(mut state: MfBState, idx: u64) needs {
     if cb != 0u64 { urlmon_safe_release_guest(mut state, cb) }
 }
 
-priv fn urlmon_revoke_cookie(mut state: MfBState, va: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn urlmon_revoke_cookie(mut state: MfBState, va: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if va == 0u64 { return }
     if state.urlmon_cookie_by_va.remove(va) is .Some(idx) {
         state.urlmon_cookies[idx].alive = false
@@ -185,23 +192,24 @@ priv fn urlmon_qi_common(
     ppv: u64,
     supported: port_bytes.Guid,
     null_ppv_hr: i32,
-) -> Result<bool, i32> needs { port_guest_mem.GuestMemSys, MfBHost } {
+) -> Result<bool, i32> needs { port_guest_mem.GuestMemSys, MfBHost, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return .Err(null_ppv_hr) }
     if !writable_guest(state, ppv, 8u64) { return .Err(E_POINTER) }
     let iid = match read_guest_guid(riid) {
         .Ok(g) => g
         .Err(hr) => {
-            port_guest_mem.GuestMemSys.wr_u64(ppv, 0u64)
+            let _ = win32_rt_base.wr_u64_io(ppv, 0u64)
             return .Err(hr)
         }
     }
-    port_guest_mem.GuestMemSys.wr_u64(ppv, 0u64)
+    let _ = win32_rt_base.wr_u64_io(ppv, 0u64)
     if this == 0u64 { return .Err(E_INVALIDARG) }
     .Ok(iid == IID_IUNKNOWN || iid == supported)
 }
 
 priv fn dispatch_urlmon_cookie(mut state: MfBState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => {
@@ -216,7 +224,7 @@ priv fn dispatch_urlmon_cookie(mut state: MfBState, slot: u64, a: Win64Args) -> 
             }
             if !writable_guest(state, a.r8, 8u64) { return hresult_to_rax(E_POINTER) }
             state.urlmon_cookies[idx].refs = next
-            port_guest_mem.GuestMemSys.wr_u64(a.r8, a.rcx)
+            let _ = win32_rt_base.wr_u64_io(a.r8, a.rcx)
             hresult_to_rax(S_OK)
         }
         1u64 => {
@@ -248,7 +256,7 @@ priv fn urlmon_open_target(
     effective: str,
     flags: u32,
     props_va: u64,
-) -> Result<(u32, u64), i32> needs { port_guest_mem.GuestMemSys, MfBHost } {
+) -> Result<(u32, u64), i32> needs { port_guest_mem.GuestMemSys, MfBHost, win32_rt_base.GuestIo } {
     let (uhr, istream) = MfBHost.url_open_blocking_stream(canonical)
     if uhr < 0i32 { return .Err(uhr) }
     if istream == 0u64 { return .Err(E_UNEXPECTED) }
@@ -287,11 +295,11 @@ priv fn urlmon_open_target(
             com_call_release(mut state, bs)
             return .Err(E_OUTOFMEMORY)
         }
-        port_guest_mem.GuestMemSys.wr_u32(sc, MF_OBJECT_INVALID)
+        let _ = win32_rt_base.wr_u32_io(sc, MF_OBJECT_INVALID)
         let args: [u64; 6] = [bs, ew, flags.to_u64(), props_va, sc, sc + 8u64]
         let chr = com_call_hr(mut state, resolver, 4u64, args, E_UNEXPECTED)
-        let obj_ty = port_guest_mem.GuestMemSys.rd_u32(sc)
-        let obj = port_guest_mem.GuestMemSys.rd_u64(sc + 8u64)
+        let obj_ty = win32_rt_base.rd_u32_io(sc) ?? 0u32
+        let obj = win32_rt_base.rd_u64_io(sc + 8u64) ?? 0u64
         priv_free(mut state, ew)
         priv_free(mut state, sc)
         com_call_release(mut state, resolver)
@@ -305,7 +313,8 @@ priv fn urlmon_open_target(
 }
 
 priv fn dispatch_urlmon_job(mut state: MfBState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => {
@@ -320,7 +329,7 @@ priv fn dispatch_urlmon_job(mut state: MfBState, slot: u64, a: Win64Args) -> u64
             }
             if !writable_guest(state, a.r8, 8u64) { return hresult_to_rax(E_POINTER) }
             state.urlmon_jobs[idx].refs = next
-            port_guest_mem.GuestMemSys.wr_u64(a.r8, a.rcx)
+            let _ = win32_rt_base.wr_u64_io(a.r8, a.rcx)
             hresult_to_rax(S_OK)
         }
         1u64 => {
@@ -426,7 +435,8 @@ priv fn dispatch_urlmon_job(mut state: MfBState, slot: u64, a: Win64Args) -> u64
 }
 
 priv fn dispatch_urlmon_scheme(mut state: MfBState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => {
@@ -441,7 +451,7 @@ priv fn dispatch_urlmon_scheme(mut state: MfBState, slot: u64, a: Win64Args) -> 
             }
             if !writable_guest(state, a.r8, 8u64) { return hresult_to_rax(E_POINTER) }
             state.urlmon_schemes[idx].refs = next
-            port_guest_mem.GuestMemSys.wr_u64(a.r8, a.rcx)
+            let _ = win32_rt_base.wr_u64_io(a.r8, a.rcx)
             hresult_to_rax(S_OK)
         }
         1u64 => {
@@ -471,8 +481,8 @@ priv fn dispatch_urlmon_scheme(mut state: MfBState, slot: u64, a: Win64Args) -> 
                 return hresult_to_rax(E_POINTER)
             }
             if spans_overlap(a.r8, 4u64, a.r9, 8u64) { return hresult_to_rax(E_INVALIDARG) }
-            port_guest_mem.GuestMemSys.wr_u32(a.r8, MF_OBJECT_INVALID)
-            port_guest_mem.GuestMemSys.wr_u64(a.r9, 0u64)
+            let _ = win32_rt_base.wr_u32_io(a.r8, MF_OBJECT_INVALID)
+            let _ = win32_rt_base.wr_u64_io(a.r9, 0u64)
             let p_result = a.rdx
             if p_result == 0u64 || !MfBHost.mf_is_live_native_async_result(p_result) {
                 return hresult_to_rax(MF_E_UNEXPECTED)
@@ -494,8 +504,8 @@ priv fn dispatch_urlmon_scheme(mut state: MfBState, slot: u64, a: Win64Args) -> 
                             if entry.object_va != 0u64 { com_call_release(mut state, entry.object_va) }
                             E_POINTER
                         } else {
-                            port_guest_mem.GuestMemSys.wr_u32(a.r8, entry.kind)
-                            port_guest_mem.GuestMemSys.wr_u64(a.r9, entry.object_va)
+                            let _ = win32_rt_base.wr_u32_io(a.r8, entry.kind)
+                            let _ = win32_rt_base.wr_u64_io(a.r9, entry.object_va)
                             S_OK
                         }
                     }
@@ -525,7 +535,8 @@ priv fn dispatch_urlmon_scheme(mut state: MfBState, slot: u64, a: Win64Args) -> 
 }
 
 priv fn urlmon_begin_create_object(mut state: MfBState, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfBHost
+    port_guest_mem.GuestMemSys, MfBHost,
+    win32_rt_base.GuestIo
 } {
     let url_va = a.rdx
     let flags = low_u32(a.r8)
@@ -683,17 +694,17 @@ pub fn mf_create_urlmon_scheme_plugin(
     mut state: MfBState,
     riid: u64,
     ppv_handler: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost, win32_rt_base.GuestIo } {
     if ppv_handler == 0u64 { return E_INVALIDARG }
     if !writable_guest(state, ppv_handler, 8u64) { return E_POINTER }
     let iid = match read_guest_guid(riid) {
         .Ok(g) => g
         .Err(hr) => {
-            port_guest_mem.GuestMemSys.wr_u64(ppv_handler, 0u64)
+            let _ = win32_rt_base.wr_u64_io(ppv_handler, 0u64)
             return hr
         }
     }
-    port_guest_mem.GuestMemSys.wr_u64(ppv_handler, 0u64)
+    let _ = win32_rt_base.wr_u64_io(ppv_handler, 0u64)
     if iid != IID_IUNKNOWN && iid != IID_IMFSCHEME_HANDLER { return E_NOINTERFACE }
     if state.urlmon_scheme_by_va.len() >= MAX_LIVE_URLMON_PLUGINS { return E_OUTOFMEMORY }
     if !ensure_vtables(mut state) { return E_OUTOFMEMORY }

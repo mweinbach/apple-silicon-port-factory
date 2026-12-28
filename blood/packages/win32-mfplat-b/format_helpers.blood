@@ -131,7 +131,7 @@ priv fn compute_image_size(subtype: Guid, width: u32, height: u32) -> Result<u32
 /// `HRESULT WINAPI MFGetPlaneSize(DWORD format, DWORD width, DWORD height, DWORD *pdwSize)`.
 pub fn mf_get_plane_size(
     fourcc: u32, width: u32, height: u32, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     let sub = mediatype_guid(fourcc)
     if yuv_block_for_fourcc(fourcc) is .Some(layout) {
@@ -191,20 +191,22 @@ priv struct BmiHeader {
     bi_clr_important: u32 = 0u32
 }
 
-priv fn read_bmi(va: u64) -> Option<BmiHeader> needs { port_guest_mem.GuestMemSys } {
+priv fn read_bmi(va: u64) -> Option<BmiHeader> needs { win32_rt_base.GuestIo } {
     if !is_valid_guest_span(va, 40u64) { return .None }
+    let raw: [u8; 40] = [0u8; 40]
+    if !win32_rt_base.GuestIo.read_into(va, mut raw) { return .None }
     .Some(BmiHeader {
-        bi_size: port_guest_mem.GuestMemSys.rd_u32(va)
-        bi_width: port_guest_mem.GuestMemSys.rd_u32(va + 4u64).cast_signed()
-        bi_height: port_guest_mem.GuestMemSys.rd_u32(va + 8u64).cast_signed()
-        bi_planes: port_guest_mem.GuestMemSys.rd_u16(va + 12u64)
-        bi_bit_count: port_guest_mem.GuestMemSys.rd_u16(va + 14u64)
-        bi_compression: port_guest_mem.GuestMemSys.rd_u32(va + 16u64)
-        bi_size_image: port_guest_mem.GuestMemSys.rd_u32(va + 20u64)
-        bi_x_ppm: port_guest_mem.GuestMemSys.rd_u32(va + 24u64).cast_signed()
-        bi_y_ppm: port_guest_mem.GuestMemSys.rd_u32(va + 28u64).cast_signed()
-        bi_clr_used: port_guest_mem.GuestMemSys.rd_u32(va + 32u64)
-        bi_clr_important: port_guest_mem.GuestMemSys.rd_u32(va + 36u64)
+        bi_size: std.bytes.load_u32_le(raw, 0u64)
+        bi_width: std.bytes.load_u32_le(raw, 4u64).cast_signed()
+        bi_height: std.bytes.load_u32_le(raw, 8u64).cast_signed()
+        bi_planes: std.bytes.load_u16_le(raw, 12u64)
+        bi_bit_count: std.bytes.load_u16_le(raw, 14u64)
+        bi_compression: std.bytes.load_u32_le(raw, 16u64)
+        bi_size_image: std.bytes.load_u32_le(raw, 20u64)
+        bi_x_ppm: std.bytes.load_u32_le(raw, 24u64).cast_signed()
+        bi_y_ppm: std.bytes.load_u32_le(raw, 28u64).cast_signed()
+        bi_clr_used: std.bytes.load_u32_le(raw, 32u64)
+        bi_clr_important: std.bytes.load_u32_le(raw, 36u64)
     })
 }
 
@@ -213,14 +215,14 @@ priv fn bitmap_header_size(h: BmiHeader, bytes: u32) -> Option<u32> {
     if sz >= BITMAP_BYTES && sz <= bytes { .Some(sz) } else { .None }
 }
 
-priv fn bitmap_masks(va: u64, bytes: u32, bits: u16) -> Result<(u32, u32, u32), i32> needs { port_guest_mem.GuestMemSys } {
+priv fn bitmap_masks(va: u64, bytes: u32, bits: u16) -> Result<(u32, u32, u32), i32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if bytes < BITMAP_BYTES + 12u32 || (bits != 16u16 && bits != 32u16) {
         return .Err(E_INVALIDARG)
     }
     if !is_valid_guest_span(va + 40u64, 12u64) { return .Err(E_INVALIDARG) }
-    let m0 = port_guest_mem.GuestMemSys.rd_u32(va + 40u64)
-    let m1 = port_guest_mem.GuestMemSys.rd_u32(va + 44u64)
-    let m2 = port_guest_mem.GuestMemSys.rd_u32(va + 48u64)
+    let m0 = win32_rt_base.rd_u32_io(va + 40u64) ?? 0u32
+    let m1 = win32_rt_base.rd_u32_io(va + 44u64) ?? 0u32
+    let m2 = win32_rt_base.rd_u32_io(va + 48u64) ?? 0u32
     let masks: [u32; 3] = [m0, m1, m2]
     let used: u32 = 0u32
     for i in 0u64..3u64 {
@@ -253,7 +255,7 @@ priv fn is_valid_rgb_bpp(bits: u16) -> bool {
 /// `HRESULT WINAPI MFCalculateBitmapImageSize(const BITMAPINFOHEADER *pBMI, UINT32 cbBufSize, UINT32 *pcbImageSize, BOOL *pbKnown)`.
 pub fn mf_calculate_bitmap_image_size(
     bitmap_va: u64, bytes: u32, size_va: u64, known_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if bitmap_va == 0u64 || bytes < BITMAP_BYTES || size_va == 0u64 { return E_INVALIDARG }
     let .Some(h) = read_bmi(bitmap_va) else { return E_INVALIDARG }
     if bitmap_header_size(h, bytes).is_none() || h.bi_width <= 0i32 || h.bi_height == 0i32 {
@@ -299,7 +301,7 @@ priv fn video_fixed_size(entries: u32) -> Option<u32> {
     .None
 }
 
-priv fn valid_mpeg_streams(block_va: u64, size: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn valid_mpeg_streams(block_va: u64, size: u64) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if size < 8u64 { return false }
     let .Some(streams32) = guest_rd_u32(block_va + 4u64) else { return false }
     let streams = streams32.to_u64()
@@ -323,7 +325,7 @@ priv fn valid_mpeg_streams(block_va: u64, size: u64) -> bool needs { port_guest_
 /// `HRESULT WINAPI MFValidateMediaTypeSize(GUID FormatType, UINT8 *pBlock, UINT32 cbSize)`.
 pub fn mf_validate_media_type_size(
     format_va: u64, block_va: u64, size32: u32
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(format) = guest_read_guid(format_va) else { return E_POINTER }
     if block_va == 0u64 { return MF_E_INVALIDMEDIATYPE }
     let size = size32.to_u64()
@@ -334,8 +336,8 @@ pub fn mf_validate_media_type_size(
         if size < 18u64 {
             false
         } else {
-            let tag = port_guest_mem.GuestMemSys.rd_u16(block_va)
-            let extra = port_guest_mem.GuestMemSys.rd_u16(block_va + 16u64).to_u64()
+            let tag = win32_rt_base.rd_u16_io(block_va) ?? 0u16
+            let extra = (win32_rt_base.rd_u16_io(block_va + 16u64) ?? 0u16).to_u64()
             let min_sz: u64 = if tag == WAVE_FORMAT_EXTENSIBLE {
                 40u64
             } else if tag == WAVE_FORMAT_MPEG_HEAAC {
@@ -350,8 +352,8 @@ pub fn mf_validate_media_type_size(
         if size < VIDEO_FORMAT_SIZE.to_u64() {
             false
         } else {
-            let entries = port_guest_mem.GuestMemSys.rd_u32(block_va + 164u64)
-            let declared = port_guest_mem.GuestMemSys.rd_u32(block_va).to_u64()
+            let entries = win32_rt_base.rd_u32_io(block_va + 164u64) ?? 0u32
+            let declared = (win32_rt_base.rd_u32_io(block_va) ?? 0u32).to_u64()
             if video_fixed_size(entries) is .Some(fixed) {
                 declared >= fixed.to_u64() && declared <= size
             } else {
@@ -385,9 +387,9 @@ pub fn mf_validate_media_type_size(
             false
         }
     } else if format == BLOCK_MPEG1 {
-        size >= 96u64 && port_guest_mem.GuestMemSys.rd_u32(block_va + 92u64).to_u64() <= size - 96u64
+        size >= 96u64 && (win32_rt_base.rd_u32_io(block_va + 92u64) ?? 0u32).to_u64() <= size - 96u64
     } else if format == BLOCK_MPEG2 {
-        size >= 132u64 && port_guest_mem.GuestMemSys.rd_u32(block_va + 116u64).to_u64() <= size - 132u64
+        size >= 132u64 && (win32_rt_base.rd_u32_io(block_va + 116u64) ?? 0u32).to_u64() <= size - 132u64
     } else if format == BLOCK_MPEG_STREAMS {
         valid_mpeg_streams(block_va, size)
     } else {
@@ -399,7 +401,7 @@ pub fn mf_validate_media_type_size(
 /// `BOOL WINAPI MFCompareFullToPartialMediaType(IMFMediaType *pFull, IMFMediaType *pPartial)`.
 pub fn mf_compare_full_to_partial_media_type(
     mut state: MfplatBState, full_va: u64, partial_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if full_va == 0u64 || partial_va == 0u64 { return FALSE_BOOL }
     if com_get_guid_slot(mut state, partial_va, 33u64).is_err() { return FALSE_BOOL }
     let sc = alloc_scratch(mut state, 4u64)
@@ -446,7 +448,7 @@ pub fn mf_ll_mul_div(a: i64, b: i64, c: i64, d: i64) -> i64 {
     }
 }
 
-priv fn bitmap_subtype(h: BmiHeader, va: u64, bytes: u32) -> Result<Guid, i32> needs { port_guest_mem.GuestMemSys } {
+priv fn bitmap_subtype(h: BmiHeader, va: u64, bytes: u32) -> Result<Guid, i32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if h.bi_compression == BI_RGB {
         return match h.bi_bit_count {
             1u16 => .Ok(MF_VIDEO_FORMAT_RGB1)
@@ -504,35 +506,35 @@ priv struct VideoFmtBuf {
     error_rate: i64 = 0i64
 }
 
-priv fn write_video_fmt(va: u64, width: u32, height: u32, subtype: Guid, surface: u32, f: VideoFmtBuf) needs { port_guest_mem.GuestMemSys } {
+priv fn write_video_fmt(va: u64, width: u32, height: u32, subtype: Guid, surface: u32, f: VideoFmtBuf) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_zero(va, VIDEO_FORMAT_SIZE.to_u64())
-    port_guest_mem.GuestMemSys.wr_u32(va + 0u64, VIDEO_FORMAT_SIZE)
-    port_guest_mem.GuestMemSys.wr_u32(va + 8u64, width)
-    port_guest_mem.GuestMemSys.wr_u32(va + 12u64, height)
-    port_guest_mem.GuestMemSys.wr_u32(va + 16u64, f.aspect_x)
-    port_guest_mem.GuestMemSys.wr_u32(va + 20u64, f.aspect_y)
-    port_guest_mem.GuestMemSys.wr_u32(va + 24u64, f.chroma)
-    port_guest_mem.GuestMemSys.wr_u32(va + 28u64, f.interlace)
-    port_guest_mem.GuestMemSys.wr_u32(va + 32u64, f.transfer)
-    port_guest_mem.GuestMemSys.wr_u32(va + 36u64, f.primaries)
-    port_guest_mem.GuestMemSys.wr_u32(va + 40u64, f.matrix)
-    port_guest_mem.GuestMemSys.wr_u32(va + 44u64, f.lighting)
-    port_guest_mem.GuestMemSys.wr_u32(va + 48u64, f.fps_num)
-    port_guest_mem.GuestMemSys.wr_u32(va + 52u64, f.fps_den)
-    port_guest_mem.GuestMemSys.wr_u32(va + 56u64, f.nominal_range)
-    port_guest_mem.GuestMemSys.wr_u32(va + 76u64, f.min_x)
-    port_guest_mem.GuestMemSys.wr_u32(va + 80u64, f.min_y)
-    port_guest_mem.GuestMemSys.wr_u32(va + 84u64, f.min_w)
-    port_guest_mem.GuestMemSys.wr_u32(va + 88u64, f.min_h)
-    port_guest_mem.GuestMemSys.wr_u32(va + 92u64, f.min_x)
-    port_guest_mem.GuestMemSys.wr_u32(va + 96u64, f.min_y)
-    port_guest_mem.GuestMemSys.wr_u32(va + 100u64, f.min_w)
-    port_guest_mem.GuestMemSys.wr_u32(va + 104u64, f.min_h)
-    port_guest_mem.GuestMemSys.wr_u64(va + 112u64, f.flags)
+    let _ = win32_rt_base.wr_u32_io(va + 0u64, VIDEO_FORMAT_SIZE)
+    let _ = win32_rt_base.wr_u32_io(va + 8u64, width)
+    let _ = win32_rt_base.wr_u32_io(va + 12u64, height)
+    let _ = win32_rt_base.wr_u32_io(va + 16u64, f.aspect_x)
+    let _ = win32_rt_base.wr_u32_io(va + 20u64, f.aspect_y)
+    let _ = win32_rt_base.wr_u32_io(va + 24u64, f.chroma)
+    let _ = win32_rt_base.wr_u32_io(va + 28u64, f.interlace)
+    let _ = win32_rt_base.wr_u32_io(va + 32u64, f.transfer)
+    let _ = win32_rt_base.wr_u32_io(va + 36u64, f.primaries)
+    let _ = win32_rt_base.wr_u32_io(va + 40u64, f.matrix)
+    let _ = win32_rt_base.wr_u32_io(va + 44u64, f.lighting)
+    let _ = win32_rt_base.wr_u32_io(va + 48u64, f.fps_num)
+    let _ = win32_rt_base.wr_u32_io(va + 52u64, f.fps_den)
+    let _ = win32_rt_base.wr_u32_io(va + 56u64, f.nominal_range)
+    let _ = win32_rt_base.wr_u32_io(va + 76u64, f.min_x)
+    let _ = win32_rt_base.wr_u32_io(va + 80u64, f.min_y)
+    let _ = win32_rt_base.wr_u32_io(va + 84u64, f.min_w)
+    let _ = win32_rt_base.wr_u32_io(va + 88u64, f.min_h)
+    let _ = win32_rt_base.wr_u32_io(va + 92u64, f.min_x)
+    let _ = win32_rt_base.wr_u32_io(va + 96u64, f.min_y)
+    let _ = win32_rt_base.wr_u32_io(va + 100u64, f.min_w)
+    let _ = win32_rt_base.wr_u32_io(va + 104u64, f.min_h)
+    let _ = win32_rt_base.wr_u64_io(va + 112u64, f.flags)
     let _ = guest_write_guid(va + 120u64, subtype)
-    port_guest_mem.GuestMemSys.wr_u64(va + 136u64, f.bitrate.cast_unsigned())
-    port_guest_mem.GuestMemSys.wr_u64(va + 144u64, f.error_rate.cast_unsigned())
-    port_guest_mem.GuestMemSys.wr_u32(va + 160u64, surface)
+    let _ = win32_rt_base.wr_u64_io(va + 136u64, f.bitrate.cast_unsigned())
+    let _ = win32_rt_base.wr_u64_io(va + 144u64, f.error_rate.cast_unsigned())
+    let _ = win32_rt_base.wr_u32_io(va + 160u64, surface)
 }
 
 priv fn create_bitmap_type(
@@ -542,7 +544,7 @@ priv fn create_bitmap_type(
     explicit_sub: Option<Guid>,
     fmt_in: VideoFmtBuf,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     write_null_out(out_va)
     if bitmap_va == 0u64 || bytes < BITMAP_BYTES { return E_INVALIDARG }
@@ -652,7 +654,7 @@ pub fn mf_create_video_media_type_from_bitmap_info_header_ex(
     bitmap_va: u64, bytes: u32, aspect_x: u32, aspect_y: u32,
     interlace: u32, flags: u64, fps_num: u32, fps_den: u32,
     bitrate: u32, out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     let fmt = VideoFmtBuf {
         aspect_x, aspect_y, interlace, flags, fps_num, fps_den, bitrate: bitrate.to_i64()
     }
@@ -679,22 +681,22 @@ priv fn interlace_from_ks(flags: u32) -> u32 {
 /// Reusable cross-slice helper backing `MFCreateVideoMediaTypeFromVideoInfoHeader2`.
 pub fn create_video_type_from_header2(
     mut state: MfplatBState, input_va: u64, size: u32, flags: u64, subtype_va: u64, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     write_null_out(out_va)
     if input_va == 0u64 || size < VIH2_SIZE { return E_INVALIDARG }
     if !is_valid_guest_span(input_va, VIH2_SIZE.to_u64()) { return E_INVALIDARG }
-    let src_l = port_guest_mem.GuestMemSys.rd_u32(input_va + 0u64).cast_signed()
-    let src_t = port_guest_mem.GuestMemSys.rd_u32(input_va + 4u64).cast_signed()
-    let src_r = port_guest_mem.GuestMemSys.rd_u32(input_va + 8u64).cast_signed()
-    let src_b = port_guest_mem.GuestMemSys.rd_u32(input_va + 12u64).cast_signed()
-    let bitrate = port_guest_mem.GuestMemSys.rd_u32(input_va + 32u64)
-    let err_rate = port_guest_mem.GuestMemSys.rd_u32(input_va + 36u64)
-    let avg_time = port_guest_mem.GuestMemSys.rd_u64(input_va + 40u64).cast_signed()
-    let interlace_flags = port_guest_mem.GuestMemSys.rd_u32(input_va + 48u64)
-    let par_x = port_guest_mem.GuestMemSys.rd_u32(input_va + 56u64)
-    let par_y = port_guest_mem.GuestMemSys.rd_u32(input_va + 60u64)
-    let ctrl_flags = port_guest_mem.GuestMemSys.rd_u32(input_va + 64u64)
+    let src_l = (win32_rt_base.rd_u32_io(input_va + 0u64) ?? 0u32).cast_signed()
+    let src_t = (win32_rt_base.rd_u32_io(input_va + 4u64) ?? 0u32).cast_signed()
+    let src_r = (win32_rt_base.rd_u32_io(input_va + 8u64) ?? 0u32).cast_signed()
+    let src_b = (win32_rt_base.rd_u32_io(input_va + 12u64) ?? 0u32).cast_signed()
+    let bitrate = win32_rt_base.rd_u32_io(input_va + 32u64) ?? 0u32
+    let err_rate = win32_rt_base.rd_u32_io(input_va + 36u64) ?? 0u32
+    let avg_time = (win32_rt_base.rd_u64_io(input_va + 40u64) ?? 0u64).cast_signed()
+    let interlace_flags = win32_rt_base.rd_u32_io(input_va + 48u64) ?? 0u32
+    let par_x = win32_rt_base.rd_u32_io(input_va + 56u64) ?? 0u32
+    let par_y = win32_rt_base.rd_u32_io(input_va + 60u64) ?? 0u32
+    let ctrl_flags = win32_rt_base.rd_u32_io(input_va + 64u64) ?? 0u32
     let .Some(bmi) = read_bmi(input_va + 72u64) else { return E_INVALIDARG }
     let fmt = VideoFmtBuf {
         interlace: interlace_from_ks(interlace_flags)
@@ -754,7 +756,7 @@ priv fn init_mt_from_vih_fields(
     avg_time: i64, interlace_flags: u32, ctrl_flags: u32,
     bmi: BmiHeader,
     subtype_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     let subtype = match guest_read_guid(subtype_va) {
         .Some(g) => g
         .None => match bmi.bi_bit_count {
@@ -838,20 +840,20 @@ priv fn init_mt_from_vih_fields(
 /// `HRESULT WINAPI MFInitMediaTypeFromVideoInfoHeader2(IMFMediaType *pMFType, const KS_VIDEOINFOHEADER2 *pVIH2, UINT32 cbBufSize, const GUID *pSubtype)`.
 pub fn mf_init_media_type_from_video_info_header2(
     mut state: MfplatBState, mt_va: u64, vih2_va: u64, cb_buf_size: u32, subtype_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if mt_va == 0u64 || vih2_va == 0u64 { return E_POINTER }
     if cb_buf_size < VIH2_SIZE { return E_INVALIDARG }
     if !is_valid_guest_span(vih2_va, VIH2_SIZE.to_u64()) { return E_INVALIDARG }
     let .Some(bmi) = read_bmi(vih2_va + 72u64) else { return E_INVALIDARG }
     let hr = init_mt_from_vih_fields(
         mut state, mt_va,
-        port_guest_mem.GuestMemSys.rd_u32(vih2_va + 0u64).cast_signed(),
-        port_guest_mem.GuestMemSys.rd_u32(vih2_va + 4u64).cast_signed(),
-        port_guest_mem.GuestMemSys.rd_u32(vih2_va + 8u64).cast_signed(),
-        port_guest_mem.GuestMemSys.rd_u32(vih2_va + 12u64).cast_signed(),
-        port_guest_mem.GuestMemSys.rd_u64(vih2_va + 40u64).cast_signed(),
-        port_guest_mem.GuestMemSys.rd_u32(vih2_va + 48u64),
-        port_guest_mem.GuestMemSys.rd_u32(vih2_va + 64u64),
+        (win32_rt_base.rd_u32_io(vih2_va + 0u64) ?? 0u32).cast_signed(),
+        (win32_rt_base.rd_u32_io(vih2_va + 4u64) ?? 0u32).cast_signed(),
+        (win32_rt_base.rd_u32_io(vih2_va + 8u64) ?? 0u32).cast_signed(),
+        (win32_rt_base.rd_u32_io(vih2_va + 12u64) ?? 0u32).cast_signed(),
+        (win32_rt_base.rd_u64_io(vih2_va + 40u64) ?? 0u64).cast_signed(),
+        win32_rt_base.rd_u32_io(vih2_va + 48u64) ?? 0u32,
+        win32_rt_base.rd_u32_io(vih2_va + 64u64) ?? 0u32,
         bmi, subtype_va,
     )
     if cb_buf_size > VIH2_SIZE && hr >= 0i32 {
@@ -863,18 +865,18 @@ pub fn mf_init_media_type_from_video_info_header2(
 /// `HRESULT WINAPI MFInitMediaTypeFromVideoInfoHeader(IMFMediaType *pMFType, const VIDEOINFOHEADER *pVIH, UINT32 cbBufSize, const GUID *pSubtype)`.
 pub fn mf_init_media_type_from_video_info_header(
     mut state: MfplatBState, mt_va: u64, vih_va: u64, cb_buf_size: u32, subtype_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if mt_va == 0u64 || vih_va == 0u64 { return E_POINTER }
     if cb_buf_size < VIH_SIZE { return E_INVALIDARG }
     if !is_valid_guest_span(vih_va, VIH_SIZE.to_u64()) { return E_INVALIDARG }
     let .Some(bmi) = read_bmi(vih_va + 48u64) else { return E_INVALIDARG }
     let hr = init_mt_from_vih_fields(
         mut state, mt_va,
-        port_guest_mem.GuestMemSys.rd_u32(vih_va + 0u64).cast_signed(),
-        port_guest_mem.GuestMemSys.rd_u32(vih_va + 4u64).cast_signed(),
-        port_guest_mem.GuestMemSys.rd_u32(vih_va + 8u64).cast_signed(),
-        port_guest_mem.GuestMemSys.rd_u32(vih_va + 12u64).cast_signed(),
-        port_guest_mem.GuestMemSys.rd_u64(vih_va + 40u64).cast_signed(),
+        (win32_rt_base.rd_u32_io(vih_va + 0u64) ?? 0u32).cast_signed(),
+        (win32_rt_base.rd_u32_io(vih_va + 4u64) ?? 0u32).cast_signed(),
+        (win32_rt_base.rd_u32_io(vih_va + 8u64) ?? 0u32).cast_signed(),
+        (win32_rt_base.rd_u32_io(vih_va + 12u64) ?? 0u32).cast_signed(),
+        (win32_rt_base.rd_u64_io(vih_va + 40u64) ?? 0u64).cast_signed(),
         0u32, 0u32, bmi, subtype_va,
     )
     if cb_buf_size > VIH_SIZE && hr >= 0i32 {

@@ -157,7 +157,8 @@ priv fn cache_permit_release(mut state: MfCState) {
 }
 
 priv fn cache_validate_cb(state: MfCState, cb_va: u64, null_hr: i32) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     if cb_va == 0u64 { return null_hr }
     if com_method_hr(cb_va, 1u64) is .Err(hr) { return hr }
@@ -169,7 +170,8 @@ priv fn cache_validate_cb(state: MfCState, cb_va: u64, null_hr: i32) -> i32 need
 }
 
 priv fn cache_validate_opt_unk(obj_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     if obj_va == 0u64 { return S_OK }
     if com_method_hr(obj_va, 1u64) is .Err(hr) { return hr }
@@ -178,7 +180,8 @@ priv fn cache_validate_opt_unk(obj_va: u64) -> i32 needs {
 }
 
 priv fn cache_retain_unk(mut state: MfCState, ptr: u64) -> Result<MethodWatch, i32> needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     if ptr == 0u64 { return .Err(E_POINTER) }
     if is_own_cache_object(state, ptr) { return .Err(E_INVALIDARG) }
@@ -198,7 +201,8 @@ priv fn cache_retain_targets(
     cb_va: u64,
     st_va: u64,
 ) -> Result<(MethodWatch, Option<MethodWatch>), i32> needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let st_pre: Option<MethodWatch> = if st_va == 0u64 {
         .None
@@ -258,7 +262,7 @@ priv fn cache_dispatch_completion(
     st_w: Option<MethodWatch>,
     status: i32,
     move comp: CacheCompletionEntry,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost, win32_rt_base.GuestIo } {
     if watch_validate_all(cb_w).is_err() { return E_POINTER }
     let st_ptr: u64 = if st_w is .Some(sw) {
         if watch_validate_all(sw).is_err() { return E_POINTER }
@@ -311,7 +315,8 @@ priv fn cache_free_materialized(mut state: MfCState, move mat: CacheMaterialized
 }
 
 priv fn cache_forget_completion(mut state: MfCState, result_va: u64) needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     if state.cache_materialized.remove(result_va) is .Some(mat) {
         cache_free_materialized(mut state, move mat)
@@ -367,7 +372,8 @@ priv fn cache_file_add_extra(mut state: MfCState, file_va: u64) {
 }
 
 priv fn cache_file_drop_if_dead(mut state: MfCState, file_va: u64) needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let dead = if state.cache_files.get_view(file_va) is .Some(f) {
         f.com_refs == 0u32 && f.extra_refs == 0u32
@@ -383,7 +389,8 @@ priv fn cache_file_drop_if_dead(mut state: MfCState, file_va: u64) needs {
 }
 
 priv fn cache_file_release_extra(mut state: MfCState, file_va: u64) needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     if state.cache_files.remove(file_va) is .Some(f) {
         f.extra_refs = sat_sub32(f.extra_refs, 1u32)
@@ -400,7 +407,8 @@ priv fn cache_node_add_ref(mut state: MfCState, node_id: u64) {
 }
 
 priv fn cache_node_release(mut state: MfCState, node_id: u64) needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(n) = state.cache_nodes.remove(node_id) else { return }
     if release_u32(n.refs) is .Some(next) {
@@ -549,7 +557,7 @@ priv fn cache_fail_pending_reads(
     node_owner_id: u64,
     move pending: Vec<CachePendingRead>,
     hr: i32,
-) needs { port_guest_mem.GuestMemSys, MfCHost } {
+) needs { port_guest_mem.GuestMemSys, MfCHost, win32_rt_base.GuestIo } {
     for i in 0u64..pending.len() {
         cache_rollback_pending_cursor(
             mut state, pending[i].seg_va, pending[i].seg_id, pending[i].revision, pending[i].start,
@@ -573,7 +581,7 @@ priv fn cache_abort_pending_reads(
     mut state: MfCState,
     node_owner_id: u64,
     move pending: Vec<CachePendingRead>,
-) needs { port_guest_mem.GuestMemSys, MfCHost } {
+) needs { port_guest_mem.GuestMemSys, MfCHost, win32_rt_base.GuestIo } {
     cache_fail_pending_reads(mut state, node_owner_id, move pending, E_ABORT)
 }
 
@@ -584,7 +592,7 @@ priv fn cache_dispatch_clamped_pending(
     move pending: Vec<CachePendingRead>,
     end: u64,
     removed: bool,
-) needs { port_guest_mem.GuestMemSys, MfCHost } {
+) needs { port_guest_mem.GuestMemSys, MfCHost, win32_rt_base.GuestIo } {
     let rev_list: Vec<CachePendingRead> = []
     while pending.len() > 0u64 {
         if (try pending.pop()) is .Ok(pr) { rev_list.push(move pr) } else { break }
@@ -686,7 +694,7 @@ priv fn cache_enqueue_job(
     move kind: CacheJobKind,
     move cb_watch: MethodWatch,
     move st_watch: Option<MethodWatch>,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost, win32_rt_base.GuestIo } {
     if state.cache_jobs.len() >= CACHE_MAX_LIVE_JOBS || !ensure_vtables(mut state) {
         cache_release_job_kind(mut state, move kind)
         watch_release(mut state, cb_watch)
@@ -715,7 +723,8 @@ priv fn cache_enqueue_job(
 }
 
 priv fn cache_release_job_kind(mut state: MfCState, move kind: CacheJobKind) needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     match kind {
         .Flush { file_va } => cache_file_release_extra(mut state, file_va)
@@ -740,7 +749,8 @@ priv fn cache_release_job_kind(mut state: MfCState, move kind: CacheJobKind) nee
 // ---------------------------------------------------------------------------
 
 priv fn cache_file_create_segment(mut state: MfCState, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     if !cache_file_is_com_live(state, a.rcx) { return E_INVALIDARG }
     let .Some(out) = capture_out(state, a.arg(4u64), 8u64) else { return E_POINTER }
@@ -877,7 +887,8 @@ priv fn cache_file_create_segment(mut state: MfCState, a: Win64Args) -> i32 need
 }
 
 priv fn cache_file_remove_segment(mut state: MfCState, this_va: u64, guid_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     if !cache_file_is_com_live(state, this_va) { return E_INVALIDARG }
     let seg_id = match read_guest_guid(guid_va) { .Ok(g) => g, .Err(hr) => return hr }
@@ -918,7 +929,8 @@ priv fn cache_file_remove_segment(mut state: MfCState, this_va: u64, guid_va: u6
 }
 
 priv fn cache_file_begin_open(mut state: MfCState, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let this_va = a.rcx
     let bm_va = a.rdx
@@ -1011,7 +1023,8 @@ priv fn cache_file_begin_open(mut state: MfCState, a: Win64Args) -> i32 needs {
 }
 
 priv fn cache_file_end_open(mut state: MfCState, this_va: u64, res_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(file_oid) = cache_file_owner_id(state, this_va) else { return E_INVALIDARG }
     if res_va == 0u64 || !MfCHost.mf_is_live_native_result(res_va) { return E_INVALIDARG }
@@ -1063,7 +1076,8 @@ priv fn cache_file_end_open(mut state: MfCState, this_va: u64, res_va: u64) -> i
 }
 
 priv fn cache_file_begin_flush(mut state: MfCState, this_va: u64, cb_va: u64, st_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(file_oid) = cache_file_owner_id(state, this_va) else { return E_INVALIDARG }
     let vcb = cache_validate_cb(state, cb_va, E_INVALIDARG)
@@ -1120,7 +1134,8 @@ priv fn cache_file_end_flush(mut state: MfCState, this_va: u64, res_va: u64) -> 
 }
 
 priv fn dispatch_cache_file(mut state: MfCState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => {
@@ -1191,7 +1206,7 @@ pub fn mf_create_byte_cache_file(
     mut state: MfCState,
     p_reserved: u64,
     pp_cache_file: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost, win32_rt_base.GuestIo } {
     let .Some(out) = capture_out(state, pp_cache_file, 8u64) else { return E_POINTER }
     if !publish_u64(state, out, 0u64) { return E_POINTER }
     let res_watch: Option<MethodWatch> = if p_reserved == 0u64 {

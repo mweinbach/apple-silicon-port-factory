@@ -145,7 +145,7 @@ priv fn seq_exposed_sd_bump(mut st: MfCoreState, va: u64) {
     }
 }
 
-priv fn seq_get_pd_desc(mut st: MfCoreState, pd: u64, index: u32) -> Result<(bool, u64), i32> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn seq_get_pd_desc(mut st: MfCoreState, pd: u64, index: u32) -> Result<(bool, u64), i32> needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let .Some(sc) = scratch_alloc(mut st, 16u64) else { return .Err(E_OUTOFMEMORY) }
     let before = seq_exposed_sd_refs_sum(st)
     let hr = com_call_hr(mut st, pd, 34u32, [index.to_u64(), sc, sc + 8u64])
@@ -158,7 +158,7 @@ priv fn seq_get_pd_desc(mut st: MfCoreState, pd: u64, index: u32) -> Result<(boo
     .Ok((sel != 0i32, sd))
 }
 
-priv fn seq_pd_identity(mut st: MfCoreState, pd: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn seq_pd_identity(mut st: MfCoreState, pd: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     if pd == 0u64 { return .Err(E_INVALIDARG) }
     let (_, first) = match seq_get_pd_desc(mut st, pd, 0u32) {
         .Ok(p) => p
@@ -169,7 +169,7 @@ priv fn seq_pd_identity(mut st: MfCoreState, pd: u64) -> Result<u64, i32> needs 
     qi
 }
 
-priv fn seq_clone_topology(mut st: MfCoreState, orig: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn seq_clone_topology(mut st: MfCoreState, orig: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let graph = match unwrap_host_ptr(MfCoreHost.mf_create_topology()) {
         .Ok(g) => g
         .Err(hr) => return .Err(hr)
@@ -188,7 +188,7 @@ priv fn seq_clone_topology(mut st: MfCoreState, orig: u64) -> Result<u64, i32> n
     .Ok(graph)
 }
 
-priv fn seq_expose_sd(mut st: MfCoreState, orig_sd: u64, new_id: u32) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn seq_expose_sd(mut st: MfCoreState, orig_sd: u64, new_id: u32) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let attrs = match unwrap_host_ptr(MfCoreHost.mf_create_attributes(4u32)) {
         .Ok(a) => a
         .Err(hr) => return .Err(hr)
@@ -204,7 +204,7 @@ priv fn seq_expose_sd(mut st: MfCoreState, orig_sd: u64, new_id: u32) -> Result<
     .Ok(base)
 }
 
-priv fn dispatch_exposed_sd_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn dispatch_exposed_sd_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_EXPOSED_SD) else {
         if slot == 1u32 || slot == 2u32 { return 0u64 }
         return hr_to_rax(E_INVALIDARG)
@@ -245,7 +245,7 @@ priv fn dispatch_exposed_sd_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -
     hr_to_rax(E_NOTIMPL)
 }
 
-priv fn seq_release_segment(mut st: MfCoreState, seg: SeqSegment) needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn seq_release_segment(mut st: MfCoreState, seg: SeqSegment) needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     com_release(mut st, seg.original_va)
     com_release(mut st, seg.snapshot_va)
     com_release(mut st, seg.master_va)
@@ -266,7 +266,7 @@ priv fn seq_find_backend(backends: [SeqBackend], bid: u32) -> i64 {
     -1i64
 }
 
-priv fn seq_build_segment(mut st: MfCoreState, seq_id: u32, seg_id: u32, topology: u64, last: bool) -> Result<SeqSegment, i32> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn seq_build_segment(mut st: MfCoreState, seq_id: u32, seg_id: u32, topology: u64, last: bool) -> Result<SeqSegment, i32> needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     if topology == 0u64 { return .Err(E_INVALIDARG) }
     com_add_ref(mut st, topology)
     let snap = match seq_clone_topology(mut st, topology) {
@@ -523,7 +523,7 @@ priv fn seq_build_segment(mut st: MfCoreState, seq_id: u32, seg_id: u32, topolog
     .Ok(SeqSegment { id: seg_id, backend_id: bid, original_va: topology, snapshot_va: snap, master_va: master, last, streams: move bindings })
 }
 
-priv fn seq_end_segment_event(mut st: MfCoreState, ev_va: u64, canceled: bool) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn seq_end_segment_event(mut st: MfCoreState, ev_va: u64, canceled: bool) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let ev = match unwrap_host_ptr(MfCoreHost.mf_create_media_event(ME_END_SEGMENT, GUID_ZERO, S_OK, 0u64)) {
         .Ok(v) => v
         .Err(hr) => return hr
@@ -534,7 +534,7 @@ priv fn seq_end_segment_event(mut st: MfCoreState, ev_va: u64, canceled: bool) -
     hr
 }
 
-priv fn seq_subscribe_backend(mut st: MfCoreState, seq_id: u32, bid: u32) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn seq_subscribe_backend(mut st: MfCoreState, seq_id: u32, bid: u32) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let src_va: u64 = 0u64
     if st.sequencers.get_view(seq_id) is .Some(sq) {
         let bi = seq_find_backend(sq.backends.view_of(), bid)
@@ -564,7 +564,7 @@ priv fn seq_subscribe_backend(mut st: MfCoreState, seq_id: u32, bid: u32) -> i32
     hr
 }
 
-priv fn seq_build_selected_pd(mut st: MfCoreState, bindings: [SeqBinding], bmaster_va: u64, pd: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn seq_build_selected_pd(mut st: MfCoreState, bindings: [SeqBinding], bmaster_va: u64, pd: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let cnt = match com_get_u32(mut st, pd, 33u32) {
         .Ok(c) => c
         .Err(hr) => return .Err(hr)
@@ -623,7 +623,7 @@ priv fn seq_get_segment_info(
     .None
 }
 
-priv fn seq_refresh(mut st: MfCoreState, seq_id: u32) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn seq_refresh(mut st: MfCoreState, seq_id: u32) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let .Some(sq) = st.sequencers.remove(seq_id) else { return MF_E_SHUTDOWN }
     if sq.shutdown { st.sequencers.insert(seq_id, move sq); return MF_E_SHUTDOWN }
     if !sq.has_current || sq.phase == SEQ_PHASE_STOPPED {
@@ -699,7 +699,7 @@ priv fn seq_refresh(mut st: MfCoreState, seq_id: u32) -> i32 needs { port_guest_
     S_OK
 }
 
-priv fn seq_end_active(mut st: MfCoreState, seq_id: u32, force: bool) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn seq_end_active(mut st: MfCoreState, seq_id: u32, force: bool) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let (same_backend, cur_bsrc) = if st.sequencers.get_view(seq_id) is .Some(sq) {
         if sq.shutdown { return MF_E_SHUTDOWN }
         if sq.phase != SEQ_PHASE_PLAYING && sq.phase != SEQ_PHASE_PAUSED { return MF_E_INVALIDREQUEST }
@@ -723,7 +723,7 @@ priv fn seq_end_active(mut st: MfCoreState, seq_id: u32, force: bool) -> i32 nee
     seq_refresh(mut st, seq_id)
 }
 
-priv fn seq_context_lookup(mut st: MfCoreState, seq_id: u32, pd: u64) -> Result<(bool, u32), i32> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn seq_context_lookup(mut st: MfCoreState, seq_id: u32, pd: u64) -> Result<(bool, u32), i32> needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     if st.sequencers.get_view(seq_id) is .Some(sq) { if sq.shutdown { return .Err(MF_E_SHUTDOWN) } } else { return .Err(MF_E_SHUTDOWN) }
     let key = match seq_pd_identity(mut st, pd) {
         .Ok(k) => { com_release(mut st, k); k }
@@ -746,7 +746,7 @@ priv fn seq_context_lookup(mut st: MfCoreState, seq_id: u32, pd: u64) -> Result<
     .Err(E_INVALIDARG)
 }
 
-priv fn seq_remember_canceled(mut st: MfCoreState, seq_id: u32, first_sd: u64, seg_id: u32) needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn seq_remember_canceled(mut st: MfCoreState, seq_id: u32, first_sd: u64, seg_id: u32) needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     if first_sd == 0u64 { return }
     com_add_ref(mut st, first_sd)
     let old_sd: u64 = 0u64
@@ -766,7 +766,7 @@ priv fn seq_remember_canceled(mut st: MfCoreState, seq_id: u32, first_sd: u64, s
     if old_sd != 0u64 { com_release(mut st, old_sd) }
 }
 
-priv fn seq_accept_event(mut st: MfCoreState, seq_id: u32, bid: u32, ev_obj: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn seq_accept_event(mut st: MfCoreState, seq_id: u32, bid: u32, ev_obj: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let (cur_id, phase, ev_q) = if st.sequencers.get_view(seq_id) is .Some(sq) {
         if sq.shutdown { return MF_E_SHUTDOWN }
         if !sq.has_current { return S_OK }
@@ -838,7 +838,7 @@ priv fn seq_accept_event(mut st: MfCoreState, seq_id: u32, bid: u32, ev_obj: u64
     com_call_hr(mut st, ev_q, 6u32, [ev_obj])
 }
 
-priv fn seq_drain(mut st: MfCoreState, seq_id: u32) needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn seq_drain(mut st: MfCoreState, seq_id: u32) needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     loop {
         let job_opt: Option<SeqJob> = .None
         let ev_q: u64 = 0u64
@@ -875,7 +875,7 @@ priv fn seq_drain(mut st: MfCoreState, seq_id: u32) needs { port_guest_mem.Guest
     }
 }
 
-priv fn seq_apply_update(mut st: MfCoreState, seq_id: u32, seg_id: u32, topology: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn seq_apply_update(mut st: MfCoreState, seq_id: u32, seg_id: u32, topology: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let was_last = if st.sequencers.get_view(seq_id) is .Some(sq) {
         if sq.shutdown { return MF_E_SHUTDOWN }
         let ei = seq_find_entry(sq.entries.view_of(), seg_id)
@@ -917,7 +917,7 @@ priv fn seq_enter_edit(mut st: MfCoreState, seq_id: u32) -> i32 {
     S_OK
 }
 
-priv fn seq_open_stream(mut st: MfCoreState, seq_id: u32, seg_id: u32, child_va: u64, sd_va: u64) -> Result<(u64, bool), i32> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn seq_open_stream(mut st: MfCoreState, seq_id: u32, seg_id: u32, child_va: u64, sd_va: u64) -> Result<(u64, bool), i32> needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let prev_id_opt: Option<u32> = if st.sequencers.get_view(seq_id) is .Some(sq) {
         if sq.shutdown { return .Err(MF_E_SHUTDOWN) }
         sq.stream_map.lookup(sd_va)

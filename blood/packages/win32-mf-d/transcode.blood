@@ -16,7 +16,7 @@ priv fn tp_set_slot(
     this: u64,
     idx: u32,
     attrs: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     if !header_matches(this, state.vtables.transcode_prof) || !state.transcode_profiles.contains(this) {
         return E_INVALIDARG
     }
@@ -48,7 +48,7 @@ priv fn tp_get_slot(
     this: u64,
     idx: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !writable_guest_ptr(state, out_va) { return E_POINTER }
     if !header_matches(this, state.vtables.transcode_prof) { return E_INVALIDARG }
     let .Some(obj) = state.transcode_profiles.get_cloned(this) else { return E_INVALIDARG }
@@ -58,7 +58,7 @@ priv fn tp_get_slot(
         _ => obj.container_va
     }
     if v != 0u64 { let _ = com_call_add_ref(mut state, v) }
-    port_guest_mem.GuestMemSys.wr_u64(out_va, v)
+    let _ = win32_rt_base.wr_u64_io(out_va, v)
     S_OK
 }
 
@@ -66,18 +66,18 @@ priv fn dispatch_transcode_prof_vtable(
     mut state: MfDState,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfDHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     match slot {
         0u64 => {
             if a.r8 == 0u64 || !writable_guest_ptr(state, a.r8) { return hr_rax(E_POINTER) }
             let iid = match read_guest_guid(a.rdx) {
                 .Ok(g) => g
                 .Err(hr) => {
-                    port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64)
+                    let _ = win32_rt_base.wr_u64_io(a.r8, 0u64)
                     return hr_rax(hr)
                 }
             }
-            port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64)
+            let _ = win32_rt_base.wr_u64_io(a.r8, 0u64)
             if !header_matches(a.rcx, state.vtables.transcode_prof) { return hr_rax(E_INVALIDARG) }
             let .Some(obj) = state.transcode_profiles.get_cloned(a.rcx) else { return hr_rax(E_INVALIDARG) }
             if iid == IID_IUNKNOWN || iid == IID_IMFTRANSCODE_PROFILE {
@@ -85,7 +85,7 @@ priv fn dispatch_transcode_prof_vtable(
                     refs: sat_add32(obj.refs, 1u32)
                     audio_va: obj.audio_va, video_va: obj.video_va, container_va: obj.container_va
                 })
-                port_guest_mem.GuestMemSys.wr_u64(a.r8, a.rcx)
+                let _ = win32_rt_base.wr_u64_io(a.r8, a.rcx)
                 hr_rax(S_OK)
             } else {
                 hr_rax(E_NOINTERFACE)
@@ -129,7 +129,7 @@ priv fn dispatch_transcode_prof_vtable(
 priv fn mf_create_transcode_profile(
     mut state: MfDState,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !writable_guest_ptr(state, out_va) { return E_POINTER }
     if !ensure_vtables(mut state) { return E_OUTOFMEMORY }
     let base = alloc_com_header(mut state, [state.vtables.transcode_prof])
@@ -137,7 +137,7 @@ priv fn mf_create_transcode_profile(
     state.transcode_profiles.insert(base, TranscodeProfileObj {
         refs: 1u32, audio_va: 0u64, video_va: 0u64, container_va: 0u64
     })
-    port_guest_mem.GuestMemSys.wr_u64(out_va, base)
+    let _ = win32_rt_base.wr_u64_io(out_va, base)
     S_OK
 }
 
@@ -149,7 +149,7 @@ priv fn first_audio_encoder(
     mut state: MfDState,
     subtype: Guid,
     flags: u32,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfDHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     let filter = priv_alloc(mut state, 32u64)
     if filter == 0u64 { return .Err(E_OUTOFMEMORY) }
     guest_write_guid_raw(filter, MF_MEDIA_TYPE_AUDIO)
@@ -177,9 +177,9 @@ priv fn mf_transcode_get_audio_output_available_types(
     flags: u32,
     config_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     if out_va != 0u64 && writable_guest_ptr(state, out_va) {
-        port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
+        let _ = win32_rt_base.wr_u64_io(out_va, 0u64)
     }
     if subtype_va == 0u64 || out_va == 0u64 || !writable_guest_ptr(state, out_va) { return E_POINTER }
     let subtype = match read_guest_guid(subtype_va) {
@@ -214,7 +214,7 @@ priv fn mf_transcode_get_audio_output_available_types(
         let tbuf = priv_alloc_zero(mut state, 8u64)
         if tbuf == 0u64 { col_hr = E_OUTOFMEMORY; break }
         let hr = com_call_slot(mut state, encoder, 14u64, 0u64, index.to_u64(), tbuf)
-        let ty = port_guest_mem.GuestMemSys.rd_u64(tbuf)
+        let ty = win32_rt_base.rd_u64_io(tbuf) ?? 0u64
         priv_free(mut state, tbuf)
         if hr == MF_E_NO_MORE_TYPES || hr == S_FALSE {
             if ty != 0u64 { let _ = com_call_release(mut state, ty) }
@@ -237,7 +237,7 @@ priv fn mf_transcode_get_audio_output_available_types(
         let _ = com_call_release(mut state, types)
         return col_hr
     }
-    port_guest_mem.GuestMemSys.wr_u64(out_va, types)
+    let _ = win32_rt_base.wr_u64_io(out_va, types)
     S_OK
 }
 
@@ -271,7 +271,8 @@ priv fn tc_stream_output(s: TcStream) -> u64 {
 }
 
 priv fn tc_release_stream(mut state: MfDState, s: TcStream, shutdown_enc: bool) needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     if !s.present { return }
     if s.has_encoder {
@@ -286,7 +287,8 @@ priv fn tc_release_stream(mut state: MfDState, s: TcStream, shutdown_enc: bool) 
 }
 
 priv fn tc_get_opt_attr(mut state: MfDState, obj: u64, key: Guid, wide: bool) -> Result<Option<u64>, i32> needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     let (hr, val) = if wide {
         attr_get_u64(mut state, obj, key)
@@ -300,7 +302,8 @@ priv fn tc_get_opt_attr(mut state: MfDState, obj: u64, key: Guid, wide: bool) ->
 }
 
 priv fn tc_flag(mut state: MfDState, obj: u64, key: Guid) -> Result<bool, i32> needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     match tc_get_opt_attr(mut state, obj, key, false) {
         .Ok(.None) => .Ok(false)
@@ -312,7 +315,8 @@ priv fn tc_flag(mut state: MfDState, obj: u64, key: Guid) -> Result<bool, i32> n
 }
 
 priv fn tc_copy_type(mut state: MfDState, attrs: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     let ty = match MfDHost.mf_create_media_type() {
         .Ok(p) => p
@@ -327,7 +331,8 @@ priv fn tc_copy_type(mut state: MfDState, attrs: u64) -> Result<u64, i32> needs 
 }
 
 priv fn tc_overlay_profile(mut state: MfDState, dst: u64, attrs: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     let (chr, count) = com_call_out_u32(mut state, attrs, 30u64)
     if chr < 0i32 { return chr }
@@ -372,7 +377,7 @@ priv fn tc_target_type(
     input: u64,
     attrs: u64,
     inherit: bool,
-) -> Result<(u64, bool), i32> needs { port_guest_mem.GuestMemSys, MfDHost } {
+) -> Result<(u64, bool), i32> needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     let direct = if attrs != 0u64 {
         match tc_flag(mut state, attrs, MF_TRANSCODE_DONOT_INSERT_ENCODER) {
             .Ok(b) => b
@@ -447,7 +452,7 @@ priv fn tc_target_type(
             return .Err(E_OUTOFMEMORY)
         }
         let cmphr = com_call_slot(mut state, target, 6u64, input, MF_ATTRIBUTES_MATCH_INTERSECTION.to_u64(), cbuf)
-        let compat = port_guest_mem.GuestMemSys.rd_u32(cbuf).cast_signed()
+        let compat = (win32_rt_base.rd_u32_io(cbuf) ?? 0u32).cast_signed()
         priv_free(mut state, cbuf)
         if cmphr < 0i32 || compat == 0i32 {
             let _ = com_call_release(mut state, target)
@@ -486,7 +491,8 @@ priv fn tc_target_type(
 }
 
 priv fn tc_set_quality(mut state: MfDState, transform: u64, quality: u32) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     let codec = match com_call_qi_adopt(mut state, transform, IID_ICODEC_API) {
         .Ok(p) => p
@@ -495,8 +501,8 @@ priv fn tc_set_quality(mut state: MfDState, transform: u64, quality: u32) -> i32
     let scratch = priv_alloc_zero(mut state, 40u64)
     if scratch == 0u64 { let _ = com_call_release(mut state, codec); return E_OUTOFMEMORY }
     guest_write_guid_raw(scratch, MF_TRANSCODE_QUALITYVSSPEED)
-    port_guest_mem.GuestMemSys.wr_u16(scratch + 16u64, VT_UI4)
-    port_guest_mem.GuestMemSys.wr_u32(scratch + 24u64, quality)
+    let _ = win32_rt_base.wr_u16_io(scratch + 16u64, VT_UI4)
+    let _ = win32_rt_base.wr_u32_io(scratch + 24u64, quality)
     let hr = com_call_slot(mut state, codec, 9u64, scratch, scratch + 16u64, 0u64)
     priv_free(mut state, scratch)
     let _ = com_call_release(mut state, codec)
@@ -504,7 +510,8 @@ priv fn tc_set_quality(mut state: MfDState, transform: u64, quality: u32) -> i32
 }
 
 priv fn tc_set_available_input(mut state: MfDState, transform: u64, target: u64, source: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     let major = match attr_get_guid(mut state, target, MF_MT_MAJOR_TYPE) {
         .Ok(g) => g
@@ -531,7 +538,7 @@ priv fn tc_set_available_input(mut state: MfDState, transform: u64, target: u64,
         let pbuf = priv_alloc_zero(mut state, 8u64)
         if pbuf == 0u64 { return E_OUTOFMEMORY }
         let hr = com_call_slot(mut state, transform, 13u64, 0u64, index.to_u64(), pbuf)
-        let offered = port_guest_mem.GuestMemSys.rd_u64(pbuf)
+        let offered = win32_rt_base.rd_u64_io(pbuf) ?? 0u64
         priv_free(mut state, pbuf)
         if hr == MF_E_NO_MORE_TYPES || hr == S_FALSE {
             if offered != 0u64 { let _ = com_call_release(mut state, offered) }
@@ -621,7 +628,8 @@ priv fn tc_set_available_input(mut state: MfDState, transform: u64, target: u64,
 }
 
 priv fn tc_set_encoder_input(mut state: MfDState, transform: u64, input: u64, target: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     let hr = com_call_slot(mut state, transform, 15u64, 0u64, input, 0u64)
     if hr != MF_E_INVALIDMEDIATYPE && hr != MF_E_INVALIDTYPE { return hr }
@@ -634,7 +642,7 @@ priv fn tc_configure_transform(
     input: u64,
     target: u64,
     quality: Option<u32>,
-) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, MfDHost } {
+) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     let (ahr, attrs) = com_call_out_ptr0(mut state, transform, 8u64)
     if ahr >= 0i32 && attrs != 0u64 {
         let is_async = match tc_flag(mut state, attrs, MF_TRANSFORM_ASYNC) {
@@ -650,13 +658,13 @@ priv fn tc_configure_transform(
     let sc = priv_alloc_zero(mut state, 16u64)
     if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
     let chr = com_call_slot(mut state, transform, 4u64, sc, sc + 4u64, 0u64)
-    let ins = port_guest_mem.GuestMemSys.rd_u32(sc)
-    let outs = port_guest_mem.GuestMemSys.rd_u32(sc + 4u64)
+    let ins = win32_rt_base.rd_u32_io(sc) ?? 0u32
+    let outs = win32_rt_base.rd_u32_io(sc + 4u64) ?? 0u32
     if chr < 0i32 { priv_free(mut state, sc); return .Err(chr) }
     if ins != 1u32 || outs != 1u32 { priv_free(mut state, sc); return .Err(MF_E_TRANSCODE_NO_MATCHING_ENCODER) }
     let id_hr = com_call_slot4(mut state, transform, 5u64, 1u64, sc + 8u64, 1u64, sc + 12u64)
-    let in_id = port_guest_mem.GuestMemSys.rd_u32(sc + 8u64)
-    let out_id = port_guest_mem.GuestMemSys.rd_u32(sc + 12u64)
+    let in_id = win32_rt_base.rd_u32_io(sc + 8u64) ?? 0u32
+    let out_id = win32_rt_base.rd_u32_io(sc + 12u64) ?? 0u32
     priv_free(mut state, sc)
     if id_hr != E_NOTIMPL {
         if id_hr < 0i32 { return .Err(id_hr) }
@@ -717,7 +725,7 @@ priv fn tc_select_encoder(
     target: u64,
     hardware: bool,
     quality: Option<u32>,
-) -> Result<EncSpec, i32> needs { port_guest_mem.GuestMemSys, MfDHost } {
+) -> Result<EncSpec, i32> needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     let major = match attr_get_guid(mut state, target, MF_MT_MAJOR_TYPE) {
         .Ok(g) => g
         .Err(hr) => return .Err(hr)
@@ -774,7 +782,8 @@ priv fn tc_select_encoder(
 }
 
 priv fn tc_container_type(mut state: MfDState, container: u64) -> Result<Guid, i32> needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     match attr_get_guid(mut state, container, MF_TRANSCODE_CONTAINERTYPE) {
         .Ok(k) => {
@@ -795,7 +804,8 @@ priv fn tc_container_type(mut state: MfDState, container: u64) -> Result<Guid, i
 }
 
 priv fn tc_add_node(mut state: MfDState, graph: u64, kind: u32) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     let n = match MfDHost.mf_create_topology_node(kind) {
         .Ok(p) => p
@@ -814,7 +824,7 @@ priv fn tc_add_stream_nodes(
     pd: u64,
     sink: u64,
     stream_id: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     let upstream = match tc_add_node(mut state, graph, MF_TOPOLOGY_SOURCESTREAM_NODE) {
         .Ok(p) => p
         .Err(hr) => return hr
@@ -862,7 +872,7 @@ priv fn tc_configure_asf(
     vid: u32,
     as_: TcStream,
     aid: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     let prof = match MfDHost.mf_create_asf_profile() {
         .Ok(p) => p
         .Err(hr) => return hr
@@ -896,7 +906,7 @@ priv fn tc_configure_profile(
     vs: TcStream,
     as_: TcStream,
     container: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     let v_out = if vs.present { tc_stream_output(vs) } else { 0u64 }
     let a_out = if as_.present { tc_stream_output(as_) } else { 0u64 }
     if MfDHost.mf_transcode_set_profile_attrs(provider, container, v_out, a_out) is .Some(hr_fast) {
@@ -905,7 +915,7 @@ priv fn tc_configure_profile(
     let abuf = priv_alloc_zero(mut state, 8u64)
     if abuf == 0u64 { return E_OUTOFMEMORY }
     let chr = mf_create_transcode_profile(mut state, abuf)
-    let adj = port_guest_mem.GuestMemSys.rd_u64(abuf)
+    let adj = win32_rt_base.rd_u64_io(abuf) ?? 0u64
     priv_free(mut state, abuf)
     if chr < 0i32 || adj == 0u64 { return if chr < 0i32 { chr } else { E_UNEXPECTED } }
     let hr = com_call_slot(mut state, adj, 7u64, container, 0u64, 0u64)
@@ -917,7 +927,8 @@ priv fn tc_configure_profile(
 }
 
 priv fn tc_has_attr(mut state: MfDState, attrs: u64, key: Guid) -> Result<bool, i32> needs {
-    port_guest_mem.GuestMemSys, MfDHost
+    port_guest_mem.GuestMemSys, MfDHost,
+    win32_rt_base.GuestIo
 } {
     if attrs == 0u64 { return .Ok(false) }
     let sc = priv_alloc_zero(mut state, 20u64)
@@ -936,7 +947,7 @@ priv fn tc_configure_stream(
     attrs: u64,
     inherit: bool,
     hardware: bool,
-) -> Result<TcStream, i32> needs { port_guest_mem.GuestMemSys, MfDHost } {
+) -> Result<TcStream, i32> needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     let (ihr0, in0) = com_call_out_ptr0(mut state, handler, 7u64)
     let input = if ihr0 == MF_E_NOT_INITIALIZED {
         let (ihr1, in1) = com_call_out_ptr(mut state, handler, 5u64, 0u64)
@@ -998,7 +1009,7 @@ priv fn tc_cleanup(
     vs: TcStream,
     as_: TcStream,
     committed: bool,
-) needs { port_guest_mem.GuestMemSys, MfDHost } {
+) needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     tc_release_stream(mut state, vs, !committed)
     tc_release_stream(mut state, as_, !committed)
     if pd != 0u64 { let _ = com_call_release(mut state, pd) }
@@ -1017,9 +1028,9 @@ priv fn mf_create_transcode_topology(
     name_va: u64,
     prof_in: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !writable_guest_ptr(state, out_va) { return E_POINTER }
-    port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
+    let _ = win32_rt_base.wr_u64_io(out_va, 0u64)
     if name_va == 0u64 || src_in == 0u64 || prof_in == 0u64 { return E_POINTER }
     let source = match com_call_qi_adopt(mut state, src_in, IID_IMFMEDIA_SOURCE) {
         .Ok(p) => p
@@ -1121,8 +1132,8 @@ priv fn mf_create_transcode_topology(
         let sc = priv_alloc_zero(mut state, 16u64)
         if sc == 0u64 { tc_cleanup(mut state, source, profile, container, activation, cfg_obj, video, audio, pd, vs, as_, false); return E_OUTOFMEMORY }
         let ghr = com_call_slot(mut state, pd, 34u64, i, sc, sc + 8u64)
-        let sel = port_guest_mem.GuestMemSys.rd_u32(sc).cast_signed()
-        let desc = port_guest_mem.GuestMemSys.rd_u64(sc + 8u64)
+        let sel = (win32_rt_base.rd_u32_io(sc) ?? 0u32).cast_signed()
+        let desc = win32_rt_base.rd_u64_io(sc + 8u64) ?? 0u64
         priv_free(mut state, sc)
         if ghr < 0i32 || desc == 0u64 {
             if desc != 0u64 { let _ = com_call_release(mut state, desc) }
@@ -1214,6 +1225,6 @@ priv fn mf_create_transcode_topology(
         return mut_hr
     }
     tc_cleanup(mut state, source, profile, container, activation, cfg_obj, video, audio, pd, vs, as_, true)
-    port_guest_mem.GuestMemSys.wr_u64(out_va, graph)
+    let _ = win32_rt_base.wr_u64_io(out_va, graph)
     S_OK
 }

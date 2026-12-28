@@ -47,7 +47,7 @@ priv fn pv_empty() -> StoredPropValue {
     StoredPropValue { vt: VT_EMPTY, raw_lo: 0u64, raw_hi: 0u64, text_units: [], blob: [], guid_val: GUID_ZERO }
 }
 
-priv fn pv_capture(mut st: MfCoreState, pv_va: u64) -> Result<StoredPropValue, i32> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn pv_capture(mut st: MfCoreState, pv_va: u64) -> Result<StoredPropValue, i32> needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     if pv_va == 0u64 || !readable(pv_va, PROPVARIANT_SIZE) { return .Err(E_POINTER) }
     let vt = guest_rd_u16(pv_va) ?? VT_EMPTY
     let lo = guest_rd_u64(pv_va + 8u64) ?? 0u64
@@ -97,15 +97,15 @@ priv fn pv_capture(mut st: MfCoreState, pv_va: u64) -> Result<StoredPropValue, i
     }
 }
 
-priv fn pv_release_val(mut st: MfCoreState, val: StoredPropValue) needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn pv_release_val(mut st: MfCoreState, val: StoredPropValue) needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     if val.vt == VT_UNKNOWN && val.raw_lo != 0u64 {
         com_release(mut st, val.raw_lo)
     }
 }
 
-priv fn pv_write_out(mut st: MfCoreState, dst_va: u64, val: StoredPropValue) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn pv_write_out(mut st: MfCoreState, dst_va: u64, val: StoredPropValue) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     if dst_va == 0u64 || !writable_guest(st, dst_va, PROPVARIANT_SIZE) { return E_POINTER }
-    let _ = (try port_guest_mem.zero(dst_va, PROPVARIANT_SIZE)).is_ok()
+    let _ = win32_rt_base.zero_io(dst_va, PROPVARIANT_SIZE)
     let _ = guest_wr_u16(dst_va, val.vt)
     match val.vt {
         VT_EMPTY | VT_NULL => S_OK
@@ -165,7 +165,7 @@ priv fn propstore_create_local(mut st: MfCoreState, want_named: bool) -> Result<
     .Ok(if want_named { base + 8u64 } else { base })
 }
 
-priv fn propstore_qi(mut st: MfCoreState, this_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn propstore_qi(mut st: MfCoreState, this_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 || !writable_guest(st, ppv_va, 8u64) { return E_POINTER }
     write_null_out(ppv_va)
     let .Some(iid) = read_guest_guid(riid_va) else { return E_POINTER }
@@ -196,7 +196,7 @@ priv fn propstore_add_ref(mut st: MfCoreState, this_va: u64) -> u32 {
     r
 }
 
-priv fn propstore_release(mut st: MfCoreState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn propstore_release(mut st: MfCoreState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     let .Some(entry) = lookup_com(st, this_va, KIND_PROP_STORE) else { return 0u32 }
     let .Some(obj) = st.prop_stores.remove(entry.id) else { return 0u32 }
     if obj.refs > 1u32 {
@@ -216,7 +216,7 @@ priv fn propstore_release(mut st: MfCoreState, this_va: u64) -> u32 needs { port
     0u32
 }
 
-priv fn dispatch_prop_store_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn dispatch_prop_store_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     if slot == 0u32 { return hr_to_rax(propstore_qi(mut st, a.rcx, a.rdx, a.r8)) }
     if slot == 1u32 { return propstore_add_ref(mut st, a.rcx).to_u64() }
     if slot == 2u32 { return propstore_release(mut st, a.rcx).to_u64() }
@@ -316,7 +316,7 @@ priv fn dispatch_prop_store_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -
     hr_to_rax(hr)
 }
 
-priv fn dispatch_named_prop_store_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn dispatch_named_prop_store_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     if slot == 0u32 { return hr_to_rax(propstore_qi(mut st, a.rcx, a.rdx, a.r8)) }
     if slot == 1u32 { return propstore_add_ref(mut st, a.rcx).to_u64() }
     if slot == 2u32 { return propstore_release(mut st, a.rcx).to_u64() }
@@ -424,7 +424,7 @@ priv fn dispatch_named_prop_store_slot(mut st: MfCoreState, slot: u32, a: Win64A
     hr_to_rax(hr)
 }
 
-priv fn dispatch_prop_store_caps_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+priv fn dispatch_prop_store_caps_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     if slot == 0u32 { return hr_to_rax(propstore_qi(mut st, a.rcx, a.rdx, a.r8)) }
     if slot == 1u32 { return propstore_add_ref(mut st, a.rcx).to_u64() }
     if slot == 2u32 { return propstore_release(mut st, a.rcx).to_u64() }
@@ -443,7 +443,7 @@ priv fn dispatch_prop_store_caps_slot(mut st: MfCoreState, slot: u32, a: Win64Ar
 // ---------------------------------------------------------------------------
 
 /// `STDAPI CreateNamedPropertyStore(INamedPropertyStore **ppStore);`
-pub fn mf_create_named_property_store(mut st: MfCoreState, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+pub fn mf_create_named_property_store(mut st: MfCoreState, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !writable_guest(st, out_va, 8u64) { return E_POINTER }
     write_null_out(out_va)
     match MfCoreHost.create_memory_property_store(IID_INAMEDPROPERTYSTORE) {
@@ -467,7 +467,7 @@ pub fn mf_create_compressed_audio_sink(
     stream_va: u64,
     audio_type_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     if out_va != 0u64 && writable_guest(st, out_va, 8u64) {
         write_null_out(out_va)
     }
@@ -490,7 +490,7 @@ pub fn mf_create_asf_streaming_media_sink(
     mut st: MfCoreState,
     stream_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !writable_guest(st, out_va, 8u64) { return E_POINTER }
     write_null_out(out_va)
     if stream_va == 0u64 { return E_POINTER }
@@ -513,7 +513,7 @@ pub fn mf_create_pd_from_asf_profile(
     mut st: MfCoreState,
     profile_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost, win32_rt_base.GuestIo } {
     if profile_va == 0u64 || out_va == 0u64 || !writable_guest(st, out_va, 8u64) {
         return E_POINTER
     }

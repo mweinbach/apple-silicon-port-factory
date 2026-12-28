@@ -97,7 +97,8 @@ priv fn seq_is_own(state: MfCState, ptr: u64) -> bool {
 }
 
 priv fn seq_capture_cb_watch(ptr: u64) -> Result<MethodWatch, i32> needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let first = capture_watch(ptr, [1u64, 2u64, 3u64, 4u64])
     match move first {
@@ -117,7 +118,8 @@ priv fn seq_lease_check(state: MfCState, lease_id: u64) -> Result<u64, i32> need
 }
 
 priv fn seq_lease_target(state: MfCState, lease_id: u64, slot: u64) -> Result<(u64, u64), i32> needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let ptr = match seq_lease_check(state, lease_id) { .Ok(p) => p, .Err(hr) => return .Err(hr) }
     let .Some(l) = state.seq_bound_streams.get_view(lease_id) else { return .Err(MF_E_SHUTDOWN) }
@@ -128,7 +130,8 @@ priv fn seq_lease_target(state: MfCState, lease_id: u64, slot: u64) -> Result<(u
 }
 
 priv fn seq_lease_drop(mut state: MfCState, lease_id: u64) needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     if lease_id == 0u64 { return }
     let can_drop = if state.seq_bound_streams.get_view(lease_id) is .Some(l) {
@@ -155,7 +158,7 @@ pub fn retire_streams(
     mut state: MfCState,
     apt_kind: ApartmentKind,
     apt_id: u64,
-) needs { port_guest_mem.GuestMemSys, MfCHost } {
+) needs { port_guest_mem.GuestMemSys, MfCHost, win32_rt_base.GuestIo } {
     if state.destroyed { return }
     let keys = clone_u64_keys(state.seq_bound_streams.keys_view())
     for k in keys {
@@ -173,7 +176,8 @@ pub fn retire_streams(
 }
 
 priv fn seq_adopt_event(state: MfCState, ptr: u64) -> Result<SeqEventWatch, i32> needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     if ptr == 0u64 { return .Err(E_POINTER) }
     if seq_is_own(state, ptr) { return .Err(E_INVALIDARG) }
@@ -182,26 +186,29 @@ priv fn seq_adopt_event(state: MfCState, ptr: u64) -> Result<SeqEventWatch, i32>
 }
 
 priv fn seq_release_event(mut state: MfCState, move ev: SeqEventWatch) needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     watch_release(mut state, ev.watch)
 }
 
 priv fn seq_event_get_type(mut state: MfCState, ev: SeqEventWatch) -> Result<u32, i32> needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let f = match watch_target(ev.watch, 33u64) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
     let sc = priv_alloc_zero(mut state, 4u64)
     if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
     let r = invoke_target(mut state, f, [ev.ptr, sc]) ?? hresult_to_rax(E_FAIL)
     let hr = (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
-    let met = port_guest_mem.GuestMemSys.rd_u32(sc)
+    let met = win32_rt_base.rd_u32_io(sc) ?? 0u32
     priv_free(mut state, sc)
     if hr < 0i32 { .Err(hr) } else { .Ok(met) }
 }
 
 priv fn seq_drop_waiting_sub(mut state: MfCState, move sub: SeqWaitingSub) needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     com_call_release(mut state, sub.result_va)
     watch_release(mut state, sub.cb_watch)
@@ -209,7 +216,8 @@ priv fn seq_drop_waiting_sub(mut state: MfCState, move sub: SeqWaitingSub) needs
 }
 
 priv fn seq_forget_delivery(mut state: MfCState, result_va: u64) needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     if state.seq_deliveries.remove(result_va) is .Some(d) {
         if d.event is .Some(ev) { seq_release_event(mut state, move ev) }
@@ -252,7 +260,8 @@ priv fn seq_pop_front_u64(mut xs: Vec<u64>) {
 // ---------------------------------------------------------------------------
 
 priv fn seq_deliver_event(mut state: MfCState, base: u64, move ev: SeqEventWatch) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(s) = state.seq_streams.remove(base) else {
         seq_release_event(mut state, move ev)
@@ -348,7 +357,8 @@ priv fn seq_pump_fail_arm(mut state: MfCState, base: u64, gen: u64, tid: u32) {
 }
 
 priv fn seq_arm_source_pump(mut state: MfCState, base: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let tid = MfCHost.current_thread_id()
     let steps: u64 = 0u64
@@ -433,7 +443,8 @@ priv fn seq_arm_source_pump(mut state: MfCState, base: u64) -> i32 needs {
 }
 
 priv fn seq_resume_pump_if_paused(mut state: MfCState, base: u64) needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let should = if state.seq_streams.get_view(base) is .Some(s) {
         !s.shutdown && !s.pump_stopped && s.pump_paused && !s.pump_in_flight
@@ -445,7 +456,8 @@ priv fn seq_resume_pump_if_paused(mut state: MfCState, base: u64) needs {
 }
 
 priv fn seq_on_stream_event(mut state: MfCState, base: u64, gen: u64, res_va: u64) needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     if res_va == 0u64 || !readable_range(res_va, 8u64) {
         seq_stop_pump(mut state, base, gen)
@@ -467,7 +479,7 @@ priv fn seq_on_stream_event(mut state: MfCState, base: u64, gen: u64, res_va: u6
     if sc == 0u64 { seq_stop_pump(mut state, base, gen); return }
     let r = invoke_target(mut state, end_fn, [ptr, res_va, sc]) ?? hresult_to_rax(E_FAIL)
     let end_hr = (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
-    let raw_ev = port_guest_mem.GuestMemSys.rd_u64(sc)
+    let raw_ev = win32_rt_base.rd_u64_io(sc) ?? 0u64
     priv_free(mut state, sc)
     if end_hr < 0i32 || raw_ev == 0u64 {
         if raw_ev != 0u64 { com_call_release(mut state, raw_ev) }
@@ -551,8 +563,8 @@ priv fn seq_on_stream_event(mut state: MfCState, base: u64, gen: u64, res_va: u6
         }
         let tr = invoke_target(mut state, tfn, [cb_va, ev.ptr, tsc, tsc + 8u64]) ?? hresult_to_rax(E_FAIL)
         let thr = (tr & 0xFFFF_FFFFu64).to_u32().cast_signed()
-        let status = port_guest_mem.GuestMemSys.rd_u32(tsc)
-        let raw_out = port_guest_mem.GuestMemSys.rd_u64(tsc + 8u64)
+        let status = win32_rt_base.rd_u32_io(tsc) ?? 0u32
+        let raw_out = win32_rt_base.rd_u64_io(tsc + 8u64) ?? 0u64
         priv_free(mut state, tsc)
         let out_ev: Option<SeqEventWatch> = if raw_out == 0u64 {
             .None
@@ -626,7 +638,8 @@ priv fn seq_on_stream_event(mut state: MfCState, base: u64, gen: u64, res_va: u6
 }
 
 priv fn seq_shutdown_state(mut state: MfCState, base: u64) needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(s) = state.seq_streams.remove(base) else { return }
     let stream_id = s.stream_id
@@ -704,7 +717,8 @@ priv fn seq_pump_cb_release_va(mut state: MfCState, this_va: u64) -> u32 needs {
 }
 
 priv fn dispatch_seq_pump_cb(mut state: MfCState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => {
@@ -766,7 +780,8 @@ priv fn dispatch_seq_pump_cb(mut state: MfCState, slot: u64, a: Win64Args) -> u6
 // ---------------------------------------------------------------------------
 
 priv fn seq_qi(mut state: MfCState, this_va: u64, slot: u64, riid_va: u64, ppv_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     if ppv_va == 0u64 { return E_INVALIDARG }
     let .Some(out) = capture_out(state, ppv_va, 8u64) else { return E_POINTER }
@@ -804,7 +819,8 @@ priv fn seq_add_ref(mut state: MfCState, this_va: u64, slot: u64) -> u32 {
 }
 
 priv fn seq_release_base(mut state: MfCState, base: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(s) = state.seq_streams.remove(base) else { return 0u32 }
     if release_u32(s.refs) is .Some(next) {
@@ -824,7 +840,8 @@ priv fn seq_release_base(mut state: MfCState, base: u64) -> u32 needs {
 }
 
 priv fn seq_get_event(mut state: MfCState, this_va: u64, flags: u32, pp_ev: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     if pp_ev == 0u64 { return E_INVALIDARG }
     let .Some(out) = capture_out(state, pp_ev, 8u64) else { return E_POINTER }
@@ -885,7 +902,8 @@ priv fn seq_get_event(mut state: MfCState, this_va: u64, flags: u32, pp_ev: u64)
 }
 
 priv fn seq_begin_get_event(mut state: MfCState, this_va: u64, cb_va: u64, st_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(sv0) = state.seq_streams.get_view(this_va) else { return E_INVALIDARG }
     if sv0.shutdown { return MF_E_SHUTDOWN }
@@ -1019,7 +1037,8 @@ priv fn seq_begin_get_event(mut state: MfCState, this_va: u64, cb_va: u64, st_va
 }
 
 priv fn seq_end_get_event(mut state: MfCState, this_va: u64, res_va: u64, pp_ev: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(sv) = state.seq_streams.get_view(this_va) else { return E_INVALIDARG }
     let stream_id = sv.stream_id
@@ -1059,7 +1078,8 @@ priv fn seq_end_get_event(mut state: MfCState, this_va: u64, res_va: u64, pp_ev:
 }
 
 priv fn seq_queue_event(mut state: MfCState, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(sv) = state.seq_streams.get_view(a.rcx) else { return E_INVALIDARG }
     if sv.shutdown { return MF_E_SHUTDOWN }
@@ -1068,9 +1088,9 @@ priv fn seq_queue_event(mut state: MfCState, a: Win64Args) -> i32 needs {
     let local_pv: u64 = 0u64
     if pv_va != 0u64 {
         if !readable_range(pv_va, PROPVARIANT_SIZE) { return E_POINTER }
-        let vt = port_guest_mem.GuestMemSys.rd_u16(pv_va)
+        let vt = win32_rt_base.rd_u16_io(pv_va) ?? 0u16
         if vt == VT_UNKNOWN || vt == VT_DISPATCH {
-            let p_unk = port_guest_mem.GuestMemSys.rd_u64(pv_va + 8u64)
+            let p_unk = win32_rt_base.rd_u64_io(pv_va + 8u64) ?? 0u64
             if p_unk != 0u64 {
                 if seq_is_own(state, p_unk) { return E_INVALIDARG }
                 if capture_watch(p_unk, [1u64, 2u64]).is_err() { return E_POINTER }
@@ -1096,7 +1116,8 @@ priv fn seq_dec_in_flight(mut state: MfCState, base: u64) {
 }
 
 priv fn seq_request_sample(mut state: MfCState, this_va: u64, tok_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(s0) = state.seq_streams.remove(this_va) else { return E_INVALIDARG }
     if s0.shutdown {
@@ -1174,7 +1195,8 @@ priv fn seq_request_sample(mut state: MfCState, this_va: u64, tok_va: u64) -> i3
 }
 
 priv fn dispatch_seq_remote(mut state: MfCState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => hresult_to_rax(seq_qi(mut state, a.rcx, SEQ_IFACE_STREAM, a.rdx, a.r8))
@@ -1191,7 +1213,8 @@ priv fn dispatch_seq_remote(mut state: MfCState, slot: u64, a: Win64Args) -> u64
 }
 
 priv fn dispatch_seq_shutdown(mut state: MfCState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCHost
+    port_guest_mem.GuestMemSys, MfCHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => hresult_to_rax(seq_qi(mut state, a.rcx, SEQ_IFACE_SHUTDOWN, a.rdx, a.r8))
@@ -1227,7 +1250,7 @@ pub fn mf_create_sequencer_source_remote_stream(
     p_stream: u64,
     p_callback: u64,
     pp_remote: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost, win32_rt_base.GuestIo } {
     if pp_remote == 0u64 { return E_INVALIDARG }
     let .Some(out) = capture_out(state, pp_remote, 8u64) else { return E_POINTER }
     if p_stream == 0u64 || p_callback == 0u64 || seq_is_own(state, p_stream) || seq_is_own(state, p_callback) {
@@ -1266,7 +1289,7 @@ pub fn mf_create_sequencer_source_remote_stream(
     guest_write_guid_raw(sc, IID_IAGILE_OBJECT)
     let qr = invoke_target(mut state, qi_fn, [p_stream, sc, sc + 16u64]) ?? hresult_to_rax(E_NOINTERFACE)
     let qhr = (qr & 0xFFFF_FFFFu64).to_u32().cast_signed()
-    let agile_out = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+    let agile_out = win32_rt_base.rd_u64_io(sc + 16u64) ?? 0u64
     priv_free(mut state, sc)
     let is_agile = qhr == S_OK && agile_out != 0u64
     if is_agile { com_call_release(mut state, agile_out) }

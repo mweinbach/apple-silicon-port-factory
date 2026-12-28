@@ -11,7 +11,7 @@ namespace win32_mfplat_b
 /// `HRESULT WINAPI MFCreateLegacyMediaBufferOnMFMediaBuffer(IMFSample *pSample, IMFMediaBuffer *pMFMediaBuffer, DWORD cbOffset, IMediaBuffer **ppMediaBuffer)`.
 pub fn mf_create_legacy_media_buffer_on_mf_media_buffer(
     mut state: MfplatBState, sample_va: u64, media_va: u64, offset: u32, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     write_null_out(out_va)
     let .Some(media) = com_retain(mut state, media_va) else { return E_INVALIDARG }
@@ -66,7 +66,7 @@ priv fn legacy_add_ref(mut state: MfplatBState, base: u64) -> u32 {
     next
 }
 
-priv fn legacy_release(mut state: MfplatBState, base: u64) -> u32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+priv fn legacy_release(mut state: MfplatBState, base: u64) -> u32 needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     let .Some(e) = state.legacy_bufs.remove(base) else { return 0u32 }
     if e.refs <= 1u32 {
         free_scratch(mut state, base)
@@ -82,7 +82,7 @@ priv fn legacy_release(mut state: MfplatBState, base: u64) -> u32 needs { port_g
     left
 }
 
-priv fn legacy_qi(mut state: MfplatBState, base: u64, iid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn legacy_qi(mut state: MfplatBState, base: u64, iid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     write_null_out(out_va)
     let .Some(iid) = guest_read_guid(iid_va) else { return E_POINTER }
@@ -106,7 +106,7 @@ priv fn legacy_qi(mut state: MfplatBState, base: u64, iid_va: u64, out_va: u64) 
 
 priv fn legacy_media_dispatch(
     mut state: MfplatBState, slot: u64, a: Win64Args
-) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     let base = a.rcx
     match slot {
         0u64 => res_i32(legacy_qi(mut state, base, a.rdx, a.r8))
@@ -184,7 +184,7 @@ priv fn legacy_media_dispatch(
 
 priv fn forward_n(
     mut state: MfplatBState, target_va: u64, slot: u64, a: Win64Args, arity: u64
-) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if target_va == 0u64 { return res_i32(MF_E_NOT_INITIALIZED) }
     let extra: Vec<u64> = Vec.with_capacity(arity)
     for i in 0u64..arity { extra.push(a.arg(i + 1u64)) }
@@ -193,7 +193,7 @@ priv fn forward_n(
 
 priv fn legacy_sample_dispatch(
     mut state: MfplatBState, slot: u64, a: Win64Args
-) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if a.rcx < 8u64 {
         return if slot == 1u64 || slot == 2u64 { res_u32(0u32) } else { res_i32(E_INVALIDARG) }
     }
@@ -222,7 +222,7 @@ priv fn legacy_sample_dispatch(
 
 priv fn legacy_2d_dispatch(
     mut state: MfplatBState, slot: u64, a: Win64Args
-) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost, win32_rt_base.GuestIo } {
     if a.rcx < 16u64 {
         return if slot == 1u64 || slot == 2u64 { res_u32(0u32) } else { res_i32(E_INVALIDARG) }
     }
