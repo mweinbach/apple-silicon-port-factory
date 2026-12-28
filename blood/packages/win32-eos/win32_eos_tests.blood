@@ -223,36 +223,48 @@ test "win32_eos EpicAccountId and ProductUserId round-trip, normalization, and i
         let len_va = page + 0x181u64
 
         write_cstr(upper_va, "0123456789ABCDEFabcdef0011223344")
-        write_cstr(lower_va, "0123456789abcdefabcdef0011223344")
-        write_cstr(bad_va, "not-hex!")
+        write_cstr(lower_va, "Default-Epic-User")
+        write_cstr(bad_va, "bad id")
         write_cstr(long_va, "0123456789abcdef0123456789abcdef0")
         write_cstr(empty_va, "")
 
         let e1 = dispatch_by_name(mut st, "EOS_EpicAccountId_FromString", upper_va, 0, 0, 0, 0) ?? 0u64
-        let e2 = dispatch_by_name(mut st, "EOS_EpicAccountId_FromString", lower_va, 0, 0, 0, 0) ?? 0u64
+        let e1_again = dispatch_by_name(mut st, "EOS_EpicAccountId_FromString", upper_va, 0, 0, 0, 0) ?? 0u64
+        let e_offline = dispatch_by_name(mut st, "EOS_EpicAccountId_FromString", lower_va, 0, 0, 0, 0) ?? 0u64
         let p1 = dispatch_by_name(mut st, "EOS_ProductUserId_FromString", upper_va, 0, 0, 0, 0) ?? 0u64
-        assert e1 != 0u64 && e1 == e2
+        assert e1 != 0u64 && e1 == e1_again
+        assert e_offline != 0u64 && e_offline != e1
         assert p1 != 0u64 && p1 != e1
         assert eos_epic_account_id_is_valid(st, e1) == EOS_TRUE
+        assert eos_epic_account_id_is_valid(st, e_offline) == EOS_TRUE
         assert eos_epic_account_id_is_valid(st, p1) == EOS_FALSE
         assert eos_product_user_id_is_valid(st, p1) == EOS_TRUE
         assert eos_product_user_id_is_valid(st, e1) == EOS_FALSE
 
-        // Invalid strings rejected.
+        // Invalid strings (null, empty, whitespace, >32 chars) rejected.
         assert eos_epic_account_id_from_string(mut st, 0u64) == 0u64
         assert eos_epic_account_id_from_string(mut st, empty_va) == 0u64
         assert eos_epic_account_id_from_string(mut st, bad_va) == 0u64
         assert eos_product_user_id_from_string(mut st, long_va) == 0u64
+
+        // NULL output buffer reports required length (33) and returns EOS_InvalidParameters.
+        port_guest_mem.GuestMemSys.wr_u32(len_va, 0u32)
+        assert eos_epic_account_id_to_string(st, e1, 0u64, len_va) == EOS_INVALID_PARAMETERS
+        assert port_guest_mem.GuestMemSys.rd_u32(len_va) == 33u32
 
         // Buffer too small writes required length (33) and returns EOS_LimitExceeded.
         port_guest_mem.GuestMemSys.wr_u32(len_va, 16u32)
         assert eos_epic_account_id_to_string(st, e1, out_va, len_va) == EOS_LIMIT_EXCEEDED
         assert port_guest_mem.GuestMemSys.rd_u32(len_va) == 33u32
 
-        // Exact buffer succeeds and returns lowercase normalized hex.
+        // Exact buffer succeeds and preserves exact case and characters.
         assert eos_epic_account_id_to_string(st, e1, out_va, len_va) == EOS_SUCCESS
         assert port_guest_mem.GuestMemSys.rd_u32(len_va) == 33u32
-        assert read_cstr(out_va)? == "0123456789abcdefabcdef0011223344"
+        assert read_cstr(out_va)? == "0123456789ABCDEFabcdef0011223344"
+        port_guest_mem.GuestMemSys.wr_u32(len_va, 64u32)
+        assert eos_epic_account_id_to_string(st, e_offline, out_va, len_va) == EOS_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(len_va) == 18u32
+        assert read_cstr(out_va)? == "Default-Epic-User"
 
         // ProductUserId round-trip and dispatch_va check.
         let .Some(to_str_id) = export_id_by_name("EOS_ProductUserId_ToString") else {
@@ -266,7 +278,7 @@ test "win32_eos EpicAccountId and ProductUserId round-trip, normalization, and i
         port_guest_mem.GuestMemSys.wr_u32(len_va, 64u32)
         let r = dispatch_va(mut st, to_str_va, p1, out_va, len_va, 0, 0) ?? 99u64
         assert as_i32(r) == EOS_SUCCESS
-        assert read_cstr(out_va)? == "0123456789abcdefabcdef0011223344"
+        assert read_cstr(out_va)? == "0123456789ABCDEFabcdef0011223344"
 
         // Cross-type ToString fails cleanly.
         assert eos_epic_account_id_to_string(st, p1, out_va, len_va) == EOS_INVALID_PARAMETERS

@@ -126,6 +126,7 @@ test "diag_bridge_w28_live_ctl_mouse_wheel_and_raw_input" {
         win32_d2d.DWriteAppleFfi,
         shader_tools.DxcDylibSys,
         win32_vulkan.MoltenVkSys,
+        win32_user_gdi_advapi.GuestWndProc.Zero,
         OutputSink.Discard,
     } {
         let tmp = std.r#test.TempDir.with_prefix("pr-w28-diag-")?
@@ -220,6 +221,76 @@ test "diag_bridge_w28_live_ctl_mouse_wheel_and_raw_input" {
             put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
         }
         assert w28_cursor_and_btns(h) == W28CursorBtns { x: 10i32, y: 20i32, lb: false, rb: false, mb: false }
+
+        // Key actions deliver WM_INPUT raw keyboard + WM_KEYDOWN/WM_KEYUP/WM_CHAR with scan-code lParam.
+        let rid_va = page + 0x200u64
+        port_guest_mem.GuestMemSys.wr_u16(rid_va + 0u64, 1u16)
+        port_guest_mem.GuestMemSys.wr_u16(rid_va + 2u64, 6u16)
+        port_guest_mem.GuestMemSys.wr_u32(rid_va + 4u64, 0u32)
+        port_guest_mem.GuestMemSys.wr_u64(rid_va + 8u64, hwnd)
+        if std.sync.Shared.with(h.inner, { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }) is .Some(uga) {
+            let r = win32_user_gdi_advapi.dispatch_export(
+                mut uga[0],
+                win32_user_gdi_advapi.DLL_USER32,
+                "RegisterRawInputDevices",
+                win32_user_gdi_advapi.Win64Args.from_regs(rid_va, 1u64, 16u64, 0u64, page + 0x800u64),
+            )
+            assert r == .Some(1u64)
+            put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+        }
+        apply_live_ctl_actions(h, hwnd, [
+            .Key { vk: 0x26u32, mac_code: .None, down: true, ch: 0u16 },
+            .Key { vk: 0x26u32, mac_code: .None, down: false, ch: 0u16 },
+            .Key { vk: 0x41u32, mac_code: .None, down: true, ch: 0x61u16 },
+        ])
+        let m5 = w28_drain_msgs(h, tid)
+        assert m5.len() == 7u64
+        assert m5[0].message == win32_user_gdi_advapi.WM_INPUT
+        assert m5[1].message == 0x0100u32 && m5[1].lparam == win32_user_gdi_advapi.key_lparam_us(0x26u32, true)
+        assert m5[2].message == win32_user_gdi_advapi.WM_INPUT
+        assert m5[3].message == 0x0101u32 && m5[3].lparam == win32_user_gdi_advapi.key_lparam_us(0x26u32, false)
+        assert m5[4].message == win32_user_gdi_advapi.WM_INPUT
+        assert m5[5].message == 0x0100u32 && m5[5].lparam == win32_user_gdi_advapi.key_lparam_us(0x41u32, true)
+        assert m5[6].message == 0x0102u32 && m5[6].wparam == 0x61u64 && m5[6].lparam == m5[5].lparam
+
+        // RIDEV_NOLEGACY on raw keyboard keeps WM_INPUT and suppresses legacy WM_KEYDOWN/WM_CHAR.
+        port_guest_mem.GuestMemSys.wr_u32(rid_va + 4u64, win32_user_gdi_advapi.RIDEV_NOLEGACY)
+        if std.sync.Shared.with(h.inner, { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }) is .Some(uga) {
+            let r = win32_user_gdi_advapi.dispatch_export(
+                mut uga[0],
+                win32_user_gdi_advapi.DLL_USER32,
+                "RegisterRawInputDevices",
+                win32_user_gdi_advapi.Win64Args.from_regs(rid_va, 1u64, 16u64, 0u64, page + 0x800u64),
+            )
+            assert r == .Some(1u64)
+            put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+        }
+        apply_live_ctl_actions(h, hwnd, [.Key { vk: 0x20u32, mac_code: .None, down: true, ch: 0x20u16 }])
+        let m6 = w28_drain_msgs(h, tid)
+        assert m6.len() == 1u64 && m6[0].message == win32_user_gdi_advapi.WM_INPUT
+
+        // Move window away from origin: cursor pos and MSG.pt use screen coords, lParam stays client.
+        port_guest_mem.GuestMemSys.wr_u64(page + 0x820u64, 480u64)
+        port_guest_mem.GuestMemSys.wr_u64(page + 0x828u64, 480u64)
+        if std.sync.Shared.with(h.inner, { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }) is .Some(uga) {
+            let r = win32_user_gdi_advapi.dispatch_export(
+                mut uga[0],
+                win32_user_gdi_advapi.DLL_USER32,
+                "MoveWindow",
+                win32_user_gdi_advapi.Win64Args.from_regs(hwnd, 150u64, 80u64, 640u64, page + 0x800u64),
+            )
+            assert r == .Some(1u64)
+            put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+        }
+        let _ = w28_drain_msgs(h, tid)
+        apply_live_ctl_actions(h, hwnd, [.MouseMoveAbs { x: 12i32, y: 34i32 }])
+        let m7 = w28_drain_msgs(h, tid)
+        assert m7.len() == 1u64
+        assert m7[0].message == 0x0200u32
+        assert m7[0].lparam == (12u64 | (34u64 << 16u32))
+        assert m7[0].pt_x == 162i32 && m7[0].pt_y == 114i32
+        let cb7 = w28_cursor_and_btns(h)
+        assert cb7.x == 162i32 && cb7.y == 114i32
     }
 }
 
@@ -310,15 +381,25 @@ test "diag_bridge_w28_live_ctl_gamepad_and_control_dir_gate" {
             let _ = record_runner_present_ex(h, .D3d12, 0u64, 1280u32, 720u32, 0u32)
         }
         assert !w28_disconnect_dinput_slot0(h)
+        assert read_live_ctl_gamepad(h).is_none()
 
-        // GamepadUpdate connects ready dinput slot 0, and disconnect clears it cleanly.
+        // GamepadUpdate connects ready dinput slot 0, populates XInput override, and disconnect clears both.
         apply_live_ctl_actions(h, 0u64, [.GamepadUpdate { connected: true, state: gp }])
+        assert read_live_ctl_gamepad(h) is .Some((true, got_gp))
+            && got_gp.buttons == gp.buttons
+            && got_gp.left_trigger == gp.left_trigger
+            && got_gp.right_trigger == gp.right_trigger
+            && got_gp.thumb_lx == gp.thumb_lx
+            && got_gp.thumb_ly == gp.thumb_ly
+            && got_gp.thumb_rx == gp.thumb_rx
+            && got_gp.thumb_ry == gp.thumb_ry
         assert w28_disconnect_dinput_slot0(h)
         apply_live_ctl_actions(h, 0u64, [
             .GamepadUpdate { connected: true, state: gp },
             .GamepadUpdate { connected: false, state: port_loader_diag.LiveGamepadState {} },
         ])
         assert !w28_disconnect_dinput_slot0(h)
+        assert read_live_ctl_gamepad(h) is .Some((false, _))
 
         // Same-thread re-entrancy while dinput is held does not deadlock.
         if std.sync.Shared.with(h.inner, { ri_h => take_lazy_once(ri_h.ext.dinput) }) is .Some(.Ready(st)) {

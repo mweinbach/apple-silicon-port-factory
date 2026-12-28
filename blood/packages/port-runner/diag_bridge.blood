@@ -17,6 +17,7 @@ priv struct DiagState {
     staged_had_cmd: bool
     staged_ctl_cmds: Vec<port_loader_diag.ControlCommand>
     staged_ctl_errs: Vec<port_loader_diag.DiagError>
+    live_gamepad_override: Option<(bool, port_loader_diag.LiveGamepadState)> = .None
 }
 
 priv fn make_diag_state(
@@ -198,19 +199,39 @@ priv fn live_ctl_mouse_target(uga: win32_user_gdi_advapi.UserGdiAdvapiState, hwn
     if target != 0u64 && uga.user32.is_live_window(target) { target } else { 0u64 }
 }
 
+priv fn set_live_ctl_gamepad(
+    h: RunnerHandle,
+    connected: bool,
+    state: port_loader_diag.LiveGamepadState,
+) {
+    with_diag(h) { mut slot =>
+        if std.mem.take(mut slot) is .Some(ds) {
+            ds.live_gamepad_override = .Some((connected, state))
+            slot = .Some(move ds)
+        }
+    }
+}
+
+priv fn read_live_ctl_gamepad(h: RunnerHandle) -> Option<(bool, port_loader_diag.LiveGamepadState)> {
+    with_diag(h) { mut slot =>
+        match slot {
+            .Some(ds) => ds.live_gamepad_override
+            .None => .None
+        }
+    }
+}
+
 priv fn apply_live_ctl_gamepad(
     h: RunnerHandle,
     connected: bool,
     state: port_loader_diag.LiveGamepadState,
 ) needs { port_guest_mem.GuestMemSys } {
+    // Store latest virtual pad state on `DiagState` so `.Input` dispatch syncs
+    // XInput slot 0 without nesting `ex_h.input` and `ri.ext.diag` or requiring
+    // `InputMacosFfi` on `RunnerD3d9PresentHook` / `RunnerWglPresentHook`.
+    set_live_ctl_gamepad(h, connected, state)
     // Mirror slot 0 into `dinput` when already initialized (non-blocking, matches
     // `poll_live_input_devices` and `input_virtual.m` VID/PID/name).
-    // Note: `win32_input.gamepad_state` requires `win32_input.InputMacosFfi` (not
-    // carried by `RunnerD3d9PresentHook` / `RunnerWglPresentHook` in `gpu_bridge.blood`
-    // and therefore not on `record_runner_present_ex`), and `ExtColdStates.input.xinput`
-    // lives on `ExtHandle` rather than `RunnerHandle` (with `poll_live_input_devices`
-    // only running in `runtime.blood`'s windowed loop). Wiring XInput slot 0 here
-    // requires adding `InputMacosFfi` (or threading `ExtHandle`) in those files.
     if std.sync.Shared.with(h.inner, { ri_h => take_lazy_once(ri_h.ext.dinput) }) is .Some(slot) {
         match move slot {
             .Ready(st) => {
@@ -265,16 +286,21 @@ priv fn apply_live_ctl_actions(
             .Key { vk, down, ch, .. } => {
                 if std.sync.Shared.with(h.inner, { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }) is .Some(uga) {
                     win32_user_gdi_advapi.record_key_event(mut uga[0], (vk & 0xFFu32).to_u8(), down)
-                    let target = hwnd
+                    let target = live_ctl_mouse_target(uga[0], hwnd)
                     let msg: u32 = if down { 0x0100u32 } else { 0x0101u32 }
-                    if target != 0u64 {
-                        let _ = win32_user_gdi_advapi.post_message_w(mut uga[0].user32, target, msg, (vk & 0xFFu32).to_u64(), 0u64)
+                    let raw_posted = win32_user_gdi_advapi.push_raw_keyboard(mut uga[0], target, vk, down, msg) != 0u64
+                    let msg_posted = if target != 0u64 && !win32_user_gdi_advapi.is_raw_keyboard_no_legacy(uga[0]) {
+                        let lp = win32_user_gdi_advapi.key_lparam_us(vk, down)
+                        let ok = win32_user_gdi_advapi.post_message_w(mut uga[0].user32, target, msg, (vk & 0xFFu32).to_u64(), lp) != 0i32
                         if down && ch != 0u16 {
-                            let _ = win32_user_gdi_advapi.post_message_w(mut uga[0].user32, target, 0x0102u32, ch.to_u64(), 0u64)
+                            let _ = win32_user_gdi_advapi.post_message_w(mut uga[0].user32, target, 0x0102u32, ch.to_u64(), lp)
                         }
+                        ok
+                    } else {
+                        false
                     }
                     put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
-                    if target != 0u64 {
+                    if raw_posted || msg_posted {
                         notify_uga_msg_wake(h)
                     }
                 }
@@ -288,12 +314,27 @@ priv fn apply_live_ctl_actions(
             }
             .MouseMoveAbs { x, y } => {
                 if std.sync.Shared.with(h.inner, { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }) is .Some(uga) {
-                    win32_user_gdi_advapi.t4_set_cursor_pos(mut uga[0], x, y)
                     let target = live_ctl_mouse_target(uga[0], hwnd)
+                    let (sx, sy) = if target != 0u64 {
+                        win32_user_gdi_advapi.t4_client_to_screen_pt(uga[0], target, x, y)
+                    } else {
+                        (x, y)
+                    }
+                    win32_user_gdi_advapi.t4_set_cursor_pos(mut uga[0], sx, sy)
                     let posted = if target != 0u64 && !win32_user_gdi_advapi.is_raw_mouse_no_legacy(uga[0]) {
                         let wp = live_ctl_mouse_wparam(uga[0])
                         let lp = live_ctl_pack_point_lparam(x, y)
-                        win32_user_gdi_advapi.post_message_w(mut uga[0].user32, target, 0x0200u32, wp, lp) != 0i32
+                        win32_user_gdi_advapi.post_message_with_time_for_tid(
+                            mut uga[0].user32,
+                            win32_user_gdi_advapi.current_tid(),
+                            target,
+                            0x0200u32,
+                            wp,
+                            lp,
+                            win32_user_gdi_advapi.monotonic_time_ms(),
+                            sx,
+                            sy,
+                        ) != 0i32
                     } else {
                         false
                     }
@@ -323,13 +364,28 @@ priv fn apply_live_ctl_actions(
                 }
                 if std.sync.Shared.with(h.inner, { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }) is .Some(uga) {
                     win32_user_gdi_advapi.record_key_event(mut uga[0], vk, down)
-                    win32_user_gdi_advapi.t4_set_cursor_pos(mut uga[0], x, y)
                     let target = live_ctl_mouse_target(uga[0], hwnd)
+                    let (sx, sy) = if target != 0u64 {
+                        win32_user_gdi_advapi.t4_client_to_screen_pt(uga[0], target, x, y)
+                    } else {
+                        (x, y)
+                    }
+                    win32_user_gdi_advapi.t4_set_cursor_pos(mut uga[0], sx, sy)
                     let raw_posted = win32_user_gdi_advapi.push_raw_mouse_delta(mut uga[0], target, 0i32, 0i32, raw_flag, 0u16) != 0u64
                     let msg_posted = if target != 0u64 && !win32_user_gdi_advapi.is_raw_mouse_no_legacy(uga[0]) {
                         let wp = live_ctl_mouse_wparam(uga[0])
                         let lp = live_ctl_pack_point_lparam(x, y)
-                        win32_user_gdi_advapi.post_message_w(mut uga[0].user32, target, msg, wp, lp) != 0i32
+                        win32_user_gdi_advapi.post_message_with_time_for_tid(
+                            mut uga[0].user32,
+                            win32_user_gdi_advapi.current_tid(),
+                            target,
+                            msg,
+                            wp,
+                            lp,
+                            win32_user_gdi_advapi.monotonic_time_ms(),
+                            sx,
+                            sy,
+                        ) != 0i32
                     } else {
                         false
                     }

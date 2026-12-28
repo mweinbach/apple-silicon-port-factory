@@ -2243,3 +2243,102 @@ test "CreateBitmap, CredWriteW/ReadW/DeleteW/Free, and SPI_GETNONCLIENTMETRICS" 
         }
     }
 }
+
+test "raw keyboard 40-byte layout, ring eviction, app-scoped foreground, and key/client helpers" {
+    provide { port_guest_mem.GuestMemSys } {
+        let saved_err = get_last_error()
+        defer { set_last_error(saved_err) }
+        let page = port_guest_mem.vm_alloc(0, 16_384, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, 16_384)).is_ok() }
+        let rsp = page + 0x3000u64
+        let st = UserGdiAdvapiState.new()
+        defer { st.destroy() }
+
+        assert key_lparam_us(0x20u32, true) == (1u64 | (0x39u64 << 16u32))
+        assert key_lparam_us(0x20u32, false) == (1u64 | (0x39u64 << 16u32) | 0xC000_0000u64)
+        assert key_lparam_us(0x26u32, true) == (1u64 | (0x48u64 << 16u32) | (1u64 << 24u32))
+        assert key_lparam_us(0x26u32, false) == (1u64 | (0x48u64 << 16u32) | (1u64 << 24u32) | 0xC000_0000u64)
+
+        provide { GuestWndProc.Zero } {
+            let hwnd_a = make_test_window(mut st, page, rsp, "RawKbdClsA", "A", 200, 200)
+            let hwnd_b = make_test_window(mut st, page, rsp, "RawKbdClsB", "B", 200, 200)
+            assert hwnd_a != 0u64 && hwnd_b != 0u64
+            assert push_raw_keyboard(mut st, hwnd_a, 0x20u32, true, 0x0100u32) == 0u64
+
+            // Register keyboard (1, 6) and mouse (1, 2) targeting hwnd_a without RIDEV_INPUTSINK.
+            let rid_va = page + 0x400u64
+            assert guest_write_u16(rid_va + 0u64, 1u16)
+            assert guest_write_u16(rid_va + 2u64, 6u16)
+            assert guest_write_u32(rid_va + 4u64, 0u32)
+            assert guest_write_u64(rid_va + 8u64, hwnd_a)
+            assert guest_write_u16(rid_va + 16u64, 1u16)
+            assert guest_write_u16(rid_va + 18u64, 2u16)
+            assert guest_write_u32(rid_va + 20u64, 0u32)
+            assert guest_write_u64(rid_va + 24u64, hwnd_a)
+            assert dispatch_export(mut st, DLL_USER32, "RegisterRawInputDevices", Win64Args.from_regs(rid_va, 2u64, 16u64, 0, rsp)) == .Some(1u64)
+            assert !is_raw_keyboard_no_legacy(st)
+
+            // Focusing sibling hwnd_b still keeps app foreground, so hwnd_a gets WM_INPUT (RIM_INPUT).
+            assert dispatch_export(mut st, DLL_USER32, "SetForegroundWindow", Win64Args.from_regs(hwnd_b, 0, 0, 0, rsp)) == .Some(1u64)
+            let hk = push_raw_keyboard(mut st, hwnd_b, 0x26u32, false, 0x0101u32)
+            assert hk != 0u64 && (hk & HANDLE_TAG_MASK) == HRAWINPUT_HANDLE_TAG
+            let hm = push_raw_mouse_delta(mut st, hwnd_b, 3, -4, 0, 0)
+            assert hm != 0u64
+
+            let msg_va = page + 0x600u64
+            assert write_win64_stack_arg(rsp, 0u64, PM_REMOVE.to_u64())
+            assert dispatch_export(mut st, DLL_USER32, "PeekMessageW", Win64Args.from_regs(msg_va, hwnd_a, 0, 0, rsp)) == .Some(1u64)
+            let mk = read_msg_guest(msg_va)
+            assert mk.message == WM_INPUT && mk.wparam == RIM_INPUT && mk.lparam == hk
+
+            let sz_va = page + 0x680u64
+            let data_va = page + 0x700u64
+            assert write_win64_stack_arg(rsp, 0u64, RAWINPUTHEADER_SIZE.to_u64())
+            assert dispatch_export(mut st, DLL_USER32, "GetRawInputData", Win64Args.from_regs(hk, RID_HEADER.to_u64(), 0u64, sz_va, rsp)) == .Some(0u64)
+            assert (guest_read_u32(sz_va) ?? 0u32) == 24u32
+            assert dispatch_export(mut st, DLL_USER32, "GetRawInputData", Win64Args.from_regs(hk, RID_INPUT.to_u64(), 0u64, sz_va, rsp)) == .Some(0u64)
+            assert (guest_read_u32(sz_va) ?? 0u32) == 40u32
+            assert guest_write_u32(sz_va, 16u32)
+            assert dispatch_export(mut st, DLL_USER32, "GetRawInputData", Win64Args.from_regs(hk, RID_INPUT.to_u64(), data_va, sz_va, rsp)) == .Some(0xFFFF_FFFFu64)
+            assert (guest_read_u32(sz_va) ?? 0u32) == 40u32
+            assert dispatch_export(mut st, DLL_USER32, "GetRawInputData", Win64Args.from_regs(hk, RID_INPUT.to_u64(), data_va, sz_va, rsp)) == .Some(40u64)
+            assert (guest_read_u32(data_va + 0u64) ?? 99u32) == RIM_TYPEKEYBOARD
+            assert (guest_read_u32(data_va + 4u64) ?? 0u32) == 40u32
+            assert (guest_read_u64(data_va + 8u64) ?? 0u64) == RAW_DEVICE_KEYBOARD_HANDLE
+            assert (guest_read_u64(data_va + 16u64) ?? 99u64) == RIM_INPUT
+            assert (guest_read_u16(data_va + 24u64) ?? 0u16) == 0x0048u16
+            assert (guest_read_u16(data_va + 26u64) ?? 0u16) == 0x0003u16 // RI_KEY_BREAK | RI_KEY_E0
+            assert (guest_read_u16(data_va + 30u64) ?? 0u16) == 0x0026u16
+            assert (guest_read_u32(data_va + 32u64) ?? 0u32) == 0x0101u32
+
+            // Ring eviction drops the oldest raw keyboard handle.
+            let last_hk = 0u64
+            for _ in 0u64..MAX_RAW_INPUT_RING {
+                last_hk = push_raw_keyboard(mut st, hwnd_a, 0x20u32, true, 0x0100u32)
+            }
+            assert last_hk != 0u64
+            assert guest_write_u32(sz_va, 40u32)
+            assert dispatch_export(mut st, DLL_USER32, "GetRawInputData", Win64Args.from_regs(hk, RID_INPUT.to_u64(), data_va, sz_va, rsp)) == .Some(0xFFFF_FFFFu64)
+            assert dispatch_export(mut st, DLL_USER32, "GetRawInputData", Win64Args.from_regs(last_hk, RID_INPUT.to_u64(), data_va, sz_va, rsp)) == .Some(40u64)
+
+            // Non-foreground stale focus suppresses delivery when RIDEV_INPUTSINK is clear.
+            st.ext.focus_hwnd = 0xDEAD_BEEFu64
+            st.ext.fg_hwnd = 0xDEAD_BEEFu64
+            assert push_raw_keyboard(mut st, hwnd_a, 0x20u32, true, 0x0100u32) == 0u64
+            assert push_raw_mouse_delta(mut st, hwnd_a, 1, 1, 0, 0) == 0u64
+            assert guest_write_u32(rid_va + 4u64, RIDEV_NOLEGACY)
+            assert dispatch_export(mut st, DLL_USER32, "RegisterRawInputDevices", Win64Args.from_regs(rid_va, 1u64, 16u64, 0, rsp)) == .Some(1u64)
+            assert is_raw_keyboard_no_legacy(st)
+
+            // t4_client_to_screen_pt matches ClientToScreen and falls back to identity for unknown hwnd.
+            let pt_va = page + 0x800u64
+            assert guest_write_u32(pt_va + 0u64, 15u32)
+            assert guest_write_u32(pt_va + 4u64, 25u32)
+            assert dispatch_export(mut st, DLL_USER32, "ClientToScreen", Win64Args.from_regs(hwnd_a, pt_va, 0, 0, rsp)) == .Some(1u64)
+            let sx = (guest_read_u32(pt_va + 0u64) ?? 0u32).cast_signed()
+            let sy = (guest_read_u32(pt_va + 4u64) ?? 0u32).cast_signed()
+            assert t4_client_to_screen_pt(st, hwnd_a, 15i32, 25i32) == (sx, sy)
+            assert t4_client_to_screen_pt(st, 0xDEAD_BEEFu64, 15i32, 25i32) == (15i32, 25i32)
+        }
+    }
+}

@@ -69,3 +69,61 @@ test "winstorage_b_lease_fallback_unavailable_and_handled" {
         std.sync.Shared.release_mutex(move slot)
     }
 }
+
+test "winstorage_b_lease_scn_autoplay_unlocked" {
+    provide { port_guest_mem.GuestMemSys } {
+        let cfg_st = WinstorageBState.new()
+        defer cfg_st.destroy()
+        let cfg = t_make_cfg(mut cfg_st)
+        let st = WinstorageBState.new()
+        let slot = std.sync.Shared.new(std.sync.Mutex.new<Vec<WinstorageBState>>([]))
+        let ap_args = Win64Args.from_regs(0x2000u64, WM_SCN_AUTOPLAY_DRIVE.to_u64(), 2u64, 0u64, 0u64)
+        provide { MockHost(cfg), TestWsbLease(slot.share()) } {
+            // Empty slot -> StateUnavailable.
+            assert try_dispatch_unlocked(SCN_WNDPROC_VA, ap_args) is .StateUnavailable
+
+            // Spawn SCN worker (hwnd=0x2000, tid=5678) and install state in lease.
+            t_wr(cfg, 0x90u64, 0u64)
+            t_wr(cfg, 0x98u64, 0x2000u64)
+            t_wr(cfg, 0xA0u64, 5678u64)
+            assert scn_initialize_desktop(mut st) == TRUE_VAL
+            WinstorageBStateLease.put(move st)
+
+            // Wrong thread -> DefWindowProcW (0xCAFE), lease returned.
+            t_wr(cfg, 0x88u64, 1111u64)
+            assert try_dispatch_unlocked(SCN_WNDPROC_VA, ap_args) is .Handled(0xCAFEu64)
+            assert t_rd(cfg, 0x110u64) == 1u64
+
+            // Owning thread, out-of-range drive -> Handled(0) with no autoplay UI.
+            t_wr(cfg, 0x88u64, 5678u64)
+            t_wr(cfg, 0x118u64, 0x4000u64)
+            t_wr(cfg, 0x120u64, 0u64)
+            let bad_drive = Win64Args.from_regs(0x2000u64, WM_SCN_AUTOPLAY_DRIVE.to_u64(), 26u64, 0u64, 0u64)
+            assert try_dispatch_unlocked(SCN_WNDPROC_VA, bad_drive) is .Handled(0u64)
+            assert t_rd(cfg, 0x128u64) == 0u64
+
+            // Foreground cancel -> Handled(0), no CoCreateInstance.
+            t_wr(cfg, 0x120u64, 1u64)
+            assert try_dispatch_unlocked(SCN_WNDPROC_VA, ap_args) is .Handled(0u64)
+            assert t_rd(cfg, 0x128u64) == 0u64
+
+            // Allowed -> SendMessageTimeoutW, RegGetValueW, CLSID, CoCreateInstance, Release.
+            t_wr(cfg, 0x120u64, 0u64)
+            assert try_dispatch_unlocked(SCN_WNDPROC_VA, ap_args) is .Handled(0u64)
+            assert t_rd(cfg, 0x128u64) == 1u64 && t_rd(cfg, 0x130u64) == 1u64
+
+            // Lease was returned cleanly; destroyed state falls back.
+            let .Some(back) = WinstorageBStateLease.take() else {
+                assert false
+                return
+            }
+            back.destroy()
+            WinstorageBStateLease.put(move back)
+            assert try_dispatch_unlocked(SCN_WNDPROC_VA, ap_args) is .Fallback
+        }
+        if slot.with({ m => m.with({ mut v => (try v.pop()).ok() }) }) is .Some(rem) {
+            rem.destroy()
+        }
+        std.sync.Shared.release_mutex(move slot)
+    }
+}

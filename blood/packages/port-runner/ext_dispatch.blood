@@ -3981,6 +3981,7 @@ priv fn dispatch_ext_media_input(
             finish_opt_u64(h, target, res)
         }
         .Input(va) => {
+            let live_pad = read_live_ctl_gamepad(h)
             let st = match std.sync.Shared.with(ext.inner, { ex_h => take_lazy(ex_h.input) }) {
                 .Ready(s) => move s
                 .Init => {
@@ -3992,6 +3993,24 @@ priv fn dispatch_ext_media_input(
                     move s
                 }
                 .Busy => return reentrant_busy_action(h, "win32-input")
+            }
+            if live_pad is .Some((conn, gp)) {
+                if conn {
+                    if !st.xinput.is_connected(0u32) {
+                        let _ = st.xinput.connect(0u32)
+                    }
+                    let _ = st.xinput.set_gamepad(0u32, win32_input.XInputGamepad {
+                        buttons: gp.buttons
+                        left_trigger: gp.left_trigger
+                        right_trigger: gp.right_trigger
+                        thumb_lx: gp.thumb_lx
+                        thumb_ly: gp.thumb_ly
+                        thumb_rx: gp.thumb_rx
+                        thumb_ry: gp.thumb_ry
+                    })
+                } else if st.xinput.is_connected(0u32) {
+                    let _ = st.xinput.disconnect(0u32)
+                }
             }
             let args = win32_input.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
             let res = win32_input.dispatch_token(mut st, va, args)

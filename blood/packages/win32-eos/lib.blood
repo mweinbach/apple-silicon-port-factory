@@ -430,7 +430,9 @@ pub fn eos_platform_get_interface(st: EosState, handle: u64, kind: u8) -> u64 {
 // `EOS_EpicAccountId` and `EOS_ProductUserId`
 // ---------------------------------------------------------------------------
 
-priv fn normalize_hex_id(str_va: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+/// Read a non-empty printable ASCII (0x21..=0x7E) EOS identifier up to
+/// `EOS_ID_MAX_CHARS` bytes, preserving exact case (matching Rust `eossdk.rs`).
+priv fn read_eos_id(str_va: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
     if str_va == 0u64 {
         return .None
     }
@@ -444,19 +446,10 @@ priv fn normalize_hex_id(str_va: u64) -> Option<str> needs { port_guest_mem.Gues
             }
             return (try buf.to_str()).ok()
         }
-        if i == EOS_ID_MAX_CHARS {
+        if i == EOS_ID_MAX_CHARS || b < 0x21u8 || b > 0x7Eu8 {
             return .None
         }
-        let lower = if b >= 0x30u8 && b <= 0x39u8 {
-            b
-        } else if b >= 0x61u8 && b <= 0x66u8 {
-            b
-        } else if b >= 0x41u8 && b <= 0x46u8 {
-            b + 32u8
-        } else {
-            return .None
-        }
-        buf.push_byte(lower)
+        buf.push_byte(b)
     }
     .None
 }
@@ -466,7 +459,7 @@ pub fn eos_epic_account_id_from_string(mut st: EosState, str_va: u64) -> u64 nee
     if st.destroyed {
         return 0u64
     }
-    let .Some(norm) = normalize_hex_id(str_va) else { return 0u64 }
+    let .Some(norm) = read_eos_id(str_va) else { return 0u64 }
     if st.epic_id_by_str.lookup(norm) is .Some(existing) {
         return existing
     }
@@ -506,7 +499,7 @@ pub fn eos_product_user_id_from_string(mut st: EosState, str_va: u64) -> u64 nee
     if st.destroyed {
         return 0u64
     }
-    let .Some(norm) = normalize_hex_id(str_va) else { return 0u64 }
+    let .Some(norm) = read_eos_id(str_va) else { return 0u64 }
     if st.puid_by_str.lookup(norm) is .Some(existing) {
         return existing
     }
@@ -546,14 +539,17 @@ priv fn write_id_to_guest(
     out_buf_va: u64,
     inout_len_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
-    if out_buf_va == 0u64 || inout_len_va == 0u64 || !valid_guest_span(inout_len_va, 4u64) {
+    if inout_len_va == 0u64 || !valid_guest_span(inout_len_va, 4u64) {
         return EOS_INVALID_PARAMETERS
     }
     let raw: [u8] = text
     let needed = raw.len() + 1u64
     let cap_i32 = port_guest_mem.GuestMemSys.rd_u32(inout_len_va).cast_signed()
     port_guest_mem.GuestMemSys.wr_u32(inout_len_va, needed.to_u32())
-    if cap_i32 <= 0i32 || cap_i32.to_u64() < needed {
+    if out_buf_va == 0u64 || cap_i32 <= 0i32 {
+        return EOS_INVALID_PARAMETERS
+    }
+    if cap_i32.to_u64() < needed {
         return EOS_LIMIT_EXCEEDED
     }
     if !valid_guest_span(out_buf_va, needed) {
