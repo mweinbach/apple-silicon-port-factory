@@ -530,12 +530,125 @@ priv fn ascii_contains_ci(text: str, lower_needle: [u8]) -> bool {
     false
 }
 
-/// Honestly inspect a DLL/binary file at `path` for PE headers and embedded
-/// DXBC/MTLB/CUDA-fatbin/upscaler vendor markers (no cubin/PTX translation).
-pub fn inspect_dll_payload(path: str, mode_label: str, no_compile: bool) -> str needs { std.sys.Fs } fails { LoadError } {
-    let mapped = MmapTrace.open(path)?
-    defer MmapTrace.close(move mapped)
-    let bytes = mapped.as_bytes()
+/// Maximum byte size accepted when auditing a DLL/cubin/fatbin/PTX file (512 MiB).
+priv const MAX_AUDIT_DLL_BYTES: u64 = MAX_TRACE_BYTES
+
+priv fn resolve_cubin_auto_nax() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("PORT_CUBIN_NAX") is .Some(raw) {
+        let lower = ascii_lower_trim(raw)
+        return lower == "1" || lower == "true" || lower == "on" || lower == "yes"
+    }
+    false
+}
+
+priv fn replay_metal_err_msg(e: port_metal4.MetalError) -> str {
+    match e {
+        .Unavailable { message } => message.clone()
+        .InvalidArgument { message } => message.clone()
+        .OutOfBounds => "out of bounds"
+        .Failed { message } => message.clone()
+    }
+}
+
+priv fn compile_audited_kernel_live(
+    dev: metal_core.device.Device,
+    compiler: port_metal4.Compiler,
+    ak: cubin_metal.AuditedKernel,
+    label: str,
+) -> Result<(), str> needs { port_metal4.Metal4Ffi } {
+    let pool = port_metal4.pool_push()
+    defer port_metal4.pool_pop(pool)
+    let msl = ak.kernel.msl
+    if msl.is_empty() {
+        return .Err("$label: empty MSL source")
+    }
+    let versions = d3d12_extras.cubin_msl_version_order(dev.has_neural_accelerators(), msl)
+    let lib_opt: Option<port_metal4.Library> = .None
+    let last_err = "unknown Metal compile failure"
+    for i in 0u64..3u64 {
+        match (try port_metal4.Library.from_source(dev.dev, msl, versions[i], port_metal4.MATH_MODE_SAFE, false)) {
+            .Ok(lib) => {
+                lib_opt = .Some(lib)
+                break
+            }
+            .Err(e) => {
+                last_err = replay_metal_err_msg(e)
+            }
+        }
+    }
+    let .Some(lib) = lib_opt else {
+        return .Err("$label: $last_err")
+    }
+    defer port_metal4.release(lib.handle())
+    let opts = port_metal4.ComputePipelineOpts.defaults()
+    opts.req_tg_x = ak.block_x
+    opts.req_tg_y = ak.block_y
+    opts.req_tg_z = ak.block_z
+    match (try port_metal4.ComputePipeline.new_v2(
+        compiler,
+        port_metal4.Archive.null(),
+        port_metal4.PipelineSerializer.null(),
+        lib,
+        ak.kernel.msl_name,
+        opts,
+        label,
+    )) {
+        .Ok(pso) => {
+            port_metal4.release(pso.handle())
+            .Ok(())
+        }
+        .Err(e) => .Err("$label: PSO: ${replay_metal_err_msg(e)}")
+    }
+}
+
+priv fn sorted_arch_counts(m: Map<u32, u64>) -> Vec<str> {
+    let keys: Vec<u32> = []
+    for k in m.keys_view() {
+        keys.push(k)
+    }
+    keys.sort()
+    let out: Vec<str> = Vec.with_capacity(keys.len())
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let c = m.get_cloned(k) ?? 0u64
+        out.push("sm_$k:$c")
+    }
+    out
+}
+
+priv fn sorted_str_counts(m: Map<str, u64>) -> Vec<str> {
+    let keys: Vec<str> = []
+    for k in m.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort()
+    let out: Vec<str> = Vec.with_capacity(keys.len())
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let c = m.get_cloned(k) ?? 0u64
+        out.push("$k:$c")
+    }
+    out
+}
+
+/// Options controlling `inspect_dll_payload` (`2 B`, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct DllAuditOptions {
+    pub no_compile: bool = false
+    pub do_json: bool = false
+}
+
+/// Inspect raw DLL/binary payload bytes via `cubin_metal.audit_and_translate`
+/// (plus optional live Metal 4 library + PSO compilation unless `opts.no_compile`),
+/// returning `(formatted_report, failure_count)`.
+pub fn inspect_dll_bytes(
+    path_label: str,
+    bytes: [u8],
+    mode_label: str,
+    opts: DllAuditOptions,
+) -> (str, u64) needs { std.sys.Env, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let no_compile = opts.no_compile
+    let do_json = opts.do_json
     let is_pe = bytes.len() >= 64u64 && bytes[0] == 'M' && bytes[1] == 'Z'
     let has_pe_sig = false
     if is_pe {
@@ -544,8 +657,6 @@ pub fn inspect_dll_payload(path: str, mode_label: str, no_compile: bool) -> str 
             has_pe_sig = std.bytes.eq(bytes[pe_off..pe_off + 4u64], b"PE\x00\x00")
         }
     }
-    let fatbin_magic: [u8; 4] = [0x50u8, 0xEDu8, 0x55u8, 0xBAu8] // 0xBA55ED50 LE
-    let fatbins = count_needle(bytes, fatbin_magic)
     let dxbc = count_needle(bytes, b"DXBC")
     let mtlb = count_needle(bytes, b"MTLB")
     let nvngx = count_needle(bytes, b"NVNGX")
@@ -553,12 +664,157 @@ pub fn inspect_dll_payload(path: str, mode_label: str, no_compile: bool) -> str 
     let sl = count_needle(bytes, b"sl.interposer") + count_needle(bytes, b"Streamline")
     let fsr = count_needle(bytes, b"FfxFsr")
     let xess = count_needle(bytes, b"XeSS")
-    let pe_tag = if has_pe_sig { "pe=yes" } else if is_pe { "pe=mz-only" } else { "pe=no" }
-    let out = "$mode_label: $path (${bytes.len()} bytes, $pe_tag) fatbins=$fatbins dxbc=$dxbc mtlb=$mtlb nvngx=$nvngx dlssg=$dlssg streamline=$sl fsr=$fsr xess=$xess\n"
-    if fatbins > 0u64 && !no_compile {
-        out.push("  note: cubin/PTX translation is unavailable in Blood d3d12-replay (pass --no-compile to silence)\n")
+    let pe_kind = if has_pe_sig { "yes" } else if is_pe { "mz-only" } else { "no" }
+
+    let auto_use_nax = resolve_cubin_auto_nax()
+    let compile_enabled = !no_compile
+    let rep = cubin_metal.audit_and_translate(
+        bytes,
+        cubin_metal.AuditOptions {
+            nax: .Auto
+            auto_use_nax
+            use_fp8_nax: false
+            retain_kernels: compile_enabled
+        },
+    )
+    let failures: Vec<str> = Vec.with_capacity(rep.failures.len())
+    for i in 0u64..rep.failures.len() {
+        failures.push(rep.failures[i].clone())
     }
-    out
+    let compiled_ok: u64 = 0u64
+    if compile_enabled && !rep.kernels.is_empty() {
+        match metal_core.device() {
+            .None => {
+                failures.push("no Metal 4 device available for live cubin compilation (pass --no-compile to audit translation only)")
+            }
+            .Some(dev) => {
+                match (try port_metal4.Compiler.new(dev.dev)) {
+                    .Err(e) => {
+                        failures.push("failed to create MTL4Compiler: ${replay_metal_err_msg(e)}")
+                    }
+                    .Ok(compiler) => {
+                        defer port_metal4.release(compiler.handle())
+                        for i in 0u64..rep.kernels.len() {
+                            let ak = rep.kernels[i]
+                            let lbl = "fb[${ak.fatbin_index}]@${fmt_hex(ak.fatbin_offset)}:sm_${ak.arch}:${ak.kernel.entry_name}"
+                            match compile_audited_kernel_live(dev, compiler, ak, lbl) {
+                                .Ok(()) => compiled_ok += 1u64
+                                .Err(msg) => failures.push(move msg)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let uncompressed = rep.compressions.get_cloned("uncompressed") ?? 0u64
+    let lz4 = rep.compressions.get_cloned("lz4") ?? 0u64
+    let zstd = rep.compressions.get_cloned("zstd") ?? 0u64
+    let ptx_entries = uncompressed + lz4 + zstd
+    let sass_only = rep.sass_elf_entries > 0u64 && ptx_entries == 0u64
+    let fail_count = failures.len()
+
+    if do_json {
+        let archs = sorted_arch_counts(rep.archs)
+        let ptx_vers = sorted_str_counts(rep.ptx_versions)
+        let w = std.json.Writer.with_capacity(768u64 + fail_count * 96u64)
+        w.begin_object()
+        w.field_str("mode", mode_label)
+        w.field_str("path", path_label)
+        w.field_u64("byte_len", bytes.len())
+        w.field_str("pe", pe_kind)
+        w.field_u64("fatbins", rep.fatbins)
+        w.field_u64("entries", rep.entries_total)
+        w.field_u64("ptx_entries", ptx_entries)
+        w.field_u64("ptx_modules", rep.ptx_modules)
+        w.field_u64("sass_elf_entries", rep.sass_elf_entries)
+        w.field_u64("other_entries", rep.other_entries)
+        w.field_bool("sass_only", sass_only)
+        w.field_u64("zstd", zstd)
+        w.field_u64("lz4", lz4)
+        w.field_u64("uncompressed", uncompressed)
+        w.field_u64("translated_ok", rep.translated_ok)
+        w.field_u64("compiled_ok", compiled_ok)
+        w.field_bool("compile_enabled", compile_enabled)
+        w.field_u64("nax_mma_entries", rep.nax_mma_entries)
+        w.field_bool("use_nax_mma", rep.use_nax_mma)
+        w.field_u64("failure_count", fail_count)
+        w.key("failures")
+        w.begin_array()
+        for i in 0u64..fail_count {
+            w.str(failures[i])
+        }
+        w.end_array()
+        w.key("archs")
+        w.begin_array()
+        for i in 0u64..archs.len() {
+            w.str(archs[i])
+        }
+        w.end_array()
+        w.key("ptx_versions")
+        w.begin_array()
+        for i in 0u64..ptx_vers.len() {
+            w.str(ptx_vers[i])
+        }
+        w.end_array()
+        w.key("markers")
+        w.begin_object()
+        w.field_u64("dxbc", dxbc)
+        w.field_u64("mtlb", mtlb)
+        w.field_u64("nvngx", nvngx)
+        w.field_u64("dlssg", dlssg)
+        w.field_u64("streamline", sl)
+        w.field_u64("fsr", fsr)
+        w.field_u64("xess", xess)
+        w.end_object()
+        w.end_object()
+        let out: str = w.finish()
+        out.push("\n")
+        return (out, fail_count)
+    }
+
+    let comp_suffix = if compile_enabled { "" } else { " (skipped)" }
+    let out = "$mode_label: $path_label (${bytes.len()} bytes, pe=$pe_kind) fatbins=${rep.fatbins} entries=${rep.entries_total} ptx=$ptx_entries sass_elf=${rep.sass_elf_entries} zstd=$zstd lz4=$lz4 uncompressed=$uncompressed translated=${rep.translated_ok}/${rep.entries_total} compiled=$compiled_ok/${rep.entries_total}$comp_suffix failures=$fail_count dxbc=$dxbc mtlb=$mtlb nvngx=$nvngx dlssg=$dlssg streamline=$sl fsr=$fsr xess=$xess\n"
+    for i in 0u64..fail_count {
+        out.push("  FAIL: ${failures[i]}\n")
+    }
+    (out, fail_count)
+}
+
+/// Inspect a DLL/binary file at `path` (read strictly via bounded no-follow I/O)
+/// for PE/vendor markers and run real `cubin_metal` fatbin/PTX parsing,
+/// translation, and optional live Metal 4 compilation.
+pub fn inspect_dll_payload(
+    path: str,
+    mode_label: str,
+    opts: DllAuditOptions,
+) -> (str, u64) needs { std.sys.Fs, std.sys.Env, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { LoadError } {
+    let bytes = read_regular_bounded(path, MAX_AUDIT_DLL_BYTES)?
+    inspect_dll_bytes(path, bytes.view_of(), mode_label, opts)
+}
+
+/// Auto-dispatch an extensionless positional target passed to `--dlssg-audit`
+/// or `--ngx-audit`: `AW2DTRC\0` traces run marker auditing; other regular files
+/// run `inspect_dll_bytes`.
+pub fn inspect_vendor_target_auto(
+    path: str,
+    mode_label: str,
+    opts: DllAuditOptions,
+) -> (str, u64) needs { std.sys.Fs, std.sys.Env, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { LoadError } {
+    let mapped = MmapTrace.open(path)?
+    defer MmapTrace.close(move mapped)
+    let bytes = mapped.as_bytes()
+    if bytes.len() >= trace_format.MAGIC.len() && std.bytes.eq(bytes[0u64..trace_format.MAGIC.len()], trace_format.MAGIC) {
+        let out = try { audit_trace_vendor_markers(bytes, .None, mode_label, opts.do_json)? } catch {
+            te => fail .Trace(te)
+        }
+        return (out, 0u64)
+    }
+    if bytes.len() > MAX_AUDIT_DLL_BYTES {
+        fail .Io { path: path.clone(), message: "file exceeds maximum audit size ($MAX_AUDIT_DLL_BYTES bytes)" }
+    }
+    inspect_dll_bytes(path, bytes, mode_label, opts)
 }
 
 /// Honestly scan a trace's PIX/debug markers for vendor/upscaler/frame-gen tags.

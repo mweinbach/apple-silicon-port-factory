@@ -18,8 +18,11 @@ usage: d3d12-replay <trace> [modes] [options]
        d3d12-replay --pipeline-keys <trace|ShaderCache> [--pso-cache <root>]
        d3d12-replay --standalone-keys <trace|ShaderCache> [--target macos|ios|ios-simulator]
        d3d12-replay --compare-standalone <baseline> <candidate> [--target macos|ios|ios-simulator]
-       d3d12-replay --dlssg-audit [--dll <path>] [<trace>] [--no-compile] [--json]
-       d3d12-replay --ngx-audit [--dll <path>] [<trace>] [--no-compile] [--json]
+       d3d12-replay --dlss45-inspect [--dll <nvngx_dlss.dll>] [--json]
+       d3d12-replay --dlss45-bench [--dll <nvngx_dlss.dll>] [--preset M|L|auto] [--precision auto|fast|half|exact] [--exposure auto|internal|game] [--render WxH] [--out WxH] [--ldr] [--warmup N] [--iters N] [--json]
+       d3d12-replay --dlss45-compare [--dll <nvngx_dlss.dll>] [--preset M|L|auto] [--precision auto|fast|half|exact] [--exposure auto|internal|game] [--render WxH] [--out WxH] [--ldr] [--frames N] [--json]
+       d3d12-replay --dlssg-audit [--dll <path>] [<trace|dll>] [--no-compile] [--json]
+       d3d12-replay --ngx-audit [--dll <path>] [<trace|dll>] [--no-compile] [--json]
        d3d12-replay --help | -h
        d3d12-replay --version | -V
 
@@ -34,8 +37,11 @@ modes (default: --stats):
   --pipeline-keys           extract 128-bit KeyHasher pipeline keys as JSON
   --standalone-keys         extract 128-bit KeyHasher standalone stage keys as JSON
   --compare-standalone      compare standalone keys between two traces or sealed caches as JSON
-  --dlssg-audit             honest trace/DLL scan for DLSS-G / upscaler / fatbin markers
-  --ngx-audit               honest trace/DLL scan for NGX / upscaler / fatbin markers
+  --dlss45-inspect          inspect user-supplied nvngx_dlss.dll weights/constants (or PORT_DLSS45_DLL)
+  --dlss45-bench            benchmark native Metal 4 DLSS 4.5 (rrlite M/L) on a synthetic scene
+  --dlss45-compare          compare DLSS 4.5 precision tier against scalar exact reference
+  --dlssg-audit             audit trace markers or run cubin-metal fatbin/PTX translation & compile
+  --ngx-audit               audit trace markers or run cubin-metal fatbin/PTX translation & compile
   --generate <kind>         generate synthetic AW2DTRC trace (clear, triangle, compute,
                             clear-resolve, indirect-draws, barrier-chains, descriptor-churn,
                             many-draws) to --out <path>
@@ -52,7 +58,13 @@ options:
   --out <path>              output file path for --generate
   --pso-cache <root>        check --pipeline-keys against local M4IX .idx files under <root>
   --target <platform>       target for standalone keys: macos|ios|ios-simulator (default: macos)
-  --dll <path>              inspect embedded PE/DXBC/MTLB/fatbin/vendor markers in <path>
+  --dll <path>              DLL/cubin path for --dlss45-*, --dlssg-audit, --ngx-audit (or PORT_DLSS45_DLL)
+  --preset M|L|auto         DLSS 4.5 preset for --dlss45-{bench,compare} (default: M)
+  --precision <tier>        DLSS 4.5 precision: auto|fast|half|exact (bench: auto, compare: fast)
+  --exposure <mode>         DLSS 4.5 exposure mode: auto|internal|game (default: auto)
+  --render WxH              DLSS 4.5 input render resolution (default: 1280x720)
+  --ldr                     treat DLSS 4.5 input as LDR (default: HDR; --hdr restores HDR)
+  --frames N                frame count for --dlss45-compare (default: 3)
   --golden <path>           compare readback output against golden .png/.ppm/.raw/.bin/hash file
   --write-golden <path>     write readback output to .png/.ppm/.raw/.bin/hash file
   --golden-format <fmt>     hash text format: rgb8|fnv1a|sha256|legacy (default: rgb8; auto-detected on verify)
@@ -60,15 +72,14 @@ options:
   --golden-frame N          0-based frame index to capture (default: last frame)
   --max-delta N             max per-channel/byte abs diff (0..255) for --golden (default: 0)
   --min-psnr DB             minimum PSNR in dB for --golden image/buffer comparison
-  --json                    emit strict RFC 8259 JSON (audit, passtiming, vendor audit)
+  --json                    emit strict RFC 8259 JSON (audit, passtiming, vendor/DLL audit, dlss45)
   --until N                 stop after record N (inclusive)
   --max-messages N          failures/warnings listed per category (default: 200)
   -h, --help                show this help text and exit
   -V, --version             show version and exit
 
 unsupported/deferred specialist flags (exits 2):
-  --dispatch, --measure-dispatch, --nr-bench, --nr-parity, --nr-compare,
-  --dlss45-inspect, --dlss45-bench, --dlss45-compare
+  --dispatch, --measure-dispatch, --nr-bench, --nr-parity, --nr-compare
 
 """
 
@@ -120,7 +131,15 @@ pub enum CliAction {
         mode_label: str
         dll_path: str
         no_compile: bool
+        do_json: bool = false
     }
+    VendorAuditAuto {
+        mode_label: str
+        path: str
+        no_compile: bool
+        do_json: bool = false
+    }
+    Dlss45(Dlss45Args)
     Run {
         trace_path: str
         do_stats: bool
@@ -253,16 +272,92 @@ priv fn is_deferred_flag(flag: str) -> bool {
             | "--measure-dispatch"
             | "--nr-bench"
             | "--nr-parity"
-            | "--nr-compare"
-            | "--dlss45-inspect"
-            | "--dlss45-bench"
-            | "--dlss45-compare" => true
+            | "--nr-compare" => true
         _ => false
     }
 }
 
+priv fn flag_takes_value(flag: str) -> bool {
+    match flag {
+        "--iters"
+            | "--warmup"
+            | "--jobs"
+            | "--generate"
+            | "--out"
+            | "--pso-cache"
+            | "--target"
+            | "--dll"
+            | "--backend"
+            | "--golden"
+            | "--write-golden"
+            | "--golden-format"
+            | "--golden-target"
+            | "--golden-frame"
+            | "--max-delta"
+            | "--min-psnr"
+            | "--until"
+            | "--max-messages"
+            | "--preset"
+            | "--precision"
+            | "--exposure"
+            | "--render"
+            | "--frames" => true
+        _ => false
+    }
+}
+
+priv fn find_dlss45_mode(args: [str]) -> Option<(Dlss45Mode, u64)> fails { CliParseError } {
+    let found: Option<(Dlss45Mode, u64)> = .None
+    let skip_next = false
+    for i in 0u64..args.len() {
+        let arg = args[i]
+        if skip_next {
+            skip_next = false
+            continue
+        }
+        if arg == "--" {
+            break
+        }
+        let (flag, inline) = split_flag_eq(arg)
+        if parse_dlss45_mode_flag(flag) is .Some(mode) {
+            reject_inline(flag, inline)?
+            if found.is_some() {
+                fail .Usage { message: "cannot specify multiple --dlss45-* modes" }
+            }
+            found = .Some((mode, i))
+            continue
+        }
+        if inline.is_none() && flag_takes_value(flag) {
+            skip_next = true
+        }
+    }
+    found
+}
+
+priv fn path_has_binary_audit_ext(path: str) -> bool {
+    let lower = ascii_lower_trim(path)
+    lower.ends_with(".dll")
+        || lower.ends_with(".exe")
+        || lower.ends_with(".cubin")
+        || lower.ends_with(".fatbin")
+        || lower.ends_with(".ptx")
+}
+
+priv fn path_has_trace_ext(path: str) -> bool {
+    ascii_lower_trim(path).ends_with(".trc")
+}
+
 /// Parse CLI arguments (excluding program name `argv[0]`, matching `std.os.args()`).
 pub fn parse_args(args: [str]) -> CliAction fails { CliParseError } {
+    if find_dlss45_mode(args)? is .Some((dlss_mode, mode_idx)) {
+        let rest: Vec<str> = Vec.with_capacity(if args.len() > 0u64 { args.len() - 1u64 } else { 0u64 })
+        for i in 0u64..args.len() {
+            if i != mode_idx {
+                rest.push(args[i].clone())
+            }
+        }
+        return parse_dlss45_args(dlss_mode, rest.view_of())?
+    }
     let positionals: Vec<str> = []
     let do_stats = false
     let do_dump = false
@@ -531,7 +626,7 @@ pub fn parse_args(args: [str]) -> CliAction fails { CliParseError } {
     if positionals.is_empty() {
         if dll_path is .Some(dp) {
             let label = vendor_audit ?? "dll-inspect"
-            return .DllInspect { mode_label: label, dll_path: dp, no_compile }
+            return .DllInspect { mode_label: label, dll_path: dp, no_compile, do_json }
         }
         if vendor_audit is .Some(va) {
             fail .Usage { message: "--$va requires a <trace> or --dll <path>" }
@@ -558,7 +653,18 @@ pub fn parse_args(args: [str]) -> CliAction fails { CliParseError } {
         return .StandaloneKeys { path, target: key_target, until }
     }
 
-    let json_ok = do_audit || do_hazards || passtiming || vendor_audit.is_some() || do_pipeline_keys || do_standalone_keys
+    let trace_only_modes = do_stats || do_dump || do_audit || do_hazards || do_shaders || do_replay || do_bench
+        || do_pipeline_keys || do_standalone_keys || golden_path.is_some() || write_golden_path.is_some()
+    if vendor_audit is .Some(label) && dll_path.is_none() && !trace_only_modes {
+        if path_has_binary_audit_ext(path) {
+            return .DllInspect { mode_label: label.clone(), dll_path: path, no_compile, do_json }
+        }
+        if !path_has_trace_ext(path) && until.is_none() {
+            return .VendorAuditAuto { mode_label: label.clone(), path, no_compile, do_json }
+        }
+    }
+
+    let json_ok = do_audit || do_hazards || passtiming || vendor_audit.is_some() || dll_path.is_some() || do_pipeline_keys || do_standalone_keys
     if do_json && !json_ok {
         fail .Usage { message: "--json requires --audit-barriers, --audit-hazards, --passtiming, or vendor/key audit mode" }
     }
@@ -700,7 +806,7 @@ priv fn emit_golden_outputs(
 /// status without touching process stdio or calling `exit`.
 pub fn run_args(
     args: [str],
-) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, ReplaySha256Ffi } {
+) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, ReplaySha256Ffi, dlss45_metal.Dlss45Sha256Ffi } {
     let action = match (try parse_args(args)) {
         .Ok(a) => a
         .Err(err) => {
@@ -742,12 +848,41 @@ pub fn run_args(
                 .Err(e) => CliOutput.err(EXIT_RUNTIME_ERROR, "error: ${e.message()}\n")
             }
         }
-        .DllInspect { mode_label, dll_path, no_compile } => {
-            match (try inspect_dll_payload(dll_path, mode_label, no_compile)) {
-                .Ok(s) => CliOutput.ok(s)
+        .DllInspect { mode_label, dll_path, no_compile, do_json } => {
+            let audit_opts = DllAuditOptions { no_compile, do_json }
+            match (try inspect_dll_payload(dll_path, mode_label, audit_opts)) {
+                .Ok((s, fail_count)) => {
+                    if fail_count > 0u64 {
+                        CliOutput {
+                            exit_code: EXIT_RUNTIME_ERROR
+                            stdout: s
+                            stderr: "error: $fail_count cubin entry failure(s)\n"
+                        }
+                    } else {
+                        CliOutput.ok(s)
+                    }
+                }
                 .Err(e) => CliOutput.err(EXIT_RUNTIME_ERROR, "error: ${e.message()}\n")
             }
         }
+        .VendorAuditAuto { mode_label, path, no_compile, do_json } => {
+            let audit_opts = DllAuditOptions { no_compile, do_json }
+            match (try inspect_vendor_target_auto(path, mode_label, audit_opts)) {
+                .Ok((s, fail_count)) => {
+                    if fail_count > 0u64 {
+                        CliOutput {
+                            exit_code: EXIT_RUNTIME_ERROR
+                            stdout: s
+                            stderr: "error: $fail_count cubin entry failure(s)\n"
+                        }
+                    } else {
+                        CliOutput.ok(s)
+                    }
+                }
+                .Err(e) => CliOutput.err(EXIT_RUNTIME_ERROR, "error: ${e.message()}\n")
+            }
+        }
+        .Dlss45(dlss_args) => run_dlss45_cli(dlss_args)
         .Run {
             trace_path, do_stats, do_dump, do_audit, do_hazards, do_json, do_shaders,
             compile_metallib, no_compile, do_replay, do_bench, bench_iters, bench_warmup,
@@ -919,8 +1054,18 @@ pub fn run_args(
             }
             if dll_path is .Some(dp) {
                 let label = vendor_audit ?? "dll-inspect"
-                match (try inspect_dll_payload(dp, label, no_compile)) {
-                    .Ok(s) => out.push(s)
+                let audit_opts = DllAuditOptions { no_compile, do_json }
+                match (try inspect_dll_payload(dp, label, audit_opts)) {
+                    .Ok((s, fail_count)) => {
+                        out.push(s)
+                        if fail_count > 0u64 {
+                            return CliOutput {
+                                exit_code: EXIT_RUNTIME_ERROR
+                                stdout: out
+                                stderr: "error: $fail_count cubin entry failure(s)\n"
+                            }
+                        }
+                    }
                     .Err(err) => return CliOutput { exit_code: EXIT_RUNTIME_ERROR, stdout: out, stderr: "error: ${err.message()}\n" }
                 }
             }

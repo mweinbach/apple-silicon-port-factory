@@ -1,0 +1,607 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Offline DLSS 4.5 (rrlite preset M / L) CLI commands for `d3d12-replay`
+/// (`--dlss45-inspect`, `--dlss45-bench`, `--dlss45-compare`).
+///
+/// Mirrors `crates/d3d12-replay/src/dlss45_cli.rs` plus optional `--preset auto`
+/// and `--json` strict RFC 8259 output. Reads user-supplied `nvngx_dlss.dll`
+/// bytes strictly via `std.sys.Fs.read_regular_bounded_nofollow` (refusing
+/// symlinks, directories/special files, and oversized files).
+namespace d3d12_replay
+
+/// Maximum byte size accepted when reading a DLSS 4.5 DLL (256 MiB).
+pub const MAX_DLSS45_DLL_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+
+/// Environment variable consulted when `--dll` is omitted.
+pub const ENV_DLSS45_DLL: str = "PORT_DLSS45_DLL"
+
+/// DLSS 4.5 subcommand mode (`1 B`, `Copy`).
+@derive(Copy, Eq, Show)
+pub enum Dlss45Mode {
+    Inspect
+    Bench
+    Compare
+}
+
+/// Canonical CLI flag label for `mode`.
+pub fn Dlss45Mode.label(mode: Dlss45Mode) -> str {
+    match mode {
+        .Inspect => "dlss45-inspect"
+        .Bench => "dlss45-bench"
+        .Compare => "dlss45-compare"
+    }
+}
+
+/// Parsed options for `--dlss45-{inspect,bench,compare}` (non-`Copy`).
+@derive(Eq, Show)
+pub struct Dlss45Args {
+    pub mode: Dlss45Mode
+    pub dll_path: Option<str> = .None
+    pub preset_mode: dlss45_metal.PresetMode = .Fixed(.M)
+    pub precision: dlss45_metal.Precision = .Auto
+    pub exposure_mode: dlss45_metal.ExposureMode = .Auto
+    pub render_w: u32 = 1280u32
+    pub render_h: u32 = 720u32
+    pub out_w: u32 = 2560u32
+    pub out_h: u32 = 1440u32
+    pub hdr: bool = true
+    pub warmup: u64 = 3u64
+    pub iters: u64 = 10u64
+    pub frames: u64 = 3u64
+    pub do_json: bool = false
+}
+
+priv fn ascii_lower_trim(raw: str) -> str {
+    let t = raw.trim()
+    let n = t.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let b = t.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch {
+        std.Malformed { .. } => t.clone()
+    }
+}
+
+priv fn parse_dlss45_dims(raw: str, flag: str) -> (u32, u32) fails { CliParseError } {
+    let split_pos: Option<u64> = match (try raw.find("x")) {
+        .Ok(p) => .Some(p)
+        .Err(_) => (try raw.find("X")).ok()
+    }
+    let .Some(pos) = split_pos else {
+        fail .Usage { message: "invalid $flag '$raw' (expected WxH, e.g. 1280x720)" }
+    }
+    let w_str = raw[0u64..pos].trim()
+    let h_str = raw[pos + 1u64..raw.len()].trim()
+    if w_str.is_empty() || h_str.is_empty() {
+        fail .Usage { message: "invalid $flag '$raw' (expected WxH, e.g. 1280x720)" }
+    }
+    let w64 = try { std.num.parse_u64(w_str)? } catch {
+        _ => fail .Usage { message: "invalid width in $flag '$raw'" }
+    }
+    let h64 = try { std.num.parse_u64(h_str)? } catch {
+        _ => fail .Usage { message: "invalid height in $flag '$raw'" }
+    }
+    if w64 == 0u64 || w64 > std.u32.MAX.to_u64() {
+        fail .Usage { message: "invalid width in $flag '$raw' (must be 1..=${std.u32.MAX})" }
+    }
+    if h64 == 0u64 || h64 > std.u32.MAX.to_u64() {
+        fail .Usage { message: "invalid height in $flag '$raw' (must be 1..=${std.u32.MAX})" }
+    }
+    (w64.to_u32(), h64.to_u32())
+}
+
+priv fn parse_dlss45_preset_mode(raw: str) -> dlss45_metal.PresetMode fails { CliParseError } {
+    let lower = ascii_lower_trim(raw)
+    if lower == "auto" {
+        return .Auto
+    }
+    match dlss45_metal.Preset.parse(lower) {
+        .Some(p) => .Fixed(p)
+        .None => fail .Usage { message: "invalid --preset '$raw' (expected M, L, or auto)" }
+    }
+}
+
+priv fn parse_dlss45_precision(raw: str) -> dlss45_metal.Precision fails { CliParseError } {
+    let lower = ascii_lower_trim(raw)
+    if lower.is_empty() {
+        fail .Usage { message: "invalid --precision '$raw' (expected auto, fast, half, or exact)" }
+    }
+    match dlss45_metal.Precision.parse(lower) {
+        .Some(p) => p
+        .None => fail .Usage { message: "invalid --precision '$raw' (expected auto, fast, half, or exact)" }
+    }
+}
+
+priv fn parse_dlss45_exposure(raw: str) -> dlss45_metal.ExposureMode fails { CliParseError } {
+    let lower = ascii_lower_trim(raw)
+    if lower.is_empty() {
+        fail .Usage { message: "invalid --exposure '$raw' (expected auto, internal, or game)" }
+    }
+    match dlss45_metal.ExposureMode.parse(lower) {
+        .Some(m) => m
+        .None => fail .Usage { message: "invalid --exposure '$raw' (expected auto, internal, or game)" }
+    }
+}
+
+/// Match a `--dlss45-{inspect,bench,compare}` flag name.
+pub fn parse_dlss45_mode_flag(flag: str) -> Option<Dlss45Mode> {
+    match flag {
+        "--dlss45-inspect" => .Some(.Inspect)
+        "--dlss45-bench" => .Some(.Bench)
+        "--dlss45-compare" => .Some(.Compare)
+        _ => .None
+    }
+}
+
+/// Parse arguments belonging to a `--dlss45-{inspect,bench,compare}` invocation
+/// (with the mode flag itself already stripped).
+pub fn parse_dlss45_args(mode: Dlss45Mode, args: [str]) -> CliAction fails { CliParseError } {
+    let parsed = Dlss45Args {
+        mode
+        precision: match mode {
+            .Inspect | .Bench => .Auto
+            .Compare => .Fast
+        }
+    }
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        i += 1u64
+        if arg == "-h" || arg == "--help" {
+            return .Help
+        }
+        if arg == "-V" || arg == "--version" {
+            return .Version
+        }
+        let (flag, inline) = split_flag_eq(arg)
+        if is_deferred_flag(flag) {
+            fail .Deferred { flag }
+        }
+        match flag {
+            "--dll" => {
+                let val = take_value("--dll", inline, args, mut i, "a value")?
+                if val.is_empty() {
+                    fail .Usage { message: "--dll path must not be empty" }
+                }
+                parsed.dll_path = .Some(val)
+            }
+            "--preset" => {
+                let val = take_value("--preset", inline, args, mut i, "M|L|auto")?
+                parsed.preset_mode = parse_dlss45_preset_mode(val)?
+            }
+            "--precision" => {
+                let val = take_value("--precision", inline, args, mut i, "auto|fast|half|exact")?
+                parsed.precision = parse_dlss45_precision(val)?
+            }
+            "--exposure" => {
+                let val = take_value("--exposure", inline, args, mut i, "auto|internal|game")?
+                parsed.exposure_mode = parse_dlss45_exposure(val)?
+            }
+            "--render" => {
+                let val = take_value("--render", inline, args, mut i, "WxH")?
+                let (w, h) = parse_dlss45_dims(val, "--render")?
+                parsed.render_w = w
+                parsed.render_h = h
+            }
+            "--out" => {
+                let val = take_value("--out", inline, args, mut i, "WxH")?
+                let (w, h) = parse_dlss45_dims(val, "--out")?
+                parsed.out_w = w
+                parsed.out_h = h
+            }
+            "--ldr" => {
+                reject_inline("--ldr", inline)?
+                parsed.hdr = false
+            }
+            "--hdr" => {
+                reject_inline("--hdr", inline)?
+                parsed.hdr = true
+            }
+            "--warmup" => {
+                let val = take_value("--warmup", inline, args, mut i, "N")?
+                parsed.warmup = parse_u64_flag("--warmup", val)?
+            }
+            "--iters" => {
+                let val = take_value("--iters", inline, args, mut i, "N")?
+                parsed.iters = parse_u64_flag("--iters", val)?
+            }
+            "--frames" => {
+                let val = take_value("--frames", inline, args, mut i, "N")?
+                parsed.frames = parse_u64_flag("--frames", val)?
+            }
+            "--json" => {
+                reject_inline("--json", inline)?
+                parsed.do_json = true
+            }
+            _ => fail .Usage { message: "unknown DLSS 4.5 option: $arg" }
+        }
+    }
+    .Dlss45(move parsed)
+}
+
+/// Resolve the DLSS 4.5 DLL path from `--dll` or `PORT_DLSS45_DLL`.
+pub fn resolve_dlss45_dll_path(dll_opt: Option<str>) -> Option<str> needs { std.sys.Env } {
+    if dll_opt is .Some(p) {
+        let t = p.trim()
+        if !t.is_empty() {
+            return .Some(p.clone())
+        }
+    }
+    if std.sys.Env.var_non_empty(ENV_DLSS45_DLL) is .Some(env_p) {
+        let t = env_p.trim()
+        if !t.is_empty() {
+            return .Some(env_p)
+        }
+    }
+    .None
+}
+
+/// Read a DLSS 4.5 DLL strictly via `std.sys.Fs.read_regular_bounded_nofollow`
+/// (refusing symlinks, non-regular files, and files exceeding `max_bytes`).
+pub fn read_dlss45_dll_bounded(
+    path: str,
+    max_bytes: u64,
+) -> Vec<u8> needs { std.sys.Fs } fails { LoadError } {
+    if path.trim().is_empty() {
+        fail .Io { path: path.clone(), message: "empty DLL path" }
+    }
+    let buf = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .Io { path: path.clone(), message: io_kind_str(kind) }
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn push_f64_fixed(mut out: str, v: f64, decimals: u8) {
+    if std.f64.is_nan(v) {
+        out.push("nan")
+    } else if !std.f64.is_finite(v) {
+        if v < 0.0 { out.push("-inf") } else { out.push("inf") }
+    } else {
+        std.text.push_f64(mut out, v, decimals)
+    }
+}
+
+priv fn write_json_finite_f64(mut w: std.json.Writer, key: str, v: f64) {
+    if std.f64.is_finite(v) {
+        w.field_f64(key, v)
+    } else {
+        w.field_null(key)
+    }
+}
+
+priv fn sha_prefix16(hex: str) -> str {
+    let n = std.num.min(hex.len(), 16u64)
+    let out: str = ""
+    out.push(hex[0u64..n])
+    out
+}
+
+priv fn push_preset_line(
+    mut out: str,
+    tag: str,
+    w8_bytes: u64,
+    w8_sha: str,
+    w16_bytes: u64,
+    w16_sha: str,
+    c: dlss45_metal.ModelConstants,
+) {
+    out.push("  preset $tag: w8=$w8_bytes B (${sha_prefix16(w8_sha)}) w16=$w16_bytes B (${sha_prefix16(w16_sha)}) change=(")
+    push_f64_fixed(mut out, c.change_scale.to_f64(), 6u8)
+    out.push(", ")
+    push_f64_fixed(mut out, c.change_gain.to_f64(), 6u8)
+    out.push(") sigma=")
+    push_f64_fixed(mut out, c.dec0_sigma.to_f64(), 4u8)
+    out.push(" rho=")
+    push_f64_fixed(mut out, c.dec0_rho.to_f64(), 6u8)
+    out.push(" gain=")
+    push_f64_fixed(mut out, c.post_gain.to_f64(), 6u8)
+    out.push("\n")
+}
+
+priv fn write_preset_json(
+    mut w: std.json.Writer,
+    key: str,
+    w8_bytes: u64,
+    w8_sha: str,
+    w16_bytes: u64,
+    w16_sha: str,
+    c: dlss45_metal.ModelConstants,
+) {
+    w.key(key)
+    w.begin_object()
+    w.field_u64("w8_bytes", w8_bytes)
+    w.field_str("w8_sha256", w8_sha)
+    w.field_u64("w16_bytes", w16_bytes)
+    w.field_str("w16_sha256", w16_sha)
+    write_json_finite_f64(mut w, "change_scale", c.change_scale.to_f64())
+    write_json_finite_f64(mut w, "change_gain", c.change_gain.to_f64())
+    write_json_finite_f64(mut w, "dec0_sigma", c.dec0_sigma.to_f64())
+    write_json_finite_f64(mut w, "dec0_rho", c.dec0_rho.to_f64())
+    write_json_finite_f64(mut w, "post_gain", c.post_gain.to_f64())
+    w.end_object()
+}
+
+/// Format a `dlss45_metal.DllInspection` summary as text or strict RFC 8259 JSON.
+pub fn format_dlss45_inspect(
+    dll_path: str,
+    info: dlss45_metal.DllInspection,
+    do_json: bool,
+) -> str {
+    let init_hex = fmt_hex32(info.init_fn_rva)
+    let dither_hex = fmt_hex32(info.dither_rva)
+    if do_json {
+        let w = std.json.Writer.with_capacity(1024u64)
+        w.begin_object()
+        w.field_str("mode", "dlss45-inspect")
+        w.field_str("dll", dll_path)
+        w.field_u64("file_bytes", info.file_bytes)
+        w.field_str("sha256", info.sha256)
+        w.field_bool("is_known_310_9_16", info.is_known_310_9_16)
+        w.field_str("init_fn_rva", init_hex)
+        w.field_str("dither_rva", dither_hex)
+        w.field_str("dither_sha256", info.dither_sha256)
+        write_preset_json(
+            mut w, "preset_m",
+            info.m_w8_bytes, info.m_w8_sha256,
+            info.m_w16_bytes, info.m_w16_sha256,
+            info.m_constants,
+        )
+        write_preset_json(
+            mut w, "preset_l",
+            info.l_w8_bytes, info.l_w8_sha256,
+            info.l_w16_bytes, info.l_w16_sha256,
+            info.l_constants,
+        )
+        w.end_object()
+        let out: str = w.finish()
+        out.push("\n")
+        return out
+    }
+    let known_str = if info.is_known_310_9_16 { "true" } else { "false" }
+    let out = "dlss45 inspect: $dll_path\n"
+    out.push("  size=${info.file_bytes} bytes sha256=${info.sha256} (known_310_9_16=$known_str)\n")
+    out.push("  init_fn_rva=$init_hex dither_rva=$dither_hex dither_sha256=${info.dither_sha256}\n")
+    push_preset_line(
+        mut out, "M",
+        info.m_w8_bytes, info.m_w8_sha256,
+        info.m_w16_bytes, info.m_w16_sha256,
+        info.m_constants,
+    )
+    push_preset_line(
+        mut out, "L",
+        info.l_w8_bytes, info.l_w8_sha256,
+        info.l_w16_bytes, info.l_w16_sha256,
+        info.l_constants,
+    )
+    out
+}
+
+/// Format a `dlss45_metal.BenchResult` as text or strict RFC 8259 JSON.
+pub fn format_dlss45_bench(
+    dll_path: str,
+    preset_mode: dlss45_metal.PresetMode,
+    exposure_mode: dlss45_metal.ExposureMode,
+    warmup: u64,
+    iters: u64,
+    r: dlss45_metal.BenchResult,
+    do_json: bool,
+) -> str {
+    let eff_iters = std.num.max(iters, 1u64)
+    if do_json {
+        let w = std.json.Writer.with_capacity(512u64)
+        w.begin_object()
+        w.field_str("mode", "dlss45-bench")
+        w.field_str("dll", dll_path)
+        w.field_str("preset_mode", preset_mode.as_str())
+        w.field_str("preset", r.preset.as_str())
+        w.field_str("precision", r.precision.as_str())
+        w.field_bool("hdr", r.hdr)
+        w.field_str("exposure", exposure_mode.as_str())
+        w.field_u64("render_w", r.render_w.to_u64())
+        w.field_u64("render_h", r.render_h.to_u64())
+        w.field_u64("out_w", r.out_w.to_u64())
+        w.field_u64("out_h", r.out_h.to_u64())
+        w.field_u64("warmup", warmup)
+        w.field_u64("iters", eff_iters)
+        w.field_u64("weight_bytes", r.weight_bytes)
+        w.field_u64("scratch_bytes", r.scratch_bytes)
+        write_json_finite_f64(mut w, "min_ms", r.min_ms)
+        write_json_finite_f64(mut w, "median_ms", r.median_ms)
+        write_json_finite_f64(mut w, "mean_ms", r.mean_ms)
+        w.end_object()
+        let out: str = w.finish()
+        out.push("\n")
+        return out
+    }
+    let dyn_tag = if r.hdr { "HDR" } else { "LDR" }
+    let w_mib = r.weight_bytes.to_f64() / (1024.0 * 1024.0)
+    let s_mib = r.scratch_bytes.to_f64() / (1024.0 * 1024.0)
+    let out = "dlss45 bench: preset=${r.preset.as_str()} precision=${r.precision.as_str()} $dyn_tag ${r.render_w}x${r.render_h} -> ${r.out_w}x${r.out_h}\n"
+    out.push("  memory: weights=")
+    push_f64_fixed(mut out, w_mib, 2u8)
+    out.push(" MiB scratch=")
+    push_f64_fixed(mut out, s_mib, 1u8)
+    out.push(" MiB\n")
+    out.push("  timing ($eff_iters iters, $warmup warmup): min=")
+    push_f64_fixed(mut out, r.min_ms, 3u8)
+    out.push(" ms median=")
+    push_f64_fixed(mut out, r.median_ms, 3u8)
+    out.push(" ms mean=")
+    push_f64_fixed(mut out, r.mean_ms, 3u8)
+    out.push(" ms\n")
+    out
+}
+
+/// Format a `dlss45_metal.Session.compare_precision` report as text or strict RFC 8259 JSON.
+priv fn format_dlss45_compare(
+    dll_path: str,
+    preset_mode: dlss45_metal.PresetMode,
+    preset: dlss45_metal.Preset,
+    effective_precision: dlss45_metal.Precision,
+    exposure_mode: dlss45_metal.ExposureMode,
+    render_w: u32,
+    render_h: u32,
+    out_w: u32,
+    out_h: u32,
+    hdr: bool,
+    reports: [dlss45_metal.FrameCompare],
+    do_json: bool,
+) -> str {
+    if do_json {
+        let w = std.json.Writer.with_capacity(512u64 + reports.len() * 128u64)
+        w.begin_object()
+        w.field_str("mode", "dlss45-compare")
+        w.field_str("dll", dll_path)
+        w.field_str("preset_mode", preset_mode.as_str())
+        w.field_str("preset", preset.as_str())
+        w.field_str("precision", effective_precision.as_str())
+        w.field_str("reference", "exact")
+        w.field_bool("hdr", hdr)
+        w.field_str("exposure", exposure_mode.as_str())
+        w.field_u64("render_w", render_w.to_u64())
+        w.field_u64("render_h", render_h.to_u64())
+        w.field_u64("out_w", out_w.to_u64())
+        w.field_u64("out_h", out_h.to_u64())
+        w.key("frames")
+        w.begin_array()
+        for i in 0u64..reports.len() {
+            let r = reports[i]
+            w.begin_object()
+            w.field_u64("frame", r.frame)
+            write_json_finite_f64(mut w, "psnr_db", r.psnr_db)
+            write_json_finite_f64(mut w, "rmse", r.rmse)
+            write_json_finite_f64(mut w, "max_abs_diff", r.max_abs_diff)
+            w.field_u64("non_finite", r.non_finite)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        let out: str = w.finish()
+        out.push("\n")
+        return out
+    }
+    let dyn_tag = if hdr { "HDR" } else { "LDR" }
+    let out = "dlss45 compare: preset=${preset.as_str()} ${effective_precision.as_str()} vs exact ($dyn_tag) ${render_w}x${render_h} -> ${out_w}x${out_h}\n"
+    for i in 0u64..reports.len() {
+        let r = reports[i]
+        out.push("  frame ${r.frame}: PSNR=")
+        push_f64_fixed(mut out, r.psnr_db, 2u8)
+        out.push(" dB rmse=")
+        push_f64_fixed(mut out, r.rmse, 6u8)
+        out.push(" max_abs=")
+        push_f64_fixed(mut out, r.max_abs_diff, 6u8)
+        out.push(" non_finite=${r.non_finite}\n")
+    }
+    out
+}
+
+/// Execute a parsed `--dlss45-{inspect,bench,compare}` command and return captured output.
+pub fn run_dlss45_cli(
+    args: Dlss45Args,
+) -> CliOutput needs { std.sys.Fs, std.sys.Env, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, dlss45_metal.Dlss45Sha256Ffi } {
+    let .Some(dll_path) = resolve_dlss45_dll_path(args.dll_path) else {
+        return CliOutput.err(
+            EXIT_USAGE_ERROR,
+            "error: --dll <path/to/nvngx_dlss.dll> (or $ENV_DLSS45_DLL) is required\n",
+        )
+    }
+    let bytes = match (try read_dlss45_dll_bounded(dll_path, MAX_DLSS45_DLL_BYTES)) {
+        .Ok(b) => b
+        .Err(le) => return CliOutput.err(EXIT_RUNTIME_ERROR, "error: ${le.message()}\n")
+    }
+    let preset = dlss45_metal.PresetMode.resolve(
+        args.preset_mode,
+        0u32,
+        args.render_w,
+        args.render_h,
+        args.out_w,
+        args.out_h,
+    )
+    match args.mode {
+        .Inspect => {
+            match (try dlss45_metal.inspect_bytes(bytes.view_of())) {
+                .Ok(info) => CliOutput.ok(format_dlss45_inspect(dll_path, info, args.do_json))
+                .Err(e) => CliOutput.err(EXIT_RUNTIME_ERROR, "error: ${e.message()}\n")
+            }
+        }
+        .Bench => {
+            let open_res = try dlss45_metal.Session.open_bytes(bytes.view_of())
+            bytes.clear()
+            let sess = match open_res {
+                .Ok(s) => s
+                .Err(e) => return CliOutput.err(EXIT_RUNTIME_ERROR, "error: ${e.message()}\n")
+            }
+            defer sess.destroy()
+            sess.engine.set_preset_mode(args.preset_mode)
+            sess.engine.exposure_mode = args.exposure_mode
+            let eff_iters = std.num.max(args.iters, 1u64)
+            match (try sess.bench(
+                preset,
+                args.precision,
+                args.render_w,
+                args.render_h,
+                args.out_w,
+                args.out_h,
+                args.hdr,
+                args.warmup,
+                eff_iters,
+            )) {
+                .Ok(r) => CliOutput.ok(format_dlss45_bench(
+                    dll_path,
+                    args.preset_mode,
+                    args.exposure_mode,
+                    args.warmup,
+                    eff_iters,
+                    r,
+                    args.do_json,
+                ))
+                .Err(e) => CliOutput.err(EXIT_RUNTIME_ERROR, "error: ${e.message()}\n")
+            }
+        }
+        .Compare => {
+            let open_res = try dlss45_metal.Session.open_bytes(bytes.view_of())
+            bytes.clear()
+            let sess = match open_res {
+                .Ok(s) => s
+                .Err(e) => return CliOutput.err(EXIT_RUNTIME_ERROR, "error: ${e.message()}\n")
+            }
+            defer sess.destroy()
+            sess.engine.set_preset_mode(args.preset_mode)
+            sess.engine.exposure_mode = args.exposure_mode
+            let eff_frames = std.num.max(args.frames, 1u64)
+            match (try sess.compare_precision(
+                preset,
+                args.precision,
+                args.render_w,
+                args.render_h,
+                args.out_w,
+                args.out_h,
+                args.hdr,
+                eff_frames,
+            )) {
+                .Ok((eff, reports)) => CliOutput.ok(format_dlss45_compare(
+                    dll_path,
+                    args.preset_mode,
+                    preset,
+                    eff,
+                    args.exposure_mode,
+                    args.render_w,
+                    args.render_h,
+                    args.out_w,
+                    args.out_h,
+                    args.hdr,
+                    reports.view_of(),
+                    args.do_json,
+                ))
+                .Err(e) => CliOutput.err(EXIT_RUNTIME_ERROR, "error: ${e.message()}\n")
+            }
+        }
+    }
+}

@@ -700,7 +700,7 @@ test "torn tail, deduplicated blobs, decode error, and consistent until limits" 
 }
 
 test "cli run_args supports all Tier-1 modes, deferred flags, and usage errors over MemFs" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, ReplaySha256Ffi } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, ReplaySha256Ffi, dlss45_metal.Dlss45Sha256Ffi } {
         let pool = port_metal4.pool_push()
         defer port_metal4.pool_pop(pool)
         let data = build_clean_trace()?
@@ -739,15 +739,12 @@ test "cli run_args supports all Tier-1 modes, deferred flags, and usage errors o
         assert r0.exit_code == EXIT_OK && r0.stdout.contains("replay (null backend): 26 records")
 
         // Still-deferred specialist ML/dispatch flags -> exit 2 + exact message
-        let deferred_cases: [Vec<str>; 8] = [
+        let deferred_cases: [Vec<str>; 5] = [
             ["/sample.trc", "--dispatch", "0"],
             ["/sample.trc", "--measure-dispatch", "0"],
             ["/sample.trc", "--nr-bench"],
             ["/sample.trc", "--nr-parity"],
             ["/sample.trc", "--nr-compare"],
-            ["/sample.trc", "--dlss45-inspect"],
-            ["/sample.trc", "--dlss45-bench"],
-            ["/sample.trc", "--dlss45-compare"],
         ]
         for argv in deferred_cases {
             let out = run_args(argv.view_of())
@@ -1229,7 +1226,7 @@ priv fn build_graphics_trace() -> Vec<u8> fails { trace_format.TraceError, port_
 // ---- Tier-2 live Metal 4 tests -----------------------------------------------------------------
 
 test "metal backend replays SM 5.0 compute trace with exact buffer readback and golden check" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, ReplaySha256Ffi } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, ReplaySha256Ffi, dlss45_metal.Dlss45Sha256Ffi } {
         let pool = port_metal4.pool_push()
         defer port_metal4.pool_pop(pool)
 
@@ -1293,7 +1290,7 @@ test "metal backend replays SM 5.0 compute trace with exact buffer readback and 
 }
 
 test "metal backend replays SM 5.0 graphics trace with pixel readback and golden formats" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, ReplaySha256Ffi } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, ReplaySha256Ffi, dlss45_metal.Dlss45Sha256Ffi } {
         let pool = port_metal4.pool_push()
         defer port_metal4.pool_pop(pool)
 
@@ -1413,7 +1410,7 @@ test "shaders report classifies DXBC, unsupported, invalid, and DXIL blobs and c
     assert saw_dup
 
     // Report mode exits 0; --strict exits 1 on unsupported/invalid blobs.
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, ReplaySha256Ffi } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, ReplaySha256Ffi, dlss45_metal.Dlss45Sha256Ffi } {
         std.sys.Fs.write("/mixed.trc", mixed)?
         let r0 = run_args(["/mixed.trc", "--shaders"])
         assert r0.exit_code == EXIT_OK
@@ -1442,7 +1439,7 @@ test "shaders report classifies DXBC, unsupported, invalid, and DXIL blobs and c
     }, 0, 5)?
     let ok_trace = w_ok.into_vec()
 
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, ReplaySha256Ffi } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, ReplaySha256Ffi, dlss45_metal.Dlss45Sha256Ffi } {
         let tmp = std.r#test.TempDir.with_prefix("d3d12_replay_sh_")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let trc_path = "${tmp.path()}/ok.trc"
@@ -1524,7 +1521,7 @@ test "shaders report classifies DXBC, unsupported, invalid, and DXIL blobs and c
 }
 
 test "metal backend reports unsupported records, corrupt traces, bad VAs, and double-execute honestly" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, ReplaySha256Ffi } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, ReplaySha256Ffi, dlss45_metal.Dlss45Sha256Ffi } {
         let pool = port_metal4.pool_push()
         defer port_metal4.pool_pop(pool)
 
@@ -1829,7 +1826,7 @@ test "golden 128-bit RGB8 KeyHasher matches Rust digests and auto-detects format
     img.rgba[3] = 12u8
     assert img.key_hasher_rgb8_hex() == "e1caed437b81ad28bce30842988e3e59"
 
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, ReplaySha256Ffi } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, ReplaySha256Ffi, dlss45_metal.Dlss45Sha256Ffi } {
         let pool = port_metal4.pool_push()
         defer port_metal4.pool_pop(pool)
         std.sys.Fs.write("/gfx.trc", build_graphics_trace()?)?
@@ -1862,7 +1859,7 @@ test "golden 128-bit RGB8 KeyHasher matches Rust digests and auto-detects format
 }
 
 test "metal backend wires remaining 12 non-mesh opcodes, partial-rect clears, and leaves 8 unsupported" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, ReplaySha256Ffi } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, ReplaySha256Ffi, dlss45_metal.Dlss45Sha256Ffi } {
         let pool = port_metal4.pool_push()
         defer port_metal4.pool_pop(pool)
 
@@ -2104,7 +2101,7 @@ test "metal backend wires remaining 12 non-mesh opcodes, partial-rect clears, an
 }
 
 test "metal backend wires CreateMeshPipelineState and DispatchMesh and rejects DXIL mesh honestly" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, ReplaySha256Ffi } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, ReplaySha256Ffi, dlss45_metal.Dlss45Sha256Ffi } {
         let pool = port_metal4.pool_push()
         defer port_metal4.pool_pop(pool)
         let tmp = std.r#test.TempDir.with_prefix("d3d12_replay_mesh_")?
@@ -2227,7 +2224,7 @@ test "metal backend wires CreateMeshPipelineState and DispatchMesh and rejects D
 }
 
 test "CLI generate, bench, passtiming, hazard audit, pipeline keys, no-compile, and vendor audit round-trip" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, ReplaySha256Ffi } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, ReplaySha256Ffi, dlss45_metal.Dlss45Sha256Ffi } {
         let pool = port_metal4.pool_push()
         defer port_metal4.pool_pop(pool)
 
@@ -2321,14 +2318,32 @@ test "CLI generate, bench, passtiming, hazard audit, pipeline keys, no-compile, 
         dll_s[60] = 64u8
         dll_s[64] = 'P'
         dll_s[65] = 'E'
-        dll.push_bytes([0x50u8, 0xEDu8, 0x55u8, 0xBAu8])
+        let ptx = ".version 8.3\n.target sm_89\n.address_size 64\n.visible .entry noop() { ret; }\n\x00"
+        let ptx_b: [u8] = ptx
+        let psz = ((ptx_b.len() + 7u64) / 8u64) * 8u64
+        dll.push_u32_le(0xBA55_ED50u32)
+        dll.push_u16_le(1u16)
+        dll.push_u16_le(16u16)
+        dll.push_u64_le(64u64 + psz)
+        dll.push_u16_le(1u16) // PTX
+        dll.push_u16_le(0u16)
+        dll.push_u32_le(64u32)
+        dll.push_u64_le(psz)
+        dll.push_u32_le(0u32)
+        dll.push_u32_le(0u32)
+        dll.push_u32_le(0u32)
+        dll.push_u32_le(89u32)
+        for _ in 0u64..32u64 { dll.push_byte(0u8) }
+        dll.push_bytes(ptx_b)
+        for _ in ptx_b.len()..psz { dll.push_byte(0u8) }
         dll.push_bytes(b"DXBC")
         dll.push_bytes(b"NVNGX")
         dll.push_bytes(b"DLSSG")
         std.sys.Fs.write("/fake.dll", std.bytes.Bytes.into_vec(move dll))?
         let da = run_args(["--dlssg-audit", "--dll", "/fake.dll", "--no-compile"])
         assert da.exit_code == EXIT_OK
-        assert da.stdout.contains("pe=yes") && da.stdout.contains("fatbins=1") && da.stdout.contains("dxbc=1")
-        assert da.stdout.contains("nvngx=1") && da.stdout.contains("dlssg=1")
+        assert da.stdout.contains("pe=yes") && da.stdout.contains("fatbins=1") && da.stdout.contains("entries=1")
+        assert da.stdout.contains("translated=1/1") && da.stdout.contains("failures=0")
+        assert da.stdout.contains("dxbc=1") && da.stdout.contains("nvngx=1") && da.stdout.contains("dlssg=1")
     }
 }

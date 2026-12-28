@@ -1,0 +1,377 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Unit and `MemFs`/live-Metal tests for `d3d12-replay` DLSS 4.5 CLI
+/// (`--dlss45-{inspect,bench,compare}`) and `cubin_metal`-backed
+/// `--dlssg-audit` / `--ngx-audit`.
+namespace d3d12_replay
+
+priv fn align8(n: u64) -> u64 {
+    ((n + 7u64) / 8u64) * 8u64
+}
+
+priv fn mk_test_fatbin_member(kind: u16, arch: u32, flags: u32, csz: u32, decsz: u32, payload: [u8]) -> Vec<u8> {
+    let psz = align8(payload.len())
+    let b = std.bytes.Bytes.with_capacity(64u64 + psz)
+    b.push_u16_le(kind)
+    b.push_u16_le(0u16)
+    b.push_u32_le(64u32)
+    b.push_u64_le(psz)
+    b.push_u32_le(csz)
+    b.push_u32_le(flags)
+    b.push_u32_le(0u32)
+    b.push_u32_le(arch)
+    for _ in 0u64..24u64 { b.push_byte(0u8) }
+    b.push_u32_le(decsz)
+    b.push_u32_le(0u32)
+    b.push_bytes(payload)
+    for _ in payload.len()..psz { b.push_byte(0u8) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn mk_test_fatbin(members: [Vec<u8>]) -> Vec<u8> {
+    let body: u64 = 0u64
+    for i in 0u64..members.len() {
+        body += members[i].len()
+    }
+    let b = std.bytes.Bytes.with_capacity(16u64 + body)
+    b.push_u32_le(0xBA55_ED50u32)
+    b.push_u16_le(1u16)
+    b.push_u16_le(16u16)
+    b.push_u64_le(body)
+    for i in 0u64..members.len() {
+        b.push_bytes(members[i].view_of())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn mk_test_pe_prefix() -> Vec<u8> {
+    let b = std.bytes.Bytes.zeroed(128u64)
+    let s = b.slice_mut(0u64, 128u64)
+    s[0] = 'M'
+    s[1] = 'Z'
+    s[60] = 64u8
+    s[64] = 'P'
+    s[65] = 'E'
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn mk_test_pe_with_tail(tail: [u8]) -> Vec<u8> {
+    let hdr = mk_test_pe_prefix()
+    let b = std.bytes.Bytes.with_capacity(hdr.len() + tail.len())
+    b.push_bytes(hdr.view_of())
+    b.push_bytes(tail)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn mk_test_elf_cuda() -> Vec<u8> {
+    let b = std.bytes.Bytes.zeroed(64u64)
+    let s = b.slice_mut(0u64, 64u64)
+    s[0] = 0x7Fu8
+    s[1] = 'E'
+    s[2] = 'L'
+    s[3] = 'F'
+    s[4] = 2u8
+    s[5] = 1u8
+    s[6] = 1u8
+    s[18] = 190u8 // EM_CUDA
+    s[19] = 0u8
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn parse_json_doc(text: str) -> std.json.Doc fails { std.json.Bad } {
+    let opts = std.json.ParseOptions {
+        max_depth: std.json.MAX_DEPTH,
+        surrogates: .Reject,
+    }
+    std.json.Doc.parse_with(text, opts)?
+}
+
+priv fn sample_ptx_add() -> Vec<u8> {
+    let src = r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .entry add_one(.param .u64 out_ptr, .param .u32 n) {
+    .reg .pred %p0;
+    .reg .u32 %r<3>;
+    .reg .u64 %rd<3>;
+    ld.param.u64 %rd0, [out_ptr];
+    ld.param.u32 %r0, [n];
+    mov.u32 %r1, %tid.x;
+    setp.ge.u32 %p0, %r1, %r0;
+    @%p0 bra DONE;
+    mul.wide.u32 %rd1, %r1, 4;
+    add.u64 %rd2, %rd0, %rd1;
+    add.u32 %r2, %r1, 1;
+    st.global.u32 [%rd2], %r2;
+DONE:
+    ret;
+}
+"#
+    let v = std.bytes.of_str(src)
+    v.push(0u8)
+    v
+}
+
+test "dlss45 parse_args supports all flags, defaults, help, and validation" {
+    let a_ins = parse_args(["--dlss45-inspect", "--dll", "/a.dll"])?
+    assert a_ins is .Dlss45(d0) && d0.mode == .Inspect && d0.dll_path == .Some("/a.dll")
+        && d0.precision == .Auto && d0.preset_mode == .Fixed(.M) && d0.hdr && !d0.do_json
+
+    let a_bench = parse_args([
+        "--dlss45-bench",
+        "--dll=/b.dll",
+        "--preset", "auto",
+        "--precision", "half",
+        "--exposure", "internal",
+        "--render", "640x360",
+        "--out", "1920X1080",
+        "--ldr",
+        "--warmup", "2",
+        "--iters=5",
+        "--json",
+    ])?
+    assert a_bench is .Dlss45(d1)
+        && d1.mode == .Bench
+        && d1.dll_path == .Some("/b.dll")
+        && d1.preset_mode == .Auto
+        && d1.precision == .Half
+        && d1.exposure_mode == .Internal
+        && d1.render_w == 640u32 && d1.render_h == 360u32
+        && d1.out_w == 1920u32 && d1.out_h == 1080u32
+        && !d1.hdr
+        && d1.warmup == 2u64 && d1.iters == 5u64
+        && d1.do_json
+
+    // Compare defaults to Precision.Fast and 3 frames, 1280x720 -> 2560x1440.
+    let a_cmp = parse_args(["--dlss45-compare", "--frames", "7", "--preset", "L", "--exposure", "game", "--ldr", "--hdr"])?
+    assert a_cmp is .Dlss45(d2)
+        && d2.mode == .Compare
+        && d2.precision == .Fast
+        && d2.preset_mode == .Fixed(.L)
+        && d2.exposure_mode == .Game
+        && d2.render_w == 1280u32 && d2.render_h == 720u32
+        && d2.out_w == 2560u32 && d2.out_h == 1440u32
+        && d2.hdr && d2.frames == 7u64
+
+    // Flag before mode flag and exact precision.
+    let a_reord = parse_args(["--json", "--dll", "/c.dll", "--dlss45-compare", "--precision", "exact"])?
+    assert a_reord is .Dlss45(d3) && d3.mode == .Compare && d3.precision == .Exact && d3.do_json
+
+    // Help/version inside dlss45 mode.
+    assert (parse_args(["--dlss45-inspect", "--help"])?) is .Help
+    assert (parse_args(["--dlss45-bench", "-V"])?) is .Version
+
+    // Invalid options return CliParseError.Usage.
+    assert (try parse_args(["--dlss45-inspect", "--dlss45-bench"])) is .Err(.Usage { .. })
+    assert (try parse_args(["--dlss45-inspect=1"])) is .Err(.Usage { .. })
+    assert (try parse_args(["--dlss45-bench", "--preset", "Z"])) is .Err(.Usage { .. })
+    assert (try parse_args(["--dlss45-bench", "--precision", ""])) is .Err(.Usage { .. })
+    assert (try parse_args(["--dlss45-bench", "--precision", "fp4"])) is .Err(.Usage { .. })
+    assert (try parse_args(["--dlss45-bench", "--exposure", ""])) is .Err(.Usage { .. })
+    assert (try parse_args(["--dlss45-bench", "--exposure", "magic"])) is .Err(.Usage { .. })
+    assert (try parse_args(["--dlss45-bench", "--render", "1280"])) is .Err(.Usage { .. })
+    assert (try parse_args(["--dlss45-bench", "--render", "0x720"])) is .Err(.Usage { .. })
+    assert (try parse_args(["--dlss45-bench", "--out", "axb"])) is .Err(.Usage { .. })
+    assert (try parse_args(["--dlss45-bench", "--ldr=1"])) is .Err(.Usage { .. })
+    assert (try parse_args(["--dlss45-bench", "--json=1"])) is .Err(.Usage { .. })
+    assert (try parse_args(["--dlss45-bench", "--dll", ""])) is .Err(.Usage { .. })
+    assert (try parse_args(["--dlss45-bench", "--bogus"])) is .Err(.Usage { .. })
+    assert (try parse_args(["--dlss45-inspect", "/positional.trc"])) is .Err(.Usage { .. })
+    assert (try parse_args(["--dlss45-inspect", "--dispatch", "0"])) is .Err(.Deferred { .. })
+
+    // Remaining deferred flags are still reported as Deferred (exit 2).
+    assert (try parse_args(["--nr-bench"])) is .Err(.Deferred { .. })
+    assert (try parse_args(["--dispatch", "snap"])) is .Err(.Deferred { .. })
+}
+
+test "dlss45 CLI requires dll or PORT_DLSS45_DLL and refuses symlink/dir/oversized files" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, ReplaySha256Ffi, dlss45_metal.Dlss45Sha256Ffi } {
+        let missing_flag = run_args(["--dlss45-inspect"])
+        assert missing_flag.exit_code == EXIT_USAGE_ERROR
+        assert missing_flag.stderr.contains("PORT_DLSS45_DLL")
+
+        // Write a tiny non-PE file, symlink, and directory.
+        let tiny: Vec<u8> = [0x4Du8, 0x5Au8, 0x00u8, 0x00u8, 0x01u8]
+        std.sys.Fs.write("/not_a_dlss.dll", tiny)?
+        std.sys.Fs.symlink("/not_a_dlss.dll", "/link_dlss.dll")?
+        std.sys.Fs.make_dir_all("/dir_dlss.dll")?
+
+        let sym_out = run_args(["--dlss45-inspect", "--dll", "/link_dlss.dll"])
+        assert sym_out.exit_code == EXIT_RUNTIME_ERROR
+        assert sym_out.stderr.contains("reading /link_dlss.dll")
+
+        let dir_out = run_args(["--dlss45-inspect", "--dll", "/dir_dlss.dll"])
+        assert dir_out.exit_code == EXIT_RUNTIME_ERROR
+        assert dir_out.stderr.contains("reading /dir_dlss.dll")
+
+        let nope_out = run_args(["--dlss45-inspect", "--dll", "/does_not_exist.dll"])
+        assert nope_out.exit_code == EXIT_RUNTIME_ERROR
+
+        // Bounded read refuses oversized files.
+        assert (try read_dlss45_dll_bounded("/not_a_dlss.dll", 4u64)) is .Err(.Io { .. })
+        assert (try read_dlss45_dll_bounded("/not_a_dlss.dll", 5u64)) is .Ok(v) && v.len() == 5u64
+        assert (try read_dlss45_dll_bounded("/link_dlss.dll", 64u64)) is .Err(.Io { .. })
+        assert (try read_dlss45_dll_bounded("/dir_dlss.dll", 64u64)) is .Err(.Io { .. })
+
+        // PORT_DLSS45_DLL fallback is picked up when --dll is omitted (fails PE parse, not usage).
+        std.sys.Env.Test.set(ENV_DLSS45_DLL, "/not_a_dlss.dll")
+        let env_out = run_args(["--dlss45-inspect"])
+        assert env_out.exit_code == EXIT_RUNTIME_ERROR
+        assert env_out.stderr.contains("dlss45")
+    }
+}
+
+test "dlss45 formatters emit text and strict RFC 8259 JSON including non-finite PSNR" {
+    let sha_a = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let sha_b = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+    let mc = dlss45_metal.ModelConstants {
+        change_scale: 9.0f32, change_gain: 0.25f32, dec0_sigma: 8.0f32, dec0_rho: 0.08f32, post_gain: 2.75f32
+    }
+    let info = dlss45_metal.DllInspection {
+        sha256: sha_a.clone()
+        is_known_310_9_16: false
+        file_bytes: 74187376u64
+        init_fn_rva: 0x89E10u32
+        dither_rva: 0x136360u32
+        dither_sha256: sha_b.clone()
+        m_constants: mc
+        l_constants: mc
+        m_w8_bytes: 1552384u64
+        m_w16_bytes: 43776u64
+        m_w8_sha256: sha_a.clone()
+        m_w16_sha256: sha_b.clone()
+        l_w8_bytes: 1587200u64
+        l_w16_bytes: 48896u64
+        l_w8_sha256: sha_b.clone()
+        l_w16_sha256: sha_a.clone()
+    }
+    let itxt = format_dlss45_inspect("nvngx_dlss.dll", info, false)
+    assert itxt.contains("dlss45 inspect: nvngx_dlss.dll")
+    assert itxt.contains("size=74187376 bytes") && itxt.contains("known_310_9_16=false")
+    assert itxt.contains("init_fn_rva=0x89e10") && itxt.contains("dither_rva=0x136360")
+    assert itxt.contains("preset M: w8=1552384 B (0123456789abcdef)")
+    assert itxt.contains("preset L: w8=1587200 B (fedcba9876543210)")
+
+    let ijs = format_dlss45_inspect("nvngx_dlss.dll", info, true)
+    let idoc = parse_json_doc(ijs)?
+    assert idoc.root().get("mode") is .Some(m) && m.as_str() == .Some("dlss45-inspect")
+    assert idoc.root().get("file_bytes") is .Some(fb) && fb.as_u64() == .Some(74187376u64)
+
+    let br = dlss45_metal.BenchResult {
+        weight_bytes: 2u64 * 1024u64 * 1024u64
+        scratch_bytes: 4u64 * 1024u64 * 1024u64
+        min_ms: 1.25
+        median_ms: 1.5
+        mean_ms: 1.625
+        render_w: 640u32, render_h: 360u32
+        out_w: 1280u32, out_h: 720u32
+        preset: .M, precision: .Half, hdr: false
+    }
+    let btxt = format_dlss45_bench("nvngx_dlss.dll", .Auto, .Internal, 2u64, 5u64, br, false)
+    assert btxt.contains("preset=M precision=half LDR 640x360 -> 1280x720")
+    assert btxt.contains("timing (5 iters, 2 warmup)")
+    let bjs = format_dlss45_bench("nvngx_dlss.dll", .Auto, .Internal, 2u64, 5u64, br, true)
+    let bdoc = parse_json_doc(bjs)?
+    assert bdoc.root().get("preset_mode") is .Some(pm) && pm.as_str() == .Some("auto")
+    assert bdoc.root().get("exposure") is .Some(ex) && ex.as_str() == .Some("internal")
+
+    let frames: [dlss45_metal.FrameCompare; 2] = [
+        dlss45_metal.FrameCompare { frame: 0u64, psnr_db: std.f64.INFINITY, rmse: 0.0, max_abs_diff: 0.0, non_finite: 0u64 },
+        dlss45_metal.FrameCompare { frame: 1u64, psnr_db: 50.25, rmse: 0.004, max_abs_diff: 0.125, non_finite: 0u64 },
+    ]
+    let ctxt = format_dlss45_compare("nvngx_dlss.dll", .Fixed(.L), .L, .Exact, .Auto, 640u32, 360u32, 1280u32, 720u32, true, frames, false)
+    assert ctxt.contains("frame 0: PSNR=inf dB")
+    assert ctxt.contains("frame 1: PSNR=50.25 dB")
+    let cjs = format_dlss45_compare("nvngx_dlss.dll", .Fixed(.L), .L, .Exact, .Auto, 640u32, 360u32, 1280u32, 720u32, true, frames, true)
+    let cdoc = parse_json_doc(cjs)?
+    assert cdoc.root().get("frames") is .Some(fa) && fa.len() == 2u64
+}
+
+test "dlss45 preset auto selects L at >=2.75x and synthetic session formats cleanly" {
+    assert dlss45_metal.PresetMode.resolve(.Auto, 0u32, 640u32, 360u32, 1920u32, 1080u32) == .L
+    assert dlss45_metal.PresetMode.resolve(.Auto, 0u32, 640u32, 360u32, 1280u32, 720u32) == .M
+
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let .Some(dev) = metal_core.device() else { return }
+        let wm = dlss45_metal.synthetic_weights(.M, 7u64)
+        let engine = dlss45_metal.Engine.from_weights(dev, .Some(wm), .None, .Fixed(.M), .Auto)?
+        let sess = dlss45_metal.Session.from_engine(dev, move engine)?
+        defer sess.destroy()
+        let br = sess.bench(.M, .Auto, 64u32, 64u32, 128u32, 128u32, true, 0u64, 1u64)?
+        let txt = format_dlss45_bench("synthetic", .Fixed(.M), .Auto, 0u64, 1u64, br, false)
+        assert txt.contains("preset=M") && txt.contains("64x64 -> 128x128")
+        let js = format_dlss45_bench("synthetic", .Fixed(.M), .Auto, 0u64, 1u64, br, true)
+        let _ = parse_json_doc(js)?
+    }
+}
+
+test "ngx-audit and dlssg-audit parse Zstd fatbins, compile live Metal, preserve JSON, and reject SASS-only" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, ReplaySha256Ffi, dlss45_metal.Dlss45Sha256Ffi } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+
+        // 1. Zstd-compressed PTX entry (flags=0x40, csz=compressed len, decsz=raw len) + trailing pad.
+        let ptx_raw = sample_ptx_add()
+        let zstd_payload = std.compress.zstd.compress(ptx_raw.view_of())
+        let member = mk_test_fatbin_member(1u16, 89u32, 0x40u32, zstd_payload.len().to_u32(), ptx_raw.len().to_u32(), zstd_payload.view_of())
+        let fb = mk_test_fatbin([move member])
+        let zdll = mk_test_pe_with_tail(fb.view_of())
+        std.sys.Fs.write("/zstd_test.dll", zdll)?
+
+        // Positional .dll argument works without --dll, with --no-compile and --json.
+        let r_nc = run_args(["--ngx-audit", "--no-compile", "/zstd_test.dll"])
+        assert r_nc.exit_code == EXIT_OK
+        assert r_nc.stdout.contains("fatbins=1") && r_nc.stdout.contains("entries=1")
+        assert r_nc.stdout.contains("zstd=1") && r_nc.stdout.contains("translated=1/1")
+        assert r_nc.stdout.contains("compiled=0/1 (skipped)") && r_nc.stdout.contains("failures=0")
+
+        let r_js = run_args(["--dlssg-audit", "--dll", "/zstd_test.dll", "--no-compile", "--json"])
+        assert r_js.exit_code == EXIT_OK
+        let jdoc = parse_json_doc(r_js.stdout)?
+        let root = jdoc.root()
+        assert root.get("mode") is .Some(mv) && mv.as_str() == .Some("dlssg-audit")
+        assert root.get("fatbins") is .Some(fv) && fv.as_u64() == .Some(1u64)
+        assert root.get("entries") is .Some(ev) && ev.as_u64() == .Some(1u64)
+        assert root.get("zstd") is .Some(zv) && zv.as_u64() == .Some(1u64)
+        assert root.get("translated_ok") is .Some(tv) && tv.as_u64() == .Some(1u64)
+        assert root.get("compiled_ok") is .Some(cv) && cv.as_u64() == .Some(0u64)
+        assert root.get("compile_enabled") is .Some(ce) && ce.as_bool() == .Some(false)
+        assert root.get("failure_count") is .Some(fc) && fc.as_u64() == .Some(0u64)
+
+        // Extensionless fatbin target auto-dispatches to cubin audit.
+        std.sys.Fs.write("/zstd_blob", fb)?
+        let r_extless = run_args(["--ngx-audit", "--no-compile", "/zstd_blob"])
+        assert r_extless.exit_code == EXIT_OK && r_extless.stdout.contains("zstd=1")
+
+        // 2. Live Metal 4 compile (no --no-compile) compiles translated MSL + PSO when GPU is present.
+        if metal_core.device().is_some() {
+            let r_live = run_args(["--ngx-audit", "--dll", "/zstd_test.dll"])
+            assert r_live.exit_code == EXIT_OK
+            assert r_live.stdout.contains("translated=1/1")
+            assert r_live.stdout.contains("compiled=1/1")
+            assert r_live.stdout.contains("failures=0")
+        }
+
+        // 3. Bare 4-byte fatbin magic without a valid header is NOT counted as a fatbin.
+        let bare = mk_test_pe_with_tail([0x50u8, 0xEDu8, 0x55u8, 0xBAu8])
+        std.sys.Fs.write("/bare_magic.dll", bare)?
+        let r_bare = run_args(["--dlssg-audit", "--no-compile", "/bare_magic.dll"])
+        assert r_bare.exit_code == EXIT_OK && r_bare.stdout.contains("fatbins=0") && r_bare.stdout.contains("entries=0")
+
+        // 4. Standalone CUDA ELF (SASS-only) reports honest failure (exit 1) and preserves JSON.
+        std.sys.Fs.write("/sass.cubin", mk_test_elf_cuda())?
+        let r_elf = run_args(["--ngx-audit", "--no-compile", "--json", "/sass.cubin"])
+        assert r_elf.exit_code == EXIT_RUNTIME_ERROR
+        let edoc = parse_json_doc(r_elf.stdout)?
+        assert edoc.root().get("sass_only") is .Some(so) && so.as_bool() == .Some(true)
+        assert edoc.root().get("failure_count") is .Some(efc) && (efc.as_u64() ?? 0u64) >= 1u64
+        assert r_elf.stderr.contains("cubin entry failure")
+
+        // 5. Symlink is refused without following.
+        std.sys.Fs.symlink("/zstd_test.dll", "/link_audit.dll")?
+        let r_sym = run_args(["--ngx-audit", "--no-compile", "/link_audit.dll"])
+        assert r_sym.exit_code == EXIT_RUNTIME_ERROR
+    }
+}
