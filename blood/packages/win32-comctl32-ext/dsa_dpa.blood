@@ -60,7 +60,7 @@ priv struct DpaRecord {
     ptrs_va: u64 = 0
 }
 
-priv fn dsa_sync_header(hdr_va: u64, r: DsaRecord) needs { port_guest_mem.GuestMemSys } {
+priv fn dsa_sync_header(hdr_va: u64, r: DsaRecord) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     wr_i32(hdr_va, r.count.to_i32())
     wr_u64(hdr_va + 8u64, r.data_va)
     wr_i32(hdr_va + 16u64, r.max_count.to_i32())
@@ -68,7 +68,7 @@ priv fn dsa_sync_header(hdr_va: u64, r: DsaRecord) needs { port_guest_mem.GuestM
     wr_i32(hdr_va + 24u64, r.grow.to_i32())
 }
 
-priv fn dpa_sync_header(hdr_va: u64, r: DpaRecord) needs { port_guest_mem.GuestMemSys } {
+priv fn dpa_sync_header(hdr_va: u64, r: DpaRecord) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     wr_i32(hdr_va, r.count.to_i32())
     wr_u64(hdr_va + 8u64, r.ptrs_va)
     wr_u64(hdr_va + 16u64, r.h_heap)
@@ -80,7 +80,7 @@ priv fn dsa_ensure_cap(
     mut state: Comctl32ExtState,
     mut rec: DsaRecord,
     needed: u64,
-) -> bool needs { port_guest_mem.GuestMemSys } {
+) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if needed <= rec.max_count { return true }
     let grow = max_u64(rec.grow, 1u64)
     let .Some(new_max) = checked_mul64(div_ceil_u64(needed, grow), grow) else { return false }
@@ -91,8 +91,9 @@ priv fn dsa_ensure_cap(
     if new_va == 0u64 { return false }
     if rec.data_va != 0u64 && rec.max_count > 0u64 {
         let old_bytes = rec.max_count * rec.item_size
-        if old_bytes > 0u64 {
-            port_guest_mem.GuestMemSys.copy(new_va, rec.data_va, old_bytes)
+        if old_bytes > 0u64 && !guest_move_bytes(new_va, rec.data_va, old_bytes) {
+            heap_free_ptr(mut state, new_va)
+            return false
         }
         heap_free_ptr(mut state, rec.data_va)
     }
@@ -105,7 +106,7 @@ priv fn dpa_ensure_cap(
     mut state: Comctl32ExtState,
     mut rec: DpaRecord,
     needed: u64,
-) -> bool needs { port_guest_mem.GuestMemSys } {
+) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if needed <= rec.max_count { return true }
     let grow = max_u64(rec.grow, 8u64)
     let .Some(new_max) = checked_mul64(div_ceil_u64(needed, grow), grow) else { return false }
@@ -114,8 +115,9 @@ priv fn dpa_ensure_cap(
     if new_bytes > MAX_ALLOC_BYTES { return false }
     let new_va = heap_alloc_zero(mut state, new_bytes)
     if new_va == 0u64 { return false }
-    if rec.ptrs_va != 0u64 && rec.count > 0u64 {
-        port_guest_mem.GuestMemSys.copy(new_va, rec.ptrs_va, rec.count * 8u64)
+    if rec.ptrs_va != 0u64 && rec.count > 0u64 && !guest_move_bytes(new_va, rec.ptrs_va, rec.count * 8u64) {
+        heap_free_ptr(mut state, new_va)
+        return false
     }
     if rec.ptrs_va != 0u64 {
         heap_free_ptr(mut state, rec.ptrs_va)
@@ -133,7 +135,7 @@ pub fn dsa_create(
     mut state: Comctl32ExtState,
     item_size: i32,
     grow: i32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if item_size <= 0 { return 0u64 }
     let eff_grow = if grow <= 0 { 1u64 } else { grow.cast_unsigned().to_u64() }
     let hdr_va = heap_alloc_zero(mut state, DSA_HEADER_SIZE)
@@ -194,14 +196,16 @@ pub fn dsa_get_item(
     hdsa: u64,
     index: i32,
     dest_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if hdsa == 0u64 || dest_va == 0u64 || index < 0 { return WIN32_FALSE }
     let .Some(rec) = state.dsas.lookup(hdsa) else { return WIN32_FALSE }
     let idx = index.cast_unsigned().to_u64()
     if idx >= rec.count || rec.data_va == 0u64 || !can_write_guest(dest_va, rec.item_size) {
         return WIN32_FALSE
     }
-    port_guest_mem.GuestMemSys.copy(dest_va, rec.data_va + idx * rec.item_size, rec.item_size)
+    if !guest_move_bytes(dest_va, rec.data_va + idx * rec.item_size, rec.item_size) {
+        return WIN32_FALSE
+    }
     WIN32_TRUE
 }
 
@@ -218,17 +222,18 @@ pub fn dsa_set_item(
     hdsa: u64,
     index: i32,
     src_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if hdsa == 0u64 || src_va == 0u64 || index < 0 { return WIN32_FALSE }
     let .Some(rec0) = state.dsas.lookup(hdsa) else { return WIN32_FALSE }
     let rec = rec0
     if !can_read_guest(src_va, rec.item_size) { return WIN32_FALSE }
+    let .Some(item) = win32_rt_base.read_bytes_io(src_va, rec.item_size) else { return WIN32_FALSE }
     let idx = index.cast_unsigned().to_u64()
     if idx >= rec.count {
         if !dsa_ensure_cap(mut state, mut rec, idx + 1u64) { return WIN32_FALSE }
         rec.count = idx + 1u64
     }
-    port_guest_mem.GuestMemSys.copy(rec.data_va + idx * rec.item_size, src_va, rec.item_size)
+    if !win32_rt_base.write_bytes_io(rec.data_va + idx * rec.item_size, item.view_of()) { return WIN32_FALSE }
     dsa_sync_header(hdsa, rec)
     state.dsas.insert(hdsa, rec)
     WIN32_TRUE
@@ -239,20 +244,21 @@ pub fn dsa_insert_item(
     hdsa: u64,
     index: i32,
     src_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if hdsa == 0u64 || src_va == 0u64 || index < 0 { return -1 }
     let .Some(rec0) = state.dsas.lookup(hdsa) else { return -1 }
     let rec = rec0
     if !can_read_guest(src_va, rec.item_size) { return -1 }
+    let .Some(item) = win32_rt_base.read_bytes_io(src_va, rec.item_size) else { return -1 }
     let insert_at = min_u64(index.cast_unsigned().to_u64(), rec.count)
     if !dsa_ensure_cap(mut state, mut rec, rec.count + 1u64) { return -1 }
     if insert_at < rec.count {
         let src_off = insert_at * rec.item_size
         let dst_off = (insert_at + 1u64) * rec.item_size
         let move_bytes = (rec.count - insert_at) * rec.item_size
-        port_guest_mem.GuestMemSys.move_bytes(rec.data_va + dst_off, rec.data_va + src_off, move_bytes)
+        if !guest_move_bytes(rec.data_va + dst_off, rec.data_va + src_off, move_bytes) { return -1 }
     }
-    port_guest_mem.GuestMemSys.copy(rec.data_va + insert_at * rec.item_size, src_va, rec.item_size)
+    if !win32_rt_base.write_bytes_io(rec.data_va + insert_at * rec.item_size, item.view_of()) { return -1 }
     rec.count += 1u64
     dsa_sync_header(hdsa, rec)
     state.dsas.insert(hdsa, rec)
@@ -263,7 +269,7 @@ pub fn dsa_delete_item(
     mut state: Comctl32ExtState,
     hdsa: u64,
     index: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if hdsa == 0u64 || index < 0 { return WIN32_FALSE }
     let .Some(rec0) = state.dsas.lookup(hdsa) else { return WIN32_FALSE }
     let rec = rec0
@@ -273,7 +279,7 @@ pub fn dsa_delete_item(
         let src_off = (idx + 1u64) * rec.item_size
         let dst_off = idx * rec.item_size
         let move_bytes = (rec.count - idx - 1u64) * rec.item_size
-        port_guest_mem.GuestMemSys.move_bytes(rec.data_va + dst_off, rec.data_va + src_off, move_bytes)
+        if !guest_move_bytes(rec.data_va + dst_off, rec.data_va + src_off, move_bytes) { return WIN32_FALSE }
     }
     rec.count -= 1u64
     dsa_sync_header(hdsa, rec)
@@ -284,7 +290,7 @@ pub fn dsa_delete_item(
 pub fn dsa_delete_all_items(
     mut state: Comctl32ExtState,
     hdsa: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if hdsa == 0u64 { return WIN32_FALSE }
     let .Some(rec0) = state.dsas.lookup(hdsa) else { return WIN32_FALSE }
     let rec = rec0
@@ -297,7 +303,7 @@ pub fn dsa_delete_all_items(
     WIN32_TRUE
 }
 
-pub fn dsa_clone(mut state: Comctl32ExtState, hdsa: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn dsa_clone(mut state: Comctl32ExtState, hdsa: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if hdsa == 0u64 { return 0u64 }
     let .Some(src) = state.dsas.lookup(hdsa) else { return 0u64 }
     let hdr_va = heap_alloc_zero(mut state, DSA_HEADER_SIZE)
@@ -310,7 +316,11 @@ pub fn dsa_clone(mut state: Comctl32ExtState, hdsa: u64) -> u64 needs { port_gue
             heap_free_ptr(mut state, hdr_va)
             return 0u64
         }
-        port_guest_mem.GuestMemSys.copy(data_va, src.data_va, bytes)
+        if !guest_move_bytes(data_va, src.data_va, bytes) {
+            heap_free_ptr(mut state, data_va)
+            heap_free_ptr(mut state, hdr_va)
+            return 0u64
+        }
     }
     let rec = DsaRecord {
         count: src.count
@@ -338,7 +348,7 @@ pub fn dpa_create_ex(
     mut state: Comctl32ExtState,
     grow: i32,
     h_heap: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let eff_grow = if grow <= 0 { 8u64 } else { grow.cast_unsigned().to_u64() }
     let hdr_va = heap_alloc_zero(mut state, DPA_HEADER_SIZE)
     if hdr_va == 0u64 { return 0u64 }
@@ -348,7 +358,7 @@ pub fn dpa_create_ex(
     hdr_va
 }
 
-pub fn dpa_create(mut state: Comctl32ExtState, grow: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn dpa_create(mut state: Comctl32ExtState, grow: i32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     dpa_create_ex(mut state, grow, 0u64)
 }
 
@@ -360,7 +370,7 @@ pub fn dpa_destroy(mut state: Comctl32ExtState, hdpa: u64) -> i32 needs { port_g
     WIN32_TRUE
 }
 
-pub fn dpa_grow(mut state: Comctl32ExtState, hdpa: u64, cp: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn dpa_grow(mut state: Comctl32ExtState, hdpa: u64, cp: i32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if hdpa == 0u64 || cp < 0 { return WIN32_FALSE }
     let .Some(rec0) = state.dpas.lookup(hdpa) else { return WIN32_FALSE }
     let rec = rec0
@@ -376,7 +386,7 @@ pub fn dpa_clone(
     mut state: Comctl32ExtState,
     hdpa: u64,
     hdpa_new: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if hdpa == 0u64 { return 0u64 }
     if hdpa == hdpa_new { return hdpa_new }
     let .Some(src) = state.dpas.lookup(hdpa) else { return 0u64 }
@@ -395,8 +405,9 @@ pub fn dpa_clone(
         if hdpa_new == 0u64 { let _ = dpa_destroy(mut state, dst_va) }
         return 0u64
     }
-    if src.count > 0u64 && src.ptrs_va != 0u64 {
-        port_guest_mem.GuestMemSys.copy(dst.ptrs_va, src.ptrs_va, src.count * 8u64)
+    if src.count > 0u64 && src.ptrs_va != 0u64 && !guest_move_bytes(dst.ptrs_va, src.ptrs_va, src.count * 8u64) {
+        if hdpa_new == 0u64 { let _ = dpa_destroy(mut state, dst_va) }
+        return 0u64
     }
     dst.count = src.count
     dpa_sync_header(dst_va, dst)
@@ -408,7 +419,7 @@ pub fn dpa_get_ptr(
     state: Comctl32ExtState,
     hdpa: u64,
     index: i64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if hdpa == 0u64 || index < 0 { return 0u64 }
     let .Some(rec) = state.dpas.lookup(hdpa) else { return 0u64 }
     let idx = index.cast_unsigned()
@@ -420,7 +431,7 @@ pub fn dpa_get_ptr_index(
     state: Comctl32ExtState,
     hdpa: u64,
     ptr_val: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if hdpa == 0u64 { return -1 }
     let .Some(rec) = state.dpas.lookup(hdpa) else { return -1 }
     if rec.ptrs_va == 0u64 { return -1 }
@@ -437,18 +448,18 @@ pub fn dpa_insert_ptr(
     hdpa: u64,
     index: i32,
     p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if hdpa == 0u64 || index < 0 { return -1 }
     let .Some(rec0) = state.dpas.lookup(hdpa) else { return -1 }
     let rec = rec0
     let insert_at = min_u64(index.cast_unsigned().to_u64(), rec.count)
     if !dpa_ensure_cap(mut state, mut rec, rec.count + 1u64) { return -1 }
     if insert_at < rec.count {
-        port_guest_mem.GuestMemSys.move_bytes(
+        if !guest_move_bytes(
             rec.ptrs_va + (insert_at + 1u64) * 8u64,
             rec.ptrs_va + insert_at * 8u64,
             (rec.count - insert_at) * 8u64,
-        )
+        ) { return -1 }
     }
     wr_u64(rec.ptrs_va + insert_at * 8u64, p)
     rec.count += 1u64
@@ -462,7 +473,7 @@ pub fn dpa_set_ptr(
     hdpa: u64,
     index: i32,
     p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if hdpa == 0u64 || index < 0 { return WIN32_FALSE }
     let .Some(rec0) = state.dpas.lookup(hdpa) else { return WIN32_FALSE }
     let rec = rec0
@@ -486,7 +497,7 @@ pub fn dpa_delete_ptr(
     mut state: Comctl32ExtState,
     hdpa: u64,
     index: i32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if hdpa == 0u64 || index < 0 { return 0u64 }
     let .Some(rec0) = state.dpas.lookup(hdpa) else { return 0u64 }
     let rec = rec0
@@ -494,11 +505,11 @@ pub fn dpa_delete_ptr(
     if idx >= rec.count || rec.ptrs_va == 0u64 { return 0u64 }
     let removed = rd_u64(rec.ptrs_va + idx * 8u64)
     if idx + 1u64 < rec.count {
-        port_guest_mem.GuestMemSys.move_bytes(
+        if !guest_move_bytes(
             rec.ptrs_va + idx * 8u64,
             rec.ptrs_va + (idx + 1u64) * 8u64,
             (rec.count - idx - 1u64) * 8u64,
-        )
+        ) { return 0u64 }
     }
     wr_u64(rec.ptrs_va + (rec.count - 1u64) * 8u64, 0u64)
     rec.count -= 1u64
@@ -510,7 +521,7 @@ pub fn dpa_delete_ptr(
 pub fn dpa_delete_all_ptrs(
     mut state: Comctl32ExtState,
     hdpa: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if hdpa == 0u64 { return WIN32_FALSE }
     let .Some(rec0) = state.dpas.lookup(hdpa) else { return WIN32_FALSE }
     let rec = rec0
@@ -526,7 +537,7 @@ pub fn dpa_delete_all_ptrs(
 priv fn dpa_snapshot(
     state: Comctl32ExtState,
     hdpa: u64,
-) -> Option<Vec<u64>> needs { port_guest_mem.GuestMemSys } {
+) -> Option<Vec<u64>> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(rec) = state.dpas.lookup(hdpa) else { return .None }
     let out: Vec<u64> = Vec.with_capacity(rec.count)
     for i in 0u64..rec.count {
@@ -547,7 +558,7 @@ pub fn dpa_sort(
     hdpa: u64,
     pfn_cmp: u64,
     lparam: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if hdpa == 0u64 || pfn_cmp == 0u64 { return WIN32_FALSE }
     let .Some(items) = dpa_snapshot(state, hdpa) else { return WIN32_FALSE }
     let count = items.len()
@@ -607,7 +618,7 @@ pub fn dpa_search(
     pfn_cmp: u64,
     lparam: u64,
     options: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if hdpa == 0u64 || pfn_cmp == 0u64 { return -1 }
     let .Some(snap) = dpa_snapshot(state, hdpa) else { return -1 }
     let count = snap.len()
@@ -663,7 +674,7 @@ pub fn dpa_enum_callback(
     hdpa: u64,
     cb_va: u64,
     data_va: u64,
-) needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if hdpa == 0u64 || cb_va == 0u64 { return }
     let .Some(snap) = dpa_snapshot(state, hdpa) else { return }
     for i in 0u64..snap.len() {
@@ -679,7 +690,7 @@ pub fn dpa_destroy_callback(
     hdpa: u64,
     cb_va: u64,
     data_va: u64,
-) needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if hdpa == 0u64 { return }
     if cb_va != 0u64 {
         dpa_enum_callback(state, hdpa, cb_va, data_va)
@@ -695,7 +706,7 @@ pub fn dpa_merge(
     pfn_cmp: u64,
     pfn_merge: u64,
     lparam: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if hdpa_dest == 0u64 || hdpa_src == 0u64 || pfn_cmp == 0u64 || pfn_merge == 0u64 {
         return WIN32_FALSE
     }
@@ -793,7 +804,7 @@ priv fn dpa_write_stream_hdr(
     stream_va: u64,
     size: u32,
     count: u32,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     let scratch = heap_alloc_zero(mut state, 16u64)
     if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
     wr_u32(scratch, size)
@@ -816,7 +827,7 @@ priv fn dpa_stream_cb(
     item: u64,
     stream_va: u64,
     data_va: u64,
-) -> (i32, u64) needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> (i32, u64) needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     let info_va = heap_alloc_zero(mut state, 16u64)
     if info_va == 0u64 { return (E_OUTOFMEMORY, 0u64) }
     wr_i32(info_va, index)
@@ -836,7 +847,7 @@ pub fn dpa_load_stream(
     proc_va: u64,
     stream_va: u64,
     data_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || proc_va == 0u64 || stream_va == 0u64 || !can_write_guest(out_va, 8u64) {
         return E_INVALIDARG
     }
@@ -888,7 +899,7 @@ pub fn dpa_save_stream(
     proc_va: u64,
     stream_va: u64,
     data_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if hdpa == 0u64 || proc_va == 0u64 || stream_va == 0u64 || !can_read_guest(hdpa, 4u64) {
         return E_INVALIDARG
     }

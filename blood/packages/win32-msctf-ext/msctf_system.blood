@@ -53,7 +53,7 @@ priv fn create_mlng_lang_icon(lang_id: u16) -> u64 needs { port_guest_mem.GuestM
     hicon
 }
 
-priv fn mlng_capture(mut s: MsctfExtState) -> Result<Vec<MlngLayoutRec>, i32> needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+priv fn mlng_capture(mut s: MsctfExtState) -> Result<Vec<MlngLayoutRec>, i32> needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     let .Some(handles) = MsctfExtHost.get_keyboard_layout_list() else { return .Err(E_FAIL) }
     if handles.is_empty() { return .Err(E_FAIL) }
     let tmp = alloc_guest_obj(mut s, 260u64 * 2u64)
@@ -83,7 +83,7 @@ priv fn mlng_invalidate_cache(mut s: MsctfExtState) needs { MsctfExtHost } {
     destroy_mlng_icons(old)
 }
 
-priv fn tf_init_mlng_info(mut s: MsctfExtState) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+priv fn tf_init_mlng_info(mut s: MsctfExtState) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     let saved = win32_rt_base.tls_get_last_error()
     let res = mlng_capture(mut s)
     win32_rt_base.tls_set_last_error(saved)
@@ -110,7 +110,7 @@ priv fn tf_get_mlng_hkl(
     hkl_va: u64,
     label_va: u64,
     capacity: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     if index < 0i32 || !s.mlng_inited { return FALSE_BOOL }
     let idx = index.to_u64()
     if idx >= s.mlng_layouts.len() { return FALSE_BOOL }
@@ -170,7 +170,7 @@ priv fn tf_inat_extract_icon(s: MsctfExtState, index: i32) -> u64 needs { MsctfE
 // system.rs: TF_GetGlobalCompartment, CicLoadMutex, InitSystem, IsCtfmonRunning
 // ---------------------------------------------------------------------------
 
-priv fn tf_create_cic_load_mutex(pf_winlogon: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+priv fn tf_create_cic_load_mutex(pf_winlogon: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     if pf_winlogon != 0u64 {
         if !mem_writable(pf_winlogon, 4u64) {
             win32_rt_base.tls_set_last_error(ERROR_INVALID_PARAMETER)
@@ -181,7 +181,7 @@ priv fn tf_create_cic_load_mutex(pf_winlogon: u64) -> u64 needs { port_guest_mem
     MsctfExtHost.create_mutex_w(r"Local\MSCTF.CicLoadMutex")
 }
 
-priv fn tf_init_system(mut s: MsctfExtState) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+priv fn tf_init_system(mut s: MsctfExtState) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     if tf_init_mlng_info(mut s) < 0i32 { return FALSE_BOOL }
     s.tsf_system_inited = true
     TRUE_BOOL
@@ -224,7 +224,7 @@ priv fn compute_thread_flags(s: MsctfExtState, tid: u32) -> u32 {
     f1
 }
 
-priv fn write_tf_outputs(p1: u64, p2: u64, p3: u64, f1: u32, f2: u32, f3: u32) needs { port_guest_mem.GuestMemSys } {
+priv fn write_tf_outputs(p1: u64, p2: u64, p3: u64, f1: u32, f2: u32, f3: u32) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if p2 != 0u64 { let _ = guest_wr_u32(p2, f2) }
     if p1 != 0u64 { let _ = guest_wr_u32(p1, f1) }
     if p3 != 0u64 { let _ = guest_wr_u32(p3, f3) }
@@ -236,7 +236,7 @@ priv fn tf_get_thread_flags(
     p1: u64,
     p2: u64,
     p3: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     if (p1 != 0u64 && !mem_writable(p1, 4u64))
         || (p2 != 0u64 && !mem_writable(p2, 4u64))
         || (p3 != 0u64 && !mem_writable(p3, 4u64))
@@ -316,7 +316,7 @@ priv fn parse_cuas_app_fix(input: [u8]) -> Option<u32> {
     .Some(flags)
 }
 
-priv fn tf_cuas_app_fix(mut s: MsctfExtState, psz_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+priv fn tf_cuas_app_fix(mut s: MsctfExtState, psz_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     if psz_va == 0u64 { return E_INVALIDARG }
     let .Some(bytes) = read_terminated_u8(psz_va, MAX_APP_FIX_BYTES) else { return E_INVALIDARG }
     let .Some(flags) = parse_cuas_app_fix(bytes) else { return E_INVALIDARG }
@@ -327,8 +327,10 @@ priv fn tf_cuas_app_fix(mut s: MsctfExtState, psz_va: u64) -> i32 needs { port_g
             let teb = win32_rt_base.tls_get_teb()
             if teb == 0u64 { return E_NOTIMPL }
             let .Some(ci_va) = checked_add64(teb, win32_abi_core.TEB_WIN32_CLIENT_INFO) else { return E_NOTIMPL }
-            let cur = guest_rd_u64(ci_va) ?? 0u64
-            let _ = guest_wr_u64(ci_va, cur | CI_APPCOMPAT_PROTECTED_IME)
+            if is_valid_guest_span(ci_va, 8u64) {
+                let cur = port_guest_mem.GuestMemSys.rd_u64(ci_va)
+                port_guest_mem.GuestMemSys.wr_u64(ci_va, cur | CI_APPCOMPAT_PROTECTED_IME)
+            }
         }
     }
     s.cuas_flags = next
@@ -349,7 +351,7 @@ priv const COLOR_HIGHLIGHT: i32 = 13i32
 priv const COLOR_HIGHLIGHTTEXT: i32 = 14i32
 priv const DT_LANG_ICON: u32 = 0x25u32
 
-priv fn has_assembly_lang(mut s: MsctfExtState, langid: u16) -> bool needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+priv fn has_assembly_lang(mut s: MsctfExtState, langid: u16) -> bool needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     if tf_mlng_info_count(s) <= 0i32 { let _ = tf_init_mlng_info(mut s) }
     if langid == 0u16 { return false }
     if s.mlng_inited {
@@ -475,7 +477,7 @@ priv fn tf_get_lang_icon(
     langid: u16,
     psz_va: u64,
     cch_max: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     let saved_err = win32_rt_base.tls_get_last_error()
     let has_out = false
     let units: Vec<u16> = Vec.new()

@@ -28,7 +28,7 @@ priv fn opened_file_style(st: UxthemeExtState, handle: u64) -> Result<u64, i32> 
     }
 }
 
-priv fn optional_variant(va: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+priv fn optional_variant(va: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     if va == 0u64 { return .Ok("") }
     let s = match read_guest_wstr(va, 261u64) {
         .Ok(v) => move v
@@ -42,7 +42,7 @@ priv fn open_style_from_paths(
     file_va: u64,
     color_va: u64,
     size_va: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     let raw_path = match read_guest_wstr(file_va, DEFAULT_MAX_STR_LEN) {
         .Ok(s) => move s
         .Err(hr) => return .Err(hr)
@@ -79,7 +79,7 @@ priv fn open_style_from_paths(
     .Ok(insert_style(mut st, move style))
 }
 
-priv fn check_style_from_paths(file_va: u64, color_va: u64, size_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+priv fn check_style_from_paths(file_va: u64, color_va: u64, size_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     let raw_path = match read_guest_wstr(file_va, DEFAULT_MAX_STR_LEN) {
         .Ok(s) => move s
         .Err(hr) => return hr
@@ -117,7 +117,7 @@ priv fn check_style_from_paths(file_va: u64, color_va: u64, size_va: u64) -> i32
 }
 
 /// Ordinal `#29` (`-noname`): `CheckThemeSignature(LPCWSTR) -> HRESULT`.
-pub fn check_theme_signature(file_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+pub fn check_theme_signature(file_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     check_style_from_paths(file_va, 0u64, 0u64)
 }
 
@@ -128,7 +128,7 @@ pub fn open_theme_data_from_file(
     hwnd: u64,
     list_va: u64,
     flags: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     let .Ok(sid) = opened_file_style(st, handle) else {
         set_last_error(E_HANDLE.cast_unsigned())
         return 0u64
@@ -142,7 +142,7 @@ pub fn open_theme_file_from_data(
     mut st: UxthemeExtState,
     theme: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     if !guest_out_u64(out_va, 0u64) { return E_POINTER }
     let .Ok((sid, _, _, _)) = class_meta(st, theme) else { return E_HANDLE }
     let .Some(tok) = register_file_handle(mut st, sid) else { return E_OUTOFMEMORY }
@@ -206,7 +206,7 @@ pub fn register_default_theme(
     mut st: UxthemeExtState,
     file_va: u64,
     override_existing: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     let sid = match open_style_from_paths(mut st, file_va, 0u64, 0u64) {
         .Ok(id) => id
         .Err(hr) => return hr
@@ -422,7 +422,7 @@ pub fn dump_loaded_theme_to_text_file(
     text_file_va: u64,
     packed: i32,
     full_info: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     let .Ok(sid) = opened_file_style(st, handle) else { return E_HANDLE }
     let path = match read_guest_wstr(text_file_va, DEFAULT_MAX_STR_LEN) {
         .Ok(s) => move s
@@ -444,7 +444,7 @@ pub fn open_theme_file(
     size_va: u64,
     out_va: u64,
     _reserved: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     if !guest_out_u64(out_va, 0u64) { return E_POINTER }
     let sid = match open_style_from_paths(mut st, file_va, color_va, size_va) {
         .Ok(id) => id
@@ -547,7 +547,7 @@ pub fn get_theme_defaults(
     color_len: u32,
     size_va: u64,
     size_len: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     let path = match read_guest_wstr(file_va, DEFAULT_MAX_STR_LEN) {
         .Ok(s) => move s
         .Err(hr) => return hr
@@ -576,7 +576,7 @@ priv fn enum_variant_impl(
     index: u32,
     out_va: u64,
     is_colors: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     let path = match read_guest_wstr(file_va, DEFAULT_MAX_STR_LEN) {
         .Ok(s) => move s
         .Err(hr) => return hr
@@ -628,12 +628,12 @@ priv fn enum_variant_impl(
 }
 
 /// Ordinal `#9` (`-noname`): `EnumThemeColors(LPCWSTR, LPCWSTR, DWORD, THEMENAMES *) -> HRESULT`.
-pub fn enum_theme_colors(file_va: u64, size_va: u64, index: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+pub fn enum_theme_colors(file_va: u64, size_va: u64, index: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     enum_variant_impl(file_va, size_va, index, out_va, true)
 }
 
 /// Ordinal `#10` (`-noname`): `EnumThemeSizes(LPCWSTR, LPCWSTR, DWORD, THEMENAMES *) -> HRESULT`.
-pub fn enum_theme_sizes(file_va: u64, color_va: u64, index: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+pub fn enum_theme_sizes(file_va: u64, color_va: u64, index: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     enum_variant_impl(file_va, color_va, index, out_va, false)
 }
 
@@ -652,7 +652,7 @@ pub fn enum_themes(
     dir_va: u64,
     callback: u64,
     param: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     if callback <= 0xFFFFu64 || !UxthemeExtHost.is_guest_callable(callback) {
         return E_POINTER
     }

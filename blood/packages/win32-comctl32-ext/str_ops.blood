@@ -117,7 +117,7 @@ pub fn init_common_controls_v6(state: Comctl32ExtState) needs { Comctl32ExtHost 
 pub fn init_common_controls_ex_v5(
     state: Comctl32ExtState,
     icce_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if icce_va == 0u64 || !can_read_guest(icce_va, 4u64) {
         return WIN32_FALSE
     }
@@ -131,7 +131,7 @@ pub fn init_common_controls_ex_v5(
 pub fn init_common_controls_ex_v6(
     state: Comctl32ExtState,
     icce_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if icce_va == 0u64 || !can_read_guest(icce_va, 4u64) {
         set_last_error(ERROR_INVALID_PARAMETER)
         return WIN32_FALSE
@@ -147,7 +147,7 @@ pub fn init_common_controls_ex_v6(
 pub fn register_class_name_w_v5(
     state: Comctl32ExtState,
     class_name_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if class_name_va <= 0xFFFFu64 {
         return 0
     }
@@ -166,7 +166,7 @@ pub fn register_class_name_w_v5(
 pub fn register_class_name_w_v6(
     state: Comctl32ExtState,
     class_name_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if class_name_va <= 0xFFFFu64 {
         return WIN32_FALSE
     }
@@ -184,7 +184,7 @@ priv fn write_dll_version(
     minor: u32,
     build: u32,
     qfe: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if pdvi_va == 0u64 || !can_read_guest(pdvi_va, 4u64) {
         return E_INVALIDARG
     }
@@ -210,11 +210,11 @@ priv fn write_dll_version(
     S_OK
 }
 
-pub fn dll_get_version_v5(pdvi_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+pub fn dll_get_version_v5(pdvi_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     write_dll_version(pdvi_va, 5u32, 81u32, 4704u32, 1100u32)
 }
 
-pub fn dll_get_version_v6(pdvi_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+pub fn dll_get_version_v6(pdvi_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     write_dll_version(pdvi_va, 6u32, 16u32, 7600u32, 16385u32)
 }
 
@@ -241,7 +241,7 @@ pub fn get_mui_language_v6(state: Comctl32ExtState) -> u16 {
 pub fn track_mouse_event(
     mut state: Comctl32ExtState,
     tme_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if Comctl32ExtHost.track_mouse_event(tme_va) is .Some(ok) {
         return bool_to_win32(ok)
     }
@@ -327,7 +327,7 @@ pub fn comctl_realloc(
     mut state: Comctl32ExtState,
     old_va: u64,
     size: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if old_va == 0u64 {
         return comctl_alloc(mut state, size)
     }
@@ -343,8 +343,10 @@ pub fn comctl_realloc(
         return 0u64
     }
     let copy_len = min_u64(old_len, sz)
-    if copy_len > 0u64 {
-        port_guest_mem.GuestMemSys.copy(next_va, old_va, copy_len)
+    if copy_len > 0u64 && !guest_move_bytes(next_va, old_va, copy_len) {
+        heap_free_ptr(mut state, next_va)
+        state.allocs.insert(old_va, old_len_u32)
+        return 0u64
     }
     heap_free_ptr(mut state, old_va)
     state.allocs.insert(next_va, next_len.to_u32())
@@ -375,7 +377,7 @@ pub fn str_get_ptr_a(
     src_va: u64,
     dst_va: u64,
     max_len: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if (dst_va == 0u64 || max_len == 0) && src_va != 0u64 {
         return (read_ansi_bytes_z(src_va, MAX_STR_SCAN).len() + 1u64).to_i32()
     }
@@ -388,8 +390,8 @@ pub fn str_get_ptr_a(
     }
     let bytes = read_ansi_bytes_z(src_va, MAX_STR_SCAN)
     let copy_len = min_u64(bytes.len(), (max_len - 1).cast_unsigned().to_u64())
-    if copy_len > 0u64 {
-        port_guest_mem.GuestMemSys.write_from(dst_va, bytes.view_of(), copy_len)
+    if copy_len > 0u64 && !win32_rt_base.write_bytes_io(dst_va, bytes.view_range(0u64, copy_len)) {
+        return 0
     }
     wr_u8(dst_va + copy_len, 0u8)
     (copy_len + 1u64).to_i32()
@@ -399,7 +401,7 @@ pub fn str_set_ptr_a(
     mut state: Comctl32ExtState,
     pp_dst_va: u64,
     src_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if pp_dst_va == 0u64 || !can_write_guest(pp_dst_va, 8u64) {
         return WIN32_FALSE
     }
@@ -413,8 +415,8 @@ pub fn str_set_ptr_a(
     let n = bytes.len()
     let p = comctl_realloc(mut state, cur, (n + 1u64).to_u32())
     if p == 0u64 { return WIN32_FALSE }
-    if n > 0u64 {
-        port_guest_mem.GuestMemSys.write_from(p, bytes.view_of(), n)
+    if n > 0u64 && !win32_rt_base.write_bytes_io(p, bytes.view_of()) {
+        return WIN32_FALSE
     }
     wr_u8(p + n, 0u8)
     wr_u64(pp_dst_va, p)
@@ -425,7 +427,7 @@ pub fn str_get_ptr_w(
     src_va: u64,
     dst_va: u64,
     max_len: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if dst_va == 0u64 && src_va != 0u64 {
         return read_wide_units_z(src_va, MAX_STR_SCAN).len().to_i32()
     }
@@ -453,7 +455,7 @@ pub fn str_set_ptr_w(
     mut state: Comctl32ExtState,
     pp_dst_va: u64,
     src_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if pp_dst_va == 0u64 || !can_write_guest(pp_dst_va, 8u64) {
         return WIN32_FALSE
     }
@@ -480,7 +482,7 @@ pub fn intl_str_eq_worker_a(
     s1_va: u64,
     s2_va: u64,
     n_char: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if s1_va == 0u64 || s2_va == 0u64 || n_char < 0 {
         return WIN32_FALSE
     }
@@ -500,7 +502,7 @@ pub fn intl_str_eq_worker_w(
     s1_va: u64,
     s2_va: u64,
     n_char: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if s1_va == 0u64 || s2_va == 0u64 || n_char < 0 {
         return WIN32_FALSE
     }
@@ -527,7 +529,7 @@ priv fn same_w(a: u16, b: u16, ci: bool) -> bool {
     a == b || (ci && wupper_u16(a) == wupper_u16(b))
 }
 
-pub fn str_chr_a(s_va: u64, ch: u8, ci: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn str_chr_a(s_va: u64, ch: u8, ci: bool) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if s_va == 0u64 { return 0u64 }
     let i = 0u64
     while i < MAX_STR_SCAN {
@@ -540,7 +542,7 @@ pub fn str_chr_a(s_va: u64, ch: u8, ci: bool) -> u64 needs { port_guest_mem.Gues
     0u64
 }
 
-priv fn find_chr_w(s_va: u64, ch: u16, ci: bool, include_nul: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn find_chr_w(s_va: u64, ch: u16, ci: bool, include_nul: bool) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if s_va == 0u64 { return 0u64 }
     let i = 0u64
     while i < MAX_STR_SCAN {
@@ -555,15 +557,15 @@ priv fn find_chr_w(s_va: u64, ch: u16, ci: bool, include_nul: bool) -> u64 needs
     0u64
 }
 
-pub fn str_chr_w(s_va: u64, ch: u16) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn str_chr_w(s_va: u64, ch: u16) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     find_chr_w(s_va, ch, false, true)
 }
 
-pub fn str_chr_iw(s_va: u64, ch: u16) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn str_chr_iw(s_va: u64, ch: u16) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     find_chr_w(s_va, ch, true, false)
 }
 
-pub fn str_rchr_a(s_va: u64, end_va: u64, ch: u8, ci: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn str_rchr_a(s_va: u64, end_va: u64, ch: u8, ci: bool) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if s_va == 0u64 { return 0u64 }
     let cur = s_va
     let found = 0u64
@@ -579,7 +581,7 @@ pub fn str_rchr_a(s_va: u64, end_va: u64, ch: u8, ci: bool) -> u64 needs { port_
     found
 }
 
-pub fn str_rchr_w(s_va: u64, end_va: u64, ch: u16, ci: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn str_rchr_w(s_va: u64, end_va: u64, ch: u16, ci: bool) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if s_va == 0u64 { return 0u64 }
     let cur = s_va
     let found = 0u64
@@ -596,7 +598,7 @@ pub fn str_rchr_w(s_va: u64, end_va: u64, ch: u16, ci: bool) -> u64 needs { port
     found
 }
 
-priv fn substr_a(s_va: u64, needle_va: u64, limit: u64, ci: bool, rev: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn substr_a(s_va: u64, needle_va: u64, limit: u64, ci: bool, rev: bool) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if s_va == 0u64 || needle_va == 0u64 || limit == 0u64 || rd_u8(needle_va) == 0u8 {
         return 0u64
     }
@@ -625,7 +627,7 @@ priv fn substr_a(s_va: u64, needle_va: u64, limit: u64, ci: bool, rev: bool) -> 
     found
 }
 
-priv fn substr_w(s_va: u64, needle_va: u64, limit: u64, ci: bool, rev: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn substr_w(s_va: u64, needle_va: u64, limit: u64, ci: bool, rev: bool) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if s_va == 0u64 || needle_va == 0u64 || limit == 0u64 || !checked_va_span(needle_va, 2u64) {
         return 0u64
     }
@@ -657,15 +659,15 @@ priv fn substr_w(s_va: u64, needle_va: u64, limit: u64, ci: bool, rev: bool) -> 
     found
 }
 
-pub fn str_str_a(s_va: u64, needle_va: u64, ci: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn str_str_a(s_va: u64, needle_va: u64, ci: bool) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     substr_a(s_va, needle_va, MAX_STR_SCAN, ci, false)
 }
 
-pub fn str_str_w(s_va: u64, needle_va: u64, ci: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn str_str_w(s_va: u64, needle_va: u64, ci: bool) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     substr_w(s_va, needle_va, MAX_STR_SCAN, ci, false)
 }
 
-pub fn str_rstr_ia(s_va: u64, end_va: u64, needle_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn str_rstr_ia(s_va: u64, end_va: u64, needle_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let limit = if end_va == 0u64 {
         MAX_STR_SCAN
     } else if end_va > s_va {
@@ -676,7 +678,7 @@ pub fn str_rstr_ia(s_va: u64, end_va: u64, needle_va: u64) -> u64 needs { port_g
     substr_a(s_va, needle_va, limit, true, true)
 }
 
-pub fn str_rstr_iw(s_va: u64, end_va: u64, needle_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn str_rstr_iw(s_va: u64, end_va: u64, needle_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let limit = if end_va == 0u64 {
         MAX_STR_SCAN
     } else if end_va > s_va {
@@ -687,7 +689,7 @@ pub fn str_rstr_iw(s_va: u64, end_va: u64, needle_va: u64) -> u64 needs { port_g
     substr_w(s_va, needle_va, limit, true, true)
 }
 
-pub fn str_cspn_a(s_va: u64, reject_va: u64, ci: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn str_cspn_a(s_va: u64, reject_va: u64, ci: bool) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if s_va == 0u64 || reject_va == 0u64 { return 0 }
     let i = 0u64
     while i < MAX_STR_SCAN {
@@ -699,7 +701,7 @@ pub fn str_cspn_a(s_va: u64, reject_va: u64, ci: bool) -> i32 needs { port_guest
     i.to_i32()
 }
 
-pub fn str_cspn_w(s_va: u64, reject_va: u64, ci: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn str_cspn_w(s_va: u64, reject_va: u64, ci: bool) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if s_va == 0u64 || reject_va == 0u64 { return 0 }
     let i = 0u64
     while i < MAX_STR_SCAN {
@@ -712,7 +714,7 @@ pub fn str_cspn_w(s_va: u64, reject_va: u64, ci: bool) -> i32 needs { port_guest
     i.to_i32()
 }
 
-pub fn str_cmp_n_a(a_va: u64, b_va: u64, n: i32, ci: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn str_cmp_n_a(a_va: u64, b_va: u64, n: i32, ci: bool) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if a_va == 0u64 || b_va == 0u64 {
         if !ci { return 0 }
         set_last_error(ERROR_INVALID_PARAMETER)
@@ -736,7 +738,7 @@ pub fn str_cmp_n_a(a_va: u64, b_va: u64, n: i32, ci: bool) -> i32 needs { port_g
     0
 }
 
-pub fn str_cmp_n_w(a_va: u64, b_va: u64, n: i32, ci: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn str_cmp_n_w(a_va: u64, b_va: u64, n: i32, ci: bool) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if a_va == 0u64 || b_va == 0u64 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return -2
@@ -779,7 +781,7 @@ priv fn parse_dec_i32(units: [u16]) -> i32 {
     (out.cast_unsigned() & 0xFFFF_FFFFu64).to_u32().cast_signed()
 }
 
-pub fn str_to_int_a(s_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn str_to_int_a(s_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if s_va == 0u64 { return 0 }
     let units: Vec<u16> = []
     let i = 0u64
@@ -793,7 +795,7 @@ pub fn str_to_int_a(s_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
     parse_dec_i32(units.view_of())
 }
 
-pub fn str_to_int_w(s_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn str_to_int_w(s_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if s_va == 0u64 { return 0 }
     let units = read_wide_units_z(s_va, 64u64)
     parse_dec_i32(units.view_of())
@@ -809,7 +811,7 @@ pub fn load_icon_with_scale_down(
     cx: i32,
     cy: i32,
     picon_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if picon_va == 0u64 || !can_write_guest(picon_va, 8u64) {
         return E_POINTER
     }
@@ -833,7 +835,7 @@ pub fn load_icon_metric(
     name_va: u64,
     lims: i32,
     picon_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if picon_va == 0u64 || !can_write_guest(picon_va, 8u64) {
         return E_POINTER
     }
@@ -865,7 +867,7 @@ pub fn draw_shadow_text(
     cr_shadow: u32,
     ix_offset: i32,
     iy_offset: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if hdc == 0u64 || text_va == 0u64 || rect_va == 0u64 || !can_read_guest(rect_va, 16u64) {
         return 0
     }
@@ -902,7 +904,7 @@ pub fn create_mapped_bitmap(
 pub fn mirror_icon(
     small_va: u64,
     large_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if small_va != 0u64 && large_va != 0u64 && small_va != large_va
         && abs_diff_u64(small_va, large_va) < 8u64
     {

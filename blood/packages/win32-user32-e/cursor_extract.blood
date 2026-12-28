@@ -28,7 +28,7 @@ priv fn same_materialized_image(
     file_size: u64,
     base: u64,
     len: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     if len == 0u64 || len > MAX_RESOURCE_BYTES || file_size != len || !valid_accessible(base, len, false) {
         return false
     }
@@ -49,7 +49,7 @@ priv fn same_materialized_image(
 priv fn is_materialized_builtin_shell(
     path: str,
     file_size: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     let dir = User32EHost.system_dir()
     if !eq_ascii_icase(normalize_slashes(path), "$dir\\shell32.dll") { return false }
     if !User32EHost.has_loader() { return false }
@@ -62,7 +62,7 @@ priv fn is_materialized_builtin_shell(
 priv fn extract_open(
     path_va: u64,
     ansi: bool,
-) -> Result<ExtractLib, u32> needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> Result<ExtractLib, u32> needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     let .Some(name) = image_file_name(path_va, ansi) else {
         set_last_error(ERR_INVALID_PARAMETER)
         return .Err(0xFFFF_FFFFu32)
@@ -171,7 +171,7 @@ priv fn valid_extract_outputs(
     right_va: u64,
     n: u64,
     right_elem: u64,
-) -> bool needs { User32EHost } {
+) -> bool needs { User32EHost, win32_rt_base.GuestIo } {
     let .Some(a) = checked_mul64(n, 8u64) else { return false }
     let .Some(b) = checked_mul64(n, right_elem) else { return false }
     let ok_l = left_va == 0u64 || valid_buffer(left_va, a, true)
@@ -193,7 +193,7 @@ priv fn extract_run(
     ids_va: u64,
     count: u32,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 && ids_va == 0u64 {
         return extract_count(lib).to_u32()
     }
@@ -303,7 +303,7 @@ priv fn extract_run_ex(
     large_va: u64,
     small_va: u64,
     count: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     if index == -1i32 { return extract_count(lib).to_u32() }
     if count == 0u32 || (large_va == 0u64 && small_va == 0u64) { return 0u32 }
     let cx = sys_metric(SM_CXICON)
@@ -357,7 +357,7 @@ pub fn fn_private_extract_icons_w(
     ids_va: u64,
     count: u32,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     match extract_open(name_va, false) {
         .Ok(lib) => extract_run(mut state, lib, index, cx, cy, out_va, ids_va, count, flags)
         .Err(ret) => ret
@@ -374,7 +374,7 @@ pub fn fn_private_extract_icons_a(
     ids_va: u64,
     count: u32,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     match extract_open(name_va, true) {
         .Ok(lib) => extract_run(mut state, lib, index, cx, cy, out_va, ids_va, count, flags)
         .Err(ret) => ret
@@ -388,7 +388,7 @@ pub fn fn_private_extract_icon_ex_w(
     large_va: u64,
     small_va: u64,
     count: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     match extract_open(name_va, false) {
         .Ok(lib) => extract_run_ex(mut state, lib, index, large_va, small_va, count)
         .Err(ret) => ret
@@ -402,7 +402,7 @@ pub fn fn_private_extract_icon_ex_a(
     large_va: u64,
     small_va: u64,
     count: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     match extract_open(name_va, true) {
         .Ok(lib) => extract_run_ex(mut state, lib, index, large_va, small_va, count)
         .Err(ret) => ret

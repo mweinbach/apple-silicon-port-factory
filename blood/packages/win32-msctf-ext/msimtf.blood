@@ -11,7 +11,7 @@
 /// [7 slots] and `IClassFactory` [5 slots]) and 6 DLL exports.
 namespace win32_msctf_ext
 
-priv fn new_active_imm(mut s: MsctfExtState) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn new_active_imm(mut s: MsctfExtState) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let v_app = ensure_vtbl_active_imm_app(mut s)
     let v_pump = ensure_vtbl_active_imm_pump(mut s)
     let id = alloc_id(mut s)
@@ -38,7 +38,7 @@ priv fn aimm_dispatch_lo(
     mut s: MsctfExtState,
     slot: u32,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     let a1 = a.rdx
     let a2 = a.r8
     let a3 = a.r9
@@ -185,7 +185,7 @@ priv fn aimm_dispatch_hi(
     mut s: MsctfExtState,
     slot: u32,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     let this_va = a.rcx
     let a1 = a.rdx
     let a2 = a.r8
@@ -311,12 +311,12 @@ priv fn aimm_dispatch_hi(
     }
 }
 
-priv fn aimm_dispatch(mut s: MsctfExtState, tid: u32, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+priv fn aimm_dispatch(mut s: MsctfExtState, tid: u32, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     let slot = 3u32 + (tid - VT_AIMM_BASE)
     if slot < 37u32 { aimm_dispatch_lo(mut s, slot, a) } else { aimm_dispatch_hi(mut s, slot, a) }
 }
 
-priv fn pump_dispatch(mut s: MsctfExtState, tid: u32, this_va: u64, a1: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn pump_dispatch(mut s: MsctfExtState, tid: u32, this_va: u64, a1: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if tid == VT_PUMP_ON_TRANSLATE {
         return if a1 == 0u64 { E_INVALIDARG } else { S_FALSE }
     }
@@ -355,7 +355,7 @@ priv fn pump_dispatch(mut s: MsctfExtState, tid: u32, this_va: u64, a1: u64) -> 
 // msimtf.dll exports
 // ---------------------------------------------------------------------------
 
-priv fn msimtf_is_guid_map_enable(pb_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn msimtf_is_guid_map_enable(pb_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pb_va != 0u64 { let _ = guest_wr_i32(pb_va, FALSE_BOOL) }
     FALSE_BOOL
 }
@@ -370,7 +370,7 @@ pub fn msimtf_dll_get_class_object(
     rclsid_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     write_null_out(ppv_va)
     let .Some(clsid) = guest_rd_guid(rclsid_va) else { return E_INVALIDARG }

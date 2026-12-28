@@ -19,7 +19,7 @@ priv fn stage_opt_text(
     from_wide: bool,
     to_wide: bool,
     optional: bool,
-) -> Option<(u64, bool)> needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> Option<(u64, bool)> needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     if va == 0u64 && optional { return .Some((0u64, false)) }
     let .Some(text) = read_guest_text_checked(va, !from_wide, MAX_UNITS) else { return .None }
     let .Some(ptr) = stage_alloc_text(mut st, text, to_wide) else { return .None }
@@ -34,7 +34,7 @@ priv fn word_op_impl(
     word_va: u64,
     wide: bool,
     api: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     let .Some((pk, prov)) = acquire_provider(mut st, hkl) else { return WIN32_FALSE }
     bump_provider_calls(mut st, pk, 1i32)
     let pw = provider_is_wide(prov)
@@ -53,28 +53,28 @@ priv fn word_op_impl(
 /// `ImmRegisterWordA(hKL, lpszReading, dwStyle, lpszRegister)`.
 pub fn imm_register_word_a(
     mut st: Imm32ExtState, hkl: u64, r: u64, style: u32, w: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     word_op_impl(mut st, hkl, r, style, w, false, API_REGISTER)
 }
 
 /// `ImmRegisterWordW(hKL, lpszReading, dwStyle, lpszRegister)`.
 pub fn imm_register_word_w(
     mut st: Imm32ExtState, hkl: u64, r: u64, style: u32, w: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     word_op_impl(mut st, hkl, r, style, w, true, API_REGISTER)
 }
 
 /// `ImmUnregisterWordA(hKL, lpszReading, dwStyle, lpszUnregister)`.
 pub fn imm_unregister_word_a(
     mut st: Imm32ExtState, hkl: u64, r: u64, style: u32, w: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     word_op_impl(mut st, hkl, r, style, w, false, API_UNREGISTER)
 }
 
 /// `ImmUnregisterWordW(hKL, lpszReading, dwStyle, lpszUnregister)`.
 pub fn imm_unregister_word_w(
     mut st: Imm32ExtState, hkl: u64, r: u64, style: u32, w: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     word_op_impl(mut st, hkl, r, style, w, true, API_UNREGISTER)
 }
 
@@ -87,7 +87,7 @@ priv fn enum_word_impl(
     word_va: u64,
     param: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     if !Imm32ExtHost.is_validated_guest_wndproc(proc_va) { return 0u32 }
     let .Some((pk, prov)) = acquire_provider(mut st, hkl) else { return 0u32 }
     bump_provider_calls(mut st, pk, 1i32)
@@ -108,14 +108,14 @@ priv fn enum_word_impl(
 /// `ImmEnumRegisterWordA(hKL, lpfnEnumProc, lpszReading, dwStyle, lpszRegister, lpData)`.
 pub fn imm_enum_register_word_a(
     mut st: Imm32ExtState, hkl: u64, cb: u64, r: u64, style: u32, w: u64, param: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     enum_word_impl(mut st, hkl, cb, r, style, w, param, false)
 }
 
 /// `ImmEnumRegisterWordW(hKL, lpfnEnumProc, lpszReading, dwStyle, lpszRegister, lpData)`.
 pub fn imm_enum_register_word_w(
     mut st: Imm32ExtState, hkl: u64, cb: u64, r: u64, style: u32, w: u64, param: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     enum_word_impl(mut st, hkl, cb, r, style, w, param, true)
 }
 
@@ -141,7 +141,7 @@ priv fn styles_from(source: [u8], src_wide: bool, dst_wide: bool) -> Option<Vec<
 
 priv fn styles_impl(
     mut st: Imm32ExtState, hkl: u64, count_u32: u32, out_va: u64, wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     let count = count_u32.to_u64()
     if count > MAX_OUTPUT / 68u64 || (count != 0u64 && !is_accessible_nonnull(out_va, count * style_stride(wide), true)) {
         return 0u32
@@ -175,20 +175,20 @@ priv fn styles_impl(
 /// `ImmGetRegisterWordStyleA(hKL, nItem, lpStyleBuf)`.
 pub fn imm_get_register_word_style_a(
     mut st: Imm32ExtState, hkl: u64, count: u32, out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     styles_impl(mut st, hkl, count, out_va, false)
 }
 
 /// `ImmGetRegisterWordStyleW(hKL, nItem, lpStyleBuf)`.
 pub fn imm_get_register_word_style_w(
     mut st: Imm32ExtState, hkl: u64, count: u32, out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     styles_impl(mut st, hkl, count, out_va, true)
 }
 
 priv fn configure_impl(
     mut st: Imm32ExtState, hkl: u64, hwnd: u64, mode: u32, data_va: u64, wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     if hwnd != 0u64 && !Imm32ExtHost.is_window(hwnd) { return WIN32_FALSE }
     let .Some((pk, prov)) = acquire_provider(mut st, hkl) else { return WIN32_FALSE }
     bump_provider_calls(mut st, pk, 1i32)
@@ -221,20 +221,20 @@ priv fn configure_impl(
 /// `ImmConfigureIMEA(hKL, hWnd, dwMode, lpData)`.
 pub fn imm_configure_ime_a(
     mut st: Imm32ExtState, hkl: u64, hwnd: u64, mode: u32, data_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     configure_impl(mut st, hkl, hwnd, mode, data_va, false)
 }
 
 /// `ImmConfigureIMEW(hKL, hWnd, dwMode, lpData)`.
 pub fn imm_configure_ime_w(
     mut st: Imm32ExtState, hkl: u64, hwnd: u64, mode: u32, data_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     configure_impl(mut st, hkl, hwnd, mode, data_va, true)
 }
 
 priv fn escape_impl(
     mut st: Imm32ExtState, hkl: u64, himc: u64, code: u32, data_va: u64, wide: bool,
-) -> i64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> i64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     if himc != 0u64 && read_input_snapshot(st, himc, false).is_none() { return 0i64 }
     let .Some((pk, prov)) = acquire_provider(mut st, hkl) else { return 0i64 }
     bump_provider_calls(mut st, pk, 1i32)
@@ -285,14 +285,14 @@ priv fn escape_impl(
 /// `ImmEscapeA(hKL, hIMC, uEscape, lpData)`.
 pub fn imm_escape_a(
     mut st: Imm32ExtState, hkl: u64, himc: u64, code: u32, data_va: u64,
-) -> i64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> i64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     escape_impl(mut st, hkl, himc, code, data_va, false)
 }
 
 /// `ImmEscapeW(hKL, hIMC, uEscape, lpData)`.
 pub fn imm_escape_w(
     mut st: Imm32ExtState, hkl: u64, himc: u64, code: u32, data_va: u64,
-) -> i64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> i64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     escape_impl(mut st, hkl, himc, code, data_va, true)
 }
 
@@ -326,7 +326,7 @@ priv fn menu_items_impl(
     menu_va: u64,
     bytes: u32,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     if context_owner(st, himc) != .Some(current_tid_u32()) {
         set_last_error(ERROR_INVALID_HANDLE)
         return 0u32
@@ -412,14 +412,14 @@ priv fn menu_items_impl(
 /// `ImmGetImeMenuItemsA(hIMC, dwFlags, dwType, lpImeParentMenu, lpImeMenu, dwSize)`.
 pub fn imm_get_ime_menu_items_a(
     mut st: Imm32ExtState, himc: u64, flags: u32, types: u32, parent: u64, menu: u64, bytes: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     menu_items_impl(mut st, himc, flags, types, parent, menu, bytes, false)
 }
 
 /// `ImmGetImeMenuItemsW(hIMC, dwFlags, dwType, lpImeParentMenu, lpImeMenu, dwSize)`.
 pub fn imm_get_ime_menu_items_w(
     mut st: Imm32ExtState, himc: u64, flags: u32, types: u32, parent: u64, menu: u64, bytes: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     menu_items_impl(mut st, himc, flags, types, parent, menu, bytes, true)
 }
 
@@ -429,7 +429,7 @@ pub fn imm_get_ime_menu_items_w(
 
 priv fn install_ime_impl(
     file_va: u64, desc_va: u64, ansi: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     let .Some(file) = read_guest_text_checked(file_va, ansi, 260u64) else {
         set_last_error(ERROR_INVALID_PARAMETER)
         return 0u64
@@ -507,13 +507,13 @@ priv fn install_ime_impl(
 /// `ImmInstallIMEA(lpszIMEFileName, lpszLayoutText)`.
 pub fn imm_install_ime_a(
     file_va: u64, desc_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     install_ime_impl(file_va, desc_va, true)
 }
 
 /// `ImmInstallIMEW(lpszIMEFileName, lpszLayoutText)`.
 pub fn imm_install_ime_w(
     file_va: u64, desc_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     install_ime_impl(file_va, desc_va, false)
 }

@@ -51,7 +51,7 @@ priv fn dispatch_band_0(
     mut st: UxthemeExtState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     match id {
         0u32 => .Some(query_theme_services().to_u64()) // #1 QueryThemeServices
         1u32 => .Some(i32_to_rax(open_theme_file(mut st, a.rcx, a.rdx, a.r8, a.r9, a.u32(4u64)))) // #2
@@ -124,7 +124,7 @@ priv fn dispatch_band_1(
     mut st: UxthemeExtState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     match id {
         49u32 => .Some(i32_to_rax(get_buffered_paint_bits(st, a.rcx, a.rdx, a.r8)))
         50u32 => .Some(get_buffered_paint_dc(st, a.rcx))
@@ -190,16 +190,28 @@ priv fn dispatch_band_1(
     }
 }
 
+/// Dispatch dense local slot `id` (`0..98`) using the active `UxthemeExtHost`
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_by_id_with_host_io(
+    mut st: UxthemeExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
+    if st.destroyed { return .None }
+    if id < 49u32 { return dispatch_band_0(mut st, id, a) }
+    if id < 98u32 { return dispatch_band_1(mut st, id, a) }
+    .None
+}
+
 /// Dispatch dense local slot `id` (`0..98`) using the active `UxthemeExtHost`.
 pub fn dispatch_by_id_with_host(
     mut st: UxthemeExtState,
     id: u32,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
-    if st.destroyed { return .None }
-    if id < 49u32 { return dispatch_band_0(mut st, id, a) }
-    if id < 98u32 { return dispatch_band_1(mut st, id, a) }
-    .None
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut st, id, a)
+    }
 }
 
 /// Dispatch dense local slot `id` (`0..98`) using fail-closed `UxthemeExtHost.Unavailable`.
@@ -214,14 +226,14 @@ pub fn dispatch_by_id(
 }
 
 /// Dispatch a VA relative to `(base, stride)` (or internal callback tokens)
-/// using the active `UxthemeExtHost`.
-pub fn dispatch_va_at_with_host(
+/// using the active `UxthemeExtHost` and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_at_with_host_io(
     mut st: UxthemeExtState,
     base: u64,
     stride: u64,
     va: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     if st.destroyed { return .None }
     if va == ANIMATION_TIMER_PROC_VA {
         animation_timer_proc(mut st, a.rcx, a.u32(1u64), a.r8, a.u32(3u64))
@@ -269,20 +281,32 @@ pub fn dispatch_va_at_with_host(
     }
     if va == INTERNAL_ANIMATION_DURATION_VA {
         let out_va = a.r8
-        if out_va == 0u64 || !is_accessible(out_va, 4u64, true) {
+        if !guest_out_u32(out_va, 0u32) {
             return .Some(i32_to_rax(E_POINTER))
         }
-        port_guest_mem.GuestMemSys.wr_u32(out_va, 0u32)
         return match animation_duration(a.i32(0u64), a.i32(1u64)) {
             .Some(ms) => {
-                port_guest_mem.GuestMemSys.wr_u32(out_va, ms)
-                .Some(i32_to_rax(S_OK))
+                if guest_out_u32(out_va, ms) { .Some(i32_to_rax(S_OK)) } else { .Some(i32_to_rax(E_POINTER)) }
             }
             .None => .Some(i32_to_rax(E_FAIL))
         }
     }
     let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
-    dispatch_by_id_with_host(mut st, id, a)
+    dispatch_by_id_with_host_io(mut st, id, a)
+}
+
+/// Dispatch a VA relative to `(base, stride)` (or internal callback tokens)
+/// using the active `UxthemeExtHost` and `win32_rt_base.GuestIo.Direct`.
+pub fn dispatch_va_at_with_host(
+    mut st: UxthemeExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut st, base, stride, va, a)
+    }
 }
 
 /// Dispatch a VA relative to `(base, stride)` using `UxthemeExtHost.Unavailable`.
@@ -299,13 +323,25 @@ pub fn dispatch_va_at(
 }
 
 /// Dispatch a default-band VA (`DISPATCH_BASE`, `DISPATCH_STRIDE`) using the
+/// active `UxthemeExtHost` and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_with_host_io(
+    mut st: UxthemeExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
+    dispatch_va_at_with_host_io(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch a default-band VA (`DISPATCH_BASE`, `DISPATCH_STRIDE`) using the
 /// active `UxthemeExtHost`.
 pub fn dispatch_va_with_host(
     mut st: UxthemeExtState,
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
-    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut st, va, a)
+    }
 }
 
 /// Dispatch a default-band VA using fail-closed `UxthemeExtHost.Unavailable`.

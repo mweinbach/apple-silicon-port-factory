@@ -101,7 +101,7 @@ priv struct PropSheetPageHead {
     pc_ref_parent: u64 = 0
 }
 
-priv fn read_psp_head(va: u64) -> PropSheetPageHead needs { port_guest_mem.GuestMemSys } {
+priv fn read_psp_head(va: u64) -> PropSheetPageHead needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     PropSheetPageHead {
         dw_size: rd_u32(va)
         dw_flags: rd_u32(va + 0x04u64)
@@ -154,7 +154,7 @@ priv struct SheetSession {
     error: u32
 }
 
-priv fn ps_read_wide_checked(ptr: u64, max_units: u64) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+priv fn ps_read_wide_checked(ptr: u64, max_units: u64) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if ptr <= 0xFFFFu64 { return .Err(ERROR_INVALID_PARAMETER) }
     let limit = Comctl32ExtHost.heap_alloc_size(ptr) ?? std.u64.MAX
     let checked = ptr
@@ -178,7 +178,7 @@ priv fn ps_read_wide_checked(ptr: u64, max_units: u64) -> Result<Vec<u16>, u32> 
     .Err(ERROR_INVALID_PARAMETER)
 }
 
-priv fn ps_read_ansi_checked(ptr: u64, max_bytes: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+priv fn ps_read_ansi_checked(ptr: u64, max_bytes: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if ptr <= 0xFFFFu64 { return .Err(ERROR_INVALID_PARAMETER) }
     let limit = Comctl32ExtHost.heap_alloc_size(ptr) ?? std.u64.MAX
     let checked = ptr
@@ -201,7 +201,7 @@ priv fn ps_read_ansi_checked(ptr: u64, max_bytes: u64) -> Result<Vec<u8>, u32> n
     .Err(ERROR_INVALID_PARAMETER)
 }
 
-priv fn ps_load_string_res(mut state: Comctl32ExtState, hinst: u64, id: u32) -> Option<str> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+priv fn ps_load_string_res(mut state: Comctl32ExtState, hinst: u64, id: u32) -> Option<str> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if id == 0u32 || id > 0xFFFFu32 { return .None }
     let saved = get_last_error()
     let buf_va = heap_alloc_zero(mut state, 1024u64)
@@ -242,7 +242,7 @@ priv fn ps_resolve_caption(
     psz_caption: u64,
     dw_flags: u32,
     unicode: bool,
-) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if psz_caption == 0u64 {
         return .Ok(ps_format_caption(.None, dw_flags))
     }
@@ -275,7 +275,7 @@ priv struct ProbeCursor {
     checked: u64
 }
 
-priv fn probe_new(base: u64, limit: Option<u64>) -> Result<ProbeCursor, u32> needs { Comctl32ExtHost } {
+priv fn probe_new(base: u64, limit: Option<u64>) -> Result<ProbeCursor, u32> needs { Comctl32ExtHost, win32_rt_base.GuestIo } {
     if base <= 0xFFFFu64 { return .Err(ERROR_INVALID_DATA) }
     if !can_read_guest(base, 1u64) { return .Err(ERROR_NOACCESS) }
     let eff = limit ?? std.u64.MAX
@@ -286,7 +286,7 @@ priv fn probe_new(base: u64, limit: Option<u64>) -> Result<ProbeCursor, u32> nee
     .Ok(ProbeCursor { base, off: 0u64, limit: eff, checked: 0u64 })
 }
 
-priv fn probe_check(mut c: ProbeCursor, need: u64) -> Result<(), u32> needs { Comctl32ExtHost } {
+priv fn probe_check(mut c: ProbeCursor, need: u64) -> Result<(), u32> needs { Comctl32ExtHost, win32_rt_base.GuestIo } {
     let .Some(end) = checked_add64(c.off, need) else { return .Err(ERROR_INVALID_DATA) }
     if end > c.limit { return .Err(ERROR_INVALID_DATA) }
     if end > c.checked {
@@ -301,33 +301,33 @@ priv fn probe_check(mut c: ProbeCursor, need: u64) -> Result<(), u32> needs { Co
     .Ok(())
 }
 
-priv fn probe_skip(mut c: ProbeCursor, bytes: u64) -> Result<(), u32> needs { Comctl32ExtHost } {
+priv fn probe_skip(mut c: ProbeCursor, bytes: u64) -> Result<(), u32> needs { Comctl32ExtHost, win32_rt_base.GuestIo } {
     if probe_check(mut c, bytes) is .Err(e) { return .Err(e) }
     c.off += bytes
     .Ok(())
 }
 
-priv fn probe_u16(mut c: ProbeCursor) -> Result<u16, u32> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+priv fn probe_u16(mut c: ProbeCursor) -> Result<u16, u32> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if probe_check(mut c, 2u64) is .Err(e) { return .Err(e) }
     let v = rd_u16(c.base + c.off)
     c.off += 2u64
     .Ok(v)
 }
 
-priv fn probe_u32(mut c: ProbeCursor) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+priv fn probe_u32(mut c: ProbeCursor) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if probe_check(mut c, 4u64) is .Err(e) { return .Err(e) }
     let v = rd_u32(c.base + c.off)
     c.off += 4u64
     .Ok(v)
 }
 
-priv fn probe_align_dword(mut c: ProbeCursor) -> Result<(), u32> needs { Comctl32ExtHost } {
+priv fn probe_align_dword(mut c: ProbeCursor) -> Result<(), u32> needs { Comctl32ExtHost, win32_rt_base.GuestIo } {
     let .Some(up) = checked_add64(c.off, 3u64) else { return .Err(ERROR_INVALID_DATA) }
     let aligned = up & (3u64 ^ std.u64.MAX)
     probe_skip(mut c, aligned - c.off)
 }
 
-priv fn probe_wide_z(mut c: ProbeCursor) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+priv fn probe_wide_z(mut c: ProbeCursor) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     let out: Vec<u16> = []
     for _ in 0u64..MAX_TEMPLATE_STR_LEN {
         let u = match probe_u16(mut c) {
@@ -340,7 +340,7 @@ priv fn probe_wide_z(mut c: ProbeCursor) -> Result<Vec<u16>, u32> needs { port_g
     .Err(ERROR_INVALID_DATA)
 }
 
-priv fn probe_skip_sz_or_ord(mut c: ProbeCursor) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+priv fn probe_skip_sz_or_ord(mut c: ProbeCursor) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     let first = match probe_u16(mut c) {
         .Ok(v) => v
         .Err(e) => return .Err(e)
@@ -372,7 +372,7 @@ priv struct NormalizedPageTemplate {
 priv fn parse_normalize_page_template(
     ptr: u64,
     limit: Option<u64>,
-) -> Result<NormalizedPageTemplate, u32> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> Result<NormalizedPageTemplate, u32> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     let cur = match probe_new(ptr, limit) {
         .Ok(c) => move c
         .Err(e) => return .Err(e)
@@ -465,7 +465,7 @@ priv fn parse_normalize_page_template(
 // HPROPSHEETPAGE lifecycle
 // ---------------------------------------------------------------------------
 
-priv fn alloc_ansi_z_in_heap(mut state: Comctl32ExtState, bytes: [u8]) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn alloc_ansi_z_in_heap(mut state: Comctl32ExtState, bytes: [u8]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let va = heap_alloc_zero(mut state, bytes.len() + 1u64)
     if va == 0u64 { return 0u64 }
     write_bytes_slice(va, bytes)
@@ -477,7 +477,7 @@ priv fn create_page_impl(
     mut state: Comctl32ExtState,
     psp_va: u64,
     unicode: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if psp_va == 0u64 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return 0u64
@@ -497,7 +497,11 @@ priv fn create_page_impl(
     }
     let raw_psp_va = heap_alloc_zero(mut state, dw_size)
     if raw_psp_va == 0u64 { return 0u64 }
-    port_guest_mem.GuestMemSys.copy(raw_psp_va, psp_va, dw_size)
+    if !guest_move_bytes(raw_psp_va, psp_va, dw_size) {
+        heap_free_ptr(mut state, raw_psp_va)
+        set_last_error(ERROR_NOACCESS)
+        return 0u64
+    }
     let head = read_psp_head(raw_psp_va)
     let title_va = 0u64
     let tmpl_va = 0u64
@@ -594,11 +598,11 @@ priv fn create_page_impl(
     tag_handle(PROPPAGE_HANDLE_TAG, raw)
 }
 
-pub fn create_property_sheet_page_a(mut state: Comctl32ExtState, psp_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+pub fn create_property_sheet_page_a(mut state: Comctl32ExtState, psp_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     create_page_impl(mut state, psp_va, false)
 }
 
-pub fn create_property_sheet_page_w(mut state: Comctl32ExtState, psp_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+pub fn create_property_sheet_page_w(mut state: Comctl32ExtState, psp_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     create_page_impl(mut state, psp_va, true)
 }
 
@@ -625,7 +629,7 @@ pub fn tab_ctrl_wndproc(
     msg: u32,
     wparam: u64,
     lparam: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if msg == TCM_GETITEMCOUNT { return 1u64 }
     if msg == TCM_GETCURSEL { return 0u64 }
     if msg == TCM_GETITEMA {
@@ -800,7 +804,7 @@ priv fn sheet_send_notify(
     sheet_hwnd: u64,
     code: u32,
     l_param: i64,
-) -> i64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     let .Some(idx) = find_sheet_by_token(state, tok) else { return 0i64 }
     let page_hwnd = state.active_sheets[idx].page_hwnd
     let unicode = state.active_sheets[idx].page_unicode
@@ -822,7 +826,7 @@ priv fn sheet_send_notify(
     res.cast_signed()
 }
 
-priv fn sheet_apply_page(mut state: Comctl32ExtState, tok: u64, sheet_hwnd: u64, is_ok: bool) -> bool needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+priv fn sheet_apply_page(mut state: Comctl32ExtState, tok: u64, sheet_hwnd: u64, is_ok: bool) -> bool needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if find_sheet_by_token(state, tok) is .Some(i) {
         if state.active_sheets[i].ended { return false }
     } else {
@@ -849,7 +853,7 @@ priv fn sheet_apply_page(mut state: Comctl32ExtState, tok: u64, sheet_hwnd: u64,
     true
 }
 
-priv fn sheet_cancel(mut state: Comctl32ExtState, tok: u64, sheet_hwnd: u64, from_close: bool) needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+priv fn sheet_cancel(mut state: Comctl32ExtState, tok: u64, sheet_hwnd: u64, from_close: bool) needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if find_sheet_by_token(state, tok) is .Some(i) {
         if state.active_sheets[i].ended { return }
     } else {
@@ -886,7 +890,7 @@ priv fn sheet_fail_init(mut state: Comctl32ExtState, tok: u64, hwnd: u64, err: u
     let _ = Comctl32ExtHost.end_dialog(hwnd, -1i64)
 }
 
-priv fn sheet_init_dialog(mut state: Comctl32ExtState, tok: u64, hwnd: u64) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+priv fn sheet_init_dialog(mut state: Comctl32ExtState, tok: u64, hwnd: u64) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     let .Some(i0) = find_sheet_by_token(state, tok) else { return 0u64 }
     state.active_sheets[i0].hwnd = hwnd
     let area0 = state.active_sheets[i0].page_area
@@ -992,7 +996,7 @@ pub fn sheet_dialog_proc(
     msg: u32,
     wparam: u64,
     lparam: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     let tok_opt: Option<u64> = if msg == WM_INITDIALOG {
         match find_sheet_by_token(state, lparam) {
             .Some(i) => if state.active_sheets[i].hwnd == 0u64 { .Some(lparam) } else { .None }
@@ -1159,7 +1163,7 @@ pub fn sheet_dialog_proc(
 // PropertySheetA / PropertySheetW
 // ---------------------------------------------------------------------------
 
-priv fn ps_load_page_template(head: PropSheetPageHead, unicode: bool) -> Result<NormalizedPageTemplate, u32> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+priv fn ps_load_page_template(head: PropSheetPageHead, unicode: bool) -> Result<NormalizedPageTemplate, u32> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if (head.dw_flags & PSP_DLGINDIRECT) != 0u32 {
         if head.psz_template == 0u64 { return .Err(ERROR_INVALID_DATA) }
         return parse_normalize_page_template(head.psz_template, .None)
@@ -1172,7 +1176,7 @@ priv fn ps_load_page_template(head: PropSheetPageHead, unicode: bool) -> Result<
     parse_normalize_page_template(ptr, .Some(sz))
 }
 
-priv fn ps_resolve_page_title(mut state: Comctl32ExtState, head: PropSheetPageHead, unicode: bool, fallback: str) -> str needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+priv fn ps_resolve_page_title(mut state: Comctl32ExtState, head: PropSheetPageHead, unicode: bool, fallback: str) -> str needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if (head.dw_flags & PSP_USETITLE) != 0u32 && head.psz_title != 0u64 {
         if head.psz_title <= 0xFFFFu64 {
             if ps_load_string_res(mut state, head.h_instance, head.psz_title.to_u32()) is .Some(s) {
@@ -1223,7 +1227,7 @@ priv fn property_sheet_impl(
     mut state: Comctl32ExtState,
     lppsh: u64,
     sheet_unicode: bool,
-) -> i64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if lppsh == 0u64 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return -1i64
@@ -1429,10 +1433,10 @@ priv fn property_sheet_impl(
     session_result
 }
 
-pub fn property_sheet_a(mut state: Comctl32ExtState, lppsh: u64) -> i64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+pub fn property_sheet_a(mut state: Comctl32ExtState, lppsh: u64) -> i64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     property_sheet_impl(mut state, lppsh, false)
 }
 
-pub fn property_sheet_w(mut state: Comctl32ExtState, lppsh: u64) -> i64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+pub fn property_sheet_w(mut state: Comctl32ExtState, lppsh: u64) -> i64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     property_sheet_impl(mut state, lppsh, true)
 }

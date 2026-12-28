@@ -80,7 +80,7 @@ priv fn on_context_destroy(
     mut st: Imm32ExtState,
     himc: u64,
     backing: InputBackingHandle,
-) needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     let .Some(ptr) = st.client_imc_by_himc.remove(himc) else { return }
     let .Some(slot) = st.client_imc_by_ptr.remove(ptr) else { return }
     slot.base_owned = false
@@ -109,7 +109,7 @@ priv fn ctx_selection_is_wide(st: Imm32ExtState, hkl_opt: Option<u64>) -> bool {
 pub fn imm_lock_client_imc(
     mut st: Imm32ExtState,
     himc: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     if st.destroyed || himc == 0u64 { return 0u64 }
     let .Some(b1) = lookup_ctx_backing(st, himc, false) else { return 0u64 }
     let h_input = b1.local_handle
@@ -229,7 +229,7 @@ pub fn imm_unlock_client_imc(
 // `IMEDPI` (`ImmLockImeDpi` / `ImmUnlockImeDpi`)
 // ---------------------------------------------------------------------------
 
-priv fn relink_ime_dpi_chain(st: Imm32ExtState) needs { port_guest_mem.GuestMemSys } {
+priv fn relink_ime_dpi_chain(st: Imm32ExtState) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let n = st.ime_dpi_order.len()
     for i in 0u64..n {
         let node = st.ime_dpi_order[i]
@@ -241,7 +241,7 @@ priv fn relink_ime_dpi_chain(st: Imm32ExtState) needs { port_guest_mem.GuestMemS
 priv fn unlink_ime_dpi(
     mut st: Imm32ExtState,
     addr: u64,
-) -> Option<ImeDpiSlot> needs { port_guest_mem.GuestMemSys } {
+) -> Option<ImeDpiSlot> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(slot) = st.ime_dpi_by_ptr.remove(addr) else { return .None }
     if st.ime_dpi_by_hkl.get_cloned(slot.hkl) == .Some(addr) {
         let _ = st.ime_dpi_by_hkl.remove(slot.hkl)
@@ -276,7 +276,7 @@ priv fn lock_dpi_for_provider(
     mut st: Imm32ExtState,
     hkl: u64,
     prov: ImeProvider,
-) -> u64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     let saved = get_last_error()
     let code_page = get_keyboard_layout_cp(low_u16(hkl))
     set_last_error(saved)
@@ -362,7 +362,7 @@ priv fn lock_dpi_for_provider(
 priv fn on_layout_unloaded(
     mut st: Imm32ExtState,
     hkl: u64,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(addr) = st.ime_dpi_by_hkl.get_cloned(hkl) else { return }
     let locked = if st.ime_dpi_by_ptr.get_cloned(addr) is .Some(s) { s.lock_count > 0u32 } else { false }
     if locked {
@@ -384,7 +384,7 @@ priv fn on_layout_unloaded(
 pub fn imm_lock_ime_dpi(
     mut st: Imm32ExtState,
     hkl: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     if hkl == 0u64 || is_legacy_disabled(st) { return 0u64 }
     let .Some((norm, prov)) = loaded_provider(st, hkl) else { return 0u64 }
     lock_dpi_for_provider(mut st, norm, prov)
@@ -394,7 +394,7 @@ pub fn imm_lock_ime_dpi(
 pub fn imm_unlock_ime_dpi(
     mut st: Imm32ExtState,
     ime_dpi: u64,
-) needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     if ime_dpi == 0u64 { return }
     let .Some(slot) = st.ime_dpi_by_ptr.remove(ime_dpi) else { return }
     if slot.lock_count == 0u32 {

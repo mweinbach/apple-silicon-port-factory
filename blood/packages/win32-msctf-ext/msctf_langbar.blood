@@ -31,7 +31,7 @@ priv fn langbar_state_addref(mut s: MsctfExtState, id: u32) {
 priv fn langbar_conn_disconnect(
     mut s: MsctfExtState,
     conn: LangBarConnRec,
-) -> (i32, LangBarConnRec) needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+) -> (i32, LangBarConnRec) needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     let out = conn
     let .Some(sc) = out.source_cookie else { return (CONNECT_E_NOCONNECTION, out) }
     let hr = com_call_slot(mut s, out.source_va, 4u64, sc.to_u64(), 0u64, 0u64)
@@ -44,7 +44,7 @@ priv fn langbar_conn_disconnect(
 priv fn langbar_conn_drop(
     mut s: MsctfExtState,
     conn: LangBarConnRec,
-) needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+) needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     let cur = conn
     if cur.source_cookie.is_some() {
         let r = langbar_conn_disconnect(mut s, cur)
@@ -56,7 +56,7 @@ priv fn langbar_conn_drop(
 priv fn langbar_state_release(
     mut s: MsctfExtState,
     id: u32,
-) needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+) needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     let .Some(rec) = s.langbar_states.remove(id) else { return }
     if rec.refs > 1u32 {
         rec.refs -= 1u32
@@ -86,7 +86,7 @@ priv fn lbi_resolve_state(s: MsctfExtState, this_va: u64) -> Result<u32, i32> ne
 priv fn lbi_read_item_info(
     mut s: MsctfExtState,
     raw_va: u64,
-) -> Result<[u8; 104], i32> needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+) -> Result<[u8; 104], i32> needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     if !valid_interface(raw_va, 5u32) { return .Err(E_INVALIDARG) }
     let tmp = alloc_guest_obj(mut s, TF_LANGBARITEMINFO_SIZE)
     if tmp == 0u64 { return .Err(E_OUTOFMEMORY) }
@@ -115,7 +115,7 @@ priv fn lbi_info_guid(buf: [u8; 104]) -> port_bytes.Guid {
 priv fn lbi_read_item_status(
     mut s: MsctfExtState,
     raw_va: u64,
-) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     let tmp = alloc_guest_obj(mut s, 4u64)
     if tmp == 0u64 { return .Err(E_OUTOFMEMORY) }
     let hr = com_call_slot(mut s, raw_va, 4u64, tmp, 0u64, 0u64)
@@ -152,7 +152,7 @@ priv fn lbi_advise_one(
     mut s: MsctfExtState,
     item: LangBarItemRec,
     sink_va: u64,
-) -> Result<LangBarConnRec, i32> needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+) -> Result<LangBarConnRec, i32> needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     let qr = com_call_qi(mut s, item.raw_va, IID_ITFSOURCE)
     if qr.0 < 0i32 || qr.1 == 0u64 { return .Err(CONNECT_E_CANNOTCONNECT) }
     let source_va = qr.1
@@ -179,7 +179,7 @@ priv fn lbi_advise_batch(
     sinks: [u64],
     ids: [port_bytes.Guid],
     cookies_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     let n = sinks.len()
     for i in 0u64..n {
         let _ = guest_wr_u32(cookies_va + i * 4u64, TF_INVALID_COOKIE)
@@ -239,7 +239,7 @@ priv fn lbi_unadvise_batch(
     mut s: MsctfExtState,
     lb_id: u32,
     cookies: [u32],
-) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     let .Some(rec) = s.langbar_states.remove(lb_id) else { return E_UNEXPECTED }
     let unique: Set<u32> = Set.new()
     for i in 0u64..cookies.len() {
@@ -283,7 +283,7 @@ priv fn lbi_dispatch(
     mut s: MsctfExtState,
     tid: u32,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     if tid == VT_LBI_ENUM {
         if !valid_output(a.rdx, 8u64) { return E_INVALIDARG }
         write_null_out(a.rdx)

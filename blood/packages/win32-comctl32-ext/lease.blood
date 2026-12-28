@@ -53,6 +53,7 @@ priv fn def_subclass_proc_unlocked(
     port_guest_mem.GuestMemSys,
     Comctl32ExtHost,
     Comctl32ExtStateLease,
+    win32_rt_base.GuestIo,
 } {
     if hwnd == 0u64 { return .Handled(0u64) }
     let .Some(state) = Comctl32ExtStateLease.take() else { return .StateUnavailable }
@@ -150,6 +151,7 @@ priv fn dispatch_subclass_message_unlocked(
     port_guest_mem.GuestMemSys,
     Comctl32ExtHost,
     Comctl32ExtStateLease,
+    win32_rt_base.GuestIo,
 } {
     if hwnd == 0u64 { return .Handled(0u64) }
     let .Some(state) = Comctl32ExtStateLease.take() else { return .StateUnavailable }
@@ -215,14 +217,16 @@ priv fn dispatch_subclass_message_unlocked(
 }
 
 /// Dispatch window subclass callback entry points without holding
-/// `Comctl32ExtState` across guest callbacks.
-pub fn try_dispatch_unlocked(
+/// `Comctl32ExtState` across guest callbacks, routing caller-buffer access
+/// through `win32_rt_base.GuestIo`.
+pub fn try_dispatch_unlocked_io(
     va: u64,
     a: Win64Args,
 ) -> Comctl32ExtUnlockedResult needs {
     port_guest_mem.GuestMemSys,
     Comctl32ExtHost,
     Comctl32ExtStateLease,
+    win32_rt_base.GuestIo,
 } {
     if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
         if id == 48u32 {
@@ -244,4 +248,18 @@ pub fn try_dispatch_unlocked(
         }
     }
     .Fallback
+}
+
+/// Dispatch unlocked `win32_comctl32_ext` entry points under `win32_rt_base.GuestIo.Direct`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> Comctl32ExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys,
+    Comctl32ExtHost,
+    Comctl32ExtStateLease,
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
+    }
 }

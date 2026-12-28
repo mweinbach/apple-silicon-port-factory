@@ -679,7 +679,7 @@ priv fn image_tile(img: ThemeImage, x: i32, y: i32, flags: u32) -> Result<[u8; 4
     image_source(img, x % fw, y % fh, flags)
 }
 
-priv fn create_topdown_dib(dc: u64, width: i32, height: i32, bgra_bytes: [u8]) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+priv fn create_topdown_dib(dc: u64, width: i32, height: i32, bgra_bytes: [u8]) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     if width <= 0i32 || height <= 0i32 { return .Err(HR_BAD_FORMAT) }
     let pixels = width.to_i64() * height.to_i64()
     if pixels > 16i64 * 1024i64 * 1024i64 { return .Err(E_OUTOFMEMORY) }
@@ -687,8 +687,7 @@ priv fn create_topdown_dib(dc: u64, width: i32, height: i32, bgra_bytes: [u8]) -
     if dib.hbitmap == 0u64 { return .Err(E_FAIL) }
     let wrote = if !UxthemeExtHost.gdi_write_bitmap_bytes(dib.hbitmap, bgra_bytes) {
         if dib.bits_va != 0u64 && is_accessible(dib.bits_va, bgra_bytes.len(), true) {
-            port_guest_mem.GuestMemSys.write_from(dib.bits_va, bgra_bytes, bgra_bytes.len())
-            true
+            win32_rt_base.write_bytes_io(dib.bits_va, bgra_bytes)
         } else {
             false
         }
@@ -702,7 +701,7 @@ priv fn create_topdown_dib(dc: u64, width: i32, height: i32, bgra_bytes: [u8]) -
     .Ok(dib.hbitmap)
 }
 
-priv fn overlay_bgra(dc: u64, rect: Rect, bgra_bytes: [u8]) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+priv fn overlay_bgra(dc: u64, rect: Rect, bgra_bytes: [u8]) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     let (width, height) = match rect_size(rect) { .Ok(s) => s, .Err(hr) => return .Err(hr) }
     let hbm = match create_topdown_dib(dc, width, height, bgra_bytes) {
         .Ok(h) => h
@@ -729,7 +728,7 @@ priv fn image_paint(
     bounds: Rect,
     flags: u32,
     glyph: bool,
-) -> Result<Rect, i32> needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> Result<Rect, i32> needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     let layout = match image_layout(st, img, p, bounds, glyph) { .Ok(l) => l, .Err(hr) => return .Err(hr) }
     let (width, height) = match rect_size(layout.rect) { .Ok(s) => s, .Err(hr) => return .Err(hr) }
     if width == 0i32 || height == 0i32 { return .Ok(layout.rect) }
@@ -807,7 +806,7 @@ priv fn image_region(st: UxthemeExtState, img: ThemeImage, p: PartCtx, rect: Rec
     if rgn == 0u64 { .Err(E_FAIL) } else { .Ok(rgn) }
 }
 
-priv fn image_strip(img: ThemeImage) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+priv fn image_strip(img: ThemeImage) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     let w = img.bitmap.width
     let h = img.bitmap.height
     if w <= 0i32 || h <= 0i32 { return .Err(HR_BAD_FORMAT) }
@@ -852,7 +851,7 @@ pub fn get_theme_bitmap(
     prop: i32,
     flags: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     let (sid, class_key, dpi, force_rect) = match class_meta(st, theme) {
         .Ok(m) => move m
         .Err(_) => return E_HANDLE

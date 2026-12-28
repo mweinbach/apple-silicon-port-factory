@@ -44,7 +44,7 @@ pub fn imm_get_ime_info_ex(
     out_va: u64,
     search_type: u32,
     key_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || key_va == 0u64 || !is_accessible(out_va, IMEINFOEX_SIZE, true) {
         return WIN32_FALSE
     }
@@ -83,7 +83,7 @@ pub fn imm_load_layout(
     st: Imm32ExtState,
     hkl: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     if hkl == 0u64 || !is_accessible_nonnull(out_va, IMEINFOEX_SIZE, true) {
         return WIN32_FALSE
     }
@@ -133,7 +133,7 @@ pub fn imm_set_active_context_console_ime(
     mut st: Imm32ExtState,
     hwnd: u64,
     flag: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     let himc = imm_get_context_core(mut st, hwnd)
     if himc == 0u64 { return WIN32_FALSE }
     let ok = imm_set_active_context(mut st, hwnd, himc, flag)
@@ -147,7 +147,7 @@ pub fn imm_system_handler(
     himc: u64,
     wp: u64,
     lp: i64,
-) -> i64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> i64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     if wp == IMS_SENDNOTIFICATION {
         let cur_tid = current_tid_u32()
         let tid = if lp != 0i64 { std.u32.MAX } else { cur_tid }
@@ -189,7 +189,7 @@ priv fn serialize_ime_menu_into_view(
     mut st: Imm32ExtState,
     himc: u64,
     base: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     if !is_accessible_nonnull(base, IMEMENUINFO_HEADER_SIZE, true) { return false }
     let .Some(dw_version) = guest_rd_u32(base) else { return false }
     let .Some(dw_buf_size) = guest_rd_u32(base + 4u64) else { return false }
@@ -256,7 +256,7 @@ priv fn serialize_ime_menu_into_view(
 pub fn imm_put_ime_menu_items_into_mapped_file(
     mut st: Imm32ExtState,
     himc: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     if himc == 0u64 || context_owner(st, himc) != .Some(current_tid_u32()) {
         set_last_error(ERROR_INVALID_HANDLE)
         return WIN32_FALSE

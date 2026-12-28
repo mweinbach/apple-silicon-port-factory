@@ -13,7 +13,7 @@ namespace win32_msctf_ext
 // `ITfRange` (25 slots)
 // ---------------------------------------------------------------------------
 
-priv fn new_range_obj(mut s: MsctfExtState, ctx_id: u32, gs: i32, ge: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn new_range_obj(mut s: MsctfExtState, ctx_id: u32, gs: i32, ge: i32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let vtbl = ensure_vtbl_tf_range(mut s)
     let id = alloc_id(mut s)
     let va = alloc_single_com(mut s, CK_RANGE, id, vtbl)
@@ -27,7 +27,7 @@ priv fn range_dispatch(
     mut s: MsctfExtState,
     tid: u32,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let this_va = a.rcx
     let ec = low_u32(a.rdx)
     match tid {
@@ -128,7 +128,7 @@ priv fn prop_data_addref(mut s: MsctfExtState, id: u32) {
     }
 }
 
-priv fn prop_data_release(mut s: MsctfExtState, id: u32) needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+priv fn prop_data_release(mut s: MsctfExtState, id: u32) needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     let .Some(r) = s.prop_datas.remove(id) else { return }
     if r.refs > 1u32 {
         s.prop_datas.insert(id, PropDataRec { refs: r.refs - 1u32, guid_type: r.guid_type, value: r.value })
@@ -148,7 +148,7 @@ priv fn prop_data_has_value(mut s: MsctfExtState, data_id: u32, application: boo
     !var_is_empty(r.value)
 }
 
-priv fn prop_data_snapshot(mut s: MsctfExtState, data_id: u32, application: bool, ctx_id: u32) -> RawVariant needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+priv fn prop_data_snapshot(mut s: MsctfExtState, data_id: u32, application: bool, ctx_id: u32) -> RawVariant needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     let .Some(r) = s.prop_datas.lookup(data_id) else { return RawVariant.empty() }
     if application && r.guid_type == GUID_PROP_INPUTSCOPE {
         if ctx_input_scope_window(s, ctx_id) is .Some(hw) {
@@ -159,7 +159,7 @@ priv fn prop_data_snapshot(mut s: MsctfExtState, data_id: u32, application: bool
     var_dup_payload(mut s, r.value)
 }
 
-priv fn prop_data_replace(mut s: MsctfExtState, data_id: u32, new_val: RawVariant) needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+priv fn prop_data_replace(mut s: MsctfExtState, data_id: u32, new_val: RawVariant) needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     let .Some(r) = s.prop_datas.lookup(data_id) else {
         var_release(mut s, new_val)
         return
@@ -174,7 +174,7 @@ priv fn new_property_obj(
     data_id: u32,
     ctx_id: u32,
     read_only: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let vtbl = ensure_vtbl_tf_prop(mut s)
     let id = alloc_id(mut s)
     let va = alloc_single_com(mut s, CK_PROPERTY, id, vtbl)
@@ -190,7 +190,7 @@ priv fn new_tracked_property_obj(
     move prop_ids: Vec<u32>,
     first_app: u64,
     ctx_id: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let vtbl = ensure_vtbl_tf_prop(mut s)
     let id = alloc_id(mut s)
     let va = alloc_single_com(mut s, CK_TRACKED_PROPERTY, id, vtbl)
@@ -206,7 +206,7 @@ priv fn check_property_read(
     ctx_id: u32,
     ec: u32,
     range_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     let .Some(ctx) = s.contexts.remove(ctx_id) else { return TF_E_DISCONNECTED }
     let ok_ec = ec != TF_INVALID_EDIT_COOKIE && (ec == ctx.text_store_cookie || ec == ctx.active_edit_cookie)
     let expected = ctx.base_va
@@ -234,7 +234,7 @@ priv fn property_ranges(
     present: bool,
     target_va: u64,
     pp_enum: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     let items: Vec<u64> = Vec.new()
     if target_va != 0u64 {
         let tmp = alloc_guest_obj(mut s, 8u64)
@@ -261,7 +261,7 @@ priv fn prop_dispatch(
     mut s: MsctfExtState,
     tid: u32,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     let .Some(slot) = s.com_by_va.lookup(a.rcx) else { return E_INVALIDARG }
     if slot.kind == CK_TRACKED_PROPERTY {
         return tracked_prop_dispatch(mut s, slot.id, tid, a)
@@ -349,7 +349,7 @@ priv fn tracked_prop_dispatch(
     id: u32,
     tid: u32,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     if tid == VT_PROP_GET_TYPE {
         if !valid_output(a.rdx, GUID_SIZE) { return E_INVALIDARG }
         guest_wr_guid(a.rdx, GUID_NULL)

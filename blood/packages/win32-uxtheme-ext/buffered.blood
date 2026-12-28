@@ -41,7 +41,7 @@ priv fn drop_pending_anim(p: PendingAnim) needs { UxthemeExtHost } {
     drop_paint_buffer(p.to)
 }
 
-priv fn read_paint_options(raw_va: u64, rect: Rect, format: u32) -> Result<PaintOptions, u32> needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+priv fn read_paint_options(raw_va: u64, rect: Rect, format: u32) -> Result<PaintOptions, u32> needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     if raw_va == 0u64 { return .Ok(PaintOptions {}) }
     let .Some(cb) = guest_in_u32(raw_va) else { return .Err(ERROR_INVALID_PARAMETER) }
     if cb != 24u32 { return .Err(ERROR_INVALID_PARAMETER) }
@@ -193,7 +193,7 @@ priv fn paint_buffer_selected(buf: PaintBuffer) -> bool needs { UxthemeExtHost }
     UxthemeExtHost.gdi_get_current_object(buf.dc, OBJ_BITMAP) == buf.bitmap
 }
 
-priv fn paint_buffer_change_pixels(buf: PaintBuffer, area_va: u64, has_alpha: bool, alpha_val: u8) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+priv fn paint_buffer_change_pixels(buf: PaintBuffer, area_va: u64, has_alpha: bool, alpha_val: u8) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     if !paint_buffer_selected(buf) || (has_alpha && buf.format == BPBF_TOPDOWNMONODIB) {
         return E_FAIL
     }
@@ -321,7 +321,7 @@ pub fn begin_buffered_paint(
     format: u32,
     params_va: u64,
     out_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     if !guest_out_u64(out_va, 0u64) {
         set_last_error(ERROR_INVALID_PARAMETER)
         return 0u64
@@ -390,7 +390,7 @@ pub fn end_buffered_paint(
 /// `BufferedPaintClear(HPAINTBUFFER, const RECT *) -> HRESULT`.
 pub fn buffered_paint_clear(
     st: UxthemeExtState, handle: u64, area_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     let .Some(buf) = find_thread_paint_buffer(st, handle) else { return E_FAIL }
     paint_buffer_change_pixels(buf, area_va, false, 0u8)
 }
@@ -398,7 +398,7 @@ pub fn buffered_paint_clear(
 /// `BufferedPaintSetAlpha(HPAINTBUFFER, const RECT *, BYTE) -> HRESULT`.
 pub fn buffered_paint_set_alpha(
     st: UxthemeExtState, handle: u64, area_va: u64, alpha: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     let .Some(buf) = find_thread_paint_buffer(st, handle) else { return E_FAIL }
     paint_buffer_change_pixels(buf, area_va, true, (alpha & 0xFFu32).to_u8())
 }
@@ -406,7 +406,7 @@ pub fn buffered_paint_set_alpha(
 /// `GetBufferedPaintBits(HPAINTBUFFER, RGBQUAD **, int *) -> HRESULT`.
 pub fn get_buffered_paint_bits(
     st: UxthemeExtState, handle: u64, bits_va: u64, width_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     if !is_accessible(bits_va, 8u64, true) || !is_accessible(width_va, 4u64, true) { return E_POINTER }
     let .Some(buf) = find_thread_paint_buffer(st, handle) else { return E_FAIL }
     if buf.bits_va == 0u64 || !paint_buffer_selected(buf) { return E_FAIL }
@@ -430,7 +430,7 @@ pub fn get_buffered_paint_target_dc(st: UxthemeExtState, handle: u64) -> u64 nee
 /// `GetBufferedPaintTargetRect(HPAINTBUFFER, RECT *) -> HRESULT`.
 pub fn get_buffered_paint_target_rect(
     st: UxthemeExtState, handle: u64, out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     if !is_accessible(out_va, 16u64, true) { return E_POINTER }
     let .Some(buf) = find_thread_paint_buffer(st, handle) else { return E_FAIL }
     if guest_out_rect(out_va, buf.rect) { S_OK } else { E_POINTER }
@@ -585,7 +585,7 @@ pub fn begin_buffered_animation(
     anim_va: u64,
     from_dc_va: u64,
     to_dc_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     let vf = guest_out_u64(from_dc_va, 0u64)
     let vt = guest_out_u64(to_dc_va, 0u64)
     if !vf || !vt || from_dc_va == to_dc_va {

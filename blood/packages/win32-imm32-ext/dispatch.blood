@@ -13,7 +13,7 @@ priv fn dispatch_band_0(
     mut st: Imm32ExtState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     match id {
         0u32 => {
             ctf_imm_app_compat_enable_ime_on_protected_code()
@@ -93,7 +93,7 @@ priv fn dispatch_band_1(
     mut st: Imm32ExtState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     match id {
         55u32 => .Some(i32_to_rax(imm_get_ime_info_ex(st, a.rcx, a.u32(1u64), a.r8)))
         56u32 => .Some(imm_get_ime_menu_items_a(mut st, a.rcx, a.u32(1u64), a.u32(2u64), a.r9, a.arg(4u64), a.u32(5u64)).to_u64())
@@ -159,16 +159,28 @@ priv fn dispatch_band_1(
     }
 }
 
+/// Dispatch local slot `id` (`0..109`) using the active `Imm32ExtHost` and
+/// `win32_rt_base.GuestIo`.
+pub fn dispatch_by_id_with_host_io(
+    mut st: Imm32ExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
+    if st.destroyed { return .None }
+    if id < 55u32 { return dispatch_band_0(mut st, id, a) }
+    if id < 109u32 { return dispatch_band_1(mut st, id, a) }
+    .None
+}
+
 /// Dispatch local slot `id` (`0..109`) using the active `Imm32ExtHost`.
 pub fn dispatch_by_id_with_host(
     mut st: Imm32ExtState,
     id: u32,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
-    if st.destroyed { return .None }
-    if id < 55u32 { return dispatch_band_0(mut st, id, a) }
-    if id < 109u32 { return dispatch_band_1(mut st, id, a) }
-    .None
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut st, id, a)
+    }
 }
 
 /// Dispatch local slot `id` (`0..109`) using `Imm32ExtHost.Unavailable`.
@@ -186,7 +198,7 @@ priv fn dispatch_core_bridge(
     mut st: Imm32ExtState,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     match slot {
         0u32 => .Some(imm_get_context_core(mut st, a.rcx))
         1u32 => .Some(i32_to_rax(imm_release_context_core(mut st, a.rcx, a.rdx)))
@@ -215,14 +227,14 @@ priv fn dispatch_core_bridge(
 }
 
 /// Dispatch a synthetic VA relative to `(base, stride)` (or internal slot `0x69`
-/// tokens) using the active `Imm32ExtHost`.
-pub fn dispatch_va_with_host(
+/// tokens) using the active `Imm32ExtHost` and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_with_host_io(
     mut st: Imm32ExtState,
     base: u64,
     stride: u64,
     va: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     if st.destroyed { return .None }
     if va == SOFT_KBD_WNDPROC_VA {
         return .Some(i64_to_rax(soft_keyboard_wndproc(mut st, a.rcx, a.u32(1u64), a.r8, a.i64(3u64))))
@@ -234,7 +246,21 @@ pub fn dispatch_va_with_host(
         return dispatch_core_bridge(mut st, slot, a)
     }
     let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
-    dispatch_by_id_with_host(mut st, id, a)
+    dispatch_by_id_with_host_io(mut st, id, a)
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` (or internal slot `0x69`
+/// tokens) using the active `Imm32ExtHost`.
+pub fn dispatch_va_with_host(
+    mut st: Imm32ExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut st, base, stride, va, a)
+    }
 }
 
 /// Dispatch a synthetic VA relative to `(base, stride)` (or `SOFT_KBD_WNDPROC_VA`)
@@ -251,13 +277,25 @@ pub fn dispatch_va(
     }
 }
 
+/// Dispatch a default-band token using the active `Imm32ExtHost` and
+/// `win32_rt_base.GuestIo`.
+pub fn dispatch_token_with_host_io(
+    mut st: Imm32ExtState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
+    dispatch_va_with_host_io(mut st, DISPATCH_BASE, DISPATCH_STRIDE, token, a)
+}
+
 /// Dispatch a default-band token using the active `Imm32ExtHost`.
 pub fn dispatch_token_with_host(
     mut st: Imm32ExtState,
     token: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
-    dispatch_va_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, token, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_token_with_host_io(mut st, token, a)
+    }
 }
 
 /// Dispatch a default-band token using `Imm32ExtHost.Unavailable`.

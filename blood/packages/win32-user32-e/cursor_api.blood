@@ -89,7 +89,10 @@ priv fn read_resource_bytes(
     if src_va == 0u64 || count == 0u64 || count > MAX_RESOURCE_BYTES {
         return .None
     }
-    if !valid_buffer(src_va, count, false) { return .None }
+    if !valid_host_readable(src_va, count) { return .None }
+    if User32EHost.heap_size(src_va) is .Some(n) {
+        if n < count { return .None }
+    }
     pe_rd_bytes(src_va, count)
 }
 
@@ -105,7 +108,7 @@ priv fn make_module_origin(module: u64, resource: IconResId) -> IconOrigin needs
 priv fn bitmap_dims(
     mut state: User32EState,
     bitmap: u64,
-) -> Option<(u64, u64, u16)> needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> Option<(u64, u64, u16)> needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     if to_u32(gdi1(.GetObjectType, bitmap)) != OBJ_BITMAP { return .None }
     let bm_va = scratch_alloc(mut state, 32u64, true)
     if bm_va == 0u64 { return .None }
@@ -122,7 +125,7 @@ priv fn copy_bitmap_bytes(
     mut state: User32EState,
     bitmap: u64,
     size: u64,
-) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     if size == 0u64 || size > 0x7FFF_FFFFu64 { return .None }
     let buf_va = scratch_alloc(mut state, size, true)
     if buf_va == 0u64 { return .None }
@@ -137,7 +140,7 @@ priv fn create_icon_color_dib(
     w: u32,
     h: u32,
     bgra: [u8],
-) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     let bmi_va = scratch_alloc(mut state, 48u64, true)
     if bmi_va == 0u64 { return 0u64 }
     let _ = wr_u32(bmi_va, 40u32)
@@ -160,7 +163,7 @@ priv fn create_icon_color_dib(
 priv fn decode_bitmaps(
     mut state: User32EState,
     info: IconInfo,
-) -> Option<IconData> needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> Option<IconData> needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     let (mw, mh, mask_depth) = bitmap_dims(mut state, info.hbm_mask)?
     if mask_depth != 1u16 { return .None }
     let mask_stride = div_ceil_16_bytes(mw)
@@ -240,7 +243,7 @@ priv fn decode_bitmaps(
 priv fn create_from_bitmaps(
     mut state: User32EState,
     info: IconInfo,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     let data = decode_bitmaps(mut state, info)?
     .Some(install_image(mut state, move data))
 }
@@ -309,7 +312,7 @@ priv fn from_resource_impl(
 pub fn get_icon_info_impl(
     mut state: User32EState,
     hicon: u64,
-) -> Option<IconInfo> needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> Option<IconInfo> needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     if hicon == 0u64 {
         set_last_error(ERR_INVALID_PARAMETER)
         return .None
@@ -430,7 +433,7 @@ priv fn load_cursor_impl(
     cx: i32,
     cy: i32,
     flags: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     let .Some(res_id) = icon_res_id(name_va, ansi) else {
         set_last_error(ERR_INVALID_PARAMETER)
         return 0u64
@@ -501,7 +504,7 @@ priv fn load_icon_impl(
     cx: i32,
     cy: i32,
     flags: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     let .Some(res_id) = icon_res_id(name_va, ansi) else {
         set_last_error(ERR_INVALID_PARAMETER)
         return 0u64
@@ -595,7 +598,7 @@ priv fn load_bitmap_impl(
     inst: u64,
     name_va: u64,
     ansi: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     let .Some(res_id) = icon_res_id(name_va, ansi) else {
         set_last_error(ERR_INVALID_PARAMETER)
         return 0u64
@@ -628,12 +631,31 @@ priv fn load_bitmap_impl(
 // Public Win32 cursor/icon exports
 // ---------------------------------------------------------------------------
 
+pub fn fn_load_cursor_a_io(
+    mut state: User32EState,
+    inst: u64,
+    name_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
+    load_cursor_impl(mut state, inst, name_va, true, 32i32, 32i32, LR_DEFAULTSIZE | LR_SHARED)
+}
+
 pub fn fn_load_cursor_a(
     mut state: User32EState,
     inst: u64,
     name_va: u64,
 ) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
-    load_cursor_impl(mut state, inst, name_va, true, 32i32, 32i32, LR_DEFAULTSIZE | LR_SHARED)
+    provide { win32_rt_base.GuestIo.Direct } {
+        fn_load_cursor_a_io(mut state, inst, name_va)
+    }
+}
+
+pub fn fn_load_icon_a_io(
+    mut state: User32EState,
+    inst: u64,
+    name_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
+    let flags = load_icon_flags(inst)
+    load_icon_impl(mut state, inst, name_va, true, 32i32, 32i32, flags)
 }
 
 pub fn fn_load_icon_a(
@@ -641,11 +663,12 @@ pub fn fn_load_icon_a(
     inst: u64,
     name_va: u64,
 ) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
-    let flags = load_icon_flags(inst)
-    load_icon_impl(mut state, inst, name_va, true, 32i32, 32i32, flags)
+    provide { win32_rt_base.GuestIo.Direct } {
+        fn_load_icon_a_io(mut state, inst, name_va)
+    }
 }
 
-pub fn fn_create_cursor(
+pub fn fn_create_cursor_io(
     mut state: User32EState,
     _inst: u64,
     x_hot: i32,
@@ -654,7 +677,7 @@ pub fn fn_create_cursor(
     h: i32,
     and_va: u64,
     xor_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     if w < 1i32 || w > 4096i32 || h < 1i32 || h > 4096i32 {
         set_last_error(ERR_INVALID_PARAMETER)
         return 0u64
@@ -691,11 +714,26 @@ pub fn fn_create_cursor(
     }
 }
 
-pub fn fn_get_icon_info(
+pub fn fn_create_cursor(
+    mut state: User32EState,
+    inst: u64,
+    x_hot: i32,
+    y_hot: i32,
+    w: i32,
+    h: i32,
+    and_va: u64,
+    xor_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        fn_create_cursor_io(mut state, inst, x_hot, y_hot, w, h, and_va, xor_va)
+    }
+}
+
+pub fn fn_get_icon_info_io(
     mut state: User32EState,
     handle: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !valid_buffer(out_va, ICONINFO_SIZE, true) {
         set_last_error(ERR_INVALID_PARAMETER)
         return WIN_FALSE
@@ -710,6 +748,16 @@ pub fn fn_get_icon_info(
     WIN_TRUE
 }
 
+pub fn fn_get_icon_info(
+    mut state: User32EState,
+    handle: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        fn_get_icon_info_io(mut state, handle, out_va)
+    }
+}
+
 pub fn has_private_cursors_or_icons(state: User32EState) -> bool {
     for k in state.icons.keys_view() {
         if state.icons.get_view(k) is .Some(ic) && !ic.shared { return true }
@@ -721,7 +769,7 @@ pub fn fn_load_cursor_w(
     mut state: User32EState,
     inst: u64,
     name_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     load_cursor_impl(mut state, inst, name_va, false, 32i32, 32i32, LR_DEFAULTSIZE | LR_SHARED)
 }
 
@@ -729,7 +777,7 @@ pub fn fn_load_icon_w(
     mut state: User32EState,
     inst: u64,
     name_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     let flags = load_icon_flags(inst)
     load_icon_impl(mut state, inst, name_va, false, 32i32, 32i32, flags)
 }
@@ -738,7 +786,7 @@ pub fn fn_load_bitmap_a(
     mut state: User32EState,
     inst: u64,
     name_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     load_bitmap_impl(mut state, inst, name_va, true)
 }
 
@@ -746,14 +794,14 @@ pub fn fn_load_bitmap_w(
     mut state: User32EState,
     inst: u64,
     name_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     load_bitmap_impl(mut state, inst, name_va, false)
 }
 
 pub fn fn_create_icon_indirect(
     mut state: User32EState,
     info_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     if !valid_accessible(info_va, ICONINFO_SIZE, false) {
         set_last_error(ERR_INVALID_PARAMETER)
         return 0u64
@@ -782,7 +830,7 @@ pub fn fn_create_icon(
     bpp: u8,
     and_va: u64,
     xor_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     if w < 1i32 || w > 4096i32 || h < 1i32 || h > 4096i32 || planes != 1u8
         || (bpp != 1u8 && bpp != 8u8 && bpp != 16u8 && bpp != 24u8 && bpp != 32u8)
     {
@@ -854,7 +902,7 @@ pub fn fn_create_icon_from_resource(
 pub fn fn_copy_icon(
     mut state: User32EState,
     hicon: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     if hicon == 0u64 {
         set_last_error(ERR_INVALID_CURSOR_HANDLE)
         return 0u64
@@ -947,7 +995,7 @@ priv fn icon_info_ex_impl(
     handle: u64,
     out_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     let size = if wide { ICONINFOEXW_SIZE } else { ICONINFOEXA_SIZE }
     if out_va == 0u64
         || !valid_accessible(out_va, 4u64, false)
@@ -1007,7 +1055,7 @@ pub fn fn_get_icon_info_ex_a(
     mut state: User32EState,
     handle: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     icon_info_ex_impl(mut state, handle, out_va, false)
 }
 
@@ -1015,7 +1063,7 @@ pub fn fn_get_icon_info_ex_w(
     mut state: User32EState,
     handle: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     icon_info_ex_impl(mut state, handle, out_va, true)
 }
 
@@ -1049,7 +1097,7 @@ pub fn fn_get_cursor_frame_info(
     step: u32,
     rate_va: u64,
     steps_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     if !valid_buffer(rate_va, 4u64, true) || !valid_buffer(steps_va, 4u64, true) {
         return 0u64
     }
@@ -1072,7 +1120,7 @@ pub fn fn_get_cursor_frame_info(
 pub fn fn_get_physical_cursor_pos(
     state: User32EState,
     pt_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     if pt_va == 0u64 || !valid_buffer(pt_va, 8u64, true) {
         set_last_error(ERR_INVALID_PARAMETER)
         return WIN_FALSE
@@ -1098,7 +1146,7 @@ pub fn fn_set_physical_cursor_pos(
 pub fn fn_get_cursor_info(
     mut state: User32EState,
     ci_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     if !valid_buffer(ci_va, CURSORINFO_SIZE, true)
         || (rd_u32(ci_va) ?? 0u32).to_u64() != CURSORINFO_SIZE
     {

@@ -83,7 +83,8 @@ priv fn protected_code_ime_enabled() -> bool needs { port_guest_mem.GuestMemSys 
     let teb = win32_rt_base.tls_get_teb()
     if teb == 0u64 { return false }
     let .Some(va) = checked_add64(teb, TEB_WIN32_CLIENT_INFO_OFF) else { return false }
-    let flags = guest_rd_u64(va) ?? 0u64
+    if !is_valid_guest_span(va, 8u64) { return false }
+    let flags = port_guest_mem.GuestMemSys.rd_u64(va)
     (flags & CI_APPCOMPAT_PROTECTED_IME) != 0u64
 }
 
@@ -93,8 +94,9 @@ pub fn ctf_imm_app_compat_enable_ime_on_protected_code() needs { port_guest_mem.
     let teb = win32_rt_base.tls_get_teb()
     if teb == 0u64 { return }
     let .Some(va) = checked_add64(teb, TEB_WIN32_CLIENT_INFO_OFF) else { return }
-    let flags = guest_rd_u64(va) ?? 0u64
-    let _ = guest_wr_u64(va, flags | CI_APPCOMPAT_PROTECTED_IME)
+    if !is_valid_guest_span(va, 8u64) { return }
+    let flags = port_guest_mem.GuestMemSys.rd_u64(va)
+    port_guest_mem.GuestMemSys.wr_u64(va, flags | CI_APPCOMPAT_PROTECTED_IME)
 }
 
 priv fn is_protected_filename_hkl(hkl: u64) -> bool {
@@ -108,7 +110,7 @@ priv fn protected_code_ime_file_name(
     buf_va: u64,
     len: u32,
     wide: bool,
-) -> Option<u32> needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     if !protected_code_ime_enabled() || !is_protected_filename_hkl(hkl) {
         return .None
     }
@@ -309,7 +311,7 @@ pub fn ctf_imm_get_ime_file_name(
     st: Imm32ExtState,
     buf_va: u64,
     cch: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     if !is_ime_hkl(DEFAULT_LAYOUT) && ctf_imm_is_cicero_enabled(st) == WIN32_FALSE {
         return 0u32
     }

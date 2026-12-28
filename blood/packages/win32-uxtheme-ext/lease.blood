@@ -65,6 +65,7 @@ priv fn task_dialog_indirect_unlocked(
     port_guest_mem.GuestMemSys,
     UxthemeExtHost,
     UxthemeExtStateLease,
+    win32_rt_base.GuestIo,
 } {
     if btn_va != 0u64 { let _ = guest_out_i32(btn_va, 0i32) }
     if radio_va != 0u64 { let _ = guest_out_i32(radio_va, 0i32) }
@@ -290,6 +291,25 @@ priv fn task_dialog_indirect_unlocked(
 }
 
 /// Dispatch unlocked `win32_uxtheme_ext` exports without holding
+/// `UxthemeExtState` across `TaskDialogIndirect` callbacks or modal waits,
+/// routing caller-buffer access through `win32_rt_base.GuestIo`.
+pub fn try_dispatch_unlocked_io(
+    va: u64,
+    a: Win64Args,
+) -> UxthemeExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys,
+    UxthemeExtHost,
+    UxthemeExtStateLease,
+    win32_rt_base.GuestIo,
+} {
+    let td_va = DISPATCH_BASE + EXPORT_ID_TASK_DIALOG_INDIRECT.to_u64() * DISPATCH_STRIDE
+    if va == td_va {
+        return task_dialog_indirect_unlocked(a.rcx, a.rdx, a.r8, a.r9)
+    }
+    .Fallback
+}
+
+/// Dispatch unlocked `win32_uxtheme_ext` exports without holding
 /// `UxthemeExtState` across `TaskDialogIndirect` callbacks or modal waits.
 pub fn try_dispatch_unlocked(
     va: u64,
@@ -299,9 +319,7 @@ pub fn try_dispatch_unlocked(
     UxthemeExtHost,
     UxthemeExtStateLease,
 } {
-    let td_va = DISPATCH_BASE + EXPORT_ID_TASK_DIALOG_INDIRECT.to_u64() * DISPATCH_STRIDE
-    if va == td_va {
-        return task_dialog_indirect_unlocked(a.rcx, a.rdx, a.r8, a.r9)
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
     }
-    .Fallback
 }

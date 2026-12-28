@@ -218,7 +218,7 @@ priv fn release_mock(move sh: std.sync.Shared<std.sync.Mutex<MockHostState>>) {
     std.sync.Shared.release_mutex(move sh)
 }
 
-priv layer MockHost(move sh: std.sync.Shared<std.sync.Mutex<MockHostState>>): Comctl32ExtHost needs { port_guest_mem.GuestMemSys } {
+priv layer MockHost(move sh: std.sync.Shared<std.sync.Mutex<MockHostState>>): Comctl32ExtHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     defer release_mock(move sh)
 
     fn can_invoke_guest() -> bool {
@@ -887,25 +887,25 @@ priv fn alloc_test_page() -> (u64, u64) needs { port_guest_mem.GuestMemSys } fai
     (va, len)
 }
 
-priv fn wr_cstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+priv fn wr_cstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = std.bytes.of_str(s)
     write_bytes_slice(va, raw.view_of())
     wr_u8(va + raw.len(), 0u8)
 }
 
-priv fn wr_wstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+priv fn wr_wstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let u = win32_rt_base.utf8_to_utf16_units(s)
     for i in 0u64..u.len() { wr_u16(va + i * 2u64, u[i]) }
     wr_u16(va + u.len() * 2u64, 0u16)
 }
 
-priv fn wr_stack(rsp: u64, vals: [u64]) needs { port_guest_mem.GuestMemSys } {
+priv fn wr_stack(rsp: u64, vals: [u64]) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     for i in 0u64..vals.len() {
         wr_u64(rsp + WIN64_STACK_ARG_OFFSET + i * 8u64, vals[i])
     }
 }
 
-priv fn make_mock_stream(page: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn make_mock_stream(page: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let vtbl = page + 0x800u64
     wr_u64(vtbl + 24u64, MOCK_FN_STRM_READ)
     wr_u64(vtbl + 32u64, MOCK_FN_STRM_WRITE)
@@ -915,7 +915,7 @@ priv fn make_mock_stream(page: u64) -> u64 needs { port_guest_mem.GuestMemSys } 
     obj
 }
 
-priv fn write_min_dlg_template(va: u64, is_ex: bool, title: str) needs { port_guest_mem.GuestMemSys } {
+priv fn write_min_dlg_template(va: u64, is_ex: bool, title: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let words: Vec<u16> = []
     let style = WS_POPUP | WS_CAPTION | WS_VISIBLE
     if is_ex {

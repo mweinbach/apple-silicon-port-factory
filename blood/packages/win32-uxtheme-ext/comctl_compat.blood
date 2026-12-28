@@ -80,7 +80,7 @@ pub fn init_common_controls() {}
 /// `BOOL WINAPI InitCommonControlsEx(const INITCOMMONCONTROLSEX *)`.
 pub fn init_common_controls_ex(
     icce_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     if icce_va == 0u64 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return WIN32_FALSE
@@ -100,7 +100,7 @@ pub fn init_common_controls_ex(
 pub fn track_mouse_event(
     mut st: UxthemeExtState,
     tme_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     if tme_va == 0u64 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return WIN32_FALSE
@@ -169,7 +169,7 @@ priv fn td_next_session(mut st: UxthemeExtState) -> u64 {
     s
 }
 
-priv fn td_resolve_str(hinst: u64, ptr_va: u64) -> str needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+priv fn td_resolve_str(hinst: u64, ptr_va: u64) -> str needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     if ptr_va == 0u64 { return "" }
     if ptr_va <= 0xFFFFu64 {
         return UxthemeExtHost.load_string_w(hinst, low_u32(ptr_va)) ?? ""
@@ -299,7 +299,7 @@ priv fn td_parse_hyperlinks(input: str) -> (str, Vec<(str, str)>) {
 
 priv fn td_parse_config(
     config_va: u64,
-) -> Result<ParsedTaskDialogPage, i32> needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> Result<ParsedTaskDialogPage, i32> needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     if config_va == 0u64 { return .Err(E_INVALIDARG) }
     let .Some(raw) = guest_in_bytes(config_va, TD_CONFIG_BYTES.to_u64()) else { return .Err(E_INVALIDARG) }
     let v = raw.view_of()
@@ -657,7 +657,7 @@ pub fn task_dialog_wndproc(
     u_msg: u32,
     wp: u64,
     lp: i64,
-) -> i64 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> i64 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     if u_msg == WM_SETTEXT {
         let res = UxthemeExtHost.def_window_proc_w(hwnd, u_msg, wp, lp)
         let new_title = if lp == 0i64 {
@@ -985,7 +985,7 @@ pub fn task_dialog_indirect(
     btn_va: u64,
     radio_va: u64,
     ver_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     if btn_va != 0u64 { let _ = guest_out_i32(btn_va, 0i32) }
     if radio_va != 0u64 { let _ = guest_out_i32(radio_va, 0i32) }
     if ver_va != 0u64 { let _ = guest_out_i32(ver_va, WIN32_FALSE) }
@@ -1304,7 +1304,7 @@ pub fn get_window_subclass(
     pfn: u64,
     id: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     if hwnd == 0u64 || UxthemeExtHost.window_meta(hwnd).is_none() {
         if out_va != 0u64 { let _ = guest_out_u64(out_va, 0u64) }
         set_last_error(ERROR_INVALID_WINDOW_HANDLE)

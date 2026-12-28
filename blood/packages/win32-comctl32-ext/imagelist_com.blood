@@ -14,7 +14,7 @@ pub fn image_list_write(
     mut state: Comctl32ExtState,
     himl: u64,
     stream_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if stream_va == 0u64 { return WIN32_FALSE }
     let .Some(rec) = state.image_lists.remove(himl) else { return WIN32_FALSE }
     let count = rec.images.len()
@@ -84,7 +84,7 @@ pub fn image_list_write_ex(
     himl: u64,
     _dw_flags: u32,
     stream_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if image_list_write(mut state, himl, stream_va) != WIN32_FALSE { S_OK } else { E_FAIL }
 }
 
@@ -115,7 +115,7 @@ priv fn dib_load_cell_into_hbm(
 pub fn image_list_read(
     mut state: Comctl32ExtState,
     stream_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     let .Some(hdr) = stream_read_exact(mut state, stream_va, IML_HEAD_SIZE) else { return 0u64 }
     if hdr[0] != 73u8 || hdr[1] != 76u8 || hdr[2] != 1u8 || hdr[3] != 1u8 { return 0u64 }
     let count = le_u16(hdr.view_of(), 4u64).to_u64()
@@ -183,7 +183,7 @@ pub fn himagelist_query_interface(
     himl: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     iml_qi(mut state, himl, riid_va, ppv_va)
 }
 
@@ -193,7 +193,7 @@ pub fn image_list_co_create_instance(
     punk_outer: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 || !can_write_guest(ppv_va, 8u64) { return E_POINTER }
     wr_u64(ppv_va, 0u64)
     if punk_outer != 0u64 { return CLASS_E_NOAGGREGATION }
@@ -219,7 +219,7 @@ priv fn iml_resize(
     himl: u64,
     x_size: i32,
     y_size: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if x_size <= 0 || y_size <= 0 { return E_INVALIDARG }
     let .Some(rec) = state.image_lists.remove(himl) else { return E_INVALIDARG }
     if !iml_valid_size(x_size, y_size, rec.images.len()) {
@@ -288,7 +288,7 @@ pub fn dispatch_iml_com_slot(
     mut state: Comctl32ExtState,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     let this = a.rcx
     match slot {
         0u32 => .Some(i32_to_rax(iml_qi(mut state, this, a.rdx, a.r8)))

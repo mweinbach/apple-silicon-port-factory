@@ -41,7 +41,7 @@ priv fn tm_inner_addref(mut s: MsctfExtState, tm_id: u32) {
     }
 }
 
-priv fn tm_inner_release(mut s: MsctfExtState, tm_id: u32) needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+priv fn tm_inner_release(mut s: MsctfExtState, tm_id: u32) needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     let .Some(rec) = s.thread_mgrs.remove(tm_id) else { return }
     if rec.inner_refs > 1u32 {
         rec.inner_refs -= 1u32
@@ -85,7 +85,7 @@ priv fn sync_thread_tsf_awareness(
     }
 }
 
-priv fn tm_com_release(mut s: MsctfExtState, tm_id: u32) -> u32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+priv fn tm_com_release(mut s: MsctfExtState, tm_id: u32) -> u32 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     let .Some(rec) = s.thread_mgrs.remove(tm_id) else { return 0u32 }
     if rec.com_refs > 1u32 {
         rec.com_refs -= 1u32
@@ -169,7 +169,7 @@ priv fn get_existing_thread_mgr_id(mut s: MsctfExtState) -> Option<(u32, u64)> n
     .Some((tm_id, base))
 }
 
-priv fn get_or_create_thread_mgr(mut s: MsctfExtState) -> (u32, u64) needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+priv fn get_or_create_thread_mgr(mut s: MsctfExtState) -> (u32, u64) needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     let tid = MsctfExtHost.current_tid()
     let _ = ensure_current_thread_tls(mut s, tid)
     if get_existing_thread_mgr_id(mut s) is .Some(pair) {
@@ -260,7 +260,7 @@ priv fn tm_notify_ctx_event(
     tm_id: u32,
     slot: u64,
     obj_va: u64,
-) needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+) needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     let sid = match s.thread_mgrs.get_view(tm_id) {
         .Some(rec) => rec.sink_id
         .None => 0u32
@@ -297,7 +297,7 @@ priv fn notify_focus_sinks(
     sink_id: u32,
     focus_va: u64,
     prev_va: u64,
-) needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+) needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     if sink_id != 0u32 {
         let sinks = snapshot_sinks_addref(mut s, sink_id, IID_ITFTHREADMGREVENTSINK)
         for sink in sinks {
@@ -314,7 +314,7 @@ priv fn tm_activate_core(
     tm_id: u32,
     ptid_va: u64,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     let .Some(rec) = s.thread_mgrs.remove(tm_id) else { return E_INVALIDARG }
     let mgr_tid = rec.tid
     let mgr_uid = rec.mgr_uid
@@ -343,7 +343,7 @@ priv fn tm_activate_core(
     S_OK
 }
 
-priv fn tm_deactivate_impl(mut s: MsctfExtState, tm_id: u32) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+priv fn tm_deactivate_impl(mut s: MsctfExtState, tm_id: u32) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     let .Some(rec) = s.thread_mgrs.remove(tm_id) else { return E_INVALIDARG }
     if rec.activation_count == 0u32 {
         s.thread_mgrs.insert(tm_id, move rec)
@@ -381,7 +381,7 @@ priv fn tm_set_focus_impl(
     mut s: MsctfExtState,
     tm_id: u32,
     pdim_focus: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     let _ = tm_com_addref(mut s, tm_id)
     if pdim_focus != 0u64 {
         com_call_add_ref(mut s, pdim_focus)
@@ -419,7 +419,7 @@ priv fn tm_dispatch(
     mut s: MsctfExtState,
     tid: u32,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     let .Some(tm_id) = tm_id_for_va(s, a.rcx) else { return E_INVALIDARG }
     match tid {
         VT_TM_ACTIVATE => {
@@ -585,7 +585,7 @@ priv fn ui_elem_dispatch(
     mut s: MsctfExtState,
     tid: u32,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     let .Some(tm_id) = tm_id_for_va(s, a.rcx) else { return E_INVALIDARG }
     match tid {
         VT_UI_BEGIN => {
@@ -686,7 +686,7 @@ priv fn ui_elem_dispatch(
     }
 }
 
-priv fn read_prekey(addr: u64) -> TfPreservedKey needs { port_guest_mem.GuestMemSys } {
+priv fn read_prekey(addr: u64) -> TfPreservedKey needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     TfPreservedKey {
         vkey: guest_rd_u32(addr) ?? 0u32
         modifiers: guest_rd_u32(addr + 4u64) ?? 0u32
@@ -697,7 +697,7 @@ priv fn ks_dispatch(
     mut s: MsctfExtState,
     tid: u32,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     if tid == VT_KS_TEST_DOWN || tid == VT_KS_TEST_UP || tid == VT_KS_KEY_DOWN || tid == VT_KS_KEY_UP || tid == VT_KS_SIMULATE {
         if a.r9 == 0u64 { return E_INVALIDARG }
         let _ = guest_wr_i32(a.r9, FALSE_BOOL)
@@ -835,7 +835,7 @@ priv fn src_dispatch(
     mut s: MsctfExtState,
     tid: u32,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     let .Some(slot) = s.com_by_va.lookup(a.rcx) else { return E_INVALIDARG }
     let sid = match slot.kind {
         CK_COMPARTMENT => match s.comp_objs.lookup(slot.id) {
@@ -877,7 +877,7 @@ priv fn ss_dispatch(
     mut s: MsctfExtState,
     tid: u32,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     let .Some(slot) = s.com_by_va.lookup(a.rcx) else { return E_INVALIDARG }
     let cid = low_u32(a.rdx)
     let .Some(iid) = guest_rd_guid(a.r8) else { return E_INVALIDARG }
@@ -939,7 +939,7 @@ priv fn cm_dispatch(
     mut s: MsctfExtState,
     tid: u32,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     let .Some(slot) = s.com_by_va.lookup(a.rcx) else { return E_INVALIDARG }
     let csid = match slot.kind {
         CK_COMPARTMENT_MGR => match s.comp_mgr_objs.lookup(slot.id) {
@@ -973,7 +973,7 @@ priv fn cm_dispatch(
 // `msctf.dll` factory exports & public cross-module wiring hooks
 // ---------------------------------------------------------------------------
 
-priv fn tf_create_thread_mgr(mut s: MsctfExtState, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+priv fn tf_create_thread_mgr(mut s: MsctfExtState, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     write_null_out(out_va)
     let pair = get_or_create_thread_mgr(mut s)
@@ -982,7 +982,7 @@ priv fn tf_create_thread_mgr(mut s: MsctfExtState, out_va: u64) -> i32 needs { p
     S_OK
 }
 
-priv fn tf_get_thread_mgr(mut s: MsctfExtState, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+priv fn tf_get_thread_mgr(mut s: MsctfExtState, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     write_null_out(out_va)
     if get_existing_thread_mgr_id(mut s) is .Some(pair) {
@@ -991,7 +991,7 @@ priv fn tf_get_thread_mgr(mut s: MsctfExtState, out_va: u64) -> i32 needs { port
     S_OK
 }
 
-priv fn tf_create_ipp(mut s: MsctfExtState, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn tf_create_ipp(mut s: MsctfExtState, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     let obj = new_ipp_obj(mut s)
     if obj == 0u64 { return E_OUTOFMEMORY }
@@ -999,7 +999,7 @@ priv fn tf_create_ipp(mut s: MsctfExtState, out_va: u64) -> i32 needs { port_gue
     S_OK
 }
 
-priv fn tf_create_da_mgr(mut s: MsctfExtState, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn tf_create_da_mgr(mut s: MsctfExtState, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     let obj = new_da_mgr_obj(mut s)
     if obj == 0u64 { return E_OUTOFMEMORY }
@@ -1007,7 +1007,7 @@ priv fn tf_create_da_mgr(mut s: MsctfExtState, out_va: u64) -> i32 needs { port_
     S_OK
 }
 
-priv fn tf_create_cat_mgr(mut s: MsctfExtState, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn tf_create_cat_mgr(mut s: MsctfExtState, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     let obj = new_cat_mgr_obj(mut s)
     if obj == 0u64 { return E_OUTOFMEMORY }
@@ -1015,7 +1015,7 @@ priv fn tf_create_cat_mgr(mut s: MsctfExtState, out_va: u64) -> i32 needs { port
     S_OK
 }
 
-priv fn tf_create_lbm(mut s: MsctfExtState, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn tf_create_lbm(mut s: MsctfExtState, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     let obj = new_lang_bar_mgr_obj(mut s)
     if obj == 0u64 { return E_OUTOFMEMORY }
@@ -1023,7 +1023,7 @@ priv fn tf_create_lbm(mut s: MsctfExtState, out_va: u64) -> i32 needs { port_gue
     S_OK
 }
 
-priv fn tf_create_langbar_item_mgr(mut s: MsctfExtState, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+priv fn tf_create_langbar_item_mgr(mut s: MsctfExtState, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     if !valid_output(out_va, 8u64) { return E_INVALIDARG }
     let pair = get_or_create_thread_mgr(mut s)
     if pair.1 == 0u64 { return E_OUTOFMEMORY }
@@ -1040,7 +1040,7 @@ pub fn msctf_create_instance(
     iid_va: u64,
     outer_va: u64,
     out_va: u64,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     if s.destroyed { return .None }
     let .Some(cls) = guest_rd_guid(clsid_va) else { return .None }
     let is_tsf = cls == CLSID_TF_THREADMGR
@@ -1103,7 +1103,7 @@ pub fn retire_thread_state(mut s: MsctfExtState, tid: u32) needs { port_guest_me
 }
 
 /// Return `true` iff the calling thread has an active `ITfThreadMgr` (for `win32_imm32_ext`).
-pub fn text_services_started(mut s: MsctfExtState) -> bool needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+pub fn text_services_started(mut s: MsctfExtState) -> bool needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     let .Some(pair) = get_existing_thread_mgr_id(mut s) else { return false }
     let started = match s.thread_mgrs.get_view(pair.0) {
         .Some(rec) => rec.activation_count != 0u32
@@ -1114,7 +1114,7 @@ pub fn text_services_started(mut s: MsctfExtState) -> bool needs { port_guest_me
 }
 
 /// Acquire one `ITfThreadMgr` activation lease on the calling thread (for `win32_imm32_ext`).
-pub fn activate_text_services(mut s: MsctfExtState, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+pub fn activate_text_services(mut s: MsctfExtState, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     let pair = get_or_create_thread_mgr(mut s)
     if pair.1 == 0u64 { return E_OUTOFMEMORY }
     let hr = tm_activate_core(mut s, pair.0, 0u64, flags)
@@ -1130,7 +1130,7 @@ pub fn activate_text_services(mut s: MsctfExtState, flags: u32) -> i32 needs { p
 }
 
 /// Release the most recent `activate_text_services` lease on the calling thread.
-pub fn deactivate_text_services(mut s: MsctfExtState) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+pub fn deactivate_text_services(mut s: MsctfExtState) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     let tid = MsctfExtHost.current_tid()
     let .Some(stack) = s.tim_leases.remove(tid) else { return E_UNEXPECTED }
     let .Ok(va) = (try stack.pop()) else { return E_UNEXPECTED }
@@ -1147,7 +1147,7 @@ pub fn apply_tsf_focus_event(
     mut s: MsctfExtState,
     hwnd: u64,
     focus_received: bool,
-) needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+) needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     if s.destroyed { return }
     let .Some(pair) = get_existing_thread_mgr_id(mut s) else { return }
     let tm_id = pair.0

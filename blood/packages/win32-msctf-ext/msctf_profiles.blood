@@ -224,7 +224,7 @@ priv fn ipp_supports_iid(iid: port_bytes.Guid) -> bool {
         || iid == IID_ITFSOURCE
 }
 
-priv fn new_ipp_obj(mut s: MsctfExtState) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn new_ipp_obj(mut s: MsctfExtState) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     ensure_profiles_inited(mut s)
     let v0 = ensure_vtbl_tf_ipp(mut s)
     let v1 = ensure_vtbl_tf_ippm(mut s)
@@ -237,7 +237,7 @@ priv fn new_ipp_obj(mut s: MsctfExtState) -> u64 needs { port_guest_mem.GuestMem
     base
 }
 
-priv fn new_cat_mgr_obj(mut s: MsctfExtState) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn new_cat_mgr_obj(mut s: MsctfExtState) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     ensure_cat_inited(mut s)
     let v = ensure_vtbl_tf_cat_mgr(mut s)
     let id = alloc_id(mut s)
@@ -247,7 +247,7 @@ priv fn new_cat_mgr_obj(mut s: MsctfExtState) -> u64 needs { port_guest_mem.Gues
     va
 }
 
-priv fn new_da_info_obj(mut s: MsctfExtState, guid: port_bytes.Guid) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn new_da_info_obj(mut s: MsctfExtState, guid: port_bytes.Guid) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let v = ensure_vtbl_tf_da_info(mut s)
     let id = alloc_id(mut s)
     let va = alloc_single_com(mut s, CK_DISPLAY_ATTR_INFO, id, v)
@@ -256,7 +256,7 @@ priv fn new_da_info_obj(mut s: MsctfExtState, guid: port_bytes.Guid) -> u64 need
     va
 }
 
-priv fn new_da_mgr_obj(mut s: MsctfExtState) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn new_da_mgr_obj(mut s: MsctfExtState) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     ensure_da_inited(mut s)
     let v = ensure_vtbl_tf_da_mgr(mut s)
     let id = alloc_id(mut s)
@@ -266,7 +266,7 @@ priv fn new_da_mgr_obj(mut s: MsctfExtState) -> u64 needs { port_guest_mem.Guest
     va
 }
 
-priv fn new_lang_bar_mgr_obj(mut s: MsctfExtState) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn new_lang_bar_mgr_obj(mut s: MsctfExtState) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let v = ensure_vtbl_tf_langbar_mgr(mut s)
     let id = alloc_id(mut s)
     let va = alloc_single_com(mut s, CK_LANG_BAR_MGR, id, v)
@@ -275,7 +275,7 @@ priv fn new_lang_bar_mgr_obj(mut s: MsctfExtState) -> u64 needs { port_guest_mem
     va
 }
 
-priv fn write_display_attr(addr: u64, da: TfDisplayAttr) needs { port_guest_mem.GuestMemSys } {
+priv fn write_display_attr(addr: u64, da: TfDisplayAttr) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_wr_i32(addr, da.text_ty)
     let _ = guest_wr_u32(addr + 4u64, da.text_val)
     let _ = guest_wr_i32(addr + 8u64, da.bk_ty)
@@ -287,7 +287,7 @@ priv fn write_display_attr(addr: u64, da: TfDisplayAttr) needs { port_guest_mem.
     let _ = guest_wr_i32(addr + 32u64, da.attr)
 }
 
-priv fn read_display_attr(addr: u64) -> TfDisplayAttr needs { port_guest_mem.GuestMemSys } {
+priv fn read_display_attr(addr: u64) -> TfDisplayAttr needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     TfDisplayAttr {
         text_ty: (guest_rd_u32(addr) ?? 0u32).cast_signed()
         text_val: guest_rd_u32(addr + 4u64) ?? 0u32
@@ -309,7 +309,7 @@ priv fn ipp_dispatch(
     mut s: MsctfExtState,
     tid: u32,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     ensure_profiles_inited(mut s)
     match tid {
         VT_IPP_REGISTER => {
@@ -580,7 +580,7 @@ priv fn ippm_dispatch(
     mut s: MsctfExtState,
     tid: u32,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     ensure_profiles_inited(mut s)
     match tid {
         VT_IPPM_ACTIVATE => {
@@ -715,7 +715,7 @@ priv fn cat_dispatch(
     mut s: MsctfExtState,
     tid: u32,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     ensure_cat_inited(mut s)
     match tid {
         VT_CAT_REG => {
@@ -893,7 +893,7 @@ priv fn dai_dispatch(
     tid: u32,
     this_va: u64,
     a1: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     ensure_da_inited(mut s)
     let .Some(slot) = s.com_by_va.lookup(this_va) else { return E_INVALIDARG }
     if slot.kind != CK_DISPLAY_ATTR_INFO { return E_INVALIDARG }
@@ -961,7 +961,7 @@ priv fn dam_dispatch(
     mut s: MsctfExtState,
     tid: u32,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     ensure_da_inited(mut s)
     match tid {
         VT_DAM_ON_UPDATE => S_OK
@@ -1014,7 +1014,7 @@ priv fn lbm_dispatch(
     mut s: MsctfExtState,
     tid: u32,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     match tid {
         VT_LBM_ADVISE => {
             let pdw = a.arg(4u64)

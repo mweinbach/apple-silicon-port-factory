@@ -24,7 +24,7 @@ priv struct TransMsg {
 priv fn imcc_read_all(
     mut st: Imm32ExtState,
     handle: u64,
-) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     if handle == 0u64 { return .None }
     let ptr = imm_lock_imcc(mut st, handle)
     if ptr == 0u64 { return .None }
@@ -45,7 +45,7 @@ priv fn imcc_write_all(
     mut st: Imm32ExtState,
     handle: u64,
     bytes: [u8],
-) -> bool needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     if handle == 0u64 { return false }
     let ptr = imm_lock_imcc(mut st, handle)
     if ptr == 0u64 { return false }
@@ -60,7 +60,7 @@ priv fn imcc_create(
     mut st: Imm32ExtState,
     size: u64,
     has_size_field: bool,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     if size > std.u32.MAX.to_u64() { return .None }
     let h = imm_create_imcc(mut st, size.to_u32())
     if h == 0u64 { return .None }
@@ -247,7 +247,7 @@ priv fn copy_exact_guest(
     buf_va: u64,
     len: u32,
     bytes: [u8],
-) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     if bytes.len() > std.u32.MAX.to_u64() { return 0u32 }
     let sz = bytes.len().to_u32()
     if len == 0u32 { return sz }
@@ -263,7 +263,7 @@ priv fn candidate_list_impl(
     buf_va: u64,
     len: u32,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     let .Some(ic) = read_input_snapshot(st, himc, false) else { return 0u32 }
     let h_cand = ic_rd_u64(ic.view_of(), IC_OFF_CAND_INFO)
     let .Some(data) = imcc_read_all(mut st, h_cand) else { return 0u32 }
@@ -277,14 +277,14 @@ priv fn candidate_list_impl(
 /// `ImmGetCandidateListA(hIMC, deIndex, lpCandList, dwBufLen)`.
 pub fn imm_get_candidate_list_a(
     mut st: Imm32ExtState, himc: u64, index: u32, buf_va: u64, len: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     candidate_list_impl(mut st, himc, index, buf_va, len, false)
 }
 
 /// `ImmGetCandidateListW(hIMC, deIndex, lpCandList, dwBufLen)`.
 pub fn imm_get_candidate_list_w(
     mut st: Imm32ExtState, himc: u64, index: u32, buf_va: u64, len: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     candidate_list_impl(mut st, himc, index, buf_va, len, true)
 }
 
@@ -293,7 +293,7 @@ priv fn candidate_count_impl(
     himc: u64,
     out_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     if !is_accessible_nonnull(out_va, 4u64, true) { return 0u32 }
     let .Some(ic) = read_input_snapshot(st, himc, false) else { return 0u32 }
     let h_cand = ic_rd_u64(ic.view_of(), IC_OFF_CAND_INFO)
@@ -323,14 +323,14 @@ priv fn candidate_count_impl(
 /// `ImmGetCandidateListCountA(hIMC, lpdwListCount)`.
 pub fn imm_get_candidate_list_count_a(
     mut st: Imm32ExtState, himc: u64, out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     candidate_count_impl(mut st, himc, out_va, false)
 }
 
 /// `ImmGetCandidateListCountW(hIMC, lpdwListCount)`.
 pub fn imm_get_candidate_list_count_w(
     mut st: Imm32ExtState, himc: u64, out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     candidate_count_impl(mut st, himc, out_va, true)
 }
 
@@ -341,7 +341,7 @@ priv fn guideline_impl(
     buf_va: u64,
     len: u32,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     let .Some(ic) = read_input_snapshot(st, himc, false) else { return 0u32 }
     let h_gl = ic_rd_u64(ic.view_of(), IC_OFF_GUIDELINE)
     let .Some(data) = imcc_read_all(mut st, h_gl) else { return 0u32 }
@@ -392,14 +392,14 @@ priv fn guideline_impl(
 /// `ImmGetGuideLineA(hIMC, dwIndex, lpBuf, dwBufLen)`.
 pub fn imm_get_guideline_a(
     mut st: Imm32ExtState, himc: u64, index: u32, buf_va: u64, len: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     guideline_impl(mut st, himc, index, buf_va, len, false)
 }
 
 /// `ImmGetGuideLineW(hIMC, dwIndex, lpBuf, dwBufLen)`.
 pub fn imm_get_guideline_w(
     mut st: Imm32ExtState, himc: u64, index: u32, buf_va: u64, len: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     guideline_impl(mut st, himc, index, buf_va, len, true)
 }
 
@@ -407,7 +407,7 @@ pub fn imm_get_guideline_w(
 priv fn pop_message(
     mut st: Imm32ExtState,
     mut ic: Vec<u8>,
-) -> Option<TransMsg> needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> Option<TransMsg> needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     let count = ic_rd_u32(ic.view_of(), IC_OFF_MESSAGE_COUNT)
     if count == 0u32 { return .None }
     let h_msg = ic_rd_u64(ic.view_of(), IC_OFF_MESSAGES)

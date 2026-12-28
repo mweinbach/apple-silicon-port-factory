@@ -23,7 +23,7 @@ priv fn dir_has_wildcard(s: str) -> bool {
 priv fn dir_mask(
     mut state: User32EState,
     spec: str,
-) -> Option<str> needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> Option<str> needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     if spec.is_empty() {
         return .Some("*")
     }
@@ -194,7 +194,7 @@ priv fn post_dir_input(
     msg: u32,
     flags: u32,
     pattern: str,
-) -> bool needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     if state.posted_dir_inputs.len() >= MAX_POSTED_DIR_INPUTS {
         set_last_error(ERR_NOT_ENOUGH_QUOTA)
         return false
@@ -238,7 +238,7 @@ priv fn dir_add(
     post: bool,
     attrs: u32,
     pattern: str,
-) -> bool needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     if post {
         return post_dir_input(mut state, hwnd, dir_msg, attrs, pattern)
     }
@@ -255,7 +255,7 @@ priv fn dir_fill(
     combo: bool,
     pattern: str,
     flags_in: u32,
-) -> bool needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     let reset = if combo { CB_RESETCONTENT } else { LB_RESETCONTENT }
     let dir_msg = if combo { CB_DIR } else { LB_DIR }
     let flags = flags_in
@@ -292,7 +292,7 @@ priv fn dir_list(
     flags: u32,
     combo: bool,
     unicode: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     if !User32EHost.window_exists(hdlg) {
         set_last_error(ERR_INVALID_WINDOW_HANDLE)
         return WIN_FALSE
@@ -364,7 +364,7 @@ priv fn dir_select(
     id: i32,
     combo: bool,
     unicode: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || capacity <= 0i32 {
         set_last_error(ERR_INVALID_PARAMETER)
         return WIN_FALSE
@@ -428,7 +428,7 @@ priv fn dir_select(
 pub fn fn_dlg_dir_list_w(
     mut state: User32EState,
     hdlg: u64, spec_va: u64, list_id: i32, label_id: i32, flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     dir_list(mut state, hdlg, spec_va, list_id, label_id, flags, false, true)
 }
 
@@ -436,7 +436,7 @@ pub fn fn_dlg_dir_list_w(
 pub fn fn_dlg_dir_list_a(
     mut state: User32EState,
     hdlg: u64, spec_va: u64, list_id: i32, label_id: i32, flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     dir_list(mut state, hdlg, spec_va, list_id, label_id, flags, false, false)
 }
 
@@ -444,7 +444,7 @@ pub fn fn_dlg_dir_list_a(
 pub fn fn_dlg_dir_list_combo_box_w(
     mut state: User32EState,
     hdlg: u64, spec_va: u64, combo_id: i32, label_id: i32, flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     dir_list(mut state, hdlg, spec_va, combo_id, label_id, flags, true, true)
 }
 
@@ -452,34 +452,34 @@ pub fn fn_dlg_dir_list_combo_box_w(
 pub fn fn_dlg_dir_list_combo_box_a(
     mut state: User32EState,
     hdlg: u64, spec_va: u64, combo_id: i32, label_id: i32, flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     dir_list(mut state, hdlg, spec_va, combo_id, label_id, flags, true, false)
 }
 
 /// `DlgDirSelectExW` -> `BOOL`.
 pub fn fn_dlg_dir_select_ex_w(
     hdlg: u64, out_va: u64, cap: i32, list_id: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     dir_select(hdlg, out_va, cap, list_id, false, true)
 }
 
 /// `DlgDirSelectExA` -> `BOOL`.
 pub fn fn_dlg_dir_select_ex_a(
     hdlg: u64, out_va: u64, cap: i32, list_id: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     dir_select(hdlg, out_va, cap, list_id, false, false)
 }
 
 /// `DlgDirSelectComboBoxExW` -> `BOOL`.
 pub fn fn_dlg_dir_select_combo_box_ex_w(
     hdlg: u64, out_va: u64, cap: i32, combo_id: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     dir_select(hdlg, out_va, cap, combo_id, true, true)
 }
 
 /// `DlgDirSelectComboBoxExA` -> `BOOL`.
 pub fn fn_dlg_dir_select_combo_box_ex_a(
     hdlg: u64, out_va: u64, cap: i32, combo_id: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     dir_select(hdlg, out_va, cap, combo_id, true, false)
 }

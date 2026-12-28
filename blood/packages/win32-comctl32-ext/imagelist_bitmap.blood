@@ -171,7 +171,7 @@ priv fn iml_read_pixels(
     hbm: u64,
     width: i32,
     height: i32,
-) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if hbm == 0u64 || !iml_valid_size(width, height, 1u64) { return .None }
     let size = width.cast_unsigned().to_u64() * height.cast_unsigned().to_u64() * 4u64
     if size > MAX_ALLOC_BYTES { return .None }
@@ -213,7 +213,7 @@ priv fn iml_make_bitmap(
 priv fn iml_bitmap_dims(
     mut state: Comctl32ExtState,
     hbm: u64,
-) -> Option<(i32, i32, u16)> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> Option<(i32, i32, u16)> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if hbm == 0u64 || Comctl32ExtHost.get_object_type(hbm) != 7u32 { return .None }
     let va = heap_alloc_zero(mut state, 32u64)
     if va == 0u64 { return .None }
@@ -234,7 +234,7 @@ priv struct Raster {
     data: Vec<u8>
 }
 
-priv fn write_bmi_header(va: u64, width: i32, height: i32) needs { port_guest_mem.GuestMemSys } {
+priv fn write_bmi_header(va: u64, width: i32, height: i32) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     wr_u32(va, 40u32)
     wr_i32(va + 4u64, width)
     wr_i32(va + 8u64, 0 - height)
@@ -247,7 +247,7 @@ priv fn write_bmi_header(va: u64, width: i32, height: i32) needs { port_guest_me
 priv fn raster_read(
     mut state: Comctl32ExtState,
     hbm: u64,
-) -> Option<Raster> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> Option<Raster> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     let .Some((w, h, depth)) = iml_bitmap_dims(mut state, hbm) else { return .None }
     let size = w.cast_unsigned().to_u64() * h.cast_unsigned().to_u64() * 4u64
     let scratch = heap_alloc_zero(mut state, 40u64 + size)
@@ -271,7 +271,7 @@ priv fn raster_apply_key(
     mut r: Raster,
     hbm: u64,
     color: u32,
-) -> Option<Raster> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> Option<Raster> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     let px_count = r.data.len() / 4u64
     if px_count == 0u64 { return .None }
     let kb: u8 = if color == CLR_DEFAULT { r.data[0] } else { ((color >> 16u32) & 0xFFu32).to_u8() }
@@ -417,7 +417,7 @@ priv fn iml_copy_cell(
     cy: i32,
     flags: u32,
     pal: [u8],
-) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if hbm_image == 0u64 {
         let .Some(and_full) = raster_read(mut state, hbm_mask) else { return .None }
         if and_full.depth != 1u16 || (and_full.height % 2) != 0 { return .None }
@@ -473,7 +473,7 @@ priv fn paint_merge_layer(
     cx: u64,
     mut color: [u8],
     mut mono: [u8],
-) -> bool needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if !layer.has_cell { return true }
     let .Some(src) = iml_read_pixels(mut state, layer.hbm_image, layer.w, layer.h) else {
         return false
@@ -512,7 +512,7 @@ priv fn iml_merge_layers(
     second: MergeLayer,
     dx: i32,
     dy: i32,
-) -> Option<(i32, i32, u64, u64)> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> Option<(i32, i32, u64, u64)> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     let .Some((cx, x1, x2)) = merge_axis(first.w, second.w, dx) else { return .None }
     let .Some((cy, y1, y2)) = merge_axis(first.h, second.h, dy) else { return .None }
     if !iml_valid_size(cx, cy, 1u64) { return .None }
@@ -543,7 +543,7 @@ priv fn iml_icon_mask(
     cx: i32,
     cy: i32,
     hbm_mask: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if !iml_valid_size(cx, cy, 1u64) { return .None }
     let cw = cx.cast_unsigned().to_u64()
     let ch = cy.cast_unsigned().to_u64()
@@ -592,7 +592,7 @@ priv fn read_layer_pixels(
     hbm_color: u64,
     hbm_mask: u64,
     ignore_mask: bool,
-) -> Option<(Vec<u8>, bool)> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> Option<(Vec<u8>, bool)> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     let .Some(img) = iml_read_pixels(mut state, hbm_color, w, h) else { return .None }
     let count = img.len() / 4u64
     let alpha = false
@@ -679,7 +679,7 @@ priv fn iml_styled_icon_planes(
     ov_img: u64,
     ov_mask: u64,
     has_ov: bool,
-) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if !iml_valid_size(w, h, 1u64) { return .None }
     let style = if base_mask == 0u64 {
         style_in & (0xFFFF_FFFFu32 ^ (ILD_BLEND25 | ILD_BLEND50))
@@ -764,7 +764,7 @@ priv fn iml_execute_draw(
     ov_img: u64,
     ov_mask: u64,
     has_ov: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     let p = p_in
     if p.hdc_dst == 0u64 || base_img == 0u64
         || p.x_bitmap < 0 || p.y_bitmap < 0 || p.cx < 0 || p.cy < 0
@@ -980,7 +980,7 @@ priv fn dib_read_stream(
     stream_va: u64,
     grid: ImlGrid,
     mask: bool,
-) -> Option<ImlDib> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> Option<ImlDib> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     let .Some(hdr) = stream_read_exact(mut state, stream_va, BMP_HEADER_SIZE) else { return .None }
     let .Some((depth, top_down)) = dib_validate_header(hdr.view_of(), grid, mask) else { return .None }
     let .Some(dib) = dib_new(grid, depth) else { return .None }
@@ -999,7 +999,7 @@ priv fn dib_write_stream(
     mut state: Comctl32ExtState,
     d: ImlDib,
     stream_va: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     let off = (BMP_HEADER_SIZE + d.palette.len()).to_u32()
     let hdr = Vec.zeroed_u8(BMP_HEADER_SIZE)
     hdr[0] = 66u8

@@ -36,7 +36,7 @@ priv fn new_scope_data(mut s: MsctfExtState, move rec: ScopeDataRec) -> u32 {
     id
 }
 
-priv fn new_scope_obj(mut s: MsctfExtState, data_id: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn new_scope_obj(mut s: MsctfExtState, data_id: u32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let vtbl = ensure_vtbl_input_scope(mut s)
     let id = alloc_id(mut s)
     let va = alloc_single_com(mut s, CK_INPUT_SCOPE, id, vtbl)
@@ -114,7 +114,7 @@ priv fn input_scope_set(mut s: MsctfExtState, hwnd: u64, id: i32) -> i32 needs {
     })
 }
 
-priv fn input_scope_set_xml(mut s: MsctfExtState, hwnd: u64, xml_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+priv fn input_scope_set_xml(mut s: MsctfExtState, hwnd: u64, xml_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     if owned_window_info(hwnd).is_none() { return E_INVALIDARG }
     let .Some(units) = read_terminated_u16(xml_va, DEFAULT_MAX_STR_LEN) else { return E_INVALIDARG }
     if units.is_empty() { return E_INVALIDARG }
@@ -141,7 +141,7 @@ priv fn input_scope_set_many(
     n_phrases: u32,
     regex_va: u64,
     srgs_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     if owned_window_info(hwnd).is_none() { return E_INVALIDARG }
     if !valid_array(ids_va, 4u64, count, false) || !valid_array(phrases_va, 8u64, n_phrases, false) {
         return E_INVALIDARG
@@ -184,7 +184,7 @@ priv fn input_scope_has_scope(mut s: MsctfExtState, hwnd: u64) -> bool needs { M
     }
 }
 
-priv fn input_scope_snapshot(mut s: MsctfExtState, hwnd: u64) -> Option<RawVariant> needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+priv fn input_scope_snapshot(mut s: MsctfExtState, hwnd: u64) -> Option<RawVariant> needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     let .Some(did) = live_scope_data_id(mut s, hwnd) else { return .None }
     let va = new_scope_obj(mut s, did)
     if va == 0u64 { return .None }
@@ -195,7 +195,7 @@ priv fn input_scope_get_interface(
     mut s: MsctfExtState,
     hwnd: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     if !valid_output(out_va, 8u64) { return E_INVALIDARG }
     write_null_out(out_va)
     if hwnd == 0u64 || MsctfExtHost.window_info(hwnd).is_none() { return E_INVALIDARG }
@@ -237,7 +237,7 @@ priv fn is_get_text_field(
     this_va: u64,
     field: u8,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     if !valid_output(out_va, 8u64) { return E_INVALIDARG }
     write_null_out(out_va)
     let .Some(did) = is_data_id(s, this_va) else { return E_INVALIDARG }
@@ -263,7 +263,7 @@ priv fn input_scope_dispatch(
     this_va: u64,
     a1: u64,
     a2: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     if tid == VT_IS_GET_SCOPES {
         if !valid_output(a1, 8u64) || !valid_output(a2, 4u64) { return E_INVALIDARG }
         write_null_out(a1)

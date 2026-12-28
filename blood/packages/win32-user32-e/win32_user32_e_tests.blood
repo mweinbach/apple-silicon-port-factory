@@ -112,14 +112,14 @@ priv fn call_ord_host(
     r
 }
 
-priv fn read_wstr_test(va: u64, max_u: u64) -> str needs { port_guest_mem.GuestMemSys } {
+priv fn read_wstr_test(va: u64, max_u: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     provide { User32EHost.Unavailable } {
         let u = read_guest_wide_units(va, max_u) ?? []
         utf16_units_to_str_lossy(u.view_of())
     }
 }
 
-priv fn read_astr_test(va: u64, max_b: u64) -> str needs { port_guest_mem.GuestMemSys } {
+priv fn read_astr_test(va: u64, max_b: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     provide { User32EHost.Unavailable } {
         read_guest_text(va, true, max_b) ?? ""
     }
@@ -338,12 +338,12 @@ priv fn base_snap(hwnd: u64, parent: u64, id: u64, cls_atom: u16, cls: str, styl
     }
 }
 
-priv fn sc_inc32(sc: u64, off: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn sc_inc32(sc: u64, off: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let cur = rd_u32(sc + off) ?? 0u32
     let _ = wr_u32(sc + off, cur + 1u32)
 }
 
-priv layer MockHost(sc: u64): User32EHost needs { port_guest_mem.GuestMemSys } {
+priv layer MockHost(sc: u64): User32EHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
         if len == 0u64 { return true }
         if addr == 0u64 { return false }
@@ -978,7 +978,7 @@ priv layer MockHost(sc: u64): User32EHost needs { port_guest_mem.GuestMemSys } {
 // ---------------------------------------------------------------------------
 
 test "contract, registration, ordinals, overlap, and destroy" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         assert DISPATCH_BASE == 0xFFFF_4000_2A00_0000u64
         assert DISPATCH_STRIDE == 16u64
         assert EXPORT_COUNT == 94u64
@@ -1083,7 +1083,7 @@ test "contract, registration, ordinals, overlap, and destroy" {
 }
 
 test "get gui resources flags, global handle, and metering" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let state = User32EState.new()
         let sc = scratch_alloc(mut state, 4096u64, true)
         let _ = wr_u32(sc + 8u64, 5u32) // gdi live
@@ -1116,7 +1116,7 @@ test "get gui resources flags, global handle, and metering" {
 }
 
 test "stock cursors, icons, cursor info, physical pos, and set system cursor" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let state = User32EState.new()
         let sc = scratch_alloc(mut state, 4096u64, true)
         provide { MockHost(sc) } {
@@ -1163,7 +1163,7 @@ test "stock cursors, icons, cursor info, physical pos, and set system cursor" {
 }
 
 test "icon resource, lookup, copy image, rle, bmp, oem, and draw blend" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         // RLE8 simple encoded run (2x2: pixel 1,1 then EOL then pixel 2,2 then EOB)
         let rle8: [u8; 10] = [2u8, 1u8, 0u8, 0u8, 2u8, 2u8, 0u8, 1u8, 0u8, 0u8]
         let .Some(dec8) = rle_decode_indices(rle8, 2u64, 2u64, 8u64, 4u64) else {
@@ -1303,7 +1303,7 @@ test "icon resource, lookup, copy image, rle, bmp, oem, and draw blend" {
 }
 
 test "pe_view_from_hinstance and LoadIconA read PROT_NONE image via User32EHost.read_guest" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         provide { User32EHost.Unavailable } {
             assert User32EHost.read_guest(0x10000u64, 0u64) == .Some([])
             assert User32EHost.read_guest(0x10000u64, 2u64).is_none()

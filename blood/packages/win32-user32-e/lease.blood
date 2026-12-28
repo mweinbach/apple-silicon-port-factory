@@ -55,7 +55,8 @@ priv fn u32e_scratch_free(ptr: u64) needs {
 }
 
 priv fn u32e_scratch_str_w(s: str) -> u64 needs {
-    port_guest_mem.GuestMemSys, User32EStateLease
+    port_guest_mem.GuestMemSys, User32EStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = User32EStateLease.take() else { return 0u64 }
     let p = scratch_str_w(mut st, s)
@@ -64,7 +65,8 @@ priv fn u32e_scratch_str_w(s: str) -> u64 needs {
 }
 
 priv fn u32e_scratch_wide_z(units: [u16]) -> u64 needs {
-    port_guest_mem.GuestMemSys, User32EStateLease
+    port_guest_mem.GuestMemSys, User32EStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = User32EStateLease.take() else { return 0u64 }
     let p = scratch_wide_z(mut st, units)
@@ -73,7 +75,8 @@ priv fn u32e_scratch_wide_z(units: [u16]) -> u64 needs {
 }
 
 priv fn u32e_scratch_bytes(data: [u8]) -> u64 needs {
-    port_guest_mem.GuestMemSys, User32EStateLease
+    port_guest_mem.GuestMemSys, User32EStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = User32EStateLease.take() else { return 0u64 }
     let p = scratch_bytes(mut st, data)
@@ -185,7 +188,8 @@ priv fn u32e_nav_default_id_unlocked(dialog: u64) -> i64 needs { User32EHost, Us
 }
 
 priv fn u32e_nav_set_default_id_unlocked(dialog: u64, id: u16) needs {
-    port_guest_mem.GuestMemSys, User32EHost, User32EStateLease
+    port_guest_mem.GuestMemSys, User32EHost, User32EStateLease,
+    win32_rt_base.GuestIo
 } {
     let updated = false
     if User32EStateLease.take() is .Some(st) {
@@ -238,7 +242,8 @@ priv fn u32e_nav_next_control_unlocked(dialog: u64, wp: u64, lp: i64) needs {
 }
 
 priv fn u32e_nav_accelerator_unlocked(dialog: u64, msg: Msg, raw_va: u64) -> bool needs {
-    port_guest_mem.GuestMemSys, User32EHost, User32EStateLease
+    port_guest_mem.GuestMemSys, User32EHost, User32EStateLease,
+    win32_rt_base.GuestIo
 } {
     if msg.message == WM_CHAR {
         let code = User32EHost.send_message(true, msg.hwnd, WM_GETDLGCODE, msg.wparam, raw_va.cast_signed())
@@ -310,7 +315,7 @@ priv fn u32e_def_ansi_dlg_proc_unlocked(
     msg: u32,
     wp: u64,
     lp: i64,
-) -> i64 needs { port_guest_mem.GuestMemSys, User32EHost, User32EStateLease } {
+) -> i64 needs { port_guest_mem.GuestMemSys, User32EHost, User32EStateLease, win32_rt_base.GuestIo } {
     if msg == WM_SETTEXT && lp != 0i64 {
         let .Some(text) = read_guest_text(lp.cast_unsigned(), true, MAX_CONVERT_UNITS) else {
             set_last_error(ERR_NOACCESS)
@@ -331,7 +336,7 @@ priv fn def_dlg_proc_unlocked(
     wparam: u64,
     lparam: i64,
     ansi: bool,
-) -> i64 needs { port_guest_mem.GuestMemSys, User32EHost, User32EStateLease } {
+) -> i64 needs { port_guest_mem.GuestMemSys, User32EHost, User32EStateLease, win32_rt_base.GuestIo } {
     if User32EHost.user_api_proc(hdlg, msg, wparam, lparam, !ansi) is .Some(r) {
         return r
     }
@@ -411,7 +416,7 @@ priv fn is_dialog_message_unlocked(
     hdlg: u64,
     lp_msg_va: u64,
     unicode: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost, User32EStateLease } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost, User32EStateLease, win32_rt_base.GuestIo } {
     if !User32EHost.window_exists(hdlg) || lp_msg_va == 0u64 {
         return WIN_FALSE
     }
@@ -557,7 +562,7 @@ priv fn create_dialog_indirect_unlocked(
     init_param: i64,
     modal: bool,
     ansi: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost, User32EStateLease } {
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost, User32EStateLease, win32_rt_base.GuestIo } {
     let tmpl_opt: Option<ParsedTemplate> = if User32EStateLease.take() is .Some(st) {
         let t = parse_dialog_template(mut st, tmpl_ptr, tmpl_limit)
         User32EStateLease.put(move st)
@@ -835,7 +840,7 @@ priv fn run_modal_dialog_unlocked(
     dlg_proc: u64,
     init_param: i64,
     ansi: bool,
-) -> i64 needs { port_guest_mem.GuestMemSys, User32EHost, User32EStateLease } {
+) -> i64 needs { port_guest_mem.GuestMemSys, User32EHost, User32EStateLease, win32_rt_base.GuestIo } {
     let disabled_owner = if hwnd_parent != 0u64 && User32EHost.window_exists(hwnd_parent) {
         to_i32(User32EHost.call_sys(.EnableWindow, hwnd_parent, 0u64, 0u64, 0u64)) == WIN_FALSE
     } else {
@@ -885,7 +890,7 @@ priv fn run_modal_dialog_unlocked(
 priv fn end_dialog_unlocked(
     hdlg: u64,
     n_result: i64,
-) -> User32EUnlockedResult needs { port_guest_mem.GuestMemSys, User32EHost, User32EStateLease } {
+) -> User32EUnlockedResult needs { port_guest_mem.GuestMemSys, User32EHost, User32EStateLease, win32_rt_base.GuestIo } {
     let ready = u32e_check_ready()
     if ready < 0i32 { return .StateUnavailable }
     if ready == 0i32 { return .Fallback }
@@ -930,11 +935,12 @@ priv fn is_leased_dialog_id(id: u32) -> bool {
 
 /// Dispatch dialog lifecycle, modal loops, `DefDlgProc{A,W}`,
 /// `IsDialogMessage{,A,W}`, `EndDialog`, and stateless dialog-item messaging
-/// without holding the `User32EState` slot lease across `User32EHost` callbacks.
-pub fn try_dispatch_unlocked(
+/// without holding the `User32EState` slot lease across `User32EHost` callbacks,
+/// routing caller-buffer access through `win32_rt_base.GuestIo`.
+pub fn try_dispatch_unlocked_io(
     va: u64,
     a: Win64Args,
-) -> User32EUnlockedResult needs { port_guest_mem.GuestMemSys, User32EHost, User32EStateLease } {
+) -> User32EUnlockedResult needs { port_guest_mem.GuestMemSys, User32EHost, User32EStateLease, win32_rt_base.GuestIo } {
     if va == REPLACEMENT_END_DIALOG_VA {
         return end_dialog_unlocked(a.rcx, a.rdx.cast_signed())
     }
@@ -984,4 +990,14 @@ pub fn try_dispatch_unlocked(
         _ => return .Fallback
     }
     .Handled(r)
+}
+
+/// Dispatch unlocked `win32_user32_e` entry points under `win32_rt_base.GuestIo.Direct`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> User32EUnlockedResult needs { port_guest_mem.GuestMemSys, User32EHost, User32EStateLease } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
+    }
 }

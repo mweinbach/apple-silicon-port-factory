@@ -31,7 +31,7 @@ priv fn parse_u16_decimal(s: str) -> Option<u16> {
 priv fn icon_res_id(
     name_va: u64,
     ansi: bool,
-) -> Option<IconResId> needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> Option<IconResId> needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 { return .None }
     if is_int_resource(name_va) {
         return .Some(IconResId { is_int: true, int_id: to_u16(name_va), name: "" })
@@ -90,7 +90,7 @@ priv fn pe_view_from_hinstance(
     } else if User32EHost.heap_size(handle) is .Some(sz) {
         bound = sz
     }
-    if base < 0x10000u64 || bound < 64u64 || !valid_accessible(base, 64u64, false) {
+    if base < 0x10000u64 || bound < 64u64 || !valid_host_readable(base, 64u64) {
         return .None
     }
     let dos = pe_rd_bytes(base, 64u64)?
@@ -98,12 +98,12 @@ priv fn pe_view_from_hinstance(
     let e_lfanew = le_u32(dos.view_of(), 0x3Cu64).to_u64()
     if e_lfanew < 0x40u64 || e_lfanew > 0x0010_0000u64 { return .None }
     let nt = checked_add64(base, e_lfanew)?
-    if (e_lfanew + 24u64) > bound || !valid_accessible(nt, 24u64, false) { return .None }
+    if (e_lfanew + 24u64) > bound || !valid_host_readable(nt, 24u64) { return .None }
     let nt_hdr = pe_rd_bytes(nt, 24u64)?
     if le_u32(nt_hdr.view_of(), 0u64) != 0x0000_4550u32 { return .None }
     let opt_size = le_u16(nt_hdr.view_of(), 20u64).to_u64()
     let opt = nt + 24u64
-    if opt_size < 96u64 || (e_lfanew + 24u64 + opt_size) > bound || !valid_accessible(opt, opt_size, false) {
+    if opt_size < 96u64 || (e_lfanew + 24u64 + opt_size) > bound || !valid_host_readable(opt, opt_size) {
         return .None
     }
     let opt_hdr = pe_rd_bytes(opt, opt_size)?
@@ -128,7 +128,7 @@ priv fn pe_view_from_hinstance(
     if rsrc_rva == 0u64 || rsrc_size < 16u64 || checked_add64(rsrc_rva, rsrc_size)? > image_size {
         return .None
     }
-    if !valid_accessible(base + rsrc_rva, rsrc_size, false) { return .None }
+    if !valid_host_readable(base + rsrc_rva, rsrc_size) { return .None }
     .Some(PeImageView { base, image_size, rsrc_rva, rsrc_size })
 }
 
@@ -221,7 +221,7 @@ priv fn pe_find_resource_span(
     let data_rva = pe_rsrc_u32(v, leaf_off)?.to_u64()
     let data_size = pe_rsrc_u32(v, leaf_off + 4u64)?.to_u64()
     if data_size == 0u64 || checked_add64(data_rva, data_size)? > v.image_size { return .None }
-    if !valid_accessible(v.base + data_rva, data_size, false) { return .None }
+    if !valid_host_readable(v.base + data_rva, data_size) { return .None }
     .Some((v.base + data_rva, data_size))
 }
 

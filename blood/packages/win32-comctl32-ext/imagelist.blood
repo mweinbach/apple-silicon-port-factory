@@ -63,7 +63,7 @@ priv struct DragState {
     hwnd_lock: u64 = 0
 }
 
-priv fn ensure_iml_vtbl(mut state: Comctl32ExtState) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn ensure_iml_vtbl(mut state: Comctl32ExtState) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if state.iml_vtbl_va != 0u64 { return state.iml_vtbl_va }
     let va = heap_alloc_zero(mut state, COM_IML_SLOT_COUNT * 8u64)
     if va == 0u64 { return 0u64 }
@@ -98,7 +98,7 @@ priv fn copy_slot(
     cy: i32,
     flags: u32,
     pal: [u8],
-) -> Option<ImageSlot> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> Option<ImageSlot> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     let .Some((hbm_image, hbm_mask)) = iml_copy_cell(mut state, src.hbm_image, src.hbm_mask, cx, cy, flags, pal) else {
         return .None
     }
@@ -116,7 +116,7 @@ priv fn iml_add_ref(mut state: Comctl32ExtState, himl: u64) -> u32 {
 priv fn iml_release(
     mut state: Comctl32ExtState,
     himl: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if himl == 0u64 { return 0u32 }
     let .Some(rec) = state.image_lists.remove(himl) else { return 0u32 }
     if rec.refs > 1u32 {
@@ -139,7 +139,7 @@ priv fn iml_qi(
     himl: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 || !can_write_guest(ppv_va, 8u64) { return E_POINTER }
     wr_u64(ppv_va, 0u64)
     if !state.image_lists.contains(himl) { return E_INVALIDARG }
@@ -164,7 +164,7 @@ pub fn image_list_create(
     flags: u32,
     c_initial: i32,
     c_grow: i32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !iml_valid_size(cx, cy, 1u64) || c_initial < 0 { return 0u64 }
     let vtbl = ensure_iml_vtbl(mut state)
     if vtbl == 0u64 { return 0u64 }
@@ -189,7 +189,7 @@ pub fn image_list_create(
 pub fn image_list_destroy(
     mut state: Comctl32ExtState,
     himl: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if himl == 0u64 { return WIN32_TRUE }
     if !state.image_lists.contains(himl) { return WIN32_FALSE }
     let _ = iml_release(mut state, himl)
@@ -247,7 +247,7 @@ priv fn add_strip(
     hbm_image: u64,
     hbm_mask: u64,
     key: Option<u32>,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     let .Some(rec) = state.image_lists.remove(himl) else { return -1 }
     if !iml_valid_size(rec.cx, rec.cy, 1u64) {
         state.image_lists.insert(himl, move rec)
@@ -311,7 +311,7 @@ pub fn image_list_add(
     himl: u64,
     hbm_image: u64,
     hbm_mask: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     add_strip(mut state, himl, hbm_image, hbm_mask, .None)
 }
 
@@ -320,7 +320,7 @@ pub fn image_list_add_masked(
     himl: u64,
     hbm_image: u64,
     cr_mask: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     add_strip(mut state, himl, hbm_image, 0u64, .Some(cr_mask))
 }
 
@@ -330,7 +330,7 @@ pub fn image_list_replace(
     i: i32,
     hbm_image: u64,
     hbm_mask: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     let .Some(rec) = state.image_lists.remove(himl) else { return WIN32_FALSE }
     if i < 0 || i.cast_unsigned().to_u64() >= rec.images.len() {
         state.image_lists.insert(himl, move rec)
@@ -367,7 +367,7 @@ pub fn image_list_replace_icon(
     himl: u64,
     i: i32,
     hicon: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if hicon == 0u64 || !state.image_lists.contains(himl) { return -1 }
     // ICONINFO (x64, 32 bytes): fIcon @0, xHot @4, yHot @8, hbmMask @16, hbmColor @24.
     let ii_va = heap_alloc_zero(mut state, 32u64)
@@ -418,7 +418,7 @@ pub fn image_list_add_icon(
     mut state: Comctl32ExtState,
     himl: u64,
     hicon: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     image_list_replace_icon(mut state, himl, -1, hicon)
 }
 
@@ -461,7 +461,7 @@ pub fn image_list_get_icon_size(
     himl: u64,
     cx_va: u64,
     cy_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if (cx_va != 0u64 && !can_write_guest(cx_va, 4u64)) || (cy_va != 0u64 && !can_write_guest(cy_va, 4u64)) {
         return WIN32_FALSE
     }
@@ -552,7 +552,7 @@ pub fn image_list_draw_ex(
     rgb_bk: u32,
     rgb_fg: u32,
     f_style: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     image_list_draw_params(mut state, DrawParams {
         himl, i, hdc_dst, x, y, cx: dx, cy: dy,
         x_bitmap: 0, y_bitmap: 0, rgb_bk, rgb_fg, f_style, dw_rop: SRCCOPY,
@@ -568,14 +568,14 @@ pub fn image_list_draw(
     x: i32,
     y: i32,
     f_style: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     image_list_draw_ex(mut state, himl, i, hdc_dst, x, y, 0, 0, CLR_DEFAULT, CLR_DEFAULT, f_style)
 }
 
 priv fn image_list_draw_params(
     mut state: Comctl32ExtState,
     p: DrawParams,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if p.i < 0 { return WIN32_FALSE }
     let info: Option<(i32, i32, u32, u32, u64, u64, u64, u64, bool)> = match state.image_lists.get_view(p.himl) {
         .Some(rec) => {
@@ -609,7 +609,7 @@ priv fn image_list_draw_params(
 pub fn image_list_draw_indirect(
     mut state: Comctl32ExtState,
     pimldp_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if pimldp_va == 0u64 || !can_read_guest(pimldp_va, 4u64) { return WIN32_FALSE }
     let cb = rd_u32(pimldp_va)
     if cb < IML_DRAW_V3_SIZE { return WIN32_FALSE }
@@ -639,7 +639,7 @@ pub fn image_list_draw_indirect(
 pub fn image_list_duplicate(
     mut state: Comctl32ExtState,
     himl: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     let .Some(src) = state.image_lists.remove(himl) else { return 0u64 }
     let dup = image_list_create(mut state, src.cx, src.cy, src.flags, src.images.len().to_i32(), src.storage.grow.to_i32())
     if dup == 0u64 {
@@ -684,7 +684,7 @@ pub fn image_list_copy(
     himl_src: u64,
     i_src: i32,
     u_flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if i_dst < 0 || i_src < 0 { return WIN32_FALSE }
     let id = i_dst.cast_unsigned().to_u64()
     let is_ = i_src.cast_unsigned().to_u64()
@@ -750,7 +750,7 @@ pub fn image_list_get_image_info(
     himl: u64,
     i: i32,
     info_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     // IMAGEINFO (x64, 40 bytes): hbmImage @0, hbmMask @8, Unused1 @16, Unused2 @20, rcImage @24.
     if info_va == 0u64 || !can_write_guest(info_va, 40u64) || i < 0 { return WIN32_FALSE }
     let .Some(rec) = state.image_lists.get_view(himl) else { return WIN32_FALSE }
@@ -770,7 +770,7 @@ pub fn image_list_get_image_rect(
     himl: u64,
     i: i32,
     prc_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if prc_va == 0u64 || !can_write_guest(prc_va, 16u64) || i < 0 { return WIN32_FALSE }
     let .Some(rec) = state.image_lists.get_view(himl) else { return WIN32_FALSE }
     if i.cast_unsigned().to_u64() >= rec.images.len() { return WIN32_FALSE }
@@ -783,7 +783,7 @@ pub fn image_list_get_icon(
     himl: u64,
     i: i32,
     flags: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if i < 0 || (flags & (0xFFFF_FFFFu32 ^ 0x1F37u32)) != 0u32 { return 0u64 }
     let snap: Option<(i32, i32, u32, u64, u64, u64, u64, bool)> = match state.image_lists.get_view(himl) {
         .Some(rec) => {
@@ -844,7 +844,7 @@ pub fn image_list_merge(
     i2: i32,
     dx: i32,
     dy: i32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     let l1: Option<(MergeLayer, u32)> = match state.image_lists.get_view(himl1) {
         .Some(r) => {
             let hc = i1 >= 0 && i1.cast_unsigned().to_u64() < r.images.len()
@@ -890,7 +890,7 @@ priv fn drag_show(
     mut state: Comctl32ExtState,
     mut d: DragState,
     visible: bool,
-) -> (DragState, i32) needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> (DragState, i32) needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if visible == d.visible { return (d, WIN32_FALSE) }
     let .Some(x) = checked_sub_i32(d.x_pos, d.x_hot) else { return (d, WIN32_FALSE) }
     let .Some(y) = checked_sub_i32(d.y_pos, d.y_hot) else { return (d, WIN32_FALSE) }
@@ -933,7 +933,7 @@ pub fn image_list_begin_drag(
     i_track: i32,
     dx_hot: i32,
     dy_hot: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if state.drag.is_some() || i_track < 0 { return WIN32_FALSE }
     let .Some(src) = state.image_lists.remove(himl) else { return WIN32_FALSE }
     let idx = i_track.cast_unsigned().to_u64()
@@ -965,7 +965,7 @@ pub fn image_list_begin_drag(
     WIN32_TRUE
 }
 
-pub fn image_list_end_drag(mut state: Comctl32ExtState) needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+pub fn image_list_end_drag(mut state: Comctl32ExtState) needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     let .Some(d0) = state.drag else { return }
     state.drag = .None
     let d = d0
@@ -983,7 +983,7 @@ pub fn image_list_drag_enter(
     hwnd_lock: u64,
     x: i32,
     y: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     let .Some(d0) = state.drag else { return WIN32_FALSE }
     let d = d0
     if d.visible { return WIN32_FALSE }
@@ -998,7 +998,7 @@ pub fn image_list_drag_enter(
 pub fn image_list_drag_leave(
     mut state: Comctl32ExtState,
     _hwnd_lock: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     let .Some(d0) = state.drag else { return WIN32_FALSE }
     let d = d0
     if !d.visible { return WIN32_TRUE }
@@ -1011,7 +1011,7 @@ pub fn image_list_drag_move(
     mut state: Comctl32ExtState,
     x: i32,
     y: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     let .Some(d0) = state.drag else { return WIN32_FALSE }
     let d = d0
     let vis = d.visible
@@ -1038,7 +1038,7 @@ pub fn image_list_drag_move(
 pub fn image_list_drag_show_nolock(
     mut state: Comctl32ExtState,
     f_show: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     let .Some(d0) = state.drag else { return WIN32_FALSE }
     let (d1, res) = drag_show(mut state, mut d0, f_show != WIN32_FALSE)
     state.drag = .Some(d1)
@@ -1049,7 +1049,7 @@ pub fn image_list_get_drag_image(
     state: Comctl32ExtState,
     ppt_va: u64,
     ppt_hot_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if (ppt_va != 0u64 && !can_write_guest(ppt_va, 8u64)) || (ppt_hot_va != 0u64 && !can_write_guest(ppt_hot_va, 8u64)) {
         return 0u64
     }
@@ -1071,7 +1071,7 @@ pub fn image_list_set_drag_cursor_image(
     i_drag: i32,
     dx_hot: i32,
     dy_hot: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     let .Some(d0) = state.drag else { return WIN32_FALSE }
     let merged = image_list_merge(mut state, d0.base, 0, himl_drag, i_drag, dx_hot, dy_hot)
     if merged == 0u64 { return WIN32_FALSE }
@@ -1117,7 +1117,7 @@ pub fn image_list_load_image_w(
     cr_mask: u32,
     u_type: u32,
     u_flags: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if lpbmp_va == 0u64 || cx_in < 0 { return 0u64 }
     if u_type == 0u32 {
         let img = if (u_flags & 0x10u32) != 0u32 {
@@ -1200,7 +1200,7 @@ pub fn image_list_load_image_a(
     cr_mask: u32,
     u_type: u32,
     u_flags: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if lpbmp_va <= 0xFFFFu64 {
         return image_list_load_image_w(mut state, hi, lpbmp_va, cx, c_grow, cr_mask, u_type, u_flags)
     }
@@ -1218,7 +1218,7 @@ pub fn image_list_set_color_table(
     start: i32,
     len: i32,
     prgb_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     let .Some(rec) = state.image_lists.remove(himl) else { return 0u32 }
     let old = iml_effective_palette(rec.storage, rec.flags)
     let old_n = old.len() / 4u64

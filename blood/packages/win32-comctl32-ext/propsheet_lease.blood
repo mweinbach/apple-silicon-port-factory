@@ -52,7 +52,7 @@ priv fn ps_lease_send_notify(
     sheet_hwnd: u64,
     code: u32,
     l_param: i64,
-) -> Option<i64> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, Comctl32ExtStateLease } {
+) -> Option<i64> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, Comctl32ExtStateLease, win32_rt_base.GuestIo } {
     let state = Comctl32ExtStateLease.take()?
     let target: Option<(u64, bool, u64)> = match find_sheet_by_token(state, tok) {
         .Some(idx) => {
@@ -88,7 +88,7 @@ priv fn ps_lease_apply_page(
     tok: u64,
     sheet_hwnd: u64,
     is_ok: bool,
-) -> Option<bool> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, Comctl32ExtStateLease } {
+) -> Option<bool> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, Comctl32ExtStateLease, win32_rt_base.GuestIo } {
     if ps_lease_ended_or_gone(tok, sheet_hwnd)? { return .Some(false) }
     if ps_lease_send_notify(tok, sheet_hwnd, PSN_KILLACTIVE, 0i64)? != 0i64 { return .Some(false) }
     if ps_lease_ended_or_gone(tok, sheet_hwnd)? { return .Some(false) }
@@ -122,7 +122,7 @@ priv fn ps_lease_cancel(
     tok: u64,
     sheet_hwnd: u64,
     from_close: bool,
-) -> bool needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, Comctl32ExtStateLease } {
+) -> bool needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, Comctl32ExtStateLease, win32_rt_base.GuestIo } {
     let .Some(gone0) = ps_lease_ended_or_gone(tok, sheet_hwnd) else { return false }
     if gone0 { return true }
     let .Some(deny) = ps_lease_send_notify(tok, sheet_hwnd, PSN_QUERYCANCEL, 0i64) else { return false }
@@ -161,7 +161,7 @@ priv fn ps_lease_fail_init(
 priv fn ps_lease_init_dialog(
     tok: u64,
     hwnd: u64,
-) -> Comctl32ExtUnlockedResult needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, Comctl32ExtStateLease } {
+) -> Comctl32ExtUnlockedResult needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, Comctl32ExtStateLease, win32_rt_base.GuestIo } {
     let .Some(state) = Comctl32ExtStateLease.take() else { return .StateUnavailable }
     let .Some(i0) = find_sheet_by_token(state, tok) else {
         Comctl32ExtStateLease.put(move state)
@@ -284,7 +284,7 @@ priv fn sheet_dialog_proc_unlocked(
     msg: u32,
     wparam: u64,
     lparam: u64,
-) -> Comctl32ExtUnlockedResult needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, Comctl32ExtStateLease } {
+) -> Comctl32ExtUnlockedResult needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, Comctl32ExtStateLease, win32_rt_base.GuestIo } {
     if msg == WM_INITDIALOG {
         let .Some(state) = Comctl32ExtStateLease.take() else { return .StateUnavailable }
         let ok = match find_sheet_by_token(state, lparam) {
@@ -401,7 +401,7 @@ priv fn ps_prepare_locked(
     mut state: Comctl32ExtState,
     lppsh: u64,
     sheet_unicode: bool,
-) -> Option<PreparedSheet> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> Option<PreparedSheet> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if lppsh == 0u64 { set_last_error(ERROR_INVALID_PARAMETER); return .None }
     if !can_read_guest(lppsh, 4u64) { set_last_error(ERROR_NOACCESS); return .None }
     let dw_size = rd_u32(lppsh).to_u64()
@@ -491,7 +491,7 @@ priv fn ps_prepare_locked(
 priv fn property_sheet_unlocked(
     lppsh: u64,
     sheet_unicode: bool,
-) -> Comctl32ExtUnlockedResult needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, Comctl32ExtStateLease } {
+) -> Comctl32ExtUnlockedResult needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, Comctl32ExtStateLease, win32_rt_base.GuestIo } {
     let .Some(state) = Comctl32ExtStateLease.take() else { return .StateUnavailable }
     let prep_opt: Option<PreparedSheet> = if state.destroyed {
         set_last_error(ERROR_INVALID_PARAMETER)

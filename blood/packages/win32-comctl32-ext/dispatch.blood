@@ -343,7 +343,7 @@ priv fn dispatch_range_0(
     mut state: Comctl32ExtState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     match id {
         0u32 => {
             do_reader_mode(mut state, a.rcx)
@@ -486,7 +486,7 @@ priv fn dispatch_range_1(
     mut state: Comctl32ExtState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     match id {
         64u32 => .Some(i32_to_rax(flat_sb_get_scroll_pos(state, a.rcx, low_i32(a.rdx))))
         65u32 => .Some(i32_to_rax(flat_sb_get_scroll_prop(state, a.rcx, low_i32(a.rdx), a.r8)))
@@ -607,7 +607,7 @@ priv fn dispatch_range_2(
     mut state: Comctl32ExtState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     match id {
         128u32 => .Some(i32_to_rax(load_icon_metric(a.rcx, a.rdx, low_i32(a.r8), a.r9)))
         129u32 => {
@@ -690,12 +690,13 @@ priv fn dispatch_range_2(
     }
 }
 
-/// Dispatch an internal callback slot (`0..7`).
-pub fn dispatch_internal_cb(
+/// Dispatch an internal callback slot (`0..7`) with `Comctl32ExtHost` and
+/// `win32_rt_base.GuestIo`.
+pub fn dispatch_internal_cb_io(
     mut state: Comctl32ExtState,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     match slot {
         CB_SLOT_COMMON_WNDPROC => .Some(Comctl32ExtHost.def_window_proc_w(a.rcx, low_u32(a.rdx), a.r8, a.r9))
         CB_SLOT_PATH_WORD_BREAK => .Some(i32_to_rax(path_word_break_proc(a.rcx, low_i32(a.rdx), low_i32(a.r8), low_i32(a.r9))))
@@ -708,15 +709,60 @@ pub fn dispatch_internal_cb(
     }
 }
 
+/// Dispatch an internal callback slot (`0..7`).
+pub fn dispatch_internal_cb(
+    mut state: Comctl32ExtState,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_internal_cb_io(mut state, slot, a)
+    }
+}
+
+/// Dispatch a public export slot `id` (`0..EXPORT_COUNT`) with `Comctl32ExtHost`
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_by_id_with_host_io(
+    mut state: Comctl32ExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
+    if id < 64u32 { return dispatch_range_0(mut state, id, a) }
+    if id < 128u32 { return dispatch_range_1(mut state, id, a) }
+    if id.to_u64() < EXPORT_COUNT { return dispatch_range_2(mut state, id, a) }
+    .None
+}
+
 /// Dispatch a public export slot `id` (`0..EXPORT_COUNT`) with `Comctl32ExtHost`.
 pub fn dispatch_by_id_with_host(
     mut state: Comctl32ExtState,
     id: u32,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
-    if id < 64u32 { return dispatch_range_0(mut state, id, a) }
-    if id < 128u32 { return dispatch_range_1(mut state, id, a) }
-    if id.to_u64() < EXPORT_COUNT { return dispatch_range_2(mut state, id, a) }
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut state, id, a)
+    }
+}
+
+/// Dispatch any synthetic VA (export, `IImageList` COM slot, or internal
+/// callback slot) relative to `(base, stride)` using `Comctl32ExtHost` and
+/// `win32_rt_base.GuestIo`.
+pub fn dispatch_va_at_with_host_io(
+    mut state: Comctl32ExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
+    if export_id_from_va(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host_io(mut state, id, a)
+    }
+    if com_slot_from_va(base, stride, va) is .Some(slot) {
+        return dispatch_iml_com_slot(mut state, slot, a)
+    }
+    if internal_cb_slot_from_va(base, stride, va) is .Some(slot) {
+        return dispatch_internal_cb_io(mut state, slot, a)
+    }
     .None
 }
 
@@ -729,16 +775,19 @@ pub fn dispatch_va_at_with_host(
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
-    if export_id_from_va(base, stride, va) is .Some(id) {
-        return dispatch_by_id_with_host(mut state, id, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut state, base, stride, va, a)
     }
-    if com_slot_from_va(base, stride, va) is .Some(slot) {
-        return dispatch_iml_com_slot(mut state, slot, a)
-    }
-    if internal_cb_slot_from_va(base, stride, va) is .Some(slot) {
-        return dispatch_internal_cb(mut state, slot, a)
-    }
-    .None
+}
+
+/// Dispatch a default-band synthetic VA using `Comctl32ExtHost` and
+/// `win32_rt_base.GuestIo`.
+pub fn dispatch_va_with_host_io(
+    mut state: Comctl32ExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
+    dispatch_va_at_with_host_io(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
 }
 
 /// Dispatch a default-band synthetic VA using `Comctl32ExtHost`.
@@ -747,7 +796,9 @@ pub fn dispatch_va_with_host(
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
-    dispatch_va_at_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut state, va, a)
+    }
 }
 
 /// Dispatch a synthetic VA relative to `(base, stride)` using the fail-closed

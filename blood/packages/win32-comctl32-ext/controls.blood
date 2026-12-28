@@ -88,7 +88,7 @@ pub fn get_window_subclass(
     pfn: u64,
     id: u64,
     pdw_ref_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if pdw_ref_va != 0u64 && can_write_guest(pdw_ref_va, 8u64) {
         wr_u64(pdw_ref_va, 0u64)
     }
@@ -173,7 +173,7 @@ priv fn invoke_subclass_node(
     msg: u32,
     wp: u64,
     lp: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if node.pfn == internal_cb_va(state, CB_SLOT_DRAG_PROC) {
         return drag_proc(mut state, hwnd, msg, wp, lp, node.id)
     }
@@ -189,7 +189,7 @@ pub fn def_subclass_proc(
     msg: u32,
     wp: u64,
     lp: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if hwnd == 0u64 || state.destroyed { return 0u64 }
     let found: Option<(u64, u64, u64)> = .None
     let k = state.subclass_stack.len()
@@ -245,7 +245,7 @@ pub fn dispatch_subclass_message(
     msg: u32,
     wp: u64,
     lp: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if hwnd == 0u64 || state.destroyed { return 0u64 }
     let .Some(hdr) = state.subclasses.remove(hwnd) else {
         return Comctl32ExtHost.def_window_proc_w(hwnd, msg, wp, lp)
@@ -290,7 +290,7 @@ pub fn task_dialog_indirect(
     pn_button_va: u64,
     pn_radio_va: u64,
     pf_ver_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if pn_button_va != 0u64 && can_write_guest(pn_button_va, 4u64) { wr_i32(pn_button_va, 0) }
     if pn_radio_va != 0u64 && can_write_guest(pn_radio_va, 4u64) { wr_i32(pn_radio_va, 0) }
     if pf_ver_va != 0u64 && can_write_guest(pf_ver_va, 4u64) { wr_i32(pf_ver_va, WIN32_FALSE) }
@@ -317,7 +317,7 @@ pub fn task_dialog(
     common_buttons: u32,
     icon_va: u64,
     pn_button_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     let cfg_va = heap_alloc_zero(mut state, 160u64)
     if cfg_va == 0u64 { return E_OUTOFMEMORY }
     wr_u32(cfg_va, TASKDIALOGCONFIG_SIZE)
@@ -414,7 +414,7 @@ pub fn flat_sb_get_scroll_info(
     hwnd: u64,
     code: i32,
     lpsi_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if lpsi_va == 0u64 || !can_read_guest(lpsi_va, 28u64) || !can_write_guest(lpsi_va, 28u64) {
         return WIN32_FALSE
     }
@@ -455,7 +455,7 @@ pub fn flat_sb_set_scroll_info(
     code: i32,
     lpsi_va: u64,
     _redraw: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if lpsi_va == 0u64 || !can_read_guest(lpsi_va, 28u64) { return 0 }
     let .Some(win) = state.flat_sb.remove(hwnd) else { return 0 }
     let mask = rd_u32(lpsi_va + 4u64)
@@ -502,7 +502,7 @@ pub fn flat_sb_get_scroll_range(
     code: i32,
     lp_min_va: u64,
     lp_max_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     let .Some(win) = state.flat_sb.get_view(hwnd) else { return WIN32_FALSE }
     let bar = match code { 0 => win.horz, 1 => win.vert, _ => return WIN32_FALSE }
     if lp_min_va != 0u64 && can_write_guest(lp_min_va, 4u64) { wr_i32(lp_min_va, bar.min) }
@@ -540,7 +540,7 @@ pub fn flat_sb_get_scroll_prop(
     hwnd: u64,
     index: i32,
     p_val_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if p_val_va == 0u64 || !can_write_guest(p_val_va, 8u64) { return WIN32_FALSE }
     let .Some(win) = state.flat_sb.get_view(hwnd) else { return WIN32_FALSE }
     let val = win.props.lookup(index) ?? 0i64
@@ -573,7 +573,7 @@ priv struct MruList {
 pub fn create_mru_list(
     mut state: Comctl32ExtState,
     info_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if info_va == 0u64 || !can_read_guest(info_va, 8u64) { return 0u64 }
     let n_max = clamp_i32(rd_u32(info_va + 4u64).cast_signed(), 1, 29).cast_unsigned().to_u64()
     let .Ok(raw) = try state.mru_lists.insert(.Other, MruList { max_items: n_max, items: [] }) else {
@@ -638,7 +638,7 @@ pub fn add_mru_data(
     h_list: u64,
     data_va: u64,
     cb_data: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if data_va == 0u64 || cb_data == 0u32 { return -1 }
     let len = min_u64(cb_data.to_u64(), MAX_ALLOC_BYTES)
     if !can_read_guest(data_va, len) { return -1 }
@@ -649,7 +649,7 @@ pub fn add_mru_string_a(
     mut state: Comctl32ExtState,
     h_list: u64,
     s_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if s_va == 0u64 { return -1 }
     let bytes = read_ansi_bytes_z(s_va, 65536u64)
     bytes.push(0u8)
@@ -660,7 +660,7 @@ pub fn add_mru_string_w(
     mut state: Comctl32ExtState,
     h_list: u64,
     s_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if s_va == 0u64 { return -1 }
     let units = read_wide_units_z(s_va, 65536u64)
     let raw = Vec.zeroed_u8((units.len() + 1u64) * 2u64)
@@ -674,7 +674,7 @@ pub fn enum_mru_list_a(
     pos: i32,
     buf_va: u64,
     buf_size: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     let .Some(raw) = untag_handle(h_list, MRU_HANDLE_TAG) else { return -1 }
     let .Some(mru) = state.mru_lists.get(raw) else { return -1 }
     if pos < 0 { return mru.items.len().to_i32() }
@@ -686,7 +686,7 @@ pub fn enum_mru_list_a(
     }
     let copy_len = min_u64(len, buf_size.to_u64())
     if !can_write_guest(buf_va, copy_len) { return -1 }
-    if copy_len > 0u64 { port_guest_mem.GuestMemSys.write_from(buf_va, mru.items[idx].view_of(), copy_len) }
+    if copy_len > 0u64 && !win32_rt_base.write_bytes_io(buf_va, mru.items[idx].view_range(0u64, copy_len)) { return -1 }
     (if copy_len > 0u64 { copy_len - 1u64 } else { 0u64 }).to_i32()
 }
 
@@ -696,7 +696,7 @@ pub fn enum_mru_list_w(
     pos: i32,
     buf_va: u64,
     buf_chars: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     let .Some(raw) = untag_handle(h_list, MRU_HANDLE_TAG) else { return -1 }
     let .Some(mru) = state.mru_lists.get(raw) else { return -1 }
     if pos < 0 { return mru.items.len().to_i32() }
@@ -708,7 +708,7 @@ pub fn enum_mru_list_w(
     }
     let copy_chars = min_u64(chars, buf_chars.to_u64())
     if !can_write_guest(buf_va, copy_chars * 2u64) { return -1 }
-    if copy_chars > 0u64 { port_guest_mem.GuestMemSys.write_from(buf_va, mru.items[idx].view_of(), copy_chars * 2u64) }
+    if copy_chars > 0u64 && !win32_rt_base.write_bytes_io(buf_va, mru.items[idx].view_range(0u64, copy_chars * 2u64)) { return -1 }
     (if copy_chars > 0u64 { copy_chars - 1u64 } else { 0u64 }).to_i32()
 }
 
@@ -717,7 +717,7 @@ priv fn find_mru_bytes(
     h_list: u64,
     needle: [u8],
     lp_reg_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     let .Some(raw) = untag_handle(h_list, MRU_HANDLE_TAG) else { return -1 }
     let .Some(mru) = state.mru_lists.get(raw) else { return -1 }
     for i in 0u64..mru.items.len() {
@@ -736,7 +736,7 @@ pub fn find_mru_data(
     data_va: u64,
     cb_data: u32,
     lp_reg_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if data_va == 0u64 || cb_data == 0u32 { return -1 }
     let len = min_u64(cb_data.to_u64(), MAX_ALLOC_BYTES)
     if !can_read_guest(data_va, len) { return -1 }
@@ -749,7 +749,7 @@ pub fn find_mru_string_a(
     h_list: u64,
     s_va: u64,
     lp_reg_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if s_va == 0u64 { return -1 }
     let bytes = read_ansi_bytes_z(s_va, 65536u64)
     bytes.push(0u8)
@@ -761,7 +761,7 @@ pub fn find_mru_string_w(
     h_list: u64,
     s_va: u64,
     lp_reg_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if s_va == 0u64 { return -1 }
     let units = read_wide_units_z(s_va, 65536u64)
     let raw = Vec.zeroed_u8((units.len() + 1u64) * 2u64)
@@ -814,7 +814,7 @@ pub fn create_status_window_a(
     text_va: u64,
     parent: u64,
     id: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if text_va == 0u64 {
         return create_status_window_w(state, style, 0u64, parent, id)
     }
@@ -831,7 +831,7 @@ pub fn draw_status_text_w(
     lprc_va: u64,
     text_va: u64,
     _flags: u32,
-) needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if hdc == 0u64 || lprc_va == 0u64 || text_va == 0u64 || !can_read_guest(lprc_va, 16u64) { return }
     let r_va = heap_alloc_zero(mut state, 16u64)
     if r_va == 0u64 { return }
@@ -846,7 +846,7 @@ pub fn draw_status_text_a(
     lprc_va: u64,
     text_va: u64,
     flags: u32,
-) needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if text_va == 0u64 { return }
     let s = read_ansi_str_lossy(text_va, MAX_STR_SCAN)
     let w_va = heap_alloc_wstr_z(mut state, s)
@@ -864,7 +864,7 @@ pub fn menu_help(
     module: u64,
     status: u64,
     ids_va: u64,
-) needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if msg != WM_MENUSELECT || !Comctl32ExtHost.is_window(status) { return }
     let flags = low_u16(wp >> 16u64)
     if flags == 0xFFFFu16 && lp == 0u64 {
@@ -893,7 +893,7 @@ pub fn show_hide_menu_ctl(
     hwnd: u64,
     command: u64,
     info_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if info_va == 0u64 || command == 0u64 || command > 0xFFFF_FFFFu64 || !can_read_guest(info_va, 8u64) {
         return WIN32_FALSE
     }
@@ -948,7 +948,7 @@ pub fn get_effective_client_rect(
     hwnd: u64,
     out_va: u64,
     info_va: u64,
-) needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !can_write_guest(out_va, 16u64) { return }
     if !Comctl32ExtHost.get_client_rect(hwnd, out_va) || info_va == 0u64 { return }
     let tmp_va = heap_alloc_zero(mut state, 16u64)
@@ -976,7 +976,7 @@ pub fn send_notify(
     from: u64,
     code: u32,
     header_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if to == 0u64 { return 0u64 }
     if from == std.u64.MAX {
         if header_va == 0u64 || !can_read_guest(header_va + 8u64, 8u64) { return 0u64 }
@@ -1008,7 +1008,7 @@ pub fn send_notify_ex(
     code: u32,
     header_va: u64,
     _reserved: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     let target = if to == 0u64 && Comctl32ExtHost.is_window(from) {
         Comctl32ExtHost.get_parent(from)
     } else {
@@ -1017,7 +1017,7 @@ pub fn send_notify_ex(
     send_notify(mut state, target, from, code, header_va)
 }
 
-priv fn is_path_delim(text_va: u64, len: i32, pos: i32) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn is_path_delim(text_va: u64, len: i32, pos: i32) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if text_va == 0u64 || pos < 0 || pos >= len { return false }
     let c = rd_u16(text_va + pos.cast_unsigned().to_u64() * 2u64)
     c == 0x2Fu16 || c == 0x5Cu16 || c == 0x2Eu16 || c == 0x20u16
@@ -1028,7 +1028,7 @@ pub fn path_word_break_proc(
     current_in: i32,
     len: i32,
     op: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if op == 2 { return if is_path_delim(text_va, len, current_in) { 1 } else { 0 } }
     let cur = current_in
     while cur >= 0 && cur < len && !is_path_delim(text_va, len, cur) {
@@ -1085,7 +1085,7 @@ priv fn drag_notify(
     mut state: Comctl32ExtState,
     hwnd: u64,
     code: u32,
-) -> i64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     let parent = Comctl32ExtHost.get_parent(hwnd)
     if parent == 0u64 { return 0 }
     let info_va = heap_alloc_zero(mut state, 24u64)
@@ -1104,7 +1104,7 @@ priv fn drag_end(
     mut state: Comctl32ExtState,
     hwnd: u64,
     mut d: DragListData,
-) -> DragListData needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> DragListData needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     d.dragging = false
     d.cursor_response = 0
     let _ = Comctl32ExtHost.kill_timer(hwnd, DRAG_TIMER_ID)
@@ -1142,7 +1142,7 @@ pub fn drag_proc(
     wp: u64,
     lp: u64,
     id: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     let .Some(d0) = state.drag_lists.lookup(hwnd) else {
         return def_subclass_proc(mut state, hwnd, msg, wp, lp)
     }
@@ -1215,7 +1215,7 @@ priv fn lb_item_rect(
     mut state: Comctl32ExtState,
     hwnd: u64,
     index: i32,
-) -> Option<Rect> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> Option<Rect> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     let r_va = heap_alloc_zero(mut state, 16u64)
     if r_va == 0u64 { return .None }
     let res = Comctl32ExtHost.send_message_w(hwnd, LB_GETITEMRECT, index.cast_unsigned().to_u64(), r_va).cast_signed()
@@ -1229,7 +1229,7 @@ pub fn lb_item_from_pt(
     hwnd: u64,
     packed: u64,
     auto_scroll: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     let scratch = heap_alloc_zero(mut state, 24u64)
     if scratch == 0u64 { return -1 }
     wr_i32(scratch, low_i32(packed))
@@ -1267,7 +1267,7 @@ pub fn draw_insert(
     parent: u64,
     hwnd: u64,
     item: i32,
-) needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     let .Some(d0) = state.drag_lists.lookup(hwnd) else { return }
     let next = if item < 0 {
         Rect.default()
@@ -1326,7 +1326,7 @@ pub fn draw_insert(
 pub fn smooth_scroll_window(
     mut state: Comctl32ExtState,
     src_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if src_va == 0u64 || !can_read_guest(src_va, 4u64) { return WIN32_FALSE }
     if rd_u32(src_va) != 80u32 || !can_read_guest(src_va, 80u64) { return WIN32_FALSE }
     let selector = rd_u32(src_va + 4u64)
@@ -1373,7 +1373,7 @@ priv const RMF_HORIZONTALONLY: u32 = 0x0000_0004u32
 pub fn do_reader_mode(
     mut state: Comctl32ExtState,
     prmi_va: u64,
-) needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if prmi_va == 0u64 || !can_read_guest(prmi_va, 56u64) { return }
     if rd_u32(prmi_va) != 56u32 { return }
     let hwnd = rd_u64(prmi_va + 8u64)

@@ -19,7 +19,7 @@ namespace win32_user32_e
 priv fn image_file_name(
     name_va: u64,
     ansi: bool,
-) -> Option<str> needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> Option<str> needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     let s = read_guest_text(name_va, ansi, 32768u64)?
     if s.is_empty() { .None } else { .Some(move s) }
 }
@@ -148,7 +148,7 @@ priv fn image_file_load_icon(
     cx: i32,
     cy: i32,
     flags: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     if cx < 0i32 || cx > 1024i32 || cy < 0i32 || cy > 1024i32 {
         set_last_error(ERR_INVALID_PARAMETER)
         return 0u64
@@ -231,7 +231,7 @@ priv fn image_file_load_bmp(
     mut state: User32EState,
     name_va: u64,
     ansi: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     let .Some(name) = image_file_name(name_va, ansi) else {
         set_last_error(ERR_INVALID_PARAMETER)
         return 0u64
@@ -263,7 +263,7 @@ priv fn load_bitmap_sized(
     cx: i32,
     cy: i32,
     flags: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     if cx < 0i32 || cy < 0i32 || (flags & LR_MONOCHROME) != 0u32 {
         set_last_error(ERR_NOT_SUPPORTED)
         return 0u64
@@ -309,14 +309,14 @@ priv fn load_bitmap_sized(
 pub fn fn_load_cursor_from_file_w(
     mut state: User32EState,
     name_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     fn_load_image_w(mut state, 0u64, name_va, IMAGE_CURSOR, 0i32, 0i32, LR_LOADFROMFILE | LR_DEFAULTSIZE)
 }
 
 pub fn fn_load_cursor_from_file_a(
     mut state: User32EState,
     name_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     fn_load_image_a(mut state, 0u64, name_va, IMAGE_CURSOR, 0i32, 0i32, LR_LOADFROMFILE | LR_DEFAULTSIZE)
 }
 
@@ -328,7 +328,7 @@ pub fn fn_load_image_w(
     cx: i32,
     cy: i32,
     flags: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     if (flags & LR_LOADFROMFILE) != 0u32 && (ty == IMAGE_ICON || ty == IMAGE_CURSOR) {
         return image_file_load_icon(mut state, name_va, false, ty == IMAGE_ICON, cx, cy, flags)
     }
@@ -351,7 +351,7 @@ pub fn fn_load_image_a(
     cx: i32,
     cy: i32,
     flags: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     if (flags & LR_LOADFROMFILE) != 0u32 && (ty == IMAGE_ICON || ty == IMAGE_CURSOR) {
         return image_file_load_icon(mut state, name_va, true, ty == IMAGE_ICON, cx, cy, flags)
     }
@@ -399,7 +399,7 @@ priv fn copy_image_bitmap(
     width: i32,
     height: i32,
     flags: u32,
-) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     if to_u32(gdi1(.GetObjectType, original)) != OBJ_BITMAP {
         return .Err(ERR_INVALID_HANDLE)
     }
@@ -479,7 +479,9 @@ priv fn copy_image_bitmap(
         if dst_bmi_va == 0u64 {
             0u64
         } else {
-            let _ = (try port_guest_mem.copy(dst_bmi_va, bmi_va, bmi_bytes)).is_ok()
+            if rd_bytes(bmi_va, bmi_bytes) is .Some(raw_bmi) {
+                let _ = wr_bytes(dst_bmi_va, raw_bmi.view_of())
+            }
             let _ = wr_u32(dst_bmi_va + 4u64, dw.cast_unsigned())
             let _ = wr_u32(dst_bmi_va + 8u64, dh.cast_unsigned())
             let _ = wr_u32(dst_bmi_va + 20u64, 0u32)
@@ -541,7 +543,7 @@ priv fn reload_from_resource(
     width: i32,
     height: i32,
     mono: bool,
-) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     if instance == 0u64 || (icon && builtin_shell_base(instance).is_some()) {
         if !name.is_int { return .Err(ERR_RESOURCE_NAME_NOT_FOUND) }
         let nva = name.int_id.to_u64()
@@ -586,7 +588,7 @@ priv fn copy_image_icon_or_cursor(
     width_in: i32,
     height_in: i32,
     flags: u32,
-) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     stock_cursor_ensure(mut state, original)
     let width = width_in
     let height = height_in
@@ -661,7 +663,7 @@ pub fn fn_copy_image(
     width: i32,
     height: i32,
     flags: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     let copy_flags = LR_MONOCHROME | LR_COLOR | LR_COPYRETURNORG | LR_COPYDELETEORG
         | LR_DEFAULTSIZE | LR_CREATEDIBSECTION | LR_COPYFROMRESOURCE
     let res: Result<u64, u32> = if width < 0i32 || height < 0i32 {

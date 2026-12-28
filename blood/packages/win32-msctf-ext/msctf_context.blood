@@ -21,7 +21,7 @@ priv fn comp_cell_addref(mut s: MsctfExtState, cid: u32) {
     }
 }
 
-priv fn comp_cell_release(mut s: MsctfExtState, cid: u32) needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+priv fn comp_cell_release(mut s: MsctfExtState, cid: u32) needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     let .Some(r) = s.comp_cells.remove(cid) else { return }
     if r.refs > 1u32 {
         r.refs -= 1u32
@@ -47,7 +47,7 @@ priv fn comp_store_addref(mut s: MsctfExtState, sid: u32) {
     }
 }
 
-priv fn comp_store_release(mut s: MsctfExtState, sid: u32) needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+priv fn comp_store_release(mut s: MsctfExtState, sid: u32) needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     let .Some(r) = s.comp_stores.remove(sid) else { return }
     if r.refs > 1u32 {
         r.refs -= 1u32
@@ -67,7 +67,7 @@ priv fn ensure_global_comp_store(mut s: MsctfExtState) -> u32 {
     s.global_comp_store_id
 }
 
-priv fn new_comp_obj(mut s: MsctfExtState, cell_id: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn new_comp_obj(mut s: MsctfExtState, cell_id: u32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let vc = ensure_vtbl_tf_comp(mut s)
     let vs = ensure_vtbl_tf_source(mut s)
     let id = alloc_id(mut s)
@@ -78,7 +78,7 @@ priv fn new_comp_obj(mut s: MsctfExtState, cell_id: u32) -> u64 needs { port_gue
     base
 }
 
-priv fn new_comp_mgr_obj(mut s: MsctfExtState, store_id: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn new_comp_mgr_obj(mut s: MsctfExtState, store_id: u32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let vm = ensure_vtbl_tf_comp_mgr(mut s)
     let id = alloc_id(mut s)
     let va = alloc_single_com(mut s, CK_COMPARTMENT_MGR, id, vm)
@@ -88,7 +88,7 @@ priv fn new_comp_mgr_obj(mut s: MsctfExtState, store_id: u32) -> u64 needs { por
     va
 }
 
-priv fn notify_comp_sinks(mut s: MsctfExtState, sink_id: u32, g: port_bytes.Guid) needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+priv fn notify_comp_sinks(mut s: MsctfExtState, sink_id: u32, g: port_bytes.Guid) needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     let sinks = snapshot_sinks_addref(mut s, sink_id, IID_ITFCOMPARTMENTEVENTSINK)
     if sinks.is_empty() { return }
     let tmp = alloc_guest_obj(mut s, GUID_SIZE)
@@ -104,7 +104,7 @@ priv fn notify_comp_sinks(mut s: MsctfExtState, sink_id: u32, g: port_bytes.Guid
     }
 }
 
-priv fn comp_set_value(mut s: MsctfExtState, this_va: u64, pvar_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+priv fn comp_set_value(mut s: MsctfExtState, this_va: u64, pvar_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     if pvar_va == 0u64 { return E_INVALIDARG }
     let .Some(slot) = s.com_by_va.lookup(this_va) else { return E_INVALIDARG }
     if slot.kind != CK_COMPARTMENT { return E_INVALIDARG }
@@ -127,7 +127,7 @@ priv fn comp_set_value(mut s: MsctfExtState, this_va: u64, pvar_va: u64) -> i32 
     S_OK
 }
 
-priv fn comp_get_value(mut s: MsctfExtState, this_va: u64, pvar_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+priv fn comp_get_value(mut s: MsctfExtState, this_va: u64, pvar_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     if pvar_va == 0u64 { return E_INVALIDARG }
     let _ = guest_zero(pvar_va, VARIANT_SIZE)
     let .Some(slot) = s.com_by_va.lookup(this_va) else { return E_INVALIDARG }
@@ -141,7 +141,7 @@ priv fn comp_get_value(mut s: MsctfExtState, this_va: u64, pvar_va: u64) -> i32 
     S_OK
 }
 
-priv fn comp_mgr_get(mut s: MsctfExtState, store_id: u32, rguid_va: u64, ppcomp: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn comp_mgr_get(mut s: MsctfExtState, store_id: u32, rguid_va: u64, ppcomp: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_null_out(ppcomp)
     let .Some(g) = guest_rd_guid(rguid_va) else { return E_INVALIDARG }
     if ppcomp == 0u64 { return E_INVALIDARG }
@@ -162,7 +162,7 @@ priv fn comp_mgr_get(mut s: MsctfExtState, store_id: u32, rguid_va: u64, ppcomp:
     S_OK
 }
 
-priv fn comp_mgr_clear(mut s: MsctfExtState, store_id: u32, rguid_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+priv fn comp_mgr_clear(mut s: MsctfExtState, store_id: u32, rguid_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     let .Some(g) = guest_rd_guid(rguid_va) else { return E_INVALIDARG }
     let .Some(st) = s.comp_stores.remove(store_id) else { return E_FAIL }
     let maybe_cid = st.entries.lookup(g)
@@ -181,7 +181,7 @@ priv fn comp_mgr_clear(mut s: MsctfExtState, store_id: u32, rguid_va: u64) -> i3
     S_OK
 }
 
-priv fn comp_mgr_enum(mut s: MsctfExtState, store_id: u32, pp_enum: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn comp_mgr_enum(mut s: MsctfExtState, store_id: u32, pp_enum: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pp_enum == 0u64 { return E_INVALIDARG }
     write_null_out(pp_enum)
     let .Some(st) = s.comp_stores.remove(store_id) else { return E_FAIL }
@@ -202,7 +202,7 @@ priv fn comp_mgr_enum(mut s: MsctfExtState, store_id: u32, pp_enum: u64) -> i32 
     S_OK
 }
 
-priv fn global_compartment_mgr(mut s: MsctfExtState, pp_comp_mgr: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+priv fn global_compartment_mgr(mut s: MsctfExtState, pp_comp_mgr: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     if !valid_output(pp_comp_mgr, 8u64) { return E_INVALIDARG }
     write_null_out(pp_comp_mgr)
     let gid = ensure_global_comp_store(mut s)
@@ -223,7 +223,7 @@ priv fn ctx_inner_addref(mut s: MsctfExtState, id: u32) {
     }
 }
 
-priv fn ctx_inner_release(mut s: MsctfExtState, id: u32) needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+priv fn ctx_inner_release(mut s: MsctfExtState, id: u32) needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     let .Some(r) = s.contexts.remove(id) else { return }
     if r.inner_refs > 1u32 {
         r.inner_refs -= 1u32
@@ -264,7 +264,7 @@ priv fn try_add_ref_context_by_id(mut s: MsctfExtState, id: u32) -> Option<u64> 
     .Some(va)
 }
 
-priv fn ctx_com_release(mut s: MsctfExtState, id: u32) -> u32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+priv fn ctx_com_release(mut s: MsctfExtState, id: u32) -> u32 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     let .Some(r) = s.contexts.remove(id) else { return 0u32 }
     if r.com_refs > 1u32 {
         r.com_refs -= 1u32
@@ -300,7 +300,7 @@ priv fn new_context_obj(
     owner_tid: u32,
     ts_unk: u64,
     ts_cookie: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let vc = ensure_vtbl_tf_context(mut s)
     let vs = ensure_vtbl_tf_source(mut s)
     let vss = ensure_vtbl_tf_source_single(mut s)
@@ -358,7 +358,7 @@ priv fn ctx_get_property_impl(
     guid_va: u64,
     pp_prop: u64,
     application: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     if !valid_output(pp_prop, 8u64) { return E_INVALIDARG }
     write_null_out(pp_prop)
     if !valid_array(guid_va, GUID_SIZE, 1u32, false) { return E_INVALIDARG }
@@ -379,7 +379,7 @@ priv fn ctx_get_property_impl(
     S_OK
 }
 
-priv fn ctx_dispatch(mut s: MsctfExtState, tid: u32, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+priv fn ctx_dispatch(mut s: MsctfExtState, tid: u32, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     let .Some(slot) = s.com_by_va.lookup(a.rcx) else { return E_INVALIDARG }
     if slot.kind != CK_CONTEXT { return E_INVALIDARG }
     let cid = slot.id
@@ -606,7 +606,7 @@ priv fn dm_inner_addref(mut s: MsctfExtState, id: u32) {
     }
 }
 
-priv fn dm_inner_release(mut s: MsctfExtState, id: u32) needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+priv fn dm_inner_release(mut s: MsctfExtState, id: u32) needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     let .Some(r) = s.doc_mgrs.remove(id) else { return }
     if r.inner_refs > 1u32 {
         r.inner_refs -= 1u32
@@ -641,7 +641,7 @@ priv fn try_add_ref_doc_mgr_by_id(mut s: MsctfExtState, id: u32) -> Option<u64> 
     .Some(va)
 }
 
-priv fn dm_com_release(mut s: MsctfExtState, id: u32) -> u32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+priv fn dm_com_release(mut s: MsctfExtState, id: u32) -> u32 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     let .Some(r) = s.doc_mgrs.remove(id) else { return 0u32 }
     if r.com_refs > 1u32 {
         r.com_refs -= 1u32
@@ -665,7 +665,7 @@ priv fn dm_com_release(mut s: MsctfExtState, id: u32) -> u32 needs { port_guest_
     0u32
 }
 
-priv fn new_document_mgr_obj(mut s: MsctfExtState, tm_id: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn new_document_mgr_obj(mut s: MsctfExtState, tm_id: u32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let vd = ensure_vtbl_tf_doc_mgr(mut s)
     let vcm = ensure_vtbl_tf_comp_mgr(mut s)
     let vs = ensure_vtbl_tf_source(mut s)
@@ -688,7 +688,7 @@ priv fn new_document_mgr_obj(mut s: MsctfExtState, tm_id: u32) -> u64 needs { po
     base
 }
 
-priv fn dm_dispatch(mut s: MsctfExtState, tid: u32, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+priv fn dm_dispatch(mut s: MsctfExtState, tid: u32, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost, win32_rt_base.GuestIo } {
     let .Some(slot) = s.com_by_va.lookup(a.rcx) else { return E_INVALIDARG }
     if slot.kind != CK_DOC_MGR { return E_INVALIDARG }
     let did = slot.id

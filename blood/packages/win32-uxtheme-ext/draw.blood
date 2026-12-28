@@ -208,7 +208,7 @@ priv fn paint_border_fill(
     rect: Rect,
     shape: u64,
     flags: u32,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     let kind = match part_value(st, p, 4003i32, 0i32) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
     if kind == 0i32 {
         let color = match part_value(st, p, 3802i32, 0xFFFFFFi32) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
@@ -320,7 +320,7 @@ priv fn paint_border_fill(
     .Err(E_PROP_ID_UNSUPPORTED)
 }
 
-priv fn draw_border_part(st: UxthemeExtState, p: PartCtx, dc: u64, rect: Rect, flags: u32) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+priv fn draw_border_part(st: UxthemeExtState, p: PartCtx, dc: u64, rect: Rect, flags: u32) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     let border = match part_border(st, p) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
     let inner_opt = match part_interior(st, p, rect) { .Ok(o) => o, .Err(hr) => return .Err(hr) }
     let border_only = match part_value(st, p, 2203i32, 0i32) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
@@ -431,7 +431,7 @@ priv fn paint_font_glyph(st: UxthemeExtState, p: PartCtx, dc: u64, rect: Rect) -
     if !restored { .Err(E_FAIL) } else { res }
 }
 
-priv fn draw_part(st: UxthemeExtState, p: PartCtx, dc: u64, rect: Rect, flags: u32) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+priv fn draw_part(st: UxthemeExtState, p: PartCtx, dc: u64, rect: Rect, flags: u32) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     let kind = match part_background(st, p) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
     let glyph = if (flags & DTBG_OMITCONTENT) == 0u32 {
         match part_value(st, p, 4012i32, 0i32) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
@@ -471,7 +471,7 @@ priv fn draw_background_inner(
     flags: u32,
     has_clip: bool,
     clip: Rect,
-) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     let .Some(rect) = guest_in_rect(rect_va) else { return E_POINTER }
     if !has_clip {
         return match draw_part(st, p, dc, rect, flags) { .Ok(_) => S_OK, .Err(hr) => hr }
@@ -494,7 +494,7 @@ priv fn adjust_bounds_impl(
     rect_va: u64,
     out_va: u64,
     expand: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     if retail_adjust_bounds(st, theme, part, state, rect_va, out_va, expand) is .Some(hr) { return hr }
     let (sid, class_key, dpi, force_rect) = match class_meta(st, theme) { .Ok(m) => move m, .Err(_) => return E_HANDLE }
     let .Some(rect) = guest_in_rect(rect_va) else { return E_POINTER }
@@ -507,21 +507,21 @@ priv fn adjust_bounds_impl(
 /// `GetThemeBackgroundContentRect(HTHEME, HDC, int, int, LPCRECT, LPRECT) -> HRESULT`.
 pub fn get_theme_background_content_rect(
     st: UxthemeExtState, theme: u64, _dc: u64, part: i32, state: i32, bounds_va: u64, content_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     adjust_bounds_impl(st, theme, part, state, bounds_va, content_va, false)
 }
 
 /// `GetThemeBackgroundExtent(HTHEME, HDC, int, int, LPCRECT, LPRECT) -> HRESULT`.
 pub fn get_theme_background_extent(
     st: UxthemeExtState, theme: u64, _dc: u64, part: i32, state: i32, content_va: u64, extent_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     adjust_bounds_impl(st, theme, part, state, content_va, extent_va, true)
 }
 
 /// `GetThemePartSize(HTHEME, HDC, int, int, LPCRECT, THEMESIZE, SIZE *) -> HRESULT`.
 pub fn get_theme_part_size(
     st: UxthemeExtState, theme: u64, _dc: u64, part: i32, state: i32, rect_va: u64, size_kind: i32, out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     if retail_part_size(st, theme, part, state, size_kind, out_va) is .Some(hr) { return hr }
     let (sid, class_key, dpi, force_rect) = match class_meta(st, theme) { .Ok(m) => move m, .Err(_) => return E_HANDLE }
     if size_kind < 0i32 || size_kind > 2i32 { return E_INVALIDARG }
@@ -554,7 +554,7 @@ pub fn get_theme_part_size(
 /// `IsThemeBackgroundPartiallyTransparent(HTHEME, int, int) -> BOOL`.
 pub fn is_theme_background_partially_transparent(
     st: UxthemeExtState, theme: u64, part: i32, state: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     if retail_is_partially_transparent(st, theme, part, state) is .Some(v) { return v }
     let (sid, class_key, dpi, force_rect) = match class_meta(st, theme) { .Ok(m) => move m, .Err(_) => return WIN32_FALSE }
     let p = PartCtx { sid, class_key, dpi, force_rect, part, state }
@@ -568,7 +568,7 @@ pub fn is_theme_background_partially_transparent(
 /// `GetThemeBackgroundRegion(HTHEME, HDC, int, int, LPCRECT, HRGN *) -> HRESULT`.
 pub fn get_theme_background_region(
     st: UxthemeExtState, theme: u64, _dc: u64, part: i32, state: i32, rect_va: u64, out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     let (sid, class_key, dpi, force_rect) = match class_meta(st, theme) { .Ok(m) => move m, .Err(_) => return E_HANDLE }
     let .Some(rect) = guest_in_rect(rect_va) else { return E_POINTER }
     if out_va == 0u64 { return E_POINTER }
@@ -595,7 +595,7 @@ pub fn get_theme_background_region(
 /// `DrawThemeBackgroundEx(HTHEME, HDC, int, int, LPCRECT, const DTBGOPTS *) -> HRESULT` (also ordinal `#47`).
 pub fn draw_theme_background_ex(
     st: UxthemeExtState, theme: u64, dc: u64, part: i32, state: i32, rect_va: u64, opts_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     if retail_draw_background_ex(st, theme, dc, part, state, rect_va, opts_va) is .Some(hr) { return hr }
     let (sid, class_key, dpi, force_rect) = match class_meta(st, theme) { .Ok(m) => move m, .Err(_) => return E_HANDLE }
     let flags = 0u32
@@ -621,7 +621,7 @@ pub fn draw_theme_background_ex(
 /// `DrawThemeBackground(HTHEME, HDC, int, int, LPCRECT, LPCRECT) -> HRESULT`.
 pub fn draw_theme_background(
     st: UxthemeExtState, theme: u64, dc: u64, part: i32, state: i32, rect_va: u64, clip_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     if retail_draw_background(st, theme, dc, part, state, rect_va, clip_va) is .Some(hr) { return hr }
     let (sid, class_key, dpi, force_rect) = match class_meta(st, theme) { .Ok(m) => move m, .Err(_) => return E_HANDLE }
     let has_clip = false
@@ -638,7 +638,7 @@ pub fn draw_theme_background(
 /// `DrawThemeEdge(HTHEME, HDC, int, int, LPCRECT, UINT, UINT, LPRECT) -> HRESULT`.
 pub fn draw_theme_edge(
     st: UxthemeExtState, theme: u64, dc: u64, part: i32, state: i32, rect_va: u64, edge: u32, flags: u32, content_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     let (sid, class_key, _, _) = match class_meta(st, theme) { .Ok(m) => move m, .Err(_) => return E_HANDLE }
     let .Some(rect) = guest_in_rect(rect_va) else { return E_POINTER }
     let adjust = (flags & 0x2000u32) != 0u32 && content_va != 0u64
@@ -657,7 +657,7 @@ pub fn draw_theme_edge(
 /// `HitTestThemeBackground(HTHEME, HDC, int, int, DWORD, LPCRECT, HRGN, POINT, WORD *) -> HRESULT`.
 pub fn hit_test_theme_background(
     st: UxthemeExtState, theme: u64, _dc: u64, part: i32, state: i32, options: u32, rect_va: u64, hrgn: u64, pt: Point, code_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     let (sid, class_key, dpi, force_rect) = match class_meta(st, theme) { .Ok(m) => move m, .Err(_) => return E_HANDLE }
     let .Some(rect) = guest_in_rect(rect_va) else { return E_POINTER }
     if code_va == 0u64 { return E_POINTER }
@@ -747,7 +747,7 @@ pub fn open_nc_theme_data(
     mut st: UxthemeExtState,
     hwnd: u64,
     class_list_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     open_theme_data_ex(mut st, hwnd, class_list_va, 2u32) // OTD_NONCLIENT
 }
 
@@ -774,7 +774,7 @@ priv fn preview_fill(st: UxthemeExtState, pv: NcPreview, r: Rect, idx: u64) -> R
     if ok { .Ok(()) } else { .Err(E_FAIL) }
 }
 
-priv fn preview_part(mut st: UxthemeExtState, pv: NcPreview, r: Rect, part: i32, state: i32, fallback: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+priv fn preview_part(mut st: UxthemeExtState, pv: NcPreview, r: Rect, part: i32, state: i32, fallback: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     if is_theme_part_defined(st, pv.theme, part, 0i32) == WIN32_FALSE {
         return preview_fill(st, pv, r, fallback)
     }
@@ -808,7 +808,7 @@ priv fn preview_label(st: UxthemeExtState, pv: NcPreview, r: Rect, text: str, co
     if restored && drawn { .Ok(()) } else { .Err(E_FAIL) }
 }
 
-priv fn preview_window(mut st: UxthemeExtState, pv: NcPreview, r: Rect, kind: u32) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+priv fn preview_window(mut st: UxthemeExtState, pv: NcPreview, r: Rect, kind: u32) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     let title = if kind == 1u32 { "Active Window" } else if kind == 2u32 { "Inactive Window" } else if kind == 4u32 { "Message Box" } else { return .Err(E_INVALIDARG) }
     let state = if kind == 2u32 { 2i32 } else { 1i32 }
     let cap_col = if kind == 2u32 { 3u64 } else { 2u64 }
@@ -866,7 +866,7 @@ pub fn draw_nc_preview(
     size_va: u64,
     metrics_va: u64,
     colors_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     if flags == 0u32 || (flags & bitnot32(7u32)) != 0u32 { return E_INVALIDARG }
     let .Some(area) = guest_in_rect(rect_va) else { return E_POINTER }
     let .Some(w) = checked_sub_i32(area.right, area.left) else { return E_INVALIDARG }

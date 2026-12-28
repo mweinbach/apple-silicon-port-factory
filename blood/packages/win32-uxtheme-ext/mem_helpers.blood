@@ -163,8 +163,8 @@ priv fn current_tid_u32() -> u32 needs { port_guest_mem.GuestMemSys, UxthemeExtH
     let teb_va = win32_rt_base.tls_get_teb()
     if teb_va != 0u64 {
         if checked_add64(teb_va, win32_abi_core.TEB_CLIENT_ID_THREAD) is .Some(tid_va) {
-            if guest_rd_u64(tid_va) is .Some(raw) {
-                let t32 = low_u32(raw)
+            if is_valid_guest_span(tid_va, 8u64) {
+                let t32 = low_u32(port_guest_mem.GuestMemSys.rd_u64(tid_va))
                 if t32 != 0u32 && t32 != std.u32.MAX { return t32 }
             }
         }
@@ -187,88 +187,80 @@ priv fn is_valid_guest_span(addr: u64, len: u64) -> bool {
     checked_add64(addr, len - 1u64).is_some()
 }
 
-priv fn is_accessible(addr: u64, len: u64, write: bool) -> bool needs { UxthemeExtHost } {
+priv fn is_accessible(addr: u64, len: u64, write: bool) -> bool needs { UxthemeExtHost, win32_rt_base.GuestIo } {
     if addr == 0u64 { return false }
     if len == 0u64 { return true }
     if len > MAX_ACCESSIBLE_BYTES || !is_valid_guest_span(addr, len) { return false }
-    UxthemeExtHost.is_accessible(addr, len, write)
+    if !UxthemeExtHost.is_accessible(addr, len, write) { return false }
+    win32_rt_base.GuestIo.probe(addr, len, write)
 }
 
-priv fn guest_rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
-    if !is_valid_guest_span(addr, 2u64) { return .None }
-    .Some(port_guest_mem.GuestMemSys.rd_u16(addr))
+priv fn guest_rd_u16(addr: u64) -> Option<u16> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u16_io(addr)
 }
 
-priv fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
-    if !is_valid_guest_span(addr, 4u64) { return .None }
-    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+priv fn guest_rd_u32(addr: u64) -> Option<u32> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u32_io(addr)
 }
 
-priv fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
-    if !is_valid_guest_span(addr, 8u64) { return .None }
-    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+priv fn guest_rd_u64(addr: u64) -> Option<u64> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u64_io(addr)
 }
 
-priv fn guest_in_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+priv fn guest_in_u16(addr: u64) -> Option<u16> needs { UxthemeExtHost, win32_rt_base.GuestIo } {
     if !is_accessible(addr, 2u64, false) { return .None }
-    .Some(port_guest_mem.GuestMemSys.rd_u16(addr))
+    win32_rt_base.rd_u16_io(addr)
 }
 
-priv fn guest_in_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+priv fn guest_in_u32(addr: u64) -> Option<u32> needs { UxthemeExtHost, win32_rt_base.GuestIo } {
     if !is_accessible(addr, 4u64, false) { return .None }
-    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+    win32_rt_base.rd_u32_io(addr)
 }
 
-priv fn guest_in_i32(addr: u64) -> Option<i32> needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+priv fn guest_in_i32(addr: u64) -> Option<i32> needs { UxthemeExtHost, win32_rt_base.GuestIo } {
     let .Some(v) = guest_in_u32(addr) else { return .None }
     .Some(v.cast_signed())
 }
 
-priv fn guest_in_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+priv fn guest_in_u64(addr: u64) -> Option<u64> needs { UxthemeExtHost, win32_rt_base.GuestIo } {
     if !is_accessible(addr, 8u64, false) { return .None }
-    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+    win32_rt_base.rd_u64_io(addr)
 }
 
-priv fn guest_out_u16(addr: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+priv fn guest_out_u16(addr: u64, v: u16) -> bool needs { UxthemeExtHost, win32_rt_base.GuestIo } {
     if !is_accessible(addr, 2u64, true) { return false }
-    port_guest_mem.GuestMemSys.wr_u16(addr, v)
-    true
+    win32_rt_base.wr_u16_io(addr, v)
 }
 
-priv fn guest_out_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+priv fn guest_out_u32(addr: u64, v: u32) -> bool needs { UxthemeExtHost, win32_rt_base.GuestIo } {
     if !is_accessible(addr, 4u64, true) { return false }
-    port_guest_mem.GuestMemSys.wr_u32(addr, v)
-    true
+    win32_rt_base.wr_u32_io(addr, v)
 }
 
-priv fn guest_out_i32(addr: u64, v: i32) -> bool needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+priv fn guest_out_i32(addr: u64, v: i32) -> bool needs { UxthemeExtHost, win32_rt_base.GuestIo } {
     guest_out_u32(addr, v.cast_unsigned())
 }
 
-priv fn guest_out_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+priv fn guest_out_u64(addr: u64, v: u64) -> bool needs { UxthemeExtHost, win32_rt_base.GuestIo } {
     if !is_accessible(addr, 8u64, true) { return false }
-    port_guest_mem.GuestMemSys.wr_u64(addr, v)
-    true
+    win32_rt_base.wr_u64_io(addr, v)
 }
 
-priv fn guest_in_bytes(addr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+priv fn guest_in_bytes(addr: u64, len: u64) -> Option<Vec<u8>> needs { UxthemeExtHost, win32_rt_base.GuestIo } {
     if addr == 0u64 { return .None }
     if len == 0u64 { return .Some(Vec.new()) }
     if !is_accessible(addr, len, false) { return .None }
-    let out = Vec.zeroed_u8(len)
-    port_guest_mem.GuestMemSys.read_into(addr, mut out.items.slice_mut(0u64, len), len)
-    .Some(move out)
+    win32_rt_base.read_bytes_io(addr, len)
 }
 
-priv fn guest_out_bytes(addr: u64, data: [u8]) -> bool needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+priv fn guest_out_bytes(addr: u64, data: [u8]) -> bool needs { UxthemeExtHost, win32_rt_base.GuestIo } {
     let n = data.len()
     if n == 0u64 { return addr != 0u64 }
     if !is_accessible(addr, n, true) { return false }
-    port_guest_mem.GuestMemSys.write_from(addr, data, n)
-    true
+    win32_rt_base.write_bytes_io(addr, data)
 }
 
-priv fn guest_in_rect(addr: u64) -> Option<Rect> needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+priv fn guest_in_rect(addr: u64) -> Option<Rect> needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     let .Some(b) = guest_in_bytes(addr, 16u64) else { return .None }
     .Some(Rect {
         left: std.bytes.load_u32_le(b.view_of(), 0u64).cast_signed()
@@ -278,7 +270,7 @@ priv fn guest_in_rect(addr: u64) -> Option<Rect> needs { port_guest_mem.GuestMem
     })
 }
 
-priv fn guest_out_rect(addr: u64, r: Rect) -> bool needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+priv fn guest_out_rect(addr: u64, r: Rect) -> bool needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     let buf = std.bytes.Bytes.with_capacity(16u64)
     buf.push_u32_le(r.left.cast_unsigned())
     buf.push_u32_le(r.top.cast_unsigned())
@@ -287,14 +279,14 @@ priv fn guest_out_rect(addr: u64, r: Rect) -> bool needs { port_guest_mem.GuestM
     guest_out_bytes(addr, buf.view_of())
 }
 
-priv fn guest_out_i32_2(addr: u64, a: i32, b: i32) -> bool needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+priv fn guest_out_i32_2(addr: u64, a: i32, b: i32) -> bool needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     let buf = std.bytes.Bytes.with_capacity(8u64)
     buf.push_u32_le(a.cast_unsigned())
     buf.push_u32_le(b.cast_unsigned())
     guest_out_bytes(addr, buf.view_of())
 }
 
-priv fn guest_out_i32_4(addr: u64, m: [i32; 4]) -> bool needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+priv fn guest_out_i32_4(addr: u64, m: [i32; 4]) -> bool needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     let buf = std.bytes.Bytes.with_capacity(16u64)
     for i in 0u64..4u64 {
         buf.push_u32_le(m[i].cast_unsigned())
@@ -359,7 +351,7 @@ priv fn stage_wstr_z(mut st: UxthemeExtState, text: str) -> u64 needs { port_gue
 // UTF-16LE / UTF-8 / CP1252 / ASCII helpers
 // ---------------------------------------------------------------------------
 
-priv fn read_guest_units(addr: u64, limit: u64) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+priv fn read_guest_units(addr: u64, limit: u64) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     if addr == 0u64 { return .Err(E_POINTER) }
     let out: Vec<u16> = Vec.new()
     for i in 0u64..limit {
@@ -390,14 +382,14 @@ priv fn units_to_utf8_strict(units: [u16]) -> Option<str> {
     (try win32_rt_base.utf16le_to_utf8(raw.view_of())).ok()
 }
 
-priv fn read_guest_wstr(addr: u64, limit: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+priv fn read_guest_wstr(addr: u64, limit: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     match read_guest_units(addr, limit) {
         .Ok(units) => .Ok(units_to_utf8_lossy(units.view_of()))
         .Err(hr) => .Err(hr)
     }
 }
 
-priv fn write_guest_wstr(out: u64, capacity: i32, text: str) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+priv fn write_guest_wstr(out: u64, capacity: i32, text: str) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     if out == 0u64 { return E_POINTER }
     if capacity <= 0i32 { return E_INVALIDARG }
     let max_units = (capacity - 1i32).to_u64()

@@ -382,7 +382,7 @@ priv fn open_theme_with_style(
     dpi: u32,
     flags: u32,
     style_opt: Option<u64>,
-) -> u64 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     if list_va == 0u64 {
         set_last_error(E_POINTER.cast_unsigned())
         return 0u64
@@ -436,7 +436,7 @@ priv fn open_theme_for_window(
     list_va: u64,
     flags: u32,
     style_opt: Option<u64>,
-) -> u64 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     if (flags & bitnot32(3u32)) != 0u32 {
         set_last_error(E_INVALIDARG.cast_unsigned())
         return 0u64
@@ -452,7 +452,7 @@ pub fn open_theme_data_ex(
     hwnd: u64,
     list_va: u64,
     flags: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     let sid_opt = active_style_id(mut st)
     let h = open_theme_for_window(mut st, hwnd, list_va, flags, sid_opt)
     if sid_opt is .Some(sid) { release_style(mut st, sid) }
@@ -464,7 +464,7 @@ pub fn open_theme_data(
     mut st: UxthemeExtState,
     hwnd: u64,
     list_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     open_theme_data_ex(mut st, hwnd, list_va, 0u32)
 }
 
@@ -474,7 +474,7 @@ pub fn open_theme_data_for_dpi(
     hwnd: u64,
     list_va: u64,
     dpi: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     let sid_opt = active_style_id(mut st)
     let eff = if dpi == 0u32 { UxthemeExtHost.get_dpi_for_system() } else { dpi }
     let h = open_theme_with_style(mut st, hwnd, list_va, eff, 0u32, sid_opt)
@@ -578,7 +578,7 @@ pub fn get_current_theme_name(
     color_len: i32,
     size_va: u64,
     size_len: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     let .Some(sid) = active_style_id(mut st) else { return E_PROP_ID_UNSUPPORTED }
     let sel_opt = style_selection_copy(st, sid)
     release_style(mut st, sid)
@@ -604,7 +604,7 @@ pub fn get_theme_documentation_property(
     prop_va: u64,
     out_va: u64,
     capacity: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     let file = match read_guest_wstr(file_va, DEFAULT_MAX_STR_LEN) {
         .Ok(s) => move s
         .Err(hr) => return hr
@@ -719,7 +719,7 @@ pub fn set_window_theme_attribute(
     kind: i32,
     attr_va: u64,
     size: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     if hwnd == 0u64 { return E_HANDLE }
     if kind != 1i32 || size != 8u32 { return E_INVALIDARG }
     if attr_va == 0u64 { return E_POINTER }
@@ -821,7 +821,7 @@ pub fn get_theme_sys_font(
     theme: u64,
     id: i32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     if system_metric_font(st, theme, id, false) is .Some(font) {
         return if guest_out_bytes(out_va, font.view_of()) { S_OK } else { E_POINTER }
@@ -850,7 +850,7 @@ pub fn draw_theme_parent_background(
     hwnd: u64,
     dc: u64,
     rect_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     let parent = UxthemeExtHost.get_parent(hwnd)
     if parent == 0u64 { return S_OK }
     let area = if rect_va == 0u64 {

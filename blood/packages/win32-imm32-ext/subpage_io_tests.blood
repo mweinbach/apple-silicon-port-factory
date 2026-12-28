@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Focused tests verifying `win32_imm32_ext` routes guest probes, reads, and
+/// writes through `win32_rt_base.GuestIo` on a simulated 16 KiB `PROT_NONE`
+/// host page whose subpage 0 (`[0..0x1000)`) is RW-aliased and subpages 1..3
+/// (`[0x1000..0x4000)`) are denied.
+namespace win32_imm32_ext
+
+priv const SP_HOST_LEN: u64 = 16384u64
+priv const SP_ALLOW_END: u64 = 4096u64
+
+priv fn sp_xlate_imm(guard: u64, backing: u64, addr: u64, len: u64) -> Option<u64> {
+    if len == 0u64 { return .Some(addr) }
+    let end = checked_add64(addr, len)?
+    let g_end = guard + SP_HOST_LEN
+    if end <= guard || addr >= g_end { return .Some(addr) }
+    if addr < guard || end > guard + SP_ALLOW_END { return .None }
+    .Some(backing + (addr - guard))
+}
+
+priv fn sp_bump_imm(count_va: u64, off: u64) needs { port_guest_mem.GuestMemSys } {
+    let cur = port_guest_mem.GuestMemSys.rd_u64(count_va + off)
+    port_guest_mem.GuestMemSys.wr_u64(count_va + off, cur + 1u64)
+}
+
+priv layer SubpageIoImm32(
+    guard: u64,
+    backing: u64,
+    count_va: u64,
+): win32_rt_base.GuestIo needs { port_guest_mem.GuestMemSys } {
+    fn probe(addr: u64, len: u64, write: bool) -> bool {
+        let .Some(tva) = sp_xlate_imm(guard, backing, addr, len) else { return false }
+        if tva != addr { sp_bump_imm(count_va, 0u64) }
+        win32_rt_base.direct_probe_span(tva, len, write)
+    }
+
+    fn read_into(addr: u64, mut dst: [u8]) -> bool {
+        let .Some(tva) = sp_xlate_imm(guard, backing, addr, dst.len()) else { return false }
+        if tva != addr { sp_bump_imm(count_va, 8u64) }
+        win32_rt_base.direct_read_into(tva, mut dst)
+    }
+
+    fn write_from(addr: u64, src: [u8]) -> bool {
+        let .Some(tva) = sp_xlate_imm(guard, backing, addr, src.len()) else { return false }
+        if tva != addr { sp_bump_imm(count_va, 16u64) }
+        win32_rt_base.direct_write_from(tva, src)
+    }
+
+    fn read_cstr_z(addr: u64, unit_bytes: u64, max_units: u64) -> Option<Vec<u8>> {
+        if addr < guard || addr >= guard + SP_HOST_LEN {
+            return win32_rt_base.direct_read_cstr_z(addr, unit_bytes, max_units)
+        }
+        let .Some(tva) = sp_xlate_imm(guard, backing, addr, unit_bytes) else { return .None }
+        let rem = (guard + SP_ALLOW_END - addr) / unit_bytes
+        sp_bump_imm(count_va, 8u64)
+        win32_rt_base.direct_read_cstr_z(tva, unit_bytes, std.num.min(max_units, rem))
+    }
+}
+
+test "imm32_ext dispatch_token_with_host_io routes through mock GuestIo" {
+    provide { port_guest_mem.GuestMemSys } {
+        let span = std.num.max(port_guest_mem.page_size(), SP_HOST_LEN)
+        let guard = port_guest_mem.vm_alloc(0u64, span, port_guest_mem.PROT_NONE, false)?
+        let backing = port_guest_mem.vm_alloc(0u64, span, port_guest_mem.PROT_RW, false)?
+        let mock = std.sync.Shared.new_mutex(MockState {})
+        let .Ok(st) = try Imm32ExtState.new() else {
+            std.sync.Shared.release_mutex(move mock)
+            let _ = (try port_guest_mem.vm_free(backing, span)).is_ok()
+            let _ = (try port_guest_mem.vm_free(guard, span)).is_ok()
+            assert false
+            return
+        }
+        defer {
+            st.destroy()
+            std.sync.Shared.release_mutex(move mock)
+            let _ = (try port_guest_mem.vm_free(backing, span)).is_ok()
+            let _ = (try port_guest_mem.vm_free(guard, span)).is_ok()
+        }
+        port_guest_mem.GuestMemSys.zero(backing, SP_HOST_LEN)
+        let count_va = backing + 0x3F00u64
+
+        let create_tok = CORE_BRIDGE_BASE + 2u64 * DISPATCH_STRIDE
+        let destroy_tok = CORE_BRIDGE_BASE + 3u64 * DISPATCH_STRIDE
+        let set_conv_tok = CORE_BRIDGE_BASE + 9u64 * DISPATCH_STRIDE
+        let get_conv_tok = CORE_BRIDGE_BASE + 8u64 * DISPATCH_STRIDE
+        let set_cw_tok = CORE_BRIDGE_BASE + 12u64 * DISPATCH_STRIDE
+        let get_cw_tok = CORE_BRIDGE_BASE + 13u64 * DISPATCH_STRIDE
+
+        // Seed `COMPOSITIONFORM` (28 bytes) at `backing + 64`.
+        port_guest_mem.GuestMemSys.wr_u32(backing + 64u64, 2u32)
+        port_guest_mem.GuestMemSys.wr_u32(backing + 68u64, 17u32)
+        port_guest_mem.GuestMemSys.wr_u32(backing + 72u64, 29u32)
+
+        let mref = std.sync.Shared.share(mock)
+        provide { SubpageIoImm32(guard, backing, count_va) } {
+            provide { MockImmHost(move mref) } {
+                let himc = dispatch_token_with_host_io(mut st, create_tok, Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)) ?? 0u64
+                assert himc != 0u64
+                assert dispatch_token_with_host_io(mut st, set_conv_tok, Win64Args.from_regs(himc, 0x09u64, 0x04u64, 0u64, 0u64)) == .Some(1u64)
+                assert dispatch_token_with_host_io(mut st, get_conv_tok, Win64Args.from_regs(himc, guard, guard + 4u64, 0u64, 0u64)) == .Some(1u64)
+                assert port_guest_mem.GuestMemSys.rd_u32(backing + 0u64) == 0x09u32
+                assert port_guest_mem.GuestMemSys.rd_u32(backing + 4u64) == 0x04u32
+
+                // Read + write `COMPOSITIONFORM` in subpage 0, reject denied subpage 1 and straddling `[4080..4108)`.
+                assert dispatch_token_with_host_io(mut st, set_cw_tok, Win64Args.from_regs(himc, guard + 64u64, 0u64, 0u64, 0u64)) == .Some(1u64)
+                assert dispatch_token_with_host_io(mut st, get_cw_tok, Win64Args.from_regs(himc, guard + 128u64, 0u64, 0u64, 0u64)) == .Some(1u64)
+                assert port_guest_mem.GuestMemSys.rd_u32(backing + 132u64) == 17u32
+                assert port_guest_mem.GuestMemSys.rd_u32(backing + 136u64) == 29u32
+                assert dispatch_token_with_host_io(mut st, get_cw_tok, Win64Args.from_regs(himc, guard + 4096u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+                assert dispatch_token_with_host_io(mut st, set_cw_tok, Win64Args.from_regs(himc, guard + 4080u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+                assert dispatch_token_with_host_io(mut st, destroy_tok, Win64Args.from_regs(himc, 0u64, 0u64, 0u64, 0u64)) == .Some(1u64)
+            }
+        }
+        assert port_guest_mem.GuestMemSys.rd_u64(count_va + 0u64) > 0u64
+        assert port_guest_mem.GuestMemSys.rd_u64(count_va + 8u64) > 0u64
+        assert port_guest_mem.GuestMemSys.rd_u64(count_va + 16u64) > 0u64
+    }
+}

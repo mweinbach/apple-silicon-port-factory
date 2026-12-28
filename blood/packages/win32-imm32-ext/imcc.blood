@@ -60,7 +60,7 @@ priv fn heap_free_raw(mut st: Imm32ExtState, ptr: u64) needs { port_guest_mem.Gu
 }
 
 /// Allocate a zeroed guest staging buffer for marshaling arguments to a guest PE.
-priv fn stage_alloc_bytes(mut st: Imm32ExtState, data: [u8]) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+priv fn stage_alloc_bytes(mut st: Imm32ExtState, data: [u8]) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(ptr) = heap_alloc_zero(mut st, data.len()) else { return .None }
     if !data.is_empty() && !guest_write_slice(ptr, data) {
         heap_free_raw(mut st, ptr)
@@ -70,7 +70,7 @@ priv fn stage_alloc_bytes(mut st: Imm32ExtState, data: [u8]) -> Option<u64> need
 }
 
 /// Allocate a NUL-terminated UTF-16LE or ANSI string into `st.heap`.
-priv fn stage_alloc_text(mut st: Imm32ExtState, text: str, wide: bool) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+priv fn stage_alloc_text(mut st: Imm32ExtState, text: str, wide: bool) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if wide {
         let enc = win32_rt_base.utf8_to_utf16le_z(text)
         return stage_alloc_bytes(mut st, enc.view_of())
@@ -210,7 +210,7 @@ pub fn imm_resize_imcc(
     mut st: Imm32ExtState,
     block: u64,
     size: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     if block == 0u64 {
         set_last_error(ERROR_INVALID_HANDLE)
         return 0u64
@@ -271,7 +271,7 @@ pub fn imm_get_imcc_size(
 
 priv fn input_backing_new(
     mut st: Imm32ExtState,
-) -> Option<InputBackingHandle> needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> Option<InputBackingHandle> needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     if st.destroyed { return .None }
     match Imm32ExtHost.local_view_new(INPUTCONTEXTDX_SIZE) {
         .Handled { handle, data } => {

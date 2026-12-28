@@ -109,7 +109,7 @@ pub fn imm_get_hot_key(
     mods_va: u64,
     key_va: u64,
     layout_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     if mods_va == 0u64 || key_va == 0u64 { return WIN32_FALSE }
     let found: Option<HotkeyBinding> = .None
     for i in 0u64..st.hotkeys.len() {
@@ -169,7 +169,7 @@ pub fn process_hot_key(
     hwnd: u64,
     key: u32,
     up: bool,
-) -> bool needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     if st.hotkeys.is_empty() || legacy_paused(st, hwnd) { return false }
     let .Some(state) = Imm32ExtHost.get_keyboard_state() else { return false }
     if state.len() < 256u64 { return false }
@@ -226,7 +226,7 @@ priv fn apply_hotkey_command(
     cmd: HotkeyCommand,
     himc: u64,
     caps: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     let .Some(ic) = read_input_snapshot(st, himc, true) else { return WIN32_FALSE }
     let open = ic_rd_i32(ic.view_of(), IC_OFF_OPEN)
     let conv = ic_rd_u32(ic.view_of(), IC_OFF_CONVERSION)
@@ -258,7 +258,7 @@ pub fn imm_simulate_hot_key(
     mut st: Imm32ExtState,
     hwnd: u64,
     id: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     let layout = Imm32ExtHost.get_keyboard_layout()
     let .Some(cmd) = decode_hotkey_command(low_u16(layout), id) else { return WIN32_FALSE }
     let himc = window_input_context(mut st, hwnd)
@@ -301,7 +301,7 @@ priv fn read_global_bytes(
     handle: u64,
     bytes: u64,
     need_write: bool,
-) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     if handle == 0u64 || bytes == 0u64 || global_block_size(st, handle) < bytes {
         return .None
     }
@@ -330,7 +330,7 @@ priv fn write_request_failure(
     handle: u64,
     expected: ImeRequest,
     code: u64,
-) needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     if handle == 0u64 || global_block_size(st, handle) < IMESTRUCT_BYTES { return }
     let ptr = imm_lock_imcc(mut st, handle)
     if ptr == 0u64 { return }
@@ -391,7 +391,7 @@ priv fn read_word_block(
     mut st: Imm32ExtState,
     handle: u64,
     wide: bool,
-) -> Result<Option<Vec<u8>>, u64> needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> Result<Option<Vec<u8>>, u64> needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     if handle == 0u64 { return .Ok(.None) }
     let width = if wide { 2u64 } else { 1u64 }
     let bytes = std.num.min(global_block_size(st, handle), MAX_UNITS * width)
@@ -417,7 +417,7 @@ priv fn send_ime_set_font(
     himc: u64,
     handle: u64,
     wide: bool,
-) -> Result<i64, u64> needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> Result<i64, u64> needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     if handle == 0u64 {
         let .Some(font) = Imm32ExtHost.get_stock_logfont_w(13i32) else {
             return .Err(IME_ERR_ERROR)
@@ -464,7 +464,7 @@ priv fn send_ime_position(
     hwnd: u64,
     himc: u64,
     req: ImeRequest,
-) -> Result<i64, u64> needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> Result<i64, u64> needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     let screen = req.param == 4u64 || req.param == 5u64
     let vals = [0i32; 7]
     if req.param == 0u64 {
@@ -513,7 +513,7 @@ priv fn apply_ime_request(
     hwnd: u64,
     req: ImeRequest,
     wide: bool,
-) -> Result<i64, u64> needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> Result<i64, u64> needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     let layout = Imm32ExtHost.get_keyboard_layout()
     let himc = window_input_context(mut st, hwnd)
     let .Some((_pk, prov)) = driver_selected(mut st, himc) else {
@@ -608,7 +608,7 @@ priv fn send_ime_request_impl(
     hwnd: u64,
     param: i64,
     wide: bool,
-) -> i64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> i64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     let handle = param.cast_unsigned()
     let .Some(raw) = read_global_bytes(mut st, handle, IMESTRUCT_BYTES, true) else {
         return 0i64
@@ -641,7 +641,7 @@ pub fn imm_send_ime_message_ex_a(
     mut st: Imm32ExtState,
     hwnd: u64,
     param: i64,
-) -> i64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> i64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     send_ime_request_impl(mut st, hwnd, param, false)
 }
 
@@ -650,7 +650,7 @@ pub fn imm_send_ime_message_ex_w(
     mut st: Imm32ExtState,
     hwnd: u64,
     param: i64,
-) -> i64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> i64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     send_ime_request_impl(mut st, hwnd, param, true)
 }
 
@@ -661,7 +661,7 @@ pub fn imm_send_ime_message_ex_w(
 priv const IMEPROA_SIZE: u64 = 184u64
 priv const IMEPROW_SIZE: u64 = 344u64
 
-priv fn write_ime_profile(dst_va: u64, prof: StoredImeProfile, wide: bool) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn write_ime_profile(dst_va: u64, prof: StoredImeProfile, wide: bool) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let size = if wide { IMEPROW_SIZE } else { IMEPROA_SIZE }
     let out = vec_zeros(size)
     ic_wr_u64(mut out, 0u64, prof.hwnd)
@@ -686,7 +686,7 @@ priv fn imp_get_impl(
     hwnd: u64,
     lp_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     if lp_va == 0u64 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return WIN32_FALSE
@@ -723,7 +723,7 @@ priv fn imp_query_impl(
     st: Imm32ExtState,
     lp_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     if lp_va == 0u64 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return WIN32_FALSE
@@ -765,7 +765,7 @@ priv fn imp_set_impl(
     hwnd: u64,
     lp_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     if lp_va == 0u64 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return WIN32_FALSE
@@ -830,31 +830,31 @@ priv fn imp_set_impl(
 }
 
 /// `ImmIMPGetIMEA`: read active legacy ANSI `IMEPROA`.
-pub fn imm_imp_get_ime_a(st: Imm32ExtState, hwnd: u64, lp_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+pub fn imm_imp_get_ime_a(st: Imm32ExtState, hwnd: u64, lp_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     imp_get_impl(st, hwnd, lp_va, false)
 }
 
 /// `ImmIMPGetIMEW`: read active legacy Unicode `IMEPROW`.
-pub fn imm_imp_get_ime_w(st: Imm32ExtState, hwnd: u64, lp_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+pub fn imm_imp_get_ime_w(st: Imm32ExtState, hwnd: u64, lp_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     imp_get_impl(st, hwnd, lp_va, true)
 }
 
 /// `ImmIMPQueryIMEA`: query active legacy ANSI `IMEPROA` by optional name.
-pub fn imm_imp_query_ime_a(st: Imm32ExtState, lp_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+pub fn imm_imp_query_ime_a(st: Imm32ExtState, lp_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     imp_query_impl(st, lp_va, false)
 }
 
 /// `ImmIMPQueryIMEW`: query active legacy Unicode `IMEPROW` by optional name.
-pub fn imm_imp_query_ime_w(st: Imm32ExtState, lp_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+pub fn imm_imp_query_ime_w(st: Imm32ExtState, lp_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     imp_query_impl(st, lp_va, true)
 }
 
 /// `ImmIMPSetIMEA`: set or clear active legacy ANSI `IMEPROA`.
-pub fn imm_imp_set_ime_a(mut st: Imm32ExtState, hwnd: u64, lp_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+pub fn imm_imp_set_ime_a(mut st: Imm32ExtState, hwnd: u64, lp_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     imp_set_impl(mut st, hwnd, lp_va, false)
 }
 
 /// `ImmIMPSetIMEW`: set or clear active legacy Unicode `IMEPROW`.
-pub fn imm_imp_set_ime_w(mut st: Imm32ExtState, hwnd: u64, lp_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+pub fn imm_imp_set_ime_w(mut st: Imm32ExtState, hwnd: u64, lp_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     imp_set_impl(mut st, hwnd, lp_va, true)
 }

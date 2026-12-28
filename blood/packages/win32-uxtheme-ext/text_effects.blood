@@ -47,7 +47,7 @@ priv struct TextOptions {
     param: i64 = 0i64
 }
 
-priv fn read_dttopts(raw_va: u64) -> Result<TextOptions, i32> needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+priv fn read_dttopts(raw_va: u64) -> Result<TextOptions, i32> needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     if raw_va == 0u64 { return .Ok(TextOptions {}) }
     let .Some(cb) = guest_in_u32(raw_va) else { return .Err(E_POINTER) }
     if cb != 72u32 { return .Err(E_INVALIDARG) }
@@ -77,7 +77,7 @@ priv fn read_dttopts(raw_va: u64) -> Result<TextOptions, i32> needs { port_guest
     .Ok(opts)
 }
 
-priv fn read_counted_text_units(text_va: u64, count: i32) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+priv fn read_counted_text_units(text_va: u64, count: i32) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     if text_va == 0u64 { return .Err(E_POINTER) }
     if count == -1i32 {
         return read_guest_units(text_va, DEFAULT_MAX_STR_LEN)
@@ -109,7 +109,7 @@ priv fn paint_text_once(
     bounds: Rect,
     format: u32,
     opts: TextOptions,
-) -> Option<Rect> needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> Option<Rect> needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     if (opts.flags & DTT_CALLBACK) != 0u32 {
         let ubytes = std.bytes.Bytes.with_capacity(units.len() * 2u64)
         for i in 0u64..units.len() { ubytes.push_u16_le(units[i]) }
@@ -160,7 +160,7 @@ priv fn capture_glyph_mask(
     count: i32,
     format: u32,
     opts: TextOptions,
-) -> Result<GlyphMask, i32> needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> Result<GlyphMask, i32> needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     let (cx, cy) = match rect_size(bounds) { .Ok(s) => s, .Err(hr) => return .Err(hr) }
     let rect = match adjust_rect(bounds, [padding, padding, padding, padding], true) {
         .Ok(r) => r
@@ -288,7 +288,7 @@ priv fn mask_outline(mask: GlyphMask, radius: u64) -> Vec<u8> {
     move output
 }
 
-priv fn mask_blend(mask: GlyphMask, dc: u64, alpha: [u8], color: u32, ox: i32, oy: i32) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+priv fn mask_blend(mask: GlyphMask, dc: u64, alpha: [u8], color: u32, ox: i32, oy: i32) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     let dest = match shift_rect(mask.rect, ox, oy) { .Ok(r) => r, .Err(hr) => return .Err(hr) }
     let r = (color & 0xFFu32).to_u16()
     let g = ((color >> 8u32) & 0xFFu32).to_u16()
@@ -315,7 +315,7 @@ priv fn render_theme_text(
     rect0: Rect,
     opts: TextOptions,
     out_rect_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     if (flags & DT_MODIFYSTRING) != 0u32 { return E_INVALIDARG }
     let units = match read_counted_text_units(text_va, count) { .Ok(u) => move u, .Err(hr) => return hr }
     units.push(0u16)
@@ -477,7 +477,7 @@ priv fn render_theme_text(
 pub fn draw_theme_text(
     mut st: UxthemeExtState, theme: u64, dc: u64, part: i32, state: i32,
     text_va: u64, count: i32, flags: u32, flags2: u32, rect_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     if retail_draw_text(st, theme, dc, part, state, text_va, count, flags, flags2, rect_va) is .Some(hr) { return hr }
     let (sid, class_key, dpi, force_rect) = match class_meta(st, theme) { .Ok(m) => move m, .Err(_) => return E_HANDLE }
     let .Some(rect) = guest_in_rect(rect_va) else { return E_POINTER }
@@ -494,7 +494,7 @@ pub fn draw_theme_text(
 pub fn draw_theme_text_ex(
     mut st: UxthemeExtState, theme: u64, dc: u64, part: i32, state: i32,
     text_va: u64, count: i32, flags: u32, rect_va: u64, opts_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     if retail_draw_text_ex(st, theme, dc, part, state, text_va, count, flags, rect_va, opts_va) is .Some(hr) { return hr }
     let (sid, class_key, dpi, force_rect) = match class_meta(st, theme) { .Ok(m) => move m, .Err(_) => return E_HANDLE }
     let .Some(bounds) = guest_in_rect(rect_va) else { return E_POINTER }
@@ -507,7 +507,7 @@ pub fn draw_theme_text_ex(
 pub fn get_theme_text_extent(
     mut st: UxthemeExtState, theme: u64, dc: u64, part: i32, state: i32,
     text_va: u64, count: i32, flags: u32, rect_va: u64, extent_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     let (sid, class_key, dpi, force_rect) = match class_meta(st, theme) { .Ok(m) => move m, .Err(_) => return E_HANDLE }
     if extent_va == 0u64 { return E_POINTER }
     let bounds = if rect_va == 0u64 {
@@ -523,7 +523,7 @@ pub fn get_theme_text_extent(
 /// `GetThemeTextMetrics(HTHEME, HDC, int, int, TEXTMETRICW *) -> HRESULT`.
 pub fn get_theme_text_metrics(
     st: UxthemeExtState, theme: u64, dc: u64, part: i32, state: i32, out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     let (sid, class_key, dpi, _) = match class_meta(st, theme) { .Ok(m) => move m, .Err(_) => return E_HANDLE }
     if out_va == 0u64 { return E_POINTER }
     let saved = UxthemeExtHost.gdi_save_dc(dc)
@@ -557,7 +557,7 @@ pub fn get_theme_text_metrics(
 /// `DrawThemeIcon(HTHEME, HDC, int, int, LPCRECT, HIMAGELIST, int) -> HRESULT`.
 pub fn draw_theme_icon(
     st: UxthemeExtState, theme: u64, dc: u64, part: i32, state: i32, rect_va: u64, himl: u64, index: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeExtHost, win32_rt_base.GuestIo } {
     let (sid, class_key, dpi, force_rect) = match class_meta(st, theme) { .Ok(m) => move m, .Err(_) => return E_HANDLE }
     let .Some(rect) = guest_in_rect(rect_va) else { return E_POINTER }
     let (cx, cy) = match rect_size(rect) { .Ok(s) => s, .Err(hr) => return hr }

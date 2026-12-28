@@ -68,7 +68,7 @@ priv fn tb_read_label(
     src_va: u64,
     wide: bool,
     budget: u64,
-) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     let unit: u64 = if wide { 2u64 } else { 1u64 }
     let limit = min_u64(budget, TB_LABEL_LIMIT)
     let len = 0u64
@@ -103,7 +103,7 @@ priv fn tb_read_label(
     .None
 }
 
-priv fn tb_read_button(src_va: u64, stride: u64) -> ToolbarButton needs { port_guest_mem.GuestMemSys } {
+priv fn tb_read_button(src_va: u64, stride: u64) -> ToolbarButton needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let b = ToolbarButton {
         bitmap: rd_i32(src_va)
         command: rd_i32(src_va + 4u64)
@@ -116,7 +116,7 @@ priv fn tb_read_button(src_va: u64, stride: u64) -> ToolbarButton needs { port_g
     b
 }
 
-priv fn tb_write_button(dst_va: u64, b: ToolbarButton) needs { port_guest_mem.GuestMemSys } {
+priv fn tb_write_button(dst_va: u64, b: ToolbarButton) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     wr_i32(dst_va, b.bitmap)
     wr_i32(dst_va + 4u64, b.command)
     wr_u8(dst_va + 8u64, b.state)
@@ -126,7 +126,7 @@ priv fn tb_write_button(dst_va: u64, b: ToolbarButton) needs { port_guest_mem.Gu
     wr_u64(dst_va + 24u64, b.string.cast_unsigned())
 }
 
-priv fn tb_alloc_units_raw(mut state: Comctl32ExtState, units: [u16]) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn tb_alloc_units_raw(mut state: Comctl32ExtState, units: [u16]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let n = units.len()
     let va = heap_alloc_zero(mut state, n * 2u64)
     if va == 0u64 { return 0u64 }
@@ -149,7 +149,7 @@ priv fn tb_add_buttons(
     count: u64,
     src_va: u64,
     wide: bool,
-) -> i64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     let .Some(tb) = state.toolbars.remove(hwnd) else { return 0i64 }
     let stride = tb.stride
     let bytes_opt = checked_mul64(count, stride)
@@ -221,7 +221,7 @@ priv fn tb_add_bitmap(
     mut state: Comctl32ExtState,
     hwnd: u64,
     input_va: u64,
-) -> i64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> i64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if input_va == 0u64 || !can_read_guest(input_va, 16u64) { return -1i64 }
     let instance = rd_u64(input_va)
     let id = rd_u64(input_va + 8u64)
@@ -274,7 +274,7 @@ priv fn tb_message(
     offset: u32,
     wp: u64,
     lp: u64,
-) -> Option<i64> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> Option<i64> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     match offset {
         1u32 | 2u32 | 17u32 => {
             let .Some(tb) = state.toolbars.remove(hwnd) else { return .None }
@@ -407,7 +407,7 @@ priv fn tb_message(
     }
 }
 
-priv fn tb_destroy_record(mut state: Comctl32ExtState, move tb: ToolbarState) needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+priv fn tb_destroy_record(mut state: Comctl32ExtState, move tb: ToolbarState) needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if tb.images != 0u64 {
         let _ = image_list_destroy(mut state, tb.images)
     }
@@ -493,7 +493,7 @@ priv fn format_ud_units(pos: i32, base: u32, style: u32) -> Vec<u16> needs { Com
     move out
 }
 
-priv fn ud_write_buddy(mut state: Comctl32ExtState, style: u32, buddy_in: u64, pos: i32, base: u32) needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+priv fn ud_write_buddy(mut state: Comctl32ExtState, style: u32, buddy_in: u64, pos: i32, base: u32) needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     let .Some((buddy, is_list)) = ud_integer_buddy(style, buddy_in) else { return }
     if is_list {
         let _ = Comctl32ExtHost.send_message_w(buddy, LB_SETCURSEL, pos.to_i64().cast_unsigned(), 0u64)
@@ -524,7 +524,7 @@ priv fn ud_is_ws(u: u16) -> bool {
     u == 32u16 || u == 9u16 || u == 10u16 || u == 11u16 || u == 12u16 || u == 13u16
 }
 
-priv fn ud_read_buddy(mut state: Comctl32ExtState, ud: UpDownState) -> Option<i32> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+priv fn ud_read_buddy(mut state: Comctl32ExtState, ud: UpDownState) -> Option<i32> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     let .Some((buddy, is_list)) = ud_integer_buddy(ud.style, ud.buddy) else { return .None }
     let value: i32 = if is_list {
         let idx = low_i32(Comctl32ExtHost.send_message_w(buddy, LB_GETCARETINDEX, 0u64, 0u64))
@@ -608,7 +608,7 @@ priv fn ud_message(
     offset: u32,
     wp: u64,
     lp: u64,
-) -> Option<i64> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> Option<i64> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     match offset {
         101u32 | 111u32 => {
             let .Some(ud) = state.updowns.remove(hwnd) else { return .None }
@@ -715,7 +715,7 @@ priv fn ud_message(
     }
 }
 
-priv fn register_named_control_class(mut state: Comctl32ExtState, name: str) -> bool needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+priv fn register_named_control_class(mut state: Comctl32ExtState, name: str) -> bool needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     let va = heap_alloc_wstr_z(mut state, name)
     if va == 0u64 { return false }
     let ok = register_class_name_w_v5(state, va) != 0
@@ -741,7 +741,7 @@ pub fn control_proc(
     wp: u64,
     lp: u64,
     id: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if msg == WM_NCDESTROY {
         let proc = internal_cb_va(state, CB_SLOT_CONTROL_PROC)
         let _ = remove_window_subclass(mut state, hwnd, proc, id)
@@ -779,7 +779,7 @@ pub fn create_toolbar_ex(
     dx_bitmap_in: i32,
     dy_bitmap_in: i32,
     struct_size: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if button_count < 0 || button_count.cast_unsigned().to_u64() > TB_BUTTON_LIMIT {
         return 0u64
     }
@@ -858,7 +858,7 @@ pub fn create_toolbar(
     w_bm_id: u32,
     lp_buttons: u64,
     i_num_buttons: i32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     create_toolbar_ex(
         mut state,
         hwnd,
@@ -891,7 +891,7 @@ pub fn create_up_down_control(
     upper: i32,
     lower: i32,
     pos: i32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, win32_rt_base.GuestIo } {
     if !register_named_control_class(mut state, "msctls_updown32") { return 0u64 }
     let hwnd = Comctl32ExtHost.create_window_ex_w("msctls_updown32", CreateWindowArgs {
         ex_style: 0u32

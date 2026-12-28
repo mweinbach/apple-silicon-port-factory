@@ -158,7 +158,7 @@ pub fn ctf_imm_restore_toolbar_wnd(flags: u32) -> u32 needs { port_guest_mem.Gue
 /// `CtfImmGenerateMessage(hIMC, fSend)`.
 pub fn ctf_imm_generate_message(
     mut st: Imm32ExtState, himc: u64, b_send: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     if himc == 0u64 { return WIN32_FALSE }
     loop {
         let .Some(ic) = read_input_snapshot(st, himc, true) else { return WIN32_FALSE }
@@ -178,7 +178,7 @@ pub fn ctf_imm_generate_message(
 /// `CtfImmDispatchDefImeMessage(hWnd, uMsg, wParam, lParam)`.
 pub fn ctf_imm_dispatch_def_ime_message(
     mut st: Imm32ExtState, hwnd: u64, msg: u32, wp: u64, lp: i64,
-) -> i64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> i64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     if ctf_imm_is_cicero_enabled(st) == WIN32_FALSE || hwnd == 0u64 || !Imm32ExtHost.is_window(hwnd) {
         return 0i64
     }
@@ -294,7 +294,7 @@ pub fn ctf_imm_is_guid_map_enable(
 /// `CtfImmGetGuidAtom(hIMC, bAttr, pdwGuidAtom)`.
 pub fn ctf_imm_get_guid_atom(
     st: Imm32ExtState, himc: u64, _attr: u32, out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     if !is_accessible_nonnull(out_va, 4u64, true) { return E_INVALIDARG }
     let _ = guest_wr_u32(out_va, 0u32)
     if himc == 0u64 || lookup_ctx_backing(st, himc, false).is_none() { return E_INVALIDARG }
@@ -366,7 +366,7 @@ priv fn is_thread_tsf_event_aware(tid: u32, event: u32) -> bool needs { Imm32Ext
 /// `CtfImmNotify(msg, wParam, lParam)` -> `BOOL` (always returns `FALSE`).
 pub fn ctf_imm_notify(
     mut st: Imm32ExtState, msg: u32, _wp: u64, lp: i64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     let hi = msg >> 16u32
     if hi == 2u32 || hi == 3u32 || hi == 5u32 || hi == 7u32 || hi == 0x000Fu32 {
         return WIN32_FALSE
@@ -507,7 +507,7 @@ pub fn wine_ime_wnd_proc(
     wp: u64,
     lp: i64,
     ansi: i32,
-) -> i64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+) -> i64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost, win32_rt_base.GuestIo } {
     if msg == WM_CREATE {
         ensure_msime_messages(mut st)
         if Imm32ExtHost.window_info(hwnd) is .Some(wi) {

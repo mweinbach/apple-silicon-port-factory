@@ -256,7 +256,7 @@ priv fn drawing_dc(
 priv fn drawing_outer_dc(
     mut state: User32EState,
     w: WindowSnap,
-) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     let outer = w.rect
     let client = if w.minimized && !w.native { w.rect } else { w.client }
     let hdc = drawing_dc(mut state, w, true)
@@ -298,7 +298,7 @@ priv fn drawing_ensure_target(
     mut state: User32EState,
     w: WindowSnap,
     hdc: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     if gdi1(.IsOuterDc, hdc) != 0u64 {
         drawing_outer_dc(mut state, w) == hdc
     } else {
@@ -310,7 +310,7 @@ priv fn drawing_get_dc(
     mut state: User32EState,
     hwnd: u64,
     outer: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     if !User32EHost.desktop_handle_allowed(hwnd) { return 0u64 }
     let desktop = sys_desktop_hwnd()
     if hwnd == 0u64 || (desktop != 0u64 && hwnd == desktop) {
@@ -393,7 +393,7 @@ priv fn print_frame(
     mut state: User32EState,
     w: WindowSnap,
     hdc: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     let .Some(sr) = User32EHost.screen_rects(w.hwnd) else { return false }
     let level = to_i32(gdi1(.SaveDC, hdc))
     if level == 0i32 { return false }
@@ -488,7 +488,7 @@ pub fn drawing_default_print(
     hwnd: u64,
     hdc: u64,
     flags: i64,
-) -> i64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> i64 needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     if (flags & PRF_CHECKVISIBLE) != 0i64
         && to_i32(User32EHost.call_sys(.IsWindowVisible, hwnd, 0u64, 0u64, 0u64)) == WIN_FALSE
     {
@@ -519,7 +519,7 @@ priv fn copy_tree(
     w: WindowSnap,
     dest: u64,
     depth: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     if depth >= 64u64 { return false }
     let width = w.client.width()
     let height = w.client.height()
@@ -592,7 +592,7 @@ pub fn fn_print_window(
     hwnd: u64,
     hdc: u64,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     let .Some(w) = require_window(hwnd) else { return WIN_FALSE }
     if (flags & (0xFFFF_FFFFu32 ^ (PW_CLIENTONLY | PW_RENDERFULLCONTENT))) != 0u32 {
         set_last_error(ERR_INVALID_FLAGS)
@@ -878,7 +878,7 @@ pub fn dce_acquire(
     hwnd: u64,
     extra: u64,
     flags: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost, win32_rt_base.GuestIo } {
     let desktop = sys_desktop_hwnd()
     let owner = if hwnd == 0u64 { desktop } else { hwnd }
     let persistent = if desktop != 0u64 && owner == desktop {
