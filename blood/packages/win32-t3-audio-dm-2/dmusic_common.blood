@@ -152,7 +152,7 @@ priv fn read_fixed_wide_from_buf(buf: [u8], off: u64, cap: u64) -> str {
 
 pub fn read_dmus_object_desc(
     va: u64,
-) -> Option<DmusObjectDesc> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> Option<DmusObjectDesc> needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     if va == 0u64 || !is_readable(va, 4u64) { return .None }
     let sz = (guest_rd_u32(va) ?? 0u32).to_u64()
     if sz == 0u64 || sz > DMUS_OBJECT_DESC_SIZE * 2u64 { return .None }
@@ -182,7 +182,7 @@ pub fn read_dmus_object_desc(
 pub fn write_dmus_object_desc(
     dst: u64,
     src: DmusObjectDesc,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     if dst == 0u64 || !is_readable(dst, 4u64) { return E_POINTER }
     let dst_sz = (guest_rd_u32(dst) ?? 0u32).to_u64()
     let copy_len = if dst_sz == 0u64 || dst_sz >= DMUS_OBJECT_DESC_SIZE {
@@ -347,7 +347,7 @@ pub fn DmObjMeta.apply_loaded_bytes(mut m: DmObjMeta, move data: Vec<u8>) {
 pub fn read_istream_all(
     mut st: AudioDm2State,
     p_stream: u64,
-) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     if p_stream == 0u64 { return .Err(E_POINTER) }
     // Fast-path for owned in-memory stream.
     if lookup_com_kind(st, p_stream, KIND_DM_MEMSTREAM) is .Some(e) {
@@ -385,7 +385,7 @@ pub fn write_istream_all(
     mut st: AudioDm2State,
     p_stream: u64,
     data: [u8],
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     if p_stream == 0u64 { return E_POINTER }
     if data.is_empty() { return S_OK }
     if data.len() > std.u32.MAX.to_u64() { return E_INVALIDARG }
@@ -427,7 +427,7 @@ pub fn dmus_get_class_object(
     riid_va: u64,
     ppv_va: u64,
     domain: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 || !guest_write_null_out(ppv_va) { return E_POINTER }
     let .Some(clsid) = guest_read_guid(rclsid_va) else { return CLASS_E_CLASSNOTAVAILABLE }
     let supported = match domain {
@@ -455,7 +455,7 @@ pub fn dispatch_dm_cf_slot(
     mut st: AudioDm2State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com_kind(st, a.rcx, KIND_DM_CF) else {
         return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
     }
@@ -520,7 +520,7 @@ pub fn dispatch_dm_refclock_slot(
     mut st: AudioDm2State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com_kind(st, a.rcx, KIND_DM_REFCLOCK) else {
         return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
     }
@@ -587,7 +587,7 @@ pub fn dispatch_dm_memstream_slot(
     mut st: AudioDm2State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com_kind(st, a.rcx, KIND_DM_MEMSTREAM) else {
         return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
     }
@@ -754,7 +754,7 @@ pub fn create_dm_simple_qi(
     clsid: port_bytes.Guid,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 || !guest_write_null_out(ppv_va) { return E_POINTER }
     let .Some(iid) = guest_read_guid(riid_va) else { return E_POINTER }
     let off: u64 = if iid == IID_IUnknown || iid == IID_IDirectMusicObject { 0u64 }
@@ -771,7 +771,7 @@ pub fn create_dm_simple_qi(
 // Shared `IDirectMusicObject` (6 slots) and `IPersistStream` (8 slots)
 // ---------------------------------------------------------------------------
 
-priv fn dm_meta_ref_op(mut st: AudioDm2State, e: ComEntry, op: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+priv fn dm_meta_ref_op(mut st: AudioDm2State, e: ComEntry, op: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     // op: 1 = AddRef, 2 = Release
     let delta_add = op == 1u32
     match e.kind {
@@ -801,7 +801,7 @@ priv fn dm_meta_qi(
     e: ComEntry,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 || !guest_write_null_out(ppv_va) { return E_POINTER }
     let .Some(iid) = guest_read_guid(riid_va) else { return E_POINTER }
     let off: i64 = match e.kind {
@@ -938,7 +938,7 @@ pub fn dispatch_dm_obj_slot(
     mut st: AudioDm2State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx) else {
         return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
     }
@@ -974,7 +974,7 @@ pub fn dispatch_dm_ps_slot(
     mut st: AudioDm2State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx) else {
         return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
     }
@@ -1097,7 +1097,7 @@ pub fn create_dm_track_qi(
     clsid: port_bytes.Guid,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 || !guest_write_null_out(ppv_va) { return E_POINTER }
     let .Some(iid) = guest_read_guid(riid_va) else { return E_POINTER }
     let off: u64 = if iid == IID_IUnknown || iid == IID_IDirectMusicTrack || iid == IID_IDirectMusicTrack8 { 0u64 }
@@ -1133,7 +1133,7 @@ priv fn track_get_param_impl(
     mt_time: i32,
     pmt_next: u64,
     p_param: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     let .Some(g) = guest_read_guid(rguid_va) else { return E_POINTER }
     if p_param == 0u64 { return E_POINTER }
     if pmt_next != 0u64 { let _ = guest_wr_i32(pmt_next, 0i32) }
@@ -1183,7 +1183,7 @@ priv fn track_set_param_impl(
     rguid_va: u64,
     mt_time: i32,
     p_param: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     let .Some(g) = guest_read_guid(rguid_va) else { return E_POINTER }
     if g == GUID_Download || g == GUID_DownloadToAudioPath { o.downloaded = true; return S_OK }
     if g == GUID_Unload || g == GUID_UnloadFromAudioPath || g == GUID_Clear_All_Bands { o.downloaded = false; return S_OK }
@@ -1212,7 +1212,7 @@ priv fn track_clone_impl(
     mut st: AudioDm2State,
     e: ComEntry,
     pp_track: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pp_track == 0u64 || !guest_write_null_out(pp_track) { return E_POINTER }
     let .Some(src) = st.dm_tracks.get_view(e.id) else { return E_INVALIDARG }
     let clsid = src.clsid
@@ -1240,7 +1240,7 @@ pub fn dispatch_dm_track_slot(
     mut st: AudioDm2State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com_kind(st, a.rcx, KIND_DM_TRACK) else {
         return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
     }

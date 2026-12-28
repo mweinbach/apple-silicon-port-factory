@@ -543,7 +543,7 @@ priv fn gsm_encode_wav49(mut gs: GsmCodecState, pcm_blk: [u8]) -> Vec<u8> {
 // ACM format validation, queries & DriverProc
 // ---------------------------------------------------------------------------
 
-priv fn gsm_write_wfx(va: u64, rate: u32) needs { port_guest_mem.GuestMemSys } {
+priv fn gsm_write_wfx(va: u64, rate: u32) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let out: Vec<u8> = Vec.filled(20u64, 0u8)
     wr_le_u16(mut out, 0u64, WAVE_FORMAT_GSM610)
     wr_le_u16(mut out, 2u64, 1u16)
@@ -556,7 +556,7 @@ priv fn gsm_write_wfx(va: u64, rate: u32) needs { port_guest_mem.GuestMemSys } {
     let _ = guest_wr_bytes(va, out.view_of())
 }
 
-priv fn gsm_validate_format(pwfx_va: u64, cb_limit: Option<u32>) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn gsm_validate_format(pwfx_va: u64, cb_limit: Option<u32>) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(wfx) = (match cb_limit {
         .Some(cb) => acm_read_wfx_bounded(pwfx_va, cb)
         .None => acm_read_wfx_safe(pwfx_va)
@@ -583,7 +583,7 @@ priv fn gsm_validate_format(pwfx_va: u64, cb_limit: Option<u32>) -> bool needs {
     false
 }
 
-priv fn gsm_format_tag_details(paftd_va: u64, dw_query: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn gsm_format_tag_details(paftd_va: u64, dw_query: u32) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if paftd_va == 0u64 { return MMSYSERR_INVALPARAM }
     let .Some(cur_idx) = guest_rd_u32(paftd_va + 4u64) else { return MMSYSERR_INVALPARAM }
     let .Some(cur_tag_u32) = guest_rd_u32(paftd_va + 8u64) else { return MMSYSERR_INVALPARAM }
@@ -612,7 +612,7 @@ priv fn gsm_format_tag_details(paftd_va: u64, dw_query: u32) -> u32 needs { port
     }
 }
 
-priv fn gsm_format_details(pafd_va: u64, dw_query: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn gsm_format_details(pafd_va: u64, dw_query: u32) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pafd_va == 0u64 { return MMSYSERR_INVALPARAM }
     let .Some(fidx) = guest_rd_u32(pafd_va + 4u64) else { return MMSYSERR_INVALPARAM }
     let .Some(ftag_u32) = guest_rd_u32(pafd_va + 8u64) else { return MMSYSERR_INVALPARAM }
@@ -643,7 +643,7 @@ priv fn gsm_format_details(pafd_va: u64, dw_query: u32) -> u32 needs { port_gues
     acm_finish_format_details_w(pafd_va)
 }
 
-priv fn gsm_format_suggest(padfs_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn gsm_format_suggest(padfs_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(adfs) = acm_read_format_suggest(padfs_va) else { return MMSYSERR_INVALPARAM }
     if adfs.pwfx_src == 0u64 || adfs.pwfx_dst == 0u64
         || adfs.cbwfx_src < PCM_WFX_SIZE || adfs.cbwfx_dst < PCM_WFX_SIZE
@@ -686,7 +686,7 @@ priv fn gsm_format_suggest(padfs_va: u64) -> u32 needs { port_guest_mem.GuestMem
     ACMERR_NOTPOSSIBLE
 }
 
-priv fn gsm_stream_open(mut st: AudioDm1State, adsi_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn gsm_stream_open(mut st: AudioDm1State, adsi_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(inst) = acm_read_stream_inst(adsi_va) else { return MMSYSERR_INVALPARAM }
     if (inst.fdw_open & ACM_STREAMOPENF_ASYNC) != 0u32 { return ACMERR_NOTPOSSIBLE }
     let .Some(src) = acm_read_wfx_safe(inst.pwfx_src) else { return MMSYSERR_INVALPARAM }
@@ -726,7 +726,7 @@ priv fn gsm_stream_open(mut st: AudioDm1State, adsi_va: u64) -> u32 needs { port
     MMSYSERR_NOERROR
 }
 
-priv fn gsm_stream_size(adsi_va: u64, adss_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn gsm_stream_size(adsi_va: u64, adss_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if adsi_va == 0u64 || adss_va == 0u64 { return MMSYSERR_INVALPARAM }
     let .Some(inst) = acm_read_stream_inst(adsi_va) else { return MMSYSERR_INVALPARAM }
     let .Some(fdw_size) = guest_rd_u32(adss_va + 4u64) else { return MMSYSERR_INVALPARAM }
@@ -762,7 +762,7 @@ priv fn gsm_stream_convert(
     mut st: AudioDm1State,
     adsi_va: u64,
     adsh_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if adsi_va == 0u64 || adsh_va == 0u64 { return MMSYSERR_INVALPARAM }
     let .Some(inst) = acm_read_stream_inst(adsi_va) else { return MMSYSERR_INVALPARAM }
     if inst.dw_driver == 0u64 { return MMSYSERR_INVALHANDLE }
@@ -868,7 +868,7 @@ pub fn msgsm32_driver_proc(
     w_msg: u32,
     l_param1: u64,
     l_param2: u64,
-) -> i64 needs { port_guest_mem.GuestMemSys } {
+) -> i64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if acm_dispatch_common_msg(w_msg) is .Some(res) { return res }
     match w_msg {
         ACMDM_DRIVER_DETAILS => acm_fill_driver_details_w(

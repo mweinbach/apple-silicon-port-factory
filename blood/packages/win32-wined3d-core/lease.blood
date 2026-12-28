@@ -46,7 +46,8 @@ priv fn drain_callbacks_unlocked() needs { Wined3dCoreHost, Wined3dCoreStateLeas
 priv fn wined3d_device_create_unlocked(
     a: Win64Args,
 ) -> Wined3dCoreUnlockedResult needs {
-    port_guest_mem.GuestMemSys, Wined3dCoreHost, Wined3dCoreStateLease
+    port_guest_mem.GuestMemSys, Wined3dCoreHost, Wined3dCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Wined3dCoreStateLease.take() else { return .StateUnavailable }
     if st.destroyed {
@@ -114,12 +115,24 @@ priv fn dispatch_focus_proc_unlocked(
     .Handled(ret_i64(r))
 }
 
-/// Dispatch callback-invoking `win32_wined3d_core` tokens with `Wined3dCoreStateLease`.
+/// Dispatch callback-invoking `win32_wined3d_core` tokens with `Wined3dCoreStateLease` under `GuestIo.Direct`.
 pub fn try_dispatch_unlocked(
     va: u64,
     a: Win64Args,
 ) -> Wined3dCoreUnlockedResult needs {
     port_guest_mem.GuestMemSys, Wined3dCoreHost, Wined3dCoreStateLease
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
+    }
+}
+
+/// Dispatch callback-invoking `win32_wined3d_core` tokens with `Wined3dCoreStateLease` and `GuestIo`.
+pub fn try_dispatch_unlocked_io(
+    va: u64,
+    a: Win64Args,
+) -> Wined3dCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, Wined3dCoreHost, Wined3dCoreStateLease, win32_rt_base.GuestIo
 } {
     if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
         return match id {

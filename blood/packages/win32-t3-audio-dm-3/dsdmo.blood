@@ -29,7 +29,7 @@ pub struct DmoFactoryObj {
     pub kind: u32
 }
 
-priv fn alloc_dmo_effect(mut st: AudioDm3State, kind: u32, outer: u64) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys } {
+priv fn alloc_dmo_effect(mut st: AudioDm3State, kind: u32, outer: u64) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(id) = alloc_id(mut st) else { return .None }
     let fx_vt = if kind == FX_I3DL2_REVERB { VT_DMO_FX_I3DL2 } else { VT_DMO_FX_STD }
     let views: [u32; 6] = [VT_DMO_UNK, VT_DMO_MO, VT_DMO_INPLACE, VT_DMO_PARAMS, VT_DMO_PINFO, fx_vt]
@@ -66,7 +66,7 @@ priv fn dmo_inner_addref(mut st: AudioDm3State, id: u32) -> u32 {
     r
 }
 
-priv fn dmo_inner_release(mut st: AudioDm3State, id: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn dmo_inner_release(mut st: AudioDm3State, id: u32) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(o) = st.dmo_effects.remove(id) else { return 0u32 }
     if o.refs <= 1u32 {
         if st.dmo_active_objects > 0u32 { st.dmo_active_objects -= 1u32 }
@@ -87,7 +87,7 @@ priv fn dmo_outer_of(mut st: AudioDm3State, id: u32) -> Option<(u64, u64)> {
     .Some(res)
 }
 
-priv fn dmo_outer_addref(mut st: AudioDm3State, id: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+priv fn dmo_outer_addref(mut st: AudioDm3State, id: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
     let .Some((base, outer)) = dmo_outer_of(mut st, id) else { return 0u32 }
     if outer == base {
         dmo_inner_addref(mut st, id)
@@ -96,7 +96,7 @@ priv fn dmo_outer_addref(mut st: AudioDm3State, id: u32) -> u32 needs { port_gue
     }
 }
 
-priv fn dmo_outer_release(mut st: AudioDm3State, id: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+priv fn dmo_outer_release(mut st: AudioDm3State, id: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
     let .Some((base, outer)) = dmo_outer_of(mut st, id) else { return 0u32 }
     if outer == base {
         dmo_inner_release(mut st, id)
@@ -111,7 +111,7 @@ priv fn dmo_inner_qi(
     base: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     write_null_out(ppv_va)
     let .Some(iid) = read_guid(riid_va) else { return E_POINTER }
@@ -139,7 +139,7 @@ priv fn dmo_outer_qi(
     id: u32,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
     let .Some((base, outer)) = dmo_outer_of(mut st, id) else {
         write_null_out(ppv_va)
         return E_INVALIDARG
@@ -151,7 +151,7 @@ priv fn dmo_outer_qi(
     }
 }
 
-pub fn dispatch_dmo_unk_slot(mut st: AudioDm3State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+pub fn dispatch_dmo_unk_slot(mut st: AudioDm3State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_DMO_EFFECT) else {
         if slot == 0u32 { write_null_out(a.r8); return hr_to_rax(E_INVALIDARG) }
         return 0u64
@@ -164,7 +164,7 @@ pub fn dispatch_dmo_unk_slot(mut st: AudioDm3State, slot: u32, a: Win64Args) -> 
     }
 }
 
-priv fn validate_dmo_type(pmt: u64) -> Result<DmoWaveFmt, i32> needs { port_guest_mem.GuestMemSys } {
+priv fn validate_dmo_type(pmt: u64) -> Result<DmoWaveFmt, i32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pmt == 0u64 { return .Err(E_POINTER) }
     let .Some(major) = read_guid(pmt) else { return .Err(E_POINTER) }
     let .Some(sub) = read_guid(pmt + 16u64) else { return .Err(E_POINTER) }
@@ -193,7 +193,7 @@ priv fn validate_dmo_type(pmt: u64) -> Result<DmoWaveFmt, i32> needs { port_gues
     .Ok(DmoWaveFmt { valid: true, tag, channels: ch, sample_rate: sr, avg_bytes: avg, block_align: ba, bits, cb_size: cb })
 }
 
-pub fn dispatch_dmo_mo_slot(mut st: AudioDm3State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+pub fn dispatch_dmo_mo_slot(mut st: AudioDm3State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_DMO_EFFECT) else {
         if slot == 0u32 { write_null_out(a.r8); return hr_to_rax(E_INVALIDARG) }
         if slot == 1u32 || slot == 2u32 { return 0u64 }
@@ -402,7 +402,7 @@ pub fn dispatch_dmo_mo_slot(mut st: AudioDm3State, slot: u32, a: Win64Args) -> u
     }
 }
 
-pub fn dispatch_dmo_inplace_slot(mut st: AudioDm3State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+pub fn dispatch_dmo_inplace_slot(mut st: AudioDm3State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_DMO_EFFECT) else {
         if slot == 0u32 { write_null_out(a.r8); return hr_to_rax(E_INVALIDARG) }
         if slot == 1u32 || slot == 2u32 { return 0u64 }
@@ -465,7 +465,7 @@ pub fn dispatch_dmo_inplace_slot(mut st: AudioDm3State, slot: u32, a: Win64Args)
     }
 }
 
-pub fn dispatch_dmo_params_slot(mut st: AudioDm3State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+pub fn dispatch_dmo_params_slot(mut st: AudioDm3State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_DMO_EFFECT) else {
         if slot == 0u32 { write_null_out(a.r8); return hr_to_rax(E_INVALIDARG) }
         if slot == 1u32 || slot == 2u32 { return 0u64 }
@@ -516,7 +516,7 @@ pub fn dispatch_dmo_params_slot(mut st: AudioDm3State, slot: u32, a: Win64Args) 
     }
 }
 
-pub fn dispatch_dmo_pinfo_slot(mut st: AudioDm3State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+pub fn dispatch_dmo_pinfo_slot(mut st: AudioDm3State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_DMO_EFFECT) else {
         if slot == 0u32 { write_null_out(a.r8); return hr_to_rax(E_INVALIDARG) }
         if slot == 1u32 || slot == 2u32 { return 0u64 }
@@ -591,7 +591,7 @@ pub fn dispatch_dmo_pinfo_slot(mut st: AudioDm3State, slot: u32, a: Win64Args) -
     }
 }
 
-pub fn dispatch_dmo_fx_slot(mut st: AudioDm3State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+pub fn dispatch_dmo_fx_slot(mut st: AudioDm3State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_DMO_EFFECT) else {
         if slot == 0u32 { write_null_out(a.r8); return hr_to_rax(E_INVALIDARG) }
         if slot == 1u32 || slot == 2u32 { return 0u64 }
@@ -654,7 +654,7 @@ pub fn dispatch_dmo_fx_slot(mut st: AudioDm3State, slot: u32, a: Win64Args) -> u
     }
 }
 
-pub fn dispatch_dmo_cf_slot(mut st: AudioDm3State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+pub fn dispatch_dmo_cf_slot(mut st: AudioDm3State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_DMO_CF) else {
         if slot == 0u32 { write_null_out(a.r8); return hr_to_rax(E_INVALIDARG) }
         if slot == 3u32 { write_null_out(a.r9); return hr_to_rax(E_INVALIDARG) }
@@ -731,7 +731,7 @@ priv fn effect_kind_for_clsid(clsid: port_bytes.Guid) -> Option<u32> {
     else { .None }
 }
 
-pub fn dsdmo_dll_get_class_object(mut st: AudioDm3State, rclsid_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn dsdmo_dll_get_class_object(mut st: AudioDm3State, rclsid_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     write_null_out(ppv_va)
     let .Some(clsid) = read_guid(rclsid_va) else { return E_POINTER }

@@ -138,7 +138,7 @@ pub fn Win64Args.stack_arg(a: Win64Args, k: u64) -> u64 needs { port_guest_mem.G
     if a.stack_args_va == 0u64 { return 0u64 }
     let .Some(off) = checked_mul64(k, 8u64) else { return 0u64 }
     let .Some(addr) = checked_add64(a.stack_args_va, off) else { return 0u64 }
-    guest_rd_u64(addr) ?? 0u64
+    (try port_guest_mem.rd_u64(addr)).ok() ?? 0u64
 }
 
 pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
@@ -581,14 +581,14 @@ pub fn lookup_com_checked(
     st: AudioDm2State,
     this_va: u64,
     expected_kind: u32,
-) -> Option<ComEntry> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> Option<ComEntry> needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com_kind(st, this_va, expected_kind) else { return .None }
     let cnt = e.iface_count.to_u64()
     if cnt == 0u64 { return .None }
     for k in 0u64..cnt {
         let slot_va = e.base + k * 8u64
         let .Some(se) = st.com_map.lookup(slot_va) else { return .None }
-        if !AudioDm2Host.is_accessible(slot_va, 8u64, false) { return .None }
+        if !AudioDm2Host.is_accessible(slot_va, 8u64, false) || !win32_rt_base.GuestIo.probe(slot_va, 8u64, false) { return .None }
         let .Some(vt) = guest_rd_u64(slot_va) else { return .None }
         if vt != se.expected_vtbl { return .None }
     }

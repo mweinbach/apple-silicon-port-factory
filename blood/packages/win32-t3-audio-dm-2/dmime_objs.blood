@@ -65,7 +65,7 @@ pub fn create_dm_graph_qi(
     mut st: AudioDm2State,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 || !guest_write_null_out(ppv_va) { return E_POINTER }
     let .Some(iid) = guest_read_guid(riid_va) else { return E_POINTER }
     let off: u64 = if iid == IID_IUnknown || iid == IID_IDirectMusicGraph {
@@ -98,7 +98,7 @@ pub fn dm_graph_ref(
     mut st: AudioDm2State,
     e: ComEntry,
     add: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     let .Some(o) = st.dm_graphs.remove(e.id) else { return 0u32 }
     if add {
         o.refs += 1u32
@@ -127,7 +127,7 @@ priv fn graph_stamp_pmsg(
     mut st: AudioDm2State,
     e: ComEntry,
     msg_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     if msg_va == 0u64 || !is_writable(msg_va, DMUS_PMSG_SIZE) { return E_POINTER }
     let previous = guest_rd_u64(msg_va + 32u64) ?? 0u64
     let channel = guest_rd_u32(msg_va + 24u64) ?? 0u32
@@ -178,7 +178,7 @@ priv fn graph_insert_tool(
     pdw_pchannels: u64,
     c_pchannels: u32,
     l_index: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     if p_tool == 0u64 || (c_pchannels != 0u32 && pdw_pchannels == 0u64) { return E_POINTER }
     if c_pchannels > 1024u32 { return E_INVALIDARG }
     let channels: Vec<u32> = Vec.with_capacity(c_pchannels.to_u64())
@@ -275,7 +275,7 @@ pub fn dispatch_dm_graph_slot(
     mut st: AudioDm2State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com_kind(st, a.rcx, KIND_DM_GRAPH) else {
         return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
     }
@@ -348,7 +348,7 @@ pub fn create_dm_audiopath_qi(
     active: bool,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 || !guest_write_null_out(ppv_va) { return E_POINTER }
     let .Some(iid) = guest_read_guid(riid_va) else { return E_POINTER }
     let off: u64 = if iid == IID_IUnknown || iid == IID_IDirectMusicAudioPath {
@@ -385,7 +385,7 @@ pub fn dm_audiopath_ref(
     mut st: AudioDm2State,
     e: ComEntry,
     add: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     let .Some(o) = st.dm_audiopaths.remove(e.id) else { return 0u32 }
     if add {
         o.refs += 1u32
@@ -415,7 +415,7 @@ priv fn ap_get_object_in_path(
     dw_index: u32,
     iid_va: u64,
     pp_obj: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     if pp_obj == 0u64 || !guest_write_null_out(pp_obj) { return E_POINTER }
     if iid_va == 0u64 { return E_POINTER }
     if dw_index != 0u32 { return DMUS_E_NOT_FOUND }
@@ -462,7 +462,7 @@ pub fn dispatch_dm_audiopath_slot(
     mut st: AudioDm2State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com_kind(st, a.rcx, KIND_DM_AUDIOPATH) else {
         return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
     }
@@ -526,6 +526,18 @@ pub fn create_dm_segstate(
     start_time: i32,
     start_point: i32,
 ) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        create_dm_segstate_io(mut st, segment, repeats, start_time, start_point)
+    }
+}
+
+pub fn create_dm_segstate_io(
+    mut st: AudioDm2State,
+    segment: u64,
+    repeats: u32,
+    start_time: i32,
+    start_point: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     let .Some(id) = alloc_id(mut st) else { return 0u64 }
     let .Some(base) = alloc_com_object(mut st, KIND_DM_SEGSTATE, id, [IFACE_DM_SEGSTATE]) else {
         return 0u64
@@ -546,7 +558,7 @@ pub fn dispatch_dm_segstate_slot(
     mut st: AudioDm2State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com_kind(st, a.rcx, KIND_DM_SEGSTATE) else {
         return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
     }
@@ -670,6 +682,16 @@ pub fn create_dm_segment_qi(
     riid_va: u64,
     ppv_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        create_dm_segment_qi_io(mut st, riid_va, ppv_va)
+    }
+}
+
+pub fn create_dm_segment_qi_io(
+    mut st: AudioDm2State,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 || !guest_write_null_out(ppv_va) { return E_POINTER }
     let .Some(iid) = guest_read_guid(riid_va) else { return E_POINTER }
     let off: u64 = if iid == IID_IUnknown
@@ -714,7 +736,7 @@ pub fn create_dm_segment_qi(
 priv fn detach_and_release_track(
     mut st: AudioDm2State,
     track: u64,
-) needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     if track == 0u64 { return }
     let _ = invoke_com_slot(mut st, track, 3u32, [0u64])
     safe_com_release(mut st, track)
@@ -724,7 +746,7 @@ pub fn dm_segment_ref(
     mut st: AudioDm2State,
     e: ComEntry,
     add: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     let .Some(o) = st.dm_segments.remove(e.id) else { return 0u32 }
     if add {
         o.refs += 1u32
@@ -756,7 +778,7 @@ priv fn seg_insert_track(
     e: ComEntry,
     p_track: u64,
     group_bits: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     if p_track == 0u64 { return E_POINTER }
     if group_bits == 0u32 { return E_INVALIDARG }
     let .Some(o) = st.dm_segments.remove(e.id) else { return E_INVALIDARG }
@@ -808,7 +830,7 @@ priv fn seg_snapshot_tracks(
     mut st: AudioDm2State,
     id: u32,
     group_bits: u32,
-) -> Vec<u64> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> Vec<u64> needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     let list: Vec<u64> = []
     if st.dm_segments.get_view(id) is .Some(o) {
         for i in 0u64..o.tracks.len() {
@@ -832,7 +854,7 @@ priv fn seg_get_param(
     mt_time: i32,
     pmt_next: u64,
     p_param: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     if rguid_va == 0u64 || p_param == 0u64 { return E_POINTER }
     let tracks = seg_snapshot_tracks(mut st, id, group_bits)
     let matched: u32 = 0u32
@@ -862,7 +884,7 @@ priv fn seg_set_param(
     dw_index: u32,
     mt_time: i32,
     p_param: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     if rguid_va == 0u64 { return E_POINTER }
     let all = dw_index == DMUS_SEG_ALLTRACKS || dw_index == std.u32.MAX
     let tracks = seg_snapshot_tracks(mut st, id, group_bits)
@@ -889,7 +911,7 @@ priv fn seg_clone(
     mut st: AudioDm2State,
     id: u32,
     pp_seg: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pp_seg == 0u64 || !guest_write_null_out(pp_seg) { return E_POINTER }
     let .Some(src) = st.dm_segments.get_view(id) else { return E_INVALIDARG }
     let length = src.length
@@ -931,7 +953,7 @@ pub fn dispatch_dm_segment_slot(
     mut st: AudioDm2State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com_kind(st, a.rcx, KIND_DM_SEGMENT) else {
         return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
     }
@@ -1036,7 +1058,7 @@ pub fn dispatch_dm_segment_slot(
         }
         13u32 => {
             if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
-            let ss = create_dm_segstate(mut st, 0u64, 0u32, -1i32, 0i32)
+            let ss = create_dm_segstate_io(mut st, 0u64, 0u32, -1i32, 0i32)
             if ss == 0u64 { return hr_to_rax(E_OUTOFMEMORY) }
             let _ = guest_wr_u64(a.rdx, ss)
             hr_to_rax(S_OK)
@@ -1166,7 +1188,7 @@ pub fn dispatch_dm_segment_slot(
             let g_va = heap_alloc_zero(mut st, 16u64)
             if g_va == 0u64 { return hr_to_rax(E_OUTOFMEMORY) }
             let _ = guest_write_guid(g_va, IID_IDirectMusicSegment)
-            let hr = create_dm_segment_qi(mut st, g_va, pp_comp)
+            let hr = create_dm_segment_qi_io(mut st, g_va, pp_comp)
             heap_free_va(mut st, g_va)
             hr_to_rax(hr)
         }

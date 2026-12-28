@@ -139,7 +139,7 @@ priv fn sample_linear(
     src_slice: u32,
     codec: ColorCodec,
     uvw: [f32; 3],
-) -> [f32; 4] needs { port_guest_mem.GuestMemSys } {
+) -> [f32; 4] needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let a: [u32; 3] = [0u32, 0u32, 0u32]
     let b: [u32; 3] = [0u32, 0u32, 0u32]
     let t: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
@@ -164,7 +164,7 @@ priv fn sample_linear(
     mix_color(plane_a, plane_b, t[2u64])
 }
 
-priv fn blit_run(mut st: Wined3dCoreState, op: BlitOp, src: u64, dst: u64) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+priv fn blit_run(mut st: Wined3dCoreState, op: BlitOp, src: u64, dst: u64) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     let packed = match capture_region(mut st, src, op.from, op.source) {
         .Ok(v) => v
         .Err(e) => return e
@@ -244,7 +244,7 @@ priv fn blit_run(mut st: Wined3dCoreState, op: BlitOp, src: u64, dst: u64) -> i3
     S_OK
 }
 
-priv fn generate_mipmaps_run(mut st: Wined3dCoreState, resource: u64, batch: [BlitOp]) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+priv fn generate_mipmaps_run(mut st: Wined3dCoreState, resource: u64, batch: [BlitOp]) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     for i in 0u64..batch.len() {
         let hr = blit_run(mut st, batch[i], resource, resource)
         if hr < 0i32 { return hr }
@@ -265,7 +265,7 @@ priv fn blt_direct(
     fx_words: [u32; 6],
     has_fx: bool,
     filter: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     let .Some(ci) = context_info(st, ctx) else { return D3DERR_INVALIDCALL }
     let .Some(s) = surface_info(st, src, from) else { return D3DERR_INVALIDCALL }
     let .Some(d) = surface_info(st, dst, to) else { return D3DERR_INVALIDCALL }
@@ -315,7 +315,7 @@ priv fn ctx_blt_impl(
     flags: u32,
     fx_va: u64,
     filter: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     if context_info(st, ctx).is_none() { return D3DERR_INVALIDCALL }
     let .Some(s) = surface_info(st, src, from) else { return D3DERR_INVALIDCALL }
     let .Some(d) = surface_info(st, dst, to) else { return D3DERR_INVALIDCALL }
@@ -342,7 +342,7 @@ priv fn ctx_resolve_sub_resource_impl(
     from: u32,
     flags: u32,
     format: u32,
-) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     let .Some(ci) = context_info(st, ctx) else { return }
     let .Some(s) = surface_info(st, src, from) else { return }
     let .Some(d) = surface_info(st, dst, to) else { return }
@@ -364,7 +364,7 @@ priv fn ctx_resolve_sub_resource_impl(
     let _ = blt_direct(mut st, ctx, dst, to, surface_rect(d), src, from, surface_rect(s), blt_flags, fx, true, 1u32)
 }
 
-priv fn ctx_generate_mipmaps_impl(mut st: Wined3dCoreState, ctx: u64, view: u64) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+priv fn ctx_generate_mipmaps_impl(mut st: Wined3dCoreState, ctx: u64, view: u64) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     let .Some(ci) = context_info(st, ctx) else { return }
     let .Some(owner) = hold_srv(mut st, view) else { return }
     let vi = Wined3dCoreHost.ext_view_info(OBJ_SRV, view)

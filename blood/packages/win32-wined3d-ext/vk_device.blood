@@ -16,7 +16,7 @@ priv const IID_ID3D12DEVICE_LO: u64 = 0x4B57_1DB6_1898_19F1u64
 priv const IID_ID3D12DEVICE_HI: u64 = 0xF785_9B33_2118_54BEu64
 priv const VK_QUEUE_FAMILY_IGNORED: u32 = 0xFFFF_FFFFu32
 
-priv fn read_vk_chain(start: u64) -> Option<Vec<ScanExtNode>> needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+priv fn read_vk_chain(start: u64) -> Option<Vec<ScanExtNode>> needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     let chain: Vec<ScanExtNode> = []
     let next = start
     while next != 0u64 {
@@ -31,7 +31,7 @@ priv fn read_vk_chain(start: u64) -> Option<Vec<ScanExtNode>> needs { port_guest
     .Some(chain)
 }
 
-priv fn validate_vk_extensions(names: u64, count: u32) -> Option<u64> needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+priv fn validate_vk_extensions(names: u64, count: u32) -> Option<u64> needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     if count > 4096u32 || !valid(names, count.to_u64() * 8u64, false) { return .None }
     let unique: Vec<Vec<u8>> = []
     for i in 0u64..count.to_u64() {
@@ -57,7 +57,7 @@ priv fn vkd3d_create_device_impl(
     info: u64,
     iid_ptr: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     if !valid(info, 80u64, false) { return E_INVALIDARG }
     let kind = guest_rd_u32(info) ?? 0u32
     let next = guest_rd_u64(info + 8u64) ?? 0u64
@@ -163,7 +163,7 @@ priv fn vkd3d_create_image_resource_impl(
     device: u64,
     info: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     if !valid(info, 88u64, false) { return E_INVALIDARG }
     let kind = guest_rd_u32(info) ?? 0u32
     let image = guest_rd_u64(info + 16u64) ?? 0u64

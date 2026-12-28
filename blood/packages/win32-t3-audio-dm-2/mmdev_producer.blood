@@ -66,7 +66,7 @@ priv fn valid_prod_out(
     st: AudioDm2State,
     addr: u64,
     len: u64,
-) -> bool needs { AudioDm2Host } {
+) -> bool needs { AudioDm2Host, win32_rt_base.GuestIo } {
     addr != 0u64 && is_writable(addr, len) && !overlaps_com_headers(st, addr, len)
 }
 
@@ -150,7 +150,7 @@ priv fn send_endpoint_notify(
     field_20: u32,
     id_units: [u16],
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     if id_units.len() > MAX_PROD_ID_CHARS { return E_INVALIDARG }
     let id_bytes = (id_units.len() + 1u64) * 2u64
     let cb_size = 0x38u64 + id_bytes
@@ -174,7 +174,7 @@ priv fn broadcast_default_changed(
     role: u32,
     id_units: [u16],
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     let hr = send_endpoint_notify(mut st, NOTIFY_TYPE_DEFAULT_CHANGED, flow, role, id_units, flags)
     if hr < 0i32 { return hr }
     if role == 1u32 {
@@ -223,7 +223,7 @@ priv fn dev_qi_common(
     e: ComEntry,
     riid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     // Snapshot `riid` before zeroing `*out` in case they alias.
     let iid_opt = guest_read_guid(riid_va)
     if !valid_prod_out(st, out_va, 8u64) || !guest_write_null_out(out_va) { return E_POINTER }
@@ -247,7 +247,7 @@ pub fn dispatch_mmdev_device_slot(
     mut st: AudioDm2State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     let entry_opt = lookup_com_checked(st, a.rcx, KIND_MMDEV_DEVICE)
     let is_dev = if entry_opt is .Some(e) { e.iface == IFACE_MMDEV_DEVICE } else { false }
     if !is_dev {
@@ -351,7 +351,7 @@ pub fn dispatch_mmdev_endpoint_slot(
     mut st: AudioDm2State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     let entry_opt = lookup_com_checked(st, a.rcx, KIND_MMDEV_DEVICE)
     let is_ep = if entry_opt is .Some(e) { e.iface == IFACE_MMDEV_ENDPOINT } else { false }
     if !is_ep {
@@ -391,7 +391,7 @@ priv fn lookup_owned_device(
     st: AudioDm2State,
     producer_id: u32,
     dev_va: u64,
-) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     if dev_va == 0u64 { return .Err(E_POINTER) }
     let .Some(e) = lookup_com_checked(st, dev_va, KIND_MMDEV_DEVICE) else { return .Err(E_INVALIDARG) }
     if e.iface != IFACE_MMDEV_DEVICE { return .Err(E_INVALIDARG) }
@@ -406,7 +406,7 @@ priv fn update_owned_state_bits(
     clear_mask: u32,
     set_bits: u32,
     notify: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     let .Some(d) = st.mmdev_devices.get_view(dev_id) else { return E_INVALIDARG }
     if d.removed { return hresult_from_win32(ERROR_FILE_NOT_FOUND) }
     let subkey = d.reg_subkey.clone()
@@ -687,7 +687,7 @@ priv fn compute_rank_impl(
     flow: u32,
     p_factors: u64,
     pdw_rank: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     if p_factors == 0u64 || role >= 3u32 || flow_name(flow).is_none() { return E_INVALIDARG }
     if !valid_prod_out(st, pdw_rank, 4u64) { return E_POINTER }
     let .Some(factors) = guest_read_vec(p_factors, 140u64) else { return E_POINTER }
@@ -787,7 +787,7 @@ priv fn producer_create_endpoint(
     flow: u32,
     init_enabled: i32,
     pp_device: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     let .Some(flow_s) = flow_name(flow) else { return E_INVALIDARG }
     if st.mmdev_devices.len() >= MAX_LIVE_DEVICES { return E_OUTOFMEMORY }
     // Require a host-supplied GUID; never fabricate a weak sequential GUID.
@@ -867,7 +867,7 @@ priv fn producer_remove_endpoint(
     mut st: AudioDm2State,
     producer_id: u32,
     dev_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     let dev_id = match lookup_owned_device(st, producer_id, dev_va) {
         .Ok(id) => id
         .Err(hr) => return hr
@@ -903,7 +903,7 @@ priv fn producer_set_default(
     producer_id: u32,
     dev_va: u64,
     role: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     let dev_id = match lookup_owned_device(st, producer_id, dev_va) {
         .Ok(id) => id
         .Err(hr) => return hr
@@ -985,7 +985,7 @@ pub fn dispatch_mmdev_producer_slot(
     mut st: AudioDm2State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     let entry_opt = lookup_com_checked(st, a.rcx, KIND_MMDEV_PRODUCER)
     if slot == 0u32 {
         let iid_opt = guest_read_guid(a.rdx)
@@ -1109,7 +1109,7 @@ pub fn dispatch_mmdev_producer_slot(
 pub fn mmdev_ord6_create_producer(
     mut st: AudioDm2State,
     pp_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     if !valid_prod_out(st, pp_out, 8u64) || !guest_write_null_out(pp_out) { return E_POINTER }
     if st.mmdev_producers.len() >= MAX_LIVE_PRODUCERS { return E_OUTOFMEMORY }
     let .Some(id) = alloc_id(mut st) else { return E_OUTOFMEMORY }

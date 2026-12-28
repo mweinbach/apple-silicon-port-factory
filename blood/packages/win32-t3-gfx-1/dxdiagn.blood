@@ -331,7 +331,7 @@ priv fn diag_release_tree(mut st: Gfx1State, tree_id: u32) {
     }
 }
 
-priv fn diag_new_container(mut st: Gfx1State, tree_id: u32, node_idx: u32) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+priv fn diag_new_container(mut st: Gfx1State, tree_id: u32, node_idx: u32) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let id = next_u32_id(mut st)
     let face_va = com_alloc_face(mut st, CK_DXDIAG_CONT, id, 0u8)?
     diag_retain_tree(mut st, tree_id)
@@ -340,7 +340,7 @@ priv fn diag_new_container(mut st: Gfx1State, tree_id: u32, node_idx: u32) -> Op
     .Some(face_va)
 }
 
-priv fn diag_write_wide_trunc(dst: u64, cap: u32, s: str) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn diag_write_wide_trunc(dst: u64, cap: u32, s: str) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let units = win32_rt_base.utf8_to_utf16_units(s)
     let cap64 = cap.to_u64()
     let max_chars = sat_sub_u64(cap64, 1u64)
@@ -356,7 +356,7 @@ priv fn dxdiag_dispatch_cont(
     mut st: Gfx1State,
     slot: u64,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     let this_va = a.rcx
     match slot {
         0u64 => {
@@ -556,7 +556,7 @@ priv fn dxdiag_dispatch_prov(
     mut st: Gfx1State,
     slot: u64,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     let this_va = a.rcx
     match slot {
         0u64 => {
@@ -635,7 +635,7 @@ priv fn dxdiag_dispatch_cf(
     mut st: Gfx1State,
     slot: u64,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let this_va = a.rcx
     match slot {
         0u64 => {
@@ -694,7 +694,7 @@ priv fn dxdiag_dll_get_class_object(
     rclsid: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_zero_out_ptr(ppv)
     let .Some(clsid) = guest_rd_guid(rclsid) else { return win32_abi_core.E_INVALIDARG }
     if clsid != CLSID_DXDIAG_PROVIDER { return win32_abi_core.CLASS_E_CLASSNOTAVAILABLE }

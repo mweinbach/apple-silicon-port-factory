@@ -232,7 +232,7 @@ pub struct AcmFormatSuggest {
 // Packed Win64 ACM struct readers / writers
 // ---------------------------------------------------------------------------
 
-pub fn acm_read_wfx_safe(va: u64) -> Option<WaveFormatEx> needs { port_guest_mem.GuestMemSys } {
+pub fn acm_read_wfx_safe(va: u64) -> Option<WaveFormatEx> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(b) = guest_rd_bytes(va, 16u64) else { return .None }
     let tag = rd_le_u16(b.view_of(), 0u64)
     let cb_size = if tag == WAVE_FORMAT_PCM { 0u16 } else { guest_rd_u16(va + 16u64) ?? return .None }
@@ -247,7 +247,7 @@ pub fn acm_read_wfx_safe(va: u64) -> Option<WaveFormatEx> needs { port_guest_mem
     })
 }
 
-pub fn acm_read_wfx_bounded(va: u64, cb_bytes: u32) -> Option<WaveFormatEx> needs { port_guest_mem.GuestMemSys } {
+pub fn acm_read_wfx_bounded(va: u64, cb_bytes: u32) -> Option<WaveFormatEx> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if va == 0u64 || cb_bytes < PCM_WFX_SIZE { return .None }
     let .Some(b) = guest_rd_bytes(va, 16u64) else { return .None }
     let tag = rd_le_u16(b.view_of(), 0u64)
@@ -272,7 +272,7 @@ pub fn acm_write_pcm_wfx(
     channels: u16,
     rate: u32,
     bits: u16,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let ba = channels * (bits / 8u16)
     let out: Vec<u8> = Vec.filled(16u64, 0u8)
     wr_le_u16(mut out, 0u64, WAVE_FORMAT_PCM)
@@ -284,7 +284,7 @@ pub fn acm_write_pcm_wfx(
     let _ = guest_wr_bytes(va, out.view_of())
 }
 
-pub fn acm_read_stream_inst(va: u64) -> Option<AcmStreamInst> needs { port_guest_mem.GuestMemSys } {
+pub fn acm_read_stream_inst(va: u64) -> Option<AcmStreamInst> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if va == 0u64 { return .None }
     let .Some(pwfx_src) = guest_rd_u64(va + 8u64) else { return .None }
     let .Some(pwfx_dst) = guest_rd_u64(va + 16u64) else { return .None }
@@ -293,7 +293,7 @@ pub fn acm_read_stream_inst(va: u64) -> Option<AcmStreamInst> needs { port_guest
     .Some(AcmStreamInst { pwfx_src, pwfx_dst, fdw_open, dw_driver })
 }
 
-pub fn acm_read_format_suggest(va: u64) -> Option<AcmFormatSuggest> needs { port_guest_mem.GuestMemSys } {
+pub fn acm_read_format_suggest(va: u64) -> Option<AcmFormatSuggest> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if va == 0u64 { return .None }
     let .Some(fdw_suggest) = guest_rd_u32(va + 4u64) else { return .None }
     let .Some(pwfx_src) = guest_rd_u64(va + 8u64) else { return .None }
@@ -312,7 +312,7 @@ pub fn acm_fill_driver_details_w(
     c_format_tags: u32,
     short_name: str,
     long_name: str,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if padd_va == 0u64 { return MMSYSERR_INVALPARAM }
     let .Some(req_u32) = guest_rd_u32(padd_va) else { return MMSYSERR_INVALPARAM }
     let req = req_u32.to_u64()
@@ -343,7 +343,7 @@ pub fn acm_write_format_tag_details_w(
     cb_format_size: u32,
     c_standard_formats: u32,
     label: str,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_wr_u32(paftd_va + 4u64, idx)
     let _ = guest_wr_u32(paftd_va + 8u64, tag.to_u32())
     let _ = guest_wr_u32(paftd_va + 12u64, cb_format_size)
@@ -355,7 +355,7 @@ pub fn acm_write_format_tag_details_w(
     MMSYSERR_NOERROR
 }
 
-pub fn acm_finish_format_details_w(pafd_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+pub fn acm_finish_format_details_w(pafd_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_wr_u32(pafd_va + 12u64, ACMDRIVERDETAILS_SUPPORTF_CODEC)
     let zeros: Vec<u8> = Vec.filled(256u64, 0u8)
     let _ = guest_wr_bytes(pafd_va + 28u64, zeros.view_of())
@@ -415,7 +415,7 @@ pub fn acm_stream_close_common(
     mut st: AudioDm1State,
     adsi_va: u64,
     expected_codec: u8,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if adsi_va == 0u64 { return MMSYSERR_INVALPARAM }
     let .Some(dw_driver) = guest_rd_u64(adsi_va + 56u64) else { return MMSYSERR_INVALPARAM }
     if dw_driver == 0u64 { return MMSYSERR_NOERROR }
@@ -435,7 +435,7 @@ pub fn acm_adpcm_stream_convert(
     adsi_va: u64,
     adsh_va: u64,
     expected_codec: u8,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if adsi_va == 0u64 || adsh_va == 0u64 { return MMSYSERR_INVALPARAM }
     let .Some(dw_driver) = guest_rd_u64(adsi_va + 56u64) else { return MMSYSERR_INVALPARAM }
     if dw_driver == 0u64 { return MMSYSERR_INVALHANDLE }

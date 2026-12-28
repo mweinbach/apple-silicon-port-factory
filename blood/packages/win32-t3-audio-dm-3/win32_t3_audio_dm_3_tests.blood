@@ -180,7 +180,7 @@ priv layer MockAudioHost(move shared: std.sync.Shared<std.sync.Mutex<MockHostDat
 // Helpers
 // ---------------------------------------------------------------------------
 
-priv fn put_stack(rsp: u64, k: u64, val: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn put_stack(rsp: u64, k: u64, val: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     assert guest_wr_u64(rsp + WIN64_STACK_ARG_OFFSET + k * 8u64, val)
 }
 
@@ -202,7 +202,7 @@ priv fn call_vt(
     obj_va: u64,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
     let .Some(vtbl) = guest_rd_u64(obj_va) else { assert false; return 0u64 }
     let .Some(fn_va) = guest_rd_u64(vtbl + slot * 8u64) else { assert false; return 0u64 }
     let .Some(r) = dispatch_va_with_host(mut st, fn_va, a) else { assert false; return 0u64 }
@@ -214,7 +214,7 @@ priv fn call_vt_hr(
     obj_va: u64,
     slot: u64,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
     low_u32(call_vt(mut st, obj_va, slot, a)).cast_signed()
 }
 
@@ -223,7 +223,7 @@ priv fn com_qi_obj(
     obj_va: u64,
     iid: port_bytes.Guid,
     scratch: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
     assert write_guid(scratch, iid)
     assert guest_wr_u64(scratch + 16u64, 0u64)
     let hr = call_vt_hr(mut st, obj_va, 0u64, Win64Args.from_host_call(obj_va, scratch, scratch + 16u64, 0u64, 0u64))
@@ -237,7 +237,7 @@ priv fn com_create_via_dll(
     clsid: port_bytes.Guid,
     iid: port_bytes.Guid,
     scratch: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
     assert write_guid(scratch, clsid)
     assert write_guid(scratch + 16u64, IID_ICLASSFACTORY)
     assert guest_wr_u64(scratch + 32u64, 0u64)
@@ -257,7 +257,7 @@ priv fn com_create_via_dll(
     guest_rd_u64(scratch + 64u64)
 }
 
-priv fn write_wfx_f32(va: u64, channels: u16, rate: u32) needs { port_guest_mem.GuestMemSys } {
+priv fn write_wfx_f32(va: u64, channels: u16, rate: u32) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let ba = channels * 4u16
     assert guest_wr_u16(va, WAVE_FORMAT_IEEE_FLOAT)
     assert guest_wr_u16(va + 2u64, channels)
@@ -418,7 +418,7 @@ test "state lifecycle destroy is idempotent and stops dispatch" {
 // ---------------------------------------------------------------------------
 
 test "dmband dswave and dmusic com lifecycle clock buffer port and wave" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(page) = (try port_guest_mem.vm_alloc(0u64, 16384u64, port_guest_mem.PROT_RW, false)) else {
             assert false
             return
@@ -537,7 +537,7 @@ test "dmband dswave and dmusic com lifecycle clock buffer port and wave" {
 // ---------------------------------------------------------------------------
 
 test "hrtfapo exports xmm1 gain binaural panning and fail closed registration" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(page) = (try port_guest_mem.vm_alloc(0u64, 16384u64, port_guest_mem.PROT_RW, false)) else {
             assert false
             return
@@ -642,7 +642,7 @@ test "hrtfapo exports xmm1 gain binaural panning and fail closed registration" {
 // ---------------------------------------------------------------------------
 
 test "dsdmo nine clsids unload lock xmm2 setparam i3dl2 preset and register" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(page) = (try port_guest_mem.vm_alloc(0u64, 16384u64, port_guest_mem.PROT_RW, false)) else {
             assert false
             return
@@ -740,7 +740,7 @@ test "dsdmo nine clsids unload lock xmm2 setparam i3dl2 preset and register" {
 // ---------------------------------------------------------------------------
 
 test "midimap driver proc modmessage and packed midihdr boundary" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(page) = (try port_guest_mem.vm_alloc(0u64, 8192u64, port_guest_mem.PROT_RW, false)) else {
             assert false
             return
@@ -798,7 +798,7 @@ test "midimap driver proc modmessage and packed midihdr boundary" {
 // ---------------------------------------------------------------------------
 
 test "l3codeca acm driver proc details stream and host decode" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(page) = (try port_guest_mem.vm_alloc(0u64, 16384u64, port_guest_mem.PROT_RW, false)) else {
             assert false
             return
@@ -910,7 +910,7 @@ test "l3codeca acm driver proc details stream and host decode" {
 // ---------------------------------------------------------------------------
 
 test "msacm32 driver add remove priority id message enums filters and dialogs" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(page) = (try port_guest_mem.vm_alloc(0u64, 8192u64, port_guest_mem.PROT_RW, false)) else {
             assert false
             return

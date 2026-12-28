@@ -146,7 +146,7 @@ priv struct DcompDeviceObj {
 // Retain / release helpers (iterative for local objects; host call for ext)
 // ---------------------------------------------------------------------------
 
-priv fn dcomp_retain_anim_ref(mut st: Gfx1State, anim_va: u64) -> bool needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+priv fn dcomp_retain_anim_ref(mut st: Gfx1State, anim_va: u64) -> bool needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     if anim_va == 0u64 { return false }
     if com_lookup_kind(st, anim_va, CK_DCOMP_ANIM) is .Some(fe) {
         let .Some(a) = st.dcomp_anims.remove(fe.obj_id) else { return false }
@@ -160,7 +160,7 @@ priv fn dcomp_retain_anim_ref(mut st: Gfx1State, anim_va: u64) -> bool needs { p
     ext_com_add_ref(anim_va)
 }
 
-priv fn dcomp_any_retain(mut st: Gfx1State, ptr: u64) -> bool needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+priv fn dcomp_any_retain(mut st: Gfx1State, ptr: u64) -> bool needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return false }
     if com_lookup_face(st, ptr) is .Some(_) {
         let _ = com_dispatch_local(mut st, ptr, 1u64, Win64Args.from_host_call(ptr, 0u64, 0u64, 0u64, 0u64))
@@ -169,7 +169,7 @@ priv fn dcomp_any_retain(mut st: Gfx1State, ptr: u64) -> bool needs { port_guest
     ext_com_add_ref(ptr)
 }
 
-priv fn dcomp_any_release(mut st: Gfx1State, ptr: u64) needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+priv fn dcomp_any_release(mut st: Gfx1State, ptr: u64) needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return }
     let q: Vec<u64> = [ptr]
     let guard = 0u64
@@ -243,7 +243,7 @@ priv fn dcomp_any_release(mut st: Gfx1State, ptr: u64) needs { port_guest_mem.Gu
     }
 }
 
-priv fn dcomp_visual_release(mut st: Gfx1State, vis_id: u32) -> u32 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+priv fn dcomp_visual_release(mut st: Gfx1State, vis_id: u32) -> u32 needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     let .Some(v) = st.dcomp_visuals.get_view(vis_id) else { return 0u32 }
     let va = v.face_va
     let prev = v.refs
@@ -251,7 +251,7 @@ priv fn dcomp_visual_release(mut st: Gfx1State, vis_id: u32) -> u32 needs { port
     if prev > 1u32 { prev - 1u32 } else { 0u32 }
 }
 
-priv fn dcomp_device_release(mut st: Gfx1State, dev_id: u32) -> u32 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+priv fn dcomp_device_release(mut st: Gfx1State, dev_id: u32) -> u32 needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     let .Some(d) = st.dcomp_devices.get_view(dev_id) else { return 0u32 }
     let va = d.dev1_va
     let prev = d.refs
@@ -295,7 +295,7 @@ priv fn dcomp_dispatch_anim(
     mut st: Gfx1State,
     slot: u64,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     let this_va = a.rcx
     match slot {
         0u64 => {
@@ -449,7 +449,7 @@ priv fn dcomp_make_prop_obj(
     iid_tag: u32,
     prop_count: u64,
     move children: Vec<u64>,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let id = next_u32_id(mut st)
     let face_va = com_alloc_face(mut st, kind, id, 0u8)?
     let vals: Vec<f32> = Vec.with_capacity(prop_count)
@@ -469,7 +469,7 @@ priv fn dcomp_make_prop_obj(
     .Some(face_va)
 }
 
-priv fn dcomp_prop_set_anim(mut st: Gfx1State, id: u32, idx: u64, anim_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+priv fn dcomp_prop_set_anim(mut st: Gfx1State, id: u32, idx: u64, anim_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     if anim_va == 0u64 || !dcomp_retain_anim_ref(mut st, anim_va) { return win32_abi_core.E_INVALIDARG }
     let .Some(o) = st.dcomp_props.remove(id) else {
         dcomp_any_release(mut st, anim_va)
@@ -487,7 +487,7 @@ priv fn dcomp_prop_set_anim(mut st: Gfx1State, id: u32, idx: u64, anim_va: u64) 
     win32_abi_core.S_OK
 }
 
-priv fn dcomp_prop_set_f32(mut st: Gfx1State, id: u32, idx: u64, val: f32) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+priv fn dcomp_prop_set_f32(mut st: Gfx1State, id: u32, idx: u64, val: f32) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     if !std.f32.is_finite(val) { return win32_abi_core.E_INVALIDARG }
     let .Some(o) = st.dcomp_props.remove(id) else { return win32_abi_core.E_INVALIDARG }
     if idx >= o.prop_count {
@@ -507,7 +507,7 @@ priv fn dcomp_dispatch_prop(
     kind: u32,
     slot: u64,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     let this_va = a.rcx
     let .Some(fe) = com_lookup_kind(st, this_va, kind) else {
         if slot == 0u64 { guest_zero_out_ptr(a.r8) }
@@ -611,7 +611,7 @@ priv fn dcomp_new_filter(
     mut st: Gfx1State,
     kind: u32,
     iid: port_bytes.Guid,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let id = next_u32_id(mut st)
     let face_va = com_alloc_face(mut st, kind, id, 0u8)?
     st.dcomp_filters.insert(id, DcompFilterObj {
@@ -678,7 +678,7 @@ priv fn dcomp_dispatch_filter(
     kind: u32,
     slot: u64,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     let this_va = a.rcx
     let .Some(fe) = com_lookup_kind(st, this_va, kind) else {
         if slot == 0u64 { guest_zero_out_ptr(a.r8) }
@@ -766,14 +766,14 @@ priv fn dcomp_dispatch_filter(
 // Surface, SurfaceFactory, Visual, Target
 // ---------------------------------------------------------------------------
 
-priv fn dcomp_new_surface(mut st: Gfx1State, w: u32, h: u32, is_virtual: bool) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+priv fn dcomp_new_surface(mut st: Gfx1State, w: u32, h: u32, is_virtual: bool) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let id = next_u32_id(mut st)
     let face_va = com_alloc_face(mut st, CK_DCOMP_SURFACE, id, 0u8)?
     st.dcomp_surfaces.insert(id, DcompSurfaceObj { refs: 1u32, face_va, width: w, height: h, is_virtual, drawing: false, suspended: false })
     .Some(face_va)
 }
 
-priv fn dcomp_dispatch_surface(mut st: Gfx1State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+priv fn dcomp_dispatch_surface(mut st: Gfx1State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let this_va = a.rcx
     let .Some(fe) = com_lookup_kind(st, this_va, CK_DCOMP_SURFACE) else {
         if slot == 0u64 { guest_zero_out_ptr(a.r8) }
@@ -863,7 +863,7 @@ priv fn dcomp_dispatch_surface(mut st: Gfx1State, slot: u64, a: Win64Args) -> Di
     }
 }
 
-priv fn dcomp_dispatch_sfac(mut st: Gfx1State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+priv fn dcomp_dispatch_sfac(mut st: Gfx1State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     let this_va = a.rcx
     let .Some(fe) = com_lookup_kind(st, this_va, CK_DCOMP_SFAC) else {
         if slot == 0u64 { guest_zero_out_ptr(a.r8) }
@@ -916,7 +916,7 @@ priv fn dcomp_new_visual(
     owner_dev: u32,
     has_shared: bool,
     shared_handle: u64,
-) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys } {
+) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let id = next_u32_id(mut st)
     let face_va = com_alloc_face(mut st, CK_DCOMP_VISUAL, id, 0u8)?
     if has_shared {
@@ -965,7 +965,7 @@ priv fn dcomp_dispatch_visual(
     mut st: Gfx1State,
     slot: u64,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     let this_va = a.rcx
     let .Some(fe) = com_lookup_kind(st, this_va, CK_DCOMP_VISUAL) else {
         if slot == 0u64 { guest_zero_out_ptr(a.r8) }
@@ -1117,7 +1117,7 @@ priv fn dcomp_dispatch_visual(
     }
 }
 
-priv fn dcomp_dispatch_target(mut st: Gfx1State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+priv fn dcomp_dispatch_target(mut st: Gfx1State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     let this_va = a.rcx
     let .Some(fe) = com_lookup_kind(st, this_va, CK_DCOMP_TARGET) else {
         if slot == 0u64 { guest_zero_out_ptr(a.r8) }
@@ -1165,7 +1165,7 @@ priv fn dcomp_dispatch_target(mut st: Gfx1State, slot: u64, a: Win64Args) -> Dis
 // Multi-interface IDCompositionDevice / 2 / DesktopDevice / Partner / 3
 // ---------------------------------------------------------------------------
 
-priv fn dcomp_new_device(mut st: Gfx1State, rdev_va: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+priv fn dcomp_new_device(mut st: Gfx1State, rdev_va: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     let id = next_u32_id(mut st)
     let dev1_va = com_alloc_face(mut st, CK_DCOMP_DEV1, id, 0u8)?
     let .Some(dev2_va) = com_alloc_face(mut st, CK_DCOMP_DEV2, id, 1u8) else {
@@ -1199,7 +1199,7 @@ priv fn dcomp_device_qi_guid(
     dev_id: u32,
     iid: port_bytes.Guid,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return win32_abi_core.E_POINTER }
     guest_zero_out_ptr(ppv)
     let .Some(d) = st.dcomp_devices.remove(dev_id) else { return win32_abi_core.E_INVALIDARG }
@@ -1221,7 +1221,7 @@ priv fn dcomp_device_qi_guid(
     win32_abi_core.S_OK
 }
 
-priv fn dcomp_dev_create_target(mut st: Gfx1State, dev_id: u32, hwnd: u64, topmost: bool, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn dcomp_dev_create_target(mut st: Gfx1State, dev_id: u32, hwnd: u64, topmost: bool, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return win32_abi_core.E_POINTER }
     guest_zero_out_ptr(out_va)
     if hwnd == 0u64 { return win32_abi_core.E_INVALIDARG }
@@ -1236,7 +1236,7 @@ priv fn dcomp_dev_create_target(mut st: Gfx1State, dev_id: u32, hwnd: u64, topmo
     win32_abi_core.S_OK
 }
 
-priv fn dcomp_dev_create_group(mut st: Gfx1State, arr_va: u64, count: u32, iid_tag: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+priv fn dcomp_dev_create_group(mut st: Gfx1State, arr_va: u64, count: u32, iid_tag: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return win32_abi_core.E_POINTER }
     guest_zero_out_ptr(out_va)
     if count > 0u32 && arr_va == 0u64 { return win32_abi_core.E_INVALIDARG }
@@ -1256,7 +1256,7 @@ priv fn dcomp_dev_create_group(mut st: Gfx1State, arr_va: u64, count: u32, iid_t
     win32_abi_core.S_OK
 }
 
-priv fn dcomp_dev_create_prop_op(mut st: Gfx1State, op: u64, dev_id: u32, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+priv fn dcomp_dev_create_prop_op(mut st: Gfx1State, op: u64, dev_id: u32, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     // op 0..13: t2d, s2d, r2d, k2d, m2d, xgrp, t3d, s3d, r3d, m3d, x3grp, egrp, rclip, anim
     if op == 5u64 { return dcomp_dev_create_group(mut st, a.rdx, a.u32(2u64), 6u32, a.r9) }
     if op == 10u64 { return dcomp_dev_create_group(mut st, a.rdx, a.u32(2u64), 11u32, a.r9) }
@@ -1293,7 +1293,7 @@ priv fn dcomp_dispatch_device(
     kind: u32,
     slot: u64,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     let this_va = a.rcx
     let .Some(fe) = com_lookup_kind(st, this_va, kind) else {
         if slot == 0u64 { guest_zero_out_ptr(a.r8) }

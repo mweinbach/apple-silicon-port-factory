@@ -236,7 +236,7 @@ priv fn ds_default_mask(ch: u16) -> u32 {
     }
 }
 
-priv fn ds_parse_format(va: u64) -> Result<DsWaveFormat, i32> needs { port_guest_mem.GuestMemSys } {
+priv fn ds_parse_format(va: u64) -> Result<DsWaveFormat, i32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(b) = guest_rd_bytes(va, 16u64) else { return .Err(DSERR_INVALIDPARAM) }
     let raw_tag = rd_le_u16(b.view_of(), 0u64)
     let channels = rd_le_u16(b.view_of(), 2u64)
@@ -298,7 +298,7 @@ priv fn ds_write_format(
     out_va: u64,
     allocated: u32,
     written_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let req: u32 = if fmt.extensible { 40u32 } else { 18u32 }
     if out_va == 0u64 {
         if written_va == 0u64 { return DSERR_INVALIDPARAM }
@@ -329,7 +329,7 @@ priv fn ds_write_format(
     DS_OK
 }
 
-priv fn ds_alloc_capture(mut st: AudioDm1State, initialized: bool, channels: u32, uid: str) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys } {
+priv fn ds_alloc_capture(mut st: AudioDm1State, initialized: bool, channels: u32, uid: str) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((id, base_va)) = com_alloc_obj(mut st, OBJ_DS_CAPTURE, [VTBL_IDX_DS_CAPTURE]) else {
         return .None
     }
@@ -338,7 +338,7 @@ priv fn ds_alloc_capture(mut st: AudioDm1State, initialized: bool, channels: u32
     .Some((id, base_va))
 }
 
-priv fn ds_alloc_fullduplex(mut st: AudioDm1State) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys } {
+priv fn ds_alloc_fullduplex(mut st: AudioDm1State) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((id, base_va)) = com_alloc_obj(mut st, OBJ_DS_FULLDUPLEX, [VTBL_IDX_DS_FULLDUPLEX]) else {
         return .None
     }
@@ -352,7 +352,7 @@ priv fn ds_create_capbuf_core(
     desc_va: u64,
     pp_buf_va: u64,
     unk_outer: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_null_out(pp_buf_va)
     if pp_buf_va == 0u64 || desc_va == 0u64 { return DSERR_INVALIDPARAM }
     if unk_outer != 0u64 { return DSERR_NOAGGREGATION }
@@ -410,7 +410,7 @@ pub fn dsound_dll_get_class_object(
     rclsid_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     write_null_out(ppv_va)
     let .Some(clsid) = guest_rd_guid(rclsid_va) else { return E_POINTER }
@@ -431,7 +431,7 @@ pub fn dsound_create_instance(
     clsid: Guid,
     iid: Guid,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host, win32_rt_base.GuestIo } {
     if clsid == CLSID_DIRECTSOUND || clsid == CLSID_DIRECTSOUND8 {
         return match AudioDm1Host.ds_create_render_device(clsid == CLSID_DIRECTSOUND8, iid) {
             .Ok(va) => { let _ = guest_wr_u64(ppv_va, va); DS_OK }
@@ -468,7 +468,7 @@ pub fn dsound_full_duplex_create(
     pp_dscb8_va: u64,
     pp_dsb8_va: u64,
     unk_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host, win32_rt_base.GuestIo } {
     write_null_out(pp_dsfd_va)
     write_null_out(pp_dscb8_va)
     write_null_out(pp_dsb8_va)
@@ -500,7 +500,7 @@ priv fn dsfd_initialize_id(
     level: u32,
     pp_dscb8_va: u64,
     pp_dsb8_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host, win32_rt_base.GuestIo } {
     write_null_out(pp_dscb8_va)
     write_null_out(pp_dsb8_va)
     if dsc_desc_va == 0u64 || ds_desc_va == 0u64 || pp_dscb8_va == 0u64 || pp_dsb8_va == 0u64 {
@@ -543,7 +543,7 @@ pub fn dispatch_ds_capture(
     mut st: AudioDm1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host, win32_rt_base.GuestIo } {
     match slot {
         0u64 => hr_to_rax(com_qi_va(mut st, a.rcx, a.rdx, a.r8))
         1u64 => com_add_ref_va(mut st, a.rcx).to_u64()
@@ -660,7 +660,7 @@ pub fn dispatch_ds_capbuf(
     mut st: AudioDm1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host, win32_rt_base.GuestIo } {
     match slot {
         0u64 => hr_to_rax(com_qi_va(mut st, a.rcx, a.rdx, a.r8))
         1u64 => com_add_ref_va(mut st, a.rcx).to_u64()
@@ -763,7 +763,7 @@ priv fn dscb_lock(
     ppv2: u64,
     pdw2: u64,
     dw_flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_null_out(ppv1)
     if pdw1 != 0u64 { let _ = guest_wr_u32(pdw1, 0u32) }
     write_null_out(ppv2)
@@ -828,7 +828,7 @@ pub fn dispatch_ds_notify(
     mut st: AudioDm1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host, win32_rt_base.GuestIo } {
     match slot {
         0u64 => hr_to_rax(com_qi_va(mut st, a.rcx, a.rdx, a.r8))
         1u64 => com_add_ref_va(mut st, a.rcx).to_u64()
@@ -868,7 +868,7 @@ pub fn dispatch_ds_fullduplex(
     mut st: AudioDm1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host, win32_rt_base.GuestIo } {
     match slot {
         0u64 => hr_to_rax(com_qi_va(mut st, a.rcx, a.rdx, a.r8))
         1u64 => com_add_ref_va(mut st, a.rcx).to_u64()

@@ -23,7 +23,7 @@ priv fn vk_status_to_hr(value: i32) -> Result<(), i32> {
 }
 
 /// Public helper: walk a `vkd3d` extension chain with cycle & 64-node checks.
-pub fn vk_chain(next_in: u64) -> Option<Vec<ExtNode>> needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+pub fn vk_chain(next_in: u64) -> Option<Vec<ExtNode>> needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     let chain: Vec<ExtNode> = []
     let next = next_in
     while next != 0u64 {
@@ -41,7 +41,7 @@ pub fn vk_chain(next_in: u64) -> Option<Vec<ExtNode>> needs { port_guest_mem.Gue
 }
 
 /// Public helper: read a deduplicated array of ASCII Vulkan extension names (`< 256` B).
-pub fn vk_extensions(names_va: u64, count: u32) -> Option<Vec<Vec<u8>>> needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+pub fn vk_extensions(names_va: u64, count: u32) -> Option<Vec<Vec<u8>>> needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     let .Some(ptrs) = rd_u64_vec_checked(names_va, count, 4096u32) else { return .None }
     let res: Vec<Vec<u8>> = []
     for i in 0u64..ptrs.len() {
@@ -52,14 +52,14 @@ pub fn vk_extensions(names_va: u64, count: u32) -> Option<Vec<Vec<u8>>> needs { 
     .Some(move res)
 }
 
-priv fn vk_loader_sym(mut st: Wined3dCoreState, proc: u64, instance: u64, name: str) -> Option<u64> needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+priv fn vk_loader_sym(mut st: Wined3dCoreState, proc: u64, instance: u64, name: str) -> Option<u64> needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     let .Some(nva) = alloc_cstr(mut st, name) else { return .None }
     let f = Wined3dCoreHost.call_guest(proc, instance, nva, 0u64, 0u64, 0u64, 0u64) ?? 0u64
     heap_free(mut st, nva)
     if f > 0xFFFFu64 { .Some(f) } else { .None }
 }
 
-priv fn vk_guest_enumerate_extensions(mut st: Wined3dCoreState, proc: u64) -> Result<Vec<Vec<u8>>, i32> needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+priv fn vk_guest_enumerate_extensions(mut st: Wined3dCoreState, proc: u64) -> Result<Vec<Vec<u8>>, i32> needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     let .Some(enum_fn) = vk_loader_sym(mut st, proc, 0u64, "vkEnumerateInstanceExtensionProperties") else {
         return .Err(E_FAIL)
     }
@@ -137,6 +137,10 @@ priv fn vk_guest_enumerate_extensions(mut st: Wined3dCoreState, proc: u64) -> Re
 
 /// Public helper (also callable by `0x7F` `vk_device.rs`): create a `vkd3d_instance`.
 pub fn vk_create_instance_internal(mut st: Wined3dCoreState, addr: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    provide { win32_rt_base.GuestIo.Direct } { vk_create_instance_internal_io(mut st, addr) }
+}
+
+pub fn vk_create_instance_internal_io(mut st: Wined3dCoreState, addr: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     if !valid_span(addr, 72u64, false) { return .Err(E_INVALIDARG) }
     let kind = guest_rd_u32(addr) ?? 0u32
     let next = guest_rd_u64(addr + 8u64) ?? 0u64
@@ -151,7 +155,9 @@ pub fn vk_create_instance_internal(mut st: Wined3dCoreState, addr: u64) -> Resul
         || signal == 0u64
         || (wchar != 2u64 && wchar != 4u64)
         || (create_thread == 0u64) != (join_thread == 0u64)
-        || (proc != 0u64 && !valid_span(proc, 1u64, false))
+        // `proc` (`pfn_get_instance_proc_addr`) is a guest callback code VA, not a data buffer;
+        // do not data-probe it via `GuestIo` (synthetic/execute-only targets bypass data access).
+        || (proc != 0u64 && (proc <= 0xFFFFu64 || !Wined3dCoreHost.is_accessible(proc, 1u64, false)))
     {
         return .Err(E_INVALIDARG)
     }
@@ -315,9 +321,9 @@ pub fn vk_create_instance_internal(mut st: Wined3dCoreState, addr: u64) -> Resul
 // Exported Win64 functions (4)
 // ---------------------------------------------------------------------------
 
-priv fn vkd3d_create_instance_impl(mut st: Wined3dCoreState, info_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+priv fn vkd3d_create_instance_impl(mut st: Wined3dCoreState, info_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     if !output_ok(out_va, 8u64) { return E_INVALIDARG }
-    match vk_create_instance_internal(mut st, info_va) {
+    match vk_create_instance_internal_io(mut st, info_va) {
         .Ok(h) => {
             wr_u64_checked(out_va, h)
             S_OK

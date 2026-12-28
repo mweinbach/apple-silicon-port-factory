@@ -29,7 +29,7 @@ pub enum Gfx1UnlockedResult {
 priv fn gfx1_ext_com_qi_u(
     obj: u64,
     iid: port_bytes.Guid,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gfx1Host, Gfx1StateLease } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gfx1Host, Gfx1StateLease, win32_rt_base.GuestIo } {
     let qi = ext_com_slot(obj, 0u64)?
     let _ = ext_com_slot(obj, 2u64)?
     let sc = 0u64
@@ -50,7 +50,7 @@ priv fn gfx1_ext_com_qi_u(
     if low_i32(raw) >= 0i32 && out > 0xFFFFu64 { .Some(out) } else { .None }
 }
 
-priv fn gfx1_release_any_u(obj: u64) needs { port_guest_mem.GuestMemSys, Gfx1Host, Gfx1StateLease } {
+priv fn gfx1_release_any_u(obj: u64) needs { port_guest_mem.GuestMemSys, Gfx1Host, Gfx1StateLease, win32_rt_base.GuestIo } {
     if obj <= 0xFFFFu64 { return }
     let is_ext = false
     if Gfx1StateLease.take() is .Some(st) {
@@ -68,7 +68,7 @@ priv fn gfx1_release_any_u(obj: u64) needs { port_guest_mem.GuestMemSys, Gfx1Hos
 
 priv fn dcomp_resolve_dev_from_arg_u(
     ptr: u64,
-) -> Option<u32> needs { port_guest_mem.GuestMemSys, Gfx1Host, Gfx1StateLease } {
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, Gfx1Host, Gfx1StateLease, win32_rt_base.GuestIo } {
     if ptr <= 0xFFFFu64 { return .None }
     let .Some(st0) = Gfx1StateLease.take() else { return .None }
     let direct: Option<u32> = if com_lookup_face(st0, ptr) is .Some(fe) {
@@ -113,7 +113,7 @@ priv fn dcomp_ord_1041_finish(
     dev_id: u32,
     out_vis: u64,
     out_h: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     if !st.dcomp_devices.contains(dev_id) {
         return win32_abi_core.E_INVALIDARG
     }
@@ -150,7 +150,7 @@ priv fn dcomp_ord_1041_u(
     dev_or_vis: u64,
     out_vis: u64,
     out_h: u64,
-) -> Gfx1UnlockedResult needs { port_guest_mem.GuestMemSys, Gfx1Host, Gfx1StateLease } {
+) -> Gfx1UnlockedResult needs { port_guest_mem.GuestMemSys, Gfx1Host, Gfx1StateLease, win32_rt_base.GuestIo } {
     if !guest_writable(out_vis, 8u64) || !guest_writable(out_h, 8u64) {
         return .Handled(ret_hr(win32_abi_core.E_INVALIDARG))
     }
@@ -174,7 +174,7 @@ priv fn dcomp_ord_1039_u(
     dev_or_vis: u64,
     out_vis: u64,
     out_target: u64,
-) -> Gfx1UnlockedResult needs { port_guest_mem.GuestMemSys, Gfx1Host, Gfx1StateLease } {
+) -> Gfx1UnlockedResult needs { port_guest_mem.GuestMemSys, Gfx1Host, Gfx1StateLease, win32_rt_base.GuestIo } {
     if !guest_writable(out_vis, 8u64) || !guest_writable(out_target, 8u64) {
         return .Handled(ret_hr(win32_abi_core.E_INVALIDARG))
     }
@@ -225,7 +225,7 @@ priv fn dcomp_ord_1039_u(
 priv fn shared_target_set_root_u(
     this_va: u64,
     vis_va: u64,
-) -> Gfx1UnlockedResult needs { port_guest_mem.GuestMemSys, Gfx1Host, Gfx1StateLease } {
+) -> Gfx1UnlockedResult needs { port_guest_mem.GuestMemSys, Gfx1Host, Gfx1StateLease, win32_rt_base.GuestIo } {
     if vis_va == 0u64 {
         return .Fallback
     }
@@ -349,11 +349,22 @@ priv fn shared_target_set_root_u(
 }
 
 /// Dispatch shared-target `SetRoot` and `dcomp` `#1039`/`#1041` without holding
-/// `SLOT_T3_GFX_1` across guest COM `QueryInterface` / `Release` callbacks.
+/// `SLOT_T3_GFX_1` under `GuestIo.Direct`.
 pub fn try_dispatch_unlocked(
     va: u64,
     a: Win64Args,
 ) -> Gfx1UnlockedResult needs { port_guest_mem.GuestMemSys, Gfx1Host, Gfx1StateLease } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
+    }
+}
+
+/// Dispatch shared-target `SetRoot` and `dcomp` `#1039`/`#1041` without holding
+/// `SLOT_T3_GFX_1` across guest COM `QueryInterface` / `Release` callbacks with `GuestIo`.
+pub fn try_dispatch_unlocked_io(
+    va: u64,
+    a: Win64Args,
+) -> Gfx1UnlockedResult needs { port_guest_mem.GuestMemSys, Gfx1Host, Gfx1StateLease, win32_rt_base.GuestIo } {
     if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
         if id == EXPORT_ID_DCOMP_ORD_1039 {
             return dcomp_ord_1039_u(a.rcx, a.rdx, a.r8)

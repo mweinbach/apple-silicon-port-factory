@@ -398,6 +398,18 @@ pub fn dispatch_by_id_with_host(
     id: u32,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut state, base, stride, id, a)
+    }
+}
+
+pub fn dispatch_by_id_with_host_io(
+    mut state: VulkanComputeExtState,
+    base: u64,
+    stride: u64,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost, win32_rt_base.GuestIo } {
     if state.destroyed {
         return .None
     }
@@ -413,7 +425,19 @@ pub fn dispatch_by_id_with_host(
     .None
 }
 
-/// Dispatch a synthetic VA relative to `(base, stride)` with active `VulkanComputeExtHost`.
+/// Dispatch a synthetic VA relative to `(base, stride)` with active `VulkanComputeExtHost` and `GuestIo`.
+pub fn dispatch_va_with_host_io(
+    mut state: VulkanComputeExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost, win32_rt_base.GuestIo } {
+    let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
+    dispatch_by_id_with_host_io(mut state, base, stride, id, a)
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` with active `VulkanComputeExtHost` under `GuestIo.Direct`.
 pub fn dispatch_va_with_host(
     mut state: VulkanComputeExtState,
     base: u64,
@@ -421,8 +445,9 @@ pub fn dispatch_va_with_host(
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
-    let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
-    dispatch_by_id_with_host(mut state, base, stride, id, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut state, base, stride, va, a)
+    }
 }
 
 /// Dispatch a synthetic VA relative to `(base, stride)` using `VulkanComputeExtHost.Unavailable`.
@@ -467,13 +492,24 @@ pub fn dispatch_va_xmm(
     }
 }
 
-/// Dispatch a default-band synthetic token with active `VulkanComputeExtHost`.
+/// Dispatch a default-band synthetic token with active `VulkanComputeExtHost` and `GuestIo`.
+pub fn dispatch_token_with_host_io(
+    mut state: VulkanComputeExtState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost, win32_rt_base.GuestIo } {
+    dispatch_va_with_host_io(mut state, DISPATCH_BASE, DISPATCH_STRIDE, token, a)
+}
+
+/// Dispatch a default-band synthetic token with active `VulkanComputeExtHost` under `GuestIo.Direct`.
 pub fn dispatch_token_with_host(
     mut state: VulkanComputeExtState,
     token: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
-    dispatch_va_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, token, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_token_with_host_io(mut state, token, a)
+    }
 }
 
 /// Dispatch a default-band synthetic token using `VulkanComputeExtHost.Unavailable`.

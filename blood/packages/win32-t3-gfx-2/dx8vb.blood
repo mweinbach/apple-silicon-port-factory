@@ -39,13 +39,9 @@ pub fn dx8_copy_memory(
     dst_va: u64,
     src_va: u64,
     byte_len: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { win32_rt_base.GuestIo } {
     if byte_len == 0u32 { return win32_abi_core.S_OK }
-    let n = byte_len.to_u64()
-    if !probe_guest_span(dst_va, n, true) || !probe_guest_span(src_va, n, false) {
-        return win32_abi_core.E_INVALIDARG
-    }
-    if (try port_guest_mem.move_bytes(dst_va, src_va, n)).is_err() {
+    if !guest_move_bytes(dst_va, src_va, byte_len.to_u64()) {
         return win32_abi_core.E_INVALIDARG
     }
     win32_abi_core.S_OK
@@ -54,7 +50,7 @@ pub fn dx8_copy_memory(
 pub fn dx8_lock_array8(
     psa_ptr_va: u64,
     pp_data_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx2Host, win32_rt_base.GuestIo } {
     guest_zero_out_ptr(pp_data_va)
     if psa_ptr_va == 0u64 || pp_data_va == 0u64 {
         return win32_abi_core.E_INVALIDARG
@@ -64,7 +60,7 @@ pub fn dx8_lock_array8(
     Gfx2Host.safe_array_access_data(arr_va, pp_data_va)
 }
 
-pub fn dx8_unlock_array8(psa_ptr_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+pub fn dx8_unlock_array8(psa_ptr_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gfx2Host, win32_rt_base.GuestIo } {
     if psa_ptr_va == 0u64 { return win32_abi_core.E_INVALIDARG }
     let .Some(arr_va) = guest_rd_u64(psa_ptr_va) else { return win32_abi_core.E_INVALIDARG }
     if arr_va == 0u64 { return win32_abi_core.E_INVALIDARG }
@@ -78,7 +74,7 @@ priv fn dx8_buffer_transfer_lock_copy(
     flags: u32,
     data_va: u64,
     is_set: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx2Host, win32_rt_base.GuestIo } {
     if obj_va == 0u64 || data_va == 0u64 { return win32_abi_core.E_INVALIDARG }
     if size == 0u32 { return win32_abi_core.S_OK }
     let .Some(vtbl_va) = guest_rd_u64(obj_va) else { return win32_abi_core.E_FAIL }
@@ -113,13 +109,9 @@ priv fn dx8_buffer_transfer_lock_copy(
     if locked_ptr != 0u64 {
         let n = size.to_u64()
         if is_set {
-            copy_ok = probe_guest_span(locked_ptr, n, true)
-                && probe_guest_span(data_va, n, false)
-                && (try port_guest_mem.copy(locked_ptr, data_va, n)).is_ok()
+            copy_ok = guest_move_bytes(locked_ptr, data_va, n)
         } else {
-            copy_ok = probe_guest_span(data_va, n, true)
-                && probe_guest_span(locked_ptr, n, false)
-                && (try port_guest_mem.copy(data_va, locked_ptr, n)).is_ok()
+            copy_ok = guest_move_bytes(data_va, locked_ptr, n)
         }
     }
     if unlock_fn != 0u64 {
@@ -128,11 +120,11 @@ priv fn dx8_buffer_transfer_lock_copy(
     if copy_ok { win32_abi_core.S_OK } else { win32_abi_core.E_INVALIDARG }
 }
 
-pub fn dx8_vb_set_data(obj: u64, off: u32, sz: u32, fl: u32, data: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+pub fn dx8_vb_set_data(obj: u64, off: u32, sz: u32, fl: u32, data: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gfx2Host, win32_rt_base.GuestIo } {
     dx8_buffer_transfer_lock_copy(obj, off, sz, fl, data, true)
 }
 
-pub fn dx8_vb_get_data(obj: u64, off: u32, sz: u32, fl: u32, data: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+pub fn dx8_vb_get_data(obj: u64, off: u32, sz: u32, fl: u32, data: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gfx2Host, win32_rt_base.GuestIo } {
     dx8_buffer_transfer_lock_copy(obj, off, sz, fl, data, false)
 }
 
@@ -149,7 +141,7 @@ pub fn dx8_vb_new_buffer(
     mut st: Gfx2State,
     pp_buf_va: u64,
     offset_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_zero_out_ptr(pp_buf_va)
     if pp_buf_va == 0u64 { return win32_abi_core.E_INVALIDARG }
     let h = st.dx8_next_buf_handle
@@ -168,7 +160,7 @@ priv fn dx8_buf_write_slice(
     pp_buf_va: u64,
     src: [u8],
     offset_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let len = src.len()
     let .Some(cur_i32) = guest_rd_i32(offset_va) else { return win32_abi_core.E_INVALIDARG }
     if cur_i32 < 0i32 { return win32_abi_core.E_INVALIDARG }
@@ -209,7 +201,7 @@ pub fn dx8_vb_add_data_to_buffer(
     data_va: u64,
     len_u32: u32,
     offset_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pp_buf_va == 0u64 || offset_va == 0u64 || (len_u32 > 0u32 && data_va == 0u64) {
         return win32_abi_core.E_INVALIDARG
     }
@@ -230,7 +222,7 @@ pub fn dx8_vb_add_string_to_buffer(
     pp_buf_va: u64,
     bstr_va: u64,
     offset_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx2Host, win32_rt_base.GuestIo } {
     if pp_buf_va == 0u64 || offset_va == 0u64 { return win32_abi_core.E_INVALIDARG }
     let .Some(cur_i32) = guest_rd_i32(offset_va) else { return win32_abi_core.E_INVALIDARG }
     if cur_i32 < 0i32 { return win32_abi_core.E_INVALIDARG }
@@ -265,7 +257,7 @@ pub fn dx8_vb_get_data_from_buffer(
     data_va: u64,
     len_u32: u32,
     offset_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pp_buf_va == 0u64 || offset_va == 0u64 || (len_u32 > 0u32 && data_va == 0u64) {
         return win32_abi_core.E_INVALIDARG
     }
@@ -291,7 +283,7 @@ pub fn dx8_vb_get_string_from_buffer(
     pp_buf_va: u64,
     offset_va: u64,
     out_bstr_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx2Host, win32_rt_base.GuestIo } {
     if out_bstr_va == 0u64 { return win32_abi_core.E_POINTER }
     guest_zero_out_ptr(out_bstr_va)
     if pp_buf_va == 0u64 || offset_va == 0u64 { return win32_abi_core.E_INVALIDARG }
@@ -329,7 +321,7 @@ priv fn dx8_simple_qi(
     riid_va: u64,
     ppv_va: u64,
     expected_iid: port_bytes.Guid,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return win32_abi_core.E_POINTER }
     guest_zero_out_ptr(ppv_va)
     if st.com_objs.lookup(base_va).is_none() { return win32_abi_core.E_INVALIDARG }
@@ -374,7 +366,7 @@ priv fn dx8_dispatch_cf(
     mut st: Gfx2State,
     slot: u64,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let this = a.rcx
     match slot {
         0u64 => ret_hr(dx8_simple_qi(mut st, this, a.rdx, a.r8, iid_iclass_factory()))
@@ -417,7 +409,7 @@ priv fn dx8_dispatch_main(
     mut st: Gfx2State,
     slot: u64,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx2Host, win32_rt_base.GuestIo } {
     let this = a.rcx
     match slot {
         0u64 => ret_hr(dx8_simple_qi(mut st, this, a.rdx, a.r8, iid_idirectx8()))
@@ -489,7 +481,7 @@ priv fn dx8_dispatch_main(
 priv fn dx8_get_fvf_vertex_size(
     fvf: i32,
     out_size_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_size_va == 0u64 { return win32_abi_core.E_INVALIDARG }
     let f = fvf.cast_unsigned()
     let sz: u32 = match f & 0x000Eu32 {
@@ -529,7 +521,7 @@ priv fn dx8_dispatch_d3dx8(
     mut st: Gfx2State,
     slot: u64,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx2Host, win32_rt_base.GuestIo } {
     let this = a.rcx
     match slot {
         0u64 => ret_hr(dx8_simple_qi(mut st, this, a.rdx, a.r8, iid_id3dx8()))
@@ -563,7 +555,7 @@ pub fn dx8_dll_get_class_object(
     rclsid_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_zero_out_ptr(ppv_va)
     if ppv_va == 0u64 { return win32_abi_core.E_POINTER }
     let .Some(clsid) = guest_rd_guid(rclsid_va) else {

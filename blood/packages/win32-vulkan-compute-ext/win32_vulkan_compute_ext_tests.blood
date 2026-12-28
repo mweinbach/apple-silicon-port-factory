@@ -34,7 +34,7 @@ namespace win32_vulkan_compute_ext
 //   +0x168: u32 cb_clobber_last_error
 //   +0x16C: u32 vk_shared_swapchain_unsupported
 
-priv layer MockHost(sv: u64): VulkanComputeExtHost needs { port_guest_mem.GuestMemSys } {
+priv layer MockHost(sv: u64): VulkanComputeExtHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn vk_is_available() -> bool { rd_u32(sv + 0x00u64) != 0u32 }
     fn vk_instance_version() -> u32 { rd_u32(sv + 0x04u64) }
     fn vk_is_valid_device(device: u64) -> bool {
@@ -243,7 +243,7 @@ priv layer MockHost(sv: u64): VulkanComputeExtHost needs { port_guest_mem.GuestM
     fn monotonic_ns() -> u64 { 0u64 }
 }
 
-priv fn write_guest_cstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+priv fn write_guest_cstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = std.bytes.of_str(s)
     wr_bytes(va, raw.view_of())
     wr_u8(va + raw.len(), 0u8)
@@ -257,7 +257,7 @@ priv fn make_stack_args(
     a7: u64,
     a8: u64,
     a9: u64,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     wr_u64(rsp + 0x20u64, a4)
     wr_u64(rsp + 0x28u64, a5)
     wr_u64(rsp + 0x30u64, a6)
@@ -365,7 +365,7 @@ test "register exports populates 206 entries skips existing concrete and resolve
 // ---------------------------------------------------------------------------
 
 test "nvcuda resolves procs aliases error strings and reports no device honestly" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Some(page) = alloc_rw_pages(4096u64) else { assert false; return }
         defer free_rw_pages(page.0, page.1)
         let st = VulkanComputeExtState.new()
@@ -448,7 +448,7 @@ test "nvcuda resolves procs aliases error strings and reports no device honestly
 // ---------------------------------------------------------------------------
 
 test "vulkan nvll private data maintenance lowering display and sc validation" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Some(mock_pg) = alloc_rw_pages(4096u64) else { assert false; return }
         defer free_rw_pages(mock_pg.0, mock_pg.1)
         let .Some(buf_pg) = alloc_rw_pages(4096u64) else { assert false; return }
@@ -590,7 +590,7 @@ test "vulkan nvll private data maintenance lowering display and sc validation" {
 // ---------------------------------------------------------------------------
 
 test "opencl cpu fallback platform buffers rects events profiling and callbacks" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Some(mock_pg) = alloc_rw_pages(4096u64) else { assert false; return }
         defer free_rw_pages(mock_pg.0, mock_pg.1)
         let .Some(pg) = alloc_rw_pages(8192u64) else { assert false; return }
@@ -785,7 +785,7 @@ test "opencl cpu fallback platform buffers rects events profiling and callbacks"
 }
 
 test "opencl pitched rect copy supports disjoint rows and rejects overlapping rows" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Some(pg) = alloc_rw_pages(4096u64) else { assert false; return }
         defer free_rw_pages(pg.0, pg.1)
         let bp = pg.0
@@ -854,7 +854,7 @@ test "opencl pitched rect copy supports disjoint rows and rejects overlapping ro
 }
 
 test "vulkan display swapchain push descriptor2 and opencl extended edge cases" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Some(mock_pg) = alloc_rw_pages(4096u64) else { assert false; return }
         defer free_rw_pages(mock_pg.0, mock_pg.1)
         let .Some(pg) = alloc_rw_pages(4096u64) else { assert false; return }

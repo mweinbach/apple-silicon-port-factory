@@ -44,7 +44,7 @@ priv struct DciWatchRec {
     notify_param: u64
 }
 
-priv fn dci_write_single_rect_rgndata(rc: Rect, size: u32, prd: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn dci_write_single_rect_rgndata(rc: Rect, size: u32, prd: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if prd == 0u64 || size == 0u32 { return 48u32 }
     if size < 48u32 || !guest_span_ok(prd, 48u64) { return 0u32 }
     let _ = guest_wr_u32(prd, 32u32)
@@ -56,7 +56,7 @@ priv fn dci_write_single_rect_rgndata(rc: Rect, size: u32, prd: u64) -> u32 need
     48u32
 }
 
-priv fn dci_parse_rgndata_rects(prd: u64) -> Option<Vec<Rect>> needs { port_guest_mem.GuestMemSys } {
+priv fn dci_parse_rgndata_rects(prd: u64) -> Option<Vec<Rect>> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if prd == 0u64 || !guest_span_ok(prd, 16u64) { return .None }
     let dw_size = guest_rd_u32(prd)?.to_u64()
     let i_type = guest_rd_u32(prd + 4u64)?
@@ -86,7 +86,7 @@ priv fn dci_alloc_surface_common(
     width: u32,
     height: u32,
     bpp: u32,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if width == 0u32 || height == 0u32 || width > 16384u32 || height > 16384u32 { return .None }
     let eff_bpp = match bpp {
         8u32 | 16u32 | 24u32 | 32u32 => bpp
@@ -149,7 +149,7 @@ priv fn dci_create_primary(
     mut st: Gfx1State,
     hdc: u64,
     pp_surface: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     if pp_surface == 0u64 {
         set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
         return DCI_FAIL_GENERIC
@@ -183,7 +183,7 @@ priv fn dci_create_offscreen(
     caps: u32,
     bpp: u32,
     pp_surface: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     if pp_surface == 0u64 {
         set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
         return DCI_FAIL_GENERIC
@@ -210,7 +210,7 @@ priv fn dci_create_overlay(
     hdc: u64,
     lp_off: u64,
     pp_surface: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     if pp_surface == 0u64 {
         set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
         return DCI_FAIL_GENERIC
@@ -286,7 +286,7 @@ priv fn dci_enum(hdc: u64, lpfn_cb: u64) -> i32 needs { port_guest_mem.GuestMemS
     DCI_OK
 }
 
-priv fn dci_set_clip_list(mut st: Gfx1State, pdci: u64, prd: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn dci_set_clip_list(mut st: Gfx1State, pdci: u64, prd: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pdci == 0u64 { return DCI_FAIL_INVALIDSURFACE }
     let rects: Vec<Rect> = if prd == 0u64 {
         Vec.new()
@@ -305,7 +305,7 @@ priv fn dci_set_destination(
     pdci: u64,
     dst_va: u64,
     src_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pdci == 0u64 || dst_va == 0u64 || src_va == 0u64 { return DCI_FAIL_GENERIC }
     let .Some(d) = guest_rd_rect(dst_va) else { return DCI_FAIL_GENERIC }
     let .Some(s) = guest_rd_rect(src_va) else { return DCI_FAIL_GENERIC }
@@ -322,7 +322,7 @@ priv fn dci_set_src_dest_clip(
     src_va: u64,
     dst_va: u64,
     prd: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let r1 = dci_set_destination(mut st, pdci, dst_va, src_va)
     if r1 != DCI_OK { return r1 }
     dci_set_clip_list(mut st, pdci, prd)
@@ -332,7 +332,7 @@ priv fn dci_get_dc_region_data(
     hdc: u64,
     size: u32,
     prd: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     if hdc == 0u64 || Gfx1Host.gdi_get_object_type(hdc) == 0u32 {
         set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
         return 0u32
@@ -363,7 +363,7 @@ priv fn dci_get_window_region_data(
     hwnd: u64,
     size: u32,
     prd: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     if hwnd == 0u64 {
         set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
         return 0u32
@@ -403,7 +403,7 @@ priv fn dci_win_watch_get_clip_list(
     prc: u64,
     size: u32,
     prd: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     let .Some(w) = st.dci_watches.remove(hww) else { return 0u32 }
     w.changed = false
     let hwnd = w.hwnd
@@ -460,7 +460,7 @@ priv fn dci_dispatch_callback(
     mut st: Gfx1State,
     cb_idx: u64,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match cb_idx {
         0u64 => {
             if a.rcx == 0u64 { return .Some(ret_i32(DCI_FAIL_INVALIDSURFACE)) }

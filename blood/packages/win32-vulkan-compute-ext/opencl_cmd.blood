@@ -114,7 +114,7 @@ priv fn cl_transition_event(
 
 priv fn cl_exec_work(
     work: ClWork,
-) needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+) needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost, win32_rt_base.GuestIo } {
     match work {
         .Noop => {}
         .Fill { dst_va, size, pattern } => {
@@ -144,7 +144,7 @@ priv fn cl_exec_work(
                 for y in 0u64..height {
                     let s = src_base + src_start + z * src_slice + y * src_row
                     let d = dst_base + dst_start + z * dst_slice + y * dst_row
-                    let _ = (try port_guest_mem.move_bytes(d, s, width)).is_ok()
+                    move_bytes_io(d, s, width)
                 }
             }
         }
@@ -194,7 +194,7 @@ priv fn cl_find_runnable_queue(cl: ClCpuState) -> Option<(u64, bool)> {
 
 priv fn cl_drain(
     mut cl: ClCpuState,
-) needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+) needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost, win32_rt_base.GuestIo } {
     loop {
         let .Some(found) = cl_find_runnable_queue(cl) else { return }
         let qid = found.0
@@ -244,7 +244,7 @@ priv fn cl_validate_wait_list(
     n: u32,
     list_va: u64,
     blocking: bool,
-) -> Result<Vec<u64>, i32> needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+) -> Result<Vec<u64>, i32> needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost, win32_rt_base.GuestIo } {
     let waits = match cl_read_handles(n, list_va, CL_INVALID_EVENT_WAIT_LIST) {
         .Ok(v) => move v
         .Err(e) => return .Err(e)
@@ -274,7 +274,7 @@ priv fn cl_enqueue_validated(
     move work: ClWork,
     blocking: bool,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost, win32_rt_base.GuestIo } {
     let .Some(ev_id) = cl_alloc_handle(mut cl) else {
         cl_free_work(work)
         return CL_OUT_OF_HOST_MEMORY
@@ -365,7 +365,7 @@ priv fn cl_wait_for_events(
     mut cl: ClCpuState,
     n: u32,
     list_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost, win32_rt_base.GuestIo } {
     if n == 0u32 || list_va == 0u64 {
         return CL_INVALID_VALUE
     }
@@ -380,7 +380,7 @@ priv fn cl_wait_for_events(
 priv fn cl_finish(
     mut cl: ClCpuState,
     queue: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost, win32_rt_base.GuestIo } {
     cl_drain(mut cl)
     let .Some(q) = cl.queues.get_view(queue) else { return CL_INVALID_COMMAND_QUEUE }
     if !q.running && q.head_seq == q.tail_seq {
@@ -397,7 +397,7 @@ priv fn cl_marker(
     n: u32,
     list_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost, win32_rt_base.GuestIo } {
     let (ctx, profile) = match cl.queues.get_view(queue) {
         .Some(q) => (q.context, (q.properties & CL_QUEUE_PROFILING_ENABLE) != 0u64)
         .None => return CL_INVALID_COMMAND_QUEUE
@@ -414,7 +414,7 @@ priv fn cl_create_user_event(
     mut cl: ClCpuState,
     ctx: u64,
     err_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ctx == 0u64 || !cl.contexts.contains(ctx) {
         return cl_fail_ptr(err_va, CL_INVALID_CONTEXT)
     }
@@ -443,7 +443,7 @@ priv fn cl_set_user_event_status(
     mut cl: ClCpuState,
     event: u64,
     status: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost, win32_rt_base.GuestIo } {
     if event == 0u64 {
         return CL_INVALID_EVENT
     }
@@ -522,7 +522,7 @@ priv fn cl_create_buffer(
     size: u64,
     host_ptr: u64,
     err_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost, win32_rt_base.GuestIo } {
     if (flags & (std.u64.MAX ^ CL_MEM_ALL_MASK)) != 0u64 {
         return cl_fail_ptr(err_va, CL_INVALID_VALUE)
     }
@@ -563,7 +563,7 @@ priv fn cl_create_buffer(
         data_va = slab.0
         alloc_len = slab.1
         if copy_host {
-            let _ = (try port_guest_mem.copy(data_va, host_ptr, size)).is_ok()
+            move_bytes_io(data_va, host_ptr, size)
         }
     }
     let .Some(h) = cl_alloc_handle(mut state.cl) else {
@@ -597,7 +597,7 @@ priv fn cl_create_sub_buffer(
     kind: u32,
     info_va: u64,
     err_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost, win32_rt_base.GuestIo } {
     if mem == 0u64 {
         return cl_fail_ptr(err_va, CL_INVALID_MEM_OBJECT)
     }
@@ -763,7 +763,7 @@ priv fn cl_enqueue_rect(
     n: u32,
     wait_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost, win32_rt_base.GuestIo } {
     let (ctx, profile) = match cl.queues.get_view(queue) {
         .Some(q) => (q.context, (q.properties & CL_QUEUE_PROFILING_ENABLE) != 0u64)
         .None => return CL_INVALID_COMMAND_QUEUE
@@ -795,6 +795,7 @@ priv fn cl_enqueue_rect(
     let from: u64 = if src_id == 0u64 {
         if host == 0u64 || checked_add(host, a.end).is_none()
             || !VulkanComputeExtHost.is_accessible(host + a.start, a.end - a.start, false)
+            || !win32_rt_base.GuestIo.probe(host + a.start, a.end - a.start, false)
         {
             return CL_INVALID_VALUE
         }
@@ -808,6 +809,7 @@ priv fn cl_enqueue_rect(
     let to: u64 = if dst_id == 0u64 {
         if host == 0u64 || checked_add(host, b.end).is_none()
             || !VulkanComputeExtHost.is_accessible(host + b.start, b.end - b.start, true)
+            || !win32_rt_base.GuestIo.probe(host + b.start, b.end - b.start, true)
         {
             return CL_INVALID_VALUE
         }
@@ -848,7 +850,7 @@ priv fn cl_enqueue_fill_buffer(
     n: u32,
     wait_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost, win32_rt_base.GuestIo } {
     if queue == 0u64 { return CL_INVALID_COMMAND_QUEUE }
     if mem == 0u64 { return CL_INVALID_MEM_OBJECT }
     if !cl_is_pow2(plen) || plen > 128u64 || size == 0u64
@@ -893,7 +895,7 @@ priv fn cl_enqueue_map_buffer(
     wait_va: u64,
     out_va: u64,
     err_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost, win32_rt_base.GuestIo } {
     if queue == 0u64 { return cl_fail_ptr(err_va, CL_INVALID_COMMAND_QUEUE) }
     if mem == 0u64 { return cl_fail_ptr(err_va, CL_INVALID_MEM_OBJECT) }
     if size == 0u64 { return cl_fail_ptr(err_va, CL_INVALID_VALUE) }
@@ -970,7 +972,7 @@ priv fn cl_enqueue_unmap_mem_object(
     n: u32,
     wait_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost, win32_rt_base.GuestIo } {
     if queue == 0u64 { return CL_INVALID_COMMAND_QUEUE }
     if mem == 0u64 { return CL_INVALID_MEM_OBJECT }
     if ptr == 0u64 { return CL_INVALID_VALUE }
@@ -1017,7 +1019,7 @@ priv fn cl_enqueue_migrate_mem_objects(
     n: u32,
     wait_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost, win32_rt_base.GuestIo } {
     if queue == 0u64 { return CL_INVALID_COMMAND_QUEUE }
     if count == 0u32 || (flags & (std.u64.MAX ^ 3u64)) != 0u64 { return CL_INVALID_VALUE }
     let mems = match cl_read_handles(count, objects_va, CL_INVALID_MEM_OBJECT) {
@@ -1051,7 +1053,7 @@ priv fn cl_enqueue_native_kernel(
     n: u32,
     wait_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost, win32_rt_base.GuestIo } {
     if queue == 0u64 { return CL_INVALID_COMMAND_QUEUE }
     if !VulkanComputeExtHost.is_callable(target)
         || ((args_va == 0u64) != (size == 0u64))
@@ -1111,7 +1113,7 @@ priv fn cl_enqueue_native_kernel(
         let .Some(slab) = alloc_rw_pages(size) else { return CL_OUT_OF_HOST_MEMORY }
         copy_va = slab.0
         copy_len = slab.1
-        let _ = (try port_guest_mem.copy(copy_va, args_va, size)).is_ok()
+        move_bytes_io(copy_va, args_va, size)
         for i in 0u64..offsets.len() {
             wr_u64(copy_va + offsets[i], patched_addrs[i])
         }
@@ -1138,7 +1140,7 @@ priv fn cl_enqueue_buffer_rect_entry(
     n: u32,
     wait_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost, win32_rt_base.GuestIo } {
     if queue == 0u64 { return CL_INVALID_COMMAND_QUEUE }
     if (command == CL_CMD_READ_BUFFER_RECT && src_id == 0u64)
         || (command == CL_CMD_WRITE_BUFFER_RECT && dst_id == 0u64)

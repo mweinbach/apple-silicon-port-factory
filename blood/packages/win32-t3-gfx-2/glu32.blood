@@ -124,7 +124,7 @@ priv fn GluNurbsExt.new() -> GluNurbsExt {
 // `gluErrorUnicodeStringEXT`
 // ---------------------------------------------------------------------------
 
-priv fn ensure_glu_wstr_page(mut st: Gfx2State) needs { port_guest_mem.GuestMemSys } {
+priv fn ensure_glu_wstr_page(mut st: Gfx2State) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if st.glu_wstr_page_va != 0u64 { return }
     let entries: [(u32, str); 19] = [
         (GL_NO_ERROR, "no error")
@@ -175,7 +175,7 @@ priv fn ensure_glu_wstr_page(mut st: Gfx2State) needs { port_guest_mem.GuestMemS
 pub fn glu_error_unicode_string_ext(
     mut st: Gfx2State,
     err_code: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     ensure_glu_wstr_page(mut st)
     st.glu_wstr_map.lookup(err_code) ?? 0u64
 }
@@ -403,7 +403,7 @@ pub fn glu_tess_vertex(
     tess: u64,
     coords_va: u64,
     data: u64,
-) needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+) needs { port_guest_mem.GuestMemSys, Gfx2Host, win32_rt_base.GuestIo } {
     if coords_va == 0u64 || !guest_span_ok(coords_va, 24u64) { return }
     let .Some(rx) = guest_rd_f64(coords_va) else { return }
     let .Some(ry) = guest_rd_f64(coords_va + 8u64) else { return }
@@ -561,7 +561,7 @@ pub fn glu_load_sampling_matrices(
     model_va: u64,
     proj_va: u64,
     view_va: u64,
-) needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+) needs { port_guest_mem.GuestMemSys, Gfx2Host, win32_rt_base.GuestIo } {
     let .Some(nb) = take_nurbs(mut st, nobj) else { return }
     if model_va != 0u64 && guest_span_ok(model_va, 64u64) {
         for i in 0u64..16u64 {

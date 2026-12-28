@@ -72,7 +72,7 @@ priv fn fill_depth(format: u32, flags: u32, z: f32, stencil: u32) -> Result<Fill
     .Ok(FillPattern { value, mask, size: fl.bytes.to_u64() })
 }
 
-priv fn fill_region(s: HostSubInfo, val: TexelBits, mask: TexelBits, size: u64, area: [u32; 6]) needs { port_guest_mem.GuestMemSys } {
+priv fn fill_region(s: HostSubInfo, val: TexelBits, mask: TexelBits, size: u64, area: [u32; 6]) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if tb_is_zero(mask) { return }
     let full = tb_is_all(mask)
     let inv = tb_not(mask)
@@ -160,7 +160,7 @@ priv fn build_clear_view(info: ViewInfo, pattern: FillPattern, rects: [[i32; 4]]
     })
 }
 
-priv fn execute_clear_op(op: ClearOp) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+priv fn execute_clear_op(op: ClearOp) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     let r = Wined3dExtHost.res_info(op.resource)
     if !r.valid { return HR_INVALID }
     let .Some(fl) = format_layout(r.format) else { return HR_INVALID }
@@ -180,7 +180,7 @@ priv fn execute_clear_op(op: ClearOp) -> i32 needs { port_guest_mem.GuestMemSys,
     S_OK
 }
 
-priv fn execute_clear_uav_buf_op(op: ClearUavBufOp) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+priv fn execute_clear_uav_buf_op(op: ClearUavBufOp) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     let sub = Wined3dExtHost.res_sub_info(op.resource, 0u32)
     if !sub.valid || sub.busy() || !sub_available(sub, true) || op.start > sub.size || op.bytes > sub.size - op.start {
         return HR_INVALID
@@ -202,7 +202,7 @@ priv fn wined3d_device_context_clear_sysmem_texture_impl(
     rect_ptr: u64,
     _flags: u32,
     color_ptr: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     let cinfo = Wined3dExtHost.ctx_info(ctx)
     if !cinfo.valid || !Wined3dExtHost.is_device(cinfo.device) { return HR_INVALID }
     let r = Wined3dExtHost.res_info(texture)
@@ -243,7 +243,7 @@ priv fn target_fill(
     color_ptr: u64,
     z: f32,
     stencil: u32,
-) -> Result<FillPattern, i32> needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) -> Result<FillPattern, i32> needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     if (flags & 1u32) != 0u32 {
         if (flags & 6u32) != 0u32 { return .Err(HR_INVALID) }
         let .Some(col) = read_color_checked(color_ptr) else { return .Err(HR_INVALID) }
@@ -269,7 +269,7 @@ priv fn wined3d_device_context_clear_rendertarget_view_impl(
     color_ptr: u64,
     z: f32,
     stencil: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     if flags == 0u32 { return S_OK }
     let cinfo = Wined3dExtHost.ctx_info(ctx)
     if !cinfo.valid || !Wined3dExtHost.is_device(cinfo.device) { return HR_INVALID }
@@ -312,7 +312,7 @@ priv fn wined3d_device_clear_impl(
     color_ptr: u64,
     z: f32,
     stencil: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     let ctx = Wined3dExtHost.device_immediate_context(device)
     if ctx == 0u64 { return HR_INVALID }
     if (count == 0u32 && rects_ptr != 0u64) || flags == 0u32 { return S_OK }
@@ -411,7 +411,7 @@ priv fn wined3d_device_context_clear_uav_impl(
     view: u64,
     values: u64,
     is_float: bool,
-) needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     let cinfo = Wined3dExtHost.ctx_info(ctx)
     if !cinfo.valid || !Wined3dExtHost.is_device(cinfo.device) { return }
     let .Some(info) = view_info_for_kind(st, VIEW_UNORDERED, view) else { return }

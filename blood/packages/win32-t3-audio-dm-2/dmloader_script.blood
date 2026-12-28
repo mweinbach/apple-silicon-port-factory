@@ -42,7 +42,7 @@ priv fn instantiate_dmus_class(
     mut st: AudioDm2State,
     clsid: port_bytes.Guid,
     iid: port_bytes.Guid,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     let scratch = heap_alloc_zero(mut st, 24u64)
     if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
     let _ = guest_write_guid(scratch, iid)
@@ -75,7 +75,7 @@ pub fn create_dmloader_instance(
     clsid: port_bytes.Guid,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 || !guest_write_null_out(ppv_va) { return E_POINTER }
     let .Some(iid) = guest_read_guid(riid_va) else { return E_POINTER }
     if clsid == CLSID_DirectMusicLoader {
@@ -119,7 +119,7 @@ pub fn dmloader_dll_get_class_object(
     rclsid: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     dmus_get_class_object(mut st, rclsid, riid, ppv, DM_DOMAIN_DMLOADER)
 }
 
@@ -134,7 +134,7 @@ pub fn dispatch_dm_container_slot(
     mut st: AudioDm2State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com_kind(st, a.rcx, KIND_DM_CONTAINER) else {
         return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
     }
@@ -195,7 +195,7 @@ priv fn loader_get_object_impl(
     p_desc: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 || !guest_write_null_out(ppv_va) { return E_POINTER }
     let .Some(desc) = read_dmus_object_desc(p_desc) else { return E_POINTER }
     let .Some(iid) = guest_read_guid(riid_va) else { return E_POINTER }
@@ -320,7 +320,7 @@ priv fn loader_release_obj_impl(
     mut st: AudioDm2State,
     id: u32,
     p_obj: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     if p_obj == 0u64 { return E_POINTER }
     let removed: u64 = 0u64
     if st.dm_loaders.remove(id) is .Some(o) {
@@ -342,7 +342,7 @@ priv fn loader_clear_cache_impl(
     mut st: AudioDm2State,
     id: u32,
     cls: port_bytes.Guid,
-) needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     let to_rel: Vec<u64> = []
     if st.dm_loaders.remove(id) is .Some(o) {
         for i in 0u64..o.entries.len() {
@@ -373,7 +373,7 @@ pub fn dispatch_dm_loader_slot(
     mut st: AudioDm2State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com_kind(st, a.rcx, KIND_DM_LOADER) else {
         return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
     }
@@ -609,7 +609,7 @@ pub fn create_dmscript_instance(
     clsid: port_bytes.Guid,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 || !guest_write_null_out(ppv_va) { return E_POINTER }
     if clsid == CLSID_DirectMusicScript {
         let .Some(iid) = guest_read_guid(riid_va) else { return E_POINTER }
@@ -644,7 +644,7 @@ pub fn dmscript_dll_get_class_object(
     rclsid: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     dmus_get_class_object(mut st, rclsid, riid, ppv, DM_DOMAIN_DMSCRIPT)
 }
 
@@ -652,7 +652,7 @@ pub fn dm_script_ref(
     mut st: AudioDm2State,
     e: ComEntry,
     add: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     let .Some(o) = st.dm_scripts.remove(e.id) else { return 0u32 }
     if add { o.refs += 1u32; let r = o.refs; st.dm_scripts.insert(e.id, move o); return r }
     if o.refs <= 1u32 {
@@ -675,7 +675,7 @@ priv fn script_insert_var(
     id: u32,
     move name: str,
     move val: DmScriptVar,
-) needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     let old_obj: u64 = 0u64
     if st.dm_scripts.remove(id) is .Some(o) {
         if o.vars.remove(name) is .Some(.Object(p)) { old_obj = p }
@@ -689,7 +689,7 @@ pub fn dispatch_dm_script_slot(
     mut st: AudioDm2State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com_kind(st, a.rcx, KIND_DM_SCRIPT) else {
         return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
     }

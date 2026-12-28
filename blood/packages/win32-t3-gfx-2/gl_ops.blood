@@ -17,7 +17,7 @@ priv const ERROR_INVALID_PARAMETER_U32: u32 = 87
 // WGL 1.0 (8 missing exports)
 // ---------------------------------------------------------------------------
 
-pub fn wgl_get_default_proc_address(name_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+pub fn wgl_get_default_proc_address(name_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gfx2Host, win32_rt_base.GuestIo } {
     if name_va == 0u64 { return 0u64 }
     let .Some(sym) = guest_rd_cstr_lossy(name_va, 256u64) else { return 0u64 }
     if sym.is_empty() { return 0u64 }
@@ -78,7 +78,7 @@ pub fn wgl_use_font_outlines(
     count: u32,
     list_base: u32,
     lpgmf_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx2Host, win32_rt_base.GuestIo } {
     if hdc == 0u64 {
         set_last_error(ERROR_INVALID_HANDLE_U32)
         return 0i32
@@ -182,7 +182,7 @@ priv fn gl_local_state_f64(c: GlExtCtx, pname: u32) -> Option<Vec<f64>> {
     .Some(move out)
 }
 
-pub fn gl_get_doublev(st: Gfx2State, pname: u32, params_va: u64) needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+pub fn gl_get_doublev(st: Gfx2State, pname: u32, params_va: u64) needs { port_guest_mem.GuestMemSys, Gfx2Host, win32_rt_base.GuestIo } {
     if params_va == 0u64 { return }
     let .Some(ids) = Gfx2Host.gl_current_context() else { return }
     let vals: Option<Vec<f64>> = match Gfx2Host.gl_get_state_f64(pname) {
@@ -201,7 +201,7 @@ pub fn gl_get_doublev(st: Gfx2State, pname: u32, params_va: u64) needs { port_gu
     }
 }
 
-pub fn gl_get_pointerv(st: Gfx2State, pname: u32, params_va: u64) needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+pub fn gl_get_pointerv(st: Gfx2State, pname: u32, params_va: u64) needs { port_guest_mem.GuestMemSys, Gfx2Host, win32_rt_base.GuestIo } {
     if params_va == 0u64 { return }
     let .Some(ids) = Gfx2Host.gl_current_context() else { return }
     let ptr: u64 = match st.gl_ctxs.get_view(ids.ctx_id) {
@@ -286,7 +286,7 @@ pub fn gl_interleaved_arrays() needs { Gfx2Host } {
     if ids.programmable { Gfx2Host.gl_set_error(GL_INVALID_OPERATION) }
 }
 
-pub fn gl_array_element(mut st: Gfx2State, index: i32) needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+pub fn gl_array_element(mut st: Gfx2State, index: i32) needs { port_guest_mem.GuestMemSys, Gfx2Host, win32_rt_base.GuestIo } {
     if index < 0i32 { return }
     let .Some(ids) = Gfx2Host.gl_current_context() else { return }
     if ids.programmable {
@@ -402,7 +402,7 @@ pub fn gl_pixel_zoom(mut st: Gfx2State, xf: f32, yf: f32) needs { Gfx2Host } {
     gl_put_ctx(mut st, ids.ctx_id, move c)
 }
 
-pub fn gl_get_polygon_stipple(mask_va: u64) needs { port_guest_mem.GuestMemSys } {
+pub fn gl_get_polygon_stipple(mask_va: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if mask_va != 0u64 { let _ = guest_fill_bytes(mask_va, 0xFFu8, 128u64) }
 }
 
@@ -595,7 +595,7 @@ pub fn gl_call_list(mut st: Gfx2State, list: u32) needs { Gfx2Host } {
     gl_call_list_depth(mut st, ids, list, 0u64)
 }
 
-pub fn gl_call_lists(mut st: Gfx2State, n: i32, list_type: u32, lists_va: u64) needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+pub fn gl_call_lists(mut st: Gfx2State, n: i32, list_type: u32, lists_va: u64) needs { port_guest_mem.GuestMemSys, Gfx2Host, win32_rt_base.GuestIo } {
     if n <= 0i32 || lists_va == 0u64 { return }
     let .Some(ids) = Gfx2Host.gl_current_context() else { return }
     let base = match st.gl_ctxs.get_view(ids.ctx_id) { .Some(c) => c.list_base, .None => 0u32 }
@@ -662,7 +662,7 @@ pub fn gl_fog_set(mut st: Gfx2State, pname: u32, val: f32) needs { Gfx2Host } {
     gl_put_ctx(mut st, ids.ctx_id, move c)
 }
 
-pub fn gl_clip_plane(mut st: Gfx2State, plane: u32, eq_va: u64) needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+pub fn gl_clip_plane(mut st: Gfx2State, plane: u32, eq_va: u64) needs { port_guest_mem.GuestMemSys, Gfx2Host, win32_rt_base.GuestIo } {
     if !guest_span_ok(eq_va, 32u64) { return }
     let .Some(e0) = guest_rd_f64(eq_va) else { return }
     let .Some(e1) = guest_rd_f64(eq_va + 8u64) else { return }
@@ -674,7 +674,7 @@ pub fn gl_clip_plane(mut st: Gfx2State, plane: u32, eq_va: u64) needs { port_gue
     gl_put_ctx(mut st, ids.ctx_id, move c)
 }
 
-pub fn gl_get_clip_plane(st: Gfx2State, plane: u32, eq_va: u64) needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+pub fn gl_get_clip_plane(st: Gfx2State, plane: u32, eq_va: u64) needs { port_guest_mem.GuestMemSys, Gfx2Host, win32_rt_base.GuestIo } {
     if !guest_span_ok(eq_va, 32u64) { return }
     let .Some(ids) = Gfx2Host.gl_current_context() else { return }
     let eq = match st.gl_ctxs.get_view(ids.ctx_id) {

@@ -15,7 +15,7 @@ priv fn dispatch_band_0(
     mut st: Wined3dExtState,
     id: u32,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     match id {
         0u32 => ret_u64(vkd3d_acquire_vk_queue_impl(a.rcx))
         1u32 => ret_i32(vkd3d_create_device_impl(mut st, a.rcx, a.rdx, a.r8))
@@ -143,7 +143,7 @@ priv fn dispatch_band_1(
     mut st: Wined3dExtState,
     id: u32,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     match id {
         64u32 => {
             wined3d_device_context_get_viewports_impl(a.rcx, a.rdx, a.r8)
@@ -170,7 +170,7 @@ priv fn dispatch_band_1(
         71u32 => ret_i32(wined3d_device_process_vertices_impl(st, a.rcx, a.rdx, a.u32_at(2u64), a.u32_at(3u64), a.u32_at(4u64), a.arg(5u64), a.arg(6u64), a.u32_at(7u64), a.u32_at(8u64)))
         72u32 => ret_u64(wined3d_get_adapter_impl(st, a.rcx, a.u32_at(1u64)))
         73u32 => ret_u32(wined3d_get_adapter_count_impl(st, a.rcx))
-        74u32 => ret_i32(wined3d_get_device_caps_impl(st, a.rcx, a.u32_at(1u64), a.r8))
+        74u32 => ret_i32(wined3d_get_device_caps_impl_io(st, a.rcx, a.u32_at(1u64), a.r8))
         75u32 => ret_u32(WINED3D_RENDERER_NO3D)
         76u32 => ret_u32(wined3d_incref_impl(mut st, a.rcx))
         77u32 => {
@@ -187,13 +187,13 @@ priv fn dispatch_band_1(
         82u32 => ret_i32(wined3d_output_get_display_mode_impl(st, a.rcx, a.rdx, a.r8))
         83u32 => ret_i32(wined3d_output_get_mode_impl(mut st, a.rcx, a.u32_at(1u64), a.u32_at(2u64), a.u32_at(3u64), a.arg(4u64), a.u8_at(5u64)))
         84u32 => ret_u32(wined3d_output_get_mode_count_impl(mut st, a.rcx, a.u32_at(1u64), a.u32_at(2u64), a.u8_at(3u64)))
-        85u32 => ret_i32(wined3d_output_get_raster_status_impl(st, a.rcx, a.rdx))
+        85u32 => ret_i32(wined3d_output_get_raster_status_impl_io(st, a.rcx, a.rdx))
         86u32 => {
             wined3d_output_release_ownership_impl(mut st, a.rcx)
             ret_void()
         }
         87u32 => ret_i32(wined3d_output_set_display_mode_impl(mut st, a.rcx, a.rdx))
-        88u32 => ret_i32(output_gamma(mut st, a.rcx, a.rdx, true))
+        88u32 => ret_i32(output_gamma_io(mut st, a.rcx, a.rdx, true))
         89u32 => ret_i32(wined3d_output_take_ownership_impl(mut st, a.rcx, a.i32_at(1u64)))
         90u32 => {
             wined3d_palette_apply_to_dc_impl(mut st, a.rcx, a.rdx)
@@ -256,7 +256,7 @@ priv fn dispatch_band_2(
     mut st: Wined3dExtState,
     id: u32,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     match id {
         128u32 => {
             wined3d_swapchain_state_get_size_impl(st, a.rcx, a.rdx, a.r8)
@@ -284,12 +284,23 @@ priv fn dispatch_band_2(
     }
 }
 
-/// Dispatch dense export `id` (`0..147`) using the active `Wined3dExtHost` layer.
+/// Dispatch dense export `id` (`0..147`) using the active `Wined3dExtHost` layer under `GuestIo.Direct`.
 pub fn dispatch_by_id_with_host(
     mut st: Wined3dExtState,
     id: u32,
     a: Win64Args,
 ) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut st, id, a)
+    }
+}
+
+/// Dispatch dense export `id` (`0..147`) using the active `Wined3dExtHost` and `GuestIo` layers.
+pub fn dispatch_by_id_with_host_io(
+    mut st: Wined3dExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     if st.destroyed || id.to_u64() >= EXPORT_COUNT { return .None }
     let band = id / 64u32
     let res = match band {
@@ -312,7 +323,20 @@ pub fn dispatch_by_id(
     }
 }
 
-/// Dispatch `va` relative to `(base, stride)` using the active `Wined3dExtHost` layer.
+/// Dispatch `va` relative to `(base, stride)` using the active `Wined3dExtHost` and `GuestIo` layers.
+pub fn dispatch_va_at_with_host_io(
+    mut st: Wined3dExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
+    if st.destroyed { return .None }
+    let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
+    dispatch_by_id_with_host_io(mut st, id, a)
+}
+
+/// Dispatch `va` relative to `(base, stride)` using the active `Wined3dExtHost` layer under `GuestIo.Direct`.
 pub fn dispatch_va_at_with_host(
     mut st: Wined3dExtState,
     base: u64,
@@ -320,9 +344,9 @@ pub fn dispatch_va_at_with_host(
     va: u64,
     a: Win64Args,
 ) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
-    if st.destroyed { return .None }
-    let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
-    dispatch_by_id_with_host(mut st, id, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut st, base, stride, va, a)
+    }
 }
 
 /// Dispatch `va` relative to `(base, stride)` under `Wined3dExtHost.Unavailable`.
@@ -338,13 +362,24 @@ pub fn dispatch_va_at(
     }
 }
 
-/// Dispatch `va` at `(DISPATCH_BASE, DISPATCH_STRIDE)` using the active host layer.
+/// Dispatch `va` at `(DISPATCH_BASE, DISPATCH_STRIDE)` using the active host and `GuestIo` layers.
+pub fn dispatch_va_with_host_io(
+    mut st: Wined3dExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
+    dispatch_va_at_with_host_io(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch `va` at `(DISPATCH_BASE, DISPATCH_STRIDE)` using the active host layer under `GuestIo.Direct`.
 pub fn dispatch_va_with_host(
     mut st: Wined3dExtState,
     va: u64,
     a: Win64Args,
 ) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
-    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut st, va, a)
+    }
 }
 
 /// Dispatch `va` at `(DISPATCH_BASE, DISPATCH_STRIDE)` under `Wined3dExtHost.Unavailable`.
@@ -386,14 +421,25 @@ pub fn dispatch_context(
     }
 }
 
-/// Dispatch an export by exact case-sensitive name using the active host layer.
+/// Dispatch an export by exact case-sensitive name using the active host and `GuestIo` layers.
+pub fn dispatch_by_name_with_host_io(
+    mut st: Wined3dExtState,
+    name: str,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_by_id_with_host_io(mut st, id, a)
+}
+
+/// Dispatch an export by exact case-sensitive name using the active host layer under `GuestIo.Direct`.
 pub fn dispatch_by_name_with_host(
     mut st: Wined3dExtState,
     name: str,
     a: Win64Args,
 ) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
-    let .Some(id) = export_id_by_name(name) else { return .None }
-    dispatch_by_id_with_host(mut st, id, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_name_with_host_io(mut st, name, a)
+    }
 }
 
 /// Dispatch an export by exact case-sensitive name under `Wined3dExtHost.Unavailable`.

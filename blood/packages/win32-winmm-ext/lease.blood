@@ -57,12 +57,25 @@ priv fn winmm_call_guest(
 }
 
 /// Dispatch a default-band `win32_winmm_ext` export or internal callback thunk
-/// under `WinmmExtStateLease`, releasing `WinmmExtState` around guest callbacks.
+/// under `WinmmExtStateLease` and `GuestIo.Direct`.
 pub fn try_dispatch_unlocked(
     va: u64,
     args: [u64],
 ) -> WinmmExtUnlockedResult needs {
     port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, args)
+    }
+}
+
+/// Dispatch a default-band `win32_winmm_ext` export or internal callback thunk
+/// under `WinmmExtStateLease` and `GuestIo`, releasing `WinmmExtState` around guest callbacks.
+pub fn try_dispatch_unlocked_io(
+    va: u64,
+    args: [u64],
+) -> WinmmExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo
 } {
     if export_id_from_va(va) is .Some(id) {
         // Stateless exports (`DefDriverProc`, `DriverCallback`, `DrvDefDriverProc`,

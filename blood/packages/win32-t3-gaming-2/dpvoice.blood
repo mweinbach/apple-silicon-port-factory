@@ -157,7 +157,7 @@ priv fn rd_u32_buf(b: [u8], off: u64) -> u32 {
         | (b[off + 3u64].to_u32() << 24u32)
 }
 
-priv fn rd_u32_list(addr: u64, count: u32, limit: u32) -> Vec<u32> needs { port_guest_mem.GuestMemSys } {
+priv fn rd_u32_list(addr: u64, count: u32, limit: u32) -> Vec<u32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let n = min_u32(count, limit).to_u64()
     let out: Vec<u32> = Vec.with_capacity(n)
     for i in 0u64..n {
@@ -171,7 +171,7 @@ priv fn dv_get_compression_types_impl(
     pdw_data_size: u64,
     pdw_num_elements: u64,
     dw_flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pdw_data_size == 0u64 || pdw_num_elements == 0u64 { return DVERR_INVALIDPOINTER }
     if dw_flags != 0u32 { return DVERR_INVALIDFLAGS }
 
@@ -219,7 +219,7 @@ priv fn dv_get_compression_types_impl(
     DV_OK
 }
 
-priv fn dv_get_caps_common(out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn dv_get_caps_common(out: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out == 0u64 { return DVERR_INVALIDPOINTER }
     let .Some(sz) = guest_rd_u32(out) else { return DVERR_INVALIDPOINTER }
     if sz != DVCAPS_SIZE { return DVERR_INVALIDPARAM }
@@ -228,7 +228,7 @@ priv fn dv_get_caps_common(out: u64) -> i32 needs { port_guest_mem.GuestMemSys }
     DV_OK
 }
 
-priv fn dv_write_targets(list: [u32], targets: u64, pdw_num: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn dv_write_targets(list: [u32], targets: u64, pdw_num: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let cap = (guest_rd_u32(pdw_num) ?? 0u32).to_u64()
     let count = list.len()
     let _ = guest_wr_u32(pdw_num, count.to_u32())
@@ -244,7 +244,7 @@ priv fn dv_write_targets(list: [u32], targets: u64, pdw_num: u64) -> i32 needs {
 
 // --- IDirectPlayVoiceClient (17 slots) ---
 
-priv fn dpvc_qi(mut st: Gaming2State, this: u64, riid: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn dpvc_qi(mut st: Gaming2State, this: u64, riid: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     let _ = guest_wr_u64(ppv, 0u64)
     let .Some(id) = lookup_face(st, this, KIND_DPV_CLIENT) else { return E_INVALIDARG }
@@ -259,7 +259,7 @@ priv fn dpvc_qi(mut st: Gaming2State, this: u64, riid: u64, ppv: u64) -> i32 nee
     E_NOINTERFACE
 }
 
-priv fn dpvc_release(mut st: Gaming2State, this: u64) -> u32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+priv fn dpvc_release(mut st: Gaming2State, this: u64) -> u32 needs { port_guest_mem.GuestMemSys, Gaming2Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face(st, this, KIND_DPV_CLIENT) else { return 0u32 }
     let .Some(c) = st.dpvoice.clients.remove(id) else { return 0u32 }
     if c.refs <= 1u32 {
@@ -284,7 +284,7 @@ priv fn dpvc_initialize(
     user_ctx: u64,
     msg_mask: u64,
     mask_elems: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face(st, this, KIND_DPV_CLIENT) else { return DVERR_INVALIDOBJECT }
     if transport == 0u64 { return DVERR_NOTRANSPORT }
     if msg_handler == 0u64 { return DVERR_INVALIDPARAM }
@@ -321,7 +321,7 @@ pub fn dispatch_dpv_client_slot(
     mut st: Gaming2State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Gaming2Host, win32_rt_base.GuestIo } {
     match slot {
         0u64 => hr_ret(dpvc_qi(mut st, a.rcx, a.rdx, a.r8))
         1u64 => {
@@ -476,7 +476,7 @@ pub fn dispatch_dpv_client_slot(
 
 // --- IDirectPlayVoiceServer (13 slots) ---
 
-priv fn dpvs_qi(mut st: Gaming2State, this: u64, riid: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn dpvs_qi(mut st: Gaming2State, this: u64, riid: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     let _ = guest_wr_u64(ppv, 0u64)
     let .Some(id) = lookup_face(st, this, KIND_DPV_SERVER) else { return E_INVALIDARG }
@@ -491,7 +491,7 @@ priv fn dpvs_qi(mut st: Gaming2State, this: u64, riid: u64, ppv: u64) -> i32 nee
     E_NOINTERFACE
 }
 
-priv fn dpvs_release(mut st: Gaming2State, this: u64) -> u32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+priv fn dpvs_release(mut st: Gaming2State, this: u64) -> u32 needs { port_guest_mem.GuestMemSys, Gaming2Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face(st, this, KIND_DPV_SERVER) else { return 0u32 }
     let .Some(s) = st.dpvoice.servers.remove(id) else { return 0u32 }
     if s.refs <= 1u32 {
@@ -516,7 +516,7 @@ priv fn dpvs_initialize(
     user_ctx: u64,
     msg_mask: u64,
     mask_elems: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face(st, this, KIND_DPV_SERVER) else { return DVERR_INVALIDOBJECT }
     if transport == 0u64 { return DVERR_NOTRANSPORT }
     if msg_handler == 0u64 { return DVERR_INVALIDPARAM }
@@ -551,7 +551,7 @@ pub fn dispatch_dpv_server_slot(
     mut st: Gaming2State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Gaming2Host, win32_rt_base.GuestIo } {
     match slot {
         0u64 => hr_ret(dpvs_qi(mut st, a.rcx, a.rdx, a.r8))
         1u64 => {
@@ -687,7 +687,7 @@ pub fn dispatch_dpv_server_slot(
 
 // --- IDirectPlayVoiceTest (4 slots) & IClassFactory (5 slots) ---
 
-priv fn dpvt_qi(mut st: Gaming2State, this: u64, riid: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn dpvt_qi(mut st: Gaming2State, this: u64, riid: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     let _ = guest_wr_u64(ppv, 0u64)
     let .Some(id) = lookup_face(st, this, KIND_DPV_TEST) else { return E_INVALIDARG }
@@ -714,7 +714,7 @@ priv fn dpvt_release(mut st: Gaming2State, this: u64) -> u32 needs { port_guest_
     nr
 }
 
-pub fn dispatch_dpv_test_slot(mut st: Gaming2State, slot: u64, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn dispatch_dpv_test_slot(mut st: Gaming2State, slot: u64, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match slot {
         0u64 => hr_ret(dpvt_qi(mut st, a.rcx, a.rdx, a.r8))
         1u64 => {
@@ -738,7 +738,7 @@ priv fn dpv_create_object(
     class_kind: u32,
     riid: Guid,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     let _ = guest_wr_u64(ppv, 0u64)
     let id = alloc_com_id(mut st)
@@ -807,7 +807,7 @@ priv fn dpv_create_object(
     hr
 }
 
-priv fn dpv_cf_qi(mut st: Gaming2State, this: u64, riid: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn dpv_cf_qi(mut st: Gaming2State, this: u64, riid: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     let _ = guest_wr_u64(ppv, 0u64)
     let .Some(id) = lookup_face(st, this, KIND_DPV_CF) else { return E_INVALIDARG }
@@ -837,7 +837,7 @@ pub fn dispatch_dpv_cf_slot(
     mut st: Gaming2State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Gaming2Host, win32_rt_base.GuestIo } {
     match slot {
         0u64 => hr_ret(dpv_cf_qi(mut st, a.rcx, a.rdx, a.r8))
         1u64 => {
@@ -874,7 +874,7 @@ pub fn dpvoice_create(
     mut st: Gaming2State,
     p_iid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return DVERR_INVALIDPOINTER }
     let _ = guest_wr_u64(ppv, 0u64)
     let .Some(g) = guest_rd_guid(p_iid) else { return DVERR_INVALIDPOINTER }
@@ -889,7 +889,7 @@ pub fn dpvoice_create(
     }
 }
 
-pub fn dpvoice_get_class_object(mut st: Gaming2State, rclsid: u64, riid: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn dpvoice_get_class_object(mut st: Gaming2State, rclsid: u64, riid: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     let _ = guest_wr_u64(ppv, 0u64)
     let .Some(clsid) = guest_rd_guid(rclsid) else { return E_INVALIDARG }

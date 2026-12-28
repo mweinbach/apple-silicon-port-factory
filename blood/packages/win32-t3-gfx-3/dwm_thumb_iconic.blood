@@ -185,7 +185,7 @@ pub fn dwm_set_iconic_live_preview_bitmap(
     bitmap: u64,
     point_va: u64,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     let .Some(w) = live_window(hwnd) else { return E_HANDLE }
     if !iconic_enabled(st, w) { return E_INVALIDARG }
     let (ox, oy) = if point_va == 0u64 {
@@ -267,7 +267,7 @@ priv fn iconic_compose(st: Win32T3Gfx3State, win: WindowInfo, dc: u64) -> bool n
 // mode73.rs: `#160` DwmpSetIconicThumbnail
 // ---------------------------------------------------------------------------
 
-priv fn is_shell_process() -> bool needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+priv fn is_shell_process() -> bool needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     let shell = Win32T3Gfx3Host.get_shell_window()
     if shell == 0u64 { return false }
     let (_, shell_pid) = Win32T3Gfx3Host.get_window_tid_pid(shell)
@@ -302,7 +302,7 @@ priv fn set_shell_iconic_thumbnail_inner(
     hbm: u64,
     color: u32,
     min_width: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     if hwnd == 0u64 || !is_shell_process() { return E_INVALIDARG }
     if !composition_enabled() { return DWM_E_COMPOSITIONDISABLED }
     if hbm == 0u64 {
@@ -384,7 +384,7 @@ pub fn dwmp_set_iconic_thumbnail(
     hbm: u64,
     color: u32,
     min_width: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     let saved = get_last_error()
     let hr = set_shell_iconic_thumbnail_inner(mut st, hwnd, hbm, color, min_width)
     set_last_error(saved)
@@ -405,7 +405,7 @@ priv struct ThumbProps {
     client_only: i32
 }
 
-priv fn rec_in_thumb_props(va: u64) -> Option<ThumbProps> needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+priv fn rec_in_thumb_props(va: u64) -> Option<ThumbProps> needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     let .Some(raw) = rec_in_bytes(va, THUMB_PROPS_SIZE) else { return .None }
     let s = raw.view_of()
     .Some(ThumbProps {
@@ -645,7 +645,7 @@ pub fn dwm_register_thumbnail(
     dest_hwnd: u64,
     src_hwnd: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     if !composition_enabled() { return DWM_E_COMPOSITIONDISABLED }
     if dest_hwnd == src_hwnd || !rec_valid(out_va, 8u64, true) { return E_INVALIDARG }
     let .Some(dest) = ep_capture(dest_hwnd) else { return E_INVALIDARG }
@@ -686,7 +686,7 @@ pub fn dwm_query_thumbnail_source_size(
     mut st: Win32T3Gfx3State,
     handle: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     if !thumb_is_live(st, handle) {
         prune_dead_thumbnails(mut st)
         return E_INVALIDARG
@@ -702,7 +702,7 @@ pub fn dwmp_query_window_thumbnail_source_size(
     source_hwnd: u64,
     client_only: i32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     let .Some(ep) = ep_capture(source_hwnd) else { return E_INVALIDARG }
     let .Some((w, h)) = ep_size(ep, client_only != WIN32_FALSE) else { return E_INVALIDARG }
     if !rec_out_i32_2(out_va, w, h) { return E_INVALIDARG }
@@ -714,7 +714,7 @@ pub fn dwmp_query_thumbnail_type(
     mut st: Win32T3Gfx3State,
     handle: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     if !thumb_is_live(st, handle) {
         prune_dead_thumbnails(mut st)
         return E_INVALIDARG
@@ -746,7 +746,7 @@ pub fn dwm_update_thumbnail_properties(
     mut st: Win32T3Gfx3State,
     handle: u64,
     props_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     let .Some(changes) = rec_in_thumb_props(props_va) else { return E_INVALIDARG }
     if !thumb_is_live(st, handle) { return E_INVALIDARG }
     let .Some(rec) = st.thumbnails.remove(handle) else { return E_INVALIDARG }
@@ -814,7 +814,7 @@ priv fn create_shared_visual_thumb(
     device_va: u64,
     visual_out_va: u64,
     handle_out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     if !composition_enabled() { return DWM_E_COMPOSITIONDISABLED }
     if !rec_valid(visual_out_va, 8u64, true)
         || !rec_valid(handle_out_va, 8u64, true)
@@ -883,7 +883,7 @@ pub fn dwmp_create_shared_thumbnail_visual(
     device_va: u64,
     visual_va: u64,
     handle_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     if (flags != 0u32 && flags != 2u32) || src == DESKTOP_HWND { return E_INVALIDARG }
     let .Some(changes) = rec_in_thumb_props(props_va) else { return E_INVALIDARG }
     if (changes.flags & 0x0C00_0000u32) == 0x0C00_0000u32 { return E_INVALIDARG }
@@ -899,7 +899,7 @@ pub fn dwmp_create_shared_virtual_desktop_visual(
     device_va: u64,
     visual_va: u64,
     handle_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     create_shared_visual_thumb(mut st, dest, DESKTOP_HWND, ThumbOptions {}, device_va, visual_va, handle_va)
 }
 
@@ -907,7 +907,7 @@ priv fn read_hwnd_endpoint_list(
     list_va: u64,
     count: u32,
     require_live: bool,
-) -> Option<Vec<ThumbEndpoint>> needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) -> Option<Vec<ThumbEndpoint>> needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     if count > 4096u32 || (count != 0u32 && list_va == 0u64) { return .None }
     let out: Vec<ThumbEndpoint> = Vec.with_capacity(count.to_u64())
     for i in 0u64..count.to_u64() {
@@ -932,7 +932,7 @@ pub fn dwmp_update_shared_virtual_desktop_visual(
     excluded: u32,
     source_va: u64,
     size_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     if !rec_valid(source_va, 16u64, true)
         || !rec_valid(size_va, 8u64, true)
         || !outputs_disjoint(source_va, 16u64, size_va, 8u64)

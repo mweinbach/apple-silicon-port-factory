@@ -257,7 +257,7 @@ pub fn sp_build_default_audio_out_node(mut st: AudioDm1State) -> u32 {
 pub fn sp_alloc_datakey(
     mut st: AudioDm1State,
     node_id: u32,
-) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys } {
+) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if node_id == 0u32 { return .None }
     let .Some((id, va)) = com_alloc_obj(mut st, OBJ_SP_DATAKEY, [VTBL_IDX_SP_DATAKEY]) else {
         sp_node_release(mut st, node_id)
@@ -274,7 +274,7 @@ pub fn sp_alloc_token(
     cat_id: str,
     tok_id: str,
     node_id: u32,
-) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys } {
+) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if node_id == 0u32 { return .None }
     let .Some((id, va)) = com_alloc_obj(mut st, OBJ_SP_TOKEN, [VTBL_IDX_SP_TOKEN]) else {
         sp_node_release(mut st, node_id)
@@ -290,7 +290,7 @@ pub fn sp_alloc_token_enum(
     mut st: AudioDm1State,
     move tokens: Vec<u64>,
     index: u64,
-) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys, AudioDm1Host, win32_rt_base.GuestIo } {
     let .Some((id, va)) = com_alloc_obj(mut st, OBJ_SP_ENUM, [VTBL_IDX_SP_ENUM]) else {
         for tv in tokens {
             if tv != 0u64 { com_release_any(mut st, tv) }
@@ -306,7 +306,7 @@ pub fn sp_alloc_token_enum(
 pub fn sp_alloc_category(
     mut st: AudioDm1State,
     cat_id: str,
-) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys } {
+) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let node_id = sp_node_alloc(mut st)
     if node_id == 0u32 { return .None }
     let .Some((id, va)) = com_alloc_obj(mut st, OBJ_SP_CATEGORY, [VTBL_IDX_SP_CATEGORY]) else {
@@ -330,7 +330,7 @@ pub fn sp_alloc_category(
 // Shared `ISpDataKey` node operations (slots 3..15)
 // ---------------------------------------------------------------------------
 
-priv fn rd_opt_key(name_va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+priv fn rd_opt_key(name_va: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if name_va == 0u64 { "" } else { guest_rd_wstr_opt(name_va) ?? "" }
 }
 
@@ -340,7 +340,7 @@ priv fn node_set_data(
     name_va: u64,
     cb: u32,
     data_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if cb > 0u32 && data_va == 0u64 { return E_POINTER }
     let k = rd_opt_key(name_va)
     let bytes: Vec<u8> = if cb == 0u32 {
@@ -361,7 +361,7 @@ priv fn node_get_data(
     name_va: u64,
     pcb_va: u64,
     data_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pcb_va == 0u64 { return E_POINTER }
     let .Some(cap_u32) = guest_rd_u32(pcb_va) else { return E_POINTER }
     let k = rd_opt_key(name_va)
@@ -382,7 +382,7 @@ priv fn node_set_string(
     node_id: u32,
     name_va: u64,
     val_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if val_va == 0u64 { return E_POINTER }
     let .Some(v) = guest_rd_wstr_opt(val_va) else { return E_POINTER }
     let k = rd_opt_key(name_va)
@@ -406,7 +406,7 @@ priv fn node_get_string(
     node_id: u32,
     name_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     write_null_out(out_va)
     let k = rd_opt_key(name_va)
@@ -422,7 +422,7 @@ priv fn node_set_dword(
     node_id: u32,
     name_va: u64,
     val: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let k = rd_opt_key(name_va)
     let .Some(node) = st.sp_nodes.remove(node_id) else { return E_FAIL }
     node.values.insert(move k, .Dword(val))
@@ -435,7 +435,7 @@ priv fn node_get_dword(
     node_id: u32,
     name_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     let k = rd_opt_key(name_va)
     let .Some(node) = st.sp_nodes.get_view(node_id) else { return SPERR_NOT_FOUND }
@@ -454,7 +454,7 @@ priv fn node_open_key(
     node_id: u32,
     name_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     write_null_out(out_va)
     if name_va == 0u64 { return E_INVALIDARG }
@@ -475,7 +475,7 @@ priv fn node_create_key(
     node_id: u32,
     name_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     write_null_out(out_va)
     if name_va == 0u64 { return E_INVALIDARG }
@@ -508,7 +508,7 @@ priv fn node_delete_key(
     mut st: AudioDm1State,
     node_id: u32,
     name_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if name_va == 0u64 { return E_INVALIDARG }
     let .Some(k) = guest_rd_wstr_opt(name_va) else { return E_INVALIDARG }
     let .Some(node) = st.sp_nodes.remove(node_id) else { return SPERR_NOT_FOUND }
@@ -527,7 +527,7 @@ priv fn node_delete_value(
     mut st: AudioDm1State,
     node_id: u32,
     name_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let k = rd_opt_key(name_va)
     let .Some(node) = st.sp_nodes.remove(node_id) else { return SPERR_NOT_FOUND }
     let removed = node.values.remove(k)
@@ -540,7 +540,7 @@ priv fn node_enum_keys(
     node_id: u32,
     idx: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     write_null_out(out_va)
     let keys: Vec<str> = []
@@ -561,7 +561,7 @@ priv fn node_enum_values(
     node_id: u32,
     idx: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     write_null_out(out_va)
     let keys: Vec<str> = []
@@ -582,7 +582,7 @@ priv fn dispatch_node_slot(
     node_id: u32,
     slot: u64,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host, win32_rt_base.GuestIo } {
     match slot {
         3u64 => node_set_data(mut st, node_id, a.rdx, a.u32_arg(2u64), a.r9)
         4u64 => node_get_data(st, node_id, a.rdx, a.r8, a.r9)
@@ -642,7 +642,7 @@ pub fn dispatch_sp_datakey(
     mut st: AudioDm1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host, win32_rt_base.GuestIo } {
     if slot == 0u64 { return hr_to_rax(com_qi_va(mut st, a.rcx, a.rdx, a.r8)) }
     if slot == 1u64 { return com_add_ref_va(mut st, a.rcx).to_u64() }
     if slot == 2u64 { return com_release_va(mut st, a.rcx).to_u64() }
@@ -671,7 +671,7 @@ pub fn dispatch_sp_token(
     mut st: AudioDm1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host, win32_rt_base.GuestIo } {
     if slot == 0u64 { return hr_to_rax(com_qi_va(mut st, a.rcx, a.rdx, a.r8)) }
     if slot == 1u64 { return com_add_ref_va(mut st, a.rcx).to_u64() }
     if slot == 2u64 { return com_release_va(mut st, a.rcx).to_u64() }
@@ -771,7 +771,7 @@ pub fn dispatch_sp_enum(
     mut st: AudioDm1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host, win32_rt_base.GuestIo } {
     if slot == 0u64 { return hr_to_rax(com_qi_va(mut st, a.rcx, a.rdx, a.r8)) }
     if slot == 1u64 { return com_add_ref_va(mut st, a.rcx).to_u64() }
     if slot == 2u64 { return com_release_va(mut st, a.rcx).to_u64() }
@@ -886,7 +886,7 @@ pub fn dispatch_sp_category(
     mut st: AudioDm1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host, win32_rt_base.GuestIo } {
     if slot == 0u64 { return hr_to_rax(com_qi_va(mut st, a.rcx, a.rdx, a.r8)) }
     if slot == 1u64 { return com_add_ref_va(mut st, a.rcx).to_u64() }
     if slot == 2u64 { return com_release_va(mut st, a.rcx).to_u64() }

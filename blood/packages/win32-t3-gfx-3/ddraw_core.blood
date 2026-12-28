@@ -134,7 +134,7 @@ priv const HOOK_FLAG_DSOUND: u32 = 0x02u32
 priv const HOOK_FLAG_DEFERRED_FREE: u32 = 0x08u32
 priv const HOOK_FLAG_UNHOOK_NOW: u32 = 0x10u32
 
-priv fn select_ddhal_lock_cbs(ddcb: u64, use_hel: bool, is_exebuf: bool) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+priv fn select_ddhal_lock_cbs(ddcb: u64, use_hel: bool, is_exebuf: bool) -> (u64, u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if use_hel {
         let cb = if is_exebuf { raw_rd_u64(ddcb, OFF_DDCB_HEL_EXEBUF_LOCK) } else { raw_rd_u64(ddcb, OFF_DDCB_HEL_SURF_LOCK) }
         (cb, cb)
@@ -145,7 +145,7 @@ priv fn select_ddhal_lock_cbs(ddcb: u64, use_hel: bool, is_exebuf: bool) -> (u64
     }
 }
 
-priv fn select_ddhal_unlock_cbs(ddcb: u64, use_hel: bool, is_exebuf: bool) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+priv fn select_ddhal_unlock_cbs(ddcb: u64, use_hel: bool, is_exebuf: bool) -> (u64, u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if use_hel {
         let cb = if is_exebuf { raw_rd_u64(ddcb, OFF_DDCB_HEL_EXEBUF_UNLOCK) } else { raw_rd_u64(ddcb, OFF_DDCB_HEL_SURF_UNLOCK) }
         (cb, cb)
@@ -156,7 +156,7 @@ priv fn select_ddhal_unlock_cbs(ddcb: u64, use_hel: bool, is_exebuf: bool) -> (u
     }
 }
 
-priv fn rollback_lock_counts(surf_gbl: u64, dd_gbl: u64) needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+priv fn rollback_lock_counts(surf_gbl: u64, dd_gbl: u64) needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     if is_accessible(surf_gbl, SURF_GBL_MIN_SIZE, true) {
         let usage = wrap_sub32(raw_rd_u32(surf_gbl, OFF_SURF_GBL_USAGE_COUNT), 1u32)
         raw_wr_u32(surf_gbl, OFF_SURF_GBL_USAGE_COUNT, usage)
@@ -168,9 +168,9 @@ priv fn rollback_lock_counts(surf_gbl: u64, dd_gbl: u64) needs { port_guest_mem.
     }
 }
 
-priv fn write_null_ptr_out(va: u64) needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+priv fn write_null_ptr_out(va: u64) needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     if is_accessible(va, 8u64, true) {
-        port_guest_mem.GuestMemSys.wr_u64(va, 0u64)
+        let _ = win32_rt_base.wr_u64_io(va, 0u64)
     }
 }
 
@@ -179,7 +179,7 @@ pub fn get_surface_from_dc(
     _hdc: u64,
     out_surface: u64,
     out_dd: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     write_null_ptr_out(out_surface)
     write_null_ptr_out(out_dd)
     DDERR_NOTFOUND
@@ -196,7 +196,7 @@ pub fn dd_internal_lock(
     mut st: Win32T3Gfx3State,
     surf_lcl: u64,
     lp_bits: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     if !is_accessible(surf_lcl, SURF_LCL_MIN_SIZE, false) || !is_accessible(lp_bits, 8u64, true) {
         return DDERR_INVALIDPARAMS
     }
@@ -286,7 +286,7 @@ pub fn dd_internal_lock(
 
     if handled != DDHAL_DRIVER_HANDLED {
         if is_accessible(lp_bits, 8u64, true) {
-            port_guest_mem.GuestMemSys.wr_u64(lp_bits, INVALID_LOCK_BITS_SENTINEL)
+            let _ = win32_rt_base.wr_u64_io(lp_bits, INVALID_LOCK_BITS_SENTINEL)
         }
         rollback_lock_counts(surf_gbl, dd_gbl)
         return DDERR_SURFACEBUSY
@@ -301,7 +301,7 @@ pub fn dd_internal_lock(
         rollback_lock_counts(surf_gbl, dd_gbl)
         return DDERR_INVALIDPARAMS
     }
-    port_guest_mem.GuestMemSys.wr_u64(lp_bits, surf_data)
+    let _ = win32_rt_base.wr_u64_io(lp_bits, surf_data)
     if need_win16_lock && is_accessible(dd_gbl, DD_GBL_MIN_SIZE, true) {
         let w16 = wrap_add32(raw_rd_u32(dd_gbl, OFF_DD_GBL_WIN16_LOCK_CNT), 1u32)
         raw_wr_u32(dd_gbl, OFF_DD_GBL_WIN16_LOCK_CNT, w16)
@@ -313,7 +313,7 @@ pub fn dd_internal_lock(
 pub fn dd_internal_unlock(
     mut st: Win32T3Gfx3State,
     surf_lcl: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     if !is_accessible(surf_lcl, SURF_LCL_MIN_SIZE, false) {
         return DDERR_INVALIDPARAMS
     }
@@ -336,7 +336,7 @@ pub fn dd_internal_unlock(
     // Bump GET_LPDDRAWSURFACE_GBL_MORE(lpGbl)->dwContentsStamp (+0x68) when non-zero (wrap MAX -> 1).
     if checked_sub64(surf_gbl, 8u64) is .Some(more_slot) {
         if is_accessible(more_slot, 8u64, false) {
-            let gbl_more = port_guest_mem.GuestMemSys.rd_u64(more_slot)
+            let gbl_more = win32_rt_base.rd_u64_io(more_slot) ?? 0u64
             if is_accessible(gbl_more, SURF_GBL_MORE_MIN_SIZE, true) {
                 let stamp = raw_rd_u32(gbl_more, OFF_SURF_GBL_MORE_STAMP)
                 if stamp != 0u32 {
@@ -528,7 +528,7 @@ pub fn dsound_help(
     hwnd: u64,
     lp_wnd_proc: u64,
     pid: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     let subclass = DSOUND_SUBCLASS_WNDPROC_VA
 
     if hwnd == 0u64 {

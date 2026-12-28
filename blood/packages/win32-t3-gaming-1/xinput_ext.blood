@@ -21,7 +21,7 @@ priv const DLL_PROCESS_ATTACH: u32 = 1u32
 priv const XINPUT_STATE_SIZE: u64 = 16u64
 priv const XINPUT_CAPABILITIES_EX_SIZE: u64 = 32u64
 
-priv fn write_xinput_gamepad(va: u64, pad: XInputGamepad) needs { port_guest_mem.GuestMemSys } {
+priv fn write_xinput_gamepad(va: u64, pad: XInputGamepad) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_wr_u16(va + 0u64, pad.buttons)
     guest_wr_u8(va + 2u64, pad.left_trigger)
     guest_wr_u8(va + 3u64, pad.right_trigger)
@@ -45,7 +45,7 @@ priv fn op_xinput_dll_main(instance: u64, reason: u32) -> i32 needs { Gaming1Hos
 priv fn op_xinput_get_state_ex(
     user: u32,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     if out_va == 0u64 || user >= XUSER_MAX_COUNT || !can_access(out_va, XINPUT_STATE_SIZE, true) {
         return ERROR_BAD_ARGUMENTS
     }
@@ -66,7 +66,7 @@ priv fn op_xinput_get_capabilities_ex(
     user: u32,
     flags: u32,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     if out_va == 0u64
         || (flags & (XINPUT_FLAG_GAMEPAD ^ 0xFFFF_FFFFu32)) != 0u32
         || user >= XUSER_MAX_COUNT

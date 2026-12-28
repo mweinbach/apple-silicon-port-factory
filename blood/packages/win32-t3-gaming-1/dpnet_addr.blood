@@ -113,7 +113,7 @@ priv fn dp8_enum_sp_impl(
     p_info_buf: u64,
     pcb_enum_data: u64,
     pc_returned: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     if pcb_enum_data == 0u64 || pc_returned == 0u64 { return DPNERR_INVALIDPOINTER }
     if !can_access(pcb_enum_data, 4u64, true) || !can_access(pc_returned, 4u64, true) {
         return DPNERR_INVALIDPOINTER
@@ -350,7 +350,7 @@ priv fn write_comp_value(
     buf: u64,
     psize: u64,
     ptype: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     let (dtype, bytes): (u32, Vec<u8>) = match val {
         .StringW(s) => (DPNA_DATATYPE_STRING, win32_rt_base.utf8_to_utf16le_z(s))
         .StringA(s) => {
@@ -417,7 +417,7 @@ priv fn dp8_addr_qi(
     kind: u32,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(id) = lookup_obj_id(state, this_va, kind) else { return DPNERR_INVALIDOBJECT }
@@ -471,7 +471,7 @@ priv fn dp8_addr_add_component(
     data_va: u64,
     sz: u32,
     dtype: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_obj_id(state, this_va, KIND_DP8_ADDR) else { return DPNERR_INVALIDOBJECT }
     if name_va == 0u64 || data_va == 0u64 { return DPNERR_INVALIDPOINTER }
     let key = read_wide_z_opt(name_va) ?? ""
@@ -511,7 +511,7 @@ priv fn dp8_addr_build_from_dp4(
     this_va: u64,
     data_va: u64,
     sz: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_obj_id(state, this_va, KIND_DP8_ADDR) else { return DPNERR_INVALIDOBJECT }
     if data_va == 0u64 || sz < 20u32 { return DPNERR_INVALIDPARAM }
     let n = if sz.to_u64() > MAX_BLOB_BYTES { MAX_BLOB_BYTES } else { sz.to_u64() }
@@ -564,7 +564,7 @@ priv fn dispatch_dp8_addr(
     mut state: Gaming1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     match slot {
         0u64 => hr_ret(dp8_addr_qi(mut state, a.rcx, KIND_DP8_ADDR, a.rdx, a.r8))
         1u64 => dp8_addr_add_ref(mut state, a.rcx, KIND_DP8_ADDR).to_u64()
@@ -749,7 +749,7 @@ priv fn dispatch_dp8_addr_ip(
     mut state: Gaming1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     match slot {
         0u64 => hr_ret(dp8_addr_qi(mut state, a.rcx, KIND_DP8_ADDR_IP, a.rdx, a.r8))
         1u64 => dp8_addr_add_ref(mut state, a.rcx, KIND_DP8_ADDR_IP).to_u64()

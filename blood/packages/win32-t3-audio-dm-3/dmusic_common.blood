@@ -175,7 +175,7 @@ pub fn parse_dmus_riff_descriptor(data: [u8], clsid: port_bytes.Guid) -> Vec<u8>
     desc
 }
 
-priv fn write_object_desc(dst_va: u64, src_desc: [u8]) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn write_object_desc(dst_va: u64, src_desc: [u8]) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if dst_va == 0u64 { return E_POINTER }
     let .Some(dst_sz_u32) = guest_rd_u32(dst_va) else { return E_POINTER }
     let dst_sz = dst_sz_u32.to_u64()
@@ -193,7 +193,7 @@ priv fn write_object_desc(dst_va: u64, src_desc: [u8]) -> i32 needs { port_guest
     S_OK
 }
 
-priv fn read_object_desc(src_va: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+priv fn read_object_desc(src_va: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if src_va == 0u64 { return .None }
     let .Some(sz_u32) = guest_rd_u32(src_va) else { return .None }
     let sz = sz_u32.to_u64()
@@ -206,11 +206,11 @@ priv fn read_object_desc(src_va: u64) -> Option<Vec<u8>> needs { port_guest_mem.
     .Some(move out)
 }
 
-pub fn DmObjMeta.get_descriptor(meta: DmObjMeta, dst_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn DmObjMeta.get_descriptor(meta: DmObjMeta, dst_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_object_desc(dst_va, meta.desc.view_of())
 }
 
-pub fn DmObjMeta.set_descriptor(mut meta: DmObjMeta, src_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn DmObjMeta.set_descriptor(mut meta: DmObjMeta, src_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(inc) = read_object_desc(src_va) else { return E_POINTER }
     let mask = std.bytes.load_u32_le(inc.view_of(), 4u64)
     let cur = std.bytes.load_u32_le(meta.desc.view_of(), 4u64)
@@ -269,7 +269,7 @@ pub fn dm_parse_descriptor(
     clsid: port_bytes.Guid,
     p_stream: u64,
     p_desc: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
     if p_stream == 0u64 || p_desc == 0u64 { return E_POINTER }
     let data = match read_istream_all(mut st, p_stream) {
         .Ok(d) => move d
@@ -286,7 +286,7 @@ pub fn dm_parse_descriptor(
 pub fn read_istream_all(
     mut st: AudioDm3State,
     p_stream: u64,
-) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
     if p_stream == 0u64 { return .Err(E_POINTER) }
     let scratch = heap_alloc(mut st, 4104u64)
     if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
@@ -330,7 +330,7 @@ pub fn write_istream_all(
     mut st: AudioDm3State,
     p_stream: u64,
     data: [u8],
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
     if p_stream == 0u64 { return E_POINTER }
     if data.len() == 0u64 { return S_OK }
     if data.len() > std.u32.MAX.to_u64() { return E_INVALIDARG }
@@ -352,7 +352,7 @@ pub fn write_istream_all(
     if hr >= 0i32 && written.to_u64() != data.len() { DMUS_E_CANNOTWRITE } else { hr }
 }
 
-pub fn write_synth_port_caps(p_caps: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn write_synth_port_caps(p_caps: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if p_caps == 0u64 { return E_POINTER }
     let .Some(sz) = guest_rd_u32(p_caps) else { return E_POINTER }
     if sz.to_u64() < DMUS_PORTCAPS_SIZE { return E_INVALIDARG }
@@ -385,7 +385,7 @@ pub struct RefClockObj {
     pub next_cookie: u64
 }
 
-pub fn create_reference_clock(mut st: AudioDm3State) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn create_reference_clock(mut st: AudioDm3State) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(id) = alloc_id(mut st) else { return 0u64 }
     let views: [u32; 1] = [VT_REF_CLOCK]
     let .Some(base) = alloc_com_header(mut st, KIND_REF_CLOCK, id, views) else { return 0u64 }
@@ -401,7 +401,7 @@ priv fn ref_clock_addref(mut st: AudioDm3State, id: u32) -> u32 {
     r
 }
 
-priv fn ref_clock_release(mut st: AudioDm3State, id: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn ref_clock_release(mut st: AudioDm3State, id: u32) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(o) = st.ref_clocks.remove(id) else { return 0u32 }
     if o.refs <= 1u32 {
         free_com_header(mut st, o.base, 1u32)
@@ -418,7 +418,7 @@ pub fn dispatch_ref_clock_slot(
     mut st: AudioDm3State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_REF_CLOCK) else {
         if slot == 0u32 { write_null_out(a.r8); return hr_to_rax(E_INVALIDARG) }
         if slot == 1u32 || slot == 2u32 { return 0u64 }
@@ -482,7 +482,7 @@ pub struct DmTrackObj {
     pub downloaded: bool
 }
 
-priv fn create_dmus_track_raw(mut st: AudioDm3State, clsid: port_bytes.Guid) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys } {
+priv fn create_dmus_track_raw(mut st: AudioDm3State, clsid: port_bytes.Guid) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(id) = alloc_id(mut st) else { return .None }
     let views: [u32; 2] = [VT_DM_TRACK, VT_DM_TRACK_PS]
     let .Some(base) = alloc_com_header(mut st, KIND_DM_TRACK, id, views) else { return .None }
@@ -510,7 +510,7 @@ priv fn track_addref(mut st: AudioDm3State, id: u32) -> u32 {
     r
 }
 
-priv fn track_release(mut st: AudioDm3State, id: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn track_release(mut st: AudioDm3State, id: u32) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(o) = st.dm_tracks.remove(id) else { return 0u32 }
     if o.refs <= 1u32 {
         free_com_header(mut st, o.base, 2u32)
@@ -523,7 +523,7 @@ priv fn track_release(mut st: AudioDm3State, id: u32) -> u32 needs { port_guest_
     }
 }
 
-priv fn track_qi(mut st: AudioDm3State, id: u32, base: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn track_qi(mut st: AudioDm3State, id: u32, base: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     write_null_out(ppv_va)
     let .Some(iid) = read_guid(riid_va) else { return E_POINTER }
@@ -540,7 +540,7 @@ priv fn track_qi(mut st: AudioDm3State, id: u32, base: u64, riid_va: u64, ppv_va
     }
 }
 
-pub fn create_dmus_track_qi(mut st: AudioDm3State, clsid: port_bytes.Guid, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn create_dmus_track_qi(mut st: AudioDm3State, clsid: port_bytes.Guid, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((id, base)) = create_dmus_track_raw(mut st, clsid) else { return E_OUTOFMEMORY }
     let hr = track_qi(mut st, id, base, riid_va, ppv_va)
     let _ = track_release(mut st, id)
@@ -624,7 +624,7 @@ priv struct TrackParamRes {
     next_time: i32
 }
 
-priv fn track_get_param_ex_inner(o: DmTrackObj, rguid_va: u64, mt_time: i32, p_param: u64) -> TrackParamRes needs { port_guest_mem.GuestMemSys } {
+priv fn track_get_param_ex_inner(o: DmTrackObj, rguid_va: u64, mt_time: i32, p_param: u64) -> TrackParamRes needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(g) = read_guid(rguid_va) else { return TrackParamRes { hr: E_POINTER, next_time: 0i32 } }
     if p_param == 0u64 { return TrackParamRes { hr: E_POINTER, next_time: 0i32 } }
     if g == GUID_TEMPOPARAM && o.clsid == CLSID_DIRECTMUSICTEMPOTRACK {
@@ -661,14 +661,14 @@ priv fn track_get_param_ex_inner(o: DmTrackObj, rguid_va: u64, mt_time: i32, p_p
     TrackParamRes { hr: DMUS_E_GET_UNSUPPORTED, next_time: 0i32 }
 }
 
-priv fn track_get_param(o: DmTrackObj, rguid_va: u64, mt_time: i32, pmt_next: u64, p_param: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn track_get_param(o: DmTrackObj, rguid_va: u64, mt_time: i32, pmt_next: u64, p_param: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if rguid_va != 0u64 && p_param != 0u64 && pmt_next != 0u64 { let _ = guest_wr_i32(pmt_next, 0i32) }
     let res = track_get_param_ex_inner(o, rguid_va, mt_time, p_param)
     if res.hr == S_OK && pmt_next != 0u64 { let _ = guest_wr_i32(pmt_next, res.next_time) }
     res.hr
 }
 
-priv fn track_clone(mut st: AudioDm3State, id: u32, pp_track: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn track_clone(mut st: AudioDm3State, id: u32, pp_track: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pp_track == 0u64 { return E_POINTER }
     write_null_out(pp_track)
     let .Some(src) = st.dm_tracks.remove(id) else { return E_INVALIDARG }
@@ -699,7 +699,7 @@ pub fn dispatch_dm_track_slot(
     mut st: AudioDm3State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_DM_TRACK) else {
         if slot == 0u32 { write_null_out(a.r8); return hr_to_rax(E_INVALIDARG) }
         if slot == 1u32 || slot == 2u32 { return 0u64 }
@@ -832,7 +832,7 @@ pub fn dispatch_dm_track_ps_slot(
     mut st: AudioDm3State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_DM_TRACK) else {
         if slot == 0u32 { write_null_out(a.r8); return hr_to_rax(E_INVALIDARG) }
         if slot == 1u32 || slot == 2u32 { return 0u64 }
@@ -905,7 +905,7 @@ pub struct MemStreamObj {
     pub pos: u64
 }
 
-pub fn create_memory_istream(mut st: AudioDm3State, move data: Vec<u8>) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn create_memory_istream(mut st: AudioDm3State, move data: Vec<u8>) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(id) = alloc_id(mut st) else { return 0u64 }
     let views: [u32; 1] = [VT_MEM_STREAM]
     let .Some(base) = alloc_com_header(mut st, KIND_MEM_STREAM, id, views) else { return 0u64 }
@@ -921,7 +921,7 @@ priv fn ms_addref(mut st: AudioDm3State, id: u32) -> u32 {
     r
 }
 
-priv fn ms_release(mut st: AudioDm3State, id: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn ms_release(mut st: AudioDm3State, id: u32) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(o) = st.mem_streams.remove(id) else { return 0u32 }
     if o.refs <= 1u32 {
         free_com_header(mut st, o.base, 1u32)
@@ -938,7 +938,7 @@ pub fn dispatch_mem_stream_slot(
     mut st: AudioDm3State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_MEM_STREAM) else {
         if slot == 0u32 { write_null_out(a.r8); return hr_to_rax(E_INVALIDARG) }
         if slot == 1u32 || slot == 2u32 { return 0u64 }
@@ -1099,7 +1099,7 @@ pub fn create_dm_class_object(
     target_kind: u32,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     write_null_out(ppv_va)
     let .Some(iid) = read_guid(riid_va) else { return E_POINTER }
@@ -1120,7 +1120,7 @@ priv fn dm_cf_addref(mut st: AudioDm3State, id: u32) -> u32 {
     r
 }
 
-priv fn dm_cf_release(mut st: AudioDm3State, id: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn dm_cf_release(mut st: AudioDm3State, id: u32) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(o) = st.dm_cfs.remove(id) else { return 0u32 }
     if o.refs <= 1u32 {
         free_com_header(mut st, o.base, 1u32)
@@ -1137,7 +1137,7 @@ pub fn dispatch_dm_cf_slot(
     mut st: AudioDm3State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_DM_CF) else {
         if slot == 0u32 { write_null_out(a.r8); return hr_to_rax(E_INVALIDARG) }
         if slot == 3u32 { write_null_out(a.r9); return hr_to_rax(E_INVALIDARG) }
@@ -1167,9 +1167,9 @@ pub fn dispatch_dm_cf_slot(
             let tk = o.target_kind
             st.dm_cfs.insert(e.id, move o)
             let hr = match tk {
-                DM_CF_KIND_DMUSIC => create_dmusic_qi(mut st, a.r8, a.r9)
+                DM_CF_KIND_DMUSIC => create_dmusic_qi_io(mut st, a.r8, a.r9)
                 DM_CF_KIND_COLLECTION => create_collection_qi(mut st, a.r8, a.r9)
-                DM_CF_KIND_BAND => create_dmband_qi(mut st, a.r8, a.r9)
+                DM_CF_KIND_BAND => create_dmband_qi_io(mut st, a.r8, a.r9)
                 DM_CF_KIND_BAND_TRACK => create_dmus_track_qi(mut st, CLSID_DIRECTMUSICBANDTRACK, a.r8, a.r9)
                 DM_CF_KIND_WAVE => create_dswave_qi(mut st, a.r8, a.r9)
                 _ => CLASS_E_CLASSNOTAVAILABLE

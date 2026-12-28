@@ -252,7 +252,7 @@ priv fn t_reg_key(root: u64, sub: str, val: str) -> str { "${root}|${sub}|${val}
 
 priv layer MockGfx3Host(
     move ms: std.sync.Shared<std.sync.Mutex<MockGfx3State>>,
-): Win32T3Gfx3Host needs { port_guest_mem.GuestMemSys } {
+): Win32T3Gfx3Host needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
         if !is_valid_guest_span(addr, len) { return false }
         std.sync.Shared.with_mutex(ms) { s => s.inaccessible_va == 0u64 || addr != s.inaccessible_va }
@@ -826,7 +826,7 @@ test "ddraw vidmem linear rect alignment sentinel cycle and ddhal32" {
 }
 
 test "ddraw mipmap internal locks late alloc and dsound help" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let buf = t_alloc()
         defer t_free(buf)
         let mock = std.sync.Shared.new_mutex(MockGfx3State { lock_retry_left: 2u32 })

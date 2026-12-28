@@ -8,7 +8,7 @@ namespace win32_fmod_openal_ext
 // FMOD Studio — Utility & System
 // ---------------------------------------------------------------------------
 
-pub fn fmod_studio_parse_id(idstring_va: u64, id_out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn fmod_studio_parse_id(idstring_va: u64, id_out: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if idstring_va == 0u64 || id_out == 0u64 || !guest_span_ok(id_out, FMOD_GUID_SIZE) {
         return FMOD_ERR_INVALID_PARAM
     }
@@ -22,7 +22,7 @@ pub fn fmod_studio_system_create(
     mut st: FmodOpenAlExtState,
     system_out: u64,
     _header_version: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, FmodOpenAlExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, FmodOpenAlExtHost, win32_rt_base.GuestIo } {
     if system_out == 0u64 || !guest_span_ok(system_out, 8u64) {
         return FMOD_ERR_INVALID_PARAM
     }
@@ -122,7 +122,7 @@ pub fn fmod_studio_system_get_core_system(
     st: FmodOpenAlExtState,
     system: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out == 0u64 || !guest_span_ok(out, 8u64) { return FMOD_ERR_INVALID_PARAM }
     let .Some(s) = st.studios.get_view(system) else {
         let _ = guest_wr_u64(out, 0u64)
@@ -138,7 +138,7 @@ pub fn fmod_studio_system_load_bank_file(
     filename_va: u64,
     _flags: u32,
     bank_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, FmodOpenAlExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, FmodOpenAlExtHost, win32_rt_base.GuestIo } {
     guest_wr_opt_u64(bank_out, 0u64)
     if !st.studios.contains(system) { return FMOD_ERR_INVALID_HANDLE }
     if filename_va == 0u64 || bank_out == 0u64 || !guest_span_ok(bank_out, 8u64) {
@@ -167,7 +167,7 @@ pub fn fmod_studio_system_load_bank_memory(
     mode: u32,
     _flags: u32,
     bank_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, FmodOpenAlExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, FmodOpenAlExtHost, win32_rt_base.GuestIo } {
     guest_wr_opt_u64(bank_out, 0u64)
     if !st.studios.contains(system) { return FMOD_ERR_INVALID_HANDLE }
     if buffer_va == 0u64 || length <= 0 || bank_out == 0u64 || !guest_span_ok(bank_out, 8u64) {
@@ -212,7 +212,7 @@ pub fn fmod_studio_system_get_bank(
     system: u64,
     path_va: u64,
     bank_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_wr_opt_u64(bank_out, 0u64)
     let .Some(s) = st.studios.get_view(system) else { return FMOD_ERR_INVALID_HANDLE }
     if path_va == 0u64 || bank_out == 0u64 || !guest_span_ok(bank_out, 8u64) { return FMOD_ERR_INVALID_PARAM }
@@ -238,7 +238,7 @@ pub fn fmod_studio_system_get_bank_by_id(
     system: u64,
     id_va: u64,
     bank_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_wr_opt_u64(bank_out, 0u64)
     let .Some(s) = st.studios.get_view(system) else { return FMOD_ERR_INVALID_HANDLE }
     let .Some(guid) = guest_rd_guid(id_va) else { return FMOD_ERR_INVALID_PARAM }
@@ -248,7 +248,7 @@ pub fn fmod_studio_system_get_bank_by_id(
     FMOD_OK
 }
 
-pub fn fmod_studio_system_get_bank_count(st: FmodOpenAlExtState, system: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn fmod_studio_system_get_bank_count(st: FmodOpenAlExtState, system: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out == 0u64 || !guest_span_ok(out, 4u64) { return FMOD_ERR_INVALID_PARAM }
     let .Some(s) = st.studios.get_view(system) else { return FMOD_ERR_INVALID_HANDLE }
     let _ = guest_wr_i32(out, low_u32(s.banks.len()).cast_signed())
@@ -261,7 +261,7 @@ pub fn fmod_studio_system_get_bank_list(
     array_out: u64,
     capacity: i32,
     count_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(s) = st.studios.get_view(system) else { return FMOD_ERR_INVALID_HANDLE }
     write_handle_list(s.bank_order.view_of(), array_out, capacity, count_out)
 }
@@ -271,7 +271,7 @@ pub fn fmod_studio_system_get_event(
     system: u64,
     path_va: u64,
     event_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_wr_opt_u64(event_out, 0u64)
     let .Some(s) = st.studios.get_view(system) else { return FMOD_ERR_INVALID_HANDLE }
     if path_va == 0u64 || event_out == 0u64 || !guest_span_ok(event_out, 8u64) { return FMOD_ERR_INVALID_PARAM }
@@ -297,7 +297,7 @@ pub fn fmod_studio_system_get_event_by_id(
     system: u64,
     id_va: u64,
     event_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_wr_opt_u64(event_out, 0u64)
     let .Some(s) = st.studios.get_view(system) else { return FMOD_ERR_INVALID_HANDLE }
     let .Some(guid) = guest_rd_guid(id_va) else { return FMOD_ERR_INVALID_PARAM }
@@ -312,7 +312,7 @@ pub fn fmod_studio_system_get_bus(
     system: u64,
     path_va: u64,
     bus_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_wr_opt_u64(bus_out, 0u64)
     let .Some(s) = st.studios.get_view(system) else { return FMOD_ERR_INVALID_HANDLE }
     if path_va == 0u64 || bus_out == 0u64 || !guest_span_ok(bus_out, 8u64) { return FMOD_ERR_INVALID_PARAM }
@@ -342,7 +342,7 @@ pub fn fmod_studio_system_get_bus_by_id(
     system: u64,
     id_va: u64,
     bus_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_wr_opt_u64(bus_out, 0u64)
     let .Some(s) = st.studios.get_view(system) else { return FMOD_ERR_INVALID_HANDLE }
     let .Some(guid) = guest_rd_guid(id_va) else { return FMOD_ERR_INVALID_PARAM }
@@ -357,7 +357,7 @@ pub fn fmod_studio_system_get_vca(
     system: u64,
     path_va: u64,
     vca_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_wr_opt_u64(vca_out, 0u64)
     let .Some(s) = st.studios.get_view(system) else { return FMOD_ERR_INVALID_HANDLE }
     if path_va == 0u64 || vca_out == 0u64 || !guest_span_ok(vca_out, 8u64) { return FMOD_ERR_INVALID_PARAM }
@@ -383,7 +383,7 @@ pub fn fmod_studio_system_get_vca_by_id(
     system: u64,
     id_va: u64,
     vca_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_wr_opt_u64(vca_out, 0u64)
     let .Some(s) = st.studios.get_view(system) else { return FMOD_ERR_INVALID_HANDLE }
     let .Some(guid) = guest_rd_guid(id_va) else { return FMOD_ERR_INVALID_PARAM }
@@ -398,7 +398,7 @@ pub fn fmod_studio_system_lookup_id(
     system: u64,
     path_va: u64,
     id_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if path_va == 0u64 || id_out == 0u64 || !guest_span_ok(id_out, FMOD_GUID_SIZE) {
         return FMOD_ERR_INVALID_PARAM
     }
@@ -416,7 +416,7 @@ pub fn fmod_studio_system_lookup_path(
     path_out: u64,
     size: i32,
     retrieved_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(s) = st.studios.get_view(system) else { return FMOD_ERR_INVALID_HANDLE }
     let .Some(guid) = guest_rd_guid(id_va) else { return FMOD_ERR_INVALID_PARAM }
     let .Some(p) = s.guid_to_path.get_cloned(guid) else { return FMOD_ERR_EVENT_NOTFOUND }
@@ -431,7 +431,7 @@ pub fn fmod_studio_system_set_num_listeners(mut st: FmodOpenAlExtState, system: 
     FMOD_OK
 }
 
-pub fn fmod_studio_system_get_num_listeners(st: FmodOpenAlExtState, system: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn fmod_studio_system_get_num_listeners(st: FmodOpenAlExtState, system: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out == 0u64 || !guest_span_ok(out, 4u64) { return FMOD_ERR_INVALID_PARAM }
     let .Some(s) = st.studios.get_view(system) else { return FMOD_ERR_INVALID_HANDLE }
     let _ = guest_wr_i32(out, low_u32(s.num_listeners).cast_signed())
@@ -444,7 +444,7 @@ pub fn fmod_studio_system_set_listener_attributes(
     listener: i32,
     attrs_va: u64,
     atten_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !st.studios.contains(system) { return FMOD_ERR_INVALID_HANDLE }
     let .Some(attrs) = guest_rd_3d_attrs(attrs_va) else { return FMOD_ERR_INVALID_PARAM }
     let atten_opt: Option<Vec3> = if atten_va != 0u64 { guest_rd_vec3(atten_va) } else { .None }
@@ -481,7 +481,7 @@ pub fn fmod_studio_system_get_listener_attributes(
     listener: i32,
     attrs_out: u64,
     atten_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(s) = st.studios.get_view(system) else { return FMOD_ERR_INVALID_HANDLE }
     if listener < 0 || listener.cast_unsigned().to_u64() >= s.num_listeners {
         return FMOD_ERR_INVALID_PARAM
@@ -518,7 +518,7 @@ pub fn fmod_studio_system_get_listener_weight(
     system: u64,
     listener: i32,
     weight_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if weight_out == 0u64 || !guest_span_ok(weight_out, 4u64) { return FMOD_ERR_INVALID_PARAM }
     let .Some(s) = st.studios.get_view(system) else { return FMOD_ERR_INVALID_HANDLE }
     if listener < 0 || listener.cast_unsigned().to_u64() >= s.num_listeners {
@@ -534,7 +534,7 @@ pub fn fmod_studio_system_set_param_by_name(
     name_va: u64,
     value: f32,
     _ignoreseekspeed: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if name_va == 0u64 { return FMOD_ERR_INVALID_PARAM }
     if !std.f32.is_finite(value) { return FMOD_ERR_INVALID_FLOAT }
     let .Some(raw) = guest_rd_cstr_opt(name_va) else { return FMOD_ERR_INVALID_PARAM }
@@ -556,7 +556,7 @@ pub fn fmod_studio_system_get_param_by_name(
     name_va: u64,
     val_out: u64,
     final_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if name_va == 0u64 { return FMOD_ERR_INVALID_PARAM }
     let .Some(s) = st.studios.get_view(system) else { return FMOD_ERR_INVALID_HANDLE }
     let .Some(raw) = guest_rd_cstr_opt(name_va) else { return FMOD_ERR_INVALID_PARAM }
@@ -597,7 +597,7 @@ pub fn fmod_studio_system_get_param_by_id(
     id_raw: u64,
     val_out: u64,
     final_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(s) = st.studios.get_view(system) else { return FMOD_ERR_INVALID_HANDLE }
     let pid = FmodStudioParameterId.from_u64(id_raw)
     let .Some(key) = s.global_param_id_to_key.get_cloned(pid) else { return FMOD_ERR_EVENT_NOTFOUND }
@@ -612,7 +612,7 @@ pub fn fmod_studio_system_get_param_desc_by_name(
     system: u64,
     name_va: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if name_va == 0u64 || out == 0u64 || !guest_span_ok(out, FMOD_PARAM_DESC_SIZE) {
         return FMOD_ERR_INVALID_PARAM
     }
@@ -634,7 +634,7 @@ pub fn fmod_studio_system_get_param_desc_by_id(
     system: u64,
     id_raw: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out == 0u64 || !guest_span_ok(out, FMOD_PARAM_DESC_SIZE) { return FMOD_ERR_INVALID_PARAM }
     let pid = FmodStudioParameterId.from_u64(id_raw)
     let def_opt: Option<StudioParameterDef> = match st.studios.get_view(system) {
@@ -651,7 +651,7 @@ pub fn fmod_studio_system_get_param_desc_by_id(
     if guest_wr_param_desc(mut st, out, def) { FMOD_OK } else { FMOD_ERR_MEMORY }
 }
 
-pub fn fmod_studio_system_get_param_desc_count(st: FmodOpenAlExtState, system: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn fmod_studio_system_get_param_desc_count(st: FmodOpenAlExtState, system: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out == 0u64 || !guest_span_ok(out, 4u64) { return FMOD_ERR_INVALID_PARAM }
     let .Some(s) = st.studios.get_view(system) else { return FMOD_ERR_INVALID_HANDLE }
     let _ = guest_wr_i32(out, low_u32(s.global_param_defs.len()).cast_signed())
@@ -670,7 +670,7 @@ pub fn fmod_studio_bank_is_valid(st: FmodOpenAlExtState, bank: u64) -> i32 {
     }
 }
 
-pub fn fmod_studio_bank_get_id(st: FmodOpenAlExtState, bank: u64, id_out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn fmod_studio_bank_get_id(st: FmodOpenAlExtState, bank: u64, id_out: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if id_out == 0u64 || !guest_span_ok(id_out, FMOD_GUID_SIZE) { return FMOD_ERR_INVALID_PARAM }
     let .Some(sid) = st.bank_to_studio.get_cloned(bank) else { return FMOD_ERR_INVALID_HANDLE }
     let .Some(s) = st.studios.get_view(sid) else { return FMOD_ERR_INVALID_HANDLE }
@@ -685,7 +685,7 @@ pub fn fmod_studio_bank_get_path(
     path_out: u64,
     size: i32,
     retrieved_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(sid) = st.bank_to_studio.get_cloned(bank) else { return FMOD_ERR_INVALID_HANDLE }
     let .Some(s) = st.studios.get_view(sid) else { return FMOD_ERR_INVALID_HANDLE }
     let .Some(b) = s.banks.get_view(bank) else { return FMOD_ERR_INVALID_HANDLE }
@@ -726,7 +726,7 @@ pub fn fmod_studio_bank_unload_sample_data(mut st: FmodOpenAlExtState, bank: u64
     bank_set_sample_state(mut st, bank, FMOD_STUDIO_LOADING_STATE_UNLOADED)
 }
 
-pub fn fmod_studio_bank_get_loading_state(st: FmodOpenAlExtState, bank: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn fmod_studio_bank_get_loading_state(st: FmodOpenAlExtState, bank: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out == 0u64 || !guest_span_ok(out, 4u64) { return FMOD_ERR_INVALID_PARAM }
     let .Some(sid) = st.bank_to_studio.get_cloned(bank) else { return FMOD_ERR_INVALID_HANDLE }
     let .Some(s) = st.studios.get_view(sid) else { return FMOD_ERR_INVALID_HANDLE }
@@ -735,7 +735,7 @@ pub fn fmod_studio_bank_get_loading_state(st: FmodOpenAlExtState, bank: u64, out
     FMOD_OK
 }
 
-pub fn fmod_studio_bank_get_sample_loading_state(st: FmodOpenAlExtState, bank: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn fmod_studio_bank_get_sample_loading_state(st: FmodOpenAlExtState, bank: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out == 0u64 || !guest_span_ok(out, 4u64) { return FMOD_ERR_INVALID_PARAM }
     let .Some(sid) = st.bank_to_studio.get_cloned(bank) else { return FMOD_ERR_INVALID_HANDLE }
     let .Some(s) = st.studios.get_view(sid) else { return FMOD_ERR_INVALID_HANDLE }
@@ -744,7 +744,7 @@ pub fn fmod_studio_bank_get_sample_loading_state(st: FmodOpenAlExtState, bank: u
     FMOD_OK
 }
 
-pub fn fmod_studio_bank_get_string_count(st: FmodOpenAlExtState, bank: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn fmod_studio_bank_get_string_count(st: FmodOpenAlExtState, bank: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out == 0u64 || !guest_span_ok(out, 4u64) { return FMOD_ERR_INVALID_PARAM }
     let .Some(sid) = st.bank_to_studio.get_cloned(bank) else { return FMOD_ERR_INVALID_HANDLE }
     let .Some(s) = st.studios.get_view(sid) else { return FMOD_ERR_INVALID_HANDLE }
@@ -761,7 +761,7 @@ pub fn fmod_studio_bank_get_string_info(
     path_out: u64,
     size: i32,
     retrieved_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if index < 0 { return FMOD_ERR_INVALID_PARAM }
     let .Some(sid) = st.bank_to_studio.get_cloned(bank) else { return FMOD_ERR_INVALID_HANDLE }
     let .Some(s) = st.studios.get_view(sid) else { return FMOD_ERR_INVALID_HANDLE }
@@ -773,7 +773,7 @@ pub fn fmod_studio_bank_get_string_info(
     write_studio_path(b.strings[idx].path, path_out, size, retrieved_out)
 }
 
-pub fn fmod_studio_bank_get_event_count(st: FmodOpenAlExtState, bank: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn fmod_studio_bank_get_event_count(st: FmodOpenAlExtState, bank: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out == 0u64 || !guest_span_ok(out, 4u64) { return FMOD_ERR_INVALID_PARAM }
     let .Some(sid) = st.bank_to_studio.get_cloned(bank) else { return FMOD_ERR_INVALID_HANDLE }
     let .Some(s) = st.studios.get_view(sid) else { return FMOD_ERR_INVALID_HANDLE }
@@ -788,14 +788,14 @@ pub fn fmod_studio_bank_get_event_list(
     array_out: u64,
     capacity: i32,
     count_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(sid) = st.bank_to_studio.get_cloned(bank) else { return FMOD_ERR_INVALID_HANDLE }
     let .Some(s) = st.studios.get_view(sid) else { return FMOD_ERR_INVALID_HANDLE }
     let .Some(b) = s.banks.get_view(bank) else { return FMOD_ERR_INVALID_HANDLE }
     write_handle_list(b.event_handles.view_of(), array_out, capacity, count_out)
 }
 
-pub fn fmod_studio_bank_get_bus_count(st: FmodOpenAlExtState, bank: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn fmod_studio_bank_get_bus_count(st: FmodOpenAlExtState, bank: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out == 0u64 || !guest_span_ok(out, 4u64) { return FMOD_ERR_INVALID_PARAM }
     let .Some(sid) = st.bank_to_studio.get_cloned(bank) else { return FMOD_ERR_INVALID_HANDLE }
     let .Some(s) = st.studios.get_view(sid) else { return FMOD_ERR_INVALID_HANDLE }
@@ -810,14 +810,14 @@ pub fn fmod_studio_bank_get_bus_list(
     array_out: u64,
     capacity: i32,
     count_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(sid) = st.bank_to_studio.get_cloned(bank) else { return FMOD_ERR_INVALID_HANDLE }
     let .Some(s) = st.studios.get_view(sid) else { return FMOD_ERR_INVALID_HANDLE }
     let .Some(b) = s.banks.get_view(bank) else { return FMOD_ERR_INVALID_HANDLE }
     write_handle_list(b.bus_handles.view_of(), array_out, capacity, count_out)
 }
 
-pub fn fmod_studio_bank_get_vca_count(st: FmodOpenAlExtState, bank: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn fmod_studio_bank_get_vca_count(st: FmodOpenAlExtState, bank: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out == 0u64 || !guest_span_ok(out, 4u64) { return FMOD_ERR_INVALID_PARAM }
     let .Some(sid) = st.bank_to_studio.get_cloned(bank) else { return FMOD_ERR_INVALID_HANDLE }
     let .Some(s) = st.studios.get_view(sid) else { return FMOD_ERR_INVALID_HANDLE }
@@ -832,7 +832,7 @@ pub fn fmod_studio_bank_get_vca_list(
     array_out: u64,
     capacity: i32,
     count_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(sid) = st.bank_to_studio.get_cloned(bank) else { return FMOD_ERR_INVALID_HANDLE }
     let .Some(s) = st.studios.get_view(sid) else { return FMOD_ERR_INVALID_HANDLE }
     let .Some(b) = s.banks.get_view(bank) else { return FMOD_ERR_INVALID_HANDLE }

@@ -212,178 +212,153 @@ pub fn spans_overlap(a: u64, a_len: u64, b: u64, b_len: u64) -> bool {
     a < b_end && b < a_end
 }
 
-pub fn is_readable(addr: u64, len: u64) -> bool needs { AudioDm2Host } {
+pub fn is_readable(addr: u64, len: u64) -> bool needs { AudioDm2Host, win32_rt_base.GuestIo } {
     if len == 0u64 { return true }
-    addr != 0u64 && is_valid_span(addr, len) && AudioDm2Host.is_accessible(addr, len, false)
+    addr != 0u64
+        && is_valid_span(addr, len)
+        && AudioDm2Host.is_accessible(addr, len, false)
+        && win32_rt_base.GuestIo.probe(addr, len, false)
 }
 
-pub fn is_writable(addr: u64, len: u64) -> bool needs { AudioDm2Host } {
+pub fn is_writable(addr: u64, len: u64) -> bool needs { AudioDm2Host, win32_rt_base.GuestIo } {
     if len == 0u64 { return true }
-    addr != 0u64 && is_valid_span(addr, len) && AudioDm2Host.is_accessible(addr, len, true)
+    addr != 0u64
+        && is_valid_span(addr, len)
+        && AudioDm2Host.is_accessible(addr, len, true)
+        && win32_rt_base.GuestIo.probe(addr, len, true)
 }
 
 // ---------------------------------------------------------------------------
-// Unaligned-safe `port_guest_mem` reads & writes
+// Unaligned-safe `GuestIo` reads & writes
 // ---------------------------------------------------------------------------
 
-pub fn guest_rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
-    if addr == 0u64 { return .None }
-    (try port_guest_mem.rd_u8(addr)).ok()
+pub fn guest_rd_u8(addr: u64) -> Option<u8> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u8_io(addr)
 }
 
-pub fn guest_rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
-    if addr == 0u64 { return .None }
-    (try port_guest_mem.rd_u16(addr)).ok()
+pub fn guest_rd_u16(addr: u64) -> Option<u16> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u16_io(addr)
 }
 
-pub fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
-    if addr == 0u64 { return .None }
-    (try port_guest_mem.rd_u32(addr)).ok()
+pub fn guest_rd_u32(addr: u64) -> Option<u32> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u32_io(addr)
 }
 
-pub fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
-    if addr == 0u64 { return .None }
-    (try port_guest_mem.rd_u64(addr)).ok()
+pub fn guest_rd_u64(addr: u64) -> Option<u64> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u64_io(addr)
 }
 
-pub fn guest_rd_i32(addr: u64) -> Option<i32> needs { port_guest_mem.GuestMemSys } {
+pub fn guest_rd_i32(addr: u64) -> Option<i32> needs { win32_rt_base.GuestIo } {
     let .Some(v) = guest_rd_u32(addr) else { return .None }
     .Some(v.cast_signed())
 }
 
-pub fn guest_rd_i64(addr: u64) -> Option<i64> needs { port_guest_mem.GuestMemSys } {
+pub fn guest_rd_i64(addr: u64) -> Option<i64> needs { win32_rt_base.GuestIo } {
     let .Some(v) = guest_rd_u64(addr) else { return .None }
     .Some(u64_to_i64(v))
 }
 
-pub fn guest_rd_f32(addr: u64) -> Option<f32> needs { port_guest_mem.GuestMemSys } {
-    if addr == 0u64 { return .None }
-    (try port_guest_mem.rd_f32(addr)).ok()
+pub fn guest_rd_f32(addr: u64) -> Option<f32> needs { win32_rt_base.GuestIo } {
+    let .Some(v) = win32_rt_base.rd_u32_io(addr) else { return .None }
+    .Some(std.f32.from_bits(v))
 }
 
-pub fn guest_rd_f64(addr: u64) -> Option<f64> needs { port_guest_mem.GuestMemSys } {
-    if addr == 0u64 { return .None }
-    (try port_guest_mem.rd_f64(addr)).ok()
+pub fn guest_rd_f64(addr: u64) -> Option<f64> needs { win32_rt_base.GuestIo } {
+    let .Some(v) = win32_rt_base.rd_u64_io(addr) else { return .None }
+    .Some(std.f64.from_bits(v))
 }
 
-pub fn guest_wr_u8(addr: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
-    if addr == 0u64 { return false }
-    (try port_guest_mem.wr_u8(addr, v)).is_ok()
+pub fn guest_wr_u8(addr: u64, v: u8) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u8_io(addr, v)
 }
 
-pub fn guest_wr_u16(addr: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
-    if addr == 0u64 { return false }
-    (try port_guest_mem.wr_u16(addr, v)).is_ok()
+pub fn guest_wr_u16(addr: u64, v: u16) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u16_io(addr, v)
 }
 
-pub fn guest_wr_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
-    if addr == 0u64 { return false }
-    (try port_guest_mem.wr_u32(addr, v)).is_ok()
+pub fn guest_wr_u32(addr: u64, v: u32) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u32_io(addr, v)
 }
 
-pub fn guest_wr_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
-    if addr == 0u64 { return false }
-    (try port_guest_mem.wr_u64(addr, v)).is_ok()
+pub fn guest_wr_u64(addr: u64, v: u64) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u64_io(addr, v)
 }
 
-pub fn guest_wr_i16(addr: u64, v: i16) -> bool needs { port_guest_mem.GuestMemSys } {
+pub fn guest_wr_i16(addr: u64, v: i16) -> bool needs { win32_rt_base.GuestIo } {
     guest_wr_u16(addr, i16_to_u16(v))
 }
 
-pub fn guest_wr_i32(addr: u64, v: i32) -> bool needs { port_guest_mem.GuestMemSys } {
+pub fn guest_wr_i32(addr: u64, v: i32) -> bool needs { win32_rt_base.GuestIo } {
     guest_wr_u32(addr, v.cast_unsigned())
 }
 
-pub fn guest_wr_i64(addr: u64, v: i64) -> bool needs { port_guest_mem.GuestMemSys } {
+pub fn guest_wr_i64(addr: u64, v: i64) -> bool needs { win32_rt_base.GuestIo } {
     guest_wr_u64(addr, i64_to_u64(v))
 }
 
-pub fn guest_wr_f32(addr: u64, v: f32) -> bool needs { port_guest_mem.GuestMemSys } {
-    if addr == 0u64 { return false }
-    (try port_guest_mem.wr_f32(addr, v)).is_ok()
+pub fn guest_wr_f32(addr: u64, v: f32) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u32_io(addr, std.f32.to_bits(v))
 }
 
-pub fn guest_wr_f64(addr: u64, v: f64) -> bool needs { port_guest_mem.GuestMemSys } {
-    if addr == 0u64 { return false }
-    (try port_guest_mem.wr_f64(addr, v)).is_ok()
+pub fn guest_wr_f64(addr: u64, v: f64) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u64_io(addr, std.f64.to_bits(v))
 }
 
-pub fn guest_zero(addr: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+pub fn guest_zero(addr: u64, len: u64) -> bool needs { win32_rt_base.GuestIo } {
     if len == 0u64 { return true }
     if addr == 0u64 || !is_valid_span(addr, len) { return false }
-    (try port_guest_mem.zero(addr, len)).is_ok()
+    win32_rt_base.zero_io(addr, len)
 }
 
-pub fn guest_write_null_out(ppv: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+pub fn guest_write_null_out(ppv: u64) -> bool needs { win32_rt_base.GuestIo } {
     guest_wr_u64(ppv, 0u64)
 }
 
-pub fn safe_guest_rd_u8(addr: u64) -> Option<u8> needs { AudioDm2Host } {
-    if addr == 0u64 || checked_add64(addr, 1u64).is_none() { return .None }
-    let b: [u8; 1] = [0u8; 1]
-    if !AudioDm2Host.read_guest(addr, mut b) { return .None }
-    .Some(b[0])
+pub fn safe_guest_rd_u8(addr: u64) -> Option<u8> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u8_io(addr)
 }
 
-pub fn safe_guest_rd_u16(addr: u64) -> Option<u16> needs { AudioDm2Host } {
-    if addr == 0u64 || checked_add64(addr, 2u64).is_none() { return .None }
-    let b: [u8; 2] = [0u8; 2]
-    if !AudioDm2Host.read_guest(addr, mut b) { return .None }
-    .Some(std.bytes.load_u16_le(b, 0u64))
+pub fn safe_guest_rd_u16(addr: u64) -> Option<u16> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u16_io(addr)
 }
 
-pub fn safe_guest_rd_u32(addr: u64) -> Option<u32> needs { AudioDm2Host } {
-    if addr == 0u64 || checked_add64(addr, 4u64).is_none() { return .None }
-    let b: [u8; 4] = [0u8; 4]
-    if !AudioDm2Host.read_guest(addr, mut b) { return .None }
-    .Some(std.bytes.load_u32_le(b, 0u64))
+pub fn safe_guest_rd_u32(addr: u64) -> Option<u32> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u32_io(addr)
 }
 
-pub fn safe_guest_rd_u64(addr: u64) -> Option<u64> needs { AudioDm2Host } {
-    if addr == 0u64 || checked_add64(addr, 8u64).is_none() { return .None }
-    let b: [u8; 8] = [0u8; 8]
-    if !AudioDm2Host.read_guest(addr, mut b) { return .None }
-    .Some(std.bytes.load_u64_le(b, 0u64))
+pub fn safe_guest_rd_u64(addr: u64) -> Option<u64> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u64_io(addr)
 }
 
-pub fn safe_guest_wr_u32(addr: u64, v: u32) -> bool needs { AudioDm2Host } {
-    if addr == 0u64 || checked_add64(addr, 4u64).is_none() { return false }
-    let b: [u8; 4] = [0u8; 4]
-    std.bytes.store_u32_le_slice(mut b, 0u64, v)
-    AudioDm2Host.write_guest(addr, b)
+pub fn safe_guest_wr_u32(addr: u64, v: u32) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u32_io(addr, v)
 }
 
-pub fn safe_guest_wr_u64(addr: u64, v: u64) -> bool needs { AudioDm2Host } {
-    if addr == 0u64 || checked_add64(addr, 8u64).is_none() { return false }
-    let b: [u8; 8] = [0u8; 8]
-    std.bytes.store_u64_le_slice(mut b, 0u64, v)
-    AudioDm2Host.write_guest(addr, b)
+pub fn safe_guest_wr_u64(addr: u64, v: u64) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u64_io(addr, v)
 }
 
-pub fn guest_read_vec(addr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+pub fn guest_read_vec(addr: u64, len: u64) -> Option<Vec<u8>> needs { AudioDm2Host, win32_rt_base.GuestIo } {
     if len == 0u64 { return .Some([]) }
     if !is_readable(addr, len) { return .None }
-    let buf: Vec<u8> = Vec.with_capacity(len)
-    buf.resize_u8(len, 0u8)
-    if !AudioDm2Host.read_guest(addr, mut buf) { return .None }
-    .Some(move buf)
+    win32_rt_base.read_bytes_io(addr, len)
 }
 
-pub fn guest_write_bytes(addr: u64, data: [u8]) -> bool needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+pub fn guest_write_bytes(addr: u64, data: [u8]) -> bool needs { AudioDm2Host, win32_rt_base.GuestIo } {
     let len = data.len()
     if len == 0u64 { return true }
     if !is_writable(addr, len) { return false }
-    AudioDm2Host.write_guest(addr, data)
+    win32_rt_base.write_bytes_io(addr, data)
 }
 
-pub fn guest_read_guid(addr: u64) -> Option<port_bytes.Guid> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+pub fn guest_read_guid(addr: u64) -> Option<port_bytes.Guid> needs { AudioDm2Host, win32_rt_base.GuestIo } {
     if !is_readable(addr, 16u64) { return .None }
     let raw: [u8; 16] = [0u8; 16]
-    if !AudioDm2Host.read_guest(addr, mut raw) { return .None }
+    if !win32_rt_base.GuestIo.read_into(addr, mut raw) { return .None }
     .Some(port_bytes.Guid.from_le_bytes(raw))
 }
 
-pub fn guest_write_guid(addr: u64, g: port_bytes.Guid) -> bool needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+pub fn guest_write_guid(addr: u64, g: port_bytes.Guid) -> bool needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     let raw = g.to_le_bytes()
     guest_write_bytes(addr, raw)
 }
@@ -576,7 +551,7 @@ pub fn read_cstr_slice(b: [u8], off: u64) -> str {
 pub fn guest_read_ansi_bytes(
     addr: u64,
     max_len: u64,
-) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     if addr == 0u64 { return .None }
     let out: Vec<u8> = []
     for i in 0u64..max_len {
@@ -592,7 +567,7 @@ pub fn guest_read_ansi_bytes(
 pub fn guest_read_cstr_lossy(
     addr: u64,
     max_len: u64,
-) -> Option<str> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> Option<str> needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     let .Some(bytes) = guest_read_ansi_bytes(addr, max_len) else { return .None }
     .Some(bytes_to_str_utf8_or_lossy(bytes.view_of()))
 }
@@ -603,7 +578,7 @@ pub fn guest_read_cstr_lossy(
 pub fn guest_read_wide_units(
     addr: u64,
     max_chars: u64,
-) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     if addr == 0u64 { return .Err(ERROR_NOACCESS) }
     let out: Vec<u16> = []
     for i in 0u64..max_chars {
@@ -619,7 +594,7 @@ pub fn guest_read_wide_units(
 pub fn guest_read_wstr_opt(
     addr: u64,
     max_chars: u64,
-) -> Option<str> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> Option<str> needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     if addr == 0u64 { return .None }
     let out: Vec<u16> = []
     for i in 0u64..max_chars {
@@ -636,7 +611,7 @@ pub fn guest_write_wstr(
     dst: u64,
     cap_chars: u64,
     s: str,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if dst == 0u64 || cap_chars == 0u64 { return E_POINTER }
     let units = str_to_utf16(s)
     let max_copy = cap_chars - 1u64
@@ -754,7 +729,7 @@ priv fn is_ws_u16(u: u16) -> bool {
 pub fn co_alloc_bytes(
     mut st: AudioDm2State,
     data: [u8],
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     let alloc_len = if data.is_empty() { 1u64 } else { data.len() }
     let ptr: u64 = match AudioDm2Host.co_task_mem_alloc(alloc_len) {
         .Handled(p) => p
@@ -776,7 +751,7 @@ pub fn co_alloc_bytes(
 pub fn co_alloc_wide_z(
     mut st: AudioDm2State,
     units: [u16],
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     let .Some(count1) = checked_add64(units.len(), 1u64) else { return .Err(E_OUTOFMEMORY) }
     let .Some(bytes) = checked_mul64(count1, 2u64) else { return .Err(E_OUTOFMEMORY) }
     let buf: Vec<u8> = Vec.with_capacity(bytes)
@@ -804,7 +779,7 @@ priv const MAX_COM_CALL_DEPTH: u32 = 16u32
 pub fn validate_external_com_method(
     obj_va: u64,
     slot: u32,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     if obj_va == 0u64 || !is_readable(obj_va, 8u64) { return .Err(E_POINTER) }
     let .Some(vtbl) = safe_guest_rd_u64(obj_va) else { return .Err(E_POINTER) }
     if vtbl == 0u64 { return .Err(E_POINTER) }
@@ -824,7 +799,7 @@ pub fn invoke_com_slot(
     obj_va: u64,
     slot: u32,
     extra_args: [u64],
-) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     if obj_va == 0u64 { return hr_to_rax(E_POINTER) }
     if st.com_call_depth >= MAX_COM_CALL_DEPTH { return hr_to_rax(E_FAIL) }
     st.com_call_depth += 1u32
@@ -867,12 +842,12 @@ pub fn invoke_com_slot(
     res
 }
 
-pub fn safe_com_addref(mut st: AudioDm2State, obj_va: u64) needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+pub fn safe_com_addref(mut st: AudioDm2State, obj_va: u64) needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     if obj_va == 0u64 { return }
     let _ = invoke_com_slot(mut st, obj_va, 1u32, [])
 }
 
-pub fn safe_com_release(mut st: AudioDm2State, obj_va: u64) needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+pub fn safe_com_release(mut st: AudioDm2State, obj_va: u64) needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     if obj_va == 0u64 { return }
     let _ = invoke_com_slot(mut st, obj_va, 2u32, [])
 }
@@ -881,7 +856,7 @@ pub fn safe_com_qi(
     mut st: AudioDm2State,
     obj_va: u64,
     iid: port_bytes.Guid,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     if obj_va == 0u64 { return .Err(E_POINTER) }
     let scratch = heap_alloc_zero(mut st, 24u64)
     if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
@@ -901,7 +876,7 @@ pub fn com_call_qi_ptrs(
     obj_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     low_u32(invoke_com_slot(mut st, obj_va, 0u32, [riid_va, ppv_va])).cast_signed()
 }
 

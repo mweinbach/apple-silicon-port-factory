@@ -19,7 +19,7 @@ pub fn Win64Args.stack_arg(a: Win64Args, k: u64) -> u64 needs { port_guest_mem.G
     let .Some(off) = checked_mul_u64(k, 8u64) else { return 0u64 }
     let .Some(disp) = checked_add_u64(WIN64_STACK_ARG_OFFSET, off) else { return 0u64 }
     let .Some(addr) = checked_add_u64(a.rsp, disp) else { return 0u64 }
-    guest_rd_u64(addr) ?? 0u64
+    (try port_guest_mem.rd_u64(addr)).ok() ?? 0u64
 }
 
 pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
@@ -75,7 +75,7 @@ priv fn com_dispatch_by_kind(
     kind: u32,
     slot: u64,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     if st.call_depth >= MAX_CALL_DEPTH { return .Some(ret_hr(win32_abi_core.E_FAIL)) }
     st.call_depth += 1u32
     let res = match kind {
@@ -117,7 +117,7 @@ priv fn com_dispatch_local(
     face_va: u64,
     slot: u64,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     let fe = com_lookup_face(st, face_va)?
     com_dispatch_by_kind(mut st, fe.kind, slot, a)
 }
@@ -130,7 +130,7 @@ priv fn dispatch_band_0(
     mut st: Gfx1State,
     id: u32,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     match id {
         // d3dim.dll (0..13)
         0u32 => { d3dim_free(mut st, a.rcx); .Some(ret_void()) }
@@ -187,7 +187,7 @@ priv fn dispatch_band_1(
     mut st: Gfx1State,
     id: u32,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     match id {
         // dciman32.dll (46..56)
         46u32 => .Some(ret_i32(dci_set_clip_list(mut st, a.rcx, a.rdx)))
@@ -243,15 +243,25 @@ priv fn dispatch_band_1(
 // Public uniform dispatch entry points
 // ---------------------------------------------------------------------------
 
+pub fn dispatch_by_id_with_host_io(
+    mut st: Gfx1State,
+    id: u32,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
+    if st.destroyed { return .None }
+    if id < 46u32 { return dispatch_band_0(mut st, id, a) }
+    if id < 91u32 { return dispatch_band_1(mut st, id, a) }
+    .None
+}
+
 pub fn dispatch_by_id_with_host(
     mut st: Gfx1State,
     id: u32,
     a: Win64Args,
 ) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Gfx1Host } {
-    if st.destroyed { return .None }
-    if id < 46u32 { return dispatch_band_0(mut st, id, a) }
-    if id < 91u32 { return dispatch_band_1(mut st, id, a) }
-    .None
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut st, id, a)
+    }
 }
 
 pub fn dispatch_by_id(
@@ -264,16 +274,16 @@ pub fn dispatch_by_id(
     }
 }
 
-pub fn dispatch_va_at_with_host(
+pub fn dispatch_va_at_with_host_io(
     mut st: Gfx1State,
     base: u64,
     stride: u64,
     va: u64,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     if st.destroyed { return .None }
     if export_id_from_va(base, stride, va) is .Some(id) {
-        return dispatch_by_id_with_host(mut st, id, a)
+        return dispatch_by_id_with_host_io(mut st, id, a)
     }
     if callback_id_from_va(base, stride, va) is .Some(cb_idx) {
         return dci_dispatch_callback(mut st, cb_idx, a)
@@ -282,6 +292,18 @@ pub fn dispatch_va_at_with_host(
         return com_dispatch_by_kind(mut st, kind, slot, a)
     }
     .None
+}
+
+pub fn dispatch_va_at_with_host(
+    mut st: Gfx1State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut st, base, stride, va, a)
+    }
 }
 
 pub fn dispatch_va_at(
@@ -296,12 +318,22 @@ pub fn dispatch_va_at(
     }
 }
 
+pub fn dispatch_va_with_host_io(
+    mut st: Gfx1State,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
+    dispatch_va_at_with_host_io(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
 pub fn dispatch_va_with_host(
     mut st: Gfx1State,
     va: u64,
     a: Win64Args,
 ) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Gfx1Host } {
-    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut st, va, a)
+    }
 }
 
 pub fn dispatch_va(

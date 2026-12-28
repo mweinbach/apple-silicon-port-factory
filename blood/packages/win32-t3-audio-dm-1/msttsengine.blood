@@ -40,7 +40,7 @@ pub fn mstts_dll_get_class_object(
     rclsid_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     write_null_out(ppv_va)
     let .Some(clsid) = guest_rd_guid(rclsid_va) else { return E_POINTER }
@@ -55,7 +55,7 @@ pub fn mstts_create_instance(
     mut st: AudioDm1State,
     iid: Guid,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host, win32_rt_base.GuestIo } {
     let .Some((id, _)) = com_alloc_obj(mut st, OBJ_TTS_ENGINE, [VTBL_IDX_TTS_ENGINE, VTBL_IDX_TTS_TOKEN]) else {
         return E_OUTOFMEMORY
     }
@@ -73,7 +73,7 @@ priv fn tts_eng_speak(
     pwfx_va: u64,
     frag_va: u64,
     site_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host, win32_rt_base.GuestIo } {
     let .Some((_, hdr)) = com_lookup(st, this_va) else { return E_INVALIDARG }
     if hdr.kind != OBJ_TTS_ENGINE || site_va == 0u64 { return E_INVALIDARG }
     if rguid_fmt_va != 0u64 {
@@ -173,7 +173,7 @@ priv fn tts_eng_get_output_format(
     p_target_wfx_va: u64,
     p_out_fmt_va: u64,
     pp_out_wfx_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host, win32_rt_base.GuestIo } {
     let .Some((_, hdr)) = com_lookup(st, this_va) else { return E_INVALIDARG }
     if hdr.kind != OBJ_TTS_ENGINE { return E_INVALIDARG }
     if p_out_fmt_va == 0u64 || pp_out_wfx_va == 0u64 { return E_POINTER }
@@ -218,7 +218,7 @@ pub fn dispatch_tts_engine(
     mut st: AudioDm1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host, win32_rt_base.GuestIo } {
     match slot {
         0u64 => hr_to_rax(com_qi_va(mut st, a.rcx, a.rdx, a.r8))
         1u64 => com_add_ref_va(mut st, a.rcx).to_u64()
@@ -234,7 +234,7 @@ pub fn dispatch_tts_token(
     mut st: AudioDm1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host, win32_rt_base.GuestIo } {
     match slot {
         0u64 => hr_to_rax(com_qi_va(mut st, a.rcx, a.rdx, a.r8))
         1u64 => com_add_ref_va(mut st, a.rcx).to_u64()

@@ -439,7 +439,7 @@ priv fn mci_break_text(mut state: WinmmExtState, id: u32, args: [str]) -> Result
     .Err(MCI_BAD_KEYWORD)
 }
 
-priv fn mci_sound_play(mut state: WinmmExtState, name: Option<str>, wait: bool) -> Result<MciReply, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+priv fn mci_sound_play(mut state: WinmmExtState, name: Option<str>, wait: bool) -> Result<MciReply, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     let mode = if wait { 0u32 } else { SND_ASYNC }
     let ok: u32 = match name {
         .Some(alias) => {
@@ -455,7 +455,7 @@ priv fn mci_sound_play(mut state: WinmmExtState, name: Option<str>, wait: bool) 
     .Ok(.Empty)
 }
 
-priv fn mci_sound_command(mut state: WinmmExtState, flags: u32, p: [u8], wide: bool, wait: bool) -> Result<MciReply, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+priv fn mci_sound_command(mut state: WinmmExtState, flags: u32, p: [u8], wide: bool, wait: bool) -> Result<MciReply, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     let name: Option<str> = if flags == 0u32 {
         .None
     } else if flags == MCI_F_SOUND_NAME {
@@ -466,7 +466,7 @@ priv fn mci_sound_command(mut state: WinmmExtState, flags: u32, p: [u8], wide: b
     mci_sound_play(mut state, name, wait)
 }
 
-priv fn mci_sound_text(mut state: WinmmExtState, args: [str], hwnd: u64) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+priv fn mci_sound_text(mut state: WinmmExtState, args: [str], hwnd: u64) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     let flags: u32 = 0u32
     let name: Option<str> = .None
     for arg in args {
@@ -857,7 +857,7 @@ priv fn mci_send_string_inner(
     cap: u32,
     hwnd: u64,
     wide: bool,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     let input_res = mci_enc_read(cmd_va, wide)
     if dst != 0u64 && cap > 0u32 {
         let _ = mci_enc_output(dst, cap, "", wide, false)?
@@ -956,14 +956,14 @@ priv fn mci_send_string_inner(
     .Ok(())
 }
 
-pub fn mci_send_string_a(mut state: WinmmExtState, cmd_va: u64, dst: u64, cap: u32, hwnd: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn mci_send_string_a(mut state: WinmmExtState, cmd_va: u64, dst: u64, cap: u32, hwnd: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     match mci_send_string_inner(mut state, cmd_va, dst, cap, hwnd, false) {
         .Ok(()) => 0u32
         .Err(e) => e
     }
 }
 
-pub fn mci_send_string_w(mut state: WinmmExtState, cmd_va: u64, dst: u64, cap: u32, hwnd: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn mci_send_string_w(mut state: WinmmExtState, cmd_va: u64, dst: u64, cap: u32, hwnd: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     match mci_send_string_inner(mut state, cmd_va, dst, cap, hwnd, true) {
         .Ok(()) => 0u32
         .Err(e) => e
@@ -971,7 +971,7 @@ pub fn mci_send_string_w(mut state: WinmmExtState, cmd_va: u64, dst: u64, cap: u
 }
 
 /// `mciExecute(pszCommand)` (fixed ordinal `#3`).
-pub fn mci_execute(mut state: WinmmExtState, cmd_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn mci_execute(mut state: WinmmExtState, cmd_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     let .Some(buf) = state_alloc_guest(mut state, 256u64) else { return 0u32 }
     let ok = mci_send_string_inner(mut state, cmd_va, buf, 256u32, 0u64, false).is_ok()
     state_free_guest(mut state, buf)

@@ -111,7 +111,7 @@ priv fn midi_mod_open(
     lp_user: u64,
     lp_desc: u64,
     flags: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
     if lp_user == 0u64 || lp_desc == 0u64 { return MMSYSERR_INVALPARAM }
     let .Some(h_midi) = guest_rd_u64(lp_desc) else { return MMSYSERR_INVALPARAM }
     let .Some(callback) = guest_rd_u64(lp_desc + 8u64) else { return MMSYSERR_INVALPARAM }
@@ -176,7 +176,7 @@ priv fn midi_mod_data(mut st: AudioDm3State, user: u64, raw_msg: u64) -> u32 {
     MMSYSERR_NOERROR
 }
 
-priv fn midi_mod_prepare(st: AudioDm3State, user: u64, lp_hdr: u64, size: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn midi_mod_prepare(st: AudioDm3State, user: u64, lp_hdr: u64, size: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !st.midi_instances.contains(user) { return MMSYSERR_ERROR }
     if lp_hdr == 0u64 || size < MIDIHDR_MIN_SIZE { return MMSYSERR_INVALPARAM }
     let .Some(lp_data) = guest_rd_u64(lp_hdr) else { return MMSYSERR_INVALPARAM }
@@ -189,7 +189,7 @@ priv fn midi_mod_prepare(st: AudioDm3State, user: u64, lp_hdr: u64, size: u64) -
     MMSYSERR_NOERROR
 }
 
-priv fn midi_mod_unprepare(st: AudioDm3State, user: u64, lp_hdr: u64, size: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn midi_mod_unprepare(st: AudioDm3State, user: u64, lp_hdr: u64, size: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !st.midi_instances.contains(user) { return MMSYSERR_ERROR }
     if lp_hdr == 0u64 || size < MIDIHDR_MIN_SIZE { return MMSYSERR_INVALPARAM }
     let .Some(lp_data) = guest_rd_u64(lp_hdr) else { return MMSYSERR_INVALPARAM }
@@ -206,7 +206,7 @@ priv fn midi_mod_long_data(
     user: u64,
     lp_hdr: u64,
     size: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
     if lp_hdr == 0u64 || size < MIDIHDR_MIN_SIZE { return MMSYSERR_INVALPARAM }
     let .Some(flags) = guest_rd_u32(lp_hdr + 24u64) else { return MMSYSERR_INVALPARAM }
     if (flags & MHDR_PREPARED) == 0u32 { return MIDIERR_UNPREPARED }
@@ -232,7 +232,7 @@ priv fn midi_mod_reset(mut st: AudioDm3State, user: u64) -> u32 {
     MMSYSERR_NOERROR
 }
 
-priv fn midi_mod_get_dev_caps(dev_id: u32, lp_caps: u64, size: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn midi_mod_get_dev_caps(dev_id: u32, lp_caps: u64, size: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lp_caps == 0u64 { return MMSYSERR_INVALPARAM }
     if dev_id > 0u32 && dev_id != std.u32.MAX { return MMSYSERR_BADDEVICEID }
     let buf: Vec<u8> = Vec.with_capacity(MIDIOUTCAPSW_SIZE)
@@ -252,7 +252,7 @@ priv fn midi_mod_get_dev_caps(dev_id: u32, lp_caps: u64, size: u64) -> u32 needs
     MMSYSERR_NOERROR
 }
 
-priv fn midi_mod_get_volume(st: AudioDm3State, user: u64, lp_vol: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn midi_mod_get_volume(st: AudioDm3State, user: u64, lp_vol: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lp_vol == 0u64 { return MMSYSERR_INVALPARAM }
     let vol = match st.midi_instances.get_view(user) {
         .Some(inst) => inst.volume
@@ -278,7 +278,7 @@ pub fn midimap_mod_message(
     dw_user: u64,
     dw_param1: u64,
     dw_param2: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
     match w_msg {
         DRVM_INIT => {
             let was = st.midi_drv_initialized

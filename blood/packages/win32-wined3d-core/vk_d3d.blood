@@ -38,7 +38,7 @@ priv const IID_ID3D12_SHADER_REFLECTION: port_bytes.Guid = port_bytes.Guid {
     data4: [0x8Bu8, 0xA2u8, 0xEFu8, 0xC6u8, 0xB0u8, 0xEFu8, 0xE8u8, 0x8Eu8]
 }
 
-priv fn rd_guid_checked(addr: u64) -> Option<port_bytes.Guid> needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+priv fn rd_guid_checked(addr: u64) -> Option<port_bytes.Guid> needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     if !valid_span(addr, 16u64, false) { return .None }
     let b: [u8; 16] = [
         0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
@@ -76,7 +76,7 @@ priv fn vkd3d_d3d_compile2_impl(
     code: u64,
     messages: u64,
     version: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     if !output_ok(code, 8u64) || (messages != 0u64 && !output_ok(messages, 8u64)) {
         return E_INVALIDARG
     }
@@ -129,7 +129,7 @@ priv fn vkd3d_d3d_compile2_impl(
     )
 }
 
-priv fn vkd3d_d3d_reflect_impl(data: u64, size: u64, iid: u64, dst: u64, version: u32) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+priv fn vkd3d_d3d_reflect_impl(data: u64, size: u64, iid: u64, dst: u64, version: u32) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     if !output_ok(dst, 8u64) { return E_INVALIDARG }
     wr_u64_checked(dst, 0u64)
     let .Some(id) = rd_guid_checked(iid) else { return E_INVALIDARG }
@@ -148,7 +148,7 @@ priv fn vkd3d_d3d_reflect_impl(data: u64, size: u64, iid: u64, dst: u64, version
 }
 
 /// Validate a guest `D3D12_ROOT_SIGNATURE_DESC` / `DESC1` pointer graph.
-pub fn root_pointers_valid(desc: u64, version: u32) -> bool needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+pub fn root_pointers_valid(desc: u64, version: u32) -> bool needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     if (version != 1u32 && version != 2u32) || !valid_span(desc, 36u64, false) { return false }
     let np = (guest_rd_u32(desc) ?? 0u32).to_u64()
     let params = guest_rd_u64(desc + 8u64) ?? 0u64
@@ -176,28 +176,28 @@ pub fn root_pointers_valid(desc: u64, version: u32) -> bool needs { port_guest_m
     true
 }
 
-priv fn root_outputs(dst: u64, err: u64) -> bool needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+priv fn root_outputs(dst: u64, err: u64) -> bool needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     if !output_ok(dst, 8u64) || (err != 0u64 && !output_ok(err, 8u64)) { return false }
     wr_u64_checked(dst, 0u64)
     wr_u64_checked(err, 0u64)
     true
 }
 
-priv fn vkd3d_serialize_root_sig_impl(desc: u64, version: u32, dst: u64, err: u64) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+priv fn vkd3d_serialize_root_sig_impl(desc: u64, version: u32, dst: u64, err: u64) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     if !root_outputs(dst, err) || version != 1u32 || !root_pointers_valid(desc, version) {
         return E_INVALIDARG
     }
     Wined3dCoreHost.d3d12_serialize_root_sig(desc, version, dst, err)
 }
 
-priv fn vkd3d_serialize_versioned_root_sig_impl(desc: u64, dst: u64, err: u64) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+priv fn vkd3d_serialize_versioned_root_sig_impl(desc: u64, dst: u64, err: u64) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     if !root_outputs(dst, err) { return E_INVALIDARG }
     let .Some(version) = rd_u32_checked(desc) else { return E_INVALIDARG }
     if !root_pointers_valid(sat_add64(desc, 8u64), version) { return E_INVALIDARG }
     Wined3dCoreHost.d3d12_serialize_versioned_root_sig(desc, dst, err)
 }
 
-priv fn vkd3d_deserialize_root_sig_impl(data: u64, size: u64, iid: u64, dst: u64, versioned: bool) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+priv fn vkd3d_deserialize_root_sig_impl(data: u64, size: u64, iid: u64, dst: u64, versioned: bool) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     if !root_outputs(dst, 0u64)
         || !valid_span(iid, 16u64, false)
         || size == 0u64

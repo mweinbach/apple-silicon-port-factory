@@ -22,7 +22,7 @@ priv fn cl_get_supported_image_formats(
     n: u32,
     formats_va: u64,
     count_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ctx == 0u64 { return CL_INVALID_CONTEXT }
     if (n == 0u32 && formats_va != 0u64)
         || (formats_va == 0u64 && count_va == 0u64)
@@ -48,7 +48,7 @@ priv fn cl_create_image(
     format_va: u64,
     desc_va: u64,
     err_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost, win32_rt_base.GuestIo } {
     if ctx == 0u64 { return cl_fail_ptr(err_va, CL_INVALID_CONTEXT) }
     if !cl_readable(format_va, 1u64, CL_IMAGE_FORMAT_SIZE) {
         return cl_fail_ptr(err_va, CL_INVALID_IMAGE_FORMAT_DESCRIPTOR)
@@ -69,7 +69,7 @@ priv fn cl_create_image_legacy(
     ctx: u64,
     format_va: u64,
     err_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost, win32_rt_base.GuestIo } {
     if ctx == 0u64 { return cl_fail_ptr(err_va, CL_INVALID_CONTEXT) }
     if !cl_readable(format_va, 1u64, CL_IMAGE_FORMAT_SIZE) {
         return cl_fail_ptr(err_va, CL_INVALID_IMAGE_FORMAT_DESCRIPTOR)
@@ -85,7 +85,7 @@ priv fn cl_create_sampler(
     address: u32,
     filter: u32,
     err_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ctx == 0u64 { return cl_fail_ptr(err_va, CL_INVALID_CONTEXT) }
     if normalized > 1u32
         || address < 0x1130u32 || address > 0x1134u32
@@ -103,7 +103,7 @@ priv fn cl_gl_unshared(
     flags: u64,
     name: u32,
     err_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ctx == 0u64 { return cl_fail_ptr(err_va, CL_INVALID_CONTEXT) }
     if (flags & (std.u64.MAX ^ 7u64)) != 0u64 || popcount_u64(flags) > 1u32 {
         return cl_fail_ptr(err_va, CL_INVALID_VALUE)
@@ -120,7 +120,7 @@ priv fn cl_gl_texture(
     name: u32,
     err_va: u64,
     dim: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ctx == 0u64 { return cl_fail_ptr(err_va, CL_INVALID_CONTEXT) }
     let is_cube = target >= 0x8515u32 && target <= 0x851Au32
     let allowed = match dim {
@@ -145,7 +145,7 @@ priv fn cl_gl_transfer(
     n: u32,
     wait_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost, win32_rt_base.GuestIo } {
     if queue == 0u64 { return CL_INVALID_COMMAND_QUEUE }
     if count == 0u32 && mems_va == 0u64 {
         return cl_marker(mut cl, queue, false, n, wait_va, out_va)
@@ -172,7 +172,7 @@ priv fn cl_get_ext_fn_addr(
     platform: u64,
     require_platform: bool,
     name_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost, win32_rt_base.GuestIo } {
     if (require_platform && platform == 0u64) || name_va == 0u64 {
         return 0u64
     }
@@ -234,7 +234,7 @@ priv fn dispatch_opencl(
     stride: u64,
     local_id: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost, win32_rt_base.GuestIo } {
     if VulkanComputeExtHost.cl_native_available()
         && local_id != 58u32
         && local_id != 59u32

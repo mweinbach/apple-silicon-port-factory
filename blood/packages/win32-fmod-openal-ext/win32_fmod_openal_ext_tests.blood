@@ -231,11 +231,11 @@ priv fn approx(a: f32, b: f32, eps: f32) -> bool {
     std.f32.is_finite(a) && std.f32.is_finite(b) && std.f32.abs(a - b) <= eps
 }
 
-priv fn wr_cstr(va: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+priv fn wr_cstr(va: u64, text: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_write_ansi_z(va, text.len() + 1u64, text)
 }
 
-priv fn wr_stack(rsp: u64, slot_k: u64, val: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn wr_stack(rsp: u64, slot_k: u64, val: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_wr_u64(rsp + WIN64_STACK_ARG_OFFSET + slot_k * 8u64, val)
 }
 
@@ -464,7 +464,7 @@ test "register_exports preserves concrete and upgrades stubs and forwards" {
 // ---------------------------------------------------------------------------
 
 test "fmod core system drivers lock unlock wav and mixer" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(page) = (try port_guest_mem.vm_alloc(0u64, 16384u64, port_guest_mem.PROT_RW, false)) else {
             assert false
             return
@@ -645,7 +645,7 @@ test "fmod fsb5 subsounds and fadpcm negative nibbles" {
 // ---------------------------------------------------------------------------
 
 test "fmod studio fev bank events params bus vca and unload" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(page) = (try port_guest_mem.vm_alloc(0u64, 16384u64, port_guest_mem.PROT_RW, false)) else {
             assert false
             return
@@ -806,7 +806,7 @@ test "fmod studio fev bank events params bus vca and unload" {
 // ---------------------------------------------------------------------------
 
 test "openal ext 28 exports fail closed and delegate via host with xmm0 f64" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(page) = (try port_guest_mem.vm_alloc(0u64, 8192u64, port_guest_mem.PROT_RW, false)) else {
             assert false
             return

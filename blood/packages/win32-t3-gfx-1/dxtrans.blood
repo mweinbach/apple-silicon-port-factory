@@ -44,7 +44,7 @@ priv fn dx_pm_over(src: DxPmSample, dst: DxPmSample) -> DxPmSample {
     }
 }
 
-priv fn dx_rd_sample(base: u64, idx: u64) -> Option<DxPmSample> needs { port_guest_mem.GuestMemSys } {
+priv fn dx_rd_sample(base: u64, idx: u64) -> Option<DxPmSample> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let off = checked_mul_u64(idx, 4u64)?
     let addr = checked_add_u64(base, off)?
     let raw = guest_rd_u32(addr)?
@@ -56,7 +56,7 @@ priv fn dx_rd_sample(base: u64, idx: u64) -> Option<DxPmSample> needs { port_gue
     })
 }
 
-priv fn dx_wr_sample(base: u64, idx: u64, s: DxPmSample) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn dx_wr_sample(base: u64, idx: u64, s: DxPmSample) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(off) = checked_mul_u64(idx, 4u64) else { return false }
     let .Some(addr) = checked_add_u64(base, off) else { return false }
     let raw = s.b.to_u32()
@@ -70,7 +70,7 @@ priv fn dxtrans_const_over_array(
     p_dest: u64,
     val_va: u64,
     count: u32,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if p_dest == 0u64 || val_va == 0u64 || count == 0u32 { return }
     let .Some(src) = dx_rd_sample(val_va, 0u64) else { return }
     if src.a == 0u8 { return }
@@ -85,7 +85,7 @@ priv fn dxtrans_const_under_array(
     p_dest: u64,
     val_va: u64,
     count: u32,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if p_dest == 0u64 || val_va == 0u64 || count == 0u32 { return }
     let .Some(src) = dx_rd_sample(val_va, 0u64) else { return }
     let n = count.to_u64()
@@ -99,7 +99,7 @@ priv fn dxtrans_over_array(
     p_dest: u64,
     p_src: u64,
     count: u32,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if p_dest == 0u64 || p_src == 0u64 || count == 0u32 { return }
     let n = count.to_u64()
     for i in 0u64..n {
@@ -115,7 +115,7 @@ priv fn dx_dither_ch(ch: u8, add: u16, mask: u16) -> u8 {
     (clamped & mask).to_u8()
 }
 
-priv fn dxtrans_dither_array(p_desc: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn dxtrans_dither_array(p_desc: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if p_desc == 0u64 || !guest_span_ok(p_desc, 24u64) { return }
     let .Some(p_samples) = guest_rd_u64(p_desc) else { return }
     let .Some(c_samples) = guest_rd_u32(p_desc + 8u64) else { return }
@@ -166,7 +166,7 @@ priv fn dxtrans_linear_interpolate_array(
     p_info: u64,
     p_dest: u64,
     count: u32,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if p_src == 0u64 || p_info == 0u64 || p_dest == 0u64 || count == 0u32 { return }
     let n = count.to_u64()
     for i in 0u64..n {
@@ -196,7 +196,7 @@ priv fn dxtrans_dll_enum_class_objects(
     _index: u32,
     pclsid: u64,
     ppunk: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_zero_out_ptr(ppunk)
     if pclsid == 0u64 || ppunk == 0u64 { return win32_abi_core.E_POINTER }
     win32_abi_core.S_FALSE
@@ -206,7 +206,7 @@ priv fn dxtrans_dll_get_class_object(
     _rclsid: u64,
     _riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_zero_out_ptr(ppv)
     if ppv == 0u64 { return win32_abi_core.E_POINTER }
     win32_abi_core.CLASS_E_CLASSNOTAVAILABLE

@@ -37,7 +37,7 @@ priv fn gc_write_iids_out(
     iids: [port_bytes.Guid],
     count_out_va: u64,
     iids_out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx2Host, win32_rt_base.GuestIo } {
     if count_out_va == 0u64 || iids_out_va == 0u64 {
         return win32_abi_core.E_POINTER
     }
@@ -59,7 +59,7 @@ priv fn gc_write_iids_out(
 priv fn gc_write_hstring_out(
     text: str,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx2Host, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return win32_abi_core.E_POINTER }
     let .Some(h) = Gfx2Host.winrt_create_string(text) else {
         guest_zero_out_ptr(out_va)
@@ -81,7 +81,7 @@ priv fn gc_session_qi(
     base_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return win32_abi_core.E_POINTER }
     guest_zero_out_ptr(ppv_va)
     let .Some(entry) = st.com_objs.lookup(base_va) else { return win32_abi_core.E_INVALIDARG }
@@ -105,7 +105,7 @@ priv fn gc_session_get_iids(
     base_va: u64,
     count_out_va: u64,
     iids_out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx2Host, win32_rt_base.GuestIo } {
     let .Some(entry) = st.com_objs.lookup(base_va) else { return win32_abi_core.E_INVALIDARG }
     if entry.kind != .GcSessionFactory { return win32_abi_core.E_INVALIDARG }
     let iids = [iid_iactivation_factory(), iid_graphics_capture_session_statics()]
@@ -116,7 +116,7 @@ priv fn gc_dispatch_session_factory(
     mut st: Gfx2State,
     slot: u64,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx2Host, win32_rt_base.GuestIo } {
     let base = a.rcx
     match slot {
         0u64 => ret_hr(gc_session_qi(mut st, base, a.rdx, a.r8))
@@ -149,7 +149,7 @@ priv fn gc_dispatch_session_statics(
     mut st: Gfx2State,
     slot: u64,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx2Host, win32_rt_base.GuestIo } {
     if a.rcx < 8u64 {
         if slot == 0u64 { guest_zero_out_ptr(a.r8) }
         if slot == 1u64 || slot == 2u64 { return ret_u32(0u32) }
@@ -185,7 +185,7 @@ priv fn gc_generic_qi(
     base_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return win32_abi_core.E_POINTER }
     guest_zero_out_ptr(ppv_va)
     let .Some(entry) = st.com_objs.lookup(base_va) else { return win32_abi_core.E_INVALIDARG }
@@ -214,7 +214,7 @@ priv fn gc_dispatch_generic_common(
     base: u64,
     slot: u64,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx2Host, win32_rt_base.GuestIo } {
     match slot {
         0u64 => ret_hr(gc_generic_qi(mut st, base, a.rdx, a.r8))
         1u64 => ret_u32(com_add_ref_base(mut st, base))
@@ -245,7 +245,7 @@ priv fn gc_dispatch_generic_factory(
     mut st: Gfx2State,
     slot: u64,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx2Host, win32_rt_base.GuestIo } {
     if slot == 6u64 {
         if a.rdx == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
         guest_zero_out_ptr(a.rdx)
@@ -259,7 +259,7 @@ priv fn gc_dispatch_pool_statics(
     sub_off: u64,
     slot: u64,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx2Host, win32_rt_base.GuestIo } {
     if a.rcx < sub_off {
         if slot == 1u64 || slot == 2u64 { return ret_u32(0u32) }
         return ret_hr(win32_abi_core.E_INVALIDARG)
@@ -277,7 +277,7 @@ priv fn gc_dispatch_item_statics1(
     mut st: Gfx2State,
     slot: u64,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx2Host, win32_rt_base.GuestIo } {
     if a.rcx < 8u64 {
         if slot == 1u64 || slot == 2u64 { return ret_u32(0u32) }
         return ret_hr(win32_abi_core.E_INVALIDARG)
@@ -294,7 +294,7 @@ priv fn gc_dispatch_item_statics2(
     mut st: Gfx2State,
     slot: u64,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx2Host, win32_rt_base.GuestIo } {
     if a.rcx < 16u64 {
         if slot == 1u64 || slot == 2u64 { return ret_u32(0u32) }
         return ret_hr(win32_abi_core.E_INVALIDARG)
@@ -312,7 +312,7 @@ pub fn gc_dll_get_activation_factory(
     mut st: Gfx2State,
     class_id_hstring: u64,
     factory_out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx2Host, win32_rt_base.GuestIo } {
     if factory_out_va == 0u64 { return win32_abi_core.E_POINTER }
     guest_zero_out_ptr(factory_out_va)
     if class_id_hstring == 0u64 { return win32_abi_core.CLASS_E_CLASSNOTAVAILABLE }
@@ -356,7 +356,7 @@ pub fn gc_dll_get_class_object(
     _rclsid_va: u64,
     _riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_zero_out_ptr(ppv_va)
     win32_abi_core.CLASS_E_CLASSNOTAVAILABLE
 }

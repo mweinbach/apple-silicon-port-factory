@@ -139,7 +139,7 @@ pub fn NInputState.new() -> NInputState {
     }
 }
 
-priv fn ni_rd_pointer_info(addr: u64) -> NiPointerInfo needs { port_guest_mem.GuestMemSys } {
+priv fn ni_rd_pointer_info(addr: u64) -> NiPointerInfo needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     NiPointerInfo {
         pointer_type: guest_rd_u32(addr) ?? 0u32
         pointer_id: guest_rd_u32(addr + 4u64) ?? 0u32
@@ -154,7 +154,7 @@ priv fn ni_rd_pointer_info(addr: u64) -> NiPointerInfo needs { port_guest_mem.Gu
     }
 }
 
-priv fn ni_rd_transform(addr: u64) -> NiTransform needs { port_guest_mem.GuestMemSys } {
+priv fn ni_rd_transform(addr: u64) -> NiTransform needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     NiTransform {
         translation_x: guest_rd_f32(addr) ?? 0.0f32
         translation_y: guest_rd_f32(addr + 4u64) ?? 0.0f32
@@ -164,7 +164,7 @@ priv fn ni_rd_transform(addr: u64) -> NiTransform needs { port_guest_mem.GuestMe
     }
 }
 
-priv fn ni_wr_transform(addr: u64, t: NiTransform) needs { port_guest_mem.GuestMemSys } {
+priv fn ni_wr_transform(addr: u64, t: NiTransform) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_wr_f32(addr, t.translation_x)
     let _ = guest_wr_f32(addr + 4u64, t.translation_y)
     let _ = guest_wr_f32(addr + 8u64, t.scale)
@@ -172,7 +172,7 @@ priv fn ni_wr_transform(addr: u64, t: NiTransform) needs { port_guest_mem.GuestM
     let _ = guest_wr_f32(addr + 16u64, t.rotation)
 }
 
-priv fn ni_rd_velocity(addr: u64) -> NiVelocity needs { port_guest_mem.GuestMemSys } {
+priv fn ni_rd_velocity(addr: u64) -> NiVelocity needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     NiVelocity {
         velocity_x: guest_rd_f32(addr) ?? 0.0f32
         velocity_y: guest_rd_f32(addr + 4u64) ?? 0.0f32
@@ -181,14 +181,14 @@ priv fn ni_rd_velocity(addr: u64) -> NiVelocity needs { port_guest_mem.GuestMemS
     }
 }
 
-priv fn ni_wr_velocity(addr: u64, v: NiVelocity) needs { port_guest_mem.GuestMemSys } {
+priv fn ni_wr_velocity(addr: u64, v: NiVelocity) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_wr_f32(addr, v.velocity_x)
     let _ = guest_wr_f32(addr + 4u64, v.velocity_y)
     let _ = guest_wr_f32(addr + 8u64, v.velocity_expansion)
     let _ = guest_wr_f32(addr + 12u64, v.velocity_angular)
 }
 
-priv fn ni_wr_output_v1(addr: u64, out: NiOutput2) needs { port_guest_mem.GuestMemSys } {
+priv fn ni_wr_output_v1(addr: u64, out: NiOutput2) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_wr_u32(addr, out.interaction_id)
     let _ = guest_wr_u32(addr + 4u64, out.interaction_flags)
     let _ = guest_wr_u32(addr + 8u64, out.input_type)
@@ -200,7 +200,7 @@ priv fn ni_wr_output_v1(addr: u64, out: NiOutput2) needs { port_guest_mem.GuestM
     let _ = guest_wr_u32(addr + 76u64, out.rails_state)
 }
 
-priv fn ni_wr_output_v2(addr: u64, out: NiOutput2) needs { port_guest_mem.GuestMemSys } {
+priv fn ni_wr_output_v2(addr: u64, out: NiOutput2) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_wr_u32(addr, out.interaction_id)
     let _ = guest_wr_u32(addr + 4u64, out.interaction_flags)
     let _ = guest_wr_u32(addr + 8u64, out.input_type)
@@ -258,7 +258,7 @@ priv fn ni_dispatch_outputs(
     mut st: Gaming2State,
     handle: u64,
     outputs: [NiOutput2],
-) needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+) needs { port_guest_mem.GuestMemSys, Gaming2Host, win32_rt_base.GuestIo } {
     for i in 0u64..outputs.len() {
         let .Some(ctx_view) = st.ninput.contexts.get_view(handle) else { return }
         let cb = ctx_view.callback
@@ -279,7 +279,7 @@ priv fn ni_dispatch_outputs(
 // Exported ninput.dll functions
 // ---------------------------------------------------------------------------
 
-pub fn ni_create(mut st: Gaming2State, out_handle: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+pub fn ni_create(mut st: Gaming2State, out_handle: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host, win32_rt_base.GuestIo } {
     if out_handle == 0u64 { return E_POINTER }
     let h = st.ninput.next_handle
     let nh = wrap_add_u32(h, 1u32)
@@ -296,7 +296,7 @@ pub fn ni_destroy(mut st: Gaming2State, handle: u64) -> i32 {
     if st.ninput.contexts.remove(handle).is_some() { S_OK } else { E_HANDLE }
 }
 
-pub fn ni_get_property(st: Gaming2State, handle: u64, prop: u32, out_val: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn ni_get_property(st: Gaming2State, handle: u64, prop: u32, out_val: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if handle == 0u64 { return E_HANDLE }
     if out_val == 0u64 { return E_POINTER }
     let .Some(ctx) = st.ninput.contexts.get_view(handle) else { return E_HANDLE }
@@ -347,7 +347,7 @@ pub fn ni_set_property(mut st: Gaming2State, handle: u64, prop: u32, value: u32)
     hr
 }
 
-pub fn ni_set_config(mut st: Gaming2State, handle: u64, count: u32, cfg_ptr: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+pub fn ni_set_config(mut st: Gaming2State, handle: u64, count: u32, cfg_ptr: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host, win32_rt_base.GuestIo } {
     if handle == 0u64 { return E_HANDLE }
     if count == 0u32 { return E_INVALIDARG }
     let vhr = validate_guest_elements(cfg_ptr, count.to_u64(), NI_CFG_SIZE, false)
@@ -369,7 +369,7 @@ pub fn ni_set_config(mut st: Gaming2State, handle: u64, count: u32, cfg_ptr: u64
     S_OK
 }
 
-pub fn ni_get_config(st: Gaming2State, handle: u64, count: u32, cfg_ptr: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+pub fn ni_get_config(st: Gaming2State, handle: u64, count: u32, cfg_ptr: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host, win32_rt_base.GuestIo } {
     if handle == 0u64 { return E_HANDLE }
     let .Some(ctx) = st.ninput.contexts.get_view(handle) else { return E_HANDLE }
     if count == 0u32 { return S_OK }
@@ -412,7 +412,7 @@ pub fn ni_remove_pointer(mut st: Gaming2State, handle: u64, pointer_id: u32) -> 
     S_OK
 }
 
-pub fn ni_buffer_packets(mut st: Gaming2State, handle: u64, count: u32, ptr: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+pub fn ni_buffer_packets(mut st: Gaming2State, handle: u64, count: u32, ptr: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host, win32_rt_base.GuestIo } {
     if handle == 0u64 { return E_HANDLE }
     if count == 0u32 { return E_INVALIDARG }
     let vhr = validate_guest_elements(ptr, count.to_u64(), NI_POINTER_INFO_SIZE, false)
@@ -461,7 +461,7 @@ priv fn ni_process_buffered_step(mut st: Gaming2State, handle: u64) -> Result<Ve
     .Ok(move outputs)
 }
 
-pub fn ni_process_buffered(mut st: Gaming2State, handle: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+pub fn ni_process_buffered(mut st: Gaming2State, handle: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host, win32_rt_base.GuestIo } {
     match ni_process_buffered_step(mut st, handle) {
         .Ok(outputs) => {
             ni_dispatch_outputs(mut st, handle, outputs.view_of())
@@ -477,7 +477,7 @@ priv fn ni_process_frames_step(
     entries_count: u32,
     pointer_count: u32,
     ptr: u64,
-) -> Result<Vec<NiOutput2>, i32> needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+) -> Result<Vec<NiOutput2>, i32> needs { port_guest_mem.GuestMemSys, Gaming2Host, win32_rt_base.GuestIo } {
     if handle == 0u64 { return .Err(E_HANDLE) }
     if entries_count == 0u32 || pointer_count < 1u32 || pointer_count > NI_MAX_TOUCH_COUNT {
         return .Err(E_INVALIDARG)
@@ -540,7 +540,7 @@ pub fn ni_process_frames(
     entries_count: u32,
     pointer_count: u32,
     ptr: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host, win32_rt_base.GuestIo } {
     match ni_process_frames_step(mut st, handle, entries_count, pointer_count, ptr) {
         .Ok(outputs) => {
             ni_dispatch_outputs(mut st, handle, outputs.view_of())
@@ -560,7 +560,7 @@ priv fn ni_process_inertia_step(mut st: Gaming2State, handle: u64) -> Result<Vec
     .Ok(move outputs)
 }
 
-pub fn ni_process_inertia(mut st: Gaming2State, handle: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+pub fn ni_process_inertia(mut st: Gaming2State, handle: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host, win32_rt_base.GuestIo } {
     match ni_process_inertia_step(mut st, handle) {
         .Ok(outputs) => {
             ni_dispatch_outputs(mut st, handle, outputs.view_of())
@@ -590,7 +590,7 @@ priv fn ni_stop_step(mut st: Gaming2State, handle: u64) -> Result<Vec<NiOutput2>
     .Ok(move outputs)
 }
 
-pub fn ni_stop(mut st: Gaming2State, handle: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+pub fn ni_stop(mut st: Gaming2State, handle: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host, win32_rt_base.GuestIo } {
     match ni_stop_step(mut st, handle) {
         .Ok(outputs) => {
             ni_dispatch_outputs(mut st, handle, outputs.view_of())
@@ -600,7 +600,7 @@ pub fn ni_stop(mut st: Gaming2State, handle: u64) -> i32 needs { port_guest_mem.
     }
 }
 
-pub fn ni_get_state(st: Gaming2State, handle: u64, ptr_info: u64, out_state: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+pub fn ni_get_state(st: Gaming2State, handle: u64, ptr_info: u64, out_state: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host, win32_rt_base.GuestIo } {
     if handle == 0u64 { return E_HANDLE }
     if out_state == 0u64 { return E_POINTER }
     let .Some(ctx) = st.ninput.contexts.get_view(handle) else { return E_HANDLE }
@@ -626,7 +626,7 @@ pub fn ni_get_state(st: Gaming2State, handle: u64, ptr_info: u64, out_state: u64
     S_OK
 }
 
-pub fn ni_set_cross_slide(mut st: Gaming2State, handle: u64, count: u32, params: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn ni_set_cross_slide(mut st: Gaming2State, handle: u64, count: u32, params: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if handle == 0u64 { return E_HANDLE }
     if count == 0u32 || count > CROSS_SLIDE_THRESHOLD_COUNT { return E_INVALIDARG }
     if params == 0u64 { return E_POINTER }
@@ -647,7 +647,7 @@ pub fn ni_set_cross_slide(mut st: Gaming2State, handle: u64, count: u32, params:
     S_OK
 }
 
-pub fn ni_get_cross_slide(st: Gaming2State, handle: u64, threshold: u32, out_dist: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn ni_get_cross_slide(st: Gaming2State, handle: u64, threshold: u32, out_dist: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if handle == 0u64 { return E_HANDLE }
     if out_dist == 0u64 { return E_POINTER }
     if threshold >= CROSS_SLIDE_THRESHOLD_COUNT { return E_INVALIDARG }
@@ -663,7 +663,7 @@ pub fn ni_set_recog_param(mut st: Gaming2State, handle: u64, group: u32, param: 
     hr
 }
 
-pub fn ni_get_recog_param(st: Gaming2State, handle: u64, group: u32, param: u32, out_val: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn ni_get_recog_param(st: Gaming2State, handle: u64, group: u32, param: u32, out_val: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(ctx) = st.ninput.contexts.get_view(handle) else { return E_HANDLE }
     if out_val == 0u64 { return E_POINTER }
     let .Some(v) = ctx.settings.get(group, param) else { return E_INVALIDARG }
@@ -692,7 +692,7 @@ pub fn ni_set_inertia_param(mut st: Gaming2State, handle: u64, param: u32, value
     S_OK
 }
 
-pub fn ni_get_inertia_param(st: Gaming2State, handle: u64, param: u32, out_val: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn ni_get_inertia_param(st: Gaming2State, handle: u64, param: u32, out_val: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if handle == 0u64 { return E_HANDLE }
     if out_val == 0u64 { return E_POINTER }
     if param < INERTIA_PARAMETER_TRANSLATION_DECELERATION || param > INERTIA_PARAMETER_EXPANSION_EXPANSION {
@@ -712,7 +712,7 @@ pub fn ni_set_mouse_wheel_param(mut st: Gaming2State, handle: u64, param: u32, v
     S_OK
 }
 
-pub fn ni_get_mouse_wheel_param(st: Gaming2State, handle: u64, param: u32, out_val: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn ni_get_mouse_wheel_param(st: Gaming2State, handle: u64, param: u32, out_val: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if handle == 0u64 { return E_HANDLE }
     if out_val == 0u64 { return E_POINTER }
     if param < 1u32 || param > 6u32 { return E_INVALIDARG }
@@ -767,7 +767,7 @@ priv fn ni_stop_with_time_step(mut st: Gaming2State, handle: u64, timestamp_us: 
 }
 
 /// `NINPUT_2502` / ordinal `2502` (`StopWithTimeInteractionContext`).
-pub fn ni_stop_with_time(mut st: Gaming2State, handle: u64, timestamp_us: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+pub fn ni_stop_with_time(mut st: Gaming2State, handle: u64, timestamp_us: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host, win32_rt_base.GuestIo } {
     match ni_stop_with_time_step(mut st, handle, timestamp_us) {
         .Ok(outputs) => {
             ni_dispatch_outputs(mut st, handle, outputs.view_of())
@@ -786,7 +786,7 @@ pub fn ni_get_inertia_end(
     out_trans_ms: u64,
     out_rot_ms: u64,
     out_exp_ms: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host, win32_rt_base.GuestIo } {
     if handle == 0u64 { return E_HANDLE }
     if out_transform != 0u64 {
         let r = validate_guest_elements(out_transform, 1u64, NI_TRANSFORM_SIZE, true)
@@ -839,7 +839,7 @@ pub fn ni_process_inertia_with_time(
     mut st: Gaming2State,
     handle: u64,
     timestamp_us: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host, win32_rt_base.GuestIo } {
     match ni_process_inertia_with_time_step(mut st, handle, timestamp_us) {
         .Ok(outputs) => {
             ni_dispatch_outputs(mut st, handle, outputs.view_of())
@@ -877,7 +877,7 @@ pub fn ni_transform_output(
     rc_to: u64,
     input: u64,
     output: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host, win32_rt_base.GuestIo } {
     let r1 = validate_guest_elements(rc_from, 1u64, NI_RECT_SIZE, false)
     if r1 != S_OK { return r1 }
     let r2 = validate_guest_elements(rc_to, 1u64, NI_RECT_SIZE, false)
@@ -940,7 +940,7 @@ pub fn ni_output_prediction(
     last_output_qpc: u64,
     target_qpc: u64,
     out_transform: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host, win32_rt_base.GuestIo } {
     if handle == 0u64 { return E_HANDLE }
     let vr = validate_guest_elements(out_transform, 1u64, NI_TRANSFORM_SIZE, true)
     if vr != S_OK { return vr }

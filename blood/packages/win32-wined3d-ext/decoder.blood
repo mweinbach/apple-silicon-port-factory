@@ -319,7 +319,7 @@ priv fn wined3d_adapter_get_decode_profile_impl(
     adapter: u64,
     index: u32,
     profile: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     if !valid_out(profile, 16u64) || index >= wined3d_adapter_get_decode_profile_count_impl(st, adapter) {
         return E_INVALIDARG
     }
@@ -339,7 +339,7 @@ priv fn wined3d_decoder_create_impl(
     device: u64,
     desc_ptr: u64,
     dst: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     if !valid(desc_ptr, 32u64, false) || !valid_out(dst, 8u64) { return E_INVALIDARG }
     let codec_guid: [u8; 16] = [0u8; 16]
     if !guest_read_into(desc_ptr, mut codec_guid) { return E_INVALIDARG }
@@ -479,7 +479,7 @@ priv fn wined3d_decoder_end_frame_impl(
     S_OK
 }
 
-priv fn read_decoder_buf(res: u64, size: u32) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+priv fn read_decoder_buf(res: u64, size: u32) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     if size == 0u32 { return .Err(E_INVALIDARG) }
     let sub = Wined3dExtHost.res_sub_info(res, 0u32)
     if !sub.valid || sub.busy() || !sub_available(sub, false) || size > sub.size {
@@ -497,7 +497,7 @@ priv fn wined3d_decoder_decode_impl(
     decoder: u64,
     size: u32,
     control_size: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     let .Some(d) = st.decoders.remove(decoder) else { return E_INVALIDARG }
     let hr = decoder_decode_inner(mut st, mut d, size, control_size)
     st.decoders.insert(decoder, move d)
@@ -509,7 +509,7 @@ priv fn decoder_decode_inner(
     mut d: DecoderEntry,
     size: u32,
     control_size: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     if !d.has_view { return E_INVALIDARG }
     let target = Wined3dExtHost.res_sub_info(d.view_info.resource, d.view_info.sub)
     if !target.valid { return E_INVALIDARG }
@@ -562,7 +562,7 @@ priv fn wined3d_decoder_extension_impl(
     _input_size: u32,
     dst: u64,
     size: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     if function != 7u32 { return E_NOTIMPL }
     if size < 12u32 || !valid_out(dst, 12u64) { return E_FAIL }
     let .Some(d) = st.decoders.get_view(decoder) else { return E_FAIL }

@@ -23,7 +23,7 @@ priv struct ChainStateEntry {
     attached: bool
 }
 
-priv fn read_chain_desc(addr: u64) -> Option<ChainDesc> needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+priv fn read_chain_desc(addr: u64) -> Option<ChainDesc> needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     if !valid(addr, 72u64, false) { return .None }
     .Some(ChainDesc {
         output: guest_rd_u64(addr) ?? 0u64
@@ -97,6 +97,19 @@ pub fn create_swapchain_state(
     parent: u64,
     attached: bool,
 ) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        create_swapchain_state_io(mut st, root, desc_in, window, parent, attached)
+    }
+}
+
+pub fn create_swapchain_state_io(
+    mut st: Wined3dExtState,
+    root: u64,
+    desc_in: ChainDesc,
+    window: u64,
+    parent: u64,
+    attached: bool,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     let desc = desc_in.clone()
     if !root_owns_adapter(st, root, output_get_adapter(st, desc.output)) {
         return .Err(HR_INVALID)
@@ -189,10 +202,10 @@ priv fn wined3d_swapchain_state_create_impl(
     root: u64,
     parent: u64,
     dst: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     if !valid_out(dst, 8u64) { return HR_INVALID }
     let .Some(desc) = read_chain_desc(desc_ptr) else { return HR_INVALID }
-    match create_swapchain_state(mut st, root, desc, window, parent, false) {
+    match create_swapchain_state_io(mut st, root, desc, window, parent, false) {
         .Ok(h) => {
             guest_wr_u64(dst, h)
             S_OK
@@ -213,7 +226,7 @@ priv fn wined3d_swapchain_state_get_size_impl(
     state: u64,
     width: u64,
     height: u64,
-) needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     let .Some(cs) = st.chain_states.get_view(state) else { return }
     write_u32_checked(width, cs.desc.width)
     write_u32_checked(height, cs.desc.height)
@@ -227,7 +240,7 @@ priv fn wined3d_swapchain_state_resize_target_impl(
     mut st: Wined3dExtState,
     state: u64,
     mode_ptr: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     let .Some(desc) = swapchain_state_desc(st, state) else { return HR_INVALID }
     let .Some(mode) = read_mode_checked(mode_ptr) else { return HR_INVALID }
     if mode[0] > 0x7FFF_FFFFu32 || mode[1] > 0x7FFF_FFFFu32 { return HR_INVALID }
@@ -259,7 +272,7 @@ priv fn wined3d_swapchain_state_set_fullscreen_impl(
     state: u64,
     desc_ptr: u64,
     mode_ptr: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     let .Some(next) = read_chain_desc(desc_ptr) else { return HR_INVALID }
     if !retain_chain_state(mut st, state) { return HR_INVALID }
     let hr = set_fullscreen_pinned(mut st, state, next, mode_ptr)
@@ -272,7 +285,7 @@ priv fn set_fullscreen_pinned(
     state: u64,
     next: ChainDesc,
     mode_ptr: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     let .Some(cs_view) = st.chain_states.get_view(state) else { return HR_INVALID }
     let old = cs_view.desc.clone()
     let root = cs_view.root

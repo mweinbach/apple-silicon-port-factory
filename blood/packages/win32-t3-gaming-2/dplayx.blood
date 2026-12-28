@@ -223,7 +223,7 @@ priv fn dp_next_dpid(cur: u32) -> u32 {
     if n < 2u32 { 2u32 } else { n }
 }
 
-pub fn dp_new_obj(mut st: Gaming2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn dp_new_obj(mut st: Gaming2State) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let id = alloc_com_id(mut st)
     if id == 0u32 { return 0u64 }
     let va = com_alloc3(
@@ -249,7 +249,7 @@ pub fn dp_new_obj(mut st: Gaming2State) -> u64 needs { port_guest_mem.GuestMemSy
     va
 }
 
-pub fn dp_qi(mut st: Gaming2State, id: u32, iid: Guid, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn dp_qi(mut st: Gaming2State, id: u32, iid: Guid, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let off = if iid == iid_iunknown()
         || iid == iid_idirectplay2()
         || iid == iid_idirectplay3()
@@ -296,7 +296,7 @@ priv fn dp_add_ref(mut st: Gaming2State, id: u32) -> u32 {
     r
 }
 
-priv fn dp_pack_dpname(short_s: str, long_s: str, ansi: bool, dst: u64, psz: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn dp_pack_dpname(short_s: str, long_s: str, ansi: bool, dst: u64, psz: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if psz == 0u64 { return DPERR_INVALIDPARAMS }
     let sb = encode_str_z(short_s, ansi)
     let lb = encode_str_z(long_s, ansi)
@@ -315,7 +315,7 @@ priv fn dp_pack_dpname(short_s: str, long_s: str, ansi: bool, dst: u64, psz: u64
     DP_OK
 }
 
-priv fn dp_initialize(mut st: Gaming2State, id: u32, lp_guid: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn dp_initialize(mut st: Gaming2State, id: u32, lp_guid: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let sp = guest_rd_guid(lp_guid) ?? dpspguid_tcpip()
     let .Some(dp) = st.dplayx.dps.remove(id) else { return DPERR_INVALIDOBJECT }
     let hr = if dp.sp_guid.is_some() {
@@ -334,7 +334,7 @@ priv fn dp_initialize_connection(
     id: u32,
     lp_conn: u64,
     dw_flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lp_conn == 0u64 { return DPERR_INVALIDPARAMS }
     if dw_flags != 0u32 { return DPERR_INVALIDFLAGS }
     let .Some(hdr) = guest_rd_bytes(lp_conn, 24u64) else { return DPERR_INVALIDPARAMS }
@@ -389,7 +389,7 @@ priv fn dp_open2(
     dw_flags: u32,
     ansi: bool,
     write_back_guid: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lpsd == 0u64 { return DPERR_INVALIDPARAMS }
     let sz = guest_rd_u32(lpsd) ?? 0u32
     if sz.to_u64() != DPSESSIONDESC2_SIZE { return DPERR_INVALIDPARAMS }
@@ -425,7 +425,7 @@ priv fn dp_open2(
     DP_OK
 }
 
-priv fn dp_rd_dpname_strings(lp_name: u64, ansi: bool) -> (str, str) needs { port_guest_mem.GuestMemSys } {
+priv fn dp_rd_dpname_strings(lp_name: u64, ansi: bool) -> (str, str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lp_name == 0u64 { return ("", "") }
     let s = guest_rd_str(guest_rd_u64(lp_name + 8u64) ?? 0u64, ansi)
     let l = guest_rd_str(guest_rd_u64(lp_name + 16u64) ?? 0u64, ansi)
@@ -442,7 +442,7 @@ priv fn dp_create_player_named(
     lp_data: u64,
     dw_data_size: u32,
     dw_flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lpid_out == 0u64 { return DPERR_INVALIDPARAMS }
     let data: Vec<u8> = if dw_data_size > 0u32 {
         if lp_data == 0u64 { return DPERR_INVALIDPARAMS }
@@ -480,7 +480,7 @@ priv fn dp_create_group_named(
     lp_data: u64,
     dw_data_size: u32,
     dw_flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lpid_out == 0u64 { return DPERR_INVALIDPARAMS }
     let data: Vec<u8> = if dw_data_size > 0u32 {
         if lp_data == 0u64 { return DPERR_INVALIDPARAMS }
@@ -532,7 +532,7 @@ priv fn dp_send_bytes(mut st: Gaming2State, id: u32, id_from: u32, id_to: u32, m
     DP_OK
 }
 
-priv fn dp_send(mut st: Gaming2State, id: u32, id_from: u32, id_to: u32, lp_data: u64, sz: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn dp_send(mut st: Gaming2State, id: u32, id_from: u32, id_to: u32, lp_data: u64, sz: u32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if sz > 0u32 && lp_data == 0u64 { return DPERR_INVALIDPARAMS }
     let payload: Vec<u8> = if sz > 0u32 {
         let .Some(b) = guest_rd_bytes(lp_data, min_u32(sz, 4_194_304u32).to_u64()) else {
@@ -553,7 +553,7 @@ priv fn dp_receive(
     dw_flags: u32,
     lp_data: u64,
     lpdw_size: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lpdw_size == 0u64 { return DPERR_INVALIDPARAMS }
     let has_ff = (dw_flags & DPRECEIVE_FROMPLAYER) != 0u32 && lpid_from != 0u64
     let ff = if has_ff { guest_rd_u32(lpid_from) ?? 0u32 } else { 0u32 }
@@ -656,7 +656,7 @@ priv fn dp_enum_entities(
     cb: u64,
     ctx: u64,
     ansi: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host, win32_rt_base.GuestIo } {
     if cb == 0u64 { return DPERR_INVALIDPARAMS }
     let items = match dp_collect_entities(st, id, kind, filter_group) {
         .Ok(v) => move v
@@ -737,7 +737,7 @@ priv fn dp_destroy_group(mut st: Gaming2State, id: u32, gid: u32) -> i32 {
     hr
 }
 
-priv fn dp_get_caps(st: Gaming2State, id: u32, caps_ptr: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn dp_get_caps(st: Gaming2State, id: u32, caps_ptr: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if caps_ptr == 0u64 { return DPERR_INVALIDPARAMS }
     let sz = guest_rd_u32(caps_ptr) ?? 0u32
     if sz != DPCAPS_SIZE { return DPERR_INVALIDPARAMS }
@@ -756,7 +756,7 @@ priv fn dp_get_caps(st: Gaming2State, id: u32, caps_ptr: u64) -> i32 needs { por
     DP_OK
 }
 
-priv fn dp_get_message_count(st: Gaming2State, id: u32, pid: u32, out_cnt: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn dp_get_message_count(st: Gaming2State, id: u32, pid: u32, out_cnt: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_cnt == 0u64 { return DPERR_INVALIDPARAMS }
     let .Some(dp) = st.dplayx.dps.get_view(id) else { return DPERR_INVALIDOBJECT }
     let cnt = if pid == DPID_ALLPLAYERS {
@@ -773,7 +773,7 @@ priv fn dp_get_message_count(st: Gaming2State, id: u32, pid: u32, out_cnt: u64) 
     DP_OK
 }
 
-priv fn dp_get_player_caps(st: Gaming2State, id: u32, pid: u32, caps_ptr: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn dp_get_player_caps(st: Gaming2State, id: u32, pid: u32, caps_ptr: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(dp) = st.dplayx.dps.get_view(id) else { return DPERR_INVALIDOBJECT }
     if !dp.players.contains(pid) { return DPERR_INVALIDPLAYER }
     let hr = dp_get_caps(st, id, caps_ptr)
@@ -784,7 +784,7 @@ priv fn dp_get_player_caps(st: Gaming2State, id: u32, pid: u32, caps_ptr: u64) -
     hr
 }
 
-priv fn dp_copy_data_out(src: [u8], dst: u64, psz: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn dp_copy_data_out(src: [u8], dst: u64, psz: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let cap = (guest_rd_u32(psz) ?? 0u32).to_u64()
     let n = src.len()
     let _ = guest_wr_u32(psz, n.to_u32())
@@ -796,7 +796,7 @@ priv fn dp_copy_data_out(src: [u8], dst: u64, psz: u64) -> i32 needs { port_gues
     DP_OK
 }
 
-priv fn dp_get_session_desc2(st: Gaming2State, id: u32, dst: u64, psz: u64, ansi: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn dp_get_session_desc2(st: Gaming2State, id: u32, dst: u64, psz: u64, ansi: bool) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if psz == 0u64 { return DPERR_INVALIDPARAMS }
     let .Some(dp) = st.dplayx.dps.get_view(id) else { return DPERR_INVALIDOBJECT }
     let .Some(sess) = dp.session else { return DPERR_NOSESSIONS }
@@ -849,7 +849,7 @@ priv fn dp_set_entity_name(mut st: Gaming2State, id: u32, is_group: bool, eid: u
     hr
 }
 
-priv fn dp_set_entity_data(mut st: Gaming2State, id: u32, is_group: bool, eid: u32, data_ptr: u64, sz: u32, fl: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn dp_set_entity_data(mut st: Gaming2State, id: u32, is_group: bool, eid: u32, data_ptr: u64, sz: u32, fl: u32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let v: Vec<u8> = if sz > 0u32 {
         if data_ptr == 0u64 { return DPERR_INVALIDPARAMS }
         let .Some(b) = guest_rd_bytes(data_ptr, min_u32(sz, 1_048_576u32).to_u64()) else {
@@ -886,7 +886,7 @@ priv fn dp4_dispatch_hi(
     ansi: bool,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Gaming2Host, win32_rt_base.GuestIo } {
     match slot {
         32u64 => {
             let parent = a.u32_arg(1u64)
@@ -1046,7 +1046,7 @@ pub fn dispatch_dp4_slot(
     ansi: bool,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Gaming2Host, win32_rt_base.GuestIo } {
     let kind = if ansi { KIND_DP4_A } else { KIND_DP4_W }
     let .Some(id) = lookup_face(st, a.rcx, kind) else {
         return match slot {
@@ -1190,7 +1190,7 @@ priv fn dp1_enum_list(
     filter_group: Option<u32>,
     cb: u64,
     ctx: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host, win32_rt_base.GuestIo } {
     if cb == 0u64 { return DPERR_INVALIDPARAMS }
     let items = match dp_collect_entities(st, id, kind, filter_group) {
         .Ok(v) => move v
@@ -1214,15 +1214,15 @@ priv fn dp1_enum_list(
     DP_OK
 }
 
-priv fn dp1_rd_fixed_ansi(addr: u64, max_len: u64) -> str needs { port_guest_mem.GuestMemSys } {
-    (try win32_rt_base.read_cstr_u8_lossy(addr, max_len)).ok() ?? ""
+priv fn dp1_rd_fixed_ansi(addr: u64, max_len: u64) -> str needs { win32_rt_base.GuestIo } {
+    win32_rt_base.read_cstr_io(addr, max_len) ?? ""
 }
 
 pub fn dispatch_dp1_slot(
     mut st: Gaming2State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Gaming2Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face(st, a.rcx, KIND_DP1) else {
         return match slot {
             0u64 => {
@@ -1343,7 +1343,7 @@ pub fn dispatch_dp1_slot(
 
 // --- IClassFactory (5 slots) & DLL Exports ---
 
-priv fn dpcf_qi(mut st: Gaming2State, this: u64, riid: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn dpcf_qi(mut st: Gaming2State, this: u64, riid: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     let _ = guest_wr_u64(ppv, 0u64)
     let .Some(id) = lookup_face(st, this, KIND_DPLAY_CF) else { return E_INVALIDARG }
@@ -1369,7 +1369,7 @@ priv fn dpcf_release(mut st: Gaming2State, this: u64) -> u32 needs { port_guest_
     nr
 }
 
-pub fn dispatch_dplay_cf_slot(mut st: Gaming2State, slot: u64, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn dispatch_dplay_cf_slot(mut st: Gaming2State, slot: u64, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match slot {
         0u64 => hr_ret(dpcf_qi(mut st, a.rcx, a.rdx, a.r8))
         1u64 => {
@@ -1416,7 +1416,7 @@ pub fn dispatch_dplay_cf_slot(mut st: Gaming2State, slot: u64, a: Win64Args) -> 
     }
 }
 
-pub fn dplayx_create(mut st: Gaming2State, lp_guid: u64, lplp_dp: u64, outer: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn dplayx_create(mut st: Gaming2State, lp_guid: u64, lplp_dp: u64, outer: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lplp_dp == 0u64 { return DPERR_INVALIDPARAMS }
     let _ = guest_wr_u64(lplp_dp, 0u64)
     if outer != 0u64 { return DPERR_INVALIDPARAMS }
@@ -1433,7 +1433,7 @@ pub fn dplayx_create(mut st: Gaming2State, lp_guid: u64, lplp_dp: u64, outer: u6
     qhr
 }
 
-pub fn dplayx_enumerate(mut st: Gaming2State, cb: u64, ctx: u64, ansi: bool) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+pub fn dplayx_enumerate(mut st: Gaming2State, cb: u64, ctx: u64, ansi: bool) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host, win32_rt_base.GuestIo } {
     if cb == 0u64 { return DPERR_INVALIDPARAMS }
     let nb = encode_str_z(DP_TCPIP_NAME, ansi)
     let stage = heap_alloc(mut st, 16u64 + nb.len())
@@ -1452,7 +1452,7 @@ pub fn dplayx_lobby_create(
     outer: u64,
     dw_data_size: u32,
     ansi: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lplp_dpl == 0u64 { return DPERR_INVALIDPARAMS }
     let _ = guest_wr_u64(lplp_dpl, 0u64)
     if outer != 0u64 || lpguid_sp != 0u64 || dw_data_size != 0u32 { return DPERR_INVALIDPARAMS }
@@ -1465,7 +1465,7 @@ pub fn dplayx_lobby_create(
     hr
 }
 
-pub fn dplayx_get_class_object(mut st: Gaming2State, rclsid: u64, riid: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn dplayx_get_class_object(mut st: Gaming2State, rclsid: u64, riid: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     let _ = guest_wr_u64(ppv, 0u64)
     let .Some(clsid) = guest_rd_guid(rclsid) else { return E_INVALIDARG }

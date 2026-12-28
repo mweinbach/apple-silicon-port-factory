@@ -74,7 +74,7 @@ priv fn create_dm_viewport(mut state: Gaming1State) -> Option<u64> needs { port_
 priv fn dm_vp_release(
     mut state: Gaming1State,
     this_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_obj_id(state, this_va, KIND_DM_VIEWPORT) else { return 0u32 }
     let .Some(obj) = state.dm_viewports.remove(id) else { return 0u32 }
     if obj.refs <= 1u32 {
@@ -108,7 +108,7 @@ priv fn dm_vp_transition(
     mut state: Gaming1State,
     this_va: u64,
     new_status: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_obj_id(state, this_va, KIND_DM_VIEWPORT) else { return E_INVALIDARG }
     let .Some(obj) = state.dm_viewports.remove(id) else { return E_INVALIDARG }
     let prev = obj.status
@@ -159,7 +159,7 @@ priv fn dispatch_dm_viewport_tail(
     mut state: Gaming1State,
     slot: u64,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     match slot {
         17u64 => {
             if a.rdx == 0u64 { return E_INVALIDARG }
@@ -337,7 +337,7 @@ priv fn dispatch_dm_viewport(
     mut state: Gaming1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     if slot >= 17u64 { return hr_ret(dispatch_dm_viewport_tail(mut state, slot, a)) }
     match slot {
         0u64 => {
@@ -516,7 +516,7 @@ priv fn dispatch_dm_manager(
     mut state: Gaming1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     match slot {
         0u64 => {
             if a.r8 == 0u64 { return hr_ret(E_POINTER) }
@@ -669,7 +669,7 @@ priv fn dm_comp_qi(
     kind: u32,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(id) = lookup_obj_id(state, this_va, kind) else { return E_INVALIDARG }
@@ -702,7 +702,7 @@ priv fn dm_comp_release(
     mut state: Gaming1State,
     this_va: u64,
     kind: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_obj_id(state, this_va, kind) else { return 0u32 }
     let .Some(obj) = state.dm_compositors.remove(id) else { return 0u32 }
     if obj.refs <= 1u32 {
@@ -724,7 +724,7 @@ priv fn dispatch_dm_compositor(
     mut state: Gaming1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     match slot {
         0u64 => hr_ret(dm_comp_qi(mut state, a.rcx, KIND_DM_COMPOSITOR, a.rdx, a.r8))
         1u64 => dm_comp_add_ref(mut state, a.rcx, KIND_DM_COMPOSITOR).to_u64()
@@ -784,7 +784,7 @@ priv fn dispatch_dm_provider(
     mut state: Gaming1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     match slot {
         0u64 => hr_ret(dm_comp_qi(mut state, a.rcx, KIND_DM_PROVIDER, a.rdx, a.r8))
         1u64 => dm_comp_add_ref(mut state, a.rcx, KIND_DM_PROVIDER).to_u64()
@@ -808,7 +808,7 @@ priv fn create_dm_instance(
     class_id: u32,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     let va = if class_id == CLS_DM_MANAGER {
         let .Some(v) = create_dm_manager(mut state) else { return E_OUTOFMEMORY }
         v

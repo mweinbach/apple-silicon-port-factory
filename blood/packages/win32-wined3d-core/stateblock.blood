@@ -135,7 +135,7 @@ priv fn release_block(mut st: Wined3dCoreState, h: u64) -> u32 needs { port_gues
     0u32
 }
 
-priv fn write_identity_matrix(va: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn write_identity_matrix(va: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_zero(va, 64u64)
     guest_wr_u32(va, ONE_F32_BITS)
     guest_wr_u32(va + 20u64, ONE_F32_BITS)
@@ -143,7 +143,7 @@ priv fn write_identity_matrix(va: u64) needs { port_guest_mem.GuestMemSys } {
     guest_wr_u32(va + 60u64, ONE_F32_BITS)
 }
 
-priv fn block_state_init(va: u64, defaults: bool, light_state_va: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn block_state_init(va: u64, defaults: bool, light_state_va: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_zero(va, BS_SIZE)
     guest_wr_u64(va + BS_LIGHT_STATE, light_state_va)
     if !defaults { return }
@@ -317,7 +317,7 @@ priv fn block_dirty_all(mut b: BlockEntry) {
     b.contained.clear()
 }
 
-priv fn block_snapshot(mut st: Wined3dCoreState, handle: u64, clean_after: bool) -> Option<BlockSnapshot> needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+priv fn block_snapshot(mut st: Wined3dCoreState, handle: u64, clean_after: bool) -> Option<BlockSnapshot> needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     let .Some(b) = st.blocks.remove(handle) else { return .None }
     let data = guest_read_bytes(b.data_va, BS_SIZE)
     let fields = block_fields(mut b)
@@ -376,7 +376,7 @@ priv fn snapshot_active_lights(snap: BlockSnapshot) -> Vec<[u32; 26]> {
 priv fn bs_u32(data: [u8], off: u64) -> u32 { std.bytes.load_u32_le(data, off) }
 priv fn bs_u64(data: [u8], off: u64) -> u64 { std.bytes.load_u64_le(data, off) }
 
-priv fn copy_slice_to_guest(dst_va: u64, src: [u8], off: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn copy_slice_to_guest(dst_va: u64, src: [u8], off: u64, len: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     for i in 0u64..len {
         guest_wr_u8(dst_va + off + i, src[off + i])
     }
@@ -387,7 +387,7 @@ priv fn block_transfer_mut(
     mut b: BlockEntry,
     snap: BlockSnapshot,
     apply: bool,
-) -> Vec<OwnerRef> needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+) -> Vec<OwnerRef> needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     let retired: Vec<OwnerRef> = []
     if b.device != snap.device { return retired }
     let fields = if apply { snap.fields.clone() } else { block_fields(mut b) }
@@ -497,7 +497,7 @@ pub fn mul_matrix(lhs: [f32; 16], rhs: [f32; 16]) -> [f32; 16] {
     out
 }
 
-priv fn block_bind_field(mut st: Wined3dCoreState, block_h: u64, field: u64, object: u64, off: u64, write_format: bool, fmt: u32) -> bool needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+priv fn block_bind_field(mut st: Wined3dCoreState, block_h: u64, field: u64, object: u64, off: u64, write_format: bool, fmt: u32) -> bool needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     let device = if st.blocks.get_view(block_h) is .Some(b) { b.device } else { return false }
     let kind = fk_kind(field)
     let new_owner: Option<OwnerRef> = if object == 0u64 {
@@ -543,7 +543,7 @@ priv fn const_range_count(start: u32, count: u32, limit: u32, ptr: u64) -> Optio
     }
 }
 
-priv fn sb_get_consts(st: Wined3dCoreState, block: u64, start: u32, count: u32, ptr: u64, base_off: u64, limit: u32, elem_bytes: u64) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+priv fn sb_get_consts(st: Wined3dCoreState, block: u64, start: u32, count: u32, ptr: u64, base_off: u64, limit: u32, elem_bytes: u64) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     let .Some(n) = const_range_count(start, count, limit, ptr) else { return D3DERR_INVALIDCALL }
     let .Some(b) = st.blocks.get_view(block) else { return D3DERR_INVALIDCALL }
     let bytes = n.to_u64() * elem_bytes
@@ -552,7 +552,7 @@ priv fn sb_get_consts(st: Wined3dCoreState, block: u64, start: u32, count: u32, 
     S_OK
 }
 
-priv fn sb_set_consts(mut st: Wined3dCoreState, block: u64, start: u32, count: u32, ptr: u64, base_off: u64, fkind: u32, limit: u32, elem_bytes: u64) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+priv fn sb_set_consts(mut st: Wined3dCoreState, block: u64, start: u32, count: u32, ptr: u64, base_off: u64, fkind: u32, limit: u32, elem_bytes: u64) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     let .Some(n) = const_range_count(start, count, limit, ptr) else { return D3DERR_INVALIDCALL }
     let bytes = n.to_u64() * elem_bytes
     if !valid_span(ptr, bytes, false) { return D3DERR_INVALIDCALL }
@@ -567,7 +567,7 @@ priv fn sb_set_consts(mut st: Wined3dCoreState, block: u64, start: u32, count: u
 // Exported Win64 functions (44)
 // ---------------------------------------------------------------------------
 
-priv fn sb_create_impl(mut st: Wined3dCoreState, device: u64, device_state: u64, kind: u32, dst: u64) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+priv fn sb_create_impl(mut st: Wined3dCoreState, device: u64, device_state: u64, kind: u32, dst: u64) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     if !is_local(st, OBJ_DEVICE, device) || !in_range(kind, 1u32, 5u32) || !output_ok(dst, 8u64) {
         return D3DERR_INVALIDCALL
     }
@@ -623,7 +623,7 @@ priv fn sb_get_state_impl(st: Wined3dCoreState, block: u64) -> u64 {
     if st.blocks.get_view(block) is .Some(b) { b.data_va } else { 0u64 }
 }
 
-priv fn sb_reset_impl(mut st: Wined3dCoreState, block: u64) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+priv fn sb_reset_impl(mut st: Wined3dCoreState, block: u64) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     let .Some(b) = st.blocks.remove(block) else { return }
     let retired: Vec<OwnerRef> = []
     let okeys = b.owners.keys_view()
@@ -651,7 +651,7 @@ priv fn sb_primary_dirtify_all_impl(mut st: Wined3dCoreState, device: u64, block
     st.blocks.insert(block, move b)
 }
 
-priv fn sb_capture_impl(mut st: Wined3dCoreState, block: u64, state: u64) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+priv fn sb_capture_impl(mut st: Wined3dCoreState, block: u64, state: u64) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     if block == state { return }
     let .Some(snap) = block_snapshot(mut st, state, false) else { return }
     let retired: Vec<OwnerRef> = []
@@ -663,7 +663,7 @@ priv fn sb_capture_impl(mut st: Wined3dCoreState, block: u64, state: u64) needs 
     release_owners(mut st, retired)
 }
 
-priv fn sb_apply_impl(mut st: Wined3dCoreState, block: u64, state: u64) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+priv fn sb_apply_impl(mut st: Wined3dCoreState, block: u64, state: u64) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     if block == state { return }
     let .Some(snap) = block_snapshot(mut st, block, false) else { return }
     let retired: Vec<OwnerRef> = []
@@ -675,7 +675,7 @@ priv fn sb_apply_impl(mut st: Wined3dCoreState, block: u64, state: u64) needs { 
     release_owners(mut st, retired)
 }
 
-priv fn sb_set_render_state_impl(mut st: Wined3dCoreState, block: u64, index: u32, value: u32) needs { port_guest_mem.GuestMemSys } {
+priv fn sb_set_render_state_impl(mut st: Wined3dCoreState, block: u64, index: u32, value: u32) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if index >= 210u32 { return }
     let .Some(b) = st.blocks.remove(block) else { return }
     let off = b.data_va + BS_RS + index.to_u64() * 4u64
@@ -691,7 +691,7 @@ priv fn sb_set_render_state_impl(mut st: Wined3dCoreState, block: u64, index: u3
     st.blocks.insert(block, move b)
 }
 
-priv fn sb_set_sampler_state_impl(mut st: Wined3dCoreState, block: u64, stage: u32, state: u32, value: u32) needs { port_guest_mem.GuestMemSys } {
+priv fn sb_set_sampler_state_impl(mut st: Wined3dCoreState, block: u64, stage: u32, state: u32, value: u32) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if stage >= 20u32 || state >= 14u32 { return }
     let .Some(b) = st.blocks.remove(block) else { return }
     guest_wr_u32(b.data_va + BS_SAMPLERS + stage.to_u64() * 56u64 + state.to_u64() * 4u64, value)
@@ -699,7 +699,7 @@ priv fn sb_set_sampler_state_impl(mut st: Wined3dCoreState, block: u64, stage: u
     st.blocks.insert(block, move b)
 }
 
-priv fn sb_set_tss_impl(mut st: Wined3dCoreState, block: u64, stage: u32, state: u32, value: u32) needs { port_guest_mem.GuestMemSys } {
+priv fn sb_set_tss_impl(mut st: Wined3dCoreState, block: u64, stage: u32, state: u32, value: u32) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if stage >= 8u32 || state >= 18u32 { return }
     let .Some(b) = st.blocks.remove(block) else { return }
     let off = b.data_va + BS_STAGES + stage.to_u64() * 72u64 + state.to_u64() * 4u64
@@ -711,7 +711,7 @@ priv fn sb_set_tss_impl(mut st: Wined3dCoreState, block: u64, stage: u32, state:
     st.blocks.insert(block, move b)
 }
 
-priv fn sb_set_transform_impl(mut st: Wined3dCoreState, block: u64, index: u32, matrix_va: u64) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+priv fn sb_set_transform_impl(mut st: Wined3dCoreState, block: u64, index: u32, matrix_va: u64) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     if !valid_span(matrix_va, 64u64, false) || index >= 512u32 { return }
     let .Some(b) = st.blocks.remove(block) else { return }
     guest_copy(b.data_va + BS_TRANSFORMS + index.to_u64() * 64u64, matrix_va, 64u64)
@@ -719,7 +719,7 @@ priv fn sb_set_transform_impl(mut st: Wined3dCoreState, block: u64, index: u32, 
     st.blocks.insert(block, move b)
 }
 
-priv fn sb_multiply_transform_impl(mut st: Wined3dCoreState, block: u64, index: u32, matrix_va: u64) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+priv fn sb_multiply_transform_impl(mut st: Wined3dCoreState, block: u64, index: u32, matrix_va: u64) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     if !valid_span(matrix_va, 64u64, false) || index >= 512u32 { return }
     let lhs: [f32; 16] = [
         0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
@@ -739,7 +739,7 @@ priv fn sb_multiply_transform_impl(mut st: Wined3dCoreState, block: u64, index: 
     st.blocks.insert(block, move b)
 }
 
-priv fn sb_set_clip_plane_impl(mut st: Wined3dCoreState, block: u64, index: u32, plane_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+priv fn sb_set_clip_plane_impl(mut st: Wined3dCoreState, block: u64, index: u32, plane_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     if !valid_span(plane_va, 16u64, false) { return D3DERR_INVALIDCALL }
     if index >= 8u32 { return D3DERR_INVALIDCALL }
     let .Some(b) = st.blocks.remove(block) else { return D3DERR_INVALIDCALL }
@@ -749,7 +749,7 @@ priv fn sb_set_clip_plane_impl(mut st: Wined3dCoreState, block: u64, index: u32,
     S_OK
 }
 
-priv fn sb_set_raw_field(mut st: Wined3dCoreState, block: u64, src_va: u64, off: u64, bytes: u64, fkind: u32) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+priv fn sb_set_raw_field(mut st: Wined3dCoreState, block: u64, src_va: u64, off: u64, bytes: u64, fkind: u32) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     if !valid_span(src_va, bytes, false) { return }
     let .Some(b) = st.blocks.remove(block) else { return }
     guest_copy(b.data_va + off, src_va, bytes)
@@ -757,7 +757,7 @@ priv fn sb_set_raw_field(mut st: Wined3dCoreState, block: u64, src_va: u64, off:
     st.blocks.insert(block, move b)
 }
 
-priv fn sb_set_light_impl(mut st: Wined3dCoreState, block: u64, index: u32, light_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+priv fn sb_set_light_impl(mut st: Wined3dCoreState, block: u64, index: u32, light_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     let .Some(w) = rd_u32_vec_checked(light_va, 26u32, 26u32) else { return D3DERR_INVALIDCALL }
     let ltype = w[0u64]
     if !in_range(ltype, 1u32, 5u32) { return D3DERR_INVALIDCALL }
@@ -795,7 +795,7 @@ priv fn sb_set_light_enable_impl(mut st: Wined3dCoreState, block: u64, index: u3
     S_OK
 }
 
-priv fn sb_get_light_impl(st: Wined3dCoreState, block: u64, index: u32, light_va: u64, enabled_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+priv fn sb_get_light_impl(st: Wined3dCoreState, block: u64, index: u32, light_va: u64, enabled_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     if !output_ok(light_va, 104u64) || !output_ok(enabled_va, 4u64) { return D3DERR_INVALIDCALL }
     let .Some(b) = st.blocks.get_view(block) else { return D3DERR_INVALIDCALL }
     let .Some(li) = b.lights.get_view(index) else { return D3DERR_INVALIDCALL }
@@ -804,13 +804,13 @@ priv fn sb_get_light_impl(st: Wined3dCoreState, block: u64, index: u32, light_va
     S_OK
 }
 
-priv fn sb_set_base_vertex_index_impl(mut st: Wined3dCoreState, block: u64, base: i32) needs { port_guest_mem.GuestMemSys } {
+priv fn sb_set_base_vertex_index_impl(mut st: Wined3dCoreState, block: u64, base: i32) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if st.blocks.get_view(block) is .Some(b) {
         guest_wr_i32(b.data_va + BS_BASE, base)
     }
 }
 
-priv fn sb_set_stream_source_impl(mut st: Wined3dCoreState, block: u64, idx: u32, buffer: u64, offset: u32, stride: u32) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+priv fn sb_set_stream_source_impl(mut st: Wined3dCoreState, block: u64, idx: u32, buffer: u64, offset: u32, stride: u32) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     if idx >= 16u32 { return D3DERR_INVALIDCALL }
     let off = BS_STREAMS + idx.to_u64() * 24u64
     if !block_bind_field(mut st, block, fk(FK_SOURCE, idx.to_u64()), buffer, off, false, 0u32) {
@@ -823,7 +823,7 @@ priv fn sb_set_stream_source_impl(mut st: Wined3dCoreState, block: u64, idx: u32
     S_OK
 }
 
-priv fn sb_set_stream_source_freq_impl(mut st: Wined3dCoreState, block: u64, idx: u32, divider: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn sb_set_stream_source_freq_impl(mut st: Wined3dCoreState, block: u64, idx: u32, divider: u32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let flags = divider & 0xC000_0000u32
     if idx >= 16u32 || divider == 0u32 || flags == 0xC000_0000u32 || (idx == 0u32 && flags == 0x8000_0000u32) {
         return D3DERR_INVALIDCALL
@@ -837,12 +837,12 @@ priv fn sb_set_stream_source_freq_impl(mut st: Wined3dCoreState, block: u64, idx
     S_OK
 }
 
-priv fn sb_set_texture_impl(mut st: Wined3dCoreState, block: u64, stage: u32, texture: u64) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+priv fn sb_set_texture_impl(mut st: Wined3dCoreState, block: u64, stage: u32, texture: u64) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     if stage >= 20u32 { return }
     let _ = block_bind_field(mut st, block, fk(FK_TEXTURE, stage.to_u64()), texture, BS_TEXTURES + stage.to_u64() * 8u64, false, 0u32)
 }
 
-priv fn sb_texture_changed_impl(mut st: Wined3dCoreState, block: u64, texture: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn sb_texture_changed_impl(mut st: Wined3dCoreState, block: u64, texture: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(b) = st.blocks.remove(block) else { return }
     for i in 0u64..20u64 {
         if (guest_rd_u64(b.data_va + BS_TEXTURES + i * 8u64) ?? 0u64) == texture {
@@ -852,7 +852,7 @@ priv fn sb_texture_changed_impl(mut st: Wined3dCoreState, block: u64, texture: u
     st.blocks.insert(block, move b)
 }
 
-priv fn sb_set_texture_lod_impl(mut st: Wined3dCoreState, block: u64, texture: u64, lod: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn sb_set_texture_lod_impl(mut st: Wined3dCoreState, block: u64, texture: u64, lod: u32) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let device = if st.blocks.get_view(block) is .Some(b) { b.device } else { return 0u32 }
     if !resource_for(st, device, texture, .Some(true)) { return 0u32 }
     let old = wined3d_texture_set_lod_impl(mut st, texture, lod)
@@ -860,7 +860,7 @@ priv fn sb_set_texture_lod_impl(mut st: Wined3dCoreState, block: u64, texture: u
     old
 }
 
-priv fn sb_depth_buffer_changed_impl(mut st: Wined3dCoreState, block: u64) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+priv fn sb_depth_buffer_changed_impl(mut st: Wined3dCoreState, block: u64) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     let decl = if st.blocks.get_view(block) is .Some(b) { guest_rd_u64(b.data_va + BS_DECLARATION) ?? 0u64 } else { return }
     let di = Wined3dCoreHost.ext_decl_info(decl)
     if di.found && di.has_depth_usage {

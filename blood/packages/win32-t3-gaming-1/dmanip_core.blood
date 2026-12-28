@@ -32,7 +32,7 @@ priv fn mat3x2_identity() -> Mat3x2 {
     Mat3x2 { m0: 1.0f32, m1: 0.0f32, m2: 0.0f32, m3: 1.0f32, m4: 0.0f32, m5: 0.0f32 }
 }
 
-priv fn read_matrix6(ptr: u64, count: u32) -> Result<Mat3x2, i32> needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+priv fn read_matrix6(ptr: u64, count: u32) -> Result<Mat3x2, i32> needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return .Err(E_POINTER) }
     if count != 6u32 { return .Err(E_INVALIDARG) }
     if !can_access(ptr, 24u64, false) { return .Err(E_POINTER) }
@@ -50,7 +50,7 @@ priv fn read_matrix6(ptr: u64, count: u32) -> Result<Mat3x2, i32> needs { port_g
     .Ok(Mat3x2 { m0, m1, m2, m3, m4, m5 })
 }
 
-priv fn write_matrix6(ptr: u64, count: u32, m: Mat3x2) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+priv fn write_matrix6(ptr: u64, count: u32, m: Mat3x2) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return E_POINTER }
     if count != 6u32 { return E_INVALIDARG }
     if !can_access(ptr, 24u64, true) { return E_POINTER }
@@ -90,7 +90,7 @@ priv fn create_dm_update_mgr(mut state: Gaming1State) -> Option<u64> needs { por
 priv fn dm_um_release(
     mut state: Gaming1State,
     this_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_obj_id(state, this_va, KIND_DM_UPDATE_MGR) else { return 0u32 }
     let .Some(obj) = state.dm_update_mgrs.remove(id) else { return 0u32 }
     if obj.refs <= 1u32 {
@@ -111,7 +111,7 @@ priv fn dispatch_dm_update_mgr(
     mut state: Gaming1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     match slot {
         0u64 => {
             if a.r8 == 0u64 { return hr_ret(E_POINTER) }
@@ -260,7 +260,7 @@ priv fn dm_primary_qi(
     kind: u32,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(id) = lookup_obj_id(state, this_va, kind) else { return E_INVALIDARG }
@@ -293,7 +293,7 @@ priv fn dm_primary_release(
     mut state: Gaming1State,
     this_va: u64,
     kind: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_obj_id(state, this_va, kind) else { return 0u32 }
     let .Some(obj) = state.dm_primaries.remove(id) else { return 0u32 }
     if obj.refs <= 1u32 {
@@ -313,7 +313,7 @@ priv fn dispatch_dm_primary(
     mut state: Gaming1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     match slot {
         0u64 => hr_ret(dm_primary_qi(mut state, a.rcx, KIND_DM_PRIMARY, a.rdx, a.r8))
         1u64 => dm_primary_add_ref(mut state, a.rcx, KIND_DM_PRIMARY).to_u64()
@@ -418,7 +418,7 @@ priv fn dispatch_dm_content(
     mut state: Gaming1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     match slot {
         0u64 => hr_ret(dm_primary_qi(mut state, a.rcx, KIND_DM_CONTENT, a.rdx, a.r8))
         1u64 => dm_primary_add_ref(mut state, a.rcx, KIND_DM_CONTENT).to_u64()
@@ -511,7 +511,7 @@ priv fn op_dm_dll_get_class_object(
     rclsid: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(clsid) = read_guid_opt(rclsid) else { return E_POINTER }
@@ -528,7 +528,7 @@ priv fn op_dm_dll_get_class_object(
 priv fn op_dm_dll_get_activation_factory(
     _acid: u64,
     factory_ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     if factory_ppv == 0u64 { return E_POINTER }
     write_null_out(factory_ppv)
     CLASS_E_CLASSNOTAVAILABLE

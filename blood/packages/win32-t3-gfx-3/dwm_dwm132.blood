@@ -87,7 +87,7 @@ priv fn policy_dword_nonzero(root: u64) -> bool needs { Win32T3Gfx3Host } {
 pub fn dwmp_get_global_state(
     st: Win32T3Gfx3State,
     state_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     if !rec_valid(state_va, 16u64, true) { return E_INVALIDARG }
     let .Some(raw) = rec_in_bytes(state_va, 16u64) else { return E_INVALIDARG }
     if !composition_enabled() { return DWM_E_COMPOSITIONDISABLED }
@@ -200,7 +200,7 @@ priv fn update_desktop_thumb_inner(
     src_va: u64,
     opacity: u8,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     if !composition_enabled() { return DWM_E_COMPOSITIONDISABLED }
     let .Some(dst) = rec_in_rect(dest_va) else { return E_INVALIDARG }
     let .Some(src) = rec_in_rect(src_va) else { return E_INVALIDARG }
@@ -243,7 +243,7 @@ pub fn dwmp_update_desktop_thumbnail(
     src_va: u64,
     opacity: u8,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     let saved = get_last_error()
     let hr = update_desktop_thumb_inner(mut st, hwnd, dest_va, src_va, opacity, flags)
     set_last_error(saved)
@@ -471,7 +471,7 @@ pub fn dwmp_create_animation_clock(
     mut st: Win32T3Gfx3State,
     id_va: u64,
     timeout_ms: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     if !composition_enabled() { return DWM_E_COMPOSITIONDISABLED }
     let .Some(guid) = rec_in_guid(id_va) else { return E_INVALIDARG }
     if guid_is_null(guid) || (timeout_ms > ANIM_CLOCK_MAX_TIMEOUT_MS && timeout_ms != ANIM_CLOCK_INFINITE) {
@@ -508,7 +508,7 @@ pub fn dwmp_begin_animation_clock(
     mut st: Win32T3Gfx3State,
     id_va: u64,
     timeout_ms: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     if !composition_enabled() { return DWM_E_COMPOSITIONDISABLED }
     let .Some(guid) = rec_in_guid(id_va) else { return E_INVALIDARG }
     coordinator_tick(mut st)
@@ -532,7 +532,7 @@ pub fn dwmp_begin_animation_clock(
 pub fn dwmp_end_animation_clock(
     mut st: Win32T3Gfx3State,
     id_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     if !composition_enabled() { return DWM_E_COMPOSITIONDISABLED }
     let .Some(guid) = rec_in_guid(id_va) else { return E_INVALIDARG }
     coordinator_tick(mut st)
@@ -555,7 +555,7 @@ pub fn dwmp_get_animation_clock_time(
     id_va: u64,
     which: u32,
     out_time_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     if !composition_enabled() { return DWM_E_COMPOSITIONDISABLED }
     if !rec_valid(out_time_va, 8u64, true) { return E_INVALIDARG }
     let .Some(guid) = rec_in_guid(id_va) else { return E_INVALIDARG }
@@ -576,7 +576,7 @@ pub fn dwmp_set_animation_clock_time(
     id_va: u64,
     which: u32,
     time_opt_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     if !composition_enabled() { return DWM_E_COMPOSITIONDISABLED }
     let .Some(guid) = rec_in_guid(id_va) else { return E_INVALIDARG }
     let has_prov = time_opt_va != 0u64
@@ -634,7 +634,7 @@ priv fn get_clock_token_inner(
     mut st: Win32T3Gfx3State,
     id_va: u64,
     out_token_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     if !rec_valid(out_token_va, 8u64, true) || !rec_out_u64(out_token_va, 0u64) { return E_INVALIDARG }
     if !composition_enabled() { return DWM_E_COMPOSITIONDISABLED }
     let .Some(guid) = rec_in_guid(id_va) else { return E_INVALIDARG }
@@ -681,7 +681,7 @@ pub fn dwmp_get_animation_clock_token(
     mut st: Win32T3Gfx3State,
     id_va: u64,
     out_token_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     let saved = get_last_error()
     let hr = get_clock_token_inner(mut st, id_va, out_token_va)
     set_last_error(saved)
@@ -718,7 +718,7 @@ priv fn begin_transition_inner(
     id: i32,
     in_guid_va: u64,
     out_guid_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     if !composition_enabled() { return DWM_E_COMPOSITIONDISABLED }
     let norm_in = if in_guid_va == 0u64 {
         Guid16 {}
@@ -807,7 +807,7 @@ priv fn begin_transition_inner(
 pub fn dwmp_begin_transition_request(
     mut st: Win32T3Gfx3State,
     id: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     dwmp_begin_transition_request_with_clock(mut st, id, 0u64, 0u64)
 }
 
@@ -816,7 +816,7 @@ pub fn dwmp_begin_transition_request_with_guid(
     mut st: Win32T3Gfx3State,
     id: i32,
     in_guid_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     dwmp_begin_transition_request_with_clock(mut st, id, in_guid_va, 0u64)
 }
 
@@ -826,7 +826,7 @@ pub fn dwmp_begin_transition_request_with_clock(
     id: i32,
     in_guid_va: u64,
     out_guid_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     let saved = get_last_error()
     let hr = begin_transition_inner(mut st, id, in_guid_va, out_guid_va)
     set_last_error(saved)

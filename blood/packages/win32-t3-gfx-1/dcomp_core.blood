@@ -94,7 +94,7 @@ priv fn dcomp_refresh_hz() -> u32 needs { Gfx1Host } {
     if hz > 0u32 { hz } else { 60u32 }
 }
 
-priv fn dcomp_wr_frame_stats(addr: u64, s: DcompFrameStatistics) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn dcomp_wr_frame_stats(addr: u64, s: DcompFrameStatistics) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(addr, 40u64) { return false }
     guest_wr_i64(addr, s.last_frame_time)
         && guest_wr_u32(addr + 8u64, s.rate_num)
@@ -461,7 +461,7 @@ priv fn trig_state_release(mut st: Gfx1State, state_id: u64) {
     }
 }
 
-priv fn trig_valid_output(st: Gfx1State, addr: u64) -> bool needs { Gfx1Host } {
+priv fn trig_valid_output(st: Gfx1State, addr: u64) -> bool needs { Gfx1Host, win32_rt_base.GuestIo } {
     direct_buffer_ok(addr, 8u64, true) && !overlaps_live_face(st, addr, 8u64)
 }
 
@@ -471,7 +471,7 @@ priv fn trig_publish(
     state_id: u64,
     is_channel_bound: bool,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     if st.dcomp_triggers.len() >= MAX_PRIVATE_DCOMP_OBJS { return win32_abi_core.E_OUTOFMEMORY }
     let id = next_u32_id(mut st)
     let .Some(face_va) = com_alloc_face(mut st, CK_DCOMP_TRIGGER, id, 0u8) else {
@@ -500,7 +500,7 @@ priv fn dcomp_trigger_add_ref(mut st: Gfx1State, id: u32) -> u32 {
     r
 }
 
-priv fn dcomp_trigger_release(mut st: Gfx1State, id: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn dcomp_trigger_release(mut st: Gfx1State, id: u32) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(t) = st.dcomp_triggers.remove(id) else { return 0u32 }
     if t.refs > 1u32 {
         t.refs -= 1u32
@@ -517,7 +517,7 @@ priv fn dcomp_dispatch_trigger(
     mut st: Gfx1State,
     slot: u64,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     let this_va = a.rcx
     match slot {
         0u64 => {
@@ -575,7 +575,7 @@ priv fn dcomp_dev2_create_shared_resource(
     dev_id: u32,
     riid: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     if !trig_valid_output(st, out_va) || !guest_wr_u64(out_va, 0u64) { return win32_abi_core.E_INVALIDARG }
     if !st.dcomp_devices.contains(dev_id) { return win32_abi_core.E_INVALIDARG }
     if !direct_buffer_ok(riid, 16u64, false) { return win32_abi_core.E_INVALIDARG }
@@ -593,7 +593,7 @@ priv fn dcomp_dev2_open_shared_resource_handle(
     dev_id: u32,
     res_va: u64,
     out_h: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     if !trig_valid_output(st, out_h) || !guest_wr_u64(out_h, 0u64) { return win32_abi_core.E_INVALIDARG }
     if !st.dcomp_devices.contains(dev_id) { return win32_abi_core.E_INVALIDARG }
     let .Some(fe) = com_lookup_kind(st, res_va, CK_DCOMP_TRIGGER) else { return win32_abi_core.E_INVALIDARG }
@@ -621,7 +621,7 @@ priv fn dcomp_dev2_open_shared_resource(
     handle: u64,
     riid: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     if !trig_valid_output(st, out_va) || !guest_wr_u64(out_va, 0u64) { return win32_abi_core.E_INVALIDARG }
     if handle == 0u64 || handle == win32_abi_core.INVALID_HANDLE_VALUE { return win32_abi_core.E_HANDLE }
     if !st.dcomp_devices.contains(dev_id) { return win32_abi_core.E_INVALIDARG }
@@ -686,7 +686,7 @@ priv fn dcomp_visual_subtree_contains(st: Gfx1State, root_id: u32, target_id: u3
     false
 }
 
-priv fn dcomp_shared_target_detach(mut st: Gfx1State, dup_h: u64, old_root: u64) needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+priv fn dcomp_shared_target_detach(mut st: Gfx1State, dup_h: u64, old_root: u64) needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     if old_root == 0u64 { return }
     let .Some(sv_id) = Gfx1Host.handle_resolve_dcomp(dup_h, DCOMP_HANDLE_KIND_SHARED_VISUAL) else { return }
     let .Some(sv) = st.dcomp_shared_visuals.get_view(sv_id) else { return }
@@ -700,7 +700,7 @@ priv fn dcomp_shared_target_detach(mut st: Gfx1State, dup_h: u64, old_root: u64)
     if removed != 0u64 { dcomp_any_release(mut st, removed) }
 }
 
-priv fn dcomp_shared_target_release(mut st: Gfx1State, id: u32) -> u32 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+priv fn dcomp_shared_target_release(mut st: Gfx1State, id: u32) -> u32 needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     let .Some(t) = st.dcomp_shared_targets.remove(id) else { return 0u32 }
     if t.refs > 1u32 {
         t.refs -= 1u32
@@ -721,7 +721,7 @@ priv fn dcomp_dispatch_shared_target(
     mut st: Gfx1State,
     slot: u64,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     let this_va = a.rcx
     match slot {
         0u64 => {
@@ -834,7 +834,7 @@ priv fn dcomp_dispatch_shared_target(
     }
 }
 
-priv fn dcomp_resolve_dev_from_arg(mut st: Gfx1State, ptr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+priv fn dcomp_resolve_dev_from_arg(mut st: Gfx1State, ptr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     if ptr <= 0xFFFFu64 { return .None }
     if com_lookup_face(st, ptr) is .Some(fe) {
         if fe.kind == CK_DCOMP_DEV1 || fe.kind == CK_DCOMP_DEV2 || fe.kind == CK_DCOMP_DEV3 {
@@ -873,7 +873,7 @@ pub fn dcomp_ord_1017(
     rendering_device: u64,
     iid_va: u64,
     out_dev: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     if !guest_writable(out_dev, 8u64) || !guest_wr_u64(out_dev, 0u64) {
         return win32_abi_core.E_INVALIDARG
     }
@@ -906,7 +906,7 @@ priv fn dcomp_ord_1031(
     stats_va: u64,
     min_fl_va: u64,
     max_fl_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     if !guest_writable(stats_va, 40u64) { return HRESULT_FROM_NT_ACCESS_VIOLATION }
     if (min_fl_va != 0u64 && !guest_writable(min_fl_va, 4u64))
         || (max_fl_va != 0u64 && !guest_writable(max_fl_va, 4u64))
@@ -931,7 +931,7 @@ priv fn dcomp_ord_1041(
     dev_or_vis: u64,
     out_vis: u64,
     out_h: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     if !guest_writable(out_vis, 8u64) || !guest_writable(out_h, 8u64) {
         return win32_abi_core.E_INVALIDARG
     }
@@ -975,7 +975,7 @@ priv fn dcomp_ord_1038(
     mut st: Gfx1State,
     shared_h: u64,
     out_target: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     if shared_h == 0u64 || shared_h == win32_abi_core.INVALID_HANDLE_VALUE
         || !guest_writable(out_target, 8u64) || !guest_wr_u64(out_target, 0u64)
     {
@@ -1014,7 +1014,7 @@ priv fn dcomp_ord_1039(
     dev_or_vis: u64,
     out_vis: u64,
     out_target: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     if !guest_writable(out_vis, 8u64) || !guest_writable(out_target, 8u64) {
         return win32_abi_core.E_INVALIDARG
     }

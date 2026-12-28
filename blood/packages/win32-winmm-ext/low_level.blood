@@ -396,7 +396,7 @@ priv fn ll_registrations() -> Vec<LlRegEntry> needs { WinmmExtHost } {
     move entries
 }
 
-priv fn ll_midi_map_find(mut state: WinmmExtState, name: str) -> MidiMap needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+priv fn ll_midi_map_find(mut state: WinmmExtState, name: str) -> MidiMap needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     let total = state.ll_midi_out.count
     let .Some(caps_va) = state_alloc_guest(mut state, 84u64) else { return .First }
     for idx in 0u32..total {
@@ -430,7 +430,7 @@ priv fn ll_midi_map_find(mut state: WinmmExtState, name: str) -> MidiMap needs {
     .First
 }
 
-priv fn ll_read_midi_map(mut state: WinmmExtState) -> MidiMap needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+priv fn ll_read_midi_map(mut state: WinmmExtState) -> MidiMap needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     let subkey = "Software\\Microsoft\\Windows\\CurrentVersion\\Multimedia\\MIDIMap"
     if WinmmExtHost.reg_get_string(HKEY_CURRENT_USER, subkey, "szPname") is .Some(s) {
         if !s.is_empty() {
@@ -458,7 +458,7 @@ priv fn ll_midi_map_id(map: MidiMap, out_count: u32) -> Option<u32> {
     }
 }
 
-priv fn ll_ensure_catalog(mut state: WinmmExtState) needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+priv fn ll_ensure_catalog(mut state: WinmmExtState) needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     if state.ll_initialized || !WinmmExtHost.has_guest_loader() {
         return
     }
@@ -499,7 +499,7 @@ priv fn ll_lookup_device(
     mut state: WinmmExtState,
     kind: LowLevelKind,
     id: u64,
-) -> Option<LowLevelDevice> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+) -> Option<LowLevelDevice> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     let local: u64 = if kind == .Mixer {
         let wc = mixer_wave_count().to_u64()
         if id < wc { return .None }
@@ -566,7 +566,7 @@ priv fn ll_resolve_device_or_port(
     kind: LowLevelKind,
     id: u64,
     invalid: u32,
-) -> Result<(LowLevelInterface, u32, u64, u64), u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+) -> Result<(LowLevelInterface, u32, u64, u64), u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     if kind != .Aux && id > 0xFFFFu64 && !is_wave_mapper(id) {
         match ll_begin_port(mut state, id, kind) {
             .Ok(p) => return .Ok((p.iface, p.local_id, p.user, id))
@@ -585,7 +585,7 @@ priv fn ll_get_caps(
     dst: u64,
     size: u32,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     if dst == 0u64 {
         return MMSYSERR_INVALPARAM
     }
@@ -628,7 +628,7 @@ priv fn ll_get_volume(
     kind: LowLevelKind,
     id: u64,
     dst: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     let (iface, local_id, user, pinned) = match ll_resolve_device_or_port(mut state, kind, id, MMSYSERR_INVALHANDLE) {
         .Ok(t) => t
         .Err(e) => return e
@@ -656,7 +656,7 @@ priv fn ll_set_volume(
     kind: LowLevelKind,
     id: u64,
     volume: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     let (iface, local_id, user, pinned) = match ll_resolve_device_or_port(mut state, kind, id, MMSYSERR_INVALHANDLE) {
         .Ok(t) => t
         .Err(e) => return e
@@ -672,7 +672,7 @@ priv fn ll_get_id(
     handle: u64,
     kind: LowLevelKind,
     dst: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     if !mm_writable(dst, 4u64) {
         return MMSYSERR_INVALPARAM
     }
@@ -719,7 +719,7 @@ priv fn ll_open(
     flags: u32,
     kind: LowLevelKind,
     stream: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     if !mm_writable(out_va, 8u64) {
         return MMSYSERR_INVALPARAM
     }
@@ -929,7 +929,7 @@ priv fn ll_connect(mut state: WinmmExtState, input: u64, output: u64, reserved: 
     MMSYSERR_NOERROR
 }
 
-priv fn midi_valid_stream(data_va: u64, size: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn midi_valid_stream(data_va: u64, size: u64) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let off: u64 = 0u64
     while off < size {
         if size - off < 12u64 {
@@ -954,7 +954,7 @@ priv fn ll_header(
     msg: u32,
     hdr_va: u64,
     size: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     let p = match ll_begin_port(mut state, handle, kind) {
         .Ok(v) => v
         .Err(e) => return e
@@ -1007,7 +1007,7 @@ priv fn ll_header(
     ret
 }
 
-priv fn ll_legacy_interface(msg: u32, p1: u64, p2: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+priv fn ll_legacy_interface(msg: u32, p1: u64, p2: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     if msg == 0x080Du32 {
         if !mm_writable(p1, 4u64) {
             return MMSYSERR_INVALPARAM
@@ -1029,7 +1029,7 @@ priv fn ll_message(
     msg: u32,
     p1: u64,
     p2: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     if handle <= 0xFFFFu64 || is_wave_mapper(handle) {
         if kind == .MidiOut && is_wave_mapper(handle) && msg == 0x2015u32 {
             ll_ensure_catalog(mut state)
@@ -1073,7 +1073,7 @@ priv fn ll_cache_patches(
     bank: u32,
     array_va: u64,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     let p = match ll_begin_port(mut state, handle, .MidiOut) {
         .Ok(v) => v
         .Err(e) => return e
@@ -1097,7 +1097,7 @@ priv fn ll_stream_message(
     msg: u32,
     p1: u64,
     p2: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     let p = match ll_begin_port(mut state, handle, .MidiOut) {
         .Ok(v) => v
         .Err(e) => return e
@@ -1128,23 +1128,23 @@ priv fn ll_stream_message(
 
 // --- Public AUX / MIDI / MIDI Stream exports ---
 
-pub fn aux_get_num_devs(mut state: WinmmExtState) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn aux_get_num_devs(mut state: WinmmExtState) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     ll_ensure_catalog(mut state)
     state.ll_aux.count
 }
-pub fn aux_get_dev_caps_a(mut state: WinmmExtState, id: u64, dst: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn aux_get_dev_caps_a(mut state: WinmmExtState, id: u64, dst: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     ll_get_caps(mut state, .Aux, id, dst, size, false)
 }
-pub fn aux_get_dev_caps_w(mut state: WinmmExtState, id: u64, dst: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn aux_get_dev_caps_w(mut state: WinmmExtState, id: u64, dst: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     ll_get_caps(mut state, .Aux, id, dst, size, true)
 }
-pub fn aux_get_volume(mut state: WinmmExtState, id: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn aux_get_volume(mut state: WinmmExtState, id: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     ll_get_volume(mut state, .Aux, id.to_u64(), out_va)
 }
-pub fn aux_set_volume(mut state: WinmmExtState, id: u32, vol: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn aux_set_volume(mut state: WinmmExtState, id: u32, vol: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     ll_set_volume(mut state, .Aux, id.to_u64(), vol)
 }
-pub fn aux_out_message(mut state: WinmmExtState, id: u32, msg: u32, p1: u64, p2: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn aux_out_message(mut state: WinmmExtState, id: u32, msg: u32, p1: u64, p2: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     let .Some(dev) = ll_lookup_device(mut state, .Aux, id.to_u64()) else { return MMSYSERR_INVALHANDLE }
     if (msg >= DRVM_INIT && msg <= DRVM_INIT_EX) || msg == 0x0805u32 {
         return MMSYSERR_NOTSUPPORTED
@@ -1152,32 +1152,32 @@ pub fn aux_out_message(mut state: WinmmExtState, id: u32, msg: u32, p1: u64, p2:
     ll_iface_send(mut state, dev.iface, dev.local_id, msg, 0u64, p1, p2)
 }
 
-pub fn midi_in_get_num_devs(mut state: WinmmExtState) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn midi_in_get_num_devs(mut state: WinmmExtState) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     ll_ensure_catalog(mut state)
     state.ll_midi_in.count
 }
-pub fn midi_in_get_dev_caps_a(mut state: WinmmExtState, id: u64, dst: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn midi_in_get_dev_caps_a(mut state: WinmmExtState, id: u64, dst: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     ll_get_caps(mut state, .MidiIn, id, dst, size, false)
 }
-pub fn midi_in_get_dev_caps_w(mut state: WinmmExtState, id: u64, dst: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn midi_in_get_dev_caps_w(mut state: WinmmExtState, id: u64, dst: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     ll_get_caps(mut state, .MidiIn, id, dst, size, true)
 }
-pub fn midi_in_open(mut state: WinmmExtState, out_va: u64, id: u32, cb: u64, inst: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn midi_in_open(mut state: WinmmExtState, out_va: u64, id: u32, cb: u64, inst: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     ll_open(mut state, out_va, id, cb, inst, flags, .MidiIn, false)
 }
 pub fn midi_in_close(mut state: WinmmExtState, h: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     ll_close(mut state, h, .MidiIn, false)
 }
-pub fn midi_in_get_id(state: WinmmExtState, h: u64, dst: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn midi_in_get_id(state: WinmmExtState, h: u64, dst: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     ll_get_id(state, h, .MidiIn, dst)
 }
-pub fn midi_in_prepare_header(mut state: WinmmExtState, h: u64, hdr: u64, sz: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn midi_in_prepare_header(mut state: WinmmExtState, h: u64, hdr: u64, sz: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     ll_header(mut state, h, .MidiIn, MIDM_PREPARE, hdr, sz)
 }
-pub fn midi_in_unprepare_header(mut state: WinmmExtState, h: u64, hdr: u64, sz: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn midi_in_unprepare_header(mut state: WinmmExtState, h: u64, hdr: u64, sz: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     ll_header(mut state, h, .MidiIn, MIDM_UNPREPARE, hdr, sz)
 }
-pub fn midi_in_add_buffer(mut state: WinmmExtState, h: u64, hdr: u64, sz: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn midi_in_add_buffer(mut state: WinmmExtState, h: u64, hdr: u64, sz: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     ll_header(mut state, h, .MidiIn, MIDM_ADDBUFFER, hdr, sz)
 }
 pub fn midi_in_start(mut state: WinmmExtState, h: u64) -> u32 needs { WinmmExtHost, WinmmExtStateLease } {
@@ -1189,57 +1189,57 @@ pub fn midi_in_stop(mut state: WinmmExtState, h: u64) -> u32 needs { WinmmExtHos
 pub fn midi_in_reset(mut state: WinmmExtState, h: u64) -> u32 needs { WinmmExtHost, WinmmExtStateLease } {
     ll_port_send(mut state, h, .MidiIn, MIDM_RESET, 0u64, 0u64)
 }
-pub fn midi_in_message(mut state: WinmmExtState, h: u64, msg: u32, p1: u64, p2: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn midi_in_message(mut state: WinmmExtState, h: u64, msg: u32, p1: u64, p2: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     ll_message(mut state, h, .MidiIn, msg, p1, p2)
 }
 
-pub fn midi_out_get_num_devs(mut state: WinmmExtState) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn midi_out_get_num_devs(mut state: WinmmExtState) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     ll_ensure_catalog(mut state)
     state.ll_midi_out.count
 }
-pub fn midi_out_get_dev_caps_a(mut state: WinmmExtState, id: u64, dst: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn midi_out_get_dev_caps_a(mut state: WinmmExtState, id: u64, dst: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     ll_get_caps(mut state, .MidiOut, id, dst, size, false)
 }
-pub fn midi_out_get_dev_caps_w(mut state: WinmmExtState, id: u64, dst: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn midi_out_get_dev_caps_w(mut state: WinmmExtState, id: u64, dst: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     ll_get_caps(mut state, .MidiOut, id, dst, size, true)
 }
-pub fn midi_out_open(mut state: WinmmExtState, out_va: u64, id: u32, cb: u64, inst: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn midi_out_open(mut state: WinmmExtState, out_va: u64, id: u32, cb: u64, inst: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     ll_open(mut state, out_va, id, cb, inst, flags, .MidiOut, false)
 }
 pub fn midi_out_close(mut state: WinmmExtState, h: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     ll_close(mut state, h, .MidiOut, false)
 }
-pub fn midi_out_get_id(state: WinmmExtState, h: u64, dst: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn midi_out_get_id(state: WinmmExtState, h: u64, dst: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     ll_get_id(state, h, .MidiOut, dst)
 }
-pub fn midi_out_get_volume(mut state: WinmmExtState, h: u64, dst: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn midi_out_get_volume(mut state: WinmmExtState, h: u64, dst: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     ll_get_volume(mut state, .MidiOut, h, dst)
 }
-pub fn midi_out_set_volume(mut state: WinmmExtState, h: u64, vol: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn midi_out_set_volume(mut state: WinmmExtState, h: u64, vol: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     ll_set_volume(mut state, .MidiOut, h, vol)
 }
-pub fn midi_out_prepare_header(mut state: WinmmExtState, h: u64, hdr: u64, sz: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn midi_out_prepare_header(mut state: WinmmExtState, h: u64, hdr: u64, sz: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     ll_header(mut state, h, .MidiOut, MODM_PREPARE, hdr, sz)
 }
-pub fn midi_out_unprepare_header(mut state: WinmmExtState, h: u64, hdr: u64, sz: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn midi_out_unprepare_header(mut state: WinmmExtState, h: u64, hdr: u64, sz: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     ll_header(mut state, h, .MidiOut, MODM_UNPREPARE, hdr, sz)
 }
 pub fn midi_out_short_msg(mut state: WinmmExtState, h: u64, data: u32) -> u32 needs { WinmmExtHost, WinmmExtStateLease } {
     ll_port_send(mut state, h, .MidiOut, MODM_DATA, data.to_u64(), 0u64)
 }
-pub fn midi_out_long_msg(mut state: WinmmExtState, h: u64, hdr: u64, sz: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn midi_out_long_msg(mut state: WinmmExtState, h: u64, hdr: u64, sz: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     ll_header(mut state, h, .MidiOut, MODM_LONGDATA, hdr, sz)
 }
 pub fn midi_out_reset(mut state: WinmmExtState, h: u64) -> u32 needs { WinmmExtHost, WinmmExtStateLease } {
     ll_port_send(mut state, h, .MidiOut, MODM_RESET, 0u64, 0u64)
 }
-pub fn midi_out_cache_patches(mut state: WinmmExtState, h: u64, bank: u32, arr: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn midi_out_cache_patches(mut state: WinmmExtState, h: u64, bank: u32, arr: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     ll_cache_patches(mut state, h, MODM_CACHEPATCHES, bank, arr, flags)
 }
-pub fn midi_out_cache_drum_patches(mut state: WinmmExtState, h: u64, patch: u32, arr: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn midi_out_cache_drum_patches(mut state: WinmmExtState, h: u64, patch: u32, arr: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     ll_cache_patches(mut state, h, MODM_CACHEDRUMPATCHES, patch, arr, flags)
 }
-pub fn midi_out_message(mut state: WinmmExtState, h: u64, msg: u32, p1: u64, p2: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn midi_out_message(mut state: WinmmExtState, h: u64, msg: u32, p1: u64, p2: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     ll_message(mut state, h, .MidiOut, msg, p1, p2)
 }
 
@@ -1258,7 +1258,7 @@ pub fn midi_stream_open(
     cb: u64,
     inst: u64,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     if count != 1u32 || !mm_accessible(id_va, 4u64, false) {
         return MMSYSERR_INVALPARAM
     }
@@ -1268,21 +1268,21 @@ pub fn midi_stream_open(
 pub fn midi_stream_close(mut state: WinmmExtState, h: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     ll_close(mut state, h, .MidiOut, true)
 }
-pub fn midi_stream_out(mut state: WinmmExtState, h: u64, hdr: u64, sz: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn midi_stream_out(mut state: WinmmExtState, h: u64, hdr: u64, sz: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     ll_header(mut state, h, .MidiOut, MODM_STRMDATA, hdr, sz)
 }
-pub fn midi_stream_pause(mut state: WinmmExtState, h: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn midi_stream_pause(mut state: WinmmExtState, h: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     ll_stream_message(mut state, h, MODM_PAUSE, 0u64, 0u64)
 }
-pub fn midi_stream_restart(mut state: WinmmExtState, h: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn midi_stream_restart(mut state: WinmmExtState, h: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     ll_stream_message(mut state, h, MODM_RESTART, 0u64, 0u64)
 }
-pub fn midi_stream_stop(mut state: WinmmExtState, h: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn midi_stream_stop(mut state: WinmmExtState, h: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     ll_stream_message(mut state, h, MODM_STOP, 0u64, 0u64)
 }
-pub fn midi_stream_position(mut state: WinmmExtState, h: u64, time_va: u64, sz: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn midi_stream_position(mut state: WinmmExtState, h: u64, time_va: u64, sz: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     ll_stream_message(mut state, h, MODM_GETPOS, time_va, sz.to_u64())
 }
-pub fn midi_stream_property(mut state: WinmmExtState, h: u64, prop_va: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn midi_stream_property(mut state: WinmmExtState, h: u64, prop_va: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     ll_stream_message(mut state, h, MODM_PROPERTIES, prop_va, flags.to_u64())
 }

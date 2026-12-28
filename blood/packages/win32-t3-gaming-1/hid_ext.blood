@@ -36,7 +36,7 @@ priv fn is_raw_preparsed_magic(hdr: [u8]) -> bool {
         && hdr[4] == 0x20u8 && hdr[5] == 0x52u8 && hdr[6] == 0x41u8 && hdr[7] == 0x57u8
 }
 
-priv fn resolve_preparsed(pp: u64) -> Option<HidCaps> needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+priv fn resolve_preparsed(pp: u64) -> Option<HidCaps> needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     if pp == 0u64 { return .None }
     if Gaming1Host.hid_preparsed_descriptor(pp) is .Some(raw) {
         return hid_parse_descriptor(raw.view_of())
@@ -63,7 +63,7 @@ priv fn op_hidd_flush_queue(h: u64) -> u64 needs { port_guest_mem.GuestMemSys, G
     1u64
 }
 
-priv fn op_hidd_get_num_input_buffers(h: u64, n_ptr: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+priv fn op_hidd_get_num_input_buffers(h: u64, n_ptr: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     let .Some(count) = Gaming1Host.hid_get_num_input_buffers(h) else {
         set_last_error(ERROR_INVALID_HANDLE)
         return 0u64
@@ -102,7 +102,7 @@ priv fn op_hidd_get_configuration(
     h: u64,
     cfg_ptr: u64,
     length: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     let info = Gaming1Host.hid_handle_info(h)
     if info.kind is .Invalid {
         set_last_error(ERROR_INVALID_HANDLE)
@@ -135,7 +135,7 @@ priv fn op_hidd_set_configuration(
     h: u64,
     cfg_ptr: u64,
     length: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     let info = Gaming1Host.hid_handle_info(h)
     if info.kind is .Invalid {
         set_last_error(ERROR_INVALID_HANDLE)
@@ -171,7 +171,7 @@ priv fn op_hidd_get_indexed_string(
     index: u32,
     buf: u64,
     bytes: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     let info = Gaming1Host.hid_handle_info(h)
     match info.kind {
         .Invalid => { set_last_error(ERROR_INVALID_HANDLE); return 0u64 }
@@ -219,7 +219,7 @@ priv fn hidd_optional_descriptor(
     buf: u64,
     bytes: u32,
     physical: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     match Gaming1Host.hid_handle_info(h).kind {
         .Invalid => { set_last_error(ERROR_INVALID_HANDLE); return 0u64 }
         .Disconnected => { set_last_error(ERROR_DEVICE_NOT_CONNECTED); return 0u64 }
@@ -267,7 +267,7 @@ priv fn hidd_optional_descriptor(
     1u64
 }
 
-priv fn op_hidd_hello(buf: u64, buf_len: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn op_hidd_hello(buf: u64, buf_len: u32) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let hello: [u8; 7] = [0x48u8, 0x65u8, 0x6Cu8, 0x6Cu8, 0x6Fu8, 0x0Au8, 0x00u8] // "Hello\n\0"
     if buf == 0u64 {
         if buf_len > 0u32 {
@@ -292,7 +292,7 @@ priv fn op_hidd_hello(buf: u64, buf_len: u32) -> u32 needs { port_guest_mem.Gues
 priv fn hid_read_usage_list(
     list: u64,
     length: u32,
-) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     if list == 0u64 || length > MAX_HID_USAGE_LIST_LEN { return .None }
     let bytes = length.to_u64() * 2u64
     if !valid_span_raw(list, bytes) { return .None }
@@ -303,7 +303,7 @@ priv fn hid_read_usage_list(
     let max_items = readable / 2u64
     let out: Vec<u16> = []
     for i in 0u64..max_items {
-        let u = guest_rd_u16(list + i * 2u64)
+        let .Some(u) = win32_rt_base.rd_u16_io(list + i * 2u64) else { return .None }
         if u == 0u16 { return .Some(move out) }
         out.push(u)
     }
@@ -315,7 +315,7 @@ priv fn hid_write_diff(
     other: [u16],
     out_va: u64,
     length: u64,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let present: Set<u16> = Set.new()
     for i in 0u64..other.len() { let _ = present.insert(other[i]) }
     let written: u64 = 0u64
@@ -337,7 +337,7 @@ priv fn op_hidp_usage_list_difference(
     breaks_va: u64,
     makes_va: u64,
     length: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     if length == 0u32 { return HIDP_STATUS_SUCCESS }
     if length > MAX_HID_USAGE_LIST_LEN { return STATUS_INVALID_PARAMETER }
     let bytes = length.to_u64() * 2u64
@@ -359,7 +359,7 @@ priv fn op_hidp_get_extended_attributes(
     pp: u64,
     attrs_va: u64,
     length_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     let t = ty.to_u64()
     if t > HIDP_FEATURE { return HIDP_STATUS_INVALID_REPORT_TYPE }
     if length_va == 0u64 || !can_access(length_va, 4u64, true) { return HIDP_STATUS_BUFFER_TOO_SMALL }
@@ -409,7 +409,7 @@ priv fn op_hidp_initialize_report_for_id(
     pp: u64,
     report_va: u64,
     report_len: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     if report_va == 0u64 || report_len == 0u32 || !can_access(report_va, report_len.to_u64(), true) {
         return HIDP_STATUS_INVALID_REPORT_LENGTH
     }
@@ -435,7 +435,7 @@ priv fn op_hidp_initialize_report_for_id(
 priv fn op_hidp_max_data_list_length(
     ty: u32,
     pp: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     let t = ty.to_u64()
     if t > HIDP_FEATURE { return 0u32 }
     let .Some(caps) = resolve_preparsed(pp) else { return 0u32 }
@@ -463,7 +463,7 @@ priv fn hid_find_button_array(
     report_va: u64,
     length: u32,
     writable: bool,
-) -> Result<(u64, u16), i32> needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> Result<(u64, u16), i32> needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     let t = ty.to_u64()
     if t > HIDP_FEATURE { return .Err(HIDP_STATUS_INVALID_REPORT_TYPE) }
     let .Some(caps) = resolve_preparsed(pp) else { return .Err(HIDP_STATUS_INVALID_PREPARSED_DATA) }
@@ -513,7 +513,7 @@ priv fn op_hidp_get_button_array(
     pp: u64,
     report_va: u64,
     report_len: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     if count_va == 0u64 || !can_access(count_va, 2u64, true) { return HIDP_STATUS_BUFFER_TOO_SMALL }
     let (start, fields) = match hid_find_button_array(ty, page, collection, usage, pp, report_va, report_len, false) {
         .Ok(v) => v
@@ -557,7 +557,7 @@ priv fn op_hidp_set_button_array(
     pp: u64,
     report_va: u64,
     report_len: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     if ty != HIDP_OUTPUT.to_u32() && ty != HIDP_FEATURE.to_u32() {
         return HIDP_STATUS_INVALID_REPORT_TYPE
     }
@@ -620,7 +620,7 @@ priv fn op_hidp_get_usage_value_array(
     pp: u64,
     report_va: u64,
     report_len: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     if report_va == 0u64 || report_len == 0u32 || !can_access(report_va, report_len.to_u64(), false) {
         return HIDP_STATUS_INVALID_REPORT_LENGTH
     }
@@ -652,7 +652,7 @@ priv fn op_hidp_set_usage_value_array(
     pp: u64,
     report_va: u64,
     report_len: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     if report_va == 0u64 || report_len == 0u32 || !can_access(report_va, report_len.to_u64(), true) {
         return HIDP_STATUS_INVALID_REPORT_LENGTH
     }
@@ -684,7 +684,7 @@ priv fn op_hidp_set_usage_value(
     report_va: u64,
     report_len: u32,
     scaled: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     if report_va == 0u64 || report_len == 0u32 || !can_access(report_va, report_len.to_u64(), true) {
         return HIDP_STATUS_INVALID_REPORT_LENGTH
     }
@@ -728,7 +728,7 @@ priv fn op_hidp_set_or_unset_usages(
     report_va: u64,
     report_len: u32,
     is_set: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     if len_va == 0u64 || !can_access(len_va, 4u64, true) { return HIDP_STATUS_INVALID_PREPARSED_DATA }
     if report_va == 0u64 || report_len == 0u32 || !can_access(report_va, report_len.to_u64(), true) {
         return HIDP_STATUS_INVALID_REPORT_LENGTH
@@ -815,7 +815,7 @@ priv fn op_hidp_get_data(
     pp: u64,
     report_va: u64,
     report_len: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     if data_len_va == 0u64 || !can_access(data_len_va, 4u64, true) { return HIDP_STATUS_INVALID_PREPARSED_DATA }
     if report_va == 0u64 || report_len == 0u32 || !can_access(report_va, report_len.to_u64(), false) {
         return HIDP_STATUS_INVALID_REPORT_LENGTH
@@ -911,7 +911,7 @@ priv fn op_hidp_set_data(
     pp: u64,
     report_va: u64,
     report_len: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     if data_len_va == 0u64 || !can_access(data_len_va, 4u64, true) { return HIDP_STATUS_INVALID_PREPARSED_DATA }
     if report_va == 0u64 || report_len == 0u32 || !can_access(report_va, report_len.to_u64(), true) {
         return HIDP_STATUS_INVALID_REPORT_LENGTH

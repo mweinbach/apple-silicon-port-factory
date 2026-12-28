@@ -78,15 +78,15 @@ priv const MC_RESET_CNT: u64 = 0x218u64
 priv const MC_RES_TABLE: u64 = 0x300u64 // 8 slots * 128 bytes = 1024 bytes
 priv const MC_RES_STRIDE: u64 = 128u64
 
-priv fn mc_rd(ctrl: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn mc_rd(ctrl: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_rd_u64(ctrl + off) ?? 0u64
 }
 
-priv fn mc_wr(ctrl: u64, off: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn mc_wr(ctrl: u64, off: u64, v: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_wr_u64(ctrl + off, v)
 }
 
-priv fn mc_inc(ctrl: u64, off: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn mc_inc(ctrl: u64, off: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     mc_wr(ctrl, off, mc_rd(ctrl, off) + 1u64)
 }
 
@@ -109,7 +109,7 @@ priv fn mc_init_res(
     row: u32,
     size: u32,
     addr: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let base = ctrl + MC_RES_TABLE + idx * MC_RES_STRIDE
     guest_wr_u32(base, 1u32) // valid
     guest_wr_u32(base + 4u64, kind)
@@ -133,7 +133,7 @@ priv fn mc_init_res(
     MH_RES_BASE + idx
 }
 
-priv fn mc_make_view(ctrl: u64, res: u64, fmt: u32, flags: u32, cnt: u32) -> ViewInfo needs { port_guest_mem.GuestMemSys } {
+priv fn mc_make_view(ctrl: u64, res: u64, fmt: u32, flags: u32, cnt: u32) -> ViewInfo needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(b) = mc_res_slot(ctrl, res) else { return ViewInfo {} }
     let kind = guest_rd_u32(b + 4u64) ?? 0u32
     let w = guest_rd_u32(b + 24u64) ?? 0u32
@@ -153,7 +153,7 @@ priv fn mc_make_view(ctrl: u64, res: u64, fmt: u32, flags: u32, cnt: u32) -> Vie
     }
 }
 
-priv fn mc_res_info(ctrl: u64, res: u64) -> HostResourceInfo needs { port_guest_mem.GuestMemSys } {
+priv fn mc_res_info(ctrl: u64, res: u64) -> HostResourceInfo needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(b) = mc_res_slot(ctrl, res) else { return HostResourceInfo {} }
     if (guest_rd_u32(b) ?? 0u32) == 0u32 { return HostResourceInfo {} }
     HostResourceInfo {
@@ -181,7 +181,7 @@ priv fn mc_res_info(ctrl: u64, res: u64) -> HostResourceInfo needs { port_guest_
     }
 }
 
-priv fn mc_sub_info(ctrl: u64, res: u64, idx: u32) -> HostSubInfo needs { port_guest_mem.GuestMemSys } {
+priv fn mc_sub_info(ctrl: u64, res: u64, idx: u32) -> HostSubInfo needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if idx != 0u32 { return HostSubInfo {} }
     let .Some(b) = mc_res_slot(ctrl, res) else { return HostSubInfo {} }
     if (guest_rd_u32(b) ?? 0u32) == 0u32 { return HostSubInfo {} }
@@ -225,7 +225,7 @@ priv fn mc_monitor() -> HostMonitor {
     }
 }
 
-priv layer MockWined3dHost(ctrl: u64): Wined3dExtHost needs { port_guest_mem.GuestMemSys } {
+priv layer MockWined3dHost(ctrl: u64): Wined3dExtHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
         len == 0u64 || (addr > 0xFFFFu64 && checked_add64(addr, len).is_some())
     }
@@ -575,7 +575,7 @@ priv layer MockWined3dHost(ctrl: u64): Wined3dExtHost needs { port_guest_mem.Gue
     }
 }
 
-priv fn mc_setup(mut st: Wined3dExtState) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn mc_setup(mut st: Wined3dExtState) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let ctrl = t_buf(mut st, 4096u64)
     mc_wr(ctrl, MC_PRED_ALLOW, 1u64)
     mc_wr(ctrl, MC_WIN_W, 800u64)
@@ -597,7 +597,7 @@ priv fn mc_setup(mut st: Wined3dExtState) -> u64 needs { port_guest_mem.GuestMem
 }
 
 test "wined3d ext mock adapter output and swapchain state" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = new()
         let ctrl = mc_setup(mut st)
         let root = mc_rd(ctrl, MC_ROOT)
@@ -660,7 +660,7 @@ test "wined3d ext mock adapter output and swapchain state" {
 }
 
 test "wined3d ext mock palette decl and shader" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = new()
         let ctrl = mc_setup(mut st)
         let entries = t_odd_buf(mut st, 1024u64)
@@ -717,7 +717,7 @@ test "wined3d ext mock palette decl and shader" {
 }
 
 test "wined3d ext mock views deferred map commands and clear" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = new()
         let ctrl = mc_setup(mut st)
         let tex_mem = t_buf(mut st, 64u64) // 4x4 RGBA8
@@ -809,7 +809,7 @@ test "wined3d ext mock views deferred map commands and clear" {
     }
 }
 
-priv fn t_write_rhw(vb_mem: u64, idx: u64, x: f32, y: f32, bgra: u32) needs { port_guest_mem.GuestMemSys } {
+priv fn t_write_rhw(vb_mem: u64, idx: u64, x: f32, y: f32, bgra: u32) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let b = vb_mem + idx * 20u64
     guest_wr_u32(b, std.f32.to_bits(x))
     guest_wr_u32(b + 4u64, std.f32.to_bits(y))
@@ -819,7 +819,7 @@ priv fn t_write_rhw(vb_mem: u64, idx: u64, x: f32, y: f32, bgra: u32) needs { po
 }
 
 test "wined3d ext mock draw raster and process vertices" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = new()
         let ctrl = mc_setup(mut st)
         let rtv_mem = t_buf(mut st, 64u64) // 4x4 RGBA8
@@ -873,7 +873,7 @@ test "wined3d ext mock draw raster and process vertices" {
 }
 
 test "wined3d ext mock compute tgsm barrier atomic and indirect" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = new()
         let ctrl = mc_setup(mut st)
         // [numthreads(4, 1, 1)], TGSM reverse + atomic_iadd + sync_g_t.
@@ -952,7 +952,7 @@ test "wined3d ext mock compute tgsm barrier atomic and indirect" {
 }
 
 test "wined3d ext mock vk device and resource refcount" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = new()
         let ctrl = mc_setup(mut st)
         let vtbl = t_odd_buf(mut st, 24u64)
@@ -1011,7 +1011,7 @@ test "wined3d ext mock vk device and resource refcount" {
 }
 
 test "wined3d ext mock decoder lifecycle" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = new()
         let ctrl = mc_setup(mut st)
         let ddesc = t_odd_buf(mut st, 32u64)

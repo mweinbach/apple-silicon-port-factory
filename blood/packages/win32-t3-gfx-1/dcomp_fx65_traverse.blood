@@ -37,7 +37,7 @@ priv fn fx_take_guest_hstring(h: u64, max_units: u64) -> Option<str> needs { Gfx
     .Some(move s)
 }
 
-priv fn fx_read_effect_id(mut st: Gfx1State, interop: u64) -> (i32, port_bytes.Guid) needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+priv fn fx_read_effect_id(mut st: Gfx1State, interop: u64) -> (i32, port_bytes.Guid) needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     let .Some(sc) = heap_alloc(mut st, 16u64) else { return (win32_abi_core.E_OUTOFMEMORY, GUID_NULL) }
     let .Some(raw) = ext_com_call(interop, 3u64, sc, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) else {
         heap_free(mut st, sc)
@@ -49,7 +49,7 @@ priv fn fx_read_effect_id(mut st: Gfx1State, interop: u64) -> (i32, port_bytes.G
     (hr, g)
 }
 
-priv fn fx_read_u32_out(mut st: Gfx1State, obj: u64, slot: u64) -> (i32, u32) needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+priv fn fx_read_u32_out(mut st: Gfx1State, obj: u64, slot: u64) -> (i32, u32) needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     let .Some(sc) = heap_alloc(mut st, 4u64) else { return (win32_abi_core.E_OUTOFMEMORY, 0u32) }
     let .Some(raw) = ext_com_call(obj, slot, sc, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) else {
         heap_free(mut st, sc)
@@ -61,7 +61,7 @@ priv fn fx_read_u32_out(mut st: Gfx1State, obj: u64, slot: u64) -> (i32, u32) ne
     (hr, v)
 }
 
-priv fn fx_read_ptr_out(mut st: Gfx1State, obj: u64, slot: u64) -> (i32, u64) needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+priv fn fx_read_ptr_out(mut st: Gfx1State, obj: u64, slot: u64) -> (i32, u64) needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     let .Some(sc) = heap_alloc(mut st, 8u64) else { return (win32_abi_core.E_OUTOFMEMORY, 0u64) }
     let .Some(raw) = ext_com_call(obj, slot, sc, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) else {
         heap_free(mut st, sc)
@@ -73,7 +73,7 @@ priv fn fx_read_ptr_out(mut st: Gfx1State, obj: u64, slot: u64) -> (i32, u64) ne
     (hr, v)
 }
 
-priv fn fx_read_ptr_out_idx(mut st: Gfx1State, obj: u64, slot: u64, idx: u64) -> (i32, u64) needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+priv fn fx_read_ptr_out_idx(mut st: Gfx1State, obj: u64, slot: u64, idx: u64) -> (i32, u64) needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     let .Some(sc) = heap_alloc(mut st, 8u64) else { return (win32_abi_core.E_OUTOFMEMORY, 0u64) }
     let .Some(raw) = ext_com_call(obj, slot, idx, sc, 0u64, 0u64, 0u64, 0u64, 0u64) else {
         heap_free(mut st, sc)
@@ -85,7 +85,7 @@ priv fn fx_read_ptr_out_idx(mut st: Gfx1State, obj: u64, slot: u64, idx: u64) ->
     (hr, v)
 }
 
-priv fn fx_read_u8_out(mut st: Gfx1State, obj: u64, slot: u64) -> (i32, u8) needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+priv fn fx_read_u8_out(mut st: Gfx1State, obj: u64, slot: u64) -> (i32, u8) needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     let .Some(sc) = heap_alloc(mut st, 4u64) else { return (win32_abi_core.E_OUTOFMEMORY, 0u8) }
     let .Some(raw) = ext_com_call(obj, slot, sc, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) else {
         heap_free(mut st, sc)
@@ -97,7 +97,7 @@ priv fn fx_read_u8_out(mut st: Gfx1State, obj: u64, slot: u64) -> (i32, u8) need
     (hr, v)
 }
 
-priv fn fx_trav_cleanup(mut tr: FxTraverser) needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+priv fn fx_trav_cleanup(mut tr: FxTraverser) needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     for i in 0u64..tr.named_effects.len() { ext_com_release(tr.named_effects[i].interop) }
     tr.named_effects.clear()
     for i in 0u64..tr.pinned.len() { ext_com_release(tr.pinned[i]) }
@@ -153,7 +153,7 @@ priv fn fx_trav_enum(
     can_chain: bool,
     under_ext: bool,
     depth: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     if depth > FX_MAX_GRAPH_DEPTH { return win32_abi_core.E_INVALIDARG }
     let .Some(unk) = ext_com_qi(mut st, effect_va, IID_IUNKNOWN) else { return win32_abi_core.E_INVALIDARG }
     let identity = unk
@@ -229,7 +229,7 @@ priv fn fx_visit_property(
     pv_raw: u64,
     meta: FxPropMeta,
     mut dst: Vec<u8>,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     let .Some(pv) = ext_com_qi(mut st, pv_raw, IID_IPROPERTY_VALUE) else { return win32_abi_core.E_INVALIDARG }
     let (hr_t, ptype_u) = fx_read_u32_out(mut st, pv, 6u64)
     if hr_t < 0i32 { ext_com_release(pv); return hr_t }
@@ -308,7 +308,7 @@ priv fn fx_trav_visit_effect(
     sg_idx: u32,
     mut sg: FxSubgraph,
     depth: u64,
-) -> (i32, u32) needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+) -> (i32, u32) needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     if depth > FX_MAX_GRAPH_DEPTH { return (win32_abi_core.E_INVALIDARG, 0u32) }
     let .Some(interop) = ext_com_qi(mut st, effect_va, IID_IGRAPHICS_EFFECT_D2_D1_INTEROP) else {
         return (win32_abi_core.E_INVALIDARG, 0u32)
@@ -434,7 +434,7 @@ priv fn fx_trav_add_synth_composite(mut tr: FxTraverser, sg_idx: u32, mut sg: Fx
     win32_abi_core.S_OK
 }
 
-priv fn fx_trav_visit_anim_prop(mut st: Gfx1State, mut tr: FxTraverser, full_name: str) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+priv fn fx_trav_visit_anim_prop(mut st: Gfx1State, mut tr: FxTraverser, full_name: str) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     if full_name.is_empty() { return win32_abi_core.E_INVALIDARG }
     for i in 0u64..tr.graph.animatable_props.len() {
         if ascii_eq_ignore_case(tr.graph.animatable_props[i].name, full_name) { return win32_abi_core.E_INVALIDARG }
@@ -476,7 +476,7 @@ priv fn fx_trav_visit_anim_prop(mut st: Gfx1State, mut tr: FxTraverser, full_nam
     win32_abi_core.S_OK
 }
 
-priv fn fx_traverse_run(mut st: Gfx1State, root_raw: u64, iterable_raw: u64) -> (i32, FxGraph) needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+priv fn fx_traverse_run(mut st: Gfx1State, root_raw: u64, iterable_raw: u64) -> (i32, FxGraph) needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     let tr = FxTraverser {
         graph: FxGraph { revision: .Wuc17763, named_inputs: Vec.new(), subgraphs: Vec.new(), nodes: Vec.new(), animatable_props: Vec.new() }
         visited: Set.new()

@@ -39,19 +39,19 @@ priv struct D3drmCfObj {
     face_va: u64
 }
 
-priv fn rm_rd_vec(addr: u64) -> Option<D3dVec3> needs { port_guest_mem.GuestMemSys } {
+priv fn rm_rd_vec(addr: u64) -> Option<D3dVec3> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(addr, 12u64) { return .None }
     .Some(D3dVec3 { x: guest_rd_f32(addr)?, y: guest_rd_f32(addr + 4u64)?, z: guest_rd_f32(addr + 8u64)? })
 }
 
-priv fn rm_wr_vec(addr: u64, v: D3dVec3) needs { port_guest_mem.GuestMemSys } {
+priv fn rm_wr_vec(addr: u64, v: D3dVec3) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(addr, 12u64) { return }
     let _ = guest_wr_f32(addr, v.x)
     let _ = guest_wr_f32(addr + 4u64, v.y)
     let _ = guest_wr_f32(addr + 8u64, v.z)
 }
 
-priv fn rm_rd_quat(addr: u64) -> Option<D3dQuat> needs { port_guest_mem.GuestMemSys } {
+priv fn rm_rd_quat(addr: u64) -> Option<D3dQuat> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(addr, 16u64) { return .None }
     .Some(D3dQuat {
         s: guest_rd_f32(addr)?
@@ -61,7 +61,7 @@ priv fn rm_rd_quat(addr: u64) -> Option<D3dQuat> needs { port_guest_mem.GuestMem
     })
 }
 
-priv fn rm_wr_quat(addr: u64, q: D3dQuat) needs { port_guest_mem.GuestMemSys } {
+priv fn rm_wr_quat(addr: u64, q: D3dQuat) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(addr, 16u64) { return }
     let _ = guest_wr_f32(addr, q.s)
     let _ = guest_wr_f32(addr + 4u64, q.x)
@@ -122,7 +122,7 @@ priv fn d3drm_quat_from_rotation(
     q_va: u64,
     v_va: u64,
     theta: f32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if q_va == 0u64 || v_va == 0u64 { return q_va }
     let .Some(vv) = rm_rd_vec(v_va) else { return q_va }
     let half = theta.to_f64() * 0.5f64
@@ -138,7 +138,7 @@ priv fn d3drm_quat_slerp(
     a_va: u64,
     b_va: u64,
     alpha: f32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if q_va == 0u64 || a_va == 0u64 || b_va == 0u64 { return q_va }
     let .Some(qa) = rm_rd_quat(a_va) else { return q_va }
     let .Some(qb) = rm_rd_quat(b_va) else { return q_va }
@@ -167,14 +167,14 @@ priv fn d3drm_quat_slerp(
     q_va
 }
 
-priv fn d3drm_vec_dot(s1: u64, s2: u64) -> f32 needs { port_guest_mem.GuestMemSys } {
+priv fn d3drm_vec_dot(s1: u64, s2: u64) -> f32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if s1 == 0u64 || s2 == 0u64 { return 0.0f32 }
     let .Some(a) = rm_rd_vec(s1) else { return 0.0f32 }
     let .Some(b) = rm_rd_vec(s2) else { return 0.0f32 }
     rm_vec_dot(a, b)
 }
 
-priv fn d3drm_vec_mod(v_va: u64) -> f32 needs { port_guest_mem.GuestMemSys } {
+priv fn d3drm_vec_mod(v_va: u64) -> f32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if v_va == 0u64 { return 0.0f32 }
     let .Some(v) = rm_rd_vec(v_va) else { return 0.0f32 }
     rm_vec_mod(v)
@@ -185,7 +185,7 @@ priv fn d3drm_vec_rotate(
     v_va: u64,
     axis_va: u64,
     theta: f32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if r_va == 0u64 || v_va == 0u64 || axis_va == 0u64 { return r_va }
     let .Some(vv) = rm_rd_vec(v_va) else { return r_va }
     let .Some(av) = rm_rd_vec(axis_va) else { return r_va }
@@ -202,14 +202,14 @@ priv fn d3drm_vec_rotate(
     r_va
 }
 
-priv fn d3drm_vec_scale(d_va: u64, s_va: u64, factor: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn d3drm_vec_scale(d_va: u64, s_va: u64, factor: f32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if d_va == 0u64 || s_va == 0u64 { return d_va }
     let .Some(sv) = rm_rd_vec(s_va) else { return d_va }
     rm_wr_vec(d_va, D3dVec3 { x: factor * sv.x, y: factor * sv.y, z: factor * sv.z })
     d_va
 }
 
-priv fn d3drm_matrix_from_quat(m_va: u64, q_va: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn d3drm_matrix_from_quat(m_va: u64, q_va: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if m_va == 0u64 || q_va == 0u64 || !guest_span_ok(m_va, 64u64) { return }
     let .Some(qq) = rm_rd_quat(q_va) else { return }
     let w = qq.s.to_f64()
@@ -227,7 +227,7 @@ priv fn d3drm_matrix_from_quat(m_va: u64, q_va: u64) needs { port_guest_mem.Gues
     }
 }
 
-priv fn d3drm_quat_multiply(q_va: u64, a_va: u64, b_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn d3drm_quat_multiply(q_va: u64, a_va: u64, b_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if q_va == 0u64 || a_va == 0u64 || b_va == 0u64 { return q_va }
     let .Some(qa) = rm_rd_quat(a_va) else { return q_va }
     let .Some(qb) = rm_rd_quat(b_va) else { return q_va }
@@ -235,7 +235,7 @@ priv fn d3drm_quat_multiply(q_va: u64, a_va: u64, b_va: u64) -> u64 needs { port
     q_va
 }
 
-priv fn d3drm_vec_add(d_va: u64, s1: u64, s2: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn d3drm_vec_add(d_va: u64, s1: u64, s2: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if d_va == 0u64 || s1 == 0u64 || s2 == 0u64 { return d_va }
     let .Some(a) = rm_rd_vec(s1) else { return d_va }
     let .Some(b) = rm_rd_vec(s2) else { return d_va }
@@ -243,7 +243,7 @@ priv fn d3drm_vec_add(d_va: u64, s1: u64, s2: u64) -> u64 needs { port_guest_mem
     d_va
 }
 
-priv fn d3drm_vec_sub(d_va: u64, s1: u64, s2: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn d3drm_vec_sub(d_va: u64, s1: u64, s2: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if d_va == 0u64 || s1 == 0u64 || s2 == 0u64 { return d_va }
     let .Some(a) = rm_rd_vec(s1) else { return d_va }
     let .Some(b) = rm_rd_vec(s2) else { return d_va }
@@ -251,7 +251,7 @@ priv fn d3drm_vec_sub(d_va: u64, s1: u64, s2: u64) -> u64 needs { port_guest_mem
     d_va
 }
 
-priv fn d3drm_vec_cross(d_va: u64, s1: u64, s2: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn d3drm_vec_cross(d_va: u64, s1: u64, s2: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if d_va == 0u64 || s1 == 0u64 || s2 == 0u64 { return d_va }
     let .Some(a) = rm_rd_vec(s1) else { return d_va }
     let .Some(b) = rm_rd_vec(s2) else { return d_va }
@@ -259,7 +259,7 @@ priv fn d3drm_vec_cross(d_va: u64, s1: u64, s2: u64) -> u64 needs { port_guest_m
     d_va
 }
 
-priv fn d3drm_vec_normalize(u_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn d3drm_vec_normalize(u_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if u_va == 0u64 { return u_va }
     let .Some(v) = rm_rd_vec(u_va) else { return u_va }
     rm_wr_vec(u_va, rm_vec_norm(v))
@@ -273,7 +273,7 @@ priv fn rm_xorshift64(x: u64) -> u64 {
     w ^ (w << 17u64)
 }
 
-priv fn d3drm_vec_random(mut st: Gfx1State, d_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn d3drm_vec_random(mut st: Gfx1State, d_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if d_va == 0u64 { return d_va }
     let r1 = rm_xorshift64(st.d3drm_rng)
     let r2 = rm_xorshift64(r1)
@@ -288,7 +288,7 @@ priv fn d3drm_vec_random(mut st: Gfx1State, d_va: u64) -> u64 needs { port_guest
     d_va
 }
 
-priv fn d3drm_vec_reflect(r_va: u64, ray_va: u64, norm_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn d3drm_vec_reflect(r_va: u64, ray_va: u64, norm_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if r_va == 0u64 || ray_va == 0u64 || norm_va == 0u64 { return r_va }
     let .Some(rv) = rm_rd_vec(ray_va) else { return r_va }
     let .Some(nv) = rm_rd_vec(norm_va) else { return r_va }
@@ -301,7 +301,7 @@ priv fn d3drm_vec_reflect(r_va: u64, ray_va: u64, norm_va: u64) -> u64 needs { p
 // IDirect3DRM / 2 / 3 & IClassFactory
 // ---------------------------------------------------------------------------
 
-priv fn d3drm_new_device(mut st: Gfx1State) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+priv fn d3drm_new_device(mut st: Gfx1State) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let id = next_u32_id(mut st)
     let face_va = com_alloc_face(mut st, CK_D3DRM_DEV, id, 0u8)?
     st.d3drm_active_objects = sat_add_u32(st.d3drm_active_objects, 1u32)
@@ -316,7 +316,7 @@ priv fn d3drm_new_device(mut st: Gfx1State) -> Option<u64> needs { port_guest_me
     .Some(face_va)
 }
 
-priv fn d3drm_dev_qi(mut st: Gfx1State, id: u32, riid: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn d3drm_dev_qi(mut st: Gfx1State, id: u32, riid: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_zero_out_ptr(ppv)
     if ppv == 0u64 { return win32_abi_core.E_POINTER }
     let .Some(iid) = guest_rd_guid(riid) else { return win32_abi_core.E_POINTER }
@@ -331,7 +331,7 @@ priv fn d3drm_dev_qi(mut st: Gfx1State, id: u32, riid: u64, ppv: u64) -> i32 nee
     win32_abi_core.S_OK
 }
 
-priv fn d3drm_dev_release(mut st: Gfx1State, id: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn d3drm_dev_release(mut st: Gfx1State, id: u32) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(obj) = st.d3drm_devices.remove(id) else { return 0u32 }
     if obj.refs > 1u32 {
         obj.refs -= 1u32
@@ -348,7 +348,7 @@ priv fn d3drm_dispatch_dev(
     mut st: Gfx1State,
     slot: u64,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let this_va = a.rcx
     if slot == 12u64 { guest_zero_out_ptr(a.arg(5u64)); return ret_hr(win32_abi_core.E_NOTIMPL) }
     if slot == 13u64 { guest_zero_out_ptr(a.r8); return ret_hr(win32_abi_core.E_NOTIMPL) }
@@ -447,7 +447,7 @@ priv fn d3drm_dispatch_cf(
     mut st: Gfx1State,
     slot: u64,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let this_va = a.rcx
     match slot {
         0u64 => {
@@ -497,7 +497,7 @@ priv fn d3drm_dispatch_cf(
     }
 }
 
-priv fn d3drm_create(mut st: Gfx1State, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn d3drm_create(mut st: Gfx1State, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_zero_out_ptr(out_va)
     if out_va == 0u64 { return D3DRMERR_BADVALUE }
     let .Some(va) = d3drm_new_device(mut st) else { return win32_abi_core.E_OUTOFMEMORY }
@@ -510,7 +510,7 @@ priv fn d3drm_dll_get_class_object(
     rclsid: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_zero_out_ptr(ppv)
     let .Some(clsid) = guest_rd_guid(rclsid) else { return win32_abi_core.E_INVALIDARG }
     if clsid != CLSID_CDIRECT3DRM { return win32_abi_core.CLASS_E_CLASSNOTAVAILABLE }

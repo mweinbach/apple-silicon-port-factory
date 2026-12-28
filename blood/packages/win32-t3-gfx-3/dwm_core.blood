@@ -262,7 +262,7 @@ pub fn dwm_def_window_proc(
     _wparam: u64,
     lparam: i64,
     result_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     if msg != WM_NCHITTEST || result_va == 0u64 { return WIN32_FALSE }
     let .Some(win) = live_window(hwnd) else { return WIN32_FALSE }
     if !win.enabled { return WIN32_FALSE }
@@ -274,7 +274,7 @@ pub fn dwm_def_window_proc(
     let sy = if sy_u >= 0x8000i32 { sy_u - 0x1_0000i32 } else { sy_u }
     let .Some(hit) = caption_buttons_hit(buttons, sx, sy) else { return WIN32_FALSE }
     if !is_accessible(result_va, 8u64, true) { return WIN32_FALSE }
-    port_guest_mem.GuestMemSys.wr_u64(result_va, hit.cast_unsigned())
+    let _ = win32_rt_base.wr_u64_io(result_va, hit.cast_unsigned())
     WIN32_TRUE
 }
 
@@ -305,7 +305,7 @@ priv fn read_colorization(st: Win32T3Gfx3State) -> [u32; 7] needs { port_guest_m
 pub fn dwmp_get_colorization_parameters(
     st: Win32T3Gfx3State,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     if !rec_valid(out_va, 28u64, true) { return E_INVALIDARG }
     let vals = read_colorization(st)
     let buf = std.bytes.Bytes.with_capacity(28u64)
@@ -319,7 +319,7 @@ pub fn dwmp_set_colorization_parameters(
     mut st: Win32T3Gfx3State,
     params_va: u64,
     mode: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     let .Some(raw) = rec_in_bytes(params_va, 28u64) else { return E_INVALIDARG }
     if !composition_enabled() { return DWM_E_COMPOSITIONDISABLED }
     if mode != WIN32_FALSE { return E_NOTIMPL }
@@ -362,7 +362,7 @@ pub fn dwm_get_transport_attributes(
     remote_va: u64,
     connected_va: u64,
     generation_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     if remote_va == 0u64 || connected_va == 0u64 || generation_va == 0u64 { return E_INVALIDARG }
     if !composition_enabled() { return DWM_E_COMPOSITIONDISABLED }
     let t = match Win32T3Gfx3Host.wts_query_transport() {
@@ -448,7 +448,7 @@ pub fn dwm_enable_mmcss(
 pub fn dwmp_is_composition_capable(
     _reserved: u64,
     capable_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     if !rec_valid(capable_va, 4u64, true) { return E_INVALIDARG }
     if !rec_out_i32(capable_va, bool_to_win32(composition_enabled())) { return E_INVALIDARG }
     S_OK
@@ -462,7 +462,7 @@ pub fn dwmp_register_thumbnail(
     flags1: u32,
     flags2: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     if !composition_enabled() { return DWM_E_COMPOSITIONDISABLED }
     if dest == src || dest == DESKTOP_HWND || src == DESKTOP_HWND || !rec_valid(out_va, 8u64, true) {
         return E_INVALIDARG
@@ -477,7 +477,7 @@ pub fn dwmp_register_thumbnail(
 /// `#128` `DwmpDxgiIsThreadDesktopComposited(composited: *mut BOOL) -> HRESULT`.
 pub fn dwmp_dxgi_is_thread_desktop_composited(
     composited_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     if !rec_valid(composited_va, 4u64, true) { return E_INVALIDARG }
     if !rec_out_i32(composited_va, bool_to_win32(composition_enabled())) { return E_INVALIDARG }
     S_OK
@@ -487,7 +487,7 @@ pub fn dwmp_dxgi_is_thread_desktop_composited(
 pub fn dwmp_get_composition_timing_info_ex(
     hwnd: u64,
     timing_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     if !composition_enabled() { return DWM_E_COMPOSITIONDISABLED }
     let .Some(cb_size) = rec_in_u32(timing_va) else { return E_INVALIDARG }
     if cb_size != DWM_TIMING_INFO_SIZE && cb_size != DWM_TIMING_INFO_EX_SIZE {
@@ -516,7 +516,7 @@ pub fn dwmp_get_composition_timing_info_ex(
 pub fn dwmp_allocate_security_descriptor(
     out_sd_va: u64,
     access_mask: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     if !rec_valid(out_sd_va, 8u64, true) { return E_INVALIDARG }
     let saved = get_last_error()
     let session_id = current_peb_session_id()
@@ -564,7 +564,7 @@ pub fn dwmp_allocate_security_descriptor(
     // Remaining 4 zero pad bytes to reach 80 (0x50)
     while b.len() < DWM_SD_TOTAL_SIZE { b.push_byte(0u8) }
 
-    port_guest_mem.GuestMemSys.write_from(buf_va, b.view_of(), DWM_SD_TOTAL_SIZE)
+    let _ = win32_rt_base.write_bytes_io(buf_va, b.view_of())
     if !rec_out_u64(out_sd_va, buf_va) {
         let _ = Win32T3Gfx3Host.process_heap_free(buf_va)
         set_last_error(saved)
@@ -607,7 +607,7 @@ pub fn dwmp_dx_get_window_shared_surface(
     fmt_va: u64,
     dx_surf_va: u64,
     update_id_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     if !rec_valid(fmt_va, 4u64, true)
         || !rec_valid(dx_surf_va, 8u64, true)
         || !rec_valid(update_id_va, 8u64, true)
@@ -656,7 +656,7 @@ pub fn dwmp_dx_update_window_shared_surface(
     flags: u32,
     hmon: u64,
     prc_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     if !composition_enabled() { return DWM_E_COMPOSITIONDISABLED }
     if flags != 0u32 || update_id == 0u64 || !valid_optional_monitor(hmon) { return E_INVALIDARG }
     let has_dirty = prc_va != 0u64

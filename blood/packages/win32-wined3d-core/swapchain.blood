@@ -89,7 +89,7 @@ priv struct ChainTexAlloc {
     depth_tex: u64
 }
 
-priv fn buffers_alloc_textures(mut st: Wined3dCoreState, device: u64, desc: ChainDesc) -> Result<ChainTexAlloc, i32> needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+priv fn buffers_alloc_textures(mut st: Wined3dCoreState, device: u64, desc: ChainDesc) -> Result<ChainTexAlloc, i32> needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     if desc.count > 16u32
         || desc.width == 0u32
         || desc.height == 0u32
@@ -173,7 +173,7 @@ priv fn buffers_alloc_textures(mut st: Wined3dCoreState, device: u64, desc: Chai
     .Ok(ChainTexAlloc { front, back: move back, need_target, depth_tex })
 }
 
-priv fn buffers_new(mut st: Wined3dCoreState, device: u64, desc: ChainDesc) -> Result<ChainBuffers, i32> needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+priv fn buffers_new(mut st: Wined3dCoreState, device: u64, desc: ChainDesc) -> Result<ChainBuffers, i32> needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     let alloc = match buffers_alloc_textures(mut st, device, desc) {
         .Ok(a) => move a
         .Err(e) => return .Err(e)
@@ -292,7 +292,7 @@ priv fn swapchain_create_impl(
     parent_va: u64,
     ops_va: u64,
     dst: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     if !output_ok(dst, 8u64) || (ops_va != 0u64 && !valid_span(ops_va, 8u64, false)) {
         return D3DERR_INVALIDCALL
     }
@@ -426,7 +426,7 @@ priv fn swapchain_get_state_impl(st: Wined3dCoreState, chain: u64) -> u64 {
     if st.chains.get_view(chain) is .Some(c) { c.state } else { 0u64 }
 }
 
-priv fn swapchain_get_desc_impl(st: Wined3dCoreState, chain: u64, dst: u64) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+priv fn swapchain_get_desc_impl(st: Wined3dCoreState, chain: u64, dst: u64) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     if chain_desc(st, chain) is .Some(desc) { wr_chain_desc_checked(dst, desc) }
 }
 
@@ -480,7 +480,7 @@ priv fn swapchain_get_waitable_impl(st: Wined3dCoreState, chain: u64) -> u64 nee
     Wined3dCoreHost.duplicate_handle(c.semaphore)
 }
 
-priv fn swapchain_get_max_latency_impl(st: Wined3dCoreState, chain: u64, dst: u64) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+priv fn swapchain_get_max_latency_impl(st: Wined3dCoreState, chain: u64, dst: u64) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     if !output_ok(dst, 4u64) || !(chain_desc(st, chain) is .Some(d) && (d.flags & WAITABLE) != 0u32) {
         return D3DERR_INVALIDCALL
     }
@@ -503,14 +503,14 @@ priv fn wined3d_swapchain_set_max_frame_latency_impl(mut st: Wined3dCoreState, c
     S_OK
 }
 
-priv fn replace_buffers(mut st: Wined3dCoreState, chain: u64, next_in: ChainDesc, is_reset: bool, mode_va: u64, clear_on_reset: bool) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+priv fn replace_buffers(mut st: Wined3dCoreState, chain: u64, next_in: ChainDesc, is_reset: bool, mode_va: u64, clear_on_reset: bool) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     if retain_local(mut st, OBJ_CHAIN, chain) == 0u32 { return D3DERR_INVALIDCALL }
     let hr = replace_buffers_body(mut st, chain, next_in, is_reset, mode_va, clear_on_reset)
     let _ = release_chain(mut st, chain)
     hr
 }
 
-priv fn replace_buffers_body(mut st: Wined3dCoreState, chain: u64, next_in: ChainDesc, is_reset: bool, mode_va: u64, clear_on_reset: bool) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+priv fn replace_buffers_body(mut st: Wined3dCoreState, chain: u64, next_in: ChainDesc, is_reset: bool, mode_va: u64, clear_on_reset: bool) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     let device = 0u64
     let state_h = 0u64
     let busy = false
@@ -596,7 +596,7 @@ priv fn swapchain_resize_buffers_impl(
     samples: u32,
     quality: u32,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     let .Some(old) = chain_desc(st, chain) else { return D3DERR_INVALIDCALL }
     let next = ChainDesc {
         output: old.output
@@ -619,7 +619,7 @@ priv fn swapchain_resize_buffers_impl(
     replace_buffers(mut st, chain, next, false, 0u64, false)
 }
 
-priv fn device_reset_impl(mut st: Wined3dCoreState, device: u64, desc_va: u64, mode_va: u64, callback: u64, reset_state: i32) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+priv fn device_reset_impl(mut st: Wined3dCoreState, device: u64, desc_va: u64, mode_va: u64, callback: u64, reset_state: i32) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     let .Some(next) = rd_chain_desc_checked(desc_va) else { return D3DERR_INVALIDCALL }
     let chain = wined3d_device_get_swapchain_impl(st, device, 0u32)
     if retain_local(mut st, OBJ_CHAIN, chain) == 0u32 { return D3DERR_INVALIDCALL }
@@ -628,7 +628,7 @@ priv fn device_reset_impl(mut st: Wined3dCoreState, device: u64, desc_va: u64, m
     hr
 }
 
-priv fn device_reset_body(mut st: Wined3dCoreState, device: u64, chain: u64, next_in: ChainDesc, mode_va: u64, callback: u64, reset_state: i32) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+priv fn device_reset_body(mut st: Wined3dCoreState, device: u64, chain: u64, next_in: ChainDesc, mode_va: u64, callback: u64, reset_state: i32) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     if mode_va != 0u64 && !valid_span(mode_va, 20u64, false) { return D3DERR_INVALIDCALL }
     let next = next_in
     if next.window == 0u64 {

@@ -235,6 +235,17 @@ pub fn wined3d_get_device_caps_impl(
     kind: u32,
     caps: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        wined3d_get_device_caps_impl_io(st, adapter, kind, caps)
+    }
+}
+
+pub fn wined3d_get_device_caps_impl_io(
+    st: Wined3dExtState,
+    adapter: u64,
+    kind: u32,
+    caps: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     if !is_adapter(st, adapter) || kind < 1u32 || kind > 4u32 || !valid_out(caps, 356u64) {
         return HR_INVALID
     }
@@ -250,7 +261,7 @@ pub fn wined3d_get_device_caps_impl(
     S_OK
 }
 
-priv fn copy_cstr_padded(dest: u64, size: u32, text: str) needs { port_guest_mem.GuestMemSys } {
+priv fn copy_cstr_padded(dest: u64, size: u32, text: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if size == 0u32 { return }
     let raw: [u8] = text
     let sz = size.to_u64()
@@ -266,7 +277,7 @@ priv fn wined3d_adapter_get_identifier_impl(
     adapter: u64,
     _flags: u32,
     dst: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     if !is_adapter(st, adapter) || !valid_out(dst, 136u64) {
         return HR_INVALID
     }
@@ -310,7 +321,7 @@ priv fn wined3d_adapter_get_video_memory_info_impl(
     node: u32,
     group: u32,
     dst: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     if !is_adapter(st, adapter) || node != 0u32 || group > 1u32 || !valid_out(dst, 32u64) {
         return E_INVALIDARG
     }
@@ -336,7 +347,7 @@ priv fn wined3d_adapter_register_budget_change_notification_impl(
     adapter: u64,
     event: u64,
     cookie_ptr: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     if !is_adapter(st, adapter) || !valid_out(cookie_ptr, 4u64) || event == 0u64 {
         return E_INVALIDARG
     }
@@ -420,7 +431,7 @@ priv fn wined3d_output_get_desc_impl(
     st: Wined3dExtState,
     out: u64,
     dst: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     if !valid_out(dst, 96u64) { return HR_INVALID }
     let .Some(o) = st.outputs.get_view(out) else { return HR_INVALID }
     let idx = o.ordinal
@@ -448,7 +459,7 @@ priv fn wined3d_output_get_display_mode_impl(
     out: u64,
     mode_ptr: u64,
     rotation: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     if !valid_out(mode_ptr, 20u64) || (rotation != 0u64 && !valid_out(rotation, 4u64)) {
         return HR_INVALID
     }
@@ -490,7 +501,7 @@ priv fn wined3d_output_get_mode_impl(
     idx: u32,
     dst: u64,
     cached: u8,
-) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     if !valid_out(dst, 20u64) { return HR_INVALID }
     let .Some(ms) = output_collect_modes(mut st, out, format, scanline, cached != 0u8) else { return HR_INVALID }
     let i = idx.to_u64()
@@ -539,7 +550,7 @@ priv fn wined3d_output_find_closest_matching_mode_impl(
     mut st: Wined3dExtState,
     out: u64,
     dst: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     let .Some(req) = read_mode_checked(dst) else { return HR_INVALID }
     if !valid_out(dst, 20u64) { return HR_INVALID }
     match find_closest_mode_value(mut st, out, req) {
@@ -556,6 +567,16 @@ pub fn wined3d_output_get_raster_status_impl(
     out: u64,
     status: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        wined3d_output_get_raster_status_impl_io(st, out, status)
+    }
+}
+
+pub fn wined3d_output_get_raster_status_impl_io(
+    st: Wined3dExtState,
+    out: u64,
+    status: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     if !valid_out(status, 8u64) { return HR_INVALID }
     let .Some(cur) = output_current_mode(st, out) else { return HR_INVALID }
     let height = cur[1]
@@ -611,7 +632,7 @@ priv fn wined3d_output_set_display_mode_impl(
     mut st: Wined3dExtState,
     out: u64,
     mode_ptr: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     let req: Option<[u32; 5]> = if mode_ptr == 0u64 {
         .None
     } else {
@@ -640,7 +661,28 @@ pub fn output_gamma(
     ramp: u64,
     set: bool,
 ) -> i32 needs { Wined3dExtHost } {
+    if ramp <= 0xFFFFu64 || checked_add64(ramp, 1536u64).is_none() || !Wined3dExtHost.is_accessible(ramp, 1536u64, !set) {
+        return HR_INVALID
+    }
+    output_gamma_inner(mut st, out, ramp, set)
+}
+
+pub fn output_gamma_io(
+    mut st: Wined3dExtState,
+    out: u64,
+    ramp: u64,
+    set: bool,
+) -> i32 needs { Wined3dExtHost, win32_rt_base.GuestIo } {
     if !valid(ramp, 1536u64, !set) { return HR_INVALID }
+    output_gamma_inner(mut st, out, ramp, set)
+}
+
+priv fn output_gamma_inner(
+    mut st: Wined3dExtState,
+    out: u64,
+    ramp: u64,
+    set: bool,
+) -> i32 needs { Wined3dExtHost } {
     let .Some(o) = st.outputs.remove(out) else { return HR_INVALID }
     if o.gamma_dc == 0u64 {
         o.gamma_dc = Wined3dExtHost.gdi_create_compatible_dc()

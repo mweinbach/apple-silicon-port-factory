@@ -203,7 +203,7 @@ pub fn release_ext_cmd(mut st: Wined3dExtState, cmd_id: u64) -> bool needs { por
     true
 }
 
-priv fn run_recorded_cmd(st: Wined3dExtState, cmd: RecordedCmd) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+priv fn run_recorded_cmd(st: Wined3dExtState, cmd: RecordedCmd) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     match cmd {
         .Flush => {
             port_guest_mem.fence(.SeqCst)
@@ -219,6 +219,10 @@ priv fn run_recorded_cmd(st: Wined3dExtState, cmd: RecordedCmd) -> i32 needs { p
 
 /// Public cross-slice helper: execute a `0x7F` recorded command ID.
 pub fn exec_ext_cmd(mut st: Wined3dExtState, cmd_id: u64) -> Option<i32> needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    provide { win32_rt_base.GuestIo.Direct } { exec_ext_cmd_io(mut st, cmd_id) }
+}
+
+pub fn exec_ext_cmd_io(mut st: Wined3dExtState, cmd_id: u64) -> Option<i32> needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     let .Some(e) = st.ext_cmds.remove(cmd_id) else { return .None }
     let hr = match e.cmd {
         .Flush => {
@@ -314,7 +318,7 @@ priv fn submit_cmd(
     mut st: Wined3dExtState,
     ctx: u64,
     move cmd: RecordedCmd,
-) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     let info = Wined3dExtHost.ctx_info(ctx)
     if !info.valid || !Wined3dExtHost.is_device(info.device) {
         drop_ext_cmd_resources(mut st, move cmd)
@@ -339,7 +343,7 @@ priv fn wined3d_device_context_get_primitive_type_impl(
     ctx: u64,
     topology: u64,
     patch: u64,
-) needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     let t = Wined3dExtHost.ctx_get_topology(ctx)
     if !t.valid { return }
     write_u32_checked(topology, t.topology)
@@ -358,7 +362,7 @@ priv fn wined3d_device_context_get_viewports_impl(
     ctx: u64,
     count_ptr: u64,
     values: u64,
-) needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     let .Some(items) = Wined3dExtHost.ctx_get_viewports(ctx) else { return }
     let limit = if count_ptr == 0u64 {
         1u64
@@ -387,7 +391,7 @@ priv fn wined3d_device_context_set_viewports_impl(
     ctx: u64,
     count: u32,
     values: u64,
-) needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     if count > 16u32 || !valid(values, count.to_u64() * 24u64, false) { return }
     let vps: Vec<HostViewport> = Vec.with_capacity(count.to_u64())
     for i in 0u64..count.to_u64() {
@@ -408,7 +412,7 @@ priv fn wined3d_device_context_get_scissor_rects_impl(
     ctx: u64,
     count_ptr: u64,
     values: u64,
-) needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     let .Some(items) = Wined3dExtHost.ctx_get_scissors(ctx) else { return }
     let limit = if count_ptr == 0u64 {
         1u64
@@ -435,7 +439,7 @@ priv fn wined3d_device_context_set_scissor_rects_impl(
     ctx: u64,
     count: u32,
     values: u64,
-) needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     if count > 16u32 || !valid(values, count.to_u64() * 16u64, false) { return }
     let rects: Vec<HostRectI32> = Vec.with_capacity(count.to_u64())
     for i in 0u64..count.to_u64() {
@@ -463,7 +467,7 @@ priv fn wined3d_deferred_context_record_command_list_impl(
     ctx: u64,
     restore: u8,
     dst: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     if !valid_out(dst, 8u64) { return HR_INVALID }
     let info = Wined3dExtHost.ctx_info(ctx)
     if !info.valid || !info.deferred || ctx_has_deferred_maps(st, ctx) { return HR_INVALID }
@@ -509,7 +513,7 @@ priv fn wined3d_device_context_execute_command_list_impl(
     ctx: u64,
     list: u64,
     restore: u8,
-) needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     let info = Wined3dExtHost.ctx_info(ctx)
     if !info.valid || !Wined3dExtHost.is_device(info.device) { return }
     let .Some(cl) = st.cmd_lists.get_view(list) else { return }
@@ -521,7 +525,7 @@ priv fn wined3d_device_context_execute_command_list_impl(
         apply_host_ext_ops(mut st, ops)
     } else {
         for cid in cmds {
-            if exec_ext_cmd(mut st, cid).is_none() {
+            if exec_ext_cmd_io(mut st, cid).is_none() {
                 let (temp_id, clone_ops) = Wined3dExtHost.ctx_clone_cmd_batch(cid)
                 apply_host_ext_ops(mut st, clone_ops)
                 if temp_id != 0u64 {
@@ -530,7 +534,7 @@ priv fn wined3d_device_context_execute_command_list_impl(
                         let step = Wined3dExtHost.ctx_step_cmd_batch(temp_id, idx)
                         if step.status == 0u32 { break }
                         if step.status == 2u32 {
-                            let _ = exec_ext_cmd(mut st, step.arg0)
+                            let _ = exec_ext_cmd_io(mut st, step.arg0)
                         } else if step.status == 3u32 {
                             let _ = uav_set_counter(mut st, step.arg0, step.arg1.to_u32())
                         } else if step.status == 4u32 {
@@ -561,7 +565,7 @@ priv fn wined3d_device_context_execute_command_list_impl(
 priv fn wined3d_device_context_flush_impl(
     mut st: Wined3dExtState,
     ctx: u64,
-) needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     let info = Wined3dExtHost.ctx_info(ctx)
     if !info.valid || !Wined3dExtHost.is_device(info.device) { return }
     let _ = submit_cmd(mut st, ctx, .Flush)

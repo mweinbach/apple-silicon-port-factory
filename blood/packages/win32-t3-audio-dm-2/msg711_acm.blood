@@ -134,7 +134,7 @@ priv fn g711_format_index(w: G711Wfx) -> Option<u32> {
 priv fn read_wfx_bounded(
     va: u64,
     cb: u32,
-) -> Option<G711Wfx> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> Option<G711Wfx> needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     if va == 0u64 || cb < PCM_WFX_SIZE || !is_readable(va, 16u64) { return .None }
     let tag = guest_rd_u16(va)?
     let ch = guest_rd_u16(va + 2u64)?
@@ -152,11 +152,11 @@ priv fn read_wfx_bounded(
     .Some(G711Wfx { fmt_tag: tag, channels: ch, rate, avg_bps: avg, block_align: ba, bits, cb_size: cb_sz })
 }
 
-priv fn read_wfx_safe(va: u64) -> Option<G711Wfx> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+priv fn read_wfx_safe(va: u64) -> Option<G711Wfx> needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     read_wfx_bounded(va, WFX_SIZE)
 }
 
-priv fn write_pcm_wfx(dst: u64, ch: u16, rate: u32) -> bool needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+priv fn write_pcm_wfx(dst: u64, ch: u16, rate: u32) -> bool needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     let ba = ch * 2u16
     let avg = sat_mul_u32(rate, ba.to_u32())
     if !is_writable(dst, 16u64) { return false }
@@ -168,7 +168,7 @@ priv fn write_pcm_wfx(dst: u64, ch: u16, rate: u32) -> bool needs { port_guest_m
         && guest_wr_u16(dst + 14u64, 16u16)
 }
 
-priv fn write_law_wfx(dst: u64, tag: u16, ch: u16, rate: u32) -> bool needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+priv fn write_law_wfx(dst: u64, tag: u16, ch: u16, rate: u32) -> bool needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     let avg = sat_mul_u32(rate, ch.to_u32())
     if !is_writable(dst, 18u64) { return false }
     guest_wr_u16(dst, tag)
@@ -180,7 +180,7 @@ priv fn write_law_wfx(dst: u64, tag: u16, ch: u16, rate: u32) -> bool needs { po
         && guest_wr_u16(dst + 16u64, 0u16)
 }
 
-priv fn g711_driver_details(padd: u64) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+priv fn g711_driver_details(padd: u64) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     if padd == 0u64 || !is_readable(padd, 4u64) { return MMSYSERR_INVALPARAM }
     let req = (guest_rd_u32(padd) ?? 0u32).to_u64()
     if req != 0u64 && req < 4u64 { return MMSYSERR_INVALPARAM }
@@ -206,7 +206,7 @@ priv fn g711_driver_details(padd: u64) -> u32 needs { port_guest_mem.GuestMemSys
     MMSYSERR_NOERROR
 }
 
-priv fn g711_format_tag_details(paftd: u64, dw_query: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+priv fn g711_format_tag_details(paftd: u64, dw_query: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     if paftd == 0u64 { return MMSYSERR_INVALPARAM }
     let .Some(buf) = guest_read_vec(paftd, ACM_FTD_W_SIZE) else { return MMSYSERR_INVALPARAM }
     let in_idx = slice_u32_le(buf.view_of(), 4u64) ?? 0u32
@@ -254,7 +254,7 @@ priv fn g711_format_tag_details(paftd: u64, dw_query: u32) -> u32 needs { port_g
     MMSYSERR_NOERROR
 }
 
-priv fn g711_format_details(pafd: u64, dw_query: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+priv fn g711_format_details(pafd: u64, dw_query: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     if pafd == 0u64 { return MMSYSERR_INVALPARAM }
     let .Some(buf) = guest_read_vec(pafd, ACM_FD_W_SIZE) else { return MMSYSERR_INVALPARAM }
     let fmt_idx = slice_u32_le(buf.view_of(), 4u64) ?? 0u32
@@ -290,7 +290,7 @@ priv fn g711_format_details(pafd: u64, dw_query: u32) -> u32 needs { port_guest_
     MMSYSERR_NOERROR
 }
 
-priv fn g711_format_suggest(padfs: u64) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+priv fn g711_format_suggest(padfs: u64) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     if padfs == 0u64 || !is_readable(padfs, 40u64) { return MMSYSERR_INVALPARAM }
     let fdw = guest_rd_u32(padfs + 4u64) ?? 0u32
     let pwfx_src = guest_rd_u64(padfs + 8u64) ?? 0u64
@@ -340,7 +340,7 @@ priv fn g711_format_suggest(padfs: u64) -> u32 needs { port_guest_mem.GuestMemSy
 priv fn g711_stream_open(
     mut st: AudioDm2State,
     adsi: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     if adsi == 0u64 || !is_readable(adsi, 72u64) { return MMSYSERR_INVALPARAM }
     let pwfx_src = guest_rd_u64(adsi + 0x08u64) ?? 0u64
     let pwfx_dst = guest_rd_u64(adsi + 0x10u64) ?? 0u64
@@ -377,7 +377,7 @@ priv fn g711_stream_open(
 priv fn g711_stream_close(
     mut st: AudioDm2State,
     adsi: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     if adsi == 0u64 || !is_readable(adsi + 0x38u64, 8u64) { return MMSYSERR_INVALPARAM }
     let dw_drv = guest_rd_u64(adsi + 0x38u64) ?? 0u64
     if dw_drv == 0u64 { return MMSYSERR_NOERROR }
@@ -389,7 +389,7 @@ priv fn g711_stream_close(
     }
 }
 
-priv fn g711_stream_size(adsi: u64, adss: u64) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+priv fn g711_stream_size(adsi: u64, adss: u64) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     if adsi == 0u64 || adss == 0u64 || !is_readable(adsi, 24u64) || !is_readable(adss, 16u64) {
         return MMSYSERR_INVALPARAM
     }
@@ -490,7 +490,7 @@ priv fn g711_stream_convert(
     st: AudioDm2State,
     adsi: u64,
     adsh: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     if adsi == 0u64 || adsh == 0u64 || !is_readable(adsi + 0x38u64, 8u64) || !is_readable(adsh, 0x38u64) {
         return MMSYSERR_INVALPARAM
     }
@@ -550,7 +550,7 @@ pub fn msg711_driver_proc(
     w_msg: u32,
     l_param1: u64,
     l_param2: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     match w_msg {
         DRV_LOAD | DRV_FREE | DRV_OPEN | DRV_CLOSE | DRV_ENABLE | DRV_DISABLE | DRV_QUERYCONFIGURE => 1u64
         DRV_CONFIGURE => DRVCNF_OK

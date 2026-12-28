@@ -140,7 +140,7 @@ pub struct WfxParsed {
     pub cb_size: u16 = 0u16
 }
 
-pub fn read_wfx_safe(addr: u64) -> Option<WfxParsed> needs { port_guest_mem.GuestMemSys } {
+pub fn read_wfx_safe(addr: u64) -> Option<WfxParsed> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if addr == 0u64 { return .None }
     let .Some(tag) = guest_rd_u16(addr) else { return .None }
     let .Some(channels) = guest_rd_u16(addr + 2u64) else { return .None }
@@ -156,7 +156,7 @@ pub fn read_wfx_safe(addr: u64) -> Option<WfxParsed> needs { port_guest_mem.Gues
     .Some(WfxParsed { tag, channels, sample_rate, avg_bytes_per_sec, block_align, bits_per_sample, cb_size })
 }
 
-pub fn read_wfx_bounded(addr: u64, cb_bytes: u32) -> Option<WfxParsed> needs { port_guest_mem.GuestMemSys } {
+pub fn read_wfx_bounded(addr: u64, cb_bytes: u32) -> Option<WfxParsed> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if addr == 0u64 || cb_bytes < 16u32 { return .None }
     let .Some(tag) = guest_rd_u16(addr) else { return .None }
     let .Some(channels) = guest_rd_u16(addr + 2u64) else { return .None }
@@ -172,7 +172,7 @@ pub fn read_wfx_bounded(addr: u64, cb_bytes: u32) -> Option<WfxParsed> needs { p
     .Some(WfxParsed { tag, channels, sample_rate, avg_bytes_per_sec, block_align, bits_per_sample, cb_size })
 }
 
-pub fn write_pcm_wfx(addr: u64, channels: u16, rate: u32, bits: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+pub fn write_pcm_wfx(addr: u64, channels: u16, rate: u32, bits: u16) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let ba = channels * (bits / 8u16)
     let avg = min_u64(sat_mul_u64(rate.to_u64(), ba.to_u64()), std.u32.MAX.to_u64()).to_u32()
     let buf: Vec<u8> = Vec.with_capacity(16u64)
@@ -273,7 +273,7 @@ pub fn parse_mpeg_frame_header(data: [u8], off: u64) -> Option<MpegFrameHeader> 
     })
 }
 
-priv fn l3_fill_driver_details_w(padd: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn l3_fill_driver_details_w(padd: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if padd == 0u64 { return MMSYSERR_INVALPARAM }
     let .Some(req_sz) = guest_rd_u32(padd) else { return MMSYSERR_INVALPARAM }
     if req_sz != 0u32 && req_sz < 4u32 { return MMSYSERR_INVALPARAM }
@@ -299,7 +299,7 @@ priv fn l3_fill_driver_details_w(padd: u64) -> u32 needs { port_guest_mem.GuestM
     MMSYSERR_NOERROR
 }
 
-priv fn l3_format_tag_details(paftd: u64, dw_query: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn l3_format_tag_details(paftd: u64, dw_query: u32) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if paftd == 0u64 { return MMSYSERR_INVALPARAM }
     let .Some(cur_idx) = guest_rd_u32(paftd + 4u64) else { return MMSYSERR_INVALPARAM }
     let .Some(cur_tag_u32) = guest_rd_u32(paftd + 8u64) else { return MMSYSERR_INVALPARAM }
@@ -344,7 +344,7 @@ priv fn l3_format_tag_details(paftd: u64, dw_query: u32) -> u32 needs { port_gue
     MMSYSERR_NOERROR
 }
 
-priv fn l3_format_details(pafd: u64, dw_query: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn l3_format_details(pafd: u64, dw_query: u32) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pafd == 0u64 { return MMSYSERR_INVALPARAM }
     let .Some(fmt_idx) = guest_rd_u32(pafd + 4u64) else { return MMSYSERR_INVALPARAM }
     let .Some(fmt_tag_u32) = guest_rd_u32(pafd + 8u64) else { return MMSYSERR_INVALPARAM }
@@ -372,7 +372,7 @@ priv fn l3_format_details(pafd: u64, dw_query: u32) -> u32 needs { port_guest_me
     MMSYSERR_NOERROR
 }
 
-priv fn l3_format_suggest(padfs: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn l3_format_suggest(padfs: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if padfs == 0u64 { return MMSYSERR_INVALPARAM }
     let .Some(fdw_suggest) = guest_rd_u32(padfs + 4u64) else { return MMSYSERR_INVALPARAM }
     let .Some(pwfx_src) = guest_rd_u64(padfs + 8u64) else { return MMSYSERR_INVALPARAM }
@@ -412,7 +412,7 @@ priv fn l3_format_suggest(padfs: u64) -> u32 needs { port_guest_mem.GuestMemSys 
     MMSYSERR_NOERROR
 }
 
-priv fn l3_stream_open(mut st: AudioDm3State, adsi: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn l3_stream_open(mut st: AudioDm3State, adsi: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if adsi == 0u64 { return MMSYSERR_INVALPARAM }
     let .Some(pwfx_src) = guest_rd_u64(adsi + 8u64) else { return MMSYSERR_INVALPARAM }
     let .Some(pwfx_dst) = guest_rd_u64(adsi + 16u64) else { return MMSYSERR_INVALPARAM }
@@ -443,7 +443,7 @@ priv fn l3_stream_open(mut st: AudioDm3State, adsi: u64) -> u32 needs { port_gue
     MMSYSERR_NOERROR
 }
 
-priv fn l3_stream_close(mut st: AudioDm3State, adsi: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn l3_stream_close(mut st: AudioDm3State, adsi: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if adsi == 0u64 { return MMSYSERR_INVALPARAM }
     let .Some(dw_driver) = guest_rd_u64(adsi + 56u64) else { return MMSYSERR_INVALPARAM }
     if dw_driver != 0u64 && dw_driver <= std.u32.MAX.to_u64() {
@@ -453,7 +453,7 @@ priv fn l3_stream_close(mut st: AudioDm3State, adsi: u64) -> u32 needs { port_gu
     MMSYSERR_NOERROR
 }
 
-priv fn l3_stream_size(adsi: u64, adss: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn l3_stream_size(adsi: u64, adss: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if adsi == 0u64 || adss == 0u64 { return MMSYSERR_INVALPARAM }
     let .Some(pwfx_src) = guest_rd_u64(adsi + 8u64) else { return MMSYSERR_INVALPARAM }
     let .Some(pwfx_dst) = guest_rd_u64(adsi + 16u64) else { return MMSYSERR_INVALPARAM }
@@ -518,7 +518,7 @@ priv fn l3_stream_convert(
     mut st: AudioDm3State,
     adsi: u64,
     adsh: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
     if adsi == 0u64 || adsh == 0u64 { return MMSYSERR_INVALPARAM }
     let .Some(dw_driver) = guest_rd_u64(adsi + 56u64) else { return MMSYSERR_INVALPARAM }
     if dw_driver == 0u64 || dw_driver > std.u32.MAX.to_u64() { return MMSYSERR_INVALHANDLE }
@@ -612,7 +612,7 @@ pub fn l3codeca_driver_proc(
     w_msg: u32,
     l_param1: i64,
     l_param2: i64,
-) -> i64 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+) -> i64 needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
     if w_msg == DRV_LOAD || w_msg == DRV_FREE || w_msg == DRV_OPEN || w_msg == DRV_CLOSE
         || w_msg == DRV_ENABLE || w_msg == DRV_DISABLE || w_msg == DRV_QUERYCONFIGURE
         || w_msg == DRV_CONFIGURE || w_msg == DRV_EXITSESSION || w_msg == DRV_POWER

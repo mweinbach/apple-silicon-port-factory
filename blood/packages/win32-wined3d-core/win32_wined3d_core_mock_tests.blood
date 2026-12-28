@@ -71,12 +71,12 @@ priv const MC_RTV_RES_1: u64 = 0xB0u64
 priv const MC_UAV_COUNTER: u64 = 0xB8u64
 priv const MC_SRV_ALL: u64 = 0xC0u64
 
-priv fn mc_inc(ctrl: u64, off: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn mc_inc(ctrl: u64, off: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let v = guest_rd_u64(ctrl + off) ?? 0u64
     guest_wr_u64(ctrl + off, v + 1u64)
 }
 
-priv fn mc_cstr_eq(va: u64, s: str) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn mc_cstr_eq(va: u64, s: str) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if va == 0u64 { return false }
     for i in 0u64..s.len() {
         if (guest_rd_u8(va + i) ?? 0u8) != s.byte(i) { return false }
@@ -84,7 +84,7 @@ priv fn mc_cstr_eq(va: u64, s: str) -> bool needs { port_guest_mem.GuestMemSys }
     (guest_rd_u8(va + s.len()) ?? 1u8) == 0u8
 }
 
-priv fn mc_chain_desc(ctrl: u64) -> ChainDesc needs { port_guest_mem.GuestMemSys } {
+priv fn mc_chain_desc(ctrl: u64) -> ChainDesc needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let w = low_u32(guest_rd_u64(ctrl + MC_CHAIN_W) ?? 4u64)
     let h = low_u32(guest_rd_u64(ctrl + MC_CHAIN_H) ?? 4u64)
     let fl = low_u32(guest_rd_u64(ctrl + MC_CHAIN_FLAGS) ?? (IMPLICIT | WAITABLE).to_u64())
@@ -108,7 +108,7 @@ priv fn mc_chain_desc(ctrl: u64) -> ChainDesc needs { port_guest_mem.GuestMemSys
     }
 }
 
-priv layer MockWined3dHost(ctrl: u64): Wined3dCoreHost needs { port_guest_mem.GuestMemSys } {
+priv layer MockWined3dHost(ctrl: u64): Wined3dCoreHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
         len == 0u64 || (addr > 0xFFFFu64 && checked_add64(addr, len).is_some())
     }
@@ -450,7 +450,7 @@ priv layer MockWined3dHost(ctrl: u64): Wined3dCoreHost needs { port_guest_mem.Gu
     fn vk_destroy_instance(_handle: u64) { mc_inc(ctrl, MC_VK_DESTROYS) }
 }
 
-priv fn mk_dev(mut st: Wined3dCoreState, ctrl: u64) -> u64 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+priv fn mk_dev(mut st: Wined3dCoreState, ctrl: u64) -> u64 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     let levels = t_buf(mut st, 4u64)
     guest_wr_u32(levels, NO3D_FEATURE_LEVEL)
     let ops = t_buf(mut st, 32u64)
@@ -480,7 +480,7 @@ priv fn mk_tex2d(
     usage: u32,
     access: u32,
     data_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     let d = t_buf(mut st, 44u64)
     guest_wr_u32(d, 3u32) // Texture2D
     guest_wr_u32(d + 4u64, fmt)
@@ -505,7 +505,7 @@ priv fn mk_tex2d_rt(
     h: u32,
     levels: u32,
     usage: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     let d = t_buf(mut st, 44u64)
     guest_wr_u32(d, 3u32)
     guest_wr_u32(d + 4u64, fmt)
@@ -522,7 +522,7 @@ priv fn mk_tex2d_rt(
     guest_rd_u64(dst) ?? 0u64
 }
 
-priv fn mk_buf(mut st: Wined3dCoreState, dev: u64, size: u32, data_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+priv fn mk_buf(mut st: Wined3dCoreState, dev: u64, size: u32, data_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     let d = t_buf(mut st, 24u64) // wined3d_buffer_desc (6 * u32)
     guest_wr_u32(d, size)
     guest_wr_u32(d + 12u64, 3u32) // access
@@ -533,7 +533,7 @@ priv fn mk_buf(mut st: Wined3dCoreState, dev: u64, size: u32, data_va: u64) -> u
     guest_rd_u64(dst) ?? 0u64
 }
 
-priv fn wr_chain_desc_va(va: u64, w: u32, h: u32, flags: u32) needs { port_guest_mem.GuestMemSys } {
+priv fn wr_chain_desc_va(va: u64, w: u32, h: u32, flags: u32) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_wr_u64(va, M_OUTPUT)
     guest_wr_u32(va + 8u64, w)
     guest_wr_u32(va + 12u64, h)
@@ -548,7 +548,7 @@ priv fn wr_chain_desc_va(va: u64, w: u32, h: u32, flags: u32) needs { port_guest
 }
 
 test "mock device lifecycle xmm npatch focus proc fixed states and queries" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = new()
         let ctrl = t_buf(mut st, 256u64)
         provide { MockWined3dHost(ctrl) } {
@@ -718,7 +718,7 @@ test "mock device lifecycle xmm npatch focus proc fixed states and queries" {
 }
 
 test "mock resources bindings transfers blits stateblock and swapchain" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = new()
         let ctrl = t_buf(mut st, 256u64)
         provide { MockWined3dHost(ctrl) } {
@@ -935,7 +935,7 @@ test "mock resources bindings transfers blits stateblock and swapchain" {
 }
 
 test "mock vk instance default and custom loader plus 15 arg compile2" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = new()
         let ctrl = t_buf(mut st, 256u64)
         provide { MockWined3dHost(ctrl) } {

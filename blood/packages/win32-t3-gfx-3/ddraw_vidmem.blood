@@ -91,7 +91,7 @@ priv fn vmem_kind_size(kind: VmemNodeKind) -> u64 {
     }
 }
 
-priv fn vmem_rd_l(va: u64) -> VmemL needs { port_guest_mem.GuestMemSys } {
+priv fn vmem_rd_l(va: u64) -> VmemL needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     VmemL {
         next: raw_rd_u64(va, OFF_VL_NEXT)
         ptr: raw_rd_u64(va, OFF_VL_PTR)
@@ -100,14 +100,14 @@ priv fn vmem_rd_l(va: u64) -> VmemL needs { port_guest_mem.GuestMemSys } {
     }
 }
 
-priv fn vmem_wr_l(va: u64, n: VmemL) needs { port_guest_mem.GuestMemSys } {
+priv fn vmem_wr_l(va: u64, n: VmemL) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     raw_wr_u64(va, OFF_VL_NEXT, n.next)
     raw_wr_u64(va, OFF_VL_PTR, n.ptr)
     raw_wr_u32(va, OFF_VL_SIZE, n.size)
     raw_wr_i32(va, OFF_VL_DISCARDABLE, n.discardable)
 }
 
-priv fn vmem_rd_r(va: u64) -> VmemR needs { port_guest_mem.GuestMemSys } {
+priv fn vmem_rd_r(va: u64) -> VmemR needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     VmemR {
         next: raw_rd_u64(va, OFF_VR_NEXT)
         prev: raw_rd_u64(va, OFF_VR_PREV)
@@ -127,7 +127,7 @@ priv fn vmem_rd_r(va: u64) -> VmemR needs { port_guest_mem.GuestMemSys } {
     }
 }
 
-priv fn vmem_wr_r(va: u64, n: VmemR) needs { port_guest_mem.GuestMemSys } {
+priv fn vmem_wr_r(va: u64, n: VmemR) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     raw_wr_u64(va, OFF_VR_NEXT, n.next)
     raw_wr_u64(va, OFF_VR_PREV, n.prev)
     raw_wr_u64(va, 16u64, n.up)
@@ -272,15 +272,15 @@ priv fn vmem_create_owned_heap(
     .Some((heap_va, root_va))
 }
 
-priv fn valid_vheap(pvmh: u64, write: bool) -> bool needs { Win32T3Gfx3Host } {
+priv fn valid_vheap(pvmh: u64, write: bool) -> bool needs { Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     rec_valid(pvmh, VMEMHEAP_SIZE, write)
 }
 
-priv fn valid_vl(p: u64, write: bool) -> bool needs { Win32T3Gfx3Host } {
+priv fn valid_vl(p: u64, write: bool) -> bool needs { Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     rec_valid(p, VMEML_SIZE, write)
 }
 
-priv fn valid_vr(p: u64, write: bool) -> bool needs { Win32T3Gfx3Host } {
+priv fn valid_vr(p: u64, write: bool) -> bool needs { Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     rec_valid(p, VMEMR_SIZE, write)
 }
 
@@ -292,7 +292,7 @@ priv fn vmem_linear_alloc(
     start_align: u32,
     pitch_align: u32,
     out_pitch: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     if width == 0u32 || height == 0u32 { return 0u64 }
     let .Some(pitch) = align_up_u32(width, pitch_align) else { return 0u64 }
     let .Some(bytes) = checked_mul32(pitch, height) else { return 0u64 }
@@ -390,7 +390,7 @@ priv fn vmem_linear_free(
     mut st: Win32T3Gfx3State,
     heap: u64,
     ptr: u64,
-) needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return }
     let prev = 0u64
     let cur = raw_rd_u64(heap, OFF_VH_ALLOC_LIST)
@@ -554,7 +554,7 @@ priv fn vmem_rect_alloc(
     x_align: u32,
     y_align: u32,
     out_pitch: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     if width == 0u32 || height == 0u32 { return 0u64 }
     let stride = raw_rd_u32(heap, OFF_VH_STRIDE)
     if stride == 0u32 { return 0u64 }
@@ -679,7 +679,7 @@ priv fn vmem_rect_free(
     mut st: Win32T3Gfx3State,
     heap: u64,
     ptr: u64,
-) needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return }
     let prev = 0u64
     let cur = raw_rd_u64(heap, OFF_VH_ALLOC_LIST)
@@ -835,7 +835,7 @@ pub fn vid_mem_alloc(
     pvmh: u64,
     width: u32,
     height: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     if !valid_vheap(pvmh, true) || !vmem_heap_addr_allowed(st, pvmh) { return 0u64 }
     let flags = raw_rd_u32(pvmh, OFF_VH_FLAGS)
     let is_lin = (flags & VMEMHEAP_LINEAR) != 0u32
@@ -856,7 +856,7 @@ pub fn heap_vid_mem_alloc_aligned(
     height: u32,
     lp_alignment: u64,
     lp_new_pitch: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     if lp_vid_mem == 0u64 || !is_accessible(lp_vid_mem, VIDMEM_SIZE, false) { return 0u64 }
     let vm_flags = raw_rd_u32(lp_vid_mem, OFF_VM_FLAGS)
     let lp_heap = raw_rd_u64(lp_vid_mem, OFF_VM_LP_HEAP)
@@ -889,7 +889,7 @@ pub fn vid_mem_free(
     mut st: Win32T3Gfx3State,
     pvmh: u64,
     ptr: u64,
-) needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     if !valid_vheap(pvmh, true) || ptr == 0u64 || !vmem_heap_addr_allowed(st, pvmh) { return }
     let flags = raw_rd_u32(pvmh, OFF_VH_FLAGS)
     let is_lin = (flags & VMEMHEAP_LINEAR) != 0u32
@@ -902,7 +902,7 @@ pub fn vid_mem_free(
     }
 }
 
-priv fn resolve_ddhal_heap(lp_dd: u64, heap_index: i32) -> u64 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+priv fn resolve_ddhal_heap(lp_dd: u64, heap_index: i32) -> u64 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     if lp_dd == 0u64 || heap_index < 0i32 || !is_accessible(lp_dd, DDRAWI_GBL_SIZE, false) { return 0u64 }
     let num_heaps = raw_rd_u32(lp_dd, OFF_DD_GBL_NUM_HEAPS)
     let idx = heap_index.cast_unsigned()
@@ -924,7 +924,7 @@ pub fn ddhal32_vid_mem_alloc(
     heap: i32,
     width: u32,
     height: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     let pvmh = resolve_ddhal_heap(lp_dd, heap)
     if pvmh == 0u64 { return 0u64 }
     vid_mem_alloc(mut st, pvmh, width, height)
@@ -936,7 +936,7 @@ pub fn ddhal32_vid_mem_free(
     lp_dd: u64,
     heap: i32,
     fp_mem: u64,
-) needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     let pvmh = resolve_ddhal_heap(lp_dd, heap)
     if pvmh == 0u64 { return }
     vid_mem_free(mut st, pvmh, fp_mem)

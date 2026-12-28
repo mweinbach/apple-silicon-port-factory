@@ -301,7 +301,7 @@ priv fn wt_default_logcontext(is_sys: bool) -> LogContext needs { Gaming2Host } 
     lc
 }
 
-priv fn wt_rd_logcontext(addr: u64, unicode: bool) -> LogContext needs { port_guest_mem.GuestMemSys } {
+priv fn wt_rd_logcontext(addr: u64, unicode: bool) -> LogContext needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let lc = LogContext.zero()
     let foff = if unicode {
         for i in 0u64..LCNAMELEN {
@@ -309,7 +309,7 @@ priv fn wt_rd_logcontext(addr: u64, unicode: bool) -> LogContext needs { port_gu
         }
         LCNAMELEN * 2u64
     } else {
-        let s = (try win32_rt_base.read_cstr_u8_lossy(addr, LCNAMELEN)).ok() ?? ""
+        let s = win32_rt_base.read_cstr_io(addr, LCNAMELEN) ?? ""
         wt_set_name_w(mut lc, s)
         LCNAMELEN
     }
@@ -319,7 +319,7 @@ priv fn wt_rd_logcontext(addr: u64, unicode: bool) -> LogContext needs { port_gu
     lc
 }
 
-priv fn wt_wr_logcontext(addr: u64, lc: LogContext, unicode: bool) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn wt_wr_logcontext(addr: u64, lc: LogContext, unicode: bool) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let sz = if unicode { LOGCONTEXTW_SIZE } else { LOGCONTEXTA_SIZE }
     if addr != 0u64 {
         let _ = guest_zero(addr, sz)
@@ -330,7 +330,7 @@ priv fn wt_wr_logcontext(addr: u64, lc: LogContext, unicode: bool) -> u32 needs 
             LCNAMELEN * 2u64
         } else {
             let s = wt_name_str(lc)
-            let _ = (try win32_rt_base.write_cstr_u8_trunc(addr, LCNAMELEN, s)).is_ok()
+            let _ = guest_wr_cstr_trunc(addr, LCNAMELEN, s)
             LCNAMELEN
         }
         for i in 0u64..LC_FIELD_COUNT {
@@ -340,28 +340,28 @@ priv fn wt_wr_logcontext(addr: u64, lc: LogContext, unicode: bool) -> u32 needs 
     sz.to_u32()
 }
 
-priv fn wt_wr_u16_info(out: u64, v: u16) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn wt_wr_u16_info(out: u64, v: u16) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 { let _ = guest_wr_u16(out, v) }
     2u32
 }
 
-priv fn wt_wr_u8_info(out: u64, v: u8) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn wt_wr_u8_info(out: u64, v: u8) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 { let _ = guest_wr_u8(out, v) }
     1u32
 }
 
-priv fn wt_wr_u32_info(out: u64, v: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn wt_wr_u32_info(out: u64, v: u32) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 { let _ = guest_wr_u32(out, v) }
     4u32
 }
 
-priv fn wt_wr_str_info(out: u64, text: str, unicode: bool) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn wt_wr_str_info(out: u64, text: str, unicode: bool) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let b = encode_str_z(text, !unicode)
     if out != 0u64 { let _ = guest_wr_bytes(out, b.view_of()) }
     b.len().to_u32()
 }
 
-priv fn wt_wr_multi_str_info(out: u64, csr_idx: u64, unicode: bool) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn wt_wr_multi_str_info(out: u64, csr_idx: u64, unicode: bool) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let buf: Vec<u8> = []
     if csr_idx == 0u64 {
         push_slice(mut buf, encode_str_z("Left", !unicode).view_of())
@@ -380,7 +380,7 @@ priv fn wt_wr_multi_str_info(out: u64, csr_idx: u64, unicode: bool) -> u32 needs
     buf.len().to_u32()
 }
 
-priv fn wt_wr_axis(out: u64, ax_min: i32, ax_max: i32, units: u32, res: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn wt_wr_axis(out: u64, ax_min: i32, ax_max: i32, units: u32, res: u32) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 {
         let _ = guest_wr_i32(out, ax_min)
         let _ = guest_wr_i32(out + 4u64, ax_max)
@@ -416,7 +416,7 @@ priv fn wt_packet_byte_size(pkt_data: u32) -> u64 {
     sz
 }
 
-priv fn wt_copy_packet(pkt_data: u32, dst_in: u64, pkt: WintabRawPacket) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn wt_copy_packet(pkt_data: u32, dst_in: u64, pkt: WintabRawPacket) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let dst = dst_in
     if (pkt_data & PK_CONTEXT) != 0u32 {
         let _ = guest_wr_u64(dst, pkt.pk_context)
@@ -559,7 +559,7 @@ pub fn wintab_inject_packet(
     found
 }
 
-pub fn wt_info(st: Gaming2State, cat: u32, idx: u32, out: u64, unicode: bool) -> u32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+pub fn wt_info(st: Gaming2State, cat: u32, idx: u32, out: u64, unicode: bool) -> u32 needs { port_guest_mem.GuestMemSys, Gaming2Host, win32_rt_base.GuestIo } {
     if cat == 0u32 && idx == 0u32 { return 4096u32 }
     if cat == WTI_INTERFACE {
         return match idx {
@@ -732,7 +732,7 @@ priv fn wt_open_lc(mut st: Gaming2State, hwnd: u64, lc_in: LogContext, f_enable:
     handle
 }
 
-pub fn wt_open(mut st: Gaming2State, hwnd: u64, lp_lc: u64, f_enable: i32, unicode: bool) -> u64 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+pub fn wt_open(mut st: Gaming2State, hwnd: u64, lp_lc: u64, f_enable: i32, unicode: bool) -> u64 needs { port_guest_mem.GuestMemSys, Gaming2Host, win32_rt_base.GuestIo } {
     if lp_lc == 0u64 {
         Gaming2Host.set_last_error(ERROR_INVALID_PARAMETER)
         return 0u64
@@ -779,7 +779,7 @@ priv fn wt_drop_queue_range(q: [WintabRawPacket], drop_start: u64, drop_end_excl
     out
 }
 
-pub fn wt_packets_get(mut st: Gaming2State, h_ctx: u64, c_max: i32, lp_pkts: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn wt_packets_get(mut st: Gaming2State, h_ctx: u64, c_max: i32, lp_pkts: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if c_max <= 0 { return 0 }
     let .Some(pos) = wt_find_ctx(st, h_ctx) else { return 0 }
     let pkt_data = st.wintab.contexts[pos].ctx.fields[LCF_PKTDATA]
@@ -801,7 +801,7 @@ pub fn wt_packets_get(mut st: Gaming2State, h_ctx: u64, c_max: i32, lp_pkts: u64
     limit.to_i32()
 }
 
-pub fn wt_packets_peek(st: Gaming2State, h_ctx: u64, c_max: i32, lp_pkts: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn wt_packets_peek(st: Gaming2State, h_ctx: u64, c_max: i32, lp_pkts: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lp_pkts == 0u64 || c_max <= 0 { return 0 }
     let .Some(pos) = wt_find_ctx(st, h_ctx) else { return 0 }
     let pkt_data = st.wintab.contexts[pos].ctx.fields[LCF_PKTDATA]
@@ -813,7 +813,7 @@ pub fn wt_packets_peek(st: Gaming2State, h_ctx: u64, c_max: i32, lp_pkts: u64) -
     limit.to_i32()
 }
 
-pub fn wt_packet(mut st: Gaming2State, h_ctx: u64, serial: u32, lp_pkt: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn wt_packet(mut st: Gaming2State, h_ctx: u64, serial: u32, lp_pkt: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(pos) = wt_find_ctx(st, h_ctx) else { return FALSE_I32 }
     let found: Option<u64> = .None
     for i in 0u64..st.wintab.contexts[pos].queue.len() {
@@ -840,7 +840,7 @@ pub fn wt_data_range(
     lp_pkts: u64,
     lp_npkts: u64,
     remove: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !remove && lp_pkts == 0u64 { return 0 }
     let .Some(pos) = wt_find_ctx(st, h_ctx) else { return 0 }
     let qlen = st.wintab.contexts[pos].queue.len()
@@ -882,7 +882,7 @@ pub fn wt_data_range(
     to_copy.to_i32()
 }
 
-pub fn wt_queue_packets_ex(st: Gaming2State, h_ctx: u64, lp_old: u64, lp_new: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn wt_queue_packets_ex(st: Gaming2State, h_ctx: u64, lp_old: u64, lp_new: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(pos) = wt_find_ctx(st, h_ctx) else { return FALSE_I32 }
     let qlen = st.wintab.contexts[pos].queue.len()
     if qlen == 0u64 { return FALSE_I32 }
@@ -995,21 +995,21 @@ pub fn wt_overlap(mut st: Gaming2State, h_ctx: u64, f_to_top: i32) -> i32 needs 
     TRUE_I32
 }
 
-pub fn wt_get(st: Gaming2State, h_ctx: u64, lp_lc: u64, unicode: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn wt_get(st: Gaming2State, h_ctx: u64, lp_lc: u64, unicode: bool) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lp_lc == 0u64 { return FALSE_I32 }
     let .Some(pos) = wt_find_ctx(st, h_ctx) else { return FALSE_I32 }
     let _ = wt_wr_logcontext(lp_lc, st.wintab.contexts[pos].ctx, unicode)
     TRUE_I32
 }
 
-pub fn wt_set(mut st: Gaming2State, h_ctx: u64, lp_lc: u64, unicode: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn wt_set(mut st: Gaming2State, h_ctx: u64, lp_lc: u64, unicode: bool) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lp_lc == 0u64 { return FALSE_I32 }
     let .Some(pos) = wt_find_ctx(st, h_ctx) else { return FALSE_I32 }
     st.wintab.contexts[pos].ctx = wt_rd_logcontext(lp_lc, unicode)
     TRUE_I32
 }
 
-pub fn wt_save(st: Gaming2State, h_ctx: u64, lp_save: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+pub fn wt_save(st: Gaming2State, h_ctx: u64, lp_save: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host, win32_rt_base.GuestIo } {
     if h_ctx == 0u64 || lp_save == 0u64 {
         Gaming2Host.set_last_error(ERROR_INVALID_PARAMETER)
         return FALSE_I32
@@ -1023,7 +1023,7 @@ pub fn wt_save(st: Gaming2State, h_ctx: u64, lp_save: u64) -> i32 needs { port_g
     TRUE_I32
 }
 
-pub fn wt_restore(mut st: Gaming2State, hwnd: u64, lp_save: u64, f_enable: i32) -> u64 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+pub fn wt_restore(mut st: Gaming2State, hwnd: u64, lp_save: u64, f_enable: i32) -> u64 needs { port_guest_mem.GuestMemSys, Gaming2Host, win32_rt_base.GuestIo } {
     if lp_save == 0u64 {
         Gaming2Host.set_last_error(ERROR_INVALID_PARAMETER)
         return 0u64
@@ -1126,7 +1126,7 @@ pub fn wt_mgr_csr_button_map(
     csr: u32,
     lp_log: u64,
     lp_sys: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host, win32_rt_base.GuestIo } {
     if !wt_has_manager(st, h_mgr) || csr.to_u64() >= WT_NUM_CURSORS {
         Gaming2Host.set_last_error(ERROR_INVALID_PARAMETER)
         return FALSE_I32
@@ -1162,7 +1162,7 @@ pub fn wt_mgr_csr_pressure_marks_ex(
     csr: u32,
     lp_n: u64,
     lp_t: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host, win32_rt_base.GuestIo } {
     if !wt_has_manager(st, h_mgr) || csr.to_u64() >= WT_NUM_CURSORS {
         Gaming2Host.set_last_error(ERROR_INVALID_PARAMETER)
         return FALSE_I32

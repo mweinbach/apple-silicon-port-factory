@@ -32,7 +32,7 @@ priv fn gfx3_rollback_lock_u(
     dd_gbl: u64,
     owned_node: u64,
     owned_node_id: u64,
-) needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, Win32T3Gfx3StateLease } {
+) needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, Win32T3Gfx3StateLease, win32_rt_base.GuestIo } {
     if Win32T3Gfx3StateLease.take() is .Some(st) {
         rollback_ddrawi_lock(mut st, surf_gbl, dd_gbl, owned_node, owned_node_id)
         Win32T3Gfx3StateLease.put(move st)
@@ -61,7 +61,7 @@ priv fn ddrawi_internal_lock_u(
     lp_bits: u64,
     lp_rect: u64,
     dw_flags: u32,
-) -> Gfx3UnlockedResult needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, Win32T3Gfx3StateLease } {
+) -> Gfx3UnlockedResult needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, Win32T3Gfx3StateLease, win32_rt_base.GuestIo } {
     if !is_accessible(surf_lcl, SURF_LCL_MIN_SIZE, false) { return .Handled(i32_to_rax(DDERR_INVALIDPARAMS)) }
     let surf_more = raw_rd_u64(surf_lcl, OFF_SURF_LCL_MORE)
     let surf_gbl = raw_rd_u64(surf_lcl, OFF_SURF_LCL_GBL)
@@ -195,7 +195,7 @@ priv fn ddrawi_internal_lock_u(
 
     if handled != DDHAL_DRIVER_HANDLED {
         if is_accessible(lp_bits, 8u64, true) {
-            port_guest_mem.GuestMemSys.wr_u64(lp_bits, INVALID_LOCK_BITS_SENTINEL)
+            let _ = win32_rt_base.wr_u64_io(lp_bits, INVALID_LOCK_BITS_SENTINEL)
         }
         gfx3_rollback_lock_u(surf_gbl, dd_gbl, owned_node, owned_node_id)
         return .Handled(i32_to_rax(DDERR_SURFACEBUSY))
@@ -209,7 +209,7 @@ priv fn ddrawi_internal_lock_u(
             gfx3_rollback_lock_u(surf_gbl, dd_gbl, owned_node, owned_node_id)
             return .Handled(i32_to_rax(DDERR_INVALIDPARAMS))
         }
-        port_guest_mem.GuestMemSys.wr_u64(lp_bits, surf_data)
+        let _ = win32_rt_base.wr_u64_io(lp_bits, surf_data)
     }
 
     if dd_rval != DD_OK {
@@ -247,7 +247,7 @@ priv fn ddrawi_internal_unlock_u(
     lp_surface_data: u64,
     lp_rect: u64,
     dw_flags: u32,
-) -> Gfx3UnlockedResult needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, Win32T3Gfx3StateLease } {
+) -> Gfx3UnlockedResult needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, Win32T3Gfx3StateLease, win32_rt_base.GuestIo } {
     if !is_accessible(surf_lcl, SURF_LCL_MIN_SIZE, false) { return .Handled(i32_to_rax(DDERR_INVALIDPARAMS)) }
     let surf_more = raw_rd_u64(surf_lcl, OFF_SURF_LCL_MORE)
     let surf_gbl = raw_rd_u64(surf_lcl, OFF_SURF_LCL_GBL)
@@ -388,11 +388,22 @@ priv fn ddrawi_internal_unlock_u(
 }
 
 /// Dispatch `GetNextMipMap`, `InternalLock`, and `InternalUnlock` without holding
-/// `SLOT_T3_GFX_3` across DDRAWI guest callbacks. All other exports return `.Fallback`.
+/// `SLOT_T3_GFX_3` under `GuestIo.Direct`. All other exports return `.Fallback`.
 pub fn try_dispatch_unlocked(
     va: u64,
     a: Win64Args,
 ) -> Gfx3UnlockedResult needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, Win32T3Gfx3StateLease } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
+    }
+}
+
+/// Dispatch `GetNextMipMap`, `InternalLock`, and `InternalUnlock` without holding
+/// `SLOT_T3_GFX_3` across DDRAWI guest callbacks with `GuestIo`. All other exports return `.Fallback`.
+pub fn try_dispatch_unlocked_io(
+    va: u64,
+    a: Win64Args,
+) -> Gfx3UnlockedResult needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, Win32T3Gfx3StateLease, win32_rt_base.GuestIo } {
     let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else {
         return .Fallback
     }

@@ -537,19 +537,19 @@ priv fn fx_deserialize_graph(buf: [u8]) -> Option<FxGraph> {
 // Guest output safety & private COM helpers
 // ---------------------------------------------------------------------------
 
-priv fn fx_capture_output(st: Gfx1State, ptr: u64) -> bool needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+priv fn fx_capture_output(st: Gfx1State, ptr: u64) -> bool needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     if ptr <= 0xFFFFu64 || overlaps_live_face(st, ptr, 8u64) { return false }
     if !direct_buffer_ok(ptr, 8u64, true) { return false }
     guest_wr_u64(ptr, 0u64)
 }
 
-priv fn fx_publish_field(st: Gfx1State, addr: u64, data: [u8]) -> bool needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+priv fn fx_publish_field(st: Gfx1State, addr: u64, data: [u8]) -> bool needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     if addr <= 0xFFFFu64 || overlaps_live_face(st, addr, data.len()) { return false }
     if !direct_buffer_ok(addr, data.len(), true) { return false }
     guest_wr_bytes(addr, data)
 }
 
-priv fn fx_lookup_desc_id(st: Gfx1State, ptr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+priv fn fx_lookup_desc_id(st: Gfx1State, ptr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let fe = com_lookup_face(st, ptr)?
     if fe.kind != CK_FX_DESC_17763 && fe.kind != CK_FX_DESC_14393 { return .None }
     if !st.fx_descs.contains(fe.obj_id) { return .None }
@@ -558,7 +558,7 @@ priv fn fx_lookup_desc_id(st: Gfx1State, ptr: u64) -> Option<u32> needs { port_g
     .Some(fe.obj_id)
 }
 
-priv fn fx_publish_desc(mut st: Gfx1State, move g: FxGraph, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn fx_publish_desc(mut st: Gfx1State, move g: FxGraph, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if st.fx_descs.len() >= FX_MAX_LIVE_OBJS { return win32_abi_core.E_OUTOFMEMORY }
     let kind = if g.revision is .Dcomp14393 { CK_FX_DESC_14393 } else { CK_FX_DESC_17763 }
     let id = next_u32_id(mut st)
@@ -572,7 +572,7 @@ priv fn fx_publish_desc(mut st: Gfx1State, move g: FxGraph, out_va: u64) -> i32 
     win32_abi_core.S_OK
 }
 
-priv fn fx_new_buf_obj(mut st: Gfx1State, kind: u32, data: [u8]) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+priv fn fx_new_buf_obj(mut st: Gfx1State, kind: u32, data: [u8]) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let id = next_u32_id(mut st)
     let bva = heap_alloc(mut st, max_u64(data.len(), 1u64))?
     if !data.is_empty() && !guest_wr_bytes(bva, data) {
@@ -588,14 +588,14 @@ priv fn fx_new_buf_obj(mut st: Gfx1State, kind: u32, data: [u8]) -> Option<u64> 
     .Some(face_va)
 }
 
-priv fn fx_desc_release(mut st: Gfx1State, id: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn fx_desc_release(mut st: Gfx1State, id: u32) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(o) = st.fx_descs.remove(id) else { return 0u32 }
     if o.refs > 1u32 { o.refs -= 1u32; let r = o.refs; st.fx_descs.insert(id, move o); return r }
     com_retire_face(mut st, o.face_va)
     0u32
 }
 
-priv fn fx_dispatch_buf(mut st: Gfx1State, kind: u32, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+priv fn fx_dispatch_buf(mut st: Gfx1State, kind: u32, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(fe) = com_lookup_kind(st, a.rcx, kind) else { return ret_u64(0u64) }
     let is_ser = kind == CK_FX_SER
     let opt = if is_ser { st.fx_sers.remove(fe.obj_id) } else { st.fx_wstrs.remove(fe.obj_id) }
@@ -637,7 +637,7 @@ priv fn fx_dispatch_buf(mut st: Gfx1State, kind: u32, slot: u64, a: Win64Args) -
     res
 }
 
-priv fn fx_desc_op_get_anim_desc(st: Gfx1State, id: u32, idx: u64, out_name: u64, out_type: u64, out_val: u64) needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+priv fn fx_desc_op_get_anim_desc(st: Gfx1State, id: u32, idx: u64, out_name: u64, out_type: u64, out_val: u64) needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     if out_name != 0u64 && guest_writable(out_name, 8u64) { let _ = guest_wr_u64(out_name, 0u64) }
     let .Some(o) = st.fx_descs.get_view(id) else { return }
     if idx >= o.graph.animatable_props.len() { return }
@@ -664,7 +664,7 @@ priv fn fx_desc_op_get_anim_desc(st: Gfx1State, id: u32, idx: u64, out_name: u64
     }
 }
 
-priv fn fx_desc_op_find(st: Gfx1State, id: u32, hstr: u64, out_idx: u64, is_input: bool) -> u8 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+priv fn fx_desc_op_find(st: Gfx1State, id: u32, hstr: u64, out_idx: u64, is_input: bool) -> u8 needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     if !guest_writable(out_idx, 4u64) { return 0u8 }
     let _ = guest_wr_u32(out_idx, 0u32)
     let .Some(o) = st.fx_descs.get_view(id) else { return 0u8 }
@@ -690,7 +690,7 @@ priv fn fx_desc_op_find(st: Gfx1State, id: u32, hstr: u64, out_idx: u64, is_inpu
     0u8
 }
 
-priv fn fx_desc_op_is_ext(st: Gfx1State, id: u32, sgi: u64, out_clsid: u64) -> u8 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+priv fn fx_desc_op_is_ext(st: Gfx1State, id: u32, sgi: u64, out_clsid: u64) -> u8 needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     let .Some(o) = st.fx_descs.get_view(id) else { return 0u8 }
     if sgi >= o.graph.subgraphs.len() { return 0u8 }
     let sg = o.graph.subgraphs[sgi]
@@ -706,7 +706,7 @@ priv fn fx_desc_op_is_ext(st: Gfx1State, id: u32, sgi: u64, out_clsid: u64) -> u
     1u8
 }
 
-priv fn fx_dispatch_desc(mut st: Gfx1State, kind: u32, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+priv fn fx_dispatch_desc(mut st: Gfx1State, kind: u32, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     let this_va = a.rcx
     if slot == 0u64 {
         let .Some(fe) = com_lookup_kind(st, this_va, kind) else { return ret_u32(0u32) }
@@ -864,7 +864,7 @@ priv fn fx_ranges_disjoint(a: u64, alen: u64, b: u64, blen: u64) -> bool {
     ae <= b || be <= a
 }
 
-priv fn fx_dispatch_compiled(mut st: Gfx1State, kind: u32, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+priv fn fx_dispatch_compiled(mut st: Gfx1State, kind: u32, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     let .Some(fe) = com_lookup_kind(st, a.rcx, kind) else {
         if kind == CK_FX_COMP_14393 && slot == 2u64 { return ret_hr(win32_abi_core.E_INVALIDARG) }
         return ret_u64(0u64)
@@ -986,7 +986,7 @@ priv fn dcomp_create_effect_description(
     graphics_effect: u64,
     animatable_props: u64,
     out_desc: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     if !fx_capture_output(st, out_desc) { return win32_abi_core.E_POINTER }
     if graphics_effect <= 0xFFFFu64 { return win32_abi_core.E_INVALIDARG }
     let (hr, g) = fx_traverse_run(mut st, graphics_effect, animatable_props)
@@ -998,7 +998,7 @@ priv fn dcomp_serialize_effect_description(
     mut st: Gfx1State,
     desc_va: u64,
     out_ser: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     if !fx_capture_output(st, out_ser) { return win32_abi_core.E_POINTER }
     let .Some(id) = fx_lookup_desc_id(st, desc_va) else { return win32_abi_core.E_INVALIDARG }
     let bytes_opt: Option<Vec<u8>> = match st.fx_descs.get_view(id) {
@@ -1019,7 +1019,7 @@ priv fn dcomp_deserialize_effect_description(
     buf_va: u64,
     buf_size: u32,
     out_desc: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     if !fx_capture_output(st, out_desc) { return win32_abi_core.E_POINTER }
     let sz = buf_size.to_u64()
     if buf_va <= 0xFFFFu64 || sz == 0u64 || sz > FX_MAX_WIRE_BYTES { return win32_abi_core.E_INVALIDARG }
@@ -1033,7 +1033,7 @@ priv fn dcomp_compile_effect_description(
     mut st: Gfx1State,
     desc_va: u64,
     out_comp: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host, win32_rt_base.GuestIo } {
     if !fx_capture_output(st, out_comp) { return win32_abi_core.E_POINTER }
     let .Some(id) = fx_lookup_desc_id(st, desc_va) else { return win32_abi_core.E_INVALIDARG }
     let (hr, kind, inputs): (i32, u32, Vec<FxSubgraphInput>) = match st.fx_descs.get_view(id) {

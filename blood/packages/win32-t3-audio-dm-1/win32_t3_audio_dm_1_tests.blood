@@ -217,7 +217,7 @@ priv fn arena_new(cap: u64) -> TestArena needs { port_guest_mem.GuestMemSys } {
     TestArena { base: va, cap, pos: 0u64 }
 }
 
-priv fn arena_alloc(mut a: TestArena, sz: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn arena_alloc(mut a: TestArena, sz: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let n = if sz == 0u64 { 8u64 } else { (sz + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64 }
     assert a.pos + n <= a.cap
     let va = a.base + a.pos
@@ -231,20 +231,20 @@ priv fn arena_free(a: TestArena) needs { port_guest_mem.GuestMemSys } {
     if a.base != 0u64 { let _ = try port_guest_mem.vm_free(a.base, a.cap) }
 }
 
-priv fn arena_guid(mut a: TestArena, g: Guid) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn arena_guid(mut a: TestArena, g: Guid) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let va = arena_alloc(mut a, 16u64)
     assert guest_wr_guid(va, g)
     va
 }
 
-priv fn arena_wstr(mut a: TestArena, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn arena_wstr(mut a: TestArena, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = win32_rt_base.utf8_to_utf16le_z(s)
     let va = arena_alloc(mut a, raw.len())
     assert guest_wr_bytes(va, raw.view_of())
     va
 }
 
-priv fn arena_stack(mut a: TestArena, extras: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn arena_stack(mut a: TestArena, extras: [u64]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let rsp = arena_alloc(mut a, WIN64_STACK_ARG_OFFSET + extras.len() * 8u64 + 16u64)
     for i in 0u64..extras.len() {
         assert guest_wr_u64(rsp + WIN64_STACK_ARG_OFFSET + i * 8u64, extras[i])
@@ -261,7 +261,7 @@ priv fn vcall(
     r2: u64,
     r3: u64,
     extras: [u64],
-) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host, win32_rt_base.GuestIo } {
     let .Some(vtbl) = guest_rd_u64(this_va) else { assert false; return 0u64 }
     let .Some(fn_va) = guest_rd_u64(vtbl + slot * 8u64) else { assert false; return 0u64 }
     let rsp = if extras.len() == 0u64 { 0u64 } else { arena_stack(mut a, extras) }
@@ -281,7 +281,7 @@ priv fn vcall_hr(
     r2: u64,
     r3: u64,
     extras: [u64],
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host, win32_rt_base.GuestIo } {
     low_u32(vcall(mut st, mut a, this_va, slot, r1, r2, r3, extras)).cast_signed()
 }
 
@@ -291,7 +291,7 @@ priv fn co_create_via_dll(
     dll: str,
     clsid: Guid,
     iid: Guid,
-) -> (i32, u64) needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+) -> (i32, u64) needs { port_guest_mem.GuestMemSys, AudioDm1Host, win32_rt_base.GuestIo } {
     let .Some(id) = export_id_by_dll_name(dll, "DllGetClassObject") else { return (E_FAIL, 0u64) }
     let c_va = arena_guid(mut a, clsid)
     let cf_iid_va = arena_guid(mut a, IID_ICLASSFACTORY)
@@ -316,7 +316,7 @@ priv fn drv_call(
     msg: u32,
     lp1: u64,
     lp2: u64,
-) -> i64 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+) -> i64 needs { port_guest_mem.GuestMemSys, AudioDm1Host, win32_rt_base.GuestIo } {
     let .Some(id) = export_id_by_dll_name(dll, "DriverProc") else { assert false; return -1i64 }
     let rsp = arena_stack(mut a, [lp2])
     let .Some(r) = dispatch_by_id_with_host(mut st, id, Win64Args.from_host_call(0u64, 1u64, msg.to_u64(), lp1, rsp)) else {
@@ -456,7 +456,7 @@ test "register_exports preserves concrete upgrades stubs forwards and ordinals" 
 // ---------------------------------------------------------------------------
 
 test "acm imaadp32 msadp32 and msgsm32 lifecycle details and codecs" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = AudioDm1State.new()
         let a = arena_new(256u64 * 1024u64)
         provide { AudioDm1Host.Unavailable } {
@@ -655,7 +655,7 @@ test "acm imaadp32 msadp32 and msgsm32 lifecycle details and codecs" {
 // ---------------------------------------------------------------------------
 
 test "dsound class objects capture buffer notify and full duplex" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = AudioDm1State.new()
         let a = arena_new(128u64 * 1024u64)
         let dsc_desc = arena_alloc(mut a, 40u64)
@@ -785,7 +785,7 @@ test "dsound class objects capture buffer notify and full duplex" {
 // ---------------------------------------------------------------------------
 
 test "dmcompos dmstyle class objects riff persistence and tracks" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = AudioDm1State.new()
         let a = arena_new(128u64 * 1024u64)
         provide { AudioDm1Host.Unavailable } {
@@ -921,7 +921,7 @@ test "dmcompos dmstyle class objects riff persistence and tracks" {
 // ---------------------------------------------------------------------------
 
 test "msttsengine and sapi end to end" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = AudioDm1State.new()
         let a = arena_new(256u64 * 1024u64)
 

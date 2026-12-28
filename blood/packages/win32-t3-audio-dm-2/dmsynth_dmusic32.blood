@@ -44,7 +44,7 @@ priv fn prio_key(group: u32, ch: u32) -> u64 {
 
 pub fn read_port_params8(
     va: u64,
-) -> Option<HostDmusPortParams> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> Option<HostDmusPortParams> needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     if va == 0u64 || !is_readable(va, 4u64) { return .None }
     let sz = (guest_rd_u32(va) ?? 0u32).to_u64()
     if sz < 8u64 { return .None }
@@ -71,7 +71,7 @@ priv fn write_port_params8(
     va: u64,
     copy_len: u64,
     p: HostDmusPortParams,
-) needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     let buf: Vec<u8> = Vec.with_capacity(DMUS_PORT_PARAMS8_SIZE)
     buf.resize_u8(DMUS_PORT_PARAMS8_SIZE, 0u8)
     vec_put_u32_le(mut buf, 0u64, p.dw_size)
@@ -91,7 +91,7 @@ pub fn create_dmsynth_instance(
     clsid: port_bytes.Guid,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 || !guest_write_null_out(ppv_va) { return E_POINTER }
     let .Some(iid) = guest_read_guid(riid_va) else { return E_POINTER }
     if clsid == CLSID_DirectMusicSynth {
@@ -149,7 +149,7 @@ pub fn dmsynth_dll_get_class_object(
     rclsid: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     dmus_get_class_object(mut st, rclsid, riid, ppv, DM_DOMAIN_DMSYNTH)
 }
 
@@ -157,7 +157,7 @@ pub fn dispatch_dm_synth_slot(
     mut st: AudioDm2State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com_kind(st, a.rcx, KIND_DM_SYNTH) else {
         return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
     }
@@ -435,7 +435,7 @@ pub fn dispatch_dm_synth_sink_slot(
     mut st: AudioDm2State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com_kind(st, a.rcx, KIND_DM_SYNTH_SINK) else {
         return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
     }
@@ -537,7 +537,7 @@ pub fn dmusic32_create_emulate_port(
     _p_caps: u64,
     _p_dmusic: u64,
     pp_port: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     if pp_port == 0u64 || !guest_write_null_out(pp_port) { return E_POINTER }
     match AudioDm2Host.dmus_create_default_port(false, HostDmusPortParams.default()) {
         .Handled { hr, ptr } => {
@@ -554,7 +554,7 @@ pub fn dmusic32_create_port(
     _p_dmusic: u64,
     p_params: u64,
     pp_port: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     if pp_port == 0u64 || !guest_write_null_out(pp_port) { return E_POINTER }
     let has_p = false
     let params = HostDmusPortParams.default()

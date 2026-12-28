@@ -208,7 +208,7 @@ priv fn acm_write_std_format(
     ch: u16,
     bits: u16,
     rate: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match tag {
         WAVE_FORMAT_PCM => {
             if cbwfx < PCM_WFX_SZ { return MMSYSERR_INVALPARAM }
@@ -302,7 +302,7 @@ priv fn acm_resolve_open_driver(st: AudioDm3State, had: u64) -> Option<AcmDriver
 // 23 Missing `msacm32.dll` exports
 // ---------------------------------------------------------------------------
 
-pub fn acm_driver_id(st: AudioDm3State, hao: u64, phadid: u64, fdw: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+pub fn acm_driver_id(st: AudioDm3State, hao: u64, phadid: u64, fdw: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
     if fdw != 0u32 { return MMSYSERR_INVALFLAG }
     let did = if hao != 0u64 && acm_find_driver_pos(st, hao).is_some() {
         hao
@@ -323,7 +323,7 @@ pub fn acm_driver_add(
     l_param: i64,
     _dw_priority: u32,
     fdw_add: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if phadid == 0u64 { return MMSYSERR_INVALPARAM }
     let allowed = ACM_DRIVERADDF_FUNCTION | ACM_DRIVERADDF_NOTIFYHWND | ACM_DRIVERADDF_GLOBAL
     if (fdw_add & (allowed ^ 0xFFFF_FFFFu32)) != 0u32 { return MMSYSERR_INVALFLAG }
@@ -456,7 +456,7 @@ priv fn acm_format_tag_enum_impl(
     dw_inst: u64,
     fdw_enum: u32,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
     if paftd == 0u64 || fn_cb == 0u64 { return MMSYSERR_INVALPARAM }
     let min_sz = if wide { ACM_FMT_TAG_DETAILS_W_SIZE } else { ACM_FMT_TAG_DETAILS_A_SIZE }
     let .Some(cb) = guest_rd_u32(paftd) else { return MMSYSERR_INVALPARAM }
@@ -503,11 +503,11 @@ priv fn acm_format_tag_enum_impl(
     MMSYSERR_NOERROR
 }
 
-pub fn acm_format_tag_enum_a(st: AudioDm3State, had: u64, paftd: u64, cb: u64, inst: u64, fdw: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+pub fn acm_format_tag_enum_a(st: AudioDm3State, had: u64, paftd: u64, cb: u64, inst: u64, fdw: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
     acm_format_tag_enum_impl(st, had, paftd, cb, inst, fdw, false)
 }
 
-pub fn acm_format_tag_enum_w(st: AudioDm3State, had: u64, paftd: u64, cb: u64, inst: u64, fdw: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+pub fn acm_format_tag_enum_w(st: AudioDm3State, had: u64, paftd: u64, cb: u64, inst: u64, fdw: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
     acm_format_tag_enum_impl(st, had, paftd, cb, inst, fdw, true)
 }
 
@@ -519,7 +519,7 @@ priv fn acm_format_enum_impl(
     dw_inst: u64,
     fdw_enum: u32,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
     if pafd == 0u64 || fn_cb == 0u64 { return MMSYSERR_INVALPARAM }
     let min_sz = if wide { ACM_FMT_DETAILS_W_SIZE } else { ACM_FMT_DETAILS_A_SIZE }
     let .Some(cb) = guest_rd_u32(pafd) else { return MMSYSERR_INVALPARAM }
@@ -602,11 +602,11 @@ priv fn acm_format_enum_impl(
     MMSYSERR_NOERROR
 }
 
-pub fn acm_format_enum_a(st: AudioDm3State, had: u64, pafd: u64, cb: u64, inst: u64, fdw: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+pub fn acm_format_enum_a(st: AudioDm3State, had: u64, pafd: u64, cb: u64, inst: u64, fdw: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
     acm_format_enum_impl(st, had, pafd, cb, inst, fdw, false)
 }
 
-pub fn acm_format_enum_w(st: AudioDm3State, had: u64, pafd: u64, cb: u64, inst: u64, fdw: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+pub fn acm_format_enum_w(st: AudioDm3State, had: u64, pafd: u64, cb: u64, inst: u64, fdw: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
     acm_format_enum_impl(st, had, pafd, cb, inst, fdw, true)
 }
 
@@ -617,7 +617,7 @@ pub fn acm_stream_message(has: u64, _u_msg: u32, _lp1: i64, _lp2: i64) -> u32 ne
     MMSYSERR_NOTSUPPORTED
 }
 
-priv fn acm_filter_tag_details(had: u64, paftd: u64, fdw: u32, min_sz: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+priv fn acm_filter_tag_details(had: u64, paftd: u64, fdw: u32, min_sz: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
     if paftd == 0u64 { return MMSYSERR_INVALPARAM }
     let .Some(cb) = guest_rd_u32(paftd) else { return MMSYSERR_INVALPARAM }
     if cb < min_sz { return MMSYSERR_INVALPARAM }
@@ -626,7 +626,7 @@ priv fn acm_filter_tag_details(had: u64, paftd: u64, fdw: u32, min_sz: u32) -> u
     ACMERR_NOTPOSSIBLE
 }
 
-priv fn acm_filter_tag_enum(had: u64, paftd: u64, cb_fn: u64, fdw: u32, min_sz: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+priv fn acm_filter_tag_enum(had: u64, paftd: u64, cb_fn: u64, fdw: u32, min_sz: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
     if paftd == 0u64 || cb_fn == 0u64 { return MMSYSERR_INVALPARAM }
     let .Some(cb) = guest_rd_u32(paftd) else { return MMSYSERR_INVALPARAM }
     if cb < min_sz { return MMSYSERR_INVALPARAM }
@@ -635,7 +635,7 @@ priv fn acm_filter_tag_enum(had: u64, paftd: u64, cb_fn: u64, fdw: u32, min_sz: 
     MMSYSERR_NOERROR
 }
 
-priv fn acm_filter_details(had: u64, pafd: u64, fdw: u32, min_sz: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+priv fn acm_filter_details(had: u64, pafd: u64, fdw: u32, min_sz: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
     if pafd == 0u64 { return MMSYSERR_INVALPARAM }
     let .Some(cb) = guest_rd_u32(pafd) else { return MMSYSERR_INVALPARAM }
     if cb < min_sz { return MMSYSERR_INVALPARAM }
@@ -644,7 +644,7 @@ priv fn acm_filter_details(had: u64, pafd: u64, fdw: u32, min_sz: u32) -> u32 ne
     ACMERR_NOTPOSSIBLE
 }
 
-priv fn acm_filter_enum(had: u64, pafd: u64, cb_fn: u64, min_sz: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+priv fn acm_filter_enum(had: u64, pafd: u64, cb_fn: u64, min_sz: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
     if pafd == 0u64 || cb_fn == 0u64 { return MMSYSERR_INVALPARAM }
     let .Some(cb) = guest_rd_u32(pafd) else { return MMSYSERR_INVALPARAM }
     if cb < min_sz { return MMSYSERR_INVALPARAM }
@@ -652,28 +652,28 @@ priv fn acm_filter_enum(had: u64, pafd: u64, cb_fn: u64, min_sz: u32) -> u32 nee
     MMSYSERR_NOERROR
 }
 
-pub fn acm_filter_tag_details_a(had: u64, p: u64, fdw: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+pub fn acm_filter_tag_details_a(had: u64, p: u64, fdw: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
     acm_filter_tag_details(had, p, fdw, ACM_FMT_TAG_DETAILS_A_SIZE)
 }
-pub fn acm_filter_tag_details_w(had: u64, p: u64, fdw: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+pub fn acm_filter_tag_details_w(had: u64, p: u64, fdw: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
     acm_filter_tag_details(had, p, fdw, ACM_FMT_TAG_DETAILS_W_SIZE)
 }
-pub fn acm_filter_tag_enum_a(had: u64, p: u64, cb: u64, fdw: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+pub fn acm_filter_tag_enum_a(had: u64, p: u64, cb: u64, fdw: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
     acm_filter_tag_enum(had, p, cb, fdw, ACM_FMT_TAG_DETAILS_A_SIZE)
 }
-pub fn acm_filter_tag_enum_w(had: u64, p: u64, cb: u64, fdw: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+pub fn acm_filter_tag_enum_w(had: u64, p: u64, cb: u64, fdw: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
     acm_filter_tag_enum(had, p, cb, fdw, ACM_FMT_TAG_DETAILS_W_SIZE)
 }
-pub fn acm_filter_details_a(had: u64, p: u64, fdw: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+pub fn acm_filter_details_a(had: u64, p: u64, fdw: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
     acm_filter_details(had, p, fdw, ACM_FMT_DETAILS_A_SIZE)
 }
-pub fn acm_filter_details_w(had: u64, p: u64, fdw: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+pub fn acm_filter_details_w(had: u64, p: u64, fdw: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
     acm_filter_details(had, p, fdw, ACM_FMT_DETAILS_W_SIZE)
 }
-pub fn acm_filter_enum_a(had: u64, p: u64, cb: u64) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+pub fn acm_filter_enum_a(had: u64, p: u64, cb: u64) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
     acm_filter_enum(had, p, cb, ACM_FMT_DETAILS_A_SIZE)
 }
-pub fn acm_filter_enum_w(had: u64, p: u64, cb: u64) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+pub fn acm_filter_enum_w(had: u64, p: u64, cb: u64) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
     acm_filter_enum(had, p, cb, ACM_FMT_DETAILS_W_SIZE)
 }
 

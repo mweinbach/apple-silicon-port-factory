@@ -178,7 +178,7 @@ priv fn release_device(mut st: Wined3dCoreState, h: u64) -> u32 needs { port_gue
     0u32
 }
 
-priv fn select_level(levels_va: u64, count: u32) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+priv fn select_level(levels_va: u64, count: u32) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     let .Some(levels) = rd_u32_vec_checked(levels_va, count, 256u32) else {
         return .Err(D3DERR_INVALIDCALL)
     }
@@ -255,7 +255,7 @@ priv fn wined3d_device_create_prepare(
     count: u32,
     parent_va: u64,
     dst: u64,
-) -> Result<(u64, DeviceParent), i32> needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+) -> Result<(u64, DeviceParent), i32> needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     let align_u = if alignment == 0u8 { 1u32 } else { alignment.to_u32() }
     if !Wined3dCoreHost.ext_owns_adapter(root, adapter)
         || !in_range(kind, 1u32, 4u32)
@@ -326,7 +326,7 @@ priv fn wined3d_device_create_impl(
     count: u32,
     parent_va: u64,
     dst: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     match wined3d_device_create_prepare(mut st, root, adapter, kind, window, flags, alignment, levels_va, count, parent_va, dst) {
         .Ok((dev_h, parent)) => {
             device_parent_notify(parent, 0u64, dev_h)
@@ -349,7 +349,7 @@ priv fn wined3d_device_get_state_impl(st: Wined3dCoreState, dev: u64) -> u64 {
     if st.contexts.get_view(ctx) is .Some(c) { c.state } else { 0u64 }
 }
 
-priv fn wined3d_device_get_creation_parameters_impl(st: Wined3dCoreState, dev: u64, dst: u64) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+priv fn wined3d_device_get_creation_parameters_impl(st: Wined3dCoreState, dev: u64, dst: u64) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     if !output_ok(dst, 24u64) { return }
     let .Some(d) = st.devices.get_view(dev) else { return }
     guest_wr_u32(dst, 0u32)
@@ -394,7 +394,7 @@ priv fn wined3d_device_end_scene_impl(mut st: Wined3dCoreState, dev: u64) -> i32
     if was { S_OK } else { D3DERR_INVALIDCALL }
 }
 
-priv fn wined3d_device_get_clip_status_impl(st: Wined3dCoreState, dev: u64, dst: u64) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+priv fn wined3d_device_get_clip_status_impl(st: Wined3dCoreState, dev: u64, dst: u64) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     if !output_ok(dst, 8u64) { return D3DERR_INVALIDCALL }
     let .Some(d) = st.devices.get_view(dev) else { return D3DERR_INVALIDCALL }
     guest_wr_u32(dst, d.clip[0u64])
@@ -402,7 +402,7 @@ priv fn wined3d_device_get_clip_status_impl(st: Wined3dCoreState, dev: u64, dst:
     S_OK
 }
 
-priv fn wined3d_device_set_clip_status_impl(mut st: Wined3dCoreState, dev: u64, src: u64) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+priv fn wined3d_device_set_clip_status_impl(mut st: Wined3dCoreState, dev: u64, src: u64) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     let .Some(vals) = rd_u32_vec_checked(src, 2u32, 2u32) else { return D3DERR_INVALIDCALL }
     let .Some(d) = st.devices.remove(dev) else { return D3DERR_INVALIDCALL }
     d.clip = [vals[0u64], vals[1u64]]
@@ -550,7 +550,7 @@ priv fn wined3d_state_create_impl(
     levels_va: u64,
     count: u32,
     dst: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     if !is_local(st, OBJ_DEVICE, dev) || !output_ok(dst, 8u64) { return D3DERR_INVALIDCALL }
     let level = match select_level(levels_va, count) {
         .Ok(v) => v
@@ -581,7 +581,7 @@ priv fn wined3d_device_context_set_state_impl(mut st: Wined3dCoreState, ctx: u64
     if old_state != 0u64 { let _ = release_state(mut st, old_state) }
 }
 
-priv fn wined3d_deferred_context_create_impl(mut st: Wined3dCoreState, dev: u64, dst: u64) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+priv fn wined3d_deferred_context_create_impl(mut st: Wined3dCoreState, dev: u64, dst: u64) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     let level = wined3d_state_get_feature_level_impl(st, wined3d_device_get_state_impl(st, dev))
     if level == 0u32 || !output_ok(dst, 8u64) { return D3DERR_INVALIDCALL }
     let h = create_context_internal(mut st, dev, level, true)
@@ -601,7 +601,7 @@ priv fn wined3d_device_set_cursor_properties_impl(
     y_hotspot: u32,
     texture: u64,
     index: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     if retain_local(mut st, OBJ_DEVICE, device) == 0u32 { return D3DERR_INVALIDCALL }
     let hr = set_cursor_props_body(mut st, device, x_hotspot, y_hotspot, texture, index)
     let _ = release_device(mut st, device)
@@ -615,7 +615,7 @@ priv fn set_cursor_props_body(
     y_hotspot: u32,
     texture: u64,
     index: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     let .Some(surf) = surface_info(st, texture, index) else { return D3DERR_INVALIDCALL }
     let w = surf.dims[0u64]
     let h = surf.dims[1u64]

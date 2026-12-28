@@ -68,7 +68,7 @@ pub fn InkObjState.new() -> InkObjState {
     }
 }
 
-priv fn ink_create_enum(mut st: Gaming2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn ink_create_enum(mut st: Gaming2State) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let id = alloc_com_id(mut st)
     if id == 0u32 { return 0u64 }
     let va = com_alloc1(mut st, VT_INK_ENUM_BASE, KIND_INK_ENUM, id)
@@ -78,7 +78,7 @@ priv fn ink_create_enum(mut st: Gaming2State) -> u64 needs { port_guest_mem.Gues
     va
 }
 
-priv fn ink_create_reco(mut st: Gaming2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn ink_create_reco(mut st: Gaming2State) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let id = alloc_com_id(mut st)
     if id == 0u32 { return 0u64 }
     let va = com_alloc1(mut st, VT_INK_RECO_BASE, KIND_INK_RECO, id)
@@ -88,7 +88,7 @@ priv fn ink_create_reco(mut st: Gaming2State) -> u64 needs { port_guest_mem.Gues
     va
 }
 
-priv fn ink_create_rect(mut st: Gaming2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn ink_create_rect(mut st: Gaming2State) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let id = alloc_com_id(mut st)
     if id == 0u32 { return 0u64 }
     let va = com_alloc1(mut st, VT_INK_RECT_BASE, KIND_INK_RECT, id)
@@ -105,7 +105,7 @@ priv fn ink_ref_qi(
     ppv: u64,
     kind: u32,
     is_reco: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     let _ = guest_wr_u64(ppv, 0u64)
     let .Some(id) = lookup_face(st, this, kind) else { return E_INVALIDARG }
@@ -160,7 +160,7 @@ priv fn ink_ref_release(mut st: Gaming2State, this: u64, kind: u32, is_reco: boo
     nr
 }
 
-pub fn dispatch_ink_enum_slot(mut st: Gaming2State, slot: u64, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn dispatch_ink_enum_slot(mut st: Gaming2State, slot: u64, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match slot {
         0u64 => hr_ret(ink_ref_qi(mut st, a.rcx, a.rdx, a.r8, KIND_INK_ENUM, false))
         1u64 => ink_ref_add_ref(mut st, a.rcx, KIND_INK_ENUM, false).to_u64()
@@ -182,7 +182,7 @@ pub fn dispatch_ink_enum_slot(mut st: Gaming2State, slot: u64, a: Win64Args) -> 
     }
 }
 
-pub fn dispatch_ink_reco_slot(mut st: Gaming2State, slot: u64, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn dispatch_ink_reco_slot(mut st: Gaming2State, slot: u64, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match slot {
         0u64 => hr_ret(ink_ref_qi(mut st, a.rcx, a.rdx, a.r8, KIND_INK_RECO, true))
         1u64 => ink_ref_add_ref(mut st, a.rcx, KIND_INK_RECO, true).to_u64()
@@ -222,7 +222,7 @@ pub fn dispatch_ink_reco_slot(mut st: Gaming2State, slot: u64, a: Win64Args) -> 
     }
 }
 
-priv fn ink_rect_qi(mut st: Gaming2State, this: u64, riid: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn ink_rect_qi(mut st: Gaming2State, this: u64, riid: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     let _ = guest_wr_u64(ppv, 0u64)
     let .Some(id) = lookup_face(st, this, KIND_INK_RECT) else { return E_INVALIDARG }
@@ -257,7 +257,7 @@ priv fn ink_rect_release(mut st: Gaming2State, this: u64) -> u32 needs { port_gu
     nr
 }
 
-priv fn ink_rect_get_field(st: Gaming2State, this: u64, out: u64, which: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn ink_rect_get_field(st: Gaming2State, this: u64, out: u64, which: u32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out == 0u64 { return E_POINTER }
     let .Some(id) = lookup_face(st, this, KIND_INK_RECT) else { return E_INVALIDARG }
     let .Some(o) = st.inkobj.rects.get_cloned(id) else { return E_INVALIDARG }
@@ -285,7 +285,7 @@ priv fn ink_rect_put_field(mut st: Gaming2State, this: u64, v: i32, which: u32) 
     S_OK
 }
 
-pub fn dispatch_ink_rect_slot(mut st: Gaming2State, slot: u64, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn dispatch_ink_rect_slot(mut st: Gaming2State, slot: u64, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match slot {
         0u64 => hr_ret(ink_rect_qi(mut st, a.rcx, a.rdx, a.r8))
         1u64 => ink_rect_add_ref(mut st, a.rcx).to_u64()
@@ -357,7 +357,7 @@ pub fn dispatch_ink_rect_slot(mut st: Gaming2State, slot: u64, a: Win64Args) -> 
     }
 }
 
-priv fn ink_cf_qi(mut st: Gaming2State, this: u64, riid: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn ink_cf_qi(mut st: Gaming2State, this: u64, riid: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     let _ = guest_wr_u64(ppv, 0u64)
     let .Some(id) = lookup_face(st, this, KIND_INK_CF) else { return E_INVALIDARG }
@@ -392,7 +392,7 @@ priv fn ink_cf_release(mut st: Gaming2State, this: u64) -> u32 needs { port_gues
     nr
 }
 
-pub fn dispatch_ink_cf_slot(mut st: Gaming2State, slot: u64, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn dispatch_ink_cf_slot(mut st: Gaming2State, slot: u64, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match slot {
         0u64 => hr_ret(ink_cf_qi(mut st, a.rcx, a.rdx, a.r8))
         1u64 => ink_cf_add_ref(mut st, a.rcx).to_u64()
@@ -435,7 +435,7 @@ pub fn inkobj_can_unload_now(st: Gaming2State) -> i32 {
     if st.inkobj.live_objects == 0u64 && st.inkobj.server_locks == 0u64 { S_OK } else { S_FALSE }
 }
 
-pub fn inkobj_get_class_object(mut st: Gaming2State, rclsid: u64, riid: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn inkobj_get_class_object(mut st: Gaming2State, rclsid: u64, riid: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     let _ = guest_wr_u64(ppv, 0u64)
     if rclsid == 0u64 || riid == 0u64 { return E_INVALIDARG }

@@ -18,30 +18,30 @@ namespace win32_t3_gfx_2
 // Unaligned guest vector / matrix / quaternion / plane / color I/O
 // ---------------------------------------------------------------------------
 
-priv fn rd_v2(va: u64) -> Option<[f32; 2]> needs { port_guest_mem.GuestMemSys } {
+priv fn rd_v2(va: u64) -> Option<[f32; 2]> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(va, 8u64) { return .None }
     .Some([guest_rd_f32(va)?, guest_rd_f32(va + 4u64)?])
 }
 
-priv fn wr_v2(va: u64, v: [f32; 2]) needs { port_guest_mem.GuestMemSys } {
+priv fn wr_v2(va: u64, v: [f32; 2]) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(va, 8u64) { return }
     let _ = guest_wr_f32(va, v[0])
     let _ = guest_wr_f32(va + 4u64, v[1])
 }
 
-priv fn rd_v3(va: u64) -> Option<[f32; 3]> needs { port_guest_mem.GuestMemSys } {
+priv fn rd_v3(va: u64) -> Option<[f32; 3]> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(va, 12u64) { return .None }
     .Some([guest_rd_f32(va)?, guest_rd_f32(va + 4u64)?, guest_rd_f32(va + 8u64)?])
 }
 
-priv fn wr_v3(va: u64, v: [f32; 3]) needs { port_guest_mem.GuestMemSys } {
+priv fn wr_v3(va: u64, v: [f32; 3]) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(va, 12u64) { return }
     let _ = guest_wr_f32(va, v[0])
     let _ = guest_wr_f32(va + 4u64, v[1])
     let _ = guest_wr_f32(va + 8u64, v[2])
 }
 
-priv fn rd_v4(va: u64) -> Option<[f32; 4]> needs { port_guest_mem.GuestMemSys } {
+priv fn rd_v4(va: u64) -> Option<[f32; 4]> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(va, 16u64) { return .None }
     .Some([
         guest_rd_f32(va)?
@@ -51,7 +51,7 @@ priv fn rd_v4(va: u64) -> Option<[f32; 4]> needs { port_guest_mem.GuestMemSys } 
     ])
 }
 
-priv fn wr_v4(va: u64, v: [f32; 4]) needs { port_guest_mem.GuestMemSys } {
+priv fn wr_v4(va: u64, v: [f32; 4]) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(va, 16u64) { return }
     let _ = guest_wr_f32(va, v[0])
     let _ = guest_wr_f32(va + 4u64, v[1])
@@ -59,7 +59,7 @@ priv fn wr_v4(va: u64, v: [f32; 4]) needs { port_guest_mem.GuestMemSys } {
     let _ = guest_wr_f32(va + 12u64, v[3])
 }
 
-priv fn rd_m4(va: u64) -> Option<[f32; 16]> needs { port_guest_mem.GuestMemSys } {
+priv fn rd_m4(va: u64) -> Option<[f32; 16]> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(va, 64u64) { return .None }
     let out = [0.0f32; 16]
     for i in 0u64..16u64 {
@@ -68,7 +68,7 @@ priv fn rd_m4(va: u64) -> Option<[f32; 16]> needs { port_guest_mem.GuestMemSys }
     .Some(out)
 }
 
-priv fn wr_m4(va: u64, m: [f32; 16]) needs { port_guest_mem.GuestMemSys } {
+priv fn wr_m4(va: u64, m: [f32; 16]) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(va, 64u64) { return }
     for i in 0u64..16u64 {
         let _ = guest_wr_f32(va + i * 4u64, m[i])
@@ -324,7 +324,7 @@ pub fn vb_d3d_color_make(r: f32, g: f32, b: f32, a: f32) -> u32 {
         | clamp_u8_f32(b).to_u32()
 }
 
-pub fn vb_d3dx_color_add(out: u64, c1: u64, c2: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_color_add(out: u64, c1: u64, c2: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 {
         if rd_v4(c1) is .Some(a) && rd_v4(c2) is .Some(b) {
             wr_v4(out, [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]])
@@ -333,7 +333,7 @@ pub fn vb_d3dx_color_add(out: u64, c1: u64, c2: u64) -> u64 needs { port_guest_m
     out
 }
 
-pub fn vb_d3dx_color_subtract(out: u64, c1: u64, c2: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_color_subtract(out: u64, c1: u64, c2: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 {
         if rd_v4(c1) is .Some(a) && rd_v4(c2) is .Some(b) {
             wr_v4(out, [a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3]])
@@ -342,7 +342,7 @@ pub fn vb_d3dx_color_subtract(out: u64, c1: u64, c2: u64) -> u64 needs { port_gu
     out
 }
 
-pub fn vb_d3dx_color_modulate(out: u64, c1: u64, c2: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_color_modulate(out: u64, c1: u64, c2: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 {
         if rd_v4(c1) is .Some(a) && rd_v4(c2) is .Some(b) {
             wr_v4(out, [a[0] * b[0], a[1] * b[1], a[2] * b[2], a[3] * b[3]])
@@ -351,7 +351,7 @@ pub fn vb_d3dx_color_modulate(out: u64, c1: u64, c2: u64) -> u64 needs { port_gu
     out
 }
 
-pub fn vb_d3dx_color_negative(out: u64, c: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_color_negative(out: u64, c: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 {
         if rd_v4(c) is .Some(a) {
             wr_v4(out, [1.0f32 - a[0], 1.0f32 - a[1], 1.0f32 - a[2], a[3]])
@@ -360,7 +360,7 @@ pub fn vb_d3dx_color_negative(out: u64, c: u64) -> u64 needs { port_guest_mem.Gu
     out
 }
 
-pub fn vb_d3dx_color_scale(out: u64, c: u64, s: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_color_scale(out: u64, c: u64, s: f32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 {
         if rd_v4(c) is .Some(a) {
             wr_v4(out, [a[0] * s, a[1] * s, a[2] * s, a[3] * s])
@@ -369,7 +369,7 @@ pub fn vb_d3dx_color_scale(out: u64, c: u64, s: f32) -> u64 needs { port_guest_m
     out
 }
 
-pub fn vb_d3dx_color_lerp(out: u64, c1: u64, c2: u64, s: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_color_lerp(out: u64, c1: u64, c2: u64, s: f32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 {
         if rd_v4(c1) is .Some(a) && rd_v4(c2) is .Some(b) {
             wr_v4(out, [
@@ -383,7 +383,7 @@ pub fn vb_d3dx_color_lerp(out: u64, c1: u64, c2: u64, s: f32) -> u64 needs { por
     out
 }
 
-pub fn vb_d3dx_color_adjust_saturation(out: u64, c: u64, s: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_color_adjust_saturation(out: u64, c: u64, s: f32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 {
         if rd_v4(c) is .Some(a) {
             let grey = a[0] * 0.2125f32 + a[1] * 0.7154f32 + a[2] * 0.0721f32
@@ -398,7 +398,7 @@ pub fn vb_d3dx_color_adjust_saturation(out: u64, c: u64, s: f32) -> u64 needs { 
     out
 }
 
-pub fn vb_d3dx_color_adjust_contrast(out: u64, c: u64, s: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_color_adjust_contrast(out: u64, c: u64, s: f32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 {
         if rd_v4(c) is .Some(a) {
             wr_v4(out, [
@@ -416,70 +416,70 @@ pub fn vb_d3dx_color_adjust_contrast(out: u64, c: u64, s: f32) -> u64 needs { po
 // VB_D3DXVec2* (17)
 // ---------------------------------------------------------------------------
 
-pub fn vb_d3dx_vec2_length_sq(v: u64) -> f32 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_vec2_length_sq(v: u64) -> f32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(a) = rd_v2(v) else { return 0.0f32 }
     a[0] * a[0] + a[1] * a[1]
 }
 
-pub fn vb_d3dx_vec2_length(v: u64) -> f32 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_vec2_length(v: u64) -> f32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     std.f32.sqrt(vb_d3dx_vec2_length_sq(v))
 }
 
-pub fn vb_d3dx_vec2_dot(v1: u64, v2: u64) -> f32 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_vec2_dot(v1: u64, v2: u64) -> f32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(a) = rd_v2(v1) else { return 0.0f32 }
     let .Some(b) = rd_v2(v2) else { return 0.0f32 }
     a[0] * b[0] + a[1] * b[1]
 }
 
-pub fn vb_d3dx_vec2_ccw(v1: u64, v2: u64) -> f32 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_vec2_ccw(v1: u64, v2: u64) -> f32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(a) = rd_v2(v1) else { return 0.0f32 }
     let .Some(b) = rd_v2(v2) else { return 0.0f32 }
     a[0] * b[1] - a[1] * b[0]
 }
 
-pub fn vb_d3dx_vec2_add(out: u64, v1: u64, v2: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_vec2_add(out: u64, v1: u64, v2: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v2(v1) is .Some(a) && rd_v2(v2) is .Some(b) {
         wr_v2(out, [a[0] + b[0], a[1] + b[1]])
     }
     out
 }
 
-pub fn vb_d3dx_vec2_subtract(out: u64, v1: u64, v2: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_vec2_subtract(out: u64, v1: u64, v2: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v2(v1) is .Some(a) && rd_v2(v2) is .Some(b) {
         wr_v2(out, [a[0] - b[0], a[1] - b[1]])
     }
     out
 }
 
-pub fn vb_d3dx_vec2_minimize(out: u64, v1: u64, v2: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_vec2_minimize(out: u64, v1: u64, v2: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v2(v1) is .Some(a) && rd_v2(v2) is .Some(b) {
         wr_v2(out, [std.f32.min(a[0], b[0]), std.f32.min(a[1], b[1])])
     }
     out
 }
 
-pub fn vb_d3dx_vec2_maximize(out: u64, v1: u64, v2: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_vec2_maximize(out: u64, v1: u64, v2: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v2(v1) is .Some(a) && rd_v2(v2) is .Some(b) {
         wr_v2(out, [std.f32.max(a[0], b[0]), std.f32.max(a[1], b[1])])
     }
     out
 }
 
-pub fn vb_d3dx_vec2_scale(out: u64, v: u64, s: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_vec2_scale(out: u64, v: u64, s: f32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v2(v) is .Some(a) {
         wr_v2(out, [a[0] * s, a[1] * s])
     }
     out
 }
 
-pub fn vb_d3dx_vec2_lerp(out: u64, v1: u64, v2: u64, s: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_vec2_lerp(out: u64, v1: u64, v2: u64, s: f32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v2(v1) is .Some(a) && rd_v2(v2) is .Some(b) {
         wr_v2(out, [a[0] + s * (b[0] - a[0]), a[1] + s * (b[1] - a[1])])
     }
     out
 }
 
-pub fn vb_d3dx_vec2_normalize(out: u64, v: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_vec2_normalize(out: u64, v: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v2(v) is .Some(a) {
         let n = std.f32.sqrt(a[0] * a[0] + a[1] * a[1])
         wr_v2(out, if n == 0.0f32 { [0.0f32, 0.0f32] } else { [a[0] / n, a[1] / n] })
@@ -487,21 +487,21 @@ pub fn vb_d3dx_vec2_normalize(out: u64, v: u64) -> u64 needs { port_guest_mem.Gu
     out
 }
 
-pub fn vb_d3dx_vec2_hermite(out: u64, v1: u64, t1: u64, v2: u64, t2: u64, s: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_vec2_hermite(out: u64, v1: u64, t1: u64, v2: u64, t2: u64, s: f32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v2(v1) is .Some(a) && rd_v2(t1) is .Some(b) && rd_v2(v2) is .Some(c) && rd_v2(t2) is .Some(d) {
         wr_v2(out, [hermite_f32(a[0], b[0], c[0], d[0], s), hermite_f32(a[1], b[1], c[1], d[1], s)])
     }
     out
 }
 
-pub fn vb_d3dx_vec2_catmull_rom(out: u64, v0: u64, v1: u64, v2: u64, v3: u64, s: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_vec2_catmull_rom(out: u64, v0: u64, v1: u64, v2: u64, v3: u64, s: f32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v2(v0) is .Some(a) && rd_v2(v1) is .Some(b) && rd_v2(v2) is .Some(c) && rd_v2(v3) is .Some(d) {
         wr_v2(out, [catmull_rom_f32(a[0], b[0], c[0], d[0], s), catmull_rom_f32(a[1], b[1], c[1], d[1], s)])
     }
     out
 }
 
-pub fn vb_d3dx_vec2_barycentric(out: u64, v1: u64, v2: u64, v3: u64, f: f32, g: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_vec2_barycentric(out: u64, v1: u64, v2: u64, v3: u64, f: f32, g: f32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v2(v1) is .Some(a) && rd_v2(v2) is .Some(b) && rd_v2(v3) is .Some(c) {
         let w = 1.0f32 - f - g
         wr_v2(out, [w * a[0] + f * b[0] + g * c[0], w * a[1] + f * b[1] + g * c[1]])
@@ -509,7 +509,7 @@ pub fn vb_d3dx_vec2_barycentric(out: u64, v1: u64, v2: u64, v3: u64, f: f32, g: 
     out
 }
 
-pub fn vb_d3dx_vec2_transform(out: u64, v: u64, m: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_vec2_transform(out: u64, v: u64, m: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v2(v) is .Some(a) && rd_m4(m) is .Some(mt) {
         wr_v4(out, [
             mt[0] * a[0] + mt[4] * a[1] + mt[12]
@@ -521,7 +521,7 @@ pub fn vb_d3dx_vec2_transform(out: u64, v: u64, m: u64) -> u64 needs { port_gues
     out
 }
 
-pub fn vb_d3dx_vec2_transform_coord(out: u64, v: u64, m: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_vec2_transform_coord(out: u64, v: u64, m: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v2(v) is .Some(a) && rd_m4(m) is .Some(mt) {
         let norm = mt[3] * a[0] + mt[7] * a[1] + mt[15]
         wr_v2(out, [
@@ -532,7 +532,7 @@ pub fn vb_d3dx_vec2_transform_coord(out: u64, v: u64, m: u64) -> u64 needs { por
     out
 }
 
-pub fn vb_d3dx_vec2_transform_normal(out: u64, v: u64, m: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_vec2_transform_normal(out: u64, v: u64, m: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v2(v) is .Some(a) && rd_m4(m) is .Some(mt) {
         wr_v2(out, [mt[0] * a[0] + mt[4] * a[1], mt[1] * a[0] + mt[5] * a[1]])
     }
@@ -543,76 +543,76 @@ pub fn vb_d3dx_vec2_transform_normal(out: u64, v: u64, m: u64) -> u64 needs { po
 // VB_D3DXVec3* (19)
 // ---------------------------------------------------------------------------
 
-pub fn vb_d3dx_vec3_length_sq(v: u64) -> f32 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_vec3_length_sq(v: u64) -> f32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(a) = rd_v3(v) else { return 0.0f32 }
     v3_dot(a, a)
 }
 
-pub fn vb_d3dx_vec3_length(v: u64) -> f32 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_vec3_length(v: u64) -> f32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     std.f32.sqrt(vb_d3dx_vec3_length_sq(v))
 }
 
-pub fn vb_d3dx_vec3_dot(v1: u64, v2: u64) -> f32 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_vec3_dot(v1: u64, v2: u64) -> f32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(a) = rd_v3(v1) else { return 0.0f32 }
     let .Some(b) = rd_v3(v2) else { return 0.0f32 }
     v3_dot(a, b)
 }
 
-pub fn vb_d3dx_vec3_cross(out: u64, v1: u64, v2: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_vec3_cross(out: u64, v1: u64, v2: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v3(v1) is .Some(a) && rd_v3(v2) is .Some(b) {
         wr_v3(out, v3_cross(a, b))
     }
     out
 }
 
-pub fn vb_d3dx_vec3_add(out: u64, v1: u64, v2: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_vec3_add(out: u64, v1: u64, v2: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v3(v1) is .Some(a) && rd_v3(v2) is .Some(b) {
         wr_v3(out, [a[0] + b[0], a[1] + b[1], a[2] + b[2]])
     }
     out
 }
 
-pub fn vb_d3dx_vec3_subtract(out: u64, v1: u64, v2: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_vec3_subtract(out: u64, v1: u64, v2: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v3(v1) is .Some(a) && rd_v3(v2) is .Some(b) {
         wr_v3(out, v3_sub(a, b))
     }
     out
 }
 
-pub fn vb_d3dx_vec3_minimize(out: u64, v1: u64, v2: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_vec3_minimize(out: u64, v1: u64, v2: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v3(v1) is .Some(a) && rd_v3(v2) is .Some(b) {
         wr_v3(out, [std.f32.min(a[0], b[0]), std.f32.min(a[1], b[1]), std.f32.min(a[2], b[2])])
     }
     out
 }
 
-pub fn vb_d3dx_vec3_maximize(out: u64, v1: u64, v2: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_vec3_maximize(out: u64, v1: u64, v2: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v3(v1) is .Some(a) && rd_v3(v2) is .Some(b) {
         wr_v3(out, [std.f32.max(a[0], b[0]), std.f32.max(a[1], b[1]), std.f32.max(a[2], b[2])])
     }
     out
 }
 
-pub fn vb_d3dx_vec3_scale(out: u64, v: u64, s: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_vec3_scale(out: u64, v: u64, s: f32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v3(v) is .Some(a) {
         wr_v3(out, [a[0] * s, a[1] * s, a[2] * s])
     }
     out
 }
 
-pub fn vb_d3dx_vec3_lerp(out: u64, v1: u64, v2: u64, s: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_vec3_lerp(out: u64, v1: u64, v2: u64, s: f32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v3(v1) is .Some(a) && rd_v3(v2) is .Some(b) {
         wr_v3(out, [a[0] + s * (b[0] - a[0]), a[1] + s * (b[1] - a[1]), a[2] + s * (b[2] - a[2])])
     }
     out
 }
 
-pub fn vb_d3dx_vec3_normalize(out: u64, v: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_vec3_normalize(out: u64, v: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v3(v) is .Some(a) { wr_v3(out, v3_norm(a)) }
     out
 }
 
-pub fn vb_d3dx_vec3_hermite(out: u64, v1: u64, t1: u64, v2: u64, t2: u64, s: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_vec3_hermite(out: u64, v1: u64, t1: u64, v2: u64, t2: u64, s: f32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v3(v1) is .Some(a) && rd_v3(t1) is .Some(b) && rd_v3(v2) is .Some(c) && rd_v3(t2) is .Some(d) {
         wr_v3(out, [
             hermite_f32(a[0], b[0], c[0], d[0], s)
@@ -623,7 +623,7 @@ pub fn vb_d3dx_vec3_hermite(out: u64, v1: u64, t1: u64, v2: u64, t2: u64, s: f32
     out
 }
 
-pub fn vb_d3dx_vec3_catmull_rom(out: u64, v0: u64, v1: u64, v2: u64, v3: u64, s: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_vec3_catmull_rom(out: u64, v0: u64, v1: u64, v2: u64, v3: u64, s: f32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v3(v0) is .Some(a) && rd_v3(v1) is .Some(b) && rd_v3(v2) is .Some(c) && rd_v3(v3) is .Some(d) {
         wr_v3(out, [
             catmull_rom_f32(a[0], b[0], c[0], d[0], s)
@@ -634,7 +634,7 @@ pub fn vb_d3dx_vec3_catmull_rom(out: u64, v0: u64, v1: u64, v2: u64, v3: u64, s:
     out
 }
 
-pub fn vb_d3dx_vec3_barycentric(out: u64, v1: u64, v2: u64, v3: u64, f: f32, g: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_vec3_barycentric(out: u64, v1: u64, v2: u64, v3: u64, f: f32, g: f32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v3(v1) is .Some(a) && rd_v3(v2) is .Some(b) && rd_v3(v3) is .Some(c) {
         let w = 1.0f32 - f - g
         wr_v3(out, [
@@ -646,7 +646,7 @@ pub fn vb_d3dx_vec3_barycentric(out: u64, v1: u64, v2: u64, v3: u64, f: f32, g: 
     out
 }
 
-pub fn vb_d3dx_vec3_transform(out: u64, v: u64, m: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_vec3_transform(out: u64, v: u64, m: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v3(v) is .Some(a) && rd_m4(m) is .Some(mt) {
         wr_v4(out, [
             mt[0] * a[0] + mt[4] * a[1] + mt[8] * a[2] + mt[12]
@@ -658,14 +658,14 @@ pub fn vb_d3dx_vec3_transform(out: u64, v: u64, m: u64) -> u64 needs { port_gues
     out
 }
 
-pub fn vb_d3dx_vec3_transform_coord(out: u64, v: u64, m: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_vec3_transform_coord(out: u64, v: u64, m: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v3(v) is .Some(a) && rd_m4(m) is .Some(mt) {
         wr_v3(out, v3_xform_coord_val(a, mt))
     }
     out
 }
 
-pub fn vb_d3dx_vec3_transform_normal(out: u64, v: u64, m: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_vec3_transform_normal(out: u64, v: u64, m: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v3(v) is .Some(a) && rd_m4(m) is .Some(mt) {
         wr_v3(out, [
             mt[0] * a[0] + mt[4] * a[1] + mt[8] * a[2]
@@ -676,7 +676,7 @@ pub fn vb_d3dx_vec3_transform_normal(out: u64, v: u64, m: u64) -> u64 needs { po
     out
 }
 
-priv fn compose_wvp(world: u64, view: u64, proj: u64) -> [f32; 16] needs { port_guest_mem.GuestMemSys } {
+priv fn compose_wvp(world: u64, view: u64, proj: u64) -> [f32; 16] needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let m = m4_ident()
     if rd_m4(world) is .Some(mw) { m = m4_mul(m, mw) }
     if rd_m4(view) is .Some(mv) { m = m4_mul(m, mv) }
@@ -684,7 +684,7 @@ priv fn compose_wvp(world: u64, view: u64, proj: u64) -> [f32; 16] needs { port_
     m
 }
 
-pub fn vb_d3dx_vec3_project(out: u64, v: u64, vp: u64, proj: u64, view: u64, world: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_vec3_project(out: u64, v: u64, vp: u64, proj: u64, view: u64, world: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out == 0u64 { return out }
     let .Some(a) = rd_v3(v) else { return out }
     let res = v3_xform_coord_val(a, compose_wvp(world, view, proj))
@@ -702,7 +702,7 @@ pub fn vb_d3dx_vec3_project(out: u64, v: u64, vp: u64, proj: u64, view: u64, wor
     out
 }
 
-pub fn vb_d3dx_vec3_unproject(out: u64, v: u64, vp: u64, proj: u64, view: u64, world: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_vec3_unproject(out: u64, v: u64, vp: u64, proj: u64, view: u64, world: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out == 0u64 { return out }
     let .Some(cur_in) = rd_v3(v) else { return out }
     let m = compose_wvp(world, view, proj)
@@ -726,22 +726,22 @@ pub fn vb_d3dx_vec3_unproject(out: u64, v: u64, vp: u64, proj: u64, view: u64, w
 // VB_D3DXVec4* (15)
 // ---------------------------------------------------------------------------
 
-pub fn vb_d3dx_vec4_length_sq(v: u64) -> f32 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_vec4_length_sq(v: u64) -> f32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(a) = rd_v4(v) else { return 0.0f32 }
     q_dot(a, a)
 }
 
-pub fn vb_d3dx_vec4_length(v: u64) -> f32 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_vec4_length(v: u64) -> f32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     std.f32.sqrt(vb_d3dx_vec4_length_sq(v))
 }
 
-pub fn vb_d3dx_vec4_dot(v1: u64, v2: u64) -> f32 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_vec4_dot(v1: u64, v2: u64) -> f32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(a) = rd_v4(v1) else { return 0.0f32 }
     let .Some(b) = rd_v4(v2) else { return 0.0f32 }
     q_dot(a, b)
 }
 
-pub fn vb_d3dx_vec4_cross(out: u64, v1: u64, v2: u64, v3: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_vec4_cross(out: u64, v1: u64, v2: u64, v3: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v4(v1) is .Some(a) && rd_v4(v2) is .Some(b) && rd_v4(v3) is .Some(c) {
         wr_v4(out, [
             a[1] * (b[2] * c[3] - c[2] * b[3]) - a[2] * (b[1] * c[3] - c[1] * b[3]) + a[3] * (b[1] * c[2] - b[2] * c[1])
@@ -753,37 +753,37 @@ pub fn vb_d3dx_vec4_cross(out: u64, v1: u64, v2: u64, v3: u64) -> u64 needs { po
     out
 }
 
-pub fn vb_d3dx_vec4_add(out: u64, v1: u64, v2: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_vec4_add(out: u64, v1: u64, v2: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     vb_d3dx_color_add(out, v1, v2)
 }
 
-pub fn vb_d3dx_vec4_subtract(out: u64, v1: u64, v2: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_vec4_subtract(out: u64, v1: u64, v2: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     vb_d3dx_color_subtract(out, v1, v2)
 }
 
-pub fn vb_d3dx_vec4_minimize(out: u64, v1: u64, v2: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_vec4_minimize(out: u64, v1: u64, v2: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v4(v1) is .Some(a) && rd_v4(v2) is .Some(b) {
         wr_v4(out, [std.f32.min(a[0], b[0]), std.f32.min(a[1], b[1]), std.f32.min(a[2], b[2]), std.f32.min(a[3], b[3])])
     }
     out
 }
 
-pub fn vb_d3dx_vec4_maximize(out: u64, v1: u64, v2: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_vec4_maximize(out: u64, v1: u64, v2: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v4(v1) is .Some(a) && rd_v4(v2) is .Some(b) {
         wr_v4(out, [std.f32.max(a[0], b[0]), std.f32.max(a[1], b[1]), std.f32.max(a[2], b[2]), std.f32.max(a[3], b[3])])
     }
     out
 }
 
-pub fn vb_d3dx_vec4_scale(out: u64, v: u64, s: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_vec4_scale(out: u64, v: u64, s: f32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     vb_d3dx_color_scale(out, v, s)
 }
 
-pub fn vb_d3dx_vec4_lerp(out: u64, v1: u64, v2: u64, s: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_vec4_lerp(out: u64, v1: u64, v2: u64, s: f32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     vb_d3dx_color_lerp(out, v1, v2, s)
 }
 
-pub fn vb_d3dx_vec4_normalize(out: u64, v: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_vec4_normalize(out: u64, v: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v4(v) is .Some(a) {
         let n = std.f32.sqrt(q_dot(a, a))
         wr_v4(out, if n == 0.0f32 { [0.0f32; 4] } else { [a[0] / n, a[1] / n, a[2] / n, a[3] / n] })
@@ -791,7 +791,7 @@ pub fn vb_d3dx_vec4_normalize(out: u64, v: u64) -> u64 needs { port_guest_mem.Gu
     out
 }
 
-pub fn vb_d3dx_vec4_hermite(out: u64, v1: u64, t1: u64, v2: u64, t2: u64, s: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_vec4_hermite(out: u64, v1: u64, t1: u64, v2: u64, t2: u64, s: f32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v4(v1) is .Some(a) && rd_v4(t1) is .Some(b) && rd_v4(v2) is .Some(c) && rd_v4(t2) is .Some(d) {
         wr_v4(out, [
             hermite_f32(a[0], b[0], c[0], d[0], s)
@@ -803,7 +803,7 @@ pub fn vb_d3dx_vec4_hermite(out: u64, v1: u64, t1: u64, v2: u64, t2: u64, s: f32
     out
 }
 
-pub fn vb_d3dx_vec4_catmull_rom(out: u64, v0: u64, v1: u64, v2: u64, v3: u64, s: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_vec4_catmull_rom(out: u64, v0: u64, v1: u64, v2: u64, v3: u64, s: f32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v4(v0) is .Some(a) && rd_v4(v1) is .Some(b) && rd_v4(v2) is .Some(c) && rd_v4(v3) is .Some(d) {
         wr_v4(out, [
             catmull_rom_f32(a[0], b[0], c[0], d[0], s)
@@ -815,7 +815,7 @@ pub fn vb_d3dx_vec4_catmull_rom(out: u64, v0: u64, v1: u64, v2: u64, v3: u64, s:
     out
 }
 
-pub fn vb_d3dx_vec4_barycentric(out: u64, v1: u64, v2: u64, v3: u64, f: f32, g: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_vec4_barycentric(out: u64, v1: u64, v2: u64, v3: u64, f: f32, g: f32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v4(v1) is .Some(a) && rd_v4(v2) is .Some(b) && rd_v4(v3) is .Some(c) {
         let w = 1.0f32 - f - g
         wr_v4(out, [
@@ -828,7 +828,7 @@ pub fn vb_d3dx_vec4_barycentric(out: u64, v1: u64, v2: u64, v3: u64, f: f32, g: 
     out
 }
 
-pub fn vb_d3dx_vec4_transform(out: u64, v: u64, m: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_vec4_transform(out: u64, v: u64, m: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v4(v) is .Some(a) && rd_m4(m) is .Some(mt) {
         wr_v4(out, [
             mt[0] * a[0] + mt[4] * a[1] + mt[8] * a[2] + mt[12] * a[3]
@@ -844,12 +844,12 @@ pub fn vb_d3dx_vec4_transform(out: u64, v: u64, m: u64) -> u64 needs { port_gues
 // VB_D3DXMatrix* (30)
 // ---------------------------------------------------------------------------
 
-pub fn vb_d3dx_matrix_identity(out: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_matrix_identity(out: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 { wr_m4(out, m4_ident()) }
     out
 }
 
-pub fn vb_d3dx_matrix_is_identity(m_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_matrix_is_identity(m_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(m) = rd_m4(m_va) else { return 0i32 }
     let id = m4_ident()
     for i in 0u64..16u64 {
@@ -858,19 +858,19 @@ pub fn vb_d3dx_matrix_is_identity(m_va: u64) -> i32 needs { port_guest_mem.Guest
     1i32
 }
 
-pub fn vb_d3dx_matrix_det(m_va: u64) -> f32 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_matrix_det(m_va: u64) -> f32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(m) = rd_m4(m_va) else { return 0.0f32 }
     m4_det(m)
 }
 
-pub fn vb_d3dx_matrix_multiply(out: u64, m1: u64, m2: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_matrix_multiply(out: u64, m1: u64, m2: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_m4(m1) is .Some(a) && rd_m4(m2) is .Some(b) {
         wr_m4(out, m4_mul(a, b))
     }
     out
 }
 
-pub fn vb_d3dx_matrix_transpose(out: u64, m_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_matrix_transpose(out: u64, m_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_m4(m_va) is .Some(m) {
         let r = [0.0f32; 16]
         for i in 0u64..4u64 {
@@ -883,7 +883,7 @@ pub fn vb_d3dx_matrix_transpose(out: u64, m_va: u64) -> u64 needs { port_guest_m
     out
 }
 
-pub fn vb_d3dx_matrix_inverse(out: u64, det_va: u64, m_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_matrix_inverse(out: u64, det_va: u64, m_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out == 0u64 { return 0u64 }
     let .Some(m) = rd_m4(m_va) else { return 0u64 }
     let .Some((inv, det)) = m4_inv(m) else { return 0u64 }
@@ -892,17 +892,17 @@ pub fn vb_d3dx_matrix_inverse(out: u64, det_va: u64, m_va: u64) -> u64 needs { p
     out
 }
 
-pub fn vb_d3dx_matrix_scaling(out: u64, sx: f32, sy: f32, sz: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_matrix_scaling(out: u64, sx: f32, sy: f32, sz: f32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 { wr_m4(out, m4_scale(sx, sy, sz)) }
     out
 }
 
-pub fn vb_d3dx_matrix_translation(out: u64, x: f32, y: f32, z: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_matrix_translation(out: u64, x: f32, y: f32, z: f32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 { wr_m4(out, m4_trans(x, y, z)) }
     out
 }
 
-pub fn vb_d3dx_matrix_rot_x(out: u64, angle: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_matrix_rot_x(out: u64, angle: f32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 {
         let (s, c) = std.f32.sin_cos(angle)
         let m = m4_ident()
@@ -915,7 +915,7 @@ pub fn vb_d3dx_matrix_rot_x(out: u64, angle: f32) -> u64 needs { port_guest_mem.
     out
 }
 
-pub fn vb_d3dx_matrix_rot_y(out: u64, angle: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_matrix_rot_y(out: u64, angle: f32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 {
         let (s, c) = std.f32.sin_cos(angle)
         let m = m4_ident()
@@ -928,7 +928,7 @@ pub fn vb_d3dx_matrix_rot_y(out: u64, angle: f32) -> u64 needs { port_guest_mem.
     out
 }
 
-pub fn vb_d3dx_matrix_rot_z(out: u64, angle: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_matrix_rot_z(out: u64, angle: f32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 {
         let (s, c) = std.f32.sin_cos(angle)
         let m = m4_ident()
@@ -941,7 +941,7 @@ pub fn vb_d3dx_matrix_rot_z(out: u64, angle: f32) -> u64 needs { port_guest_mem.
     out
 }
 
-pub fn vb_d3dx_matrix_rot_axis(out: u64, v_va: u64, angle: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_matrix_rot_axis(out: u64, v_va: u64, angle: f32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v3(v_va) is .Some(v) {
         let nv = v3_norm(v)
         let (sa, ca) = std.f32.sin_cos(angle)
@@ -956,12 +956,12 @@ pub fn vb_d3dx_matrix_rot_axis(out: u64, v_va: u64, angle: f32) -> u64 needs { p
     out
 }
 
-pub fn vb_d3dx_matrix_rot_quat(out: u64, q_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_matrix_rot_quat(out: u64, q_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v4(q_va) is .Some(q) { wr_m4(out, m4_rot_quat(q)) }
     out
 }
 
-pub fn vb_d3dx_matrix_rot_ypr(out: u64, yaw: f32, pitch: f32, roll: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_matrix_rot_ypr(out: u64, yaw: f32, pitch: f32, roll: f32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 {
         let (sr, cr) = std.f32.sin_cos(roll)
         let (sp, cp) = std.f32.sin_cos(pitch)
@@ -976,7 +976,7 @@ pub fn vb_d3dx_matrix_rot_ypr(out: u64, yaw: f32, pitch: f32, roll: f32) -> u64 
     out
 }
 
-pub fn vb_d3dx_matrix_affine(out: u64, scaling: f32, rc_va: u64, rot_va: u64, tr_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_matrix_affine(out: u64, scaling: f32, rc_va: u64, rot_va: u64, tr_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out == 0u64 { return out }
     let m = m4_ident()
     if rd_v4(rot_va) is .Some(r) {
@@ -1011,7 +1011,7 @@ pub fn vb_d3dx_matrix_affine(out: u64, scaling: f32, rc_va: u64, rot_va: u64, tr
 
 pub fn vb_d3dx_matrix_transformation(
     out: u64, sc_va: u64, sr_va: u64, s_va: u64, rc_va: u64, r_va: u64, t_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out == 0u64 { return out }
     let m1 = if rd_v3(s_va) is .Some(s) {
         let sc = rd_v3(sc_va) ?? [0.0f32; 3]
@@ -1040,7 +1040,7 @@ pub fn vb_d3dx_matrix_transformation(
     out
 }
 
-pub fn vb_d3dx_matrix_look_at(out: u64, eye_va: u64, at_va: u64, up_va: u64, rh: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_matrix_look_at(out: u64, eye_va: u64, at_va: u64, up_va: u64, rh: bool) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v3(eye_va) is .Some(eye) && rd_v3(at_va) is .Some(at) && rd_v3(up_va) is .Some(up) {
         let z = v3_norm(v3_sub(at, eye))
         let x = v3_norm(v3_cross(up, z))
@@ -1056,7 +1056,7 @@ pub fn vb_d3dx_matrix_look_at(out: u64, eye_va: u64, at_va: u64, up_va: u64, rh:
     out
 }
 
-pub fn vb_d3dx_matrix_ortho(out: u64, w: f32, h: f32, zn: f32, zf: f32, rh: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_matrix_ortho(out: u64, w: f32, h: f32, zn: f32, zf: f32, rh: bool) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 {
         let m = m4_ident()
         m[0] = 2.0f32 / w
@@ -1068,7 +1068,7 @@ pub fn vb_d3dx_matrix_ortho(out: u64, w: f32, h: f32, zn: f32, zf: f32, rh: bool
     out
 }
 
-pub fn vb_d3dx_matrix_ortho_off(out: u64, l: f32, r: f32, b: f32, t: f32, zn: f32, zf: f32, rh: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_matrix_ortho_off(out: u64, l: f32, r: f32, b: f32, t: f32, zn: f32, zf: f32, rh: bool) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 {
         let m = m4_ident()
         m[0] = 2.0f32 / (r - l)
@@ -1082,7 +1082,7 @@ pub fn vb_d3dx_matrix_ortho_off(out: u64, l: f32, r: f32, b: f32, t: f32, zn: f3
     out
 }
 
-pub fn vb_d3dx_matrix_persp(out: u64, w: f32, h: f32, zn: f32, zf: f32, rh: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_matrix_persp(out: u64, w: f32, h: f32, zn: f32, zf: f32, rh: bool) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 {
         let m = m4_ident()
         m[0] = 2.0f32 * zn / w
@@ -1096,7 +1096,7 @@ pub fn vb_d3dx_matrix_persp(out: u64, w: f32, h: f32, zn: f32, zf: f32, rh: bool
     out
 }
 
-pub fn vb_d3dx_matrix_persp_fov(out: u64, fovy: f32, aspect: f32, zn: f32, zf: f32, rh: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_matrix_persp_fov(out: u64, fovy: f32, aspect: f32, zn: f32, zf: f32, rh: bool) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 {
         let m = m4_ident()
         let th = std.f32.tan(fovy * 0.5f32)
@@ -1111,7 +1111,7 @@ pub fn vb_d3dx_matrix_persp_fov(out: u64, fovy: f32, aspect: f32, zn: f32, zf: f
     out
 }
 
-pub fn vb_d3dx_matrix_persp_off(out: u64, l: f32, r: f32, b: f32, t: f32, zn: f32, zf: f32, rh: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_matrix_persp_off(out: u64, l: f32, r: f32, b: f32, t: f32, zn: f32, zf: f32, rh: bool) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 {
         let m = m4_ident()
         m[0] = 2.0f32 * zn / (r - l)
@@ -1134,7 +1134,7 @@ pub fn vb_d3dx_matrix_persp_off(out: u64, l: f32, r: f32, b: f32, t: f32, zn: f3
     out
 }
 
-pub fn vb_d3dx_matrix_reflect(out: u64, p_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_matrix_reflect(out: u64, p_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v4(p_va) is .Some(p) {
         let np = plane_norm_val(p)
         wr_m4(out, [
@@ -1147,7 +1147,7 @@ pub fn vb_d3dx_matrix_reflect(out: u64, p_va: u64) -> u64 needs { port_guest_mem
     out
 }
 
-pub fn vb_d3dx_matrix_shadow(out: u64, light_va: u64, p_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_matrix_shadow(out: u64, light_va: u64, p_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v4(light_va) is .Some(l) && rd_v4(p_va) is .Some(p) {
         let np = plane_norm_val(p)
         let dot = q_dot(np, l)
@@ -1165,27 +1165,27 @@ pub fn vb_d3dx_matrix_shadow(out: u64, light_va: u64, p_va: u64) -> u64 needs { 
 // VB_D3DXQuaternion* (18)
 // ---------------------------------------------------------------------------
 
-pub fn vb_d3dx_quat_identity(out: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_quat_identity(out: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 { wr_v4(out, [0.0f32, 0.0f32, 0.0f32, 1.0f32]) }
     out
 }
 
-pub fn vb_d3dx_quat_is_identity(q_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_quat_is_identity(q_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(q) = rd_v4(q_va) else { return 0i32 }
     if q[0] == 0.0f32 && q[1] == 0.0f32 && q[2] == 0.0f32 && q[3] == 1.0f32 { 1i32 } else { 0i32 }
 }
 
-pub fn vb_d3dx_quat_conjugate(out: u64, q_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_quat_conjugate(out: u64, q_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v4(q_va) is .Some(q) { wr_v4(out, [-q[0], -q[1], -q[2], q[3]]) }
     out
 }
 
-pub fn vb_d3dx_quat_multiply(out: u64, q1: u64, q2: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_quat_multiply(out: u64, q1: u64, q2: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v4(q1) is .Some(a) && rd_v4(q2) is .Some(b) { wr_v4(out, q_mul(a, b)) }
     out
 }
 
-pub fn vb_d3dx_quat_inverse(out: u64, q_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_quat_inverse(out: u64, q_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v4(q_va) is .Some(q) {
         let n = q_dot(q, q)
         wr_v4(out, [-q[0] / n, -q[1] / n, -q[2] / n, q[3] / n])
@@ -1193,7 +1193,7 @@ pub fn vb_d3dx_quat_inverse(out: u64, q_va: u64) -> u64 needs { port_guest_mem.G
     out
 }
 
-pub fn vb_d3dx_quat_ln(out: u64, q_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_quat_ln(out: u64, q_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v4(q_va) is .Some(q) {
         let t = if q[3] >= 1.0f32 || q[3] == -1.0f32 {
             1.0f32
@@ -1205,7 +1205,7 @@ pub fn vb_d3dx_quat_ln(out: u64, q_va: u64) -> u64 needs { port_guest_mem.GuestM
     out
 }
 
-pub fn vb_d3dx_quat_exp(out: u64, q_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_quat_exp(out: u64, q_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v4(q_va) is .Some(q) {
         let n = std.f32.sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2])
         if n != 0.0f32 {
@@ -1219,7 +1219,7 @@ pub fn vb_d3dx_quat_exp(out: u64, q_va: u64) -> u64 needs { port_guest_mem.Guest
     out
 }
 
-pub fn vb_d3dx_quat_rot_axis(out: u64, v_va: u64, angle: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_quat_rot_axis(out: u64, v_va: u64, angle: f32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v3(v_va) is .Some(v) {
         let nv = v3_norm(v)
         let (s, c) = std.f32.sin_cos(angle * 0.5f32)
@@ -1228,7 +1228,7 @@ pub fn vb_d3dx_quat_rot_axis(out: u64, v_va: u64, angle: f32) -> u64 needs { por
     out
 }
 
-pub fn vb_d3dx_quat_rot_ypr(out: u64, yaw: f32, pitch: f32, roll: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_quat_rot_ypr(out: u64, yaw: f32, pitch: f32, roll: f32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 {
         let (sy, cy) = std.f32.sin_cos(yaw * 0.5f32)
         let (sp, cp) = std.f32.sin_cos(pitch * 0.5f32)
@@ -1243,7 +1243,7 @@ pub fn vb_d3dx_quat_rot_ypr(out: u64, yaw: f32, pitch: f32, roll: f32) -> u64 ne
     out
 }
 
-pub fn vb_d3dx_quat_rot_matrix(out: u64, m_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_quat_rot_matrix(out: u64, m_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out == 0u64 { return out }
     let .Some(m) = rd_m4(m_va) else { return out }
     let trace = m[0] + m[5] + m[10] + 1.0f32
@@ -1264,12 +1264,12 @@ pub fn vb_d3dx_quat_rot_matrix(out: u64, m_va: u64) -> u64 needs { port_guest_me
     out
 }
 
-pub fn vb_d3dx_quat_slerp(out: u64, q1: u64, q2: u64, t: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_quat_slerp(out: u64, q1: u64, q2: u64, t: f32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v4(q1) is .Some(a) && rd_v4(q2) is .Some(b) { wr_v4(out, q_slerp(a, b, t)) }
     out
 }
 
-pub fn vb_d3dx_quat_squad(out: u64, q1: u64, qa: u64, qb: u64, qc: u64, t: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_quat_squad(out: u64, q1: u64, qa: u64, qb: u64, qc: u64, t: f32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v4(q1) is .Some(a) && rd_v4(qa) is .Some(b) && rd_v4(qb) is .Some(c) && rd_v4(qc) is .Some(d) {
         let t1 = q_slerp(a, d, t)
         let t2 = q_slerp(b, c, t)
@@ -1278,7 +1278,7 @@ pub fn vb_d3dx_quat_squad(out: u64, q1: u64, qa: u64, qb: u64, qc: u64, t: f32) 
     out
 }
 
-pub fn vb_d3dx_quat_barycentric(out: u64, q1: u64, q2: u64, q3: u64, f: f32, g: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_quat_barycentric(out: u64, q1: u64, q2: u64, q3: u64, f: f32, g: f32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v4(q1) is .Some(a) && rd_v4(q2) is .Some(b) && rd_v4(q3) is .Some(c) {
         let s = f + g
         wr_v4(out, q_slerp(q_slerp(a, b, s), q_slerp(a, c, s), g / s))
@@ -1286,7 +1286,7 @@ pub fn vb_d3dx_quat_barycentric(out: u64, q1: u64, q2: u64, q3: u64, f: f32, g: 
     out
 }
 
-pub fn vb_d3dx_quat_to_axis_angle(q_va: u64, axis_va: u64, angle_va: u64) needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_quat_to_axis_angle(q_va: u64, axis_va: u64, angle_va: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(q) = rd_v4(q_va) else { return }
     if axis_va != 0u64 { wr_v3(axis_va, [q[0], q[1], q[2]]) }
     if angle_va != 0u64 {
@@ -1298,35 +1298,35 @@ pub fn vb_d3dx_quat_to_axis_angle(q_va: u64, axis_va: u64, angle_va: u64) needs 
 // VB_D3DXPlane* (8)
 // ---------------------------------------------------------------------------
 
-pub fn vb_d3dx_plane_dot(p_va: u64, v_va: u64) -> f32 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_plane_dot(p_va: u64, v_va: u64) -> f32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     vb_d3dx_vec4_dot(p_va, v_va)
 }
 
-pub fn vb_d3dx_plane_dot_coord(p_va: u64, v_va: u64) -> f32 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_plane_dot_coord(p_va: u64, v_va: u64) -> f32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(p) = rd_v4(p_va) else { return 0.0f32 }
     let .Some(v) = rd_v3(v_va) else { return 0.0f32 }
     p[0] * v[0] + p[1] * v[1] + p[2] * v[2] + p[3]
 }
 
-pub fn vb_d3dx_plane_dot_normal(p_va: u64, v_va: u64) -> f32 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_plane_dot_normal(p_va: u64, v_va: u64) -> f32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(p) = rd_v4(p_va) else { return 0.0f32 }
     let .Some(v) = rd_v3(v_va) else { return 0.0f32 }
     p[0] * v[0] + p[1] * v[1] + p[2] * v[2]
 }
 
-pub fn vb_d3dx_plane_normalize(out: u64, p_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_plane_normalize(out: u64, p_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v4(p_va) is .Some(p) { wr_v4(out, plane_norm_val(p)) }
     out
 }
 
-pub fn vb_d3dx_plane_from_point_normal(out: u64, pt_va: u64, n_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_plane_from_point_normal(out: u64, pt_va: u64, n_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v3(pt_va) is .Some(pt) && rd_v3(n_va) is .Some(n) {
         wr_v4(out, [n[0], n[1], n[2], -v3_dot(pt, n)])
     }
     out
 }
 
-pub fn vb_d3dx_plane_from_points(out: u64, v1: u64, v2: u64, v3: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_plane_from_points(out: u64, v1: u64, v2: u64, v3: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && rd_v3(v1) is .Some(a) && rd_v3(v2) is .Some(b) && rd_v3(v3) is .Some(c) {
         let n = v3_norm(v3_cross(v3_sub(b, a), v3_sub(c, a)))
         wr_v4(out, [n[0], n[1], n[2], -v3_dot(a, n)])
@@ -1334,7 +1334,7 @@ pub fn vb_d3dx_plane_from_points(out: u64, v1: u64, v2: u64, v3: u64) -> u64 nee
     out
 }
 
-pub fn vb_d3dx_plane_intersect_line(out: u64, p_va: u64, v1_va: u64, v2_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_plane_intersect_line(out: u64, p_va: u64, v1_va: u64, v2_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out == 0u64 { return 0u64 }
     let .Some(p) = rd_v4(p_va) else { return 0u64 }
     let .Some(v1) = rd_v3(v1_va) else { return 0u64 }
@@ -1348,6 +1348,6 @@ pub fn vb_d3dx_plane_intersect_line(out: u64, p_va: u64, v1_va: u64, v2_va: u64)
     out
 }
 
-pub fn vb_d3dx_plane_transform(out: u64, p_va: u64, m_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn vb_d3dx_plane_transform(out: u64, p_va: u64, m_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     vb_d3dx_vec4_transform(out, p_va, m_va)
 }

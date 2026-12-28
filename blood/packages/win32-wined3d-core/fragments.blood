@@ -46,7 +46,7 @@ priv struct FragPlane {
     pixels: SnapshotSub = SnapshotSub {}
 }
 
-priv fn frag_plane_open(mut st: Wined3dCoreState, view: ViewInfo) -> Result<FragPlane, i32> needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+priv fn frag_plane_open(mut st: Wined3dCoreState, view: ViewInfo) -> Result<FragPlane, i32> needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     let ok = false
     let z = 0u32
     if st.resources.get_view(view.resource) is .Some(r) {
@@ -123,7 +123,7 @@ priv fn dummy_depth() -> FragDepth {
     }
 }
 
-pub fn fragments_new(mut st: Wined3dCoreState, p: Pipeline) -> Result<Fragments, i32> needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+pub fn fragments_new(mut st: Wined3dCoreState, p: Pipeline) -> Result<Fragments, i32> needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     let .Some(tb) = p.bindings.get_view(slot_target(0u32)) else { return .Err(D3DERR_INVALIDCALL) }
     if !tb.has_view { return .Err(D3DERR_INVALIDCALL) }
     let .Some(codec) = ColorCodec.new(tb.view.format) else { return .Err(D3DERR_NOTAVAILABLE) }
@@ -282,7 +282,7 @@ pub fn fragments_new(mut st: Wined3dCoreState, p: Pipeline) -> Result<Fragments,
     })
 }
 
-priv fn depth_test(st: Wined3dCoreState, d: FragDepth, x: u32, y: u32, z_in: f32, front: bool) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn depth_test(st: Wined3dCoreState, d: FragDepth, x: u32, y: u32, z_in: f32, front: bool) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let base = storage_base(st, d.plane.pixels.storage)
     let addr = texel_addr(base, d.plane.pixels.row, d.plane.pixels.slice, d.bytes, x, y, 0u32)
     let old = load_texel(addr, d.bytes)
@@ -381,7 +381,7 @@ pub fn fragments_pixel(
     front: bool,
     src_in: [f32; 4],
     specular: [f32; 4],
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if x < f.bounds.left || x >= f.bounds.right || y < f.bounds.top || y >= f.bounds.bottom { return }
     f.stats.fragments += 1u64
     if f.has_alpha {
@@ -406,7 +406,7 @@ pub fn fragments_pixel(
     store_texel(addr, f.codec.size, u128_or(u128_and(raw, f.write_mask), u128_and(old, u128_not(f.write_mask))))
 }
 
-pub fn fragments_finish(mut st: Wined3dCoreState, move f: Fragments, device: u64) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+pub fn fragments_finish(mut st: Wined3dCoreState, move f: Fragments, device: u64) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, win32_rt_base.GuestIo } {
     if f.has_depth {
         let hr = upload_owned(mut st, f.depth.plane.view.resource, f.depth.plane.view.sub, f.depth.plane.area, f.depth.plane.pixels)
         if hr != S_OK {

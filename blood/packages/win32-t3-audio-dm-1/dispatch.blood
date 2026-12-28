@@ -271,7 +271,7 @@ pub fn alloc_and_qi_class_factory(
     clsid: Guid,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host, win32_rt_base.GuestIo } {
     let .Some(iid) = guest_rd_guid(riid_va) else { return E_POINTER }
     let .Some((id, _)) = com_alloc_obj(mut st, OBJ_CLASS_FACTORY, [VTBL_IDX_CF]) else {
         return E_OUTOFMEMORY
@@ -291,7 +291,7 @@ priv fn dispatch_cf_slot(
     mut st: AudioDm1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host, win32_rt_base.GuestIo } {
     match slot {
         0u64 => hr_to_rax(com_qi_va(mut st, a.rcx, a.rdx, a.r8))
         1u64 => com_add_ref_va(mut st, a.rcx).to_u64()
@@ -308,7 +308,7 @@ priv fn cf_create_instance(
     outer_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     write_null_out(ppv_va)
     let .Some((id, hdr)) = com_lookup(st, this_va) else { return E_INVALIDARG }
@@ -317,8 +317,8 @@ priv fn cf_create_instance(
     if outer_va != 0u64 { return CLASS_E_NOAGGREGATION }
     let .Some(iid) = guest_rd_guid(riid_va) else { return E_POINTER }
     match cf.dll_kind {
-        CF_DLL_DMCOMPOS => dmcompos_create_instance(mut st, cf.clsid, iid, ppv_va)
-        CF_DLL_DMSTYLE => dmstyle_create_instance(mut st, cf.clsid, iid, ppv_va)
+        CF_DLL_DMCOMPOS => dmcompos_create_instance_io(mut st, cf.clsid, iid, ppv_va)
+        CF_DLL_DMSTYLE => dmstyle_create_instance_io(mut st, cf.clsid, iid, ppv_va)
         CF_DLL_DSOUND => dsound_create_instance(mut st, cf.clsid, iid, ppv_va)
         CF_DLL_MSTTSENGINE => mstts_create_instance(mut st, iid, ppv_va)
         CF_DLL_SAPI => sapi_create_object(mut st, cf.clsid, iid, ppv_va)
@@ -344,12 +344,23 @@ priv fn cf_lock_server(mut st: AudioDm1State, this_va: u64, lock: i32) -> i32 {
 // Internal COM vtable dispatch (274 slots, split by interface)
 // ---------------------------------------------------------------------------
 
-/// Dispatch internal COM vtable slot `0..274` under the active `AudioDm1Host`.
+/// Dispatch internal COM vtable slot `0..274` under active `AudioDm1Host` and `GuestIo.Direct`.
 pub fn dispatch_com_slot_with_host(
     mut st: AudioDm1State,
     slot: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_com_slot_with_host_io(mut st, slot, a)
+    }
+}
+
+/// Dispatch internal COM vtable slot `0..274` under active `AudioDm1Host` and `GuestIo`.
+pub fn dispatch_com_slot_with_host_io(
+    mut st: AudioDm1State,
+    slot: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, AudioDm1Host, win32_rt_base.GuestIo } {
     if st.destroyed || slot >= COM_METHOD_COUNT { return .None }
     if slot < VTBL_IDX_DM_COMPOSER { return .Some(dispatch_cf_slot(mut st, slot - VTBL_IDX_CF, a)) }
     if slot < VTBL_IDX_DM_CHORDMAP { return .Some(dispatch_dm_composer(mut st, slot - VTBL_IDX_DM_COMPOSER, a)) }
@@ -379,12 +390,23 @@ pub fn dispatch_com_slot_with_host(
 // Public Win64 dispatch entry points (22 exports + 274 COM slots)
 // ---------------------------------------------------------------------------
 
-/// Dispatch dense public export ID `0..22` with active `AudioDm1Host`.
+/// Dispatch dense public export ID `0..22` with active `AudioDm1Host` and `GuestIo.Direct`.
 pub fn dispatch_by_id_with_host(
     mut st: AudioDm1State,
     id: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut st, id, a)
+    }
+}
+
+/// Dispatch dense public export ID `0..22` with active `AudioDm1Host` and `GuestIo`.
+pub fn dispatch_by_id_with_host_io(
+    mut st: AudioDm1State,
+    id: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, AudioDm1Host, win32_rt_base.GuestIo } {
     if st.destroyed { return .None }
     let r: u64 = match id {
         // dmcompos.dll
@@ -435,7 +457,29 @@ pub fn dispatch_by_id(
 }
 
 /// Dispatch a synthetic VA (public export or internal COM slot) relative to
-/// `(base_va, stride)` under the active `AudioDm1Host`.
+/// `(base_va, stride)` under active `AudioDm1Host` and `GuestIo`.
+pub fn dispatch_va_at_with_host_io(
+    mut st: AudioDm1State,
+    base_va: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, AudioDm1Host, win32_rt_base.GuestIo } {
+    if st.destroyed { return .None }
+    if base_va != DISPATCH_BASE || stride != DISPATCH_STRIDE {
+        st.set_dispatch_base(base_va, stride)
+    }
+    if export_id_from_va_at(base_va, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host_io(mut st, id, a)
+    }
+    if com_slot_from_va_at(base_va, stride, va) is .Some(slot) {
+        return dispatch_com_slot_with_host_io(mut st, slot, a)
+    }
+    .None
+}
+
+/// Dispatch a synthetic VA (public export or internal COM slot) relative to
+/// `(base_va, stride)` under active `AudioDm1Host` and `GuestIo.Direct`.
 pub fn dispatch_va_at_with_host(
     mut st: AudioDm1State,
     base_va: u64,
@@ -443,17 +487,9 @@ pub fn dispatch_va_at_with_host(
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
-    if st.destroyed { return .None }
-    if base_va != DISPATCH_BASE || stride != DISPATCH_STRIDE {
-        st.set_dispatch_base(base_va, stride)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut st, base_va, stride, va, a)
     }
-    if export_id_from_va_at(base_va, stride, va) is .Some(id) {
-        return dispatch_by_id_with_host(mut st, id, a)
-    }
-    if com_slot_from_va_at(base_va, stride, va) is .Some(slot) {
-        return dispatch_com_slot_with_host(mut st, slot, a)
-    }
-    .None
 }
 
 /// Dispatch a synthetic VA relative to `(base_va, stride)` under `AudioDm1Host.Unavailable`.
@@ -469,13 +505,24 @@ pub fn dispatch_va_at(
     }
 }
 
-/// Dispatch `va` in the default slot `0x99` band with active `AudioDm1Host`.
+/// Dispatch `va` in the default slot `0x99` band with active `AudioDm1Host` and `GuestIo`.
+pub fn dispatch_va_with_host_io(
+    mut st: AudioDm1State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, AudioDm1Host, win32_rt_base.GuestIo } {
+    dispatch_va_at_with_host_io(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch `va` in the default slot `0x99` band with active `AudioDm1Host` under `GuestIo.Direct`.
 pub fn dispatch_va_with_host(
     mut st: AudioDm1State,
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
-    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut st, va, a)
+    }
 }
 
 /// Dispatch `va` in the default slot `0x99` band under `AudioDm1Host.Unavailable`.

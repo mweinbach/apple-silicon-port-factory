@@ -82,7 +82,7 @@ pub fn gl_edge_flag(mut st: Gfx2State, flag: u8) needs { Gfx2Host } {
     gl_put_ctx(mut st, ids.ctx_id, move c)
 }
 
-pub fn gl_edge_flag_v(mut st: Gfx2State, ptr: u64) needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+pub fn gl_edge_flag_v(mut st: Gfx2State, ptr: u64) needs { port_guest_mem.GuestMemSys, Gfx2Host, win32_rt_base.GuestIo } {
     if guest_rd_u8(ptr) is .Some(v) { gl_edge_flag(mut st, v) }
 }
 
@@ -90,28 +90,28 @@ pub fn gl_edge_flag_v(mut st: Gfx2State, ptr: u64) needs { port_guest_mem.GuestM
 // Generic unaligned vector readers for immediate-mode `*v` variants
 // ---------------------------------------------------------------------------
 
-priv fn rd_f64_vec_s(ptr: u64, count: u64, defaults: [f64; 4]) -> Option<[f64; 4]> needs { port_guest_mem.GuestMemSys } {
+priv fn rd_f64_vec_s(ptr: u64, count: u64, defaults: [f64; 4]) -> Option<[f64; 4]> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(ptr, count * 2u64) { return .None }
     let out = defaults
     for i in 0u64..count { out[i] = guest_rd_i16(ptr + i * 2u64)?.to_f64() }
     .Some(out)
 }
 
-priv fn rd_f64_vec_i(ptr: u64, count: u64, defaults: [f64; 4]) -> Option<[f64; 4]> needs { port_guest_mem.GuestMemSys } {
+priv fn rd_f64_vec_i(ptr: u64, count: u64, defaults: [f64; 4]) -> Option<[f64; 4]> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(ptr, count * 4u64) { return .None }
     let out = defaults
     for i in 0u64..count { out[i] = guest_rd_i32(ptr + i * 4u64)?.to_f64() }
     .Some(out)
 }
 
-priv fn rd_f64_vec_f(ptr: u64, count: u64, defaults: [f64; 4]) -> Option<[f64; 4]> needs { port_guest_mem.GuestMemSys } {
+priv fn rd_f64_vec_f(ptr: u64, count: u64, defaults: [f64; 4]) -> Option<[f64; 4]> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(ptr, count * 4u64) { return .None }
     let out = defaults
     for i in 0u64..count { out[i] = guest_rd_f32(ptr + i * 4u64)?.to_f64() }
     .Some(out)
 }
 
-priv fn rd_f64_vec_d(ptr: u64, count: u64, defaults: [f64; 4]) -> Option<[f64; 4]> needs { port_guest_mem.GuestMemSys } {
+priv fn rd_f64_vec_d(ptr: u64, count: u64, defaults: [f64; 4]) -> Option<[f64; 4]> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(ptr, count * 8u64) { return .None }
     let out = defaults
     for i in 0u64..count { out[i] = guest_rd_f64(ptr + i * 8u64)? }
@@ -119,7 +119,7 @@ priv fn rd_f64_vec_d(ptr: u64, count: u64, defaults: [f64; 4]) -> Option<[f64; 4
 }
 
 /// Kind codes for vector reads: `0=s, 1=i, 2=f, 3=d, 4=b, 5=ub, 6=us, 7=ui`.
-priv fn rd_norm_f32_vec(ptr: u64, count: u64, kind: u32, defaults: [f32; 4]) -> Option<[f32; 4]> needs { port_guest_mem.GuestMemSys } {
+priv fn rd_norm_f32_vec(ptr: u64, count: u64, kind: u32, defaults: [f32; 4]) -> Option<[f32; 4]> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let out = defaults
     match kind {
         0u32 => {
@@ -158,7 +158,7 @@ priv fn rd_norm_f32_vec(ptr: u64, count: u64, kind: u32, defaults: [f32; 4]) -> 
     .Some(out)
 }
 
-priv fn rd_f64_vec(ptr: u64, count: u64, kind: u32, defaults: [f64; 4]) -> Option<[f64; 4]> needs { port_guest_mem.GuestMemSys } {
+priv fn rd_f64_vec(ptr: u64, count: u64, kind: u32, defaults: [f64; 4]) -> Option<[f64; 4]> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match kind {
         0u32 => rd_f64_vec_s(ptr, count, defaults)
         1u32 => rd_f64_vec_i(ptr, count, defaults)
@@ -167,25 +167,25 @@ priv fn rd_f64_vec(ptr: u64, count: u64, kind: u32, defaults: [f64; 4]) -> Optio
     }
 }
 
-pub fn gl_vertex_v(mut st: Gfx2State, ptr: u64, count: u64, kind: u32) needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+pub fn gl_vertex_v(mut st: Gfx2State, ptr: u64, count: u64, kind: u32) needs { port_guest_mem.GuestMemSys, Gfx2Host, win32_rt_base.GuestIo } {
     if rd_f64_vec(ptr, count, kind, [0.0, 0.0, 0.0, 1.0]) is .Some(v) {
         gl_submit_vertex(mut st, v[0], v[1], v[2], v[3])
     }
 }
 
-pub fn gl_texcoord_v(mut st: Gfx2State, ptr: u64, count: u64, kind: u32) needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+pub fn gl_texcoord_v(mut st: Gfx2State, ptr: u64, count: u64, kind: u32) needs { port_guest_mem.GuestMemSys, Gfx2Host, win32_rt_base.GuestIo } {
     if rd_f64_vec(ptr, count, kind, [0.0, 0.0, 0.0, 1.0]) is .Some(v) {
         gl_set_texcoord(mut st, v[0], v[1], v[2], v[3])
     }
 }
 
-pub fn gl_raster_pos_v(mut st: Gfx2State, ptr: u64, count: u64, kind: u32) needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+pub fn gl_raster_pos_v(mut st: Gfx2State, ptr: u64, count: u64, kind: u32) needs { port_guest_mem.GuestMemSys, Gfx2Host, win32_rt_base.GuestIo } {
     if rd_f64_vec(ptr, count, kind, [0.0, 0.0, 0.0, 1.0]) is .Some(v) {
         gl_set_raster_pos(mut st, v[0], v[1], v[2], v[3])
     }
 }
 
-pub fn gl_rect_v(mut st: Gfx2State, p1: u64, p2: u64, kind: u32) needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+pub fn gl_rect_v(mut st: Gfx2State, p1: u64, p2: u64, kind: u32) needs { port_guest_mem.GuestMemSys, Gfx2Host, win32_rt_base.GuestIo } {
     if rd_f64_vec(p1, 2u64, kind, [0.0, 0.0, 0.0, 1.0]) is .Some(a)
         && rd_f64_vec(p2, 2u64, kind, [0.0, 0.0, 0.0, 1.0]) is .Some(b)
     {
@@ -193,13 +193,13 @@ pub fn gl_rect_v(mut st: Gfx2State, p1: u64, p2: u64, kind: u32) needs { port_gu
     }
 }
 
-pub fn gl_color_v(mut st: Gfx2State, ptr: u64, count: u64, kind: u32) needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+pub fn gl_color_v(mut st: Gfx2State, ptr: u64, count: u64, kind: u32) needs { port_guest_mem.GuestMemSys, Gfx2Host, win32_rt_base.GuestIo } {
     if rd_norm_f32_vec(ptr, count, kind, [1.0f32, 1.0f32, 1.0f32, 1.0f32]) is .Some(c) {
         gl_set_color(mut st, c[0], c[1], c[2], c[3])
     }
 }
 
-pub fn gl_normal_v(mut st: Gfx2State, ptr: u64, kind: u32) needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+pub fn gl_normal_v(mut st: Gfx2State, ptr: u64, kind: u32) needs { port_guest_mem.GuestMemSys, Gfx2Host, win32_rt_base.GuestIo } {
     if rd_norm_f32_vec(ptr, 3u64, kind, [0.0f32, 0.0f32, 1.0f32, 0.0f32]) is .Some(n) {
         gl_set_normal(mut st, n[0], n[1], n[2])
     }

@@ -13,7 +13,7 @@ namespace win32_wined3d_ext
 // Root signatures (`vk_root.rs`)
 // ---------------------------------------------------------------------------
 
-priv fn root_pointers_valid(desc: u64, version: u32) -> bool needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+priv fn root_pointers_valid(desc: u64, version: u32) -> bool needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     if (version != 1u32 && version != 2u32) || !valid(desc, 36u64, false) { return false }
     let np = (guest_rd_u32(desc) ?? 0u32).to_u64()
     let params = guest_rd_u64(desc + 8u64) ?? 0u64
@@ -38,7 +38,7 @@ priv fn root_pointers_valid(desc: u64, version: u32) -> bool needs { port_guest_
     true
 }
 
-priv fn read_versioned_root_sig(src: u64) -> Result<dxbc_core.RootSignatureDesc, str> needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+priv fn read_versioned_root_sig(src: u64) -> Result<dxbc_core.RootSignatureDesc, str> needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     let .Some(v) = read_u32_checked(src) else { return .Err("Missing root signature.") }
     let desc = sat_add64(src, 8u64)
     if !root_pointers_valid(desc, v) { return .Err("Invalid root signature version or arrays.") }
@@ -137,7 +137,7 @@ priv fn materialize_root_sig(
     dst: u64,
     d: dxbc_core.RootSignatureDesc,
     v: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     if !valid_out(dst, 48u64) || (v != 1u32 && v != 2u32) {
         return VKD3D_ERROR_INVALID_ARGUMENT
     }
@@ -243,7 +243,7 @@ priv fn materialize_root_sig(
 priv fn vkd3d_shader_free_root_signature_impl(
     mut st: Wined3dExtState,
     desc: u64,
-) needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     if !valid_out(desc, 48u64) { return }
     let .Some(v) = read_u32_checked(desc) else { return }
     if v != 1u32 && v != 2u32 { return }
@@ -261,7 +261,7 @@ priv fn vkd3d_shader_convert_root_signature_impl(
     dst: u64,
     version: u32,
     src: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     if dst == src || (version != 1u32 && version != 2u32) || read_u32_checked(src) == .Some(version) {
         return VKD3D_ERROR_INVALID_ARGUMENT
     }
@@ -277,7 +277,7 @@ priv fn vkd3d_shader_parse_root_signature_impl(
     code_ptr: u64,
     dst: u64,
     messages: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     if !vk_messages_start(messages) || !valid_out(dst, 48u64) {
         return VKD3D_ERROR_INVALID_ARGUMENT
     }
@@ -300,7 +300,7 @@ priv fn vkd3d_shader_serialize_root_signature_impl(
     src: u64,
     dst: u64,
     messages: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     if !vk_messages_start(messages) || !valid_out(dst, 16u64) {
         return VKD3D_ERROR_INVALID_ARGUMENT
     }
@@ -356,7 +356,7 @@ priv struct ScanRequest {
     options: Vec<ScanOption>
 }
 
-priv fn read_scan_request(addr: u64) -> Option<ScanRequest> needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+priv fn read_scan_request(addr: u64) -> Option<ScanRequest> needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     if !valid(addr, 64u64, false) { return .None }
     let kind = guest_rd_u32(addr) ?? 0u32
     let next = guest_rd_u64(addr + 8u64) ?? 0u64
@@ -407,7 +407,7 @@ priv fn scan_req_option(req: ScanRequest, kind: u32, default_val: u32) -> u32 {
     default_val
 }
 
-priv fn scan_req_error(mut st: Wined3dExtState, req: ScanRequest, messages: u64, code: i32, text: str) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+priv fn scan_req_error(mut st: Wined3dExtState, req: ScanRequest, messages: u64, code: i32, text: str) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     if req.log_level == 0u32 { code } else { vk_write_message(mut st, messages, code, text) }
 }
 
@@ -615,7 +615,7 @@ priv fn parse_sig_kind(c: dxbc_core.Container, kind: u32, invert: bool) -> Resul
     .Ok(out)
 }
 
-priv fn publish_sig_elems(mut st: Wined3dExtState, dst: u64, elems: [ParsedSigElem]) needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+priv fn publish_sig_elems(mut st: Wined3dExtState, dst: u64, elems: [ParsedSigElem]) needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     if elems.is_empty() {
         write_u64_checked(dst, 0u64)
         write_u32_checked(dst + 8u64, 0u32)
@@ -654,7 +654,7 @@ priv fn publish_sig_elems(mut st: Wined3dExtState, dst: u64, elems: [ParsedSigEl
 priv fn vkd3d_shader_free_scan_descriptor_info_impl(
     mut st: Wined3dExtState,
     info: u64,
-) needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     if checked_add64(info, 16u64) is .Some(p) {
         if read_u64_checked(p) is .Some(addr) {
             vk_dispose(mut st, addr, VK_ALLOC_SCAN_DESCS)
@@ -666,7 +666,7 @@ priv fn vkd3d_shader_scan_impl(
     mut st: Wined3dExtState,
     info: u64,
     messages: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     if !vk_messages_start(messages) { return VKD3D_ERROR_INVALID_ARGUMENT }
     let .Some(req) = read_scan_request(info) else { return VKD3D_ERROR_INVALID_ARGUMENT }
     for ext in req.extensions {

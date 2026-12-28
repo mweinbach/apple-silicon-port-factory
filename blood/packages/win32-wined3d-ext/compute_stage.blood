@@ -61,7 +61,7 @@ priv fn stage_buffer_bytes(
     writable: bool,
     byte_offset: u64,
     byte_len: u64,
-) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     if !s.valid || s.busy() || !sub_available(s, writable) || !sub_available(s, false) {
         return .Err(HR_INVALID)
     }
@@ -82,7 +82,7 @@ priv fn stage_view(
     expected: ViewKind,
     writable: bool,
     mut claims: Vec<MemClaim>,
-) -> Result<StagedView, i32> needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) -> Result<StagedView, i32> needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     if info.device != device { return .Err(HR_INVALID) }
     let r = Wined3dExtHost.res_info(info.resource)
     if !r.valid || r.device != device { return .Err(HR_INVALID) }
@@ -446,7 +446,7 @@ priv fn staged_resinfo(sv: StagedView, mip: u32) -> [u32; 4] {
     [m.width, m.height, if sv.is_array { sv.layer_count } else { 0u32 }, sv.mip_count]
 }
 
-priv fn staged_verify_commit(sv: StagedView) -> Result<(), i32> needs { Wined3dExtHost } {
+priv fn staged_verify_commit(sv: StagedView) -> Result<(), i32> needs { Wined3dExtHost, win32_rt_base.GuestIo } {
     if sv.tag == STAGED_TEX2D {
         let r = Wined3dExtHost.res_info(sv.resource)
         if !r.valid { return .Err(HR_INVALID) }
@@ -470,7 +470,7 @@ priv fn staged_verify_commit(sv: StagedView) -> Result<(), i32> needs { Wined3dE
     .Ok(())
 }
 
-priv fn staged_commit(sv: StagedView) needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+priv fn staged_commit(sv: StagedView) needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     if sv.tag == STAGED_TEX2D {
         for i in 0u64..sv.mips.len() {
             let m = sv.mips[i]

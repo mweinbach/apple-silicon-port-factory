@@ -182,7 +182,7 @@ priv fn audioses_is_retained(st: AudioDm2State, pinned: HostAudiosesModule) -> b
     }
 }
 
-priv fn audioses_release_com(obj_va: u64) needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+priv fn audioses_release_com(obj_va: u64) needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     if obj_va == 0u64 { return }
     if validate_external_com_method(obj_va, 2u32) is .Ok(rel_fn) {
         let _ = AudioDm2Host.call_guest(rel_fn, [obj_va])
@@ -283,7 +283,7 @@ pub fn mmdev_clear_audioses_cache(mut st: AudioDm2State) needs { AudioDm2Host } 
 pub fn mmdev_ord14_activate(
     mut st: AudioDm2State,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     if !is_writable(out_va, 8u64) { return E_POINTER }
     if st.mmdev_audioses_depth >= MAX_ACTIVATE_REENTRY { return E_FAIL }
     if st.mmdev_audioses_frames >= MAX_ACTIVATE_FRAMES { return E_OUTOFMEMORY }
@@ -308,7 +308,7 @@ priv fn activate_with_stage(
     mut st: AudioDm2State,
     out_va: u64,
     stage: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     let acq = match acquire_audioses(mut st) {
         .Ok(a) => move a
         .Err(code) => {

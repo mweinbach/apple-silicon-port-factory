@@ -96,7 +96,7 @@ priv fn plane_count(f: Fragments) -> u64 {
     if f.raster[6u64] != 0u32 { 6u64 } else { 4u64 }
 }
 
-priv fn raster_dot(st: Wined3dCoreState, mut f: Fragments, p: ScreenVert, front: bool) needs { port_guest_mem.GuestMemSys } {
+priv fn raster_dot(st: Wined3dCoreState, mut f: Fragments, p: ScreenVert, front: bool) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fragments_pixel(
         st,
         mut f,
@@ -109,7 +109,7 @@ priv fn raster_dot(st: Wined3dCoreState, mut f: Fragments, p: ScreenVert, front:
     )
 }
 
-pub fn raster_point(st: Wined3dCoreState, mut f: Fragments, v: VertexOutput) needs { port_guest_mem.GuestMemSys } {
+pub fn raster_point(st: Wined3dCoreState, mut f: Fragments, v: VertexOutput) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     f.stats.primitives += 1u64
     f.stats.clip_input += 1u64
     let n = plane_count(f)
@@ -122,7 +122,7 @@ pub fn raster_point(st: Wined3dCoreState, mut f: Fragments, v: VertexOutput) nee
     }
 }
 
-priv fn raster_segment(st: Wined3dCoreState, mut f: Fragments, a: ScreenVert, b: ScreenVert, front: bool) needs { port_guest_mem.GuestMemSys } {
+priv fn raster_segment(st: Wined3dCoreState, mut f: Fragments, a: ScreenVert, b: ScreenVert, front: bool) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let dx = f32_abs(b.pos[0u64] - a.pos[0u64])
     let dy = f32_abs(b.pos[1u64] - a.pos[1u64])
     let count = f32_to_u32_sat(std.f32.ceil(f32_max(dx, dy)))
@@ -143,7 +143,7 @@ priv fn raster_segment(st: Wined3dCoreState, mut f: Fragments, a: ScreenVert, b:
     }
 }
 
-pub fn raster_line(st: Wined3dCoreState, mut f: Fragments, a_in: VertexOutput, b_in: VertexOutput) needs { port_guest_mem.GuestMemSys } {
+pub fn raster_line(st: Wined3dCoreState, mut f: Fragments, a_in: VertexOutput, b_in: VertexOutput) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     f.stats.primitives += 1u64
     f.stats.clip_input += 1u64
     let a = a_in
@@ -178,7 +178,7 @@ priv fn max3_i64(a: i64, b: i64, c: i64) -> i64 {
     if c > m { c } else { m }
 }
 
-priv fn raster_face(st: Wined3dCoreState, mut f: Fragments, v_in: [ScreenVert; 3]) needs { port_guest_mem.GuestMemSys } {
+priv fn raster_face(st: Wined3dCoreState, mut f: Fragments, v_in: [ScreenVert; 3]) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let verts = v_in
     let pts = [screen_xy(verts[0u64]), screen_xy(verts[1u64]), screen_xy(verts[2u64])]
     let area = edge_fn(pts[0u64], pts[1u64], pts[2u64])
@@ -251,7 +251,7 @@ priv fn raster_face(st: Wined3dCoreState, mut f: Fragments, v_in: [ScreenVert; 3
     }
 }
 
-pub fn raster_triangle(st: Wined3dCoreState, mut f: Fragments, v_in: [VertexOutput; 3]) needs { port_guest_mem.GuestMemSys } {
+pub fn raster_triangle(st: Wined3dCoreState, mut f: Fragments, v_in: [VertexOutput; 3]) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     f.stats.primitives += 1u64
     f.stats.clip_input += 1u64
     let v = v_in

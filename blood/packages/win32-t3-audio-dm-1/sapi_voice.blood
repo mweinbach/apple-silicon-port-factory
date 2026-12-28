@@ -46,7 +46,7 @@ pub struct SpResMgrState {
     pub services: Map<Guid, u64>
 }
 
-priv fn sp_write_event(va: u64, ev: SpEvent) needs { port_guest_mem.GuestMemSys } {
+priv fn sp_write_event(va: u64, ev: SpEvent) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let buf: Vec<u8> = Vec.filled(SP_EVENT_SIZE, 0u8)
     wr_le_u16(mut buf, 0u64, ev.event_id)
     wr_le_u16(mut buf, 2u64, ev.param_type)
@@ -59,7 +59,7 @@ priv fn sp_write_event(va: u64, ev: SpEvent) needs { port_guest_mem.GuestMemSys 
 
 priv fn sp_alloc_voice(
     mut st: AudioDm1State,
-) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys, AudioDm1Host, win32_rt_base.GuestIo } {
     let ne = AudioDm1Host.create_event(false, false)
     let ce = AudioDm1Host.create_event(true, true)
     let vnode = sp_build_default_voice_node(mut st)
@@ -113,7 +113,7 @@ priv fn sp_alloc_voice(
 
 priv fn sp_alloc_resmgr(
     mut st: AudioDm1State,
-) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys } {
+) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((id, va)) = com_alloc_obj(mut st, OBJ_SP_RESMGR, [VTBL_IDX_SP_RESMGR]) else {
         return .None
     }
@@ -131,7 +131,7 @@ priv fn voice_speak_impl(
     id: u32,
     pwcs_va: u64,
     stream_num_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host, win32_rt_base.GuestIo } {
     let text_len: u64 = if pwcs_va == 0u64 { 0u64 } else { (guest_rd_wstr_opt(pwcs_va) ?? "").len() }
     let .Some(vs) = st.sp_voices.remove(id) else { return E_POINTER }
     if vs.stream_counter < 0xFFFF_FFFFu32 { vs.stream_counter += 1u32 }
@@ -180,7 +180,7 @@ priv fn voice_set_output_impl(
     mut st: AudioDm1State,
     id: u32,
     unk_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host, win32_rt_base.GuestIo } {
     let new_stream: u64 = 0u64
     let new_tok: u64 = 0u64
     if unk_va != 0u64 {
@@ -211,7 +211,7 @@ pub fn dispatch_sp_voice(
     mut st: AudioDm1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host, win32_rt_base.GuestIo } {
     if slot == 0u64 { return hr_to_rax(com_qi_va(mut st, a.rcx, a.rdx, a.r8)) }
     if slot == 1u64 { return com_add_ref_va(mut st, a.rcx).to_u64() }
     if slot == 2u64 { return com_release_va(mut st, a.rcx).to_u64() }
@@ -466,7 +466,7 @@ priv fn rm_query_service_impl(
     sid_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     write_null_out(ppv_va)
     let .Some(sid) = guest_rd_guid(sid_va) else { return E_POINTER }
@@ -489,7 +489,7 @@ pub fn dispatch_sp_resmgr(
     mut st: AudioDm1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host, win32_rt_base.GuestIo } {
     if slot == 0u64 { return hr_to_rax(com_qi_va(mut st, a.rcx, a.rdx, a.r8)) }
     if slot == 1u64 { return com_add_ref_va(mut st, a.rcx).to_u64() }
     if slot == 2u64 { return com_release_va(mut st, a.rcx).to_u64() }
@@ -547,7 +547,7 @@ priv fn qi_and_drop_initial(
     created: Option<(u32, u64)>,
     iid: Guid,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host, win32_rt_base.GuestIo } {
     let .Some((id, _)) = created else { return E_OUTOFMEMORY }
     let hr = com_qi_id(mut st, id, iid, ppv_va)
     let _ = com_release_id(mut st, id)
@@ -573,7 +573,7 @@ pub fn sapi_create_object(
     clsid: Guid,
     iid: Guid,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host, win32_rt_base.GuestIo } {
     if clsid == CLSID_SPVOICE {
         let obj = sp_alloc_voice(mut st)
         return qi_and_drop_initial(mut st, obj, iid, ppv_va)
@@ -618,7 +618,7 @@ pub fn sapi_dll_get_class_object(
     rclsid_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     write_null_out(ppv_va)
     let .Some(clsid) = guest_rd_guid(rclsid_va) else { return E_POINTER }

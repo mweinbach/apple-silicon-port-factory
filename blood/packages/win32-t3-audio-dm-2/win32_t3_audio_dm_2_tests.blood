@@ -574,13 +574,13 @@ priv fn t_setup_ctrl(mut st: AudioDm2State) -> u64 needs { port_guest_mem.GuestM
     ctrl
 }
 
-priv fn t_write_guid(mut st: AudioDm2State, g: port_bytes.Guid) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+priv fn t_write_guid(mut st: AudioDm2State, g: port_bytes.Guid) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     let va = heap_alloc_zero(mut st, 16u64)
     let _ = guest_write_guid(va, g)
     va
 }
 
-priv fn t_write_wstr(mut st: AudioDm2State, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_write_wstr(mut st: AudioDm2State, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let units = str_to_utf16(s)
     let va = heap_alloc_zero(mut st, (units.len() + 1u64) * 2u64)
     let _ = guest_write_wstr(va, units.len() + 1u64, s)
@@ -599,7 +599,7 @@ priv fn t_create_com(
     dll: str,
     clsid: port_bytes.Guid,
     iid: port_bytes.Guid,
-) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host, win32_rt_base.GuestIo } {
     let cva = t_write_guid(mut st, clsid)
     let cf_iid = t_write_guid(mut st, IID_IClassFactory)
     let pp_cf = heap_alloc_zero(mut st, 8u64)
@@ -794,7 +794,7 @@ test "msg711 acm driver lifecycle format tag and codec roundtrips" {
 // ---------------------------------------------------------------------------
 
 test "dmsynth dmusic32 dmloader and dmscript com lifecycles" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = new()
         let ctrl = t_setup_ctrl(mut st)
         // dmusic32 fail-closed under Unavailable
@@ -877,7 +877,7 @@ test "dmsynth dmusic32 dmloader and dmscript com lifecycles" {
 // ---------------------------------------------------------------------------
 
 test "dmime tempo track graph segment and performance lifecycle" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = new()
         let ctrl = t_setup_ctrl(mut st)
         provide { MockAudioDm2Host(ctrl) } {
@@ -1015,7 +1015,7 @@ priv fn t_make_sdbk() -> Vec<u8> {
 }
 
 test "xact3 parsers xmm f32 methods and notifications" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = new()
         let ctrl = t_setup_ctrl(mut st)
         assert(xact_dll_can_unload_now(st) == S_OK)

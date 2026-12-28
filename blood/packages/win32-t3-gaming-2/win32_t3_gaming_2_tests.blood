@@ -87,7 +87,7 @@ priv fn t_release_mock(move sh: std.sync.Shared<std.sync.Mutex<MockHostState>>) 
 
 priv layer MockGaming2Host(
     move sh: std.sync.Shared<std.sync.Mutex<MockHostState>>,
-): Gaming2Host needs { port_guest_mem.GuestMemSys } {
+): Gaming2Host needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     defer t_release_mock(move sh)
 
     fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
@@ -261,7 +261,7 @@ priv fn t_call_ord(mut st: Gaming2State, dll: str, ord: u16, a: Win64Args) -> u6
     rv
 }
 
-priv fn t_vcall(mut st: Gaming2State, obj: u64, slot: u64, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+priv fn t_vcall(mut st: Gaming2State, obj: u64, slot: u64, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Gaming2Host, win32_rt_base.GuestIo } {
     let .Some(vt) = guest_rd_u64(obj) else {
         assert false
         return 0u64
@@ -277,7 +277,7 @@ priv fn t_vcall(mut st: Gaming2State, obj: u64, slot: u64, a: Win64Args) -> u64 
     rv
 }
 
-priv fn t_mk_stack(mut st: Gaming2State, extra: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_mk_stack(mut st: Gaming2State, extra: [u64]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let rsp = heap_alloc(mut st, WIN64_STACK_ARG_OFFSET + extra.len() * 8u64 + 16u64)
     assert rsp != 0u64
     for i in 0u64..extra.len() {
@@ -286,7 +286,7 @@ priv fn t_mk_stack(mut st: Gaming2State, extra: [u64]) -> u64 needs { port_guest
     rsp
 }
 
-priv fn t_mk_mock_com(mut st: Gaming2State, slots: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_mk_mock_com(mut st: Gaming2State, slots: [u64]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let vt = heap_alloc(mut st, slots.len() * 8u64)
     for i in 0u64..slots.len() { assert guest_wr_u64(vt + i * 8u64, slots[i]) }
     let obj = heap_alloc(mut st, 8u64)
@@ -384,7 +384,7 @@ test "gaming2 contract, ordinals, registration, data export, and lifecycle" {
     assert reg.resolve_name("dplay.dll", "DirectPlayCreate")? == .FnPtr(DISPATCH_BASE + 7u64 * 16u64)
     assert reg.resolve_name("api-ms-win-gaming-tcui-l1-1-0.dll", "ProcessPendingGameUI")? == .FnPtr(DISPATCH_BASE + 31u64 * 16u64)
 
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = new()?
         let dexps = data_exports(st)
         assert dexps.len() == 1u64
@@ -419,7 +419,7 @@ test "gaming2 contract, ordinals, registration, data export, and lifecycle" {
 }
 
 test "gaming2 gamingtcui, dpnhpast, and inkobj workflows" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let sh = std.sync.Shared.new_mutex(t_mock_state())
         defer t_release_mock(move sh)
         let sh_layer = sh.share()
@@ -503,7 +503,7 @@ test "gaming2 gamingtcui, dpnhpast, and inkobj workflows" {
 }
 
 test "gaming2 dpvoice, dinput, and dplayx COM workflows" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let sh = std.sync.Shared.new_mutex(t_mock_state())
         defer t_release_mock(move sh)
         let sh_layer = sh.share()
@@ -658,7 +658,7 @@ test "gaming2 dpvoice, dinput, and dplayx COM workflows" {
 }
 
 test "gaming2 wintab32 and ninput XMM/retail/pen175 workflows" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let sh = std.sync.Shared.new_mutex(t_mock_state())
         defer t_release_mock(move sh)
         let sh_layer = sh.share()

@@ -212,7 +212,7 @@ priv fn com_slot_token(st: Gfx2State, vtbl_base_slot: u64, slot: u64) -> u64 {
     st.dispatch_base + (VTABLE_BASE_INDEX + vtbl_base_slot + slot) * st.dispatch_stride
 }
 
-priv fn ensure_vtbl_page(mut st: Gfx2State) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+priv fn ensure_vtbl_page(mut st: Gfx2State) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if st.vtbl_page_va != 0u64 {
         return .Some(st.vtbl_page_va)
     }
@@ -261,7 +261,7 @@ priv fn alloc_com_slot(mut st: Gfx2State) -> Option<u64> needs { port_guest_mem.
     .Some(va)
 }
 
-priv fn free_com_slot(mut st: Gfx2State, base_va: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn free_com_slot(mut st: Gfx2State, base_va: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_wr_u64(base_va, 0u64)
     let _ = guest_wr_u64(base_va + 8u64, 0u64)
     let _ = guest_wr_u64(base_va + 16u64, 0u64)
@@ -274,7 +274,7 @@ priv fn spawn_com_obj(
     v0_slot: u64,
     v1_slot: Option<u64>,
     v2_slot: Option<u64>,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let vpage = ensure_vtbl_page(mut st)?
     let base = alloc_com_slot(mut st)?
     if !guest_wr_u64(base, vtbl_ptr_for(vpage, v0_slot)) {
@@ -313,7 +313,7 @@ priv fn com_add_ref_base(mut st: Gfx2State, base_va: u64) -> u32 {
     next
 }
 
-priv fn com_release_base(mut st: Gfx2State, base_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn com_release_base(mut st: Gfx2State, base_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if base_va == 0u64 { return 0u32 }
     let .Some(entry) = st.com_objs.remove(base_va) else { return 0u32 }
     if entry.refs <= 1u32 {
@@ -359,7 +359,7 @@ priv fn dispatch_vtable_slot(
     mut st: Gfx2State,
     s: u64,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Gfx2Host } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Gfx2Host, win32_rt_base.GuestIo } {
     if s < VT_BASE_DX8_MAIN {
         return .Some(dx8_dispatch_cf(mut st, s - VT_BASE_DX8_CF, a))
     }

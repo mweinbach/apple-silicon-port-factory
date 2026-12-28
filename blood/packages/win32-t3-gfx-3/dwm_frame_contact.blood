@@ -179,7 +179,7 @@ pub fn dwmp_update_accent_blur_rect(
     mut st: Win32T3Gfx3State,
     hwnd: u64,
     rect_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     let .Some(r) = rec_in_rect(rect_va) else { return E_INVALIDARG }
     let .Some(win) = live_window(hwnd) else { return S_OK }
     sync_host_accent(mut st, win)
@@ -205,7 +205,7 @@ pub fn dwm_enable_blur_behind_window(
     mut st: Win32T3Gfx3State,
     hwnd: u64,
     params_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     let .Some(win) = live_window(hwnd) else { return E_HANDLE }
     if (win.style & WS_CHILD) != 0u32 { return E_INVALIDARG }
     let .Some(raw) = rec_in_bytes(params_va, BLUR_BEHIND_SIZE) else { return E_INVALIDARG }
@@ -799,7 +799,7 @@ pub fn flick_compose_desktop_guest(
     width: u32,
     height: u32,
     bits_va: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+) -> bool needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     if st.destroyed || st.active_flick.is_none() || bits_va == 0u64 || width == 0u32 || height == 0u32 {
         return false
     }
@@ -809,13 +809,13 @@ pub fn flick_compose_desktop_guest(
         return false
     }
     let buf = Vec.zeroed_u8(total)
-    if (try port_guest_mem.read_into(bits_va, mut buf.view_of_mut())).is_err() {
+    if !win32_rt_base.GuestIo.read_into(bits_va, mut buf.view_of_mut()) {
         return false
     }
     let now = interrupt_time_100ns()
     let comp = composition_enabled()
     flick_compose_desktop_at(mut st, cap_x, cap_y, width, height, mut buf.view_of_mut(), now, comp)
-    (try port_guest_mem.write_from(bits_va, buf.view_of())).is_ok()
+    win32_rt_base.write_bytes_io(bits_va, buf.view_of())
 }
 
 priv fn contact_compose_desktop_at(
@@ -905,6 +905,19 @@ pub fn overlay_compose_desktop_guest(
     height: u32,
     bits_va: u64,
 ) -> bool needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        overlay_compose_desktop_guest_io(mut st, cap_x, cap_y, width, height, bits_va)
+    }
+}
+
+pub fn overlay_compose_desktop_guest_io(
+    mut st: Win32T3Gfx3State,
+    cap_x: i32,
+    cap_y: i32,
+    width: u32,
+    height: u32,
+    bits_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, win32_rt_base.GuestIo } {
     if st.destroyed || (st.active_flick.is_none() && st.contacts.is_empty())
         || bits_va == 0u64 || width == 0u32 || height == 0u32
     {
@@ -916,7 +929,7 @@ pub fn overlay_compose_desktop_guest(
         return false
     }
     let buf = Vec.zeroed_u8(total)
-    if (try port_guest_mem.read_into(bits_va, mut buf.view_of_mut())).is_err() {
+    if !win32_rt_base.GuestIo.read_into(bits_va, mut buf.view_of_mut()) {
         return false
     }
     let saved = get_last_error()
@@ -933,5 +946,5 @@ pub fn overlay_compose_desktop_guest(
         false
     }
     if !had_flick && !drew_contact { return false }
-    (try port_guest_mem.write_from(bits_va, buf.view_of())).is_ok()
+    win32_rt_base.write_bytes_io(bits_va, buf.view_of())
 }

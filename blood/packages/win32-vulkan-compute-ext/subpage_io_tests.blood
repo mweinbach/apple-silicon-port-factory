@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Subpage `win32_rt_base.GuestIo` routing tests for `win32_vulkan_compute_ext`.
+namespace win32_vulkan_compute_ext
+
+priv const SP_HOST_LEN_VKC: u64 = 16384u64
+priv const SP_DENY_LO_VKC: u64 = 4096u64
+priv const SP_DENY_HI_VKC: u64 = 8192u64
+
+priv fn sp_xlate_vkc(guest_base: u64, backing: u64, addr: u64, len: u64) -> Option<u64> {
+    if len == 0u64 { return .Some(addr) }
+    let .Ok(end) = try port_bytes.checked_add_u64(addr, len) else { return .None }
+    let g_end = guest_base + SP_HOST_LEN_VKC
+    if addr >= g_end || end <= guest_base { return .Some(addr) }
+    if addr < guest_base || end > g_end { return .None }
+    let off = addr - guest_base
+    let off_end = end - guest_base
+    if off < SP_DENY_HI_VKC && off_end > SP_DENY_LO_VKC { return .None }
+    .Some(backing + off)
+}
+
+priv fn sp_bump_vkc(stats_va: u64, off: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u64(stats_va + off, port_guest_mem.GuestMemSys.rd_u64(stats_va + off) + 1u64)
+}
+
+priv layer MockSubpageIoVkc(
+    guest_base: u64,
+    backing: u64,
+    stats_va: u64,
+): win32_rt_base.GuestIo needs { port_guest_mem.GuestMemSys } {
+    fn probe(addr: u64, len: u64, write: bool) -> bool {
+        if addr >= guest_base && addr < guest_base + SP_HOST_LEN_VKC { sp_bump_vkc(stats_va, 0u64) }
+        let .Some(tva) = sp_xlate_vkc(guest_base, backing, addr, len) else { return false }
+        win32_rt_base.direct_probe_span(tva, len, write)
+    }
+
+    fn read_into(addr: u64, mut dst: [u8]) -> bool {
+        if addr >= guest_base && addr < guest_base + SP_HOST_LEN_VKC { sp_bump_vkc(stats_va, 8u64) }
+        let .Some(tva) = sp_xlate_vkc(guest_base, backing, addr, dst.len()) else { return false }
+        win32_rt_base.direct_read_into(tva, mut dst)
+    }
+
+    fn write_from(addr: u64, src: [u8]) -> bool {
+        if addr >= guest_base && addr < guest_base + SP_HOST_LEN_VKC { sp_bump_vkc(stats_va, 16u64) }
+        let .Some(tva) = sp_xlate_vkc(guest_base, backing, addr, src.len()) else { return false }
+        win32_rt_base.direct_write_from(tva, src)
+    }
+
+    fn read_cstr_z(addr: u64, unit_bytes: u64, max_units: u64) -> Option<Vec<u8>> {
+        if addr < guest_base || addr >= guest_base + SP_HOST_LEN_VKC {
+            return win32_rt_base.direct_read_cstr_z(addr, unit_bytes, max_units)
+        }
+        sp_bump_vkc(stats_va, 8u64)
+        .None
+    }
+}
+
+priv fn sp_vkc_tok(name: str) -> u64 {
+    let id = export_id_by_name(OPENCL_DLL, name) ?? 99999u32
+    DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE
+}
+
+test "vulkan_compute_ext dispatch_token_with_host_io routes caller reads and writes through GuestIo" {
+    provide { port_guest_mem.GuestMemSys } {
+        let span = std.num.max(port_guest_mem.page_size(), SP_HOST_LEN_VKC)
+        let guest_base = port_guest_mem.vm_alloc(0u64, span, port_guest_mem.PROT_NONE, false)?
+        let backing = port_guest_mem.vm_alloc(0u64, span, port_guest_mem.PROT_RW, false)?
+        let stats = port_guest_mem.vm_alloc(0u64, 4096u64, port_guest_mem.PROT_RW, false)?
+        let st = VulkanComputeExtState.new()
+        defer {
+            st.destroy()
+            let _ = (try port_guest_mem.vm_free(stats, 4096u64)).is_ok()
+            let _ = (try port_guest_mem.vm_free(backing, span)).is_ok()
+            let _ = (try port_guest_mem.vm_free(guest_base, span)).is_ok()
+        }
+        port_guest_mem.GuestMemSys.zero(backing, span)
+        port_guest_mem.GuestMemSys.zero(stats, 4096u64)
+        port_guest_mem.GuestMemSys.fill(backing + 4096u64, 0xCCu8, 64u64)
+
+        // Stack-arg slot lives in RW `stats + 0x100` (not guest_base); arg 4 (`rsp + 0x20`) holds `guest_base + 96` (`err_va`).
+        let rsp = stats + 0x100u64
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20u64, guest_base + 96u64)
+        // Sub-buffer region `{ origin: 0, size: 16 }` in subpage 0.
+        port_guest_mem.GuestMemSys.wr_u64(backing + 128u64, 0u64)
+        port_guest_mem.GuestMemSys.wr_u64(backing + 136u64, 16u64)
+
+        let tok_plats = sp_vkc_tok("clGetPlatformIDs")
+        let tok_ctx = sp_vkc_tok("clCreateContextFromType")
+        let tok_buf = sp_vkc_tok("clCreateBuffer")
+        let tok_sub = sp_vkc_tok("clCreateSubBuffer")
+
+        provide { MockSubpageIoVkc(guest_base, backing, stats), VulkanComputeExtHost.Unavailable } {
+            let rc_p = dispatch_token_with_host_io(
+                mut st, tok_plats, Win64Args.from_host_call(1u64, guest_base + 64u64, guest_base + 80u64, 0u64, 0u64),
+            ) ?? 0xDEADu64
+            assert as_i32(rc_p) == CL_SUCCESS
+            assert port_guest_mem.GuestMemSys.rd_u64(backing + 64u64) == CL_CPU_PLATFORM_ID
+            assert port_guest_mem.GuestMemSys.rd_u32(backing + 80u64) == 1u32
+
+            let ctx = dispatch_token_with_host_io(
+                mut st, tok_ctx, Win64Args.from_host_call(0u64, CL_DEVICE_TYPE_DEFAULT, 0u64, 0u64, rsp),
+            ) ?? 0u64
+            assert ctx != 0u64
+            assert port_guest_mem.GuestMemSys.rd_u32(backing + 96u64).cast_signed() == CL_SUCCESS
+
+            let buf = dispatch_token_with_host_io(
+                mut st, tok_buf, Win64Args.from_host_call(ctx, CL_MEM_READ_WRITE, 64u64, 0u64, rsp),
+            ) ?? 0u64
+            assert buf != 0u64
+
+            let sub_ok = dispatch_token_with_host_io(
+                mut st, tok_sub, Win64Args.from_host_call(buf, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION.to_u64(), guest_base + 128u64, rsp),
+            ) ?? 0u64
+            assert sub_ok != 0u64
+            assert port_guest_mem.GuestMemSys.rd_u32(backing + 96u64).cast_signed() == CL_SUCCESS
+
+            // Region info in denied subpage 1 is rejected via `GuestIo.probe` with `CL_INVALID_VALUE`.
+            let sub_bad = dispatch_token_with_host_io(
+                mut st, tok_sub, Win64Args.from_host_call(buf, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION.to_u64(), guest_base + 4096u64, rsp),
+            ) ?? 1u64
+            assert sub_bad == 0u64
+            assert port_guest_mem.GuestMemSys.rd_u32(backing + 96u64).cast_signed() == CL_INVALID_VALUE
+
+            // Output buffer in denied subpage 1 leaves sentinel untouched.
+            let _ = dispatch_token_with_host_io(
+                mut st, tok_plats, Win64Args.from_host_call(1u64, guest_base + 4096u64, 0u64, 0u64, 0u64),
+            )
+            assert port_guest_mem.GuestMemSys.rd_u8(backing + 4096u64) == 0xCCu8
+        }
+        assert port_guest_mem.GuestMemSys.rd_u64(stats + 8u64) > 0u64
+        assert port_guest_mem.GuestMemSys.rd_u64(stats + 16u64) > 0u64
+    }
+}

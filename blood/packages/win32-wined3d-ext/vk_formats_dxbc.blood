@@ -176,7 +176,7 @@ priv struct GuestCode {
     bytes: Vec<u8>
 }
 
-priv fn read_vk_code(code_ptr: u64) -> Option<GuestCode> needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+priv fn read_vk_code(code_ptr: u64) -> Option<GuestCode> needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     if !valid(code_ptr, 16u64, false) { return .None }
     let addr = guest_rd_u64(code_ptr) ?? 0u64
     let len = guest_rd_u64(code_ptr + 8u64) ?? 0u64
@@ -215,7 +215,7 @@ priv fn vkd3d_shader_free_messages_impl(
 priv fn vkd3d_shader_free_shader_code_impl(
     mut st: Wined3dExtState,
     code_ptr: u64,
-) needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     if !valid(code_ptr, 16u64, false) { return }
     let addr = guest_rd_u64(code_ptr) ?? 0u64
     vk_dispose(mut st, addr, VK_ALLOC_CODE)
@@ -227,7 +227,7 @@ priv fn vkd3d_shader_parse_dxbc_impl(
     flags: u32,
     dst: u64,
     messages: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     if !vk_messages_start(messages) || !valid_out(dst, 48u64) {
         return VKD3D_ERROR_INVALID_ARGUMENT
     }
@@ -266,7 +266,7 @@ priv fn vkd3d_shader_parse_dxbc_impl(
 priv fn vkd3d_shader_free_dxbc_impl(
     mut st: Wined3dExtState,
     desc_ptr: u64,
-) needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     if !valid(desc_ptr, 48u64, false) { return }
     let sec_va = guest_rd_u64(desc_ptr + 40u64) ?? 0u64
     vk_dispose(mut st, sec_va, VK_ALLOC_DXBC_SECTIONS)
@@ -285,7 +285,7 @@ priv fn vkd3d_shader_serialize_dxbc_impl(
     sections_ptr: u64,
     dst: u64,
     messages: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     if !vk_messages_start(messages) || !valid_out(dst, 16u64) || count > 1024u64 {
         return VKD3D_ERROR_INVALID_ARGUMENT
     }
@@ -344,7 +344,7 @@ priv fn vkd3d_shader_get_version_impl(
     mut st: Wined3dExtState,
     major: u64,
     minor: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     write_u32_checked(major, 2u32)
     write_u32_checked(minor, 2u32)
     if st.version_str_va == 0u64 {

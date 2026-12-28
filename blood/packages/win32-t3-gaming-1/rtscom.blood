@@ -70,7 +70,7 @@ priv fn create_rts_instance(
     mut state: Gaming1State,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     if riid == 0u64 { return E_INVALIDARG }
     let .Some(va) = create_rts_obj(mut state) else { return E_OUTOFMEMORY }
     let hr = rts_qi(mut state, va, riid, ppv)
@@ -83,7 +83,7 @@ priv fn op_rts_dll_get_class_object(
     rclsid: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     if rclsid == 0u64 || riid == 0u64 { return E_INVALIDARG }
@@ -97,7 +97,7 @@ priv fn rts_qi(
     this_va: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(id) = lookup_obj_id(state, this_va, KIND_RTS) else { return E_INVALIDARG }
@@ -123,7 +123,7 @@ priv fn rts_add_ref(mut state: Gaming1State, this_va: u64) -> u32 {
 priv fn rts_release(
     mut state: Gaming1State,
     this_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_obj_id(state, this_va, KIND_RTS) else { return 0u32 }
     let .Some(obj) = state.rts_objs.remove(id) else { return 0u32 }
     if obj.refs <= 1u32 {
@@ -151,7 +151,7 @@ priv fn rts_add_plugin(
     is_sync: bool,
     index: u32,
     plugin: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     if plugin == 0u64 { return E_INVALIDARG }
     let .Some(id) = lookup_obj_id(state, this_va, KIND_RTS) else { return E_INVALIDARG }
     com_call_add_ref(mut state, plugin)
@@ -181,7 +181,7 @@ priv fn rts_remove_plugin(
     is_sync: bool,
     index: u32,
     ppi_plugin: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_obj_id(state, this_va, KIND_RTS) else { return E_INVALIDARG }
     let .Some(obj) = state.rts_objs.remove(id) else { return E_INVALIDARG }
     let idx = index.to_u64()
@@ -216,7 +216,7 @@ priv fn rts_remove_all_plugins(
     mut state: Gaming1State,
     this_va: u64,
     is_sync: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_obj_id(state, this_va, KIND_RTS) else { return E_INVALIDARG }
     let .Some(obj) = state.rts_objs.remove(id) else { return E_INVALIDARG }
     let old = if is_sync {
@@ -235,7 +235,7 @@ priv fn rts_get_plugin(
     is_sync: bool,
     index: u32,
     ppi_plugin: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     if ppi_plugin == 0u64 { return E_POINTER }
     write_null_out(ppi_plugin)
     let .Some(id) = lookup_obj_id(state, this_va, KIND_RTS) else { return E_INVALIDARG }
@@ -258,7 +258,7 @@ priv fn rts_get_plugin_count(
     this_va: u64,
     is_sync: bool,
     pc_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     if pc_out == 0u64 || !can_access(pc_out, 4u64, true) { return E_POINTER }
     let .Some(id) = lookup_obj_id(state, this_va, KIND_RTS) else { return E_INVALIDARG }
     let .Some(obj) = state.rts_objs.get_view(id) else { return E_INVALIDARG }
@@ -272,7 +272,7 @@ priv fn rts_get_all_tcids(
     this_va: u64,
     pc_count: u64,
     pp_tcids: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     if pc_count == 0u64 || pp_tcids == 0u64 { return E_POINTER }
     write_null_out(pp_tcids)
     let .Some(id) = lookup_obj_id(state, this_va, KIND_RTS) else { return E_INVALIDARG }
@@ -294,7 +294,7 @@ priv fn rts_get_desired_packet_desc(
     this_va: u64,
     pc_props: u64,
     pp_guids: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     if pc_props == 0u64 || pp_guids == 0u64 { return E_POINTER }
     write_null_out(pp_guids)
     let .Some(id) = lookup_obj_id(state, this_va, KIND_RTS) else { return E_INVALIDARG }
@@ -319,7 +319,7 @@ priv fn rts_get_packet_desc_data(
     pf_scale_y: u64,
     pc_props: u64,
     pp_props: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     if pc_props == 0u64 || pp_props == 0u64 { return E_POINTER }
     write_null_out(pp_props)
     if pf_scale_x != 0u64 && can_access(pf_scale_x, 4u64, true) { guest_wr_f32(pf_scale_x, 1.0f32) }
@@ -361,7 +361,7 @@ priv fn rts_add_custom_data(
     p_guid: u64,
     cb_data: u32,
     pb_data: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     if p_guid == 0u64 || (cb_data > 0u32 && pb_data == 0u64) || cb_data > 0x7FFFu32 {
         return E_INVALIDARG
     }
@@ -382,7 +382,7 @@ priv fn dispatch_rts_tail(
     mut state: Gaming1State,
     slot: u64,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     match slot {
         19u64 => {
             if a.rdx == 0u64 { return E_POINTER }
@@ -494,7 +494,7 @@ priv fn dispatch_rts(
     mut state: Gaming1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     if slot >= 19u64 { return hr_ret(dispatch_rts_tail(mut state, slot, a)) }
     match slot {
         0u64 => hr_ret(rts_qi(mut state, a.rcx, a.rdx, a.r8))

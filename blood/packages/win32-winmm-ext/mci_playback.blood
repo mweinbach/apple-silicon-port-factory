@@ -16,7 +16,7 @@ namespace win32_winmm_ext
 
 // --- Guest encoding & parameter helpers (`mci/params.rs`) ---
 
-pub fn mci_enc_read(va: u64, wide: bool) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn mci_enc_read(va: u64, wide: bool) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     match read_terminated_text_checked(va, wide, 32768u64) {
         .Ok(s) => .Ok(s.clone())
         .Err(1u32) => .Err(MCI_OVERFLOW)
@@ -24,7 +24,7 @@ pub fn mci_enc_read(va: u64, wide: bool) -> Result<str, u32> needs { port_guest_
     }
 }
 
-pub fn mci_read_guest(addr: u64, len: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn mci_read_guest(addr: u64, len: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     if addr <= 0xFFFFu64 || !mm_accessible(addr, len, false) {
         return .Err(MCI_NULL_BLOCK)
     }
@@ -34,14 +34,14 @@ pub fn mci_read_guest(addr: u64, len: u64) -> Result<Vec<u8>, u32> needs { port_
     }
 }
 
-pub fn mci_write_guest(addr: u64, bytes: [u8]) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn mci_write_guest(addr: u64, bytes: [u8]) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     if addr <= 0xFFFFu64 || !mm_accessible(addr, bytes.len(), true) {
         return .Err(MCI_NULL_BLOCK)
     }
     if guest_write_bytes(addr, bytes) { .Ok(()) } else { .Err(MCI_NULL_BLOCK) }
 }
 
-priv fn mci_enc_output(dst: u64, cap: u32, value: str, wide: bool, exact: bool) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+priv fn mci_enc_output(dst: u64, cap: u32, value: str, wide: bool, exact: bool) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     if cap == 0u32 {
         return .Err(MCI_OVERFLOW)
     }
@@ -82,7 +82,7 @@ priv fn mci_result_bytes(msg: u32) -> u64 {
     if msg == MCI_STATUS { 8u64 } else if msg == MCI_OPEN || msg == MCI_CAPS { 4u64 } else { 0u64 }
 }
 
-pub fn mci_write_result(param: u64, msg: u32, value: u64) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn mci_write_result(param: u64, msg: u32, value: u64) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     let n = mci_result_bytes(msg)
     if n == 0u64 {
         return .Ok(())
@@ -95,13 +95,13 @@ pub fn mci_write_result(param: u64, msg: u32, value: u64) -> Result<(), u32> nee
     mci_write_guest(addr, out.view_of())
 }
 
-pub fn mci_clean_driver_result(param: u64, msg: u32) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn mci_clean_driver_result(param: u64, msg: u32) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     let addr = std.u64.checked_add(param, 8u64) catch { _ => return .Err(MCI_NULL_BLOCK) }
     let raw = mci_read_guest(addr, 2u64)?
     mci_write_result(param, msg, le_u16(raw.view_of(), 0u64).to_u64())
 }
 
-priv fn mci_params_snapshot(id: u32, msg: u32, flags: u32, param: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+priv fn mci_params_snapshot(id: u32, msg: u32, flags: u32, param: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     let bytes = make_zero_vec(48u64)
     let read_len: u64 = 0u64
     if msg == MCI_OPEN {
@@ -166,7 +166,7 @@ priv fn mci_params_snapshot(id: u32, msg: u32, flags: u32, param: u64) -> Result
     .Ok(move bytes)
 }
 
-priv fn mci_params_open(p: [u8], flags: u32, wide: bool) -> Result<MciOpen, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+priv fn mci_params_open(p: [u8], flags: u32, wide: bool) -> Result<MciOpen, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     let allowed = MCI_F_SHAREABLE | MCI_F_ELEMENT | MCI_F_ELEMENT_ID | MCI_F_ALIAS | MCI_F_TYPE_ID | MCI_F_TYPE
     if (flags & (allowed ^ std.u32.MAX)) != 0u32 { return .Err(MCI_UNSUPPORTED) }
     if (flags & MCI_F_ELEMENT_ID) != 0u32 && (flags & MCI_F_ELEMENT) == 0u32 { return .Err(MCI_INCOMPATIBLE) }
@@ -352,7 +352,7 @@ pub fn mci_set_yield_proc(mut state: WinmmExtState, id: u32, proc_va: u64, data:
     1u32
 }
 
-pub fn mci_get_yield_proc(state: WinmmExtState, id: u32, data_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn mci_get_yield_proc(state: WinmmExtState, id: u32, data_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     let .Some(idx) = mci_find_idx(state, id) else { return 0u64 }
     let ys = state.mci_devices[idx].yield_state
     if ys.proc_va == 0u64 {
@@ -407,7 +407,7 @@ priv fn mci_wave_default() -> MciWave {
     }
 }
 
-priv fn mci_wave_open(mut state: WinmmExtState, file: str) -> Result<MciWave, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+priv fn mci_wave_open(mut state: WinmmExtState, file: str) -> Result<MciWave, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     let wave = mci_wave_default()
     if file.is_empty() {
         return .Ok(move wave)
@@ -523,7 +523,7 @@ pub fn mci_wave_bytes(w: MciWave, target: MciSeekTo) -> Result<u32, u32> {
     .Ok(((b / block) * block).to_u32())
 }
 
-priv fn mci_pb_reclaim(mut state: WinmmExtState, wh: u64, buf_in: MciPlaybackBuf) -> Result<MciPlaybackBuf, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+priv fn mci_pb_reclaim(mut state: WinmmExtState, wh: u64, buf_in: MciPlaybackBuf) -> Result<MciPlaybackBuf, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     let buf = buf_in
     if !buf.prepared {
         return .Ok(buf)
@@ -539,7 +539,7 @@ priv fn mci_pb_reclaim(mut state: WinmmExtState, wh: u64, buf_in: MciPlaybackBuf
     }
 }
 
-priv fn mci_pb_submit(mut state: WinmmExtState, wh: u64, fh: u64, cap: u32, left: u32, buf_in: MciPlaybackBuf) -> Result<(MciPlaybackBuf, u32), u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+priv fn mci_pb_submit(mut state: WinmmExtState, wh: u64, fh: u64, cap: u32, left: u32, buf_in: MciPlaybackBuf) -> Result<(MciPlaybackBuf, u32), u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     let buf = buf_in
     let len = if left < cap { left } else { cap }
     let got = mmio_read(mut state, fh, buf.data_va, len.cast_signed())
@@ -557,7 +557,7 @@ priv fn mci_pb_submit(mut state: WinmmExtState, wh: u64, fh: u64, cap: u32, left
     .Ok((buf, len))
 }
 
-priv fn mci_pb_fill(mut state: WinmmExtState, fh: u64, pb_in: MciPlayback) -> Result<MciPlayback, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+priv fn mci_pb_fill(mut state: WinmmExtState, fh: u64, pb_in: MciPlayback) -> Result<MciPlayback, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     let pb = pb_in
     while pb.left != 0u32 {
         if pb.next_buf == 0u32 {
@@ -579,7 +579,7 @@ priv fn mci_pb_fill(mut state: WinmmExtState, fh: u64, pb_in: MciPlayback) -> Re
     .Ok(pb)
 }
 
-priv fn mci_pb_output_pos(mut state: WinmmExtState, pb: MciPlayback) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+priv fn mci_pb_output_pos(mut state: WinmmExtState, pb: MciPlayback) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     let .Some(tmp) = state_alloc_guest(mut state, 12u64) else { return .Err(MCI_OUT_OF_MEMORY) }
     let _ = guest_wr_u32(tmp, 4u32)
     let ret = wave_out_get_position(mut state, pb.wave_handle, tmp, 12u32)
@@ -600,7 +600,7 @@ priv fn mci_pb_post(creator: u32, dev_id: u32, cb: u64, status: u32) needs { Win
     }
 }
 
-priv fn mci_pb_close_hw(mut state: WinmmExtState, pb: MciPlayback) needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+priv fn mci_pb_close_hw(mut state: WinmmExtState, pb: MciPlayback) needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     let _ = wave_out_reset(mut state, pb.wave_handle)
     let _ = mci_pb_reclaim(mut state, pb.wave_handle, pb.buf0)
     let _ = mci_pb_reclaim(mut state, pb.wave_handle, pb.buf1)
@@ -611,7 +611,7 @@ priv fn mci_pb_close_hw(mut state: WinmmExtState, pb: MciPlayback) needs { port_
     state_free_guest(mut state, pb.buf1.data_va)
 }
 
-priv fn mci_pb_finish_device(mut state: WinmmExtState, dev_id: u32, creator: u32, pb: MciPlayback, status: u32, final_pos: u32) needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+priv fn mci_pb_finish_device(mut state: WinmmExtState, dev_id: u32, creator: u32, pb: MciPlayback, status: u32, final_pos: u32) needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     mci_pb_close_hw(mut state, pb)
     if mci_find_idx(state, dev_id) is .Some(idx) {
         if state.mci_devices[idx].wave is .Some(w) {
@@ -631,7 +631,7 @@ priv fn mci_pb_finish_device(mut state: WinmmExtState, dev_id: u32, creator: u32
 }
 
 /// Stop an active MCI playback on device `dev_id` (if any), sending `MCI_NOTIFY_ABORTED`.
-pub fn mci_pb_stop(mut state: WinmmExtState, dev_id: u32) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn mci_pb_stop(mut state: WinmmExtState, dev_id: u32) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     let .Some(idx) = mci_find_idx(state, dev_id) else { return .Err(MCI_INVALID_ID) }
     let creator = state.mci_devices[idx].creator
     let .Some(wv_raw) = std.mem.take(mut state.mci_devices[idx].wave) else { return .Err(MCI_INVALID_ID) }
@@ -652,7 +652,7 @@ pub fn mci_pb_stop(mut state: WinmmExtState, dev_id: u32) -> Result<u32, u32> ne
 }
 
 /// Advance all active MCI waveaudio playbacks once (reclaiming/refilling waveOut buffers).
-pub fn pump_mci_playbacks(mut state: WinmmExtState) needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn pump_mci_playbacks(mut state: WinmmExtState) needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     let ids: Vec<u32> = []
     for d in state.mci_devices {
         if d.wave is .Some(w) {
@@ -721,7 +721,7 @@ pub fn pump_mci_playbacks(mut state: WinmmExtState) needs { port_guest_mem.Guest
     }
 }
 
-priv fn mci_alloc_pb_buf(mut state: WinmmExtState, cap: u32) -> Option<MciPlaybackBuf> needs { port_guest_mem.GuestMemSys } {
+priv fn mci_alloc_pb_buf(mut state: WinmmExtState, cap: u32) -> Option<MciPlaybackBuf> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(hdr) = state_alloc_guest(mut state, WAVE_HEADER_SIZE) else { return .None }
     let .Some(data) = state_alloc_guest(mut state, cap.to_u64()) else {
         state_free_guest(mut state, hdr)
@@ -739,7 +739,7 @@ priv fn mci_pb_start(
     cue: bool,
     wait: bool,
     callback: Option<u64>,
-) -> Result<MciReply, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+) -> Result<MciReply, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     let creator = WinmmExtHost.current_thread_id()
     let .Some(idx) = mci_find_idx(state, id) else { return .Err(MCI_INVALID_ID) }
     if state.mci_devices[idx].creator != creator { return .Err(MCI_INVALID_ID) }
@@ -908,7 +908,7 @@ priv fn mci_pb_start(
     .Ok(.Deferred)
 }
 
-priv fn mci_pb_wait(mut state: WinmmExtState, id: u32) needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+priv fn mci_pb_wait(mut state: WinmmExtState, id: u32) needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     for _ in 0u32..200_000u32 {
         pump_wave_ports(mut state)
         pump_mci_playbacks(mut state)

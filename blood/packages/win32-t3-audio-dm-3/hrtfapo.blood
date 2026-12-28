@@ -102,7 +102,7 @@ priv fn hrtf_process_frames(
     dst_va: u64,
     frames: u64,
     in_silent: bool,
-) -> bool needs { port_guest_mem.GuestMemSys } {
+) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if frames == 0u64 { return false }
     let px = o.pos_x
     let py = o.pos_y
@@ -207,7 +207,7 @@ priv fn check_hrtf_format(
     req_va: u64,
     expected_ch: u16,
     pp_supported: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
     write_null_out(pp_supported)
     if req_va == 0u64 { return E_POINTER }
     if read_wfx_safe(req_va) is .Some(wfx) {
@@ -252,7 +252,7 @@ priv fn hrtf_addref(mut st: AudioDm3State, id: u32) -> u32 {
     r
 }
 
-priv fn hrtf_release(mut st: AudioDm3State, id: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn hrtf_release(mut st: AudioDm3State, id: u32) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(o) = st.hrtfs.remove(id) else { return 0u32 }
     if o.refs <= 1u32 {
         free_com_header(mut st, o.base, 2u32)
@@ -265,7 +265,7 @@ priv fn hrtf_release(mut st: AudioDm3State, id: u32) -> u32 needs { port_guest_m
     }
 }
 
-priv fn hrtf_qi(mut st: AudioDm3State, id: u32, base: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn hrtf_qi(mut st: AudioDm3State, id: u32, base: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     write_null_out(ppv_va)
     let .Some(iid) = read_guid(riid_va) else { return E_POINTER }
@@ -286,7 +286,7 @@ pub fn dispatch_hrtf_xapo_slot(
     mut st: AudioDm3State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_HRTF) else {
         if slot == 0u32 { write_null_out(a.r8); return hr_to_rax(E_INVALIDARG) }
         if slot == 1u32 || slot == 2u32 { return 0u64 }
@@ -396,7 +396,7 @@ pub fn dispatch_hrtf_params_slot(
     mut st: AudioDm3State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_HRTF) else {
         if slot == 0u32 { write_null_out(a.r8); return hr_to_rax(E_INVALIDARG) }
         if slot == 1u32 || slot == 2u32 { return 0u64 }
@@ -465,7 +465,7 @@ pub fn hrtf_create_apo_with_dataset(
     init_va: u64,
     dataset_type: u32,
     pp_xapo: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pp_xapo == 0u64 { return E_POINTER }
     write_null_out(pp_xapo)
     if dataset_type > 2u32 { return E_INVALIDARG }

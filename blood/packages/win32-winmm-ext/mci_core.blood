@@ -470,7 +470,7 @@ pub fn mci_remove_at(mut state: WinmmExtState, idx: u64) -> Option<MciDevice> {
     removed
 }
 
-pub fn mci_retire_wave_device(mut state: WinmmExtState, dev: MciDevice) needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn mci_retire_wave_device(mut state: WinmmExtState, dev: MciDevice) needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     if dev.wave is .Some(w) {
         if w.stream_handle != 0u64 {
             let _ = mmio_close(mut state, w.stream_handle, 0u32)
@@ -478,7 +478,7 @@ pub fn mci_retire_wave_device(mut state: WinmmExtState, dev: MciDevice) needs { 
     }
 }
 
-pub fn mci_remove_idle_auto(mut state: WinmmExtState, id: u32) needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn mci_remove_idle_auto(mut state: WinmmExtState, id: u32) needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     let .Some(idx) = mci_find_idx(state, id) else { return }
     let d_auto = state.mci_devices[idx].auto_close
     let active = match state.mci_devices[idx].wave {
@@ -616,7 +616,7 @@ pub fn mci_capability(item: u32) -> Result<MciReply, u32> needs { WinmmExtHost }
     }
 }
 
-priv fn mci_output_name(mut state: WinmmExtState, id: u32) -> Result<MciReply, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+priv fn mci_output_name(mut state: WinmmExtState, id: u32) -> Result<MciReply, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     let .Some(va) = state_alloc_guest(mut state, 84u64) else { return .Err(MCI_OUT_OF_MEMORY) }
     let ret = wave_out_get_dev_caps_w(mut state, id.to_u64(), va, 84u32)
     let raw: Option<Vec<u8>> = if ret == 0u32 { guest_read_bytes(va, 84u64) } else { .None }
@@ -626,7 +626,7 @@ priv fn mci_output_name(mut state: WinmmExtState, id: u32) -> Result<MciReply, u
     .Ok(.Text { text: decode_utf16le_field(b.view_of(), 8u64, 64u64) })
 }
 
-pub fn mci_run_immediate_wave(mut state: WinmmExtState, mut dev: MciDevice, op: MciOperation) -> Result<MciReply, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn mci_run_immediate_wave(mut state: WinmmExtState, mut dev: MciDevice, op: MciOperation) -> Result<MciReply, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     let res: Result<MciReply, u32> = match std.mem.take(mut dev.wave) {
         .None => .Err(MCI_INVALID_ID)
         .Some(w_raw) => {
@@ -677,7 +677,7 @@ pub fn mci_run_op(
     op: MciOperation,
     wait: bool,
     callback: Option<u64>,
-) -> Result<MciReply, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+) -> Result<MciReply, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     if id == MCI_ALL { return .Err(MCI_CANNOT_USE_ALL) }
     let owner = WinmmExtHost.current_thread_id()
     let .Some(idx) = mci_find_idx(state, id) else { return .Err(MCI_INVALID_ID) }
@@ -875,7 +875,7 @@ pub fn mci_infer_type(move o: MciOpen, text: bool) -> MciOpen needs { WinmmExtHo
     move o
 }
 
-priv fn mci_prepare_wave(mut state: WinmmExtState, o: MciOpen, text: bool, check_dup: bool) -> Result<MciDevice, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+priv fn mci_prepare_wave(mut state: WinmmExtState, o: MciOpen, text: bool, check_dup: bool) -> Result<MciDevice, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     if o.element_id.is_some() { return .Err(MCI_BAD_KEYWORD) }
     let file = match o.file { .Some(f) => f.clone(), .None => "" }
     if o.kind is .Some(k) {
@@ -925,7 +925,7 @@ priv fn mci_open_device(
     auto_close: bool,
     common: u32,
     callback: Option<u64>,
-) -> Result<MciReply, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+) -> Result<MciReply, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     let o = mci_infer_type(move open_in, text)
     if !auto_close {
         if o.kind is .Some(k) {
@@ -957,7 +957,7 @@ pub fn mci_close_device(
     id: u32,
     common: u32,
     callback: Option<u64>,
-) -> Result<MciReply, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+) -> Result<MciReply, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     let owner = WinmmExtHost.current_thread_id()
     if id != MCI_ALL {
         let .Some(idx) = mci_find_idx(state, id) else { return .Err(MCI_INVALID_ID) }
@@ -1102,22 +1102,22 @@ pub fn mci_sysinfo(state: WinmmExtState, id: u32, kind: u32, flags: u32, number:
 
 // --- Public binary MCI exports ---
 
-pub fn mci_get_device_id_a(state: WinmmExtState, name_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn mci_get_device_id_a(state: WinmmExtState, name_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     let .Ok(name) = mci_enc_read(name_va, false) else { return 0u32 }
     mci_by_name(state, name)
 }
 
-pub fn mci_get_device_id_w(state: WinmmExtState, name_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn mci_get_device_id_w(state: WinmmExtState, name_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     let .Ok(name) = mci_enc_read(name_va, true) else { return 0u32 }
     mci_by_name(state, name)
 }
 
-pub fn mci_get_device_id_from_element_id_a(state: WinmmExtState, element: u32, kind_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn mci_get_device_id_from_element_id_a(state: WinmmExtState, element: u32, kind_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     let .Ok(name) = mci_enc_read(kind_va, false) else { return 0u32 }
     mci_inst_by_element(state, element, name)
 }
 
-pub fn mci_get_device_id_from_element_id_w(state: WinmmExtState, element: u32, kind_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn mci_get_device_id_from_element_id_w(state: WinmmExtState, element: u32, kind_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     let .Ok(name) = mci_enc_read(kind_va, true) else { return 0u32 }
     mci_inst_by_element(state, element, name)
 }
@@ -1153,7 +1153,7 @@ priv fn mci_send_command_inner(
     flags_in: u64,
     param: u64,
     wide: bool,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     let id = if (raw_id & 0xFFFFu32) == 0xFFFFu32 { MCI_ALL } else { raw_id }
     let notify = (flags_in & MCI_F_NOTIFY.to_u64()) != 0u64
     let wait = (flags_in & MCI_F_WAIT.to_u64()) != 0u64
@@ -1231,14 +1231,14 @@ priv fn mci_send_command_inner(
     .Ok(())
 }
 
-pub fn mci_send_command_a(mut state: WinmmExtState, id: u32, msg: u32, flags: u64, param: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn mci_send_command_a(mut state: WinmmExtState, id: u32, msg: u32, flags: u64, param: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     match mci_send_command_inner(mut state, id, msg, flags, param, false) {
         .Ok(()) => 0u32
         .Err(e) => e
     }
 }
 
-pub fn mci_send_command_w(mut state: WinmmExtState, id: u32, msg: u32, flags: u64, param: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn mci_send_command_w(mut state: WinmmExtState, id: u32, msg: u32, flags: u64, param: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     match mci_send_command_inner(mut state, id, msg, flags, param, true) {
         .Ok(()) => 0u32
         .Err(e) => e

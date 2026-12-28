@@ -26,7 +26,7 @@ pub enum Gaming2UnlockedResult {
 priv fn ni_dispatch_outputs_unlocked(
     handle: u64,
     outputs: [NiOutput2],
-) needs { port_guest_mem.GuestMemSys, Gaming2Host, Gaming2StateLease } {
+) needs { port_guest_mem.GuestMemSys, Gaming2Host, Gaming2StateLease, win32_rt_base.GuestIo } {
     for i in 0u64..outputs.len() {
         let .Some(st) = Gaming2StateLease.take() else { return }
         let cb_opt: Option<NiCallback> = if st.ninput.contexts.get_view(handle) is .Some(v) {
@@ -67,7 +67,8 @@ priv fn ni_run_unlocked(
     id: u32,
     a: Win64Args,
 ) -> Gaming2UnlockedResult needs {
-    port_guest_mem.GuestMemSys, Gaming2Host, Gaming2StateLease
+    port_guest_mem.GuestMemSys, Gaming2Host, Gaming2StateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Gaming2StateLease.take() else { return .StateUnavailable }
     if st.destroyed {
@@ -94,12 +95,24 @@ priv fn ni_run_unlocked(
     }
 }
 
-/// Dispatch callback-invoking `win32_t3_gaming_2` tokens with `Gaming2StateLease`.
+/// Dispatch callback-invoking `win32_t3_gaming_2` tokens with `Gaming2StateLease` under `GuestIo.Direct`.
 pub fn try_dispatch_unlocked(
     va: u64,
     a: Win64Args,
 ) -> Gaming2UnlockedResult needs {
     port_guest_mem.GuestMemSys, Gaming2Host, Gaming2StateLease
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
+    }
+}
+
+/// Dispatch callback-invoking `win32_t3_gaming_2` tokens with `Gaming2StateLease` and `GuestIo`.
+pub fn try_dispatch_unlocked_io(
+    va: u64,
+    a: Win64Args,
+) -> Gaming2UnlockedResult needs {
+    port_guest_mem.GuestMemSys, Gaming2Host, Gaming2StateLease, win32_rt_base.GuestIo
 } {
     let .Some(id) = export_id_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va) else {
         return .Fallback

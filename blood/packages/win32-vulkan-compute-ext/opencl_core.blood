@@ -15,7 +15,7 @@ priv fn cl_get_platform_ids(
     num_entries: u32,
     platforms_va: u64,
     num_platforms_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if (num_entries == 0u32 && platforms_va != 0u64)
         || (platforms_va == 0u64 && num_platforms_va == 0u64)
     {
@@ -34,7 +34,7 @@ priv fn cl_get_platform_info(
     param_size: u64,
     param_va: u64,
     size_ret_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if platform != 0u64 && platform != CL_CPU_PLATFORM_ID {
         return CL_INVALID_PLATFORM
     }
@@ -55,7 +55,7 @@ priv fn cl_get_device_ids(
     num_entries: u32,
     devices_va: u64,
     num_devices_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if platform != 0u64 && platform != CL_CPU_PLATFORM_ID {
         return CL_INVALID_PLATFORM
     }
@@ -86,7 +86,7 @@ priv fn cl_get_device_info(
     param_size: u64,
     param_va: u64,
     size_ret_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost, win32_rt_base.GuestIo } {
     if device != CL_CPU_DEVICE_ID {
         return CL_INVALID_DEVICE
     }
@@ -220,7 +220,7 @@ priv fn cl_create_sub_devices(
     num: u32,
     devices_va: u64,
     count_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost, win32_rt_base.GuestIo } {
     if device == 0u64 {
         return CL_INVALID_DEVICE
     }
@@ -237,7 +237,7 @@ priv fn cl_create_sub_devices(
     let len: u64 = 1
     let terminated = for i in 1u64..4096u64 {
         let .Some(pva) = checked_elem_va(props_va, i, 8u64) else { return CL_INVALID_VALUE }
-        if !VulkanComputeExtHost.is_accessible(pva, 8u64, false) {
+        if !VulkanComputeExtHost.is_accessible(pva, 8u64, false) || !win32_rt_base.GuestIo.probe(pva, 8u64, false) {
             return CL_INVALID_VALUE
         }
         let v = rd_u64(pva)
@@ -247,7 +247,10 @@ priv fn cl_create_sub_devices(
                 let .Some(eva) = checked_elem_va(props_va, i + 1u64, 8u64) else {
                     return CL_INVALID_VALUE
                 }
-                if !VulkanComputeExtHost.is_accessible(eva, 8u64, false) || rd_u64(eva) != 0u64 {
+                if !VulkanComputeExtHost.is_accessible(eva, 8u64, false)
+                    || !win32_rt_base.GuestIo.probe(eva, 8u64, false)
+                    || rd_u64(eva) != 0u64
+                {
                     return CL_INVALID_VALUE
                 }
                 len += 1u64
@@ -315,7 +318,7 @@ priv fn cl_create_context(
     pfn_notify: u64,
     user_data: u64,
     err_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if num_devices == 0u32 || devices_va == 0u64 || (pfn_notify == 0u64 && user_data != 0u64) {
         return cl_fail_ptr(err_va, CL_INVALID_VALUE)
     }
@@ -347,7 +350,7 @@ priv fn cl_create_context_from_type(
     pfn_notify: u64,
     user_data: u64,
     err_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pfn_notify == 0u64 && user_data != 0u64 {
         return cl_fail_ptr(err_va, CL_INVALID_VALUE)
     }
@@ -401,7 +404,7 @@ priv fn cl_create_command_queue(
     device: u64,
     properties: u64,
     err_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let valid_props = CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE | CL_QUEUE_PROFILING_ENABLE
     if (properties & (std.u64.MAX ^ valid_props)) != 0u64 {
         return cl_fail_ptr(err_va, CL_INVALID_VALUE)
@@ -461,7 +464,7 @@ priv fn cl_set_command_queue_property(
     flags: u64,
     enable: u32,
     old_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(q) = cl.queues.remove(queue) else { return CL_INVALID_COMMAND_QUEUE }
     let valid = CL_QUEUE_PROFILING_ENABLE | CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE
     if (flags & (std.u64.MAX ^ valid)) != 0u64 {
@@ -544,7 +547,7 @@ priv fn cl_get_object_info(
     size: u64,
     data_va: u64,
     actual_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if handle == 0u64 {
         return cl_kind_error(kind)
     }
@@ -662,7 +665,7 @@ priv fn cl_create_program_with_source(
     strings_va: u64,
     lengths_va: u64,
     err_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if count == 0u32 || strings_va == 0u64 {
         return cl_fail_ptr(err_va, CL_INVALID_VALUE)
     }
@@ -728,7 +731,7 @@ priv fn cl_build_program(
     options_va: u64,
     pfn_notify: u64,
     user_data: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost, win32_rt_base.GuestIo } {
     if (num_devices > 0u32 && device_list_va == 0u64)
         || (num_devices == 0u32 && device_list_va != 0u64)
         || (pfn_notify == 0u64 && user_data != 0u64)
@@ -763,7 +766,7 @@ priv fn cl_get_program_build_info(
     param_size: u64,
     param_va: u64,
     size_ret_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if device != CL_CPU_DEVICE_ID {
         return CL_INVALID_DEVICE
     }
@@ -799,7 +802,7 @@ priv fn cl_create_program_with_binary(
     binaries_va: u64,
     status_va: u64,
     err_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost, win32_rt_base.GuestIo } {
     if ctx == 0u64 {
         return cl_fail_ptr(err_va, CL_INVALID_CONTEXT)
     }
@@ -849,7 +852,7 @@ priv fn cl_create_program_with_builtin_kernels(
     devices_va: u64,
     names_va: u64,
     err_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost, win32_rt_base.GuestIo } {
     if ctx == 0u64 {
         return cl_fail_ptr(err_va, CL_INVALID_CONTEXT)
     }
@@ -881,7 +884,7 @@ priv fn cl_compile_program(
     names_va: u64,
     notify: u64,
     data: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost, win32_rt_base.GuestIo } {
     if program == 0u64 {
         return CL_INVALID_PROGRAM
     }
@@ -931,7 +934,7 @@ priv fn cl_link_program(
     notify: u64,
     data: u64,
     err_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, VulkanComputeExtHost, win32_rt_base.GuestIo } {
     if ctx == 0u64 {
         return cl_fail_ptr(err_va, CL_INVALID_CONTEXT)
     }
@@ -967,7 +970,7 @@ priv fn cl_create_kernel(
     program: u64,
     name_va: u64,
     err_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if name_va == 0u64 {
         return cl_fail_ptr(err_va, CL_INVALID_VALUE)
     }

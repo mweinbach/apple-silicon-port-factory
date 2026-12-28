@@ -114,7 +114,7 @@ pub fn parse_dp_address_chunks(blob: [u8]) -> Result<Vec<DpAddrChunk>, i32> {
     .Ok(move chunks)
 }
 
-pub fn dpl_new_obj(mut st: Gaming2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn dpl_new_obj(mut st: Gaming2State) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let id = alloc_com_id(mut st)
     if id == 0u32 { return 0u64 }
     let va = com_alloc2(mut st, VT_DPL3_W_BASE, KIND_DPL3_W, VT_DPL3_A_BASE, KIND_DPL3_A, id)
@@ -131,7 +131,7 @@ pub fn dpl_new_obj(mut st: Gaming2State) -> u64 needs { port_guest_mem.GuestMemS
     va
 }
 
-pub fn dpl_qi(mut st: Gaming2State, id: u32, iid: Guid, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn dpl_qi(mut st: Gaming2State, id: u32, iid: Guid, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let is_w = iid == iid_iunknown()
         || iid == iid_idirectplay_lobby()
         || iid == iid_idirectplay_lobby2()
@@ -162,7 +162,7 @@ pub fn dpl_release(mut st: Gaming2State, id: u32) -> u32 needs { port_guest_mem.
     r
 }
 
-priv fn dpl_write_blob_result(blob: [u8], lp_address: u64, lpdw_size: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn dpl_write_blob_result(blob: [u8], lp_address: u64, lpdw_size: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let cap = (guest_rd_u32(lpdw_size) ?? 0u32).to_u64()
     let needed = blob.len()
     let _ = guest_wr_u32(lpdw_size, needed.to_u32())
@@ -176,7 +176,7 @@ priv fn dpl_create_compound_address(
     count: u32,
     lp_address: u64,
     lpdw_size: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lpdw_size == 0u64 || (count > 0u32 && elems_ptr == 0u64) { return DPERR_INVALIDPARAMS }
     let n = min_u32(count, 64u32).to_u64()
     let list: Vec<DpAddrChunk> = Vec.with_capacity(n)
@@ -205,7 +205,7 @@ priv fn dpl_enum_address(
     lp_address: u64,
     dw_size: u32,
     ctx: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host, win32_rt_base.GuestIo } {
     if cb == 0u64 || lp_address == 0u64 || dw_size == 0u32 { return DPERR_INVALIDPARAMS }
     let len = min_u32(dw_size, 1_048_576u32).to_u64()
     let .Some(blob) = guest_rd_bytes(lp_address, len) else { return DPERR_INVALIDPARAMS }
@@ -236,7 +236,7 @@ priv fn dpl_get_connection_settings(
     dst: u64,
     psz: u64,
     ansi: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if psz == 0u64 { return DPERR_INVALIDPARAMS }
     let .Some(obj) = st.dplayx.lobbies.get_view(id) else { return DPERR_INVALIDOBJECT }
     let .Some(saved) = obj.conn_settings.get_view(app_id) else { return DPERR_NOTLOBBIED }
@@ -294,7 +294,7 @@ priv fn dpl_set_connection_settings(
     app_id: u32,
     conn_ptr: u64,
     ansi: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if conn_ptr == 0u64 { return DPERR_INVALIDPARAMS }
     let c_flags = guest_rd_u32(conn_ptr + 4u64) ?? 0u32
     let lp_sd = guest_rd_u64(conn_ptr + 8u64) ?? 0u64
@@ -352,7 +352,7 @@ priv fn dpl_connect_ex(
     riid: Guid,
     out_dp: u64,
     outer: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_dp == 0u64 { return E_POINTER }
     let _ = guest_wr_u64(out_dp, 0u64)
     if outer != 0u64 { return DPERR_INVALIDPARAMS }
@@ -398,7 +398,7 @@ pub fn dispatch_dpl3_slot(
     ansi: bool,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Gaming2Host, win32_rt_base.GuestIo } {
     let kind = if ansi { KIND_DPL3_A } else { KIND_DPL3_W }
     let .Some(id) = lookup_face(st, a.rcx, kind) else {
         return match slot {

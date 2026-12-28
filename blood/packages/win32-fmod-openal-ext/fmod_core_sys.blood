@@ -19,7 +19,7 @@ pub fn create_core_system_pair(mut st: FmodOpenAlExtState) -> Option<(u64, u64)>
     .Some((sys_id, master_id))
 }
 
-priv fn read_exinfo(exinfo: u64) -> Result<Option<FmodCreateSoundExInfoHeader>, i32> needs { port_guest_mem.GuestMemSys } {
+priv fn read_exinfo(exinfo: u64) -> Result<Option<FmodCreateSoundExInfoHeader>, i32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if exinfo == 0u64 { return .Ok(.None) }
     let .Some(cbsize) = guest_rd_i32(exinfo) else { return .Err(FMOD_ERR_INVALID_PARAM) }
     if cbsize < 4 { return .Err(FMOD_ERR_INVALID_PARAM) }
@@ -70,7 +70,7 @@ pub fn fmod_system_create(
     mut st: FmodOpenAlExtState,
     system_out: u64,
     _header_version: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if system_out == 0u64 || !guest_span_ok(system_out, 8u64) {
         return FMOD_ERR_INVALID_PARAM
     }
@@ -174,7 +174,7 @@ pub fn fmod_system_get_version(
     st: FmodOpenAlExtState,
     system: u64,
     version_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, FmodOpenAlExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, FmodOpenAlExtHost, win32_rt_base.GuestIo } {
     if !st.systems.contains(system) { return FMOD_ERR_INVALID_HANDLE }
     if version_out == 0u64 || !guest_span_ok(version_out, 4u64) { return FMOD_ERR_INVALID_PARAM }
     let ver = FmodOpenAlExtHost.fmod_version_tag() ?? FMOD_VERSION
@@ -193,7 +193,7 @@ pub fn fmod_system_get_output(
     st: FmodOpenAlExtState,
     system: u64,
     output_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if output_out == 0u64 || !guest_span_ok(output_out, 4u64) { return FMOD_ERR_INVALID_PARAM }
     let .Some(sys) = st.systems.get_view(system) else { return FMOD_ERR_INVALID_HANDLE }
     let _ = guest_wr_u32(output_out, sys.output_type)
@@ -204,7 +204,7 @@ pub fn fmod_system_get_num_drivers(
     st: FmodOpenAlExtState,
     system: u64,
     numdrivers_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, FmodOpenAlExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, FmodOpenAlExtHost, win32_rt_base.GuestIo } {
     if !st.systems.contains(system) { return FMOD_ERR_INVALID_HANDLE }
     if numdrivers_out == 0u64 || !guest_span_ok(numdrivers_out, 4u64) { return FMOD_ERR_INVALID_PARAM }
     let devs = FmodOpenAlExtHost.output_devices()
@@ -222,7 +222,7 @@ pub fn fmod_system_get_driver_info(
     systemrate_out: u64,
     speakermode_out: u64,
     speakermodechannels_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, FmodOpenAlExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, FmodOpenAlExtHost, win32_rt_base.GuestIo } {
     if !st.systems.contains(system) { return FMOD_ERR_INVALID_HANDLE }
     if id < 0 { return FMOD_ERR_INVALID_PARAM }
     let devs = FmodOpenAlExtHost.output_devices()
@@ -267,7 +267,7 @@ pub fn fmod_system_get_driver(
     st: FmodOpenAlExtState,
     system: u64,
     driver_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if driver_out == 0u64 || !guest_span_ok(driver_out, 4u64) { return FMOD_ERR_INVALID_PARAM }
     let .Some(sys) = st.systems.get_view(system) else { return FMOD_ERR_INVALID_HANDLE }
     let _ = guest_wr_i32(driver_out, sys.driver_id)
@@ -278,7 +278,7 @@ pub fn fmod_system_get_master_channel_group(
     st: FmodOpenAlExtState,
     system: u64,
     group_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if group_out == 0u64 || !guest_span_ok(group_out, 8u64) { return FMOD_ERR_INVALID_PARAM }
     let .Some(sys) = st.systems.get_view(system) else { return FMOD_ERR_INVALID_HANDLE }
     let _ = guest_wr_u64(group_out, sys.master_group_id)
@@ -290,7 +290,7 @@ pub fn fmod_system_create_channel_group(
     system: u64,
     name_va: u64,
     group_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if group_out == 0u64 || !guest_span_ok(group_out, 8u64) { return FMOD_ERR_INVALID_PARAM }
     if !st.systems.contains(system) { return FMOD_ERR_INVALID_HANDLE }
     let group_name = guest_rd_cstr_opt(name_va) ?? ""
@@ -323,7 +323,7 @@ pub fn fmod_system_set_3d_listener_attributes(
     vel_va: u64,
     fwd_va: u64,
     up_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if listener < 0 { return FMOD_ERR_INVALID_PARAM }
     if !st.systems.contains(system) { return FMOD_ERR_INVALID_HANDLE }
     let p_opt: Option<Vec3> = if pos_va != 0u64 { guest_rd_vec3(pos_va) } else { .None }
@@ -360,7 +360,7 @@ pub fn fmod_system_get_3d_listener_attributes(
     vel_va: u64,
     fwd_va: u64,
     up_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if listener < 0 { return FMOD_ERR_INVALID_PARAM }
     let .Some(sys) = st.systems.get_view(system) else { return FMOD_ERR_INVALID_HANDLE }
     guest_wr_opt_vec3(pos_va, sys.listener.pos)
@@ -400,7 +400,7 @@ pub fn fmod_system_get_3d_settings(
     dopplerscale_out: u64,
     distancefactor_out: u64,
     rolloffscale_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(sys) = st.systems.get_view(system) else { return FMOD_ERR_INVALID_HANDLE }
     guest_wr_opt_f32(dopplerscale_out, sys.doppler_scale)
     guest_wr_opt_f32(distancefactor_out, sys.distance_factor)
@@ -461,7 +461,7 @@ pub fn fmod_system_create_sound(
     mode: u32,
     exinfo_va: u64,
     sound_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, FmodOpenAlExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, FmodOpenAlExtHost, win32_rt_base.GuestIo } {
     guest_wr_opt_u64(sound_out, 0u64)
     if sound_out == 0u64 || !guest_span_ok(sound_out, 8u64) { return FMOD_ERR_INVALID_PARAM }
     if !st.systems.contains(system) { return FMOD_ERR_INVALID_HANDLE }
@@ -642,7 +642,7 @@ pub fn fmod_sound_release(mut st: FmodOpenAlExtState, sound: u64) -> i32 needs {
     FMOD_OK
 }
 
-pub fn fmod_sound_get_num_sub_sounds(st: FmodOpenAlExtState, sound: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn fmod_sound_get_num_sub_sounds(st: FmodOpenAlExtState, sound: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out == 0u64 || !guest_span_ok(out, 4u64) { return FMOD_ERR_INVALID_PARAM }
     let .Some(sys_id) = st.sound_to_sys.get_cloned(sound) else { return FMOD_ERR_INVALID_HANDLE }
     let .Some(sys) = st.systems.get_view(sys_id) else { return FMOD_ERR_INVALID_HANDLE }
@@ -656,7 +656,7 @@ pub fn fmod_sound_get_sub_sound(
     sound: u64,
     index: i32,
     subsound_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_wr_opt_u64(subsound_out, 0u64)
     if subsound_out == 0u64 || index < 0 || !guest_span_ok(subsound_out, 8u64) {
         return FMOD_ERR_INVALID_PARAM
@@ -695,7 +695,7 @@ pub fn fmod_sound_get_sub_sound(
     FMOD_OK
 }
 
-pub fn fmod_sound_get_name(st: FmodOpenAlExtState, sound: u64, name_out: u64, namelen: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn fmod_sound_get_name(st: FmodOpenAlExtState, sound: u64, name_out: u64, namelen: i32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if name_out == 0u64 || namelen <= 0 { return FMOD_ERR_INVALID_PARAM }
     let .Some(sys_id) = st.sound_to_sys.get_cloned(sound) else { return FMOD_ERR_INVALID_HANDLE }
     let .Some(sys) = st.systems.get_view(sys_id) else { return FMOD_ERR_INVALID_HANDLE }
@@ -709,7 +709,7 @@ pub fn fmod_sound_get_length(
     sound: u64,
     length_out: u64,
     lengthtype: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if length_out == 0u64 || !guest_span_ok(length_out, 4u64) { return FMOD_ERR_INVALID_PARAM }
     let .Some(sys_id) = st.sound_to_sys.get_cloned(sound) else { return FMOD_ERR_INVALID_HANDLE }
     let .Some(sys) = st.systems.get_view(sys_id) else { return FMOD_ERR_INVALID_HANDLE }
@@ -738,7 +738,7 @@ pub fn fmod_sound_get_format(
     format_out: u64,
     channels_out: u64,
     bits_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(sys_id) = st.sound_to_sys.get_cloned(sound) else { return FMOD_ERR_INVALID_HANDLE }
     let .Some(sys) = st.systems.get_view(sys_id) else { return FMOD_ERR_INVALID_HANDLE }
     let .Some(s) = sys.sounds.get_view(sound) else { return FMOD_ERR_INVALID_HANDLE }
@@ -754,7 +754,7 @@ pub fn fmod_sound_get_defaults(
     sound: u64,
     freq_out: u64,
     prio_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(sys_id) = st.sound_to_sys.get_cloned(sound) else { return FMOD_ERR_INVALID_HANDLE }
     let .Some(sys) = st.systems.get_view(sys_id) else { return FMOD_ERR_INVALID_HANDLE }
     let .Some(s) = sys.sounds.get_view(sound) else { return FMOD_ERR_INVALID_HANDLE }
@@ -796,7 +796,7 @@ pub fn fmod_sound_set_mode(mut st: FmodOpenAlExtState, sound: u64, mode: u32) ->
     FMOD_OK
 }
 
-pub fn fmod_sound_get_mode(st: FmodOpenAlExtState, sound: u64, mode_out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn fmod_sound_get_mode(st: FmodOpenAlExtState, sound: u64, mode_out: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if mode_out == 0u64 || !guest_span_ok(mode_out, 4u64) { return FMOD_ERR_INVALID_PARAM }
     let .Some(sys_id) = st.sound_to_sys.get_cloned(sound) else { return FMOD_ERR_INVALID_HANDLE }
     let .Some(sys) = st.systems.get_view(sys_id) else { return FMOD_ERR_INVALID_HANDLE }
@@ -825,7 +825,7 @@ pub fn fmod_sound_set_loop_count(mut st: FmodOpenAlExtState, sound: u64, loopcou
     FMOD_OK
 }
 
-pub fn fmod_sound_get_loop_count(st: FmodOpenAlExtState, sound: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn fmod_sound_get_loop_count(st: FmodOpenAlExtState, sound: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out == 0u64 || !guest_span_ok(out, 4u64) { return FMOD_ERR_INVALID_PARAM }
     let .Some(sys_id) = st.sound_to_sys.get_cloned(sound) else { return FMOD_ERR_INVALID_HANDLE }
     let .Some(sys) = st.systems.get_view(sys_id) else { return FMOD_ERR_INVALID_HANDLE }
@@ -856,7 +856,7 @@ pub fn fmod_sound_get_3d_min_max_distance(
     sound: u64,
     min_out: u64,
     max_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(sys_id) = st.sound_to_sys.get_cloned(sound) else { return FMOD_ERR_INVALID_HANDLE }
     let .Some(sys) = st.systems.get_view(sys_id) else { return FMOD_ERR_INVALID_HANDLE }
     let .Some(s) = sys.sounds.get_view(sound) else { return FMOD_ERR_INVALID_HANDLE }
@@ -874,7 +874,7 @@ pub fn fmod_sound_lock(
     ptr2_out: u64,
     len1_out: u64,
     len2_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ptr1_out == 0u64 || len1_out == 0u64 || !guest_span_ok(ptr1_out, 8u64) || !guest_span_ok(len1_out, 4u64) {
         return FMOD_ERR_INVALID_PARAM
     }
@@ -903,7 +903,7 @@ pub fn fmod_sound_lock(
         st.systems.insert(sys_id, move sys)
         return FMOD_ERR_MEMORY
     }
-    let _ = (try port_guest_mem.write_from(lock_va, s.raw_pcm.view_of())).is_ok()
+    let _ = win32_rt_base.write_bytes_io(lock_va, s.raw_pcm.view_of())
     s.locked = true
     s.lock_va = lock_va
     s.lock_len = total
@@ -931,7 +931,7 @@ pub fn fmod_sound_unlock(
     _ptr2: u64,
     len1: u32,
     len2: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(sys_id) = st.sound_to_sys.get_cloned(sound) else { return FMOD_ERR_INVALID_HANDLE }
     let .Some(sys) = st.systems.remove(sys_id) else { return FMOD_ERR_INVALID_HANDLE }
     let .Some(s) = sys.sounds.remove(sound) else {
@@ -951,7 +951,7 @@ pub fn fmod_sound_unlock(
     let lock_va = s.lock_va
     let lock_len = s.lock_len
     if lock_va != 0u64 && lock_len == s.raw_pcm.len() {
-        let _ = (try port_guest_mem.read_into(lock_va, mut s.raw_pcm.view_of_mut())).is_ok()
+        let _ = win32_rt_base.GuestIo.read_into(lock_va, mut s.raw_pcm.view_of_mut())
     }
     s.locked = false
     s.lock_va = 0u64

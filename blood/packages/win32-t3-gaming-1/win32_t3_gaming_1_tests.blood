@@ -47,7 +47,7 @@ priv fn scratch_alloc(mut s: Scratch, n: u64, align: u64) -> u64 {
     s.base + off
 }
 
-priv fn scratch_guid(mut s: Scratch, g: Guid) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn scratch_guid(mut s: Scratch, g: Guid) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = scratch_alloc(mut s, 16u64, 1u64)
     write_guid(p, g)
     p
@@ -518,7 +518,7 @@ test "register_exports preserves concrete entries, upgrades stubs/forwards, back
 // ---------------------------------------------------------------------------
 
 test "state lifecycle, sealed vtable page, and fail-closed Unavailable host" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         assert (try Gaming1State.with_dispatch_base(0u64, 16u64)) is .Err(.NullDispatchBase)
         assert (try Gaming1State.with_dispatch_base(DISPATCH_BASE, 0u64)) is .Err(.ZeroDispatchStride)
         assert (try Gaming1State.with_dispatch_base(std.u64.MAX, 16u64)) is .Err(.DispatchOverflow)
@@ -584,7 +584,7 @@ test "state lifecycle, sealed vtable page, and fail-closed Unavailable host" {
 // ---------------------------------------------------------------------------
 
 test "directmanipulation lifecycle, dual interfaces, callbacks, and 4 XMM f32 slots" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let sc = scratch_new(8u64)
         defer scratch_free(mut sc)
         let sh = std.sync.Shared.new_mutex(mock_new())
@@ -692,7 +692,7 @@ test "directmanipulation lifecycle, dual interfaces, callbacks, and 4 XMM f32 sl
 // ---------------------------------------------------------------------------
 
 test "DirectPlay8, dpnhupnp, and dpwsockx end-to-end" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let sc = scratch_new(8u64)
         defer scratch_free(mut sc)
         let sh = std.sync.Shared.new_mutex(mock_new())
@@ -803,7 +803,7 @@ test "DirectPlay8, dpnhupnp, and dpwsockx end-to-end" {
 // ---------------------------------------------------------------------------
 
 test "gameux, rtscom, and xinput extensions end-to-end" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let sc = scratch_new(8u64)
         defer scratch_free(mut sc)
         let sh = std.sync.Shared.new_mutex(mock_new())
@@ -993,7 +993,7 @@ test "hid_usb helpers and hid_scale_phys_to_logical rounding" {
 }
 
 test "HidD_* and HidP_* end-to-end incl. raw preparsed, aliasing, and i8042" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let sc = scratch_new(8u64)
         defer scratch_free(mut sc)
         let pre_bad = scratch_alloc(mut sc, 16u64, 16u64)

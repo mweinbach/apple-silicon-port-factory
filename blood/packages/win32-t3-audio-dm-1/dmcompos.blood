@@ -15,7 +15,7 @@ pub fn dm_create_chordmap_qi(
     mut st: AudioDm1State,
     iid: Guid,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host, win32_rt_base.GuestIo } {
     let .Some((id, _)) = com_alloc_obj(
         mut st,
         OBJ_DM_CHORDMAP,
@@ -41,7 +41,7 @@ priv fn dm_create_composer_qi(
     mut st: AudioDm1State,
     iid: Guid,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host, win32_rt_base.GuestIo } {
     let .Some((id, _)) = com_alloc_obj(mut st, OBJ_DM_COMPOSER, [VTBL_IDX_DM_COMPOSER]) else {
         return E_OUTOFMEMORY
     }
@@ -56,7 +56,7 @@ pub fn dmcompos_dll_get_class_object(
     rclsid_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     write_null_out(ppv_va)
     let .Some(clsid) = guest_rd_guid(rclsid_va) else { return CLASS_E_CLASSNOTAVAILABLE }
@@ -78,6 +78,17 @@ pub fn dmcompos_create_instance(
     iid: Guid,
     ppv_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dmcompos_create_instance_io(mut st, clsid, iid, ppv_va)
+    }
+}
+
+pub fn dmcompos_create_instance_io(
+    mut st: AudioDm1State,
+    clsid: Guid,
+    iid: Guid,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host, win32_rt_base.GuestIo } {
     if clsid == CLSID_DIRECTMUSICCOMPOSER {
         dm_create_composer_qi(mut st, iid, ppv_va)
     } else if clsid == CLSID_DIRECTMUSICCHORDMAP {
@@ -91,7 +102,7 @@ pub fn dmcompos_create_instance(
     }
 }
 
-priv fn host_write_segment(pp_seg_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+priv fn host_write_segment(pp_seg_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host, win32_rt_base.GuestIo } {
     if pp_seg_va == 0u64 { return E_POINTER }
     write_null_out(pp_seg_va)
     match AudioDm1Host.dm_create_segment(IID_IDIRECTMUSICSEGMENT) {
@@ -109,7 +120,7 @@ pub fn dispatch_dm_composer(
     mut st: AudioDm1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host, win32_rt_base.GuestIo } {
     match slot {
         0u64 => hr_to_rax(com_qi_va(mut st, a.rcx, a.rdx, a.r8))
         1u64 => com_add_ref_va(mut st, a.rcx).to_u64()
@@ -167,7 +178,7 @@ pub fn dispatch_dm_chordmap(
     mut st: AudioDm1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host, win32_rt_base.GuestIo } {
     match slot {
         0u64 => hr_to_rax(com_qi_va(mut st, a.rcx, a.rdx, a.r8))
         1u64 => com_add_ref_va(mut st, a.rcx).to_u64()

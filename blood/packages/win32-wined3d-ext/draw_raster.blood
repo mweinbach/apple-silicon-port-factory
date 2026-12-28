@@ -61,7 +61,7 @@ priv struct CpuPlane {
     pixels: Vec<u8>
 }
 
-priv fn plane_open(view: ViewInfo) -> Result<CpuPlane, i32> needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+priv fn plane_open(view: ViewInfo) -> Result<CpuPlane, i32> needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     let r = Wined3dExtHost.res_info(view.resource)
     if !r.valid { return .Err(HR_INVALID) }
     let sub = Wined3dExtHost.res_sub_info(view.resource, view.sub)
@@ -99,7 +99,7 @@ priv fn plane_open(view: ViewInfo) -> Result<CpuPlane, i32> needs { port_guest_m
     })
 }
 
-priv fn plane_finish(p: CpuPlane) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+priv fn plane_finish(p: CpuPlane) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     let r = Wined3dExtHost.res_info(p.view.resource)
     if !r.valid { return .Err(HR_INVALID) }
     let .Some(rfl) = format_layout(r.format) else { return .Err(HR_INVALID) }
@@ -134,7 +134,7 @@ priv struct DepthStage {
     is_float: bool
 }
 
-priv fn depth_open(view: ViewInfo, mut state: [u32; 14], reference: u32) -> Result<DepthStage, i32> needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+priv fn depth_open(view: ViewInfo, mut state: [u32; 14], reference: u32) -> Result<DepthStage, i32> needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     let dl = match depth_layout(view.format) {
         .Ok(v) => v
         .Err(hr) => return .Err(hr)
@@ -286,7 +286,7 @@ priv fn find_rt0(rts: [HostViewBinding]) -> Option<ViewInfo> {
     .None
 }
 
-priv fn fragments_new(p: HostPipelineSnapshot) -> Result<Fragments, i32> needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+priv fn fragments_new(p: HostPipelineSnapshot) -> Result<Fragments, i32> needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     let .Some(rt_view) = find_rt0(p.rts) else { return .Err(HR_INVALID) }
     let .Some(codec) = codec_new(rt_view.format) else { return .Err(HR_NOT_AVAILABLE) }
     let target = match plane_open(rt_view) {
@@ -432,7 +432,7 @@ priv fn frag_pixel(
     tb_to_bytes(mut f.target.pixels.items.slice_mut(0u64, plen), off, f.codec.size, out)
 }
 
-priv fn fragments_finish(move f: Fragments, device: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+priv fn fragments_finish(move f: Fragments, device: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     if f.depth is .Some(d) {
         if plane_finish(d.plane) is .Err(hr) { return .Err(hr) }
     }
@@ -694,7 +694,7 @@ priv fn draw_indices(
     base: i32,
     start: u32,
     count: u32,
-) -> Result<Vec<u32>, i32> needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) -> Result<Vec<u32>, i32> needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     let .Some(end) = checked_add32(start, count) else { return .Err(HR_INVALID) }
     if !has_base {
         let out: Vec<u32> = Vec.with_capacity(count.to_u64())
@@ -725,7 +725,7 @@ priv fn draw_indices(
     .Ok(out)
 }
 
-priv fn execute_draw_cmd(st: Wined3dExtState, op: DrawCmdOp) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+priv fn execute_draw_cmd(st: Wined3dExtState, op: DrawCmdOp) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     let has_base = op.has_base
     let base = op.base
     let start = op.start
@@ -883,7 +883,7 @@ priv fn draw_submit(
     ind_buffer: u64,
     ind_offset: u32,
     ind_indexed: bool,
-) needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     let info = Wined3dExtHost.ctx_info(ctx)
     if !info.valid || !Wined3dExtHost.is_device(info.device) {
         if indirect && ind_buffer != 0u64 { let _ = Wined3dExtHost.obj_release(OBJ_RESOURCE, ind_buffer) }
@@ -917,7 +917,7 @@ priv fn wined3d_device_context_draw_impl(
     count: u32,
     _first_instance: u32,
     instances: u32,
-) needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     draw_submit(mut st, ctx, false, false, 0i32, start, count, max_u32(instances, 1u32), 0u64, 0u32, false)
 }
 
@@ -929,7 +929,7 @@ priv fn wined3d_device_context_draw_indexed_impl(
     count: u32,
     _first_instance: u32,
     instances: u32,
-) needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     draw_submit(mut st, ctx, false, true, base, start, count, max_u32(instances, 1u32), 0u64, 0u32, false)
 }
 
@@ -939,7 +939,7 @@ priv fn wined3d_device_context_draw_indirect_impl(
     buffer: u64,
     offset: u32,
     indexed: u8,
-) needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     if Wined3dExtHost.obj_retain(OBJ_RESOURCE, buffer) == 0u32 { return }
     draw_submit(mut st, ctx, true, false, 0i32, 0u32, 0u32, 0u32, buffer, offset, indexed != 0u8)
 }

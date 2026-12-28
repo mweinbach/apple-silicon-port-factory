@@ -149,7 +149,7 @@ pub fn mixer_wave_count() -> u32 needs { WinmmExtHost } {
     wave_out_get_num_devs() + wave_in_get_num_devs()
 }
 
-pub fn mixer_get_num_devs(mut state: WinmmExtState) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn mixer_get_num_devs(mut state: WinmmExtState) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     mixer_wave_count() + ll_mixer_count(mut state)
 }
 
@@ -159,7 +159,7 @@ pub fn mixer_message(
     msg: u32,
     p1: u64,
     p2: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     ll_mixer_message(mut state, id, msg, p1, p2)
 }
 
@@ -169,7 +169,7 @@ priv fn mixer_caps_impl(
     dst: u64,
     size: u32,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     if dst == 0u64 {
         return MMSYSERR_INVALPARAM
     }
@@ -182,11 +182,11 @@ priv fn mixer_caps_impl(
     mm_copy_caps(dst, size, bytes.view_of(), tail + 8u64)
 }
 
-pub fn mixer_get_dev_caps_a(mut state: WinmmExtState, id: u64, dst: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn mixer_get_dev_caps_a(mut state: WinmmExtState, id: u64, dst: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     mixer_caps_impl(mut state, id, dst, size, false)
 }
 
-pub fn mixer_get_dev_caps_w(mut state: WinmmExtState, id: u64, dst: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn mixer_get_dev_caps_w(mut state: WinmmExtState, id: u64, dst: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     mixer_caps_impl(mut state, id, dst, size, true)
 }
 
@@ -197,7 +197,7 @@ pub fn mixer_open(
     callback_va: u64,
     instance: u64,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     if !mm_writable(out_va, 8u64) {
         return MMSYSERR_INVALPARAM
     }
@@ -242,7 +242,7 @@ pub fn mixer_get_id(
     object: u64,
     dst: u64,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     if !mm_writable(dst, 4u64) {
         return MMSYSERR_INVALPARAM
     }
@@ -256,7 +256,7 @@ pub fn mixer_get_id(
     MMSYSERR_NOERROR
 }
 
-priv fn mixer_check_struct(ptr: u64, size: u64, write: bool) -> bool needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+priv fn mixer_check_struct(ptr: u64, size: u64, write: bool) -> bool needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     if !mm_accessible(ptr, 4u64, false) {
         return false
     }
@@ -308,7 +308,7 @@ priv fn mixer_line_impl(
     dst: u64,
     flags: u32,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     let width = if wide { 2u64 } else { 1u64 }
     let target = 44u64 + 80u64 * width
     let size = target + 16u64 + 32u64 * width
@@ -383,11 +383,11 @@ priv fn mixer_line_impl(
     MMSYSERR_NOERROR
 }
 
-pub fn mixer_get_line_info_a(mut state: WinmmExtState, object: u64, line: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn mixer_get_line_info_a(mut state: WinmmExtState, object: u64, line: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     mixer_line_impl(mut state, object, line, flags, false)
 }
 
-pub fn mixer_get_line_info_w(mut state: WinmmExtState, object: u64, line: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn mixer_get_line_info_w(mut state: WinmmExtState, object: u64, line: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     mixer_line_impl(mut state, object, line, flags, true)
 }
 
@@ -397,7 +397,7 @@ priv fn mixer_controls_impl(
     ptr: u64,
     flags: u32,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     let query = flags & 0xFu32
     if (flags & ((MIXER_OBJECT_MASK | 0xFu32) ^ std.u32.MAX)) != 0u32 || query > 2u32 {
         return MMSYSERR_INVALFLAG
@@ -467,11 +467,11 @@ priv fn mixer_controls_impl(
     MMSYSERR_NOERROR
 }
 
-pub fn mixer_get_line_controls_a(mut state: WinmmExtState, object: u64, ptr: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn mixer_get_line_controls_a(mut state: WinmmExtState, object: u64, ptr: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     mixer_controls_impl(mut state, object, ptr, flags, false)
 }
 
-pub fn mixer_get_line_controls_w(mut state: WinmmExtState, object: u64, ptr: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn mixer_get_line_controls_w(mut state: WinmmExtState, object: u64, ptr: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     mixer_controls_impl(mut state, object, ptr, flags, true)
 }
 
@@ -502,7 +502,7 @@ priv fn mixer_details_impl(
     flags: u32,
     set: bool,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     if (flags & ((MIXER_OBJECT_MASK | 0xFu32) ^ std.u32.MAX)) != 0u32 || (flags & 0xFu32) > 1u32 {
         return MMSYSERR_INVALFLAG
     }
@@ -556,14 +556,14 @@ priv fn mixer_details_impl(
     MMSYSERR_NOERROR
 }
 
-pub fn mixer_get_control_details_a(mut state: WinmmExtState, object: u64, ptr: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn mixer_get_control_details_a(mut state: WinmmExtState, object: u64, ptr: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     mixer_details_impl(mut state, object, ptr, flags, false, false)
 }
 
-pub fn mixer_get_control_details_w(mut state: WinmmExtState, object: u64, ptr: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn mixer_get_control_details_w(mut state: WinmmExtState, object: u64, ptr: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     mixer_details_impl(mut state, object, ptr, flags, false, true)
 }
 
-pub fn mixer_set_control_details(mut state: WinmmExtState, object: u64, ptr: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn mixer_set_control_details(mut state: WinmmExtState, object: u64, ptr: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     mixer_details_impl(mut state, object, ptr, flags, true, true)
 }

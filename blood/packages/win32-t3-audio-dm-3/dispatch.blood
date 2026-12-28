@@ -252,15 +252,15 @@ priv fn dispatch_export_id(
     mut st: AudioDm3State,
     id: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
     match id {
         // dmband.dll
         0u64 => hr_to_rax(S_FALSE)
-        1u64 => hr_to_rax(dmband_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8))
+        1u64 => hr_to_rax(dmband_dll_get_class_object_io(mut st, a.rcx, a.rdx, a.r8))
         2u64 | 3u64 => hr_to_rax(S_OK)
         // dmusic.dll
         4u64 => hr_to_rax(S_FALSE)
-        5u64 => hr_to_rax(dmusic_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8))
+        5u64 => hr_to_rax(dmusic_dll_get_class_object_io(mut st, a.rcx, a.rdx, a.r8))
         6u64 | 7u64 => hr_to_rax(S_OK)
         // dsdmo.dll
         8u64 => hr_to_rax(dsdmo_dll_can_unload_now(st))
@@ -269,7 +269,7 @@ priv fn dispatch_export_id(
         11u64 => hr_to_rax(dsdmo_dll_unregister_server())
         // dswave.dll
         12u64 => hr_to_rax(S_FALSE)
-        13u64 => hr_to_rax(dswave_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8))
+        13u64 => hr_to_rax(dswave_dll_get_class_object_io(mut st, a.rcx, a.rdx, a.r8))
         14u64 | 15u64 => hr_to_rax(S_OK)
         // hrtfapo.dll
         16u64 => hr_to_rax(hrtf_create_apo_with_dataset(mut st, a.rcx, 0u32, a.rdx))
@@ -312,7 +312,7 @@ pub fn dispatch_com_vtable(
     iface: u32,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
     if st.destroyed { return hr_to_rax(E_INVALIDARG) }
     match iface {
         VT_DM_CF => dispatch_dm_cf_slot(mut st, slot, a)
@@ -349,13 +349,23 @@ pub fn dispatch_com_vtable(
     }
 }
 
+pub fn dispatch_by_id_with_host_io(
+    mut st: AudioDm3State,
+    id: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
+    if st.destroyed || id >= EXPORT_COUNT { return .None }
+    .Some(dispatch_export_id(mut st, id, a))
+}
+
 pub fn dispatch_by_id_with_host(
     mut st: AudioDm3State,
     id: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
-    if st.destroyed || id >= EXPORT_COUNT { return .None }
-    .Some(dispatch_export_id(mut st, id, a))
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut st, id, a)
+    }
 }
 
 pub fn dispatch_by_id(
@@ -368,13 +378,13 @@ pub fn dispatch_by_id(
     }
 }
 
-pub fn dispatch_va_at_with_host(
+pub fn dispatch_va_at_with_host_io(
     mut st: AudioDm3State,
     base: u64,
     stride: u64,
     va: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
     if st.destroyed { return .None }
     if export_id_from_va_at(base, stride, va) is .Some(id) {
         return .Some(dispatch_export_id(mut st, id, a))
@@ -383,6 +393,18 @@ pub fn dispatch_va_at_with_host(
         return .Some(dispatch_com_vtable(mut st, target.iface, target.slot, a))
     }
     .None
+}
+
+pub fn dispatch_va_at_with_host(
+    mut st: AudioDm3State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut st, base, stride, va, a)
+    }
 }
 
 pub fn dispatch_va_at(
@@ -397,12 +419,22 @@ pub fn dispatch_va_at(
     }
 }
 
+pub fn dispatch_va_with_host_io(
+    mut st: AudioDm3State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, AudioDm3Host, win32_rt_base.GuestIo } {
+    dispatch_va_at_with_host_io(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
 pub fn dispatch_va_with_host(
     mut st: AudioDm3State,
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
-    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut st, va, a)
+    }
 }
 
 pub fn dispatch_va(

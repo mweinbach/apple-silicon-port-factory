@@ -148,7 +148,7 @@ priv fn cuda_state_destroy(mut cuda: CudaState) needs { port_guest_mem.GuestMemS
 priv fn cuda_intern_cstr(
     mut cuda: CudaState,
     text: str,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = std.bytes.of_str(text)
     let .Some(need) = checked_add(raw.len(), 1u64) else { return .None }
     if cuda.cur_va == 0u64 || (cuda.cur_len - cuda.cur_used) < need {
@@ -440,7 +440,7 @@ priv fn cu_get_error_text(
     error: u32,
     p_str_va: u64,
     want_desc: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if p_str_va == 0u64 {
         return CUDA_ERROR_INVALID_VALUE
     }
@@ -476,7 +476,7 @@ priv fn cu_get_proc_address(
     stride: u64,
     symbol_va: u64,
     pfn_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pfn_va == 0u64 {
         return CUDA_ERROR_INVALID_VALUE
     }
@@ -509,7 +509,7 @@ priv fn dispatch_nvcuda(
     stride: u64,
     local_id: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let rc: u32 = match local_id {
         0u32 => { wr_opt_u64(a.rcx, 0u64); CUDA_ERROR_NO_DEVICE } // cuCtxCreate_v2
         1u32 => CUDA_SUCCESS // cuCtxDestroy_v2
@@ -530,7 +530,7 @@ priv fn dispatch_nvcuda(
         }
         10u32 => { // cuDeviceGetLuid
             if a.rcx != 0u64 {
-                let _ = (try port_guest_mem.zero(a.rcx, 8u64)).is_ok()
+                let _ = win32_rt_base.zero_io(a.rcx, 8u64)
             }
             wr_opt_u32(a.rdx, 0u32)
             CUDA_ERROR_NO_DEVICE

@@ -51,7 +51,7 @@ priv fn create_nathelp_instance(
     mut state: Gaming1State,
     p_iid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return DPNHERR_INVALIDPOINTER }
     write_null_out(ppv)
     let .Some(iid) = read_guid_opt(p_iid) else { return DPNHERR_INVALIDPOINTER }
@@ -82,7 +82,7 @@ priv fn op_dpnh_dll_get_class_object(
     rclsid: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(clsid) = read_guid_opt(rclsid) else { return E_INVALIDARG }
@@ -95,7 +95,7 @@ priv fn nathelp_qi(
     this_va: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(id) = lookup_obj_id(state, this_va, KIND_DPNH) else { return DPNHERR_INVALIDOBJECT }
@@ -170,7 +170,7 @@ priv fn nathelp_get_caps(
     this_va: u64,
     p_caps: u64,
     dw_flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_obj_id(state, this_va, KIND_DPNH) else { return DPNHERR_INVALIDOBJECT }
     if p_caps == 0u64 || !can_access(p_caps, DPNH_CAPS_SIZE.to_u64(), true) { return DPNHERR_INVALIDPOINTER }
     if (dw_flags & (DPNHGETCAPS_UPDATESERVERSTATUS ^ 0xFFFF_FFFFu32)) != 0u32 { return DPNHERR_INVALIDFLAGS }
@@ -205,7 +205,7 @@ priv fn nathelp_register_ports(
     lease_time: u32,
     ph_registered: u64,
     dw_flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_obj_id(state, this_va, KIND_DPNH) else { return DPNHERR_INVALIDOBJECT }
     if local_addrs == 0u64 || ph_registered == 0u64 { return DPNHERR_INVALIDPOINTER }
     let allowed = DPNHREGISTERPORTS_TCP | DPNHREGISTERPORTS_FIXEDPORTS | DPNHREGISTERPORTS_SHAREDPORTS
@@ -243,7 +243,7 @@ priv fn nathelp_get_registered_addresses(
     addr_flags_ptr: u64,
     remaining_ptr: u64,
     dw_flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_obj_id(state, this_va, KIND_DPNH) else { return DPNHERR_INVALIDOBJECT }
     if h_registered_ptr == 0u64 || addr_size_ptr == 0u64 { return DPNHERR_INVALIDPOINTER }
     if (dw_flags & (DPNHGETREGISTEREDADDRESSES_LOCALFIREWALLREMAPONLY ^ 0xFFFF_FFFFu32)) != 0u32 { return DPNHERR_INVALIDFLAGS }
@@ -367,7 +367,7 @@ priv fn dispatch_dpnh(
     mut state: Gaming1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     match slot {
         0u64 => hr_ret(nathelp_qi(mut state, a.rcx, a.rdx, a.r8))
         1u64 => nathelp_add_ref(mut state, a.rcx).to_u64()

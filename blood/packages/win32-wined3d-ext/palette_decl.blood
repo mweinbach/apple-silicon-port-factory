@@ -23,7 +23,7 @@ priv fn palette_transfer(
     count: u32,
     ptr: u64,
     set: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     let indexed = (p.flags & 1u32) != 0u32
     let stride = if indexed { 1u64 } else { 4u64 }
     if start > p.count || count > p.count - start || !valid(ptr, count.to_u64() * stride, !set) {
@@ -71,7 +71,7 @@ priv fn wined3d_palette_create_impl(
     count: u32,
     entries: u64,
     dst: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     if !Wined3dExtHost.is_device(dev) || count > 256u32 || !valid_out(dst, 8u64) {
         return HR_INVALID
     }
@@ -124,7 +124,7 @@ priv fn wined3d_palette_get_entries_impl(
     start: u32,
     count: u32,
     dst: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     if flags != 0u32 { return HR_INVALID }
     let .Some(p) = st.palettes.remove(palette) else { return HR_INVALID }
     let hr = palette_transfer(mut p, start, count, dst, false)
@@ -139,7 +139,7 @@ priv fn wined3d_palette_set_entries_impl(
     start: u32,
     count: u32,
     src: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     let .Some(p) = st.palettes.remove(palette) else { return HR_INVALID }
     let hr = palette_transfer(mut p, start, count, src, true)
     st.palettes.insert(palette, move p)
@@ -150,7 +150,7 @@ priv fn wined3d_palette_apply_to_dc_impl(
     mut st: Wined3dExtState,
     palette: u64,
     dc: u64,
-) needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     let .Some(p) = st.palettes.get_view(palette) else { return }
     let buf = vec_zero_u8(1024u64)
     for i in 0u64..256u64 {
@@ -272,7 +272,7 @@ priv fn decl_create_from_vec(
     parent: u64,
     ops: u64,
     dst: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     if !Wined3dExtHost.is_device(device) || !valid_out(dst, 8u64) {
         return HR_INVALID
     }
@@ -322,7 +322,7 @@ priv fn wined3d_vertex_declaration_create_impl(
     parent: u64,
     ops: u64,
     dst: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     if count > 256u32 { return E_INVALIDARG }
     let .Some(total) = checked_mul64(count.to_u64(), 28u64) else { return E_INVALIDARG }
     if !valid(elements, total, false) { return E_INVALIDARG }
@@ -346,7 +346,7 @@ priv fn wined3d_vertex_declaration_create_from_fvf_impl(
     parent: u64,
     ops: u64,
     dst: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost, win32_rt_base.GuestIo } {
     let .Some(items) = fvf_elements(fvf) else { return E_INVALIDARG }
     decl_create_from_vec(mut st, device, move items, 0u64, parent, ops, dst)
 }

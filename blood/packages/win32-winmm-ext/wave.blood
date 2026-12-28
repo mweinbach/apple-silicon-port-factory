@@ -122,7 +122,7 @@ priv fn wave_port_position(p: WavePort) -> u64 needs { WinmmExtHost } {
     }
 }
 
-priv fn wave_complete_front(mut p: WavePort) needs { port_guest_mem.GuestMemSys } {
+priv fn wave_complete_front(mut p: WavePort) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let buf = wave_buf_pop_front(mut p)
     let _ = guest_wr_u64(buf.header + 32u64, 0u64)
     let old_flags = guest_rd_u32(buf.header + 24u64) ?? 0u32
@@ -134,7 +134,7 @@ priv fn wave_complete_front(mut p: WavePort) needs { port_guest_mem.GuestMemSys 
     p.captured = 0u64
 }
 
-priv fn wave_return_all_buffers(mut p: WavePort) needs { port_guest_mem.GuestMemSys } {
+priv fn wave_return_all_buffers(mut p: WavePort) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     while wave_buf_len(p) > 0u64 {
         wave_complete_front(mut p)
     }
@@ -144,7 +144,7 @@ priv fn wave_fill_output(
     mut p: WavePort,
     mixer_gain: f64,
     mixer_dev_vol: u32,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     if WinmmExtHost.audio_out_is_invalid(p.stream_id) {
         return .Err(MMSYSERR_NODRIVER)
     }
@@ -215,7 +215,7 @@ priv fn wave_capture_packet(
     mut p: WavePort,
     pkt: AudioCapturePacket,
     gain: f64,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let align = p.fmt.block_align.to_u64()
     let frames = pkt.frames.to_u64()
     let used: u64 = 0u64
@@ -252,7 +252,7 @@ priv fn wave_port_start(
     mut p: WavePort,
     mixer_gain: f64,
     mixer_dev_vol: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     if p.failed {
         return MMSYSERR_NODRIVER
     }
@@ -287,7 +287,7 @@ priv fn wave_port_stop(mut p: WavePort) -> u32 needs { WinmmExtHost } {
     if p.failed { MMSYSERR_NODRIVER } else { MMSYSERR_NOERROR }
 }
 
-priv fn wave_port_lose_device(mut p: WavePort) needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+priv fn wave_port_lose_device(mut p: WavePort) needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     p.failed = true
     let _ = wave_port_stop(mut p)
     wave_return_all_buffers(mut p)
@@ -297,7 +297,7 @@ priv fn wave_port_tick(
     mut p: WavePort,
     mixer_gain: f64,
     mixer_dev_vol: u32,
-) needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+) needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     if p.stream_id == 0u64 {
         return
     }
@@ -419,7 +419,7 @@ priv fn wave_endpoints(input: bool) -> Vec<AudioEndpointInfo> needs { WinmmExtHo
 }
 
 /// Pump all running waveOut/waveIn ports and deliver queued completion callbacks.
-pub fn pump_wave_ports(mut state: WinmmExtState) needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn pump_wave_ports(mut state: WinmmExtState) needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     let keys: Vec<u64> = []
     for k in state.wave_ports.keys_view() {
         keys.push(k)
@@ -453,7 +453,7 @@ priv fn wave_open_impl(
     instance: u64,
     flags: u32,
     input: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     let query = (flags & WAVE_FORMAT_QUERY) != 0u32
     if (!query && !mm_writable(out_va, 8u64)) || fmt_va == 0u64 {
         return MMSYSERR_INVALPARAM
@@ -604,7 +604,7 @@ priv fn wave_close_impl(mut state: WinmmExtState, handle: u64, input: bool) -> u
     MMSYSERR_NOERROR
 }
 
-priv fn wave_reset_impl(mut state: WinmmExtState, handle: u64, input: bool) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+priv fn wave_reset_impl(mut state: WinmmExtState, handle: u64, input: bool) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     let .Some(p_raw) = state.wave_ports.remove(handle) else { return MMSYSERR_INVALHANDLE }
     let p = move p_raw
     if p.is_input != input {
@@ -641,7 +641,7 @@ priv fn wave_prepare_impl(
     size: u32,
     input: bool,
     prepare: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     if size.to_u64() < WAVE_HEADER_SIZE || !mm_writable(hdr_va, WAVE_HEADER_SIZE) {
         return MMSYSERR_INVALPARAM
     }
@@ -685,7 +685,7 @@ priv fn wave_submit_impl(
     hdr_va: u64,
     size: u32,
     input: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     if size.to_u64() < WAVE_HEADER_SIZE || !mm_writable(hdr_va, WAVE_HEADER_SIZE) {
         return MMSYSERR_INVALPARAM
     }
@@ -882,7 +882,7 @@ priv fn wave_caps_impl(
     size: u32,
     input: bool,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     if dst == 0u64 {
         return MMSYSERR_INVALPARAM
     }
@@ -917,7 +917,7 @@ priv fn wave_get_id_impl(
     handle: u64,
     out_va: u64,
     input: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     if !mm_writable(out_va, 4u64) {
         return MMSYSERR_INVALPARAM
     }
@@ -935,7 +935,7 @@ priv fn wave_position_impl(
     dst: u64,
     size: u32,
     input: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     if size == 0u32 || dst == 0u64 {
         return MMSYSERR_INVALPARAM
     }
@@ -978,7 +978,7 @@ pub fn mm_endpoint_interface(
     msg: u32,
     p1: u64,
     p2: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     let iface: str = ""
     if endpoint_opt is .Some((id, ep_id, is_capture)) {
         if is_capture && id != 0u64 {
@@ -1010,7 +1010,7 @@ priv fn wave_message_impl(
     p1: u64,
     p2: u64,
     input: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     if id > 0xFFFFu64 && !is_wave_mapper(id) {
         if state.wave_ports.get_view(id) is .Some(p) {
             if p.is_input == input {
@@ -1072,7 +1072,7 @@ pub fn wave_out_get_num_devs() -> u32 needs { WinmmExtHost } {
     wave_endpoints(false).len().to_u32()
 }
 
-pub fn wave_out_open(mut state: WinmmExtState, out_va: u64, id: u32, fmt_va: u64, cb: u64, inst: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn wave_out_open(mut state: WinmmExtState, out_va: u64, id: u32, fmt_va: u64, cb: u64, inst: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     wave_open_impl(mut state, out_va, id, fmt_va, cb, inst, flags, false)
 }
 
@@ -1080,15 +1080,15 @@ pub fn wave_out_close(mut state: WinmmExtState, handle: u64) -> u32 needs { Winm
     wave_close_impl(mut state, handle, false)
 }
 
-pub fn wave_out_prepare_header(mut state: WinmmExtState, handle: u64, hdr: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn wave_out_prepare_header(mut state: WinmmExtState, handle: u64, hdr: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     wave_prepare_impl(mut state, handle, hdr, size, false, true)
 }
 
-pub fn wave_out_unprepare_header(mut state: WinmmExtState, handle: u64, hdr: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn wave_out_unprepare_header(mut state: WinmmExtState, handle: u64, hdr: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     wave_prepare_impl(mut state, handle, hdr, size, false, false)
 }
 
-pub fn wave_out_write(mut state: WinmmExtState, handle: u64, hdr: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn wave_out_write(mut state: WinmmExtState, handle: u64, hdr: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     wave_submit_impl(mut state, handle, hdr, size, false)
 }
 
@@ -1105,7 +1105,7 @@ pub fn wave_out_pause(mut state: WinmmExtState, handle: u64) -> u32 needs { Winm
     ret
 }
 
-pub fn wave_out_restart(mut state: WinmmExtState, handle: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn wave_out_restart(mut state: WinmmExtState, handle: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     let .Some(p_raw) = state.wave_ports.remove(handle) else { return MMSYSERR_INVALHANDLE }
     let p = move p_raw
     if p.is_input {
@@ -1138,11 +1138,11 @@ pub fn wave_out_restart(mut state: WinmmExtState, handle: u64) -> u32 needs { po
     status
 }
 
-pub fn wave_out_reset(mut state: WinmmExtState, handle: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn wave_out_reset(mut state: WinmmExtState, handle: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     wave_reset_impl(mut state, handle, false)
 }
 
-pub fn wave_out_break_loop(mut state: WinmmExtState, handle: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn wave_out_break_loop(mut state: WinmmExtState, handle: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     let .Some(p_raw) = state.wave_ports.remove(handle) else { return MMSYSERR_INVALHANDLE }
     let p = move p_raw
     if p.is_input {
@@ -1172,7 +1172,7 @@ pub fn wave_out_break_loop(mut state: WinmmExtState, handle: u64) -> u32 needs {
     status
 }
 
-priv fn wave_get_ratio(state: WinmmExtState, handle: u64, dst: u64, pitch: bool) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+priv fn wave_get_ratio(state: WinmmExtState, handle: u64, dst: u64, pitch: bool) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     if !mm_writable(dst, 4u64) {
         return MMSYSERR_INVALPARAM
     }
@@ -1196,7 +1196,7 @@ priv fn wave_set_ratio(mut state: WinmmExtState, handle: u64, value: u32, pitch:
     ret
 }
 
-pub fn wave_out_get_pitch(state: WinmmExtState, handle: u64, dst: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn wave_out_get_pitch(state: WinmmExtState, handle: u64, dst: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     wave_get_ratio(state, handle, dst, true)
 }
 
@@ -1204,7 +1204,7 @@ pub fn wave_out_set_pitch(mut state: WinmmExtState, handle: u64, value: u32) -> 
     wave_set_ratio(mut state, handle, value, true)
 }
 
-pub fn wave_out_get_playback_rate(state: WinmmExtState, handle: u64, dst: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn wave_out_get_playback_rate(state: WinmmExtState, handle: u64, dst: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     wave_get_ratio(state, handle, dst, false)
 }
 
@@ -1233,7 +1233,7 @@ pub fn wave_out_set_volume(mut state: WinmmExtState, handle: u64, volume: u32) -
     MMSYSERR_NOERROR
 }
 
-pub fn wave_out_get_volume(state: WinmmExtState, handle: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn wave_out_get_volume(state: WinmmExtState, handle: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     if !mm_writable(out_va, 4u64) {
         return MMSYSERR_INVALPARAM
     }
@@ -1255,23 +1255,23 @@ pub fn wave_out_get_volume(state: WinmmExtState, handle: u64, out_va: u64) -> u3
     MMSYSERR_NOERROR
 }
 
-pub fn wave_out_get_position(mut state: WinmmExtState, handle: u64, dst: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn wave_out_get_position(mut state: WinmmExtState, handle: u64, dst: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     wave_position_impl(mut state, handle, dst, size, false)
 }
 
-pub fn wave_out_get_id(state: WinmmExtState, handle: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn wave_out_get_id(state: WinmmExtState, handle: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     wave_get_id_impl(state, handle, out_va, false)
 }
 
-pub fn wave_out_get_dev_caps_a(mut state: WinmmExtState, id: u64, dst: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn wave_out_get_dev_caps_a(mut state: WinmmExtState, id: u64, dst: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     wave_caps_impl(state, id, dst, size, false, false)
 }
 
-pub fn wave_out_get_dev_caps_w(mut state: WinmmExtState, id: u64, dst: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn wave_out_get_dev_caps_w(mut state: WinmmExtState, id: u64, dst: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     wave_caps_impl(state, id, dst, size, false, true)
 }
 
-pub fn wave_out_message(mut state: WinmmExtState, id: u64, msg: u32, p1: u64, p2: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn wave_out_message(mut state: WinmmExtState, id: u64, msg: u32, p1: u64, p2: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     wave_message_impl(state, id, msg, p1, p2, false)
 }
 
@@ -1281,15 +1281,15 @@ pub fn wave_in_get_num_devs() -> u32 needs { WinmmExtHost } {
     wave_endpoints(true).len().to_u32()
 }
 
-pub fn wave_in_get_dev_caps_a(mut state: WinmmExtState, id: u64, dst: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn wave_in_get_dev_caps_a(mut state: WinmmExtState, id: u64, dst: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     wave_caps_impl(state, id, dst, size, true, false)
 }
 
-pub fn wave_in_get_dev_caps_w(mut state: WinmmExtState, id: u64, dst: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn wave_in_get_dev_caps_w(mut state: WinmmExtState, id: u64, dst: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     wave_caps_impl(state, id, dst, size, true, true)
 }
 
-pub fn wave_in_open(mut state: WinmmExtState, out_va: u64, id: u32, fmt_va: u64, cb: u64, inst: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn wave_in_open(mut state: WinmmExtState, out_va: u64, id: u32, fmt_va: u64, cb: u64, inst: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     wave_open_impl(mut state, out_va, id, fmt_va, cb, inst, flags, true)
 }
 
@@ -1297,19 +1297,19 @@ pub fn wave_in_close(mut state: WinmmExtState, handle: u64) -> u32 needs { Winmm
     wave_close_impl(mut state, handle, true)
 }
 
-pub fn wave_in_prepare_header(mut state: WinmmExtState, handle: u64, hdr: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn wave_in_prepare_header(mut state: WinmmExtState, handle: u64, hdr: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     wave_prepare_impl(mut state, handle, hdr, size, true, true)
 }
 
-pub fn wave_in_unprepare_header(mut state: WinmmExtState, handle: u64, hdr: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn wave_in_unprepare_header(mut state: WinmmExtState, handle: u64, hdr: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     wave_prepare_impl(mut state, handle, hdr, size, true, false)
 }
 
-pub fn wave_in_add_buffer(mut state: WinmmExtState, handle: u64, hdr: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn wave_in_add_buffer(mut state: WinmmExtState, handle: u64, hdr: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     wave_submit_impl(mut state, handle, hdr, size, true)
 }
 
-pub fn wave_in_start(mut state: WinmmExtState, handle: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn wave_in_start(mut state: WinmmExtState, handle: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     let .Some(p_raw) = state.wave_ports.remove(handle) else { return MMSYSERR_INVALHANDLE }
     let p = move p_raw
     if !p.is_input {
@@ -1321,7 +1321,7 @@ pub fn wave_in_start(mut state: WinmmExtState, handle: u64) -> u32 needs { port_
     ret
 }
 
-pub fn wave_in_stop(mut state: WinmmExtState, handle: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn wave_in_stop(mut state: WinmmExtState, handle: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     let .Some(p_raw) = state.wave_ports.remove(handle) else { return MMSYSERR_INVALHANDLE }
     let p = move p_raw
     if !p.is_input {
@@ -1341,18 +1341,18 @@ pub fn wave_in_stop(mut state: WinmmExtState, handle: u64) -> u32 needs { port_g
     ret
 }
 
-pub fn wave_in_reset(mut state: WinmmExtState, handle: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
+pub fn wave_in_reset(mut state: WinmmExtState, handle: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease, win32_rt_base.GuestIo } {
     wave_reset_impl(mut state, handle, true)
 }
 
-pub fn wave_in_get_position(mut state: WinmmExtState, handle: u64, dst: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn wave_in_get_position(mut state: WinmmExtState, handle: u64, dst: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     wave_position_impl(mut state, handle, dst, size, true)
 }
 
-pub fn wave_in_get_id(state: WinmmExtState, handle: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn wave_in_get_id(state: WinmmExtState, handle: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     wave_get_id_impl(state, handle, out_va, true)
 }
 
-pub fn wave_in_message(mut state: WinmmExtState, id: u64, msg: u32, p1: u64, p2: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn wave_in_message(mut state: WinmmExtState, id: u64, msg: u32, p1: u64, p2: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, win32_rt_base.GuestIo } {
     wave_message_impl(state, id, msg, p1, p2, true)
 }

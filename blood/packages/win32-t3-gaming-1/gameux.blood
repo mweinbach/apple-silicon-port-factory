@@ -147,7 +147,7 @@ priv fn ge_qi_common(
     id: u32,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     let .Some(iid) = read_guid_opt(riid) else { return E_POINTER }
     let .Some(obj) = state.game_explorers.remove(id) else { return E_INVALIDARG }
     let out_ptr = if iid == IID_IUNKNOWN || iid == IID_IGAME_EXPLORER {
@@ -194,7 +194,7 @@ priv fn ge1_add_game(
     dir_va: u64,
     scope: i32,
     p_inst_id: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     if lookup_ge_id(state, this_va, KIND_GAME_EXPLORER_1).is_none() || p_inst_id == 0u64 {
         return E_INVALIDARG
     }
@@ -216,7 +216,7 @@ priv fn ge1_remove_game(
     mut state: Gaming1State,
     this_va: u64,
     inst_id_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     if lookup_ge_id(state, this_va, KIND_GAME_EXPLORER_1).is_none() { return E_INVALIDARG }
     let .Some(gid) = read_guid_opt(inst_id_va) else { return E_INVALIDARG }
     if state.gameux_games.remove(gid).is_some() { S_OK } else { HRESULT_ERROR_FILE_NOT_FOUND }
@@ -226,7 +226,7 @@ priv fn ge1_update_game(
     state: Gaming1State,
     this_va: u64,
     inst_id_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     if lookup_ge_id(state, this_va, KIND_GAME_EXPLORER_1).is_none() { return E_INVALIDARG }
     let .Some(gid) = read_guid_opt(inst_id_va) else { return E_INVALIDARG }
     if state.gameux_games.contains(gid) { S_OK } else { HRESULT_ERROR_FILE_NOT_FOUND }
@@ -237,7 +237,7 @@ priv fn ge_verify_access(
     this_va: u64,
     kind: u32,
     has_access_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     if lookup_ge_id(state, this_va, kind).is_none() || has_access_va == 0u64 || !can_access(has_access_va, 4u64, true) {
         return E_INVALIDARG
     }
@@ -251,7 +251,7 @@ priv fn ge2_install_game(
     gdf_va: u64,
     dir_va: u64,
     scope: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     if lookup_ge_id(state, this_va, KIND_GAME_EXPLORER_2).is_none() { return E_INVALIDARG }
     if scope != GIS_CURRENT_USER && scope != GIS_ALL_USERS { return E_INVALIDARG }
     let .Some(gdf_path) = read_wide_z_opt(gdf_va) else { return E_INVALIDARG }
@@ -275,7 +275,7 @@ priv fn ge2_uninstall_game(
     mut state: Gaming1State,
     this_va: u64,
     gdf_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lookup_ge_id(state, this_va, KIND_GAME_EXPLORER_2).is_none() { return E_INVALIDARG }
     let .Some(gdf_path) = read_wide_z_opt(gdf_va) else { return E_INVALIDARG }
     let key = ascii_to_lower(gdf_path)
@@ -291,7 +291,7 @@ priv fn dispatch_game_explorer1(
     mut state: Gaming1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     match slot {
         0u64 => {
             if a.r8 == 0u64 { return hr_ret(E_POINTER) }
@@ -313,7 +313,7 @@ priv fn dispatch_game_explorer2(
     mut state: Gaming1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     match slot {
         0u64 => {
             write_null_out(a.r8)
@@ -351,7 +351,7 @@ priv fn gs_qi(
     this_va: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(id) = lookup_obj_id(state, this_va, KIND_GAME_STATS) else { return E_INVALIDARG }
@@ -393,7 +393,7 @@ priv fn gs_set_category_title(
     this_va: u64,
     cat_idx: u16,
     title_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_obj_id(state, this_va, KIND_GAME_STATS) else { return E_INVALIDARG }
     if cat_idx.to_u64() >= MAX_CATEGORIES { return E_INVALIDARG }
     let .Some(raw) = read_wide_z_opt(title_va) else { return E_INVALIDARG }
@@ -409,7 +409,7 @@ priv fn gs_get_category_title(
     this_va: u64,
     cat_idx: u16,
     p_title: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     if p_title == 0u64 { return E_INVALIDARG }
     write_null_out(p_title)
     let .Some(id) = lookup_obj_id(state, this_va, KIND_GAME_STATS) else { return E_INVALIDARG }
@@ -432,7 +432,7 @@ priv fn gs_get_statistic(
     stat_idx: u16,
     p_name: u64,
     p_value: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     if p_name == 0u64 || p_value == 0u64 { return E_INVALIDARG }
     write_null_out(p_name)
     write_null_out(p_value)
@@ -470,7 +470,7 @@ priv fn gs_set_statistic(
     stat_idx: u16,
     name_va: u64,
     value_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_obj_id(state, this_va, KIND_GAME_STATS) else { return E_INVALIDARG }
     let .Some(raw_name) = read_wide_z_opt(name_va) else { return S_FALSE }
     if cat_idx.to_u64() >= MAX_CATEGORIES || stat_idx.to_u64() >= MAX_STATS_PER_CATEGORY {
@@ -499,13 +499,13 @@ priv fn gs_save(mut state: Gaming1State, this_va: u64) -> i32 {
     S_OK
 }
 
-priv fn gs_write_u32(out_va: u64, v: u32) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+priv fn gs_write_u32(out_va: u64, v: u32) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !can_access(out_va, 4u64, true) { return E_INVALIDARG }
     guest_wr_u32(out_va, v)
     S_OK
 }
 
-priv fn gs_write_u16(out_va: u64, v: u16) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+priv fn gs_write_u16(out_va: u64, v: u16) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !can_access(out_va, 2u64, true) { return E_INVALIDARG }
     guest_wr_u16(out_va, v)
     S_OK
@@ -515,7 +515,7 @@ priv fn dispatch_game_stats(
     mut state: Gaming1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     match slot {
         0u64 => hr_ret(gs_qi(mut state, a.rcx, a.rdx, a.r8))
         1u64 => gs_add_ref(mut state, a.rcx).to_u64()
@@ -567,7 +567,7 @@ priv fn gsm_qi(
     this_va: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(id) = lookup_obj_id(state, this_va, KIND_GAME_STATS_MGR) else { return E_INVALIDARG }
@@ -611,7 +611,7 @@ priv fn gsm_get_game_statistics(
     open_type: i32,
     p_open_result: u64,
     ppi_stats: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     if ppi_stats == 0u64 { return E_POINTER }
     write_null_out(ppi_stats)
     if lookup_obj_id(state, this_va, KIND_GAME_STATS_MGR).is_none() || p_open_result == 0u64 {
@@ -638,7 +638,7 @@ priv fn gsm_remove_game_statistics(
     mut state: Gaming1State,
     this_va: u64,
     gdf_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lookup_obj_id(state, this_va, KIND_GAME_STATS_MGR).is_none() { return E_INVALIDARG }
     let .Some(gdf_path) = read_wide_z_opt(gdf_va) else { return E_INVALIDARG }
     let key = ascii_to_lower(gdf_path)
@@ -649,7 +649,7 @@ priv fn dispatch_game_stats_mgr(
     mut state: Gaming1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     match slot {
         0u64 => hr_ret(gsm_qi(mut state, a.rcx, a.rdx, a.r8))
         1u64 => gsm_add_ref(mut state, a.rcx).to_u64()
@@ -665,7 +665,7 @@ priv fn op_gameux_dll_get_class_object(
     rclsid: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(clsid) = read_guid_opt(rclsid) else { return E_INVALIDARG }
@@ -684,7 +684,7 @@ priv fn create_gameux_instance(
     class_id: u32,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host, win32_rt_base.GuestIo } {
     if class_id == CLS_GAME_EXPLORER {
         let .Some(va) = create_game_explorer(mut state) else { return E_OUTOFMEMORY }
         let .Some(id) = lookup_ge_id(state, va, KIND_GAME_EXPLORER_1) else { return E_FAIL }
