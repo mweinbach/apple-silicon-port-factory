@@ -16,7 +16,7 @@ namespace win32_t3_winrt_3
 priv fn net_dll_get_activation_factory(
     class_id: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     if out == 0u64 { return E_POINTER }
     write_null_out(out)
     let name = hstring_to_str(class_id)
@@ -109,7 +109,7 @@ priv fn create_socket_async_op(
     with_progress: bool,
     hr: i32,
     payload: SocketAsyncPayload,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let id = next_async_id(mut st)
     let free_idx: Option<u64> = .None
     for i in 0u64..st.socket_asyncs.len() {
@@ -146,7 +146,7 @@ priv fn create_socket_async_op(
 priv fn retain_validated_handler(
     mut st: Winrt3State,
     handler_va: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     if handler_va == 0u64 { return .Ok(0u64) }
     if validated_com_method(handler_va, 1u64) is .Err(hr) { return .Err(hr) }
     if validated_com_method(handler_va, 2u64) is .Err(hr) { return .Err(hr) }
@@ -164,7 +164,7 @@ priv fn write_retained_com_out(
     mut st: Winrt3State,
     ptr_va: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     let zhr = checked_write_null_out(out)
     if zhr < 0i32 { return zhr }
     if ptr_va != 0u64 {
@@ -182,7 +182,7 @@ priv fn sock_ao_put_progress(
     mut st: Winrt3State,
     did: u32,
     handler_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     let retained = match retain_validated_handler(mut st, handler_va) {
         .Ok(p) => p
         .Err(hr) => return hr
@@ -198,7 +198,7 @@ priv fn sock_ao_get_progress(
     mut st: Winrt3State,
     did: u32,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     let h = st.socket_asyncs[did.to_u64()].progress_va
     write_retained_com_out(mut st, h, out)
 }
@@ -209,7 +209,7 @@ priv fn sock_ao_put_completed(
     base_va: u64,
     did: u32,
     handler_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     let retained = match retain_validated_handler(mut st, handler_va) {
         .Ok(p) => p
         .Err(hr) => return hr
@@ -239,7 +239,7 @@ priv fn sock_ao_get_completed(
     mut st: Winrt3State,
     did: u32,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     let h = st.socket_asyncs[did.to_u64()].completed_va
     write_retained_com_out(mut st, h, out)
 }
@@ -248,7 +248,7 @@ priv fn sock_ao_get_results(
     mut st: Winrt3State,
     did: u32,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     let i = did.to_u64()
     let payload = st.socket_asyncs[i].payload
     let needed = match payload {
@@ -280,7 +280,7 @@ priv fn sock_ao_get_results(
 // `StreamSocketControl`, `StreamSocketInformation`, `InputStream`, `OutputStream`
 // ---------------------------------------------------------------------------
 
-priv fn ssc_get_u8(st: Winrt3State, this_va: u64, field: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+priv fn ssc_get_u8(st: Winrt3State, this_va: u64, field: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     let .Some(cid) = resolve_kind(st, this_va, .StreamSocketCtrl) else { return E_POINTER }
     let i = cid.to_u64()
     let v = match field {
@@ -296,7 +296,7 @@ priv fn ssc_put_readonly(st: Winrt3State, this_va: u64) -> i32 {
     if socket_core_is_closed(st, cid) { RO_E_CLOSED } else { E_ILLEGAL_METHOD_CALL }
 }
 
-priv fn ssi_get_addr(mut st: Winrt3State, this_va: u64, which: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+priv fn ssi_get_addr(mut st: Winrt3State, this_va: u64, which: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     let .Some(cid) = resolve_kind(st, this_va, .StreamSocketInfo) else { return E_POINTER }
     let i = cid.to_u64()
     let p = match which {
@@ -307,7 +307,7 @@ priv fn ssi_get_addr(mut st: Winrt3State, this_va: u64, which: u32, out: u64) ->
     write_retained_com_out(mut st, p, out)
 }
 
-priv fn ssi_get_str(mut st: Winrt3State, this_va: u64, which: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+priv fn ssi_get_str(mut st: Winrt3State, this_va: u64, which: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     let .Some(cid) = resolve_kind(st, this_va, .StreamSocketInfo) else { return E_POINTER }
     let i = cid.to_u64()
     let s = match which {
@@ -322,7 +322,7 @@ priv fn ssi_get_session_key(
     mut st: Winrt3State,
     this_va: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     let .Some(cid) = resolve_kind(st, this_va, .StreamSocketInfo) else { return E_POINTER }
     let zhr = checked_write_null_out(out)
     if zhr < 0i32 { return zhr }
@@ -343,7 +343,7 @@ priv fn sin_read_async(
     count: u32,
     options: u32,
     op_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     let .Some(cid) = resolve_kind(st, this_va, .SocketInputStream) else { return E_POINTER }
     let zhr = checked_write_null_out(op_out)
     if zhr < 0i32 { return zhr }
@@ -433,7 +433,7 @@ priv fn sout_write_async(
     this_va: u64,
     buf_va: u64,
     op_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     let .Some(cid) = resolve_kind(st, this_va, .SocketOutputStream) else { return E_POINTER }
     let zhr = checked_write_null_out(op_out)
     if zhr < 0i32 { return zhr }
@@ -481,7 +481,7 @@ priv fn sout_flush_async(
     mut st: Winrt3State,
     this_va: u64,
     op_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     let .Some(cid) = resolve_kind(st, this_va, .SocketOutputStream) else { return E_POINTER }
     let zhr = checked_write_null_out(op_out)
     if zhr < 0i32 { return zhr }
@@ -498,7 +498,7 @@ priv fn ss_get_sub_obj(
     kind: ObjKind,
     ifaces: [u64],
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     let .Some(cid) = resolve_kind(st, this_va, .StreamSocket) else { return E_POINTER }
     let zhr = checked_write_null_out(out)
     if zhr < 0i32 { return zhr }
@@ -520,7 +520,7 @@ priv fn ss_reject_connect(
     this_va: u64,
     op_out: u64,
     is_ssl: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     let .Some(cid) = resolve_kind(st, this_va, .StreamSocket) else { return E_POINTER }
     let zhr = checked_write_null_out(op_out)
     if zhr < 0i32 { return zhr }
@@ -547,7 +547,7 @@ priv fn check_hostname_not_bluetooth(
     mut st: Winrt3State,
     host_ptr: u64,
     known_type: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     let kind = if known_type >= 0i32 {
         known_type
     } else {
@@ -570,7 +570,7 @@ priv fn cleanup_make_socket(
     h0: u64,
     h1: u64,
     h2: u64,
-) needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     if h2 != 0u64 { com_release(mut st, h2) }
     if h1 != 0u64 { com_release(mut st, h1) }
     if h0 != 0u64 { com_release(mut st, h0) }
@@ -587,7 +587,7 @@ priv fn make_stream_socket_with_socket_handle(
     remote_host_ptr: u64,
     remote_svc_ptr: u64,
     out_ptr: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     // Validate core arguments BEFORE zeroing `*out_ptr`.
     if out_ptr == 0u64
         || socket == INVALID_SOCKET_HANDLE

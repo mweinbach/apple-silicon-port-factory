@@ -17,7 +17,7 @@ namespace win32_rpcrt4_b
 // UUID operations (`uuid.rs`)
 // ---------------------------------------------------------------------------
 
-priv fn uuid_read_inputs1(st: Rpcrt4BState, id0: u64, status_va: u64) -> Option<[u8; 16]> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn uuid_read_inputs1(st: Rpcrt4BState, id0: u64, status_va: u64) -> Option<[u8; 16]> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if status_va != 0u64 && !accessible(st, status_va, 4u64, true) { return .None }
     let v0 = NIL_UUID
     if id0 != 0u64 {
@@ -31,7 +31,7 @@ priv fn uuid_read_inputs1(st: Rpcrt4BState, id0: u64, status_va: u64) -> Option<
     .Some(v0)
 }
 
-priv fn uuid_read_inputs2(st: Rpcrt4BState, id0: u64, id1: u64, status_va: u64) -> Option<([u8; 16], [u8; 16])> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn uuid_read_inputs2(st: Rpcrt4BState, id0: u64, id1: u64, status_va: u64) -> Option<([u8; 16], [u8; 16])> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if status_va != 0u64 && !accessible(st, status_va, 4u64, true) { return .None }
     let v0 = NIL_UUID
     let v1 = NIL_UUID
@@ -53,7 +53,7 @@ priv fn uuid_read_inputs2(st: Rpcrt4BState, id0: u64, id1: u64, status_va: u64) 
     .Some((v0, v1))
 }
 
-priv fn uuid_from_string_a(st: Rpcrt4BState, s_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn uuid_from_string_a(st: Rpcrt4BState, s_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if !accessible(st, out_va, 16u64, true) { return RPC_INVALID_ARG }
     if s_va == 0u64 {
         raw_wr_uuid(out_va, NIL_UUID)
@@ -73,7 +73,7 @@ priv fn uuid_from_string_a(st: Rpcrt4BState, s_va: u64, out_va: u64) -> i32 need
     }
 }
 
-priv fn uuid_from_string_w(st: Rpcrt4BState, s_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn uuid_from_string_w(st: Rpcrt4BState, s_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if !accessible(st, out_va, 16u64, true) { return RPC_INVALID_ARG }
     if s_va == 0u64 {
         raw_wr_uuid(out_va, NIL_UUID)
@@ -106,17 +106,17 @@ priv fn uuid_compare_vals(a: [u8; 16], b: [u8; 16]) -> i32 {
     0
 }
 
-priv fn op_uuid_compare(st: Rpcrt4BState, a: u64, b: u64, status_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn op_uuid_compare(st: Rpcrt4BState, a: u64, b: u64, status_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let .Some((left, right)) = uuid_read_inputs2(st, a, b, status_va) else { return 0 }
     uuid_compare_vals(left, right)
 }
 
-priv fn op_uuid_equal(st: Rpcrt4BState, a: u64, b: u64, status_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn op_uuid_equal(st: Rpcrt4BState, a: u64, b: u64, status_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let .Some((left, right)) = uuid_read_inputs2(st, a, b, status_va) else { return 0 }
     if left == right { 1 } else { 0 }
 }
 
-priv fn op_uuid_is_nil(st: Rpcrt4BState, id: u64, status_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn op_uuid_is_nil(st: Rpcrt4BState, id: u64, status_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     // Wine returns TRUE for a null UUID without touching Status.
     if id == 0u64 { return 1 }
     op_uuid_equal(st, id, 0u64, status_va)
@@ -127,7 +127,7 @@ priv fn rem_euclid_255(v: i32) -> i32 {
     if r < 0 { r + 255 } else { r }
 }
 
-priv fn op_uuid_hash(st: Rpcrt4BState, id_va: u64, status_va: u64) -> u16 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn op_uuid_hash(st: Rpcrt4BState, id_va: u64, status_va: u64) -> u16 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let .Some(id) = uuid_read_inputs1(st, id_va, status_va) else { return 0u16 }
     // FreeDCE checksum uses signed 16-bit accumulators with wrapping c1.
     let c0: i16 = 0
@@ -141,7 +141,7 @@ priv fn op_uuid_hash(st: Rpcrt4BState, id_va: u64, status_va: u64) -> u16 needs 
     ((y * 256) + x).cast_unsigned().to_u16()
 }
 
-priv fn op_i_uuid_create(mut st: Rpcrt4BState, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn op_i_uuid_create(mut st: Rpcrt4BState, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if !accessible(st, out_va, 16u64, true) { return RPC_INVALID_ARG }
     if Rpcrt4BHost.uuid_create_sequential(out_va) is .Some(rc) {
         return rc
@@ -342,7 +342,7 @@ priv fn status_text(raw_code: u32) -> str needs { Rpcrt4BHost } {
     "${msg}\r\n"
 }
 
-priv fn op_dce_error_inq_text_a(code: i32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn op_dce_error_inq_text_a(code: i32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return RPC_INVALID_ARG }
     let text = status_text(code.cast_unsigned())
     let need = text.len() + 1u64
@@ -353,7 +353,7 @@ priv fn op_dce_error_inq_text_a(code: i32, out_va: u64) -> i32 needs { port_gues
     RPC_OK
 }
 
-priv fn op_dce_error_inq_text_w(code: i32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn op_dce_error_inq_text_w(code: i32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return RPC_INVALID_ARG }
     let text = status_text(code.cast_unsigned())
     let raw = win32_rt_base.utf8_to_utf16le_z(text)
@@ -409,27 +409,27 @@ priv fn protocol_classify_u16(units: [u16]) -> i32 {
     RPC_INVALID_PROTSEQ
 }
 
-priv fn op_rpc_network_is_protseq_valid_a(st: Rpcrt4BState, name_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn op_rpc_network_is_protseq_valid_a(st: Rpcrt4BState, name_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     match binding_bounded_u8(st, name_va, 16u64) {
         .Ok(units) => protocol_classify_u8(units.view_of())
         .Err(code) => if code == RPC_STRING_TOO_LONG { RPC_INVALID_PROTSEQ } else { code }
     }
 }
 
-priv fn op_rpc_network_is_protseq_valid_w(st: Rpcrt4BState, name_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn op_rpc_network_is_protseq_valid_w(st: Rpcrt4BState, name_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     match binding_bounded_u16(st, name_va, 16u64) {
         .Ok(units) => protocol_classify_u16(units.view_of())
         .Err(code) => if code == RPC_STRING_TOO_LONG { RPC_INVALID_PROTSEQ } else { code }
     }
 }
 
-priv fn op_rpc_network_inq_protseqs(st: Rpcrt4BState, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn op_rpc_network_inq_protseqs(st: Rpcrt4BState, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if !accessible(st, out_va, 8u64, true) { return RPC_INVALID_ARG }
     raw_wr_u64(out_va, 0u64)
     RPC_NO_PROTSEQS
 }
 
-priv fn op_i_rpc_binding_inq_local_client_pid(st: Rpcrt4BState, h: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn op_i_rpc_binding_inq_local_client_pid(st: Rpcrt4BState, h: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if h == 0u64 && Rpcrt4BHost.current_call_handle() == 0u64 { return RPC_NO_CALL_ACTIVE }
     if !accessible(st, out_va, 4u64, true) { return RPC_INVALID_ARG }
     match binding_is_server(st, current_or_explicit(h)) {
@@ -482,7 +482,7 @@ priv fn mutex_clear_global(mut st: Rpcrt4BState) -> Result<(), i32> needs { port
     .Ok(())
 }
 
-priv fn mutex_request(mut st: Rpcrt4BState, slot_va: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn mutex_request(mut st: Rpcrt4BState, slot_va: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if !accessible(st, slot_va, 8u64, false) || !accessible(st, slot_va, 8u64, true) {
         return .Err(RPC_INVALID_ARG)
     }

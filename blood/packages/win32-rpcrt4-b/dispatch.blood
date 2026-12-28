@@ -137,7 +137,7 @@ priv fn op_mes_buffer_handle_reset(
     buffer: u64,
     size: u32,
     encoded: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if handle == 0u64 || !accessible(st, buffer, 8u64, false) || (operation != MES_OP_DECODE && encoded == 0u64) {
         return RPC_INVALID_ARG
     }
@@ -151,7 +151,7 @@ priv fn op_mes_buffer_handle_reset(
     mes_reset(mut st, handle, setup)
 }
 
-priv fn op_ndr_dll_can_unload_now(st: Rpcrt4BState, factory: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn op_ndr_dll_can_unload_now(st: Rpcrt4BState, factory: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     match ndr_refs(st, factory, false) {
         .Ok(0u32) => 0
         .Ok(_) => 1
@@ -159,7 +159,7 @@ priv fn op_ndr_dll_can_unload_now(st: Rpcrt4BState, factory: u64) -> i32 needs {
     }
 }
 
-priv fn op_rpc_send_receive(mut st: Rpcrt4BState, msg: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn op_rpc_send_receive(mut st: Rpcrt4BState, msg: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     match transport_send(mut st, msg) {
         .Ok(()) => rpc_status_res(transport_receive(mut st, msg))
         .Err(e) => e
@@ -174,7 +174,7 @@ priv fn dispatch_0_63(
     mut st: Rpcrt4BState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     match id {
         0u32 => .Some((ndr_refs(st, a.rcx, true).ok() ?? 0u32).to_u64()) // CStdStubBuffer_AddRef
         1u32 => .Some((ndr_refs(st, a.rcx, false).ok() ?? 0u32).to_u64()) // CStdStubBuffer_CountRefs
@@ -251,7 +251,7 @@ priv fn dispatch_64_127(
     mut st: Rpcrt4BState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     match id {
         64u32 => .Some(rpc_checked_unit(mut st, "NdrComplexArrayBufferSize", ndr_complex_buffer_size(st, true, a.rcx, a.rdx, a.r8)))
         65u32 => .Some(rpc_checked_unit(mut st, "NdrComplexArrayFree", ndr_complex_free(mut st, true, a.rcx, a.rdx, a.r8)))
@@ -328,7 +328,7 @@ priv fn dispatch_128_191(
     mut st: Rpcrt4BState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     match id {
         128u32 => .Some(i32_to_rax(rpc_status_res(ndr_marshal_info(st, a.rcx, low_u32(a.rdx), a.r8))))
         129u32 => .Some(rpc_checked_unit(mut st, "NdrHardStructBufferSize", ndr_hard_buffer_size(mut st, a.rcx, a.rdx, a.r8)))
@@ -405,7 +405,7 @@ priv fn dispatch_192_255(
     mut st: Rpcrt4BState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     match id {
         192u32 => .Some(rpc_checked_u64(mut st, "NdrTypeFree", ndr_type_dispatch(mut st, NDR_ACT_FREE, false, a.rcx, a.rdx, a.r8)))
         193u32 => .Some(rpc_checked_u64(mut st, "NdrTypeMarshall", ndr_type_dispatch(mut st, NDR_ACT_MARSHAL, false, a.rcx, a.rdx, a.r8)))
@@ -479,7 +479,7 @@ priv fn dispatch_256_301(
     mut st: Rpcrt4BState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     match id {
         256u32 => .Some(i32_to_rax(op_server_register_if(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), low_u32(win64_arg(st, a, 5u64)), win64_arg(st, a, 6u64), win64_arg(st, a, 7u64))))
         257u32 => .Some(i32_to_rax(op_server_register_if(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), 0xFFFF_FFFFu32, win64_arg(st, a, 5u64), 0u64)))
@@ -532,11 +532,11 @@ priv fn dispatch_256_301(
 }
 
 /// Dispatch local slot `id` (`0..EXPORT_COUNT`) using the active `Rpcrt4BHost`.
-pub fn dispatch_by_id_with_host(
+pub fn dispatch_by_id_with_host_io(
     mut st: Rpcrt4BState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if st.destroyed { return .None }
     if id < 64u32 {
         dispatch_0_63(mut st, id, a)
@@ -553,7 +553,30 @@ pub fn dispatch_by_id_with_host(
     }
 }
 
+/// Legacy `GuestIo.Direct` wrapper for `dispatch_by_id_with_host_io`.
+pub fn dispatch_by_id_with_host(
+    mut st: Rpcrt4BState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut st, id, a)
+    }
+}
+
 /// Dispatch a synthetic VA relative to `(base, stride)` using the active `Rpcrt4BHost`.
+pub fn dispatch_va_with_host_io(
+    mut st: Rpcrt4BState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
+    let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
+    dispatch_by_id_with_host_io(mut st, id, a)
+}
+
+/// Legacy `GuestIo.Direct` wrapper for `dispatch_va_with_host_io`.
 pub fn dispatch_va_with_host(
     mut st: Rpcrt4BState,
     base: u64,
@@ -561,8 +584,9 @@ pub fn dispatch_va_with_host(
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
-    let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
-    dispatch_by_id_with_host(mut st, id, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut st, base, stride, va, a)
+    }
 }
 
 /// Dispatch a synthetic VA relative to `(base, stride)` using `Rpcrt4BHost.Unavailable`.
@@ -579,12 +603,23 @@ pub fn dispatch_va(
 }
 
 /// Dispatch a default-band token in `[DISPATCH_BASE, DISPATCH_END)` with active `Rpcrt4BHost`.
+pub fn dispatch_token_with_host_io(
+    mut st: Rpcrt4BState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
+    dispatch_va_with_host_io(mut st, DISPATCH_BASE, DISPATCH_STRIDE, token, a)
+}
+
+/// Legacy `GuestIo.Direct` wrapper for `dispatch_token_with_host_io`.
 pub fn dispatch_token_with_host(
     mut st: Rpcrt4BState,
     token: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
-    dispatch_va_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, token, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_token_with_host_io(mut st, token, a)
+    }
 }
 
 /// Dispatch a default-band token in `[DISPATCH_BASE, DISPATCH_END)` using `Rpcrt4BHost.Unavailable`.

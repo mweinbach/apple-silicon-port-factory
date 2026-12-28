@@ -63,7 +63,8 @@ priv fn route_dispatch_unlocked(
     input: [u8],
     signal_id: u64,
 ) -> Option<Result<Vec<u8>, i32>> needs {
-    port_guest_mem.GuestMemSys, Rpcrt4BHost, Rpcrt4BStateLease
+    port_guest_mem.GuestMemSys, Rpcrt4BHost, Rpcrt4BStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Rpcrt4BStateLease.take() else { return .None }
     let prep = match route_dispatch_prepare(mut st, r, client, input, signal_id) {
@@ -82,7 +83,8 @@ priv fn route_dispatch_unlocked(
 }
 
 priv fn async_finish_unlocked(state_va: u64, status: i32) -> Option<Result<(), i32>> needs {
-    port_guest_mem.GuestMemSys, Rpcrt4BHost, Rpcrt4BStateLease
+    port_guest_mem.GuestMemSys, Rpcrt4BHost, Rpcrt4BStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Rpcrt4BStateLease.take() else { return .None }
     let call = match async_take_live(mut st, state_va) {
@@ -106,7 +108,8 @@ priv fn async_finish_unlocked(state_va: u64, status: i32) -> Option<Result<(), i
 }
 
 priv fn transport_send_unlocked(addr: u64) -> Option<Result<(), i32>> needs {
-    port_guest_mem.GuestMemSys, Rpcrt4BHost, Rpcrt4BStateLease
+    port_guest_mem.GuestMemSys, Rpcrt4BHost, Rpcrt4BStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Rpcrt4BStateLease.take() else { return .None }
     let msg = match rpc_msg_load(st, addr) {
@@ -197,8 +200,9 @@ priv fn transport_send_unlocked(addr: u64) -> Option<Result<(), i32>> needs {
 }
 
 /// Unlocked `NdrSendReceive` (also reusable from sibling `WaveRpcrt4CoreHost.transport_exchange_stub`).
-pub fn transport_exchange_stub_unlocked(stub_va: u64, end_va: u64) -> Option<Result<u64, i32>> needs {
-    port_guest_mem.GuestMemSys, Rpcrt4BHost, Rpcrt4BStateLease
+pub fn transport_exchange_stub_unlocked_io(stub_va: u64, end_va: u64) -> Option<Result<u64, i32>> needs {
+    port_guest_mem.GuestMemSys, Rpcrt4BHost, Rpcrt4BStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Rpcrt4BStateLease.take() else { return .None }
     if ndr_access(st, stub_va, 232u64, true) is .Err(e) {
@@ -252,6 +256,15 @@ pub fn transport_exchange_stub_unlocked(stub_va: u64, end_va: u64) -> Option<Res
     .Some(out)
 }
 
+/// Legacy `GuestIo.Direct` wrapper for `transport_exchange_stub_unlocked_io`.
+pub fn transport_exchange_stub_unlocked(stub_va: u64, end_va: u64) -> Option<Result<u64, i32>> needs {
+    port_guest_mem.GuestMemSys, Rpcrt4BHost, Rpcrt4BStateLease
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        transport_exchange_stub_unlocked_io(stub_va, end_va)
+    }
+}
+
 priv fn transport_exchange_stub_finish(
     mut st2: Rpcrt4BState,
     stub_va: u64,
@@ -260,7 +273,7 @@ priv fn transport_exchange_stub_finish(
     base: u64,
     limit: u64,
     reply: [u8],
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     ndr_access(st2, stub_va, 232u64, true)?
     let cur = rpc_msg_load(st2, addr)?
     if cur != msg || ndr_rd_u64(st2, stub_va, 0u64)? != addr || ndr_msg_owned_bounds(st2, stub_va, addr)? != (base, limit) {
@@ -278,12 +291,13 @@ priv fn transport_exchange_stub_finish(
 }
 
 /// Unlocked one-shot local RPC transport exchange (for `WaveRpcrt4CoreHost.transport_exchange`).
-pub fn transport_exchange_unlocked(
+pub fn transport_exchange_unlocked_io(
     req: RpcTransportExchangeReq,
     payload: [u8],
     signal_id: u64,
 ) -> Option<Result<Vec<u8>, i32>> needs {
-    port_guest_mem.GuestMemSys, Rpcrt4BHost, Rpcrt4BStateLease
+    port_guest_mem.GuestMemSys, Rpcrt4BHost, Rpcrt4BStateLease,
+    win32_rt_base.GuestIo
 } {
     let msg = RpcMsg {
         handle: req.handle
@@ -310,8 +324,22 @@ pub fn transport_exchange_unlocked(
     route_dispatch_unlocked(route, msg, payload, signal_id)
 }
 
-priv fn ss_client_alloc_unlocked(size: u64) -> Option<Result<u64, i32>> needs {
+/// Legacy `GuestIo.Direct` wrapper for `transport_exchange_unlocked_io`.
+pub fn transport_exchange_unlocked(
+    req: RpcTransportExchangeReq,
+    payload: [u8],
+    signal_id: u64,
+) -> Option<Result<Vec<u8>, i32>> needs {
     port_guest_mem.GuestMemSys, Rpcrt4BHost, Rpcrt4BStateLease
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        transport_exchange_unlocked_io(req, payload, signal_id)
+    }
+}
+
+priv fn ss_client_alloc_unlocked(size: u64) -> Option<Result<u64, i32>> needs {
+    port_guest_mem.GuestMemSys, Rpcrt4BHost, Rpcrt4BStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Rpcrt4BStateLease.take() else { return .None }
     let t = match ss_active_callback(st, ss_builtin_va(SS_KIND_OSF, false), false) {
@@ -341,7 +369,8 @@ priv fn ss_client_alloc_unlocked(size: u64) -> Option<Result<u64, i32>> needs {
 }
 
 priv fn ss_client_free_unlocked(node: u64) -> Option<Result<(), i32>> needs {
-    port_guest_mem.GuestMemSys, Rpcrt4BHost, Rpcrt4BStateLease
+    port_guest_mem.GuestMemSys, Rpcrt4BHost, Rpcrt4BStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Rpcrt4BStateLease.take() else { return .None }
     let t = match ss_active_callback(st, ss_builtin_va(SS_KIND_OSF, true), true) {
@@ -369,7 +398,8 @@ priv fn n132_server_marshall_unlocked(
     p_stub_msg: u64,
     p_format: u64,
 ) -> Option<Result<u64, i32>> needs {
-    port_guest_mem.GuestMemSys, Rpcrt4BHost, Rpcrt4BStateLease
+    port_guest_mem.GuestMemSys, Rpcrt4BHost, Rpcrt4BStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Rpcrt4BStateLease.take() else { return .None }
     let (q, msg, length, need_ch_get) = match n132_server_marshall_prepare(mut st, p_this, p_channel, p_stub_msg, p_format) {
@@ -433,7 +463,8 @@ priv fn com_call_unlocked(
     a1: u64,
     a2: u64,
 ) -> Option<Result<u32, i32>> needs {
-    port_guest_mem.GuestMemSys, Rpcrt4BHost, Rpcrt4BStateLease
+    port_guest_mem.GuestMemSys, Rpcrt4BHost, Rpcrt4BStateLease,
+    win32_rt_base.GuestIo
 } {
     if Rpcrt4BHost.com_call_method(obj, slot, a1, a2) is .Some(res) {
         return .Some(res)
@@ -454,8 +485,9 @@ priv fn com_call_unlocked(
 }
 
 /// Unlocked `NdrProxySendReceive` releasing `Rpcrt4BStateLease` across `IRpcChannelBuffer::SendReceive`.
-pub fn ndr_proxy_exchange_unlocked(stub: u64) -> Option<Result<(), i32>> needs {
-    port_guest_mem.GuestMemSys, Rpcrt4BHost, Rpcrt4BStateLease
+pub fn ndr_proxy_exchange_unlocked_io(stub: u64) -> Option<Result<(), i32>> needs {
+    port_guest_mem.GuestMemSys, Rpcrt4BHost, Rpcrt4BStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Rpcrt4BStateLease.take() else { return .None }
     let call = match ch_lease_take(mut st, stub) {
@@ -538,12 +570,21 @@ pub fn ndr_proxy_exchange_unlocked(stub: u64) -> Option<Result<(), i32>> needs {
     }
 }
 
+/// Legacy `GuestIo.Direct` wrapper for `ndr_proxy_exchange_unlocked_io`.
+pub fn ndr_proxy_exchange_unlocked(stub: u64) -> Option<Result<(), i32>> needs {
+    port_guest_mem.GuestMemSys, Rpcrt4BHost, Rpcrt4BStateLease
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        ndr_proxy_exchange_unlocked_io(stub)
+    }
+}
+
 priv fn ndr_proxy_exchange_prep(
     st: Rpcrt4BState,
     stub: u64,
     call: ChannelClient,
     status_va: u64,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let msg = call.msg
     let .Some(req) = call.buffer else { return .Err(RPC_BAD_STUB_DATA) }
     let cursor = ndr_rd_u64(st, stub, STUB_BUFFER)?
@@ -574,7 +615,8 @@ priv fn ndr_proxy_exchange_prep(
 }
 
 priv fn ss_alloc_callback_unlocked(target: u64, size: u64) -> Option<Result<u64, i32>> needs {
-    port_guest_mem.GuestMemSys, Rpcrt4BHost, Rpcrt4BStateLease
+    port_guest_mem.GuestMemSys, Rpcrt4BHost, Rpcrt4BStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Rpcrt4BStateLease.take() else { return .None }
     let t = match ss_active_callback(st, target, false) {
@@ -601,7 +643,8 @@ priv fn ss_alloc_callback_unlocked(target: u64, size: u64) -> Option<Result<u64,
 }
 
 priv fn ndr_allocate_unlocked(stub: u64, len: u64) -> Option<Result<u64, i32>> needs {
-    port_guest_mem.GuestMemSys, Rpcrt4BHost, Rpcrt4BStateLease
+    port_guest_mem.GuestMemSys, Rpcrt4BHost, Rpcrt4BStateLease,
+    win32_rt_base.GuestIo
 } {
     let (stored_size, total) = match ndr_allocation_layout(len) {
         .Ok(v) => v
@@ -643,7 +686,8 @@ priv fn ndr_allocate_unlocked(stub: u64, len: u64) -> Option<Result<u64, i32>> n
 }
 
 priv fn ss_free_callback_unlocked(target: u64, memory: u64) -> Option<Result<(), i32>> needs {
-    port_guest_mem.GuestMemSys, Rpcrt4BHost, Rpcrt4BStateLease
+    port_guest_mem.GuestMemSys, Rpcrt4BHost, Rpcrt4BStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Rpcrt4BStateLease.take() else { return .None }
     let t = match ss_active_callback(st, target, true) {
@@ -671,7 +715,8 @@ priv fn ss_free_callback_unlocked(target: u64, memory: u64) -> Option<Result<(),
 }
 
 priv fn ndr_ptr_free_unlocked(stub: u64, memory: u64, format: u64) -> Option<Result<(), i32>> needs {
-    port_guest_mem.GuestMemSys, Rpcrt4BHost, Rpcrt4BStateLease
+    port_guest_mem.GuestMemSys, Rpcrt4BHost, Rpcrt4BStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Rpcrt4BStateLease.take() else { return .None }
     let desc = match ptr_desc_parse(st, format) {
@@ -706,7 +751,7 @@ priv fn ndr_ptr_free_prepare(
     stub: u64,
     memory: u64,
     desc: PtrDesc,
-) -> Result<(bool, u64, bool, u64), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+) -> Result<(bool, u64, bool, u64), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let (bs, be) = ndr_borrowed_bounds(st, stub)?
     let borrowed = (desc.flags & 4u8) != 0u8 || (memory >= bs && memory < be)
     let dealloc = ndr_rd_u64(st, stub, STUB_ALLOC + 8u64)?
@@ -741,11 +786,12 @@ priv fn ndr_ptr_free_prepare(
 }
 
 /// Dispatch callback-invoking `win32_rpcrt4_b` exports with `Rpcrt4BStateLease`.
-pub fn try_dispatch_unlocked(
+pub fn try_dispatch_unlocked_io(
     va: u64,
     a: Win64Args,
 ) -> Rpcrt4BUnlockedResult needs {
-    port_guest_mem.GuestMemSys, Rpcrt4BHost, Rpcrt4BStateLease
+    port_guest_mem.GuestMemSys, Rpcrt4BHost, Rpcrt4BStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else {
         return .Fallback
@@ -774,7 +820,7 @@ pub fn try_dispatch_unlocked(
             .Some(.Err(e)) => rpc_b_finish_checked_u64("NdrPointerFree", .Err(e))
             .None => .StateUnavailable
         }
-        167u32 => match ndr_proxy_exchange_unlocked(a.rdx) {
+        167u32 => match ndr_proxy_exchange_unlocked_io(a.rdx) {
             .Some(.Ok(())) => .Handled(0u64)
             .Some(.Err(e)) => rpc_b_finish_checked_u64("NdrProxySendReceive", .Err(e))
             .None => .StateUnavailable
@@ -788,7 +834,7 @@ pub fn try_dispatch_unlocked(
             .Some(.Err(e)) => rpc_b_finish_checked_u64("NdrRpcSmClientFree", .Err(e))
             .None => .StateUnavailable
         }
-        174u32 => match transport_exchange_stub_unlocked(a.rcx, a.rdx) {
+        174u32 => match transport_exchange_stub_unlocked_io(a.rcx, a.rdx) {
             .Some(r) => rpc_b_finish_checked_u64("NdrSendReceive", r)
             .None => .StateUnavailable
         }
@@ -804,7 +850,30 @@ pub fn try_dispatch_unlocked(
     }
 }
 
+/// Legacy `GuestIo.Direct` wrapper for `try_dispatch_unlocked_io`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> Rpcrt4BUnlockedResult needs {
+    port_guest_mem.GuestMemSys, Rpcrt4BHost, Rpcrt4BStateLease
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
+    }
+}
+
 /// Public sibling bridge wrapper for `ndr_msg_get_for_stub`.
+pub fn pub_ndr_msg_get_for_stub_io(
+    mut st: Rpcrt4BState,
+    owner: u64,
+    msg: u64,
+    handle: u64,
+    size: u32,
+) -> Result<(u64, Option<(u64, u64)>), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
+    ndr_msg_get_for_stub(mut st, owner, msg, handle, size)
+}
+
+/// Legacy `GuestIo.Direct` wrapper for `pub_ndr_msg_get_for_stub_io`.
 pub fn pub_ndr_msg_get_for_stub(
     mut st: Rpcrt4BState,
     owner: u64,
@@ -812,36 +881,61 @@ pub fn pub_ndr_msg_get_for_stub(
     handle: u64,
     size: u32,
 ) -> Result<(u64, Option<(u64, u64)>), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
-    ndr_msg_get_for_stub(mut st, owner, msg, handle, size)
+    provide { win32_rt_base.GuestIo.Direct } {
+        pub_ndr_msg_get_for_stub_io(mut st, owner, msg, handle, size)
+    }
 }
 
 /// Public sibling bridge wrapper for `ndr_msg_snapshot`.
+pub fn pub_ndr_msg_snapshot_io(
+    st: Rpcrt4BState,
+    owner: u64,
+    msg: u64,
+    bytes: u64,
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
+    ndr_msg_snapshot(st, owner, msg, bytes)
+}
+
+/// Legacy `GuestIo.Direct` wrapper for `pub_ndr_msg_snapshot_io`.
 pub fn pub_ndr_msg_snapshot(
     st: Rpcrt4BState,
     owner: u64,
     msg: u64,
     bytes: u64,
 ) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
-    ndr_msg_snapshot(st, owner, msg, bytes)
+    provide { win32_rt_base.GuestIo.Direct } {
+        pub_ndr_msg_snapshot_io(st, owner, msg, bytes)
+    }
 }
 
 /// Public sibling bridge wrapper for `ndr_msg_release`.
+pub fn pub_ndr_msg_release_io(
+    mut st: Rpcrt4BState,
+    owner: u64,
+    msg: u64,
+) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
+    ndr_msg_release(mut st, owner, msg)
+}
+
+/// Legacy `GuestIo.Direct` wrapper for `pub_ndr_msg_release_io`.
 pub fn pub_ndr_msg_release(
     mut st: Rpcrt4BState,
     owner: u64,
     msg: u64,
 ) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
-    ndr_msg_release(mut st, owner, msg)
+    provide { win32_rt_base.GuestIo.Direct } {
+        pub_ndr_msg_release_io(mut st, owner, msg)
+    }
 }
 
 /// Resolve and revalidate a manager EPV method by `(if_id, mgr_id, op)` without
 /// re-entering `Rpcrt4BHost.current_call_info` (caller already holds the active frame).
-pub fn managers_method_by_key(
+pub fn managers_method_by_key_io(
     mut st: Rpcrt4BState,
     if_id: [u8; 20],
     mgr_id: [u8; 16],
     op: u32,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if op > 0xFFFFu32 { return .Err(RPC_PROCNUM_OUT_OF_RANGE) }
     let idx = (op & 0x7FFFu32).to_u64()
     let entry = mgr_get_live(mut st, MgrKey { if_id, mgr_id })?
@@ -852,6 +946,18 @@ pub fn managers_method_by_key(
     let target = entry.epv.methods[idx]
     if !Rpcrt4BHost.valid_callback(target) { return .Err(RPC_INVALID_ARG) }
     .Ok(target)
+}
+
+/// Legacy `GuestIo.Direct` wrapper for `managers_method_by_key_io`.
+pub fn managers_method_by_key(
+    mut st: Rpcrt4BState,
+    if_id: [u8; 20],
+    mgr_id: [u8; 16],
+    op: u32,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        managers_method_by_key_io(mut st, if_id, mgr_id, op)
+    }
 }
 
 /// Discard binding `id` and return the association ID if its last reference dropped,
@@ -870,11 +976,23 @@ pub fn binding_discard_ret_assoc(mut st: Rpcrt4BState, id: u64) -> Option<u64> {
 }
 
 /// Public sibling bridge wrapper for `ndr_channel_bounds`.
+pub fn pub_ndr_channel_bounds_io(
+    st: Rpcrt4BState,
+    stub: u64,
+    msg: u64,
+    channel: u64,
+) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
+    ndr_channel_bounds(st, stub, msg, channel)
+}
+
+/// Legacy `GuestIo.Direct` wrapper for `pub_ndr_channel_bounds_io`.
 pub fn pub_ndr_channel_bounds(
     st: Rpcrt4BState,
     stub: u64,
     msg: u64,
     channel: u64,
 ) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
-    ndr_channel_bounds(st, stub, msg, channel)
+    provide { win32_rt_base.GuestIo.Direct } {
+        pub_ndr_channel_bounds_io(st, stub, msg, channel)
+    }
 }

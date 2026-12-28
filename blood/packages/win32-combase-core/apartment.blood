@@ -14,7 +14,7 @@ namespace win32_combase_core
 // Apartment lifecycle and shared cross-slice accessors
 // ---------------------------------------------------------------------------
 
-priv fn alloc_context_obj(mut state: CombaseCoreState) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn alloc_context_obj(mut state: CombaseCoreState) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !ensure_vtables(mut state) { return 0u64 }
     let va = alloc_scratch(mut state, 16u64)
     if va == 0u64 { return 0u64 }
@@ -24,7 +24,7 @@ priv fn alloc_context_obj(mut state: CombaseCoreState) -> u64 needs { port_guest
     va
 }
 
-priv fn ensure_mta_context_token(mut state: CombaseCoreState) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn ensure_mta_context_token(mut state: CombaseCoreState) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if state.mta_context_token != 0u64 { return state.mta_context_token }
     let tok = alloc_context_obj(mut state)
     state.mta_context_token = tok
@@ -32,7 +32,8 @@ priv fn ensure_mta_context_token(mut state: CombaseCoreState) -> u64 needs { por
 }
 
 priv fn ensure_sta_context_token(mut state: CombaseCoreState, tid: u32) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let ts = get_thread_state(state, tid)
     if ts.sta_context_token != 0u64 { return ts.sta_context_token }
@@ -71,7 +72,8 @@ priv fn release_proxy_registry(mut state: CombaseCoreState, is_mta: bool) -> Opt
 }
 
 priv fn retire_apartment(mut state: CombaseCoreState, apt: ApartmentId) needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost
+    port_guest_mem.GuestMemSys, CombaseCoreHost,
+    win32_rt_base.GuestIo
 } {
     objref_uninitialize(mut state, apt)
     CombaseCoreHost.on_apartment_retired(apt.id, apt.is_mta)
@@ -109,20 +111,29 @@ pub fn detach_proxy_apartment(mut state: CombaseCoreState, tid: u32) -> Option<A
 
 /// Complete an uninitialize started by `detach_proxy_apartment` once
 /// re-entrant context/wrapper teardown has run unlocked.
-pub fn finish_detach_proxy_apartment(
+pub fn finish_detach_proxy_apartment_io(
     mut state: CombaseCoreState, tid: u32, retired: Option<ApartmentId>
-) needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
-    surrogate_clear_thread(mut state, tid)
+) needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
+    surrogate_clear_thread_io(mut state, tid)
     if retired is .Some(apt) {
         retire_apartment(mut state, apt)
     }
 }
 
+/// Legacy `GuestIo.Direct` wrapper for `finish_detach_proxy_apartment_io`.
+pub fn finish_detach_proxy_apartment(
+    mut state: CombaseCoreState, tid: u32, retired: Option<ApartmentId>
+) needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        finish_detach_proxy_apartment_io(mut state, tid, retired)
+    }
+}
+
 /// Notify `win32_combase_core` when `CoInitializeEx` / `CoUninitialize` enters
 /// or leaves a thread's COM apartment (`mta = .None` on uninitialize).
-pub fn set_proxy_apartment(
+pub fn set_proxy_apartment_io(
     mut state: CombaseCoreState, tid: u32, mta: Option<bool>
-) needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     let retired = detach_proxy_apartment(mut state, tid)
     if mta is .Some(is_mta) {
         let is_main = false
@@ -139,7 +150,16 @@ pub fn set_proxy_apartment(
             retire_apartment(mut state, ret_apt)
         }
     } else {
-        finish_detach_proxy_apartment(mut state, tid, retired)
+        finish_detach_proxy_apartment_io(mut state, tid, retired)
+    }
+}
+
+/// Legacy `GuestIo.Direct` wrapper for `set_proxy_apartment_io`.
+pub fn set_proxy_apartment(
+    mut state: CombaseCoreState, tid: u32, mta: Option<bool>
+) needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        set_proxy_apartment_io(mut state, tid, mta)
     }
 }
 
@@ -159,9 +179,9 @@ priv fn current_apartment_id(state: CombaseCoreState) -> Option<ApartmentId> nee
 }
 
 /// Shared default apartment context token for `tid` (for `win32_combase_b` `ctx171`).
-pub fn default_apartment_context_token(
+pub fn default_apartment_context_token_io(
     mut state: CombaseCoreState, tid: u32
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(apt) = current_apartment_id_for(state, tid) else { return .None }
     if apt.is_mta {
         .Some(ensure_mta_context_token(mut state))
@@ -170,11 +190,20 @@ pub fn default_apartment_context_token(
     }
 }
 
+/// Legacy `GuestIo.Direct` wrapper for `default_apartment_context_token_io`.
+pub fn default_apartment_context_token(
+    mut state: CombaseCoreState, tid: u32
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        default_apartment_context_token_io(mut state, tid)
+    }
+}
+
 priv fn current_context_token(
     mut state: CombaseCoreState
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     if CombaseCoreHost.ctx_current_service_token() is .Some(tok) { return .Some(tok) }
-    default_apartment_context_token(mut state, CombaseCoreHost.current_thread_id())
+    default_apartment_context_token_io(mut state, CombaseCoreHost.current_thread_id())
 }
 
 /// Exposed per-thread COM call-context pointer (for `win32_combase_b` `ole_tls`).
@@ -226,7 +255,8 @@ priv fn ctx_release(mut state: CombaseCoreState, base: u64) -> u32 needs { port_
 }
 
 priv fn ctx_qi(mut state: CombaseCoreState, base: u64, riid_va: u64, ppv_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost
+    port_guest_mem.GuestMemSys, CombaseCoreHost,
+    win32_rt_base.GuestIo
 } {
     if ppv_va == 0u64 || !is_accessible(ppv_va, 8u64, true) { return E_POINTER }
     let _ = guest_wr_u64(ppv_va, 0u64)
@@ -247,7 +277,7 @@ priv fn ctx_qi(mut state: CombaseCoreState, base: u64, riid_va: u64, ppv_va: u64
 
 priv fn dispatch_obj_context_slot(
     mut state: CombaseCoreState, slot: u64, a: Win64Args
-) -> CombaseCoreOutcome needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> CombaseCoreOutcome needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     match slot {
         0u64 => res_i32(ctx_qi(mut state, a.rcx, a.rdx, a.r8))
         1u64 => res_u32(ctx_add_ref(mut state, a.rcx))
@@ -268,7 +298,7 @@ priv fn dispatch_obj_context_slot(
 
 priv fn dispatch_ctx_callback_slot(
     mut state: CombaseCoreState, slot: u64, a: Win64Args
-) -> CombaseCoreOutcome needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> CombaseCoreOutcome needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     if a.rcx < 8u64 { return res_i32(E_INVALIDARG) }
     let base = a.rcx - 8u64
     match slot {
@@ -295,7 +325,8 @@ priv fn dispatch_ctx_callback_slot(
 // ---------------------------------------------------------------------------
 
 priv fn co_increment_mta_usage(mut state: CombaseCoreState, cookie_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if cookie_va == 0u64 { return E_INVALIDARG }
     let id = state.next_mta_cookie
@@ -307,7 +338,8 @@ priv fn co_increment_mta_usage(mut state: CombaseCoreState, cookie_va: u64) -> i
 }
 
 priv fn co_decrement_mta_usage(mut state: CombaseCoreState, cookie: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost
+    port_guest_mem.GuestMemSys, CombaseCoreHost,
+    win32_rt_base.GuestIo
 } {
     if cookie == 0u64 { return E_INVALIDARG }
     if !state.mta_cookies.remove(cookie) { return E_INVALIDARG }
@@ -319,7 +351,7 @@ priv fn co_decrement_mta_usage(mut state: CombaseCoreState, cookie: u64) -> i32 
 
 priv fn co_get_apartment_type(
     state: CombaseCoreState, apt_type_va: u64, qual_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     if apt_type_va == 0u64 || qual_va == 0u64 { return E_INVALIDARG }
     let tid = CombaseCoreHost.current_thread_id()
     if state.thread_apts.lookup(tid) is .Some(entry) {
@@ -344,7 +376,8 @@ priv fn co_get_apartment_type(
 }
 
 priv fn co_get_context_token(mut state: CombaseCoreState, token_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost
+    port_guest_mem.GuestMemSys, CombaseCoreHost,
+    win32_rt_base.GuestIo
 } {
     if token_va == 0u64 || !is_accessible(token_va, 8u64, true) { return E_POINTER }
     let .Some(ctx) = current_context_token(mut state) else { return CO_E_NOTINITIALIZED }
@@ -354,11 +387,11 @@ priv fn co_get_context_token(mut state: CombaseCoreState, token_va: u64) -> i32 
 
 priv fn co_get_object_context(
     mut state: CombaseCoreState, iid_va: u64, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !is_accessible(out_va, 8u64, true) { return E_POINTER }
     let _ = guest_wr_u64(out_va, 0u64)
     if CombaseCoreHost.ctx_query_active_service(iid_va, out_va) is .Some(hr) { return hr }
-    let .Some(tok) = default_apartment_context_token(mut state, CombaseCoreHost.current_thread_id()) else {
+    let .Some(tok) = default_apartment_context_token_io(mut state, CombaseCoreHost.current_thread_id()) else {
         return CO_E_NOTINITIALIZED
     }
     ctx_qi(mut state, tok, iid_va, out_va)
@@ -366,14 +399,14 @@ priv fn co_get_object_context(
 
 priv fn co_get_default_context(
     mut state: CombaseCoreState, apartment: i32, iid_va: u64, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !is_accessible(out_va, 8u64, true) { return E_INVALIDARG }
     let _ = guest_wr_u64(out_va, 0u64)
     if iid_va == 0u64 || !is_accessible(iid_va, 16u64, false) { return E_INVALIDARG }
     if apartment != APTTYPE_CURRENT && apartment != APTTYPE_MTA && apartment != APTTYPE_NA && apartment != APTTYPE_MAINSTA {
         return E_INVALIDARG
     }
-    let .Some(cur) = default_apartment_context_token(mut state, CombaseCoreHost.current_thread_id()) else {
+    let .Some(cur) = default_apartment_context_token_io(mut state, CombaseCoreHost.current_thread_id()) else {
         return CO_E_NOTINITIALIZED
     }
     if apartment == APTTYPE_CURRENT { return ctx_qi(mut state, cur, iid_va, out_va) }
@@ -389,7 +422,8 @@ priv fn co_get_default_context(
 }
 
 priv fn ro_get_apartment_identifier(state: CombaseCoreState, id_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost
+    port_guest_mem.GuestMemSys, CombaseCoreHost,
+    win32_rt_base.GuestIo
 } {
     if id_va == 0u64 { return E_INVALIDARG }
     let .Some(apt) = current_apartment_id(state) else { return CO_E_NOTINITIALIZED }
@@ -398,7 +432,8 @@ priv fn ro_get_apartment_identifier(state: CombaseCoreState, id_va: u64) -> i32 
 }
 
 priv fn ro_initialize(mut state: CombaseCoreState, init_type: u32) -> i32 needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost
+    port_guest_mem.GuestMemSys, CombaseCoreHost,
+    win32_rt_base.GuestIo
 } {
     let coinit: u32 = match init_type {
         0u32 => COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE
@@ -409,7 +444,7 @@ priv fn ro_initialize(mut state: CombaseCoreState, init_type: u32) -> i32 needs 
     let tid = CombaseCoreHost.current_thread_id()
     if CombaseCoreHost.co_initialize_ex(coinit) is .Handled(hr) {
         if hr == S_OK && !state.thread_apts.contains(tid) {
-            set_proxy_apartment(mut state, tid, .Some(is_mta))
+            set_proxy_apartment_io(mut state, tid, .Some(is_mta))
         }
         return hr
     }
@@ -423,12 +458,13 @@ priv fn ro_initialize(mut state: CombaseCoreState, init_type: u32) -> i32 needs 
         state.thread_apts.insert(tid, next)
         return S_FALSE
     }
-    set_proxy_apartment(mut state, tid, .Some(is_mta))
+    set_proxy_apartment_io(mut state, tid, .Some(is_mta))
     S_OK
 }
 
 priv fn ro_uninitialize(mut state: CombaseCoreState) needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost
+    port_guest_mem.GuestMemSys, CombaseCoreHost,
+    win32_rt_base.GuestIo
 } {
     let tid = CombaseCoreHost.current_thread_id()
     if CombaseCoreHost.co_uninitialize() { return }
@@ -439,21 +475,21 @@ priv fn ro_uninitialize(mut state: CombaseCoreState) needs {
             state.thread_apts.insert(tid, next)
         } else {
             state.thread_apts.insert(tid, entry)
-            set_proxy_apartment(mut state, tid, .None)
+            set_proxy_apartment_io(mut state, tid, .None)
         }
     }
 }
 
 priv fn ro_register_activation_factories(
     mut state: CombaseCoreState, class_ids_va: u64, cbs_va: u64, count: u32, cookie_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if cookie_va == 0u64 { return E_INVALIDARG }
     let _ = guest_wr_u64(cookie_va, 0u64)
     if count == 0u32 || class_ids_va == 0u64 || cbs_va == 0u64 { return E_INVALIDARG }
     let entries: Vec<RoFactoryEntry> = Vec.with_capacity(count.to_u64())
     for i in 0u64..count.to_u64() {
-        let hstr = port_guest_mem.GuestMemSys.rd_u64(class_ids_va + i * 8u64)
-        let cb = port_guest_mem.GuestMemSys.rd_u64(cbs_va + i * 8u64)
+        let hstr = gio_rd_u64(class_ids_va + i * 8u64)
+        let cb = gio_rd_u64(cbs_va + i * 8u64)
         let name = hstring_to_str_lossy(hstr)
         if name.is_empty() || cb == 0u64 { return E_INVALIDARG }
         entries.push(RoFactoryEntry { name, callback: cb })
@@ -492,7 +528,7 @@ priv fn find_ro_factory_callback(state: CombaseCoreState, class_name: str) -> Op
 
 priv fn ro_get_activation_factory(
     mut state: CombaseCoreState, class_id: u64, iid_va: u64, factory_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     if factory_va == 0u64 { return E_POINTER }
     let _ = guest_wr_u64(factory_va, 0u64)
     let .Some(iid) = guest_read_guid_checked(iid_va) else { return E_INVALIDARG }
@@ -541,7 +577,7 @@ priv fn ro_get_activation_factory(
 
 priv fn ro_activate_instance(
     mut state: CombaseCoreState, class_id: u64, instance_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     if instance_va == 0u64 { return E_POINTER }
     let _ = guest_wr_u64(instance_va, 0u64)
     let scratch = alloc_scratch(mut state, 24u64)
@@ -613,7 +649,7 @@ priv fn co_disable_call_cancellation(mut state: CombaseCoreState, reserved: u64)
 
 priv fn co_switch_call_context(
     mut state: CombaseCoreState, context_va: u64, prev_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     if prev_va == 0u64 || !is_accessible(prev_va, 8u64, true) { return E_POINTER }
     let tid = CombaseCoreHost.current_thread_id()
     let ts = get_thread_state(state, tid)
@@ -627,7 +663,7 @@ priv fn co_switch_call_context(
 
 priv fn co_get_call_context(
     mut state: CombaseCoreState, iid_va: u64, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     let tid = CombaseCoreHost.current_thread_id()
     let ctx = get_thread_state(state, tid).call_context
     if ctx == 0u64 { return RPC_E_CALL_COMPLETE }
@@ -647,7 +683,7 @@ priv fn co_get_call_context(
     }
 }
 
-priv fn co_file_time_now(ft_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+priv fn co_file_time_now(ft_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     if ft_va == 0u64 { return E_INVALIDARG }
     let ft = CombaseCoreHost.now_filetime() ?? 0u64
     let _ = guest_wr_u32(ft_va, (ft & 0xFFFF_FFFFu64).to_u32())
@@ -656,7 +692,8 @@ priv fn co_file_time_now(ft_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, 
 }
 
 priv fn co_get_current_logical_thread_id(mut state: CombaseCoreState, pguid_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost
+    port_guest_mem.GuestMemSys, CombaseCoreHost,
+    win32_rt_base.GuestIo
 } {
     if pguid_va == 0u64 { return E_INVALIDARG }
     let tid = CombaseCoreHost.current_thread_id()
@@ -689,7 +726,8 @@ priv fn registry_guid(subkey: str) -> Option<Result<Guid, i32>> needs { CombaseC
 }
 
 priv fn co_register_ps_clsid(mut state: CombaseCoreState, iid_va: u64, clsid_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost
+    port_guest_mem.GuestMemSys, CombaseCoreHost,
+    win32_rt_base.GuestIo
 } {
     if current_apartment_id(state).is_none() || state.apt_users == 0u64 { return CO_E_NOTINITIALIZED }
     let .Some(iid) = guest_read_guid_checked(iid_va) else { return E_INVALIDARG }
@@ -699,7 +737,8 @@ priv fn co_register_ps_clsid(mut state: CombaseCoreState, iid_va: u64, clsid_va:
 }
 
 priv fn co_get_ps_clsid(state: CombaseCoreState, iid_va: u64, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost
+    port_guest_mem.GuestMemSys, CombaseCoreHost,
+    win32_rt_base.GuestIo
 } {
     if current_apartment_id(state).is_none() { return CO_E_NOTINITIALIZED }
     if iid_va == 0u64 || out_va == 0u64 { return E_INVALIDARG }
@@ -717,7 +756,8 @@ priv fn co_get_ps_clsid(state: CombaseCoreState, iid_va: u64, out_va: u64) -> i3
 }
 
 priv fn co_get_treat_as_class(old_va: u64, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost
+    port_guest_mem.GuestMemSys, CombaseCoreHost,
+    win32_rt_base.GuestIo
 } {
     if old_va == 0u64 || out_va == 0u64 { return E_INVALIDARG }
     let .Some(old_g) = guest_read_guid(old_va) else { return E_INVALIDARG }
@@ -734,7 +774,8 @@ priv fn co_get_treat_as_class(old_va: u64, out_va: u64) -> i32 needs {
 }
 
 priv fn co_treat_as_class(old_va: u64, new_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost
+    port_guest_mem.GuestMemSys, CombaseCoreHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(orig) = guest_read_guid_checked(old_va) else { return E_INVALIDARG }
     let .Some(repl) = guest_read_guid_checked(new_va) else { return E_INVALIDARG }
@@ -771,7 +812,8 @@ priv fn co_treat_as_class(old_va: u64, new_va: u64) -> i32 needs {
 }
 
 priv fn prog_id_from_clsid(mut state: CombaseCoreState, clsid_va: u64, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost
+    port_guest_mem.GuestMemSys, CombaseCoreHost,
+    win32_rt_base.GuestIo
 } {
     if out_va == 0u64 { return E_INVALIDARG }
     let _ = guest_wr_u64(out_va, 0u64)
@@ -795,7 +837,7 @@ priv fn prog_id_from_clsid(mut state: CombaseCoreState, clsid_va: u64, out_va: u
 
 priv fn client_security_call(
     mut state: CombaseCoreState, proxy_va: u64, slot: u64, extra: [u64]
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     if proxy_va == 0u64 { return E_INVALIDARG }
     let .Ok(_) = com_read_slot(proxy_va, 0u64) else { return E_POINTER }
     let sec = match com_call_qi(mut state, proxy_va, IID_ICLIENT_SECURITY) {
@@ -824,12 +866,13 @@ priv fn co_query_proxy_blanket(
     mut state: CombaseCoreState,
     proxy: u64, authn_svc: u64, authz_svc: u64, principal: u64,
     authn_lvl: u64, imp_lvl: u64, identity: u64, caps: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     client_security_call(mut state, proxy, 3u64, [authn_svc, authz_svc, principal, authn_lvl, imp_lvl, identity, caps])
 }
 
 priv fn co_copy_proxy(mut state: CombaseCoreState, proxy: u64, copy_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost
+    port_guest_mem.GuestMemSys, CombaseCoreHost,
+    win32_rt_base.GuestIo
 } {
     if proxy == 0u64 || copy_va == 0u64 { return E_POINTER }
     let _ = guest_wr_u64(copy_va, 0u64)

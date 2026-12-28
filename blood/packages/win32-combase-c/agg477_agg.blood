@@ -60,7 +60,8 @@ priv fn agg_add_ref_by_base(mut state: CombaseCState, base: u64) -> u32 {
 }
 
 priv fn agg_release_by_base(mut state: CombaseCState, base: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, CombaseCHost
+    port_guest_mem.GuestMemSys, CombaseCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(e) = state.live_agg_ids.get_cloned(base) else { return 0u32 }
     match release_u32(e.refs) {
@@ -83,7 +84,8 @@ priv fn agg_release_by_base(mut state: CombaseCState, base: u64) -> u32 needs {
 }
 
 priv fn agg_is_implemented(mut state: CombaseCState, base: u64, iid: Guid) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, CombaseCHost
+    port_guest_mem.GuestMemSys, CombaseCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(e) = state.live_agg_ids.get_cloned(base) else { return .Err(E_INVALIDARG) }
     if iid == IID_IUNKNOWN || iid == IID_IMULTI_QI || iid == IID_IAGGREGATED_IDENTITY {
@@ -111,7 +113,7 @@ priv fn agg_lazy_create_handler(
     this_va: u64,
     clsid: Guid,
     std_id_base: u64,
-) -> Result<WatchedUnknown, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> Result<WatchedUnknown, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     let (hr, created) = CombaseCHost.co_create_instance(
         clsid, this_va, CLSCTX_INPROC_HANDLER | CLSCTX_NO_CUSTOM_MARSHAL, IID_IUNKNOWN,
     )
@@ -207,7 +209,7 @@ priv fn agg_qi(
     this_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if this_va == 0u64 || !state.live_agg_ids.contains(this_va) { return E_INVALIDARG }
     if clear_guest_ptr(ppv_va).is_err() { return E_POINTER }
     let out_gen = CombaseCHost.span_generation(ppv_va, 8u64)
@@ -218,7 +220,7 @@ priv fn agg_qi(
                 let _ = agg_release_by_base(mut state, this_va)
                 return E_POINTER
             }
-            port_guest_mem.GuestMemSys.wr_u64(ppv_va, ptr)
+            gio_wr_u64(ppv_va, ptr)
             return S_OK
         }
         .Err(hr) => {
@@ -282,14 +284,15 @@ priv fn agg_qi(
             let _ = agg_release_by_base(mut state, this_va)
             return E_POINTER
         }
-        port_guest_mem.GuestMemSys.wr_u64(ppv_va, result_ptr)
+        gio_wr_u64(ppv_va, result_ptr)
     }
     let _ = agg_release_by_base(mut state, this_va)
     qhr
 }
 
 priv fn agg_rollback_local(mut state: CombaseCState, base: u64, count: u64) needs {
-    port_guest_mem.GuestMemSys, CombaseCHost
+    port_guest_mem.GuestMemSys, CombaseCHost,
+    win32_rt_base.GuestIo
 } {
     for _ in 0u64..count {
         let _ = agg_release_by_base(mut state, base)
@@ -301,7 +304,7 @@ priv fn agg_query_multiple_interfaces(
     this_va: u64,
     c_mqis: u32,
     p_mqis: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if this_va == 0u64 || !state.live_agg_ids.contains(this_va) { return E_INVALIDARG }
     let count = c_mqis.to_u64()
     if count == 0u64 { return S_OK }
@@ -418,9 +421,9 @@ priv fn agg_query_multiple_interfaces(
                 let g_ptr = stage + mqis_bytes + k * 16u64
                 guest_write_guid_raw(g_ptr, unresolved_iid[k])
                 let s_slot = stage + k * MULTI_QI_BYTES
-                port_guest_mem.GuestMemSys.wr_u64(s_slot, g_ptr)
-                port_guest_mem.GuestMemSys.wr_u64(s_slot + 8u64, 0u64)
-                port_guest_mem.GuestMemSys.wr_u32(s_slot + 16u64, E_NOINTERFACE.cast_unsigned())
+                gio_wr_u64(s_slot, g_ptr)
+                gio_wr_u64(s_slot + 8u64, 0u64)
+                gio_wr_u32(s_slot + 16u64, E_NOINTERFACE.cast_unsigned())
             }
             let m_args: [u64; 3] = [handler_mqi, unres_count, stage]
             mqi_hr = ((invoke_target(mut state, mqi_fn, m_args) ?? E_FAIL.cast_unsigned().to_u64()) & 0xFFFF_FFFFu64).to_u32().cast_signed()
@@ -428,8 +431,8 @@ priv fn agg_query_multiple_interfaces(
             if readable_range(stage, mqis_bytes + guids_bytes) {
                 for k in 0u64..unres_count {
                     let s_slot = stage + k * MULTI_QI_BYTES
-                    let itf = port_guest_mem.GuestMemSys.rd_u64(s_slot + 8u64)
-                    let hr = port_guest_mem.GuestMemSys.rd_u32(s_slot + 16u64).cast_signed()
+                    let itf = gio_rd_u64(s_slot + 8u64)
+                    let hr = gio_rd_u32(s_slot + 16u64).cast_signed()
                     let orig = unresolved_idx[k]
                     if hr >= 0i32 && itf != 0u64 {
                         slots[orig] = .HandlerResult(itf, hr)
@@ -468,16 +471,16 @@ priv fn agg_query_multiple_interfaces(
         match slots[i] {
             .Prepopulated => {}
             .LocalHit(ptr) => {
-                port_guest_mem.GuestMemSys.wr_u64(slot + 8u64, ptr)
-                port_guest_mem.GuestMemSys.wr_u32(slot + 16u64, S_OK.cast_unsigned())
+                gio_wr_u64(slot + 8u64, ptr)
+                gio_wr_u32(slot + 16u64, S_OK.cast_unsigned())
             }
             .BadIid => {
-                port_guest_mem.GuestMemSys.wr_u64(slot + 8u64, 0u64)
-                port_guest_mem.GuestMemSys.wr_u32(slot + 16u64, E_POINTER.cast_unsigned())
+                gio_wr_u64(slot + 8u64, 0u64)
+                gio_wr_u32(slot + 16u64, E_POINTER.cast_unsigned())
             }
             .HandlerResult(ptr, hr) => {
-                port_guest_mem.GuestMemSys.wr_u64(slot + 8u64, ptr)
-                port_guest_mem.GuestMemSys.wr_u32(slot + 16u64, hr.cast_unsigned())
+                gio_wr_u64(slot + 8u64, ptr)
+                gio_wr_u32(slot + 16u64, hr.cast_unsigned())
             }
         }
     }
@@ -498,7 +501,7 @@ priv fn agg_set_handler(
     mut state: CombaseCState,
     this_va: u64,
     p_unk: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if this_va == 0u64 { return E_INVALIDARG }
     if !enter_active_op(mut state, OP_AGG_SET_HANDLER, this_va) { return E_FAIL }
     let .Ok(watched) = watched_capture(p_unk) else {
@@ -552,7 +555,7 @@ priv fn dispatch_agg_id_vtable(
     mut state: CombaseCState,
     rel: u64,
     a: Win64Args,
-) -> CombaseCOutcome needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> CombaseCOutcome needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     match rel {
         0u64 => res_i32(agg_qi(mut state, a.rcx, a.rdx, a.r8))
         1u64 => res_u32(agg_add_ref_by_base(mut state, a.rcx))
@@ -568,7 +571,7 @@ pub fn internal_create_cagg_id(
     mut state: CombaseCState,
     rclsid_va: u64,
     pp_agg_id_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if clear_guest_ptr(pp_agg_id_va).is_err() { return E_POINTER }
     let out_gen = CombaseCHost.span_generation(pp_agg_id_va, 8u64)
     let .Ok(clsid) = read_guest_guid(rclsid_va) else { return E_POINTER }
@@ -577,7 +580,7 @@ pub fn internal_create_cagg_id(
     if !ensure_vtables(mut state) { return E_OUTOFMEMORY }
     let agg_base = priv_alloc(mut state, 8u64)
     if agg_base == 0u64 { return E_OUTOFMEMORY }
-    port_guest_mem.GuestMemSys.wr_u64(agg_base, state.vtables.agg_id)
+    gio_wr_u64(agg_base, state.vtables.agg_id)
     let .Ok(agg_outer) = watched_capture(agg_base) else {
         priv_free(mut state, agg_base)
         return E_OUTOFMEMORY
@@ -606,6 +609,6 @@ pub fn internal_create_cagg_id(
         let _ = agg_release_by_base(mut state, agg_base)
         return E_POINTER
     }
-    port_guest_mem.GuestMemSys.wr_u64(pp_agg_id_va, agg_base)
+    gio_wr_u64(pp_agg_id_va, agg_base)
     S_OK
 }

@@ -51,7 +51,7 @@ pub fn internal_com_token(st: Win32T3Winrt2State, slot: u32) -> u64 {
 
 /// Lazily materialize all 118 distinct COM/WinRT vtables in `st.heap`.
 /// Shared slots `0..6` serve `IUnknown` (`0..3`) and `IInspectable` (`3..6`).
-pub fn ensure_com_vtables(mut st: Win32T3Winrt2State) -> bool needs { port_guest_mem.GuestMemSys } {
+pub fn ensure_com_vtables(mut st: Win32T3Winrt2State) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if st.vtables_ready { return true }
     if st.destroyed { return false }
     let slot_map: Vec<u32> = Vec.with_capacity(COM_METHOD_COUNT)
@@ -96,7 +96,7 @@ pub fn alloc_com_obj(
     meta: u32,
     aux: u64,
     iids_null_e_invalidarg: bool,
-) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys } {
+) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !ensure_com_vtables(mut st) || ifaces.is_empty() { return .None }
     let n = ifaces.len()
     let base_va = state_heap_alloc(mut st, n * 8u64, false)
@@ -151,7 +151,7 @@ pub fn dll_can_unload_for(st: Win32T3Winrt2State, owner: u8) -> u64 {
     if st.live_counts[owner.to_u64()] == 0u32 { ret_i32(S_OK) } else { ret_i32(S_FALSE) }
 }
 
-pub fn dll_get_class_object_not_avail(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+pub fn dll_get_class_object_not_avail(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     write_null_out(a.r8)
     ret_i32(CLASS_E_CLASSNOTAVAILABLE)
 }
@@ -161,7 +161,7 @@ pub fn qi_new_obj(
     obj_va: u64,
     riid: Guid,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     let hr = com_qi_with_guid(mut st, obj_va, riid, out_va)
     let _ = com_release_va(mut st, obj_va)
     hr
@@ -186,7 +186,7 @@ pub fn check_com_method(
     st: Win32T3Winrt2State,
     obj_va: u64,
     slot: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(obj_va, 8u64, false) { return .Err(E_POINTER) }
     let vtbl = rd_u64(obj_va)
     let .Some(need) = checked_mul64(slot + 1u64, 8u64) else { return .Err(E_POINTER) }
@@ -204,11 +204,11 @@ pub fn invoke_com_fn(
     rdx: u64,
     r8: u64,
     r9: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     if st.com_depth >= MAX_COM_DEPTH { return .None }
     if com_slot_from_va_at(st.dispatch_base, st.dispatch_stride, fn_va) is .Some(slot) {
         st.com_depth += 1u32
-        let res = dispatch_com_slot_with_host(
+        let res = dispatch_com_slot_with_host_io(
             mut st,
             slot,
             Win64Args.from_host_call(rcx, rdx, r8, r9, 0u64),
@@ -226,7 +226,7 @@ pub fn com_call_slot(
     a1: u64,
     a2: u64,
     a3: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(obj_va, 8u64, false) { return E_POINTER }
     let vtbl = rd_u64(obj_va)
     let .Some(need) = checked_mul64(slot + 1u64, 8u64) else { return E_POINTER }
@@ -242,7 +242,7 @@ pub fn com_call_slot(
 pub fn com_call_add_ref(
     mut st: Win32T3Winrt2State,
     obj_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     if obj_va == 0u64 { return 0u32 }
     if lookup_iface(st, obj_va) is .Some(ie) {
         return com_add_ref_id(mut st, ie.obj_id)
@@ -261,7 +261,7 @@ pub fn com_call_add_ref(
 pub fn com_call_release(
     mut st: Win32T3Winrt2State,
     obj_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     if obj_va == 0u64 { return 0u32 }
     if lookup_iface(st, obj_va) is .Some(ie) {
         return com_release_id(mut st, ie.obj_id)
@@ -282,7 +282,7 @@ pub fn com_call_qi(
     obj_va: u64,
     riid: Guid,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     if lookup_iface(st, obj_va) is .Some(_) {
         return com_qi_with_guid(mut st, obj_va, riid, out_va)
     }
@@ -311,7 +311,7 @@ pub fn com_qi_with_guid(
     this_va: u64,
     iid: Guid,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(ppv_va, 8u64, true) { return E_POINTER }
     wr_u64(ppv_va, 0u64)
     let .Some(ie) = lookup_iface(st, this_va) else { return E_INVALIDARG }
@@ -338,7 +338,7 @@ pub fn com_qi_with_guid(
     E_NOINTERFACE
 }
 
-pub fn com_qi(mut st: Win32T3Winrt2State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+pub fn com_qi(mut st: Win32T3Winrt2State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     if a.rcx == 0u64 {
         if accessible_bytes(a.r8, 8u64, true) { wr_u64(a.r8, 0u64) }
         return if !accessible_bytes(a.r8, 8u64, true) { ret_i32(E_POINTER) } else { ret_i32(E_INVALIDARG) }
@@ -352,7 +352,7 @@ pub fn com_qi(mut st: Win32T3Winrt2State, a: Win64Args) -> u64 needs { port_gues
 pub fn com_release_id(
     mut st: Win32T3Winrt2State,
     obj_id: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     let .Some(obj) = st.objects.remove(obj_id) else { return 0u32 }
     if obj.pinned {
         let next = if obj.refs > 1u32 { obj.refs - 1u32 } else { 1u32 }
@@ -382,7 +382,7 @@ pub fn com_release_id(
 pub fn com_release_va(
     mut st: Win32T3Winrt2State,
     this_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     let .Some(ie) = lookup_iface(st, this_va) else { return 0u32 }
     com_release_id(mut st, ie.obj_id)
 }
@@ -391,7 +391,7 @@ priv fn destroy_com_obj_payload(
     mut st: Win32T3Winrt2State,
     obj_id: u32,
     obj: ComObj,
-) needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     match obj.kind {
         1u16 | 2u16 | 3u16 => {
             if st.async_ops.remove(obj_id) is .Some(d) {
@@ -541,7 +541,7 @@ priv fn destroy_com_obj_payload(
     }
 }
 
-pub fn com_get_iids(mut st: Win32T3Winrt2State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+pub fn com_get_iids(mut st: Win32T3Winrt2State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     let .Some(ie) = lookup_iface(st, a.rcx) else { return ret_i32(E_INVALIDARG) }
     let .Some(obj) = get_obj(st, ie.obj_id) else { return ret_i32(E_INVALIDARG) }
     let null_hr = if obj.iids_null_e_invalidarg { E_INVALIDARG } else { E_POINTER }
@@ -554,7 +554,7 @@ pub fn com_get_iids(mut st: Win32T3Winrt2State, a: Win64Args) -> u64 needs { por
     write_iids_out(mut st, a.rdx, a.r8, list.view_of(), null_hr)
 }
 
-pub fn com_get_rcn(mut st: Win32T3Winrt2State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+pub fn com_get_rcn(mut st: Win32T3Winrt2State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     let .Some(ie) = lookup_iface(st, a.rcx) else { return ret_i32(E_INVALIDARG) }
     let .Some(obj) = get_obj(st, ie.obj_id) else { return ret_i32(E_INVALIDARG) }
     if obj.kind == OBJ_VEC_VIEW_OBJ {
@@ -665,7 +665,7 @@ priv fn runtime_class_name_for_kind(kind: u16, meta: u32) -> str {
     }
 }
 
-pub fn com_get_trust(st: Win32T3Winrt2State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+pub fn com_get_trust(st: Win32T3Winrt2State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     if a.rcx == 0u64 { return ret_i32(E_INVALIDARG) }
     let _ = lookup_iface(st, a.rcx)
     write_trust_level(a.rdx)

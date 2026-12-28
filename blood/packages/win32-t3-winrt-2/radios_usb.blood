@@ -35,7 +35,7 @@ priv fn create_radio(
     name: str,
     kind: i32,
     state: i32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((id, va)) = alloc_com_obj(
         mut st,
         OBJ_RADIO,
@@ -61,7 +61,7 @@ pub fn radio_try_get_factory(
     class_name: str,
     riid: Guid,
     out_va: u64,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     if class_name != CLASS_RADIO { return .None }
     let .Some((_, va)) = alloc_com_obj(
         mut st,
@@ -83,7 +83,7 @@ pub fn dispatch_radio_com(
     iface_id: u16,
     m: u16,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     if iface_id == IF_RADIO {
         return match m {
             6u16 => {
@@ -211,7 +211,7 @@ pub fn usb_factory_class_name(meta: u32) -> str {
     }
 }
 
-priv fn create_usb_control(mut st: Win32T3Winrt2State, byte_val: u8) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn create_usb_control(mut st: Win32T3Winrt2State, byte_val: u8) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((_, va)) = alloc_com_obj(
         mut st,
         OBJ_USB_CONTROL,
@@ -226,7 +226,7 @@ priv fn create_usb_control(mut st: Win32T3Winrt2State, byte_val: u8) -> u64 need
     va
 }
 
-priv fn create_usb_packet_from_bytes(mut st: Win32T3Winrt2State, b: [u8; 8]) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn create_usb_packet_from_bytes(mut st: Win32T3Winrt2State, b: [u8; 8]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let ctrl = create_usb_control(mut st, b[0u64])
     if ctrl == 0u64 { return 0u64 }
     let .Some((id, va)) = alloc_com_obj(
@@ -257,7 +257,7 @@ pub fn usb_activate_instance(
     mut st: Win32T3Winrt2State,
     kind: u32,
     out_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(out_va, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(out_va, 0u64)
     let va = match kind {
@@ -294,7 +294,7 @@ pub fn usb_try_get_factory(
     class_name: str,
     riid: Guid,
     out_va: u64,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     let alloc = if class_name == CLASS_USB_DEVICE {
         alloc_com_obj(mut st, OBJ_USB_FAC, [IF_ACTIVATION_FACTORY, IF_USB_DEVICE_STATICS], [IID_IACTIVATIONFACTORY, IID_IUSB_DEVICE_STATICS], false, DLL_OWNER_USB, 0u32, 0u64, false)
     } else if class_name == CLASS_USB_DEV_CLASS {
@@ -318,7 +318,7 @@ pub fn usb_try_get_factory(
 // USB COM property-read helpers (via COM slots, supporting guest objects)
 // ---------------------------------------------------------------------------
 
-priv fn com_read_u8(mut st: Win32T3Winrt2State, obj_va: u64, slot: u64) -> Result<u8, i32> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+priv fn com_read_u8(mut st: Win32T3Winrt2State, obj_va: u64, slot: u64) -> Result<u8, i32> needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     let tmp = state_heap_alloc(mut st, 8u64, true)
     if tmp == 0u64 { return .Err(E_OUTOFMEMORY) }
     let hr = com_call_slot(mut st, obj_va, slot, tmp, 0u64, 0u64)
@@ -327,7 +327,7 @@ priv fn com_read_u8(mut st: Win32T3Winrt2State, obj_va: u64, slot: u64) -> Resul
     if hr < 0i32 { .Err(hr) } else { .Ok(v) }
 }
 
-priv fn com_read_u32(mut st: Win32T3Winrt2State, obj_va: u64, slot: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+priv fn com_read_u32(mut st: Win32T3Winrt2State, obj_va: u64, slot: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     let tmp = state_heap_alloc(mut st, 8u64, true)
     if tmp == 0u64 { return .Err(E_OUTOFMEMORY) }
     let hr = com_call_slot(mut st, obj_va, slot, tmp, 0u64, 0u64)
@@ -336,7 +336,7 @@ priv fn com_read_u32(mut st: Win32T3Winrt2State, obj_va: u64, slot: u64) -> Resu
     if hr < 0i32 { .Err(hr) } else { .Ok(v) }
 }
 
-priv fn com_read_u64(mut st: Win32T3Winrt2State, obj_va: u64, slot: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+priv fn com_read_u64(mut st: Win32T3Winrt2State, obj_va: u64, slot: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     let tmp = state_heap_alloc(mut st, 8u64, true)
     if tmp == 0u64 { return .Err(E_OUTOFMEMORY) }
     let hr = com_call_slot(mut st, obj_va, slot, tmp, 0u64, 0u64)
@@ -349,7 +349,7 @@ priv fn usb_buffer_read_exact(
     mut st: Win32T3Winrt2State,
     buf_va: u64,
     need: u32,
-) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     if buf_va == 0u64 { return .Err(E_INVALIDARG) }
     let len = match com_read_u32(mut st, buf_va, 7u64) {
         .Ok(v) => v
@@ -380,7 +380,7 @@ priv fn usb_buffer_read_exact(
 priv fn usb_class_filter(
     mut st: Win32T3Winrt2State,
     cls_va: u64,
-) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     let code = match com_read_u8(mut st, cls_va, 6u64) {
         .Ok(v) => v
         .Err(hr) => return .Err(hr)
@@ -416,7 +416,7 @@ priv fn usb_parse_descriptor(
     mut st: Win32T3Winrt2State,
     is_config: bool,
     desc_va: u64,
-) -> Result<Option<u64>, i32> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> Result<Option<u64>, i32> needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     if desc_va == 0u64 { return .Err(E_INVALIDARG) }
     let expected: u8 = if is_config { 2u8 } else { 4u8 }
     let dlen = match com_read_u8(mut st, desc_va, 6u64) {
@@ -465,7 +465,7 @@ priv fn usb_parse_descriptor(
 // USB COM dispatch (`68..=76`)
 // ---------------------------------------------------------------------------
 
-priv fn usb_ctrl_get_field(obj: ComObj, shift: u8, mask: u8, out_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+priv fn usb_ctrl_get_field(obj: ComObj, shift: u8, mask: u8, out_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(out_va, 4u64, true) { return ret_i32(E_POINTER) }
     let raw = low_u8(obj.meta.to_u64())
     wr_i32(out_va, ((raw >> shift) & mask).to_u32().cast_signed())
@@ -489,7 +489,7 @@ priv fn dispatch_usb_parse_statics(
     is_config: bool,
     m: u16,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     if m == 6u16 {
         if !accessible_bytes(a.r8, 8u64, true) || !accessible_bytes(a.r9, 1u64, true) {
             return .Some(ret_i32(E_POINTER))
@@ -528,7 +528,7 @@ pub fn dispatch_usb_com(
     iface_id: u16,
     m: u16,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     match iface_id {
         68u16 => match m {
             6u16 => {

@@ -22,7 +22,8 @@ pub enum CombaseCUnlockedResult {
 }
 
 priv fn invoke_target_unlocked(fn_va: u64, args: [u64]) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease
+    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease,
+    win32_rt_base.GuestIo
 } {
     if is_com_vtable_va(fn_va) {
         let .Some(st) = CombaseCStateLease.take() else { return .None }
@@ -34,7 +35,8 @@ priv fn invoke_target_unlocked(fn_va: u64, args: [u64]) -> Option<u64> needs {
 }
 
 priv fn com_call_add_ref_unlocked(obj_va: u64) -> Option<u32> needs {
-    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease
+    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease,
+    win32_rt_base.GuestIo
 } {
     if obj_va == 0u64 { return .None }
     let .Ok(fn_va) = com_method_hr(obj_va, 1u64) else { return .None }
@@ -43,7 +45,8 @@ priv fn com_call_add_ref_unlocked(obj_va: u64) -> Option<u32> needs {
 }
 
 priv fn com_call_release_unlocked(obj_va: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease
+    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease,
+    win32_rt_base.GuestIo
 } {
     if obj_va == 0u64 { return 0u32 }
     let .Ok(fn_va) = com_method_hr(obj_va, 2u64) else { return 0u32 }
@@ -51,7 +54,8 @@ priv fn com_call_release_unlocked(obj_va: u64) -> u32 needs {
 }
 
 priv fn watched_add_ref_unlocked(w: WatchedUnknown) -> Result<u32, i32> needs {
-    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease
+    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease,
+    win32_rt_base.GuestIo
 } {
     let target = watched_target(w, 1u64)?
     let args: [u64; 1] = [w.ptr]
@@ -60,7 +64,8 @@ priv fn watched_add_ref_unlocked(w: WatchedUnknown) -> Result<u32, i32> needs {
 }
 
 priv fn watched_release_unlocked(w: WatchedUnknown) -> u32 needs {
-    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease
+    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Ok(target) = watched_target(w, 2u64) else { return 0u32 }
     let args: [u64; 1] = [w.ptr]
@@ -68,7 +73,8 @@ priv fn watched_release_unlocked(w: WatchedUnknown) -> u32 needs {
 }
 
 priv fn watched_qi_unlocked(w: WatchedUnknown, iid: Guid) -> Option<Result<(i32, u64), i32>> needs {
-    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease
+    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease,
+    win32_rt_base.GuestIo
 } {
     let target = match watched_target(w, 0u64) {
         .Ok(t) => t
@@ -82,7 +88,7 @@ priv fn watched_qi_unlocked(w: WatchedUnknown, iid: Guid) -> Option<Result<(i32,
     let args: [u64; 3] = [w.ptr, scratch, scratch + 16u64]
     let raw_opt = invoke_target_unlocked(target, args)
     let out = if readable_range(scratch, 24u64) {
-        port_guest_mem.GuestMemSys.rd_u64(scratch + 16u64)
+        gio_rd_u64(scratch + 16u64)
     } else {
         0u64
     }
@@ -95,7 +101,8 @@ priv fn watched_qi_unlocked(w: WatchedUnknown, iid: Guid) -> Option<Result<(i32,
 }
 
 priv fn agg_release_by_base_unlocked(base: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease
+    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = CombaseCStateLease.take() else { return 0u32 }
     let .Some(e) = st.live_agg_ids.get_cloned(base) else {
@@ -132,7 +139,8 @@ priv fn agg_lazy_create_handler_unlocked(
     clsid: Guid,
     std_id_base: u64,
 ) -> Option<Result<WatchedUnknown, i32>> needs {
-    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease
+    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease,
+    win32_rt_base.GuestIo
 } {
     let (hr, created) = CombaseCHost.co_create_instance(
         clsid, this_va, CLSCTX_INPROC_HANDLER | CLSCTX_NO_CUSTOM_MARSHAL, IID_IUNKNOWN,
@@ -247,7 +255,8 @@ priv fn agg_qi_unlocked(
     riid_va: u64,
     ppv_va: u64,
 ) -> CombaseCUnlockedResult needs {
-    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease
+    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = CombaseCStateLease.take() else { return .StateUnavailable }
     if this_va == 0u64 || !st.live_agg_ids.contains(this_va) {
@@ -270,7 +279,7 @@ priv fn agg_qi_unlocked(
                 let _ = agg_release_by_base_unlocked(this_va)
                 return .Handled(res_i32(E_POINTER))
             }
-            port_guest_mem.GuestMemSys.wr_u64(ppv_va, ptr)
+            gio_wr_u64(ppv_va, ptr)
             CombaseCStateLease.put(move st)
             return .Handled(res_i32(S_OK))
         }
@@ -367,7 +376,7 @@ priv fn agg_qi_unlocked(
             let _ = agg_release_by_base_unlocked(this_va)
             return .Handled(res_i32(E_POINTER))
         }
-        port_guest_mem.GuestMemSys.wr_u64(ppv_va, result_ptr)
+        gio_wr_u64(ppv_va, result_ptr)
     }
     let _ = agg_release_by_base_unlocked(this_va)
     .Handled(res_i32(qhr))
@@ -378,7 +387,7 @@ priv fn notify_message_filter_unlocked(
     apt_id: u64,
     elapsed_ms: u32,
     nested: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease, win32_rt_base.GuestIo } {
     let .Some(st) = CombaseCStateLease.take() else { return S_OK }
     let entry_opt = st.msg_filters.get_cloned(tid)
     CombaseCStateLease.put(move st)
@@ -414,7 +423,8 @@ priv fn notify_message_filter_unlocked(
 }
 
 priv fn pump_modal_messages_unlocked(tid: u32, token: u64) -> bool needs {
-    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease
+    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease,
+    win32_rt_base.GuestIo
 } {
     let remove_flags = PM_REMOVE | PM_NOYIELD
     let paint_flags = remove_flags | ((QS_PAINT | QS_SENDMESSAGE) << 16u32)
@@ -451,9 +461,9 @@ priv fn pump_modal_messages_unlocked(tid: u32, token: u64) -> bool needs {
             CombaseCHost.peek_message_w(msg_va, 0u64, 0u32, 0u32, paint_flags)
         }
         if !got { break false }
-        let hwnd = port_guest_mem.GuestMemSys.rd_u64(msg_va)
-        let message = port_guest_mem.GuestMemSys.rd_u32(msg_va + 8u64)
-        let wparam = port_guest_mem.GuestMemSys.rd_u64(msg_va + 16u64)
+        let hwnd = gio_rd_u64(msg_va)
+        let message = gio_rd_u32(msg_va + 8u64)
+        let wparam = gio_rd_u64(msg_va + 16u64)
         if message == WM_QUIT {
             if CombaseCStateLease.take() is .Some(st_q) {
                 if ctrl_get_frame(st_q, tid, token) is .Some(fq) {
@@ -484,7 +494,8 @@ priv fn pump_modal_messages_unlocked(tid: u32, token: u64) -> bool needs {
 }
 
 priv fn modal_handle_wake_for_msg_unlocked(tid: u32, token: u64) -> bool needs {
-    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease
+    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = CombaseCStateLease.take() else { return false }
     let .Some(f) = ctrl_get_frame(st, tid, token) else {
@@ -519,7 +530,8 @@ priv fn modal_handle_wake_for_msg_unlocked(tid: u32, token: u64) -> bool needs {
 }
 
 priv fn internal_ole_modal_loop_block_fn_unlocked() -> CombaseCUnlockedResult needs {
-    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease
+    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease,
+    win32_rt_base.GuestIo
 } {
     let apt = CombaseCHost.current_apartment()
     if apt.kind != .Sta { return .Handled(res_i32(E_UNEXPECTED)) }
@@ -632,7 +644,8 @@ priv fn internal_ole_modal_loop_block_fn_unlocked() -> CombaseCUnlockedResult ne
 }
 
 priv fn safe_release_fresh_unlocked(ptr: u64) needs {
-    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease
+    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease,
+    win32_rt_base.GuestIo
 } {
     if ptr == 0u64 { return }
     let .Ok(target) = com_method_hr(ptr, 2u64) else { return }
@@ -640,7 +653,8 @@ priv fn safe_release_fresh_unlocked(ptr: u64) needs {
 }
 
 priv fn agg_rollback_local_unlocked(base: u64, count: u64) needs {
-    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease
+    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease,
+    win32_rt_base.GuestIo
 } {
     for _ in 0u64..count {
         let _ = agg_release_by_base_unlocked(base)
@@ -652,7 +666,8 @@ priv fn agg_query_multiple_interfaces_unlocked(
     c_mqis: u32,
     p_mqis: u64,
 ) -> CombaseCUnlockedResult needs {
-    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease
+    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = CombaseCStateLease.take() else { return .StateUnavailable }
     if this_va == 0u64 || !st.live_agg_ids.contains(this_va) {
@@ -809,17 +824,17 @@ priv fn agg_query_multiple_interfaces_unlocked(
             let g_ptr = stage + mqis_bytes + k * 16u64
             guest_write_guid_raw(g_ptr, unresolved_iid[k])
             let s_slot = stage + k * MULTI_QI_BYTES
-            port_guest_mem.GuestMemSys.wr_u64(s_slot, g_ptr)
-            port_guest_mem.GuestMemSys.wr_u64(s_slot + 8u64, 0u64)
-            port_guest_mem.GuestMemSys.wr_u32(s_slot + 16u64, E_NOINTERFACE.cast_unsigned())
+            gio_wr_u64(s_slot, g_ptr)
+            gio_wr_u64(s_slot + 8u64, 0u64)
+            gio_wr_u32(s_slot + 16u64, E_NOINTERFACE.cast_unsigned())
         }
         mqi_hr = ((invoke_target_unlocked(mqi_fn, [handler_mqi, unres_count, stage]) ?? E_FAIL.cast_unsigned().to_u64()) & 0xFFFF_FFFFu64).to_u32().cast_signed()
         safe_release_fresh_unlocked(handler_mqi)
         if readable_range(stage, mqis_bytes + guids_bytes) {
             for k in 0u64..unres_count {
                 let s_slot = stage + k * MULTI_QI_BYTES
-                let itf = port_guest_mem.GuestMemSys.rd_u64(s_slot + 8u64)
-                let hr = port_guest_mem.GuestMemSys.rd_u32(s_slot + 16u64).cast_signed()
+                let itf = gio_rd_u64(s_slot + 8u64)
+                let hr = gio_rd_u32(s_slot + 16u64).cast_signed()
                 let orig = unresolved_idx[k]
                 if hr >= 0i32 && itf != 0u64 {
                     slots[orig] = .HandlerResult(itf, hr)
@@ -858,16 +873,16 @@ priv fn agg_query_multiple_interfaces_unlocked(
         match slots[i] {
             .Prepopulated => {}
             .LocalHit(ptr) => {
-                port_guest_mem.GuestMemSys.wr_u64(slot + 8u64, ptr)
-                port_guest_mem.GuestMemSys.wr_u32(slot + 16u64, S_OK.cast_unsigned())
+                gio_wr_u64(slot + 8u64, ptr)
+                gio_wr_u32(slot + 16u64, S_OK.cast_unsigned())
             }
             .BadIid => {
-                port_guest_mem.GuestMemSys.wr_u64(slot + 8u64, 0u64)
-                port_guest_mem.GuestMemSys.wr_u32(slot + 16u64, E_POINTER.cast_unsigned())
+                gio_wr_u64(slot + 8u64, 0u64)
+                gio_wr_u32(slot + 16u64, E_POINTER.cast_unsigned())
             }
             .HandlerResult(ptr, hr) => {
-                port_guest_mem.GuestMemSys.wr_u64(slot + 8u64, ptr)
-                port_guest_mem.GuestMemSys.wr_u32(slot + 16u64, hr.cast_unsigned())
+                gio_wr_u64(slot + 8u64, ptr)
+                gio_wr_u32(slot + 16u64, hr.cast_unsigned())
             }
         }
     }
@@ -886,7 +901,8 @@ priv fn agg_query_multiple_interfaces_unlocked(
 }
 
 priv fn std_outer_ref_unlocked(this_va: u64, slot: u64, is_add: bool) -> CombaseCUnlockedResult needs {
-    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease
+    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(base) = std_base(this_va, slot) else { return .Handled(res_u32(0u32)) }
     let .Some(st) = CombaseCStateLease.take() else { return .StateUnavailable }
@@ -929,7 +945,8 @@ priv fn std_inner_qi_unlocked(
     riid_va: u64,
     out_va: u64,
 ) -> CombaseCUnlockedResult needs {
-    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease
+    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(base) = std_base(this_va, slot) else { return .Handled(res_i32(E_INVALIDARG)) }
     let .Some(st) = CombaseCStateLease.take() else { return .StateUnavailable }
@@ -1000,7 +1017,7 @@ priv fn std_inner_qi_unlocked(
         }
         return .Handled(res_i32(E_POINTER))
     }
-    port_guest_mem.GuestMemSys.wr_u64(out_va, acq.ptr)
+    gio_wr_u64(out_va, acq.ptr)
     if pinned {
         if CombaseCStateLease.take() is .Some(st_p) {
             let _ = std_inner_release_by_base(mut st_p, base)
@@ -1014,7 +1031,8 @@ priv fn agg_set_handler_unlocked(
     this_va: u64,
     p_unk: u64,
 ) -> CombaseCUnlockedResult needs {
-    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease
+    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease,
+    win32_rt_base.GuestIo
 } {
     if this_va == 0u64 { return .Handled(res_i32(E_INVALIDARG)) }
     let .Some(st) = CombaseCStateLease.take() else { return .StateUnavailable }
@@ -1102,12 +1120,13 @@ priv fn co_wait_for_multiple_handles_unlocked(
     handles_va: u64,
     index_va: u64,
 ) -> CombaseCUnlockedResult needs {
-    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease
+    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease,
+    win32_rt_base.GuestIo
 } {
     if index_va == 0u64 { return .Handled(res_i32(E_INVALIDARG)) }
     if !writable_range(index_va, 4u64) { return .Handled(res_i32(E_POINTER)) }
     let index_gen = CombaseCHost.span_generation(index_va, 4u64)
-    port_guest_mem.GuestMemSys.wr_u32(index_va, 0u32)
+    gio_wr_u32(index_va, 0u32)
     if handles_va == 0u64 { return .Handled(res_i32(E_INVALIDARG)) }
     if count == 0u32 { return .Handled(res_i32(RPC_E_NO_SYNC)) }
     if count > 64u32 { return .Handled(res_i32(E_INVALIDARG)) }
@@ -1115,7 +1134,7 @@ priv fn co_wait_for_multiple_handles_unlocked(
     if !readable_range(handles_va, n * 8u64) { return .Handled(res_i32(E_POINTER)) }
     let handles: Vec<u64> = Vec.with_capacity(n)
     for i in 0u64..n {
-        handles.push(port_guest_mem.GuestMemSys.rd_u64(handles_va + i * 8u64))
+        handles.push(gio_rd_u64(handles_va + i * 8u64))
     }
     let wait_all = (flags & COWAIT_WAITALL) != 0u32
     let alertable = (flags & COWAIT_ALERTABLE) != 0u32
@@ -1230,7 +1249,8 @@ priv fn ro_report_failed_delegate_unlocked(
     delegate_va: u64,
     info_va: u64,
 ) -> CombaseCUnlockedResult needs {
-    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease
+    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease,
+    win32_rt_base.GuestIo
 } {
     if delegate_va == 0u64 || info_va == 0u64 { return .Handled(res_i32(E_INVALIDARG)) }
     let .Some(st) = CombaseCStateLease.take() else { return .StateUnavailable }
@@ -1265,10 +1285,10 @@ priv fn ro_report_failed_delegate_unlocked(
 /// Re-entrancy-safe `wait_uninitialize`: retires `CAptCallCtrl`, drops
 /// `InternalSTAInvoke` frames, and releases any `IMessageFilter` without
 /// holding `CombaseCStateLease`.
-pub fn wait_uninitialize_unlocked(
+pub fn wait_uninitialize_unlocked_io(
     apt_kind: ApartmentKind,
     apt_id: u64,
-) needs { port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease } {
+) needs { port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease, win32_rt_base.GuestIo } {
     let tid = CombaseCHost.current_thread_id()
     let filter_to_rel: u64 = 0u64
     if CombaseCStateLease.take() is .Some(st) {
@@ -1294,12 +1314,23 @@ pub fn wait_uninitialize_unlocked(
     }
 }
 
+/// Legacy `GuestIo.Direct` wrapper for `wait_uninitialize_unlocked_io`.
+pub fn wait_uninitialize_unlocked(
+    apt_kind: ApartmentKind,
+    apt_id: u64,
+) needs { port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        wait_uninitialize_unlocked_io(apt_kind, apt_id)
+    }
+}
+
 /// Dispatch callback-invoking `win32_combase_c` tokens with `CombaseCStateLease`.
-pub fn try_dispatch_unlocked(
+pub fn try_dispatch_unlocked_io(
     va: u64,
     a: Win64Args,
 ) -> CombaseCUnlockedResult needs {
-    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease
+    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease,
+    win32_rt_base.GuestIo
 } {
     if va >= COM_VTABLE_BASE && va < COM_VTABLE_END && ((va - COM_VTABLE_BASE) % DISPATCH_STRIDE) == 0u64 {
         let slot = (va - COM_VTABLE_BASE) / DISPATCH_STRIDE
@@ -1372,12 +1403,24 @@ pub fn try_dispatch_unlocked(
     .Fallback
 }
 
+/// Legacy `GuestIo.Direct` wrapper for `try_dispatch_unlocked_io`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> CombaseCUnlockedResult needs {
+    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
+    }
+}
+
 /// Update `in_msg_filter` for the STA call-control entry owning modal loop `token`.
-pub fn modal_loop_set_in_filter(
+pub fn modal_loop_set_in_filter_io(
     mut state: CombaseCState,
     token: u64,
     active: bool,
-) needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if token == 0u64 { return }
     let keys = state.call_ctrls.keys_view()
     for tid in keys {
@@ -1394,6 +1437,17 @@ pub fn modal_loop_set_in_filter(
             let _ = ctrl_set_in_msg_filter(mut state, tid, active)
             return
         }
+    }
+}
+
+/// Legacy `GuestIo.Direct` wrapper for `modal_loop_set_in_filter_io`.
+pub fn modal_loop_set_in_filter(
+    mut state: CombaseCState,
+    token: u64,
+    active: bool,
+) needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        modal_loop_set_in_filter_io(mut state, token, active)
     }
 }
 

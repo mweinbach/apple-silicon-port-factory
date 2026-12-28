@@ -30,7 +30,7 @@ priv fn alloc_com_obj(
     singleton: bool,
     initial_refs: u32,
     ifaces: [u64],
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if st.destroyed || ifaces.len() == 0u64 { return 0u64 }
     let bytes = ifaces.len() * 8u64
     let .Ok(base_va) = (try st.heap.alloc(0u32, bytes)) else { return 0u64 }
@@ -303,7 +303,7 @@ priv fn release_single_obj(
 priv fn drain_releases(
     mut st: Winrt3State,
     mut queue: Vec<u64>,
-) needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     while !queue.is_empty() {
         let .Ok(ptr) = try queue.pop() else { break }
         if ptr == 0u64 { continue }
@@ -320,7 +320,7 @@ priv fn drain_releases(
 priv fn obj_release(
     mut st: Winrt3State,
     obj_id: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     let queue: Vec<u64> = []
     let rem = release_single_obj(mut st, obj_id, mut queue)
     drain_releases(mut st, mut queue)
@@ -330,7 +330,7 @@ priv fn obj_release(
 priv fn com_add_ref(
     mut st: Winrt3State,
     ptr: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> bool needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return false }
     if resolve_this(st, ptr) is .Some(r) {
         let _ = obj_add_ref(mut st, r.obj_id)
@@ -346,7 +346,7 @@ priv fn com_add_ref(
 priv fn com_release(
     mut st: Winrt3State,
     ptr: u64,
-) needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return }
     let queue: Vec<u64> = [ptr]
     drain_releases(mut st, mut queue)
@@ -356,7 +356,7 @@ priv fn com_qi_external(
     mut st: Winrt3State,
     ptr: u64,
     iid: Guid,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return .Err(E_INVALIDARG) }
     if resolve_this(st, ptr) is .Some(r) {
         let .Some(slot_off) = obj_find_iface_slot(st, r.obj_id, iid) else { return .Err(E_NOINTERFACE) }
@@ -388,7 +388,7 @@ priv fn com_invoke_slot(
     slot: u64,
     a1: u64,
     a2: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return .None }
     let _ = st
     let .Ok(fn_va) = validated_com_method(ptr, slot) else { return .None }
@@ -406,7 +406,7 @@ priv fn event_add(
     handler_va: u64,
     out_token: u64,
     zero_out_first: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     if out_token == 0u64 { return E_POINTER }
     if zero_out_first { let _ = guest_wr_i64(out_token, 0i64) }
     let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
@@ -424,7 +424,7 @@ priv fn event_remove(
     this_va: u64,
     channel: u8,
     token: i64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
     if st.events.lookup(token) is .Some(sub) && sub.obj_id == r.obj_id && sub.channel == channel {
         let _ = st.events.remove(token)
@@ -694,7 +694,7 @@ priv fn obj_query_interface_guid(
     obj_id: u32,
     iid: Guid,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     if checked_write_null_out(ppv) < 0i32 { return E_POINTER }
     let .Some(slot_off) = obj_find_iface_slot(st, obj_id, iid) else { return E_NOINTERFACE }
     let _ = obj_add_ref(mut st, obj_id)
@@ -711,7 +711,7 @@ priv fn vt_qi(
     this_va: u64,
     riid_va: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
     if checked_write_null_out(ppv) < 0i32 { return E_POINTER }
     let slot = st.objs[r.obj_id.to_u64()]
@@ -739,7 +739,7 @@ priv fn vt_add_ref(mut st: Winrt3State, this_va: u64) -> u32 {
 priv fn vt_release(
     mut st: Winrt3State,
     this_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     let .Some(r) = resolve_this(st, this_va) else { return 0u32 }
     obj_release(mut st, r.obj_id)
 }
@@ -821,7 +821,7 @@ priv fn vt_get_iids(
     this_va: u64,
     out_count: u64,
     out_iids: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
     let slot = st.objs[r.obj_id.to_u64()]
     let list = obj_iids_list(st, slot)
@@ -887,7 +887,7 @@ priv fn vt_get_rcn(
     mut st: Winrt3State,
     this_va: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
     let slot = st.objs[r.obj_id.to_u64()]
     match obj_runtime_class_name(st, slot) {
@@ -903,7 +903,7 @@ priv fn vt_get_trust(
     st: Winrt3State,
     this_va: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     if resolve_this(st, this_va).is_none() { return E_POINTER }
     write_trust_level(out)
 }
@@ -912,7 +912,7 @@ priv fn vt_activate(
     mut st: Winrt3State,
     this_va: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
     let kind = st.objs[r.obj_id.to_u64()].kind
     match kind {
@@ -983,7 +983,7 @@ priv fn vt_to_string(
     mut st: Winrt3State,
     this_va: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
     let slot = st.objs[r.obj_id.to_u64()]
     match slot.kind {
@@ -1003,7 +1003,7 @@ priv fn get_or_create_singleton(
     sf_idx: u64,
     kind: ObjKind,
     ifaces: [u64],
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if st.destroyed { return 0u64 }
     let cur = st.singletons[sf_idx]
     if cur != 0u64 { return cur }
@@ -1017,7 +1017,7 @@ priv fn qi_singleton_out(
     fac_va: u64,
     iid: Guid,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     let .Some(r) = resolve_this(st, fac_va) else { return E_OUTOFMEMORY }
     obj_query_interface_guid(mut st, r.obj_id, iid, out)
 }
@@ -1027,7 +1027,7 @@ priv fn qi_fresh_out(
     fac_va: u64,
     iid: Guid,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     let .Some(r) = resolve_this(st, fac_va) else { return E_OUTOFMEMORY }
     let hr = obj_query_interface_guid(mut st, r.obj_id, iid, out)
     let _ = obj_release(mut st, r.obj_id)
@@ -1036,12 +1036,12 @@ priv fn qi_fresh_out(
 
 /// Cross-DLL helper for `RoGetActivationFactory` dispatch (`port_runner` wiring).
 /// Returns `.Some(hr)` when `class_name` belongs to one of the 12 DLLs in slot `0x8D`.
-pub fn try_get_activation_factory(
+pub fn try_get_activation_factory_io(
     mut st: Winrt3State,
     class_name: str,
     iid: Guid,
     out: u64,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     if st.destroyed { return .None }
     match class_name {
         "Windows.System.Threading.ThreadPool" => .Some(tp_try_factory(mut st, class_name, iid, out) ?? CLASS_E_CLASSNOTAVAILABLE)
@@ -1072,5 +1072,17 @@ pub fn try_get_activation_factory(
         | "Windows.Data.Json.JsonArray"
         | "Windows.Data.Json.JsonObject" => web_try_factory(mut st, class_name, iid, out)
         _ => .None
+    }
+}
+
+/// Legacy `GuestIo.Direct` wrapper for `try_get_activation_factory_io`.
+pub fn try_get_activation_factory(
+    mut st: Winrt3State,
+    class_name: str,
+    iid: Guid,
+    out: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_get_activation_factory_io(mut st, class_name, iid, out)
     }
 }

@@ -12,39 +12,39 @@ namespace win32_rpcrt4_b
 priv const SERVER_IF_SIZE: u64 = 96u64
 priv const MAX_IF_METHODS: u64 = 65536u64
 
-priv fn mgr_readable(st: Rpcrt4BState, addr: u64, bytes: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn mgr_readable(st: Rpcrt4BState, addr: u64, bytes: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if !accessible(st, addr, bytes, false) { return .Err(RPC_INVALID_ARG) }
     .Ok(())
 }
 
-priv fn mgr_rd_u32(st: Rpcrt4BState, base: u64, off: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn mgr_rd_u32(st: Rpcrt4BState, base: u64, off: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     match ndr_rd_u32(st, base, off) {
         .Ok(v) => .Ok(v)
         .Err(_) => .Err(RPC_INVALID_ARG)
     }
 }
 
-priv fn mgr_rd_u64(st: Rpcrt4BState, base: u64, off: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn mgr_rd_u64(st: Rpcrt4BState, base: u64, off: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     match ndr_rd_u64(st, base, off) {
         .Ok(v) => .Ok(v)
         .Err(_) => .Err(RPC_INVALID_ARG)
     }
 }
 
-priv fn mgr_rd_syntax(st: Rpcrt4BState, base: u64, off: u64) -> Result<[u8; 20], i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn mgr_rd_syntax(st: Rpcrt4BState, base: u64, off: u64) -> Result<[u8; 20], i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     match ndr_rd_syntax(st, base, off) {
         .Ok(v) => .Ok(v)
         .Err(_) => .Err(RPC_INVALID_ARG)
     }
 }
 
-priv fn mgr_interface_id(st: Rpcrt4BState, spec: u64) -> Result<[u8; 20], i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn mgr_interface_id(st: Rpcrt4BState, spec: u64) -> Result<[u8; 20], i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     mgr_readable(st, spec, SERVER_IF_SIZE)?
     if mgr_rd_u32(st, spec, 0u64)?.to_u64() != SERVER_IF_SIZE { return .Err(RPC_INVALID_ARG) }
     mgr_rd_syntax(st, spec, 4u64)
 }
 
-priv fn endpoint_read_interface(st: Rpcrt4BState, spec: u64) -> Result<[u8; 20], i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn endpoint_read_interface(st: Rpcrt4BState, spec: u64) -> Result<[u8; 20], i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if !accessible(st, spec, 96u64, false) || raw_rd_u32(spec) != 96u32 { return .Err(RPC_INVALID_ARG) }
     if raw_rd_syntax(spec + 24u64) != NDR32_SYNTAX { return .Err(RPC_UNSUPPORTED_TRANS_SYN) }
     .Ok(raw_rd_syntax(spec + 4u64))
@@ -79,7 +79,7 @@ priv fn op_i_rpc_if_inq_transfer_syntaxes(
     buffer_va: u64,
     capacity: u32,
     count_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if mgr_interface_id(st, spec) is .Err(e) { return e }
     if !accessible(st, count_va, 4u64, true) { return RPC_INVALID_ARG }
     if capacity != 0u32 {
@@ -100,13 +100,13 @@ priv fn op_i_rpc_if_inq_transfer_syntaxes(
     RPC_OK
 }
 
-priv fn mgr_read_uuid(st: Rpcrt4BState, va: u64) -> Result<[u8; 16], i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn mgr_read_uuid(st: Rpcrt4BState, va: u64) -> Result<[u8; 16], i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if va == 0u64 { return .Ok(NIL_UUID) }
     mgr_readable(st, va, 16u64)?
     .Ok(raw_rd_uuid(va))
 }
 
-priv fn mgr_capture_entries(st: Rpcrt4BState, base: u64, count: u64, is_dispatch: bool) -> Result<MgrEntries, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn mgr_capture_entries(st: Rpcrt4BState, base: u64, count: u64, is_dispatch: bool) -> Result<MgrEntries, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let .Some(bytes) = checked_mul64(count, 8u64) else { return .Err(RPC_INVALID_ARG) }
     mgr_readable(st, base, bytes)?
     let methods: Vec<u64> = Vec.with_capacity(count)
@@ -121,7 +121,7 @@ priv fn mgr_capture_entries(st: Rpcrt4BState, base: u64, count: u64, is_dispatch
     .Ok(MgrEntries { base, is_heap, methods: move methods, is_dispatch })
 }
 
-priv fn mgr_entries_live(st: Rpcrt4BState, entries: MgrEntries) -> bool needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn mgr_entries_live(st: Rpcrt4BState, entries: MgrEntries) -> bool needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let bytes = entries.methods.len() * 8u64
     if entries.is_heap {
         let .Some(sz) = Rpcrt4BHost.heap_size(entries.base) else { return false }
@@ -147,7 +147,7 @@ priv fn mgr_reg_clone(r: MgrRegistration) -> MgrRegistration {
     MgrRegistration { spec: r.spec, dispatch: mgr_entries_clone(r.dispatch), epv: mgr_entries_clone(r.epv) }
 }
 
-priv fn mgr_load(st: Rpcrt4BState, spec: u64, ty: [u8; 16], explicit: u64) -> Result<MgrRegistration, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn mgr_load(st: Rpcrt4BState, spec: u64, ty: [u8; 16], explicit: u64) -> Result<MgrRegistration, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if mgr_rd_syntax(st, spec, 24u64)? != NDR32_SYNTAX { return .Err(RPC_UNSUPPORTED_TRANS_SYN) }
     if mgr_rd_u32(st, spec, 88u64)? != 0u32 { return .Err(RPC_CANNOT_SUPPORT) }
     let table = mgr_rd_u64(st, spec, 48u64)?
@@ -169,7 +169,7 @@ priv fn mgr_load(st: Rpcrt4BState, spec: u64, ty: [u8; 16], explicit: u64) -> Re
     .Ok(MgrRegistration { spec, dispatch: move dispatch, epv: move epv })
 }
 
-priv fn mgr_get_live(mut st: Rpcrt4BState, key: MgrKey) -> Result<MgrRegistration, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn mgr_get_live(mut st: Rpcrt4BState, key: MgrKey) -> Result<MgrRegistration, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let .Some(entry) = st.managers.remove(key) else {
         let keys = st.managers.keys_view()
         for i in 0u64..keys.len() {
@@ -199,7 +199,7 @@ priv fn op_server_register_if(
     max_rpc_size: u32,
     callback: u64,
     security: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if flags != 0u32 || max_rpc_size != 0xFFFF_FFFFu32 || callback != 0u64 || security != 0u64 {
         return RPC_CANNOT_SUPPORT
     }
@@ -212,7 +212,7 @@ priv fn op_server_register_if(
     RPC_OK
 }
 
-priv fn op_server_inq_if(mut st: Rpcrt4BState, spec: u64, ty_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn op_server_inq_if(mut st: Rpcrt4BState, spec: u64, ty_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if !accessible(st, out_va, 8u64, true) { return RPC_INVALID_ARG }
     let if_id = match mgr_interface_id(st, spec) { .Ok(v) => v, .Err(e) => return e }
     let ty = match mgr_read_uuid(st, ty_va) { .Ok(v) => v, .Err(e) => return e }
@@ -221,7 +221,7 @@ priv fn op_server_inq_if(mut st: Rpcrt4BState, spec: u64, ty_va: u64, out_va: u6
     RPC_OK
 }
 
-priv fn op_server_unregister_if(mut st: Rpcrt4BState, spec: u64, ty_va: u64, rundown: bool) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn op_server_unregister_if(mut st: Rpcrt4BState, spec: u64, ty_va: u64, rundown: bool) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let has_if = spec != 0u64
     let want_if = if has_if {
         match mgr_interface_id(st, spec) { .Ok(v) => v, .Err(e) => return e }
@@ -252,7 +252,7 @@ priv fn op_server_unregister_if(mut st: Rpcrt4BState, spec: u64, ty_va: u64, run
 }
 
 /// Return distinct live registered server interface IDs (for `win32_rpcrt4_core`).
-pub fn managers_interfaces(mut st: Rpcrt4BState) -> Result<Vec<[u8; 20]>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+pub fn managers_interfaces_io(mut st: Rpcrt4BState) -> Result<Vec<[u8; 20]>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let keys: Vec<MgrKey> = []
     let kv = st.managers.keys_view()
     for i in 0u64..kv.len() { keys.push(kv[i]) }
@@ -269,6 +269,13 @@ pub fn managers_interfaces(mut st: Rpcrt4BState) -> Result<Vec<[u8; 20]>, i32> n
     .Ok(move ids)
 }
 
+/// Legacy `GuestIo.Direct` wrapper for `managers_interfaces_io`.
+pub fn managers_interfaces(mut st: Rpcrt4BState) -> Result<Vec<[u8; 20]>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        managers_interfaces_io(mut st)
+    }
+}
+
 @derive(Copy, Eq, Show)
 priv struct MgrRoute {
     service: MgrKey
@@ -277,12 +284,12 @@ priv struct MgrRoute {
     dispatch: u64
 }
 
-priv fn mgr_route(mut st: Rpcrt4BState, requested: [u8; 20], object: [u8; 16], op: u64) -> Result<MgrRoute, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn mgr_route(mut st: Rpcrt4BState, requested: [u8; 20], object: [u8; 16], op: u64) -> Result<MgrRoute, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let ty = match Rpcrt4BHost.object_inq_type(object) {
         .Ok(u) => u
         .Err(e) => if e == RPC_OBJECT_NOT_FOUND { NIL_UUID } else { return .Err(e) }
     }
-    let cands = managers_interfaces(mut st)?
+    let cands = managers_interfaces_io(mut st)?
     let found = false
     let best = NDR32_SYNTAX
     let best_minor: u16 = 0xFFFFu16
@@ -312,7 +319,7 @@ priv fn mgr_route(mut st: Rpcrt4BState, requested: [u8; 20], object: [u8; 16], o
 }
 
 /// Resolve and revalidate the manager EPV method target for an active server message.
-pub fn managers_method(mut st: Rpcrt4BState, if_id: [u8; 20], mgr_id: [u8; 16], msg_va: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+pub fn managers_method(mut st: Rpcrt4BState, if_id: [u8; 20], mgr_id: [u8; 16], msg_va: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if !accessible(st, msg_va, 80u64, true) { return .Err(RPC_INVALID_ARG) }
     let msg_iface = raw_rd_u64(msg_va + 40u64)
     let msg_epv = raw_rd_u64(msg_va + 56u64)

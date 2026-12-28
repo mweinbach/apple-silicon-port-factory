@@ -12,7 +12,7 @@ namespace win32_combase_b
 
 priv fn dispatch_primary(
     mut state: CombaseBState, id: u32, a: Win64Args
-) -> CombaseBOutcome needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> CombaseBOutcome needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     match id {
         0u32 => {
             cleanup_tls_ole_state(mut state, a.rcx)
@@ -23,17 +23,17 @@ priv fn dispatch_primary(
         3u32 => res_i32(co_deactivate_object(mut state, a.rcx, a.rdx)) // CoDeactivateObject
         4u32 => res_i32(co_disconnect_object(mut state, a.rcx, a.u32(1u64))) // CoDisconnectObject
         5u32 => res_i32(co_get_cancel_object(mut state, a.u32(0u64), a.rdx, a.r8)) // CoGetCancelObject
-        6u32 => res_i32(co_get_interface_and_release_stream(mut state, a.rcx, a.rdx, a.r8)) // CoGetInterfaceAndReleaseStream
-        7u32 => res_i32(co_get_marshal_size_max(mut state, a.rcx, a.rdx, a.r8, a.u32(3u64), a.arg(4u64), a.u32(5u64))) // CoGetMarshalSizeMax
+        6u32 => res_i32(co_get_interface_and_release_stream_io(mut state, a.rcx, a.rdx, a.r8)) // CoGetInterfaceAndReleaseStream
+        7u32 => res_i32(co_get_marshal_size_max_io(mut state, a.rcx, a.rdx, a.r8, a.u32(3u64), a.arg(4u64), a.u32(5u64))) // CoGetMarshalSizeMax
         8u32 => res_i32(co_get_standard_marshal(mut state, a.rcx, a.rdx, a.u32(2u64), a.r9, a.u32(4u64), a.arg(5u64))) // CoGetStandardMarshal
         9u32 => res_i32(co_get_std_marshal_ex(mut state, a.rcx, a.u32(1u64), a.r8)) // CoGetStdMarshalEx
-        10u32 => res_i32(co_marshal_inter_thread_interface_in_stream(mut state, a.rcx, a.rdx, a.r8)) // CoMarshalInterThreadInterfaceInStream
+        10u32 => res_i32(co_marshal_inter_thread_interface_in_stream_io(mut state, a.rcx, a.rdx, a.r8)) // CoMarshalInterThreadInterfaceInStream
         11u32 => res_i32(co_marshal_interface(mut state, a.rcx, a.rdx, a.r8, a.u32(3u64), a.arg(4u64), a.u32(5u64))) // CoMarshalInterface
         12u32 => res_i32(co_pop_service_domain(mut state, a.rcx)) // CoPopServiceDomain
         13u32 => res_i32(co_push_service_domain(mut state, a.rcx)) // CoPushServiceDomain
         14u32 => res_i32(co_reactivate_object(mut state, a.rcx, a.rdx)) // CoReactivateObject
         15u32 => res_i32(co_register_malloc_spy(mut state, a.rcx)) // CoRegisterMallocSpy
-        16u32 => res_i32(co_release_marshal_data(mut state, a.rcx)) // CoReleaseMarshalData
+        16u32 => res_i32(co_release_marshal_data_io(mut state, a.rcx)) // CoReleaseMarshalData
         17u32 => res_i32(co_revoke_malloc_spy(mut state)) // CoRevokeMallocSpy
         18u32 => res_i32(co_set_cancel_object(mut state, a.rcx)) // CoSetCancelObject
         19u32 => res_i32(co_test_cancel(mut state)) // CoTestCancel
@@ -48,9 +48,9 @@ priv fn dispatch_primary(
         28u32 => res_wire_u32(gdi_user_size(state, true, a.rcx, a.u32(1u64), a.r8), a.u32(1u64)) // HPALETTE_UserSize
         29u32 => res_wire_u64(gdi_user_unmarshal(state, true, a.rcx, a.rdx, a.r8), a.rdx) // HPALETTE_UserUnmarshal
         30u32 => res_i32(internal_co_register_disconnect_callback(mut state, a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64))) // InternalCoRegisterDisconnectCallback
-        31u32 => res_i32(internal_co_std_marshal_object(mut state, a.rcx, a.u32(1u64), a.r8, a.r9)) // InternalCoStdMarshalObject
+        31u32 => res_i32(internal_co_std_marshal_object_io(mut state, a.rcx, a.u32(1u64), a.r8, a.r9)) // InternalCoStdMarshalObject
         32u32 => res_i32(internal_co_unregister_disconnect_callback(mut state, a.rcx)) // InternalCoUnregisterDisconnectCallback
-        33u32 => res_i32(internal_tls_alloc_data(mut state, a.rcx)) // InternalTlsAllocData
+        33u32 => res_i32(internal_tls_alloc_data_io(mut state, a.rcx)) // InternalTlsAllocData
         34u32 => res_wire_void(ndr_ext_stub_initialize(mut state, a.rcx, a.rdx, a.r8, a.r9)) // NdrExtStubInitialize
         35u32 => res_i32(ndr_ole_dll_get_class_object(mut state, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64))) // NdrOleDllGetClassObject
         36u32 => res_i32(ro_get_activatable_class_registration(mut state, a.rcx, a.rdx)) // RoGetActivatableClassRegistration
@@ -69,7 +69,7 @@ priv fn dispatch_primary(
 
 priv fn dispatch_vt_band_0(
     mut state: CombaseBState, slot: u64, a: Win64Args
-) -> CombaseBOutcome needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> CombaseBOutcome needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     if slot < 9u64 {
         return std_marshal_dispatch(mut state, slot, a, false)
     }
@@ -93,7 +93,7 @@ priv fn dispatch_vt_band_0(
 
 priv fn dispatch_vt_band_1(
     mut state: CombaseBState, slot: u64, a: Win64Args
-) -> CombaseBOutcome needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> CombaseBOutcome needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     if slot < 71u64 {
         return ctx_obj_dispatch(mut state, slot - VT_CTX_OBJ_BASE, a)
     }
@@ -114,7 +114,7 @@ priv fn dispatch_vt_band_1(
 
 priv fn dispatch_vt_band_2(
     mut state: CombaseBState, slot: u64, a: Win64Args
-) -> CombaseBOutcome needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> CombaseBOutcome needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     if slot < 104u64 {
         return policy_rpc_dispatch(mut state, slot - VT_POLICY_RPC_BASE, a)
     }
@@ -141,7 +141,7 @@ priv fn dispatch_vt_band_2(
 
 priv fn dispatch_com_vtable(
     mut state: CombaseBState, slot: u64, a: Win64Args
-) -> CombaseBOutcome needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> CombaseBOutcome needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     if state.destroyed || slot >= COM_VTABLE_COUNT { return .Unimplemented }
     if slot < 55u64 {
         dispatch_vt_band_0(mut state, slot, a)
@@ -153,13 +153,24 @@ priv fn dispatch_com_vtable(
 }
 
 /// Dispatch a primary export by dense ID (`0..46`) with active `CombaseBHost`.
+pub fn dispatch_by_id_with_host_io(
+    mut state: CombaseBState,
+    id: u32,
+    a: Win64Args,
+) -> Option<CombaseBOutcome> needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
+    if state.destroyed || id.to_u64() >= EXPORT_COUNT { return .None }
+    .Some(dispatch_primary(mut state, id, a))
+}
+
+/// Legacy `GuestIo.Direct` wrapper for `dispatch_by_id_with_host_io`.
 pub fn dispatch_by_id_with_host(
     mut state: CombaseBState,
     id: u32,
     a: Win64Args,
 ) -> Option<CombaseBOutcome> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
-    if state.destroyed || id.to_u64() >= EXPORT_COUNT { return .None }
-    .Some(dispatch_primary(mut state, id, a))
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut state, id, a)
+    }
 }
 
 /// Dispatch a primary export by dense ID (`0..46`) with `CombaseBHost.Unavailable`.
@@ -174,16 +185,16 @@ pub fn dispatch_by_id(
 }
 
 /// Dispatch a primary export VA or internal COM vtable token with active `CombaseBHost`.
-pub fn dispatch_va_with_host(
+pub fn dispatch_va_with_host_io(
     mut state: CombaseBState,
     base: u64,
     stride: u64,
     va: u64,
     a: Win64Args,
-) -> Option<CombaseBOutcome> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> Option<CombaseBOutcome> needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     if state.destroyed { return .None }
     if export_id_from_va(base, stride, va) is .Some(id) {
-        return dispatch_by_id_with_host(mut state, id, a)
+        return dispatch_by_id_with_host_io(mut state, id, a)
     }
     if is_com_vtable_va(va) {
         let slot = (va - COM_VTABLE_BASE) / DISPATCH_STRIDE
@@ -193,6 +204,19 @@ pub fn dispatch_va_with_host(
         return .Some(res_i32(ro_get_buffer_marshaler(mut state, a.rcx)))
     }
     .None
+}
+
+/// Legacy `GuestIo.Direct` wrapper for `dispatch_va_with_host_io`.
+pub fn dispatch_va_with_host(
+    mut state: CombaseBState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<CombaseBOutcome> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut state, base, stride, va, a)
+    }
 }
 
 /// Dispatch a primary export VA or internal COM vtable token with `CombaseBHost.Unavailable`.
@@ -218,12 +242,23 @@ pub fn dispatch_token(
 }
 
 /// Dispatch using default `(DISPATCH_BASE, DISPATCH_STRIDE)` and active `CombaseBHost`.
+pub fn dispatch_token_with_host_io(
+    mut state: CombaseBState,
+    token: u64,
+    a: Win64Args,
+) -> Option<CombaseBOutcome> needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
+    dispatch_va_with_host_io(mut state, DISPATCH_BASE, DISPATCH_STRIDE, token, a)
+}
+
+/// Legacy `GuestIo.Direct` wrapper for `dispatch_token_with_host_io`.
 pub fn dispatch_token_with_host(
     mut state: CombaseBState,
     token: u64,
     a: Win64Args,
 ) -> Option<CombaseBOutcome> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
-    dispatch_va_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, token, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_token_with_host_io(mut state, token, a)
+    }
 }
 
 /// Dispatch an export by exact case-sensitive symbol name with `CombaseBHost.Unavailable`.

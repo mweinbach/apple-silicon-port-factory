@@ -21,7 +21,7 @@ priv const NDR_LOCAL_REP: u32 = 0x10u32
 // Async RPC (`asynchronous.rs`)
 // ---------------------------------------------------------------------------
 
-priv fn async_capture_notify(st: Rpcrt4BState, state_va: u64) -> Result<AsyncNotify, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn async_capture_notify(st: Rpcrt4BState, state_va: u64) -> Result<AsyncNotify, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if ndr_rd_u32(st, state_va, 12u64)? != 0u32 { return .Err(RPC_CANNOT_SUPPORT) }
     let kind = ndr_rd_u32(st, state_va, 44u64)?
     if kind == 0u32 {
@@ -86,7 +86,7 @@ priv fn async_fire_notify(n: AsyncNotify, state_va: u64) -> Result<(), i32> need
     if ok { .Ok(()) } else { .Err(RPC_INVALID_ARG) }
 }
 
-priv fn async_token(st: Rpcrt4BState, state_va: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn async_token(st: Rpcrt4BState, state_va: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if !accessible(st, state_va, ASYNC_SIZE, true) { return .Err(RPC_INVALID_ASYNC_HANDLE) }
     if raw_rd_u32(state_va) != ASYNC_SIZE.to_u32() || raw_rd_u32(state_va + 4u64) != ASYNC_SIG {
         return .Err(RPC_INVALID_ASYNC_HANDLE)
@@ -94,7 +94,7 @@ priv fn async_token(st: Rpcrt4BState, state_va: u64) -> Result<u64, i32> needs {
     .Ok(raw_rd_u64(state_va + 32u64))
 }
 
-priv fn async_take_live(mut st: Rpcrt4BState, state_va: u64) -> Result<AsyncPending, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn async_take_live(mut st: Rpcrt4BState, state_va: u64) -> Result<AsyncPending, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let tok = async_token(st, state_va)?
     let .Some(call) = st.async_calls.remove(state_va) else { return .Err(RPC_INVALID_ASYNC_HANDLE) }
     let ok = call.token == tok && (call.role_kind == 0u8 || raw_rd_u64(state_va + 16u64) == tok)
@@ -105,7 +105,7 @@ priv fn async_take_live(mut st: Rpcrt4BState, state_va: u64) -> Result<AsyncPend
     .Ok(call)
 }
 
-priv fn op_async_initialize(st: Rpcrt4BState, state_va: u64, size: u32) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn op_async_initialize(st: Rpcrt4BState, state_va: u64, size: u32) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if size.to_u64() != ASYNC_SIZE || !accessible(st, state_va, ASYNC_SIZE, true) {
         return RPC_INVALID_ARG
     }
@@ -120,7 +120,7 @@ priv fn op_async_initialize(st: Rpcrt4BState, state_va: u64, size: u32) -> i32 n
     RPC_OK
 }
 
-priv fn async_bind(mut st: Rpcrt4BState, state_va: u64, role_kind: u8, raw_msg: u64, server_width: u64, signal_id: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn async_bind(mut st: Rpcrt4BState, state_va: u64, role_kind: u8, raw_msg: u64, server_width: u64, signal_id: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if async_token(st, state_va)? != 0u64 || st.async_calls.contains(state_va) {
         return .Err(RPC_INVALID_ASYNC_CALL)
     }
@@ -146,14 +146,14 @@ priv fn async_bind(mut st: Rpcrt4BState, state_va: u64, role_kind: u8, raw_msg: 
     .Ok(tok)
 }
 
-priv fn async_attach(mut st: Rpcrt4BState, state_va: u64, msg_va: u64, signal_id: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn async_attach(mut st: Rpcrt4BState, state_va: u64, msg_va: u64, signal_id: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let slots: [(u64, u64); 2] = [(state_va, ASYNC_SIZE), (msg_va, 80u64)]
     if !check_outputs(st, slots) { return .Err(RPC_INVALID_ASYNC_HANDLE) }
     let _ = async_bind(mut st, state_va, 0u8, msg_va, 0u64, signal_id)?
     .Ok(())
 }
 
-priv fn async_update(mut st: Rpcrt4BState, state_va: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn async_update(mut st: Rpcrt4BState, state_va: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let _ = async_token(st, state_va)?
     let notify = async_capture_notify(st, state_va)?
     let call = async_take_live(mut st, state_va)?
@@ -166,7 +166,7 @@ priv fn async_update(mut st: Rpcrt4BState, state_va: u64) -> Result<(), i32> nee
     .Ok(())
 }
 
-priv fn async_detach(mut st: Rpcrt4BState, state_va: u64, msg_va: u64) needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn async_detach(mut st: Rpcrt4BState, state_va: u64, msg_va: u64) needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let .Some(call) = st.async_calls.remove(state_va) else { return }
     if call.role_kind == 0u8 && call.raw_msg == msg_va {
         if async_token(st, state_va) == .Ok(call.token) {
@@ -177,7 +177,7 @@ priv fn async_detach(mut st: Rpcrt4BState, state_va: u64, msg_va: u64) needs { p
     }
 }
 
-priv fn async_finish(mut st: Rpcrt4BState, state_va: u64, status: i32) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn async_finish(mut st: Rpcrt4BState, state_va: u64, status: i32) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let call = async_take_live(mut st, state_va)?
     if call.status.is_some() {
         st.async_calls.insert(state_va, call)
@@ -190,7 +190,7 @@ priv fn async_finish(mut st: Rpcrt4BState, state_va: u64, status: i32) -> Result
     async_fire_notify(notify, state_va)
 }
 
-priv fn op_async_status(mut st: Rpcrt4BState, state_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn op_async_status(mut st: Rpcrt4BState, state_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let call = match async_take_live(mut st, state_va) {
         .Ok(c) => c
         .Err(e) => return e
@@ -200,7 +200,7 @@ priv fn op_async_status(mut st: Rpcrt4BState, state_va: u64) -> i32 needs { port
     rc
 }
 
-priv fn async_complete(mut st: Rpcrt4BState, state_va: u64, reply_va: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn async_complete(mut st: Rpcrt4BState, state_va: u64, reply_va: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let call = async_take_live(mut st, state_va)?
     if call.role_kind == 2u8 {
         if call.status.is_some() {
@@ -260,7 +260,7 @@ priv fn async_complete(mut st: Rpcrt4BState, state_va: u64, reply_va: u64) -> Re
     transport_receive(mut st, msg_va)
 }
 
-priv fn op_async_cancel(mut st: Rpcrt4BState, state_va: u64, code: i32) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn op_async_cancel(mut st: Rpcrt4BState, state_va: u64, code: i32) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let call = match async_take_live(mut st, state_va) {
         .Ok(c) => c
         .Err(e) => return e
@@ -282,8 +282,9 @@ priv fn op_async_cancel(mut st: Rpcrt4BState, state_va: u64, code: i32) -> i32 n
 }
 
 /// Allocate and bind a server-interpreter `RPC_ASYNC_STATE` (for `win32_rpcrt4_core`).
-pub fn async_server_begin(mut st: Rpcrt4BState, width: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, Rpcrt4BHost
+pub fn async_server_begin_io(mut st: Rpcrt4BState, width: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, Rpcrt4BHost,
+    win32_rt_base.GuestIo
 } {
     let sig = match Rpcrt4BHost.current_call_info() {
         .Some(f) => f.signal_id
@@ -302,6 +303,15 @@ pub fn async_server_begin(mut st: Rpcrt4BState, width: u64) -> Result<u64, i32> 
         return .Err(e)
     }
     .Ok(state_va)
+}
+
+/// Legacy `GuestIo.Direct` wrapper for `async_server_begin_io`.
+pub fn async_server_begin(mut st: Rpcrt4BState, width: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, Rpcrt4BHost
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        async_server_begin_io(mut st, width)
+    }
 }
 
 /// Complete/retire a server-interpreter `RPC_ASYNC_STATE` (for `win32_rpcrt4_core`).
@@ -325,13 +335,20 @@ pub fn async_server_finish(
 }
 
 /// Bind a client-interpreter async reply handle (for `win32_rpcrt4_core`).
-pub fn async_begin_client(mut st: Rpcrt4BState, state_va: u64, signal_id: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+pub fn async_begin_client_io(mut st: Rpcrt4BState, state_va: u64, signal_id: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let _ = async_bind(mut st, state_va, 1u8, 0u64, 0u64, signal_id)?
     .Ok(())
 }
 
+/// Legacy `GuestIo.Direct` wrapper for `async_begin_client_io`.
+pub fn async_begin_client(mut st: Rpcrt4BState, state_va: u64, signal_id: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        async_begin_client_io(mut st, state_va, signal_id)
+    }
+}
+
 /// Deliver a client-interpreter async reply (for `win32_rpcrt4_core`).
-pub fn async_deliver_client(mut st: Rpcrt4BState, state_va: u64, status: i32, reply_id: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+pub fn async_deliver_client_io(mut st: Rpcrt4BState, state_va: u64, status: i32, reply_id: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let call = match async_take_live(mut st, state_va) {
         .Ok(c) => c
         .Err(e) => {
@@ -349,6 +366,13 @@ pub fn async_deliver_client(mut st: Rpcrt4BState, state_va: u64, status: i32, re
     }
     st.async_calls.insert(state_va, call)
     async_finish(mut st, state_va, status)
+}
+
+/// Legacy `GuestIo.Direct` wrapper for `async_deliver_client_io`.
+pub fn async_deliver_client(mut st: Rpcrt4BState, state_va: u64, status: i32, reply_id: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        async_deliver_client_io(mut st, state_va, status, reply_id)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -370,7 +394,7 @@ priv struct RpcMsg {
     flags: u32 = 0u32
 }
 
-priv fn rpc_msg_load(st: Rpcrt4BState, addr: u64) -> Result<RpcMsg, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn rpc_msg_load(st: Rpcrt4BState, addr: u64) -> Result<RpcMsg, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if !accessible(st, addr, 80u64, true) { return .Err(RPC_INVALID_ARG) }
     .Ok(RpcMsg {
         handle: raw_rd_u64(addr)
@@ -401,7 +425,7 @@ priv fn route_clone(r: TransportRoute) -> TransportRoute {
     }
 }
 
-priv fn route_negotiate(mut st: Rpcrt4BState, msg: RpcMsg, has_obj: bool, obj: [u8; 16]) -> Result<TransportRoute, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn route_negotiate(mut st: Rpcrt4BState, msg: RpcMsg, has_obj: bool, obj: [u8; 16]) -> Result<TransportRoute, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if binding_is_server(st, msg.handle)? { return .Err(RPC_INVALID_BINDING) }
     if binding_get_auth_opaque(st, msg.handle)? != 0u64 { return .Err(RPC_CANNOT_SUPPORT) }
     if msg.iface == 0u64 { return .Err(RPC_INTERFACE_NOT_FOUND) }
@@ -413,7 +437,7 @@ priv fn route_negotiate(mut st: Rpcrt4BState, msg: RpcMsg, has_obj: bool, obj: [
     }
     let peer = binding_peer(st, msg.handle)?
     if !Rpcrt4BHost.server_available(peer.address, peer.endpoint) { return .Err(RPC_SERVER_UNAVAILABLE) }
-    let ids = managers_interfaces(mut st)?
+    let ids = managers_interfaces_io(mut st)?
     let matched = for i in 0u64..ids.len() {
         if endpoint_syntax_matches(ids[i], if_id) { break true }
     } else { false }
@@ -422,7 +446,7 @@ priv fn route_negotiate(mut st: Rpcrt4BState, msg: RpcMsg, has_obj: bool, obj: [
     .Ok(TransportRoute { binding: msg.handle, peer: move peer, if_id, object: use_obj })
 }
 
-priv fn route_validate(st: Rpcrt4BState, r: TransportRoute, msg: RpcMsg) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn route_validate(st: Rpcrt4BState, r: TransportRoute, msg: RpcMsg) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let p = binding_peer(st, msg.handle)?
     if msg.handle != r.binding || p.address != r.peer.address || p.endpoint != r.peer.endpoint || p.dynamic != r.peer.dynamic || endpoint_read_interface(st, msg.iface)? != r.if_id {
         return .Err(RPC_INVALID_BINDING)
@@ -448,7 +472,7 @@ priv fn route_dispatch_prepare(
     client: RpcMsg,
     input: [u8],
     signal_id: u64,
-) -> Result<PreparedRouteDispatch, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+) -> Result<PreparedRouteDispatch, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     route_validate(st, r, client)?
     let op = rpc_msg_op(client)?
     if client.representation != NDR_LOCAL_REP { return .Err(RPC_CANNOT_SUPPORT) }
@@ -541,7 +565,7 @@ priv fn route_dispatch_finish(
     prep: PreparedRouteDispatch,
     disp_rc: i32,
     signal_id: u64,
-) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let reply = ndr_msg_retire_reply(mut st, prep.msg_va)
     let out_h = raw_rd_u64(prep.msg_va)
     let out_if = raw_rd_u64(prep.msg_va + 40u64)
@@ -581,7 +605,7 @@ priv fn route_dispatch_finish(
     }
 }
 
-priv fn route_dispatch(mut st: Rpcrt4BState, r: TransportRoute, client: RpcMsg, input: Vec<u8>, signal_id: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn route_dispatch(mut st: Rpcrt4BState, r: TransportRoute, client: RpcMsg, input: Vec<u8>, signal_id: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let prep = route_dispatch_prepare(mut st, r, client, input.view_of(), signal_id)?
     let disp_rc = route_dispatch_invoke(prep)
     route_dispatch_finish(mut st, prep, disp_rc, signal_id)
@@ -596,7 +620,7 @@ priv fn conn_take(mut st: Rpcrt4BState, addr: u64, msg: RpcMsg) -> Result<Transp
     .Ok(move c)
 }
 
-priv fn transport_negotiate(mut st: Rpcrt4BState, addr: u64, allocate: bool, obj_va: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn transport_negotiate(mut st: Rpcrt4BState, addr: u64, allocate: bool, obj_va: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let msg = rpc_msg_load(st, addr)?
     if binding_is_server(st, msg.handle)? {
         if !allocate || obj_va != 0u64 { return .Err(RPC_INVALID_BINDING) }
@@ -650,7 +674,7 @@ priv fn transport_negotiate(mut st: Rpcrt4BState, addr: u64, allocate: bool, obj
     .Ok(())
 }
 
-priv fn transport_free(mut st: Rpcrt4BState, addr: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn transport_free(mut st: Rpcrt4BState, addr: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let msg = rpc_msg_load(st, addr)?
     let is_srv_frame = match Rpcrt4BHost.current_call_info() {
         .Some(f) => f.server == msg.handle && f.message == addr
@@ -679,7 +703,7 @@ priv fn transport_free(mut st: Rpcrt4BState, addr: u64) -> Result<(), i32> needs
     .Ok(())
 }
 
-priv fn transport_reallocate(mut st: Rpcrt4BState, addr: u64, bytes: u32) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn transport_reallocate(mut st: Rpcrt4BState, addr: u64, bytes: u32) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let msg = rpc_msg_load(st, addr)?
     if bytes.to_u64() > NDR_LIMIT { return .Err(RPC_OUT_OF_MEMORY) }
     let conn = conn_take(mut st, addr, msg)?
@@ -707,7 +731,7 @@ priv fn transport_reallocate(mut st: Rpcrt4BState, addr: u64, bytes: u32) -> Res
     .Ok(())
 }
 
-priv fn transport_send(mut st: Rpcrt4BState, addr: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn transport_send(mut st: Rpcrt4BState, addr: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let msg = rpc_msg_load(st, addr)?
     let conn = conn_take(mut st, addr, msg)?
     if !conn.allocated {
@@ -765,7 +789,7 @@ priv fn transport_send(mut st: Rpcrt4BState, addr: u64) -> Result<(), i32> needs
     .Ok(())
 }
 
-priv fn transport_receive(mut st: Rpcrt4BState, addr: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn transport_receive(mut st: Rpcrt4BState, addr: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let msg = rpc_msg_load(st, addr)?
     let conn = conn_take(mut st, addr, msg)?
     if conn.busy {
@@ -793,7 +817,7 @@ priv fn transport_receive(mut st: Rpcrt4BState, addr: u64) -> Result<(), i32> ne
     .Ok(())
 }
 
-priv fn transport_attach(mut st: Rpcrt4BState, addr: u64, state_va: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn transport_attach(mut st: Rpcrt4BState, addr: u64, state_va: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let msg = rpc_msg_load(st, addr)?
     let conn = conn_take(mut st, addr, msg)?
     if conn.busy || conn.has_reply || conn.async_state != 0u64 {
@@ -813,7 +837,7 @@ priv fn transport_attach(mut st: Rpcrt4BState, addr: u64, state_va: u64) -> Resu
     .Ok(())
 }
 
-priv fn transport_exchange_stub(mut st: Rpcrt4BState, stub_va: u64, end_va: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn transport_exchange_stub(mut st: Rpcrt4BState, stub_va: u64, end_va: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     ndr_access(st, stub_va, 232u64, true)?
     let addr = ndr_rd_u64(st, stub_va, 0u64)?
     let msg = rpc_msg_load(st, addr)?

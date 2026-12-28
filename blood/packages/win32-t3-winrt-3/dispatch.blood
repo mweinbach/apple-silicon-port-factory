@@ -14,17 +14,17 @@ namespace win32_t3_winrt_3
 
 priv fn hr_some(hr: i32) -> Option<u64> { .Some(i32_to_rax(hr)) }
 
-priv fn null_notimpl(out: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+priv fn null_notimpl(out: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_null_out(out)
     hr_some(E_NOTIMPL)
 }
 
 /// Dispatch one of the 68 primary DLL export IDs with active `Winrt3Host`.
-pub fn dispatch_by_id_with_host(
+pub fn dispatch_by_id_with_host_io(
     mut st: Winrt3State,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     if st.destroyed { return .None }
     match id {
         // threadpoolwinrt.dll
@@ -122,6 +122,17 @@ pub fn dispatch_by_id_with_host(
     }
 }
 
+/// Legacy `GuestIo.Direct` wrapper for `dispatch_by_id_with_host_io`.
+pub fn dispatch_by_id_with_host(
+    mut st: Winrt3State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut st, id, a)
+    }
+}
+
 /// Dispatch a primary DLL export ID using fail-closed `Winrt3Host.Unavailable`.
 pub fn dispatch_by_id(
     mut st: Winrt3State,
@@ -141,7 +152,7 @@ priv fn dispatch_vt_0(
     mut st: Winrt3State,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     match slot {
         0u32 => hr_some(vt_qi(mut st, a.rcx, a.rdx, a.r8))
         1u32 => .Some(vt_add_ref(mut st, a.rcx).to_u64())
@@ -223,7 +234,7 @@ priv fn dispatch_vt_1(
     mut st: Winrt3State,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     if slot >= VT_EV_ADD_BASE && slot < VT_EV_REM_BASE {
         let ch = low_u8((slot - VT_EV_ADD_BASE).to_u64())
         let zero_first = if resolve_this(st, a.rcx) is .Some(r) {
@@ -336,7 +347,7 @@ priv fn dispatch_vt_2(
     mut st: Winrt3State,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     match slot {
         128u32 => hr_some(write_out_u8(a.rdx, 1u8))
         129u32 => {
@@ -506,7 +517,7 @@ priv fn dispatch_vt_3(
     mut st: Winrt3State,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     match slot {
         192u32 => hr_some(write_out_i32(a.rdx, NET_COST_UNRESTRICTED))
         193u32 => hr_some(write_out_u8(a.rdx, 0u8))
@@ -643,7 +654,7 @@ priv fn dispatch_vt_4(
     mut st: Winrt3State,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     match slot {
         256u32 => hr_some(vt_jv_get_num(st, a.rcx, a.rdx))
         257u32 => hr_some(vt_jv_get_bool(st, a.rcx, a.rdx))
@@ -804,11 +815,11 @@ priv fn dispatch_vt_4(
 
 /// Dispatch an internal COM/WinRT vtable method token (`0..VTABLE_SLOT_COUNT`)
 /// with active `Winrt3Host`.
-pub fn dispatch_vtable_slot_with_host(
+pub fn dispatch_vtable_slot_with_host_io(
     mut st: Winrt3State,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     if st.destroyed { return .None }
     if slot < 64u32 {
         dispatch_vt_0(mut st, slot, a)
@@ -825,8 +836,37 @@ pub fn dispatch_vtable_slot_with_host(
     }
 }
 
+/// Legacy `GuestIo.Direct` wrapper for `dispatch_vtable_slot_with_host_io`.
+pub fn dispatch_vtable_slot_with_host(
+    mut st: Winrt3State,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_vtable_slot_with_host_io(mut st, slot, a)
+    }
+}
+
 /// Dispatch a primary export or internal COM/WinRT vtable VA relative to
 /// `(base, stride)` with active `Winrt3Host`.
+pub fn dispatch_va_at_with_host_io(
+    mut st: Winrt3State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
+    if st.destroyed { return .None }
+    if export_id_from_va_at(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host_io(mut st, id, a)
+    }
+    if vtable_slot_from_va_at(base, stride, va) is .Some(slot) {
+        return dispatch_vtable_slot_with_host_io(mut st, slot, a)
+    }
+    .None
+}
+
+/// Legacy `GuestIo.Direct` wrapper for `dispatch_va_at_with_host_io`.
 pub fn dispatch_va_at_with_host(
     mut st: Winrt3State,
     base: u64,
@@ -834,14 +874,9 @@ pub fn dispatch_va_at_with_host(
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt3Host } {
-    if st.destroyed { return .None }
-    if export_id_from_va_at(base, stride, va) is .Some(id) {
-        return dispatch_by_id_with_host(mut st, id, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut st, base, stride, va, a)
     }
-    if vtable_slot_from_va_at(base, stride, va) is .Some(slot) {
-        return dispatch_vtable_slot_with_host(mut st, slot, a)
-    }
-    .None
 }
 
 /// Dispatch a primary export or internal COM/WinRT vtable VA relative to
@@ -860,14 +895,25 @@ pub fn dispatch_va_at(
 
 /// Dispatch a primary export or internal COM/WinRT vtable VA using `st`'s own
 /// `(dispatch_base, dispatch_stride)` with active `Winrt3Host`.
+pub fn dispatch_va_with_host_io(
+    mut st: Winrt3State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
+    let base = st.dispatch_base
+    let stride = st.dispatch_stride
+    dispatch_va_at_with_host_io(mut st, base, stride, va, a)
+}
+
+/// Legacy `GuestIo.Direct` wrapper for `dispatch_va_with_host_io`.
 pub fn dispatch_va_with_host(
     mut st: Winrt3State,
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt3Host } {
-    let base = st.dispatch_base
-    let stride = st.dispatch_stride
-    dispatch_va_at_with_host(mut st, base, stride, va, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut st, va, a)
+    }
 }
 
 /// Dispatch a primary export or internal COM/WinRT vtable VA using `st`'s own
@@ -883,12 +929,23 @@ pub fn dispatch_va(
 }
 
 /// Alias for `dispatch_va_with_host`.
+pub fn dispatch_token_with_host_io(
+    mut st: Winrt3State,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
+    dispatch_va_with_host_io(mut st, token, a)
+}
+
+/// Legacy `GuestIo.Direct` wrapper for `dispatch_token_with_host_io`.
 pub fn dispatch_token_with_host(
     mut st: Winrt3State,
     token: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt3Host } {
-    dispatch_va_with_host(mut st, token, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_token_with_host_io(mut st, token, a)
+    }
 }
 
 /// Alias for `dispatch_va`.
@@ -901,13 +958,25 @@ pub fn dispatch_token(
 }
 
 /// Dispatch an exact named export `(dll, name)` with active `Winrt3Host`.
+pub fn dispatch_by_name_io(
+    mut st: Winrt3State,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
+    if st.destroyed { return .None }
+    let .Some(id) = export_id_by_name(dll, name) else { return .None }
+    dispatch_by_id_with_host_io(mut st, id, a)
+}
+
+/// Legacy `GuestIo.Direct` wrapper for `dispatch_by_name_io`.
 pub fn dispatch_by_name(
     mut st: Winrt3State,
     dll: str,
     name: str,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt3Host } {
-    if st.destroyed { return .None }
-    let .Some(id) = export_id_by_name(dll, name) else { return .None }
-    dispatch_by_id_with_host(mut st, id, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_name_io(mut st, dll, name, a)
+    }
 }

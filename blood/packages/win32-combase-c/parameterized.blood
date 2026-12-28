@@ -37,14 +37,14 @@ priv fn is_forbidden_winrt_scalar(cp: u32) -> bool {
     }
 }
 
-priv fn read_winrt_name(ptr: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+priv fn read_winrt_name(ptr: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return .Err(E_INVALIDARG) }
     let units: Vec<u16> = []
     let i: u64 = 0u64
     while i < PARAM_MAX_NAME_UNITS {
         let .Some(addr) = checked_add64(ptr, i * 2u64) else { return .Err(E_INVALIDARG) }
         if !readable_range(addr, 2u64) { return .Err(E_INVALIDARG) }
-        let u = port_guest_mem.GuestMemSys.rd_u16(addr)
+        let u = gio_rd_u16(addr)
         if u == 0u16 { break }
         units.push(u)
         i += 1u64
@@ -62,7 +62,8 @@ priv fn read_winrt_name(ptr: u64) -> Result<str, i32> needs { port_guest_mem.Gue
 }
 
 priv fn read_winrt_names(count: u32, ptr: u64) -> Result<Vec<str>, i32> needs {
-    port_guest_mem.GuestMemSys, CombaseCHost
+    port_guest_mem.GuestMemSys, CombaseCHost,
+    win32_rt_base.GuestIo
 } {
     let len = count.to_u64()
     if len == 0u64 || len > PARAM_MAX_ELEMENTS || ptr == 0u64 { return .Err(E_INVALIDARG) }
@@ -71,7 +72,7 @@ priv fn read_winrt_names(count: u32, ptr: u64) -> Result<Vec<str>, i32> needs {
     let budget = PARAM_MAX_TEXT
     let out: Vec<str> = Vec.with_capacity(len)
     for i in 0u64..len {
-        let item_va = port_guest_mem.GuestMemSys.rd_u64(ptr + i * 8u64)
+        let item_va = gio_rd_u64(ptr + i * 8u64)
         let item = match read_winrt_name(item_va) {
             .Ok(s) => s
             .Err(hr) => return .Err(hr)
@@ -83,7 +84,7 @@ priv fn read_winrt_names(count: u32, ptr: u64) -> Result<Vec<str>, i32> needs {
     .Ok(move out)
 }
 
-priv fn read_winrt_guid(ptr: u64) -> Result<Guid, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+priv fn read_winrt_guid(ptr: u64) -> Result<Guid, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if ptr == 0u64 || !readable_range(ptr, 16u64) { return .Err(E_INVALIDARG) }
     .Ok(guest_read_guid_raw(ptr))
 }
@@ -111,7 +112,8 @@ priv fn meta_record_into(mut mb: MetaBuilderState, move res: Result<MetaRecord, 
 }
 
 priv fn meta_parse_simple(prefix: str, ty_va: u64, default_va: u64, iid_va: u64) -> Result<MetaRecord, i32> needs {
-    port_guest_mem.GuestMemSys, CombaseCHost
+    port_guest_mem.GuestMemSys, CombaseCHost,
+    win32_rt_base.GuestIo
 } {
     let default_name = match read_winrt_name(default_va) {
         .Ok(s) => s
@@ -133,7 +135,8 @@ priv fn meta_parse_simple(prefix: str, ty_va: u64, default_va: u64, iid_va: u64)
 }
 
 priv fn meta_parse_generic_default(prefix: str, ty_va: u64, count: u32, list_va: u64) -> Result<MetaRecord, i32> needs {
-    port_guest_mem.GuestMemSys, CombaseCHost
+    port_guest_mem.GuestMemSys, CombaseCHost,
+    win32_rt_base.GuestIo
 } {
     let ty_name = match read_winrt_name(ty_va) {
         .Ok(s) => s
@@ -147,7 +150,8 @@ priv fn meta_parse_generic_default(prefix: str, ty_va: u64, count: u32, list_va:
 }
 
 priv fn meta_parse_generic(iid_va: u64, count: u32, is_delegate: bool) -> Result<MetaRecord, i32> needs {
-    port_guest_mem.GuestMemSys, CombaseCHost
+    port_guest_mem.GuestMemSys, CombaseCHost,
+    win32_rt_base.GuestIo
 } {
     let arity = count.to_u64()
     if arity == 0u64 || arity >= PARAM_MAX_ELEMENTS { return .Err(E_INVALIDARG) }
@@ -164,7 +168,7 @@ pub fn dispatch_meta_builder_standalone(
     mut mb: MetaBuilderState,
     slot: u64,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     match slot {
         0u64 => { // SetWinRtInterface(this, iid)
             let res: Result<MetaRecord, i32> = match read_winrt_guid(a.rdx) {
@@ -250,7 +254,7 @@ priv fn dispatch_meta_builder_state(
     mut state: CombaseCState,
     slot: u64,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     let this_va = a.rcx
     let .Some(mb) = state.meta_builders.remove(this_va) else { return E_INVALIDARG }
     let hr = dispatch_meta_builder_standalone(mut mb, slot, a)
@@ -287,17 +291,17 @@ priv fn meta_buf_push_strs(mut out: Vec<u8>, xs: [str]) -> bool {
     true
 }
 
-priv fn meta_buf_write_err(va: u64, hr: i32) needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.wr_u32(va + 16u64, 2u32)
-    port_guest_mem.GuestMemSys.wr_u32(va + 20u64, hr.cast_unsigned())
-    port_guest_mem.GuestMemSys.wr_u32(va + 56u64, 0u32)
+priv fn meta_buf_write_err(va: u64, hr: i32) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    gio_wr_u32(va + 16u64, 2u32)
+    gio_wr_u32(va + 20u64, hr.cast_unsigned())
+    gio_wr_u32(va + 56u64, 0u32)
 }
 
-priv fn meta_buf_encode(va: u64, mb: MetaBuilderState) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn meta_buf_encode(va: u64, mb: MetaBuilderState) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match mb {
         .Empty => {
-            port_guest_mem.GuestMemSys.wr_u32(va + 16u64, 0u32)
-            port_guest_mem.GuestMemSys.wr_u32(va + 56u64, 0u32)
+            gio_wr_u32(va + 16u64, 0u32)
+            gio_wr_u32(va + 56u64, 0u32)
             true
         }
         .Err(hr) => {
@@ -341,38 +345,38 @@ priv fn meta_buf_encode(va: u64, mb: MetaBuilderState) -> bool needs { port_gues
                 }
             }
             if payload.len() > META_BUF_CAP { return false }
-            port_guest_mem.GuestMemSys.wr_u32(va + 16u64, 1u32)
-            port_guest_mem.GuestMemSys.wr_u32(va + 20u64, 0u32)
-            port_guest_mem.GuestMemSys.wr_u32(va + 24u64, tag)
-            port_guest_mem.GuestMemSys.wr_u32(va + 28u64, flags)
-            port_guest_mem.GuestMemSys.wr_u64(va + 32u64, arity)
+            gio_wr_u32(va + 16u64, 1u32)
+            gio_wr_u32(va + 20u64, 0u32)
+            gio_wr_u32(va + 24u64, tag)
+            gio_wr_u32(va + 28u64, flags)
+            gio_wr_u64(va + 32u64, arity)
             guest_write_guid_raw(va + 40u64, guid)
-            port_guest_mem.GuestMemSys.wr_u32(va + 56u64, payload.len().to_u32())
+            gio_wr_u32(va + 56u64, payload.len().to_u32())
             if !payload.is_empty() {
-                port_guest_mem.GuestMemSys.write_from(va + META_BUF_HDR, payload.view_of(), payload.len())
+                let _ = win32_rt_base.write_bytes_io(va + META_BUF_HDR, payload.view_of())
             }
             true
         }
     }
 }
 
-priv fn meta_buf_read_u32(base: u64, mut pos: u64, end: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+priv fn meta_buf_read_u32(base: u64, mut pos: u64, end: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if end - pos < 4u64 { return .None }
-    let v = port_guest_mem.GuestMemSys.rd_u32(base + pos)
+    let v = gio_rd_u32(base + pos)
     pos += 4u64
     .Some(v)
 }
 
-priv fn meta_buf_read_str(base: u64, mut pos: u64, end: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+priv fn meta_buf_read_str(base: u64, mut pos: u64, end: u64) -> Option<str> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let n = meta_buf_read_u32(base, mut pos, end)?.to_u64()
     if n > end - pos { return .None }
     let raw: Vec<u8> = Vec.with_capacity(n)
-    for i in 0u64..n { raw.push(port_guest_mem.GuestMemSys.rd_u8(base + pos + i)) }
+    for i in 0u64..n { raw.push(gio_rd_u8(base + pos + i)) }
     pos += n
     (try std.text.from_utf8(raw)).ok()
 }
 
-priv fn meta_buf_read_strs(base: u64, mut pos: u64, end: u64) -> Option<Vec<str>> needs { port_guest_mem.GuestMemSys } {
+priv fn meta_buf_read_strs(base: u64, mut pos: u64, end: u64) -> Option<Vec<str>> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let count = meta_buf_read_u32(base, mut pos, end)?.to_u64()
     if count > PARAM_MAX_ELEMENTS { return .None }
     let out: Vec<str> = Vec.with_capacity(count)
@@ -382,18 +386,18 @@ priv fn meta_buf_read_strs(base: u64, mut pos: u64, end: u64) -> Option<Vec<str>
     .Some(move out)
 }
 
-priv fn meta_buf_decode(va: u64) -> Result<MetaBuilderState, ()> needs { port_guest_mem.GuestMemSys } {
-    let st = port_guest_mem.GuestMemSys.rd_u32(va + 16u64)
+priv fn meta_buf_decode(va: u64) -> Result<MetaBuilderState, ()> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    let st = gio_rd_u32(va + 16u64)
     if st == 0u32 { return .Ok(.Empty) }
     if st == 2u32 {
-        return .Ok(.Err(port_guest_mem.GuestMemSys.rd_u32(va + 20u64).cast_signed()))
+        return .Ok(.Err(gio_rd_u32(va + 20u64).cast_signed()))
     }
     if st != 1u32 { return .Err(()) }
-    let tag = port_guest_mem.GuestMemSys.rd_u32(va + 24u64)
-    let flags = port_guest_mem.GuestMemSys.rd_u32(va + 28u64)
-    let arity = port_guest_mem.GuestMemSys.rd_u64(va + 32u64)
+    let tag = gio_rd_u32(va + 24u64)
+    let flags = gio_rd_u32(va + 28u64)
+    let arity = gio_rd_u64(va + 32u64)
     let guid = guest_read_guid_raw(va + 40u64)
-    let plen = port_guest_mem.GuestMemSys.rd_u32(va + 56u64).to_u64()
+    let plen = gio_rd_u32(va + 56u64).to_u64()
     if plen > META_BUF_CAP { return .Err(()) }
     let pbase = va + META_BUF_HDR
     let pos: u64 = 0u64
@@ -436,19 +440,19 @@ priv fn meta_buf_decode(va: u64) -> Result<MetaBuilderState, ()> needs { port_gu
 
 /// Stateless re-entrant `IRoSimpleMetaDataBuilder` vtable handler (`slot` `0..10`)
 /// backed by the inline fixed-capacity guest buffer owned by `locate_metadata`.
-pub fn reentrant_meta_builder(
+pub fn reentrant_meta_builder_io(
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if slot >= 10u64 { return E_INVALIDARG.cast_unsigned().to_u64() }
     let this_va = a.rcx
     if this_va == 0u64 || !writable_range(this_va, META_BUF_HDR) {
         return E_INVALIDARG.cast_unsigned().to_u64()
     }
-    if port_guest_mem.GuestMemSys.rd_u64(this_va + 8u64) != META_BUF_MAGIC {
+    if gio_rd_u64(this_va + 8u64) != META_BUF_MAGIC {
         return E_INVALIDARG.cast_unsigned().to_u64()
     }
-    let cap = port_guest_mem.GuestMemSys.rd_u32(this_va + 60u64).to_u64()
+    let cap = gio_rd_u32(this_va + 60u64).to_u64()
     if cap != META_BUF_CAP || !writable_range(this_va, META_BUF_HDR + cap) {
         return E_INVALIDARG.cast_unsigned().to_u64()
     }
@@ -463,11 +467,21 @@ pub fn reentrant_meta_builder(
     hr.cast_unsigned().to_u64()
 }
 
+/// Legacy `GuestIo.Direct` wrapper for `reentrant_meta_builder_io`.
+pub fn reentrant_meta_builder(
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        reentrant_meta_builder_io(slot, a)
+    }
+}
+
 priv fn locate_metadata(
     mut state: CombaseCState,
     locator_va: u64,
     ty: str,
-) -> Result<MetaRecord, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> Result<MetaRecord, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     let target = match com_method_hr(locator_va, 0u64) {
         .Ok(t) => t
         .Err(hr) => return .Err(hr)
@@ -480,9 +494,9 @@ priv fn locate_metadata(
         priv_free(mut state, text_va)
         return .Err(E_OUTOFMEMORY)
     }
-    port_guest_mem.GuestMemSys.wr_u64(builder_va, state.vtables.meta_builder)
-    port_guest_mem.GuestMemSys.wr_u64(builder_va + 8u64, META_BUF_MAGIC)
-    port_guest_mem.GuestMemSys.wr_u32(builder_va + 60u64, META_BUF_CAP.to_u32())
+    gio_wr_u64(builder_va, state.vtables.meta_builder)
+    gio_wr_u64(builder_va + 8u64, META_BUF_MAGIC)
+    gio_wr_u32(builder_va + 60u64, META_BUF_CAP.to_u32())
     let call_res = CombaseCHost.call_meta_locator(locator_va, text_va, builder_va)
     let hr: i32 = E_FAIL
     let mb: MetaBuilderState = .Empty
@@ -496,7 +510,7 @@ priv fn locate_metadata(
             let args: [u64; 3] = [locator_va, text_va, builder_va]
             let raw = invoke_target(mut state, target, args)
             mb = state.meta_builders.remove(builder_va) ?? .Empty
-            if mb is .Empty && port_guest_mem.GuestMemSys.rd_u32(builder_va + 16u64) != 0u32 {
+            if mb is .Empty && gio_rd_u32(builder_va + 16u64) != 0u32 {
                 mb = match meta_buf_decode(builder_va) {
                     .Ok(decoded) => move decoded
                     .Err(_) => .Err(E_INVALIDARG)
@@ -508,7 +522,7 @@ priv fn locate_metadata(
             }
         }
     }
-    port_guest_mem.GuestMemSys.wr_u64(builder_va + 8u64, 0u64)
+    gio_wr_u64(builder_va + 8u64, 0u64)
     priv_free(mut state, builder_va)
     priv_free(mut state, text_va)
     match mb {
@@ -558,7 +572,7 @@ priv fn sig_whole(
     mut sb: SigBuilder,
     list: [str],
     depth: u64,
-) -> Result<SigKind, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> Result<SigKind, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     let cursor: u64 = 0u64
     let kind = match sig_one(mut state, mut sb, list, mut cursor, depth) {
         .Ok(k) => k
@@ -574,7 +588,7 @@ priv fn sig_one(
     list: [str],
     mut cursor: u64,
     depth: u64,
-) -> Result<SigKind, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> Result<SigKind, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if depth >= PARAM_MAX_DEPTH || sb.remaining == 0u64 { return .Err(E_INVALIDARG) }
     sb.remaining -= 1u64
     if cursor >= list.len() { return .Err(E_INVALIDARG) }
@@ -692,7 +706,8 @@ priv fn compute_instance_iid(signature: str) -> Result<Guid, i32> needs { Combas
 priv fn next_extra_step(v: u64) -> u64 { v + 1u64 }
 
 priv fn save_param_extra(mut state: CombaseCState, signature: str) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     for i in 0u64..signature.len() {
         if signature.byte(i) == 0u8 { return .Err(E_INVALIDARG) }
@@ -733,13 +748,13 @@ pub fn ro_get_parameterized_type_instance_iid(
     locator_va: u64,
     iid_va: u64,
     extra_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if !writable_range(iid_va, 16u64) || (extra_va != 0u64 && !writable_range(extra_va, 8u64)) {
         return E_POINTER
     }
     guest_write_guid_raw(iid_va, GUID_ZERO)
     if extra_va != 0u64 {
-        port_guest_mem.GuestMemSys.wr_u64(extra_va, INVALID_EXTRA)
+        gio_wr_u64(extra_va, INVALID_EXTRA)
     }
     if locator_va == 0u64 || count < 2u32 { return E_INVALIDARG }
     let inputs = match read_winrt_names(count, elements_va) {
@@ -769,7 +784,7 @@ pub fn ro_get_parameterized_type_instance_iid(
             .Ok(h) => h
             .Err(hr) => return hr
         }
-        port_guest_mem.GuestMemSys.wr_u64(extra_va, handle)
+        gio_wr_u64(extra_va, handle)
     }
     guest_write_guid_raw(iid_va, value)
     S_OK

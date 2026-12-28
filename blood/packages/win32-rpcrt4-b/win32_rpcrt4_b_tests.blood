@@ -29,24 +29,24 @@ priv fn free_arena(va: u64) needs { port_guest_mem.GuestMemSys } {
     let _ = (try port_guest_mem.vm_free(va, TEST_ARENA_LEN)).is_ok()
 }
 
-priv fn t_write_bytes(va: u64, data: [u8]) needs { port_guest_mem.GuestMemSys } {
+priv fn t_write_bytes(va: u64, data: [u8]) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     for i in 0u64..data.len() {
         raw_wr_u8(va + i, data[i])
     }
 }
 
-priv fn t_write_ansi(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+priv fn t_write_ansi(va: u64, s: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let b = std.bytes.of_str(s)
     t_write_bytes(va, b.view_of())
     raw_wr_u8(va + b.len(), 0u8)
 }
 
-priv fn t_write_wide(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+priv fn t_write_wide(va: u64, s: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let b = win32_rt_base.utf8_to_utf16le_z(s)
     t_write_bytes(va, b.view_of())
 }
 
-priv fn t_read_ansi(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+priv fn t_read_ansi(va: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let out: Vec<u8> = []
     for i in 0u64..1024u64 {
         let c = raw_rd_u8(va + i)
@@ -56,7 +56,7 @@ priv fn t_read_ansi(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
     (try std.text.from_utf8(out)).ok() ?? ""
 }
 
-priv fn t_read_wide(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+priv fn t_read_wide(va: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let out: Vec<u8> = []
     for i in 0u64..1024u64 {
         let lo = raw_rd_u8(va + i * 2u64)
@@ -74,7 +74,7 @@ priv fn a2(x0: u64, x1: u64) -> Win64Args { Win64Args.from_host_call(x0, x1, 0u6
 priv fn a3(x0: u64, x1: u64, x2: u64) -> Win64Args { Win64Args.from_host_call(x0, x1, x2, 0u64, 0u64) }
 priv fn a4(x0: u64, x1: u64, x2: u64, x3: u64) -> Win64Args { Win64Args.from_host_call(x0, x1, x2, x3, 0u64) }
 
-priv fn a_stk(rsp: u64, x0: u64, x1: u64, x2: u64, x3: u64, extra: [u64]) -> Win64Args needs { port_guest_mem.GuestMemSys } {
+priv fn a_stk(rsp: u64, x0: u64, x1: u64, x2: u64, x3: u64, extra: [u64]) -> Win64Args needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     for i in 0u64..extra.len() {
         raw_wr_u64(rsp + WIN64_HOST_CALL_STACK_OFFSET + i * 8u64, extra[i])
     }
@@ -147,7 +147,7 @@ priv fn release_mock(move m: std.sync.Shared<std.sync.Mutex<MockRpcState>>) {
     std.sync.Shared.release_mutex(move m)
 }
 
-priv layer MockRpcHost(move st: std.sync.Shared<std.sync.Mutex<MockRpcState>>): Rpcrt4BHost needs { port_guest_mem.GuestMemSys } {
+priv layer MockRpcHost(move st: std.sync.Shared<std.sync.Mutex<MockRpcState>>): Rpcrt4BHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     defer release_mock(move st)
 
     fn check_memory(addr: u64, len: u64, _write: bool) -> Option<bool> {
@@ -344,7 +344,7 @@ test "rpcrt4 b catalog counts sorting uniqueness tokens and zero overlap" {
 }
 
 test "rpcrt4 b registration preserves concrete upgrades stubs initializes tables and destroys" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let reg = win32_abi_core.DllRegistry.new()
         assert (try register_exports_at(mut reg, 0u64, 16u64)).err() == .Some(.NullBase)
         assert (try register_exports_at(mut reg, DISPATCH_BASE, 0u64)).err() == .Some(.ZeroStride)
@@ -422,7 +422,7 @@ test "rpcrt4 b registration preserves concrete upgrades stubs initializes tables
 }
 
 test "rpcrt4 b uuid status protocol and mutex" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let arena = alloc_arena()
         defer free_arena(arena)
         let st = Rpcrt4BState.new()
@@ -489,7 +489,7 @@ test "rpcrt4 b uuid status protocol and mutex" {
 }
 
 test "rpcrt4 b tower binding ss managers async and stub buffer with mock host" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let arena = alloc_arena()
         defer free_arena(arena)
         let mock = std.sync.Shared.new_mutex(mock_state_new(arena + 65536u64, 65536u64))
@@ -650,7 +650,7 @@ test "rpcrt4 b tower binding ss managers async and stub buffer with mock host" {
 }
 
 test "rpcrt4 b rpc58 security packets typegen cookie vartype and proc format" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let arena = alloc_arena()
         defer free_arena(arena)
 
@@ -738,7 +738,7 @@ test "rpcrt4 b rpc58 security packets typegen cookie vartype and proc format" {
 }
 
 test "rpcrt4 b ndr1 ndr core fullptr partial ignore and convert" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let arena = alloc_arena()
         defer free_arena(arena)
         let mock = std.sync.Shared.new_mutex(mock_state_new(arena + 65536u64, 65536u64))
@@ -890,7 +890,7 @@ test "rpcrt4 b ndr1 ndr core fullptr partial ignore and convert" {
 }
 
 test "rpcrt4 b mes fixed buffer encode decode round trip" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let arena = alloc_arena()
         defer free_arena(arena)
         let mock = std.sync.Shared.new_mutex(mock_state_new(arena + 65536u64, 65536u64))
@@ -1029,7 +1029,7 @@ test "rpcrt4 b mes fixed buffer encode decode round trip" {
 }
 
 test "user marshal resource wire sizing and stateless reentrant ndr simple" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let arena = alloc_arena()
         defer free_arena(arena)
         let st = Rpcrt4BState.new()

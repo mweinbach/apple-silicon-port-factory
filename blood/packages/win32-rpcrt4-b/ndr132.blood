@@ -37,7 +37,7 @@ priv fn n132_mem_bytes(fc: u8) -> u64 {
     }
 }
 
-priv fn n132_rel_format(st: Rpcrt4BState, base: u64, offset_pos: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn n132_rel_format(st: Rpcrt4BState, base: u64, offset_pos: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let field = ndr_add64(base, offset_pos)?
     let rel = ndr_rd_i16(st, field, 0u64)?
     let .Some(t) = checked_add_signed64(field, rel.to_i64()) else {
@@ -46,7 +46,7 @@ priv fn n132_rel_format(st: Rpcrt4BState, base: u64, offset_pos: u64) -> Result<
     .Ok(t)
 }
 
-priv fn n132_unmarshal_base_slot(st: Rpcrt4BState, stub: u64, arg_slot: u64, fc: u8) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn n132_unmarshal_base_slot(st: Rpcrt4BState, stub: u64, arg_slot: u64, fc: u8) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let align = 1u64
     let wire = 0u64
     let kind = 0u8 // 0=ZeroU8, 1=ZeroU16, 2=SignI32, 3=ZeroU32, 4=RawU64, 5=Ignore
@@ -103,7 +103,7 @@ priv fn n132_unmarshal_base_slot(st: Rpcrt4BState, stub: u64, arg_slot: u64, fc:
     .Ok(())
 }
 
-priv fn n132_out_type_mem_size(st: Rpcrt4BState, stub: u64, format: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn n132_out_type_mem_size(st: Rpcrt4BState, stub: u64, format: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let fc = ndr_rd_u8(st, format, 0u64)?
     if (fc >= 0x01u8 && fc <= 0x10u8) || fc == 0xB8u8 || fc == 0xB9u8 {
         return .Ok(n132_mem_bytes(fc))
@@ -148,7 +148,7 @@ priv fn n132_out_type_mem_size(st: Rpcrt4BState, stub: u64, format: u64) -> Resu
     }
 }
 
-priv fn n132_out_init_param(mut st: Rpcrt4BState, stub: u64, fmt_in: u64, pp_in: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn n132_out_init_param(mut st: Rpcrt4BState, stub: u64, fmt_in: u64, pp_in: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if stub == 0u64 || fmt_in == 0u64 || pp_in == 0u64 {
         return .Err(RPC_BAD_STUB_DATA)
     }
@@ -262,7 +262,7 @@ priv fn n132_out_init_param(mut st: Rpcrt4BState, stub: u64, fmt_in: u64, pp_in:
     .Err(RPC_BAD_STUB_DATA)
 }
 
-priv fn n132_rollback(mut st: Rpcrt4BState, stub: u64, xlat: u64, rpcss: bool) needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn n132_rollback(mut st: Rpcrt4BState, stub: u64, xlat: u64, rpcss: bool) needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if rpcss {
         let _ = ss_disable_stub(mut st, stub)
     }
@@ -283,7 +283,7 @@ priv fn n132_unmarshal_body(
     fmt_in: u64,
     p_param_list: u64,
     f_object: bool
-) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let fmt = fmt_in
     let data_rep = ndr_rd_u32(st, p_rpc_msg, 8u64)?
     if (data_rep & 0xFFFFu32) != 0x10u32 {
@@ -466,7 +466,7 @@ priv fn n132_server_unmarshall(
     p_stub_desc: u64,
     p_format: u64,
     p_param_list: u64
-) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if p_rpc_msg == 0u64 || p_stub_msg == 0u64 || p_stub_desc == 0u64 || p_format == 0u64 || p_param_list == 0u64 {
         return .Err(RPC_BAD_STUB_DATA)
     }
@@ -541,7 +541,7 @@ priv fn n132_server_marshall_prepare(
     p_channel: u64,
     p_stub_msg: u64,
     p_format: u64,
-) -> Result<(Ndr132Queue, u64, u32, bool), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+) -> Result<(Ndr132Queue, u64, u32, bool), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if p_stub_msg == 0u64 { return .Err(RPC_BAD_STUB_DATA) }
     ndr_access(st, p_stub_msg, N132_STUB_MIN, true)?
     if n132_is_exec(p_stub_msg, N132_STUB_MIN) { return .Err(RPC_BAD_STUB_DATA) }
@@ -598,7 +598,7 @@ priv fn n132_server_marshall_finish(
     mut st: Rpcrt4BState,
     q: Ndr132Queue,
     p_stub_msg: u64,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     for i in 0u64..q.params.len() {
         let e = q.params[i]
         if !e.is_out { continue }
@@ -626,7 +626,7 @@ priv fn n132_server_marshall(
     p_channel: u64,
     p_stub_msg: u64,
     p_format: u64
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let (q, _, _, need_ch_get) = n132_server_marshall_prepare(mut st, p_this, p_channel, p_stub_msg, p_format)?
     if need_ch_get {
         ndr_stub_get(st, p_this, p_channel, p_stub_msg)?
@@ -634,16 +634,16 @@ priv fn n132_server_marshall(
     n132_server_marshall_finish(mut st, q, p_stub_msg)
 }
 
-priv fn op_ndr_server_unmarshall(mut st: Rpcrt4BState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn op_ndr_server_unmarshall(mut st: Rpcrt4BState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     rpc_checked_i32(mut st, "NdrServerUnmarshall", n132_server_unmarshall(
         mut st, a.rcx, a.rdx, a.r8, a.r9, win64_arg(st, a, 4u64), win64_arg(st, a, 5u64)
     ))
 }
 
-priv fn op_ndr_server_marshall(mut st: Rpcrt4BState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn op_ndr_server_marshall(mut st: Rpcrt4BState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     rpc_checked_unit(mut st, "NdrServerMarshall", n132_server_marshall(mut st, a.rcx, a.rdx, a.r8, a.r9))
 }
 
-priv fn op_rpc_register_async_info(mut st: Rpcrt4BState, state: u64) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn op_rpc_register_async_info(mut st: Rpcrt4BState, state: u64) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     i32_to_rax(rpc_status_res(async_update(mut st, state)))
 }

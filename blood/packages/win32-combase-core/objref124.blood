@@ -55,25 +55,25 @@ priv struct OxidInfoWire {
     guid_process_id: Guid = GUID_ZERO
 }
 
-priv fn read_objref_wire(va: u64) -> Option<ObjRefWire> needs { port_guest_mem.GuestMemSys } {
+priv fn read_objref_wire(va: u64) -> Option<ObjRefWire> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(iid) = guest_read_guid(va + 0x08u64) else { return .None }
     let .Some(ipid) = guest_read_guid(va + 0x30u64) else { return .None }
     .Some(ObjRefWire {
-        signature: port_guest_mem.GuestMemSys.rd_u32(va)
-        flags: port_guest_mem.GuestMemSys.rd_u32(va + 0x04u64)
+        signature: gio_rd_u32(va)
+        flags: gio_rd_u32(va + 0x04u64)
         iid
         std_ref: StdObjRef {
-            flags: port_guest_mem.GuestMemSys.rd_u32(va + 0x18u64)
-            c_public_refs: port_guest_mem.GuestMemSys.rd_u32(va + 0x1Cu64)
-            oxid: port_guest_mem.GuestMemSys.rd_u64(va + 0x20u64)
-            oid: port_guest_mem.GuestMemSys.rd_u64(va + 0x28u64)
+            flags: gio_rd_u32(va + 0x18u64)
+            c_public_refs: gio_rd_u32(va + 0x1Cu64)
+            oxid: gio_rd_u64(va + 0x20u64)
+            oid: gio_rd_u64(va + 0x28u64)
             ipid
         }
-        oxid_entry: port_guest_mem.GuestMemSys.rd_u64(va + 0x40u64)
+        oxid_entry: gio_rd_u64(va + 0x40u64)
     })
 }
 
-priv fn write_objref_wire(va: u64, w: ObjRefWire) needs { port_guest_mem.GuestMemSys } {
+priv fn write_objref_wire(va: u64, w: ObjRefWire) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_zero(va, OBJREF_SIZE)
     let _ = guest_wr_u32(va, w.signature)
     let _ = guest_wr_u32(va + 0x04u64, w.flags)
@@ -86,23 +86,23 @@ priv fn write_objref_wire(va: u64, w: ObjRefWire) needs { port_guest_mem.GuestMe
     let _ = guest_wr_u64(va + 0x40u64, w.oxid_entry)
 }
 
-priv fn read_oxid_info_wire(va: u64) -> Option<OxidInfoWire> needs { port_guest_mem.GuestMemSys } {
+priv fn read_oxid_info_wire(va: u64) -> Option<OxidInfoWire> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(ipid) = guest_read_guid(va + 0x10u64) else { return .None }
     let .Some(gpid) = guest_read_guid(va + 0x30u64) else { return .None }
     .Some(OxidInfoWire {
-        dw_tid: port_guest_mem.GuestMemSys.rd_u32(va)
-        dw_pid: port_guest_mem.GuestMemSys.rd_u32(va + 0x04u64)
-        dw_authn_hint: port_guest_mem.GuestMemSys.rd_u32(va + 0x08u64)
-        version_major: port_guest_mem.GuestMemSys.rd_u16(va + 0x0Cu64)
-        version_minor: port_guest_mem.GuestMemSys.rd_u16(va + 0x0Eu64)
+        dw_tid: gio_rd_u32(va)
+        dw_pid: gio_rd_u32(va + 0x04u64)
+        dw_authn_hint: gio_rd_u32(va + 0x08u64)
+        version_major: gio_rd_u16(va + 0x0Cu64)
+        version_minor: gio_rd_u16(va + 0x0Eu64)
         ipid_rem_unknown: ipid
-        dw_flags: port_guest_mem.GuestMemSys.rd_u32(va + 0x20u64)
-        psa: port_guest_mem.GuestMemSys.rd_u64(va + 0x28u64)
+        dw_flags: gio_rd_u32(va + 0x20u64)
+        psa: gio_rd_u64(va + 0x28u64)
         guid_process_id: gpid
     })
 }
 
-priv fn write_oxid_info_wire(va: u64, info: OxidInfoWire) needs { port_guest_mem.GuestMemSys } {
+priv fn write_oxid_info_wire(va: u64, info: OxidInfoWire) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_zero(va, OXID_INFO_SIZE)
     let _ = guest_wr_u32(va, info.dw_tid)
     let _ = guest_wr_u32(va + 0x04u64, info.dw_pid)
@@ -238,7 +238,8 @@ priv fn owns_objref_packet(state: CombaseCoreState, addr: u64, w: ObjRefWire) ->
 }
 
 priv fn publish_objref(mut state: CombaseCoreState, dst: u64, w: ObjRefWire) -> Result<(), i32> needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost
+    port_guest_mem.GuestMemSys, CombaseCoreHost,
+    win32_rt_base.GuestIo
 } {
     if !state.objref_packets.contains(dst) && state.objref_packets.len() >= MAX_EXTERNAL_OXIDS {
         return .Err(E_OUTOFMEMORY)
@@ -300,11 +301,12 @@ priv fn validate_marshal_options(mshlflags: u32, dest_ctx: u32, pv_dest: u64) ->
 }
 
 priv fn validate_dual_string_array(psa: u64) -> Result<(), i32> needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost
+    port_guest_mem.GuestMemSys, CombaseCoreHost,
+    win32_rt_base.GuestIo
 } {
     if !is_accessible(psa, 4u64, false) { return .Err(E_POINTER) }
-    let num = port_guest_mem.GuestMemSys.rd_u16(psa)
-    let sec = port_guest_mem.GuestMemSys.rd_u16(psa + 2u64)
+    let num = gio_rd_u16(psa)
+    let sec = gio_rd_u16(psa + 2u64)
     if sec > num { return .Err(E_INVALIDARG) }
     let .Some(bytes) = checked_add64(4u64, num.to_u64() * 2u64) else { return .Err(E_INVALIDARG) }
     if !is_accessible(psa, bytes, false) { return .Err(E_POINTER) }
@@ -312,7 +314,8 @@ priv fn validate_dual_string_array(psa: u64) -> Result<(), i32> needs {
 }
 
 priv fn alloc_local_dual_string_array(mut state: CombaseCoreState, dw_pid: u32) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost
+    port_guest_mem.GuestMemSys, CombaseCoreHost,
+    win32_rt_base.GuestIo
 } {
     let ep = "OLE"
     push_hex_upper(mut ep, dw_pid.to_u64(), 8u64)
@@ -344,9 +347,9 @@ priv fn is_valid_standard_objref(w: ObjRefWire) -> bool {
 }
 
 /// Lifecycle hook called when `CoDisconnectObject` runs on `(apt, canonical)`.
-pub fn objref_notify_disconnect(
+pub fn objref_notify_disconnect_io(
     mut state: CombaseCoreState, apt: ApartmentId, canonical: u64
-) needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     let keys: Vec<Guid> = Vec.new()
     let kv = state.marshal_entries.keys_view()
     for i in 0u64..kv.len() {
@@ -368,10 +371,19 @@ pub fn objref_notify_disconnect(
     }
 }
 
+/// Legacy `GuestIo.Direct` wrapper for `objref_notify_disconnect_io`.
+pub fn objref_notify_disconnect(
+    mut state: CombaseCoreState, apt: ApartmentId, canonical: u64
+) needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        objref_notify_disconnect_io(mut state, apt, canonical)
+    }
+}
+
 /// Lifecycle hook called during apartment teardown.
 pub fn objref_uninitialize(
     mut state: CombaseCoreState, apt: ApartmentId
-) needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     let keys: Vec<Guid> = Vec.new()
     let kv = state.marshal_entries.keys_view()
     for i in 0u64..kv.len() {
@@ -407,7 +419,7 @@ priv fn internal_marshal_objref(
     mut state: CombaseCoreState,
     objref_va: u64, riid_va: u64, pv_va: u64,
     mshlflags: u32, dest_ctx: u32, pv_dest: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     if objref_va == 0u64 || !is_accessible(objref_va, OBJREF_SIZE, true) { return E_POINTER }
     let .Some(iid) = guest_read_guid_checked(riid_va) else { return E_POINTER }
     if pv_va == 0u64 { return E_INVALIDARG }
@@ -507,7 +519,7 @@ priv fn internal_marshal_objref(
 
 priv fn internal_fill_local_oxid_info(
     mut state: CombaseCoreState, objref_va: u64, info_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     if objref_va == 0u64 || info_va == 0u64
         || !is_accessible(objref_va, OBJREF_SIZE, false) || !is_accessible(info_va, OXID_INFO_SIZE, true)
     {
@@ -543,7 +555,7 @@ priv fn internal_fill_local_oxid_info(
 
 priv fn internal_complete_objref(
     mut state: CombaseCoreState, objref_va: u64, info_va: u64, riid_va: u64, pf_local_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     if objref_va == 0u64 || info_va == 0u64 || riid_va == 0u64 || pf_local_va == 0u64
         || !is_accessible(objref_va, OBJREF_SIZE, true)
         || !is_accessible(info_va, OXID_INFO_SIZE, false)
@@ -582,7 +594,7 @@ priv fn internal_complete_objref(
 
 priv fn internal_unmarshal_objref(
     mut state: CombaseCoreState, objref_va: u64, ppv_va: u64, _bypass: i32
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 || !is_accessible(ppv_va, 8u64, true) { return E_POINTER }
     if spans_overlap(objref_va, OBJREF_SIZE, ppv_va, 8u64) { return E_INVALIDARG }
     let _ = guest_wr_u64(ppv_va, 0u64)
@@ -622,7 +634,8 @@ priv fn internal_unmarshal_objref(
 }
 
 priv fn internal_release_marshal_objref(mut state: CombaseCoreState, objref_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost
+    port_guest_mem.GuestMemSys, CombaseCoreHost,
+    win32_rt_base.GuestIo
 } {
     if objref_va == 0u64 || !is_accessible(objref_va, OBJREF_SIZE, false) { return E_POINTER }
     let .Some(wire) = read_objref_wire(objref_va) else { return RPC_E_INVALID_OBJREF }
@@ -645,7 +658,8 @@ priv fn internal_release_marshal_objref(mut state: CombaseCoreState, objref_va: 
 }
 
 priv fn internal_free_objref(mut state: CombaseCoreState, objref_va: u64) needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost
+    port_guest_mem.GuestMemSys, CombaseCoreHost,
+    win32_rt_base.GuestIo
 } {
     if objref_va == 0u64 || !is_accessible(objref_va, OBJREF_SIZE, false) { return }
     let .Some(wire) = read_objref_wire(objref_va) else { return }
@@ -656,7 +670,7 @@ priv fn internal_free_objref(mut state: CombaseCoreState, objref_va: u64) needs 
         OBJREF_HANDLER => 0x50u64
         _ => return
     }
-    let handle = port_guest_mem.GuestMemSys.rd_u64(objref_va + slot_off)
+    let handle = gio_rd_u64(objref_va + slot_off)
     if handle == 0u64 || wire.flags != OBJREF_STANDARD { return }
     if !owns_objref_packet(state, objref_va, wire) { return }
     let _ = state.objref_packets.remove(objref_va)

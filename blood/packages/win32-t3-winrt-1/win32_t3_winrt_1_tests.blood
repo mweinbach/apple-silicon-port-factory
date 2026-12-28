@@ -29,17 +29,17 @@ priv const GFN_ADDREF: u64 = 0x3100_0010u64
 priv const GFN_RELEASE: u64 = 0x3100_0020u64
 priv const GFN_INVOKE: u64 = 0x3100_0030u64
 
-priv fn t_inc(sc: u64, off: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn t_inc(sc: u64, off: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     wr_u64(sc + off, rd_u64(sc + off) + 1u64)
 }
 
-priv fn t_put_guid(mut st: Winrt1State, g: Guid) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_put_guid(mut st: Winrt1State, g: Guid) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = state_heap_alloc(mut st, 16u64, false)
     wr_guid(p, g)
     p
 }
 
-priv fn t_put_w(mut st: Winrt1State, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_put_w(mut st: Winrt1State, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let u = str_to_wunits(s)
     let p = state_heap_alloc(mut st, (u.len() + 1u64) * 2u64, false)
     for i in 0u64..u.len() { wr_u16(p + i * 2u64, u[i]) }
@@ -47,17 +47,17 @@ priv fn t_put_w(mut st: Winrt1State, s: str) -> u64 needs { port_guest_mem.Guest
     p
 }
 
-priv fn t_hs(mut st: Winrt1State, s: str) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+priv fn t_hs(mut st: Winrt1State, s: str) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     (create_hstring(mut st, s)).ok() ?? 0u64
 }
 
-priv fn t_take_hs(mut st: Winrt1State, h: u64) -> str needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+priv fn t_take_hs(mut st: Winrt1State, h: u64) -> str needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let s = hstring_to_str(h)
     delete_hstring(mut st, h)
     move s
 }
 
-priv fn t_make_guest_com(mut st: Winrt1State) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_make_guest_com(mut st: Winrt1State) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let vt = state_heap_alloc(mut st, 32u64, false)
     wr_u64(vt + 0u64, GFN_QI_SELF)
     wr_u64(vt + 8u64, GFN_ADDREF)
@@ -85,7 +85,7 @@ priv fn t_call_slot(
     obj: u64,
     slot: u64,
     extra: [u64],
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     com_call_hr(mut st, obj, slot, extra)
 }
 
@@ -94,7 +94,7 @@ priv fn t_call_slot_xmm1(
     obj: u64,
     slot: u64,
     xmm1: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let vtbl = rd_u64(obj)
     let fn_va = rd_u64(vtbl + slot * 8u64)
     let a = Win64Args.from_host_call_xmm(obj, 0u64, 0u64, 0u64, 0u64, 0u64, xmm1, 0u64, 0u64)
@@ -106,7 +106,7 @@ priv fn t_activate(
     mut st: Winrt1State,
     exp_id: u32,
     class_name: str,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let hs = t_hs(mut st, class_name)
     let out = state_heap_alloc(mut st, 8u64, true)
     let hr = t_call_exp(mut st, exp_id, hs, out, 0u64, 0u64)
@@ -120,7 +120,7 @@ priv fn t_get_str(
     mut st: Winrt1State,
     obj: u64,
     slot: u64,
-) -> str needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+) -> str needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let out = state_heap_alloc(mut st, 8u64, true)
     let hr = t_call_slot(mut st, obj, slot, [out])
     assert hr == S_OK
@@ -129,7 +129,7 @@ priv fn t_get_str(
     move s
 }
 
-priv fn t_qi(mut st: Winrt1State, obj: u64, iid: Guid) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+priv fn t_qi(mut st: Winrt1State, obj: u64, iid: Guid) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let .Ok(p) = com_qi_guid(mut st, obj, iid) else {
         assert false
         return 0u64
@@ -141,13 +141,13 @@ priv fn t_make_pv_bytes(
     mut st: Winrt1State,
     kind: u32,
     raw: [u8],
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let v: Vec<u8> = []
     for i in 0u64..raw.len() { v.push(raw[i]) }
     create_local_prop_val(mut st, kind, move v, [])
 }
 
-priv layer MockWinrt1Host(sc: u64): Winrt1Host needs { port_guest_mem.GuestMemSys } {
+priv layer MockWinrt1Host(sc: u64): Winrt1Host needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
     fn heap_alloc_size(_addr: u64) -> Option<u64> { .None }
     fn is_valid_com_method(addr: u64) -> bool { addr >= GFN_QI_SELF && addr <= 0x3100_0100u64 }
@@ -346,7 +346,7 @@ test "winrt1 state destroy idempotent and context xmm1" {
 // ---------------------------------------------------------------------------
 
 test "winrt1 dataexchange and geolocation" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = try Winrt1State.new() else { assert false; return }
         defer { st.destroy() }
         let sc = state_heap_alloc(mut st, 256u64, true)
@@ -432,7 +432,7 @@ test "winrt1 dataexchange and geolocation" {
 }
 
 test "winrt1 gamebar media ucv and wpnapps" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = try Winrt1State.new() else { assert false; return }
         defer { st.destroy() }
         let sc = state_heap_alloc(mut st, 256u64, true)
@@ -553,7 +553,7 @@ test "winrt1 hostname parser sockaddr and endpoint pair" {
     assert parse_hostname("-bad").is_err()
     assert parse_hostname("bad space").is_err()
 
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = try Winrt1State.new() else { assert false; return }
         defer { st.destroy() }
         let out = state_heap_alloc(mut st, 16u64, true)
@@ -632,7 +632,7 @@ test "winrt1 hostname parser sockaddr and endpoint pair" {
 // ---------------------------------------------------------------------------
 
 test "winrt1 appdata wintypes and ps01 serializer" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = try Winrt1State.new() else { assert false; return }
         defer { st.destroy() }
         let sc = state_heap_alloc(mut st, 256u64, true)
@@ -810,7 +810,7 @@ test "winrt1 appdata wintypes and ps01 serializer" {
 // ---------------------------------------------------------------------------
 
 test "winrt1 textinput dev enum and speech" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = try Winrt1State.new() else { assert false; return }
         defer { st.destroy() }
         let sc = state_heap_alloc(mut st, 256u64, true)

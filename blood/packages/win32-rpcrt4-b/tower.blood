@@ -33,7 +33,7 @@ priv fn twr_push_floor(mut out: std.bytes.Bytes, protocol: u8, value: [u8]) -> R
     .Ok(())
 }
 
-priv fn twr_push_string_floor(st: Rpcrt4BState, mut out: std.bytes.Bytes, protocol: u8, input_va: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn twr_push_string_floor(st: Rpcrt4BState, mut out: std.bytes.Bytes, protocol: u8, input_va: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let text = binding_bounded_u8(st, input_va, 65535u64)?
     text.push(0u8)
     twr_push_floor(mut out, protocol, text.view_of())
@@ -115,7 +115,7 @@ priv fn twr_parse_ipv4(text: [u8]) -> [u8; 4] {
     [0u8, 0u8, 0u8, 0u8]
 }
 
-priv fn twr_ipv4(st: Rpcrt4BState, addr_va: u64, has_service: bool) -> Result<[u8; 4], i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn twr_ipv4(st: Rpcrt4BState, addr_va: u64, has_service: bool) -> Result<[u8; 4], i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if addr_va == 0u64 && has_service {
         return .Ok([127u8, 0u8, 0u8, 1u8])
     }
@@ -153,7 +153,7 @@ priv fn twr_encode(
     protseq_va: u64,
     endpoint_va: u64,
     address_va: u64,
-) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let out = std.bytes.Bytes.with_capacity(80u64)
     out.push_u16_le(5u16)
     twr_push_syntax(mut out, object)
@@ -191,7 +191,7 @@ priv fn op_tower_construct(
     endpoint_va: u64,
     address_va: u64,
     tower_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if !accessible(st, tower_out, 8u64, true) { return RPC_INVALID_ARG }
     raw_wr_u64(tower_out, 0u64)
     if !accessible(st, object_va, 20u64, false) || !accessible(st, syntax_va, 20u64, false) || protseq_va == 0u64 {
@@ -293,7 +293,7 @@ priv fn op_tower_explode(
     protseq_out: u64,
     endpoint_out: u64,
     address_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let ranges: [(u64, u64); 5] = [
         (object_va, 20u64)
         (syntax_va, 20u64)

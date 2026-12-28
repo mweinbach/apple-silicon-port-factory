@@ -146,7 +146,7 @@ priv fn raw_button_label(index: i32) -> i32 {
     }
 }
 
-priv fn read_vec3_checked(addr: u64) -> Result<(f32, f32, f32), i32> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+priv fn read_vec3_checked(addr: u64) -> Result<(f32, f32, f32), i32> needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(addr, 12u64, false) { return .Err(E_POINTER) }
     let x = rd_f32(addr)
     let y = rd_f32(addr + 4u64)
@@ -161,7 +161,7 @@ priv fn notify_event_handlers(
     mut st: Win32T3Winrt2State,
     entries: [EventEntry],
     item_va: u64,
-) needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     let handlers: Vec<u64> = Vec.with_capacity(entries.len())
     for i in 0u64..entries.len() {
         let h = entries[i].handler
@@ -195,7 +195,7 @@ pub fn create_headset(
     mut st: Win32T3Winrt2State,
     capture_id: str,
     render_id: str,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((id, va)) = alloc_com_obj(
         mut st,
         OBJ_HEADSET,
@@ -211,7 +211,7 @@ pub fn create_headset(
     va
 }
 
-priv fn create_gamepad_obj(mut st: Win32T3Winrt2State, slot: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn create_gamepad_obj(mut st: Win32T3Winrt2State, slot: u32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((id, va)) = alloc_com_obj(
         mut st,
         OBJ_GAMEPAD,
@@ -245,7 +245,7 @@ priv fn snapshot_entries(src: [EventEntry]) -> Vec<EventEntry> {
 pub fn notify_gamepad_added(
     mut st: Win32T3Winrt2State,
     slot: u32,
-) needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     let gp = create_gamepad_obj(mut st, slot)
     if gp == 0u64 { return }
     let g_list = snapshot_entries(st.gp_added_events.view_of())
@@ -258,7 +258,7 @@ pub fn notify_gamepad_added(
 pub fn notify_gamepad_removed(
     mut st: Win32T3Winrt2State,
     slot: u32,
-) needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     let gp = create_gamepad_obj(mut st, slot)
     if gp == 0u64 { return }
     let g_list = snapshot_entries(st.gp_removed_events.view_of())
@@ -272,7 +272,7 @@ priv fn create_ffb_effect(
     mut st: Win32T3Winrt2State,
     eff_kind: u32,
     sub_kind: i32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let spec_if = match eff_kind {
         0u32 => IF_FFB_CONSTANT
         1u32 => IF_FFB_RAMP
@@ -334,7 +334,7 @@ pub fn ffb_activate_instance(
     mut st: Win32T3Winrt2State,
     eff_kind: u32,
     out_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(out_va, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(out_va, 0u64)
     if eff_kind == 0u32 || eff_kind == 1u32 {
@@ -351,7 +351,7 @@ pub fn wgi_try_get_factory(
     class_name: str,
     riid: Guid,
     out_va: u64,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     if class_name == RC_GAMEPAD {
         if st.fac_gamepad == 0u64 {
             let .Some((_, va)) = alloc_com_obj(
@@ -441,7 +441,7 @@ priv fn dispatch_raw_controller(
     slot: u32,
     m: u16,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     match m {
         6u16 => {
             if !accessible_bytes(a.rdx, 4u64, true) { return .Some(ret_i32(E_POINTER)) }
@@ -545,7 +545,7 @@ priv fn dispatch_raw_controller(
 priv fn collect_connected_controllers(
     mut st: Win32T3Winrt2State,
     as_raw: bool,
-) -> Vec<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> Vec<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     Winrt2Host.gamepad_start()
     let out: Vec<u64> = []
     for slot in 0u32..XUSER_MAX_COUNT {
@@ -570,7 +570,7 @@ priv fn dispatch_ffb_com(
     iface_id: u16,
     m: u16,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     match iface_id {
         112u16 => match m {
             6u16 => {
@@ -857,7 +857,7 @@ priv fn wgi_from_controller(
     ctrl_va: u64,
     iid: Guid,
     out_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(out_va, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(out_va, 0u64)
     if ctrl_va != 0u64 {
@@ -874,7 +874,7 @@ pub fn dispatch_wgi_com(
     iface_id: u16,
     m: u16,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     if iface_id >= 112u16 {
         return dispatch_ffb_com(mut st, obj_id, obj, iface_id, m, a)
     }

@@ -24,7 +24,7 @@ priv fn dispatch_primary(
     mut state: CombaseCState,
     id: u32,
     a: Win64Args,
-) -> CombaseCOutcome needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> CombaseCOutcome needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if id >= 28u32 && id <= 57u32 {
         let idx = proxy_index_from_offset(id - 28u32)
         let name = EXPORT_NAMES[id.to_u64()]
@@ -96,7 +96,7 @@ priv fn dispatch_com_vtable(
     mut state: CombaseCState,
     slot: u64,
     a: Win64Args,
-) -> CombaseCOutcome needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> CombaseCOutcome needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if state.destroyed { return .Unimplemented }
     if slot < 10u64 {
         return res_i32(dispatch_meta_builder_state(mut state, slot, a))
@@ -123,13 +123,24 @@ priv fn dispatch_com_vtable(
 }
 
 /// Dispatch a primary export by dense ID (`0..100`) with active `CombaseCHost`.
+pub fn dispatch_by_id_with_host_io(
+    mut state: CombaseCState,
+    id: u32,
+    a: Win64Args,
+) -> Option<CombaseCOutcome> needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
+    if state.destroyed || id.to_u64() >= EXPORT_COUNT { return .None }
+    .Some(dispatch_primary(mut state, id, a))
+}
+
+/// Legacy `GuestIo.Direct` wrapper for `dispatch_by_id_with_host_io`.
 pub fn dispatch_by_id_with_host(
     mut state: CombaseCState,
     id: u32,
     a: Win64Args,
 ) -> Option<CombaseCOutcome> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
-    if state.destroyed || id.to_u64() >= EXPORT_COUNT { return .None }
-    .Some(dispatch_primary(mut state, id, a))
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut state, id, a)
+    }
 }
 
 /// Dispatch a primary export by dense ID (`0..100`) with `CombaseCHost.Unavailable`.
@@ -144,13 +155,13 @@ pub fn dispatch_by_id(
 }
 
 /// Dispatch a primary export VA or internal COM vtable token with active `CombaseCHost`.
-pub fn dispatch_va_with_host(
+pub fn dispatch_va_with_host_io(
     mut state: CombaseCState,
     base: u64,
     stride: u64,
     va: u64,
     a: Win64Args,
-) -> Option<CombaseCOutcome> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> Option<CombaseCOutcome> needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if state.destroyed { return .None }
     state.dispatch_base = base
     state.dispatch_stride = stride
@@ -162,6 +173,19 @@ pub fn dispatch_va_with_host(
         return .Some(dispatch_com_vtable(mut state, slot, a))
     }
     .None
+}
+
+/// Legacy `GuestIo.Direct` wrapper for `dispatch_va_with_host_io`.
+pub fn dispatch_va_with_host(
+    mut state: CombaseCState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<CombaseCOutcome> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut state, base, stride, va, a)
+    }
 }
 
 /// Dispatch a primary export VA or internal COM vtable token with `CombaseCHost.Unavailable`.
@@ -187,12 +211,23 @@ pub fn dispatch_token(
 }
 
 /// Dispatch using default `(DISPATCH_BASE, DISPATCH_STRIDE)` and active `CombaseCHost`.
+pub fn dispatch_token_with_host_io(
+    mut state: CombaseCState,
+    token: u64,
+    a: Win64Args,
+) -> Option<CombaseCOutcome> needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
+    dispatch_va_with_host_io(mut state, DISPATCH_BASE, DISPATCH_STRIDE, token, a)
+}
+
+/// Legacy `GuestIo.Direct` wrapper for `dispatch_token_with_host_io`.
 pub fn dispatch_token_with_host(
     mut state: CombaseCState,
     token: u64,
     a: Win64Args,
 ) -> Option<CombaseCOutcome> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
-    dispatch_va_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, token, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_token_with_host_io(mut state, token, a)
+    }
 }
 
 /// Dispatch an export by exact case-sensitive symbol name with `CombaseCHost.Unavailable`.
@@ -206,11 +241,22 @@ pub fn dispatch_by_name(
 }
 
 /// Dispatch an export by exact case-sensitive symbol name with active `CombaseCHost`.
+pub fn dispatch_by_name_with_host_io(
+    mut state: CombaseCState,
+    name: str,
+    a: Win64Args,
+) -> Option<CombaseCOutcome> needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_by_id_with_host_io(mut state, id, a)
+}
+
+/// Legacy `GuestIo.Direct` wrapper for `dispatch_by_name_with_host_io`.
 pub fn dispatch_by_name_with_host(
     mut state: CombaseCState,
     name: str,
     a: Win64Args,
 ) -> Option<CombaseCOutcome> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
-    let .Some(id) = export_id_by_name(name) else { return .None }
-    dispatch_by_id_with_host(mut state, id, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_name_with_host_io(mut state, name, a)
+    }
 }

@@ -23,7 +23,7 @@ pub fn simple_ev_add(
     obj_id: u32,
     handler: u64,
     tok_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(tok_va, 8u64, true) { return ret_i32(E_POINTER) }
     if handler == 0u64 { return ret_i32(E_INVALIDARG) }
     let _ = com_call_add_ref(mut st, handler)
@@ -42,7 +42,7 @@ pub fn simple_ev_rem(
     mut st: Win32T3Winrt2State,
     obj_id: u32,
     tok: i64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     let rem: u64 = 0u64
     if st.simple_events.remove(obj_id) is .Some(list) {
         let (k, r) = ev_remove_by_token(list.view_of(), tok)
@@ -60,7 +60,7 @@ pub fn simple_ev_rem(
 pub fn twinapi_create_eas_info(
     mut st: Win32T3Winrt2State,
     out_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(out_va, 8u64, true) { return ret_i32(E_POINTER) }
     let .Some((_, va)) = alloc_com_obj(
         mut st,
@@ -77,7 +77,7 @@ pub fn twinapi_create_eas_info(
     ret_i32(S_OK)
 }
 
-priv fn create_analytics_ver(mut st: Win32T3Winrt2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn create_analytics_ver(mut st: Win32T3Winrt2State) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((_, va)) = alloc_com_obj(
         mut st,
         OBJ_ANALYTICS_VER,
@@ -92,7 +92,7 @@ priv fn create_analytics_ver(mut st: Win32T3Winrt2State) -> u64 needs { port_gue
     va
 }
 
-priv fn create_app_view(mut st: Win32T3Winrt2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn create_app_view(mut st: Win32T3Winrt2State) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((id, va)) = alloc_com_obj(
         mut st,
         OBJ_APP_VIEW,
@@ -112,7 +112,7 @@ priv fn create_app_view(mut st: Win32T3Winrt2State) -> u64 needs { port_guest_me
     va
 }
 
-priv fn create_dtm(mut st: Win32T3Winrt2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn create_dtm(mut st: Win32T3Winrt2State) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((_, va)) = alloc_com_obj(
         mut st,
         OBJ_DTM,
@@ -130,7 +130,7 @@ priv fn create_dtm(mut st: Win32T3Winrt2State) -> u64 needs { port_guest_mem.Gue
 priv fn get_or_init_pinned_fac(
     mut st: Win32T3Winrt2State,
     slot: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match slot {
         0u32 => {
             if st.fac_eas == 0u64 {
@@ -189,7 +189,7 @@ pub fn twinapi_try_get_factory(
     class_name: str,
     riid: Guid,
     out_va: u64,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     let slot: Option<u32> = match class_name {
         "Windows.Security.ExchangeActiveSyncProvisioning.EasClientDeviceInformation" => .Some(0u32)
         "Windows.System.Profile.AnalyticsInfo" => .Some(1u32)
@@ -215,7 +215,7 @@ pub fn report_unhandled_error(
     mut st: Win32T3Winrt2State,
     info_va: u64,
     code: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     if st.destroyed { return code }
     if st.unhandled_dispatching { return E_UNEXPECTED }
     if st.unhandled_handlers.is_empty() { return code }
@@ -297,7 +297,7 @@ pub fn report_unhandled_error(
 // Export helpers & COM dispatch (`IF_EAS_INFO..=IF_DTM_INTEROP`)
 // ---------------------------------------------------------------------------
 
-pub fn twinapi_register_app_notif(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+pub fn twinapi_register_app_notif(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     write_null_out(a.r8)
     ret_u32(ERROR_CALL_NOT_IMPLEMENTED)
 }
@@ -309,7 +309,7 @@ pub fn dispatch_twinapi_com(
     iface_id: u16,
     m: u16,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     match iface_id {
         28u16 => {
             // IF_EAS_INFO

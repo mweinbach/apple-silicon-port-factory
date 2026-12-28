@@ -12,7 +12,7 @@
 /// `wintypes.dll!IPropertySetSerializer`.
 namespace win32_t3_winrt_1
 
-priv fn release_u64_map(mut st: Winrt1State, move m: Map<str, u64>) needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+priv fn release_u64_map(mut st: Winrt1State, move m: Map<str, u64>) needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let ptrs: Vec<u64> = []
     for v in m.values_view() {
         if v != 0u64 { ptrs.push(v) }
@@ -27,7 +27,7 @@ priv fn release_u64_map(mut st: Winrt1State, move m: Map<str, u64>) needs { port
 pub fn create_property_set_for(
     mut st: Winrt1State,
     owner: PropOwner,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let base = alloc_obj(mut st, OKIND_PROPERTY_SET, [VT_PSET_MAP, VT_PSET_PSET])
     if base == 0u64 { return 0u64 }
     st.prop_sets.insert(base, PropSetRecord { owner, entries: Map.new() })
@@ -48,7 +48,7 @@ priv fn open_pset_base(st: Winrt1State, set_va: u64) -> Result<u64, i32> needs {
 pub fn pset_snapshot(
     mut st: Winrt1State,
     set_va: u64,
-) -> Result<Vec<PropMapEntry>, i32> needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+) -> Result<Vec<PropMapEntry>, i32> needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let base = match open_pset_base(st, set_va) {
         .Ok(b) => b
         .Err(hr) => return .Err(hr)
@@ -72,7 +72,7 @@ pub fn pset_replace(
     mut st: Winrt1State,
     set_va: u64,
     move values: Map<str, u64>,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let base = match open_pset_base(st, set_va) {
         .Ok(b) => b
         .Err(hr) => {
@@ -93,7 +93,7 @@ pub fn pset_replace(
 // `IMap<HSTRING, IInspectable*>` (`PropertySet`)
 // ---------------------------------------------------------------------------
 
-pub fn pset_lookup(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn pset_lookup(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_PROPERTY_SET)
     let .Some(ps) = st.prop_sets.get_view(base) else { return ret_i32(E_INVALIDARG) }
     if !owner_allows(ps.owner.mode, ps.owner.id) { return ret_i32(RPC_E_WRONG_THREAD) }
@@ -116,7 +116,7 @@ pub fn pset_lookup(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_
     ret_i32(S_OK)
 }
 
-pub fn pset_get_size(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn pset_get_size(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_PROPERTY_SET)
     let .Some(ps) = st.prop_sets.get_view(base) else { return ret_i32(E_INVALIDARG) }
     if !owner_allows(ps.owner.mode, ps.owner.id) { return ret_i32(RPC_E_WRONG_THREAD) }
@@ -125,7 +125,7 @@ pub fn pset_get_size(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_me
     ret_i32(S_OK)
 }
 
-pub fn pset_has_key(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn pset_has_key(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_PROPERTY_SET)
     let .Some(ps) = st.prop_sets.get_view(base) else { return ret_i32(E_INVALIDARG) }
     if !owner_allows(ps.owner.mode, ps.owner.id) { return ret_i32(RPC_E_WRONG_THREAD) }
@@ -143,7 +143,7 @@ pub fn pset_has_key(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem
     ret_i32(S_OK)
 }
 
-pub fn pset_get_view(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn pset_get_view(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_PROPERTY_SET)
     let .Some(ps) = st.prop_sets.get_view(base) else { return ret_i32(E_INVALIDARG) }
     let owner = ps.owner
@@ -169,7 +169,7 @@ pub fn pset_get_view(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_gues
     ret_i32(S_OK)
 }
 
-pub fn pset_insert(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn pset_insert(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_PROPERTY_SET)
     let .Some(ps) = st.prop_sets.get_view(base) else { return ret_i32(E_INVALIDARG) }
     if !owner_allows(ps.owner.mode, ps.owner.id) { return ret_i32(RPC_E_WRONG_THREAD) }
@@ -202,7 +202,7 @@ pub fn pset_insert(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_
     ret_i32(S_OK)
 }
 
-pub fn pset_remove(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn pset_remove(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_PROPERTY_SET)
     let .Some(ps) = st.prop_sets.get_view(base) else { return ret_i32(E_INVALIDARG) }
     if !owner_allows(ps.owner.mode, ps.owner.id) { return ret_i32(RPC_E_WRONG_THREAD) }
@@ -218,7 +218,7 @@ pub fn pset_remove(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_
     ret_i32(S_OK)
 }
 
-pub fn pset_clear(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn pset_clear(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_PROPERTY_SET)
     let .Some(ps) = st.prop_sets.get_view(base) else { return ret_i32(E_INVALIDARG) }
     if !owner_allows(ps.owner.mode, ps.owner.id) { return ret_i32(RPC_E_WRONG_THREAD) }
@@ -232,7 +232,7 @@ pub fn pset_clear(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_m
 // `IMapView<HSTRING, IInspectable*>` (`MapView` snapshot)
 // ---------------------------------------------------------------------------
 
-pub fn mv_lookup(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn mv_lookup(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_MAP_VIEW)
     let .Some(mv) = st.map_views.get_view(base) else { return ret_i32(E_INVALIDARG) }
     if !owner_allows(mv.owner.mode, mv.owner.id) { return ret_i32(RPC_E_WRONG_THREAD) }
@@ -255,7 +255,7 @@ pub fn mv_lookup(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_me
     ret_i32(S_OK)
 }
 
-pub fn mv_get_size(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn mv_get_size(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_MAP_VIEW)
     let .Some(mv) = st.map_views.get_view(base) else { return ret_i32(E_INVALIDARG) }
     if !owner_allows(mv.owner.mode, mv.owner.id) { return ret_i32(RPC_E_WRONG_THREAD) }
@@ -264,7 +264,7 @@ pub fn mv_get_size(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.
     ret_i32(S_OK)
 }
 
-pub fn mv_has_key(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn mv_has_key(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_MAP_VIEW)
     let .Some(mv) = st.map_views.get_view(base) else { return ret_i32(E_INVALIDARG) }
     if !owner_allows(mv.owner.mode, mv.owner.id) { return ret_i32(RPC_E_WRONG_THREAD) }
@@ -282,7 +282,7 @@ pub fn mv_has_key(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.G
     ret_i32(S_OK)
 }
 
-pub fn mv_split(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn mv_split(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_MAP_VIEW)
     let .Some(mv) = st.map_views.get_view(base) else { return ret_i32(E_INVALIDARG) }
     if !owner_allows(mv.owner.mode, mv.owner.id) { return ret_i32(RPC_E_WRONG_THREAD) }
@@ -299,7 +299,7 @@ priv fn create_container(
     mut st: Winrt1State,
     name: str,
     locality: i32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let values = create_property_set_for(mut st, PropOwner { mode: 0u8, id: 0u64 })
     if values == 0u64 { return 0u64 }
     let base = alloc_obj(mut st, OKIND_APP_DATA_CONTAINER, [VT_CNT])
@@ -316,14 +316,14 @@ priv fn create_container(
     base
 }
 
-pub fn cnt_get_name(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn cnt_get_name(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_APP_DATA_CONTAINER)
     let .Some(c) = st.containers.get_view(base) else { return ret_i32(E_INVALIDARG) }
     let s = c.name.clone()
     ret_i32(write_hstring_out(mut st, s, a.rdx, E_POINTER))
 }
 
-pub fn cnt_get_locality(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn cnt_get_locality(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
     let base = resolve_obj_base(st, a.rcx, OKIND_APP_DATA_CONTAINER)
     let .Some(c) = st.containers.get_view(base) else { return ret_i32(E_INVALIDARG) }
@@ -331,7 +331,7 @@ pub fn cnt_get_locality(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest
     ret_i32(S_OK)
 }
 
-pub fn cnt_get_values(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn cnt_get_values(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
     let base = resolve_obj_base(st, a.rcx, OKIND_APP_DATA_CONTAINER)
     let .Some(c) = st.containers.get_view(base) else { return ret_i32(E_INVALIDARG) }
@@ -341,7 +341,7 @@ pub fn cnt_get_values(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_gue
     ret_i32(S_OK)
 }
 
-pub fn cnt_create(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn cnt_create(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let out = a.r9
     if !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(out, 0u64)
@@ -377,7 +377,7 @@ pub fn cnt_create(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_m
     ret_i32(S_OK)
 }
 
-pub fn cnt_delete(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn cnt_delete(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_APP_DATA_CONTAINER)
     let child_name = hstring_to_str(a.rdx)
     let .Some(rec) = st.containers.remove(base) else { return ret_i32(E_INVALIDARG) }
@@ -402,7 +402,7 @@ priv fn ad_open_folder(
     mut st: Winrt1State,
     sub: str,
     out: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
     let win_path = app_data_folder_path(sub)
     Winrt1Host.ensure_vfs_dir(win_path)
@@ -431,7 +431,7 @@ priv fn ad_open_folder(
     }
 }
 
-pub fn ad_get_version(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn ad_get_version(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
     let base = resolve_obj_base(st, a.rcx, OKIND_APP_DATA)
     let .Some(ad) = st.app_datas.get_view(base) else { return ret_i32(E_INVALIDARG) }
@@ -439,7 +439,7 @@ pub fn ad_get_version(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_m
     ret_i32(S_OK)
 }
 
-pub fn ad_get_local_settings(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn ad_get_local_settings(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
     let base = resolve_obj_base(st, a.rcx, OKIND_APP_DATA)
     let .Some(ad) = st.app_datas.get_view(base) else { return ret_i32(E_INVALIDARG) }
@@ -449,7 +449,7 @@ pub fn ad_get_local_settings(mut st: Winrt1State, a: Win64Args) -> u64 needs { p
     ret_i32(S_OK)
 }
 
-pub fn ad_get_roaming_settings(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn ad_get_roaming_settings(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
     let base = resolve_obj_base(st, a.rcx, OKIND_APP_DATA)
     let .Some(ad) = st.app_datas.get_view(base) else { return ret_i32(E_INVALIDARG) }
@@ -459,19 +459,19 @@ pub fn ad_get_roaming_settings(mut st: Winrt1State, a: Win64Args) -> u64 needs {
     ret_i32(S_OK)
 }
 
-pub fn ad_get_local_folder(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn ad_get_local_folder(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     ad_open_folder(mut st, "AppData\\Local\\App", a.rdx)
 }
 
-pub fn ad_get_roaming_folder(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn ad_get_roaming_folder(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     ad_open_folder(mut st, "AppData\\Roaming\\App", a.rdx)
 }
 
-pub fn ad_get_temp_folder(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn ad_get_temp_folder(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     ad_open_folder(mut st, "AppData\\Local\\Temp\\App", a.rdx)
 }
 
-pub fn ad_add_changed(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn ad_add_changed(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.r8, 8u64, true) { return ret_i32(E_POINTER) }
     if a.rdx == 0u64 { return ret_i32(E_INVALIDARG) }
     let base = resolve_obj_base(st, a.rcx, OKIND_APP_DATA)
@@ -485,7 +485,7 @@ pub fn ad_add_changed(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_gue
     ret_i32(S_OK)
 }
 
-pub fn ad_rem_changed(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn ad_rem_changed(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_APP_DATA)
     let .Some(ad) = st.app_datas.remove(base) else { return ret_i32(E_INVALIDARG) }
     let (next, removed) = event_list_remove(move ad.handlers, a.rdx.cast_signed())
@@ -495,13 +495,13 @@ pub fn ad_rem_changed(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_gue
     ret_i32(S_OK)
 }
 
-pub fn ad_get_quota(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn ad_get_quota(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(a.rdx, ROAMING_STORAGE_QUOTA_KB)
     ret_i32(S_OK)
 }
 
-pub fn ad_get_current(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn ad_get_current(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
     if st.appdata_current == 0u64 {
         let local = create_container(mut st, "", LOCALITY_LOCAL)
@@ -546,7 +546,7 @@ pub fn appdata_cleanup_temp() -> u64 needs { Winrt1Host } {
 pub fn appdata_dll_get_activation_factory(
     mut st: Winrt1State,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let out = a.rdx
     if !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(out, 0u64)

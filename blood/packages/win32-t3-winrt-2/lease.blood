@@ -18,7 +18,7 @@ priv fn invoke_com_fn_unlocked(
     rdx: u64,
     r8: u64,
     r9: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host, Win32T3Winrt2StateLease } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host, Win32T3Winrt2StateLease, win32_rt_base.GuestIo } {
     let .Some(st) = Win32T3Winrt2StateLease.take() else { return .None }
     if st.com_depth >= MAX_COM_DEPTH {
         Win32T3Winrt2StateLease.put(move st)
@@ -26,7 +26,7 @@ priv fn invoke_com_fn_unlocked(
     }
     if com_slot_from_va_at(st.dispatch_base, st.dispatch_stride, fn_va) is .Some(slot) {
         st.com_depth += 1u32
-        let res = dispatch_com_slot_with_host(
+        let res = dispatch_com_slot_with_host_io(
             mut st,
             slot,
             Win64Args.from_host_call(rcx, rdx, r8, r9, 0u64),
@@ -40,7 +40,8 @@ priv fn invoke_com_fn_unlocked(
 }
 
 priv fn com_call_ref_unlocked(obj_va: u64, slot: u64) needs {
-    port_guest_mem.GuestMemSys, Winrt2Host, Win32T3Winrt2StateLease
+    port_guest_mem.GuestMemSys, Winrt2Host, Win32T3Winrt2StateLease,
+    win32_rt_base.GuestIo
 } {
     if obj_va == 0u64 { return }
     let .Some(st) = Win32T3Winrt2StateLease.take() else { return }
@@ -71,10 +72,10 @@ priv fn com_call_ref_unlocked(obj_va: u64, slot: u64) needs {
 
 /// Dispatch an unhandled WinRT error using `Win32T3Winrt2StateLease` so guest
 /// event handlers can re-enter `CoreApplication` (unsubscribe/get_Error/Propagate).
-pub fn report_unhandled_error_unlocked(
+pub fn report_unhandled_error_unlocked_io(
     info_va: u64,
     code: i32,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt2Host, Win32T3Winrt2StateLease } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt2Host, Win32T3Winrt2StateLease, win32_rt_base.GuestIo } {
     let .Some(st) = Win32T3Winrt2StateLease.take() else { return .None }
     if st.destroyed {
         Win32T3Winrt2StateLease.put(move st)
@@ -151,4 +152,14 @@ pub fn report_unhandled_error_unlocked(
         .Some(hr) => hr
         .None => if was_handled { S_OK } else { code }
     })
+}
+
+/// Legacy `GuestIo.Direct` wrapper for `report_unhandled_error_unlocked_io`.
+pub fn report_unhandled_error_unlocked(
+    info_va: u64,
+    code: i32,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt2Host, Win32T3Winrt2StateLease } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        report_unhandled_error_unlocked_io(info_va, code)
+    }
 }

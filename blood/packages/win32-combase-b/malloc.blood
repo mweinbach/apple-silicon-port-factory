@@ -33,7 +33,7 @@ priv fn spy_begin(mut state: CombaseBState, request: u64) -> Option<SpyOp> needs
     .Some(SpyOp { spy_va, request, has_raw, raw })
 }
 
-priv fn spy_end(mut state: CombaseBState) needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+priv fn spy_end(mut state: CombaseBState) needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     let .Some(spy) = state.malloc_spy.clone() else { return }
     spy.active = sat_sub64(spy.active, 1u64)
     if spy.active == 0u64 && spy.revoke_pending && spy.blocks.len() == 0u64 {
@@ -55,13 +55,13 @@ priv fn spy_forget(mut state: CombaseBState, op: SpyOp) {
 
 priv fn spy_invoke(
     mut state: CombaseBState, op: SpyOp, slot: u64, args: [u64]
-) -> u64 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     (com_call_raw(mut state, op.spy_va, slot, args)).ok() ?? 0u64
 }
 
 priv fn spy_pre_ptr(
     mut state: CombaseBState, op: SpyOp, slot: u64
-) -> u64 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     let args: [u64; 2] = [op.request, spy_op_tracked(op)]
     spy_invoke(mut state, op, slot, args)
 }
@@ -109,7 +109,8 @@ priv fn spy_begin_unlocked(request: u64) -> Option<SpyOp> needs {
 }
 
 priv fn spy_end_unlocked() needs {
-    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease,
+    win32_rt_base.GuestIo
 } {
     let release_va: u64 = 0u64
     if CombaseBStateLease.take() is .Some(st) {
@@ -128,7 +129,8 @@ priv fn spy_end_unlocked() needs {
 }
 
 priv fn spy_invoke_unlocked(op: SpyOp, slot: u64, args: [u64]) -> u64 needs {
-    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease,
+    win32_rt_base.GuestIo
 } {
     let fn_res: Result<u64, i32> = if CombaseBStateLease.take() is .Some(st) {
         let r = validate_com_method(st, op.spy_va, slot)
@@ -142,7 +144,8 @@ priv fn spy_invoke_unlocked(op: SpyOp, slot: u64, args: [u64]) -> u64 needs {
 }
 
 priv fn spy_pre_ptr_unlocked(op: SpyOp, slot: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease,
+    win32_rt_base.GuestIo
 } {
     spy_invoke_unlocked(op, slot, [op.request, spy_op_tracked(op)])
 }
@@ -193,7 +196,8 @@ priv fn raw_owns_unlocked(p: u64) -> bool needs {
 }
 
 pub fn co_revoke_malloc_spy_unlocked() -> i32 needs {
-    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease,
+    win32_rt_base.GuestIo
 } {
     let release_va: u64 = 0u64
     let hr: i32 = if CombaseBStateLease.take() is .Some(st) {
@@ -220,8 +224,9 @@ pub fn co_revoke_malloc_spy_unlocked() -> i32 needs {
     hr
 }
 
-pub fn malloc_alloc_unlocked(requested: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+pub fn malloc_alloc_unlocked_io(requested: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(op) = spy_begin_unlocked(0u64) else {
         return raw_alloc_unlocked(requested, false)
@@ -244,8 +249,18 @@ pub fn malloc_alloc_unlocked(requested: u64) -> u64 needs {
     out
 }
 
-pub fn malloc_free_unlocked(p: u64) -> bool needs {
+/// Legacy `GuestIo.Direct` wrapper for `malloc_alloc_unlocked_io`.
+pub fn malloc_alloc_unlocked(requested: u64) -> u64 needs {
     port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        malloc_alloc_unlocked_io(requested)
+    }
+}
+
+pub fn malloc_free_unlocked_io(p: u64) -> bool needs {
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease,
+    win32_rt_base.GuestIo
 } {
     if p == 0u64 { return true }
     let .Some(op) = spy_begin_unlocked(p) else {
@@ -265,8 +280,18 @@ pub fn malloc_free_unlocked(p: u64) -> bool needs {
     freed
 }
 
-pub fn malloc_realloc_unlocked(p: u64, requested: u64) -> u64 needs {
+/// Legacy `GuestIo.Direct` wrapper for `malloc_free_unlocked_io`.
+pub fn malloc_free_unlocked(p: u64) -> bool needs {
     port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        malloc_free_unlocked_io(p)
+    }
+}
+
+pub fn malloc_realloc_unlocked_io(p: u64, requested: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(op) = spy_begin_unlocked(p) else {
         return raw_resize_unlocked(p, requested)
@@ -282,9 +307,9 @@ pub fn malloc_realloc_unlocked(p: u64, requested: u64) -> u64 needs {
         spy_end_unlocked()
         return 0u64
     }
-    port_guest_mem.GuestMemSys.wr_u64(sc, p)
+    gio_wr_u64(sc, p)
     let size = spy_invoke_unlocked(op, 7u64, [p, requested, sc, spy_op_tracked(op)])
-    let actual = port_guest_mem.GuestMemSys.rd_u64(sc)
+    let actual = gio_rd_u64(sc)
     if CombaseBStateLease.take() is .Some(st_f) {
         free_scratch(mut st_f, sc)
         CombaseBStateLease.put(move st_f)
@@ -323,8 +348,18 @@ pub fn malloc_realloc_unlocked(p: u64, requested: u64) -> u64 needs {
     out
 }
 
-pub fn malloc_get_size_unlocked(p: u64) -> u64 needs {
+/// Legacy `GuestIo.Direct` wrapper for `malloc_realloc_unlocked_io`.
+pub fn malloc_realloc_unlocked(p: u64, requested: u64) -> u64 needs {
     port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        malloc_realloc_unlocked_io(p, requested)
+    }
+}
+
+pub fn malloc_get_size_unlocked_io(p: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease,
+    win32_rt_base.GuestIo
 } {
     if p == 0u64 { return std.u64.MAX }
     let .Some(op) = spy_begin_unlocked(p) else {
@@ -341,8 +376,18 @@ pub fn malloc_get_size_unlocked(p: u64) -> u64 needs {
     out
 }
 
-pub fn malloc_did_alloc_unlocked(p: u64) -> i32 needs {
+/// Legacy `GuestIo.Direct` wrapper for `malloc_get_size_unlocked_io`.
+pub fn malloc_get_size_unlocked(p: u64) -> u64 needs {
     port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        malloc_get_size_unlocked_io(p)
+    }
+}
+
+pub fn malloc_did_alloc_unlocked_io(p: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease,
+    win32_rt_base.GuestIo
 } {
     if p == 0u64 { return -1i32 }
     let .Some(op) = spy_begin_unlocked(p) else {
@@ -355,8 +400,18 @@ pub fn malloc_did_alloc_unlocked(p: u64) -> i32 needs {
     out
 }
 
-pub fn malloc_heap_minimize_unlocked() needs {
+/// Legacy `GuestIo.Direct` wrapper for `malloc_did_alloc_unlocked_io`.
+pub fn malloc_did_alloc_unlocked(p: u64) -> i32 needs {
     port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        malloc_did_alloc_unlocked_io(p)
+    }
+}
+
+pub fn malloc_heap_minimize_unlocked_io() needs {
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(op) = spy_begin_unlocked(0u64) else { return }
     let empty: [u64; 0] = []
@@ -365,10 +420,19 @@ pub fn malloc_heap_minimize_unlocked() needs {
     spy_end_unlocked()
 }
 
+/// Legacy `GuestIo.Direct` wrapper for `malloc_heap_minimize_unlocked_io`.
+pub fn malloc_heap_minimize_unlocked() needs {
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        malloc_heap_minimize_unlocked_io()
+    }
+}
+
 /// `HRESULT WINAPI CoRegisterMallocSpy(LPMALLOCSPY pMallocSpy)`.
 pub fn co_register_malloc_spy(
     mut state: CombaseBState, object_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     if object_va == 0u64 { return E_INVALIDARG }
     if state.malloc_spy.is_some() { return CO_E_OBJISREG }
     let .Ok(spy_va) = com_observer(mut state, object_va, IID_IMALLOC_SPY, 14u64) else {
@@ -390,7 +454,7 @@ pub fn co_register_malloc_spy(
 /// `HRESULT WINAPI CoRevokeMallocSpy(void)`.
 pub fn co_revoke_malloc_spy(
     mut state: CombaseBState
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     let .Some(spy) = state.malloc_spy.clone() else { return CO_E_OBJNOTREG }
     if spy.active != 0u64 || spy.blocks.len() != 0u64 {
         spy.revoke_pending = true
@@ -423,7 +487,7 @@ pub fn malloc_extent(state: CombaseBState, p: u64) -> Option<u64> needs { Combas
 /// Spy-aware `CoTaskMemAlloc` implementation.
 pub fn malloc_alloc(
     mut state: CombaseBState, requested: u64
-) -> u64 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     let .Some(op) = spy_begin(mut state, 0u64) else {
         return raw_heap_alloc(mut state, requested, false)
     }
@@ -444,7 +508,7 @@ pub fn malloc_alloc(
 /// Spy-aware `CoTaskMemFree` implementation.
 pub fn malloc_free(
     mut state: CombaseBState, p: u64
-) needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     if p == 0u64 { return }
     let .Some(op) = spy_begin(mut state, p) else {
         let _ = raw_heap_free(mut state, p)
@@ -475,7 +539,7 @@ priv fn malloc_resize(
 /// Spy-aware `CoTaskMemRealloc` implementation.
 pub fn malloc_realloc(
     mut state: CombaseBState, p: u64, requested: u64
-) -> u64 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     let .Some(op) = spy_begin(mut state, p) else {
         return malloc_resize(mut state, p, requested)
     }
@@ -484,10 +548,10 @@ pub fn malloc_realloc(
         spy_end(mut state)
         return 0u64
     }
-    port_guest_mem.GuestMemSys.wr_u64(sc, p)
+    gio_wr_u64(sc, p)
     let pre_args: [u64; 4] = [p, requested, sc, spy_op_tracked(op)]
     let size = spy_invoke(mut state, op, 7u64, pre_args)
-    let actual = port_guest_mem.GuestMemSys.rd_u64(sc)
+    let actual = gio_rd_u64(sc)
     free_scratch(mut state, sc)
     if actual != spy_op_actual(op) || size < requested {
         spy_end(mut state)
@@ -516,7 +580,7 @@ pub fn malloc_realloc(
 /// Spy-aware `IMalloc::GetSize`.
 pub fn malloc_get_size(
     mut state: CombaseBState, p: u64
-) -> u64 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     if p == 0u64 { return std.u64.MAX }
     let .Some(op) = spy_begin(mut state, p) else {
         return raw_heap_size(state, p) ?? std.u64.MAX
@@ -536,7 +600,7 @@ pub fn malloc_get_size(
 /// Spy-aware `IMalloc::DidAlloc`.
 pub fn malloc_did_alloc(
     mut state: CombaseBState, p: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     if p == 0u64 { return -1i32 }
     let .Some(op) = spy_begin(mut state, p) else {
         return if raw_heap_owns(state, p) { 1i32 } else { 0i32 }
@@ -552,7 +616,7 @@ pub fn malloc_did_alloc(
 /// Spy-aware `IMalloc::HeapMinimize`.
 pub fn malloc_heap_minimize(
     mut state: CombaseBState
-) needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     let .Some(op) = spy_begin(mut state, 0u64) else { return }
     let empty: [u64; 0] = []
     let _ = spy_invoke(mut state, op, 13u64, empty)

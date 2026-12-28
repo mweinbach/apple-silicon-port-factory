@@ -41,7 +41,7 @@ priv const FN_SPY_PRE_FREE: u64 = 0x1003_0020u64
 priv const FN_SPY_NOOP: u64 = 0x1003_0030u64
 priv const FN_CHAN_GETDEST: u64 = 0x1004_0000u64
 
-priv layer MockCombaseHost(cfg_va: u64): CombaseBHost needs { port_guest_mem.GuestMemSys } {
+priv layer MockCombaseHost(cfg_va: u64): CombaseBHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
         addr != 0u64 && addr >= 0x1000u64 && is_valid_guest_span(addr, len)
     }
@@ -223,7 +223,7 @@ priv layer MockCombaseHost(cfg_va: u64): CombaseBHost needs { port_guest_mem.Gue
 
     fn ndr_get_user_marshal_info(flags_va: u64) -> NdrWindowResult {
         if flags_va != 0u64 {
-            let tag = port_guest_mem.GuestMemSys.rd_u32(flags_va)
+            let tag = win32_rt_base.rd_u32_io(flags_va) ?? 0u32
             if tag == 0xDEAD_0057u32 { return .RpcError(87u32) }
             if tag == 0xDEAD_06F7u32 { return .RpcError(RPC_X_BAD_STUB_DATA) }
         }
@@ -253,7 +253,7 @@ priv layer MockCombaseHost(cfg_va: u64): CombaseBHost needs { port_guest_mem.Gue
     fn gdi_get_bitmap_bits(_handle: u64, count: i32, dst_va: u64) -> i32 {
         if count == 0i32 { return 4i32 }
         if count == 4i32 && dst_va != 0u64 {
-            port_guest_mem.GuestMemSys.wr_u32(dst_va, 0x1122_3344u32)
+            if !win32_rt_base.wr_u32_io(dst_va, 0x1122_3344u32) { return 0i32 }
             return 4i32
         }
         0i32
@@ -265,8 +265,11 @@ priv layer MockCombaseHost(cfg_va: u64): CombaseBHost needs { port_guest_mem.Gue
     fn gdi_get_palette_entries(_handle: u64, _start: u32, count: u32, dst_va: u64) -> u32 {
         if count == 0u32 { return 2u32 }
         if count == 2u32 && dst_va != 0u64 {
-            port_guest_mem.GuestMemSys.wr_u32(dst_va, 0x0001_0203u32)
-            port_guest_mem.GuestMemSys.wr_u32(dst_va + 4u64, 0x0004_0506u32)
+            if !win32_rt_base.wr_u32_io(dst_va, 0x0001_0203u32)
+                || !win32_rt_base.wr_u32_io(dst_va + 4u64, 0x0004_0506u32)
+            {
+                return 0u32
+            }
             return 2u32
         }
         0u32
@@ -388,7 +391,7 @@ test "exports count band registration and idempotent destroy" {
 }
 
 test "bitmap and palette user marshal roundtrip and unaligned window" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = (try CombaseBState.new()) else { assert(false); return }
         let cfg = alloc_scratch(mut st, 128u64)
         port_guest_mem.GuestMemSys.wr_u32(cfg + 76u64, 0x101u32)
@@ -425,7 +428,7 @@ test "bitmap and palette user marshal roundtrip and unaligned window" {
 }
 
 test "ole_tls malloc_spy com52 and registration" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = (try CombaseBState.new()) else { assert(false); return }
         let cfg = alloc_scratch(mut st, 128u64)
         provide { MockCombaseHost(cfg) } {
@@ -499,7 +502,7 @@ test "ole_tls malloc_spy com52 and registration" {
 }
 
 test "cancel cleanup58 interface marshaling and ctx171 light187" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = (try CombaseBState.new()) else { assert(false); return }
         let cfg = alloc_scratch(mut st, 128u64)
         let def_ctx = alloc_scratch(mut st, 8u64)
@@ -655,7 +658,7 @@ test "cancel cleanup58 interface marshaling and ctx171 light187" {
 }
 
 test "bitmap 64-bit live handle remote and inproc wire roundtrip" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = (try CombaseBState.new()) else { assert(false); return }
         let cfg = alloc_scratch(mut st, 128u64)
         let h64: u64 = 0x0000_0007_0000_0101u64

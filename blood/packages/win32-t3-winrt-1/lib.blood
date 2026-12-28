@@ -132,7 +132,7 @@ pub fn Win64Args.try_arg(a: Win64Args, index: u64) -> Option<u64> needs { port_g
             let .Some(off) = checked_add64(WIN64_STACK_ARG_OFFSET, slot) else { return .None }
             let .Some(va) = checked_add64(a.rsp, off) else { return .None }
             if !is_valid_guest_span(va, 8u64) { return .None }
-            .Some(rd_u64(va))
+            .Some(port_guest_mem.GuestMemSys.rd_u64(va))
         }
     }
 }
@@ -793,7 +793,7 @@ pub fn internal_com_token(st: Winrt1State, slot: u32) -> u64 {
     st.dispatch_base + (COM_VTABLE_BASE_INDEX + slot.to_u64()) * st.dispatch_stride
 }
 
-priv fn write_iunk_vtbl(mut st: Winrt1State, extra: [u32]) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn write_iunk_vtbl(mut st: Winrt1State, extra: [u32]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let total = 3u64 + extra.len()
     let va = state_heap_alloc(mut st, total * 8u64, false)
     if va == 0u64 { return 0u64 }
@@ -806,7 +806,7 @@ priv fn write_iunk_vtbl(mut st: Winrt1State, extra: [u32]) -> u64 needs { port_g
     va
 }
 
-priv fn write_insp_vtbl(mut st: Winrt1State, extra: [u32]) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn write_insp_vtbl(mut st: Winrt1State, extra: [u32]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let total = 6u64 + extra.len()
     let va = state_heap_alloc(mut st, total * 8u64, false)
     if va == 0u64 { return 0u64 }
@@ -822,7 +822,7 @@ priv fn write_insp_vtbl(mut st: Winrt1State, extra: [u32]) -> u64 needs { port_g
     va
 }
 
-priv fn build_pv_vtbl(mut st: Winrt1State) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn build_pv_vtbl(mut st: Winrt1State) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let extra: Vec<u32> = Vec.with_capacity(39u64)
     extra.push(COM_PV_GET_TYPE)
     extra.push(COM_PV_GET_IS_NUMERIC)
@@ -831,7 +831,7 @@ priv fn build_pv_vtbl(mut st: Winrt1State) -> u64 needs { port_guest_mem.GuestMe
     write_insp_vtbl(mut st, extra.view_of())
 }
 
-pub fn ensure_vtables(mut st: Winrt1State) -> bool needs { port_guest_mem.GuestMemSys } {
+pub fn ensure_vtables(mut st: Winrt1State) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if st.vtables_init { return true }
     if st.destroyed { return false }
     let v: Vec<u64> = Vec.with_capacity(VT_COUNT)
@@ -1019,7 +1019,7 @@ pub fn ensure_vtables(mut st: Winrt1State) -> bool needs { port_guest_mem.GuestM
 
 /// Allocate a guest COM object holding `vt_ids.len()` adjacent vtable pointers
 /// and register it in `st.objs` and `st.iface_to_obj` with initial `refs = 1`.
-pub fn alloc_obj(mut st: Winrt1State, kind: u8, vt_ids: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn alloc_obj(mut st: Winrt1State, kind: u8, vt_ids: [u64]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !ensure_vtables(mut st) { return 0u64 }
     let n = vt_ids.len()
     let base = state_heap_alloc(mut st, n * 8u64, true)

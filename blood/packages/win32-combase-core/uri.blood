@@ -338,7 +338,8 @@ priv fn uri_combine(base: ParsedUri, rel_raw: str) -> Result<ParsedUri, i32> {
 }
 
 priv fn uri_write_hstr(mut state: CombaseCoreState, text: str, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost
+    port_guest_mem.GuestMemSys, CombaseCoreHost,
+    win32_rt_base.GuestIo
 } {
     if out_va == 0u64 || !is_accessible(out_va, 8u64, true) { return E_POINTER }
     let _ = guest_wr_u64(out_va, 0u64)
@@ -352,7 +353,7 @@ priv fn uri_write_hstr(mut state: CombaseCoreState, text: str, out_va: u64) -> i
 priv fn uri_factory_create_for_iid(
     mut state: CombaseCoreState,
     iid: Guid,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let want_factory = iid == IID_IURI_RUNTIME_CLASS_FACTORY
     let want_af = iid == IID_IUNKNOWN || iid == IID_IINSPECTABLE
         || iid == IID_IACTIVATION_FACTORY || iid == IID_IAGILE_OBJECT
@@ -368,7 +369,8 @@ priv fn uri_factory_create_for_iid(
 }
 
 priv fn uri_factory_add_ref(mut state: CombaseCoreState, base: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if state.uri_factories.remove(base) is .Some(rc) {
         let nr = wrap_add32(rc, 1u32)
@@ -380,7 +382,8 @@ priv fn uri_factory_add_ref(mut state: CombaseCoreState, base: u64) -> u32 needs
 }
 
 priv fn uri_factory_release(mut state: CombaseCoreState, base: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if state.uri_factories.remove(base) is .Some(rc) {
         if rc > 1u32 {
@@ -399,7 +402,7 @@ priv fn uri_factory_qi(
     base: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 || !is_accessible(ppv_va, 8u64, true) { return E_POINTER }
     let _ = guest_wr_u64(ppv_va, 0u64)
     let .Some(iid) = guest_read_guid_checked(riid_va) else { return E_POINTER }
@@ -423,7 +426,7 @@ priv fn uri_alloc_obj(
     mut state: CombaseCoreState,
     move uri: ParsedUri,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !ensure_vtables(mut state) { return E_OUTOFMEMORY }
     let va = alloc_scratch(mut state, 16u64)
     if va == 0u64 { return E_OUTOFMEMORY }
@@ -438,7 +441,7 @@ priv fn dispatch_uriaf_slot(
     mut state: CombaseCoreState,
     slot: u64,
     a: Win64Args,
-) -> CombaseCoreOutcome needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> CombaseCoreOutcome needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     match slot {
         0u64 => res_i32(uri_factory_qi(mut state, a.rcx, a.rdx, a.r8))
         1u64 => res_u32(uri_factory_add_ref(mut state, a.rcx))
@@ -458,7 +461,7 @@ priv fn dispatch_urif_slot(
     mut state: CombaseCoreState,
     slot: u64,
     a: Win64Args,
-) -> CombaseCoreOutcome needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> CombaseCoreOutcome needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     if a.rcx < 8u64 { return res_i32(E_INVALIDARG) }
     let base = a.rcx - 8u64
     match slot {
@@ -498,7 +501,7 @@ priv fn uri_get_field_hstr(
     va: u64,
     slot: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     let text_opt: Option<str> = match state.uri_objs.get_view(va) {
         .Some(e) => match slot {
             6u64 | 7u64 => .Some(uri_absolute(e.uri))
@@ -523,7 +526,7 @@ priv fn dispatch_uri_slot(
     mut state: CombaseCoreState,
     slot: u64,
     a: Win64Args,
-) -> CombaseCoreOutcome needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> CombaseCoreOutcome needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     let va = a.rcx
     match slot {
         0u64 => {
@@ -587,7 +590,7 @@ priv fn dispatch_uri_slot(
         20u64 => {
             if a.rdx == 0u64 || !is_accessible(a.rdx, 1u64, true) { return res_i32(E_POINTER) }
             if !state.uri_objs.contains(va) { return res_i32(E_INVALIDARG) }
-            port_guest_mem.GuestMemSys.wr_u8(a.rdx, 0u8)
+            gio_wr_u8(a.rdx, 0u8)
             res_i32(S_OK)
         }
         21u64 => {
@@ -600,7 +603,7 @@ priv fn dispatch_uri_slot(
                 .Some(o) => lhs_abs == uri_absolute(o.uri)
                 .None => false
             }
-            port_guest_mem.GuestMemSys.wr_u8(a.r8, if eq { 1u8 } else { 0u8 })
+            gio_wr_u8(a.r8, if eq { 1u8 } else { 0u8 })
             res_i32(S_OK)
         }
         22u64 => {

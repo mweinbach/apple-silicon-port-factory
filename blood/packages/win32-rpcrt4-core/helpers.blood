@@ -104,7 +104,11 @@ priv fn win64_arg(
             let .Some(slot_off) = chk_mul(index - 4u64, 8u64) else { return 0u64 }
             let .Some(off) = chk_add(WIN64_HOST_CALL_STACK_OFFSET, slot_off) else { return 0u64 }
             let .Some(addr) = chk_add(a.rsp, off) else { return 0u64 }
-            if !is_accessible(mut st, addr, 8u64, false) { return 0u64 }
+            if addr == 0u64 || !span_plausible(addr, 8u64) { return 0u64 }
+            if Rpcrt4CoreHost.check_memory(addr, 8u64, false) == .Some(false) { return 0u64 }
+            if rpc_heap_size(mut st, addr) is .Some(sz) {
+                if sz < 8u64 { return 0u64 }
+            }
             port_guest_mem.GuestMemSys.rd_u64(addr)
         }
     }
@@ -198,29 +202,30 @@ priv fn is_accessible(
     addr: u64,
     bytes: u64,
     write: bool,
-) -> bool needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if addr == 0u64 || !span_plausible(addr, bytes) { return false }
     if Rpcrt4CoreHost.check_memory(addr, bytes, write) is .Some(ok) {
         if !ok { return false }
     }
+    if !win32_rt_base.GuestIo.probe(addr, bytes, write) { return false }
     if rpc_heap_size(mut st, addr) is .Some(sz) {
         if sz < bytes { return false }
     }
     true
 }
 
-priv fn is_accessible_mem(addr: u64, bytes: u64, write: bool) -> bool needs { Rpcrt4CoreHost } {
+priv fn is_accessible_mem(addr: u64, bytes: u64, write: bool) -> bool needs { Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if addr == 0u64 || !span_plausible(addr, bytes) { return false }
     if Rpcrt4CoreHost.check_memory(addr, bytes, write) is .Some(ok) {
-        return ok
+        if !ok { return false }
     }
-    true
+    win32_rt_base.GuestIo.probe(addr, bytes, write)
 }
 
 priv fn outputs_ok(
     mut st: Rpcrt4CoreState,
     slots: [(u64, u64)],
-) -> bool needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     for i in 0u64..slots.len() {
         let (base, bytes) = slots[i]
         if base == 0u64 { continue }
@@ -240,7 +245,7 @@ priv fn ndr_access(
     base: u64,
     bytes: u64,
     write: bool,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if is_accessible(mut st, base, bytes, write) { .Ok(()) } else { .Err(RPC_X_BAD_STUB_DATA) }
 }
 
@@ -249,7 +254,7 @@ priv fn ndr_read_check(
     base: u64,
     offset: u64,
     width: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if base == 0u64 { return .Err(RPC_X_BAD_STUB_DATA) }
     let .Some(field) = chk_add(base, offset) else { return .Err(RPC_X_BAD_STUB_DATA) }
     if !is_accessible(mut st, field, width, false) { return .Err(RPC_X_BAD_STUB_DATA) }
@@ -261,53 +266,85 @@ priv fn ndr_read_check(
     .Ok(field)
 }
 
-priv fn ndr_rd_u8(mut st: Rpcrt4CoreState, base: u64, off: u64) -> Result<u8, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+priv fn gio_rd_u8(addr: u64) -> u8 needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u8_io(addr) ?? 0u8
+}
+
+priv fn gio_rd_u16(addr: u64) -> u16 needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u16_io(addr) ?? 0u16
+}
+
+priv fn gio_rd_u32(addr: u64) -> u32 needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u32_io(addr) ?? 0u32
+}
+
+priv fn gio_rd_u64(addr: u64) -> u64 needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u64_io(addr) ?? 0u64
+}
+
+priv fn gio_wr_u8(addr: u64, v: u8) needs { win32_rt_base.GuestIo } {
+    let _ = win32_rt_base.wr_u8_io(addr, v)
+}
+
+priv fn gio_wr_u32(addr: u64, v: u32) needs { win32_rt_base.GuestIo } {
+    let _ = win32_rt_base.wr_u32_io(addr, v)
+}
+
+priv fn ndr_rd_u8(mut st: Rpcrt4CoreState, base: u64, off: u64) -> Result<u8, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     match ndr_read_check(mut st, base, off, 1u64) {
-        .Ok(p) => .Ok(port_guest_mem.GuestMemSys.rd_u8(p))
+        .Ok(p) => match win32_rt_base.rd_u8_io(p) { .Some(v) => .Ok(v), .None => .Err(RPC_X_BAD_STUB_DATA) }
         .Err(e) => .Err(e)
     }
 }
 
-priv fn ndr_rd_u16(mut st: Rpcrt4CoreState, base: u64, off: u64) -> Result<u16, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+priv fn ndr_rd_u16(mut st: Rpcrt4CoreState, base: u64, off: u64) -> Result<u16, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     match ndr_read_check(mut st, base, off, 2u64) {
-        .Ok(p) => .Ok(port_guest_mem.GuestMemSys.rd_u16(p))
+        .Ok(p) => match win32_rt_base.rd_u16_io(p) { .Some(v) => .Ok(v), .None => .Err(RPC_X_BAD_STUB_DATA) }
         .Err(e) => .Err(e)
     }
 }
 
-priv fn ndr_rd_u32(mut st: Rpcrt4CoreState, base: u64, off: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+priv fn ndr_rd_u32(mut st: Rpcrt4CoreState, base: u64, off: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     match ndr_read_check(mut st, base, off, 4u64) {
-        .Ok(p) => .Ok(port_guest_mem.GuestMemSys.rd_u32(p))
+        .Ok(p) => match win32_rt_base.rd_u32_io(p) { .Some(v) => .Ok(v), .None => .Err(RPC_X_BAD_STUB_DATA) }
         .Err(e) => .Err(e)
     }
 }
 
-priv fn ndr_rd_u64(mut st: Rpcrt4CoreState, base: u64, off: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+priv fn ndr_rd_u64(mut st: Rpcrt4CoreState, base: u64, off: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     match ndr_read_check(mut st, base, off, 8u64) {
-        .Ok(p) => .Ok(port_guest_mem.GuestMemSys.rd_u64(p))
+        .Ok(p) => match win32_rt_base.rd_u64_io(p) { .Some(v) => .Ok(v), .None => .Err(RPC_X_BAD_STUB_DATA) }
         .Err(e) => .Err(e)
     }
 }
 
-priv fn ndr_rd_uuid(mut st: Rpcrt4CoreState, base: u64, off: u64) -> Result<UuidKey, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+priv fn ndr_rd_uuid(mut st: Rpcrt4CoreState, base: u64, off: u64) -> Result<UuidKey, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     match ndr_read_check(mut st, base, off, 16u64) {
-        .Ok(p) => .Ok(UuidKey {
-            lo: port_guest_mem.GuestMemSys.rd_u64(p)
-            hi: port_guest_mem.GuestMemSys.rd_u64(p + 8u64)
-        })
+        .Ok(p) => {
+            let buf: [u8; 16] = [0u8; 16]
+            if !win32_rt_base.GuestIo.read_into(p, mut buf) { return .Err(RPC_X_BAD_STUB_DATA) }
+            .Ok(UuidKey {
+                lo: std.bytes.load_u64_le(buf, 0u64)
+                hi: std.bytes.load_u64_le(buf, 8u64)
+            })
+        }
         .Err(e) => .Err(e)
     }
 }
 
-priv fn ndr_rd_ifid(mut st: Rpcrt4CoreState, base: u64, off: u64) -> Result<IfIdKey, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+priv fn ndr_rd_ifid(mut st: Rpcrt4CoreState, base: u64, off: u64) -> Result<IfIdKey, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     match ndr_read_check(mut st, base, off, 20u64) {
-        .Ok(p) => .Ok(IfIdKey {
-            uuid: UuidKey {
-                lo: port_guest_mem.GuestMemSys.rd_u64(p)
-                hi: port_guest_mem.GuestMemSys.rd_u64(p + 8u64)
-            }
-            ver: port_guest_mem.GuestMemSys.rd_u32(p + 16u64)
-        })
+        .Ok(p) => {
+            let buf: [u8; 20] = [0u8; 20]
+            if !win32_rt_base.GuestIo.read_into(p, mut buf) { return .Err(RPC_X_BAD_STUB_DATA) }
+            .Ok(IfIdKey {
+                uuid: UuidKey {
+                    lo: std.bytes.load_u64_le(buf, 0u64)
+                    hi: std.bytes.load_u64_le(buf, 8u64)
+                }
+                ver: std.bytes.load_u32_le(buf, 16u64)
+            })
+        }
         .Err(e) => .Err(e)
     }
 }
@@ -316,43 +353,47 @@ priv fn rd_bytes_checked(
     mut st: Rpcrt4CoreState,
     addr: u64,
     len: u64,
-) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if len == 0u64 { return .Ok([]) }
     if !is_accessible(mut st, addr, len, false) { return .Err(RPC_X_BAD_STUB_DATA) }
-    let buf = Vec.zeroed_u8(len)
-    if (try port_guest_mem.read_into(addr, mut buf.view_of_mut())).is_err() {
-        return .Err(RPC_X_BAD_STUB_DATA)
+    match win32_rt_base.read_bytes_io(addr, len) {
+        .Some(buf) => .Ok(move buf)
+        .None => .Err(RPC_X_BAD_STUB_DATA)
     }
-    .Ok(move buf)
 }
 
-priv fn wr_u8(base: u64, off: u64, v: u8) needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.wr_u8(base + off, v)
+priv fn wr_u8(base: u64, off: u64, v: u8) needs { win32_rt_base.GuestIo } {
+    let _ = win32_rt_base.wr_u8_io(base + off, v)
 }
 
-priv fn wr_u16(base: u64, off: u64, v: u16) needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.wr_u16(base + off, v)
+priv fn wr_u16(base: u64, off: u64, v: u16) needs { win32_rt_base.GuestIo } {
+    let _ = win32_rt_base.wr_u16_io(base + off, v)
 }
 
-priv fn wr_u32(base: u64, off: u64, v: u32) needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.wr_u32(base + off, v)
+priv fn wr_u32(base: u64, off: u64, v: u32) needs { win32_rt_base.GuestIo } {
+    let _ = win32_rt_base.wr_u32_io(base + off, v)
 }
 
-priv fn wr_u64(base: u64, off: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.wr_u64(base + off, v)
+priv fn wr_u64(base: u64, off: u64, v: u64) needs { win32_rt_base.GuestIo } {
+    let _ = win32_rt_base.wr_u64_io(base + off, v)
 }
 
-priv fn wr_uuid(base: u64, off: u64, u: UuidKey) needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.wr_u64(base + off, u.lo)
-    port_guest_mem.GuestMemSys.wr_u64(base + off + 8u64, u.hi)
+priv fn wr_uuid(base: u64, off: u64, u: UuidKey) needs { win32_rt_base.GuestIo } {
+    let buf: [u8; 16] = [0u8; 16]
+    std.bytes.store_u64_le_slice(mut buf, 0u64, u.lo)
+    std.bytes.store_u64_le_slice(mut buf, 8u64, u.hi)
+    let _ = win32_rt_base.write_bytes_io(base + off, buf)
 }
 
-priv fn wr_ifid(base: u64, off: u64, id: IfIdKey) needs { port_guest_mem.GuestMemSys } {
-    wr_uuid(base, off, id.uuid)
-    port_guest_mem.GuestMemSys.wr_u32(base + off + 16u64, id.ver)
+priv fn wr_ifid(base: u64, off: u64, id: IfIdKey) needs { win32_rt_base.GuestIo } {
+    let buf: [u8; 20] = [0u8; 20]
+    std.bytes.store_u64_le_slice(mut buf, 0u64, id.uuid.lo)
+    std.bytes.store_u64_le_slice(mut buf, 8u64, id.uuid.hi)
+    std.bytes.store_u32_le_slice(mut buf, 16u64, id.ver)
+    let _ = win32_rt_base.write_bytes_io(base + off, buf)
 }
 
-priv fn uuid_input(mut st: Rpcrt4CoreState, ptr: u64) -> Option<UuidKey> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+priv fn uuid_input(mut st: Rpcrt4CoreState, ptr: u64) -> Option<UuidKey> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return .Some(UuidKey {}) }
     match ndr_rd_uuid(mut st, ptr, 0u64) {
         .Ok(u) => .Some(u)
@@ -435,7 +476,7 @@ priv fn read_bounded_u8(
     mut st: Rpcrt4CoreState,
     addr: u64,
     maximum: u64,
-) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if addr == 0u64 { return .Ok([]) }
     let limit = match rpc_heap_size(mut st, addr) {
         .Some(sz) => if sz < maximum { sz } else { maximum }
@@ -450,7 +491,7 @@ priv fn read_bounded_u8(
         let count = if page_rem < rem { page_rem } else { rem }
         if !is_accessible_mem(cur, count, false) { return .Err(RPC_S_INVALID_ARG) }
         for i in 0u64..count {
-            let c = port_guest_mem.GuestMemSys.rd_u8(cur + i)
+            let c = gio_rd_u8(cur + i)
             if c == 0u8 { return .Ok(move out) }
             out.push(c)
         }
@@ -463,7 +504,7 @@ priv fn read_bounded_u16(
     mut st: Rpcrt4CoreState,
     addr: u64,
     maximum: u64,
-) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if addr == 0u64 { return .Ok([]) }
     let limit = match rpc_heap_size(mut st, addr) {
         .Some(sz) => {
@@ -483,7 +524,7 @@ priv fn read_bounded_u16(
         let count = if step < rem { step } else { rem }
         if !is_accessible_mem(cur, count * 2u64, false) { return .Err(RPC_S_INVALID_ARG) }
         for i in 0u64..count {
-            let c = port_guest_mem.GuestMemSys.rd_u16(cur + i * 2u64)
+            let c = gio_rd_u16(cur + i * 2u64)
             if c == 0u16 { return .Ok(move out) }
             out.push(c)
         }
@@ -496,7 +537,7 @@ priv fn read_rpc_text(
     mut st: Rpcrt4CoreState,
     addr: u64,
     wide: bool,
-) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if addr == 0u64 { return .Ok("") }
     if wide {
         let units = match read_bounded_u16(mut st, addr, MAX_RPC_STRING) {
@@ -527,7 +568,7 @@ priv fn put_rpc_str(
     out_slot: u64,
     text: str,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if !is_accessible(mut st, out_slot, 8u64, true) { return RPC_S_INVALID_ARG }
     let encoded: Vec<u8> = if wide {
         win32_rt_base.utf8_to_utf16le_z(text)
@@ -540,7 +581,7 @@ priv fn put_rpc_str(
     let dst = rpc_alloc(mut st, encoded.len(), true)
     wr_u64(out_slot, 0u64, dst)
     if dst == 0u64 { return RPC_S_OUT_OF_MEMORY }
-    let _ = (try port_guest_mem.write_from(dst, encoded.view_of())).is_ok()
+    let _ = win32_rt_base.write_bytes_io(dst, encoded.view_of())
     RPC_S_OK
 }
 
@@ -591,14 +632,14 @@ priv fn resolve_own_export(name: str, slot_id: u32) -> u64 needs { Rpcrt4CoreHos
     Rpcrt4CoreHost.resolve_rpcrt4_export(name) ?? fallback
 }
 
-priv fn unwrap_iat_jmp(target: u64) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+priv fn unwrap_iat_jmp(target: u64) -> u64 needs { Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if target < 0x10000u64 || target >= 0xFFFF_0000_0000_0000u64 { return 0u64 }
     if !Rpcrt4CoreHost.has_process_heap() || !Rpcrt4CoreHost.valid_callback(target) { return 0u64 }
     if Rpcrt4CoreHost.check_memory(target, 6u64, false) != .Some(true) { return 0u64 }
-    let .Ok(b0) = try port_guest_mem.probe_ld8(target) else { return 0u64 }
-    let .Ok(b1) = try port_guest_mem.probe_ld8(target + 1u64) else { return 0u64 }
-    if b0 != 0xFFu8 || b1 != 0x25u8 { return 0u64 }
-    let .Ok(disp_u) = try port_guest_mem.probe_ld32(target + 2u64) else { return 0u64 }
+    let hdr: [u8; 6] = [0u8; 6]
+    if !win32_rt_base.GuestIo.read_into(target, mut hdr) { return 0u64 }
+    if hdr[0u64] != 0xFFu8 || hdr[1u64] != 0x25u8 { return 0u64 }
+    let disp_u = std.bytes.load_u32_le(hdr, 2u64)
     let disp = disp_u.cast_signed().to_i64()
     let .Some(next_rip) = chk_add(target, 6u64) else { return 0u64 }
     let slot_va = if disp >= 0i64 {
@@ -609,14 +650,14 @@ priv fn unwrap_iat_jmp(target: u64) -> u64 needs { port_guest_mem.GuestMemSys, R
     if slot_va == 0u64 || Rpcrt4CoreHost.check_memory(slot_va, 8u64, false) != .Some(true) {
         return 0u64
     }
-    (try port_guest_mem.probe_ld64(slot_va)).ok() ?? 0u64
+    win32_rt_base.rd_u64_io(slot_va) ?? 0u64
 }
 
 priv fn matches_own_export(
     target: u64,
     name: str,
     slot_id: u32,
-) -> bool needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if target == 0u64 { return false }
     let local_va = DISPATCH_BASE + slot_id.to_u64() * DISPATCH_STRIDE
     if target == local_va { return true }
@@ -633,7 +674,7 @@ priv fn matches_named_export(
     target: u64,
     name: str,
     local_slot: Option<u32>,
-) -> bool needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if target == 0u64 { return false }
     if local_slot is .Some(sid) {
         if target == DISPATCH_BASE + sid.to_u64() * DISPATCH_STRIDE { return true }
@@ -685,7 +726,7 @@ priv fn ndr_stub_window(
     align: u64,
     len: u64,
     writing: bool,
-) -> Result<NdrWindow, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<NdrWindow, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if ndr_access(mut st, stub, 16u64, true) is .Err(e) { return .Err(e) }
     let cursor = match ndr_rd_u64(mut st, stub, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
     let raw_start = match ndr_rd_u64(mut st, stub, 16u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
@@ -711,9 +752,9 @@ priv fn ndr_stub_window(
                     && !ranges_overlap(stub, 194u64, msg, 80u64)
                     && ndr_access(mut st, msg, 28u64, false).is_ok()
                 {
-                    let mh = port_guest_mem.GuestMemSys.rd_u64(msg)
-                    let mb = port_guest_mem.GuestMemSys.rd_u64(msg + 16u64)
-                    let ml = port_guest_mem.GuestMemSys.rd_u32(msg + 24u64).to_u64()
+                    let mh = gio_rd_u64(msg)
+                    let mb = gio_rd_u64(msg + 16u64)
+                    let ml = gio_rd_u32(msg + 24u64).to_u64()
                     if mh != 0u64
                         && Rpcrt4CoreHost.binding_validate(mh).is_ok()
                         && mb != 0u64
@@ -784,7 +825,7 @@ priv fn ndr_simple_transfer(
     memory: u64,
     code: u8,
     writing: bool,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if code == 0x0Fu8 { return .Ok(()) }
     let (wire, native) = match ndr_scalar_layout(code) {
         .Ok(p) => p
@@ -798,20 +839,20 @@ priv fn ndr_simple_transfer(
     let data = Vec.zeroed_u8(8u64)
     if writing {
         for i in 0u64..native {
-            data[i] = port_guest_mem.GuestMemSys.rd_u8(memory + i)
+            data[i] = gio_rd_u8(memory + i)
         }
         if code == 0x0Du8 && std.bytes.load_u64_le(data.view_of(), 0u64) > 32767u64 {
             return .Err(RPC_X_ENUM_VALUE_OUT_OF_RANGE)
         }
         if range.aligned > range.cursor {
-            port_guest_mem.GuestMemSys.zero(range.cursor, range.aligned - range.cursor)
+            let _ = win32_rt_base.zero_io(range.cursor, range.aligned - range.cursor)
         }
         for i in 0u64..wire {
-            port_guest_mem.GuestMemSys.wr_u8(range.aligned + i, data[i])
+            gio_wr_u8(range.aligned + i, data[i])
         }
     } else {
         for i in 0u64..wire {
-            data[i] = port_guest_mem.GuestMemSys.rd_u8(range.aligned + i)
+            data[i] = gio_rd_u8(range.aligned + i)
         }
         if code == 0xB8u8 && (data[3] & 0x80u8) != 0u8 {
             data[4u64] = 0xFFu8
@@ -820,7 +861,7 @@ priv fn ndr_simple_transfer(
             data[7u64] = 0xFFu8
         }
         for i in 0u64..native {
-            port_guest_mem.GuestMemSys.wr_u8(memory + i, data[i])
+            gio_wr_u8(memory + i, data[i])
         }
     }
     wr_u64(stub, 8u64, range.next)
@@ -831,20 +872,20 @@ priv fn ndr_ref_op(
     mut st: Rpcrt4CoreState,
     object: u64,
     mode: u32,
-) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     // mode: 0 = read, 1 = add, 2 = release
     let write = mode != 0u32
     if ndr_access(mut st, object, 12u64, write) is .Err(e) { return .Err(e) }
-    let cur = port_guest_mem.GuestMemSys.rd_u32(object + 8u64)
+    let cur = gio_rd_u32(object + 8u64)
     if mode == 0u32 { return .Ok(cur) }
     if mode == 1u32 {
         let next = wrap_add_u32(cur, 1u32)
-        port_guest_mem.GuestMemSys.wr_u32(object + 8u64, next)
+        gio_wr_u32(object + 8u64, next)
         return .Ok(next)
     }
     if cur == 0u32 { return .Err(RPC_X_BAD_STUB_DATA) }
     let next = cur - 1u32
-    port_guest_mem.GuestMemSys.wr_u32(object + 8u64, next)
+    gio_wr_u32(object + 8u64, next)
     .Ok(next)
 }
 
@@ -852,7 +893,7 @@ priv fn ndr_stub_allocate(
     mut st: Rpcrt4CoreState,
     stub: u64,
     len: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let .Some(aligned) = chk_next_mult(len, 8u64) else { return .Err(RPC_X_BAD_STUB_DATA) }
     if aligned > 0xFFFF_FFFFu64 { return .Err(RPC_X_BAD_STUB_DATA) }
     let stored = aligned.to_u32()
@@ -893,47 +934,47 @@ priv fn fmt_read_check(
     limit: u64,
     at: u64,
     width: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let .Some(end) = chk_add(at, width) else { return .Err(RPC_X_BAD_STUB_DATA) }
     if end > limit { return .Err(RPC_X_BAD_STUB_DATA) }
     ndr_read_check(mut st, base, at, width)
 }
 
-priv fn fmt_open(mut st: Rpcrt4CoreState, base: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+priv fn fmt_open(mut st: Rpcrt4CoreState, base: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if ndr_access(mut st, base, 1u64, false) is .Err(e) { return .Err(e) }
     .Ok(rpc_heap_size(mut st, base) ?? std.u64.MAX)
 }
 
-priv fn fmt_rd_u8(mut st: Rpcrt4CoreState, base: u64, lim: u64, at: u64) -> Result<u8, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
-    match fmt_read_check(mut st, base, lim, at, 1u64) { .Ok(p) => .Ok(port_guest_mem.GuestMemSys.rd_u8(p)), .Err(e) => .Err(e) }
+priv fn fmt_rd_u8(mut st: Rpcrt4CoreState, base: u64, lim: u64, at: u64) -> Result<u8, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
+    match fmt_read_check(mut st, base, lim, at, 1u64) { .Ok(p) => match win32_rt_base.rd_u8_io(p) { .Some(v) => .Ok(v), .None => .Err(RPC_X_BAD_STUB_DATA) }, .Err(e) => .Err(e) }
 }
 
-priv fn fmt_rd_u16(mut st: Rpcrt4CoreState, base: u64, lim: u64, at: u64) -> Result<u16, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
-    match fmt_read_check(mut st, base, lim, at, 2u64) { .Ok(p) => .Ok(port_guest_mem.GuestMemSys.rd_u16(p)), .Err(e) => .Err(e) }
+priv fn fmt_rd_u16(mut st: Rpcrt4CoreState, base: u64, lim: u64, at: u64) -> Result<u16, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
+    match fmt_read_check(mut st, base, lim, at, 2u64) { .Ok(p) => match win32_rt_base.rd_u16_io(p) { .Some(v) => .Ok(v), .None => .Err(RPC_X_BAD_STUB_DATA) }, .Err(e) => .Err(e) }
 }
 
-priv fn fmt_rd_u32(mut st: Rpcrt4CoreState, base: u64, lim: u64, at: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
-    match fmt_read_check(mut st, base, lim, at, 4u64) { .Ok(p) => .Ok(port_guest_mem.GuestMemSys.rd_u32(p)), .Err(e) => .Err(e) }
+priv fn fmt_rd_u32(mut st: Rpcrt4CoreState, base: u64, lim: u64, at: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
+    match fmt_read_check(mut st, base, lim, at, 4u64) { .Ok(p) => match win32_rt_base.rd_u32_io(p) { .Some(v) => .Ok(v), .None => .Err(RPC_X_BAD_STUB_DATA) }, .Err(e) => .Err(e) }
 }
 
-priv fn fmt_rd_u64(mut st: Rpcrt4CoreState, base: u64, lim: u64, at: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
-    match fmt_read_check(mut st, base, lim, at, 8u64) { .Ok(p) => .Ok(port_guest_mem.GuestMemSys.rd_u64(p)), .Err(e) => .Err(e) }
+priv fn fmt_rd_u64(mut st: Rpcrt4CoreState, base: u64, lim: u64, at: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
+    match fmt_read_check(mut st, base, lim, at, 8u64) { .Ok(p) => match win32_rt_base.rd_u64_io(p) { .Some(v) => .Ok(v), .None => .Err(RPC_X_BAD_STUB_DATA) }, .Err(e) => .Err(e) }
 }
 
-priv fn ndr_msg_load(mut st: Rpcrt4CoreState, addr: u64) -> Result<RpcTransportMsg, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+priv fn ndr_msg_load(mut st: Rpcrt4CoreState, addr: u64) -> Result<RpcTransportMsg, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if !is_accessible(mut st, addr, 80u64, true) { return .Err(RPC_S_INVALID_ARG) }
     .Ok(RpcTransportMsg {
-        handle: port_guest_mem.GuestMemSys.rd_u64(addr)
-        representation: port_guest_mem.GuestMemSys.rd_u32(addr + 8u64)
-        buffer: port_guest_mem.GuestMemSys.rd_u64(addr + 16u64)
-        length: port_guest_mem.GuestMemSys.rd_u32(addr + 24u64)
-        proc_num: port_guest_mem.GuestMemSys.rd_u32(addr + 28u64)
-        syntax: port_guest_mem.GuestMemSys.rd_u64(addr + 32u64)
-        interface_va: port_guest_mem.GuestMemSys.rd_u64(addr + 40u64)
-        token: port_guest_mem.GuestMemSys.rd_u64(addr + 48u64)
-        epv: port_guest_mem.GuestMemSys.rd_u64(addr + 56u64)
-        import_context: port_guest_mem.GuestMemSys.rd_u64(addr + 64u64)
-        flags: port_guest_mem.GuestMemSys.rd_u32(addr + 72u64)
+        handle: gio_rd_u64(addr)
+        representation: gio_rd_u32(addr + 8u64)
+        buffer: gio_rd_u64(addr + 16u64)
+        length: gio_rd_u32(addr + 24u64)
+        proc_num: gio_rd_u32(addr + 28u64)
+        syntax: gio_rd_u64(addr + 32u64)
+        interface_va: gio_rd_u64(addr + 40u64)
+        token: gio_rd_u64(addr + 48u64)
+        epv: gio_rd_u64(addr + 56u64)
+        import_context: gio_rd_u64(addr + 64u64)
+        flags: gio_rd_u32(addr + 72u64)
     })
 }
 

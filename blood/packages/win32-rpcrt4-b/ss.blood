@@ -81,7 +81,7 @@ priv fn pe_canon_system_dll(mod_path: str) -> Option<str> {
     }
 }
 
-priv fn pe_is_builtin_thunk_stub(target: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn pe_is_builtin_thunk_stub(target: u64) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     // Arm64Dispatch placeholder: sub rsp,0x28; add rsp,0x28; ret; 7x int3
     let w0 = raw_rd_u64(target)
     let w1 = raw_rd_u64(target + 8u64)
@@ -94,7 +94,7 @@ priv fn pe_is_builtin_thunk_stub(target: u64) -> bool needs { port_guest_mem.Gue
         && raw_rd_u16(target + 14u64) == 0xCCCCu16
 }
 
-priv fn pe_match_export_name(base: u64, target_rva: u32) -> Option<str> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn pe_match_export_name(base: u64, target_rva: u32) -> Option<str> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let lfanew = raw_rd_u32(base + 0x3Cu64).to_u64()
     if lfanew < 0x40u64 || lfanew > 0x1000u64 { return .None }
     let .Some(nt) = checked_add64(base, lfanew) else { return .None }
@@ -143,7 +143,7 @@ priv fn pe_match_export_name(base: u64, target_rva: u32) -> Option<str> needs { 
 
 /// Resolve a synthetic builtin PE export thunk VA (from `GetProcAddress`) back
 /// to its verified `(lowercase_system_dll, export_name)` identity.
-priv fn pe_resolve_builtin_thunk(target: u64) -> Option<(str, str)> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn pe_resolve_builtin_thunk(target: u64) -> Option<(str, str)> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if target < 0x10000u64 || target >= 0x0001_0000_0000_0000u64 || (target & 15u64) != 0u64 {
         return .None
     }
@@ -165,7 +165,7 @@ priv fn pe_resolve_builtin_thunk(target: u64) -> Option<(str, str)> needs { port
     .None
 }
 
-priv fn ss_resolve(target: u64, is_free: bool) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ss_resolve(target: u64, is_free: bool) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if target == 0u64 { return .None }
     if ss_is_native(target, is_free).is_some() { return .Some(target) }
     for k in 0u8..5u8 {
@@ -329,7 +329,7 @@ priv fn ss_disable(mut st: Rpcrt4BState) -> Result<(), i32> needs { port_guest_m
     .Ok(())
 }
 
-priv fn ss_enable_stub(mut st: Rpcrt4BState, msg_va: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ss_enable_stub(mut st: Rpcrt4BState, msg_va: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     ndr_access(st, msg_va, SS_MEMORY_LIST_OFF + 8u64, true)?
     let a_cb = Rpcrt4BHost.builtin_thunk(RPCRT4_DLL, "RpcSsAllocate") ?? 0u64
     let f_cb = Rpcrt4BHost.builtin_thunk(RPCRT4_DLL, "RpcSsFree") ?? 0u64
@@ -345,7 +345,7 @@ priv fn ss_enable_stub(mut st: Rpcrt4BState, msg_va: u64) -> Result<(), i32> nee
     .Ok(())
 }
 
-priv fn ss_disable_stub(mut st: Rpcrt4BState, msg_va: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ss_disable_stub(mut st: Rpcrt4BState, msg_va: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     ndr_access(st, msg_va, SS_MEMORY_LIST_OFF + 8u64, true)?
     let .Some(scope) = ss_pop(mut st, .Some(msg_va))? else { return .Err(RPC_INVALID_ARG) }
     raw_wr_u64(msg_va + SS_ALLOC_OFF, scope.alloc_cb)
@@ -424,7 +424,7 @@ priv fn ss_free(mut st: Rpcrt4BState, node: u64) -> Result<(), i32> needs { port
     ss_check_or_mark(mut st, node, 0u64, true)
 }
 
-priv fn ss_checked_pair(alloc: u64, free: u64) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ss_checked_pair(alloc: u64, free: u64) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let .Some(a) = ss_resolve(alloc, false) else { return .Err(RPC_INVALID_ARG) }
     let .Some(f) = ss_resolve(free, true) else { return .Err(RPC_INVALID_ARG) }
     if a == ss_builtin_va(SS_KIND_OSF, false) || f == ss_builtin_va(SS_KIND_OSF, true) {
@@ -455,13 +455,13 @@ priv fn ss_replace_client(mut st: Rpcrt4BState, alloc: u64, free: u64) -> Result
     .Ok(SsClientPair { kind: 0u8, alloc_cb: 0u64, free_cb: 0u64 })
 }
 
-priv fn ss_set_client(mut st: Rpcrt4BState, alloc: u64, free: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ss_set_client(mut st: Rpcrt4BState, alloc: u64, free: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let _ = ss_checked_pair(alloc, free)?
     let _ = ss_replace_client(mut st, alloc, free)?
     .Ok(())
 }
 
-priv fn ss_swap_client(mut st: Rpcrt4BState, alloc: u64, free: u64, old_a: u64, old_f: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ss_swap_client(mut st: Rpcrt4BState, alloc: u64, free: u64, old_a: u64, old_f: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if !accessible(st, old_a, 8u64, true) || !accessible(st, old_f, 8u64, true) || abs_diff64(old_a, old_f) < 8u64 {
         return .Err(RPC_INVALID_ARG)
     }
@@ -474,7 +474,7 @@ priv fn ss_swap_client(mut st: Rpcrt4BState, alloc: u64, free: u64, old_a: u64, 
     .Ok(())
 }
 
-priv fn ss_set_client_osf(st: Rpcrt4BState, msg_va: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ss_set_client_osf(st: Rpcrt4BState, msg_va: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     ndr_access(st, msg_va, SS_ALLOC_OFF + 16u64, true)?
     if ss_thread_handle(st) == 0u64 {
         let ua = ndr_rd_u64(st, msg_va, SS_ALLOC_OFF)?
@@ -489,11 +489,11 @@ priv fn ss_set_client_osf(st: Rpcrt4BState, msg_va: u64) -> Result<(), i32> need
     .Ok(())
 }
 
-priv fn ss_valid_free_callback(target: u64) -> bool needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ss_valid_free_callback(target: u64) -> bool needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     ss_resolve(target, true).is_some()
 }
 
-priv fn ss_storage_callbacks(st: Rpcrt4BState, alloc_in: u64, free_in: u64) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ss_storage_callbacks(st: Rpcrt4BState, alloc_in: u64, free_in: u64) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let .Some(a0) = ss_resolve(alloc_in, false) else { return .Err(RPC_BAD_STUB_DATA) }
     let .Some(f0) = ss_resolve(free_in, true) else { return .Err(RPC_BAD_STUB_DATA) }
     let a = a0
@@ -509,7 +509,7 @@ priv fn ss_storage_callbacks(st: Rpcrt4BState, alloc_in: u64, free_in: u64) -> R
     }
 }
 
-priv fn ss_active_callback(st: Rpcrt4BState, target: u64, is_free: bool) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ss_active_callback(st: Rpcrt4BState, target: u64, is_free: bool) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let .Some(t) = ss_resolve(target, is_free) else { return .Err(RPC_BAD_STUB_DATA) }
     let osf = ss_builtin_va(SS_KIND_OSF, is_free)
     if t != osf { return .Ok(t) }
@@ -520,7 +520,7 @@ priv fn ss_active_callback(st: Rpcrt4BState, target: u64, is_free: bool) -> Resu
     .Ok(r)
 }
 
-priv fn ss_local_storage_callbacks(st: Rpcrt4BState, alloc_in: u64, free_in: u64) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ss_local_storage_callbacks(st: Rpcrt4BState, alloc_in: u64, free_in: u64) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let (a, f) = ss_storage_callbacks(st, alloc_in, free_in)?
     if ss_is_native(a, false).is_none() || ss_is_native(f, true).is_none() {
         return .Err(RPC_CANNOT_SUPPORT)
@@ -528,12 +528,12 @@ priv fn ss_local_storage_callbacks(st: Rpcrt4BState, alloc_in: u64, free_in: u64
     .Ok((a, f))
 }
 
-priv fn ss_local_deallocator(st: Rpcrt4BState, target: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ss_local_deallocator(st: Rpcrt4BState, target: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let f = ss_active_callback(st, target, true)?
     if ss_is_native(f, true).is_some() { .Ok(f) } else { .Err(RPC_CANNOT_SUPPORT) }
 }
 
-priv fn ss_alloc_callback(mut st: Rpcrt4BState, target: u64, size: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ss_alloc_callback(mut st: Rpcrt4BState, target: u64, size: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let t = ss_active_callback(st, target, false)?
     if t == ss_builtin_va(SS_KIND_MANAGED, false) { return ss_allocate(mut st, size) }
     if t == ss_builtin_va(SS_KIND_OLE, false) {
@@ -553,7 +553,7 @@ priv fn ss_alloc_callback(mut st: Rpcrt4BState, target: u64, size: u64) -> Resul
     .Err(RPC_BAD_STUB_DATA)
 }
 
-priv fn ss_check_block(mut st: Rpcrt4BState, target: u64, block: u64, minimum: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ss_check_block(mut st: Rpcrt4BState, target: u64, block: u64, minimum: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let t = ss_active_callback(st, target, true)?
     if t == ss_builtin_va(SS_KIND_MANAGED, true) {
         return match ss_check_or_mark(mut st, block, minimum, false) {
@@ -582,7 +582,7 @@ priv fn ss_check_block(mut st: Rpcrt4BState, target: u64, block: u64, minimum: u
     .Err(RPC_BAD_STUB_DATA)
 }
 
-priv fn ss_free_callback(mut st: Rpcrt4BState, target: u64, memory: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ss_free_callback(mut st: Rpcrt4BState, target: u64, memory: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let t = ss_active_callback(st, target, true)?
     if t == ss_builtin_va(SS_KIND_MANAGED, true) { return ss_free(mut st, memory) }
     if t == ss_builtin_va(SS_KIND_OLE, true) || t == ss_builtin_va(SS_KIND_DEFAULT, true) || t == ss_builtin_va(SS_KIND_CRT, true) {
@@ -619,7 +619,7 @@ priv fn ss_free_callback(mut st: Rpcrt4BState, target: u64, memory: u64) -> Resu
     .Err(RPC_BAD_STUB_DATA)
 }
 
-priv fn ss_client_allocate(mut st: Rpcrt4BState, size: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ss_client_allocate(mut st: Rpcrt4BState, size: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let addr = ss_alloc_callback(mut st, ss_builtin_va(SS_KIND_OSF, false), size)?
     if addr != 0u64 {
         let req = if size == 0u64 { 1u64 } else { size }
@@ -628,11 +628,11 @@ priv fn ss_client_allocate(mut st: Rpcrt4BState, size: u64) -> Result<u64, i32> 
     .Ok(addr)
 }
 
-priv fn ss_client_free(mut st: Rpcrt4BState, node: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ss_client_free(mut st: Rpcrt4BState, node: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     ss_free_callback(mut st, ss_builtin_va(SS_KIND_OSF, true), node)
 }
 
-priv fn op_rpc_sm_allocate(mut st: Rpcrt4BState, size: u64, status_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn op_rpc_sm_allocate(mut st: Rpcrt4BState, size: u64, status_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if !accessible(st, status_va, 4u64, true) { return 0u64 }
     match ss_allocate(mut st, size) {
         .Ok(blk) => {
@@ -646,7 +646,7 @@ priv fn op_rpc_sm_allocate(mut st: Rpcrt4BState, size: u64, status_va: u64) -> u
     }
 }
 
-priv fn op_rpc_sm_thread_handle(st: Rpcrt4BState, status_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn op_rpc_sm_thread_handle(st: Rpcrt4BState, status_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if !accessible(st, status_va, 4u64, true) { return 0u64 }
     let h = ss_thread_handle(st)
     raw_wr_u32(status_va, 0u32)

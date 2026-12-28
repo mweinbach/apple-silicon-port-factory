@@ -60,65 +60,66 @@ priv fn purge_dead_wip(mut state: CombaseCState) needs { CombaseCHost } {
     }
 }
 
-priv fn read_std_obj_ref(addr: u64) -> StdObjRef needs { port_guest_mem.GuestMemSys } {
+priv fn read_std_obj_ref(addr: u64) -> StdObjRef needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     StdObjRef {
-        flags: port_guest_mem.GuestMemSys.rd_u32(addr)
-        c_public_refs: port_guest_mem.GuestMemSys.rd_u32(addr + 0x04u64)
-        oxid: port_guest_mem.GuestMemSys.rd_u64(addr + 0x08u64)
-        oid: port_guest_mem.GuestMemSys.rd_u64(addr + 0x10u64)
+        flags: gio_rd_u32(addr)
+        c_public_refs: gio_rd_u32(addr + 0x04u64)
+        oxid: gio_rd_u64(addr + 0x08u64)
+        oid: gio_rd_u64(addr + 0x10u64)
         ipid: guest_read_guid_raw(addr + 0x18u64)
     }
 }
 
-priv fn write_std_obj_ref(addr: u64, s: StdObjRef) needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.wr_u32(addr, s.flags)
-    port_guest_mem.GuestMemSys.wr_u32(addr + 0x04u64, s.c_public_refs)
-    port_guest_mem.GuestMemSys.wr_u64(addr + 0x08u64, s.oxid)
-    port_guest_mem.GuestMemSys.wr_u64(addr + 0x10u64, s.oid)
+priv fn write_std_obj_ref(addr: u64, s: StdObjRef) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    gio_wr_u32(addr, s.flags)
+    gio_wr_u32(addr + 0x04u64, s.c_public_refs)
+    gio_wr_u64(addr + 0x08u64, s.oxid)
+    gio_wr_u64(addr + 0x10u64, s.oid)
     guest_write_guid_raw(addr + 0x18u64, s.ipid)
 }
 
-priv fn read_oxid_info(addr: u64) -> (OxidInfoData, u64) needs { port_guest_mem.GuestMemSys } {
+priv fn read_oxid_info(addr: u64) -> (OxidInfoData, u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let data = OxidInfoData {
-        dw_tid: port_guest_mem.GuestMemSys.rd_u32(addr)
-        dw_pid: port_guest_mem.GuestMemSys.rd_u32(addr + 0x04u64)
-        dw_authn_hint: port_guest_mem.GuestMemSys.rd_u32(addr + 0x08u64)
-        version_major: port_guest_mem.GuestMemSys.rd_u16(addr + 0x0Cu64)
-        version_minor: port_guest_mem.GuestMemSys.rd_u16(addr + 0x0Eu64)
+        dw_tid: gio_rd_u32(addr)
+        dw_pid: gio_rd_u32(addr + 0x04u64)
+        dw_authn_hint: gio_rd_u32(addr + 0x08u64)
+        version_major: gio_rd_u16(addr + 0x0Cu64)
+        version_minor: gio_rd_u16(addr + 0x0Eu64)
         ipid_rem_unknown: guest_read_guid_raw(addr + 0x10u64)
-        dw_flags: port_guest_mem.GuestMemSys.rd_u32(addr + 0x20u64)
+        dw_flags: gio_rd_u32(addr + 0x20u64)
         guid_process_id: guest_read_guid_raw(addr + 0x30u64)
     }
-    let psa = port_guest_mem.GuestMemSys.rd_u64(addr + 0x28u64)
+    let psa = gio_rd_u64(addr + 0x28u64)
     (data, psa)
 }
 
-priv fn write_oxid_info(addr: u64, d: OxidInfoData, psa: u64) needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.wr_u32(addr, d.dw_tid)
-    port_guest_mem.GuestMemSys.wr_u32(addr + 0x04u64, d.dw_pid)
-    port_guest_mem.GuestMemSys.wr_u32(addr + 0x08u64, d.dw_authn_hint)
-    port_guest_mem.GuestMemSys.wr_u16(addr + 0x0Cu64, d.version_major)
-    port_guest_mem.GuestMemSys.wr_u16(addr + 0x0Eu64, d.version_minor)
+priv fn write_oxid_info(addr: u64, d: OxidInfoData, psa: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    gio_wr_u32(addr, d.dw_tid)
+    gio_wr_u32(addr + 0x04u64, d.dw_pid)
+    gio_wr_u32(addr + 0x08u64, d.dw_authn_hint)
+    gio_wr_u16(addr + 0x0Cu64, d.version_major)
+    gio_wr_u16(addr + 0x0Eu64, d.version_minor)
     guest_write_guid_raw(addr + 0x10u64, d.ipid_rem_unknown)
-    port_guest_mem.GuestMemSys.wr_u32(addr + 0x20u64, d.dw_flags)
-    port_guest_mem.GuestMemSys.wr_u32(addr + 0x24u64, 0u32)
-    port_guest_mem.GuestMemSys.wr_u64(addr + 0x28u64, psa)
+    gio_wr_u32(addr + 0x20u64, d.dw_flags)
+    gio_wr_u32(addr + 0x24u64, 0u32)
+    gio_wr_u64(addr + 0x28u64, psa)
     guest_write_guid_raw(addr + 0x30u64, d.guid_process_id)
 }
 
 priv fn read_dual_string_array(psa: u64) -> Option<(u16, Vec<u16>)> needs {
-    port_guest_mem.GuestMemSys, CombaseCHost
+    port_guest_mem.GuestMemSys, CombaseCHost,
+    win32_rt_base.GuestIo
 } {
     if psa == 0u64 || !readable_range(psa, 4u64) { return .None }
-    let num_entries = port_guest_mem.GuestMemSys.rd_u16(psa)
-    let sec_offset = port_guest_mem.GuestMemSys.rd_u16(psa + 2u64)
+    let num_entries = gio_rd_u16(psa)
+    let sec_offset = gio_rd_u16(psa + 2u64)
     if sec_offset > num_entries { return .None }
     let n = num_entries.to_u64()
     let .Some(byte_len) = checked_add64(4u64, n * 2u64) else { return .None }
     if !readable_range(psa, byte_len) { return .None }
     let entries: Vec<u16> = Vec.with_capacity(n)
     for i in 0u64..n {
-        entries.push(port_guest_mem.GuestMemSys.rd_u16(psa + 4u64 + i * 2u64))
+        entries.push(gio_rd_u16(psa + 4u64 + i * 2u64))
     }
     .Some((sec_offset, move entries))
 }
@@ -127,15 +128,15 @@ priv fn alloc_dual_string_array(
     mut state: CombaseCState,
     sec_offset: u16,
     entries: [u16],
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if entries.len() > 0xFFFFu64 { return .Err(E_INVALIDARG) }
     let byte_len = 4u64 + entries.len() * 2u64
     let raw = task_alloc(mut state, byte_len)
     if raw == 0u64 { return .Err(E_OUTOFMEMORY) }
-    port_guest_mem.GuestMemSys.wr_u16(raw, entries.len().to_u16())
-    port_guest_mem.GuestMemSys.wr_u16(raw + 2u64, sec_offset)
+    gio_wr_u16(raw, entries.len().to_u16())
+    gio_wr_u16(raw + 2u64, sec_offset)
     for i in 0u64..entries.len() {
-        port_guest_mem.GuestMemSys.wr_u16(raw + 4u64 + i * 2u64, entries[i])
+        gio_wr_u16(raw + 4u64 + i * 2u64, entries[i])
     }
     .Ok(raw)
 }
@@ -154,9 +155,9 @@ pub fn internal_register_window_prop_interface(
     p_oxid_info: u64,
     _f_drag_drop: i32,
     pdw_cookie: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if !writable_range(pdw_cookie, 8u64) { return E_INVALIDARG }
-    port_guest_mem.GuestMemSys.wr_u64(pdw_cookie, 0u64)
+    gio_wr_u64(pdw_cookie, 0u64)
     if !readable_range(p_std, STDOBJREF_SIZE) || !readable_range(p_oxid_info, OXID_INFO_SIZE) {
         return E_INVALIDARG
     }
@@ -184,7 +185,7 @@ pub fn internal_register_window_prop_interface(
             psa_entries: move psa_entries
         },
     )
-    port_guest_mem.GuestMemSys.wr_u64(pdw_cookie, next)
+    gio_wr_u64(pdw_cookie, next)
     S_OK
 }
 
@@ -196,7 +197,7 @@ pub fn internal_get_window_prop_interface(
     f_revoke: i32,
     p_std: u64,
     p_oxid_info: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if !writable_range(p_std, STDOBJREF_SIZE)
         || !writable_range(p_oxid_info, OXID_INFO_SIZE)
         || ranges_overlap(p_std, STDOBJREF_SIZE, p_oxid_info, OXID_INFO_SIZE)
@@ -250,26 +251,26 @@ pub fn internal_get_window_prop_interface(
 // DDE class cache & lifecycle hooks
 // ---------------------------------------------------------------------------
 
-priv fn read_dde_class_info(addr: u64) -> DdeClassInfoWire needs { port_guest_mem.GuestMemSys } {
+priv fn read_dde_class_info(addr: u64) -> DdeClassInfoWire needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     DdeClassInfoWire {
-        dw_context_mask: port_guest_mem.GuestMemSys.rd_u32(addr)
-        f_claim_factory: port_guest_mem.GuestMemSys.rd_u32(addr + 0x04u64).cast_signed()
-        dw_context: port_guest_mem.GuestMemSys.rd_u32(addr + 0x08u64)
-        dw_flags: port_guest_mem.GuestMemSys.rd_u32(addr + 0x0Cu64)
-        dw_thread_id: port_guest_mem.GuestMemSys.rd_u32(addr + 0x10u64)
-        dw_registration_key: port_guest_mem.GuestMemSys.rd_u32(addr + 0x14u64)
-        punk_va: port_guest_mem.GuestMemSys.rd_u64(addr + 0x18u64)
+        dw_context_mask: gio_rd_u32(addr)
+        f_claim_factory: gio_rd_u32(addr + 0x04u64).cast_signed()
+        dw_context: gio_rd_u32(addr + 0x08u64)
+        dw_flags: gio_rd_u32(addr + 0x0Cu64)
+        dw_thread_id: gio_rd_u32(addr + 0x10u64)
+        dw_registration_key: gio_rd_u32(addr + 0x14u64)
+        punk_va: gio_rd_u64(addr + 0x18u64)
     }
 }
 
-priv fn write_dde_class_info(addr: u64, info: DdeClassInfoWire) needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.wr_u32(addr, info.dw_context_mask)
-    port_guest_mem.GuestMemSys.wr_u32(addr + 0x04u64, info.f_claim_factory.cast_unsigned())
-    port_guest_mem.GuestMemSys.wr_u32(addr + 0x08u64, info.dw_context)
-    port_guest_mem.GuestMemSys.wr_u32(addr + 0x0Cu64, info.dw_flags)
-    port_guest_mem.GuestMemSys.wr_u32(addr + 0x10u64, info.dw_thread_id)
-    port_guest_mem.GuestMemSys.wr_u32(addr + 0x14u64, info.dw_registration_key)
-    port_guest_mem.GuestMemSys.wr_u64(addr + 0x18u64, info.punk_va)
+priv fn write_dde_class_info(addr: u64, info: DdeClassInfoWire) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    gio_wr_u32(addr, info.dw_context_mask)
+    gio_wr_u32(addr + 0x04u64, info.f_claim_factory.cast_unsigned())
+    gio_wr_u32(addr + 0x08u64, info.dw_context)
+    gio_wr_u32(addr + 0x0Cu64, info.dw_flags)
+    gio_wr_u32(addr + 0x10u64, info.dw_thread_id)
+    gio_wr_u32(addr + 0x14u64, info.dw_registration_key)
+    gio_wr_u64(addr + 0x18u64, info.punk_va)
 }
 
 priv fn notify_dde_server_revoke(hwnd: u64, win_token: u64) needs { CombaseCHost } {
@@ -318,7 +319,7 @@ pub fn on_class_object_registered(
     punk_va: u64,
     cls_context: u32,
     reg_flags: u32,
-) needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if punk_va != 0u64 {
         let _ = com_call_add_ref(mut state, punk_va)
     }
@@ -369,7 +370,7 @@ pub fn on_class_object_revoked_borrowed(
 pub fn on_class_object_revoked(
     mut state: CombaseCState,
     cookie: u32,
-) needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     let kept: Vec<DdeClassEntry> = []
     let removed: Option<DdeClassEntry> = .None
     for e in state.dde_entries {
@@ -403,7 +404,7 @@ pub fn comwin_uninitialize(
     mut state: CombaseCState,
     apt_kind: ApartmentKind,
     apt_id: u64,
-) needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if apt_kind == .None { return }
     let kept: Vec<DdeClassEntry> = []
     let drained: Vec<DdeClassEntry> = []
@@ -486,11 +487,11 @@ priv fn finish_dde_outcome(
     mut state: CombaseCState,
     lp_dde_info: u64,
     outcome: DdeLookupOutcome,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     match outcome {
         .NotFound => WIN32_FALSE
         .FailedClearPunk => {
-            port_guest_mem.GuestMemSys.wr_u64(lp_dde_info + 0x18u64, 0u64)
+            gio_wr_u64(lp_dde_info + 0x18u64, 0u64)
             WIN32_FALSE
         }
         .SuccessNoFactory(info) => {
@@ -559,7 +560,7 @@ pub fn internal_cc_get_class_info_for_dde(
     mut state: CombaseCState,
     rclsid_va: u64,
     lp_dde_info: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if !readable_range(rclsid_va, 16u64) || !writable_range(lp_dde_info, DDE_CLASS_INFO_SIZE) {
         return WIN32_FALSE
     }
@@ -568,7 +569,7 @@ pub fn internal_cc_get_class_info_for_dde(
     let original = guest_read_guid_raw(rclsid_va)
     let (treat_hr, treat_as) = CombaseCHost.co_get_treat_as_class(original)
     if treat_hr < 0i32 {
-        port_guest_mem.GuestMemSys.wr_u64(lp_dde_info + 0x18u64, 0u64)
+        gio_wr_u64(lp_dde_info + 0x18u64, 0u64)
         return WIN32_FALSE
     }
     let req = read_dde_class_info(lp_dde_info)
@@ -587,7 +588,7 @@ pub fn internal_cc_get_class_info_for_dde(
 pub fn internal_cc_get_class_info_from_key(
     mut state: CombaseCState,
     lp_dde_info: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if !writable_range(lp_dde_info, DDE_CLASS_INFO_SIZE) { return WIN32_FALSE }
     let apt = CombaseCHost.current_apartment()
     if apt.kind == .None || apt.closing { return WIN32_FALSE }

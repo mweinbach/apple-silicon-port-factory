@@ -71,7 +71,7 @@ priv fn ctx_client_marshal_raw(
     mut st: Rpcrt4CoreState,
     handle: u64,
     wire_va: u64,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if !is_accessible(mut st, wire_va, CTX_WIRE_SIZE, true) { return .Err(RPC_X_BAD_STUB_DATA) }
     let val = if handle == 0u64 {
         WireContext {}
@@ -88,7 +88,7 @@ priv fn ctx_client_unmarshal_raw(
     slot: u64,
     binding: u64,
     wire_va: u64,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if !is_accessible(mut st, slot, 8u64, true) { return .Err(RPC_X_BAD_STUB_DATA) }
     let attrs = match ndr_rd_u32(mut st, wire_va, 0u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
     let uuid = match ndr_rd_uuid(mut st, wire_va, 4u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
@@ -113,11 +113,11 @@ priv fn ctx_client_unmarshal_raw(
 priv fn ctx_client_destroy(
     mut st: Rpcrt4CoreState,
     slot: u64,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if !is_accessible(mut st, slot, 8u64, false) || !is_accessible(mut st, slot, 8u64, true) {
         return .Err(RPC_X_SS_CONTEXT_MISMATCH)
     }
-    let handle = port_guest_mem.GuestMemSys.rd_u64(slot)
+    let handle = gio_rd_u64(slot)
     wr_u64(slot, 0u64, 0u64)
     let id = match ctx_client_remove(mut st, handle) { .Ok(b) => b, .Err(e) => return .Err(e) }
     Rpcrt4CoreHost.binding_discard(id)
@@ -128,7 +128,7 @@ priv fn ctx_client_stub_marshal(
     mut st: Rpcrt4CoreState,
     stub: u64,
     handle: u64,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let range = match ndr_stub_window(mut st, stub, 4u64, CTX_WIRE_SIZE, true) {
         .Ok(w) => w
         .Err(e) => return .Err(e)
@@ -140,7 +140,7 @@ priv fn ctx_client_stub_marshal(
     if base == 0u64 || range.cursor < base || range.next > end { return .Err(RPC_X_BAD_STUB_DATA) }
     if ctx_client_marshal_raw(mut st, handle, range.aligned) is .Err(e) { return .Err(e) }
     if range.aligned > range.cursor {
-        port_guest_mem.GuestMemSys.zero(range.cursor, range.aligned - range.cursor)
+        let _ = win32_rt_base.zero_io(range.cursor, range.aligned - range.cursor)
     }
     wr_u64(stub, 8u64, range.next)
     .Ok(())
@@ -151,7 +151,7 @@ priv fn ctx_client_stub_unmarshal(
     stub: u64,
     slot: u64,
     binding: u64,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let range = match ndr_stub_window(mut st, stub, 4u64, CTX_WIRE_SIZE, false) {
         .Ok(w) => w
         .Err(e) => return .Err(e)
@@ -171,7 +171,7 @@ priv fn ctx_client_size(
     mut st: Rpcrt4CoreState,
     stub: u64,
     format: u64,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let fc = match ndr_rd_u8(mut st, format, 0u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
     if fc != FC_BIND_CONTEXT { return .Err(RPC_S_INTERNAL_ERROR) }
     if ndr_access(mut st, stub, 44u64, true) is .Err(e) { return .Err(e) }
@@ -186,7 +186,7 @@ priv fn op_ss_get_context_binding(
     mut st: Rpcrt4CoreState,
     handle: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if !is_accessible(mut st, out, 8u64, true) { return RPC_S_INVALID_ARG }
     match ctx_client_binding(st, handle) {
         .Ok(b) => {
@@ -324,7 +324,7 @@ priv fn ctx_srv_unmarshal(
     representation: u32,
     guard_val: u64,
     flags: u32,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let frame = match ctx_srv_current(st, binding) { .Ok(f) => f, .Err(e) => return .Err(e) }
     let excl = match ctx_srv_exclusive(st, flags) { .Ok(v) => v, .Err(e) => return .Err(e) }
     let input = if wire_va == 0u64 {
@@ -366,7 +366,7 @@ priv fn ctx_srv_marshal(
     rundown: u64,
     guard_val: u64,
     flags: u32,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let frame = match ctx_srv_current(st, binding) { .Ok(f) => f, .Err(e) => return .Err(e) }
     if ctx_srv_exclusive(st, flags) is .Err(e) { return .Err(e) }
     if ndr_access(mut st, wire_va, CTX_WIRE_SIZE, true) is .Err(e) { return .Err(e) }
@@ -376,7 +376,7 @@ priv fn ctx_srv_marshal(
     if borrowed.server != binding || borrowed.guard_val != guard_val {
         return .Err(RPC_X_SS_CONTEXT_MISMATCH)
     }
-    let user = port_guest_mem.GuestMemSys.rd_u64(handle + 16u64)
+    let user = gio_rd_u64(handle + 16u64)
     let uuid = borrowed.uuid
     if !uuid.is_nil() {
         let .Some(rec) = st.ctx_srv_records.lookup(uuid) else { return .Err(RPC_X_SS_CONTEXT_MISMATCH) }
@@ -425,7 +425,7 @@ priv fn op_ctx_srv_lock(
     binding_arg: u64,
     user: u64,
     exclusive: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let binding = current_or_explicit(st, binding_arg)
     if ctx_srv_current(st, binding).is_err() { return RPC_S_INVALID_BINDING }
     if user == 0u64 { return RPC_S_INVALID_ARG }
@@ -436,7 +436,7 @@ priv fn op_ctx_srv_lock(
     for i in 0u64..keys.len() {
         let h = keys[i]
         if st.ctx_srv_active.lookup(h) is .Some(b) {
-            if b.server == binding && port_guest_mem.GuestMemSys.rd_u64(b.va + 16u64) == user {
+            if b.server == binding && gio_rd_u64(b.va + 16u64) == user {
                 found = h
                 found_uuid = b.uuid
                 matches += 1u64
@@ -467,7 +467,7 @@ priv fn ctx_srv_load_stub(
     stub: u64,
     has_fmt: bool,
     format: u64,
-) -> Result<SrvStubInfo, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<SrvStubInfo, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let msg = match ndr_rd_u64(mut st, stub, 0u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
     let binding = match ndr_rd_u64(mut st, msg, 0u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
     let frame = match ctx_srv_current(st, binding) { .Ok(f) => f, .Err(e) => return .Err(e) }
@@ -501,7 +501,7 @@ priv fn ctx_srv_read_stub(
     has_fmt: bool,
     format: u64,
     initialize: bool,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let s = match ctx_srv_load_stub(mut st, stub, has_fmt, format) { .Ok(v) => v, .Err(e) => return .Err(e) }
     if initialize {
         return ctx_srv_unmarshal(mut st, s.binding, 0u64, s.representation, s.guard_val, s.flags)
@@ -529,7 +529,7 @@ priv fn ctx_srv_write_stub(
     rundown: u64,
     has_fmt: bool,
     format: u64,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let s = match ctx_srv_load_stub(mut st, stub, has_fmt, format) { .Ok(v) => v, .Err(e) => return .Err(e) }
     let range = match ndr_stub_window(mut st, stub, 4u64, CTX_WIRE_SIZE, true) {
         .Ok(w) => w
@@ -543,7 +543,7 @@ priv fn ctx_srv_write_stub(
         return .Err(e)
     }
     if range.aligned > range.cursor {
-        port_guest_mem.GuestMemSys.zero(range.cursor, range.aligned - range.cursor)
+        let _ = win32_rt_base.zero_io(range.cursor, range.aligned - range.cursor)
     }
     wr_u64(stub, 8u64, range.next)
     .Ok(())

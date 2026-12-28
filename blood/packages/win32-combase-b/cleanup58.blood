@@ -157,7 +157,7 @@ priv fn disc_pop_apartment(
 
 priv fn disc_validate_cb(
     state: CombaseBState, cb_va: u64
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     if cb_va == 0u64 { return .Err(E_INVALIDARG) }
     let add_ref = match validate_com_method(state, cb_va, 1u64) {
         .Ok(t) => t
@@ -170,7 +170,7 @@ priv fn disc_validate_cb(
 
 priv fn disc_invoke_on_disconnect(
     mut state: CombaseBState, cb_va: u64, context: u64
-) needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     let args: [u64; 1] = [context]
     let _ = com_call_raw(mut state, cb_va, 3u64, args)
 }
@@ -183,11 +183,11 @@ pub fn internal_co_register_disconnect_callback(
     cb_va: u64,
     cookie_ctx: u64,
     out_reg_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     if wire_check(state, out_reg_va, 8u64, true).is_err() {
         return E_POINTER
     }
-    port_guest_mem.GuestMemSys.wr_u64(out_reg_va, 0u64)
+    gio_wr_u64(out_reg_va, 0u64)
     if (flags & MSHLFLAGS_INVALID_MASK) != 0u32 {
         return E_INVALIDARG
     }
@@ -270,7 +270,7 @@ pub fn internal_co_register_disconnect_callback(
     disc_end_in_flight(mut state, apt, canonical_va, agile)
     match reg_res {
         .Ok(cookie) => {
-            port_guest_mem.GuestMemSys.wr_u64(out_reg_va, cookie)
+            gio_wr_u64(out_reg_va, cookie)
             com_release(mut state, canonical_va)
             S_OK
         }
@@ -285,7 +285,7 @@ pub fn internal_co_register_disconnect_callback(
 /// `HRESULT WINAPI InternalCoUnregisterDisconnectCallback(void *pRegistration)`.
 pub fn internal_co_unregister_disconnect_callback(
     mut state: CombaseBState, reg_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     if reg_va == 0u64 { return E_INVALIDARG }
     let .Some(entry) = state.disc_entries.remove(reg_va) else { return E_INVALIDARG }
     match entry {
@@ -308,7 +308,7 @@ pub fn internal_co_unregister_disconnect_callback(
 /// Fire registered disconnect callbacks for `(apt, canonical)` in LIFO order.
 pub fn cleanup_notify_disconnect(
     mut state: CombaseBState, apt: ApartmentId, canonical: u64
-) needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     let key = AptObjKey { apartment: apt, canonical }
     if state.disc_epoch.lookup(key) is .Some(ep) {
         state.disc_epoch.insert(key, wrap_inc64(ep))
@@ -356,11 +356,20 @@ pub fn cleanup_notify_disconnect(
 }
 
 /// Fire and release all remaining disconnect callbacks owned by `apt` in LIFO order.
-pub fn cleanup_uninitialize(
+pub fn cleanup_uninitialize_io(
     mut state: CombaseBState, apt: ApartmentId
-) needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     while disc_pop_apartment(mut state, apt) is .Some(p) {
         disc_invoke_on_disconnect(mut state, p.callback_va, p.context)
         com_release(mut state, p.callback_va)
+    }
+}
+
+/// Legacy `GuestIo.Direct` wrapper for `cleanup_uninitialize_io`.
+pub fn cleanup_uninitialize(
+    mut state: CombaseBState, apt: ApartmentId
+) needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        cleanup_uninitialize_io(mut state, apt)
     }
 }

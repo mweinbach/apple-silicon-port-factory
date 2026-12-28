@@ -16,7 +16,7 @@ priv fn query_observer(
     object_va: u64,
     iid: Guid,
     last_slot: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     match com_method_hr(object_va, 0u64) {
         .Ok(_) => {}
         .Err(hr) => return .Err(hr)
@@ -45,7 +45,7 @@ pub fn co_register_initialize_spy(
     mut state: CombaseCState,
     object_va: u64,
     cookie_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if object_va == 0u64 || cookie_va == 0u64 || !writable_range(cookie_va, 8u64) {
         return E_INVALIDARG
     }
@@ -79,7 +79,7 @@ pub fn co_register_initialize_spy(
         let _ = co_revoke_initialize_spy(mut state, cookie)
         return E_POINTER
     }
-    port_guest_mem.GuestMemSys.wr_u64(cookie_va, cookie)
+    gio_wr_u64(cookie_va, cookie)
     S_OK
 }
 
@@ -87,7 +87,7 @@ pub fn co_register_initialize_spy(
 pub fn co_revoke_initialize_spy(
     mut state: CombaseCState,
     cookie: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     let tid = CombaseCHost.current_thread_id()
     if ((cookie >> 32u64) & 0xFFFF_FFFFu64).to_u32() != tid { return E_INVALIDARG }
     let target_id = (cookie & 0xFFFF_FFFFu64).to_u32()
@@ -117,7 +117,7 @@ pub fn co_revoke_initialize_spy(
 pub fn lifecycle_clear_thread(
     mut state: CombaseCState,
     tid: u32,
-) needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     let .Some(list) = state.init_spies.remove(tid) else { return }
     for e in list {
         if e.object_va != 0u64 {
@@ -143,7 +143,7 @@ pub fn lifecycle_notify(
     flags: u32,
     refs: u32,
     initial_hr: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     let hr = initial_hr
     let apt = CombaseCHost.current_apartment()
     if slot == 4u64 && hr == S_FALSE && refs > 1u32 {
@@ -184,12 +184,12 @@ pub fn lifecycle_notify(
 
 /// Re-entrancy-safe `IInitializeSpy` notification releasing `CombaseCStateLease`
 /// across trace emission and guest spy callbacks.
-pub fn lifecycle_notify_unlocked(
+pub fn lifecycle_notify_unlocked_io(
     slot: u64,
     flags: u32,
     refs: u32,
     initial_hr: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease, win32_rt_base.GuestIo } {
     if slot < 3u64 || slot > 6u64 { return E_INVALIDARG }
     let hr = initial_hr
     let apt = CombaseCHost.current_apartment()
@@ -228,13 +228,25 @@ pub fn lifecycle_notify_unlocked(
     hr
 }
 
+/// Legacy `GuestIo.Direct` wrapper for `lifecycle_notify_unlocked_io`.
+pub fn lifecycle_notify_unlocked(
+    slot: u64,
+    flags: u32,
+    refs: u32,
+    initial_hr: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        lifecycle_notify_unlocked_io(slot, flags, refs, initial_hr)
+    }
+}
+
 /// `HRESULT WINAPI RoRegisterForApartmentShutdown(IApartmentShutdown *callbackObject, UINT64 *apartmentIdentifier, APARTMENT_SHUTDOWN_REGISTRATION_COOKIE *regCookie)`
 pub fn ro_register_for_apartment_shutdown(
     mut state: CombaseCState,
     object_va: u64,
     identifier_va: u64,
     cookie_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if object_va == 0u64
         || identifier_va == 0u64
         || cookie_va == 0u64
@@ -262,8 +274,8 @@ pub fn ro_register_for_apartment_shutdown(
         cookie: key
         callback_va
     })
-    port_guest_mem.GuestMemSys.wr_u64(identifier_va, apt.id)
-    port_guest_mem.GuestMemSys.wr_u64(cookie_va, key)
+    gio_wr_u64(identifier_va, apt.id)
+    gio_wr_u64(cookie_va, key)
     S_OK
 }
 
@@ -271,7 +283,7 @@ pub fn ro_register_for_apartment_shutdown(
 pub fn ro_unregister_for_apartment_shutdown(
     mut state: CombaseCState,
     cookie: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if cookie == 0u64 { return E_INVALIDARG }
     let apt = CombaseCHost.current_apartment()
     if apt.kind == .None { return CO_E_NOTINITIALIZED }
@@ -293,11 +305,11 @@ pub fn ro_unregister_for_apartment_shutdown(
 }
 
 /// Fire and release all `IApartmentShutdown::OnUninitialize` callbacks for an apartment (LIFO).
-pub fn lifecycle_uninitialize_apartment(
+pub fn lifecycle_uninitialize_apartment_io(
     mut state: CombaseCState,
     apt_kind: ApartmentKind,
     apt_id: u64,
-) needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if apt_kind == .None { return }
     let kept: Vec<ShutdownEntry> = []
     let retired: Vec<ShutdownEntry> = []
@@ -316,6 +328,17 @@ pub fn lifecycle_uninitialize_apartment(
         let args: [u64; 1] = [apt_id]
         let _ = com_call_raw(mut state, item.callback_va, 3u64, args)
         let _ = com_call_release(mut state, item.callback_va)
+    }
+}
+
+/// Legacy `GuestIo.Direct` wrapper for `lifecycle_uninitialize_apartment_io`.
+pub fn lifecycle_uninitialize_apartment(
+    mut state: CombaseCState,
+    apt_kind: ApartmentKind,
+    apt_id: u64,
+) needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        lifecycle_uninitialize_apartment_io(mut state, apt_kind, apt_id)
     }
 }
 

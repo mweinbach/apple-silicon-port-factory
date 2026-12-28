@@ -29,25 +29,25 @@ priv fn pfi_list_has_iid(
     state: CombaseBState,
     pfi_list_va: u64,
     want: Guid,
-) -> bool needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     for fi in 0u64..256u64 {
         let .Some(slot_va) = checked_add64(pfi_list_va, fi * 8u64) else { return false }
         if wire_check(state, slot_va, 8u64, false).is_err() { return false }
-        let pfi = port_guest_mem.GuestMemSys.rd_u64(slot_va)
+        let pfi = gio_rd_u64(slot_va)
         if pfi == 0u64 { return false }
         if wire_check(state, pfi, 44u64, false).is_err() { return false }
-        let proxies = port_guest_mem.GuestMemSys.rd_u64(pfi)
-        let stubs = port_guest_mem.GuestMemSys.rd_u64(pfi + 8u64)
-        let raw_count = port_guest_mem.GuestMemSys.rd_u16(pfi + 40u64).to_u64()
+        let proxies = gio_rd_u64(pfi)
+        let stubs = gio_rd_u64(pfi + 8u64)
+        let raw_count = gio_rd_u16(pfi + 40u64).to_u64()
         let count = if raw_count > 4096u64 { 4096u64 } else { raw_count }
         if proxies != 0u64 {
             for pi in 0u64..count {
                 let .Some(pv_ptr) = checked_add64(proxies, pi * 8u64) else { return false }
                 if wire_check(state, pv_ptr, 8u64, false).is_err() { break }
-                let pv = port_guest_mem.GuestMemSys.rd_u64(pv_ptr)
+                let pv = gio_rd_u64(pv_ptr)
                 if pv == 0u64 { break }
                 if wire_check(state, pv, 16u64, false).is_err() { continue }
-                let piid = port_guest_mem.GuestMemSys.rd_u64(pv + 8u64)
+                let piid = gio_rd_u64(pv + 8u64)
                 if piid != 0u64 && wire_check(state, piid, 16u64, false).is_ok() {
                     if guest_read_guid(piid) == .Some(want) { return true }
                 }
@@ -57,10 +57,10 @@ priv fn pfi_list_has_iid(
             for si in 0u64..count {
                 let .Some(sv_ptr) = checked_add64(stubs, si * 8u64) else { return false }
                 if wire_check(state, sv_ptr, 8u64, false).is_err() { break }
-                let sv = port_guest_mem.GuestMemSys.rd_u64(sv_ptr)
+                let sv = gio_rd_u64(sv_ptr)
                 if sv == 0u64 { break }
                 if wire_check(state, sv, 8u64, false).is_err() { continue }
-                let piid = port_guest_mem.GuestMemSys.rd_u64(sv)
+                let piid = gio_rd_u64(sv)
                 if piid != 0u64 && wire_check(state, piid, 16u64, false).is_ok() {
                     if guest_read_guid(piid) == .Some(want) { return true }
                 }
@@ -79,11 +79,11 @@ pub fn ndr_ole_dll_get_class_object(
     pfi_list_va: u64,
     pclsid_va: u64,
     psfb_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     if wire_check(state, ppv_va, 8u64, true).is_err() {
         return E_POINTER
     }
-    port_guest_mem.GuestMemSys.wr_u64(ppv_va, 0u64)
+    gio_wr_u64(ppv_va, 0u64)
     if wire_check(state, rclsid_va, 16u64, false).is_err()
         || wire_check(state, riid_va, 16u64, false).is_err()
         || wire_check(state, pfi_list_va, 8u64, false).is_err()
@@ -93,7 +93,7 @@ pub fn ndr_ole_dll_get_class_object(
         return E_INVALIDARG
     }
 
-    let existing_vtbl = port_guest_mem.GuestMemSys.rd_u64(psfb_va)
+    let existing_vtbl = gio_rd_u64(psfb_va)
     if existing_vtbl == 0u64 {
         return CombaseBHost.ndr_dll_get_class_object(
             rclsid_va, riid_va, ppv_va, pfi_list_va, pclsid_va, psfb_va
@@ -110,7 +110,7 @@ pub fn ndr_ole_dll_get_class_object(
         || CombaseBHost.ndr_find_interface(pfi_list_va, rclsid_va)
         || pfi_list_has_iid(state, pfi_list_va, rclsid)
     if !matched {
-        port_guest_mem.GuestMemSys.wr_u64(ppv_va, 0u64)
+        gio_wr_u64(ppv_va, 0u64)
         return CLASS_E_CLASSNOTAVAILABLE
     }
 
@@ -126,7 +126,7 @@ pub fn ndr_ole_dll_get_class_object(
         return E_POINTER
     }
     if hr < 0i32 {
-        port_guest_mem.GuestMemSys.wr_u64(ppv_va, 0u64)
+        gio_wr_u64(ppv_va, 0u64)
     }
     hr
 }
@@ -138,7 +138,7 @@ pub fn ndr_ext_stub_initialize(
     stub_msg_va: u64,
     stub_desc_va: u64,
     channel_va: u64,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     if wire_check(state, stub_msg_va, STUB_MESSAGE_MIN_SIZE, true).is_err()
         || wire_check(state, rpc_msg_va, RPC_MESSAGE_SIZE, false).is_err()
         || wire_check(state, stub_desc_va, STUB_DESC_MIN_SIZE, false).is_err()
@@ -147,8 +147,8 @@ pub fn ndr_ext_stub_initialize(
     {
         return .Err(RPC_X_BAD_STUB_DATA)
     }
-    let buf_start = port_guest_mem.GuestMemSys.rd_u64(rpc_msg_va + RPC_MESSAGE_BUFFER_OFFSET)
-    let buf_len = port_guest_mem.GuestMemSys.rd_u32(rpc_msg_va + RPC_MESSAGE_BUFFER_LENGTH_OFFSET).to_u64()
+    let buf_start = gio_rd_u64(rpc_msg_va + RPC_MESSAGE_BUFFER_OFFSET)
+    let buf_len = gio_rd_u32(rpc_msg_va + RPC_MESSAGE_BUFFER_LENGTH_OFFSET).to_u64()
     if checked_add64(buf_start, buf_len).is_none()
         || ranges_overlap(stub_msg_va, STUB_MESSAGE_MIN_SIZE, buf_start, buf_len)
         || (buf_len > 0u64 && wire_check(state, buf_start, buf_len, false).is_err())
@@ -158,9 +158,9 @@ pub fn ndr_ext_stub_initialize(
     if CombaseBHost.ndr_server_initialize(rpc_msg_va, stub_msg_va, stub_desc_va) is .Err(code) {
         return .Err(code)
     }
-    port_guest_mem.GuestMemSys.wr_u64(stub_msg_va + STUB_MESSAGE_CHANNEL_OFFSET, channel_va)
+    gio_wr_u64(stub_msg_va + STUB_MESSAGE_CHANNEL_OFFSET, channel_va)
 
-    let version = port_guest_mem.GuestMemSys.rd_u32(stub_desc_va + STUB_DESC_VERSION_OFFSET)
+    let version = gio_rd_u32(stub_desc_va + STUB_DESC_VERSION_OFFSET)
     if version > NDR_MAX_STUB_VERSION {
         return .Err(RPC_X_WRONG_STUB_VERSION)
     }
@@ -177,11 +177,11 @@ pub fn ndr_ext_stub_initialize(
 
 priv fn read_bounded_wide(
     state: CombaseBState, msg_va: u64, cch_max: u32
-) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     let units: Vec<u16> = Vec.new()
     if msg_va == 0u64 { return .Some(move units) }
     if wire_check(state, msg_va, 2u64, false).is_err() { return .None }
-    if port_guest_mem.GuestMemSys.rd_u16(msg_va) == 0u16 { return .Some(move units) }
+    if gio_rd_u16(msg_va) == 0u16 { return .Some(move units) }
     let limit = if cch_max == 0u32 {
         MAX_ORIGINATE_MESSAGE_CHARS
     } else {
@@ -191,7 +191,7 @@ priv fn read_bounded_wide(
     for i in 0u64..limit {
         let .Some(p) = checked_add64(msg_va, i * 2u64) else { return .None }
         if wire_check(state, p, 2u64, false).is_err() { return .None }
-        let ch = port_guest_mem.GuestMemSys.rd_u16(p)
+        let ch = gio_rd_u16(p)
         if ch == 0u16 { break }
         units.push(ch)
     }
@@ -200,13 +200,13 @@ priv fn read_bounded_wide(
 
 priv fn convert_guest_sid_units(
     state: CombaseBState, sid_va: u64
-) -> Result<Vec<u16>, bool> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> Result<Vec<u16>, bool> needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     if wire_check(state, sid_va, SID_HEADER_SIZE, false).is_err() {
         CombaseBHost.set_last_error(ERROR_INVALID_SID)
         return .Err(false)
     }
-    let revision = port_guest_mem.GuestMemSys.rd_u8(sid_va)
-    let sub_count = port_guest_mem.GuestMemSys.rd_u8(sid_va + 1u64).to_u64()
+    let revision = gio_rd_u8(sid_va)
+    let sub_count = gio_rd_u8(sid_va + 1u64).to_u64()
     if revision != 1u8 || sub_count > SID_MAX_SUB_AUTHORITIES {
         CombaseBHost.set_last_error(ERROR_INVALID_SID)
         return .Err(true)
@@ -217,21 +217,21 @@ priv fn convert_guest_sid_units(
         return .Err(false)
     }
     // Matches advapi32::ConvertSidToStringSidW: top 2 authority bytes must be 0.
-    let auth_hi = port_guest_mem.GuestMemSys.rd_u16(sid_va + 2u64)
+    let auth_hi = gio_rd_u16(sid_va + 2u64)
     if auth_hi != 0u16 {
         CombaseBHost.set_last_error(ERROR_INVALID_SID)
         return .Err(true)
     }
-    let b4 = port_guest_mem.GuestMemSys.rd_u8(sid_va + 4u64).to_u32()
-    let b5 = port_guest_mem.GuestMemSys.rd_u8(sid_va + 5u64).to_u32()
-    let b6 = port_guest_mem.GuestMemSys.rd_u8(sid_va + 6u64).to_u32()
-    let b7 = port_guest_mem.GuestMemSys.rd_u8(sid_va + 7u64).to_u32()
+    let b4 = gio_rd_u8(sid_va + 4u64).to_u32()
+    let b5 = gio_rd_u8(sid_va + 5u64).to_u32()
+    let b6 = gio_rd_u8(sid_va + 6u64).to_u32()
+    let b7 = gio_rd_u8(sid_va + 7u64).to_u32()
     let auth = (b4 << 24u32) | (b5 << 16u32) | (b6 << 8u32) | b7
     let text = std.text.with_capacity(32u64)
     text.push("S-1-")
     std.text.push_u64(mut text, auth.to_u64())
     for i in 0u64..sub_count {
-        let sub = port_guest_mem.GuestMemSys.rd_u32(sid_va + 8u64 + i * 4u64)
+        let sub = gio_rd_u32(sid_va + 8u64 + i * 4u64)
         std.text.push_byte(mut text, 45u8)
         std.text.push_u64(mut text, sub.to_u64())
     }
@@ -246,7 +246,7 @@ priv fn convert_guest_sid_units(
 /// `BOOL RoReportCapabilityCheckFailure(HRESULT error, UINT cchMax, PCWSTR msg, PSID sid)`.
 pub fn ro_report_capability_check_failure(
     state: CombaseBState, error: i32, cch_max: u32, msg_va: u64, sid_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     if sid_va == 0u64 {
         CombaseBHost.set_last_error(ERROR_INVALID_PARAMETER)
         return 0i32

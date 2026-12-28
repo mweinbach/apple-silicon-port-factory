@@ -19,7 +19,7 @@ priv const BINDING_INFINITE_TIMEOUT: u32 = 10u32
 // Bounded code-unit readers (never probe past the terminating NUL)
 // ---------------------------------------------------------------------------
 
-priv fn binding_bounded_u8(st: Rpcrt4BState, input_va: u64, maximum: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn binding_bounded_u8(st: Rpcrt4BState, input_va: u64, maximum: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let out: Vec<u8> = []
     if input_va == 0u64 { return .Ok(move out) }
     let limit = match known_heap_size(st, input_va) {
@@ -41,7 +41,7 @@ priv fn binding_bounded_u8(st: Rpcrt4BState, input_va: u64, maximum: u64) -> Res
     if limit < maximum { .Err(RPC_INVALID_ARG) } else { .Err(RPC_STRING_TOO_LONG) }
 }
 
-priv fn binding_bounded_u16(st: Rpcrt4BState, input_va: u64, maximum: u64) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn binding_bounded_u16(st: Rpcrt4BState, input_va: u64, maximum: u64) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let out: Vec<u16> = []
     if input_va == 0u64 { return .Ok(move out) }
     let limit = match known_heap_size(st, input_va) {
@@ -68,11 +68,11 @@ priv fn binding_bounded_u16(st: Rpcrt4BState, input_va: u64, maximum: u64) -> Re
     if limit < maximum { .Err(RPC_INVALID_ARG) } else { .Err(RPC_STRING_TOO_LONG) }
 }
 
-priv fn binding_component_u8(st: Rpcrt4BState, input_va: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn binding_component_u8(st: Rpcrt4BState, input_va: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     binding_bounded_u8(st, input_va, MAX_STRING)
 }
 
-priv fn binding_component_u16(st: Rpcrt4BState, input_va: u64) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn binding_component_u16(st: Rpcrt4BState, input_va: u64) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     binding_bounded_u16(st, input_va, MAX_STRING)
 }
 
@@ -240,7 +240,7 @@ priv fn u16_to_u8_vec(v: [u16]) -> Vec<u8> {
     out
 }
 
-priv fn read_raw_units(st: Rpcrt4BState, va: u64, wide: bool) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn read_raw_units(st: Rpcrt4BState, va: u64, wide: bool) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if wide {
         binding_component_u16(st, va)
     } else {
@@ -258,7 +258,7 @@ priv fn op_string_binding_compose(
     opt_va: u64,
     out_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 {
         if obj_va == 0u64 && proto_va == 0u64 && addr_va == 0u64 && ep_va == 0u64 && opt_va == 0u64 {
             return RPC_INVALID_ARG
@@ -285,7 +285,7 @@ priv fn op_string_binding_compose(
     }
 }
 
-priv fn alloc_binding_units(val: [u16], wide: bool) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn alloc_binding_units(val: [u16], wide: bool) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if wide {
         let need = (val.len() + 1u64) * 2u64
         let p = Rpcrt4BHost.heap_alloc(need, true)
@@ -316,7 +316,7 @@ priv fn op_string_binding_parse(
     out3: u64,
     out4: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let outs: [u64; 5] = [out0, out1, out2, out3, out4]
     for i in 0u64..5u64 {
         if outs[i] != 0u64 && !accessible(st, outs[i], 8u64, true) { return RPC_INVALID_ARG }
@@ -475,7 +475,7 @@ priv fn parse_descriptor(mut st: Rpcrt4BState, input: str) -> Result<BindingDesc
     })
 }
 
-priv fn publish_handle(out_va: u64, res: Result<u64, i32>) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn publish_handle(out_va: u64, res: Result<u64, i32>) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match res {
         .Ok(id) => {
             raw_wr_u64(out_va, id)
@@ -488,7 +488,7 @@ priv fn publish_handle(out_va: u64, res: Result<u64, i32>) -> i32 needs { port_g
     }
 }
 
-priv fn op_binding_from_string_a(mut st: Rpcrt4BState, s_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn op_binding_from_string_a(mut st: Rpcrt4BState, s_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if !accessible(st, out_va, 8u64, true) { return RPC_INVALID_ARG }
     let res: Result<u64, i32> = match binding_component_u8(st, s_va) {
         .Err(e) => .Err(e)
@@ -503,7 +503,7 @@ priv fn op_binding_from_string_a(mut st: Rpcrt4BState, s_va: u64, out_va: u64) -
     publish_handle(out_va, res)
 }
 
-priv fn op_binding_from_string_w(mut st: Rpcrt4BState, s_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn op_binding_from_string_w(mut st: Rpcrt4BState, s_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if !accessible(st, out_va, 8u64, true) { return RPC_INVALID_ARG }
     let res: Result<u64, i32> = match binding_component_u16(st, s_va) {
         .Err(e) => .Err(e)
@@ -518,7 +518,7 @@ priv fn op_binding_from_string_w(mut st: Rpcrt4BState, s_va: u64, out_va: u64) -
     publish_handle(out_va, res)
 }
 
-priv fn op_binding_copy(mut st: Rpcrt4BState, id: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn op_binding_copy(mut st: Rpcrt4BState, id: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if !accessible(st, out_va, 8u64, true) { return RPC_INVALID_ARG }
     let .Some(desc) = st.bindings.remove(id) else {
         raw_wr_u64(out_va, 0u64)
@@ -583,7 +583,7 @@ pub fn binding_discard(mut st: Rpcrt4BState, id: u64) -> bool needs { Rpcrt4BHos
     true
 }
 
-priv fn op_binding_free(mut st: Rpcrt4BState, slot_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn op_binding_free(mut st: Rpcrt4BState, slot_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if !accessible(st, slot_va, 8u64, true) || !accessible(st, slot_va, 8u64, false) { return RPC_INVALID_ARG }
     let id = raw_rd_u64(slot_va)
     if Rpcrt4BHost.is_binding_borrowed(id) { return RPC_INVALID_BINDING }
@@ -634,7 +634,7 @@ priv fn binding_render_static(st: Rpcrt4BState, id: u64, exclude_dynamic: bool) 
     }
 }
 
-priv fn op_binding_to_string(st: Rpcrt4BState, id: u64, out_va: u64, wide: bool, exclude_dynamic: bool) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn op_binding_to_string(st: Rpcrt4BState, id: u64, out_va: u64, wide: bool, exclude_dynamic: bool) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if !exclude_dynamic && out_va == 0u64 {
         return rpc_status_res(binding_validate(st, id))
     }
@@ -664,7 +664,7 @@ priv fn op_mgmt_set_com_timeout(mut st: Rpcrt4BState, id: u64, value: u32) -> i3
     RPC_OK
 }
 
-priv fn op_mgmt_inq_com_timeout(st: Rpcrt4BState, id: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn op_mgmt_inq_com_timeout(st: Rpcrt4BState, id: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if !accessible(st, out_va, 4u64, true) { return RPC_INVALID_ARG }
     let .Some(desc) = st.bindings.get_view(id) else { return RPC_INVALID_BINDING }
     raw_wr_u32(out_va, desc.com_timeout)
@@ -676,13 +676,13 @@ priv fn op_binding_set_option(st: Rpcrt4BState, id: u64, option: u32) -> i32 {
     if option == 13u32 { RPC_WRONG_KIND } else { RPC_CANNOT_SUPPORT }
 }
 
-priv fn op_binding_inq_option(st: Rpcrt4BState, id: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn op_binding_inq_option(st: Rpcrt4BState, id: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if !accessible(st, out_va, 8u64, true) { return RPC_INVALID_ARG }
     if binding_validate(st, id) is .Err(e) { return e }
     RPC_CANNOT_SUPPORT
 }
 
-priv fn op_binding_vector_free(mut st: Rpcrt4BState, slot_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn op_binding_vector_free(mut st: Rpcrt4BState, slot_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if !accessible(st, slot_va, 8u64, true) || !accessible(st, slot_va, 8u64, false) { return RPC_INVALID_ARG }
     let vec_va = raw_rd_u64(slot_va)
     if vec_va == 0u64 { return RPC_INVALID_ARG }
@@ -725,7 +725,7 @@ priv fn binding_object_uuid(st: Rpcrt4BState, id: u64) -> Result<[u8; 16], i32> 
     .Ok(desc.id)
 }
 
-priv fn op_binding_inq_object(st: Rpcrt4BState, id: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn op_binding_inq_object(st: Rpcrt4BState, id: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if !accessible(st, out_va, 16u64, true) { return RPC_INVALID_ARG }
     match binding_object_uuid(st, id) {
         .Ok(u) => {
@@ -736,7 +736,7 @@ priv fn op_binding_inq_object(st: Rpcrt4BState, id: u64, out_va: u64) -> i32 nee
     }
 }
 
-priv fn op_binding_set_object(mut st: Rpcrt4BState, id: u64, obj_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn op_binding_set_object(mut st: Rpcrt4BState, id: u64, obj_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let .Some(val) = uuid_read_inputs1(st, obj_va, 0u64) else { return RPC_INVALID_ARG }
     let .Some(desc) = st.bindings.remove(id) else { return RPC_INVALID_BINDING }
     if desc.server {
@@ -761,7 +761,7 @@ priv fn op_i_rpc_binding_set_async(mut st: Rpcrt4BState, id: u64, blocking_fn: u
     RPC_OK
 }
 
-priv fn op_binding_server_from_client(mut st: Rpcrt4BState, raw_id: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn op_binding_server_from_client(mut st: Rpcrt4BState, raw_id: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let id = current_or_explicit(raw_id)
     if !accessible(st, out_va, 8u64, true) { return RPC_INVALID_ARG }
     let .Some(desc) = st.bindings.remove(id) else {
@@ -789,7 +789,7 @@ priv fn op_binding_server_from_client(mut st: Rpcrt4BState, raw_id: u64, out_va:
     publish_handle(out_va, binding_insert(mut st, move copy))
 }
 
-priv fn op_ns_binding_set_entry(mut st: Rpcrt4BState, id: u64, syntax: u32, name_va: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn op_ns_binding_set_entry(mut st: Rpcrt4BState, id: u64, syntax: u32, name_va: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if syntax != 0u32 && syntax != 3u32 { return RPC_UNSUPPORTED_NAME_SYNTAX }
     let text = if wide {
         match binding_component_u16(st, name_va) {
@@ -812,7 +812,7 @@ priv fn op_ns_binding_set_entry(mut st: Rpcrt4BState, id: u64, syntax: u32, name
     RPC_OK
 }
 
-priv fn op_ns_binding_inq_entry(st: Rpcrt4BState, id: u64, syntax: u32, out_va: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn op_ns_binding_inq_entry(st: Rpcrt4BState, id: u64, syntax: u32, out_va: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if syntax != 0u32 && syntax != 3u32 { return RPC_UNSUPPORTED_NAME_SYNTAX }
     if !accessible(st, out_va, 8u64, true) { return RPC_INVALID_ARG }
     let .Some(desc) = st.bindings.get_view(id) else { return RPC_INVALID_BINDING }
@@ -882,7 +882,7 @@ pub fn binding_resolve_endpoint(mut st: Rpcrt4BState, id: u64, object: [u8; 16],
     .Ok(())
 }
 
-priv fn op_i_rpc_binding_inq_dynamic_ep(st: Rpcrt4BState, id: u64, out_va: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn op_i_rpc_binding_inq_dynamic_ep(st: Rpcrt4BState, id: u64, out_va: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if !accessible(st, out_va, 8u64, true) { return RPC_INVALID_ARG }
     let peer = match binding_peer(st, id) {
         .Ok(p) => move p
@@ -901,13 +901,13 @@ priv fn op_i_rpc_binding_inq_dynamic_ep(st: Rpcrt4BState, id: u64, out_va: u64, 
     }
 }
 
-priv fn op_i_rpc_binding_inq_security_context(st: Rpcrt4BState, id: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn op_i_rpc_binding_inq_security_context(st: Rpcrt4BState, id: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if !accessible(st, out_va, 8u64, true) { return RPC_INVALID_ARG }
     if binding_validate(st, id) is .Err(e) { return e }
     RPC_NO_CONTEXT_AVAILABLE
 }
 
-priv fn op_i_rpc_binding_inq_transport_type(st: Rpcrt4BState, id: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn op_i_rpc_binding_inq_transport_type(st: Rpcrt4BState, id: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if !accessible(st, out_va, 4u64, true) { return RPC_INVALID_ARG }
     if binding_validate(st, id) is .Err(e) { return e }
     raw_wr_u32(out_va, 4u32) // TRANSPORT_TYPE_LPC

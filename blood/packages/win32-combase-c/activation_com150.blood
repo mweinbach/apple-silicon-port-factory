@@ -37,7 +37,7 @@ priv fn retain_interface(
     mut state: CombaseCState,
     obj_va: u64,
     last_slot: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if obj_va == 0u64 { return .Err(E_INVALIDARG) }
     for i in 0u64..=last_slot {
         match com_method_hr(obj_va, i) {
@@ -54,7 +54,7 @@ priv fn retain_interface(
 pub fn co_register_activation_filter(
     mut state: CombaseCState,
     filter_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     let retained = match retain_interface(mut state, filter_va, 3u64) {
         .Ok(p) => p
         .Err(hr) => return hr
@@ -71,7 +71,7 @@ pub fn co_register_activation_filter(
 pub fn co_register_surrogate(
     mut state: CombaseCState,
     surrogate_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     let retained = match retain_interface(mut state, surrogate_va, 4u64) {
         .Ok(p) => p
         .Err(hr) => return hr
@@ -94,7 +94,7 @@ pub fn co_register_channel_hook(
     mut state: CombaseCState,
     ext_va: u64,
     hook_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if !readable_range(ext_va, 16u64) { return E_INVALIDARG }
     let id = guest_read_guid_raw(ext_va)
     let retained = match retain_interface(mut state, hook_va, 8u64) {
@@ -110,14 +110,14 @@ pub fn dll_debug_object_rpc_hook(
     mut state: CombaseCState,
     enable: i32,
     init_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     let next_dbg: u64 = 0u64
     if enable != WIN32_FALSE {
         if !readable_range(init_va, 32u64) { return WIN32_FALSE }
-        let object = port_guest_mem.GuestMemSys.rd_u64(init_va)
-        let psn = port_guest_mem.GuestMemSys.rd_u64(init_va + 8u64)
-        let reserved1 = port_guest_mem.GuestMemSys.rd_u64(init_va + 16u64)
-        let reserved2 = port_guest_mem.GuestMemSys.rd_u64(init_va + 24u64)
+        let object = gio_rd_u64(init_va)
+        let psn = gio_rd_u64(init_va + 8u64)
+        let reserved1 = gio_rd_u64(init_va + 16u64)
+        let reserved2 = gio_rd_u64(init_va + 24u64)
         if psn != 0u64 || reserved1 != 0u64 || reserved2 != 0u64 || object == 0u64 {
             return WIN32_FALSE
         }
@@ -135,11 +135,11 @@ pub fn dll_debug_object_rpc_hook(
 }
 
 /// Invoke the registered `IActivationFilter::HandleActivation` (slot 3) if set.
-pub fn activation_resolve(
+pub fn activation_resolve_io(
     mut state: CombaseCState,
     source: ActivationSource,
     original: Guid,
-) -> Result<Guid, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> Result<Guid, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     let filter_va = state.activation_filter
     if filter_va == 0u64 { return .Ok(original) }
     let target = match com_method_hr(filter_va, 3u64) {
@@ -177,6 +177,17 @@ pub fn activation_resolve(
     }
 }
 
+/// Legacy `GuestIo.Direct` wrapper for `activation_resolve_io`.
+pub fn activation_resolve(
+    mut state: CombaseCState,
+    source: ActivationSource,
+    original: Guid,
+) -> Result<Guid, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        activation_resolve_io(mut state, source, original)
+    }
+}
+
 /// Look up a registered class factory, asking the registered `ISurrogate`
 /// (`LoadDllServer`, slot 3) to load the in-process DLL server when configured.
 pub fn activation_registered_factory(
@@ -184,7 +195,7 @@ pub fn activation_registered_factory(
     clsid: Guid,
     context: u32,
     local: bool,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     let found = CombaseCHost.find_registered_class_object(clsid, context)
     if found != 0u64 || !local || (context & CLSCTX_LOCAL_SERVER) == 0u32 {
         return .Ok(found)
@@ -217,11 +228,11 @@ pub fn activation_registered_factory(
 
 /// Re-entrancy-safe `activation_registered_factory` releasing `CombaseCStateLease`
 /// across `ISurrogate::LoadDllServer` so the surrogate can call `CoRegisterClassObject`.
-pub fn activation_registered_factory_unlocked(
+pub fn activation_registered_factory_unlocked_io(
     clsid: Guid,
     context: u32,
     local: bool,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease, win32_rt_base.GuestIo } {
     let found = CombaseCHost.find_registered_class_object(clsid, context)
     if found != 0u64 || !local || (context & CLSCTX_LOCAL_SERVER) == 0u32 {
         return .Ok(found)
@@ -264,6 +275,17 @@ pub fn activation_registered_factory_unlocked(
     if hr < 0i32 { return .Err(hr) }
     let after = CombaseCHost.find_registered_class_object(clsid, context)
     if after == 0u64 { .Err(REGDB_E_CLASSNOTREG) } else { .Ok(after) }
+}
+
+/// Legacy `GuestIo.Direct` wrapper for `activation_registered_factory_unlocked_io`.
+pub fn activation_registered_factory_unlocked(
+    clsid: Guid,
+    context: u32,
+    local: bool,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        activation_registered_factory_unlocked_io(clsid, context, local)
+    }
 }
 
 /// Number of currently registered `IChannelHook` entries (for wiring/diagnostics).

@@ -44,28 +44,29 @@ priv fn new_apt_call_ctrl(apt_kind: ApartmentKind, apt_id: u64) -> AptCallCtrlEn
 }
 
 priv fn write_ctrl_mirror(ctrl: AptCallCtrlEntry) -> bool needs {
-    port_guest_mem.GuestMemSys, CombaseCHost
+    port_guest_mem.GuestMemSys, CombaseCHost,
+    win32_rt_base.GuestIo
 } {
     if ctrl.retired || ctrl.mirror_va == 0u64 || !writable_range(ctrl.mirror_va, APT_CALL_CTRL_SIZE) {
         return false
     }
     let p = ctrl.mirror_va
-    port_guest_mem.GuestMemSys.wr_u32(p, if ctrl.in_msg_filter { 1u32 } else { 0u32 })
-    port_guest_mem.GuestMemSys.wr_u32(p + 0x04u64, 0u32)
-    port_guest_mem.GuestMemSys.wr_u64(p + 0x08u64, 0u64) // Never expose host pointers
-    port_guest_mem.GuestMemSys.wr_u64(p + 0x10u64, ctrl.range0.hwnd)
-    port_guest_mem.GuestMemSys.wr_u32(p + 0x18u64, ctrl.range0.first_msg)
-    port_guest_mem.GuestMemSys.wr_u32(p + 0x1Cu64, ctrl.range0.last_msg)
-    port_guest_mem.GuestMemSys.wr_u64(p + 0x20u64, ctrl.range1.hwnd)
-    port_guest_mem.GuestMemSys.wr_u32(p + 0x28u64, ctrl.range1.first_msg)
-    port_guest_mem.GuestMemSys.wr_u32(p + 0x2Cu64, ctrl.range1.last_msg)
+    gio_wr_u32(p, if ctrl.in_msg_filter { 1u32 } else { 0u32 })
+    gio_wr_u32(p + 0x04u64, 0u32)
+    gio_wr_u64(p + 0x08u64, 0u64) // Never expose host pointers
+    gio_wr_u64(p + 0x10u64, ctrl.range0.hwnd)
+    gio_wr_u32(p + 0x18u64, ctrl.range0.first_msg)
+    gio_wr_u32(p + 0x1Cu64, ctrl.range0.last_msg)
+    gio_wr_u64(p + 0x20u64, ctrl.range1.hwnd)
+    gio_wr_u32(p + 0x28u64, ctrl.range1.first_msg)
+    gio_wr_u32(p + 0x2Cu64, ctrl.range1.last_msg)
     true
 }
 
 priv fn ensure_ctrl_mirror(
     mut state: CombaseCState,
     mut ctrl: AptCallCtrlEntry,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if ctrl.retired { return .Err(E_UNEXPECTED) }
     if ctrl.mirror_va != 0u64 {
         if write_ctrl_mirror(ctrl) { return .Ok(ctrl.mirror_va) }
@@ -110,7 +111,7 @@ priv fn acquire_ctrl_for_sta(
     mut state: CombaseCState,
     tid: u32,
     apt_id: u64,
-) needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     let existing = state.call_ctrls.remove(tid)
     let ctrl = match existing {
         .Some(c) => {
@@ -135,7 +136,7 @@ priv fn ctrl_set_in_msg_filter(
     mut state: CombaseCState,
     tid: u32,
     active: bool,
-) -> bool needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     let .Some(ctrl) = state.call_ctrls.remove(tid) else { return false }
     let prev = ctrl.in_msg_filter
     let updated = ctrl
@@ -316,7 +317,7 @@ priv fn active_modal_loop_for_incoming(
 /// `HRESULT WINAPI InternalSetAptCallCtrlOnTlsIfRequired(void)`
 pub fn internal_set_apt_call_ctrl_on_tls_if_required(
     mut state: CombaseCState,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     let apt_id = match require_classic_sta_for_ctrl() {
         .Ok(id) => id
         .Err(hr) => return hr
@@ -425,11 +426,11 @@ pub fn wait_cleanup_tls(mut state: CombaseCState, tid: u32) needs {
 }
 
 /// Clean up `InternalSTAInvoke`, `CAptCallCtrl`, and `IMessageFilter` on apartment exit.
-pub fn wait_uninitialize(
+pub fn wait_uninitialize_io(
     mut state: CombaseCState,
     apt_kind: ApartmentKind,
     apt_id: u64,
-) needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     sta_uninitialize(mut state, apt_kind, apt_id)
     let tid = CombaseCHost.current_thread_id()
     if state.call_ctrls.remove(tid) is .Some(ctrl) {
@@ -450,13 +451,24 @@ pub fn wait_uninitialize(
     }
 }
 
+/// Legacy `GuestIo.Direct` wrapper for `wait_uninitialize_io`.
+pub fn wait_uninitialize(
+    mut state: CombaseCState,
+    apt_kind: ApartmentKind,
+    apt_id: u64,
+) needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        wait_uninitialize_io(mut state, apt_kind, apt_id)
+    }
+}
+
 /// Push a `SendReceive` modal loop frame for `win32_combase_core!InternalCMLSendReceive`.
 /// Returns the opaque modal loop token to pass back to `wait_leave_send_receive`.
-pub fn wait_enter_send_receive(
+pub fn wait_enter_send_receive_io(
     mut state: CombaseCState,
     apt_id: u64,
     wake_mask: u32,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     let tid = CombaseCHost.current_thread_id()
     acquire_ctrl_for_sta(mut state, tid, apt_id)
     let valid_mask = QS_ALLINPUT | QS_ALLPOSTMESSAGE
@@ -492,6 +504,17 @@ pub fn wait_enter_send_receive(
     .Ok(token)
 }
 
+/// Legacy `GuestIo.Direct` wrapper for `wait_enter_send_receive_io`.
+pub fn wait_enter_send_receive(
+    mut state: CombaseCState,
+    apt_id: u64,
+    wake_mask: u32,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        wait_enter_send_receive_io(mut state, apt_id, wake_mask)
+    }
+}
+
 /// Pop a `SendReceive` modal loop frame and re-post any deferred `WM_QUIT`.
 pub fn wait_leave_send_receive(mut state: CombaseCState, token: u64) needs { CombaseCHost } {
     let tid = CombaseCHost.current_thread_id()
@@ -516,7 +539,7 @@ pub fn co_register_message_filter(
     mut state: CombaseCState,
     filter_va: u64,
     previous_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     let apt = CombaseCHost.current_apartment()
     if apt.kind != .Sta || apt.closing { return CO_E_NOT_SUPPORTED }
     let has_prev = previous_va != 0u64
@@ -553,7 +576,7 @@ pub fn co_register_message_filter(
             if retained != 0u64 { let _ = com_call_release(mut state, retained) }
             return E_POINTER
         }
-        port_guest_mem.GuestMemSys.wr_u64(previous_va, old_ptr)
+        gio_wr_u64(previous_va, old_ptr)
     }
     if retained != 0u64 {
         state.msg_filters.insert(tid, MsgFilterEntry { apt_kind: .Sta, apt_id: apt.id, filter_va: retained })
@@ -572,7 +595,7 @@ priv fn notify_message_filter(
     apt_id: u64,
     elapsed_ms: u32,
     nested: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     let .Some(entry) = state.msg_filters.get_cloned(tid) else { return S_OK }
     if entry.apt_kind != .Sta || entry.apt_id != apt_id || entry.filter_va == 0u64 {
         return S_OK
@@ -605,7 +628,7 @@ priv fn pump_modal_messages(
     mut state: CombaseCState,
     tid: u32,
     token: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     let remove_flags = PM_REMOVE | PM_NOYIELD
     let paint_flags = remove_flags | ((QS_PAINT | QS_SENDMESSAGE) << 16u32)
     let msg_va = priv_alloc_zero(mut state, WIN64_MSG_SIZE)
@@ -639,9 +662,9 @@ priv fn pump_modal_messages(
             full_batch = false
             break
         }
-        let hwnd = port_guest_mem.GuestMemSys.rd_u64(msg_va)
-        let message = port_guest_mem.GuestMemSys.rd_u32(msg_va + 8u64)
-        let wparam = port_guest_mem.GuestMemSys.rd_u64(msg_va + 16u64)
+        let hwnd = gio_rd_u64(msg_va)
+        let message = gio_rd_u32(msg_va + 8u64)
+        let wparam = gio_rd_u64(msg_va + 16u64)
         if message == WM_QUIT {
             let u = f
             u.has_quit = true
@@ -668,7 +691,7 @@ priv fn modal_handle_wake_for_msg(
     mut state: CombaseCState,
     tid: u32,
     token: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     let .Some(f) = ctrl_get_frame(state, tid, token) else { return false }
     let decision = if ctrl_is_in_msg_filter(state, tid) {
         S_OK
@@ -693,13 +716,13 @@ priv fn finish_wait(
     result: u32,
     index_va: u64,
     index_gen: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if result == WAIT_TIMEOUT { return RPC_S_CALLPENDING }
     if result == WAIT_FAILED {
         return win32_hr(CombaseCHost.last_error())
     }
     if span_live(index_va, 4u64, true, index_gen) {
-        port_guest_mem.GuestMemSys.wr_u32(index_va, result)
+        gio_wr_u32(index_va, result)
         S_OK
     } else {
         E_POINTER
@@ -714,7 +737,7 @@ pub fn co_wait_for_multiple_objects(
     count: u32,
     handles_va: u64,
     index_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if (flags & (3u32 ^ 0xFFFF_FFFFu32)) != 0u32 || count > 56u32 {
         return E_INVALIDARG
     }
@@ -729,11 +752,11 @@ pub fn co_wait_for_multiple_handles(
     count: u32,
     handles_va: u64,
     index_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if index_va == 0u64 { return E_INVALIDARG }
     if !writable_range(index_va, 4u64) { return E_POINTER }
     let index_gen = CombaseCHost.span_generation(index_va, 4u64)
-    port_guest_mem.GuestMemSys.wr_u32(index_va, 0u32)
+    gio_wr_u32(index_va, 0u32)
     if handles_va == 0u64 { return E_INVALIDARG }
     if count == 0u32 { return RPC_E_NO_SYNC }
     if count > 64u32 { return E_INVALIDARG }
@@ -741,7 +764,7 @@ pub fn co_wait_for_multiple_handles(
     if !readable_range(handles_va, n * 8u64) { return E_POINTER }
     let handles: Vec<u64> = Vec.with_capacity(n)
     for i in 0u64..n {
-        handles.push(port_guest_mem.GuestMemSys.rd_u64(handles_va + i * 8u64))
+        handles.push(gio_rd_u64(handles_va + i * 8u64))
     }
     let wait_all = (flags & COWAIT_WAITALL) != 0u32
     let alertable = (flags & COWAIT_ALERTABLE) != 0u32
@@ -840,7 +863,7 @@ pub fn co_wait_for_multiple_handles(
 /// `HRESULT WINAPI InternalOleModalLoopBlockFn(void)`
 pub fn internal_ole_modal_loop_block_fn(
     mut state: CombaseCState,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     let apt = CombaseCHost.current_apartment()
     if apt.kind != .Sta { return E_UNEXPECTED }
     let tid = CombaseCHost.current_thread_id()

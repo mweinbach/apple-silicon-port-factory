@@ -215,23 +215,23 @@ priv fn batch_finish(b: RegBatch) -> Result<(), i32> needs { Rpcrt4BHost } {
     .Ok(())
 }
 
-priv fn reg_rd_u64(st: Rpcrt4BState, base: u64, off: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn reg_rd_u64(st: Rpcrt4BState, base: u64, off: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     match ndr_rd_u64(st, base, off) { .Ok(v) => .Ok(v), .Err(_) => .Err(win32_abi_core.E_POINTER) }
 }
 
-priv fn reg_rd_u32(st: Rpcrt4BState, base: u64, off: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn reg_rd_u32(st: Rpcrt4BState, base: u64, off: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     match ndr_rd_u32(st, base, off) { .Ok(v) => .Ok(v), .Err(_) => .Err(win32_abi_core.E_POINTER) }
 }
 
-priv fn reg_rd_u16(st: Rpcrt4BState, base: u64, off: u64) -> Result<u16, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn reg_rd_u16(st: Rpcrt4BState, base: u64, off: u64) -> Result<u16, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     match ndr_rd_u16(st, base, off) { .Ok(v) => .Ok(v), .Err(_) => .Err(win32_abi_core.E_POINTER) }
 }
 
-priv fn reg_rd_uuid(st: Rpcrt4BState, base: u64, off: u64) -> Result<[u8; 16], i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn reg_rd_uuid(st: Rpcrt4BState, base: u64, off: u64) -> Result<[u8; 16], i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     match ndr_rd_uuid(st, base, off) { .Ok(v) => .Ok(v), .Err(_) => .Err(win32_abi_core.E_POINTER) }
 }
 
-priv fn reg_read_metadata(st: Rpcrt4BState, files_va: u64, clsid_va: u64) -> Result<([u8; 16], Vec<RegInterface>), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn reg_read_metadata(st: Rpcrt4BState, files_va: u64, clsid_va: u64) -> Result<([u8; 16], Vec<RegInterface>), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let has_class = clsid_va != 0u64
     let class_id = if has_class { reg_rd_uuid(st, clsid_va, 0u64)? } else { NIL_UUID }
     let ifaces: Vec<RegInterface> = []
@@ -302,7 +302,7 @@ priv fn reg_read_metadata(st: Rpcrt4BState, files_va: u64, clsid_va: u64) -> Res
     .Ok((class_id, move ifaces))
 }
 
-priv fn op_ndr_dll_register_proxy(st: Rpcrt4BState, module: u64, files_va: u64, clsid_va: u64, remove: bool) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn op_ndr_dll_register_proxy(st: Rpcrt4BState, module: u64, files_va: u64, clsid_va: u64, remove: bool) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if module == 0u64 { return win32_abi_core.E_HANDLE }
     let .Some(path) = Rpcrt4BHost.module_path(module) else { return win32_abi_core.E_HANDLE }
     if path.is_empty() || path.len() > MAX_STRING { return win32_abi_core.E_HANDLE }

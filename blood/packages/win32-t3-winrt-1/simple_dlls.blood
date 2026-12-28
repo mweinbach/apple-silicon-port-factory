@@ -19,7 +19,7 @@ priv fn append_event_opt(
     move list: Vec<EventEntry>,
     handler: u64,
     tok_out: u64,
-) -> (Vec<EventEntry>, i32) needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+) -> (Vec<EventEntry>, i32) needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(tok_out, 8u64, true) {
         return (move list, E_POINTER)
     }
@@ -37,7 +37,7 @@ pub fn append_event_req(
     move list: Vec<EventEntry>,
     handler: u64,
     tok_out: u64,
-) -> (Vec<EventEntry>, i32) needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+) -> (Vec<EventEntry>, i32) needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(tok_out, 8u64, true) {
         return (move list, E_POINTER)
     }
@@ -55,7 +55,7 @@ pub fn append_event_req(
 // 1. `dataexchange.dll` (`CoreDragDropManager`)
 // ---------------------------------------------------------------------------
 
-pub fn dx_add_target(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn dx_add_target(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.r8, 8u64, true) { return ret_i32(E_POINTER) }
     let base = resolve_obj_base(st, a.rcx, OKIND_DX_MANAGER)
     if base == 0u64 { return ret_i32(E_INVALIDARG) }
@@ -65,7 +65,7 @@ pub fn dx_add_target(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_gues
     ret_i32(hr)
 }
 
-pub fn dx_rem_target(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn dx_rem_target(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_DX_MANAGER)
     if base == 0u64 { return ret_i32(E_INVALIDARG) }
     let .Some(d) = st.dx_managers.remove(base) else { return ret_i32(E_INVALIDARG) }
@@ -77,7 +77,7 @@ pub fn dx_rem_target(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_gues
     ret_i32(S_OK)
 }
 
-pub fn dx_get_conc(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn dx_get_conc(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 1u64, true) { return ret_i32(E_POINTER) }
     let base = resolve_obj_base(st, a.rcx, OKIND_DX_MANAGER)
     let .Some(d) = st.dx_managers.get_view(base) else { return ret_i32(E_INVALIDARG) }
@@ -96,7 +96,7 @@ pub fn dx_put_conc(mut st: Winrt1State, a: Win64Args) -> u64 {
     ret_i32(S_OK)
 }
 
-pub fn dx_get_for_window(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn dx_get_for_window(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let ppv = a.r9
     if !accessible_bytes(ppv, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(ppv, 0u64)
@@ -125,7 +125,7 @@ pub fn dx_dll_can_unload_now(st: Winrt1State) -> u64 {
 pub fn dx_dll_get_activation_factory(
     mut st: Winrt1State,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let out = a.rdx
     if !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(out, 0u64)
@@ -143,7 +143,7 @@ pub fn dx_dll_get_activation_factory(
 // 2. `geolocation.dll` (`Geolocator`, `@1..@3`)
 // ---------------------------------------------------------------------------
 
-pub fn geo_wr_resolve(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn geo_wr_resolve(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let out = a.r8
     if !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(out, 0u64)
@@ -164,7 +164,7 @@ pub fn geo_wr_resolve(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_gue
     ret_i32(hr)
 }
 
-pub fn geo_get_acc(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn geo_get_acc(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
     let base = resolve_obj_base(st, a.rcx, OKIND_GEOLOCATOR)
     let .Some(g) = st.geolocators.get_view(base) else { return ret_i32(E_INVALIDARG) }
@@ -185,7 +185,7 @@ pub fn geo_put_acc(mut st: Winrt1State, a: Win64Args) -> u64 {
     ret_i32(S_OK)
 }
 
-pub fn geo_get_thresh(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn geo_get_thresh(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
     let base = resolve_obj_base(st, a.rcx, OKIND_GEOLOCATOR)
     let .Some(g) = st.geolocators.get_view(base) else { return ret_i32(E_INVALIDARG) }
@@ -206,7 +206,7 @@ pub fn geo_put_thresh(mut st: Winrt1State, a: Win64Args) -> u64 {
     ret_i32(S_OK)
 }
 
-pub fn geo_get_interval(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn geo_get_interval(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
     let base = resolve_obj_base(st, a.rcx, OKIND_GEOLOCATOR)
     let .Some(g) = st.geolocators.get_view(base) else { return ret_i32(E_INVALIDARG) }
@@ -222,14 +222,14 @@ pub fn geo_put_interval(mut st: Winrt1State, a: Win64Args) -> u64 {
     ret_i32(S_OK)
 }
 
-pub fn geo_get_status(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn geo_get_status(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
     if a.rcx == 0u64 { return ret_i32(E_INVALIDARG) }
     wr_i32(a.rdx, POSITION_STATUS_NOT_AVAILABLE)
     ret_i32(S_OK)
 }
 
-pub fn geo_add_pos(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn geo_add_pos(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_GEOLOCATOR)
     if base == 0u64 { return ret_i32(E_INVALIDARG) }
     let .Some(g) = st.geolocators.remove(base) else { return ret_i32(E_INVALIDARG) }
@@ -239,7 +239,7 @@ pub fn geo_add_pos(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_
     ret_i32(hr)
 }
 
-pub fn geo_rem_pos(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn geo_rem_pos(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_GEOLOCATOR)
     let .Some(g) = st.geolocators.remove(base) else { return ret_i32(E_INVALIDARG) }
     let (next, removed) = event_list_remove(move g.pos_handlers, a.rdx.cast_signed())
@@ -249,7 +249,7 @@ pub fn geo_rem_pos(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_
     ret_i32(S_OK)
 }
 
-pub fn geo_add_stat(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn geo_add_stat(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_GEOLOCATOR)
     if base == 0u64 { return ret_i32(E_INVALIDARG) }
     let .Some(g) = st.geolocators.remove(base) else { return ret_i32(E_INVALIDARG) }
@@ -259,7 +259,7 @@ pub fn geo_add_stat(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest
     ret_i32(hr)
 }
 
-pub fn geo_rem_stat(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn geo_rem_stat(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_GEOLOCATOR)
     let .Some(g) = st.geolocators.remove(base) else { return ret_i32(E_INVALIDARG) }
     let (next, removed) = event_list_remove(move g.status_handlers, a.rdx.cast_signed())
@@ -269,7 +269,7 @@ pub fn geo_rem_stat(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest
     ret_i32(S_OK)
 }
 
-pub fn geo_get_weak_ref(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn geo_get_weak_ref(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(a.rdx, 0u64)
     let base = resolve_obj_base(st, a.rcx, OKIND_GEOLOCATOR)
@@ -280,7 +280,7 @@ pub fn geo_get_weak_ref(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_g
     ret_i32(S_OK)
 }
 
-pub fn geo_activate(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn geo_activate(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(a.rdx, 0u64)
     let wr = alloc_obj(mut st, OKIND_GEO_WEAK_REF, [VT_GEO_WR])
@@ -310,7 +310,7 @@ pub fn geo_dll_can_unload_now(st: Winrt1State) -> u64 {
 pub fn geo_dll_get_activation_factory(
     mut st: Winrt1State,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let out = a.rdx
     if !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(out, 0u64)
@@ -327,14 +327,14 @@ pub fn geo_dll_get_activation_factory(
 // 3. `windows_gaming_ui_gamebar.dll` (`GameBar`)
 // ---------------------------------------------------------------------------
 
-pub fn gb_add_vis(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn gb_add_vis(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let list = std.mem.take(mut st.gb_vis_handlers)
     let (next, hr) = append_event_req(mut st, move list, a.rdx, a.r8)
     st.gb_vis_handlers = move next
     ret_i32(hr)
 }
 
-pub fn gb_rem_vis(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn gb_rem_vis(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let list = std.mem.take(mut st.gb_vis_handlers)
     let (next, removed) = event_list_remove(move list, a.rdx.cast_signed())
     st.gb_vis_handlers = move next
@@ -342,14 +342,14 @@ pub fn gb_rem_vis(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_m
     ret_i32(S_OK)
 }
 
-pub fn gb_add_inp(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn gb_add_inp(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let list = std.mem.take(mut st.gb_inp_handlers)
     let (next, hr) = append_event_req(mut st, move list, a.rdx, a.r8)
     st.gb_inp_handlers = move next
     ret_i32(hr)
 }
 
-pub fn gb_rem_inp(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn gb_rem_inp(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let list = std.mem.take(mut st.gb_inp_handlers)
     let (next, removed) = event_list_remove(move list, a.rdx.cast_signed())
     st.gb_inp_handlers = move next
@@ -360,7 +360,7 @@ pub fn gb_rem_inp(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_m
 pub fn gb_dll_get_activation_factory(
     mut st: Winrt1State,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let out = a.rdx
     if !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(out, 0u64)
@@ -377,7 +377,7 @@ pub fn gb_dll_get_activation_factory(
 // 4. `windows_media.dll` (`ClosedCaptionProperties`, `MediaTranscoder`)
 // ---------------------------------------------------------------------------
 
-priv fn write_ui_color(out: u64, ca: u8, r: u8, g: u8, b: u8) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+priv fn write_ui_color(out: u64, ca: u8, r: u8, g: u8, b: u8) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(out, 4u64, true) { return ret_i32(E_POINTER) }
     wr_u8(out + 0u64, ca)
     wr_u8(out + 1u64, r)
@@ -386,15 +386,15 @@ priv fn write_ui_color(out: u64, ca: u8, r: u8, g: u8, b: u8) -> u64 needs { por
     ret_i32(S_OK)
 }
 
-pub fn cc_font_color(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn cc_font_color(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     write_ui_color(a.rdx, 255u8, 255u8, 255u8, 255u8)
 }
 
-pub fn cc_bg_color(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn cc_bg_color(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     write_ui_color(a.rdx, 255u8, 0u8, 0u8, 0u8)
 }
 
-pub fn cc_region_color(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn cc_region_color(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     write_ui_color(a.rdx, 0u8, 0u8, 0u8, 0u8)
 }
 
@@ -406,7 +406,7 @@ pub fn mt_put_trim_start(mut st: Winrt1State, a: Win64Args) -> u64 {
     ret_i32(S_OK)
 }
 
-pub fn mt_get_trim_start(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn mt_get_trim_start(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
     let base = resolve_obj_base(st, a.rcx, OKIND_MEDIA_TRANSCODER)
     let .Some(m) = st.transcoders.get_view(base) else { return ret_i32(E_INVALIDARG) }
@@ -422,7 +422,7 @@ pub fn mt_put_trim_stop(mut st: Winrt1State, a: Win64Args) -> u64 {
     ret_i32(S_OK)
 }
 
-pub fn mt_get_trim_stop(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn mt_get_trim_stop(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
     let base = resolve_obj_base(st, a.rcx, OKIND_MEDIA_TRANSCODER)
     let .Some(m) = st.transcoders.get_view(base) else { return ret_i32(E_INVALIDARG) }
@@ -438,7 +438,7 @@ pub fn mt_put_reencode(mut st: Winrt1State, a: Win64Args) -> u64 {
     ret_i32(S_OK)
 }
 
-pub fn mt_get_reencode(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn mt_get_reencode(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 1u64, true) { return ret_i32(E_POINTER) }
     let base = resolve_obj_base(st, a.rcx, OKIND_MEDIA_TRANSCODER)
     let .Some(m) = st.transcoders.get_view(base) else { return ret_i32(E_INVALIDARG) }
@@ -454,7 +454,7 @@ pub fn mt_put_hw_accel(mut st: Winrt1State, a: Win64Args) -> u64 {
     ret_i32(S_OK)
 }
 
-pub fn mt_get_hw_accel(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn mt_get_hw_accel(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 1u64, true) { return ret_i32(E_POINTER) }
     let base = resolve_obj_base(st, a.rcx, OKIND_MEDIA_TRANSCODER)
     let .Some(m) = st.transcoders.get_view(base) else { return ret_i32(E_INVALIDARG) }
@@ -462,7 +462,7 @@ pub fn mt_get_hw_accel(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_
     ret_i32(S_OK)
 }
 
-pub fn mt_add_audio_fx(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn mt_add_audio_fx(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let s = hstring_to_str(a.rdx)
     if s.is_empty() { return ret_i32(E_INVALIDARG) }
     let base = resolve_obj_base(st, a.rcx, OKIND_MEDIA_TRANSCODER)
@@ -472,7 +472,7 @@ pub fn mt_add_audio_fx(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_gu
     ret_i32(S_OK)
 }
 
-pub fn mt_add_video_fx(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn mt_add_video_fx(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let s = hstring_to_str(a.rdx)
     if s.is_empty() { return ret_i32(E_INVALIDARG) }
     let base = resolve_obj_base(st, a.rcx, OKIND_MEDIA_TRANSCODER)
@@ -499,7 +499,7 @@ pub fn mt_put_algo(mut st: Winrt1State, a: Win64Args) -> u64 {
     ret_i32(S_OK)
 }
 
-pub fn mt_get_algo(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn mt_get_algo(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
     let base = resolve_obj_base(st, a.rcx, OKIND_MEDIA_TRANSCODER)
     let .Some(m) = st.transcoders.get_view(base) else { return ret_i32(E_INVALIDARG) }
@@ -507,7 +507,7 @@ pub fn mt_get_algo(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.
     ret_i32(S_OK)
 }
 
-pub fn mt_activate(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn mt_activate(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
     let obj = alloc_obj(mut st, OKIND_MEDIA_TRANSCODER, [VT_MT1, VT_MT2])
     if obj == 0u64 {
@@ -534,7 +534,7 @@ pub fn media_dll_can_unload_now(st: Winrt1State) -> u64 {
 pub fn media_dll_get_activation_factory(
     mut st: Winrt1State,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let out = a.rdx
     if !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(out, 0u64)
@@ -558,7 +558,7 @@ pub fn media_dll_get_activation_factory(
 // 5. `windows_security_credentials_ui_userconsentverifier.dll`
 // ---------------------------------------------------------------------------
 
-pub fn ucv_check_avail(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn ucv_check_avail(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
     let op = create_completed_async_u32(
         mut st,
@@ -574,7 +574,7 @@ pub fn ucv_check_avail(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_gu
     ret_i32(S_OK)
 }
 
-pub fn ucv_req_verify(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn ucv_req_verify(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.r8, 8u64, true) { return ret_i32(E_POINTER) }
     let op = create_completed_async_u32(
         mut st,
@@ -597,7 +597,7 @@ pub fn ucv_dll_can_unload_now(st: Winrt1State) -> u64 {
 pub fn ucv_dll_get_activation_factory(
     mut st: Winrt1State,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let out = a.rdx
     if !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(out, 0u64)
@@ -615,7 +615,7 @@ pub fn ucv_dll_get_activation_factory(
 // 6. `wpnapps.dll` (`ToastNotificationManager`, `ToastNotification`)
 // ---------------------------------------------------------------------------
 
-pub fn tn_get_setting(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn tn_get_setting(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
     if a.rcx == 0u64 { return ret_i32(E_INVALIDARG) }
     wr_i32(a.rdx, NOTIFICATION_SETTING_DISABLED_FOR_APPLICATION)
@@ -625,7 +625,7 @@ pub fn tn_get_setting(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, W
 pub fn tm_create_notifier_id(
     mut st: Winrt1State,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let out = a.r8
     if a.rcx == 0u64 {
         wr_null_out(out)
@@ -643,7 +643,7 @@ pub fn tm_create_notifier_id(
     ret_i32(S_OK)
 }
 
-pub fn tm_get_history(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn tm_get_history(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let out = a.rdx
     if a.rcx == 0u64 {
         wr_null_out(out)
@@ -666,7 +666,7 @@ pub fn wpn_dll_can_unload_now(st: Winrt1State) -> u64 {
 pub fn wpn_dll_get_activation_factory(
     mut st: Winrt1State,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let out = a.rdx
     if !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(out, 0u64)

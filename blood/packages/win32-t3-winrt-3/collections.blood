@@ -69,7 +69,7 @@ priv fn alloc_hs_vec_data(mut st: Winrt3State, move items: Vec<str>) -> u32 {
 priv fn create_hstring_vector_view(
     mut st: Winrt3State,
     move items: Vec<str>,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let did = alloc_hs_vec_data(mut st, move items)
     alloc_com_obj(mut st, .HStringVec, did, DLL_GRP_STATIC, false, 1u32, [IFACE_VECTOR_VIEW, IFACE_ITERABLE])
 }
@@ -77,7 +77,7 @@ priv fn create_hstring_vector_view(
 priv fn create_hstring_iterator(
     mut st: Winrt3State,
     move items: Vec<str>,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let did = alloc_hs_vec_data(mut st, move items)
     alloc_com_obj(mut st, .HStringIter, did, DLL_GRP_STATIC, false, 1u32, [IFACE_ITERATOR])
 }
@@ -112,7 +112,7 @@ priv fn create_obj_vector_view(
     mut st: Winrt3State,
     vec_kind: u8,
     move items: Vec<u64>,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let did = alloc_obj_vec_data(mut st, vec_kind, move items)
     alloc_com_obj(mut st, .ObjVec, did, DLL_GRP_STATIC, false, 1u32, [IFACE_VECTOR_VIEW, IFACE_ITERABLE])
 }
@@ -121,7 +121,7 @@ priv fn create_obj_iterator(
     mut st: Winrt3State,
     vec_kind: u8,
     src_items: [u64],
-) -> u64 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     let cloned: Vec<u64> = Vec.with_capacity(src_items.len())
     for p in src_items {
         if p != 0u64 { let _ = com_add_ref(mut st, p) }
@@ -139,7 +139,7 @@ priv fn vt_iterable_first(
     mut st: Winrt3State,
     this_va: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     if out == 0u64 { return E_POINTER }
     let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
     let slot = st.objs[r.obj_id.to_u64()]
@@ -169,7 +169,7 @@ priv fn vt_iter_current(
     mut st: Winrt3State,
     this_va: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     let .Some(r) = resolve_this(st, this_va) else {
         if out != 0u64 { write_null_out(out) }
         return E_POINTER
@@ -208,7 +208,7 @@ priv fn vt_iter_has_current(
     st: Winrt3State,
     this_va: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out == 0u64 { return E_POINTER }
     let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
     let slot = st.objs[r.obj_id.to_u64()]
@@ -236,7 +236,7 @@ priv fn vt_iter_move_next(
     mut st: Winrt3State,
     this_va: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out == 0u64 { return E_POINTER }
     let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
     let slot = st.objs[r.obj_id.to_u64()]
@@ -278,7 +278,7 @@ priv fn vt_iter_get_many(
     cap: u32,
     items_va: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     if out == 0u64 { return E_POINTER }
     let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
     let slot = st.objs[r.obj_id.to_u64()]
@@ -321,7 +321,7 @@ priv fn vt_vv_get_at(
     this_va: u64,
     index: u32,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
     let slot = st.objs[r.obj_id.to_u64()]
     match slot.kind {
@@ -355,7 +355,7 @@ priv fn vt_vv_get_size(
     st: Winrt3State,
     this_va: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out == 0u64 { return E_POINTER }
     let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
     let slot = st.objs[r.obj_id.to_u64()]
@@ -378,7 +378,7 @@ priv fn vt_vv_index_of(
     value: u64,
     out_idx: u64,
     out_found: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
     let slot = st.objs[r.obj_id.to_u64()]
     match slot.kind {
@@ -427,7 +427,7 @@ priv fn vt_vv_get_many(
     cap: u32,
     items_va: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     if out == 0u64 { return E_POINTER }
     let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
     let slot = st.objs[r.obj_id.to_u64()]
@@ -471,7 +471,7 @@ priv fn create_completed_async_obj(
     op_iid: Guid,
     class_name: str,
     result_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let id = next_async_id(mut st)
     let rec = CompletedAsyncData {
         live: true
@@ -511,7 +511,7 @@ priv fn comp_async_put_completed(
     this_va: u64,
     did: u32,
     handler_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     let i = did.to_u64()
     if st.comp_asyncs[i].closed { return E_ILLEGAL_METHOD_CALL }
     if st.comp_asyncs[i].handler_set { return E_ILLEGAL_DELEGATE_ASSIGNMENT }
@@ -529,7 +529,7 @@ priv fn comp_async_get_completed(
     mut st: Winrt3State,
     did: u32,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     if out == 0u64 { return E_POINTER }
     write_null_out(out)
     let i = did.to_u64()
@@ -546,7 +546,7 @@ priv fn comp_async_get_results(
     mut st: Winrt3State,
     did: u32,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     if out == 0u64 { return E_POINTER }
     write_null_out(out)
     let i = did.to_u64()
@@ -571,7 +571,7 @@ priv fn comp_async_get_results(
 priv fn create_reference_u8(
     mut st: Winrt3State,
     value: u8,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     alloc_com_obj(mut st, .RefU8, value.to_u32(), DLL_GRP_STATIC, false, 1u32, [IFACE_REF_U8])
 }
 
@@ -579,7 +579,7 @@ priv fn vt_ref_u8_get_value(
     st: Winrt3State,
     this_va: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out == 0u64 { return E_POINTER }
     let .Some(val) = resolve_kind(st, this_va, .RefU8) else { return E_POINTER }
     let _ = guest_wr_u8(out, low_u8(val.to_u64()))
@@ -589,7 +589,7 @@ priv fn vt_ref_u8_get_value(
 priv fn create_weak_ref(
     mut st: Winrt3State,
     target_obj_id: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let gen = st.objs[target_obj_id.to_u64()].gen
     let rec = WeakRefData { live: true, target_obj_id, target_gen: gen }
     let free_idx: Option<u64> = for i in 0u64..st.weak_refs.len() {
@@ -615,7 +615,7 @@ priv fn vt_weak_src_get(
     mut st: Winrt3State,
     this_va: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out == 0u64 { return E_POINTER }
     let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
     let _ = guest_wr_u64(out, create_weak_ref(mut st, r.obj_id))
@@ -627,7 +627,7 @@ priv fn vt_weak_resolve(
     this_va: u64,
     riid_va: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     if out == 0u64 { return E_POINTER }
     write_null_out(out)
     let .Some(iid) = read_guid(riid_va) else { return E_POINTER }
@@ -650,7 +650,7 @@ priv fn vt_ai_get_id(
     st: Winrt3State,
     this_va: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     if out == 0u64 { return E_POINTER }
     let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
     let slot = st.objs[r.obj_id.to_u64()]
@@ -676,7 +676,7 @@ priv fn vt_ai_get_status(
     st: Winrt3State,
     this_va: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     if out == 0u64 { return E_POINTER }
     let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
     let slot = st.objs[r.obj_id.to_u64()]
@@ -705,7 +705,7 @@ priv fn vt_ai_get_error(
     st: Winrt3State,
     this_va: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     if out == 0u64 { return E_POINTER }
     let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
     let slot = st.objs[r.obj_id.to_u64()]
@@ -753,7 +753,7 @@ priv fn vt_ai_cancel(mut st: Winrt3State, this_va: u64) -> i32 {
 priv fn vt_ai_close(
     mut st: Winrt3State,
     this_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
     let slot = st.objs[r.obj_id.to_u64()]
     match slot.kind {
@@ -785,7 +785,7 @@ priv fn vt_ao_put_completed(
     mut st: Winrt3State,
     this_va: u64,
     handler_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
     let slot = st.objs[r.obj_id.to_u64()]
     match slot.kind {
@@ -800,7 +800,7 @@ priv fn vt_ao_get_completed(
     mut st: Winrt3State,
     this_va: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
     let slot = st.objs[r.obj_id.to_u64()]
     match slot.kind {
@@ -815,7 +815,7 @@ priv fn vt_ao_get_results(
     mut st: Winrt3State,
     this_va: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
     let slot = st.objs[r.obj_id.to_u64()]
     match slot.kind {
@@ -830,7 +830,7 @@ priv fn vt_ao_put_progress(
     mut st: Winrt3State,
     this_va: u64,
     handler_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     let .Some(did) = resolve_kind(st, this_va, .SocketAsyncOp) else { return E_POINTER }
     sock_ao_put_progress(mut st, did, handler_va)
 }
@@ -839,7 +839,7 @@ priv fn vt_ao_get_progress(
     mut st: Winrt3State,
     this_va: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     let .Some(did) = resolve_kind(st, this_va, .SocketAsyncOp) else { return E_POINTER }
     sock_ao_get_progress(mut st, did, out)
 }

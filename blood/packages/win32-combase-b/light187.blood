@@ -84,7 +84,7 @@ priv fn id_obj_release_ptr(
 
 priv fn id_obj_dispatch(
     mut state: CombaseBState, slot: u64, a: Win64Args
-) -> CombaseBOutcome needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> CombaseBOutcome needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     let ptr = a.rcx
     match slot {
         0u64 => {
@@ -143,7 +143,7 @@ priv fn id_obj_dispatch(
             if pp_unk == 0u64 || wire_check(state, pp_unk, 8u64, true).is_err() {
                 return res_i32(E_INVALIDARG)
             }
-            port_guest_mem.GuestMemSys.wr_u64(pp_unk, 0u64)
+            gio_wr_u64(pp_unk, 0u64)
             let .Some(e) = state.id_objs.lookup(ptr) else { return res_i32(E_INVALIDARG) }
             if !id_is_guest_live(e) { return res_i32(E_INVALIDARG) }
             if (e.flags & (IDFLAG_DEACTIVATED | IDFLAG_ZOMBIE)) != 0u32
@@ -169,7 +169,7 @@ priv fn id_obj_dispatch(
 
 priv fn light_register_wrapper(
     mut state: CombaseBState, canonical_unk: u64, server_ctx: u64, apt: ApartmentId, wrapper: u64
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if canonical_unk == 0u64 || server_ctx == 0u64 || wrapper == 0u64 {
         return .Err(E_INVALIDARG)
     }
@@ -284,7 +284,7 @@ pub fn light187_uninitialize_apartment(
 /// `HRESULT WINAPI CoDeactivateObject(IUnknown *pUnk, IUnknown **ppCookie)`.
 pub fn co_deactivate_object(
     mut state: CombaseBState, p_unk: u64, pp_cookie: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     if ctx_clear_out_ptr(state, pp_cookie).is_err() { return E_POINTER }
     if p_unk == 0u64 || !ctx_is_valid_interface(state, p_unk) { return E_INVALIDARG }
     let .Ok(canon_va) = com_qi_raw(mut state, p_unk, IID_IUNKNOWN) else { return E_UNEXPECTED }
@@ -395,7 +395,7 @@ pub fn co_deactivate_object(
 /// `HRESULT WINAPI CoReactivateObject(IUnknown *pUnk, IUnknown *pCookie)`.
 pub fn co_reactivate_object(
     mut state: CombaseBState, p_unk: u64, p_cookie: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     if p_cookie == 0u64 || p_unk == 0u64
         || !ctx_is_valid_interface(state, p_cookie)
         || !ctx_is_valid_interface(state, p_unk)

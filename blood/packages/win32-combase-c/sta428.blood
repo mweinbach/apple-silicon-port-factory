@@ -48,12 +48,12 @@ priv struct RpcOleMessageSnap {
     iface_ptr: u64
 }
 
-priv fn read_rpc_ole_message(addr: u64) -> RpcOleMessageSnap needs { port_guest_mem.GuestMemSys } {
+priv fn read_rpc_ole_message(addr: u64) -> RpcOleMessageSnap needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     RpcOleMessageSnap {
-        buffer: port_guest_mem.GuestMemSys.rd_u64(addr + 0x10u64)
-        cb_buffer: port_guest_mem.GuestMemSys.rd_u32(addr + 0x18u64)
-        i_method: port_guest_mem.GuestMemSys.rd_u32(addr + 0x1Cu64)
-        iface_ptr: port_guest_mem.GuestMemSys.rd_u64(addr + 0x28u64)
+        buffer: gio_rd_u64(addr + 0x10u64)
+        cb_buffer: gio_rd_u32(addr + 0x18u64)
+        i_method: gio_rd_u32(addr + 0x1Cu64)
+        iface_ptr: gio_rd_u64(addr + 0x28u64)
     }
 }
 
@@ -139,7 +139,7 @@ priv fn classic_sta_handle_incoming_call(
     apt_id: u64,
     iid: Guid,
     call_cat: u32,
-) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if is_bypass_system_iid(iid) { return .Ok(S_OK) }
     let ptr = wait_registered_message_filter(state, apt_id)
     if ptr == 0u64 { return .Ok(S_OK) }
@@ -149,7 +149,7 @@ priv fn classic_sta_handle_incoming_call(
     }
     if com_method_hr(ptr, 2u64) is .Err(hr) { return .Err(hr) }
     if com_method_hr(ptr, IMESSAGE_FILTER_SLOT_HANDLE_INCOMING) is .Err(hr) { return .Err(hr) }
-    let vtbl_orig = port_guest_mem.GuestMemSys.rd_u64(ptr)
+    let vtbl_orig = gio_rd_u64(ptr)
     let obj_gen = CombaseCHost.span_generation(ptr, 8u64)
     let vtbl_gen = CombaseCHost.span_generation(vtbl_orig, 32u64)
     let ar_args: [u64; 1] = [ptr]
@@ -157,7 +157,7 @@ priv fn classic_sta_handle_incoming_call(
     if ar_res == 0u32 { return .Err(E_POINTER) }
     let rel_ok = com_method_hr(ptr, 2u64)
     if rel_ok.is_err() || !span_live(ptr, 8u64, false, obj_gen)
-        || port_guest_mem.GuestMemSys.rd_u64(ptr) != vtbl_orig
+        || gio_rd_u64(ptr) != vtbl_orig
         || !span_live(vtbl_orig, 32u64, false, vtbl_gen)
     {
         return .Err(E_POINTER)
@@ -206,7 +206,7 @@ priv fn classic_sta_handle_incoming_call(
     }
     let hi_args: [u64; 4] = [ptr, dw_call_type.to_u64(), 0u64, dw_tick_count.to_u64()]
     let action = ((invoke_target(mut state, handle_incoming, hi_args) ?? 0xFFFFu64) & 0xFFFF_FFFFu64).to_u32()
-    if span_live(ptr, 8u64, false, obj_gen) && port_guest_mem.GuestMemSys.rd_u64(ptr) == vtbl_orig
+    if span_live(ptr, 8u64, false, obj_gen) && gio_rd_u64(ptr) == vtbl_orig
         && span_live(vtbl_orig, 32u64, false, vtbl_gen)
     {
         let _ = invoke_target(mut state, rel_target, ar_args)
@@ -224,9 +224,10 @@ priv fn classic_sta_handle_incoming_call(
 }
 
 priv fn validate_retry_slot(vtbl: u64, slot: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, CombaseCHost
+    port_guest_mem.GuestMemSys, CombaseCHost,
+    win32_rt_base.GuestIo
 } {
-    let target = port_guest_mem.GuestMemSys.rd_u64(vtbl + slot * 8u64)
+    let target = gio_rd_u64(vtbl + slot * 8u64)
     if target == 0u64 { return .Err(E_NOTIMPL) }
     if CombaseCHost.has_guest_dispatcher() {
         if CombaseCHost.is_validated_guest_code(target) {
@@ -253,11 +254,11 @@ priv fn make_classic_retry_response(
     entry_cb: u64,
     entry_buf_gen: u64,
     retry_hr: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if !span_live(p_chnl, 8u64, false, chnl_gen) || !readable_checked_extent(state, p_chnl, 8u64) {
         return E_POINTER
     }
-    let vtbl = port_guest_mem.GuestMemSys.rd_u64(p_chnl)
+    let vtbl = gio_rd_u64(p_chnl)
     if vtbl == 0u64 { return E_POINTER }
     if CombaseCHost.has_guest_dispatcher() {
         let prefix = (IINTERNAL_CHANNEL_SLOT_GET_DEST_CTX + 1u64) * 8u64
@@ -277,7 +278,7 @@ priv fn make_classic_retry_response(
         if slot == IINTERNAL_CHANNEL_SLOT_GET_DEST_CTX || slot == IINTERNAL_CHANNEL_SLOT_GET_BUFFER2 {
             continue
         }
-        if port_guest_mem.GuestMemSys.rd_u64(vtbl + slot * 8u64) != 0u64 {
+        if gio_rd_u64(vtbl + slot * 8u64) != 0u64 {
             if validate_retry_slot(vtbl, slot) is .Err(hr) { return hr }
         }
     }
@@ -297,7 +298,7 @@ priv fn make_classic_retry_response(
         return E_POINTER
     }
     state.active_retry_frames += 1u32
-    port_guest_mem.GuestMemSys.wr_u32(stage, 0u32)
+    gio_wr_u32(stage, 0u32)
     guest_write_guid_raw(stage + 8u64, iid)
 
     let dc_args: [u64; 3] = [p_chnl, stage, 0u64]
@@ -326,7 +327,7 @@ priv fn make_classic_retry_response(
         priv_free(mut state, stage)
         return E_POINTER
     }
-    let dest_ctx = port_guest_mem.GuestMemSys.rd_u32(stage)
+    let dest_ctx = gio_rd_u32(stage)
     if dest_ctx == MSHCTX_DIFFERENTMACHINE || dest_ctx == MSHCTX_CONTAINER {
         state.active_retry_frames -= 1u32
         priv_free(mut state, stage)
@@ -369,10 +370,10 @@ priv fn make_classic_retry_response(
         }
     }
     if !span_live(p_chnl, 8u64, false, chnl_gen)
-        || port_guest_mem.GuestMemSys.rd_u64(p_chnl) != vtbl
+        || gio_rd_u64(p_chnl) != vtbl
         || !span_live(vtbl, IINTERNAL_CHANNEL_VTABLE_BYTES, false, chnl_vtbl_gen)
-        || port_guest_mem.GuestMemSys.rd_u64(vtbl + IINTERNAL_CHANNEL_SLOT_GET_DEST_CTX * 8u64) != get_dest_ctx
-        || port_guest_mem.GuestMemSys.rd_u64(vtbl + IINTERNAL_CHANNEL_SLOT_GET_BUFFER2 * 8u64) != get_buffer2
+        || gio_rd_u64(vtbl + IINTERNAL_CHANNEL_SLOT_GET_DEST_CTX * 8u64) != get_dest_ctx
+        || gio_rd_u64(vtbl + IINTERNAL_CHANNEL_SLOT_GET_BUFFER2 * 8u64) != get_buffer2
     {
         state.active_retry_frames -= 1u32
         priv_free(mut state, stage)
@@ -391,7 +392,7 @@ priv fn make_classic_retry_response(
                 } else if !span_live(pdw_fault, 4u64, true, fault_gen) {
                     E_POINTER
                 } else {
-                    port_guest_mem.GuestMemSys.wr_u32(pdw_fault, 0u32)
+                    gio_wr_u32(pdw_fault, 0u32)
                     if !span_live(p_msg, RPCOLEMESSAGE_SIZE, true, msg_gen) {
                         E_POINTER
                     } else {
@@ -440,7 +441,7 @@ pub fn internal_sta_invoke(
     _p_ipid_entry: u64,
     _pv: u64,
     pdw_fault: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if pdw_fault == 0u64 || !writable_checked_extent(state, pdw_fault, 4u64) { return E_POINTER }
     let fault_gen = CombaseCHost.span_generation(pdw_fault, 4u64)
     let apt_id = match require_classic_sta_invoke() {
@@ -523,7 +524,7 @@ pub fn internal_sta_invoke(
         }
     }
     let stub_gen = CombaseCHost.span_generation(p_stub, 8u64)
-    let stub_vtbl = port_guest_mem.GuestMemSys.rd_u64(p_stub)
+    let stub_vtbl = gio_rd_u64(p_stub)
     let stub_vtbl_gen = CombaseCHost.span_generation(stub_vtbl, (IRPC_STUB_SLOT_INVOKE + 1u64) * 8u64)
     let stub_cb_gen = CombaseCHost.callback_generation(stub_invoke_va)
     if ranges_overlap(pdw_fault, 4u64, stub_vtbl, (IRPC_STUB_SLOT_INVOKE + 1u64) * 8u64) {
@@ -535,7 +536,7 @@ pub fn internal_sta_invoke(
         return E_POINTER
     }
     let chnl_gen = CombaseCHost.span_generation(p_chnl, 8u64)
-    let chnl_vtbl = port_guest_mem.GuestMemSys.rd_u64(p_chnl)
+    let chnl_vtbl = gio_rd_u64(p_chnl)
     if chnl_vtbl == 0u64 || !readable_checked_extent(state, chnl_vtbl, 8u64) {
         sta_leave_depth(mut state, tid)
         return E_POINTER
@@ -550,7 +551,7 @@ pub fn internal_sta_invoke(
         sta_leave_depth(mut state, tid)
         return E_POINTER
     }
-    port_guest_mem.GuestMemSys.wr_u32(pdw_fault, 0u32)
+    gio_wr_u32(pdw_fault, 0u32)
 
     let filter_hr = match classic_sta_handle_incoming_call(mut state, tid, apt_id, iid, call_cat) {
         .Ok(hr) => hr
@@ -576,18 +577,18 @@ pub fn internal_sta_invoke(
         || cur_msg.iface_ptr != iface_ptr
         || cur_msg.i_method != entry_msg.i_method
         || guest_read_guid_raw(iface_ptr + RPC_SERVER_INTERFACE_IID_OFFSET) != iid
-        || port_guest_mem.GuestMemSys.rd_u64(p_chnl) != chnl_vtbl
+        || gio_rd_u64(p_chnl) != chnl_vtbl
     {
         sta_leave_depth(mut state, tid)
         return E_POINTER
     }
-    port_guest_mem.GuestMemSys.wr_u32(pdw_fault, 0u32)
+    gio_wr_u32(pdw_fault, 0u32)
 
     if filter_hr == S_OK {
         if !span_live(p_stub, 8u64, false, stub_gen)
-            || port_guest_mem.GuestMemSys.rd_u64(p_stub) != stub_vtbl
+            || gio_rd_u64(p_stub) != stub_vtbl
             || !span_live(stub_vtbl, (IRPC_STUB_SLOT_INVOKE + 1u64) * 8u64, false, stub_vtbl_gen)
-            || port_guest_mem.GuestMemSys.rd_u64(stub_vtbl + IRPC_STUB_SLOT_INVOKE * 8u64) != stub_invoke_va
+            || gio_rd_u64(stub_vtbl + IRPC_STUB_SLOT_INVOKE * 8u64) != stub_invoke_va
             || CombaseCHost.callback_generation(stub_invoke_va) != stub_cb_gen
         {
             sta_leave_depth(mut state, tid)

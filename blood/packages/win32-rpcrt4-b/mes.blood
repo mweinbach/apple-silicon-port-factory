@@ -26,7 +26,7 @@ priv const MES_IN_FAILED: u8 = 2u8
 
 priv const MES_MSG_SIZE: u64 = 520u64
 
-priv fn mes_msg_write_public(va: u64, m: MesMsg) needs { port_guest_mem.GuestMemSys } {
+priv fn mes_msg_write_public(va: u64, m: MesMsg) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     raw_zero(va, MES_MSG_SIZE)
     raw_wr_u8(va + 56u64, 1u8) // IsClient
     raw_wr_u32(va + 400u64, m.operation.cast_unsigned())
@@ -107,7 +107,7 @@ priv fn mes_acquire(mut st: Rpcrt4BState, handle: u64, action: Option<i32>) -> R
     .Ok(stream)
 }
 
-priv fn mes_release(mut st: Rpcrt4BState, handle: u64, mut stream: MesStream, ok: bool) -> Result<(), i32> needs { port_guest_mem.GuestMemSys } {
+priv fn mes_release(mut st: Rpcrt4BState, handle: u64, mut stream: MesStream, ok: bool) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(entry) = st.mes_handles.remove(handle) else {
         return .Err(RPC_INVALID_ARG)
     }
@@ -185,7 +185,7 @@ priv fn mes_incremental(operation: i32, user: u64, alloc: u64, write: u64, read:
     .Ok(m)
 }
 
-priv fn mes_create(mut st: Rpcrt4BState, setup: Result<MesMsg, i32>, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn mes_create(mut st: Rpcrt4BState, setup: Result<MesMsg, i32>, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if !accessible(st, out_va, 8u64, true) {
         return RPC_INVALID_ARG
     }
@@ -204,7 +204,7 @@ priv fn mes_create(mut st: Rpcrt4BState, setup: Result<MesMsg, i32>, out_va: u64
     RPC_OK
 }
 
-priv fn mes_reset(mut st: Rpcrt4BState, handle: u64, setup: Result<MesMsg, i32>) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn mes_reset(mut st: Rpcrt4BState, handle: u64, setup: Result<MesMsg, i32>) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(entry) = st.mes_handles.remove(handle) else {
         return RPC_INVALID_ARG
     }
@@ -225,7 +225,7 @@ priv fn mes_reset(mut st: Rpcrt4BState, handle: u64, setup: Result<MesMsg, i32>)
     }
 }
 
-priv fn mes_reset_incremental(mut st: Rpcrt4BState, handle: u64, operation: i32, user: u64, alloc: u64, write: u64, read: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn mes_reset_incremental(mut st: Rpcrt4BState, handle: u64, operation: i32, user: u64, alloc: u64, write: u64, read: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(entry) = st.mes_handles.remove(handle) else {
         return RPC_INVALID_ARG
     }
@@ -270,7 +270,7 @@ priv fn mes_free(mut st: Rpcrt4BState, handle: u64) -> i32 needs { port_guest_me
 // Stream I/O (mes/stream.rs)
 // ---------------------------------------------------------------------------
 
-priv fn mes_request(mut st: Rpcrt4BState, callback: u64, state: u64, count: u32) -> Result<(u64, u32), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn mes_request(mut st: Rpcrt4BState, callback: u64, state: u64, count: u32) -> Result<(u64, u32), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if !Rpcrt4BHost.valid_callback(callback) {
         return .Err(RPC_BAD_STUB_DATA)
     }
@@ -293,7 +293,7 @@ priv fn mes_request(mut st: Rpcrt4BState, callback: u64, state: u64, count: u32)
     .Ok((addr, supplied))
 }
 
-priv fn mes_request_input(mut st: Rpcrt4BState, mut s: MesStream, count: u32) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn mes_request_input(mut st: Rpcrt4BState, mut s: MesStream, count: u32) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if s.input == MES_IN_FAILED {
         return .Err(RPC_INVALID_BUFFER)
     }
@@ -304,7 +304,7 @@ priv fn mes_request_input(mut st: Rpcrt4BState, mut s: MesStream, count: u32) ->
     .Ok(())
 }
 
-priv fn mes_take_guest(mut st: Rpcrt4BState, mut s: MesStream, dst_va: u64, len_u64: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn mes_take_guest(mut st: Rpcrt4BState, mut s: MesStream, dst_va: u64, len_u64: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if len_u64 > 0xFFFF_FFFFu64 {
         return .Err(RPC_INVALID_BOUND)
     }
@@ -351,7 +351,7 @@ priv fn mes_take_guest(mut st: Rpcrt4BState, mut s: MesStream, dst_va: u64, len_
     .Ok(())
 }
 
-priv fn mes_check_dyn_slots(mut st: Rpcrt4BState, s: MesStream) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn mes_check_dyn_slots(mut st: Rpcrt4BState, s: MesStream) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     ndr_access(st, s.msg.dynamic, 8u64, true)?
     ndr_access(st, s.msg.encoded, 4u64, true)?
     if ranges_overlap(s.msg.dynamic, 8u64, s.msg.encoded, 4u64) {
@@ -369,7 +369,7 @@ priv fn mes_check_dyn_slots(mut st: Rpcrt4BState, s: MesStream) -> Result<(), i3
     .Ok(())
 }
 
-priv fn mes_append_dyn(mut st: Rpcrt4BState, mut s: MesStream, alloc_in: u64, free_in: u64, src_va: u64, total: u32) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn mes_append_dyn(mut st: Rpcrt4BState, mut s: MesStream, alloc_in: u64, free_in: u64, src_va: u64, total: u32) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let (alloc, free_fn) = ss_storage_callbacks(st, alloc_in, free_in)?
     let bytes = total.to_u64()
     if bytes > NDR_LIMIT {
@@ -421,7 +421,7 @@ priv fn mes_append_dyn(mut st: Rpcrt4BState, mut s: MesStream, alloc_in: u64, fr
     .Ok(())
 }
 
-priv fn mes_put_guest(mut st: Rpcrt4BState, mut s: MesStream, alloc_in: u64, free_in: u64, src_va: u64, len_u64: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn mes_put_guest(mut st: Rpcrt4BState, mut s: MesStream, alloc_in: u64, free_in: u64, src_va: u64, len_u64: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if len_u64 > 0xFFFF_FFFFu64 {
         return .Err(RPC_INVALID_BOUND)
     }
@@ -463,7 +463,7 @@ priv fn mes_put_guest(mut st: Rpcrt4BState, mut s: MesStream, alloc_in: u64, fre
     .Ok(())
 }
 
-priv fn mes_peek_procedure(mut st: Rpcrt4BState, mut s: MesStream) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn mes_peek_procedure(mut st: Rpcrt4BState, mut s: MesStream) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if s.msg.operation == MES_OP_ENCODE {
         return .Ok(if s.procedure == MES_PROC_COMPLETE { RPC_OK } else { RPC_INVALID_ES_ACTION })
     }
@@ -523,13 +523,13 @@ priv fn mes_peek_procedure(mut st: Rpcrt4BState, mut s: MesStream) -> Result<i32
     .Ok(RPC_OK)
 }
 
-priv fn mes_valid_id_outs(st: Rpcrt4BState, iface_va: u64, proc_va: u64) -> bool needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn mes_valid_id_outs(st: Rpcrt4BState, iface_va: u64, proc_va: u64) -> bool needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     accessible(st, iface_va, 20u64, true)
         && accessible(st, proc_va, 4u64, true)
         && !ranges_overlap(iface_va, 20u64, proc_va, 4u64)
 }
 
-priv fn mes_procedure_id(mut st: Rpcrt4BState, handle: u64, iface_va: u64, proc_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn mes_procedure_id(mut st: Rpcrt4BState, handle: u64, iface_va: u64, proc_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if !mes_valid_id_outs(st, iface_va, proc_va) {
         return RPC_INVALID_ARG
     }

@@ -78,7 +78,8 @@ priv fn inspect_pe_module_type(win_path: str) -> Result<i32, i32> needs { Combas
 }
 
 priv fn co_get_module_type(pwsz_file: u64, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost
+    port_guest_mem.GuestMemSys, CombaseCoreHost,
+    win32_rt_base.GuestIo
 } {
     if out_va == 0u64 || !is_accessible(out_va, 4u64, true) { return E_INVALIDARG }
     let _ = guest_wr_i32(out_va, 0i32)
@@ -147,9 +148,10 @@ priv fn resolve_progid_clsid(progid: str) -> Result<Guid, i32> needs { CombaseCo
 }
 
 priv fn resolve_class_spec_path(spec_va: u64) -> Result<str, i32> needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost
+    port_guest_mem.GuestMemSys, CombaseCoreHost,
+    win32_rt_base.GuestIo
 } {
-    let tyspec = port_guest_mem.GuestMemSys.rd_u32(spec_va)
+    let tyspec = gio_rd_u32(spec_va)
     let u_va = spec_va + 8u64
     match tyspec {
         0u32 => {
@@ -157,7 +159,7 @@ priv fn resolve_class_spec_path(spec_va: u64) -> Result<str, i32> needs {
             clsid_to_server_path(g)
         }
         1u32 => {
-            let ptr = port_guest_mem.GuestMemSys.rd_u64(u_va)
+            let ptr = gio_rd_u64(u_va)
             let .Some(ext) = read_guest_wide_strict(ptr, DEFAULT_MAX_STR_LEN) else { return .Err(E_INVALIDARG) }
             if ext.is_empty() { return .Err(E_INVALIDARG) }
             if query_hkcr_default("$ext\\CLSID") is .Some(d) {
@@ -168,7 +170,7 @@ priv fn resolve_class_spec_path(spec_va: u64) -> Result<str, i32> needs {
             clsid_to_server_path(clsid)
         }
         2u32 => {
-            let ptr = port_guest_mem.GuestMemSys.rd_u64(u_va)
+            let ptr = gio_rd_u64(u_va)
             let .Some(mime) = read_guest_wide_strict(ptr, DEFAULT_MAX_STR_LEN) else { return .Err(E_INVALIDARG) }
             if mime.is_empty() { return .Err(E_INVALIDARG) }
             let .Some(txt) = CombaseCoreHost.reg_query_string(
@@ -178,12 +180,12 @@ priv fn resolve_class_spec_path(spec_va: u64) -> Result<str, i32> needs {
             clsid_to_server_path(g)
         }
         3u32 => {
-            let ptr = port_guest_mem.GuestMemSys.rd_u64(u_va)
+            let ptr = gio_rd_u64(u_va)
             let .Some(path) = read_guest_wide_strict(ptr, DEFAULT_MAX_STR_LEN) else { return .Err(E_INVALIDARG) }
             if path.is_empty() { .Err(E_INVALIDARG) } else { .Ok(path) }
         }
         4u32 => {
-            let ptr = port_guest_mem.GuestMemSys.rd_u64(u_va)
+            let ptr = gio_rd_u64(u_va)
             let .Some(progid) = read_guest_wide_strict(ptr, DEFAULT_MAX_STR_LEN) else { return .Err(E_INVALIDARG) }
             let clsid = resolve_progid_clsid(progid)?
             clsid_to_server_path(clsid)
@@ -212,7 +214,8 @@ priv fn find_vs_fixed_file_info(blob: [u8]) -> Option<(u32, u32)> {
 }
 
 priv fn co_get_class_version(spec_va: u64, ms_va: u64, ls_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost
+    port_guest_mem.GuestMemSys, CombaseCoreHost,
+    win32_rt_base.GuestIo
 } {
     if ms_va == 0u64 || ls_va == 0u64
         || !is_accessible(ms_va, 4u64, true) || !is_accessible(ls_va, 4u64, true)
@@ -254,7 +257,8 @@ priv fn builtin_ole1_clsid(name: str) -> Option<Guid> {
 }
 
 priv fn clsid_from_ole1_class(lpsz: u64, out_va: u64, f_force: i32) -> i32 needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost
+    port_guest_mem.GuestMemSys, CombaseCoreHost,
+    win32_rt_base.GuestIo
 } {
     if out_va == 0u64 || !is_accessible(out_va, 16u64, true) { return E_INVALIDARG }
     let _ = guest_write_guid(out_va, GUID_ZERO)
@@ -292,10 +296,11 @@ priv fn clsid_from_ole1_class(lpsz: u64, out_va: u64, f_force: i32) -> i32 needs
 // ---------------------------------------------------------------------------
 
 priv fn irot_read_record(ptr: u64) -> Result<Vec<u8>, i32> needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost
+    port_guest_mem.GuestMemSys, CombaseCoreHost,
+    win32_rt_base.GuestIo
 } {
     if ptr == 0u64 || !is_accessible(ptr, 4u64, false) { return .Err(E_POINTER) }
-    let body_len = port_guest_mem.GuestMemSys.rd_u32(ptr).to_u64()
+    let body_len = gio_rd_u32(ptr).to_u64()
     let total = body_len + 4u64
     if total > NDR_LIMIT { return .Err(E_INVALIDARG) }
     if !is_accessible(ptr, total, false) { return .Err(E_POINTER) }
@@ -304,7 +309,8 @@ priv fn irot_read_record(ptr: u64) -> Result<Vec<u8>, i32> needs {
 }
 
 priv fn irot_reply(mut state: CombaseCoreState, rec: [u8]) -> u64 needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost
+    port_guest_mem.GuestMemSys, CombaseCoreHost,
+    win32_rt_base.GuestIo
 } {
     let p = rpc_mem_alloc(mut state, rec.len().to_u32())
     if p != 0u64 { let _ = guest_write_bytes(p, rec) }
@@ -341,7 +347,7 @@ priv fn internal_irot_register(
     mut state: CombaseCoreState,
     data_va: u64, obj_va: u64, mk_va: u64, time_va: u64,
     flags: u32, cookie_va: u64, ctx_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     if (flags & (0xFFFF_FFFFu32 ^ ROTFLAGS_VALID_MASK)) != 0u32 { return E_INVALIDARG }
     if cookie_va == 0u64 || ctx_va == 0u64 || time_va == 0u64
         || !is_accessible(cookie_va, 4u64, true)
@@ -354,7 +360,7 @@ priv fn internal_irot_register(
     let key = match irot_read_record(data_va) { .Ok(b) => b, .Err(hr) => return hr }
     let object = match irot_read_record(obj_va) { .Ok(b) => b, .Err(hr) => return hr }
     let moniker = match irot_read_record(mk_va) { .Ok(b) => b, .Err(hr) => return hr }
-    let changed = port_guest_mem.GuestMemSys.rd_u64(time_va)
+    let changed = gio_rd_u64(time_va)
     let duplicate = irot_find_key(state, key.view_of()).is_some()
     let id: u32 = 0u32
     let token: u64 = 0u64
@@ -378,7 +384,8 @@ priv fn internal_irot_register(
 }
 
 priv fn internal_irot_is_running(state: CombaseCoreState, data_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost
+    port_guest_mem.GuestMemSys, CombaseCoreHost,
+    win32_rt_base.GuestIo
 } {
     let key = match irot_read_record(data_va) { .Ok(b) => b, .Err(hr) => return hr }
     if irot_find_key(state, key.view_of()).is_some() { S_OK } else { S_FALSE }
@@ -386,7 +393,7 @@ priv fn internal_irot_is_running(state: CombaseCoreState, data_va: u64) -> i32 n
 
 priv fn internal_irot_get_object(
     mut state: CombaseCoreState, data_va: u64, obj_out_va: u64, cookie_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     if obj_out_va == 0u64 || cookie_va == 0u64
         || !is_accessible(obj_out_va, 8u64, true) || !is_accessible(cookie_va, 4u64, true)
     {
@@ -414,9 +421,9 @@ priv fn internal_irot_get_object(
 
 priv fn internal_irot_note_change_time(
     mut state: CombaseCoreState, cookie: u32, time_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     if time_va == 0u64 || !is_accessible(time_va, 8u64, false) { return E_POINTER }
-    let changed = port_guest_mem.GuestMemSys.rd_u64(time_va)
+    let changed = gio_rd_u64(time_va)
     let found = false
     for e in mut state.irot_entries {
         if e.cookie == cookie {
@@ -429,7 +436,7 @@ priv fn internal_irot_note_change_time(
 
 priv fn internal_irot_get_time_of_last_change(
     state: CombaseCoreState, data_va: u64, time_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     if time_va == 0u64 || !is_accessible(time_va, 8u64, true) { return E_POINTER }
     let key = match irot_read_record(data_va) { .Ok(b) => b, .Err(hr) => return hr }
     let .Some(idx) = irot_find_key(state, key.view_of()) else {
@@ -442,7 +449,8 @@ priv fn internal_irot_get_time_of_last_change(
 }
 
 priv fn internal_irot_enum_running(mut state: CombaseCoreState, list_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost
+    port_guest_mem.GuestMemSys, CombaseCoreHost,
+    win32_rt_base.GuestIo
 } {
     if list_va == 0u64 || !is_accessible(list_va, 8u64, true) { return E_POINTER }
     let _ = guest_wr_u64(list_va, 0u64)
@@ -477,7 +485,7 @@ priv fn internal_irot_enum_running(mut state: CombaseCoreState, list_va: u64) ->
     }
     if failed {
         for p in 0u64..written {
-            let item = port_guest_mem.GuestMemSys.rd_u64(block + 8u64 + p * 8u64)
+            let item = gio_rd_u64(block + 8u64 + p * 8u64)
             rpc_mem_free(mut state, item)
         }
         rpc_mem_free(mut state, block)
@@ -489,7 +497,7 @@ priv fn internal_irot_enum_running(mut state: CombaseCoreState, list_va: u64) ->
 
 priv fn internal_irot_revoke(
     mut state: CombaseCoreState, cookie: u32, ctx_va: u64, obj_va: u64, mk_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     if ctx_va == 0u64 || obj_va == 0u64 || mk_va == 0u64
         || !is_accessible(ctx_va, 8u64, true) || !is_accessible(ctx_va, 8u64, false)
         || !is_accessible(obj_va, 8u64, true) || !is_accessible(mk_va, 8u64, true)
@@ -502,7 +510,7 @@ priv fn internal_irot_revoke(
     {
         return E_INVALIDARG
     }
-    let token = port_guest_mem.GuestMemSys.rd_u64(ctx_va)
+    let token = gio_rd_u64(ctx_va)
     let found_idx: Option<u64> = .None
     for i in 0u64..state.irot_entries.len() {
         if state.irot_entries.get_view(i) is .Some(e) {
@@ -574,12 +582,12 @@ pub fn surrogate_is_live(state: CombaseCoreState, tid: u32, node_va: u64) -> boo
 }
 
 /// Cache resolved `GetWindow` HWND on surrogate `node_va` (and mirror to `node_va + 8`).
-pub fn surrogate_cache_hwnd(
+pub fn surrogate_cache_hwnd_io(
     mut state: CombaseCoreState,
     tid: u32,
     node_va: u64,
     hwnd: u64,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(entries) = state.surrogates.remove(tid) else { return }
     let updated: Vec<SurrogateEntry> = Vec.with_capacity(entries.len())
     for i in 0u64..entries.len() {
@@ -593,9 +601,22 @@ pub fn surrogate_cache_hwnd(
     state.surrogates.insert(tid, move updated)
 }
 
+/// Legacy `GuestIo.Direct` wrapper for `surrogate_cache_hwnd_io`.
+pub fn surrogate_cache_hwnd(
+    mut state: CombaseCoreState,
+    tid: u32,
+    node_va: u64,
+    hwnd: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        surrogate_cache_hwnd_io(mut state, tid, node_va, hwnd)
+    }
+}
+
 /// Release all registered `IOleInPlaceActiveObject` surrogates on `tid`.
-pub fn surrogate_clear_thread(mut state: CombaseCoreState, tid: u32) needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost
+pub fn surrogate_clear_thread_io(mut state: CombaseCoreState, tid: u32) needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(entries) = state.surrogates.remove(tid) else { return }
     if entries.is_empty() { return }
@@ -615,8 +636,18 @@ pub fn surrogate_clear_thread(mut state: CombaseCoreState, tid: u32) needs {
     }
 }
 
-priv fn internal_co_register_surrogated_object(mut state: CombaseCoreState, obj_va: u64) -> i32 needs {
+/// Legacy `GuestIo.Direct` wrapper for `surrogate_clear_thread_io`.
+pub fn surrogate_clear_thread(mut state: CombaseCoreState, tid: u32) needs {
     port_guest_mem.GuestMemSys, CombaseCoreHost
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        surrogate_clear_thread_io(mut state, tid)
+    }
+}
+
+priv fn internal_co_register_surrogated_object(mut state: CombaseCoreState, obj_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost,
+    win32_rt_base.GuestIo
 } {
     let tid = CombaseCoreHost.current_thread_id()
     let apt = current_apartment_id_for(state, tid)
@@ -694,7 +725,7 @@ priv fn internal_co_register_surrogated_object(mut state: CombaseCoreState, obj_
 
 priv fn wpp_control_callback(
     mut state: CombaseCoreState, request: u32, _ctx: u64, buf_len_va: u64, buffer_va: u64
-) -> u32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     if buf_len_va != 0u64 { let _ = guest_wr_u32(buf_len_va, 0u32) }
     match request {
         WMI_ENABLE_EVENTS => {

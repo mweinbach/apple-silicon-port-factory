@@ -45,7 +45,7 @@ priv struct ConvPlan {
     swaps: Vec<ConvStep>
 }
 
-priv fn ndr_fmt_new(st: Rpcrt4BState, base: u64) -> Result<NdrFmt, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr_fmt_new(st: Rpcrt4BState, base: u64) -> Result<NdrFmt, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     ndr_access(st, base, 1u64, false)?
     let length = known_heap_size(st, base) ?? std.u64.MAX
     .Ok(NdrFmt { base: base, length: length })
@@ -58,42 +58,42 @@ priv fn ndr_fmt_check(f: NdrFmt, at: u64, width: u64) -> Result<(), i32> {
     .Ok(())
 }
 
-priv fn ndr_fmt_u8(st: Rpcrt4BState, f: NdrFmt, at: u64) -> Result<u8, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr_fmt_u8(st: Rpcrt4BState, f: NdrFmt, at: u64) -> Result<u8, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     ndr_fmt_check(f, at, 1u64)?
     ndr_rd_u8(st, f.base, at)
 }
 
-priv fn ndr_fmt_u16(st: Rpcrt4BState, f: NdrFmt, at: u64) -> Result<u16, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr_fmt_u16(st: Rpcrt4BState, f: NdrFmt, at: u64) -> Result<u16, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     ndr_fmt_check(f, at, 2u64)?
     ndr_rd_u16(st, f.base, at)
 }
 
-priv fn ndr_fmt_i16(st: Rpcrt4BState, f: NdrFmt, at: u64) -> Result<i16, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr_fmt_i16(st: Rpcrt4BState, f: NdrFmt, at: u64) -> Result<i16, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     ndr_fmt_check(f, at, 2u64)?
     ndr_rd_i16(st, f.base, at)
 }
 
-priv fn ndr_fmt_u32(st: Rpcrt4BState, f: NdrFmt, at: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr_fmt_u32(st: Rpcrt4BState, f: NdrFmt, at: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     ndr_fmt_check(f, at, 4u64)?
     ndr_rd_u32(st, f.base, at)
 }
 
-priv fn ndr_fmt_u64(st: Rpcrt4BState, f: NdrFmt, at: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr_fmt_u64(st: Rpcrt4BState, f: NdrFmt, at: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     ndr_fmt_check(f, at, 8u64)?
     ndr_rd_u64(st, f.base, at)
 }
 
-priv fn ndr_fmt_syntax(st: Rpcrt4BState, f: NdrFmt, at: u64) -> Result<[u8; 20], i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr_fmt_syntax(st: Rpcrt4BState, f: NdrFmt, at: u64) -> Result<[u8; 20], i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     ndr_fmt_check(f, at, 20u64)?
     ndr_rd_syntax(st, f.base, at)
 }
 
-priv fn ndr_fmt_flat_param(st: Rpcrt4BState, f: NdrFmt, stub: u64, at: u64) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr_fmt_flat_param(st: Rpcrt4BState, f: NdrFmt, stub: u64, at: u64) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let _ = fmt_check_layout(st, f, stub, at, 0u8)?
     ndr_val_flat_arm(st, stub, ndr_add64(f.base, at)?)
 }
 
-priv fn ndr_fmt_rel(st: Rpcrt4BState, f: NdrFmt, at: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr_fmt_rel(st: Rpcrt4BState, f: NdrFmt, at: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let delta = ndr_fmt_i16(st, f, at)?
     let .Some(t) = checked_add_signed64(at, delta.to_i64()) else {
         return .Err(RPC_BAD_STUB_DATA)
@@ -101,7 +101,7 @@ priv fn ndr_fmt_rel(st: Rpcrt4BState, f: NdrFmt, at: u64) -> Result<u64, i32> ne
     .Ok(t)
 }
 
-priv fn ndr_fmt_interface_desc(st: Rpcrt4BState, f: NdrFmt, offset: u64, stub: u64) -> Result<Option<u64>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr_fmt_interface_desc(st: Rpcrt4BState, f: NdrFmt, offset: u64, stub: u64) -> Result<Option<u64>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let b0 = ndr_fmt_u8(st, f, offset)?
     let b1 = ndr_fmt_u8(st, f, offset + 1u64)?
     if b0 != 0x2Fu8 {
@@ -135,7 +135,7 @@ priv fn ndr_fmt_interface_desc(st: Rpcrt4BState, f: NdrFmt, offset: u64, stub: u
     .Err(RPC_CANNOT_SUPPORT)
 }
 
-priv fn fmt_check_layout(st: Rpcrt4BState, f: NdrFmt, stub: u64, offset: u64, depth: u8) -> Result<u8, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn fmt_check_layout(st: Rpcrt4BState, f: NdrFmt, stub: u64, offset: u64, depth: u8) -> Result<u8, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let fc0 = ndr_fmt_u8(st, f, offset)?
     let kind = match fc0 {
         0x15u8 => VAL_SIMPLE_STRUCT
@@ -205,13 +205,13 @@ priv fn fmt_check_layout(st: Rpcrt4BState, f: NdrFmt, stub: u64, offset: u64, de
     .Ok(kind)
 }
 
-priv fn fmt_layout(st: Rpcrt4BState, f: NdrFmt, stub: u64, offset: u64) -> Result<(u8, ValLayout), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn fmt_layout(st: Rpcrt4BState, f: NdrFmt, stub: u64, offset: u64) -> Result<(u8, ValLayout), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let kind = fmt_check_layout(st, f, stub, offset, 0u8)?
     let ptr = ndr_add64(f.base, offset)?
     .Ok((kind, ndr_val_layout_parse(st, stub, ptr, kind)?))
 }
 
-priv fn fmt_deferred_target(st: Rpcrt4BState, f: NdrFmt, stub: u64, at: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn fmt_deferred_target(st: Rpcrt4BState, f: NdrFmt, stub: u64, at: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let kind = ndr_fmt_u8(st, f, at)?
     let flags = ndr_fmt_u8(st, f, at + 1u64)?
     let _ = ndr_fmt_u16(st, f, at + 2u64)?
@@ -233,7 +233,7 @@ priv fn fmt_deferred_target(st: Rpcrt4BState, f: NdrFmt, stub: u64, at: u64) -> 
     .Ok(target)
 }
 
-priv fn fmt_deferred_array(st: Rpcrt4BState, f: NdrFmt, stub: u64, offset: u64, pos: u64) -> Result<Option<ConvPacked>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn fmt_deferred_array(st: Rpcrt4BState, f: NdrFmt, stub: u64, offset: u64, pos: u64) -> Result<Option<ConvPacked>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let at = offset + pos
     let fc = ndr_fmt_u8(st, f, at)?
     let targets: Vec<u64> = []
@@ -269,7 +269,7 @@ priv fn fmt_deferred_array(st: Rpcrt4BState, f: NdrFmt, stub: u64, offset: u64, 
     .Ok(.Some(ConvPacked { layout: move plan, targets: move targets, conformance: conf }))
 }
 
-priv fn fmt_complex(st: Rpcrt4BState, f: NdrFmt, stub: u64, offset: u64) -> Result<ConvPacked, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn fmt_complex(st: Rpcrt4BState, f: NdrFmt, stub: u64, offset: u64) -> Result<ConvPacked, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let fc0 = ndr_fmt_u8(st, f, offset)?
     let pointers: Option<u64> = .None
     let is_arr = false
@@ -332,7 +332,7 @@ priv fn fmt_complex(st: Rpcrt4BState, f: NdrFmt, stub: u64, offset: u64) -> Resu
     .Err(RPC_BAD_STUB_DATA)
 }
 
-priv fn fmt_wire_type(st: Rpcrt4BState, f: NdrFmt, stub: u64, offset: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn fmt_wire_type(st: Rpcrt4BState, f: NdrFmt, stub: u64, offset: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let ptr = ndr_add64(f.base, offset)?
     let fc = ndr_fmt_u8(st, f, offset)?
     if fc == 0x2Cu8 {
@@ -359,7 +359,7 @@ priv fn fmt_wire_type(st: Rpcrt4BState, f: NdrFmt, stub: u64, offset: u64) -> Re
     .Ok(offset)
 }
 
-priv fn fmt_union(st: Rpcrt4BState, f: NdrFmt, stub: u64, offset: u64) -> Result<NdrUnion, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn fmt_union(st: Rpcrt4BState, f: NdrFmt, stub: u64, offset: u64) -> Result<NdrUnion, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let fc = ndr_fmt_u8(st, f, offset)?
     let encap = false
     let table = 0u64
@@ -384,7 +384,7 @@ priv fn fmt_union(st: Rpcrt4BState, f: NdrFmt, stub: u64, offset: u64) -> Result
     .Ok(u)
 }
 
-priv fn conv_plan_new(st: Rpcrt4BState, stub: u64, msg: u64) -> Result<ConvPlan, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn conv_plan_new(st: Rpcrt4BState, stub: u64, msg: u64) -> Result<ConvPlan, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let syntax = ndr_rd_u64(st, msg, 32u64)?
     if syntax != 0u64 && ndr_rd_syntax(st, syntax, 0u64)? != NDR32_SYNTAX {
         return .Err(RPC_CANNOT_SUPPORT)
@@ -440,7 +440,7 @@ priv fn conv_push(mut p: ConvPlan, step: ConvStep) -> Result<(), i32> {
     .Ok(())
 }
 
-priv fn conv_run(st: Rpcrt4BState, mut p: ConvPlan, start: u64, width: u64, count: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn conv_run(st: Rpcrt4BState, mut p: ConvPlan, start: u64, width: u64, count: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if width != 1u64 && width != 2u64 && width != 4u64 && width != 8u64 {
         return .Err(RPC_CANNOT_SUPPORT)
     }
@@ -456,7 +456,7 @@ priv fn conv_run(st: Rpcrt4BState, mut p: ConvPlan, start: u64, width: u64, coun
     .Ok(end)
 }
 
-priv fn conv_scalar(st: Rpcrt4BState, mut p: ConvPlan, fc: u8) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn conv_scalar(st: Rpcrt4BState, mut p: ConvPlan, fc: u8) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if fc == 0x0Fu8 {
         return .Ok(())
     }
@@ -466,12 +466,12 @@ priv fn conv_scalar(st: Rpcrt4BState, mut p: ConvPlan, fc: u8) -> Result<(), i32
     .Ok(())
 }
 
-priv fn conv_count(st: Rpcrt4BState, mut p: ConvPlan, at: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn conv_count(st: Rpcrt4BState, mut p: ConvPlan, at: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let _ = conv_run(st, mut p, at, 4u64, 1u64)?
     .Ok(swap32(ndr_rd_u32(st, at, 0u64)?).to_u64())
 }
 
-priv fn conv_fixed_count(st: Rpcrt4BState, b: CorrBound, expected: u64, body: u64, fixed: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn conv_fixed_count(st: Rpcrt4BState, b: CorrBound, expected: u64, body: u64, fixed: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if b.kind != 2u8 || (b.ty & 0xF0u8) != 0u8 {
         return .Ok(())
     }
@@ -530,7 +530,7 @@ priv fn conv_members(
     cursor_in: u64,
     end: u64,
     depth: u64
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let fc = ndr_fmt_u8(st, types, offset)?
     let align = ndr_fmt_u8(st, types, offset + 1u64)?.to_u64() + 1u64
     let at = offset + (if fc == 0x15u8 { 4u64 } else { 6u64 })
@@ -585,7 +585,7 @@ priv fn conv_repeated(
     stride: u64,
     count: u64,
     depth: u64
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if count == 0u64 {
         return .Ok(())
     }
@@ -622,7 +622,7 @@ priv fn conv_aggregate(
     cursor: u64,
     limit: u64,
     depth: u64
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if depth >= 32u64 {
         return .Err(RPC_CANNOT_SUPPORT)
     }
@@ -679,7 +679,7 @@ priv fn conv_aggregate(
     .Ok(span.end)
 }
 
-priv fn conv_packed(st: Rpcrt4BState, mut p: ConvPlan, stub: u64, types: NdrFmt, offset: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn conv_packed(st: Rpcrt4BState, mut p: ConvPlan, stub: u64, types: NdrFmt, offset: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let packed = fmt_complex(st, types, stub, offset)?
     if packed.conformance is .Some(count) {
         let at = ndr_next_mult(p.cursor, 4u64)?
@@ -745,7 +745,7 @@ priv fn conv_packed(st: Rpcrt4BState, mut p: ConvPlan, stub: u64, types: NdrFmt,
     .Ok(())
 }
 
-priv fn conv_union(st: Rpcrt4BState, mut p: ConvPlan, stub: u64, types: NdrFmt, offset: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn conv_union(st: Rpcrt4BState, mut p: ConvPlan, stub: u64, types: NdrFmt, offset: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let u = fmt_union(st, types, stub, offset)?
     let sw_align = if u.increment > u.wire_width { u.increment } else { u.wire_width }
     let at = ndr_next_mult(p.cursor, sw_align)?
@@ -785,7 +785,7 @@ priv fn conv_union(st: Rpcrt4BState, mut p: ConvPlan, stub: u64, types: NdrFmt, 
     .Ok(())
 }
 
-priv fn conv_pointee(st: Rpcrt4BState, mut p: ConvPlan, types: NdrFmt, offset: u64) -> Result<Option<u64>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn conv_pointee(st: Rpcrt4BState, mut p: ConvPlan, types: NdrFmt, offset: u64) -> Result<Option<u64>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let kind = ndr_fmt_u8(st, types, offset)?
     let flags = ndr_fmt_u8(st, types, offset + 1u64)?
     let lo = ndr_fmt_u8(st, types, offset + 2u64)?
@@ -821,7 +821,7 @@ priv fn conv_pointee(st: Rpcrt4BState, mut p: ConvPlan, types: NdrFmt, offset: u
     .Ok(.Some(target))
 }
 
-priv fn conv_value(st: Rpcrt4BState, mut p: ConvPlan, stub: u64, types: NdrFmt, offset_in: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn conv_value(st: Rpcrt4BState, mut p: ConvPlan, stub: u64, types: NdrFmt, offset_in: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let fc0 = ndr_fmt_u8(st, types, offset_in)?
     let offset = if fc0 == 0x11u8 || fc0 == 0x12u8 || fc0 == 0x13u8 {
         let .Some(t) = conv_pointee(st, mut p, types, offset_in)? else { return .Ok(()) }
@@ -867,13 +867,13 @@ priv fn conv_value(st: Rpcrt4BState, mut p: ConvPlan, stub: u64, types: NdrFmt, 
     conv_scalar(st, mut p, wfc)
 }
 
-priv fn conv_indirect(st: Rpcrt4BState, mut p: ConvPlan, stub: u64, offset: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn conv_indirect(st: Rpcrt4BState, mut p: ConvPlan, stub: u64, offset: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let desc = ndr_rd_u64(st, stub, 168u64)?
     let types = ndr_fmt_new(st, ndr_rd_u64(st, desc, 64u64)?)?
     conv_value(st, mut p, stub, types, offset)
 }
 
-priv fn conv_legacy(st: Rpcrt4BState, mut p: ConvPlan, stub: u64, format: NdrFmt) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn conv_legacy(st: Rpcrt4BState, mut p: ConvPlan, stub: u64, format: NdrFmt) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let offset = 0u64
     for _i in 0u64..16385u64 {
         let dir = ndr_fmt_u8(st, format, offset)?
@@ -900,7 +900,7 @@ priv fn conv_legacy(st: Rpcrt4BState, mut p: ConvPlan, stub: u64, format: NdrFmt
     .Err(RPC_BAD_STUB_DATA)
 }
 
-priv fn conv_counted(st: Rpcrt4BState, mut p: ConvPlan, stub: u64, format: NdrFmt, count: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn conv_counted(st: Rpcrt4BState, mut p: ConvPlan, stub: u64, format: NdrFmt, count: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     for n in 0u64..count {
         let base = 6u64 * n
         let attrs = ndr_fmt_u16(st, format, base)?
@@ -926,7 +926,7 @@ priv fn conv_counted(st: Rpcrt4BState, mut p: ConvPlan, stub: u64, format: NdrFm
     .Ok(())
 }
 
-priv fn conv_apply(steps: [ConvStep], start_idx: u64, end_idx: u64, delta: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn conv_apply(steps: [ConvStep], start_idx: u64, end_idx: u64, delta: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let idx = start_idx
     while idx < end_idx {
         let s = steps[idx]
@@ -957,7 +957,7 @@ priv fn conv_apply(steps: [ConvStep], start_idx: u64, end_idx: u64, delta: u64) 
     }
 }
 
-priv fn ndr_convert_type(st: Rpcrt4BState, stub: u64, format: u64, start: u64, end: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr_convert_type(st: Rpcrt4BState, stub: u64, format: u64, start: u64, end: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let len = ndr_sub64(end, start)?
     if len > NDR_LIMIT || (start < ndr_add64(stub, 400u64)? && stub < end) {
         return .Err(RPC_BAD_STUB_DATA)
@@ -982,7 +982,7 @@ priv fn ndr_convert_type(st: Rpcrt4BState, stub: u64, format: u64, start: u64, e
     .Ok(plan.cursor)
 }
 
-priv fn ndr_convert(st: Rpcrt4BState, stub: u64, format_va: u64, count_opt: Option<i32>) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr_convert(st: Rpcrt4BState, stub: u64, format_va: u64, count_opt: Option<i32>) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let count_u64: Option<u64> = match count_opt {
         .None => .None
         .Some(c) => {

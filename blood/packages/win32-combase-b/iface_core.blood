@@ -69,13 +69,13 @@ priv struct PendingPacket {
 
 priv fn iface_validate(
     state: CombaseBState, addr: u64, len: u64, write: bool
-) -> Result<(), i32> needs { CombaseBHost } {
+) -> Result<(), i32> needs { CombaseBHost, win32_rt_base.GuestIo } {
     if wire_check(state, addr, len, write).is_ok() { .Ok(()) } else { .Err(E_POINTER) }
 }
 
 priv fn iface_iid_at(
     state: CombaseBState, p: u64
-) -> Result<Guid, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> Result<Guid, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     if iface_validate(state, p, 16u64, false) is .Err(hr) { return .Err(hr) }
     match guest_read_guid(p) {
         .Some(g) => .Ok(g)
@@ -85,15 +85,15 @@ priv fn iface_iid_at(
 
 priv fn iface_out_slot(
     state: CombaseBState, out_va: u64
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     if iface_validate(state, out_va, 8u64, true) is .Err(hr) { return .Err(hr) }
-    port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
+    gio_wr_u64(out_va, 0u64)
     .Ok(())
 }
 
 priv fn iface_query(
     mut state: CombaseBState, obj_va: u64, iid: Guid
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     let owner = packet_owner_current()
     let res = com_qi_raw(mut state, obj_va, iid)
     match res {
@@ -115,7 +115,7 @@ priv fn iface_query(
 
 priv fn iface_optional(
     mut state: CombaseBState, obj_va: u64, iid: Guid
-) -> Result<Option<u64>, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> Result<Option<u64>, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     match iface_query(mut state, obj_va, iid) {
         .Ok(p) => .Ok(.Some(p))
         .Err(hr) => if hr == E_NOINTERFACE { .Ok(.None) } else { .Err(hr) }
@@ -140,7 +140,7 @@ priv fn iface_options(context: u32, data_va: u64, flags: u32) -> Result<(), i32>
 
 priv fn check_marshaler(
     mut state: CombaseBState, obj_va: u64, iid: Guid, context: u32, flags: u32, standard: bool
-) -> Result<MarshalClass, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> Result<MarshalClass, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     let owner = packet_owner_current()
     match iface_optional(mut state, obj_va, IID_INO_MARSHAL) {
         .Ok(.Some(nm)) => {
@@ -202,7 +202,7 @@ priv fn check_marshaler(
 
 priv fn stream_read_exact(
     mut state: CombaseBState, stream_va: u64, length: u64
-) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     if stream_va == 0u64 { return .Err(E_INVALIDARG) }
     let owner = packet_owner_current()
     if validate_com_method(state, stream_va, 3u64) is .Err(hr) { return .Err(hr) }
@@ -227,7 +227,7 @@ priv fn stream_read_exact(
 
 priv fn stream_write_exact(
     mut state: CombaseBState, stream_va: u64, data: [u8]
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     if stream_va == 0u64 { return .Err(E_INVALIDARG) }
     let length = data.len()
     let owner = packet_owner_current()
@@ -350,7 +350,7 @@ priv fn decode_ftm_data(b: [u8], off: u64) -> FtmDataWire {
 
 priv fn ftm_data_read_stream(
     mut state: CombaseBState, stream_va: u64
-) -> Result<FtmDataWire, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> Result<FtmDataWire, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     let b0 = match stream_read_exact(mut state, stream_va, 4u64) {
         .Ok(v) => move v
         .Err(hr) => return .Err(hr)
@@ -372,7 +372,7 @@ priv fn ftm_data_read_stream(
 
 priv fn ftm_data_write_stream(
     mut state: CombaseBState, stream_va: u64, d: FtmDataWire
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     let b0: Vec<u8> = Vec.with_capacity(4u64)
     push_u32_le(mut b0, d.flags)
     if stream_write_exact(mut state, stream_va, b0.view_of()) is .Err(hr) { return .Err(hr) }
@@ -423,7 +423,7 @@ priv fn packet_remove(mut state: CombaseBState, ipid: Guid) -> Option<PacketEntr
 
 priv fn packet_abort(
     mut state: CombaseBState, ipid: Guid
-) needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     if packet_remove(mut state, ipid) is .Some(p) {
         com_release(mut state, p.identity_va)
     }
@@ -469,7 +469,7 @@ priv fn packet_take(
 
 priv fn revoke_packets(
     mut state: CombaseBState, move keys_to_drop: Vec<Guid>
-) needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     let identities: Vec<u64> = Vec.with_capacity(keys_to_drop.len())
     for i in 0u64..keys_to_drop.len() {
         if packet_remove(mut state, keys_to_drop[i]) is .Some(p) {
@@ -482,9 +482,9 @@ priv fn revoke_packets(
 }
 
 /// Revoke all marshaled packets owned by retiring COM apartment `apt`.
-pub fn interface_uninitialize(
+pub fn interface_uninitialize_io(
     mut state: CombaseBState, apt: ApartmentId
-) needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     let owner = PacketOwner { is_apartment: true, apartment: apt, tid: 0u64 }
     let keys = state.packets.keys_view()
     let drop_list: Vec<Guid> = Vec.new()
@@ -496,10 +496,19 @@ pub fn interface_uninitialize(
     revoke_packets(mut state, move drop_list)
 }
 
+/// Legacy `GuestIo.Direct` wrapper for `interface_uninitialize_io`.
+pub fn interface_uninitialize(
+    mut state: CombaseBState, apt: ApartmentId
+) needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        interface_uninitialize_io(mut state, apt)
+    }
+}
+
 /// Revoke direct-FTM packets owned by the current thread on orderly teardown.
 pub fn interface_uninitialize_thread(
     mut state: CombaseBState
-) needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     let owner = PacketOwner { is_apartment: false, apartment: ApartmentId {}, tid: current_tid() }
     let keys = state.packets.keys_view()
     let drop_list: Vec<Guid> = Vec.new()
@@ -513,7 +522,7 @@ pub fn interface_uninitialize_thread(
 
 priv fn revoke_for_disconnect(
     mut state: CombaseBState, owner: PacketOwner, canonical: u64
-) needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     let keys = state.packets.keys_view()
     let drop_list: Vec<Guid> = Vec.new()
     for i in 0u64..keys.len() {
@@ -528,7 +537,7 @@ priv fn revoke_for_disconnect(
 
 priv fn revoke_for_standard_token(
     mut state: CombaseBState, apt: ApartmentId, token: u64
-) needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     let owner = PacketOwner { is_apartment: true, apartment: apt, tid: 0u64 }
     let keys = state.packets.keys_view()
     let drop_list: Vec<Guid> = Vec.new()
@@ -550,7 +559,7 @@ priv fn pending_create(
     data_va: u64,
     flags: u32,
     in_marshaler: MarshalerKind,
-) -> Result<(PendingPacket, MarshalerKind), i32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> Result<(PendingPacket, MarshalerKind), i32> needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     if obj_va == 0u64 { return .Err(E_INVALIDARG) }
     if iface_options(context, data_va, flags) is .Err(hr) { return .Err(hr) }
     if CombaseBHost.thread_state_closing() { return .Err(CO_E_NOTINITIALIZED) }
@@ -680,7 +689,7 @@ priv fn pending_create(
 
 priv fn pending_publish_one(
     mut state: CombaseBState, pending: PendingPacket
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     let cur = packet_owner_current()
     if cur != pending.owner || !state.packets.contains(pending.wire.ipid) {
         packet_abort(mut state, pending.wire.ipid)
@@ -713,7 +722,7 @@ priv fn moniker_target_of(obj_va: u64) -> Option<(Guid, Option<u64>)> needs { Co
 
 priv fn custom_header_for_object(
     mut state: CombaseBState, obj_va: u64, iid: Guid
-) -> Result<Option<(CustomHeaderWire, u64)>, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> Result<Option<(CustomHeaderWire, u64)>, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     let .Some((cls, opt_target)) = moniker_target_of(obj_va) else { return .Ok(.None) }
     let .Some(target_va) = opt_target else { return .Err(E_POINTER) }
     if moniker_target_of(target_va).is_some() {
@@ -742,7 +751,7 @@ priv fn record_prepare(
     data_va: u64,
     flags: u32,
     marshaler: MarshalerKind,
-) -> Result<(MarshalRecord, PendingPacket), i32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> Result<(MarshalRecord, PendingPacket), i32> needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     let moniker: Option<(CustomHeaderWire, u64)> = if marshaler == .Automatic {
         if iface_options(context, data_va, flags) is .Err(hr) { return .Err(hr) }
         match custom_header_for_object(mut state, obj_va, iid) {
@@ -844,7 +853,7 @@ priv fn record_decode(bytes: [u8]) -> Result<MarshalRecord, i32> {
 
 priv fn record_read_stream(
     mut state: CombaseBState, stream_va: u64
-) -> Result<MarshalRecord, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> Result<MarshalRecord, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     let head = match stream_read_exact(mut state, stream_va, 24u64) {
         .Ok(v) => move v
         .Err(hr) => return .Err(hr)
@@ -883,7 +892,7 @@ priv fn record_read_stream(
 
 priv fn record_write_stream(
     mut state: CombaseBState, stream_va: u64, rec: MarshalRecord
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     if rec.has_header {
         let hb: Vec<u8> = Vec.with_capacity(CUSTOM_HEADER_BYTES)
         encode_custom_header(mut hb, rec.header)
@@ -922,7 +931,7 @@ priv fn objref_take(
 
 priv fn objref_unmarshal(
     mut state: CombaseBState, w: ObjRefWire, iid: Guid
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     let owner = packet_owner_current()
     let (ident_va, should_rel) = match objref_take(mut state, w, false) {
         .Ok(r) => r
@@ -966,7 +975,7 @@ priv fn record_take(
 
 priv fn record_unmarshal(
     mut state: CombaseBState, rec: MarshalRecord, iid: Guid
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     let owner = packet_owner_current()
     let (ident_va, should_rel) = match record_take(mut state, rec, false) {
         .Ok(r) => r

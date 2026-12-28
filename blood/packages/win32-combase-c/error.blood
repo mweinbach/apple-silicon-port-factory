@@ -85,13 +85,13 @@ pub fn ro_resolve_restricted_error_info_reference(
     mut state: CombaseCState,
     ref_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if clear_guest_ptr(out_va).is_err() { return E_POINTER }
     let units: Vec<u16> = Vec.with_capacity(ERROR_REF_LEN)
     for i in 0u64..=ERROR_REF_LEN {
         let len = (i + 1u64) * 2u64
         if !readable_range(ref_va, len) { return E_INVALIDARG }
-        let ch = port_guest_mem.GuestMemSys.rd_u16(ref_va + i * 2u64)
+        let ch = gio_rd_u16(ref_va + i * 2u64)
         if i == ERROR_REF_LEN {
             if ch != 0u16 { return E_INVALIDARG }
             break
@@ -116,7 +116,7 @@ pub fn ro_resolve_restricted_error_info_reference(
         let _ = com_call_release(mut state, found)
         return E_POINTER
     }
-    port_guest_mem.GuestMemSys.wr_u64(out_va, found)
+    gio_wr_u64(out_va, found)
     S_OK
 }
 
@@ -125,13 +125,13 @@ pub fn ro_get_matching_restricted_error_info(
     mut state: CombaseCState,
     hr: i32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if clear_guest_ptr(out_va).is_err() { return E_POINTER }
     if hr >= 0i32 { return E_INVALIDARG }
     let (get_hr, old) = CombaseCHost.get_restricted_error_info()
     if get_hr < 0i32 { return get_hr }
     if live_error_hr(state, old) == .Some(hr) {
-        port_guest_mem.GuestMemSys.wr_u64(out_va, old)
+        gio_wr_u64(out_va, old)
         return S_OK
     }
     if old != 0u64 {
@@ -147,7 +147,7 @@ pub fn ro_get_matching_restricted_error_info(
         let _ = com_call_release(mut state, info)
         return E_POINTER
     }
-    port_guest_mem.GuestMemSys.wr_u64(out_va, info)
+    gio_wr_u64(out_va, info)
     S_OK
 }
 
@@ -155,7 +155,7 @@ pub fn ro_get_matching_restricted_error_info(
 pub fn ro_capture_error_context(
     mut state: CombaseCState,
     hr: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if hr >= 0i32 { return E_INVALIDARG }
     let frames = CombaseCHost.guest_backtrace(MAX_ERROR_FRAMES)
     if frames.is_empty() { return E_FAIL }
@@ -189,7 +189,7 @@ pub fn ro_capture_error_context(
             let saved_frames: Vec<u64> = Vec.with_capacity(count)
             for i in 0u64..count {
                 let ip = frames[i]
-                port_guest_mem.GuestMemSys.wr_u64(buf + i * 8u64, ip)
+                gio_wr_u64(buf + i * 8u64, ip)
                 saved_frames.push(ip)
             }
             updated.trace_addr = buf
@@ -199,10 +199,10 @@ pub fn ro_capture_error_context(
         }
         let trace_va = target + RESTRICTED_ERROR_TRACE_OFFSET
         if writable_range(trace_va, 24u64) {
-            port_guest_mem.GuestMemSys.wr_u64(trace_va, RESTRICTED_ERROR_TRACE_SIGNATURE)
-            port_guest_mem.GuestMemSys.wr_u64(trace_va + 8u64, updated.trace_addr)
-            port_guest_mem.GuestMemSys.wr_u32(trace_va + 16u64, updated.trace_count)
-            port_guest_mem.GuestMemSys.wr_u32(trace_va + 20u64, 0u32)
+            gio_wr_u64(trace_va, RESTRICTED_ERROR_TRACE_SIGNATURE)
+            gio_wr_u64(trace_va + 8u64, updated.trace_addr)
+            gio_wr_u32(trace_va + 16u64, updated.trace_count)
+            gio_wr_u32(trace_va + 20u64, 0u32)
         }
         state.live_errors.insert(target, move updated)
     }
@@ -216,7 +216,7 @@ pub fn ro_capture_error_context(
 /// `current_error_system_object` without hitting `SLOT_COMBASE_C` re-entrancy.
 pub fn ro_capture_error_context_unlocked(
     hr: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease, win32_rt_base.GuestIo } {
     if hr >= 0i32 { return E_INVALIDARG }
     let frames = CombaseCHost.guest_backtrace(MAX_ERROR_FRAMES)
     if frames.is_empty() { return E_FAIL }
@@ -263,7 +263,7 @@ pub fn ro_capture_error_context_unlocked(
                     let saved_frames: Vec<u64> = Vec.with_capacity(count)
                     for i in 0u64..count {
                         let ip = frames[i]
-                        port_guest_mem.GuestMemSys.wr_u64(buf + i * 8u64, ip)
+                        gio_wr_u64(buf + i * 8u64, ip)
                         saved_frames.push(ip)
                     }
                     updated.trace_addr = buf
@@ -275,10 +275,10 @@ pub fn ro_capture_error_context_unlocked(
             if write_trace {
                 let trace_va = target + RESTRICTED_ERROR_TRACE_OFFSET
                 if writable_range(trace_va, 24u64) {
-                    port_guest_mem.GuestMemSys.wr_u64(trace_va, RESTRICTED_ERROR_TRACE_SIGNATURE)
-                    port_guest_mem.GuestMemSys.wr_u64(trace_va + 8u64, updated.trace_addr)
-                    port_guest_mem.GuestMemSys.wr_u32(trace_va + 16u64, updated.trace_count)
-                    port_guest_mem.GuestMemSys.wr_u32(trace_va + 20u64, 0u32)
+                    gio_wr_u64(trace_va, RESTRICTED_ERROR_TRACE_SIGNATURE)
+                    gio_wr_u64(trace_va + 8u64, updated.trace_addr)
+                    gio_wr_u32(trace_va + 16u64, updated.trace_count)
+                    gio_wr_u32(trace_va + 20u64, 0u32)
                 }
             }
             st.live_errors.insert(target, move updated)
@@ -316,7 +316,7 @@ priv fn inspect_read_bytes(
     offset: u64,
     n: u64,
     dst_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if base == 0u64 || n == 0u64 { return E_INVALIDARG }
     let .Some(address) = checked_add64(base, offset) else { return E_INVALIDARG }
     if checked_add64(address, n - 1u64).is_none() { return E_INVALIDARG }
@@ -334,7 +334,7 @@ pub fn ro_inspect_thread_error_info(
     callback: u64,
     context: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if !writable_range(out_va, 8u64) { return E_POINTER }
     let vr = validate_inspect_reader(machine, callback)
     if vr < 0i32 { return vr }
@@ -345,7 +345,7 @@ pub fn ro_inspect_thread_error_info(
         priv_free(mut state, scratch)
         return hr1
     }
-    let tls_va = port_guest_mem.GuestMemSys.rd_u64(scratch)
+    let tls_va = gio_rd_u64(scratch)
     let result_addr: u64 = 0u64
     if tls_va != 0u64 {
         let hr2 = inspect_read_bytes(mut state, callback, context, tls_va, OLE_TLS_ERROR_OFFSET, 8u64, scratch)
@@ -353,11 +353,11 @@ pub fn ro_inspect_thread_error_info(
             priv_free(mut state, scratch)
             return hr2
         }
-        result_addr = port_guest_mem.GuestMemSys.rd_u64(scratch)
+        result_addr = gio_rd_u64(scratch)
     }
     priv_free(mut state, scratch)
     if !writable_range(out_va, 8u64) { return E_POINTER }
-    port_guest_mem.GuestMemSys.wr_u64(out_va, result_addr)
+    gio_wr_u64(out_va, result_addr)
     if result_addr == 0u64 { S_FALSE } else { S_OK }
 }
 
@@ -370,7 +370,7 @@ pub fn ro_inspect_captured_stack_back_trace(
     context: u64,
     count_va: u64,
     frames_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if !writable_range(count_va, 4u64) || !writable_range(frames_va, 8u64) { return E_POINTER }
     let vr = validate_inspect_reader(machine, callback)
     if vr < 0i32 { return vr }
@@ -381,9 +381,9 @@ pub fn ro_inspect_captured_stack_back_trace(
         priv_free(mut state, scratch)
         return hr
     }
-    let sig = port_guest_mem.GuestMemSys.rd_u64(scratch)
-    let address = port_guest_mem.GuestMemSys.rd_u64(scratch + 8u64)
-    let count = port_guest_mem.GuestMemSys.rd_u32(scratch + 16u64)
+    let sig = gio_rd_u64(scratch)
+    let address = gio_rd_u64(scratch + 8u64)
+    let count = gio_rd_u32(scratch + 16u64)
     priv_free(mut state, scratch)
     if sig != RESTRICTED_ERROR_TRACE_SIGNATURE { return E_INVALIDARG }
     let out_count: u32 = 0u32
@@ -397,8 +397,8 @@ pub fn ro_inspect_captured_stack_back_trace(
         out_addr = address
     }
     if !writable_range(count_va, 4u64) || !writable_range(frames_va, 8u64) { return E_POINTER }
-    port_guest_mem.GuestMemSys.wr_u32(count_va, out_count)
-    port_guest_mem.GuestMemSys.wr_u64(frames_va, out_addr)
+    gio_wr_u32(count_va, out_count)
+    gio_wr_u64(frames_va, out_addr)
     S_OK
 }
 
@@ -411,7 +411,8 @@ pub fn is_error_propagation_enabled() -> i32 needs { CombaseCHost } {
 /// Shared implementation of `RoReportUnhandledError` (exported by `win32_combase_core`
 /// `0x16` and called by `RoReportFailedDelegate`).
 pub fn error_report(mut state: CombaseCState, info_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, CombaseCHost
+    port_guest_mem.GuestMemSys, CombaseCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(err_hr) = live_error_hr(state, info_va) else { return E_INVALIDARG }
     let .Some(r) = com_call_add_ref(mut state, info_va) else { return E_POINTER }
@@ -426,7 +427,7 @@ pub fn ro_report_failed_delegate(
     mut state: CombaseCState,
     delegate_va: u64,
     info_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if delegate_va == 0u64 || info_va == 0u64 { return E_INVALIDARG }
     let held = match query_observer(mut state, delegate_va, IID_IUNKNOWN, 2u64) {
         .Ok(p) => p

@@ -16,7 +16,7 @@
 /// owned-buffer bounds live inside `Rpcrt4BState`.
 namespace win32_rpcrt4_b
 
-priv fn sl_access(base: u64, bytes: u64, write: bool) -> Result<(), i32> needs { Rpcrt4BHost } {
+priv fn sl_access(base: u64, bytes: u64, write: bool) -> Result<(), i32> needs { Rpcrt4BHost, win32_rt_base.GuestIo } {
     if !mem_page_accessible(base, bytes, write) {
         return .Err(RPC_BAD_STUB_DATA)
     }
@@ -26,30 +26,30 @@ priv fn sl_access(base: u64, bytes: u64, write: bool) -> Result<(), i32> needs {
     .Ok(())
 }
 
-priv fn sl_field(base: u64, off: u64, width: u64) -> Result<u64, i32> needs { Rpcrt4BHost } {
+priv fn sl_field(base: u64, off: u64, width: u64) -> Result<u64, i32> needs { Rpcrt4BHost, win32_rt_base.GuestIo } {
     if base == 0u64 { return .Err(RPC_BAD_STUB_DATA) }
     let addr = ndr_add64(base, off)?
     sl_access(addr, width, false)?
     .Ok(addr)
 }
 
-priv fn sl_rd_u8(base: u64, off: u64) -> Result<u8, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn sl_rd_u8(base: u64, off: u64) -> Result<u8, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     .Ok(raw_rd_u8(sl_field(base, off, 1u64)?))
 }
 
-priv fn sl_rd_u16(base: u64, off: u64) -> Result<u16, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn sl_rd_u16(base: u64, off: u64) -> Result<u16, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     .Ok(raw_rd_u16(sl_field(base, off, 2u64)?))
 }
 
-priv fn sl_rd_u32(base: u64, off: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn sl_rd_u32(base: u64, off: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     .Ok(raw_rd_u32(sl_field(base, off, 4u64)?))
 }
 
-priv fn sl_rd_u64(base: u64, off: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn sl_rd_u64(base: u64, off: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     .Ok(raw_rd_u64(sl_field(base, off, 8u64)?))
 }
 
-priv fn sl_com_call(obj: u64, slot: u64, a1: u64, a2: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn sl_com_call(obj: u64, slot: u64, a1: u64, a2: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if Rpcrt4BHost.com_call_method(obj, slot, a1, a2) is .Some(res) {
         return res
     }
@@ -62,7 +62,7 @@ priv fn sl_com_call(obj: u64, slot: u64, a1: u64, a2: u64) -> Result<u32, i32> n
     .Ok(low_u32(Rpcrt4BHost.call_guest8(target, obj, a1, a2, 0u64, 0u64, 0u64, 0u64, 0u64)))
 }
 
-priv fn sl_ch_attached(stub: u64, msg: u64, channel: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn sl_ch_attached(stub: u64, msg: u64, channel: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     sl_access(stub, STUB_PHASE + 4u64, true)?
     if sl_rd_u64(stub, STUB_RPC_MSG)? != msg || sl_rd_u64(stub, STUB_CHANNEL)? != channel {
         return .Err(RPC_BAD_STUB_DATA)
@@ -70,7 +70,7 @@ priv fn sl_ch_attached(stub: u64, msg: u64, channel: u64) -> Result<(), i32> nee
     .Ok(())
 }
 
-priv fn sl_stub_init_inner(msg: u64, stub: u64, desc: u64, channel: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn sl_stub_init_inner(msg: u64, stub: u64, desc: u64, channel: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     sl_access(stub, STUB_MEMORY_LIST + 8u64, true)?
     sl_access(msg, 80u64, false)?
     ndr_separate_descriptors(stub, msg)?
@@ -116,7 +116,7 @@ priv fn sl_stub_init_inner(msg: u64, stub: u64, desc: u64, channel: u64) -> Resu
     sl_ch_attached(stub, msg, channel)
 }
 
-priv fn sl_stub_get_inner(iface: u64, channel: u64, stub: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn sl_stub_get_inner(iface: u64, channel: u64, stub: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let msg = sl_rd_u64(stub, STUB_RPC_MSG)?
     let iid = Rpcrt4BHost.com_stub_iid(iface)?
     sl_ch_attached(stub, msg, channel)?
@@ -165,7 +165,7 @@ priv fn sl_stub_get_inner(iface: u64, channel: u64, stub: u64) -> Result<(), i32
     }
 }
 
-priv fn sl_simple_inner(stub: u64, memory: u64, format: u8, writing: bool) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn sl_simple_inner(stub: u64, memory: u64, format: u8, writing: bool) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if format == 0x0Fu8 { return .Ok(()) }
     let (wire, native) = ndr_scalar_layout(format)?
     sl_access(stub, STUB_BUFFER + 8u64, true)?
@@ -231,21 +231,49 @@ priv fn sl_finish(name: str, res: Result<(), i32>) -> u64 needs { Rpcrt4BHost } 
 }
 
 /// Stateless re-entrant `NdrSimpleTypeMarshall` (ID 187).
-pub fn reentrant_ndr_simple_marshal(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+pub fn reentrant_ndr_simple_marshal_io(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     sl_finish("NdrSimpleTypeMarshall", sl_simple_inner(a.rcx, a.rdx, low_u8(a.r8), true))
 }
 
+/// Legacy `GuestIo.Direct` wrapper for `reentrant_ndr_simple_marshal_io`.
+pub fn reentrant_ndr_simple_marshal(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        reentrant_ndr_simple_marshal_io(a)
+    }
+}
+
 /// Stateless re-entrant `NdrSimpleTypeUnmarshall` (ID 188).
-pub fn reentrant_ndr_simple_unmarshal(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+pub fn reentrant_ndr_simple_unmarshal_io(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     sl_finish("NdrSimpleTypeUnmarshall", sl_simple_inner(a.rcx, a.rdx, low_u8(a.r8), false))
 }
 
+/// Legacy `GuestIo.Direct` wrapper for `reentrant_ndr_simple_unmarshal_io`.
+pub fn reentrant_ndr_simple_unmarshal(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        reentrant_ndr_simple_unmarshal_io(a)
+    }
+}
+
 /// Stateless re-entrant `NdrStubGetBuffer` (ID 189).
-pub fn reentrant_ndr_stub_get_buffer(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+pub fn reentrant_ndr_stub_get_buffer_io(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     sl_finish("NdrStubGetBuffer", sl_stub_get_inner(a.rcx, a.rdx, a.r8))
 }
 
+/// Legacy `GuestIo.Direct` wrapper for `reentrant_ndr_stub_get_buffer_io`.
+pub fn reentrant_ndr_stub_get_buffer(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        reentrant_ndr_stub_get_buffer_io(a)
+    }
+}
+
 /// Stateless re-entrant `NdrStubInitialize` (ID 190).
-pub fn reentrant_ndr_stub_initialize(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+pub fn reentrant_ndr_stub_initialize_io(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     sl_finish("NdrStubInitialize", sl_stub_init_inner(a.rcx, a.rdx, a.r8, a.r9))
+}
+
+/// Legacy `GuestIo.Direct` wrapper for `reentrant_ndr_stub_initialize_io`.
+pub fn reentrant_ndr_stub_initialize(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        reentrant_ndr_stub_initialize_io(a)
+    }
 }

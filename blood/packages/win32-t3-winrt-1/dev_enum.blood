@@ -40,7 +40,7 @@ priv fn create_device_info(
     name: str,
     is_enabled: bool,
     is_default: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let obj = alloc_obj(mut st, OKIND_DEV_INFO, [VT_DI])
     if obj == 0u64 { return 0u64 }
     st.dev_infos.insert(obj, DeviceInfoRecord {
@@ -55,7 +55,7 @@ priv fn create_device_info(
 priv fn enumerate_devices_for_filter(
     mut st: Winrt1State,
     filter: str,
-) -> Vec<u64> needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+) -> Vec<u64> needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let lower = ascii_lower_str(filter)
     let include_render = lower.is_empty()
         || lower.contains("e6327cad-dcec-4949-ae8a-991e976a79d2")
@@ -85,7 +85,7 @@ priv fn make_find_all_op(
     mut st: Winrt1State,
     filter: str,
     out: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let items = enumerate_devices_for_filter(mut st, filter)
     let view = create_obj_vector_view(
         mut st,
@@ -113,21 +113,21 @@ priv fn make_find_all_op(
 // `IDeviceInformation`
 // ---------------------------------------------------------------------------
 
-pub fn di_get_id(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn di_get_id(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_DEV_INFO)
     let .Some(d) = st.dev_infos.get_view(base) else { return ret_i32(E_INVALIDARG) }
     let s = d.id.clone()
     ret_i32(write_hstring_out(mut st, s, a.rdx, E_POINTER))
 }
 
-pub fn di_get_name(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn di_get_name(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_DEV_INFO)
     let .Some(d) = st.dev_infos.get_view(base) else { return ret_i32(E_INVALIDARG) }
     let s = d.name.clone()
     ret_i32(write_hstring_out(mut st, s, a.rdx, E_POINTER))
 }
 
-pub fn di_get_enabled(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn di_get_enabled(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 1u64, true) { return ret_i32(E_POINTER) }
     let base = resolve_obj_base(st, a.rcx, OKIND_DEV_INFO)
     let .Some(d) = st.dev_infos.get_view(base) else { return ret_i32(E_INVALIDARG) }
@@ -135,7 +135,7 @@ pub fn di_get_enabled(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_m
     ret_i32(S_OK)
 }
 
-pub fn di_get_default(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn di_get_default(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 1u64, true) { return ret_i32(E_POINTER) }
     let base = resolve_obj_base(st, a.rcx, OKIND_DEV_INFO)
     let .Some(d) = st.dev_infos.get_view(base) else { return ret_i32(E_INVALIDARG) }
@@ -143,13 +143,13 @@ pub fn di_get_default(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_m
     ret_i32(S_OK)
 }
 
-pub fn di_get_enclosure(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn di_get_enclosure(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(a.rdx, 0u64)
     ret_i32(S_OK)
 }
 
-pub fn di_get_props(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn di_get_props(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
     let mv = create_property_map_view(mut st, [])
     if mv == 0u64 {
@@ -168,7 +168,7 @@ pub fn di_update(a: Win64Args) -> u64 {
 // `IDeviceWatcher`
 // ---------------------------------------------------------------------------
 
-priv fn create_device_watcher(mut st: Winrt1State, filter: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn create_device_watcher(mut st: Winrt1State, filter: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let obj = alloc_obj(mut st, OKIND_DEV_WATCHER, [VT_DW])
     if obj == 0u64 { return 0u64 }
     st.dev_watchers.insert(obj, DeviceWatcherRecord {
@@ -195,7 +195,7 @@ pub fn dw_add_event(
     mut st: Winrt1State,
     a: Win64Args,
     which: u8,
-) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_DEV_WATCHER)
     let .Some(dw) = st.dev_watchers.remove(base) else { return ret_i32(E_INVALIDARG) }
     let hr: i32 = match which {
@@ -233,7 +233,7 @@ pub fn dw_rem_event(
     mut st: Winrt1State,
     a: Win64Args,
     which: u8,
-) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_DEV_WATCHER)
     let .Some(dw) = st.dev_watchers.remove(base) else { return ret_i32(E_INVALIDARG) }
     let tok = a.rdx.cast_signed()
@@ -269,7 +269,7 @@ pub fn dw_rem_event(
     ret_i32(S_OK)
 }
 
-pub fn dw_get_status(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn dw_get_status(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
     let base = resolve_obj_base(st, a.rcx, OKIND_DEV_WATCHER)
     let .Some(dw) = st.dev_watchers.get_view(base) else { return ret_i32(E_INVALIDARG) }
@@ -277,7 +277,7 @@ pub fn dw_get_status(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_me
     ret_i32(S_OK)
 }
 
-pub fn dw_start(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn dw_start(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_DEV_WATCHER)
     let .Some(dw) = st.dev_watchers.remove(base) else { return ret_i32(E_INVALIDARG) }
     if !dw.filter.is_empty() && dw.filter.trim().is_empty() {
@@ -320,7 +320,7 @@ pub fn dw_start(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem
     ret_i32(S_OK)
 }
 
-pub fn dw_stop(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn dw_stop(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_DEV_WATCHER)
     let .Some(dw) = st.dev_watchers.remove(base) else { return ret_i32(E_INVALIDARG) }
     if dw.status != WATCHER_STATUS_STARTED && dw.status != WATCHER_STATUS_ENUMERATION_COMPLETED {
@@ -349,7 +349,7 @@ priv fn dis_create_from_id_common(
     mut st: Winrt1State,
     id_hs: u64,
     out: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(out, 0u64)
     let id_s = hstring_to_str(id_hs)
@@ -365,23 +365,23 @@ priv fn dis_create_from_id_common(
     ret_i32(S_OK)
 }
 
-pub fn dis_create_from_id(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn dis_create_from_id(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     dis_create_from_id_common(mut st, a.rdx, a.r8)
 }
 
 pub fn dis_create_from_id_props(
     mut st: Winrt1State,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     dis_create_from_id_common(mut st, a.rdx, a.r9)
 }
 
-pub fn dis_find_all(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn dis_find_all(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
     make_find_all_op(mut st, "", a.rdx)
 }
 
-pub fn dis_find_all_class(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn dis_find_all_class(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.r8, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(a.r8, 0u64)
     let filter = match aqs_filter_for_device_class(low_u32(a.rdx).cast_signed()) {
@@ -391,7 +391,7 @@ pub fn dis_find_all_class(mut st: Winrt1State, a: Win64Args) -> u64 needs { port
     make_find_all_op(mut st, filter, a.r8)
 }
 
-pub fn dis_find_all_aqs(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn dis_find_all_aqs(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.r8, 8u64, true) { return ret_i32(E_POINTER) }
     let filter = hstring_to_str(a.rdx)
     make_find_all_op(mut st, filter, a.r8)
@@ -400,13 +400,13 @@ pub fn dis_find_all_aqs(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_g
 pub fn dis_find_all_aqs_props(
     mut st: Winrt1State,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.r9, 8u64, true) { return ret_i32(E_POINTER) }
     let filter = hstring_to_str(a.rdx)
     make_find_all_op(mut st, filter, a.r9)
 }
 
-pub fn dis_create_watcher(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn dis_create_watcher(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(a.rdx, create_device_watcher(mut st, ""))
     ret_i32(S_OK)
@@ -415,7 +415,7 @@ pub fn dis_create_watcher(mut st: Winrt1State, a: Win64Args) -> u64 needs { port
 pub fn dis_create_watcher_class(
     mut st: Winrt1State,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.r8, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(a.r8, 0u64)
     let filter = match aqs_filter_for_device_class(low_u32(a.rdx).cast_signed()) {
@@ -429,7 +429,7 @@ pub fn dis_create_watcher_class(
 pub fn dis_create_watcher_aqs(
     mut st: Winrt1State,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.r8, 8u64, true) { return ret_i32(E_POINTER) }
     let filter = hstring_to_str(a.rdx)
     wr_u64(a.r8, create_device_watcher(mut st, filter))
@@ -439,14 +439,14 @@ pub fn dis_create_watcher_aqs(
 pub fn dis_create_watcher_aqs_props(
     mut st: Winrt1State,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.r9, 8u64, true) { return ret_i32(E_POINTER) }
     let filter = hstring_to_str(a.rdx)
     wr_u64(a.r9, create_device_watcher(mut st, filter))
     ret_i32(S_OK)
 }
 
-pub fn dis2_get_aqs(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn dis2_get_aqs(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.r8, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(a.r8, 0u64)
     match aqs_filter_for_device_class(low_u32(a.rdx).cast_signed()) {
@@ -458,11 +458,11 @@ pub fn dis2_get_aqs(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest
 pub fn dis2_create_from_id_kind(
     mut st: Winrt1State,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     dis_create_from_id_common(mut st, a.rdx, a.arg(4u64))
 }
 
-pub fn dis2_find_all_kind(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn dis2_find_all_kind(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let out = a.arg(4u64)
     if !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
     let filter = hstring_to_str(a.rdx)
@@ -472,7 +472,7 @@ pub fn dis2_find_all_kind(mut st: Winrt1State, a: Win64Args) -> u64 needs { port
 pub fn dis2_create_watcher_kind(
     mut st: Winrt1State,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let out = a.arg(4u64)
     if !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
     let filter = hstring_to_str(a.rdx)
@@ -484,14 +484,14 @@ pub fn dis2_create_watcher_kind(
 // `IDeviceAccessInformation` & `IDeviceAccessInformationStatics`
 // ---------------------------------------------------------------------------
 
-priv fn create_device_access(mut st: Winrt1State, target_id: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn create_device_access(mut st: Winrt1State, target_id: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let obj = alloc_obj(mut st, OKIND_DEV_ACCESS, [VT_DA])
     if obj == 0u64 { return 0u64 }
     st.dev_accesses.insert(obj, DeviceAccessRecord { target_id: target_id.clone(), events: [] })
     obj
 }
 
-pub fn da_add_changed(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn da_add_changed(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_DEV_ACCESS)
     let .Some(da) = st.dev_accesses.remove(base) else { return ret_i32(E_INVALIDARG) }
     let (next, hr) = append_event_req(mut st, move da.events, a.rdx, a.r8)
@@ -499,7 +499,7 @@ pub fn da_add_changed(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_gue
     ret_i32(hr)
 }
 
-pub fn da_rem_changed(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn da_rem_changed(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_DEV_ACCESS)
     let .Some(da) = st.dev_accesses.remove(base) else { return ret_i32(E_INVALIDARG) }
     let (next, removed) = event_list_remove(move da.events, a.rdx.cast_signed())
@@ -508,13 +508,13 @@ pub fn da_rem_changed(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_gue
     ret_i32(S_OK)
 }
 
-pub fn da_current_status(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn da_current_status(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
     wr_i32(a.rdx, DEVICE_ACCESS_ALLOWED)
     ret_i32(S_OK)
 }
 
-pub fn das_from_id(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn das_from_id(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.r8, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(a.r8, 0u64)
     let s = hstring_to_str(a.rdx)
@@ -524,7 +524,7 @@ pub fn das_from_id(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_
 }
 
 /// Win64 passes 16-byte `GUID` by hidden pointer (`*const Guid`).
-pub fn das_from_class_id(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn das_from_class_id(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.r8, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(a.r8, 0u64)
     let .Some(g) = read_guid_opt(a.rdx) else { return ret_i32(E_INVALIDARG) }
@@ -532,7 +532,7 @@ pub fn das_from_class_id(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_
     ret_i32(S_OK)
 }
 
-pub fn das_from_class(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn das_from_class(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.r8, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(a.r8, 0u64)
     let filter = match aqs_filter_for_device_class(low_u32(a.rdx).cast_signed()) {
@@ -554,7 +554,7 @@ pub fn de_dll_can_unload_now(st: Winrt1State) -> u64 {
 pub fn de_dll_get_activation_factory(
     mut st: Winrt1State,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let out = a.rdx
     if !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(out, 0u64)

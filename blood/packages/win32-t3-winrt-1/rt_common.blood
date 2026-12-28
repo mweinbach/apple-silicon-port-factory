@@ -31,7 +31,7 @@ pub fn create_async_op(
     status: i32,
     error_code: i32,
     result_u64: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let base = alloc_obj(mut st, OKIND_ASYNC_OP, [VT_ASYNC_OP, VT_ASYNC_INFO])
     if base == 0u64 { return 0u64 }
     let id = alloc_async_id(mut st)
@@ -47,7 +47,7 @@ pub fn create_completed_async_obj(
     op_iid: Guid,
     class_name: str,
     result: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     create_async_op(mut st, 0u8, op_iid, class_name, ASYNC_STATUS_COMPLETED, S_OK, result)
 }
 
@@ -56,7 +56,7 @@ pub fn create_completed_async_u32(
     op_iid: Guid,
     class_name: str,
     value: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     create_async_op(mut st, 1u8, op_iid, class_name, ASYNC_STATUS_COMPLETED, S_OK, value.to_u64())
 }
 
@@ -65,20 +65,20 @@ pub fn create_completed_async_bool(
     op_iid: Guid,
     class_name: str,
     value: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     create_async_op(mut st, 2u8, op_iid, class_name, ASYNC_STATUS_COMPLETED, S_OK, bool_u64(value))
 }
 
 pub fn create_completed_async_action(
     mut st: Winrt1State,
     error: i32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let status = if error < 0i32 { ASYNC_STATUS_ERROR } else { ASYNC_STATUS_COMPLETED }
     let code = if error < 0i32 { error } else { S_OK }
     create_async_op(mut st, 3u8, IID_IASYNC_ACTION, "Windows.Foundation.IAsyncAction", status, code, 0u64)
 }
 
-pub fn async_put_completed(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn async_put_completed(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_ASYNC_OP)
     if base == 0u64 { return ret_i32(E_INVALIDARG) }
     let handler = a.rdx
@@ -111,7 +111,7 @@ pub fn async_put_completed(mut st: Winrt1State, a: Win64Args) -> u64 needs { por
     ret_i32(S_OK)
 }
 
-pub fn async_get_completed(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn async_get_completed(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let out = a.rdx
     if !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(out, 0u64)
@@ -127,7 +127,7 @@ pub fn async_get_completed(mut st: Winrt1State, a: Win64Args) -> u64 needs { por
     ret_i32(S_OK)
 }
 
-pub fn async_get_results(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn async_get_results(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_ASYNC_OP)
     if base == 0u64 { return ret_i32(E_INVALIDARG) }
     let .Some(op) = st.async_ops.get_view(base) else { return ret_i32(E_INVALIDARG) }
@@ -162,7 +162,7 @@ pub fn async_get_results(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_
     ret_i32(S_OK)
 }
 
-pub fn async_get_id(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn async_get_id(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
     let base = resolve_obj_base(st, a.rcx, OKIND_ASYNC_OP)
     let .Some(op) = st.async_ops.get_view(base) else { return ret_i32(E_INVALIDARG) }
@@ -171,7 +171,7 @@ pub fn async_get_id(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem
     ret_i32(S_OK)
 }
 
-pub fn async_get_status(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn async_get_status(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
     let base = resolve_obj_base(st, a.rcx, OKIND_ASYNC_OP)
     let .Some(op) = st.async_ops.get_view(base) else { return ret_i32(E_INVALIDARG) }
@@ -180,7 +180,7 @@ pub fn async_get_status(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest
     ret_i32(S_OK)
 }
 
-pub fn async_get_error(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn async_get_error(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
     let base = resolve_obj_base(st, a.rcx, OKIND_ASYNC_OP)
     let .Some(op) = st.async_ops.get_view(base) else { return ret_i32(E_INVALIDARG) }
@@ -201,7 +201,7 @@ pub fn async_cancel(mut st: Winrt1State, a: Win64Args) -> u64 {
     ret_i32(S_OK)
 }
 
-pub fn async_close(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn async_close(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_ASYNC_OP)
     let .Some(op) = st.async_ops.remove(base) else { return ret_i32(E_INVALIDARG) }
     let h = op.handler
@@ -226,7 +226,7 @@ pub fn create_obj_vector_view(
     iterator_iid: Guid,
     class_name: str,
     move items: Vec<u64>,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let base = alloc_obj(mut st, OKIND_OBJ_VEC_VIEW, [VT_OVV, VT_OVI])
     if base == 0u64 { return 0u64 }
     st.obj_vec_views.insert(base, ObjVecViewRecord {
@@ -235,7 +235,7 @@ pub fn create_obj_vector_view(
     base
 }
 
-pub fn ovv_get_at(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn ovv_get_at(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.r8, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(a.r8, 0u64)
     let base = resolve_obj_base(st, a.rcx, OKIND_OBJ_VEC_VIEW)
@@ -251,7 +251,7 @@ pub fn ovv_get_at(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_m
     ret_i32(S_OK)
 }
 
-pub fn ovv_get_size(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn ovv_get_size(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
     let base = resolve_obj_base(st, a.rcx, OKIND_OBJ_VEC_VIEW)
     let .Some(v) = st.obj_vec_views.get_view(base) else { return ret_i32(E_INVALIDARG) }
@@ -259,7 +259,7 @@ pub fn ovv_get_size(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem
     ret_i32(S_OK)
 }
 
-pub fn ovv_index_of(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn ovv_index_of(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.r8, 4u64, true) || !accessible_bytes(a.r9, 1u64, true) { return ret_i32(E_POINTER) }
     wr_u32(a.r8, 0u32)
     wr_u8(a.r9, 0u8)
@@ -275,7 +275,7 @@ pub fn ovv_index_of(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem
     ret_i32(S_OK)
 }
 
-pub fn ovv_get_many(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn ovv_get_many(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let actual_out = a.arg(4u64)
     if !accessible_bytes(actual_out, 4u64, true) { return ret_i32(E_POINTER) }
     wr_u32(actual_out, 0u32)
@@ -302,7 +302,7 @@ pub fn ovv_get_many(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest
     ret_i32(S_OK)
 }
 
-pub fn ovv_first(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn ovv_first(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(a.rdx, 0u64)
     let base = resolve_obj_base(st, a.rcx, OKIND_OBJ_VEC_VIEW)
@@ -319,7 +319,7 @@ pub fn ovv_first(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_me
     ret_i32(S_OK)
 }
 
-pub fn oit_current(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn oit_current(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(a.rdx, 0u64)
     let base = resolve_obj_base(st, a.rcx, OKIND_OBJ_VEC_ITER)
@@ -335,7 +335,7 @@ pub fn oit_current(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_
     ret_i32(S_OK)
 }
 
-pub fn oit_has_current(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn oit_has_current(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 1u64, true) { return ret_i32(E_POINTER) }
     let base = resolve_obj_base(st, a.rcx, OKIND_OBJ_VEC_ITER)
     let .Some(it) = st.obj_vec_iters.lookup(base) else { return ret_i32(E_INVALIDARG) }
@@ -344,7 +344,7 @@ pub fn oit_has_current(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_
     ret_i32(S_OK)
 }
 
-pub fn oit_move_next(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn oit_move_next(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 1u64, true) { return ret_i32(E_POINTER) }
     let base = resolve_obj_base(st, a.rcx, OKIND_OBJ_VEC_ITER)
     let .Some(it) = st.obj_vec_iters.remove(base) else { return ret_i32(E_INVALIDARG) }
@@ -361,7 +361,7 @@ pub fn oit_move_next(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_gues
     ret_i32(S_OK)
 }
 
-pub fn oit_get_many(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn oit_get_many(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.r9, 4u64, true) { return ret_i32(E_POINTER) }
     wr_u32(a.r9, 0u32)
     let base = resolve_obj_base(st, a.rcx, OKIND_OBJ_VEC_ITER)
@@ -393,14 +393,14 @@ pub fn oit_get_many(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest
 // `IVectorView<HSTRING>` / `IVector<HSTRING>` / `IIterator<HSTRING>`
 // ---------------------------------------------------------------------------
 
-pub fn create_hstring_vector_view(mut st: Winrt1State, move items: Vec<str>) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn create_hstring_vector_view(mut st: Winrt1State, move items: Vec<str>) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let base = alloc_obj(mut st, OKIND_HSTR_VEC_VIEW, [VT_HVV, VT_HVI])
     if base == 0u64 { return 0u64 }
     st.hstr_vecs.insert(base, move items)
     base
 }
 
-pub fn create_hstring_vector(mut st: Winrt1State, move items: Vec<str>) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn create_hstring_vector(mut st: Winrt1State, move items: Vec<str>) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let base = alloc_obj(mut st, OKIND_HSTR_VEC, [VT_HV, VT_HVEC_I])
     if base == 0u64 { return 0u64 }
     st.hstr_vecs.insert(base, move items)
@@ -413,7 +413,7 @@ priv fn clone_str_vec(src: [str]) -> Vec<str> {
     move out
 }
 
-pub fn hstr_col_get_at(mut st: Winrt1State, a: Win64Args, kind: u8) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn hstr_col_get_at(mut st: Winrt1State, a: Win64Args, kind: u8) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.r8, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(a.r8, 0u64)
     let base = resolve_obj_base(st, a.rcx, kind)
@@ -428,7 +428,7 @@ pub fn hstr_col_get_at(mut st: Winrt1State, a: Win64Args, kind: u8) -> u64 needs
     ret_i32(write_hstring_out(mut st, s, a.r8, E_POINTER))
 }
 
-pub fn hstr_col_get_size(st: Winrt1State, a: Win64Args, kind: u8) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn hstr_col_get_size(st: Winrt1State, a: Win64Args, kind: u8) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
     let base = resolve_obj_base(st, a.rcx, kind)
     let .Some(v) = st.hstr_vecs.get_view(base) else { return ret_i32(E_INVALIDARG) }
@@ -436,7 +436,7 @@ pub fn hstr_col_get_size(st: Winrt1State, a: Win64Args, kind: u8) -> u64 needs {
     ret_i32(S_OK)
 }
 
-pub fn hstr_col_index_of(st: Winrt1State, a: Win64Args, kind: u8) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn hstr_col_index_of(st: Winrt1State, a: Win64Args, kind: u8) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.r8, 4u64, true) || !accessible_bytes(a.r9, 1u64, true) { return ret_i32(E_POINTER) }
     wr_u32(a.r8, 0u32)
     wr_u8(a.r9, 0u8)
@@ -454,7 +454,7 @@ pub fn hstr_col_index_of(st: Winrt1State, a: Win64Args, kind: u8) -> u64 needs {
     ret_i32(S_OK)
 }
 
-pub fn hstr_col_get_many(mut st: Winrt1State, a: Win64Args, kind: u8) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn hstr_col_get_many(mut st: Winrt1State, a: Win64Args, kind: u8) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let actual = a.arg(4u64)
     if !accessible_bytes(actual, 4u64, true) { return ret_i32(E_POINTER) }
     wr_u32(actual, 0u32)
@@ -477,7 +477,7 @@ pub fn hstr_col_get_many(mut st: Winrt1State, a: Win64Args, kind: u8) -> u64 nee
     ret_i32(S_OK)
 }
 
-pub fn hstr_col_first(mut st: Winrt1State, a: Win64Args, kind: u8) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn hstr_col_first(mut st: Winrt1State, a: Win64Args, kind: u8) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(a.rdx, 0u64)
     let base = resolve_obj_base(st, a.rcx, kind)
@@ -490,7 +490,7 @@ pub fn hstr_col_first(mut st: Winrt1State, a: Win64Args, kind: u8) -> u64 needs 
     ret_i32(S_OK)
 }
 
-pub fn hv_get_view(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn hv_get_view(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
     let base = resolve_obj_base(st, a.rcx, OKIND_HSTR_VEC)
     let .Some(v) = st.hstr_vecs.get_view(base) else { return ret_i32(E_INVALIDARG) }
@@ -499,7 +499,7 @@ pub fn hv_get_view(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_
     ret_i32(S_OK)
 }
 
-pub fn hv_set_at(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn hv_set_at(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_HSTR_VEC)
     let s = hstring_to_str(a.r8)
     let idx = low_u32(a.rdx).to_u64()
@@ -513,7 +513,7 @@ pub fn hv_set_at(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_me
     ret_i32(S_OK)
 }
 
-pub fn hv_insert_at(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn hv_insert_at(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_HSTR_VEC)
     let s = hstring_to_str(a.r8)
     let idx = low_u32(a.rdx).to_u64()
@@ -546,7 +546,7 @@ pub fn hv_remove_at(mut st: Winrt1State, a: Win64Args) -> u64 {
     ret_i32(S_OK)
 }
 
-pub fn hv_append(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn hv_append(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_HSTR_VEC)
     let s = hstring_to_str(a.rdx)
     let .Some(v) = st.hstr_vecs.remove(base) else { return ret_i32(E_INVALIDARG) }
@@ -570,7 +570,7 @@ pub fn hv_clear(mut st: Winrt1State, a: Win64Args) -> u64 {
     ret_i32(S_OK)
 }
 
-pub fn hv_replace_all(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn hv_replace_all(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_HSTR_VEC)
     if base == 0u64 { return ret_i32(E_INVALIDARG) }
     let count = low_u32(a.rdx).to_u64()
@@ -583,7 +583,7 @@ pub fn hv_replace_all(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_gue
     ret_i32(S_OK)
 }
 
-pub fn hit_current(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn hit_current(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(a.rdx, 0u64)
     let base = resolve_obj_base(st, a.rcx, OKIND_HSTR_ITER)
@@ -596,7 +596,7 @@ pub fn hit_current(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_
     ret_i32(write_hstring_out(mut st, s, a.rdx, E_POINTER))
 }
 
-pub fn hit_has_current(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn hit_has_current(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 1u64, true) { return ret_i32(E_POINTER) }
     let base = resolve_obj_base(st, a.rcx, OKIND_HSTR_ITER)
     let .Some(it) = st.hstr_iters.get_view(base) else { return ret_i32(E_INVALIDARG) }
@@ -604,7 +604,7 @@ pub fn hit_has_current(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_
     ret_i32(S_OK)
 }
 
-pub fn hit_move_next(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn hit_move_next(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 1u64, true) { return ret_i32(E_POINTER) }
     let base = resolve_obj_base(st, a.rcx, OKIND_HSTR_ITER)
     let .Some(it) = st.hstr_iters.remove(base) else { return ret_i32(E_INVALIDARG) }
@@ -622,7 +622,7 @@ pub fn hit_move_next(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_gues
     ret_i32(S_OK)
 }
 
-pub fn hit_get_many(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn hit_get_many(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.r9, 4u64, true) { return ret_i32(E_POINTER) }
     wr_u32(a.r9, 0u32)
     let base = resolve_obj_base(st, a.rcx, OKIND_HSTR_ITER)
@@ -658,7 +658,7 @@ pub fn hit_get_many(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest
 pub fn collect_iterable_hstrings(
     mut st: Winrt1State,
     iterable: u64,
-) -> Result<Vec<str>, i32> needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+) -> Result<Vec<str>, i32> needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if iterable == 0u64 { return .Ok([]) }
     let scratch = state_heap_alloc(mut st, 16u64, true)
     if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
@@ -696,14 +696,14 @@ pub fn collect_iterable_hstrings(
 pub fn create_property_map_view(
     mut st: Winrt1State,
     move entries: Vec<PropMapEntry>,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let base = alloc_obj(mut st, OKIND_PROP_MAP_VIEW, [VT_PMAP, VT_PMAP_I])
     if base == 0u64 { return 0u64 }
     st.prop_map_views.insert(base, PropMapViewRecord { entries: move entries })
     base
 }
 
-pub fn pmap_lookup(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn pmap_lookup(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.r8, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(a.r8, 0u64)
     let base = resolve_obj_base(st, a.rcx, OKIND_PROP_MAP_VIEW)
@@ -722,7 +722,7 @@ pub fn pmap_lookup(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_
     ret_i32(E_BOUNDS)
 }
 
-pub fn pmap_size(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn pmap_size(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
     let base = resolve_obj_base(st, a.rcx, OKIND_PROP_MAP_VIEW)
     let .Some(m) = st.prop_map_views.get_view(base) else { return ret_i32(E_INVALIDARG) }
@@ -730,7 +730,7 @@ pub fn pmap_size(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.Gu
     ret_i32(S_OK)
 }
 
-pub fn pmap_has_key(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn pmap_has_key(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.r8, 1u64, true) { return ret_i32(E_POINTER) }
     let base = resolve_obj_base(st, a.rcx, OKIND_PROP_MAP_VIEW)
     let key = hstring_to_str(a.rdx)
@@ -744,13 +744,13 @@ pub fn pmap_has_key(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem
     ret_i32(S_OK)
 }
 
-pub fn pmap_split(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn pmap_split(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     wr_null_out(a.rdx)
     wr_null_out(a.r8)
     ret_i32(S_OK)
 }
 
-pub fn pmap_first(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn pmap_first(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
     let base = resolve_obj_base(st, a.rcx, OKIND_PROP_MAP_VIEW)
     if base == 0u64 { return ret_i32(E_INVALIDARG) }
@@ -765,7 +765,7 @@ pub fn pmap_first(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_m
     ret_i32(S_OK)
 }
 
-priv fn alloc_kvp(mut st: Winrt1State, key: str, val: u64) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+priv fn alloc_kvp(mut st: Winrt1State, key: str, val: u64) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if val != 0u64 { let _ = com_add_ref(mut st, val) }
     let kvp = alloc_obj(mut st, OKIND_PROP_KVP, [VT_PKVP])
     if kvp == 0u64 {
@@ -776,14 +776,14 @@ priv fn alloc_kvp(mut st: Winrt1State, key: str, val: u64) -> u64 needs { port_g
     kvp
 }
 
-pub fn pkvp_get_key(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn pkvp_get_key(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_PROP_KVP)
     let .Some(kvp) = st.prop_kvps.get_view(base) else { return ret_i32(E_INVALIDARG) }
     let k = kvp.key.clone()
     ret_i32(write_hstring_out(mut st, k, a.rdx, E_POINTER))
 }
 
-pub fn pkvp_get_val(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn pkvp_get_val(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(a.rdx, 0u64)
     let base = resolve_obj_base(st, a.rcx, OKIND_PROP_KVP)
@@ -796,7 +796,7 @@ pub fn pkvp_get_val(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest
     ret_i32(S_OK)
 }
 
-pub fn pmi_current(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn pmi_current(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(a.rdx, 0u64)
     let base = resolve_obj_base(st, a.rcx, OKIND_PROP_MAP_ITER)
@@ -814,7 +814,7 @@ pub fn pmi_current(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_
     ret_i32(S_OK)
 }
 
-pub fn pmi_has_current(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn pmi_has_current(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 1u64, true) { return ret_i32(E_POINTER) }
     let base = resolve_obj_base(st, a.rcx, OKIND_PROP_MAP_ITER)
     let .Some(it) = st.prop_map_iters.lookup(base) else { return ret_i32(E_INVALIDARG) }
@@ -823,7 +823,7 @@ pub fn pmi_has_current(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_
     ret_i32(S_OK)
 }
 
-pub fn pmi_move_next(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn pmi_move_next(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 1u64, true) { return ret_i32(E_POINTER) }
     let base = resolve_obj_base(st, a.rcx, OKIND_PROP_MAP_ITER)
     let .Some(it) = st.prop_map_iters.remove(base) else { return ret_i32(E_INVALIDARG) }
@@ -840,7 +840,7 @@ pub fn pmi_move_next(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_gues
     ret_i32(S_OK)
 }
 
-pub fn pmi_get_many(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn pmi_get_many(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.r9, 4u64, true) { return ret_i32(E_POINTER) }
     wr_u32(a.r9, 0u32)
     let base = resolve_obj_base(st, a.rcx, OKIND_PROP_MAP_ITER)
@@ -866,14 +866,14 @@ pub fn pmi_get_many(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest
     ret_i32(S_OK)
 }
 
-pub fn create_reference_u8(mut st: Winrt1State, value: u8) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn create_reference_u8(mut st: Winrt1State, value: u8) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let base = alloc_obj(mut st, OKIND_REF_U8, [VT_REF_U8])
     if base == 0u64 { return 0u64 }
     st.ref_u8s.insert(base, value)
     base
 }
 
-pub fn ref_u8_get_value(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn ref_u8_get_value(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 1u64, true) { return ret_i32(E_POINTER) }
     let base = resolve_obj_base(st, a.rcx, OKIND_REF_U8)
     let .Some(v) = st.ref_u8s.lookup(base) else { return ret_i32(E_INVALIDARG) }
@@ -889,7 +889,7 @@ pub fn create_local_buffer(
     mut st: Winrt1State,
     capacity: u32,
     initial: [u8],
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if capacity > 0x7FFF_FFFFu32 { return .Err(E_INVALIDARG) }
     let cap64 = max_u64(capacity.to_u64(), initial.len())
     if cap64 > 0x7FFF_FFFFu64 { return .Err(E_INVALIDARG) }
@@ -905,7 +905,7 @@ pub fn create_local_buffer(
     .Ok(base)
 }
 
-pub fn buf_get_capacity(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn buf_get_capacity(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
     let base = resolve_obj_base(st, a.rcx, OKIND_BUFFER)
     let .Some(b) = st.buffers.lookup(base) else { return ret_i32(E_INVALIDARG) }
@@ -913,7 +913,7 @@ pub fn buf_get_capacity(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest
     ret_i32(S_OK)
 }
 
-pub fn buf_get_length(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn buf_get_length(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
     let base = resolve_obj_base(st, a.rcx, OKIND_BUFFER)
     let .Some(b) = st.buffers.lookup(base) else { return ret_i32(E_INVALIDARG) }
@@ -930,7 +930,7 @@ pub fn buf_put_length(mut st: Winrt1State, a: Win64Args) -> u64 {
     ret_i32(S_OK)
 }
 
-pub fn bba_buffer(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn bba_buffer(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
     let base = resolve_obj_base(st, a.rcx, OKIND_BUFFER)
     let .Some(b) = st.buffers.lookup(base) else { return ret_i32(E_INVALIDARG) }
@@ -947,7 +947,7 @@ pub fn create_local_prop_val(
     kind: u32,
     move raw: Vec<u8>,
     move strings: Vec<str>,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let base = alloc_obj(mut st, OKIND_PROP_VAL, [VT_PV])
     if base == 0u64 { return 0u64 }
     st.prop_vals.insert(base, PropValRecord { kind, raw: move raw, strings: move strings })
@@ -988,7 +988,7 @@ priv fn pv_array_kind_width(idx: u32) -> (u32, u64) {
     (1024u32 + k, w)
 }
 
-pub fn pv_get_type(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn pv_get_type(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
     let base = resolve_obj_base(st, a.rcx, OKIND_PROP_VAL)
     let .Some(pv) = st.prop_vals.get_view(base) else { return ret_i32(E_INVALIDARG) }
@@ -996,7 +996,7 @@ pub fn pv_get_type(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.
     ret_i32(S_OK)
 }
 
-pub fn pv_get_is_numeric(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn pv_get_is_numeric(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 1u64, true) { return ret_i32(E_POINTER) }
     let base = resolve_obj_base(st, a.rcx, OKIND_PROP_VAL)
     let .Some(pv) = st.prop_vals.get_view(base) else { return ret_i32(E_INVALIDARG) }
@@ -1005,7 +1005,7 @@ pub fn pv_get_is_numeric(st: Winrt1State, a: Win64Args) -> u64 needs { port_gues
     ret_i32(S_OK)
 }
 
-pub fn pv_get_scalar(mut st: Winrt1State, idx: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn pv_get_scalar(mut st: Winrt1State, idx: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let (want_kind, width, zero_on_err) = pv_scalar_kind_width(idx)
     if !accessible_bytes(a.rdx, width, true) { return ret_i32(E_POINTER) }
     let base = resolve_obj_base(st, a.rcx, OKIND_PROP_VAL)
@@ -1025,7 +1025,7 @@ pub fn pv_get_scalar(mut st: Winrt1State, idx: u32, a: Win64Args) -> u64 needs {
     ret_i32(S_OK)
 }
 
-pub fn pv_get_array(mut st: Winrt1State, idx: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn pv_get_array(mut st: Winrt1State, idx: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let out_len = a.rdx
     let out_ptr = a.r8
     if accessible_bytes(out_len, 4u64, true) { wr_u32(out_len, 0u32) }

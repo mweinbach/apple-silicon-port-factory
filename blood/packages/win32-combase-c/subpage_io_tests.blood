@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Subpage `GuestIo` routing tests for `win32_combase_c` over a real
+/// 16 KiB `PROT_NONE` host mapping with subpage 1 (`[0x1000..0x2000)`) denied.
+namespace win32_combase_c
+
+priv const SP_C3_LEN: u64 = 16384u64
+priv const SP_C3_DENY_LO: u64 = 4096u64
+priv const SP_C3_DENY_HI: u64 = 8192u64
+
+priv fn sp_c3_xlate(guard: u64, backing: u64, addr: u64, len: u64) -> Option<u64> {
+    if len == 0u64 { return .Some(addr) }
+    let .Ok(end) = try std.u64.checked_add(addr, len) else { return .None }
+    let g_end = guard + SP_C3_LEN
+    if addr >= g_end || end <= guard { return .Some(addr) }
+    if addr < guard || end > g_end { return .None }
+    let off = addr - guard
+    let off_end = end - guard
+    if off < SP_C3_DENY_HI && off_end > SP_C3_DENY_LO { return .None }
+    .Some(backing + off)
+}
+
+priv fn sp_c3_bump(count_va: u64, off: u64) needs { port_guest_mem.GuestMemSys } {
+    let cur = port_guest_mem.GuestMemSys.rd_u64(count_va + off)
+    port_guest_mem.GuestMemSys.wr_u64(count_va + off, cur + 1u64)
+}
+
+priv fn sp_c3_put_wstr(dst: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let enc = win32_rt_base.utf8_to_utf16le_z(s)
+    let _ = (try port_guest_mem.write_from(dst, enc.view_of())).is_ok()
+}
+
+priv layer MockSubpageIoC3(
+    guard: u64,
+    backing: u64,
+    count_va: u64,
+): win32_rt_base.GuestIo needs { port_guest_mem.GuestMemSys } {
+    fn probe(addr: u64, len: u64, write: bool) -> bool {
+        let .Some(tva) = sp_c3_xlate(guard, backing, addr, len) else { return false }
+        if tva != addr { sp_c3_bump(count_va, 0u64) }
+        win32_rt_base.direct_probe_span(tva, len, write)
+    }
+
+    fn read_into(addr: u64, mut dst: [u8]) -> bool {
+        let .Some(tva) = sp_c3_xlate(guard, backing, addr, dst.len()) else { return false }
+        if tva != addr { sp_c3_bump(count_va, 8u64) }
+        win32_rt_base.direct_read_into(tva, mut dst)
+    }
+
+    fn write_from(addr: u64, src: [u8]) -> bool {
+        let .Some(tva) = sp_c3_xlate(guard, backing, addr, src.len()) else { return false }
+        if tva != addr { sp_c3_bump(count_va, 16u64) }
+        win32_rt_base.direct_write_from(tva, src)
+    }
+
+    fn read_cstr_z(addr: u64, unit_bytes: u64, max_units: u64) -> Option<Vec<u8>> {
+        if (unit_bytes != 1u64 && unit_bytes != 2u64) || addr < 0x10000u64 || max_units == 0u64 {
+            return .None
+        }
+        if addr < guard || addr >= guard + SP_C3_LEN {
+            return win32_rt_base.direct_read_cstr_z(addr, unit_bytes, max_units)
+        }
+        let out: Vec<u8> = []
+        let cur = addr
+        for _ in 0u64..max_units {
+            let .Some(tva) = sp_c3_xlate(guard, backing, cur, unit_bytes) else { return .None }
+            sp_c3_bump(count_va, 8u64)
+            let b0 = port_guest_mem.GuestMemSys.rd_u8(tva)
+            if unit_bytes == 1u64 {
+                if b0 == 0u8 { return .Some(move out) }
+                out.push(b0)
+            } else {
+                let b1 = port_guest_mem.GuestMemSys.rd_u8(tva + 1u64)
+                if b0 == 0u8 && b1 == 0u8 { return .Some(move out) }
+                out.push(b0)
+                out.push(b1)
+            }
+            cur += unit_bytes
+        }
+        .None
+    }
+}
+
+test "combase_c dispatch_token_with_host_io routes through GuestIo on PROT_NONE subpage" {
+    provide { port_guest_mem.GuestMemSys } {
+        let span = std.num.max(port_guest_mem.page_size(), SP_C3_LEN)
+        let guard = port_guest_mem.vm_alloc(0u64, span, port_guest_mem.PROT_NONE, false)?
+        let backing = port_guest_mem.vm_alloc(0u64, span, port_guest_mem.PROT_RW, false)?
+        let st = new()
+        defer {
+            st.destroy()
+            let _ = (try port_guest_mem.vm_free(backing, span)).is_ok()
+            let _ = (try port_guest_mem.vm_free(guard, span)).is_ok()
+        }
+        port_guest_mem.GuestMemSys.fill(backing, 0xCCu8, SP_C3_LEN)
+        let cfg = backing + 0x2000u64
+        port_guest_mem.GuestMemSys.zero(cfg, 0x200u64)
+        cfg_wr(cfg, 0xE8u64, 1u64)
+        let count_va = backing + 0x3F00u64
+        port_guest_mem.GuestMemSys.zero(count_va, 32u64)
+
+        let .Some(id_piid) = export_id_by_name("RoGetParameterizedTypeInstanceIID") else { assert false; return }
+        let .Some(tok_piid) = export_token(id_piid) else { assert false; return }
+
+        sp_c3_put_wstr(backing + 128u64, "Reference")
+        sp_c3_put_wstr(backing + 192u64, "UInt32")
+        port_guest_mem.GuestMemSys.wr_u64(backing + 64u64, backing + 128u64)
+        port_guest_mem.GuestMemSys.wr_u64(backing + 72u64, backing + 192u64)
+        port_guest_mem.GuestMemSys.wr_u64(backing + 80u64, guard + 128u64)
+        port_guest_mem.GuestMemSys.wr_u64(backing + 88u64, guard + 192u64)
+
+        // Legacy wrapper still routes via `GuestIo.Direct`.
+        provide { win32_rt_base.GuestIo.Direct } {
+            let loc0 = t_make_com_obj(mut st, [FN_META_LOCATOR])
+            provide { MockHost(cfg) } {
+                assert dispatch_token_with_host(mut st, tok_piid, Win64Args { rcx: 2u64, rdx: backing + 64u64, r8: loc0, r9: backing + 256u64 }) == .Some(.Return(S_OK.cast_unsigned()))
+                assert guid_to_braced(guest_read_guid_raw(backing + 256u64), false) == "{513ef3af-e784-5325-a91e-97c2b8111cf3}"
+            }
+        }
+
+        provide { MockSubpageIoC3(guard, backing, count_va) } {
+            let loc1 = t_make_com_obj(mut st, [FN_META_LOCATOR])
+            let mb_va = priv_alloc_zero(mut st, META_BUF_HDR + META_BUF_CAP)
+            port_guest_mem.GuestMemSys.wr_u64(mb_va + 8u64, META_BUF_MAGIC)
+            port_guest_mem.GuestMemSys.wr_u32(mb_va + 60u64, META_BUF_CAP.to_u32())
+            provide { MockHost(cfg) } {
+                assert dispatch_token_with_host_io(mut st, tok_piid, Win64Args { rcx: 2u64, rdx: guard + 80u64, r8: loc1, r9: guard + 288u64 }) == .Some(.Return(S_OK.cast_unsigned()))
+                assert guid_to_braced(guest_read_guid_raw(backing + 288u64), false) == "{513ef3af-e784-5325-a91e-97c2b8111cf3}"
+
+                // Straddling 16-byte IID output at +4088..+4104 rejects without partial write.
+                port_guest_mem.GuestMemSys.fill(backing + 4088u64, 0xCCu8, 16u64)
+                assert dispatch_token_with_host_io(mut st, tok_piid, Win64Args { rcx: 2u64, rdx: guard + 80u64, r8: loc1, r9: guard + 4088u64 }) == .Some(.Return(E_POINTER.cast_unsigned()))
+                assert port_guest_mem.GuestMemSys.rd_u64(backing + 4088u64) == 0xCCCC_CCCC_CCCC_CCCCu64
+
+                // Denied subpage 1 for IID output or elements rejects cleanly.
+                assert dispatch_token_with_host_io(mut st, tok_piid, Win64Args { rcx: 2u64, rdx: guard + 80u64, r8: loc1, r9: guard + 4096u64 }) == .Some(.Return(E_POINTER.cast_unsigned()))
+                let .Some(.Return(r_el)) = dispatch_token_with_host_io(mut st, tok_piid, Win64Args { rcx: 2u64, rdx: guard + 4096u64, r8: loc1, r9: guard + 288u64 }) else { assert false; return }
+                assert r_el.cast_signed() < 0i32
+
+                // Re-entrant stateless metadata builder routes GUID reads through GuestIo.
+                assert reentrant_meta_builder_io(8u64, Win64Args { rcx: mb_va, rdx: guard + 256u64, r8: 2u64 }) == S_OK.cast_unsigned().to_u64()
+                assert reentrant_meta_builder_io(8u64, Win64Args { rcx: guard + 4096u64, rdx: guard + 256u64, r8: 2u64 }) == E_INVALIDARG.cast_unsigned().to_u64()
+            }
+        }
+        assert port_guest_mem.GuestMemSys.rd_u64(count_va + 0u64) > 0u64
+        assert port_guest_mem.GuestMemSys.rd_u64(count_va + 8u64) > 0u64
+        assert port_guest_mem.GuestMemSys.rd_u64(count_va + 16u64) > 0u64
+    }
+}

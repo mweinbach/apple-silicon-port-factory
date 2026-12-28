@@ -16,7 +16,7 @@ priv const PS_LIMIT: u64 = 16u64 * 1024u64 * 1024u64
 pub fn ro_create_non_agile_property_set(
     mut st: Winrt1State,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let out = a.rcx
     if !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
     let owner = if current_is_apartment() {
@@ -33,7 +33,7 @@ pub fn ro_create_non_agile_property_set(
 pub fn ro_create_property_set_serializer(
     mut st: Winrt1State,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let out = a.rcx
     if !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
     let obj = alloc_obj(mut st, OKIND_PROP_SET_SERIALIZER, [VT_PSS])
@@ -101,7 +101,8 @@ priv fn ps_push_string(mut buf: Vec<u8>, s: str) -> Result<(), i32> {
 }
 
 priv fn ps_take_string(mut st: Winrt1State, handle: u64) -> Result<str, i32> needs {
-    port_guest_mem.GuestMemSys, Winrt1Host
+    port_guest_mem.GuestMemSys, Winrt1Host,
+    win32_rt_base.GuestIo
 } {
     let s = match checked_hstring(st, handle) {
         .Ok(v) => v
@@ -112,7 +113,8 @@ priv fn ps_take_string(mut st: Winrt1State, handle: u64) -> Result<str, i32> nee
 }
 
 priv fn ps_checked_query(mut st: Winrt1State, obj: u64, iid: Guid) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, Winrt1Host
+    port_guest_mem.GuestMemSys, Winrt1Host,
+    win32_rt_base.GuestIo
 } {
     match validate_com_method(st, obj, 0u64) { .Ok(_) => {}, .Err(hr) => return .Err(hr) }
     let scratch = state_heap_alloc(mut st, 24u64, true)
@@ -132,7 +134,8 @@ priv fn ps_checked_query(mut st: Winrt1State, obj: u64, iid: Guid) -> Result<u64
 }
 
 priv fn ps_get(mut st: Winrt1State, value: u64, slot: u64, out: u64, items: u64) -> Result<(), i32> needs {
-    port_guest_mem.GuestMemSys, Winrt1Host
+    port_guest_mem.GuestMemSys, Winrt1Host,
+    win32_rt_base.GuestIo
 } {
     let target = match validate_com_method(st, value, slot) { .Ok(t) => t, .Err(hr) => return .Err(hr) }
     let hr = match invoke_fn(mut st, target, [value, out, items, 0u64, 0u64, 0u64, 0u64, 0u64]) {
@@ -146,7 +149,7 @@ priv fn ps_encode_value(
     mut st: Winrt1State,
     mut buf: Vec<u8>,
     obj: u64,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let pv = match ps_checked_query(mut st, obj, IID_IPROPERTY_VALUE) {
         .Ok(p) => p
         .Err(hr) => return .Err(hr)
@@ -167,7 +170,7 @@ priv fn ps_encode_pv_inner(
     mut buf: Vec<u8>,
     pv: u64,
     scratch: u64,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     wr_zero(scratch, 16u64)
     match ps_get(mut st, pv, 6u64, scratch, 0u64) { .Ok(()) => {}, .Err(hr) => return .Err(hr) }
     let kind = rd_u32(scratch)
@@ -224,7 +227,8 @@ priv fn ps_encode_pv_inner(
 }
 
 priv fn ps_encode(mut st: Winrt1State, set_va: u64) -> Result<Vec<u8>, i32> needs {
-    port_guest_mem.GuestMemSys, Winrt1Host
+    port_guest_mem.GuestMemSys, Winrt1Host,
+    win32_rt_base.GuestIo
 } {
     let snap = match pset_snapshot(mut st, set_va) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
     if snap.len() > PS_MAX_ENTRIES {
@@ -261,7 +265,8 @@ priv fn ps_encode(mut st: Winrt1State, set_va: u64) -> Result<Vec<u8>, i32> need
 }
 
 priv fn ps_read_buffer(mut st: Winrt1State, buffer_va: u64) -> Result<Vec<u8>, i32> needs {
-    port_guest_mem.GuestMemSys, Winrt1Host
+    port_guest_mem.GuestMemSys, Winrt1Host,
+    win32_rt_base.GuestIo
 } {
     match Winrt1Host.read_buffer(buffer_va) {
         .Handled(r) => return r
@@ -293,7 +298,7 @@ priv fn ps_read_buffer_inner(
     obj: u64,
     access: u64,
     scratch: u64,
-) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     wr_zero(scratch, 16u64)
     match ps_get(mut st, obj, 6u64, scratch, 0u64) { .Ok(()) => {}, .Err(hr) => return .Err(hr) }
     let cap = rd_u32(scratch).to_u64()
@@ -334,7 +339,7 @@ priv fn ps_make_prop_val(
     count: u32,
     move raw: Vec<u8>,
     move strings: Vec<str>,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     match Winrt1Host.create_property_value(kind, count, raw.view_of(), strings.view_of()) {
         .Handled(r) => return r
         .Unavailable => {}
@@ -347,7 +352,7 @@ priv fn ps_decode_value(
     mut st: Winrt1State,
     data: [u8],
     pos: u64,
-) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let (kind, p1) = match ps_read_u32(data, pos) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
     if kind == PS_NULL { return .Ok((0u64, p1)) }
     if kind == 0u32 {
@@ -404,7 +409,8 @@ priv fn ps_decode_value(
 }
 
 priv fn ps_decode(mut st: Winrt1State, data: [u8]) -> Result<Map<str, u64>, i32> needs {
-    port_guest_mem.GuestMemSys, Winrt1Host
+    port_guest_mem.GuestMemSys, Winrt1Host,
+    win32_rt_base.GuestIo
 } {
     if data.len() < 8u64 { return .Err(E_INVALIDARG) }
     if data[0] != 0x50u8 || data[1] != 0x53u8 || data[2] != 0x30u8 || data[3] != 0x31u8 {
@@ -441,14 +447,15 @@ priv fn ps_decode(mut st: Winrt1State, data: [u8]) -> Result<Map<str, u64>, i32>
 }
 
 priv fn drop_map_com_vals_pub(mut st: Winrt1State, move m: Map<str, u64>) needs {
-    port_guest_mem.GuestMemSys, Winrt1Host
+    port_guest_mem.GuestMemSys, Winrt1Host,
+    win32_rt_base.GuestIo
 } {
     let ptrs: Vec<u64> = []
     for v in m.values_view() { if v != 0u64 { ptrs.push(v) } }
     for p in ptrs.view_of() { let _ = com_release(mut st, p) }
 }
 
-pub fn pss_serialize(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn pss_serialize(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let set_va = a.rdx
     let out = a.r8
     if !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
@@ -465,7 +472,7 @@ pub fn pss_serialize(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_gues
     }
 }
 
-pub fn pss_deserialize(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn pss_deserialize(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let set_va = a.rdx
     let buf_va = a.r8
     if set_va == 0u64 || buf_va == 0u64 { return ret_i32(E_INVALIDARG) }

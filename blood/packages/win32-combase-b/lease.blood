@@ -23,7 +23,8 @@ pub enum CombaseBUnlockedResult {
 }
 
 priv fn com_invoke_fn_unlocked(fn_va: u64, obj_va: u64, extra: [u64]) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease,
+    win32_rt_base.GuestIo
 } {
     if is_com_vtable_va(fn_va) {
         let slot = (fn_va - COM_VTABLE_BASE) / DISPATCH_STRIDE
@@ -59,7 +60,8 @@ priv fn com_invoke_fn_unlocked(fn_va: u64, obj_va: u64, extra: [u64]) -> Option<
 }
 
 priv fn com_release_unlocked(obj_va: u64) needs {
-    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease,
+    win32_rt_base.GuestIo
 } {
     if obj_va == 0u64 { return }
     let .Some(st) = CombaseBStateLease.take() else { return }
@@ -72,7 +74,8 @@ priv fn com_release_unlocked(obj_va: u64) needs {
 }
 
 priv fn disc_invoke_on_disconnect_unlocked(cb_va: u64, context: u64) needs {
-    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = CombaseBStateLease.take() else { return }
     let target_res = validate_com_method(st, cb_va, 3u64)
@@ -84,7 +87,8 @@ priv fn disc_invoke_on_disconnect_unlocked(cb_va: u64, context: u64) needs {
 }
 
 priv fn cleanup_notify_disconnect_unlocked(apt: ApartmentId, canonical: u64) needs {
-    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease,
+    win32_rt_base.GuestIo
 } {
     let key = AptObjKey { apartment: apt, canonical }
     let .Some(st) = CombaseBStateLease.take() else { return }
@@ -150,7 +154,8 @@ priv fn cleanup_notify_disconnect_unlocked(apt: ApartmentId, canonical: u64) nee
 }
 
 priv fn co_disconnect_object_unlocked(obj_va: u64, reserved: u32) -> CombaseBUnlockedResult needs {
-    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease,
+    win32_rt_base.GuestIo
 } {
     if obj_va == 0u64 || reserved != 0u32 { return .Handled(res_i32(E_INVALIDARG)) }
     let owner = packet_owner_current()
@@ -219,7 +224,8 @@ priv fn co_disconnect_object_unlocked(obj_va: u64, reserved: u32) -> CombaseBUnl
 }
 
 priv fn internal_co_unregister_disc_unlocked(reg_va: u64) -> CombaseBUnlockedResult needs {
-    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease,
+    win32_rt_base.GuestIo
 } {
     if reg_va == 0u64 { return .Handled(res_i32(E_INVALIDARG)) }
     let .Some(st) = CombaseBStateLease.take() else { return .StateUnavailable }
@@ -250,7 +256,8 @@ priv fn com_qi_raw_unlocked(
     obj_va: u64,
     iid: Guid,
 ) -> Option<Result<u64, i32>> needs {
-    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease,
+    win32_rt_base.GuestIo
 } {
     if obj_va == 0u64 { return .Some(.Err(E_POINTER)) }
     let .Some(st) = CombaseBStateLease.take() else { return .None }
@@ -290,7 +297,8 @@ priv fn iface_query_unlocked(
     obj_va: u64,
     iid: Guid,
 ) -> Option<Result<u64, i32>> needs {
-    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease,
+    win32_rt_base.GuestIo
 } {
     let owner = packet_owner_current()
     let .Some(res) = com_qi_raw_unlocked(obj_va, iid) else { return .None }
@@ -318,13 +326,14 @@ priv fn internal_co_register_disc_unlocked(
     cookie_ctx: u64,
     out_reg_va: u64,
 ) -> CombaseBUnlockedResult needs {
-    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st0) = CombaseBStateLease.take() else { return .StateUnavailable }
     let pre_err: Option<i32> = if wire_check(st0, out_reg_va, 8u64, true).is_err() {
         .Some(E_POINTER)
     } else {
-        port_guest_mem.GuestMemSys.wr_u64(out_reg_va, 0u64)
+        gio_wr_u64(out_reg_va, 0u64)
         if (flags & MSHLFLAGS_INVALID_MASK) != 0u32 {
             .Some(E_INVALIDARG)
         } else {
@@ -421,7 +430,7 @@ priv fn internal_co_register_disc_unlocked(
     CombaseBStateLease.put(move st2)
     match reg_res {
         .Ok(cookie) => {
-            port_guest_mem.GuestMemSys.wr_u64(out_reg_va, cookie)
+            gio_wr_u64(out_reg_va, cookie)
             com_release_unlocked(canonical_va)
             .Handled(res_i32(S_OK))
         }
@@ -435,7 +444,7 @@ priv fn internal_co_register_disc_unlocked(
 
 priv fn stream_read_exact_unlocked(
     stream_va: u64, length: u64,
-) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease } {
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease, win32_rt_base.GuestIo } {
     if stream_va == 0u64 { return .Err(E_INVALIDARG) }
     let owner = packet_owner_current()
     let .Some(st) = CombaseBStateLease.take() else { return .Err(E_FAIL) }
@@ -463,7 +472,7 @@ priv fn stream_read_exact_unlocked(
 
 priv fn record_read_stream_unlocked(
     stream_va: u64,
-) -> Result<MarshalRecord, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease } {
+) -> Result<MarshalRecord, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease, win32_rt_base.GuestIo } {
     let head = match stream_read_exact_unlocked(stream_va, 24u64) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
     let sig = bytes_rd_u32(head.view_of(), 0u64)
     let kind = bytes_rd_u32(head.view_of(), 4u64)
@@ -495,7 +504,8 @@ priv fn record_read_stream_unlocked(
 }
 
 priv fn co_release_marshal_data_unlocked(stream_va: u64) -> CombaseBUnlockedResult needs {
-    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease,
+    win32_rt_base.GuestIo
 } {
     let rec = match record_read_stream_unlocked(stream_va) {
         .Ok(r) => r
@@ -515,7 +525,7 @@ priv fn co_release_marshal_data_unlocked(stream_va: u64) -> CombaseBUnlockedResu
 
 priv fn unmarshal_from_stream_unlocked(
     stream_va: u64, iid_va: u64, out_va: u64,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease, win32_rt_base.GuestIo } {
     if stream_va == 0u64 || out_va == 0u64 { return .Err(E_INVALIDARG) }
     let .Some(st0) = CombaseBStateLease.take() else { return .Err(E_FAIL) }
     if iface_out_slot(st0, out_va) is .Err(hr) { CombaseBStateLease.put(move st0); return .Err(hr) }
@@ -569,16 +579,17 @@ priv fn unmarshal_from_stream_unlocked(
     let ok_out = iface_validate(st2, out_va, 8u64, true)
     CombaseBStateLease.put(move st2)
     if ok_out is .Err(hr) { com_release_unlocked(obj_va); return .Err(hr) }
-    port_guest_mem.GuestMemSys.wr_u64(out_va, obj_va)
+    gio_wr_u64(out_va, obj_va)
     .Ok(())
 }
 
 /// Dispatch callback-invoking `win32_combase_b` tokens with `CombaseBStateLease`.
-pub fn try_dispatch_unlocked(
+pub fn try_dispatch_unlocked_io(
     va: u64,
     a: Win64Args,
 ) -> CombaseBUnlockedResult needs {
-    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else {
         if is_com_vtable_va(va) {
@@ -631,4 +642,16 @@ pub fn try_dispatch_unlocked(
         return internal_co_unregister_disc_unlocked(a.rcx)
     }
     .Fallback
+}
+
+/// Legacy `GuestIo.Direct` wrapper for `try_dispatch_unlocked_io`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> CombaseBUnlockedResult needs {
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
+    }
 }

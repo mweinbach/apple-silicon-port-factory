@@ -58,26 +58,26 @@ priv const CTRL_FILE_EXISTS: u64 = 0xC8u64
 priv const CTRL_AT_HOST_TID: u64 = 0xD0u64
 priv const CTRL_SIZE: u64 = 0x100u64
 
-priv fn t_alloc(mut st: CombaseCoreState, n: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_alloc(mut st: CombaseCoreState, n: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = alloc_scratch(mut st, n)
     assert(p != 0u64)
     p
 }
 
-priv fn t_wide(mut st: CombaseCoreState, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_wide(mut st: CombaseCoreState, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let units = str_to_utf16(s)
     let p = alloc_wide_z_scratch(mut st, units.view_of())
     assert(p != 0u64)
     p
 }
 
-priv fn t_guid(mut st: CombaseCoreState, g: Guid) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_guid(mut st: CombaseCoreState, g: Guid) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = t_alloc(mut st, 16u64)
     assert(guest_write_guid(p, g))
     p
 }
 
-priv fn t_stack(mut st: CombaseCoreState, extra: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_stack(mut st: CombaseCoreState, extra: [u64]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if extra.is_empty() { return 0u64 }
     let p = t_alloc(mut st, extra.len() * 8u64)
     for i in 0u64..extra.len() {
@@ -87,7 +87,8 @@ priv fn t_stack(mut st: CombaseCoreState, extra: [u64]) -> u64 needs { port_gues
 }
 
 priv fn t_hstr(mut st: CombaseCoreState, s: str) -> u64 needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost
+    port_guest_mem.GuestMemSys, CombaseCoreHost,
+    win32_rt_base.GuestIo
 } {
     let units = str_to_utf16(s)
     if units.is_empty() { return 0u64 }
@@ -105,7 +106,7 @@ priv fn t_hstr(mut st: CombaseCoreState, s: str) -> u64 needs {
     guest_rd_u64(hs_out) ?? 0u64
 }
 
-priv fn t_make_com_obj(mut st: CombaseCoreState, slots: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_make_com_obj(mut st: CombaseCoreState, slots: [u64]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let vtbl = t_alloc(mut st, slots.len() * 8u64)
     for i in 0u64..slots.len() {
         assert(guest_wr_u64(vtbl + i * 8u64, slots[i]))
@@ -177,11 +178,11 @@ priv fn t_call_exc(mut st: CombaseCoreState, name: str, a: Win64Args) -> u32 nee
     }
 }
 
-priv fn t_ctrl_rd(ctrl: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_ctrl_rd(ctrl: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_rd_u64(ctrl + off) ?? 0u64
 }
 
-priv fn t_ctrl_wr(ctrl: u64, off: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn t_ctrl_wr(ctrl: u64, off: u64, v: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_wr_u64(ctrl + off, v)
 }
 
@@ -228,7 +229,7 @@ priv fn mock_build_version_blob(ms: u32, ls: u32) -> Vec<u8> {
     move b
 }
 
-priv layer MockCombaseHost(ctrl: u64): CombaseCoreHost needs { port_guest_mem.GuestMemSys } {
+priv layer MockCombaseHost(ctrl: u64): CombaseCoreHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
     fn is_callable(fn_va: u64) -> bool { fn_va >= MOCK_FN_BASE && fn_va < MOCK_FN_END }
     fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> {
@@ -586,7 +587,7 @@ test "exports count forwarders band disjointness and registration" {
 }
 
 test "all 154 dispatch ids and idempotent destroy" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = (try new()) else {
             assert(false)
             return
@@ -634,7 +635,7 @@ priv fn t_call_i32_unavail(mut st: CombaseCoreState, name: str) -> i32 needs { p
 }
 
 test "hstring preallocate promote substring trim replace and inspect" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = (try CombaseCoreState.new()) else {
             assert(false)
             return
@@ -695,7 +696,7 @@ test "hstring preallocate promote substring trim replace and inspect" {
 }
 
 test "wire marshaling hwnd hstring clipformat hglobal and hresult" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = (try CombaseCoreState.new()) else {
             assert(false)
             return
@@ -781,7 +782,7 @@ test "wire marshaling hwnd hstring clipformat hglobal and hresult" {
 }
 
 test "apartments contexts activation factories and ps clsid" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = (try CombaseCoreState.new()) else {
             assert(false)
             return
@@ -894,7 +895,7 @@ test "apartments contexts activation factories and ps clsid" {
 }
 
 test "ro error reporting restricted error info and agile reference" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = (try CombaseCoreState.new()) else {
             assert(false)
             return
@@ -947,7 +948,7 @@ test "ro error reporting restricted error info and agile reference" {
 }
 
 test "runtime call context security descriptors ole98 and exceptions" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = (try CombaseCoreState.new()) else {
             assert(false)
             return
@@ -1014,7 +1015,7 @@ test "runtime call context security descriptors ole98 and exceptions" {
 }
 
 test "class info irot surrogate and process tracing" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = (try CombaseCoreState.new()) else {
             assert(false)
             return
@@ -1112,7 +1113,7 @@ test "class info irot surrogate and process tracing" {
 }
 
 test "retail ndrp find interface and instance validation" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = (try CombaseCoreState.new()) else {
             assert(false)
             return
@@ -1152,7 +1153,7 @@ test "retail ndrp find interface and instance validation" {
 }
 
 test "objref124 roundtrip tablestrong disconnect and custom rejection" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = (try CombaseCoreState.new()) else {
             assert(false)
             return
@@ -1207,7 +1208,7 @@ test "objref124 roundtrip tablestrong disconnect and custom rejection" {
 }
 
 test "ext485 ndr tables modal loop appcontainer and at class create" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = (try CombaseCoreState.new()) else {
             assert(false)
             return

@@ -59,7 +59,7 @@ priv fn rpc_c_finish_i32(id: u32, r: Result<i32, i32>) -> Rpcrt4CoreUnlockedResu
 priv fn op_object_inq_type_unlocked(
     obj_ptr: u64,
     out_ptr: u64,
-) -> Rpcrt4CoreUnlockedResult needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease } {
+) -> Rpcrt4CoreUnlockedResult needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease, win32_rt_base.GuestIo } {
     let .Some(st) = Rpcrt4CoreStateLease.take() else { return .StateUnavailable }
     if out_ptr != 0u64 && !is_accessible(mut st, out_ptr, 16u64, true) {
         Rpcrt4CoreStateLease.put(move st)
@@ -97,10 +97,10 @@ priv fn op_object_inq_type_unlocked(
     wr_u32(scratch, 32u64, RPC_S_OBJECT_NOT_FOUND.cast_unsigned())
     let called = Rpcrt4CoreHost.call_guest8(inq, scratch, scratch + 16u64, scratch + 32u64, 0u64, 0u64, 0u64, 0u64, 0u64)
     let value = UuidKey {
-        lo: port_guest_mem.GuestMemSys.rd_u64(scratch + 16u64)
-        hi: port_guest_mem.GuestMemSys.rd_u64(scratch + 24u64)
+        lo: gio_rd_u64(scratch + 16u64)
+        hi: gio_rd_u64(scratch + 24u64)
     }
-    let status = port_guest_mem.GuestMemSys.rd_u32(scratch + 32u64).cast_signed()
+    let status = gio_rd_u32(scratch + 32u64).cast_signed()
     let .Some(st2) = Rpcrt4CoreStateLease.take() else { return .StateUnavailable }
     scratch_free(mut st2, scratch)
     let out_ok = out_ptr == 0u64 || is_accessible(mut st2, out_ptr, 16u64, true)
@@ -115,7 +115,7 @@ priv fn op_ndr_ns_send_receive_unlocked(
     stub: u64,
     end: u64,
     auto_va: u64,
-) -> Option<Result<u64, i32>> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease } {
+) -> Option<Result<u64, i32>> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease, win32_rt_base.GuestIo } {
     let .Some(st) = Rpcrt4CoreStateLease.take() else { return .None }
     let owner = match ndr_rd_u64(mut st, stub, 0u64) { .Ok(v) => v, .Err(e) => { Rpcrt4CoreStateLease.put(move st); return .Some(.Err(e)) } }
     let binding = match ndr_rd_u64(mut st, owner, 0u64) { .Ok(v) => v, .Err(e) => { Rpcrt4CoreStateLease.put(move st); return .Some(.Err(e)) } }
@@ -129,7 +129,7 @@ priv fn local_execute_unlocked(
     src: LocalSource,
     stk: Oi2Stack,
     is_async: bool,
-) -> Option<Result<u64, i32>> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease } {
+) -> Option<Result<u64, i32>> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease, win32_rt_base.GuestIo } {
     let .Some(st) = Rpcrt4CoreStateLease.take() else { return .None }
     let lim = match fmt_open(mut st, src.string) { .Ok(v) => v, .Err(e) => { Rpcrt4CoreStateLease.put(move st); return .Some(.Err(e)) } }
     let oi = match fmt_rd_u8(mut st, src.string, lim, src.offset + 1u64) { .Ok(v) => v, .Err(e) => { Rpcrt4CoreStateLease.put(move st); return .Some(.Err(e)) } }
@@ -218,7 +218,7 @@ priv fn local_execute_unlocked(
             .Ok(()) => {
                 let width = match local_plan_width(plan) { .Ok(w) => w, .Err(e) => { scratch_free(mut st2, scratch); Rpcrt4CoreStateLease.put(move st2); return .Some(.Err(e)) } }
                 let ret_val = if plan.returns {
-                    port_guest_mem.GuestMemSys.rd_u64(vals_va + local_plan_inputs(plan) * OI2_MAX_BYTES)
+                    gio_rd_u64(vals_va + local_plan_inputs(plan) * OI2_MAX_BYTES)
                 } else { 0u64 }
                 let snap = snapshot_vals_vec(vals_va, local_plan_inputs(plan))
                 st2.next_reply_id = wrap_add_u64(st2.next_reply_id, 1u64)
@@ -253,7 +253,7 @@ priv fn local_execute_unlocked(
     } else if oi2_publish_args(mut st2, plan.proc, dests.view_of(), vals_va, false) is .Err(e) {
         .Err(e)
     } else {
-        .Ok(if plan.returns { port_guest_mem.GuestMemSys.rd_u64(vals_va + local_plan_inputs(plan) * OI2_MAX_BYTES) } else { 0u64 })
+        .Ok(if plan.returns { gio_rd_u64(vals_va + local_plan_inputs(plan) * OI2_MAX_BYTES) } else { 0u64 })
     }
     scratch_free(mut st2, scratch)
     Rpcrt4CoreStateLease.put(move st2)
@@ -261,7 +261,8 @@ priv fn local_execute_unlocked(
 }
 
 priv fn local_variadic_unlocked(a: Win64Args, proxy: bool, is_async: bool) -> Option<Result<u64, i32>> needs {
-    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease
+    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let stk = oi2_varargs_stack(a, if proxy { 3u64 } else { 2u64 })
     if proxy {
@@ -282,7 +283,8 @@ priv fn local_variadic_unlocked(a: Win64Args, proxy: bool, is_async: bool) -> Op
 
 /// Unlocked `NdrServerCall*` / `NdrAsyncServerCall` (also reusable from `WaveRpcrt4BHost.local_server_dispatch`).
 pub fn local_server_unlocked(address: u64, is_async: bool, phase: u64) -> Option<Result<i32, i32>> needs {
-    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease
+    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Rpcrt4CoreStateLease.take() else { return .None }
     let prep = match local_server_prepare(mut st, address, is_async, phase) {
@@ -302,8 +304,9 @@ pub fn local_server_unlocked(address: u64, is_async: bool, phase: u64) -> Option
 }
 
 /// Unlocked `NdrServerCall*` / `NdrAsyncServerCall` with a temporary scratch `phase` slot.
-pub fn run_local_server_scratch_unlocked(msg: u64, is_async: bool) -> Option<Result<(), i32>> needs {
-    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease
+pub fn run_local_server_scratch_unlocked_io(msg: u64, is_async: bool) -> Option<Result<(), i32>> needs {
+    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Rpcrt4CoreStateLease.take() else { return .None }
     let pva = scratch_alloc(mut st, 4u64)
@@ -322,8 +325,18 @@ pub fn run_local_server_scratch_unlocked(msg: u64, is_async: bool) -> Option<Res
     }
 }
 
-priv fn op_mark_next_active_pipe_unlocked(pd: u64) -> Option<Result<(), i32>> needs {
+/// Legacy `GuestIo.Direct` wrapper for `run_local_server_scratch_unlocked_io`.
+pub fn run_local_server_scratch_unlocked(msg: u64, is_async: bool) -> Option<Result<(), i32>> needs {
     port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        run_local_server_scratch_unlocked_io(msg, is_async)
+    }
+}
+
+priv fn op_mark_next_active_pipe_unlocked(pd: u64) -> Option<Result<(), i32>> needs {
+    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Rpcrt4CoreStateLease.take() else { return .None }
     if ndr_access(mut st, pd, P_DESC_SIZE, true) is .Err(e) {
@@ -359,7 +372,8 @@ priv fn op_mark_next_active_pipe_unlocked(pd: u64) -> Option<Result<(), i32>> ne
 }
 
 priv fn op_pipe_send_receive_unlocked(stub_msg: u64, pd: u64) -> Option<Result<(), i32>> needs {
-    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease
+    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Rpcrt4CoreStateLease.take() else { return .None }
     if ndr_access(mut st, stub_msg, P_STUB_MSG_MIN, true) is .Err(e) { Rpcrt4CoreStateLease.put(move st); return .Some(.Err(e)) }
@@ -380,26 +394,26 @@ priv fn op_pipe_send_receive_unlocked(stub_msg: u64, pd: u64) -> Option<Result<(
         Rpcrt4CoreStateLease.put(move st)
         return .Some(.Err(pe))
     }
-    if sess.msg_addr != msg_addr || port_guest_mem.GuestMemSys.rd_u16(pd + PD_PIPE_VERSION) != P_PIPE_VERSION {
+    if sess.msg_addr != msg_addr || gio_rd_u16(pd + PD_PIPE_VERSION) != P_PIPE_VERSION {
         pipe_op_leave(mut st, gid)
         let pe = pipe_error(mut st, pd, RPC_X_INVALID_PIPE_OBJECT)
         Rpcrt4CoreStateLease.put(move st)
         return .Some(.Err(pe))
     }
-    if port_guest_mem.GuestMemSys.rd_u8(stub_msg + P_STUB_IS_CLIENT) == 0u8
-        || port_guest_mem.GuestMemSys.rd_u64(stub_msg + P_STUB_ASYNC_MSG) != 0u64
+    if gio_rd_u8(stub_msg + P_STUB_IS_CLIENT) == 0u8
+        || gio_rd_u64(stub_msg + P_STUB_ASYNC_MSG) != 0u64
     {
         pipe_op_leave(mut st, gid)
         let pe = pipe_error(mut st, pd, RPC_X_PIPE_DISCIPLINE_ERROR)
         Rpcrt4CoreStateLease.put(move st)
         return .Some(.Err(pe))
     }
-    let exc = port_guest_mem.GuestMemSys.rd_u32(pd + PD_PIPE_EXCEPTION).cast_signed()
+    let exc = gio_rd_u32(pd + PD_PIPE_EXCEPTION).cast_signed()
     if exc != 0 { pipe_op_leave(mut st, gid); Rpcrt4CoreStateLease.put(move st); return .Some(.Err(exc)) }
-    let handle = port_guest_mem.GuestMemSys.rd_u64(msg_addr + P_RPC_MSG_HANDLE)
+    let handle = gio_rd_u64(msg_addr + P_RPC_MSG_HANDLE)
     let sowner = StreamOwner { stub_msg, pipe_desc: pd, handle }
-    let tot = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(pd + PD_TOTAL_PIPES))
-    let pm_base = port_guest_mem.GuestMemSys.rd_u64(pd + PD_PIPE_MSG)
+    let tot = u16_to_i16(gio_rd_u16(pd + PD_TOTAL_PIPES))
+    let pm_base = gio_rd_u64(pd + PD_PIPE_MSG)
     if tot != sess.total_pipes || pm_base != sess.pipe_msg_base || tot < 0 {
         pipe_op_leave(mut st, gid)
         let pe = pipe_error(mut st, pd, RPC_X_BAD_STUB_DATA)
@@ -460,14 +474,15 @@ priv fn op_pipe_send_receive_unlocked(stub_msg: u64, pd: u64) -> Option<Result<(
 }
 
 priv fn ctx_client_destroy_unlocked(slot: u64) -> Option<Result<(), i32>> needs {
-    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease
+    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Rpcrt4CoreStateLease.take() else { return .None }
     if !is_accessible(mut st, slot, 8u64, false) || !is_accessible(mut st, slot, 8u64, true) {
         Rpcrt4CoreStateLease.put(move st)
         return .Some(.Err(RPC_X_SS_CONTEXT_MISMATCH))
     }
-    let handle = port_guest_mem.GuestMemSys.rd_u64(slot)
+    let handle = gio_rd_u64(slot)
     wr_u64(slot, 0u64, 0u64)
     let id = match ctx_client_remove(mut st, handle) {
         .Ok(b) => b
@@ -534,7 +549,8 @@ priv fn oi2_client_send_body_unlocked(
     msg: u64,
     vals_va: u64,
 ) -> Option<Result<(), i32>> needs {
-    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease
+    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Rpcrt4CoreStateLease.take() else { return .None }
     let req_res: Result<u64, i32> = if oi2_validate_records(mut st, proc) is .Err(e) {
@@ -581,7 +597,8 @@ priv fn oi2_client_execute_unlocked(
     proc: Oi2Proc,
     stk: Oi2Stack,
 ) -> Option<Result<u64, i32>> needs {
-    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease
+    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Rpcrt4CoreStateLease.take() else { return .None }
     let slots = match oi2_stack_read(mut st, stk, proc.params.len()) {
@@ -632,7 +649,7 @@ priv fn oi2_client_execute_unlocked(
     } else if oi2_publish_args(mut st_end, proc, dests.view_of(), vals_va, false) is .Err(e) {
         .Err(e)
     } else {
-        .Ok(port_guest_mem.GuestMemSys.rd_u64(vals_va + (cnt - 1u64) * OI2_MAX_BYTES))
+        .Ok(gio_rd_u64(vals_va + (cnt - 1u64) * OI2_MAX_BYTES))
     }
     scratch_free(mut st_end, scratch)
     Rpcrt4CoreStateLease.put(move st_end)
@@ -640,7 +657,8 @@ priv fn oi2_client_execute_unlocked(
 }
 
 priv fn interp_client_variadic_unlocked(a: Win64Args) -> Rpcrt4CoreUnlockedResult needs {
-    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease
+    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Rpcrt4CoreStateLease.take() else { return .StateUnavailable }
     let proc_res = oi2_proc_parse_object(mut st, a.rcx, a.rdx, 0u64)
@@ -657,7 +675,8 @@ priv fn interp_client_variadic_unlocked(a: Win64Args) -> Rpcrt4CoreUnlockedResul
 }
 
 priv fn interp_client_direct_unlocked(desc: u64, format: u64, stack: u64) -> Rpcrt4CoreUnlockedResult needs {
-    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease
+    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Rpcrt4CoreStateLease.take() else { return .StateUnavailable }
     let proc_res = oi2_proc_parse_object(mut st, desc, format, 0u64)
@@ -674,7 +693,8 @@ priv fn interp_client_direct_unlocked(desc: u64, format: u64, stack: u64) -> Rpc
 }
 
 priv fn registered_stubless_call_unlocked(index: u64, a: Win64Args) -> Rpcrt4CoreUnlockedResult needs {
-    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease
+    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(proxy) = chk_sub(a.rcx, 8u64) else {
         return .Handled(oi2_client_result(.Err(RPC_X_BAD_STUB_DATA)))
@@ -720,7 +740,8 @@ priv fn com_call_method_unlocked(
     arg2: u64,
     arg3: u64,
 ) -> Option<Result<u32, i32>> needs {
-    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease
+    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(off) = chk_mul(slot, 8u64) else { return .Some(.Err(RPC_X_BAD_STUB_DATA)) }
     let object = obj_in
@@ -790,7 +811,8 @@ priv fn com_call_method_unlocked(
 }
 
 priv fn control_release_unlocked(proxy: u64) -> Option<u32> needs {
-    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease
+    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Rpcrt4CoreStateLease.take() else { return .None }
     let .Some(o) = st.com_proxies.get_view(proxy) else {
@@ -833,7 +855,8 @@ priv fn control_release_unlocked(proxy: u64) -> Option<u32> needs {
 }
 
 priv fn control_disconnect_unlocked(proxy: u64) -> Rpcrt4CoreUnlockedResult needs {
-    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease
+    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Rpcrt4CoreStateLease.take() else { return .StateUnavailable }
     if proxy_validate(mut st, proxy).is_err() {
@@ -864,7 +887,8 @@ priv fn control_disconnect_unlocked(proxy: u64) -> Rpcrt4CoreUnlockedResult need
 }
 
 priv fn op_proxy_addref_or_rel_unlocked(iface: u64, slot: u64) -> Rpcrt4CoreUnlockedResult needs {
-    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease
+    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Rpcrt4CoreStateLease.take() else { return .StateUnavailable }
     let outer_res = proxy_outer(mut st, iface, slot)
@@ -879,7 +903,8 @@ priv fn op_proxy_addref_or_rel_unlocked(iface: u64, slot: u64) -> Rpcrt4CoreUnlo
 }
 
 priv fn op_proxy_qi_unlocked(iface: u64, iid: u64, out: u64) -> Rpcrt4CoreUnlockedResult needs {
-    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease
+    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Rpcrt4CoreStateLease.take() else { return .StateUnavailable }
     if com_clear_out(mut st, out).is_err() || com_access(mut st, iid, 16u64, false).is_err() {
@@ -902,7 +927,7 @@ priv fn factory_publish_proxy_insert(
     factory: u64,
     outer_in: u64,
     move info: FactoryIface,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if !ensure_com_vtables(mut st) { return .Err(win32_abi_core.E_OUTOFMEMORY) }
     let identity = match ndr_rd_uuid(mut st, info.iid, 0u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
     if factory != 0u64 && factory_add_ref(mut st, factory) == 0u32 { return .Err(win32_abi_core.E_POINTER) }
@@ -947,7 +972,8 @@ priv fn factory_create_proxy_unlocked(
     buffer: u64,
     out: u64,
 ) -> Rpcrt4CoreUnlockedResult needs {
-    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease
+    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Rpcrt4CoreStateLease.take() else { return .StateUnavailable }
     if factory_clear_proxy_outputs(mut st, buffer, out) is .Err(e) {
@@ -1017,7 +1043,8 @@ priv fn factory_create_proxy_unlocked(
 }
 
 priv fn control_connect_unlocked(proxy: u64, channel: u64) -> Rpcrt4CoreUnlockedResult needs {
-    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease
+    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Rpcrt4CoreStateLease.take() else { return .StateUnavailable }
     let v_res = proxy_validate(mut st, proxy)
@@ -1055,10 +1082,10 @@ priv fn control_connect_unlocked(proxy: u64, channel: u64) -> Rpcrt4CoreUnlocked
 }
 
 /// Dispatch callback-invoking `win32_rpcrt4_core` exports with `Rpcrt4CoreStateLease`.
-pub fn try_dispatch_unlocked(
+pub fn try_dispatch_unlocked_io(
     va: u64,
     a: Win64Args,
-) -> Rpcrt4CoreUnlockedResult needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease } {
+) -> Rpcrt4CoreUnlockedResult needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease, win32_rt_base.GuestIo } {
     if va >= INTERNAL_BASE && va < INTERNAL_END && ((va - INTERNAL_BASE) % DISPATCH_STRIDE) == 0u64 {
         let iid = ((va - INTERNAL_BASE) / DISPATCH_STRIDE).to_u32()
         if iid == 3u32 {
@@ -1093,7 +1120,7 @@ pub fn try_dispatch_unlocked(
         9u32 => op_proxy_addref_or_rel_unlocked(a.rcx, 2u64)
         49u32 => match local_variadic_unlocked(a, true, true) { .Some(r) => rpc_c_finish_u64(id, r), .None => .StateUnavailable }
         50u32 => match local_variadic_unlocked(a, false, true) { .Some(r) => rpc_c_finish_u64(id, r), .None => .StateUnavailable }
-        51u32 => match run_local_server_scratch_unlocked(a.rcx, true) { .Some(r) => rpc_c_finish_unit(id, r), .None => .StateUnavailable }
+        51u32 => match run_local_server_scratch_unlocked_io(a.rcx, true) { .Some(r) => rpc_c_finish_unit(id, r), .None => .StateUnavailable }
         52u32 if a.rcx == 0u64 && a.rdx == 0u64 => match local_server_unlocked(a.r8, true, a.r9) { .Some(r) => rpc_c_finish_i32(id, r), .None => .StateUnavailable }
         55u32 => {
             let .Some(st) = Rpcrt4CoreStateLease.take() else { return .StateUnavailable }
@@ -1107,7 +1134,7 @@ pub fn try_dispatch_unlocked(
         74u32 => match op_mark_next_active_pipe_unlocked(a.rcx) { .Some(r) => rpc_c_finish_unit(id, r), .None => .StateUnavailable }
         76u32 => match op_ndr_ns_send_receive_unlocked(a.rcx, a.rdx, a.r8) { .Some(r) => rpc_c_finish_u64(id, r), .None => .StateUnavailable }
         82u32 => match op_pipe_send_receive_unlocked(a.rcx, a.rdx) { .Some(r) => rpc_c_finish_unit(id, r), .None => .StateUnavailable }
-        87u32 | 88u32 | 89u32 => match run_local_server_scratch_unlocked(a.rcx, false) { .Some(r) => rpc_c_finish_unit(id, r), .None => .StateUnavailable }
+        87u32 | 88u32 | 89u32 => match run_local_server_scratch_unlocked_io(a.rcx, false) { .Some(r) => rpc_c_finish_unit(id, r), .None => .StateUnavailable }
         94u32 | 95u32 if a.rcx == 0u64 && a.rdx == 0u64 => match local_server_unlocked(a.r8, false, a.r9) { .Some(r) => rpc_c_finish_i32(id, r), .None => .StateUnavailable }
         98u32 => {
             let .Some(st) = Rpcrt4CoreStateLease.take() else { return .StateUnavailable }
@@ -1129,5 +1156,15 @@ pub fn try_dispatch_unlocked(
             .None => .StateUnavailable
         }
         _ => .Fallback
+    }
+}
+
+/// Legacy `GuestIo.Direct` wrapper for `try_dispatch_unlocked_io`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> Rpcrt4CoreUnlockedResult needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
     }
 }

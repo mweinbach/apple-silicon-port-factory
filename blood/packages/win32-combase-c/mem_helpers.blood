@@ -81,25 +81,25 @@ priv fn ranges_overlap(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> bo
     a_start < b_end && b_start < a_end
 }
 
-priv fn is_accessible(addr: u64, len: u64, write: bool) -> bool needs { CombaseCHost } {
+priv fn is_accessible(addr: u64, len: u64, write: bool) -> bool needs { CombaseCHost, win32_rt_base.GuestIo } {
     if len == 0u64 { return addr != 0u64 }
     if !is_valid_guest_span(addr, len) { return false }
-    CombaseCHost.is_accessible(addr, len, write)
+    CombaseCHost.is_accessible(addr, len, write) && win32_rt_base.GuestIo.probe(addr, len, write)
 }
 
-priv fn readable_range(addr: u64, len: u64) -> bool needs { CombaseCHost } {
+priv fn readable_range(addr: u64, len: u64) -> bool needs { CombaseCHost, win32_rt_base.GuestIo } {
     if len == 0u64 { return true }
     if addr == 0u64 || checked_add64(addr, len).is_none() { return false }
-    CombaseCHost.is_accessible(addr, len, false)
+    CombaseCHost.is_accessible(addr, len, false) && win32_rt_base.GuestIo.probe(addr, len, false)
 }
 
-priv fn writable_range(addr: u64, len: u64) -> bool needs { CombaseCHost } {
+priv fn writable_range(addr: u64, len: u64) -> bool needs { CombaseCHost, win32_rt_base.GuestIo } {
     if len == 0u64 { return true }
     if addr == 0u64 || checked_add64(addr, len).is_none() { return false }
-    CombaseCHost.is_accessible(addr, len, true)
+    CombaseCHost.is_accessible(addr, len, true) && win32_rt_base.GuestIo.probe(addr, len, true)
 }
 
-priv fn readable_checked_extent(state: CombaseCState, addr: u64, len: u64) -> bool needs { CombaseCHost } {
+priv fn readable_checked_extent(state: CombaseCState, addr: u64, len: u64) -> bool needs { CombaseCHost, win32_rt_base.GuestIo } {
     if !readable_range(addr, len) { return false }
     if len > 0u64 {
         if task_extent(state, addr) is .Some(sz) && sz < len { return false }
@@ -107,7 +107,7 @@ priv fn readable_checked_extent(state: CombaseCState, addr: u64, len: u64) -> bo
     true
 }
 
-priv fn writable_checked_extent(state: CombaseCState, addr: u64, len: u64) -> bool needs { CombaseCHost } {
+priv fn writable_checked_extent(state: CombaseCState, addr: u64, len: u64) -> bool needs { CombaseCHost, win32_rt_base.GuestIo } {
     if !writable_range(addr, len) { return false }
     if len > 0u64 {
         if task_extent(state, addr) is .Some(sz) && sz < len { return false }
@@ -119,120 +119,159 @@ priv fn writable_checked_extent(state: CombaseCState, addr: u64, len: u64) -> bo
 // Unaligned-safe `port_guest_mem` primitives
 // ---------------------------------------------------------------------------
 
-priv fn guest_rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
-    if addr == 0u64 { return .None }
-    .Some(port_guest_mem.GuestMemSys.rd_u8(addr))
+priv fn gio_rd_u8(addr: u64) -> u8 needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u8_io(addr) ?? 0u8
 }
 
-priv fn guest_rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
-    if !is_valid_guest_span(addr, 2u64) { return .None }
-    .Some(port_guest_mem.GuestMemSys.rd_u16(addr))
+priv fn gio_rd_u16(addr: u64) -> u16 needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u16_io(addr) ?? 0u16
 }
 
-priv fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
-    if !is_valid_guest_span(addr, 4u64) { return .None }
-    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+priv fn gio_rd_u32(addr: u64) -> u32 needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u32_io(addr) ?? 0u32
 }
 
-priv fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
-    if !is_valid_guest_span(addr, 8u64) { return .None }
-    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+priv fn gio_rd_u64(addr: u64) -> u64 needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u64_io(addr) ?? 0u64
 }
 
-priv fn guest_wr_u8(addr: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
-    if addr == 0u64 { return false }
-    port_guest_mem.GuestMemSys.wr_u8(addr, v)
-    true
+priv fn gio_wr_u8(addr: u64, v: u8) needs { win32_rt_base.GuestIo } {
+    let _ = win32_rt_base.wr_u8_io(addr, v)
 }
 
-priv fn guest_wr_u16(addr: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
-    if !is_valid_guest_span(addr, 2u64) { return false }
-    port_guest_mem.GuestMemSys.wr_u16(addr, v)
-    true
+priv fn gio_wr_u16(addr: u64, v: u16) needs { win32_rt_base.GuestIo } {
+    let _ = win32_rt_base.wr_u16_io(addr, v)
 }
 
-priv fn guest_wr_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
-    if !is_valid_guest_span(addr, 4u64) { return false }
-    port_guest_mem.GuestMemSys.wr_u32(addr, v)
-    true
+priv fn gio_wr_u32(addr: u64, v: u32) needs { win32_rt_base.GuestIo } {
+    let _ = win32_rt_base.wr_u32_io(addr, v)
 }
 
-priv fn guest_wr_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
-    if !is_valid_guest_span(addr, 8u64) { return false }
-    port_guest_mem.GuestMemSys.wr_u64(addr, v)
-    true
+priv fn gio_wr_u64(addr: u64, v: u64) needs { win32_rt_base.GuestIo } {
+    let _ = win32_rt_base.wr_u64_io(addr, v)
 }
 
-priv fn guest_zero(addr: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn guest_rd_u8(addr: u64) -> Option<u8> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u8_io(addr)
+}
+
+priv fn guest_rd_u16(addr: u64) -> Option<u16> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u16_io(addr)
+}
+
+priv fn guest_rd_u32(addr: u64) -> Option<u32> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u32_io(addr)
+}
+
+priv fn guest_rd_u64(addr: u64) -> Option<u64> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u64_io(addr)
+}
+
+priv fn guest_wr_u8(addr: u64, v: u8) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u8_io(addr, v)
+}
+
+priv fn guest_wr_u16(addr: u64, v: u16) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u16_io(addr, v)
+}
+
+priv fn guest_wr_u32(addr: u64, v: u32) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u32_io(addr, v)
+}
+
+priv fn guest_wr_u64(addr: u64, v: u64) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u64_io(addr, v)
+}
+
+priv fn guest_zero(addr: u64, len: u64) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.zero_io(addr, len)
+}
+
+priv fn guest_copy(dst: u64, src: u64, len: u64) -> bool needs { win32_rt_base.GuestIo } {
     if len == 0u64 { return true }
-    if !is_valid_guest_span(addr, len) { return false }
-    port_guest_mem.GuestMemSys.zero(addr, len)
+    if dst == 0u64 || src == 0u64 || checked_add64(dst, len).is_none() || checked_add64(src, len).is_none() {
+        return false
+    }
+    if !win32_rt_base.GuestIo.probe(dst, len, true) || !win32_rt_base.GuestIo.probe(src, len, false) {
+        return false
+    }
+    if dst == src { return true }
+    let backward = dst > src && (dst - src) < len
+    let tmp: [u8; 4096] = [0u8; 4096]
+    let rem = len
+    let off: u64 = 0u64
+    while rem > 0u64 {
+        let step = if rem > 4096u64 { 4096u64 } else { rem }
+        let cur = if backward { rem - step } else { off }
+        if !win32_rt_base.GuestIo.read_into(src + cur, mut tmp[0u64..step]) { return false }
+        if !win32_rt_base.GuestIo.write_from(dst + cur, tmp[0u64..step]) { return false }
+        off += step
+        rem -= step
+    }
     true
 }
 
-priv fn guest_copy(dst: u64, src: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
-    if len == 0u64 { return true }
-    if !is_valid_guest_span(dst, len) || !is_valid_guest_span(src, len) { return false }
-    port_guest_mem.GuestMemSys.copy(dst, src, len)
-    true
-}
-
-priv fn guest_read_guid_raw(addr: u64) -> Guid needs { port_guest_mem.GuestMemSys } {
-    let d1 = port_guest_mem.GuestMemSys.rd_u32(addr)
-    let d2 = port_guest_mem.GuestMemSys.rd_u16(addr + 4u64)
-    let d3 = port_guest_mem.GuestMemSys.rd_u16(addr + 6u64)
+priv fn guest_read_guid_raw(addr: u64) -> Guid needs { win32_rt_base.GuestIo } {
+    let buf: [u8; 16] = [0u8; 16]
+    if addr != 0u64 {
+        let _ = win32_rt_base.GuestIo.read_into(addr, mut buf)
+    }
+    let d1 = std.bytes.load_u32_le(buf, 0u64)
+    let d2 = std.bytes.load_u16_le(buf, 4u64)
+    let d3 = std.bytes.load_u16_le(buf, 6u64)
     let d4: [u8; 8] = [
-        port_guest_mem.GuestMemSys.rd_u8(addr + 8u64)
-        port_guest_mem.GuestMemSys.rd_u8(addr + 9u64)
-        port_guest_mem.GuestMemSys.rd_u8(addr + 10u64)
-        port_guest_mem.GuestMemSys.rd_u8(addr + 11u64)
-        port_guest_mem.GuestMemSys.rd_u8(addr + 12u64)
-        port_guest_mem.GuestMemSys.rd_u8(addr + 13u64)
-        port_guest_mem.GuestMemSys.rd_u8(addr + 14u64)
-        port_guest_mem.GuestMemSys.rd_u8(addr + 15u64)
+        buf[8u64], buf[9u64], buf[10u64], buf[11u64],
+        buf[12u64], buf[13u64], buf[14u64], buf[15u64],
     ]
     Guid { d1, d2, d3, d4 }
 }
 
-priv fn guest_write_guid_raw(addr: u64, g: Guid) needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.wr_u32(addr, g.d1)
-    port_guest_mem.GuestMemSys.wr_u16(addr + 4u64, g.d2)
-    port_guest_mem.GuestMemSys.wr_u16(addr + 6u64, g.d3)
-    for i in 0u64..8u64 {
-        port_guest_mem.GuestMemSys.wr_u8(addr + 8u64 + i, g.d4[i])
-    }
+priv fn guest_write_guid_raw(addr: u64, g: Guid) needs { win32_rt_base.GuestIo } {
+    let buf: [u8; 16] = [
+        (g.d1 & 0xFFu32).to_u8(),
+        ((g.d1 >> 8u32) & 0xFFu32).to_u8(),
+        ((g.d1 >> 16u32) & 0xFFu32).to_u8(),
+        ((g.d1 >> 24u32) & 0xFFu32).to_u8(),
+        (g.d2 & 0xFFu16).to_u8(),
+        ((g.d2 >> 8u16) & 0xFFu16).to_u8(),
+        (g.d3 & 0xFFu16).to_u8(),
+        ((g.d3 >> 8u16) & 0xFFu16).to_u8(),
+        g.d4[0u64], g.d4[1u64], g.d4[2u64], g.d4[3u64],
+        g.d4[4u64], g.d4[5u64], g.d4[6u64], g.d4[7u64],
+    ]
+    let _ = win32_rt_base.write_bytes_io(addr, buf)
 }
 
-priv fn read_guest_guid(addr: u64) -> Result<Guid, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+priv fn read_guest_guid(addr: u64) -> Result<Guid, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if !readable_range(addr, 16u64) { return .Err(E_POINTER) }
     .Ok(guest_read_guid_raw(addr))
 }
 
-priv fn write_guest_guid(addr: u64, g: Guid) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+priv fn write_guest_guid(addr: u64, g: Guid) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if !writable_range(addr, 16u64) { return .Err(E_POINTER) }
     guest_write_guid_raw(addr, g)
     .Ok(())
 }
 
-priv fn clear_guest_ptr(addr: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+priv fn clear_guest_ptr(addr: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if !writable_range(addr, 8u64) { return .Err(E_POINTER) }
-    port_guest_mem.GuestMemSys.wr_u64(addr, 0u64)
+    gio_wr_u64(addr, 0u64)
     .Ok(())
 }
 
-priv fn write_guest_u64(addr: u64, v: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+priv fn write_guest_u64(addr: u64, v: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if !writable_range(addr, 8u64) { return .Err(E_POINTER) }
-    port_guest_mem.GuestMemSys.wr_u64(addr, v)
+    gio_wr_u64(addr, v)
     .Ok(())
 }
 
-priv fn write_guest_u32(addr: u64, v: u32) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+priv fn write_guest_u32(addr: u64, v: u32) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if !writable_range(addr, 4u64) { return .Err(E_POINTER) }
-    port_guest_mem.GuestMemSys.wr_u32(addr, v)
+    gio_wr_u32(addr, v)
     .Ok(())
 }
 
-priv fn write_guest_i32(addr: u64, v: i32) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+priv fn write_guest_i32(addr: u64, v: i32) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     write_guest_u32(addr, v.cast_unsigned())
 }
 
@@ -255,7 +294,7 @@ priv fn priv_alloc(mut state: CombaseCState, bytes: u64) -> u64 needs { port_gue
     p
 }
 
-priv fn priv_alloc_zero(mut state: CombaseCState, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn priv_alloc_zero(mut state: CombaseCState, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let req = if bytes == 0u64 { 1u64 } else { bytes }
     let p = priv_alloc(mut state, req)
     if p != 0u64 { let _ = guest_zero(p, req) }
@@ -268,7 +307,8 @@ priv fn priv_free(mut state: CombaseCState, ptr: u64) needs { port_guest_mem.Gue
 }
 
 priv fn view_alloc_zero(mut state: CombaseCState, bytes: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys, CombaseCHost
+    port_guest_mem.GuestMemSys, CombaseCHost,
+    win32_rt_base.GuestIo
 } {
     let req = if bytes == 0u64 { 1u64 } else { bytes }
     if CombaseCHost.process_view_alloc(req) is .Handled(p) { return p }
@@ -288,20 +328,21 @@ priv fn view_free(mut state: CombaseCState, ptr: u64) needs {
     CombaseCHost.process_view_free(ptr)
 }
 
-priv fn alloc_wide_z_str(mut state: CombaseCState, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn alloc_wide_z_str(mut state: CombaseCState, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let units = win32_rt_base.utf8_to_utf16_units(s)
     let bytes = (units.len() + 1u64) * 2u64
     let p = priv_alloc(mut state, bytes)
     if p == 0u64 { return 0u64 }
     for i in 0u64..units.len() {
-        port_guest_mem.GuestMemSys.wr_u16(p + i * 2u64, units[i])
+        gio_wr_u16(p + i * 2u64, units[i])
     }
-    port_guest_mem.GuestMemSys.wr_u16(p + units.len() * 2u64, 0u16)
+    gio_wr_u16(p + units.len() * 2u64, 0u16)
     p
 }
 
 priv fn alloc_opt_wide_z_str(mut state: CombaseCState, s: Option<str>) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     match s {
         .Some(t) => {
@@ -313,19 +354,20 @@ priv fn alloc_opt_wide_z_str(mut state: CombaseCState, s: Option<str>) -> Result
     }
 }
 
-priv fn alloc_cstr(mut state: CombaseCState, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn alloc_cstr(mut state: CombaseCState, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let bytes = s.len() + 1u64
     let p = priv_alloc(mut state, bytes)
     if p == 0u64 { return 0u64 }
     for i in 0u64..s.len() {
-        port_guest_mem.GuestMemSys.wr_u8(p + i, s.byte(i))
+        gio_wr_u8(p + i, s.byte(i))
     }
-    port_guest_mem.GuestMemSys.wr_u8(p + s.len(), 0u8)
+    gio_wr_u8(p + s.len(), 0u8)
     p
 }
 
 priv fn alloc_guid_view(mut state: CombaseCState, g: Guid) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let p = priv_alloc(mut state, 16u64)
     if p == 0u64 { return .Err(E_OUTOFMEMORY) }
@@ -495,7 +537,7 @@ priv fn read_guest_wide_strict(
     state: CombaseCState,
     ptr: u64,
     max_chars: u64,
-) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return .Err(E_INVALIDARG) }
     let limit = max_chars
     if task_extent(state, ptr) is .Some(bytes) {
@@ -509,7 +551,7 @@ priv fn read_guest_wide_strict(
         let .Some(off) = checked_mul64(i, 2u64) else { return .Err(E_INVALIDARG) }
         let .Some(addr) = checked_add64(ptr, off) else { return .Err(E_INVALIDARG) }
         if !readable_range(addr, 2u64) { return .Err(E_INVALIDARG) }
-        let ch = port_guest_mem.GuestMemSys.rd_u16(addr)
+        let ch = gio_rd_u16(addr)
         if ch == 0u16 {
             return decode_utf16_strict(units.view_of())
         }
@@ -538,17 +580,18 @@ pub fn com_vtable_token(slot: u64) -> u64 {
 }
 
 priv fn alloc_vtable(mut state: CombaseCState, base_slot: u64, count: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let p = priv_alloc(mut state, count * 8u64)
     if p == 0u64 { return 0u64 }
     for i in 0u64..count {
-        port_guest_mem.GuestMemSys.wr_u64(p + i * 8u64, com_vtable_token(base_slot + i))
+        gio_wr_u64(p + i * 8u64, com_vtable_token(base_slot + i))
     }
     p
 }
 
-priv fn ensure_vtables(mut state: CombaseCState) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn ensure_vtables(mut state: CombaseCState) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if state.destroyed { return false }
     if state.vtables.initialized { return true }
     let v_mb = alloc_vtable(mut state, VT_META_BUILDER_BASE, 10u64)
@@ -638,19 +681,20 @@ priv fn validate_function(target: u64) -> Result<u64, i32> needs { CombaseCHost 
 }
 
 priv fn com_method_hr(obj_va: u64, slot: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, CombaseCHost
+    port_guest_mem.GuestMemSys, CombaseCHost,
+    win32_rt_base.GuestIo
 } {
     if obj_va == 0u64 || !readable_range(obj_va, 8u64) { return .Err(E_POINTER) }
-    let vtbl = port_guest_mem.GuestMemSys.rd_u64(obj_va)
+    let vtbl = gio_rd_u64(obj_va)
     if vtbl == 0u64 { return .Err(E_POINTER) }
     let .Some(count) = checked_add64(slot, 1u64) else { return .Err(E_POINTER) }
     let .Some(bytes) = checked_mul64(count, 8u64) else { return .Err(E_POINTER) }
     if !readable_range(vtbl, bytes) { return .Err(E_POINTER) }
-    let fn_va = port_guest_mem.GuestMemSys.rd_u64(vtbl + slot * 8u64)
+    let fn_va = gio_rd_u64(vtbl + slot * 8u64)
     validate_function(fn_va)
 }
 
-priv fn is_valid_iunknown(obj_va: u64) -> bool needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+priv fn is_valid_iunknown(obj_va: u64) -> bool needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if obj_va == 0u64 { return false }
     com_method_hr(obj_va, 0u64).is_ok()
         && com_method_hr(obj_va, 1u64).is_ok()
@@ -658,10 +702,11 @@ priv fn is_valid_iunknown(obj_va: u64) -> bool needs { port_guest_mem.GuestMemSy
 }
 
 priv fn watched_capture(obj_va: u64) -> Result<WatchedUnknown, i32> needs {
-    port_guest_mem.GuestMemSys, CombaseCHost
+    port_guest_mem.GuestMemSys, CombaseCHost,
+    win32_rt_base.GuestIo
 } {
     if obj_va == 0u64 || !readable_range(obj_va, 8u64) { return .Err(E_INVALIDARG) }
-    let vtbl = port_guest_mem.GuestMemSys.rd_u64(obj_va)
+    let vtbl = gio_rd_u64(obj_va)
     if vtbl == 0u64 || !readable_range(vtbl, 24u64) { return .Err(E_INVALIDARG) }
     let .Ok(t0) = com_method_hr(obj_va, 0u64) else { return .Err(E_INVALIDARG) }
     let .Ok(t1) = com_method_hr(obj_va, 1u64) else { return .Err(E_INVALIDARG) }
@@ -681,12 +726,13 @@ priv fn watched_capture(obj_va: u64) -> Result<WatchedUnknown, i32> needs {
 }
 
 priv fn watched_target(w: WatchedUnknown, slot: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, CombaseCHost
+    port_guest_mem.GuestMemSys, CombaseCHost,
+    win32_rt_base.GuestIo
 } {
     if !readable_range(w.ptr, 8u64) || CombaseCHost.span_generation(w.ptr, 8u64) != w.obj_gen {
         return .Err(E_POINTER)
     }
-    if port_guest_mem.GuestMemSys.rd_u64(w.ptr) != w.vtbl { return .Err(E_POINTER) }
+    if gio_rd_u64(w.ptr) != w.vtbl { return .Err(E_POINTER) }
     if !readable_range(w.vtbl, 24u64) || CombaseCHost.span_generation(w.vtbl, 24u64) != w.vtbl_gen {
         return .Err(E_POINTER)
     }
@@ -707,7 +753,7 @@ priv fn invoke_target(
     mut state: CombaseCState,
     fn_va: u64,
     args: [u64],
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if is_com_vtable_va(fn_va) {
         let s_idx = (fn_va - COM_VTABLE_BASE) / DISPATCH_STRIDE
         let rcx = if args.len() > 0u64 { args[0u64] } else { 0u64 }
@@ -720,7 +766,7 @@ priv fn invoke_target(
             let p = priv_alloc(mut state, n * 8u64)
             if p == 0u64 { return .None }
             for i in 0u64..n {
-                port_guest_mem.GuestMemSys.wr_u64(p + i * 8u64, args[4u64 + i])
+                gio_wr_u64(p + i * 8u64, args[4u64 + i])
             }
             stack_va = p
         }
@@ -737,7 +783,7 @@ priv fn com_call_raw(
     obj_va: u64,
     slot: u64,
     extra_args: [u64],
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     let .Ok(fn_va) = com_method_hr(obj_va, slot) else { return .None }
     let all: Vec<u64> = Vec.with_capacity(1u64 + extra_args.len())
     all.push(obj_va)
@@ -748,7 +794,8 @@ priv fn com_call_raw(
 }
 
 priv fn com_call_add_ref(mut state: CombaseCState, obj_va: u64) -> Option<u32> needs {
-    port_guest_mem.GuestMemSys, CombaseCHost
+    port_guest_mem.GuestMemSys, CombaseCHost,
+    win32_rt_base.GuestIo
 } {
     if obj_va == 0u64 { return .None }
     let empty: [u64; 0] = []
@@ -757,7 +804,8 @@ priv fn com_call_add_ref(mut state: CombaseCState, obj_va: u64) -> Option<u32> n
 }
 
 priv fn com_call_release(mut state: CombaseCState, obj_va: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, CombaseCHost
+    port_guest_mem.GuestMemSys, CombaseCHost,
+    win32_rt_base.GuestIo
 } {
     if obj_va == 0u64 { return 0u32 }
     let empty: [u64; 0] = []
@@ -765,7 +813,8 @@ priv fn com_call_release(mut state: CombaseCState, obj_va: u64) -> u32 needs {
 }
 
 priv fn com_call_qi(mut state: CombaseCState, obj_va: u64, iid: Guid) -> (i32, u64) needs {
-    port_guest_mem.GuestMemSys, CombaseCHost
+    port_guest_mem.GuestMemSys, CombaseCHost,
+    win32_rt_base.GuestIo
 } {
     if obj_va == 0u64 || state.destroyed { return (E_INVALIDARG, 0u64) }
     let scratch = priv_alloc_zero(mut state, 24u64)
@@ -778,7 +827,7 @@ priv fn com_call_qi(mut state: CombaseCState, obj_va: u64, iid: Guid) -> (i32, u
     }
     let hr = (raw & 0xFFFF_FFFFu64).to_u32().cast_signed()
     let out = if readable_range(scratch, 24u64) {
-        port_guest_mem.GuestMemSys.rd_u64(scratch + 16u64)
+        gio_rd_u64(scratch + 16u64)
     } else {
         0u64
     }
@@ -787,7 +836,8 @@ priv fn com_call_qi(mut state: CombaseCState, obj_va: u64, iid: Guid) -> (i32, u
 }
 
 priv fn watched_add_ref(mut state: CombaseCState, w: WatchedUnknown) -> Result<u32, i32> needs {
-    port_guest_mem.GuestMemSys, CombaseCHost
+    port_guest_mem.GuestMemSys, CombaseCHost,
+    win32_rt_base.GuestIo
 } {
     let target = match watched_target(w, 1u64) {
         .Ok(t) => t
@@ -799,7 +849,8 @@ priv fn watched_add_ref(mut state: CombaseCState, w: WatchedUnknown) -> Result<u
 }
 
 priv fn watched_release(mut state: CombaseCState, w: WatchedUnknown) -> u32 needs {
-    port_guest_mem.GuestMemSys, CombaseCHost
+    port_guest_mem.GuestMemSys, CombaseCHost,
+    win32_rt_base.GuestIo
 } {
     let .Ok(target) = watched_target(w, 2u64) else { return 0u32 }
     let args: [u64; 1] = [w.ptr]
@@ -810,7 +861,7 @@ priv fn watched_qi(
     mut state: CombaseCState,
     w: WatchedUnknown,
     iid: Guid,
-) -> Result<(i32, u64), i32> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> Result<(i32, u64), i32> needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     let target = match watched_target(w, 0u64) {
         .Ok(t) => t
         .Err(hr) => return .Err(hr)
@@ -825,7 +876,7 @@ priv fn watched_qi(
     }
     let hr = (raw & 0xFFFF_FFFFu64).to_u32().cast_signed()
     let out = if readable_range(scratch, 24u64) {
-        port_guest_mem.GuestMemSys.rd_u64(scratch + 16u64)
+        gio_rd_u64(scratch + 16u64)
     } else {
         0u64
     }
@@ -834,7 +885,8 @@ priv fn watched_qi(
 }
 
 priv fn safe_release_fresh(mut state: CombaseCState, ptr: u64) needs {
-    port_guest_mem.GuestMemSys, CombaseCHost
+    port_guest_mem.GuestMemSys, CombaseCHost,
+    win32_rt_base.GuestIo
 } {
     if ptr == 0u64 { return }
     let .Ok(target) = com_method_hr(ptr, 2u64) else { return }
@@ -858,7 +910,7 @@ priv fn apt_id_u32(kind: ApartmentKind, id: u64) -> u32 {
     if lo != 0u32 { lo } else { 1u32 }
 }
 
-priv fn span_live(addr: u64, len: u64, write: bool, gen: u64) -> bool needs { CombaseCHost } {
+priv fn span_live(addr: u64, len: u64, write: bool, gen: u64) -> bool needs { CombaseCHost, win32_rt_base.GuestIo } {
     if write {
         writable_range(addr, len) && CombaseCHost.span_generation(addr, len) == gen
     } else {

@@ -18,7 +18,7 @@ priv const IID_IMAP_VIEW_STR_OBJ: Guid = Guid {
 
 priv fn reg_alloc_empty_attr_view(
     mut state: CombaseBState
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !ensure_vtables(mut state) { return 0u64 }
     let p = alloc_shell_1(mut state, state.vtables.empty_attr_view)
     if p == 0u64 { return 0u64 }
@@ -50,15 +50,15 @@ priv fn reg_empty_attr_release(mut state: CombaseBState, base: u64) -> u32 needs
 
 priv fn reg_empty_attr_qi(
     mut state: CombaseBState, base: u64, iid_va: u64, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     if wire_check(state, out_va, 8u64, true).is_err() { return E_POINTER }
-    port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
+    gio_wr_u64(out_va, 0u64)
     if wire_check(state, iid_va, 16u64, false).is_err() { return E_POINTER }
     if !state.empty_attr_views.contains(base) { return E_INVALIDARG }
     let .Some(iid) = guest_read_guid(iid_va) else { return E_POINTER }
     if iid == IID_IUNKNOWN || iid == IID_IINSPECTABLE || iid == IID_IAGILE_OBJECT || iid == IID_IMAP_VIEW_STR_OBJ {
         let _ = reg_empty_attr_add_ref(mut state, base)
-        port_guest_mem.GuestMemSys.wr_u64(out_va, base)
+        gio_wr_u64(out_va, base)
         return S_OK
     }
     E_NOINTERFACE
@@ -66,19 +66,19 @@ priv fn reg_empty_attr_qi(
 
 priv fn reg_valid_hstring_key(
     state: CombaseBState, hstr: u64
-) -> bool needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     if hstr == 0u64 { return true }
     if wire_check(state, hstr, HSTRING_HEADER_SIZE, false).is_err() { return false }
-    let len = port_guest_mem.GuestMemSys.rd_u32(hstr + HSTRING_OFF_LENGTH).to_u64()
+    let len = gio_rd_u32(hstr + HSTRING_OFF_LENGTH).to_u64()
     if len == 0u64 { return true }
-    let buf = port_guest_mem.GuestMemSys.rd_u64(hstr + HSTRING_OFF_BUFFER)
+    let buf = gio_rd_u64(hstr + HSTRING_OFF_BUFFER)
     let .Some(byte_len) = checked_mul64(len, 2u64) else { return false }
     wire_check(state, buf, byte_len, false).is_ok()
 }
 
 priv fn reg_empty_attr_dispatch(
     mut state: CombaseBState, slot: u64, a: Win64Args
-) -> CombaseBOutcome needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> CombaseBOutcome needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     let base = a.rcx
     match slot {
         0u64 => res_i32(reg_empty_attr_qi(mut state, base, a.rdx, a.r8))
@@ -90,38 +90,38 @@ priv fn reg_empty_attr_dispatch(
             {
                 return res_i32(E_POINTER)
             }
-            port_guest_mem.GuestMemSys.wr_u32(a.rdx, 0u32)
-            port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64)
+            gio_wr_u32(a.rdx, 0u32)
+            gio_wr_u64(a.r8, 0u64)
             let mem = task_mem_alloc(mut state, 16u64)
             if mem == 0u64 { return res_i32(E_OUTOFMEMORY) }
             let _ = guest_write_guid(mem, IID_IMAP_VIEW_STR_OBJ)
-            port_guest_mem.GuestMemSys.wr_u32(a.rdx, 1u32)
-            port_guest_mem.GuestMemSys.wr_u64(a.r8, mem)
+            gio_wr_u32(a.rdx, 1u32)
+            gio_wr_u64(a.r8, mem)
             res_i32(S_OK)
         }
         4u64 => res_i32(reg_write_string(mut state, "Windows.Foundation.Collections.IMapView`2<String, Object>", a.rdx))
         5u64 => res_i32(reg_write_prop_i32(state, 0i32, a.rdx))
         6u64 => {
             if wire_check(state, a.r8, 8u64, true).is_err() { return res_i32(E_POINTER) }
-            port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64)
+            gio_wr_u64(a.r8, 0u64)
             if !reg_valid_hstring_key(state, a.rdx) { return res_i32(E_INVALIDARG) }
             res_i32(E_BOUNDS_HR)
         }
         7u64 => res_i32(reg_write_prop_i32(state, 0i32, a.rdx))
         8u64 => {
             if wire_check(state, a.r8, 1u64, true).is_err() { return res_i32(E_POINTER) }
-            port_guest_mem.GuestMemSys.wr_u8(a.r8, 0u8)
+            gio_wr_u8(a.r8, 0u8)
             if !reg_valid_hstring_key(state, a.rdx) { return res_i32(E_INVALIDARG) }
             res_i32(S_OK)
         }
         9u64 => {
             if a.rdx != 0u64 {
                 if wire_check(state, a.rdx, 8u64, true).is_err() { return res_i32(E_POINTER) }
-                port_guest_mem.GuestMemSys.wr_u64(a.rdx, 0u64)
+                gio_wr_u64(a.rdx, 0u64)
             }
             if a.r8 != 0u64 {
                 if wire_check(state, a.r8, 8u64, true).is_err() { return res_i32(E_POINTER) }
-                port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64)
+                gio_wr_u64(a.r8, 0u64)
             }
             res_i32(S_OK)
         }
@@ -192,9 +192,9 @@ priv fn reg_release(mut state: CombaseBState, base: u64) -> u32 needs { port_gue
 
 priv fn reg_qi(
     mut state: CombaseBState, base: u64, iid_va: u64, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     if wire_check(state, out_va, 8u64, true).is_err() { return E_POINTER }
-    port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
+    gio_wr_u64(out_va, 0u64)
     if wire_check(state, iid_va, 16u64, false).is_err() { return E_POINTER }
     if !state.class_regs.contains(base) { return E_INVALIDARG }
     let .Some(iid) = guest_read_guid(iid_va) else { return E_POINTER }
@@ -210,37 +210,37 @@ priv fn reg_qi(
         return E_NOINTERFACE
     }
     let _ = reg_add_ref(mut state, base)
-    port_guest_mem.GuestMemSys.wr_u64(out_va, target)
+    gio_wr_u64(out_va, target)
     S_OK
 }
 
 priv fn reg_write_iids(
     mut state: CombaseBState, count_va: u64, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     if wire_check(state, count_va, 4u64, true).is_err()
         || wire_check(state, out_va, 8u64, true).is_err()
     {
         return E_POINTER
     }
-    port_guest_mem.GuestMemSys.wr_u32(count_va, 0u32)
-    port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
+    gio_wr_u32(count_va, 0u32)
+    gio_wr_u64(out_va, 0u64)
     let mem = task_mem_alloc(mut state, 32u64)
     if mem == 0u64 { return E_OUTOFMEMORY }
     let _ = guest_write_guid(mem, IID_IACTIVATABLE_CLASS_REGISTRATION)
     let _ = guest_write_guid(mem + 16u64, IID_IDLL_SERVER_REGISTRATION)
-    port_guest_mem.GuestMemSys.wr_u32(count_va, 2u32)
-    port_guest_mem.GuestMemSys.wr_u64(out_va, mem)
+    gio_wr_u32(count_va, 2u32)
+    gio_wr_u64(out_va, mem)
     S_OK
 }
 
 priv fn reg_write_string(
     mut state: CombaseBState, text: str, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     if wire_check(state, out_va, 8u64, true).is_err() { return E_POINTER }
-    port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
+    gio_wr_u64(out_va, 0u64)
     match alloc_hstring_from_str(mut state, text) {
         .Ok(h) => {
-            port_guest_mem.GuestMemSys.wr_u64(out_va, h)
+            gio_wr_u64(out_va, h)
             S_OK
         }
         .Err(hr) => hr
@@ -249,15 +249,15 @@ priv fn reg_write_string(
 
 priv fn reg_write_prop_i32(
     state: CombaseBState, val: i32, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     if wire_check(state, out_va, 4u64, true).is_err() { return E_POINTER }
-    port_guest_mem.GuestMemSys.wr_u32(out_va, val.cast_unsigned())
+    gio_wr_u32(out_va, val.cast_unsigned())
     S_OK
 }
 
 priv fn reg_primary_dispatch(
     mut state: CombaseBState, slot: u64, a: Win64Args
-) -> CombaseBOutcome needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> CombaseBOutcome needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     let base = a.rcx
     match slot {
         0u64 => res_i32(reg_qi(mut state, base, a.rdx, a.r8))
@@ -275,13 +275,13 @@ priv fn reg_primary_dispatch(
         9u64 => res_i32(reg_write_prop_i32(state, 0i32, a.rdx)) // TrustLevel::BaseTrust
         10u64 => {
             if wire_check(state, a.rdx, 8u64, true).is_err() { return res_i32(E_POINTER) }
-            port_guest_mem.GuestMemSys.wr_u64(a.rdx, 0u64)
+            gio_wr_u64(a.rdx, 0u64)
             let view = CombaseBHost.empty_attributes_view()
             if view == 0u64 {
                 view = reg_alloc_empty_attr_view(mut state)
                 if view == 0u64 { return res_i32(E_OUTOFMEMORY) }
             }
-            port_guest_mem.GuestMemSys.wr_u64(a.rdx, view)
+            gio_wr_u64(a.rdx, view)
             res_i32(S_OK)
         }
         _ => .Unimplemented
@@ -290,7 +290,7 @@ priv fn reg_primary_dispatch(
 
 priv fn reg_dll_dispatch(
     mut state: CombaseBState, slot: u64, a: Win64Args
-) -> CombaseBOutcome needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> CombaseBOutcome needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     if a.rcx < 8u64 { return res_i32(E_INVALIDARG) }
     let base = a.rcx - 8u64
     match slot {
@@ -315,9 +315,9 @@ priv fn reg_dll_dispatch(
 /// `HRESULT WINAPI RoGetActivatableClassRegistration(HSTRING activatableClassId, IActivatableClassRegistration **out)`.
 pub fn ro_get_activatable_class_registration(
     mut state: CombaseBState, class_hstr: u64, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     if wire_check(state, out_va, 8u64, true).is_err() { return E_POINTER }
-    port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
+    gio_wr_u64(out_va, 0u64)
     let name = match read_hstring_runtime_name(state, class_hstr) {
         .Ok(n) => move n
         .Err(hr) => return hr
@@ -336,6 +336,6 @@ pub fn ro_get_activatable_class_registration(
     let shell = alloc_shell_2(mut state, state.vtables.reg_primary, state.vtables.reg_dll)
     if shell == 0u64 { return E_OUTOFMEMORY }
     state.class_regs.insert(shell, ClassRegEntry { refs: 1u32, name: move name, server })
-    port_guest_mem.GuestMemSys.wr_u64(out_va, shell)
+    gio_wr_u64(out_va, shell)
     S_OK
 }

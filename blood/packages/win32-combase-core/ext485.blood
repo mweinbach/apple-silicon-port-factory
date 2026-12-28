@@ -92,7 +92,7 @@ pub fn ndr_table_external_target(slot: u64) -> Option<NdrSlotTarget> {
     }
 }
 
-priv fn ext_writable(state: CombaseCoreState, addr: u64, len: u64) -> bool needs { CombaseCoreHost } {
+priv fn ext_writable(state: CombaseCoreState, addr: u64, len: u64) -> bool needs { CombaseCoreHost, win32_rt_base.GuestIo } {
     if addr == 0u64 || !is_accessible(addr, len, true) { return false }
     if state.vtables.ndr_ext_table != 0u64
         && spans_overlap(addr, len, state.vtables.ndr_ext_table, NDR_EXT_TABLE_COUNT * 8u64)
@@ -116,7 +116,8 @@ priv fn ext_writable(state: CombaseCoreState, addr: u64, len: u64) -> bool needs
 }
 
 priv fn ensure_ndr_tables(mut state: CombaseCoreState) -> bool needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost
+    port_guest_mem.GuestMemSys, CombaseCoreHost,
+    win32_rt_base.GuestIo
 } {
     if state.vtables.ndr_ext_table != 0u64 && state.vtables.ndr_fwd_table != 0u64 { return true }
     let ext = alloc_scratch(mut state, NDR_EXT_TABLE_COUNT * 8u64)
@@ -152,7 +153,7 @@ priv fn ensure_ndr_tables(mut state: CombaseCoreState) -> bool needs {
 
 priv fn ndr_ole_initialize_extension(
     mut state: CombaseCoreState, pp_ext: u64, pp_fwd: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     if spans_overlap(pp_ext, 8u64, pp_fwd, 8u64) { return E_INVALIDARG }
     if !ext_writable(state, pp_ext, 8u64) || !ext_writable(state, pp_fwd, 8u64) { return E_POINTER }
     if !ensure_ndr_tables(mut state) { return E_OUTOFMEMORY }
@@ -188,7 +189,8 @@ priv fn tf_release(mut state: CombaseCoreState, base: u64) -> u32 needs { port_g
 }
 
 priv fn tf_qi(mut state: CombaseCoreState, base: u64, riid_va: u64, ppv_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost
+    port_guest_mem.GuestMemSys, CombaseCoreHost,
+    win32_rt_base.GuestIo
 } {
     if !ext_writable(state, ppv_va, 8u64) { return E_POINTER }
     if !state.tf_objs.contains(base) { return E_INVALIDARG }
@@ -212,7 +214,7 @@ priv fn tf_qi(mut state: CombaseCoreState, base: u64, riid_va: u64, ppv_va: u64)
 
 priv fn dispatch_type_factory_slot(
     mut state: CombaseCoreState, slot: u64, a: Win64Args
-) -> CombaseCoreOutcome needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> CombaseCoreOutcome needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     match slot {
         0u64 => res_i32(tf_qi(mut state, a.rcx, a.rdx, a.r8))
         1u64 => res_u32(tf_add_ref(mut state, a.rcx))
@@ -255,7 +257,7 @@ priv fn dispatch_type_factory_slot(
 
 priv fn rpc_dll_get_class_object(
     mut state: CombaseCoreState, rclsid_va: u64, riid_va: u64, ppv_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     let clsid_opt = guest_read_guid_checked(rclsid_va)
     let iid_opt = guest_read_guid_checked(riid_va)
     if !ext_writable(state, ppv_va, 8u64) { return E_POINTER }
@@ -279,23 +281,24 @@ priv fn rpc_dll_get_class_object(
 // ---------------------------------------------------------------------------
 
 priv fn ndr_stub_server_info(stub_va: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost
+    port_guest_mem.GuestMemSys, CombaseCoreHost,
+    win32_rt_base.GuestIo
 } {
     if stub_va == 0u64 || !is_accessible(stub_va, STUB_EXT_HEADER_OFFSET + 8u64, false) { return .Err(E_POINTER) }
-    let header = port_guest_mem.GuestMemSys.rd_u64(stub_va + STUB_EXT_HEADER_OFFSET)
-    let vtbl = port_guest_mem.GuestMemSys.rd_u64(stub_va)
+    let header = gio_rd_u64(stub_va + STUB_EXT_HEADER_OFFSET)
+    let vtbl = gio_rd_u64(stub_va)
     if checked_add64(header, STUB_HEADER_SIZE) != .Some(vtbl) { return .Err(E_POINTER) }
     if !is_accessible(header, STUB_HEADER_SIZE, false) { return .Err(E_POINTER) }
-    .Ok(port_guest_mem.GuestMemSys.rd_u64(header + 8u64))
+    .Ok(gio_rd_u64(header + 8u64))
 }
 
 priv fn ndr_ext_channel_call(
     mut state: CombaseCoreState, stub_msg_va: u64, iid: Guid, slot: u64, arg: u64
-) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     if stub_msg_va == 0u64 || !is_accessible(stub_msg_va, STUB_MESSAGE_CHANNEL_OFFSET + 8u64, false) {
         return .Err(E_POINTER)
     }
-    let ch = port_guest_mem.GuestMemSys.rd_u64(stub_msg_va + STUB_MESSAGE_CHANNEL_OFFSET)
+    let ch = gio_rd_u64(stub_msg_va + STUB_MESSAGE_CHANNEL_OFFSET)
     if ch == 0u64 { return .Err(E_FAIL) }
     let obj = com_call_qi(mut state, ch, iid)?
     let res: Result<i32, i32> = match com_read_slot(obj, slot) {
@@ -311,7 +314,7 @@ priv fn ndr_ext_channel_call(
 
 priv fn ndr_create_server_interface_from_stub(
     mut state: CombaseCoreState, p_stub: u64, p_server_if: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     if p_stub == 0u64 || p_server_if == 0u64 { return E_INVALIDARG }
     if !ext_writable(state, p_server_if, 0x60u64) { return E_POINTER }
     match com_call_qi(mut state, p_stub, IID_IPRIV_STUB_BUFFER) {
@@ -321,17 +324,17 @@ priv fn ndr_create_server_interface_from_stub(
     let .Ok(si) = ndr_stub_server_info(p_stub) else { return E_POINTER }
     if si == 0u64 { return S_OK }
     if !is_accessible(si, 0x30u64, false) { return E_POINTER }
-    let sd = port_guest_mem.GuestMemSys.rd_u64(si)
+    let sd = gio_rd_u64(si)
     if sd == 0u64 || !is_accessible(sd, 0x80u64, false) { return E_POINTER }
-    let ver = port_guest_mem.GuestMemSys.rd_u32(sd + 0x4Cu64)
-    let mver = port_guest_mem.GuestMemSys.rd_u32(sd + 0x58u64)
-    let mflags = port_guest_mem.GuestMemSys.rd_u32(sd + 0x78u64)
+    let ver = gio_rd_u32(sd + 0x4Cu64)
+    let mver = gio_rd_u32(sd + 0x58u64)
+    let mflags = gio_rd_u32(sd + 0x78u64)
     let multi_bit: u32 = 1u32 << 25u32
     if ver >= 0x60000u32 && ver <= 0xA000Cu32 && mver >= 0x6000142u32 && (mflags & multi_bit) != 0u32 {
-        let ts_ptr = port_guest_mem.GuestMemSys.rd_u64(si + 0x28u64)
+        let ts_ptr = gio_rd_u64(si + 0x28u64)
         if ts_ptr == 0u64 || !is_accessible(ts_ptr, 20u64, false) { return E_POINTER }
         let _ = guest_copy(p_server_if + 0x18u64, ts_ptr, 20u64)
-        let cur = port_guest_mem.GuestMemSys.rd_u32(p_server_if + 0x58u64)
+        let cur = gio_rd_u32(p_server_if + 0x58u64)
         let _ = guest_wr_u32(p_server_if + 0x58u64, cur | multi_bit)
         let _ = guest_wr_u64(p_server_if + 0x50u64, si)
     }
@@ -340,7 +343,7 @@ priv fn ndr_create_server_interface_from_stub(
 
 priv fn dispatch_ndr_table_slot(
     mut state: CombaseCoreState, slot: u64, a: Win64Args
-) -> CombaseCoreOutcome needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> CombaseCoreOutcome needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     if ndr_table_external_target(slot) is .Some(t) {
         let args = [a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64)]
         return match CombaseCoreHost.call_external_symbol(t.dll, t.name, args) {
@@ -353,9 +356,9 @@ priv fn dispatch_ndr_table_slot(
             if a.rcx == 0u64 || !is_accessible(a.rcx, STUB_SERVER_OFFSET + 8u64, false) {
                 return wire_raise(RPC_X_BAD_STUB_DATA, 0u64)
             }
-            let srv = port_guest_mem.GuestMemSys.rd_u64(a.rcx + STUB_SERVER_OFFSET)
+            let srv = gio_rd_u64(a.rcx + STUB_SERVER_OFFSET)
             if srv == 0u64 || !is_accessible(srv, 8u64, false) { return wire_raise(RPC_X_BAD_STUB_DATA, 0u64) }
-            let tbl = port_guest_mem.GuestMemSys.rd_u64(srv)
+            let tbl = gio_rd_u64(srv)
             if tbl == 0u64 || !is_accessible(tbl, 8u64, false) { return wire_raise(RPC_X_BAD_STUB_DATA, 0u64) }
             let .Ok(si) = ndr_stub_server_info(a.rcx) else { return wire_raise(RPC_X_BAD_STUB_DATA, 0u64) }
             if spans_overlap(a.rdx, 8u64, a.r8, 8u64) || !ext_writable(state, a.rdx, 8u64) || !ext_writable(state, a.r8, 8u64) {
@@ -367,7 +370,7 @@ priv fn dispatch_ndr_table_slot(
         }
         1u64 => {
             if a.rcx == 0u64 || !is_accessible(a.rcx, STUB_SERVER_OFFSET + 8u64, false) { return res_u64(0u64) }
-            res_u64(port_guest_mem.GuestMemSys.rd_u64(a.rcx + STUB_SERVER_OFFSET))
+            res_u64(gio_rd_u64(a.rcx + STUB_SERVER_OFFSET))
         }
         5u64 | 29u64 | 30u64 | 43u64 | 50u64 | 52u64 | 53u64 => res_i32(E_NOTIMPL)
         8u64 => {
@@ -436,7 +439,7 @@ priv fn cml_require_sta(state: CombaseCoreState) -> Result<ApartmentId, i32> nee
     .Ok(entry.apt)
 }
 
-priv fn cml_writable(state: CombaseCoreState, addr: u64, len: u64) -> bool needs { CombaseCoreHost } {
+priv fn cml_writable(state: CombaseCoreState, addr: u64, len: u64) -> bool needs { CombaseCoreHost, win32_rt_base.GuestIo } {
     if addr == 0u64 || !is_accessible(addr, len, true) { return false }
     if task_extent(state, addr) is .Some(sz) { if sz < len { return false } }
     true
@@ -444,17 +447,17 @@ priv fn cml_writable(state: CombaseCoreState, addr: u64, len: u64) -> bool needs
 
 priv fn internal_cml_send_receive(
     mut state: CombaseCoreState, wake_mask: u32, p_msg: u64, pul_status: u64, p_chnl: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     let apt = match cml_require_sta(state) { .Ok(a) => a, .Err(hr) => return hr }
     if p_msg == 0u64 || pul_status == 0u64 || p_chnl == 0u64 { return E_INVALIDARG }
     if !cml_writable(state, p_msg, RPCOLEMESSAGE_SIZE) || !cml_writable(state, pul_status, 4u64) {
         return E_POINTER
     }
     if !is_accessible(p_chnl, 8u64, false) { return E_POINTER }
-    let vtbl = port_guest_mem.GuestMemSys.rd_u64(p_chnl)
+    let vtbl = gio_rd_u64(p_chnl)
     if vtbl == 0u64 || !is_accessible(vtbl, 17u64 * 8u64, false) { return E_POINTER }
     let sr2_slot = vtbl + 16u64 * 8u64
-    let sr2_initial = port_guest_mem.GuestMemSys.rd_u64(sr2_slot)
+    let sr2_initial = gio_rd_u64(sr2_slot)
     if sr2_initial == 0u64 { return E_NOTIMPL }
     if !validate_fn(sr2_initial) { return E_POINTER }
     if spans_overlap(p_msg, RPCOLEMESSAGE_SIZE, pul_status, 4u64)
@@ -493,8 +496,8 @@ priv fn internal_cml_send_receive(
             break
         }
         if !cml_writable(state, p_msg, RPCOLEMESSAGE_SIZE) || !cml_writable(state, pul_status, 4u64)
-            || port_guest_mem.GuestMemSys.rd_u64(p_chnl) != vtbl
-            || port_guest_mem.GuestMemSys.rd_u64(sr2_slot) != sr2_initial
+            || gio_rd_u64(p_chnl) != vtbl
+            || gio_rd_u64(sr2_slot) != sr2_initial
             || !validate_fn(sr2_initial)
         {
             final_hr = E_POINTER
@@ -598,7 +601,8 @@ priv fn internal_cml_send_receive(
 // ---------------------------------------------------------------------------
 
 priv fn internal_caller_is_app_container(state: CombaseCoreState, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost
+    port_guest_mem.GuestMemSys, CombaseCoreHost,
+    win32_rt_base.GuestIo
 } {
     let tid = CombaseCoreHost.current_thread_id()
     let .Some(id) = get_thread_state(state, tid).local_server_call else { return RPC_E_CALL_COMPLETE }
@@ -620,7 +624,8 @@ priv fn internal_caller_is_app_container(state: CombaseCoreState, out_va: u64) -
 }
 
 priv fn alloc_at_proxy(mut state: CombaseCoreState, primary_va: u64, is_cf: bool) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if state.at_proxies.len() >= MAX_LIVE_AT_PROXIES || !ensure_vtables(mut state) {
         return .Err(E_OUTOFMEMORY)
@@ -686,7 +691,7 @@ priv fn at_proxy_release(mut state: CombaseCoreState, base: u64, from_cf: bool) 
 
 priv fn materialize_at_result(
     mut state: CombaseCoreState, res: AtHostDispatchResult, iid: Guid, ppv_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     match res {
         .Stream(stm) => match CombaseCoreHost.get_interface_and_release_stream(stm, iid) {
             .Handled { hr, ptr } => {
@@ -725,7 +730,7 @@ priv fn materialize_at_result(
 
 priv fn at_proxy_qi(
     mut state: CombaseCoreState, base: u64, from_cf: bool, riid_va: u64, ppv_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     if !ext_writable(state, ppv_va, 8u64) { return E_POINTER }
     let _ = guest_wr_u64(ppv_va, 0u64)
     let .Some(iid) = guest_read_guid_checked(riid_va) else {
@@ -772,7 +777,7 @@ priv fn at_proxy_qi(
 
 priv fn dispatch_at_proxy_slot(
     mut state: CombaseCoreState, slot: u64, a: Win64Args
-) -> CombaseCoreOutcome needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> CombaseCoreOutcome needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     match slot {
         0u64 => res_i32(at_proxy_qi(mut state, a.rcx, false, a.rdx, a.r8))
         1u64 => res_u32(at_proxy_add_ref(mut state, a.rcx, false))
@@ -826,7 +831,7 @@ priv fn dispatch_at_proxy_slot(
 
 priv fn internal_do_at_class_create(
     mut state: CombaseCoreState, pfn: u64, rclsid_va: u64, riid_va: u64, ppv_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     if !ext_writable(state, ppv_va, 8u64) { return E_POINTER }
     let _ = guest_wr_u64(ppv_va, 0u64)
     let .Some(clsid) = guest_read_guid_checked(rclsid_va) else {

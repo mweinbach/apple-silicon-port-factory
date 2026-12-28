@@ -36,7 +36,7 @@ priv struct UnionWire {
     end: u64
 }
 
-priv fn union_tag_value(st: Rpcrt4BState, base: u64, width: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn union_tag_value(st: Rpcrt4BState, base: u64, width: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     match width {
         1u64 => .Ok(ndr_rd_u8(st, base, 0u64)?.to_u32())
         2u64 => .Ok(ndr_rd_u16(st, base, 0u64)?.to_u32())
@@ -45,7 +45,7 @@ priv fn union_tag_value(st: Rpcrt4BState, base: u64, width: u64) -> Result<u32, 
     }
 }
 
-priv fn ndr_union_parse(st: Rpcrt4BState, encap: bool, stub: u64, format: u64) -> Result<NdrUnion, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr_union_parse(st: Rpcrt4BState, encap: bool, stub: u64, format: u64) -> Result<NdrUnion, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let fc = ndr_rd_u8(st, format, 0u64)?
     let flags = ndr_rd_u8(st, format, 1u64)?
     let sw = 0u8
@@ -86,7 +86,7 @@ priv fn ndr_union_parse(st: Rpcrt4BState, encap: bool, stub: u64, format: u64) -
     })
 }
 
-priv fn union_read_tag(st: Rpcrt4BState, u: NdrUnion, stub: u64, memory: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn union_read_tag(st: Rpcrt4BState, u: NdrUnion, stub: u64, memory: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let tag = match u.correlation {
         .None => union_tag_value(st, memory, u.native_width)?
         .Some(b) => {
@@ -104,13 +104,13 @@ priv fn union_read_tag(st: Rpcrt4BState, u: NdrUnion, stub: u64, memory: u64) ->
     .Ok(tag)
 }
 
-priv fn union_save_tag(u: NdrUnion, stub: u64, tag: u32) needs { port_guest_mem.GuestMemSys } {
+priv fn union_save_tag(u: NdrUnion, stub: u64, tag: u32) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if u.correlation.is_some() {
         raw_wr_u64(stub + STUB_MAX_COUNT, tag.to_u64())
     }
 }
 
-priv fn ndr_union_select(st: Rpcrt4BState, u: NdrUnion, tag: u32) -> Result<(u64, u16), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr_union_select(st: Rpcrt4BState, u: NdrUnion, tag: u32) -> Result<(u64, u16), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let count = (ndr_rd_u16(st, u.table, 2u64)? & 0x0FFFu16).to_u64()
     let entries = ndr_add64(u.table, 4u64)?
     ndr_access(st, entries, count * 6u64 + 2u64, false)?
@@ -129,7 +129,7 @@ priv fn ndr_union_select(st: Rpcrt4BState, u: NdrUnion, tag: u32) -> Result<(u64
     .Ok((field, ty))
 }
 
-priv fn union_describe_arm(st: Rpcrt4BState, u: NdrUnion, stub: u64, field: u64, ty: u16) -> Result<UnionArm, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn union_describe_arm(st: Rpcrt4BState, u: NdrUnion, stub: u64, field: u64, ty: u16) -> Result<UnionArm, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let arm = if ty == 0u16 {
         UnionArm { align: 1u64, bytes: 0u64, native: 0u64, fc: .None }
     } else if ty >= 0x8000u16 && ty <= 0x80FFu16 {
@@ -148,7 +148,7 @@ priv fn union_describe_arm(st: Rpcrt4BState, u: NdrUnion, stub: u64, field: u64,
     .Ok(arm)
 }
 
-priv fn union_layout(st: Rpcrt4BState, u: NdrUnion, stub: u64, cursor: u64, tag: u32) -> Result<UnionWire, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn union_layout(st: Rpcrt4BState, u: NdrUnion, stub: u64, cursor: u64, tag: u32) -> Result<UnionWire, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let (field, ty) = ndr_union_select(st, u, tag)?
     let arm = union_describe_arm(st, u, stub, field, ty)?
     let sw_align = if u.increment > u.wire_width { u.increment } else { u.wire_width }
@@ -158,7 +158,7 @@ priv fn union_layout(st: Rpcrt4BState, u: NdrUnion, stub: u64, cursor: u64, tag:
     .Ok(UnionWire { tag: tag, arm: arm, cursor: cursor, switch_va: sw, data: data, end: end })
 }
 
-priv fn union_incoming(st: Rpcrt4BState, u: NdrUnion, stub: u64) -> Result<UnionWire, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn union_incoming(st: Rpcrt4BState, u: NdrUnion, stub: u64) -> Result<UnionWire, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let sw_align = if u.increment > u.wire_width { u.increment } else { u.wire_width }
     let head = ndr_window(st, stub, sw_align, u.wire_width, false)?
     let tag = union_tag_value(st, head.aligned, u.wire_width)?
@@ -169,12 +169,12 @@ priv fn union_incoming(st: Rpcrt4BState, u: NdrUnion, stub: u64) -> Result<Union
     .Ok(wire)
 }
 
-priv fn ndr_union_wire_end(st: Rpcrt4BState, encap: bool, stub: u64, format: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr_union_wire_end(st: Rpcrt4BState, encap: bool, stub: u64, format: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let u = ndr_union_parse(st, encap, stub, format)?
     .Ok(union_incoming(st, u, stub)?.end)
 }
 
-priv fn ndr_union_output_size(st: Rpcrt4BState, encap: bool, stub: u64, format: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr_union_output_size(st: Rpcrt4BState, encap: bool, stub: u64, format: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let u = ndr_union_parse(st, encap, stub, format)?
     let count = (ndr_rd_u16(st, u.table, 2u64)? & 0x0FFFu16).to_u64()
     let entries = ndr_add64(u.table, 4u64)?
@@ -189,7 +189,7 @@ priv fn ndr_union_output_size(st: Rpcrt4BState, encap: bool, stub: u64, format: 
     .Ok(u.increment + u.storage)
 }
 
-priv fn ndr_union_buffer_size(st: Rpcrt4BState, encap: bool, stub: u64, memory: u64, format: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr_union_buffer_size(st: Rpcrt4BState, encap: bool, stub: u64, memory: u64, format: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     ndr_access(st, stub, STUB_MAX_COUNT + 8u64, true)?
     let u = ndr_union_parse(st, encap, stub, format)?
     let tag = union_read_tag(st, u, stub, memory)?
@@ -200,7 +200,7 @@ priv fn ndr_union_buffer_size(st: Rpcrt4BState, encap: bool, stub: u64, memory: 
     .Ok(())
 }
 
-priv fn ndr_union_memory_size(st: Rpcrt4BState, encap: bool, stub: u64, format: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr_union_memory_size(st: Rpcrt4BState, encap: bool, stub: u64, format: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     ndr_access(st, stub, STUB_MEMORY_SIZE + 4u64, true)?
     let u = ndr_union_parse(st, encap, stub, format)?
     let wire = union_incoming(st, u, stub)?
@@ -211,7 +211,7 @@ priv fn ndr_union_memory_size(st: Rpcrt4BState, encap: bool, stub: u64, format: 
     .Ok(size)
 }
 
-priv fn ndr_union_marshal(st: Rpcrt4BState, encap: bool, stub: u64, memory: u64, format: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr_union_marshal(st: Rpcrt4BState, encap: bool, stub: u64, memory: u64, format: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     ndr_access(st, stub, STUB_MAX_COUNT + 8u64, true)?
     let u = ndr_union_parse(st, encap, stub, format)?
     let tag = union_read_tag(st, u, stub, memory)?
@@ -237,7 +237,7 @@ priv fn ndr_union_marshal(st: Rpcrt4BState, encap: bool, stub: u64, memory: u64,
     .Ok(0u64)
 }
 
-priv fn ndr_union_unmarshal(mut st: Rpcrt4BState, encap: bool, stub: u64, slot: u64, format: u64, force: bool) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr_union_unmarshal(mut st: Rpcrt4BState, encap: bool, stub: u64, slot: u64, format: u64, force: bool) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     ndr_access(st, stub, STUB_BUFFER + 8u64, true)?
     ndr_access(st, slot, 8u64, true)?
     let u = ndr_union_parse(st, encap, stub, format)?
@@ -283,7 +283,7 @@ priv fn ndr_union_unmarshal(mut st: Rpcrt4BState, encap: bool, stub: u64, slot: 
     .Ok(0u64)
 }
 
-priv fn ndr_union_free(st: Rpcrt4BState, encap: bool, stub: u64, memory: u64, format: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr_union_free(st: Rpcrt4BState, encap: bool, stub: u64, memory: u64, format: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     ndr_access(st, stub, STUB_MAX_COUNT + 8u64, true)?
     let u = ndr_union_parse(st, encap, stub, format)?
     let tag = union_read_tag(st, u, stub, memory)?

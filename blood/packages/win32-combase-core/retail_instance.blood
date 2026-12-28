@@ -37,7 +37,8 @@ priv fn internal_is_apartment_initialized(state: CombaseCoreState) -> i32 needs 
 }
 
 priv fn co_get_apartment_id(state: CombaseCoreState, dcom_apt_type: i32, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost
+    port_guest_mem.GuestMemSys, CombaseCoreHost,
+    win32_rt_base.GuestIo
 } {
     if out_va == 0u64 || !is_accessible(out_va, 4u64, true) || dcom_apt_type == 0i32 {
         return E_INVALIDARG
@@ -59,7 +60,8 @@ priv fn ensure_process_guid(mut state: CombaseCoreState) -> Guid needs {
 }
 
 priv fn co_get_process_identifier(mut state: CombaseCoreState, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost
+    port_guest_mem.GuestMemSys, CombaseCoreHost,
+    win32_rt_base.GuestIo
 } {
     if out_va == 0u64 || !is_accessible(out_va, 16u64, true) { return E_INVALIDARG }
     let g = ensure_process_guid(mut state)
@@ -68,21 +70,22 @@ priv fn co_get_process_identifier(mut state: CombaseCoreState, out_va: u64) -> i
 }
 
 priv fn clear_propvariant_worker(mut state: CombaseCoreState, pv_va: u64, internal: bool) -> i32 needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost
+    port_guest_mem.GuestMemSys, CombaseCoreHost,
+    win32_rt_base.GuestIo
 } {
-    let vt = port_guest_mem.GuestMemSys.rd_u16(pv_va)
+    let vt = gio_rd_u16(pv_va)
     if internal {
         if vt == VT_STREAM || vt == VT_STORAGE || vt == VT_STREAMED_OBJECT || vt == VT_STORED_OBJECT {
-            let ptr = port_guest_mem.GuestMemSys.rd_u64(pv_va + 8u64)
+            let ptr = gio_rd_u64(pv_va + 8u64)
             if ptr != 0u64 { task_free(mut state, ptr) }
             let _ = guest_zero(pv_va, PROPVARIANT_SIZE)
             return S_OK
         }
         if vt == VT_VERSIONED_STREAM {
-            let vs = port_guest_mem.GuestMemSys.rd_u64(pv_va + 8u64)
+            let vs = gio_rd_u64(pv_va + 8u64)
             if vs != 0u64 {
                 if is_accessible(vs, VERSIONED_STREAM_SIZE, false) {
-                    let inner = port_guest_mem.GuestMemSys.rd_u64(vs + 16u64)
+                    let inner = gio_rd_u64(vs + 16u64)
                     if inner != 0u64 { task_free(mut state, inner) }
                 }
                 task_free(mut state, vs)
@@ -101,7 +104,7 @@ priv fn clear_propvariant_worker(mut state: CombaseCoreState, pv_va: u64, intern
         return S_OK
     }
     if vt == 30u16 || vt == 31u16 || vt == 72u16 {
-        let p = port_guest_mem.GuestMemSys.rd_u64(pv_va + 8u64)
+        let p = gio_rd_u64(pv_va + 8u64)
         if p != 0u64 { task_free(mut state, p) }
         let _ = guest_zero(pv_va, PROPVARIANT_SIZE)
         return S_OK
@@ -112,7 +115,7 @@ priv fn clear_propvariant_worker(mut state: CombaseCoreState, pv_va: u64, intern
 
 priv fn free_prop_variant_array_worker(
     mut state: CombaseCoreState, count: u32, rgvars_va: u64, f_internal: i32
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     if count == 0u32 { return S_OK }
     let .Some(total) = checked_mul64(count.to_u64(), PROPVARIANT_SIZE) else { return E_INVALIDARG }
     if rgvars_va == 0u64 || !is_accessible(rgvars_va, total, true) { return E_INVALIDARG }
@@ -144,7 +147,8 @@ priv struct FuncDescEntry {
 }
 
 priv fn drop_pending_descs(mut state: CombaseCoreState, pending: [FuncDescEntry]) needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost
+    port_guest_mem.GuestMemSys, CombaseCoreHost,
+    win32_rt_base.GuestIo
 } {
     for i in 0u64..pending.len() {
         let d = pending[i]
@@ -154,7 +158,8 @@ priv fn drop_pending_descs(mut state: CombaseCoreState, pending: [FuncDescEntry]
 }
 
 priv fn insert_pending_desc(mut state: CombaseCoreState, mut pending: Vec<FuncDescEntry>, d: FuncDescEntry) needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost
+    port_guest_mem.GuestMemSys, CombaseCoreHost,
+    win32_rt_base.GuestIo
 } {
     for i in 0u64..pending.len() {
         if pending[i].slot == d.slot {
@@ -174,7 +179,7 @@ priv fn get_func_descs_depth(
     mut pending: Vec<FuncDescEntry>,
     max_bytes_in: u64,
     depth: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     if depth >= MAX_TYPEINFO_DEPTH { return E_FAIL }
     if type_info == 0u64 { return E_INVALIDARG }
     let get_ta = match com_read_slot(type_info, 3u64) { .Ok(f) => f, .Err(hr) => return hr }
@@ -207,9 +212,9 @@ priv fn get_func_descs_depth(
         free_scratch(mut state, scratch)
         return S_OK
     }
-    let c_funcs = port_guest_mem.GuestMemSys.rd_u16(ta + 0x30u64).to_u64()
-    let c_impl = port_guest_mem.GuestMemSys.rd_u16(ta + 0x34u64)
-    let cb_vft = port_guest_mem.GuestMemSys.rd_u16(ta + 0x36u64).to_u64()
+    let c_funcs = gio_rd_u16(ta + 0x30u64).to_u64()
+    let c_impl = gio_rd_u16(ta + 0x34u64)
+    let cb_vft = gio_rd_u16(ta + 0x36u64).to_u64()
     let max_bytes = if cb_vft < max_bytes_in { cb_vft } else { max_bytes_in }
     let status = S_OK
     if c_impl != 0u16 {
@@ -276,7 +281,7 @@ priv fn get_func_descs_depth(
                         status = E_POINTER
                         break
                     }
-                    let raw_off = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(fd + 0x28u64))
+                    let raw_off = u16_to_i16(gio_rd_u16(fd + 0x28u64))
                     let off_ok = raw_off >= 0i16
                     let offset: u64 = if off_ok { raw_off.to_u64() } else { 1u64 }
                     if !off_ok || (offset % 8u64) != 0u64 || offset >= max_bytes || (max_bytes % 8u64) != 0u64 {
@@ -301,7 +306,8 @@ priv fn get_func_descs_depth(
 }
 
 priv fn get_func_descs(mut state: CombaseCoreState, type_info: u64, method_info: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost
+    port_guest_mem.GuestMemSys, CombaseCoreHost,
+    win32_rt_base.GuestIo
 } {
     if method_info == 0u64 { return E_INVALIDARG }
     let pending: Vec<FuncDescEntry> = Vec.new()
@@ -338,16 +344,17 @@ priv fn get_func_descs(mut state: CombaseCoreState, type_info: u64, method_info:
 }
 
 priv fn release_func_descs(mut state: CombaseCoreState, num_methods: u16, method_info: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost
+    port_guest_mem.GuestMemSys, CombaseCoreHost,
+    win32_rt_base.GuestIo
 } {
     if method_info == 0u64 || num_methods == 0u16 { return S_OK }
     let total = num_methods.to_u64() * METHOD_INFO_SIZE
     if !is_accessible(method_info, total, true) { return E_POINTER }
     for i in 0u64..num_methods.to_u64() {
         let entry = method_info + i * METHOD_INFO_SIZE
-        let fd = port_guest_mem.GuestMemSys.rd_u64(entry)
+        let fd = gio_rd_u64(entry)
         if fd == 0u64 { continue }
-        let ti = port_guest_mem.GuestMemSys.rd_u64(entry + 8u64)
+        let ti = gio_rd_u64(entry + 8u64)
         let _ = guest_zero(entry, METHOD_INFO_SIZE)
         if ti != 0u64 {
             if com_read_slot(ti, 20u64) is .Ok(rel_fd) {
@@ -360,13 +367,14 @@ priv fn release_func_descs(mut state: CombaseCoreState, num_methods: u16, method
 }
 
 priv fn proxy_header_iid_bytes(list_va: u64, index: u64) -> Option<[u8; 16]> needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost
+    port_guest_mem.GuestMemSys, CombaseCoreHost,
+    win32_rt_base.GuestIo
 } {
     let slot = list_va + index * 8u64
     if !is_accessible(slot, 8u64, false) { return .None }
-    let entry = port_guest_mem.GuestMemSys.rd_u64(slot)
+    let entry = gio_rd_u64(slot)
     if entry == 0u64 || !is_accessible(entry, 16u64, false) { return .None }
-    let piid = port_guest_mem.GuestMemSys.rd_u64(entry + 8u64)
+    let piid = gio_rd_u64(entry + 8u64)
     if piid == 0u64 || !is_accessible(piid, 16u64, false) { return .None }
     let .Some(g) = guest_read_guid(piid) else { return .None }
     .Some(guid_to_bytes(g))
@@ -382,13 +390,13 @@ priv fn cmp_bytes16(a: [u8; 16], b: [u8; 16]) -> i32 {
 
 priv fn find_in_proxy_file_info(
     mut state: CombaseCoreState, pfi_va: u64, riid_va: u64, target: [u8; 16]
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     if !is_accessible(pfi_va, PROXY_FILE_INFO_MIN_SIZE, false) { return .None }
-    let proxy_list = port_guest_mem.GuestMemSys.rd_u64(pfi_va)
-    let stub_list = port_guest_mem.GuestMemSys.rd_u64(pfi_va + 8u64)
-    let lookup_rtn = port_guest_mem.GuestMemSys.rd_u64(pfi_va + 0x20u64)
-    let table_size = port_guest_mem.GuestMemSys.rd_u16(pfi_va + 0x28u64)
-    let table_ver = port_guest_mem.GuestMemSys.rd_u16(pfi_va + 0x2Au64)
+    let proxy_list = gio_rd_u64(pfi_va)
+    let stub_list = gio_rd_u64(pfi_va + 8u64)
+    let lookup_rtn = gio_rd_u64(pfi_va + 0x20u64)
+    let table_size = gio_rd_u16(pfi_va + 0x28u64)
+    let table_ver = gio_rd_u16(pfi_va + 0x2Au64)
     if table_ver >= 1u16 && lookup_rtn != 0u64 {
         if lookup_rtn == std.u64.MAX {
             if table_size == 0u16 || proxy_list == 0u64 { return .None }
@@ -419,12 +427,12 @@ priv fn find_in_proxy_file_info(
     if proxy_list == 0u64 || stub_list == 0u64 { return .None }
     for j in 0u64..MAX_PROXY_LIST_LEN {
         let ps = proxy_list + j * 8u64
-        if !is_accessible(ps, 8u64, false) || port_guest_mem.GuestMemSys.rd_u64(ps) == 0u64 { break }
+        if !is_accessible(ps, 8u64, false) || gio_rd_u64(ps) == 0u64 { break }
         let ss = stub_list + j * 8u64
         if !is_accessible(ss, 8u64, false) { break }
-        let sv = port_guest_mem.GuestMemSys.rd_u64(ss)
+        let sv = gio_rd_u64(ss)
         if sv == 0u64 || !is_accessible(sv, 8u64, false) { break }
-        let piid = port_guest_mem.GuestMemSys.rd_u64(sv)
+        let piid = gio_rd_u64(sv)
         if piid != 0u64 && is_accessible(piid, 16u64, false) {
             if guest_read_guid(piid) is .Some(g) {
                 if cmp_bytes16(guid_to_bytes(g), target) == 0i32 {
@@ -438,7 +446,7 @@ priv fn find_in_proxy_file_info(
 
 priv fn ndrp_find_interface(
     mut state: CombaseCoreState, list_va: u64, riid_va: u64, out_pfi_va: u64, out_idx_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     if list_va == 0u64 || riid_va == 0u64
         || !is_accessible(list_va, 8u64, false) || !is_accessible(riid_va, 16u64, false)
         || (out_pfi_va != 0u64 && !is_accessible(out_pfi_va, 8u64, true))
@@ -451,7 +459,7 @@ priv fn ndrp_find_interface(
     for i in 0u64..MAX_PROXY_LIST_LEN {
         let slot = list_va + i * 8u64
         if !is_accessible(slot, 8u64, false) { return WIN32_FALSE }
-        let pfi = port_guest_mem.GuestMemSys.rd_u64(slot)
+        let pfi = gio_rd_u64(slot)
         if pfi == 0u64 { return WIN32_FALSE }
         if find_in_proxy_file_info(mut state, pfi, riid_va, target) is .Some(idx) {
             if out_pfi_va != 0u64 && is_accessible(out_pfi_va, 8u64, true) {
@@ -471,16 +479,17 @@ priv fn ndrp_find_interface(
 // ---------------------------------------------------------------------------
 
 priv fn check_local_server(info_va: u64, context: u32) -> i32 needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost
+    port_guest_mem.GuestMemSys, CombaseCoreHost,
+    win32_rt_base.GuestIo
 } {
     if info_va != 0u64 {
         if !is_accessible(info_va, 32u64, false) { return E_POINTER }
-        if port_guest_mem.GuestMemSys.rd_u32(info_va) != 0u32
-            || port_guest_mem.GuestMemSys.rd_u32(info_va + 24u64) != 0u32
+        if gio_rd_u32(info_va) != 0u32
+            || gio_rd_u32(info_va + 24u64) != 0u32
         {
             return E_INVALIDARG
         }
-        let name_va = port_guest_mem.GuestMemSys.rd_u64(info_va + 8u64)
+        let name_va = gio_rd_u64(info_va + 8u64)
         if name_va != 0u64 {
             let .Some(units) = read_guest_wide_units(name_va, DEFAULT_MAX_STR_LEN) else {
                 return E_INVALIDARG
@@ -498,7 +507,7 @@ priv fn check_local_server(info_va: u64, context: u32) -> i32 needs {
                 if !matched { return CO_E_CANT_REMOTE }
             }
         }
-        if port_guest_mem.GuestMemSys.rd_u64(info_va + 16u64) != 0u64 {
+        if gio_rd_u64(info_va + 16u64) != 0u64 {
             return CO_E_NOT_SUPPORTED
         }
     }
@@ -531,7 +540,8 @@ priv fn is_dos_device_name(path: str) -> bool {
 }
 
 priv fn read_local_filename(filename_va: u64) -> Result<(Vec<u16>, str), i32> needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost
+    port_guest_mem.GuestMemSys, CombaseCoreHost,
+    win32_rt_base.GuestIo
 } {
     if filename_va == 0u64 { return .Err(E_INVALIDARG) }
     let .Some(units) = read_guest_wide_units(filename_va, DEFAULT_MAX_STR_LEN) else {
@@ -553,7 +563,7 @@ priv fn read_local_filename(filename_va: u64) -> Result<(Vec<u16>, str), i32> ne
     .Ok((move units, name))
 }
 
-priv fn fail_multi_qi(base: u64, count: u64, hr: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn fail_multi_qi(base: u64, count: u64, hr: i32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     for i in 0u64..count {
         let entry = base + i * 24u64
         let _ = guest_wr_u64(entry + 8u64, 0u64)
@@ -563,7 +573,8 @@ priv fn fail_multi_qi(base: u64, count: u64, hr: i32) -> i32 needs { port_guest_
 }
 
 priv fn snapshot_multi_qi(count: u32, base: u64) -> Result<Vec<Guid>, i32> needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost
+    port_guest_mem.GuestMemSys, CombaseCoreHost,
+    win32_rt_base.GuestIo
 } {
     if count == 0u32 || base == 0u64 { return .Err(E_INVALIDARG) }
     let .Some(bytes) = checked_mul64(count.to_u64(), 24u64) else { return .Err(E_INVALIDARG) }
@@ -571,8 +582,8 @@ priv fn snapshot_multi_qi(count: u32, base: u64) -> Result<Vec<Guid>, i32> needs
     let ids: Vec<Guid> = Vec.with_capacity(count.to_u64())
     for i in 0u64..count.to_u64() {
         let entry = base + i * 24u64
-        let iid_va = port_guest_mem.GuestMemSys.rd_u64(entry)
-        let p_itf = port_guest_mem.GuestMemSys.rd_u64(entry + 8u64)
+        let iid_va = gio_rd_u64(entry)
+        let p_itf = gio_rd_u64(entry + 8u64)
         let .Some(g) = guest_read_guid_checked(iid_va) else { return .Err(E_INVALIDARG) }
         if p_itf != 0u64 { return .Err(E_INVALIDARG) }
         ids.push(g)
@@ -594,7 +605,7 @@ priv fn activate_instance_common(
     mode: u32,
     results_va: u64,
     ids: [Guid],
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     let count = ids.len()
     let srv_hr = check_local_server(server_va, context)
     if srv_hr < 0i32 { return fail_multi_qi(results_va, count, srv_hr) }
@@ -710,7 +721,7 @@ priv fn co_get_instance_from_file(
     mut state: CombaseCoreState,
     server_va: u64, class_va: u64, outer_va: u64, context: u32,
     mode: u32, filename_va: u64, count: u32, results_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     let ids = match snapshot_multi_qi(count, results_va) { .Ok(v) => v, .Err(hr) => return hr }
     let (units, name) = match read_local_filename(filename_va) { .Ok(p) => p, .Err(hr) => return hr }
     activate_instance_common(mut state, server_va, class_va, outer_va, context, false, 0u64, units.view_of(), name, mode, results_va, ids.view_of())
@@ -720,7 +731,7 @@ priv fn co_get_instance_from_istorage(
     mut state: CombaseCoreState,
     server_va: u64, class_va: u64, outer_va: u64, context: u32,
     storage_va: u64, count: u32, results_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     if storage_va == 0u64 { return E_INVALIDARG }
     let ids = match snapshot_multi_qi(count, results_va) { .Ok(v) => v, .Err(hr) => return hr }
     activate_instance_common(mut state, server_va, class_va, outer_va, context, true, storage_va, [], "", 0u32, results_va, ids.view_of())

@@ -35,7 +35,8 @@ priv fn catalog_slot_for_iid(iid: Guid) -> Option<u64> {
 }
 
 priv fn ensure_catalog_singleton(mut state: CombaseCState) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if state.destroyed {
         return .Err(E_OUTOFMEMORY)
@@ -104,7 +105,7 @@ priv fn cat_iunknown(
     slot: u64,
     method: u64,
     a: Win64Args,
-) -> CombaseCOutcome needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> CombaseCOutcome needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if !verify_catalog_this(state, slot, a.rcx) {
         if method == 0u64 { return res_i32(E_INVALIDARG) }
         return res_u32(0u32)
@@ -129,7 +130,7 @@ priv fn lookup_class_info_from_progid(
     progid_va: u64,
     riid: Guid,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     let .Ok(progid) = read_guest_wide_strict(state, progid_va, MAX_REG_KEY_CHARS) else {
         return E_INVALIDARG
     }
@@ -143,7 +144,8 @@ priv fn lookup_class_info_from_progid(
 }
 
 priv fn lookup_proxy_stub_clsid(iid: Guid, out_clsid_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, CombaseCHost
+    port_guest_mem.GuestMemSys, CombaseCHost,
+    win32_rt_base.GuestIo
 } {
     if iid == GUID_ZERO {
         return REGDB_E_IIDNOTREG
@@ -161,7 +163,7 @@ priv fn cat_common_get_class_info(
     clsid_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if clear_guest_ptr(ppv_va).is_err() { return E_POINTER }
     let .Ok(clsid) = read_guest_guid(clsid_va) else { return E_POINTER }
     let .Ok(riid) = read_guest_guid(riid_va) else { return E_POINTER }
@@ -173,7 +175,7 @@ priv fn cat_common_get_process_info(
     appid_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if clear_guest_ptr(ppv_va).is_err() { return E_POINTER }
     let .Ok(appid) = read_guest_guid(appid_va) else { return E_POINTER }
     let .Ok(riid) = read_guest_guid(riid_va) else { return E_POINTER }
@@ -185,13 +187,13 @@ priv fn cat_common_get_progid(
     progid_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if clear_guest_ptr(ppv_va).is_err() { return E_POINTER }
     let .Ok(riid) = read_guest_guid(riid_va) else { return E_POINTER }
     lookup_class_info_from_progid(mut state, progid_va, riid, ppv_va)
 }
 
-priv fn cat_not_impl_ppv(ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+priv fn cat_not_impl_ppv(ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if clear_guest_ptr(ppv_va).is_err() { E_POINTER } else { E_NOTIMPL }
 }
 
@@ -199,7 +201,7 @@ priv fn cat3_get_native_registry_catalog(
     mut state: CombaseCState,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if clear_guest_ptr(ppv_va).is_err() { return E_POINTER }
     let .Ok(iid) = read_guest_guid(riid_va) else { return E_POINTER }
     let .Ok(base) = ensure_catalog_singleton(mut state) else { return E_OUTOFMEMORY }
@@ -227,7 +229,7 @@ priv fn cat5_get_runtime_class_info(
     pkg_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if clear_guest_ptr(ppv_va).is_err() { return E_POINTER }
     if (flags & WINRT_CATALOG_RESERVED_FLAGS) != 0u32 { return E_INVALIDARG }
     let .Ok(iid) = read_guest_guid(riid_va) else { return E_POINTER }
@@ -249,7 +251,7 @@ priv fn cat5_get_proxy_stub_clsid(
     iid_va: u64,
     pkg_va: u64,
     out_clsid_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if write_guest_guid(out_clsid_va, GUID_ZERO).is_err() { return E_POINTER }
     let .Ok(iid) = read_guest_guid(iid_va) else { return E_POINTER }
     if pkg_va != 0u64 {
@@ -262,7 +264,8 @@ priv fn cat5_get_proxy_stub_clsid(
 }
 
 priv fn cat7_get_treat_as_class(clsid_old_va: u64, out_new_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, CombaseCHost
+    port_guest_mem.GuestMemSys, CombaseCHost,
+    win32_rt_base.GuestIo
 } {
     if !writable_range(out_new_va, 16u64) { return E_POINTER }
     let .Ok(old) = read_guest_guid(clsid_old_va) else { return E_POINTER }
@@ -275,7 +278,8 @@ priv fn cat7_get_treat_as_class(clsid_old_va: u64, out_new_va: u64) -> i32 needs
 }
 
 priv fn cat8_get_typelib_path(a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, CombaseCHost
+    port_guest_mem.GuestMemSys, CombaseCHost,
+    win32_rt_base.GuestIo
 } {
     let typelib_id_va = a.rdx
     let major = a.u32(2u64)
@@ -324,7 +328,8 @@ priv fn cat8_get_typelib_path(a: Win64Args) -> i32 needs {
 }
 
 priv fn cat8_get_help_directory(a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, CombaseCHost
+    port_guest_mem.GuestMemSys, CombaseCHost,
+    win32_rt_base.GuestIo
 } {
     let out_dir_va = a.arg(5u64)
     if write_guest_u64(out_dir_va, 0u64).is_err() { return E_POINTER }
@@ -346,7 +351,8 @@ priv fn cat8_get_help_directory(a: Win64Args) -> i32 needs {
 }
 
 priv fn cat8_is_typelib_registered(state: CombaseCState, a: Win64Args) -> u32 needs {
-    port_guest_mem.GuestMemSys, CombaseCHost
+    port_guest_mem.GuestMemSys, CombaseCHost,
+    win32_rt_base.GuestIo
 } {
     if !verify_catalog_this(state, 8u64, a.rcx) { return 0u32 }
     let .Ok(lib_id) = read_guest_guid(a.rdx) else { return 0u32 }
@@ -364,7 +370,7 @@ priv fn dispatch_catalog_vtable(
     mut state: CombaseCState,
     rel: u64,
     a: Win64Args,
-) -> CombaseCOutcome needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> CombaseCOutcome needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     let (slot, sub) = if rel < 13u64 {
         (0u64, rel)
     } else if rel < 27u64 {
@@ -462,7 +468,7 @@ pub fn get_catalog_helper(
     mut state: CombaseCState,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if clear_guest_ptr(ppv_va).is_err() { return E_POINTER }
     let .Ok(iid) = read_guest_guid(riid_va) else { return E_POINTER }
     let .Ok(base) = ensure_catalog_singleton(mut state) else { return E_OUTOFMEMORY }

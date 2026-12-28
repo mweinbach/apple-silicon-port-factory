@@ -42,13 +42,13 @@ priv struct TiFormats {
     procedures: Vec<u8>
 }
 
-priv fn ti_target(mut st: Rpcrt4CoreState, obj: u64, slot: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+priv fn ti_target(mut st: Rpcrt4CoreState, obj: u64, slot: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let code = match com_method(mut st, obj, slot) { .Ok(v) => v, .Err(e) => return .Err(e) }
     if !Rpcrt4CoreHost.valid_callback(code) { return .Err(RPC_X_BAD_STUB_DATA) }
     .Ok(code)
 }
 
-priv fn ti_invoke(mut st: Rpcrt4CoreState, obj: u64, slot: u64, b: u64, c: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+priv fn ti_invoke(mut st: Rpcrt4CoreState, obj: u64, slot: u64, b: u64, c: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let code = match ti_target(mut st, obj, slot) { .Ok(v) => v, .Err(e) => return .Err(e) }
     let hr = match call_guest8_or_err(code, obj, b, c, 0u64, 0u64, 0u64, 0u64, 0u64) {
         .Ok(v) => low_i32(v)
@@ -57,7 +57,7 @@ priv fn ti_invoke(mut st: Rpcrt4CoreState, obj: u64, slot: u64, b: u64, c: u64) 
     if hr < 0 { .Err(hr) } else { .Ok(()) }
 }
 
-priv fn ti_release(mut st: Rpcrt4CoreState, obj: u64, slot: u64, expected: u64, value: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+priv fn ti_release(mut st: Rpcrt4CoreState, obj: u64, slot: u64, expected: u64, value: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let vt = match ndr_rd_u64(mut st, obj, 0u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
     let cur = ndr_rd_u64(mut st, vt, slot * 8u64)
     if !Rpcrt4CoreHost.valid_callback(expected) { return .Err(RPC_X_BAD_STUB_DATA) }
@@ -66,44 +66,44 @@ priv fn ti_release(mut st: Rpcrt4CoreState, obj: u64, slot: u64, expected: u64, 
     .Ok(())
 }
 
-priv fn ti_check_win64(mut st: Rpcrt4CoreState, attr: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+priv fn ti_check_win64(mut st: Rpcrt4CoreState, attr: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if com_access(mut st, attr, 32u64, false) is .Err(e) { return .Err(e) }
-    if port_guest_mem.GuestMemSys.rd_u32(attr + 20u64) != 3u32 { return .Err(RPC_S_CANNOT_SUPPORT) }
+    if gio_rd_u32(attr + 20u64) != 3u32 { return .Err(RPC_S_CANNOT_SUPPORT) }
     .Ok(())
 }
 
-priv fn ti_method_count(mut st: Rpcrt4CoreState, attr: u64, iid: UuidKey) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+priv fn ti_method_count(mut st: Rpcrt4CoreState, attr: u64, iid: UuidKey) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if com_access(mut st, attr, 96u64, false) is .Err(e) { return .Err(e) }
     let au = UuidKey {
-        lo: port_guest_mem.GuestMemSys.rd_u64(attr)
-        hi: port_guest_mem.GuestMemSys.rd_u64(attr + 8u64)
+        lo: gio_rd_u64(attr)
+        hi: gio_rd_u64(attr + 8u64)
     }
     if au != iid { return .Err(win32_abi_core.E_NOINTERFACE) }
-    if port_guest_mem.GuestMemSys.rd_u32(attr + 44u64) != 3u32
-        || port_guest_mem.GuestMemSys.rd_u16(attr + 52u64) != 1u16
-        || (port_guest_mem.GuestMemSys.rd_u16(attr + 58u64) & 0x40u16) != 0u16
+    if gio_rd_u32(attr + 44u64) != 3u32
+        || gio_rd_u16(attr + 52u64) != 1u16
+        || (gio_rd_u16(attr + 58u64) & 0x40u16) != 0u16
     {
         return .Err(RPC_S_CANNOT_SUPPORT)
     }
-    let count = 3u64 + port_guest_mem.GuestMemSys.rd_u16(attr + 48u64).to_u64()
+    let count = 3u64 + gio_rd_u16(attr + 48u64).to_u64()
     if count < 4u64 || count > TI_MAX_SLOTS { return .Err(RPC_S_CANNOT_SUPPORT) }
-    if port_guest_mem.GuestMemSys.rd_u16(attr + 54u64).to_u64() != count * 8u64 {
+    if gio_rd_u16(attr + 54u64).to_u64() != count * 8u64 {
         return .Err(RPC_X_BAD_STUB_DATA)
     }
     .Ok(count)
 }
 
-priv fn ti_direct_parent(mut st: Rpcrt4CoreState, attr: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+priv fn ti_direct_parent(mut st: Rpcrt4CoreState, attr: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if com_access(mut st, attr, 96u64, false) is .Err(e) { return .Err(e) }
     let au = UuidKey {
-        lo: port_guest_mem.GuestMemSys.rd_u64(attr)
-        hi: port_guest_mem.GuestMemSys.rd_u64(attr + 8u64)
+        lo: gio_rd_u64(attr)
+        hi: gio_rd_u64(attr + 8u64)
     }
     if !is_iid_unknown(au)
-        || port_guest_mem.GuestMemSys.rd_u32(attr + 44u64) != 3u32
-        || port_guest_mem.GuestMemSys.rd_u16(attr + 48u64) != 3u16
-        || port_guest_mem.GuestMemSys.rd_u16(attr + 52u64) != 0u16
-        || port_guest_mem.GuestMemSys.rd_u16(attr + 54u64) != 24u16
+        || gio_rd_u32(attr + 44u64) != 3u32
+        || gio_rd_u16(attr + 48u64) != 3u16
+        || gio_rd_u16(attr + 52u64) != 0u16
+        || gio_rd_u16(attr + 54u64) != 24u16
     {
         return .Err(RPC_S_CANNOT_SUPPORT)
     }
@@ -128,25 +128,25 @@ priv fn ti_encode_proc(
     mut out: std.bytes.Bytes,
     slot: u64,
     desc: u64,
-) -> Result<TiMember, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<TiMember, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if com_access(mut st, desc, 88u64, false) is .Err(e) { return .Err(e) }
-    let fk = port_guest_mem.GuestMemSys.rd_u32(desc + 24u64)
+    let fk = gio_rd_u32(desc + 24u64)
     if (fk != 0u32 && fk != 1u32)
-        || port_guest_mem.GuestMemSys.rd_u32(desc + 32u64) != 4u32
-        || port_guest_mem.GuestMemSys.rd_u16(desc + 38u64) != 0u16
-        || port_guest_mem.GuestMemSys.rd_u16(desc + 56u64) != 25u16
-        || port_guest_mem.GuestMemSys.rd_u16(desc + 72u64) != 0u16
+        || gio_rd_u32(desc + 32u64) != 4u32
+        || gio_rd_u16(desc + 38u64) != 0u16
+        || gio_rd_u16(desc + 56u64) != 25u16
+        || gio_rd_u16(desc + 72u64) != 0u16
     {
         return .Err(RPC_S_CANNOT_SUPPORT)
     }
-    let o_vft = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(desc + 40u64))
+    let o_vft = u16_to_i16(gio_rd_u16(desc + 40u64))
     if o_vft.to_i64() != (slot * 8u64).to_i64() { return .Err(RPC_X_BAD_STUB_DATA) }
-    let cparams_i = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(desc + 36u64))
+    let cparams_i = u16_to_i16(gio_rd_u16(desc + 36u64))
     if cparams_i < 0i16 { return .Err(RPC_X_BAD_STUB_DATA) }
     let count = i16_to_u16(cparams_i).to_u64()
     let member = TiMember {
-        id: port_guest_mem.GuestMemSys.rd_u32(desc).cast_signed()
-        kind: port_guest_mem.GuestMemSys.rd_u32(desc + 28u64)
+        id: gio_rd_u32(desc).cast_signed()
+        kind: gio_rd_u32(desc + 28u64)
         prop_vt: 0u16
     }
     if member.kind == 1u32 {
@@ -156,7 +156,7 @@ priv fn ti_encode_proc(
     } else {
         return .Err(RPC_S_CANNOT_SUPPORT)
     }
-    let params = port_guest_mem.GuestMemSys.rd_u64(desc + 16u64)
+    let params = gio_rd_u64(desc + 16u64)
     if count != 0u64 {
         if com_access(mut st, params, count * 32u64, false) is .Err(e) { return .Err(e) }
     }
@@ -172,19 +172,19 @@ priv fn ti_encode_proc(
     out.push_bytes(hdr.view_of())
     for idx in 0u64..count {
         let off = idx * 32u64
-        let flags = port_guest_mem.GuestMemSys.rd_u16(params + off + 24u64)
+        let flags = gio_rd_u16(params + off + 24u64)
         let input = (flags & 1u16) != 0u16 || (flags & 2u16) == 0u16
         let output = (flags & 2u16) != 0u16
         let retval = (flags & 8u16) != 0u16
         if (flags & ~11u16) != 0u16 || (retval && (idx + 1u64 != count || !output || input)) {
             return .Err(RPC_S_CANNOT_SUPPORT)
         }
-        let vt = port_guest_mem.GuestMemSys.rd_u16(params + off + 8u64)
+        let vt = gio_rd_u16(params + off + 8u64)
         let is_ref = vt == 26u16
         if is_ref {
-            let elem = port_guest_mem.GuestMemSys.rd_u64(params + off)
+            let elem = gio_rd_u64(params + off)
             if com_access(mut st, elem, 16u64, false) is .Err(e) { return .Err(e) }
-            vt = port_guest_mem.GuestMemSys.rd_u16(elem + 8u64)
+            vt = gio_rd_u16(elem + 8u64)
         } else if output {
             return .Err(RPC_S_CANNOT_SUPPORT)
         }
@@ -192,7 +192,7 @@ priv fn ti_encode_proc(
             let ok = if member.kind == 2u32 { is_ref && flags == 10u16 }
                 else if member.kind == 4u32 { !is_ref && flags == 1u16 }
                 else { false }
-            if !ok || port_guest_mem.GuestMemSys.rd_u64(params + off + 16u64) != 0u64 {
+            if !ok || gio_rd_u64(params + off + 16u64) != 0u64 {
                 return .Err(RPC_S_CANNOT_SUPPORT)
             }
             member.prop_vt = vt
@@ -227,7 +227,7 @@ priv fn ti_member_compat(a: TiMember, b: TiMember) -> bool {
     false
 }
 
-priv fn ti_collect_formats(mut st: Rpcrt4CoreState, info: u64, iid: UuidKey) -> Result<TiFormats, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+priv fn ti_collect_formats(mut st: Rpcrt4CoreState, info: u64, iid: UuidKey) -> Result<TiFormats, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if is_iid_unknown(iid) || iid.is_nil() { return .Err(win32_abi_core.E_NOINTERFACE) }
     if Rpcrt4CoreHost.oleaut_inspect_type_info(info, iid) is .Some(snap) {
         let count = match ti_method_count(mut st, snap.attr_va, iid) { .Ok(v) => v, .Err(e) => return .Err(e) }
@@ -266,12 +266,12 @@ priv fn ti_collect_formats(mut st: Rpcrt4CoreState, info: u64, iid: UuidKey) -> 
     res
 }
 
-priv fn ti_collect_via_vtable(mut st: Rpcrt4CoreState, info: u64, iid: UuidKey, scratch: u64) -> Result<TiFormats, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+priv fn ti_collect_via_vtable(mut st: Rpcrt4CoreState, info: u64, iid: UuidKey, scratch: u64) -> Result<TiFormats, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     // GetTypeAttr (3) / ReleaseTypeAttr (19)
     let rel_attr = match ti_target(mut st, info, 19u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
     wr_u64(scratch, 0u64, 0u64)
     if ti_invoke(mut st, info, 3u64, scratch, 0u64) is .Err(e) { return .Err(e) }
-    let attr = port_guest_mem.GuestMemSys.rd_u64(scratch)
+    let attr = gio_rd_u64(scratch)
     if attr == 0u64 { return .Err(RPC_X_BAD_STUB_DATA) }
     let cnt_res = ti_method_count(mut st, attr, iid)
     if ti_release(mut st, info, 19u64, rel_attr, attr) is .Err(e) { return .Err(e) }
@@ -281,7 +281,7 @@ priv fn ti_collect_via_vtable(mut st: Rpcrt4CoreState, info: u64, iid: UuidKey, 
     wr_u64(scratch, 0u64, 0u64)
     wr_u32(scratch, 8u64, 0u32)
     if ti_invoke(mut st, info, 18u64, scratch, scratch + 8u64) is .Err(e) { return .Err(e) }
-    let lib = port_guest_mem.GuestMemSys.rd_u64(scratch)
+    let lib = gio_rd_u64(scratch)
     let rel_lib = match ti_target(mut st, lib, 2u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
     let rel_la = match ti_target(mut st, lib, 12u64) {
         .Ok(v) => v
@@ -292,7 +292,7 @@ priv fn ti_collect_via_vtable(mut st: Rpcrt4CoreState, info: u64, iid: UuidKey, 
     }
     wr_u64(scratch, 0u64, 0u64)
     let la_call = ti_invoke(mut st, lib, 7u64, scratch, 0u64)
-    let la = port_guest_mem.GuestMemSys.rd_u64(scratch)
+    let la = gio_rd_u64(scratch)
     let la_res: Result<(), i32> = if la_call is .Err(e) {
         .Err(e)
     } else if la == 0u64 {
@@ -308,10 +308,10 @@ priv fn ti_collect_via_vtable(mut st: Rpcrt4CoreState, info: u64, iid: UuidKey, 
     // GetRefTypeOfImplType (8) / GetRefTypeInfo (14)
     wr_u32(scratch, 8u64, 0u32)
     if ti_invoke(mut st, info, 8u64, 0u64, scratch + 8u64) is .Err(e) { return .Err(e) }
-    let hrt = port_guest_mem.GuestMemSys.rd_u32(scratch + 8u64).to_u64()
+    let hrt = gio_rd_u32(scratch + 8u64).to_u64()
     wr_u64(scratch, 0u64, 0u64)
     if ti_invoke(mut st, info, 14u64, hrt, scratch) is .Err(e) { return .Err(e) }
-    let parent = port_guest_mem.GuestMemSys.rd_u64(scratch)
+    let parent = gio_rd_u64(scratch)
     let rel_par = match ti_target(mut st, parent, 2u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
     let rel_pa = match ti_target(mut st, parent, 19u64) {
         .Ok(v) => v
@@ -322,7 +322,7 @@ priv fn ti_collect_via_vtable(mut st: Rpcrt4CoreState, info: u64, iid: UuidKey, 
     }
     wr_u64(scratch, 0u64, 0u64)
     let pa_call = ti_invoke(mut st, parent, 3u64, scratch, 0u64)
-    let pa = port_guest_mem.GuestMemSys.rd_u64(scratch)
+    let pa = gio_rd_u64(scratch)
     let pa_res: Result<(), i32> = if pa_call is .Err(e) {
         .Err(e)
     } else if pa == 0u64 {
@@ -345,7 +345,7 @@ priv fn ti_collect_via_vtable(mut st: Rpcrt4CoreState, info: u64, iid: UuidKey, 
         let rel_fn = match ti_target(mut st, info, 20u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
         wr_u64(scratch, 0u64, 0u64)
         if ti_invoke(mut st, info, 5u64, slot - 3u64, scratch) is .Err(e) { return .Err(e) }
-        let fd = port_guest_mem.GuestMemSys.rd_u64(scratch)
+        let fd = gio_rd_u64(scratch)
         if fd == 0u64 { return .Err(RPC_X_BAD_STUB_DATA) }
         let m_res = ti_encode_proc(mut st, mut procs, slot, fd)
         if ti_release(mut st, info, 20u64, rel_fn, fd) is .Err(e) { return .Err(e) }
@@ -358,7 +358,7 @@ priv fn ti_collect_via_vtable(mut st: Rpcrt4CoreState, info: u64, iid: UuidKey, 
     .Ok(TiFormats { count, offsets, procedures: std.bytes.Bytes.into_vec(move procs) })
 }
 
-priv fn ti_image_create(mut st: Rpcrt4CoreState, info: u64, iid_va: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+priv fn ti_image_create(mut st: Rpcrt4CoreState, info: u64, iid_va: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let requested = match ndr_rd_uuid(mut st, iid_va, 0u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
     let fmts = match ti_collect_formats(mut st, info, requested) { .Ok(v) => move v, .Err(e) => return .Err(e) }
     if ndr_rd_uuid(mut st, iid_va, 0u64) != .Ok(requested) { return .Err(RPC_X_BAD_STUB_DATA) }
@@ -402,7 +402,7 @@ priv fn ti_image_create(mut st: Rpcrt4CoreState, info: u64, iid_va: u64) -> Resu
     wr_u64(src_base, 32u64, resolve_own_export("IUnknown_Release_Proxy", SLOT_IUNKNOWN_RELEASE_PROXY))
     for s in 3u64..fmts.count { wr_u64(src_base, 16u64 + s * 8u64, std.u64.MAX) }
     if !fmts.procedures.is_empty() {
-        let _ = (try port_guest_mem.write_from(str_addr, fmts.procedures.view_of())).is_ok()
+        let _ = win32_rt_base.write_bytes_io(str_addr, fmts.procedures.view_of())
     }
     for s in 3u64..fmts.count {
         if interp_validate(mut st, stub_base, s) is .Err(e) {
@@ -425,7 +425,7 @@ priv fn ti_image_create(mut st: Rpcrt4CoreState, info: u64, iid_va: u64) -> Resu
     .Ok(img_id)
 }
 
-priv fn ti_image_validate(mut st: Rpcrt4CoreState, img_id: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+priv fn ti_image_validate(mut st: Rpcrt4CoreState, img_id: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let .Some(img) = st.com_images.get_view(img_id) else { return .Err(RPC_X_BAD_STUB_DATA) }
     let base = img.base
     let total = TI_LAYOUT_BYTES + img.procedures.len()
@@ -454,7 +454,7 @@ priv fn ti_image_free(mut st: Rpcrt4CoreState, img_id: u64) needs { port_guest_m
     }
 }
 
-priv fn typeinfo_validate_stub(mut st: Rpcrt4CoreState, stub: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+priv fn typeinfo_validate_stub(mut st: Rpcrt4CoreState, stub: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let .Some(owner) = st.com_stubs.get_view(stub) else { return .Ok(()) }
     let img_id = owner.image_id
     let .Some(img) = st.com_images.get_view(img_id) else { return .Err(RPC_X_BAD_STUB_DATA) }
@@ -468,7 +468,7 @@ priv fn typeinfo_validate_stub(mut st: Rpcrt4CoreState, stub: u64) -> Result<(),
     ti_image_validate(mut st, img_id)
 }
 
-priv fn ti_server_methods(mut st: Rpcrt4CoreState, obj: u64, count: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+priv fn ti_server_methods(mut st: Rpcrt4CoreState, obj: u64, count: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     for slot in 0u64..count {
         let t = match com_method(mut st, obj, slot) { .Ok(v) => v, .Err(e) => return .Err(e) }
         if !Rpcrt4CoreHost.valid_callback(t) { return .Err(RPC_X_BAD_STUB_DATA) }
@@ -476,7 +476,7 @@ priv fn ti_server_methods(mut st: Rpcrt4CoreState, obj: u64, count: u64) -> Resu
     .Ok(())
 }
 
-priv fn typeinfo_replace_server(mut st: Rpcrt4CoreState, stub: u64, obj: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+priv fn typeinfo_replace_server(mut st: Rpcrt4CoreState, stub: u64, obj: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if typeinfo_validate_stub(mut st, stub) is .Err(e) { return .Err(e) }
     let img_id = match st.com_stubs.get_view(stub) { .Some(o) => o.image_id, .None => return .Err(RPC_X_BAD_STUB_DATA) }
     let count = match st.com_images.get_view(img_id) { .Some(i) => i.count, .None => return .Err(RPC_X_BAD_STUB_DATA) }
@@ -496,7 +496,7 @@ priv fn typeinfo_replace_server(mut st: Rpcrt4CoreState, stub: u64, obj: u64) ->
     com_exchange_tracked(mut st, stub, STUB_SERVER_OFF, obj, .Some(old_s))
 }
 
-priv fn typeinfo_release_owned(mut st: Rpcrt4CoreState, stub: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+priv fn typeinfo_release_owned(mut st: Rpcrt4CoreState, stub: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let .Some(owner) = st.com_stubs.get_view(stub) else { return .None }
     let img_id = owner.image_id
     if rpc_heap_size(mut st, stub) != .Some(TI_STUB_BYTES) { return .Some(0u32) }
@@ -521,7 +521,7 @@ priv fn op_create_proxy_from_typeinfo(
     iid_va: u64,
     buffer: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if factory_clear_proxy_outputs(mut st, buffer, out) is .Err(e) { return e }
     let img_id = match ti_image_create(mut st, info, iid_va) { .Ok(v) => v, .Err(e) => return com_hr_status(.Err(e)) }
     let (base, count, exp_iid) = match st.com_images.get_view(img_id) {
@@ -564,7 +564,7 @@ priv fn op_create_stub_from_typeinfo(
     iid_va: u64,
     server: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if com_clear_out(mut st, out) is .Err(e) { return e }
     let img_id = match ti_image_create(mut st, info, iid_va) { .Ok(v) => v, .Err(e) => return com_hr_status(.Err(e)) }
     let (base, count, exp_iid) = match st.com_images.get_view(img_id) {

@@ -363,7 +363,7 @@ pub fn parse_hostname(raw: str) -> Result<HostNameData, i32> {
 priv fn create_host_name_from_str(
     mut st: Winrt1State,
     raw: str,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let parsed = match parse_hostname(raw) {
         .Ok(p) => move p
         .Err(hr) => return .Err(hr)
@@ -378,7 +378,7 @@ priv fn create_host_name_from_str(
 // `IHostName`, `IHostNameFactory`, `IHostNameStatics`
 // ---------------------------------------------------------------------------
 
-pub fn hn_get_ip_info(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn hn_get_ip_info(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(a.rdx, 0u64)
     let base = resolve_obj_base(st, a.rcx, OKIND_HOST_NAME)
@@ -391,28 +391,28 @@ pub fn hn_get_ip_info(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_gue
     ret_i32(S_OK)
 }
 
-pub fn hn_get_raw(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn hn_get_raw(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_HOST_NAME)
     let .Some(h) = st.host_names.get_view(base) else { return ret_i32(E_INVALIDARG) }
     let s = h.raw_name.clone()
     ret_i32(write_hstring_out(mut st, s, a.rdx, E_INVALIDARG))
 }
 
-pub fn hn_get_display(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn hn_get_display(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_HOST_NAME)
     let .Some(h) = st.host_names.get_view(base) else { return ret_i32(E_INVALIDARG) }
     let s = h.display_name.clone()
     ret_i32(write_hstring_out(mut st, s, a.rdx, E_INVALIDARG))
 }
 
-pub fn hn_get_canon(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn hn_get_canon(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_HOST_NAME)
     let .Some(h) = st.host_names.get_view(base) else { return ret_i32(E_INVALIDARG) }
     let s = h.canonical_name.clone()
     ret_i32(write_hstring_out(mut st, s, a.rdx, E_INVALIDARG))
 }
 
-pub fn hn_get_type(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn hn_get_type(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
     let base = resolve_obj_base(st, a.rcx, OKIND_HOST_NAME)
     let .Some(h) = st.host_names.get_view(base) else { return ret_i32(E_INVALIDARG) }
@@ -420,7 +420,7 @@ pub fn hn_get_type(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.
     ret_i32(S_OK)
 }
 
-pub fn hn_is_equal(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn hn_is_equal(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let out = a.r8
     if !accessible_bytes(out, 1u64, true) { return ret_i32(E_POINTER) }
     wr_u8(out, 0u8)
@@ -450,7 +450,7 @@ pub fn hn_is_equal(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_
     ret_i32(S_OK)
 }
 
-pub fn hn_create(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn hn_create(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let out = a.r8
     if !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(out, 0u64)
@@ -465,7 +465,7 @@ pub fn hn_create(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_me
     }
 }
 
-pub fn hn_compare(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn hn_compare(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let out = a.r9
     if !accessible_bytes(out, 4u64, true) { return ret_i32(E_POINTER) }
     let p1 = match parse_hostname(hstring_to_str(a.rdx)) {
@@ -489,7 +489,7 @@ pub fn hn_compare(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt
 // `IEndpointPair`, `IEndpointPairFactory`
 // ---------------------------------------------------------------------------
 
-pub fn ep_get_lh(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn ep_get_lh(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(a.rdx, 0u64)
     let base = resolve_obj_base(st, a.rcx, OKIND_ENDPOINT_PAIR)
@@ -502,7 +502,7 @@ pub fn ep_get_lh(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_me
     ret_i32(S_OK)
 }
 
-pub fn ep_put_lh(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn ep_put_lh(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_ENDPOINT_PAIR)
     let .Some(ep) = st.endpoint_pairs.remove(base) else { return ret_i32(E_INVALIDARG) }
     let nv = a.rdx
@@ -514,14 +514,14 @@ pub fn ep_put_lh(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_me
     ret_i32(S_OK)
 }
 
-pub fn ep_get_ls(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn ep_get_ls(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_ENDPOINT_PAIR)
     let .Some(ep) = st.endpoint_pairs.get_view(base) else { return ret_i32(E_INVALIDARG) }
     let s = ep.local_service.clone()
     ret_i32(write_hstring_out(mut st, s, a.rdx, E_POINTER))
 }
 
-pub fn ep_put_ls(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn ep_put_ls(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_ENDPOINT_PAIR)
     let s = hstring_to_str(a.rdx)
     let .Some(ep) = st.endpoint_pairs.remove(base) else { return ret_i32(E_INVALIDARG) }
@@ -530,7 +530,7 @@ pub fn ep_put_ls(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_me
     ret_i32(S_OK)
 }
 
-pub fn ep_get_rh(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn ep_get_rh(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(a.rdx, 0u64)
     let base = resolve_obj_base(st, a.rcx, OKIND_ENDPOINT_PAIR)
@@ -543,7 +543,7 @@ pub fn ep_get_rh(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_me
     ret_i32(S_OK)
 }
 
-pub fn ep_put_rh(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn ep_put_rh(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_ENDPOINT_PAIR)
     let .Some(ep) = st.endpoint_pairs.remove(base) else { return ret_i32(E_INVALIDARG) }
     let nv = a.rdx
@@ -555,14 +555,14 @@ pub fn ep_put_rh(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_me
     ret_i32(S_OK)
 }
 
-pub fn ep_get_rs(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn ep_get_rs(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_ENDPOINT_PAIR)
     let .Some(ep) = st.endpoint_pairs.get_view(base) else { return ret_i32(E_INVALIDARG) }
     let s = ep.remote_service.clone()
     ret_i32(write_hstring_out(mut st, s, a.rdx, E_POINTER))
 }
 
-pub fn ep_put_rs(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn ep_put_rs(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_ENDPOINT_PAIR)
     let s = hstring_to_str(a.rdx)
     let .Some(ep) = st.endpoint_pairs.remove(base) else { return ret_i32(E_INVALIDARG) }
@@ -571,7 +571,7 @@ pub fn ep_put_rs(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_me
     ret_i32(S_OK)
 }
 
-pub fn ep_create(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn ep_create(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let lh = a.rdx
     let ls = a.r8
     let rh = a.r9
@@ -603,10 +603,10 @@ pub fn hn_dll_can_unload_now(st: Winrt1State) -> u64 {
     ret_i32(if st.live_hostname == 0u32 { S_OK } else { S_FALSE })
 }
 
-pub fn hn_dll_get_activation_factory(
+pub fn hn_dll_get_activation_factory_io(
     mut st: Winrt1State,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let out = a.rdx
     if !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(out, 0u64)
@@ -626,10 +626,20 @@ pub fn hn_dll_get_activation_factory(
     ret_i32(CLASS_E_CLASSNOTAVAILABLE)
 }
 
-pub fn hn_create_from_string(
+/// Legacy `GuestIo.Direct` wrapper for `hn_dll_get_activation_factory_io`.
+pub fn hn_dll_get_activation_factory(
     mut st: Winrt1State,
     a: Win64Args,
 ) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        hn_dll_get_activation_factory_io(mut st, a)
+    }
+}
+
+pub fn hn_create_from_string_io(
+    mut st: Winrt1State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let out = a.rdx
     if !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(out, 0u64)
@@ -644,10 +654,20 @@ pub fn hn_create_from_string(
     }
 }
 
-pub fn hn_create_from_sockaddr(
+/// Legacy `GuestIo.Direct` wrapper for `hn_create_from_string_io`.
+pub fn hn_create_from_string(
     mut st: Winrt1State,
     a: Win64Args,
 ) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        hn_create_from_string_io(mut st, a)
+    }
+}
+
+pub fn hn_create_from_sockaddr(
+    mut st: Winrt1State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let sa = a.rcx
     let out = a.rdx
     if !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
@@ -683,7 +703,7 @@ pub fn hn_create_from_sockaddr(
     }
 }
 
-pub fn hn_get_all_host_names(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn hn_get_all_host_names(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let out = a.rcx
     if !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(out, 0u64)

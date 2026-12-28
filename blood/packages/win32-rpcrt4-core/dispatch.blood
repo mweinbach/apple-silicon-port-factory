@@ -413,7 +413,7 @@ priv fn run_local_server_scratch(
     id: u32,
     msg: u64,
     is_async: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let pva = scratch_alloc(mut st, 4u64)
     if pva == 0u64 {
         raise_rpc(mut st, id, LOCAL_EXPORT_NAMES[id.to_u64()].clone(), RPC_S_OUT_OF_MEMORY)
@@ -431,7 +431,7 @@ priv fn run_stub_or_local(
     id: u32,
     a: Win64Args,
     is_async: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if a.rcx == 0u64 && a.rdx == 0u64 {
         chk_i32(mut st, id, local_server(mut st, a.r8, is_async, a.r9))
     } else {
@@ -447,7 +447,7 @@ priv fn dispatch_0_63(
     mut st: Rpcrt4CoreState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     match id {
         0u32 => .Some(i32_rax(op_cstub_connect(mut st, a.rcx, a.rdx)))
         1u32 => .Some(i32_rax(op_cstub_debug_qi(mut st, a.rcx, a.rdx)))
@@ -589,7 +589,7 @@ priv fn dispatch_64_127(
     mut st: Rpcrt4CoreState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     match id {
         64u32 => .Some(chk_unit(mut st, id, op_get_partial_buffer(mut st, a.rcx)))
         65u32 => .Some(chk_u64(mut st, id, op_get_pipe_buffer(mut st, a.rcx, low_u32(a.rdx), a.r8)))
@@ -730,7 +730,7 @@ priv fn dispatch_128_191(
     mut st: Rpcrt4CoreState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     match id {
         128u32 => .Some(i32_rax(op_err_count(mut st, a.rcx, a.rdx)))
         129u32 => .Some(i32_rax(op_err_reset(mut st, a.rcx)))
@@ -835,7 +835,7 @@ priv fn dispatch_192_200(
     mut st: Rpcrt4CoreState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     match id {
         192u32 => .Some(chk_unit(mut st, id, ctx_client_destroy(mut st, a.rcx)))
         193u32 => {
@@ -858,11 +858,11 @@ priv fn dispatch_192_200(
 
 /// Dispatch an internal non-exported callback slot (`0..INTERNAL_COUNT`) with the
 /// active `Rpcrt4CoreHost` layer.
-pub fn dispatch_internal_by_id_with_host(
+pub fn dispatch_internal_by_id_with_host_io(
     mut st: Rpcrt4CoreState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if st.destroyed { return .None }
     if id >= INT_STUBLESS_FIRST && id < INT_STUBLESS_FIRST + 30u32 {
         let mslot = (id - INT_STUBLESS_FIRST).to_u64() + 3u64
@@ -870,7 +870,7 @@ pub fn dispatch_internal_by_id_with_host(
         let a5 = win64_arg(mut st, a, 5u64)
         let a6 = win64_arg(mut st, a, 6u64)
         let a7 = win64_arg(mut st, a, 7u64)
-        return .Some(registered_stubless_call(mut st, mslot, a.rcx, a.rdx, a.r8, a.r9, a4, a5, a6, a7))
+        return .Some(registered_stubless_call_io(mut st, mslot, a.rcx, a.rdx, a.r8, a.r9, a4, a5, a6, a7))
     }
     match id {
         0u32 => .Some(i32_rax(factory_query(mut st, a.rcx, a.rdx, a.r8)))
@@ -901,12 +901,23 @@ pub fn dispatch_internal_by_id_with_host(
     }
 }
 
-/// Dispatch an exported slot `id` (`0..EXPORT_COUNT`) with the active `Rpcrt4CoreHost` layer.
-pub fn dispatch_by_id_with_host(
+/// Legacy `GuestIo.Direct` wrapper for `dispatch_internal_by_id_with_host_io`.
+pub fn dispatch_internal_by_id_with_host(
     mut st: Rpcrt4CoreState,
     id: u32,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_internal_by_id_with_host_io(mut st, id, a)
+    }
+}
+
+/// Dispatch an exported slot `id` (`0..EXPORT_COUNT`) with the active `Rpcrt4CoreHost` layer.
+pub fn dispatch_by_id_with_host_io(
+    mut st: Rpcrt4CoreState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if st.destroyed { return .None }
     if id < 64u32 { return dispatch_0_63(mut st, id, a) }
     if id < 128u32 { return dispatch_64_127(mut st, id, a) }
@@ -915,8 +926,36 @@ pub fn dispatch_by_id_with_host(
     .None
 }
 
+/// Legacy `GuestIo.Direct` wrapper for `dispatch_by_id_with_host_io`.
+pub fn dispatch_by_id_with_host(
+    mut st: Rpcrt4CoreState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut st, id, a)
+    }
+}
+
 /// Dispatch an exported or internal synthetic VA relative to `(base, stride)`
 /// using the active `Rpcrt4CoreHost` layer.
+pub fn dispatch_va_with_host_io(
+    mut st: Rpcrt4CoreState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
+    if export_id_from_va(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host_io(mut st, id, a)
+    }
+    if internal_id_from_va(base, stride, va) is .Some(iid) {
+        return dispatch_internal_by_id_with_host_io(mut st, iid, a)
+    }
+    .None
+}
+
+/// Legacy `GuestIo.Direct` wrapper for `dispatch_va_with_host_io`.
 pub fn dispatch_va_with_host(
     mut st: Rpcrt4CoreState,
     base: u64,
@@ -924,13 +963,9 @@ pub fn dispatch_va_with_host(
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
-    if export_id_from_va(base, stride, va) is .Some(id) {
-        return dispatch_by_id_with_host(mut st, id, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut st, base, stride, va, a)
     }
-    if internal_id_from_va(base, stride, va) is .Some(iid) {
-        return dispatch_internal_by_id_with_host(mut st, iid, a)
-    }
-    .None
 }
 
 /// Dispatch an exported or internal synthetic VA using fail-closed `Rpcrt4CoreHost.Unavailable`.
@@ -947,12 +982,23 @@ pub fn dispatch_va(
 }
 
 /// Dispatch a default-band synthetic VA using the active `Rpcrt4CoreHost` layer.
+pub fn dispatch_token_with_host_io(
+    mut st: Rpcrt4CoreState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
+    dispatch_va_with_host_io(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Legacy `GuestIo.Direct` wrapper for `dispatch_token_with_host_io`.
 pub fn dispatch_token_with_host(
     mut st: Rpcrt4CoreState,
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
-    dispatch_va_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_token_with_host_io(mut st, va, a)
+    }
 }
 
 /// Dispatch a default-band synthetic VA using fail-closed `Rpcrt4CoreHost.Unavailable`.

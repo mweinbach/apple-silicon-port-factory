@@ -28,7 +28,7 @@ priv struct PtrDesc {
     format: u64
 }
 
-priv fn ptr_desc_parse(st: Rpcrt4BState, pointer: u64) -> Result<PtrDesc, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ptr_desc_parse(st: Rpcrt4BState, pointer: u64) -> Result<PtrDesc, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let fc = ndr_rd_u8(st, pointer, 0u64)?
     let flags = ndr_rd_u8(st, pointer, 1u64)?
     let mode = match fc {
@@ -87,14 +87,14 @@ priv fn ptr_desc_parse(st: Rpcrt4BState, pointer: u64) -> Result<PtrDesc, i32> n
     }
 }
 
-priv fn ptr_header(st: Rpcrt4BState, d: PtrDesc, stub: u64, writing: bool) -> Result<Option<NdrWindow>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ptr_header(st: Rpcrt4BState, d: PtrDesc, stub: u64, writing: bool) -> Result<Option<NdrWindow>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if d.mode == PTR_REF {
         return .Ok(.None)
     }
     .Ok(.Some(ndr_window(st, stub, 4u64, 4u64, writing)?))
 }
 
-priv fn ptr_read_id(st: Rpcrt4BState, d: PtrDesc, stub: u64) -> Result<(u64, u64, u32), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ptr_read_id(st: Rpcrt4BState, d: PtrDesc, stub: u64) -> Result<(u64, u64, u32), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if ptr_header(st, d, stub, false)? is .Some(h) {
         return .Ok((h.cursor, h.next, ndr_rd_u32(st, h.aligned, 0u64)?))
     }
@@ -102,7 +102,7 @@ priv fn ptr_read_id(st: Rpcrt4BState, d: PtrDesc, stub: u64) -> Result<(u64, u64
     .Ok((cursor, cursor, 1u32))
 }
 
-priv fn ptr_preview_body(st: Rpcrt4BState, d: PtrDesc, stub: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ptr_preview_body(st: Rpcrt4BState, d: PtrDesc, stub: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     match d.tgt_kind {
         PTGT_SCALAR => {
             let (w, _) = ndr_scalar_layout(d.tgt_arg)?
@@ -119,7 +119,7 @@ priv fn ptr_preview_body(st: Rpcrt4BState, d: PtrDesc, stub: u64) -> Result<u64,
     }
 }
 
-priv fn ptr_preview(st: Rpcrt4BState, d: PtrDesc, stub: u64) -> Result<(u64, u64, u32, u64), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ptr_preview(st: Rpcrt4BState, d: PtrDesc, stub: u64) -> Result<(u64, u64, u32, u64), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let (cursor, data, id) = ptr_read_id(st, d, stub)?
     if id == 0u32 {
         return .Ok((cursor, data, id, data))
@@ -131,7 +131,7 @@ priv fn ptr_preview(st: Rpcrt4BState, d: PtrDesc, stub: u64) -> Result<(u64, u64
     .Ok((cursor, data, id, end))
 }
 
-priv fn ptr_size_data(mut st: Rpcrt4BState, d: PtrDesc, stub: u64, pointer: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ptr_size_data(mut st: Rpcrt4BState, d: PtrDesc, stub: u64, pointer: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if d.tgt_kind == PTGT_SCALAR || d.tgt_kind == PTGT_RANGE {
         let (wire, _) = ndr_scalar_layout(d.tgt_arg)?
         let w32 = wire.to_u32()
@@ -149,7 +149,7 @@ priv fn ptr_size_data(mut st: Rpcrt4BState, d: PtrDesc, stub: u64, pointer: u64)
     }
 }
 
-priv fn ptr_size_memory(mut st: Rpcrt4BState, d: PtrDesc, stub: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ptr_size_memory(mut st: Rpcrt4BState, d: PtrDesc, stub: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if d.tgt_kind == PTGT_SCALAR || d.tgt_kind == PTGT_RANGE {
         let (wire, native) = ndr_scalar_layout(d.tgt_arg)?
         let span = ndr_window(st, stub, wire, wire, false)?
@@ -181,7 +181,7 @@ priv fn ptr_size_memory(mut st: Rpcrt4BState, d: PtrDesc, stub: u64) -> Result<(
     }
 }
 
-priv fn ptr_write_data(mut st: Rpcrt4BState, d: PtrDesc, stub: u64, memory: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ptr_write_data(mut st: Rpcrt4BState, d: PtrDesc, stub: u64, memory: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if d.tgt_kind == PTGT_SCALAR || d.tgt_kind == PTGT_RANGE {
         return ndr_simple(st, stub, memory, d.tgt_arg, true)
     }
@@ -195,7 +195,7 @@ priv fn ptr_write_data(mut st: Rpcrt4BState, d: PtrDesc, stub: u64, memory: u64)
     .Ok(())
 }
 
-priv fn ptr_read_data(mut st: Rpcrt4BState, d: PtrDesc, stub: u64, source: u64, client: bool) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ptr_read_data(mut st: Rpcrt4BState, d: PtrDesc, stub: u64, source: u64, client: bool) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let dst = if client { source } else { 0u64 }
     let force = d.mode == PTR_OBJECT || (client && dst == 0u64)
     if d.tgt_kind == PTGT_SCALAR {
@@ -248,7 +248,7 @@ priv fn ptr_read_data(mut st: Rpcrt4BState, d: PtrDesc, stub: u64, source: u64, 
     .Ok(out)
 }
 
-priv fn ndr_ptr_pickle_root_size(st: Rpcrt4BState, format: u64) -> Result<Option<u64>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr_ptr_pickle_root_size(st: Rpcrt4BState, format: u64) -> Result<Option<u64>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let desc = ptr_desc_parse(st, format)?
     let indirect = desc.tgt_kind == PTGT_INDIRECT
     if indirect {
@@ -271,7 +271,7 @@ priv fn ndr_ptr_pickle_root_size(st: Rpcrt4BState, format: u64) -> Result<Option
     .Ok(.None)
 }
 
-priv fn ndr_ptr_buffer_size(mut st: Rpcrt4BState, stub: u64, memory: u64, format: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr_ptr_buffer_size(mut st: Rpcrt4BState, stub: u64, memory: u64, format: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     ndr_access(st, stub, STUB_FULL_PTR + 8u64, true)?
     let desc = ptr_desc_parse(st, format)?
     if desc.mode == PTR_REF && memory == 0u64 {
@@ -295,7 +295,7 @@ priv fn ndr_ptr_buffer_size(mut st: Rpcrt4BState, stub: u64, memory: u64, format
     .Ok(())
 }
 
-priv fn ndr_ptr_memory_size(mut st: Rpcrt4BState, stub: u64, format: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr_ptr_memory_size(mut st: Rpcrt4BState, stub: u64, format: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     ndr_access(st, stub, STUB_FULL_PTR + 8u64, true)?
     let desc = ptr_desc_parse(st, format)?
     let (cursor, data, id) = ptr_read_id(st, desc, stub)?
@@ -318,7 +318,7 @@ priv fn ndr_ptr_memory_size(mut st: Rpcrt4BState, stub: u64, format: u64) -> Res
     ndr_rd_u32(st, stub, STUB_MEMORY_SIZE)
 }
 
-priv fn ndr_ptr_marshal(mut st: Rpcrt4BState, stub: u64, memory: u64, format: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr_ptr_marshal(mut st: Rpcrt4BState, stub: u64, memory: u64, format: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     ndr_access(st, stub, STUB_FULL_PTR + 8u64, true)?
     let desc = ptr_desc_parse(st, format)?
     if desc.mode == PTR_REF {
@@ -367,7 +367,7 @@ priv fn ndr_ptr_marshal(mut st: Rpcrt4BState, stub: u64, memory: u64, format: u6
     .Ok(0u64)
 }
 
-priv fn ndr_ptr_unmarshal(mut st: Rpcrt4BState, stub: u64, slot: u64, format: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr_ptr_unmarshal(mut st: Rpcrt4BState, stub: u64, slot: u64, format: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     ndr_access(st, stub, STUB_FULL_PTR + 8u64, true)?
     ndr_access(st, slot, 8u64, true)?
     let desc = ptr_desc_parse(st, format)?
@@ -413,7 +413,7 @@ priv fn ndr_ptr_unmarshal(mut st: Rpcrt4BState, stub: u64, slot: u64, format: u6
     .Ok(0u64)
 }
 
-priv fn ndr_ptr_free(mut st: Rpcrt4BState, stub: u64, memory: u64, format: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr_ptr_free(mut st: Rpcrt4BState, stub: u64, memory: u64, format: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let desc = ptr_desc_parse(st, format)?
     if memory == 0u64 || (desc.flags & 0x02u8) != 0u8 {
         return .Ok(())

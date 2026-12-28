@@ -22,7 +22,8 @@ pub enum CombaseCoreUnlockedResult {
 }
 
 priv fn invoke_fn_unlocked(fn_va: u64, args: [u64]) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost, CombaseCoreStateLease
+    port_guest_mem.GuestMemSys, CombaseCoreHost, CombaseCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     if fn_va == 0u64 { return .None }
     if is_internal_token(fn_va) {
@@ -35,7 +36,8 @@ priv fn invoke_fn_unlocked(fn_va: u64, args: [u64]) -> Option<u64> needs {
 }
 
 priv fn com_call_add_ref_unlocked(obj_va: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost, CombaseCoreStateLease
+    port_guest_mem.GuestMemSys, CombaseCoreHost, CombaseCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Ok(addref) = com_read_slot(obj_va, 1u64) else { return 0u32 }
     let .Some(raw) = invoke_fn_unlocked(addref, [obj_va]) else { return 0u32 }
@@ -43,7 +45,8 @@ priv fn com_call_add_ref_unlocked(obj_va: u64) -> u32 needs {
 }
 
 priv fn com_call_release_unlocked(obj_va: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost, CombaseCoreStateLease
+    port_guest_mem.GuestMemSys, CombaseCoreHost, CombaseCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     if obj_va == 0u64 { return 0u32 }
     let .Ok(rel) = com_read_slot(obj_va, 2u64) else { return 0u32 }
@@ -52,7 +55,8 @@ priv fn com_call_release_unlocked(obj_va: u64) -> u32 needs {
 }
 
 priv fn com_call_qi_unlocked(obj_va: u64, iid: Guid) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost, CombaseCoreStateLease
+    port_guest_mem.GuestMemSys, CombaseCoreHost, CombaseCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let qi = com_read_slot(obj_va, 0u64)?
     let .Some(st) = CombaseCoreStateLease.take() else { return .Err(E_OUTOFMEMORY) }
@@ -78,7 +82,8 @@ priv fn internal_unmarshal_objref_unlocked(
     objref_va: u64,
     ppv_va: u64,
 ) -> CombaseCoreUnlockedResult needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost, CombaseCoreStateLease
+    port_guest_mem.GuestMemSys, CombaseCoreHost, CombaseCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     if ppv_va == 0u64 || !is_accessible(ppv_va, 8u64, true) { return .Handled(res_i32(E_POINTER)) }
     if spans_overlap(objref_va, OBJREF_SIZE, ppv_va, 8u64) { return .Handled(res_i32(E_INVALIDARG)) }
@@ -164,7 +169,8 @@ priv fn internal_unmarshal_objref_unlocked(
 }
 
 priv fn ro_report_unhandled_error_unlocked(info_va: u64) -> CombaseCoreUnlockedResult needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost, CombaseCoreStateLease
+    port_guest_mem.GuestMemSys, CombaseCoreHost, CombaseCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = CombaseCoreStateLease.take() else { return .StateUnavailable }
     let .Some(err_code) = restricted_error_code(st, info_va) else {
@@ -192,7 +198,8 @@ priv fn cml_require_sta_unlocked() -> Result<ApartmentId, i32> needs {
 }
 
 priv fn ext_writable_unlocked(va: u64, len: u64) -> bool needs {
-    CombaseCoreHost, CombaseCoreStateLease
+    CombaseCoreHost, CombaseCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = CombaseCoreStateLease.take() else { return false }
     let ok = ext_writable(st, va, len)
@@ -203,7 +210,8 @@ priv fn ext_writable_unlocked(va: u64, len: u64) -> bool needs {
 priv fn internal_do_at_class_create_unlocked(
     pfn: u64, rclsid_va: u64, riid_va: u64, ppv_va: u64,
 ) -> CombaseCoreUnlockedResult needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost, CombaseCoreStateLease
+    port_guest_mem.GuestMemSys, CombaseCoreHost, CombaseCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     if !ext_writable_unlocked(ppv_va, 8u64) { return .Handled(res_i32(E_POINTER)) }
     let _ = guest_wr_u64(ppv_va, 0u64)
@@ -307,7 +315,8 @@ priv fn internal_do_at_class_create_unlocked(
 priv fn internal_cml_send_receive_unlocked(
     wake_mask: u32, p_msg: u64, pul_status: u64, p_chnl: u64,
 ) -> CombaseCoreUnlockedResult needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost, CombaseCoreStateLease
+    port_guest_mem.GuestMemSys, CombaseCoreHost, CombaseCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let apt = match cml_require_sta_unlocked() { .Ok(a) => a, .Err(hr) => return .Handled(res_i32(hr)) }
     if p_msg == 0u64 || pul_status == 0u64 || p_chnl == 0u64 { return .Handled(res_i32(E_INVALIDARG)) }
@@ -315,10 +324,10 @@ priv fn internal_cml_send_receive_unlocked(
         return .Handled(res_i32(E_POINTER))
     }
     if !is_accessible(p_chnl, 8u64, false) { return .Handled(res_i32(E_POINTER)) }
-    let vtbl = port_guest_mem.GuestMemSys.rd_u64(p_chnl)
+    let vtbl = gio_rd_u64(p_chnl)
     if vtbl == 0u64 || !is_accessible(vtbl, 17u64 * 8u64, false) { return .Handled(res_i32(E_POINTER)) }
     let sr2_slot = vtbl + 16u64 * 8u64
-    let sr2_initial = port_guest_mem.GuestMemSys.rd_u64(sr2_slot)
+    let sr2_initial = gio_rd_u64(sr2_slot)
     if sr2_initial == 0u64 { return .Handled(res_i32(E_NOTIMPL)) }
     if !validate_fn(sr2_initial) { return .Handled(res_i32(E_POINTER)) }
     if spans_overlap(p_msg, RPCOLEMESSAGE_SIZE, pul_status, 4u64)
@@ -372,8 +381,8 @@ priv fn internal_cml_send_receive_unlocked(
             }
         }
         if !ext_writable_unlocked(p_msg, RPCOLEMESSAGE_SIZE) || !ext_writable_unlocked(pul_status, 4u64)
-            || port_guest_mem.GuestMemSys.rd_u64(p_chnl) != vtbl
-            || port_guest_mem.GuestMemSys.rd_u64(sr2_slot) != sr2_initial
+            || gio_rd_u64(p_chnl) != vtbl
+            || gio_rd_u64(sr2_slot) != sr2_initial
             || !validate_fn(sr2_initial)
         {
             final_hr = E_POINTER
@@ -483,7 +492,8 @@ priv fn internal_cml_send_receive_unlocked(
 }
 
 priv fn com_call_qi_raw_unlocked(obj_va: u64, iid: Guid) -> Result<(i32, u64), i32> needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost, CombaseCoreStateLease
+    port_guest_mem.GuestMemSys, CombaseCoreHost, CombaseCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let qi = com_read_slot(obj_va, 0u64)?
     let .Some(st) = CombaseCoreStateLease.take() else { return .Err(E_OUTOFMEMORY) }
@@ -505,7 +515,8 @@ priv fn com_call_qi_raw_unlocked(obj_va: u64, iid: Guid) -> Result<(i32, u64), i
 }
 
 priv fn internal_co_register_surrogated_object_unlocked(obj_va: u64) -> CombaseCoreUnlockedResult needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost, CombaseCoreStateLease
+    port_guest_mem.GuestMemSys, CombaseCoreHost, CombaseCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     if CombaseCoreHost.thread_state_closing() { return .Handled(res_i32(E_UNEXPECTED)) }
     let tid = CombaseCoreHost.current_thread_id()
@@ -610,25 +621,27 @@ priv fn internal_co_register_surrogated_object_unlocked(obj_va: u64) -> CombaseC
 }
 
 priv fn com_read_slot_notimpl(obj_va: u64, slot: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost
+    port_guest_mem.GuestMemSys, CombaseCoreHost,
+    win32_rt_base.GuestIo
 } {
     if obj_va == 0u64 || !is_accessible(obj_va, 8u64, false) { return .Err(E_POINTER) }
-    let vtbl = port_guest_mem.GuestMemSys.rd_u64(obj_va)
+    let vtbl = gio_rd_u64(obj_va)
     let .Some(off) = checked_mul64(slot, 8u64) else { return .Err(E_POINTER) }
     let .Some(entry) = checked_add64(vtbl, off) else { return .Err(E_POINTER) }
     if vtbl == 0u64 || !is_accessible(entry, 8u64, false) { return .Err(E_POINTER) }
-    let target = port_guest_mem.GuestMemSys.rd_u64(entry)
+    let target = gio_rd_u64(entry)
     if target == 0u64 { return .Err(E_NOTIMPL) }
     if !validate_fn(target) { return .Err(E_POINTER) }
     .Ok(target)
 }
 
 /// Dispatch callback-invoking `win32_combase_core` tokens with `CombaseCoreStateLease`.
-pub fn try_dispatch_unlocked(
+pub fn try_dispatch_unlocked_io(
     va: u64,
     a: Win64Args,
 ) -> CombaseCoreUnlockedResult needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost, CombaseCoreStateLease
+    port_guest_mem.GuestMemSys, CombaseCoreHost, CombaseCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else {
         return .Fallback
@@ -654,6 +667,18 @@ pub fn try_dispatch_unlocked(
     .Fallback
 }
 
+/// Legacy `GuestIo.Direct` wrapper for `try_dispatch_unlocked_io`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> CombaseCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost, CombaseCoreStateLease
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
+    }
+}
+
 /// Set per-thread COM call-context pointer (for `win32_combase_b` `ole_tls`).
 pub fn set_thread_call_context(mut state: CombaseCoreState, tid: u32, ctx: u64) {
     let ts = get_thread_state(state, tid)
@@ -674,10 +699,10 @@ pub fn irot_detach_all(mut state: CombaseCoreState) {
 }
 
 /// Shared default apartment context identity `(token, context_guid)` for `tid`.
-pub fn default_apartment_context_identity(
+pub fn default_apartment_context_identity_io(
     mut state: CombaseCoreState,
     tid: u32,
-) -> Option<(u64, Guid)> needs { port_guest_mem.GuestMemSys } {
+) -> Option<(u64, Guid)> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(apt) = current_apartment_id_for(state, tid) else { return .None }
     let tok = if apt.is_mta {
         ensure_mta_context_token(mut state)
@@ -692,4 +717,14 @@ pub fn default_apartment_context_identity(
         d4: [0x80u8, 0x43u8, 0x4Fu8, 0x4Du8, 0x43u8, 0x54u8, 0x58u8, if apt.is_mta { 1u8 } else { 0u8 }]
     }
     .Some((tok, gid))
+}
+
+/// Legacy `GuestIo.Direct` wrapper for `default_apartment_context_identity_io`.
+pub fn default_apartment_context_identity(
+    mut state: CombaseCoreState,
+    tid: u32,
+) -> Option<(u64, Guid)> needs { port_guest_mem.GuestMemSys } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        default_apartment_context_identity_io(mut state, tid)
+    }
 }

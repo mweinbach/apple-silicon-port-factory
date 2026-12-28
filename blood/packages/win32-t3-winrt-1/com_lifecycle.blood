@@ -336,7 +336,7 @@ pub fn obj_add_ref(mut st: Winrt1State, base: u64) -> u32 {
     next
 }
 
-pub fn obj_release(mut st: Winrt1State, base: u64) -> u32 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn obj_release(mut st: Winrt1State, base: u64) -> u32 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let .Some(hdr) = st.objs.remove(base) else { return 0u32 }
     if is_singleton_kind(hdr.kind) {
         let next = if hdr.refs > 1u32 { hdr.refs - 1u32 } else { 1u32 }
@@ -392,7 +392,8 @@ pub fn obj_release(mut st: Winrt1State, base: u64) -> u32 needs { port_guest_mem
 }
 
 priv fn drop_map_com_values(mut st: Winrt1State, move entries: Map<str, u64>) needs {
-    port_guest_mem.GuestMemSys, Winrt1Host
+    port_guest_mem.GuestMemSys, Winrt1Host,
+    win32_rt_base.GuestIo
 } {
     let ptrs: Vec<u64> = []
     for v in entries.values_view() {
@@ -404,7 +405,8 @@ priv fn drop_map_com_values(mut st: Winrt1State, move entries: Map<str, u64>) ne
 }
 
 priv fn drop_obj_payload(mut st: Winrt1State, base: u64, kind: u8) needs {
-    port_guest_mem.GuestMemSys, Winrt1Host
+    port_guest_mem.GuestMemSys, Winrt1Host,
+    win32_rt_base.GuestIo
 } {
     match kind {
         OKIND_DX_MANAGER => {
@@ -562,7 +564,7 @@ pub fn obj_qi(
     iface: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(ppv, 8u64, true) { return E_POINTER }
     wr_u64(ppv, 0u64)
     if iface == 0u64 { return E_INVALIDARG }
@@ -593,7 +595,7 @@ pub fn obj_qi(
     S_OK
 }
 
-pub fn shared_qi(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn shared_qi(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     ret_i32(obj_qi(mut st, a.arg(0u64), a.arg(1u64), a.arg(2u64)))
 }
 
@@ -605,13 +607,13 @@ pub fn shared_add_ref(mut st: Winrt1State, a: Win64Args) -> u64 {
 
 pub fn Win64Args.arg_gpr0(a: Win64Args) -> u64 { a.rcx }
 
-pub fn shared_release(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn shared_release(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let iface = a.rcx
     let .Some(entry) = st.iface_to_obj.lookup(iface) else { return 0u64 }
     ret_u32(obj_release(mut st, entry.base))
 }
 
-pub fn shared_get_iids(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn shared_get_iids(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let iface = a.rcx
     if iface == 0u64 { return ret_i32(E_INVALIDARG) }
     let .Some(entry) = st.iface_to_obj.lookup(iface) else { return ret_i32(E_INVALIDARG) }
@@ -696,7 +698,7 @@ pub fn shared_get_iids(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_gu
     ret_i32(write_iids_out(mut st, list.view_of(), c_out, i_out, nhr))
 }
 
-pub fn shared_get_rcn(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn shared_get_rcn(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     let iface = a.rcx
     if iface == 0u64 { return ret_i32(E_INVALIDARG) }
     let .Some(entry) = st.iface_to_obj.lookup(iface) else { return ret_i32(E_INVALIDARG) }
@@ -758,30 +760,30 @@ pub fn shared_get_rcn(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_gue
     ret_i32(write_hstring_out(mut st, name, out, E_POINTER))
 }
 
-pub fn shared_get_trust(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn shared_get_trust(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if a.rcx == 0u64 { return ret_i32(E_INVALIDARG) }
     ret_i32(write_trust_level_out(a.rdx))
 }
 
-pub fn shared_notimpl_out(a: Win64Args, out_idx: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn shared_notimpl_out(a: Win64Args, out_idx: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     wr_null_out(a.arg(out_idx))
     ret_i32(E_NOTIMPL)
 }
 
-pub fn shared_ret_u8(a: Win64Args, val: u8) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn shared_ret_u8(a: Win64Args, val: u8) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 1u64, true) { return ret_i32(E_POINTER) }
     wr_u8(a.rdx, val)
     ret_i32(S_OK)
 }
 
-pub fn shared_ret_i32_zero(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+pub fn shared_ret_i32_zero(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
     wr_i32(a.rdx, 0i32)
     ret_i32(S_OK)
 }
 
 /// Shared `DllGetClassObject` helper returning `CLASS_E_CLASSNOTAVAILABLE` across all 12 DLLs.
-pub fn dll_get_class_object_none(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn dll_get_class_object_none(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     wr_null_out(a.r8)
     ret_i32(CLASS_E_CLASSNOTAVAILABLE)
 }

@@ -47,7 +47,7 @@ pub fn ev_list_add(
     move list: Vec<EventEntry>,
     handler: u64,
     tok_va: u64,
-) -> (Vec<EventEntry>, u64) needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> (Vec<EventEntry>, u64) needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     let out = move list
     if !accessible_bytes(tok_va, 8u64, true) { return (move out, ret_i32(E_POINTER)) }
     if handler == 0u64 { return (move out, ret_i32(E_INVALIDARG)) }
@@ -62,7 +62,7 @@ pub fn ev_list_rem(
     mut st: Win32T3Winrt2State,
     move list: Vec<EventEntry>,
     tok: i64,
-) -> Vec<EventEntry> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> Vec<EventEntry> needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     let (kept, rem) = ev_remove_by_token(list.view_of(), tok)
     if rem != 0u64 { let _ = com_call_release(mut st, rem) }
     move kept
@@ -79,7 +79,7 @@ priv fn create_bt_dev_obj(
     iids: [Guid],
     device_id: str,
     address: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((id, va)) = alloc_com_obj(
         mut st,
         kind,
@@ -102,22 +102,22 @@ priv fn create_bt_dev_obj(
     va
 }
 
-priv fn create_bt_adapter(mut st: Win32T3Winrt2State, device_id: str, address: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn create_bt_adapter(mut st: Win32T3Winrt2State, device_id: str, address: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     create_bt_dev_obj(mut st, OBJ_BT_ADAPTER, [IF_BT_ADAPTER], [IID_IBLUETOOTH_ADAPTER], device_id, address)
 }
 
-priv fn create_bt_device(mut st: Win32T3Winrt2State, device_id: str, address: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn create_bt_device(mut st: Win32T3Winrt2State, device_id: str, address: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     create_bt_dev_obj(mut st, OBJ_BT_DEVICE, [IF_BT_DEVICE, IF_CLOSABLE], [IID_IBLUETOOTH_DEVICE, IID_ICLOSABLE], device_id, address)
 }
 
-priv fn create_ble_device(mut st: Win32T3Winrt2State, device_id: str, address: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn create_ble_device(mut st: Win32T3Winrt2State, device_id: str, address: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     create_bt_dev_obj(mut st, OBJ_BLE_DEVICE, [IF_BLE_DEVICE, IF_CLOSABLE], [IID_IBLUETOOTH_LE_DEVICE, IID_ICLOSABLE], device_id, address)
 }
 
 pub fn bt_create_adv_watcher(
     mut st: Win32T3Winrt2State,
     out_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(out_va, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(out_va, 0u64)
     let .Some((id, va)) = alloc_com_obj(
@@ -153,7 +153,7 @@ priv fn alloc_bt_generic_fac(
     s2_iid: Guid,
     riid: Guid,
     out_va: u64,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     let alloc = if has_s2 {
         alloc_com_obj(
             mut st,
@@ -194,7 +194,7 @@ pub fn bt_try_get_factory(
     class_name: str,
     riid: Guid,
     out_va: u64,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     if class_name == CLASS_BT_ADAPTER {
         let .Some((_, va)) = alloc_com_obj(
             mut st,
@@ -257,7 +257,7 @@ pub fn bt_try_get_factory(
 // Interface dispatch helpers
 // ---------------------------------------------------------------------------
 
-priv fn bt_write_bool(out_va: u64, val: bool) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+priv fn bt_write_bool(out_va: u64, val: bool) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(out_va, 1u64, true) { return ret_i32(E_POINTER) }
     wr_u8(out_va, if val { 1u8 } else { 0u8 })
     ret_i32(S_OK)
@@ -268,7 +268,7 @@ priv fn bt_dev_get_str(
     obj_id: u32,
     use_name: bool,
     out_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     let s: str = ""
     if st.bt_devs.get_view(obj_id) is .Some(d) {
         s = if use_name { d.name.clone() } else { d.device_id.clone() }
@@ -276,7 +276,7 @@ priv fn bt_dev_get_str(
     write_hstring_out(mut st, out_va, s)
 }
 
-priv fn bt_dev_get_addr(st: Win32T3Winrt2State, obj_id: u32, out_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+priv fn bt_dev_get_addr(st: Win32T3Winrt2State, obj_id: u32, out_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(out_va, 8u64, true) { return ret_i32(E_POINTER) }
     let addr: u64 = if st.bt_devs.get_view(obj_id) is .Some(d) { d.address } else { 0u64 }
     wr_u64(out_va, addr)
@@ -289,7 +289,7 @@ priv fn bt_dev_ev(
     which: u8,
     add: bool,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     let .Some(d) = st.bt_devs.remove(obj_id) else { return ret_i32(E_INVALIDARG) }
     let hr = ret_i32(S_OK)
     if which == 0u8 {
@@ -324,7 +324,7 @@ priv fn dispatch_bt_adv_watcher(
     obj_id: u32,
     m: u16,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     match m {
         6u16 => {
             if !accessible_bytes(a.rdx, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
@@ -438,7 +438,7 @@ priv fn bt_cod_from_raw(
     mut st: Win32T3Winrt2State,
     bits: u32,
     out_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(out_va, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(out_va, 0u64)
     if bits > 0x00FF_FFFFu32 { return ret_i32(E_INVALIDARG) }
@@ -461,7 +461,7 @@ priv fn bt_appearance_from_raw(
     mut st: Win32T3Winrt2State,
     bits: u16,
     out_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(out_va, 8u64, true) { return ret_i32(E_POINTER) }
     let .Some((_, va)) = alloc_com_obj(
         mut st,
@@ -482,7 +482,7 @@ priv fn bt_rfcomm_create(
     mut st: Win32T3Winrt2State,
     uuid: Guid,
     out_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(out_va, 8u64, true) { return ret_i32(E_POINTER) }
     let .Some((id, va)) = alloc_com_obj(
         mut st,
@@ -507,7 +507,7 @@ pub fn dispatch_bt_com(
     iface_id: u16,
     m: u16,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     if iface_id >= 56u16 && iface_id <= 65u16 {
         return dispatch_bt_assigned(iface_id, m, a)
     }

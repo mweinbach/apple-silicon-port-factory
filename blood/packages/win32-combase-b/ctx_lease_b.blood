@@ -9,7 +9,8 @@
 namespace win32_combase_b
 
 priv fn com_add_ref_unlocked(obj_va: u64) -> Result<u32, i32> needs {
-    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = CombaseBStateLease.take() else { return .Err(E_FAIL) }
     let vr = validate_com_method(st, obj_va, 1u64)
@@ -23,7 +24,8 @@ priv fn com_add_ref_unlocked(obj_va: u64) -> Result<u32, i32> needs {
 }
 
 priv fn com_retain_unlocked(obj_va: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease,
+    win32_rt_base.GuestIo
 } {
     if obj_va == 0u64 { return .Err(E_INVALIDARG) }
     let .Some(st) = CombaseBStateLease.take() else { return .Err(E_FAIL) }
@@ -35,7 +37,8 @@ priv fn com_retain_unlocked(obj_va: u64) -> Result<u64, i32> needs {
 }
 
 priv fn com_call_raw_unlocked(obj_va: u64, slot: u64) needs {
-    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease,
+    win32_rt_base.GuestIo
 } {
     if obj_va == 0u64 { return }
     let .Some(st) = CombaseBStateLease.take() else { return }
@@ -48,7 +51,8 @@ priv fn com_call_raw_unlocked(obj_va: u64, slot: u64) needs {
 }
 
 priv fn ctx_obj_release_unlocked(base: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = CombaseBStateLease.take() else { return 0u32 }
     let .Some(e) = st.ctx_objs.remove(base) else {
@@ -88,7 +92,8 @@ priv fn ctx_obj_release_unlocked(base: u64) -> u32 needs {
 }
 
 priv fn ctx_target_release_unlocked(t: CtxTarget) needs {
-    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease,
+    win32_rt_base.GuestIo
 } {
     match t {
         .Guest(base) => { let _ = ctx_obj_release_unlocked(base) }
@@ -97,7 +102,8 @@ priv fn ctx_target_release_unlocked(t: CtxTarget) needs {
 }
 
 priv fn channel_release_unlocked(ch_id: u64) needs {
-    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = CombaseBStateLease.take() else { return }
     let .Some(c) = st.channels.remove(ch_id) else {
@@ -122,7 +128,8 @@ priv fn channel_release_unlocked(ch_id: u64) needs {
 }
 
 priv fn wrapper_disconnect_internal_unlocked(ptr: u64) needs {
-    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = CombaseBStateLease.take() else { return }
     let .Some(e) = st.wrappers.remove(ptr) else {
@@ -167,7 +174,8 @@ priv fn wrapper_disconnect_internal_unlocked(ptr: u64) needs {
 }
 
 priv fn wrapper_release_core_unlocked(ptr: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = CombaseBStateLease.take() else { return 0u32 }
     let .Some(e) = st.wrappers.remove(ptr) else {
@@ -246,13 +254,15 @@ priv fn wrapper_release_core_unlocked(ptr: u64) -> u32 needs {
 }
 
 priv fn wrapper_release_unlocked(w_ptr: u64) needs {
-    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease,
+    win32_rt_base.GuestIo
 } {
     let _ = wrapper_release_core_unlocked(w_ptr)
 }
 
 priv fn policy_set_release_unlocked(base: u64) needs {
-    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease,
+    win32_rt_base.GuestIo
 } {
     if base == 0u64 { return }
     let .Some(st) = CombaseBStateLease.take() else { return }
@@ -290,8 +300,9 @@ priv fn policy_set_release_unlocked(base: u64) needs {
 /// Re-entrancy-safe `ctx_uninitialize_thread`: drains per-thread context,
 /// service-domain, and active server-call state on `CoUninitialize` without
 /// holding `CombaseBStateLease` across property/policy `Release` callbacks.
-pub fn ctx_uninitialize_thread_unlocked() needs {
-    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+pub fn ctx_uninitialize_thread_unlocked_io() needs {
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease,
+    win32_rt_base.GuestIo
 } {
     let tid = current_tid()
     let .Some(st) = CombaseBStateLease.take() else { return }
@@ -300,7 +311,7 @@ pub fn ctx_uninitialize_thread_unlocked() needs {
     let frames = st.service_domains.remove(tid) ?? Vec.new()
     let active = st.active_ctx.remove(tid)
     let _ = st.logical_tids.remove(tid)
-    ole_tls_refresh(st)
+    ole_tls_refresh_io(st)
     for i in 0u64..server_calls.len() {
         ctx_call_retire(mut st, server_calls[i])
     }
@@ -316,10 +327,20 @@ pub fn ctx_uninitialize_thread_unlocked() needs {
     if active is .Some(ac) { ctx_target_release_unlocked(ac) }
 }
 
+/// Legacy `GuestIo.Direct` wrapper for `ctx_uninitialize_thread_unlocked_io`.
+pub fn ctx_uninitialize_thread_unlocked() needs {
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        ctx_uninitialize_thread_unlocked_io()
+    }
+}
+
 /// Re-entrancy-safe `ctx_uninitialize_apartment`: disconnects every live wrapper
 /// in `apt` without holding `CombaseBStateLease` across proxy/stub callbacks.
-pub fn ctx_uninitialize_apartment_unlocked(apt: ApartmentId) needs {
-    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+pub fn ctx_uninitialize_apartment_unlocked_io(apt: ApartmentId) needs {
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease,
+    win32_rt_base.GuestIo
 } {
     let list: Vec<u64> = Vec.new()
     if CombaseBStateLease.take() is .Some(st) {
@@ -336,8 +357,18 @@ pub fn ctx_uninitialize_apartment_unlocked(apt: ApartmentId) needs {
     }
 }
 
-priv fn std_wrapper_disconnect_vslot_unlocked(ptr: u64) -> i32 needs {
+/// Legacy `GuestIo.Direct` wrapper for `ctx_uninitialize_apartment_unlocked_io`.
+pub fn ctx_uninitialize_apartment_unlocked(apt: ApartmentId) needs {
     port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        ctx_uninitialize_apartment_unlocked_io(apt)
+    }
+}
+
+priv fn std_wrapper_disconnect_vslot_unlocked(ptr: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease,
+    win32_rt_base.GuestIo
 } {
     let live = if CombaseBStateLease.take() is .Some(st) {
         let ok = wrapper_is_live(st, ptr)
@@ -352,7 +383,8 @@ priv fn std_wrapper_disconnect_vslot_unlocked(ptr: u64) -> i32 needs {
 }
 
 priv fn wrapper_deactivate_pinned_unlocked(ptr: u64) -> bool needs {
-    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = CombaseBStateLease.take() else { return false }
     let .Some(e) = st.wrappers.remove(ptr) else {
@@ -388,7 +420,8 @@ priv fn wrapper_deactivate_pinned_unlocked(ptr: u64) -> bool needs {
 }
 
 priv fn co_deactivate_object_unlocked(p_unk: u64, pp_cookie: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st0) = CombaseBStateLease.take() else { return E_FAIL }
     if ctx_clear_out_ptr(st0, pp_cookie).is_err() { CombaseBStateLease.put(move st0); return E_POINTER }
@@ -501,7 +534,7 @@ priv fn co_deactivate_object_unlocked(p_unk: u64, pp_cookie: u64) -> i32 needs {
 
 priv fn cleanup_unused_proxy_unlocked(
     proxy_buf_va: u64, proxy_iface_va: u64, ch_id: u64, disconnect_proxy: bool,
-) needs { port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease } {
+) needs { port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease, win32_rt_base.GuestIo } {
     let stub: u64 = if CombaseBStateLease.take() is .Some(st) {
         channel_set_disconnected(mut st, ch_id)
         let s = channel_take_stub(mut st, ch_id)
@@ -525,7 +558,7 @@ priv fn cleanup_unused_proxy_unlocked(
 
 priv fn resolve_std_object_context_unlocked(
     p_ctx: u64, def_tok: u64,
-) -> Result<CtxTarget, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease } {
+) -> Result<CtxTarget, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease, win32_rt_base.GuestIo } {
     let .Some(st0) = CombaseBStateLease.take() else { return .Err(E_FAIL) }
     if p_ctx == def_tok {
         let r = ctx_target_acquire(mut st0, .Default(def_tok))
@@ -564,7 +597,7 @@ priv fn resolve_std_object_context_unlocked(
 
 priv fn find_or_create_wrapper_unlocked(
     canon_va: u64, server_ctx: CtxTarget, apt: ApartmentId,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease, win32_rt_base.GuestIo } {
     let sctx_ptr = ctx_target_ptr(server_ctx)
     let key = WrapperKey { canonical: canon_va, server_ctx: sctx_ptr }
     let .Some(st0) = CombaseBStateLease.take() else { return .Err(E_FAIL) }
@@ -659,7 +692,7 @@ priv fn find_or_create_wrapper_unlocked(
 
 priv fn wrapper_create_iface_proxy_unlocked(
     w_ptr: u64, iid: Guid, server_iface: u64, expected_epoch: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease, win32_rt_base.GuestIo } {
     let .Some(st0) = CombaseBStateLease.take() else { return .Err(E_FAIL) }
     let cached: u64 = 0u64
     let pre_err: i32 = S_OK
@@ -697,8 +730,8 @@ priv fn wrapper_create_iface_proxy_unlocked(
     let _ = guest_write_guid(sc, iid)
     let p_args: [u64; 4] = [w_ptr, sc, sc + 16u64, sc + 24u64]
     let p_res = com_call_hr_unlocked(psfb_va, 3u64, p_args)
-    let proxy_buf_va = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
-    let proxy_iface_va = port_guest_mem.GuestMemSys.rd_u64(sc + 24u64)
+    let proxy_buf_va = gio_rd_u64(sc + 16u64)
+    let proxy_iface_va = gio_rd_u64(sc + 24u64)
     let hr_p = match p_res {
         .Ok(h) => h
         .Err(h) => {
@@ -726,7 +759,7 @@ priv fn wrapper_create_iface_proxy_unlocked(
     }
     let s_args: [u64; 3] = [sc, server_iface, sc + 32u64]
     let s_res = com_call_hr_unlocked(psfb_va, 4u64, s_args)
-    let stub_buf_va = port_guest_mem.GuestMemSys.rd_u64(sc + 32u64)
+    let stub_buf_va = gio_rd_u64(sc + 32u64)
     if CombaseBStateLease.take() is .Some(sf) { free_scratch(mut sf, sc); CombaseBStateLease.put(move sf) }
     com_release_unlocked(psfb_va)
     let hr_s = match s_res {
@@ -824,7 +857,7 @@ priv fn wrapper_create_iface_proxy_unlocked(
 
 priv fn std_wrapper_qi_unlocked(
     ptr: u64, riid_va: u64, ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease, win32_rt_base.GuestIo } {
     let .Some(st0) = CombaseBStateLease.take() else { return E_FAIL }
     if ctx_clear_out_ptr(st0, ppv_va).is_err() { CombaseBStateLease.put(move st0); return E_POINTER }
     if !wrapper_is_live(st0, ptr) { CombaseBStateLease.put(move st0); return E_INVALIDARG }
@@ -874,7 +907,7 @@ priv fn std_wrapper_qi_unlocked(
 
 priv fn co_create_object_in_context_unlocked(
     p_unk: u64, p_ctx: u64, riid_va: u64, ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease, win32_rt_base.GuestIo } {
     let .Some(st0) = CombaseBStateLease.take() else { return E_FAIL }
     if ctx_clear_out_ptr(st0, ppv_va).is_err() { CombaseBStateLease.put(move st0); return E_POINTER }
     let .Some(iid) = ctx_read_guid_checked(st0, riid_va) else { CombaseBStateLease.put(move st0); return E_INVALIDARG }
@@ -1002,7 +1035,7 @@ priv fn co_create_object_in_context_unlocked(
 
 priv fn wrapper_rollback_reactivate_unlocked(
     held_unk: u64, stubs: [u64],
-) needs { port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease } {
+) needs { port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease, win32_rt_base.GuestIo } {
     for i in 0u64..stubs.len() {
         com_call_raw_unlocked(stubs[i], 4u64)
         com_release_unlocked(stubs[i])
@@ -1011,7 +1044,8 @@ priv fn wrapper_rollback_reactivate_unlocked(
 }
 
 priv fn wrapper_unpin_live_unlocked(ptr: u64) needs {
-    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease,
+    win32_rt_base.GuestIo
 } {
     if CombaseBStateLease.take() is .Some(st) {
         if st.wrappers.remove(ptr) is .Some(e) {
@@ -1026,7 +1060,8 @@ priv fn wrapper_unpin_live_unlocked(ptr: u64) needs {
 priv fn wrapper_prepare_reactivate_unlocked(
     ptr: u64, canon_va: u64,
 ) -> Result<(u64, Vec<u64>), i32> needs {
-    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease,
+    win32_rt_base.GuestIo
 } {
     let held_unk = match com_retain_unlocked(canon_va) {
         .Ok(p) => p
@@ -1116,7 +1151,8 @@ priv fn wrapper_prepare_reactivate_unlocked(
 }
 
 priv fn co_reactivate_object_unlocked(p_unk: u64, p_cookie: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease,
+    win32_rt_base.GuestIo
 } {
     if p_cookie == 0u64 || p_unk == 0u64 { return E_INVALIDARG }
     let valid = if CombaseBStateLease.take() is .Some(st) {

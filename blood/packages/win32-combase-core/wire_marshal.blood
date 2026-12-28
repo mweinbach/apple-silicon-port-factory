@@ -37,11 +37,11 @@ priv fn wire_raise(code: u32, fallback: u64) -> CombaseCoreOutcome {
 
 priv fn local_handle_user_size(
     flags_va: u64, start: u32, _handle_va: u64
-) -> CombaseCoreOutcome needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> CombaseCoreOutcome needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     if flags_va == 0u64 || !is_accessible(flags_va, 4u64, false) {
         return wire_raise(RPC_S_INVALID_TAG, start.to_u64())
     }
-    let ctx = (port_guest_mem.GuestMemSys.rd_u32(flags_va) & 0xFFFFu32)
+    let ctx = (gio_rd_u32(flags_va) & 0xFFFFu32)
     if ctx == MSHCTX_DIFFERENTMACHINE {
         return wire_raise(RPC_S_INVALID_TAG, start.to_u64())
     }
@@ -53,16 +53,16 @@ priv fn local_handle_user_size(
 
 priv fn local_handle_user_marshal(
     flags_va: u64, buffer_va: u64, handle_va: u64
-) -> CombaseCoreOutcome needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> CombaseCoreOutcome needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     if flags_va == 0u64 || !is_accessible(flags_va, 4u64, false)
-        || (port_guest_mem.GuestMemSys.rd_u32(flags_va) & 0xFFFFu32) == MSHCTX_DIFFERENTMACHINE
+        || (gio_rd_u32(flags_va) & 0xFFFFu32) == MSHCTX_DIFFERENTMACHINE
     {
         return wire_raise(RPC_S_INVALID_TAG, buffer_va)
     }
     if buffer_va == 0u64 || handle_va == 0u64 || !is_accessible(handle_va, 8u64, false) {
         return wire_raise(RPC_X_BAD_STUB_DATA, buffer_va)
     }
-    let val32 = (port_guest_mem.GuestMemSys.rd_u64(handle_va) & 0xFFFF_FFFFu64).to_u32()
+    let val32 = (gio_rd_u64(handle_va) & 0xFFFF_FFFFu64).to_u32()
     let wire = align_up_va(buffer_va, 4u64)
     if wire == 0u64 || !is_accessible(wire, 8u64, true) {
         return wire_raise(RPC_X_BAD_STUB_DATA, buffer_va)
@@ -74,17 +74,17 @@ priv fn local_handle_user_marshal(
 
 priv fn local_handle_user_unmarshal(
     _flags_va: u64, buffer_va: u64, handle_va: u64
-) -> CombaseCoreOutcome needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> CombaseCoreOutcome needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     let wire = align_up_va(buffer_va, 4u64)
     if handle_va == 0u64 || !is_accessible(handle_va, 8u64, true)
         || wire == 0u64 || !is_accessible(wire, 8u64, false)
     {
         return wire_raise(RPC_X_BAD_STUB_DATA, buffer_va)
     }
-    if port_guest_mem.GuestMemSys.rd_u32(wire) != WDT_INPROC_CALL {
+    if gio_rd_u32(wire) != WDT_INPROC_CALL {
         return wire_raise(RPC_X_BAD_STUB_DATA, buffer_va)
     }
-    let raw = port_guest_mem.GuestMemSys.rd_u32(wire + 4u64)
+    let raw = gio_rd_u32(wire + 4u64)
     let _ = guest_wr_u64(handle_va, sign_extend_i32(raw))
     res_u64(wire + 8u64)
 }
@@ -94,10 +94,11 @@ priv fn local_handle_user_unmarshal(
 // ---------------------------------------------------------------------------
 
 priv fn hstring_wire_inproc(flags_va: u64) -> Result<bool, u32> needs {
-    port_guest_mem.GuestMemSys, CombaseCoreHost
+    port_guest_mem.GuestMemSys, CombaseCoreHost,
+    win32_rt_base.GuestIo
 } {
     if flags_va == 0u64 || !is_accessible(flags_va, 4u64, false) { return .Err(RPC_X_BAD_STUB_DATA) }
-    match port_guest_mem.GuestMemSys.rd_u32(flags_va) & 0xFFFFu32 {
+    match gio_rd_u32(flags_va) & 0xFFFFu32 {
         3u32 => .Ok(true)
         0u32 | 1u32 | 4u32 => .Ok(false)
         2u32 => .Err(RPC_S_INVALID_TAG)
@@ -106,7 +107,8 @@ priv fn hstring_wire_inproc(flags_va: u64) -> Result<bool, u32> needs {
 }
 
 priv fn hstring_wire_window(flags_va: u64, base: u64, len: u64, write: bool) -> Result<u64, u32> needs {
-    CombaseCoreHost
+    CombaseCoreHost,
+    win32_rt_base.GuestIo
 } {
     if base == 0u64 { return .Err(RPC_X_BAD_STUB_DATA) }
     let avail: u64 = if flags_va != 0u64 && is_accessible(flags_va, 32u64, false) {
@@ -133,11 +135,11 @@ priv fn hstring_wire_window(flags_va: u64, base: u64, len: u64, write: bool) -> 
 
 priv fn hstring_user_size(
     state: CombaseCoreState, flags_va: u64, start: u32, value_va: u64
-) -> CombaseCoreOutcome needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> CombaseCoreOutcome needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     if value_va == 0u64 || !is_accessible(value_va, 8u64, false) {
         return wire_raise(RPC_X_BAD_STUB_DATA, start.to_u64())
     }
-    let h = port_guest_mem.GuestMemSys.rd_u64(value_va)
+    let h = gio_rd_u64(value_va)
     let .Ok(hdr_opt) = checked_hstring_header(state, h) else {
         return wire_raise(RPC_X_BAD_STUB_DATA, start.to_u64())
     }
@@ -162,11 +164,11 @@ priv fn hstring_user_size(
 
 priv fn hstring_user_marshal(
     mut state: CombaseCoreState, flags_va: u64, base: u64, value_va: u64
-) -> CombaseCoreOutcome needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> CombaseCoreOutcome needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     if value_va == 0u64 || !is_accessible(value_va, 8u64, false) {
         return wire_raise(RPC_X_BAD_STUB_DATA, base)
     }
-    let src = port_guest_mem.GuestMemSys.rd_u64(value_va)
+    let src = gio_rd_u64(value_va)
     let .Ok(hdr_opt) = checked_hstring_header(state, src) else {
         return wire_raise(RPC_X_BAD_STUB_DATA, base)
     }
@@ -202,7 +204,7 @@ priv fn hstring_user_marshal(
 
 priv fn hstring_user_unmarshal(
     mut state: CombaseCoreState, flags_va: u64, base: u64, value_va: u64
-) -> CombaseCoreOutcome needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> CombaseCoreOutcome needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     if value_va == 0u64 || !is_accessible(value_va, 8u64, true) {
         return wire_raise(RPC_X_BAD_STUB_DATA, base)
     }
@@ -215,7 +217,7 @@ priv fn hstring_user_unmarshal(
             .Ok(a) => a
             .Err(c) => return wire_raise(c, base)
         }
-        let handle = port_guest_mem.GuestMemSys.rd_u64(at + 8u64)
+        let handle = gio_rd_u64(at + 8u64)
         let .Ok(hdr_opt) = checked_hstring_header(state, handle) else {
             return wire_raise(RPC_X_BAD_STUB_DATA, base)
         }
@@ -229,7 +231,7 @@ priv fn hstring_user_unmarshal(
         .Ok(a) => a
         .Err(c) => return wire_raise(c, base)
     }
-    let bytes = port_guest_mem.GuestMemSys.rd_u32(at + 4u64)
+    let bytes = gio_rd_u32(at + 4u64)
     if (bytes & 1u32) != 0u32 { return wire_raise(RPC_S_INVALID_BOUND, base) }
     match hstring_wire_window(flags_va, base, 8u64 + bytes.to_u64(), false) {
         .Ok(_) => {}
@@ -244,7 +246,7 @@ priv fn hstring_user_unmarshal(
 
 priv fn hstring_user_free(
     mut state: CombaseCoreState, flags_va: u64, value_va: u64
-) -> CombaseCoreOutcome needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> CombaseCoreOutcome needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     if flags_va == 0u64 || value_va == 0u64 { return res_u32(0u32) }
     let is_inproc = match hstring_wire_inproc(flags_va) {
         .Ok(b) => b
@@ -252,7 +254,7 @@ priv fn hstring_user_free(
     }
     if is_inproc {
         if !is_accessible(value_va, 8u64, false) { return wire_raise(RPC_X_BAD_STUB_DATA, 0u64) }
-        let handle = port_guest_mem.GuestMemSys.rd_u64(value_va)
+        let handle = gio_rd_u64(value_va)
         if checked_hstring_header(state, handle).is_err() {
             return wire_raise(RPC_X_BAD_STUB_DATA, 0u64)
         }
@@ -278,14 +280,14 @@ priv fn clip_format_units(flags: u32, fmt: u16) -> Option<Vec<u16>> needs { Comb
 
 priv fn clipformat_user_size(
     flags_va: u64, start: u32, value_va: u64
-) -> CombaseCoreOutcome needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> CombaseCoreOutcome needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     if flags_va == 0u64 || value_va == 0u64
         || !is_accessible(flags_va, 4u64, false) || !is_accessible(value_va, 2u64, false)
     {
         return wire_raise(RPC_X_BAD_STUB_DATA, start.to_u64())
     }
-    let flags = port_guest_mem.GuestMemSys.rd_u32(flags_va)
-    let fmt = port_guest_mem.GuestMemSys.rd_u16(value_va)
+    let flags = gio_rd_u32(flags_va)
+    let fmt = gio_rd_u16(value_va)
     let .Some(units) = clip_format_units(flags, fmt) else {
         return wire_raise(DV_E_CLIPFORMAT_U32, start.to_u64())
     }
@@ -298,14 +300,14 @@ priv fn clipformat_user_size(
 
 priv fn clipformat_user_marshal(
     flags_va: u64, buffer_va: u64, value_va: u64
-) -> CombaseCoreOutcome needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> CombaseCoreOutcome needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     if flags_va == 0u64 || buffer_va == 0u64 || value_va == 0u64
         || !is_accessible(flags_va, 4u64, false) || !is_accessible(value_va, 2u64, false)
     {
         return wire_raise(RPC_X_BAD_STUB_DATA, buffer_va)
     }
-    let flags = port_guest_mem.GuestMemSys.rd_u32(flags_va)
-    let fmt = port_guest_mem.GuestMemSys.rd_u16(value_va)
+    let flags = gio_rd_u32(flags_va)
+    let fmt = gio_rd_u16(value_va)
     let .Some(units) = clip_format_units(flags, fmt) else {
         return wire_raise(DV_E_CLIPFORMAT_U32, buffer_va)
     }
@@ -332,7 +334,7 @@ priv fn clipformat_user_marshal(
 
 priv fn clipformat_user_unmarshal(
     _flags_va: u64, buffer_va: u64, value_va: u64
-) -> CombaseCoreOutcome needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> CombaseCoreOutcome needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     if buffer_va == 0u64 || value_va == 0u64 || !is_accessible(value_va, 2u64, true) {
         return wire_raise(RPC_X_BAD_STUB_DATA, buffer_va)
     }
@@ -340,26 +342,26 @@ priv fn clipformat_user_unmarshal(
     if wire == 0u64 || !is_accessible(wire, 8u64, false) {
         return wire_raise(RPC_X_BAD_STUB_DATA, buffer_va)
     }
-    let tag = port_guest_mem.GuestMemSys.rd_u32(wire)
-    let id = port_guest_mem.GuestMemSys.rd_u32(wire + 4u64)
+    let tag = gio_rd_u32(wire)
+    let id = gio_rd_u32(wire + 4u64)
     if tag == WDT_INPROC_CALL {
         let _ = guest_wr_u16(value_va, (id & 0xFFFFu32).to_u16())
         return res_u64(wire + 8u64)
     }
     if tag == WDT_REMOTE_CALL {
         if !is_accessible(wire, 20u64, false) { return wire_raise(RPC_X_BAD_STUB_DATA, buffer_va) }
-        let len = port_guest_mem.GuestMemSys.rd_u32(wire + 8u64)
-        let off = port_guest_mem.GuestMemSys.rd_u32(wire + 12u64)
-        let act = port_guest_mem.GuestMemSys.rd_u32(wire + 16u64)
+        let len = gio_rd_u32(wire + 8u64)
+        let off = gio_rd_u32(wire + 12u64)
+        let act = gio_rd_u32(wire + 16u64)
         if id == 0u32 || len < 1u32 || len > 255u32 || off != 0u32 || act != len
             || !is_accessible(wire, 20u64 + len.to_u64() * 2u64, false)
-            || port_guest_mem.GuestMemSys.rd_u16(wire + 20u64 + (len.to_u64() - 1u64) * 2u64) != 0u16
+            || gio_rd_u16(wire + 20u64 + (len.to_u64() - 1u64) * 2u64) != 0u16
         {
             return wire_raise(RPC_S_INVALID_BOUND, buffer_va)
         }
         let units: Vec<u16> = Vec.with_capacity(len.to_u64() - 1u64)
         for i in 0u64..(len.to_u64() - 1u64) {
-            units.push(port_guest_mem.GuestMemSys.rd_u16(wire + 20u64 + i * 2u64))
+            units.push(gio_rd_u16(wire + 20u64 + i * 2u64))
         }
         let fmt = CombaseCoreHost.register_clipboard_format(utf16_to_str_lossy(units.view_of()))
         if fmt == 0u32 { return wire_raise(DV_E_CLIPFORMAT_U32, buffer_va) }
@@ -375,14 +377,14 @@ priv fn clipformat_user_unmarshal(
 
 priv fn hglobal_user_size(
     state: CombaseCoreState, flags_va: u64, start: u32, value_va: u64
-) -> CombaseCoreOutcome needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> CombaseCoreOutcome needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     if flags_va == 0u64 || value_va == 0u64
         || !is_accessible(flags_va, 4u64, false) || !is_accessible(value_va, 8u64, false)
     {
         return wire_raise(RPC_X_BAD_STUB_DATA, start.to_u64())
     }
-    let handle = port_guest_mem.GuestMemSys.rd_u64(value_va)
-    let inproc = (port_guest_mem.GuestMemSys.rd_u32(flags_va) & 0xFFFFu32) == MSHCTX_INPROC
+    let handle = gio_rd_u64(value_va)
+    let inproc = (gio_rd_u32(flags_va) & 0xFFFFu32) == MSHCTX_INPROC
     let bytes: u32 = if inproc {
         12u32
     } else if handle == 0u64 {
@@ -402,15 +404,15 @@ priv fn hglobal_user_size(
 
 priv fn hglobal_user_marshal(
     state: CombaseCoreState, flags_va: u64, buffer_va: u64, value_va: u64
-) -> CombaseCoreOutcome needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> CombaseCoreOutcome needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     if flags_va == 0u64 || buffer_va == 0u64 || value_va == 0u64
         || !is_accessible(flags_va, 4u64, false) || !is_accessible(value_va, 8u64, false)
     {
         return wire_raise(RPC_X_BAD_STUB_DATA, buffer_va)
     }
-    let handle = port_guest_mem.GuestMemSys.rd_u64(value_va)
+    let handle = gio_rd_u64(value_va)
     let wire = align_up_va(buffer_va, 4u64)
-    let inproc = (port_guest_mem.GuestMemSys.rd_u32(flags_va) & 0xFFFFu32) == MSHCTX_INPROC
+    let inproc = (gio_rd_u32(flags_va) & 0xFFFFu32) == MSHCTX_INPROC
     if inproc {
         if wire == 0u64 || !is_accessible(wire, 12u64, true) {
             return wire_raise(RPC_X_BAD_STUB_DATA, buffer_va)
@@ -449,7 +451,7 @@ priv fn hglobal_user_marshal(
 
 priv fn hglobal_user_unmarshal(
     mut state: CombaseCoreState, flags_va: u64, buffer_va: u64, value_va: u64
-) -> CombaseCoreOutcome needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> CombaseCoreOutcome needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     if flags_va == 0u64 || buffer_va == 0u64 || value_va == 0u64
         || !is_accessible(flags_va, 4u64, false) || !is_accessible(value_va, 8u64, true)
     {
@@ -459,25 +461,25 @@ priv fn hglobal_user_unmarshal(
     if wire == 0u64 || !is_accessible(wire, 8u64, false) {
         return wire_raise(RPC_X_BAD_STUB_DATA, buffer_va)
     }
-    let tag = port_guest_mem.GuestMemSys.rd_u32(wire)
-    let inproc = (port_guest_mem.GuestMemSys.rd_u32(flags_va) & 0xFFFFu32) == MSHCTX_INPROC
+    let tag = gio_rd_u32(wire)
+    let inproc = (gio_rd_u32(flags_va) & 0xFFFFu32) == MSHCTX_INPROC
     if tag == WDT_INPROC64_CALL && inproc {
         if !is_accessible(wire, 12u64, false) { return wire_raise(RPC_X_BAD_STUB_DATA, buffer_va) }
-        let _ = guest_wr_u64(value_va, port_guest_mem.GuestMemSys.rd_u64(wire + 4u64))
+        let _ = guest_wr_u64(value_va, gio_rd_u64(wire + 4u64))
         return res_u64(wire + 12u64)
     }
     if tag != WDT_REMOTE_CALL || inproc {
         return wire_raise(RPC_S_INVALID_TAG, buffer_va)
     }
-    let id = port_guest_mem.GuestMemSys.rd_u32(wire + 4u64)
+    let id = gio_rd_u32(wire + 4u64)
     if id == 0u32 {
         let _ = guest_wr_u64(value_va, 0u64)
         return res_u64(wire + 8u64)
     }
     if !is_accessible(wire, 20u64, false) { return wire_raise(RPC_X_BAD_STUB_DATA, buffer_va) }
-    let len = port_guest_mem.GuestMemSys.rd_u32(wire + 8u64)
-    let id2 = port_guest_mem.GuestMemSys.rd_u32(wire + 12u64)
-    let len2 = port_guest_mem.GuestMemSys.rd_u32(wire + 16u64)
+    let len = gio_rd_u32(wire + 8u64)
+    let id2 = gio_rd_u32(wire + 12u64)
+    let len2 = gio_rd_u32(wire + 16u64)
     if id != id2 || len != len2 || len > std.u32.MAX - 20u32
         || !is_accessible(wire, 20u64 + len.to_u64(), false)
     {
@@ -500,14 +502,14 @@ priv fn hglobal_user_unmarshal(
 
 priv fn hglobal_user_free(
     mut state: CombaseCoreState, flags_va: u64, value_va: u64
-) needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     if flags_va == 0u64 || value_va == 0u64
         || !is_accessible(flags_va, 4u64, false) || !is_accessible(value_va, 8u64, false)
     {
         return
     }
-    if (port_guest_mem.GuestMemSys.rd_u32(flags_va) & 0xFFFFu32) != MSHCTX_INPROC {
-        let h = port_guest_mem.GuestMemSys.rd_u64(value_va)
+    if (gio_rd_u32(flags_va) & 0xFFFFu32) != MSHCTX_INPROC {
+        let h = gio_rd_u64(value_va)
         if h != 0u64 { global_mem_free(mut state, h) }
     }
 }
@@ -518,7 +520,7 @@ priv fn hglobal_user_free(
 
 priv fn co_marshal_hresult(
     mut state: CombaseCoreState, stream_va: u64, result: i32
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     let .Ok(write_fn) = com_read_slot(stream_va, 4u64) else { return E_INVALIDARG }
     let scratch = alloc_scratch(mut state, 4u64)
     if scratch == 0u64 { return E_OUTOFMEMORY }
@@ -533,7 +535,7 @@ priv fn co_marshal_hresult(
 
 priv fn co_unmarshal_hresult(
     mut state: CombaseCoreState, stream_va: u64, result_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost, win32_rt_base.GuestIo } {
     if result_va == 0u64 { return E_POINTER }
     let .Ok(read_fn) = com_read_slot(stream_va, 3u64) else { return E_INVALIDARG }
     match invoke_fn(mut state, read_fn, [stream_va, result_va, 4u64, 0u64]) {

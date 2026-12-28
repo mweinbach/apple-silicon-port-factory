@@ -55,7 +55,7 @@ priv fn clone_err_record(r: ErrRecord) -> ErrRecord {
 priv fn eei_request(
     mut st: Rpcrt4CoreState,
     base: u64,
-) -> Result<(u64, bool), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<(u64, bool), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let ver = match ndr_rd_u32(mut st, base, 0u64) { .Ok(v) => v, .Err(_) => return .Err(RPC_S_INVALID_ARG) }
     if ver != EEI_VERSION { return .Err(RPC_S_INVALID_ARG) }
     let flags = match ndr_rd_u16(mut st, base, EEI_FLAGS) { .Ok(v) => v, .Err(_) => return .Err(RPC_S_INVALID_ARG) }
@@ -84,7 +84,7 @@ priv fn eei_current_pid() -> u32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreH
 priv fn eei_capture(
     mut st: Rpcrt4CoreState,
     base: u64,
-) -> Result<ErrRecord, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<ErrRecord, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let (count, _) = match eei_request(mut st, base) { .Ok(p) => p, .Err(e) => return .Err(e) }
     let cn = match ndr_rd_u64(mut st, base, EEI_COMPUTER_NAME) { .Ok(v) => v, .Err(_) => return .Err(RPC_S_INVALID_ARG) }
     let pid = match ndr_rd_u32(mut st, base, EEI_PROCESS_ID) { .Ok(v) => v, .Err(_) => return .Err(RPC_S_INVALID_ARG) }
@@ -137,22 +137,22 @@ priv fn eei_export_bytes(
     raw: [u8],
     copy: bool,
     mut pinned: Vec<u64>,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if copy {
         let dst = rpc_alloc(mut st, raw.len(), false)
         if dst == 0u64 { return .Err(RPC_S_OUT_OF_MEMORY) }
-        let _ = (try port_guest_mem.write_from(dst, raw)).is_ok()
+        let _ = win32_rt_base.write_bytes_io(dst, raw)
         return .Ok(dst)
     }
     // Pin immutable copy on scratch heap for the snapshot's lifetime (freed on EndEnumeration).
     let dst = scratch_alloc(mut st, raw.len())
     if dst == 0u64 { return .Err(RPC_S_OUT_OF_MEMORY) }
-    let _ = (try port_guest_mem.write_from(dst, raw)).is_ok()
+    let _ = win32_rt_base.write_bytes_io(dst, raw)
     pinned.push(dst)
     .Ok(dst)
 }
 
-priv fn op_err_add(mut st: Rpcrt4CoreState, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+priv fn op_err_add(mut st: Rpcrt4CoreState, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let rec = match eei_capture(mut st, info) { .Ok(r) => move r, .Err(e) => return e }
     let tid = current_tid()
     if !st.err_chains.contains(tid) {
@@ -197,7 +197,7 @@ priv fn eei_output_ok(
     base: u64,
     bytes: u64,
     restart: bool,
-) -> bool needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if !is_accessible(mut st, base, bytes, true) { return false }
     let keys = st.err_enums.keys_view()
     for i in 0u64..keys.len() {
@@ -211,15 +211,15 @@ priv fn eei_output_ok(
 priv fn eei_verify_token(
     mut st: Rpcrt4CoreState,
     handle: u64,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let .Some(snap) = st.err_enums.get_view(handle) else { return .Err(RPC_S_INVALID_ARG) }
     let t0 = snap.tok0
     let t1 = snap.tok1
     let t2 = snap.tok2
     if !is_accessible(mut st, handle, EEI_TOKEN_SIZE, false) { return .Err(RPC_S_INVALID_ARG) }
-    if port_guest_mem.GuestMemSys.rd_u64(handle) != t0
-        || port_guest_mem.GuestMemSys.rd_u64(handle + 8u64) != t1
-        || port_guest_mem.GuestMemSys.rd_u64(handle + 16u64) != t2
+    if gio_rd_u64(handle) != t0
+        || gio_rd_u64(handle + 8u64) != t1
+        || gio_rd_u64(handle + 16u64) != t2
     {
         return .Err(RPC_S_INVALID_ARG)
     }
@@ -234,7 +234,7 @@ priv fn eei_publish(
     mut st: Rpcrt4CoreState,
     handle: u64,
     move records: Vec<ErrRecord>,
-) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if !eei_output_ok(mut st, handle, EEI_TOKEN_SIZE, true) { return RPC_S_INVALID_ARG }
     let .Some(gen) = chk_add(st.err_enum_last, 1u64) else { return RPC_S_OUT_OF_MEMORY }
     if st.err_enums.remove(handle) is .Some(old) {
@@ -255,7 +255,7 @@ priv fn eei_publish(
     RPC_S_OK
 }
 
-priv fn op_err_start(mut st: Rpcrt4CoreState, handle: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+priv fn op_err_start(mut st: Rpcrt4CoreState, handle: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if !is_accessible(mut st, handle, EEI_TOKEN_SIZE, true) { return RPC_S_INVALID_ARG }
     let tid = current_tid()
     let records: Vec<ErrRecord> = []
@@ -272,7 +272,7 @@ priv fn op_err_start(mut st: Rpcrt4CoreState, handle: u64) -> i32 needs { port_g
     eei_publish(mut st, handle, move records)
 }
 
-priv fn op_err_reset(mut st: Rpcrt4CoreState, handle: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+priv fn op_err_reset(mut st: Rpcrt4CoreState, handle: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if eei_verify_token(mut st, handle) is .Err(e) { return e }
     if st.err_enums.remove(handle) is .Some(snap) {
         let s = move snap
@@ -282,7 +282,7 @@ priv fn op_err_reset(mut st: Rpcrt4CoreState, handle: u64) -> i32 needs { port_g
     RPC_S_OK
 }
 
-priv fn op_err_end(mut st: Rpcrt4CoreState, handle: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+priv fn op_err_end(mut st: Rpcrt4CoreState, handle: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if !is_accessible(mut st, handle, EEI_TOKEN_SIZE, true) { return RPC_S_INVALID_ARG }
     if eei_verify_token(mut st, handle) is .Err(e) { return e }
     if st.err_enums.remove(handle) is .Some(snap) {
@@ -298,7 +298,7 @@ priv fn op_err_count(
     mut st: Rpcrt4CoreState,
     handle: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if eei_verify_token(mut st, handle) is .Err(e) { return e }
     if !eei_output_ok(mut st, out, 4u64, false) { return RPC_S_INVALID_ARG }
     let n = match st.err_enums.get_view(handle) { .Some(s) => s.records.len().to_u32(), .None => 0u32 }
@@ -311,7 +311,7 @@ priv fn op_err_next(
     handle: u64,
     copy_strings: i32,
     info: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if eei_verify_token(mut st, handle) is .Err(e) { return e }
     let .Some(snap) = st.err_enums.remove(handle) else { return RPC_S_INVALID_ARG }
     if snap.pos >= snap.records.len() {
@@ -574,7 +574,7 @@ priv fn op_err_save(
     handle: u64,
     out_slot: u64,
     size_slot: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if out_slot == 0u64 || size_slot == 0u64
         || !outputs_ok(mut st, [(out_slot, 8u64), (size_slot, 8u64)])
         || !eei_output_ok(mut st, out_slot, 8u64, false)
@@ -590,7 +590,7 @@ priv fn op_err_save(
     let bytes = match encoded { .Ok(v) => move v, .Err(e) => return e }
     let dst = rpc_alloc(mut st, bytes.len(), false)
     if dst == 0u64 { return RPC_S_OUT_OF_MEMORY }
-    let _ = (try port_guest_mem.write_from(dst, bytes.view_of())).is_ok()
+    let _ = win32_rt_base.write_bytes_io(dst, bytes.view_of())
     wr_u64(out_slot, 0u64, dst)
     wr_u64(size_slot, 0u64, bytes.len())
     RPC_S_OK
@@ -601,7 +601,7 @@ priv fn op_err_load(
     data: u64,
     size: u64,
     handle: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if size > NDR_LIMIT || size == 0u64
         || !is_accessible(mut st, data, size, false)
         || !is_accessible(mut st, handle, EEI_TOKEN_SIZE, true)

@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Subpage `GuestIo` routing tests for `win32_rpcrt4_b` over a real
+/// 16 KiB `PROT_NONE` host mapping with subpage 1 (`[0x1000..0x2000)`) denied.
+namespace win32_rpcrt4_b
+
+priv const SP_RB_LEN: u64 = 16384u64
+priv const SP_RB_DENY_LO: u64 = 4096u64
+priv const SP_RB_DENY_HI: u64 = 8192u64
+
+priv fn sp_rb_xlate(guard: u64, backing: u64, addr: u64, len: u64) -> Option<u64> {
+    if len == 0u64 { return .Some(addr) }
+    let .Ok(end) = try std.u64.checked_add(addr, len) else { return .None }
+    let g_end = guard + SP_RB_LEN
+    if addr >= g_end || end <= guard { return .Some(addr) }
+    if addr < guard || end > g_end { return .None }
+    let off = addr - guard
+    let off_end = end - guard
+    if off < SP_RB_DENY_HI && off_end > SP_RB_DENY_LO { return .None }
+    .Some(backing + off)
+}
+
+priv fn sp_rb_bump(count_va: u64, off: u64) needs { port_guest_mem.GuestMemSys } {
+    let cur = port_guest_mem.GuestMemSys.rd_u64(count_va + off)
+    port_guest_mem.GuestMemSys.wr_u64(count_va + off, cur + 1u64)
+}
+
+priv layer MockSubpageIoRb(
+    guard: u64,
+    backing: u64,
+    count_va: u64,
+): win32_rt_base.GuestIo needs { port_guest_mem.GuestMemSys } {
+    fn probe(addr: u64, len: u64, write: bool) -> bool {
+        let .Some(tva) = sp_rb_xlate(guard, backing, addr, len) else { return false }
+        if tva != addr { sp_rb_bump(count_va, 0u64) }
+        win32_rt_base.direct_probe_span(tva, len, write)
+    }
+
+    fn read_into(addr: u64, mut dst: [u8]) -> bool {
+        let .Some(tva) = sp_rb_xlate(guard, backing, addr, dst.len()) else { return false }
+        if tva != addr { sp_rb_bump(count_va, 8u64) }
+        win32_rt_base.direct_read_into(tva, mut dst)
+    }
+
+    fn write_from(addr: u64, src: [u8]) -> bool {
+        let .Some(tva) = sp_rb_xlate(guard, backing, addr, src.len()) else { return false }
+        if tva != addr { sp_rb_bump(count_va, 16u64) }
+        win32_rt_base.direct_write_from(tva, src)
+    }
+
+    fn read_cstr_z(addr: u64, unit_bytes: u64, max_units: u64) -> Option<Vec<u8>> {
+        if (unit_bytes != 1u64 && unit_bytes != 2u64) || addr < 0x10000u64 || max_units == 0u64 {
+            return .None
+        }
+        if addr < guard || addr >= guard + SP_RB_LEN {
+            return win32_rt_base.direct_read_cstr_z(addr, unit_bytes, max_units)
+        }
+        let out: Vec<u8> = []
+        let cur = addr
+        for _ in 0u64..max_units {
+            let .Some(tva) = sp_rb_xlate(guard, backing, cur, unit_bytes) else { return .None }
+            sp_rb_bump(count_va, 8u64)
+            let b0 = port_guest_mem.GuestMemSys.rd_u8(tva)
+            if unit_bytes == 1u64 {
+                if b0 == 0u8 { return .Some(move out) }
+                out.push(b0)
+            } else {
+                let b1 = port_guest_mem.GuestMemSys.rd_u8(tva + 1u64)
+                if b0 == 0u8 && b1 == 0u8 { return .Some(move out) }
+                out.push(b0)
+                out.push(b1)
+            }
+            cur += unit_bytes
+        }
+        .None
+    }
+}
+
+test "rpcrt4_b dispatch_token_with_host_io routes through GuestIo on PROT_NONE subpage" {
+    provide { port_guest_mem.GuestMemSys } {
+        let span = std.num.max(port_guest_mem.page_size(), SP_RB_LEN)
+        let guard = port_guest_mem.vm_alloc(0u64, span, port_guest_mem.PROT_NONE, false)?
+        let backing = port_guest_mem.vm_alloc(0u64, span, port_guest_mem.PROT_RW, false)?
+        let st = Rpcrt4BState.new()
+        let mock = std.sync.Shared.new_mutex(mock_state_new(backing + 0x2000u64, 0x1000u64))
+        defer {
+            release_mock(move mock)
+            st.destroy()
+            let _ = (try port_guest_mem.vm_free(backing, span)).is_ok()
+            let _ = (try port_guest_mem.vm_free(guard, span)).is_ok()
+        }
+        port_guest_mem.GuestMemSys.fill(backing, 0xCCu8, SP_RB_LEN)
+        let count_va = backing + 0x3F00u64
+        port_guest_mem.GuestMemSys.zero(count_va, 32u64)
+
+        let .Some(id_eq) = export_id_by_name("UuidEqual") else { assert false; return }
+        let .Some(tok_eq) = export_token(id_eq) else { assert false; return }
+
+        port_guest_mem.GuestMemSys.wr_u64(backing + 16u64, 0x1122_3344_5566_7788u64)
+        port_guest_mem.GuestMemSys.wr_u64(backing + 24u64, 0x99AA_BBCC_DDEE_FF00u64)
+        port_guest_mem.GuestMemSys.wr_u64(backing + 32u64, 0x1122_3344_5566_7788u64)
+        port_guest_mem.GuestMemSys.wr_u64(backing + 40u64, 0x99AA_BBCC_DDEE_FF00u64)
+
+        // Legacy wrapper still routes via `GuestIo.Direct`.
+        provide { win32_rt_base.GuestIo.Direct } {
+            let mref0 = std.sync.Shared.share(mock)
+            provide { MockRpcHost(move mref0) } {
+                assert dispatch_token_with_host(mut st, tok_eq, a3(backing + 16u64, backing + 32u64, backing + 64u64)) == .Some(1u64)
+            }
+        }
+        assert port_guest_mem.GuestMemSys.rd_u32(backing + 64u64) == 0u32
+
+        provide { MockSubpageIoRb(guard, backing, count_va) } {
+            let mref1 = std.sync.Shared.share(mock)
+            provide { MockRpcHost(move mref1) } {
+                assert dispatch_token_with_host_io(mut st, tok_eq, a3(guard + 16u64, guard + 32u64, guard + 80u64)) == .Some(1u64)
+                assert port_guest_mem.GuestMemSys.rd_u32(backing + 80u64) == 0u32
+
+                // Straddling 4-byte status output at +4094..+4098 rejects without partial write.
+                port_guest_mem.GuestMemSys.fill(backing + 4092u64, 0xCCu8, 8u64)
+                assert dispatch_token_with_host_io(mut st, tok_eq, a3(guard + 16u64, guard + 32u64, guard + 4094u64)) == .Some(0u64)
+                assert port_guest_mem.GuestMemSys.rd_u16(backing + 4094u64) == 0xCCCCu16
+
+                // Denied subpage 1 for UUID input records RPC_INVALID_ARG and returns 0.
+                assert dispatch_token_with_host_io(mut st, tok_eq, a3(guard + 4096u64, guard + 32u64, guard + 80u64)) == .Some(0u64)
+                assert port_guest_mem.GuestMemSys.rd_u32(backing + 80u64) == RPC_INVALID_ARG.cast_unsigned()
+
+                // Stateless re-entrant NDR marshal routes through GuestIo too.
+                let stub = guard + 0x200u64
+                let buf = guard + 0x400u64
+                let val = guard + 0x500u64
+                port_guest_mem.GuestMemSys.zero(backing + 0x200u64, 0x100u64)
+                port_guest_mem.GuestMemSys.wr_u64(backing + 0x200u64 + STUB_BUFFER, buf)
+                port_guest_mem.GuestMemSys.wr_u64(backing + 0x200u64 + STUB_START, buf)
+                port_guest_mem.GuestMemSys.wr_u64(backing + 0x200u64 + STUB_END, buf + 16u64)
+                port_guest_mem.GuestMemSys.wr_u32(backing + 0x500u64, 0x1234_5678u32)
+                let _ = reentrant_ndr_simple_marshal_io(a3(stub, val, 0x08u64))
+                assert port_guest_mem.GuestMemSys.rd_u32(backing + 0x400u64) == 0x1234_5678u32
+            }
+        }
+        assert port_guest_mem.GuestMemSys.rd_u64(count_va + 0u64) > 0u64
+        assert port_guest_mem.GuestMemSys.rd_u64(count_va + 8u64) > 0u64
+        assert port_guest_mem.GuestMemSys.rd_u64(count_va + 16u64) > 0u64
+    }
+}

@@ -39,7 +39,7 @@ priv struct MesProcCall {
     stack: u64
 }
 
-priv fn mes_proc_param(st: Rpcrt4BState, types_va: u64, index: u64, stub: u64) -> Result<(u8, u64, u64, u64), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn mes_proc_param(st: Rpcrt4BState, types_va: u64, index: u64, stub: u64) -> Result<(u8, u64, u64, u64), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let types = ndr_fmt_new(st, types_va)?
     let kind = ndr_fmt_u8(st, types, index)?
     let flags = ndr_fmt_u8(st, types, index + 1u64)?
@@ -81,7 +81,7 @@ priv fn mes_oi2_serialized_fields(
     call: MesProcCall,
     desc: NdrFmt,
     encode: bool,
-) -> Result<(u32, Vec<(u64, u8)>), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+) -> Result<(u32, Vec<(u64, u8)>), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if ndr_fmt_u32(st, desc, 76u64)? < 0x20000u32 {
         return .Err(RPC_WRONG_STUB_VERSION)
     }
@@ -248,7 +248,7 @@ priv fn mes_proc_plan_oi2(
     client: NdrFmt,
     desc: NdrFmt,
     encode: bool
-) -> Result<MesProcPlan, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+) -> Result<MesProcPlan, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let (number, values) = match Rpcrt4BHost.local_serialized_fields(
         call.desc, call.format, call.stack, call.has_bound, call.bound, call.handle, encode, call.result_va
     ) {
@@ -285,7 +285,7 @@ priv fn mes_proc_plan_oi2(
     })
 }
 
-priv fn mes_proc_plan(mut st: Rpcrt4BState, call: MesProcCall, encode: bool) -> Result<MesProcPlan, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn mes_proc_plan(mut st: Rpcrt4BState, call: MesProcCall, encode: bool) -> Result<MesProcPlan, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let desc = ndr_fmt_new(st, call.desc)?
     if ndr_fmt_u32(st, desc, 76u64)? > 0x50002u32 {
         return .Err(RPC_WRONG_STUB_VERSION)
@@ -357,7 +357,7 @@ priv fn mes_proc_plan_loop(
     types: u64,
     stub: u64,
     encode: bool
-) -> Result<MesProcPlan, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+) -> Result<MesProcPlan, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let pos = pos_in
     let fields: Vec<MesProcArg> = Vec.with_capacity(stack / 8u64)
     let bytes = 0u64
@@ -434,7 +434,7 @@ priv fn mes_proc_plan_loop(
     })
 }
 
-priv fn mes_proc_run(mut st: Rpcrt4BState, call: MesProcCall, mut stream: MesStream) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn mes_proc_run(mut st: Rpcrt4BState, call: MesProcCall, mut stream: MesStream) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if stream.procedure == MES_PROC_NONE && stream.msg.byte_count != 0u32 {
         return .Err(RPC_INVALID_ES_ACTION)
     }
@@ -522,7 +522,7 @@ priv fn mes_proc_run(mut st: Rpcrt4BState, call: MesProcCall, mut stream: MesStr
     .Ok(())
 }
 
-priv fn mes_proc_invoke(mut st: Rpcrt4BState, handle: u64, desc: u64, format: u64, stack: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn mes_proc_invoke(mut st: Rpcrt4BState, handle: u64, desc: u64, format: u64, stack: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let call = MesProcCall {
         is_oi2: false, has_bound: false, bound: 0u64, result_va: 0u64,
         handle: handle, desc: desc, format: format, stack: stack
@@ -534,7 +534,7 @@ priv fn mes_proc_invoke(mut st: Rpcrt4BState, handle: u64, desc: u64, format: u6
     res
 }
 
-priv fn mes_proc_invoke2(mut st: Rpcrt4BState, a: Win64Args) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn mes_proc_invoke2(mut st: Rpcrt4BState, a: Win64Args) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let slots = a.rsp
     if accessible(st, slots, 32u64, true) {
         raw_wr_u64(slots, a.rcx)

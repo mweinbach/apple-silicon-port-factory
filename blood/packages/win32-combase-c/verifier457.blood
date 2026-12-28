@@ -109,7 +109,8 @@ priv fn read_ifeo_verify_thread_state_default_true() -> bool needs { CombaseCHos
 }
 
 priv fn active_verifier_module(mut state: CombaseCState) -> Option<VerifierModuleId> needs {
-    port_guest_mem.GuestMemSys, CombaseCHost
+    port_guest_mem.GuestMemSys, CombaseCHost,
+    win32_rt_base.GuestIo
 } {
     let saved_err = CombaseCHost.last_error()
     let peb_va = CombaseCHost.current_peb()
@@ -147,12 +148,12 @@ priv fn active_verifier_module(mut state: CombaseCState) -> Option<VerifierModul
     let raw = invoke_target(mut state, query_target, args)
     let live = CombaseCHost.is_verifier_module_live(clone_vrf_module(verifier))
     let verifying = if live && readable_range(stage, 8u64) {
-        port_guest_mem.GuestMemSys.rd_u32(stage)
+        gio_rd_u32(stage)
     } else {
         0u32
     }
     let flags = if live && readable_range(stage, 8u64) {
-        port_guest_mem.GuestMemSys.rd_u32(stage + 4u64)
+        gio_rd_u32(stage + 4u64)
     } else {
         0u32
     }
@@ -178,7 +179,7 @@ priv fn active_verifier_module(mut state: CombaseCState) -> Option<VerifierModul
     .Some(move verifier)
 }
 
-priv fn intern_vrf_cstr(mut state: CombaseCState, text: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn intern_vrf_cstr(mut state: CombaseCState, text: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if state.vrf_strings.get_cloned(text.clone()) is .Some(va) { return va }
     let va = alloc_cstr(mut state, text)
     if va != 0u64 { state.vrf_strings.insert(text.clone(), va) }
@@ -198,7 +199,7 @@ priv fn report_verifier_stop(
     desc3: str,
     param4: u64,
     desc4: str,
-) needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     let saved_err = CombaseCHost.last_error()
     if CombaseCHost.resolve_verifier_proc(verifier, "VerifierStopMessage") is .Some(stop_target) {
         if validate_function(stop_target).is_ok() {
@@ -218,10 +219,10 @@ priv fn report_verifier_stop(
 pub fn co_vrf_get_thread_state(
     mut state: CombaseCState,
     ppv_state: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if ppv_state == 0u64 || !writable_range(ppv_state, 8u64) { return E_INVALIDARG }
     let out_gen = CombaseCHost.span_generation(ppv_state, 8u64)
-    port_guest_mem.GuestMemSys.wr_u64(ppv_state, 0u64)
+    gio_wr_u64(ppv_state, 0u64)
 
     let tid = CombaseCHost.current_thread_id()
     if !vrf_enter_depth(mut state, tid) { return E_UNEXPECTED }
@@ -257,10 +258,10 @@ pub fn co_vrf_get_thread_state(
         vrf_leave_depth(mut state, tid)
         return E_OUTOFMEMORY
     }
-    port_guest_mem.GuestMemSys.wr_u32(raw_va, snap.com_inits)
-    port_guest_mem.GuestMemSys.wr_u32(raw_va + 0x04u64, snap.ole_inits)
+    gio_wr_u32(raw_va, snap.com_inits)
+    gio_wr_u32(raw_va + 0x04u64, snap.ole_inits)
     guest_write_guid_raw(raw_va + 0x08u64, snap.context_id)
-    port_guest_mem.GuestMemSys.wr_u64(raw_va + 0x18u64, snap.service_ctx_ptr)
+    gio_wr_u64(raw_va + 0x18u64, snap.service_ctx_ptr)
     state.vrf_live_states.insert(
         raw_va,
         SavedThreadState {
@@ -276,7 +277,7 @@ pub fn co_vrf_get_thread_state(
         vrf_leave_depth(mut state, tid)
         return E_POINTER
     }
-    port_guest_mem.GuestMemSys.wr_u64(ppv_state, raw_va)
+    gio_wr_u64(ppv_state, raw_va)
     vrf_leave_depth(mut state, tid)
     S_OK
 }
@@ -285,7 +286,7 @@ pub fn co_vrf_get_thread_state(
 pub fn co_vrf_check_thread_state(
     mut state: CombaseCState,
     pv_state: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     let tid = CombaseCHost.current_thread_id()
     if !vrf_enter_depth(mut state, tid) { return E_UNEXPECTED }
 

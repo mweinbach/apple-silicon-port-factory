@@ -144,20 +144,20 @@ priv fn create_std_identity_raw(
     base_flags: u32,
     apt_kind: ApartmentKind,
     apt_id: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if state.live_std_ids.len() >= AGG_MAX_LIVE_OBJECTS { return .Err(E_OUTOFMEMORY) }
     if !ensure_vtables(mut state) { return .Err(E_OUTOFMEMORY) }
     let base = priv_alloc(mut state, STD_IDENTITY_SLOTS * 8u64)
     if base == 0u64 { return .Err(E_OUTOFMEMORY) }
-    port_guest_mem.GuestMemSys.wr_u64(base + 0u64, state.vtables.std_proxy_mgr)
-    port_guest_mem.GuestMemSys.wr_u64(base + 8u64, state.vtables.std_marshal)
-    port_guest_mem.GuestMemSys.wr_u64(base + 16u64, state.vtables.std_client_sec)
-    port_guest_mem.GuestMemSys.wr_u64(base + 24u64, state.vtables.std_rpc_opt)
-    port_guest_mem.GuestMemSys.wr_u64(base + 32u64, state.vtables.std_call_factory)
-    port_guest_mem.GuestMemSys.wr_u64(base + 40u64, state.vtables.std_fg_transfer)
-    port_guest_mem.GuestMemSys.wr_u64(base + 48u64, state.vtables.std_proxy_srvid)
-    port_guest_mem.GuestMemSys.wr_u64(base + 56u64, state.vtables.std_internal_unk)
-    port_guest_mem.GuestMemSys.wr_u64(base + 64u64, state.vtables.std_multi_qi)
+    gio_wr_u64(base + 0u64, state.vtables.std_proxy_mgr)
+    gio_wr_u64(base + 8u64, state.vtables.std_marshal)
+    gio_wr_u64(base + 16u64, state.vtables.std_client_sec)
+    gio_wr_u64(base + 24u64, state.vtables.std_rpc_opt)
+    gio_wr_u64(base + 32u64, state.vtables.std_call_factory)
+    gio_wr_u64(base + 40u64, state.vtables.std_fg_transfer)
+    gio_wr_u64(base + 48u64, state.vtables.std_proxy_srvid)
+    gio_wr_u64(base + 56u64, state.vtables.std_internal_unk)
+    gio_wr_u64(base + 64u64, state.vtables.std_multi_qi)
     let flags = if outer.is_some() { base_flags | STDID_AGGREGATED } else { base_flags }
     state.live_std_ids.insert(
         base,
@@ -223,7 +223,8 @@ priv fn std_release_owned_by_agg(mut state: CombaseCState, base: u64) needs {
 }
 
 priv fn release_acquired_itf(mut state: CombaseCState, acq: AcquiredItf) needs {
-    port_guest_mem.GuestMemSys, CombaseCHost
+    port_guest_mem.GuestMemSys, CombaseCHost,
+    win32_rt_base.GuestIo
 } {
     match acq.rel {
         .Inner(base) => { let _ = std_inner_release_by_base(mut state, base) }
@@ -298,7 +299,7 @@ priv fn std_retain_resolution(
     base: u64,
     resolution: QiResolution,
     min_extra_pins: u32,
-) -> Result<(AcquiredItf, bool), i32> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> Result<(AcquiredItf, bool), i32> needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     match resolution {
         .Inner(ptr) => .Ok((AcquiredItf { ptr, rel: .Inner(base) }, false))
         .OuterDelegating { ptr, outer, apt_kind, apt_id } => {
@@ -334,7 +335,7 @@ priv fn std_inner_qi_resolved(
     iid: Guid,
     out_va: u64,
     out_gen: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     let resolution = match std_resolve_inner_qi(mut state, base, iid) {
         .Ok(r) => r
         .Err(hr) => return hr
@@ -348,7 +349,7 @@ priv fn std_inner_qi_resolved(
         if pinned { let _ = std_inner_release_by_base(mut state, base) }
         return E_POINTER
     }
-    port_guest_mem.GuestMemSys.wr_u64(out_va, acq.ptr)
+    gio_wr_u64(out_va, acq.ptr)
     if pinned { let _ = std_inner_release_by_base(mut state, base) }
     S_OK
 }
@@ -359,7 +360,7 @@ priv fn std_inner_qi(
     slot: u64,
     riid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     let .Some(base) = std_base(this_va, slot) else { return E_INVALIDARG }
     if !state.live_std_ids.contains(base) { return E_INVALIDARG }
     if clear_guest_ptr(out_va).is_err() { return E_POINTER }
@@ -374,7 +375,7 @@ priv fn std_outer_qi(
     slot: u64,
     riid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     let .Some(base) = std_base(this_va, slot) else { return E_INVALIDARG }
     let .Some(e) = state.live_std_ids.get_cloned(base) else { return E_INVALIDARG }
     let .Some(outer_ref) = e.outer else {
@@ -409,7 +410,7 @@ priv fn std_outer_qi(
             let _ = std_inner_release_by_base(mut state, base)
             return E_POINTER
         }
-        port_guest_mem.GuestMemSys.wr_u64(out_va, result_ptr)
+        gio_wr_u64(out_va, result_ptr)
     }
     let _ = std_inner_release_by_base(mut state, base)
     hr
@@ -419,7 +420,7 @@ priv fn std_outer_add_ref(
     mut state: CombaseCState,
     this_va: u64,
     slot: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     let .Some(base) = std_base(this_va, slot) else { return 0u32 }
     let .Some(e) = state.live_std_ids.get_cloned(base) else { return 0u32 }
     match e.outer {
@@ -437,7 +438,7 @@ priv fn std_outer_release(
     mut state: CombaseCState,
     this_va: u64,
     slot: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     let .Some(base) = std_base(this_va, slot) else { return 0u32 }
     let .Some(e) = state.live_std_ids.get_cloned(base) else { return 0u32 }
     match e.outer {
@@ -456,7 +457,7 @@ priv fn std_query_internal_interface(
     this_va: u64,
     riid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     let .Some(base) = std_base(this_va, SLOT_INTERNAL_UNK) else { return E_INVALIDARG }
     if !state.live_std_ids.contains(base) { return E_INVALIDARG }
     if clear_guest_ptr(out_va).is_err() { return E_POINTER }
@@ -508,19 +509,20 @@ priv fn std_query_internal_interface(
         if pinned { let _ = std_inner_release_by_base(mut state, base) }
         return E_POINTER
     }
-    port_guest_mem.GuestMemSys.wr_u64(out_va, acq.ptr)
+    gio_wr_u64(out_va, acq.ptr)
     if pinned { let _ = std_inner_release_by_base(mut state, base) }
     S_OK
 }
 
 priv fn snapshot_mqi_inputs(count: u64, p_mqis: u64) -> Vec<MqiInput> needs {
-    port_guest_mem.GuestMemSys, CombaseCHost
+    port_guest_mem.GuestMemSys, CombaseCHost,
+    win32_rt_base.GuestIo
 } {
     let inputs: Vec<MqiInput> = Vec.with_capacity(count)
     for i in 0u64..count {
         let slot = p_mqis + i * MULTI_QI_BYTES
-        let p_iid = port_guest_mem.GuestMemSys.rd_u64(slot)
-        let existing = port_guest_mem.GuestMemSys.rd_u64(slot + 8u64)
+        let p_iid = gio_rd_u64(slot)
+        let existing = gio_rd_u64(slot + 8u64)
         if existing != 0u64 {
             inputs.push(.Prepopulated)
         } else {
@@ -534,7 +536,8 @@ priv fn snapshot_mqi_inputs(count: u64, p_mqis: u64) -> Vec<MqiInput> needs {
 }
 
 priv fn release_mqi_outputs(mut state: CombaseCState, outputs: [MqiOutput]) needs {
-    port_guest_mem.GuestMemSys, CombaseCHost
+    port_guest_mem.GuestMemSys, CombaseCHost,
+    win32_rt_base.GuestIo
 } {
     for item in outputs {
         if item is .Resolved(acq) {
@@ -548,7 +551,7 @@ priv fn std_query_multiple_interfaces(
     this_va: u64,
     c_mqis: u32,
     p_mqis: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     let .Some(base) = std_base(this_va, SLOT_MULTI_QI) else { return E_INVALIDARG }
     let .Some(e) = state.live_std_ids.get_cloned(base) else { return E_INVALIDARG }
     if !identity_apt_matches(e.apt_kind, e.apt_id) { return RPC_E_WRONG_THREAD }
@@ -613,12 +616,12 @@ priv fn std_query_multiple_interfaces(
         match outputs[i] {
             .Prepopulated => {}
             .Resolved(acq) => {
-                port_guest_mem.GuestMemSys.wr_u64(slot + 8u64, acq.ptr)
-                port_guest_mem.GuestMemSys.wr_u32(slot + 16u64, S_OK.cast_unsigned())
+                gio_wr_u64(slot + 8u64, acq.ptr)
+                gio_wr_u32(slot + 16u64, S_OK.cast_unsigned())
             }
             .Failed(hr) => {
-                port_guest_mem.GuestMemSys.wr_u64(slot + 8u64, 0u64)
-                port_guest_mem.GuestMemSys.wr_u32(slot + 16u64, hr.cast_unsigned())
+                gio_wr_u64(slot + 8u64, 0u64)
+                gio_wr_u32(slot + 16u64, hr.cast_unsigned())
             }
         }
     }
@@ -629,7 +632,8 @@ priv fn std_query_multiple_interfaces(
 // --- IProxyManager (slot 0) ---
 
 priv fn std_pm_create_server(state: CombaseCState, this_va: u64, rclsid_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, CombaseCHost
+    port_guest_mem.GuestMemSys, CombaseCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(base) = std_base(this_va, SLOT_PROXY_MGR) else { return E_INVALIDARG }
     let .Some(e) = state.live_std_ids.get_cloned(base) else { return E_INVALIDARG }
@@ -684,7 +688,7 @@ priv fn std_marshal_unmarshal_interface(
     p_stm: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     let .Some(base) = std_base(this_va, SLOT_MARSHAL) else { return E_INVALIDARG }
     let .Some(e) = state.live_std_ids.get_cloned(base) else { return E_INVALIDARG }
     if clear_guest_ptr(ppv_va).is_err() { return E_POINTER }
@@ -716,7 +720,7 @@ priv fn std_marshal_unmarshal_interface(
     }
     safe_release_fresh(mut state, std_m)
     let unmarshaled = if readable_range(scratch, 24u64) {
-        port_guest_mem.GuestMemSys.rd_u64(scratch + 16u64)
+        gio_rd_u64(scratch + 16u64)
     } else {
         0u64
     }
@@ -737,7 +741,7 @@ priv fn std_marshal_unmarshal_interface(
             let _ = std_inner_release_by_base(mut state, base)
             return E_POINTER
         }
-        port_guest_mem.GuestMemSys.wr_u64(ppv_va, unmarshaled)
+        gio_wr_u64(ppv_va, unmarshaled)
     }
     let _ = std_inner_release_by_base(mut state, base)
     uhr
@@ -747,7 +751,7 @@ priv fn std_marshal_release_data(
     mut state: CombaseCState,
     this_va: u64,
     p_stm: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     let .Some(base) = std_base(this_va, SLOT_MARSHAL) else { return E_INVALIDARG }
     if std_inner_add_ref_by_base(mut state, base) == 0u32 { return E_INVALIDARG }
     if p_stm == 0u64 {
@@ -774,7 +778,8 @@ priv fn std_marshal_release_data(
 // --- IClientSecurity (slot 2) ---
 
 priv fn std_cs_query_blanket(state: CombaseCState, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, CombaseCHost
+    port_guest_mem.GuestMemSys, CombaseCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(base) = std_base(a.rcx, SLOT_CLIENT_SEC) else { return E_INVALIDARG }
     if !state.live_std_ids.contains(base) { return E_INVALIDARG }
@@ -796,13 +801,13 @@ priv fn std_cs_query_blanket(state: CombaseCState, a: Win64Args) -> i32 needs {
     {
         return E_POINTER
     }
-    if p_authn != 0u64 { port_guest_mem.GuestMemSys.wr_u32(p_authn, 10u32) }
-    if p_authz != 0u64 { port_guest_mem.GuestMemSys.wr_u32(p_authz, 0u32) }
-    if p_princ != 0u64 { port_guest_mem.GuestMemSys.wr_u64(p_princ, 0u64) }
-    if p_level != 0u64 { port_guest_mem.GuestMemSys.wr_u32(p_level, 0u32) }
-    if p_imp != 0u64 { port_guest_mem.GuestMemSys.wr_u32(p_imp, 0u32) }
-    if p_info != 0u64 { port_guest_mem.GuestMemSys.wr_u64(p_info, 0u64) }
-    if p_caps != 0u64 { port_guest_mem.GuestMemSys.wr_u32(p_caps, 0u32) }
+    if p_authn != 0u64 { gio_wr_u32(p_authn, 10u32) }
+    if p_authz != 0u64 { gio_wr_u32(p_authz, 0u32) }
+    if p_princ != 0u64 { gio_wr_u64(p_princ, 0u64) }
+    if p_level != 0u64 { gio_wr_u32(p_level, 0u32) }
+    if p_imp != 0u64 { gio_wr_u32(p_imp, 0u32) }
+    if p_info != 0u64 { gio_wr_u64(p_info, 0u64) }
+    if p_caps != 0u64 { gio_wr_u32(p_caps, 0u32) }
     E_NOINTERFACE
 }
 
@@ -810,7 +815,7 @@ priv fn dispatch_std_id_vtable(
     mut state: CombaseCState,
     rel: u64,
     a: Win64Args,
-) -> CombaseCOutcome needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> CombaseCOutcome needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     match rel {
         // IProxyManager (slot 0, 0..8)
         0u64 => res_i32(std_outer_qi(mut state, a.rcx, 0u64, a.rdx, a.r8))
@@ -857,7 +862,7 @@ priv fn dispatch_std_id_vtable(
             if a.u32(3u64) > MSHCTX_CROSSCTX || a.arg(4u64) != 0u64 || (a.u32(5u64) & INVALID_MSHLFLAGS_MASK) != 0u32 {
                 return res_i32(E_INVALIDARG)
             }
-            port_guest_mem.GuestMemSys.wr_u32(p_size, STD_OBJREF_SIZE)
+            gio_wr_u32(p_size, STD_OBJREF_SIZE)
             res_i32(S_OK)
         }
         13u64 => {
@@ -977,7 +982,7 @@ pub fn internal_create_identity_handler(
     punk_outer: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if clear_guest_ptr(ppv_va).is_err() { return E_POINTER }
     let out_gen = CombaseCHost.span_generation(ppv_va, 8u64)
     let .Ok(iid) = read_guest_guid(riid_va) else { return E_POINTER }

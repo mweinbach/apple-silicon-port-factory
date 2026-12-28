@@ -16,20 +16,20 @@ priv fn proxy_base_object(
     index: u32,
     name: str,
     self_va: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     if CombaseCHost.rpc_registered_proxy_connected(outer_va).is_some()
         || !readable_range(outer_va, 40u64)
     {
         return .None
     }
-    let table_va = port_guest_mem.GuestMemSys.rd_u64(outer_va)
+    let table_va = gio_rd_u64(outer_va)
     let .Some(needed) = checked_mul64(index.to_u64() + 1u64, 8u64) else { return .None }
     if table_va == 0u64 || !readable_range(table_va, needed) { return .None }
-    let target = port_guest_mem.GuestMemSys.rd_u64(table_va + index.to_u64() * 8u64)
+    let target = gio_rd_u64(table_va + index.to_u64() * 8u64)
     if target != self_va && CombaseCHost.rpc_builtin_thunk(COMBASE_DLL, name) != .Some(target) {
         return .None
     }
-    let base = port_guest_mem.GuestMemSys.rd_u64(outer_va + 32u64)
+    let base = gio_rd_u64(outer_va + 32u64)
     if base != 0u64 && base != outer_va { .Some(base) } else { .None }
 }
 
@@ -60,7 +60,7 @@ pub fn ndr_proxy_forwarding_fn(
     name: str,
     self_va: u64,
     a: Win64Args,
-) -> i64 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+) -> i64 needs { port_guest_mem.GuestMemSys, CombaseCHost, win32_rt_base.GuestIo } {
     let .Some(base) = proxy_base_object(a.rcx, index, name, self_va) else {
         return proxy_bad_stub_result()
     }

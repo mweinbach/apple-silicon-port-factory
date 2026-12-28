@@ -115,7 +115,7 @@ priv fn channel_drain_buffers(
 
 priv fn channel_release(
     mut state: CombaseBState, id: u64
-) needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     let .Some(c) = state.channels.remove(id) else { return }
     if c.refs <= 1u32 {
         let stub = c.stub_buf_va
@@ -149,7 +149,7 @@ priv fn channel_set_disconnected(mut state: CombaseBState, id: u64) {
 
 priv fn ctx_channel_create(
     mut state: CombaseBState, channel_id: u64
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if state.ctx_channels.len() >= MAX_CTX_CHANNELS || !ensure_vtables(mut state) {
         return .Err(E_OUTOFMEMORY)
     }
@@ -162,7 +162,7 @@ priv fn ctx_channel_create(
 
 priv fn ctx_channel_release(
     mut state: CombaseBState, ptr: u64
-) -> u32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     let .Some(e) = state.ctx_channels.lookup(ptr) else { return 0u32 }
     if e.com_refs == std.u32.MAX { return std.u32.MAX }
     if e.com_refs <= 1u32 {
@@ -186,7 +186,7 @@ priv fn ctx_channel_release(
 
 priv fn ctx_channel_get_buffer(
     mut state: CombaseBState, ch_va: u64, p_msg: u64, riid_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     let .Some(ce) = state.ctx_channels.lookup(ch_va) else { return E_INVALIDARG }
     if ce.com_refs == 0u32 { return E_INVALIDARG }
     let ch_id = ce.channel_id
@@ -196,8 +196,8 @@ priv fn ctx_channel_get_buffer(
     if ctx_read_guid_checked(state, riid_va).is_none() { return E_INVALIDARG }
     let .Some(ch) = state.channels.get_view(ch_id) else { return RPC_E_DISCONNECTED }
     if ch.disconnected { return RPC_E_DISCONNECTED }
-    let existing_call = port_guest_mem.GuestMemSys.rd_u64(p_msg)
-    let size = port_guest_mem.GuestMemSys.rd_u32(p_msg + 24u64).to_u64()
+    let existing_call = gio_rd_u64(p_msg)
+    let size = gio_rd_u32(p_msg + 24u64).to_u64()
     if size > MAX_CTX_CHANNEL_BUFFER { return E_OUTOFMEMORY }
     let need_client_call = if existing_call != 0u64 {
         match ctx_call_get_active(state, existing_call) {
@@ -285,15 +285,15 @@ priv fn ctx_channel_get_buffer(
     if new_call_tok != 0u64 { let _ = cc.client_calls.insert(new_call_tok) }
     state.channels.insert(ch_id, move cc)
 
-    if new_call_tok != 0u64 { port_guest_mem.GuestMemSys.wr_u64(p_msg, new_call_tok) }
-    port_guest_mem.GuestMemSys.wr_u32(p_msg + 8u64, NDR_LOCAL_DATA_REPRESENTATION)
-    port_guest_mem.GuestMemSys.wr_u64(p_msg + 16u64, buf)
+    if new_call_tok != 0u64 { gio_wr_u64(p_msg, new_call_tok) }
+    gio_wr_u32(p_msg + 8u64, NDR_LOCAL_DATA_REPRESENTATION)
+    gio_wr_u64(p_msg + 16u64, buf)
     S_OK
 }
 
 priv fn active_server_call_enter(
     mut state: CombaseBState, tok: u64, p_msg: u64
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     let tid = current_tid()
     let stack = state.active_server_calls.remove(tid) ?? Vec.new()
     if stack.len() >= MAX_ACTIVE_SERVER_CALLS {
@@ -307,17 +307,17 @@ priv fn active_server_call_enter(
         let _ = active_server_call_finish(mut state, tok, p_msg, 0u64, false)
         return .Err(E_POINTER)
     }
-    port_guest_mem.GuestMemSys.wr_u64(p_msg, tok)
+    gio_wr_u64(p_msg, tok)
     .Ok(())
 }
 
 priv fn active_server_call_finish(
     mut state: CombaseBState, tok: u64, p_msg: u64, saved_res1: u64, restore_msg: bool
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     let res: Result<(), i32> = .Ok(())
     if restore_msg {
         if wire_check(state, p_msg, RPC_OLE_MSG_SIZE, true).is_ok() {
-            port_guest_mem.GuestMemSys.wr_u64(p_msg, saved_res1)
+            gio_wr_u64(p_msg, saved_res1)
         } else {
             res = .Err(E_POINTER)
         }
@@ -340,7 +340,7 @@ priv fn active_server_call_finish(
 
 priv fn ctx_channel_send_receive(
     mut state: CombaseBState, ch_va: u64, p_msg: u64, p_status: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     let .Some(ce) = state.ctx_channels.lookup(ch_va) else { return E_INVALIDARG }
     if ce.com_refs == 0u32 { return E_INVALIDARG }
     let ch_id = ce.channel_id
@@ -350,9 +350,9 @@ priv fn ctx_channel_send_receive(
     if p_msg == 0u64 || wire_check(state, p_msg, RPC_OLE_MSG_SIZE, true).is_err() {
         return E_INVALIDARG
     }
-    let saved_res1 = port_guest_mem.GuestMemSys.rd_u64(p_msg)
-    let cb_buf = port_guest_mem.GuestMemSys.rd_u32(p_msg + 24u64).to_u64()
-    let i_method = port_guest_mem.GuestMemSys.rd_u32(p_msg + 28u64) & 0x7FFFu32
+    let saved_res1 = gio_rd_u64(p_msg)
+    let cb_buf = gio_rd_u32(p_msg + 24u64).to_u64()
+    let i_method = gio_rd_u32(p_msg + 28u64) & 0x7FFFu32
     if cb_buf > MAX_CTX_CHANNEL_BUFFER { return E_INVALIDARG }
     if saved_res1 != 0u64 {
         match ctx_call_get_active(state, saved_res1) {
@@ -505,15 +505,15 @@ priv fn ctx_channel_send_receive(
 
 priv fn ctx_channel_free_buffer(
     mut state: CombaseBState, ch_va: u64, p_msg: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     let .Some(ce) = state.ctx_channels.lookup(ch_va) else { return E_INVALIDARG }
     if ce.com_refs == 0u32 { return E_INVALIDARG }
     let ch_id = ce.channel_id
     if p_msg == 0u64 || wire_check(state, p_msg, RPC_OLE_MSG_SIZE, true).is_err() {
         return E_INVALIDARG
     }
-    let buf = port_guest_mem.GuestMemSys.rd_u64(p_msg + 16u64)
-    let call_tok = port_guest_mem.GuestMemSys.rd_u64(p_msg)
+    let buf = gio_rd_u64(p_msg + 16u64)
+    let call_tok = gio_rd_u64(p_msg)
     let removed_sz: Option<u64> = .None
     let retired_call = false
     if state.channels.remove(ch_id) is .Some(c) {
@@ -528,9 +528,9 @@ priv fn ctx_channel_free_buffer(
         }
         state.channels.insert(ch_id, move c)
     }
-    port_guest_mem.GuestMemSys.wr_u64(p_msg + 16u64, 0u64)
-    port_guest_mem.GuestMemSys.wr_u32(p_msg + 24u64, 0u32)
-    if retired_call { port_guest_mem.GuestMemSys.wr_u64(p_msg, 0u64) }
+    gio_wr_u64(p_msg + 16u64, 0u64)
+    gio_wr_u32(p_msg + 24u64, 0u32)
+    if retired_call { gio_wr_u64(p_msg, 0u64) }
     if retired_call { ctx_call_retire(mut state, call_tok) }
     if removed_sz is .Some(sz) {
         state.global_chnl_buf_bytes = sat_sub64(state.global_chnl_buf_bytes, sz)
@@ -541,7 +541,7 @@ priv fn ctx_channel_free_buffer(
 
 priv fn ctx_channel_dispatch(
     mut state: CombaseBState, slot: u64, a: Win64Args
-) -> CombaseBOutcome needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> CombaseBOutcome needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     let ptr = a.rcx
     match slot {
         0u64 => {
@@ -670,7 +670,7 @@ priv fn wrapper_pin_live(mut state: CombaseBState, ptr: u64) -> Result<(), i32> 
 
 priv fn wrapper_unpin_live(
     mut state: CombaseBState, ptr: u64
-) needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     if state.wrappers.remove(ptr) is .Some(e) {
         e.pins = sat_sub32(e.pins, 1u32)
         state.wrappers.insert(ptr, move e)
@@ -712,7 +712,7 @@ priv fn wrapper_note_add_ref(mut state: CombaseBState, ptr: u64) needs { Combase
 
 priv fn wrapper_disconnect_internal(
     mut state: CombaseBState, ptr: u64
-) needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     let .Some(e) = state.wrappers.remove(ptr) else { return }
     if e.disconnected {
         state.wrappers.insert(ptr, move e)
@@ -743,7 +743,7 @@ priv fn wrapper_disconnect_internal(
 
 priv fn wrapper_release(
     mut state: CombaseBState, ptr: u64
-) -> u32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     let .Some(e) = state.wrappers.remove(ptr) else { return 0u32 }
     if e.com_refs == std.u32.MAX {
         state.wrappers.insert(ptr, move e)
@@ -807,7 +807,7 @@ priv fn wrapper_release(
 
 priv fn wrapper_deactivate_pinned(
     mut state: CombaseBState, ptr: u64
-) -> bool needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     let .Some(e) = state.wrappers.remove(ptr) else { return false }
     if e.disconnected || e.deactivated {
         state.wrappers.insert(ptr, move e)
@@ -837,7 +837,7 @@ priv fn wrapper_deactivate_pinned(
 
 priv fn wrapper_rollback_reactivate(
     mut state: CombaseBState, held_unk: u64, stubs: [u64]
-) needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     let empty: [u64; 0] = []
     for i in 0u64..stubs.len() {
         let _ = com_call_raw(mut state, stubs[i], 4u64, empty)
@@ -848,7 +848,7 @@ priv fn wrapper_rollback_reactivate(
 
 priv fn wrapper_prepare_reactivate(
     mut state: CombaseBState, ptr: u64, canon_va: u64
-) -> Result<(u64, Vec<u64>), i32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> Result<(u64, Vec<u64>), i32> needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     let held_unk = match com_retain(mut state, canon_va) {
         .Ok(p) => p
         .Err(hr) => return .Err(hr)
@@ -944,7 +944,7 @@ priv fn is_wrapper_impl_interface(iid: Guid) -> bool {
 
 priv fn find_or_create_wrapper(
     mut state: CombaseBState, canon_va: u64, server_ctx: CtxTarget, apt: ApartmentId
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     let sctx_ptr = ctx_target_ptr(server_ctx)
     let key = WrapperKey { canonical: canon_va, server_ctx: sctx_ptr }
     if state.wrapper_by_key.lookup(key) is .Some(b) {
@@ -1026,7 +1026,7 @@ priv fn find_or_create_wrapper(
 
 priv fn wrapper_create_iface_proxy(
     mut state: CombaseBState, w_ptr: u64, iid: Guid, server_iface: u64, expected_epoch: u64
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     if state.wrappers.get_view(w_ptr) is .Some(e) {
         if e.disconnected || e.deactivated || e.server_epoch != expected_epoch {
             return .Err(RPC_E_DISCONNECTED)
@@ -1065,8 +1065,8 @@ priv fn wrapper_create_iface_proxy(
     let _ = guest_write_guid(sc, iid)
     let p_args: [u64; 4] = [w_ptr, sc, sc + 16u64, sc + 24u64]
     let p_res = com_call_hr(mut state, psfb_va, 3u64, p_args)
-    let proxy_buf_va = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
-    let proxy_iface_va = port_guest_mem.GuestMemSys.rd_u64(sc + 24u64)
+    let proxy_buf_va = gio_rd_u64(sc + 16u64)
+    let proxy_iface_va = gio_rd_u64(sc + 24u64)
     let hr_p = match p_res {
         .Ok(h) => h
         .Err(h) => { free_scratch(mut state, sc); com_release(mut state, psfb_va); return .Err(h) }
@@ -1085,7 +1085,7 @@ priv fn wrapper_create_iface_proxy(
     }
     let s_args: [u64; 3] = [sc, server_iface, sc + 32u64]
     let s_res = com_call_hr(mut state, psfb_va, 4u64, s_args)
-    let stub_buf_va = port_guest_mem.GuestMemSys.rd_u64(sc + 32u64)
+    let stub_buf_va = gio_rd_u64(sc + 32u64)
     free_scratch(mut state, sc)
     com_release(mut state, psfb_va)
     let hr_s = match s_res {
@@ -1181,7 +1181,7 @@ priv fn wrapper_create_iface_proxy(
 
 priv fn cleanup_unused_proxy(
     mut state: CombaseBState, proxy_buf_va: u64, proxy_iface_va: u64, ch_id: u64
-) needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     let empty: [u64; 0] = []
     channel_set_disconnected(mut state, ch_id)
     let s = channel_take_stub(mut state, ch_id)
@@ -1194,7 +1194,7 @@ priv fn cleanup_unused_proxy(
 
 priv fn std_wrapper_qi(
     mut state: CombaseBState, ptr: u64, riid_va: u64, ppv_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     if ctx_clear_out_ptr(state, ppv_va).is_err() { return E_POINTER }
     if !wrapper_is_live(state, ptr) { return E_INVALIDARG }
     let .Some(iid) = ctx_read_guid_checked(state, riid_va) else { return E_INVALIDARG }
@@ -1259,7 +1259,7 @@ priv fn std_wrapper_qi(
 
 priv fn std_wrapper_dispatch(
     mut state: CombaseBState, slot: u64, a: Win64Args
-) -> CombaseBOutcome needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> CombaseBOutcome needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     let ptr = a.rcx
     match slot {
         0u64 => res_i32(std_wrapper_qi(mut state, ptr, a.rdx, a.r8))
@@ -1293,7 +1293,7 @@ priv fn std_wrapper_dispatch(
 
 priv fn resolve_std_object_context(
     mut state: CombaseBState, p_ctx: u64, def_tok: u64
-) -> Result<CtxTarget, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> Result<CtxTarget, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     if p_ctx == def_tok {
         if ctx_target_acquire(mut state, .Default(def_tok)) is .Err(hr) { return .Err(hr) }
         return .Ok(.Default(def_tok))
@@ -1321,7 +1321,7 @@ priv fn resolve_std_object_context(
 /// `HRESULT WINAPI CoCreateObjectInContext(IUnknown *pUnk, IObjContext *pCtx, REFIID riid, void **ppv)`.
 pub fn co_create_object_in_context(
     mut state: CombaseBState, p_unk: u64, p_ctx: u64, riid_va: u64, ppv_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     if ctx_clear_out_ptr(state, ppv_va).is_err() { return E_POINTER }
     let .Some(iid) = ctx_read_guid_checked(state, riid_va) else { return E_INVALIDARG }
     if p_unk == 0u64 || p_ctx == 0u64

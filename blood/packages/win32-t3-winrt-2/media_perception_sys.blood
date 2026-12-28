@@ -38,7 +38,7 @@ pub fn media_dev_try_get_factory(
     class_name: str,
     riid: Guid,
     out_va: u64,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     if class_name != CLASS_MEDIA_DEVICE { return .None }
     let .Some((id, va)) = alloc_com_obj(
         mut st,
@@ -60,7 +60,7 @@ priv fn dispatch_media_dev(
     obj_id: u32,
     m: u16,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     match m {
         6u16 => .Some(write_hstring_out(mut st, a.rdx, AQS_AUDIO_CAPTURE))
         7u16 => .Some(write_hstring_out(mut st, a.rdx, AQS_AUDIO_RENDER))
@@ -104,7 +104,7 @@ priv fn dispatch_media_dev(
 // SystemMediaTransportControls
 // ---------------------------------------------------------------------------
 
-priv fn create_music_props(mut st: Win32T3Winrt2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn create_music_props(mut st: Win32T3Winrt2State) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((id, va)) = alloc_com_obj(
         mut st,
         OBJ_MUSIC_PROPS,
@@ -131,7 +131,7 @@ priv fn create_title_sub_props(
     mut st: Win32T3Winrt2State,
     iid: Guid,
     class_name: str,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((id, va)) = alloc_com_obj(
         mut st,
         OBJ_TITLE_SUB_PROPS,
@@ -152,7 +152,7 @@ priv fn create_title_sub_props(
     va
 }
 
-pub fn create_smtc(mut st: Win32T3Winrt2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn create_smtc_io(mut st: Win32T3Winrt2State) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let music = create_music_props(mut st)
     let video = create_title_sub_props(mut st, IID_IVIDEO_DISPLAY_PROPS, "Windows.Media.VideoDisplayProperties")
     let image = create_title_sub_props(mut st, IID_IIMAGE_DISPLAY_PROPS, "Windows.Media.ImageDisplayProperties")
@@ -204,12 +204,19 @@ pub fn create_smtc(mut st: Win32T3Winrt2State) -> u64 needs { port_guest_mem.Gue
     sva
 }
 
+/// Legacy `GuestIo.Direct` wrapper for `create_smtc_io`.
+pub fn create_smtc(mut st: Win32T3Winrt2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        create_smtc_io(mut st)
+    }
+}
+
 pub fn smtc_try_get_factory(
     mut st: Win32T3Winrt2State,
     class_name: str,
     riid: Guid,
     out_va: u64,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     if class_name != CLASS_SMTC { return .None }
     let .Some((_, va)) = alloc_com_obj(
         mut st,
@@ -230,7 +237,7 @@ priv fn dispatch_smtc1(
     obj_id: u32,
     m: u16,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     if m >= 10u16 && m <= 31u16 {
         let fidx = ((m - 10u16) / 2u16).to_u64()
         let is_put = ((m - 10u16) % 2u16) == 1u16
@@ -297,7 +304,7 @@ priv fn dispatch_smtc2(
     obj_id: u32,
     m: u16,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     match m {
         6u16 => {
             if !accessible_bytes(a.rdx, 4u64, true) { return .Some(ret_i32(E_POINTER)) }
@@ -392,7 +399,7 @@ priv fn dispatch_smtc_updater(
     obj_id: u32,
     m: u16,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     match m {
         6u16 => {
             if !accessible_bytes(a.rdx, 4u64, true) { return .Some(ret_i32(E_POINTER)) }
@@ -485,7 +492,7 @@ priv fn dispatch_smtc_updater(
 // Perception stub
 // ---------------------------------------------------------------------------
 
-priv fn create_spatial_denied_async(mut st: Win32T3Winrt2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn create_spatial_denied_async(mut st: Win32T3Winrt2State) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     create_completed_async_u32(
         mut st,
         IID_IASYNC_SPATIAL_ACCESS,
@@ -502,7 +509,7 @@ pub fn perception_try_get_factory(
     class_name: str,
     riid: Guid,
     out_va: u64,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     if class_name == CLASS_ANCHOR_EXPORTER {
         if st.fac_anchor == 0u64 {
             let .Some((_, va)) = alloc_com_obj(
@@ -586,7 +593,7 @@ priv fn sysid_create_info(
     mut st: Win32T3Winrt2State,
     salt: str,
     out_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(out_va, 8u64, true) { return ret_i32(E_INVALIDARG) }
     wr_u64(out_va, 0u64)
     let id_bytes = deterministic_system_id_bytes(salt)
@@ -617,7 +624,7 @@ pub fn sysid_try_get_factory(
     class_name: str,
     riid: Guid,
     out_va: u64,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     if class_name != CLASS_SYSTEM_ID { return .None }
     let .Some((_, va)) = alloc_com_obj(
         mut st,
@@ -638,7 +645,7 @@ pub fn smbios_try_get_factory(
     class_name: str,
     riid: Guid,
     out_va: u64,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     if class_name != CLASS_SMBIOS_INFO { return .None }
     let .Some((_, va)) = alloc_com_obj(
         mut st,
@@ -665,7 +672,7 @@ pub fn dispatch_media_perc_sys_com(
     iface_id: u16,
     m: u16,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     match iface_id {
         77u16 => dispatch_media_dev(mut st, obj_id, m, a)
         78u16 => dispatch_smtc1(mut st, obj_id, m, a)
@@ -753,14 +760,14 @@ pub fn dispatch_media_perc_sys_com(
             wr_u64(a.r9, 0u64)
             if a.rdx == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
             let .Some(iid) = read_checked_guid(a.r8) else { return .Some(ret_i32(E_POINTER)) }
-            let smtc = create_smtc(mut st)
+            let smtc = create_smtc_io(mut st)
             if smtc == 0u64 { return .Some(ret_i32(E_OUTOFMEMORY)) }
             .Some(ret_i32(qi_new_obj(mut st, smtc, iid, a.r9)))
         }
         85u16 => {
             if m != 6u16 { return .None }
             if !accessible_bytes(a.rdx, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
-            let smtc = create_smtc(mut st)
+            let smtc = create_smtc_io(mut st)
             if smtc == 0u64 { return .Some(ret_i32(E_OUTOFMEMORY)) }
             wr_u64(a.rdx, smtc)
             .Some(ret_i32(S_OK))

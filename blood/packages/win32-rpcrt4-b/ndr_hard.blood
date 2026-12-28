@@ -26,7 +26,7 @@ priv struct HardInput {
     end: u64
 }
 
-priv fn hard_check_members(st: Rpcrt4BState, l: HardLayout, stub: u64, format: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn hard_check_members(st: Rpcrt4BState, l: HardLayout, stub: u64, format: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let at = 16u64
     let native = 0u64
     let copied = 0u64
@@ -89,7 +89,7 @@ priv fn hard_check_members(st: Rpcrt4BState, l: HardLayout, stub: u64, format: u
     .Err(RPC_BAD_STUB_DATA)
 }
 
-priv fn hard_parse(st: Rpcrt4BState, stub: u64, format: u64) -> Result<HardLayout, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn hard_parse(st: Rpcrt4BState, stub: u64, format: u64) -> Result<HardLayout, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let fc = ndr_rd_u8(st, format, 0u64)?
     let mask = ndr_rd_u8(st, format, 1u64)?
     if fc != 0xB1u8 || (mask != 0u8 && mask != 1u8 && mask != 3u8 && mask != 7u8) {
@@ -150,7 +150,7 @@ priv fn hard_parse(st: Rpcrt4BState, stub: u64, format: u64) -> Result<HardLayou
     .Ok(l)
 }
 
-priv fn hard_outgoing(st: Rpcrt4BState, l: HardLayout, memory: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn hard_outgoing(st: Rpcrt4BState, l: HardLayout, memory: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     ndr_access(st, memory, l.memory, false)?
     if l.enumeration is .Some(at) {
         if ndr_rd_u32(st, memory, at)? > 0x7FFFu32 {
@@ -160,7 +160,7 @@ priv fn hard_outgoing(st: Rpcrt4BState, l: HardLayout, memory: u64) -> Result<()
     .Ok(())
 }
 
-priv fn hard_incoming(mut st: Rpcrt4BState, l: HardLayout, stub: u64) -> Result<HardInput, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn hard_incoming(mut st: Rpcrt4BState, l: HardLayout, stub: u64) -> Result<HardInput, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let range = ndr_window(st, stub, l.align, l.copy, false)?
     if l.enumeration is .Some(at) {
         if ndr_rd_u16(st, range.aligned, at)? > 0x7FFFu16 {
@@ -183,11 +183,11 @@ priv fn hard_incoming(mut st: Rpcrt4BState, l: HardLayout, stub: u64) -> Result<
     .Ok(HardInput { layout: l, start: range.aligned, body: range.next, end: end })
 }
 
-priv fn ndr_hard_output_size(st: Rpcrt4BState, stub: u64, format: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr_hard_output_size(st: Rpcrt4BState, stub: u64, format: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     .Ok(hard_parse(st, stub, format)?.memory)
 }
 
-priv fn ndr_hard_buffer_size(mut st: Rpcrt4BState, stub: u64, memory: u64, format: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr_hard_buffer_size(mut st: Rpcrt4BState, stub: u64, memory: u64, format: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     ndr_access(st, stub, STUB_LENGTH + 4u64, true)?
     let l = hard_parse(st, stub, format)?
     hard_outgoing(st, l, memory)?
@@ -210,7 +210,7 @@ priv fn ndr_hard_buffer_size(mut st: Rpcrt4BState, stub: u64, memory: u64, forma
     .Ok(())
 }
 
-priv fn ndr_hard_memory_size(mut st: Rpcrt4BState, stub: u64, format: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr_hard_memory_size(mut st: Rpcrt4BState, stub: u64, format: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     ndr_access(st, stub, STUB_MEMORY_SIZE + 4u64, true)?
     let l = hard_parse(st, stub, format)?
     let input = hard_incoming(mut st, l, stub)?
@@ -221,7 +221,7 @@ priv fn ndr_hard_memory_size(mut st: Rpcrt4BState, stub: u64, format: u64) -> Re
     .Ok(bytes)
 }
 
-priv fn ndr_hard_marshal(mut st: Rpcrt4BState, stub: u64, memory: u64, format: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr_hard_marshal(mut st: Rpcrt4BState, stub: u64, memory: u64, format: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     ndr_access(st, stub, STUB_BUFFER + 8u64, true)?
     let l = hard_parse(st, stub, format)?
     hard_outgoing(st, l, memory)?
@@ -280,7 +280,7 @@ priv fn ndr_hard_marshal(mut st: Rpcrt4BState, stub: u64, memory: u64, format: u
     .Ok(0u64)
 }
 
-priv fn ndr_hard_unmarshal(mut st: Rpcrt4BState, stub: u64, slot: u64, format: u64, force: bool) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr_hard_unmarshal(mut st: Rpcrt4BState, stub: u64, slot: u64, format: u64, force: bool) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     ndr_access(st, stub, STUB_BUFFER + 8u64, true)?
     ndr_access(st, slot, 8u64, true)?
     let l = hard_parse(st, stub, format)?
@@ -369,7 +369,7 @@ priv fn ndr_hard_unmarshal(mut st: Rpcrt4BState, stub: u64, slot: u64, format: u
     .Ok(0u64)
 }
 
-priv fn ndr_hard_free(st: Rpcrt4BState, stub: u64, memory: u64, format: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr_hard_free(st: Rpcrt4BState, stub: u64, memory: u64, format: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let l = hard_parse(st, stub, format)?
     if l.has_tail {
         ndr_access(st, memory, l.memory, false)?

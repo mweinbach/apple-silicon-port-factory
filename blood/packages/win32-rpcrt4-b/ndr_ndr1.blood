@@ -42,7 +42,7 @@ priv fn ndr1_float_swap(drep: u32) -> Result<bool, i32> {
     ndr1_int_swap(drep)
 }
 
-priv fn ndr1_copy(st: Rpcrt4BState, target: u64, source: u64, size: u32) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr1_copy(st: Rpcrt4BState, target: u64, source: u64, size: u32) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let len = size.to_u64()
     if len == 0u64 {
         return .Ok(())
@@ -54,7 +54,7 @@ priv fn ndr1_copy(st: Rpcrt4BState, target: u64, source: u64, size: u32) -> Resu
     .Ok(())
 }
 
-priv fn ndr1_wchar_strlen(st: Rpcrt4BState, source: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr1_wchar_strlen(st: Rpcrt4BState, source: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if source == 0u64 {
         return .Err(RPC_BAD_STUB_DATA)
     }
@@ -70,7 +70,7 @@ priv fn ndr1_wchar_strlen(st: Rpcrt4BState, source: u64) -> Result<u64, i32> nee
     .Err(RPC_BAD_STUB_DATA)
 }
 
-priv fn ndr1_wchar_strcpy(st: Rpcrt4BState, target: u64, source: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr1_wchar_strcpy(st: Rpcrt4BState, target: u64, source: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let units = ndr1_wchar_strlen(st, source)?
     let bytes = ndr_mul64(units + 1u64, 2u64)?
     if !accessible(st, target, bytes, true) {
@@ -80,14 +80,14 @@ priv fn ndr1_wchar_strcpy(st: Rpcrt4BState, target: u64, source: u64) -> Result<
     .Ok(())
 }
 
-priv fn ndr1_read_cursor(st: Rpcrt4BState, msg: u64) -> Result<(u32, u64), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr1_read_cursor(st: Rpcrt4BState, msg: u64) -> Result<(u32, u64), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     ndr_access(st, msg, 28u64, true)?
     let drep = ndr_rd_u32(st, msg, 8u64)?
     let buffer = ndr_rd_u64(st, msg, 16u64)?
     .Ok((drep, buffer))
 }
 
-priv fn ndr1_align_check(st: Rpcrt4BState, cursor: u64, align: u64, bytes: u64) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr1_align_check(st: Rpcrt4BState, cursor: u64, align: u64, bytes: u64) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let aligned = ndr_next_mult(cursor, align)?
     let next = ndr_add64(aligned, bytes)?
     if bytes > 0u64 && !accessible(st, aligned, bytes, false) {
@@ -96,7 +96,7 @@ priv fn ndr1_align_check(st: Rpcrt4BState, cursor: u64, align: u64, bytes: u64) 
     .Ok((aligned, next))
 }
 
-priv fn ndr1_char_from_ndr(st: Rpcrt4BState, msg: u64, target: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr1_char_from_ndr(st: Rpcrt4BState, msg: u64, target: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let (drep, cursor) = ndr1_read_cursor(st, msg)?
     ndr1_check_char(drep)?
     let (aligned, next) = ndr1_align_check(st, cursor, 1u64, 1u64)?
@@ -108,7 +108,7 @@ priv fn ndr1_char_from_ndr(st: Rpcrt4BState, msg: u64, target: u64) -> Result<()
     .Ok(())
 }
 
-priv fn ndr1_short_from_ndr_temp(st: Rpcrt4BState, source_slot: u64, target: u64, format: u32) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr1_short_from_ndr_temp(st: Rpcrt4BState, source_slot: u64, target: u64, format: u32) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if !accessible(st, source_slot, 8u64, true) {
         return .Err(RPC_BAD_STUB_DATA)
     }
@@ -124,7 +124,7 @@ priv fn ndr1_short_from_ndr_temp(st: Rpcrt4BState, source_slot: u64, target: u64
     .Ok(())
 }
 
-priv fn ndr1_short_from_ndr(st: Rpcrt4BState, msg: u64, target: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr1_short_from_ndr(st: Rpcrt4BState, msg: u64, target: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let (drep, cursor) = ndr1_read_cursor(st, msg)?
     let swap = ndr1_int_swap(drep)?
     let (aligned, next) = ndr1_align_check(st, cursor, 2u64, 2u64)?
@@ -137,7 +137,7 @@ priv fn ndr1_short_from_ndr(st: Rpcrt4BState, msg: u64, target: u64) -> Result<(
     .Ok(())
 }
 
-priv fn ndr1_long_from_ndr_temp(st: Rpcrt4BState, source_slot: u64, target: u64, format: u32) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr1_long_from_ndr_temp(st: Rpcrt4BState, source_slot: u64, target: u64, format: u32) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if !accessible(st, source_slot, 8u64, true) {
         return .Err(RPC_BAD_STUB_DATA)
     }
@@ -153,7 +153,7 @@ priv fn ndr1_long_from_ndr_temp(st: Rpcrt4BState, source_slot: u64, target: u64,
     .Ok(())
 }
 
-priv fn ndr1_long_from_ndr(st: Rpcrt4BState, msg: u64, target: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr1_long_from_ndr(st: Rpcrt4BState, msg: u64, target: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let (drep, cursor) = ndr1_read_cursor(st, msg)?
     let swap = ndr1_int_swap(drep)?
     let (aligned, next) = ndr1_align_check(st, cursor, 4u64, 4u64)?
@@ -166,7 +166,7 @@ priv fn ndr1_long_from_ndr(st: Rpcrt4BState, msg: u64, target: u64) -> Result<()
     .Ok(())
 }
 
-priv fn ndr1_enum_from_ndr(st: Rpcrt4BState, msg: u64, target: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr1_enum_from_ndr(st: Rpcrt4BState, msg: u64, target: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let (drep, cursor) = ndr1_read_cursor(st, msg)?
     let swap = ndr1_int_swap(drep)?
     let (aligned, next) = ndr1_align_check(st, cursor, 2u64, 2u64)?
@@ -180,7 +180,7 @@ priv fn ndr1_enum_from_ndr(st: Rpcrt4BState, msg: u64, target: u64) -> Result<()
     .Ok(())
 }
 
-priv fn ndr1_float_from_ndr(st: Rpcrt4BState, msg: u64, target: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr1_float_from_ndr(st: Rpcrt4BState, msg: u64, target: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let (drep, cursor) = ndr1_read_cursor(st, msg)?
     let swap = ndr1_float_swap(drep)?
     let (aligned, next) = ndr1_align_check(st, cursor, 4u64, 4u64)?
@@ -193,7 +193,7 @@ priv fn ndr1_float_from_ndr(st: Rpcrt4BState, msg: u64, target: u64) -> Result<(
     .Ok(())
 }
 
-priv fn ndr1_double_from_ndr(st: Rpcrt4BState, msg: u64, target: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr1_double_from_ndr(st: Rpcrt4BState, msg: u64, target: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let (drep, cursor) = ndr1_read_cursor(st, msg)?
     let swap = ndr1_float_swap(drep)?
     let (aligned, next) = ndr1_align_check(st, cursor, 8u64, 8u64)?
@@ -222,7 +222,7 @@ priv fn ndr1_array_window(
     upper: u32,
     elem_size: u64,
     target: u64
-) -> Result<Ndr1ArrWin, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+) -> Result<Ndr1ArrWin, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if lower > upper {
         return .Err(RPC_BAD_STUB_DATA)
     }
@@ -241,7 +241,7 @@ priv fn ndr1_array_window(
     .Ok(Ndr1ArrWin { drep: drep, aligned: aligned, next: next, dest: dest, count: count })
 }
 
-priv fn ndr1_char_array_from_ndr(st: Rpcrt4BState, msg: u64, lower: u32, upper: u32, target: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr1_char_array_from_ndr(st: Rpcrt4BState, msg: u64, lower: u32, upper: u32, target: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let w = ndr1_array_window(st, msg, lower, upper, 1u64, target)?
     ndr1_check_char(w.drep)?
     if w.count > 0u64 {
@@ -251,7 +251,7 @@ priv fn ndr1_char_array_from_ndr(st: Rpcrt4BState, msg: u64, lower: u32, upper: 
     .Ok(())
 }
 
-priv fn ndr1_short_array_from_ndr(st: Rpcrt4BState, msg: u64, lower: u32, upper: u32, target: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr1_short_array_from_ndr(st: Rpcrt4BState, msg: u64, lower: u32, upper: u32, target: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let w = ndr1_array_window(st, msg, lower, upper, 2u64, target)?
     let swap = ndr1_int_swap(w.drep)?
     for i in 0u64..w.count {
@@ -262,7 +262,7 @@ priv fn ndr1_short_array_from_ndr(st: Rpcrt4BState, msg: u64, lower: u32, upper:
     .Ok(())
 }
 
-priv fn ndr1_long_array_from_ndr(st: Rpcrt4BState, msg: u64, lower: u32, upper: u32, target: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr1_long_array_from_ndr(st: Rpcrt4BState, msg: u64, lower: u32, upper: u32, target: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let w = ndr1_array_window(st, msg, lower, upper, 4u64, target)?
     let swap = ndr1_int_swap(w.drep)?
     for i in 0u64..w.count {
@@ -273,7 +273,7 @@ priv fn ndr1_long_array_from_ndr(st: Rpcrt4BState, msg: u64, lower: u32, upper: 
     .Ok(())
 }
 
-priv fn ndr1_float_array_from_ndr(st: Rpcrt4BState, msg: u64, lower: u32, upper: u32, target: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr1_float_array_from_ndr(st: Rpcrt4BState, msg: u64, lower: u32, upper: u32, target: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let w = ndr1_array_window(st, msg, lower, upper, 4u64, target)?
     let swap = ndr1_float_swap(w.drep)?
     for i in 0u64..w.count {
@@ -284,7 +284,7 @@ priv fn ndr1_float_array_from_ndr(st: Rpcrt4BState, msg: u64, lower: u32, upper:
     .Ok(())
 }
 
-priv fn ndr1_double_array_from_ndr(st: Rpcrt4BState, msg: u64, lower: u32, upper: u32, target: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr1_double_array_from_ndr(st: Rpcrt4BState, msg: u64, lower: u32, upper: u32, target: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let w = ndr1_array_window(st, msg, lower, upper, 8u64, target)?
     let swap = ndr1_float_swap(w.drep)?
     for i in 0u64..w.count {

@@ -37,7 +37,7 @@ priv struct DefRecord {
     end: u64
 }
 
-priv fn def_arr_bounds_parse(st: Rpcrt4BState, stub: u64, format: u64, stride: u64) -> Result<DefArrayBounds, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn def_arr_bounds_parse(st: Rpcrt4BState, stub: u64, format: u64, stride: u64) -> Result<DefArrayBounds, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let variance = 4u64 + stride
     if ndr_rd_u32(st, format, variance)? != 0xFFFF_FFFFu32
         || (stride == 6u64 && ndr_rd_u16(st, format, variance + 4u64)? != 0u16)
@@ -81,7 +81,7 @@ priv fn def_arr_bounds_parse(st: Rpcrt4BState, stub: u64, format: u64, stride: u
     .Err(RPC_CANNOT_SUPPORT)
 }
 
-priv fn def_arr_element_off(st: Rpcrt4BState, stub: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn def_arr_element_off(st: Rpcrt4BState, stub: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     match ndr_rd_u8(st, stub, STUB_INCREMENT)? {
         0u8 => .Ok(12u64)
         2u8 => .Ok(16u64)
@@ -89,11 +89,11 @@ priv fn def_arr_element_off(st: Rpcrt4BState, stub: u64) -> Result<u64, i32> nee
     }
 }
 
-priv fn def_arr_embedded(st: Rpcrt4BState, format: u64, at: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn def_arr_embedded(st: Rpcrt4BState, format: u64, at: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     ndr_relative(format, at + 2u64, ndr_rd_i16(st, format, at + 2u64)?)
 }
 
-priv fn ndr_def_present(st: Rpcrt4BState, is_arr: bool, stub: u64, format: u64) -> Result<bool, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr_def_present(st: Rpcrt4BState, is_arr: bool, stub: u64, format: u64) -> Result<bool, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let fc = ndr_rd_u8(st, format, 0u64)?
     if !is_arr && fc == 0x1Au8 {
         return .Ok(ndr_rd_u16(st, format, 6u64)? != 0u16)
@@ -112,7 +112,7 @@ priv fn ndr_def_present(st: Rpcrt4BState, is_arr: bool, stub: u64, format: u64) 
     .Ok(false)
 }
 
-priv fn def_ptr_parse(st: Rpcrt4BState, stub: u64, field: NdrField, description: u64) -> Result<DefPointer, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn def_ptr_parse(st: Rpcrt4BState, stub: u64, field: NdrField, description: u64) -> Result<DefPointer, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let kind = ndr_rd_u8(st, description, 0u64)?
     let flags = ndr_rd_u8(st, description, 1u64)?
     if (kind != 0x12u8 && kind != 0x13u8) || (flags != 0u8 && flags != 8u8) {
@@ -165,7 +165,7 @@ priv fn def_ptr_parse(st: Rpcrt4BState, stub: u64, field: NdrField, description:
     })
 }
 
-priv fn def_parse_struct(st: Rpcrt4BState, stub: u64, format: u64) -> Result<DefRecord, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn def_parse_struct(st: Rpcrt4BState, stub: u64, format: u64) -> Result<DefRecord, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let .Some(offset) = cplx_pointer_table(st, stub, ndr_rd_u16(st, format, 6u64)?)? else {
         return .Err(RPC_CANNOT_SUPPORT)
     }
@@ -196,7 +196,7 @@ priv fn def_parse_struct(st: Rpcrt4BState, stub: u64, format: u64) -> Result<Def
     })
 }
 
-priv fn def_parse_arr_elem_ptr(st: Rpcrt4BState, stub: u64, description: u64) -> Result<DefRecord, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn def_parse_arr_elem_ptr(st: Rpcrt4BState, stub: u64, description: u64) -> Result<DefRecord, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     cplx_independent(st, stub)?
     let field = NdrField { memory: 0u64, wire: 0u64, native: 8u64, bytes: 4u64, fc: FC_POINTER_BYTE }
     let value = def_ptr_parse(st, stub, field, description)?
@@ -216,7 +216,7 @@ priv fn def_parse_arr_elem_ptr(st: Rpcrt4BState, stub: u64, description: u64) ->
     })
 }
 
-priv fn def_parse_array(st: Rpcrt4BState, stub: u64, format: u64) -> Result<DefRecord, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn def_parse_array(st: Rpcrt4BState, stub: u64, format: u64) -> Result<DefRecord, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let at = def_arr_element_off(st, stub)?
     let bounds = def_arr_bounds_parse(st, stub, format, (at - 4u64) / 2u64)?
     let count = bounds.count
@@ -292,14 +292,14 @@ priv fn def_parse_array(st: Rpcrt4BState, stub: u64, format: u64) -> Result<DefR
     .Ok(move rec)
 }
 
-priv fn def_parse(st: Rpcrt4BState, stub: u64, format: u64) -> Result<DefRecord, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn def_parse(st: Rpcrt4BState, stub: u64, format: u64) -> Result<DefRecord, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if ndr_rd_u8(st, format, 0u64)? == 0x21u8 {
         return def_parse_array(st, stub, format)
     }
     def_parse_struct(st, stub, format)
 }
 
-priv fn ndr_def_array_plan(st: Rpcrt4BState, stub: u64, format: u64) -> Result<(NdrComplexPlan, u64, bool), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr_def_array_plan(st: Rpcrt4BState, stub: u64, format: u64) -> Result<(NdrComplexPlan, u64, bool), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let rec = def_parse_array(st, stub, format)?
     let .Some(arr) = rec.array else {
         return .Err(RPC_BAD_STUB_DATA)
@@ -307,7 +307,7 @@ priv fn ndr_def_array_plan(st: Rpcrt4BState, stub: u64, format: u64) -> Result<(
     .Ok((move rec.plan, arr.count, arr.conformant))
 }
 
-priv fn def_locate(st: Rpcrt4BState, move rec: DefRecord, stub: u64, cursor: u64, source: Option<u64>) -> Result<DefRecord, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn def_locate(st: Rpcrt4BState, move rec: DefRecord, stub: u64, cursor: u64, source: Option<u64>) -> Result<DefRecord, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     if rec.array.is_some() {
         ndr_access(st, stub, STUB_OFFSET + 8u64, true)?
     }
@@ -408,7 +408,7 @@ priv fn def_native_size(rec: DefRecord, old: u32) -> Result<u32, i32> {
     .Ok(total)
 }
 
-priv fn def_save_counts(rec: DefRecord, stub: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn def_save_counts(rec: DefRecord, stub: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if rec.array is .Some(arr) {
         raw_wr_u64(stub + STUB_MAX_COUNT, arr.count)
         raw_wr_u32(stub + STUB_OFFSET, 0u32)
@@ -461,7 +461,7 @@ priv fn def_ranges_validate(mut rs: Vec<(u64, u64)>) -> Result<(), i32> {
     .Ok(())
 }
 
-priv fn def_alloc_rollback(mut st: Rpcrt4BState, free_cb: u64, blocks: [(u64, u32)]) needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn def_alloc_rollback(mut st: Rpcrt4BState, free_cb: u64, blocks: [(u64, u32)]) needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let i = blocks.len()
     while i > 0u64 {
         i = i - 1u64
@@ -470,7 +470,7 @@ priv fn def_alloc_rollback(mut st: Rpcrt4BState, free_cb: u64, blocks: [(u64, u3
     }
 }
 
-priv fn def_release(mut st: Rpcrt4BState, move rec_in: DefRecord, stub: u64, memory: u64, clear: bool) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn def_release(mut st: Rpcrt4BState, move rec_in: DefRecord, stub: u64, memory: u64, clear: bool) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let rec = move rec_in
     if rec.plan.native == 0u64 {
         return .Ok(())
@@ -530,13 +530,13 @@ priv fn def_release(mut st: Rpcrt4BState, move rec_in: DefRecord, stub: u64, mem
     .Ok(())
 }
 
-priv fn ndr_def_wire_end(st: Rpcrt4BState, stub: u64, format: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr_def_wire_end(st: Rpcrt4BState, stub: u64, format: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let rec = def_parse(st, stub, format)?
     let cur = ndr_rd_u64(st, stub, STUB_BUFFER)?
     .Ok(def_locate(st, move rec, stub, cur, .None)?.end)
 }
 
-priv fn ndr_def_buffer_size(st: Rpcrt4BState, stub: u64, memory: u64, format: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr_def_buffer_size(st: Rpcrt4BState, stub: u64, memory: u64, format: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     ndr_access(st, stub, STUB_LENGTH + 4u64, true)?
     let rec0 = def_parse(st, stub, format)?
     let cur = ndr_rd_u32(st, stub, STUB_LENGTH)?.to_u64()
@@ -547,7 +547,7 @@ priv fn ndr_def_buffer_size(st: Rpcrt4BState, stub: u64, memory: u64, format: u6
     .Ok(())
 }
 
-priv fn ndr_def_memory_size(st: Rpcrt4BState, stub: u64, format: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr_def_memory_size(st: Rpcrt4BState, stub: u64, format: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     ndr_access(st, stub, STUB_MEMORY_SIZE + 4u64, true)?
     let rec0 = def_parse(st, stub, format)?
     let cur = ndr_rd_u64(st, stub, STUB_BUFFER)?
@@ -559,7 +559,7 @@ priv fn ndr_def_memory_size(st: Rpcrt4BState, stub: u64, format: u64) -> Result<
     .Ok(if rec.array.is_some() { total } else { rec.plan.native.to_u32() })
 }
 
-priv fn ndr_def_marshal(mut st: Rpcrt4BState, stub: u64, memory: u64, format: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr_def_marshal(mut st: Rpcrt4BState, stub: u64, memory: u64, format: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     ndr_access(st, stub, STUB_UNIQUE_COUNT + 2u64, true)?
     let rec0 = def_parse(st, stub, format)?
     let cur = ndr_rd_u64(st, stub, STUB_BUFFER)?
@@ -637,7 +637,7 @@ priv fn def_reserve_block(
     alloc_cb: u64,
     mut blocks: Vec<(u64, u32)>,
     bytes: u64
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let (sz, total) = ndr_allocation_layout(bytes)?
     let addr = ss_alloc_callback(mut st, alloc_cb, total)?
     if addr == 0u64 {
@@ -648,7 +648,7 @@ priv fn def_reserve_block(
     .Ok(addr)
 }
 
-priv fn ndr_def_unmarshal(mut st: Rpcrt4BState, stub: u64, slot: u64, format: u64, force: bool) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr_def_unmarshal(mut st: Rpcrt4BState, stub: u64, slot: u64, format: u64, force: bool) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     ndr_access(st, slot, 8u64, true)?
     let rec0 = def_parse(st, stub, format)?
     let cur = ndr_rd_u64(st, stub, STUB_BUFFER)?
@@ -763,12 +763,12 @@ priv fn ndr_def_unmarshal(mut st: Rpcrt4BState, stub: u64, slot: u64, format: u6
     .Ok(0u64)
 }
 
-priv fn ndr_def_free(mut st: Rpcrt4BState, stub: u64, memory: u64, format: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr_def_free(mut st: Rpcrt4BState, stub: u64, memory: u64, format: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let rec = def_parse(st, stub, format)?
     def_release(mut st, move rec, stub, memory, false)
 }
 
-priv fn ndr_def_clear(mut st: Rpcrt4BState, stub: u64, memory: u64, format: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+priv fn ndr_def_clear(mut st: Rpcrt4BState, stub: u64, memory: u64, format: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost, win32_rt_base.GuestIo } {
     let rec = def_parse(st, stub, format)?
     def_release(mut st, move rec, stub, memory, true)
 }

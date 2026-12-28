@@ -62,11 +62,11 @@ priv const GFN_BUF_CAP: u64 = 0x3100_00C0u64
 priv const GFN_BUF_LEN: u64 = 0x3100_00D0u64
 priv const GFN_LIMIT: u64 = 0x3100_1000u64
 
-priv fn t_inc(sc: u64, off: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn t_inc(sc: u64, off: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     wr_u64(sc + off, rd_u64(sc + off) + 1u64)
 }
 
-priv fn t_make_com(mut st: Win32T3Winrt2State, slots: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_make_com(mut st: Win32T3Winrt2State, slots: [u64]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let vt = state_heap_alloc(mut st, slots.len() * 8u64, false)
     for i in 0u64..slots.len() { wr_u64(vt + i * 8u64, slots[i]) }
     let obj = state_heap_alloc(mut st, 8u64, false)
@@ -74,7 +74,7 @@ priv fn t_make_com(mut st: Win32T3Winrt2State, slots: [u64]) -> u64 needs { port
     obj
 }
 
-priv fn t_init_scratch(mut st: Win32T3Winrt2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_init_scratch(mut st: Win32T3Winrt2State) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let sc = state_heap_alloc(mut st, 1024u64, true)
     let buf = t_make_com(mut st, [GFN_BUF_QI, GFN_ADDREF, GFN_RELEASE, GFN_BUF_ACCESS, 0u64, 0u64, GFN_BUF_CAP, GFN_BUF_LEN])
     wr_u64(sc + TS_MOCK_BUF_OBJ, buf)
@@ -87,7 +87,7 @@ priv fn t_u16_to_i16(v: u16) -> i16 {
     if u >= 32768i32 { (u - 65536i32).to_i16() } else { u.to_i16() }
 }
 
-priv layer MockWinrt2Host(sc: u64): Winrt2Host needs { port_guest_mem.GuestMemSys } {
+priv layer MockWinrt2Host(sc: u64): Winrt2Host needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
     fn is_valid_com_method(addr: u64) -> bool { addr >= GFN_BASE && addr <= GFN_LIMIT }
     fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> {
@@ -222,7 +222,7 @@ priv fn t_call(
     a1: u64,
     a2: u64,
     a3: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     let vtbl = rd_u64(obj)
     let tok = rd_u64(vtbl + slot * 8u64)
     let .Some(r) = dispatch_va_with_host(mut st, tok, Win64Args.from_host_call(obj, a1, a2, a3, 0u64)) else {
@@ -236,7 +236,7 @@ priv fn t_call_u32(
     mut st: Win32T3Winrt2State,
     obj: u64,
     slot: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     let vtbl = rd_u64(obj)
     let tok = rd_u64(vtbl + slot * 8u64)
     let .Some(r) = dispatch_va_with_host(mut st, tok, Win64Args.from_host_call(obj, 0u64, 0u64, 0u64, 0u64)) else {
@@ -251,7 +251,7 @@ priv fn t_call_args(
     obj: u64,
     slot: u64,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     let vtbl = rd_u64(obj)
     let tok = rd_u64(vtbl + slot * 8u64)
     let .Some(r) = dispatch_va_with_host(mut st, tok, a) else {
@@ -261,7 +261,7 @@ priv fn t_call_args(
     low_u32(r).cast_signed()
 }
 
-priv fn t_hs(mut st: Win32T3Winrt2State, s: str) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+priv fn t_hs(mut st: Win32T3Winrt2State, s: str) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     let .Ok(h) = create_hstring(mut st, s) else { assert false; return 0u64 }
     h
 }
@@ -271,7 +271,7 @@ priv fn t_fac(
     dll: str,
     cls: str,
     iid: Guid,
-) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     let out = state_heap_alloc(mut st, 8u64, true)
     let .Some(hr) = try_get_activation_factory(mut st, dll, cls, iid, out) else {
         assert false
@@ -368,7 +368,7 @@ test "winrt2 band constants exports ordinals and registration rules" {
 }
 
 test "winrt2 vtables distinct and destroy is idempotent" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = try Win32T3Winrt2State.new() else { assert false; return }
         assert !st.is_destroyed()
         assert ensure_com_vtables(mut st)
@@ -394,7 +394,7 @@ test "winrt2 vtables distinct and destroy is idempotent" {
 // ---------------------------------------------------------------------------
 
 test "winrt2 appx capability and coremessaging dispatcher queue" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = try Win32T3Winrt2State.new() else { assert false; return }
         defer { st.destroy() }
         let sc = t_init_scratch(mut st)
@@ -467,7 +467,7 @@ test "winrt2 appx capability and coremessaging dispatcher queue" {
 }
 
 test "winrt2 twinapi analytics unhandled error and dtm interop" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = try Win32T3Winrt2State.new() else { assert false; return }
         defer { st.destroy() }
         let sc = t_init_scratch(mut st)
@@ -518,7 +518,7 @@ test "winrt2 twinapi analytics unhandled error and dtm interop" {
 // ---------------------------------------------------------------------------
 
 test "winrt2 bluetooth value classes assigned numbers and radios" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = try Win32T3Winrt2State.new() else { assert false; return }
         defer { st.destroy() }
         provide { Winrt2Host.Unavailable } {
@@ -590,7 +590,7 @@ test "winrt2 bluetooth value classes assigned numbers and radios" {
 }
 
 test "winrt2 usb selectors control packet and descriptor parsing" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = try Win32T3Winrt2State.new() else { assert false; return }
         defer { st.destroy() }
         let sc = t_init_scratch(mut st)
@@ -651,7 +651,7 @@ test "winrt2 usb selectors control packet and descriptor parsing" {
 // ---------------------------------------------------------------------------
 
 test "winrt2 media smtc perception systemid and smbios" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = try Win32T3Winrt2State.new() else { assert false; return }
         defer { st.destroy() }
         let sc = t_init_scratch(mut st)
@@ -750,7 +750,7 @@ test "winrt2 media smtc perception systemid and smbios" {
 // ---------------------------------------------------------------------------
 
 test "winrt2 gaming input gamepad raw controller and 13 arg ffb" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = try Win32T3Winrt2State.new() else { assert false; return }
         defer { st.destroy() }
         let sc = t_init_scratch(mut st)

@@ -34,9 +34,9 @@ priv fn cancel_epoch_get(state: CombaseBState, tid: u64) -> u64 {
 }
 
 /// Clear all pending cancel objects and call-cancellation state on the current thread.
-pub fn cancel_clear_thread(
+pub fn cancel_clear_thread_io(
     mut state: CombaseBState
-) needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     let tid = current_tid()
     let was_blocked = state.cancel_blocked.contains(tid)
     let _ = state.cancel_blocked.insert(tid)
@@ -46,16 +46,25 @@ pub fn cancel_clear_thread(
     }
     CombaseBHost.set_call_cancel_depth(0u32)
     CombaseBHost.set_call_context(0u64)
-    ole_tls_refresh(state)
+    ole_tls_refresh_io(state)
     if !was_blocked {
         let _ = state.cancel_blocked.remove(tid)
+    }
+}
+
+/// Legacy `GuestIo.Direct` wrapper for `cancel_clear_thread_io`.
+pub fn cancel_clear_thread(
+    mut state: CombaseBState
+) needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        cancel_clear_thread_io(mut state)
     }
 }
 
 /// `HRESULT WINAPI CoSetCancelObject(IUnknown *pUnk)`.
 pub fn co_set_cancel_object(
     mut state: CombaseBState, object_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     if CombaseBHost.thread_state_closing() {
         return CO_E_NOTINITIALIZED
     }
@@ -93,7 +102,7 @@ pub fn co_set_cancel_object(
 
 priv fn cancel_query(
     mut state: CombaseBState, raw_tid: u32, iid: Guid
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     let tid = if raw_tid == 0u32 { current_tid() } else { raw_tid.to_u64() }
     let target_va: u64 = 0u64
     let enabled = false
@@ -118,11 +127,11 @@ priv fn cancel_query(
 /// `HRESULT WINAPI CoGetCancelObject(DWORD dwThreadId, REFIID iid, void **ppv)`.
 pub fn co_get_cancel_object(
     mut state: CombaseBState, tid: u32, iid_va: u64, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !is_accessible(out_va, 8u64, true) {
         return E_POINTER
     }
-    port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
+    gio_wr_u64(out_va, 0u64)
     if iid_va == 0u64 || !is_accessible(iid_va, 16u64, false) {
         return E_INVALIDARG
     }
@@ -133,7 +142,7 @@ pub fn co_get_cancel_object(
                 com_release(mut state, result_va)
                 return E_POINTER
             }
-            port_guest_mem.GuestMemSys.wr_u64(out_va, result_va)
+            gio_wr_u64(out_va, result_va)
             S_OK
         }
         .Err(hr) => hr
@@ -143,7 +152,7 @@ pub fn co_get_cancel_object(
 /// `HRESULT WINAPI CoCancelCall(DWORD dwThreadId, ULONG ulTimeout)`.
 pub fn co_cancel_call(
     mut state: CombaseBState, tid: u32, timeout_seconds: u32
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     let target_va = match cancel_query(mut state, tid, IID_ICANCEL_METHOD_CALLS) {
         .Ok(t) => t
         .Err(hr) => return hr
@@ -160,7 +169,7 @@ pub fn co_cancel_call(
 /// `HRESULT WINAPI CoTestCancel(void)`.
 pub fn co_test_cancel(
     mut state: CombaseBState
-) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost, win32_rt_base.GuestIo } {
     let ctx_va = CombaseBHost.current_call_context()
     if ctx_va == 0u64 { return RPC_E_CALL_COMPLETE }
     let obj_va = match com_qi_raw(mut state, ctx_va, IID_ICANCEL_METHOD_CALLS) {

@@ -27,7 +27,7 @@ pub fn create_completed_async_obj(
     class_name: str,
     result_obj: u64,
     dll_owner: u8,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((id, va)) = alloc_com_obj(
         mut st,
         OBJ_ASYNC_OBJ,
@@ -64,7 +64,7 @@ pub fn create_completed_async_u32(
     dll_owner: u8,
     clear_on_invoke: bool,
     iids_invalidarg: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((id, va)) = alloc_com_obj(
         mut st,
         OBJ_ASYNC_U32,
@@ -97,7 +97,7 @@ pub fn create_completed_async_action(
     mut st: Win32T3Winrt2State,
     result_hr: i32,
     dll_owner: u8,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((id, va)) = alloc_com_obj(
         mut st,
         OBJ_ASYNC_ACTION,
@@ -135,7 +135,7 @@ pub fn create_obj_vector_view(
     class_name: str,
     rcn_notimpl: bool,
     move items: Vec<u64>,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((id, va)) = alloc_com_obj(
         mut st,
         OBJ_VEC_VIEW_OBJ,
@@ -161,7 +161,7 @@ pub fn create_obj_vector_view(
 pub fn create_hstring_vector(
     mut st: Win32T3Winrt2State,
     move items: Vec<str>,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((id, va)) = alloc_com_obj(
         mut st,
         OBJ_VEC_HSTR,
@@ -180,7 +180,7 @@ pub fn create_hstring_vector(
 pub fn create_hstring_vector_view(
     mut st: Win32T3Winrt2State,
     move items: Vec<str>,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((id, va)) = alloc_com_obj(
         mut st,
         OBJ_VEC_VIEW_HSTR,
@@ -200,7 +200,7 @@ pub fn create_buffer_obj(
     mut st: Win32T3Winrt2State,
     capacity: u32,
     initial: [u8],
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     if capacity > 0x7FFF_FFFFu32 { return .Err(E_INVALIDARG) }
     let ext = Winrt2Host.create_buffer(capacity, initial)
     if ext != 0u64 { return .Ok(ext) }
@@ -233,7 +233,7 @@ pub fn create_buffer_obj(
     .Ok(va)
 }
 
-pub fn create_reference_u8(mut st: Win32T3Winrt2State, val: u8) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn create_reference_u8(mut st: Win32T3Winrt2State, val: u8) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((_, va)) = alloc_com_obj(
         mut st,
         OBJ_REF_U8,
@@ -252,7 +252,7 @@ pub fn create_reference_u32(
     mut st: Win32T3Winrt2State,
     val: u32,
     dll_owner: u8,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((_, va)) = alloc_com_obj(
         mut st,
         OBJ_REF_U32,
@@ -278,7 +278,7 @@ priv fn dispatch_async_op(
     iface_id: u16,
     m: u16,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     if m == 6u16 {
         // put_Completed
         let handler = a.rdx
@@ -391,7 +391,7 @@ priv fn dispatch_async_info(
     kind: u16,
     m: u16,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     if m == 6u16 {
         if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
         if st.async_ops.get_view(obj_id) is .Some(d) {
@@ -462,7 +462,7 @@ priv fn obj_vec_get_many_impl(
     cap: u64,
     items_va: u64,
     actual_va: u64,
-) -> (i32, u64) needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> (i32, u64) needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(actual_va, 4u64, true) { return (E_POINTER, 0u64) }
     if cap > 0u64 && !accessible_units(items_va, cap, 8u64, true) { return (E_POINTER, 0u64) }
     for i in 0u64..cap {
@@ -494,7 +494,7 @@ priv fn dispatch_vec_view_obj(
     iface_id: u16,
     m: u16,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     if iface_id == IF_ITERABLE_OBJ && m == 6u16 {
         if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
         let .Some(d) = st.vec_views.get_view(obj_id) else { return ret_i32(E_INVALIDARG) }
@@ -585,7 +585,7 @@ priv fn dispatch_iter_obj(
     obj_id: u32,
     m: u16,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     let .Some(it) = st.iter_objs.get_cloned(obj_id) else { return ret_i32(E_INVALIDARG) }
     match m {
         6u16 => {
@@ -649,7 +649,7 @@ priv fn hstr_get_many_impl(
     cap: u64,
     out_va: u64,
     actual_va: u64,
-) -> (i32, u64) needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> (i32, u64) needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(actual_va, 4u64, true) { return (E_POINTER, 0u64) }
     if cap > 0u64 && !accessible_units(out_va, cap, 8u64, true) { return (E_POINTER, 0u64) }
     for i in 0u64..cap { wr_u64(out_va + i * 8u64, 0u64) }
@@ -678,7 +678,7 @@ priv fn dispatch_hstr_vec(
     iface_id: u16,
     m: u16,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     if iface_id == IF_ITERABLE_HSTR && m == 6u16 {
         if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
         let items: Vec<str> = if st.hstr_vecs.get_view(obj_id) is .Some(d) {
@@ -844,7 +844,7 @@ priv fn hstr_vec_index_of(
     hs: u64,
     idx_va: u64,
     found_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     if !accessible_bytes(idx_va, 4u64, true) || !accessible_bytes(found_va, 1u64, true) {
         return ret_i32(E_POINTER)
     }
@@ -870,7 +870,7 @@ priv fn dispatch_hstr_iter(
     obj_id: u32,
     m: u16,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     let .Some(d) = st.hstr_iters.remove(obj_id) else { return ret_i32(E_INVALIDARG) }
     match m {
         6u16 => {
@@ -924,7 +924,7 @@ pub fn dispatch_shared_com(
     iface_id: u16,
     m: u16,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host, win32_rt_base.GuestIo } {
     match iface_id {
         0u16 | 1u16 | 2u16 => .Some(dispatch_async_op(mut st, obj_id, obj.base_va, iface_id, m, a))
         3u16 => .Some(dispatch_async_info(mut st, obj_id, obj.kind, m, a))

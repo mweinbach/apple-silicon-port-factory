@@ -17,7 +17,8 @@ priv fn vrf_leave_depth_u(tid: u32) needs { CombaseCStateLease } {
 }
 
 priv fn view_alloc_zero_u(bytes: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease
+    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease,
+    win32_rt_base.GuestIo
 } {
     let req = if bytes == 0u64 { 1u64 } else { bytes }
     if CombaseCHost.process_view_alloc(req) is .Handled(p) { return p }
@@ -42,7 +43,8 @@ priv fn view_free_u(ptr: u64) needs {
 }
 
 priv fn active_verifier_module_u() -> Option<VerifierModuleId> needs {
-    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease
+    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease,
+    win32_rt_base.GuestIo
 } {
     let saved_err = CombaseCHost.last_error()
     defer CombaseCHost.set_last_error(saved_err)
@@ -74,12 +76,12 @@ priv fn active_verifier_module_u() -> Option<VerifierModuleId> needs {
     let raw = invoke_target_unlocked(query_target, args)
     let live = CombaseCHost.is_verifier_module_live(clone_vrf_module(verifier))
     let verifying = if live && readable_range(stage, 8u64) {
-        port_guest_mem.GuestMemSys.rd_u32(stage)
+        gio_rd_u32(stage)
     } else {
         0u32
     }
     let flags = if live && readable_range(stage, 8u64) {
-        port_guest_mem.GuestMemSys.rd_u32(stage + 4u64)
+        gio_rd_u32(stage + 4u64)
     } else {
         0u32
     }
@@ -110,7 +112,7 @@ priv fn report_verifier_stop_u(
     desc3: str,
     param4: u64,
     desc4: str,
-) needs { port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease } {
+) needs { port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease, win32_rt_base.GuestIo } {
     let saved_err = CombaseCHost.last_error()
     defer CombaseCHost.set_last_error(saved_err)
     if !CombaseCHost.is_verifier_module_live(clone_vrf_module(verifier)) {
@@ -136,13 +138,14 @@ priv fn report_verifier_stop_u(
 priv fn co_vrf_get_thread_state_u(
     ppv_state: u64,
 ) -> CombaseCUnlockedResult needs {
-    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease
+    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease,
+    win32_rt_base.GuestIo
 } {
     if ppv_state == 0u64 || !writable_range(ppv_state, 8u64) {
         return .Handled(res_i32(E_INVALIDARG))
     }
     let out_gen = CombaseCHost.span_generation(ppv_state, 8u64)
-    port_guest_mem.GuestMemSys.wr_u64(ppv_state, 0u64)
+    gio_wr_u64(ppv_state, 0u64)
 
     let tid = CombaseCHost.current_thread_id()
     let .Some(st0) = CombaseCStateLease.take() else { return .StateUnavailable }
@@ -176,10 +179,10 @@ priv fn co_vrf_get_thread_state_u(
 
     let raw_va = view_alloc_zero_u(THREAD_STATE_BLOCK_SIZE)
     if raw_va == 0u64 { return .Handled(res_i32(E_OUTOFMEMORY)) }
-    port_guest_mem.GuestMemSys.wr_u32(raw_va, snap.com_inits)
-    port_guest_mem.GuestMemSys.wr_u32(raw_va + 0x04u64, snap.ole_inits)
+    gio_wr_u32(raw_va, snap.com_inits)
+    gio_wr_u32(raw_va + 0x04u64, snap.ole_inits)
     guest_write_guid_raw(raw_va + 0x08u64, snap.context_id)
-    port_guest_mem.GuestMemSys.wr_u64(raw_va + 0x18u64, snap.service_ctx_ptr)
+    gio_wr_u64(raw_va + 0x18u64, snap.service_ctx_ptr)
 
     if !span_live(ppv_state, 8u64, true, out_gen) {
         view_free_u(raw_va)
@@ -204,14 +207,15 @@ priv fn co_vrf_get_thread_state_u(
         },
     )
     CombaseCStateLease.put(move st_ins)
-    port_guest_mem.GuestMemSys.wr_u64(ppv_state, raw_va)
+    gio_wr_u64(ppv_state, raw_va)
     .Handled(res_i32(S_OK))
 }
 
 priv fn co_vrf_check_thread_state_u(
     pv_state: u64,
 ) -> CombaseCUnlockedResult needs {
-    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease
+    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease,
+    win32_rt_base.GuestIo
 } {
     let tid = CombaseCHost.current_thread_id()
     let .Some(st0) = CombaseCStateLease.take() else { return .StateUnavailable }

@@ -67,7 +67,7 @@ priv fn oi2_param_type_off(p: Oi2Param) -> u64 {
 priv fn oi2_check_syntax(
     mut st: Rpcrt4CoreState,
     syntax: u64,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if syntax == 0u64 { return .Ok(()) }
     let id = match ndr_rd_ifid(mut st, syntax, 0u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
     if !is_ndr32(id) { return .Err(RPC_S_CANNOT_SUPPORT) }
@@ -78,7 +78,7 @@ priv fn oi2_update_phase(
     mut st: Rpcrt4CoreState,
     phase: u64,
     value: u32,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if com_access(mut st, phase, 4u64, true) is .Err(e) { return .Err(e) }
     wr_u32(phase, 0u64, value)
     .Ok(())
@@ -95,7 +95,7 @@ priv fn oi2_record_end(
     base: u64,
     lim: u64,
     pos: u64,
-) -> Result<bool, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<bool, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let b = match fmt_rd_u8(mut st, base, lim, pos) { .Ok(v) => v, .Err(e) => return .Err(e) }
     if b == OI2_FC_END { return .Ok(true) }
     if b == OI2_FC_PAD {
@@ -110,7 +110,7 @@ priv fn oi2_record_array(
     base: u64,
     lim: u64,
     field: u64,
-) -> Result<(u8, u64), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<(u8, u64), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let pad = match fmt_rd_u8(mut st, base, lim, field + 1u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
     let rel_u16 = match fmt_rd_u16(mut st, base, lim, field + 2u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
     let .Some(target) = chk_add_i16(field + 2u64, u16_to_i16(rel_u16)) else { return .Err(RPC_X_BAD_STUB_DATA) }
@@ -145,7 +145,7 @@ priv fn oi2_record_parse(
     mut st: Rpcrt4CoreState,
     desc: u64,
     offset: u64,
-) -> Result<Oi2Record, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<Oi2Record, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let table = match ndr_rd_u64(mut st, desc, 64u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
     let lim = match fmt_open(mut st, table) { .Ok(v) => v, .Err(e) => return .Err(e) }
     let fc = match fmt_rd_u8(mut st, table, lim, offset) { .Ok(v) => v, .Err(e) => return .Err(e) }
@@ -208,21 +208,21 @@ priv fn oi2_record_transfer(
     stub: u64,
     val_va: u64,
     writing: bool,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let align = rec.align.to_u64()
     let size = rec.bytes.to_u64()
     let range = match ndr_stub_window(mut st, stub, align, size, writing) { .Ok(w) => w, .Err(e) => return .Err(e) }
     if com_access(mut st, range.cursor, range.next - range.cursor, writing) is .Err(e) { return .Err(e) }
     if writing {
         if range.aligned > range.cursor {
-            port_guest_mem.GuestMemSys.zero(range.cursor, range.aligned - range.cursor)
+            let _ = win32_rt_base.zero_io(range.cursor, range.aligned - range.cursor)
         }
         for i in 0u64..size {
-            port_guest_mem.GuestMemSys.wr_u8(range.aligned + i, port_guest_mem.GuestMemSys.rd_u8(val_va + i))
+            gio_wr_u8(range.aligned + i, gio_rd_u8(val_va + i))
         }
     } else {
         for i in 0u64..size {
-            port_guest_mem.GuestMemSys.wr_u8(val_va + i, port_guest_mem.GuestMemSys.rd_u8(range.aligned + i))
+            gio_wr_u8(val_va + i, gio_rd_u8(range.aligned + i))
         }
     }
     wr_u64(stub, 8u64, range.next)
@@ -235,7 +235,7 @@ priv fn oi2_param_validate(
     desc: u64,
     offset: u64,
     last: bool,
-) -> Result<Option<Oi2Record>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<Option<Oi2Record>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if p.stack.to_u64() != offset { return .Err(RPC_X_BAD_STUB_DATA) }
     if (p.attr & OI2_BASETYPE) == 0u16 {
         let dir = p.attr & (OI2_IN | OI2_OUT)
@@ -275,7 +275,7 @@ priv fn oi2_proc_parse_object(
     desc: u64,
     string: u64,
     start_off: u64,
-) -> Result<Oi2Proc, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<Oi2Proc, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let ver = match ndr_rd_u32(mut st, desc, 76u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
     if ver < 0x20000u32 { return .Err(RPC_X_WRONG_STUB_VERSION) }
     let lim = match fmt_open(mut st, string) { .Ok(v) => v, .Err(e) => return .Err(e) }
@@ -355,7 +355,7 @@ priv fn oi2_proc_load_object(
     mut st: Rpcrt4CoreState,
     header: u64,
     index: u64,
-) -> Result<Oi2Proc, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<Oi2Proc, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let mcnt = match ndr_rd_u32(mut st, header, 16u64) { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
     if index < 3u64 || index > 0xFFFFu64 || index >= mcnt { return .Err(RPC_X_BAD_STUB_DATA) }
     let info = match ndr_rd_u64(mut st, header, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
@@ -416,7 +416,7 @@ priv fn oi2_proc_eq(a: Oi2Proc, b: Oi2Proc) -> bool {
 priv fn oi2_validate_records(
     mut st: Rpcrt4CoreState,
     proc: Oi2Proc,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     for i in 0u64..proc.params.len() {
         if proc.records[i] is .Some(rec) {
             let cur = match oi2_record_parse(mut st, proc.desc, oi2_param_type_off(proc.params[i])) {
@@ -440,7 +440,7 @@ priv fn oi2_wire_size(
     start: u64,
     dir: u16,
     vals_va: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let cursor = start
     for i in 0u64..proc.params.len() {
         let p = proc.params[i]
@@ -449,7 +449,7 @@ priv fn oi2_wire_size(
             .Some(rec) => (rec.align.to_u64(), rec.bytes.to_u64())
             .None => {
                 if p.code == OI2_FC_ENUM16 {
-                    let ev = port_guest_mem.GuestMemSys.rd_u32(vals_va + i * OI2_MAX_BYTES)
+                    let ev = gio_rd_u32(vals_va + i * OI2_MAX_BYTES)
                     if ev > 32767u32 { return .Err(RPC_X_ENUM_VALUE_OUT_OF_RANGE) }
                 }
                 let (wire, _) = match ndr_scalar_layout(p.code) { .Ok(pr) => pr, .Err(e) => return .Err(e) }
@@ -470,7 +470,7 @@ priv fn oi2_transfer(
     vals_va: u64,
     dir: u16,
     writing: bool,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if oi2_validate_records(mut st, proc) is .Err(e) { return .Err(e) }
     if !writing {
         let msg = match ndr_rd_u64(mut st, stub, 0u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
@@ -512,7 +512,7 @@ priv fn oi2_invoke_object(
     index: u64,
     phase: u64,
     vals_va: u64,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let object = match com_acquire_server(mut st, iface) { .Ok(v) => v, .Err(e) => return .Err(e) }
     if object == 0u64 { return .Err(RPC_E_DISCONNECTED_HR) }
     let res = oi2_invoke_object_body(mut st, proc, object, index, phase, vals_va)
@@ -527,7 +527,7 @@ priv fn oi2_invoke_object_body(
     index: u64,
     phase: u64,
     vals_va: u64,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if oi2_validate_records(mut st, proc) is .Err(e) { return .Err(e) }
     let target = match com_method(mut st, object, index) { .Ok(v) => v, .Err(e) => return .Err(e) }
     if !Rpcrt4CoreHost.valid_callback(target) { return .Err(RPC_X_BAD_STUB_DATA) }
@@ -545,7 +545,7 @@ priv fn oi2_invoke_object_body(
         let v = if (p.attr & OI2_SIMPLE_REF) != 0u16 {
             slot_va
         } else {
-            port_guest_mem.GuestMemSys.rd_u64(slot_va)
+            gio_rd_u64(slot_va)
         }
         match i {
             0u64 => { a1 = v }
@@ -567,7 +567,7 @@ priv fn oi2_invoke_object_body(
     .Ok(())
 }
 
-priv fn interp_is_builtin(target: u64) -> bool needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+priv fn interp_is_builtin(target: u64) -> bool needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     matches_own_export(target, "NdrStubCall2", SLOT_NDR_STUB_CALL2)
         || matches_own_export(target, "NdrStubCall", SLOT_NDR_STUB_CALL)
 }
@@ -576,7 +576,7 @@ priv fn interp_validate(
     mut st: Rpcrt4CoreState,
     header: u64,
     index: u64,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     match oi2_proc_load_object(mut st, header, index) {
         .Ok(_) => .Ok(())
         .Err(e) => .Err(e)
@@ -589,7 +589,7 @@ priv fn interp_stub_call(
     channel: u64,
     msg: u64,
     phase: u64,
-) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if iface == 0u64 { return .Err(RPC_S_CANNOT_SUPPORT) }
     if com_access(mut st, msg, 80u64, true) is .Err(e) { return .Err(e) }
     if phase < msg + 80u64 && msg < sat_add(phase, 4u64) { return .Err(RPC_X_BAD_STUB_DATA) }
@@ -631,7 +631,7 @@ priv fn interp_stub_call_body(
     proc: Oi2Proc,
     stub: u64,
     vals_va: u64,
-) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if Rpcrt4CoreHost.ndr_channel_stub_init(msg, stub, proc.desc, channel) is .Err(e) { return .Err(e) }
     if com_access(mut st, msg, 80u64, true) is .Err(e) { return .Err(e) }
     if proc.has_flags { wr_u32(msg, 72u64, proc.flags) }
@@ -670,7 +670,7 @@ priv fn interp_stub_reply_body(
     stub: u64,
     vals_va: u64,
     requested: u64,
-) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if has_owner {
         if typeinfo_validate_stub(mut st, iface) is .Err(e) { return .Err(e) }
     }
@@ -704,7 +704,7 @@ priv fn oi2_stack_read(
     mut st: Rpcrt4CoreState,
     stk: Oi2Stack,
     count: u64,
-) -> Result<Vec<u64>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<Vec<u64>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let out: Vec<u64> = Vec.with_capacity(count)
     if !stk.is_varargs {
         let .Some(bytes) = chk_mul(count, 8u64) else { return .Err(RPC_X_BAD_STUB_DATA) }
@@ -747,7 +747,7 @@ priv fn oi2_ref_check(
     addr: u64,
     size: u64,
     writing: bool,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if addr == 0u64 { return .Err(RPC_X_NULL_REF_POINTER) }
     com_access(mut st, addr, size, writing)
 }
@@ -758,7 +758,7 @@ priv fn oi2_capture_args(
     slots: [u64],
     count: u64,
     vals_va: u64,
-) -> Result<Vec<(u64, u64)>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<Vec<(u64, u64)>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let dests: Vec<(u64, u64)> = Vec.with_capacity(count)
     for i in 0u64..count {
         let p = proc.params[i]
@@ -776,7 +776,7 @@ priv fn oi2_capture_args(
         if oi2_ref_check(mut st, slot, size, writing) is .Err(e) { return .Err(e) }
         if (p.attr & OI2_IN) != 0u16 {
             for k in 0u64..size {
-                port_guest_mem.GuestMemSys.wr_u8(dst_va + k, port_guest_mem.GuestMemSys.rd_u8(slot + k))
+                gio_wr_u8(dst_va + k, gio_rd_u8(slot + k))
             }
         }
         if writing { dests.push((slot, size)) } else { dests.push((0u64, 0u64)) }
@@ -790,7 +790,7 @@ priv fn oi2_publish_args(
     dests: [(u64, u64)],
     vals_va: u64,
     init: bool,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     for i in 0u64..dests.len() {
         let (addr, size) = dests[i]
         if addr != 0u64 {
@@ -802,12 +802,12 @@ priv fn oi2_publish_args(
         if addr == 0u64 { continue }
         if init {
             if (proc.params[i].attr & OI2_IN) == 0u16 {
-                port_guest_mem.GuestMemSys.zero(addr, size)
+                let _ = win32_rt_base.zero_io(addr, size)
             }
         } else {
             let src_va = vals_va + i * OI2_MAX_BYTES
             for k in 0u64..size {
-                port_guest_mem.GuestMemSys.wr_u8(addr + k, port_guest_mem.GuestMemSys.rd_u8(src_va + k))
+                gio_wr_u8(addr + k, gio_rd_u8(src_va + k))
             }
         }
     }
@@ -825,7 +825,7 @@ priv fn oi2_client_execute(
     mut st: Rpcrt4CoreState,
     proc: Oi2Proc,
     stk: Oi2Stack,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let slots = match oi2_stack_read(mut st, stk, proc.params.len()) { .Ok(v) => move v, .Err(e) => return .Err(e) }
     let object = slots[0]
     let scratch = scratch_alloc(mut st, OI2_STUB_FRAME_BYTES + OI2_MSG_BYTES + OI2_VALS_BYTES)
@@ -846,7 +846,7 @@ priv fn oi2_client_execute_body(
     stub: u64,
     msg: u64,
     vals_va: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let cnt = proc.params.len()
     let dests = match oi2_capture_args(mut st, proc, slots, cnt - 1u64, vals_va) {
         .Ok(v) => move v
@@ -861,7 +861,7 @@ priv fn oi2_client_execute_body(
     if cleanup is .Err(e) { return .Err(e) }
     if oi2_validate_records(mut st, proc) is .Err(e) { return .Err(e) }
     if oi2_publish_args(mut st, proc, dests.view_of(), vals_va, false) is .Err(e) { return .Err(e) }
-    .Ok(port_guest_mem.GuestMemSys.rd_u64(vals_va + (cnt - 1u64) * OI2_MAX_BYTES))
+    .Ok(gio_rd_u64(vals_va + (cnt - 1u64) * OI2_MAX_BYTES))
 }
 
 priv fn oi2_client_send_body(
@@ -872,7 +872,7 @@ priv fn oi2_client_send_body(
     stub: u64,
     msg: u64,
     vals_va: u64,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if oi2_validate_records(mut st, proc) is .Err(e) { return .Err(e) }
     if oi2_publish_args(mut st, proc, dests, vals_va, true) is .Err(e) { return .Err(e) }
     if proc.has_flags { wr_u32(msg, 72u64, proc.flags) }
@@ -900,7 +900,7 @@ priv fn interp_client_direct(
     desc: u64,
     format: u64,
     stack: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let proc = match oi2_proc_parse_object(mut st, desc, format, 0u64) {
         .Ok(p) => move p
         .Err(e) => return oi2_client_result(.Err(e))
@@ -912,7 +912,7 @@ priv fn interp_client_direct(
 priv fn interp_client_variadic(
     mut st: Rpcrt4CoreState,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let proc = match oi2_proc_parse_object(mut st, a.rcx, a.rdx, 0u64) {
         .Ok(p) => move p
         .Err(e) => return oi2_client_result(.Err(e))
@@ -934,7 +934,7 @@ priv fn stubless_proc(
     mut st: Rpcrt4CoreState,
     info: [u64; 6],
     index: u64,
-) -> Result<Oi2Proc, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<Oi2Proc, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if info[4] != 0u64 || info[5] != 0u64 { return .Err(RPC_S_CANNOT_SUPPORT) }
     if oi2_check_syntax(mut st, info[3]) is .Err(e) { return .Err(e) }
     let off = match com_biased_u16(mut st, info[2], index) { .Ok(v) => v, .Err(e) => return .Err(e) }
@@ -949,7 +949,7 @@ priv fn stubless_server_target(
     stub_hdr: u64,
     index: u64,
     proc: Oi2Proc,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let disp = match ndr_rd_u64(mut st, stub_hdr, 24u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
     let target = if disp == 0u64 {
         0u64
@@ -968,7 +968,7 @@ priv fn stubless_server_target(
 priv fn stubless_read_info(
     mut st: Rpcrt4CoreState,
     addr: u64,
-) -> Result<[u64; 6], i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<[u64; 6], i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let i0 = match ndr_rd_u64(mut st, addr, 0u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
     let i1 = match ndr_rd_u64(mut st, addr, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
     let i2 = match ndr_rd_u64(mut st, addr, 16u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
@@ -984,7 +984,7 @@ priv fn stubless_load(
     stub_hdr: u64,
     count: u64,
     image_id: Option<u64>,
-) -> Result<ComStublessTable, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<ComStublessTable, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if count > OI2_STUBLESS_MAX_SLOTS { return .Err(RPC_S_CANNOT_SUPPORT) }
     let lim = match fmt_open(mut st, source) { .Ok(v) => v, .Err(e) => return .Err(e) }
     let hdr0 = match fmt_rd_u64(mut st, source, lim, 0u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
@@ -1016,7 +1016,7 @@ priv fn stubless_bytes(t: ComStublessTable) -> u64 {
 priv fn stubless_publish(
     t: ComStublessTable,
     proxy: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     wr_u64(proxy, PROXY_SIZE, t.hdr0)
     wr_u64(proxy, PROXY_SIZE + 8u64, t.hdr1)
     for i in 0u64..t.slots.len() {
@@ -1033,7 +1033,7 @@ priv fn stubless_validate_and_load(
     mut st: Rpcrt4CoreState,
     proxy: u64,
     index: u64,
-) -> Result<Oi2Proc, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<Oi2Proc, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if proxy_validate(mut st, proxy) is .Err(e) { return .Err(e) }
     let .Some(owner) = st.com_proxies.remove(proxy) else { return .Err(RPC_X_BAD_STUB_DATA) }
     let res = match owner.table {
@@ -1049,7 +1049,7 @@ priv fn stubless_resolve_table(
     proxy: u64,
     index: u64,
     t: ComStublessTable,
-) -> Result<Oi2Proc, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<Oi2Proc, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if t.image_id is .Some(img_id) {
         if ti_image_validate(mut st, img_id) is .Err(e) { return .Err(e) }
     }
@@ -1095,12 +1095,12 @@ priv fn stubless_resolve_table(
 
 /// Dispatch a registered stubless proxy slot (`3..=32`) — also exposed for
 /// `combase.dll!ObjectStublessClient3..32` host wiring.
-pub fn registered_stubless_call(
+pub fn registered_stubless_call_io(
     mut st: Rpcrt4CoreState,
     index: u64,
     a0: u64, a1: u64, a2: u64, a3: u64,
     a4: u64, a5: u64, a6: u64, a7: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let .Some(proxy) = chk_sub(a0, 8u64) else { return oi2_client_result(.Err(RPC_X_BAD_STUB_DATA)) }
     let proc = match stubless_validate_and_load(mut st, proxy, index) {
         .Ok(p) => move p
@@ -1120,5 +1120,17 @@ pub fn registered_stubless_call(
     let res = oi2_client_execute(mut st, proc, stk)
     scratch_free(mut st, sargs)
     oi2_client_result(res)
+}
+
+/// Legacy `GuestIo.Direct` wrapper for `registered_stubless_call_io`.
+pub fn registered_stubless_call(
+    mut st: Rpcrt4CoreState,
+    index: u64,
+    a0: u64, a1: u64, a2: u64, a3: u64,
+    a4: u64, a5: u64, a6: u64, a7: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        registered_stubless_call_io(mut st, index, a0, a1, a2, a3, a4, a5, a6, a7)
+    }
 }
 

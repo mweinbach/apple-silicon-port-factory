@@ -21,7 +21,7 @@ namespace win32_t3_winrt_3
 
 priv fn create_media_player(
     mut st: Winrt3State,
-) -> u64 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     let smtc = Winrt3Host.create_smtc() ?? 0u64
     let rec = MediaPlayerData {
         live: true
@@ -90,7 +90,7 @@ priv fn mp2_get_smtc(
     mut st: Winrt3State,
     this_va: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     if out == 0u64 { return E_POINTER }
     let .Some(did) = resolve_kind(st, this_va, .MediaPlayer) else { return E_POINTER }
     let smtc = st.media_players[did.to_u64()].smtc_va
@@ -109,7 +109,7 @@ priv fn mp_try_factory(
     class_name: str,
     iid: Guid,
     out: u64,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     if class_name == "Windows.Media.Playback.MediaPlayer" {
         let fac = alloc_com_obj(mut st, .MediaPlayerFac, 0u32, DLL_GRP_MP, false, 1u32, [IFACE_ACT_FAC])
         return .Some(qi_fresh_out(mut st, fac, iid, out))
@@ -121,7 +121,7 @@ priv fn mp_dll_get_activation_factory(
     mut st: Winrt3State,
     class_id: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     if out == 0u64 { return E_POINTER }
     write_null_out(out)
     mp_try_factory(mut st, hstring_to_str(class_id), iid_iactivation_factory(), out) ?? CLASS_E_CLASSNOTAVAILABLE
@@ -134,7 +134,7 @@ priv fn mp_dll_get_activation_factory(
 priv fn bg_get_current(
     mut st: Winrt3State,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     if out == 0u64 { return E_POINTER }
     write_null_out(out)
     if st.bg_singleton_player == 0u64 {
@@ -146,7 +146,7 @@ priv fn bg_get_current(
     S_OK
 }
 
-priv fn bg_is_playing(st: Winrt3State, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn bg_is_playing(st: Winrt3State, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out == 0u64 { return E_POINTER }
     let p = st.bg_singleton_player
     if p == 0u64 {
@@ -162,7 +162,7 @@ priv fn bg_is_playing(st: Winrt3State, out: u64) -> i32 needs { port_guest_mem.G
     S_OK
 }
 
-priv fn bg_shutdown(mut st: Winrt3State) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+priv fn bg_shutdown(mut st: Winrt3State) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     let old = st.bg_singleton_player
     st.bg_singleton_player = 0u64
     if old != 0u64 { com_release(mut st, old) }
@@ -174,7 +174,7 @@ priv fn bgmp_try_factory(
     class_name: str,
     iid: Guid,
     out: u64,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     if class_name == "Windows.Media.Playback.BackgroundMediaPlayer" {
         let fac = alloc_com_obj(mut st, .BgMediaPlayerFac, 0u32, DLL_GRP_BGMP, false, 1u32, [IFACE_ACT_FAC, IFACE_BG_STATICS])
         return .Some(qi_fresh_out(mut st, fac, iid, out))
@@ -186,7 +186,7 @@ priv fn bgmp_dll_get_activation_factory(
     mut st: Winrt3State,
     class_id: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     if out == 0u64 { return E_POINTER }
     write_null_out(out)
     bgmp_try_factory(mut st, hstring_to_str(class_id), iid_iactivation_factory(), out) ?? CLASS_E_CLASSNOTAVAILABLE
@@ -200,7 +200,7 @@ priv fn create_ticket_request(
     mut st: Winrt3State,
     service: str,
     policy: str,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let free_idx: Option<u64> = .None
     for i in 0u64..st.oid_reqs.len() {
         if !st.oid_reqs[i].live {
@@ -225,7 +225,7 @@ priv fn create_ticket_request(
 priv fn create_ticket_result_error(
     mut st: Winrt3State,
     extended_error: i32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let rec = OnlineIdResData { live: true, status: TICKET_STATUS_ERROR, extended_error }
     let free_idx: Option<u64> = .None
     for i in 0u64..st.oid_ress.len() {
@@ -251,7 +251,7 @@ priv fn create_ticket_result_error(
 priv fn create_authenticator_for_user(
     mut st: Winrt3State,
     user_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     if user_va != 0u64 { let _ = com_add_ref(mut st, user_va) }
     let rec = OnlineIdAuthData { live: true, app_id: Guid.zero(), user_va }
     let free_idx: Option<u64> = .None
@@ -279,7 +279,7 @@ priv fn oid_get_ticket_async(
     mut st: Winrt3State,
     request_va: u64,
     op_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if op_out == 0u64 { return E_POINTER }
     write_null_out(op_out)
     if request_va == 0u64 { return E_INVALIDARG }
@@ -298,7 +298,7 @@ priv fn oid_put_app_id(
     mut st: Winrt3State,
     this_va: u64,
     guid_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     let .Some(did) = resolve_kind(st, this_va, .OnlineIdAuth) else { return E_POINTER }
     let .Some(g) = read_guid(guid_va) else { return E_INVALIDARG }
     st.oid_auths[did.to_u64()].app_id = g
@@ -309,7 +309,7 @@ priv fn oid_get_app_id(
     st: Winrt3State,
     this_va: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out == 0u64 { return E_POINTER }
     let .Some(did) = resolve_kind(st, this_va, .OnlineIdAuth) else { return E_POINTER }
     let _ = write_guid(out, st.oid_auths[did.to_u64()].app_id)
@@ -320,7 +320,7 @@ priv fn oid_get_user(
     mut st: Winrt3State,
     this_va: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     if out == 0u64 { return E_POINTER }
     let .Some(did) = resolve_kind(st, this_va, .OnlineIdAuth) else { return E_POINTER }
     let u = st.oid_auths[did.to_u64()].user_va
@@ -335,7 +335,7 @@ priv fn oid_create_req(
     pol_hs: u64,
     with_policy: bool,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out == 0u64 { return E_POINTER }
     write_null_out(out)
     let svc = hstring_to_str(svc_hs)
@@ -350,7 +350,7 @@ priv fn onlineid_try_factory(
     class_name: str,
     iid: Guid,
     out: u64,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     match class_name {
         "Windows.Security.Authentication.OnlineId.OnlineIdSystemAuthenticator" => {
             let f = alloc_com_obj(mut st, .OnlineIdAuthFac, 0u32, DLL_GRP_ONLINEID, false, 1u32, [IFACE_ACT_FAC, IFACE_OID_AUTH_STAT])
@@ -368,7 +368,7 @@ priv fn onlineid_dll_get_activation_factory(
     mut st: Winrt3State,
     class_id: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     if out == 0u64 { return E_POINTER }
     write_null_out(out)
     if class_id == 0u64 { return E_INVALIDARG }

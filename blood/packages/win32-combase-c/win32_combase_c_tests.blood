@@ -11,13 +11,13 @@ namespace win32_combase_c
 // Test-only memory, Win64 dispatch, and COM vtable helpers
 // ---------------------------------------------------------------------------
 
-priv fn t_alloc(mut st: CombaseCState, n: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_alloc(mut st: CombaseCState, n: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = priv_alloc_zero(mut st, n)
     assert(p != 0u64)
     p
 }
 
-priv fn t_wide(mut st: CombaseCState, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_wide(mut st: CombaseCState, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = alloc_wide_z_str(mut st, s)
     assert(p != 0u64)
     p
@@ -50,19 +50,19 @@ priv fn t_read_cstr(ptr: u64) -> str needs { port_guest_mem.GuestMemSys } {
     out
 }
 
-priv fn t_guid(mut st: CombaseCState, g: Guid) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_guid(mut st: CombaseCState, g: Guid) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = t_alloc(mut st, 16u64)
     guest_write_guid_raw(p, g)
     p
 }
 
-priv fn t_guid_unaligned(mut st: CombaseCState, g: Guid) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_guid_unaligned(mut st: CombaseCState, g: Guid) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = t_alloc(mut st, 24u64) + 3u64
     guest_write_guid_raw(p, g)
     p
 }
 
-priv fn t_make_com_obj(mut st: CombaseCState, fns: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_make_com_obj(mut st: CombaseCState, fns: [u64]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let vtbl = t_alloc(mut st, fns.len() * 8u64)
     for i in 0u64..fns.len() {
         port_guest_mem.GuestMemSys.wr_u64(vtbl + i * 8u64, fns[i])
@@ -122,7 +122,8 @@ priv fn t_call_host_u64(mut st: CombaseCState, name: str, a: Win64Args) -> u64 n
 }
 
 priv fn t_com_call(mut st: CombaseCState, obj: u64, slot: u64, extra: [u64]) -> u64 needs {
-    port_guest_mem.GuestMemSys, CombaseCHost
+    port_guest_mem.GuestMemSys, CombaseCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(v) = com_call_raw(mut st, obj, slot, extra) else {
         assert(false)
@@ -132,13 +133,15 @@ priv fn t_com_call(mut st: CombaseCState, obj: u64, slot: u64, extra: [u64]) -> 
 }
 
 priv fn t_com_hr(mut st: CombaseCState, obj: u64, slot: u64, extra: [u64]) -> i32 needs {
-    port_guest_mem.GuestMemSys, CombaseCHost
+    port_guest_mem.GuestMemSys, CombaseCHost,
+    win32_rt_base.GuestIo
 } {
     (t_com_call(mut st, obj, slot, extra) & 0xFFFF_FFFFu64).to_u32().cast_signed()
 }
 
 priv fn t_com_u32(mut st: CombaseCState, obj: u64, slot: u64, extra: [u64]) -> u32 needs {
-    port_guest_mem.GuestMemSys, CombaseCHost
+    port_guest_mem.GuestMemSys, CombaseCHost,
+    win32_rt_base.GuestIo
 } {
     (t_com_call(mut st, obj, slot, extra) & 0xFFFF_FFFFu64).to_u32()
 }
@@ -290,7 +293,7 @@ priv const PIID_VECTOR: Guid = Guid {
     d4: [0xBAu8, 0xEFu8, 0x1Fu8, 0x1Bu8, 0x2Eu8, 0x48u8, 0x3Eu8, 0x56u8]
 }
 
-priv layer MockHost(cfg: u64): CombaseCHost needs { port_guest_mem.GuestMemSys } {
+priv layer MockHost(cfg: u64): CombaseCHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
         is_valid_guest_span(addr, len) && addr != 0xBAD0_BAD0u64
     }
@@ -813,7 +816,7 @@ test "proxy index mapping and forwarding thunks" {
         assert(nf == "NdrProxyForwardingFunction${idx}")
         assert(ns == "ObjectStublessClient${idx}")
     }
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = new()
         let cfg = t_alloc(mut st, 0x200u64)
         let bad = HRESULT_RPC_X_BAD_STUB_DATA.to_i64().cast_unsigned()
@@ -859,7 +862,7 @@ test "proxy index mapping and forwarding thunks" {
 // ---------------------------------------------------------------------------
 
 test "activation filter surrogate channel hooks debugger and cleanup flags" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = new()
         let cfg = t_alloc(mut st, 0x200u64)
         provide { MockHost(cfg) } {
@@ -910,7 +913,7 @@ test "activation filter surrogate channel hooks debugger and cleanup flags" {
 // ---------------------------------------------------------------------------
 
 test "comwin110 wip registration overlap mismatch and dde class cache" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = new()
         let cfg = t_alloc(mut st, 0x200u64)
         cfg_wr(cfg, 0x00u64, 1u64) // STA
@@ -995,7 +998,7 @@ test "comwin110 wip registration overlap mismatch and dde class cache" {
 // ---------------------------------------------------------------------------
 
 test "error restricted error resolve matching capture inspect and report" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = new()
         let cfg = t_alloc(mut st, 0x200u64)
         let teb = t_alloc(mut st, 0x1800u64)
@@ -1067,7 +1070,7 @@ test "error restricted error resolve matching capture inspect and report" {
 // ---------------------------------------------------------------------------
 
 test "lifecycle initialize spy apartment shutdown and suspend resume" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = new()
         let cfg = t_alloc(mut st, 0x200u64)
         cfg_wr(cfg, 0x00u64, 1u64)

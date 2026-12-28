@@ -94,7 +94,7 @@ priv layer MockWinrt3Host(cfg: u64): Winrt3Host needs { port_guest_mem.GuestMemS
     }
     fn call_guest4(fn_va: u64, _a0: u64, _a1: u64, a2: u64, _a3: u64) -> Option<u64> {
         cfg_inc(cfg, CFG_CALL_COUNT)
-        if fn_va == 0x10030u64 {
+        if fn_va == cfg + 0x830u64 {
             cfg_w64(cfg, CFG_LAST_CALL_A2, a2)
         }
         .Some(0u64)
@@ -274,7 +274,7 @@ priv fn t_qi(
     obj_va: u64,
     iid: Guid,
     scratch: u64,
-) -> (i32, u64) needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+) -> (i32, u64) needs { port_guest_mem.GuestMemSys, Winrt3Host, win32_rt_base.GuestIo } {
     let _ = write_guid(scratch, iid)
     cfg_w64(scratch, 16u64, 0u64)
     let hr = low_u32(t_call_vt(mut st, obj_va, 0u64, Win64Args { rcx: obj_va, rdx: scratch, r8: scratch + 16u64, r9: 0u64, stack_args_va: 0u64, xmm0: 0u64, xmm1: 0u64 })).cast_signed()
@@ -389,12 +389,12 @@ test "dispatch contract, 68 exports, ordinals, registry preserve/upgrade, destro
 }
 
 test "fail-closed defaults, ThreadPool, AppModel, Graphics, UI, XAML, OnlineId, MediaPlayer" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let cfg = t_alloc_page()
         let sc = t_alloc_page()
         let fake_vtbl = cfg + 0x300u64
         let fake_obj = cfg + 0x380u64
-        for s in 0u64..12u64 { cfg_w64(fake_vtbl, s * 8u64, 0x10000u64 + s * 16u64) }
+        for s in 0u64..12u64 { cfg_w64(fake_vtbl, s * 8u64, cfg + 0x800u64 + s * 16u64) }
         cfg_w64(fake_obj, 0u64, fake_vtbl)
         cfg_w64(cfg, CFG_FAKE_OBJ, fake_obj)
 
@@ -516,13 +516,13 @@ test "fail-closed defaults, ThreadPool, AppModel, Graphics, UI, XAML, OnlineId, 
 }
 
 test "Globalization, Connectivity, Networking ordinal #1, and Web.Json" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let cfg = t_alloc_page()
         let sc = t_alloc_page()
         let fake_vtbl = cfg + 0x300u64
         let fake_obj = cfg + 0x380u64
         let fake_buf = cfg + 0x390u64
-        for s in 0u64..12u64 { cfg_w64(fake_vtbl, s * 8u64, 0x10000u64 + s * 16u64) }
+        for s in 0u64..12u64 { cfg_w64(fake_vtbl, s * 8u64, cfg + 0x800u64 + s * 16u64) }
         cfg_w64(fake_obj, 0u64, fake_vtbl)
         cfg_w64(fake_buf, 0u64, fake_vtbl)
         cfg_w64(cfg, CFG_FAKE_OBJ, fake_obj)
@@ -716,13 +716,13 @@ test "Globalization, Connectivity, Networking ordinal #1, and Web.Json" {
 }
 
 test "AppModel, Graphics, UI helpers, GlobPrefs, Socket edge cases, and JSON IVector/IMap" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let cfg = t_alloc_page()
         let sc = t_alloc_page()
         let fake_vtbl = cfg + 0x300u64
         let fake_obj = cfg + 0x380u64
         let fake_buf = cfg + 0x390u64
-        for s in 0u64..12u64 { cfg_w64(fake_vtbl, s * 8u64, 0x10000u64 + s * 16u64) }
+        for s in 0u64..12u64 { cfg_w64(fake_vtbl, s * 8u64, cfg + 0x800u64 + s * 16u64) }
         cfg_w64(fake_obj, 0u64, fake_vtbl)
         cfg_w64(fake_buf, 0u64, fake_vtbl)
         cfg_w64(cfg, CFG_FAKE_OBJ, fake_obj)

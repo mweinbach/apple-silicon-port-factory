@@ -224,7 +224,7 @@ priv fn pipe_checked_copy(
     dst: u64,
     len: u64,
     protected: [(u64, u64)],
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if len == 0u64 { return .Ok(()) }
     if pipe_check_span(src, len) is .Err(e) { return .Err(e) }
     if pipe_check_span(dst, len) is .Err(e) { return .Err(e) }
@@ -236,7 +236,7 @@ priv fn pipe_checked_copy(
     if ndr_access(mut st, src, len, false) is .Err(e) { return .Err(e) }
     if ndr_access(mut st, dst, len, true) is .Err(e) { return .Err(e) }
     for i in 0u64..len {
-        port_guest_mem.GuestMemSys.wr_u8(dst + i, port_guest_mem.GuestMemSys.rd_u8(src + i))
+        gio_wr_u8(dst + i, gio_rd_u8(src + i))
     }
     .Ok(())
 }
@@ -520,7 +520,7 @@ priv fn clone_pipe_session(s: PipeSession) -> PipeSession {
 priv fn pipe_session_register(
     mut st: Rpcrt4CoreState,
     session: PipeSession,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let pd = session.pipe_desc
     if st.pipe_sessions.contains(pd) {
         st.pipe_sessions.insert(pd, clone_pipe_session(session))
@@ -598,7 +598,7 @@ priv fn pipe_session_record_save(mut st: Rpcrt4CoreState, pd: u64, has: bool, va
     }
 }
 
-priv fn pipe_is_own_cb(target: u64) -> bool needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+priv fn pipe_is_own_cb(target: u64) -> bool needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if target == 0u64 { return false }
     if target == internal_va(INT_PIPE_ALLOC)
         || target == internal_va(INT_ASYNC_PIPE_ALLOC)
@@ -617,7 +617,7 @@ priv fn pipe_is_own_cb(target: u64) -> bool needs { port_guest_mem.GuestMemSys, 
         || matches_own_export(target, "NdrIsAppDoneWithPipes", SLOT_NDR_IS_APP_DONE_WITH_PIPES)
 }
 
-priv fn pipe_allowed_guest_cb(target: u64) -> bool needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+priv fn pipe_allowed_guest_cb(target: u64) -> bool needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     target != 0u64 && !pipe_is_own_cb(target) && Rpcrt4CoreHost.valid_callback(target)
 }
 
@@ -625,11 +625,11 @@ priv fn pipe_error(
     mut st: Rpcrt4CoreState,
     pd: u64,
     status: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if status == RPC_S_IO_PENDING || pd == 0u64 || !is_accessible(mut st, pd, P_DESC_SIZE, true) {
         return status
     }
-    let existing = port_guest_mem.GuestMemSys.rd_u32(pd + PD_PIPE_EXCEPTION).cast_signed()
+    let existing = gio_rd_u32(pd + PD_PIPE_EXCEPTION).cast_signed()
     if existing != 0 {
         existing
     } else {
@@ -638,10 +638,10 @@ priv fn pipe_error(
     }
 }
 
-priv fn pipe_mark_async_err(mut st: Rpcrt4CoreState, stub_msg: u64) needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+priv fn pipe_mark_async_err(mut st: Rpcrt4CoreState, stub_msg: u64) needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let .Ok(am) = ndr_rd_u64(mut st, stub_msg, P_STUB_ASYNC_MSG) else { return }
     if am != 0u64 && is_accessible(mut st, am, P_ASYNC_MSG_FLAGS + 2u64, true) {
-        let fl = port_guest_mem.GuestMemSys.rd_u16(am + P_ASYNC_MSG_FLAGS)
+        let fl = gio_rd_u16(am + P_ASYNC_MSG_FLAGS)
         wr_u16(am, P_ASYNC_MSG_FLAGS, fl | P_ASYNC_FLAG_ERROR)
     }
 }
@@ -661,7 +661,7 @@ priv fn pipe_resolve_cb(export_name: Option<str>, slot_id: Option<u32>, int_id: 
 priv fn pipe_snapshot_helper(
     mut st: Rpcrt4CoreState,
     helper: u64,
-) -> Result<HelperAllowlist, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<HelperAllowlist, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if helper == 0u64 { return .Err(RPC_X_BAD_STUB_DATA) }
     if ndr_access(mut st, helper, 8u64, false) is .Err(e) { return .Err(e) }
     let vtable = match ndr_rd_u64(mut st, helper, 0u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
@@ -691,7 +691,7 @@ priv fn pipe_helper_verify(
     mut st: Rpcrt4CoreState,
     h: HelperAllowlist,
     slot: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if slot >= P_HELPER_SLOTS { return .Err(RPC_X_BAD_STUB_DATA) }
     let tgt = h.slots[slot]
     if !pipe_allowed_guest_cb(tgt) { return .Err(RPC_X_BAD_STUB_DATA) }
@@ -704,7 +704,7 @@ priv fn pipe_helper_raw_call0(
     mut st: Rpcrt4CoreState,
     h: HelperAllowlist,
     slot: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let tgt = match pipe_helper_verify(mut st, h, slot) { .Ok(v) => v, .Err(e) => return .Err(e) }
     call_guest8_or_err(tgt, h.helper, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
 }
@@ -717,7 +717,7 @@ priv fn pipe_helper_call(
     a1: u64,
     a2: u64,
     a3: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let .Some(sess) = pipe_session_lookup(st, pd, stub_msg) else { return .Err(RPC_X_BAD_STUB_DATA) }
     let gh = match ndr_rd_u64(mut st, pd, PD_PIPE_HELPER) { .Ok(v) => v, .Err(e) => return .Err(e) }
     if gh != sess.helper.helper { return .Err(RPC_X_BAD_STUB_DATA) }
@@ -733,7 +733,7 @@ priv fn pipe_private_alloc(
     mut st: Rpcrt4CoreState,
     alloc_ctx: u64,
     size: u32,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if ndr_access(mut st, alloc_ctx, P_ALLOCA_CTX_SIZE, true) is .Err(e) { return .Err(e) }
     let .Some(a0) = chk_add_u32(size, 15u32) else { return .Err(RPC_S_OUT_OF_MEMORY) }
     let aligned = a0 & ~15u32
@@ -780,7 +780,7 @@ priv fn pipe_private_alloc(
     .Ok(ptr_out)
 }
 
-priv fn pipe_stub_desc(mut st: Rpcrt4CoreState, stub_msg: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+priv fn pipe_stub_desc(mut st: Rpcrt4CoreState, stub_msg: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if ndr_access(mut st, stub_msg, P_STUB_MSG_MIN, true) is .Err(e) { return .Err(e) }
     let pc = match ndr_rd_u64(mut st, stub_msg, P_STUB_CONTEXT) { .Ok(v) => v, .Err(e) => return .Err(e) }
     if pc == 0u64 { return .Err(RPC_X_BAD_STUB_DATA) }
@@ -795,7 +795,7 @@ priv fn pipe_reset_to_dispatch(
     mut st: Rpcrt4CoreState,
     pd: u64,
     stub_msg: u64,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if ndr_access(mut st, pd, P_DESC_SIZE, false) is .Err(e) { return .Err(e) }
     if ndr_access(mut st, stub_msg, P_STUB_MSG_MIN, true) is .Err(e) { return .Err(e) }
     let db = match ndr_rd_u64(mut st, pd, PD_DISPATCH_BUF) { .Ok(v) => v, .Err(e) => return .Err(e) }
@@ -808,7 +808,7 @@ priv fn pipe_reset_to_dispatch(
     .Ok(())
 }
 
-priv fn pipe_verify(mut st: Rpcrt4CoreState, state: u64) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+priv fn pipe_verify(mut st: Rpcrt4CoreState, state: u64) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if state == 0u64 || !is_accessible(mut st, state, P_MSG_SIZE, false) { return .Err(RPC_X_INVALID_PIPE_OBJECT) }
     let .Ok(stub_msg) = ndr_rd_u64(mut st, state, PM_STUB_MSG) else { return .Err(RPC_X_INVALID_PIPE_OBJECT) }
     if stub_msg == 0u64 || !is_accessible(mut st, stub_msg, P_STUB_MSG_MIN, true) { return .Err(RPC_X_INVALID_PIPE_OBJECT) }
@@ -830,15 +830,15 @@ priv fn pipe_verify(mut st: Rpcrt4CoreState, state: u64) -> Result<(u64, u64), i
         .Err(e) => return .Err(e)
     }
     if state != exp_slot { return .Err(RPC_X_INVALID_PIPE_OBJECT) }
-    let exc = port_guest_mem.GuestMemSys.rd_u32(pd + PD_PIPE_EXCEPTION).cast_signed()
+    let exc = gio_rd_u32(pd + PD_PIPE_EXCEPTION).cast_signed()
     if exc != 0 { return .Err(exc) }
-    let cur = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(pd + PD_CURRENT_PIPE))
+    let cur = u16_to_i16(gio_rd_u16(pd + PD_CURRENT_PIPE))
     if cur != -1 {
-        let total = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(pd + PD_TOTAL_PIPES))
+        let total = u16_to_i16(gio_rd_u16(pd + PD_TOTAL_PIPES))
         if total != sess.total_pipes || cur < 0 || cur >= total {
             return .Err(pipe_error(mut st, pd, RPC_X_WRONG_PIPE_ORDER))
         }
-        let base = port_guest_mem.GuestMemSys.rd_u64(pd + PD_PIPE_MSG)
+        let base = gio_rd_u64(pd + PD_PIPE_MSG)
         if base != sess.pipe_msg_base { return .Err(pipe_error(mut st, pd, RPC_X_INVALID_PIPE_OBJECT)) }
         let exp = match pipe_msg_at(base, cur, total) {
             .Ok(v) => v
@@ -846,18 +846,18 @@ priv fn pipe_verify(mut st: Rpcrt4CoreState, state: u64) -> Result<(u64, u64), i
         }
         if state != exp { return .Err(pipe_error(mut st, pd, RPC_X_WRONG_PIPE_ORDER)) }
     }
-    let pd_flags = port_guest_mem.GuestMemSys.rd_u16(pd + PD_FLAGS)
+    let pd_flags = gio_rd_u16(pd + PD_FLAGS)
     if (pd_flags & PD_FLAG_IN_PUSH) != 0u16 {
         return .Err(pipe_error(mut st, pd, RPC_X_PIPE_DISCIPLINE_ERROR))
     }
     .Ok((stub_msg, pd))
 }
 
-priv fn pipe_forget_retired(mut st: Rpcrt4CoreState, stub_msg: u64, base: u64, limit: u64) needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+priv fn pipe_forget_retired(mut st: Rpcrt4CoreState, stub_msg: u64, base: u64, limit: u64) needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let .Ok(start) = ndr_rd_u64(mut st, stub_msg, P_STUB_BUFFER_START) else { return }
     let .Ok(end) = ndr_rd_u64(mut st, stub_msg, P_STUB_BUFFER_END) else { return }
     let eff_end = if end == 0u64 {
-        sat_add(start, port_guest_mem.GuestMemSys.rd_u32(stub_msg + P_STUB_BUFFER_LENGTH).to_u64())
+        sat_add(start, gio_rd_u32(stub_msg + P_STUB_BUFFER_LENGTH).to_u64())
     } else {
         end
     }
@@ -867,14 +867,14 @@ priv fn pipe_forget_retired(mut st: Rpcrt4CoreState, stub_msg: u64, base: u64, l
     }
 }
 
-priv fn pipe_free_buf_if_owned(mut st: Rpcrt4CoreState, stub_msg: u64, msg_addr: u64) needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+priv fn pipe_free_buf_if_owned(mut st: Rpcrt4CoreState, stub_msg: u64, msg_addr: u64) needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if !is_accessible(mut st, msg_addr, P_RPC_MSG_SIZE, true) { return }
-    if port_guest_mem.GuestMemSys.rd_u64(msg_addr + P_RPC_MSG_TOKEN) != 0u64 {
+    if gio_rd_u64(msg_addr + P_RPC_MSG_TOKEN) != 0u64 {
         let _ = Rpcrt4CoreHost.transport_free(msg_addr)
     } else if Rpcrt4CoreHost.ndr_msg_release(stub_msg, msg_addr) is .Ok((rb, rl)) {
         if is_accessible(mut st, stub_msg, P_STUB_MSG_MIN, true) {
             pipe_forget_retired(mut st, stub_msg, rb, rl)
-            let bits = port_guest_mem.GuestMemSys.rd_u32(stub_msg + P_STUB_BITFIELDS)
+            let bits = gio_rd_u32(stub_msg + P_STUB_BITFIELDS)
             wr_u32(stub_msg, P_STUB_BITFIELDS, bits & ~P_STUB_FLAG_BUFFER_VALID)
         }
     }
@@ -885,7 +885,7 @@ priv fn pipe_reallocate_buf(
     stub_msg: u64,
     msg_addr: u64,
     new_len: u32,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let token = match ndr_rd_u64(mut st, msg_addr, P_RPC_MSG_TOKEN) { .Ok(v) => v, .Err(e) => return .Err(e) }
     if token != 0u64 { return Rpcrt4CoreHost.transport_reallocate(msg_addr, new_len) }
     if new_len.to_u64() > NDR_LIMIT { return .Err(RPC_S_OUT_OF_MEMORY) }
@@ -902,7 +902,7 @@ priv fn pipe_reallocate_buf(
     }
     if alloc.has_retired { pipe_forget_retired(mut st, stub_msg, alloc.retired_base, alloc.retired_limit) }
     for i in 0u64..keep {
-        if i < old_bytes.len() { port_guest_mem.GuestMemSys.wr_u8(alloc.addr + i, old_bytes[i]) }
+        if i < old_bytes.len() { gio_wr_u8(alloc.addr + i, old_bytes[i]) }
     }
     let bits = match ndr_rd_u32(mut st, stub_msg, P_STUB_BITFIELDS) { .Ok(v) => v, .Err(e) => return .Err(e) }
     wr_u32(stub_msg, P_STUB_BITFIELDS, bits | P_STUB_FLAG_BUFFER_VALID)
@@ -918,7 +918,7 @@ priv fn pipe_get_buf_inner(
     stub_msg: u64,
     buffer_length: u32,
     handle: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if ndr_access(mut st, stub_msg, P_STUB_BITFIELDS + 4u64, true) is .Err(e) { return .Err(e) }
     let msg_addr = match ndr_rd_u64(mut st, stub_msg, P_STUB_RPC_MSG) { .Ok(v) => v, .Err(e) => return .Err(e) }
     if ndr_access(mut st, msg_addr, P_RPC_MSG_SIZE, true) is .Err(e) { return .Err(e) }
@@ -930,8 +930,8 @@ priv fn pipe_get_buf_inner(
         .Err(e) => return .Err(e)
     }
     pipe_stream_clear_for_stub(mut st, msg_addr, stub_msg)
-    let pn = port_guest_mem.GuestMemSys.rd_u32(msg_addr + P_RPC_MSG_PROC_NUM)
-    let rf = port_guest_mem.GuestMemSys.rd_u32(msg_addr + P_RPC_MSG_FLAGS)
+    let pn = gio_rd_u32(msg_addr + P_RPC_MSG_PROC_NUM)
+    let rf = gio_rd_u32(msg_addr + P_RPC_MSG_FLAGS)
     wr_u32(msg_addr, P_RPC_MSG_PROC_NUM, pn | P_RPC_FLAGS_VALID_BIT)
     wr_u32(msg_addr, P_RPC_MSG_FLAGS, (rf & ~P_RPC_BUFFER_COMPLETE) | P_RPC_BUFFER_PARTIAL)
     .Ok(buf_ptr)
@@ -942,7 +942,7 @@ priv fn op_get_pipe_buffer(
     stub_msg: u64,
     buffer_length: u32,
     handle: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if ndr_access(mut st, stub_msg, P_STUB_BITFIELDS + 4u64, true) is .Err(e) { return .Err(e) }
     let msg_addr = match ndr_rd_u64(mut st, stub_msg, P_STUB_RPC_MSG) { .Ok(v) => v, .Err(e) => return .Err(e) }
     if ndr_access(mut st, msg_addr, P_RPC_MSG_SIZE, true) is .Err(e) { return .Err(e) }
@@ -959,31 +959,31 @@ priv fn op_get_pipe_buffer(
 priv fn pipe_get_partial_inner(
     mut st: Rpcrt4CoreState,
     stub_msg: u64,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let pd = match pipe_stub_desc(mut st, stub_msg) { .Ok(v) => v, .Err(e) => return .Err(e) }
     let msg_addr = match ndr_rd_u64(mut st, stub_msg, P_STUB_RPC_MSG) { .Ok(v) => v, .Err(e) => return .Err(e) }
     if ndr_access(mut st, msg_addr, P_RPC_MSG_SIZE, true) is .Err(e) { return .Err(e) }
     if pipe_check_disjoint([(stub_msg, P_STUB_MSG_MIN), (pd, P_DESC_SIZE), (msg_addr, P_RPC_MSG_SIZE)]) is .Err(e) {
         return .Err(e)
     }
-    let raw_len = port_guest_mem.GuestMemSys.rd_u32(stub_msg + P_STUB_BUFFER_LENGTH)
+    let raw_len = gio_rd_u32(stub_msg + P_STUB_BUFFER_LENGTH)
     let aligned = match pipe_align_up_u32(raw_len, 3u32) { .Ok(v) => v, .Err(e) => return .Err(e) }
     if aligned.cast_signed() < 0 || aligned.to_u64() > NDR_LIMIT { return .Err(RPC_S_OUT_OF_MEMORY) }
-    let pb_sz = port_guest_mem.GuestMemSys.rd_u32(pd + PD_PARTIAL_BUF_SIZE).to_u64()
-    let pe_sz = port_guest_mem.GuestMemSys.rd_u32(pd + PD_PARTIAL_ELEM_SIZE).to_u64()
+    let pb_sz = gio_rd_u32(pd + PD_PARTIAL_BUF_SIZE).to_u64()
+    let pe_sz = gio_rd_u32(pd + PD_PARTIAL_ELEM_SIZE).to_u64()
     if pb_sz > aligned.to_u64() { return .Err(pipe_error(mut st, pd, RPC_X_BAD_STUB_DATA)) }
     if pe_sz != 0u64 && (pe_sz > 8u64 || pe_sz > pb_sz) { return .Err(pipe_error(mut st, pd, RPC_X_BAD_STUB_DATA)) }
     if pipe_reallocate_buf(mut st, stub_msg, msg_addr, aligned) is .Err(status) {
-        if port_guest_mem.GuestMemSys.rd_u8(stub_msg + P_STUB_IS_CLIENT) != 0u8 {
+        if gio_rd_u8(stub_msg + P_STUB_IS_CLIENT) != 0u8 {
             pipe_mark_async_err(mut st, stub_msg)
         }
         return .Err(pipe_error(mut st, pd, status))
     }
-    let rf = port_guest_mem.GuestMemSys.rd_u32(msg_addr + P_RPC_MSG_FLAGS)
+    let rf = gio_rd_u32(msg_addr + P_RPC_MSG_FLAGS)
     wr_u32(msg_addr, P_RPC_MSG_FLAGS, (rf & ~P_RPC_BUFFER_COMPLETE) | P_RPC_BUFFER_PARTIAL)
     wr_u32(stub_msg, P_STUB_BUFFER_LENGTH, aligned)
-    let buf_base = port_guest_mem.GuestMemSys.rd_u64(msg_addr + P_RPC_MSG_BUFFER)
-    let buf_len = port_guest_mem.GuestMemSys.rd_u32(msg_addr + P_RPC_MSG_BUFFER_LEN).to_u64()
+    let buf_base = gio_rd_u64(msg_addr + P_RPC_MSG_BUFFER)
+    let buf_len = gio_rd_u32(msg_addr + P_RPC_MSG_BUFFER_LEN).to_u64()
     if pipe_check_span(buf_base, buf_len) is .Err(e) { return .Err(pipe_error(mut st, pd, e)) }
     if pb_sz > buf_len { return .Err(pipe_error(mut st, pd, RPC_X_BAD_STUB_DATA)) }
     let .Some(cursor) = chk_add(buf_base, pb_sz) else { return .Err(pipe_error(mut st, pd, RPC_X_BAD_STUB_DATA)) }
@@ -998,7 +998,7 @@ priv fn pipe_get_partial_inner(
         }
         if ndr_access(mut st, dst, pe_sz, true) is .Err(e) { return .Err(pipe_error(mut st, pd, e)) }
         for i in 0u64..pe_sz {
-            port_guest_mem.GuestMemSys.wr_u8(dst + i, port_guest_mem.GuestMemSys.rd_u8(pd + PD_PARTIAL_ELEM + i))
+            gio_wr_u8(dst + i, gio_rd_u8(pd + PD_PARTIAL_ELEM + i))
         }
         wr_u32(pd, PD_PARTIAL_ELEM_SIZE, 0u32)
     }
@@ -1006,7 +1006,7 @@ priv fn pipe_get_partial_inner(
     .Ok(())
 }
 
-priv fn op_get_partial_buffer(mut st: Rpcrt4CoreState, stub_msg: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+priv fn op_get_partial_buffer(mut st: Rpcrt4CoreState, stub_msg: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let pd = match pipe_stub_desc(mut st, stub_msg) { .Ok(v) => v, .Err(e) => return .Err(e) }
     let msg_addr = match ndr_rd_u64(mut st, stub_msg, P_STUB_RPC_MSG) { .Ok(v) => v, .Err(e) => return .Err(e) }
     if ndr_access(mut st, msg_addr, P_RPC_MSG_SIZE, true) is .Err(e) { return .Err(e) }
@@ -1046,7 +1046,7 @@ priv fn pipe_ndr_send_prepare(
     pd: u64,
     stub_msg: u64,
     is_partial: bool,
-) -> PipeSendPrep needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> PipeSendPrep needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if ndr_access(mut st, pd, P_DESC_SIZE, true) is .Err(e) { return .Done(.Err(e)) }
     if ndr_access(mut st, stub_msg, P_STUB_MSG_MIN, true) is .Err(e) { return .Done(.Err(e)) }
     let msg_addr = match ndr_rd_u64(mut st, stub_msg, P_STUB_RPC_MSG) { .Ok(v) => v, .Err(e) => return .Done(.Err(e)) }
@@ -1054,15 +1054,15 @@ priv fn pipe_ndr_send_prepare(
     if pipe_check_disjoint([(pd, P_DESC_SIZE), (stub_msg, P_STUB_MSG_MIN), (msg_addr, P_RPC_MSG_SIZE)]) is .Err(e) {
         return .Done(.Err(e))
     }
-    let is_client = port_guest_mem.GuestMemSys.rd_u8(stub_msg + P_STUB_IS_CLIENT) != 0u8
-    let async_msg = port_guest_mem.GuestMemSys.rd_u64(stub_msg + P_STUB_ASYNC_MSG)
-    let handle = port_guest_mem.GuestMemSys.rd_u64(msg_addr + P_RPC_MSG_HANDLE)
-    let token = port_guest_mem.GuestMemSys.rd_u64(msg_addr + P_RPC_MSG_TOKEN)
+    let is_client = gio_rd_u8(stub_msg + P_STUB_IS_CLIENT) != 0u8
+    let async_msg = gio_rd_u64(stub_msg + P_STUB_ASYNC_MSG)
+    let handle = gio_rd_u64(msg_addr + P_RPC_MSG_HANDLE)
+    let token = gio_rd_u64(msg_addr + P_RPC_MSG_TOKEN)
     let owner_id = if token != 0u64 { 0u64 } else { stub_msg }
     let sowner = StreamOwner { stub_msg, pipe_desc: pd, handle }
-    let buf_base = port_guest_mem.GuestMemSys.rd_u64(msg_addr + P_RPC_MSG_BUFFER)
-    let buf_cur = port_guest_mem.GuestMemSys.rd_u64(stub_msg + P_STUB_BUFFER)
-    let buf_cap = port_guest_mem.GuestMemSys.rd_u32(msg_addr + P_RPC_MSG_BUFFER_LEN).to_u64()
+    let buf_base = gio_rd_u64(msg_addr + P_RPC_MSG_BUFFER)
+    let buf_cur = gio_rd_u64(stub_msg + P_STUB_BUFFER)
+    let buf_cap = gio_rd_u32(msg_addr + P_RPC_MSG_BUFFER_LEN).to_u64()
     let .Some(used) = chk_sub(buf_cur, buf_base) else {
         if is_client { pipe_stream_cleanup(mut st, msg_addr, sowner) }
         return .Done(.Err(pipe_error(mut st, pd, RPC_S_INTERNAL_ERROR)))
@@ -1089,14 +1089,14 @@ priv fn pipe_ndr_send_prepare(
         }
     }
     wr_u32(msg_addr, P_RPC_MSG_BUFFER_LEN, used.to_u32())
-    let bits = port_guest_mem.GuestMemSys.rd_u32(stub_msg + P_STUB_BITFIELDS)
+    let bits = gio_rd_u32(stub_msg + P_STUB_BITFIELDS)
     wr_u32(stub_msg, P_STUB_BITFIELDS, bits & ~P_STUB_FLAG_BUFFER_VALID)
-    let rf = port_guest_mem.GuestMemSys.rd_u32(msg_addr + P_RPC_MSG_FLAGS)
+    let rf = gio_rd_u32(msg_addr + P_RPC_MSG_FLAGS)
     wr_u32(msg_addr, P_RPC_MSG_FLAGS, if is_partial { rf | P_RPC_BUFFER_PARTIAL } else { rf & ~P_RPC_BUFFER_PARTIAL })
 
     if is_client && !is_partial {
         let tail = Vec.zeroed_u8(used)
-        for i in 0u64..used { tail[i] = port_guest_mem.GuestMemSys.rd_u8(buf_base + i) }
+        for i in 0u64..used { tail[i] = gio_rd_u8(buf_base + i) }
         match pipe_stream_take_send(mut st, msg_addr, sowner, tail.view_of()) {
             .Ok(full_req) => {
                 let dmsg = match ndr_msg_load(mut st, msg_addr) { .Ok(m) => m, .Err(e) => return .Done(.Err(e)) }
@@ -1115,7 +1115,7 @@ priv fn pipe_ndr_send_prepare(
         if is_partial { RPC_S_SEND_INCOMPLETE } else { RPC_S_OK }
     } else {
         let data = Vec.zeroed_u8(used)
-        for i in 0u64..used { data[i] = port_guest_mem.GuestMemSys.rd_u8(buf_base + i) }
+        for i in 0u64..used { data[i] = gio_rd_u8(buf_base + i) }
         match pipe_stream_append(mut st, msg_addr, sowner, data.view_of()) {
             .Ok(()) => RPC_S_OK
             .Err(e) => {
@@ -1139,7 +1139,7 @@ priv fn pipe_ndr_send_after_exchange(
     is_partial: bool,
     sig: u64,
     move ex: Result<Vec<u8>, i32>,
-) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let _ = st.signals.remove(sig)
     let cleanup_on_err = is_client
     let status = match ex {
@@ -1147,8 +1147,8 @@ priv fn pipe_ndr_send_after_exchange(
             if !is_accessible(mut st, pd, P_DESC_SIZE, true)
                 || !is_accessible(mut st, stub_msg, P_STUB_MSG_MIN, true)
                 || !is_accessible(mut st, msg_addr, P_RPC_MSG_SIZE, true)
-                || port_guest_mem.GuestMemSys.rd_u64(stub_msg + P_STUB_RPC_MSG) != msg_addr
-                || port_guest_mem.GuestMemSys.rd_u64(msg_addr + P_RPC_MSG_HANDLE) != handle
+                || gio_rd_u64(stub_msg + P_STUB_RPC_MSG) != msg_addr
+                || gio_rd_u64(msg_addr + P_RPC_MSG_HANDLE) != handle
             {
                 RPC_X_BAD_STUB_DATA
             } else {
@@ -1177,7 +1177,7 @@ priv fn pipe_ndr_send_complete(
     is_partial: bool,
     cleanup_on_err: bool,
     status: i32,
-) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if status != RPC_S_OK && !(status == RPC_S_SEND_INCOMPLETE && is_partial) {
         if cleanup_on_err { pipe_stream_cleanup(mut st, msg_addr, sowner) }
         if async_msg != 0u64 {
@@ -1213,7 +1213,7 @@ priv fn pipe_ndr_send(
     pd: u64,
     stub_msg: u64,
     is_partial: bool,
-) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     match pipe_ndr_send_prepare(mut st, pd, stub_msg, is_partial) {
         .Done(r) => r
         .Exchange { dmsg, full_req, sig, sowner, msg_addr, handle, is_client, async_msg, is_partial: p_partial } => {
@@ -1223,9 +1223,9 @@ priv fn pipe_ndr_send(
     }
 }
 
-priv fn pipe_clear_no_buf_call(mut st: Rpcrt4CoreState, pd: u64) needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+priv fn pipe_clear_no_buf_call(mut st: Rpcrt4CoreState, pd: u64) needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if pd != 0u64 && is_accessible(mut st, pd, P_DESC_SIZE, true) {
-        let fl = port_guest_mem.GuestMemSys.rd_u16(pd + PD_FLAGS)
+        let fl = gio_rd_u16(pd + PD_FLAGS)
         wr_u16(pd, PD_FLAGS, fl & ~PD_FLAG_NO_BUFFER_CALL)
     }
 }
@@ -1234,7 +1234,7 @@ priv fn pipe_ndr_partial_send(
     mut st: Rpcrt4CoreState,
     pd: u64,
     stub_msg: u64,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     let r = pipe_ndr_partial_send_body(mut st, pd, stub_msg)
     pipe_clear_no_buf_call(mut st, pd)
     r
@@ -1244,7 +1244,7 @@ priv fn pipe_ndr_partial_send_body(
     mut st: Rpcrt4CoreState,
     pd: u64,
     stub_msg: u64,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if ndr_access(mut st, pd, P_DESC_SIZE, true) is .Err(e) { return .Err(e) }
     if ndr_access(mut st, stub_msg, P_STUB_MSG_MIN, true) is .Err(e) { return .Err(e) }
     let msg_addr = match ndr_rd_u64(mut st, stub_msg, P_STUB_RPC_MSG) { .Ok(v) => v, .Err(e) => return .Err(e) }
@@ -1252,12 +1252,12 @@ priv fn pipe_ndr_partial_send_body(
     if pipe_check_disjoint([(pd, P_DESC_SIZE), (stub_msg, P_STUB_MSG_MIN), (msg_addr, P_RPC_MSG_SIZE)]) is .Err(e) {
         return .Err(e)
     }
-    let buf_base = port_guest_mem.GuestMemSys.rd_u64(msg_addr + P_RPC_MSG_BUFFER)
-    let buf_cap = port_guest_mem.GuestMemSys.rd_u32(msg_addr + P_RPC_MSG_BUFFER_LEN).to_u64()
+    let buf_base = gio_rd_u64(msg_addr + P_RPC_MSG_BUFFER)
+    let buf_cap = gio_rd_u32(msg_addr + P_RPC_MSG_BUFFER_LEN).to_u64()
     let buf_end = match pipe_check_span(buf_base, buf_cap) { .Ok(v) => v, .Err(e) => return .Err(pipe_error(mut st, pd, e)) }
-    let buf_cur = port_guest_mem.GuestMemSys.rd_u64(stub_msg + P_STUB_BUFFER)
+    let buf_cur = gio_rd_u64(stub_msg + P_STUB_BUFFER)
     if buf_cur < buf_base || buf_cur > buf_end { return .Err(pipe_error(mut st, pd, RPC_S_INTERNAL_ERROR)) }
-    let flags = port_guest_mem.GuestMemSys.rd_u16(pd + PD_FLAGS)
+    let flags = gio_rd_u16(pd + PD_FLAGS)
     if (flags & PD_FLAG_NO_BUFFER_CALL) != 0u16 {
         let rem = (buf_cur & 7u64).to_u32()
         if rem != 0u32 {
@@ -1265,7 +1265,7 @@ priv fn pipe_ndr_partial_send_body(
             if nc < buf_base { return .Err(pipe_error(mut st, pd, RPC_X_BAD_STUB_DATA)) }
             if ndr_access(mut st, nc, rem.to_u64(), false) is .Err(e) { return .Err(pipe_error(mut st, pd, e)) }
             for i in 0u64..rem.to_u64() {
-                port_guest_mem.GuestMemSys.wr_u8(pd + PD_PARTIAL_ELEM + i, port_guest_mem.GuestMemSys.rd_u8(nc + i))
+                gio_wr_u8(pd + PD_PARTIAL_ELEM + i, gio_rd_u8(nc + i))
             }
             wr_u32(pd, PD_PARTIAL_ELEM_SIZE, rem)
             wr_u64(stub_msg, P_STUB_BUFFER, nc)
@@ -1285,11 +1285,11 @@ priv fn pipe_ndr_partial_send_body(
         }
     }
     let partial_sz = if status == RPC_S_SEND_INCOMPLETE {
-        port_guest_mem.GuestMemSys.rd_u32(msg_addr + P_RPC_MSG_BUFFER_LEN)
+        gio_rd_u32(msg_addr + P_RPC_MSG_BUFFER_LEN)
     } else {
         0u32
     }
-    let elem_sz = port_guest_mem.GuestMemSys.rd_u32(pd + PD_PARTIAL_ELEM_SIZE)
+    let elem_sz = gio_rd_u32(pd + PD_PARTIAL_ELEM_SIZE)
     if elem_sz != 0u32 {
         let .Some(s) = chk_add_u32(partial_sz, elem_sz) else { return .Err(pipe_error(mut st, pd, RPC_S_INVALID_BOUND)) }
         partial_sz = s
@@ -1304,7 +1304,7 @@ priv fn pipe_ndr_receive(
     stub_msg: u64,
     requested_size: u32,
     is_partial: bool,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if ndr_access(mut st, pd, P_DESC_SIZE, true) is .Err(e) { return .Err(e) }
     if ndr_access(mut st, stub_msg, P_STUB_MSG_MIN, true) is .Err(e) { return .Err(e) }
     let msg_addr = match ndr_rd_u64(mut st, stub_msg, P_STUB_RPC_MSG) { .Ok(v) => v, .Err(e) => return .Err(e) }
@@ -1312,19 +1312,19 @@ priv fn pipe_ndr_receive(
     if pipe_check_disjoint([(pd, P_DESC_SIZE), (stub_msg, P_STUB_MSG_MIN), (msg_addr, P_RPC_MSG_SIZE)]) is .Err(e) {
         return .Err(e)
     }
-    let token = port_guest_mem.GuestMemSys.rd_u64(msg_addr + P_RPC_MSG_TOKEN)
-    let handle = port_guest_mem.GuestMemSys.rd_u64(msg_addr + P_RPC_MSG_HANDLE)
+    let token = gio_rd_u64(msg_addr + P_RPC_MSG_TOKEN)
+    let handle = gio_rd_u64(msg_addr + P_RPC_MSG_HANDLE)
     let owner = if token != 0u64 { 0u64 } else { stub_msg }
     let sowner = StreamOwner { stub_msg, pipe_desc: pd, handle }
-    let rf = port_guest_mem.GuestMemSys.rd_u32(msg_addr + P_RPC_MSG_FLAGS)
+    let rf = gio_rd_u32(msg_addr + P_RPC_MSG_FLAGS)
     let want_extra = !is_partial && (rf & P_RPC_BUFFER_EXTRA) != 0u32
 
     let saved_off = 0u32
     let extra: Vec<u8> = []
     if !is_partial {
-        let cur = port_guest_mem.GuestMemSys.rd_u64(stub_msg + P_STUB_BUFFER)
-        let base = port_guest_mem.GuestMemSys.rd_u64(msg_addr + P_RPC_MSG_BUFFER)
-        let old_len = port_guest_mem.GuestMemSys.rd_u32(msg_addr + P_RPC_MSG_BUFFER_LEN).to_u64()
+        let cur = gio_rd_u64(stub_msg + P_STUB_BUFFER)
+        let base = gio_rd_u64(msg_addr + P_RPC_MSG_BUFFER)
+        let old_len = gio_rd_u32(msg_addr + P_RPC_MSG_BUFFER_LEN).to_u64()
         let .Some(off) = chk_sub(cur, base) else {
             pipe_stream_cleanup(mut st, msg_addr, sowner)
             return .Err(pipe_error(mut st, pd, RPC_X_BAD_STUB_DATA))
@@ -1353,7 +1353,7 @@ priv fn pipe_ndr_receive(
             return .Err(pipe_error(mut st, pd, RPC_X_BAD_STUB_DATA))
         }
     }
-    let bits = port_guest_mem.GuestMemSys.rd_u32(stub_msg + P_STUB_BITFIELDS)
+    let bits = gio_rd_u32(stub_msg + P_STUB_BITFIELDS)
     wr_u32(stub_msg, P_STUB_BITFIELDS, bits & ~P_STUB_FLAG_BUFFER_VALID)
     if is_partial {
         wr_u32(msg_addr, P_RPC_MSG_FLAGS, (rf & ~P_RPC_BUFFER_EXTRA) | P_RPC_BUFFER_PARTIAL)
@@ -1375,10 +1375,10 @@ priv fn pipe_ndr_receive(
                                 pipe_forget_retired(mut st, stub_msg, alloc.retired_base, alloc.retired_limit)
                             }
                             for i in 0u64..extra.len() {
-                                port_guest_mem.GuestMemSys.wr_u8(alloc.addr + i, extra[i])
+                                gio_wr_u8(alloc.addr + i, extra[i])
                             }
                             wr_u32(msg_addr, P_RPC_MSG_DATA_REP, P_NDR_LOCAL_DATA_REP)
-                            let cf = port_guest_mem.GuestMemSys.rd_u32(msg_addr + P_RPC_MSG_FLAGS)
+                            let cf = gio_rd_u32(msg_addr + P_RPC_MSG_FLAGS)
                             wr_u32(msg_addr, P_RPC_MSG_FLAGS, if complete { cf | P_RPC_BUFFER_COMPLETE } else { cf & ~P_RPC_BUFFER_COMPLETE })
                             .Ok(())
                         }
@@ -1395,7 +1395,7 @@ priv fn pipe_ndr_receive(
             if token != 0u64 {
                 match Rpcrt4CoreHost.transport_receive(msg_addr) {
                     .Ok(()) => {
-                        let cf = port_guest_mem.GuestMemSys.rd_u32(msg_addr + P_RPC_MSG_FLAGS)
+                        let cf = gio_rd_u32(msg_addr + P_RPC_MSG_FLAGS)
                         wr_u32(msg_addr, P_RPC_MSG_FLAGS, cf | P_RPC_BUFFER_COMPLETE)
                         .Ok(())
                     }
@@ -1408,27 +1408,27 @@ priv fn pipe_ndr_receive(
     }
     if recv_res is .Err(status) {
         if status == RPC_S_IO_PENDING {
-            let cb = port_guest_mem.GuestMemSys.rd_u32(stub_msg + P_STUB_BITFIELDS)
+            let cb = gio_rd_u32(stub_msg + P_STUB_BITFIELDS)
             wr_u32(stub_msg, P_STUB_BITFIELDS, cb | P_STUB_FLAG_BUFFER_VALID)
-            if port_guest_mem.GuestMemSys.rd_u64(stub_msg + P_STUB_ASYNC_MSG) != 0u64 && pd != 0u64 {
+            if gio_rd_u64(stub_msg + P_STUB_ASYNC_MSG) != 0u64 && pd != 0u64 {
                 wr_u32(pd, PD_PIPE_EXCEPTION, RPC_S_IO_PENDING.cast_unsigned())
                 return .Ok(())
             }
         } else {
             if cleanup_on_err { pipe_stream_cleanup(mut st, msg_addr, sowner) }
-            if port_guest_mem.GuestMemSys.rd_u8(stub_msg + P_STUB_IS_CLIENT) == 0u8 {
+            if gio_rd_u8(stub_msg + P_STUB_IS_CLIENT) == 0u8 {
                 let _ = pipe_reset_to_dispatch(mut st, pd, stub_msg)
             }
             pipe_mark_async_err(mut st, stub_msg)
         }
         return .Err(pipe_error(mut st, pd, status))
     }
-    let rlen = port_guest_mem.GuestMemSys.rd_u32(msg_addr + P_RPC_MSG_BUFFER_LEN)
+    let rlen = gio_rd_u32(msg_addr + P_RPC_MSG_BUFFER_LEN)
     if is_partial && rlen == 0u32 {
         pipe_stream_cleanup(mut st, msg_addr, sowner)
         return .Err(pipe_error(mut st, pd, RPC_X_INVALID_BUFFER))
     }
-    let base = port_guest_mem.GuestMemSys.rd_u64(msg_addr + P_RPC_MSG_BUFFER)
+    let base = gio_rd_u64(msg_addr + P_RPC_MSG_BUFFER)
     let .Some(end) = chk_add(base, rlen.to_u64()) else {
         pipe_stream_cleanup(mut st, msg_addr, sowner)
         return .Err(pipe_error(mut st, pd, RPC_X_BAD_STUB_DATA))
@@ -1444,7 +1444,7 @@ priv fn pipe_ndr_receive(
     wr_u64(stub_msg, P_STUB_BUFFER, cur)
     wr_u64(stub_msg, P_STUB_BUFFER_START, base)
     wr_u64(stub_msg, P_STUB_BUFFER_END, end)
-    let cb = port_guest_mem.GuestMemSys.rd_u32(stub_msg + P_STUB_BITFIELDS)
+    let cb = gio_rd_u32(stub_msg + P_STUB_BITFIELDS)
     wr_u32(stub_msg, P_STUB_BITFIELDS, cb | P_STUB_FLAG_BUFFER_VALID)
     .Ok(())
 }
@@ -1454,29 +1454,29 @@ priv fn pipe_ndr_partial_recv(
     pd: u64,
     stub_msg: u64,
     requested_size: u32,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, win32_rt_base.GuestIo } {
     if ndr_access(mut st, pd, P_DESC_SIZE, true) is .Err(e) { return .Err(e) }
     if ndr_access(mut st, stub_msg, P_STUB_MSG_MIN, true) is .Err(e) { return .Err(e) }
-    if (port_guest_mem.GuestMemSys.rd_u16(pd + PD_FLAGS) & PD_FLAG_NO_MORE_DATA) != 0u16 {
+    if (gio_rd_u16(pd + PD_FLAGS) & PD_FLAG_NO_MORE_DATA) != 0u16 {
         return .Err(pipe_error(mut st, pd, RPC_X_BAD_STUB_DATA))
     }
     let msg_addr = match ndr_rd_u64(mut st, stub_msg, P_STUB_RPC_MSG) { .Ok(v) => v, .Err(e) => return .Err(e) }
     if ndr_access(mut st, msg_addr, P_RPC_MSG_SIZE, true) is .Err(e) { return .Err(e) }
-    if port_guest_mem.GuestMemSys.rd_u8(stub_msg + P_STUB_IS_CLIENT) == 0u8 {
-        if port_guest_mem.GuestMemSys.rd_u64(msg_addr + P_RPC_MSG_BUFFER)
-            == port_guest_mem.GuestMemSys.rd_u64(pd + PD_DISPATCH_BUF)
+    if gio_rd_u8(stub_msg + P_STUB_IS_CLIENT) == 0u8 {
+        if gio_rd_u64(msg_addr + P_RPC_MSG_BUFFER)
+            == gio_rd_u64(pd + PD_DISPATCH_BUF)
         {
             wr_u64(msg_addr, P_RPC_MSG_BUFFER, 0u64)
         }
     }
     if pipe_ndr_receive(mut st, pd, stub_msg, requested_size, true) is .Err(e) { return .Err(e) }
-    if port_guest_mem.GuestMemSys.rd_u64(stub_msg + P_STUB_ASYNC_MSG) != 0u64
-        && port_guest_mem.GuestMemSys.rd_u32(pd + PD_PIPE_EXCEPTION).cast_signed() == RPC_S_IO_PENDING
+    if gio_rd_u64(stub_msg + P_STUB_ASYNC_MSG) != 0u64
+        && gio_rd_u32(pd + PD_PIPE_EXCEPTION).cast_signed() == RPC_S_IO_PENDING
     {
         return .Ok(())
     }
-    if (port_guest_mem.GuestMemSys.rd_u32(msg_addr + P_RPC_MSG_FLAGS) & P_RPC_BUFFER_COMPLETE) != 0u32 {
-        let fl = port_guest_mem.GuestMemSys.rd_u16(pd + PD_FLAGS)
+    if (gio_rd_u32(msg_addr + P_RPC_MSG_FLAGS) & P_RPC_BUFFER_COMPLETE) != 0u32 {
+        let fl = gio_rd_u16(pd + PD_FLAGS)
         wr_u16(pd, PD_FLAGS, fl | PD_FLAG_NO_MORE_DATA)
     }
     .Ok(())
