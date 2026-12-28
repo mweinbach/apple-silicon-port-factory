@@ -1,0 +1,1835 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Caller-owned generic CUDA fatbin / PTX compute runtime on Metal 4.
+///
+/// Mirrors `crates/d3d12-metal/src/metal/cubin/mod.rs` and
+/// `crates/d3d12-metal/src/metal/cmdlist/cubin_rt.rs` without global or TLS
+/// slots and without direct filesystem writes (`d3d12_extras` declares
+/// `caps: []`).
+///
+/// - `ObjTable` packs `CudaObjTableHeader` (40 B padded to 64 B),
+///   `CudaTexSlot` (32 B), and `CudaSurfSlot` (24 B) byte-for-byte to match
+///   `cubin_metal`'s MSL preamble (`msl_preamble.blood`), backed by a resident
+///   shared object-table buffer, a resident zero-initialized `atom_locks`
+///   buffer (262,144 striped 32-bit seqlocks), and a fallback argument-buffer
+///   sampler. Handles are 1-based `u32` indices (`0` = invalid/null).
+/// - `CompiledCubin` translates fatbin/PTX payloads (including uncompressed,
+///   LZ4, and Zstandard-compressed PTX entries via `cubin_metal`) and compiles
+///   the Metal compute pipeline lazily on first launch using
+///   `MTLMathMode::Safe` + `Precise` floating-point functions.
+/// - `CubinRuntime.launch_cubin` opens the active compute encoder via
+///   `d3d12_cmdlist.CmdRuntime.begin_ext_compute_encoder`, stages padded params
+///   and optional 16-byte `CubinSmemInfo` via `CmdRuntime.stage_upload_bytes`,
+///   allocates/reuses a resident spilled shared-memory pool (capped at
+///   256 MiB) when `uses_device_shared`, sets threadgroup memory length when
+///   `uses_dynamic_shared`, dispatches `grid x block`, and finishes via
+///   `CmdRuntime.finish_ext_compute_encoder` (retaining live Metal handles and
+///   marking compute state dirty).
+/// - Callers must call `CubinRuntime.destroy(mut dev)` (idempotent) to remove
+///   buffers from device residency and release all Metal handles once GPU work
+///   referencing them has completed.
+namespace d3d12_extras
+
+// ---------------------------------------------------------------------------
+// Layout & capacity constants (matching `crates/d3d12-metal/src/metal/cubin/mod.rs`)
+// ---------------------------------------------------------------------------
+
+/// Default maximum CUDA texture object slots (slot 0 is reserved invalid).
+pub const CUBIN_MAX_TEX_SLOTS: u32 = 8192u32
+/// Default maximum CUDA surface object slots (slot 0 is reserved invalid).
+pub const CUBIN_MAX_SURF_SLOTS: u32 = 4096u32
+/// Number of striped 32-bit device locks backing emulated 64-bit `atom`/`red`
+/// `min`/`max`/`add`. Must remain a power of two.
+pub const CUBIN_ATOM_LOCK_COUNT: u32 = 262_144u32
+/// Required byte alignment for staged kernel parameter blocks (`[[buffer(0)]]`).
+pub const CUBIN_PARAM_ALIGN: u64 = 256u64
+
+/// Unpadded byte size of `CudaObjTableHeader` (matches MSL `CudaObjTable`).
+pub const CUBIN_OBJ_TABLE_HEADER_RAW_BYTES: u64 = 40u64
+/// Padded header region preceding the `CudaTexSlot` array.
+pub const CUBIN_OBJ_TABLE_HEADER_BYTES: u64 = 64u64
+/// Byte size of one `CudaTexSlot` entry.
+pub const CUBIN_TEX_SLOT_BYTES: u64 = 32u64
+/// Byte size of one `CudaSurfSlot` entry.
+pub const CUBIN_SURF_SLOT_BYTES: u64 = 24u64
+/// Byte offset of `CudaTexSlot[0]` in the default `ObjTable` buffer.
+pub const CUBIN_OBJ_TABLE_TEX_OFFSET: u64 = CUBIN_OBJ_TABLE_HEADER_BYTES
+/// Byte offset of `CudaSurfSlot[0]` in the default `ObjTable` buffer.
+pub const CUBIN_OBJ_TABLE_SURF_OFFSET: u64 =
+    CUBIN_OBJ_TABLE_TEX_OFFSET + CUBIN_MAX_TEX_SLOTS.to_u64() * CUBIN_TEX_SLOT_BYTES
+/// Total byte length of the default `ObjTable` buffer (`360,512` B).
+pub const CUBIN_OBJ_TABLE_TOTAL_BYTES: u64 =
+    CUBIN_OBJ_TABLE_SURF_OFFSET + CUBIN_MAX_SURF_SLOTS.to_u64() * CUBIN_SURF_SLOT_BYTES
+/// Total byte length of the `atom_locks` buffer (`1,048,576` B).
+pub const CUBIN_ATOM_LOCKS_BYTES: u64 = CUBIN_ATOM_LOCK_COUNT.to_u64() * 4u64
+/// Byte size of the `CubinSmemInfo` struct staged at `[[buffer(2)]]`.
+pub const CUBIN_SMEM_INFO_BYTES: u64 = 16u64
+
+/// First handle value issued by `CubinRuntime.create_shader` (maps to `NVDX_ObjectHandle`).
+pub const CUBIN_HANDLE_BASE: u64 = 0x4355_4200_0000_0001u64
+
+priv const CUBIN_ARG_TABLE_BUF_COUNT: u32 = 4u32
+
+// ---------------------------------------------------------------------------
+// Wire-exact GPU structs (all `<= 64 B`, `@derive(Copy)`)
+// ---------------------------------------------------------------------------
+
+/// GPU header at offset `0` of `ObjTable` (40 B raw; padded to 64 B in the
+/// buffer). Matches `struct CudaObjTable` in `cubin_metal/msl_preamble.blood`.
+@repr(C, nopad)
+@derive(Copy, Eq, Hash, Show)
+pub struct CudaObjTableHeader {
+    pub tex_va: u64 = 0u64
+    pub surf_va: u64 = 0u64
+    pub atom_locks_va: u64 = 0u64
+    pub tex_cap: u32 = 0u32
+    pub surf_cap: u32 = 0u32
+    pub atom_lock_mask: u32 = 0u32
+    pub _pad: u32 = 0u32
+}
+
+/// Serialize `h` to its exact 40-byte little-endian layout.
+pub fn CudaObjTableHeader.pack(h: CudaObjTableHeader) -> [u8; 40] {
+    let out: [u8; 40] = [0u8; 40]
+    std.bytes.store_u64_le_slice(mut out, 0u64, h.tex_va)
+    std.bytes.store_u64_le_slice(mut out, 8u64, h.surf_va)
+    std.bytes.store_u64_le_slice(mut out, 16u64, h.atom_locks_va)
+    std.bytes.store_u32_le_slice(mut out, 24u64, h.tex_cap)
+    std.bytes.store_u32_le_slice(mut out, 28u64, h.surf_cap)
+    std.bytes.store_u32_le_slice(mut out, 32u64, h.atom_lock_mask)
+    std.bytes.store_u32_le_slice(mut out, 36u64, h._pad)
+    out
+}
+
+/// Serialize `h` into the 64-byte zero-padded header slot (`40..64` are zero).
+pub fn CudaObjTableHeader.pack_padded(h: CudaObjTableHeader) -> [u8; 64] {
+    let out: [u8; 64] = [0u8; 64]
+    std.bytes.store_u64_le_slice(mut out, 0u64, h.tex_va)
+    std.bytes.store_u64_le_slice(mut out, 8u64, h.surf_va)
+    std.bytes.store_u64_le_slice(mut out, 16u64, h.atom_locks_va)
+    std.bytes.store_u32_le_slice(mut out, 24u64, h.tex_cap)
+    std.bytes.store_u32_le_slice(mut out, 28u64, h.surf_cap)
+    std.bytes.store_u32_le_slice(mut out, 32u64, h.atom_lock_mask)
+    std.bytes.store_u32_le_slice(mut out, 36u64, h._pad)
+    out
+}
+
+/// Deserialize a 40-byte little-endian `CudaObjTableHeader` at `data[offset..]`.
+pub fn CudaObjTableHeader.unpack(data: [u8], offset: u64) -> CudaObjTableHeader fails { ExtrasError } {
+    let _ = checked_range_u64(offset, CUBIN_OBJ_TABLE_HEADER_RAW_BYTES, data.len(), "CudaObjTableHeader")?
+    CudaObjTableHeader {
+        tex_va: std.bytes.load_u64_le(data, offset)
+        surf_va: std.bytes.load_u64_le(data, offset + 8u64)
+        atom_locks_va: std.bytes.load_u64_le(data, offset + 16u64)
+        tex_cap: std.bytes.load_u32_le(data, offset + 24u64)
+        surf_cap: std.bytes.load_u32_le(data, offset + 28u64)
+        atom_lock_mask: std.bytes.load_u32_le(data, offset + 32u64)
+        _pad: std.bytes.load_u32_le(data, offset + 36u64)
+    }
+}
+
+/// One CUDA texture-object entry (32 B). Matches `struct CudaTexSlot` in
+/// `cubin_metal/msl_preamble.blood`.
+@repr(C, nopad)
+@derive(Copy, Eq, Hash, Show)
+pub struct CudaTexSlot {
+    pub tex_id: u64 = 0u64
+    pub utex_id: u64 = 0u64
+    pub smp_id: u64 = 0u64
+    pub valid: u32 = 0u32
+    pub pad: u32 = 0u32
+}
+
+/// Serialize `s` to its exact 32-byte little-endian layout.
+pub fn CudaTexSlot.pack(s: CudaTexSlot) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    std.bytes.store_u64_le_slice(mut out, 0u64, s.tex_id)
+    std.bytes.store_u64_le_slice(mut out, 8u64, s.utex_id)
+    std.bytes.store_u64_le_slice(mut out, 16u64, s.smp_id)
+    std.bytes.store_u32_le_slice(mut out, 24u64, s.valid)
+    std.bytes.store_u32_le_slice(mut out, 28u64, s.pad)
+    out
+}
+
+/// Deserialize a 32-byte little-endian `CudaTexSlot` at `data[offset..]`.
+pub fn CudaTexSlot.unpack(data: [u8], offset: u64) -> CudaTexSlot fails { ExtrasError } {
+    let _ = checked_range_u64(offset, CUBIN_TEX_SLOT_BYTES, data.len(), "CudaTexSlot")?
+    CudaTexSlot {
+        tex_id: std.bytes.load_u64_le(data, offset)
+        utex_id: std.bytes.load_u64_le(data, offset + 8u64)
+        smp_id: std.bytes.load_u64_le(data, offset + 16u64)
+        valid: std.bytes.load_u32_le(data, offset + 24u64)
+        pad: std.bytes.load_u32_le(data, offset + 28u64)
+    }
+}
+
+/// One CUDA surface-object entry (24 B). Matches `struct CudaSurfSlot` in
+/// `cubin_metal/msl_preamble.blood`.
+@repr(C, nopad)
+@derive(Copy, Eq, Hash, Show)
+pub struct CudaSurfSlot {
+    pub rw_id: u64 = 0u64
+    pub urw_id: u64 = 0u64
+    pub valid: u32 = 0u32
+    pub fmt: u32 = 0u32
+}
+
+/// Serialize `s` to its exact 24-byte little-endian layout.
+pub fn CudaSurfSlot.pack(s: CudaSurfSlot) -> [u8; 24] {
+    let out: [u8; 24] = [0u8; 24]
+    std.bytes.store_u64_le_slice(mut out, 0u64, s.rw_id)
+    std.bytes.store_u64_le_slice(mut out, 8u64, s.urw_id)
+    std.bytes.store_u32_le_slice(mut out, 16u64, s.valid)
+    std.bytes.store_u32_le_slice(mut out, 20u64, s.fmt)
+    out
+}
+
+/// Deserialize a 24-byte little-endian `CudaSurfSlot` at `data[offset..]`.
+pub fn CudaSurfSlot.unpack(data: [u8], offset: u64) -> CudaSurfSlot fails { ExtrasError } {
+    let _ = checked_range_u64(offset, CUBIN_SURF_SLOT_BYTES, data.len(), "CudaSurfSlot")?
+    CudaSurfSlot {
+        rw_id: std.bytes.load_u64_le(data, offset)
+        urw_id: std.bytes.load_u64_le(data, offset + 8u64)
+        valid: std.bytes.load_u32_le(data, offset + 16u64)
+        fmt: std.bytes.load_u32_le(data, offset + 20u64)
+    }
+}
+
+/// Per-dispatch shared-memory / read-only global descriptor (16 B) staged at
+/// `[[buffer(2)]]` when `CompiledCubin.uses_smem_info` is true.
+@repr(C, nopad)
+@derive(Copy, Eq, Hash, Show)
+pub struct CubinSmemInfo {
+    pub dyn_bytes: u32 = 0u32
+    pub tg_stride: u32 = 0u32
+    pub ro_globals_va: u64 = 0u64
+}
+
+/// Serialize `info` to its exact 16-byte little-endian layout.
+pub fn CubinSmemInfo.pack(info: CubinSmemInfo) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    std.bytes.store_u32_le_slice(mut out, 0u64, info.dyn_bytes)
+    std.bytes.store_u32_le_slice(mut out, 4u64, info.tg_stride)
+    std.bytes.store_u64_le_slice(mut out, 8u64, info.ro_globals_va)
+    out
+}
+
+/// Deserialize a 16-byte little-endian `CubinSmemInfo` at `data[offset..]`.
+pub fn CubinSmemInfo.unpack(data: [u8], offset: u64) -> CubinSmemInfo fails { ExtrasError } {
+    let _ = checked_range_u64(offset, CUBIN_SMEM_INFO_BYTES, data.len(), "CubinSmemInfo")?
+    CubinSmemInfo {
+        dyn_bytes: std.bytes.load_u32_le(data, offset)
+        tg_stride: std.bytes.load_u32_le(data, offset + 4u64)
+        ro_globals_va: std.bytes.load_u64_le(data, offset + 8u64)
+    }
+}
+
+/// Opaque handle returned by `CubinRuntime.create_shader` (`8 B`, `Copy`).
+/// `raw == 0` represents the null/invalid handle.
+@repr(C)
+@derive(Copy, Eq, Hash, Show)
+pub struct CubinHandle {
+    pub raw: u64
+}
+
+pub fn CubinHandle.null() -> CubinHandle { CubinHandle { raw: 0u64 } }
+pub fn CubinHandle.is_null(h: CubinHandle) -> bool { h.raw == 0u64 }
+pub fn CubinHandle.to_raw(h: CubinHandle) -> u64 { h.raw }
+pub fn CubinHandle.from_raw(raw: u64) -> CubinHandle { CubinHandle { raw } }
+
+// ---------------------------------------------------------------------------
+// Configuration & dump-callback record (no direct FS writes in `caps: []`)
+// ---------------------------------------------------------------------------
+
+/// Configuration for a caller-owned `CubinRuntime` (non-`Copy`).
+///
+/// `d3d12_extras` declares `caps: []`, so setting `dump_dir` never performs
+/// direct filesystem I/O inside this package. Instead, callers that want
+/// translated MSL written to disk (e.g. `port-runner`) call
+/// `CubinRuntime.create_shader_with_dumps` and persist the returned
+/// `CubinMslDump` payloads using their own `.Fs` capability.
+@derive(Eq, Show)
+pub struct CubinConfig {
+    pub nax_mode: cubin_metal.NaxMode = .Auto
+    pub dump_dir: Option<str> = .None
+}
+
+/// Default configuration (`nax_mode: .Auto`, `dump_dir: .None`).
+pub fn CubinConfig.default() -> CubinConfig {
+    CubinConfig {}
+}
+
+/// Return `cfg.dump_dir` if present and non-empty.
+pub fn CubinConfig.effective_dump_dir(cfg: CubinConfig) -> Option<str> {
+    match cfg.dump_dir {
+        .Some(d) if !d.is_empty() => .Some(d.clone())
+        _ => .None
+    }
+}
+
+/// Resolve whether `mma.sync.aligned.m16n8k16` FP16 ops lower to
+/// `mpp::tensor_ops::matmul2d` for `core` (`.Auto` enables on `Apple9+`
+/// Metal 4 GPUs, matching Rust `cubin::nax_mma_enabled`).
+pub fn CubinConfig.resolve_nax(cfg: CubinConfig, core: metal_core.device.Device) -> bool {
+    cubin_nax_enabled(cfg.nax_mode, core.apple_gpu_family, core.metal4)
+}
+
+/// Resolve NAX lowering from raw `(mode, apple_gpu_family, metal4)` fields.
+pub fn cubin_nax_enabled(mode: cubin_metal.NaxMode, apple_gpu_family: u32, metal4: bool) -> bool {
+    match mode {
+        .Auto => apple_gpu_family >= 9u32 && metal4
+        .Off => false
+        .On | .Both => true
+    }
+}
+
+/// Translated MSL artifact emitted when `CubinConfig.dump_dir` is configured.
+@derive(Eq, Show)
+pub struct CubinMslDump {
+    pub dir: str
+    pub filename: str
+    pub entry_name: str
+    pub msl: str
+}
+
+/// Variant flags included in a canonical `CubinMslDump` filename (`2 B`, `Copy`).
+@derive(Copy, Eq, Hash, Show)
+pub struct CubinDumpFlags {
+    pub uses_device_shared: bool = false
+    pub uses_nax_mma: bool = false
+}
+
+/// Format the canonical dump filename matching Rust `cubin/mod.rs`:
+/// `<fnv1a64:016x>_<entry_name>[_devsmem][_nax].metal`.
+pub fn format_cubin_dump_filename(
+    blob_hash: u64,
+    entry_name: str,
+    flags: CubinDumpFlags,
+) -> str {
+    let hex = format_hex_u64_16(blob_hash)
+    let s_dev = if flags.uses_device_shared { "_devsmem" } else { "" }
+    let s_nax = if flags.uses_nax_mma { "_nax" } else { "" }
+    "${hex}_${entry_name}${s_dev}${s_nax}.metal"
+}
+
+// ---------------------------------------------------------------------------
+// Internal numeric & buffer helpers
+// ---------------------------------------------------------------------------
+
+priv fn hex_nibble(v: u64) -> u8 {
+    let d = v & 0x0Fu64
+    let zero: u8 = '0'
+    let lower_a: u8 = 'a'
+    if d < 10u64 { zero + d.to_u8() } else { lower_a + (d - 10u64).to_u8() }
+}
+
+priv fn format_hex_u64_16(v: u64) -> str {
+    let buf: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        let shift = (15u64 - i) * 4u64
+        buf[i] = hex_nibble(v >> shift)
+    }
+    try { std.text.from_utf8_slice(buf)? } catch { std.Malformed { .. } => "0000000000000000" }
+}
+
+@overflow(wrap)
+priv fn advance_cubin_handle(cur: u64) -> u64 {
+    let next = cur + 1u64
+    if next == 0u64 { 1u64 } else { next }
+}
+
+fn zero_shared_buffer(
+    buf: port_metal4.Buffer,
+    len: u64,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    if len == 0u64 { return }
+    let cpu = buf.contents()
+    if cpu != 0u64 {
+        port_guest_mem.GuestMemSys.zero(cpu, len)
+        return
+    }
+    let chunk: [u8; 4096] = [0u8; 4096]
+    let off: u64 = 0u64
+    while off < len {
+        let take = std.num.min(len - off, 4096u64)
+        try { buf.write(off, chunk[0u64..take])? } catch { e => fail err_from_metal(e) }
+        off += take
+    }
+}
+
+priv fn normalize_block(block: [u32; 3]) -> [u32; 3] {
+    [
+        if block[0] == 0u32 { 1u32 } else { block[0] },
+        if block[1] == 0u32 { 1u32 } else { block[1] },
+        if block[2] == 0u32 { 1u32 } else { block[2] },
+    ]
+}
+
+priv fn compute_block_warps(norm_block: [u32; 3]) -> u64 {
+    let xy = norm_block[0].to_u64() * norm_block[1].to_u64()
+    let xyz = std.u64.saturating_mul(xy, norm_block[2].to_u64())
+    if xyz == 0u64 {
+        return 1u64
+    }
+    let warps = (xyz - 1u64) / 32u64 + 1u64
+    if warps == 0u64 { 1u64 } else { warps }
+}
+
+priv fn compute_base_smem(
+    uses_dynamic_shared: bool,
+    dyn_shared_offset: u64,
+    shared_bytes: u64,
+) -> u64 fails { ExtrasError } {
+    if uses_dynamic_shared || dyn_shared_offset > 0u64 {
+        dyn_shared_offset
+    } else {
+        align_up_u64(shared_bytes, 16u64, "cubin static shared memory")?
+    }
+}
+
+priv fn compute_tg_stride(
+    uses_dynamic_shared: bool,
+    dyn_shared_offset: u64,
+    shared_bytes: u64,
+    dyn_shared_bytes: u32,
+) -> u64 fails { ExtrasError } {
+    let base = compute_base_smem(uses_dynamic_shared, dyn_shared_offset, shared_bytes)?
+    let sum = checked_add_u64(base, dyn_shared_bytes.to_u64(), "cubin threadgroup memory size")?
+    let aligned = align_up_u64(sum, 16u64, "cubin threadgroup memory stride")?
+    std.num.max(aligned, 16u64)
+}
+
+// ---------------------------------------------------------------------------
+// MSL compilation & 4-buffer argument table
+// ---------------------------------------------------------------------------
+
+/// Return the ordered 3-element `port_metal4.LANG_VERSION_*` probe list for
+/// `msl`. Prefers MSL 4.1 (`0x40001`) -> 4.0 (`0x40000`) -> default (`0`) when
+/// the GPU exposes Neural Accelerators or `msl` references `mpp::tensor_ops`;
+/// otherwise tries 4.0 -> 4.1 -> default (matching Rust `cubin::compile_msl`).
+pub fn cubin_msl_version_order(has_neural_accelerators: bool, msl: str) -> [u32; 3] {
+    if has_neural_accelerators || msl.contains("mpp::tensor_ops") {
+        [
+            port_metal4.LANG_VERSION_4_1,
+            port_metal4.LANG_VERSION_4_0,
+            port_metal4.LANG_VERSION_DEFAULT,
+        ]
+    } else {
+        [
+            port_metal4.LANG_VERSION_4_0,
+            port_metal4.LANG_VERSION_4_1,
+            port_metal4.LANG_VERSION_DEFAULT,
+        ]
+    }
+}
+
+/// Compile `msl` into a `port_metal4.Library` with `MATH_MODE_SAFE` (and
+/// `MTLMathFloatingPointFunctionsPrecise` + IEEE RNE), returning `(lib, version)`.
+/// Caller owns the returned library and must call `port_metal4.release`.
+pub fn compile_cubin_msl(
+    dev: d3d12_resources.D3d12Device,
+    msl: str,
+    label: str,
+) -> (port_metal4.Library, u32) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if msl.is_empty() {
+        fail .InvalidArg { message: "cubin: compile $label: empty MSL source" }
+    }
+    let has_nax = try { dev.core()?.has_neural_accelerators() } catch { e => fail err_from_resource(e) }
+    let mtl = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+    let versions = cubin_msl_version_order(has_nax, msl)
+    let last_err = "unknown Metal compile failure"
+    for i in 0u64..3u64 {
+        let ver = versions[i]
+        match (try port_metal4.Library.from_source(mtl, msl, ver, port_metal4.MATH_MODE_SAFE, false)) {
+            .Ok(lib) => return (lib, ver)
+            .Err(e) => { last_err = err_from_metal(e).message() }
+        }
+    }
+    fail .Failed { message: "cubin: compile $label: $last_err" }
+}
+
+/// Allocate a 4-buffer Metal 4 argument table (`[params, obj_table, smem_info, smem_pool]`).
+pub fn new_cubin_argument_table(
+    mtl: port_metal4.Device,
+    label: str,
+) -> port_metal4.ArgumentTable needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if mtl.is_null() {
+        fail .InvalidArg { message: "cubin: null Metal device for argument table" }
+    }
+    let lbl = non_empty_label(label, "port cubin kernels")
+    let flags = port_metal4.ArgumentTableFlags {
+        init_bindings: true
+        support_attr_strides: false
+    }
+    try {
+        port_metal4.ArgumentTable.new_v2(mtl, CUBIN_ARG_TABLE_BUF_COUNT, 0u32, 0u32, flags, lbl)?
+    } catch {
+        e => fail err_from_metal(e)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `ObjTable` (CUDA texture & surface object table + `atom_locks` + default sampler)
+// ---------------------------------------------------------------------------
+
+/// Resident GPU-visible table of 1-based CUDA texture and surface descriptors
+/// plus striped 64-bit atomic lock buffer and fallback sampler (non-`Copy`).
+pub struct ObjTable {
+    buf: port_metal4.Buffer
+    atom_locks_buf: port_metal4.Buffer
+    gpu_va: u64
+    atom_locks_va: u64
+    total_bytes: u64
+    default_sampler: port_metal4.SamplerState
+    default_sampler_id: u64
+    tex_cap: u32
+    surf_cap: u32
+    surf_offset: u64
+    tex_map: Map<(u64, u64), u32>
+    tex_next: u32
+    surf_map: Map<u64, u32>
+    surf_next: u32
+    destroyed: bool
+}
+
+/// Compute `(surf_offset, total_bytes)` for an `ObjTable` with `(tex_cap, surf_cap)`.
+pub fn obj_table_layout(tex_cap: u32, surf_cap: u32) -> (u64, u64) fails { ExtrasError } {
+    if tex_cap == 0u32 || tex_cap > CUBIN_MAX_TEX_SLOTS {
+        fail .InvalidArg {
+            message: "cubin: ObjTable tex_cap ($tex_cap) must be in 1..=$CUBIN_MAX_TEX_SLOTS"
+        }
+    }
+    if surf_cap == 0u32 || surf_cap > CUBIN_MAX_SURF_SLOTS {
+        fail .InvalidArg {
+            message: "cubin: ObjTable surf_cap ($surf_cap) must be in 1..=$CUBIN_MAX_SURF_SLOTS"
+        }
+    }
+    let tex_bytes = checked_mul_u64(tex_cap.to_u64(), CUBIN_TEX_SLOT_BYTES, "ObjTable tex region")?
+    let surf_offset = checked_add_u64(CUBIN_OBJ_TABLE_TEX_OFFSET, tex_bytes, "ObjTable surf offset")?
+    let surf_bytes = checked_mul_u64(surf_cap.to_u64(), CUBIN_SURF_SLOT_BYTES, "ObjTable surf region")?
+    let total_bytes = checked_add_u64(surf_offset, surf_bytes, "ObjTable total bytes")?
+    (surf_offset, total_bytes)
+}
+
+/// Allocate an `ObjTable` with the default capacities (`8192` textures, `4096` surfaces).
+pub fn ObjTable.new(
+    dev: d3d12_resources.D3d12Device,
+) -> ObjTable needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    ObjTable.new_with_caps(dev, CUBIN_MAX_TEX_SLOTS, CUBIN_MAX_SURF_SLOTS)?
+}
+
+/// Allocate an `ObjTable` with custom bounded capacities (`1..=8192` textures,
+/// `1..=4096` surfaces). Slot `0` is reserved as the invalid handle.
+pub fn ObjTable.new_with_caps(
+    dev: d3d12_resources.D3d12Device,
+    tex_cap: u32,
+    surf_cap: u32,
+) -> ObjTable needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    let (surf_offset, total_bytes) = obj_table_layout(tex_cap, surf_cap)?
+    let mtl = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+    let shared_opts = port_metal4.RESOURCE_STORAGE_SHARED | port_metal4.RESOURCE_HAZARD_UNTRACKED
+
+    let buf = try {
+        port_metal4.Buffer.new(mtl, total_bytes, shared_opts, "port cubin object table")?
+    } catch {
+        e => fail err_from_metal(e)
+    }
+    errdefer port_metal4.release(buf.handle())
+    zero_shared_buffer(buf, total_bytes)?
+
+    let atom_locks_buf = try {
+        port_metal4.Buffer.new(mtl, CUBIN_ATOM_LOCKS_BYTES, shared_opts, "port cubin atomic64 locks")?
+    } catch {
+        e => fail err_from_metal(e)
+    }
+    errdefer port_metal4.release(atom_locks_buf.handle())
+    zero_shared_buffer(atom_locks_buf, CUBIN_ATOM_LOCKS_BYTES)?
+
+    let gpu_va = buf.gpu_address()
+    let atom_locks_va = atom_locks_buf.gpu_address()
+    let hdr = CudaObjTableHeader {
+        tex_va: checked_add_u64(gpu_va, CUBIN_OBJ_TABLE_TEX_OFFSET, "ObjTable tex_va")?
+        surf_va: checked_add_u64(gpu_va, surf_offset, "ObjTable surf_va")?
+        atom_locks_va
+        tex_cap
+        surf_cap
+        atom_lock_mask: CUBIN_ATOM_LOCK_COUNT - 1u32
+        _pad: 0u32
+    }
+    try { buf.write(0u64, hdr.pack_padded())? } catch { e => fail err_from_metal(e) }
+
+    let sdesc = port_metal4.SamplerDescV2.linear_clamp()
+    sdesc.min_filter = port_metal4.SAMPLER_FILTER_NEAREST
+    sdesc.mag_filter = port_metal4.SAMPLER_FILTER_NEAREST
+    sdesc.mip_filter = port_metal4.SAMPLER_MIP_NEAREST
+    sdesc.s_addr = port_metal4.SAMPLER_ADDR_CLAMP_TO_EDGE
+    sdesc.t_addr = port_metal4.SAMPLER_ADDR_CLAMP_TO_EDGE
+    sdesc.r_addr = port_metal4.SAMPLER_ADDR_CLAMP_TO_EDGE
+    sdesc.support_arg_buffers = 1i32
+    let default_sampler = try {
+        port_metal4.SamplerState.new_v2(mtl, sdesc, "port cubin default sampler")?
+    } catch {
+        e => fail err_from_metal(e)
+    }
+    errdefer port_metal4.release(default_sampler.handle())
+    let default_sampler_id = default_sampler.gpu_resource_id()
+
+    try { dev.add_resident(atom_locks_buf.handle())? } catch { e => fail err_from_resource(e) }
+    if (try dev.add_resident(buf.handle())) is .Err(e) {
+        let _ = (try dev.remove_resident(atom_locks_buf.handle())).is_ok()
+        fail err_from_resource(e)
+    }
+
+    ObjTable {
+        buf
+        atom_locks_buf
+        gpu_va
+        atom_locks_va
+        total_bytes
+        default_sampler
+        default_sampler_id
+        tex_cap
+        surf_cap
+        surf_offset
+        tex_map: Map.new()
+        tex_next: 1u32
+        surf_map: Map.new()
+        surf_next: 1u32
+        destroyed: false
+    }
+}
+
+priv fn ObjTable.require_alive(tbl: ObjTable) fails { ExtrasError } {
+    if tbl.destroyed || tbl.buf.is_null() {
+        fail .InvalidCall { message: "cubin: ObjTable has been destroyed" }
+    }
+}
+
+pub fn ObjTable.gpu_va(tbl: ObjTable) -> u64 { tbl.gpu_va }
+pub fn ObjTable.atom_locks_va(tbl: ObjTable) -> u64 { tbl.atom_locks_va }
+pub fn ObjTable.total_bytes(tbl: ObjTable) -> u64 { tbl.total_bytes }
+pub fn ObjTable.surf_offset(tbl: ObjTable) -> u64 { tbl.surf_offset }
+pub fn ObjTable.tex_cap(tbl: ObjTable) -> u32 { tbl.tex_cap }
+pub fn ObjTable.surf_cap(tbl: ObjTable) -> u32 { tbl.surf_cap }
+pub fn ObjTable.tex_count(tbl: ObjTable) -> u32 { tbl.tex_next - 1u32 }
+pub fn ObjTable.surf_count(tbl: ObjTable) -> u32 { tbl.surf_next - 1u32 }
+pub fn ObjTable.default_sampler_id(tbl: ObjTable) -> u64 { tbl.default_sampler_id }
+pub fn ObjTable.buffer_handle(tbl: ObjTable) -> port_metal4.MtlHandle { tbl.buf.handle() }
+pub fn ObjTable.atom_locks_handle(tbl: ObjTable) -> port_metal4.MtlHandle { tbl.atom_locks_buf.handle() }
+pub fn ObjTable.default_sampler_handle(tbl: ObjTable) -> port_metal4.MtlHandle { tbl.default_sampler.handle() }
+pub fn ObjTable.is_destroyed(tbl: ObjTable) -> bool { tbl.destroyed }
+
+/// Read a bounded slice of raw bytes from the backing `ObjTable` GPU buffer.
+pub fn ObjTable.read_bytes(
+    tbl: ObjTable,
+    offset: u64,
+    mut dst: [u8],
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    tbl.require_alive()?
+    let _ = checked_range_u64(offset, dst.len(), tbl.total_bytes, "ObjTable.read_bytes")?
+    try { tbl.buf.read(offset, mut dst)? } catch { e => fail err_from_metal(e) }
+}
+
+/// Read the `CudaObjTableHeader` stored at byte offset `0`.
+pub fn ObjTable.read_header(
+    tbl: ObjTable,
+) -> CudaObjTableHeader needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let raw: [u8; 40] = [0u8; 40]
+    tbl.read_bytes(0u64, mut raw)?
+    CudaObjTableHeader.unpack(raw, 0u64)?
+}
+
+/// Read `CudaTexSlot[idx]` (bounds-checked against `tex_cap`).
+pub fn ObjTable.read_tex_slot(
+    tbl: ObjTable,
+    idx: u32,
+) -> CudaTexSlot needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    tbl.require_alive()?
+    if idx >= tbl.tex_cap {
+        fail .OutOfBounds { message: "cubin: texture slot $idx out of bounds (cap ${tbl.tex_cap})" }
+    }
+    let off = CUBIN_OBJ_TABLE_TEX_OFFSET + idx.to_u64() * CUBIN_TEX_SLOT_BYTES
+    let raw: [u8; 32] = [0u8; 32]
+    try { tbl.buf.read(off, mut raw)? } catch { e => fail err_from_metal(e) }
+    CudaTexSlot.unpack(raw, 0u64)?
+}
+
+/// Read `CudaSurfSlot[idx]` (bounds-checked against `surf_cap`).
+pub fn ObjTable.read_surf_slot(
+    tbl: ObjTable,
+    idx: u32,
+) -> CudaSurfSlot needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    tbl.require_alive()?
+    if idx >= tbl.surf_cap {
+        fail .OutOfBounds { message: "cubin: surface slot $idx out of bounds (cap ${tbl.surf_cap})" }
+    }
+    let off = tbl.surf_offset + idx.to_u64() * CUBIN_SURF_SLOT_BYTES
+    let raw: [u8; 24] = [0u8; 24]
+    try { tbl.buf.read(off, mut raw)? } catch { e => fail err_from_metal(e) }
+    CudaSurfSlot.unpack(raw, 0u64)?
+}
+
+/// Register `(tex_id, smp_id)` (substituting `default_sampler_id` when
+/// `smp_id == 0`), deduplicating on `(tex_id, effective_smp)` and returning a
+/// 1-based `u32` handle (`0` when `tex_id == 0`).
+pub fn ObjTable.insert_tex(
+    mut tbl: ObjTable,
+    tex_id: u64,
+    smp_id: u64,
+) -> u32 needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    tbl.require_alive()?
+    if tex_id == 0u64 {
+        return 0u32
+    }
+    let smp = if smp_id != 0u64 { smp_id } else { tbl.default_sampler_id }
+    if tbl.tex_map.lookup((tex_id, smp)) is .Some(idx) {
+        return idx
+    }
+    if tbl.tex_next >= tbl.tex_cap {
+        fail .OutOfMemory {
+            message: "cubin: CUDA texture object table exhausted (${tbl.tex_cap} slots)"
+        }
+    }
+    let idx = tbl.tex_next
+    let slot = CudaTexSlot {
+        tex_id
+        utex_id: tex_id
+        smp_id: smp
+        valid: 1u32
+        pad: 0u32
+    }
+    let off = CUBIN_OBJ_TABLE_TEX_OFFSET + idx.to_u64() * CUBIN_TEX_SLOT_BYTES
+    try { tbl.buf.write(off, slot.pack())? } catch { e => fail err_from_metal(e) }
+    tbl.tex_next = idx + 1u32
+    tbl.tex_map.insert((tex_id, smp), idx)
+    idx
+}
+
+/// Register UAV resource ID `rw_id` with optional `DXGI_FORMAT` `fmt`,
+/// deduplicating on `rw_id` (and backfilling `fmt` if the existing slot had
+/// `fmt == 0` and the new `fmt != 0`, matching Rust `ObjTable::insert_surf`).
+pub fn ObjTable.insert_surf(
+    mut tbl: ObjTable,
+    rw_id: u64,
+    fmt: u32,
+) -> u32 needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    tbl.require_alive()?
+    if rw_id == 0u64 {
+        return 0u32
+    }
+    if tbl.surf_map.lookup(rw_id) is .Some(idx) {
+        if fmt != 0u32 {
+            let off = tbl.surf_offset + idx.to_u64() * CUBIN_SURF_SLOT_BYTES
+            let raw: [u8; 24] = [0u8; 24]
+            try { tbl.buf.read(off, mut raw)? } catch { e => fail err_from_metal(e) }
+            let cur = CudaSurfSlot.unpack(raw, 0u64)?
+            if cur.fmt == 0u32 {
+                cur.fmt = fmt
+                try { tbl.buf.write(off, cur.pack())? } catch { e => fail err_from_metal(e) }
+            }
+        }
+        return idx
+    }
+    if tbl.surf_next >= tbl.surf_cap {
+        fail .OutOfMemory {
+            message: "cubin: CUDA surface object table exhausted (${tbl.surf_cap} slots)"
+        }
+    }
+    let idx = tbl.surf_next
+    let slot = CudaSurfSlot {
+        rw_id
+        urw_id: rw_id
+        valid: 1u32
+        fmt
+    }
+    let off = tbl.surf_offset + idx.to_u64() * CUBIN_SURF_SLOT_BYTES
+    try { tbl.buf.write(off, slot.pack())? } catch { e => fail err_from_metal(e) }
+    tbl.surf_next = idx + 1u32
+    tbl.surf_map.insert(rw_id, idx)
+    idx
+}
+
+/// Remove `ObjTable` buffers from device residency (when `dev` is still alive)
+/// and release buffers plus the default sampler (idempotent).
+pub fn ObjTable.destroy(
+    mut tbl: ObjTable,
+    dev: d3d12_resources.D3d12Device,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if tbl.destroyed { return }
+    tbl.destroyed = true
+    let alive = !dev.is_destroyed()
+    if !tbl.buf.is_null() {
+        if alive {
+            let _ = (try dev.remove_resident(tbl.buf.handle())).is_ok()
+        }
+        port_metal4.release(tbl.buf.handle())
+        tbl.buf = port_metal4.Buffer.null()
+    }
+    if !tbl.atom_locks_buf.is_null() {
+        if alive {
+            let _ = (try dev.remove_resident(tbl.atom_locks_buf.handle())).is_ok()
+        }
+        port_metal4.release(tbl.atom_locks_buf.handle())
+        tbl.atom_locks_buf = port_metal4.Buffer.null()
+    }
+    if !tbl.default_sampler.is_null() {
+        port_metal4.release(tbl.default_sampler.handle())
+        tbl.default_sampler = port_metal4.SamplerState.null()
+    }
+    tbl.gpu_va = 0u64
+    tbl.atom_locks_va = 0u64
+    tbl.default_sampler_id = 0u64
+    tbl.tex_map = Map.new()
+    tbl.surf_map = Map.new()
+    tbl.tex_next = 1u32
+    tbl.surf_next = 1u32
+}
+
+// ---------------------------------------------------------------------------
+// `CompiledCubin` (translated kernel metadata + optional `ro_globals` + lazy PSO)
+// ---------------------------------------------------------------------------
+
+/// Translated, dispatch-ready Metal 4 compute kernel for a single CUDA entry
+/// point (non-`Copy`). The Metal compute pipeline state is compiled lazily on
+/// first launch (or via `CompiledCubin.pipeline`) so eagerly registered but
+/// unused shader variants pay zero Metal compile cost.
+pub struct CompiledCubin {
+    pub entry_name: str
+    pub msl_name: str
+    pub block: [u32; 3]
+    pub param_bytes: u64
+    pub shared_bytes: u64
+    pub dyn_shared_offset: u64
+    pub uses_dynamic_shared: bool
+    pub uses_device_shared: bool
+    pub uses_smem_info: bool
+    pub uses_nax_mma: bool
+    pub mma_tg_bytes: u64
+    pub local_bytes: u64
+    pub arch: u32
+    pub ro_globals_bytes: u64
+    ro_globals: port_metal4.Buffer
+    ro_globals_va: u64
+    pending_msl: str
+    label: str
+    pso: port_metal4.ComputePipeline
+    compiled_lang_version: u32
+    compile_error: Option<str>
+    destroyed: bool
+}
+
+pub fn CompiledCubin.is_compiled(c: CompiledCubin) -> bool { !c.pso.is_null() }
+pub fn CompiledCubin.has_compile_error(c: CompiledCubin) -> bool { c.compile_error.is_some() }
+pub fn CompiledCubin.compiled_lang_version(c: CompiledCubin) -> u32 { c.compiled_lang_version }
+pub fn CompiledCubin.has_ro_globals(c: CompiledCubin) -> bool { !c.ro_globals.is_null() }
+pub fn CompiledCubin.ro_globals_va(c: CompiledCubin) -> u64 { c.ro_globals_va }
+pub fn CompiledCubin.ro_globals_handle(c: CompiledCubin) -> port_metal4.MtlHandle { c.ro_globals.handle() }
+pub fn CompiledCubin.pso_handle(c: CompiledCubin) -> port_metal4.MtlHandle { c.pso.handle() }
+pub fn CompiledCubin.label(c: CompiledCubin) -> str { c.label.clone() }
+pub fn CompiledCubin.is_destroyed(c: CompiledCubin) -> bool { c.destroyed }
+
+priv fn CompiledCubin.from_translated(
+    dev: d3d12_resources.D3d12Device,
+    tk: cubin_metal.TranslatedKernel,
+    norm_block: [u32; 3],
+    arch: u32,
+) -> CompiledCubin needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    let ro_bytes_len = tk.ro_global_bytes.len()
+    let (ro_buf, ro_va): (port_metal4.Buffer, u64) = if ro_bytes_len > 0u64 {
+        let mtl = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+        let len = std.num.max(align_up_u64(ro_bytes_len, 16u64, "cubin ro_globals align")?, 16u64)
+        let opts = port_metal4.RESOURCE_STORAGE_SHARED | port_metal4.RESOURCE_HAZARD_UNTRACKED
+        let b = try {
+            port_metal4.Buffer.new(mtl, len, opts, "port cubin ro_globals")?
+        } catch {
+            e => fail err_from_metal(e)
+        }
+        errdefer port_metal4.release(b.handle())
+        zero_shared_buffer(b, len)?
+        try { b.write(0u64, tk.ro_global_bytes.view_of())? } catch { e => fail err_from_metal(e) }
+        try { dev.add_resident(b.handle())? } catch { e => fail err_from_resource(e) }
+        (b, b.gpu_address())
+    } else {
+        (port_metal4.Buffer.null(), 0u64)
+    }
+    let lbl = "${tk.entry_name} (sm_$arch, ${norm_block[0]}x${norm_block[1]}x${norm_block[2]})"
+    CompiledCubin {
+        entry_name: tk.entry_name.clone()
+        msl_name: tk.msl_name.clone()
+        block: norm_block
+        param_bytes: tk.param_bytes
+        shared_bytes: tk.shared_bytes
+        dyn_shared_offset: tk.dyn_shared_offset
+        uses_dynamic_shared: tk.uses_dynamic_shared
+        uses_device_shared: tk.uses_device_shared
+        uses_smem_info: tk.uses_smem_info
+        uses_nax_mma: tk.uses_nax_mma
+        mma_tg_bytes: tk.mma_tg_bytes
+        local_bytes: tk.local_bytes
+        arch
+        ro_globals_bytes: ro_bytes_len
+        ro_globals: ro_buf
+        ro_globals_va: ro_va
+        pending_msl: tk.msl.clone()
+        label: move lbl
+        pso: port_metal4.ComputePipeline.null()
+        compiled_lang_version: 0u32
+        compile_error: .None
+        destroyed: false
+    }
+}
+
+/// Ensure the Metal 4 compute pipeline state is compiled (lazy; caches both
+/// success and failure, and frees the retained pending MSL string once run).
+pub fn CompiledCubin.pipeline(
+    mut c: CompiledCubin,
+    dev: d3d12_resources.D3d12Device,
+    compiler: port_metal4.Compiler,
+) -> port_metal4.ComputePipeline needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if c.destroyed {
+        fail .InvalidCall { message: "cubin: CompiledCubin has been destroyed" }
+    }
+    if !c.pso.is_null() {
+        return c.pso
+    }
+    if c.compile_error is .Some(msg) {
+        fail .Failed { message: msg.clone() }
+    }
+    if compiler.is_null() {
+        fail .InvalidArg { message: "cubin: null MTL4Compiler for ${c.entry_name}" }
+    }
+    let msl = std.mem.replace(mut c.pending_msl, "")
+    if msl.is_empty() {
+        let msg = "cubin: missing MSL for ${c.entry_name}"
+        c.compile_error = .Some(msg.clone())
+        fail .Failed { message: msg }
+    }
+    let (lib, ver) = match (try compile_cubin_msl(dev, msl, c.label)) {
+        .Ok(pair) => pair
+        .Err(e) => {
+            let msg = e.message()
+            c.compile_error = .Some(msg.clone())
+            fail .Failed { message: msg }
+        }
+    }
+    defer port_metal4.release(lib.handle())
+    let opts = port_metal4.ComputePipelineOpts.defaults()
+    opts.req_tg_x = c.block[0]
+    opts.req_tg_y = c.block[1]
+    opts.req_tg_z = c.block[2]
+    let pso = match (try port_metal4.ComputePipeline.new_v2(
+        compiler,
+        port_metal4.Archive.null(),
+        port_metal4.PipelineSerializer.null(),
+        lib,
+        c.msl_name,
+        opts,
+        c.label,
+    )) {
+        .Ok(p) => p
+        .Err(e) => {
+            let msg = "cubin: PSO ${c.label}: ${err_from_metal(e).message()}"
+            c.compile_error = .Some(msg.clone())
+            fail .Failed { message: msg }
+        }
+    }
+    c.pso = pso
+    c.compiled_lang_version = ver
+    pso
+}
+
+/// Remove `ro_globals` from residency (when `dev` is alive) and release Metal
+/// handles owned by `c` (idempotent).
+pub fn CompiledCubin.destroy(
+    mut c: CompiledCubin,
+    dev: d3d12_resources.D3d12Device,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if c.destroyed { return }
+    c.destroyed = true
+    if !c.pso.is_null() {
+        port_metal4.release(c.pso.handle())
+        c.pso = port_metal4.ComputePipeline.null()
+    }
+    if !c.ro_globals.is_null() {
+        if !dev.is_destroyed() {
+            let _ = (try dev.remove_resident(c.ro_globals.handle())).is_ok()
+        }
+        port_metal4.release(c.ro_globals.handle())
+        c.ro_globals = port_metal4.Buffer.null()
+    }
+    c.ro_globals_va = 0u64
+    c.pending_msl = ""
+}
+
+// ---------------------------------------------------------------------------
+// `CubinRuntime` (caller-owned; zero global or TLS slots)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Hash)
+priv struct ShaderCacheKey {
+    hash_lo: u64
+    hash_hi: u64
+    entry: str
+    bx: u32
+    by: u32
+    bz: u32
+    force_device_shared: bool
+    use_nax_mma: bool
+}
+
+@derive(Copy, Eq, Hash)
+priv struct HandleBinding {
+    shader_idx: u64
+    dyn_shared_bytes: u32
+}
+
+/// Caller-owned CUDA fatbin/PTX Metal 4 compute runtime (non-`Copy`).
+///
+/// Owns its shader cache, handle table, lazily initialized `ObjTable`,
+/// `MTL4Compiler`, 4-buffer `MTL4ArgumentTable`, and spilled shared-memory
+/// scratch pool. Contains zero process-global or TLS state.
+pub struct CubinRuntime {
+    config: CubinConfig
+    compiler: port_metal4.Compiler
+    arg_table: port_metal4.ArgumentTable
+    obj_table: Option<ObjTable>
+    smem_pool: port_metal4.Buffer
+    smem_pool_bytes: u64
+    smem_pool_used: bool
+    retired_smem_pools: Vec<port_metal4.Buffer>
+    shaders: Vec<CompiledCubin>
+    cache: Map<ShaderCacheKey, u64>
+    handles: Map<u64, HandleBinding>
+    next_handle: u64
+    launch_count: u64
+    destroyed: bool
+}
+
+/// Construct a new `CubinRuntime` with default configuration. No Metal objects
+/// are allocated until first use.
+pub fn CubinRuntime.new() -> CubinRuntime {
+    CubinRuntime.with_config(CubinConfig.default())
+}
+
+/// Construct a new `CubinRuntime` with `config`. No Metal objects are allocated
+/// until first use.
+pub fn CubinRuntime.with_config(move config: CubinConfig) -> CubinRuntime {
+    CubinRuntime {
+        config: move config
+        compiler: port_metal4.Compiler.null()
+        arg_table: port_metal4.ArgumentTable.null()
+        obj_table: .None
+        smem_pool: port_metal4.Buffer.null()
+        smem_pool_bytes: 0u64
+        smem_pool_used: false
+        retired_smem_pools: []
+        shaders: []
+        cache: Map.new()
+        handles: Map.new()
+        next_handle: CUBIN_HANDLE_BASE
+        launch_count: 0u64
+        destroyed: false
+    }
+}
+
+priv fn CubinRuntime.require_alive(rt: CubinRuntime) fails { ExtrasError } {
+    if rt.destroyed {
+        fail .InvalidCall { message: "cubin: CubinRuntime has been destroyed" }
+    }
+}
+
+pub fn CubinRuntime.config(rt: CubinRuntime) -> view CubinConfig from { rt } { rt.config }
+pub fn CubinRuntime.is_destroyed(rt: CubinRuntime) -> bool { rt.destroyed }
+pub fn CubinRuntime.launch_count(rt: CubinRuntime) -> u64 { rt.launch_count }
+pub fn CubinRuntime.live_handle_count(rt: CubinRuntime) -> u64 { rt.handles.len() }
+pub fn CubinRuntime.cached_shader_count(rt: CubinRuntime) -> u64 { rt.shaders.len() }
+pub fn CubinRuntime.smem_pool_bytes(rt: CubinRuntime) -> u64 { rt.smem_pool_bytes }
+pub fn CubinRuntime.arg_table(rt: CubinRuntime) -> port_metal4.ArgumentTable { rt.arg_table }
+
+pub fn CubinRuntime.obj_table(rt: CubinRuntime) -> Option<view ObjTable> from { rt } {
+    match rt.obj_table {
+        .Some(tbl) => .Some(tbl)
+        .None => .None
+    }
+}
+
+priv fn CubinRuntime.ensure_compiler(
+    mut rt: CubinRuntime,
+    dev: d3d12_resources.D3d12Device,
+) -> port_metal4.Compiler needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    rt.require_alive()?
+    if !rt.compiler.is_null() {
+        return rt.compiler
+    }
+    let mtl = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+    let comp = try { port_metal4.Compiler.new(mtl)? } catch { e => fail err_from_metal(e) }
+    rt.compiler = comp
+    comp
+}
+
+priv fn CubinRuntime.ensure_arg_table(
+    mut rt: CubinRuntime,
+    dev: d3d12_resources.D3d12Device,
+) -> port_metal4.ArgumentTable needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    rt.require_alive()?
+    if !rt.arg_table.is_null() {
+        return rt.arg_table
+    }
+    let mtl = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+    let tbl = new_cubin_argument_table(mtl, "port cubin kernels")?
+    rt.arg_table = tbl
+    tbl
+}
+
+priv fn CubinRuntime.ensure_obj_table(
+    mut rt: CubinRuntime,
+    dev: d3d12_resources.D3d12Device,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    rt.require_alive()?
+    if rt.obj_table.is_none() {
+        let tbl = ObjTable.new(dev)?
+        rt.obj_table = .Some(move tbl)
+    }
+}
+
+priv fn CubinRuntime.ensure_obj_table_handles(
+    mut rt: CubinRuntime,
+    dev: d3d12_resources.D3d12Device,
+) -> (u64, port_metal4.MtlHandle, port_metal4.MtlHandle, port_metal4.MtlHandle)
+    needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys }
+    fails { ExtrasError }
+{
+    rt.ensure_obj_table(dev)?
+    match rt.obj_table {
+        .Some(tbl) => (
+            tbl.gpu_va(),
+            tbl.buffer_handle(),
+            tbl.atom_locks_handle(),
+            tbl.default_sampler_handle(),
+        )
+        .None => fail .Failed { message: "cubin: missing ObjTable after initialization" }
+    }
+}
+
+priv fn CubinRuntime.ensure_smem_pool(
+    mut rt: CubinRuntime,
+    dev: d3d12_resources.D3d12Device,
+    need_bytes: u64,
+) -> (u64, port_metal4.MtlHandle, bool)
+    needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys }
+    fails { ExtrasError }
+{
+    let need = std.num.max(align_up_u64(need_bytes, 16u64, "cubin smem pool align")?, 16u64)
+    if need > CUBIN_MAX_SPILLED_SMEM_POOL_BYTES {
+        fail .InvalidArg {
+            message: "cubin: spilled shared memory pool $need B exceeds $CUBIN_MAX_SPILLED_SMEM_POOL_BYTES B limit"
+        }
+    }
+    if !rt.smem_pool.is_null() && rt.smem_pool_bytes >= need {
+        return (rt.smem_pool.gpu_address(), rt.smem_pool.handle(), rt.smem_pool_used)
+    }
+    let doubled = std.u64.saturating_mul(rt.smem_pool_bytes, 2u64)
+    let raw_target = std.num.max(need, doubled)
+    let alloc_bytes = std.num.min(raw_target, CUBIN_MAX_SPILLED_SMEM_POOL_BYTES)
+    let mtl = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+    let opts = port_metal4.RESOURCE_STORAGE_PRIVATE | port_metal4.RESOURCE_HAZARD_UNTRACKED
+    let buf = try {
+        port_metal4.Buffer.new(mtl, alloc_bytes, opts, "port cubin spilled smem pool")?
+    } catch {
+        e => fail err_from_metal(e)
+    }
+    errdefer port_metal4.release(buf.handle())
+    try { dev.add_resident(buf.handle())? } catch { e => fail err_from_resource(e) }
+    if !rt.smem_pool.is_null() {
+        rt.retired_smem_pools.push(rt.smem_pool)
+    }
+    rt.smem_pool = buf
+    rt.smem_pool_bytes = alloc_bytes
+    rt.smem_pool_used = false
+    (buf.gpu_address(), buf.handle(), false)
+}
+
+/// Release any older, superseded spilled shared-memory pools. Caller must
+/// ensure no in-flight command buffers still reference earlier pools.
+pub fn CubinRuntime.reclaim_retired_smem(
+    mut rt: CubinRuntime,
+    dev: d3d12_resources.D3d12Device,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let alive = !dev.is_destroyed()
+    while (try rt.retired_smem_pools.pop()) is .Ok(b) {
+        if !b.is_null() {
+            if alive {
+                let _ = (try dev.remove_resident(b.handle())).is_ok()
+            }
+            port_metal4.release(b.handle())
+        }
+    }
+}
+
+priv fn CubinRuntime.translate_blob_with_opts(
+    rt: CubinRuntime,
+    dev: d3d12_resources.D3d12Device,
+    blob: [u8],
+    entry_name: Option<str>,
+    block: [u32; 3],
+    force_device_shared: bool,
+    use_nax_mma: bool,
+    has_nax_hw: bool,
+    mut dumps: Vec<CubinMslDump>,
+) -> (CompiledCubin, cubin_metal.TranslatedKernel)
+    needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys }
+    fails { ExtrasError }
+{
+    let norm_block = normalize_block(block)
+    let block_warps = compute_block_warps(norm_block)
+    let opts = cubin_metal.TranslateOptions {
+        entry_name: entry_name.clone()
+        force_device_shared
+        extra_func_ptx: []
+        use_nax_mma
+        use_fp8_nax: use_nax_mma && has_nax_hw
+        block_warps
+    }
+    let tk = try { cubin_metal.translate_container(blob, opts)? } catch { e => fail err_from_cubin(e) }
+    if rt.config.effective_dump_dir() is .Some(dir) {
+        let h = cubin_metal.fnv1a_64(blob)
+        let fname = format_cubin_dump_filename(
+            h,
+            tk.entry_name,
+            CubinDumpFlags { uses_device_shared: tk.uses_device_shared, uses_nax_mma: tk.uses_nax_mma },
+        )
+        dumps.push(CubinMslDump {
+            dir
+            filename: move fname
+            entry_name: tk.entry_name.clone()
+            msl: tk.msl.clone()
+        })
+    }
+    let compiled = CompiledCubin.from_translated(dev, tk, norm_block, tk.arch)?
+    (move compiled, move tk)
+}
+
+priv fn CubinRuntime.get_or_translate_shader(
+    mut rt: CubinRuntime,
+    dev: d3d12_resources.D3d12Device,
+    blob: [u8],
+    entry_name: Option<str>,
+    name_key: str,
+    hash_lo: u64,
+    hash_hi: u64,
+    norm_block: [u32; 3],
+    force_device_shared: bool,
+    use_nax_mma: bool,
+    has_nax_hw: bool,
+    mut dumps: Vec<CubinMslDump>,
+) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    let key = ShaderCacheKey {
+        hash_lo
+        hash_hi
+        entry: name_key.clone()
+        bx: norm_block[0]
+        by: norm_block[1]
+        bz: norm_block[2]
+        force_device_shared
+        use_nax_mma
+    }
+    if rt.cache.lookup(key) is .Some(idx) {
+        return idx
+    }
+    let (compiled, _) = rt.translate_blob_with_opts(
+        dev,
+        blob,
+        entry_name,
+        norm_block,
+        force_device_shared,
+        use_nax_mma,
+        has_nax_hw,
+        mut dumps,
+    )?
+    let idx = rt.shaders.len()
+    rt.shaders.push(move compiled)
+    rt.cache.insert(move key, idx)
+    idx
+}
+
+/// Translate and eagerly compile a single PTX entry (from a fatbin or plain PTX
+/// blob) without registering a handle. Caller owns the returned `CompiledCubin`
+/// and must call `CompiledCubin.destroy(dev)`.
+pub fn CubinRuntime.compile_blob(
+    mut rt: CubinRuntime,
+    dev: d3d12_resources.D3d12Device,
+    blob: [u8],
+    entry_name: Option<str>,
+    block: [u32; 3],
+) -> (CompiledCubin, cubin_metal.TranslatedKernel)
+    needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys }
+    fails { ExtrasError }
+{
+    rt.require_alive()?
+    let (family, is_metal4, has_nax_hw) = try {
+        let c = dev.core()?
+        (c.apple_gpu_family, c.metal4, c.has_neural_accelerators())
+    } catch {
+        e => fail err_from_resource(e)
+    }
+    let want_nax = cubin_nax_enabled(rt.config.nax_mode, family, is_metal4)
+    let ignored_dumps: Vec<CubinMslDump> = []
+    let (compiled, tk) = rt.translate_blob_with_opts(
+        dev,
+        blob,
+        entry_name,
+        block,
+        false,
+        want_nax,
+        has_nax_hw,
+        mut ignored_dumps,
+    )?
+    errdefer compiled.destroy(dev)
+    let comp = rt.ensure_compiler(dev)?
+    let _ = compiled.pipeline(dev, comp)?
+    (move compiled, move tk)
+}
+
+/// Create (or fetch from cache) a cubin compute shader and return its handle
+/// without triggering Metal PSO compilation (lazy until first launch).
+pub fn CubinRuntime.create_shader(
+    mut rt: CubinRuntime,
+    dev: d3d12_resources.D3d12Device,
+    blob: [u8],
+    block: [u32; 3],
+    entry_name: Option<str>,
+    dyn_shared_bytes: u32,
+) -> CubinHandle needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    let (h, _) = rt.create_shader_with_dumps(dev, blob, block, entry_name, dyn_shared_bytes)?
+    h
+}
+
+/// Like `create_shader`, also returning any `CubinMslDump` payloads generated
+/// for newly translated variants when `CubinConfig.dump_dir` is non-empty.
+pub fn CubinRuntime.create_shader_with_dumps(
+    mut rt: CubinRuntime,
+    dev: d3d12_resources.D3d12Device,
+    blob: [u8],
+    block: [u32; 3],
+    entry_name: Option<str>,
+    dyn_shared_bytes: u32,
+) -> (CubinHandle, Vec<CubinMslDump>)
+    needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys }
+    fails { ExtrasError }
+{
+    rt.require_alive()?
+    if dyn_shared_bytes.to_u64() > CUBIN_MAX_SPILLED_SMEM_PER_TG {
+        fail .InvalidArg {
+            message: "cubin: dynamic shared memory $dyn_shared_bytes B exceeds $CUBIN_MAX_SPILLED_SMEM_PER_TG B per-threadgroup limit"
+        }
+    }
+    let mtl = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+    let hw_max_tg = mtl.max_threadgroup_memory_length()
+    let max_tg = if hw_max_tg > 0u64 { hw_max_tg } else { CUBIN_MAX_THREADGROUP_BYTES }
+    let (family, is_metal4, has_nax_hw) = try {
+        let c = dev.core()?
+        (c.apple_gpu_family, c.metal4, c.has_neural_accelerators())
+    } catch {
+        e => fail err_from_resource(e)
+    }
+
+    let norm_block = normalize_block(block)
+    let name_key = match entry_name {
+        .Some(s) => s.clone()
+        .None => ""
+    }
+    let (hash_lo, hash_hi) = cubin_metal.fnv1a_128(blob, "$CUBIN_TRANSLATOR_VERSION:$name_key")
+    let initial_spill = dyn_shared_bytes.to_u64() > max_tg
+    let want_nax = cubin_nax_enabled(rt.config.nax_mode, family, is_metal4)
+    let dumps: Vec<CubinMslDump> = []
+
+    let shader_idx = rt.get_or_translate_shader(
+        dev,
+        blob,
+        entry_name,
+        name_key,
+        hash_lo,
+        hash_hi,
+        norm_block,
+        initial_spill,
+        want_nax,
+        has_nax_hw,
+        mut dumps,
+    )?
+
+    let base_smem = compute_base_smem(
+        rt.shaders[shader_idx].uses_dynamic_shared,
+        rt.shaders[shader_idx].dyn_shared_offset,
+        rt.shaders[shader_idx].shared_bytes,
+    )?
+    let total_raw = checked_add_u64(base_smem, dyn_shared_bytes.to_u64(), "cubin threadgroup memory size")?
+    let total_smem = align_up_u64(total_raw, 16u64, "cubin threadgroup memory align")?
+    if total_smem > CUBIN_MAX_SPILLED_SMEM_PER_TG {
+        fail .InvalidArg {
+            message: "cubin: total shared memory $total_smem B (static $base_smem B + dynamic $dyn_shared_bytes B) exceeds $CUBIN_MAX_SPILLED_SMEM_PER_TG B per-threadgroup limit"
+        }
+    }
+    let already_dev = rt.shaders[shader_idx].uses_device_shared
+    let uses_nax = rt.shaders[shader_idx].uses_nax_mma
+    let mma_tg = rt.shaders[shader_idx].mma_tg_bytes
+    if !already_dev && total_smem > max_tg {
+        shader_idx = rt.get_or_translate_shader(
+            dev,
+            blob,
+            entry_name,
+            name_key,
+            hash_lo,
+            hash_hi,
+            norm_block,
+            true,
+            want_nax,
+            has_nax_hw,
+            mut dumps,
+        )?
+    } else if !already_dev && uses_nax && std.u64.saturating_add(total_smem, mma_tg) > max_tg {
+        // Dynamic shared memory fits in on-chip SRAM without the NAX staging
+        // tile; prefer keeping `.shared` in SRAM via `simdgroup_half8x8` over spilling.
+        shader_idx = rt.get_or_translate_shader(
+            dev,
+            blob,
+            entry_name,
+            name_key,
+            hash_lo,
+            hash_hi,
+            norm_block,
+            false,
+            false,
+            has_nax_hw,
+            mut dumps,
+        )?
+    }
+
+    let raw = rt.next_handle
+    rt.next_handle = advance_cubin_handle(raw)
+    rt.handles.insert(raw, HandleBinding { shader_idx, dyn_shared_bytes })
+    (CubinHandle { raw }, move dumps)
+}
+
+/// Look up a `CompiledCubin` by handle.
+pub fn CubinRuntime.get_shader(
+    rt: CubinRuntime,
+    handle: CubinHandle,
+) -> Option<view CompiledCubin> from { rt } {
+    if rt.destroyed || handle.is_null() { return .None }
+    match rt.handles.lookup(handle.raw) {
+        .Some(b) => rt.shaders.get_view(b.shader_idx)
+        .None => .None
+    }
+}
+
+/// Look up a `CompiledCubin` by handle, failing with `StaleHandle` if absent.
+pub fn CubinRuntime.require_shader(
+    rt: CubinRuntime,
+    handle: CubinHandle,
+) -> view CompiledCubin from { rt } fails { ExtrasError } {
+    rt.require_alive()?
+    let .Some(b) = rt.handles.lookup(handle.raw) else {
+        fail .StaleHandle { kind: "CubinHandle", raw: handle.raw }
+    }
+    match rt.shaders.get_view(b.shader_idx) {
+        .Some(s) => s
+        .None => fail .StaleHandle { kind: "CubinHandle", raw: handle.raw }
+    }
+}
+
+/// Look up the creation-time dynamic shared memory size bound to `handle`.
+pub fn CubinRuntime.get_shader_dyn_shared(rt: CubinRuntime, handle: CubinHandle) -> Option<u32> {
+    if rt.destroyed || handle.is_null() { return .None }
+    match rt.handles.lookup(handle.raw) {
+        .Some(b) => .Some(b.dyn_shared_bytes)
+        .None => .None
+    }
+}
+
+/// Ensure the PSO for `handle` is compiled and return it.
+pub fn CubinRuntime.ensure_compiled(
+    mut rt: CubinRuntime,
+    dev: d3d12_resources.D3d12Device,
+    handle: CubinHandle,
+) -> port_metal4.ComputePipeline needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    rt.require_alive()?
+    let .Some(b) = rt.handles.lookup(handle.raw) else {
+        fail .StaleHandle { kind: "CubinHandle", raw: handle.raw }
+    }
+    let comp = rt.ensure_compiler(dev)?
+    rt.shaders[b.shader_idx].pipeline(dev, comp)?
+}
+
+/// Release a previously created shader handle (keeps the compiled PSO cached,
+/// matching Rust `cubin::destroy_shader`).
+pub fn CubinRuntime.destroy_shader(mut rt: CubinRuntime, handle: CubinHandle) -> bool {
+    if rt.destroyed || handle.is_null() { return false }
+    rt.handles.remove(handle.raw).is_some()
+}
+
+// ---------------------------------------------------------------------------
+// CUDA texture / surface registration
+// ---------------------------------------------------------------------------
+
+/// Register `(tex_id, smp_id)` in this runtime's `ObjTable` and return its
+/// 1-based `u32` CUDA texture-object handle (`0` when `tex_id == 0`).
+pub fn CubinRuntime.register_texture_id(
+    mut rt: CubinRuntime,
+    dev: d3d12_resources.D3d12Device,
+    tex_id: u64,
+    smp_id: u64,
+) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    rt.require_alive()?
+    if tex_id == 0u64 { return 0u32 }
+    rt.ensure_obj_table(dev)?
+    let .Some(tbl) = std.mem.replace(mut rt.obj_table, .None) else {
+        fail .Failed { message: "cubin: missing ObjTable after initialization" }
+    }
+    let res = try tbl.insert_tex(tex_id, smp_id)
+    rt.obj_table = .Some(move tbl)
+    res?
+}
+
+/// Register a UAV `MTLResourceID` with `dxgi_fmt = 0`.
+pub fn CubinRuntime.register_surface_id(
+    mut rt: CubinRuntime,
+    dev: d3d12_resources.D3d12Device,
+    rw_id: u64,
+) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    rt.register_surface_id_with_format(dev, rw_id, 0u32)?
+}
+
+/// Register a UAV `MTLResourceID` and optional `DXGI_FORMAT` (so raw
+/// `sust.b.2d.b32` byte-addressed stores unpack packed 32-bit formats accurately).
+pub fn CubinRuntime.register_surface_id_with_format(
+    mut rt: CubinRuntime,
+    dev: d3d12_resources.D3d12Device,
+    rw_id: u64,
+    dxgi_fmt: u32,
+) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    rt.require_alive()?
+    if rw_id == 0u64 { return 0u32 }
+    rt.ensure_obj_table(dev)?
+    let .Some(tbl) = std.mem.replace(mut rt.obj_table, .None) else {
+        fail .Failed { message: "cubin: missing ObjTable after initialization" }
+    }
+    let res = try tbl.insert_surf(rw_id, dxgi_fmt)
+    rt.obj_table = .Some(move tbl)
+    res?
+}
+
+/// Register a CUDA texture object from 24-byte `dxbc_core.DescriptorTableEntry`
+/// records (`srv.texture_view_id` at `+8`, `smp.gpu_va` at `+0`).
+pub fn CubinRuntime.register_texture_from_descriptor(
+    mut rt: CubinRuntime,
+    dev: d3d12_resources.D3d12Device,
+    srv: dxbc_core.DescriptorTableEntry,
+    smp: Option<dxbc_core.DescriptorTableEntry>,
+) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    let smp_id = match smp {
+        .Some(e) => e.gpu_va
+        .None => 0u64
+    }
+    rt.register_texture_id(dev, srv.texture_view_id, smp_id)?
+}
+
+/// Register a CUDA surface object from a 24-byte `dxbc_core.DescriptorTableEntry`.
+pub fn CubinRuntime.register_surface_from_descriptor(
+    mut rt: CubinRuntime,
+    dev: d3d12_resources.D3d12Device,
+    uav: dxbc_core.DescriptorTableEntry,
+    dxgi_fmt: u32,
+) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    rt.register_surface_id_with_format(dev, uav.texture_view_id, dxgi_fmt)?
+}
+
+/// Read the texture `MTLResourceID` (`texture_view_id` at `+8`) from a D3D12
+/// SRV/UAV CPU descriptor handle (`0` when `desc_cpu` is null).
+pub fn read_cubin_texture_id(
+    dev: d3d12_resources.D3d12Device,
+    desc_cpu: d3d12_resources.CpuDescriptorHandle,
+) -> u64 needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if desc_cpu.is_null() { return 0u64 }
+    let entry = try { dev.read_descriptor_entry(desc_cpu)? } catch { e => fail err_from_resource(e) }
+    entry.texture_view_id
+}
+
+/// Read the sampler `MTLResourceID` (`gpu_va` at `+0`) from a D3D12 sampler
+/// CPU descriptor handle (`0` when `smp_cpu` is null).
+pub fn read_cubin_sampler_id(
+    dev: d3d12_resources.D3d12Device,
+    smp_cpu: d3d12_resources.CpuDescriptorHandle,
+) -> u64 needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if smp_cpu.is_null() { return 0u64 }
+    let entry = try { dev.read_descriptor_entry(smp_cpu)? } catch { e => fail err_from_resource(e) }
+    entry.gpu_va
+}
+
+/// Register a CUDA texture object from D3D12 SRV and optional sampler CPU
+/// descriptor handles via `D3d12Device.read_descriptor_entry`.
+pub fn CubinRuntime.register_texture_from_cpu_handles(
+    mut rt: CubinRuntime,
+    dev: d3d12_resources.D3d12Device,
+    srv_cpu: d3d12_resources.CpuDescriptorHandle,
+    smp_cpu: d3d12_resources.CpuDescriptorHandle,
+) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    rt.require_alive()?
+    if srv_cpu.is_null() { return 0u32 }
+    let tex_id = read_cubin_texture_id(dev, srv_cpu)?
+    let smp_id = read_cubin_sampler_id(dev, smp_cpu)?
+    rt.register_texture_id(dev, tex_id, smp_id)?
+}
+
+/// Register a CUDA surface object from a D3D12 UAV CPU descriptor handle.
+pub fn CubinRuntime.register_surface_from_cpu_handle(
+    mut rt: CubinRuntime,
+    dev: d3d12_resources.D3d12Device,
+    uav_cpu: d3d12_resources.CpuDescriptorHandle,
+) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    rt.register_surface_from_cpu_handle_with_format(dev, uav_cpu, 0u32)?
+}
+
+/// Register a CUDA surface object from a D3D12 UAV CPU descriptor handle with
+/// an explicit `DXGI_FORMAT`.
+pub fn CubinRuntime.register_surface_from_cpu_handle_with_format(
+    mut rt: CubinRuntime,
+    dev: d3d12_resources.D3d12Device,
+    uav_cpu: d3d12_resources.CpuDescriptorHandle,
+    dxgi_fmt: u32,
+) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    rt.require_alive()?
+    if uav_cpu.is_null() { return 0u32 }
+    let rw_id = read_cubin_texture_id(dev, uav_cpu)?
+    rt.register_surface_id_with_format(dev, rw_id, dxgi_fmt)?
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch (`launch_cubin`)
+// ---------------------------------------------------------------------------
+
+/// Encode a compiled CUDA cubin compute dispatch onto the open command list
+/// `cmd_id` inside `cmd_rt`.
+///
+/// Compiles the pipeline lazily and validates the spilled shared-memory pool
+/// size (`<= 256 MiB`) before opening a compute encoder so failures leave no
+/// partial encoder mutations. Retains `pso`, `arg_table`, `ro_globals`,
+/// `obj_table`, `atom_locks`, `default_sampler`, and `smem_pool` on the command
+/// list and marks compute state dirty via `finish_ext_compute_encoder`.
+pub fn CubinRuntime.launch_cubin(
+    mut rt: CubinRuntime,
+    dev: d3d12_resources.D3d12Device,
+    mut cmd_rt: d3d12_cmdlist.CmdRuntime,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    handle: CubinHandle,
+    grid: [u32; 3],
+    params: [u8],
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    rt.require_alive()?
+    let .Some(binding) = rt.handles.lookup(handle.raw) else {
+        fail .StaleHandle { kind: "CubinHandle", raw: handle.raw }
+    }
+    if grid[0] == 0u32 || grid[1] == 0u32 || grid[2] == 0u32 {
+        return
+    }
+    let shader_idx = binding.shader_idx
+    let dyn_shared_bytes = binding.dyn_shared_bytes
+
+    // Compile before opening a compute encoder so first-use compilation does
+    // not hold encoder state or leave partial mutations on failure.
+    let comp = rt.ensure_compiler(dev)?
+    let pso = rt.shaders[shader_idx].pipeline(dev, comp)?
+
+    let block = rt.shaders[shader_idx].block
+    let param_bytes = rt.shaders[shader_idx].param_bytes
+    let shared_bytes = rt.shaders[shader_idx].shared_bytes
+    let dyn_shared_offset = rt.shaders[shader_idx].dyn_shared_offset
+    let uses_dynamic_shared = rt.shaders[shader_idx].uses_dynamic_shared
+    let uses_device_shared = rt.shaders[shader_idx].uses_device_shared
+    let uses_smem_info = rt.shaders[shader_idx].uses_smem_info
+    let ro_globals_va = rt.shaders[shader_idx].ro_globals_va
+    let ro_globals_h = rt.shaders[shader_idx].ro_globals_handle()
+
+    let tg_stride = compute_tg_stride(
+        uses_dynamic_shared,
+        dyn_shared_offset,
+        shared_bytes,
+        dyn_shared_bytes,
+    )?
+    if tg_stride > std.u32.MAX.to_u64() {
+        fail .Overflow { message: "cubin: threadgroup memory stride $tg_stride B exceeds u32::MAX" }
+    }
+
+    let (smem_pool_va, smem_pool_h, smem_reused): (u64, port_metal4.MtlHandle, bool) = if uses_device_shared {
+        let gxy = checked_mul_u64(grid[0].to_u64(), grid[1].to_u64(), "cubin threadgroup count")?
+        let num_tgs = checked_mul_u64(gxy, grid[2].to_u64(), "cubin threadgroup count")?
+        let pool_bytes = checked_mul_u64(num_tgs, tg_stride, "cubin spilled shared memory pool")?
+        if pool_bytes > CUBIN_MAX_SPILLED_SMEM_POOL_BYTES {
+            fail .InvalidArg {
+                message: "cubin: spilled shared memory pool $pool_bytes B ($num_tgs threadgroups x $tg_stride B) exceeds $CUBIN_MAX_SPILLED_SMEM_POOL_BYTES B limit"
+            }
+        }
+        rt.ensure_smem_pool(dev, pool_bytes)?
+    } else {
+        (0u64, port_metal4.MtlHandle.null(), false)
+    }
+
+    let (obj_va, obj_buf_h, atom_locks_h, default_smp_h) = rt.ensure_obj_table_handles(dev)?
+    let table = rt.ensure_arg_table(dev)?
+
+    let pad_len = std.num.max(std.num.max(params.len(), param_bytes), 16u64)
+    let params_va = if params.len() >= pad_len {
+        try { cmd_rt.stage_upload_bytes(dev, cmd_id, params, CUBIN_PARAM_ALIGN)? } catch {
+            e => fail err_from_cmd(e)
+        }
+    } else {
+        let padded = make_zero_vec(pad_len)
+        for i in 0u64..params.len() {
+            padded[i] = params[i]
+        }
+        try { cmd_rt.stage_upload_bytes(dev, cmd_id, padded.view_of(), CUBIN_PARAM_ALIGN)? } catch {
+            e => fail err_from_cmd(e)
+        }
+    }
+    let smem_info_va: u64 = if uses_smem_info {
+        let info = CubinSmemInfo {
+            dyn_bytes: dyn_shared_bytes
+            tg_stride: tg_stride.to_u32()
+            ro_globals_va
+        }
+        try { cmd_rt.stage_upload_bytes(dev, cmd_id, info.pack(), 16u64)? } catch {
+            e => fail err_from_cmd(e)
+        }
+    } else {
+        0u64
+    }
+
+    let ce = try { cmd_rt.begin_ext_compute_encoder(dev, cmd_id)? } catch {
+        e => fail err_from_cmd(e)
+    }
+
+    if uses_device_shared && smem_reused {
+        // Guard against overlapping writes/reads on the reused spilled `.shared`
+        // pool from earlier dispatches in the same encoder or earlier queue work.
+        port_metal4.encoder_barrier_after_queue_stages(
+            ce.handle(),
+            port_metal4.STAGE_DISPATCH,
+            port_metal4.STAGE_DISPATCH,
+            port_metal4.VISIBILITY_DEVICE,
+        )
+        port_metal4.encoder_barrier_after_encoder_stages(
+            ce.handle(),
+            port_metal4.STAGE_DISPATCH,
+            port_metal4.STAGE_DISPATCH,
+            port_metal4.VISIBILITY_DEVICE,
+        )
+    }
+
+    table.set_address(params_va, 0u32)
+    table.set_address(obj_va, 1u32)
+    if uses_smem_info {
+        table.set_address(smem_info_va, 2u32)
+    }
+    if uses_device_shared {
+        table.set_address(smem_pool_va, 3u32)
+    }
+    if uses_dynamic_shared {
+        ce.set_threadgroup_memory(tg_stride.to_u32(), 0u32)
+    }
+
+    ce.set_arg_table(table)
+    ce.set_pso(pso)
+    ce.dispatch_threadgroups(grid[0], grid[1], grid[2], block[0], block[1], block[2])
+    port_metal4.encoder_barrier_after_encoder_stages(
+        ce.handle(),
+        port_metal4.STAGE_DISPATCH,
+        port_metal4.STAGE_DISPATCH | port_metal4.STAGE_BLIT,
+        port_metal4.VISIBILITY_DEVICE,
+    )
+
+    let keep: [port_metal4.MtlHandle; 7] = [
+        pso.handle(),
+        table.handle(),
+        ro_globals_h,
+        obj_buf_h,
+        atom_locks_h,
+        smem_pool_h,
+        default_smp_h,
+    ]
+    try { cmd_rt.finish_ext_compute_encoder(cmd_id, keep)? } catch {
+        e => fail err_from_cmd(e)
+    }
+    if uses_device_shared {
+        rt.smem_pool_used = true
+    }
+    rt.launch_count += 1u64
+}
+
+/// Free-function wrapper matching `CmdRuntime` extension style in `d3d12_extras`.
+pub fn launch_cubin(
+    mut cubin_rt: CubinRuntime,
+    dev: d3d12_resources.D3d12Device,
+    mut cmd_rt: d3d12_cmdlist.CmdRuntime,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    handle: CubinHandle,
+    grid: [u32; 3],
+    params: [u8],
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    cubin_rt.launch_cubin(dev, mut cmd_rt, cmd_id, handle, grid, params)?
+}
+
+// ---------------------------------------------------------------------------
+// Teardown (idempotent)
+// ---------------------------------------------------------------------------
+
+/// Remove all owned buffers from device residency (when `dev` is still alive)
+/// and release all buffers, sampler, pipelines, compiler, and argument table
+/// (idempotent).
+pub fn CubinRuntime.destroy(
+    mut rt: CubinRuntime,
+    mut dev: d3d12_resources.D3d12Device,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if rt.destroyed { return }
+    rt.destroyed = true
+    let alive = !dev.is_destroyed()
+    let removed_any = false
+
+    rt.handles = Map.new()
+    rt.cache = Map.new()
+
+    while (try rt.shaders.pop()) is .Ok(sh) {
+        if !sh.ro_globals.is_null() {
+            removed_any = true
+        }
+        sh.destroy(dev)
+    }
+    if std.mem.replace(mut rt.obj_table, .None) is .Some(tbl) {
+        if !tbl.is_destroyed() {
+            removed_any = true
+        }
+        tbl.destroy(dev)
+    }
+    if !rt.smem_pool.is_null() {
+        if alive {
+            let _ = (try dev.remove_resident(rt.smem_pool.handle())).is_ok()
+        }
+        port_metal4.release(rt.smem_pool.handle())
+        rt.smem_pool = port_metal4.Buffer.null()
+        removed_any = true
+    }
+    rt.smem_pool_bytes = 0u64
+    rt.smem_pool_used = false
+    if !rt.retired_smem_pools.is_empty() {
+        removed_any = true
+    }
+    rt.reclaim_retired_smem(dev)
+    if !rt.arg_table.is_null() {
+        port_metal4.release(rt.arg_table.handle())
+        rt.arg_table = port_metal4.ArgumentTable.null()
+    }
+    if !rt.compiler.is_null() {
+        port_metal4.release(rt.compiler.handle())
+        rt.compiler = port_metal4.Compiler.null()
+    }
+    if alive && removed_any {
+        let _ = (try dev.commit_residency()).is_ok()
+    }
+}

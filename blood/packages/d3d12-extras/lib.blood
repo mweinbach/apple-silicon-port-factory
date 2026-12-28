@@ -22,6 +22,10 @@
 ///   and compute-backed `dispatch_rays`; live `MeshRenderPipeline` and direct /
 ///   indirect mesh draws; and live MetalFX spatial, temporal, temporal
 ///   denoised, and frame-interpolator wrappers.
+/// - `cubin_rt.blood`: caller-owned CUDA fatbin/PTX Metal 4 compute runtime
+///   (`CubinRuntime`, `CubinConfig`, `CubinMslDump`, `CubinHandle`,
+///   `CompiledCubin`, `ObjTable`, `CudaObjTableHeader`, `CudaTexSlot`,
+///   `CudaSurfSlot`, `CubinSmemInfo`, and `launch_cubin` over `d3d12_cmdlist`).
 namespace d3d12_extras
 
 /// Public package ABI version.
@@ -39,6 +43,15 @@ pub const E_INVALIDARG: u32 = d3d12_resources.E_INVALIDARG
 pub const DXGI_ERROR_INVALID_CALL: u32 = d3d12_resources.DXGI_ERROR_INVALID_CALL
 pub const DXGI_ERROR_UNSUPPORTED: u32 = d3d12_resources.DXGI_ERROR_UNSUPPORTED
 pub const DXGI_ERROR_DRIVER_INTERNAL_ERROR: u32 = 0x887A_0020u32
+
+// ---------------------------------------------------------------------------
+// Cubin runtime constants re-exported from `cubin_metal`
+// ---------------------------------------------------------------------------
+
+pub const CUBIN_TRANSLATOR_VERSION: str = cubin_metal.TRANSLATOR_VERSION
+pub const CUBIN_MAX_THREADGROUP_BYTES: u64 = cubin_metal.MAX_THREADGROUP_BYTES
+pub const CUBIN_MAX_SPILLED_SMEM_PER_TG: u64 = cubin_metal.MAX_SPILLED_SMEM_PER_TG
+pub const CUBIN_MAX_SPILLED_SMEM_POOL_BYTES: u64 = cubin_metal.MAX_SPILLED_SMEM_POOL_BYTES
 
 // ---------------------------------------------------------------------------
 // Typed error & HRESULT mapping
@@ -169,6 +182,15 @@ fn err_from_cmd(e: d3d12_cmdlist.CmdError) -> ExtrasError {
         .OutOfMemory { message } => .OutOfMemory { message: message.clone() }
         .Unsupported { message } | .NotImplemented { message } => .Unsupported { message: message.clone() }
         _ => .Failed { message: e.message() }
+    }
+}
+
+fn err_from_cubin(e: cubin_metal.CubinError) -> ExtrasError {
+    match e {
+        .Empty | .InvalidHeader { .. } | .Malformed { .. } | .EntryNotFound { .. } =>
+            .InvalidArg { message: e.message() }
+        .UnsupportedSass { .. } | .UnsupportedCompression { .. } | .Unsupported { .. } =>
+            .Unsupported { message: e.message() }
     }
 }
 

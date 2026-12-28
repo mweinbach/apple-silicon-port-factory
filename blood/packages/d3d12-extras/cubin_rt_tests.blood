@@ -1,0 +1,843 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Unit and live Metal 4 GPU tests for `d3d12_extras` `cubin_rt.blood`.
+///
+/// Covers byte-exact `ObjTable` and descriptor-slot layouts, 1-based texture
+/// and surface handle dedup / format backfill / bounds exhaustion, `CubinConfig`
+/// and `dump_dir` callback emission (without direct filesystem writes), MSL
+/// version ordering, lazy PSO compilation and cache reuse, live Metal 4 dispatch
+/// of PTX kernels with `ro_globals` + 64-bit atomics, dynamic shared memory,
+/// spilled shared memory (`> 32 KiB`, reuse, and `256 MiB` pool cap),
+/// Zstandard-compressed fatbin v1 payloads, `ObjTable` texture/surface
+/// round-trip, and honest rejection of raw ELF cubins and SASS-only fatbins.
+namespace d3d12_extras
+
+// ---------------------------------------------------------------------------
+// Local test helpers
+// ---------------------------------------------------------------------------
+
+priv fn cubin_open_ctx() -> (d3d12_resources.D3d12Device, d3d12_cmdlist.CmdRuntime)
+    needs { port_metal4.Metal4Ffi }
+    fails { ExtrasError }
+{
+    let dev = try { d3d12_resources.D3d12Device.open()? } catch { e => fail err_from_resource(e) }
+    (dev, d3d12_cmdlist.CmdRuntime.new())
+}
+
+priv fn cubin_submit_and_wait(
+    mut dev: d3d12_resources.D3d12Device,
+    mut cmd_rt: d3d12_cmdlist.CmdRuntime,
+    q: d3d12_cmdlist.QueueId,
+    cl: d3d12_cmdlist.CmdListId,
+    fence: d3d12_resources.FenceId,
+    val: u64,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    try { cmd_rt.close_command_list(dev, cl)? } catch { e => fail err_from_cmd(e) }
+    try { cmd_rt.execute_command_lists(mut dev, q, [cl])? } catch { e => fail err_from_cmd(e) }
+    try { cmd_rt.queue_signal(dev, q, fence, val)? } catch { e => fail err_from_cmd(e) }
+    try { dev.fence_wait_forever(fence, val)? } catch { e => fail err_from_resource(e) }
+}
+
+priv fn cubin_mk_shared_buf(
+    dev: d3d12_resources.D3d12Device,
+    len: u64,
+    label: str,
+) -> port_metal4.Buffer needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    let mtl = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+    let opts = port_metal4.RESOURCE_STORAGE_SHARED | port_metal4.RESOURCE_HAZARD_UNTRACKED
+    let size = std.num.max(len, 16u64)
+    let buf = try { port_metal4.Buffer.new(mtl, size, opts, label)? } catch {
+        e => fail err_from_metal(e)
+    }
+    errdefer port_metal4.release(buf.handle())
+    zero_shared_buffer(buf, size)?
+    try { dev.add_resident(buf.handle())? } catch { e => fail err_from_resource(e) }
+    buf
+}
+
+priv fn cubin_release_buf(
+    dev: d3d12_resources.D3d12Device,
+    buf: port_metal4.Buffer,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if !buf.is_null() {
+        if !dev.is_destroyed() {
+            let _ = (try dev.remove_resident(buf.handle())).is_ok()
+        }
+        port_metal4.release(buf.handle())
+    }
+}
+
+priv fn cubin_make_fatbin_member(
+    kind: u16,
+    arch: u32,
+    flags: u32,
+    csz: u32,
+    decsz: u32,
+    payload: [u8],
+) -> Vec<u8> {
+    let psz = (payload.len() + 7u64) & ~7u64
+    let b = std.bytes.Bytes.with_capacity(64u64 + psz)
+    b.push_u16_le(kind)
+    b.push_u16_le(0u16)
+    b.push_u32_le(64u32)
+    b.push_u64_le(psz)
+    b.push_u32_le(csz)
+    b.push_u32_le(flags)
+    b.push_u32_le(0u32)
+    b.push_u32_le(arch)
+    for _ in 0u64..24u64 { b.push_byte(0u8) }
+    b.push_u32_le(decsz)
+    b.push_u32_le(0u32)
+    b.push_bytes(payload)
+    while b.len() < 64u64 + psz {
+        b.push_byte(0u8)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn cubin_make_fatbin_container(member: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(16u64 + member.len())
+    b.push_u32_le(cubin_metal.FATBIN_MAGIC)
+    b.push_u16_le(1u16)
+    b.push_u16_le(16u16)
+    b.push_u64_le(member.len())
+    b.push_bytes(member)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn cubin_make_elf_stub() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    b.push_byte(0x7Fu8)
+    b.push_byte('E')
+    b.push_byte('L')
+    b.push_byte('F')
+    b.push_byte(2u8)
+    b.push_byte(1u8)
+    b.push_byte(1u8)
+    b.push_byte(0u8)
+    for _ in 0u64..10u64 { b.push_byte(0u8) }
+    b.push_u16_le(cubin_metal.ELF_MACHINE_CUDA)
+    for _ in 0u64..28u64 { b.push_byte(0u8) }
+    b.push_u32_le(89u32)
+    for _ in 0u64..12u64 { b.push_byte(0u8) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn cubin_str_nul2(s: str) -> Vec<u8> {
+    let v = std.bytes.of_str(s)
+    v.push(0u8)
+    v.push(0u8)
+    v
+}
+
+// ---------------------------------------------------------------------------
+// 1. Byte-exact wire layouts, config, and MSL version ordering
+// ---------------------------------------------------------------------------
+
+test "cubin_rt struct layouts constants and config helpers" {
+    assert CUBIN_MAX_TEX_SLOTS == 8192u32
+    assert CUBIN_MAX_SURF_SLOTS == 4096u32
+    assert CUBIN_ATOM_LOCK_COUNT == 262_144u32
+    assert (CUBIN_ATOM_LOCK_COUNT & (CUBIN_ATOM_LOCK_COUNT - 1u32)) == 0u32
+    assert CUBIN_OBJ_TABLE_HEADER_RAW_BYTES == 40u64
+    assert CUBIN_OBJ_TABLE_HEADER_BYTES == 64u64
+    assert CUBIN_TEX_SLOT_BYTES == 32u64
+    assert CUBIN_SURF_SLOT_BYTES == 24u64
+    assert CUBIN_OBJ_TABLE_TEX_OFFSET == 64u64
+    assert CUBIN_OBJ_TABLE_SURF_OFFSET == 262_208u64
+    assert CUBIN_OBJ_TABLE_TOTAL_BYTES == 360_512u64
+    assert CUBIN_ATOM_LOCKS_BYTES == 1_048_576u64
+    assert CUBIN_MAX_SPILLED_SMEM_POOL_BYTES == 268_435_456u64
+
+    let hdr = CudaObjTableHeader {
+        tex_va: 0x1122_3344_5566_7788u64
+        surf_va: 0x8877_6655_4433_2211u64
+        atom_locks_va: 0xCAFE_BABE_DEAD_BEEFu64
+        tex_cap: 8192u32
+        surf_cap: 4096u32
+        atom_lock_mask: 262_143u32
+        _pad: 0u32
+    }
+    let hp40 = hdr.pack()
+    assert hp40.len() == 40u64
+    assert std.bytes.load_u64_le(hp40, 0u64) == hdr.tex_va
+    assert std.bytes.load_u64_le(hp40, 8u64) == hdr.surf_va
+    assert std.bytes.load_u64_le(hp40, 16u64) == hdr.atom_locks_va
+    assert std.bytes.load_u32_le(hp40, 24u64) == 8192u32
+    assert std.bytes.load_u32_le(hp40, 28u64) == 4096u32
+    assert std.bytes.load_u32_le(hp40, 32u64) == 262_143u32
+    assert std.bytes.load_u32_le(hp40, 36u64) == 0u32
+    assert CudaObjTableHeader.unpack(hp40, 0u64)? == hdr
+    assert (try CudaObjTableHeader.unpack(hp40, 1u64)) is .Err(.OutOfBounds { .. })
+
+    let hp64 = hdr.pack_padded()
+    assert hp64.len() == 64u64
+    for i in 0u64..40u64 { assert hp64[i] == hp40[i] }
+    for i in 40u64..64u64 { assert hp64[i] == 0u8 }
+
+    let ts = CudaTexSlot {
+        tex_id: 0x0102_0304_0506_0708u64
+        utex_id: 0x0102_0304_0506_0708u64
+        smp_id: 0xA0B0_C0D0_E0F0_1234u64
+        valid: 1u32
+        pad: 0u32
+    }
+    let tp = ts.pack()
+    assert tp.len() == 32u64
+    assert std.bytes.load_u64_le(tp, 0u64) == ts.tex_id
+    assert std.bytes.load_u64_le(tp, 8u64) == ts.utex_id
+    assert std.bytes.load_u64_le(tp, 16u64) == ts.smp_id
+    assert std.bytes.load_u32_le(tp, 24u64) == 1u32
+    assert std.bytes.load_u32_le(tp, 28u64) == 0u32
+    assert CudaTexSlot.unpack(tp, 0u64)? == ts
+    assert (try CudaTexSlot.unpack(tp, 1u64)) is .Err(.OutOfBounds { .. })
+
+    let ss = CudaSurfSlot {
+        rw_id: 0x1020_3040_5060_7080u64
+        urw_id: 0x1020_3040_5060_7080u64
+        valid: 1u32
+        fmt: 28u32
+    }
+    let sp = ss.pack()
+    assert sp.len() == 24u64
+    assert std.bytes.load_u64_le(sp, 0u64) == ss.rw_id
+    assert std.bytes.load_u64_le(sp, 8u64) == ss.urw_id
+    assert std.bytes.load_u32_le(sp, 16u64) == 1u32
+    assert std.bytes.load_u32_le(sp, 20u64) == 28u32
+    assert CudaSurfSlot.unpack(sp, 0u64)? == ss
+    assert (try CudaSurfSlot.unpack(sp, 1u64)) is .Err(.OutOfBounds { .. })
+
+    let si = CubinSmemInfo { dyn_bytes: 256u32, tg_stride: 272u32, ro_globals_va: 0xDEAD_0000u64 }
+    let sip = si.pack()
+    assert sip.len() == 16u64
+    assert CubinSmemInfo.unpack(sip, 0u64)? == si
+
+    let (so, tb) = obj_table_layout(CUBIN_MAX_TEX_SLOTS, CUBIN_MAX_SURF_SLOTS)?
+    assert so == CUBIN_OBJ_TABLE_SURF_OFFSET && tb == CUBIN_OBJ_TABLE_TOTAL_BYTES
+    assert (try obj_table_layout(0u32, 4u32)) is .Err(.InvalidArg { .. })
+    assert (try obj_table_layout(4u32, 0u32)) is .Err(.InvalidArg { .. })
+    assert (try obj_table_layout(CUBIN_MAX_TEX_SLOTS + 1u32, 4u32)) is .Err(.InvalidArg { .. })
+    assert (try obj_table_layout(4u32, CUBIN_MAX_SURF_SLOTS + 1u32)) is .Err(.InvalidArg { .. })
+
+    // MSL language-version fallback order.
+    let plain_ord = cubin_msl_version_order(false, "kernel void k() {}")
+    assert plain_ord[0] == 0x40000u32 && plain_ord[1] == 0x40001u32 && plain_ord[2] == 0u32
+    let nax_ord = cubin_msl_version_order(true, "kernel void k() {}")
+    assert nax_ord[0] == 0x40001u32 && nax_ord[1] == 0x40000u32 && nax_ord[2] == 0u32
+    let mpp_ord = cubin_msl_version_order(false, "mpp::tensor_ops::matmul2d<...>")
+    assert mpp_ord[0] == 0x40001u32 && mpp_ord[1] == 0x40000u32 && mpp_ord[2] == 0u32
+
+    // NAX mode resolution & config dump_dir handling.
+    assert !cubin_nax_enabled(.Auto, 8u32, true)
+    assert !cubin_nax_enabled(.Auto, 10u32, false)
+    assert cubin_nax_enabled(.Auto, 9u32, true)
+    assert cubin_nax_enabled(.On, 7u32, false)
+    assert !cubin_nax_enabled(.Off, 11u32, true)
+
+    let def_cfg = CubinConfig.default()
+    assert def_cfg.nax_mode == .Auto
+    assert def_cfg.effective_dump_dir().is_none()
+    let empty_dir_cfg = CubinConfig { nax_mode: .Off, dump_dir: .Some("") }
+    assert empty_dir_cfg.effective_dump_dir().is_none()
+    assert format_cubin_dump_filename(0x00ABu64, "kern", CubinDumpFlags { uses_device_shared: true, uses_nax_mma: true }) == "00000000000000ab_kern_devsmem_nax.metal"
+    assert format_cubin_dump_filename(1u64, "k", CubinDumpFlags {}) == "0000000000000001_k.metal"
+}
+
+// ---------------------------------------------------------------------------
+// 2. Live `ObjTable` GPU buffer layout, dedup, format backfill, and bounds
+// ---------------------------------------------------------------------------
+
+test "cubin_rt ObjTable GPU buffer layout dedup and bounds" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let dev = try { d3d12_resources.D3d12Device.open()? } catch { e => fail err_from_resource(e) }
+        defer dev.destroy()
+
+        let tbl = ObjTable.new(dev)?
+        defer tbl.destroy(dev)
+
+        assert tbl.gpu_va() != 0u64
+        assert tbl.atom_locks_va() != 0u64
+        assert tbl.default_sampler_id() != 0u64
+        assert tbl.total_bytes() == CUBIN_OBJ_TABLE_TOTAL_BYTES
+        assert tbl.surf_offset() == CUBIN_OBJ_TABLE_SURF_OFFSET
+
+        let raw_hdr: [u8; 64] = [0xAAu8; 64]
+        tbl.read_bytes(0u64, mut raw_hdr)?
+        let hdr = CudaObjTableHeader.unpack(raw_hdr, 0u64)?
+        assert hdr.tex_va == tbl.gpu_va() + CUBIN_OBJ_TABLE_TEX_OFFSET
+        assert hdr.surf_va == tbl.gpu_va() + CUBIN_OBJ_TABLE_SURF_OFFSET
+        assert hdr.atom_locks_va == tbl.atom_locks_va()
+        assert hdr.tex_cap == CUBIN_MAX_TEX_SLOTS
+        assert hdr.surf_cap == CUBIN_MAX_SURF_SLOTS
+        assert hdr.atom_lock_mask == CUBIN_ATOM_LOCK_COUNT - 1u32
+        assert hdr._pad == 0u32
+        for i in 40u64..64u64 { assert raw_hdr[i] == 0u8 }
+
+        // Slot 0 reserved invalid.
+        assert tbl.read_tex_slot(0u32)?.valid == 0u32
+        assert tbl.read_surf_slot(0u32)?.valid == 0u32
+        assert tbl.insert_tex(0u64, 0u64)? == 0u32
+        assert tbl.insert_tex(0u64, 0x99u64)? == 0u32
+        assert tbl.insert_surf(0u64, 0u32)? == 0u32
+
+        // Texture 1-based handles & deduplication with default/explicit sampler.
+        let def_smp = tbl.default_sampler_id()
+        let t1 = tbl.insert_tex(0x100u64, 0u64)?
+        assert t1 == 1u32
+        assert tbl.insert_tex(0x100u64, def_smp)? == 1u32
+        let t2 = tbl.insert_tex(0x100u64, 0x200u64)?
+        assert t2 == 2u32
+        assert tbl.insert_tex(0x100u64, 0x200u64)? == 2u32
+        let t3 = tbl.insert_tex(0x101u64, 0u64)?
+        assert t3 == 3u32
+        assert tbl.tex_count() == 3u32
+
+        let s1 = tbl.read_tex_slot(1u32)?
+        assert s1.tex_id == 0x100u64 && s1.utex_id == 0x100u64 && s1.smp_id == def_smp && s1.valid == 1u32
+        let s2 = tbl.read_tex_slot(2u32)?
+        assert s2.tex_id == 0x100u64 && s2.smp_id == 0x200u64 && s2.valid == 1u32
+
+        // Verify raw GPU-buffer byte offset for slot 2.
+        let raw_t2: [u8; 32] = [0u8; 32]
+        tbl.read_bytes(CUBIN_OBJ_TABLE_TEX_OFFSET + 2u64 * CUBIN_TEX_SLOT_BYTES, mut raw_t2)?
+        assert CudaTexSlot.unpack(raw_t2, 0u64)? == s2
+
+        // Surface 1-based handles, dedup, and one-time non-zero format backfill.
+        let u1 = tbl.insert_surf(0x300u64, 0u32)?
+        assert u1 == 1u32
+        assert tbl.read_surf_slot(1u32)?.fmt == 0u32
+        assert tbl.insert_surf(0x300u64, 28u32)? == 1u32
+        assert tbl.read_surf_slot(1u32)?.fmt == 28u32
+        assert tbl.insert_surf(0x300u64, 41u32)? == 1u32
+        assert tbl.read_surf_slot(1u32)?.fmt == 28u32
+        let u2 = tbl.insert_surf(0x301u64, 10u32)?
+        assert u2 == 2u32
+        assert tbl.surf_count() == 2u32
+
+        let raw_u2: [u8; 24] = [0u8; 24]
+        tbl.read_bytes(CUBIN_OBJ_TABLE_SURF_OFFSET + 2u64 * CUBIN_SURF_SLOT_BYTES, mut raw_u2)?
+        let su2 = CudaSurfSlot.unpack(raw_u2, 0u64)?
+        assert su2.rw_id == 0x301u64 && su2.urw_id == 0x301u64 && su2.valid == 1u32 && su2.fmt == 10u32
+
+        assert (try tbl.read_tex_slot(CUBIN_MAX_TEX_SLOTS)) is .Err(.OutOfBounds { .. })
+        assert (try tbl.read_surf_slot(CUBIN_MAX_SURF_SLOTS)) is .Err(.OutOfBounds { .. })
+
+        // Exhaustion checks (cap = 4 -> handles 1, 2, 3; cap = 3 -> handles 1, 2).
+        let small = ObjTable.new_with_caps(dev, 4u32, 3u32)?
+        defer small.destroy(dev)
+        assert small.insert_tex(10u64, 0u64)? == 1u32
+        assert small.insert_tex(11u64, 0u64)? == 2u32
+        assert small.insert_tex(12u64, 0u64)? == 3u32
+        assert (try small.insert_tex(13u64, 0u64)) is .Err(.OutOfMemory { .. })
+        // Existing entry still deduplicates after table is full.
+        assert small.insert_tex(11u64, 0u64)? == 2u32
+        assert small.insert_surf(20u64, 0u32)? == 1u32
+        assert small.insert_surf(21u64, 0u32)? == 2u32
+        assert (try small.insert_surf(22u64, 0u32)) is .Err(.OutOfMemory { .. })
+        assert small.insert_surf(20u64, 28u32)? == 1u32
+        small.destroy(dev)
+        small.destroy(dev)
+        assert (try small.insert_tex(99u64, 0u64)) is .Err(.InvalidCall { .. })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Lazy compile, caching, dump_dir callback, ELF rejection, idempotent destroy
+// ---------------------------------------------------------------------------
+
+test "cubin_rt lazy compile caching dump_dir callback and ELF rejection" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let (dev, cmd_rt) = cubin_open_ctx()?
+        defer dev.destroy()
+        defer cmd_rt.destroy()
+
+        // Destroying an untouched runtime is idempotent.
+        let empty_rt = CubinRuntime.new()
+        empty_rt.destroy(mut dev)
+        empty_rt.destroy(mut dev)
+        assert empty_rt.is_destroyed()
+
+        let cfg = CubinConfig {
+            nax_mode: .Off
+            dump_dir: .Some("/nonexistent/cubin-virtual-dump")
+        }
+        let crt = CubinRuntime.with_config(move cfg)
+        defer crt.destroy(mut dev)
+
+        // Raw ELF cubin, SASS-only fatbin, and empty blob fail honestly.
+        let elf = cubin_make_elf_stub()
+        assert (try crt.create_shader(dev, elf.view_of(), [32u32, 1u32, 1u32], .None, 0u32)) is .Err(.Unsupported { .. })
+        let elf_mem = cubin_make_fatbin_member(2u16, 89u32, 0u32, 0u32, 0u32, elf.view_of())
+        let sass_fb = cubin_make_fatbin_container(elf_mem.view_of())
+        assert (try crt.create_shader(dev, sass_fb.view_of(), [32u32, 1u32, 1u32], .None, 0u32)) is .Err(.Unsupported { .. })
+        let empty_bytes: [u8; 0] = []
+        assert (try crt.create_shader(dev, empty_bytes, [1u32, 1u32, 1u32], .None, 0u32)) is .Err(.InvalidArg { .. })
+
+        // Descriptor helper checks.
+        let srv_e = dxbc_core.DescriptorTableEntry { gpu_va: 0u64, texture_view_id: 0x555u64, metadata: 0u64 }
+        let smp_e = dxbc_core.DescriptorTableEntry { gpu_va: 0x666u64, texture_view_id: 0u64, metadata: 0u64 }
+        let th = crt.register_texture_from_descriptor(dev, srv_e, .Some(smp_e))?
+        assert th == 1u32
+        assert crt.register_surface_from_descriptor(dev, srv_e, 41u32)? == 1u32
+        assert crt.register_texture_from_cpu_handles(
+            dev,
+            d3d12_resources.CpuDescriptorHandle.null(),
+            d3d12_resources.CpuDescriptorHandle.null(),
+        )? == 0u32
+        assert crt.register_surface_from_cpu_handle(dev, d3d12_resources.CpuDescriptorHandle.null())? == 0u32
+
+        let ptx = r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.extern .shared .align 16 .b8 dyn[];
+.visible .entry noop_k(.param .u64 out_ptr) {
+    ret;
+}
+"#
+        let ptx_bytes = std.bytes.of_str(ptx)
+        let (h1, dumps1) = crt.create_shader_with_dumps(dev, ptx_bytes.view_of(), [32u32, 1u32, 1u32], .Some("noop_k"), 64u32)?
+        assert !h1.is_null()
+        assert dumps1.len() == 1u64
+        assert dumps1[0u64].dir == "/nonexistent/cubin-virtual-dump"
+        assert dumps1[0u64].entry_name == "noop_k"
+        assert dumps1[0u64].msl.contains("kernel void ptx_")
+        assert dumps1[0u64].filename == format_cubin_dump_filename(cubin_metal.fnv1a_64(ptx_bytes.view_of()), "noop_k", CubinDumpFlags {})
+
+        // Lazy: not compiled yet.
+        assert !crt.require_shader(h1)?.is_compiled()
+        assert crt.cached_shader_count() == 1u64
+        assert crt.live_handle_count() == 1u64
+
+        // Different dyn_shared_bytes shares the same cached CompiledCubin and emits no duplicate dump.
+        let (h2, dumps2) = crt.create_shader_with_dumps(dev, ptx_bytes.view_of(), [32u32, 1u32, 1u32], .Some("noop_k"), 256u32)?
+        assert h2 != h1
+        assert dumps2.is_empty()
+        assert crt.cached_shader_count() == 1u64
+        assert crt.live_handle_count() == 2u64
+        assert crt.get_shader_dyn_shared(h1) == .Some(64u32)
+        assert crt.get_shader_dyn_shared(h2) == .Some(256u32)
+
+        // Excessive dyn_shared_bytes fails honestly.
+        assert (try crt.create_shader(
+            dev,
+            ptx_bytes.view_of(),
+            [32u32, 1u32, 1u32],
+            .Some("noop_k"),
+            (CUBIN_MAX_SPILLED_SMEM_PER_TG + 16u64).to_u32(),
+        )) is .Err(.InvalidArg { .. })
+
+        let alloc = try { cmd_rt.create_command_allocator(dev, .Direct)? } catch { e => fail err_from_cmd(e) }
+        let cl = try { cmd_rt.create_command_list(dev, .Direct, alloc, .None)? } catch { e => fail err_from_cmd(e) }
+        let p0: [u8; 8] = [0u8; 8]
+        // Zero-grid dispatch is a no-op that does not compile or bump launch_count.
+        crt.launch_cubin(dev, mut cmd_rt, cl, h1, [0u32, 1u32, 1u32], p0)?
+        assert !crt.require_shader(h1)?.is_compiled()
+        assert crt.launch_count() == 0u64
+
+        // Stale / unknown handle fails honestly.
+        assert (try crt.launch_cubin(dev, mut cmd_rt, cl, CubinHandle.from_raw(0x1234u64), [1u32, 1u32, 1u32], p0))
+            is .Err(.StaleHandle { .. })
+
+        // Destroying h1 removes the handle while retaining the cache entry for h2.
+        assert crt.destroy_shader(h1)
+        assert !crt.destroy_shader(h1)
+        assert crt.live_handle_count() == 1u64
+        assert crt.cached_shader_count() == 1u64
+        assert (try crt.launch_cubin(dev, mut cmd_rt, cl, h1, [1u32, 1u32, 1u32], p0))
+            is .Err(.StaleHandle { .. })
+
+        // Standalone compile_blob eagerly compiles without registering a handle.
+        let (standalone, tk) = crt.compile_blob(dev, ptx_bytes.view_of(), .Some("noop_k"), [32u32, 1u32, 1u32])?
+        defer standalone.destroy(dev)
+        assert standalone.is_compiled()
+        assert tk.entry_name == "noop_k"
+        assert crt.live_handle_count() == 1u64
+
+        try { cmd_rt.close_command_list(dev, cl)? } catch { e => fail err_from_cmd(e) }
+
+        crt.destroy(mut dev)
+        crt.destroy(mut dev)
+        assert crt.is_destroyed()
+        assert crt.live_handle_count() == 0u64
+        assert crt.cached_shader_count() == 0u64
+        assert (try crt.create_shader(dev, ptx_bytes.view_of(), [1u32, 1u32, 1u32], .Some("noop_k"), 0u32))
+            is .Err(.InvalidCall { .. })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Live GPU dispatch: `ro_globals`, dynamic shared, spilled shared, Zstd fatbin, tex/surf
+// ---------------------------------------------------------------------------
+
+test "cubin_rt live GPU dispatch ro_globals dynamic shared spilled shared and zstd fatbin" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let (dev, cmd_rt) = cubin_open_ctx()?
+        defer dev.destroy()
+        defer cmd_rt.destroy()
+
+        let crt = CubinRuntime.new()
+        defer crt.destroy(mut dev)
+
+        let q = try { cmd_rt.create_command_queue(dev, d3d12_types.CommandQueueDesc.default(), "cubin-q")? } catch {
+            e => fail err_from_cmd(e)
+        }
+        let alloc = try { cmd_rt.create_command_allocator(dev, .Direct)? } catch { e => fail err_from_cmd(e) }
+        let fence = try { dev.create_fence(0u64, 0u32)? } catch { e => fail err_from_resource(e) }
+        let cl = try { cmd_rt.create_command_list(dev, .Direct, alloc, .None)? } catch { e => fail err_from_cmd(e) }
+
+        // --- (a) `ro_globals` + emulated 64-bit `atom.global.add.u64` (via `atom_locks`) ---
+        // kTbl = [10.0f32 (0x41200000), 20.0f32 (0x41a00000), 30.0f32 (0x41f00000), 40.0f32 (0x42200000)]
+        let ptx_ro = r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.global .align 16 .b8 kTbl[16] = {0,0,32,65,0,0,160,65,0,0,240,65,0,0,32,66};
+.visible .entry test_ro(.param .u64 out_ptr) {
+    .reg .pred %p0;
+    .reg .u32 %r0;
+    .reg .f32 %f<4>;
+    .reg .u64 %rd<6>;
+    ld.param.u64 %rd0, [out_ptr];
+    mov.u32 %r0, %tid.x;
+    add.u64 %rd1, %rd0, 16;
+    mov.u64 %rd2, 0x0000000100000001;
+    atom.global.add.u64 %rd3, [%rd1], %rd2;
+    setp.eq.u32 %p0, %r0, 0;
+    @!%p0 bra DONE;
+    mov.u64 %rd4, kTbl;
+    ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd4];
+    st.global.f32 [%rd0+0], %f0;
+    st.global.f32 [%rd0+4], %f1;
+    st.global.f32 [%rd0+8], %f2;
+    st.global.f32 [%rd0+12], %f3;
+DONE:
+    ret;
+}
+"#
+        let h_ro = crt.create_shader(dev, std.bytes.of_str(ptx_ro).view_of(), [32u32, 1u32, 1u32], .Some("test_ro"), 0u32)?
+        assert crt.require_shader(h_ro)?.has_ro_globals()
+        assert crt.require_shader(h_ro)?.ro_globals_bytes == 16u64
+        assert crt.require_shader(h_ro)?.uses_smem_info
+        assert !crt.require_shader(h_ro)?.is_compiled()
+
+        let out_ro = cubin_mk_shared_buf(dev, 32u64, "cubin-out-ro")?
+        defer cubin_release_buf(dev, out_ro)
+        let p_ro: [u8; 8] = [0u8; 8]
+        std.bytes.store_u64_le_slice(mut p_ro, 0u64, out_ro.gpu_address())
+        crt.launch_cubin(dev, mut cmd_rt, cl, h_ro, [1u32, 1u32, 1u32], p_ro)?
+        assert crt.require_shader(h_ro)?.is_compiled()
+
+        // --- (b) Dynamic shared memory (on-chip `set_tg_mem` for 64 & 256 B, spilled for 65536 B) ---
+        let ptx_dyn = r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.extern .shared .align 16 .b8 dyn_a[];
+.extern .shared .align 16 .u32 dyn_b[];
+.visible .entry test_dyn_smem(.param .u64 out_ptr) {
+    .shared .align 4 .u32 stat[4];
+    .reg .pred %p0;
+    .reg .u32 %r<12>;
+    .reg .u64 %rd<4>;
+    ld.param.u64 %rd0, [out_ptr];
+    mov.u32 %r0, %tid.x;
+    shl.b32 %r1, %r0, 2;
+    add.u32 %r2, %r0, 100;
+    mov.u32 %r3, stat;
+    add.u32 %r3, %r3, %r1;
+    st.shared.u32 [%r3], %r2;
+    mul.lo.u32 %r4, %r0, 7;
+    mov.u32 %r5, dyn_a;
+    add.u32 %r5, %r5, %r1;
+    st.shared.u32 [%r5], %r4;
+    bar.sync 0;
+    sub.u32 %r6, 3, %r0;
+    shl.b32 %r6, %r6, 2;
+    mov.u32 %r7, dyn_b;
+    add.u32 %r7, %r7, %r6;
+    ld.shared.u32 %r8, [%r7];
+    ld.shared.u32 %r9, [%r3];
+    add.u32 %r8, %r8, %r9;
+    cvt.u64.u32 %rd1, %r1;
+    add.u64 %rd2, %rd0, %rd1;
+    st.global.u32 [%rd2], %r8;
+    setp.eq.u32 %p0, %r0, 0;
+    @!%p0 bra DONE;
+    mov.u32 %r10, %dynamic_smem_size;
+    mov.u32 %r11, %total_smem_size;
+    st.global.u32 [%rd0+16], %r10;
+    st.global.u32 [%rd0+20], %r11;
+DONE:
+    ret;
+}
+"#
+        let dyn_bytes = std.bytes.of_str(ptx_dyn)
+        let h_dyn64 = crt.create_shader(dev, dyn_bytes.view_of(), [4u32, 1u32, 1u32], .Some("test_dyn_smem"), 64u32)?
+        let h_dyn256 = crt.create_shader(dev, dyn_bytes.view_of(), [4u32, 1u32, 1u32], .Some("test_dyn_smem"), 256u32)?
+        let h_dyn64k = crt.create_shader(dev, dyn_bytes.view_of(), [4u32, 1u32, 1u32], .Some("test_dyn_smem"), 65_536u32)?
+        assert crt.require_shader(h_dyn64)?.uses_dynamic_shared
+        assert !crt.require_shader(h_dyn64)?.uses_device_shared
+        assert !crt.require_shader(h_dyn64k)?.uses_dynamic_shared
+        assert crt.require_shader(h_dyn64k)?.uses_device_shared
+
+        let out_d64 = cubin_mk_shared_buf(dev, 24u64, "cubin-out-d64")?
+        defer cubin_release_buf(dev, out_d64)
+        let out_d256 = cubin_mk_shared_buf(dev, 24u64, "cubin-out-d256")?
+        defer cubin_release_buf(dev, out_d256)
+        let out_d64k = cubin_mk_shared_buf(dev, 24u64, "cubin-out-d64k")?
+        defer cubin_release_buf(dev, out_d64k)
+
+        let p_dyn: [u8; 8] = [0u8; 8]
+        std.bytes.store_u64_le_slice(mut p_dyn, 0u64, out_d64.gpu_address())
+        crt.launch_cubin(dev, mut cmd_rt, cl, h_dyn64, [1u32, 1u32, 1u32], p_dyn)?
+        std.bytes.store_u64_le_slice(mut p_dyn, 0u64, out_d256.gpu_address())
+        crt.launch_cubin(dev, mut cmd_rt, cl, h_dyn256, [1u32, 1u32, 1u32], p_dyn)?
+        std.bytes.store_u64_le_slice(mut p_dyn, 0u64, out_d64k.gpu_address())
+        crt.launch_cubin(dev, mut cmd_rt, cl, h_dyn64k, [1u32, 1u32, 1u32], p_dyn)?
+
+        // --- (c) Static spilled shared memory (48 KiB x 2 TGs = 96 KiB) + pool reuse + 256 MiB cap ---
+        let ptx_big = r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .entry test_big_smem(.param .u64 out_ptr) {
+    .shared .align 16 .u32 big[12288];
+    .reg .u32 %t, %b, %off, %val, %r;
+    .reg .u64 %rd0, %rd1;
+    ld.param.u64 %rd0, [out_ptr];
+    mov.u32 %t, %tid.x;
+    mov.u32 %b, %ctaid.x;
+    mul.lo.u32 %val, %b, 1000;
+    add.u32 %val, %val, %t;
+    shl.b32 %off, %t, 2;
+    add.u32 %off, %off, big;
+    st.shared.u32 [%off], %val;
+    add.u32 %off, %off, 49136;
+    add.u32 %val, %val, 500;
+    st.shared.u32 [%off], %val;
+    bar.sync 0;
+    sub.u32 %r, 3, %t;
+    shl.b32 %r, %r, 2;
+    add.u32 %r, %r, big;
+    add.u32 %r, %r, 49136;
+    ld.shared.u32 %val, [%r];
+    shl.b32 %off, %b, 2;
+    add.u32 %off, %off, %t;
+    shl.b32 %off, %off, 2;
+    cvt.u64.u32 %rd1, %off;
+    add.u64 %rd1, %rd0, %rd1;
+    st.global.u32 [%rd1], %val;
+    ret;
+}
+"#
+        let h_big = crt.create_shader(dev, std.bytes.of_str(ptx_big).view_of(), [4u32, 1u32, 1u32], .Some("test_big_smem"), 0u32)?
+        assert crt.require_shader(h_big)?.uses_device_shared
+        assert !crt.require_shader(h_big)?.uses_dynamic_shared
+
+        let out_big = cubin_mk_shared_buf(dev, 32u64, "cubin-out-big")?
+        defer cubin_release_buf(dev, out_big)
+        let out_big2 = cubin_mk_shared_buf(dev, 32u64, "cubin-out-big2")?
+        defer cubin_release_buf(dev, out_big2)
+        let p_big: [u8; 8] = [0u8; 8]
+        std.bytes.store_u64_le_slice(mut p_big, 0u64, out_big.gpu_address())
+        crt.launch_cubin(dev, mut cmd_rt, cl, h_big, [2u32, 1u32, 1u32], p_big)?
+        let pool_after_first = crt.smem_pool_bytes()
+        std.bytes.store_u64_le_slice(mut p_big, 0u64, out_big2.gpu_address())
+        crt.launch_cubin(dev, mut cmd_rt, cl, h_big, [2u32, 1u32, 1u32], p_big)?
+        assert crt.smem_pool_bytes() == pool_after_first
+
+        // Pool cap (> 256 MiB) and grid multiplication overflow fail honestly.
+        let cap_err = try crt.launch_cubin(dev, mut cmd_rt, cl, h_big, [10_000u32, 1u32, 1u32], p_big)
+        match cap_err {
+            .Err(e) => assert e.message().contains("exceeds")
+            .Ok(_) => assert false
+        }
+        assert (try crt.launch_cubin(dev, mut cmd_rt, cl, h_big, [std.u32.MAX, std.u32.MAX, std.u32.MAX], p_big))
+            is .Err(.Overflow { .. })
+
+        // --- (d) Zstd-compressed fatbin v1 (flags=0x40, csz < psz with trailing padding) ---
+        let ptx_zstd = cubin_str_nul2(r#"
+.version 9.4
+.target sm_89
+.address_size 64
+.visible .entry zstd_mul(.param .u64 out_ptr, .param .u32 scale) {
+    .reg .u32 %r<4>;
+    .reg .u64 %rd<3>;
+    ld.param.u64 %rd0, [out_ptr];
+    ld.param.u32 %r0, [scale];
+    mov.u32 %r1, %tid.x;
+    add.u32 %r2, %r1, 1;
+    mul.lo.u32 %r3, %r2, %r0;
+    mul.wide.u32 %rd1, %r1, 4;
+    add.u64 %rd2, %rd0, %rd1;
+    st.global.u32 [%rd2], %r3;
+    ret;
+}
+"#)
+        let z_comp = std.compress.zstd.compress(ptx_zstd.view_of())
+        let z_mem = cubin_make_fatbin_member(
+            1u16,
+            89u32,
+            0x40u32,
+            z_comp.len().to_u32(),
+            ptx_zstd.len().to_u32(),
+            z_comp.view_of(),
+        )
+        let z_fb = cubin_make_fatbin_container(z_mem.view_of())
+        let h_z = crt.create_shader(dev, z_fb.view_of(), [8u32, 1u32, 1u32], .Some("zstd_mul"), 0u32)?
+        let out_z = cubin_mk_shared_buf(dev, 32u64, "cubin-out-zstd")?
+        defer cubin_release_buf(dev, out_z)
+        // 12 bytes (padded up to >= 16 bytes by launch_cubin).
+        let p_z: [u8; 12] = [0u8; 12]
+        std.bytes.store_u64_le_slice(mut p_z, 0u64, out_z.gpu_address())
+        std.bytes.store_u32_le_slice(mut p_z, 8u64, 13u32)
+        launch_cubin(mut crt, dev, mut cmd_rt, cl, h_z, [1u32, 1u32, 1u32], p_z)?
+
+        // --- (e) `ObjTable` texture & surface round-trip on live Metal 4 textures ---
+        let mtl = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+        let tdesc = port_metal4.TextureDesc.shared_2d(
+            port_metal4.PIXEL_FORMAT_RGBA32_FLOAT,
+            4u32,
+            4u32,
+            port_metal4.TEXTURE_USAGE_SHADER_READ | port_metal4.TEXTURE_USAGE_SHADER_WRITE,
+        )
+        let src_tex = try { port_metal4.Texture.new(mtl, tdesc, "cubin-src-tex")? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(src_tex.handle())
+        let dst_tex = try { port_metal4.Texture.new(mtl, tdesc, "cubin-dst-tex")? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(dst_tex.handle())
+        try { dev.add_resident(src_tex.handle())? } catch { e => fail err_from_resource(e) }
+        defer { let _ = (try dev.remove_resident(src_tex.handle())).is_ok() }
+        try { dev.add_resident(dst_tex.handle())? } catch { e => fail err_from_resource(e) }
+        defer { let _ = (try dev.remove_resident(dst_tex.handle())).is_ok() }
+
+        let src_init = std.bytes.Bytes.with_capacity(16u64 * 16u64)
+        let dst_init = std.bytes.Bytes.with_capacity(16u64 * 16u64)
+        for y in 0u32..4u32 {
+            for x in 0u32..4u32 {
+                src_init.push_u32_le(std.f32.to_bits(x.to_f32() + 0.5f32))
+                src_init.push_u32_le(std.f32.to_bits(y.to_f32() + 0.25f32))
+                src_init.push_u32_le(std.f32.to_bits(0.75f32))
+                src_init.push_u32_le(std.f32.to_bits(1.0f32))
+                dst_init.push_u32_le(std.f32.to_bits(10.0f32))
+                dst_init.push_u32_le(std.f32.to_bits(20.0f32))
+                dst_init.push_u32_le(std.f32.to_bits(30.0f32))
+                dst_init.push_u32_le(std.f32.to_bits(40.0f32))
+            }
+        }
+        try { src_tex.replace_region(0u32, 0u32, 0u32, 4u32, 4u32, 1u32, 0u32, 0u32, src_init.view_of(), 64u64, 0u64)? } catch {
+            e => fail err_from_metal(e)
+        }
+        try { dst_tex.replace_region(0u32, 0u32, 0u32, 4u32, 4u32, 1u32, 0u32, 0u32, dst_init.view_of(), 64u64, 0u64)? } catch {
+            e => fail err_from_metal(e)
+        }
+        // Pass smp_id = 0 to exercise ObjTable's default fallback sampler.
+        let th = crt.register_texture_id(dev, src_tex.gpu_resource_id(), 0u64)?.to_u64()
+        let sh = crt.register_surface_id(dev, dst_tex.gpu_resource_id())?.to_u64()
+        assert th >= 1u64 && sh >= 1u64
+
+        let ptx_ts = r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .entry test_ts(.param .u64 t, .param .u64 s) {
+    .reg .b32 %r<8>;
+    .reg .f32 %f<16>;
+    .reg .b64 %rd<4>;
+    ld.param.u64 %rd0, [t];
+    ld.param.u64 %rd1, [s];
+    mov.u32 %r0, %tid.x;
+    mov.u32 %r1, %tid.y;
+    tex.base.2d.v4.f32.s32 {%f0, %f1, %f2, %f3}, [%rd0, {%r0, %r1}];
+    cvt.rn.f32.u32 %f4, %r0;
+    add.ftz.f32 %f4, %f4, 0f3f000000;
+    mul.ftz.f32 %f4, %f4, 0f3e800000;
+    cvt.rn.f32.u32 %f5, %r1;
+    add.ftz.f32 %f5, %f5, 0f3f000000;
+    mul.ftz.f32 %f5, %f5, 0f3e800000;
+    tex.level.2d.v4.f32.f32 {%f6, %f7, %f8, %f9}, [%rd0, {%f4, %f5}], 0f00000000;
+    shl.b32 %r2, %r0, 4;
+    suld.b.2d.v4.b32.zero {%r3, %r4, %r5, %r6}, [%rd1, {%r2, %r1}];
+    mov.b32 %f10, %r3;
+    mov.b32 %f11, %r4;
+    add.ftz.f32 %f12, %f0, %f10;
+    add.ftz.f32 %f13, %f7, %f11;
+    sust.p.2d.v4.b32.clamp [%rd1, {%r0, %r1}], {%f12, %f13, %f2, %f8};
+    ret;
+}
+"#
+        let h_ts = crt.create_shader(dev, std.bytes.of_str(ptx_ts).view_of(), [4u32, 4u32, 1u32], .Some("test_ts"), 0u32)?
+        let p_ts: [u8; 16] = [0u8; 16]
+        std.bytes.store_u64_le_slice(mut p_ts, 0u64, th)
+        std.bytes.store_u64_le_slice(mut p_ts, 8u64, sh)
+        crt.launch_cubin(dev, mut cmd_rt, cl, h_ts, [1u32, 1u32, 1u32], p_ts)?
+
+        assert crt.launch_count() == 8u64
+
+        cubin_submit_and_wait(mut dev, mut cmd_rt, q, cl, fence, 1u64)?
+
+        // Verify (a) ro_globals + atom.global.add.u64.
+        let ro_raw: [u8; 24] = [0u8; 24]
+        try { out_ro.read(0u64, mut ro_raw)? } catch { e => fail err_from_metal(e) }
+        assert std.bytes.load_u32_le(ro_raw, 0u64) == std.f32.to_bits(10.0f32)
+        assert std.bytes.load_u32_le(ro_raw, 4u64) == std.f32.to_bits(20.0f32)
+        assert std.bytes.load_u32_le(ro_raw, 8u64) == std.f32.to_bits(30.0f32)
+        assert std.bytes.load_u32_le(ro_raw, 12u64) == std.f32.to_bits(40.0f32)
+        assert std.bytes.load_u64_le(ro_raw, 16u64) == 32u64 * 0x0000_0001_0000_0001u64
+
+        // Verify (b) dynamic shared (64, 256, 65536).
+        let dyn_bufs: [port_metal4.Buffer; 3] = [out_d64, out_d256, out_d64k]
+        let dyn_szs: [u32; 3] = [64u32, 256u32, 65_536u32]
+        for ci in 0u64..3u64 {
+            let dr: [u8; 24] = [0u8; 24]
+            try { dyn_bufs[ci].read(0u64, mut dr)? } catch { e => fail err_from_metal(e) }
+            assert std.bytes.load_u32_le(dr, 0u64) == 121u32
+            assert std.bytes.load_u32_le(dr, 4u64) == 115u32
+            assert std.bytes.load_u32_le(dr, 8u64) == 109u32
+            assert std.bytes.load_u32_le(dr, 12u64) == 103u32
+            assert std.bytes.load_u32_le(dr, 16u64) == dyn_szs[ci]
+            assert std.bytes.load_u32_le(dr, 20u64) == 16u32 + dyn_szs[ci]
+        }
+
+        // Verify (c) static spilled shared memory (both initial and reused-pool dispatches).
+        let br: [u8; 32] = [0u8; 32]
+        let br2: [u8; 32] = [0u8; 32]
+        try { out_big.read(0u64, mut br)? } catch { e => fail err_from_metal(e) }
+        try { out_big2.read(0u64, mut br2)? } catch { e => fail err_from_metal(e) }
+        let exp_big: [u32; 8] = [503u32, 502u32, 501u32, 500u32, 1503u32, 1502u32, 1501u32, 1500u32]
+        for i in 0u64..8u64 {
+            assert std.bytes.load_u32_le(br, i * 4u64) == exp_big[i]
+            assert std.bytes.load_u32_le(br2, i * 4u64) == exp_big[i]
+        }
+        assert crt.smem_pool_bytes() >= 98_304u64
+
+        // Verify (d) Zstd-compressed fatbin.
+        let zr: [u8; 32] = [0u8; 32]
+        try { out_z.read(0u64, mut zr)? } catch { e => fail err_from_metal(e) }
+        for i in 0u64..8u64 {
+            assert std.bytes.load_u32_le(zr, i * 4u64) == (i.to_u32() + 1u32) * 13u32
+        }
+
+        // Verify (e) ObjTable texture/surface round-trip at (x=3, y=2).
+        let ts_out = make_zero_vec(16u64 * 16u64)
+        try { dst_tex.get_bytes(mut ts_out, 64u64, 0u64, 0u32, 0u32, 0u32, 4u32, 4u32, 1u32, 0u32, 0u32)? } catch {
+            e => fail err_from_metal(e)
+        }
+        let pix = (2u64 * 4u64 + 3u64) * 16u64
+        assert std.bytes.load_u32_le(ts_out.view_of(), pix + 0u64) == std.f32.to_bits(13.5f32)
+        assert std.bytes.load_u32_le(ts_out.view_of(), pix + 4u64) == std.f32.to_bits(22.25f32)
+        assert std.bytes.load_u32_le(ts_out.view_of(), pix + 8u64) == std.f32.to_bits(0.75f32)
+        assert std.bytes.load_u32_le(ts_out.view_of(), pix + 12u64) == std.f32.to_bits(0.75f32)
+
+        // Ensure retired smem pools (from 65552 B -> 98304 B growth) reclaim cleanly once idle.
+        crt.reclaim_retired_smem(dev)
+        crt.destroy(mut dev)
+        crt.destroy(mut dev)
+        assert crt.is_destroyed()
+    }
+}
