@@ -1,0 +1,851 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// PTX statement/block lowering, register and local-param declarations, operand
+/// read/write, special registers, literal parsing, and register/value casts.
+namespace cubin_metal
+
+priv enum RawTerm {
+    Fallthrough
+    Branch { target: str }
+    CondBranch { cond: str, target: str }
+    CondReturn { cond: str }
+    Return
+}
+
+priv struct RawBlock {
+    stmts: Vec<str>
+    term: RawTerm
+}
+
+priv enum SccRawTerm {
+    Fallthrough
+    Branch { target: str }
+    CondBranch { cond: str, target: str }
+    CondReturn { cond: str }
+    Return
+    Custom { code: str }
+}
+
+priv struct SccRawBlock {
+    stmts: Vec<str>
+    term: SccRawTerm
+}
+
+priv fn declare_param_directive(
+    mut ctx: EmitCtx,
+    s: str,
+    mut out_decl: str,
+    indent: str,
+) fails { CubinError } {
+    let spec = parse_single_param(s, false, false, 0u64)?
+    let id = ctx_next_tmp(mut ctx, "lp")
+    let mname = "${id}_${sanitize_ident(spec.name)}"
+    let sz_min = if spec.size == 0u64 { 1u64 } else { spec.size }
+    let aligned = align_up(sz_min, 16u64)
+    let stored_name = if ctx.cur_scc.is_some() {
+        out_decl.push("${indent}uchar $mname[$aligned] __attribute__((aligned(16)));\n")
+        ctx.frame_bytes_est += aligned
+        "_fr.$mname"
+    } else {
+        out_decl.push("${indent}thread uchar $mname[$aligned] __attribute__((aligned(16)));\n")
+        move mname
+    }
+    ctx_insert_local_param(mut ctx, spec.name.clone(), LocalParam { msl_name: move stored_name, size: spec.size })
+}
+
+priv fn declare_reg_directive(
+    mut ctx: EmitCtx,
+    s: str,
+    mut out_decl: str,
+    indent: str,
+) fails { CubinError } {
+    let .Some(after_reg) = strip_prefix_str(s.trim(), ".reg") else {
+        fail err_malformed("bad .reg directive: \"$s\"")
+    }
+    let rest_after_reg = after_reg.trim()
+    let toks = split_ws_tokens(rest_after_reg)
+    if toks.len() < 2u64 {
+        fail err_malformed("bad .reg directive: \"$s\"")
+    }
+    let ti: u64 = 0u64
+    let vec_n: u64 = 1u64
+    if toks[ti] == ".v2" {
+        vec_n = 2u64
+        ti += 1u64
+    } else if toks[ti] == ".v4" {
+        vec_n = 4u64
+        ti += 1u64
+    }
+    let ty_tok = if ti < toks.len() { toks[ti].clone() } else { "" }
+    let kind: RegKind = match ty_tok {
+        ".pred" => .Pred
+        ".b8" | ".u8" | ".s8" | ".b16" | ".u16" | ".s16" | ".f16" => .U16
+        ".b32" | ".u32" | ".s32" | ".f16x2" => .U32
+        ".f32" => .F32
+        ".b64" | ".u64" | ".s64" | ".f64" => .U64
+        _ => fail err_unsup("unsupported .reg type \"$ty_tok\" in \"$s\"")
+    }
+    if vec_n != 1u64 {
+        fail err_unsup("unsupported vector .reg directive: \"$s\"")
+    }
+    let rb = std.bytes.of_str(rest_after_reg)
+    let tb = std.bytes.of_str(ty_tok)
+    let .Some(ty_pos) = find_subslice(rb.view_of(), 0u64, tb.view_of()) else {
+        fail err_malformed("bad .reg directive: \"$s\"")
+    }
+    let names_part = trim_bytes_str(rb.view_of(), ty_pos + tb.len(), rb.len())
+    let is_inline = ctx.scopes.len() > 1u64
+    let inline_tag: Option<u64> = if is_inline { .Some(ctx.inline_id) } else { .None }
+    let in_scc = ctx.cur_scc.is_some()
+    let decl_items: Vec<str> = []
+    let items = split_byte(names_part, ',')
+    for raw_item in items {
+        let item = raw_item.trim()
+        if item.is_empty() {
+            continue
+        }
+        let ib = std.bytes.of_str(item)
+        if find_byte_from(ib.view_of(), 0u64, '<') is .Some(lt) {
+            let .Some(gt) = find_byte_from(ib.view_of(), lt + 1u64, '>') else {
+                fail err_malformed("unterminated '<' in .reg \"$item\"")
+            }
+            let base = trim_bytes_str(ib.view_of(), 0u64, lt)
+            let cnt_str = trim_bytes_str(ib.view_of(), lt + 1u64, gt)
+            let .Some(count) = parse_u64_dec(cnt_str) else {
+                fail err_malformed("bad .reg count in \"$item\"")
+            }
+            for k in 0u64..count {
+                let pname = "$base$k"
+                let mname = sanitize_reg(pname, inline_tag)
+                let stored = if in_scc { "_fr.$mname" } else { mname.clone() }
+                ctx_insert_reg(mut ctx, move pname, RegEntry { msl_name: move stored, kind })
+                decl_items.push(move mname)
+            }
+        } else {
+            let mname = sanitize_reg(item, inline_tag)
+            let stored = if in_scc { "_fr.$mname" } else { mname.clone() }
+            ctx_insert_reg(mut ctx, item.clone(), RegEntry { msl_name: move stored, kind })
+            decl_items.push(move mname)
+        }
+    }
+    if in_scc {
+        ctx.frame_bytes_est += decl_items.len() * reg_kind_bytes(kind)
+    }
+    let idx: u64 = 0u64
+    let mdecl = reg_kind_msl_decl(kind)
+    let zlit = reg_kind_zero_lit(kind)
+    while idx < decl_items.len() {
+        out_decl.push("$indent$mdecl ")
+        let end = if idx + 8u64 < decl_items.len() { idx + 8u64 } else { decl_items.len() }
+        for ci in idx..end {
+            if ci > idx {
+                out_decl.push(", ")
+            }
+            if in_scc {
+                out_decl.push(decl_items[ci])
+            } else {
+                out_decl.push("${decl_items[ci]} = $zlit")
+            }
+        }
+        out_decl.push(";\n")
+        idx = end
+    }
+}
+
+priv fn is_ignored_body_directive(s: str) -> bool {
+    is_mem_decl_directive(s)
+        || s.starts_with(".pragma")
+        || s.starts_with(".loc")
+        || s.starts_with(".file")
+        || s.starts_with(".section")
+        || s.starts_with(".callprototype")
+}
+
+priv fn lower_top_level(
+    mut ctx: EmitCtx,
+    env: KernelEnv,
+    protos: Map<str, CallProto>,
+    stmts: [Stmt],
+) -> (Vec<BasicBlock>, str) fails { CubinError } {
+    let decls = ""
+    let raw_blocks: Vec<RawBlock> = [RawBlock { stmts: [], term: .Fallthrough }]
+    let labels: Map<str, u64> = Map.new()
+    let reg_uses: Map<str, u64> = if env.use_nax_mma && env.nax_max_nk > 1u64 {
+        count_reg_uses(stmts, ctx.func_ret_regs.view_of())
+    } else {
+        Map.new()
+    }
+    let si: u64 = 0u64
+    while si < stmts.len() {
+        let last = raw_blocks.len() - 1u64
+        match stmts[si] {
+            .Directive { text } => {
+                if text.starts_with(".reg") {
+                    declare_reg_directive(mut ctx, text, mut decls, "    ")?
+                } else if text.starts_with(".param") {
+                    declare_param_directive(mut ctx, text, mut decls, "    ")?
+                } else if !is_ignored_body_directive(text) {
+                    fail err_unsup("unsupported top-level PTX directive: \"$text\"")
+                }
+            }
+            .Label { text } => {
+                let need_new = !raw_blocks[last].stmts.is_empty() || !(raw_blocks[last].term is .Fallthrough)
+                if need_new {
+                    raw_blocks.push(RawBlock { stmts: [], term: .Fallthrough })
+                }
+                labels.insert(text.clone(), raw_blocks.len() - 1u64)
+            }
+            .Block { items } => {
+                let block_msl = lower_inline_block(mut ctx, env, protos, items.view_of())?
+                raw_blocks[last].stmts.push(move block_msl)
+            }
+            .Instr { text } => {
+                let (pred, body) = split_pred(text)?
+                let (op, rest) = split_opcode(body)
+                if op == "bra" || op == "bra.uni" {
+                    let target = rest.trim()
+                    raw_blocks[last].term = match pred {
+                        .None => .Branch { target: move target }
+                        .Some(p) => {
+                            let cond = eval_pred(mut ctx, env, p)?
+                            .CondBranch { cond: move cond, target: move target }
+                        }
+                    }
+                    raw_blocks.push(RawBlock { stmts: [], term: .Fallthrough })
+                } else if op == "exit" {
+                    let exit_stmt = if env.kernel_uses_func_exit { "_exited = true; return;" } else { "return;" }
+                    match pred {
+                        .None => {
+                            raw_blocks[last].stmts.push(exit_stmt)
+                            raw_blocks[last].term = .Return
+                            raw_blocks.push(RawBlock { stmts: [], term: .Fallthrough })
+                        }
+                        .Some(p) => {
+                            let cond = eval_pred(mut ctx, env, p)?
+                            raw_blocks[last].stmts.push("if ($cond) { $exit_stmt }")
+                        }
+                    }
+                } else if op == "ret" || op.starts_with("ret.") {
+                    raw_blocks[last].term = match pred {
+                        .None => .Return
+                        .Some(p) => {
+                            let cond = eval_pred(mut ctx, env, p)?
+                            .CondReturn { cond: move cond }
+                        }
+                    }
+                    raw_blocks.push(RawBlock { stmts: [], term: .Fallthrough })
+                } else {
+                    if pred.is_none() && env.use_nax_mma && (env.nax_max_nb > 1u64 || env.nax_max_nk > 1u64) {
+                        if try_fuse_mma_group(stmts, si, env.nax_max_nb, env.nax_max_nk, reg_uses) is .Some((next_si, hoisted, fused)) {
+                            for hi in hoisted {
+                                if stmts[hi] is .Instr { text: hs } {
+                                    let (_, hbody) = split_pred(hs)?
+                                    let (hop, hrest) = split_opcode(hbody)
+                                    let hcode = lower_instr(mut ctx, env, protos, hop, hrest)?
+                                    if !hcode.is_empty() {
+                                        raw_blocks[last].stmts.push(move hcode)
+                                    }
+                                }
+                            }
+                            let fcode = emit_nax_mma_group(mut ctx, env, fused)?
+                            raw_blocks[last].stmts.push(move fcode)
+                            si = next_si
+                            continue
+                        }
+                    }
+                    let code = lower_instr(mut ctx, env, protos, op, rest)?
+                    if pred is .Some(p) {
+                        let cond = eval_pred(mut ctx, env, p)?
+                        code = "if ($cond) { $code }"
+                    }
+                    if !code.is_empty() {
+                        raw_blocks[last].stmts.push(move code)
+                    }
+                }
+            }
+        }
+        si += 1u64
+    }
+    let n = raw_blocks.len()
+    let blocks: Vec<BasicBlock> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let has_next = i + 1u64 < n
+        let next_idx = i + 1u64
+        let term: Term = match raw_blocks[i].term {
+            .Fallthrough => if has_next { .Fallthrough { next: next_idx } } else { .Return }
+            .Branch { target } => {
+                let .Some(t) = labels.get_cloned(target) else {
+                    fail err_malformed("undefined PTX branch label \"$target\"")
+                }
+                .Branch { target: t }
+            }
+            .CondBranch { cond, target } => {
+                let .Some(t) = labels.get_cloned(target) else {
+                    fail err_malformed("undefined PTX branch label \"$target\"")
+                }
+                let fall = if has_next { next_idx } else { t }
+                .CondBranch { cond: cond.clone(), target: t, fall }
+            }
+            .CondReturn { cond } => {
+                if has_next { .CondReturn { cond: cond.clone(), fall: next_idx } } else { .Return }
+            }
+            .Return => .Return
+        }
+        blocks.push(BasicBlock { stmts: raw_blocks[i].stmts.clone(), term: move term })
+    }
+    drop_dead_minmax64_returns(mut blocks, ctx.func_ret_regs.view_of())
+    (move blocks, move decls)
+}
+
+priv fn walk_scc(
+    mut ctx: EmitCtx,
+    env: KernelEnv,
+    protos: Map<str, CallProto>,
+    stmts: [Stmt],
+    mut frame_fields: str,
+    mut blocks: Vec<SccRawBlock>,
+    mut labels: Map<str, u64>,
+) fails { CubinError } {
+    for idx in 0u64..stmts.len() {
+        let last = blocks.len() - 1u64
+        match stmts[idx] {
+            .Directive { text } => {
+                if text.starts_with(".reg") {
+                    declare_reg_directive(mut ctx, text, mut frame_fields, "    ")?
+                } else if text.starts_with(".param") {
+                    declare_param_directive(mut ctx, text, mut frame_fields, "    ")?
+                } else if !is_ignored_body_directive(text) {
+                    fail err_unsup("unsupported PTX directive in .func: \"$text\"")
+                }
+            }
+            .Label { text } => {
+                let next_is_proto = if idx + 1u64 < stmts.len() {
+                    match stmts[idx + 1u64] {
+                        .Directive { text: d } => d.starts_with(".callprototype")
+                        _ => false
+                    }
+                } else {
+                    false
+                }
+                if next_is_proto {
+                    continue
+                }
+                if !blocks[last].stmts.is_empty() || !(blocks[last].term is .Fallthrough) {
+                    blocks.push(SccRawBlock { stmts: [], term: .Fallthrough })
+                }
+                labels.insert(text.clone(), blocks.len() - 1u64)
+            }
+            .Block { items } => {
+                ctx.inline_id += 1u64
+                ctx.scopes.push(Map.new())
+                ctx.param_scopes.push(Map.new())
+                let res = try walk_scc(mut ctx, env, protos, items.view_of(), mut frame_fields, mut blocks, mut labels)
+                let _ = ctx.param_scopes.pop() catch { NotFound { .. } => fail err_malformed("internal param scope underflow") }
+                let _ = ctx.scopes.pop() catch { NotFound { .. } => fail err_malformed("internal register scope underflow") }
+                res?
+            }
+            .Instr { text } => {
+                let (pred, body) = split_pred(text)?
+                let (op, rest) = split_opcode(body)
+                if op == "bra" || op == "bra.uni" {
+                    let target = rest.trim()
+                    blocks[last].term = match pred {
+                        .None => .Branch { target: move target }
+                        .Some(p) => {
+                            let cond = eval_pred(mut ctx, env, p)?
+                            .CondBranch { cond: move cond, target: move target }
+                        }
+                    }
+                    blocks.push(SccRawBlock { stmts: [], term: .Fallthrough })
+                } else if op == "exit" {
+                    match pred {
+                        .None => {
+                            blocks[last].stmts.push("_exited = true; return;")
+                            blocks[last].term = .Return
+                            blocks.push(SccRawBlock { stmts: [], term: .Fallthrough })
+                        }
+                        .Some(p) => {
+                            let cond = eval_pred(mut ctx, env, p)?
+                            blocks[last].stmts.push("if ($cond) { _exited = true; return; }")
+                        }
+                    }
+                } else if op == "ret" || op.starts_with("ret.") {
+                    blocks[last].term = match pred {
+                        .None => .Return
+                        .Some(p) => {
+                            let cond = eval_pred(mut ctx, env, p)?
+                            .CondReturn { cond: move cond }
+                        }
+                    }
+                    blocks.push(SccRawBlock { stmts: [], term: .Fallthrough })
+                } else if op == "call" || op.starts_with("call.") {
+                    let parts = split_top_level_trimmed(rest, ',')
+                    if try_lower_scc_call(mut ctx, env, protos, parts.view_of(), pred, mut frame_fields, blocks.len())? is .Some((term_code, wb_stmts)) {
+                        blocks[last].term = .Custom { code: move term_code }
+                        if !wb_stmts.is_empty() {
+                            blocks.push(SccRawBlock { stmts: move wb_stmts, term: .Fallthrough })
+                        }
+                        blocks.push(SccRawBlock { stmts: [], term: .Fallthrough })
+                    } else {
+                        let code = lower_call(mut ctx, env, protos, parts.view_of())?
+                        if pred is .Some(p) {
+                            let cond = eval_pred(mut ctx, env, p)?
+                            code = "if ($cond) { $code }"
+                        }
+                        blocks[last].stmts.push(move code)
+                    }
+                } else {
+                    let code = lower_instr(mut ctx, env, protos, op, rest)?
+                    if pred is .Some(p) {
+                        let cond = eval_pred(mut ctx, env, p)?
+                        code = "if ($cond) { $code }"
+                    }
+                    if !code.is_empty() {
+                        blocks[last].stmts.push(move code)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn lower_scc_body(
+    mut ctx: EmitCtx,
+    env: KernelEnv,
+    protos: Map<str, CallProto>,
+    stmts: [Stmt],
+    move reg_inits: Vec<str>,
+) -> (str, str) fails { CubinError } {
+    let frame_fields = ""
+    let blocks: Vec<SccRawBlock> = [SccRawBlock { stmts: move reg_inits, term: .Fallthrough }]
+    let labels: Map<str, u64> = Map.new()
+    walk_scc(mut ctx, env, protos, stmts, mut frame_fields, mut blocks, mut labels)?
+    let n = blocks.len()
+    let out = ""
+    for i in 0u64..n {
+        let next_str = if i + 1u64 < n { "${i + 1u64}" } else { "-1" }
+        out.push("                        case $i: {\n")
+        for st in blocks[i].stmts {
+            out.push("                            $st\n")
+        }
+        match blocks[i].term {
+            .Fallthrough => out.push("                            _fr._bb = $next_str;\n")
+            .Branch { target } => {
+                let .Some(t) = labels.get_cloned(target) else {
+                    fail err_malformed("undefined PTX branch label \"$target\"")
+                }
+                out.push("                            _fr._bb = $t;\n")
+            }
+            .CondBranch { cond, target } => {
+                let .Some(t) = labels.get_cloned(target) else {
+                    fail err_malformed("undefined PTX branch label \"$target\"")
+                }
+                out.push("                            _fr._bb = ($cond) ? $t : $next_str;\n")
+            }
+            .CondReturn { cond } => out.push("                            _fr._bb = ($cond) ? -1 : $next_str;\n")
+            .Return => out.push("                            _fr._bb = -1;\n")
+            .Custom { code } => out.push("                            $code\n")
+        }
+        out.push("                        } break;\n")
+    }
+    (move out, move frame_fields)
+}
+
+priv fn lower_inline_block_inner(
+    mut ctx: EmitCtx,
+    env: KernelEnv,
+    protos: Map<str, CallProto>,
+    stmts: [Stmt],
+    mut out: str,
+) fails { CubinError } {
+    for idx in 0u64..stmts.len() {
+        match stmts[idx] {
+            .Directive { text } => {
+                if text.starts_with(".reg") {
+                    declare_reg_directive(mut ctx, text, mut out, "")?
+                } else if text.starts_with(".param") {
+                    declare_param_directive(mut ctx, text, mut out, "")?
+                } else if is_mem_decl_directive(text)
+                    || text.starts_with(".pragma")
+                    || text.starts_with(".loc")
+                    || text.starts_with(".callprototype")
+                {
+                    // metadata or already collected
+                } else {
+                    fail err_unsup("unsupported inline PTX directive: \"$text\"")
+                }
+            }
+            .Block { items } => {
+                let sub = lower_inline_block(mut ctx, env, protos, items.view_of())?
+                out.push(sub)
+                out.push(" ")
+            }
+            .Label { text } => {
+                let next_is_proto = if idx + 1u64 < stmts.len() {
+                    match stmts[idx + 1u64] {
+                        .Directive { text: d } => d.starts_with(".callprototype")
+                        _ => false
+                    }
+                } else {
+                    false
+                }
+                if !next_is_proto {
+                    fail err_unsup("unsupported label \"$text\" inside inline PTX block")
+                }
+            }
+            .Instr { text } => {
+                let (pred, body) = split_pred(text)?
+                let (op, rest) = split_opcode(body)
+                let code = if op == "exit" {
+                    if env.kernel_uses_func_exit { "_exited = true; return;" } else { "return;" }
+                } else {
+                    lower_instr(mut ctx, env, protos, op, rest)?
+                }
+                if pred is .Some(p) {
+                    let cond = eval_pred(mut ctx, env, p)?
+                    code = "if ($cond) { $code }"
+                }
+                if !code.is_empty() {
+                    out.push(code)
+                    out.push(" ")
+                }
+            }
+        }
+    }
+}
+
+priv fn lower_inline_block(
+    mut ctx: EmitCtx,
+    env: KernelEnv,
+    protos: Map<str, CallProto>,
+    stmts: [Stmt],
+) -> str fails { CubinError } {
+    ctx.inline_id += 1u64
+    ctx.scopes.push(Map.new())
+    ctx.param_scopes.push(Map.new())
+    let out = "{ "
+    let res = try lower_inline_block_inner(mut ctx, env, protos, stmts, mut out)
+    let _ = ctx.param_scopes.pop() catch { NotFound { .. } => fail err_malformed("internal param scope underflow") }
+    let _ = ctx.scopes.pop() catch { NotFound { .. } => fail err_malformed("internal register scope underflow") }
+    res?
+    out.push("}")
+    out.replace("\n", " ")
+}
+
+priv fn eval_pred(mut ctx: EmitCtx, env: KernelEnv, raw: str) -> str fails { CubinError } {
+    let s = raw.trim()
+    if strip_prefix_str(s, "!") is .Some(inner) {
+        let v = read_val(mut ctx, env, inner.trim(), .Pred)?
+        "!($v)"
+    } else {
+        read_val(mut ctx, env, s, .Pred)?
+    }
+}
+
+priv fn read_special(mut ctx: EmitCtx, s: str) -> Option<(str, RegKind)> {
+    match s {
+        "%tid.x" => .Some(("_tid.x", .U32))
+        "%tid.y" => .Some(("_tid.y", .U32))
+        "%tid.z" => .Some(("_tid.z", .U32))
+        "%ntid.x" => .Some(("_ntid.x", .U32))
+        "%ntid.y" => .Some(("_ntid.y", .U32))
+        "%ntid.z" => .Some(("_ntid.z", .U32))
+        "%ctaid.x" => .Some(("_ctaid.x", .U32))
+        "%ctaid.y" => .Some(("_ctaid.y", .U32))
+        "%ctaid.z" => .Some(("_ctaid.z", .U32))
+        "%nctaid.x" => .Some(("_nctaid.x", .U32))
+        "%nctaid.y" => .Some(("_nctaid.y", .U32))
+        "%nctaid.z" => .Some(("_nctaid.z", .U32))
+        "%laneid" => .Some(("_lane", .U32))
+        "%warpid" => .Some(("_warp", .U32))
+        "%nwarpid" => .Some(("_nwarp", .U32))
+        "WARP_SZ" => .Some(("32u", .U32))
+        "%lanemask_eq" => .Some(("(1u << _lane)", .U32))
+        "%lanemask_lt" => .Some(("((1u << _lane) - 1u)", .U32))
+        "%lanemask_le" => .Some(("((2u << _lane) - 1u)", .U32))
+        "%lanemask_gt" => .Some(("(~((2u << _lane) - 1u))", .U32))
+        "%lanemask_ge" => .Some(("(~((1u << _lane) - 1u))", .U32))
+        "%dynamic_smem_size" => .Some(("_dyn_smem_size", .U32))
+        "%total_smem_size" => {
+            let expr = if ctx.has_dyn_shared {
+                "(${ctx.dyn_shared_offset}u + _dyn_smem_size)"
+            } else {
+                "${align_up(ctx.static_shared_bytes, 16u64)}u"
+            }
+            .Some((move expr, .U32))
+        }
+        "%SPL" | "%SP" => {
+            ctx.uses_spl = true
+            let nm = if ctx.cur_scc.is_some() { "_fr._spl" } else { "_spl" }
+            .Some((nm, .U64))
+        }
+        _ => .None
+    }
+}
+
+priv fn read_val(mut ctx: EmitCtx, env: KernelEnv, raw: str, ty: ValTy) -> str fails { CubinError } {
+    let s = raw.trim()
+    if ty == .Pred {
+        if strip_prefix_str(s, "!") is .Some(inner) {
+            let v = read_val(mut ctx, env, inner.trim(), .Pred)?
+            return "!($v)"
+        }
+    }
+    if read_special(mut ctx, s) is .Some((expr, rk)) {
+        return cast_reg_to_val(expr, rk, ty)
+    }
+    if ctx_lookup_reg(ctx, s) is .Some(re) {
+        return cast_reg_to_val(re.msl_name, re.kind, ty)
+    }
+    if ctx.shared.get_cloned(s) is .Some(off) {
+        return cast_imm_u64(off, ty)
+    }
+    if ctx.local.get_cloned(s) is .Some(off) {
+        return cast_imm_u64(off, ty)
+    }
+    if ctx.params.get_cloned(s) is .Some(p) {
+        return cast_imm_u64(p.offset, ty)
+    }
+    if env.consts.get_cloned(s) is .Some(off) {
+        return cast_imm_u64(off, ty)
+    }
+    if env.ro_globals.get_cloned(s) is .Some(off) {
+        return cast_reg_to_val("(_ro_globals_va + ${off}ull)", .U64, ty)
+    }
+    if env.globals.contains(s) {
+        fail err_unsup("unsupported module-scope .global variable \"$s\" (writable context-lifetime storage is not supported)")
+    }
+    if env.func_ids.get_cloned(s) is .Some(fid) {
+        return cast_imm_u64(fid, ty)
+    }
+    if split_sym_offset(s) is .Some((sym, off)) {
+        if ctx.shared.get_cloned(sym) is .Some(base) {
+            return cast_imm_u64(wrap_add_i64_to_u64(base, off), ty)
+        }
+        if ctx.local.get_cloned(sym) is .Some(base) {
+            return cast_imm_u64(wrap_add_i64_to_u64(base, off), ty)
+        }
+        if ctx.params.get_cloned(sym) is .Some(p) {
+            return cast_imm_u64(wrap_add_i64_to_u64(p.offset, off), ty)
+        }
+        if env.consts.get_cloned(sym) is .Some(base) {
+            return cast_imm_u64(wrap_add_i64_to_u64(base, off), ty)
+        }
+        if env.ro_globals.get_cloned(sym) is .Some(base) {
+            let addr = wrap_add_i64_to_u64(base, off)
+            return cast_reg_to_val("(_ro_globals_va + ${addr}ull)", .U64, ty)
+        }
+        if env.globals.contains(sym) {
+            fail err_unsup("unsupported module-scope .global variable \"$sym\" (writable context-lifetime storage is not supported)")
+        }
+    }
+    if parse_literal(s, ty)? is .Some(lit) {
+        return lit
+    }
+    fail err_malformed("unknown PTX operand \"$s\"")
+}
+
+priv fn write_val(mut ctx: EmitCtx, raw: str, ty: ValTy, expr: str) -> str fails { CubinError } {
+    let s = raw.trim()
+    if s == "_" {
+        return "(void)($expr);"
+    }
+    if s == "%SPL" || s == "%SP" {
+        ctx.uses_spl = true
+        let nm = if ctx.cur_scc.is_some() { "_fr._spl" } else { "_spl" }
+        return "$nm = ${cast_val_to_reg(expr, ty, .U64)};"
+    }
+    let .Some(re) = ctx_lookup_reg(ctx, s) else {
+        fail err_malformed("unknown destination PTX register \"$s\"")
+    }
+    "${re.msl_name} = ${cast_val_to_reg(expr, ty, re.kind)};"
+}
+
+priv fn parse_mem_addr(mut ctx: EmitCtx, env: KernelEnv, raw: str, addr_ty: ValTy) -> str fails { CubinError } {
+    let s = raw.trim()
+    let .Some(after_l) = strip_prefix_str(s, "[") else {
+        fail err_malformed("expected '[addr]' operand, got \"$s\"")
+    }
+    let .Some(inner_raw) = strip_suffix_str(after_l, "]") else {
+        fail err_malformed("expected '[addr]' operand, got \"$s\"")
+    }
+    let inner = inner_raw.trim()
+    if split_sym_offset(inner) is .Some((base, off)) {
+        if ctx.params.get_cloned(base) is .Some(p) {
+            let v = wrap_add_i64_to_u64(p.offset, off)
+            return "${v}u"
+        }
+        let be = read_val(mut ctx, env, base, addr_ty)?
+        if off == 0i64 {
+            return be
+        }
+        if addr_ty == .U64 {
+            return "(($be) + ${off.cast_unsigned()}ull)"
+        }
+        let u32_off = (off.cast_unsigned() & 0xFFFF_FFFFu64).to_u32()
+        return "(($be) + ${u32_off}u)"
+    }
+    if ctx.params.get_cloned(inner) is .Some(p) {
+        return "${p.offset}u"
+    }
+    read_val(mut ctx, env, inner, addr_ty)?
+}
+
+priv fn is_const_sym_op(ctx: EmitCtx, env: KernelEnv, op: str) -> bool {
+    let t = op.trim()
+    let a = trim_start_byte(t, '[')
+    let ab = std.bytes.of_str(a)
+    let end = ab.len()
+    while end > 0u64 && ab[end - 1u64] == ']' {
+        end -= 1u64
+    }
+    let inner = trim_bytes_str(ab.view_of(), 0u64, end)
+    let sym = match split_sym_offset(inner) {
+        .Some((s, _)) => s
+        .None => inner
+    }
+    env.consts.contains(sym)
+        && !ctx.shared.contains(sym)
+        && !ctx.local.contains(sym)
+        && !ctx.params.contains(sym)
+}
+
+priv fn cast_reg_to_val(expr: str, rk: RegKind, ty: ValTy) -> str {
+    let mt = val_ty_msl_type(ty)
+    match (rk, ty) {
+        (.Pred, .Pred) => expr.clone()
+        (.Pred, _) => "$mt($expr ? 1 : 0)"
+        (_, .Pred) => "(($expr) != 0)"
+        (.F32, .F32) => expr.clone()
+        (.F32, .U32) => "as_type<uint32_t>($expr)"
+        (.F32, .S32) => "as_type<int32_t>($expr)"
+        (.F32, .F16x2) => "as_type<half2>($expr)"
+        (.U32, .F32) => "as_type<float>($expr)"
+        (.U32, .F16x2) => "as_type<half2>($expr)"
+        (.U32, .U32) => expr.clone()
+        (.U32, .S32) => "int32_t($expr)"
+        (.U16, .U16) => expr.clone()
+        (.U16, .S16) => "int16_t($expr)"
+        (.U16, .F16) => "as_type<half>($expr)"
+        (.U16, .U8) => "uint8_t($expr)"
+        (.U16, .S8) => "int8_t($expr)"
+        (.U64, .U64) => expr.clone()
+        (.U64, .S64) => "int64_t($expr)"
+        (.U64, .U32) => "uint32_t($expr)"
+        (.U64, .S32) => "int32_t($expr)"
+        (.U32, .U16) => "uint16_t($expr)"
+        (.U32, .S16) => "int16_t($expr)"
+        (.U32, .U8) => "uint8_t($expr)"
+        (.U32, .S8) => "int8_t($expr)"
+        (.U32, .F16) => "as_type<half>(uint16_t($expr))"
+        _ => "$mt($expr)"
+    }
+}
+
+priv fn cast_val_to_reg(expr: str, ty: ValTy, rk: RegKind) -> str {
+    let md = reg_kind_msl_decl(rk)
+    match (ty, rk) {
+        (.Pred, .Pred) => expr.clone()
+        (_, .Pred) => "(($expr) != 0)"
+        (.F32, .F32) => expr.clone()
+        (.F32, .U32) => "as_type<uint32_t>(float($expr))"
+        (.F16x2, .U32) => "as_type<uint32_t>(half2($expr))"
+        (.U32, .F32) => "as_type<float>(uint32_t($expr))"
+        (.S32, .F32) => "as_type<float>(int32_t($expr))"
+        (.F16, .U16) => "as_type<uint16_t>(half($expr))"
+        (.F16, .U32) => "uint32_t(as_type<uint16_t>(half($expr)))"
+        (.U16, .U16) => expr.clone()
+        (.U32, .U32) => expr.clone()
+        (.U64, .U64) => expr.clone()
+        _ => "$md($expr)"
+    }
+}
+
+priv fn cast_imm_u64(v: u64, ty: ValTy) -> str {
+    let u32v = (v & 0xFFFF_FFFFu64).to_u32()
+    let u16v = (v & 0xFFFFu64).to_u16()
+    let u8v = (v & 0xFFu64).to_u8()
+    match ty {
+        .Pred => if v != 0u64 { "true" } else { "false" }
+        .F32 => "as_type<float>(${u32v}u)"
+        .F16 => "as_type<half>(uint16_t(${u16v}u))"
+        .F16x2 => "as_type<half2>(${u32v}u)"
+        .U64 => "${v}ull"
+        .S64 => "int64_t(${v}ull)"
+        .U32 => "${u32v}u"
+        .S32 => "int32_t(${u32v}u)"
+        .U16 => "uint16_t(${u16v}u)"
+        .S16 => "int16_t(${u16v}u)"
+        .U8 => "uint8_t(${u8v}u)"
+        .S8 => "int8_t(${u8v}u)"
+    }
+}
+
+priv fn parse_literal(s_in: str, ty: ValTy) -> Option<str> fails { CubinError } {
+    let s = s_in.trim()
+    let (neg, body) = match strip_prefix_str(s, "-") {
+        .Some(r) => (true, r.trim())
+        .None => (false, s.clone())
+    }
+    let hex_0f: Option<str> = match strip_prefix_str(body, "0f") {
+        .Some(r) => .Some(r)
+        .None => strip_prefix_str(body, "0F")
+    }
+    if hex_0f is .Some(hx) {
+        let .Some(w) = parse_u64_hex(hx) else {
+            fail err_malformed("bad PTX float hex literal \"$s\"")
+        }
+        if w > std.u32.MAX.to_u64() {
+            fail err_malformed("bad PTX float hex literal \"$s\"")
+        }
+        let bits = if neg { w ^ 0x8000_0000u64 } else { w }
+        return .Some(cast_imm_u64(bits, ty))
+    }
+    let hex_0d: Option<str> = match strip_prefix_str(body, "0d") {
+        .Some(r) => .Some(r)
+        .None => strip_prefix_str(body, "0D")
+    }
+    if hex_0d is .Some(hx) {
+        let .Some(w) = parse_u64_hex(hx) else {
+            fail err_malformed("bad PTX double hex literal \"$s\"")
+        }
+        let bits = if neg { w ^ 0x8000_0000_0000_0000u64 } else { w }
+        return .Some(cast_imm_u64(bits, ty))
+    }
+    let hex_0x: Option<str> = match strip_prefix_str(body, "0x") {
+        .Some(r) => .Some(r)
+        .None => strip_prefix_str(body, "0X")
+    }
+    if hex_0x is .Some(hx) {
+        let clean = trim_end_u_suffix(hx)
+        let .Some(w) = parse_u64_hex(clean) else {
+            fail err_malformed("bad PTX hex literal \"$s\"")
+        }
+        let v = if neg { wrap_neg_u64(w) } else { w }
+        return .Some(cast_imm_u64(v, ty))
+    }
+    let clean = trim_end_u_suffix(body)
+    if !clean.is_empty() {
+        let cb = std.bytes.of_str(clean)
+        let all_digits = for ch in cb {
+            if !is_ascii_digit(ch) {
+                break false
+            }
+        } else {
+            true
+        }
+        if all_digits {
+            let .Some(w) = parse_u64_dec(clean) else {
+                fail err_malformed("bad PTX integer literal \"$s\"")
+            }
+            let v = if neg { wrap_neg_u64(w) } else { w }
+            return .Some(cast_imm_u64(v, ty))
+        }
+    }
+    if s == "true" && ty == .Pred {
+        return .Some("true")
+    }
+    if s == "false" && ty == .Pred {
+        return .Some("false")
+    }
+    .None
+}

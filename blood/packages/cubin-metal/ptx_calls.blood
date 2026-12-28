@@ -1,0 +1,819 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// PTX `.func` lowering, libdevice helper emission, recursive SCC trampoline
+/// lowering, and direct/indirect `call` lowering.
+namespace cubin_metal
+
+priv fn append_env_sig_params(mut out: str, env: KernelEnv) {
+    if env.kernel_has_shared {
+        let sp = if env.shared_in_device { "device" } else { "threadgroup" }
+        out.push(",\n    $sp uchar* _smem")
+    }
+    if env.kernel_uses_dyn_smem_size {
+        out.push(",\n    uint32_t _dyn_smem_size")
+    }
+    if env.kernel_uses_func_exit {
+        out.push(",\n    thread bool& _exited")
+    }
+    if env.use_nax_mma {
+        out.push(",\n    threadgroup half* _mma_tg")
+    }
+    out.push(",\n    uint3 _tid, uint3 _ntid, uint3 _ctaid, uint3 _nctaid,\n    uint _lane, uint _warp, uint _nwarp")
+}
+
+priv fn append_env_call_args(mut out: str, env: KernelEnv) {
+    if env.kernel_has_shared {
+        out.push(", _smem")
+    }
+    if env.kernel_uses_dyn_smem_size {
+        out.push(", _dyn_smem_size")
+    }
+    if env.kernel_uses_func_exit {
+        out.push(", _exited")
+    }
+    if env.use_nax_mma {
+        out.push(", _mma_tg")
+    }
+    out.push(", _tid, _ntid, _ctaid, _nctaid, _lane, _warp, _nwarp")
+}
+
+priv fn emit_copy_bytes(mut out: str, dst: str, src: str, sz: u64) {
+    let n = if sz == 0u64 { 1u64 } else { sz }
+    out.push("for (uint _bi = 0u; _bi < ${n}u; ++_bi) { ($dst)[_bi] = ($src)[_bi]; } ")
+}
+
+priv fn emit_libdevice_helper(bi: LibdeviceBuiltin, sig: FuncSig, env: KernelEnv) -> str {
+    let out = "static inline void ${sig.msl_name}(\n    constant CudaObjTable& _objs"
+    append_env_sig_params(mut out, env)
+    let total = bi.rets.len() + bi.args.len()
+    for k in 0u64..total {
+        out.push(",\n    thread uchar* _fp_$k")
+    }
+    out.push("\n) {\n    (void)_objs; (void)_tid; (void)_ntid; (void)_ctaid; (void)_nctaid; (void)_lane; (void)_warp; (void)_nwarp;\n")
+    if env.kernel_has_shared { out.push("    (void)_smem;\n") }
+    if env.kernel_uses_dyn_smem_size { out.push("    (void)_dyn_smem_size;\n") }
+    if env.kernel_uses_func_exit { out.push("    (void)_exited;\n") }
+    if env.use_nax_mma { out.push("    (void)_mma_tg;\n") }
+    let arg_names: [str; 3] = ["a", "b", "c"]
+    for j in 0u64..bi.args.len() {
+        let mt = val_ty_msl_type(bi.args[j].elem_ty)
+        let slot = bi.rets.len() + j
+        out.push("    $mt ${arg_names[j]} = *(thread const $mt*)(_fp_$slot);\n")
+    }
+    if !bi.rets.is_empty() {
+        let mt = val_ty_msl_type(bi.rets[0u64].elem_ty)
+        out.push("    *(thread $mt*)(_fp_0) = ${bi.body_msl};\n")
+    }
+    out.push("}\n")
+    out
+}
+
+priv fn lower_func(
+    pf: ParsedFunc,
+    sig: FuncSig,
+    shared_map: Map<str, u64>,
+    layout: SharedLayout,
+    protos: Map<str, CallProto>,
+    env: KernelEnv,
+) -> (str, u64) fails { CubinError } {
+    let ctx = emit_ctx_new(Map.new(), shared_map, layout, true)
+    let decls: Vec<MemDecl> = []
+    scan_mem_decls(pf.ast.view_of(), mut decls)?
+    for d in decls {
+        if !d.is_shared {
+            ctx_add_local(mut ctx, d)
+        }
+    }
+    let reg_inits = ""
+    let reg_writebacks = ""
+    let sig_params = ""
+    let slot: u64 = 0u64
+    for p in pf.rets {
+        let fp = "_fp_$slot"
+        slot += 1u64
+        sig_params.push(",\n    thread uchar* $fp")
+        if p.is_reg {
+            let rk = val_ty_to_reg_kind(p.elem_ty)
+            let rname = sanitize_reg(p.name, .None)
+            reg_inits.push("    ${reg_kind_msl_decl(rk)} $rname = ${reg_kind_zero_lit(rk)};\n")
+            let cast = cast_reg_to_val(rname, rk, p.elem_ty)
+            reg_writebacks.push("    *(thread ${val_ty_msl_type(p.elem_ty)}*)($fp) = $cast;\n")
+            ctx_insert_reg(mut ctx, p.name.clone(), RegEntry { msl_name: move rname, kind: rk })
+            ctx.func_ret_regs.push(p.name.clone())
+        } else {
+            ctx_insert_local_param(mut ctx, p.name.clone(), LocalParam { msl_name: move fp, size: p.size })
+        }
+    }
+    for p in pf.args {
+        let fp = "_fp_$slot"
+        slot += 1u64
+        sig_params.push(",\n    thread uchar* $fp")
+        if p.is_reg {
+            let rk = val_ty_to_reg_kind(p.elem_ty)
+            let rname = sanitize_reg(p.name, .None)
+            let load = "*(thread const ${val_ty_msl_type(p.elem_ty)}*)($fp)"
+            reg_inits.push("    ${reg_kind_msl_decl(rk)} $rname = ${cast_val_to_reg(load, p.elem_ty, rk)};\n")
+            ctx_insert_reg(mut ctx, p.name.clone(), RegEntry { msl_name: move rname, kind: rk })
+        } else {
+            ctx_insert_local_param(mut ctx, p.name.clone(), LocalParam { msl_name: move fp, size: p.size })
+        }
+    }
+    let (blocks, fn_decls) = lower_top_level(mut ctx, env, protos, pf.ast.view_of())?
+    let cfg_code = emit_structured_cfg(blocks.view_of())
+    let out = "// PTX func: ${pf.name}\nstatic inline void ${sig.msl_name}(\n    constant CudaObjTable& _objs"
+    append_env_sig_params(mut out, env)
+    out.push(sig_params)
+    out.push("\n) {\n    (void)_objs; (void)_tid; (void)_ntid; (void)_ctaid; (void)_nctaid; (void)_lane; (void)_warp; (void)_nwarp;\n")
+    if env.kernel_has_shared { out.push("    (void)_smem;\n") }
+    if env.kernel_uses_dyn_smem_size { out.push("    (void)_dyn_smem_size;\n") }
+    if env.kernel_uses_func_exit { out.push("    (void)_exited;\n") }
+    if env.use_nax_mma { out.push("    (void)_mma_tg;\n") }
+    for k in 0u64..slot {
+        out.push("    (void)_fp_$k;\n")
+    }
+    if ctx.local_bytes > 0u64 {
+        let aligned = align_up(ctx.local_bytes, 16u64)
+        out.push("    thread uchar _lmem[$aligned] __attribute__((aligned(16)));\n")
+    }
+    if ctx.uses_spl {
+        out.push("    uint64_t _spl = 0ull;\n")
+    }
+    out.push(reg_inits)
+    out.push(fn_decls)
+    out.push(cfg_code)
+    out.push(reg_writebacks)
+    out.push("}\n")
+    (move out, ctx.mma_tg_halves)
+}
+
+priv struct LoweredSccMember {
+    name: str
+    struct_name: str
+    struct_def: str
+    blocks_msl: str
+    reg_writebacks: str
+    in_offsets: Vec<(u64, u64)>
+    out_offsets: Vec<(u64, u64)>
+    total_in: u64
+    total_out: u64
+}
+
+priv fn lower_recursive_scc(
+    scc_id: u64,
+    members: [str],
+    parsed: Map<str, ParsedFunc>,
+    func_protos: Map<str, Map<str, CallProto>>,
+    layout: SharedLayout,
+    env: KernelEnv,
+) -> (str, u64) fails { CubinError } {
+    let lowered: Vec<LoweredSccMember> = Vec.with_capacity(members.len())
+    let max_frame_est: u64 = 0u64
+    let max_mma_tg: u64 = 0u64
+
+    for mi in 0u64..members.len() {
+        let fname = members[mi]
+        let .Some(pf) = parsed.get_cloned(fname) else {
+            fail err_malformed("missing parsed SCC member \"$fname\"")
+        }
+        let sname = "PtxScc_${scc_id}_F_$mi"
+        let ctx = emit_ctx_new(Map.new(), shared_layout_map_for_func(layout, fname), layout, true)
+        ctx.cur_scc = .Some(SccCur { scc_id, member_idx: mi, struct_name: sname.clone() })
+        let decls: Vec<MemDecl> = []
+        scan_mem_decls(pf.ast.view_of(), mut decls)?
+        for d in decls {
+            if !d.is_shared {
+                ctx_add_local(mut ctx, d)
+            }
+        }
+        let hdr_fields = "    int _bb;\n"
+        let est: u64 = 8u64
+        if !pf.rets.is_empty() {
+            hdr_fields.push("    uint32_t _ret_dst[${pf.rets.len()}];\n")
+            est += align_up(pf.rets.len() * 4u64, 16u64)
+        }
+        let reg_inits: Vec<str> = []
+        let reg_writebacks = ""
+        let out_offsets: Vec<(u64, u64)> = []
+        let in_offsets: Vec<(u64, u64)> = []
+        let o_off: u64 = 0u64
+        let i_off: u64 = 0u64
+        let slot: u64 = 0u64
+        for p in pf.rets {
+            let fp = "_fp_$slot"
+            slot += 1u64
+            let sz_min = if p.size == 0u64 { 1u64 } else { p.size }
+            let aligned = align_up(sz_min, 16u64)
+            hdr_fields.push("    uchar $fp[$aligned] __attribute__((aligned(16)));\n")
+            est += aligned
+            out_offsets.push((o_off, sz_min))
+            o_off += aligned
+            if p.is_reg {
+                let rk = val_ty_to_reg_kind(p.elem_ty)
+                let rname = sanitize_reg(p.name, .None)
+                hdr_fields.push("    ${reg_kind_msl_decl(rk)} $rname;\n")
+                est += reg_kind_bytes(rk)
+                let full = "_fr.$rname"
+                let cast = cast_reg_to_val(full, rk, p.elem_ty)
+                reg_writebacks.push("            *(thread ${val_ty_msl_type(p.elem_ty)}*)(_fr.$fp) = $cast;\n")
+                ctx_insert_reg(mut ctx, p.name.clone(), RegEntry { msl_name: move full, kind: rk })
+            } else {
+                ctx_insert_local_param(mut ctx, p.name.clone(), LocalParam { msl_name: "_fr.$fp", size: p.size })
+            }
+        }
+        for p in pf.args {
+            let fp = "_fp_$slot"
+            slot += 1u64
+            let sz_min = if p.size == 0u64 { 1u64 } else { p.size }
+            let aligned = align_up(sz_min, 16u64)
+            hdr_fields.push("    uchar $fp[$aligned] __attribute__((aligned(16)));\n")
+            est += aligned
+            in_offsets.push((i_off, sz_min))
+            i_off += aligned
+            if p.is_reg {
+                let rk = val_ty_to_reg_kind(p.elem_ty)
+                let rname = sanitize_reg(p.name, .None)
+                hdr_fields.push("    ${reg_kind_msl_decl(rk)} $rname;\n")
+                est += reg_kind_bytes(rk)
+                let full = "_fr.$rname"
+                let load = "*(thread const ${val_ty_msl_type(p.elem_ty)}*)(_fr.$fp)"
+                reg_inits.push("$full = ${cast_val_to_reg(load, p.elem_ty, rk)};")
+                ctx_insert_reg(mut ctx, p.name.clone(), RegEntry { msl_name: move full, kind: rk })
+            } else {
+                ctx_insert_local_param(mut ctx, p.name.clone(), LocalParam { msl_name: "_fr.$fp", size: p.size })
+            }
+        }
+        if ctx.local_bytes > 0u64 {
+            let aligned = align_up(ctx.local_bytes, 16u64)
+            hdr_fields.push("    uchar _lmem[$aligned] __attribute__((aligned(16)));\n")
+            est += aligned
+        }
+        let protos = func_protos.get_cloned(fname) ?? Map.new()
+        let (blocks_msl, body_fields) = lower_scc_body(mut ctx, env, protos, pf.ast.view_of(), move reg_inits)?
+        if ctx.mma_tg_halves > max_mma_tg {
+            max_mma_tg = ctx.mma_tg_halves
+        }
+        if ctx.uses_spl {
+            hdr_fields.push("    uint64_t _spl;\n")
+            est += 8u64
+        }
+        est = align_up(est + ctx.frame_bytes_est, 16u64)
+        if est < 16u64 { est = 16u64 }
+        if est > max_frame_est { max_frame_est = est }
+        let struct_def = "struct $sname {\n$hdr_fields$body_fields};\n"
+        lowered.push(LoweredSccMember {
+            name: fname.clone()
+            struct_name: move sname
+            struct_def: move struct_def
+            blocks_msl: move blocks_msl
+            reg_writebacks: move reg_writebacks
+            in_offsets: move in_offsets
+            out_offsets: move out_offsets
+            total_in: if i_off > 16u64 { i_off } else { 16u64 }
+            total_out: if o_off > 16u64 { o_off } else { 16u64 }
+        })
+    }
+
+    let member_vec: Vec<str> = Vec.with_capacity(members.len())
+    for m in members { member_vec.push(m.clone()) }
+    let joined_members = std.text.join(member_vec, ", ")
+    if max_frame_est > MAX_REC_FRAME_BYTES {
+        fail err_unsup("recursive PTX .func SCC ($joined_members) frame estimate $max_frame_est B exceeds $MAX_REC_FRAME_BYTES B per-thread stack frame budget")
+    }
+    let denom = if max_frame_est > 16u64 { max_frame_est } else { 16u64 }
+    let raw_depth = MAX_REC_STACK_BYTES / denom
+    let max_depth = if raw_depth < MAX_REC_DEPTH_MIN {
+        MAX_REC_DEPTH_MIN
+    } else if raw_depth > MAX_REC_DEPTH_MAX {
+        MAX_REC_DEPTH_MAX
+    } else {
+        raw_depth
+    }
+
+    let out = "// Recursive PTX SCC $scc_id: $joined_members (max_depth=$max_depth, est_frame=${max_frame_est}B)\n"
+    let sz_expr = "16u"
+    for lm in lowered {
+        out.push(lm.struct_def)
+        let sn = lm.struct_name
+        sz_expr = "(uint32_t(sizeof($sn)) > $sz_expr ? uint32_t(sizeof($sn)) : $sz_expr)"
+    }
+    out.push("struct PtxScc_${scc_id}_Slot { uchar bytes[(($sz_expr) + 15u) & ~15u] __attribute__((aligned(16))); };\n")
+    out.push("static inline void ptx_scc_$scc_id(\n    uint32_t _entry_fid,\n    constant CudaObjTable& _objs")
+    append_env_sig_params(mut out, env)
+    out.push(",\n    thread uchar* _scc_out,\n    thread uchar* _scc_in\n) {\n")
+    out.push("    (void)_objs; (void)_tid; (void)_ntid; (void)_ctaid; (void)_nctaid; (void)_lane; (void)_warp; (void)_nwarp; (void)_scc_out; (void)_scc_in;\n")
+    if env.kernel_has_shared { out.push("    (void)_smem;\n") }
+    if env.kernel_uses_dyn_smem_size { out.push("    (void)_dyn_smem_size;\n") }
+    if env.kernel_uses_func_exit { out.push("    (void)_exited;\n") }
+    if env.use_nax_mma { out.push("    (void)_mma_tg;\n") }
+    out.push("    constexpr uint32_t _MAX_D = ${max_depth}u;\n")
+    out.push("    thread PtxScc_${scc_id}_Slot _st[_MAX_D];\n")
+    out.push("    thread uint32_t _st_fid[_MAX_D];\n")
+    out.push("    uint32_t _sp = 0u;\n")
+    out.push("    _st_fid[0] = _entry_fid;\n")
+    out.push("    switch (_entry_fid) {\n")
+    for mi in 0u64..lowered.len() {
+        let lm = lowered[mi]
+        let .Some(pf) = parsed.get_view(lm.name) else { continue }
+        let sn = lm.struct_name
+        out.push("        case ${mi}u: {\n")
+        out.push("            thread $sn& _init = *(thread $sn*)&_st[0];\n")
+        out.push("            _init = $sn{};\n")
+        out.push("            _init._bb = 0;\n")
+        for j in 0u64..pf.rets.len() {
+            out.push("            _init._ret_dst[$j] = 0xffffffffu;\n")
+        }
+        for j in 0u64..lm.in_offsets.len() {
+            let (off, sz) = lm.in_offsets[j]
+            let slot = pf.rets.len() + j
+            out.push("            ")
+            emit_copy_bytes(mut out, "_init._fp_$slot", "_scc_in + ${off}u", sz)
+            out.push("\n")
+        }
+        out.push("        } break;\n")
+    }
+    out.push("        default: return;\n    }\n")
+    out.push("    while (true) {\n")
+    out.push("        bool _pushed = false;\n")
+    out.push("        switch (_st_fid[_sp]) {\n")
+    for mi in 0u64..lowered.len() {
+        let lm = lowered[mi]
+        let .Some(pf) = parsed.get_view(lm.name) else { continue }
+        let sn = lm.struct_name
+        out.push("            case ${mi}u: {\n")
+        out.push("                thread $sn& _fr = *(thread $sn*)&_st[_sp];\n")
+        out.push("                while (_fr._bb >= 0) {\n")
+        out.push("                    switch (_fr._bb) {\n")
+        out.push(lm.blocks_msl)
+        out.push("                        default: _fr._bb = -1; break;\n")
+        out.push("                    }\n")
+        out.push("                    if (_pushed) { break; }\n")
+        out.push("                }\n")
+        out.push("                if (!_pushed) {\n")
+        out.push(lm.reg_writebacks)
+        out.push("                    if (_sp == 0u) {\n")
+        for j in 0u64..lm.out_offsets.len() {
+            let (off, sz) = lm.out_offsets[j]
+            out.push("                        ")
+            emit_copy_bytes(mut out, "_scc_out + ${off}u", "_fr._fp_$j", sz)
+            out.push("\n")
+        }
+        out.push("                        return;\n")
+        out.push("                    }\n")
+        for j in 0u64..pf.rets.len() {
+            let sz = if pf.rets[j].size == 0u64 { 1u64 } else { pf.rets[j].size }
+            out.push("                    if (_fr._ret_dst[$j] != 0xffffffffu) {\n                        ")
+            emit_copy_bytes(mut out, "((thread uchar*)&_st[_sp - 1u]) + _fr._ret_dst[$j]", "_fr._fp_$j", sz)
+            out.push("\n                    }\n")
+        }
+        out.push("                    _sp -= 1u;\n")
+        out.push("                }\n")
+        out.push("            } break;\n")
+    }
+    out.push("            default: return;\n        }\n    }\n}\n")
+
+    for mi in 0u64..lowered.len() {
+        let lm = lowered[mi]
+        let .Some(pf) = parsed.get_view(lm.name) else { continue }
+        let .Some(sig) = env.funcs.get_view(lm.name) else { continue }
+        out.push("static inline void ${sig.msl_name}(\n    constant CudaObjTable& _objs")
+        append_env_sig_params(mut out, env)
+        let total = pf.rets.len() + pf.args.len()
+        for k in 0u64..total {
+            out.push(",\n    thread uchar* _fp_$k")
+        }
+        out.push("\n) {\n")
+        out.push("    thread uchar _in[${lm.total_in}] __attribute__((aligned(16)));\n")
+        out.push("    thread uchar _out[${lm.total_out}] __attribute__((aligned(16)));\n")
+        for j in 0u64..lm.in_offsets.len() {
+            let (off, sz) = lm.in_offsets[j]
+            let slot = pf.rets.len() + j
+            out.push("    ")
+            emit_copy_bytes(mut out, "_in + ${off}u", "_fp_$slot", sz)
+            out.push("\n")
+        }
+        out.push("    ptx_scc_$scc_id(${mi}u, _objs")
+        append_env_call_args(mut out, env)
+        out.push(", _out, _in);\n")
+        if env.kernel_uses_func_exit {
+            out.push("    if (_exited) { return; }\n")
+        }
+        for j in 0u64..lm.out_offsets.len() {
+            let (off, sz) = lm.out_offsets[j]
+            out.push("    ")
+            emit_copy_bytes(mut out, "_fp_$j", "_out + ${off}u", sz)
+            out.push("\n")
+        }
+        out.push("}\n")
+    }
+    (move out, max_mma_tg)
+}
+
+priv fn resolve_param_loc(mut ctx: EmitCtx, env: KernelEnv, addr_op: str) -> ParamLoc fails { CubinError } {
+    let s = addr_op.trim()
+    let .Some(after_l) = strip_prefix_str(s, "[") else {
+        fail err_malformed("expected '[param]' operand, got \"$s\"")
+    }
+    let .Some(inner_raw) = strip_suffix_str(after_l, "]") else {
+        fail err_malformed("expected '[param]' operand, got \"$s\"")
+    }
+    let inner = inner_raw.trim()
+    let (sym, off) = match split_sym_offset(inner) {
+        .Some(pair) => pair
+        .None => (inner.clone(), 0i64)
+    }
+    if ctx_lookup_local_param(ctx, sym) is .Some(lp) {
+        return .LocalPtr { base: lp.msl_name.clone(), offset: off }
+    }
+    if ctx.params.get_cloned(sym) is .Some(p) {
+        return .EntryConst { offset: wrap_add_i64_to_u64(p.offset, off) }
+    }
+    if ctx.is_func {
+        fail err_malformed("unknown .func parameter \"$inner\"")
+    }
+    let expr = parse_mem_addr(mut ctx, env, addr_op, .U32)?
+    .EntryExpr { expr: move expr }
+}
+
+priv fn operand_byte_size(ctx: EmitCtx, op: str) -> Option<u64> {
+    let s = op.trim()
+    if s == "_" {
+        return .None
+    }
+    if ctx_lookup_local_param(ctx, s) is .Some(lp) {
+        return .Some(lp.size)
+    }
+    if ctx_lookup_reg(ctx, s) is .Some(re) {
+        return .Some(reg_kind_bytes(re.kind))
+    }
+    .None
+}
+
+priv fn resolve_indirect_candidates(
+    ctx: EmitCtx,
+    env: KernelEnv,
+    protos: Map<str, CallProto>,
+    callee: str,
+    actual_rets: [str],
+    actual_args: [str],
+    proto_name: Option<str>,
+) -> Vec<str> fails { CubinError } {
+    let proto: Option<CallProto> = match proto_name {
+        .Some(pn) => protos.get_cloned(pn)
+        .None => .None
+    }
+    let has_proto = proto.is_some()
+    let cands = match_indirect_candidates(
+        callee,
+        actual_rets.len(),
+        actual_args.len(),
+        proto,
+        env.funcs,
+        env.addr_taken_order.view_of(),
+    )?
+    if !has_proto {
+        let filtered: Vec<str> = []
+        for nm in cands {
+            let .Some(sig) = env.funcs.get_view(nm) else { continue }
+            let rets_ok = for i in 0u64..actual_rets.len() {
+                if operand_byte_size(ctx, actual_rets[i]) is .Some(b) {
+                    if sig.rets[i].size != b { break false }
+                }
+            } else {
+                true
+            }
+            let ok = if rets_ok {
+                for i in 0u64..actual_args.len() {
+                    if operand_byte_size(ctx, actual_args[i]) is .Some(b) {
+                        if sig.args[i].size != b { break false }
+                    }
+                } else {
+                    true
+                }
+            } else {
+                false
+            }
+            if ok {
+                filtered.push(nm.clone())
+            }
+        }
+        if filtered.is_empty() {
+            fail err_unsup("indirect PTX call via \"$callee\" (${actual_rets.len()} ret, ${actual_args.len()} arg) has no matching address-taken .func in module")
+        }
+        let .Some(first) = env.funcs.get_view(filtered[0u64]) else { return filtered }
+        for k in 1u64..filtered.len() {
+            let .Some(sig) = env.funcs.get_view(filtered[k]) else { continue }
+            let rets_same = for i in 0u64..first.rets.len() {
+                if sig.rets[i].size != first.rets[i].size { break false }
+            } else {
+                true
+            }
+            let same = if rets_same {
+                for i in 0u64..first.args.len() {
+                    if sig.args[i].size != first.args[i].size { break false }
+                } else {
+                    true
+                }
+            } else {
+                false
+            }
+            if !same {
+                fail err_unsup("indirect PTX call via \"$callee\" without .callprototype matches address-taken .func candidates with differing parameter sizes (\"${filtered[0u64]}\" vs \"${filtered[k]}\")")
+            }
+        }
+        return filtered
+    }
+    cands
+}
+
+priv fn emit_scc_candidate(
+    env: KernelEnv,
+    scc_id: u64,
+    cur_struct: str,
+    post_bb: u64,
+    ret_slots: [Option<(str, str)>],
+    arg_ptrs: [str],
+    cname: str,
+    mut out: str,
+) {
+    let .Some(sig) = env.funcs.get_view(cname) else { return }
+    let in_same_scc: Option<u64> = match env.scc_map.get_cloned(cname) {
+        .Some((sid, cm)) if sid == scc_id => .Some(cm)
+        _ => .None
+    }
+    match in_same_scc {
+        .Some(cm) => {
+            let cstruct = "PtxScc_${scc_id}_F_$cm"
+            out.push("if (_sp + 1u >= _MAX_D) { _exited = true; return; } _fr._bb = $post_bb; thread $cstruct& _ch = *(thread $cstruct*)&_st[_sp + 1u]; _ch = $cstruct{}; _ch._bb = 0; ")
+            for j in 0u64..ret_slots.len() {
+                match ret_slots[j] {
+                    .Some((field, _)) => out.push("_ch._ret_dst[$j] = uint32_t(__builtin_offsetof($cur_struct, $field)); ")
+                    .None => out.push("_ch._ret_dst[$j] = 0xffffffffu; ")
+                }
+            }
+            for j in 0u64..arg_ptrs.len() {
+                let slot = sig.rets.len() + j
+                emit_copy_bytes(mut out, "_ch._fp_$slot", arg_ptrs[j], sig.args[j].size)
+            }
+            out.push("_st_fid[_sp + 1u] = ${cm}u; _sp += 1u; _pushed = true; ")
+        }
+        .None => {
+            let call_ptrs: Vec<str> = []
+            let ret_fulls: Vec<str> = []
+            for j in 0u64..ret_slots.len() {
+                match ret_slots[j] {
+                    .Some((_, full)) => {
+                        ret_fulls.push(full.clone())
+                        call_ptrs.push(full.clone())
+                    }
+                    .None => {
+                        let sz = if sig.rets[j].size == 0u64 { 1u64 } else { sig.rets[j].size }
+                        let aligned = align_up(sz, 16u64)
+                        let tmp = "_dsink_$j"
+                        out.push("thread uchar $tmp[$aligned] __attribute__((aligned(16))); ")
+                        call_ptrs.push(move tmp)
+                    }
+                }
+            }
+            for j in 0u64..arg_ptrs.len() {
+                let ap = arg_ptrs[j]
+                if ret_fulls.contains(ap) {
+                    let sz = if sig.args[j].size == 0u64 { 1u64 } else { sig.args[j].size }
+                    let aligned = align_up(sz, 16u64)
+                    let tmp = "_darg_$j"
+                    out.push("thread uchar $tmp[$aligned] __attribute__((aligned(16))); ")
+                    emit_copy_bytes(mut out, tmp, ap, sig.args[j].size)
+                    call_ptrs.push(move tmp)
+                } else {
+                    call_ptrs.push(ap.clone())
+                }
+            }
+            out.push("${sig.msl_name}(_objs")
+            append_env_call_args(mut out, env)
+            for p in call_ptrs {
+                out.push(", $p")
+            }
+            out.push("); if (_exited) { return; } _fr._bb = $post_bb; ")
+        }
+    }
+}
+
+priv fn try_lower_scc_call(
+    mut ctx: EmitCtx,
+    env: KernelEnv,
+    protos: Map<str, CallProto>,
+    args: [str],
+    pred: Option<str>,
+    mut frame_fields: str,
+    next_bb_base: u64,
+) -> Option<(str, Vec<str>)> fails { CubinError } {
+    let .Some(scc_cur) = ctx.cur_scc.clone() else {
+        return .None
+    }
+    let scc_id = scc_cur.scc_id
+    let cur_struct = scc_cur.struct_name
+    let (ret_raw, callee, arg_raw, proto_name) = parse_call_operands(args)?
+    let actual_rets = parse_paren_list(ret_raw)?
+    let actual_args = parse_paren_list(arg_raw)?
+    let is_indirect = callee.starts_with("%")
+    let cands: Vec<str> = if is_indirect {
+        resolve_indirect_candidates(ctx, env, protos, callee, actual_rets.view_of(), actual_args.view_of(), proto_name)?
+    } else {
+        [callee.clone()]
+    }
+    let touches_scc = for c in cands {
+        if env.scc_map.get_cloned(c) is .Some((sid, _)) {
+            if sid == scc_id {
+                break true
+            }
+        }
+    } else {
+        false
+    }
+    if !touches_scc {
+        return .None
+    }
+    let .Some(template_sig) = env.funcs.get_cloned(cands[0u64]) else {
+        fail err_unsup("undefined PTX .func \"${cands[0u64]}\"")
+    }
+    if actual_rets.len() != template_sig.rets.len() {
+        fail err_malformed("call $callee: expected ${template_sig.rets.len()} return(s), got ${actual_rets.len()}")
+    }
+    if actual_args.len() != template_sig.args.len() {
+        fail err_malformed("call $callee: expected ${template_sig.args.len()} argument(s), got ${actual_args.len()}")
+    }
+    let ret_slots: Vec<Option<(str, str)>> = Vec.with_capacity(actual_rets.len())
+    let wb_stmts: Vec<str> = []
+    for i in 0u64..actual_rets.len() {
+        let op = actual_rets[i]
+        let spec = template_sig.rets[i]
+        let sz = if spec.size == 0u64 { 1u64 } else { spec.size }
+        let aligned = align_up(sz, 16u64)
+        if op == "_" {
+            ret_slots.push(.None)
+        } else if ctx_lookup_local_param(ctx, op) is .Some(lp) {
+            let .Some(field) = strip_prefix_str(lp.msl_name, "_fr.") else {
+                fail err_malformed("unexpected non-frame param ${lp.msl_name} in SCC call")
+            }
+            ret_slots.push(.Some((move field, lp.msl_name.clone())))
+        } else {
+            let field = ctx_next_tmp(mut ctx, "cret")
+            frame_fields.push("    uchar $field[$aligned] __attribute__((aligned(16)));\n")
+            ctx.frame_bytes_est += aligned
+            let full = "_fr.$field"
+            let load = "*(thread const ${val_ty_msl_type(spec.elem_ty)}*)($full)"
+            wb_stmts.push(write_val(mut ctx, op, spec.elem_ty, load)?)
+            ret_slots.push(.Some((move field, move full)))
+        }
+    }
+    let post_bb = next_bb_base
+    let skip_bb = if wb_stmts.is_empty() { next_bb_base } else { next_bb_base + 1u64 }
+    let arg_prep = ""
+    let arg_ptrs: Vec<str> = Vec.with_capacity(actual_args.len())
+    for i in 0u64..actual_args.len() {
+        let op = actual_args[i]
+        let spec = template_sig.args[i]
+        let sz = if spec.size == 0u64 { 1u64 } else { spec.size }
+        let aligned = align_up(sz, 16u64)
+        if ctx_lookup_local_param(ctx, op) is .Some(lp) {
+            arg_ptrs.push(lp.msl_name.clone())
+        } else {
+            let tmp = ctx_next_tmp(mut ctx, "carg")
+            let sv = read_val(mut ctx, env, op, spec.elem_ty)?
+            arg_prep.push("thread uchar $tmp[$aligned] __attribute__((aligned(16))); *(thread ${val_ty_msl_type(spec.elem_ty)}*)($tmp) = $sv; ")
+            arg_ptrs.push(move tmp)
+        }
+    }
+    let dispatch = ""
+    if is_indirect {
+        let tv = read_val(mut ctx, env, callee, .U64)?
+        dispatch.push("${arg_prep}switch (uint64_t($tv)) { ")
+        for cname in cands {
+            let fid = env.func_ids.get_cloned(cname) ?? 0u64
+            dispatch.push("case ${fid}ull: { ")
+            emit_scc_candidate(env, scc_id, cur_struct, post_bb, ret_slots.view_of(), arg_ptrs.view_of(), cname, mut dispatch)
+            dispatch.push("} break; ")
+        }
+        dispatch.push("default: _fr._bb = $skip_bb; break; }")
+    } else {
+        dispatch.push(arg_prep)
+        emit_scc_candidate(env, scc_id, cur_struct, post_bb, ret_slots.view_of(), arg_ptrs.view_of(), cands[0u64], mut dispatch)
+    }
+    let term = match pred {
+        .Some(p) => {
+            let cond = eval_pred(mut ctx, env, p)?
+            "if ($cond) { $dispatch } else { _fr._bb = $skip_bb; }"
+        }
+        .None => move dispatch
+    }
+    .Some((move term, move wb_stmts))
+}
+
+priv fn lower_call(
+    mut ctx: EmitCtx,
+    env: KernelEnv,
+    protos: Map<str, CallProto>,
+    args: [str],
+) -> str fails { CubinError } {
+    let (ret_raw, callee, arg_raw, proto_name) = parse_call_operands(args)?
+    let actual_rets = parse_paren_list(ret_raw)?
+    let actual_args = parse_paren_list(arg_raw)?
+    let is_indirect = callee.starts_with("%")
+    let cands: Vec<str> = if is_indirect {
+        resolve_indirect_candidates(ctx, env, protos, callee, actual_rets.view_of(), actual_args.view_of(), proto_name)?
+    } else {
+        [callee.clone()]
+    }
+    let .Some(sig) = env.funcs.get_cloned(cands[0u64]) else {
+        fail err_unsup("undefined PTX .func \"${cands[0u64]}\"")
+    }
+    if actual_rets.len() != sig.rets.len() {
+        fail err_malformed("call $callee: expected ${sig.rets.len()} return(s), got ${actual_rets.len()}")
+    }
+    if actual_args.len() != sig.args.len() {
+        fail err_malformed("call $callee: expected ${sig.args.len()} argument(s), got ${actual_args.len()}")
+    }
+    let out = "{ "
+    let call_ptrs: Vec<str> = []
+    let post_writes: Vec<str> = []
+    let ret_msl_names: Vec<str> = []
+    for i in 0u64..actual_rets.len() {
+        let op = actual_rets[i]
+        let spec = sig.rets[i]
+        let sz = if spec.size == 0u64 { 1u64 } else { spec.size }
+        let aligned = align_up(sz, 16u64)
+        if op == "_" {
+            let tmp = ctx_next_tmp(mut ctx, "csink")
+            out.push("thread uchar $tmp[$aligned] __attribute__((aligned(16))); ")
+            call_ptrs.push(move tmp)
+        } else if ctx_lookup_local_param(ctx, op) is .Some(lp) {
+            ret_msl_names.push(lp.msl_name.clone())
+            call_ptrs.push(lp.msl_name.clone())
+        } else {
+            let tmp = ctx_next_tmp(mut ctx, "cret")
+            out.push("thread uchar $tmp[$aligned] __attribute__((aligned(16))); ")
+            let load = "*(thread const ${val_ty_msl_type(spec.elem_ty)}*)($tmp)"
+            post_writes.push(write_val(mut ctx, op, spec.elem_ty, load)?)
+            call_ptrs.push(move tmp)
+        }
+    }
+    for i in 0u64..actual_args.len() {
+        let op = actual_args[i]
+        let spec = sig.args[i]
+        let sz = if spec.size == 0u64 { 1u64 } else { spec.size }
+        let aligned = align_up(sz, 16u64)
+        if ctx_lookup_local_param(ctx, op) is .Some(lp) {
+            if ret_msl_names.contains(lp.msl_name) {
+                let tmp = ctx_next_tmp(mut ctx, "carg")
+                out.push("thread uchar $tmp[$aligned] __attribute__((aligned(16))); ")
+                emit_copy_bytes(mut out, tmp, lp.msl_name, spec.size)
+                call_ptrs.push(move tmp)
+            } else {
+                call_ptrs.push(lp.msl_name.clone())
+            }
+        } else {
+            let tmp = ctx_next_tmp(mut ctx, "carg")
+            let sv = read_val(mut ctx, env, op, spec.elem_ty)?
+            out.push("thread uchar $tmp[$aligned] __attribute__((aligned(16))); *(thread ${val_ty_msl_type(spec.elem_ty)}*)($tmp) = $sv; ")
+            call_ptrs.push(move tmp)
+        }
+    }
+    if is_indirect {
+        let tv = read_val(mut ctx, env, callee, .U64)?
+        out.push("bool _matched = false; switch (uint64_t($tv)) { ")
+        for cname in cands {
+            let .Some(csig) = env.funcs.get_view(cname) else { continue }
+            let fid = env.func_ids.get_cloned(cname) ?? 0u64
+            out.push("case ${fid}ull: ${csig.msl_name}(_objs")
+            append_env_call_args(mut out, env)
+            for p in call_ptrs {
+                out.push(", $p")
+            }
+            out.push("); _matched = true; break; ")
+        }
+        out.push("default: break; } ")
+        if env.kernel_uses_func_exit {
+            out.push("if (_exited) { return; } ")
+        }
+        if !post_writes.is_empty() {
+            out.push("if (_matched) { ")
+            for w in post_writes {
+                out.push("$w ")
+            }
+            out.push("} ")
+        }
+    } else {
+        out.push("${sig.msl_name}(_objs")
+        append_env_call_args(mut out, env)
+        for p in call_ptrs {
+            out.push(", $p")
+        }
+        out.push("); ")
+        if env.kernel_uses_func_exit {
+            out.push("if (_exited) { return; } ")
+        }
+        for w in post_writes {
+            out.push("$w ")
+        }
+    }
+    out.push("}")
+    out
+}

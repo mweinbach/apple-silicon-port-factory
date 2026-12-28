@@ -1,0 +1,413 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Clean-room CUDA fatbin v1 (`0xBA55ED50`) container parser and PTX-to-MSL 4.0
+/// compute translator.
+///
+/// Mirrors the container extraction, PTX lowering, structured CFG emission,
+/// NAX `matmul2d` fusion, and offline audit model of
+/// `crates/d3d12-metal/src/metal/cubin/` without any FFI, ObjC, or Metal
+/// framework dependencies. Raw SASS-only ELF cubins cannot execute on Apple
+/// Silicon and are rejected with `CubinError.UnsupportedSass`.
+namespace cubin_metal
+
+/// Version tag embedded in generated MSL entry names (`ptx_<ver>_<hash>`).
+pub const TRANSLATOR_VERSION: str = "v21"
+
+/// Little-endian magic for NVIDIA fatbin wrapper v1.
+pub const FATBIN_MAGIC: u32 = 0xBA55_ED50u32
+
+/// ELF `e_machine` identifier for CUDA cubins (`EM_CUDA`, `0xBE`).
+pub const ELF_MACHINE_CUDA: u16 = 190u16
+
+/// Maximum on-chip threadgroup memory supported on Apple Silicon GPUs (32 KiB).
+pub const MAX_THREADGROUP_BYTES: u64 = 32u64 * 1024u64
+
+/// Maximum per-threadgroup shared memory allowed when spilling beyond 32 KiB
+/// into a per-dispatch `device` scratch buffer (4 MiB).
+pub const MAX_SPILLED_SMEM_PER_TG: u64 = 4u64 * 1024u64 * 1024u64
+
+/// Maximum total `device` scratch pool bytes for a single spilled dispatch (256 MiB).
+pub const MAX_SPILLED_SMEM_POOL_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+
+/// Maximum allowed decompressed payload size for bounded LZ4 block decompression.
+pub const MAX_DECOMPRESSED_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+
+/// Non-zero synthetic 64-bit base assigned to address-taken PTX `.func` symbols.
+/// Keeps bit 63 clear (no bit-63 handle tags).
+pub const FUNC_ID_BASE: u64 = 0x464E_0001u64
+
+/// Compression encoding carried by a fatbin PTX member.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum CompressionKind {
+    None
+    Lz4
+    Zstd
+    Unknown
+}
+
+/// Short canonical label for a `CompressionKind`.
+pub fn CompressionKind.label(kind: CompressionKind) -> str {
+    match kind {
+        .None => "uncompressed"
+        .Lz4 => "lz4"
+        .Zstd => "zstd"
+        .Unknown => "unknown"
+    }
+}
+
+/// Kind of member inside a CUDA fatbin v1 container (or standalone input).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum FatbinKind {
+    Ptx
+    Elf
+    Other { raw: u16 }
+}
+
+/// Structured error returned by container parsing and PTX-to-MSL translation.
+@derive(Eq, Show)
+pub enum CubinError {
+    Empty
+    InvalidHeader { message: str }
+    Malformed { message: str }
+    UnsupportedSass { message: str }
+    UnsupportedCompression { compression: CompressionKind, message: str }
+    Unsupported { message: str }
+    EntryNotFound { name: str }
+}
+
+/// Return a human-readable diagnostic message for `e`.
+pub fn CubinError.message(e: CubinError) -> str {
+    match e {
+        .Empty => "empty cubin/fatbin blob"
+        .InvalidHeader { message } => message.clone()
+        .Malformed { message } => message.clone()
+        .UnsupportedSass { message } => message.clone()
+        .UnsupportedCompression { message, .. } => message.clone()
+        .Unsupported { message } => message.clone()
+        .EntryNotFound { name } => "no PTX entry matches kernel \"$name\""
+    }
+}
+
+/// True when `e` reports an unsupported (rather than malformed) input or opcode.
+pub fn CubinError.is_unsupported(e: CubinError) -> bool {
+    e is .Unsupported { .. }
+        || e is .UnsupportedSass { .. }
+        || e is .UnsupportedCompression { .. }
+}
+
+/// True when `e` indicates a SASS-only ELF cubin/fatbin without PTX.
+pub fn CubinError.is_sass_only(e: CubinError) -> bool {
+    e is .UnsupportedSass { .. }
+}
+
+priv fn err_header(message: str) -> CubinError {
+    .InvalidHeader { message: message.clone() }
+}
+
+priv fn err_malformed(message: str) -> CubinError {
+    .Malformed { message: message.clone() }
+}
+
+priv fn err_sass(message: str) -> CubinError {
+    .UnsupportedSass { message: message.clone() }
+}
+
+priv fn err_comp(compression: CompressionKind, message: str) -> CubinError {
+    .UnsupportedCompression { compression, message: message.clone() }
+}
+
+priv fn err_unsup(message: str) -> CubinError {
+    .Unsupported { message: message.clone() }
+}
+
+priv fn err_not_found(name: str) -> CubinError {
+    .EntryNotFound { name: name.clone() }
+}
+
+/// Metadata (and optionally decoded PTX source) for a single fatbin member or
+/// standalone ELF/PTX blob returned by `parse_fatbin`.
+@derive(Eq, Show)
+pub struct FatbinEntry {
+    pub offset: u64
+    pub header_size: u64
+    pub payload_offset: u64
+    pub payload_size: u64
+    pub compressed_size: u64
+    pub uncompressed_size: u64
+    pub kind: FatbinKind
+    pub arch: u32
+    pub flags: u32
+    pub compression: CompressionKind
+    pub ptx: Option<str>
+    pub elf_machine: Option<u16>
+}
+
+/// Byte span of a valid fatbin v1 container located inside a larger image.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct FatbinSlice {
+    pub offset: u64
+    pub len: u64
+}
+
+/// Compression breakdown for PTX entries inside a single fatbin v1 blob.
+@derive(Copy, Eq, Show)
+pub struct FatbinCompressionCounts {
+    pub uncompressed: u64
+    pub lz4: u64
+    pub zstd: u64
+}
+
+/// Zero-initialized compression counts.
+pub fn FatbinCompressionCounts.empty() -> FatbinCompressionCounts {
+    FatbinCompressionCounts { uncompressed: 0u64, lz4: 0u64, zstd: 0u64 }
+}
+
+/// Single extracted PTX source module from a fatbin or standalone PTX buffer.
+@derive(Eq, Show)
+pub struct PtxEntry {
+    pub arch: u32
+    pub flags: u32
+    pub ptx: str
+}
+
+/// Whether offline auditing emits NAX `matmul2d` disabled, enabled, auto, or both.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum NaxMode {
+    Auto
+    Off
+    On
+    Both
+}
+
+/// Parse a CLI `--nax` string (`auto`, `0`/`off`, `1`/`on`, `both`).
+pub fn NaxMode.parse(raw: str) -> Option<NaxMode> {
+    match ascii_lower(raw.trim()) {
+        "auto" => .Some(.Auto)
+        "0" | "off" | "false" | "no" => .Some(.Off)
+        "1" | "on" | "true" | "yes" => .Some(.On)
+        "both" => .Some(.Both)
+        _ => .None
+    }
+}
+
+/// Canonical string label for a `NaxMode`.
+pub fn NaxMode.label(mode: NaxMode) -> str {
+    match mode {
+        .Auto => "auto"
+        .Off => "off"
+        .On => "on"
+        .Both => "both"
+    }
+}
+
+/// Resolve the concrete `(use_nax, mode_tag)` passes for `mode`.
+pub fn NaxMode.resolve_passes(mode: NaxMode, auto_nax: bool) -> Vec<(bool, str)> {
+    match mode {
+        .Auto => [(auto_nax, "auto")]
+        .Off => [(false, "nax=0")]
+        .On => [(true, "nax=1")]
+        .Both => [(false, "nax=0"), (true, "nax=1")]
+    }
+}
+
+/// Optional translation knobs for `translate_ptx_to_msl` / `translate_entry_with_opts`.
+@derive(Eq, Show)
+pub struct TranslateOptions {
+    pub entry_name: Option<str> = .None
+    pub force_device_shared: bool = false
+    pub extra_func_ptx: Vec<str> = []
+    pub use_nax_mma: bool = false
+    pub use_fp8_nax: bool = false
+    pub block_warps: u64 = 1u64
+}
+
+/// Default translation options (first entry, on-chip shared when `<= 32 KiB`, NAX off, 1 warp).
+pub fn TranslateOptions.default() -> TranslateOptions {
+    TranslateOptions {}
+}
+
+/// Translated MSL 4.0 compute kernel plus metadata extracted from the PTX entry.
+@derive(Eq, Show)
+pub struct TranslatedKernel {
+    pub entry_name: str
+    pub msl_name: str
+    pub msl: str
+    pub param_bytes: u64
+    pub shared_bytes: u64
+    pub dyn_shared_offset: u64
+    pub uses_dynamic_shared: bool
+    pub uses_device_shared: bool
+    pub uses_smem_info: bool
+    pub uses_nax_mma: bool
+    pub mma_tg_bytes: u64
+    pub local_bytes: u64
+    pub ro_global_bytes: Vec<u8>
+    pub has_max_threads: bool
+    pub max_threads_x: u32
+    pub max_threads_y: u32
+    pub max_threads_z: u32
+    pub arch: u32
+}
+
+/// Single translated kernel emitted during `audit_and_translate`.
+@derive(Eq, Show)
+pub struct AuditedKernel {
+    pub fatbin_index: u64
+    pub fatbin_offset: u64
+    pub arch: u32
+    pub block_x: u32
+    pub block_y: u32
+    pub block_z: u32
+    pub kernel: TranslatedKernel
+}
+
+/// Options controlling `audit_and_translate`.
+@derive(Copy, Eq, Show)
+pub struct AuditOptions {
+    pub nax: NaxMode = .Auto
+    pub auto_use_nax: bool = false
+    pub use_fp8_nax: bool = false
+    pub retain_kernels: bool = false
+}
+
+/// Default audit options.
+pub fn AuditOptions.default() -> AuditOptions {
+    AuditOptions {}
+}
+
+/// Aggregate result of scanning and translating every CUDA fatbin in a buffer.
+@derive(Eq, Show)
+pub struct AuditReport {
+    pub mode_tag: str
+    pub use_nax_mma: bool
+    pub fatbins: u64
+    pub ptx_modules: u64
+    pub sass_elf_entries: u64
+    pub other_entries: u64
+    pub entries_total: u64
+    pub translated_ok: u64
+    pub nax_mma_entries: u64
+    pub archs: Map<u32, u64>
+    pub compressions: Map<str, u64>
+    pub ptx_versions: Map<str, u64>
+    pub kernels: Vec<AuditedKernel>
+    pub failures: Vec<str>
+}
+
+/// Parse a fatbin v1 blob, standalone ELF cubin, or standalone PTX buffer into
+/// classified `FatbinEntry` records (decompressing LZ4 PTX members; reporting
+/// Zstd PTX members with `ptx: .None` and ELF members with `kind: .Elf`).
+pub fn parse_fatbin(blob: [u8]) -> Vec<FatbinEntry> fails { CubinError } {
+    parse_fatbin_impl(blob)?
+}
+
+/// Scan an arbitrary binary image (such as a PE DLL) for all valid fatbin v1
+/// slices, returning their `(offset, len)` spans in ascending order.
+pub fn extract_fatbins(image: [u8]) -> Vec<FatbinSlice> {
+    scan_all_fatbins_impl(image)
+}
+
+/// Alias matching Rust `fatbin::scan_all_fatbins`.
+pub fn scan_all_fatbins(image: [u8]) -> Vec<FatbinSlice> {
+    scan_all_fatbins_impl(image)
+}
+
+/// List all `.entry` symbol names declared in `ptx`.
+pub fn list_entries(ptx: str) -> Vec<str> {
+    list_entries_impl(ptx)
+}
+
+/// Translate the requested `.entry` (or first `.entry` when `opts.entry_name`
+/// is `.None` / empty) from PTX source text into MSL 4.0.
+pub fn translate_ptx_to_msl(ptx: str, opts: TranslateOptions) -> TranslatedKernel fails { CubinError } {
+    translate_entry_impl(ptx, opts)?
+}
+
+/// Convenience helper matching Rust `ptx::translate_entry`.
+pub fn translate_entry(ptx: str, entry_name: Option<str>) -> TranslatedKernel fails { CubinError } {
+    let opts = TranslateOptions { entry_name: entry_name.clone() }
+    translate_entry_impl(ptx, opts)?
+}
+
+/// Convenience helper matching Rust `ptx::translate_entry_with_opts`.
+pub fn translate_entry_with_opts(
+    ptx: str,
+    entry_name: Option<str>,
+    opts: TranslateOptions,
+) -> TranslatedKernel fails { CubinError } {
+    let merged = TranslateOptions {
+        entry_name: if entry_name.is_some() { entry_name.clone() } else { opts.entry_name.clone() }
+        force_device_shared: opts.force_device_shared
+        extra_func_ptx: opts.extra_func_ptx.clone()
+        use_nax_mma: opts.use_nax_mma
+        use_fp8_nax: opts.use_fp8_nax
+        block_warps: opts.block_warps
+    }
+    translate_entry_impl(ptx, merged)?
+}
+
+/// Select the best PTX member from a fatbin or standalone PTX container and
+/// translate it to MSL 4.0 (supplying sibling same-arch PTX members for `.func`
+/// resolution). Declines SASS-only ELF containers with `CubinError.UnsupportedSass`.
+pub fn translate_container(blob: [u8], opts: TranslateOptions) -> TranslatedKernel fails { CubinError } {
+    let selected = select_ptx(blob, opts.entry_name)?
+    let all_entries: Vec<PtxEntry> = match (try extract_ptx_entries(blob)) {
+        .Ok(v) => v
+        .Err(_) => []
+    }
+    let siblings: Vec<str> = opts.extra_func_ptx.clone()
+    if all_entries.len() > 1u64 {
+        for e in all_entries {
+            if e.arch == selected.arch && e.ptx != selected.ptx {
+                siblings.push(e.ptx.clone())
+            }
+        }
+    }
+    let merged = TranslateOptions {
+        entry_name: opts.entry_name.clone()
+        force_device_shared: opts.force_device_shared
+        extra_func_ptx: move siblings
+        use_nax_mma: opts.use_nax_mma
+        use_fp8_nax: opts.use_fp8_nax
+        block_warps: opts.block_warps
+    }
+    let tk = translate_entry_impl(selected.ptx, merged)?
+    tk.arch = selected.arch
+    tk
+}
+
+/// Scan a raw binary buffer (DLL/EXE/fatbin/cubin) for embedded fatbins and
+/// attempt to translate every extractable PTX kernel for each configured NAX pass.
+pub fn audit_and_translate_passes(bytes: [u8], opts: AuditOptions) -> Vec<AuditReport> {
+    let passes = NaxMode.resolve_passes(opts.nax, opts.auto_use_nax)
+    let out: Vec<AuditReport> = Vec.with_capacity(passes.len())
+    for p in passes {
+        let single = AuditOptions {
+            nax: if p.0 { .On } else { .Off }
+            auto_use_nax: p.0
+            use_fp8_nax: opts.use_fp8_nax
+            retain_kernels: opts.retain_kernels
+        }
+        let rep = audit_single_pass(bytes, single, p.1)
+        out.push(move rep)
+    }
+    out
+}
+
+/// Scan a raw binary buffer (DLL/EXE/fatbin/cubin/PTX) for embedded fatbins and
+/// translate every extractable PTX kernel using a single NAX configuration
+/// (`NaxMode.Both` runs with `use_nax_mma = true`; use `audit_and_translate_passes`
+/// to receive both `nax=0` and `nax=1` reports).
+pub fn audit_and_translate(bytes: [u8], opts: AuditOptions) -> AuditReport {
+    let (use_nax, tag) = match opts.nax {
+        .Auto => (opts.auto_use_nax, "auto")
+        .Off => (false, "nax=0")
+        .On | .Both => (true, "nax=1")
+    }
+    let eff = AuditOptions {
+        nax: if use_nax { .On } else { .Off }
+        auto_use_nax: use_nax
+        use_fp8_nax: opts.use_fp8_nax
+        retain_kernels: opts.retain_kernels
+    }
+    audit_single_pass(bytes, eff, tag)
+}

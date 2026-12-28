@@ -1,0 +1,938 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Core MSL 4.0 runtime helper preamble emitted ahead of translated PTX kernels.
+namespace cubin_metal
+
+priv const MSL_PREAMBLE: str = r#"#include <metal_stdlib>
+using namespace metal;
+
+struct CudaTexSlot {
+    texture2d<float, access::sample> tex;
+    texture2d<uint, access::sample> utex;
+    sampler smp;
+    uint32_t valid;
+    uint32_t pad;
+};
+
+struct CudaSurfSlot {
+    texture2d<float, access::read_write> rw;
+    texture2d<uint, access::read_write> urw;
+    uint32_t valid;
+    uint32_t fmt;
+};
+
+struct CudaObjTable {
+    device const CudaTexSlot* tex;
+    device const CudaSurfSlot* surf;
+    device metal::atomic_uint* atom_locks;
+    uint32_t tex_cap;
+    uint32_t surf_cap;
+    uint32_t atom_lock_mask;
+    uint32_t _pad;
+};
+
+static inline uint16_t ptx_shl16(uint16_t a, uint32_t s) { return s >= 16u ? uint16_t(0u) : uint16_t(uint32_t(a) << s); }
+static inline uint16_t ptx_shru16(uint16_t a, uint32_t s) { return s >= 16u ? uint16_t(0u) : uint16_t(uint32_t(a) >> s); }
+static inline int16_t ptx_shrs16(int16_t a, uint32_t s) { return s >= 16u ? int16_t(a < 0 ? -1 : 0) : int16_t(int32_t(a) >> s); }
+static inline uint32_t ptx_shl32(uint32_t a, uint32_t s) { return s >= 32u ? 0u : (a << s); }
+static inline uint32_t ptx_shru32(uint32_t a, uint32_t s) { return s >= 32u ? 0u : (a >> s); }
+static inline int32_t ptx_shrs32(int32_t a, uint32_t s) { return s >= 32u ? (a < 0 ? -1 : 0) : (a >> s); }
+static inline uint64_t ptx_shl64(uint64_t a, uint32_t s) { return s >= 64u ? 0ull : (a << s); }
+static inline uint64_t ptx_shru64(uint64_t a, uint32_t s) { return s >= 64u ? 0ull : (a >> s); }
+static inline int64_t ptx_shrs64(int64_t a, uint32_t s) { return s >= 64u ? (a < 0 ? -1ll : 0ll) : (a >> s); }
+
+static inline uint32_t ptx_bfe_u32(uint32_t a, uint32_t pos, uint32_t len) {
+    pos &= 0xffu; len &= 0xffu;
+    if (len == 0u || pos >= 32u) return 0u;
+    uint32_t v = a >> pos;
+    return len >= 32u ? v : (v & ((1u << len) - 1u));
+}
+
+static inline int32_t ptx_bfe_s32(int32_t a, uint32_t pos, uint32_t len) {
+    pos &= 0xffu; len &= 0xffu;
+    if (len == 0u) return 0;
+    uint32_t u = as_type<uint32_t>(a);
+    uint32_t sbit = (pos + len > 0u) ? ((pos + len - 1u) < 32u ? (pos + len - 1u) : 31u) : 0u;
+    uint32_t sign = (u >> sbit) & 1u;
+    if (pos >= 32u) return sign ? -1 : 0;
+    uint32_t v = u >> pos;
+    if (len < 32u) {
+        uint32_t mask = (1u << len) - 1u;
+        v = (v & mask) | (sign ? ~mask : 0u);
+    }
+    return as_type<int32_t>(v);
+}
+
+static inline uint64_t ptx_bfe_u64(uint64_t a, uint32_t pos, uint32_t len) {
+    pos &= 0xffu; len &= 0xffu;
+    if (len == 0u || pos >= 64u) return 0ull;
+    uint64_t v = a >> pos;
+    return len >= 64u ? v : (v & ((1ull << len) - 1ull));
+}
+
+static inline int64_t ptx_bfe_s64(int64_t a, uint32_t pos, uint32_t len) {
+    pos &= 0xffu; len &= 0xffu;
+    if (len == 0u) return 0ll;
+    uint64_t u = as_type<uint64_t>(a);
+    uint32_t sbit = (pos + len > 0u) ? ((pos + len - 1u) < 64u ? (pos + len - 1u) : 63u) : 0u;
+    uint64_t sign = (u >> sbit) & 1ull;
+    if (pos >= 64u) return sign ? -1ll : 0ll;
+    uint64_t v = u >> pos;
+    if (len < 64u) {
+        uint64_t mask = (1ull << len) - 1ull;
+        v = (v & mask) | (sign ? ~mask : 0ull);
+    }
+    return as_type<int64_t>(v);
+}
+
+static inline uint32_t ptx_bfi32(uint32_t a, uint32_t b, uint32_t pos, uint32_t len) {
+    pos &= 0xffu; len &= 0xffu;
+    if (pos >= 32u || len == 0u) return b;
+    uint32_t mask = (len >= 32u ? 0xffffffffu : ((1u << len) - 1u)) << pos;
+    return ((a << pos) & mask) | (b & ~mask);
+}
+
+static inline uint64_t ptx_bfi64(uint64_t a, uint64_t b, uint32_t pos, uint32_t len) {
+    pos &= 0xffu; len &= 0xffu;
+    if (pos >= 64u || len == 0u) return b;
+    uint64_t mask = (len >= 64u ? 0xffffffffffffffffull : ((1ull << len) - 1ull)) << pos;
+    return ((a << pos) & mask) | (b & ~mask);
+}
+
+static inline uint32_t ptx_bfind_s32(int32_t a, bool shiftamt) {
+    uint32_t v = a < 0 ? ~as_type<uint32_t>(a) : as_type<uint32_t>(a);
+    if (v == 0u) return 0xffffffffu;
+    uint32_t lz = metal::clz(v);
+    return shiftamt ? lz : (31u - lz);
+}
+
+static inline int32_t ptx_f2i_s32(float x) {
+    if (metal::isnan(x)) return 0;
+    if (x <= -2147483648.0f) return (-2147483647 - 1);
+    if (x >= 2147483648.0f) return 2147483647;
+    return int32_t(x);
+}
+
+static inline uint32_t ptx_f2i_u32(float x) {
+    if (metal::isnan(x) || x <= 0.0f) return 0u;
+    if (x >= 4294967296.0f) return 0xffffffffu;
+    return uint32_t(x);
+}
+
+static inline int64_t ptx_f2i_s64(float x) {
+    if (metal::isnan(x)) return int64_t(0);
+    if (x <= -0x1p63f) return int64_t(0x8000000000000000ull);
+    if (x >= 0x1p63f) return int64_t(0x7fffffffffffffffull);
+    return int64_t(x);
+}
+
+static inline uint64_t ptx_f2i_u64(float x) {
+    if (metal::isnan(x) || x <= 0.0f) return uint64_t(0);
+    if (x >= 0x1p64f) return 0xffffffffffffffffull;
+    return uint64_t(x);
+}
+
+// Numerically stable `expm1f`, `log1pf`, and `hypotf` for libdevice lowering.
+static inline float ptx_expm1f(float x) {
+    if (x == 0.0f || metal::isnan(x)) return x;
+    if (metal::fabs(x) < 0.5f) {
+        float t = metal::fma(x, 1.0f / 40320.0f, 1.0f / 5040.0f);
+        t = metal::fma(x, t, 1.0f / 720.0f);
+        t = metal::fma(x, t, 1.0f / 120.0f);
+        t = metal::fma(x, t, 1.0f / 24.0f);
+        t = metal::fma(x, t, 1.0f / 6.0f);
+        t = metal::fma(x, t, 0.5f);
+        return metal::fma(x * x, t, x);
+    }
+    return metal::exp(x) - 1.0f;
+}
+
+static inline float ptx_log1pf(float x) {
+    if (x == 0.0f || metal::isnan(x)) return x;
+    float u = 1.0f + x;
+    if (u == 1.0f) return x;
+    if (u <= 0.0f) return (u == 0.0f) ? -INFINITY : NAN;
+    if (metal::isinf(u)) return x;
+    return metal::log(u) * (x / (u - 1.0f));
+}
+
+static inline float ptx_hypotf(float a, float b) {
+    a = metal::fabs(a);
+    b = metal::fabs(b);
+    if (metal::isinf(a) || metal::isinf(b)) return INFINITY;
+    if (metal::isnan(a) || metal::isnan(b)) return NAN;
+    float hi = metal::fmax(a, b);
+    if (hi == 0.0f) return 0.0f;
+    float r = metal::fmin(a, b) / hi;
+    return hi * metal::sqrt(1.0f + r * r);
+}
+
+// PTX `.ftz`: flush subnormals to sign-preserving zero.
+static inline float ptx_ftz_f32(float x) {
+    uint32_t b = as_type<uint32_t>(x);
+    return ((b & 0x7f800000u) == 0u) ? as_type<float>(b & 0x80000000u) : x;
+}
+static inline half ptx_ftz_f16(half x) {
+    uint16_t b = as_type<uint16_t>(x);
+    return ((b & 0x7c00u) == 0u) ? as_type<half>(uint16_t(b & 0x8000u)) : x;
+}
+static inline half2 ptx_ftz_f16x2(half2 x) { return half2(ptx_ftz_f16(x.x), ptx_ftz_f16(x.y)); }
+
+// PTX `.satfinite` before FP16 narrowing: clamp out-of-range/infinite values to
+// +/-65504 while preserving NaN.
+static inline float ptx_satfinite_f16(float x) {
+    return metal::isnan(x) ? x : metal::clamp(x, -65504.0f, 65504.0f);
+}
+
+// PTX `.relu`: clamp negative values (including -0.0) to +0.0 while preserving NaN.
+static inline half ptx_relu_f16(half x) { return (!metal::isnan(x) && !(x > half(0.0h))) ? half(0.0h) : x; }
+static inline half2 ptx_relu_f16x2(half2 x) { return half2(ptx_relu_f16(x.x), ptx_relu_f16(x.y)); }
+static inline float ptx_relu_f32(float x) { return (!metal::isnan(x) && !(x > 0.0f)) ? 0.0f : x; }
+
+// Exact directed binary32 add/sub/mul (mode: 0=rz, 1=rm, 2=rp) using Dekker TwoSum and FMA.
+static inline float ptx_f32_overflow_dir(bool neg, uint32_t mode) {
+    float maxf = as_type<float>(neg ? 0xff7fffffu : 0x7f7fffffu);
+    float inff = as_type<float>(neg ? 0xff800000u : 0x7f800000u);
+    if (mode == 0u) return maxf;
+    if (mode == 1u) return neg ? inff : maxf;
+    return neg ? maxf : inff;
+}
+
+static inline float ptx_f32_step_dir(float s, float err, uint32_t mode) {
+    if (err == 0.0f) return s;
+    uint32_t sb = as_type<uint32_t>(s);
+    bool neg = (sb >> 31u) != 0u;
+    if (err > 0.0f) {
+        if (mode == 0u) { if (neg) sb -= 1u; }
+        else if (mode == 2u) { sb = neg ? (sb - 1u) : (sb + 1u); }
+    } else {
+        if (mode == 0u) { if (!neg) sb -= 1u; }
+        else if (mode == 1u) { sb = neg ? (sb + 1u) : (sb - 1u); }
+    }
+    return as_type<float>(sb);
+}
+
+static inline float ptx_f32_add_dir(float a, float b, uint32_t mode) {
+    if (!metal::isfinite(a) || !metal::isfinite(b)) return a + b;
+    float s = a + b;
+    if (!metal::isfinite(s)) return ptx_f32_overflow_dir((as_type<uint32_t>(s) >> 31u) != 0u, mode);
+    if (s == 0.0f) {
+        if (a == 0.0f && b == 0.0f && as_type<uint32_t>(a) == as_type<uint32_t>(b)) return a;
+        return (mode == 1u) ? -0.0f : 0.0f;
+    }
+    if (metal::fabs(a) < metal::fabs(b)) { float t = a; a = b; b = t; }
+    float err = b - (s - a);
+    return ptx_f32_step_dir(s, err, mode);
+}
+
+static inline float ptx_f32_sub_dir(float a, float b, uint32_t mode) {
+    return ptx_f32_add_dir(a, as_type<float>(as_type<uint32_t>(b) ^ 0x80000000u), mode);
+}
+
+static inline float ptx_f32_mul_dir(float a, float b, uint32_t mode) {
+    float s = a * b;
+    if (!metal::isfinite(a) || !metal::isfinite(b)) return s;
+    bool neg = ((as_type<uint32_t>(a) ^ as_type<uint32_t>(b)) >> 31u) != 0u;
+    if (a == 0.0f || b == 0.0f) return neg ? -0.0f : 0.0f;
+    if (!metal::isfinite(s)) return ptx_f32_overflow_dir(neg, mode);
+    if (s == 0.0f) {
+        if (mode == 1u && neg) return as_type<float>(0x80000001u);
+        if (mode == 2u && !neg) return as_type<float>(0x00000001u);
+        return neg ? -0.0f : 0.0f;
+    }
+    float err = (metal::fabs(s) < 0x1p-80f)
+        ? metal::fma(a * 0x1p48f, b * 0x1p48f, -(s * 0x1p96f))
+        : metal::fma(a, b, -s);
+    return ptx_f32_step_dir(s, err, mode);
+}
+
+// Directed binary32 -> binary16 conversion (mode: 0=rz, 1=rm, 2=rp).
+static inline half ptx_f32_to_f16_dir(float x, uint32_t mode) {
+    if (metal::isnan(x)) return half(x);
+    half h = half(x);
+    float f = float(h);
+    if (f == x) return h;
+    bool neg = (as_type<uint32_t>(x) >> 31u) != 0u;
+    uint16_t hb = as_type<uint16_t>(h);
+    if ((hb & 0x7fffu) == 0u) hb = neg ? uint16_t(0x8000u) : uint16_t(0u);
+    if (mode == 0u) {
+        if (neg ? (f < x) : (f > x)) hb = uint16_t(hb - 1u);
+    } else if (mode == 1u) {
+        if (f > x) hb = neg ? uint16_t(hb + 1u) : uint16_t(hb - 1u);
+    } else {
+        if (f < x) hb = neg ? uint16_t(hb - 1u) : uint16_t(hb + 1u);
+    }
+    return as_type<half>(hb);
+}
+
+static inline uint32_t ptx_shfl_down(uint32_t a, uint32_t b, uint32_t c, uint lane, thread bool& pval) {
+    uint bval = b & 0x1fu;
+    uint cval = c & 0x1fu;
+    uint segmask = (c >> 8u) & 0x1fu;
+    uint maxlane = (lane & segmask) | (cval & ~segmask);
+    uint j = lane + bval;
+    pval = (j <= maxlane);
+    uint32_t v = simd_shuffle(a, metal::min(j, 31u));
+    return pval ? v : a;
+}
+
+static inline uint32_t ptx_shfl_up(uint32_t a, uint32_t b, uint32_t c, uint lane, thread bool& pval) {
+    uint bval = b & 0x1fu;
+    uint cval = c & 0x1fu;
+    uint segmask = (c >> 8u) & 0x1fu;
+    uint maxlane = (lane & segmask) | (cval & ~segmask);
+    int j = int(lane) - int(bval);
+    pval = (j >= int(maxlane));
+    uint32_t v = simd_shuffle(a, uint(metal::max(j, 0)));
+    return pval ? v : a;
+}
+
+static inline uint32_t ptx_shfl_bfly(uint32_t a, uint32_t b, uint32_t c, uint lane, thread bool& pval) {
+    uint bval = b & 0x1fu;
+    uint cval = c & 0x1fu;
+    uint segmask = (c >> 8u) & 0x1fu;
+    uint maxlane = (lane & segmask) | (cval & ~segmask);
+    uint j = lane ^ bval;
+    pval = (j <= maxlane);
+    uint32_t v = simd_shuffle(a, j & 0x1fu);
+    return pval ? v : a;
+}
+
+static inline uint32_t ptx_shfl_idx(uint32_t a, uint32_t b, uint32_t c, uint lane, thread bool& pval) {
+    uint bval = b & 0x1fu;
+    uint cval = c & 0x1fu;
+    uint segmask = (c >> 8u) & 0x1fu;
+    uint minlane = lane & segmask;
+    uint maxlane = minlane | (cval & ~segmask);
+    uint j = minlane | (bval & ~segmask);
+    pval = (j <= maxlane);
+    uint32_t v = simd_shuffle(a, j & 0x1fu);
+    return pval ? v : a;
+}
+
+static inline uint32_t ptx_ldmatrix_m8n8(threadgroup const uchar* smem, uint32_t addr, uint lane, uint m) {
+    uint g = lane >> 2u;
+    uint t = lane & 3u;
+    uint32_t row_addr = simd_shuffle(addr, m * 8u + g);
+    return *(threadgroup const uint32_t*)(smem + row_addr + t * 4u);
+}
+
+static inline uint32_t ptx_ldmatrix_m8n8_trans(threadgroup const uchar* smem, uint32_t addr, uint lane, uint m) {
+    uint g = lane >> 2u;
+    uint t = lane & 3u;
+    uint32_t r0 = simd_shuffle(addr, m * 8u + t * 2u);
+    uint32_t r1 = simd_shuffle(addr, m * 8u + t * 2u + 1u);
+    uint16_t lo = *(threadgroup const uint16_t*)(smem + r0 + g * 2u);
+    uint16_t hi = *(threadgroup const uint16_t*)(smem + r1 + g * 2u);
+    return uint32_t(lo) | (uint32_t(hi) << 16u);
+}
+
+// Apple GPU 32-lane simdgroup_half8x8 thread_elements() layout maps each lane
+// to an aligned pair (r, c), (r, c+1) with:
+//   r = ((lane >> 2) & 4) | ((lane >> 1) & 3)
+//   c = ((lane >> 1) & 4) | ((lane & 1) << 1)
+// whereas PTX mma.m16n8k{8,16} row-major 8x8 tiles place (r, c..c+1) at r*4 + c/2.
+static inline metal::simdgroup_half8x8 ptx_sg_from_row(uint32_t v, uint from_ptx) {
+    metal::simdgroup_half8x8 m;
+    half2 h = as_type<half2>(simd_shuffle(v, from_ptx));
+    m.thread_elements()[0] = h.x;
+    m.thread_elements()[1] = h.y;
+    return m;
+}
+
+static inline metal::simdgroup_half8x8 ptx_sg_from_col(uint32_t v, uint lane) {
+    uint r = ((lane >> 2u) & 4u) | ((lane >> 1u) & 3u);
+    uint c = ((lane >> 1u) & 4u) | ((lane & 1u) << 1u);
+    uint l0 = (c << 2u) | (r >> 1u);
+    half2 h0 = as_type<half2>(simd_shuffle(v, l0));
+    half2 h1 = as_type<half2>(simd_shuffle(v, l0 | 4u));
+    bool odd = (r & 1u) != 0u;
+    metal::simdgroup_half8x8 m;
+    m.thread_elements()[0] = odd ? h0.y : h0.x;
+    m.thread_elements()[1] = odd ? h1.y : h1.x;
+    return m;
+}
+
+static inline metal::simdgroup_float8x8 ptx_sgf_from_row(uint32_t v, uint from_ptx) {
+    metal::simdgroup_float8x8 m;
+    half2 h = as_type<half2>(simd_shuffle(v, from_ptx));
+    m.thread_elements()[0] = float(h.x);
+    m.thread_elements()[1] = float(h.y);
+    return m;
+}
+
+static inline uint32_t ptx_sgf_to_row(metal::simdgroup_float8x8 m, uint to_ptx) {
+    half2 h = half2(half(m.thread_elements()[0]), half(m.thread_elements()[1]));
+    return simd_shuffle(as_type<uint32_t>(h), to_ptx);
+}
+
+// Accumulate in `simdgroup_float8x8` (f16 * f16 + f32 -> f32) and round once to
+// FP16 on return. Apple's `simdgroup_half8x8` overflows intermediate partial sums
+// above 65504 to Inf (and breaks K=16 across two rounded K=8 steps), whereas
+// NVIDIA Tensor Core HMMA and MPP matmul2d accumulate with wider
+// internal precision and dynamic range across the dot product.
+static PTX_MMA_ATTR uint2 ptx_mma_m16n8k16_f16(
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1,
+    uint32_t c0, uint32_t c1,
+    uint lane
+) {
+    uint from_ptx = (lane & 0x11u) | ((lane & 0x06u) << 1u) | ((lane & 0x08u) >> 2u);
+    uint to_ptx   = (lane & 0x11u) | ((lane & 0x0cu) >> 1u) | ((lane & 0x02u) << 2u);
+    metal::simdgroup_half8x8 ma0 = ptx_sg_from_row(a0, from_ptx);
+    metal::simdgroup_half8x8 ma1 = ptx_sg_from_row(a1, from_ptx);
+    metal::simdgroup_half8x8 ma2 = ptx_sg_from_row(a2, from_ptx);
+    metal::simdgroup_half8x8 ma3 = ptx_sg_from_row(a3, from_ptx);
+    metal::simdgroup_half8x8 mb0 = ptx_sg_from_col(b0, lane);
+    metal::simdgroup_half8x8 mb1 = ptx_sg_from_col(b1, lane);
+    metal::simdgroup_float8x8 md0 = ptx_sgf_from_row(c0, from_ptx);
+    metal::simdgroup_float8x8 md1 = ptx_sgf_from_row(c1, from_ptx);
+    metal::simdgroup_multiply_accumulate(md0, ma0, mb0, md0);
+    metal::simdgroup_multiply_accumulate(md0, ma2, mb1, md0);
+    metal::simdgroup_multiply_accumulate(md1, ma1, mb0, md1);
+    metal::simdgroup_multiply_accumulate(md1, ma3, mb1, md1);
+    return uint2(ptx_sgf_to_row(md0, to_ptx), ptx_sgf_to_row(md1, to_ptx));
+}
+
+static PTX_MMA_ATTR uint2 ptx_mma_m16n8k8_f16(
+    uint32_t a0, uint32_t a1,
+    uint32_t b0,
+    uint32_t c0, uint32_t c1,
+    uint lane
+) {
+    uint from_ptx = (lane & 0x11u) | ((lane & 0x06u) << 1u) | ((lane & 0x08u) >> 2u);
+    uint to_ptx   = (lane & 0x11u) | ((lane & 0x0cu) >> 1u) | ((lane & 0x02u) << 2u);
+    metal::simdgroup_half8x8 ma0 = ptx_sg_from_row(a0, from_ptx);
+    metal::simdgroup_half8x8 ma1 = ptx_sg_from_row(a1, from_ptx);
+    metal::simdgroup_half8x8 mb0 = ptx_sg_from_col(b0, lane);
+    metal::simdgroup_float8x8 md0 = ptx_sgf_from_row(c0, from_ptx);
+    metal::simdgroup_float8x8 md1 = ptx_sgf_from_row(c1, from_ptx);
+    metal::simdgroup_multiply_accumulate(md0, ma0, mb0, md0);
+    metal::simdgroup_multiply_accumulate(md1, ma1, mb0, md1);
+    return uint2(ptx_sgf_to_row(md0, to_ptx), ptx_sgf_to_row(md1, to_ptx));
+}
+
+static inline float4 ptx_tex_base_2d(constant CudaObjTable& objs, uint64_t h, int32_t x, int32_t y) {
+    uint32_t idx = uint32_t(h);
+    if (idx == 0u || idx >= objs.tex_cap) return float4(0.0f);
+    device const CudaTexSlot& s = objs.tex[idx];
+    if (s.valid == 0u) return float4(0.0f);
+    int32_t w = int32_t(s.tex.get_width());
+    int32_t hh = int32_t(s.tex.get_height());
+    if (x < 0 || y < 0 || x >= w || y >= hh) return float4(0.0f);
+    return s.tex.read(uint2(uint32_t(x), uint32_t(y)), 0);
+}
+
+static inline float4 ptx_tex_level_2d(constant CudaObjTable& objs, uint64_t h, float u, float v, float lod) {
+    uint32_t idx = uint32_t(h);
+    if (idx == 0u || idx >= objs.tex_cap) return float4(0.0f);
+    device const CudaTexSlot& s = objs.tex[idx];
+    if (s.valid == 0u) return float4(0.0f);
+    return s.tex.sample(s.smp, float2(u, v), level(lod));
+}
+
+static inline uint4 ptx_tex_base_u32_2d(constant CudaObjTable& objs, uint64_t h, int32_t x, int32_t y) {
+    uint32_t idx = uint32_t(h);
+    if (idx == 0u || idx >= objs.tex_cap) return uint4(0u);
+    device const CudaTexSlot& s = objs.tex[idx];
+    if (s.valid == 0u) return uint4(0u);
+    int32_t w = int32_t(s.utex.get_width());
+    int32_t hh = int32_t(s.utex.get_height());
+    if (x < 0 || y < 0 || x >= w || y >= hh) return uint4(0u);
+    return s.utex.read(uint2(uint32_t(x), uint32_t(y)), 0);
+}
+
+static inline uint4 ptx_tex_level_u32_2d(constant CudaObjTable& objs, uint64_t h, float u, float v, float lod) {
+    uint32_t idx = uint32_t(h);
+    if (idx == 0u || idx >= objs.tex_cap) return uint4(0u);
+    device const CudaTexSlot& s = objs.tex[idx];
+    if (s.valid == 0u) return uint4(0u);
+    return s.utex.sample(s.smp, float2(u, v), level(lod));
+}
+
+static inline bool ptx_is_int_dxgi_fmt(uint32_t fmt) {
+    return fmt == 42u || fmt == 43u || fmt == 57u || fmt == 59u || fmt == 62u || fmt == 64u
+        || fmt == 17u || fmt == 18u || fmt == 36u || fmt == 38u || fmt == 50u || fmt == 52u
+        || fmt == 12u || fmt == 14u || fmt == 30u || fmt == 32u || fmt == 25u || fmt == 3u || fmt == 4u;
+}
+
+static inline float4 ptx_suld_2d(constant CudaObjTable& objs, uint64_t h, int32_t x, int32_t y, bool clamp) {
+    uint32_t idx = uint32_t(h);
+    if (idx == 0u || idx >= objs.surf_cap) return float4(0.0f);
+    device const CudaSurfSlot& s = objs.surf[idx];
+    if (s.valid == 0u) return float4(0.0f);
+    int32_t w = int32_t(s.rw.get_width());
+    int32_t hh = int32_t(s.rw.get_height());
+    if (w <= 0 || hh <= 0) return float4(0.0f);
+    if (x < 0 || y < 0 || x >= w || y >= hh) {
+        if (!clamp) return float4(0.0f);
+        x = metal::clamp(x, 0, w - 1);
+        y = metal::clamp(y, 0, hh - 1);
+    }
+    return s.rw.read(uint2(x, y));
+}
+
+static inline bool ptx_sust_2d(constant CudaObjTable& objs, uint64_t h, int32_t x, int32_t y, float4 val, bool clamp) {
+    uint32_t idx = uint32_t(h);
+    if (idx == 0u || idx >= objs.surf_cap) return true;
+    device const CudaSurfSlot& s = objs.surf[idx];
+    if (s.valid == 0u) return true;
+    bool is_int = ptx_is_int_dxgi_fmt(s.fmt);
+    uint32_t w = is_int ? s.urw.get_width() : s.rw.get_width();
+    uint32_t hh = is_int ? s.urw.get_height() : s.rw.get_height();
+    if (w == 0u || hh == 0u) return false;
+    if (x < 0 || y < 0 || uint32_t(x) >= w || uint32_t(y) >= hh) {
+        if (!clamp) return false;
+        x = metal::clamp(x, 0, int32_t(w) - 1);
+        y = metal::clamp(y, 0, int32_t(hh) - 1);
+    }
+    if (is_int) {
+        s.urw.write(as_type<uint4>(val), uint2(x, y));
+    } else {
+        s.rw.write(val, uint2(x, y));
+    }
+    return true;
+}
+
+static inline float ptx_uf11_to_f32(uint32_t v) {
+    uint32_t e = (v >> 6u) & 0x1fu;
+    uint32_t m = v & 0x3fu;
+    if (e == 0u) return m == 0u ? 0.0f : (float(m) * (1.0f / 1048576.0f));
+    if (e == 31u) return as_type<float>(0x7f800000u | (m << 17u));
+    return as_type<float>(((e + 112u) << 23u) | (m << 17u));
+}
+
+static inline float ptx_uf10_to_f32(uint32_t v) {
+    uint32_t e = (v >> 5u) & 0x1fu;
+    uint32_t m = v & 0x1fu;
+    if (e == 0u) return m == 0u ? 0.0f : (float(m) * (1.0f / 524288.0f));
+    if (e == 31u) return as_type<float>(0x7f800000u | (m << 18u));
+    return as_type<float>(((e + 112u) << 23u) | (m << 18u));
+}
+
+static inline bool ptx_sust_b32_2d(constant CudaObjTable& objs, uint64_t h, int32_t bx, int32_t y, uint32_t bits) {
+    uint32_t idx = uint32_t(h);
+    if (idx == 0u || idx >= objs.surf_cap) return true;
+    device const CudaSurfSlot& s = objs.surf[idx];
+    if (s.valid == 0u) return true;
+    bool is_int = ptx_is_int_dxgi_fmt(s.fmt);
+    uint32_t w = is_int ? s.urw.get_width() : s.rw.get_width();
+    uint32_t hh = is_int ? s.urw.get_height() : s.rw.get_height();
+    if (bx < 0 || y < 0 || uint32_t(y) >= hh) return false;
+    // Sub-32-bit texel formats receive packed adjacent texels from a 32-bit sust.b.2d.b32.
+    switch (s.fmt) {
+        case 54u: { // DXGI_FORMAT_R16_FLOAT (2 B/texel)
+            uint32_t tx = uint32_t(bx) >> 1u;
+            half2 hv = as_type<half2>(bits);
+            if (tx < w) s.rw.write(float4(float(hv.x), 0.0f, 0.0f, 1.0f), uint2(tx, y));
+            if (tx + 1u < w) s.rw.write(float4(float(hv.y), 0.0f, 0.0f, 1.0f), uint2(tx + 1u, y));
+            return tx + 1u < w;
+        }
+        case 56u: { // DXGI_FORMAT_R16_UNORM (2 B/texel)
+            uint32_t tx = uint32_t(bx) >> 1u;
+            if (tx < w) s.rw.write(float4(float(bits & 0xffffu) * (1.0f / 65535.0f), 0.0f, 0.0f, 1.0f), uint2(tx, y));
+            if (tx + 1u < w) s.rw.write(float4(float(bits >> 16u) * (1.0f / 65535.0f), 0.0f, 0.0f, 1.0f), uint2(tx + 1u, y));
+            return tx + 1u < w;
+        }
+        case 58u: { // DXGI_FORMAT_R16_SNORM (2 B/texel)
+            uint32_t tx = uint32_t(bx) >> 1u;
+            if (tx < w) s.rw.write(float4(metal::clamp(float(int16_t(bits & 0xffffu)) / 32767.0f, -1.0f, 1.0f), 0.0f, 0.0f, 1.0f), uint2(tx, y));
+            if (tx + 1u < w) s.rw.write(float4(metal::clamp(float(int16_t(bits >> 16u)) / 32767.0f, -1.0f, 1.0f), 0.0f, 0.0f, 1.0f), uint2(tx + 1u, y));
+            return tx + 1u < w;
+        }
+        case 49u: { // DXGI_FORMAT_R8G8_UNORM (2 B/texel)
+            uint32_t tx = uint32_t(bx) >> 1u;
+            if (tx < w) s.rw.write(float4(float(bits & 0xffu) * (1.0f / 255.0f), float((bits >> 8u) & 0xffu) * (1.0f / 255.0f), 0.0f, 1.0f), uint2(tx, y));
+            if (tx + 1u < w) s.rw.write(float4(float((bits >> 16u) & 0xffu) * (1.0f / 255.0f), float((bits >> 24u) & 0xffu) * (1.0f / 255.0f), 0.0f, 1.0f), uint2(tx + 1u, y));
+            return tx + 1u < w;
+        }
+        case 61u: { // DXGI_FORMAT_R8_UNORM (1 B/texel)
+            uint32_t tx = uint32_t(bx);
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                if (tx + k < w) s.rw.write(float4(float((bits >> (k * 8u)) & 0xffu) * (1.0f / 255.0f), 0.0f, 0.0f, 1.0f), uint2(tx + k, y));
+            }
+            return tx + 3u < w;
+        }
+        default: break;
+    }
+    uint32_t x = uint32_t(bx) >> 2u;
+    if (x >= w) return false;
+    float4 val;
+    switch (s.fmt) {
+        case 34u: { // DXGI_FORMAT_R16G16_FLOAT
+            half2 hv = as_type<half2>(bits);
+            val = float4(float(hv.x), float(hv.y), 0.0f, 1.0f);
+        } break;
+        case 26u: { // DXGI_FORMAT_R11G11B10_FLOAT
+            val = float4(ptx_uf11_to_f32(bits & 0x7ffu), ptx_uf11_to_f32((bits >> 11u) & 0x7ffu), ptx_uf10_to_f32((bits >> 22u) & 0x3ffu), 1.0f);
+        } break;
+        case 24u: { // DXGI_FORMAT_R10G10B10A2_UNORM
+            val = float4(float(bits & 0x3ffu) / 1023.0f, float((bits >> 10u) & 0x3ffu) / 1023.0f, float((bits >> 20u) & 0x3ffu) / 1023.0f, float((bits >> 30u) & 3u) / 3.0f);
+        } break;
+        case 28u: case 29u: case 27u: { // R8G8B8A8_UNORM / SRGB
+            val = float4(float(bits & 0xffu), float((bits >> 8u) & 0xffu), float((bits >> 16u) & 0xffu), float((bits >> 24u) & 0xffu)) * (1.0f / 255.0f);
+        } break;
+        case 87u: case 91u: case 90u: { // B8G8R8A8_UNORM / SRGB
+            val = float4(float((bits >> 16u) & 0xffu), float((bits >> 8u) & 0xffu), float(bits & 0xffu), float((bits >> 24u) & 0xffu)) * (1.0f / 255.0f);
+        } break;
+        case 35u: { // R16G16_UNORM
+            val = float4(float(bits & 0xffffu), float(bits >> 16u), 0.0f, 65535.0f) * (1.0f / 65535.0f);
+        } break;
+        case 37u: { // R16G16_SNORM
+            val = float4(metal::clamp(float(int16_t(bits & 0xffffu)) / 32767.0f, -1.0f, 1.0f), metal::clamp(float(int16_t(bits >> 16u)) / 32767.0f, -1.0f, 1.0f), 0.0f, 1.0f);
+        } break;
+        case 42u: case 43u: { // R32_UINT / SINT
+            s.urw.write(uint4(bits, 0u, 0u, 0u), uint2(x, y));
+            return true;
+        }
+        case 41u: { // R32_FLOAT
+            val = float4(as_type<float>(bits), 0.0f, 0.0f, 1.0f);
+        } break;
+        default: {
+            // Fall back to raw R32_FLOAT when fmt is unset (matches sust.p.2d.b32).
+            val = float4(as_type<float>(bits), 0.0f, 0.0f, 1.0f);
+        } break;
+    }
+    if (is_int) {
+        s.urw.write(as_type<uint4>(val), uint2(x, y));
+    } else {
+        s.rw.write(val, uint2(x, y));
+    }
+    return true;
+}
+
+static inline float4 ptx_tld4_2d(constant CudaObjTable& objs, uint64_t h, float u, float v, uint32_t comp) {
+    uint32_t idx = uint32_t(h);
+    if (idx == 0u || idx >= objs.tex_cap) return float4(0.0f);
+    device const CudaTexSlot& s = objs.tex[idx];
+    if (s.valid == 0u) return float4(0.0f);
+    switch (comp) {
+        case 0u: return s.tex.gather(s.smp, float2(u, v), int2(0), metal::component::x);
+        case 1u: return s.tex.gather(s.smp, float2(u, v), int2(0), metal::component::y);
+        case 2u: return s.tex.gather(s.smp, float2(u, v), int2(0), metal::component::z);
+        default: return s.tex.gather(s.smp, float2(u, v), int2(0), metal::component::w);
+    }
+}
+
+static inline float ptx_atomic_add_f32_tg(threadgroup metal::atomic_uint* addr, float v) {
+    uint32_t old = metal::atomic_load_explicit(addr, metal::memory_order_relaxed);
+    while (true) {
+        uint32_t next = as_type<uint32_t>(as_type<float>(old) + v);
+        if (metal::atomic_compare_exchange_weak_explicit(addr, &old, next, metal::memory_order_relaxed, metal::memory_order_relaxed)) {
+            return as_type<float>(old);
+        }
+    }
+}
+
+static inline float ptx_atomic_add_f32_dev(device metal::atomic_uint* addr, float v) {
+    uint32_t old = metal::atomic_load_explicit(addr, metal::memory_order_relaxed);
+    while (true) {
+        uint32_t next = as_type<uint32_t>(as_type<float>(old) + v);
+        if (metal::atomic_compare_exchange_weak_explicit(addr, &old, next, metal::memory_order_relaxed, metal::memory_order_relaxed)) {
+            return as_type<float>(old);
+        }
+    }
+}
+
+static inline bool ptx_atomic_minmax64_take(uint64_t val, uint64_t old, bool is_signed, bool is_max) {
+    return is_signed
+        ? (is_max ? (int64_t(val) > int64_t(old)) : (int64_t(val) < int64_t(old)))
+        : (is_max ? (val > old) : (val < old));
+}
+
+static inline bool ptx_atomic_minmax64_hi_loses(uint32_t vh, uint32_t ch, bool is_signed, bool is_max) {
+    return is_signed
+        ? (is_max ? (int32_t(vh) < int32_t(ch)) : (int32_t(vh) > int32_t(ch)))
+        : (is_max ? (vh < ch) : (vh > ch));
+}
+
+// Emulate 64-bit integer atomic min/max (signed/unsigned) via striped 32-bit
+// versioned seqlocks (even = unlocked, odd = locked; Metal lacks signed or
+// value-returning 64-bit atomics). Losing/tied updates exit lock-free via a
+// consistent seqlock snapshot (or a zero-fence high-word check when `need_ret`
+// is false, since writers store `lo` before `hi` under the lock so `hi` always
+// reflects a committed 64-bit value).
+static inline uint64_t ptx_atomic_minmax64_dev(
+    constant CudaObjTable& objs,
+    uint64_t addr,
+    uint64_t val,
+    bool is_signed,
+    bool is_max,
+    bool need_ret,
+    uint lane)
+{
+    device metal::atomic_uint* lo = (device metal::atomic_uint*)(uintptr_t)addr;
+    device metal::atomic_uint* hi = lo + 1;
+    uint32_t vh = uint32_t(val >> 32u);
+    if (!need_ret
+        && ptx_atomic_minmax64_hi_loses(
+            vh, metal::atomic_load_explicit(hi, metal::memory_order_relaxed), is_signed, is_max))
+    {
+        return 0ull;
+    }
+    uint32_t idx = uint32_t((addr >> 3u) ^ (addr >> 21u)) & objs.atom_lock_mask;
+    device metal::atomic_uint* lock = objs.atom_locks + idx;
+    uint32_t v0 = metal::atomic_load_explicit(lock, metal::memory_order_relaxed);
+    if ((v0 & 1u) == 0u) {
+        metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
+        uint32_t l = metal::atomic_load_explicit(lo, metal::memory_order_relaxed);
+        uint32_t u = metal::atomic_load_explicit(hi, metal::memory_order_relaxed);
+        metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
+        if (metal::atomic_load_explicit(lock, metal::memory_order_relaxed) == v0) {
+            uint64_t snap = uint64_t(l) | (uint64_t(u) << 32u);
+            if (!ptx_atomic_minmax64_take(val, snap, is_signed, is_max)) {
+                return snap;
+            }
+        }
+    }
+    uint64_t old = 0ull;
+    bool done = false;
+    while (!done) {
+        // Serialize acquisition to one active unfinished lane per SIMDgroup so
+        // SIMT lockstep never starves the lock holder on divergent reconvergence.
+        uint32_t mask = uint32_t(metal::simd_vote::vote_t(metal::simd_ballot(true)));
+        if (lane == metal::ctz(mask)) {
+            if (!need_ret
+                && ptx_atomic_minmax64_hi_loses(
+                    vh, metal::atomic_load_explicit(hi, metal::memory_order_relaxed), is_signed, is_max))
+            {
+                done = true;
+            } else {
+                uint32_t v = metal::atomic_load_explicit(lock, metal::memory_order_relaxed);
+                if ((v & 1u) == 0u
+                    && metal::atomic_compare_exchange_weak_explicit(
+                        lock, &v, v + 1u,
+                        metal::memory_order_relaxed, metal::memory_order_relaxed))
+                {
+                    metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
+                    uint32_t l = metal::atomic_load_explicit(lo, metal::memory_order_relaxed);
+                    uint32_t u = metal::atomic_load_explicit(hi, metal::memory_order_relaxed);
+                    old = uint64_t(l) | (uint64_t(u) << 32u);
+                    if (ptx_atomic_minmax64_take(val, old, is_signed, is_max)) {
+                        metal::atomic_store_explicit(lo, uint32_t(val), metal::memory_order_relaxed);
+                        metal::atomic_store_explicit(hi, uint32_t(val >> 32u), metal::memory_order_relaxed);
+                    }
+                    metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
+                    metal::atomic_store_explicit(lock, v + 2u, metal::memory_order_relaxed);
+                    done = true;
+                }
+            }
+        }
+    }
+    return old;
+}
+
+// Emulate 64-bit integer atomic add returning the previous value via the same
+// striped 32-bit versioned seqlock table as `ptx_atomic_minmax64_dev`.
+static inline uint64_t ptx_atomic_add64_dev(
+    constant CudaObjTable& objs,
+    uint64_t addr,
+    uint64_t val,
+    uint lane)
+{
+    uint32_t idx = uint32_t((addr >> 3u) ^ (addr >> 21u)) & objs.atom_lock_mask;
+    device metal::atomic_uint* lock = objs.atom_locks + idx;
+    device metal::atomic_uint* lo = (device metal::atomic_uint*)(uintptr_t)addr;
+    device metal::atomic_uint* hi = lo + 1;
+    uint64_t old = 0ull;
+    bool done = false;
+    while (!done) {
+        uint32_t mask = uint32_t(metal::simd_vote::vote_t(metal::simd_ballot(true)));
+        if (lane == metal::ctz(mask)) {
+            uint32_t v = metal::atomic_load_explicit(lock, metal::memory_order_relaxed);
+            if ((v & 1u) == 0u
+                && metal::atomic_compare_exchange_weak_explicit(
+                    lock, &v, v + 1u,
+                    metal::memory_order_relaxed, metal::memory_order_relaxed))
+            {
+                metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
+                uint32_t l = metal::atomic_load_explicit(lo, metal::memory_order_relaxed);
+                uint32_t u = metal::atomic_load_explicit(hi, metal::memory_order_relaxed);
+                old = uint64_t(l) | (uint64_t(u) << 32u);
+                uint64_t next = old + val;
+                metal::atomic_store_explicit(lo, uint32_t(next), metal::memory_order_relaxed);
+                metal::atomic_store_explicit(hi, uint32_t(next >> 32u), metal::memory_order_relaxed);
+                metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
+                metal::atomic_store_explicit(lock, v + 2u, metal::memory_order_relaxed);
+                done = true;
+            }
+        }
+    }
+    return old;
+}
+
+static inline uint32_t ptx_prmt_b32(uint32_t a, uint32_t b, uint32_t sel, uint32_t mode) {
+    uint32_t out = 0u;
+    if (mode == 0u) {
+        uint64_t ab = uint64_t(a) | (uint64_t(b) << 32u);
+        for (uint i = 0u; i < 4u; ++i) {
+            uint32_t s = (sel >> (i * 4u)) & 0xfu;
+            uint32_t byte = uint32_t((ab >> ((s & 7u) * 8u)) & 0xffu);
+            if ((s & 8u) != 0u) byte = ((byte & 0x80u) != 0u) ? 0xffu : 0u;
+            out |= byte << (i * 8u);
+        }
+        return out;
+    }
+    uint32_t m = sel & 3u;
+    for (uint i = 0u; i < 4u; ++i) {
+        uint32_t idx = i;
+        if (mode == 1u) idx = m + i;                         // f4e
+        else if (mode == 2u) idx = (m - i) & 7u;             // b4e
+        else if (mode == 3u) idx = m;                        // rc8
+        else if (mode == 4u) idx = (i < m) ? m : i;          // ecl
+        else if (mode == 5u) idx = (i > m) ? m : i;          // ecr
+        else if (mode == 6u) idx = ((m & 1u) != 0u) ? (2u + (i & 1u)) : (i & 1u); // rc16
+        uint32_t byte = (idx < 4u) ? ((a >> (idx * 8u)) & 0xffu) : ((b >> ((idx - 4u) * 8u)) & 0xffu);
+        out |= byte << (i * 8u);
+    }
+    return out;
+}
+
+static inline uint32_t ptx_dp2a(uint32_t a, uint32_t b, uint32_t c, bool hi, bool a_sig, bool b_sig) {
+    int32_t a0 = a_sig ? int32_t(int16_t(a & 0xffffu)) : int32_t(a & 0xffffu);
+    int32_t a1 = a_sig ? int32_t(int16_t(a >> 16u)) : int32_t(a >> 16u);
+    uint32_t bs = hi ? (b >> 16u) : b;
+    int32_t b0 = b_sig ? int32_t(int8_t(bs & 0xffu)) : int32_t(bs & 0xffu);
+    int32_t b1 = b_sig ? int32_t(int8_t((bs >> 8u) & 0xffu)) : int32_t((bs >> 8u) & 0xffu);
+    return uint32_t(a0 * b0 + a1 * b1 + int32_t(c));
+}
+
+static inline uint32_t ptx_dp4a(uint32_t a, uint32_t b, uint32_t c, bool a_sig, bool b_sig) {
+    int32_t acc = int32_t(c);
+    for (uint i = 0u; i < 4u; ++i) {
+        uint32_t ab = (a >> (i * 8u)) & 0xffu;
+        uint32_t bb = (b >> (i * 8u)) & 0xffu;
+        int32_t av = a_sig ? int32_t(int8_t(ab)) : int32_t(ab);
+        int32_t bv = b_sig ? int32_t(int8_t(bb)) : int32_t(bb);
+        acc += av * bv;
+    }
+    return uint32_t(acc);
+}
+
+static inline uint32_t ptx_movmatrix_m8n8_trans(uint32_t a, uint lane) {
+    uint g = lane >> 2u;
+    uint t = lane & 3u;
+    uint l0 = (t * 2u) * 4u + (g >> 1u);
+    uint l1 = (t * 2u + 1u) * 4u + (g >> 1u);
+    uint32_t v0 = simd_shuffle(a, l0);
+    uint32_t v1 = simd_shuffle(a, l1);
+    bool odd = (g & 1u) != 0u;
+    uint32_t lo = odd ? (v0 >> 16u) : (v0 & 0xffffu);
+    uint32_t hi = odd ? (v1 >> 16u) : (v1 & 0xffffu);
+    return lo | (hi << 16u);
+}
+
+static inline uint16_t ptx_e4m3_to_f16_bits(uint8_t x) {
+    uint16_t s = uint16_t(x & 0x80u) << 8u;
+    uint32_t e = (x >> 3u) & 0xfu;
+    uint32_t m = x & 0x7u;
+    if (e == 0xfu && m == 0x7u) return s | 0x7e00u;
+    if (e == 0u) {
+        if (m == 0u) return s;
+        uint32_t lz = metal::clz(m) - 29u;
+        uint32_t nm = (m << (lz + 1u)) & 0x7u;
+        uint32_t ne = 8u - lz;
+        return s | uint16_t((ne << 10u) | (nm << 7u));
+    }
+    return s | uint16_t(((e + 8u) << 10u) | (m << 7u));
+}
+
+static inline uint32_t ptx_e4m3x2_to_f16x2(uint16_t v) {
+    return uint32_t(ptx_e4m3_to_f16_bits(uint8_t(v & 0xffu)))
+        | (uint32_t(ptx_e4m3_to_f16_bits(uint8_t(v >> 8u))) << 16u);
+}
+
+static inline uint32_t ptx_rshift_rne(uint32_t val, uint32_t shift) {
+    if (shift == 0u) return val;
+    if (shift >= 32u) return 0u;
+    uint32_t q = val >> shift;
+    uint32_t rem = val & ((1u << shift) - 1u);
+    uint32_t half_bit = 1u << (shift - 1u);
+    if (rem > half_bit || (rem == half_bit && (q & 1u) != 0u)) q += 1u;
+    return q;
+}
+
+static inline uint8_t ptx_f16_to_e4m3_bits(uint16_t h, bool relu) {
+    uint32_t sign = (h >> 8u) & 0x80u;
+    uint32_t e = (h >> 10u) & 0x1fu;
+    uint32_t m = h & 0x3ffu;
+    if (e == 31u && m != 0u) return uint8_t(sign | 0x7fu);
+    if (relu && sign != 0u) return 0u;
+    if ((h & 0x7fffu) == 0u) return uint8_t(sign);
+    uint32_t code;
+    if (e == 31u) {
+        code = 0x7eu;
+    } else if (e <= 8u) {
+        uint32_t sig = (e == 0u) ? m : (1024u + m);
+        uint32_t sh = (e == 0u) ? 15u : (16u - e);
+        code = metal::min(ptx_rshift_rne(sig, sh), 8u);
+    } else {
+        uint32_t ne = e - 8u;
+        uint32_t nm = ptx_rshift_rne(m, 7u);
+        if (nm == 8u) { nm = 0u; ne += 1u; }
+        code = (ne > 15u || (ne == 15u && nm > 6u)) ? 0x7eu : ((ne << 3u) | nm);
+    }
+    return uint8_t(sign | code);
+}
+
+static inline uint16_t ptx_f16x2_to_e4m3x2(uint32_t v, bool relu) {
+    return uint16_t(ptx_f16_to_e4m3_bits(uint16_t(v & 0xffffu), relu))
+        | (uint16_t(ptx_f16_to_e4m3_bits(uint16_t(v >> 16u), relu)) << 8u);
+}
+
+// Direct binary32 -> E4M3FN (satfinite, RNE) without intermediate half rounding.
+static inline uint8_t ptx_f32_to_e4m3_bits(uint32_t f, bool relu) {
+    uint32_t sign = (f >> 24u) & 0x80u;
+    uint32_t e = (f >> 23u) & 0xffu;
+    uint32_t m = f & 0x7fffffu;
+    if (e == 255u && m != 0u) return uint8_t(sign | 0x7fu);
+    if (relu && sign != 0u) return 0u;
+    if ((f & 0x7fffffffu) == 0u) return uint8_t(sign);
+    uint32_t code;
+    if (e == 255u) {
+        code = 0x7eu;
+    } else if (e <= 116u) {
+        code = 0u;
+    } else if (e <= 120u) {
+        code = metal::min(ptx_rshift_rne(0x800000u + m, 141u - e), 8u);
+    } else {
+        uint32_t ne = e - 120u;
+        uint32_t nm = ptx_rshift_rne(m, 20u);
+        if (nm == 8u) { nm = 0u; ne += 1u; }
+        code = (ne > 15u || (ne == 15u && nm > 6u)) ? 0x7eu : ((ne << 3u) | nm);
+    }
+    return uint8_t(sign | code);
+}
+
+static inline uint16_t ptx_f32x2_to_e4m3x2(float a, float b, bool relu) {
+    return uint16_t(ptx_f32_to_e4m3_bits(as_type<uint32_t>(b), relu))
+        | (uint16_t(ptx_f32_to_e4m3_bits(as_type<uint32_t>(a), relu)) << 8u);
+}
+
+static inline uint2 ptx_e4m3_k16_repack(uint32_t v, uint lane) {
+    uint g = lane >> 2u;
+    uint t = lane & 3u;
+    uint32_t v_lo = simd_shuffle(v, g * 4u + (t >> 1u));
+    uint32_t v_hi = simd_shuffle(v, g * 4u + (t >> 1u) + 2u);
+    bool odd = (t & 1u) != 0u;
+    uint16_t p0 = odd ? uint16_t(v_lo >> 16u) : uint16_t(v_lo & 0xffffu);
+    uint16_t p1 = odd ? uint16_t(v_hi >> 16u) : uint16_t(v_hi & 0xffffu);
+    return uint2(ptx_e4m3x2_to_f16x2(p0), ptx_e4m3x2_to_f16x2(p1));
+}
+
+static PTX_MMA_ATTR uint2 ptx_mma_e4m3_16n8k32_f16(
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1,
+    uint32_t c0, uint32_t c1,
+    uint lane
+) {
+    uint2 ra0 = ptx_e4m3_k16_repack(a0, lane);
+    uint2 ra1 = ptx_e4m3_k16_repack(a1, lane);
+    uint2 rb0 = ptx_e4m3_k16_repack(b0, lane);
+    uint2 d = ptx_mma_m16n8k16_f16(ra0.x, ra1.x, ra0.y, ra1.y, rb0.x, rb0.y, c0, c1, lane);
+    uint2 ra2 = ptx_e4m3_k16_repack(a2, lane);
+    uint2 ra3 = ptx_e4m3_k16_repack(a3, lane);
+    uint2 rb1 = ptx_e4m3_k16_repack(b1, lane);
+    return ptx_mma_m16n8k16_f16(ra2.x, ra3.x, ra2.y, ra3.y, rb1.x, rb1.y, d.x, d.y, lane);
+}
+
+"#

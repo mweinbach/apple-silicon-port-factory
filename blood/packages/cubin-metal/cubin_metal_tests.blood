@@ -1,0 +1,614 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Unit tests for `cubin_metal`: fatbin v1 parsing, LZ4 decompression,
+/// SASS-only ELF and Zstd rejection, malformed/truncated bounds, PTX lexing/
+/// parsing, lowering parity, NAX MMA fusion, structured CFG emission,
+/// `.func` / SCC trampolines, audit passes, and negative unsupported-op guards.
+namespace cubin_metal
+
+priv fn make_fatbin_member(kind: u16, arch: u32, flags: u32, csz: u32, decsz: u32, payload: [u8]) -> Vec<u8> {
+    let psz = align_up(payload.len(), 8u64)
+    let b = std.bytes.Bytes.with_capacity(64u64 + psz)
+    b.push_u16_le(kind)
+    b.push_u16_le(0u16)
+    b.push_u32_le(64u32)
+    b.push_u64_le(psz)
+    b.push_u32_le(csz)
+    b.push_u32_le(flags)
+    b.push_u32_le(0u32)
+    b.push_u32_le(arch)
+    // bytes 32..56 zero
+    for _ in 0u64..24u64 { b.push_byte(0u8) }
+    b.push_u32_le(decsz)
+    b.push_u32_le(0u32)
+    b.push_bytes(payload)
+    while b.len() < 64u64 + psz {
+        b.push_byte(0u8)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn make_fatbin_container(members: [Vec<u8>]) -> Vec<u8> {
+    let body_len: u64 = 0u64
+    for m in members { body_len += m.len() }
+    let b = std.bytes.Bytes.with_capacity(16u64 + body_len)
+    b.push_u32_le(FATBIN_MAGIC)
+    b.push_u16_le(1u16)
+    b.push_u16_le(16u16)
+    b.push_u64_le(body_len)
+    for m in members { b.push_bytes(m.view_of()) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn make_elf_stub(machine: u16, sm_flag: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    b.push_byte(0x7Fu8)
+    b.push_byte('E')
+    b.push_byte('L')
+    b.push_byte('F')
+    b.push_byte(2u8) // ELFCLASS64
+    b.push_byte(1u8) // ELFDATA2LSB
+    b.push_byte(1u8)
+    b.push_byte(0u8)
+    for _ in 0u64..10u64 { b.push_byte(0u8) }
+    b.push_u16_le(machine)
+    for _ in 0u64..28u64 { b.push_byte(0u8) }
+    b.push_u32_le(sm_flag)
+    for _ in 0u64..12u64 { b.push_byte(0u8) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn encode_lz4_literals_only(src: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let n = src.len()
+    if n < 15u64 {
+        out.push_byte((n << 4u64).to_u8())
+    } else {
+        out.push_byte(0xF0u8)
+        let rem = n - 15u64
+        while rem >= 255u64 {
+            out.push_byte(255u8)
+            rem -= 255u64
+        }
+        out.push_byte(rem.to_u8())
+    }
+    out.push_bytes(src)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn str_with_nul2(s: str) -> Vec<u8> {
+    let v = std.bytes.of_str(s)
+    v.push(0u8)
+    v.push(0u8)
+    v
+}
+
+priv fn assert_err_instr(body_instrs: str) needs { std.test.Asserts } {
+    let ptx = ".version 8.3\n.target sm_89\n.address_size 64\n.visible .entry e() {\n  .reg .pred %p<4>; .reg .b16 %rs<4>; .reg .b32 %r<4>; .reg .s32 %s<4>; .reg .u64 %rd<4>; .reg .s64 %sd<4>; .reg .f32 %f<4>; .reg .f64 %fd<4>;\n  .shared .align 4 .b8 s[16];\n  $body_instrs\n  ret;\n}\n"
+    let r = try translate_entry(ptx, .Some("e"))
+    if r is .Ok(_) {
+        std.r#test.fail_msg("expected translation error for: $body_instrs")
+    }
+}
+
+priv fn kernel_body_after(msl: str, marker: str) -> str {
+    let mb = std.bytes.of_str(msl)
+    let kb = std.bytes.of_str(marker)
+    match find_subslice(mb.view_of(), 0u64, kb.view_of()) {
+        .Some(pos) => slice_utf8(mb.view_of(), pos, mb.len())
+        .None => ""
+    }
+}
+
+test "fatbin extracts plain PTX with trailing NULs and matches entry" {
+    let src = str_with_nul2(".version 8.3\n.target sm_89\n.address_size 64\n.visible .entry foo(.param .u32 a)\n{\nret;\n}\n")
+    let e = select_ptx(src.view_of(), .Some("foo"))?
+    assert e.arch == 89u32
+    assert ptx_contains_entry(e.ptx, "foo")
+    assert !ptx_contains_entry(e.ptx, "fo")
+    assert parse_ptx_version(e.ptx) == .Some("8.3")
+    let miss = try select_ptx(src.view_of(), .Some("bar"))
+    assert miss is .Err(.EntryNotFound { .. })
+}
+
+test "fatbin extracts uncompressed entries and prefers sm_89" {
+    let e120_raw = str_with_nul2(".version 8.7\n.target sm_120\n.visible .entry k() { ret; }")
+    let e80_raw = str_with_nul2(".version 8.0\n.target sm_80\n.visible .entry k() { ret; }")
+    let e89_raw = str_with_nul2(".version 8.3\n.target sm_89\n.visible .entry k() { ret; }")
+    let e120 = make_fatbin_member(1u16, 120u32, 0u32, 0u32, 0u32, e120_raw.view_of())
+    let e80 = make_fatbin_member(1u16, 80u32, 0u32, 0u32, 0u32, e80_raw.view_of())
+    let e89 = make_fatbin_member(1u16, 89u32, 0u32, 0u32, 0u32, e89_raw.view_of())
+    let members: Vec<Vec<u8>> = [move e120, move e80, move e89]
+    let fb = make_fatbin_container(members.view_of())
+
+    let sel = select_ptx(fb.view_of(), .Some("k"))?
+    assert sel.arch == 89u32
+    assert sel.ptx.contains("sm_89")
+    let cc = count_ptx_compressions(fb.view_of())
+    assert cc.uncompressed == 3u64 && cc.lz4 == 0u64 && cc.zstd == 0u64
+    let slices = extract_fatbins(fb.view_of())
+    assert slices.len() == 1u64
+    assert slices[0u64].offset == 0u64
+    assert slices[0u64].len == fb.len()
+
+    // Without sm_89, prefer lowest arch >= 75 over sm_120 and over sm_70.
+    let e70_raw = str_with_nul2(".version 7.0\n.target sm_70\n.visible .entry k() { ret; }")
+    let m120 = make_fatbin_member(1u16, 120u32, 0u32, 0u32, 0u32, e120_raw.view_of())
+    let m70 = make_fatbin_member(1u16, 70u32, 0u32, 0u32, 0u32, e70_raw.view_of())
+    let m80 = make_fatbin_member(1u16, 80u32, 0u32, 0u32, 0u32, e80_raw.view_of())
+    let mlist2: Vec<Vec<u8>> = [move m120, move m70, move m80]
+    let fb2 = make_fatbin_container(mlist2.view_of())
+    let sel2 = select_ptx(fb2.view_of(), .Some("k"))?
+    assert sel2.arch == 80u32
+}
+
+test "fatbin decompresses LZ4 literals and overlapping match runs" {
+    // 1) Pure-literal LZ4 entry inside fatbin.
+    let ptx_raw = str_with_nul2(".version 8.3\n.target sm_86\n.visible .entry klz() { ret; }")
+    let comp = encode_lz4_literals_only(ptx_raw.view_of())
+    let mem = make_fatbin_member(1u16, 86u32, 0x40u32, comp.len().to_u32(), ptx_raw.len().to_u32(), comp.view_of())
+    let mlist: Vec<Vec<u8>> = [move mem]
+    let fb = make_fatbin_container(mlist.view_of())
+    let cc = count_ptx_compressions(fb.view_of())
+    assert cc.lz4 == 1u64 && cc.uncompressed == 0u64 && cc.zstd == 0u64
+    let parsed = parse_fatbin(fb.view_of())?
+    assert parsed.len() == 1u64
+    assert parsed[0u64].kind == .Ptx
+    assert parsed[0u64].compression == .Lz4
+    let sel = select_ptx(fb.view_of(), .Some("klz"))?
+    assert sel.arch == 86u32
+    assert sel.ptx.contains(".entry klz")
+
+    // 2) Overlapping match copy: token 0x12 (lit=1, ml=2+4=6), literal 'A', offset=1 -> "AAAAAAA"
+    let rle: [u8; 4] = [0x12u8, 'A', 1u8, 0u8]
+    let dec = lz4_decompress_block(rle, 7u64)?
+    assert dec.len() == 7u64
+    for b in dec { assert b == 'A' }
+
+    // 3) Negative LZ4 bounds checks.
+    let huge = try lz4_decompress_block(rle, MAX_DECOMPRESSED_BYTES + 1u64)
+    assert huge is .Err(.Malformed { .. })
+    let trunc_lit: [u8; 2] = [0x50u8, 'X']
+    assert (try lz4_decompress_block(trunc_lit, 5u64)) is .Err(.Malformed { .. })
+    let trunc_len: [u8; 1] = [0xF0u8]
+    assert (try lz4_decompress_block(trunc_len, 20u64)) is .Err(.Malformed { .. })
+    let bad_off: [u8; 4] = [0x10u8, 'A', 5u8, 0u8]
+    assert (try lz4_decompress_block(bad_off, 5u64)) is .Err(.Malformed { .. })
+}
+
+test "fatbin classifies and declines SASS-only ELF and Zstd honestly" {
+    // Raw ELF cubin
+    let elf = make_elf_stub(ELF_MACHINE_CUDA, 89u32)
+    let ep = parse_fatbin(elf.view_of())?
+    assert ep.len() == 1u64 && ep[0u64].kind == .Elf && ep[0u64].arch == 89u32 && ep[0u64].elf_machine == .Some(190u16)
+    let er = try extract_ptx_entries(elf.view_of())
+    assert er is .Err(.UnsupportedSass { .. })
+    assert (try translate_container(elf.view_of(), TranslateOptions.default())) is .Err(.UnsupportedSass { .. })
+
+    // Short ELF magic
+    let short_elf: [u8; 8] = [0x7Fu8, 'E', 'L', 'F', 2u8, 1u8, 1u8, 0u8]
+    assert (try extract_ptx_entries(short_elf)) is .Err(.UnsupportedSass { .. })
+
+    // SASS-only fatbin container
+    let emem = make_fatbin_member(2u16, 90u32, 0u32, 0u32, 0u32, elf.view_of())
+    let elist: Vec<Vec<u8>> = [move emem]
+    let efb = make_fatbin_container(elist.view_of())
+    let efp = parse_fatbin(efb.view_of())?
+    assert efp.len() == 1u64 && efp[0u64].kind == .Elf && efp[0u64].elf_machine == .Some(190u16)
+    let efr = try extract_ptx_entries(efb.view_of())
+    assert efr is .Err(.UnsupportedSass { .. })
+    if efr is .Err(err) {
+        assert err.is_sass_only()
+        assert err.is_unsupported()
+    }
+
+    // Zstd-compressed PTX entry (magic 28 B5 2F FD)
+    let zpayload: [u8; 8] = [0x28u8, 0xB5u8, 0x2Fu8, 0xFDu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
+    let zmem = make_fatbin_member(1u16, 89u32, 0x40u32, 8u32, 64u32, zpayload)
+    let zlist: Vec<Vec<u8>> = [move zmem]
+    let zfb = make_fatbin_container(zlist.view_of())
+    let zcc = count_ptx_compressions(zfb.view_of())
+    assert zcc.zstd == 1u64 && zcc.lz4 == 0u64
+    let zp = parse_fatbin(zfb.view_of())?
+    assert zp.len() == 1u64 && zp[0u64].compression == .Zstd && zp[0u64].ptx.is_none()
+    let zr = try extract_ptx_entries(zfb.view_of())
+    assert zr is .Err(.UnsupportedCompression { compression: .Zstd, .. })
+}
+
+test "fatbin rejects empty, truncated, overflow, bad UTF-8, and scans arbitrary images" {
+    let empty: [u8; 0] = []
+    assert (try parse_fatbin(empty)) is .Err(.Empty)
+    assert (try extract_ptx_entries(empty)) is .Err(.Empty)
+
+    let junk: [u8; 6] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8]
+    assert (try parse_fatbin(junk)) is .Err(.InvalidHeader { .. })
+
+    // Bad version + u64::MAX body_sz overflow
+    let bad_hdr = std.bytes.Bytes.new()
+    bad_hdr.push_u32_le(FATBIN_MAGIC)
+    bad_hdr.push_u16_le(2u16)
+    bad_hdr.push_u16_le(16u16)
+    bad_hdr.push_u64_le(0u64)
+    assert (try parse_fatbin(bad_hdr.view_of())) is .Err(.InvalidHeader { .. })
+
+    let ovf_hdr = std.bytes.Bytes.new()
+    ovf_hdr.push_u32_le(FATBIN_MAGIC)
+    ovf_hdr.push_u16_le(1u16)
+    ovf_hdr.push_u16_le(16u16)
+    ovf_hdr.push_u64_le(std.u64.MAX)
+    assert (try parse_fatbin(ovf_hdr.view_of())) is .Err(.InvalidHeader { .. })
+    assert scan_all_fatbins(ovf_hdr.view_of()).is_empty()
+
+    // Truncated entry inside fatbin body
+    let trunc_fb = std.bytes.Bytes.new()
+    trunc_fb.push_u32_le(FATBIN_MAGIC)
+    trunc_fb.push_u16_le(1u16)
+    trunc_fb.push_u16_le(16u16)
+    trunc_fb.push_u64_le(24u64)
+    trunc_fb.push_u16_le(1u16)
+    trunc_fb.push_u16_le(0u16)
+    trunc_fb.push_u32_le(64u32) // claims 64B header inside 24B body
+    for _ in 0u64..16u64 { trunc_fb.push_byte(0u8) }
+    assert (try parse_fatbin(trunc_fb.view_of())) is .Err(.Malformed { .. })
+
+    // Invalid UTF-8 inside PTX-looking payload
+    let bad_utf8 = std.bytes.of_str(".version 8.3\n")
+    bad_utf8.push(0xFFu8)
+    bad_utf8.push(0xFEu8)
+    assert (try extract_ptx_entries(bad_utf8.view_of())) is .Err(.Malformed { .. })
+
+    // Scan arbitrary image containing false-positive magic + 2 real fatbins
+    let p1 = str_with_nul2(".version 8.3\n.target sm_89\n.visible .entry a() { ret; }")
+    let m1 = make_fatbin_member(1u16, 89u32, 0u32, 0u32, 0u32, p1.view_of())
+    let ml1: Vec<Vec<u8>> = [move m1]
+    let fb1 = make_fatbin_container(ml1.view_of())
+    let img = std.bytes.Bytes.new()
+    img.push_u32_le(FATBIN_MAGIC) // bogus magic with ver=0x9999
+    img.push_u16_le(0x9999u16)
+    img.push_u16_le(16u16)
+    img.push_u64_le(0u64)
+    img.push_bytes(fb1.view_of())
+    img.push_u32_le(0xDEAD_BEEFu32)
+    img.push_bytes(fb1.view_of())
+    let found = extract_fatbins(img.view_of())
+    assert found.len() == 2u64
+    assert found[0u64].offset == 16u64
+    assert found[1u64].offset == 16u64 + fb1.len() + 4u64
+
+    // FNV-1a determinism & standard 64-bit empty offset basis
+    assert fnv1a_64(empty) == 0xCBF2_9CE4_8422_2325u64
+    let (lo1, hi1) = fnv1a_128(fb1.view_of(), "tag1")
+    let (lo2, hi2) = fnv1a_128(fb1.view_of(), "tag2")
+    assert lo1 == lo2 && hi1 != hi2
+}
+
+test "PTX lexer, parser, comments, param alignment, and malformed inputs" {
+    let ptx = r#"
+        /* block comment
+           .entry fake() {} */
+        .version 8.3 // line comment
+        .target sm_89
+        .address_size 64
+        .visible .entry add_one(
+            .param .u64 p_buf,
+            .param .u32 p_n,
+            .param .f32 p_scale
+        ) .maxntid 128, 2, 1
+        {
+            .reg .pred %p<2>;
+            .reg.b32 %r<4>;
+            .reg .f32 %f<3>;
+            .reg .b64 %rd<4>;
+            ld.param.u64 %rd1, [p_buf];
+            ld.param.u32 %r1, [p_n];
+            ld.param.f32 %f1, [p_scale];
+            mov.u32 %r2, %tid.x;
+            setp.ge.u32 %p1, %r2, %r1;
+            @%p1 bra DONE;
+            mul.wide.u32 %rd2, %r2, 4;
+            add.s64 %rd3, %rd1, %rd2;
+            ld.global.u32 %r3, [%rd3+-0];
+            mov.b32 %f2, %r3;
+            add.ftz.f32 %f2, %f2, %f1;
+            st.global.f32 [%rd3], %f2;
+        DONE:
+            ret;
+        }
+    "#
+    let names = list_entries(ptx)
+    assert names.len() == 1u64 && names[0u64] == "add_one"
+    let k = translate_ptx_to_msl(ptx, TranslateOptions { entry_name: .Some("add_one") })?
+    assert k.param_bytes == 16u64
+    assert k.has_max_threads && k.max_threads_x == 128u32 && k.max_threads_y == 2u32 && k.max_threads_z == 1u32
+    assert k.arch == 89u32
+    assert k.msl.contains("kernel void ${k.msl_name}(")
+    assert !k.msl.contains("goto ")
+    assert !k.msl.contains("ptx_f64_add")
+
+    // Alignment padding: u8 (1B) + u64 (align 8) => 16B
+    let pad_ptx = ".version 8.3\n.target sm_89\n.address_size 64\n.visible .entry pad(.param .u8 a, .param .u64 b) { ret; }\n"
+    let kp = translate_entry(pad_ptx, .None)?
+    assert kp.param_bytes == 16u64
+
+    // Malformed PTX rejections
+    assert (try translate_entry(".version 8.3\n.visible .entry bad { ret; }", .None)) is .Err(.Malformed { .. })
+    assert (try translate_entry(".version 8.3\n.visible .entry bad() { bra NOPE; }", .None)) is .Err(.Malformed { .. })
+    assert (try translate_entry(".version 8.3\n.visible .entry bad() { .local .b8 x[]; ret; }", .None)) is .Err(.Malformed { .. })
+    assert (try translate_entry(".version 8.3\n.visible .entry bad() { .reg .v2 .b32 %r0; ret; }", .None)) is .Err(.Unsupported { .. })
+    assert (try translate_entry(".version 8.3\n.visible .entry bad() { .unknown_dir 1; ret; }", .None)) is .Err(.Unsupported { .. })
+}
+
+test "PTX lowers arithmetic, copysign, dead atom64, membar, and CFG diamond guard elision" {
+    // copysign(d, a, b) -> metal::copysign((b), (a))
+    let cs_ptx = ".version 8.3\n.target sm_89\n.address_size 64\n.visible .entry cs() { .reg .f32 %fa, %fb, %fd; copysign.f32 %fd, %fa, %fb; ret; }\n"
+    let tk_cs = translate_entry(cs_ptx, .None)?
+    assert kernel_body_after(tk_cs.msl, "kernel void ").contains("metal::copysign((r_fb), (r_fa))")
+
+    // Dead atom.global.min.s64 drops need_ret to false; live keeps true
+    let dead_ptx = r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .entry test_atom64_dead(.param .u64 p) {
+    .reg .u64 %rd<4>;
+    ld.param.u64 %rd0, [p];
+    atom.global.min.s64 %rd1, [%rd0], 7;
+    atom.global.min.s64 %rd2, [%rd0+8], 9;
+    st.global.u64 [%rd0+16], %rd2;
+    ret;
+}
+"#
+    let tk_d = translate_entry(dead_ptx, .Some("test_atom64_dead"))?
+    let body_d = kernel_body_after(tk_d.msl, "kernel void ")
+    assert body_d.contains("true, false, false, _lane)")
+    assert body_d.contains("true, false, true, _lane)")
+
+    // membar/fence never emits threadgroup_barrier
+    let f_ptx = r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .entry f() {
+    membar.cta;
+    membar.gl;
+    fence.sc.cta;
+    fence.acq_rel.gpu;
+    ret;
+}
+"#
+    let tk_f = translate_entry(f_ptx, .None)?
+    let body_f = kernel_body_after(tk_f.msl, "kernel void ")
+    assert !body_f.contains("threadgroup_barrier")
+    assert count_substr(body_f, "atomic_thread_fence(") == 4u64
+    assert count_substr(body_f, "thread_scope_threadgroup") == 2u64
+    assert count_substr(body_f, "thread_scope_device") == 2u64
+
+    // 10 divergent forward diamonds followed by bar.sync + single-entry loop
+    let diamonds = ""
+    for d in 0u64..10u64 {
+        let bit = 1u64 << (d % 5u64)
+        diamonds.push("    and.b32 %r1, %r0, $bit;\n    setp.eq.u32 %p0, %r1, 0;\n    @%p0 bra L_join_$d;\n    add.u32 %r2, %r2, 1;\nL_join_$d:\n")
+    }
+    let cfg_ptx = ".version 8.3\n.target sm_89\n.address_size 64\n.visible .entry cfg() {\n    .reg .pred %p<2>; .reg .u32 %r<6>;\n    mov.u32 %r0, %tid.x; mov.u32 %r2, 0;\n$diamonds    bar.sync 0;\n    mov.u32 %r4, 0;\nL_loop:\n    add.u32 %r4, %r4, 1;\n    bar.sync 0;\n    setp.lt.u32 %p1, %r4, 4;\n    @%p1 bra L_loop;\n    bar.sync 0;\n    ret;\n}\n"
+    let tk_cfg = translate_entry(cfg_ptx, .None)?
+    let body_cfg = kernel_body_after(tk_cfg.msl, "// PTX entry:")
+    assert body_cfg.contains("    do {\n")
+    for line in body_cfg.lines() {
+        if line.contains("threadgroup_barrier") {
+            assert line.starts_with("    threadgroup_barrier") || line.starts_with("        threadgroup_barrier")
+        }
+    }
+}
+
+test "PTX shared memory spilling, RO global, .func, SCC, sibling, and NAX fusion" {
+    // 48 KiB static .shared spills to device
+    let big_ptx = ".version 8.3\n.target sm_89\n.address_size 64\n.visible .entry big() { .shared .align 16 .u32 b[12288]; ret; }\n"
+    let tk_big = translate_entry(big_ptx, .None)?
+    assert tk_big.uses_device_shared && !tk_big.uses_dynamic_shared && tk_big.uses_smem_info
+    assert tk_big.msl.contains("ptx_ldmatrix_m8n8(device const uchar*")
+
+    // > 4 MiB static .shared rejected
+    let huge_ptx = ".version 8.3\n.target sm_89\n.address_size 64\n.visible .entry huge() { .shared .align 16 .b8 b[4194320]; ret; }\n"
+    assert (try translate_entry(huge_ptx, .None)) is .Err(.Unsupported { .. })
+
+    // Read-only initialized .global array
+    let ro_ptx = ".version 8.3\n.target sm_89\n.address_size 64\n.global .align 4 .u32 counter[2] = { 5, 6 };\n.visible .entry e() { .reg .u32 %r0; ld.global.u32 %r0, [counter]; ret; }\n"
+    let tk_ro = translate_entry(ro_ptx, .Some("e"))?
+    assert tk_ro.uses_smem_info
+    assert tk_ro.ro_global_bytes.len() == 8u64 && tk_ro.ro_global_bytes[0u64] == 5u8 && tk_ro.ro_global_bytes[4u64] == 6u8
+
+    // Sibling module resolution via translate_container
+    let main_s = str_with_nul2(".version 8.3\n.target sm_89\n.address_size 64\n.extern .func (.param .u32 _) sib(.param .u32 _);\n.visible .entry m() { .reg .u32 %r0; call (%r0), sib, (1); ret; }\n")
+    let sib_s = str_with_nul2(".version 8.3\n.target sm_89\n.address_size 64\n.visible .func (.param .u32 r) sib(.param .u32 a) { .reg .u32 %x; ld.param.u32 %x, [a]; st.param.u32 [r], %x; ret; }\n")
+    let fm1 = make_fatbin_member(1u16, 89u32, 0u32, 0u32, 0u32, main_s.view_of())
+    let fm2 = make_fatbin_member(1u16, 89u32, 0u32, 0u32, 0u32, sib_s.view_of())
+    let fms: Vec<Vec<u8>> = [move fm1, move fm2]
+    let fb = make_fatbin_container(fms.view_of())
+    let tk_sib = translate_container(fb.view_of(), TranslateOptions { entry_name: .Some("m") })?
+    assert tk_sib.msl.contains("ptx_fn_0_sib")
+
+    // Non-MMA kernel keeps identical msl_name regardless of use_nax_mma
+    let plain = ".version 8.3\n.target sm_89\n.address_size 64\n.visible .entry noop() { ret; }\n"
+    let t0 = translate_entry_with_opts(plain, .Some("noop"), TranslateOptions.default())?
+    let t1 = translate_entry_with_opts(plain, .Some("noop"), TranslateOptions { use_nax_mma: true, block_warps: 4u64 })?
+    assert t0.msl_name == t1.msl_name && !t1.uses_nax_mma && !t1.msl.contains("mpp::tensor_ops")
+
+    // NAX ShareN <2, 1> fusion with intervening pure load
+    let sn_ptx = r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .entry sn(.param .u64 p) {
+    .reg .u32 %r<20>; .reg .u64 %rd0;
+    ld.param.u64 %rd0, [p];
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%r13,%r14}, {%r6,%r7,%r8,%r9}, {%r10,%r11}, {%r12,%r12};
+    ld.global.u32 %r15, [%rd0+256];
+    ld.global.u32 %r16, [%rd0+272];
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%r17,%r18}, {%r6,%r7,%r8,%r9}, {%r15,%r16}, {%r12,%r12};
+    ret;
+}
+"#
+    let tk_sn = translate_entry_with_opts(sn_ptx, .Some("sn"), TranslateOptions { use_nax_mma: true, block_warps: 1u64 })?
+    assert tk_sn.uses_nax_mma && tk_sn.msl.contains("ptx_mma_nax_16_f16<2, 1>") && tk_sn.mma_tg_bytes == 1536u64
+
+    // NAX ChainK <1, 3> fusion
+    let ck_ptx = r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .entry ck() {
+    .reg .u32 %r<40>;
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%r13,%r14}, {%r6,%r7,%r8,%r9}, {%r10,%r11}, {%r12,%r12};
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%r23,%r24}, {%r16,%r17,%r18,%r19}, {%r20,%r21}, {%r13,%r14};
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%r33,%r34}, {%r26,%r27,%r28,%r29}, {%r30,%r31}, {%r23,%r24};
+    ret;
+}
+"#
+    let tk_ck = translate_entry_with_opts(ck_ptx, .Some("ck"), TranslateOptions { use_nax_mma: true, block_warps: 2u64 })?
+    assert tk_ck.uses_nax_mma && tk_ck.msl.contains("ptx_mma_nax_16_f16<1, 3>") && tk_ck.mma_tg_bytes == 5120u64
+
+    // SRAM budget fallback: 28 KiB static .shared + 8 warps = 512 B/warp < 1024 B/warp
+    let tight = ".version 8.3\n.target sm_89\n.address_size 64\n.visible .entry t() { .shared .align 16 .b8 buf[28672]; .reg .u32 %r<10>; mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%r0,%r1}, {%r2,%r3,%r4,%r5}, {%r6,%r7}, {%r8,%r9}; ret; }\n"
+    let tk_t = translate_entry_with_opts(tight, .Some("t"), TranslateOptions { use_nax_mma: true, block_warps: 8u64 })?
+    assert !tk_t.uses_nax_mma && !tk_t.uses_device_shared && tk_t.mma_tg_bytes == 0u64
+
+    // FP8 NAX define
+    let fp8 = ".version 8.4\n.target sm_89\n.address_size 64\n.visible .entry f() { .reg .u32 %r<10>; mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 {%r0,%r1}, {%r2,%r3,%r4,%r5}, {%r6,%r7}, {%r8,%r9}; ret; }\n"
+    let tk_fp8 = translate_entry_with_opts(fp8, .Some("f"), TranslateOptions { use_nax_mma: true, use_fp8_nax: true, block_warps: 1u64 })?
+    assert tk_fp8.msl.contains("PTX_USE_FP8_MPP")
+
+    // Recursive SCC emits PtxScc_0_Slot
+    let rec = ".version 8.3\n.target sm_89\n.address_size 64\n.func (.reg .u32 %ro) f(.reg .u32 %n) { .reg .pred %p; setp.eq.u32 %p, %n, 0; @%p bra B; sub.u32 %n, %n, 1; call (%ro), f, (%n); ret; B: mov.u32 %ro, 1; ret; }\n.visible .entry e() { .reg .u32 %r0; call (%r0), f, (3); ret; }\n"
+    let tk_rec = translate_entry(rec, .Some("e"))?
+    assert tk_rec.msl.contains("struct PtxScc_0_Slot")
+
+    // Unmatched indirect call & undefined extern .func fail honestly
+    let ind_bad = ".version 8.3\n.target sm_89\n.address_size 64\n.visible .entry e(.param .u64 fp) { .reg .u64 %rd0; ld.param.u64 %rd0, [fp]; { proto: .callprototype _ (); call %rd0, (), proto; } ret; }\n"
+    let ir = try translate_entry(ind_bad, .Some("e"))
+    assert ir is .Err(.Unsupported { .. })
+    let ext_bad = ".version 8.3\n.target sm_89\n.address_size 64\n.extern .func missing();\n.visible .entry e() { call missing, (); ret; }\n"
+    assert (try translate_entry(ext_bad, .Some("e"))) is .Err(.Unsupported { .. })
+}
+
+test "PTX rejects unsupported opcodes, f64 modes, rounding, barriers, cvta, globals, and surfaces" {
+    let bad_ops: Vec<str> = [
+        "bogus.u32 %r0, %r1;",
+        "fma.rn.f64 %fd0, %fd1, %fd2, %fd3;",
+        "sin.approx.f64 %fd0, %fd1;",
+        "ex2.approx.f64 %fd0, %fd1;",
+        "add.rz.f64 %fd0, %fd1, %fd2;",
+        "cvt.rzi.s64.f64 %sd0, %fd1;",
+        "cvt.rp.f32.u32 %f0, %r0;",
+        "cvt.rz.f32.s32 %f0, %s0;",
+        "cvt.rm.f32.u64 %f0, %rd0;",
+        "cvt.rp.f16.u16 %rs0, %rs1;",
+        "cvt.rni.f64.f64 %fd0, %fd1;",
+        "cvt.rzi.f64.f32 %fd0, %f0;",
+        "cvt.rz.f16x2.f32 %r0, %f0, %f1;",
+        "cvt.rz.satfinite.e4m3x2.f32 %rs0, %f0, %f1;",
+        "cvt.rn.sat.relu.f16x2.f32 %r0, %f0, %f1;",
+        "cvt.rn.relu.s32.f32 %s0, %f0;",
+        "div.rp.f32 %f0, %f1, %f2;",
+        "fma.rz.f32 %f0, %f1, %f2, %f3;",
+        "rcp.rm.f32 %f0, %f1;",
+        "sqrt.rp.f32 %f0, %f1;",
+        "add.rp.f16 %rs0, %rs1, %rs0;",
+        "bar.sync 1, 32;",
+        "bar.arrive 0, 32;",
+        "bar.warp.sync 0x0000ffff;",
+        "bar.warp.sync %r0;",
+        "membar.sys;",
+        "fence.sc.sys;",
+        "fence.sc.cluster;",
+        "fence.proxy.alias;",
+        "add.sat.u32 %r0, %r1, %r2;",
+        "sub.sat.s64 %sd0, %sd1, %sd2;",
+        "mul.lo.sat.s32 %s0, %s1, %s2;",
+        "mad.lo.sat.s32 %s0, %s1, %s2, %s3;",
+        "mad.wide.sat.s32 %sd0, %s1, %s2, %sd3;",
+        "cvta.shared.u64 %rd0, s;",
+        "cvta.to.shared.u32 %r0, %rd0;",
+        "cvta.local.u64 %rd0, %rd1;",
+        "cvta.const.u64 %rd0, %rd1;",
+        "cvta.param.u64 %rd0, %rd1;",
+        "min.xorsign.abs.f32 %f0, %f1, %f2;",
+        "min.NaN.f32 %f0, %f1, %f2;",
+        "add.rn.bogus.f32 %f0, %f1, %f2;",
+        "ld.release.gpu.global.u32 %r0, [%rd0];",
+        "st.acquire.gpu.global.u32 [%rd0], %r0;",
+        "ld.acquire.sys.global.u32 %r0, [%rd0];",
+        "ld.acquire.global.u32 %r0, [%rd0];",
+        "red.acquire.gpu.add.s32 [%rd0], 1;",
+        "setp.eq.ftz.f64 %p0, %fd0, %fd1;",
+        "add.ftz.s32 %s0, %s1, %s0;",
+        "cvt.ftz.s32.u32 %s0, %r1;",
+        "suld.b.2d.v4.b16.zero {%rs0, %rs1, %rs2, %rs3}, [%rd0, {%s0, %s1}];",
+        "suld.b.2d.v4.b8.zero {%rs0, %rs1, %rs2, %rs3}, [%rd0, {%s0, %s1}];",
+        "suld.b.2d.v4.b32.trap {%r0, %r1, %r2, %r3}, [%rd0, {%s0, %s1}];",
+        "suld.p.2d.v4.u32.zero {%r0, %r1, %r2, %r3}, [%rd0, {%s0, %s1}];",
+        "sust.p.2d.v4.b32.clamp.zero [%rd0, {%s0, %s1}], {%r0, %r1, %r2, %r3};",
+        "sust.b.2d.b32.clamp [%rd0, {%s0, %s1}], %r0;",
+        "tex.2d.v4.f32.f32 {%r0,%r1,%r2,%r3}, [%rd0, {%f0,%f1}], {1, 0};",
+        "tex.level.2d.v4.f32.f32 {%r0,%r1,%r2,%r3}, [%rd0, {%f0,%f1}], %f0, {1, 0};",
+        "tld4.r.2d.v4.f32.f32 {%r0,%r1,%r2,%r3}, [%rd0, {%f0,%f1}], {1, 0};",
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%f0,%f1,%f2,%f3}, {%r0,%r1,%r2,%r3}, {%r0,%r1}, {%f0,%f1,%f2,%f3};",
+        "wmma.load.a.sync.aligned.row.m16n16k16.f16 {%r0,%r1,%r2,%r3,%r0,%r1,%r2,%r3}, [%rd0], 16;",
+    ]
+    for bad in bad_ops {
+        assert_err_instr(bad)
+    }
+
+    // Writable/uninitialized module-scope .global & .const mutation rejected
+    let bad_globals: Vec<str> = [
+        "atom.global.add.u32 %r0, [counter], 1;",
+        "red.global.add.u32 [counter], 1;",
+        "st.global.u32 [counter], %r0;",
+        "cp.async.ca.shared.global [s], [counter], 4;",
+        "ld.global.u32 %r0, [uninit_g];",
+        "mov.u64 %rd0, uninit_g+4;",
+        "st.global.u32 [c_lut], %r0;",
+        "atom.global.add.u32 %r0, [c_lut], 1;",
+        "cvta.global.u64 %rd0, c_lut;",
+        "cp.async.ca.shared.global [s], [c_lut], 4;",
+    ]
+    for bg in bad_globals {
+        let p = ".version 8.3\n.target sm_89\n.address_size 64\n.global .align 4 .u32 counter[2] = { 5, 6 };\n.global .align 4 .u32 uninit_g[2];\n.const .align 4 .u32 c_lut[2] = { 1, 2 };\n.visible .entry e() { .shared .align 4 .b8 s[16]; .reg .u32 %r<2>; .reg .u64 %rd<2>; $bg ret; }\n"
+        assert (try translate_entry(p, .Some("e"))) is .Err(.Unsupported { .. })
+    }
+    let bad_in_fn = ".version 8.3\n.target sm_89\n.address_size 64\n.global .u32 counter = 5;\n.func bump() { .reg .u32 %r0; atom.global.add.u32 %r0, [counter], 1; ret; }\n.visible .entry e() { call bump; ret; }\n"
+    assert (try translate_entry(bad_in_fn, .Some("e"))) is .Err(.Unsupported { .. })
+}
+
+test "NaxMode parsing and audit_and_translate mixed container passes" {
+    assert NaxMode.parse("auto") == .Some(.Auto)
+    assert NaxMode.parse("0") == .Some(.Off)
+    assert NaxMode.parse("FALSE") == .Some(.Off)
+    assert NaxMode.parse("1") == .Some(.On)
+    assert NaxMode.parse("yes") == .Some(.On)
+    assert NaxMode.parse("both") == .Some(.Both)
+    assert NaxMode.parse("weird").is_none()
+
+    let ptx_raw = str_with_nul2(".version 8.3\n.target sm_89\n.address_size 64\n.visible .entry k1() .maxntid 64, 1, 1 { .reg .u32 %r<10>; mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%r0,%r1}, {%r2,%r3,%r4,%r5}, {%r6,%r7}, {%r8,%r9}; ret; }\n")
+    let elf_raw = make_elf_stub(ELF_MACHINE_CUDA, 89u32)
+    let z_raw: [u8; 8] = [0x28u8, 0xB5u8, 0x2Fu8, 0xFDu8, 0u8, 0u8, 0u8, 0u8]
+    let m_ptx = make_fatbin_member(1u16, 89u32, 0u32, 0u32, 0u32, ptx_raw.view_of())
+    let m_elf = make_fatbin_member(2u16, 89u32, 0u32, 0u32, 0u32, elf_raw.view_of())
+    let m_z = make_fatbin_member(1u16, 120u32, 0x40u32, 8u32, 64u32, z_raw)
+    let ms: Vec<Vec<u8>> = [move m_ptx, move m_elf, move m_z]
+    let fb = make_fatbin_container(ms.view_of())
+
+    let passes = audit_and_translate_passes(fb.view_of(), AuditOptions { nax: .Both, retain_kernels: true })
+    assert passes.len() == 2u64
+    assert passes[0u64].mode_tag == "nax=0" && !passes[0u64].use_nax_mma && passes[0u64].nax_mma_entries == 0u64
+    assert passes[1u64].mode_tag == "nax=1" && passes[1u64].use_nax_mma && passes[1u64].nax_mma_entries == 1u64
+    assert passes[0u64].fatbins == 1u64 && passes[0u64].entries_total == 1u64 && passes[0u64].translated_ok == 1u64
+    assert passes[0u64].sass_elf_entries == 1u64 && passes[0u64].failures.len() == 1u64
+    assert passes[1u64].kernels.len() == 1u64 && passes[1u64].kernels[0u64].block_x == 64u32
+    assert (passes[0u64].compressions.get_cloned("uncompressed") ?? 0u64) == 1u64
+    assert (passes[0u64].compressions.get_cloned("zstd") ?? 0u64) == 1u64
+
+    // Standalone ELF and standalone PTX audit
+    let rep_elf = audit_and_translate(elf_raw.view_of(), AuditOptions.default())
+    assert rep_elf.sass_elf_entries == 1u64 && rep_elf.translated_ok == 0u64 && rep_elf.failures.len() == 1u64
+    let rep_ptx = audit_and_translate(ptx_raw.view_of(), AuditOptions { nax: .Off })
+    assert rep_ptx.translated_ok == 1u64 && rep_ptx.failures.is_empty()
+}

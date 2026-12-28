@@ -1,0 +1,514 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Internal PTX AST, type system, memory layout, CFG, and lowering context types.
+namespace cubin_metal
+
+priv const MAX_REC_STACK_BYTES: u64 = 16u64 * 1024u64
+priv const MAX_REC_DEPTH_MIN: u64 = 8u64
+priv const MAX_REC_DEPTH_MAX: u64 = 64u64
+priv const MAX_REC_FRAME_BYTES: u64 = 4096u64
+
+@derive(Copy, Eq, Show)
+priv enum RegKind {
+    Pred
+    U16
+    U32
+    F32
+    U64
+}
+
+priv fn reg_kind_msl_decl(k: RegKind) -> str {
+    match k {
+        .Pred => "bool"
+        .U16 => "uint16_t"
+        .U32 => "uint32_t"
+        .F32 => "float"
+        .U64 => "uint64_t"
+    }
+}
+
+priv fn reg_kind_zero_lit(k: RegKind) -> str {
+    match k {
+        .Pred => "false"
+        .U16 => "0u"
+        .U32 => "0u"
+        .F32 => "0.0f"
+        .U64 => "0ull"
+    }
+}
+
+priv fn reg_kind_bytes(k: RegKind) -> u64 {
+    match k {
+        .Pred => 1u64
+        .U16 => 2u64
+        .U32 | .F32 => 4u64
+        .U64 => 8u64
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum ValTy {
+    Pred
+    S8
+    U8
+    S16
+    U16
+    F16
+    S32
+    U32
+    F32
+    F16x2
+    S64
+    U64
+}
+
+priv fn val_ty_from_ptx(tok: str) -> Option<ValTy> {
+    match tok {
+        "pred" => .Some(.Pred)
+        "s8" => .Some(.S8)
+        "u8" | "b8" => .Some(.U8)
+        "s16" => .Some(.S16)
+        "u16" | "b16" => .Some(.U16)
+        "f16" => .Some(.F16)
+        "s32" => .Some(.S32)
+        "u32" | "b32" => .Some(.U32)
+        "f32" => .Some(.F32)
+        "f16x2" => .Some(.F16x2)
+        "s64" => .Some(.S64)
+        "u64" | "b64" | "f64" => .Some(.U64)
+        _ => .None
+    }
+}
+
+priv fn val_ty_bits(ty: ValTy) -> u32 {
+    match ty {
+        .Pred => 1u32
+        .S8 | .U8 => 8u32
+        .S16 | .U16 | .F16 => 16u32
+        .S32 | .U32 | .F32 | .F16x2 => 32u32
+        .S64 | .U64 => 64u32
+    }
+}
+
+priv fn val_ty_bytes(ty: ValTy) -> u64 {
+    let b = val_ty_bits(ty).to_u64()
+    if b < 8u64 { 1u64 } else { b / 8u64 }
+}
+
+priv fn val_ty_msl_type(ty: ValTy) -> str {
+    match ty {
+        .Pred => "bool"
+        .S8 => "int8_t"
+        .U8 => "uint8_t"
+        .S16 => "int16_t"
+        .U16 => "uint16_t"
+        .F16 => "half"
+        .S32 => "int32_t"
+        .U32 => "uint32_t"
+        .F32 => "float"
+        .F16x2 => "half2"
+        .S64 => "int64_t"
+        .U64 => "uint64_t"
+    }
+}
+
+priv fn val_ty_is_float(ty: ValTy) -> bool {
+    ty == .F16 || ty == .F32 || ty == .F16x2
+}
+
+priv fn val_ty_is_signed(ty: ValTy) -> bool {
+    ty == .S8 || ty == .S16 || ty == .S32 || ty == .S64
+}
+
+priv fn val_ty_to_reg_kind(ty: ValTy) -> RegKind {
+    match ty {
+        .Pred => .Pred
+        .S8 | .U8 | .S16 | .U16 | .F16 => .U16
+        .S32 | .U32 | .F16x2 => .U32
+        .F32 => .F32
+        .S64 | .U64 => .U64
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum MemSpace {
+    Global
+    Shared
+    Local
+    Param
+    Const
+}
+
+@derive(Eq, Show)
+priv struct ParamSpec {
+    name: str
+    is_reg: bool
+    offset: u64
+    size: u64
+    elem_ty: ValTy
+}
+
+@derive(Copy, Eq, Show)
+priv struct ParamInfo {
+    offset: u64
+    size: u64
+}
+
+@derive(Eq, Show)
+priv struct LocalParam {
+    msl_name: str
+    size: u64
+}
+
+@derive(Eq, Show)
+priv struct RawFunc {
+    name: str
+    rets_src: str
+    args_src: str
+    body_src: str
+}
+
+@derive(Eq, Show)
+priv struct EntrySource {
+    name: str
+    params_src: str
+    header_dirs: str
+    body_src: str
+}
+
+@derive(Eq, Show)
+priv enum Stmt {
+    Label { text: str }
+    Directive { text: str }
+    Instr { text: str }
+    Block { items: Vec<Stmt> }
+}
+
+@derive(Eq, Show)
+priv struct ParsedFunc {
+    name: str
+    rets: Vec<ParamSpec>
+    args: Vec<ParamSpec>
+    ast: Vec<Stmt>
+    raw_rets: str
+    raw_args: str
+    raw_body: str
+}
+
+@derive(Eq, Show)
+priv struct FuncSig {
+    msl_name: str
+    rets: Vec<ParamSpec>
+    args: Vec<ParamSpec>
+    is_builtin: bool
+}
+
+@derive(Eq, Show)
+priv struct CallProto {
+    rets: Vec<ParamSpec>
+    args: Vec<ParamSpec>
+}
+
+@derive(Eq, Show)
+priv struct ConstDecl {
+    name: str
+    align: u64
+    bytes: Vec<u8>
+}
+
+@derive(Eq, Show)
+priv struct MemDecl {
+    is_shared: bool
+    is_dynamic: bool
+    name: str
+    align: u64
+    bytes: u64
+}
+
+@derive(Eq, Show)
+priv struct SharedLayout {
+    mod_offsets: Map<str, u64>
+    fn_offsets: Map<str, Map<str, u64>>
+    entry_offsets: Map<str, u64>
+    static_bytes: u64
+    dyn_names: Vec<str>
+    dyn_align: u64
+    dyn_offset: u64
+    has_dyn: bool
+}
+
+priv fn shared_layout_empty() -> SharedLayout {
+    SharedLayout {
+        mod_offsets: Map.new()
+        fn_offsets: Map.new()
+        entry_offsets: Map.new()
+        static_bytes: 0u64
+        dyn_names: []
+        dyn_align: 0u64
+        dyn_offset: 0u64
+        has_dyn: false
+    }
+}
+
+priv fn shared_layout_record_dyn(mut s: SharedLayout, name: str, align: u64) {
+    s.has_dyn = true
+    let a = if align > 16u64 { align } else { 16u64 }
+    if a > s.dyn_align {
+        s.dyn_align = a
+    }
+    if !s.dyn_names.contains(name) {
+        s.dyn_names.push(name.clone())
+    }
+}
+
+priv fn shared_layout_alloc_static(mut s: SharedLayout, align: u64, bytes: u64) -> u64 {
+    let a = if align == 0u64 { 1u64 } else { align }
+    let off = align_up(s.static_bytes, a)
+    s.static_bytes = off + bytes
+    off
+}
+
+priv fn shared_layout_add_module(mut s: SharedLayout, d: MemDecl) {
+    if d.is_dynamic {
+        shared_layout_record_dyn(mut s, d.name, d.align)
+    } else if !s.mod_offsets.contains(d.name) {
+        let off = shared_layout_alloc_static(mut s, d.align, d.bytes)
+        s.mod_offsets.insert(d.name.clone(), off)
+    }
+}
+
+priv fn shared_layout_add_func(mut s: SharedLayout, fname: str, d: MemDecl) {
+    if d.is_dynamic {
+        shared_layout_record_dyn(mut s, d.name, d.align)
+        return
+    }
+    let existing = s.fn_offsets.get_cloned(fname) ?? Map.new()
+    if !existing.contains(d.name) {
+        let off = shared_layout_alloc_static(mut s, d.align, d.bytes)
+        existing.insert(d.name.clone(), off)
+        s.fn_offsets.insert(fname.clone(), move existing)
+    }
+}
+
+priv fn shared_layout_add_entry(mut s: SharedLayout, d: MemDecl) {
+    if d.is_dynamic {
+        shared_layout_record_dyn(mut s, d.name, d.align)
+    } else if !s.entry_offsets.contains(d.name) {
+        let off = shared_layout_alloc_static(mut s, d.align, d.bytes)
+        s.entry_offsets.insert(d.name.clone(), off)
+    }
+}
+
+priv fn shared_layout_finalize(mut s: SharedLayout) {
+    if s.has_dyn {
+        let a = if s.dyn_align > 16u64 { s.dyn_align } else { 16u64 }
+        s.dyn_offset = align_up(s.static_bytes, a)
+        for nm in s.dyn_names {
+            s.mod_offsets.insert(nm.clone(), s.dyn_offset)
+        }
+    }
+}
+
+priv fn shared_layout_map_for_entry(s: SharedLayout) -> Map<str, u64> {
+    let m = s.mod_offsets.clone()
+    for k in s.entry_offsets.keys_view() {
+        let v = s.entry_offsets.get_cloned(k) ?? 0u64
+        m.insert(k.clone(), v)
+    }
+    m
+}
+
+priv fn shared_layout_map_for_func(s: SharedLayout, fname: str) -> Map<str, u64> {
+    let m = s.mod_offsets.clone()
+    if s.fn_offsets.get_cloned(fname) is .Some(fm) {
+        for k in fm.keys_view() {
+            let v = fm.get_cloned(k) ?? 0u64
+            m.insert(k.clone(), v)
+        }
+    }
+    m
+}
+
+@derive(Eq, Show)
+priv struct LibdeviceBuiltin {
+    rets: Vec<ParamSpec>
+    args: Vec<ParamSpec>
+    body_msl: str
+}
+
+@derive(Eq, Show)
+priv struct Reachable {
+    parsed: Map<str, ParsedFunc>
+    order: Vec<str>
+    builtins: Vec<str>
+    addr_taken: Vec<str>
+}
+
+@derive(Eq, Show)
+priv struct KernelEnv {
+    shared_in_device: bool
+    kernel_has_shared: bool
+    kernel_uses_dyn_smem_size: bool
+    kernel_uses_func_exit: bool
+    use_nax_mma: bool
+    nax_max_nb: u64
+    nax_max_nk: u64
+    consts: Map<str, u64>
+    ro_globals: Map<str, u64>
+    globals: Set<str>
+    funcs: Map<str, FuncSig>
+    func_ids: Map<str, u64>
+    addr_taken_order: Vec<str>
+    scc_map: Map<str, (u64, u64)>
+}
+
+@derive(Eq, Show)
+priv struct Mma16k16 {
+    d0: str
+    d1: str
+    a0: str
+    a1: str
+    a2: str
+    a3: str
+    b0: str
+    b1: str
+    c0: str
+    c1: str
+}
+
+@derive(Eq, Show)
+priv enum FusedMmaGroup {
+    ShareN { ops: Vec<Mma16k16> }
+    ChainK { ops: Vec<Mma16k16> }
+}
+
+@derive(Eq, Show)
+priv struct RegEntry {
+    msl_name: str
+    kind: RegKind
+}
+
+@derive(Eq, Show)
+priv enum Term {
+    Fallthrough { next: u64 }
+    Branch { target: u64 }
+    CondBranch { cond: str, target: u64, fall: u64 }
+    CondReturn { cond: str, fall: u64 }
+    Return
+}
+
+@derive(Eq, Show)
+priv struct BasicBlock {
+    stmts: Vec<str>
+    term: Term
+}
+
+@derive(Eq, Show)
+priv enum ParamLoc {
+    EntryConst { offset: u64 }
+    EntryExpr { expr: str }
+    LocalPtr { base: str, offset: i64 }
+}
+
+@derive(Eq, Show)
+priv struct SccCur {
+    scc_id: u64
+    member_idx: u64
+    struct_name: str
+}
+
+priv struct EmitCtx {
+    params: Map<str, ParamInfo>
+    shared: Map<str, u64>
+    static_shared_bytes: u64
+    dyn_shared_offset: u64
+    has_dyn_shared: bool
+    is_func: bool
+    cur_scc: Option<SccCur>
+    frame_bytes_est: u64
+    local: Map<str, u64>
+    local_bytes: u64
+    mma_tg_halves: u64
+    func_ret_regs: Vec<str>
+    uses_spl: bool
+    scopes: Vec<Map<str, RegEntry>>
+    param_scopes: Vec<Map<str, LocalParam>>
+    tmp_id: u64
+    inline_id: u64
+}
+
+priv fn emit_ctx_new(
+    params: Map<str, ParamInfo>,
+    shared: Map<str, u64>,
+    layout: SharedLayout,
+    is_func: bool,
+) -> EmitCtx {
+    let sc: Vec<Map<str, RegEntry>> = [Map.new()]
+    let psc: Vec<Map<str, LocalParam>> = [Map.new()]
+    EmitCtx {
+        params: params.clone()
+        shared: shared.clone()
+        static_shared_bytes: layout.static_bytes
+        dyn_shared_offset: layout.dyn_offset
+        has_dyn_shared: layout.has_dyn
+        is_func
+        cur_scc: .None
+        frame_bytes_est: 0u64
+        local: Map.new()
+        local_bytes: 0u64
+        mma_tg_halves: 0u64
+        func_ret_regs: []
+        uses_spl: false
+        scopes: move sc
+        param_scopes: move psc
+        tmp_id: 0u64
+        inline_id: 0u64
+    }
+}
+
+priv fn ctx_next_tmp(mut ctx: EmitCtx, prefix: str) -> str {
+    let id = ctx.tmp_id
+    ctx.tmp_id += 1u64
+    "_${prefix}_$id"
+}
+
+priv fn ctx_add_local(mut ctx: EmitCtx, d: MemDecl) {
+    if ctx.local.contains(d.name) {
+        return
+    }
+    let a = if d.align == 0u64 { 1u64 } else { d.align }
+    let off = align_up(ctx.local_bytes, a)
+    ctx.local.insert(d.name.clone(), off)
+    ctx.local_bytes = off + d.bytes
+}
+
+priv fn ctx_lookup_local_param(ctx: EmitCtx, ptx_name: str) -> Option<LocalParam> {
+    let i = ctx.param_scopes.len()
+    while i > 0u64 {
+        i -= 1u64
+        if ctx.param_scopes[i].get_cloned(ptx_name) is .Some(p) {
+            return .Some(move p)
+        }
+    }
+    .None
+}
+
+priv fn ctx_lookup_reg(ctx: EmitCtx, ptx_name: str) -> Option<RegEntry> {
+    let i = ctx.scopes.len()
+    while i > 0u64 {
+        i -= 1u64
+        if ctx.scopes[i].get_cloned(ptx_name) is .Some(e) {
+            return .Some(move e)
+        }
+    }
+    .None
+}
+
+priv fn ctx_insert_reg(mut ctx: EmitCtx, move ptx_name: str, move entry: RegEntry) {
+    let top = ctx.scopes.len() - 1u64
+    ctx.scopes[top].insert(move ptx_name, move entry)
+}
+
+priv fn ctx_insert_local_param(mut ctx: EmitCtx, move ptx_name: str, move lp: LocalParam) {
+    let top = ctx.param_scopes.len() - 1u64
+    ctx.param_scopes[top].insert(move ptx_name, move lp)
+}

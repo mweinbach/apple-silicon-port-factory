@@ -1,0 +1,678 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Pure byte-slice (`[u8]`) scanning, splitting, formatting, and literal helpers
+/// for PTX text. Uses zero `str[a..b]` slicing; every substring conversion runs
+/// through bounded `[u8]` indexing with UTF-8 validation.
+namespace cubin_metal
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0Cu8
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+priv fn is_ident_char(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '_' || b == '$' || b == '%'
+}
+
+priv fn is_c_ident_char(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '_'
+}
+
+priv fn hex_digit(n: u64) -> u8 {
+    let d = (n & 0x0Fu64).to_u8()
+    if d < 10u8 { '0' + d } else { 'a' + (d - 10u8) }
+}
+
+priv fn format_hex_u64_16(v: u64) -> str {
+    let b = std.text.Builder.new()
+    let i: u64 = 16u64
+    while i > 0u64 {
+        i -= 1u64
+        b.push_byte(hex_digit(v >> (i * 4u64)))
+    }
+    b.finish()
+}
+
+priv fn format_hex_u64_prefixed(v: u64) -> str {
+    if v == 0u64 {
+        return "0x0"
+    }
+    let digits: Vec<u8> = []
+    let cur = v
+    while cur > 0u64 {
+        digits.push(hex_digit(cur & 0x0Fu64))
+        cur >>= 4u64
+    }
+    let b = std.text.Builder.new()
+    b.push_str("0x")
+    let i = digits.len()
+    while i > 0u64 {
+        i -= 1u64
+        b.push_byte(digits[i])
+    }
+    b.finish()
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out = std.text.Builder.new()
+    for ch in bytes {
+        if ch >= 'A' && ch <= 'Z' {
+            out.push_byte(ch + 32u8)
+        } else {
+            out.push_byte(ch)
+        }
+    }
+    out.finish()
+}
+
+priv fn slice_utf8(raw: [u8], lo: u64, hi: u64) -> str {
+    if hi <= lo || lo >= raw.len() {
+        return ""
+    }
+    let end = if hi > raw.len() { raw.len() } else { hi }
+    match (try std.text.from_utf8_slice(raw[lo..end])) {
+        .Ok(s) => s
+        .Err(_) => std.text.from_utf8_lossy(raw[lo..end])
+    }
+}
+
+priv fn trim_bytes_str(raw: [u8], lo: u64, hi: u64) -> str {
+    let a = lo
+    let b = if hi > raw.len() { raw.len() } else { hi }
+    while a < b && is_ascii_ws(raw[a]) {
+        a += 1u64
+    }
+    while b > a && is_ascii_ws(raw[b - 1u64]) {
+        b -= 1u64
+    }
+    slice_utf8(raw, a, b)
+}
+
+priv fn bytes_match_at(hay: [u8], pos: u64, needle: [u8]) -> bool {
+    if needle.is_empty() {
+        return pos <= hay.len()
+    }
+    if pos > hay.len() || hay.len() - pos < needle.len() {
+        return false
+    }
+    for k in 0u64..needle.len() {
+        if hay[pos + k] != needle[k] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn find_subslice(hay: [u8], from: u64, needle: [u8]) -> Option<u64> {
+    if needle.is_empty() {
+        return if from <= hay.len() { .Some(from) } else { .None }
+    }
+    if from > hay.len() || hay.len() - from < needle.len() {
+        return .None
+    }
+    let limit = hay.len() - needle.len() + 1u64
+    let first = needle[0u64]
+    let pos = from
+    while pos < limit {
+        let hit = std.bytes.find_byte(hay, pos, limit, first)
+        if hit >= limit {
+            return .None
+        }
+        if bytes_match_at(hay, hit, needle) {
+            return .Some(hit)
+        }
+        pos = hit + 1u64
+    }
+    .None
+}
+
+priv fn find_byte_from(b: [u8], from: u64, target: u8) -> Option<u64> {
+    if from >= b.len() {
+        return .None
+    }
+    let hit = std.bytes.find_byte(b, from, b.len(), target)
+    if hit < b.len() { .Some(hit) } else { .None }
+}
+
+priv fn rfind_byte(b: [u8], target: u8) -> Option<u64> {
+    let i = b.len()
+    while i > 0u64 {
+        i -= 1u64
+        if b[i] == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn strip_prefix_str(s: str, prefix: str) -> Option<str> {
+    let sb = std.bytes.of_str(s)
+    let pb = std.bytes.of_str(prefix)
+    if !bytes_match_at(sb.view_of(), 0u64, pb.view_of()) {
+        return .None
+    }
+    .Some(slice_utf8(sb.view_of(), pb.len(), sb.len()))
+}
+
+priv fn strip_suffix_str(s: str, suffix: str) -> Option<str> {
+    let sb = std.bytes.of_str(s)
+    let pb = std.bytes.of_str(suffix)
+    if pb.len() > sb.len() {
+        return .None
+    }
+    let start = sb.len() - pb.len()
+    if !bytes_match_at(sb.view_of(), start, pb.view_of()) {
+        return .None
+    }
+    .Some(slice_utf8(sb.view_of(), 0u64, start))
+}
+
+priv fn trim_end_ws(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let end = b.len()
+    while end > 0u64 && is_ascii_ws(b[end - 1u64]) {
+        end -= 1u64
+    }
+    slice_utf8(b.view_of(), 0u64, end)
+}
+
+priv fn trim_start_byte(s: str, ch: u8) -> str {
+    let b = std.bytes.of_str(s)
+    let i: u64 = 0u64
+    while i < b.len() && b[i] == ch {
+        i += 1u64
+    }
+    slice_utf8(b.view_of(), i, b.len())
+}
+
+priv fn trim_end_u_suffix(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let end = b.len()
+    while end > 0u64 && (b[end - 1u64] == 'u' || b[end - 1u64] == 'U') {
+        end -= 1u64
+    }
+    slice_utf8(b.view_of(), 0u64, end)
+}
+
+priv fn split_once_byte(s: str, sep: u8) -> Option<(str, str)> {
+    let b = std.bytes.of_str(s)
+    let .Some(pos) = find_byte_from(b.view_of(), 0u64, sep) else {
+        return .None
+    }
+    .Some((slice_utf8(b.view_of(), 0u64, pos), slice_utf8(b.view_of(), pos + 1u64, b.len())))
+}
+
+priv fn split_ws_tokens(s: str) -> Vec<str> {
+    let b = std.bytes.of_str(s)
+    let n = b.len()
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && is_ascii_ws(b[i]) {
+            i += 1u64
+        }
+        let start = i
+        while i < n && !is_ascii_ws(b[i]) {
+            i += 1u64
+        }
+        if i > start {
+            out.push(slice_utf8(b.view_of(), start, i))
+        }
+    }
+    out
+}
+
+priv fn split_byte(s: str, sep: u8) -> Vec<str> {
+    let b = std.bytes.of_str(s)
+    let n = b.len()
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    for i in 0u64..n {
+        if b[i] == sep {
+            out.push(slice_utf8(b.view_of(), start, i))
+            start = i + 1u64
+        }
+    }
+    out.push(slice_utf8(b.view_of(), start, n))
+    out
+}
+
+/// Remove `//` line comments and `/* ... */` block comments (preserving newlines).
+priv fn strip_comments(src: str) -> str {
+    let bytes = std.bytes.of_str(src)
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if i + 1u64 < n && bytes[i] == '/' && bytes[i + 1u64] == '/' {
+            while i < n && bytes[i] != '\n' {
+                i += 1u64
+            }
+        } else if i + 1u64 < n && bytes[i] == '/' && bytes[i + 1u64] == '*' {
+            i += 2u64
+            while i + 1u64 < n && !(bytes[i] == '*' && bytes[i + 1u64] == '/') {
+                if bytes[i] == '\n' {
+                    out.push_byte('\n')
+                }
+                i += 1u64
+            }
+            if i + 2u64 <= n {
+                i += 2u64
+            } else {
+                i = n
+            }
+            out.push_byte(' ')
+        } else {
+            out.push_byte(bytes[i])
+            i += 1u64
+        }
+    }
+    match (try out.to_str()) {
+        .Ok(s) => s
+        .Err(_) => std.text.from_utf8_lossy(out.view_of())
+    }
+}
+
+priv fn skip_ws_bytes(b: [u8], start: u64) -> u64 {
+    let i = start
+    while i < b.len() && is_ascii_ws(b[i]) {
+        i += 1u64
+    }
+    i
+}
+
+priv fn read_ident_bytes(b: [u8], start: u64) -> (str, u64) {
+    let i = start
+    while i < b.len() && is_ident_char(b[i]) {
+        i += 1u64
+    }
+    (slice_utf8(b, start, i), i)
+}
+
+priv fn find_keyword_bytes(b: [u8], from: u64, kw: str) -> Option<u64> {
+    let kb = std.bytes.of_str(kw)
+    let kl = kb.len()
+    let pos = from
+    while pos <= b.len() && b.len() - pos >= kl {
+        let .Some(i) = find_subslice(b, pos, kb.view_of()) else {
+            return .None
+        }
+        let left_ok = i == 0u64 || (!is_ident_char(b[i - 1u64]) && b[i - 1u64] != '.')
+        let right_ok = i + kl == b.len() || (!is_ident_char(b[i + kl]) && b[i + kl] != '.')
+        if left_ok && right_ok {
+            return .Some(i)
+        }
+        pos = i + 1u64
+    }
+    .None
+}
+
+priv fn match_delim_bytes(b: [u8], open_pos: u64, open: u8, close: u8) -> Option<u64> {
+    let depth: u64 = 0u64
+    let i = open_pos
+    while i < b.len() {
+        if b[i] == open {
+            depth += 1u64
+        } else if b[i] == close {
+            if depth == 0u64 {
+                return .None
+            }
+            depth -= 1u64
+            if depth == 0u64 {
+                return .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn align_up(v: u64, a_in: u64) -> u64 {
+    let a = if a_in == 0u64 { 1u64 } else { a_in }
+    let rem = v % a
+    if rem == 0u64 { v } else { v + (a - rem) }
+}
+
+priv fn split_top_level(s: str, sep: u8) -> Vec<str> {
+    let b = std.bytes.of_str(s)
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    let brace: u64 = 0u64
+    let brack: u64 = 0u64
+    let paren: u64 = 0u64
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c == '{' {
+            brace += 1u64
+        } else if c == '}' {
+            if brace > 0u64 { brace -= 1u64 }
+        } else if c == '[' {
+            brack += 1u64
+        } else if c == ']' {
+            if brack > 0u64 { brack -= 1u64 }
+        } else if c == '(' {
+            paren += 1u64
+        } else if c == ')' {
+            if paren > 0u64 { paren -= 1u64 }
+        } else if c == sep && brace == 0u64 && brack == 0u64 && paren == 0u64 {
+            out.push(slice_utf8(b.view_of(), start, i))
+            start = i + 1u64
+        }
+    }
+    out.push(slice_utf8(b.view_of(), start, b.len()))
+    out
+}
+
+priv fn split_top_level_trimmed(s: str, sep: u8) -> Vec<str> {
+    let raw = split_top_level(s, sep)
+    let out: Vec<str> = Vec.with_capacity(raw.len())
+    for item in raw {
+        out.push(item.trim())
+    }
+    out
+}
+
+priv fn parse_u64_dec(s: str) -> Option<u64> {
+    let r: Option<u64> = try std.num.parse_u64(s)
+    r
+}
+
+priv fn parse_u64_hex(s: str) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    let r: Option<u64> = try std.num.parse_u64_radix(s, 16u8)
+    r
+}
+
+priv fn parse_ptx_int_u64(raw: str) -> Option<u64> {
+    let s = raw.trim()
+    let (neg, body) = match strip_prefix_str(s, "-") {
+        .Some(r) => (true, r.trim())
+        .None => (false, s)
+    }
+    let hex_0x: Option<str> = match strip_prefix_str(body, "0x") {
+        .Some(r) => .Some(r)
+        .None => strip_prefix_str(body, "0X")
+    }
+    let v_opt: Option<u64> = if hex_0x is .Some(hx) {
+        parse_u64_hex(trim_end_u_suffix(hx))
+    } else {
+        let hex_0f: Option<str> = match strip_prefix_str(body, "0f") {
+            .Some(r) => .Some(r)
+            .None => strip_prefix_str(body, "0F")
+        }
+        if hex_0f is .Some(hf) {
+            match parse_u64_hex(hf) {
+                .Some(w) if w <= std.u32.MAX.to_u64() => .Some(w)
+                _ => .None
+            }
+        } else {
+            let hex_0d: Option<str> = match strip_prefix_str(body, "0d") {
+                .Some(r) => .Some(r)
+                .None => strip_prefix_str(body, "0D")
+            }
+            if hex_0d is .Some(hd) {
+                parse_u64_hex(hd)
+            } else {
+                parse_u64_dec(trim_end_u_suffix(body))
+            }
+        }
+    }
+    match v_opt {
+        .Some(v) => .Some(if neg { wrap_neg_u64(v) } else { v })
+        .None => .None
+    }
+}
+
+priv fn parse_maxntid(dirs: str) -> Option<(u32, u32, u32)> {
+    let db = std.bytes.of_str(dirs)
+    let kws: [str; 2] = [".reqntid", ".maxntid"]
+    for kw in kws {
+        if find_keyword_bytes(db.view_of(), 0u64, kw) is .Some(idx) {
+            let rest = trim_bytes_str(db.view_of(), idx + kw.len(), db.len())
+            let rb = std.bytes.of_str(rest)
+            let v0: u32 = 1u32
+            let v1: u32 = 1u32
+            let v2: u32 = 1u32
+            let n: u64 = 0u64
+            let i: u64 = 0u64
+            while i < rb.len() {
+                while i < rb.len() {
+                    let c = rb[i]
+                    if c == ',' || c == ';' || is_ascii_ws(c) {
+                        i += 1u64
+                    } else {
+                        break
+                    }
+                }
+                let st = i
+                while i < rb.len() {
+                    let c = rb[i]
+                    if c == ',' || c == ';' || is_ascii_ws(c) {
+                        break
+                    }
+                    i += 1u64
+                }
+                if i == st {
+                    continue
+                }
+                let tok = slice_utf8(rb.view_of(), st, i)
+                if tok.starts_with(".") {
+                    break
+                }
+                if parse_u64_dec(tok) is .Some(v) {
+                    if v <= std.u32.MAX.to_u64() {
+                        let c = if v == 0u64 { 1u32 } else { v.to_u32() }
+                        if n == 0u64 {
+                            v0 = c
+                            n = 1u64
+                        } else if n == 1u64 {
+                            v1 = c
+                            n = 2u64
+                        } else if n == 2u64 {
+                            v2 = c
+                            n = 3u64
+                        }
+                    }
+                }
+            }
+            if n > 0u64 {
+                return .Some((v0, v1, v2))
+            }
+        }
+    }
+    .None
+}
+
+priv fn split_pred(s_in: str) -> (Option<str>, str) fails { CubinError } {
+    let s = s_in.trim()
+    if strip_prefix_str(s, "@") is .Some(rest) {
+        let rb = std.bytes.of_str(rest)
+        let i: u64 = 0u64
+        while i < rb.len() && !is_ascii_ws(rb[i]) {
+            i += 1u64
+        }
+        if i >= rb.len() {
+            fail err_malformed("malformed predicated instruction \"$s\"")
+        }
+        let pred = slice_utf8(rb.view_of(), 0u64, i)
+        let body = trim_bytes_str(rb.view_of(), i, rb.len())
+        return (.Some(move pred), move body)
+    }
+    (.None, s)
+}
+
+priv fn split_opcode(s_in: str) -> (str, str) {
+    let s = s_in.trim()
+    let sb = std.bytes.of_str(s)
+    let i: u64 = 0u64
+    while i < sb.len() && !is_ascii_ws(sb[i]) {
+        i += 1u64
+    }
+    if i < sb.len() {
+        (slice_utf8(sb.view_of(), 0u64, i), trim_bytes_str(sb.view_of(), i, sb.len()))
+    } else {
+        (s, "")
+    }
+}
+
+priv fn parse_vec_operands(s: str) -> Vec<str> fails { CubinError } {
+    let t = s.trim()
+    let .Some(after_l) = strip_prefix_str(t, "{") else {
+        fail err_malformed("expected '{...}' operand, got \"$s\"")
+    }
+    let .Some(inner) = strip_suffix_str(after_l, "}") else {
+        fail err_malformed("expected '{...}' operand, got \"$s\"")
+    }
+    let parts = split_byte(inner, ',')
+    let out: Vec<str> = []
+    for p in parts {
+        let pt = p.trim()
+        if !pt.is_empty() {
+            out.push(move pt)
+        }
+    }
+    out
+}
+
+priv fn split_tex_bracket(s: str) -> (str, str) fails { CubinError } {
+    let t = s.trim()
+    let .Some(after_l) = strip_prefix_str(t, "[") else {
+        fail err_malformed("expected '[handle, {coords}]', got \"$s\"")
+    }
+    let .Some(inner) = strip_suffix_str(after_l, "]") else {
+        fail err_malformed("expected '[handle, {coords}]', got \"$s\"")
+    }
+    let parts = split_top_level(inner, ',')
+    if parts.len() < 2u64 {
+        fail err_malformed("malformed tex/surf operand \"$s\"")
+    }
+    (parts[0u64].trim(), parts[1u64].trim())
+}
+
+priv fn split_sym_offset(s_in: str) -> Option<(str, i64)> {
+    let s = s_in.trim()
+    let sb = std.bytes.of_str(s)
+    if sb.len() <= 1u64 {
+        return .None
+    }
+    for i in 1u64..sb.len() {
+        let c = sb[i]
+        if c == '+' || c == '-' {
+            let lhs = trim_bytes_str(sb.view_of(), 0u64, i)
+            let rhs = trim_bytes_str(sb.view_of(), i, sb.len())
+            let num_str = match strip_prefix_str(rhs, "+-") {
+                .Some(r) => "-$r"
+                .None => match strip_prefix_str(rhs, "+") {
+                    .Some(r) => r
+                    .None => rhs
+                }
+            }
+            let parsed_i: Option<i64> = try std.num.parse_i64(num_str)
+            if parsed_i is .Some(v) {
+                return .Some((move lhs, v))
+            }
+        }
+    }
+    .None
+}
+
+priv fn sanitize_reg(name: str, inline_tag: Option<u64>) -> str {
+    let out = std.text.Builder.new()
+    match inline_tag {
+        .Some(tag) => out.push_str("i${tag}_")
+        .None => {
+            if name.starts_with("%") {
+                out.push_str("r_")
+            } else {
+                out.push_str("v_")
+            }
+        }
+    }
+    let trimmed = trim_start_byte(name, '%')
+    let tb = std.bytes.of_str(trimmed)
+    for c in tb {
+        if is_ascii_alnum(c) {
+            out.push_byte(c)
+        } else {
+            out.push_byte('_')
+        }
+    }
+    out.finish()
+}
+
+priv fn sanitize_ident(name: str) -> str {
+    let out = std.text.Builder.new()
+    let nb = std.bytes.of_str(name)
+    for c in nb {
+        if is_ascii_alnum(c) {
+            out.push_byte(c)
+        } else {
+            out.push_byte('_')
+        }
+    }
+    let res = out.finish()
+    if res.is_empty() { "fn" } else { res }
+}
+
+priv fn count_substr(hay: str, needle: str) -> u64 {
+    let hb = std.bytes.of_str(hay)
+    let nb = std.bytes.of_str(needle)
+    if nb.is_empty() {
+        return 0u64
+    }
+    let count: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < hb.len() {
+        let .Some(hit) = find_subslice(hb.view_of(), pos, nb.view_of()) else {
+            break
+        }
+        count += 1u64
+        pos = hit + nb.len()
+    }
+    count
+}
+
+priv fn has_mod(mods: [str], want: str) -> bool {
+    for m in mods {
+        if m == want {
+            return true
+        }
+    }
+    false
+}
+
+priv fn format_mods(mods: [str]) -> str {
+    let out = std.text.Builder.new()
+    out.push_byte('[')
+    for i in 0u64..mods.len() {
+        if i > 0u64 {
+            out.push_str(", ")
+        }
+        out.push_byte('"')
+        out.push_str(mods[i])
+        out.push_byte('"')
+    }
+    out.push_byte(']')
+    out.finish()
+}
+
+priv fn repeat_indent(depth: u64) -> str {
+    let out = std.text.Builder.new()
+    for _ in 0u64..depth {
+        out.push_str("    ")
+    }
+    out.finish()
+}

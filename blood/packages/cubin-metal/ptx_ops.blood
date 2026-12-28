@@ -1,0 +1,1171 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Core PTX instruction lowering: dispatch, `mov`, `cvta`, `cvt`, `ld`, `st`,
+/// arithmetic, unary, bitwise, shifts, bitfield (`bfe`/`bfi`/`bfind`), `selp`,
+/// `setp`, `set`, and modifier/comparison helpers.
+namespace cubin_metal
+
+priv fn arg_at(args: [str], i: u64, op: str) -> str fails { CubinError } {
+    if i < args.len() {
+        args[i].clone()
+    } else {
+        fail err_malformed("$op: missing operand $i (got ${args.len()})")
+    }
+}
+
+priv fn last_ty(mods: [str], op: str) -> ValTy fails { CubinError } {
+    let i = mods.len()
+    while i > 0u64 {
+        i -= 1u64
+        if val_ty_from_ptx(mods[i]) is .Some(vt) {
+            return vt
+        }
+    }
+    fail err_malformed("missing type modifier in $op.${format_mods(mods)}")
+}
+
+priv fn check_mods_list(op: str, mods: [str], allow_types: bool, allowed: [str]) fails { CubinError } {
+    for m in mods {
+        if allow_types && val_ty_from_ptx(m).is_some() {
+            continue
+        }
+        if !has_mod(allowed, m) {
+            fail err_unsup("unsupported modifier \"$m\" in $op (${format_mods(mods)})")
+        }
+    }
+}
+
+priv fn check_mods_slice(op: str, mods: [str], from: u64, allow_types: bool, allowed: [str]) fails { CubinError } {
+    for i in from..mods.len() {
+        let m = mods[i]
+        if allow_types && val_ty_from_ptx(m).is_some() {
+            continue
+        }
+        if !has_mod(allowed, m) {
+            fail err_unsup("unsupported modifier \"$m\" in $op (${format_mods(mods)})")
+        }
+    }
+}
+
+priv fn wrap_ftz(ty: ValTy, expr: str) -> str fails { CubinError } {
+    match ty {
+        .F16 => "ptx_ftz_f16($expr)"
+        .F16x2 => "ptx_ftz_f16x2($expr)"
+        .F32 => "ptx_ftz_f32($expr)"
+        _ => fail err_unsup("unsupported ftz type")
+    }
+}
+
+priv fn wrap_relu(ty: ValTy, expr: str) -> str fails { CubinError } {
+    match ty {
+        .F16 => "ptx_relu_f16($expr)"
+        .F16x2 => "ptx_relu_f16x2($expr)"
+        .F32 => "ptx_relu_f32($expr)"
+        _ => fail err_unsup("unsupported relu type")
+    }
+}
+
+priv fn unsigned_msl_for_bits(bits: u32) -> str {
+    match bits {
+        8u32 => "uint8_t"
+        16u32 => "uint16_t"
+        32u32 => "uint32_t"
+        64u32 => "uint64_t"
+        _ => "uint32_t"
+    }
+}
+
+priv fn wrapping_bin(op: str, a: str, b: str, ty: ValTy) -> str {
+    let ut = unsigned_msl_for_bits(val_ty_bits(ty))
+    let core = "$ut($ut($a) $op $ut($b))"
+    if val_ty_is_signed(ty) { "${val_ty_msl_type(ty)}($core)" } else { core }
+}
+
+priv fn wrapping_neg(a: str, ty: ValTy) -> str {
+    let ut = unsigned_msl_for_bits(val_ty_bits(ty))
+    let core = "$ut(0u - $ut($a))"
+    if val_ty_is_signed(ty) { "${val_ty_msl_type(ty)}($core)" } else { core }
+}
+
+priv fn f64_cmp_mask(cmp: str, op: str) -> u32 fails { CubinError } {
+    match cmp {
+        "eq" => 2u32
+        "ne" => 5u32
+        "lt" => 1u32
+        "le" => 3u32
+        "gt" => 4u32
+        "ge" => 6u32
+        "equ" => 10u32
+        "neu" => 13u32
+        "ltu" => 9u32
+        "leu" => 11u32
+        "gtu" => 12u32
+        "geu" => 14u32
+        "num" => 7u32
+        "nan" => 8u32
+        _ => fail err_unsup("unsupported f64 cmp \"$cmp\" in $op")
+    }
+}
+
+priv fn emit_cmp(cmp: str, a: str, b: str, ty: ValTy, op: str) -> str fails { CubinError } {
+    if val_ty_is_float(ty) {
+        match cmp {
+            "eq" => "(($a) == ($b))"
+            "ne" => "((($a) != ($b)) && !metal::isnan($a) && !metal::isnan($b))"
+            "lt" => "(($a) < ($b))"
+            "le" => "(($a) <= ($b))"
+            "gt" => "(($a) > ($b))"
+            "ge" => "(($a) >= ($b))"
+            "equ" => "((($a) == ($b)) || metal::isnan($a) || metal::isnan($b))"
+            "neu" => "!(($a) == ($b))"
+            "ltu" => "!(($a) >= ($b))"
+            "leu" => "!(($a) > ($b))"
+            "gtu" => "!(($a) <= ($b))"
+            "geu" => "!(($a) < ($b))"
+            "num" => "(!metal::isnan($a) && !metal::isnan($b))"
+            "nan" => "(metal::isnan($a) || metal::isnan($b))"
+            _ => fail err_unsup("unsupported float cmp \"$cmp\" in $op")
+        }
+    } else {
+        let sym = match cmp {
+            "eq" => "=="
+            "ne" => "!="
+            "lt" | "lo" => "<"
+            "le" | "ls" => "<="
+            "gt" | "hi" => ">"
+            "ge" | "hs" => ">="
+            _ => fail err_unsup("unsupported int cmp \"$cmp\" in $op")
+        }
+        "(($a) $sym ($b))"
+    }
+}
+
+priv fn combine_bool_op(bo: str, lhs: str, rhs: str) -> str {
+    match bo {
+        "and" => "(($lhs) && ($rhs))"
+        "or" => "(($lhs) || ($rhs))"
+        _ => "(($lhs) != ($rhs))"
+    }
+}
+
+priv struct MemMods {
+    space: MemSpace
+    vec_n: u64
+    volatile: bool
+    fence_scope: Option<str>
+    ty: ValTy
+}
+
+priv fn parse_mem_mods(mods: [str], op: str) -> MemMods fails { CubinError } {
+    let space: MemSpace = .Global
+    let vec_n: u64 = 1u64
+    let volatile = false
+    let ordered = false
+    let has_sem = false
+    let scope: Option<str> = .None
+    let ty_opt: Option<ValTy> = .None
+    for m in mods {
+        match m {
+            "global" => space = .Global
+            "shared" => space = .Shared
+            "local" => space = .Local
+            "param" => space = .Param
+            "const" => space = .Const
+            "volatile" => volatile = true
+            "v2" => vec_n = 2u64
+            "v4" => vec_n = 4u64
+            "ca" | "cg" | "cs" | "lu" | "cv" | "wb" | "wt" | "nc" | "weak" | "L1::no_allocate" => {}
+            "relaxed" => {
+                volatile = true
+                has_sem = true
+            }
+            "acquire" if op == "ld" => {
+                volatile = true
+                ordered = true
+                has_sem = true
+            }
+            "release" if op == "st" => {
+                volatile = true
+                ordered = true
+                has_sem = true
+            }
+            "gpu" => scope = .Some("thread_scope_device")
+            "cta" => scope = .Some("thread_scope_threadgroup")
+            _ => {
+                if val_ty_from_ptx(m) is .Some(vt) {
+                    ty_opt = .Some(vt)
+                } else {
+                    fail err_unsup("unsupported memory modifier \"$m\" in $op.${format_mods(mods)}")
+                }
+            }
+        }
+    }
+    if scope.is_some() && !has_sem {
+        fail err_unsup("unexpected scope without memory ordering in $op.${format_mods(mods)}")
+    }
+    let fence_scope: Option<str> = if ordered {
+        if space != .Global && space != .Shared {
+            fail err_unsup("unsupported ordered memory space in $op.${format_mods(mods)}")
+        }
+        let .Some(sc) = scope else {
+            fail err_unsup("missing .cta/.gpu scope in $op.${format_mods(mods)}")
+        }
+        .Some(move sc)
+    } else {
+        .None
+    }
+    let .Some(ty) = ty_opt else {
+        fail err_malformed("missing memory type in $op.${format_mods(mods)}")
+    }
+    MemMods { space, vec_n, volatile, fence_scope: move fence_scope, ty }
+}
+
+priv fn lower_instr(
+    mut ctx: EmitCtx,
+    env: KernelEnv,
+    protos: Map<str, CallProto>,
+    op: str,
+    rest: str,
+) -> str fails { CubinError } {
+    let parts = split_byte(op, '.')
+    let base = parts[0u64].clone()
+    let mods = parts.slice(1u64, parts.len())
+    let args: Vec<str> = if rest.trim().is_empty() {
+        []
+    } else {
+        split_top_level_trimmed(rest, ',')
+    }
+    let mv = mods.view_of()
+    let av = args.view_of()
+    match base {
+        "mov" => lower_mov(mut ctx, env, mv, av)?
+        "cvta" => lower_cvta(mut ctx, env, mv, av)?
+        "cvt" => lower_cvt(mut ctx, env, mv, av)?
+        "ld" => lower_ld(mut ctx, env, mv, av)?
+        "st" => lower_st(mut ctx, env, mv, av)?
+        "add" | "sub" | "mul" | "mad" | "fma" | "div" | "rem" | "min" | "max" => {
+            lower_arith(mut ctx, env, base, mv, av)?
+        }
+        "abs" | "neg" | "rcp" | "ex2" | "sqrt" | "rsqrt" | "lg2" | "sin" | "cos" | "tanh" => {
+            lower_unary(mut ctx, env, base, mv, av)?
+        }
+        "popc" => {
+            let ty = last_ty(mv, op)?
+            let a = read_val(mut ctx, env, arg_at(av, 1u64, op)?, ty)?
+            write_val(mut ctx, arg_at(av, 0u64, op)?, .U32, "uint32_t(metal::popcount($a))")?
+        }
+        "copysign" => {
+            let ty = last_ty(mv, op)?
+            let a = read_val(mut ctx, env, arg_at(av, 1u64, op)?, ty)?
+            let b = read_val(mut ctx, env, arg_at(av, 2u64, op)?, ty)?
+            // PTX copysign d, a, b: sign of a, magnitude of b (opposite of C++ copysign).
+            write_val(mut ctx, arg_at(av, 0u64, op)?, ty, "metal::copysign(($b), ($a))")?
+        }
+        "and" | "or" | "xor" => lower_bitbin(mut ctx, env, base, mv, av)?
+        "not" => {
+            let ty = last_ty(mv, op)?
+            let a = read_val(mut ctx, env, arg_at(av, 1u64, op)?, ty)?
+            let expr = if ty == .Pred { "!($a)" } else { "~($a)" }
+            write_val(mut ctx, arg_at(av, 0u64, op)?, ty, expr)?
+        }
+        "shl" | "shr" => lower_shift(mut ctx, env, base, mv, av)?
+        "bfe" => lower_bfe(mut ctx, env, mv, av)?
+        "bfi" => lower_bfi(mut ctx, env, mv, av)?
+        "bfind" => lower_bfind(mut ctx, env, mv, av)?
+        "selp" => {
+            let ty = last_ty(mv, op)?
+            let a = read_val(mut ctx, env, arg_at(av, 1u64, op)?, ty)?
+            let b = read_val(mut ctx, env, arg_at(av, 2u64, op)?, ty)?
+            let c = eval_pred(mut ctx, env, arg_at(av, 3u64, op)?)?
+            write_val(mut ctx, arg_at(av, 0u64, op)?, ty, "(($c) ? ($a) : ($b))")?
+        }
+        "setp" => lower_setp(mut ctx, env, mv, av, op)?
+        "set" => lower_set(mut ctx, env, mv, av, op)?
+        "bar" => lower_bar(mv, av, op)?
+        "membar" | "fence" => lower_membar_fence(base, mv, op)?
+        "shfl" => lower_shfl(mut ctx, env, mv, av, op)?
+        "vote" => lower_vote(mut ctx, env, mv, av, op)?
+        "activemask" => {
+            let allow: [str; 1] = ["b32"]
+            check_mods_list(op, mv, false, allow)?
+            write_val(mut ctx, arg_at(av, 0u64, op)?, .U32, "uint32_t(metal::simd_vote::vote_t(metal::simd_ballot(true)))")?
+        }
+        "prmt" => lower_prmt(mut ctx, env, mv, av, op)?
+        "dp2a" => lower_dp2a(mut ctx, env, mv, av, op)?
+        "dp4a" => lower_dp4a(mut ctx, env, mv, av, op)?
+        "cp" => lower_cp(mut ctx, env, mv, av, op)?
+        "movmatrix" => lower_movmatrix(mut ctx, env, mv, av, op)?
+        "ldmatrix" => lower_ldmatrix(mut ctx, env, mv, av, op)?
+        "mma" => lower_mma(mut ctx, env, mv, av, op)?
+        "wmma" => lower_wmma(mut ctx, env, mv, av, op)?
+        "atom" | "red" => lower_atom(mut ctx, env, base, mv, av, op)?
+        "tex" => lower_tex(mut ctx, env, mv, av, op)?
+        "tld4" => lower_tld4(mut ctx, env, mv, av, op)?
+        "suld" => lower_suld(mut ctx, env, mv, av, op)?
+        "sust" => lower_sust(mut ctx, env, mv, av, op)?
+        "trap" => if env.kernel_uses_func_exit { "_exited = true; return;" } else { "return;" }
+        "call" => lower_call(mut ctx, env, protos, av)?
+        _ => fail err_unsup("unsupported PTX opcode \"$op\" (args: $rest)")
+    }
+}
+
+priv fn lower_mov(mut ctx: EmitCtx, env: KernelEnv, mods: [str], args: [str]) -> str fails { CubinError } {
+    let ty = last_ty(mods, "mov")?
+    let dst = arg_at(args, 0u64, "mov")?
+    let src = arg_at(args, 1u64, "mov")?
+    if dst.starts_with("{") {
+        let elems = parse_vec_operands(dst)?
+        let sv = read_val(mut ctx, env, src, ty)?
+        let t = ctx_next_tmp(mut ctx, "mv")
+        let out = "${val_ty_msl_type(ty)} $t = $sv; "
+        match (ty, elems.len()) {
+            (.U32, 2u64) => {
+                out.push(write_val(mut ctx, elems[0u64], .U16, "uint16_t($t & 0xffffu)")?)
+                out.push(" ")
+                out.push(write_val(mut ctx, elems[1u64], .U16, "uint16_t($t >> 16u)")?)
+            }
+            (.U32, 4u64) => {
+                for k in 0u64..4u64 {
+                    out.push(write_val(mut ctx, elems[k], .U8, "uint8_t(($t >> ${k * 8u64}u) & 0xffu)")?)
+                    out.push(" ")
+                }
+            }
+            (.U64, 2u64) => {
+                out.push(write_val(mut ctx, elems[0u64], .U32, "uint32_t($t)")?)
+                out.push(" ")
+                out.push(write_val(mut ctx, elems[1u64], .U32, "uint32_t($t >> 32u)")?)
+            }
+            (.U16, 2u64) => {
+                out.push(write_val(mut ctx, elems[0u64], .U8, "uint8_t($t & 0xffu)")?)
+                out.push(" ")
+                out.push(write_val(mut ctx, elems[1u64], .U8, "uint8_t($t >> 8u)")?)
+            }
+            _ => fail err_unsup("unsupported mov unpack <- ${elems.len()} elems")
+        }
+        return out
+    }
+    if src.starts_with("{") {
+        let elems = parse_vec_operands(src)?
+        let expr = match (ty, elems.len()) {
+            (.U32, 2u64) => {
+                let a = read_val(mut ctx, env, elems[0u64], .U16)?
+                let b = read_val(mut ctx, env, elems[1u64], .U16)?
+                "(uint32_t($a) | (uint32_t($b) << 16u))"
+            }
+            (.U32, 4u64) => {
+                let a = read_val(mut ctx, env, elems[0u64], .U8)?
+                let b = read_val(mut ctx, env, elems[1u64], .U8)?
+                let c = read_val(mut ctx, env, elems[2u64], .U8)?
+                let d = read_val(mut ctx, env, elems[3u64], .U8)?
+                "(uint32_t($a) | (uint32_t($b) << 8u) | (uint32_t($c) << 16u) | (uint32_t($d) << 24u))"
+            }
+            (.U64, 2u64) => {
+                let a = read_val(mut ctx, env, elems[0u64], .U32)?
+                let b = read_val(mut ctx, env, elems[1u64], .U32)?
+                "(uint64_t($a) | (uint64_t($b) << 32u))"
+            }
+            (.U16, 2u64) => {
+                let a = read_val(mut ctx, env, elems[0u64], .U8)?
+                let b = read_val(mut ctx, env, elems[1u64], .U8)?
+                "uint16_t(uint32_t($a) | (uint32_t($b) << 8u))"
+            }
+            _ => fail err_unsup("unsupported mov pack <- ${elems.len()} elems")
+        }
+        return write_val(mut ctx, dst, ty, expr)?
+    }
+    let sv = read_val(mut ctx, env, src, ty)?
+    write_val(mut ctx, dst, ty, sv)?
+}
+
+priv fn lower_cvta(mut ctx: EmitCtx, env: KernelEnv, mods: [str], args: [str]) -> str fails { CubinError } {
+    let ok = (mods.len() == 2u64 && mods[0u64] == "global" && (mods[1u64] == "u32" || mods[1u64] == "u64"))
+        || (mods.len() == 3u64 && mods[0u64] == "to" && mods[1u64] == "global" && (mods[2u64] == "u32" || mods[2u64] == "u64"))
+    if !ok {
+        fail err_unsup("unsupported cvta address space/modifiers ${format_mods(mods)}")
+    }
+    let src_op = arg_at(args, 1u64, "cvta")?
+    if is_const_sym_op(ctx, env, src_op) {
+        fail err_unsup("cvta on module-scope .const variable is not supported")
+    }
+    let ty = last_ty(mods, "cvta")?
+    let sv = read_val(mut ctx, env, src_op, ty)?
+    write_val(mut ctx, arg_at(args, 0u64, "cvta")?, ty, sv)?
+}
+
+priv fn mods_end_with2(mods: [str], a: str, b: str) -> bool {
+    mods.len() >= 2u64 && mods[mods.len() - 2u64] == a && mods[mods.len() - 1u64] == b
+}
+
+priv fn lower_cvt(mut ctx: EmitCtx, env: KernelEnv, mods: [str], args: [str]) -> str fails { CubinError } {
+    if has_mod(mods, "e4m3x2") {
+        let allow: [str; 6] = ["e4m3x2", "f16x2", "f32", "rn", "satfinite", "relu"]
+        check_mods_list("cvt", mods, false, allow)?
+        let dst = arg_at(args, 0u64, "cvt")?
+        let relu_s = if has_mod(mods, "relu") { "true" } else { "false" }
+        if mods_end_with2(mods, "f16x2", "e4m3x2") {
+            let sv = read_val(mut ctx, env, arg_at(args, 1u64, "cvt")?, .U16)?
+            return write_val(mut ctx, dst, .U32, "ptx_e4m3x2_to_f16x2($sv)")?
+        }
+        if mods_end_with2(mods, "e4m3x2", "f16x2") {
+            let sv = read_val(mut ctx, env, arg_at(args, 1u64, "cvt")?, .U32)?
+            return write_val(mut ctx, dst, .U16, "ptx_f16x2_to_e4m3x2($sv, $relu_s)")?
+        }
+        if mods_end_with2(mods, "e4m3x2", "f32") {
+            let a = read_val(mut ctx, env, arg_at(args, 1u64, "cvt")?, .F32)?
+            let b = read_val(mut ctx, env, arg_at(args, 2u64, "cvt")?, .F32)?
+            return write_val(mut ctx, dst, .U16, "ptx_f32x2_to_e4m3x2($a, $b, $relu_s)")?
+        }
+    }
+    let tys: Vec<ValTy> = []
+    let raw_tys: Vec<str> = []
+    let rnd = ""
+    let sat = false
+    let satfinite = false
+    let relu = false
+    let ftz = false
+    for m in mods {
+        if val_ty_from_ptx(m) is .Some(vt) {
+            tys.push(vt)
+            raw_tys.push(m.clone())
+        } else if m == "rn" || m == "rz" || m == "rm" || m == "rp"
+            || m == "rni" || m == "rzi" || m == "rmi" || m == "rpi"
+        {
+            rnd = m.clone()
+        } else if m == "sat" {
+            sat = true
+        } else if m == "satfinite" {
+            satfinite = true
+        } else if m == "relu" {
+            relu = true
+        } else if m == "ftz" {
+            ftz = true
+        } else {
+            fail err_unsup("unsupported cvt modifier \"$m\" in ${format_mods(mods)}")
+        }
+    }
+    if sat && relu {
+        fail err_unsup("unsupported cvt.sat.relu ${format_mods(mods)}")
+    }
+    if sat && satfinite {
+        fail err_unsup("unsupported cvt.sat.satfinite ${format_mods(mods)}")
+    }
+    if tys.len() != 2u64 {
+        fail err_malformed("bad cvt modifiers: ${format_mods(mods)}")
+    }
+    let dst_ty = tys[0u64]
+    let src_ty = tys[1u64]
+    let dst = arg_at(args, 0u64, "cvt")?
+    if dst_ty == .F16x2 && src_ty == .F32 {
+        if rnd != "" && rnd != "rn" {
+            fail err_unsup("unsupported cvt rounding \"$rnd\" (F32 -> F16x2)")
+        }
+        let a = read_val(mut ctx, env, arg_at(args, 1u64, "cvt")?, .F32)?
+        let b = read_val(mut ctx, env, arg_at(args, 2u64, "cvt")?, .F32)?
+        if ftz {
+            a = wrap_ftz(.F32, a)?
+            b = wrap_ftz(.F32, b)?
+        }
+        if satfinite {
+            a = "ptx_satfinite_f16($a)"
+            b = "ptx_satfinite_f16($b)"
+        }
+        let expr = "half2(half($b), half($a))"
+        if relu {
+            expr = "ptx_relu_f16x2($expr)"
+        } else if sat {
+            expr = "metal::saturate($expr)"
+        }
+        return write_val(mut ctx, dst, .F16x2, expr)?
+    }
+    let dst_f64 = raw_tys[0u64] == "f64"
+    let src_f64 = raw_tys[1u64] == "f64"
+    if satfinite && !(src_ty == .F32 && dst_ty == .F16 && raw_tys[1u64] == "f32" && raw_tys[0u64] == "f16") {
+        fail err_unsup("unsupported cvt.satfinite ${format_mods(mods)}")
+    }
+    let sv = read_val(mut ctx, env, arg_at(args, 1u64, "cvt")?, src_ty)?
+    if ftz {
+        if src_ty != .F32 && dst_ty != .F32 {
+            fail err_unsup("unsupported cvt.ftz ${format_mods(mods)}")
+        }
+        if src_ty == .F32 {
+            sv = wrap_ftz(.F32, sv)?
+        }
+    }
+    let is_int_rnd = rnd == "rni" || rnd == "rzi" || rnd == "rmi" || rnd == "rpi"
+    let is_dir_rnd = rnd == "rz" || rnd == "rm" || rnd == "rp"
+    let dmt = val_ty_msl_type(dst_ty)
+    let expr = if src_f64 && dst_f64 {
+        if is_int_rnd { fail err_unsup("unsupported cvt rounding \"$rnd\" on f64") }
+        if sat { "ptx_f64_sat($sv)" } else { move sv }
+    } else if src_f64 && val_ty_is_float(dst_ty) {
+        if is_dir_rnd || rnd == "rzi" || rnd == "rmi" || rnd == "rpi" {
+            fail err_unsup("unsupported cvt rounding \"$rnd\" from f64")
+        }
+        let conv = match dst_ty {
+            .F32 => "ptx_f64_to_f32($sv)"
+            .F16 => "ptx_f64_to_f16($sv)"
+            _ => fail err_unsup("unsupported cvt from f64")
+        }
+        if sat { "metal::saturate($conv)" } else { move conv }
+    } else if src_f64 {
+        fail err_unsup("unsupported cvt from f64")
+    } else if dst_f64 {
+        if is_int_rnd || (is_dir_rnd && (src_ty == .S64 || src_ty == .U64)) {
+            fail err_unsup("unsupported cvt rounding \"$rnd\" to f64")
+        }
+        let conv = match src_ty {
+            .F32 => "ptx_f32_to_f64($sv)"
+            .F16 => "ptx_f32_to_f64(float($sv))"
+            t if val_ty_is_signed(t) => "ptx_i64_to_f64(int64_t($sv))"
+            _ => "ptx_u64_to_f64(uint64_t($sv))"
+        }
+        if sat { "ptx_f64_sat($conv)" } else { move conv }
+    } else if val_ty_is_float(src_ty) && val_ty_is_float(dst_ty) {
+        if satfinite {
+            sv = "ptx_satfinite_f16($sv)"
+        }
+        let conv = match rnd {
+            "rmi" => "$dmt(metal::floor(float($sv)))"
+            "rpi" => "$dmt(metal::ceil(float($sv)))"
+            "rzi" => "$dmt(metal::trunc(float($sv)))"
+            "rni" => "$dmt(metal::rint(float($sv)))"
+            "" | "rn" => "$dmt($sv)"
+            "rz" | "rm" | "rp" if val_ty_bits(src_ty) <= val_ty_bits(dst_ty) => "$dmt($sv)"
+            "rz" | "rm" | "rp" if src_ty == .F32 && dst_ty == .F16 => {
+                let mode = if rnd == "rz" { 0u32 } else if rnd == "rm" { 1u32 } else { 2u32 }
+                "ptx_f32_to_f16_dir($sv, ${mode}u)"
+            }
+            _ => fail err_unsup("unsupported float cvt rounding \"$rnd\" ${format_mods(mods)}")
+        }
+        if sat { "metal::saturate($conv)" } else { move conv }
+    } else if val_ty_is_float(src_ty) && !val_ty_is_float(dst_ty) {
+        let rf = "float($sv)"
+        let r = match rnd {
+            "rm" | "rmi" => "metal::floor($rf)"
+            "rp" | "rpi" => "metal::ceil($rf)"
+            "rz" | "rzi" => "metal::trunc($rf)"
+            "rn" | "rni" => "metal::rint($rf)"
+            _ => "metal::trunc($rf)"
+        }
+        match dst_ty {
+            .S32 => "ptx_f2i_s32($r)"
+            .U32 => "ptx_f2i_u32($r)"
+            .S16 => "int16_t(metal::clamp(ptx_f2i_s32($r), -32768, 32767))"
+            .U16 => "uint16_t(metal::min(ptx_f2i_u32($r), 65535u))"
+            .S8 => "int8_t(metal::clamp(ptx_f2i_s32($r), -128, 127))"
+            .U8 => "uint8_t(metal::min(ptx_f2i_u32($r), 255u))"
+            .S64 => "ptx_f2i_s64($r)"
+            .U64 => "ptx_f2i_u64($r)"
+            _ => "$dmt($r)"
+        }
+    } else if val_ty_is_float(dst_ty) {
+        if is_dir_rnd || rnd == "rzi" || rnd == "rmi" || rnd == "rpi" {
+            let exact = ((src_ty == .S8 || src_ty == .U8 || src_ty == .S16 || src_ty == .U16) && dst_ty == .F32)
+                || ((src_ty == .S8 || src_ty == .U8) && dst_ty == .F16)
+            if !exact || is_int_rnd {
+                fail err_unsup("unsupported int-to-float cvt rounding \"$rnd\" ${format_mods(mods)}")
+            }
+        }
+        let conv = "$dmt($sv)"
+        if sat { "metal::saturate($conv)" } else { move conv }
+    } else if sat {
+        match (val_ty_is_signed(src_ty), dst_ty) {
+            (true, .S8) => "int8_t(metal::clamp(int64_t($sv), int64_t(-128), int64_t(127)))"
+            (true, .S16) => "int16_t(metal::clamp(int64_t($sv), int64_t(-32768), int64_t(32767)))"
+            (true, .S32) => "int32_t(metal::clamp(int64_t($sv), int64_t(-2147483648), int64_t(2147483647)))"
+            (true, .S64) => "int64_t($sv)"
+            (true, .U8) => "uint8_t(metal::min(uint64_t(metal::max(int64_t($sv), int64_t(0))), uint64_t(255u)))"
+            (true, .U16) => "uint16_t(metal::min(uint64_t(metal::max(int64_t($sv), int64_t(0))), uint64_t(65535u)))"
+            (true, .U32) => "uint32_t(metal::min(uint64_t(metal::max(int64_t($sv), int64_t(0))), uint64_t(4294967295u)))"
+            (true, .U64) => "uint64_t(metal::max(int64_t($sv), int64_t(0)))"
+            (false, .U8) => "uint8_t(metal::min(uint64_t($sv), uint64_t(255u)))"
+            (false, .U16) => "uint16_t(metal::min(uint64_t($sv), uint64_t(65535u)))"
+            (false, .U32) => "uint32_t(metal::min(uint64_t($sv), uint64_t(4294967295u)))"
+            (false, .U64) => "uint64_t($sv)"
+            (false, .S8) => "int8_t(metal::min(uint64_t($sv), uint64_t(127u)))"
+            (false, .S16) => "int16_t(metal::min(uint64_t($sv), uint64_t(32767u)))"
+            (false, .S32) => "int32_t(metal::min(uint64_t($sv), uint64_t(2147483647u)))"
+            (false, .S64) => "int64_t(metal::min(uint64_t($sv), uint64_t(9223372036854775807ull)))"
+            _ => fail err_unsup("unsupported saturating int cvt ${format_mods(mods)}")
+        }
+    } else {
+        "$dmt($sv)"
+    }
+    if ftz && dst_ty == .F32 {
+        expr = wrap_ftz(.F32, expr)?
+    }
+    if relu && (!val_ty_is_float(dst_ty) || dst_f64) {
+        fail err_unsup("unsupported cvt.relu ${format_mods(mods)}")
+    }
+    if relu {
+        expr = wrap_relu(dst_ty, expr)?
+    }
+    write_val(mut ctx, dst, dst_ty, expr)?
+}
+
+priv fn lower_ld(mut ctx: EmitCtx, env: KernelEnv, mods: [str], args: [str]) -> str fails { CubinError } {
+    let mm = parse_mem_mods(mods, "ld")?
+    let dst = arg_at(args, 0u64, "ld")?
+    let addr_op = arg_at(args, 1u64, "ld")?
+    let dsts: Vec<str> = if mm.vec_n == 1u64 {
+        [dst]
+    } else {
+        let v = parse_vec_operands(dst)?
+        if v.len() != mm.vec_n {
+            fail err_malformed("ld.v${mm.vec_n} expected ${mm.vec_n} destinations, got ${v.len()}")
+        }
+        move v
+    }
+    let esz = val_ty_bytes(mm.ty)
+    let mt = val_ty_msl_type(mm.ty)
+    if mm.space == .Param {
+        let loc = resolve_param_loc(mut ctx, env, addr_op)?
+        let out = ""
+        let tmps: Vec<str> = Vec.with_capacity(mm.vec_n)
+        for k in 0u64..mm.vec_n {
+            let vt = ctx_next_tmp(mut ctx, "lv")
+            let off = k * esz
+            let load_expr = match loc {
+                .EntryConst { offset } => "*(constant $mt*)(_params + ${offset + off}u)"
+                .EntryExpr { expr } => "*(constant $mt*)(_params + (($expr) + ${off}u))"
+                .LocalPtr { base, offset } => {
+                    let bo = (wrap_add_i64_to_u64(off, offset) & 0xFFFF_FFFFu64).to_u32()
+                    "*(thread const $mt*)($base + ${bo}u)"
+                }
+            }
+            out.push("$mt $vt = $load_expr; ")
+            tmps.push(move vt)
+        }
+        for k in 0u64..dsts.len() {
+            out.push(write_val(mut ctx, dsts[k], mm.ty, tmps[k])?)
+            out.push(" ")
+        }
+        return out
+    }
+    let eff_space: MemSpace = if mm.space == .Global && is_const_sym_op(ctx, env, addr_op) { .Const } else { mm.space }
+    let addr_ty: ValTy = match eff_space {
+        .Shared | .Const => .U32
+        _ => .U64
+    }
+    let addr = parse_mem_addr(mut ctx, env, addr_op, addr_ty)?
+    let at = ctx_next_tmp(mut ctx, "la")
+    let out = "${val_ty_msl_type(addr_ty)} $at = $addr; "
+    let tmps: Vec<str> = Vec.with_capacity(mm.vec_n)
+    let sm_sp = if env.shared_in_device { "device" } else { "threadgroup" }
+    let lmem = if ctx.cur_scc.is_some() { "_fr._lmem" } else { "_lmem" }
+    for k in 0u64..mm.vec_n {
+        let vt = ctx_next_tmp(mut ctx, "lv")
+        let off = k * esz
+        let load_expr = match eff_space {
+            .Global if mm.volatile => "*(volatile device const $mt*)(uintptr_t)($at + ${off}ull)"
+            .Global => "*(device const $mt*)(uintptr_t)($at + ${off}ull)"
+            .Shared if mm.volatile => "*(volatile $sm_sp $mt*)(_smem + ($at + ${off}u))"
+            .Shared => "*($sm_sp const $mt*)(_smem + ($at + ${off}u))"
+            .Const => "*(constant $mt*)(_cmem + ($at + ${off}u))"
+            .Local => "*(thread const $mt*)($lmem + (uint32_t($at) + ${off}u))"
+            .Param => fail err_malformed("unexpected param space")
+        }
+        out.push("$mt $vt = $load_expr; ")
+        tmps.push(move vt)
+    }
+    if mm.fence_scope is .Some(scope) {
+        out.push("metal::atomic_thread_fence(metal::mem_flags::mem_device | metal::mem_flags::mem_threadgroup | metal::mem_flags::mem_texture, metal::memory_order_seq_cst, metal::$scope); ")
+    }
+    for k in 0u64..dsts.len() {
+        out.push(write_val(mut ctx, dsts[k], mm.ty, tmps[k])?)
+        out.push(" ")
+    }
+    out
+}
+
+priv fn lower_st(mut ctx: EmitCtx, env: KernelEnv, mods: [str], args: [str]) -> str fails { CubinError } {
+    let mm = parse_mem_mods(mods, "st")?
+    let addr_op = arg_at(args, 0u64, "st")?
+    let src = arg_at(args, 1u64, "st")?
+    let srcs: Vec<str> = if mm.vec_n == 1u64 {
+        [src]
+    } else {
+        let v = parse_vec_operands(src)?
+        if v.len() != mm.vec_n {
+            fail err_malformed("st.v${mm.vec_n} expected ${mm.vec_n} sources, got ${v.len()}")
+        }
+        move v
+    }
+    let esz = val_ty_bytes(mm.ty)
+    let mt = val_ty_msl_type(mm.ty)
+    if mm.space == .Param {
+        let loc = resolve_param_loc(mut ctx, env, addr_op)?
+        let .LocalPtr { base, offset } = loc else {
+            fail err_unsup("st.param into kernel .entry parameter is not supported")
+        }
+        let out = ""
+        for k in 0u64..srcs.len() {
+            let sv = read_val(mut ctx, env, srcs[k], mm.ty)?
+            let bo = (wrap_add_i64_to_u64(k * esz, offset) & 0xFFFF_FFFFu64).to_u32()
+            out.push("*(thread $mt*)($base + ${bo}u) = $sv; ")
+        }
+        return out
+    }
+    if mm.space == .Global && is_const_sym_op(ctx, env, addr_op) {
+        fail err_unsup("st to module-scope .const variable is not supported")
+    }
+    let addr_ty: ValTy = match mm.space {
+        .Shared | .Const => .U32
+        _ => .U64
+    }
+    let addr = parse_mem_addr(mut ctx, env, addr_op, addr_ty)?
+    let at = ctx_next_tmp(mut ctx, "sa")
+    let out = "${val_ty_msl_type(addr_ty)} $at = $addr; "
+    if mm.fence_scope is .Some(scope) {
+        out.push("metal::atomic_thread_fence(metal::mem_flags::mem_device | metal::mem_flags::mem_threadgroup | metal::mem_flags::mem_texture, metal::memory_order_seq_cst, metal::$scope); ")
+    }
+    let sm_sp = if env.shared_in_device { "device" } else { "threadgroup" }
+    let lmem = if ctx.cur_scc.is_some() { "_fr._lmem" } else { "_lmem" }
+    for k in 0u64..srcs.len() {
+        let sv = read_val(mut ctx, env, srcs[k], mm.ty)?
+        let off = k * esz
+        match mm.space {
+            .Global if mm.volatile => out.push("*(volatile device $mt*)(uintptr_t)($at + ${off}ull) = $sv; ")
+            .Global => out.push("*(device $mt*)(uintptr_t)($at + ${off}ull) = $sv; ")
+            .Shared if mm.volatile => out.push("*(volatile $sm_sp $mt*)(_smem + ($at + ${off}u)) = $sv; ")
+            .Shared => out.push("*($sm_sp $mt*)(_smem + ($at + ${off}u)) = $sv; ")
+            .Local => out.push("*(thread $mt*)($lmem + (uint32_t($at) + ${off}u)) = $sv; ")
+            .Const | .Param => fail err_unsup("st.const is not supported")
+        }
+    }
+    out
+}
+
+priv fn find_dir_round(mods: [str]) -> Option<str> {
+    for m in mods {
+        if m == "rz" || m == "rm" || m == "rp" {
+            return .Some(m.clone())
+        }
+    }
+    .None
+}
+
+priv fn lower_arith(mut ctx: EmitCtx, env: KernelEnv, base: str, mods: [str], args: [str]) -> str fails { CubinError } {
+    let allow_mul = base == "mul" || base == "mad"
+    for m in mods {
+        if val_ty_from_ptx(m).is_some() { continue }
+        let ok = m == "sat" || m == "relu" || m == "rn" || m == "rz" || m == "rm" || m == "rp"
+            || m == "ftz" || m == "approx" || m == "full"
+            || (allow_mul && (m == "lo" || m == "hi" || m == "wide"))
+        if !ok {
+            fail err_unsup("unsupported modifier \"$m\" in $base (${format_mods(mods)})")
+        }
+    }
+    let ty = last_ty(mods, base)?
+    let is_f64 = has_mod(mods, "f64")
+    let sat = has_mod(mods, "sat")
+    let relu = has_mod(mods, "relu")
+    let ftz = has_mod(mods, "ftz")
+    if ftz && (is_f64 || !val_ty_is_float(ty)) {
+        fail err_unsup("unsupported $base.ftz (${format_mods(mods)})")
+    }
+    let relu_op = base == "add" || base == "sub" || base == "mul" || base == "fma" || base == "mad" || base == "min" || base == "max"
+    if relu && (sat || is_f64 || !val_ty_is_float(ty) || !relu_op) {
+        fail err_unsup("unsupported $base.relu (${format_mods(mods)})")
+    }
+    let is_wide = has_mod(mods, "wide")
+    let is_hi = has_mod(mods, "hi")
+    let dst = arg_at(args, 0u64, base)?
+
+    if is_f64 {
+        if find_dir_round(mods) is .Some(rm) {
+            fail err_unsup("unsupported $base.$rm.f64 rounding mode")
+        }
+        let a = read_val(mut ctx, env, arg_at(args, 1u64, base)?, .U64)?
+        let b = read_val(mut ctx, env, arg_at(args, 2u64, base)?, .U64)?
+        let expr = match base {
+            "add" => "ptx_f64_add($a, $b)"
+            "sub" => "ptx_f64_sub($a, $b)"
+            "mul" => "ptx_f64_mul($a, $b)"
+            "div" => "ptx_f64_div($a, $b)"
+            "min" => "ptx_f64_min($a, $b)"
+            "max" => "ptx_f64_max($a, $b)"
+            _ => fail err_unsup("unsupported $base.f64")
+        }
+        if sat { expr = "ptx_f64_sat($expr)" }
+        return write_val(mut ctx, dst, .U64, expr)?
+    }
+
+    if (base == "mul" || base == "mad") && is_wide {
+        let (out_ty, cast_fn): (ValTy, str) = match ty {
+            .S16 => (.S32, "int32_t")
+            .U16 => (.U32, "uint32_t")
+            .S32 => (.S64, "int64_t")
+            .U32 => (.U64, "uint64_t")
+            _ => fail err_unsup("unsupported $base.wide type")
+        }
+        if sat {
+            fail err_unsup("unsupported saturating $base.wide ${format_mods(mods)}")
+        }
+        let a = read_val(mut ctx, env, arg_at(args, 1u64, base)?, ty)?
+        let b = read_val(mut ctx, env, arg_at(args, 2u64, base)?, ty)?
+        let prod = "($cast_fn($a) * $cast_fn($b))"
+        let expr = if base == "mad" {
+            let c = read_val(mut ctx, env, arg_at(args, 3u64, base)?, out_ty)?
+            wrapping_bin("+", prod, c, out_ty)
+        } else {
+            move prod
+        }
+        return write_val(mut ctx, dst, out_ty, expr)?
+    }
+
+    let dir_rnd = find_dir_round(mods)
+    let f32_dir_mode: Option<u32> = if ty == .F32 && (base == "add" || base == "sub" || base == "mul") {
+        match dir_rnd {
+            .Some("rz") => .Some(0u32)
+            .Some("rm") => .Some(1u32)
+            .Some("rp") => .Some(2u32)
+            _ => .None
+        }
+    } else {
+        .None
+    }
+    if val_ty_is_float(ty) && f32_dir_mode.is_none() {
+        if dir_rnd is .Some(rm) {
+            fail err_unsup("unsupported $base.$rm rounding mode")
+        }
+    }
+    let a = read_val(mut ctx, env, arg_at(args, 1u64, base)?, ty)?
+    let b = read_val(mut ctx, env, arg_at(args, 2u64, base)?, ty)?
+    if ftz {
+        a = wrap_ftz(ty, a)?
+        b = wrap_ftz(ty, b)?
+    }
+    let expr = match base {
+        "add" => match f32_dir_mode {
+            .Some(mode) => "ptx_f32_add_dir(($a), ($b), ${mode}u)"
+            .None if val_ty_is_float(ty) => "(($a) + ($b))"
+            .None if sat && ty == .S32 => "metal::addsat(($a), ($b))"
+            .None => wrapping_bin("+", a, b, ty)
+        }
+        "sub" => match f32_dir_mode {
+            .Some(mode) => "ptx_f32_sub_dir(($a), ($b), ${mode}u)"
+            .None if val_ty_is_float(ty) => "(($a) - ($b))"
+            .None if sat && ty == .S32 => "metal::subsat(($a), ($b))"
+            .None => wrapping_bin("-", a, b, ty)
+        }
+        "mul" if is_hi => match ty {
+            .S16 => "int16_t((int32_t($a) * int32_t($b)) >> 16)"
+            .U16 => "uint16_t((uint32_t($a) * uint32_t($b)) >> 16u)"
+            .S32 => "int32_t((int64_t($a) * int64_t($b)) >> 32)"
+            .U32 => "uint32_t((uint64_t($a) * uint64_t($b)) >> 32u)"
+            _ => "metal::mulhi(($a), ($b))"
+        }
+        "mul" => match f32_dir_mode {
+            .Some(mode) => "ptx_f32_mul_dir(($a), ($b), ${mode}u)"
+            .None if val_ty_is_float(ty) => "(($a) * ($b))"
+            .None => wrapping_bin("*", a, b, ty)
+        }
+        "mad" if is_hi => {
+            let c = read_val(mut ctx, env, arg_at(args, 3u64, base)?, ty)?
+            let hi = match ty {
+                .S32 => "int32_t((int64_t($a) * int64_t($b)) >> 32)"
+                .U32 => "uint32_t((uint64_t($a) * uint64_t($b)) >> 32u)"
+                _ => "metal::mulhi(($a), ($b))"
+            }
+            if sat && ty == .S32 { "metal::addsat(($hi), ($c))" } else { wrapping_bin("+", hi, c, ty) }
+        }
+        "mad" | "fma" => {
+            let c = read_val(mut ctx, env, arg_at(args, 3u64, base)?, ty)?
+            if val_ty_is_float(ty) {
+                if ftz { c = wrap_ftz(ty, c)? }
+                "metal::fma(($a), ($b), ($c))"
+            } else {
+                let prod = wrapping_bin("*", a, b, ty)
+                wrapping_bin("+", prod, c, ty)
+            }
+        }
+        "div" => {
+            if val_ty_is_float(ty) {
+                "(($a) / ($b))"
+            } else {
+                let z = if val_ty_bits(ty) == 64u32 { "0ull" } else { "0u" }
+                "(($b) != 0 ? (($a) / ($b)) : ${val_ty_msl_type(ty)}($z))"
+            }
+        }
+        "rem" => {
+            let z = if val_ty_bits(ty) == 64u32 { "0ull" } else { "0u" }
+            "(($b) != 0 ? (($a) % ($b)) : ${val_ty_msl_type(ty)}($z))"
+        }
+        "min" => "metal::min(($a), ($b))"
+        "max" => "metal::max(($a), ($b))"
+        _ => fail err_unsup("unsupported arithmetic op $base")
+    }
+    if ftz { expr = wrap_ftz(ty, expr)? }
+    let int_sat_ok = ty == .S32 && (base == "add" || base == "sub" || (base == "mad" && is_hi))
+    if relu {
+        expr = wrap_relu(ty, expr)?
+    } else if sat && val_ty_is_float(ty) {
+        expr = "metal::saturate($expr)"
+    } else if sat && !int_sat_ok {
+        fail err_unsup("unsupported integer saturation in $base ${format_mods(mods)}")
+    }
+    write_val(mut ctx, dst, ty, expr)?
+}
+
+priv fn lower_unary(mut ctx: EmitCtx, env: KernelEnv, base: str, mods: [str], args: [str]) -> str fails { CubinError } {
+    let allow: [str; 7] = ["sat", "rn", "rz", "rm", "rp", "ftz", "approx"]
+    check_mods_list(base, mods, true, allow)?
+    let ty = last_ty(mods, base)?
+    let is_f64 = has_mod(mods, "f64")
+    let sat = has_mod(mods, "sat")
+    let ftz = has_mod(mods, "ftz")
+    if ftz && (is_f64 || !val_ty_is_float(ty)) {
+        fail err_unsup("unsupported $base.ftz (${format_mods(mods)})")
+    }
+    let a = read_val(mut ctx, env, arg_at(args, 1u64, base)?, ty)?
+    if is_f64 {
+        if find_dir_round(mods) is .Some(rm) {
+            fail err_unsup("unsupported $base.$rm.f64 rounding mode")
+        }
+        let expr = match base {
+            "abs" => "(($a) & 0x7fffffffffffffffull)"
+            "neg" => "(($a) ^ 0x8000000000000000ull)"
+            "rcp" => "ptx_f64_div(0x3ff0000000000000ull, $a)"
+            "sqrt" => "ptx_f64_sqrt($a)"
+            "rsqrt" => "ptx_f64_div(0x3ff0000000000000ull, ptx_f64_sqrt($a))"
+            _ => fail err_unsup("unsupported $base.f64")
+        }
+        if sat { expr = "ptx_f64_sat($expr)" }
+        return write_val(mut ctx, arg_at(args, 0u64, base)?, .U64, expr)?
+    }
+    if val_ty_is_float(ty) {
+        if find_dir_round(mods) is .Some(rm) {
+            fail err_unsup("unsupported $base.$rm rounding mode")
+        }
+    }
+    if ftz { a = wrap_ftz(ty, a)? }
+    let expr = match base {
+        "abs" => "metal::abs(($a))"
+        "neg" => if val_ty_is_float(ty) { "(-($a))" } else { wrapping_neg(a, ty) }
+        "rcp" => "(${val_ty_msl_type(ty)}(1.0f) / ($a))"
+        "ex2" => "metal::exp2(($a))"
+        "lg2" => "metal::log2(($a))"
+        "sqrt" => "metal::sqrt(($a))"
+        "rsqrt" => "metal::rsqrt(($a))"
+        "sin" => "metal::sin(($a))"
+        "cos" => "metal::cos(($a))"
+        "tanh" => "metal::tanh(($a))"
+        _ => fail err_unsup("unsupported unary op $base")
+    }
+    if ftz { expr = wrap_ftz(ty, expr)? }
+    if sat && val_ty_is_float(ty) {
+        expr = "metal::saturate($expr)"
+    } else if sat {
+        fail err_unsup("unsupported integer saturation in $base ${format_mods(mods)}")
+    }
+    write_val(mut ctx, arg_at(args, 0u64, base)?, ty, expr)?
+}
+
+priv fn lower_bitbin(mut ctx: EmitCtx, env: KernelEnv, base: str, mods: [str], args: [str]) -> str fails { CubinError } {
+    let empty: [str; 0] = []
+    check_mods_list(base, mods, true, empty)?
+    let ty = last_ty(mods, base)?
+    let a = read_val(mut ctx, env, arg_at(args, 1u64, base)?, ty)?
+    let b = read_val(mut ctx, env, arg_at(args, 2u64, base)?, ty)?
+    let sym = match (base, ty == .Pred) {
+        ("and", true) => "&&"
+        ("or", true) => "||"
+        ("xor", true) => "!="
+        ("and", false) => "&"
+        ("or", false) => "|"
+        _ => "^"
+    }
+    write_val(mut ctx, arg_at(args, 0u64, base)?, ty, "(($a) $sym ($b))")?
+}
+
+priv fn lower_shift(mut ctx: EmitCtx, env: KernelEnv, base: str, mods: [str], args: [str]) -> str fails { CubinError } {
+    let empty: [str; 0] = []
+    check_mods_list(base, mods, true, empty)?
+    let ty = last_ty(mods, base)?
+    let a = read_val(mut ctx, env, arg_at(args, 1u64, base)?, ty)?
+    let s = read_val(mut ctx, env, arg_at(args, 2u64, base)?, .U32)?
+    let expr = match (base, ty) {
+        ("shl", .U16) => "ptx_shl16($a, $s)"
+        ("shl", .U32) => "ptx_shl32($a, $s)"
+        ("shl", .U64) => "ptx_shl64($a, $s)"
+        ("shr", .U16) => "ptx_shru16($a, $s)"
+        ("shr", .S16) => "ptx_shrs16($a, $s)"
+        ("shr", .U32) => "ptx_shru32($a, $s)"
+        ("shr", .S32) => "ptx_shrs32($a, $s)"
+        ("shr", .U64) => "ptx_shru64($a, $s)"
+        ("shr", .S64) => "ptx_shrs64($a, $s)"
+        _ => fail err_unsup("unsupported shift $base.${format_mods(mods)}")
+    }
+    write_val(mut ctx, arg_at(args, 0u64, base)?, ty, expr)?
+}
+
+priv fn lower_bfe(mut ctx: EmitCtx, env: KernelEnv, mods: [str], args: [str]) -> str fails { CubinError } {
+    let empty: [str; 0] = []
+    check_mods_list("bfe", mods, true, empty)?
+    let ty = last_ty(mods, "bfe")?
+    let a = read_val(mut ctx, env, arg_at(args, 1u64, "bfe")?, ty)?
+    let pos = read_val(mut ctx, env, arg_at(args, 2u64, "bfe")?, .U32)?
+    let len = read_val(mut ctx, env, arg_at(args, 3u64, "bfe")?, .U32)?
+    let expr = match ty {
+        .U32 => "ptx_bfe_u32($a, $pos, $len)"
+        .S32 => "ptx_bfe_s32($a, $pos, $len)"
+        .U64 => "ptx_bfe_u64($a, $pos, $len)"
+        .S64 => "ptx_bfe_s64($a, $pos, $len)"
+        _ => fail err_unsup("unsupported bfe type")
+    }
+    write_val(mut ctx, arg_at(args, 0u64, "bfe")?, ty, expr)?
+}
+
+priv fn lower_bfi(mut ctx: EmitCtx, env: KernelEnv, mods: [str], args: [str]) -> str fails { CubinError } {
+    let empty: [str; 0] = []
+    check_mods_list("bfi", mods, true, empty)?
+    let ty = last_ty(mods, "bfi")?
+    let a = read_val(mut ctx, env, arg_at(args, 1u64, "bfi")?, ty)?
+    let b = read_val(mut ctx, env, arg_at(args, 2u64, "bfi")?, ty)?
+    let pos = read_val(mut ctx, env, arg_at(args, 3u64, "bfi")?, .U32)?
+    let len = read_val(mut ctx, env, arg_at(args, 4u64, "bfi")?, .U32)?
+    let expr = match ty {
+        .U32 => "ptx_bfi32($a, $b, $pos, $len)"
+        .U64 => "ptx_bfi64($a, $b, $pos, $len)"
+        _ => fail err_unsup("unsupported bfi type")
+    }
+    write_val(mut ctx, arg_at(args, 0u64, "bfi")?, ty, expr)?
+}
+
+priv fn lower_bfind(mut ctx: EmitCtx, env: KernelEnv, mods: [str], args: [str]) -> str fails { CubinError } {
+    let allow: [str; 1] = ["shiftamt"]
+    check_mods_list("bfind", mods, true, allow)?
+    let ty = last_ty(mods, "bfind")?
+    let shiftamt = has_mod(mods, "shiftamt")
+    let a = read_val(mut ctx, env, arg_at(args, 1u64, "bfind")?, ty)?
+    let expr = match (ty, shiftamt) {
+        (.U32, true) => "(($a) == 0u ? 0xffffffffu : metal::clz($a))"
+        (.U32, false) => "(($a) == 0u ? 0xffffffffu : (31u - metal::clz($a)))"
+        (.S32, true) => "ptx_bfind_s32($a, true)"
+        (.S32, false) => "ptx_bfind_s32($a, false)"
+        _ => fail err_unsup("unsupported bfind modifiers ${format_mods(mods)}")
+    }
+    write_val(mut ctx, arg_at(args, 0u64, "bfind")?, .U32, expr)?
+}
+
+priv fn find_bool_op(mods: [str]) -> Option<str> {
+    for m in mods {
+        if m == "and" || m == "or" || m == "xor" {
+            return .Some(m.clone())
+        }
+    }
+    .None
+}
+
+priv fn lower_setp(mut ctx: EmitCtx, env: KernelEnv, mods: [str], args: [str], op: str) -> str fails { CubinError } {
+    let ty = last_ty(mods, op)?
+    let is_f64 = has_mod(mods, "f64")
+    if mods.is_empty() {
+        fail err_malformed("missing cmp in $op")
+    }
+    let cmp = mods[0u64].clone()
+    let allow: [str; 4] = ["and", "or", "xor", "ftz"]
+    check_mods_slice(op, mods, 1u64, true, allow)?
+    let ftz = has_mod(mods, "ftz")
+    if ftz && (is_f64 || !val_ty_is_float(ty)) {
+        fail err_unsup("unsupported ftz in $op")
+    }
+    let bool_op = find_bool_op(mods)
+    let a = read_val(mut ctx, env, arg_at(args, 1u64, op)?, ty)?
+    let b = read_val(mut ctx, env, arg_at(args, 2u64, op)?, ty)?
+    if ftz {
+        a = wrap_ftz(ty, a)?
+        b = wrap_ftz(ty, b)?
+    }
+    let raw_cond = if is_f64 { "((ptx_f64_cmp_mask(($a), ($b)) & ${f64_cmp_mask(cmp, op)?}u) != 0u)" } else { emit_cmp(cmp, a, b, ty, op)? }
+    let dst = arg_at(args, 0u64, op)?
+    if split_once_byte(dst, '|') is .Some((p, q)) {
+        let t = ctx_next_tmp(mut ctx, "sp")
+        let not_t = "!$t"
+        let (out, p_expr, q_expr) = match bool_op {
+            .Some(bo) => {
+                let c = eval_pred(mut ctx, env, arg_at(args, 3u64, op)?)?
+                let cv = ctx_next_tmp(mut ctx, "sc")
+                ("bool $t = $raw_cond; bool $cv = $c; ", combine_bool_op(bo, t, cv), combine_bool_op(bo, not_t, cv))
+            }
+            .None => ("bool $t = $raw_cond; ", move t, move not_t)
+        }
+        out.push(write_val(mut ctx, p, .Pred, p_expr)?)
+        out.push(" ")
+        out.push(write_val(mut ctx, q, .Pred, q_expr)?)
+        out
+    } else if bool_op is .Some(bo) {
+        let c = eval_pred(mut ctx, env, arg_at(args, 3u64, op)?)?
+        write_val(mut ctx, dst, .Pred, combine_bool_op(bo, raw_cond, c))?
+    } else {
+        write_val(mut ctx, dst, .Pred, raw_cond)?
+    }
+}
+
+priv fn lower_set(mut ctx: EmitCtx, env: KernelEnv, mods: [str], args: [str], op: str) -> str fails { CubinError } {
+    if mods.is_empty() {
+        fail err_malformed("missing cmp in $op")
+    }
+    let cmp = mods[0u64].clone()
+    let allow: [str; 4] = ["and", "or", "xor", "ftz"]
+    check_mods_slice(op, mods, 1u64, true, allow)?
+    let raw_tys: Vec<str> = []
+    let tys: Vec<ValTy> = []
+    for m in mods {
+        if val_ty_from_ptx(m) is .Some(vt) {
+            raw_tys.push(m.clone())
+            tys.push(vt)
+        }
+    }
+    if tys.len() != 2u64 {
+        fail err_unsup("unsupported set modifiers in $op")
+    }
+    let dst_ty = tys[0u64]
+    let src_ty = tys[1u64]
+    let dst_f64 = raw_tys[0u64] == "f64"
+    let src_f64 = raw_tys[1u64] == "f64"
+    let ftz = has_mod(mods, "ftz")
+    if ftz && (src_f64 || !val_ty_is_float(src_ty)) {
+        fail err_unsup("unsupported ftz in $op")
+    }
+    let a = read_val(mut ctx, env, arg_at(args, 1u64, op)?, src_ty)?
+    let b = read_val(mut ctx, env, arg_at(args, 2u64, op)?, src_ty)?
+    if ftz {
+        a = wrap_ftz(src_ty, a)?
+        b = wrap_ftz(src_ty, b)?
+    }
+    let bool_op = find_bool_op(mods)
+    if src_ty == .F16x2 && (dst_ty == .F16x2 || dst_ty == .U32 || dst_ty == .S32) {
+        let ta = ctx_next_tmp(mut ctx, "sa")
+        let tb = ctx_next_tmp(mut ctx, "sb")
+        let cx = emit_cmp(cmp, "$ta.x", "$tb.x", .F16, op)?
+        let cy = emit_cmp(cmp, "$ta.y", "$tb.y", .F16, op)?
+        let out = "half2 $ta = $a; half2 $tb = $b; "
+        if bool_op is .Some(bo) {
+            let c = eval_pred(mut ctx, env, arg_at(args, 3u64, op)?)?
+            let cv = ctx_next_tmp(mut ctx, "sc")
+            out.push("bool $cv = $c; ")
+            cx = combine_bool_op(bo, cx, cv)
+            cy = combine_bool_op(bo, cy, cv)
+        }
+        if dst_ty == .F16x2 {
+            out.push(write_val(mut ctx, arg_at(args, 0u64, op)?, .F16x2, "half2(($cx) ? half(1.0h) : half(0.0h), ($cy) ? half(1.0h) : half(0.0h))")?)
+        } else {
+            out.push(write_val(mut ctx, arg_at(args, 0u64, op)?, .U32, "((($cx) ? 0xffffu : 0u) | (($cy) ? 0xffff0000u : 0u))")?)
+        }
+        return out
+    }
+    let c = if src_f64 { "((ptx_f64_cmp_mask(($a), ($b)) & ${f64_cmp_mask(cmp, op)?}u) != 0u)" } else { emit_cmp(cmp, a, b, src_ty, op)? }
+    if bool_op is .Some(bo) {
+        let pred = eval_pred(mut ctx, env, arg_at(args, 3u64, op)?)?
+        c = combine_bool_op(bo, c, pred)
+    }
+    let expr = if dst_f64 {
+        "(($c) ? 0x3ff0000000000000ull : 0ull)"
+    } else if val_ty_is_float(dst_ty) {
+        "(($c) ? ${val_ty_msl_type(dst_ty)}(1.0f) : ${val_ty_msl_type(dst_ty)}(0.0f))"
+    } else {
+        "(($c) ? ${val_ty_msl_type(dst_ty)}(-1) : ${val_ty_msl_type(dst_ty)}(0))"
+    }
+    write_val(mut ctx, arg_at(args, 0u64, op)?, dst_ty, expr)?
+}

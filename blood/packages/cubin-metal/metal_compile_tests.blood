@@ -1,0 +1,788 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live Apple `xcrun metal -x metal -std=metal4.0 -c - -o /dev/null` validation
+/// compiling every translated PTX kernel fixture produced by `cubin_metal`.
+namespace cubin_metal
+
+priv fn probe_xcrun_metal() -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("xcrun")
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, "metal")
+    match (try std.sys.Process.run_status(cmd)) {
+        .Ok(out) => match out.status {
+            .Code { code } if code == 0u8 => !out.stdout.trim().is_empty()
+            _ => false
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn compile_msl4_stdin(label: str, msl: str) -> Result<(), str> needs { std.sys.Process } {
+    let cmd = std.sys.command("xcrun")
+    std.sys.arg(mut cmd, "metal")
+    std.sys.arg(mut cmd, "-x")
+    std.sys.arg(mut cmd, "metal")
+    std.sys.arg(mut cmd, "-std=metal4.0")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "-")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, "/dev/null")
+    let child = match (try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())) {
+        .Ok(c) => c
+        .Err(err) => return .Err("$label: failed to spawn xcrun metal: ${err.kind.message()}")
+    }
+    let _ = try child.write_all(std.bytes.of_str(msl))
+    child.close_stdin()
+    let out = match (try child.close()) {
+        .Ok(o) => o
+        .Err(err) => return .Err("$label: failed to close xcrun metal: ${err.kind.message()}")
+    }
+    match out.status {
+        .Code { code } if code == 0u8 => .Ok(())
+        .Code { code } => .Err("$label: metal exited $code:\n${out.stderr}")
+        .Signal { number } => .Err("$label: metal killed by signal $number:\n${out.stderr}")
+        .Unknown => .Err("$label: metal exited with unknown status:\n${out.stderr}")
+    }
+}
+
+priv fn check_translate_and_compile(
+    label: str,
+    ptx: str,
+    opts: TranslateOptions,
+    mut compiled: u64,
+    mut failures: Vec<str>,
+) needs { std.sys.Process } {
+    match (try translate_ptx_to_msl(ptx, opts)) {
+        .Ok(tk) => match compile_msl4_stdin(label, tk.msl) {
+            .Ok(_) => compiled += 1u64
+            .Err(msg) => failures.push(move msg)
+        }
+        .Err(e) => failures.push("$label: translate failed: ${e.message()}")
+    }
+}
+
+priv struct KernelCase {
+    label: str
+    ptx: str
+    entry: str
+    nax: bool
+    fp8_nax: bool
+    force_dev_smem: bool
+    warps: u64
+    extra: str
+}
+
+priv fn kcase(label: str, ptx: str) -> KernelCase {
+    KernelCase {
+        label: label.clone()
+        ptx: ptx.clone()
+        entry: ""
+        nax: false
+        fp8_nax: false
+        force_dev_smem: false
+        warps: 1u64
+        extra: ""
+    }
+}
+
+priv fn build_live_kernel_cases() -> Vec<KernelCase> {
+    let cases: Vec<KernelCase> = []
+
+    cases.push(kcase("vec_add", r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .entry vec_add(.param .u64 a, .param .u64 b, .param .u64 c, .param .u32 n) {
+    .reg .pred %p0; .reg .u32 %r<4>; .reg .f32 %f<3>; .reg .u64 %rd<7>;
+    ld.param.u64 %rd0, [a]; ld.param.u64 %rd1, [b]; ld.param.u64 %rd2, [c]; ld.param.u32 %r0, [n];
+    mov.u32 %r1, %ctaid.x; mov.u32 %r2, %ntid.x; mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r1, %r1, %r2, %r3;
+    setp.ge.u32 %p0, %r1, %r0;
+    @%p0 bra DONE;
+    mul.wide.u32 %rd3, %r1, 4;
+    add.u64 %rd4, %rd0, %rd3; add.u64 %rd5, %rd1, %rd3; add.u64 %rd6, %rd2, %rd3;
+    ld.global.f32 %f0, [%rd4]; ld.global.f32 %f1, [%rd5];
+    add.rn.f32 %f2, %f0, %f1;
+    st.global.f32 [%rd6], %f2;
+DONE:
+    ret;
+}
+"#))
+
+    cases.push(kcase("saxpy_fma", r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .entry saxpy(.param .f32 alpha, .param .u64 x, .param .u64 y, .param .u32 n) {
+    .reg .pred %p0; .reg .u32 %r<2>; .reg .f32 %f<4>; .reg .u64 %rd<5>;
+    ld.param.f32 %f0, [alpha]; ld.param.u64 %rd0, [x]; ld.param.u64 %rd1, [y]; ld.param.u32 %r0, [n];
+    mov.u32 %r1, %tid.x;
+    setp.ge.u32 %p0, %r1, %r0;
+    @%p0 ret;
+    mul.wide.u32 %rd2, %r1, 4;
+    add.u64 %rd3, %rd0, %rd2; add.u64 %rd4, %rd1, %rd2;
+    ld.global.f32 %f1, [%rd3]; ld.global.f32 %f2, [%rd4];
+    fma.rn.f32 %f3, %f0, %f1, %f2;
+    st.global.f32 [%rd4], %f3;
+    ret;
+}
+"#))
+
+    cases.push(kcase("arith_loop_shfl_f16x2", r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .entry test_core(.param .u64 out_ptr, .param .u32 n_iters) {
+    .reg .pred %p<4>; .reg .b16 %rs<4>; .reg .b32 %r<16>; .reg .f32 %f<4>; .reg .b64 %rd<4>;
+    .shared .align 4 .b32 sm[32];
+    ld.param.u64 %rd0, [out_ptr]; ld.param.u32 %r0, [n_iters]; mov.u32 %r1, %tid.x;
+    mov.u32 %r2, 0; mov.u32 %r3, 1;
+LOOP:
+    setp.gt.u32 %p0, %r3, %r0;
+    @%p0 bra DONE;
+    add.s32 %r2, %r2, %r3; add.s32 %r3, %r3, 1;
+    bra LOOP;
+DONE:
+    mov.u32 %r4, sm; shl.b32 %r5, %r1, 2; add.s32 %r6, %r4, %r5;
+    st.shared.u32 [%r6], %r1;
+    bar.sync 0;
+    sub.s32 %r7, 31, %r1; shl.b32 %r7, %r7, 2; add.s32 %r7, %r4, %r7;
+    ld.shared.u32 %r8, [%r7];
+    shfl.sync.down.b32 %r9|%p1, %r1, 1, 31, -1;
+    shfl.sync.up.b32 %r10, %r1, 1, 0, -1;
+    shfl.sync.bfly.b32 %r11, %r1, 1, 31, -1;
+    shfl.sync.idx.b32 %r12, %r1, 0, 31, -1;
+    selp.u32 %r10, %r9, 999, %p1;
+    mov.f32 %f0, 0f40400000; mov.f32 %f1, 0f40000000;
+    { cvt.rn.f16x2.f32 %r11, %f0, %f1; }
+    { mov.f32 %f2, 0f40200000; cvt.rn.f16x2.f32 %r12, %f2, %f2; set.gt.f16x2.f16x2 %r13, %r11, %r12; }
+    st.global.u32 [%rd0], %r2; st.global.u32 [%rd0+4], %r8;
+    st.global.u32 [%rd0+8], %r10; st.global.u32 [%rd0+12], %r13;
+    ret;
+}
+"#))
+
+    cases.push(kcase("ldmatrix_mma_m16n8k16", r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .entry test_mma(.param .u64 out_ptr) {
+    .reg .b32 %r<24>; .reg .b64 %rd<2>;
+    .shared .align 16 .b8 sm_a[512];
+    ld.param.u64 %rd0, [out_ptr];
+    mov.u32 %r0, %tid.x;
+    ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%r14, %r15, %r16, %r17}, [sm_a];
+    ldmatrix.sync.aligned.x2.trans.m8n8.shared.b16 {%r18, %r19}, [sm_a];
+    ldmatrix.sync.aligned.x1.m8n8.shared.b16 {%r20}, [sm_a];
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%r2, %r3}, {%r14, %r15, %r16, %r17}, {%r18, %r19}, {%r20, %r20};
+    mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%r4, %r5}, {%r14, %r15}, {%r18}, {%r2, %r3};
+    st.global.u32 [%rd0], %r4; st.global.u32 [%rd0+4], %r5;
+    ret;
+}
+"#))
+
+    cases.push(kcase("atomics_all_and_red", r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .entry test_atom(.param .u64 p) {
+    .shared .align 4 .u32 sm[4];
+    .reg .u32 %r<10>; .reg .f32 %f0; .reg .u64 %rd<8>; .reg .s64 %sd<4>;
+    ld.param.u64 %rd0, [p];
+    atom.global.add.u32 %r0, [%rd0], 1;
+    atom.global.min.u32 %r1, [%rd0], 2;
+    atom.global.max.u32 %r2, [%rd0], 3;
+    atom.global.and.b32 %r3, [%rd0], 4;
+    atom.global.or.b32 %r4, [%rd0], 5;
+    atom.global.xor.b32 %r5, [%rd0], 6;
+    atom.global.exch.b32 %r6, [%rd0], 7;
+    atom.global.add.f32 %f0, [%rd0], 0f3f800000;
+    atom.shared.add.f32 %f0, [sm], 0f3f800000;
+    atom.global.add.u64 %rd1, [%rd0+8], 1;
+    atom.global.min.s64 %sd0, [%rd0+16], -1;
+    atom.global.min.s64 %sd1, [%rd0+24], -2;
+    red.global.max.u64 [%rd0+32], 99;
+    red.release.gpu.add.s32 [%rd0+40], 3;
+    atom.acquire.gpu.add.u32 %r7, [%rd0+44], 7;
+    atom.acq_rel.cta.add.s32 %r8, [sm+4], 1;
+    st.global.s64 [%rd0+48], %sd0;
+    ret;
+}
+"#))
+
+    cases.push(kcase("tex_tld4_suld_sust", r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .entry test_ts(.param .u64 t, .param .u64 s) {
+    .reg .b16 %rs<4>; .reg .b32 %r<16>; .reg .f32 %f<16>; .reg .u64 %rd<2>;
+    ld.param.u64 %rd0, [t]; ld.param.u64 %rd1, [s];
+    tex.base.2d.v4.f32.s32 {%f0, %f1, %f2, %f3}, [%rd0, {%r0, %r1}], {1, -1};
+    tex.level.2d.v4.f32.f32 {%f4, %f5, %f6, %f7}, [%rd0, {%f0, %f1}], 0f00000000;
+    tex.2d.v4.f16.f32 {%rs0, %rs1, %rs2, %rs3}, [%rd0, {%f0, %f1}];
+    tex.base.2d.v4.u32.s32 {%r2, %r3, %r4, %r5}, [%rd0, {%r0, %r1}];
+    tex.2d.v4.u32.f32 {%r6, %r7, %r8, %r9}, [%rd0, {%f0, %f1}];
+    tld4.r.2d.v4.f32.f32 {%f8, %f9, %f10, %f11}, [%rd0, {%f0, %f1}];
+    tld4.a.2d.v4.f16.f32 {%rs0, %rs1, %rs2, %rs3}, [%rd0, {%f0, %f1}];
+    suld.b.2d.v4.b32.zero {%r10, %r11, %r12, %r13}, [%rd1, {%r0, %r1}];
+    suld.p.2d.v4.f32.clamp {%f12, %f13, %f14, %f15}, [%rd1, {%r0, %r1}];
+    sust.p.2d.v4.b32.clamp [%rd1, {%r0, %r1}], {%f12, %f13, %f14, %f15};
+    sust.p.2d.b32.zero [%rd1, {%r0, %r1}], {%r6};
+    sust.b.2d.b32.trap [%rd1, {0, 0}], 0x40003c00;
+    sust.b.2d.v2.b16.zero [%rd1, {0, 0}], {%rs0, %rs1};
+    sust.b.2d.v4.b8.clamp [%rd1, {0, 0}], {%rs0, %rs1, %rs2, %rs3};
+    ret;
+}
+"#))
+
+    cases.push(kcase("dyn_smem_aliasing", r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.extern .shared .align 16 .b8 dyn_a[];
+.extern .shared .align 16 .u32 dyn_b[];
+.visible .entry test_dyn(.param .u64 out_ptr) {
+    .shared .align 4 .u32 stat[4];
+    .local .align 4 .u32 loc[4];
+    .reg .u32 %r<6>; .reg .u64 %rd0;
+    ld.param.u64 %rd0, [out_ptr];
+    mov.u32 %r0, %tid.x;
+    st.shared.u32 [stat], %r0;
+    st.shared.u32 [dyn_a], %r0;
+    st.local.u32 [loc], %r0;
+    bar.sync 0;
+    ld.shared.u32 %r1, [dyn_b];
+    ld.local.u32 %r2, [loc];
+    mov.u32 %r3, %dynamic_smem_size;
+    mov.u32 %r4, %total_smem_size;
+    add.u32 %r1, %r1, %r2; add.u32 %r1, %r1, %r3; add.u32 %r1, %r1, %r4;
+    st.global.u32 [%rd0], %r1;
+    ret;
+}
+"#))
+
+    cases.push(KernelCase {
+        label: "spilled_smem_and_ldmatrix"
+        ptx: r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .entry test_big(.param .u64 out_ptr) {
+    .shared .align 16 .u32 big[12288];
+    .reg .u32 %r<4>; .reg .u64 %rd0;
+    ld.param.u64 %rd0, [out_ptr];
+    ldmatrix.sync.aligned.x1.m8n8.shared.b16 {%r0}, [big];
+    ldmatrix.sync.aligned.x1.trans.m8n8.shared.b16 {%r1}, [big];
+    st.shared.u32 [big+49136], %r0;
+    bar.sync 0;
+    st.global.u32 [%rd0], %r1;
+    ret;
+}
+"#
+        entry: ""
+        nax: false
+        fp8_nax: false
+        force_dev_smem: true
+        warps: 1u64
+        extra: ""
+    })
+
+    cases.push(kcase("func_calls_and_exit", r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.extern .shared .align 16 .u32 dyn[];
+.func (.reg .u32 %ro) inner(.reg .u32 %t) {
+    .reg .pred %p;
+    setp.eq.u32 %p, %t, 1;
+    @%p exit;
+    shl.b32 %ro, %t, 1;
+    ret;
+}
+.func (.param .u32 r0, .param .u32 r1) pair_op(.param .align 8 .b8 pp[8]) {
+    .reg .u32 %a, %b;
+    ld.param.u32 %a, [pp+0]; ld.param.u32 %b, [pp+4];
+    st.param.u32 [r0], %a; st.param.u32 [r1], %b;
+    ret;
+}
+.visible .entry e(.param .u64 out_ptr) {
+    .reg .u32 %t, %v; .reg .u64 %rd0;
+    ld.param.u64 %rd0, [out_ptr]; mov.u32 %t, %tid.x;
+    call (%v), inner, (%t);
+    {
+        .param .align 8 .b8 pp[8]; .param .u32 rs;
+        st.param.u32 [pp+0], %v; st.param.u32 [pp+4], 3;
+        call.uni (rs, _), pair_op, (pp);
+        ld.param.u32 %v, [rs];
+    }
+    st.global.u32 [%rd0], %v;
+    ret;
+}
+"#))
+
+    cases.push(kcase("indirect_calls", r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.extern .func (.param .s32 _) __nv_popc(.param .s32 _);
+.func (.param .u32 r) f1(.param .u32 a) { .reg .u32 %x; ld.param.u32 %x, [a]; add.u32 %x, %x, 1; st.param.u32 [r], %x; ret; }
+.func (.param .u32 r) f2(.param .u32 a) { .reg .u32 %x; ld.param.u32 %x, [a]; mul.lo.u32 %x, %x, 2; st.param.u32 [r], %x; ret; }
+.visible .entry e(.param .u64 out_ptr) {
+    .reg .u32 %v; .reg .u64 %rd0, %fn, %fa, %fb; .reg .pred %p;
+    ld.param.u64 %rd0, [out_ptr];
+    mov.u64 %fa, f1; mov.u64 %fb, f2;
+    setp.eq.u32 %p, %tid.x, 0;
+    selp.u64 %fn, %fa, %fb, %p;
+    mov.u64 %fa, __nv_popc;
+    setp.eq.u32 %p, %tid.x, 2;
+    selp.u64 %fn, %fa, %fn, %p;
+    {
+        .param .b32 pa; .param .b32 pr;
+        st.param.b32 [pa], 7;
+        proto: .callprototype (.param .b32 _) _ (.param .b32 _);
+        call (pr), %fn, (pa), proto;
+        ld.param.b32 %v, [pr];
+    }
+    st.global.u32 [%rd0], %v;
+    ret;
+}
+"#))
+
+    cases.push(kcase("recursive_direct_fib", r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.func (.param .u32 r) fib(.param .u32 n) {
+    .reg .u32 %n, %a, %b, %m; .reg .pred %p;
+    ld.param.u32 %n, [n];
+    setp.le.u32 %p, %n, 1;
+    @%p bra BASE;
+    { .param .u32 pn; .param .u32 pr; sub.u32 %m, %n, 1; st.param.u32 [pn], %m; call (pr), fib, (pn); ld.param.u32 %a, [pr]; }
+    { .param .u32 pn; .param .u32 pr; sub.u32 %m, %n, 2; st.param.u32 [pn], %m; call (pr), fib, (pn); ld.param.u32 %b, [pr]; }
+    add.u32 %a, %a, %b; st.param.u32 [r], %a; ret;
+BASE:
+    st.param.u32 [r], %n; ret;
+}
+.visible .entry e(.param .u64 out_ptr) {
+    .reg .u32 %v; .reg .u64 %rd0;
+    ld.param.u64 %rd0, [out_ptr];
+    { .param .u32 pn; .param .u32 pr; st.param.u32 [pn], 5; call (pr), fib, (pn); ld.param.u32 %v, [pr]; }
+    st.global.u32 [%rd0], %v; ret;
+}
+"#))
+
+    cases.push(kcase("recursive_mutual_and_indirect", r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.func (.reg .u32 %ro) is_odd(.reg .u32 %n);
+.func (.reg .u32 %ro) is_even(.reg .u32 %n) {
+    .reg .pred %p; .reg .u32 %m; .reg .u64 %fp;
+    setp.eq.u32 %p, %n, 0; @%p bra YES;
+    sub.u32 %m, %n, 1; mov.u64 %fp, is_odd;
+    { proto: .callprototype (.reg .u32 _) _ (.reg .u32 _); call (%ro), %fp, (%m), proto; }
+    ret;
+YES:
+    mov.u32 %ro, 1; ret;
+}
+.func (.reg .u32 %ro) is_odd(.reg .u32 %n) {
+    .reg .pred %p; .reg .u32 %m;
+    setp.eq.u32 %p, %n, 0; @%p bra NO;
+    sub.u32 %m, %n, 1; call (%ro), is_even, (%m); ret;
+NO:
+    mov.u32 %ro, 0; ret;
+}
+.visible .entry e(.param .u64 out_ptr) {
+    .reg .u32 %v; .reg .u64 %rd0;
+    ld.param.u64 %rd0, [out_ptr];
+    call (%v), is_even, (4);
+    st.global.u32 [%rd0], %v; ret;
+}
+"#))
+
+    cases.push(KernelCase {
+        label: "libdevice_and_sibling"
+        ptx: r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.extern .func (.param .f32 _) __nv_fmaf(.param .f32 _, .param .f32 _, .param .f32 _);
+.extern .func (.param .f32 _) __nv_log1pf(.param .f32 _);
+.extern .func (.param .f32 _) __nv_expm1f(.param .f32 _);
+.extern .func (.param .f32 _) __nv_hypotf(.param .f32 _, .param .f32 _);
+.extern .func (.param .s32 _) __nv_ffs(.param .s32 _);
+.extern .func (.param .u32 _) sib_add(.param .u32 _);
+.visible .entry e(.param .u64 out_ptr) {
+    .reg .f32 %f0; .reg .s32 %s0; .reg .u32 %u0; .reg .u64 %rd0;
+    ld.param.u64 %rd0, [out_ptr];
+    call (%f0), __nv_fmaf, (0f3f800000, 0f40000000, 0f40400000);
+    call (%f0), __nv_log1pf, (%f0);
+    call (%f0), __nv_expm1f, (%f0);
+    call (%f0), __nv_hypotf, (%f0, 0f3f800000);
+    call (%s0), __nv_ffs, (8);
+    call (%u0), sib_add, (20);
+    st.global.f32 [%rd0], %f0; st.global.u32 [%rd0+4], %u0; ret;
+}
+"#
+        entry: "e"
+        nax: false
+        fp8_nax: false
+        force_dev_smem: false
+        warps: 1u64
+        extra: ".version 8.3\n.target sm_89\n.address_size 64\n.visible .func (.param .u32 r) sib_add(.param .u32 a) { .reg .u32 %x; ld.param.u32 %x, [a]; add.u32 %x, %x, 22; st.param.u32 [r], %x; ret; }\n"
+    })
+
+    cases.push(KernelCase {
+        label: "nax_sharen_2x1"
+        ptx: r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .entry sn(.param .u64 p) {
+    .reg .u32 %r<20>; .reg .u64 %rd0;
+    ld.param.u64 %rd0, [p];
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%r13,%r14}, {%r6,%r7,%r8,%r9}, {%r10,%r11}, {%r12,%r12};
+    ld.global.u32 %r15, [%rd0+256];
+    ld.global.u32 %r16, [%rd0+272];
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%r17,%r18}, {%r6,%r7,%r8,%r9}, {%r15,%r16}, {%r12,%r12};
+    st.global.u32 [%rd0], %r13; st.global.u32 [%rd0+4], %r17;
+    ret;
+}
+"#
+        entry: "sn"
+        nax: true
+        fp8_nax: false
+        force_dev_smem: false
+        warps: 1u64
+        extra: ""
+    })
+
+    cases.push(KernelCase {
+        label: "nax_chaink_1x3"
+        ptx: r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .entry ck(.param .u64 p) {
+    .reg .u32 %r<40>; .reg .u64 %rd0;
+    ld.param.u64 %rd0, [p];
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%r13,%r14}, {%r6,%r7,%r8,%r9}, {%r10,%r11}, {%r12,%r12};
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%r23,%r24}, {%r16,%r17,%r18,%r19}, {%r20,%r21}, {%r13,%r14};
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%r33,%r34}, {%r26,%r27,%r28,%r29}, {%r30,%r31}, {%r23,%r24};
+    st.global.u32 [%rd0], %r33; ret;
+}
+"#
+        entry: "ck"
+        nax: true
+        fp8_nax: false
+        force_dev_smem: false
+        warps: 2u64
+        extra: ""
+    })
+
+    cases.push(KernelCase {
+        label: "nax_fp8_e4m3_and_wmma"
+        ptx: r#"
+.version 8.4
+.target sm_89
+.address_size 64
+.visible .entry fp8w(.param .u64 p) {
+    .reg .u32 %r<20>; .reg .u64 %rd0;
+    ld.param.u64 %rd0, [p];
+    mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 {%r13,%r14}, {%r6,%r7,%r8,%r9}, {%r10,%r11}, {%r12,%r12};
+    wmma.mma.sync.aligned.row.col.m16n16k16.f16.f16 {%r15,%r16,%r17,%r18}, {%r6,%r7,%r8,%r9,%r0,%r0,%r0,%r0}, {%r10,%r11,%r12,%r13,%r0,%r0,%r0,%r0}, {%r0,%r0,%r0,%r0};
+    st.global.u32 [%rd0], %r15; ret;
+}
+"#
+        entry: "fp8w"
+        nax: true
+        fp8_nax: false
+        force_dev_smem: false
+        warps: 1u64
+        extra: ""
+    })
+
+    cases.push(kcase("wmma_movmatrix_fp8_sg", r#"
+.version 8.4
+.target sm_89
+.address_size 64
+.visible .entry w(.param .u64 p) {
+    .reg .u32 %r<20>; .reg .u64 %rd0;
+    ld.param.u64 %rd0, [p];
+    movmatrix.sync.aligned.m8n8.trans.b16 %r1, %r0;
+    mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 {%r13,%r14}, {%r6,%r7,%r8,%r9}, {%r10,%r11}, {%r12,%r12};
+    wmma.mma.sync.aligned.row.col.m16n16k16.f16.f16 {%r15,%r16,%r17,%r18}, {%r6,%r7,%r8,%r9,%r0,%r0,%r0,%r0}, {%r10,%r11,%r12,%r13,%r0,%r0,%r0,%r0}, {%r0,%r0,%r0,%r0};
+    st.global.u32 [%rd0], %r15; ret;
+}
+"#))
+
+    cases.push(kcase("const_ro_global_cp_async_vote", r#"
+.version 9.4
+.target sm_89
+.address_size 64
+.const .align 4 .u32 c_lut[4] = { 100, 200, 300, 400 };
+.global .align 16 .b8 kTbl[16] = { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16 };
+.visible .entry e(.param .u64 out_ptr, .param .u64 src_ptr) {
+    .shared .align 16 .b8 smem[64];
+    .reg .pred %p<5>; .reg.b32 %r<14>; .reg .b16 %rs0; .reg .f32 %f<4>; .reg .b64 %rd<4>;
+    ld.param.u64 %rd0, [out_ptr]; ld.param.u64 %rd1, [src_ptr];
+    mov.u32 %r0, %tid.x;
+    setp.lt.u32 %p0, %r0, 4;
+    cp.async.cg.shared.global [smem], [%rd1], 16;
+    cp.async.ca.shared.global [smem+16], [%rd1], 16, %p0;
+    cp.async.ca.shared.global [smem+32], [%rd1], 8, 4;
+    cp.async.commit_group;
+    cp.async.wait_all;
+    bar.sync 0;
+    bar.warp.sync 0xffffffff;
+    vote.sync.ballot.b32 %r1, %p0, 0xffffffff;
+    vote.sync.any.pred %p1, %p0, 0xffffffff;
+    vote.sync.all.pred %p2, %p0, 0xffffffff;
+    vote.sync.uni.pred %p3, %p0, 0xffffffff;
+    activemask.b32 %r2;
+    @%p2 trap;
+    mov.u64 %rd2, c_lut; ld.const.u32 %r3, [%rd2+8];
+    mov.u64 %rd3, kTbl; ld.global.v4.f32 {%f0,%f1,%f2,%f3}, [%rd3];
+    popc.b32 %r4, %r1;
+    prmt.b32 %r5, 0x11223344, 0x55667788, 0x7610;
+    prmt.b32.b4e %r6, %r5, %r4, 1;
+    dp2a.lo.s32.s32 %r7, 0x0003fffe, 0x00000504, 10;
+    dp4a.s32.s32 %r8, 0xfc03fe01, 0x02020202, 100;
+    set.equ.u32.f16x2 %r9, 0x40003c00, 0x42003c00;
+    tanh.approx.f32 %f0, 0f00000000;
+    cvt.rn.satfinite.e4m3x2.f16x2 %rs0, 0xc0003e00;
+    cvt.rn.f16x2.e4m3x2 %r10, %rs0;
+    cvt.rn.relu.satfinite.e4m3x2.f32 %rs0, %f0, %f1;
+    mov.u32 %r11, WARP_SZ;
+    st.global.u32 [%rd0], %r11; ret;
+}
+"#))
+
+    cases.push(kcase("f64_software_binary64", r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .entry e(.param .u64 out_ptr) {
+    .reg .pred %p<4>; .reg .f32 %f0; .reg .f16 %h0; .reg .s64 %sd0; .reg .u64 %rd0; .reg .f64 %fd<8>;
+    ld.param.u64 %rd0, [out_ptr];
+    mov.f64 %fd0, 0d3ff0000000000000;
+    mov.f64 %fd1, 0d4000000000000000;
+    add.rn.f64 %fd2, %fd0, %fd1;
+    sub.rn.f64 %fd3, %fd2, %fd0;
+    mul.rn.f64 %fd4, %fd3, %fd1;
+    div.rn.f64 %fd5, %fd4, %fd2;
+    sqrt.rn.f64 %fd6, %fd5;
+    rsqrt.approx.f64 %fd7, %fd6;
+    rcp.rn.f64 %fd7, %fd7;
+    abs.f64 %fd7, %fd7;
+    neg.f64 %fd7, %fd7;
+    min.f64 %fd7, %fd7, %fd0;
+    max.f64 %fd7, %fd7, %fd1;
+    cvt.rn.f32.f64 %f0, %fd7;
+    cvt.rn.f16.f64 %h0, %fd7;
+    cvt.f64.f32 %fd0, %f0;
+    cvt.rn.f64.s64 %fd1, 42;
+    cvt.rn.f64.u64 %fd2, 42;
+    setp.gt.f64 %p0, %fd1, %fd0;
+    setp.nan.f64 %p1, %fd1, %fd0;
+    set.eq.f64.f64 %fd3, %fd1, %fd2;
+    st.global.f64 [%rd0], %fd3; ret;
+}
+"#))
+
+    cases.push(kcase("cvt_directed_dual_setp_sat", r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .entry e(.param .u64 out_ptr) {
+    .reg .pred %p<6>; .reg .b16 %rs<4>; .reg .b32 %r<8>; .reg .s32 %s<4>; .reg .f32 %f<6>; .reg .u64 %rd<4>; .reg .s64 %sd<4>;
+    ld.param.u64 %rd0, [out_ptr];
+    mov.f32 %f0, 0f3fc00000;
+    cvt.rz.f16.f32 %rs0, %f0;
+    cvt.rm.f16.f32 %rs1, %f0;
+    cvt.rp.f16.f32 %rs2, %f0;
+    cvt.rzi.f16.f32 %rs3, %f0;
+    cvt.rni.f32.f32 %f1, %f0;
+    cvt.rmi.f32.f32 %f1, %f0;
+    cvt.rpi.f32.f32 %f1, %f0;
+    cvt.rn.satfinite.f16.f32 %rs0, %f0;
+    cvt.rn.satfinite.f16x2.f32 %r0, %f0, %f1;
+    cvt.rn.relu.f16x2.f32 %r1, %f0, %f1;
+    cvt.rn.relu.f16.f32 %rs0, %f0;
+    cvt.rzi.s32.f32 %s0, %f0;
+    cvt.rzi.u32.f32 %r2, %f0;
+    cvt.rzi.s64.f32 %sd0, %f0;
+    cvt.rzi.u64.f32 %rd1, %f0;
+    cvt.sat.s8.s32 %s1, 1000;
+    cvt.sat.u8.s32 %r3, -5;
+    cvt.sat.s64.u64 %sd1, 0xffffffffffffffff;
+    cvt.rp.f32.u16 %f2, %rs0;
+    add.rp.f32 %f3, %f0, %f1;
+    sub.rm.f32 %f4, %f0, %f1;
+    mul.rz.f32 %f5, %f0, %f1;
+    add.sat.s32 %s2, 2147483647, 1;
+    sub.sat.s32 %s3, -2147483648, 1;
+    mad.hi.sat.s32 %s2, %s2, %s3, 1;
+    setp.eq.u32 %p0, 0, 1;
+    setp.eq.and.u32 %p1|%p2, 1, 1, %p0;
+    setp.eq.or.u32 %p3|%p4, 1, 2, !%p0;
+    set.lt.and.f16x2.f16x2 %r4, %r0, %r1, %p1;
+    set.lt.xor.u32.f16x2 %r5, %r0, %r1, %p3;
+    st.global.u32 [%rd0], %r5; ret;
+}
+"#))
+
+    cases.push(kcase("bitops_pack_unpack_specials", r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .entry e(.param .u64 out_ptr) {
+    .reg .b16 %rs<4>; .reg .b32 %r<16>; .reg .s32 %s<2>; .reg .u64 %rd<4>;
+    ld.param.u64 %rd0, [out_ptr];
+    mov.b32 {%rs0, %rs1}, 0x11223344;
+    mov.b32 %r0, {%rs0, %rs1};
+    mov.b32 {%rs0, %rs1, %rs2, %rs3}, %r0;
+    mov.b32 %r1, {%rs0, %rs1, %rs2, %rs3};
+    mov.b64 {%r2, %r3}, %rd0;
+    mov.b64 %rd1, {%r2, %r3};
+    mov.b16 {%rs0, %rs1}, %rs2;
+    mov.b16 %rs3, {%rs0, %rs1};
+    bfe.u32 %r4, %r0, 4, 8;
+    bfe.s32 %s0, %r0, 0, 8;
+    bfi.b32 %r5, %r4, %r0, 8, 8;
+    bfind.u32 %r6, %r5;
+    bfind.shiftamt.s32 %r7, %s0;
+    mov.u32 %r8, %laneid; mov.u32 %r9, %warpid; mov.u32 %r10, %nwarpid;
+    mov.u32 %r11, %lanemask_eq; or.b32 %r11, %r11, %lanemask_lt;
+    or.b32 %r11, %r11, %lanemask_le; or.b32 %r11, %r11, %lanemask_gt; or.b32 %r11, %r11, %lanemask_ge;
+    mov.u64 %rd2, %SP; mov.u64 %SPL, %rd2;
+    cvta.global.u64 %rd3, %rd0; cvta.to.global.u64 %rd3, %rd3;
+    st.volatile.global.u32 [%rd3], %r11;
+    ld.volatile.global.u32 %r12, [%rd3];
+    st.release.cta.global.u32 [%rd3], %r12;
+    ld.acquire.gpu.global.u32 %r13, [%rd3];
+    membar.cta; membar.gl; fence.sc.cta; fence.acq_rel.gpu;
+    ret;
+}
+"#))
+
+    cases.push(kcase("unary_ftz_relu_fma_f16x2", r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .entry e(.param .u64 out_ptr) {
+    .reg .f32 %f<10>; .reg .b32 %r<4>; .reg .u64 %rd0;
+    ld.param.u64 %rd0, [out_ptr];
+    mov.f32 %f0, 0f3f000000;
+    abs.ftz.f32 %f1, %f0;
+    neg.ftz.f32 %f2, %f1;
+    rcp.approx.ftz.f32 %f3, %f0;
+    ex2.approx.ftz.f32 %f4, %f0;
+    lg2.approx.ftz.f32 %f5, %f0;
+    sqrt.approx.ftz.f32 %f6, %f0;
+    rsqrt.approx.ftz.f32 %f7, %f0;
+    sin.approx.f32 %f8, %f0;
+    cos.approx.f32 %f9, %f0;
+    copysign.f32 %f8, %f2, %f8;
+    fma.rn.f16x2.relu %r0, 0x3c003c00, 0x4200c000, 0x00000000;
+    add.ftz.f32.sat %f8, %f8, %f9;
+    st.global.f32 [%rd0], %f8; st.global.u32 [%rd0+4], %r0;
+    ret;
+}
+"#))
+
+    cases.push(KernelCase {
+        label: "nax_fp8_mpp"
+        ptx: r#"
+.version 8.4
+.target sm_89
+.address_size 64
+.visible .entry fp8m(.param .u64 p) {
+    .reg .u32 %r<20>; .reg .u64 %rd0;
+    ld.param.u64 %rd0, [p];
+    mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 {%r13,%r14}, {%r6,%r7,%r8,%r9}, {%r10,%r11}, {%r12,%r12};
+    st.global.u32 [%rd0], %r13; st.global.u32 [%rd0+4], %r14; ret;
+}
+"#
+        entry: "fp8m"
+        nax: true
+        fp8_nax: true
+        force_dev_smem: false
+        warps: 1u64
+        extra: ""
+    })
+
+    cases.push(kcase("structured_cfg_nested_loop_diamonds", r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .entry cfg(.param .u64 out_ptr, .param .u32 n) {
+    .reg .pred %p<3>; .reg .u32 %r<6>; .reg .u64 %rd0;
+    ld.param.u64 %rd0, [out_ptr]; ld.param.u32 %r0, [n];
+    mov.u32 %r1, 0; mov.u32 %r2, 0; mov.u32 %r3, %tid.x;
+OUTER:
+    setp.ge.u32 %p0, %r1, %r0;
+    @%p0 bra EXIT;
+    and.b32 %r4, %r1, 1;
+    setp.eq.u32 %p1, %r4, 0;
+    @%p1 bra EVEN;
+    add.u32 %r2, %r2, 3;
+    bra JOIN;
+EVEN:
+    setp.eq.u32 %p2, %r3, 0;
+    @%p2 bra INNER_T;
+    add.u32 %r2, %r2, 5;
+    bra JOIN;
+INNER_T:
+    add.u32 %r2, %r2, 7;
+JOIN:
+    add.u32 %r1, %r1, 1;
+    bra OUTER;
+EXIT:
+    st.global.u32 [%rd0], %r2;
+    ret;
+}
+"#))
+
+    let big_mma = ".version 8.3\n.target sm_89\n.address_size 64\n.visible .entry m65(.param .u64 p) {\n    .reg .u32 %r<16>; .reg .u64 %rd0;\n    ld.param.u64 %rd0, [p];\n"
+    for _ in 0u64..65u64 {
+        big_mma.push("    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%r13,%r14}, {%r6,%r7,%r8,%r9}, {%r10,%r11}, {%r13,%r14};\n")
+    }
+    big_mma.push("    st.global.u32 [%rd0], %r13; ret;\n}\n")
+    cases.push(kcase("noinline_65_mma", big_mma))
+
+    cases
+}
+
+test "live xcrun metal -std=metal4.0 compiles every translated kernel" {
+    provide { std.sys.Host } {
+        let have_metal = probe_xcrun_metal()
+        if !have_metal {
+            if std.sys.Env.var("CUBIN_REQUIRE_METAL") == .Some("1") {
+                std.r#test.fail_msg("CUBIN_REQUIRE_METAL=1 but xcrun metal is unavailable")
+            }
+            return
+        }
+        let cases = build_live_kernel_cases()
+        let total = cases.len()
+        assert total == 25u64
+        let compiled: u64 = 0u64
+        let failures: Vec<str> = []
+        for c in cases {
+            let extras: Vec<str> = if c.extra.is_empty() { [] } else { [c.extra.clone()] }
+            let opts = TranslateOptions {
+                entry_name: if c.entry.is_empty() { .None } else { .Some(c.entry.clone()) }
+                force_device_shared: c.force_dev_smem
+                extra_func_ptx: move extras
+                use_nax_mma: c.nax
+                use_fp8_nax: c.fp8_nax
+                block_warps: c.warps
+            }
+            check_translate_and_compile(c.label, c.ptx, opts, mut compiled, mut failures)
+        }
+        if !failures.is_empty() {
+            let joined = std.text.join(failures, "\n---\n")
+            std.r#test.fail_msg("xcrun metal4.0 compiled $compiled/$total kernels; failures:\n$joined")
+        }
+        assert compiled == total
+    }
+}

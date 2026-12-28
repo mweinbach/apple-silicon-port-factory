@@ -1,0 +1,794 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// PTX module scanner, parameter/memory/const/global declaration parsers,
+/// `.callprototype` parser, and block/statement parser.
+namespace cubin_metal
+
+priv fn list_entries_impl(ptx: str) -> Vec<str> {
+    let clean = strip_comments(ptx)
+    let cb = std.bytes.of_str(clean)
+    let out: Vec<str> = []
+    let pos: u64 = 0u64
+    while pos < cb.len() {
+        let .Some(idx) = find_keyword_bytes(cb.view_of(), pos, ".entry") else {
+            break
+        }
+        let after = skip_ws_bytes(cb.view_of(), idx + 6u64)
+        let (name, end) = read_ident_bytes(cb.view_of(), after)
+        if !name.is_empty() {
+            out.push(move name)
+        }
+        pos = if end > idx + 6u64 { end } else { idx + 6u64 }
+    }
+    out
+}
+
+priv fn type_size_bytes(ty: str) -> Option<u64> {
+    match ty {
+        ".pred" | ".b8" | ".u8" | ".s8" => .Some(1u64)
+        ".b16" | ".u16" | ".s16" | ".f16" => .Some(2u64)
+        ".b32" | ".u32" | ".s32" | ".f32" | ".f16x2" | ".u16x2" | ".s16x2" => .Some(4u64)
+        ".b64" | ".u64" | ".s64" | ".f64" | ".texref" | ".surfref" | ".samplerref" => .Some(8u64)
+        ".b128" | ".v4" => .Some(16u64)
+        _ => .None
+    }
+}
+
+priv fn split_array_suffix_opt(tok: str) -> (str, Option<u64>) fails { CubinError } {
+    let tb = std.bytes.of_str(tok)
+    if find_byte_from(tb.view_of(), 0u64, '[') is .Some(lb) {
+        let .Some(rb) = find_byte_from(tb.view_of(), lb + 1u64, ']') else {
+            fail err_malformed("unterminated '[' in \"$tok\"")
+        }
+        let inner = trim_bytes_str(tb.view_of(), lb + 1u64, rb)
+        let count_opt: Option<u64> = if inner.is_empty() {
+            .None
+        } else {
+            let .Some(n) = parse_u64_dec(inner) else {
+                fail err_malformed("bad array length in \"$tok\"")
+            }
+            .Some(n)
+        }
+        let name = trim_bytes_str(tb.view_of(), 0u64, lb)
+        return (move name, count_opt)
+    }
+    (tok.trim(), .Some(1u64))
+}
+
+priv fn split_array_suffix(tok: str) -> (str, u64) fails { CubinError } {
+    let (name, count_opt) = split_array_suffix_opt(tok)?
+    match count_opt {
+        .Some(n) => (move name, n)
+        .None => fail err_malformed("unsized dynamic array \"$tok\" is only valid on .extern .shared")
+    }
+}
+
+priv fn parse_single_param(
+    s: str,
+    allow_reg: bool,
+    allow_anon: bool,
+    anon_idx: u64,
+) -> ParamSpec fails { CubinError } {
+    let toks = split_ws_tokens(s)
+    if toks.is_empty() {
+        fail err_malformed("expected .param in parameter declaration, got \"$s\"")
+    }
+    let first = toks[0u64]
+    let is_reg = if first == ".param" {
+        false
+    } else if first == ".reg" && allow_reg {
+        true
+    } else {
+        fail err_malformed("expected .param in parameter declaration, got \"$s\"")
+    }
+    let align: Option<u64> = .None
+    let elem_sz: Option<u64> = .None
+    let elem_ty: Option<ValTy> = .None
+    let in_ptr = false
+    let name_tok = ""
+    let i: u64 = 1u64
+    while i < toks.len() {
+        let t = toks[i]
+        if t == ".align" {
+            i += 1u64
+            if i >= toks.len() {
+                fail err_malformed("bad .align in param \"$s\"")
+            }
+            let .Some(a) = parse_u64_dec(toks[i]) else {
+                fail err_malformed("bad .align in param \"$s\"")
+            }
+            if !in_ptr {
+                align = .Some(a)
+            }
+        } else if t == ".ptr" {
+            in_ptr = true
+        } else if t == ".global" || t == ".const" || t == ".local" || t == ".shared" || t == ".volatile" || t == ".generic" {
+            // state-space qualifier on .ptr
+        } else if type_size_bytes(t) is .Some(sz) {
+            elem_sz = .Some(sz)
+            elem_ty = match strip_prefix_str(t, ".") {
+                .Some(bare) => val_ty_from_ptx(bare)
+                .None => .None
+            }
+        } else if !t.starts_with(".") {
+            name_tok = t.clone()
+        }
+        i += 1u64
+    }
+    let .Some(esz) = elem_sz else {
+        fail err_malformed("missing type in param \"$s\"")
+    }
+    let (pname, count) = split_array_suffix(name_tok)?
+    let name = if pname.is_empty() || pname == "_" {
+        if allow_anon {
+            "__anon_$anon_idx"
+        } else {
+            fail err_malformed("missing name in param \"$s\"")
+        }
+    } else {
+        move pname
+    }
+    let raw_a = align ?? esz
+    let a = if raw_a == 0u64 { 1u64 } else { raw_a }
+    if count > 0u64 && esz > std.u64.MAX / count {
+        fail err_malformed("parameter size overflow in \"$s\"")
+    }
+    let size = esz * count
+    ParamSpec {
+        name: move name
+        is_reg
+        offset: a
+        size
+        elem_ty: elem_ty ?? .U64
+    }
+}
+
+priv fn parse_param_list(
+    src: str,
+    allow_reg: bool,
+    allow_anon: bool,
+) -> (Vec<ParamSpec>, u64) fails { CubinError } {
+    let list: Vec<ParamSpec> = []
+    let off: u64 = 0u64
+    let parts = split_top_level(src, ',')
+    for idx in 0u64..parts.len() {
+        let s = parts[idx].trim()
+        if s.is_empty() {
+            continue
+        }
+        let spec = parse_single_param(s, allow_reg, allow_anon, idx)?
+        let a = spec.offset
+        off = align_up(off, a)
+        spec.offset = off
+        off += spec.size
+        list.push(move spec)
+    }
+    (move list, off)
+}
+
+priv fn parse_params(src: str) -> (Map<str, ParamInfo>, u64) fails { CubinError } {
+    let (list, off) = parse_param_list(src, false, false)?
+    let map: Map<str, ParamInfo> = Map.new()
+    for p in list {
+        map.insert(p.name.clone(), ParamInfo { offset: p.offset, size: p.size })
+    }
+    (move map, off)
+}
+
+priv fn is_linkage_kw(t: str) -> bool {
+    t == ".visible" || t == ".extern" || t == ".weak" || t == ".common"
+}
+
+priv fn parse_mem_decl(s: str) -> Option<MemDecl> fails { CubinError } {
+    let toks = split_ws_tokens(s)
+    if toks.is_empty() {
+        return .None
+    }
+    let i: u64 = 0u64
+    let is_extern = false
+    while i < toks.len() && is_linkage_kw(toks[i]) {
+        if toks[i] == ".extern" {
+            is_extern = true
+        }
+        i += 1u64
+    }
+    if i >= toks.len() {
+        return .None
+    }
+    let is_shared = if toks[i] == ".shared" {
+        true
+    } else if toks[i] == ".local" {
+        false
+    } else {
+        return .None
+    }
+    i += 1u64
+    let align: Option<u64> = .None
+    let vec_mult: u64 = 1u64
+    let elem_sz: Option<u64> = .None
+    let name_tok = ""
+    while i < toks.len() {
+        let t = toks[i]
+        if t == ".align" {
+            i += 1u64
+            if i >= toks.len() {
+                fail err_malformed("bad .align in \"$s\"")
+            }
+            let .Some(a) = parse_u64_dec(toks[i]) else {
+                fail err_malformed("bad .align in \"$s\"")
+            }
+            align = .Some(a)
+        } else if t == ".v2" {
+            vec_mult = 2u64
+        } else if t == ".v4" {
+            vec_mult = 4u64
+        } else if type_size_bytes(t) is .Some(sz) {
+            elem_sz = .Some(sz)
+        } else if !t.starts_with(".") {
+            name_tok = t.clone()
+            break
+        }
+        i += 1u64
+    }
+    let .Some(base_sz) = elem_sz else {
+        fail err_malformed("missing element type in \"$s\"")
+    }
+    let esz = base_sz * vec_mult
+    let (name, count_opt) = split_array_suffix_opt(name_tok)?
+    if name.is_empty() {
+        fail err_malformed("missing name in \"$s\"")
+    }
+    let (is_dynamic, bytes) = match count_opt {
+        .Some(c) => {
+            if c > 0u64 && esz > std.u64.MAX / c {
+                fail err_malformed("memory declaration size overflow in \"$s\"")
+            }
+            (false, esz * c)
+        }
+        .None => {
+            if !is_shared || !is_extern {
+                fail err_malformed("unsized dynamic array \"$name_tok\" is only valid on .extern .shared")
+            }
+            (true, 0u64)
+        }
+    }
+    let raw_a = align ?? esz
+    let clamped = if raw_a > 16u64 { 16u64 } else if raw_a == 0u64 { 1u64 } else { raw_a }
+    .Some(MemDecl {
+        is_shared
+        is_dynamic
+        name: move name
+        align: clamped
+        bytes
+    })
+}
+
+priv fn is_mem_decl_directive(s: str) -> bool {
+    let toks = split_ws_tokens(s)
+    for t in toks {
+        if is_linkage_kw(t) {
+            continue
+        }
+        return t == ".shared" || t == ".local"
+    }
+    false
+}
+
+priv fn scan_mem_decls(stmts: [Stmt], mut out: Vec<MemDecl>) fails { CubinError } {
+    for st in stmts {
+        match st {
+            .Directive { text } => {
+                if parse_mem_decl(text)? is .Some(d) {
+                    out.push(move d)
+                }
+            }
+            .Block { items } => scan_mem_decls(items.view_of(), mut out)?
+            _ => {}
+        }
+    }
+}
+
+priv fn join_tokens_tight(toks: [str], from: u64) -> str {
+    let out = ""
+    for i in from..toks.len() {
+        out.push(toks[i])
+    }
+    out
+}
+
+priv fn parse_decl_name_count(decl: str) -> (str, u64) {
+    let db = std.bytes.of_str(decl)
+    if find_byte_from(db.view_of(), 0u64, '[') is .Some(lb) {
+        let rb = find_byte_from(db.view_of(), lb + 1u64, ']') ?? db.len()
+        let inner = trim_bytes_str(db.view_of(), lb + 1u64, rb)
+        let cnt = parse_u64_dec(inner) ?? 0u64
+        let name = trim_bytes_str(db.view_of(), 0u64, lb)
+        (move name, cnt)
+    } else {
+        (decl.clone(), 1u64)
+    }
+}
+
+priv fn write_le_bytes_at(mut buf: Vec<u8>, off: u64, width: u64, val: u64) {
+    let cur = val
+    for b in 0u64..width {
+        buf[off + b] = (cur & 0xFFu64).to_u8()
+        cur >>= 8u64
+    }
+}
+
+priv fn const_list_contains(list: [ConstDecl], name: str) -> bool {
+    for c in list {
+        if c.name == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn const_list_remove(list: Vec<ConstDecl>, name: str) -> Vec<ConstDecl> {
+    let out: Vec<ConstDecl> = []
+    for c in list {
+        if c.name != name {
+            out.push(ConstDecl { name: c.name.clone(), align: c.align, bytes: c.bytes.clone() })
+        }
+    }
+    out
+}
+
+priv fn strip_braces_opt(s: str) -> str {
+    match strip_prefix_str(s, "{") {
+        .Some(after) => match strip_suffix_str(after, "}") {
+            .Some(inner) => inner
+            .None => s.clone()
+        }
+        .None => s.clone()
+    }
+}
+
+priv fn collect_const_decls_in_slice(
+    src: str,
+    mut out: Vec<ConstDecl>,
+    mut ro_globals: Vec<ConstDecl>,
+    mut globals: Set<str>,
+) {
+    let max_bytes: u64 = 4u64 * 1024u64 * 1024u64
+    let parts = split_top_level(src, ';')
+    for part in parts {
+        let s = part.trim()
+        let sb = std.bytes.of_str(s)
+        let pc = find_keyword_bytes(sb.view_of(), 0u64, ".const")
+        let pg = find_keyword_bytes(sb.view_of(), 0u64, ".global")
+        let (is_global, pos) = match (pc, pg) {
+            (.Some(a), .Some(b)) if b < a => (true, b)
+            (.Some(a), _) => (false, a)
+            (.None, .Some(b)) => (true, b)
+            (.None, .None) => continue
+        }
+        let tail = trim_bytes_str(sb.view_of(), pos, sb.len())
+        let (lhs, rhs): (str, Option<str>) = match split_once_byte(tail, '=') {
+            .Some((l, r)) => (l.trim(), .Some(r.trim()))
+            .None => (tail, .None)
+        }
+        let toks = split_ws_tokens(lhs)
+        let i: u64 = 1u64
+        let align: u64 = 1u64
+        let elem_bytes: u64 = 0u64
+        while i < toks.len() {
+            let t = toks[i]
+            if t == ".align" {
+                if i + 1u64 < toks.len() {
+                    if parse_u64_dec(toks[i + 1u64]) is .Some(a) {
+                        align = if a == 0u64 { 1u64 } else { a }
+                    }
+                }
+                i += 2u64
+                continue
+            }
+            if t.starts_with(".") {
+                elem_bytes = match t {
+                    ".b8" | ".u8" | ".s8" => 1u64
+                    ".b16" | ".u16" | ".s16" | ".f16" => 2u64
+                    ".b32" | ".u32" | ".s32" | ".f32" => 4u64
+                    ".b64" | ".u64" | ".s64" | ".f64" => 8u64
+                    _ => elem_bytes
+                }
+                i += 1u64
+                continue
+            }
+            break
+        }
+        if is_global {
+            let decl = join_tokens_tight(toks.view_of(), i)
+            let (name, count) = parse_decl_name_count(decl)
+            if name.is_empty() {
+                continue
+            }
+            let parsed_opt: Option<Vec<u8>> = .None
+            if rhs is .Some(init) {
+                if elem_bytes > 0u64 && count > 0u64 && count <= max_bytes / elem_bytes {
+                    let inner = strip_braces_opt(init)
+                    let bytes = Vec.filled(count * elem_bytes, 0u8)
+                    let ok = true
+                    let k: u64 = 0u64
+                    let items = split_byte(inner, ',')
+                    for item in items {
+                        let it = item.trim()
+                        if it.is_empty() {
+                            continue
+                        }
+                        if k >= count {
+                            ok = false
+                            break
+                        }
+                        let .Some(v) = parse_ptx_int_u64(it) else {
+                            ok = false
+                            break
+                        }
+                        write_le_bytes_at(mut bytes, k * elem_bytes, elem_bytes, v)
+                        k += 1u64
+                    }
+                    if ok && k > 0u64 {
+                        parsed_opt = .Some(move bytes)
+                    }
+                }
+            }
+            match parsed_opt {
+                .Some(bytes) => {
+                    if !const_list_contains(ro_globals.view_of(), name) && !globals.contains(name) {
+                        ro_globals.push(ConstDecl { name: move name, align, bytes: move bytes })
+                    }
+                }
+                .None => {
+                    ro_globals = const_list_remove(ro_globals, name)
+                    let _ = globals.insert(move name)
+                }
+            }
+            continue
+        }
+        if elem_bytes == 0u64 || i >= toks.len() {
+            continue
+        }
+        let decl = join_tokens_tight(toks.view_of(), i)
+        let (name, count) = parse_decl_name_count(decl)
+        if name.is_empty() || count == 0u64 || count > max_bytes / elem_bytes {
+            continue
+        }
+        let bytes = Vec.filled(count * elem_bytes, 0u8)
+        if rhs is .Some(init) {
+            let inner = strip_braces_opt(init)
+            let items = split_byte(inner, ',')
+            for k in 0u64..items.len() {
+                if k >= count {
+                    break
+                }
+                if parse_ptx_int_u64(items[k]) is .Some(v) {
+                    write_le_bytes_at(mut bytes, k * elem_bytes, elem_bytes, v)
+                }
+            }
+        }
+        if !const_list_contains(out.view_of(), name) {
+            out.push(ConstDecl { name: move name, align, bytes: move bytes })
+        }
+    }
+}
+
+priv fn collect_shared_decls_in_slice(src: str, mut out: Vec<MemDecl>) fails { CubinError } {
+    let parts = split_byte(src, ';')
+    for part in parts {
+        let s = part.trim()
+        let sb = std.bytes.of_str(s)
+        let .Some(pos) = find_keyword_bytes(sb.view_of(), 0u64, ".shared") else {
+            continue
+        }
+        let start = pos
+        while true {
+            let end_p = start
+            while end_p > 0u64 && is_ascii_ws(sb[end_p - 1u64]) {
+                end_p -= 1u64
+            }
+            let tok_start = end_p
+            while tok_start > 0u64 && !is_ascii_ws(sb[tok_start - 1u64]) {
+                tok_start -= 1u64
+            }
+            let tok = slice_utf8(sb.view_of(), tok_start, end_p)
+            if is_linkage_kw(tok) {
+                start = tok_start
+            } else {
+                break
+            }
+        }
+        let decl_str = trim_bytes_str(sb.view_of(), start, sb.len())
+        if parse_mem_decl(decl_str)? is .Some(d) {
+            out.push(move d)
+        }
+    }
+}
+
+priv fn scan_ptx_module(
+    clean: str,
+    want: Option<str>,
+    collect_globals: bool,
+    mut mod_shared: Vec<MemDecl>,
+    mut mod_consts: Vec<ConstDecl>,
+    mut mod_ro_globals: Vec<ConstDecl>,
+    mut mod_globals: Set<str>,
+    mut raw_funcs: Map<str, RawFunc>,
+) -> Option<EntrySource> fails { CubinError } {
+    let cb = std.bytes.of_str(clean)
+    let n = cb.len()
+    let scan: u64 = 0u64
+    let chosen: Option<EntrySource> = .None
+    while scan < n {
+        let next_entry = find_keyword_bytes(cb.view_of(), scan, ".entry")
+        let next_func = find_keyword_bytes(cb.view_of(), scan, ".func")
+        let (is_entry, idx) = match (next_entry, next_func) {
+            (.Some(e), .Some(f)) => if e < f { (true, e) } else { (false, f) }
+            (.Some(e), .None) => (true, e)
+            (.None, .Some(f)) => (false, f)
+            (.None, .None) => {
+                if collect_globals {
+                    let tail = slice_utf8(cb.view_of(), scan, n)
+                    collect_shared_decls_in_slice(tail, mut mod_shared)?
+                    collect_const_decls_in_slice(tail, mut mod_consts, mut mod_ro_globals, mut mod_globals)
+                }
+                break
+            }
+        }
+        if collect_globals {
+            let seg = slice_utf8(cb.view_of(), scan, idx)
+            collect_shared_decls_in_slice(seg, mut mod_shared)?
+            collect_const_decls_in_slice(seg, mut mod_consts, mut mod_ro_globals, mut mod_globals)
+        }
+        if is_entry {
+            let name_start = skip_ws_bytes(cb.view_of(), idx + 6u64)
+            let (name, name_end) = read_ident_bytes(cb.view_of(), name_start)
+            let lp = skip_ws_bytes(cb.view_of(), name_end)
+            if lp >= n || cb[lp] != '(' {
+                fail err_malformed("expected '(' after .entry $name")
+            }
+            let .Some(rp) = match_delim_bytes(cb.view_of(), lp, '(', ')') else {
+                fail err_malformed("unterminated parameter list for .entry $name")
+            }
+            let params_src = slice_utf8(cb.view_of(), lp + 1u64, rp)
+            let .Some(lb) = find_byte_from(cb.view_of(), rp + 1u64, '{') else {
+                fail err_malformed("missing '{' body for .entry $name")
+            }
+            let header_dirs = slice_utf8(cb.view_of(), rp + 1u64, lb)
+            let .Some(rb) = match_delim_bytes(cb.view_of(), lb, '{', '}') else {
+                fail err_malformed("unterminated body for .entry $name")
+            }
+            let body_src = slice_utf8(cb.view_of(), lb + 1u64, rb)
+            let want_match = match want {
+                .None => true
+                .Some(w) => w == name
+            }
+            if chosen.is_none() && want_match {
+                chosen = .Some(EntrySource {
+                    name: move name
+                    params_src: move params_src
+                    header_dirs: move header_dirs
+                    body_src: move body_src
+                })
+            }
+            scan = rb + 1u64
+        } else {
+            let p = skip_ws_bytes(cb.view_of(), idx + 5u64)
+            let rets_src = ""
+            if p < n && cb[p] == '(' {
+                let .Some(rp) = match_delim_bytes(cb.view_of(), p, '(', ')') else {
+                    fail err_malformed("unterminated return list for .func")
+                }
+                rets_src = slice_utf8(cb.view_of(), p + 1u64, rp)
+                p = skip_ws_bytes(cb.view_of(), rp + 1u64)
+            }
+            let (fname, name_end) = read_ident_bytes(cb.view_of(), p)
+            if fname.is_empty() {
+                fail err_malformed("expected identifier after .func")
+            }
+            let lp = skip_ws_bytes(cb.view_of(), name_end)
+            let args_src = ""
+            let after_args = name_end
+            if lp < n && cb[lp] == '(' {
+                let .Some(rp) = match_delim_bytes(cb.view_of(), lp, '(', ')') else {
+                    fail err_malformed("unterminated parameter list for .func $fname")
+                }
+                args_src = slice_utf8(cb.view_of(), lp + 1u64, rp)
+                after_args = rp + 1u64
+            }
+            let semi = find_byte_from(cb.view_of(), after_args, ';')
+            let lbrace = find_byte_from(cb.view_of(), after_args, '{')
+            match (semi, lbrace) {
+                (.Some(sv), .Some(bv)) if sv < bv => scan = sv + 1u64
+                (.Some(sv), .None) => scan = sv + 1u64
+                (_, .Some(lb)) => {
+                    let .Some(rb) = match_delim_bytes(cb.view_of(), lb, '{', '}') else {
+                        fail err_malformed("unterminated body for .func $fname")
+                    }
+                    let body_src = slice_utf8(cb.view_of(), lb + 1u64, rb)
+                    let key = fname.clone()
+                    raw_funcs.insert(
+                        move key,
+                        RawFunc {
+                            name: move fname
+                            rets_src: move rets_src
+                            args_src: move args_src
+                            body_src: move body_src
+                        },
+                    )
+                    scan = rb + 1u64
+                }
+                (.None, .None) => fail err_malformed("missing ';' or '{' after .func $fname")
+            }
+        }
+    }
+    chosen
+}
+
+priv fn parse_block_bytes(b: [u8], lo: u64, hi: u64) -> Vec<Stmt> fails { CubinError } {
+    let out: Vec<Stmt> = []
+    let i = lo
+    while i < hi {
+        while i < hi && is_ascii_ws(b[i]) {
+            i += 1u64
+        }
+        if i >= hi {
+            break
+        }
+        if b[i] == '{' {
+            let .Some(close) = match_delim_bytes(b[0u64..hi], i, '{', '}') else {
+                fail err_malformed("unterminated inline '{' block")
+            }
+            let inner = parse_block_bytes(b, i + 1u64, close)?
+            out.push(.Block { items: move inner })
+            i = close + 1u64
+            continue
+        }
+        if b[i] == ';' {
+            i += 1u64
+            continue
+        }
+        if is_ident_char(b[i]) {
+            let id_end = i
+            while id_end < hi && is_ident_char(b[id_end]) {
+                id_end += 1u64
+            }
+            let after = id_end
+            while after < hi && is_ascii_ws(b[after]) {
+                after += 1u64
+            }
+            if after < hi && b[after] == ':' && (after + 1u64 >= hi || b[after + 1u64] != ':') {
+                let lbl = slice_utf8(b, i, id_end)
+                out.push(.Label { text: move lbl })
+                i = after + 1u64
+                continue
+            }
+        }
+        let start = i
+        let depth: u64 = 0u64
+        while i < hi {
+            let c = b[i]
+            if c == '{' {
+                depth += 1u64
+            } else if c == '}' {
+                if depth == 0u64 {
+                    break
+                }
+                depth -= 1u64
+            } else if c == ';' && depth == 0u64 {
+                break
+            }
+            i += 1u64
+        }
+        let stmt = trim_bytes_str(b, start, i)
+        if i < hi && b[i] == ';' {
+            i += 1u64
+        }
+        if stmt.is_empty() {
+            continue
+        }
+        if stmt.starts_with(".") {
+            out.push(.Directive { text: move stmt })
+        } else {
+            out.push(.Instr { text: move stmt })
+        }
+    }
+    out
+}
+
+priv fn parse_block(src: str) -> Vec<Stmt> fails { CubinError } {
+    let b = std.bytes.of_str(src)
+    parse_block_bytes(b.view_of(), 0u64, b.len())?
+}
+
+priv fn parse_call_operands(args: [str]) -> (str, str, str, Option<str>) fails { CubinError } {
+    if args.is_empty() {
+        fail err_malformed("malformed PTX call: missing target")
+    }
+    if args[0u64].starts_with("(") {
+        if args.len() < 2u64 {
+            fail err_malformed("malformed PTX call: missing target")
+        }
+        let a = if args.len() > 2u64 { args[2u64].clone() } else { "" }
+        let proto: Option<str> = if args.len() > 3u64 {
+            let t = args[3u64].trim()
+            if t.is_empty() { .None } else { .Some(move t) }
+        } else {
+            .None
+        }
+        return (args[0u64].clone(), args[1u64].trim(), move a, move proto)
+    }
+    let a = if args.len() > 1u64 { args[1u64].clone() } else { "" }
+    let proto: Option<str> = if args.len() > 2u64 {
+        let t = args[2u64].trim()
+        if t.is_empty() { .None } else { .Some(move t) }
+    } else {
+        .None
+    }
+    ("", args[0u64].trim(), move a, move proto)
+}
+
+priv fn parse_paren_list(raw: str) -> Vec<str> fails { CubinError } {
+    let t = raw.trim()
+    if t.is_empty() {
+        return []
+    }
+    let .Some(after_l) = strip_prefix_str(t, "(") else {
+        fail err_malformed("expected '(...)' in call, got \"$t\"")
+    }
+    let .Some(inner) = strip_suffix_str(after_l, ")") else {
+        fail err_malformed("expected '(...)' in call, got \"$t\"")
+    }
+    let parts = split_top_level(inner, ',')
+    let out: Vec<str> = []
+    for p in parts {
+        let pt = p.trim()
+        if !pt.is_empty() {
+            out.push(move pt)
+        }
+    }
+    out
+}
+
+priv fn parse_callprototype(dir: str) -> CallProto fails { CubinError } {
+    let db = std.bytes.of_str(dir)
+    let p = skip_ws_bytes(db.view_of(), 14u64) // ".callprototype".len()
+    let rets_src = ""
+    if p < db.len() && db[p] == '(' {
+        let .Some(rp) = match_delim_bytes(db.view_of(), p, '(', ')') else {
+            fail err_malformed("unterminated return list in \"$dir\"")
+        }
+        rets_src = slice_utf8(db.view_of(), p + 1u64, rp)
+        p = skip_ws_bytes(db.view_of(), rp + 1u64)
+    }
+    let (_, after_id) = read_ident_bytes(db.view_of(), p)
+    p = skip_ws_bytes(db.view_of(), after_id)
+    let args_src = ""
+    if p < db.len() && db[p] == '(' {
+        let .Some(rp) = match_delim_bytes(db.view_of(), p, '(', ')') else {
+            fail err_malformed("unterminated arg list in \"$dir\"")
+        }
+        args_src = slice_utf8(db.view_of(), p + 1u64, rp)
+    }
+    let (rets, _) = parse_param_list(rets_src, true, true)?
+    let (args, _) = parse_param_list(args_src, true, true)?
+    CallProto { rets: move rets, args: move args }
+}
+
+priv fn scan_call_prototypes(stmts: [Stmt], mut out: Map<str, CallProto>) fails { CubinError } {
+    for i in 0u64..stmts.len() {
+        match stmts[i] {
+            .Label { text } => {
+                if i + 1u64 < stmts.len() {
+                    if stmts[i + 1u64] is .Directive { text: d } {
+                        if d.starts_with(".callprototype") {
+                            let proto = parse_callprototype(d)?
+                            out.insert(text.clone(), move proto)
+                        }
+                    }
+                }
+            }
+            .Block { items } => scan_call_prototypes(items.view_of(), mut out)?
+            _ => {}
+        }
+    }
+}

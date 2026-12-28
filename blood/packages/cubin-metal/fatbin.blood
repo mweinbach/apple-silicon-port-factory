@@ -1,0 +1,646 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// CUDA fatbin v1 (`0xBA55ED50`) container parser, LZ4 raw-block decompressor,
+/// ELF/SASS detector, image scanner, and FNV-1a hashing helpers.
+namespace cubin_metal
+
+priv const FATBIN_KIND_PTX: u16 = 1u16
+priv const FATBIN_KIND_ELF: u16 = 2u16
+priv const FATBIN_FLAG_COMPRESSED: u32 = 0x0000_0040u32
+priv const FATBIN_FLAG_COMPRESSED_2: u32 = 0x0000_2000u32
+
+@overflow(wrap)
+priv fn wrap_add_u64(a: u64, b: u64) -> u64 {
+    a + b
+}
+
+@overflow(wrap)
+priv fn wrap_mul_u64(a: u64, b: u64) -> u64 {
+    a * b
+}
+
+@overflow(wrap)
+priv fn wrap_neg_u64(a: u64) -> u64 {
+    0u64 - a
+}
+
+@overflow(wrap)
+priv fn wrap_add_i64_to_u64(base: u64, off: i64) -> u64 {
+    base + off.cast_unsigned()
+}
+
+@overflow(wrap)
+priv fn rotl_u64(v: u64, shift: u32) -> u64 {
+    let s = (shift & 63u32).to_u64()
+    if s == 0u64 {
+        return v
+    }
+    (v << s) | (v >> (64u64 - s))
+}
+
+priv fn rd_u16(b: [u8], off: u64) -> Option<u16> {
+    (try port_bytes.read_u16_le(b, off)).ok()
+}
+
+priv fn rd_u32(b: [u8], off: u64) -> Option<u32> {
+    (try port_bytes.read_u32_le(b, off)).ok()
+}
+
+priv fn rd_u64(b: [u8], off: u64) -> Option<u64> {
+    (try port_bytes.read_u64_le(b, off)).ok()
+}
+
+priv fn is_zstd_magic(b: [u8], off: u64, len: u64) -> bool {
+    len >= 4u64
+        && off <= b.len()
+        && b.len() - off >= 4u64
+        && b[off] == 0x28u8
+        && b[off + 1u64] == 0xB5u8
+        && b[off + 2u64] == 0x2Fu8
+        && b[off + 3u64] == 0xFDu8
+}
+
+priv fn is_elf_magic(b: [u8], off: u64, len: u64) -> bool {
+    len >= 4u64
+        && off <= b.len()
+        && b.len() - off >= 4u64
+        && b[off] == 0x7Fu8
+        && b[off + 1u64] == 'E'
+        && b[off + 2u64] == 'L'
+        && b[off + 3u64] == 'F'
+}
+
+/// Bounds-checked LZ4 raw-block decompression matching CUDA fatbin PTX entries.
+pub fn lz4_decompress_block(src: [u8], expected_len: u64) -> Vec<u8> fails { CubinError } {
+    if expected_len > MAX_DECOMPRESSED_BYTES {
+        fail err_malformed("fatbin LZ4 uncompressed size too large: $expected_len")
+    }
+    let out: Vec<u8> = Vec.with_capacity(expected_len)
+    let i: u64 = 0u64
+    let n = src.len()
+    while i < n && out.len() < expected_len {
+        let tok = src[i].to_u64()
+        i += 1u64
+        let lit = tok >> 4u64
+        if lit == 15u64 {
+            while true {
+                if i >= n {
+                    fail err_malformed("fatbin LZ4 truncated literal length")
+                }
+                let x = src[i].to_u64()
+                i += 1u64
+                if lit > MAX_DECOMPRESSED_BYTES {
+                    fail err_malformed("fatbin LZ4 literal length overflow")
+                }
+                lit += x
+                if x != 255u64 {
+                    break
+                }
+            }
+        }
+        if lit > n - i {
+            fail err_malformed("fatbin LZ4 truncated literal payload")
+        }
+        let rem = expected_len - out.len()
+        let take = if lit < rem { lit } else { rem }
+        for k in 0u64..take {
+            out.push(src[i + k])
+        }
+        i += lit
+        if out.len() >= expected_len || n - i < 2u64 {
+            break
+        }
+        let off = src[i].to_u64() | (src[i + 1u64].to_u64() << 8u64)
+        i += 2u64
+        if off == 0u64 {
+            break
+        }
+        if off > out.len() {
+            fail err_malformed("fatbin LZ4 match offset $off exceeds output len ${out.len()}")
+        }
+        let ml = (tok & 0x0Fu64) + 4u64
+        if (tok & 0x0Fu64) == 15u64 {
+            while i < n {
+                let x = src[i].to_u64()
+                i += 1u64
+                if ml > MAX_DECOMPRESSED_BYTES {
+                    fail err_malformed("fatbin LZ4 match length overflow")
+                }
+                ml += x
+                if x != 255u64 {
+                    break
+                }
+            }
+        }
+        let rem2 = expected_len - out.len()
+        let copy_len = if ml < rem2 { ml } else { rem2 }
+        for _ in 0u64..copy_len {
+            let b = out[out.len() - off]
+            out.push(b)
+        }
+    }
+    out
+}
+
+/// Strip trailing NUL bytes and validate UTF-8 (returning an error on invalid bytes).
+priv fn trim_nul_utf8(bytes: [u8]) -> str fails { CubinError } {
+    let end = bytes.len()
+    while end > 0u64 && bytes[end - 1u64] == 0u8 {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        return ""
+    }
+    match (try std.text.from_utf8_slice(bytes[0u64..end])) {
+        .Ok(s) => s
+        .Err(_) => fail err_malformed("PTX payload is not valid UTF-8")
+    }
+}
+
+priv fn looks_like_ptx(bytes: [u8]) -> bool {
+    let lim = if bytes.len() < 1024u64 { bytes.len() } else { 1024u64 }
+    let needle = std.bytes.of_str(".version")
+    find_subslice(bytes[0u64..lim], 0u64, needle.view_of()).is_some()
+}
+
+priv fn elf_sm_arch(bytes: [u8], off: u64, len: u64) -> u32 {
+    if len < 52u64 || off > bytes.len() || bytes.len() - off < 52u64 {
+        return 0u32
+    }
+    let ef_class = bytes[off + 4u64]
+    let flags_off: u64 = if ef_class == 2u8 { off + 48u64 } else { off + 36u64 }
+    let e_flags = rd_u32(bytes, flags_off) ?? 0u32
+    let sm = e_flags & 0xFFu32
+    if sm >= 10u32 { sm } else { 0u32 }
+}
+
+priv fn format_head_hex(blob: [u8]) -> str {
+    let lim = if blob.len() < 8u64 { blob.len() } else { 8u64 }
+    let out = std.text.Builder.new()
+    out.push_byte('[')
+    for i in 0u64..lim {
+        if i > 0u64 {
+            out.push_str(", ")
+        }
+        let v = blob[i].to_u64()
+        out.push_byte(hex_digit(v >> 4u64))
+        out.push_byte(hex_digit(v & 0x0Fu64))
+    }
+    out.push_byte(']')
+    out.finish()
+}
+
+/// Count compression kinds used by PTX entries inside a single fatbin v1 slice
+/// without decompressing payloads.
+pub fn count_ptx_compressions(blob: [u8]) -> FatbinCompressionCounts {
+    let counts = FatbinCompressionCounts.empty()
+    if blob.len() < 16u64 || rd_u32(blob, 0u64) != .Some(FATBIN_MAGIC) {
+        return counts
+    }
+    let ver = rd_u16(blob, 4u64) ?? 0u16
+    let hsz = (rd_u16(blob, 6u64) ?? 0u16).to_u64()
+    let body_sz = rd_u64(blob, 8u64) ?? 0u64
+    if ver != 1u16 || hsz < 16u64 || hsz > blob.len() || body_sz > blob.len() - hsz {
+        return counts
+    }
+    let cur = hsz
+    let end = hsz + body_sz
+    while end - cur >= 16u64 {
+        let kind = rd_u16(blob, cur) ?? 0u16
+        let ehsz = (rd_u32(blob, cur + 4u64) ?? 0u32).to_u64()
+        let psz = rd_u64(blob, cur + 8u64) ?? 0u64
+        if ehsz < 16u64 || ehsz > end - cur || psz > end - cur - ehsz {
+            break
+        }
+        if kind == FATBIN_KIND_PTX {
+            let csz = if ehsz >= 20u64 { (rd_u32(blob, cur + 16u64) ?? 0u32).to_u64() } else { psz }
+            let flags = if ehsz >= 24u64 { rd_u32(blob, cur + 20u64) ?? 0u32 } else { 0u32 }
+            let decsz = if ehsz >= 64u64 { (rd_u32(blob, cur + 56u64) ?? 0u32).to_u64() } else { 0u64 }
+            if (flags & (FATBIN_FLAG_COMPRESSED | FATBIN_FLAG_COMPRESSED_2)) != 0u32 && decsz > 0u64 {
+                let pay_off = cur + ehsz
+                let slen = if csz > 0u64 && csz <= psz { csz } else { psz }
+                if is_zstd_magic(blob, pay_off, slen) {
+                    counts.zstd += 1u64
+                } else {
+                    counts.lz4 += 1u64
+                }
+            } else {
+                counts.uncompressed += 1u64
+            }
+        }
+        cur += ehsz + psz
+    }
+    counts
+}
+
+priv fn parse_fatbin_impl(blob: [u8]) -> Vec<FatbinEntry> fails { CubinError } {
+    if blob.is_empty() {
+        fail .Empty
+    }
+    if blob.len() >= 16u64 && rd_u32(blob, 0u64) == .Some(FATBIN_MAGIC) {
+        let ver = rd_u16(blob, 4u64) ?? 0u16
+        let hsz = (rd_u16(blob, 6u64) ?? 0u16).to_u64()
+        let body_sz = rd_u64(blob, 8u64) ?? 0u64
+        if ver != 1u16 || hsz < 16u64 || hsz > blob.len() || body_sz > blob.len() - hsz {
+            fail err_header("invalid fatbin header (ver=$ver, hsz=$hsz, body_sz=$body_sz, len=${blob.len()})")
+        }
+        let entries: Vec<FatbinEntry> = []
+        let cur = hsz
+        let end = hsz + body_sz
+        while cur < end {
+            if end - cur < 16u64 {
+                fail err_malformed("truncated fatbin entry header at offset $cur")
+            }
+            let raw_kind = rd_u16(blob, cur) ?? 0u16
+            let ehsz = (rd_u32(blob, cur + 4u64) ?? 0u32).to_u64()
+            let psz = rd_u64(blob, cur + 8u64) ?? 0u64
+            if ehsz < 16u64 || ehsz > end - cur || psz > end - cur - ehsz {
+                fail err_malformed("truncated fatbin entry at offset $cur (ehsz=$ehsz, psz=$psz)")
+            }
+            let csz = if ehsz >= 20u64 { (rd_u32(blob, cur + 16u64) ?? 0u32).to_u64() } else { psz }
+            let flags = if ehsz >= 24u64 { rd_u32(blob, cur + 20u64) ?? 0u32 } else { 0u32 }
+            let arch = if ehsz >= 32u64 { rd_u32(blob, cur + 28u64) ?? 0u32 } else { 0u32 }
+            let decsz = if ehsz >= 64u64 { (rd_u32(blob, cur + 56u64) ?? 0u32).to_u64() } else { 0u64 }
+            let pay_off = cur + ehsz
+            let kind: FatbinKind = if raw_kind == FATBIN_KIND_PTX {
+                .Ptx
+            } else if raw_kind == FATBIN_KIND_ELF {
+                .Elf
+            } else {
+                .Other { raw: raw_kind }
+            }
+            let comp: CompressionKind = .None
+            let ptx_opt: Option<str> = .None
+            let elf_mach: Option<u16> = .None
+            if raw_kind == FATBIN_KIND_PTX {
+                let compressed = (flags & (FATBIN_FLAG_COMPRESSED | FATBIN_FLAG_COMPRESSED_2)) != 0u32 && decsz > 0u64
+                if compressed {
+                    let slen = if csz > 0u64 && csz <= psz { csz } else { psz }
+                    if is_zstd_magic(blob, pay_off, slen) {
+                        comp = .Zstd
+                    } else {
+                        comp = .Lz4
+                        let dec = lz4_decompress_block(blob[pay_off..(pay_off + slen)], decsz)?
+                        if looks_like_ptx(dec.view_of()) {
+                            let text = trim_nul_utf8(dec.view_of())?
+                            ptx_opt = .Some(move text)
+                        }
+                    }
+                } else if looks_like_ptx(blob[pay_off..(pay_off + psz)]) {
+                    let text = trim_nul_utf8(blob[pay_off..(pay_off + psz)])?
+                    ptx_opt = .Some(move text)
+                }
+            } else if raw_kind == FATBIN_KIND_ELF {
+                if is_elf_magic(blob, pay_off, psz) && psz >= 20u64 {
+                    elf_mach = rd_u16(blob, pay_off + 18u64)
+                }
+                if arch == 0u32 && is_elf_magic(blob, pay_off, psz) {
+                    arch = elf_sm_arch(blob, pay_off, psz)
+                }
+            }
+            entries.push(FatbinEntry {
+                offset: cur
+                header_size: ehsz
+                payload_offset: pay_off
+                payload_size: psz
+                compressed_size: csz
+                uncompressed_size: decsz
+                kind
+                arch
+                flags
+                compression: comp
+                ptx: move ptx_opt
+                elf_machine: elf_mach
+            })
+            cur += ehsz + psz
+        }
+        return entries
+    }
+    if looks_like_ptx(blob) {
+        let text = trim_nul_utf8(blob)?
+        let arch = parse_target_arch(text)
+        return [FatbinEntry {
+            offset: 0u64
+            header_size: 0u64
+            payload_offset: 0u64
+            payload_size: blob.len()
+            compressed_size: blob.len()
+            uncompressed_size: blob.len()
+            kind: .Ptx
+            arch
+            flags: 0u32
+            compression: .None
+            ptx: .Some(move text)
+            elf_machine: .None
+        }]
+    }
+    if is_elf_magic(blob, 0u64, blob.len()) {
+        let mach: Option<u16> = if blob.len() >= 20u64 { rd_u16(blob, 18u64) } else { .None }
+        let arch = elf_sm_arch(blob, 0u64, blob.len())
+        return [FatbinEntry {
+            offset: 0u64
+            header_size: 0u64
+            payload_offset: 0u64
+            payload_size: blob.len()
+            compressed_size: blob.len()
+            uncompressed_size: blob.len()
+            kind: .Elf
+            arch
+            flags: 0u32
+            compression: .None
+            ptx: .None
+            elf_machine: mach
+        }]
+    }
+    let head = format_head_hex(blob)
+    fail err_header("unrecognized cubin/PTX blob (len=${blob.len()}, head=$head)")
+}
+
+/// Extract all readable PTX entries from a CUDA fatbin (or standalone PTX blob).
+/// Rejects raw ELF cubins and SASS-only fatbins with `CubinError.UnsupportedSass`,
+/// and Zstandard-compressed PTX entries with `CubinError.UnsupportedCompression`.
+pub fn extract_ptx_entries(blob: [u8]) -> Vec<PtxEntry> fails { CubinError } {
+    if blob.is_empty() {
+        fail .Empty
+    }
+    if blob.len() >= 16u64 && rd_u32(blob, 0u64) == .Some(FATBIN_MAGIC) {
+        let ver = rd_u16(blob, 4u64) ?? 0u16
+        let hsz = (rd_u16(blob, 6u64) ?? 0u16).to_u64()
+        let body_sz = rd_u64(blob, 8u64) ?? 0u64
+        if ver != 1u16 || hsz < 16u64 || hsz > blob.len() || body_sz > blob.len() - hsz {
+            fail err_header("invalid fatbin header (ver=$ver, hsz=$hsz, body_sz=$body_sz, len=${blob.len()})")
+        }
+        let entries: Vec<PtxEntry> = []
+        let saw_elf = false
+        let saw_ptx = false
+        let cur = hsz
+        let end = hsz + body_sz
+        while end - cur >= 16u64 {
+            let kind = rd_u16(blob, cur) ?? 0u16
+            let ehsz = (rd_u32(blob, cur + 4u64) ?? 0u32).to_u64()
+            let psz = rd_u64(blob, cur + 8u64) ?? 0u64
+            if ehsz < 16u64 || ehsz > end - cur || psz > end - cur - ehsz {
+                break
+            }
+            if kind == FATBIN_KIND_PTX {
+                saw_ptx = true
+                let csz = if ehsz >= 20u64 { (rd_u32(blob, cur + 16u64) ?? 0u32).to_u64() } else { psz }
+                let flags = if ehsz >= 24u64 { rd_u32(blob, cur + 20u64) ?? 0u32 } else { 0u32 }
+                let arch = if ehsz >= 32u64 { rd_u32(blob, cur + 28u64) ?? 0u32 } else { 0u32 }
+                let decsz = if ehsz >= 64u64 { (rd_u32(blob, cur + 56u64) ?? 0u32).to_u64() } else { 0u64 }
+                let pay_off = cur + ehsz
+                let compressed = (flags & (FATBIN_FLAG_COMPRESSED | FATBIN_FLAG_COMPRESSED_2)) != 0u32 && decsz > 0u64
+                if compressed {
+                    let slen = if csz > 0u64 && csz <= psz { csz } else { psz }
+                    if is_zstd_magic(blob, pay_off, slen) {
+                        fail err_comp(.Zstd, "fatbin Zstd-compressed PTX entry at offset $cur is not supported in pure-Blood cubin_metal")
+                    }
+                    let dec = lz4_decompress_block(blob[pay_off..(pay_off + slen)], decsz)?
+                    if looks_like_ptx(dec.view_of()) {
+                        let text = trim_nul_utf8(dec.view_of())?
+                        entries.push(PtxEntry { arch, flags, ptx: move text })
+                    }
+                } else if looks_like_ptx(blob[pay_off..(pay_off + psz)]) {
+                    let text = trim_nul_utf8(blob[pay_off..(pay_off + psz)])?
+                    entries.push(PtxEntry { arch, flags, ptx: move text })
+                }
+            } else if kind == FATBIN_KIND_ELF {
+                saw_elf = true
+            }
+            cur += ehsz + psz
+        }
+        if entries.is_empty() {
+            if saw_elf && !saw_ptx {
+                fail err_sass("fatbin contains only SASS ELF entries (no PTX); PTX is required")
+            }
+            fail err_malformed("fatbin contains no readable (unencrypted) PTX entries")
+        }
+        return entries
+    }
+    if looks_like_ptx(blob) {
+        let ptx = trim_nul_utf8(blob)?
+        let arch = parse_target_arch(ptx)
+        return [PtxEntry { arch, flags: 0u32, ptx: move ptx }]
+    }
+    if is_elf_magic(blob, 0u64, blob.len()) {
+        fail err_sass("raw CUBIN ELF (no PTX) is not supported; fatbin/PTX is required")
+    }
+    let head = format_head_hex(blob)
+    fail err_header("unrecognized cubin/PTX blob (len=${blob.len()}, head=$head)")
+}
+
+/// Parse the numeric SM architecture from the first `.target sm_N` / `compute_N` directive.
+pub fn parse_target_arch(ptx: str) -> u32 {
+    let lines = ptx.lines()
+    let lim = if lines.len() < 64u64 { lines.len() } else { 64u64 }
+    for i in 0u64..lim {
+        let s = lines[i].trim()
+        if strip_prefix_str(s, ".target") is .Some(rest) {
+            let trimmed = rest.trim()
+            let rb = std.bytes.of_str(trimmed)
+            let end: u64 = 0u64
+            while end < rb.len() {
+                let c = rb[end]
+                if c == ',' || c == ' ' || c == '\t' || c == '\r' || c == ';' {
+                    break
+                }
+                end += 1u64
+            }
+            let tok = slice_utf8(rb.view_of(), 0u64, end)
+            let num_opt: Option<str> = match strip_prefix_str(tok, "sm_") {
+                .Some(r) => .Some(r)
+                .None => strip_prefix_str(tok, "compute_")
+            }
+            if num_opt is .Some(num) {
+                let nb = std.bytes.of_str(num)
+                let d: u64 = 0u64
+                while d < nb.len() && is_ascii_digit(nb[d]) {
+                    d += 1u64
+                }
+                if d > 0u64 {
+                    let ds = slice_utf8(nb.view_of(), 0u64, d)
+                    if parse_u64_dec(ds) is .Some(v) {
+                        if v <= std.u32.MAX.to_u64() {
+                            return v.to_u32()
+                        }
+                    }
+                }
+            }
+        }
+    }
+    0u32
+}
+
+/// Extract the version string from the first `.version X.Y` directive, if any.
+pub fn parse_ptx_version(ptx: str) -> Option<str> {
+    let lines = ptx.lines()
+    let lim = if lines.len() < 64u64 { lines.len() } else { 64u64 }
+    for i in 0u64..lim {
+        let s = lines[i].trim()
+        if strip_prefix_str(s, ".version") is .Some(rest) {
+            let trimmed = rest.trim()
+            let rb = std.bytes.of_str(trimmed)
+            let end: u64 = 0u64
+            while end < rb.len() && !is_ascii_ws(rb[end]) && rb[end] != ';' {
+                end += 1u64
+            }
+            if end > 0u64 {
+                return .Some(slice_utf8(rb.view_of(), 0u64, end))
+            }
+        }
+    }
+    .None
+}
+
+/// True if `ptx` declares `.entry <name>`.
+pub fn ptx_contains_entry(ptx: str, name: str) -> bool {
+    let bytes = std.bytes.of_str(ptx)
+    let needle = std.bytes.of_str(".entry")
+    let n = bytes.len()
+    let nl = needle.len()
+    let i: u64 = 0u64
+    while i + nl < n {
+        if bytes_match_at(bytes.view_of(), i, needle.view_of())
+            && (i == 0u64 || is_ascii_ws(bytes[i - 1u64]))
+            && is_ascii_ws(bytes[i + nl])
+        {
+            let j = i + nl
+            while j < n && is_ascii_ws(bytes[j]) {
+                j += 1u64
+            }
+            let start = j
+            while j < n && (is_ascii_alnum(bytes[j]) || bytes[j] == '_' || bytes[j] == '$') {
+                j += 1u64
+            }
+            if slice_utf8(bytes.view_of(), start, j) == name {
+                return true
+            }
+            i = j
+        } else {
+            i += 1u64
+        }
+    }
+    false
+}
+
+priv fn arch_rank_better(a: u32, b: u32) -> bool {
+    if a == 89u32 && b != 89u32 {
+        return true
+    }
+    if b == 89u32 && a != 89u32 {
+        return false
+    }
+    if a >= 75u32 && b < 75u32 {
+        return true
+    }
+    if a < 75u32 && b >= 75u32 {
+        return false
+    }
+    if a >= 75u32 {
+        a < b
+    } else {
+        a > b
+    }
+}
+
+/// Select the best PTX entry from `blob` (optionally requiring `entry_name`).
+/// Prefers `sm_89`, otherwise the lowest `arch >= 75`, otherwise highest available.
+pub fn select_ptx(blob: [u8], entry_name: Option<str>) -> PtxEntry fails { CubinError } {
+    let entries = extract_ptx_entries(blob)?
+    let want: Option<str> = match entry_name {
+        .Some(s) if !s.is_empty() => .Some(s.clone())
+        _ => .None
+    }
+    let best_idx: Option<u64> = .None
+    for i in 0u64..entries.len() {
+        let matches_name = match want {
+            .Some(nm) => ptx_contains_entry(entries[i].ptx, nm)
+            .None => true
+        }
+        if !matches_name {
+            continue
+        }
+        if entries[i].arch == 89u32 {
+            best_idx = .Some(i)
+            break
+        }
+        match best_idx {
+            .None => best_idx = .Some(i)
+            .Some(bi) => {
+                if arch_rank_better(entries[i].arch, entries[bi].arch) {
+                    best_idx = .Some(i)
+                }
+            }
+        }
+    }
+    match best_idx {
+        .Some(bi) => {
+            let e = PtxEntry {
+                arch: entries[bi].arch
+                flags: entries[bi].flags
+                ptx: entries[bi].ptx.clone()
+            }
+            e
+        }
+        .None => fail err_not_found(want ?? "<default>")
+    }
+}
+
+priv fn scan_all_fatbins_impl(image: [u8]) -> Vec<FatbinSlice> {
+    let out: Vec<FatbinSlice> = []
+    let n = image.len()
+    let off: u64 = 0u64
+    while off <= n && n - off >= 16u64 {
+        let hit = std.bytes.find_byte(image, off, n - 15u64, 0x50u8)
+        if hit + 16u64 > n {
+            break
+        }
+        if rd_u32(image, hit) == .Some(FATBIN_MAGIC) {
+            let ver = rd_u16(image, hit + 4u64) ?? 0u16
+            let hsz = (rd_u16(image, hit + 6u64) ?? 0u16).to_u64()
+            let sz = rd_u64(image, hit + 8u64) ?? 0u64
+            if ver == 1u16 && hsz == 16u64 && sz >= 16u64 && hsz <= n - hit && sz <= n - hit - hsz {
+                let total = hsz + sz
+                out.push(FatbinSlice { offset: hit, len: total })
+                off = hit + total
+                continue
+            }
+            off = hit + 4u64
+            continue
+        }
+        off = hit + 1u64
+    }
+    out
+}
+
+/// FNV-1a 64-bit hash used for cache keys and generated MSL kernel names.
+pub fn fnv1a_64(data: [u8]) -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325u64
+    for b in data {
+        h ^= b.to_u64()
+        h = wrap_mul_u64(h, 0x0000_0100_0000_01B3u64)
+    }
+    h
+}
+
+/// Independent 128-bit FNV-1a key returned as `(lo, hi)` (matching Rust `fatbin::fnv1a_128`).
+pub fn fnv1a_128(data: [u8], tag: str) -> (u64, u64) {
+    let lo = fnv1a_64(data)
+    let h: u64 = 0x8422_2325_CBF2_9CE4u64 ^ wrap_mul_u64(data.len(), 0x9E37_79B9_7F4A_7C15u64)
+    let tb = std.bytes.of_str(tag)
+    for b in tb {
+        h ^= b.to_u64()
+        h = wrap_mul_u64(h, 0x0000_0100_0000_01B3u64)
+    }
+    let i = data.len()
+    while i > 0u64 {
+        i -= 1u64
+        h ^= data[i].to_u64()
+        h = wrap_mul_u64(h, 0x0000_0100_0000_01B3u64)
+    }
+    (lo, h)
+}
+
+priv fn fnv1a_64_str(s: str) -> u64 {
+    let b = std.bytes.of_str(s)
+    fnv1a_64(b.view_of())
+}

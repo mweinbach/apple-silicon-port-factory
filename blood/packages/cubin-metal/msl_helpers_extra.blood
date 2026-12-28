@@ -1,0 +1,428 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Optional MSL 4.0 runtime helper templates (software binary64, MPP NAX MMA,
+/// and device-spilled `ldmatrix`) emitted only when referenced by a kernel.
+namespace cubin_metal
+
+priv const F64_HELPERS: str = r#"// Software IEEE-754 binary64 (round-to-nearest-even, full exponent range, subnormals).
+static inline uint64_t ptx_f64_norm(uint64_t bits, int fraction, int bias, thread int& exponent) {
+    int field = int(bits >> fraction);
+    uint64_t leading = 1ull << fraction;
+    uint64_t sig = (bits & (leading - 1ull)) | (field ? leading : 0ull);
+    int shift = int(metal::clz(sig));
+    exponent = metal::max(field, 1) - bias + (63 - shift - fraction);
+    return sig << shift;
+}
+
+static inline uint64_t ptx_f64_round_even(uint64_t sig, int shift) {
+    if (shift > 64) return 0ull;
+    if (shift == 64) return uint64_t(sig > (1ull << 63u));
+    uint64_t kept = sig >> shift;
+    uint64_t halfway = 1ull << (shift - 1);
+    uint64_t tail = sig & ((1ull << shift) - 1ull);
+    return kept + uint64_t(tail > halfway || (tail == halfway && (kept & 1ull) != 0ull));
+}
+
+static inline uint64_t ptx_f64_pack(uint64_t sig, int exponent, int fraction, int bias) {
+    int field = exponent + bias;
+    int infinity = 2 * bias + 1;
+    if (field >= infinity) return uint64_t(infinity) << fraction;
+    int shift = 63 - fraction + metal::max(1 - field, 0);
+    return (uint64_t(metal::max(field - 1, 0)) << fraction) + ptx_f64_round_even(sig, shift);
+}
+
+static inline bool ptx_f64_is_nan(uint64_t a) {
+    return (a & 0x7fffffffffffffffull) > 0x7ff0000000000000ull;
+}
+
+static inline uint64_t ptx_f64_order_key(uint64_t a) {
+    return (a >> 63u) ? ~a : (a ^ 0x8000000000000000ull);
+}
+
+static inline uint32_t ptx_f64_cmp_mask(uint64_t a, uint64_t b) {
+    if (ptx_f64_is_nan(a) || ptx_f64_is_nan(b)) return 8u;
+    if (((a | b) & 0x7fffffffffffffffull) == 0ull) return 2u;
+    uint64_t ka = ptx_f64_order_key(a);
+    uint64_t kb = ptx_f64_order_key(b);
+    return (ka < kb) ? 1u : ((ka > kb) ? 4u : 2u);
+}
+
+static inline uint64_t ptx_f64_min(uint64_t a, uint64_t b) {
+    if (ptx_f64_is_nan(a)) return ptx_f64_is_nan(b) ? (a | (1ull << 51u)) : b;
+    if (ptx_f64_is_nan(b)) return a;
+    return ptx_f64_order_key(a) <= ptx_f64_order_key(b) ? a : b;
+}
+
+static inline uint64_t ptx_f64_max(uint64_t a, uint64_t b) {
+    if (ptx_f64_is_nan(a)) return ptx_f64_is_nan(b) ? (a | (1ull << 51u)) : b;
+    if (ptx_f64_is_nan(b)) return a;
+    return ptx_f64_order_key(a) >= ptx_f64_order_key(b) ? a : b;
+}
+
+static inline uint64_t ptx_f64_sat(uint64_t a) {
+    if (ptx_f64_is_nan(a) || (a >> 63u) != 0ull) return 0ull;
+    return a > 0x3ff0000000000000ull ? 0x3ff0000000000000ull : a;
+}
+
+static inline uint64_t ptx_f64_add(uint64_t a, uint64_t b) {
+    constexpr uint64_t signBit = 1ull << 63u, inf = 0x7ff0000000000000ull, quiet = 1ull << 51u;
+    uint64_t sa = a & signBit, sb = b & signBit;
+    uint64_t ax = a & ~signBit, bx = b & ~signBit;
+    if (ax > inf) return a | quiet;
+    if (bx > inf) return b | quiet;
+    if (ax == inf && bx == inf) return (sa == sb) ? a : (inf | quiet);
+    if (ax == inf) return a;
+    if (bx == inf) return b;
+    if (ax == 0ull && bx == 0ull) return sa & sb;
+    if (ax == 0ull) return b;
+    if (bx == 0ull) return a;
+    if (ax < bx) {
+        uint64_t tx = ax; ax = bx; bx = tx;
+        uint64_t ts = sa; sa = sb; sb = ts;
+    }
+    if (sa != sb && ax == bx) return 0ull;
+    int ea, eb;
+    uint64_t ma = ptx_f64_norm(ax, 52, 1023, ea) >> 1u; // bit 62, 10 trailing zero bits
+    uint64_t mb = ptx_f64_norm(bx, 52, 1023, eb) >> 1u;
+    int diff = ea - eb;
+    uint64_t mbs = (diff >= 64) ? 1ull : ((diff == 0) ? mb : ((mb >> diff) | uint64_t((mb << (64 - diff)) != 0ull)));
+    uint64_t res = (sa == sb) ? (ma + mbs) : (ma - mbs);
+    int lz = int(metal::clz(res));
+    return sa | ptx_f64_pack(res << lz, ea + (1 - lz), 52, 1023);
+}
+
+static inline uint64_t ptx_f64_sub(uint64_t a, uint64_t b) {
+    return ptx_f64_add(a, b ^ (1ull << 63u));
+}
+
+static inline uint64_t ptx_f64_mul(uint64_t a, uint64_t b) {
+    constexpr uint64_t signBit = 1ull << 63u, inf = 0x7ff0000000000000ull, quiet = 1ull << 51u;
+    uint64_t sign = (a ^ b) & signBit;
+    uint64_t x = a & ~signBit, y = b & ~signBit;
+    if (x > inf) return a | quiet;
+    if (y > inf) return b | quiet;
+    if (x == inf || y == inf) return (x == 0ull || y == 0ull) ? (inf | quiet) : (sign | inf);
+    if (x == 0ull || y == 0ull) return sign;
+    int ex, ey;
+    x = ptx_f64_norm(x, 52, 1023, ex);
+    y = ptx_f64_norm(y, 52, 1023, ey);
+    uint64_t hi = metal::mulhi(x, y), lo = x * y;
+    int carry = int(hi >> 63u);
+    uint64_t sig = (hi << (1 - carry)) | uint64_t(lo != 0ull);
+    return sign | ptx_f64_pack(sig, ex + ey + carry, 52, 1023);
+}
+
+static inline uint64_t ptx_f64_div(uint64_t a, uint64_t b) {
+    constexpr uint64_t signBit = 1ull << 63u, inf = 0x7ff0000000000000ull, quiet = 1ull << 51u;
+    uint64_t sign = (a ^ b) & signBit;
+    uint64_t ax = a & ~signBit, bx = b & ~signBit;
+    if (ax > inf) return a | quiet;
+    if (bx > inf) return b | quiet;
+    if ((ax == inf && bx == inf) || (ax == 0ull && bx == 0ull)) return inf | quiet;
+    if (ax == inf || bx == 0ull) return sign | inf;
+    if (ax == 0ull || bx == inf) return sign;
+    int ea, eb;
+    uint64_t ma = ptx_f64_norm(ax, 52, 1023, ea) >> 11u;
+    uint64_t mb = ptx_f64_norm(bx, 52, 1023, eb) >> 11u;
+    int e = ea - eb;
+    if (ma < mb) { ma <<= 1u; e -= 1; }
+    uint64_t q = 0ull, rem = ma;
+    for (int i = 0; i < 55; ++i) {
+        q <<= 1u;
+        if (rem >= mb) { rem -= mb; q |= 1ull; }
+        rem <<= 1u;
+    }
+    uint64_t sig = (q << 9u) | uint64_t(rem != 0ull);
+    return sign | ptx_f64_pack(sig, e, 52, 1023);
+}
+
+static inline uint64_t ptx_f64_sqrt(uint64_t a) {
+    constexpr uint64_t signBit = 1ull << 63u, inf = 0x7ff0000000000000ull, quiet = 1ull << 51u;
+    uint64_t ax = a & ~signBit;
+    if (ax > inf) return a | quiet;
+    if (ax == 0ull) return a;
+    if ((a & signBit) != 0ull) return inf | quiet;
+    if (ax == inf) return a;
+    int ea;
+    uint64_t ma = ptx_f64_norm(ax, 52, 1023, ea) >> 11u;
+    if ((ea & 1) != 0) { ma <<= 1u; ea -= 1; }
+    uint64_t q = 0ull, rem = 0ull;
+    for (int k = 0; k < 55; ++k) {
+        uint64_t pair = (k < 27) ? ((ma >> (52 - 2 * k)) & 3ull) : 0ull;
+        rem = (rem << 2u) | pair;
+        uint64_t trial = (q << 2u) | 1ull;
+        q <<= 1u;
+        if (rem >= trial) { rem -= trial; q |= 1ull; }
+    }
+    uint64_t sig = (q << 9u) | uint64_t(rem != 0ull);
+    return ptx_f64_pack(sig, ea >> 1, 52, 1023);
+}
+
+static inline float ptx_f64_to_f32(uint64_t bits) {
+    constexpr uint64_t inf = 0x7ff0000000000000ull;
+    uint32_t sign = uint32_t((bits >> 32u) & 0x80000000ull);
+    uint64_t x = bits & 0x7fffffffffffffffull;
+    if (x == 0ull) return as_type<float>(sign);
+    if (x >= inf) {
+        uint32_t payload = x == inf ? 0u : (0x00400000u | uint32_t((x - inf) >> 29u));
+        return as_type<float>(sign | 0x7f800000u | payload);
+    }
+    int e;
+    uint64_t sig = ptx_f64_norm(x, 52, 1023, e);
+    return as_type<float>(sign | uint32_t(ptx_f64_pack(sig, e, 23, 127)));
+}
+
+static inline half ptx_f64_to_f16(uint64_t bits) {
+    constexpr uint64_t inf = 0x7ff0000000000000ull;
+    uint16_t sign = uint16_t((bits >> 48u) & 0x8000ull);
+    uint64_t x = bits & 0x7fffffffffffffffull;
+    if (x == 0ull) return as_type<half>(sign);
+    if (x >= inf) {
+        uint16_t payload = x == inf ? uint16_t(0u) : uint16_t(0x0200u | uint16_t((x - inf) >> 42u));
+        return as_type<half>(uint16_t(sign | 0x7c00u | payload));
+    }
+    int e;
+    uint64_t sig = ptx_f64_norm(x, 52, 1023, e);
+    return as_type<half>(uint16_t(sign | uint16_t(ptx_f64_pack(sig, e, 10, 15))));
+}
+
+static inline uint64_t ptx_f32_to_f64(float x) {
+    uint32_t bits = as_type<uint32_t>(x);
+    uint64_t sign = uint64_t(bits & 0x80000000u) << 32u;
+    uint32_t ax = bits & 0x7fffffffu;
+    if (ax == 0u) return sign;
+    if (ax >= 0x7f800000u) {
+        uint64_t payload = ax == 0x7f800000u ? 0ull : ((uint64_t(ax & 0x007fffffu) << 29u) | (1ull << 51u));
+        return sign | 0x7ff0000000000000ull | payload;
+    }
+    int e;
+    uint64_t sig = ptx_f64_norm(uint64_t(ax), 23, 127, e);
+    return sign | ((uint64_t(e + 1022) << 52u) + (sig >> 11u));
+}
+
+static inline uint64_t ptx_u64_to_f64(uint64_t v) {
+    if (v == 0ull) return 0ull;
+    int lz = int(metal::clz(v));
+    return ptx_f64_pack(v << lz, 63 - lz, 52, 1023);
+}
+
+static inline uint64_t ptx_i64_to_f64(int64_t v) {
+    uint64_t sign = v < 0 ? (1ull << 63u) : 0ull;
+    uint64_t mag = v < 0 ? (0ull - uint64_t(v)) : uint64_t(v);
+    return sign | ptx_u64_to_f64(mag);
+}
+
+"#
+
+priv const NAX_MMA_INCLUDES: str = r#"#include <metal_stdlib>
+#if defined(__HAVE_TENSOR__)
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#endif
+#if defined(__HAVE_METAL_FP8_E4M3_FORMAT_TYPE__)
+#include <metal_packed_numeric>
+#endif
+"#
+
+priv const NAX_MMA_HELPERS: str = r#"template <int NB, int NK>
+static PTX_MMA_ATTR void ptx_mma_nax_16_f16(
+    threadgroup half* tg,
+    thread const uint32_t* a,
+    thread const uint32_t* b,
+    thread uint32_t* cd,
+    uint lane
+) {
+#if defined(__HAVE_TENSOR__)
+    constexpr int M = 16;
+    constexpr int N = NB * 8;
+    constexpr int K = NK * 16;
+    threadgroup half* sa = tg;
+    threadgroup half* sb = sa + M * K;
+    threadgroup half* sc = sb + N * K;
+    uint g = lane >> 2u;
+    uint t = lane & 3u;
+    #pragma clang loop unroll(full)
+    for (int ks = 0; ks < NK; ++ks) {
+        uint k0 = uint(ks) * 16u + t * 2u;
+        *(threadgroup uint32_t*)(sa + g * uint(K) + k0) = a[ks * 4 + 0];
+        *(threadgroup uint32_t*)(sa + (g + 8u) * uint(K) + k0) = a[ks * 4 + 1];
+        *(threadgroup uint32_t*)(sa + g * uint(K) + k0 + 8u) = a[ks * 4 + 2];
+        *(threadgroup uint32_t*)(sa + (g + 8u) * uint(K) + k0 + 8u) = a[ks * 4 + 3];
+        #pragma clang loop unroll(full)
+        for (int ns = 0; ns < NB; ++ns) {
+            uint n = uint(ns) * 8u + g;
+            *(threadgroup uint32_t*)(sb + n * uint(K) + k0) = b[(ks * NB + ns) * 2 + 0];
+            *(threadgroup uint32_t*)(sb + n * uint(K) + k0 + 8u) = b[(ks * NB + ns) * 2 + 1];
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (int ns = 0; ns < NB; ++ns) {
+        uint n0 = uint(ns) * 8u + t * 2u;
+        *(threadgroup uint32_t*)(sc + g * uint(N) + n0) = cd[ns * 2 + 0];
+        *(threadgroup uint32_t*)(sc + (g + 8u) * uint(N) + n0) = cd[ns * 2 + 1];
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        M, N, K, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+    auto tA = metal::tensor<threadgroup half, metal::extents<int, K, M>, metal::tensor_inline>(
+        sa, metal::extents<int, K, M>());
+    auto tB = metal::tensor<threadgroup half, metal::extents<int, K, N>, metal::tensor_inline>(
+        sb, metal::extents<int, K, N>());
+    auto tC = metal::tensor<threadgroup half, metal::extents<int, N, M>, metal::tensor_inline>(
+        sc, metal::extents<int, N, M>());
+    op.run(tA, tB, tC);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma clang loop unroll(full)
+    for (int ns = 0; ns < NB; ++ns) {
+        uint n0 = uint(ns) * 8u + t * 2u;
+        cd[ns * 2 + 0] = *(threadgroup uint32_t*)(sc + g * uint(N) + n0);
+        cd[ns * 2 + 1] = *(threadgroup uint32_t*)(sc + (g + 8u) * uint(N) + n0);
+    }
+#else
+    (void)tg;
+    for (int ks = 0; ks < NK; ++ks) {
+        for (int ns = 0; ns < NB; ++ns) {
+            uint2 d = ptx_mma_m16n8k16_f16(
+                a[ks * 4 + 0], a[ks * 4 + 1], a[ks * 4 + 2], a[ks * 4 + 3],
+                b[(ks * NB + ns) * 2 + 0], b[(ks * NB + ns) * 2 + 1],
+                cd[ns * 2 + 0], cd[ns * 2 + 1], lane);
+            cd[ns * 2 + 0] = d.x;
+            cd[ns * 2 + 1] = d.y;
+        }
+    }
+#endif
+}
+
+static PTX_MMA_ATTR uint2 ptx_mma_nax_e4m3_16n8k32_f16(
+    threadgroup half* tg,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1,
+    uint32_t c0, uint32_t c1,
+    uint lane
+) {
+#if defined(__HAVE_TENSOR__) && defined(__HAVE_METAL_FP8_E4M3_FORMAT_TYPE__) && defined(PTX_USE_FP8_MPP)
+    threadgroup uchar* base = (threadgroup uchar*)tg;
+    threadgroup uchar* sa = base;         // 16 x 32 bytes = 512 B
+    threadgroup uchar* sb = base + 512u;  // 8 x 32 bytes  = 256 B
+    threadgroup half* sc = (threadgroup half*)(base + 768u); // 16 x 8 halves = 256 B (total 1024 B)
+    uint g = lane >> 2u;
+    uint t = lane & 3u;
+    *(threadgroup uint32_t*)(sa + g * 32u + t * 4u) = a0;
+    *(threadgroup uint32_t*)(sa + (g + 8u) * 32u + t * 4u) = a1;
+    *(threadgroup uint32_t*)(sa + g * 32u + t * 4u + 16u) = a2;
+    *(threadgroup uint32_t*)(sa + (g + 8u) * 32u + t * 4u + 16u) = a3;
+    *(threadgroup uint32_t*)(sb + g * 32u + t * 4u) = b0;
+    *(threadgroup uint32_t*)(sb + g * 32u + t * 4u + 16u) = b1;
+    *(threadgroup uint32_t*)(sc + g * 8u + t * 2u) = c0;
+    *(threadgroup uint32_t*)(sc + (g + 8u) * 8u + t * 2u) = c1;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 8, 32, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+    auto tA = metal::tensor<threadgroup metal::metal_fp8_e4m3_format, metal::dextents<int, 2>, metal::tensor_inline>(
+        sa, metal::dextents<int, 2>(32, 16));
+    auto tB = metal::tensor<threadgroup metal::metal_fp8_e4m3_format, metal::dextents<int, 2>, metal::tensor_inline>(
+        sb, metal::dextents<int, 2>(32, 8));
+    auto tC = metal::tensor<threadgroup half, metal::extents<int, 8, 16>, metal::tensor_inline>(
+        sc, metal::extents<int, 8, 16>());
+    op.run(tA, tB, tC);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    uint32_t d0 = *(threadgroup uint32_t*)(sc + g * 8u + t * 2u);
+    uint32_t d1 = *(threadgroup uint32_t*)(sc + (g + 8u) * 8u + t * 2u);
+    return uint2(d0, d1);
+#else
+    // Lane t holds k = t*4 .. t*4+3 (4 E4M3 bytes per u32); stage widened half2
+    // directly into sa[16x16], sb[8x16] for k=0..15 then k=16..31.
+    threadgroup half* sa = tg;
+    threadgroup half* sb = sa + 256u;
+    threadgroup half* sc = sb + 128u;
+    uint g = lane >> 2u;
+    uint t = lane & 3u;
+    *(threadgroup uint32_t*)(sc + g * 8u + t * 2u) = c0;
+    *(threadgroup uint32_t*)(sc + (g + 8u) * 8u + t * 2u) = c1;
+    // k = 0..15 from a0, a1, b0
+    *(threadgroup uint32_t*)(sa + g * 16u + t * 4u) = ptx_e4m3x2_to_f16x2(uint16_t(a0 & 0xffffu));
+    *(threadgroup uint32_t*)(sa + g * 16u + t * 4u + 2u) = ptx_e4m3x2_to_f16x2(uint16_t(a0 >> 16u));
+    *(threadgroup uint32_t*)(sa + (g + 8u) * 16u + t * 4u) = ptx_e4m3x2_to_f16x2(uint16_t(a1 & 0xffffu));
+    *(threadgroup uint32_t*)(sa + (g + 8u) * 16u + t * 4u + 2u) = ptx_e4m3x2_to_f16x2(uint16_t(a1 >> 16u));
+    *(threadgroup uint32_t*)(sb + g * 16u + t * 4u) = ptx_e4m3x2_to_f16x2(uint16_t(b0 & 0xffffu));
+    *(threadgroup uint32_t*)(sb + g * 16u + t * 4u + 2u) = ptx_e4m3x2_to_f16x2(uint16_t(b0 >> 16u));
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+#if defined(__HAVE_TENSOR__)
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 8, 16, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+    auto tA = metal::tensor<threadgroup half, metal::extents<int, 16, 16>, metal::tensor_inline>(
+        sa, metal::extents<int, 16, 16>());
+    auto tB = metal::tensor<threadgroup half, metal::extents<int, 16, 8>, metal::tensor_inline>(
+        sb, metal::extents<int, 16, 8>());
+    auto tC = metal::tensor<threadgroup half, metal::extents<int, 8, 16>, metal::tensor_inline>(
+        sc, metal::extents<int, 8, 16>());
+    op.run(tA, tB, tC);
+#else
+    {
+        uint32_t ka0 = *(threadgroup uint32_t*)(sa + g * 16u + t * 2u);
+        uint32_t ka1 = *(threadgroup uint32_t*)(sa + (g + 8u) * 16u + t * 2u);
+        uint32_t ka2 = *(threadgroup uint32_t*)(sa + g * 16u + t * 2u + 8u);
+        uint32_t ka3 = *(threadgroup uint32_t*)(sa + (g + 8u) * 16u + t * 2u + 8u);
+        uint32_t kb0 = *(threadgroup uint32_t*)(sb + g * 16u + t * 2u);
+        uint32_t kb1 = *(threadgroup uint32_t*)(sb + g * 16u + t * 2u + 8u);
+        uint2 md = ptx_mma_m16n8k16_f16(ka0, ka1, ka2, ka3, kb0, kb1, c0, c1, lane);
+        *(threadgroup uint32_t*)(sc + g * 8u + t * 2u) = md.x;
+        *(threadgroup uint32_t*)(sc + (g + 8u) * 8u + t * 2u) = md.y;
+    }
+#endif
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    // k = 16..31 from a2, a3, b1
+    *(threadgroup uint32_t*)(sa + g * 16u + t * 4u) = ptx_e4m3x2_to_f16x2(uint16_t(a2 & 0xffffu));
+    *(threadgroup uint32_t*)(sa + g * 16u + t * 4u + 2u) = ptx_e4m3x2_to_f16x2(uint16_t(a2 >> 16u));
+    *(threadgroup uint32_t*)(sa + (g + 8u) * 16u + t * 4u) = ptx_e4m3x2_to_f16x2(uint16_t(a3 & 0xffffu));
+    *(threadgroup uint32_t*)(sa + (g + 8u) * 16u + t * 4u + 2u) = ptx_e4m3x2_to_f16x2(uint16_t(a3 >> 16u));
+    *(threadgroup uint32_t*)(sb + g * 16u + t * 4u) = ptx_e4m3x2_to_f16x2(uint16_t(b1 & 0xffffu));
+    *(threadgroup uint32_t*)(sb + g * 16u + t * 4u + 2u) = ptx_e4m3x2_to_f16x2(uint16_t(b1 >> 16u));
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+#if defined(__HAVE_TENSOR__)
+    op.run(tA, tB, tC);
+#else
+    {
+        uint32_t ka0 = *(threadgroup uint32_t*)(sa + g * 16u + t * 2u);
+        uint32_t ka1 = *(threadgroup uint32_t*)(sa + (g + 8u) * 16u + t * 2u);
+        uint32_t ka2 = *(threadgroup uint32_t*)(sa + g * 16u + t * 2u + 8u);
+        uint32_t ka3 = *(threadgroup uint32_t*)(sa + (g + 8u) * 16u + t * 2u + 8u);
+        uint32_t kb0 = *(threadgroup uint32_t*)(sb + g * 16u + t * 2u);
+        uint32_t kb1 = *(threadgroup uint32_t*)(sb + g * 16u + t * 2u + 8u);
+        uint32_t cc0 = *(threadgroup uint32_t*)(sc + g * 8u + t * 2u);
+        uint32_t cc1 = *(threadgroup uint32_t*)(sc + (g + 8u) * 8u + t * 2u);
+        uint2 md = ptx_mma_m16n8k16_f16(ka0, ka1, ka2, ka3, kb0, kb1, cc0, cc1, lane);
+        *(threadgroup uint32_t*)(sc + g * 8u + t * 2u) = md.x;
+        *(threadgroup uint32_t*)(sc + (g + 8u) * 8u + t * 2u) = md.y;
+    }
+#endif
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    return uint2(*(threadgroup uint32_t*)(sc + g * 8u + t * 2u), *(threadgroup uint32_t*)(sc + (g + 8u) * 8u + t * 2u));
+#endif
+}
+
+"#
+
+priv const DEVICE_LDMATRIX_HELPERS: str = r#"static inline uint32_t ptx_ldmatrix_m8n8(device const uchar* smem, uint32_t addr, uint lane, uint m) {
+    uint g = lane >> 2u;
+    uint t = lane & 3u;
+    uint32_t row_addr = simd_shuffle(addr, m * 8u + g);
+    return *(device const uint32_t*)(smem + row_addr + t * 4u);
+}
+
+static inline uint32_t ptx_ldmatrix_m8n8_trans(device const uchar* smem, uint32_t addr, uint lane, uint m) {
+    uint g = lane >> 2u;
+    uint t = lane & 3u;
+    uint32_t r0 = simd_shuffle(addr, m * 8u + t * 2u);
+    uint32_t r1 = simd_shuffle(addr, m * 8u + t * 2u + 1u);
+    uint16_t lo = *(device const uint16_t*)(smem + r0 + g * 2u);
+    uint16_t hi = *(device const uint16_t*)(smem + r1 + g * 2u);
+    return uint32_t(lo) | (uint32_t(hi) << 16u);
+}
+
+"#

@@ -1,0 +1,1045 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// PTX module analysis: libdevice intrinsic registry, reachability discovery,
+/// Tarjan's SCC decomposition, `.const` & read-only `.global` packing, and
+/// NAX `matmul2d` MMA fusion (`ShareN` / `ChainK`).
+namespace cubin_metal
+
+priv fn mk_spec(name: str, ty: ValTy) -> ParamSpec {
+    ParamSpec {
+        name: name.clone()
+        is_reg: false
+        offset: 0u64
+        size: val_ty_bytes(ty)
+        elem_ty: ty
+    }
+}
+
+priv fn ld_bi1(rt: ValTy, at: ValTy, body: str) -> LibdeviceBuiltin {
+    LibdeviceBuiltin { rets: [mk_spec("r", rt)], args: [mk_spec("a", at)], body_msl: body.clone() }
+}
+
+priv fn ld_bi2(rt: ValTy, a: ValTy, b: ValTy, body: str) -> LibdeviceBuiltin {
+    LibdeviceBuiltin {
+        rets: [mk_spec("r", rt)]
+        args: [mk_spec("a", a), mk_spec("b", b)]
+        body_msl: body.clone()
+    }
+}
+
+priv fn ld_bi3(rt: ValTy, a: ValTy, b: ValTy, c: ValTy, body: str) -> LibdeviceBuiltin {
+    LibdeviceBuiltin {
+        rets: [mk_spec("r", rt)]
+        args: [mk_spec("a", a), mk_spec("b", b), mk_spec("c", c)]
+        body_msl: body.clone()
+    }
+}
+
+priv fn lookup_libdevice(name: str) -> Option<LibdeviceBuiltin> {
+    let bi = match name {
+        "__nv_sinf" | "__nv_fast_sinf" => ld_bi1(.F32, .F32, "metal::sin(a)")
+        "__nv_cosf" | "__nv_fast_cosf" => ld_bi1(.F32, .F32, "metal::cos(a)")
+        "__nv_tanf" | "__nv_fast_tanf" => ld_bi1(.F32, .F32, "metal::tan(a)")
+        "__nv_asinf" => ld_bi1(.F32, .F32, "metal::asin(a)")
+        "__nv_acosf" => ld_bi1(.F32, .F32, "metal::acos(a)")
+        "__nv_atanf" => ld_bi1(.F32, .F32, "metal::atan(a)")
+        "__nv_sinhf" => ld_bi1(.F32, .F32, "metal::sinh(a)")
+        "__nv_coshf" => ld_bi1(.F32, .F32, "metal::cosh(a)")
+        "__nv_tanhf" | "__nv_fast_tanhf" => ld_bi1(.F32, .F32, "metal::tanh(a)")
+        "__nv_asinhf" => ld_bi1(.F32, .F32, "metal::asinh(a)")
+        "__nv_acoshf" => ld_bi1(.F32, .F32, "metal::acosh(a)")
+        "__nv_atanhf" => ld_bi1(.F32, .F32, "metal::atanh(a)")
+        "__nv_expf" | "__nv_fast_expf" => ld_bi1(.F32, .F32, "metal::exp(a)")
+        "__nv_exp2f" => ld_bi1(.F32, .F32, "metal::exp2(a)")
+        "__nv_exp10f" | "__nv_fast_exp10f" => ld_bi1(.F32, .F32, "metal::exp10(a)")
+        "__nv_expm1f" => ld_bi1(.F32, .F32, "ptx_expm1f(a)")
+        "__nv_logf" | "__nv_fast_logf" => ld_bi1(.F32, .F32, "metal::log(a)")
+        "__nv_log2f" | "__nv_fast_log2f" => ld_bi1(.F32, .F32, "metal::log2(a)")
+        "__nv_log10f" | "__nv_fast_log10f" => ld_bi1(.F32, .F32, "metal::log10(a)")
+        "__nv_log1pf" => ld_bi1(.F32, .F32, "ptx_log1pf(a)")
+        "__nv_sqrtf" | "__nv_fsqrt_rn" => ld_bi1(.F32, .F32, "metal::sqrt(a)")
+        "__nv_rsqrtf" | "__nv_frsqrt_rn" => ld_bi1(.F32, .F32, "metal::rsqrt(a)")
+        "__nv_rcpf" | "__nv_frcp_rn" => ld_bi1(.F32, .F32, "(1.0f / a)")
+        "__nv_fabsf" => ld_bi1(.F32, .F32, "metal::fabs(a)")
+        "__nv_floorf" => ld_bi1(.F32, .F32, "metal::floor(a)")
+        "__nv_ceilf" => ld_bi1(.F32, .F32, "metal::ceil(a)")
+        "__nv_truncf" => ld_bi1(.F32, .F32, "metal::trunc(a)")
+        "__nv_rintf" | "__nv_nearbyintf" => ld_bi1(.F32, .F32, "metal::rint(a)")
+        "__nv_roundf" => ld_bi1(.F32, .F32, "metal::round(a)")
+        "__nv_saturatef" => ld_bi1(.F32, .F32, "metal::saturate(a)")
+        "__nv_powf" | "__nv_fast_powf" => ld_bi2(.F32, .F32, .F32, "metal::pow(a, b)")
+        "__nv_atan2f" => ld_bi2(.F32, .F32, .F32, "metal::atan2(a, b)")
+        "__nv_fminf" => ld_bi2(.F32, .F32, .F32, "metal::fmin(a, b)")
+        "__nv_fmaxf" => ld_bi2(.F32, .F32, .F32, "metal::fmax(a, b)")
+        "__nv_fmodf" => ld_bi2(.F32, .F32, .F32, "metal::fmod(a, b)")
+        "__nv_copysignf" => ld_bi2(.F32, .F32, .F32, "metal::copysign(a, b)")
+        "__nv_hypotf" => ld_bi2(.F32, .F32, .F32, "ptx_hypotf(a, b)")
+        "__nv_fdimf" => ld_bi2(.F32, .F32, .F32, "(metal::isnan(a) || metal::isnan(b) ? a + b : (a > b ? a - b : 0.0f))")
+        "__nv_fmaf" | "__nv_fmaf_rn" => ld_bi3(.F32, .F32, .F32, .F32, "metal::fma(a, b, c)")
+        "__nv_isnanf" => ld_bi1(.S32, .F32, "(metal::isnan(a) ? 1 : 0)")
+        "__nv_isinff" => ld_bi1(.S32, .F32, "(metal::isinf(a) ? 1 : 0)")
+        "__nv_finitef" => ld_bi1(.S32, .F32, "(metal::isfinite(a) ? 1 : 0)")
+        "__nv_signbitf" => ld_bi1(.S32, .F32, "(metal::signbit(a) ? 1 : 0)")
+        "__nv_abs" => ld_bi1(.S32, .S32, "metal::abs(a)")
+        "__nv_min" => ld_bi2(.S32, .S32, .S32, "metal::min(a, b)")
+        "__nv_max" => ld_bi2(.S32, .S32, .S32, "metal::max(a, b)")
+        "__nv_umin" => ld_bi2(.U32, .U32, .U32, "metal::min(a, b)")
+        "__nv_umax" => ld_bi2(.U32, .U32, .U32, "metal::max(a, b)")
+        "__nv_clz" => ld_bi1(.S32, .S32, "int32_t(metal::clz(uint32_t(a)))")
+        "__nv_popc" => ld_bi1(.S32, .S32, "int32_t(metal::popcount(uint32_t(a)))")
+        "__nv_brev" => ld_bi1(.U32, .U32, "metal::reverse_bits(a)")
+        "__nv_ffs" => ld_bi1(.S32, .S32, "(a == 0 ? 0 : int32_t(metal::ctz(uint32_t(a))) + 1)")
+        "__nv_mulhi" => ld_bi2(.S32, .S32, .S32, "metal::mulhi(a, b)")
+        "__nv_umulhi" => ld_bi2(.U32, .U32, .U32, "metal::mulhi(a, b)")
+        "__nv_mul24" => ld_bi2(.S32, .S32, .S32, "((int32_t(uint32_t(a) << 8u) >> 8) * (int32_t(uint32_t(b) << 8u) >> 8))")
+        "__nv_umul24" => ld_bi2(.U32, .U32, .U32, "((a & 0xffffffu) * (b & 0xffffffu))")
+        "__nv_sad" => ld_bi3(.U32, .S32, .S32, .U32, "(uint32_t(metal::absdiff(a, b)) + c)")
+        "__nv_usad" => ld_bi3(.U32, .U32, .U32, .U32, "(metal::absdiff(a, b) + c)")
+        _ => return .None
+    }
+    .Some(move bi)
+}
+
+priv fn scan_func_tokens(s: str, raw_funcs: Map<str, RawFunc>, mut out: Vec<str>) {
+    let b = std.bytes.of_str(s)
+    let i: u64 = 0u64
+    while i < b.len() {
+        if is_ident_char(b[i]) {
+            let start = i
+            while i < b.len() && is_ident_char(b[i]) {
+                i += 1u64
+            }
+            let prev_dot = start > 0u64 && b[start - 1u64] == '.'
+            let tok = slice_utf8(b.view_of(), start, i)
+            if !prev_dot
+                && !tok.starts_with("%")
+                && (raw_funcs.contains(tok) || lookup_libdevice(tok).is_some())
+                && !out.contains(tok)
+            {
+                out.push(move tok)
+            }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn scan_stmt_func_refs(
+    stmts: [Stmt],
+    raw_funcs: Map<str, RawFunc>,
+    mut direct_calls: Vec<str>,
+    mut addr_taken: Vec<str>,
+) {
+    for st in stmts {
+        match st {
+            .Instr { text } => {
+                let .Ok((_, body)) = (try split_pred(text)) else { continue }
+                let (op, rest) = split_opcode(body)
+                if op == "call" || op.starts_with("call.") {
+                    let parts = split_top_level_trimmed(rest, ',')
+                    if (try parse_call_operands(parts.view_of())) is .Ok((ret_raw, target, arg_raw, _)) {
+                        if !target.is_empty() && !target.starts_with("%") && !direct_calls.contains(target) {
+                            direct_calls.push(target.clone())
+                        }
+                        scan_func_tokens(ret_raw, raw_funcs, mut addr_taken)
+                        scan_func_tokens(arg_raw, raw_funcs, mut addr_taken)
+                    }
+                } else {
+                    scan_func_tokens(rest, raw_funcs, mut addr_taken)
+                }
+            }
+            .Block { items } => scan_stmt_func_refs(items.view_of(), raw_funcs, mut direct_calls, mut addr_taken)
+            _ => {}
+        }
+    }
+}
+
+priv fn enqueue_func_target(
+    target: str,
+    must_exist: bool,
+    raw_funcs: Map<str, RawFunc>,
+    mut parsed: Map<str, ParsedFunc>,
+    mut order: Vec<str>,
+    mut builtins: Vec<str>,
+    mut queue: Vec<str>,
+) fails { CubinError } {
+    if parsed.contains(target) || builtins.contains(target) {
+        return
+    }
+    if raw_funcs.get_cloned(target) is .Some(rf) {
+        let (rets, _) = parse_param_list(rf.rets_src, true, true)?
+        let (args, _) = parse_param_list(rf.args_src, true, true)?
+        let ast = parse_block(rf.body_src)?
+        parsed.insert(
+            target.clone(),
+            ParsedFunc {
+                name: rf.name.clone()
+                rets: move rets
+                args: move args
+                ast: move ast
+                raw_rets: rf.rets_src.clone()
+                raw_args: rf.args_src.clone()
+                raw_body: rf.body_src.clone()
+            },
+        )
+        order.push(target.clone())
+        queue.push(target.clone())
+    } else if lookup_libdevice(target).is_some() {
+        builtins.push(target.clone())
+    } else if must_exist {
+        fail err_unsup("undefined PTX .func \"$target\" (not defined in module/sibling fatbin and not a built-in libdevice intrinsic)")
+    }
+}
+
+priv fn discover_reachable(
+    entry_ast: [Stmt],
+    raw_funcs: Map<str, RawFunc>,
+) -> Reachable fails { CubinError } {
+    let parsed: Map<str, ParsedFunc> = Map.new()
+    let order: Vec<str> = []
+    let builtins: Vec<str> = []
+    let addr_taken: Vec<str> = []
+    let queue: Vec<str> = []
+
+    let dc: Vec<str> = []
+    let at: Vec<str> = []
+    scan_stmt_func_refs(entry_ast, raw_funcs, mut dc, mut at)
+    for t in dc {
+        enqueue_func_target(t, true, raw_funcs, mut parsed, mut order, mut builtins, mut queue)?
+    }
+    for t in at {
+        if !addr_taken.contains(t) {
+            addr_taken.push(t.clone())
+        }
+        enqueue_func_target(t, false, raw_funcs, mut parsed, mut order, mut builtins, mut queue)?
+    }
+
+    let qi: u64 = 0u64
+    while qi < queue.len() {
+        let fname = queue[qi].clone()
+        qi += 1u64
+        let .Some(pf) = parsed.get_cloned(fname) else { continue }
+        let cdc: Vec<str> = []
+        let cat: Vec<str> = []
+        scan_stmt_func_refs(pf.ast.view_of(), raw_funcs, mut cdc, mut cat)
+        for t in cdc {
+            enqueue_func_target(t, true, raw_funcs, mut parsed, mut order, mut builtins, mut queue)?
+        }
+        for t in cat {
+            if !addr_taken.contains(t) {
+                addr_taken.push(t.clone())
+            }
+            enqueue_func_target(t, false, raw_funcs, mut parsed, mut order, mut builtins, mut queue)?
+        }
+    }
+    Reachable { parsed: move parsed, order: move order, builtins: move builtins, addr_taken: move addr_taken }
+}
+
+priv fn match_indirect_candidates(
+    target: str,
+    n_rets: u64,
+    n_args: u64,
+    proto: Option<CallProto>,
+    funcs: Map<str, FuncSig>,
+    addr_taken_order: [str],
+) -> Vec<str> fails { CubinError } {
+    let cands: Vec<str> = []
+    for nm in addr_taken_order {
+        let .Some(sig) = funcs.get_view(nm) else { continue }
+        if sig.rets.len() != n_rets || sig.args.len() != n_args {
+            continue
+        }
+        let ok = true
+        if proto is .Some(pr) {
+            if pr.rets.len() != n_rets || pr.args.len() != n_args {
+                ok = false
+            } else {
+                for i in 0u64..n_rets {
+                    if sig.rets[i].size != pr.rets[i].size {
+                        ok = false
+                        break
+                    }
+                }
+                if ok {
+                    for i in 0u64..n_args {
+                        if sig.args[i].size != pr.args[i].size {
+                            ok = false
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        if ok {
+            cands.push(nm.clone())
+        }
+    }
+    if cands.is_empty() {
+        fail err_unsup("indirect PTX call via \"$target\" ($n_rets ret, $n_args arg) has no matching address-taken .func in module")
+    }
+    cands
+}
+
+priv fn collect_call_edges_walk(
+    stmts: [Stmt],
+    protos: Map<str, CallProto>,
+    funcs: Map<str, FuncSig>,
+    addr_taken_order: [str],
+    mut out: Vec<str>,
+) fails { CubinError } {
+    for st in stmts {
+        match st {
+            .Instr { text } => {
+                let (_, body) = split_pred(text)?
+                let (op, rest) = split_opcode(body)
+                if op == "call" || op.starts_with("call.") {
+                    let parts = split_top_level_trimmed(rest, ',')
+                    let (ret_raw, target, arg_raw, proto_name) = parse_call_operands(parts.view_of())?
+                    if target.starts_with("%") {
+                        let rets = parse_paren_list(ret_raw)?
+                        let args = parse_paren_list(arg_raw)?
+                        let proto: Option<CallProto> = match proto_name {
+                            .Some(pn) => protos.get_cloned(pn)
+                            .None => .None
+                        }
+                        let cands = match_indirect_candidates(target, rets.len(), args.len(), proto, funcs, addr_taken_order)?
+                        for c in cands {
+                            if funcs.get_view(c) is .Some(fs) {
+                                if !fs.is_builtin && !out.contains(c) {
+                                    out.push(c.clone())
+                                }
+                            }
+                        }
+                    } else if funcs.get_view(target) is .Some(fs) {
+                        if !fs.is_builtin && !out.contains(target) {
+                            out.push(target.clone())
+                        }
+                    }
+                }
+            }
+            .Block { items } => collect_call_edges_walk(items.view_of(), protos, funcs, addr_taken_order, mut out)?
+            _ => {}
+        }
+    }
+}
+
+priv fn collect_call_edges(
+    stmts: [Stmt],
+    protos: Map<str, CallProto>,
+    funcs: Map<str, FuncSig>,
+    addr_taken_order: [str],
+) -> Vec<str> fails { CubinError } {
+    let out: Vec<str> = []
+    collect_call_edges_walk(stmts, protos, funcs, addr_taken_order, mut out)?
+    out
+}
+
+priv fn ast_has_exit(stmts: [Stmt]) -> bool {
+    for st in stmts {
+        match st {
+            .Instr { text } => {
+                if (try split_pred(text)) is .Ok((_, body)) {
+                    let (op, _) = split_opcode(body)
+                    if op == "exit" {
+                        return true
+                    }
+                }
+            }
+            .Block { items } => {
+                if ast_has_exit(items.view_of()) {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv struct TarjanState {
+    index: u64
+    indices: Map<str, u64>
+    lowlink: Map<str, u64>
+    stack: Vec<str>
+    on_stack: Map<str, bool>
+    out: Vec<Vec<str>>
+}
+
+priv fn tarjan_strong(v: str, adj: Map<str, Vec<str>>, mut st: TarjanState) {
+    let idx = st.index
+    st.index += 1u64
+    st.indices.insert(v.clone(), idx)
+    st.lowlink.insert(v.clone(), idx)
+    st.stack.push(v.clone())
+    st.on_stack.insert(v.clone(), true)
+    if adj.get_cloned(v) is .Some(nbrs) {
+        for w in nbrs {
+            match st.indices.get_cloned(w) {
+                .None => {
+                    tarjan_strong(w, adj, mut st)
+                    let lw = st.lowlink.get_cloned(w) ?? idx
+                    let lv = st.lowlink.get_cloned(v) ?? idx
+                    if lw < lv {
+                        st.lowlink.insert(v.clone(), lw)
+                    }
+                }
+                .Some(iw) => {
+                    if (st.on_stack.get_cloned(w) ?? false) {
+                        let lv = st.lowlink.get_cloned(v) ?? idx
+                        if iw < lv {
+                            st.lowlink.insert(v.clone(), iw)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (st.lowlink.get_cloned(v) ?? 0u64) == (st.indices.get_cloned(v) ?? 1u64) {
+        let comp: Vec<str> = []
+        while true {
+            let w = try { st.stack.pop()? } catch { NotFound { .. } => break }
+            st.on_stack.insert(w.clone(), false)
+            let done = w == v
+            comp.push(move w)
+            if done {
+                break
+            }
+        }
+        comp.sort()
+        st.out.push(move comp)
+    }
+}
+
+/// Tarjan's SCC returning components in reverse topological order (callees first).
+priv fn tarjan_scc(nodes: [str], adj: Map<str, Vec<str>>) -> Vec<Vec<str>> {
+    let st = TarjanState {
+        index: 0u64
+        indices: Map.new()
+        lowlink: Map.new()
+        stack: []
+        on_stack: Map.new()
+        out: []
+    }
+    for n in nodes {
+        if !st.indices.contains(n) {
+            tarjan_strong(n, adj, mut st)
+        }
+    }
+    st.out
+}
+
+priv fn scan_ident_refs(stmts: [Stmt], names: Set<str>, mut used: Set<str>) {
+    for st in stmts {
+        match st {
+            .Instr { text } => {
+                let b = std.bytes.of_str(text)
+                let i: u64 = 0u64
+                while i < b.len() {
+                    if is_ident_char(b[i]) {
+                        let start = i
+                        while i < b.len() && is_ident_char(b[i]) {
+                            i += 1u64
+                        }
+                        let tok = slice_utf8(b.view_of(), start, i)
+                        if names.contains(tok) {
+                            let _ = used.insert(move tok)
+                        }
+                    } else {
+                        i += 1u64
+                    }
+                }
+            }
+            .Block { items } => scan_ident_refs(items.view_of(), names, mut used)
+            _ => {}
+        }
+    }
+}
+
+priv fn pack_referenced_consts(
+    mod_consts: [ConstDecl],
+    entry_ast: [Stmt],
+    reach: Reachable,
+) -> (Map<str, u64>, Vec<u8>) {
+    let names: Set<str> = Set.new()
+    for c in mod_consts {
+        let _ = names.insert(c.name.clone())
+    }
+    let used: Set<str> = Set.new()
+    scan_ident_refs(entry_ast, names, mut used)
+    for fname in reach.order {
+        if reach.parsed.get_view(fname) is .Some(pf) {
+            scan_ident_refs(pf.ast.view_of(), names, mut used)
+        }
+    }
+    let offsets: Map<str, u64> = Map.new()
+    let buf: Vec<u8> = []
+    for c in mod_consts {
+        if !used.contains(c.name) {
+            continue
+        }
+        let a = if c.align == 0u64 { 1u64 } else { c.align }
+        let off = align_up(buf.len(), a)
+        if off > buf.len() {
+            buf.resize_u8(off, 0u8)
+        }
+        offsets.insert(c.name.clone(), off)
+        for byte in c.bytes {
+            buf.push(byte)
+        }
+    }
+    (move offsets, move buf)
+}
+
+priv fn collect_flat_instrs(stmts: [Stmt], mut out: Vec<str>) {
+    for st in stmts {
+        match st {
+            .Instr { text } => out.push(text.clone())
+            .Block { items } => collect_flat_instrs(items.view_of(), mut out)
+            _ => {}
+        }
+    }
+}
+
+priv fn expr_mentions_sym_or_taint(s: str, sym: str, tainted: Set<str>) -> bool {
+    let b = std.bytes.of_str(s)
+    let i: u64 = 0u64
+    while i < b.len() {
+        if is_ident_char(b[i]) {
+            let start = i
+            while i < b.len() && is_ident_char(b[i]) {
+                i += 1u64
+            }
+            let tok = slice_utf8(b.view_of(), start, i)
+            if tok == sym || tainted.contains(tok) {
+                return true
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    false
+}
+
+priv fn collect_taint_regs(s: str, mut out: Set<str>) -> bool {
+    let b = std.bytes.of_str(s)
+    let i: u64 = 0u64
+    let changed = false
+    while i < b.len() {
+        if is_ident_char(b[i]) {
+            let start = i
+            while i < b.len() && is_ident_char(b[i]) {
+                i += 1u64
+            }
+            let tok = slice_utf8(b.view_of(), start, i)
+            if tok.starts_with("%") && out.insert(move tok) {
+                changed = true
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    changed
+}
+
+priv fn pack_ro_globals(
+    mod_ro_globals: [ConstDecl],
+    entry_ast: [Stmt],
+    reach: Reachable,
+    mut writable_globals: Set<str>,
+) -> (Map<str, u64>, Vec<u8>) {
+    let names: Set<str> = Set.new()
+    for c in mod_ro_globals {
+        let _ = names.insert(c.name.clone())
+    }
+    let entry_used: Set<str> = Set.new()
+    let func_used: Set<str> = Set.new()
+    scan_ident_refs(entry_ast, names, mut entry_used)
+    for fname in reach.order {
+        if reach.parsed.get_view(fname) is .Some(pf) {
+            scan_ident_refs(pf.ast.view_of(), names, mut func_used)
+        }
+    }
+    let instrs: Vec<str> = []
+    collect_flat_instrs(entry_ast, mut instrs)
+
+    let offsets: Map<str, u64> = Map.new()
+    let buf: Vec<u8> = []
+    for c in mod_ro_globals {
+        if func_used.contains(c.name) {
+            let _ = writable_globals.insert(c.name.clone())
+            continue
+        }
+        if !entry_used.contains(c.name) {
+            continue
+        }
+        let tainted: Set<str> = Set.new()
+        let written = false
+        let changed = true
+        while changed && !written {
+            changed = false
+            for raw in instrs {
+                let s = raw.trim()
+                if s.starts_with("@") {
+                    let .Ok((_, body)) = (try split_pred(s)) else { continue }
+                    s = body
+                }
+                let (op, rest) = split_opcode(s)
+                if rest.is_empty() {
+                    continue
+                }
+                let base = match split_once_byte(op, '.') {
+                    .Some((b0, _)) => b0
+                    .None => op
+                }
+                let args = split_top_level_trimmed(rest, ',')
+                if args.is_empty() {
+                    continue
+                }
+                let is_mutating = base == "st" || base == "atom" || base == "red"
+                    || base == "call" || base == "sust" || base == "cp"
+                    || base == "stmatrix" || base == "mbarrier" || base == "trap"
+                let is_read_only = base == "ld" || base == "ldmatrix" || base == "ldu"
+                    || base == "suld" || base == "tex" || base == "tld4"
+                    || base == "txq" || base == "suq" || base == "prefetch"
+                    || base == "prefetchu" || base == "isspacep" || base == "setp"
+                    || base == "bra" || base == "bar" || base == "barrier"
+                    || base == "membar" || base == "fence" || base == "ret" || base == "exit"
+                if is_mutating {
+                    for a in args {
+                        if expr_mentions_sym_or_taint(a, c.name, tainted) {
+                            written = true
+                            break
+                        }
+                    }
+                    if written {
+                        break
+                    }
+                } else if is_read_only {
+                    continue
+                } else {
+                    let src_hit = for ai in 1u64..args.len() {
+                        if expr_mentions_sym_or_taint(args[ai], c.name, tainted) {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if src_hit && collect_taint_regs(args[0u64], mut tainted) {
+                        changed = true
+                    }
+                }
+            }
+        }
+        if written {
+            let _ = writable_globals.insert(c.name.clone())
+            continue
+        }
+        let a = if c.align > 16u64 { c.align } else { 16u64 }
+        let off = align_up(buf.len(), a)
+        if off > buf.len() {
+            buf.resize_u8(off, 0u8)
+        }
+        offsets.insert(c.name.clone(), off)
+        for byte in c.bytes {
+            buf.push(byte)
+        }
+    }
+    (move offsets, move buf)
+}
+
+@derive(Copy)
+priv struct SmemSpecials {
+    reads_dyn: bool
+    reads_total: bool
+}
+
+priv fn scan_smem_specials(stmts: [Stmt], mut flags: SmemSpecials) {
+    for st in stmts {
+        match st {
+            .Instr { text } => {
+                if text.contains("%dynamic_smem_size") {
+                    flags.reads_dyn = true
+                }
+                if text.contains("%total_smem_size") {
+                    flags.reads_total = true
+                }
+            }
+            .Block { items } => scan_smem_specials(items.view_of(), mut flags)
+            _ => {}
+        }
+    }
+}
+
+priv fn is_m16n8k16_f16_op(op: str) -> bool {
+    let parts = split_byte(op, '.')
+    if parts.is_empty() || parts[0u64] != "mma" {
+        return false
+    }
+    let mods: Vec<str> = parts.slice(1u64, parts.len())
+    if !has_mod(mods.view_of(), "m16n8k16")
+        || !has_mod(mods.view_of(), "row")
+        || !has_mod(mods.view_of(), "col")
+    {
+        return false
+    }
+    let tys: Vec<ValTy> = []
+    for m in mods {
+        if val_ty_from_ptx(m) is .Some(vt) {
+            tys.push(vt)
+        }
+    }
+    tys.len() == 4u64
+        && tys[0u64] == .F16
+        && tys[1u64] == .F16
+        && tys[2u64] == .F16
+        && tys[3u64] == .F16
+}
+
+priv fn is_wmma_m16n16k16_f16_op(op: str) -> bool {
+    op == "wmma.mma.sync.aligned.row.col.m16n16k16.f16.f16"
+        || op == "wmma.mma.sync.aligned.row.col.m16n16k16.f16.f16.satfinite"
+}
+
+priv fn is_mma_m16n8k32_e4m3_op(op: str) -> bool {
+    op == "mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16"
+        || op == "mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16.satfinite"
+}
+
+priv fn ast_has_nax_mma(stmts: [Stmt]) -> bool {
+    for st in stmts {
+        match st {
+            .Instr { text } => {
+                if !text.contains("mma") {
+                    continue
+                }
+                if (try split_pred(text)) is .Ok((_, body)) {
+                    let (op, _) = split_opcode(body)
+                    if is_m16n8k16_f16_op(op)
+                        || is_wmma_m16n16k16_f16_op(op)
+                        || is_mma_m16n8k32_e4m3_op(op)
+                    {
+                        return true
+                    }
+                }
+            }
+            .Block { items } => {
+                if ast_has_nax_mma(items.view_of()) {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn parse_m16n8k16_f16(s: str) -> Option<Mma16k16> {
+    if !s.contains("m16n8k16") {
+        return .None
+    }
+    let .Ok((pred, body)) = (try split_pred(s)) else { return .None }
+    if pred.is_some() {
+        return .None
+    }
+    let (op, rest) = split_opcode(body)
+    if !is_m16n8k16_f16_op(op) {
+        return .None
+    }
+    let args = split_top_level_trimmed(rest, ',')
+    if args.len() != 4u64 {
+        return .None
+    }
+    let .Ok(ds) = (try parse_vec_operands(args[0u64])) else { return .None }
+    let .Ok(as_) = (try parse_vec_operands(args[1u64])) else { return .None }
+    let .Ok(bs) = (try parse_vec_operands(args[2u64])) else { return .None }
+    let .Ok(cs) = (try parse_vec_operands(args[3u64])) else { return .None }
+    if ds.len() != 2u64 || as_.len() != 4u64 || bs.len() != 2u64 || cs.len() != 2u64 {
+        return .None
+    }
+    let d0 = ds[0u64].trim()
+    let d1 = ds[1u64].trim()
+    if d0 == "_" || d1 == "_" || d0 == d1 || !d0.starts_with("%") || !d1.starts_with("%") {
+        return .None
+    }
+    .Some(Mma16k16 {
+        d0: move d0
+        d1: move d1
+        a0: as_[0u64].trim()
+        a1: as_[1u64].trim()
+        a2: as_[2u64].trim()
+        a3: as_[3u64].trim()
+        b0: bs[0u64].trim()
+        b1: bs[1u64].trim()
+        c0: cs[0u64].trim()
+        c1: cs[1u64].trim()
+    })
+}
+
+priv fn is_pure_hoistable_op(op: str) -> bool {
+    let parts = split_byte(op, '.')
+    if parts.is_empty() {
+        return false
+    }
+    let base = parts[0u64]
+    if base == "ld" {
+        for i in 1u64..parts.len() {
+            let m = parts[i]
+            if m == "volatile" || m == "acquire" || m == "relaxed"
+                || m == "acq_rel" || m == "release" || m == "mmio"
+            {
+                return false
+            }
+        }
+        return true
+    }
+    match base {
+        "ldmatrix" | "mov" | "add" | "sub" | "mul" | "mad" | "fma" | "div" | "rem" | "neg"
+        | "abs" | "min" | "max" | "and" | "or" | "xor" | "not" | "shl" | "shr" | "setp"
+        | "selp" | "cvt" | "cvta" | "prmt" | "lop3" | "bfe" | "bfi" | "shf" | "rcp" | "sqrt"
+        | "rsqrt" | "sin" | "cos" | "ex2" | "lg2" => true
+        _ => false
+    }
+}
+
+priv fn collect_reg_tokens(s: str, mut out: Vec<str>) {
+    let b = std.bytes.of_str(s)
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == '%' {
+            let start = i
+            i += 1u64
+            while i < b.len() && (is_ascii_alnum(b[i]) || b[i] == '_' || b[i] == '$') {
+                i += 1u64
+            }
+            if i > start + 1u64 {
+                out.push(slice_utf8(b.view_of(), start, i))
+            }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn parse_pure_defs_uses(s: str) -> Option<(Vec<str>, Vec<str>)> {
+    let .Ok((pred, body)) = (try split_pred(s)) else { return .None }
+    if pred.is_some() {
+        return .None
+    }
+    let (op, rest) = split_opcode(body)
+    if !is_pure_hoistable_op(op) {
+        return .None
+    }
+    let args = split_top_level_trimmed(rest, ',')
+    if args.is_empty() || args[0u64].contains("[") {
+        return .None
+    }
+    let defs: Vec<str> = []
+    let d_raw = args[0u64].trim()
+    let brace_inner: Option<str> = match strip_prefix_str(d_raw, "{") {
+        .Some(a) => strip_suffix_str(a, "}")
+        .None => .None
+    }
+    let parts = match brace_inner {
+        .Some(inner) => split_byte(inner, ',')
+        .None => split_byte(d_raw, '|')
+    }
+    for part in parts {
+        let p = part.trim()
+        if p == "_" {
+            continue
+        }
+        if !p.starts_with("%") || p == "%SP" || p == "%SPL" {
+            return .None
+        }
+        defs.push(move p)
+    }
+    let uses: Vec<str> = []
+    for i in 1u64..args.len() {
+        collect_reg_tokens(args[i], mut uses)
+    }
+    .Some((move defs, move uses))
+}
+
+priv fn bump_str_count(mut m: Map<str, u64>, key: str, delta: u64) {
+    let cur = m.get_cloned(key) ?? 0u64
+    m.insert(key.clone(), cur + delta)
+}
+
+priv fn count_reg_uses_walk(stmts: [Stmt], mut counts: Map<str, u64>) {
+    let toks: Vec<str> = []
+    for st in stmts {
+        match st {
+            .Instr { text } => {
+                toks.clear()
+                if (try split_pred(text)) is .Ok((pred, body)) {
+                    if pred is .Some(p) {
+                        collect_reg_tokens(p, mut toks)
+                    }
+                    let (op, rest) = split_opcode(body)
+                    let args = split_top_level_trimmed(rest, ',')
+                    let write_only = (is_pure_hoistable_op(op) || is_m16n8k16_f16_op(op) || op.starts_with("mma."))
+                        && !args.is_empty()
+                        && !args[0u64].contains("[")
+                    let start: u64 = if write_only { 1u64 } else { 0u64 }
+                    for i in start..args.len() {
+                        collect_reg_tokens(args[i], mut toks)
+                    }
+                } else {
+                    collect_reg_tokens(text, mut toks)
+                }
+                for t in toks {
+                    bump_str_count(mut counts, t, 1u64)
+                }
+            }
+            .Block { items } => count_reg_uses_walk(items.view_of(), mut counts)
+            _ => {}
+        }
+    }
+}
+
+priv fn count_reg_uses(stmts: [Stmt], func_ret_regs: [str]) -> Map<str, u64> {
+    let counts: Map<str, u64> = Map.new()
+    for r in func_ret_regs {
+        bump_str_count(mut counts, r, 2u64)
+    }
+    count_reg_uses_walk(stmts, mut counts)
+    counts
+}
+
+priv fn mma_same_a(x: Mma16k16, y: Mma16k16) -> bool {
+    x.a0 == y.a0 && x.a1 == y.a1 && x.a2 == y.a2 && x.a3 == y.a3
+}
+
+priv fn any_in_set(items: [str], s: Set<str>) -> bool {
+    for it in items {
+        if s.contains(it) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn insert_if_reg(mut s: Set<str>, r: str) {
+    if r.starts_with("%") {
+        let _ = s.insert(r.clone())
+    }
+}
+
+priv fn try_fuse_mma_group(
+    stmts: [Stmt],
+    start: u64,
+    max_nb: u64,
+    max_nk: u64,
+    reg_uses: Map<str, u64>,
+) -> Option<(u64, Vec<u64>, FusedMmaGroup)> {
+    let max_hoist_gap: u64 = 24u64
+    let .Instr { text: s0 } = stmts[start] else { return .None }
+    let .Some(m0) = parse_m16n8k16_f16(s0) else { return .None }
+
+    let group_defs: Set<str> = Set.new()
+    let _ = group_defs.insert(m0.d0.clone())
+    let _ = group_defs.insert(m0.d1.clone())
+    let group_uses: Set<str> = Set.new()
+    insert_if_reg(mut group_uses, m0.a0)
+    insert_if_reg(mut group_uses, m0.a1)
+    insert_if_reg(mut group_uses, m0.a2)
+    insert_if_reg(mut group_uses, m0.a3)
+    insert_if_reg(mut group_uses, m0.b0)
+    insert_if_reg(mut group_uses, m0.b1)
+    insert_if_reg(mut group_uses, m0.c0)
+    insert_if_reg(mut group_uses, m0.c1)
+
+    let group: Vec<Mma16k16> = [move m0]
+    let hoisted: Vec<u64> = []
+    let pending: Vec<u64> = []
+    let mode: u8 = 0u8
+    let last_end = start + 1u64
+    let j = start + 1u64
+
+    while j < stmts.len() {
+        let .Instr { text: sj } = stmts[j] else { break }
+        if parse_m16n8k16_f16(sj) is .Some(mj) {
+            let ab_hit = group_defs.contains(mj.a0) || group_defs.contains(mj.a1)
+                || group_defs.contains(mj.a2) || group_defs.contains(mj.a3)
+                || group_defs.contains(mj.b0) || group_defs.contains(mj.b1)
+            let c_hit = group_defs.contains(mj.c0) || group_defs.contains(mj.c1)
+            let d_hit = group_defs.contains(mj.d0) || group_defs.contains(mj.d1)
+                || group_uses.contains(mj.d0) || group_uses.contains(mj.d1)
+            let can_share_n = (mode == 0u8 || mode == 1u8)
+                && group.len() < max_nb
+                && mma_same_a(mj, group[0u64])
+                && !ab_hit && !c_hit && !d_hit
+            let prev = group[group.len() - 1u64].clone()
+            let pd0_ok = prev.d0 == mj.d0 || prev.d0 == mj.d1 || (reg_uses.get_cloned(prev.d0) ?? 0u64) <= 1u64
+            let pd1_ok = prev.d1 == mj.d0 || prev.d1 == mj.d1 || (reg_uses.get_cloned(prev.d1) ?? 0u64) <= 1u64
+            let can_chain_k = !can_share_n
+                && (mode == 0u8 || mode == 2u8)
+                && group.len() < max_nk
+                && mj.c0 == prev.d0 && mj.c1 == prev.d1
+                && !ab_hit && pd0_ok && pd1_ok
+            if can_share_n {
+                mode = 1u8
+                insert_if_reg(mut group_uses, mj.b0)
+                insert_if_reg(mut group_uses, mj.b1)
+                insert_if_reg(mut group_uses, mj.c0)
+                insert_if_reg(mut group_uses, mj.c1)
+                let _ = group_defs.insert(mj.d0.clone())
+                let _ = group_defs.insert(mj.d1.clone())
+                for pi in pending {
+                    hoisted.push(pi)
+                }
+                pending.clear()
+                group.push(move mj)
+                last_end = j + 1u64
+                j += 1u64
+                if group.len() >= max_nb {
+                    break
+                }
+                continue
+            } else if can_chain_k {
+                mode = 2u8
+                insert_if_reg(mut group_uses, mj.a0)
+                insert_if_reg(mut group_uses, mj.a1)
+                insert_if_reg(mut group_uses, mj.a2)
+                insert_if_reg(mut group_uses, mj.a3)
+                insert_if_reg(mut group_uses, mj.b0)
+                insert_if_reg(mut group_uses, mj.b1)
+                let _ = group_defs.insert(mj.d0.clone())
+                let _ = group_defs.insert(mj.d1.clone())
+                for pi in pending {
+                    hoisted.push(pi)
+                }
+                pending.clear()
+                group.push(move mj)
+                last_end = j + 1u64
+                j += 1u64
+                if group.len() >= max_nk {
+                    break
+                }
+                continue
+            } else {
+                break
+            }
+        }
+        if pending.len() >= max_hoist_gap {
+            break
+        }
+        let .Some((defs, uses)) = parse_pure_defs_uses(sj) else { break }
+        if any_in_set(uses.view_of(), group_defs)
+            || any_in_set(defs.view_of(), group_uses)
+            || any_in_set(defs.view_of(), group_defs)
+        {
+            break
+        }
+        pending.push(j)
+        j += 1u64
+    }
+    if group.len() < 2u64 {
+        return .None
+    }
+    let fused: FusedMmaGroup = if mode == 1u8 {
+        .ShareN { ops: move group }
+    } else {
+        .ChainK { ops: move group }
+    }
+    .Some((last_end, move hoisted, move fused))
+}

@@ -1,0 +1,1137 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Structured RPO nested-interval CFG emitter (zero `goto`), dead 64-bit atomic
+/// min/max return stripping, top-level PTX-to-MSL 4.0 translation pipeline, and
+/// offline fatbin audit pass.
+namespace cubin_metal
+
+priv fn count_c_idents(text: str, mut counts: Map<str, u64>) {
+    let bytes = std.bytes.of_str(text)
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        if is_c_ident_char(bytes[i]) && !is_ascii_digit(bytes[i]) {
+            let start = i
+            while i < bytes.len() && is_c_ident_char(bytes[i]) {
+                i += 1u64
+            }
+            let id = slice_utf8(bytes.view_of(), start, i)
+            bump_str_count(mut counts, id, 1u64)
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn find_matching_paren_bytes(b: [u8], open_idx: u64) -> Option<u64> {
+    let depth: u64 = 0u64
+    for i in open_idx..b.len() {
+        if b[i] == '(' {
+            depth += 1u64
+        } else if b[i] == ')' {
+            if depth == 0u64 { return .None }
+            depth -= 1u64
+            if depth == 0u64 { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// Rewrite `ptx_atomic_minmax64_dev(..., true, _lane)` to `false` whenever its
+/// destination register is never referenced anywhere else (and is not a `.func`
+/// return register).
+priv fn drop_dead_minmax64_returns(mut blocks: Vec<BasicBlock>, func_ret_regs: [str]) {
+    let needle_str = "ptx_atomic_minmax64_dev("
+    let suffix_str = ", true, _lane)"
+    let found_any = false
+    for b in blocks {
+        for s in b.stmts {
+            if s.contains(needle_str) {
+                found_any = true
+                break
+            }
+        }
+        if found_any { break }
+    }
+    if !found_any {
+        return
+    }
+    let ret_set: Set<str> = Set.new()
+    for r in func_ret_regs {
+        let _ = ret_set.insert(r.clone())
+        let _ = ret_set.insert(sanitize_reg(r, .None))
+    }
+    let counts: Map<str, u64> = Map.new()
+    for b in blocks {
+        for s in b.stmts {
+            count_c_idents(s, mut counts)
+        }
+        match b.term {
+            .CondBranch { cond, .. } | .CondReturn { cond, .. } => count_c_idents(cond, mut counts)
+            _ => {}
+        }
+    }
+    let needle = std.bytes.of_str(needle_str)
+    let suffix = std.bytes.of_str(suffix_str)
+    let rep_str = ", false, _lane)"
+    for bi in 0u64..blocks.len() {
+        for si in 0u64..blocks[bi].stmts.len() {
+            let cur = blocks[bi].stmts[si].clone()
+            let search: u64 = 0u64
+            while search < cur.len() {
+                let cb = std.bytes.of_str(cur)
+                let .Some(call_pos) = find_subslice(cb.view_of(), search, needle.view_of()) else {
+                    break
+                }
+                let next_search = call_pos + needle.len()
+                let .Some(eq) = rfind_byte(cb[0u64..call_pos], '=') else {
+                    search = next_search
+                    continue
+                }
+                if eq > 0u64 {
+                    let prev = cb[eq - 1u64]
+                    if prev == '=' || prev == '!' || prev == '<' || prev == '>' {
+                        search = next_search
+                        continue
+                    }
+                }
+                let be_end = eq
+                while be_end > 0u64 && is_ascii_ws(cb[be_end - 1u64]) {
+                    be_end -= 1u64
+                }
+                let id_start = be_end
+                while id_start > 0u64 && is_c_ident_char(cb[id_start - 1u64]) {
+                    id_start -= 1u64
+                }
+                let ident = slice_utf8(cb.view_of(), id_start, be_end)
+                let boundary_ok = id_start == 0u64 || {
+                    let pc = cb[id_start - 1u64]
+                    pc == ' ' || pc == '\t' || pc == '\n' || pc == '{' || pc == ';'
+                }
+                let cast_only = for k in (eq + 1u64)..call_pos {
+                    let c = cb[k]
+                    if !(is_c_ident_char(c) || c == '(' || c == ' ' || c == '\t' || c == '<' || c == '>' || c == ':') {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if !ident.is_empty() && boundary_ok && cast_only && !ret_set.contains(ident)
+                    && (counts.get_cloned(ident) ?? 0u64) == 1u64
+                {
+                    if find_matching_paren_bytes(cb.view_of(), call_pos + needle.len() - 1u64) is .Some(end_idx) {
+                        let call_end = end_idx + 1u64
+                        if call_end >= suffix.len() && call_end - suffix.len() >= call_pos
+                            && bytes_match_at(cb.view_of(), call_end - suffix.len(), suffix.view_of())
+                        {
+                            let rep_start = call_end - suffix.len()
+                            let head = slice_utf8(cb.view_of(), 0u64, rep_start)
+                            let tail = slice_utf8(cb.view_of(), call_end, cb.len())
+                            cur = "$head$rep_str$tail"
+                            next_search = rep_start + rep_str.len()
+                        }
+                    }
+                }
+                search = next_search
+            }
+            blocks[bi].stmts[si] = move cur
+        }
+    }
+}
+
+@derive(Eq)
+priv struct BbSet {
+    words: Vec<u64>
+    may_ret: bool
+}
+
+priv fn BbSet.new(n: u64) -> BbSet {
+    let nw = (n + 63u64) / 64u64
+    BbSet { words: Vec.filled(nw, 0u64), may_ret: false }
+}
+
+priv fn BbSet.insert(mut s: BbSet, i: u64) {
+    s.words[i >> 6u64] |= 1u64 << (i & 63u64)
+}
+
+priv fn BbSet.remove(mut s: BbSet, i: u64) {
+    s.words[i >> 6u64] &= ~(1u64 << (i & 63u64))
+}
+
+priv fn BbSet.contains(s: BbSet, i: u64) -> bool {
+    (s.words[i >> 6u64] & (1u64 << (i & 63u64))) != 0u64
+}
+
+priv fn BbSet.is_empty(s: BbSet) -> bool {
+    if s.may_ret { return false }
+    for w in s.words {
+        if w != 0u64 { return false }
+    }
+    true
+}
+
+priv fn BbSet.is_singleton(s: BbSet, k: u64) -> bool {
+    if s.may_ret { return false }
+    let kw = k >> 6u64
+    let km = 1u64 << (k & 63u64)
+    for wi in 0u64..s.words.len() {
+        let want = if wi == kw { km } else { 0u64 }
+        if s.words[wi] != want { return false }
+    }
+    true
+}
+
+priv fn range_word_mask(base: u64, lo: u64, hi: u64) -> u64 {
+    let end = base + 63u64
+    if hi < base || lo > end {
+        return 0u64
+    }
+    let a = if lo > base { lo - base } else { 0u64 }
+    let b = (if hi < end { hi } else { end }) - base
+    let width = b - a + 1u64
+    let ones = if width >= 64u64 { std.u64.MAX } else { (1u64 << width) - 1u64 }
+    ones << a
+}
+
+priv fn BbSet.is_subset_of(s: BbSet, lo: u64, hi: u64) -> bool {
+    if s.may_ret { return false }
+    for wi in 0u64..s.words.len() {
+        let w = s.words[wi]
+        if w == 0u64 { continue }
+        let mask = range_word_mask(wi << 6u64, lo, hi)
+        if (w & ~mask) != 0u64 { return false }
+    }
+    true
+}
+
+priv fn BbSet.retain_range(mut s: BbSet, lo: u64, hi: u64) {
+    s.may_ret = false
+    for wi in 0u64..s.words.len() {
+        s.words[wi] &= range_word_mask(wi << 6u64, lo, hi)
+    }
+}
+
+priv fn BbSet.remove_range(mut s: BbSet, lo: u64, hi: u64) {
+    for wi in 0u64..s.words.len() {
+        s.words[wi] &= ~range_word_mask(wi << 6u64, lo, hi)
+    }
+}
+
+priv fn BbSet.union_with(mut s: BbSet, other: BbSet) -> bool {
+    let changed = false
+    if other.may_ret && !s.may_ret {
+        s.may_ret = true
+        changed = true
+    }
+    for wi in 0u64..s.words.len() {
+        let nv = s.words[wi] | other.words[wi]
+        if nv != s.words[wi] {
+            s.words[wi] = nv
+            changed = true
+        }
+    }
+    changed
+}
+
+priv fn BbSet.add_term(mut s: BbSet, term: Term) {
+    match term {
+        .Fallthrough { next } => s.insert(next)
+        .Branch { target } => s.insert(target)
+        .CondBranch { target, fall, .. } => {
+            s.insert(target)
+            s.insert(fall)
+        }
+        .CondReturn { fall, .. } => {
+            s.insert(fall)
+            s.may_ret = true
+        }
+        .Return => s.may_ret = true
+    }
+}
+
+priv fn simulate_range(
+    rpo: [BasicBlock],
+    loops: Map<u64, u64>,
+    lo: u64,
+    hi: u64,
+    skip_loop_at: Option<u64>,
+    mut state: BbSet,
+) {
+    let i = lo
+    while i <= hi {
+        let skip = match skip_loop_at {
+            .Some(k) => k == i
+            .None => false
+        }
+        if !skip {
+            if loops.get_cloned(i) is .Some(end) {
+                if end <= hi {
+                    let (_, loop_exit) = analyze_loop(rpo, loops, i, end, state)
+                    state = move loop_exit
+                    i = end + 1u64
+                    continue
+                }
+            }
+        }
+        if state.contains(i) {
+            state.remove(i)
+            state.add_term(rpo[i].term.clone())
+        }
+        i += 1u64
+    }
+}
+
+priv fn analyze_loop(
+    rpo: [BasicBlock],
+    loops: Map<u64, u64>,
+    lo: u64,
+    hi: u64,
+    entry: BbSet,
+) -> (BbSet, BbSet) {
+    let loop_in = entry.clone()
+    loop_in.retain_range(lo, hi)
+    let loop_exit = entry.clone()
+    loop_exit.remove_range(lo, hi)
+    if loop_in.is_empty() {
+        return (move loop_in, move loop_exit)
+    }
+    while true {
+        let cur = loop_in.clone()
+        simulate_range(rpo, loops, lo, hi, .Some(lo), mut cur)
+        let cur_in = cur.clone()
+        cur_in.retain_range(lo, hi)
+        cur.remove_range(lo, hi)
+        let c1 = loop_in.union_with(cur_in)
+        let c2 = loop_exit.union_with(cur)
+        if !c1 && !c2 {
+            break
+        }
+    }
+    (move loop_in, move loop_exit)
+}
+
+priv fn emit_term(term: Term, ind: str, mut out: str) {
+    match term {
+        .Fallthrough { next } => out.push("${ind}_bb = $next;\n")
+        .Branch { target } => out.push("${ind}_bb = $target;\n")
+        .CondBranch { cond, target, fall } => out.push("${ind}_bb = ($cond) ? $target : $fall;\n")
+        .CondReturn { cond, fall } => out.push("${ind}_bb = ($cond) ? -1 : $fall;\n")
+        .Return => out.push("${ind}_bb = -1;\n")
+    }
+}
+
+priv fn emit_range(
+    rpo: [BasicBlock],
+    loops: Map<u64, u64>,
+    lo: u64,
+    hi: u64,
+    skip_loop_at: Option<u64>,
+    depth: u64,
+    mut state: BbSet,
+    mut out: str,
+) {
+    let ind = repeat_indent(depth)
+    let i = lo
+    while i <= hi {
+        let skip = match skip_loop_at {
+            .Some(k) => k == i
+            .None => false
+        }
+        if !skip {
+            if loops.get_cloned(i) is .Some(end) {
+                if end <= hi {
+                    let always_enters = state.is_subset_of(i, end)
+                    let (loop_in, loop_exit) = analyze_loop(rpo, loops, i, end, state)
+                    if !loop_in.is_empty() {
+                        let cond = if loop_in.is_singleton(i) {
+                            "_bb == $i"
+                        } else {
+                            "_bb >= $i && _bb <= $end"
+                        }
+                        let body_state = move loop_in
+                        if always_enters {
+                            out.push("${ind}do {\n")
+                            emit_range(rpo, loops, i, end, .Some(i), depth + 1u64, mut body_state, mut out)
+                            out.push("$ind} while ($cond);\n")
+                        } else {
+                            out.push("${ind}while ($cond) {\n")
+                            emit_range(rpo, loops, i, end, .Some(i), depth + 1u64, mut body_state, mut out)
+                            out.push("$ind}\n")
+                        }
+                    }
+                    state = move loop_exit
+                    i = end + 1u64
+                    continue
+                }
+            }
+        }
+        if !state.contains(i) {
+            i += 1u64
+            continue
+        }
+        if state.is_singleton(i) {
+            for st in rpo[i].stmts {
+                out.push("$ind$st\n")
+            }
+            emit_term(rpo[i].term.clone(), ind, mut out)
+        } else {
+            out.push("${ind}if (_bb == $i) {\n")
+            let ind2 = repeat_indent(depth + 1u64)
+            for st in rpo[i].stmts {
+                out.push("$ind2$st\n")
+            }
+            emit_term(rpo[i].term.clone(), ind2, mut out)
+            out.push("$ind}\n")
+        }
+        state.remove(i)
+        state.add_term(rpo[i].term.clone())
+        i += 1u64
+    }
+}
+
+priv fn add_back_edge(mut loops: Map<u64, u64>, u: u64, v: u64) {
+    if v <= u {
+        let cur = loops.get_cloned(v) ?? u
+        let best = if u > cur { u } else { cur }
+        loops.insert(v, best)
+    }
+}
+
+priv fn emit_structured_cfg(blocks: [BasicBlock]) -> str {
+    if blocks.is_empty() {
+        return ""
+    }
+    let n_raw = blocks.len()
+    let visited = Vec.filled(n_raw, false)
+    let post: Vec<u64> = Vec.with_capacity(n_raw)
+    let stack: Vec<(u64, u8)> = [(0u64, 0u8)]
+    visited[0u64] = true
+    while !stack.is_empty() {
+        let (u, phase) = try { stack.pop()? } catch { NotFound { .. } => break }
+        let (s0, s1): (Option<u64>, Option<u64>) = match blocks[u].term {
+            .Fallthrough { next } => (.Some(next), .None)
+            .Branch { target } => (.Some(target), .None)
+            .CondReturn { fall, .. } => (.Some(fall), .None)
+            .CondBranch { target, fall, .. } => (.Some(fall), .Some(target))
+            .Return => (.None, .None)
+        }
+        if phase == 0u8 {
+            stack.push((u, 1u8))
+            if s0 is .Some(sv) {
+                if !visited[sv] {
+                    visited[sv] = true
+                    stack.push((sv, 0u8))
+                }
+            }
+        } else if phase == 1u8 {
+            stack.push((u, 2u8))
+            if s1 is .Some(sv) {
+                if !visited[sv] {
+                    visited[sv] = true
+                    stack.push((sv, 0u8))
+                }
+            }
+        } else {
+            post.push(u)
+        }
+    }
+    let n = post.len()
+    let old_to_new = Vec.filled(n_raw, std.u64.MAX)
+    let rpo_order: Vec<u64> = Vec.with_capacity(n)
+    for ni in 0u64..n {
+        let oi = post[n - 1u64 - ni]
+        old_to_new[oi] = ni
+        rpo_order.push(oi)
+    }
+    let rpo: Vec<BasicBlock> = Vec.with_capacity(n)
+    for oi in rpo_order {
+        let term: Term = match blocks[oi].term {
+            .Fallthrough { next } => .Fallthrough { next: old_to_new[next] }
+            .Branch { target } => .Branch { target: old_to_new[target] }
+            .CondBranch { cond, target, fall } => .CondBranch {
+                cond: cond.clone()
+                target: old_to_new[target]
+                fall: old_to_new[fall]
+            }
+            .CondReturn { cond, fall } => .CondReturn { cond: cond.clone(), fall: old_to_new[fall] }
+            .Return => .Return
+        }
+        rpo.push(BasicBlock { stmts: blocks[oi].stmts.clone(), term: move term })
+    }
+    let loops: Map<u64, u64> = Map.new()
+    for u in 0u64..n {
+        match rpo[u].term {
+            .Fallthrough { next } => add_back_edge(mut loops, u, next)
+            .Branch { target } => add_back_edge(mut loops, u, target)
+            .CondReturn { fall, .. } => add_back_edge(mut loops, u, fall)
+            .CondBranch { target, fall, .. } => {
+                add_back_edge(mut loops, u, target)
+                add_back_edge(mut loops, u, fall)
+            }
+            .Return => {}
+        }
+    }
+    while true {
+        let keys: Vec<u64> = []
+        for k in loops.keys_view() { keys.push(k) }
+        keys.sort()
+        let changed = false
+        for a in 0u64..keys.len() {
+            let h1 = keys[a]
+            let e1 = loops.get_cloned(h1) ?? h1
+            for b in (a + 1u64)..keys.len() {
+                let h2 = keys[b]
+                if h2 > e1 { break }
+                let e2 = loops.get_cloned(h2) ?? h2
+                if e2 > e1 {
+                    loops.insert(h1, e2)
+                    changed = true
+                    break
+                }
+            }
+            if changed { break }
+        }
+        if !changed { break }
+    }
+    let out = ""
+    if n == 1u64 && loops.len() == 0u64 {
+        for st in rpo[0u64].stmts {
+            out.push("    $st\n")
+        }
+        return out
+    }
+    out.push("    int _bb = 0; (void)_bb;\n")
+    let state = BbSet.new(n)
+    state.insert(0u64)
+    emit_range(rpo.view_of(), loops, 0u64, n - 1u64, .None, 1u64, mut state, mut out)
+    out
+}
+
+priv fn scc_is_recursive(members: [str], adj: Map<str, Vec<str>>) -> bool {
+    if members.len() > 1u64 {
+        return true
+    }
+    if members.is_empty() {
+        return false
+    }
+    let m0 = members[0u64]
+    match adj.get_view(m0) {
+        .Some(es) => es.contains(m0)
+        .None => false
+    }
+}
+
+priv fn text_uses_f64(s: str) -> bool {
+    s.contains("ptx_f64_")
+        || s.contains("ptx_f32_to_f64")
+        || s.contains("ptx_u64_to_f64")
+        || s.contains("ptx_i64_to_f64")
+}
+
+priv fn translate_entry_impl(ptx: str, opts: TranslateOptions) -> TranslatedKernel fails { CubinError } {
+    let force_device_shared = opts.force_device_shared
+    let clean = strip_comments(ptx)
+    let want: Option<str> = match opts.entry_name {
+        .Some(s) if !s.is_empty() => .Some(s.clone())
+        _ => .None
+    }
+    let mod_shared: Vec<MemDecl> = []
+    let mod_consts: Vec<ConstDecl> = []
+    let mod_ro_globals: Vec<ConstDecl> = []
+    let mod_globals: Set<str> = Set.new()
+    let raw_funcs: Map<str, RawFunc> = Map.new()
+    let chosen = scan_ptx_module(
+        clean,
+        want,
+        true,
+        mut mod_shared,
+        mut mod_consts,
+        mut mod_ro_globals,
+        mut mod_globals,
+        mut raw_funcs,
+    )?
+    for ep in opts.extra_func_ptx {
+        let ec = strip_comments(ep)
+        let sib_funcs: Map<str, RawFunc> = Map.new()
+        let ign_s: Vec<MemDecl> = []
+        let ign_c: Vec<ConstDecl> = []
+        let ign_r: Vec<ConstDecl> = []
+        let ign_g: Set<str> = Set.new()
+        let _ = scan_ptx_module(ec, .None, false, mut ign_s, mut ign_c, mut ign_r, mut ign_g, mut sib_funcs)?
+        for k in sib_funcs.keys_view() {
+            if !raw_funcs.contains(k) {
+                if sib_funcs.get_cloned(k) is .Some(v) {
+                    raw_funcs.insert(k.clone(), move v)
+                }
+            }
+        }
+    }
+    let .Some(entry) = chosen else {
+        fail err_not_found(want ?? "<first>")
+    }
+    let (params, param_bytes) = parse_params(entry.params_src)?
+    let max_threads = parse_maxntid(entry.header_dirs)
+    let ast = parse_block(entry.body_src)?
+    let reach = discover_reachable(ast.view_of(), raw_funcs)?
+
+    let shared_layout = shared_layout_empty()
+    for sd in mod_shared {
+        shared_layout_add_module(mut shared_layout, sd)
+    }
+    for fname in reach.order {
+        if reach.parsed.get_view(fname) is .Some(pf) {
+            let decls: Vec<MemDecl> = []
+            scan_mem_decls(pf.ast.view_of(), mut decls)?
+            for d in decls {
+                if d.is_shared {
+                    shared_layout_add_func(mut shared_layout, fname, d)
+                }
+            }
+        }
+    }
+    let entry_mem: Vec<MemDecl> = []
+    scan_mem_decls(ast.view_of(), mut entry_mem)?
+    for d in entry_mem {
+        if d.is_shared {
+            shared_layout_add_entry(mut shared_layout, d)
+        }
+    }
+    shared_layout_finalize(mut shared_layout)
+    let base_smem = if shared_layout.static_bytes > shared_layout.dyn_offset {
+        shared_layout.static_bytes
+    } else {
+        shared_layout.dyn_offset
+    }
+    if base_smem > MAX_SPILLED_SMEM_PER_TG {
+        fail err_unsup("entry ${entry.name}: static .shared size $base_smem exceeds $MAX_SPILLED_SMEM_PER_TG B per-threadgroup limit")
+    }
+    let shared_in_device = force_device_shared || base_smem > MAX_THREADGROUP_BYTES
+    let uses_dynamic_shared = shared_layout.has_dyn && !shared_in_device
+
+    let sp_flags = SmemSpecials { reads_dyn: false, reads_total: false }
+    scan_smem_specials(ast.view_of(), mut sp_flags)
+    for fname in reach.order {
+        if reach.parsed.get_view(fname) is .Some(pf) {
+            scan_smem_specials(pf.ast.view_of(), mut sp_flags)
+        }
+    }
+    let kernel_has_shared = shared_layout.has_dyn || shared_layout.static_bytes > 0u64 || shared_in_device
+    let uses_dyn_smem_size = sp_flags.reads_dyn || (sp_flags.reads_total && shared_layout.has_dyn)
+
+    let func_sigs: Map<str, FuncSig> = Map.new()
+    for idx in 0u64..reach.order.len() {
+        let fname = reach.order[idx]
+        if reach.parsed.get_cloned(fname) is .Some(pf) {
+            func_sigs.insert(
+                fname.clone(),
+                FuncSig {
+                    msl_name: "ptx_fn_${idx}_${sanitize_ident(fname)}"
+                    rets: pf.rets.clone()
+                    args: pf.args.clone()
+                    is_builtin: false
+                },
+            )
+        }
+    }
+    for idx in 0u64..reach.builtins.len() {
+        let bname = reach.builtins[idx]
+        if lookup_libdevice(bname) is .Some(bi) {
+            func_sigs.insert(
+                bname.clone(),
+                FuncSig {
+                    msl_name: "ptx_bi_${idx}_${sanitize_ident(bname)}"
+                    rets: bi.rets.clone()
+                    args: bi.args.clone()
+                    is_builtin: true
+                },
+            )
+        }
+    }
+
+    let addr_sorted = reach.addr_taken.clone()
+    addr_sorted.sort()
+    let addr_taken_order: Vec<str> = []
+    for nm in addr_sorted {
+        if addr_taken_order.is_empty() || addr_taken_order[addr_taken_order.len() - 1u64] != nm {
+            addr_taken_order.push(nm.clone())
+        }
+    }
+    let func_ids: Map<str, u64> = Map.new()
+    for i in 0u64..addr_taken_order.len() {
+        func_ids.insert(addr_taken_order[i].clone(), FUNC_ID_BASE + i)
+    }
+
+    let entry_protos: Map<str, CallProto> = Map.new()
+    scan_call_prototypes(ast.view_of(), mut entry_protos)?
+    let func_protos: Map<str, Map<str, CallProto>> = Map.new()
+    let adj: Map<str, Vec<str>> = Map.new()
+    let any_func_exit = false
+    let _ = collect_call_edges(ast.view_of(), entry_protos, func_sigs, addr_taken_order.view_of())?
+    for fname in reach.order {
+        if reach.parsed.get_cloned(fname) is .Some(pf) {
+            if ast_has_exit(pf.ast.view_of()) { any_func_exit = true }
+            let protos: Map<str, CallProto> = Map.new()
+            scan_call_prototypes(pf.ast.view_of(), mut protos)?
+            let edges = collect_call_edges(pf.ast.view_of(), protos, func_sigs, addr_taken_order.view_of())?
+            adj.insert(fname.clone(), move edges)
+            func_protos.insert(fname.clone(), move protos)
+        }
+    }
+
+    let sccs = tarjan_scc(reach.order.view_of(), adj)
+    let scc_map: Map<str, (u64, u64)> = Map.new()
+    let any_recursive_scc = false
+    for scc_id in 0u64..sccs.len() {
+        let members = sccs[scc_id]
+        if scc_is_recursive(members.view_of(), adj) {
+            any_recursive_scc = true
+            for mi in 0u64..members.len() {
+                scc_map.insert(members[mi].clone(), (scc_id, mi))
+            }
+        }
+    }
+    let kernel_uses_func_exit = any_func_exit || any_recursive_scc
+
+    let (const_offsets, const_bytes): (Map<str, u64>, Vec<u8>) = if mod_consts.is_empty() {
+        (Map.new(), [])
+    } else {
+        pack_referenced_consts(mod_consts.view_of(), ast.view_of(), reach)
+    }
+    let (ro_global_offsets, ro_global_bytes): (Map<str, u64>, Vec<u8>) = if mod_ro_globals.is_empty() {
+        (Map.new(), [])
+    } else {
+        pack_ro_globals(mod_ro_globals.view_of(), ast.view_of(), reach, mut mod_globals)
+    }
+    let uses_ro_globals = !ro_global_bytes.is_empty()
+    let uses_smem_info = uses_dyn_smem_size || shared_in_device || uses_ro_globals
+
+    let block_warps = if opts.block_warps == 0u64 { 1u64 } else { opts.block_warps }
+    let any_nax_mma = ast_has_nax_mma(ast.view_of())
+    if !any_nax_mma && opts.use_nax_mma {
+        for fname in reach.order {
+            if reach.parsed.get_view(fname) is .Some(pf) {
+                if ast_has_nax_mma(pf.ast.view_of()) {
+                    any_nax_mma = true
+                    break
+                }
+            }
+        }
+    }
+    let has_nax_mma = opts.use_nax_mma && any_nax_mma
+    let static_tg_used = if shared_in_device { 0u64 } else { align_up(base_smem, 16u64) }
+    let avail_tg = if MAX_THREADGROUP_BYTES > static_tg_used { MAX_THREADGROUP_BYTES - static_tg_used } else { 0u64 }
+    let per_warp_tg_budget = avail_tg / block_warps
+    let active_nax_mma = has_nax_mma && per_warp_tg_budget >= 1024u64
+    let use_fp8_nax = active_nax_mma && opts.use_fp8_nax
+    let (nax_max_nb, nax_max_nk) = if active_nax_mma {
+        let mnb = if per_warp_tg_budget >= 2560u64 { 4u64 } else if per_warp_tg_budget >= 2048u64 { 3u64 } else if per_warp_tg_budget >= 1536u64 { 2u64 } else { 1u64 }
+        let mnk = if per_warp_tg_budget >= 2560u64 { 3u64 } else if per_warp_tg_budget >= 1792u64 { 2u64 } else { 1u64 }
+        (mnb, mnk)
+    } else {
+        (1u64, 1u64)
+    }
+
+    let env = KernelEnv {
+        shared_in_device
+        kernel_has_shared
+        kernel_uses_dyn_smem_size: uses_dyn_smem_size
+        kernel_uses_func_exit
+        use_nax_mma: active_nax_mma
+        nax_max_nb
+        nax_max_nk
+        consts: move const_offsets
+        ro_globals: move ro_global_offsets
+        globals: move mod_globals
+        funcs: func_sigs.clone()
+        func_ids: move func_ids
+        addr_taken_order: move addr_taken_order
+        scc_map: move scc_map
+    }
+
+    let helpers_msl = ""
+    let funcs_hash: u64 = 0u64
+    let mma_tg_halves: u64 = 0u64
+    for bname in reach.builtins {
+        let .Some(sig) = func_sigs.get_view(bname) else { continue }
+        let .Some(bi) = lookup_libdevice(bname) else { continue }
+        funcs_hash = rotl_u64(funcs_hash, 11u32) ^ fnv1a_64_str(bname)
+        helpers_msl.push(emit_libdevice_helper(bi, sig, env))
+        helpers_msl.push("\n")
+    }
+    for scc_id in 0u64..sccs.len() {
+        let members = sccs[scc_id]
+        for fname in members {
+            if reach.parsed.get_view(fname) is .Some(pf) {
+                funcs_hash = rotl_u64(funcs_hash, 13u32)
+                    ^ fnv1a_64_str(pf.raw_body)
+                    ^ rotl_u64(fnv1a_64_str(pf.raw_rets), 7u32)
+                    ^ rotl_u64(fnv1a_64_str(pf.raw_args), 23u32)
+            }
+        }
+        if scc_is_recursive(members.view_of(), adj) {
+            let (code, tg) = lower_recursive_scc(scc_id, members.view_of(), reach.parsed, func_protos, shared_layout, env)?
+            if tg > mma_tg_halves { mma_tg_halves = tg }
+            helpers_msl.push(code)
+            helpers_msl.push("\n")
+        } else {
+            let fname = members[0u64]
+            let .Some(pf) = reach.parsed.get_cloned(fname) else { continue }
+            let .Some(sig) = func_sigs.get_cloned(fname) else { continue }
+            let protos = func_protos.get_cloned(fname) ?? Map.new()
+            let (code, tg) = lower_func(pf, sig, shared_layout_map_for_func(shared_layout, fname), shared_layout, protos, env)?
+            if tg > mma_tg_halves { mma_tg_halves = tg }
+            helpers_msl.push(code)
+            helpers_msl.push("\n")
+        }
+    }
+
+    let ctx = emit_ctx_new(params, shared_layout_map_for_entry(shared_layout), shared_layout, false)
+    for d in entry_mem {
+        if !d.is_shared {
+            ctx_add_local(mut ctx, d)
+        }
+    }
+    let (blocks, entry_decls) = lower_top_level(mut ctx, env, entry_protos, ast.view_of())?
+    if ctx.mma_tg_halves > mma_tg_halves {
+        mma_tg_halves = ctx.mma_tg_halves
+    }
+    if active_nax_mma {
+        let base_h = if mma_tg_halves > 512u64 { mma_tg_halves } else { 512u64 }
+        mma_tg_halves = align_up(base_h, 16u64)
+    }
+    let mma_tg_bytes = if active_nax_mma { block_warps * mma_tg_halves * 2u64 } else { 0u64 }
+    let cfg_code = emit_structured_cfg(blocks.view_of())
+
+    let name_hash = fnv1a_64_str(entry.body_src)
+        ^ rotl_u64(fnv1a_64_str(entry.params_src), 17u32)
+        ^ rotl_u64(fnv1a_64_str(entry.name), 33u32)
+    if !reach.order.is_empty() || !reach.builtins.is_empty() {
+        name_hash ^= rotl_u64(funcs_hash, 5u32)
+    }
+    if shared_layout.has_dyn {
+        name_hash ^= rotl_u64(shared_layout.dyn_offset, 41u32) ^ 0x517C_C1B7_2722_0A95u64
+    }
+    if shared_in_device {
+        name_hash ^= 0x9E37_79B9_7F4A_7C15u64
+    }
+    if kernel_uses_func_exit {
+        name_hash ^= 0xBF58_476D_1CE4_E5B9u64
+    }
+    if active_nax_mma {
+        let fp8_mix: u64 = if use_fp8_nax { 0x369D_EA0F_31A5_3F85u64 } else { 0u64 }
+        name_hash ^= rotl_u64(block_warps, 19u32)
+            ^ rotl_u64(mma_tg_halves, 7u32)
+            ^ fp8_mix
+            ^ 0x94D0_49BB_1331_11EBu64
+    }
+    if !const_bytes.is_empty() {
+        name_hash ^= rotl_u64(fnv1a_64(const_bytes.view_of()), 29u32)
+    }
+    if uses_ro_globals {
+        name_hash ^= rotl_u64(fnv1a_64(ro_global_bytes.view_of()), 37u32) ^ 0x2545_F491_4F6C_DD1Du64
+    }
+    let msl_name = "ptx_${TRANSLATOR_VERSION}_${format_hex_u64_16(name_hash)}"
+
+    let msl = ""
+    if active_nax_mma {
+        if use_fp8_nax {
+            msl.push("#define PTX_USE_FP8_MPP 1\n")
+        }
+        msl.push(NAX_MMA_INCLUDES)
+    }
+    let mma_calls = count_substr(cfg_code, "ptx_mma_") + count_substr(helpers_msl, "ptx_mma_")
+    if mma_calls > 64u64 {
+        msl.push("#define PTX_MMA_ATTR __attribute__((noinline))\n")
+    } else {
+        msl.push("#define PTX_MMA_ATTR inline\n")
+    }
+    msl.push(MSL_PREAMBLE)
+    if text_uses_f64(cfg_code) || text_uses_f64(helpers_msl) {
+        msl.push(F64_HELPERS)
+    }
+    if !const_bytes.is_empty() {
+        let aligned = align_up(const_bytes.len(), 16u64)
+        msl.push("static constant uchar _cmem[$aligned] __attribute__((aligned(16))) = {\n")
+        let ci: u64 = 0u64
+        while ci < const_bytes.len() {
+            msl.push("    ")
+            let end = if ci + 16u64 < const_bytes.len() { ci + 16u64 } else { const_bytes.len() }
+            for k in ci..end {
+                if k > ci { msl.push(",") }
+                msl.push("${const_bytes[k]}u")
+            }
+            msl.push(",\n")
+            ci = end
+        }
+        msl.push("};\n\n")
+    }
+    if active_nax_mma {
+        msl.push(NAX_MMA_HELPERS)
+        msl.push("static constant uint _MMA_TG_STRIDE = ${mma_tg_halves}u;\n\n")
+    }
+    if uses_smem_info {
+        if uses_ro_globals {
+            msl.push("struct CubinSmemInfo { uint32_t dyn_bytes; uint32_t tg_stride; uint64_t ro_globals_va; };\n\n")
+        } else {
+            msl.push("struct CubinSmemInfo { uint32_t dyn_bytes; uint32_t tg_stride; };\n\n")
+        }
+    }
+    if shared_in_device {
+        msl.push(DEVICE_LDMATRIX_HELPERS)
+    }
+    if !helpers_msl.is_empty() {
+        msl.push(helpers_msl)
+    }
+    msl.push("// PTX entry: ${entry.name}\nkernel void $msl_name(\n")
+    msl.push("    constant uchar* _params [[buffer(0)]],\n")
+    msl.push("    constant CudaObjTable& _objs [[buffer(1)]],\n")
+    if uses_smem_info {
+        msl.push("    constant CubinSmemInfo& _smem_info [[buffer(2)]],\n")
+    }
+    if shared_in_device {
+        msl.push("    device uchar* _smem_pool [[buffer(3)]],\n")
+    } else if uses_dynamic_shared {
+        msl.push("    threadgroup uchar* _smem [[threadgroup(0)]],\n")
+    }
+    msl.push("    uint3 _tid [[thread_position_in_threadgroup]],\n")
+    msl.push("    uint3 _ntid [[threads_per_threadgroup]],\n")
+    msl.push("    uint3 _ctaid [[threadgroup_position_in_grid]],\n")
+    msl.push("    uint3 _nctaid [[threadgroups_per_grid]],\n")
+    msl.push("    uint _lane [[thread_index_in_simdgroup]],\n")
+    msl.push("    uint _warp [[simdgroup_index_in_threadgroup]],\n")
+    msl.push("    uint _nwarp [[simdgroups_per_threadgroup]]\n")
+    msl.push(") {\n")
+    msl.push("    (void)_params; (void)_objs; (void)_tid; (void)_ntid; (void)_ctaid; (void)_nctaid; (void)_lane; (void)_warp; (void)_nwarp;\n")
+    if uses_smem_info {
+        msl.push("    (void)_smem_info;\n")
+    }
+    if uses_dyn_smem_size {
+        msl.push("    uint32_t _dyn_smem_size = _smem_info.dyn_bytes; (void)_dyn_smem_size;\n")
+    }
+    if uses_ro_globals {
+        msl.push("    uint64_t _ro_globals_va = _smem_info.ro_globals_va; (void)_ro_globals_va;\n")
+    }
+    if shared_in_device {
+        msl.push("    uint64_t _tg_linear = uint64_t(_ctaid.x) + uint64_t(_nctaid.x) * (uint64_t(_ctaid.y) + uint64_t(_nctaid.y) * uint64_t(_ctaid.z));\n")
+        msl.push("    device uchar* _smem = _smem_pool + _tg_linear * uint64_t(_smem_info.tg_stride); (void)_smem;\n")
+    } else if uses_dynamic_shared {
+        msl.push("    (void)_smem;\n")
+    } else if shared_layout.static_bytes > 0u64 {
+        let aligned = align_up(shared_layout.static_bytes, 16u64)
+        msl.push("    threadgroup uchar _smem[$aligned] __attribute__((aligned(16)));\n")
+    }
+    if active_nax_mma {
+        let total_halves = block_warps * mma_tg_halves
+        msl.push("    threadgroup half _mma_tg[$total_halves] __attribute__((aligned(16))); (void)_mma_tg;\n")
+    }
+    if kernel_uses_func_exit {
+        msl.push("    bool _exited = false; (void)_exited;\n")
+    }
+    if ctx.local_bytes > 0u64 {
+        let aligned = align_up(ctx.local_bytes, 16u64)
+        msl.push("    thread uchar _lmem[$aligned] __attribute__((aligned(16)));\n")
+    }
+    if ctx.uses_spl {
+        msl.push("    uint64_t _spl = 0ull;\n")
+    }
+    msl.push(entry_decls)
+    msl.push(cfg_code)
+    msl.push("}\n")
+
+    let (has_mt, mtx, mty, mtz) = match max_threads {
+        .Some((x, y, z)) => (true, x, y, z)
+        .None => (false, 0u32, 0u32, 0u32)
+    }
+    TranslatedKernel {
+        entry_name: entry.name
+        msl_name: move msl_name
+        msl: move msl
+        param_bytes
+        shared_bytes: shared_layout.static_bytes
+        dyn_shared_offset: if shared_layout.has_dyn { shared_layout.dyn_offset } else { 0u64 }
+        uses_dynamic_shared
+        uses_device_shared: shared_in_device
+        uses_smem_info
+        uses_nax_mma: active_nax_mma
+        mma_tg_bytes
+        local_bytes: ctx.local_bytes
+        ro_global_bytes: move ro_global_bytes
+        has_max_threads: has_mt
+        max_threads_x: mtx
+        max_threads_y: mty
+        max_threads_z: mtz
+        arch: parse_target_arch(ptx)
+    }
+}
+
+priv fn bump_u32_count(mut m: Map<u32, u64>, key: u32, delta: u64) {
+    let cur = m.get_cloned(key) ?? 0u64
+    m.insert(key, cur + delta)
+}
+
+priv fn clamp_u32(v: u32, hi: u32) -> u32 {
+    if v > hi { hi } else if v == 0u32 { 1u32 } else { v }
+}
+
+priv fn audit_single_pass(bytes: [u8], opts: AuditOptions, mode_tag: str) -> AuditReport {
+    let use_nax_mma = opts.auto_use_nax
+    let use_fp8_nax = use_nax_mma && opts.use_fp8_nax
+    let fbs = scan_all_fatbins_impl(bytes)
+    let rep = AuditReport {
+        mode_tag: mode_tag.clone()
+        use_nax_mma
+        fatbins: fbs.len()
+        ptx_modules: 0u64
+        sass_elf_entries: 0u64
+        other_entries: 0u64
+        entries_total: 0u64
+        translated_ok: 0u64
+        nax_mma_entries: 0u64
+        archs: Map.new()
+        compressions: Map.new()
+        ptx_versions: Map.new()
+        kernels: []
+        failures: []
+    }
+    if fbs.is_empty() && !bytes.is_empty() {
+        if is_elf_magic(bytes, 0u64, bytes.len()) {
+            rep.sass_elf_entries = 1u64
+            let arch = elf_sm_arch(bytes, 0u64, bytes.len())
+            if arch > 0u32 { bump_u32_count(mut rep.archs, arch, 1u64) }
+            rep.failures.push("standalone ELF cubin (no PTX) is not supported; fatbin/PTX is required")
+            return rep
+        }
+        if looks_like_ptx(bytes) {
+            match (try trim_nul_utf8(bytes)) {
+                .Ok(text) => {
+                    let arch = parse_target_arch(text)
+                    bump_str_count(mut rep.compressions, "uncompressed", 1u64)
+                    rep.ptx_modules = 1u64
+                    let pe = PtxEntry { arch, flags: 0u32, ptx: move text }
+                    let all_pe: Vec<PtxEntry> = [move pe]
+                    audit_ptx_module(mut rep, 0u64, 0u64, all_pe.view_of(), 0u64, use_nax_mma, use_fp8_nax, opts.retain_kernels)
+                }
+                .Err(e) => rep.failures.push("standalone PTX: ${e.message()}")
+            }
+            return rep
+        }
+        return rep
+    }
+    for idx in 0u64..fbs.len() {
+        let sl = fbs[idx]
+        let slice = bytes[sl.offset..(sl.offset + sl.len)]
+        let off_hex = format_hex_u64_prefixed(sl.offset)
+        let cc = count_ptx_compressions(slice)
+        if cc.uncompressed > 0u64 { bump_str_count(mut rep.compressions, "uncompressed", cc.uncompressed) }
+        if cc.lz4 > 0u64 { bump_str_count(mut rep.compressions, "lz4", cc.lz4) }
+        if cc.zstd > 0u64 { bump_str_count(mut rep.compressions, "zstd", cc.zstd) }
+        match (try parse_fatbin_impl(slice)) {
+            .Ok(parsed) => {
+                let ptx_list: Vec<PtxEntry> = []
+                for fe in parsed {
+                    match fe.kind {
+                        .Ptx => {
+                            if fe.compression == .Zstd {
+                                rep.failures.push("fb[$idx]@$off_hex: Zstd-compressed PTX entry at offset ${fe.offset} is not supported in pure-Blood cubin_metal")
+                            } else if fe.ptx is .Some(text) {
+                                ptx_list.push(PtxEntry { arch: fe.arch, flags: fe.flags, ptx: text.clone() })
+                            }
+                        }
+                        .Elf => {
+                            rep.sass_elf_entries += 1u64
+                            if fe.arch > 0u32 { bump_u32_count(mut rep.archs, fe.arch, 1u64) }
+                        }
+                        .Other { .. } => rep.other_entries += 1u64
+                    }
+                }
+                rep.ptx_modules += ptx_list.len()
+                for pi in 0u64..ptx_list.len() {
+                    audit_ptx_module(mut rep, idx, sl.offset, ptx_list.view_of(), pi, use_nax_mma, use_fp8_nax, opts.retain_kernels)
+                }
+            }
+            .Err(e) => rep.failures.push("fb[$idx]@$off_hex: ${e.message()}")
+        }
+    }
+    rep
+}
+
+priv fn audit_ptx_module(
+    mut rep: AuditReport,
+    fb_idx: u64,
+    fb_off: u64,
+    ptx_list: [PtxEntry],
+    pi: u64,
+    use_nax_mma: bool,
+    use_fp8_nax: bool,
+    retain_kernels: bool,
+) {
+    let pe = ptx_list[pi]
+    let off_hex = format_hex_u64_prefixed(fb_off)
+    bump_u32_count(mut rep.archs, pe.arch, 1u64)
+    if parse_ptx_version(pe.ptx) is .Some(ver) {
+        bump_str_count(mut rep.ptx_versions, ver, 1u64)
+    }
+    let siblings: Vec<str> = []
+    if ptx_list.len() > 1u64 {
+        for oi in 0u64..ptx_list.len() {
+            if oi != pi && ptx_list[oi].arch == pe.arch {
+                siblings.push(ptx_list[oi].ptx.clone())
+            }
+        }
+    }
+    let names = list_entries_impl(pe.ptx)
+    for nm in names {
+        rep.entries_total += 1u64
+        let topts = TranslateOptions {
+            entry_name: .Some(nm.clone())
+            force_device_shared: false
+            extra_func_ptx: siblings.clone()
+            use_nax_mma
+            use_fp8_nax
+            block_warps: 1u64
+        }
+        let first_res = try translate_entry_impl(pe.ptx, topts)
+        match first_res {
+            .Ok(tk0) => {
+                let bx = if tk0.has_max_threads { clamp_u32(tk0.max_threads_x, 1024u32) } else { 32u32 }
+                let by = if tk0.has_max_threads { clamp_u32(tk0.max_threads_y, 1024u32) } else { 1u32 }
+                let bz = if tk0.has_max_threads { clamp_u32(tk0.max_threads_z, 64u32) } else { 1u32 }
+                let threads = bx.to_u64() * by.to_u64() * bz.to_u64()
+                let warps = (threads + 31u64) / 32u64
+                let final_res: Result<TranslatedKernel, CubinError> = if warps > 1u64 && tk0.uses_nax_mma {
+                    let topts2 = TranslateOptions {
+                        entry_name: .Some(nm.clone())
+                        force_device_shared: false
+                        extra_func_ptx: siblings.clone()
+                        use_nax_mma
+                        use_fp8_nax
+                        block_warps: warps
+                    }
+                    try translate_entry_impl(pe.ptx, topts2)
+                } else {
+                    .Ok(move tk0)
+                }
+                match final_res {
+                    .Ok(tk) => {
+                        tk.arch = pe.arch
+                        rep.translated_ok += 1u64
+                        if tk.uses_nax_mma {
+                            rep.nax_mma_entries += 1u64
+                        }
+                        if retain_kernels {
+                            rep.kernels.push(AuditedKernel {
+                                fatbin_index: fb_idx
+                                fatbin_offset: fb_off
+                                arch: pe.arch
+                                block_x: bx
+                                block_y: by
+                                block_z: bz
+                                kernel: move tk
+                            })
+                        }
+                    }
+                    .Err(e) => rep.failures.push("fb[$fb_idx]@$off_hex:sm_${pe.arch}:$nm: ${e.message()}")
+                }
+            }
+            .Err(e) => rep.failures.push("fb[$fb_idx]@$off_hex:sm_${pe.arch}:$nm: ${e.message()}")
+        }
+    }
+}

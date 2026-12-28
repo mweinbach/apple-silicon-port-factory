@@ -1,0 +1,880 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Extended PTX instruction lowering: barriers, fences, warp shuffles/votes,
+/// byte permute, dot products, async copy, `ldmatrix`/`movmatrix`, `mma`/`wmma`
+/// (including NAX fused `matmul2d`), atomics/reductions, and textures/surfaces.
+namespace cubin_metal
+
+priv fn lower_bar(mods: [str], args: [str], op: str) -> str fails { CubinError } {
+    if mods.len() == 2u64 && mods[0u64] == "warp" && mods[1u64] == "sync" && args.len() == 1u64 {
+        let is_full = match (try parse_literal(args[0u64].trim(), .U32)) {
+            .Ok(.Some(s)) => s == "4294967295u"
+            _ => false
+        }
+        if !is_full {
+            fail err_unsup("unsupported partial-warp barrier $op ${format_mods(args)}")
+        }
+        return "simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);"
+    }
+    let is_cta_sync = args.len() == 1u64 && (
+        (mods.len() == 1u64 && mods[0u64] == "sync")
+        || (mods.len() == 2u64 && mods[0u64] == "sync" && mods[1u64] == "aligned")
+        || (mods.len() == 2u64 && mods[0u64] == "cta" && mods[1u64] == "sync")
+        || (mods.len() == 3u64 && mods[0u64] == "cta" && mods[1u64] == "sync" && mods[2u64] == "aligned")
+    )
+    if is_cta_sync {
+        return "threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);"
+    }
+    fail err_unsup("unsupported barrier $op ${format_mods(args)}")
+}
+
+priv fn lower_membar_fence(base: str, mods: [str], op: str) -> str fails { CubinError } {
+    let is_cta = (base == "membar" && mods.len() == 1u64 && mods[0u64] == "cta")
+        || (base == "fence" && (
+            (mods.len() == 1u64 && mods[0u64] == "cta")
+            || (mods.len() == 2u64 && (mods[0u64] == "sc" || mods[0u64] == "acq_rel") && mods[1u64] == "cta")
+        ))
+    let is_gpu = (base == "membar" && mods.len() == 1u64 && mods[0u64] == "gl")
+        || (base == "fence" && (
+            (mods.len() == 1u64 && mods[0u64] == "gpu")
+            || (mods.len() == 2u64 && (mods[0u64] == "sc" || mods[0u64] == "acq_rel") && mods[1u64] == "gpu")
+        ))
+    let scope = if is_cta {
+        "thread_scope_threadgroup"
+    } else if is_gpu {
+        "thread_scope_device"
+    } else {
+        fail err_unsup("unsupported memory fence $op")
+    }
+    "metal::atomic_thread_fence(metal::mem_flags::mem_device | metal::mem_flags::mem_threadgroup | metal::mem_flags::mem_texture, metal::memory_order_seq_cst, metal::$scope);"
+}
+
+priv fn lower_shfl(mut ctx: EmitCtx, env: KernelEnv, mods: [str], args: [str], op: str) -> str fails { CubinError } {
+    let allow: [str; 6] = ["sync", "down", "up", "bfly", "idx", "b32"]
+    check_mods_list(op, mods, false, allow)?
+    let mode = if has_mod(mods, "down") {
+        "down"
+    } else if has_mod(mods, "up") {
+        "up"
+    } else if has_mod(mods, "bfly") {
+        "bfly"
+    } else if has_mod(mods, "idx") {
+        "idx"
+    } else {
+        fail err_unsup("unsupported shfl mode in $op")
+    }
+    let dst = arg_at(args, 0u64, op)?
+    let a = read_val(mut ctx, env, arg_at(args, 1u64, op)?, .U32)?
+    let b = read_val(mut ctx, env, arg_at(args, 2u64, op)?, .U32)?
+    let c = read_val(mut ctx, env, arg_at(args, 3u64, op)?, .U32)?
+    let (d_reg, p_reg): (str, Option<str>) = match split_once_byte(dst, '|') {
+        .Some((d, p)) => (move d, .Some(move p))
+        .None => (move dst, .None)
+    }
+    let tv = ctx_next_tmp(mut ctx, "sv")
+    let tp = ctx_next_tmp(mut ctx, "sp")
+    let out = "bool $tp = false; uint32_t $tv = ptx_shfl_$mode($a, $b, $c, _lane, $tp); "
+    out.push(write_val(mut ctx, d_reg, .U32, tv)?)
+    if p_reg is .Some(p) {
+        out.push(" ")
+        out.push(write_val(mut ctx, p, .Pred, tp)?)
+    }
+    out
+}
+
+priv fn lower_ldmatrix(mut ctx: EmitCtx, env: KernelEnv, mods: [str], args: [str], op: str) -> str fails { CubinError } {
+    let count: u64 = if has_mod(mods, "x4") {
+        4u64
+    } else if has_mod(mods, "x2") {
+        2u64
+    } else if has_mod(mods, "x1") {
+        1u64
+    } else {
+        fail err_unsup("unsupported ldmatrix count in $op")
+    }
+    let trans = has_mod(mods, "trans")
+    let dsts = parse_vec_operands(arg_at(args, 0u64, op)?)?
+    if dsts.len() != count {
+        fail err_malformed("$op: expected $count dest regs")
+    }
+    let addr = parse_mem_addr(mut ctx, env, arg_at(args, 1u64, op)?, .U32)?
+    let ta = ctx_next_tmp(mut ctx, "lma")
+    let out = "uint32_t $ta = $addr; "
+    let tmps: Vec<str> = Vec.with_capacity(count)
+    for m in 0u64..count {
+        let tm = ctx_next_tmp(mut ctx, "lm")
+        if trans {
+            out.push("uint32_t $tm = ptx_ldmatrix_m8n8_trans(_smem, $ta, _lane, ${m}u); ")
+        } else {
+            out.push("uint32_t $tm = ptx_ldmatrix_m8n8(_smem, $ta, _lane, ${m}u); ")
+        }
+        tmps.push(move tm)
+    }
+    for k in 0u64..count {
+        out.push(write_val(mut ctx, dsts[k], .U32, tmps[k])?)
+        out.push(" ")
+    }
+    out
+}
+
+priv fn emit_nax_mma_group(mut ctx: EmitCtx, env: KernelEnv, fused: FusedMmaGroup) -> str fails { CubinError } {
+    let nb: u64 = 1u64
+    let nk: u64 = 1u64
+    let a_regs: Vec<str> = []
+    let b_regs: Vec<str> = []
+    let c_regs: Vec<str> = []
+    let d_regs: Vec<str> = []
+    match fused {
+        .ShareN { ops } => {
+            nb = ops.len()
+            a_regs.push(ops[0u64].a0.clone())
+            a_regs.push(ops[0u64].a1.clone())
+            a_regs.push(ops[0u64].a2.clone())
+            a_regs.push(ops[0u64].a3.clone())
+            for op in ops {
+                b_regs.push(op.b0.clone())
+                b_regs.push(op.b1.clone())
+                c_regs.push(op.c0.clone())
+                c_regs.push(op.c1.clone())
+                d_regs.push(op.d0.clone())
+                d_regs.push(op.d1.clone())
+            }
+        }
+        .ChainK { ops } => {
+            nk = ops.len()
+            for op in ops {
+                a_regs.push(op.a0.clone())
+                a_regs.push(op.a1.clone())
+                a_regs.push(op.a2.clone())
+                a_regs.push(op.a3.clone())
+                b_regs.push(op.b0.clone())
+                b_regs.push(op.b1.clone())
+            }
+            c_regs.push(ops[0u64].c0.clone())
+            c_regs.push(ops[0u64].c1.clone())
+            let last = ops[ops.len() - 1u64]
+            d_regs.push(last.d0.clone())
+            d_regs.push(last.d1.clone())
+        }
+    }
+    let n = nb * 8u64
+    let k = nk * 16u64
+    let need = 16u64 * k + n * k + 16u64 * n
+    if need > ctx.mma_tg_halves {
+        ctx.mma_tg_halves = need
+    }
+    let out = "{ uint32_t _ma[${a_regs.len()}] = { "
+    for i in 0u64..a_regs.len() {
+        if i > 0u64 { out.push(", ") }
+        out.push(read_val(mut ctx, env, a_regs[i], .U32)?)
+    }
+    out.push(" }; uint32_t _mb[${b_regs.len()}] = { ")
+    for i in 0u64..b_regs.len() {
+        if i > 0u64 { out.push(", ") }
+        out.push(read_val(mut ctx, env, b_regs[i], .U32)?)
+    }
+    out.push(" }; uint32_t _mc[${c_regs.len()}] = { ")
+    for i in 0u64..c_regs.len() {
+        if i > 0u64 { out.push(", ") }
+        out.push(read_val(mut ctx, env, c_regs[i], .U32)?)
+    }
+    out.push(" }; ptx_mma_nax_16_f16<$nb, $nk>(_mma_tg + _warp * _MMA_TG_STRIDE, _ma, _mb, _mc, _lane); ")
+    for i in 0u64..d_regs.len() {
+        out.push(write_val(mut ctx, d_regs[i], .U32, "_mc[$i]")?)
+        out.push(" ")
+    }
+    out.push("}")
+    out
+}
+
+priv fn lower_vote(mut ctx: EmitCtx, env: KernelEnv, mods: [str], args: [str], op: str) -> str fails { CubinError } {
+    let allow: [str; 7] = ["sync", "ballot", "any", "all", "uni", "pred", "b32"]
+    check_mods_list(op, mods, false, allow)?
+    let is_sync = has_mod(mods, "sync")
+    let dst = arg_at(args, 0u64, op)?
+    let pred = eval_pred(mut ctx, env, arg_at(args, 1u64, op)?)?
+    let mask = if is_sync {
+        read_val(mut ctx, env, arg_at(args, 2u64, op)?, .U32)?
+    } else {
+        "0xffffffffu"
+    }
+    let tv = ctx_next_tmp(mut ctx, "vb")
+    let tm = ctx_next_tmp(mut ctx, "vm")
+    let out = "uint32_t $tm = ($mask) & uint32_t(metal::simd_vote::vote_t(metal::simd_ballot(true))); uint32_t $tv = uint32_t(metal::simd_vote::vote_t(metal::simd_ballot($pred))) & $tm; "
+    if has_mod(mods, "ballot") {
+        out.push(write_val(mut ctx, dst, .U32, tv)?)
+    } else if has_mod(mods, "any") {
+        out.push(write_val(mut ctx, dst, .Pred, "($tv != 0u)")?)
+    } else if has_mod(mods, "all") {
+        out.push(write_val(mut ctx, dst, .Pred, "($tv == $tm)")?)
+    } else if has_mod(mods, "uni") {
+        out.push(write_val(mut ctx, dst, .Pred, "($tv == 0u || $tv == $tm)")?)
+    } else {
+        fail err_unsup("unsupported vote mode in $op")
+    }
+    out
+}
+
+priv fn lower_prmt(mut ctx: EmitCtx, env: KernelEnv, mods: [str], args: [str], op: str) -> str fails { CubinError } {
+    let allow: [str; 7] = ["b32", "f4e", "b4e", "rc8", "ecl", "ecr", "rc16"]
+    check_mods_list(op, mods, false, allow)?
+    let mode: u32 = if has_mod(mods, "f4e") {
+        1u32
+    } else if has_mod(mods, "b4e") {
+        2u32
+    } else if has_mod(mods, "rc8") {
+        3u32
+    } else if has_mod(mods, "ecl") {
+        4u32
+    } else if has_mod(mods, "ecr") {
+        5u32
+    } else if has_mod(mods, "rc16") {
+        6u32
+    } else {
+        0u32
+    }
+    let a = read_val(mut ctx, env, arg_at(args, 1u64, op)?, .U32)?
+    let b = read_val(mut ctx, env, arg_at(args, 2u64, op)?, .U32)?
+    let sel = read_val(mut ctx, env, arg_at(args, 3u64, op)?, .U32)?
+    write_val(mut ctx, arg_at(args, 0u64, op)?, .U32, "ptx_prmt_b32($a, $b, $sel, ${mode}u)")?
+}
+
+priv fn bool_msl(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+priv fn lower_dp2a(mut ctx: EmitCtx, env: KernelEnv, mods: [str], args: [str], op: str) -> str fails { CubinError } {
+    let hi = has_mod(mods, "hi")
+    let tys: Vec<ValTy> = []
+    for m in mods {
+        if val_ty_from_ptx(m) is .Some(vt) { tys.push(vt) }
+    }
+    if tys.len() != 2u64 {
+        fail err_unsup("unsupported dp2a modifiers in $op")
+    }
+    let a_sig = bool_msl(tys[0u64] == .S32)
+    let b_sig = bool_msl(tys[1u64] == .S32)
+    let a = read_val(mut ctx, env, arg_at(args, 1u64, op)?, .U32)?
+    let b = read_val(mut ctx, env, arg_at(args, 2u64, op)?, .U32)?
+    let c = read_val(mut ctx, env, arg_at(args, 3u64, op)?, .U32)?
+    write_val(mut ctx, arg_at(args, 0u64, op)?, .U32, "ptx_dp2a($a, $b, $c, ${bool_msl(hi)}, $a_sig, $b_sig)")?
+}
+
+priv fn lower_dp4a(mut ctx: EmitCtx, env: KernelEnv, mods: [str], args: [str], op: str) -> str fails { CubinError } {
+    let tys: Vec<ValTy> = []
+    for m in mods {
+        if val_ty_from_ptx(m) is .Some(vt) { tys.push(vt) }
+    }
+    if tys.len() != 2u64 {
+        fail err_unsup("unsupported dp4a modifiers in $op")
+    }
+    let a_sig = bool_msl(tys[0u64] == .S32)
+    let b_sig = bool_msl(tys[1u64] == .S32)
+    let a = read_val(mut ctx, env, arg_at(args, 1u64, op)?, .U32)?
+    let b = read_val(mut ctx, env, arg_at(args, 2u64, op)?, .U32)?
+    let c = read_val(mut ctx, env, arg_at(args, 3u64, op)?, .U32)?
+    write_val(mut ctx, arg_at(args, 0u64, op)?, .U32, "ptx_dp4a($a, $b, $c, $a_sig, $b_sig)")?
+}
+
+priv fn lower_cp(mut ctx: EmitCtx, env: KernelEnv, mods: [str], args: [str], op: str) -> str fails { CubinError } {
+    if !has_mod(mods, "async") {
+        fail err_unsup("unsupported cp form $op")
+    }
+    if has_mod(mods, "commit_group") || has_mod(mods, "wait_group") || has_mod(mods, "wait_all") {
+        return ""
+    }
+    if has_mod(mods, "shared") && has_mod(mods, "global") {
+        let dst = parse_mem_addr(mut ctx, env, arg_at(args, 0u64, op)?, .U32)?
+        let src_op = arg_at(args, 1u64, op)?
+        if is_const_sym_op(ctx, env, src_op) {
+            fail err_unsup("$op from module-scope .const variable is not supported")
+        }
+        let src = parse_mem_addr(mut ctx, env, src_op, .U64)?
+        let .Some(sz64) = parse_ptx_int_u64(arg_at(args, 2u64, op)?) else {
+            fail err_malformed("$op: expected constant copy size")
+        }
+        if sz64 != 4u64 && sz64 != 8u64 && sz64 != 16u64 {
+            fail err_unsup("$op: unsupported cp.async copy size $sz64")
+        }
+        let sz = sz64.to_u32()
+        if has_mod(mods, "L2::cache_hint") && args.len() == 4u64 {
+            fail err_unsup("$op: unsupported L2::cache_hint operand form")
+        }
+        let sm_sp = if env.shared_in_device { "device" } else { "threadgroup" }
+        let td = ctx_next_tmp(mut ctx, "cpd")
+        let ts = ctx_next_tmp(mut ctx, "cps")
+        if args.len() <= 3u64 {
+            let words = sz64 / 4u64
+            let out = "uint32_t $td = $dst; uint64_t $ts = $src; "
+            for w in 0u64..words {
+                let off = w * 4u64
+                out.push("*($sm_sp uint32_t*)(_smem + ($td + ${off}u)) = *(device const uint32_t*)(uintptr_t)($ts + ${off}ull); ")
+            }
+            return out
+        }
+        let raw = args[3u64].trim()
+        let bare = match strip_prefix_str(raw, "!") {
+            .Some(r) => r.trim()
+            .None => raw.clone()
+        }
+        let is_pred = match ctx_lookup_reg(ctx, bare) {
+            .Some(re) => re.kind == .Pred
+            .None => false
+        }
+        let src_sz = if is_pred {
+            let ign = eval_pred(mut ctx, env, raw)?
+            "(($ign) ? 0u : ${sz}u)"
+        } else {
+            read_val(mut ctx, env, raw, .U32)?
+        }
+        let tn = ctx_next_tmp(mut ctx, "cpn")
+        return "{ uint32_t $td = $dst; uint64_t $ts = $src; uint32_t $tn = $src_sz; if ($tn >= ${sz}u) { for (uint32_t _ci = 0u; _ci < ${sz}u; _ci += 4u) { *($sm_sp uint32_t*)(_smem + $td + _ci) = *(device const uint32_t*)(uintptr_t)($ts + uint64_t(_ci)); } } else { for (uint32_t _ci = 0u; _ci < ${sz}u; ++_ci) { _smem[$td + _ci] = (_ci < $tn) ? *(device const uchar*)(uintptr_t)($ts + uint64_t(_ci)) : uchar(0u); } } }"
+    }
+    fail err_unsup("unsupported cp.async form $op")
+}
+
+priv fn lower_movmatrix(mut ctx: EmitCtx, env: KernelEnv, mods: [str], args: [str], op: str) -> str fails { CubinError } {
+    if !has_mod(mods, "m8n8") || !has_mod(mods, "b16") {
+        fail err_unsup("unsupported movmatrix form $op")
+    }
+    let a = read_val(mut ctx, env, arg_at(args, 1u64, op)?, .U32)?
+    write_val(mut ctx, arg_at(args, 0u64, op)?, .U32, "ptx_movmatrix_m8n8_trans($a, _lane)")?
+}
+
+priv fn lower_wmma(mut ctx: EmitCtx, env: KernelEnv, mods: [str], args: [str], op: str) -> str fails { CubinError } {
+    if !is_wmma_m16n16k16_f16_op(op) {
+        fail err_unsup("unsupported wmma form $op (mods ${format_mods(mods)})")
+    }
+    let ds = parse_vec_operands(arg_at(args, 0u64, op)?)?
+    let as_ = parse_vec_operands(arg_at(args, 1u64, op)?)?
+    let bs = parse_vec_operands(arg_at(args, 2u64, op)?)?
+    let cs = parse_vec_operands(arg_at(args, 3u64, op)?)?
+    if ds.len() != 4u64 || as_.len() != 8u64 || bs.len() != 8u64 || cs.len() != 4u64 {
+        fail err_malformed("$op: unexpected operand lengths")
+    }
+    let a0 = read_val(mut ctx, env, as_[0u64], .U32)?
+    let a1 = read_val(mut ctx, env, as_[1u64], .U32)?
+    let a2 = read_val(mut ctx, env, as_[2u64], .U32)?
+    let a3 = read_val(mut ctx, env, as_[3u64], .U32)?
+    let b0 = read_val(mut ctx, env, bs[0u64], .U32)?
+    let b1 = read_val(mut ctx, env, bs[1u64], .U32)?
+    let b2 = read_val(mut ctx, env, bs[2u64], .U32)?
+    let b3 = read_val(mut ctx, env, bs[3u64], .U32)?
+    let c0 = read_val(mut ctx, env, cs[0u64], .U32)?
+    let c1 = read_val(mut ctx, env, cs[1u64], .U32)?
+    let c2 = read_val(mut ctx, env, cs[2u64], .U32)?
+    let c3 = read_val(mut ctx, env, cs[3u64], .U32)?
+    if env.use_nax_mma && env.nax_max_nb >= 2u64 {
+        if 768u64 > ctx.mma_tg_halves { ctx.mma_tg_halves = 768u64 }
+        let out = "{ uint32_t _ma[4] = { $a0, $a1, $a2, $a3 }; uint32_t _mb[4] = { $b0, $b1, $b2, $b3 }; uint32_t _mc[4] = { $c0, $c1, $c2, $c3 }; ptx_mma_nax_16_f16<2, 1>(_mma_tg + _warp * _MMA_TG_STRIDE, _ma, _mb, _mc, _lane); "
+        for k in 0u64..4u64 {
+            out.push(write_val(mut ctx, ds[k], .U32, "_mc[$k]")?)
+            out.push(" ")
+        }
+        out.push("}")
+        return out
+    }
+    if env.use_nax_mma {
+        if 512u64 > ctx.mma_tg_halves { ctx.mma_tg_halves = 512u64 }
+        let out = "{ uint32_t _ma[4] = { $a0, $a1, $a2, $a3 }; uint32_t _mb0[2] = { $b0, $b1 }; uint32_t _mc0[2] = { $c0, $c1 }; ptx_mma_nax_16_f16<1, 1>(_mma_tg + _warp * _MMA_TG_STRIDE, _ma, _mb0, _mc0, _lane); uint32_t _mb1[2] = { $b2, $b3 }; uint32_t _mc1[2] = { $c2, $c3 }; ptx_mma_nax_16_f16<1, 1>(_mma_tg + _warp * _MMA_TG_STRIDE, _ma, _mb1, _mc1, _lane); "
+        out.push(write_val(mut ctx, ds[0u64], .U32, "_mc0[0]")?)
+        out.push(" ")
+        out.push(write_val(mut ctx, ds[1u64], .U32, "_mc0[1]")?)
+        out.push(" ")
+        out.push(write_val(mut ctx, ds[2u64], .U32, "_mc1[0]")?)
+        out.push(" ")
+        out.push(write_val(mut ctx, ds[3u64], .U32, "_mc1[1]")?)
+        out.push(" }")
+        return out
+    }
+    let td0 = ctx_next_tmp(mut ctx, "wd")
+    let td1 = ctx_next_tmp(mut ctx, "wd")
+    let out = "uint2 $td0 = ptx_mma_m16n8k16_f16($a0, $a1, $a2, $a3, $b0, $b1, $c0, $c1, _lane); uint2 $td1 = ptx_mma_m16n8k16_f16($a0, $a1, $a2, $a3, $b2, $b3, $c2, $c3, _lane); "
+    out.push(write_val(mut ctx, ds[0u64], .U32, "$td0.x")?)
+    out.push(" ")
+    out.push(write_val(mut ctx, ds[1u64], .U32, "$td0.y")?)
+    out.push(" ")
+    out.push(write_val(mut ctx, ds[2u64], .U32, "$td1.x")?)
+    out.push(" ")
+    out.push(write_val(mut ctx, ds[3u64], .U32, "$td1.y")?)
+    out
+}
+
+priv fn lower_mma(mut ctx: EmitCtx, env: KernelEnv, mods: [str], args: [str], op: str) -> str fails { CubinError } {
+    if is_mma_m16n8k32_e4m3_op(op) {
+        let ds = parse_vec_operands(arg_at(args, 0u64, op)?)?
+        let as_ = parse_vec_operands(arg_at(args, 1u64, op)?)?
+        let bs = parse_vec_operands(arg_at(args, 2u64, op)?)?
+        let cs = parse_vec_operands(arg_at(args, 3u64, op)?)?
+        if ds.len() != 2u64 || as_.len() != 4u64 || bs.len() != 2u64 || cs.len() != 2u64 {
+            fail err_malformed("$op: unexpected operand lengths")
+        }
+        let a0 = read_val(mut ctx, env, as_[0u64], .U32)?
+        let a1 = read_val(mut ctx, env, as_[1u64], .U32)?
+        let a2 = read_val(mut ctx, env, as_[2u64], .U32)?
+        let a3 = read_val(mut ctx, env, as_[3u64], .U32)?
+        let b0 = read_val(mut ctx, env, bs[0u64], .U32)?
+        let b1 = read_val(mut ctx, env, bs[1u64], .U32)?
+        let c0 = read_val(mut ctx, env, cs[0u64], .U32)?
+        let c1 = read_val(mut ctx, env, cs[1u64], .U32)?
+        let td = ctx_next_tmp(mut ctx, "md")
+        let out = if env.use_nax_mma {
+            if 512u64 > ctx.mma_tg_halves { ctx.mma_tg_halves = 512u64 }
+            "uint2 $td = ptx_mma_nax_e4m3_16n8k32_f16(_mma_tg + _warp * _MMA_TG_STRIDE, $a0, $a1, $a2, $a3, $b0, $b1, $c0, $c1, _lane); "
+        } else {
+            "uint2 $td = ptx_mma_e4m3_16n8k32_f16($a0, $a1, $a2, $a3, $b0, $b1, $c0, $c1, _lane); "
+        }
+        out.push(write_val(mut ctx, ds[0u64], .U32, "$td.x")?)
+        out.push(" ")
+        out.push(write_val(mut ctx, ds[1u64], .U32, "$td.y")?)
+        return out
+    }
+    let is_k16 = has_mod(mods, "m16n8k16")
+    let is_k8 = has_mod(mods, "m16n8k8")
+    if (!is_k16 && !is_k8) || !has_mod(mods, "row") || !has_mod(mods, "col") {
+        fail err_unsup("unsupported mma form: $op")
+    }
+    let tys: Vec<ValTy> = []
+    for m in mods {
+        if val_ty_from_ptx(m) is .Some(vt) { tys.push(vt) }
+    }
+    if tys.len() != 4u64 || tys[0u64] != .F16 || tys[1u64] != .F16 || tys[2u64] != .F16 || tys[3u64] != .F16 {
+        fail err_unsup("unsupported mma types in $op")
+    }
+    let ds = parse_vec_operands(arg_at(args, 0u64, op)?)?
+    let as_ = parse_vec_operands(arg_at(args, 1u64, op)?)?
+    let bs = parse_vec_operands(arg_at(args, 2u64, op)?)?
+    let cs = parse_vec_operands(arg_at(args, 3u64, op)?)?
+    let need_a: u64 = if is_k16 { 4u64 } else { 2u64 }
+    let need_b: u64 = if is_k16 { 2u64 } else { 1u64 }
+    if ds.len() != 2u64 || as_.len() != need_a || bs.len() != need_b || cs.len() != 2u64 {
+        fail err_malformed("$op: unexpected operand lengths")
+    }
+    if is_k16 && env.use_nax_mma {
+        if 512u64 > ctx.mma_tg_halves { ctx.mma_tg_halves = 512u64 }
+        let a0 = read_val(mut ctx, env, as_[0u64], .U32)?
+        let a1 = read_val(mut ctx, env, as_[1u64], .U32)?
+        let a2 = read_val(mut ctx, env, as_[2u64], .U32)?
+        let a3 = read_val(mut ctx, env, as_[3u64], .U32)?
+        let b0 = read_val(mut ctx, env, bs[0u64], .U32)?
+        let b1 = read_val(mut ctx, env, bs[1u64], .U32)?
+        let c0 = read_val(mut ctx, env, cs[0u64], .U32)?
+        let c1 = read_val(mut ctx, env, cs[1u64], .U32)?
+        let out = "{ uint32_t _ma[4] = { $a0, $a1, $a2, $a3 }; uint32_t _mb[2] = { $b0, $b1 }; uint32_t _mc[2] = { $c0, $c1 }; ptx_mma_nax_16_f16<1, 1>(_mma_tg + _warp * _MMA_TG_STRIDE, _ma, _mb, _mc, _lane); "
+        out.push(write_val(mut ctx, ds[0u64], .U32, "_mc[0]")?)
+        out.push(" ")
+        out.push(write_val(mut ctx, ds[1u64], .U32, "_mc[1]")?)
+        out.push(" }")
+        return out
+    }
+    let td = ctx_next_tmp(mut ctx, "md")
+    let out = if is_k16 {
+        let a0 = read_val(mut ctx, env, as_[0u64], .U32)?
+        let a1 = read_val(mut ctx, env, as_[1u64], .U32)?
+        let a2 = read_val(mut ctx, env, as_[2u64], .U32)?
+        let a3 = read_val(mut ctx, env, as_[3u64], .U32)?
+        let b0 = read_val(mut ctx, env, bs[0u64], .U32)?
+        let b1 = read_val(mut ctx, env, bs[1u64], .U32)?
+        let c0 = read_val(mut ctx, env, cs[0u64], .U32)?
+        let c1 = read_val(mut ctx, env, cs[1u64], .U32)?
+        "uint2 $td = ptx_mma_m16n8k16_f16($a0, $a1, $a2, $a3, $b0, $b1, $c0, $c1, _lane); "
+    } else {
+        let a0 = read_val(mut ctx, env, as_[0u64], .U32)?
+        let a1 = read_val(mut ctx, env, as_[1u64], .U32)?
+        let b0 = read_val(mut ctx, env, bs[0u64], .U32)?
+        let c0 = read_val(mut ctx, env, cs[0u64], .U32)?
+        let c1 = read_val(mut ctx, env, cs[1u64], .U32)?
+        "uint2 $td = ptx_mma_m16n8k8_f16($a0, $a1, $b0, $c0, $c1, _lane); "
+    }
+    out.push(write_val(mut ctx, ds[0u64], .U32, "$td.x")?)
+    out.push(" ")
+    out.push(write_val(mut ctx, ds[1u64], .U32, "$td.y")?)
+    out
+}
+
+priv fn wrap_atom_fence(stmt: str, fence_scope: Option<str>, has_rel: bool, has_acq: bool) -> str {
+    let .Some(sc) = fence_scope else {
+        return stmt.clone()
+    }
+    let f = "metal::atomic_thread_fence(metal::mem_flags::mem_device | metal::mem_flags::mem_threadgroup | metal::mem_flags::mem_texture, metal::memory_order_seq_cst, metal::$sc);"
+    match (has_rel, has_acq) {
+        (true, true) => "$f $stmt $f"
+        (true, false) => "$f $stmt"
+        (false, true) => "$stmt $f"
+        (false, false) => stmt.clone()
+    }
+}
+
+priv fn atom_ptr_expr(is_shared: bool, sm_sp: str, aty: str, addr: str) -> str {
+    if is_shared {
+        "($sm_sp $aty*)(_smem + ($addr))"
+    } else {
+        "(device $aty*)(uintptr_t)($addr)"
+    }
+}
+
+priv fn lower_atom(mut ctx: EmitCtx, env: KernelEnv, base: str, mods: [str], args: [str], op: str) -> str fails { CubinError } {
+    let allow: [str; 17] = [
+        "global", "shared", "add", "min", "max", "and", "or", "xor", "exch",
+        "weak", "relaxed", "acquire", "release", "acq_rel", "cta", "gpu", "sys"
+    ]
+    check_mods_list(op, mods, true, allow)?
+    let is_red = base == "red"
+    let has_acq = has_mod(mods, "acquire") || has_mod(mods, "acq_rel")
+    let has_rel = has_mod(mods, "release") || has_mod(mods, "acq_rel")
+    let has_sem = has_acq || has_rel || has_mod(mods, "relaxed")
+    if is_red && has_acq {
+        fail err_unsup("unsupported acquire ordering on $op")
+    }
+    let scope: Option<str> = if has_mod(mods, "cta") {
+        .Some("thread_scope_threadgroup")
+    } else if has_mod(mods, "gpu") || has_mod(mods, "sys") {
+        .Some("thread_scope_device")
+    } else {
+        .None
+    }
+    if scope.is_some() && !has_sem {
+        fail err_unsup("unexpected scope without memory ordering in $op")
+    }
+    let fence_scope: Option<str> = if has_acq || has_rel {
+        let .Some(sc) = scope else {
+            fail err_unsup("missing .cta/.gpu/.sys scope in $op")
+        }
+        .Some(move sc)
+    } else {
+        .None
+    }
+    let (dst, addr_i, val_i): (Option<str>, u64, u64) = if is_red {
+        (.None, 0u64, 1u64)
+    } else {
+        (.Some(arg_at(args, 0u64, op)?), 1u64, 2u64)
+    }
+    let ty = last_ty(mods, op)?
+    let is_shared = has_mod(mods, "shared")
+    let addr_op = arg_at(args, addr_i, op)?
+    if !is_shared && is_const_sym_op(ctx, env, addr_op) {
+        fail err_unsup("$op on module-scope .const variable is not supported")
+    }
+    let addr_ty: ValTy = if is_shared { .U32 } else { .U64 }
+    let addr = parse_mem_addr(mut ctx, env, addr_op, addr_ty)?
+    let val = read_val(mut ctx, env, arg_at(args, val_i, op)?, ty)?
+    let sm_sp = if env.shared_in_device { "device" } else { "threadgroup" }
+
+    if has_mod(mods, "add") && ty == .F32 {
+        let helper = if is_shared && !env.shared_in_device { "ptx_atomic_add_f32_tg" } else { "ptx_atomic_add_f32_dev" }
+        let ptr = atom_ptr_expr(is_shared, sm_sp, "metal::atomic_uint", addr)
+        let call = "$helper($ptr, $val)"
+        let stmt = match dst {
+            .Some(d) => write_val(mut ctx, d, .F32, call)?
+            .None => "(void)$call;"
+        }
+        return wrap_atom_fence(stmt, fence_scope, has_rel, has_acq)
+    }
+    if has_mod(mods, "add") && (ty == .S64 || ty == .U64) && !is_shared {
+        let is_signed = ty == .S64
+        let call = "ptx_atomic_add64_dev(_objs, $addr, as_type<uint64_t>($val), _lane)"
+        let stmt = match dst {
+            .Some(d) => {
+                let ret = if is_signed { "as_type<int64_t>($call)" } else { move call }
+                write_val(mut ctx, d, ty, ret)?
+            }
+            .None => "(void)$call;"
+        }
+        return wrap_atom_fence(stmt, fence_scope, has_rel, has_acq)
+    }
+    if (has_mod(mods, "min") || has_mod(mods, "max")) && (ty == .S64 || ty == .U64) && !is_shared {
+        let is_signed = ty == .S64
+        let is_max = has_mod(mods, "max")
+        let need_ret = match dst {
+            .Some(d) => d != "_"
+            .None => false
+        }
+        let call = "ptx_atomic_minmax64_dev(_objs, $addr, as_type<uint64_t>($val), ${bool_msl(is_signed)}, ${bool_msl(is_max)}, ${bool_msl(need_ret)}, _lane)"
+        let stmt = match dst {
+            .Some(d) => {
+                let ret = if is_signed { "as_type<int64_t>($call)" } else { move call }
+                write_val(mut ctx, d, ty, ret)?
+            }
+            .None => "(void)$call;"
+        }
+        return wrap_atom_fence(stmt, fence_scope, has_rel, has_acq)
+    }
+    let fn_name = if has_mod(mods, "add") {
+        "atomic_fetch_add_explicit"
+    } else if has_mod(mods, "min") {
+        "atomic_fetch_min_explicit"
+    } else if has_mod(mods, "max") {
+        "atomic_fetch_max_explicit"
+    } else if has_mod(mods, "and") {
+        "atomic_fetch_and_explicit"
+    } else if has_mod(mods, "or") {
+        "atomic_fetch_or_explicit"
+    } else if has_mod(mods, "xor") {
+        "atomic_fetch_xor_explicit"
+    } else if has_mod(mods, "exch") {
+        "atomic_exchange_explicit"
+    } else {
+        fail err_unsup("unsupported atomic op $op")
+    }
+    let aty = match ty {
+        .U32 => "metal::atomic_uint"
+        .S32 => "metal::atomic_int"
+        _ => fail err_unsup("unsupported atomic type in $op")
+    }
+    let ptr = atom_ptr_expr(is_shared, sm_sp, aty, addr)
+    let call = "metal::$fn_name($ptr, $val, metal::memory_order_relaxed)"
+    let stmt = match dst {
+        .Some(d) => write_val(mut ctx, d, ty, call)?
+        .None => "(void)$call;"
+    }
+    wrap_atom_fence(stmt, fence_scope, has_rel, has_acq)
+}
+
+priv fn lower_tex(mut ctx: EmitCtx, env: KernelEnv, mods: [str], args: [str], op: str) -> str fails { CubinError } {
+    let allow: [str; 9] = ["2d", "v4", "level", "base", "zero", "f32", "f16", "u32", "s32"]
+    check_mods_list(op, mods, false, allow)?
+    let is_level = has_mod(mods, "level")
+    let is_base = has_mod(mods, "base")
+    if !has_mod(mods, "2d") || !has_mod(mods, "v4") {
+        fail err_unsup("unsupported tex form $op")
+    }
+    let raw_tys: Vec<str> = []
+    for m in mods {
+        if val_ty_from_ptx(m).is_some() { raw_tys.push(m.clone()) }
+    }
+    if raw_tys.len() != 2u64 || (raw_tys[0u64] != "f32" && raw_tys[0u64] != "f16" && raw_tys[0u64] != "u32") {
+        fail err_unsup("unsupported tex types in $op")
+    }
+    let ds = parse_vec_operands(arg_at(args, 0u64, op)?)?
+    let (handle_op, coord_op) = split_tex_bracket(arg_at(args, 1u64, op)?)?
+    let coords = parse_vec_operands(coord_op)?
+    if ds.len() != 4u64 || coords.len() != 2u64 {
+        fail err_malformed("$op: expected 4 destinations and 2 coordinates")
+    }
+    let h = read_val(mut ctx, env, handle_op, .U64)?
+    let is_s32_coord = raw_tys[1u64] == "s32"
+    let is_u32_dst = raw_tys[0u64] == "u32"
+    let vec_ty = if is_u32_dst { "uint4" } else { "float4" }
+    let fn_level = if is_u32_dst { "ptx_tex_level_u32_2d" } else { "ptx_tex_level_2d" }
+    let fn_base = if is_u32_dst { "ptx_tex_base_u32_2d" } else { "ptx_tex_base_2d" }
+    let tv = ctx_next_tmp(mut ctx, "tx")
+    let out = if is_level && !is_s32_coord {
+        if args.len() != 3u64 {
+            fail err_unsup("$op: unsupported extra tex.level operands (${args.len()})")
+        }
+        let u = read_val(mut ctx, env, coords[0u64], .F32)?
+        let v = read_val(mut ctx, env, coords[1u64], .F32)?
+        let lod = read_val(mut ctx, env, arg_at(args, 2u64, op)?, .F32)?
+        "$vec_ty $tv = $fn_level(_objs, $h, $u, $v, $lod); "
+    } else if is_base && is_s32_coord {
+        let x = read_val(mut ctx, env, coords[0u64], .S32)?
+        let y = read_val(mut ctx, env, coords[1u64], .S32)?
+        if args.len() == 3u64 {
+            let offs = parse_vec_operands(arg_at(args, 2u64, op)?)?
+            if offs.len() != 2u64 {
+                fail err_malformed("$op: expected 2D integer offset")
+            }
+            let ox = read_val(mut ctx, env, offs[0u64], .S32)?
+            let oy = read_val(mut ctx, env, offs[1u64], .S32)?
+            x = "(($x) + ($ox))"
+            y = "(($y) + ($oy))"
+        } else if args.len() != 2u64 {
+            fail err_unsup("$op: unsupported extra tex.base operands (${args.len()})")
+        }
+        "$vec_ty $tv = $fn_base(_objs, $h, $x, $y); "
+    } else if !is_s32_coord {
+        if args.len() != 2u64 {
+            fail err_unsup("$op: unsupported extra tex operands (${args.len()})")
+        }
+        let u = read_val(mut ctx, env, coords[0u64], .F32)?
+        let v = read_val(mut ctx, env, coords[1u64], .F32)?
+        "$vec_ty $tv = $fn_level(_objs, $h, $u, $v, 0.0f); "
+    } else {
+        fail err_unsup("unsupported tex modifier combo $op")
+    }
+    let is_f16_dst = raw_tys[0u64] == "f16"
+    let comps: [str; 4] = ["x", "y", "z", "w"]
+    for k in 0u64..4u64 {
+        let c = comps[k]
+        if is_u32_dst {
+            out.push(write_val(mut ctx, ds[k], .U32, "$tv.$c")?)
+        } else if is_f16_dst {
+            out.push(write_val(mut ctx, ds[k], .F16, "half($tv.$c)")?)
+        } else {
+            out.push(write_val(mut ctx, ds[k], .F32, "$tv.$c")?)
+        }
+        out.push(" ")
+    }
+    out
+}
+
+priv fn lower_tld4(mut ctx: EmitCtx, env: KernelEnv, mods: [str], args: [str], op: str) -> str fails { CubinError } {
+    let allow: [str; 8] = ["2d", "v4", "r", "g", "b", "a", "f32", "f16"]
+    check_mods_list(op, mods, false, allow)?
+    if !has_mod(mods, "2d") || !has_mod(mods, "v4") {
+        fail err_unsup("unsupported tld4 form $op")
+    }
+    if args.len() != 2u64 {
+        fail err_unsup("$op: unsupported extra tld4 operands (${args.len()})")
+    }
+    let comp: u32 = if has_mod(mods, "r") {
+        0u32
+    } else if has_mod(mods, "g") {
+        1u32
+    } else if has_mod(mods, "b") {
+        2u32
+    } else if has_mod(mods, "a") {
+        3u32
+    } else {
+        fail err_malformed("missing component in $op")
+    }
+    let ds = parse_vec_operands(arg_at(args, 0u64, op)?)?
+    let (handle_op, coord_op) = split_tex_bracket(arg_at(args, 1u64, op)?)?
+    let coords = parse_vec_operands(coord_op)?
+    if ds.len() != 4u64 || coords.len() != 2u64 {
+        fail err_malformed("$op: expected 4 destinations and 2 coordinates")
+    }
+    let h = read_val(mut ctx, env, handle_op, .U64)?
+    let u = read_val(mut ctx, env, coords[0u64], .F32)?
+    let v = read_val(mut ctx, env, coords[1u64], .F32)?
+    let tv = ctx_next_tmp(mut ctx, "tg")
+    let is_f16_dst = has_mod(mods, "f16")
+    let out = "float4 $tv = ptx_tld4_2d(_objs, $h, $u, $v, ${comp}u); "
+    let comps: [str; 4] = ["x", "y", "z", "w"]
+    for k in 0u64..4u64 {
+        let c = comps[k]
+        if is_f16_dst {
+            out.push(write_val(mut ctx, ds[k], .F16, "half($tv.$c)")?)
+        } else {
+            out.push(write_val(mut ctx, ds[k], .F32, "$tv.$c")?)
+        }
+        out.push(" ")
+    }
+    out
+}
+
+priv fn lower_suld(mut ctx: EmitCtx, env: KernelEnv, mods: [str], args: [str], op: str) -> str fails { CubinError } {
+    let allow: [str; 8] = ["b", "p", "2d", "v4", "b32", "f32", "zero", "clamp"]
+    check_mods_list(op, mods, false, allow)?
+    let is_byte = has_mod(mods, "b")
+    let is_fmt = has_mod(mods, "p")
+    if !has_mod(mods, "2d") || !has_mod(mods, "v4")
+        || (is_byte == is_fmt)
+        || (is_byte && !has_mod(mods, "b32"))
+        || (is_fmt && !has_mod(mods, "f32"))
+    {
+        fail err_unsup("unsupported suld form $op")
+    }
+    let ds = parse_vec_operands(arg_at(args, 0u64, op)?)?
+    let (handle_op, coord_op) = split_tex_bracket(arg_at(args, 1u64, op)?)?
+    let coords = parse_vec_operands(coord_op)?
+    if ds.len() != 4u64 || coords.len() != 2u64 {
+        fail err_malformed("$op: expected 4 destinations and 2 coordinates")
+    }
+    let h = read_val(mut ctx, env, handle_op, .U64)?
+    let bx = read_val(mut ctx, env, coords[0u64], .S32)?
+    let y = read_val(mut ctx, env, coords[1u64], .S32)?
+    let tv = ctx_next_tmp(mut ctx, "sl")
+    let px = if is_byte { "(($bx) >> 4)" } else { move bx }
+    let clamp = has_mod(mods, "clamp")
+    let out = "float4 $tv = ptx_suld_2d(_objs, $h, $px, $y, ${bool_msl(clamp)}); "
+    let comps: [str; 4] = ["x", "y", "z", "w"]
+    for k in 0u64..4u64 {
+        out.push(write_val(mut ctx, ds[k], .F32, "$tv.${comps[k]}")?)
+        out.push(" ")
+    }
+    out
+}
+
+priv fn emit_sust_call(call: str, is_trap: bool, kernel_uses_func_exit: bool) -> str {
+    if is_trap {
+        let trap = if kernel_uses_func_exit { "_exited = true; return;" } else { "return;" }
+        "if (!$call) { $trap }"
+    } else {
+        "(void)$call;"
+    }
+}
+
+priv fn lower_sust(mut ctx: EmitCtx, env: KernelEnv, mods: [str], args: [str], op: str) -> str fails { CubinError } {
+    let allow: [str; 17] = [
+        "b", "p", "2d", "v2", "v4", "b8", "b16", "b32", "f32", "zero", "clamp",
+        "trap", "wb", "cg", "cs", "wt", "weak"
+    ]
+    check_mods_list(op, mods, false, allow)?
+    if !has_mod(mods, "2d") {
+        fail err_unsup("unsupported sust form $op")
+    }
+    let clamp = has_mod(mods, "clamp")
+    let zero = has_mod(mods, "zero")
+    let has_trap = has_mod(mods, "trap")
+    let mode_cnt: u32 = (if clamp { 1u32 } else { 0u32 })
+        + (if zero { 1u32 } else { 0u32 })
+        + (if has_trap { 1u32 } else { 0u32 })
+    if mode_cnt > 1u32 {
+        fail err_malformed("conflicting sust boundary modes in $op")
+    }
+    let is_trap = has_trap || (!clamp && !zero)
+    let vec_n: u64 = if has_mod(mods, "v4") {
+        4u64
+    } else if has_mod(mods, "v2") {
+        2u64
+    } else {
+        1u64
+    }
+    let is_byte = has_mod(mods, "b")
+    let is_b8 = has_mod(mods, "b8")
+    let is_b16 = has_mod(mods, "b16")
+    let (handle_op, coord_op) = split_tex_bracket(arg_at(args, 0u64, op)?)?
+    let coords = parse_vec_operands(coord_op)?
+    if coords.len() != 2u64 {
+        fail err_malformed("$op: expected 2 coordinates")
+    }
+    let val_op = arg_at(args, 1u64, op)?.trim()
+    let vs: Vec<str> = if val_op.starts_with("{") { parse_vec_operands(val_op)? } else { [val_op] }
+    if vs.len() < vec_n {
+        fail err_malformed("$op: expected $vec_n values, got ${vs.len()}")
+    }
+    let h = read_val(mut ctx, env, handle_op, .U64)?
+    let x = read_val(mut ctx, env, coords[0u64], .S32)?
+    let y = read_val(mut ctx, env, coords[1u64], .S32)?
+    let fe = env.kernel_uses_func_exit
+    if is_byte && vec_n == 1u64 && !is_b8 && !is_b16 {
+        if clamp {
+            fail err_unsup("unsupported sust.b.2d.b32.clamp form $op")
+        }
+        let bits = read_val(mut ctx, env, vs[0u64], .U32)?
+        return emit_sust_call("ptx_sust_b32_2d(_objs, $h, $x, $y, $bits)", is_trap, fe)
+    }
+    let comps: Vec<str> = ["0.0f", "0.0f", "0.0f", "0.0f"]
+    let px = if is_b16 {
+        for k in 0u64..vec_n {
+            let hv = read_val(mut ctx, env, vs[k], .F16)?
+            comps[k] = "float($hv)"
+        }
+        if is_byte {
+            if vec_n == 4u64 { "(($x) >> 3)" } else if vec_n == 2u64 { "(($x) >> 2)" } else { "(($x) >> 1)" }
+        } else {
+            move x
+        }
+    } else if is_b8 {
+        for k in 0u64..vec_n {
+            let bv = read_val(mut ctx, env, vs[k], .U8)?
+            comps[k] = "(float($bv) * (1.0f / 255.0f))"
+        }
+        if is_byte {
+            if vec_n == 4u64 { "(($x) >> 2)" } else if vec_n == 2u64 { "(($x) >> 1)" } else { move x }
+        } else {
+            move x
+        }
+    } else {
+        for k in 0u64..vec_n {
+            comps[k] = read_val(mut ctx, env, vs[k], .F32)?
+        }
+        if is_byte {
+            if vec_n == 4u64 { "(($x) >> 4)" } else if vec_n == 2u64 { "(($x) >> 3)" } else { "(($x) >> 2)" }
+        } else {
+            move x
+        }
+    }
+    let call = "ptx_sust_2d(_objs, $h, $px, $y, float4(${comps[0u64]}, ${comps[1u64]}, ${comps[2u64]}, ${comps[3u64]}), ${bool_msl(clamp)})"
+    emit_sust_call(call, is_trap, fe)
+}
