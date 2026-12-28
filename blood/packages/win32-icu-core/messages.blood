@@ -341,13 +341,13 @@ priv fn build_msg_plan(text: [u16]) -> Result<MsgPlan, i32> {
     }
 }
 
-priv fn msg_guest_text(ptr: u64, len: i32) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn msg_guest_text(ptr: u64, len: i32) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return .Err(U_ILLEGAL_ARGUMENT_ERROR) }
     if len > MAX_DATES_UNITS { return .Err(U_INDEX_OUTOFBOUNDS_ERROR) }
     dates_input(ptr, len)
 }
 
-priv fn msg_validate_args(args: MsgGuestArgs, count: u64) -> Result<(), i32> needs { IcuCoreHost } {
+priv fn msg_validate_args(args: MsgGuestArgs, count: u64) -> Result<(), i32> needs { IcuCoreHost, win32_rt_base.GuestIo } {
     if count == 0u64 { return .Ok(()) }
     if count <= args.limit && text_span(args.base, count, 8u64, false) {
         .Ok(())
@@ -356,11 +356,11 @@ priv fn msg_validate_args(args: MsgGuestArgs, count: u64) -> Result<(), i32> nee
     }
 }
 
-priv fn msg_read_arg_u64(args: MsgGuestArgs, slot: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn msg_read_arg_u64(args: MsgGuestArgs, slot: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_rd_u64(wrap_add64(args.base, slot * 8u64)) ?? 0u64
 }
 
-priv fn msg_read_arg_u32(args: MsgGuestArgs, slot: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn msg_read_arg_u32(args: MsgGuestArgs, slot: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_rd_u32(wrap_add64(args.base, slot * 8u64)) ?? 0u32
 }
 
@@ -477,7 +477,7 @@ priv fn msg_format_date_full(date_native: u64, bits: u64) -> Result<Vec<u16>, i3
     .Err(U_INTERNAL_PROGRAM_ERROR)
 }
 
-priv fn msg_open_native(pat: [u16], has_loc: bool, loc: [u8], parse_error: u64, err: i32) -> HostOpenWithErr needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn msg_open_native(pat: [u16], has_loc: bool, loc: [u8], parse_error: u64, err: i32) -> HostOpenWithErr needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if parse_error != 0u64 && !check_optional_output(parse_error, PARSE_ERROR_BYTES) {
         return HostOpenWithErr { available: true, status: U_ILLEGAL_ARGUMENT_ERROR, handle: 0u64, parse_err: [] }
     }
@@ -499,7 +499,7 @@ priv fn push_u64_u16(mut out: Vec<u16>, val: u64) {
     for i in 0u64..s.len() { out.push(s.byte(i).to_u16()) }
 }
 
-priv fn msg_read_values(args: MsgGuestArgs, slots: [u8]) -> Result<Vec<HostMsgArg>, i32> needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn msg_read_values(args: MsgGuestArgs, slots: [u8]) -> Result<Vec<HostMsgArg>, i32> needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if msg_validate_args(args, slots.len()) is .Err(e) { return .Err(e) }
     let out: Vec<HostMsgArg> = Vec.with_capacity(slots.len())
     let remaining = MAX_DATES_UNITS.to_u64()
@@ -531,7 +531,7 @@ priv fn msg_read_values(args: MsgGuestArgs, slots: [u8]) -> Result<Vec<HostMsgAr
     .Ok(move out)
 }
 
-priv fn msg_format_core(fmt_native: u64, plan: MsgPlan, pat_text: [u16], has_loc: bool, loc: [u8], has_zone: bool, zone: [u16], result: u64, cap: i32, args: MsgGuestArgs, err: i32) -> HostU16s needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn msg_format_core(fmt_native: u64, plan: MsgPlan, pat_text: [u16], has_loc: bool, loc: [u8], has_zone: bool, zone: [u16], result: u64, cap: i32, args: MsgGuestArgs, err: i32) -> HostU16s needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if !IcuCoreHost.has_symbol("umsg_vformat") {
         return HostU16s { available: true, found: false, status: U_UNSUPPORTED_ERROR, len: -1i32, data: [] }
     }
@@ -892,7 +892,7 @@ priv fn msg_parse_values(plan: MsgPlan, pat_text: [u16], has_loc: bool, loc: [u8
     .Ok(move values)
 }
 
-priv fn msg_parsed_writable(v: MsgParsed, dst: u64) -> bool needs { IcuCoreHost } {
+priv fn msg_parsed_writable(v: MsgParsed, dst: u64) -> bool needs { IcuCoreHost, win32_rt_base.GuestIo } {
     let bytes = if v.kind == PARSED_LONG {
         4u64
     } else if v.kind == PARSED_INT64 || v.kind == PARSED_DOUBLE {
@@ -903,7 +903,7 @@ priv fn msg_parsed_writable(v: MsgParsed, dst: u64) -> bool needs { IcuCoreHost 
     text_span(dst, bytes, 1u64, true)
 }
 
-priv fn msg_parsed_write(v: MsgParsed, dst: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn msg_parsed_write(v: MsgParsed, dst: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if v.kind == PARSED_LONG {
         guest_wr_i32(dst, v.long_val)
     } else if v.kind == PARSED_INT64 {
@@ -918,7 +918,7 @@ priv fn msg_parsed_write(v: MsgParsed, dst: u64) needs { port_guest_mem.GuestMem
     }
 }
 
-priv fn msg_parse_core(plan: MsgPlan, pat_text: [u16], has_loc: bool, loc: [u8], has_zone: bool, zone: [u16], source_ptr: u64, length: i32, has_count: bool, count_ptr: u64, args: MsgGuestArgs) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn msg_parse_core(plan: MsgPlan, pat_text: [u16], has_loc: bool, loc: [u8], has_zone: bool, zone: [u16], source_ptr: u64, length: i32, has_count: bool, count_ptr: u64, args: MsgGuestArgs) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if has_count && !text_span(count_ptr, 1u64, 4u64, true) {
         return U_ILLEGAL_ARGUMENT_ERROR
     }
@@ -947,7 +947,7 @@ priv fn msg_parse_core(plan: MsgPlan, pat_text: [u16], has_loc: bool, loc: [u8],
     U_ZERO_ERROR
 }
 
-priv fn msg_apply_op(is_parse: bool, fmt_native: u64, pat: [u16], has_loc: bool, loc: [u8], has_zone: bool, zone: [u16], text_ptr: u64, text_len: i32, has_count: bool, count_ptr: u64, args: MsgGuestArgs, err: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn msg_apply_op(is_parse: bool, fmt_native: u64, pat: [u16], has_loc: bool, loc: [u8], has_zone: bool, zone: [u16], text_ptr: u64, text_len: i32, has_count: bool, count_ptr: u64, args: MsgGuestArgs, err: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let plan = match build_msg_plan(pat) {
         .Ok(p) => move p
         .Err(e) => {
@@ -973,7 +973,7 @@ priv fn msg_apply_op(is_parse: bool, fmt_native: u64, pat: [u16], has_loc: bool,
     r.len
 }
 
-priv fn msg_for_handle(is_parse: bool, fmt: u64, text_ptr: u64, text_len: i32, has_count: bool, count_ptr: u64, args: MsgGuestArgs, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn msg_for_handle(is_parse: bool, fmt: u64, text_ptr: u64, text_len: i32, has_count: bool, count_ptr: u64, args: MsgGuestArgs, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return -1i32 }
     if !IcuCoreHost.has_symbol("umsg_toPattern") {
@@ -997,7 +997,7 @@ priv fn msg_for_handle(is_parse: bool, fmt: u64, text_ptr: u64, text_len: i32, h
     msg_apply_op(is_parse, native, info.pattern, info.has_locale, info.locale, info.has_zone, info.zone, text_ptr, text_len, has_count, count_ptr, args, err, status)
 }
 
-priv fn msg_for_pattern(st: IcuCoreState, is_parse: bool, locale: u64, pattern: u64, pat_len: i32, parse_error: u64, text_ptr: u64, text_len: i32, args: MsgGuestArgs, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn msg_for_pattern(st: IcuCoreState, is_parse: bool, locale: u64, pattern: u64, pat_len: i32, parse_error: u64, text_ptr: u64, text_len: i32, args: MsgGuestArgs, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return -1i32 }
     let pat = match msg_guest_text(pattern, pat_len) {
@@ -1035,7 +1035,7 @@ priv fn msg_for_pattern(st: IcuCoreState, is_parse: bool, locale: u64, pattern: 
 // 12 exported entry points (6 varargs + 6 explicit va_list)
 // ---------------------------------------------------------------------------
 
-priv fn u_format_message_varargs(st: IcuCoreState, a: Win64Args, with_err: bool, is_parse: bool) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn u_format_message_varargs(st: IcuCoreState, a: Win64Args, with_err: bool, is_parse: bool) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let fixed = if with_err { 7u64 } else { 6u64 }
     let locale = a.arg(0u64)
     let pattern = a.arg(1u64)
@@ -1048,36 +1048,36 @@ priv fn u_format_message_varargs(st: IcuCoreState, a: Win64Args, with_err: bool,
     msg_for_pattern(st, is_parse, locale, pattern, pat_len, parse_err, text, size, va, status)
 }
 
-priv fn umsg_format_varargs(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn umsg_format_varargs(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let va = msg_varargs_from_frame(a, 4u64)
     msg_for_handle(false, a.arg(0u64), a.arg(1u64), a.i32_at(2u64), false, 0u64, va, a.arg(3u64))
 }
 
-priv fn umsg_parse_varargs(a: Win64Args) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn umsg_parse_varargs(a: Win64Args) needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let va = msg_varargs_from_frame(a, 5u64)
     let _ = msg_for_handle(true, a.arg(0u64), a.arg(1u64), a.i32_at(2u64), true, a.arg(3u64), va, a.arg(4u64))
 }
 
-priv fn u_vformat_message_impl(st: IcuCoreState, locale: u64, pat: u64, pat_len: i32, res: u64, cap: i32, ap: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn u_vformat_message_impl(st: IcuCoreState, locale: u64, pat: u64, pat_len: i32, res: u64, cap: i32, ap: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     msg_for_pattern(st, false, locale, pat, pat_len, 0u64, res, cap, msg_explicit_args(ap), status)
 }
 
-priv fn u_vformat_message_err_impl(st: IcuCoreState, locale: u64, pat: u64, pat_len: i32, res: u64, cap: i32, parse_err: u64, ap: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn u_vformat_message_err_impl(st: IcuCoreState, locale: u64, pat: u64, pat_len: i32, res: u64, cap: i32, parse_err: u64, ap: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     msg_for_pattern(st, false, locale, pat, pat_len, parse_err, res, cap, msg_explicit_args(ap), status)
 }
 
-priv fn u_vparse_message_impl(st: IcuCoreState, locale: u64, pat: u64, pat_len: i32, src: u64, len: i32, ap: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn u_vparse_message_impl(st: IcuCoreState, locale: u64, pat: u64, pat_len: i32, src: u64, len: i32, ap: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let _ = msg_for_pattern(st, true, locale, pat, pat_len, 0u64, src, len, msg_explicit_args(ap), status)
 }
 
-priv fn u_vparse_message_err_impl(st: IcuCoreState, locale: u64, pat: u64, pat_len: i32, src: u64, len: i32, ap: u64, parse_err: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn u_vparse_message_err_impl(st: IcuCoreState, locale: u64, pat: u64, pat_len: i32, src: u64, len: i32, ap: u64, parse_err: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let _ = msg_for_pattern(st, true, locale, pat, pat_len, parse_err, src, len, msg_explicit_args(ap), status)
 }
 
-priv fn umsg_vformat_impl(fmt: u64, res: u64, cap: i32, ap: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn umsg_vformat_impl(fmt: u64, res: u64, cap: i32, ap: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     msg_for_handle(false, fmt, res, cap, false, 0u64, msg_explicit_args(ap), status)
 }
 
-priv fn umsg_vparse_impl(fmt: u64, src: u64, len: i32, count: u64, ap: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn umsg_vparse_impl(fmt: u64, src: u64, len: i32, count: u64, ap: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let _ = msg_for_handle(true, fmt, src, len, true, count, msg_explicit_args(ap), status)
 }

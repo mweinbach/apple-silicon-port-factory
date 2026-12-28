@@ -32,26 +32,26 @@ priv fn t_free(va: u64) needs { port_guest_mem.GuestMemSys } {
     let _ = (try port_guest_mem.vm_free(va, TBUF_LEN)).is_ok()
 }
 
-priv fn t_wr_wide_z(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+priv fn t_wr_wide_z(va: u64, s: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = win32_rt_base.utf8_to_utf16le_z(s)
     let _ = guest_write_slice(va, raw.view_of())
 }
 
-priv fn t_wr_ansi_z(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+priv fn t_wr_ansi_z(va: u64, s: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = std.bytes.of_str(s)
     if !raw.is_empty() { let _ = guest_write_slice(va, raw.view_of()) }
     let _ = guest_wr_u8(va + raw.len(), 0u8)
 }
 
-priv fn t_rd_wide_z(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+priv fn t_rd_wide_z(va: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     read_wide_z_opt(va, 4096u64) ?? ""
 }
 
-priv fn t_rd_ansi_z(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+priv fn t_rd_ansi_z(va: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     read_ansi_z_opt(va, 4096u64) ?? ""
 }
 
-priv fn t_wr_guid(va: u64, g: [u8; 16]) needs { port_guest_mem.GuestMemSys } {
+priv fn t_wr_guid(va: u64, g: [u8; 16]) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     assert write_guest_guid(va, g)
 }
 
@@ -61,7 +61,7 @@ priv fn t_a2(a0: u64, a1: u64) -> Win64Args { Win64Args.from_regs(a0, a1, 0u64, 
 priv fn t_a3(a0: u64, a1: u64, a2: u64) -> Win64Args { Win64Args.from_regs(a0, a1, a2, 0u64, 0u64) }
 priv fn t_a4(a0: u64, a1: u64, a2: u64, a3: u64) -> Win64Args { Win64Args.from_regs(a0, a1, a2, a3, 0u64) }
 
-priv fn t_args(stk: u64, xs: [u64]) -> Win64Args needs { port_guest_mem.GuestMemSys } {
+priv fn t_args(stk: u64, xs: [u64]) -> Win64Args needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let a0 = if xs.len() > 0u64 { xs[0u64] } else { 0u64 }
     let a1 = if xs.len() > 1u64 { xs[1u64] } else { 0u64 }
     let a2 = if xs.len() > 2u64 { xs[2u64] } else { 0u64 }
@@ -107,7 +107,7 @@ priv fn t_com(
     obj: u64,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     let vt = guest_rd_u64(obj) ?? 0u64
     assert vt != 0u64
     let fn_va = guest_rd_u64(vt + slot * 8u64) ?? 0u64
@@ -121,7 +121,7 @@ priv fn t_com_unavail(
     obj: u64,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     provide { DotnetAuxHost.Unavailable } {
         t_com(mut st, obj, slot, a)
     }
@@ -329,7 +329,7 @@ test "catalog parity registration aliases forwarders and destroy" {
 // ---------------------------------------------------------------------------
 
 test "fail closed under unavailable host" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let mem = t_alloc()
         let stk = mem + 0x8000u64
         let .Ok(st) = try new() else { assert false; return }
@@ -396,7 +396,7 @@ test "fail closed under unavailable host" {
 // ---------------------------------------------------------------------------
 
 test "diasymreader com factory symwriter docwriter pdbwriter" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let mem = t_alloc()
         let stk = mem + 0x8000u64
         let .Ok(st) = try new() else { assert false; return }
@@ -512,7 +512,7 @@ test "diasymreader com factory symwriter docwriter pdbwriter" {
 // ---------------------------------------------------------------------------
 
 test "fusion paths assembly name properties compare and enum" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let mem = t_alloc()
         let stk = mem + 0x8000u64
         let .Ok(st) = try new() else { assert false; return }
@@ -652,7 +652,7 @@ test "fusion paths assembly name properties compare and enum" {
 // ---------------------------------------------------------------------------
 
 test "pwrshplugin lifecycle cascading shutdown and clr version" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let mem = t_alloc()
         let stk = mem + 0x8000u64
         let .Ok(st) = try new() else { assert false; return }

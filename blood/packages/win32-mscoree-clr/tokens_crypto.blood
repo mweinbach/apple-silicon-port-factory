@@ -261,7 +261,7 @@ pub fn encode_rsa_public_der(rsa: ParsedCapiRsa) -> Vec<u8> {
 pub fn read_local_path(
     addr: u64,
     wide: bool,
-) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     if addr == 0u64 { return .Err(HR_POINTER) }
     let units: Vec<u16> = if wide {
         let .Some(u) = read_terminated_wide_units(addr, 32768u64) else {
@@ -292,7 +292,7 @@ pub fn read_local_path(
 /// Read a local assembly image (up to `MAX_SN_IMAGE` = 64 MiB) via `MscoreeClrHost`.
 pub fn read_local_image(
     name_va: u64,
-) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     let path = match read_local_path(name_va, true) {
         .Ok(p) => move p
         .Err(hr) => return .Err(hr)
@@ -307,7 +307,7 @@ pub fn read_local_image(
 }
 
 /// Validate a `(out_ptr_va: u64, out_len_va: u64)` pair (8B + 4B, writable, non-overlapping).
-pub fn check_output_pair(ptr_va: u64, len_va: u64) -> i32 needs { MscoreeClrHost } {
+pub fn check_output_pair(ptr_va: u64, len_va: u64) -> i32 needs { MscoreeClrHost, win32_rt_base.GuestIo } {
     if !writable_u64(ptr_va) || !writable_u32(len_va) { return HR_POINTER }
     if checked_add64(ptr_va, 8u64).is_none() || checked_add64(len_va, 4u64).is_none() {
         return HR_POINTER
@@ -325,7 +325,7 @@ pub fn publish_sn_buffer(
     ptr_va: u64,
     len_va: u64,
     data: [u8],
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     let va = match MscoreeClrHost.alloc_strong_name_buffer(data) {
         .Some(h_va) => h_va
         .None => {

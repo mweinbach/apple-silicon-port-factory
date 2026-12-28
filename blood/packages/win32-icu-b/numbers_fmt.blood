@@ -114,7 +114,7 @@ priv fn num_finish_open(mut state: IcuBState, kind: u8, obj: u64, err: i32) -> (
     (obj, err)
 }
 
-priv fn num_open_simple(mut state: IcuBState, kind: u8, sym: str, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn num_open_simple(mut state: IcuBState, kind: u8, sym: str, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return 0u64 }
     if !IcuBHost.icu_has(num_kind_close_sym(kind)) || !IcuBHost.icu_has(sym) {
@@ -128,7 +128,7 @@ priv fn num_open_simple(mut state: IcuBState, kind: u8, sym: str, status: u64) -
     h
 }
 
-priv fn num_result_view(mut state: IcuBState, result: u64, kind: u8, sym: str, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn num_result_view(mut state: IcuBState, result: u64, kind: u8, sym: str, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return 0u64 }
     if !num_check(state, result, kind) {
@@ -145,7 +145,7 @@ priv fn num_result_view(mut state: IcuBState, result: u64, kind: u8, sym: str, s
     if ok { val } else { 0u64 }
 }
 
-priv fn num_decimal_output(mut state: IcuBState, result: u64, kind: u8, sym: str, dest: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn num_decimal_output(mut state: IcuBState, result: u64, kind: u8, sym: str, dest: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return 0i32 }
     if !num_check(state, result, kind) || !check_output(dest, cap, 1u64) {
@@ -161,7 +161,7 @@ priv fn num_decimal_output(mut state: IcuBState, result: u64, kind: u8, sym: str
     if ok { low_i32(ret) } else { 0i32 }
 }
 
-priv fn num_decimal_len(value: u64, len: i32) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn num_decimal_len(value: u64, len: i32) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     if value == 0u64 { return .Err(U_ILLEGAL_ARGUMENT_ERROR) }
     match checked_text_len(value, len, 1u64) {
         .Ok(n) => .Ok(n.to_i32())
@@ -169,7 +169,7 @@ priv fn num_decimal_len(value: u64, len: i32) -> Result<i32, i32> needs { port_g
     }
 }
 
-priv fn num_stage_wide_nonnull(mut state: IcuBState, text: u64, length: i32) -> Result<(u64, i32, bool), i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn num_stage_wide_nonnull(mut state: IcuBState, text: u64, length: i32) -> Result<(u64, i32, bool), i32> needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let s = match stage_u16_nul_wide(mut state, text, length) {
         .Ok(v) => v
         .Err(e) => return .Err(e)
@@ -191,7 +191,7 @@ priv fn num_free_staged(mut state: IcuBState, va: u64, owned: bool) needs { port
 // ufieldpositer_* (3)
 // ---------------------------------------------------------------------------
 
-priv fn ufieldpositer_open(mut state: IcuBState, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ufieldpositer_open(mut state: IcuBState, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     num_open_simple(mut state, NUM_KIND_FIELDS, "ufieldpositer_open", status)
 }
 
@@ -199,7 +199,7 @@ priv fn ufieldpositer_close(mut state: IcuBState, iter: u64) needs { IcuBHost } 
     num_close(mut state, iter, NUM_KIND_FIELDS)
 }
 
-priv fn ufieldpositer_next(mut state: IcuBState, iter: u64, begin: u64, end: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ufieldpositer_next(mut state: IcuBState, iter: u64, begin: u64, end: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     if iter == 0u64
         || !check_opt_out(begin, 4u64)
         || !check_opt_out(end, 4u64)
@@ -224,7 +224,7 @@ priv fn ufieldpositer_next(mut state: IcuBState, iter: u64, begin: u64, end: u64
 // ucfpos_* (10)
 // ---------------------------------------------------------------------------
 
-priv fn ucfpos_open(mut state: IcuBState, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ucfpos_open(mut state: IcuBState, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     num_open_simple(mut state, NUM_KIND_POSITION, "ucfpos_open", status)
 }
 
@@ -232,7 +232,7 @@ priv fn ucfpos_close(mut state: IcuBState, pos: u64) needs { IcuBHost } {
     num_close(mut state, pos, NUM_KIND_POSITION)
 }
 
-priv fn ucfpos_reset(mut state: IcuBState, pos: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ucfpos_reset(mut state: IcuBState, pos: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return }
     if !num_check(state, pos, NUM_KIND_POSITION) {
@@ -248,7 +248,7 @@ priv fn ucfpos_reset(mut state: IcuBState, pos: u64, status: u64) needs { port_g
     write_err(status, nerr)
 }
 
-priv fn ucfpos_constrain_category(mut state: IcuBState, pos: u64, category: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ucfpos_constrain_category(mut state: IcuBState, pos: u64, category: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return }
     if !num_check(state, pos, NUM_KIND_POSITION) {
@@ -262,7 +262,7 @@ priv fn ucfpos_constrain_category(mut state: IcuBState, pos: u64, category: i32,
     write_err(status, nerr)
 }
 
-priv fn ucfpos_constrain_field(mut state: IcuBState, pos: u64, category: i32, field: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ucfpos_constrain_field(mut state: IcuBState, pos: u64, category: i32, field: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return }
     if !num_check(state, pos, NUM_KIND_POSITION) {
@@ -277,7 +277,7 @@ priv fn ucfpos_constrain_field(mut state: IcuBState, pos: u64, category: i32, fi
     write_err(status, nerr)
 }
 
-priv fn ucfpos_get_category(mut state: IcuBState, pos: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ucfpos_get_category(mut state: IcuBState, pos: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return 0i32 }
     if !num_check(state, pos, NUM_KIND_POSITION) {
@@ -291,7 +291,7 @@ priv fn ucfpos_get_category(mut state: IcuBState, pos: u64, status: u64) -> i32 
     if ok { low_i32(ret) } else { 0i32 }
 }
 
-priv fn ucfpos_get_field(mut state: IcuBState, pos: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ucfpos_get_field(mut state: IcuBState, pos: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return 0i32 }
     if !num_check(state, pos, NUM_KIND_POSITION) {
@@ -305,7 +305,7 @@ priv fn ucfpos_get_field(mut state: IcuBState, pos: u64, status: u64) -> i32 nee
     if ok { low_i32(ret) } else { 0i32 }
 }
 
-priv fn ucfpos_matches_field(mut state: IcuBState, pos: u64, category: i32, field: i32, status: u64) -> i8 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ucfpos_matches_field(mut state: IcuBState, pos: u64, category: i32, field: i32, status: u64) -> i8 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return 0i8 }
     if !num_check(state, pos, NUM_KIND_POSITION) {
@@ -321,7 +321,7 @@ priv fn ucfpos_matches_field(mut state: IcuBState, pos: u64, category: i32, fiel
     if ok { low_i8(ret) } else { 0i8 }
 }
 
-priv fn ucfpos_get_indexes(mut state: IcuBState, pos: u64, start: u64, limit: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ucfpos_get_indexes(mut state: IcuBState, pos: u64, start: u64, limit: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return }
     if !num_check(state, pos, NUM_KIND_POSITION) || !check_opt_out(start, 4u64) || !check_opt_out(limit, 4u64) {
@@ -346,7 +346,7 @@ priv fn ucfpos_get_indexes(mut state: IcuBState, pos: u64, start: u64, limit: u6
     write_err(status, nerr)
 }
 
-priv fn ucfpos_get_int64_iteration_context(mut state: IcuBState, pos: u64, status: u64) -> i64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ucfpos_get_int64_iteration_context(mut state: IcuBState, pos: u64, status: u64) -> i64 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return 0i64 }
     if !num_check(state, pos, NUM_KIND_POSITION) {
@@ -360,7 +360,7 @@ priv fn ucfpos_get_int64_iteration_context(mut state: IcuBState, pos: u64, statu
     if ok { low_i64(ret) } else { 0i64 }
 }
 
-priv fn ucfpos_set_int64_iteration_context(mut state: IcuBState, pos: u64, context: i64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ucfpos_set_int64_iteration_context(mut state: IcuBState, pos: u64, context: i64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return }
     if !num_check(state, pos, NUM_KIND_POSITION) {
@@ -375,7 +375,7 @@ priv fn ucfpos_set_int64_iteration_context(mut state: IcuBState, pos: u64, conte
     write_err(status, nerr)
 }
 
-priv fn ucfpos_set_state(mut state: IcuBState, pos: u64, category: i32, field: i32, start: i32, limit: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ucfpos_set_state(mut state: IcuBState, pos: u64, category: i32, field: i32, start: i32, limit: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return }
     if !num_check(state, pos, NUM_KIND_POSITION) {
@@ -397,7 +397,7 @@ priv fn ucfpos_set_state(mut state: IcuBState, pos: u64, category: i32, field: i
 // ufmtval_* (2)
 // ---------------------------------------------------------------------------
 
-priv fn ufmtval_get_string(mut state: IcuBState, value: u64, length: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ufmtval_get_string(mut state: IcuBState, value: u64, length: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return 0u64 }
     if !num_check_value(state, value) || !check_opt_out(length, 4u64) {
@@ -411,7 +411,7 @@ priv fn ufmtval_get_string(mut state: IcuBState, value: u64, length: u64, status
     if ok { ret } else { 0u64 }
 }
 
-priv fn ufmtval_next_position(mut state: IcuBState, value: u64, pos: u64, status: u64) -> i8 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ufmtval_next_position(mut state: IcuBState, value: u64, pos: u64, status: u64) -> i8 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return 0i8 }
     if !num_check(state, pos, NUM_KIND_POSITION) || !num_check_value(state, value) {
@@ -443,7 +443,7 @@ priv fn ufmtval_next_position(mut state: IcuBState, value: u64, pos: u64, status
 // unumsys_* (8) & uplrules_* (6)
 // ---------------------------------------------------------------------------
 
-priv fn unumsys_open(mut state: IcuBState, loc: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn unumsys_open(mut state: IcuBState, loc: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return 0u64 }
     if !IcuBHost.icu_has("unumsys_close") || !IcuBHost.icu_has("unumsys_open") {
@@ -462,7 +462,7 @@ priv fn unumsys_open(mut state: IcuBState, loc: u64, status: u64) -> u64 needs {
     h
 }
 
-priv fn unumsys_open_by_name(mut state: IcuBState, name: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn unumsys_open_by_name(mut state: IcuBState, name: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return 0u64 }
     if !IcuBHost.icu_has("unumsys_close") || !IcuBHost.icu_has("unumsys_openByName") {
@@ -481,7 +481,7 @@ priv fn unumsys_open_by_name(mut state: IcuBState, name: u64, status: u64) -> u6
     h
 }
 
-priv fn unumsys_open_available_names(mut state: IcuBState, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn unumsys_open_available_names(mut state: IcuBState, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return 0u64 }
     let a: [u64; 13] = [0u64; 13]
@@ -512,7 +512,7 @@ priv fn unumsys_is_algorithmic(state: IcuBState, system: u64) -> i8 needs { IcuB
     if r.ok { low_i8(r.ret) } else { 0i8 }
 }
 
-priv fn unumsys_get_description(mut state: IcuBState, system: u64, out: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn unumsys_get_description(mut state: IcuBState, system: u64, out: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return -1i32 }
     if !num_check(state, system, NUM_KIND_NUMBER_SYSTEM) {
@@ -526,7 +526,7 @@ priv fn unumsys_get_description(mut state: IcuBState, system: u64, out: u64, cap
     n
 }
 
-priv fn uplrules_open(mut state: IcuBState, loc: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn uplrules_open(mut state: IcuBState, loc: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return 0u64 }
     if !IcuBHost.icu_has("uplrules_close") || !IcuBHost.icu_has("uplrules_open") {
@@ -545,7 +545,7 @@ priv fn uplrules_open(mut state: IcuBState, loc: u64, status: u64) -> u64 needs 
     h
 }
 
-priv fn uplrules_open_for_type(mut state: IcuBState, loc: u64, kind: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn uplrules_open_for_type(mut state: IcuBState, loc: u64, kind: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return 0u64 }
     if !IcuBHost.icu_has("uplrules_close") {
@@ -577,7 +577,7 @@ priv fn uplrules_close(mut state: IcuBState, rules: u64) needs { IcuBHost } {
     num_close(mut state, rules, NUM_KIND_PLURAL)
 }
 
-priv fn uplrules_get_keywords(mut state: IcuBState, rules: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn uplrules_get_keywords(mut state: IcuBState, rules: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return 0u64 }
     if !num_check(state, rules, NUM_KIND_PLURAL) {
@@ -591,7 +591,7 @@ priv fn uplrules_get_keywords(mut state: IcuBState, rules: u64, status: u64) -> 
     if ok { register_enum(mut state, raw, nerr) } else { 0u64 }
 }
 
-priv fn uplrules_select(mut state: IcuBState, rules: u64, num_bits: u64, out: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn uplrules_select(mut state: IcuBState, rules: u64, num_bits: u64, out: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return 0i32 }
     if !num_check(state, rules, NUM_KIND_PLURAL) {
@@ -606,7 +606,7 @@ priv fn uplrules_select(mut state: IcuBState, rules: u64, num_bits: u64, out: u6
     n
 }
 
-priv fn uplrules_select_formatted(mut state: IcuBState, rules: u64, number: u64, out: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn uplrules_select_formatted(mut state: IcuBState, rules: u64, number: u64, out: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return 0i32 }
     if !num_check(state, rules, NUM_KIND_PLURAL) || !num_check(state, number, NUM_KIND_NUMBER_RESULT) {
@@ -625,7 +625,7 @@ priv fn uplrules_select_formatted(mut state: IcuBState, rules: u64, number: u64,
 // unumf_* (13)
 // ---------------------------------------------------------------------------
 
-priv fn unumf_open_for_skeleton_and_locale(mut state: IcuBState, skeleton: u64, length: i32, loc: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn unumf_open_for_skeleton_and_locale(mut state: IcuBState, skeleton: u64, length: i32, loc: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return 0u64 }
     if !IcuBHost.icu_has("unumf_close") || !IcuBHost.icu_has("unumf_openForSkeletonAndLocale") {
@@ -665,7 +665,7 @@ priv fn unumf_open_for_skeleton_and_locale(mut state: IcuBState, skeleton: u64, 
     h
 }
 
-priv fn unumf_open_for_skeleton_and_locale_with_error(mut state: IcuBState, skeleton: u64, length: i32, loc: u64, parse: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn unumf_open_for_skeleton_and_locale_with_error(mut state: IcuBState, skeleton: u64, length: i32, loc: u64, parse: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return 0u64 }
     if !IcuBHost.icu_has("unumf_close") || !IcuBHost.icu_has("unumf_openForSkeletonAndLocaleWithError") {
@@ -723,7 +723,7 @@ priv fn unumf_close(mut state: IcuBState, fmt: u64) needs { IcuBHost } {
     num_close(mut state, fmt, NUM_KIND_NUMBER)
 }
 
-priv fn unumf_open_result(mut state: IcuBState, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn unumf_open_result(mut state: IcuBState, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     num_open_simple(mut state, NUM_KIND_NUMBER_RESULT, "unumf_openResult", status)
 }
 
@@ -731,7 +731,7 @@ priv fn unumf_close_result(mut state: IcuBState, result: u64) needs { IcuBHost }
     num_close(mut state, result, NUM_KIND_NUMBER_RESULT)
 }
 
-priv fn unumf_format_int(mut state: IcuBState, fmt: u64, value: i64, result: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn unumf_format_int(mut state: IcuBState, fmt: u64, value: i64, result: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return }
     if !num_check(state, fmt, NUM_KIND_NUMBER) || !num_check(state, result, NUM_KIND_NUMBER_RESULT) {
@@ -751,7 +751,7 @@ priv fn unumf_format_int(mut state: IcuBState, fmt: u64, value: i64, result: u64
     write_err(status, nerr)
 }
 
-priv fn unumf_format_double(mut state: IcuBState, fmt: u64, val_bits: u64, result: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn unumf_format_double(mut state: IcuBState, fmt: u64, val_bits: u64, result: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return }
     if !num_check(state, fmt, NUM_KIND_NUMBER) || !num_check(state, result, NUM_KIND_NUMBER_RESULT) {
@@ -771,7 +771,7 @@ priv fn unumf_format_double(mut state: IcuBState, fmt: u64, val_bits: u64, resul
     write_err(status, nerr)
 }
 
-priv fn unumf_format_decimal(mut state: IcuBState, fmt: u64, value: u64, length: i32, result: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn unumf_format_decimal(mut state: IcuBState, fmt: u64, value: u64, length: i32, result: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return }
     if !num_check(state, fmt, NUM_KIND_NUMBER) || !num_check(state, result, NUM_KIND_NUMBER_RESULT) {
@@ -799,11 +799,11 @@ priv fn unumf_format_decimal(mut state: IcuBState, fmt: u64, value: u64, length:
     write_err(status, nerr)
 }
 
-priv fn unumf_result_as_value(mut state: IcuBState, result: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn unumf_result_as_value(mut state: IcuBState, result: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     num_result_view(mut state, result, NUM_KIND_NUMBER_RESULT, "unumf_resultAsValue", status)
 }
 
-priv fn unumf_result_to_string(mut state: IcuBState, result: u64, out: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn unumf_result_to_string(mut state: IcuBState, result: u64, out: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return 0i32 }
     if !num_check(state, result, NUM_KIND_NUMBER_RESULT) {
@@ -817,11 +817,11 @@ priv fn unumf_result_to_string(mut state: IcuBState, result: u64, out: u64, cap:
     n
 }
 
-priv fn unumf_result_to_decimal_number(mut state: IcuBState, result: u64, out: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn unumf_result_to_decimal_number(mut state: IcuBState, result: u64, out: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     num_decimal_output(mut state, result, NUM_KIND_NUMBER_RESULT, "unumf_resultToDecimalNumber", out, cap, status)
 }
 
-priv fn unumf_result_next_field_position(mut state: IcuBState, result: u64, pos: u64, status: u64) -> i8 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn unumf_result_next_field_position(mut state: IcuBState, result: u64, pos: u64, status: u64) -> i8 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return 0i8 }
     if !num_check(state, result, NUM_KIND_NUMBER_RESULT) || !text_span(pos, 1u64, UFIELD_POS_SIZE, true) {
@@ -872,7 +872,7 @@ priv fn unumf_result_next_field_position(mut state: IcuBState, result: u64, pos:
     if ok { low_i8(ret) } else { 0i8 }
 }
 
-priv fn unumf_result_get_all_field_positions(mut state: IcuBState, result: u64, iter: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn unumf_result_get_all_field_positions(mut state: IcuBState, result: u64, iter: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return }
     if !num_check(state, result, NUM_KIND_NUMBER_RESULT) || !num_check(state, iter, NUM_KIND_FIELDS) {
@@ -899,7 +899,7 @@ priv fn unumrf_open_for_skeleton_with_collapse_and_identity_fallback(
     loc: u64,
     parse: u64,
     status: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return 0u64 }
     if !IcuBHost.icu_has("unumrf_close") {
@@ -968,7 +968,7 @@ priv fn unumrf_close(mut state: IcuBState, fmt: u64) needs { IcuBHost } {
     num_close(mut state, fmt, NUM_KIND_RANGE)
 }
 
-priv fn unumrf_open_result(mut state: IcuBState, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn unumrf_open_result(mut state: IcuBState, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     num_open_simple(mut state, NUM_KIND_RANGE_RESULT, "unumrf_openResult", status)
 }
 
@@ -976,7 +976,7 @@ priv fn unumrf_close_result(mut state: IcuBState, result: u64) needs { IcuBHost 
     num_close(mut state, result, NUM_KIND_RANGE_RESULT)
 }
 
-priv fn unumrf_format_decimal_range(mut state: IcuBState, fmt: u64, first: u64, first_len: i32, second: u64, second_len: i32, result: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn unumrf_format_decimal_range(mut state: IcuBState, fmt: u64, first: u64, first_len: i32, second: u64, second_len: i32, result: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return }
     if !num_check(state, fmt, NUM_KIND_RANGE) || !num_check(state, result, NUM_KIND_RANGE_RESULT) {
@@ -1013,7 +1013,7 @@ priv fn unumrf_format_decimal_range(mut state: IcuBState, fmt: u64, first: u64, 
     write_err(status, nerr)
 }
 
-priv fn unumrf_format_double_range(mut state: IcuBState, fmt: u64, first_bits: u64, second_bits: u64, result: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn unumrf_format_double_range(mut state: IcuBState, fmt: u64, first_bits: u64, second_bits: u64, result: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return }
     if !num_check(state, fmt, NUM_KIND_RANGE) || !num_check(state, result, NUM_KIND_RANGE_RESULT) {
@@ -1034,19 +1034,19 @@ priv fn unumrf_format_double_range(mut state: IcuBState, fmt: u64, first_bits: u
     write_err(status, nerr)
 }
 
-priv fn unumrf_result_as_value(mut state: IcuBState, result: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn unumrf_result_as_value(mut state: IcuBState, result: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     num_result_view(mut state, result, NUM_KIND_RANGE_RESULT, "unumrf_resultAsValue", status)
 }
 
-priv fn unumrf_result_get_first_decimal_number(mut state: IcuBState, result: u64, out: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn unumrf_result_get_first_decimal_number(mut state: IcuBState, result: u64, out: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     num_decimal_output(mut state, result, NUM_KIND_RANGE_RESULT, "unumrf_resultGetFirstDecimalNumber", out, cap, status)
 }
 
-priv fn unumrf_result_get_second_decimal_number(mut state: IcuBState, result: u64, out: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn unumrf_result_get_second_decimal_number(mut state: IcuBState, result: u64, out: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     num_decimal_output(mut state, result, NUM_KIND_RANGE_RESULT, "unumrf_resultGetSecondDecimalNumber", out, cap, status)
 }
 
-priv fn unumrf_result_get_identity_result(mut state: IcuBState, result: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn unumrf_result_get_identity_result(mut state: IcuBState, result: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return 3i32 }
     if !num_check(state, result, NUM_KIND_RANGE_RESULT) {
@@ -1078,7 +1078,7 @@ priv fn free_staged_list(mut state: IcuBState, sl: StagedList) needs { port_gues
     heap_free_ptr(mut state, sl.ptrs_va)
 }
 
-priv fn stage_list_strings(mut state: IcuBState, strings: u64, lengths: u64, count: i32) -> Result<StagedList, i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn stage_list_strings(mut state: IcuBState, strings: u64, lengths: u64, count: i32) -> Result<StagedList, i32> needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     if count < 0i32 { return .Err(U_ILLEGAL_ARGUMENT_ERROR) }
     let n = count.to_u64()
     if !text_span(strings, n, 8u64, false) || (lengths != 0u64 && !text_span(lengths, n, 4u64, false)) {
@@ -1119,7 +1119,7 @@ priv fn stage_list_strings(mut state: IcuBState, strings: u64, lengths: u64, cou
     .Ok(StagedList { ptrs_va, sizes_va, owned: move owned })
 }
 
-priv fn ulistfmt_open(mut state: IcuBState, loc: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ulistfmt_open(mut state: IcuBState, loc: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return 0u64 }
     if !IcuBHost.icu_has("ulistfmt_close") || !IcuBHost.icu_has("ulistfmt_open") {
@@ -1138,7 +1138,7 @@ priv fn ulistfmt_open(mut state: IcuBState, loc: u64, status: u64) -> u64 needs 
     h
 }
 
-priv fn ulistfmt_open_for_type(mut state: IcuBState, loc: u64, kind: i32, width: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ulistfmt_open_for_type(mut state: IcuBState, loc: u64, kind: i32, width: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return 0u64 }
     if !IcuBHost.icu_has("ulistfmt_close") {
@@ -1171,7 +1171,7 @@ priv fn ulistfmt_close(mut state: IcuBState, fmt: u64) needs { IcuBHost } {
     num_close(mut state, fmt, NUM_KIND_LIST)
 }
 
-priv fn ulistfmt_open_result(mut state: IcuBState, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ulistfmt_open_result(mut state: IcuBState, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     num_open_simple(mut state, NUM_KIND_LIST_RESULT, "ulistfmt_openResult", status)
 }
 
@@ -1179,7 +1179,7 @@ priv fn ulistfmt_close_result(mut state: IcuBState, result: u64) needs { IcuBHos
     num_close(mut state, result, NUM_KIND_LIST_RESULT)
 }
 
-priv fn ulistfmt_format(mut state: IcuBState, fmt: u64, strings: u64, lengths: u64, count: i32, out: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ulistfmt_format(mut state: IcuBState, fmt: u64, strings: u64, lengths: u64, count: i32, out: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return -1i32 }
     if !num_check(state, fmt, NUM_KIND_LIST) {
@@ -1208,7 +1208,7 @@ priv fn ulistfmt_format(mut state: IcuBState, fmt: u64, strings: u64, lengths: u
     n
 }
 
-priv fn ulistfmt_format_strings_to_result(mut state: IcuBState, fmt: u64, strings: u64, lengths: u64, count: i32, result: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ulistfmt_format_strings_to_result(mut state: IcuBState, fmt: u64, strings: u64, lengths: u64, count: i32, result: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return }
     if !num_check(state, fmt, NUM_KIND_LIST) || !num_check(state, result, NUM_KIND_LIST_RESULT) {
@@ -1238,6 +1238,6 @@ priv fn ulistfmt_format_strings_to_result(mut state: IcuBState, fmt: u64, string
     write_err(status, nerr)
 }
 
-priv fn ulistfmt_result_as_value(mut state: IcuBState, result: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ulistfmt_result_as_value(mut state: IcuBState, result: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     num_result_view(mut state, result, NUM_KIND_LIST_RESULT, "ulistfmt_resultAsValue", status)
 }

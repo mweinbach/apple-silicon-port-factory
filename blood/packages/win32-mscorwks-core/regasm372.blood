@@ -42,7 +42,7 @@ priv fn pe_headers_layout_eq(a: MdPeHeaders, b: MdPeHeaders) -> bool {
     true
 }
 
-priv fn read_mapped_range(base: u64, image_size: u64, rva: u64, len: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+priv fn read_mapped_range(base: u64, image_size: u64, rva: u64, len: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     let .Some(end) = checked_add64(rva, len) else { return .Err(COR_E_BADIMAGEFORMAT) }
     if end > image_size { return .Err(COR_E_BADIMAGEFORMAT) }
     let .Some(addr) = checked_add64(base, rva) else { return .Err(COR_E_BADIMAGEFORMAT) }
@@ -51,7 +51,7 @@ priv fn read_mapped_range(base: u64, image_size: u64, rva: u64, len: u64) -> Res
     .Ok(move buf)
 }
 
-priv fn verify_clr_metadata(base: u64, image_size: u64, file: [u8]) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+priv fn verify_clr_metadata(base: u64, image_size: u64, file: [u8]) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     let pe = match md_parse_pe_headers(file, true) { .Ok(p) => move p, .Err(hr) => return .Err(hr) }
     let soh = pe.size_of_headers.to_u64()
     if soh < 64u64 || soh > 1048576u64 { return .Err(COR_E_BADIMAGEFORMAT) }
@@ -270,7 +270,7 @@ priv fn is_reserved_hkcr(s: str) -> bool {
 
 /// `STDAPI EEDllRegisterServer(HMODULE)` (`unregister = false`) and
 /// `STDAPI EEDllUnregisterServer(HMODULE)` (`unregister = true`).
-pub fn op_ee_dll_register_server(hmod: u64, unregister: bool) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+pub fn op_ee_dll_register_server(hmod: u64, unregister: bool) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if MscorwksCoreHost.regasm_run_override(hmod, unregister) is .Handled(hr) {
         return hr
     }

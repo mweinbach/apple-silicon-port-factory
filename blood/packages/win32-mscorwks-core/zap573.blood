@@ -305,7 +305,7 @@ priv fn zap_require_default_store() -> Result<(), i32> needs { MscorwksCoreHost 
     .Ok(())
 }
 
-priv fn zap_validate_options(options_va: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+priv fn zap_validate_options(options_va: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if options_va == 0u64 { return .Err(E_POINTER) }
     let .Some(hdr) = read_guest_bytes_checked(options_va, 4u64) else { return .Err(E_POINTER) }
     let dw_size = (rd_slice_u32_le(hdr.view_of(), 0u64) ?? 0u32).to_u64()
@@ -322,7 +322,7 @@ priv fn zap_validate_options(options_va: u64) -> Result<(), i32> needs { port_gu
     .Ok(())
 }
 
-priv fn zap_configure_dispenser(mut st: MscorwksCoreState, disp: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+priv fn zap_configure_dispenser(mut st: MscorwksCoreState, disp: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     let .Ok(get_opt) = validated_com_method(disp, 7u32) else { return .Err(E_FAIL) }
     let .Ok(set_opt) = validated_com_method(disp, 6u32) else { return .Err(E_FAIL) }
     let .Some(buf) = scratch_alloc(mut st, 40u64) else { return .Err(E_OUTOFMEMORY) }
@@ -334,7 +334,7 @@ priv fn zap_configure_dispenser(mut st: MscorwksCoreState, disp: u64) -> Result<
         .None => E_FAIL
     }
     if get_hr < 0i32 {
-        let _ = (try port_guest_mem.zero(var_va, 24u64)).is_ok()
+        let _ = win32_rt_base.zero_io(var_va, 24u64)
     }
     if (guest_rd_u16(var_va) ?? 0u16) == 0u16 {
         let _ = guest_wr_u16(var_va, VT_UI4)
@@ -355,7 +355,7 @@ pub fn op_legacy_ngen_create_zapper(
     mut st: MscorwksCoreState,
     out_va: u64,
     options_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if MscorwksCoreHost.shadow_heap_on() { return E_NOTIMPL }
     if !writable_out_ptr(st, out_va) { return E_POINTER }
     let _ = match zap_validate_options(options_va) {
@@ -412,7 +412,7 @@ pub fn op_legacy_ngen_create_zapper(
 pub fn op_legacy_ngen_free_zapper(
     mut st: MscorwksCoreState,
     handle: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if MscorwksCoreHost.shadow_heap_on() { return E_NOTIMPL }
     if handle == 0u64 || handle == INVALID_HANDLE_VALUE { return E_HANDLE }
     let .Some(disp) = st.zappers.remove(handle) else { return E_HANDLE }
@@ -744,7 +744,7 @@ pub fn op_legacy_ngen_try_enumerate_fusion_cache(
     name_va: u64,
     print_flag: u8,
     delete_flag: u8,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if MscorwksCoreHost.shadow_heap_on() || handle == 0u64 || handle == INVALID_HANDLE_VALUE {
         return E_HANDLE
     }

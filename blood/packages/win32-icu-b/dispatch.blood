@@ -18,7 +18,7 @@ priv fn dispatch_0_63(
     id: u32,
     a: Win64Args,
     xmm: Win64XmmArgs,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     match id {
         0u32 => {
             ucnv_from_u_callback_escape(mut state, a.rcx, a.rdx, a.r8, low_i32(a.r9), low_i32((a.arg(4u64) ?? 0u64)), low_i32((a.arg(5u64) ?? 0u64)), (a.arg(6u64) ?? 0u64))
@@ -168,7 +168,7 @@ priv fn dispatch_64_127(
     id: u32,
     a: Win64Args,
     xmm: Win64XmmArgs,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     match id {
         64u32 => .Some(res_rax(ucal_get_keyword_values_for_locale(mut state, a.rcx, a.rdx, low_i8(a.r8), a.r9)))
         65u32 => .Some(res_i32(ucal_get_limit(mut state, a.rcx, low_i32(a.rdx), low_i32(a.r8), a.r9)))
@@ -321,7 +321,7 @@ priv fn dispatch_128_191(
     id: u32,
     a: Win64Args,
     xmm: Win64XmmArgs,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     match id {
         128u32 => .Some(res_i32(ucnv_get_next_uchar(mut state, a.rcx, a.rdx, a.r8, a.r9)))
         129u32 => .Some(res_i32(ucnv_get_platform(mut state, a.rcx, a.rdx)))
@@ -444,7 +444,7 @@ priv fn dispatch_192_255(
     id: u32,
     a: Win64Args,
     xmm: Win64XmmArgs,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     match id {
         192u32 => .Some(res_i32(ucol_primary_order(low_i32(a.rcx))))
         193u32 => {
@@ -567,7 +567,7 @@ priv fn dispatch_256_319(
     id: u32,
     a: Win64Args,
     xmm: Win64XmmArgs,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     match id {
         256u32 => .Some(res_rax(udatpg_get_date_time_format(mut state, a.rcx, a.rdx)))
         257u32 => .Some(res_rax(udatpg_get_decimal(mut state, a.rcx, a.rdx)))
@@ -688,13 +688,14 @@ priv fn dispatch_256_319(
     }
 }
 
-/// Dispatch export slot `id` (`0..EXPORT_COUNT`) with XMM registers and `IcuBHost`.
-pub fn dispatch_by_id_xmm_with_host(
+/// Dispatch export slot `id` (`0..EXPORT_COUNT`) with XMM registers, `IcuBHost`,
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_by_id_xmm_with_host_io(
     mut state: IcuBState,
     id: u32,
     a: Win64Args,
     xmm: Win64XmmArgs,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     if state.destroyed { return .None }
     if id <= 63u32 { return dispatch_0_63(mut state, id, a, xmm) }
     if id <= 127u32 { return dispatch_64_127(mut state, id, a, xmm) }
@@ -708,6 +709,32 @@ pub fn dispatch_by_id_xmm_with_host(
     .None
 }
 
+/// Dispatch export slot `id` (`0..EXPORT_COUNT`) with XMM registers and `IcuBHost`.
+pub fn dispatch_by_id_xmm_with_host(
+    mut state: IcuBState,
+    id: u32,
+    a: Win64Args,
+    xmm: Win64XmmArgs,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_xmm_with_host_io(mut state, id, a, xmm)
+    }
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` with XMM, `IcuBHost`,
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_at_xmm_with_host_io(
+    mut state: IcuBState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+    xmm: Win64XmmArgs,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
+    let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
+    dispatch_by_id_xmm_with_host_io(mut state, id, a, xmm)
+}
+
 /// Dispatch a synthetic VA relative to `(base, stride)` with XMM and `IcuBHost`.
 pub fn dispatch_va_at_xmm_with_host(
     mut state: IcuBState,
@@ -717,8 +744,19 @@ pub fn dispatch_va_at_xmm_with_host(
     a: Win64Args,
     xmm: Win64XmmArgs,
 ) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, IcuBHost } {
-    let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
-    dispatch_by_id_xmm_with_host(mut state, id, a, xmm)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_xmm_with_host_io(mut state, base, stride, va, a, xmm)
+    }
+}
+
+/// Dispatch a default-band synthetic VA with XMM, `IcuBHost`, and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_xmm_with_host_io(
+    mut state: IcuBState,
+    va: u64,
+    a: Win64Args,
+    xmm: Win64XmmArgs,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
+    dispatch_va_at_xmm_with_host_io(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a, xmm)
 }
 
 /// Dispatch a default-band synthetic VA with XMM and `IcuBHost`.
@@ -728,7 +766,9 @@ pub fn dispatch_va_xmm_with_host(
     a: Win64Args,
     xmm: Win64XmmArgs,
 ) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, IcuBHost } {
-    dispatch_va_at_xmm_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a, xmm)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_xmm_with_host_io(mut state, va, a, xmm)
+    }
 }
 
 /// Dispatch a synthetic VA relative to `(base, stride)` with XMM using `IcuBHost.Unavailable`.

@@ -445,14 +445,14 @@ priv fn Scratch.alloc(mut sc: Scratch, len: u64) -> u64 {
     p
 }
 
-priv fn Scratch.write_w(mut sc: Scratch, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn Scratch.write_w(mut sc: Scratch, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = win32_rt_base.utf8_to_utf16le_z(s)
     let p = sc.alloc(raw.len())
     guest_write_bytes(p, raw.view_of())
     p
 }
 
-priv fn Scratch.write_a(mut sc: Scratch, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn Scratch.write_a(mut sc: Scratch, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let bytes = std.bytes.of_str(s)
     let p = sc.alloc(bytes.len() + 1u64)
     if !bytes.is_empty() { guest_write_bytes(p, bytes.view_of()) }
@@ -460,13 +460,13 @@ priv fn Scratch.write_a(mut sc: Scratch, s: str) -> u64 needs { port_guest_mem.G
     p
 }
 
-priv fn Scratch.write_bytes(mut sc: Scratch, data: [u8]) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn Scratch.write_bytes(mut sc: Scratch, data: [u8]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = sc.alloc(if data.is_empty() { 16u64 } else { data.len() })
     if !data.is_empty() { guest_write_bytes(p, data) }
     p
 }
 
-priv fn Scratch.write_guid(mut sc: Scratch, g: [u8; 16]) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn Scratch.write_guid(mut sc: Scratch, g: [u8; 16]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let v: Vec<u8> = []
     for i in 0u64..16u64 { v.push(g[i]) }
     sc.write_bytes(v.view_of())
@@ -866,7 +866,7 @@ test "register_exports validates base/stride, preserves concrete, upgrades stub,
 }
 
 test "lifecycle destroy is idempotent and fail-closed under Unavailable host" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let page = port_guest_mem.GuestMemSys.vm_alloc(0u64, 65536u64, port_guest_mem.PROT_RW, 0i32)
         assert page != 0u64
         let sc = Scratch { cur: page, end: page + 65536u64 }
@@ -930,7 +930,7 @@ test "lifecycle destroy is idempotent and fail-closed under Unavailable host" {
 }
 
 test "StrongNameHashSize, SignatureSize, CAPI RSA parsing, and key containers" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let page = port_guest_mem.GuestMemSys.vm_alloc(0u64, 65536u64, port_guest_mem.PROT_RW, 0i32)
         let sc = Scratch { cur: page, end: page + 65536u64 }
         let shared = std.sync.Shared.new_mutex(mock_new(page, page + 65536u64, 0u64, 0u64))
@@ -998,7 +998,7 @@ test "StrongNameHashSize, SignatureSize, CAPI RSA parsing, and key containers" {
 }
 
 test "clr54, runtime, config XML, and 11-arg GetRequestedRuntimeInfo" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let rw = port_guest_mem.GuestMemSys.vm_alloc(0u64, 65536u64, port_guest_mem.PROT_RW, 0i32)
         let ro = port_guest_mem.GuestMemSys.vm_alloc(0u64, 4096u64, port_guest_mem.PROT_RW, 0i32)
         guest_wr_u64(ro, 0x1234_5678u64)
@@ -1104,7 +1104,7 @@ test "clr54, runtime, config XML, and 11-arg GetRequestedRuntimeInfo" {
 }
 
 test "hash streaming, synthetic PE32+ sign/verify/compare/fixups/identity" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let rw = port_guest_mem.GuestMemSys.vm_alloc(0u64, 131072u64, port_guest_mem.PROT_RW, 0i32)
         let sc = Scratch { cur: rw, end: rw + 131072u64 }
         let priv_blob = make_synthetic_capi_rsa_priv(1024u32, 0x44u8)
@@ -1201,7 +1201,7 @@ test "hash streaming, synthetic PE32+ sign/verify/compare/fixups/identity" {
 }
 
 test "contexts369 Perf_Contexts and ClrVm domain lifecycle" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = new()
         on_context_created(mut st)
         let blk = workstation_get_private_contexts_perf_counters(mut st)
@@ -1221,7 +1221,7 @@ test "contexts369 Perf_Contexts and ClrVm domain lifecycle" {
 }
 
 test "ClrVm execution and ClrCreateManagedInstance IDispatch" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let rw = port_guest_mem.GuestMemSys.vm_alloc(0u64, 131072u64, port_guest_mem.PROT_RW, 0i32)
         let sc = Scratch { cur: rw, end: rw + 65536u64 }
         let shared = std.sync.Shared.new_mutex(mock_new(rw, rw + 131072u64, 0u64, 0u64))

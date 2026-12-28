@@ -147,7 +147,7 @@ priv fn alloc_enum_id_list(mut st: MscorwksCoreState, is_def: bool, move items: 
     .Some(base)
 }
 
-pub fn dispatch_enum_identity_list_slot(mut st: MscorwksCoreState, is_def: bool, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+pub fn dispatch_enum_identity_list_slot(mut st: MscorwksCoreState, is_def: bool, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     let expected_iid = if is_def { IID_IENUM_DEFINITION_IDENTITY } else { IID_IENUM_REFERENCE_IDENTITY }
     if slot == 0u32 {
         let iid_opt = read_guest_guid(a.rdx)
@@ -258,7 +258,7 @@ priv fn alloc_appid_obj(mut st: MscorwksCoreState, move data: AppIdData, is_def:
     .Some(base)
 }
 
-priv fn extract_appid_data(st: MscorwksCoreState, ptr: u64, expect_def: bool) -> Result<AppIdData, i32> needs { MscorwksCoreHost } {
+priv fn extract_appid_data(st: MscorwksCoreState, ptr: u64, expect_def: bool) -> Result<AppIdData, i32> needs { MscorwksCoreHost, win32_rt_base.GuestIo } {
     if ptr == 0u64 || !readable(ptr, 8u64) { return .Err(E_INVALIDARG) }
     let .Some(e) = lookup_com(st, ptr, KIND_APPID) else { return .Err(E_INVALIDARG) }
     let .Some(obj) = st.appids.get_view(e.id) else { return .Err(E_INVALIDARG) }
@@ -266,7 +266,7 @@ priv fn extract_appid_data(st: MscorwksCoreState, ptr: u64, expect_def: bool) ->
     .Ok(appid_data_clone(obj.data))
 }
 
-pub fn dispatch_appid_slot(mut st: MscorwksCoreState, is_def: bool, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+pub fn dispatch_appid_slot(mut st: MscorwksCoreState, is_def: bool, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     let expected_iid = if is_def { IID_IDEFINITION_APPID } else { IID_IREFERENCE_APPID }
     if slot == 0u32 {
         let iid_opt = read_guest_guid(a.rdx)
@@ -383,7 +383,7 @@ pub fn dispatch_appid_slot(mut st: MscorwksCoreState, is_def: bool, slot: u32, a
 // IAppIdAuthority (19 slots)
 // ---------------------------------------------------------------------------
 
-priv fn app_text_to_id(mut st: MscorwksCoreState, flags: u32, psz: u64, pp_out: u64, is_def: bool) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+priv fn app_text_to_id(mut st: MscorwksCoreState, flags: u32, psz: u64, pp_out: u64, is_def: bool) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if iso_write_out_ptr(st, pp_out, 0u64) != S_OK { return E_POINTER }
     let text = match iso_read_wide_required(psz) { .Ok(s) => move s, .Err(hr) => return hr }
     let data = match appid_parse(text, flags) { .Ok(d) => move d, .Err(hr) => return hr }
@@ -392,7 +392,7 @@ priv fn app_text_to_id(mut st: MscorwksCoreState, flags: u32, psz: u64, pp_out: 
     S_OK
 }
 
-priv fn app_id_to_text(mut st: MscorwksCoreState, flags: u32, ptr: u64, ppsz: u64, expect_def: bool) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+priv fn app_id_to_text(mut st: MscorwksCoreState, flags: u32, ptr: u64, ppsz: u64, expect_def: bool) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if iso_write_out_ptr(st, ppsz, 0u64) != S_OK { return E_POINTER }
     let data = match extract_appid_data(st, ptr, expect_def) { .Ok(d) => move d, .Err(hr) => return hr }
     match alloc_cotask_wide(mut st, appid_format(data, flags)) {
@@ -404,14 +404,14 @@ priv fn app_id_to_text(mut st: MscorwksCoreState, flags: u32, ptr: u64, ppsz: u6
     }
 }
 
-priv fn app_are_equal(st: MscorwksCoreState, flags: u32, p1: u64, p2: u64, pf: u64, is_def: bool) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+priv fn app_are_equal(st: MscorwksCoreState, flags: u32, p1: u64, p2: u64, pf: u64, is_def: bool) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if iso_write_out_bool(st, pf, false) != S_OK { return E_POINTER }
     let .Ok(d1) = extract_appid_data(st, p1, is_def) else { return E_INVALIDARG }
     let .Ok(d2) = extract_appid_data(st, p2, is_def) else { return E_INVALIDARG }
     iso_write_out_bool(st, pf, appid_equals(d1, d2, (flags & ISO_FLAG_IGNORE_VERSION) != 0u32))
 }
 
-priv fn app_are_textual_equal(st: MscorwksCoreState, flags: u32, l: u64, r: u64, pf: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+priv fn app_are_textual_equal(st: MscorwksCoreState, flags: u32, l: u64, r: u64, pf: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if iso_write_out_bool(st, pf, false) != S_OK { return E_POINTER }
     let .Ok(ls) = iso_read_wide_required(l) else { return E_INVALIDARG }
     let .Ok(rs) = iso_read_wide_required(r) else { return E_INVALIDARG }
@@ -420,7 +420,7 @@ priv fn app_are_textual_equal(st: MscorwksCoreState, flags: u32, l: u64, r: u64,
     iso_write_out_bool(st, pf, appid_equals(d1, d2, (flags & ISO_FLAG_IGNORE_VERSION) != 0u32))
 }
 
-priv fn app_hash(st: MscorwksCoreState, flags: u32, ptr: u64, pull: u64, is_def: bool) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+priv fn app_hash(st: MscorwksCoreState, flags: u32, ptr: u64, pull: u64, is_def: bool) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if pull == 0u64 || !writable_guest(st, pull, 8u64) { return E_POINTER }
     let _ = guest_wr_u64(pull, 0u64)
     let data = match extract_appid_data(st, ptr, is_def) { .Ok(d) => move d, .Err(hr) => return hr }
@@ -428,7 +428,7 @@ priv fn app_hash(st: MscorwksCoreState, flags: u32, ptr: u64, pull: u64, is_def:
     S_OK
 }
 
-priv fn app_gen_key(mut st: MscorwksCoreState, flags: u32, ptr: u64, ppsz: u64, is_def: bool) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+priv fn app_gen_key(mut st: MscorwksCoreState, flags: u32, ptr: u64, ppsz: u64, is_def: bool) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if iso_write_out_ptr(st, ppsz, 0u64) != S_OK { return E_POINTER }
     let data = match extract_appid_data(st, ptr, is_def) { .Ok(d) => move d, .Err(hr) => return hr }
     match alloc_cotask_wide(mut st, appid_key_form(data, (flags & ISO_FLAG_IGNORE_VERSION) != 0u32)) {
@@ -440,7 +440,7 @@ priv fn app_gen_key(mut st: MscorwksCoreState, flags: u32, ptr: u64, ppsz: u64, 
     }
 }
 
-pub fn dispatch_appid_authority_slot(mut st: MscorwksCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+pub fn dispatch_appid_authority_slot(mut st: MscorwksCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     match slot {
         0u32 => hr_to_rax(simple_ref_qi(mut st, a.rcx, KIND_APPID_AUTHORITY, IID_IAPPID_AUTHORITY, a.rdx, a.r8))
         1u32 => simple_ref_add(mut st, a.rcx, KIND_APPID_AUTHORITY).to_u64()
@@ -488,7 +488,7 @@ pub fn dispatch_appid_authority_slot(mut st: MscorwksCoreState, slot: u32, a: Wi
 }
 
 /// `STDAPI GetAppIdAuthority(IAppIdAuthority **ppAppIdAuthority)`
-pub fn op_get_app_id_authority(mut st: MscorwksCoreState, pp_auth: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+pub fn op_get_app_id_authority(mut st: MscorwksCoreState, pp_auth: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if iso_write_out_ptr(st, pp_auth, 0u64) != S_OK { return E_POINTER }
     let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
     let .Some(base) = alloc_com_header(mut st, KIND_APPID_AUTHORITY, id, [VT_APPID_AUTHORITY]) else { return E_OUTOFMEMORY }

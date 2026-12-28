@@ -18,7 +18,7 @@ priv fn asm_write_name(
     buf: u64,
     cap: u32,
     count_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     let needed = utf16_len(s) + 1u64
     let check_units = min_u64(needed, cap.to_u64())
     if buf != 0u64 && !is_accessible(buf, check_units * 2u64, true) {
@@ -33,7 +33,7 @@ priv fn asm_write_blob(
     index: u32,
     out_va: u64,
     len_va: u64,
-) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys } {
+) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let (ptr, size) = if index == 0u32 {
         (0u64, 0u32)
     } else {
@@ -49,7 +49,7 @@ priv fn asm_write_metadata(
     sc: RoScopeObj,
     row: MdAssemblyRow,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return S_OK }
     if !is_accessible(out_va, 56u64, true) { return E_POINTER }
     let locale_va = guest_rd_u64(out_va + 8u64) ?? 0u64
@@ -65,7 +65,7 @@ priv fn asm_write_metadata(
     hr
 }
 
-priv fn asm_get_assembly(st: DotnetAuxState, scope_id: u32, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+priv fn asm_get_assembly(st: DotnetAuxState, scope_id: u32, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     let .Some(idx) = asm_row_index(a.u32(1u64), 0x20u32) else { return CLDB_E_RECORD_NOTFOUND }
     let .Some(sc) = st.ro_scopes.get_view(scope_id) else { return E_INVALIDARG }
     if idx >= sc.image.assemblies.len() { return CLDB_E_RECORD_NOTFOUND }
@@ -84,7 +84,7 @@ priv fn asm_get_assembly(st: DotnetAuxState, scope_id: u32, a: Win64Args) -> i32
     if buf == 0u64 && cnt == 0u64 { hr } else { asm_write_name(md_get_string(sc.image, row.name), buf, a.u32(6u64), cnt) }
 }
 
-priv fn asm_get_reference(st: DotnetAuxState, scope_id: u32, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+priv fn asm_get_reference(st: DotnetAuxState, scope_id: u32, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     let .Some(idx) = asm_row_index(a.u32(1u64), 0x23u32) else { return CLDB_E_RECORD_NOTFOUND }
     let .Some(sc) = st.ro_scopes.get_view(scope_id) else { return E_INVALIDARG }
     if idx >= sc.image.assembly_refs.len() { return CLDB_E_RECORD_NOTFOUND }
@@ -102,7 +102,7 @@ priv fn asm_get_reference(st: DotnetAuxState, scope_id: u32, a: Win64Args) -> i3
     if buf == 0u64 && cnt == 0u64 { hr } else { asm_write_name(md_get_string(sc.image, row.name), buf, a.u32(5u64), cnt) }
 }
 
-priv fn asm_get_file(st: DotnetAuxState, scope_id: u32, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+priv fn asm_get_file(st: DotnetAuxState, scope_id: u32, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     let .Some(idx) = asm_row_index(a.u32(1u64), 0x26u32) else { return CLDB_E_RECORD_NOTFOUND }
     let .Some(sc) = st.ro_scopes.get_view(scope_id) else { return E_INVALIDARG }
     if idx >= sc.image.files.len() { return CLDB_E_RECORD_NOTFOUND }
@@ -112,7 +112,7 @@ priv fn asm_get_file(st: DotnetAuxState, scope_id: u32, a: Win64Args) -> i32 nee
     asm_write_name(md_get_string(sc.image, row.name), a.r8, a.u32(3u64), a.arg(4u64))
 }
 
-priv fn asm_get_export(st: DotnetAuxState, scope_id: u32, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+priv fn asm_get_export(st: DotnetAuxState, scope_id: u32, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     let .Some(idx) = asm_row_index(a.u32(1u64), 0x27u32) else { return CLDB_E_RECORD_NOTFOUND }
     let .Some(sc) = st.ro_scopes.get_view(scope_id) else { return E_INVALIDARG }
     if idx >= sc.image.exported_types.len() { return CLDB_E_RECORD_NOTFOUND }
@@ -126,7 +126,7 @@ priv fn asm_get_export(st: DotnetAuxState, scope_id: u32, a: Win64Args) -> i32 n
     asm_write_name(full, a.r8, a.u32(3u64), a.arg(4u64))
 }
 
-priv fn asm_get_resource(st: DotnetAuxState, scope_id: u32, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+priv fn asm_get_resource(st: DotnetAuxState, scope_id: u32, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     let .Some(idx) = asm_row_index(a.u32(1u64), 0x28u32) else { return CLDB_E_RECORD_NOTFOUND }
     let .Some(sc) = st.ro_scopes.get_view(scope_id) else { return E_INVALIDARG }
     if idx >= sc.image.manifest_resources.len() { return CLDB_E_RECORD_NOTFOUND }
@@ -143,7 +143,7 @@ priv fn asm_find_export(
     query_va: u64,
     enclosing: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     let .Some(full) = read_wide_z_strict(query_va, 32_768u64) else { return E_INVALIDARG }
     let (ns, ty) = match rsplit_once_byte(full, 46u8) {
@@ -167,7 +167,7 @@ priv fn asm_find_resource(
     scope_id: u32,
     query_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     let .Some(full) = read_wide_z_strict(query_va, 32_768u64) else { return E_INVALIDARG }
     let .Some(sc) = st.ro_scopes.get_view(scope_id) else { return E_INVALIDARG }
@@ -200,7 +200,7 @@ priv fn asm_has_bad_private_component(p: str) -> bool {
 priv fn asm_find_assemblies(
     mut st: DotnetAuxState,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     let base_va = a.rdx
     let private_va = a.r8
     let query_va = a.r9
@@ -280,7 +280,7 @@ priv fn dispatch_ro_assembly_slot(
     mut st: DotnetAuxState,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     if slot == 0u32 { return i32_to_rax(ro_scope_qi(mut st, a.rcx, 2u32, a.rdx, a.r8)) }
     if slot == 1u32 { return ro_scope_addref(mut st, a.rcx, 2u32).to_u64() }
     if slot == 2u32 { return ro_scope_release(mut st, a.rcx, 2u32).to_u64() }

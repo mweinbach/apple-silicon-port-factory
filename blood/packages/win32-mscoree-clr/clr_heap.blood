@@ -146,8 +146,8 @@ priv fn ManagedHeap.register_headed(
 ) -> u64 needs { port_guest_mem.GuestMemSys } {
     if addr == 0u64 { return 0u64 }
     let slot = h.entries.len().to_u32()
-    guest_wr_u64(addr, vtable)
-    guest_wr_u64(addr + 8u64, HEAP_SLOT_MAGIC_PREFIX | slot.to_u64())
+    port_guest_mem.GuestMemSys.wr_u64(addr, vtable)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 8u64, HEAP_SLOT_MAGIC_PREFIX | slot.to_u64())
     h.entries.push(HeapEntry { addr, kind: move kind })
     h.addr_to_slot.insert(addr, slot)
     addr
@@ -156,7 +156,7 @@ priv fn ManagedHeap.register_headed(
 pub fn ManagedHeap.slot_for_managed(
     h: ManagedHeap,
     addr: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if addr < h.min_addr || addr > h.max_addr || (addr & 7u64) != 0u64 {
         return .None
     }
@@ -190,7 +190,7 @@ pub fn ManagedHeap.slot_for_untrusted(h: ManagedHeap, addr: u64) -> Option<u64> 
 pub fn ManagedHeap.array_info(
     h: ManagedHeap,
     arr: u64,
-) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys } {
+) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let slot = h.slot_for_managed(arr)?
     match h.entries[slot].kind {
         .Array { elem_size, length, .. } => .Some((length, elem_size))
@@ -217,11 +217,11 @@ pub fn ManagedHeap.alloc_string_utf16(
     let total = MONO_STRING_CHARS_OFFSET + (n + 1u64) * 2u64
     let addr = h.alloc_raw(total)
     if addr == 0u64 { return 0u64 }
-    guest_wr_i32(addr + MONO_STRING_LEN_OFFSET, n.to_i32())
+    port_guest_mem.GuestMemSys.wr_u32(addr + MONO_STRING_LEN_OFFSET, n.to_i32().cast_unsigned())
     for i in 0u64..n {
-        guest_wr_u16(addr + MONO_STRING_CHARS_OFFSET + i * 2u64, utf16[i])
+        port_guest_mem.GuestMemSys.wr_u16(addr + MONO_STRING_CHARS_OFFSET + i * 2u64, utf16[i])
     }
-    guest_wr_u16(addr + MONO_STRING_CHARS_OFFSET + n * 2u64, 0u16)
+    port_guest_mem.GuestMemSys.wr_u16(addr + MONO_STRING_CHARS_OFFSET + n * 2u64, 0u16)
     h.register_headed(addr, string_vtable, .String)
 }
 
@@ -234,7 +234,7 @@ pub fn ManagedHeap.alloc_string(
     h.alloc_string_utf16(string_vtable, units.view_of())
 }
 
-pub fn ManagedHeap.is_string(h: ManagedHeap, obj: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+pub fn ManagedHeap.is_string(h: ManagedHeap, obj: u64) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(slot) = h.slot_for_managed(obj) else { return false }
     h.entries[slot].kind is .String
 }
@@ -242,7 +242,7 @@ pub fn ManagedHeap.is_string(h: ManagedHeap, obj: u64) -> bool needs { port_gues
 pub fn ManagedHeap.string_len(
     h: ManagedHeap,
     obj: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !h.is_string(obj) { return .None }
     let len = guest_rd_u32(obj + MONO_STRING_LEN_OFFSET).cast_signed()
     .Some(if len > 0i32 { len.to_u64() } else { 0u64 })
@@ -252,7 +252,7 @@ pub fn ManagedHeap.string_char_at(
     h: ManagedHeap,
     obj: u64,
     idx: u64,
-) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u16> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let len = h.string_len(obj)?
     if idx >= len { return .None }
     .Some(guest_rd_u16(obj + MONO_STRING_CHARS_OFFSET + idx * 2u64))
@@ -262,19 +262,19 @@ pub fn ManagedHeap.strings_equal(
     h: ManagedHeap,
     a: u64,
     b: u64,
-) -> bool needs { port_guest_mem.GuestMemSys } {
+) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if a == b { return true }
     let .Some(la) = h.string_len(a) else { return false }
     let .Some(lb) = h.string_len(b) else { return false }
     if la != lb { return false }
     if la == 0u64 { return true }
-    port_guest_mem.GuestMemSys.cmp(a + MONO_STRING_CHARS_OFFSET, b + MONO_STRING_CHARS_OFFSET, la * 2u64) == 0i32
+    guest_cmp_eq(a + MONO_STRING_CHARS_OFFSET, b + MONO_STRING_CHARS_OFFSET, la * 2u64)
 }
 
 pub fn ManagedHeap.string_hash_u64(
     h: ManagedHeap,
     obj: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let len = h.string_len(obj)?
     let hash: u64 = 5381u64
     let nbytes = len * 2u64
@@ -288,7 +288,7 @@ pub fn ManagedHeap.string_hash_u64(
 pub fn ManagedHeap.read_string_utf16(
     h: ManagedHeap,
     obj: u64,
-) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys } {
+) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let n = h.string_len(obj)?
     let out: Vec<u16> = Vec.with_capacity(n)
     for i in 0u64..n {
@@ -297,13 +297,22 @@ pub fn ManagedHeap.read_string_utf16(
     .Some(move out)
 }
 
+pub fn ManagedHeap.read_string_io(
+    h: ManagedHeap,
+    obj: u64,
+) -> Option<str> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    let units = h.read_string_utf16(obj)?
+    if units.is_empty() { return .Some("") }
+    .Some(units_to_utf8_lossy(units.view_of()))
+}
+
 pub fn ManagedHeap.read_string(
     h: ManagedHeap,
     obj: u64,
 ) -> Option<str> needs { port_guest_mem.GuestMemSys } {
-    let units = h.read_string_utf16(obj)?
-    if units.is_empty() { return .Some("") }
-    .Some(units_to_utf8_lossy(units.view_of()))
+    provide { win32_rt_base.GuestIo.Direct } {
+        h.read_string_io(obj)
+    }
 }
 
 pub fn ManagedHeap.alloc_array(
@@ -317,7 +326,7 @@ pub fn ManagedHeap.alloc_array(
     let total = MONO_ARRAY_DATA_OFFSET + sat_mul64(length, es)
     let addr = h.alloc_raw(total)
     if addr == 0u64 { return 0u64 }
-    guest_wr_u64(addr + MONO_ARRAY_LEN_OFFSET, length)
+    port_guest_mem.GuestMemSys.wr_u64(addr + MONO_ARRAY_LEN_OFFSET, length)
     h.register_headed(addr, array_vtable, .Array { elem_class_id, elem_size: es, length })
 }
 
@@ -331,7 +340,7 @@ pub fn ManagedHeap.alloc_boxed(
     let sz = if bytes.is_empty() { 1u64 } else { bytes.len() }
     let addr = h.alloc_raw(MONO_OBJECT_HEADER_SIZE + sz)
     if addr == 0u64 { return 0u64 }
-    if !bytes.is_empty() { guest_write_bytes(addr + MONO_OBJECT_HEADER_SIZE, bytes) }
+    if !bytes.is_empty() { port_guest_mem.GuestMemSys.write_from(addr + MONO_OBJECT_HEADER_SIZE, bytes, bytes.len()) }
     h.register_headed(addr, vtable, .Boxed { class_id, sig })
 }
 
@@ -453,14 +462,14 @@ pub fn FrameArena.alloc(
     mut a: FrameArena,
     mut heap: ManagedHeap,
     byte_len: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let need = if byte_len < 16u64 { 16u64 } else { (byte_len + 7u64) & (std.u64.MAX ^ 7u64) }
     let limit = std.num.max(sat_mul64(need, 2u64), 64u64)
     for i in 0u64..a.free.len() {
         let blk = a.free[i]
         if blk.size >= need && blk.size <= limit {
             let _ = (try a.free.swap_remove(i)).is_ok()
-            port_guest_mem.GuestMemSys.zero(blk.va, need)
+            guest_zero_bytes(blk.va, need)
             a.live.push(blk)
             return blk.va
         }

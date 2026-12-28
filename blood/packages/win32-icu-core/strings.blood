@@ -18,7 +18,7 @@ priv const U64_MAX_SENTINEL: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
 // Core UTF-16 string operations (`u_str*`)
 // ---------------------------------------------------------------------------
 
-priv fn u_strlen_impl(s: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn u_strlen_impl(s: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if s == 0u64 { return 0i32 }
     let n = 0u64
     while (guest_rd_u16(wrap_add64(s, n * 2u64)) ?? 0u16) != 0u16 {
@@ -27,7 +27,7 @@ priv fn u_strlen_impl(s: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
     u64_low_i32(n)
 }
 
-priv fn u_strcpy_impl(dst: u64, src: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn u_strcpy_impl(dst: u64, src: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if dst == 0u64 || src == 0u64 { return dst }
     let i = 0u64
     loop {
@@ -39,7 +39,7 @@ priv fn u_strcpy_impl(dst: u64, src: u64) -> u64 needs { port_guest_mem.GuestMem
     dst
 }
 
-priv fn u_strncpy_impl(dst: u64, src: u64, n: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn u_strncpy_impl(dst: u64, src: u64, n: i32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if dst == 0u64 || src == 0u64 || n <= 0i32 { return dst }
     let lim = n.to_u64()
     let i = 0u64
@@ -56,14 +56,14 @@ priv fn u_strncpy_impl(dst: u64, src: u64, n: i32) -> u64 needs { port_guest_mem
     dst
 }
 
-priv fn u_strcat_impl(dst: u64, src: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn u_strcat_impl(dst: u64, src: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if dst == 0u64 || src == 0u64 { return dst }
     let end = u_strlen_impl(dst).cast_unsigned().to_u64()
     let _ = u_strcpy_impl(wrap_add64(dst, end * 2u64), src)
     dst
 }
 
-priv fn u_strncat_impl(dst: u64, src: u64, n: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn u_strncat_impl(dst: u64, src: u64, n: i32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if dst == 0u64 || src == 0u64 || n <= 0i32 { return dst }
     let end = u_strlen_impl(dst).cast_unsigned().to_u64()
     let lim = n.to_u64()
@@ -78,7 +78,7 @@ priv fn u_strncat_impl(dst: u64, src: u64, n: i32) -> u64 needs { port_guest_mem
     dst
 }
 
-priv fn u_strcmp_impl(s1: u64, s2: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn u_strcmp_impl(s1: u64, s2: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if s1 == s2 { return 0i32 }
     if s1 == 0u64 { return -1i32 }
     if s2 == 0u64 { return 1i32 }
@@ -93,7 +93,7 @@ priv fn u_strcmp_impl(s1: u64, s2: u64) -> i32 needs { port_guest_mem.GuestMemSy
     0i32
 }
 
-priv fn u_strncmp_impl(s1: u64, s2: u64, n: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn u_strncmp_impl(s1: u64, s2: u64, n: i32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if n <= 0i32 || s1 == s2 { return 0i32 }
     if s1 == 0u64 { return -1i32 }
     if s2 == 0u64 { return 1i32 }
@@ -106,7 +106,7 @@ priv fn u_strncmp_impl(s1: u64, s2: u64, n: i32) -> i32 needs { port_guest_mem.G
     0i32
 }
 
-priv fn paired_unit_guest(s: u64, i: u64, limit: u64, u: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn paired_unit_guest(s: u64, i: u64, limit: u64, u: u16) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if is_lead(u) && i + 1u64 < limit {
         let nxt = guest_rd_u16(wrap_add64(s, (i + 1u64) * 2u64)) ?? 0u16
         if is_trail(nxt) { return true }
@@ -125,7 +125,7 @@ priv fn compare_units(
     raw_len_b: u64,
     stop_at_nul: bool,
     code_point_order: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let len_a = if a == 0u64 { 0u64 } else { raw_len_a }
     let len_b = if b == 0u64 { 0u64 } else { raw_len_b }
     let common = min_u64(len_a, len_b)
@@ -147,16 +147,16 @@ priv fn compare_units(
     if len_a < len_b { -1i32 } else if len_a > len_b { 1i32 } else { 0i32 }
 }
 
-priv fn u_strcmp_code_point_order(s1: u64, s2: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn u_strcmp_code_point_order(s1: u64, s2: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     compare_units(s1, U64_MAX_SENTINEL, s2, U64_MAX_SENTINEL, true, true)
 }
 
-priv fn u_strncmp_code_point_order(s1: u64, s2: u64, n: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn u_strncmp_code_point_order(s1: u64, s2: u64, n: i32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let lim = if n < 0i32 { U64_MAX_SENTINEL } else { n.to_u64() }
     compare_units(s1, lim, s2, lim, true, true)
 }
 
-priv fn u_str_compare(s1: u64, len1: i32, s2: u64, len2: i32, cpo: i8) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn u_str_compare(s1: u64, len1: i32, s2: u64, len2: i32, cpo: i8) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if len1 < 0i32 && len2 < 0i32 {
         return compare_units(s1, U64_MAX_SENTINEL, s2, U64_MAX_SENTINEL, true, cpo != 0i8)
     }
@@ -188,7 +188,7 @@ priv fn u_str_case_compare(
     len2: i32,
     options: u32,
     status: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return 0i32 }
     let a = match checked_wide_input(s1, len1) {
@@ -213,7 +213,7 @@ priv fn u_str_case_compare(
     fallback_case_compare_slices(a, b)
 }
 
-priv fn u_strcasecmp_impl(s1: u64, s2: u64, options: u32) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn u_strcasecmp_impl(s1: u64, s2: u64, options: u32) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let a = match checked_wide_input(s1, -1i32) {
         .Ok(v) => move v
         .Err(_) => return 0i32
@@ -227,7 +227,7 @@ priv fn u_strcasecmp_impl(s1: u64, s2: u64, options: u32) -> i32 needs { port_gu
     fallback_case_compare_slices(a, b)
 }
 
-priv fn u_strncasecmp_impl(s1: u64, s2: u64, n: i32, options: u32) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn u_strncasecmp_impl(s1: u64, s2: u64, n: i32, options: u32) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if n <= 0i32 { return 0i32 }
     let a_len = match checked_terminated_len_u16(s1, n.to_u64()) {
         .Ok(v) => v
@@ -250,7 +250,7 @@ priv fn u_strncasecmp_impl(s1: u64, s2: u64, n: i32, options: u32) -> i32 needs 
     fallback_case_compare_slices(a, b)
 }
 
-priv fn find_point_guest(s: u64, limit: u64, c: i32, last: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn find_point_guest(s: u64, limit: u64, c: i32, last: bool) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let found = 0u64
     if s == 0u64 || c < 0i32 || c > 0x10FFFFi32 { return 0u64 }
     let i = 0u64
@@ -266,23 +266,23 @@ priv fn find_point_guest(s: u64, limit: u64, c: i32, last: bool) -> u64 needs { 
     found
 }
 
-priv fn u_strchr_impl(s: u64, c: u16) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn u_strchr_impl(s: u64, c: u16) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     find_point_guest(s, U64_MAX_SENTINEL, c.to_i32(), false)
 }
 
-priv fn u_strrchr_impl(s: u64, c: u16) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn u_strrchr_impl(s: u64, c: u16) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     find_point_guest(s, U64_MAX_SENTINEL, c.to_i32(), true)
 }
 
-priv fn u_strchr32_impl(s: u64, c: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn u_strchr32_impl(s: u64, c: i32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     find_point_guest(s, U64_MAX_SENTINEL, c, false)
 }
 
-priv fn u_strrchr32_impl(s: u64, c: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn u_strrchr32_impl(s: u64, c: i32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     find_point_guest(s, U64_MAX_SENTINEL, c, true)
 }
 
-priv fn span_units_guest(s: u64, set: u64, include: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn span_units_guest(s: u64, set: u64, include: bool) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let i = 0u64
     if s != 0u64 && set != 0u64 {
         loop {
@@ -296,21 +296,21 @@ priv fn span_units_guest(s: u64, set: u64, include: bool) -> u64 needs { port_gu
     i
 }
 
-priv fn u_strspn_impl(s: u64, set: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn u_strspn_impl(s: u64, set: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     u64_low_i32(span_units_guest(s, set, true))
 }
 
-priv fn u_strcspn_impl(s: u64, set: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn u_strcspn_impl(s: u64, set: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     u64_low_i32(span_units_guest(s, set, false))
 }
 
-priv fn u_strpbrk_impl(s: u64, set: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn u_strpbrk_impl(s: u64, set: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if s == 0u64 || set == 0u64 { return 0u64 }
     let p = wrap_add64(s, span_units_guest(s, set, false) * 2u64)
     if (guest_rd_u16(p) ?? 0u16) == 0u16 { 0u64 } else { p }
 }
 
-priv fn u_strtok_r_impl(src_in: u64, delim: u64, save_state: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn u_strtok_r_impl(src_in: u64, delim: u64, save_state: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if save_state == 0u64 || delim == 0u64 { return 0u64 }
     let src = if src_in == 0u64 { guest_rd_u64(save_state) ?? 0u64 } else { src_in }
     if src == 0u64 { return 0u64 }
@@ -329,7 +329,7 @@ priv fn u_strtok_r_impl(src_in: u64, delim: u64, save_state: u64) -> u64 needs {
     token
 }
 
-priv fn u_memcmp_impl(buf1: u64, buf2: u64, count: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn u_memcmp_impl(buf1: u64, buf2: u64, count: i32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if count <= 0i32 || buf1 == buf2 { return 0i32 }
     if buf1 == 0u64 { return -1i32 }
     if buf2 == 0u64 { return 1i32 }
@@ -341,7 +341,7 @@ priv fn u_memcmp_impl(buf1: u64, buf2: u64, count: i32) -> i32 needs { port_gues
     0i32
 }
 
-priv fn find_substring_guest(s: u64, len: i32, sub: u64, sub_len: i32, last: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn find_substring_guest(s: u64, len: i32, sub: u64, sub_len: i32, last: bool) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if s == 0u64 || sub == 0u64 || len < -1i32 || sub_len < -1i32 { return 0u64 }
     let m = (if sub_len == -1i32 { u_strlen_impl(sub) } else { sub_len }).cast_unsigned().to_u64()
     if m == 0u64 { return s }
@@ -372,25 +372,25 @@ priv fn find_substring_guest(s: u64, len: i32, sub: u64, sub_len: i32, last: boo
     0u64
 }
 
-priv fn u_strstr_impl(s: u64, sub: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn u_strstr_impl(s: u64, sub: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if s == 0u64 || sub == 0u64 { return 0u64 }
     find_substring_guest(s, -1i32, sub, -1i32, false)
 }
 
-priv fn u_strrstr_impl(s: u64, sub: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn u_strrstr_impl(s: u64, sub: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if s == 0u64 || sub == 0u64 { return 0u64 }
     find_substring_guest(s, -1i32, sub, -1i32, true)
 }
 
-priv fn u_str_find_first(s: u64, len: i32, sub: u64, sub_len: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn u_str_find_first(s: u64, len: i32, sub: u64, sub_len: i32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     find_substring_guest(s, len, sub, sub_len, false)
 }
 
-priv fn u_str_find_last(s: u64, len: i32, sub: u64, sub_len: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn u_str_find_last(s: u64, len: i32, sub: u64, sub_len: i32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     find_substring_guest(s, len, sub, sub_len, true)
 }
 
-priv fn count_points_guest(s: u64, len: i32, threshold: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn count_points_guest(s: u64, len: i32, threshold: i32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if s == 0u64 || len < -1i32 { return 0i32 }
     let lim = if len == -1i32 { U64_MAX_SENTINEL } else { len.to_u64() }
     let i = 0u64
@@ -404,18 +404,18 @@ priv fn count_points_guest(s: u64, len: i32, threshold: i32) -> i32 needs { port
     count
 }
 
-priv fn u_count_char32(s: u64, len: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn u_count_char32(s: u64, len: i32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     count_points_guest(s, len, 2_147_483_647i32)
 }
 
-priv fn u_str_has_more_char32_than(s: u64, len: i32, number: i32) -> i8 needs { port_guest_mem.GuestMemSys } {
+priv fn u_str_has_more_char32_than(s: u64, len: i32, number: i32) -> i8 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if number < 0i32 { return 1i8 }
     if s == 0u64 || len < -1i32 || (len >= 0i32 && len <= number) { return 0i8 }
     if len > sat_mul2_i32(number) { return 1i8 }
     if count_points_guest(s, len, sat_add_i32(number, 1i32)) > number { 1i8 } else { 0i8 }
 }
 
-priv fn u_chars_to_uchars(cs: u64, us: u64, length: i32) needs { port_guest_mem.GuestMemSys } {
+priv fn u_chars_to_uchars(cs: u64, us: u64, length: i32) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if cs == 0u64 || us == 0u64 || length <= 0i32 { return }
     for i in 0u64..length.to_u64() {
         let b = guest_rd_u8(wrap_add64(cs, i)) ?? 0u8
@@ -423,7 +423,7 @@ priv fn u_chars_to_uchars(cs: u64, us: u64, length: i32) needs { port_guest_mem.
     }
 }
 
-priv fn u_uchars_to_chars(us: u64, cs: u64, length: i32) needs { port_guest_mem.GuestMemSys } {
+priv fn u_uchars_to_chars(us: u64, cs: u64, length: i32) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if cs == 0u64 || us == 0u64 || length <= 0i32 { return }
     for i in 0u64..length.to_u64() {
         let u = guest_rd_u16(wrap_add64(us, i * 2u64)) ?? 0u16
@@ -431,21 +431,21 @@ priv fn u_uchars_to_chars(us: u64, cs: u64, length: i32) needs { port_guest_mem.
     }
 }
 
-priv fn u_memcpy_impl(dst: u64, src: u64, count: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn u_memcpy_impl(dst: u64, src: u64, count: i32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if dst != 0u64 && src != 0u64 && count > 0i32 {
         guest_copy(dst, src, count.to_u64() * 2u64)
     }
     dst
 }
 
-priv fn u_memmove_impl(dst: u64, src: u64, count: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn u_memmove_impl(dst: u64, src: u64, count: i32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if dst != 0u64 && src != 0u64 && count > 0i32 {
         guest_move(dst, src, count.to_u64() * 2u64)
     }
     dst
 }
 
-priv fn u_memset_impl(dst: u64, c: u16, count: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn u_memset_impl(dst: u64, c: u16, count: i32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if dst != 0u64 && count > 0i32 {
         for i in 0u64..count.to_u64() {
             guest_wr_u16(wrap_add64(dst, i * 2u64), c)
@@ -454,12 +454,12 @@ priv fn u_memset_impl(dst: u64, c: u16, count: i32) -> u64 needs { port_guest_me
     dst
 }
 
-priv fn u_memcmp_code_point_order(s1: u64, s2: u64, count: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn u_memcmp_code_point_order(s1: u64, s2: u64, count: i32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let n = max_i32(count, 0i32).to_u64()
     compare_units(s1, n, s2, n, false, true)
 }
 
-priv fn u_memcasecmp_impl(s1: u64, s2: u64, length: i32, options: u32) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn u_memcasecmp_impl(s1: u64, s2: u64, length: i32, options: u32) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let a = match checked_wide_input(s1, length) {
         .Ok(v) => move v
         .Err(_) => return 0i32
@@ -473,19 +473,19 @@ priv fn u_memcasecmp_impl(s1: u64, s2: u64, length: i32, options: u32) -> i32 ne
     fallback_case_compare_slices(a, b)
 }
 
-priv fn u_memchr_impl(s: u64, c: u16, count: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn u_memchr_impl(s: u64, c: u16, count: i32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     find_point_guest(s, max_i32(count, 0i32).to_u64(), c.to_i32(), false)
 }
 
-priv fn u_memrchr_impl(s: u64, c: u16, count: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn u_memrchr_impl(s: u64, c: u16, count: i32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     find_point_guest(s, max_i32(count, 0i32).to_u64(), c.to_i32(), true)
 }
 
-priv fn u_memchr32_impl(s: u64, c: i32, count: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn u_memchr32_impl(s: u64, c: i32, count: i32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     find_point_guest(s, max_i32(count, 0i32).to_u64(), c, false)
 }
 
-priv fn u_memrchr32_impl(s: u64, c: i32, count: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn u_memrchr32_impl(s: u64, c: i32, count: i32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     find_point_guest(s, max_i32(count, 0i32).to_u64(), c, true)
 }
 
@@ -510,7 +510,7 @@ priv fn open_default_converter_native(mut st: IcuCoreState) -> u64 needs { IcuCo
     res.value
 }
 
-priv fn u_uastrcpy_impl(mut st: IcuCoreState, dst: u64, src: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn u_uastrcpy_impl(mut st: IcuCoreState, dst: u64, src: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if src == 0u64 || dst == 0u64 || !text_span(dst, 1u64, 2u64, true) { return dst }
     let cnv = open_default_converter_native(mut st)
     if cnv == 0u64 {
@@ -539,7 +539,7 @@ priv fn u_uastrcpy_impl(mut st: IcuCoreState, dst: u64, src: u64) -> u64 needs {
     dst
 }
 
-priv fn u_austrcpy_impl(mut st: IcuCoreState, dst: u64, src: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn u_austrcpy_impl(mut st: IcuCoreState, dst: u64, src: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if src == 0u64 || dst == 0u64 || !text_span(dst, 1u64, 1u64, true) { return dst }
     let cnv = open_default_converter_native(mut st)
     if cnv == 0u64 {
@@ -568,7 +568,7 @@ priv fn u_austrcpy_impl(mut st: IcuCoreState, dst: u64, src: u64) -> u64 needs {
     dst
 }
 
-priv fn u_uastrncpy_impl(mut st: IcuCoreState, dst: u64, src: u64, n: i32) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn u_uastrncpy_impl(mut st: IcuCoreState, dst: u64, src: u64, n: i32) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if src == 0u64 || dst == 0u64 || n <= 0i32 || !text_span(dst, 1u64, 2u64, true) { return dst }
     let cnv = open_default_converter_native(mut st)
     if cnv == 0u64 {
@@ -600,7 +600,7 @@ priv fn u_uastrncpy_impl(mut st: IcuCoreState, dst: u64, src: u64, n: i32) -> u6
     dst
 }
 
-priv fn u_austrncpy_impl(mut st: IcuCoreState, dst: u64, src: u64, n: i32) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn u_austrncpy_impl(mut st: IcuCoreState, dst: u64, src: u64, n: i32) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if src == 0u64 || dst == 0u64 || n <= 0i32 || !text_span(dst, 1u64, 1u64, true) { return dst }
     let cnv = open_default_converter_native(mut st)
     if cnv == 0u64 {
@@ -645,7 +645,7 @@ priv fn map_case_impl(
     len: i32,
     locale: u64,
     status: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return 0i32 }
     if !IcuCoreHost.has_symbol(op) {
@@ -699,7 +699,7 @@ priv fn u_str_to_title_impl(
     title_iter: u64,
     locale: u64,
     status: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return 0i32 }
     if !IcuCoreHost.has_symbol("u_strToTitle") {
@@ -803,7 +803,7 @@ priv fn u_str_fold_case_impl(
     src_len: i32,
     options: u32,
     status: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return 0i32 }
     if !IcuCoreHost.has_symbol("u_strFoldCase") {

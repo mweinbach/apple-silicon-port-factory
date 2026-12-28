@@ -62,7 +62,7 @@ priv fn obj_record_buf(mut st: IcuCoreState, h: u64, va: u64) {
 // Locale display names (`uldn_*`)
 // ---------------------------------------------------------------------------
 
-priv fn uldn_open_impl(mut st: IcuCoreState, locale: u64, dialect: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn uldn_open_impl(mut st: IcuCoreState, locale: u64, dialect: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0u64 }
     if dialect != 0i32 && dialect != 1i32 {
@@ -96,7 +96,7 @@ priv fn is_valid_display_context(c: i32) -> bool {
         || (c >= 0x300i32 && c <= 0x301i32)
 }
 
-priv fn uldn_open_for_context_impl(mut st: IcuCoreState, locale: u64, contexts: u64, length: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn uldn_open_for_context_impl(mut st: IcuCoreState, locale: u64, contexts: u64, length: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0u64 }
     if length < 0i32 {
@@ -136,7 +136,7 @@ priv fn uldn_open_for_context_impl(mut st: IcuCoreState, locale: u64, contexts: 
     adopt_obj(mut st, OBJ_KIND_DISPLAY, r.value, r.status)
 }
 
-priv fn uldn_get_locale_impl(mut st: IcuCoreState, ldn: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn uldn_get_locale_impl(mut st: IcuCoreState, ldn: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let .Ok(native) = lookup_obj(st, OBJ_KIND_DISPLAY, ldn) else { return 0u64 }
     let r = IcuCoreHost.h_str("uldn_getLocale", native)
     if !r.available || !r.found { return 0u64 }
@@ -151,7 +151,7 @@ priv fn uldn_get_dialect_impl(st: IcuCoreState, ldn: u64) -> i32 needs { IcuCore
     if r.available { r.value } else { 0i32 }
 }
 
-priv fn uldn_get_context_impl(st: IcuCoreState, ldn: u64, kind: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn uldn_get_context_impl(st: IcuCoreState, ldn: u64, kind: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0i32 }
     if kind < 0i32 || kind > 3i32 {
@@ -178,7 +178,7 @@ priv fn uldn_get_context_impl(st: IcuCoreState, ldn: u64, kind: i32, status: u64
     r.value
 }
 
-priv fn uldn_component_impl(st: IcuCoreState, op: str, ldn: u64, code: u64, dest: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn uldn_component_impl(st: IcuCoreState, op: str, ldn: u64, code: u64, dest: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0i32 }
     if !IcuCoreHost.has_symbol(op) {
@@ -214,7 +214,7 @@ priv fn uldn_component_impl(st: IcuCoreState, op: str, ldn: u64, code: u64, dest
     r.len
 }
 
-priv fn uldn_script_code_impl(st: IcuCoreState, ldn: u64, script: i32, dest: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn uldn_script_code_impl(st: IcuCoreState, ldn: u64, script: i32, dest: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0i32 }
     if !IcuCoreHost.has_symbol("uldn_scriptCodeDisplayName") {
@@ -243,7 +243,7 @@ priv fn uldn_script_code_impl(st: IcuCoreState, ldn: u64, script: i32, dest: u64
     r.len
 }
 
-priv fn uldn_key_value_impl(st: IcuCoreState, ldn: u64, key: u64, value: u64, dest: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn uldn_key_value_impl(st: IcuCoreState, ldn: u64, key: u64, value: u64, dest: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0i32 }
     if !IcuCoreHost.has_symbol("uldn_keyValueDisplayName") {
@@ -290,7 +290,7 @@ priv fn uldn_key_value_impl(st: IcuCoreState, ldn: u64, key: u64, value: u64, de
 // Locale data (`ulocdata_*`)
 // ---------------------------------------------------------------------------
 
-priv fn ulocdata_open_impl(mut st: IcuCoreState, locale: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn ulocdata_open_impl(mut st: IcuCoreState, locale: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0u64 }
     if !IcuCoreHost.has_symbol("ulocdata_open") || !IcuCoreHost.has_symbol("ulocdata_close") {
@@ -313,7 +313,7 @@ priv fn ulocdata_open_impl(mut st: IcuCoreState, locale: u64, status: u64) -> u6
     adopt_obj(mut st, OBJ_KIND_DATA, r.value, r.status)
 }
 
-priv fn ulocdata_get_cldr_version_impl(version: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn ulocdata_get_cldr_version_impl(version: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return }
     if !IcuCoreHost.has_symbol("ulocdata_getCLDRVersion") {
@@ -333,7 +333,7 @@ priv fn ulocdata_get_cldr_version_impl(version: u64, status: u64) needs { port_g
     write_err(status, r.status)
 }
 
-priv fn ulocdata_get_measurement_impl(st: IcuCoreState, locale: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn ulocdata_get_measurement_impl(st: IcuCoreState, locale: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 3i32 }
     if !IcuCoreHost.has_symbol("ulocdata_getMeasurementSystem") {
@@ -356,7 +356,7 @@ priv fn ulocdata_get_measurement_impl(st: IcuCoreState, locale: u64, status: u64
     r.value
 }
 
-priv fn ulocdata_get_paper_size_impl(st: IcuCoreState, locale: u64, height: u64, width: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn ulocdata_get_paper_size_impl(st: IcuCoreState, locale: u64, height: u64, width: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return }
     if !check_output(height, 1i32, 4u64) || !check_output(width, 1i32, 4u64) {
@@ -397,7 +397,7 @@ priv fn ulocdata_get_no_sub_impl(st: IcuCoreState, data: u64) -> i8 needs { IcuC
     if r.available { i32_to_i8_bits(r.value) } else { 0i8 }
 }
 
-priv fn ulocdata_get_exemplar_set_impl(mut st: IcuCoreState, data: u64, fill: u64, options: u32, kind: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn ulocdata_get_exemplar_set_impl(mut st: IcuCoreState, data: u64, fill: u64, options: u32, kind: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0u64 }
     if kind < 0i32 || kind > 3i32 {
@@ -443,7 +443,7 @@ priv fn ulocdata_get_exemplar_set_impl(mut st: IcuCoreState, data: u64, fill: u6
     fill
 }
 
-priv fn ulocdata_get_delimiter_impl(st: IcuCoreState, data: u64, kind: i32, dest: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn ulocdata_get_delimiter_impl(st: IcuCoreState, data: u64, kind: i32, dest: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0i32 }
     if kind < 0i32 || kind > 3i32 {
@@ -476,7 +476,7 @@ priv fn ulocdata_get_delimiter_impl(st: IcuCoreState, data: u64, kind: i32, dest
     r.len
 }
 
-priv fn ulocdata_fmt_impl(st: IcuCoreState, op: str, data: u64, dest: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn ulocdata_fmt_impl(st: IcuCoreState, op: str, data: u64, dest: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0i32 }
     if !IcuCoreHost.has_symbol(op) {

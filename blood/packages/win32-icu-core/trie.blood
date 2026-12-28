@@ -201,7 +201,7 @@ priv fn trie_validate_image(image: [u8]) -> Result<TrieLayout, i32> {
     .Ok(layout)
 }
 
-priv fn write_trie_view(view_va: u64, index_va: u64, data_va: u64, layout: TrieLayout) needs { port_guest_mem.GuestMemSys } {
+priv fn write_trie_view(view_va: u64, index_va: u64, data_va: u64, layout: TrieLayout) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_wr_u64(view_va, index_va)
     guest_wr_u64(wrap_add64(view_va, 8u64), data_va)
     guest_wr_i32(wrap_add64(view_va, 16u64), layout.index_length)
@@ -217,7 +217,7 @@ priv fn write_trie_view(view_va: u64, index_va: u64, data_va: u64, layout: TrieL
     guest_wr_u32(wrap_add64(view_va, 44u64), layout.null_value)
 }
 
-priv fn register_trie_view(mut st: IcuCoreState, native: u64, layout: TrieLayout, image: [u8]) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+priv fn register_trie_view(mut st: IcuCoreState, native: u64, layout: TrieLayout, image: [u8]) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let body = trie_byte_len(layout) - TRIE_HEADER_BYTES
     let .Some(view_va) = heap_alloc(mut st, TRIE_VIEW_BYTES + body) else {
         return .Err(U_MEMORY_ALLOCATION_ERROR)
@@ -242,7 +242,7 @@ priv fn register_mtrie(mut st: IcuCoreState, native: u64) -> u64 {
     h
 }
 
-priv fn umutablecptrie_open_impl(mut st: IcuCoreState, init_val: u32, err_val: u32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn umutablecptrie_open_impl(mut st: IcuCoreState, init_val: u32, err_val: u32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0u64 }
     if !IcuCoreHost.has_symbol("umutablecptrie_open") || !IcuCoreHost.has_symbol("umutablecptrie_close") {
@@ -263,7 +263,7 @@ priv fn umutablecptrie_open_impl(mut st: IcuCoreState, init_val: u32, err_val: u
     register_mtrie(mut st, r.value)
 }
 
-priv fn umutablecptrie_clone_impl(mut st: IcuCoreState, other: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn umutablecptrie_clone_impl(mut st: IcuCoreState, other: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0u64 }
     if other == 0u64 { return 0u64 }
@@ -295,7 +295,7 @@ priv fn umutablecptrie_close_impl(mut st: IcuCoreState, handle: u64) needs { Icu
     }
 }
 
-priv fn umutablecptrie_from_ucpmap_impl(mut st: IcuCoreState, map: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn umutablecptrie_from_ucpmap_impl(mut st: IcuCoreState, map: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0u64 }
     let .Some(pm) = st.prop_maps.get_view(map) else {
@@ -320,7 +320,7 @@ priv fn umutablecptrie_from_ucpmap_impl(mut st: IcuCoreState, map: u64, status: 
     register_mtrie(mut st, r.value)
 }
 
-priv fn umutablecptrie_from_ucptrie_impl(mut st: IcuCoreState, handle: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn umutablecptrie_from_ucptrie_impl(mut st: IcuCoreState, handle: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0u64 }
     let .Some(t) = st.tries.get_view(handle) else {
@@ -351,7 +351,7 @@ priv fn umutablecptrie_get_impl(st: IcuCoreState, handle: u64, c: i32) -> u32 ne
     if r.available { r.value.cast_unsigned() } else { 0u32 }
 }
 
-priv fn umutablecptrie_set_impl(st: IcuCoreState, handle: u64, c: i32, value: u32, status: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn umutablecptrie_set_impl(st: IcuCoreState, handle: u64, c: i32, value: u32, status: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return }
     if !IcuCoreHost.has_symbol("umutablecptrie_set") {
@@ -366,7 +366,7 @@ priv fn umutablecptrie_set_impl(st: IcuCoreState, handle: u64, c: i32, value: u3
     write_err(status, if r.available { r.status } else { U_UNSUPPORTED_ERROR })
 }
 
-priv fn umutablecptrie_set_range_impl(st: IcuCoreState, handle: u64, start: i32, end: i32, value: u32, status: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn umutablecptrie_set_range_impl(st: IcuCoreState, handle: u64, start: i32, end: i32, value: u32, status: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return }
     if !IcuCoreHost.has_symbol("umutablecptrie_setRange") {
@@ -381,7 +381,7 @@ priv fn umutablecptrie_set_range_impl(st: IcuCoreState, handle: u64, start: i32,
     write_err(status, if r.available { r.status } else { U_UNSUPPORTED_ERROR })
 }
 
-priv fn umutablecptrie_build_impl(mut st: IcuCoreState, handle: u64, kind: i32, width: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn umutablecptrie_build_impl(mut st: IcuCoreState, handle: u64, kind: i32, width: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0u64 }
     if kind < 0i32 || kind > 1i32 || width < 0i32 || width > 2i32 {
@@ -442,7 +442,7 @@ priv fn umutablecptrie_build_impl(mut st: IcuCoreState, handle: u64, kind: i32, 
 // Immutable trie exports (`ucptrie_*`)
 // ---------------------------------------------------------------------------
 
-priv fn ucptrie_open_from_binary_impl(mut st: IcuCoreState, kind: i32, width: i32, data: u64, length: i32, actual_length: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn ucptrie_open_from_binary_impl(mut st: IcuCoreState, kind: i32, width: i32, data: u64, length: i32, actual_length: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0u64 }
     if kind < -1i32 || kind > 1i32 || width < -1i32 || width > 2i32 {
@@ -527,7 +527,7 @@ priv fn ucptrie_open_from_binary_impl(mut st: IcuCoreState, kind: i32, width: i3
     }
 }
 
-priv fn ucptrie_to_binary_impl(st: IcuCoreState, handle: u64, data: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn ucptrie_to_binary_impl(st: IcuCoreState, handle: u64, data: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0i32 }
     let .Some(t) = st.tries.get_view(handle) else {
@@ -610,7 +610,7 @@ priv fn ucptrie_internal_small_u8_index_impl(st: IcuCoreState, handle: u64, lead
     if r.available { r.value } else { -1i32 }
 }
 
-priv fn ucptrie_internal_u8_prev_index_impl(st: IcuCoreState, handle: u64, c: i32, start: u64, src: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn ucptrie_internal_u8_prev_index_impl(st: IcuCoreState, handle: u64, c: i32, start: u64, src: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let .Some(t) = st.tries.get_view(handle) else { return -1i32 }
     if t.layout.kind != TRIE_FAST || c < 0x80i32 || c > 0xFFi32 || start == 0u64 || src < start {
         return -1i32
@@ -623,7 +623,7 @@ priv fn ucptrie_internal_u8_prev_index_impl(st: IcuCoreState, handle: u64, c: i3
     if r.available { r.value } else { -1i32 }
 }
 
-priv fn trie_range_valid(start: i32, option: i32, filter: u64, value: u64) -> bool needs { IcuCoreHost } {
+priv fn trie_range_valid(start: i32, option: i32, filter: u64, value: u64) -> bool needs { IcuCoreHost, win32_rt_base.GuestIo } {
     start >= 0i32
         && start <= 0x10FFFFi32
         && option >= 0i32
@@ -632,13 +632,13 @@ priv fn trie_range_valid(start: i32, option: i32, filter: u64, value: u64) -> bo
         && check_optional_output(value, 4u64)
 }
 
-priv fn ucptrie_get_range_impl(st: IcuCoreState, handle: u64, start: i32, option: i32, surrogate: u32, filter: u64, context: u64, value: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn ucptrie_get_range_impl(st: IcuCoreState, handle: u64, start: i32, option: i32, surrogate: u32, filter: u64, context: u64, value: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if !trie_range_valid(start, option, filter, value) { return -1i32 }
     let .Some(t) = st.tries.get_view(handle) else { return -1i32 }
     read_filtered_range("ucptrie_getRange", t.native, start, option, surrogate, filter, context, value)
 }
 
-priv fn umutablecptrie_get_range_impl(st: IcuCoreState, handle: u64, start: i32, option: i32, surrogate: u32, filter: u64, context: u64, value: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn umutablecptrie_get_range_impl(st: IcuCoreState, handle: u64, start: i32, option: i32, surrogate: u32, filter: u64, context: u64, value: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if !trie_range_valid(start, option, filter, value) { return -1i32 }
     let .Some(e) = st.mtries.get_view(handle) else { return -1i32 }
     if filter == 0u64 {

@@ -292,6 +292,7 @@ pub fn vm_apply_mono_config(
 /// in `mono_cleaned_domains` so repeated cleanup is idempotent.
 pub fn ClrVm.mono_jit_cleanup(mut vm: ClrVm, domain_ptr: u64) -> bool needs {
     port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo,
 } {
     if domain_ptr == 0u64 { return false }
     if vm.mono_cleaned_domains.contains(domain_ptr) { return false }
@@ -310,7 +311,7 @@ pub fn ClrVm.mono_jit_cleanup(mut vm: ClrVm, domain_ptr: u64) -> bool needs {
     for i in 0u64..tids.len() {
         let tid = tids[i]
         if vm.threads.get_cloned(tid) is .Some(tptr) && tptr != 0u64 {
-            let tdom = (try port_guest_mem.probe_ld64(tptr + 8u64)).ok() ?? 0u64
+            let tdom = win32_rt_base.rd_u64_io(tptr + 8u64) ?? 0u64
             if tdom == domain_ptr || vm.root_domain == 0u64 {
                 to_detach.push(tid)
             }
@@ -323,9 +324,10 @@ pub fn ClrVm.mono_jit_cleanup(mut vm: ClrVm, domain_ptr: u64) -> bool needs {
     true
 }
 
-/// State-level `mono_jit_cleanup` helper.
-pub fn vm_mono_jit_cleanup(mut st: MscoreeClrState, domain_ptr: u64) -> bool needs {
+/// State-level `mono_jit_cleanup` helper using `win32_rt_base.GuestIo`.
+pub fn vm_mono_jit_cleanup_io(mut st: MscoreeClrState, domain_ptr: u64) -> bool needs {
     port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo,
 } {
     if st.vm.is_none() || domain_ptr == 0u64 { return false }
     let .Some(vm) = std.mem.replace(mut st.vm, .None) else { return false }
@@ -334,4 +336,13 @@ pub fn vm_mono_jit_cleanup(mut st: MscoreeClrState, domain_ptr: u64) -> bool nee
     st.perf_pending_contexts += delta
     st.vm = .Some(move vm)
     ok
+}
+
+/// State-level `mono_jit_cleanup` helper.
+pub fn vm_mono_jit_cleanup(mut st: MscoreeClrState, domain_ptr: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        vm_mono_jit_cleanup_io(mut st, domain_ptr)
+    }
 }

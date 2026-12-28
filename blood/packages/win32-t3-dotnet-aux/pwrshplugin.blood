@@ -72,7 +72,7 @@ priv fn api_wsman_plugin_startup(
     app_id_va: u64,
     extra_va: u64,
     out_ctx_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_ctx_va == 0u64 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return ERROR_INVALID_PARAMETER
@@ -123,7 +123,7 @@ priv fn api_wsman_plugin_shell(
     mut st: DotnetAuxState,
     plugin_ctx: u64,
     extra_va: u64,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(pid) = pwrsh_ctx_u32(plugin_ctx) else { return }
     let extra_info = read_wide_z_opt(extra_va, 1024u64) ?? ""
     let .Some(plugin) = st.pwrsh_plugins.remove(pid) else { return }
@@ -162,7 +162,7 @@ priv fn api_wsman_plugin_command(
     mut st: DotnetAuxState,
     shell_ctx: u64,
     cmd_line_va: u64,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(sh_id) = pwrsh_ctx_u32(shell_ctx) else { return }
     let command_line = read_wide_z_opt(cmd_line_va, 4096u64) ?? ""
     let .Some(sh) = st.pwrsh_shells.remove(sh_id) else { return }
@@ -207,7 +207,7 @@ priv fn api_wsman_plugin_send(
     mut st: DotnetAuxState,
     command_ctx: u64,
     stream_va: u64,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(cmd_id) = pwrsh_ctx_u32(command_ctx) else { return }
     let stream_name = read_wide_z_opt(stream_va, 256u64) ?? "stdin"
     if st.pwrsh_commands.remove(cmd_id) is .Some(cmd) {
@@ -221,7 +221,7 @@ priv fn api_wsman_plugin_signal(
     shell_ctx: u64,
     command_ctx: u64,
     code_va: u64,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let sig = read_wide_z_opt(code_va, 512u64) ?? ""
     let is_term = ascii_lower(sig).contains("terminate")
     if command_ctx != 0u64 {
@@ -274,7 +274,7 @@ priv fn api_get_clr_version_for_ps_version(
     ps_ver_va: u64,
     clr_ver_va: u64,
     cch_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if cch_va == 0u64 { return E_INVALIDARG }
     let ps = read_wide_z_opt(ps_ver_va, 64u64) ?? ""
     let trimmed = ps.trim()

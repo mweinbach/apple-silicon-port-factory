@@ -45,14 +45,14 @@ priv fn ts_alloc_unaligned(mut s: TestScratch, n: u64) -> u64 {
     p + 1u64
 }
 
-priv fn ts_wstr(mut s: TestScratch, text: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn ts_wstr(mut s: TestScratch, text: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let enc = win32_rt_base.utf8_to_utf16le_z(text)
     let p = ts_alloc(mut s, enc.len(), 2u64)
     assert guest_write_slice(p, enc.view_of())
     p
 }
 
-priv fn ts_bytes(mut s: TestScratch, data: [u8]) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn ts_bytes(mut s: TestScratch, data: [u8]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = ts_alloc(mut s, data.len(), 1u64)
     if !data.is_empty() {
         assert guest_write_slice(p, data)
@@ -60,13 +60,13 @@ priv fn ts_bytes(mut s: TestScratch, data: [u8]) -> u64 needs { port_guest_mem.G
     p
 }
 
-priv fn ts_guid(mut s: TestScratch, g: port_bytes.Guid) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn ts_guid(mut s: TestScratch, g: port_bytes.Guid) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = ts_alloc(mut s, 16u64, 1u64)
     assert write_guid(p, g)
     p
 }
 
-priv fn ts_stack(mut s: TestScratch, extras: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn ts_stack(mut s: TestScratch, extras: [u64]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let total = 0x20u64 + extras.len() * 8u64 + 8u64
     let rsp = ts_alloc(mut s, total, 16u64)
     for i in 0u64..extras.len() {
@@ -75,15 +75,15 @@ priv fn ts_stack(mut s: TestScratch, extras: [u64]) -> u64 needs { port_guest_me
     rsp
 }
 
-priv fn ts_read_wstr(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+priv fn ts_read_wstr(va: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     read_guest_wide_buffer(va, 4096u64)
 }
 
-priv fn ts_call(mut st: MscorwksCoreState, obj: u64, slot: u32, args: [u64]) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+priv fn ts_call(mut st: MscorwksCoreState, obj: u64, slot: u32, args: [u64]) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     com_call_raw(mut st, obj, slot, args) ?? 0xDEAD_BEEFu64
 }
 
-priv fn ts_call_hr(mut st: MscorwksCoreState, obj: u64, slot: u32, args: [u64]) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+priv fn ts_call_hr(mut st: MscorwksCoreState, obj: u64, slot: u32, args: [u64]) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     (ts_call(mut st, obj, slot, args) & 0xFFFF_FFFFu64).to_u32().cast_signed()
 }
 
@@ -256,7 +256,7 @@ priv fn release_mock(move sh: std.sync.Shared<std.sync.Mutex<MockState>>) {
     std.sync.Shared.release_mutex(move sh)
 }
 
-priv layer MockHost(move sh: std.sync.Shared<std.sync.Mutex<MockState>>): MscorwksCoreHost needs { port_guest_mem.GuestMemSys } {
+priv layer MockHost(move sh: std.sync.Shared<std.sync.Mutex<MockState>>): MscorwksCoreHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     defer release_mock(move sh)
 
     fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_span(addr, len) }
@@ -671,7 +671,7 @@ priv layer MockHost(move sh: std.sync.Shared<std.sync.Mutex<MockState>>): Mscorw
     }
 }
 
-priv fn make_dummy_com_obj(mut sc: TestScratch, slots: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn make_dummy_com_obj(mut sc: TestScratch, slots: [u64]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let vtbl = ts_alloc(mut sc, slots.len() * 8u64, 8u64)
     for i in 0u64..slots.len() {
         assert guest_wr_u64(vtbl + i * 8u64, slots[i])
@@ -781,7 +781,7 @@ test "slot 0x80 contract and DllRegistry registration match 82 exports" {
 }
 
 test "lifecycle destroy idempotency and default Unavailable fail-closed" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = try new() else { assert false; return }
         assert !st.is_destroyed()
         assert data_exports(st).is_empty()
@@ -831,7 +831,7 @@ test "lifecycle destroy idempotency and default Unavailable fail-closed" {
 // ---------------------------------------------------------------------------
 
 test "IApplicationContext properties interfaces dynamic and cached app dir" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let sh = std.sync.Shared.new_mutex(mock_new())
         provide { MockHost(sh.share()) } {
             let .Ok(st) = try new() else { assert false; return }
@@ -898,7 +898,7 @@ test "IApplicationContext properties interfaces dynamic and cached app dir" {
 }
 
 test "GetIdentityAuthority and GetAppIdAuthority round trip" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         provide { MscorwksCoreHost.Unavailable } {
             let .Ok(st) = try new() else { assert false; return }
             let sc = ts_new(4u64)
@@ -986,7 +986,7 @@ test "GetIdentityAuthority and GetAppIdAuthority round trip" {
 }
 
 test "GetCLRIdentityManager ref list probing and binding policy" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         provide { MscorwksCoreHost.Unavailable } {
             let .Ok(st) = try new() else { assert false; return }
             let sc = ts_new(4u64)

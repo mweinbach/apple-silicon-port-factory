@@ -50,7 +50,7 @@ priv fn debug_addref(mut st: MscoreeCoreState, this_va: u64) -> u32 {
 priv fn debug_release(
     mut st: MscoreeCoreState,
     this_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     let .Some(obj) = st.cor_debugs.remove(this_va) else { return 0u32 }
     if obj.ref_count > 1u32 {
         obj.ref_count -= 1u32
@@ -70,7 +70,7 @@ priv fn debug_qi_bytes(
     this_va: u64,
     iid: [u8; 16],
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !is_accessible(out_va, 8u64, true) { return E_POINTER }
     let _ = guest_wr_u64(out_va, 0u64)
     if !guid_eq(iid, IID_IUNKNOWN) && !guid_eq(iid, IID_ICOR_DEBUG) {
@@ -86,7 +86,7 @@ priv fn debug_qi(
     this_va: u64,
     iid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !is_accessible(out_va, 8u64, true) { return E_POINTER }
     let _ = guest_wr_u64(out_va, 0u64)
     let .Some(iid) = read_guest_guid(iid_va) else { return E_POINTER }
@@ -108,7 +108,7 @@ priv fn debug_initialize(mut st: MscoreeCoreState, this_va: u64) -> i32 {
 priv fn debug_terminate(
     mut st: MscoreeCoreState,
     this_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     if this_va == 0u64 { return E_INVALIDARG }
     let .Some(obj) = st.cor_debugs.remove(this_va) else { return E_INVALIDARG }
     if debug_phase_check(obj.phase) is .Err(hr) {
@@ -133,7 +133,7 @@ priv fn debug_set_managed(
     mut st: MscoreeCoreState,
     this_va: u64,
     callback_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     if callback_va == 0u64 { return E_INVALIDARG }
     let phase = match debug_get_phase(st, this_va) { .Ok(p) => p, .Err(hr) => return hr }
     if debug_phase_check(phase) is .Err(hr) { return hr }
@@ -209,7 +209,7 @@ priv fn debug_set_unmanaged(
     mut st: MscoreeCoreState,
     this_va: u64,
     callback_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     let phase = match debug_get_phase(st, this_va) { .Ok(p) => p, .Err(hr) => return hr }
     if debug_phase_check(phase) is .Err(hr) { return hr }
     if callback_va != 0u64 {
@@ -271,7 +271,7 @@ priv fn debug_create_process(
     info_va: u64,
     options: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || startup_va == 0u64 || info_va == 0u64 || (app_va == 0u64 && cmd_va == 0u64) {
         return E_INVALIDARG
     }
@@ -294,7 +294,7 @@ priv fn debug_attach(
     pid: u32,
     interop: i32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || pid == 0u32 || !is_accessible(out_va, 8u64, true) {
         return E_INVALIDARG
     }
@@ -307,7 +307,7 @@ priv fn debug_get_process(
     st: MscoreeCoreState,
     this_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !is_accessible(out_va, 8u64, true) { return E_INVALIDARG }
     let _ = guest_wr_u64(out_va, 0u64)
     let phase = match debug_get_phase(st, this_va) { .Ok(p) => p, .Err(hr) => return hr }
@@ -326,7 +326,7 @@ priv fn debug_enumerate(
     mut st: MscoreeCoreState,
     this_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !is_accessible(out_va, 8u64, true) { return E_INVALIDARG }
     let _ = guest_wr_u64(out_va, 0u64)
     let phase = match debug_get_phase(st, this_va) { .Ok(p) => p, .Err(hr) => return hr }
@@ -340,7 +340,7 @@ priv fn dispatch_cor_debug_slot(
     mut st: MscoreeCoreState,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     match slot {
         0u64 => i32_to_rax(debug_qi(mut st, a.rcx, a.rdx, a.r8))
         1u64 => debug_addref(mut st, a.rcx).to_u64()
@@ -364,7 +364,7 @@ priv fn dispatch_cor_debug_enum_slot(
     mut st: MscoreeCoreState,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     match slot {
         0u64 => {
             if a.r8 == 0u64 || !is_accessible(a.r8, 8u64, true) { return i32_to_rax(E_POINTER) }
@@ -432,7 +432,7 @@ pub fn create_cor_debug(
     mut st: MscoreeCoreState,
     iid: [u8; 16],
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !is_accessible(out_va, 8u64, true) { return E_POINTER }
     let .Some(vt) = ensure_cor_debug_vtable(mut st) else { return E_OUTOFMEMORY }
     let .Some(obj) = alloc_com_obj(mut st, vt) else { return E_OUTOFMEMORY }
@@ -454,7 +454,7 @@ pub fn create_debugging_interface_from_version(
     revision: i32,
     version_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     if revision < 1i32 || revision > 4i32 || out_va == 0u64 || !is_accessible(out_va, 8u64, true) {
         return E_INVALIDARG
     }

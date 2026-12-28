@@ -48,12 +48,12 @@ priv const M_MONO_CALL_CNT: u64 = 0xB0u64   // u32
 priv const M_FXR_PROP_VAL: u64 = 0xB4u64    // u32 (0="v1", 1="v2", 2=deleted)
 priv const M_WMI_ADDREF_CNT: u64 = 0xB8u64  // u32
 
-priv fn m_inc(va: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn m_inc(va: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let cur = guest_rd_u32(va) ?? 0u32
     let _ = guest_wr_u32(va, cur + 1u32)
 }
 
-priv layer MockHost(cfg: u64): DotnetAuxHost needs { port_guest_mem.GuestMemSys } {
+priv layer MockHost(cfg: u64): DotnetAuxHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
     fn unix_timestamp_secs() -> u32 { 1_700_000_000u32 }
     fn random_guid_bytes() -> Option<[u8; 16]> {
@@ -460,7 +460,7 @@ priv fn t_wrap_pe64(bsjb: [u8]) -> Vec<u8> {
 // ---------------------------------------------------------------------------
 
 test "rometadata dispenser import tables assembly import and reopen" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let mem = t_alloc()
         let cfg = mem
         let stk = mem + 0xC000u64
@@ -654,7 +654,7 @@ test "rometadata dispenser import tables assembly import and reopen" {
 // ---------------------------------------------------------------------------
 
 test "coreclr and hostfxr lifecycle delegates and cache" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let mem = t_alloc()
         let cfg = mem
         let stk = mem + 0xC000u64
@@ -775,7 +775,7 @@ test "coreclr and hostfxr lifecycle delegates and cache" {
 // ---------------------------------------------------------------------------
 
 test "mono wminet_utils xmm3 and fusion mock" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let mem = t_alloc()
         let cfg = mem
         let stk = mem + 0xC000u64

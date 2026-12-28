@@ -34,7 +34,7 @@ priv fn alloc_config_stream(
 pub fn create_checked_input_stream(
     mut st: MscoreeCoreState,
     stream_va: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     if com_method_slot(stream_va, 0u64) is .Err(hr) { return .Err(hr) }
     if com_method_slot(stream_va, 2u64) is .Err(hr) { return .Err(hr) }
     if com_method_slot(stream_va, 3u64) is .Err(hr) { return .Err(hr) }
@@ -51,7 +51,7 @@ pub fn create_config_stream(
     mut st: MscoreeCoreState,
     filename_va: u64,
     stream_out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     if stream_out_va == 0u64 || !is_accessible(stream_out_va, 8u64, true) {
         return E_POINTER
     }
@@ -87,7 +87,7 @@ priv fn config_stream_qi(
     this_va: u64,
     iid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !is_accessible(out_va, 8u64, true) { return E_POINTER }
     let _ = guest_wr_u64(out_va, 0u64)
     if this_va == 0u64 { return E_INVALIDARG }
@@ -113,7 +113,7 @@ priv fn config_stream_addref(mut st: MscoreeCoreState, this_va: u64) -> u32 {
 priv fn config_stream_release(
     mut st: MscoreeCoreState,
     this_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     let .Some(obj) = st.config_streams.remove(this_va) else { return 0u32 }
     if obj.ref_count > 1u32 {
         obj.ref_count -= 1u32
@@ -135,7 +135,7 @@ priv fn config_stream_read(
     buf_va: u64,
     size: u32,
     count_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     if this_va == 0u64 { return E_POINTER }
     let .Some(obj) = st.config_streams.remove(this_va) else { return E_POINTER }
     // Snapshot source and retain a reference before calling out.
@@ -180,7 +180,7 @@ priv fn dispatch_config_stream_slot(
     mut st: MscoreeCoreState,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     match slot {
         0u64 => i32_to_rax(config_stream_qi(mut st, a.rcx, a.rdx, a.r8))
         1u64 => config_stream_addref(mut st, a.rcx).to_u64()

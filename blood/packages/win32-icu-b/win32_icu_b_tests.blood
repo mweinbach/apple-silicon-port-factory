@@ -22,12 +22,12 @@ priv fn alloc_test_pages(count: u64) -> (u64, u64) needs { port_guest_mem.GuestM
     (va, len)
 }
 
-priv fn wr_cstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+priv fn wr_cstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     for i in 0u64..s.len() { wr_u8(va + i, s.byte(i)) }
     wr_u8(va + s.len(), 0u8)
 }
 
-priv fn wr_ascii_u16(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+priv fn wr_ascii_u16(va: u64, s: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     for i in 0u64..s.len() { wr_u16(va + i * 2u64, s.byte(i).to_u16()) }
     wr_u16(va + s.len() * 2u64, 0u16)
 }
@@ -38,7 +38,7 @@ priv fn ascii_to_u16_vec(s: str) -> Vec<u16> {
     move out
 }
 
-priv fn wr_u16_end(va: u64, off: u64, v: u64, big: bool) needs { port_guest_mem.GuestMemSys } {
+priv fn wr_u16_end(va: u64, off: u64, v: u64, big: bool) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if big {
         wr_u8(va + off, ((v >> 8u64) & 0xFFu64).to_u8())
         wr_u8(va + off + 1u64, (v & 0xFFu64).to_u8())
@@ -47,7 +47,7 @@ priv fn wr_u16_end(va: u64, off: u64, v: u64, big: bool) needs { port_guest_mem.
     }
 }
 
-priv fn wr_u32_end(va: u64, off: u64, v: u64, big: bool) needs { port_guest_mem.GuestMemSys } {
+priv fn wr_u32_end(va: u64, off: u64, v: u64, big: bool) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if big {
         wr_u8(va + off, ((v >> 24u64) & 0xFFu64).to_u8())
         wr_u8(va + off + 1u64, ((v >> 16u64) & 0xFFu64).to_u8())
@@ -58,7 +58,7 @@ priv fn wr_u32_end(va: u64, off: u64, v: u64, big: bool) needs { port_guest_mem.
     }
 }
 
-priv fn rd_cstr(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+priv fn rd_cstr(va: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if va == 0u64 { return "" }
     read_cstr_lossy_at(va)
 }
@@ -155,7 +155,7 @@ priv fn mock_icu_release(move sh: std.sync.Shared<std.sync.Mutex<MockIcuState>>)
 
 priv layer MockIcuHost(
     move sh: std.sync.Shared<std.sync.Mutex<MockIcuState>>,
-): IcuBHost needs { port_guest_mem.GuestMemSys } {
+): IcuBHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     defer mock_icu_release(move sh)
 
     fn is_readable(addr: u64, len: u64) -> bool { default_va_accessible(addr, len) }
@@ -425,7 +425,7 @@ test "registration bounds, ASCII sort, XMM predicates, and idempotent destroy" {
 }
 
 test "all 545 exports dispatch cleanly under unavailable fail-closed host" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let (page, plen) = alloc_test_pages(4u64)?
         defer { let _ = (try port_guest_mem.vm_free(page, plen)).is_ok() }
         let st = IcuBState.new()
@@ -476,7 +476,7 @@ test "all 545 exports dispatch cleanly under unavailable fail-closed host" {
 }
 
 test "utrace level clamp, callbacks, function names, vformat, and format varargs" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let (page, plen) = alloc_test_pages(4u64)?
         defer { let _ = (try port_guest_mem.vm_free(page, plen)).is_ok() }
         let sh = std.sync.Shared.new_mutex(mock_icu_new())
@@ -534,7 +534,7 @@ test "utrace level clamp, callbacks, function names, vformat, and format varargs
     }
 }
 
-priv fn build_csel_image(va: u64, big: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn build_csel_image(va: u64, big: bool) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let header: u64 = 24u64
     let index: u64 = 2112u64
     let tdata: u64 = 192u64
@@ -577,7 +577,7 @@ priv fn build_csel_image(va: u64, big: bool) -> u64 needs { port_guest_mem.Guest
 }
 
 test "pure collation sort keys, order fields, spoof image, and CSel validators" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let (page, plen) = alloc_test_pages(4u64)?
         defer { let _ = (try port_guest_mem.vm_free(page, plen)).is_ok() }
         provide { IcuBHost.Unavailable } {
@@ -703,7 +703,7 @@ test "pure collation sort keys, order fields, spoof image, and CSel validators" 
 }
 
 test "conversion guards, transliterator IDs, handle ownership, and utext setup" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let (page, plen) = alloc_test_pages(4u64)?
         defer { let _ = (try port_guest_mem.vm_free(page, plen)).is_ok() }
         let sh = std.sync.Shared.new_mutex(mock_icu_new())
@@ -809,7 +809,7 @@ test "conversion guards, transliterator IDs, handle ownership, and utext setup" 
 }
 
 test "mock host end-to-end bidi, XMM f64 dates/numbers, regex, ucnv, and destroy cleanup" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let (page, plen) = alloc_test_pages(4u64)?
         defer { let _ = (try port_guest_mem.vm_free(page, plen)).is_ok() }
         let sh = std.sync.Shared.new_mutex(mock_icu_new())

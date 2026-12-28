@@ -20,7 +20,7 @@ pub fn strong_name_hash_size(
     mut st: MscoreeClrState,
     alg_id: u32,
     out_bytes_va: u64,
-) -> u8 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> u8 needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     if !writable_u32(out_bytes_va) {
         record_sn_failure(mut st, HR_POINTER)
         return 0u8
@@ -42,7 +42,7 @@ priv fn validate_hash_outputs(
     out_va: u64,
     capacity: u32,
     written_va: u64,
-) -> Result<(DigestAlg, u32), i32> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> Result<(DigestAlg, u32), i32> needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     if !writable_u32(id_va) || !writable_u32(written_va) || !is_accessible(id_va, 4u64, false) {
         return .Err(HR_POINTER)
     }
@@ -70,7 +70,7 @@ priv fn finish_hash_write(
     length: u32,
     written_va: u64,
     digest: [u8],
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     if digest.len() != length.to_u64() { return HR_FAIL }
     if !writable_u32(written_va) || !is_accessible(out_va, length.to_u64(), true) {
         return HR_POINTER
@@ -94,7 +94,7 @@ priv fn compute_blob_digest(
     alg: DigestAlg,
     blob_va: u64,
     size: u32,
-) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     let data: Vec<u8> = if size == 0u32 {
         []
     } else {
@@ -168,7 +168,7 @@ priv fn compute_path_digest(
     name_va: u64,
     wide: bool,
     alg: DigestAlg,
-) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     let path = match read_local_path(name_va, wide) {
         .Ok(p) => move p
         .Err(hr) => return .Err(hr)
@@ -187,7 +187,7 @@ priv fn compute_assembly_metadata_digest(
     name_va: u64,
     wide: bool,
     alg: DigestAlg,
-) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     let path = match read_local_path(name_va, wide) {
         .Ok(p) => move p
         .Err(hr) => return .Err(hr)
@@ -221,7 +221,7 @@ pub fn get_hash_from_blob(
     out_va: u64,
     capacity: u32,
     written_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     let (alg, length) = match validate_hash_outputs(id_va, out_va, capacity, written_va) {
         .Ok(pair) => pair
         .Err(hr) => return hash_hr(mut st, hr)
@@ -240,7 +240,7 @@ pub fn get_hash_from_handle(
     out_va: u64,
     capacity: u32,
     written_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     let (alg, length) = match validate_hash_outputs(id_va, out_va, capacity, written_va) {
         .Ok(pair) => pair
         .Err(hr) => return hash_hr(mut st, hr)
@@ -259,7 +259,7 @@ pub fn get_hash_from_file(
     out_va: u64,
     capacity: u32,
     written_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     let (alg, length) = match validate_hash_outputs(id_va, out_va, capacity, written_va) {
         .Ok(pair) => pair
         .Err(hr) => return hash_hr(mut st, hr)
@@ -278,7 +278,7 @@ pub fn get_hash_from_file_w(
     out_va: u64,
     capacity: u32,
     written_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     let (alg, length) = match validate_hash_outputs(id_va, out_va, capacity, written_va) {
         .Ok(pair) => pair
         .Err(hr) => return hash_hr(mut st, hr)
@@ -297,7 +297,7 @@ pub fn get_hash_from_assembly_file(
     out_va: u64,
     capacity: u32,
     written_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     let (alg, length) = match validate_hash_outputs(id_va, out_va, capacity, written_va) {
         .Ok(pair) => pair
         .Err(hr) => return hash_hr(mut st, hr)
@@ -316,7 +316,7 @@ pub fn get_hash_from_assembly_file_w(
     out_va: u64,
     capacity: u32,
     written_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     let (alg, length) = match validate_hash_outputs(id_va, out_va, capacity, written_va) {
         .Ok(pair) => pair
         .Err(hr) => return hash_hr(mut st, hr)

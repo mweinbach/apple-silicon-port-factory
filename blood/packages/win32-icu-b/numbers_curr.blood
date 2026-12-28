@@ -26,7 +26,7 @@ pub fn message_snapshot(state: IcuBState, fmt: u64) -> Option<MessageSnapshot> {
     })
 }
 
-priv fn clone_cstr_host(mut state: IcuBState, src: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+priv fn clone_cstr_host(mut state: IcuBState, src: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if src == 0u64 { return .Err(U_INTERNAL_PROGRAM_ERROR) }
     let n = cstr_len_host(src)
     let va = alloc_u8_copy_nul(mut state, src, n)
@@ -38,7 +38,7 @@ priv fn clone_cstr_host(mut state: IcuBState, src: u64) -> Result<u64, i32> need
 // Currency ISO 4217 validation, guest registry & CLDR CurrencyMap traversal
 // ---------------------------------------------------------------------------
 
-priv fn read_iso_code(src: u64) -> Result<(u16, u16, u16), i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn read_iso_code(src: u64) -> Result<(u16, u16, u16), i32> needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let n = match checked_terminated_len(src, 4u64, 2u64) {
         .Ok(v) => v
         .Err(e) => return .Err(e)
@@ -47,7 +47,7 @@ priv fn read_iso_code(src: u64) -> Result<(u16, u16, u16), i32> needs { port_gue
     .Ok((rd_u16(src), rd_u16(src + 2u64), rd_u16(src + 4u64)))
 }
 
-priv fn stage_iso_code(mut state: IcuBState, c0: u16, c1: u16, c2: u16) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn stage_iso_code(mut state: IcuBState, c0: u16, c1: u16, c2: u16) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let va = heap_alloc_zero(mut state, 8u64)
     if va != 0u64 {
         wr_u16(va, c0)
@@ -66,7 +66,7 @@ priv fn ascii_upper_u8(b: u8) -> u8 {
     if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
 }
 
-priv fn curr_locale_keyword(mut state: IcuBState, loc: u64, key: str) -> Result<(u64, i32), i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn curr_locale_keyword(mut state: IcuBState, loc: u64, key: str) -> Result<(u64, i32), i32> needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let key_va = intern_cstr(mut state, key)
     let buf = heap_alloc_zero(mut state, 8u64)
     if key_va == 0u64 || buf == 0u64 {
@@ -87,7 +87,7 @@ priv fn curr_locale_keyword(mut state: IcuBState, loc: u64, key: str) -> Result<
     .Ok((buf, n))
 }
 
-priv fn currency_region(mut state: IcuBState, loc: u64) -> Result<(u8, u8, u8, u8), i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn currency_region(mut state: IcuBState, loc: u64) -> Result<(u8, u8, u8, u8), i32> needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let (rg, n) = match curr_locale_keyword(mut state, loc, "rg") {
         .Ok(v) => v
         .Err(e) => return .Err(e)
@@ -129,7 +129,7 @@ priv fn currency_region(mut state: IcuBState, loc: u64) -> Result<(u8, u8, u8, u
     .Ok(out)
 }
 
-priv fn registered_currency(mut state: IcuBState, loc: u64) -> Result<(bool, u16, u16, u16), i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn registered_currency(mut state: IcuBState, loc: u64) -> Result<(bool, u16, u16, u16), i32> needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     if state.curr_regs.is_empty() { return .Ok((false, 0u16, 0u16, 0u16)) }
     let (kv, kn) = match curr_locale_keyword(mut state, loc, "currency") {
         .Ok(v) => v
@@ -153,7 +153,7 @@ priv fn registered_currency(mut state: IcuBState, loc: u64) -> Result<(bool, u16
 }
 
 /// Returns `(original_va, effective_va, has_override)`. Caller frees non-zero VAs.
-priv fn build_currency_locale(mut state: IcuBState, loc: u64) -> Result<(u64, u64, bool), i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn build_currency_locale(mut state: IcuBState, loc: u64) -> Result<(u64, u64, bool), i32> needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let (found, c0, c1, c2) = match registered_currency(mut state, loc) {
         .Ok(v) => v
         .Err(e) => return .Err(e)
@@ -227,7 +227,7 @@ priv fn ures_owned_check(raw: u64, err: i32) -> Result<u64, i32> needs { IcuBHos
     .Ok(raw)
 }
 
-priv fn ures_child_key(mut state: IcuBState, parent: u64, key_va: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ures_child_key(mut state: IcuBState, parent: u64, key_va: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let a: [u64; 13] = [0u64; 13]
     a[0] = parent
     a[1] = key_va
@@ -236,7 +236,7 @@ priv fn ures_child_key(mut state: IcuBState, parent: u64, key_va: u64) -> Result
     ures_owned_check(raw, err)
 }
 
-priv fn ures_child_idx(mut state: IcuBState, parent: u64, idx: i32) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ures_child_idx(mut state: IcuBState, parent: u64, idx: i32) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let a: [u64; 13] = [0u64; 13]
     a[0] = parent
     a[1] = i32_u64(idx)
@@ -245,7 +245,7 @@ priv fn ures_child_idx(mut state: IcuBState, parent: u64, idx: i32) -> Result<u6
     ures_owned_check(raw, err)
 }
 
-priv fn ures_read_date(mut state: IcuBState, item: u64, key: str) -> Result<(bool, f64), i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ures_read_date(mut state: IcuBState, item: u64, key: str) -> Result<(bool, f64), i32> needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let kva = intern_cstr(mut state, key)
     if kva == 0u64 { return .Err(U_MEMORY_ALLOCATION_ERROR) }
     let data = match ures_child_key(mut state, item, kva) {
@@ -283,7 +283,7 @@ priv fn ures_read_date(mut state: IcuBState, item: u64, key: str) -> Result<(boo
     .Ok((true, ((hi << 32i64) | lo).to_f64()))
 }
 
-priv fn ures_read_curr_code(mut state: IcuBState, item: u64) -> Result<(u16, u16, u16), i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ures_read_curr_code(mut state: IcuBState, item: u64) -> Result<(u16, u16, u16), i32> needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let kva = intern_cstr(mut state, "id")
     let sc = heap_alloc_zero(mut state, 8u64)
     if kva == 0u64 || sc == 0u64 {
@@ -302,7 +302,7 @@ priv fn ures_read_curr_code(mut state: IcuBState, item: u64) -> Result<(u16, u16
     .Ok((rd_u16(p), rd_u16(p + 2u64), rd_u16(p + 4u64)))
 }
 
-priv fn currency_at_date(mut state: IcuBState, loc: u64, date: f64, requested: i32) -> Result<(i32, bool, u16, u16, u16), i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn currency_at_date(mut state: IcuBState, loc: u64, date: f64, requested: i32) -> Result<(i32, bool, u16, u16, u16), i32> needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let l = match resolve_optional_locale(loc) {
         .Ok(v) => v
         .Err(e) => return .Err(e)
@@ -440,7 +440,7 @@ priv fn currency_at_date(mut state: IcuBState, loc: u64, date: f64, requested: i
 // umsg_* (8)
 // ---------------------------------------------------------------------------
 
-priv fn umsg_open(mut state: IcuBState, text: u64, length: i32, loc: u64, parse: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn umsg_open(mut state: IcuBState, text: u64, length: i32, loc: u64, parse: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return 0u64 }
     if !IcuBHost.icu_has("umsg_close") {
@@ -541,7 +541,7 @@ priv fn umsg_close(mut state: IcuBState, fmt: u64) needs { port_guest_mem.GuestM
     }
 }
 
-priv fn umsg_clone(mut state: IcuBState, fmt: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn umsg_clone(mut state: IcuBState, fmt: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return 0u64 }
     if !IcuBHost.icu_has("umsg_close") {
@@ -595,7 +595,7 @@ priv fn umsg_get_locale(mut state: IcuBState, fmt: u64) -> u64 needs { port_gues
     if r.ok { r.ret } else { 0u64 }
 }
 
-priv fn umsg_set_locale(mut state: IcuBState, fmt: u64, loc: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn umsg_set_locale(mut state: IcuBState, fmt: u64, loc: u64) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     if !state.num_messages.contains(fmt) { return }
     let .Ok(l) = resolve_optional_locale(loc) else { return }
     let .Ok((orig_va, eff_va, has_ov)) = build_currency_locale(mut state, l) else { return }
@@ -616,7 +616,7 @@ priv fn umsg_set_locale(mut state: IcuBState, fmt: u64, loc: u64) needs { port_g
     }
 }
 
-priv fn umsg_apply_pattern(mut state: IcuBState, fmt: u64, text: u64, length: i32, parse: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn umsg_apply_pattern(mut state: IcuBState, fmt: u64, text: u64, length: i32, parse: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return }
     if !num_check(state, fmt, NUM_KIND_MESSAGE) || !state.num_messages.contains(fmt) {
@@ -711,7 +711,7 @@ priv fn umsg_apply_pattern(mut state: IcuBState, fmt: u64, text: u64, length: i3
     write_err(status, nerr)
 }
 
-priv fn umsg_to_pattern(mut state: IcuBState, fmt: u64, out: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn umsg_to_pattern(mut state: IcuBState, fmt: u64, out: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return -1i32 }
     if !num_check(state, fmt, NUM_KIND_MESSAGE) {
@@ -725,7 +725,7 @@ priv fn umsg_to_pattern(mut state: IcuBState, fmt: u64, out: u64, cap: i32, stat
     n
 }
 
-priv fn umsg_auto_quote_apostrophe(mut state: IcuBState, text: u64, length: i32, out: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn umsg_auto_quote_apostrophe(mut state: IcuBState, text: u64, length: i32, out: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return -1i32 }
     if text == 0u64 || !check_output(out, cap, 2u64) {
@@ -773,7 +773,7 @@ priv fn umsg_auto_quote_apostrophe(mut state: IcuBState, text: u64, length: i32,
 // ucurr_* (16)
 // ---------------------------------------------------------------------------
 
-priv fn ucurr_register(mut state: IcuBState, currency: u64, loc: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ucurr_register(mut state: IcuBState, currency: u64, loc: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return 0u64 }
     let (c0, c1, c2) = match read_iso_code(currency) {
@@ -804,7 +804,7 @@ priv fn ucurr_register(mut state: IcuBState, currency: u64, loc: u64, status: u6
     key
 }
 
-priv fn ucurr_unregister(mut state: IcuBState, key: u64, status: u64) -> i8 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ucurr_unregister(mut state: IcuBState, key: u64, status: u64) -> i8 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return 0i8 }
     let found = 0i8
@@ -819,7 +819,7 @@ priv fn ucurr_unregister(mut state: IcuBState, key: u64, status: u64) -> i8 need
     found
 }
 
-priv fn ucurr_count_currencies(mut state: IcuBState, loc: u64, date_bits: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ucurr_count_currencies(mut state: IcuBState, loc: u64, date_bits: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return 0i32 }
     match currency_at_date(mut state, loc, std.f64.from_bits(date_bits), 0i32) {
@@ -834,7 +834,7 @@ priv fn ucurr_count_currencies(mut state: IcuBState, loc: u64, date_bits: u64, s
     }
 }
 
-priv fn ucurr_for_locale_and_date(mut state: IcuBState, loc: u64, date_bits: u64, index: i32, out: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ucurr_for_locale_and_date(mut state: IcuBState, loc: u64, date_bits: u64, index: i32, out: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return 0i32 }
     if !check_output(out, cap, 2u64) {
@@ -864,7 +864,7 @@ priv fn ucurr_for_locale_and_date(mut state: IcuBState, loc: u64, date_bits: u64
     3i32
 }
 
-priv fn ucurr_for_locale(mut state: IcuBState, loc: u64, out: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ucurr_for_locale(mut state: IcuBState, loc: u64, out: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return 0i32 }
     if !check_output(out, cap, 2u64) {
@@ -917,7 +917,7 @@ priv fn ucurr_for_locale(mut state: IcuBState, loc: u64, out: u64, cap: i32, sta
     n
 }
 
-priv fn ucurr_get_numeric_code(mut state: IcuBState, currency: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ucurr_get_numeric_code(mut state: IcuBState, currency: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let .Ok((c0, c1, c2)) = read_iso_code(currency) else { return 0i32 }
     let va = stage_iso_code(mut state, c0, c1, c2)
     if va == 0u64 { return 0i32 }
@@ -926,7 +926,7 @@ priv fn ucurr_get_numeric_code(mut state: IcuBState, currency: u64) -> i32 needs
     if r.ok { low_i32(r.ret) } else { 0i32 }
 }
 
-priv fn ucurr_get_default_fraction_digits(mut state: IcuBState, currency: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ucurr_get_default_fraction_digits(mut state: IcuBState, currency: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return 0i32 }
     if !IcuBHost.icu_has("ucurr_getDefaultFractionDigits") {
@@ -953,7 +953,7 @@ priv fn ucurr_get_default_fraction_digits(mut state: IcuBState, currency: u64, s
     if ok { low_i32(ret) } else { 0i32 }
 }
 
-priv fn ucurr_get_default_fraction_digits_for_usage(mut state: IcuBState, currency: u64, usage: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ucurr_get_default_fraction_digits_for_usage(mut state: IcuBState, currency: u64, usage: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return 0i32 }
     if (usage != 0i32 && usage != 1i32) || !IcuBHost.icu_has("ucurr_getDefaultFractionDigitsForUsage") {
@@ -981,7 +981,7 @@ priv fn ucurr_get_default_fraction_digits_for_usage(mut state: IcuBState, curren
     if ok { low_i32(ret) } else { 0i32 }
 }
 
-priv fn ucurr_get_rounding_increment(mut state: IcuBState, currency: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ucurr_get_rounding_increment(mut state: IcuBState, currency: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return 0u64 }
     if !IcuBHost.icu_has("ucurr_getRoundingIncrement") {
@@ -1008,7 +1008,7 @@ priv fn ucurr_get_rounding_increment(mut state: IcuBState, currency: u64, status
     if ok { fbits } else { 0u64 }
 }
 
-priv fn ucurr_get_rounding_increment_for_usage(mut state: IcuBState, currency: u64, usage: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ucurr_get_rounding_increment_for_usage(mut state: IcuBState, currency: u64, usage: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return 0u64 }
     if (usage != 0i32 && usage != 1i32) || !IcuBHost.icu_has("ucurr_getRoundingIncrementForUsage") {
@@ -1036,7 +1036,7 @@ priv fn ucurr_get_rounding_increment_for_usage(mut state: IcuBState, currency: u
     if ok { fbits } else { 0u64 }
 }
 
-priv fn ucurr_is_available(mut state: IcuBState, currency: u64, from_bits: u64, to_bits: u64, status: u64) -> i8 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ucurr_is_available(mut state: IcuBState, currency: u64, from_bits: u64, to_bits: u64, status: u64) -> i8 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return 0i8 }
     if !IcuBHost.icu_has("ucurr_isAvailable") {
@@ -1065,7 +1065,7 @@ priv fn ucurr_is_available(mut state: IcuBState, currency: u64, from_bits: u64, 
     if ok { low_i8(ret) } else { 0i8 }
 }
 
-priv fn ucurr_get_name(mut state: IcuBState, currency: u64, loc: u64, style: i32, choice: u64, length: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ucurr_get_name(mut state: IcuBState, currency: u64, loc: u64, style: i32, choice: u64, length: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return 0u64 }
     let .Ok(l) = resolve_optional_locale(loc) else {
@@ -1111,7 +1111,7 @@ priv fn ucurr_get_name(mut state: IcuBState, currency: u64, loc: u64, style: i32
     out
 }
 
-priv fn ucurr_get_plural_name(mut state: IcuBState, currency: u64, loc: u64, choice: u64, plural_count: u64, length: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ucurr_get_plural_name(mut state: IcuBState, currency: u64, loc: u64, choice: u64, plural_count: u64, length: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return 0u64 }
     let .Ok(l) = resolve_optional_locale(loc) else {
@@ -1161,7 +1161,7 @@ priv fn ucurr_get_plural_name(mut state: IcuBState, currency: u64, loc: u64, cho
     out
 }
 
-priv fn ucurr_open_iso_currencies(mut state: IcuBState, types: u32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ucurr_open_iso_currencies(mut state: IcuBState, types: u32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return 0u64 }
     let a: [u64; 13] = [0u64; 13]
@@ -1171,7 +1171,7 @@ priv fn ucurr_open_iso_currencies(mut state: IcuBState, types: u32, status: u64)
     if ok { register_enum(mut state, raw, nerr) } else { 0u64 }
 }
 
-priv fn ucurr_get_keyword_values_for_locale(mut state: IcuBState, key: u64, loc: u64, common: i8, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ucurr_get_keyword_values_for_locale(mut state: IcuBState, key: u64, loc: u64, common: i8, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return 0u64 }
     if !IcuBHost.icu_has("ucurr_getKeywordValuesForLocale") {

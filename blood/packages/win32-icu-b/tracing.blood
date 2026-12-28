@@ -35,7 +35,7 @@ priv fn utrace_set_functions(mut state: IcuBState, context: u64, entry: u64, exi
     state.trace_data = data
 }
 
-priv fn utrace_get_functions(state: IcuBState, context: u64, entry: u64, exit: u64, data: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn utrace_get_functions(state: IcuBState, context: u64, entry: u64, exit: u64, data: u64) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     if !text_span(context, 1u64, 8u64, true)
         || !text_span(entry, 1u64, 8u64, true)
         || !text_span(exit, 1u64, 8u64, true)
@@ -86,7 +86,7 @@ priv struct TraceSlots {
     limit: u64
 }
 
-priv fn trace_slot_next(mut s: TraceSlots) -> Option<u64> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn trace_slot_next(mut s: TraceSlots) -> Option<u64> needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     if s.cur == 0u64 { return .None }
     let .Some(end) = checked_add64(s.cur, 8u64) else { return .None }
     let .Some(size) = checked_sub64(end, s.start) else { return .None }
@@ -113,7 +113,7 @@ priv fn trace_advance(mut t: TraceText, count: u64) -> Option<u64> {
     .Some(old)
 }
 
-priv fn trace_put(mut t: TraceText, byte: u8, indent: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn trace_put(mut t: TraceText, byte: u8, indent: u64) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if t.len == 0u64
         || (t.len < t.capacity && t.newline && byte != 0u8 && byte != 10u8)
         || (t.len >= t.capacity && byte == 10u8)
@@ -136,11 +136,11 @@ priv fn trace_put(mut t: TraceText, byte: u8, indent: u64) -> bool needs { port_
     true
 }
 
-priv fn trace_char(mut t: TraceText, c: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn trace_char(mut t: TraceText, c: u8) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     trace_put(mut t, c, t.indent)
 }
 
-priv fn trace_hex(mut t: TraceText, value: u64, digits: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn trace_hex(mut t: TraceText, value: u64, digits: u64) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let i = digits
     while i > 0u64 {
         i -= 1u64
@@ -150,7 +150,7 @@ priv fn trace_hex(mut t: TraceText, value: u64, digits: u64) -> bool needs { por
     true
 }
 
-priv fn trace_null_lit(mut t: TraceText) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn trace_null_lit(mut t: TraceText) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let s: str = "*NULL*"
     for i in 0u64..s.len() {
         if !trace_char(mut t, s.byte(i)) { return false }
@@ -158,7 +158,7 @@ priv fn trace_null_lit(mut t: TraceText) -> bool needs { port_guest_mem.GuestMem
     trace_char(mut t, 0u8)
 }
 
-priv fn trace_string(mut t: TraceText, text_va: u64) -> bool needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn trace_string(mut t: TraceText, text_va: u64) -> bool needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     if text_va == 0u64 { return trace_null_lit(mut t) }
     let .Ok(n) = checked_text_len(text_va, -1i32, 1u64) else { return false }
     for i in 0u64..n {
@@ -167,14 +167,14 @@ priv fn trace_string(mut t: TraceText, text_va: u64) -> bool needs { port_guest_
     trace_char(mut t, 0u8)
 }
 
-priv fn trace_vector_len(data: u64, length: i32, width: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn trace_vector_len(data: u64, length: i32, width: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     if length < -1i32 { return .Some(0u64) }
     let .Ok(n) = checked_text_len(data, length, width) else { return .None }
     let extra: u64 = if length == -1i32 { 1u64 } else { 0u64 }
     checked_add64(n, extra)
 }
 
-priv fn trace_integers(mut t: TraceText, data: u64, length: i32, width: u64) -> bool needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn trace_integers(mut t: TraceText, data: u64, length: i32, width: u64) -> bool needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let .Some(n) = trace_vector_len(data, length, width) else { return false }
     let digits = width * 2u64
     let .Some(prod) = checked_mul64(n, digits + 1u64) else { return false }
@@ -193,12 +193,12 @@ priv fn trace_integers(mut t: TraceText, data: u64, length: i32, width: u64) -> 
     true
 }
 
-priv fn trace_wide(mut t: TraceText, text_va: u64, length: i32) -> bool needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn trace_wide(mut t: TraceText, text_va: u64, length: i32) -> bool needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     if text_va == 0u64 { return trace_null_lit(mut t) }
     trace_integers(mut t, text_va, length, 2u64)
 }
 
-priv fn trace_vector(mut t: TraceText, kind: u8, data: u64, length: i32) -> bool needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn trace_vector(mut t: TraceText, kind: u8, data: u64, length: i32) -> bool needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     if data == 0u64 {
         if !trace_null_lit(mut t) { return false }
         if !trace_char(mut t, 32u8) { return false }
@@ -247,7 +247,7 @@ priv fn trace_render(
     indent: i32,
     fmt: u64,
     mut slots: TraceSlots,
-) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let cap = if capacity < 0i32 { 0i32 } else { capacity }
     if !check_output(out, cap, 1u64) { return 0i32 }
     let .Ok(spec_len) = checked_text_len(fmt, -1i32, 1u64) else { return 0i32 }
@@ -354,7 +354,7 @@ priv fn utrace_vformat(
     indent: i32,
     fmt: u64,
     args_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let slots = TraceSlots { start: args_va, cur: args_va, limit: std.u64.MAX }
     trace_render(out, capacity, indent, fmt, mut slots)
 }
@@ -365,7 +365,7 @@ priv fn utrace_format(
     indent: i32,
     fmt: u64,
     rsp: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let start = match checked_add64(rsp, WIN64_STACK_ARG_OFFSET) {
         .Some(v) => v
         .None => return 0i32

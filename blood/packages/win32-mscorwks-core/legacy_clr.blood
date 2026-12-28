@@ -61,7 +61,7 @@ priv fn format_u32_hex_case(v: u32, upper: bool) -> str {
     out
 }
 
-priv fn format_printf_template(tmpl: str, marker_va: u64) -> str needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+priv fn format_printf_template(tmpl: str, marker_va: u64) -> str needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if !tmpl.contains("%") || marker_va == 0u64 || !readable(marker_va, 8u64) {
         return tmpl.clone()
     }
@@ -142,7 +142,7 @@ priv fn format_printf_template(tmpl: str, marker_va: u64) -> str needs { port_gu
     out
 }
 
-priv fn fill_error_info(mut st: MscorwksCoreState, msg: str, help_ctx: u32) needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+priv fn fill_error_info(mut st: MscorwksCoreState, msg: str, help_ctx: u32) needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     let create_ptr: u64 = match MscorwksCoreHost.create_error_info() {
         .Handled { hr, ptr } => {
             if hr < 0i32 || ptr == 0u64 { return }
@@ -188,7 +188,7 @@ priv fn fill_error_info(mut st: MscorwksCoreState, msg: str, help_ctx: u32) need
 }
 
 /// `HRESULT __cdecl PostErrorVA(HRESULT hrRpt, va_list marker)`
-pub fn op_post_error_va(mut st: MscorwksCoreState, hr_rpt: i32, marker_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+pub fn op_post_error_va(mut st: MscorwksCoreState, hr_rpt: i32, marker_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if hr_rpt >= 0i32 || hr_rpt == E_OUTOFMEMORY || hr_rpt == COR_E_STACKOVERFLOW {
         return hr_rpt
     }
@@ -216,7 +216,7 @@ pub fn op_post_error_va(mut st: MscorwksCoreState, hr_rpt: i32, marker_va: u64) 
 // 2. DllGetClassObjectInternal (IClassFactory, 5 slots)
 // ---------------------------------------------------------------------------
 
-priv fn cf_create_instance(st: MscorwksCoreState, clsid: port_bytes.Guid, p_unk_outer: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+priv fn cf_create_instance(st: MscorwksCoreState, clsid: port_bytes.Guid, p_unk_outer: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if !writable_out_ptr(st, ppv_va) { return E_POINTER }
     let _ = guest_wr_u64(ppv_va, 0u64)
     if p_unk_outer != 0u64 { return CLASS_E_NOAGGREGATION }
@@ -261,7 +261,7 @@ priv fn cf_create_instance(st: MscorwksCoreState, clsid: port_bytes.Guid, p_unk_
     CLASS_E_CLASSNOTAVAILABLE
 }
 
-pub fn dispatch_class_factory_slot(mut st: MscorwksCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+pub fn dispatch_class_factory_slot(mut st: MscorwksCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if slot == 0u32 {
         let iid_opt = read_guest_guid(a.rdx)
         if !writable_out_ptr(st, a.r8) { return hr_to_rax(E_POINTER) }
@@ -312,7 +312,7 @@ pub fn dispatch_class_factory_slot(mut st: MscorwksCoreState, slot: u32, a: Win6
 }
 
 /// `STDAPI DllGetClassObjectInternal(REFCLSID rclsid, REFIID riid, LPVOID *ppv)`
-pub fn op_dll_get_class_object_internal(mut st: MscorwksCoreState, rclsid_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+pub fn op_dll_get_class_object_internal(mut st: MscorwksCoreState, rclsid_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if !writable_out_ptr(st, ppv_va) { return E_POINTER }
     let _ = guest_wr_u64(ppv_va, 0u64)
     let .Some(clsid) = read_guest_guid(rclsid_va) else { return E_POINTER }
@@ -335,7 +335,7 @@ pub fn op_dll_get_class_object_internal(mut st: MscorwksCoreState, rclsid_va: u6
 // ---------------------------------------------------------------------------
 
 /// `STDAPI GetHistoryFileDirectory(LPWSTR wzDir, DWORD *pdwSize)`
-pub fn op_get_history_file_directory(st: MscorwksCoreState, wz_dir: u64, pdw_size: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+pub fn op_get_history_file_directory(st: MscorwksCoreState, wz_dir: u64, pdw_size: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if pdw_size == 0u64 { return E_INVALIDARG }
     if !writable_guest(st, pdw_size, 4u64) { return E_POINTER }
     let cap = (guest_rd_u32(pdw_size) ?? 0u32).to_u64()
@@ -428,7 +428,7 @@ priv fn split_dir_incl_sep(win_path: str) -> Option<(str, str)> {
 }
 
 /// `STDAPI CopyPDBs(IAssembly *pAsm)`
-pub fn op_copy_pdbs(mut st: MscorwksCoreState, p_asm: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+pub fn op_copy_pdbs(mut st: MscorwksCoreState, p_asm: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if p_asm == 0u64 { return E_INVALIDARG }
     if validated_com_method(p_asm, 3u32).is_err()
         || validated_com_method(p_asm, 5u32).is_err()
@@ -533,7 +533,7 @@ pub fn op_copy_pdbs(mut st: MscorwksCoreState, p_asm: u64) -> i32 needs { port_g
 // 5. PreBindAssembly & PreBindAssemblyEx
 // ---------------------------------------------------------------------------
 
-priv fn app_ctx_read_bytes(mut st: MscorwksCoreState, p_app_ctx: u64, key: str) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+priv fn app_ctx_read_bytes(mut st: MscorwksCoreState, p_app_ctx: u64, key: str) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     let .Some(key_va) = scratch_wide_z(mut st, key) else { return .None }
     let .Some(cb_va) = scratch_alloc(mut st, 4u64) else {
         scratch_free(mut st, key_va)
@@ -560,7 +560,7 @@ priv fn app_ctx_read_bytes(mut st: MscorwksCoreState, p_app_ctx: u64, key: str) 
     data
 }
 
-priv fn load_app_config_xml(mut st: MscorwksCoreState, p_app_ctx: u64) -> Option<str> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+priv fn load_app_config_xml(mut st: MscorwksCoreState, p_app_ctx: u64) -> Option<str> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if app_ctx_read_bytes(mut st, p_app_ctx, "DISALLOW_APP_REDIRECTS") is .Some(dis) {
         for i in 0u64..dis.len() {
             if dis[i] != 0u8 { return .None }
@@ -598,7 +598,7 @@ priv fn load_app_config_xml(mut st: MscorwksCoreState, p_app_ctx: u64) -> Option
     decode_xml_text_bytes(file_bytes.view_of()).ok()
 }
 
-priv fn prebind_clone_name(mut st: MscorwksCoreState, p_name: u64, pp_post: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+priv fn prebind_clone_name(mut st: MscorwksCoreState, p_name: u64, pp_post: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     let .Some(out_va) = scratch_alloc(mut st, 8u64) else { return E_OUTOFMEMORY }
     let hr = com_call_hr(mut st, p_name, 11u32, [out_va])
     let cloned = guest_rd_u64(out_va) ?? 0u64
@@ -617,7 +617,7 @@ pub fn op_pre_bind_assembly_ex(
     pwz_rt_ver: u64,
     pp_post: u64,
     pv_reserved: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if pp_post == 0u64 { return E_INVALIDARG }
     if !writable_out_ptr(st, pp_post) { return E_POINTER }
     let _ = guest_wr_u64(pp_post, 0u64)
@@ -749,7 +749,7 @@ pub fn op_pre_bind_assembly(
     p_asm_parent: u64,
     pp_post: u64,
     pv_reserved: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     op_pre_bind_assembly_ex(mut st, p_app_ctx, p_name, p_asm_parent, 0u64, pp_post, pv_reserved)
 }
 
@@ -763,7 +763,7 @@ pub fn op_get_assembly_identity_from_file(
     file_va: u64,
     riid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if !writable_out_ptr(st, out_va) { return E_POINTER }
     let _ = guest_wr_u64(out_va, 0u64)
     if file_va == 0u64 { return E_INVALIDARG }

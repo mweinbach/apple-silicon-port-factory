@@ -23,7 +23,7 @@ priv fn decode_utf8_tail_guest(
     tail: u64,
     available: u64,
     allow_surrogates: bool,
-) -> CpStep needs { port_guest_mem.GuestMemSys } {
+) -> CpStep needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let init = 0u8
     let width = 0u64
     if lead >= 0xC2u8 && lead <= 0xDFu8 {
@@ -95,7 +95,7 @@ priv fn decode_utf8_tail_slice(
     CpStep { cp, width }
 }
 
-priv fn decode_java_tail_guest(lead: u8, tail: u64, available: u64) -> CpStep needs { port_guest_mem.GuestMemSys } {
+priv fn decode_java_tail_guest(lead: u8, tail: u64, available: u64) -> CpStep needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lead >= 0xC0u8 && lead <= 0xEFu8 && available != 0u64 {
         let b1 = guest_rd_u8(tail) ?? 0u8
         if b1 >= 0x80u8 && b1 <= 0xBFu8 {
@@ -138,7 +138,7 @@ priv fn transcode_validate(
     subchar: i32,
     num_subs: u64,
     status: u64,
-) -> TranscodePre needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+) -> TranscodePre needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) {
         return TranscodePre { ok: false, incoming: err, limit: 0u64 }
@@ -183,7 +183,7 @@ priv fn transcode_finish(
     incoming: i32,
     needed_u64: u64,
     subs: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if needed_u64 > 2_147_483_647u64 {
         write_err(status, U_INDEX_OUTOFBOUNDS_ERROR)
         return 0u64
@@ -207,7 +207,7 @@ priv fn transcode_finish(
     dest
 }
 
-priv fn u16_push_point_guest(dest: u64, cap: u64, mut needed: u64, cp: i32) needs { port_guest_mem.GuestMemSys } {
+priv fn u16_push_point_guest(dest: u64, cap: u64, mut needed: u64, cp: i32) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if cp > 0xFFFFi32 {
         if needed < cap { guest_wr_u16(wrap_add64(dest, needed * 2u64), i32_low_u16(0xD7C0i32 + (cp >> 10i32))) }
         needed += 1u64
@@ -229,7 +229,7 @@ priv fn encode_utf8_impl(
     num_subs: u64,
     status: u64,
     java: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let pre = transcode_validate(dest, cap, 1u64, out_len, src, src_len, 2u64, subchar, num_subs, status)
     if !pre.ok { return 0u64 }
     let cap_u = cap.to_u64()
@@ -276,7 +276,7 @@ priv fn decode_utf8_impl(
     num_subs: u64,
     status: u64,
     java: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let pre = transcode_validate(dest, cap, 2u64, out_len, src, src_len, 1u64, subchar, num_subs, status)
     if !pre.ok { return 0u64 }
     let cap_u = cap.to_u64()
@@ -324,7 +324,7 @@ priv fn u_str_from_utf8_lenient(
     src: u64,
     src_len: i32,
     status: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let pre = transcode_validate(dest, cap, 2u64, out_len, src, src_len, 1u64, -1i32, 0u64, status)
     if !pre.ok { return 0u64 }
     if src_len > cap {
@@ -386,7 +386,7 @@ priv fn u_str_to_utf32_with_sub(
     subchar: i32,
     num_subs: u64,
     status: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let pre = transcode_validate(dest, cap, 4u64, out_len, src, src_len, 2u64, subchar, num_subs, status)
     if !pre.ok { return 0u64 }
     let cap_u = cap.to_u64()
@@ -420,7 +420,7 @@ priv fn u_str_from_utf32_with_sub(
     subchar: i32,
     num_subs: u64,
     status: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let pre = transcode_validate(dest, cap, 2u64, out_len, src, src_len, 4u64, subchar, num_subs, status)
     if !pre.ok { return 0u64 }
     let cap_u = cap.to_u64()
@@ -454,7 +454,7 @@ priv fn u_str_to_wcs(
     src: u64,
     src_len: i32,
     status: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return dest }
     let units = read_u16_aligned(src, src_len)
@@ -486,7 +486,7 @@ priv fn utf8_result_cp(cp: i32, strict: i8, width: u64) -> i32 {
     }
 }
 
-priv fn utf8_next_char_safe_body(s: u64, index: u64, length: i32, lead: i32, strict: i8) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn utf8_next_char_safe_body(s: u64, index: u64, length: i32, lead: i32, strict: i8) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if s == 0u64 || index == 0u64 || lead < 0xC2i32 || lead > 0xF4i32 {
         return utf8_error_cp(strict, 1u64)
     }
@@ -504,7 +504,7 @@ priv struct Utf8Prev {
     pos: i32 = 0i32
 }
 
-priv fn utf8_previous_guest(s: u64, start: i32, i: i32, trail: i32, allow_surrogates: bool) -> Utf8Prev needs { port_guest_mem.GuestMemSys } {
+priv fn utf8_previous_guest(s: u64, start: i32, i: i32, trail: i32, allow_surrogates: bool) -> Utf8Prev needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if s == 0u64 || start < 0i32 || i <= start || trail < 0x80i32 || trail > 0xBFi32 {
         return Utf8Prev { cp: -1i32, pos: i }
     }
@@ -550,7 +550,7 @@ priv fn utf8_previous_slice(s: [u8], start: i32, i: i32, trail: i32, allow_surro
     Utf8Prev { cp: -1i32, pos: i }
 }
 
-priv fn utf8_prev_char_safe_body(s: u64, start: i32, index: u64, trail: i32, strict: i8) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn utf8_prev_char_safe_body(s: u64, start: i32, index: u64, trail: i32, strict: i8) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if index == 0u64 { return utf8_error_cp(strict, 1u64) }
     let i = guest_rd_i32(index) ?? 0i32
     let r = utf8_previous_guest(s, start, i, trail, strict == -2i8)
@@ -558,13 +558,13 @@ priv fn utf8_prev_char_safe_body(s: u64, start: i32, index: u64, trail: i32, str
     utf8_result_cp(r.cp, strict, (i - r.pos).to_u64() + 1u64)
 }
 
-priv fn utf8_back1_safe_body(s: u64, start: i32, i: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn utf8_back1_safe_body(s: u64, start: i32, i: i32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if s == 0u64 || start < 0i32 || i <= start { return i }
     let trail = (guest_rd_u8(wrap_add64(s, i.to_u64())) ?? 0u8).to_i32()
     utf8_previous_guest(s, start, i, trail, false).pos
 }
 
-priv fn utf8_append_char_safe_body(s: u64, i: i32, capacity: i32, cp: i32, is_error: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn utf8_append_char_safe_body(s: u64, i: i32, capacity: i32, cp: i32, is_error: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let avail = if s != 0u64 && i >= 0i32 && i < capacity { (capacity - i).to_u64() } else { 0u64 }
     let bytes: Vec<u8> = if is_scalar_cp(cp) { encode_multibyte_utf8(cp) } else { [] }
     if bytes.is_empty() || bytes.len() > avail {
@@ -596,7 +596,7 @@ priv struct EscRes {
     end: u64 = 0u64
 }
 
-priv fn esc_fetch(is_cb: bool, src_or_cb: u64, ctx: u64, limit: u64, idx: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn esc_fetch(is_cb: bool, src_or_cb: u64, ctx: u64, limit: u64, idx: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if is_cb {
         if idx >= limit || !valid_callback(src_or_cb) { return .None }
         let .Some(v) = IcuCoreHost.call_guest(src_or_cb, idx, ctx, 0u64, 0u64) else { return .None }
@@ -607,7 +607,7 @@ priv fn esc_fetch(is_cb: bool, src_or_cb: u64, ctx: u64, limit: u64, idx: u64) -
     if b == 0u8 { .None } else { .Some(b.to_u16()) }
 }
 
-priv fn escape_piece(is_cb: bool, src: u64, ctx: u64, limit: u64, start: u64) -> EscRes needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn escape_piece(is_cb: bool, src: u64, ctx: u64, limit: u64, start: u64) -> EscRes needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let .Some(first) = esc_fetch(is_cb, src, ctx, limit, start) else { return EscRes {} }
     let i = start + 1u64
     let base = 0i32
@@ -686,7 +686,7 @@ priv fn escape_piece(is_cb: bool, src: u64, ctx: u64, limit: u64, start: u64) ->
     EscRes { ok: true, cp: cp_u.cast_signed(), end: i }
 }
 
-priv fn unescape_one(is_cb: bool, src: u64, ctx: u64, limit: u64, start: u64) -> EscRes needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn unescape_one(is_cb: bool, src: u64, ctx: u64, limit: u64, start: u64) -> EscRes needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let first = escape_piece(is_cb, src, ctx, limit, start)
     if !first.ok { return first }
     if first.cp >= 0xD800i32 && first.cp <= 0xDBFFi32 {
@@ -705,7 +705,7 @@ priv fn unescape_one(is_cb: bool, src: u64, ctx: u64, limit: u64, start: u64) ->
     first
 }
 
-priv fn u_unescape_at(char_at: u64, offset: u64, length: i32, context: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn u_unescape_at(char_at: u64, offset: u64, length: i32, context: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if !valid_callback(char_at) || !text_span(offset, 1u64, 4u64, true) || length <= 0i32 {
         return -1i32
     }
@@ -717,7 +717,7 @@ priv fn u_unescape_at(char_at: u64, offset: u64, length: i32, context: u64) -> i
     r.cp
 }
 
-priv fn u_unescape_impl(src: u64, dest: u64, dest_cap: i32) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn u_unescape_impl(src: u64, dest: u64, dest_cap: i32) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let cap = if dest == 0u64 { 0u64 } else { max_i32(dest_cap, 0i32).to_u64() }
     let i = 0u64
     let needed = 0u64
@@ -754,7 +754,7 @@ priv fn u_unescape_impl(src: u64, dest: u64, dest_cap: i32) -> i32 needs { port_
 // Version, lifecycle, and error names
 // ---------------------------------------------------------------------------
 
-priv fn ver_byte_at(is_wide: bool, text: u64, idx: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+priv fn ver_byte_at(is_wide: bool, text: u64, idx: u64) -> u8 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if text == 0u64 { return 0u8 }
     if is_wide {
         if idx >= 20u64 { return 0u8 }
@@ -765,7 +765,7 @@ priv fn ver_byte_at(is_wide: bool, text: u64, idx: u64) -> u8 needs { port_guest
     }
 }
 
-priv fn parse_version_guest(is_wide: bool, text: u64) -> HostVer needs { port_guest_mem.GuestMemSys } {
+priv fn parse_version_guest(is_wide: bool, text: u64) -> HostVer needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let f: Vec<u8> = [0u8, 0u8, 0u8, 0u8]
     let i = 0u64
     for slot in 0u64..4u64 {
@@ -796,18 +796,18 @@ priv fn parse_version_guest(is_wide: bool, text: u64) -> HostVer needs { port_gu
     HostVer { available: true, status: 0i32, v0: f[0u64], v1: f[1u64], v2: f[2u64], v3: f[3u64] }
 }
 
-priv fn u_version_from_string(version: u64, text: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn u_version_from_string(version: u64, text: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if version == 0u64 { return }
     let v = if text == 0u64 { HostVer {} } else { parse_version_guest(false, text) }
     write_ver_to_guest(version, v)
 }
 
-priv fn u_version_from_ustring(version: u64, text: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn u_version_from_ustring(version: u64, text: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if version == 0u64 { return }
     write_ver_to_guest(version, parse_version_guest(true, text))
 }
 
-priv fn u_version_to_string(version: u64, text: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn u_version_to_string(version: u64, text: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if text == 0u64 { return }
     if version == 0u64 {
         guest_wr_u8(text, 0u8)
@@ -841,13 +841,13 @@ priv fn u_version_to_string(version: u64, text: u64) needs { port_guest_mem.Gues
     guest_wr_u8(dst, 0u8)
 }
 
-priv fn u_get_version_impl(op: str, version_array: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn u_get_version_impl(op: str, version_array: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if !text_span(version_array, 4u64, 1u64, true) { return }
     let v = IcuCoreHost.call_ver_get(op)
     if v.available { write_ver_to_guest(version_array, v) }
 }
 
-priv fn u_get_data_version(version: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn u_get_data_version(version: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return }
     if !text_span(version, 4u64, 1u64, true) {
@@ -863,20 +863,20 @@ priv fn u_get_data_version(version: u64, status: u64) needs { port_guest_mem.Gue
     write_err(status, v.status)
 }
 
-priv fn u_char_age(c: i32, version_array: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn u_char_age(c: i32, version_array: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if version_array == 0u64 { return }
     let v = IcuCoreHost.call_ver_i32("u_charAge", c)
     write_ver_to_guest(version_array, if v.available { v } else { HostVer {} })
 }
 
-priv fn u_init_impl(status: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn u_init_impl(status: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return }
     let r = IcuCoreHost.call_status("u_init", err)
     write_err(status, if r.available { r.status } else { U_UNSUPPORTED_ERROR })
 }
 
-priv fn u_set_memory_functions(_ctx: u64, a: u64, r: u64, f: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn u_set_memory_functions(_ctx: u64, a: u64, r: u64, f: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return }
     if a == 0u64 || r == 0u64 || f == 0u64 {
@@ -886,7 +886,7 @@ priv fn u_set_memory_functions(_ctx: u64, a: u64, r: u64, f: u64, status: u64) n
     write_err(status, U_UNSUPPORTED_ERROR)
 }
 
-priv fn u_error_name(mut st: IcuCoreState, code: i32) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn u_error_name(mut st: IcuCoreState, code: i32) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let r = IcuCoreHost.call_str_i32("u_errorName", code)
     if r.available && r.found {
         return intern_cstr_bytes(mut st, r.data)
@@ -915,7 +915,7 @@ priv fn u_error_name(mut st: IcuCoreState, code: i32) -> u64 needs { port_guest_
 // Stateless BiDi (`ubidi_reorder*`, `ubidi_invertMap`, `ubidi_writeReverse`)
 // ---------------------------------------------------------------------------
 
-priv fn reorder_bidi_levels(levels: u64, length: i32, map: u64, logical: bool) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn reorder_bidi_levels(levels: u64, length: i32, map: u64, logical: bool) needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if length <= 0i32 || !text_span(levels, length.to_u64(), 1u64, false) || !text_span(map, length.to_u64(), 4u64, true) {
         return
     }
@@ -969,7 +969,7 @@ priv fn reorder_bidi_levels(levels: u64, length: i32, map: u64, logical: bool) n
     }
 }
 
-priv fn ubidi_invert_map(src: u64, dest: u64, length: i32) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn ubidi_invert_map(src: u64, dest: u64, length: i32) needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if dest == 0u64 || length <= 0i32 || !text_span(src, length.to_u64(), 4u64, false) { return }
     let max_idx = -1i32
     for i in 0u64..length.to_u64() {
@@ -1005,7 +1005,7 @@ priv fn ubidi_write_reverse(
     capacity: i32,
     options: u16,
     status: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0i32 }
     if src == 0u64 || length < -1i32 || capacity < 0i32 || (capacity != 0i32 && dest == 0u64) {

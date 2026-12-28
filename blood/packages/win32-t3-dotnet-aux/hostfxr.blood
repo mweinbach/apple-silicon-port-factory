@@ -27,7 +27,7 @@ priv fn hostfxr_cache_wide(
     mut st: DotnetAuxState,
     ctx: u64,
     text: str,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(va) = alloc_guest_wstr(mut st, text) else { return .None }
     let list = match st.hostfxr_wide_cache.remove(ctx) {
         .Some(existing) => move existing
@@ -51,7 +51,7 @@ priv struct ParsedInitParams {
     dotnet_root: Option<str>
 }
 
-priv fn read_init_params(params_va: u64) -> ParsedInitParams needs { port_guest_mem.GuestMemSys } {
+priv fn read_init_params(params_va: u64) -> ParsedInitParams needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if params_va == 0u64 {
         return ParsedInitParams { host_path: .None, dotnet_root: .None }
     }
@@ -67,7 +67,7 @@ priv fn read_init_params(params_va: u64) -> ParsedInitParams needs { port_guest_
     }
 }
 
-priv fn read_wide_argv(argc: i32, argv_va: u64) -> Vec<str> needs { port_guest_mem.GuestMemSys } {
+priv fn read_wide_argv(argc: i32, argv_va: u64) -> Vec<str> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let out: Vec<str> = []
     if argc <= 0i32 || argv_va == 0u64 { return out }
     let cnt = min_u64(argc.cast_unsigned().to_u64(), MAX_HOSTFXR_ARGS)
@@ -86,7 +86,7 @@ priv fn api_hostfxr_init_for_cmdline(
     argv_va: u64,
     params_va: u64,
     out_ctx_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     if out_ctx_va == 0u64 { return HOSTFXR_INVALID_ARG }
     guest_wr_null(out_ctx_va)
     let args = read_wide_argv(argc, argv_va)
@@ -105,7 +105,7 @@ priv fn api_hostfxr_init_for_config(
     cfg_path_va: u64,
     params_va: u64,
     out_ctx_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     if out_ctx_va == 0u64 { return HOSTFXR_INVALID_ARG }
     guest_wr_null(out_ctx_va)
     let .Some(cfg_s) = read_wide_z_opt(cfg_path_va, MAX_HOSTFXR_WIDE) else {
@@ -126,7 +126,7 @@ priv fn api_hostfxr_get_runtime_delegate(
     ctx: u64,
     delegate_type: i32,
     delegate_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     if delegate_va == 0u64 { return HOSTFXR_INVALID_ARG }
     guest_wr_null(delegate_va)
     if ctx == 0u64 { return HOSTFXR_INVALID_ARG }
@@ -166,7 +166,7 @@ priv fn api_hostfxr_get_runtime_property_value(
     ctx: u64,
     name_va: u64,
     value_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     if value_va == 0u64 { return HOSTFXR_INVALID_ARG }
     guest_wr_null(value_va)
     if ctx == 0u64 || name_va == 0u64 { return HOSTFXR_INVALID_ARG }
@@ -190,7 +190,7 @@ priv fn api_hostfxr_set_runtime_property_value(
     ctx: u64,
     name_va: u64,
     value_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     if ctx == 0u64 || name_va == 0u64 { return HOSTFXR_INVALID_ARG }
     let .Some(key) = read_wide_z_opt(name_va, MAX_HOSTFXR_WIDE) else {
         return HOSTFXR_INVALID_ARG
@@ -208,7 +208,7 @@ priv fn api_hostfxr_get_runtime_properties(
     count_va: u64,
     keys_va: u64,
     values_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     if count_va == 0u64 { return HOSTFXR_INVALID_ARG }
     if ctx == 0u64 {
         let _ = guest_wr_u64(count_va, 0u64)
@@ -270,7 +270,7 @@ priv fn api_hostfxr_main(
     mut st: DotnetAuxState,
     argc: i32,
     argv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     let args = read_wide_argv(argc, argv_va)
     match DotnetAuxHost.hostfxr_main_native(args.view_of()) {
         .Hr(rc) => return rc
@@ -294,7 +294,7 @@ priv fn api_hostfxr_main_startupinfo(
     host_path_va: u64,
     dotnet_root_va: u64,
     app_path_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     let args = read_wide_argv(argc, argv_va)
     let host_opt = read_wide_z_opt(host_path_va, MAX_HOSTFXR_WIDE)
     let root_opt = read_wide_z_opt(dotnet_root_va, MAX_HOSTFXR_WIDE)
@@ -334,7 +334,7 @@ priv fn api_hostfxr_main_startupinfo(
 
 priv fn hostfxr_del_load_asm_and_get_fp(
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     let asm_va = a.rcx
     let ty_va = a.rdx
     let meth_va = a.r8
@@ -365,7 +365,7 @@ priv fn hostfxr_del_load_asm_and_get_fp(
     }
 }
 
-priv fn hostfxr_del_get_fp(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+priv fn hostfxr_del_get_fp(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     let ty_va = a.rcx
     let meth_va = a.rdx
     let dt_va = a.r8
@@ -388,7 +388,7 @@ priv fn hostfxr_del_get_fp(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemS
     }
 }
 
-priv fn hostfxr_del_load_asm(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+priv fn hostfxr_del_load_asm(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     let .Some(asm_s) = read_wide_z_opt(a.rcx, MAX_HOSTFXR_WIDE) else { return HOSTFXR_INVALID_ARG }
     match DotnetAuxHost.hostfxr_del_load_assembly(asm_s, a.rdx, a.r8) {
         .Hr(rc) => rc
@@ -398,7 +398,7 @@ priv fn hostfxr_del_load_asm(a: Win64Args) -> i32 needs { port_guest_mem.GuestMe
 
 priv fn hostfxr_del_load_asm_bytes(
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     let asm_va = a.rcx
     let asm_len = a.rdx
     let sym_va = a.r8

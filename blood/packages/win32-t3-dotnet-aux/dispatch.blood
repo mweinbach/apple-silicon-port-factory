@@ -18,7 +18,7 @@ priv fn dispatch_coreclr(
     mut st: DotnetAuxState,
     off: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     match off {
         0u32 => .Some(i32_to_rax(api_get_clr_runtime_host(a.rcx, a.rdx)))
         1u32 => .Some(i32_to_rax(api_coreclr_create_delegate(a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64), a.arg(5u64))))
@@ -35,7 +35,7 @@ priv fn dispatch_diasymreader(
     mut st: DotnetAuxState,
     off: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     match off {
         0u32 => .Some(i32_to_rax(api_dia_create_ngen_pdb_writer(a.r8)))
         1u32 => .Some(i32_to_rax(api_dia_can_unload_now(st)))
@@ -50,7 +50,7 @@ priv fn dispatch_fusion(
     mut st: DotnetAuxState,
     off: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     match off {
         0u32 => .Some(i32_to_rax(api_fusion_clear_download_cache()))
         1u32 => .Some(i32_to_rax(api_fusion_compare_assembly_identity(a.rcx, a.r8, a.arg(4u64), a.arg(5u64))))
@@ -70,7 +70,7 @@ priv fn dispatch_hostfxr(
     mut st: DotnetAuxState,
     off: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     match off {
         0u32 => .Some(i32_to_rax(api_hostfxr_close(mut st, a.rcx)))
         1u32 => .Some(i32_to_rax(api_hostfxr_get_runtime_delegate(a.rcx, a.i32(1u64), a.r8)))
@@ -91,7 +91,7 @@ priv fn dispatch_mono(
     mut st: DotnetAuxState,
     off: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     match off {
         0u32 => { api_mono_add_internal_call(a.rcx, a.rdx); .Some(0u64) }
         1u32 => .Some(DotnetAuxHost.mono_array_addr_with_size(a.rcx, a.i32(1u64), a.r8))
@@ -177,7 +177,7 @@ priv fn dispatch_pwrshplugin(
     mut st: DotnetAuxState,
     off: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match off {
         0u32 => .Some(i32_to_rax(api_get_clr_version_for_ps_version(a.rcx, a.rdx, a.r8)))
         1u32 => .Some(api_perform_wsman_report_completion(st, a.rcx, a.u32(1u64)).to_u64())
@@ -199,7 +199,7 @@ priv fn dispatch_vtable_with_host(
     mut st: DotnetAuxState,
     t: VtableTarget,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     let r = match t.iface {
         0u32 => dispatch_dia_doc_slot(mut st, t.slot, a)
         1u32 => dispatch_dia_sym_writer_slot(mut st, t.slot, a)
@@ -221,7 +221,7 @@ priv fn dispatch_vtable_with_host(
 priv fn dispatch_internal_with_host(
     slot: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     let rc = match slot {
         0u64 => hostfxr_del_load_asm_and_get_fp(a)
         1u64 => hostfxr_del_get_fp(a)
@@ -232,12 +232,13 @@ priv fn dispatch_internal_with_host(
     .Some(i32_to_rax(rc))
 }
 
-/// Dispatch local export `id` (`0..190`) using the active `DotnetAuxHost`.
-pub fn dispatch_by_id_with_host(
+/// Dispatch local export `id` (`0..190`) using the active `DotnetAuxHost` and
+/// `win32_rt_base.GuestIo`.
+pub fn dispatch_by_id_with_host_io(
     mut st: DotnetAuxState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     if st.destroyed { return .None }
     let i = id.to_u64()
     if i < DIASYMREADER_OFFSET { return dispatch_coreclr(mut st, (i - CORECLR_OFFSET).to_u32(), a) }
@@ -249,6 +250,17 @@ pub fn dispatch_by_id_with_host(
     if i < WMINET_UTILS_OFFSET { return .Some(i32_to_rax(api_metadata_get_dispenser(mut st, a.rcx, a.rdx, a.r8))) }
     if i < EXPORT_COUNT { return dispatch_wminet_utils(mut st, (i - WMINET_UTILS_OFFSET).to_u32(), a) }
     .None
+}
+
+/// Dispatch local export `id` (`0..190`) using the active `DotnetAuxHost`.
+pub fn dispatch_by_id_with_host(
+    mut st: DotnetAuxState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut st, id, a)
+    }
 }
 
 /// Dispatch local export `id` (`0..190`) under `DotnetAuxHost.Unavailable`.
@@ -263,17 +275,18 @@ pub fn dispatch_by_id(
 }
 
 /// Dispatch a synthetic VA relative to `(base, stride)` (or an internal adapter
-/// or COM vtable slot in slot `0xA0`) using the active `DotnetAuxHost`.
-pub fn dispatch_va_at_with_host(
+/// or COM vtable slot in slot `0xA0`) using the active `DotnetAuxHost` and
+/// `win32_rt_base.GuestIo`.
+pub fn dispatch_va_at_with_host_io(
     mut st: DotnetAuxState,
     base: u64,
     stride: u64,
     va: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     if st.destroyed { return .None }
     if export_id_from_va(base, stride, va) is .Some(id) {
-        return dispatch_by_id_with_host(mut st, id, a)
+        return dispatch_by_id_with_host_io(mut st, id, a)
     }
     if internal_id_from_va(va) is .Some(slot) {
         return dispatch_internal_with_host(slot, a)
@@ -282,6 +295,20 @@ pub fn dispatch_va_at_with_host(
         return dispatch_vtable_with_host(mut st, vt, a)
     }
     .None
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` (or an internal adapter
+/// or COM vtable slot in slot `0xA0`) using the active `DotnetAuxHost`.
+pub fn dispatch_va_at_with_host(
+    mut st: DotnetAuxState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut st, base, stride, va, a)
+    }
 }
 
 /// Dispatch a synthetic VA relative to `(base, stride)` under `DotnetAuxHost.Unavailable`.
@@ -297,13 +324,25 @@ pub fn dispatch_va_at(
     }
 }
 
+/// Dispatch a synthetic VA in slot `0xA0` using the active `DotnetAuxHost` and
+/// `win32_rt_base.GuestIo`.
+pub fn dispatch_va_with_host_io(
+    mut st: DotnetAuxState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
+    dispatch_va_at_with_host_io(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
 /// Dispatch a synthetic VA in slot `0xA0` using the active `DotnetAuxHost`.
 pub fn dispatch_va_with_host(
     mut st: DotnetAuxState,
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
-    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut st, va, a)
+    }
 }
 
 /// Dispatch a synthetic VA in slot `0xA0` under `DotnetAuxHost.Unavailable`.

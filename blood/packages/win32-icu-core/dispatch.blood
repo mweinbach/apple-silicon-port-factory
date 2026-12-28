@@ -13,7 +13,7 @@ priv fn dispatch_band_0(
     mut st: IcuCoreState,
     id: u32,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     match id {
         0u32 => {
             close_default_icu_grouping_letters_impl(mut st, a.rcx, a.i32_at(1u64))
@@ -123,7 +123,7 @@ priv fn dispatch_band_1(
     mut st: IcuCoreState,
     id: u32,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     match id {
         64u32 => ret_i8(uchar_pred("u_isblank", a.i32_at(0u64), 12u32)) // u_isblank
         65u32 => ret_i8(uchar_pred("u_iscntrl", a.i32_at(0u64), 11u32)) // u_iscntrl
@@ -206,7 +206,7 @@ priv fn dispatch_band_2(
     mut st: IcuCoreState,
     id: u32,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     match id {
         128u32 => ret_u64(u_strpbrk_impl(a.rcx, a.rdx)) // u_strpbrk
         129u32 => ret_u64(u_strrchr_impl(a.rcx, a.u16_at(1u64))) // u_strrchr
@@ -343,7 +343,7 @@ priv fn dispatch_band_3(
     mut st: IcuCoreState,
     id: u32,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     match id {
         192u32 => {
             ucnv_close_impl(mut st, a.rcx)
@@ -462,7 +462,7 @@ priv fn dispatch_band_4(
     mut st: IcuCoreState,
     id: u32,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     match id {
         256u32 => ret_i32(ugender_get_list_gender_impl(st, a.rcx, a.rdx, a.i32_at(2u64), a.r9)) // ugender_getListGender
         257u32 => {
@@ -554,7 +554,7 @@ priv fn dispatch_band_5(
     mut st: IcuCoreState,
     id: u32,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     match id {
         320u32 => ret_i8(uloc_is_rtl_impl(st, a.rcx)) // uloc_isRightToLeft
         321u32 => ret_i32(uloc_transform(mut st, "uloc_minimizeSubtags", a.rcx, a.rdx, a.i32_at(2u64), a.r9, true)) // uloc_minimizeSubtags
@@ -664,7 +664,7 @@ priv fn dispatch_band_6(
     mut st: IcuCoreState,
     id: u32,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     match id {
         384u32 => ret_i32(unum_get_attr_impl(st, a.rcx, a.i32_at(1u64))) // unum_getAttribute
         385u32 => ret_f64_bits(unum_get_double_attr_impl(st, a.rcx, a.i32_at(1u64))) // unum_getDoubleAttribute
@@ -762,7 +762,7 @@ priv fn dispatch_band_7(
     mut st: IcuCoreState,
     id: u32,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     match id {
         448u32 => {
             uset_change_text(mut st, a.rcx, a.rdx, a.i32_at(2u64), true, SET_OP_UNION)
@@ -917,7 +917,7 @@ priv fn dispatch_band_8(
     mut st: IcuCoreState,
     id: u32,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match id {
         512u32 => ret_i32(utf8_next_char_safe_body(a.rcx, a.rdx, a.i32_at(2u64), a.i32_at(3u64), a.i8_at(4u64))) // utf8_nextCharSafeBody
         513u32 => ret_i32(utf8_prev_char_safe_body(a.rcx, a.i32_at(1u64), a.r8, a.i32_at(3u64), a.i8_at(4u64))) // utf8_prevCharSafeBody
@@ -925,12 +925,13 @@ priv fn dispatch_band_8(
     }
 }
 
-/// Dispatch dense export `id` (`0..514`) using the active `IcuCoreHost` layer.
-pub fn dispatch_by_id_with_host(
+/// Dispatch dense export `id` (`0..514`) using the active `IcuCoreHost` and
+/// `win32_rt_base.GuestIo` layers.
+pub fn dispatch_by_id_with_host_io(
     mut st: IcuCoreState,
     id: u32,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if st.destroyed || id.to_u64() >= EXPORT_COUNT { return .None }
     let band = id / 64u32
     let res = match band {
@@ -948,6 +949,18 @@ pub fn dispatch_by_id_with_host(
     .Some(res)
 }
 
+/// Dispatch dense export `id` (`0..514`) using the active `IcuCoreHost` layer
+/// under `win32_rt_base.GuestIo.Direct`.
+pub fn dispatch_by_id_with_host(
+    mut st: IcuCoreState,
+    id: u32,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut st, id, a)
+    }
+}
+
 /// Dispatch dense export `id` (`0..514`) under fail-closed `IcuCoreHost.Unavailable`.
 pub fn dispatch_by_id(
     mut st: IcuCoreState,
@@ -960,17 +973,18 @@ pub fn dispatch_by_id(
 }
 
 /// Dispatch `va` relative to `(base, stride)` (and default internal callback sub-bands)
-/// using the active `IcuCoreHost` layer. Returns `.None` if `st` is destroyed or `va` is foreign.
-pub fn dispatch_va_at_with_host(
+/// using the active `IcuCoreHost` and `win32_rt_base.GuestIo` layers.
+/// Returns `.None` if `st` is destroyed or `va` is foreign.
+pub fn dispatch_va_at_with_host_io(
     mut st: IcuCoreState,
     base: u64,
     stride: u64,
     va: u64,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if st.destroyed { return .None }
     if export_id_from_va(base, stride, va) is .Some(id) {
-        return dispatch_by_id_with_host(mut st, id, a)
+        return dispatch_by_id_with_host_io(mut st, id, a)
     }
     if base == DISPATCH_BASE && stride == DISPATCH_STRIDE {
         if is_uiter_cb_va(va) {
@@ -983,6 +997,20 @@ pub fn dispatch_va_at_with_host(
         }
     }
     .None
+}
+
+/// Dispatch `va` relative to `(base, stride)` (and default internal callback sub-bands)
+/// using the active `IcuCoreHost` layer under `win32_rt_base.GuestIo.Direct`.
+pub fn dispatch_va_at_with_host(
+    mut st: IcuCoreState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut st, base, stride, va, a)
+    }
 }
 
 /// Dispatch `va` relative to `(base, stride)` under fail-closed `IcuCoreHost.Unavailable`.
@@ -999,13 +1027,25 @@ pub fn dispatch_va_at(
 }
 
 /// Dispatch `va` at `(DISPATCH_BASE, DISPATCH_STRIDE)` (plus internal callback sub-bands)
-/// using the active `IcuCoreHost` layer.
+/// using the active `IcuCoreHost` and `win32_rt_base.GuestIo` layers.
+pub fn dispatch_va_with_host_io(
+    mut st: IcuCoreState,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
+    dispatch_va_at_with_host_io(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch `va` at `(DISPATCH_BASE, DISPATCH_STRIDE)` (plus internal callback sub-bands)
+/// using the active `IcuCoreHost` layer under `win32_rt_base.GuestIo.Direct`.
 pub fn dispatch_va_with_host(
     mut st: IcuCoreState,
     va: u64,
     a: Win64Args,
 ) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
-    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut st, va, a)
+    }
 }
 
 /// Dispatch `va` at `(DISPATCH_BASE, DISPATCH_STRIDE)` under `IcuCoreHost.Unavailable`.

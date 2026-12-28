@@ -10,12 +10,13 @@
 /// (`INTERNAL_BASE..INTERNAL_END`), returning `.None` after `.destroy()`.
 namespace win32_mscoree_core
 
-/// Dispatch local export `id` (`0..51`) using the active `MscoreeCoreHost`.
-pub fn dispatch_by_id_with_host(
+/// Dispatch local export `id` (`0..51`) using the active `MscoreeCoreHost` and
+/// `win32_rt_base.GuestIo`.
+pub fn dispatch_by_id_with_host_io(
     mut st: MscoreeCoreState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     if st.destroyed { return .None }
     match id {
         0u32 => .Some(i32_to_rax(call_function_shim(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64))))
@@ -73,6 +74,17 @@ pub fn dispatch_by_id_with_host(
     }
 }
 
+/// Dispatch local export `id` (`0..51`) using the active `MscoreeCoreHost`.
+pub fn dispatch_by_id_with_host(
+    mut st: MscoreeCoreState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut st, id, a)
+    }
+}
+
 /// Dispatch local export `id` (`0..51`) using `MscoreeCoreHost.Unavailable`.
 pub fn dispatch_by_id(
     mut st: MscoreeCoreState,
@@ -88,7 +100,7 @@ priv fn dispatch_internal_id_with_host(
     mut st: MscoreeCoreState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     let idx = id.to_u64()
     if idx == SLOT_BEGIN_SETUP { return .Some(i32_to_rax(begin_setup(mut st))) }
     if idx == SLOT_END_SETUP { return .Some(i32_to_rax(end_setup(mut st))) }
@@ -132,17 +144,18 @@ priv fn dispatch_internal_id_with_host(
 }
 
 /// Dispatch an export VA relative to `(base, stride)` (or an internal slot in
-/// `INTERNAL_BASE..INTERNAL_END`) using the active `MscoreeCoreHost`.
-pub fn dispatch_va_at_with_host(
+/// `INTERNAL_BASE..INTERNAL_END`) using the active `MscoreeCoreHost` and
+/// `win32_rt_base.GuestIo`.
+pub fn dispatch_va_at_with_host_io(
     mut st: MscoreeCoreState,
     base: u64,
     stride: u64,
     va: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     if st.destroyed { return .None }
     if export_id_from_va(base, stride, va) is .Some(id) {
-        return dispatch_by_id_with_host(mut st, id, a)
+        return dispatch_by_id_with_host_io(mut st, id, a)
     }
     if internal_id_from_va(va) is .Some(iid) {
         return dispatch_internal_id_with_host(mut st, iid, a)
@@ -151,6 +164,20 @@ pub fn dispatch_va_at_with_host(
         return dispatch_mscoree_repl_by_id_with_host(mut st, rid, a)
     }
     .None
+}
+
+/// Dispatch an export VA relative to `(base, stride)` (or an internal slot in
+/// `INTERNAL_BASE..INTERNAL_END`) using the active `MscoreeCoreHost`.
+pub fn dispatch_va_at_with_host(
+    mut st: MscoreeCoreState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut st, base, stride, va, a)
+    }
 }
 
 /// Dispatch an export VA relative to `(base, stride)` using `MscoreeCoreHost.Unavailable`.
@@ -167,13 +194,26 @@ pub fn dispatch_va_at(
 }
 
 /// Dispatch a synthetic VA in `[DISPATCH_BASE, DISPATCH_END)` or
+/// `[INTERNAL_BASE, INTERNAL_END)` using the active `MscoreeCoreHost` and
+/// `win32_rt_base.GuestIo`.
+pub fn dispatch_va_with_host_io(
+    mut st: MscoreeCoreState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
+    dispatch_va_at_with_host_io(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch a synthetic VA in `[DISPATCH_BASE, DISPATCH_END)` or
 /// `[INTERNAL_BASE, INTERNAL_END)` using the active `MscoreeCoreHost`.
 pub fn dispatch_va_with_host(
     mut st: MscoreeCoreState,
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
-    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut st, va, a)
+    }
 }
 
 /// Dispatch a synthetic VA in slot `0x82` using `MscoreeCoreHost.Unavailable`.

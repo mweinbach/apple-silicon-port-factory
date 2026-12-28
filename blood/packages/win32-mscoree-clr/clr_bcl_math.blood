@@ -87,7 +87,7 @@ pub fn bcl_dispatch_marshal(
     mut vm: ClrVm,
     intr: BclIntrinsic,
     args: [CilVal],
-) -> Result<Option<CilVal>, VmError> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> Result<Option<CilVal>, VmError> needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     match intr {
         .MarshalAllocHGlobal => {
             let si = arg_i64(args, 0u64)
@@ -175,7 +175,7 @@ pub fn bcl_dispatch_marshal(
                 if vm.heap.array_info(arr) is .Some(info) {
                     let n = std.num.min(cnt, sat_sub64(info.0, start))
                     if dst != 0u64 && n > 0u64 {
-                        port_guest_mem.GuestMemSys.copy(dst, arr + MONO_ARRAY_DATA_OFFSET + start * info.1, n * info.1)
+                        guest_move_bytes(dst, arr + MONO_ARRAY_DATA_OFFSET + start * info.1, n * info.1)
                     }
                 }
             }
@@ -190,14 +190,14 @@ pub fn bcl_dispatch_marshal(
                 if vm.heap.array_info(arr) is .Some(info) {
                     let n = std.num.min(cnt, sat_sub64(info.0, start))
                     if src != 0u64 && n > 0u64 {
-                        port_guest_mem.GuestMemSys.copy(arr + MONO_ARRAY_DATA_OFFSET + start * info.1, src, n * info.1)
+                        guest_move_bytes(arr + MONO_ARRAY_DATA_OFFSET + start * info.1, src, n * info.1)
                     }
                 }
             }
             .Ok(.None)
         }
         .MarshalStringToAnsi => {
-            let s = vm.heap.read_string(arg_obj(args, 0u64)) ?? ""
+            let s = vm.heap.read_string_io(arg_obj(args, 0u64)) ?? ""
             let bytes = std.bytes.of_str(s)
             let p = marshal_alloc_impl(mut vm, bytes.len() + 1u64)
             if p != 0u64 {
@@ -207,7 +207,7 @@ pub fn bcl_dispatch_marshal(
             .Ok(.Some(.NativeInt(p.cast_signed())))
         }
         .MarshalStringToUni => {
-            let s = vm.heap.read_string(arg_obj(args, 0u64)) ?? ""
+            let s = vm.heap.read_string_io(arg_obj(args, 0u64)) ?? ""
             let raw = win32_rt_base.utf8_to_utf16le_z(s)
             let p = marshal_alloc_impl(mut vm, raw.len())
             if p != 0u64 { guest_write_bytes(p, raw.view_of()) }

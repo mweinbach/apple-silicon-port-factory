@@ -368,7 +368,7 @@ pub fn config_xml_matches(raw: [u8], installed: ClrVersion) -> Option<bool> {
 
 priv fn read_file_clr_version(
     name_va: u64,
-) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     let path = match read_terminated_text_w(name_va, 32768u64) {
         .Some(p) => move p
         .None => return .Err(HR_POINTER)
@@ -399,7 +399,7 @@ priv fn select_runtime(
     requested: Option<str>,
     config_va: u64,
     flags: u32,
-) -> Result<(str, str), i32> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> Result<(str, str), i32> needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     let dir = MscoreeClrHost.embedded_runtime_dir()
     let version = MscoreeClrHost.embedded_runtime_version()
     let .Some(installed) = parse_clr_version(version) else {
@@ -455,7 +455,7 @@ priv fn bind_runtime_common(
     class_guid: [u8],
     iid_guid: [u8],
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     match select_runtime(0u64, version_opt, config_va, flags) {
         .Ok(_) => {}
         .Err(hr) => return hr
@@ -486,7 +486,7 @@ pub fn create_interface(
     class_va: u64,
     iid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     if !writable_u64(out_va) { return HR_POINTER }
     guest_wr_u64(out_va, 0u64)
     let .Some(clsid) = guest_read_guid(class_va) else { return HR_POINTER }
@@ -506,7 +506,7 @@ pub fn get_file_version(
     buffer_va: u64,
     cap: u32,
     count_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     if file_va == 0u64 || !writable_u32(count_va) { return HR_POINTER }
     guest_wr_u32(count_va, cap)
     match read_file_clr_version(file_va) {
@@ -528,7 +528,7 @@ pub fn get_requested_runtime_info(
     version_va: u64,
     version_cap: u32,
     version_len_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     let requested = read_terminated_text_opt_w(requested_va, 32768u64)
     let upper_v = match requested {
         .Some(r) => !r.is_empty() && r.byte(0u64) == 86u8
@@ -557,7 +557,7 @@ pub fn cor_bind_to_runtime(
     class_va: u64,
     iid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     if !writable_u64(out_va) { return HR_POINTER }
     guest_wr_u64(out_va, 0u64)
     let .Some(clsid) = guest_read_guid(class_va) else { return HR_POINTER }
@@ -588,7 +588,7 @@ pub fn cor_bind_to_runtime_by_cfg(
     class_va: u64,
     iid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     if !writable_u64(out_va) { return HR_POINTER }
     guest_wr_u64(out_va, 0u64)
     if class_va == 0u64 || iid_va == 0u64 || stream_va == 0u64 { return HR_POINTER }
@@ -622,7 +622,7 @@ pub fn cor_bind_to_current_runtime(
     class_va: u64,
     iid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     if !writable_u64(out_va) { return HR_POINTER }
     guest_wr_u64(out_va, 0u64)
     let .Some(clsid) = guest_read_guid(class_va) else { return HR_POINTER }

@@ -341,9 +341,9 @@ pub fn ClrVm.intern_cstr(mut vm: ClrVm, s: str) -> u64 needs { port_guest_mem.Gu
     if ptr == 0u64 { return 0u64 }
     if eff > 0u64 {
         let bytes = std.bytes.of_str(s)
-        guest_write_bytes(ptr, bytes.view_of())
+        port_guest_mem.GuestMemSys.write_from(ptr, bytes.view_of(), bytes.len())
     }
-    guest_wr_u8(ptr + eff, 0u8)
+    port_guest_mem.GuestMemSys.wr_u8(ptr + eff, 0u8)
     ptr
 }
 
@@ -353,8 +353,8 @@ pub fn ClrVm.create_domain(mut vm: ClrVm, name: str) -> u64 needs { port_guest_m
     let name_ptr = vm.intern_cstr(name)
     let ptr = vm.heap.alloc_raw(16u64)
     if ptr == 0u64 { return 0u64 }
-    guest_wr_u32(ptr, id)
-    guest_wr_u64(ptr + 8u64, name_ptr)
+    port_guest_mem.GuestMemSys.wr_u32(ptr, id)
+    port_guest_mem.GuestMemSys.wr_u64(ptr + 8u64, name_ptr)
     vm.domains.insert(ptr, id)
     let existed = vm.domains_by_id.contains(id)
     vm.domains_by_id.insert(id, ptr)
@@ -389,8 +389,8 @@ pub fn ClrVm.attach_current_thread(
     }
     let ptr = vm.heap.alloc_raw(16u64)
     if ptr == 0u64 { return 0u64 }
-    guest_wr_u64(ptr, tid)
-    guest_wr_u64(ptr + 8u64, dom)
+    port_guest_mem.GuestMemSys.wr_u64(ptr, tid)
+    port_guest_mem.GuestMemSys.wr_u64(ptr + 8u64, dom)
     vm.threads.insert(tid, ptr)
     ptr
 }
@@ -481,7 +481,7 @@ pub fn ClrVm.is_instance_of(
     vm: ClrVm,
     obj: u64,
     target_class_id: u64,
-) -> bool needs { port_guest_mem.GuestMemSys } {
+) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if obj == 0u64 { return false }
     let .Some(obj_cid) = vm.object_class_id(obj) else { return false }
     vm.is_subclass_of(obj_cid, target_class_id)
@@ -519,7 +519,7 @@ priv fn ClrVm.class_id_for_heap_slot(vm: ClrVm, slot: u64) -> u64 {
 pub fn ClrVm.object_class_id(
     vm: ClrVm,
     obj: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let slot = vm.heap.slot_for_managed(obj)?
     .Some(vm.class_id_for_heap_slot(slot))
 }
@@ -563,11 +563,11 @@ pub fn ClrVm.alloc_array_for_class(
     vm.heap.alloc_array(vt, elem_class_id, elem_sz, length)
 }
 
-pub fn ClrVm.box_value(
+pub fn ClrVm.box_value_io(
     mut vm: ClrVm,
     class_id: u64,
     val: CilVal,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if class_id >= vm.classes.len() { return val.as_obj() }
     let cls = vm.classes[class_id]
     if !cls.is_value_type { return val.as_obj() }
@@ -587,11 +587,21 @@ pub fn ClrVm.box_value(
     }
 }
 
+pub fn ClrVm.box_value(
+    mut vm: ClrVm,
+    class_id: u64,
+    val: CilVal,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        vm.box_value_io(class_id, val)
+    }
+}
+
 pub fn ClrVm.unbox_any(
     vm: ClrVm,
     obj: u64,
     class_id: u64,
-) -> Result<CilVal, VmError> needs { port_guest_mem.GuestMemSys } {
+) -> Result<CilVal, VmError> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if class_id >= vm.classes.len() { return .Ok(.Obj(obj)) }
     let cls = vm.classes[class_id]
     if !cls.is_value_type {
@@ -606,7 +616,7 @@ pub fn ClrVm.unbox_any(
     }
     let payload_ptr = obj + MONO_OBJECT_HEADER_SIZE
     if cls.primitive_sig is .Some(sig) {
-        return .Ok(read_kind_from_va(StorageKind.from_sig(sig), payload_ptr))
+        return .Ok(read_kind_from_va_io(StorageKind.from_sig(sig), payload_ptr))
     }
     .Ok(.ValueType { class_id: class_id.to_u32(), ptr: payload_ptr })
 }
@@ -624,7 +634,7 @@ pub fn ClrVm.make_exception(
 pub fn ClrVm.format_val_to_string(
     vm: ClrVm,
     val: CilVal,
-) -> str needs { port_guest_mem.GuestMemSys } {
+) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match val {
         .I32(v) => "$v"
         .I64(v) => "$v"
@@ -634,9 +644,9 @@ pub fn ClrVm.format_val_to_string(
             if p == 0u64 { return "" }
             let .Some(slot) = vm.heap.slot_for_managed(p) else { return "Object@0x" }
             match vm.heap.entries[slot].kind {
-                .String => vm.heap.read_string(p) ?? ""
+                .String => vm.heap.read_string_io(p) ?? ""
                 .Boxed { sig, .. } => {
-                    let v = read_kind_from_va(StorageKind.from_sig(sig), p + MONO_OBJECT_HEADER_SIZE)
+                    let v = read_kind_from_va_io(StorageKind.from_sig(sig), p + MONO_OBJECT_HEADER_SIZE)
                     vm.format_val_to_string(v)
                 }
                 .Exception { class_id, message } => {
@@ -742,12 +752,13 @@ pub fn vm_load_assembly_bytes(
     res
 }
 
-/// Execute a managed method by global `method_id` on `st.vm`.
-pub fn vm_execute_method(
+/// Execute a managed method by global `method_id` on `st.vm` using
+/// `win32_rt_base.GuestIo`.
+pub fn vm_execute_method_io(
     mut st: MscoreeClrState,
     method_id: u64,
     move args: Vec<CilVal>,
-) -> Result<Option<CilVal>, VmError> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> Result<Option<CilVal>, VmError> needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     if st.destroyed { return .Err(.Unsupported("state destroyed")) }
     let .Some(vm) = std.mem.replace(mut st.vm, .None) else {
         return .Err(.MethodNotFound("vm not initialized"))
@@ -759,12 +770,23 @@ pub fn vm_execute_method(
     res
 }
 
+/// Execute a managed method by global `method_id` on `st.vm`.
+pub fn vm_execute_method(
+    mut st: MscoreeClrState,
+    method_id: u64,
+    move args: Vec<CilVal>,
+) -> Result<Option<CilVal>, VmError> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        vm_execute_method_io(mut st, method_id, move args)
+    }
+}
+
 priv fn marshal_win64_arg_to_cil(
     mut vm: ClrVm,
     pty: SigType,
     raw: u64,
     wide_strings: bool,
-) -> CilVal needs { port_guest_mem.GuestMemSys } {
+) -> CilVal needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match pty {
         .Boolean => .I32(if low_u32(raw) != 0u32 { 1i32 } else { 0i32 })
         .I1 => .I32(low_u8(raw).to_i8().to_i32())
@@ -795,7 +817,7 @@ pub fn dispatch_delegate_slot(
     mut st: MscoreeClrState,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     if st.destroyed { return .None }
     let idx = slot.to_u64()
     let .Some(vm) = std.mem.replace(mut st.vm, .None) else { return .Some(0u64) }

@@ -499,7 +499,7 @@ pub fn format_random_path_elements(s: str) -> Result<(str, str), i32> {
 // Validated COM readers for `IActContext` / `IDefinitionAppId` / `IDefinitionIdentity`
 // ---------------------------------------------------------------------------
 
-priv fn sm_read_identity_com(mut st: MscorwksCoreState, obj: u64) -> Result<SmIdentity, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+priv fn sm_read_identity_com(mut st: MscorwksCoreState, obj: u64) -> Result<SmIdentity, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     let iface = match com_qi_checked(mut st, obj, IID_IDEFINITION_IDENTITY) {
         .Ok(p) => p
         .Err(hr) => return .Err(hr)
@@ -509,7 +509,7 @@ priv fn sm_read_identity_com(mut st: MscorwksCoreState, obj: u64) -> Result<SmId
     res
 }
 
-priv fn sm_read_identity_iface(mut st: MscorwksCoreState, iface: u64) -> Result<SmIdentity, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+priv fn sm_read_identity_iface(mut st: MscorwksCoreState, iface: u64) -> Result<SmIdentity, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     let .Ok(enum_fn) = validated_com_method(iface, 5u32) else { return .Err(E_POINTER) }
     let .Some(sc) = scratch_alloc(mut st, 40u64) else { return .Err(E_OUTOFMEMORY) }
     let hr = match call_fn_raw(mut st, enum_fn, [iface, sc]) {
@@ -528,7 +528,7 @@ priv fn sm_read_identity_iface(mut st: MscorwksCoreState, iface: u64) -> Result<
         let out_hr = S_OK
         for i in 0u64..(SM_MAX_ATTRS + 1u64) {
             let .Ok(next_fn) = validated_com_method(enum_if, 3u32) else { out_hr = E_POINTER; break }
-            let _ = (try port_guest_mem.zero(sc, 32u64)).is_ok()
+            let _ = win32_rt_base.zero_io(sc, 32u64)
             let nhr = match call_fn_raw(mut st, next_fn, [enum_if, 1u64, sc, sc + 24u64]) {
                 .Some(r) => (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
                 .None => { out_hr = E_POINTER; break }
@@ -583,7 +583,7 @@ priv fn sm_read_identity_iface(mut st: MscorwksCoreState, iface: u64) -> Result<
     .Ok(move snap)
 }
 
-priv fn sm_read_opt_cotask(mut st: MscorwksCoreState, iface: u64, slot: u32) -> Result<Option<str>, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+priv fn sm_read_opt_cotask(mut st: MscorwksCoreState, iface: u64, slot: u32) -> Result<Option<str>, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     let .Ok(getter) = validated_com_method(iface, slot) else { return .Err(E_POINTER) }
     let .Some(sc) = scratch_alloc(mut st, 8u64) else { return .Err(E_OUTOFMEMORY) }
     let hr = match call_fn_raw(mut st, getter, [iface, sc]) {
@@ -600,7 +600,7 @@ priv fn sm_read_opt_cotask(mut st: MscorwksCoreState, iface: u64, slot: u32) -> 
     }
 }
 
-priv fn sm_read_def_app_id_com(mut st: MscorwksCoreState, obj: u64) -> Result<SmAppId, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+priv fn sm_read_def_app_id_com(mut st: MscorwksCoreState, obj: u64) -> Result<SmAppId, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     let app = match com_qi_checked(mut st, obj, IID_IDEFINITION_APPID) {
         .Ok(p) => p
         .Err(hr) => return .Err(hr)
@@ -610,7 +610,7 @@ priv fn sm_read_def_app_id_com(mut st: MscorwksCoreState, obj: u64) -> Result<Sm
     res
 }
 
-priv fn sm_read_def_app_id_iface(mut st: MscorwksCoreState, app: u64) -> Result<SmAppId, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+priv fn sm_read_def_app_id_iface(mut st: MscorwksCoreState, app: u64) -> Result<SmAppId, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     let sub_id = match sm_read_opt_cotask(mut st, app, 3u32) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
     let codebase = match sm_read_opt_cotask(mut st, app, 5u32) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
     let .Ok(enum_fn) = validated_com_method(app, 7u32) else { return .Err(E_POINTER) }
@@ -683,7 +683,7 @@ pub fn op_get_user_state_manager_internal(
     h_token: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     let iid_opt = read_guest_guid(riid_va)
     if !writable_out_ptr(st, ppv_va) { return E_POINTER }
     let _ = guest_wr_u64(ppv_va, 0u64)
@@ -706,7 +706,7 @@ priv fn sm_set_running_state(
     p_context: u64,
     ul_state: u32,
     pul_disp: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     let .Some(entry) = lookup_com(st, this_va, KIND_STATE_MANAGER) else { return E_INVALIDARG }
     if pul_disp != 0u64 {
         if !writable_guest(st, pul_disp, 4u64) { return E_POINTER }
@@ -827,7 +827,7 @@ priv fn sm_get_fs_location(
     p_component: u64,
     p_coords: u64,
     ppsz_path: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     let .Some(entry) = lookup_com(st, this_va, KIND_STATE_MANAGER) else { return E_INVALIDARG }
     if !writable_out_ptr(st, ppsz_path) { return E_POINTER }
     let _ = guest_wr_u64(ppsz_path, 0u64)
@@ -883,7 +883,7 @@ pub fn dispatch_state_manager_slot(
     mut st: MscorwksCoreState,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     match slot {
         0u32 => hr_to_rax(simple_ref_qi(mut st, a.rcx, KIND_STATE_MANAGER, IID_ISTATE_MANAGER, a.rdx, a.r8))
         1u32 => simple_ref_add(mut st, a.rcx, KIND_STATE_MANAGER).to_u64()

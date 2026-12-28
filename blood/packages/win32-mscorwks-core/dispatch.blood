@@ -291,7 +291,7 @@ pub fn dispatch_com_vtable(
     iface: u32,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     match iface {
         0u32 => dispatch_execution_engine_slot(mut st, slot, a)
         1u32 => dispatch_ee_memory_slot(st, slot, a)
@@ -323,11 +323,11 @@ pub fn dispatch_com_vtable(
 // Primary Win64 ABI dispatch (`30` exports)
 // ---------------------------------------------------------------------------
 
-pub fn dispatch_by_id_with_host(
+pub fn dispatch_by_id_with_host_io(
     mut st: MscorwksCoreState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if st.destroyed { return .None }
     match id {
         0u32 => .Some(hr_to_rax(op_cert_create_authenticode_license(mut st, a.rcx, a.rdx, a.r8, a.u32(3u64), a.arg(4u64))))
@@ -364,6 +364,16 @@ pub fn dispatch_by_id_with_host(
     }
 }
 
+pub fn dispatch_by_id_with_host(
+    mut st: MscorwksCoreState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut st, id, a)
+    }
+}
+
 pub fn dispatch_by_id(
     mut st: MscorwksCoreState,
     id: u32,
@@ -374,16 +384,16 @@ pub fn dispatch_by_id(
     }
 }
 
-pub fn dispatch_va_at_with_host(
+pub fn dispatch_va_at_with_host_io(
     mut st: MscorwksCoreState,
     base: u64,
     stride: u64,
     va: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if st.destroyed { return .None }
     if export_id_from_va(base, stride, va) is .Some(id) {
-        return dispatch_by_id_with_host(mut st, id, a)
+        return dispatch_by_id_with_host_io(mut st, id, a)
     }
     if va == INTERNAL_RETIRE_THREAD_TLS_VA {
         retire_thread_tls(mut st, MscorwksCoreHost.current_thread_id(), a.rcx)
@@ -400,6 +410,18 @@ pub fn dispatch_va_at_with_host(
     .None
 }
 
+pub fn dispatch_va_at_with_host(
+    mut st: MscorwksCoreState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut st, base, stride, va, a)
+    }
+}
+
 pub fn dispatch_va_at(
     mut st: MscorwksCoreState,
     base: u64,
@@ -412,12 +434,22 @@ pub fn dispatch_va_at(
     }
 }
 
+pub fn dispatch_va_with_host_io(
+    mut st: MscorwksCoreState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
+    dispatch_va_at_with_host_io(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
 pub fn dispatch_va_with_host(
     mut st: MscorwksCoreState,
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
-    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut st, va, a)
+    }
 }
 
 pub fn dispatch_va(

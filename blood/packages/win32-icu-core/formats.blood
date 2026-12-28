@@ -83,7 +83,7 @@ priv fn close_format_handle(mut st: IcuCoreState, kind: u8, h: u64) needs { IcuC
     }
 }
 
-priv fn read_field_pos(pos: u64) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn read_field_pos(pos: u64) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if pos == 0u64 { return .Ok(0i32) }
     if !text_span(pos, 1u64, FIELD_POS_BYTES, true) || !text_span(pos, 1u64, FIELD_POS_BYTES, false) {
         return .Err(U_ILLEGAL_ARGUMENT_ERROR)
@@ -91,13 +91,13 @@ priv fn read_field_pos(pos: u64) -> Result<i32, i32> needs { port_guest_mem.Gues
     .Ok(guest_rd_i32(pos) ?? 0i32)
 }
 
-priv fn write_field_pos(pos: u64, n: i32, begin_idx: i32, end_idx: i32) needs { port_guest_mem.GuestMemSys } {
+priv fn write_field_pos(pos: u64, n: i32, begin_idx: i32, end_idx: i32) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pos == 0u64 || n < 0i32 { return }
     guest_wr_i32(wrap_add64(pos, 4u64), begin_idx)
     guest_wr_i32(wrap_add64(pos, 8u64), end_idx)
 }
 
-priv fn read_parse_pos(pos_ptr: u64, max_len: i32) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn read_parse_pos(pos_ptr: u64, max_len: i32) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if pos_ptr == 0u64 { return .Ok(0i32) }
     if !text_span(pos_ptr, 1u64, 4u64, true) || !text_span(pos_ptr, 1u64, 4u64, false) {
         return .Err(U_ILLEGAL_ARGUMENT_ERROR)
@@ -115,7 +115,7 @@ priv fn is_valid_date_style(s: i32) -> bool {
     (s >= -1i32 && s <= 3i32) || (s >= 0x80i32 && s <= 0x83i32)
 }
 
-priv fn udat_open_impl(mut st: IcuCoreState, time_style: i32, date_style: i32, locale: u64, tz_id: u64, tz_len: i32, pattern: u64, pat_len: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn udat_open_impl(mut st: IcuCoreState, time_style: i32, date_style: i32, locale: u64, tz_id: u64, tz_len: i32, pattern: u64, pat_len: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0u64 }
     if !IcuCoreHost.has_symbol("udat_open") || !IcuCoreHost.has_symbol("udat_close") {
@@ -167,7 +167,7 @@ priv fn udat_open_impl(mut st: IcuCoreState, time_style: i32, date_style: i32, l
     register_format_handle(mut st, FMT_KIND_DATE, r.value, r.status)
 }
 
-priv fn udat_clone_impl(mut st: IcuCoreState, fmt: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn udat_clone_impl(mut st: IcuCoreState, fmt: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0u64 }
     let .Some(native) = resolve_format(st, FMT_KIND_DATE, fmt, false) else {
@@ -192,7 +192,7 @@ priv fn udat_clone_impl(mut st: IcuCoreState, fmt: u64, status: u64) -> u64 need
     register_format_handle(mut st, FMT_KIND_DATE, r.value, r.status)
 }
 
-priv fn udat_format_impl(st: IcuCoreState, fmt: u64, date_bits: u64, result: u64, cap: i32, pos: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn udat_format_impl(st: IcuCoreState, fmt: u64, date_bits: u64, result: u64, cap: i32, pos: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return -1i32 }
     let .Some(native) = resolve_format(st, FMT_KIND_DATE, fmt, false) else {
@@ -227,7 +227,7 @@ priv fn udat_format_impl(st: IcuCoreState, fmt: u64, date_bits: u64, result: u64
     r.len
 }
 
-priv fn udat_parse_impl(st: IcuCoreState, fmt: u64, text: u64, text_len: i32, parse_pos: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn udat_parse_impl(st: IcuCoreState, fmt: u64, text: u64, text_len: i32, parse_pos: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0u64 }
     let .Some(native) = resolve_format(st, FMT_KIND_DATE, fmt, false) else {
@@ -262,7 +262,7 @@ priv fn udat_parse_impl(st: IcuCoreState, fmt: u64, text: u64, text_len: i32, pa
     r.bits
 }
 
-priv fn udat_get_2digit_year_impl(st: IcuCoreState, fmt: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn udat_get_2digit_year_impl(st: IcuCoreState, fmt: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0u64 }
     let .Some(native) = resolve_format(st, FMT_KIND_DATE, fmt, false) else {
@@ -278,7 +278,7 @@ priv fn udat_get_2digit_year_impl(st: IcuCoreState, fmt: u64, status: u64) -> u6
     r.bits
 }
 
-priv fn udat_set_2digit_year_impl(st: IcuCoreState, fmt: u64, d_bits: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn udat_set_2digit_year_impl(st: IcuCoreState, fmt: u64, d_bits: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return }
     let .Some(native) = resolve_format(st, FMT_KIND_DATE, fmt, false) else {
@@ -289,7 +289,7 @@ priv fn udat_set_2digit_year_impl(st: IcuCoreState, fmt: u64, d_bits: u64, statu
     write_err(status, if r.available { r.status } else { U_UNSUPPORTED_ERROR })
 }
 
-priv fn udat_to_pattern_impl(st: IcuCoreState, fmt: u64, localized: i8, result: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn udat_to_pattern_impl(st: IcuCoreState, fmt: u64, localized: i8, result: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return -1i32 }
     let .Some(native) = resolve_format(st, FMT_KIND_DATE, fmt, false) else {
@@ -315,7 +315,7 @@ priv fn udat_to_pattern_impl(st: IcuCoreState, fmt: u64, localized: i8, result: 
     r.len
 }
 
-priv fn udat_apply_pattern_impl(mut st: IcuCoreState, fmt: u64, localized: i8, pattern: u64, pat_len: i32) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn udat_apply_pattern_impl(mut st: IcuCoreState, fmt: u64, localized: i8, pattern: u64, pat_len: i32) needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let .Some(native) = resolve_format(st, FMT_KIND_DATE, fmt, false) else { return }
     let .Ok(pat) = dates_input(pattern, pat_len) else { return }
     let r = IcuCoreHost.h_i32_u16_status("udat_applyPattern", native, localized.to_i32(), pat, U_ZERO_ERROR)
@@ -359,7 +359,7 @@ priv fn udat_count_symbols_impl(st: IcuCoreState, fmt: u64, kind: i32) -> i32 ne
     if r.available { r.value } else { 0i32 }
 }
 
-priv fn udat_get_symbols_impl(st: IcuCoreState, fmt: u64, kind: i32, index_in: i32, result: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn udat_get_symbols_impl(st: IcuCoreState, fmt: u64, kind: i32, index_in: i32, result: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return -1i32 }
     let .Some(native) = resolve_format(st, FMT_KIND_DATE, fmt, false) else {
@@ -395,7 +395,7 @@ priv fn udat_get_symbols_impl(st: IcuCoreState, fmt: u64, kind: i32, index_in: i
 // Number formatting (`unum_*`)
 // ---------------------------------------------------------------------------
 
-priv fn unum_open_impl(mut st: IcuCoreState, style: i32, pattern: u64, pat_len: i32, locale: u64, parse_err: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn unum_open_impl(mut st: IcuCoreState, style: i32, pattern: u64, pat_len: i32, locale: u64, parse_err: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0u64 }
     if !IcuCoreHost.has_symbol("unum_open") || !IcuCoreHost.has_symbol("unum_close") {
@@ -445,7 +445,7 @@ priv fn unum_open_impl(mut st: IcuCoreState, style: i32, pattern: u64, pat_len: 
     register_format_handle(mut st, FMT_KIND_NUMBER, r.handle, r.status)
 }
 
-priv fn unum_clone_impl(mut st: IcuCoreState, fmt: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn unum_clone_impl(mut st: IcuCoreState, fmt: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0u64 }
     let .Some(native) = resolve_format(st, FMT_KIND_NUMBER, fmt, false) else {
@@ -470,7 +470,7 @@ priv fn unum_clone_impl(mut st: IcuCoreState, fmt: u64, status: u64) -> u64 need
     register_format_handle(mut st, FMT_KIND_NUMBER, r.value, r.status)
 }
 
-priv fn unum_format_i32_impl(st: IcuCoreState, fmt: u64, number: i32, result: u64, cap: i32, pos: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn unum_format_i32_impl(st: IcuCoreState, fmt: u64, number: i32, result: u64, cap: i32, pos: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return -1i32 }
     let .Some(native) = resolve_format(st, FMT_KIND_NUMBER, fmt, false) else {
@@ -504,7 +504,7 @@ priv fn unum_format_i32_impl(st: IcuCoreState, fmt: u64, number: i32, result: u6
     r.len
 }
 
-priv fn unum_format_i64_impl(st: IcuCoreState, fmt: u64, number: i64, result: u64, cap: i32, pos: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn unum_format_i64_impl(st: IcuCoreState, fmt: u64, number: i64, result: u64, cap: i32, pos: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return -1i32 }
     let .Some(native) = resolve_format(st, FMT_KIND_NUMBER, fmt, false) else {
@@ -538,7 +538,7 @@ priv fn unum_format_i64_impl(st: IcuCoreState, fmt: u64, number: i64, result: u6
     r.len
 }
 
-priv fn unum_format_double_impl(st: IcuCoreState, fmt: u64, bits: u64, result: u64, cap: i32, pos: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn unum_format_double_impl(st: IcuCoreState, fmt: u64, bits: u64, result: u64, cap: i32, pos: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return -1i32 }
     let .Some(native) = resolve_format(st, FMT_KIND_NUMBER, fmt, false) else {
@@ -573,7 +573,7 @@ priv fn unum_format_double_impl(st: IcuCoreState, fmt: u64, bits: u64, result: u
     r.len
 }
 
-priv fn unum_format_double_currency_impl(st: IcuCoreState, fmt: u64, bits: u64, currency: u64, result: u64, cap: i32, pos: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn unum_format_double_currency_impl(st: IcuCoreState, fmt: u64, bits: u64, currency: u64, result: u64, cap: i32, pos: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return -1i32 }
     let .Some(native) = resolve_format(st, FMT_KIND_NUMBER, fmt, false) else {
@@ -614,7 +614,7 @@ priv fn unum_format_double_currency_impl(st: IcuCoreState, fmt: u64, bits: u64, 
     r.len
 }
 
-priv fn unum_parse_i32_impl(st: IcuCoreState, fmt: u64, text: u64, text_len: i32, parse_pos: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn unum_parse_i32_impl(st: IcuCoreState, fmt: u64, text: u64, text_len: i32, parse_pos: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0i32 }
     let .Some(native) = resolve_format(st, FMT_KIND_NUMBER, fmt, false) else {
@@ -649,7 +649,7 @@ priv fn unum_parse_i32_impl(st: IcuCoreState, fmt: u64, text: u64, text_len: i32
     r.value
 }
 
-priv fn unum_parse_i64_impl(st: IcuCoreState, fmt: u64, text: u64, text_len: i32, parse_pos: u64, status: u64) -> i64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn unum_parse_i64_impl(st: IcuCoreState, fmt: u64, text: u64, text_len: i32, parse_pos: u64, status: u64) -> i64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0i64 }
     let .Some(native) = resolve_format(st, FMT_KIND_NUMBER, fmt, false) else {
@@ -684,7 +684,7 @@ priv fn unum_parse_i64_impl(st: IcuCoreState, fmt: u64, text: u64, text_len: i32
     r.value
 }
 
-priv fn unum_parse_double_impl(st: IcuCoreState, fmt: u64, text: u64, text_len: i32, parse_pos: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn unum_parse_double_impl(st: IcuCoreState, fmt: u64, text: u64, text_len: i32, parse_pos: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0u64 }
     let .Some(native) = resolve_format(st, FMT_KIND_NUMBER, fmt, false) else {
@@ -719,7 +719,7 @@ priv fn unum_parse_double_impl(st: IcuCoreState, fmt: u64, text: u64, text_len: 
     r.bits
 }
 
-priv fn unum_parse_double_currency_impl(st: IcuCoreState, fmt: u64, text: u64, text_len: i32, parse_pos: u64, currency: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn unum_parse_double_currency_impl(st: IcuCoreState, fmt: u64, text: u64, text_len: i32, parse_pos: u64, currency: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0u64 }
     let .Some(native) = resolve_format(st, FMT_KIND_NUMBER, fmt, false) else {
@@ -786,7 +786,7 @@ priv fn unum_set_double_attr_impl(st: IcuCoreState, fmt: u64, attr: i32, bits: u
     let _ = IcuCoreHost.h_void_i32_f64("unum_setDoubleAttribute", native, attr, bits)
 }
 
-priv fn unum_get_symbol_impl(st: IcuCoreState, fmt: u64, symbol: i32, buf: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn unum_get_symbol_impl(st: IcuCoreState, fmt: u64, symbol: i32, buf: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0i32 }
     let .Some(native) = resolve_format(st, FMT_KIND_NUMBER, fmt, false) else {
@@ -812,7 +812,7 @@ priv fn unum_get_symbol_impl(st: IcuCoreState, fmt: u64, symbol: i32, buf: u64, 
     r.len
 }
 
-priv fn unum_set_symbol_impl(st: IcuCoreState, fmt: u64, symbol: i32, value: u64, len: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn unum_set_symbol_impl(st: IcuCoreState, fmt: u64, symbol: i32, value: u64, len: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return }
     let .Some(native) = resolve_format(st, FMT_KIND_NUMBER, fmt, true) else {
@@ -838,7 +838,7 @@ priv fn unum_set_symbol_impl(st: IcuCoreState, fmt: u64, symbol: i32, value: u64
     write_err(status, if r.available { r.status } else { U_UNSUPPORTED_ERROR })
 }
 
-priv fn unum_to_pattern_impl(st: IcuCoreState, fmt: u64, is_loc: i8, result: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn unum_to_pattern_impl(st: IcuCoreState, fmt: u64, is_loc: i8, result: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return -1i32 }
     let .Some(native) = resolve_format(st, FMT_KIND_NUMBER, fmt, false) else {
@@ -873,7 +873,7 @@ priv fn ucal_get_now_impl() -> u64 needs { IcuCoreHost } {
     if r.available { r.bits } else { 0u64 }
 }
 
-priv fn ucal_get_f64_impl(st: IcuCoreState, op: str, cal: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn ucal_get_f64_impl(st: IcuCoreState, op: str, cal: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0u64 }
     let .Some(native) = resolve_format(st, FMT_KIND_CALENDAR, cal, false) else {
@@ -889,7 +889,7 @@ priv fn ucal_get_f64_impl(st: IcuCoreState, op: str, cal: u64, status: u64) -> u
     r.bits
 }
 
-priv fn ucal_set_f64_impl(st: IcuCoreState, op: str, cal: u64, bits: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn ucal_set_f64_impl(st: IcuCoreState, op: str, cal: u64, bits: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return }
     let .Some(native) = resolve_format(st, FMT_KIND_CALENDAR, cal, true) else {
@@ -900,7 +900,7 @@ priv fn ucal_set_f64_impl(st: IcuCoreState, op: str, cal: u64, bits: u64, status
     write_err(status, if r.available { r.status } else { U_UNSUPPORTED_ERROR })
 }
 
-priv fn ucal_is_weekend_impl(st: IcuCoreState, cal: u64, bits: u64, status: u64) -> i8 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn ucal_is_weekend_impl(st: IcuCoreState, cal: u64, bits: u64, status: u64) -> i8 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0i8 }
     let .Some(native) = resolve_format(st, FMT_KIND_CALENDAR, cal, false) else {
@@ -916,7 +916,7 @@ priv fn ucal_is_weekend_impl(st: IcuCoreState, cal: u64, bits: u64, status: u64)
     i32_to_i8_bits(r.value)
 }
 
-priv fn ucal_get_field_diff_impl(st: IcuCoreState, cal: u64, bits: u64, field: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn ucal_get_field_diff_impl(st: IcuCoreState, cal: u64, bits: u64, field: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0i32 }
     if field < 0i32 || field >= UCAL_FIELD_COUNT {
@@ -936,7 +936,7 @@ priv fn ucal_get_field_diff_impl(st: IcuCoreState, cal: u64, bits: u64, field: i
     r.value
 }
 
-priv fn ucal_open_impl(mut st: IcuCoreState, zone_id: u64, len: i32, locale: u64, cal_type: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn ucal_open_impl(mut st: IcuCoreState, zone_id: u64, len: i32, locale: u64, cal_type: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0u64 }
     if !IcuCoreHost.has_symbol("ucal_open") || !IcuCoreHost.has_symbol("ucal_close") {
@@ -975,7 +975,7 @@ priv fn ucal_open_impl(mut st: IcuCoreState, zone_id: u64, len: i32, locale: u64
     register_format_handle(mut st, FMT_KIND_CALENDAR, r.value, r.status)
 }
 
-priv fn ucal_clone_impl(mut st: IcuCoreState, cal: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn ucal_clone_impl(mut st: IcuCoreState, cal: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0u64 }
     let .Some(native) = resolve_format(st, FMT_KIND_CALENDAR, cal, false) else {
@@ -1000,7 +1000,7 @@ priv fn ucal_clone_impl(mut st: IcuCoreState, cal: u64, status: u64) -> u64 need
     register_format_handle(mut st, FMT_KIND_CALENDAR, r.value, r.status)
 }
 
-priv fn ucal_get_impl(st: IcuCoreState, cal: u64, field: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn ucal_get_impl(st: IcuCoreState, cal: u64, field: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return -1i32 }
     if field < 0i32 || field >= UCAL_FIELD_COUNT {
@@ -1026,7 +1026,7 @@ priv fn ucal_set_impl(st: IcuCoreState, cal: u64, field: i32, value: i32) needs 
     let _ = IcuCoreHost.h_void_i32_2("ucal_set", native, field, value)
 }
 
-priv fn ucal_set_date_impl(st: IcuCoreState, cal: u64, y: i32, m: i32, d: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn ucal_set_date_impl(st: IcuCoreState, cal: u64, y: i32, m: i32, d: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return }
     let .Some(native) = resolve_format(st, FMT_KIND_CALENDAR, cal, true) else {
@@ -1037,7 +1037,7 @@ priv fn ucal_set_date_impl(st: IcuCoreState, cal: u64, y: i32, m: i32, d: i32, s
     write_err(status, if r.available { r.status } else { U_UNSUPPORTED_ERROR })
 }
 
-priv fn ucal_set_datetime_impl(st: IcuCoreState, cal: u64, y: i32, m: i32, d: i32, h: i32, min: i32, s: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn ucal_set_datetime_impl(st: IcuCoreState, cal: u64, y: i32, m: i32, d: i32, h: i32, min: i32, s: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return }
     let .Some(native) = resolve_format(st, FMT_KIND_CALENDAR, cal, true) else {
@@ -1048,7 +1048,7 @@ priv fn ucal_set_datetime_impl(st: IcuCoreState, cal: u64, y: i32, m: i32, d: i3
     write_err(status, if r.available { r.status } else { U_UNSUPPORTED_ERROR })
 }
 
-priv fn ucal_add_roll_impl(st: IcuCoreState, op: str, cal: u64, field: i32, amount: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn ucal_add_roll_impl(st: IcuCoreState, op: str, cal: u64, field: i32, amount: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return }
     if field < 0i32 || field >= UCAL_FIELD_COUNT {
@@ -1094,7 +1094,7 @@ priv fn ucal_set_attr_impl(st: IcuCoreState, cal: u64, attr: i32, new_val: i32) 
     let _ = IcuCoreHost.h_void_i32_2("ucal_setAttribute", native, attr, new_val)
 }
 
-priv fn ucal_in_daylight_impl(st: IcuCoreState, cal: u64, status: u64) -> i8 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn ucal_in_daylight_impl(st: IcuCoreState, cal: u64, status: u64) -> i8 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return -1i8 }
     let .Some(native) = resolve_format(st, FMT_KIND_CALENDAR, cal, false) else {
@@ -1110,7 +1110,7 @@ priv fn ucal_in_daylight_impl(st: IcuCoreState, cal: u64, status: u64) -> i8 nee
     i32_to_i8_bits(r.value)
 }
 
-priv fn ucal_get_default_tz_impl(result: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn ucal_get_default_tz_impl(result: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0i32 }
     if IcuCoreHost.default_zone() is .Some(zone) {
@@ -1145,7 +1145,7 @@ priv fn ucal_get_default_tz_impl(result: u64, cap: i32, status: u64) -> i32 need
     r.len
 }
 
-priv fn ucal_get_tzdata_version_impl(mut st: IcuCoreState, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn ucal_get_tzdata_version_impl(mut st: IcuCoreState, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0u64 }
     let r = IcuCoreHost.call_str_0_status("ucal_getTZDataVersion", err)

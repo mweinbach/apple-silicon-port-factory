@@ -179,12 +179,13 @@ pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> u64 {
 // Export, thunk, and synthetic COM vtable dispatch
 // ---------------------------------------------------------------------------
 
-/// Dispatch an export slot ID (`0..EXPORT_COUNT`) with active `MscorwksExtHost`.
-pub fn dispatch_by_id_with_host(
+/// Dispatch an export slot ID (`0..EXPORT_COUNT`) with active `MscorwksExtHost`
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_by_id_with_host_io(
     mut state: MscorwksExtState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscorwksExtHost, win32_rt_base.GuestIo } {
     if state.destroyed { return .None }
     match id {
         0u32 => .Some(hr_ret(fn_create_act_context(mut state, a.rcx, a.rdx)))
@@ -206,6 +207,17 @@ pub fn dispatch_by_id_with_host(
     }
 }
 
+/// Dispatch an export slot ID (`0..EXPORT_COUNT`) with active `MscorwksExtHost`.
+pub fn dispatch_by_id_with_host(
+    mut state: MscorwksExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut state, id, a)
+    }
+}
+
 priv fn dispatch_thunk_id(
     state: MscorwksExtState,
     thunk_id: u32,
@@ -223,7 +235,7 @@ priv fn dispatch_vtable_slot(
     mut state: MscorwksExtState,
     vslot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscorwksExtHost, win32_rt_base.GuestIo } {
     if state.destroyed { return .None }
     let s = vslot.to_u64()
     if s < VT_ENUM_UNK_BASE { return .Some(dispatch_worker(mut state, s - VT_WORKER_BASE, a)) }
@@ -246,17 +258,17 @@ priv fn dispatch_vtable_slot(
 }
 
 /// Dispatch an export, thunk, or synthetic COM vtable VA relative to `(base, stride)`
-/// with active `MscorwksExtHost`.
-pub fn dispatch_va_at_with_host(
+/// with active `MscorwksExtHost` and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_at_with_host_io(
     mut state: MscorwksExtState,
     base: u64,
     stride: u64,
     va: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscorwksExtHost, win32_rt_base.GuestIo } {
     if state.destroyed { return .None }
     if export_id_from_va_at(base, stride, va) is .Some(id) {
-        return dispatch_by_id_with_host(mut state, id, a)
+        return dispatch_by_id_with_host_io(mut state, id, a)
     }
     if thunk_id_from_va_at(base, stride, va) is .Some(tid) {
         return dispatch_thunk_id(state, tid, a)
@@ -275,6 +287,20 @@ pub fn dispatch_va_at_with_host(
     .None
 }
 
+/// Dispatch an export, thunk, or synthetic COM vtable VA relative to `(base, stride)`
+/// with active `MscorwksExtHost`.
+pub fn dispatch_va_at_with_host(
+    mut state: MscorwksExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut state, base, stride, va, a)
+    }
+}
+
 /// Dispatch at `(base, stride)` using fail-closed `MscorwksExtHost.Unavailable`.
 pub fn dispatch_va_at(
     mut state: MscorwksExtState,
@@ -288,13 +314,24 @@ pub fn dispatch_va_at(
     }
 }
 
+/// Dispatch in the default band with active `MscorwksExtHost` and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_with_host_io(
+    mut state: MscorwksExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscorwksExtHost, win32_rt_base.GuestIo } {
+    dispatch_va_at_with_host_io(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
 /// Dispatch in the default band with active `MscorwksExtHost`.
 pub fn dispatch_va_with_host(
     mut state: MscorwksExtState,
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
-    dispatch_va_at_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut state, va, a)
+    }
 }
 
 /// Dispatch in the default band using fail-closed `MscorwksExtHost.Unavailable`.

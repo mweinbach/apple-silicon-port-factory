@@ -17,7 +17,7 @@ priv fn clone_search_break(
     mut state: IcuBState,
     guest: u64,
     in_err: i32,
-) -> (Result<u64, i32>, i32) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+) -> (Result<u64, i32>, i32) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     if guest == 0u64 { return (.Ok(0u64), in_err) }
     let err_va = stage_i32_slot(mut state, in_err)
     if err_va == 0u64 { return (.Err(U_MEMORY_ALLOCATION_ERROR), in_err) }
@@ -39,7 +39,7 @@ priv fn stage_search_text(
     mut state: IcuBState,
     src: u64,
     length: i32,
-) -> Result<StagedBuf, i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+) -> Result<StagedBuf, i32> needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let s = match stage_u16_nul_wide(mut state, src, length) {
         .Ok(v) => v
         .Err(e) => return .Err(e)
@@ -61,7 +61,7 @@ priv fn open_search_common(
     coll_va: u64,
     breaks: u64,
     in_err: i32,
-) -> (Result<u64, i32>, i32) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+) -> (Result<u64, i32>, i32) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let pat = match stage_search_text(mut state, pattern, pattern_length) {
         .Ok(v) => v
         .Err(e) => {
@@ -133,7 +133,7 @@ priv fn usearch_open(
     locale: u64,
     breaks: u64,
     status: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0u64 }
     if !IcuBHost.icu_has("ucol_open") || !IcuBHost.icu_has("ucol_close") {
@@ -177,7 +177,7 @@ priv fn usearch_open_from_collator(
     coll: u64,
     breaks: u64,
     status: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0u64 }
     let coll_pin = match pin_collator(mut state, coll) {
@@ -222,7 +222,7 @@ priv fn usearch_set_break_iterator(
     search: u64,
     breaks: u64,
     status: u64,
-) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return }
     if !IcuBHost.icu_has("usearch_setBreakIterator") || !IcuBHost.icu_has("usearch_getBreakIterator") {
@@ -271,7 +271,7 @@ priv fn usearch_set_collator(
     search: u64,
     coll: u64,
     status: u64,
-) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return }
     let new_pin = match pin_collator(mut state, coll) {
@@ -315,7 +315,7 @@ priv fn change_search_string(
     length: i32,
     status: u64,
     is_pattern: bool,
-) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return }
     let .Some(rec) = state.coll_searches.get_cloned(search) else {
@@ -360,26 +360,26 @@ priv fn change_search_string(
     write_err(status, out_err)
 }
 
-priv fn usearch_set_pattern(mut state: IcuBState, search: u64, pattern: u64, length: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn usearch_set_pattern(mut state: IcuBState, search: u64, pattern: u64, length: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     change_search_string(mut state, search, pattern, length, status, true)
 }
 
-priv fn usearch_set_text(mut state: IcuBState, search: u64, text: u64, length: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn usearch_set_text(mut state: IcuBState, search: u64, text: u64, length: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     change_search_string(mut state, search, text, length, status, false)
 }
 
-priv fn get_search_string(mut state: IcuBState, search: u64, length: u64, sym: str) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn get_search_string(mut state: IcuBState, search: u64, length: u64, sym: str) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     if !state.coll_searches.contains(search) || !check_opt_out(length, 4u64) { return 0u64 }
     let a: [u64; 13] = [0u64; 13]
     a[0] = search
     icu_borrowed_str_nostatus(mut state, sym, "p,p->p", a, 1u64, length)
 }
 
-priv fn usearch_get_pattern(mut state: IcuBState, search: u64, length: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn usearch_get_pattern(mut state: IcuBState, search: u64, length: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     get_search_string(mut state, search, length, "usearch_getPattern")
 }
 
-priv fn usearch_get_text(mut state: IcuBState, search: u64, length: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn usearch_get_text(mut state: IcuBState, search: u64, length: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     get_search_string(mut state, search, length, "usearch_getText")
 }
 
@@ -403,7 +403,7 @@ priv fn usearch_get_matched_text(
     dest: u64,
     capacity: i32,
     status: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return -1i32 }
     let .Some(rec) = state.coll_searches.get_cloned(search) else {
@@ -451,7 +451,7 @@ priv fn usearch_get_offset(state: IcuBState, search: u64) -> i32 needs { IcuBHos
     usearch_get_int(state, search, "usearch_getOffset")
 }
 
-priv fn usearch_set_offset(mut state: IcuBState, search: u64, offset: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn usearch_set_offset(mut state: IcuBState, search: u64, offset: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return }
     if !state.coll_searches.contains(search) {
@@ -477,7 +477,7 @@ priv fn usearch_set_attribute(
     attr: i32,
     value: i32,
     status: u64,
-) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return }
     if !state.coll_searches.contains(search) {
@@ -497,7 +497,7 @@ priv fn usearch_reset(state: IcuBState, search: u64) needs { IcuBHost } {
     let _ = icu1("usearch_reset", "p->v", search)
 }
 
-priv fn usearch_advance(mut state: IcuBState, search: u64, status: u64, sym: str) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn usearch_advance(mut state: IcuBState, search: u64, status: u64, sym: str) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return -1i32 }
     if !state.coll_searches.contains(search) {
@@ -511,19 +511,19 @@ priv fn usearch_advance(mut state: IcuBState, search: u64, status: u64, sym: str
     if ok { low_i32(ret) } else { -1i32 }
 }
 
-priv fn usearch_first(mut state: IcuBState, search: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn usearch_first(mut state: IcuBState, search: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     usearch_advance(mut state, search, status, "usearch_first")
 }
 
-priv fn usearch_last(mut state: IcuBState, search: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn usearch_last(mut state: IcuBState, search: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     usearch_advance(mut state, search, status, "usearch_last")
 }
 
-priv fn usearch_next(mut state: IcuBState, search: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn usearch_next(mut state: IcuBState, search: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     usearch_advance(mut state, search, status, "usearch_next")
 }
 
-priv fn usearch_previous(mut state: IcuBState, search: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn usearch_previous(mut state: IcuBState, search: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     usearch_advance(mut state, search, status, "usearch_previous")
 }
 
@@ -533,7 +533,7 @@ priv fn usearch_at(
     position: i32,
     status: u64,
     sym: str,
-) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return -1i32 }
     if !state.coll_searches.contains(search) {
@@ -548,10 +548,10 @@ priv fn usearch_at(
     if ok { low_i32(ret) } else { -1i32 }
 }
 
-priv fn usearch_following(mut state: IcuBState, search: u64, position: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn usearch_following(mut state: IcuBState, search: u64, position: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     usearch_at(mut state, search, position, status, "usearch_following")
 }
 
-priv fn usearch_preceding(mut state: IcuBState, search: u64, position: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn usearch_preceding(mut state: IcuBState, search: u64, position: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     usearch_at(mut state, search, position, status, "usearch_preceding")
 }

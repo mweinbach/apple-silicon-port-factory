@@ -14,7 +14,7 @@ namespace win32_icu_b
 // Binary collation images (`ucol_cloneBinary`, `ucol_openBinary`, 2 exports)
 // ---------------------------------------------------------------------------
 
-priv fn remember_coll_image(mut state: IcuBState, va: u64, len: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn remember_coll_image(mut state: IcuBState, va: u64, len: u64) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     if va == 0u64 { return }
     if len <= 36u64 || len > COLL_IMAGE_CACHE_BYTES {
         heap_free_ptr(mut state, va)
@@ -76,7 +76,7 @@ priv fn ucol_clone_binary(
     dest: u64,
     capacity: i32,
     status: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0i32 }
     if !is_valid_collator(state, coll) {
@@ -111,7 +111,7 @@ priv fn rebuild_reordered_image(
     img_len: u64,
     header: u64,
     base: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let body_va = img_va + header
     let body_len = img_len - header
     let codes = rd_u32_le_at(body_va, 20u64)
@@ -208,7 +208,7 @@ priv fn validate_collation_image(
     src: u64,
     length: i32,
     base: u64,
-) -> Result<(u64, u64, u64), i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+) -> Result<(u64, u64, u64), i32> needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let available = if length < 0i32 { I32_MAX_VAL.to_u64() } else { length.to_u64() }
     if available < 24u64 || !text_span(src, 24u64, 1u64, false) {
         return .Err(U_ILLEGAL_ARGUMENT_ERROR)
@@ -292,7 +292,7 @@ priv fn ucol_open_binary(
     length: i32,
     base: u64,
     status: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0u64 }
     let owner = match pin_collator(mut state, base) {
@@ -340,7 +340,7 @@ priv fn ucol_open_binary(
 // `UCharIterator` collation bridges (`ucol_strcollIter`, `ucol_nextSortKeyPart`)
 // ---------------------------------------------------------------------------
 
-priv fn read_iter_callbacks(guest: u64) -> Result<[u64; 7], i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn read_iter_callbacks(guest: u64) -> Result<[u64; 7], i32> needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     if !text_span(guest, UCHAR_ITER_SIZE, 1u64, true) {
         return .Err(U_ILLEGAL_ARGUMENT_ERROR)
     }
@@ -359,7 +359,7 @@ priv fn ucol_strcoll_iter(
     source: u64,
     target: u64,
     status: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0i32 }
     let owner = match pin_collator(mut state, coll) {
@@ -412,7 +412,7 @@ priv fn ucol_next_sort_key_part(
     dest: u64,
     count: i32,
     status: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0i32 }
     let owner = match pin_collator(mut state, coll) {

@@ -151,22 +151,31 @@ pub fn write_sig_to_bytes(sig: SigType, val: CilVal) -> Vec<u8> {
     out
 }
 
+pub fn read_kind_from_va_io(
+    kind: StorageKind,
+    addr: u64,
+) -> CilVal needs { win32_rt_base.GuestIo } {
+    if addr == 0u64 { return kind.default_val() }
+    match kind {
+        .Bool | .U1 => .I32(guest_rd_u8(addr).to_i32())
+        .I1 => .I32(guest_rd_u8(addr).to_i8().to_i32())
+        .U2 => .I32(guest_rd_u16(addr).to_i32())
+        .I2 => .I32(guest_rd_u16(addr).to_i16().to_i32())
+        .I4 | .U4 => .I32(guest_rd_u32(addr).cast_signed())
+        .I8 | .U8 => .I64(guest_rd_u64(addr).cast_signed())
+        .R4 => .F64(std.f32.from_bits(guest_rd_u32(addr)).to_f64())
+        .R8 => .F64(std.f64.from_bits(guest_rd_u64(addr)))
+        .NativeInt => .NativeInt(guest_rd_u64(addr).cast_signed())
+        .Ref => .Obj(guest_rd_u64(addr))
+    }
+}
+
 pub fn read_kind_from_va(
     kind: StorageKind,
     addr: u64,
 ) -> CilVal needs { port_guest_mem.GuestMemSys } {
-    if addr == 0u64 { return kind.default_val() }
-    match kind {
-        .Bool | .U1 => .I32(port_guest_mem.GuestMemSys.rd_u8(addr).to_i32())
-        .I1 => .I32(port_guest_mem.GuestMemSys.rd_u8(addr).to_i8().to_i32())
-        .U2 => .I32(port_guest_mem.GuestMemSys.rd_u16(addr).to_i32())
-        .I2 => .I32(port_guest_mem.GuestMemSys.rd_u16(addr).to_i16().to_i32())
-        .I4 | .U4 => .I32(port_guest_mem.GuestMemSys.rd_u32(addr).cast_signed())
-        .I8 | .U8 => .I64(port_guest_mem.GuestMemSys.rd_u64(addr).cast_signed())
-        .R4 => .F64(std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(addr)).to_f64())
-        .R8 => .F64(std.f64.from_bits(port_guest_mem.GuestMemSys.rd_u64(addr)))
-        .NativeInt => .NativeInt(port_guest_mem.GuestMemSys.rd_u64(addr).cast_signed())
-        .Ref => .Obj(port_guest_mem.GuestMemSys.rd_u64(addr))
+    provide { win32_rt_base.GuestIo.Direct } {
+        read_kind_from_va_io(kind, addr)
     }
 }
 
@@ -174,18 +183,18 @@ pub fn write_kind_to_va(
     kind: StorageKind,
     addr: u64,
     val: CilVal,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { win32_rt_base.GuestIo } {
     if addr == 0u64 { return }
     match kind {
-        .Bool => port_guest_mem.GuestMemSys.wr_u8(addr, if val.is_truthy() { 1u8 } else { 0u8 })
-        .I1 | .U1 => port_guest_mem.GuestMemSys.wr_u8(addr, (val.as_i32().cast_unsigned() & 0xFFu32).to_u8())
-        .I2 | .U2 => port_guest_mem.GuestMemSys.wr_u16(addr, (val.as_i32().cast_unsigned() & 0xFFFFu32).to_u16())
-        .I4 | .U4 => port_guest_mem.GuestMemSys.wr_u32(addr, val.as_i32().cast_unsigned())
-        .I8 | .U8 => port_guest_mem.GuestMemSys.wr_u64(addr, val.as_i64().cast_unsigned())
-        .R4 => port_guest_mem.GuestMemSys.wr_u32(addr, std.f32.to_bits(val.as_f64().to_f32()))
-        .R8 => port_guest_mem.GuestMemSys.wr_u64(addr, std.f64.to_bits(val.as_f64()))
-        .NativeInt => port_guest_mem.GuestMemSys.wr_u64(addr, val.as_i64().cast_unsigned())
-        .Ref => port_guest_mem.GuestMemSys.wr_u64(addr, val.as_obj())
+        .Bool => guest_wr_u8(addr, if val.is_truthy() { 1u8 } else { 0u8 })
+        .I1 | .U1 => guest_wr_u8(addr, (val.as_i32().cast_unsigned() & 0xFFu32).to_u8())
+        .I2 | .U2 => guest_wr_u16(addr, (val.as_i32().cast_unsigned() & 0xFFFFu32).to_u16())
+        .I4 | .U4 => guest_wr_u32(addr, val.as_i32().cast_unsigned())
+        .I8 | .U8 => guest_wr_u64(addr, val.as_i64().cast_unsigned())
+        .R4 => guest_wr_u32(addr, std.f32.to_bits(val.as_f64().to_f32()))
+        .R8 => guest_wr_u64(addr, std.f64.to_bits(val.as_f64()))
+        .NativeInt => guest_wr_u64(addr, val.as_i64().cast_unsigned())
+        .Ref => guest_wr_u64(addr, val.as_obj())
     }
 }
 

@@ -21,7 +21,7 @@ priv const MAX_APP_DOMAINS: u64 = 4096u64
 // ---------------------------------------------------------------------------
 
 /// `int _CorExeMain2(PBYTE pUnmappedPE, DWORD cUnmappedPE, LPWSTR pImageNameIn, LPWSTR pLoadersFileName, LPWSTR pCmdLine)`.
-pub fn cor_exe_main2(entry_name_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+pub fn cor_exe_main2(entry_name_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     let name: str = if entry_name_va == 0u64 {
         ""
     } else {
@@ -37,7 +37,7 @@ pub fn cor_exe_main2(entry_name_va: u64) -> i32 needs { port_guest_mem.GuestMemS
 pub fn cor_validate_image(
     image_base_va: u64,
     file_name_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     if file_name_va != 0u64 {
         if read_terminated_text_checked(file_name_va, true, 32_768u64) is .Ok(fname) {
             if !fname.is_empty() {
@@ -122,7 +122,7 @@ pub fn set_default_startup_flags(mut st: MscoreeCoreState, flags: u32) { st.defa
 pub fn get_default_startup_flags(st: MscoreeCoreState) -> u32 { st.default_startup_flags }
 pub fn is_legacy_v2_bound(st: MscoreeCoreState) -> bool { st.legacy_v2_bound }
 
-priv fn singleton_qi(this_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+priv fn singleton_qi(this_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 || !is_accessible(ppv_va, 8u64, true) { return E_POINTER }
     let _ = guest_wr_u64(ppv_va, this_va)
     S_OK
@@ -133,7 +133,7 @@ priv fn host_qi(
     this_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 || !is_accessible(ppv_va, 8u64, true) { return E_POINTER }
     if read_guest_guid(riid_va) is .Some(iid) {
         if guid_eq(iid, IID_ICOR_RUNTIME_HOST) {
@@ -155,7 +155,7 @@ priv fn publish_app_domain(
     mut st: MscoreeCoreState,
     domain_id: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !is_accessible(out_va, 8u64, true) { return E_POINTER }
     if st.app_domains.len() >= MAX_APP_DOMAINS { return E_OUTOFMEMORY }
     if st.vtables.app_domain == 0u64 {
@@ -182,7 +182,7 @@ priv fn dispatch_metahost_slot(
     mut st: MscoreeCoreState,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     match slot {
         0u64 => i32_to_rax(singleton_qi(a.rcx, a.r8))
         1u64 => 1u64
@@ -241,7 +241,7 @@ priv fn dispatch_runtime_info_slot(
     mut st: MscoreeCoreState,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     match slot {
         0u64 => i32_to_rax(singleton_qi(a.rcx, a.r8))
         1u64 => 1u64
@@ -358,7 +358,7 @@ priv fn dispatch_clr_host_slot(
     mut st: MscoreeCoreState,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     match slot {
         0u64 => i32_to_rax(host_qi(mut st, a.rcx, a.rdx, a.r8))
         1u64 => 1u64
@@ -415,7 +415,7 @@ priv fn dispatch_cor_host_slot(
     mut st: MscoreeCoreState,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     match slot {
         0u64 => i32_to_rax(host_qi(mut st, a.rcx, a.rdx, a.r8))
         1u64 => 1u64
@@ -495,7 +495,7 @@ priv fn dispatch_cor_host_slot(
 priv fn dispatch_clr_control_slot(
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     match slot {
         0u64 => i32_to_rax(singleton_qi(a.rcx, a.r8))
         1u64 => 1u64
@@ -514,7 +514,7 @@ priv fn dispatch_app_domain_slot(
     mut st: MscoreeCoreState,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     match slot {
         0u64 => {
             if a.r8 == 0u64 || !is_accessible(a.r8, 8u64, true) { return i32_to_rax(E_POINTER) }
@@ -553,7 +553,7 @@ priv fn dispatch_runtime_info_enum_slot(
     mut st: MscoreeCoreState,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     match slot {
         0u64 => {
             if !st.runtime_info_enums.contains(a.rcx) { return i32_to_rax(E_INVALIDARG) }

@@ -89,7 +89,7 @@ priv fn bidi_can_replace(state: IcuBState, ptr: u64) -> bool {
     }
 }
 
-priv fn bidi_text_copy(mut state: IcuBState, text: u64, len: i32) -> Result<StagedBuf, i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn bidi_text_copy(mut state: IcuBState, text: u64, len: i32) -> Result<StagedBuf, i32> needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let n = match checked_text_len(text, len, 2u64) {
         .Ok(v) => v
         .Err(e) => return .Err(e)
@@ -105,7 +105,7 @@ priv fn ubidi_open(mut state: IcuBState) -> u64 needs { IcuBHost } {
     bidi_publish(mut state, r.ret)
 }
 
-priv fn ubidi_open_sized(mut state: IcuBState, max_length: i32, max_runs: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ubidi_open_sized(mut state: IcuBState, max_length: i32, max_runs: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return 0u64 }
     if max_length < 0i32 || max_runs < 0i32 {
@@ -137,7 +137,7 @@ priv fn ubidi_close(mut state: IcuBState, ptr: u64) needs { port_guest_mem.Guest
     bidi_dec_ref(mut state, ptr)
 }
 
-priv fn ubidi_set_context(mut state: IcuBState, ptr: u64, prologue: u64, pro_len: i32, epilogue: u64, epi_len: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ubidi_set_context(mut state: IcuBState, ptr: u64, prologue: u64, pro_len: i32, epilogue: u64, epi_len: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return }
     let ap = match bidi_lease_acquire(mut state, ptr, 0u64) {
@@ -184,7 +184,7 @@ priv fn ubidi_set_context(mut state: IcuBState, ptr: u64, prologue: u64, pro_len
     write_err(status, nerr)
 }
 
-priv fn ubidi_set_para(mut state: IcuBState, ptr: u64, text: u64, length: i32, para_level: u8, embedding_levels: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ubidi_set_para(mut state: IcuBState, ptr: u64, text: u64, length: i32, para_level: u8, embedding_levels: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return }
     let ap = match bidi_lease_acquire(mut state, ptr, 0u64) {
@@ -288,7 +288,7 @@ priv fn ubidi_set_para(mut state: IcuBState, ptr: u64, text: u64, length: i32, p
     write_err(status, final_err)
 }
 
-priv fn ubidi_set_line(mut state: IcuBState, para: u64, start: i32, limit: i32, line: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ubidi_set_line(mut state: IcuBState, para: u64, start: i32, limit: i32, line: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return }
     if para == line { write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return }
@@ -353,7 +353,7 @@ priv fn ubidi_set_line(mut state: IcuBState, para: u64, start: i32, limit: i32, 
     write_err(status, nerr)
 }
 
-priv fn ubidi_get_class_callback(state: IcuBState, ptr: u64, address: u64, context: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ubidi_get_class_callback(state: IcuBState, ptr: u64, address: u64, context: u64) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     if !check_opt_out(address, 8u64) || !check_opt_out(context, 8u64) { return }
     let .Some(rec) = state.bidi_objects.get_view(ptr) else { return }
     if !rec.live { return }
@@ -361,7 +361,7 @@ priv fn ubidi_get_class_callback(state: IcuBState, ptr: u64, address: u64, conte
     if context != 0u64 { wr_u64(context, rec.cb_ctx) }
 }
 
-priv fn ubidi_set_class_callback(mut state: IcuBState, ptr: u64, address: u64, context: u64, old_address: u64, old_context: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ubidi_set_class_callback(mut state: IcuBState, ptr: u64, address: u64, context: u64, old_address: u64, old_context: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return }
     let ap = match bidi_lease_acquire(mut state, ptr, 0u64) {
@@ -463,7 +463,7 @@ priv fn ubidi_get_reordering_options(mut state: IcuBState, ptr: u64) -> u32 need
     if r.ok { low_u32(r.ret) } else { 0u32 }
 }
 
-priv fn ubidi_get_base_direction(mut state: IcuBState, text: u64, length: i32) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ubidi_get_base_direction(mut state: IcuBState, text: u64, length: i32) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let .Ok(t) = bidi_text_copy(mut state, text, length) else { return 3i32 }
     let r = icu2("ubidi_getBaseDirection", "p,i32->i32", t.va, i32_u64(t.len.to_i32()))
     heap_free_ptr(mut state, t.va)
@@ -515,7 +515,7 @@ priv fn ubidi_get_level_at(mut state: IcuBState, ptr: u64, index: i32) -> u8 nee
     if r.ok { low_u8(r.ret) } else { 0u8 }
 }
 
-priv fn ubidi_get_levels(mut state: IcuBState, ptr: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ubidi_get_levels(mut state: IcuBState, ptr: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return 0u64 }
     let .Ok(ap) = bidi_lease_acquire(mut state, ptr, 0u64) else {
@@ -563,7 +563,7 @@ priv fn ubidi_count_paragraphs(mut state: IcuBState, ptr: u64) -> i32 needs { po
     bidi_get_i32_0(mut state, ptr, "ubidi_countParagraphs", 0i32)
 }
 
-priv fn bidi_paragraph(mut state: IcuBState, ptr: u64, index: i32, start: u64, limit: u64, level: u64, status: u64, by_index: bool) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn bidi_paragraph(mut state: IcuBState, ptr: u64, index: i32, start: u64, limit: u64, level: u64, status: u64, by_index: bool) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return -1i32 }
     let .Ok(ap) = bidi_lease_acquire(mut state, ptr, 0u64) else {
@@ -610,15 +610,15 @@ priv fn bidi_paragraph(mut state: IcuBState, ptr: u64, index: i32, start: u64, l
     out
 }
 
-priv fn ubidi_get_paragraph(mut state: IcuBState, ptr: u64, index: i32, start: u64, limit: u64, level: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ubidi_get_paragraph(mut state: IcuBState, ptr: u64, index: i32, start: u64, limit: u64, level: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     bidi_paragraph(mut state, ptr, index, start, limit, level, status, false)
 }
 
-priv fn ubidi_get_paragraph_by_index(mut state: IcuBState, ptr: u64, index: i32, start: u64, limit: u64, level: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ubidi_get_paragraph_by_index(mut state: IcuBState, ptr: u64, index: i32, start: u64, limit: u64, level: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let _ = bidi_paragraph(mut state, ptr, index, start, limit, level, status, true)
 }
 
-priv fn ubidi_count_runs(mut state: IcuBState, ptr: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ubidi_count_runs(mut state: IcuBState, ptr: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return -1i32 }
     let .Ok(ap) = bidi_lease_acquire(mut state, ptr, 0u64) else {
@@ -633,7 +633,7 @@ priv fn ubidi_count_runs(mut state: IcuBState, ptr: u64, status: u64) -> i32 nee
     if ok { low_i32(ret) } else { -1i32 }
 }
 
-priv fn ubidi_get_logical_run(mut state: IcuBState, ptr: u64, pos: i32, limit: u64, level: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ubidi_get_logical_run(mut state: IcuBState, ptr: u64, pos: i32, limit: u64, level: u64) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let .Ok(ap) = bidi_lease_acquire(mut state, ptr, 0u64) else { return }
     if !check_opt_out(limit, 4u64) || !check_opt_out(level, 1u64) || !IcuBHost.icu_has("ubidi_getLogicalRun") {
         bidi_lease_release(mut state, ptr, ap)
@@ -653,7 +653,7 @@ priv fn ubidi_get_logical_run(mut state: IcuBState, ptr: u64, pos: i32, limit: u
     bidi_lease_release(mut state, ptr, ap)
 }
 
-priv fn ubidi_get_visual_run(mut state: IcuBState, ptr: u64, index: i32, logical_start: u64, length: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ubidi_get_visual_run(mut state: IcuBState, ptr: u64, index: i32, logical_start: u64, length: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let .Ok(ap) = bidi_lease_acquire(mut state, ptr, 0u64) else { return 0i32 }
     if !check_opt_out(logical_start, 4u64) || !check_opt_out(length, 4u64) || !IcuBHost.icu_has("ubidi_getVisualRun") {
         bidi_lease_release(mut state, ptr, ap)
@@ -695,7 +695,7 @@ priv fn bidi_map_lengths(ptr: u64) -> Result<(i32, i32, i32), i32> needs { IcuBH
     .Ok((proc, res, vis))
 }
 
-priv fn ubidi_get_visual_index(mut state: IcuBState, ptr: u64, logical: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ubidi_get_visual_index(mut state: IcuBState, ptr: u64, logical: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return -1i32 }
     let .Ok(ap) = bidi_lease_acquire(mut state, ptr, 0u64) else {
@@ -711,7 +711,7 @@ priv fn ubidi_get_visual_index(mut state: IcuBState, ptr: u64, logical: i32, sta
     if ok { low_i32(ret) } else { -1i32 }
 }
 
-priv fn ubidi_get_logical_index(mut state: IcuBState, ptr: u64, visual: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ubidi_get_logical_index(mut state: IcuBState, ptr: u64, visual: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return -1i32 }
     let .Ok(ap) = bidi_lease_acquire(mut state, ptr, 0u64) else {
@@ -741,7 +741,7 @@ priv fn ubidi_get_logical_index(mut state: IcuBState, ptr: u64, visual: i32, sta
     if ok { low_i32(ret) } else { -1i32 }
 }
 
-priv fn bidi_index_map(mut state: IcuBState, ptr: u64, dest: u64, status: u64, visual: bool) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn bidi_index_map(mut state: IcuBState, ptr: u64, dest: u64, status: u64, visual: bool) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return }
     let .Ok(ap) = bidi_lease_acquire(mut state, ptr, 0u64) else {
@@ -791,15 +791,15 @@ priv fn bidi_index_map(mut state: IcuBState, ptr: u64, dest: u64, status: u64, v
     write_err(status, nerr)
 }
 
-priv fn ubidi_get_logical_map(mut state: IcuBState, ptr: u64, dest: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ubidi_get_logical_map(mut state: IcuBState, ptr: u64, dest: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     bidi_index_map(mut state, ptr, dest, status, false)
 }
 
-priv fn ubidi_get_visual_map(mut state: IcuBState, ptr: u64, dest: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ubidi_get_visual_map(mut state: IcuBState, ptr: u64, dest: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     bidi_index_map(mut state, ptr, dest, status, true)
 }
 
-priv fn ubidi_write_reordered(mut state: IcuBState, ptr: u64, dest: u64, capacity: i32, options: u16, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ubidi_write_reordered(mut state: IcuBState, ptr: u64, dest: u64, capacity: i32, options: u16, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return 0i32 }
     let ap = match bidi_lease_acquire(mut state, ptr, 0u64) {
@@ -839,7 +839,7 @@ priv fn ubidi_write_reordered(mut state: IcuBState, ptr: u64, dest: u64, capacit
     n
 }
 
-priv fn ubiditransform_open(mut state: IcuBState, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ubiditransform_open(mut state: IcuBState, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return 0u64 }
     if !IcuBHost.icu_has("ubiditransform_close") {
@@ -875,7 +875,7 @@ priv fn ubiditransform_transform(
     mirror_slot: u64,
     shaping_slot: u64,
     status: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return 0u32 }
     if !IcuBHost.icu_has("ubiditransform_transform") {

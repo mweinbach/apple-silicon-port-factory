@@ -33,7 +33,7 @@ pub fn runtime_open_image(
     mut st: MscoreeCoreState,
     filename_va: u64,
     handle_out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     if handle_out_va == 0u64 || !is_accessible(handle_out_va, 8u64, true) { return E_POINTER }
     let _ = guest_wr_u64(handle_out_va, 0u64)
     if filename_va == 0u64 { return E_POINTER }
@@ -91,7 +91,7 @@ pub fn runtime_os_handle(
     st: MscoreeCoreState,
     handle_va: u64,
     module_out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     if module_out_va == 0u64 || !is_accessible(module_out_va, 8u64, true) { return E_POINTER }
     let _ = guest_wr_u64(module_out_va, 0u64)
     if handle_va == 0u64 { return E_POINTER }
@@ -182,7 +182,7 @@ priv enum VaSource {
     Marker { ptr: u64 }
 }
 
-priv fn va_next_u64(mut src: VaSource) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+priv fn va_next_u64(mut src: VaSource) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     match src {
         .Frame { args, index } => {
             if index == 1u64 {
@@ -217,7 +217,7 @@ priv fn va_next_u64(mut src: VaSource) -> Option<u64> needs { port_guest_mem.Gue
 priv fn format_printf_template(
     template: str,
     move src: VaSource,
-) -> str needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> str needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     if !str_contains_byte(template, 0x25u8) { return template.clone() }
     let out = std.bytes.Bytes.with_capacity(template.len() + 32u64)
     let i: u64 = 0u64
@@ -274,7 +274,7 @@ priv fn format_printf_template(
 priv fn post_error_common(
     hr_rpt: i32,
     move src: VaSource,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     if hr_rpt >= 0i32 || hr_rpt == E_OUTOFMEMORY || hr_rpt == COR_E_STACKOVERFLOW {
         return hr_rpt
     }
@@ -306,7 +306,7 @@ priv fn format_internal_clr_error(code: u32) -> str {
 }
 
 /// `HRESULT __cdecl PostError(HRESULT hrRpt, ...)` (`mscoree.dll` #18).
-pub fn post_error(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+pub fn post_error(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     let hr_rpt = a.i32(0u64)
     post_error_common(hr_rpt, .Frame { args: a, index: 1u64 })
 }
@@ -315,7 +315,7 @@ pub fn post_error(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Mscor
 pub fn post_error_va(
     hr_rpt: i32,
     marker_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     post_error_common(hr_rpt, .Marker { ptr: marker_va })
 }
 
@@ -335,7 +335,7 @@ priv fn dispatch_class_factory_slot(
     mut st: MscoreeCoreState,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     match slot {
         0u64 => {
             if a.r8 == 0u64 || !is_accessible(a.r8, 8u64, true) { return i32_to_rax(E_POINTER) }
@@ -422,7 +422,7 @@ pub fn dll_get_class_object_internal(
     clsid_va: u64,
     iid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 || !is_accessible(ppv_va, 8u64, true) { return E_POINTER }
     let _ = guest_wr_u64(ppv_va, 0u64)
     let .Some(clsid) = read_guest_guid(clsid_va) else { return E_POINTER }
@@ -444,7 +444,7 @@ pub fn dll_get_class_object_internal(
 pub fn get_history_file_directory(
     dir_va: u64,
     size_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     if size_va == 0u64 { return E_INVALIDARG }
     if !is_accessible(size_va, 4u64, true) { return E_POINTER }
     let cap = (guest_rd_u32(size_va) ?? 0u32).to_u64()
@@ -492,7 +492,7 @@ pub fn translate_win_path(p: str) -> str needs { MscoreeCoreHost } {
     MscoreeCoreHost.translate_win_path(p) ?? p.replace("\\", "/")
 }
 
-priv fn read_crypt_blob(blob_va: u64, max_len: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+priv fn read_crypt_blob(blob_va: u64, max_len: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     if blob_va == 0u64 || !is_accessible(blob_va, 16u64, false) { return .Err(E_INVALIDARG) }
     let len = (guest_rd_u32(blob_va) ?? 0u32).to_u64()
     let data_va = guest_rd_u64(blob_va + 8u64) ?? 0u64
@@ -504,7 +504,7 @@ priv fn read_crypt_blob(blob_va: u64, max_len: u64) -> Result<Vec<u8>, i32> need
     }
 }
 
-priv fn alloc_hex_token_wide(tok: [u8; 8]) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+priv fn alloc_hex_token_wide(tok: [u8; 8]) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     let hex = hex_bytes_lower(tok)
     let raw = win32_rt_base.utf8_to_utf16le_z(hex)
     let .Some(mem) = MscoreeCoreHost.process_heap_alloc(raw.len()) else { return .Err(E_OUTOFMEMORY) }
@@ -590,7 +590,7 @@ priv fn decode_base64_axl(input: [u8]) -> Result<Vec<u8>, i32> {
 pub fn axl_public_key_blob_to_token(
     blob_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !is_accessible(out_va, 8u64, true) { return E_INVALIDARG }
     let _ = guest_wr_u64(out_va, 0u64)
     let capi = match read_crypt_blob(blob_va, MAX_STRONG_NAME_KEY - 12u64) { .Ok(v) => move v, .Err(hr) => return hr }
@@ -606,7 +606,7 @@ pub fn axl_rsa_key_value_to_token(
     mod_blob_va: u64,
     exp_blob_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !is_accessible(out_va, 8u64, true) { return E_INVALIDARG }
     let _ = guest_wr_u64(out_va, 0u64)
     let mod_b64 = match read_crypt_blob(mod_blob_va, MAX_B64_BYTES) { .Ok(v) => move v, .Err(hr) => return hr }
@@ -646,7 +646,7 @@ pub fn axl_rsa_key_value_to_token(
 }
 
 /// Cross-slice helper for `mscorwks!CertFreeAuthenticodeSignerInfo`.
-pub fn cert_free_authenticode_signer_info(info_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+pub fn cert_free_authenticode_signer_info(info_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     if info_va == 0u64 { return S_OK }
     if !is_accessible(info_va, 48u64, true) { return E_POINTER }
     let cb = guest_rd_u32(info_va) ?? 0u32
@@ -667,7 +667,7 @@ pub fn cert_free_authenticode_signer_info(info_va: u64) -> i32 needs { port_gues
 }
 
 /// Cross-slice helper for `mscorwks!CertFreeAuthenticodeTimestamperInfo`.
-pub fn cert_free_authenticode_timestamper_info(info_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+pub fn cert_free_authenticode_timestamper_info(info_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     if info_va == 0u64 { return S_OK }
     if !is_accessible(info_va, 32u64, true) { return E_POINTER }
     let cb = guest_rd_u32(info_va) ?? 0u32

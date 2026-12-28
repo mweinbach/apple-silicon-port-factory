@@ -309,7 +309,7 @@ pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.Gue
             if a.stack_args_va == 0u64 { return 0u64 }
             let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
             let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
-            guest_rd_u64(va) ?? 0u64
+            if is_valid_guest_span(va, 8u64) { port_guest_mem.GuestMemSys.rd_u64(va) } else { 0u64 }
         }
     }
 }
@@ -575,9 +575,9 @@ pub fn MscoreeCoreState.destroy(mut st: MscoreeCoreState) needs { port_guest_mem
 /// `RuntimeOpenImage` reservations, free pinned `mscorsvc.dll` module refs,
 /// release retained guest COM callbacks, and destroy the owned `GuestHeap`.
 /// Idempotent.
-pub fn MscoreeCoreState.destroy_with_host(
+pub fn MscoreeCoreState.destroy_with_host_io(
     mut st: MscoreeCoreState,
-) needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     if st.destroyed { return }
     st.destroyed = true
 
@@ -642,6 +642,14 @@ pub fn MscoreeCoreState.destroy_with_host(
     st.server_locks = 0u32
     st.perf_open_refs = 0u32
     let _ = (try st.heap.destroy()).is_ok()
+}
+
+pub fn MscoreeCoreState.destroy_with_host(
+    mut st: MscoreeCoreState,
+) needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        st.destroy_with_host_io()
+    }
 }
 
 priv fn alloc_cor_handle(mut st: MscoreeCoreState) -> Option<u64> {

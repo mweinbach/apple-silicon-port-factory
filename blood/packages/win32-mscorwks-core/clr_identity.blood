@@ -347,7 +347,7 @@ priv fn assembly_ref_display(md: MdParsed, row: MdAssemblyRef) -> Result<str, i3
     .Ok(move out)
 }
 
-priv fn drain_guest_stream(mut st: MscorwksCoreState, p_stream: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+priv fn drain_guest_stream(mut st: MscorwksCoreState, p_stream: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if p_stream == 0u64 {
         return .Err(E_POINTER)
     }
@@ -413,7 +413,7 @@ priv fn alloc_clr_str_enum(mut st: MscorwksCoreState, is_probing: bool, move ite
     .Some(base)
 }
 
-pub fn dispatch_clr_ref_list_slot(mut st: MscorwksCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+pub fn dispatch_clr_ref_list_slot(mut st: MscorwksCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     let this_va = a.rcx
     if slot == 0u32 {
         let iid_opt = read_guest_guid(a.rdx)
@@ -509,7 +509,7 @@ pub fn dispatch_clr_ref_list_slot(mut st: MscorwksCoreState, slot: u32, a: Win64
 // ICLRReferenceAssemblyEnum & ICLRProbingAssemblyEnum (4 slots)
 // ---------------------------------------------------------------------------
 
-pub fn dispatch_clr_str_enum_slot(mut st: MscorwksCoreState, is_probing: bool, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+pub fn dispatch_clr_str_enum_slot(mut st: MscorwksCoreState, is_probing: bool, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     let this_va = a.rcx
     let expected_iid = if is_probing { IID_ICLR_PROBING_ASSEMBLY_ENUM } else { IID_ICLR_REFERENCE_ASSEMBLY_ENUM }
     if slot == 0u32 {
@@ -567,7 +567,7 @@ pub fn dispatch_clr_str_enum_slot(mut st: MscorwksCoreState, is_probing: bool, s
 // ICLRAssemblyIdentityManager (10 slots)
 // ---------------------------------------------------------------------------
 
-priv fn is_ref_excluded(mut st: MscorwksCoreState, exclude_va: u64, display: str) -> Result<bool, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+priv fn is_ref_excluded(mut st: MscorwksCoreState, exclude_va: u64, display: str) -> Result<bool, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if exclude_va == 0u64 {
         return .Ok(false)
     }
@@ -599,7 +599,7 @@ priv fn is_ref_excluded(mut st: MscorwksCoreState, exclude_va: u64, display: str
     .Ok(hr == S_OK)
 }
 
-priv fn collect_referenced_assemblies(mut st: MscorwksCoreState, bytes: [u8], exclude_va: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+priv fn collect_referenced_assemblies(mut st: MscorwksCoreState, bytes: [u8], exclude_va: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     let img = match md_parse_pe_image(bytes) {
         .Ok(i) => move i
         .Err(_) => return .Err(COR_E_BADIMAGEFORMAT)
@@ -624,7 +624,7 @@ priv fn collect_referenced_assemblies(mut st: MscorwksCoreState, bytes: [u8], ex
     .Ok(obj)
 }
 
-pub fn dispatch_clr_asm_id_mgr_slot(mut st: MscorwksCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+pub fn dispatch_clr_asm_id_mgr_slot(mut st: MscorwksCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     match slot {
         0u32 => hr_to_rax(simple_ref_qi(mut st, a.rcx, KIND_CLR_ASM_ID_MGR, IID_ICLR_ASSEMBLY_IDENTITY_MANAGER, a.rdx, a.r8))
         1u32 => simple_ref_add(mut st, a.rcx, KIND_CLR_ASM_ID_MGR).to_u64()
@@ -640,7 +640,7 @@ pub fn dispatch_clr_asm_id_mgr_slot(mut st: MscorwksCoreState, slot: u32, a: Win
     }
 }
 
-priv fn asm_mgr_get_ref_list(mut st: MscorwksCoreState, ppwz_refs: u64, num_refs: u32, pp_list: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+priv fn asm_mgr_get_ref_list(mut st: MscorwksCoreState, ppwz_refs: u64, num_refs: u32, pp_list: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if !writable_out_ptr(st, pp_list) { return E_POINTER }
     let _ = guest_wr_u64(pp_list, 0u64)
     let count = num_refs.to_u64()
@@ -666,7 +666,7 @@ priv fn asm_mgr_get_ref_list(mut st: MscorwksCoreState, ppwz_refs: u64, num_refs
     S_OK
 }
 
-priv fn asm_mgr_get_binding_from_file(st: MscorwksCoreState, pwz_file: u64, dw_flags: u32, buf_va: u64, pcch_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+priv fn asm_mgr_get_binding_from_file(st: MscorwksCoreState, pwz_file: u64, dw_flags: u32, buf_va: u64, pcch_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if dw_flags != 0u32 { return E_INVALIDARG }
     if pcch_va == 0u64 || !writable_guest(st, pcch_va, 4u64) { return E_POINTER }
     let bytes = match md_read_local_image(pwz_file) { .Ok(b) => move b, .Err(hr) => return hr }
@@ -675,7 +675,7 @@ priv fn asm_mgr_get_binding_from_file(st: MscorwksCoreState, pwz_file: u64, dw_f
     write_wide_sized_u32(st, disp, buf_va, pcch_va)
 }
 
-priv fn asm_mgr_get_binding_from_stream(mut st: MscorwksCoreState, p_stream: u64, dw_flags: u32, buf_va: u64, pcch_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+priv fn asm_mgr_get_binding_from_stream(mut st: MscorwksCoreState, p_stream: u64, dw_flags: u32, buf_va: u64, pcch_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if dw_flags != 0u32 { return E_INVALIDARG }
     if pcch_va == 0u64 || !writable_guest(st, pcch_va, 4u64) { return E_POINTER }
     let bytes = match drain_guest_stream(mut st, p_stream) { .Ok(b) => move b, .Err(hr) => return hr }
@@ -684,7 +684,7 @@ priv fn asm_mgr_get_binding_from_stream(mut st: MscorwksCoreState, p_stream: u64
     write_wide_sized_u32(st, disp, buf_va, pcch_va)
 }
 
-priv fn asm_mgr_get_refs_from_file(mut st: MscorwksCoreState, pwz_file: u64, dw_flags: u32, p_excl: u64, pp_enum: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+priv fn asm_mgr_get_refs_from_file(mut st: MscorwksCoreState, pwz_file: u64, dw_flags: u32, p_excl: u64, pp_enum: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if !writable_out_ptr(st, pp_enum) { return E_POINTER }
     let _ = guest_wr_u64(pp_enum, 0u64)
     if dw_flags != 0u32 { return E_INVALIDARG }
@@ -698,7 +698,7 @@ priv fn asm_mgr_get_refs_from_file(mut st: MscorwksCoreState, pwz_file: u64, dw_
     }
 }
 
-priv fn asm_mgr_get_refs_from_stream(mut st: MscorwksCoreState, p_stream: u64, dw_flags: u32, p_excl: u64, pp_enum: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+priv fn asm_mgr_get_refs_from_stream(mut st: MscorwksCoreState, p_stream: u64, dw_flags: u32, p_excl: u64, pp_enum: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if !writable_out_ptr(st, pp_enum) { return E_POINTER }
     let _ = guest_wr_u64(pp_enum, 0u64)
     if dw_flags != 0u32 { return E_INVALIDARG }
@@ -712,7 +712,7 @@ priv fn asm_mgr_get_refs_from_stream(mut st: MscorwksCoreState, p_stream: u64, d
     }
 }
 
-priv fn asm_mgr_get_probing(mut st: MscorwksCoreState, machine: u32, dw_flags: u32, pwz_ref_id: u64, pp_enum: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+priv fn asm_mgr_get_probing(mut st: MscorwksCoreState, machine: u32, dw_flags: u32, pwz_ref_id: u64, pp_enum: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if !writable_out_ptr(st, pp_enum) { return E_POINTER }
     let _ = guest_wr_u64(pp_enum, 0u64)
     if dw_flags != 0u32 || pwz_ref_id == 0u64 { return E_INVALIDARG }
@@ -751,7 +751,7 @@ priv fn asm_mgr_get_probing(mut st: MscorwksCoreState, machine: u32, dw_flags: u
     S_OK
 }
 
-priv fn asm_mgr_is_strongly_named(st: MscorwksCoreState, pwz_asm_id: u64, pb_strong: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+priv fn asm_mgr_is_strongly_named(st: MscorwksCoreState, pwz_asm_id: u64, pb_strong: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if pb_strong == 0u64 || !writable_guest(st, pb_strong, 4u64) { return E_POINTER }
     let _ = guest_wr_u32(pb_strong, 0u32)
     if pwz_asm_id == 0u64 { return E_INVALIDARG }
@@ -971,7 +971,7 @@ priv fn policy_mgr_modify(
     dw_flags: u32,
     pb_new: u64,
     pcb_new: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if pcb_new == 0u64 || !writable_guest(st, pcb_new, 4u64) { return E_POINTER }
     if dw_flags > HOST_BINDING_POLICY_MODIFY_REMOVE { return E_INVALIDARG }
     if pwz_source == 0u64 || (dw_flags != HOST_BINDING_POLICY_MODIFY_REMOVE && pwz_target == 0u64) {
@@ -1072,7 +1072,7 @@ priv fn policy_mgr_evaluate(
     pwz_post: u64,
     pcch_post: u64,
     pdw_applied: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if pcch_post == 0u64 || !writable_guest(st, pcch_post, 4u64) { return E_POINTER }
     if pdw_applied != 0u64 && !writable_guest(st, pdw_applied, 4u64) { return E_POINTER }
     if pwz_ref_id == 0u64 { return E_INVALIDARG }
@@ -1113,7 +1113,7 @@ priv fn policy_mgr_evaluate(
     write_wide_sized_u32(st, post, pwz_post, pcch_post)
 }
 
-pub fn dispatch_clr_policy_mgr_slot(mut st: MscorwksCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+pub fn dispatch_clr_policy_mgr_slot(mut st: MscorwksCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     match slot {
         0u32 => hr_to_rax(simple_ref_qi(mut st, a.rcx, KIND_CLR_POLICY_MGR, IID_ICLR_HOST_BINDING_POLICY_MANAGER, a.rdx, a.r8))
         1u32 => simple_ref_add(mut st, a.rcx, KIND_CLR_POLICY_MGR).to_u64()
@@ -1125,7 +1125,7 @@ pub fn dispatch_clr_policy_mgr_slot(mut st: MscorwksCoreState, slot: u32, a: Win
 }
 
 /// `STDAPI GetCLRIdentityManager(REFIID riid, IUnknown **ppManager)`
-pub fn op_get_clr_identity_manager(mut st: MscorwksCoreState, riid_va: u64, pp_mgr_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+pub fn op_get_clr_identity_manager(mut st: MscorwksCoreState, riid_va: u64, pp_mgr_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if !writable_out_ptr(st, pp_mgr_va) { return E_POINTER }
     let _ = guest_wr_u64(pp_mgr_va, 0u64)
     let .Some(iid) = read_guest_guid(riid_va) else { return E_INVALIDARG }

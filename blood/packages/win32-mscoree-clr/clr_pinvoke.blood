@@ -72,12 +72,12 @@ priv fn marshal_pinvoke_arg_raw(
     unicode: bool,
     mut temp_va: Vec<u64>,
     mut byrefs: Vec<ByRefSlot>,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match pty {
         .String => {
             let obj = val.as_obj()
             if obj == 0u64 { return 0u64 }
-            let s = vm.heap.read_string(obj) ?? ""
+            let s = vm.heap.read_string_io(obj) ?? ""
             if unicode {
                 let raw = win32_rt_base.utf8_to_utf16le_z(s)
                 let p = vm.heap.alloc_raw(raw.len())
@@ -118,7 +118,7 @@ priv fn unmarshal_native_return(
     ret: SigType,
     raw: u64,
     unicode: bool,
-) -> CilVal needs { port_guest_mem.GuestMemSys } {
+) -> CilVal needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match ret {
         .Boolean => .I32(if low_u32(raw) != 0u32 { 1i32 } else { 0i32 })
         .I1 => .I32(low_u8(raw).to_i8().to_i32())
@@ -165,7 +165,7 @@ pub fn invoke_pinvoke_standalone(
     mut vm: ClrVm,
     method_id: u64,
     args: [CilVal],
-) -> Result<Option<CilVal>, VmError> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> Result<Option<CilVal>, VmError> needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     let resolved = match move resolve_pinvoke_for_method(mut vm, method_id) {
         .Ok(r) => move r
         .Err(e) => return .Err(e.clone())
@@ -200,7 +200,7 @@ pub fn invoke_pinvoke_standalone(
     }
     for i in 0u64..byrefs.len() {
         let br = byrefs[i]
-        let v = read_kind_from_va(br.kind, br.guest_va)
+        let v = read_kind_from_va_io(br.kind, br.guest_va)
         match br.addr {
             .StaticField(fid) => {
                 let fi = fid.to_u64()
@@ -223,7 +223,7 @@ pub fn invoke_pinvoke_exec(
     mut ex: ExecState,
     method_id: u64,
     args: [CilVal],
-) -> Result<Option<CilVal>, VmError> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> Result<Option<CilVal>, VmError> needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     let resolved = match move resolve_pinvoke_for_method(mut vm, method_id) {
         .Ok(r) => move r
         .Err(e) => return .Err(e.clone())
@@ -252,7 +252,7 @@ pub fn invoke_pinvoke_exec(
     }
     for i in 0u64..byrefs.len() {
         let br = byrefs[i]
-        let v = read_kind_from_va(br.kind, br.guest_va)
+        let v = read_kind_from_va_io(br.kind, br.guest_va)
         ex.write_managed_addr_kind(mut vm, br.addr, br.kind, v)
     }
     free_temp_vas(mut vm, temp_va.view_of())

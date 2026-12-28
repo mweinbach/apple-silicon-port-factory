@@ -110,18 +110,18 @@ priv fn t_fill(va: u64, len: u64, b: u8) needs { port_guest_mem.GuestMemSys } {
     port_guest_mem.GuestMemSys.fill(va, b, len)
 }
 
-priv fn t_wr_wide_z(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+priv fn t_wr_wide_z(va: u64, s: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = win32_rt_base.utf8_to_utf16le_z(s)
     let _ = guest_write_slice(va, raw.view_of())
 }
 
-priv fn t_wr_ansi_z(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+priv fn t_wr_ansi_z(va: u64, s: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = std.bytes.of_str(s)
     if !raw.is_empty() { let _ = guest_write_slice(va, raw.view_of()) }
     let _ = guest_wr_u8(va + raw.len(), 0u8)
 }
 
-priv fn t_rd_wide_z(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+priv fn t_rd_wide_z(va: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     provide { MscoreeCoreHost.Unavailable } {
         read_terminated_text_checked(va, true, 512u64).ok() ?? ""
     }
@@ -132,11 +132,11 @@ priv fn t_a1(a0: u64) -> Win64Args { Win64Args.from_regs(a0, 0u64, 0u64, 0u64, 0
 priv fn t_a2(a0: u64, a1: u64) -> Win64Args { Win64Args.from_regs(a0, a1, 0u64, 0u64, 0u64) }
 priv fn t_a3(a0: u64, a1: u64, a2: u64) -> Win64Args { Win64Args.from_regs(a0, a1, a2, 0u64, 0u64) }
 priv fn t_a4(a0: u64, a1: u64, a2: u64, a3: u64) -> Win64Args { Win64Args.from_regs(a0, a1, a2, a3, 0u64) }
-priv fn t_a5(stk: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> Win64Args needs { port_guest_mem.GuestMemSys } {
+priv fn t_a5(stk: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> Win64Args needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_wr_u64(stk, a4)
     Win64Args.from_regs(a0, a1, a2, a3, stk)
 }
-priv fn t_a6(stk: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> Win64Args needs { port_guest_mem.GuestMemSys } {
+priv fn t_a6(stk: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> Win64Args needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_wr_u64(stk, a4)
     let _ = guest_wr_u64(stk + 8u64, a5)
     Win64Args.from_regs(a0, a1, a2, a3, stk)
@@ -159,7 +159,7 @@ priv fn t_com(
     obj: u64,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     let vt = guest_rd_u64(obj) ?? 0u64
     let fn_va = guest_rd_u64(vt + (slot * 8u64)) ?? 0u64
     let frame = Win64Args { rcx: obj, rdx: a.rdx, r8: a.r8, r9: a.r9, stack_args_va: a.stack_args_va }
@@ -397,12 +397,12 @@ priv const CFG_XML_END: u64 = 0x48u64
 priv const CFG_XML_ERR: u64 = 0x4Cu64
 priv const CFG_PE64_ALT: u64 = 0x50u64
 
-priv fn t_inc_u32(va: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn t_inc_u32(va: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let cur = guest_rd_u32(va) ?? 0u32
     let _ = guest_wr_u32(va, cur + 1u32)
 }
 
-priv layer TestHost(cfg: u64): MscoreeCoreHost needs { port_guest_mem.GuestMemSys } {
+priv layer TestHost(cfg: u64): MscoreeCoreHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn is_accessible(addr: u64, len: u64, _w: bool) -> bool {
         is_valid_guest_span(addr, len) && addr >= 0x1000u64
     }
@@ -748,7 +748,7 @@ test "catalog registration ordinals forwards overlap and idempotent destroy" {
 // ---------------------------------------------------------------------------
 
 test "fail closed under unavailable host" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
     let mem = t_alloc()
     let .Ok(st) = try new() else { assert false; return }
     t_wr_wide_z(mem, "foo.dll")
@@ -805,7 +805,7 @@ test "fail closed under unavailable host" {
 // ---------------------------------------------------------------------------
 
 test "native data signed offsets unaligned words overlap copy and av" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
     let mem = t_alloc()
     let .Ok(st) = try new() else { assert false; return }
     let data = mem + 0x100u64
@@ -864,7 +864,7 @@ test "native data signed offsets unaligned words overlap copy and av" {
 // ---------------------------------------------------------------------------
 
 test "load string rc localized utf16 capacity and sentinels" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
     let mem = t_alloc()
     let .Ok(st) = try new() else { assert false; return }
     let bytes = mem + 0x100u64
@@ -921,7 +921,7 @@ test "load string rc localized utf16 capacity and sentinels" {
 // ---------------------------------------------------------------------------
 
 test "perf counters open collect 200 byte wire layout filter and close" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
     let mem = t_alloc()
     let .Ok(st) = try new() else { assert false; return }
     let buf = mem + 0x100u64
@@ -985,7 +985,7 @@ test "perf counters open collect 200 byte wire layout filter and close" {
 // ---------------------------------------------------------------------------
 
 test "strong name token ecma rsa1 pe32 pe64 axl and required version" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
     let mem = t_alloc()
     let pe32 = t_build_pe_asm(false, true)
     let pe64 = t_build_pe_asm(true, true)
@@ -1176,7 +1176,7 @@ test "strong name token ecma rsa1 pe32 pe64 axl and required version" {
 // ---------------------------------------------------------------------------
 
 test "lock clr version gate init errors cor debug and xml parser" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
     let mem = t_alloc()
     let .Ok(st) = try new() else { assert false; return }
     let cfg = mem
@@ -1337,7 +1337,7 @@ test "regasm372 validators and xml utf16 bom suspend abort line buffer" {
     assert is_reserved_hkcr_root("*")
     assert !is_reserved_hkcr_root("My.ComClass")
 
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let mem = t_alloc()
         let .Ok(st) = try new() else { assert false; return }
         let cfg = mem

@@ -443,7 +443,7 @@ priv fn alpha_bucket_for_unit(idx: AlphaIndex, unit: u16) -> u64 needs { IcuCore
     lo
 }
 
-priv fn convert_locale_name(locale_name: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn convert_locale_name(locale_name: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if locale_name == 0u64 { return .Ok([]) }
     let len = match checked_terminated_len_u16(locale_name, LOCALE_NAME_MAX_LENGTH) {
         .Ok(n) => n
@@ -459,7 +459,7 @@ priv fn convert_locale_name(locale_name: u64) -> Result<Vec<u8>, i32> needs { po
     .Ok(move out)
 }
 
-priv fn alloc_cotask_wide_z(units: [u16]) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn alloc_cotask_wide_z(units: [u16]) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let .Some(need) = checked_add64(units.len(), 1u64) else { return 0u64 }
     let .Some(bytes) = checked_mul64(need, 2u64) else { return 0u64 }
     let mem = IcuCoreHost.co_task_mem_alloc(bytes)
@@ -485,7 +485,7 @@ priv fn close_default_icu_grouping_letters_impl(mut st: IcuCoreState, letters: u
     }
 }
 
-priv fn get_default_icu_grouping_letters_impl(mut st: IcuCoreState, locale_name: u64, out_letters: u64, out_count: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn get_default_icu_grouping_letters_impl(mut st: IcuCoreState, locale_name: u64, out_letters: u64, out_count: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let oc_end = checked_add64(out_count, 4u64) ?? 0xFFFF_FFFF_FFFF_FFFFu64
     let ol_end = checked_add64(out_letters, 8u64) ?? 0xFFFF_FFFF_FFFF_FFFFu64
     if out_letters < oc_end && out_count < ol_end { return E_INVALIDARG }
@@ -531,7 +531,7 @@ priv fn get_default_icu_grouping_letters_impl(mut st: IcuCoreState, locale_name:
     S_OK
 }
 
-priv fn get_icu_grouping_letter_impl(locale_name: u64, input: u64, out_label1: u64, out_label2: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn get_icu_grouping_letter_impl(locale_name: u64, input: u64, out_label1: u64, out_label2: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if (out_label1 != 0u64 && !text_span(out_label1, 1u64, 8u64, true))
         || (out_label2 != 0u64 && !text_span(out_label2, 1u64, 8u64, true))
         || (out_label1 != 0u64 && out_label2 != 0u64 && abs_diff_u64(out_label1, out_label2) < 8u64)
@@ -595,7 +595,7 @@ priv fn get_max_strength(cur: i32, cand: i32) -> Result<i32, u32> {
     .Ok(if cur == UCOL_DEFAULT { cand } else { min_i32(cur, cand) })
 }
 
-priv fn write_mapped_guid(dst: u64, bcp47: [u8]) needs { port_guest_mem.GuestMemSys } {
+priv fn write_mapped_guid(dst: u64, bcp47: [u8]) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let is_root = bcp47.is_empty() || bytes_eq_ignore_ascii(bcp47, "und")
     let found = -1i32
     if is_root {
@@ -838,7 +838,7 @@ priv fn generate_prefix_search_key(mut st: IcuCoreState, include_secondary: bool
     .Ok(move out)
 }
 
-priv fn read_sort_wide(src: u64, cch: i32) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn read_sort_wide(src: u64, cch: i32) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let eff = if cch < 0i32 { -1i32 } else { cch }
     match checked_wide_input(src, eff) {
         .Ok(v) => .Ok(move v)
@@ -850,7 +850,7 @@ priv fn read_sort_wide(src: u64, cch: i32) -> Result<Vec<u16>, u32> needs { port
 // 6 `SortingHandle` redirect callbacks (`SORT_REDIRECT_BASE + slot * 16`)
 // ---------------------------------------------------------------------------
 
-priv fn sort_get_sort_key_cb(mut st: IcuCoreState, handle: u64, flags: u32, src: u64, cch_src: i32, dst: u64, cb_dst: i32) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn sort_get_sort_key_cb(mut st: IcuCoreState, handle: u64, flags: u32, src: u64, cch_src: i32, dst: u64, cb_dst: i32) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if src == 0u64 || cch_src == 0i32 || cb_dst < 0i32 || (dst == 0u64 && cb_dst > 0i32) || src == dst || (cb_dst > 0i32 && !text_span(dst, cb_dst.to_u64(), 1u64, true)) {
         set_last_error(ERROR_INVALID_PARAMETER)
         return 0i32
@@ -900,7 +900,7 @@ priv fn sort_get_sort_key_cb(mut st: IcuCoreState, handle: u64, flags: u32, src:
     full.len
 }
 
-priv fn sort_change_case_cb(st: IcuCoreState, handle: u64, flags: u32, src: u64, cch_src: i32, dst: u64, cch_dst: i32) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn sort_change_case_cb(st: IcuCoreState, handle: u64, flags: u32, src: u64, cch_src: i32, dst: u64, cch_dst: i32) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if src == 0u64 || cch_src == 0i32 || cch_dst < 0i32 || (dst == 0u64 && cch_dst > 0i32) || (cch_dst > 0i32 && !text_span(dst, cch_dst.to_u64(), 2u64, true)) {
         set_last_error(ERROR_INVALID_PARAMETER)
         return 0i32
@@ -959,7 +959,7 @@ priv fn sort_change_case_cb(st: IcuCoreState, handle: u64, flags: u32, src: u64,
     total
 }
 
-priv fn sort_compare_string_cb(mut st: IcuCoreState, handle: u64, flags: u32, s1: u64, cch1: i32, s2: u64, cch2: i32) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn sort_compare_string_cb(mut st: IcuCoreState, handle: u64, flags: u32, s1: u64, cch1: i32, s2: u64, cch2: i32) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if s1 == 0u64 || s2 == 0u64 || !st.sort_handles.contains(handle) {
         set_last_error(ERROR_INVALID_PARAMETER)
         return 0i32
@@ -1004,7 +1004,7 @@ priv fn sort_compare_string_cb(mut st: IcuCoreState, handle: u64, flags: u32, s1
     icu152_strcoll(col, v1, v2) + 2i32
 }
 
-priv fn sort_find_string_cb(mut st: IcuCoreState, handle: u64, flags: u32, src: u64, cch_src: i32, pat: u64, cch_pat: i32, pcch_found: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn sort_find_string_cb(mut st: IcuCoreState, handle: u64, flags: u32, src: u64, cch_src: i32, pat: u64, cch_pat: i32, pcch_found: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if src == 0u64 || pat == 0u64 || cch_src == 0i32 || cch_pat == 0i32 || (pcch_found != 0u64 && !text_span(pcch_found, 1u64, 4u64, true)) {
         set_last_error(ERROR_INVALID_PARAMETER)
         return -1i32
@@ -1082,7 +1082,7 @@ priv fn sort_find_string_cb(mut st: IcuCoreState, handle: u64, flags: u32, src: 
     pos
 }
 
-priv fn sort_is_defined_string_cb(st: IcuCoreState, handle: u64, function: u32, flags: u32, src: u64, cch_src: i32) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn sort_is_defined_string_cb(st: IcuCoreState, handle: u64, function: u32, flags: u32, src: u64, cch_src: i32) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if !st.sort_handles.contains(handle) || src == 0u64 || cch_src == 0i32 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return 0i32
@@ -1122,7 +1122,7 @@ priv fn sort_is_defined_string_cb(st: IcuCoreState, handle: u64, function: u32, 
     1i32
 }
 
-priv fn sort_get_hash_code_cb(mut st: IcuCoreState, handle: u64, flags: u32, src: u64, cch_src: i32, out_hash: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn sort_get_hash_code_cb(mut st: IcuCoreState, handle: u64, flags: u32, src: u64, cch_src: i32, out_hash: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if !text_span(out_hash, 1u64, 4u64, true) {
         set_last_error(ERROR_INVALID_PARAMETER)
         return 0i32
@@ -1170,7 +1170,7 @@ priv fn sort_get_hash_code_cb(mut st: IcuCoreState, handle: u64, flags: u32, src
     hr.value
 }
 
-priv fn dispatch_sort_redirect(mut st: IcuCoreState, slot_idx: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn dispatch_sort_redirect(mut st: IcuCoreState, slot_idx: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     match slot_idx {
         0u64 => ret_i32(sort_get_sort_key_cb(mut st, a.arg(0u64), a.u32_at(1u64), a.arg(2u64), a.i32_at(3u64), a.arg(4u64), a.i32_at(5u64)))
         1u64 => ret_i32(sort_change_case_cb(st, a.arg(0u64), a.u32_at(1u64), a.arg(2u64), a.i32_at(3u64), a.arg(4u64), a.i32_at(5u64)))
@@ -1201,7 +1201,7 @@ priv fn sort_close_handle_impl(mut st: IcuCoreState, handle: u64) needs { port_g
     }
 }
 
-priv fn sort_get_handle_impl(mut st: IcuCoreState, locale_name: u64, version_info: u64, reserved: u32) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn sort_get_handle_impl(mut st: IcuCoreState, locale_name: u64, version_info: u64, reserved: u32) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if reserved != 0u32 {
         set_last_error(ERROR_INVALID_FLAGS)
         return 0u64
@@ -1332,7 +1332,7 @@ priv fn sort_get_handle_impl(mut st: IcuCoreState, locale_name: u64, version_inf
     guest_va
 }
 
-priv fn sort_get_search_key_impl(mut st: IcuCoreState, handle: u64, flags: u32, src: u64, cch_src: i32, dst: u64, cb_dst: i32) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn sort_get_search_key_impl(mut st: IcuCoreState, handle: u64, flags: u32, src: u64, cch_src: i32, dst: u64, cb_dst: i32) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if src == 0u64 || cch_src == 0i32 || cb_dst < 0i32 || (dst == 0u64 && cb_dst != 0i32) || src == dst || (cb_dst > 0i32 && !text_span(dst, cb_dst.to_u64(), 1u64, true)) {
         set_last_error(ERROR_INVALID_PARAMETER)
         return -1i32

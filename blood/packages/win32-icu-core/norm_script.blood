@@ -15,7 +15,7 @@ namespace win32_icu_core
 // Script exports (`uscript_*`)
 // ---------------------------------------------------------------------------
 
-priv fn uscript_get_script_impl(cp: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn uscript_get_script_impl(cp: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if u_failure(err) { return -1i32 }
     let r = IcuCoreHost.call_i32_1_status("uscript_getScript", cp, err)
@@ -27,7 +27,7 @@ priv fn uscript_get_script_impl(cp: i32, status: u64) -> i32 needs { port_guest_
     r.value
 }
 
-priv fn uscript_str_impl(mut st: IcuCoreState, op: str, script_code: i32) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn uscript_str_impl(mut st: IcuCoreState, op: str, script_code: i32) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let r = IcuCoreHost.call_str_i32(op, script_code)
     if !r.available || !r.found { return 0u64 }
     intern_cstr_bytes(mut st, r.data)
@@ -48,7 +48,7 @@ priv fn uscript_has_script_impl(cp: i32, script: i32) -> i8 needs { IcuCoreHost 
     if r.available { i32_to_i8_bits(r.value) } else { 0i8 }
 }
 
-priv fn uscript_get_sample_impl(script: i32, dest: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn uscript_get_sample_impl(script: i32, dest: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0i32 }
     if !IcuCoreHost.has_symbol("uscript_getSampleString") {
@@ -69,7 +69,7 @@ priv fn uscript_get_sample_impl(script: i32, dest: u64, cap: i32, status: u64) -
     r.len
 }
 
-priv fn commit_script_list(dest: u64, cap: i32, partial: bool, r: HostI32s, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn commit_script_list(dest: u64, cap: i32, partial: bool, r: HostI32s, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if !r.available {
         write_err(status, U_UNSUPPORTED_ERROR)
         return 0i32
@@ -84,7 +84,7 @@ priv fn commit_script_list(dest: u64, cap: i32, partial: bool, r: HostI32s, stat
     r.len
 }
 
-priv fn uscript_get_code_impl(name: u64, dest: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn uscript_get_code_impl(name: u64, dest: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0i32 }
     let nm = match read_required_cstr(name) {
@@ -106,7 +106,7 @@ priv fn uscript_get_code_impl(name: u64, dest: u64, cap: i32, status: u64) -> i3
     commit_script_list(dest, cap, false, r, status)
 }
 
-priv fn uscript_get_extensions_impl(cp: i32, dest: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn uscript_get_extensions_impl(cp: i32, dest: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0i32 }
     if !IcuCoreHost.has_symbol("uscript_getScriptExtensions") {
@@ -169,7 +169,7 @@ priv fn release_norm_id(mut st: IcuCoreState, start_id: u64) needs { IcuCoreHost
     }
 }
 
-priv fn unorm2_singleton_impl(mut st: IcuCoreState, op: str, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn unorm2_singleton_impl(mut st: IcuCoreState, op: str, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0u64 }
     let r = IcuCoreHost.open_status(op, err)
@@ -189,7 +189,7 @@ priv fn is_builtin_norm_name(key: [u8]) -> bool {
         || bytes_eq_str(key, "uts46")
 }
 
-priv fn unorm2_get_instance_impl(mut st: IcuCoreState, package: u64, name: u64, mode: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn unorm2_get_instance_impl(mut st: IcuCoreState, package: u64, name: u64, mode: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0u64 }
     let key = match read_required_cstr(name) {
@@ -220,7 +220,7 @@ priv fn unorm2_get_instance_impl(mut st: IcuCoreState, package: u64, name: u64, 
     remember_norm_singleton(mut st, r.value, r.status)
 }
 
-priv fn unorm2_open_filtered_impl(mut st: IcuCoreState, base: u64, filter_set: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn unorm2_open_filtered_impl(mut st: IcuCoreState, base: u64, filter_set: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0u64 }
     let .Some(base_id) = st.norm_by_guest.lookup(base) else {
@@ -287,7 +287,7 @@ priv fn unorm2_close_impl(mut st: IcuCoreState, normalizer: u64) needs { IcuCore
     release_norm_id(mut st, id)
 }
 
-priv fn unorm2_normalize_impl(st: IcuCoreState, norm2: u64, src: u64, length: i32, dest: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn unorm2_normalize_impl(st: IcuCoreState, norm2: u64, src: u64, length: i32, dest: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0i32 }
     let .Some(native) = resolve_norm_native(st, norm2) else {
@@ -324,7 +324,7 @@ priv fn unorm2_normalize_impl(st: IcuCoreState, norm2: u64, src: u64, length: i3
     r.len
 }
 
-priv fn unorm2_query_text(st: IcuCoreState, op: str, norm2: u64, s: u64, length: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn unorm2_query_text(st: IcuCoreState, op: str, norm2: u64, s: u64, length: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0i32 }
     let .Some(native) = resolve_norm_native(st, norm2) else {
@@ -363,7 +363,7 @@ priv fn unorm2_cp_query(st: IcuCoreState, op: str, norm2: u64, c: i32, fallback_
     if r.available { r.value } else { fallback_unavail }
 }
 
-priv fn unorm_compare_impl(a: u64, len_a: i32, b: u64, len_b: i32, options: u32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn unorm_compare_impl(a: u64, len_a: i32, b: u64, len_b: i32, options: u32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0i32 }
     if a == 0u64 || b == 0u64 || len_a < -1i32 || len_b < -1i32 {
@@ -397,7 +397,7 @@ priv fn unorm_compare_impl(a: u64, len_a: i32, b: u64, len_b: i32, options: u32,
     r.value
 }
 
-priv fn unorm2_append_common(st: IcuCoreState, op: str, norm2: u64, first: u64, first_len_in: i32, cap: i32, second: u64, second_len: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn unorm2_append_common(st: IcuCoreState, op: str, norm2: u64, first: u64, first_len_in: i32, cap: i32, second: u64, second_len: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0i32 }
     let .Some(native) = resolve_norm_native(st, norm2) else {
@@ -456,7 +456,7 @@ priv fn unorm2_append_common(st: IcuCoreState, op: str, norm2: u64, first: u64, 
     r.len
 }
 
-priv fn unorm2_decomp_common(st: IcuCoreState, op: str, norm2: u64, c: i32, decomp: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn unorm2_decomp_common(st: IcuCoreState, op: str, norm2: u64, c: i32, decomp: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return -1i32 }
     let .Some(native) = resolve_norm_native(st, norm2) else {

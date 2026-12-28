@@ -281,7 +281,7 @@ priv fn manifest_compare(a: SnManifest, b: SnManifest) -> u32 {
 priv fn snapshot_manifest_from_image(
     base_va: u64,
     size: u32,
-) -> Result<SnManifest, i32> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> Result<SnManifest, i32> needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     if base_va == 0u64 { return .Err(HR_POINTER) }
     if size.to_u64() > MAX_SN_IMAGE { return .Err(HR_OUTOFMEMORY) }
     let .Some(bytes) = guest_read_checked(base_va, size.to_u64()) else {
@@ -292,7 +292,7 @@ priv fn snapshot_manifest_from_image(
 
 priv fn load_manifest_from_file(
     name_va: u64,
-) -> Result<SnManifest, i32> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> Result<SnManifest, i32> needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     let bytes = match read_local_image(name_va) {
         .Ok(b) => move b
         .Err(hr) => return .Err(hr)
@@ -304,7 +304,7 @@ priv fn verify_manifest_common(
     flags: u32,
     out_flags_va: u64,
     manifest_res: Result<SnManifest, i32>,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     let _ = flags
     match manifest_res {
         .Ok(m) => {
@@ -322,7 +322,7 @@ priv fn verify_manifest_common(
     }
 }
 
-priv fn verify_preflight(flags: u32, out_flags_va: u64) -> i32 needs { MscoreeClrHost } {
+priv fn verify_preflight(flags: u32, out_flags_va: u64) -> i32 needs { MscoreeClrHost, win32_rt_base.GuestIo } {
     if (flags & (std.u32.MAX ^ SN_INFLAGS_MASK)) != 0u32 { return HR_INVALIDARG }
     if out_flags_va != 0u64 && !writable_u32(out_flags_va) { return HR_POINTER }
     HR_OK
@@ -334,7 +334,7 @@ pub fn strong_name_signature_verification(
     name_va: u64,
     flags: u32,
     out_flags_va: u64,
-) -> u8 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> u8 needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     let pre = verify_preflight(flags, out_flags_va)
     if pre != HR_OK { return sn_bool_result(mut st, pre) }
     let m = load_manifest_from_file(name_va)
@@ -348,7 +348,7 @@ pub fn strong_name_signature_verification_from_image(
     size: u32,
     flags: u32,
     out_flags_va: u64,
-) -> u8 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> u8 needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     let pre = verify_preflight(flags, out_flags_va)
     if pre != HR_OK { return sn_bool_result(mut st, pre) }
     let m = snapshot_manifest_from_image(base_va, size)
@@ -361,7 +361,7 @@ pub fn strong_name_compare_assemblies(
     first_va: u64,
     second_va: u64,
     result_va: u64,
-) -> u8 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> u8 needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     if !writable_u32(result_va) { return sn_bool_result(mut st, HR_POINTER) }
     let a = match load_manifest_from_file(first_va) {
         .Ok(m) => move m
@@ -378,7 +378,7 @@ pub fn strong_name_compare_assemblies(
 priv fn collect_blob_preflight(
     out_va: u64,
     size_va: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     if !writable_u32(size_va) { return .Err(HR_POINTER) }
     if out_va == 0u64 || !is_accessible(size_va, 4u64, false) { return .Err(HR_POINTER) }
     .Ok(guest_rd_u32(size_va).to_u64())
@@ -389,7 +389,7 @@ priv fn collect_blob_write(
     size_va: u64,
     capacity: u64,
     m: SnManifest,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     let payload = m.collect_bytes(false)
     let needed = payload.len()
     if capacity < needed {
@@ -408,7 +408,7 @@ pub fn strong_name_get_blob(
     name_va: u64,
     out_va: u64,
     size_va: u64,
-) -> u8 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> u8 needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     let cap = match collect_blob_preflight(out_va, size_va) {
         .Ok(c) => c
         .Err(hr) => return sn_bool_result(mut st, hr)
@@ -427,7 +427,7 @@ pub fn strong_name_get_blob_from_image(
     len: u32,
     out_va: u64,
     size_va: u64,
-) -> u8 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> u8 needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     let cap = match collect_blob_preflight(out_va, size_va) {
         .Ok(c) => c
         .Err(hr) => return sn_bool_result(mut st, hr)
@@ -445,7 +445,7 @@ pub fn strong_name_signature_size(
     key_va: u64,
     len: u32,
     out_va: u64,
-) -> u8 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> u8 needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     if !writable_u32(out_va) { return sn_bool_result(mut st, HR_POINTER) }
     if key_va == 0u64 { return sn_bool_result(mut st, HR_POINTER) }
     if len.to_u64() > MAX_SN_KEY { return sn_bool_result(mut st, CORSEC_E_INVALID_PUBLICKEY) }

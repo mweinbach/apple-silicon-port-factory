@@ -52,7 +52,7 @@ priv fn dia_doc_qi(
     this_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     guest_wr_null(ppv_va)
     let .Some(e) = lookup_com(st, this_va, KIND_DIA_DOC_WRITER) else { return E_INVALIDARG }
@@ -96,7 +96,7 @@ priv fn dia_doc_set_source(
     this_va: u64,
     size: u32,
     src_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, this_va, KIND_DIA_DOC_WRITER) else { return E_INVALIDARG }
     let .Some(doc) = st.dia_docs.remove(e.id) else { return E_INVALIDARG }
     if src_va == 0u64 || size == 0u32 {
@@ -117,7 +117,7 @@ priv fn dia_doc_set_checksum(
     alg_va: u64,
     size: u32,
     cs_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, this_va, KIND_DIA_DOC_WRITER) else { return E_INVALIDARG }
     let .Some(doc) = st.dia_docs.remove(e.id) else { return E_INVALIDARG }
     doc.checksum_alg = read_guest_guid(alg_va) ?? GUID_ZERO
@@ -137,7 +137,7 @@ priv fn dispatch_dia_doc_slot(
     mut st: DotnetAuxState,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     match slot {
         0u32 => i32_to_rax(dia_doc_qi(mut st, a.rcx, a.rdx, a.r8))
         1u32 => dia_doc_addref(mut st, a.rcx).to_u64()
@@ -158,7 +158,7 @@ priv fn dia_writer_qi(
     expected_view: u32,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     guest_wr_null(ppv_va)
     let .Some(e) = lookup_com(st, this_va, KIND_DIA_SYM_WRITER) else { return E_INVALIDARG }
@@ -218,7 +218,7 @@ priv fn dia_create_sym_writer(
     mut st: DotnetAuxState,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     guest_wr_null(ppv_va)
     let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
@@ -252,7 +252,7 @@ priv fn dia_sw_define_document(
     this_va: u64,
     url_va: u64,
     ret_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, this_va, KIND_DIA_SYM_WRITER) else { return E_INVALIDARG }
     if e.view != 0u32 { return E_INVALIDARG }
     if ret_va == 0u64 { return E_POINTER }
@@ -291,7 +291,7 @@ priv fn dia_sw_open_scope(
     mut st: DotnetAuxState,
     this_va: u64,
     ret_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, this_va, KIND_DIA_SYM_WRITER) else { return E_INVALIDARG }
     if e.view != 0u32 { return E_INVALIDARG }
     if ret_va == 0u64 { return E_POINTER }
@@ -308,7 +308,7 @@ priv fn dia_sw_initialize(
     mut st: DotnetAuxState,
     this_va: u64,
     filename_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, this_va, KIND_DIA_SYM_WRITER) else { return E_INVALIDARG }
     if e.view != 0u32 { return E_INVALIDARG }
     let .Some(w) = st.dia_writers.remove(e.id) else { return E_INVALIDARG }
@@ -327,7 +327,7 @@ priv fn dia_sw_get_debug_info(
     c_data: u32,
     pc_data_va: u64,
     data_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, this_va, KIND_DIA_SYM_WRITER) else { return E_INVALIDARG }
     if e.view != 0u32 { return E_INVALIDARG }
     let .Some(w) = st.dia_writers.get_view(e.id) else { return E_INVALIDARG }
@@ -362,7 +362,7 @@ priv fn dispatch_dia_sym_writer_slot(
     mut st: DotnetAuxState,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     match slot {
         0u32 => i32_to_rax(dia_writer_qi(mut st, a.rcx, 0u32, a.rdx, a.r8))
         1u32 => dia_writer_addref(mut st, a.rcx, 0u32).to_u64()
@@ -389,7 +389,7 @@ priv fn dia_pdb_set_path(
     mut st: DotnetAuxState,
     this_va: u64,
     fullpath_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, this_va, KIND_DIA_SYM_WRITER) else { return E_INVALIDARG }
     if e.view != 1u32 { return E_INVALIDARG }
     if read_wide_z_opt(fullpath_va, 4096u64) is .Some(p) {
@@ -407,7 +407,7 @@ priv fn dia_pdb_get_path(
     cc_data: u32,
     pcc_va: u64,
     path_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, this_va, KIND_DIA_SYM_WRITER) else { return E_INVALIDARG }
     if e.view != 1u32 { return E_INVALIDARG }
     let .Some(w) = st.dia_writers.get_view(e.id) else { return E_INVALIDARG }
@@ -425,7 +425,7 @@ priv fn dia_pdb_get_sig_age(
     this_va: u64,
     ts_va: u64,
     age_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, this_va, KIND_DIA_SYM_WRITER) else { return E_INVALIDARG }
     if e.view != 1u32 { return E_INVALIDARG }
     let .Some(w) = st.dia_writers.get_view(e.id) else { return E_INVALIDARG }
@@ -438,7 +438,7 @@ priv fn dispatch_dia_pdb_writer_slot(
     mut st: DotnetAuxState,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     match slot {
         0u32 => i32_to_rax(dia_writer_qi(mut st, a.rcx, 1u32, a.rdx, a.r8))
         1u32 => dia_writer_addref(mut st, a.rcx, 1u32).to_u64()
@@ -460,7 +460,7 @@ priv fn dia_cf_qi(
     this_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     guest_wr_null(ppv_va)
     let .Some(e) = lookup_com(st, this_va, KIND_DIA_CLASS_FACTORY) else { return E_INVALIDARG }
@@ -499,7 +499,7 @@ priv fn dia_cf_create_instance(
     outer_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     guest_wr_null(ppv_va)
     if outer_va != 0u64 { return CLASS_E_NOAGGREGATION }
@@ -510,7 +510,7 @@ priv fn dispatch_dia_cf_slot(
     mut st: DotnetAuxState,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     match slot {
         0u32 => i32_to_rax(dia_cf_qi(mut st, a.rcx, a.rdx, a.r8))
         1u32 => dia_cf_addref(mut st, a.rcx).to_u64()
@@ -530,7 +530,7 @@ priv fn api_dia_get_class_object(
     rclsid_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     guest_wr_null(ppv_va)
     if rclsid_va == 0u64 || riid_va == 0u64 || ppv_va == 0u64 {
         return E_INVALIDARG
@@ -554,7 +554,7 @@ priv fn api_dia_can_unload_now(st: DotnetAuxState) -> i32 {
     if st.dia_live_objects == 0u32 { S_OK } else { S_FALSE }
 }
 
-priv fn api_dia_create_ngen_pdb_writer(pp_writer_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn api_dia_create_ngen_pdb_writer(pp_writer_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_wr_null(pp_writer_va)
     E_NOTIMPL
 }

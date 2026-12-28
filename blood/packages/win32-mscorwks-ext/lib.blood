@@ -120,9 +120,9 @@ pub fn try_free_alloc(
 /// Release held external COM pointers, `Zapper` handles, and worker lifetime
 /// locks via `MscorwksExtHost`, then unmap all guest pages and destroy the owned
 /// heap. Idempotent.
-pub fn MscorwksExtState.destroy_with_host(
+pub fn MscorwksExtState.destroy_with_host_io(
     mut state: MscorwksExtState,
-) needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+) needs { port_guest_mem.GuestMemSys, MscorwksExtHost, win32_rt_base.GuestIo } {
     if state.destroyed { return }
     let release_coms: Vec<u64> = []
     let release_zaps: Vec<u64> = []
@@ -180,6 +180,14 @@ pub fn MscorwksExtState.destroy_with_host(
     }
     for i in 0u64..release_coms.len() {
         external_release_only(release_coms[i])
+    }
+}
+
+pub fn MscorwksExtState.destroy_with_host(
+    mut state: MscorwksExtState,
+) needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        state.destroy_with_host_io()
     }
 }
 

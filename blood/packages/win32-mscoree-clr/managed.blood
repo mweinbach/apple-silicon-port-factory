@@ -33,7 +33,7 @@ pub struct ManagedWrapper {
 
 priv fn ensure_idisp_vtable_va(
     mut st: MscoreeClrState,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if st.destroyed { return 0u64 }
     if st.idisp_vtable_page_va != 0u64 { return st.idisp_vtable_page_va }
     let ps = port_guest_mem.GuestMemSys.page_size()
@@ -51,7 +51,7 @@ priv fn ensure_idisp_vtable_va(
 
 priv fn managed_wide_name(
     addr: u64,
-) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     if addr == 0u64 { return .Err(HR_POINTER) }
     match read_terminated_text_w_strict(addr, 32768u64) {
         .Some(s) => .Ok(move s)
@@ -221,7 +221,7 @@ priv fn managed_plan_members(
 priv fn managed_create_wrapper(
     mut st: MscoreeClrState,
     display: str,
-) -> Result<ManagedWrapper, i32> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> Result<ManagedWrapper, i32> needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     let bhr = MscoreeClrHost.mscoree_bind()
     if bhr != HR_OK { return .Err(bhr) }
     ensure_vm_initialized(mut st)
@@ -319,7 +319,7 @@ priv fn managed_query_interface(
     this_va: u64,
     iid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     if !writable_u64(out_va) { return HR_POINTER }
     guest_wr_u64(out_va, 0u64)
     if this_va == 0u64 || !st.managed_wrappers.contains(this_va) { return HR_POINTER }
@@ -339,7 +339,7 @@ priv fn managed_get_ids_of_names(
     names_va: u64,
     count: u32,
     ids_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     if this_va == 0u64 || iid_va == 0u64 || names_va == 0u64 || ids_va == 0u64 {
         return HR_POINTER
     }
@@ -371,7 +371,7 @@ priv fn managed_get_ids_of_names(
 
 priv fn read_bstr_units(
     ptr: u64,
-) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return .Ok([]) }
     let .Some(prefix) = checked_sub64(ptr, 4u64) else { return .Err(HR_POINTER) }
     if !is_accessible(prefix, 4u64, false) { return .Err(HR_POINTER) }
@@ -391,9 +391,9 @@ priv fn variant_write_raw(
     out_va: u64,
     vt: u16,
     value: u64,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return }
-    port_guest_mem.GuestMemSys.zero(out_va, 24u64)
+    guest_zero_bytes(out_va, 24u64)
     guest_wr_u16(out_va, vt)
     guest_wr_u64(out_va + 8u64, value)
 }
@@ -401,7 +401,7 @@ priv fn variant_write_raw(
 priv fn variant_write_bstr(
     out_va: u64,
     units: [u16],
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return HR_OK }
     let .Some(bstr) = MscoreeClrHost.sys_alloc_string_len(units) else {
         return HR_OUTOFMEMORY
@@ -415,7 +415,7 @@ priv fn variant_to_cil(
     mut vm: ClrVm,
     v_va: u64,
     sig: SigType,
-) -> Result<CilVal, i32> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> Result<CilVal, i32> needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     let vt = guest_rd_u16(v_va)
     let bits = guest_rd_u64(v_va + 8u64)
     match sig {
@@ -448,7 +448,7 @@ priv fn cil_to_variant(
     out_va: u64,
     sig: SigType,
     val: Option<CilVal>,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     if sig is .Void && val.is_none() {
         variant_write_raw(out_va, 0u16, 0u64)
         return HR_OK
@@ -522,7 +522,7 @@ priv fn managed_invoke_inner(
     params_va: u64,
     out_va: u64,
     arg_err_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     let .Some(w) = st.managed_wrappers.get_view(this_va) else { return HR_POINTER }
     if disp_id <= 0i32 { return DISP_E_MEMBERNOTFOUND }
     let idx = (disp_id - 1i32).to_u64()
@@ -657,7 +657,7 @@ priv fn managed_invoke_inner(
 priv fn managed_invoke(
     mut st: MscoreeClrState,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     let this_va = a.rcx
     let disp_id = a.i32(1u64)
     let iid_va = a.r8
@@ -680,7 +680,7 @@ pub fn dispatch_managed_com_slot(
     mut st: MscoreeClrState,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     match slot {
         0u32 => .Some(i32_to_rax(managed_query_interface(mut st, a.rcx, a.rdx, a.r8)))
         1u32 => .Some(managed_add_ref(mut st, a.rcx).to_u64())
@@ -709,7 +709,7 @@ pub fn clr_create_managed_instance(
     name_va: u64,
     iid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     if !writable_u64(out_va) { return HR_POINTER }
     guest_wr_u64(out_va, 0u64)
     let .Some(iid) = guest_read_guid(iid_va) else { return HR_POINTER }

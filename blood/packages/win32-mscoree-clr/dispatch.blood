@@ -11,12 +11,13 @@
 /// args in `GetRequestedRuntimeInfo`; `0` XMM, `0` sret).
 namespace win32_mscoree_clr
 
-/// Dispatch primary export slot `id` (`0..38`) using the active `MscoreeClrHost`.
-pub fn dispatch_by_id_with_host(
+/// Dispatch primary export slot `id` (`0..38`) using the active `MscoreeClrHost`
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_by_id_with_host_io(
     mut st: MscoreeClrState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     if st.destroyed { return .None }
     match id {
         0u32 => .Some(i32_to_rax(clr_create_managed_instance(mut st, a.rcx, a.rdx, a.r8)))
@@ -104,6 +105,17 @@ pub fn dispatch_by_id_with_host(
     }
 }
 
+/// Dispatch primary export slot `id` (`0..38`) using the active `MscoreeClrHost`.
+pub fn dispatch_by_id_with_host(
+    mut st: MscoreeClrState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut st, id, a)
+    }
+}
+
 /// Dispatch primary export slot `id` (`0..38`) using `MscoreeClrHost.Unavailable`.
 pub fn dispatch_by_id(
     mut st: MscoreeClrState,
@@ -116,17 +128,18 @@ pub fn dispatch_by_id(
 }
 
 /// Dispatch a synthetic VA relative to `(base, stride)` using the active `MscoreeClrHost`
-/// (also handles internal `IDispatch` COM vtable slots and delegate trampolines).
-pub fn dispatch_va_at_with_host(
+/// and `win32_rt_base.GuestIo` (also handles internal `IDispatch` COM vtable slots and
+/// delegate trampolines).
+pub fn dispatch_va_at_with_host_io(
     mut st: MscoreeClrState,
     base: u64,
     stride: u64,
     va: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     if st.destroyed { return .None }
     if export_id_from_va(base, stride, va) is .Some(id) {
-        return dispatch_by_id_with_host(mut st, id, a)
+        return dispatch_by_id_with_host_io(mut st, id, a)
     }
     if com_slot_from_va(va) is .Some(slot) {
         return dispatch_managed_com_slot(mut st, slot, a)
@@ -135,6 +148,20 @@ pub fn dispatch_va_at_with_host(
         return dispatch_delegate_slot(mut st, slot, a)
     }
     .None
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` using the active `MscoreeClrHost`
+/// (also handles internal `IDispatch` COM vtable slots and delegate trampolines).
+pub fn dispatch_va_at_with_host(
+    mut st: MscoreeClrState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut st, base, stride, va, a)
+    }
 }
 
 /// Dispatch a synthetic VA relative to `(base, stride)` using `MscoreeClrHost.Unavailable`.
@@ -150,13 +177,25 @@ pub fn dispatch_va_at(
     }
 }
 
+/// Dispatch a synthetic VA inside the default slot `0x83` band using the active
+/// `MscoreeClrHost` and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_with_host_io(
+    mut st: MscoreeClrState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
+    dispatch_va_at_with_host_io(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
 /// Dispatch a synthetic VA inside the default slot `0x83` band using the active `MscoreeClrHost`.
 pub fn dispatch_va_with_host(
     mut st: MscoreeClrState,
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
-    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut st, va, a)
+    }
 }
 
 /// Dispatch a synthetic VA inside the default slot `0x83` band using `MscoreeClrHost.Unavailable`.

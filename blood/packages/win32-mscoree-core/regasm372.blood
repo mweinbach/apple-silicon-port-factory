@@ -49,7 +49,7 @@ priv struct AssemblyPlan {
     classes: Vec<ClassEntry>
 }
 
-priv fn read_mapped_range(base: u64, image_size: u64, rva: u64, len: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+priv fn read_mapped_range(base: u64, image_size: u64, rva: u64, len: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     let .Some(end) = checked_add64(rva, len) else { return .Err(COR_E_BADIMAGEFORMAT) }
     if end > image_size { return .Err(COR_E_BADIMAGEFORMAT) }
     let .Some(addr) = checked_add64(base, rva) else { return .Err(COR_E_BADIMAGEFORMAT) }
@@ -69,7 +69,7 @@ priv fn bytes_eq_slice(a: [u8], b: [u8], b_off: u64) -> bool {
     true
 }
 
-priv fn verified_clr_metadata(base: u64, image_size: u64, file: [u8]) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+priv fn verified_clr_metadata(base: u64, image_size: u64, file: [u8]) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     let pe = match parse_pe_headers(file, true) { .Ok(p) => move p, .Err(e) => return .Err(e) }
     let hdr_sz = pe.size_of_headers.to_u64()
     if hdr_sz < 64u64 || hdr_sz > 1024u64 * 1024u64 { return .Err(COR_E_BADIMAGEFORMAT) }
@@ -573,7 +573,7 @@ priv fn apply_plan(plan: AssemblyPlan, remove: bool) -> Result<(), i32> needs { 
     }
 }
 
-priv fn run_registration(hmod: u64, unregister: bool) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+priv fn run_registration(hmod: u64, unregister: bool) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     if hmod == 0u64 || (hmod & 3u64) != 0u64 { return E_HANDLE }
     let verified = match MscoreeCoreHost.acquire_verified_module(hmod) {
         .Ok(v) => move v
@@ -598,7 +598,7 @@ priv fn run_registration(hmod: u64, unregister: bool) -> i32 needs { port_guest_
 pub fn ee_dll_register_server(
     mut st: MscoreeCoreState,
     hmod: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     if runtime_bind(mut st) is .Err(hr) { return hr }
     run_registration(hmod, false)
 }
@@ -607,17 +607,33 @@ pub fn ee_dll_register_server(
 pub fn ee_dll_unregister_server(
     mut st: MscoreeCoreState,
     hmod: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     if runtime_bind(mut st) is .Err(hr) { return hr }
     run_registration(hmod, true)
 }
 
+/// Cross-slice helper for `mscorwks!EEDllRegisterServer` (skips shim `runtime_bind`)
+/// using `win32_rt_base.GuestIo`.
+pub fn workstation_ee_dll_register_server_io(hmod: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
+    run_registration(hmod, false)
+}
+
 /// Cross-slice helper for `mscorwks!EEDllRegisterServer` (skips shim `runtime_bind`).
 pub fn workstation_ee_dll_register_server(hmod: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
-    run_registration(hmod, false)
+    provide { win32_rt_base.GuestIo.Direct } {
+        workstation_ee_dll_register_server_io(hmod)
+    }
+}
+
+/// Cross-slice helper for `mscorwks!EEDllUnregisterServer` (skips shim `runtime_bind`)
+/// using `win32_rt_base.GuestIo`.
+pub fn workstation_ee_dll_unregister_server_io(hmod: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
+    run_registration(hmod, true)
 }
 
 /// Cross-slice helper for `mscorwks!EEDllUnregisterServer` (skips shim `runtime_bind`).
 pub fn workstation_ee_dll_unregister_server(hmod: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
-    run_registration(hmod, true)
+    provide { win32_rt_base.GuestIo.Direct } {
+        workstation_ee_dll_unregister_server_io(hmod)
+    }
 }

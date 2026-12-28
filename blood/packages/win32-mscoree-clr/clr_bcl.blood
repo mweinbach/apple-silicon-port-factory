@@ -50,7 +50,7 @@ pub fn bcl_dispatch_newobj(
     mut vm: ClrVm,
     intr: BclNewObjIntrinsic,
     args: [CilVal],
-) -> Result<CilVal, VmError> needs { port_guest_mem.GuestMemSys } {
+) -> Result<CilVal, VmError> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match intr {
         .Object => .Ok(.Obj(vm.alloc_object_for_class(vm.core.object)))
         .StringEmpty => .Ok(.Obj(vm.empty_string()))
@@ -107,7 +107,7 @@ pub fn bcl_dispatch_newobj(
             .Ok(.Obj(vm.heap.alloc_string_builder(vt, "")))
         }
         .StringBuilderFromString => {
-            let init = vm.heap.read_string(arg_obj(args, 0u64)) ?? ""
+            let init = vm.heap.read_string_io(arg_obj(args, 0u64)) ?? ""
             let vt = vm.classes[vm.core.string_builder].mono_vtable
             .Ok(.Obj(vm.heap.alloc_string_builder(vt, init)))
         }
@@ -132,7 +132,7 @@ pub fn bcl_dispatch_newobj(
             .Ok(.Obj(vm.heap.alloc_dictionary(vt, cap)))
         }
         .Exception(cid) => {
-            let msg = vm.heap.read_string(arg_obj(args, 0u64)) ?? vm.classes[cid].full_name()
+            let msg = vm.heap.read_string_io(arg_obj(args, 0u64)) ?? vm.classes[cid].full_name()
             .Ok(.Obj(vm.make_exception(cid, msg)))
         }
         .GenericObject(cid) => .Ok(.Obj(vm.alloc_object_for_class(cid)))
@@ -143,7 +143,7 @@ priv fn bcl_dispatch_env(
     mut vm: ClrVm,
     intr: BclIntrinsic,
     args: [CilVal],
-) -> Option<CilVal> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> Option<CilVal> needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     match intr {
         .EnvGetTickCount => .Some(.I32(low_u32(MscoreeClrHost.tick_count64()).cast_signed()))
         .EnvGetTickCount64 => .Some(.I64(MscoreeClrHost.tick_count64().cast_signed()))
@@ -157,7 +157,7 @@ priv fn bcl_dispatch_env(
             .Some(.Obj(vm.alloc_string(u)))
         }
         .EnvGetEnvVar => {
-            let key = vm.heap.read_string(arg_obj(args, 0u64)) ?? ""
+            let key = vm.heap.read_string_io(arg_obj(args, 0u64)) ?? ""
             if key.is_empty() { return .Some(.Obj(0u64)) }
             match MscoreeClrHost.get_env(key) {
                 .Some(val) => .Some(.Obj(vm.alloc_string(val)))
@@ -165,8 +165,8 @@ priv fn bcl_dispatch_env(
             }
         }
         .EnvSetEnvVar => {
-            let key = vm.heap.read_string(arg_obj(args, 0u64)) ?? ""
-            let val = vm.heap.read_string(arg_obj(args, 1u64))
+            let key = vm.heap.read_string_io(arg_obj(args, 0u64)) ?? ""
+            let val = vm.heap.read_string_io(arg_obj(args, 1u64))
             if !key.is_empty() && !str_contains_byte(key, 61u8) {
                 let eff: Option<str> = match move val {
                     .Some(s) => if s.is_empty() { .None } else { .Some(move s) }
@@ -213,7 +213,7 @@ priv fn bcl_dispatch_env(
             .Some(.Obj(dict_obj))
         }
         .EnvExpandEnvVars => {
-            match vm.heap.read_string(arg_obj(args, 0u64)) {
+            match vm.heap.read_string_io(arg_obj(args, 0u64)) {
                 .Some(s) => .Some(.Obj(vm.alloc_string(MscoreeClrHost.expand_env(s))))
                 .None => .Some(.Obj(0u64))
             }
@@ -248,7 +248,7 @@ priv fn bcl_dispatch_core(
     ex: ExecState,
     intr: BclIntrinsic,
     args: [CilVal],
-) -> Option<CilVal> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> Option<CilVal> needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     match intr {
         .ObjectCtor | .BaseCtorNoop | .GcNoop => .None
         .ObjectReferenceEquals => {
@@ -380,8 +380,8 @@ priv fn bcl_dispatch_core(
         .IntPtrExplicitToNative => .Some(.NativeInt(arg_i64(args, 0u64)))
         .IntPtrOpEq => .Some(.I32(if arg_i64(args, 0u64) == arg_i64(args, 1u64) { 1i32 } else { 0i32 }))
         .IntPtrOpNeq => .Some(.I32(if arg_i64(args, 0u64) != arg_i64(args, 1u64) { 1i32 } else { 0i32 }))
-        .Int32Parse => .Some(.I32(parse_i32_trimmed(vm.heap.read_string(arg_obj(args, 0u64)) ?? "")))
-        .Int64Parse => .Some(.I64(parse_i64_trimmed(vm.heap.read_string(arg_obj(args, 0u64)) ?? "")))
+        .Int32Parse => .Some(.I32(parse_i32_trimmed(vm.heap.read_string_io(arg_obj(args, 0u64)) ?? "")))
+        .Int64Parse => .Some(.I64(parse_i64_trimmed(vm.heap.read_string_io(arg_obj(args, 0u64)) ?? "")))
         .PrimToStringI32 => {
             let n = ex.read_ptr_kind(vm, arg_or(args, 0u64, .I32(0i32)), .I4).as_i32()
             .Some(.Obj(vm.alloc_string("$n")))
@@ -417,7 +417,7 @@ priv fn bcl_dispatch_core(
         .ConvertToI32 => {
             let a = arg_or(args, 0u64, .I32(0i32))
             let v = match a {
-                .Obj(p) => match vm.heap.read_string(p) {
+                .Obj(p) => match vm.heap.read_string_io(p) {
                     .Some(s) => parse_i32_trimmed(s)
                     .None => a.as_i32()
                 }
@@ -428,7 +428,7 @@ priv fn bcl_dispatch_core(
         .ConvertToI64 => {
             let a = arg_or(args, 0u64, .I64(0i64))
             let v = match a {
-                .Obj(p) => match vm.heap.read_string(p) {
+                .Obj(p) => match vm.heap.read_string_io(p) {
                     .Some(s) => parse_i64_trimmed(s)
                     .None => a.as_i64()
                 }
@@ -439,7 +439,7 @@ priv fn bcl_dispatch_core(
         .ConvertToF64 => {
             let a = arg_or(args, 0u64, .F64(0.0))
             let v = match a {
-                .Obj(p) => match vm.heap.read_string(p) {
+                .Obj(p) => match vm.heap.read_string_io(p) {
                     .Some(s) => parse_f64_trimmed(s)
                     .None => a.as_f64()
                 }
@@ -456,7 +456,7 @@ pub fn bcl_dispatch_intrinsic(
     mut ex: ExecState,
     intr: BclIntrinsic,
     args: [CilVal],
-) -> Result<Option<CilVal>, VmError> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> Result<Option<CilVal>, VmError> needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     if intr is .StringGetLength | .StringGetChars | .StringConcat | .StringConcatArray
         | .StringOpEquality | .StringOpInequality | .StringEquals | .StringCompare
         | .StringIsNullOrEmpty | .StringIsNullOrWhiteSpace | .StringSubstring

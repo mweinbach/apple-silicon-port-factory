@@ -7,7 +7,7 @@
 
 namespace win32_icu_core
 
-priv fn t_buf(mut st: IcuCoreState, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_buf(mut st: IcuCoreState, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(p) = heap_alloc(mut st, bytes) else {
         assert(false)
         return 0u64
@@ -16,25 +16,25 @@ priv fn t_buf(mut st: IcuCoreState, bytes: u64) -> u64 needs { port_guest_mem.Gu
     p
 }
 
-priv fn t_odd_buf(mut st: IcuCoreState, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_odd_buf(mut st: IcuCoreState, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     t_buf(mut st, bytes + 1u64) + 1u64
 }
 
-priv fn t_wr_cstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+priv fn t_wr_cstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     for i in 0u64..s.len() {
         guest_wr_u8(va + i, s.byte(i))
     }
     guest_wr_u8(va + s.len(), 0u8)
 }
 
-priv fn t_wr_u16z(va: u64, units: [u16]) needs { port_guest_mem.GuestMemSys } {
+priv fn t_wr_u16z(va: u64, units: [u16]) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     for i in 0u64..units.len() {
         guest_wr_u16(va + i * 2u64, units[i])
     }
     guest_wr_u16(va + units.len() * 2u64, 0u16)
 }
 
-priv fn t_rd_cstr_eq(va: u64, expected: str) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn t_rd_cstr_eq(va: u64, expected: str) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if va == 0u64 { return false }
     for i in 0u64..expected.len() {
         if (guest_rd_u8(va + i) ?? 0u8) != expected.byte(i) { return false }
@@ -42,7 +42,7 @@ priv fn t_rd_cstr_eq(va: u64, expected: str) -> bool needs { port_guest_mem.Gues
     (guest_rd_u8(va + expected.len()) ?? 1u8) == 0u8
 }
 
-priv fn t_stack_args(mut st: IcuCoreState, vals: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_stack_args(mut st: IcuCoreState, vals: [u64]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = t_odd_buf(mut st, vals.len() * 8u64 + 8u64)
     for i in 0u64..vals.len() {
         guest_wr_u64(p + i * 8u64, vals[i])
@@ -190,7 +190,7 @@ test "numeric value xmm0 constant and context dispatch" {
 }
 
 test "unaligned strings code point order and search" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = new()
         let s1 = t_odd_buf(mut st, 32u64)
         let s2 = t_odd_buf(mut st, 32u64)
@@ -235,7 +235,7 @@ test "unaligned strings code point order and search" {
 }
 
 test "transcode utf8 cesu8 utf32 unescape version and bidi" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = new()
         let src16 = t_odd_buf(mut st, 32u64)
         let out8 = t_odd_buf(mut st, 32u64)
@@ -331,7 +331,7 @@ test "transcode utf8 cesu8 utf32 unescape version and bidi" {
 }
 
 test "uset algebra serialization and frozen ownership" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = new()
         let s = t_call(mut st, "uset_open", Win64Args.from_regs(65u64, 67u64, 0u64, 0u64, 0u64)).rax
         assert(s != 0u64)
@@ -373,7 +373,7 @@ test "uset algebra serialization and frozen ownership" {
 }
 
 test "uiter utf16 utf8 half surrogate state and compare" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = new()
         let it_a = t_odd_buf(mut st, UITER_BYTES)
         let it_b = t_odd_buf(mut st, UITER_BYTES)
@@ -416,7 +416,7 @@ test "uiter utf16 utf8 half surrogate state and compare" {
 }
 
 test "uchar alias compare fallback break iter and fail closed checks" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = new()
         assert(low_i8(t_call(mut st, "u_isalpha", Win64Args.from_regs(65u64, 0u64, 0u64, 0u64, 0u64)).rax) == 1i8)
         assert(low_i32(t_call(mut st, "u_tolower", Win64Args.from_regs(65u64, 0u64, 0u64, 0u64, 0u64)).rax) == 97i32)

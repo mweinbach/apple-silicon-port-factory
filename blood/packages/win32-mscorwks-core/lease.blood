@@ -200,7 +200,8 @@ priv fn op_dfshim_forward_unlocked(
     riid: u64,
     ppv: u64,
 ) -> MscorwksCoreUnlockedResult needs {
-    port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease
+    port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let pinned = match acquire_dfshim_unlocked(is_state_mgr) {
         .Ok(p) => p
@@ -254,21 +255,21 @@ priv fn ul_free_scratch(va: u64) needs { port_guest_mem.GuestMemSys, MscorwksCor
     MscorwksCoreStateLease.put(move st)
 }
 
-priv fn ul_take_wide_z(text: str) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscorwksCoreStateLease } {
+priv fn ul_take_wide_z(text: str) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscorwksCoreStateLease, win32_rt_base.GuestIo } {
     let .Some(st) = MscorwksCoreStateLease.take() else { return .None }
     let va = scratch_wide_z(mut st, text)
     MscorwksCoreStateLease.put(move st)
     va
 }
 
-priv fn ul_writable_guest(addr: u64, len: u64) -> Option<bool> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease } {
+priv fn ul_writable_guest(addr: u64, len: u64) -> Option<bool> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease, win32_rt_base.GuestIo } {
     let .Some(st) = MscorwksCoreStateLease.take() else { return .None }
     let ok = !st.destroyed && writable_guest(st, addr, len)
     MscorwksCoreStateLease.put(move st)
     .Some(ok)
 }
 
-priv fn ul_writable_out_ptr(addr: u64) -> Option<bool> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease } {
+priv fn ul_writable_out_ptr(addr: u64) -> Option<bool> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease, win32_rt_base.GuestIo } {
     let .Some(st) = MscorwksCoreStateLease.take() else { return .None }
     let ok = !st.destroyed && writable_out_ptr(st, addr)
     MscorwksCoreStateLease.put(move st)
@@ -289,7 +290,7 @@ priv fn ul_lookup_com_id(this_va: u64, kind: u32) -> Result<Option<u32>, ()> nee
     .Ok(out)
 }
 
-priv fn ul_alloc_cotask_wide(text: str) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease } {
+priv fn ul_alloc_cotask_wide(text: str) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease, win32_rt_base.GuestIo } {
     let raw = win32_rt_base.utf8_to_utf16le_z(text)
     let len = raw.len()
     let alloc_n = if len == 0u64 { 1u64 } else { len }
@@ -327,7 +328,7 @@ priv fn ul_free_cotask_ptr(ptr: u64) needs { port_guest_mem.GuestMemSys, Mscorwk
     MscorwksCoreStateLease.put(move st)
 }
 
-priv fn ul_take_cotask_string(raw: u64, max_units: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease } {
+priv fn ul_take_cotask_string(raw: u64, max_units: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease, win32_rt_base.GuestIo } {
     let ext_opt: Option<u64> = match MscorwksCoreHost.co_task_mem_extent(raw) {
         .Some(n) => .Some(n)
         .None => {
@@ -347,7 +348,7 @@ priv fn ul_take_cotask_string(raw: u64, max_units: u64) -> Result<str, i32> need
     }
 }
 
-priv fn ul_call_fn(fn_va: u64, full_args: [u64]) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease } {
+priv fn ul_call_fn(fn_va: u64, full_args: [u64]) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease, win32_rt_base.GuestIo } {
     if decode_vtable_va(fn_va) is .Some(target) {
         let a0 = if full_args.len() > 0u64 { full_args[0u64] } else { 0u64 }
         let a1 = if full_args.len() > 1u64 { full_args[1u64] } else { 0u64 }
@@ -374,13 +375,13 @@ priv fn ul_call_fn(fn_va: u64, full_args: [u64]) -> Option<u64> needs { port_gue
     MscorwksCoreHost.call_guest(fn_va, full_args)
 }
 
-priv fn ul_com_release(obj: u64) needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease } {
+priv fn ul_com_release(obj: u64) needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease, win32_rt_base.GuestIo } {
     if obj == 0u64 { return }
     let .Ok(fn_va) = validated_com_method(obj, 2u32) else { return }
     let _ = ul_call_fn(fn_va, [obj])
 }
 
-priv fn ul_com_qi(obj: u64, iid: port_bytes.Guid) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease } {
+priv fn ul_com_qi(obj: u64, iid: port_bytes.Guid) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease, win32_rt_base.GuestIo } {
     if obj == 0u64 { return .Err(E_POINTER) }
     let .Ok(qi_va) = validated_com_method(obj, 0u32) else { return .Err(E_POINTER) }
     let .Some(buf) = ul_take_scratch(24u64) else { return .Err(E_OUTOFMEMORY) }
@@ -397,14 +398,14 @@ priv fn ul_com_qi(obj: u64, iid: port_bytes.Guid) -> Result<u64, i32> needs { po
     .Ok(out)
 }
 
-priv fn ul_read_identity_com(obj: u64) -> Result<SmIdentity, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease } {
+priv fn ul_read_identity_com(obj: u64) -> Result<SmIdentity, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease, win32_rt_base.GuestIo } {
     let iface = match ul_com_qi(obj, IID_IDEFINITION_IDENTITY) { .Ok(p) => p, .Err(hr) => return .Err(hr) }
     let res = ul_read_identity_iface(iface)
     ul_com_release(iface)
     res
 }
 
-priv fn ul_read_identity_iface(iface: u64) -> Result<SmIdentity, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease } {
+priv fn ul_read_identity_iface(iface: u64) -> Result<SmIdentity, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease, win32_rt_base.GuestIo } {
     let .Ok(enum_fn) = validated_com_method(iface, 5u32) else { return .Err(E_POINTER) }
     let .Some(sc) = ul_take_scratch(40u64) else { return .Err(E_OUTOFMEMORY) }
     let hr = match ul_call_fn(enum_fn, [iface, sc]) {
@@ -423,7 +424,7 @@ priv fn ul_read_identity_iface(iface: u64) -> Result<SmIdentity, i32> needs { po
         let out_hr = S_OK
         for i in 0u64..(SM_MAX_ATTRS + 1u64) {
             let .Ok(next_fn) = validated_com_method(enum_if, 3u32) else { out_hr = E_POINTER; break }
-            let _ = (try port_guest_mem.zero(sc, 32u64)).is_ok()
+            let _ = win32_rt_base.zero_io(sc, 32u64)
             let nhr = match ul_call_fn(next_fn, [enum_if, 1u64, sc, sc + 24u64]) {
                 .Some(r) => (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
                 .None => { out_hr = E_POINTER; break }
@@ -478,7 +479,7 @@ priv fn ul_read_identity_iface(iface: u64) -> Result<SmIdentity, i32> needs { po
     .Ok(move snap)
 }
 
-priv fn ul_read_opt_cotask(iface: u64, slot: u32) -> Result<Option<str>, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease } {
+priv fn ul_read_opt_cotask(iface: u64, slot: u32) -> Result<Option<str>, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease, win32_rt_base.GuestIo } {
     let .Ok(getter) = validated_com_method(iface, slot) else { return .Err(E_POINTER) }
     let .Some(sc) = ul_take_scratch(8u64) else { return .Err(E_OUTOFMEMORY) }
     let hr = match ul_call_fn(getter, [iface, sc]) {
@@ -495,7 +496,7 @@ priv fn ul_read_opt_cotask(iface: u64, slot: u32) -> Result<Option<str>, i32> ne
     }
 }
 
-priv fn ul_read_def_app_id_com(obj: u64) -> Result<SmAppId, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease } {
+priv fn ul_read_def_app_id_com(obj: u64) -> Result<SmAppId, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease, win32_rt_base.GuestIo } {
     let app = match ul_com_qi(obj, IID_IDEFINITION_APPID) { .Ok(p) => p, .Err(hr) => return .Err(hr) }
     let sub_id = match ul_read_opt_cotask(app, 3u32) { .Ok(v) => move v, .Err(hr) => { ul_com_release(app); return .Err(hr) } }
     let codebase = match ul_read_opt_cotask(app, 5u32) { .Ok(v) => move v, .Err(hr) => { ul_com_release(app); return .Err(hr) } }
@@ -562,7 +563,7 @@ priv fn sm_set_running_state_unlocked(
     p_context: u64,
     ul_state: u32,
     pul_disp: u64,
-) -> MscorwksCoreUnlockedResult needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease } {
+) -> MscorwksCoreUnlockedResult needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease, win32_rt_base.GuestIo } {
     let entry_id = match ul_lookup_com_id(this_va, KIND_STATE_MANAGER) {
         .Ok(.Some(id)) => id
         .Ok(.None) => return .Handled(hr_to_rax(E_INVALIDARG))
@@ -691,7 +692,7 @@ priv fn sm_get_fs_location_unlocked(
     p_component: u64,
     p_coords: u64,
     ppsz_path: u64,
-) -> MscorwksCoreUnlockedResult needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease } {
+) -> MscorwksCoreUnlockedResult needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease, win32_rt_base.GuestIo } {
     let entry_id = match ul_lookup_com_id(this_va, KIND_STATE_MANAGER) {
         .Ok(.Some(id)) => id
         .Ok(.None) => return .Handled(hr_to_rax(E_INVALIDARG))
@@ -762,7 +763,7 @@ priv fn enum_store_file_next_unlocked(
     celt_u32: u32,
     rgelt: u64,
     pfetched: u64,
-) -> MscorwksCoreUnlockedResult needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease } {
+) -> MscorwksCoreUnlockedResult needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease, win32_rt_base.GuestIo } {
     let entry_id = match ul_lookup_com_id(this_va, KIND_ENUM_STORE_FILE) {
         .Ok(.Some(id)) => id
         .Ok(.None) => return .Handled(hr_to_rax(E_INVALIDARG))
@@ -884,7 +885,8 @@ priv fn enum_store_file_next_unlocked(
 }
 
 priv fn retire_thread_tls_unlocked(fls_value: u64) -> MscorwksCoreUnlockedResult needs {
-    port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease
+    port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let tid = MscorwksCoreHost.current_thread_id()
     let .Some(st) = MscorwksCoreStateLease.take() else { return .StateUnavailable }
@@ -1033,8 +1035,8 @@ priv fn ee_sleep_ex_unlocked(
 /// (`IStateManager::{SetApplicationRunningState,GetApplicationStateFilesystemLocation}`,
 /// `IEnumSTORE_ASSEMBLY_FILE::Next`) without holding `MscorwksCoreState`
 /// across guest callbacks, waits, or `IMallocSpy` hooks.
-pub fn try_dispatch_unlocked(va: u64, a: Win64Args) -> MscorwksCoreUnlockedResult needs {
-    port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease
+pub fn try_dispatch_unlocked_io(va: u64, a: Win64Args) -> MscorwksCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease, win32_rt_base.GuestIo
 } {
     if va == INTERNAL_RETIRE_THREAD_TLS_VA {
         return retire_thread_tls_unlocked(a.rcx)
@@ -1084,4 +1086,13 @@ pub fn try_dispatch_unlocked(va: u64, a: Win64Args) -> MscorwksCoreUnlockedResul
     }
     if id != 15u32 && id != 17u32 { return .Fallback }
     op_dfshim_forward_unlocked(id == 15u32, a.u32(0u64), a.rdx, a.r8, a.r9)
+}
+
+/// Dispatch unlocked `win32_mscorwks_core` entry points under `win32_rt_base.GuestIo.Direct`.
+pub fn try_dispatch_unlocked(va: u64, a: Win64Args) -> MscorwksCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
+    }
 }

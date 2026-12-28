@@ -69,7 +69,7 @@ priv fn bind_by_path_impl(
     swz_full_path_va: u64,
     p_bind_success_va: u64,
     effective_flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     if p_bind_success_va != 0u64 {
         if !writable_u32(p_bind_success_va) { return HR_POINTER }
         guest_wr_i32(p_bind_success_va, WIN32_FALSE)
@@ -115,7 +115,7 @@ pub fn get_cor_root_directory(
     pbuffer_va: u64,
     cch_buffer: u32,
     dw_length_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     if !writable_u32(dw_length_va) { return HR_POINTER }
     let .Some(win_dir) = MscoreeClrHost.windows_directory() else {
         return file_error(ERROR_NOT_SUPPORTED)
@@ -153,7 +153,7 @@ pub fn get_host_configuration_file(
     st: MscoreeClrState,
     wz_config_va: u64,
     pdw_length_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     if !writable_u64(pdw_length_va) { return HR_POINTER }
     let cfg = MscoreeClrHost.get_host_config_file() ?? st.host_config_file.clone()
     if cfg.is_empty() { return HR_OK }
@@ -180,7 +180,7 @@ pub fn cor_bind_to_runtime_by_path(
     mut st: MscoreeClrState,
     swz_full_path_va: u64,
     p_bind_success_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     bind_by_path_impl(
         mut st,
         swz_full_path_va,
@@ -195,7 +195,7 @@ pub fn cor_bind_to_runtime_by_path_ex(
     swz_full_path_va: u64,
     p_bind_success_va: u64,
     dw_flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     let flags = if dw_flags == 0u32 { STARTUP_CONCURRENT_GC } else { dw_flags }
     bind_by_path_impl(mut st, swz_full_path_va, p_bind_success_va, flags)
 }
@@ -219,7 +219,7 @@ pub fn load_library_with_policy_shim(
     sz_version_va: u64,
     b_safe_mode: i32,
     ph_mod_dll_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     if !writable_u64(ph_mod_dll_va) || sz_dll_name_va == 0u64 {
         return HR_POINTER
     }
@@ -256,7 +256,7 @@ pub fn load_library_with_policy_shim(
 pub fn get_target_for_vtable_entry(
     _hinst: u64,
     entry_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     if entry_va == 0u64 || !is_accessible(entry_va, 8u64, false) {
         return 0u64
     }
@@ -271,7 +271,7 @@ pub fn set_target_for_vtable_entry(
     _hinst: u64,
     entry_va: u64,
     target_va: u64,
-) needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     if entry_va == 0u64 || !is_valid_guest_span(entry_va, 8u64) { return }
     if !MscoreeClrHost.is_private_rw_writable(entry_va, 8u64) { return }
     guest_wr_u64(entry_va, target_va)

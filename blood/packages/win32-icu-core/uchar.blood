@@ -181,7 +181,7 @@ priv fn u_get_int_property_max_value(which: i32) -> i32 needs { IcuCoreHost } {
 // Property aliases, names, and `UCPMap`
 // ---------------------------------------------------------------------------
 
-priv fn normalize_property_alias(src: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn normalize_property_alias(src: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let .Ok(_) = checked_text_len_u8(src, -1i32) else { return .None }
     let alias: Vec<u8> = []
     let p = src
@@ -199,32 +199,32 @@ priv fn normalize_property_alias(src: u64) -> Option<Vec<u8>> needs { port_guest
     .None
 }
 
-priv fn u_get_property_enum(alias: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn u_get_property_enum(alias: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let .Some(norm) = normalize_property_alias(alias) else { return -1i32 }
     let r = IcuCoreHost.call_cstr_to_i32("u_getPropertyEnum", true, norm)
     if r.available { r.value } else { -1i32 }
 }
 
-priv fn u_get_property_value_enum(which: i32, alias: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn u_get_property_value_enum(which: i32, alias: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if which < 0i32 { return -1i32 }
     let .Some(norm) = normalize_property_alias(alias) else { return -1i32 }
     let r = IcuCoreHost.call_i32_cstr_to_i32("u_getPropertyValueEnum", which, norm)
     if r.available { r.value } else { -1i32 }
 }
 
-priv fn u_get_property_name(mut st: IcuCoreState, which: i32, choice: i32) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn u_get_property_name(mut st: IcuCoreState, which: i32, choice: i32) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if which < 0i32 || choice < 0i32 { return 0u64 }
     let r = IcuCoreHost.call_str_i32_2("u_getPropertyName", which, choice)
     if r.available && r.found { intern_cstr_bytes(mut st, r.data) } else { 0u64 }
 }
 
-priv fn u_get_property_value_name(mut st: IcuCoreState, which: i32, value: i32, choice: i32) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn u_get_property_value_name(mut st: IcuCoreState, which: i32, value: i32, choice: i32) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if which < 0i32 || value < 0i32 || choice < 0i32 { return 0u64 }
     let r = IcuCoreHost.call_str_i32_3("u_getPropertyValueName", which, value, choice)
     if r.available && r.found { intern_cstr_bytes(mut st, r.data) } else { 0u64 }
 }
 
-priv fn u_get_int_property_map(mut st: IcuCoreState, which: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn u_get_int_property_map(mut st: IcuCoreState, which: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0u64 }
     if which < 0x1000i32 || which >= 0x2000i32 {
@@ -273,7 +273,7 @@ priv fn read_filtered_range(
     filter: u64,
     context: u64,
     value_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let first = IcuCoreHost.get_range_unfiltered(op, native, start, option, surrogate)
     if !first.available || first.end < start { return -1i32 }
     let target = call_property_filter(filter, context, first.value)
@@ -303,7 +303,7 @@ priv fn ucpmap_get_range_impl(
     filter: u64,
     context: u64,
     value_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if start < 0i32 || start > 0x10FFFFi32 || (filter != 0u64 && !valid_callback(filter)) || !check_optional_output(value_va, 4u64) {
         return -1i32
     }
@@ -315,7 +315,7 @@ priv fn ucpmap_get_range_impl(
 // Closure, Arabic shaping, Java ID predicates, names
 // ---------------------------------------------------------------------------
 
-priv fn u_get_fc_nfkc_closure(cp: i32, dest: u64, capacity: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn u_get_fc_nfkc_closure(cp: i32, dest: u64, capacity: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0i32 }
     if !check_output(dest, capacity, 2u64) {
@@ -332,7 +332,7 @@ priv fn u_get_fc_nfkc_closure(cp: i32, dest: u64, capacity: i32, status: u64) ->
     r.len
 }
 
-priv fn u_shape_arabic(src: u64, src_len: i32, dest: u64, capacity: i32, options: u32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn u_shape_arabic(src: u64, src_len: i32, dest: u64, capacity: i32, options: u32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0i32 }
     if src == 0u64 || capacity < 0i32 || (capacity > 0i32 && dest == 0u64) {
@@ -423,7 +423,7 @@ priv fn u_enum_char_types(callback: u64, context: u64) needs { IcuCoreHost } {
     }
 }
 
-priv fn u_string_has_binary_property(s: u64, length: i32, which: i32) -> i8 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn u_string_has_binary_property(s: u64, length: i32, which: i32) -> i8 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if s == 0u64 || length == 0i32 || which < 0i32 { return 0i8 }
     let eff_len = max_i32(length, -1i32)
     let .Ok(limit) = checked_text_len_u16(s, eff_len) else { return 0i8 }
@@ -438,7 +438,7 @@ priv fn u_string_has_binary_property(s: u64, length: i32, which: i32) -> i8 need
     if r.available { i32_to_i8_bits(r.value) } else { 0i8 }
 }
 
-priv fn u_char_from_name(name_choice: i32, name: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn u_char_from_name(name_choice: i32, name: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0xFFFFi32 }
     let .Ok(n) = checked_text_len_u8(name, -1i32) else {
@@ -470,7 +470,7 @@ priv fn u_enum_char_names(
     context: u64,
     name_choice: i32,
     status: u64,
-) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+) needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return }
     if !valid_callback(callback) || name_choice < 0i32 || name_choice >= 4i32 {
@@ -507,7 +507,7 @@ priv fn u_enum_char_names(
     write_err(status, err)
 }
 
-priv fn u_char_name(code: i32, name_choice: i32, buffer: u64, buffer_len: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn u_char_name(code: i32, name_choice: i32, buffer: u64, buffer_len: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0i32 }
     if buffer_len < 0i32 || !text_span(buffer, buffer_len.to_u64(), 1u64, true) {

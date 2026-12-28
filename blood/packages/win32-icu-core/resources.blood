@@ -19,7 +19,7 @@ priv fn is_unsafe_bundle_name(name: [u8]) -> bool {
     false
 }
 
-priv fn ures_bundle_open(mut st: IcuCoreState, op: str, package: u64, locale: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn ures_bundle_open(mut st: IcuCoreState, op: str, package: u64, locale: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0u64 }
     if package != 0u64 {
@@ -52,7 +52,7 @@ priv fn ures_bundle_open(mut st: IcuCoreState, op: str, package: u64, locale: u6
     adopt_obj(mut st, OBJ_KIND_BUNDLE, r.value, r.status)
 }
 
-priv fn ures_open_available_impl(mut st: IcuCoreState, package: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn ures_open_available_impl(mut st: IcuCoreState, package: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0u64 }
     if package != 0u64 {
@@ -80,7 +80,7 @@ priv fn ures_get_size_impl(st: IcuCoreState, bundle: u64) -> i32 needs { IcuCore
     if r.available { r.value } else { 0i32 }
 }
 
-priv fn ures_get_key_impl(mut st: IcuCoreState, bundle: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn ures_get_key_impl(mut st: IcuCoreState, bundle: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let .Ok(native) = lookup_obj(st, OBJ_KIND_BUNDLE, bundle) else { return 0u64 }
     let r = IcuCoreHost.h_str("ures_getKey", native)
     if !r.available || !r.found { return 0u64 }
@@ -89,14 +89,14 @@ priv fn ures_get_key_impl(mut st: IcuCoreState, bundle: u64) -> u64 needs { port
     va
 }
 
-priv fn ures_get_version_impl(st: IcuCoreState, bundle: u64, version: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn ures_get_version_impl(st: IcuCoreState, bundle: u64, version: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if !text_span(version, 4u64, 1u64, true) { return }
     let .Ok(native) = lookup_obj(st, OBJ_KIND_BUNDLE, bundle) else { return }
     let r = IcuCoreHost.call_h_ver("ures_getVersion", native)
     if r.available { write_ver_to_guest(version, r) }
 }
 
-priv fn ures_get_locale_by_type_impl(mut st: IcuCoreState, bundle: u64, kind: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn ures_get_locale_by_type_impl(mut st: IcuCoreState, bundle: u64, kind: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0u64 }
     if kind != 0i32 && kind != 1i32 {
@@ -126,7 +126,7 @@ priv fn ures_get_locale_by_type_impl(mut st: IcuCoreState, bundle: u64, kind: i3
     va
 }
 
-priv fn ures_get_int_impl(st: IcuCoreState, op: str, bundle: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn ures_get_int_impl(st: IcuCoreState, op: str, bundle: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0i32 }
     if !IcuCoreHost.has_symbol(op) {
@@ -160,7 +160,7 @@ priv fn ures_reset_iterator_impl(st: IcuCoreState, bundle: u64) needs { IcuCoreH
     let _ = IcuCoreHost.h_void("ures_resetIterator", native)
 }
 
-priv fn ures_commit_child(mut st: IcuCoreState, fill: u64, r: HostU64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn ures_commit_child(mut st: IcuCoreState, fill: u64, r: HostU64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if !r.available {
         write_err(status, U_UNSUPPORTED_ERROR)
         return fill
@@ -190,7 +190,7 @@ priv fn ures_commit_child(mut st: IcuCoreState, fill: u64, r: HostU64, status: u
     fill
 }
 
-priv fn ures_get_by_index_impl(mut st: IcuCoreState, bundle: u64, index: i32, fill: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn ures_get_by_index_impl(mut st: IcuCoreState, bundle: u64, index: i32, fill: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return fill }
     if !IcuCoreHost.has_symbol("ures_getByIndex") || !IcuCoreHost.has_symbol("ures_close") {
@@ -212,7 +212,7 @@ priv fn ures_get_by_index_impl(mut st: IcuCoreState, bundle: u64, index: i32, fi
     ures_commit_child(mut st, fill, r, status)
 }
 
-priv fn ures_get_by_key_impl(mut st: IcuCoreState, bundle: u64, key: u64, fill: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn ures_get_by_key_impl(mut st: IcuCoreState, bundle: u64, key: u64, fill: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return fill }
     if !IcuCoreHost.has_symbol("ures_getByKey") || !IcuCoreHost.has_symbol("ures_close") {
@@ -241,7 +241,7 @@ priv fn ures_get_by_key_impl(mut st: IcuCoreState, bundle: u64, key: u64, fill: 
     ures_commit_child(mut st, fill, r, status)
 }
 
-priv fn ures_get_next_resource_impl(mut st: IcuCoreState, bundle: u64, fill: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn ures_get_next_resource_impl(mut st: IcuCoreState, bundle: u64, fill: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return fill }
     if !IcuCoreHost.has_symbol("ures_getNextResource") || !IcuCoreHost.has_symbol("ures_close") {
@@ -263,7 +263,7 @@ priv fn ures_get_next_resource_impl(mut st: IcuCoreState, bundle: u64, fill: u64
     ures_commit_child(mut st, fill, r, status)
 }
 
-priv fn ures_get_binary_impl(mut st: IcuCoreState, bundle: u64, length: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn ures_get_binary_impl(mut st: IcuCoreState, bundle: u64, length: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0u64 }
     if !IcuCoreHost.has_symbol("ures_getBinary") {
@@ -294,7 +294,7 @@ priv fn ures_get_binary_impl(mut st: IcuCoreState, bundle: u64, length: u64, sta
     va
 }
 
-priv fn ures_get_int_vector_impl(mut st: IcuCoreState, bundle: u64, length: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn ures_get_int_vector_impl(mut st: IcuCoreState, bundle: u64, length: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0u64 }
     if !IcuCoreHost.has_symbol("ures_getIntVector") {
@@ -325,7 +325,7 @@ priv fn ures_get_int_vector_impl(mut st: IcuCoreState, bundle: u64, length: u64,
     va
 }
 
-priv fn ures_commit_u16(mut st: IcuCoreState, bundle: u64, length: u64, r: HostU16s, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn ures_commit_u16(mut st: IcuCoreState, bundle: u64, length: u64, r: HostU16s, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if !r.available {
         write_err(status, U_UNSUPPORTED_ERROR)
         return 0u64
@@ -338,7 +338,7 @@ priv fn ures_commit_u16(mut st: IcuCoreState, bundle: u64, length: u64, r: HostU
     va
 }
 
-priv fn ures_get_string_impl(mut st: IcuCoreState, bundle: u64, length: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn ures_get_string_impl(mut st: IcuCoreState, bundle: u64, length: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0u64 }
     if !IcuCoreHost.has_symbol("ures_getString") {
@@ -360,7 +360,7 @@ priv fn ures_get_string_impl(mut st: IcuCoreState, bundle: u64, length: u64, sta
     ures_commit_u16(mut st, bundle, length, r, status)
 }
 
-priv fn ures_get_string_by_index_impl(mut st: IcuCoreState, bundle: u64, index: i32, length: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn ures_get_string_by_index_impl(mut st: IcuCoreState, bundle: u64, index: i32, length: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0u64 }
     if !IcuCoreHost.has_symbol("ures_getStringByIndex") {
@@ -382,7 +382,7 @@ priv fn ures_get_string_by_index_impl(mut st: IcuCoreState, bundle: u64, index: 
     ures_commit_u16(mut st, bundle, length, r, status)
 }
 
-priv fn ures_get_string_by_key_bytes(mut st: IcuCoreState, bundle: u64, key: [u8], length: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn ures_get_string_by_key_bytes(mut st: IcuCoreState, bundle: u64, key: [u8], length: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0u64 }
     if !IcuCoreHost.has_symbol("ures_getStringByKey") {
@@ -404,7 +404,7 @@ priv fn ures_get_string_by_key_bytes(mut st: IcuCoreState, bundle: u64, key: [u8
     ures_commit_u16(mut st, bundle, length, r, status)
 }
 
-priv fn ures_get_string_by_key_impl(mut st: IcuCoreState, bundle: u64, key: u64, length: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn ures_get_string_by_key_impl(mut st: IcuCoreState, bundle: u64, key: u64, length: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0u64 }
     if !IcuCoreHost.has_symbol("ures_getStringByKey") {
@@ -421,7 +421,7 @@ priv fn ures_get_string_by_key_impl(mut st: IcuCoreState, bundle: u64, key: u64,
     ures_get_string_by_key_bytes(mut st, bundle, k, length, status)
 }
 
-priv fn ures_get_next_string_impl(mut st: IcuCoreState, bundle: u64, length: u64, key: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn ures_get_next_string_impl(mut st: IcuCoreState, bundle: u64, length: u64, key: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0u64 }
     if !IcuCoreHost.has_symbol("ures_getNextString") {
@@ -459,7 +459,7 @@ priv fn ures_get_next_string_impl(mut st: IcuCoreState, bundle: u64, length: u64
     va
 }
 
-priv fn ures_utf8_common(mut st: IcuCoreState, op: str, bundle: u64, idx: i32, has_key: bool, key_ptr: u64, dest: u64, length: u64, force_copy: i8, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn ures_utf8_common(mut st: IcuCoreState, op: str, bundle: u64, idx: i32, has_key: bool, key_ptr: u64, dest: u64, length: u64, force_copy: i8, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0u64 }
     if !IcuCoreHost.has_symbol(op) {
@@ -542,7 +542,7 @@ priv fn push_decimal_i32(mut out: Vec<u8>, val: i32) {
     }
 }
 
-priv fn u_catopen_impl(mut st: IcuCoreState, name: u64, locale: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn u_catopen_impl(mut st: IcuCoreState, name: u64, locale: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     ures_bundle_open(mut st, "ures_open", name, locale, status)
 }
 
@@ -550,7 +550,7 @@ priv fn u_catclose_impl(mut st: IcuCoreState, catalog: u64) needs { port_guest_m
     close_obj(mut st, OBJ_KIND_BUNDLE, catalog)
 }
 
-priv fn u_catgets_impl(mut st: IcuCoreState, catalog: u64, set: i32, message: i32, fallback: u64, length: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn u_catgets_impl(mut st: IcuCoreState, catalog: u64, set: i32, message: i32, fallback: u64, length: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let key: Vec<u8> = []
     push_decimal_i32(mut key, set)
     key.push(37u8)

@@ -104,7 +104,7 @@ pub fn strong_name_token(bytes: [u8]) -> Result<[u8; 8], i32> needs { MscoreeCor
 }
 
 /// Read a bounded (`<= 64 MiB`), regular disk-file assembly image via `MscoreeCoreHost`.
-pub fn read_local_image(name_va: u64) -> Result<LoadedImage, i32> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+pub fn read_local_image(name_va: u64) -> Result<LoadedImage, i32> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     let path = match parse_local_path(name_va, true) {
         .Ok(p) => move p
         .Err(hr) => return .Err(hr)
@@ -126,7 +126,7 @@ priv fn check_sn_outputs(
     has_key: bool,
     key_ptr: u64,
     key_len: u64,
-) -> Result<(), i32> needs { MscoreeCoreHost } {
+) -> Result<(), i32> needs { MscoreeCoreHost, win32_rt_base.GuestIo } {
     let addrs: [u64; 4] = [tok_ptr, tok_len, key_ptr, key_len]
     let lens: [u64; 4] = [8u64, 4u64, 8u64, 4u64]
     let count: u64 = if has_key { 4u64 } else { 2u64 }
@@ -142,13 +142,14 @@ priv fn check_sn_outputs(
     .Ok(())
 }
 
-/// Publish a guest-accessible buffer tracked in `st.strong_name_buffers`.
-pub fn strong_name_publish_buffer(
+/// Publish a guest-accessible buffer tracked in `st.strong_name_buffers` using
+/// `win32_rt_base.GuestIo`.
+pub fn strong_name_publish_buffer_io(
     mut st: MscoreeCoreState,
     ptr_out: u64,
     len_out: u64,
     data: [u8],
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(buf) = heap_alloc(mut st, data.len()) else { return .Err(E_OUTOFMEMORY) }
     if !data.is_empty() {
         let _ = guest_write_slice(buf, data)
@@ -159,6 +160,18 @@ pub fn strong_name_publish_buffer(
     .Ok(())
 }
 
+/// Publish a guest-accessible buffer tracked in `st.strong_name_buffers`.
+pub fn strong_name_publish_buffer(
+    mut st: MscoreeCoreState,
+    ptr_out: u64,
+    len_out: u64,
+    data: [u8],
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        strong_name_publish_buffer_io(mut st, ptr_out, len_out, data)
+    }
+}
+
 priv fn finish_sn_token(
     mut st: MscoreeCoreState,
     tok_ptr: u64,
@@ -167,17 +180,17 @@ priv fn finish_sn_token(
     key_ptr: u64,
     key_len: u64,
     key_bytes: [u8],
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     let tok = match strong_name_token(key_bytes) { .Ok(t) => t, .Err(hr) => return .Err(hr) }
     match check_sn_outputs(tok_ptr, tok_len, has_key, key_ptr, key_len) { .Ok(_) => {}, .Err(hr) => return .Err(hr) }
     let tok_vec: Vec<u8> = Vec.with_capacity(8u64)
     for i in 0u64..8u64 { tok_vec.push(tok[i]) }
-    match strong_name_publish_buffer(mut st, tok_ptr, tok_len, tok_vec.view_of()) {
+    match strong_name_publish_buffer_io(mut st, tok_ptr, tok_len, tok_vec.view_of()) {
         .Ok(_) => {}
         .Err(hr) => return .Err(hr)
     }
     if has_key {
-        match strong_name_publish_buffer(mut st, key_ptr, key_len, key_bytes) {
+        match strong_name_publish_buffer_io(mut st, key_ptr, key_len, key_bytes) {
             .Ok(_) => {}
             .Err(hr) => {
                 let prev = guest_rd_u64(tok_ptr) ?? 0u64
@@ -197,7 +210,7 @@ priv fn sn_zero_outputs(
     has_key: bool,
     key_ptr: u64,
     key_len: u64,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_wr_u64(tok_ptr, 0u64)
     let _ = guest_wr_u32(tok_len, 0u32)
     if has_key {
@@ -223,7 +236,7 @@ pub fn strong_name_token_from_public_key(
     size: u32,
     tok_ptr: u64,
     tok_len: u64,
-) -> u8 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> u8 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     if check_sn_outputs(tok_ptr, tok_len, false, 0u64, 0u64) is .Err(hr) {
         return sn_bool_result(mut st, .Err(hr))
     }
@@ -249,7 +262,7 @@ priv fn strong_name_token_from_file_impl(
     has_key: bool,
     key_ptr: u64,
     key_len: u64,
-) -> u8 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> u8 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     if check_sn_outputs(tok_ptr, tok_len, has_key, key_ptr, key_len) is .Err(hr) {
         return sn_bool_result(mut st, .Err(hr))
     }
@@ -271,7 +284,7 @@ pub fn strong_name_token_from_assembly(
     name_va: u64,
     tok_ptr: u64,
     tok_len: u64,
-) -> u8 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> u8 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     strong_name_token_from_file_impl(mut st, name_va, tok_ptr, tok_len, false, 0u64, 0u64)
 }
 
@@ -283,6 +296,6 @@ pub fn strong_name_token_from_assembly_ex(
     tok_len: u64,
     key_ptr: u64,
     key_len: u64,
-) -> u8 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> u8 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     strong_name_token_from_file_impl(mut st, name_va, tok_ptr, tok_len, true, key_ptr, key_len)
 }

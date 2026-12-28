@@ -417,7 +417,7 @@ priv fn fn_name_qi(
     this_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     guest_wr_null(ppv_va)
     let .Some(e) = lookup_com(st, this_va, KIND_FUSION_NAME) else { return E_INVALIDARG }
@@ -437,7 +437,7 @@ priv fn fn_name_set_property(
     prop_id: u32,
     pv_prop: u64,
     cb_prop: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, this_va, KIND_FUSION_NAME) else { return E_INVALIDARG }
     let .Some(obj) = st.fusion_names.remove(e.id) else { return E_INVALIDARG }
     if obj.data.finalized {
@@ -526,7 +526,7 @@ priv fn fn_name_get_property(
     prop_id: u32,
     pv_prop: u64,
     pcb_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pcb_va == 0u64 { return E_INVALIDARG }
     let .Some(e) = lookup_com(st, this_va, KIND_FUSION_NAME) else { return E_INVALIDARG }
     let .Some(obj) = st.fusion_names.get_view(e.id) else { return E_INVALIDARG }
@@ -611,7 +611,7 @@ priv fn fn_name_get_display_name(
     sz_va: u64,
     pcc_va: u64,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pcc_va == 0u64 { return E_INVALIDARG }
     let .Some(e) = lookup_com(st, this_va, KIND_FUSION_NAME) else { return E_INVALIDARG }
     let .Some(obj) = st.fusion_names.get_view(e.id) else { return E_INVALIDARG }
@@ -632,7 +632,7 @@ priv fn fn_name_get_name(
     this_va: u64,
     lpcw_va: u64,
     pwz_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lpcw_va == 0u64 { return E_INVALIDARG }
     let .Some(e) = lookup_com(st, this_va, KIND_FUSION_NAME) else { return E_INVALIDARG }
     let .Some(obj) = st.fusion_names.get_view(e.id) else { return E_INVALIDARG }
@@ -649,7 +649,7 @@ priv fn fn_name_get_version(
     this_va: u64,
     hi_va: u64,
     lo_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, this_va, KIND_FUSION_NAME) else { return E_INVALIDARG }
     let .Some(obj) = st.fusion_names.get_view(e.id) else { return E_INVALIDARG }
     if obj.data.ver_count == 0u64 {
@@ -677,7 +677,7 @@ priv fn fn_name_clone(
     mut st: DotnetAuxState,
     this_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     let .Some(e) = lookup_com(st, this_va, KIND_FUSION_NAME) else { return E_INVALIDARG }
     let .Some(cloned) = (match st.fusion_names.get_view(e.id) {
@@ -693,7 +693,7 @@ priv fn dispatch_fusion_name_slot(
     mut st: DotnetAuxState,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     match slot {
         0u32 => i32_to_rax(fn_name_qi(mut st, a.rcx, a.rdx, a.r8))
         1u32 => {
@@ -743,7 +743,7 @@ priv fn dispatch_fusion_enum_slot(
     mut st: DotnetAuxState,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     match slot {
         0u32 => {
             if a.r8 == 0u64 { return i32_to_rax(E_POINTER) }
@@ -830,7 +830,7 @@ priv fn dispatch_fusion_ref_enum_slot(
     mut st: DotnetAuxState,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     match slot {
         0u32 => {
             if a.r8 == 0u64 { return i32_to_rax(E_POINTER) }
@@ -877,7 +877,7 @@ priv fn fn_cache_uninstall(
     asm_name_va: u64,
     ref_data_va: u64,
     disp_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lookup_com(st, this_va, KIND_FUSION_CACHE).is_none() { return E_INVALIDARG }
     if ref_data_va != 0u64 { return E_NOTIMPL }
     let .Some(s) = read_wide_z_opt(asm_name_va, 4096u64) else { return E_INVALIDARG }
@@ -914,7 +914,7 @@ priv fn fn_cache_query_info(
     this_va: u64,
     asm_name_va: u64,
     info_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     if lookup_com(st, this_va, KIND_FUSION_CACHE).is_none() { return E_INVALIDARG }
     if info_va != 0u64 {
         let cb = guest_rd_u32(info_va) ?? 0u32
@@ -960,7 +960,7 @@ priv fn fn_cache_install(
     mut st: DotnetAuxState,
     this_va: u64,
     manifest_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     if lookup_com(st, this_va, KIND_FUSION_CACHE).is_none() { return E_INVALIDARG }
     let .Some(win_path) = read_wide_z_opt(manifest_va, 4096u64) else { return E_INVALIDARG }
     if win_path.is_empty() { return E_INVALIDARG }
@@ -993,7 +993,7 @@ priv fn dispatch_fusion_cache_slot(
     mut st: DotnetAuxState,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     match slot {
         0u32 => {
             if a.r8 == 0u64 { return i32_to_rax(E_POINTER) }
@@ -1069,7 +1069,7 @@ pub fn fusion_create_assembly_name(
 priv fn api_fusion_create_assembly_cache(
     mut st: DotnetAuxState,
     pp_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pp_va == 0u64 { return E_INVALIDARG }
     guest_wr_null(pp_va)
     let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
@@ -1087,7 +1087,7 @@ priv fn api_fusion_create_assembly_name_object(
     pp_va: u64,
     sz_va: u64,
     dw_flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pp_va == 0u64 { return E_INVALIDARG }
     guest_wr_null(pp_va)
     let data = if (dw_flags & CANOF_PARSE_DISPLAY_NAME) != 0u32 {
@@ -1114,7 +1114,7 @@ priv fn api_fusion_create_assembly_enum(
     pp_va: u64,
     p_name_va: u64,
     dw_flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     if pp_va == 0u64 { return E_INVALIDARG }
     guest_wr_null(pp_va)
     if dw_flags == 0u32 { return E_INVALIDARG }
@@ -1147,7 +1147,7 @@ priv fn api_fusion_create_install_ref_enum(
     mut st: DotnetAuxState,
     pp_va: u64,
     p_name_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pp_va == 0u64 || p_name_va == 0u64 { return E_INVALIDARG }
     guest_wr_null(pp_va)
     let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
@@ -1164,7 +1164,7 @@ priv fn api_fusion_get_cache_path(
     flags: u32,
     pwz_va: u64,
     pcch_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pcch_va == 0u64 { return E_INVALIDARG }
     let path = match flags {
         0x1u32 => r"C:\Windows\assembly\NativeImages_v4.0.30319_64"
@@ -1192,7 +1192,7 @@ priv fn api_fusion_compare_assembly_identity(
     id2_va: u64,
     pf_equiv_va: u64,
     p_res_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pf_equiv_va != 0u64 { let _ = guest_wr_i32(pf_equiv_va, WIN32_FALSE) }
     if p_res_va != 0u64 { let _ = guest_wr_u32(p_res_va, ACR_UNKNOWN) }
     let .Some(s1) = read_wide_z_opt(id1_va, 4096u64) else { return E_INVALIDARG }
@@ -1234,7 +1234,7 @@ priv fn api_fusion_get_assembly_identity_from_file(
     file_va: u64,
     riid_va: u64,
     pp_id_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     if pp_id_va == 0u64 { return E_POINTER }
     guest_wr_null(pp_id_va)
     let .Some(win_path) = read_wide_z_opt(file_va, 4096u64) else { return E_INVALIDARG }

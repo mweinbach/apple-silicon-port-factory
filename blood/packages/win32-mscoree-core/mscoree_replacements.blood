@@ -293,7 +293,7 @@ priv fn repl_config_xml_matches(raw: [u8], inst: [u32; 3]) -> Option<bool> {
     .Some(root_ok && matched)
 }
 
-priv fn repl_read_opt_wide(va: u64) -> Option<str> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+priv fn repl_read_opt_wide(va: u64) -> Option<str> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     if va == 0u64 { return .None }
     match read_terminated_text_checked(va, true, 32_768u64) {
         .Ok(s) => .Some(move s)
@@ -306,7 +306,7 @@ priv fn repl_select_runtime(
     requested: Option<str>,
     config_va: u64,
     flags: u32,
-) -> Result<(str, str), i32> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> Result<(str, str), i32> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     let (dir, version) = embedded_runtime_dir_and_version()
     let .Some(installed) = parse_runtime_version(version) else {
         return .Err(CLR_E_SHIM_RUNTIMELOAD)
@@ -367,7 +367,7 @@ priv fn repl_select_runtime(
 
 priv fn repl_write_wide_fixed(
     s: str, buf: u64, cch: u32, dw_len_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     if dw_len_va != 0u64 && !is_accessible(dw_len_va, 4u64, true) { return E_POINTER }
     let raw = win32_rt_base.utf8_to_utf16le_z(s)
     let needed = (raw.len() / 2u64).to_u32()
@@ -383,7 +383,7 @@ priv fn repl_write_wide_fixed(
 
 priv fn repl_write_wide_output_opt(
     s: str, buf: u64, cap: u32, count_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     let raw = win32_rt_base.utf8_to_utf16le_z(s)
     let need = raw.len() / 2u64
     if count_va != 0u64 {
@@ -406,7 +406,7 @@ priv fn repl_is_ecma_key(key: [u8]) -> bool {
     true
 }
 
-priv fn repl_classify_sn_verify_error(name_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+priv fn repl_classify_sn_verify_error(name_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     let loaded = match read_local_image(name_va) {
         .Ok(v) => move v
         .Err(hr) => return hr
@@ -427,7 +427,7 @@ priv fn repl_classify_sn_verify_error(name_va: u64) -> i32 needs { port_guest_me
 /// `STDAPI CLRCreateInstance(REFCLSID clsid, REFIID riid, LPVOID *ppInterface)`.
 pub fn clr_create_instance(
     mut st: MscoreeCoreState, _clsid_va: u64, _riid_va: u64, ppv_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 || !is_accessible(ppv_va, 8u64, true) { return E_POINTER }
     let .Some(inst) = get_clr_metahost_instance(mut st) else { return E_OUTOFMEMORY }
     let _ = guest_wr_u64(ppv_va, inst)
@@ -443,7 +443,7 @@ pub fn cor_bind_to_runtime_ex(
     clsid_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 || !is_accessible(ppv_va, 8u64, true) { return E_POINTER }
     let wants_cor = (read_guest_guid(clsid_va) is .Some(c) && guid_eq(c, CLSID_COR_RUNTIME_HOST))
         || (read_guest_guid(riid_va) is .Some(i) && guid_eq(i, IID_ICOR_RUNTIME_HOST))
@@ -466,7 +466,7 @@ pub fn cor_bind_to_runtime_host(
     clsid_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 || !is_accessible(ppv_va, 8u64, true) { return E_POINTER }
     let _ = guest_wr_u64(ppv_va, 0u64)
     let .Some(clsid) = read_guest_guid(clsid_va) else { return E_POINTER }
@@ -506,7 +506,7 @@ pub fn cor_exit_process(mut st: MscoreeCoreState, code: i32) needs { port_guest_
 /// `STDAPI GetCORSystemDirectory(LPWSTR pbuffer, DWORD cchBuffer, DWORD *dwLength)`.
 pub fn get_cor_system_directory(
     buf_va: u64, cch: u32, dw_len_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     let (dir, _) = embedded_runtime_dir_and_version()
     repl_write_wide_fixed(dir, buf_va, cch, dw_len_va)
 }
@@ -514,7 +514,7 @@ pub fn get_cor_system_directory(
 /// `STDAPI GetCORVersion(LPWSTR pbuffer, DWORD cchBuffer, DWORD *dwLength)`.
 pub fn get_cor_version(
     buf_va: u64, cch: u32, dw_len_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     let (_, ver) = embedded_runtime_dir_and_version()
     repl_write_wide_fixed(ver, buf_va, cch, dw_len_va)
 }
@@ -522,7 +522,7 @@ pub fn get_cor_version(
 /// `STDAPI GetRealProcAddress(LPCSTR pwszProcName, VOID **ppv)`.
 pub fn get_real_proc_address(
     name_va: u64, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !is_accessible(out_va, 8u64, true) { return E_POINTER }
     let .Ok(name) = read_terminated_text_checked(name_va, false, 32_768u64) else {
         return E_INVALIDARG
@@ -548,7 +548,7 @@ pub fn get_real_proc_address(
 /// `STDAPI GetRequestedRuntimeVersion(LPWSTR pExe, LPWSTR pwszVersion, DWORD cchBuffer, DWORD *dwLength)`.
 pub fn get_requested_runtime_version(
     exe_va: u64, buf_va: u64, cap: u32, count_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     if count_va == 0u64 || !is_accessible(count_va, 4u64, true) { return E_POINTER }
     let ver = match repl_select_runtime(exe_va, .None, 0u64, 0u32) {
         .Ok((_, v)) => move v
@@ -560,7 +560,7 @@ pub fn get_requested_runtime_version(
 /// `STDAPI GetVersionFromProcess(HANDLE hProcess, LPWSTR pVersion, DWORD cchBuffer, DWORD *dwLength)`.
 pub fn get_version_from_process(
     st: MscoreeCoreState, proc_h: u64, ver_va: u64, cap: u32, count_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     if (ver_va == 0u64) != (cap == 0u32) || proc_h == 0u64 { return E_INVALIDARG }
     let is_self = false
     if proc_h == std.u64.MAX {
@@ -597,7 +597,7 @@ pub fn get_version_from_process(
 /// `STDAPI LoadLibraryShim(LPCWSTR szDllName, LPCWSTR szVersion, LPVOID pvReserved, HMODULE *phModDll)`.
 pub fn load_library_shim_export(
     name_va: u64, ver_va: u64, _reserved: u64, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 || out_va == 0u64 || !is_accessible(out_va, 8u64, true) { return E_POINTER }
     let .Ok(name) = read_terminated_text_checked(name_va, true, 32_768u64) else { return E_POINTER }
     let has_ver = false
@@ -628,7 +628,7 @@ pub fn load_library_shim_export(
 /// `BOOLEAN StrongNameSignatureVerificationEx(LPCWSTR wszFilePath, BOOLEAN fForceVerification, BOOLEAN *pfWasVerified)`.
 pub fn strong_name_signature_verification_ex(
     mut st: MscoreeCoreState, name_va: u64, force_u8: u8, verified_va: u64
-) -> u8 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> u8 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     if verified_va != 0u64 && !is_accessible(verified_va, 1u64, true) {
         record_strong_name_error(mut st, E_POINTER)
         return 0u8
@@ -678,7 +678,7 @@ pub fn cor_dll_main(
 
 /// `__int32 _CorExeMain(void)`.
 /// Note: `MscoreeCoreHost` currently exposes no `fixups_attach` hook.
-pub fn cor_exe_main(mut st: MscoreeCoreState) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+pub fn cor_exe_main(mut st: MscoreeCoreState) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     let exe_path = ""
     if MscoreeCoreHost.load_library("kernel32.dll") is .Some(k32) {
         if MscoreeCoreHost.get_guest_pe_proc_address(k32, "GetModuleFileNameW") is .Some(fp) {
@@ -704,7 +704,7 @@ pub fn cor_exe_main(mut st: MscoreeCoreState) -> i32 needs { port_guest_mem.Gues
 
 priv fn dispatch_mscoree_repl_by_id_with_host(
     mut st: MscoreeCoreState, rid: u32, a: Win64Args
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, win32_rt_base.GuestIo } {
     if st.destroyed { return .None }
     match rid {
         0u32 => .Some(i32_to_rax(clr_create_instance(mut st, a.rcx, a.rdx, a.r8)))

@@ -52,7 +52,7 @@ priv fn ex_throw(
     instr_ip: u64,
     exc_cls: u64,
     msg: str,
-) -> Result<StepFlow, VmError> needs { port_guest_mem.GuestMemSys } {
+) -> Result<StepFlow, VmError> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     ex.frames[f_idx].ip = ip
     let exc_obj = vm.make_exception(exc_cls, msg)
     if !dispatch_exception(mut vm, mut ex, exc_obj, instr_ip) {
@@ -69,7 +69,7 @@ priv fn ex_throw_obj(
     ip: u64,
     instr_ip: u64,
     exc_obj: u64,
-) -> Result<StepFlow, VmError> needs { port_guest_mem.GuestMemSys } {
+) -> Result<StepFlow, VmError> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     ex.frames[f_idx].ip = ip
     if !dispatch_exception(mut vm, mut ex, exc_obj, instr_ip) {
         let fmsg = vm.format_val_to_string(.Obj(exc_obj))
@@ -102,7 +102,7 @@ priv fn array_elem_ptr(
     vm: ClrVm,
     arr: u64,
     idx: i64,
-) -> Result<(u64, u64), bool> needs { port_guest_mem.GuestMemSys } {
+) -> Result<(u64, u64), bool> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if arr == 0u64 { return .Err(true) }
     let .Some(info) = vm.heap.array_info(arr) else { return .Err(true) }
     if idx < 0i64 || idx.cast_unsigned() >= info.0 { return .Err(false) }
@@ -116,7 +116,7 @@ priv fn run_cctor_if_needed(
     instr_ip: u64,
     constrained: Option<u32>,
     cls_id: u64,
-) -> Result<bool, VmError> needs { port_guest_mem.GuestMemSys } {
+) -> Result<bool, VmError> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if cls_id >= vm.classes.len() || vm.classes[cls_id].cctor_ran { return .Ok(false) }
     vm.classes[cls_id].cctor_ran = true
     let .Some(cctor_id) = vm.classes[cls_id].cctor_method_id else { return .Ok(false) }
@@ -151,7 +151,7 @@ pub fn interp_do_call(
     is_virt: bool,
     tok: u32,
     constrained: Option<u32>,
-) -> Result<StepFlow, VmError> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> Result<StepFlow, VmError> needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     ex.frames[f_idx].ip = ip
     ex.frames[f_idx].call_ip = instr_ip
     let sb = ex.frames[f_idx].stack_base
@@ -318,7 +318,7 @@ pub fn interp_do_newobj(
     instr_ip: u64,
     ip: u64,
     tok: u32,
-) -> Result<StepFlow, VmError> needs { port_guest_mem.GuestMemSys } {
+) -> Result<StepFlow, VmError> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     ex.frames[f_idx].ip = ip
     ex.frames[f_idx].call_ip = instr_ip
     let sb = ex.frames[f_idx].stack_base
@@ -386,7 +386,7 @@ pub fn interp_do_field(
     ip: u64,
     op: u8,
     tok: u32,
-) -> Result<StepFlow, VmError> needs { port_guest_mem.GuestMemSys } {
+) -> Result<StepFlow, VmError> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if op == 0x7Eu8 || op == 0x7Fu8 || op == 0x80u8 {
         match vm.resolve_field_cached(asm_id, tok) {
             .Some(.Field { field_id, class_id, .. }) => {
@@ -433,7 +433,7 @@ pub fn interp_do_field(
         }
         if val is .ValueType { class_id: vcid, ptr: sp } {
             let csz = std.num.min(vm.value_type_size(vcid.to_u64()), size)
-            if sp != 0u64 && csz > 0u64 { port_guest_mem.GuestMemSys.copy(base + struct_offset, sp, csz) }
+            if sp != 0u64 && csz > 0u64 { guest_move_bytes(base + struct_offset, sp, csz) }
         } else {
             write_kind_to_va(kind, base + struct_offset, val)
         }
@@ -454,7 +454,7 @@ pub fn interp_do_field(
     if op == 0x7Cu8 {
         ex.val_stack.push(.RawPtr(base + struct_offset))
     } else {
-        ex.val_stack.push(read_kind_from_va(kind, base + struct_offset))
+        ex.val_stack.push(read_kind_from_va_io(kind, base + struct_offset))
     }
     .Ok(.Continue)
 }
@@ -469,7 +469,7 @@ pub fn interp_do_fe(
     mut ip: u64,
     mut local_base: u64,
     mut constrained_tok: Option<u32>,
-) -> Result<StepFlow, VmError> needs { port_guest_mem.GuestMemSys } {
+) -> Result<StepFlow, VmError> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let op2 = code_u8(code, ip)
     ip += 1u64
     let arg_base = ex.frames[f_idx].arg_base
@@ -563,7 +563,7 @@ pub fn interp_do_fe(
             let cid = vm.resolve_type_token_cached(asm_id, tok) ?? vm.core.object
             let sz = vm.value_type_size(cid)
             match dst.as_managed_addr() {
-                .Some(.Raw(p)) => if p != 0u64 && sz > 0u64 { port_guest_mem.GuestMemSys.zero(p, sz) }
+                .Some(.Raw(p)) => if p != 0u64 && sz > 0u64 { guest_zero_bytes(p, sz) }
                 .Some(addr) => {
                     let kind = match vm.classes[cid].primitive_sig {
                         .Some(ps) => StorageKind.from_sig(ps)
@@ -583,7 +583,7 @@ pub fn interp_do_fe(
             let src = ex_pop(mut ex, f_idx).as_i64().cast_unsigned()
             let dst = ex_pop(mut ex, f_idx).as_i64().cast_unsigned()
             if len > 0u64 && src != 0u64 && dst != 0u64 {
-                port_guest_mem.GuestMemSys.move_bytes(dst, src, len)
+                guest_move_bytes(dst, src, len)
             }
         }
         0x18u8 => {
@@ -591,7 +591,7 @@ pub fn interp_do_fe(
             let val = (ex_pop(mut ex, f_idx).as_i32().cast_unsigned() & 0xFFu32).to_u8()
             let dst = ex_pop(mut ex, f_idx).as_i64().cast_unsigned()
             if len > 0u64 && dst != 0u64 {
-                port_guest_mem.GuestMemSys.fill(dst, val, len)
+                guest_fill_bytes(dst, val, len)
             }
         }
         0x1Au8 => {

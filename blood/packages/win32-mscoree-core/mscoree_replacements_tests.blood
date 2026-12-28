@@ -7,17 +7,17 @@
 /// `mscoree_replacements.blood` and `register_mscoree_replacements`.
 namespace win32_mscoree_core
 
-priv fn repl_test_wr_wide(mut st: MscoreeCoreState, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn repl_test_wr_wide(mut st: MscoreeCoreState, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     alloc_guest_wide_z(mut st, s) ?? 0u64
 }
 
-priv fn repl_test_wr_ansi(mut st: MscoreeCoreState, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn repl_test_wr_ansi(mut st: MscoreeCoreState, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(p) = heap_alloc_zero(mut st, s.len() + 1u64) else { return 0u64 }
     for i in 0u64..s.len() { let _ = guest_wr_u8(p + i, s.byte(i)) }
     p
 }
 
-priv fn repl_test_rd_wide(va: u64, cch: u32) -> str needs { port_guest_mem.GuestMemSys } {
+priv fn repl_test_rd_wide(va: u64, cch: u32) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if va == 0u64 || cch == 0u32 { return "" }
     let units: Vec<u16> = []
     for i in 0u64..cch.to_u64() {
@@ -78,7 +78,7 @@ test "mscoree replacement xml matcher and 15 dispatch entry points" {
     let dtd_xml = std.bytes.of_str(r#"<!DOCTYPE configuration><configuration/>"#)
     assert repl_config_xml_matches(dtd_xml.view_of(), inst).is_none()
 
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = try MscoreeCoreState.new() else { assert false; return }
         defer st.destroy()
         provide { MscoreeCoreHost.Unavailable } {

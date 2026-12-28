@@ -18,7 +18,7 @@ priv fn ft_to_u64(ft: FileTime) -> u64 {
 priv fn write_out_filetime(
     out: u64,
     ft: FileTime,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksExtHost, win32_rt_base.GuestIo } {
     if !writable_ptr(out, 8u64) { return E_POINTER }
     guest_wr_u32(out, ft.low)
     guest_wr_u32(out + 4u64, ft.high)
@@ -27,7 +27,7 @@ priv fn write_out_filetime(
 
 priv fn read_filetime_u64(
     addr: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MscorwksExtHost, win32_rt_base.GuestIo } {
     if !readable_ptr(addr, 8u64) { return .Err(E_POINTER) }
     let lo = guest_rd_u32(addr)
     let hi = guest_rd_u32(addr + 4u64)
@@ -301,7 +301,7 @@ priv fn dispatch_hist_asm(
     mut state: MscorwksExtState,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksExtHost, win32_rt_base.GuestIo } {
     match slot {
         0u64 => {
             if write_out_u64(a.r8, 0u64) != S_OK { return hr_ret(E_POINTER) }
@@ -370,7 +370,7 @@ priv fn dispatch_hist_reader(
     mut state: MscorwksExtState,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksExtHost, win32_rt_base.GuestIo } {
     match slot {
         0u64 => {
             if write_out_u64(a.r8, 0u64) != S_OK { return hr_ret(E_POINTER) }
@@ -482,7 +482,7 @@ priv fn fn_create_history_reader(
     mut state: MscorwksExtState,
     file_path_va: u64,
     pp_reader: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksExtHost, win32_rt_base.GuestIo } {
     if write_out_u64(pp_reader, 0u64) != S_OK { return E_POINTER }
     let path = match read_wide_required(file_path_va) {
         .Ok(p) => p
@@ -513,7 +513,7 @@ priv fn fn_create_history_reader(
 priv fn fn_lookup_history_assembly(
     mut state: MscorwksExtState,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksExtHost, win32_rt_base.GuestIo } {
     let pp_hist_asm = a.arg(6u64)
     if write_out_u64(pp_hist_asm, 0u64) != S_OK { return E_POINTER }
     let ft = match read_filetime_u64(a.rdx) {

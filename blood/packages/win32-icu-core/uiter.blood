@@ -51,7 +51,7 @@ priv fn uiter_cb_token(mode: u64, slot: u64) -> u64 {
     UITER_CB_BASE + (mode * 10u64 + slot) * DISPATCH_STRIDE
 }
 
-priv fn read_iter_state(p: u64) -> IterState needs { port_guest_mem.GuestMemSys } {
+priv fn read_iter_state(p: u64) -> IterState needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     IterState {
         context: guest_rd_u64(p) ?? 0u64
         length: guest_rd_i32(wrap_add64(p, 8u64)) ?? 0i32
@@ -63,7 +63,7 @@ priv fn read_iter_state(p: u64) -> IterState needs { port_guest_mem.GuestMemSys 
     }
 }
 
-priv fn write_iter_state(p: u64, it: IterState) needs { port_guest_mem.GuestMemSys } {
+priv fn write_iter_state(p: u64, it: IterState) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_wr_u64(p, it.context)
     guest_wr_i32(wrap_add64(p, 8u64), it.length)
     guest_wr_i32(wrap_add64(p, 12u64), it.start)
@@ -73,7 +73,7 @@ priv fn write_iter_state(p: u64, it: IterState) needs { port_guest_mem.GuestMemS
     guest_wr_u32(wrap_add64(p, 28u64), it.padding)
 }
 
-priv fn iter_utf8_next(s: u64, pos: i32, limit: i32) -> IterStep needs { port_guest_mem.GuestMemSys } {
+priv fn iter_utf8_next(s: u64, pos: i32, limit: i32) -> IterStep needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let lead = guest_rd_u8(wrap_add64(s, pos.to_u64())) ?? 0u8
     if lead < 0x80u8 {
         return IterStep { cp: lead.to_i32(), pos: pos + 1i32 }
@@ -87,7 +87,7 @@ priv fn iter_utf8_next(s: u64, pos: i32, limit: i32) -> IterStep needs { port_gu
     }
 }
 
-priv fn iter_utf8_prev(s: u64, pos: i32) -> IterStep needs { port_guest_mem.GuestMemSys } {
+priv fn iter_utf8_prev(s: u64, pos: i32) -> IterStep needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let last = guest_rd_u8(wrap_add64(s, (pos - 1i32).to_u64())) ?? 0u8
     if last < 0x80u8 {
         return IterStep { cp: last.to_i32(), pos: pos - 1i32 }
@@ -99,7 +99,7 @@ priv fn iter_utf8_prev(s: u64, pos: i32) -> IterStep needs { port_guest_mem.Gues
     }
 }
 
-priv fn iter_utf8_length(s: u64, at_in: i32, end: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn iter_utf8_length(s: u64, at_in: i32, end: i32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let at = at_in
     let length = 0i32
     while at < end {
@@ -118,7 +118,7 @@ priv fn valid_utf8_iter(it: IterState) -> bool {
             || (it.start >= 4i32 && it.reserved >= 0x10000i32 && it.reserved <= 0x10FFFFi32))
 }
 
-priv fn utf8_iter_index(mut it: IterState, origin: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn utf8_iter_index(mut it: IterState, origin: i32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !valid_utf8_iter(it) { return 0i32 }
     match origin {
         0i32 => return 0i32
@@ -139,7 +139,7 @@ priv fn utf8_iter_index(mut it: IterState, origin: i32) -> i32 needs { port_gues
     if origin == 1i32 { it.index } else { it.length }
 }
 
-priv fn utf8_iter_forward(mut it: IterState, moving: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn utf8_iter_forward(mut it: IterState, moving: bool) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !valid_utf8_iter(it) { return -1i32 }
     let was_pending = it.reserved != 0i32
     let unit = if was_pending {
@@ -170,7 +170,7 @@ priv fn utf8_iter_forward(mut it: IterState, moving: bool) -> i32 needs { port_g
     unit
 }
 
-priv fn utf8_iter_backward(mut it: IterState, moving: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn utf8_iter_backward(mut it: IterState, moving: bool) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !valid_utf8_iter(it) || it.start == 0i32 { return -1i32 }
     let unit = 0i32
     let begin = 0i32
@@ -201,7 +201,7 @@ priv fn utf8_iter_backward(mut it: IterState, moving: bool) -> i32 needs { port_
     unit
 }
 
-priv fn utf8_iter_move(mut it: IterState, delta_in: i32, origin: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn utf8_iter_move(mut it: IterState, delta_in: i32, origin: i32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !valid_utf8_iter(it) { return 0i32 }
     let has_target = false
     let target_raw = 0i32
@@ -282,7 +282,7 @@ priv fn utf8_iter_move(mut it: IterState, delta_in: i32, origin: i32) -> i32 nee
     if it.index < 0i32 { UITER_UNKNOWN_INDEX } else { it.index }
 }
 
-priv fn utf8_iter_restore(mut it: IterState, state: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn utf8_iter_restore(mut it: IterState, state: u32) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let offset = (state >> 1u32).cast_signed()
     let half = (state & 1u32) != 0u32
     if offset > it.limit || (half && offset < 4i32) { return false }
@@ -312,7 +312,7 @@ priv fn wide_iter_index(it: IterState, origin: i32) -> i32 {
     }
 }
 
-priv fn wide_iter_step(mut it: IterState, dir: i32, big_endian: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn wide_iter_step(mut it: IterState, dir: i32, big_endian: bool) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if it.context == 0u64 || it.start < 0i32 || it.index < it.start || it.index > it.limit {
         return -1i32
     }
@@ -330,7 +330,7 @@ priv fn wide_iter_step(mut it: IterState, dir: i32, big_endian: bool) -> i32 nee
 }
 
 /// Dispatch an internal `UCharIterator` callback (`slot_idx = (va - UITER_CB_BASE) / 16`).
-priv fn dispatch_uiter_cb(slot_idx: u64, a0: u64, a1: u64, a2: u64) -> DispatchResult needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn dispatch_uiter_cb(slot_idx: u64, a0: u64, a1: u64, a2: u64) -> DispatchResult needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let mode = slot_idx / 10u64
     let slot = slot_idx % 10u64
     if mode > 2u64 || slot == 7u64 { return ret_i32(-1i32) }
@@ -453,7 +453,7 @@ priv fn dispatch_uiter_cb(slot_idx: u64, a0: u64, a1: u64, a2: u64) -> DispatchR
     }
 }
 
-priv fn init_iterator(p: u64, s: u64, length: i32, mode: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn init_iterator(p: u64, s: u64, length: i32, mode: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if !text_span(p, 1u64, UITER_BYTES, true) { return }
     let valid = false
     let limit = 0i32
@@ -486,45 +486,45 @@ priv fn init_iterator(p: u64, s: u64, length: i32, mode: u64) needs { port_guest
     }
 }
 
-priv fn uiter_set_string_impl(iter: u64, s: u64, length: i32) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn uiter_set_string_impl(iter: u64, s: u64, length: i32) needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     init_iterator(iter, s, length, ITER_UTF16)
 }
 
-priv fn uiter_set_utf16be_impl(iter: u64, s: u64, length: i32) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn uiter_set_utf16be_impl(iter: u64, s: u64, length: i32) needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     init_iterator(iter, s, length, ITER_BIG_ENDIAN)
 }
 
-priv fn uiter_set_utf8_impl(iter: u64, s: u64, length: i32) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn uiter_set_utf8_impl(iter: u64, s: u64, length: i32) needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     init_iterator(iter, s, length, ITER_UTF8)
 }
 
-priv fn iterator_callback(iter: u64, slot: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn iterator_callback(iter: u64, slot: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if slot >= 10u64 || !text_span(iter, 1u64, UITER_BYTES, false) { return 0u64 }
     let addr = guest_rd_u64(wrap_add64(iter, 32u64 + slot * 8u64)) ?? 0u64
     if valid_callback(addr) { addr } else { 0u64 }
 }
 
-priv fn iterator_invoke(addr: u64, iter: u64, a1: u64, a2: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn iterator_invoke(addr: u64, iter: u64, a1: u64, a2: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if is_uiter_cb_va(addr) {
         return dispatch_uiter_cb((addr - UITER_CB_BASE) / DISPATCH_STRIDE, iter, a1, a2).rax
     }
     IcuCoreHost.call_guest(addr, iter, a1, a2, 0u64) ?? 0u64
 }
 
-priv fn iterator_call(iter: u64, slot: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn iterator_call(iter: u64, slot: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let addr = iterator_callback(iter, slot)
     if addr == 0u64 { return -1i32 }
     let value = low_i32(iterator_invoke(addr, iter, 0u64, 0u64))
     if value >= 0i32 && value <= 0xFFFFi32 { value } else { -1i32 }
 }
 
-priv fn uiter_get_state_impl(iter: u64) -> u32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn uiter_get_state_impl(iter: u64) -> u32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let addr = iterator_callback(iter, ITER_SLOT_GET_STATE)
     if addr == 0u64 { return UITER_NO_STATE }
     low_u32(iterator_invoke(addr, iter, 0u64, 0u64))
 }
 
-priv fn uiter_set_state_impl(iter: u64, state: u32, status: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn uiter_set_state_impl(iter: u64, state: u32, status: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if status == 0u64 || u_failure(read_err(status)) { return }
     if iter == 0u64 {
         write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
@@ -538,14 +538,14 @@ priv fn uiter_set_state_impl(iter: u64, state: u32, status: u64) needs { port_gu
     let _ = iterator_invoke(addr, iter, state.to_u64(), status)
 }
 
-priv fn iterator_move_by(iter: u64, delta: i32, origin: i32) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn iterator_move_by(iter: u64, delta: i32, origin: i32) needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let addr = iterator_callback(iter, ITER_SLOT_MOVE)
     if addr != 0u64 {
         let _ = iterator_invoke(addr, iter, delta.cast_unsigned().to_u64(), origin.cast_unsigned().to_u64())
     }
 }
 
-priv fn uiter_current32_impl(iter: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn uiter_current32_impl(iter: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let c = iterator_call(iter, ITER_SLOT_CURRENT)
     if c >= 0xD800i32 && c <= 0xDBFFi32 {
         iterator_move_by(iter, 1i32, 1i32)
@@ -566,7 +566,7 @@ priv fn uiter_current32_impl(iter: u64) -> i32 needs { port_guest_mem.GuestMemSy
     c
 }
 
-priv fn uiter_next32_impl(iter: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn uiter_next32_impl(iter: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let c = iterator_call(iter, ITER_SLOT_NEXT)
     if c >= 0xD800i32 && c <= 0xDBFFi32 {
         let trail = iterator_call(iter, ITER_SLOT_NEXT)
@@ -580,7 +580,7 @@ priv fn uiter_next32_impl(iter: u64) -> i32 needs { port_guest_mem.GuestMemSys, 
     c
 }
 
-priv fn uiter_previous32_impl(iter: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn uiter_previous32_impl(iter: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let c = iterator_call(iter, ITER_SLOT_PREVIOUS)
     if c >= 0xDC00i32 && c <= 0xDFFFi32 {
         let lead = iterator_call(iter, ITER_SLOT_PREVIOUS)
@@ -594,7 +594,7 @@ priv fn uiter_previous32_impl(iter: u64) -> i32 needs { port_guest_mem.GuestMemS
     c
 }
 
-priv fn iter_order_unit(iter: u64, unit: i32, prev: i32) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn iter_order_unit(iter: u64, unit: i32, prev: i32) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let paired_lead = unit >= 0xD800i32 && unit <= 0xDBFFi32 && {
         let next = iterator_call(iter, ITER_SLOT_CURRENT)
         next >= 0xDC00i32 && next <= 0xDFFFi32
@@ -603,7 +603,7 @@ priv fn iter_order_unit(iter: u64, unit: i32, prev: i32) -> i32 needs { port_gue
     if paired_lead || paired_trail { unit } else { unit - 0x2800i32 }
 }
 
-priv fn u_str_compare_iter_impl(a: u64, b: u64, cpo: i8) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn u_str_compare_iter_impl(a: u64, b: u64, cpo: i8) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if a == b { return 0i32 }
     iterator_move_by(a, 0i32, 0i32)
     iterator_move_by(b, 0i32, 0i32)

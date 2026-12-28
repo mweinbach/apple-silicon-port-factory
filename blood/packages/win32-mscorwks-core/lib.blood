@@ -219,7 +219,7 @@ pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.Gue
             if a.stack_args_va == 0u64 { return 0u64 }
             let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
             let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
-            guest_rd_u64(va) ?? 0u64
+            (try port_guest_mem.rd_u64(va)).ok() ?? 0u64
         }
     }
 }
@@ -410,7 +410,7 @@ pub fn MscorwksCoreState.is_destroyed(st: MscorwksCoreState) -> bool {
 /// Release owned `PROT_RW` vtable pages, `GuestHeap`, pinned `dfshim.dll`
 /// (via `MscorwksCoreHost`), zapper metadata dispensers, and all internal
 /// tables. Safe to call repeatedly.
-pub fn MscorwksCoreState.destroy_with_host(mut st: MscorwksCoreState) needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+pub fn MscorwksCoreState.destroy_with_host_io(mut st: MscorwksCoreState) needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if st.destroyed { return }
     let pinned_dfshim = std.mem.take(mut st.dfshim)
     if pinned_dfshim is .Some(p) {
@@ -468,6 +468,12 @@ pub fn MscorwksCoreState.destroy_with_host(mut st: MscorwksCoreState) needs { po
         st.vtbl_page_len = 0u64
     }
     let _ = (try st.heap.destroy()).is_ok()
+}
+
+pub fn MscorwksCoreState.destroy_with_host(mut st: MscorwksCoreState) needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        st.destroy_with_host_io()
+    }
 }
 
 /// Idempotent teardown using `MscorwksCoreHost.Unavailable`.

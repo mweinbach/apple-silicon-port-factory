@@ -23,7 +23,7 @@ priv fn wmi_call_slot(obj_va: u64, slot: u32, args: [u64]) -> i32 needs { Dotnet
     }
 }
 
-priv fn api_wmi_connect_server(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+priv fn api_wmi_connect_server(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     let pp_ns = a.arg(7u64)
     if pp_ns == 0u64 { return E_POINTER }
     guest_wr_null(pp_ns)
@@ -52,7 +52,7 @@ priv fn api_wmi_connect_server(a: Win64Args) -> i32 needs { port_guest_mem.Guest
     res
 }
 
-priv fn api_wmi_clone_enum(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+priv fn api_wmi_clone_enum(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     let pp_enum = a.rcx
     if pp_enum == 0u64 { return E_POINTER }
     guest_wr_null(pp_enum)
@@ -60,7 +60,7 @@ priv fn api_wmi_clone_enum(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemS
     wmi_call_slot(a.r9, 6u32, args)
 }
 
-priv fn api_wmi_enum_4(a: Win64Args, slot: u32) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+priv fn api_wmi_enum_4(a: Win64Args, slot: u32) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     let pp_enum = a.r9
     if pp_enum == 0u64 { return E_POINTER }
     guest_wr_null(pp_enum)
@@ -69,7 +69,7 @@ priv fn api_wmi_enum_4(a: Win64Args, slot: u32) -> i32 needs { port_guest_mem.Gu
     wmi_call_slot(cur_ns, slot, args)
 }
 
-priv fn api_wmi_exec_query(a: Win64Args, slot: u32) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+priv fn api_wmi_exec_query(a: Win64Args, slot: u32) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     let pp_enum = a.arg(4u64)
     if pp_enum == 0u64 { return E_POINTER }
     guest_wr_null(pp_enum)
@@ -89,7 +89,7 @@ priv fn api_wmi_write_single(
     ptr: u64,
     handle: u32,
     xmm3_bits: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return E_POINTER }
     let .Ok(scratch) = (try st.heap.alloc(0u32, 4u64)) else { return E_OUTOFMEMORY }
     let _ = guest_wr_u32(scratch, low_u32(xmm3_bits))
@@ -104,7 +104,7 @@ priv fn api_wmi_write_double(
     ptr: u64,
     handle: u32,
     xmm3_bits: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return E_POINTER }
     let .Ok(scratch) = (try st.heap.alloc(0u32, 8u64)) else { return E_OUTOFMEMORY }
     let _ = guest_wr_u64(scratch, xmm3_bits)
@@ -117,7 +117,7 @@ priv fn api_wmi_write_double(
 priv fn api_wmi_get_current_apartment_type(
     ptr: u64,
     apt_type_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     if apt_type_va == 0u64 { return E_POINTER }
     if ptr != 0u64 {
         let args: [u64; 3] = [apt_type_va, 0u64, 0u64]
@@ -135,7 +135,7 @@ priv fn api_wmi_get_error_info() -> u64 needs { DotnetAuxHost } {
     }
 }
 
-priv fn api_wmi_set_security(need_reset_va: u64, p_handle_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn api_wmi_set_security(need_reset_va: u64, p_handle_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if need_reset_va != 0u64 { let _ = guest_wr_i32(need_reset_va, WIN32_FALSE) }
     guest_wr_null(p_handle_va)
     S_OK
@@ -144,7 +144,7 @@ priv fn api_wmi_set_security(need_reset_va: u64, p_handle_va: u64) -> i32 needs 
 priv fn api_wmi_get_demultiplexed_stub(
     obj: u64,
     pp_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     guest_wr_null(pp_out)
     if pp_out == 0u64 { return E_POINTER }
     if obj == 0u64 { return E_INVALIDARG }
@@ -159,7 +159,7 @@ priv fn dispatch_wminet_utils(
     mut st: DotnetAuxState,
     off: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     let empty: [u64; 0] = []
     let hr = match off {
         0u32 => { // BeginEnumeration

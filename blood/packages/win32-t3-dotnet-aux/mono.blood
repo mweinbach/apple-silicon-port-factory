@@ -20,22 +20,22 @@ pub fn mono_unity_vprintf_func(st: DotnetAuxState) -> u64 {
     st.mono_unity_vprintf
 }
 
-priv fn api_mono_set_dirs(asm_dir_va: u64, cfg_dir_va: u64) needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+priv fn api_mono_set_dirs(asm_dir_va: u64, cfg_dir_va: u64) needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     DotnetAuxHost.mono_set_dirs(
         read_ansi_z_opt(asm_dir_va, MAX_MONO_STR),
         read_ansi_z_opt(cfg_dir_va, MAX_MONO_STR),
     )
 }
 
-priv fn api_mono_set_assemblies_path(path_va: u64) needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+priv fn api_mono_set_assemblies_path(path_va: u64) needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     DotnetAuxHost.mono_set_assemblies_path(read_ansi_z_opt(path_va, MAX_MONO_STR))
 }
 
-priv fn api_mono_config_parse(filename_va: u64) needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+priv fn api_mono_config_parse(filename_va: u64) needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     DotnetAuxHost.mono_config_parse(read_ansi_z_opt(filename_va, MAX_MONO_STR))
 }
 
-priv fn api_mono_jit_init(domain_name_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+priv fn api_mono_jit_init(domain_name_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     let name = read_ansi_z_opt(domain_name_va, MAX_MONO_STR) ?? "RootDomain"
     DotnetAuxHost.mono_jit_init(name)
 }
@@ -43,7 +43,7 @@ priv fn api_mono_jit_init(domain_name_va: u64) -> u64 needs { port_guest_mem.Gue
 priv fn api_mono_jit_init_version(
     domain_name_va: u64,
     ver_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     let name = read_ansi_z_opt(domain_name_va, MAX_MONO_STR) ?? "RootDomain"
     DotnetAuxHost.mono_jit_init_version(name, read_ansi_z_opt(ver_va, MAX_MONO_STR))
 }
@@ -59,7 +59,7 @@ priv fn api_mono_jit_exec(
     assembly: u64,
     argc: i32,
     argv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     let args: Vec<str> = []
     if argc > 0i32 && argv_va != 0u64 {
         let cnt = min_u64(argc.cast_unsigned().to_u64(), MAX_MONO_ARGS)
@@ -87,13 +87,13 @@ priv fn api_mono_thread_detach(thread: u64) needs { DotnetAuxHost } {
 priv fn api_mono_domain_assembly_open(
     domain: u64,
     name_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     if domain == 0u64 { return 0u64 }
     let .Some(name) = read_ansi_z_opt(name_va, MAX_MONO_STR) else { return 0u64 }
     DotnetAuxHost.mono_domain_assembly_open(domain, name)
 }
 
-priv fn write_mono_status(status_va: u64, code: i32) needs { port_guest_mem.GuestMemSys } {
+priv fn write_mono_status(status_va: u64, code: i32) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if status_va != 0u64 {
         let _ = guest_wr_i32(status_va, code)
     }
@@ -102,7 +102,7 @@ priv fn write_mono_status(status_va: u64, code: i32) needs { port_guest_mem.Gues
 priv fn api_mono_assembly_open(
     filename_va: u64,
     status_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     let .Some(fname) = read_ansi_z_opt(filename_va, MAX_MONO_STR) else {
         write_mono_status(status_va, MONO_IMAGE_ERROR_ERRNO)
         return 0u64
@@ -129,7 +129,7 @@ priv fn api_mono_image_open_from_data_full(
     need_copy: i32,
     status_va: u64,
     refonly: i32,
-) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     if data_va == 0u64 || data_len == 0u32 {
         write_mono_status(status_va, MONO_IMAGE_IMAGE_INVALID)
         return 0u64
@@ -164,7 +164,7 @@ priv fn api_mono_assembly_load_from_full(
     fname_va: u64,
     status_va: u64,
     refonly: i32,
-) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     let fname = read_ansi_z_opt(fname_va, MAX_MONO_STR)
     match DotnetAuxHost.mono_assembly_load_from(image, fname, refonly != 0i32) {
         .Ok { handle, status } => {
@@ -194,7 +194,7 @@ priv fn api_mono_class_from_name(
     image: u64,
     ns_va: u64,
     name_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     let ns = read_ansi_z_opt(ns_va, MAX_MONO_STR) ?? ""
     let .Some(name) = read_ansi_z_opt(name_va, MAX_MONO_STR) else { return 0u64 }
     DotnetAuxHost.mono_class_from_name(image, ns, name)
@@ -204,7 +204,7 @@ priv fn api_mono_class_get_method_from_name(
     klass: u64,
     name_va: u64,
     param_count: i32,
-) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     let .Some(name) = read_ansi_z_opt(name_va, MAX_MONO_STR) else { return 0u64 }
     DotnetAuxHost.mono_class_get_method_from_name(klass, name, param_count)
 }
@@ -212,7 +212,7 @@ priv fn api_mono_class_get_method_from_name(
 priv fn api_mono_class_get_field_from_name(
     klass: u64,
     name_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     let .Some(name) = read_ansi_z_opt(name_va, MAX_MONO_STR) else { return 0u64 }
     DotnetAuxHost.mono_class_get_field_from_name(klass, name)
 }
@@ -220,12 +220,12 @@ priv fn api_mono_class_get_field_from_name(
 priv fn api_mono_class_get_property_from_name(
     klass: u64,
     name_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     let .Some(name) = read_ansi_z_opt(name_va, MAX_MONO_STR) else { return 0u64 }
     DotnetAuxHost.mono_class_get_property_from_name(klass, name)
 }
 
-priv fn api_mono_iter_methods(klass: u64, iter_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+priv fn api_mono_iter_methods(klass: u64, iter_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     if iter_va == 0u64 { return 0u64 }
     let cur = guest_rd_u64(iter_va) ?? 0u64
     match DotnetAuxHost.mono_class_get_methods(klass, cur) {
@@ -237,7 +237,7 @@ priv fn api_mono_iter_methods(klass: u64, iter_va: u64) -> u64 needs { port_gues
     }
 }
 
-priv fn api_mono_iter_fields(klass: u64, iter_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+priv fn api_mono_iter_fields(klass: u64, iter_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     if iter_va == 0u64 { return 0u64 }
     let cur = guest_rd_u64(iter_va) ?? 0u64
     match DotnetAuxHost.mono_class_get_fields(klass, cur) {
@@ -249,7 +249,7 @@ priv fn api_mono_iter_fields(klass: u64, iter_va: u64) -> u64 needs { port_guest
     }
 }
 
-priv fn api_mono_iter_properties(klass: u64, iter_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+priv fn api_mono_iter_properties(klass: u64, iter_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     if iter_va == 0u64 { return 0u64 }
     let cur = guest_rd_u64(iter_va) ?? 0u64
     match DotnetAuxHost.mono_class_get_properties(klass, cur) {
@@ -264,7 +264,7 @@ priv fn api_mono_iter_properties(klass: u64, iter_va: u64) -> u64 needs { port_g
 priv fn api_mono_method_desc_new(
     name_va: u64,
     include_ns: i32,
-) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     let .Some(spec) = read_ansi_z_opt(name_va, MAX_MONO_STR) else { return 0u64 }
     DotnetAuxHost.mono_method_desc_new(spec, include_ns != 0i32)
 }
@@ -278,7 +278,7 @@ priv fn api_mono_runtime_invoke(
     obj: u64,
     params_va: u64,
     exc_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     guest_wr_null(exc_va)
     match DotnetAuxHost.mono_runtime_invoke(method, obj, params_va) {
         .Ok { ret, exc } => {
@@ -292,7 +292,7 @@ priv fn api_mono_runtime_invoke(
 priv fn api_mono_add_internal_call(
     name_va: u64,
     method_va: u64,
-) needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     if read_ansi_z_opt(name_va, MAX_MONO_STR) is .Some(n) {
         DotnetAuxHost.mono_add_internal_call(n, method_va)
     }
@@ -301,7 +301,7 @@ priv fn api_mono_add_internal_call(
 priv fn api_mono_string_new(
     domain: u64,
     text_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     let .Some(s) = read_ansi_z_opt(text_va, MAX_MONO_STR) else { return 0u64 }
     DotnetAuxHost.mono_string_new(domain, s)
 }
@@ -310,7 +310,7 @@ priv fn api_mono_string_new_len(
     domain: u64,
     text_va: u64,
     length: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     if text_va == 0u64 { return 0u64 }
     let n = length.to_u64()
     if n == 0u64 { return DotnetAuxHost.mono_string_new(domain, "") }
@@ -323,7 +323,7 @@ priv fn api_mono_string_new_utf16(
     domain: u64,
     text_va: u64,
     len: i32,
-) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     if text_va == 0u64 || len < 0i32 { return 0u64 }
     let n = len.cast_unsigned().to_u64()
     let .Some(bytes) = checked_mul64(n, 2u64) else { return 0u64 }
@@ -338,7 +338,7 @@ priv fn api_mono_string_new_utf16(
 priv fn api_mono_string_to_utf8(
     mut st: DotnetAuxState,
     string_obj: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost, win32_rt_base.GuestIo } {
     if string_obj == 0u64 { return 0u64 }
     match DotnetAuxHost.mono_string_to_utf8(string_obj) {
         .Ptr(va) => va

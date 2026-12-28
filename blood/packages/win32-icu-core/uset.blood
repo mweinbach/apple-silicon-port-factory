@@ -299,7 +299,7 @@ priv fn uset_change_text(
     length: i32,
     individual: bool,
     op: u8,
-) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+) needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let .Ok(units) = checked_wide_input(text, length) else { return }
     if !individual {
         if single_set_point(units) is .Some(cp) {
@@ -348,7 +348,7 @@ priv fn uset_contains_range_impl(st: IcuCoreState, set: u64, start: i32, end: i3
     if st.usets.get_view(set) is .Some(e) { bool_i8(bounds_contains_range(e.bounds, start, end)) } else { 0i8 }
 }
 
-priv fn uset_contains_string_impl(st: IcuCoreState, set: u64, text: u64, length: i32) -> i8 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn uset_contains_string_impl(st: IcuCoreState, set: u64, text: u64, length: i32) -> i8 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let .Ok(units) = checked_wide_input(text, length) else { return 0i8 }
     let .Some(e) = st.usets.get_view(set) else { return 0i8 }
     if single_set_point(units) is .Some(cp) {
@@ -426,19 +426,19 @@ priv fn span_set_wide(bounds: [i32], strings: Vec<Vec<u16>>, units: [u16], condi
     if backwards { n - i } else { i }
 }
 
-priv fn uset_contains_all_code_points(st: IcuCoreState, set: u64, text: u64, length: i32) -> i8 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn uset_contains_all_code_points(st: IcuCoreState, set: u64, text: u64, length: i32) -> i8 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let .Ok(units) = checked_wide_input(text, length) else { return 0i8 }
     let .Some(e) = st.usets.get_view(set) else { return 0i8 }
     bool_i8(span_set_wide(e.bounds, e.strings, units, 1i32, false) == units.len())
 }
 
-priv fn uset_span_wide_impl(st: IcuCoreState, set: u64, text: u64, length: i32, condition: i32, backwards: bool) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn uset_span_wide_impl(st: IcuCoreState, set: u64, text: u64, length: i32, condition: i32, backwards: bool) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let .Ok(units) = checked_wide_input(text, length) else { return 0i32 }
     let .Some(e) = st.usets.get_view(set) else { return 0i32 }
     span_set_wide(e.bounds, e.strings, units, condition, backwards).to_i32()
 }
 
-priv fn uset_span_utf8_impl(st: IcuCoreState, set: u64, text: u64, length: i32, condition: i32, backwards: bool) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn uset_span_utf8_impl(st: IcuCoreState, set: u64, text: u64, length: i32, condition: i32, backwards: bool) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if text == 0u64 || length < -1i32 { return 0i32 }
     let .Ok(bytes) = checked_bytes_input(text, length) else { return 0i32 }
     let .Some(e) = st.usets.get_view(set) else { return 0i32 }
@@ -613,7 +613,7 @@ priv fn uset_get_item_impl(
     string: u64,
     cap: i32,
     status: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0i32 }
     let .Some(e) = st.usets.get_view(set) else {
@@ -659,7 +659,7 @@ priv fn uset_get_item_impl(
     n
 }
 
-priv fn uset_serialize_impl(st: IcuCoreState, set: u64, dest: u64, capacity: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn uset_serialize_impl(st: IcuCoreState, set: u64, dest: u64, capacity: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if status == 0u64 || u_failure(read_err(status)) { return 0i32 }
     let .Some(e) = st.usets.get_view(set) else {
         write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
@@ -707,7 +707,7 @@ priv fn uset_serialize_impl(st: IcuCoreState, set: u64, dest: u64, capacity: i32
 // Host-backed `USet` pattern, property, and closure APIs
 // ---------------------------------------------------------------------------
 
-priv fn u_get_binary_property_set(mut st: IcuCoreState, which: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn u_get_binary_property_set(mut st: IcuCoreState, which: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0u64 }
     if which < 0i32 || which >= 0x1000i32 {
@@ -733,7 +733,7 @@ priv fn u_get_binary_property_set(mut st: IcuCoreState, which: i32, status: u64)
     register_uset(mut st, r.bounds, move strs, true, true, which)
 }
 
-priv fn uset_resembles_pattern(text: u64, length: i32, pos_in: i32) -> i8 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn uset_resembles_pattern(text: u64, length: i32, pos_in: i32) -> i8 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if text == 0u64 || pos_in < 0i32 || length < -1i32 { return 0i8 }
     let pos = pos_in.to_u64()
     let n = if length < 0i32 {
@@ -759,7 +759,7 @@ priv fn uset_open_pattern_options(
     length: i32,
     options: u32,
     status: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0u64 }
     let units = match checked_wide_input(pattern, length) {
@@ -802,7 +802,7 @@ priv fn uset_apply_pattern(
     length: i32,
     options: u32,
     status: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0i32 }
     let .Some(e) = st.usets.remove(set) else {
@@ -844,7 +844,7 @@ priv fn uset_apply_pattern(
     r.consumed
 }
 
-priv fn uset_apply_int_property_value(mut st: IcuCoreState, set: u64, prop: i32, val: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn uset_apply_int_property_value(mut st: IcuCoreState, set: u64, prop: i32, val: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return }
     let .Some(e) = st.usets.remove(set) else {
@@ -882,7 +882,7 @@ priv fn uset_apply_property_alias(
     val_va: u64,
     val_len: i32,
     status: u64,
-) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+) needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return }
     let .Some(e) = st.usets.remove(set) else {
@@ -954,7 +954,7 @@ priv fn uset_to_pattern(
     capacity: i32,
     escape: i8,
     status: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0i32 }
     if !IcuCoreHost.has_symbol("uset_toPattern") {
@@ -983,13 +983,13 @@ priv fn uset_to_pattern(
 // `USerializedSet` (32 bytes: array@0, bmp_length@8, length@12, static_array@16)
 // ---------------------------------------------------------------------------
 
-priv fn set_serialized_header(set: u64, array: u64, bmp: i32, length: i32) needs { port_guest_mem.GuestMemSys } {
+priv fn set_serialized_header(set: u64, array: u64, bmp: i32, length: i32) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if array != 0u64 { guest_wr_u64(set, array) }
     guest_wr_i32(wrap_add64(set, 8u64), bmp)
     guest_wr_i32(wrap_add64(set, 12u64), length)
 }
 
-priv fn uset_get_serialized_set(set: u64, src: u64, src_length: i32) -> i8 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn uset_get_serialized_set(set: u64, src: u64, src_length: i32) -> i8 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if !text_span(set, 1u64, SERIALIZED_SET_BYTES, true) { return 0i8 }
     if src_length > 0i32 && text_span(src, src_length.to_u64(), 2u64, false) {
         let hdr = guest_rd_u16(src) ?? 0u16
@@ -1007,7 +1007,7 @@ priv fn uset_get_serialized_set(set: u64, src: u64, src_length: i32) -> i8 needs
     0i8
 }
 
-priv fn uset_set_serialized_to_one(set: u64, c: i32) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn uset_set_serialized_to_one(set: u64, c: i32) needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if !text_span(set, 1u64, SERIALIZED_SET_BYTES, true) || c < 0i32 || c > 0x10FFFFi32 { return }
     let array = wrap_add64(set, 16u64)
     let length = 0i32
@@ -1038,7 +1038,7 @@ priv struct SerBounds {
     count: u64 = 0u64
 }
 
-priv fn ser_bounds_from_guest(set: u64) -> SerBounds needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn ser_bounds_from_guest(set: u64) -> SerBounds needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if !text_span(set, 1u64, SERIALIZED_SET_BYTES, false) { return SerBounds {} }
     let len = guest_rd_i32(wrap_add64(set, 12u64)) ?? 0i32
     let bmp = guest_rd_i32(wrap_add64(set, 8u64)) ?? 0i32
@@ -1050,7 +1050,7 @@ priv fn ser_bounds_from_guest(set: u64) -> SerBounds needs { port_guest_mem.Gues
     SerBounds { ok: true, array, bmp: bmp.to_u64(), count: ((len + bmp) / 2i32).to_u64() }
 }
 
-priv fn ser_bounds_at(sb: SerBounds, i: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn ser_bounds_at(sb: SerBounds, i: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if i >= sb.count { return 0x110000u32 }
     if i < sb.bmp { return (guest_rd_u16(wrap_add64(sb.array, i * 2u64)) ?? 0u16).to_u32() }
     let p = wrap_add64(sb.array, (2u64 * i - sb.bmp) * 2u64)
@@ -1059,7 +1059,7 @@ priv fn ser_bounds_at(sb: SerBounds, i: u64) -> u32 needs { port_guest_mem.Guest
     (hi << 16u32) | lo
 }
 
-priv fn uset_serialized_contains(set: u64, c: i32) -> i8 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn uset_serialized_contains(set: u64, c: i32) -> i8 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if c < 0i32 || c > 0x10FFFFi32 { return 0i8 }
     let sb = ser_bounds_from_guest(set)
     if !sb.ok { return 0i8 }
@@ -1073,13 +1073,13 @@ priv fn uset_serialized_contains(set: u64, c: i32) -> i8 needs { port_guest_mem.
     bool_i8((lo & 1u64) != 0u64)
 }
 
-priv fn uset_get_serialized_range_count(set: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn uset_get_serialized_range_count(set: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     let sb = ser_bounds_from_guest(set)
     if !sb.ok { return 0i32 }
     ((sb.count + 1u64) / 2u64).to_i32()
 }
 
-priv fn uset_get_serialized_range(set: u64, index: i32, start: u64, end: u64) -> i8 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+priv fn uset_get_serialized_range(set: u64, index: i32, start: u64, end: u64) -> i8 needs { port_guest_mem.GuestMemSys, IcuCoreHost, win32_rt_base.GuestIo } {
     if index < 0i32 || !text_span(start, 1u64, 4u64, true) || !text_span(end, 1u64, 4u64, true) { return 0i8 }
     let sb = ser_bounds_from_guest(set)
     if !sb.ok { return 0i8 }

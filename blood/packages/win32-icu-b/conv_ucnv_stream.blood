@@ -19,7 +19,7 @@ priv fn ucnv_get_next_uchar(
     source: u64,
     source_limit: u64,
     status: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return 0xFFFFi32 }
     if !acquire_conv_lease(mut state, cnv) {
@@ -87,7 +87,7 @@ priv fn ucnv_stream(
     src_w: u64,
     dst_w: u64,
     sym: str,
-) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return }
     if !acquire_conv_lease(mut state, cnv) {
@@ -206,7 +206,7 @@ priv fn ucnv_from_unicode(
     offsets: u64,
     flush: i8,
     status: u64,
-) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     ucnv_stream(mut state, cnv, target, target_limit, source, source_limit, offsets, flush, status, 2u64, 1u64, "ucnv_fromUnicode")
 }
 
@@ -220,7 +220,7 @@ priv fn ucnv_to_unicode(
     offsets: u64,
     flush: i8,
     status: u64,
-) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     ucnv_stream(mut state, cnv, target, target_limit, source, source_limit, offsets, flush, status, 1u64, 2u64, "ucnv_toUnicode")
 }
 
@@ -239,7 +239,7 @@ priv fn ucnv_convert_ex(
     raw_reset: u64,
     raw_flush: u64,
     status: u64,
-) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return }
     if !acquire_conv_lease(mut state, target_cnv) {
@@ -436,7 +436,7 @@ priv fn ucnv_get_callback_common(
     address: u64,
     context: u64,
     is_from: bool,
-) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let .Ok(leased) = acquire_cb_lease(mut state, cnv) else { return }
     if check_opt_out(address, 8u64) && check_opt_out(context, 8u64) {
         if query_conv_action(state, cnv, is_from) is .Ok((addr, ctx)) {
@@ -447,11 +447,11 @@ priv fn ucnv_get_callback_common(
     release_conv_lease(mut state, cnv, leased)
 }
 
-priv fn ucnv_get_to_u_callback(mut state: IcuBState, cnv: u64, address: u64, context: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ucnv_get_to_u_callback(mut state: IcuBState, cnv: u64, address: u64, context: u64) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     ucnv_get_callback_common(mut state, cnv, address, context, false)
 }
 
-priv fn ucnv_get_from_u_callback(mut state: IcuBState, cnv: u64, address: u64, context: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ucnv_get_from_u_callback(mut state: IcuBState, cnv: u64, address: u64, context: u64) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     ucnv_get_callback_common(mut state, cnv, address, context, true)
 }
 
@@ -464,7 +464,7 @@ priv fn ucnv_set_callback_common(
     old_context: u64,
     status: u64,
     is_from: bool,
-) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return }
     let leased = match acquire_cb_lease(mut state, cnv) {
@@ -527,7 +527,7 @@ priv fn ucnv_set_to_u_callback(
     old_address: u64,
     old_context: u64,
     status: u64,
-) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     ucnv_set_callback_common(mut state, cnv, address, context, old_address, old_context, status, false)
 }
 
@@ -539,7 +539,7 @@ priv fn ucnv_set_from_u_callback(
     old_address: u64,
     old_context: u64,
     status: u64,
-) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     ucnv_set_callback_common(mut state, cnv, address, context, old_address, old_context, status, true)
 }
 
@@ -562,7 +562,7 @@ priv fn cb_frame_begin(
     mut state: IcuBState,
     args: u64,
     dst_w: u64,
-) -> Result<CbFrame, i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+) -> Result<CbFrame, i32> needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     if !text_span(args, UCNV_ARGS_SIZE, 1u64, true) { return .Err(U_ILLEGAL_ARGUMENT_ERROR) }
     if rd_u16(args).to_u64() < UCNV_ARGS_SIZE { return .Err(U_ILLEGAL_ARGUMENT_ERROR) }
     let cnv = rd_u64(args + 8u64)
@@ -622,7 +622,7 @@ priv fn cb_frame_begin(
     })
 }
 
-priv fn cb_frame_end(mut state: IcuBState, f: CbFrame, commit: bool) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn cb_frame_end(mut state: IcuBState, f: CbFrame, commit: bool) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let cur_tgt = rd_u64(f.local_va + 32u64)
     let cur_off = rd_u64(f.local_va + 48u64)
     heap_free_ptr(mut state, f.local_va)
@@ -682,7 +682,7 @@ priv fn call_builtin_cb(
     point: i32,
     reason: i32,
     in_err: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let sym = builtin_cb_sym(action, is_from)
     let a: [u64; 13] = [0u64; 13]
     a[0] = ctx_va
@@ -712,7 +712,7 @@ priv fn ucnv_builtin_action(
     point: i32,
     reason: i32,
     status: u64,
-) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     // Incoming `status` IS the callback's trigger reason; do NOT return early on failure.
     if !text_span(status, 4u64, 1u64, true) { return }
     let err = read_err(status)
@@ -829,39 +829,39 @@ priv fn ucnv_builtin_action(
     })
 }
 
-priv fn ucnv_to_u_callback_stop(mut state: IcuBState, ctx: u64, args: u64, code: u64, len: i32, reason: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ucnv_to_u_callback_stop(mut state: IcuBState, ctx: u64, args: u64, code: u64, len: i32, reason: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     ucnv_builtin_action(mut state, ACT_STOP, false, ctx, args, code, len, 0i32, reason, status)
 }
 
-priv fn ucnv_to_u_callback_skip(mut state: IcuBState, ctx: u64, args: u64, code: u64, len: i32, reason: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ucnv_to_u_callback_skip(mut state: IcuBState, ctx: u64, args: u64, code: u64, len: i32, reason: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     ucnv_builtin_action(mut state, ACT_SKIP, false, ctx, args, code, len, 0i32, reason, status)
 }
 
-priv fn ucnv_to_u_callback_substitute(mut state: IcuBState, ctx: u64, args: u64, code: u64, len: i32, reason: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ucnv_to_u_callback_substitute(mut state: IcuBState, ctx: u64, args: u64, code: u64, len: i32, reason: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     ucnv_builtin_action(mut state, ACT_SUB, false, ctx, args, code, len, 0i32, reason, status)
 }
 
-priv fn ucnv_to_u_callback_escape(mut state: IcuBState, ctx: u64, args: u64, code: u64, len: i32, reason: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ucnv_to_u_callback_escape(mut state: IcuBState, ctx: u64, args: u64, code: u64, len: i32, reason: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     ucnv_builtin_action(mut state, ACT_ESCAPE, false, ctx, args, code, len, 0i32, reason, status)
 }
 
-priv fn ucnv_from_u_callback_stop(mut state: IcuBState, ctx: u64, args: u64, code: u64, len: i32, point: i32, reason: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ucnv_from_u_callback_stop(mut state: IcuBState, ctx: u64, args: u64, code: u64, len: i32, point: i32, reason: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     ucnv_builtin_action(mut state, ACT_STOP, true, ctx, args, code, len, point, reason, status)
 }
 
-priv fn ucnv_from_u_callback_skip(mut state: IcuBState, ctx: u64, args: u64, code: u64, len: i32, point: i32, reason: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ucnv_from_u_callback_skip(mut state: IcuBState, ctx: u64, args: u64, code: u64, len: i32, point: i32, reason: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     ucnv_builtin_action(mut state, ACT_SKIP, true, ctx, args, code, len, point, reason, status)
 }
 
-priv fn ucnv_from_u_callback_substitute(mut state: IcuBState, ctx: u64, args: u64, code: u64, len: i32, point: i32, reason: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ucnv_from_u_callback_substitute(mut state: IcuBState, ctx: u64, args: u64, code: u64, len: i32, point: i32, reason: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     ucnv_builtin_action(mut state, ACT_SUB, true, ctx, args, code, len, point, reason, status)
 }
 
-priv fn ucnv_from_u_callback_escape(mut state: IcuBState, ctx: u64, args: u64, code: u64, len: i32, point: i32, reason: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ucnv_from_u_callback_escape(mut state: IcuBState, ctx: u64, args: u64, code: u64, len: i32, point: i32, reason: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     ucnv_builtin_action(mut state, ACT_ESCAPE, true, ctx, args, code, len, point, reason, status)
 }
 
-priv fn ucnv_cb_write_sub(mut state: IcuBState, args: u64, offset: i32, status: u64, dst_w: u64, sym: str) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ucnv_cb_write_sub(mut state: IcuBState, args: u64, offset: i32, status: u64, dst_w: u64, sym: str) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return }
     let frame = match cb_frame_begin(mut state, args, dst_w) {
@@ -882,15 +882,15 @@ priv fn ucnv_cb_write_sub(mut state: IcuBState, args: u64, offset: i32, status: 
     })
 }
 
-priv fn ucnv_cb_to_u_write_sub(mut state: IcuBState, args: u64, offset: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ucnv_cb_to_u_write_sub(mut state: IcuBState, args: u64, offset: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     ucnv_cb_write_sub(mut state, args, offset, status, 2u64, "ucnv_cbToUWriteSub")
 }
 
-priv fn ucnv_cb_from_u_write_sub(mut state: IcuBState, args: u64, offset: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ucnv_cb_from_u_write_sub(mut state: IcuBState, args: u64, offset: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     ucnv_cb_write_sub(mut state, args, offset, status, 1u64, "ucnv_cbFromUWriteSub")
 }
 
-priv fn ucnv_cb_to_u_write_uchars(mut state: IcuBState, args: u64, source: u64, length: i32, offset: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ucnv_cb_to_u_write_uchars(mut state: IcuBState, args: u64, source: u64, length: i32, offset: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return }
     let frame = match cb_frame_begin(mut state, args, 2u64) {
@@ -937,7 +937,7 @@ priv fn ucnv_cb_to_u_write_uchars(mut state: IcuBState, args: u64, source: u64, 
     })
 }
 
-priv fn ucnv_cb_from_u_write_bytes(mut state: IcuBState, args: u64, source: u64, length: i32, offset: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ucnv_cb_from_u_write_bytes(mut state: IcuBState, args: u64, source: u64, length: i32, offset: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return }
     let frame = match cb_frame_begin(mut state, args, 1u64) {
@@ -975,7 +975,7 @@ priv fn ucnv_cb_from_u_write_bytes(mut state: IcuBState, args: u64, source: u64,
     })
 }
 
-priv fn ucnv_cb_from_u_write_uchars(mut state: IcuBState, args: u64, source: u64, source_limit: u64, offset: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+priv fn ucnv_cb_from_u_write_uchars(mut state: IcuBState, args: u64, source: u64, source_limit: u64, offset: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost, win32_rt_base.GuestIo } {
     let err = read_err(status)
     if status == 0u64 || u_failure(err) { return }
     let frame = match cb_frame_begin(mut state, args, 1u64) {

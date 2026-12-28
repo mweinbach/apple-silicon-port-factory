@@ -107,7 +107,7 @@ priv fn axl_is_safe_literal(value: str) -> bool {
     true
 }
 
-priv fn axl_optional_wide(ptr: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+priv fn axl_optional_wide(ptr: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return .Ok("") }
     let value = match read_guest_wide_strict(ptr, 4096u64) {
         .Ok(s) => move s
@@ -173,7 +173,7 @@ pub fn op_cert_create_authenticode_license(
     hash: u64,
     flags: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if flags != 0u32 || signer == 0u64 || manifest == 0u64 || hash == 0u64 || out_va == 0u64 {
         return E_INVALIDARG
     }
@@ -253,7 +253,7 @@ priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
     out.push(((v >> 24u32) & 0xFFu32).to_u8())
 }
 
-priv fn read_crypt_blob(blob_va: u64, max_len: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+priv fn read_crypt_blob(blob_va: u64, max_len: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     let .Some(hdr) = read_guest_bytes_checked(blob_va, 16u64) else { return .Err(E_INVALIDARG) }
     let len = (rd_slice_u32_le(hdr.view_of(), 0u64) ?? 0u32).to_u64()
     let pb = rd_slice_u64_le(hdr.view_of(), 8u64) ?? 0u64
@@ -303,7 +303,7 @@ pub fn op_axl_public_key_blob_to_token(
     mut st: MscorwksCoreState,
     blob_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if !writable_out_ptr(st, out_va) { return E_INVALIDARG }
     let _ = guest_wr_u64(out_va, 0u64)
     let capi = match read_crypt_blob(blob_va, MAX_STRONG_KEY_BYTES - 12u64) {
@@ -330,7 +330,7 @@ pub fn op_axl_rsa_key_value_to_token(
     mod_va: u64,
     exp_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if !writable_out_ptr(st, out_va) { return E_INVALIDARG }
     let _ = guest_wr_u64(out_va, 0u64)
     let mod_b64 = match read_crypt_blob(mod_va, MAX_B64_BYTES) {
@@ -405,7 +405,7 @@ pub fn op_axl_rsa_key_value_to_token(
 pub fn op_cert_free_authenticode_signer_info(
     mut st: MscorwksCoreState,
     info_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if info_va == 0u64 { return S_OK }
     if !writable_guest(st, info_va, AXL_SIGNER_INFO_SIZE) { return E_POINTER }
     let cb_size = (guest_rd_u32(info_va) ?? 0u32).to_u64()
@@ -430,7 +430,7 @@ pub fn op_cert_free_authenticode_signer_info(
 pub fn op_cert_free_authenticode_timestamper_info(
     st: MscorwksCoreState,
     info_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if info_va == 0u64 { return S_OK }
     if !writable_guest(st, info_va, AXL_TIMESTAMPER_INFO_SIZE) { return E_POINTER }
     let cb_size = (guest_rd_u32(info_va) ?? 0u32).to_u64()
@@ -447,7 +447,7 @@ pub fn op_cert_free_authenticode_timestamper_info(
 // `GetPrivateContextsPerfCounters` (`mscoree/contexts369.rs` workstation entry)
 // ---------------------------------------------------------------------------
 
-pub fn adjust_live_contexts(mut st: MscorwksCoreState, delta: i32) needs { port_guest_mem.GuestMemSys } {
+pub fn adjust_live_contexts(mut st: MscorwksCoreState, delta: i32) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if delta == 0i32 || st.destroyed { return }
     if st.perf_block_va != 0u64 {
         let cur = guest_rd_u32(st.perf_block_va + PERF_CONTEXTS_COUNT_OFF) ?? 0u32
@@ -460,7 +460,7 @@ pub fn adjust_live_contexts(mut st: MscorwksCoreState, delta: i32) needs { port_
 
 pub fn op_get_private_contexts_perf_counters(
     mut st: MscorwksCoreState,
-) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if MscorwksCoreHost.get_shared_perf_contexts() is .Handled(ptr) {
         return ptr
     }

@@ -26,7 +26,7 @@ priv fn henum_zero() -> HEnumInternal {
     }
 }
 
-priv fn read_henum(addr: u64) -> Result<HEnumInternal, i32> needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+priv fn read_henum(addr: u64) -> Result<HEnumInternal, i32> needs { port_guest_mem.GuestMemSys, MscorwksExtHost, win32_rt_base.GuestIo } {
     if !readable_ptr(addr, HENUM_SIZE) { return .Err(E_POINTER) }
     .Ok(HEnumInternal {
         tk_kind: guest_rd_u32(addr)
@@ -39,9 +39,9 @@ priv fn read_henum(addr: u64) -> Result<HEnumInternal, i32> needs { port_guest_m
     })
 }
 
-priv fn write_henum_full(addr: u64, e: HEnumInternal) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+priv fn write_henum_full(addr: u64, e: HEnumInternal) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksExtHost, win32_rt_base.GuestIo } {
     if !writable_ptr(addr, HENUM_SIZE) { return E_POINTER }
-    port_guest_mem.GuestMemSys.zero(addr, HENUM_SIZE)
+    if !win32_rt_base.zero_io(addr, HENUM_SIZE) { return E_POINTER }
     guest_wr_u32(addr, e.tk_kind)
     guest_wr_u32(addr + 4u64, e.ul_count)
     guest_wr_u32(addr + 8u64, e.enum_type)
@@ -82,7 +82,7 @@ priv fn imd_remove_dyn(mut state: MscorwksExtState, id: u32, key: u64) {
 
 priv fn imd_write_simple_enum(
     ph: u64, tk_kind: u32, start: u32, end: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksExtHost, win32_rt_base.GuestIo } {
     write_henum_full(ph, HEnumInternal {
         tk_kind: tk_kind & 0xFF00_0000u32
         ul_count: sat_sub32(end, start)
@@ -100,7 +100,7 @@ priv fn imd_write_dyn_enum(
     ph: u64,
     tk_kind: u32,
     move tokens: Vec<u32>,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksExtHost, win32_rt_base.GuestIo } {
     let count = tokens.len().to_u32()
     let key = if count > 0u32 { imd_insert_dyn(mut state, id, move tokens) } else { 0u64 }
     let e = HEnumInternal {
@@ -117,7 +117,7 @@ priv fn imd_write_dyn_enum(
     hr
 }
 
-priv fn imd_enum_reset(ph: u64) needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+priv fn imd_enum_reset(ph: u64) needs { port_guest_mem.GuestMemSys, MscorwksExtHost, win32_rt_base.GuestIo } {
     if read_henum(ph) is .Ok(e) {
         let _ = write_henum_full(ph, HEnumInternal {
             tk_kind: e.tk_kind, ul_count: e.ul_count, enum_type: e.enum_type,
@@ -130,7 +130,7 @@ priv fn imd_enum_close(
     mut state: MscorwksExtState,
     id: u32,
     ph: u64,
-) needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+) needs { port_guest_mem.GuestMemSys, MscorwksExtHost, win32_rt_base.GuestIo } {
     if read_henum(ph) is .Ok(e) {
         if e.enum_type == MD_ENUM_DYNARRAY {
             imd_remove_dyn(mut state, id, e.dyn_key)
@@ -147,7 +147,7 @@ priv fn imd_enum_all_init(
     id: u32,
     tk_kind: u32,
     ph: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksExtHost, win32_rt_base.GuestIo } {
     let kind = tk_kind & 0xFF00_0000u32
     let tbl = (kind >> 24u32).to_u64()
     if tbl >= 45u64 { return E_INVALIDARG }
@@ -164,7 +164,7 @@ priv fn imd_enum_init(
     tk_kind: u32,
     tk_parent: u32,
     ph: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksExtHost, win32_rt_base.GuestIo } {
     let kind = tk_kind & 0xFF00_0000u32
     let prid = tk_parent & 0x00FF_FFFFu32
     let ptbl = tk_parent >> 24u32
@@ -267,7 +267,7 @@ priv fn imd_get_nested_props(
     id: u32,
     tk_nested: u32,
     ptk_enclosing: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksExtHost, win32_rt_base.GuestIo } {
     if write_opt_u32(ptk_enclosing, 0u32) != S_OK { return E_POINTER }
     let rid = tk_nested & 0x00FF_FFFFu32
     let .Some(o) = state.internal_mds.get_view(id) else { return E_INVALIDARG }
@@ -283,7 +283,7 @@ priv fn imd_get_nested_props(
 priv fn imd_release(
     mut state: MscorwksExtState,
     this_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksExtHost, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face_exact(state, this_va, KIND_INTERNAL_MD, 0u32) else { return 0u64 }
     let .Some(o) = state.internal_mds.remove(id) else { return 0u64 }
     if o.refs > 1u32 {
@@ -306,7 +306,7 @@ priv fn dispatch_imd_part0(
     mut state: MscorwksExtState,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksExtHost, win32_rt_base.GuestIo } {
     let ec = empty_cstr_va(state)
     let id_opt = lookup_face_exact(state, a.rcx, KIND_INTERNAL_MD, 0u32)
     match slot {
@@ -904,7 +904,7 @@ priv fn dispatch_imd_part0(
         52u64 => {
             let .Some(id) = id_opt else { return hr_ret(E_INVALIDARG) }
             if !writable_ptr(a.r8, MD_DEFVAL_SIZE) { return hr_ret(E_POINTER) }
-            port_guest_mem.GuestMemSys.zero(a.r8, MD_DEFVAL_SIZE)
+            if !win32_rt_base.zero_io(a.r8, MD_DEFVAL_SIZE) { return hr_ret(E_POINTER) }
             let tk = low_u32(a.rdx)
             let .Some(o) = state.internal_mds.get_view(id) else { return hr_ret(E_INVALIDARG) }
             let found: Option<MdConstantRow> = .None

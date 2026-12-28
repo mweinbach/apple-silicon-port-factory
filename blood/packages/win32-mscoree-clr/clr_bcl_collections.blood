@@ -9,7 +9,7 @@ priv fn nonneg_u64(v: i32) -> u64 {
     if v > 0i32 { v.to_u64() } else { 0u64 }
 }
 
-priv fn cil_key_hash(vm: ClrVm, key: CilVal) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn cil_key_hash(vm: ClrVm, key: CilVal) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if key is .Obj(p) {
         if vm.heap.string_hash_u64(p) is .Some(h) {
             return h ^ 0x517C_C1B7_2722_0A95u64
@@ -18,7 +18,7 @@ priv fn cil_key_hash(vm: ClrVm, key: CilVal) -> u64 needs { port_guest_mem.Guest
     key.as_u64_bits()
 }
 
-priv fn cil_vals_equal(vm: ClrVm, a: CilVal, b: CilVal) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn cil_vals_equal(vm: ClrVm, a: CilVal, b: CilVal) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if a is .Obj(pa) && b is .Obj(pb) {
         if pa == pb { return true }
         if vm.heap.is_string(pa) && vm.heap.is_string(pb) {
@@ -33,7 +33,7 @@ priv fn find_dict_entry(
     vm: ClrVm,
     dict_obj: u64,
     key: CilVal,
-) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys } {
+) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let hash = cil_key_hash(vm, key)
     let slot = vm.heap.slot_for_managed(dict_obj)?
     let .Dictionary { entries, index } = vm.heap.entries[slot].kind else { return .None }
@@ -59,7 +59,7 @@ priv fn bcl_dispatch_dict(
     mut ex: ExecState,
     intr: BclIntrinsic,
     args: [CilVal],
-) -> Result<Option<CilVal>, VmError> needs { port_guest_mem.GuestMemSys } {
+) -> Result<Option<CilVal>, VmError> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match intr {
         .DictAdd | .DictSetItem => {
             let obj = arg_obj(args, 0u64)
@@ -196,7 +196,7 @@ pub fn bcl_dispatch_collections(
     mut ex: ExecState,
     intr: BclIntrinsic,
     args: [CilVal],
-) -> Result<Option<CilVal>, VmError> needs { port_guest_mem.GuestMemSys } {
+) -> Result<Option<CilVal>, VmError> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if intr is .DictAdd | .DictGetCount | .DictGetItem | .DictSetItem
         | .DictContainsKey | .DictTryGetValue | .DictRemove | .DictClear
     {
@@ -228,7 +228,7 @@ pub fn bcl_dispatch_collections(
                 let es = std.num.min(i1.1, i2.1)
                 let n = std.num.min(cnt, std.num.min(sat_sub64(i1.0, si), sat_sub64(i2.0, di)))
                 if n > 0u64 {
-                    port_guest_mem.GuestMemSys.move_bytes(
+                    guest_move_bytes(
                         dst + MONO_ARRAY_DATA_OFFSET + di * es,
                         src + MONO_ARRAY_DATA_OFFSET + si * es,
                         n * es,
@@ -244,7 +244,7 @@ pub fn bcl_dispatch_collections(
                 let raw_cnt = if args.len() >= 3u64 { nonneg_u64(arg_i32(args, 2u64)) } else { info.0 }
                 let cnt = std.num.min(raw_cnt, sat_sub64(info.0, idx))
                 if cnt > 0u64 {
-                    port_guest_mem.GuestMemSys.zero(
+                    guest_zero_bytes(
                         arr + MONO_ARRAY_DATA_OFFSET + idx * info.1,
                         cnt * info.1,
                     )
@@ -264,7 +264,7 @@ pub fn bcl_dispatch_collections(
                 let max2 = sat_mul64(i2.0, i2.1)
                 let n = std.num.min(cnt, std.num.min(sat_sub64(max1, soff), sat_sub64(max2, doff)))
                 if n > 0u64 {
-                    port_guest_mem.GuestMemSys.move_bytes(
+                    guest_move_bytes(
                         dst + MONO_ARRAY_DATA_OFFSET + doff,
                         src + MONO_ARRAY_DATA_OFFSET + soff,
                         n,
@@ -302,7 +302,7 @@ pub fn bcl_dispatch_collections(
             let cnt = if c_i > 0i64 { c_i.cast_unsigned() } else { 0u64 }
             let n = std.num.min(cnt, dst_len)
             if n > 0u64 && src != 0u64 && dst != 0u64 {
-                port_guest_mem.GuestMemSys.move_bytes(dst, src, n)
+                guest_move_bytes(dst, src, n)
             }
             .Ok(.None)
         }

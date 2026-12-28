@@ -87,88 +87,72 @@ pub fn read_compressed_uint(buf: [u8], pos: u64) -> Option<(u32, u64)> {
 // Unaligned-safe `port_guest_mem` reads & writes
 // ---------------------------------------------------------------------------
 
-pub fn guest_rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
-    if addr == 0u64 { return .None }
-    (try port_guest_mem.rd_u8(addr)).ok()
+pub fn guest_rd_u8(addr: u64) -> Option<u8> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u8_io(addr)
 }
 
-pub fn guest_rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
-    if addr == 0u64 { return .None }
-    (try port_guest_mem.rd_u16(addr)).ok()
+pub fn guest_rd_u16(addr: u64) -> Option<u16> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u16_io(addr)
 }
 
-pub fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
-    if addr == 0u64 { return .None }
-    (try port_guest_mem.rd_u32(addr)).ok()
+pub fn guest_rd_u32(addr: u64) -> Option<u32> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u32_io(addr)
 }
 
-pub fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
-    if addr == 0u64 { return .None }
-    (try port_guest_mem.rd_u64(addr)).ok()
+pub fn guest_rd_u64(addr: u64) -> Option<u64> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u64_io(addr)
 }
 
-pub fn guest_wr_u8(addr: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
-    if addr == 0u64 { return false }
-    (try port_guest_mem.wr_u8(addr, v)).is_ok()
+pub fn guest_wr_u8(addr: u64, v: u8) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u8_io(addr, v)
 }
 
-pub fn guest_wr_u16(addr: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
-    if addr == 0u64 { return false }
-    (try port_guest_mem.wr_u16(addr, v)).is_ok()
+pub fn guest_wr_u16(addr: u64, v: u16) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u16_io(addr, v)
 }
 
-pub fn guest_wr_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
-    if addr == 0u64 { return false }
-    (try port_guest_mem.wr_u32(addr, v)).is_ok()
+pub fn guest_wr_u32(addr: u64, v: u32) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u32_io(addr, v)
 }
 
-pub fn guest_wr_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
-    if addr == 0u64 { return false }
-    (try port_guest_mem.wr_u64(addr, v)).is_ok()
+pub fn guest_wr_u64(addr: u64, v: u64) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u64_io(addr, v)
 }
 
-pub fn guest_read_vec(addr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
-    if len == 0u64 { return .Some([]) }
-    if addr == 0u64 || checked_add64(addr, len).is_none() { return .None }
-    let out = Vec.with_capacity<u8>(len)
-    for _ in 0u64..len {
-        out.push(0u8)
-    }
-    if (try port_guest_mem.read_into(addr, mut out.items.slice_mut(0u64, len))).is_err() {
-        return .None
-    }
-    .Some(move out)
+pub fn guest_read_vec(addr: u64, len: u64) -> Option<Vec<u8>> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.read_bytes_io(addr, len)
 }
 
-pub fn guest_write_slice(addr: u64, data: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
-    if data.len() == 0u64 { return true }
-    if addr == 0u64 || checked_add64(addr, data.len()).is_none() { return false }
-    (try port_guest_mem.write_from(addr, data)).is_ok()
+pub fn guest_write_slice(addr: u64, data: [u8]) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.write_bytes_io(addr, data)
 }
 
-pub fn readable(addr: u64, len: u64) -> bool needs { MscorwksCoreHost } {
+pub fn readable(addr: u64, len: u64) -> bool needs { MscorwksCoreHost, win32_rt_base.GuestIo } {
     if len == 0u64 { return true }
-    is_valid_span(addr, len) && MscorwksCoreHost.is_accessible(addr, len, false)
+    is_valid_span(addr, len)
+        && MscorwksCoreHost.is_accessible(addr, len, false)
+        && win32_rt_base.GuestIo.probe(addr, len, false)
 }
 
-pub fn writable_guest(st: MscorwksCoreState, addr: u64, len: u64) -> bool needs { MscorwksCoreHost } {
+pub fn writable_guest(st: MscorwksCoreState, addr: u64, len: u64) -> bool needs { MscorwksCoreHost, win32_rt_base.GuestIo } {
     if len == 0u64 { return true }
     is_valid_span(addr, len)
         && !overlaps_own_com_header(st, addr, len)
         && MscorwksCoreHost.is_accessible(addr, len, true)
+        && win32_rt_base.GuestIo.probe(addr, len, true)
 }
 
-pub fn writable_out_ptr(st: MscorwksCoreState, addr: u64) -> bool needs { MscorwksCoreHost } {
+pub fn writable_out_ptr(st: MscorwksCoreState, addr: u64) -> bool needs { MscorwksCoreHost, win32_rt_base.GuestIo } {
     addr != 0u64 && writable_guest(st, addr, 8u64)
 }
 
-pub fn read_guest_bytes_checked(addr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+pub fn read_guest_bytes_checked(addr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if len == 0u64 { return .Some([]) }
     if addr == 0u64 || !readable(addr, len) { return .None }
     guest_read_vec(addr, len)
 }
 
-pub fn read_guest_guid(addr: u64) -> Option<port_bytes.Guid> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+pub fn read_guest_guid(addr: u64) -> Option<port_bytes.Guid> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if addr == 0u64 || !readable(addr, GUID_SIZE) { return .None }
     let .Some(d1) = guest_rd_u32(addr) else { return .None }
     let .Some(d2) = guest_rd_u16(addr + 4u64) else { return .None }
@@ -181,12 +165,12 @@ pub fn read_guest_guid(addr: u64) -> Option<port_bytes.Guid> needs { port_guest_
     .Some(port_bytes.Guid { data1: d1, data2: d2, data3: d3, data4: b })
 }
 
-pub fn write_guid(addr: u64, g: port_bytes.Guid) -> bool needs { port_guest_mem.GuestMemSys } {
+pub fn write_guid(addr: u64, g: port_bytes.Guid) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = g.to_le_bytes()
     guest_write_slice(addr, raw)
 }
 
-pub fn read_guest_wide_strict(addr: u64, max_units: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+pub fn read_guest_wide_strict(addr: u64, max_units: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if addr == 0u64 { return .Err(E_POINTER) }
     let bytes: Vec<u8> = []
     let i: u64 = 0u64
@@ -210,7 +194,7 @@ pub fn read_guest_wide_strict(addr: u64, max_units: u64) -> Result<str, i32> nee
     .Err(E_INVALIDARG)
 }
 
-pub fn read_guest_wide_lossy_checked(addr: u64, max_units: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+pub fn read_guest_wide_lossy_checked(addr: u64, max_units: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if addr == 0u64 { return .Err(E_POINTER) }
     let bytes: Vec<u8> = []
     let i: u64 = 0u64
@@ -232,7 +216,7 @@ pub fn read_guest_wide_lossy_checked(addr: u64, max_units: u64) -> Result<str, i
     .Err(E_INVALIDARG)
 }
 
-pub fn read_guest_cstr_checked(addr: u64, max_bytes: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+pub fn read_guest_cstr_checked(addr: u64, max_bytes: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if addr == 0u64 { return .Err(E_POINTER) }
     let bytes: Vec<u8> = []
     let i: u64 = 0u64
@@ -253,7 +237,7 @@ pub fn read_guest_cstr_checked(addr: u64, max_bytes: u64) -> Result<str, i32> ne
     .Err(E_INVALIDARG)
 }
 
-pub fn read_guest_cstr_lossy_checked(addr: u64, max_bytes: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+pub fn read_guest_cstr_lossy_checked(addr: u64, max_bytes: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if addr == 0u64 { return .Err(E_POINTER) }
     let bytes: Vec<u8> = []
     let i: u64 = 0u64
@@ -271,7 +255,7 @@ pub fn read_guest_cstr_lossy_checked(addr: u64, max_bytes: u64) -> Result<str, i
     .Err(E_INVALIDARG)
 }
 
-pub fn read_guest_wide_buffer(addr: u64, max_units: u64) -> str needs { port_guest_mem.GuestMemSys } {
+pub fn read_guest_wide_buffer(addr: u64, max_units: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if addr == 0u64 || max_units == 0u64 { return "" }
     let bytes: Vec<u8> = []
     let i: u64 = 0u64
@@ -290,7 +274,7 @@ pub fn read_guest_wide_buffer(addr: u64, max_units: u64) -> str needs { port_gue
 // Process-heap and `CoTaskMem` allocation wrappers (host-first, local fallback)
 // ---------------------------------------------------------------------------
 
-pub fn alloc_process_heap_bytes(mut st: MscorwksCoreState, data: [u8]) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+pub fn alloc_process_heap_bytes(mut st: MscorwksCoreState, data: [u8]) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     let n = data.len()
     let alloc_n = if n == 0u64 { 1u64 } else { n }
     let ptr: u64 = match MscorwksCoreHost.alloc_process_heap(n) {
@@ -351,7 +335,7 @@ pub fn cotask_extent(st: MscorwksCoreState, ptr: u64) -> Option<u64> needs { Msc
     st.local_cotask_allocs.lookup(ptr)
 }
 
-pub fn alloc_cotask_wide(mut st: MscorwksCoreState, text: str) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+pub fn alloc_cotask_wide(mut st: MscorwksCoreState, text: str) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     let raw = win32_rt_base.utf8_to_utf16le_z(text)
     let len = raw.len()
     let .Ok(ptr) = alloc_cotask_bytes(mut st, len) else { return .Err(E_OUTOFMEMORY) }
@@ -362,7 +346,7 @@ pub fn alloc_cotask_wide(mut st: MscorwksCoreState, text: str) -> Result<(u64, u
     .Ok((ptr, len))
 }
 
-pub fn take_cotask_string(mut st: MscorwksCoreState, raw: u64, max_units: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+pub fn take_cotask_string(mut st: MscorwksCoreState, raw: u64, max_units: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     let .Some(ext) = cotask_extent(st, raw) else { return .Err(E_POINTER) }
     let lim = std.num.min(max_units, ext / 2u64)
     let res = read_guest_wide_lossy_checked(raw, lim)
@@ -711,7 +695,7 @@ pub fn decode_utf16le_z_strict(data: [u8]) -> Option<str> {
     (try win32_rt_base.utf16le_to_utf8(data[0u64..end])).ok()
 }
 
-pub fn alloc_lower_hex_wide_heap(mut st: MscorwksCoreState, data: [u8]) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+pub fn alloc_lower_hex_wide_heap(mut st: MscorwksCoreState, data: [u8]) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     let hex = format_hex_lower(data)
     let raw = win32_rt_base.utf8_to_utf16le_z(hex)
     alloc_process_heap_bytes(mut st, raw.view_of())
@@ -823,7 +807,7 @@ pub fn scratch_free(mut st: MscorwksCoreState, va: u64) needs { port_guest_mem.G
     }
 }
 
-pub fn scratch_guid(mut st: MscorwksCoreState, g: port_bytes.Guid) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+pub fn scratch_guid(mut st: MscorwksCoreState, g: port_bytes.Guid) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(va) = scratch_alloc(mut st, GUID_SIZE) else { return .None }
     if !write_guid(va, g) {
         scratch_free(mut st, va)
@@ -832,7 +816,7 @@ pub fn scratch_guid(mut st: MscorwksCoreState, g: port_bytes.Guid) -> Option<u64
     .Some(va)
 }
 
-pub fn scratch_wide_z(mut st: MscorwksCoreState, text: str) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+pub fn scratch_wide_z(mut st: MscorwksCoreState, text: str) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = win32_rt_base.utf8_to_utf16le_z(text)
     let .Some(va) = scratch_alloc(mut st, raw.len()) else { return .None }
     if !guest_write_slice(va, raw.view_of()) {
@@ -842,7 +826,7 @@ pub fn scratch_wide_z(mut st: MscorwksCoreState, text: str) -> Option<u64> needs
     .Some(va)
 }
 
-pub fn validated_com_method(obj: u64, slot: u32) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+pub fn validated_com_method(obj: u64, slot: u32) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if obj == 0u64 || !readable(obj, 8u64) { return .Err(E_POINTER) }
     let .Some(vtbl) = guest_rd_u64(obj) else { return .Err(E_POINTER) }
     if vtbl == 0u64 { return .Err(E_POINTER) }
@@ -861,7 +845,7 @@ pub fn call_fn_raw(
     mut st: MscorwksCoreState,
     fn_va: u64,
     full_args: [u64],
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if decode_vtable_va(fn_va) is .Some(target) {
         let a0 = if full_args.len() > 0u64 { full_args[0u64] } else { 0u64 }
         let a1 = if full_args.len() > 1u64 { full_args[1u64] } else { 0u64 }
@@ -888,7 +872,7 @@ pub fn com_call_raw(
     obj: u64,
     slot: u32,
     args: [u64],
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     let .Ok(fn_va) = validated_com_method(obj, slot) else { return .None }
     let full = Vec.with_capacity<u64>(args.len() + 1u64)
     full.push(obj)
@@ -903,18 +887,18 @@ pub fn com_call_hr(
     obj: u64,
     slot: u32,
     args: [u64],
-) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     let .Some(raw) = com_call_raw(mut st, obj, slot, args) else { return E_POINTER }
     (raw & 0xFFFF_FFFFu64).to_u32().cast_signed()
 }
 
-pub fn com_release(mut st: MscorwksCoreState, obj: u64) needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+pub fn com_release(mut st: MscorwksCoreState, obj: u64) needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if obj != 0u64 {
         let _ = com_call_raw(mut st, obj, 2u32, [])
     }
 }
 
-pub fn com_qi_checked(mut st: MscorwksCoreState, obj: u64, iid: port_bytes.Guid) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+pub fn com_qi_checked(mut st: MscorwksCoreState, obj: u64, iid: port_bytes.Guid) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if obj == 0u64 { return .Err(E_POINTER) }
     let .Ok(qi_va) = validated_com_method(obj, 0u32) else { return .Err(E_POINTER) }
     let .Some(buf) = scratch_alloc(mut st, 24u64) else { return .Err(E_OUTOFMEMORY) }
@@ -936,7 +920,7 @@ pub fn write_wide_sized_u32(
     text: str,
     buf_va: u64,
     pcch_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     if pcch_va == 0u64 || !writable_guest(st, pcch_va, 4u64) { return E_POINTER }
     let raw = win32_rt_base.utf8_to_utf16le_z(text)
     let needed_units = raw.len() / 2u64
@@ -956,7 +940,7 @@ pub fn simple_ref_qi(
     expected_iid: port_bytes.Guid,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, win32_rt_base.GuestIo } {
     let iid_opt = read_guest_guid(riid_va)
     if !writable_out_ptr(st, ppv_va) { return E_POINTER }
     let _ = guest_wr_u64(ppv_va, 0u64)

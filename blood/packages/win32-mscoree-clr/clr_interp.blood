@@ -103,7 +103,7 @@ priv fn interp_do_array_elem(
     ip: u64,
     op: u8,
     tok: Option<u32>,
-) -> Result<StepFlow, VmError> needs { port_guest_mem.GuestMemSys } {
+) -> Result<StepFlow, VmError> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if (op >= 0x90u8 && op <= 0x9Au8) || op == 0xA3u8 {
         let idx = ex_pop(mut ex, f_idx).as_i64()
         let arr = ex_pop(mut ex, f_idx).as_obj()
@@ -114,17 +114,17 @@ priv fn interp_do_array_elem(
                 if tok is .Some(t) {
                     let cid = vm.resolve_type_token_cached(asm_id, t) ?? vm.core.object
                     if vm.classes[cid].primitive_sig is .Some(ps) {
-                        ex.val_stack.push(read_kind_from_va(StorageKind.from_sig(ps), ep))
+                        ex.val_stack.push(read_kind_from_va_io(StorageKind.from_sig(ps), ep))
                     } else if vm.classes[cid].is_value_type {
                         let sz = std.num.min(vm.value_type_size(cid), elem_sz)
                         let buf = ex.arena.alloc(mut vm.heap, sz)
-                        if buf != 0u64 && sz > 0u64 { port_guest_mem.GuestMemSys.copy(buf, ep, sz) }
+                        if buf != 0u64 && sz > 0u64 { guest_move_bytes(buf, ep, sz) }
                         ex.val_stack.push(.ValueType { class_id: cid.to_u32(), ptr: buf })
                     } else {
-                        ex.val_stack.push(read_kind_from_va(.Ref, ep))
+                        ex.val_stack.push(read_kind_from_va_io(.Ref, ep))
                     }
                 } else {
-                    ex.val_stack.push(read_kind_from_va(ldelem_kind(op), ep))
+                    ex.val_stack.push(read_kind_from_va_io(ldelem_kind(op), ep))
                 }
                 .Ok(.Continue)
             }
@@ -141,7 +141,7 @@ priv fn interp_do_array_elem(
             let elem_sz = pair.1
             if val is .ValueType { class_id: vcid, ptr: sp } {
                 let sz = std.num.min(vm.value_type_size(vcid.to_u64()), elem_sz)
-                if sp != 0u64 && sz > 0u64 { port_guest_mem.GuestMemSys.copy(ep, sp, sz) }
+                if sp != 0u64 && sz > 0u64 { guest_move_bytes(ep, sp, sz) }
             } else {
                 let kind = if op == 0xA4u8 {
                     let cid = match tok {
@@ -173,7 +173,7 @@ priv fn interp_do_obj_ops(
     code: [u8],
     mut ip: u64,
     op: u8,
-) -> Result<StepFlow, VmError> needs { port_guest_mem.GuestMemSys } {
+) -> Result<StepFlow, VmError> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let tok = code_u32(code, ip)
     ip += 4u64
     if op == 0x70u8 {
@@ -184,7 +184,7 @@ priv fn interp_do_obj_ops(
             .None => 8u64
         }
         if raw_ptr_from_val(src) is .Some(sp) && raw_ptr_from_val(dst) is .Some(dp) && sz > 0u64 {
-            port_guest_mem.GuestMemSys.move_bytes(dp, sp, sz)
+            guest_move_bytes(dp, sp, sz)
         }
         return .Ok(.Continue)
     }
@@ -208,7 +208,7 @@ priv fn interp_do_obj_ops(
                 _ => src
             }
             if raw_ptr_from_val(resolved) is .Some(sp) && dst_buf != 0u64 && sz > 0u64 {
-                port_guest_mem.GuestMemSys.copy(dst_buf, sp, sz)
+                guest_move_bytes(dst_buf, sp, sz)
             }
             ex.val_stack.push(.ValueType { class_id: cid.to_u32(), ptr: dst_buf })
         }
@@ -221,7 +221,7 @@ priv fn interp_do_obj_ops(
     if val is .ValueType { class_id: vcid, ptr: sp } {
         if raw_ptr_from_val(dst) is .Some(dp) {
             let sz = vm.value_type_size(vcid.to_u64())
-            if sp != 0u64 && sz > 0u64 { port_guest_mem.GuestMemSys.copy(dp, sp, sz) }
+            if sp != 0u64 && sz > 0u64 { guest_move_bytes(dp, sp, sz) }
         } else if dst.as_managed_addr() is .Some(addr) {
             ex.write_managed_addr_kind(mut vm, addr, .Ref, val)
         }
@@ -240,7 +240,7 @@ pub fn clr_execute_method_with_vm(
     mut vm: ClrVm,
     method_id: u64,
     move args: Vec<CilVal>,
-) -> Result<Option<CilVal>, VmError> needs { port_guest_mem.GuestMemSys, MscoreeClrHost } {
+) -> Result<Option<CilVal>, VmError> needs { port_guest_mem.GuestMemSys, MscoreeClrHost, win32_rt_base.GuestIo } {
     if vm.classify_method_cached(method_id) is .Some(target) {
         match move target {
             .PInvoke(mid) => return invoke_pinvoke_standalone(mut vm, mid, args.view_of())
@@ -648,7 +648,7 @@ pub fn clr_execute_method_with_vm(
                         let tok = code_u32(code, ip); ip += 4u64
                         let val = ex_pop(mut ex, f_idx)
                         let cid = vm.resolve_type_token_cached(asm_id, tok) ?? vm.core.object
-                        ex.val_stack.push(.Obj(vm.box_value(cid, val)))
+                        ex.val_stack.push(.Obj(vm.box_value_io(cid, val)))
                     }
                     0x8Du8 => {
                         let tok = code_u32(code, ip); ip += 4u64
