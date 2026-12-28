@@ -521,6 +521,8 @@ pub fn VmTable.unregister_private_rw(
     if old_restricted > 0u64 {
         note_hpage_prot_change_range(base, size, hp)
         apply_restricted_delta(mut t, old_restricted, 0u64)
+    } else {
+        let _ = port_guest_mem.bump_atomic_freeze_epoch()
     }
     true
 }
@@ -569,6 +571,7 @@ pub fn VmTable.set_committed_range_protect(
     let hbase = align_down64(base, hp)
     let hend = align_up64(base + size, hp) ?? (hbase + hp)
     if hend > hbase {
+        let _ = port_guest_mem.bump_atomic_freeze_epoch()
         let _ = (try port_guest_mem.vm_protect(hbase, hend - hbase, effective_host_prot(new_protect))).is_ok()
     }
     let _ = try { t.allocs.replace(idx, move alloc)? } catch { NotFound => empty_vm_alloc() }
@@ -662,12 +665,29 @@ pub fn VmTable.unregister_mapped_image(mut t: VmTable, base: u64) -> bool {
 
 priv fn find_alloc_index_containing(t: VmTable, addr: u64) -> Option<u64> {
     for i in 0..t.allocs.len() {
-        let a = t.allocs[i]
-        if addr >= a.base && (addr - a.base) < a.size {
+        let b = t.allocs[i].base
+        if addr >= b && (addr - b) < t.allocs[i].size {
             return .Some(i)
         }
     }
     .None
+}
+
+/// Return the first index in sorted, disjoint `extents` whose entry ends strictly
+/// after `off` (`extents[i].offset + extents[i].len > off`), or `extents.len()`.
+priv fn extent_lower_bound(extents: [VmExtent], off: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = extents.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u32)
+        let e = extents[mid]
+        if e.offset + e.len <= off {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
 }
 
 priv fn find_alloc_index_at_base(t: VmTable, base: u64) -> Option<u64> {
@@ -744,12 +764,13 @@ priv fn slice_has_committed(extents: [VmExtent], start: u64, end: u64) -> bool {
 }
 
 priv fn host_prot_for_slice(extents: [VmExtent], start: u64, end: u64, restrictive: bool) -> u32 {
+    let n = extents.len()
+    let i = extent_lower_bound(extents, start)
     if restrictive {
         let saw_commit = false
         let prot: u32 = port_guest_mem.PROT_RW
-        for e in extents {
-            let e_end = e.offset + e.len
-            if e_end <= start { continue }
+        while i < n {
+            let e = extents[i]
             if e.offset >= end { break }
             if e.state == MEM_COMMIT {
                 saw_commit = true
@@ -761,17 +782,18 @@ priv fn host_prot_for_slice(extents: [VmExtent], start: u64, end: u64, restricti
                     return port_guest_mem.PROT_NONE
                 }
             }
+            i += 1u64
         }
         return if saw_commit { prot & port_guest_mem.PROT_RW } else { port_guest_mem.PROT_NONE }
     }
     let prot: u32 = port_guest_mem.PROT_NONE
-    for e in extents {
-        let e_end = e.offset + e.len
-        if e_end <= start { continue }
+    while i < n {
+        let e = extents[i]
         if e.offset >= end { break }
         if e.state == MEM_COMMIT {
             prot = prot | effective_host_prot(e.protect)
         }
+        i += 1u64
     }
     prot
 }
@@ -851,13 +873,14 @@ priv fn sync_host_prot(
     dirty_pages: Set<u64>,
     restrictive: bool,
 ) -> bool needs { port_guest_mem.GuestMemSys } {
+    let _ = port_guest_mem.bump_atomic_freeze_epoch()
     let hp_first = align_down64(start, host_page_size)
     let .Some(hp_last) = align_up64(end, host_page_size) else { return false }
     let run_start: u64 = hp_first
     let run_prot: u32 = port_guest_mem.PROT_NONE
     let have_run = false
     let cur = hp_first
-    let ext_idx: u64 = 0
+    let ext_idx: u64 = extent_lower_bound(extents, hp_first)
     while cur < hp_last {
         let slice_end = std.num.min(cur + host_page_size, alloc_size)
         while ext_idx < extents.len() && extents[ext_idx].offset + extents[ext_idx].len <= cur {
@@ -921,6 +944,7 @@ priv fn zero_subranges(
         if r_len == 0 { continue }
         let hp_start = align_down64(r_start, host_page_size)
         let .Some(hp_end) = align_up64(r_start + r_len, host_page_size) else { return false }
+        let _ = port_guest_mem.bump_atomic_freeze_epoch()
         let ok = (try port_guest_mem.vm_protect(base + hp_start, hp_end - hp_start, port_guest_mem.PROT_RW)).is_ok()
         if !ok { return false }
         let z_ok = (try port_guest_mem.zero(base + r_start, r_len)).is_ok()
@@ -2492,15 +2516,12 @@ pub fn unmap_subpage_alias(alias: SubpageAlias) needs { port_guest_mem.GuestMemS
 }
 
 priv fn find_extent_at(extents: [VmExtent], rel_off: u64) -> Option<VmExtent> {
-    for e in extents {
-        if rel_off >= e.offset && rel_off < e.offset + e.len {
-            return .Some(e)
-        }
-        if e.offset > rel_off {
-            break
-        }
+    let i = extent_lower_bound(extents, rel_off)
+    if i < extents.len() && rel_off >= extents[i].offset {
+        .Some(extents[i])
+    } else {
+        .None
     }
-    .None
 }
 
 priv fn vm_check_access(t: VmTable, va: u64, len: u64, need_write: bool) -> bool {

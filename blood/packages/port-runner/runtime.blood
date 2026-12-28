@@ -14085,15 +14085,19 @@ priv fn handle_guest_hw_fault(
                 }
             }
             .SubpageEmulate { .. } => {
-                match try_emulate_subpage_fault(
-                    h, mut cpu, fault, is_write, teb, sentinel, orig_rsp, ps, subpage_tmp, burst_cpu_count,
+                let burst_ran: u64 = 0u64
+                match try_emulate_subpage_fault_burst(
+                    h, mut cpu, fault, is_write, teb, sentinel, orig_rsp, ps, subpage_tmp, burst_cpu_count, mut burst_ran,
                 ) {
                     .Resumed => {
-                        extra_steps += 1u64
+                        extra_steps += if burst_ran > 0u64 { burst_ran } else { 1u64 }
                         consec_faults = 0u32
                         return .None
                     }
-                    .Done(r) => return .Some(r)
+                    .Done(r) => {
+                        extra_steps += burst_ran
+                        return .Some(r)
+                    }
                     .Unhandled => {}
                 }
             }

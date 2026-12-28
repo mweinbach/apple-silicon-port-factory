@@ -57,9 +57,28 @@ priv struct PeImageView {
     rsrc_size: u64
 }
 
+priv fn pe_rd_bytes(va: u64, len: u64) -> Option<Vec<u8>> needs { User32EHost } {
+    if len == 0u64 { return .Some([]) }
+    if va == 0u64 || len > MAX_RESOURCE_BYTES || checked_add64(va, len).is_none() {
+        return .None
+    }
+    let bytes = User32EHost.read_guest(va, len)?
+    if bytes.len() == len { .Some(move bytes) } else { .None }
+}
+
+priv fn pe_rd_u16(va: u64) -> Option<u16> needs { User32EHost } {
+    let bytes = pe_rd_bytes(va, 2u64)?
+    .Some(le_u16(bytes.view_of(), 0u64))
+}
+
+priv fn pe_rd_u32(va: u64) -> Option<u32> needs { User32EHost } {
+    let bytes = pe_rd_bytes(va, 4u64)?
+    .Some(le_u32(bytes.view_of(), 0u64))
+}
+
 priv fn pe_view_from_hinstance(
     handle: u64,
-) -> Option<PeImageView> needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> Option<PeImageView> needs { User32EHost } {
     let base = handle
     let bound = std.u64.MAX
     if (handle & 3u64) != 0u64 {
@@ -74,35 +93,38 @@ priv fn pe_view_from_hinstance(
     if base < 0x10000u64 || bound < 64u64 || !valid_accessible(base, 64u64, false) {
         return .None
     }
-    if rd_u16(base)? != 0x5A4Du16 { return .None }
-    let e_lfanew = rd_u32(base + 0x3Cu64)?.to_u64()
+    let dos = pe_rd_bytes(base, 64u64)?
+    if le_u16(dos.view_of(), 0u64) != 0x5A4Du16 { return .None }
+    let e_lfanew = le_u32(dos.view_of(), 0x3Cu64).to_u64()
     if e_lfanew < 0x40u64 || e_lfanew > 0x0010_0000u64 { return .None }
     let nt = checked_add64(base, e_lfanew)?
     if (e_lfanew + 24u64) > bound || !valid_accessible(nt, 24u64, false) { return .None }
-    if rd_u32(nt)? != 0x0000_4550u32 { return .None }
-    let file_hdr = nt + 4u64
-    let opt_size = rd_u16(file_hdr + 16u64)?.to_u64()
-    let opt = file_hdr + 20u64
+    let nt_hdr = pe_rd_bytes(nt, 24u64)?
+    if le_u32(nt_hdr.view_of(), 0u64) != 0x0000_4550u32 { return .None }
+    let opt_size = le_u16(nt_hdr.view_of(), 20u64).to_u64()
+    let opt = nt + 24u64
     if opt_size < 96u64 || (e_lfanew + 24u64 + opt_size) > bound || !valid_accessible(opt, opt_size, false) {
         return .None
     }
-    let magic = rd_u16(opt)?
+    let opt_hdr = pe_rd_bytes(opt, opt_size)?
+    let opt_v = opt_hdr.view_of()
+    let magic = le_u16(opt_v, 0u64)
     let (num_rva_off, data_dir_off) = match magic {
         0x20Bu16 => (108u64, 112u64)
         0x10Bu16 => (92u64, 96u64)
         _ => { return .None }
     }
     if opt_size < (data_dir_off + 24u64) { return .None }
-    let image_size = rd_u32(opt + 56u64)?.to_u64()
+    let image_size = le_u32(opt_v, 56u64).to_u64()
     let min_hdr = checked_add64(checked_add64(e_lfanew, 24u64)?, opt_size)?
     if image_size < min_hdr || image_size > bound || checked_add64(base, image_size).is_none() {
         return .None
     }
-    let num_dirs = rd_u32(opt + num_rva_off)?.to_u64()
+    let num_dirs = le_u32(opt_v, num_rva_off).to_u64()
     if num_dirs <= 2u64 { return .None }
-    let rsrc_ptr = opt + data_dir_off + 16u64
-    let rsrc_rva = rd_u32(rsrc_ptr)?.to_u64()
-    let rsrc_size = rd_u32(rsrc_ptr + 4u64)?.to_u64()
+    let rsrc_off = data_dir_off + 16u64
+    let rsrc_rva = le_u32(opt_v, rsrc_off).to_u64()
+    let rsrc_size = le_u32(opt_v, rsrc_off + 4u64).to_u64()
     if rsrc_rva == 0u64 || rsrc_size < 16u64 || checked_add64(rsrc_rva, rsrc_size)? > image_size {
         return .None
     }
@@ -110,21 +132,21 @@ priv fn pe_view_from_hinstance(
     .Some(PeImageView { base, image_size, rsrc_rva, rsrc_size })
 }
 
-priv fn pe_rsrc_u16(v: PeImageView, off: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+priv fn pe_rsrc_u16(v: PeImageView, off: u64) -> Option<u16> needs { User32EHost } {
     if checked_add64(off, 2u64)? > v.rsrc_size { return .None }
-    rd_u16(v.base + v.rsrc_rva + off)
+    pe_rd_u16(v.base + v.rsrc_rva + off)
 }
 
-priv fn pe_rsrc_u32(v: PeImageView, off: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+priv fn pe_rsrc_u32(v: PeImageView, off: u64) -> Option<u32> needs { User32EHost } {
     if checked_add64(off, 4u64)? > v.rsrc_size { return .None }
-    rd_u32(v.base + v.rsrc_rva + off)
+    pe_rd_u32(v.base + v.rsrc_rva + off)
 }
 
 priv fn pe_rsrc_dir_find(
     v: PeImageView,
     dir_off: u64,
     target: IconResId,
-) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u32> needs { User32EHost } {
     let named = pe_rsrc_u16(v, checked_add64(dir_off, 12u64)?)?.to_u64()
     let ids = pe_rsrc_u16(v, checked_add64(dir_off, 14u64)?)?.to_u64()
     let total = checked_add64(named, ids)?
@@ -158,7 +180,7 @@ priv fn pe_rsrc_dir_find(
     .None
 }
 
-priv fn pe_rsrc_first_leaf(v: PeImageView, dir_off: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+priv fn pe_rsrc_first_leaf(v: PeImageView, dir_off: u64) -> Option<u32> needs { User32EHost } {
     let named = pe_rsrc_u16(v, checked_add64(dir_off, 12u64)?)?.to_u64()
     let ids = pe_rsrc_u16(v, checked_add64(dir_off, 14u64)?)?.to_u64()
     let total = checked_add64(named, ids)?
@@ -175,7 +197,7 @@ priv fn pe_find_resource_span(
     v: PeImageView,
     ty: u16,
     name: IconResId,
-) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> Option<(u64, u64)> needs { User32EHost } {
     let t_off = pe_rsrc_dir_find(v, 0u64, IconResId { is_int: true, int_id: ty, name: "" })?
     if (t_off & 0x8000_0000u32) == 0u32 { return .None }
     let n_off = pe_rsrc_dir_find(v, (t_off & 0x7FFF_FFFFu32).to_u64(), name)?
@@ -207,10 +229,9 @@ priv fn pe_find_resource_bytes(
     v: PeImageView,
     ty: u16,
     name: IconResId,
-) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, User32EHost } {
+) -> Option<Vec<u8>> needs { User32EHost } {
     let (va, len) = pe_find_resource_span(v, ty, name)?
-    if len > MAX_RESOURCE_BYTES { return .None }
-    rd_bytes(va, len)
+    pe_rd_bytes(va, len)
 }
 
 // ---------------------------------------------------------------------------

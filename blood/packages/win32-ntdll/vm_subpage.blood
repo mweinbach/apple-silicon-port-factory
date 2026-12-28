@@ -115,6 +115,7 @@ priv fn note_hpage_prot_change_range(
     if start == 0u64 || span == 0u64 || hp == 0u64 {
         return
     }
+    let _ = port_guest_mem.bump_atomic_freeze_epoch()
     let .Some(raw_end) = checked_add64(start, span) else { return }
     let hstart = align_down64(start, hp)
     let .Some(hend) = align_up64(raw_end, hp) else { return }
@@ -303,15 +304,16 @@ pub fn VmTable.hpage_needs_alias(t: VmTable, hp: u64, write: bool) -> bool {
         .None => find_alloc_index_containing(t, hp_base)
     }
     let .Some(idx) = idx_opt else { return false }
-    let a = t.allocs[idx]
+    let .Some(a) = t.allocs.get_view(idx) else { return false }
     if hp_base < a.base {
         return false
     }
     let rel_hp = hp_base - a.base
     let sl_e = std.num.min(rel_hp + hps, a.size)
-    for e in a.extents {
-        let e_end = e.offset + e.len
-        if e_end <= rel_hp { continue }
+    let n = a.extents.len()
+    let i = extent_lower_bound(a.extents, rel_hp)
+    while i < n {
+        let e = a.extents[i]
         if e.offset >= sl_e { break }
         if e.state == MEM_COMMIT {
             if is_noaccess_or_guard_prot(e.protect) {
@@ -321,11 +323,90 @@ pub fn VmTable.hpage_needs_alias(t: VmTable, hp: u64, write: bool) -> bool {
                 return true
             }
         }
+        i += 1u64
     }
     if write && a.is_write_watch && !a.dirty_pages.contains(rel_hp / hps) {
         return true
     }
     false
+}
+
+/// Pure read-only probe of the 4 KiB guest page at `gpage` for subpage-execute
+/// burst emulation. Never clears `PAGE_GUARD` or dirties `MEM_WRITE_WATCH`.
+/// Returns:
+/// - `0`: slow path / denied / untracked / write-watch / guard / unaligned base
+/// - `1`: direct host read-only (no `PAGE_NOACCESS`/`PAGE_GUARD` sibling)
+/// - `2`: direct host read-write (no stricter sibling)
+/// - `3`: committed & readable (and executable if `need_exec`), requires RO alias
+/// - `4`: committed & writable, requires RW alias
+pub fn VmTable.burst_probe_page(
+    t: VmTable,
+    gpage: u64,
+    need_write: bool,
+    need_exec: bool,
+) -> u8 {
+    let hps = t.host_page_size
+    if gpage == 0u64 || hps == 0u64 {
+        return 0u8
+    }
+    let .Some(idx) = find_alloc_index_containing(t, gpage) else { return 0u8 }
+    let .Some(a) = t.allocs.get_view(idx) else { return 0u8 }
+    if a.is_write_watch {
+        return 0u8
+    }
+    let rel = gpage - a.base
+    let .Some(ext) = find_extent_at(a.extents, rel) else { return 0u8 }
+    if ext.state != MEM_COMMIT || is_noaccess_or_guard_prot(ext.protect) {
+        return 0u8
+    }
+    if need_exec && !is_exec_protect(ext.protect) {
+        return 0u8
+    }
+    let logical_hp = effective_host_prot(ext.protect)
+    if logical_hp == port_guest_mem.PROT_NONE {
+        return 0u8
+    }
+    let writable = (logical_hp & port_guest_mem.PROT_WRITE) != 0u32
+    if need_write && !writable {
+        return 0u8
+    }
+    if !t.restrictive_subpage {
+        return if writable { 2u8 } else { 1u8 }
+    }
+    let hp_base = align_down64(gpage, hps)
+    if hp_base < a.base {
+        return 0u8
+    }
+    let rel_hp = hp_base - a.base
+    let sl_e = std.num.min(rel_hp + hps, a.size)
+    let need_r = false
+    let need_w = false
+    let n = a.extents.len()
+    let i = extent_lower_bound(a.extents, rel_hp)
+    while i < n {
+        let e = a.extents[i]
+        if e.offset >= sl_e { break }
+        if e.state == MEM_COMMIT {
+            if is_noaccess_or_guard_prot(e.protect) {
+                need_r = true
+                need_w = true
+                break
+            }
+            if (effective_host_prot(e.protect) & port_guest_mem.PROT_WRITE) == 0u32 {
+                need_w = true
+            }
+        }
+        i += 1u64
+    }
+    if writable && !need_w {
+        2u8
+    } else if !need_r && !need_write {
+        1u8
+    } else if need_write {
+        4u8
+    } else {
+        3u8
+    }
 }
 
 /// Read `dst.len()` bytes from `addr` into `dst` safely across 4 KiB subpages,

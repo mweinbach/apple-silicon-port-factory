@@ -253,6 +253,7 @@ pub fn nt_map_view_of_section(
     }
     if !guest_write_u64(base_addr_va, va) || !guest_write_u64(view_size_va, logical_len) {
         let _ = state.vm.unregister_mapped(va)
+        let _ = port_guest_mem.bump_atomic_freeze_epoch()
         let _ = (try port_guest_mem.vm_free(va, host_len)).is_ok()
         return STATUS_ACCESS_VIOLATION
     }
@@ -280,6 +281,7 @@ pub fn nt_unmap_view_of_section(
     let .Some((target, host_len, has_code)) = state.vm.unregister_view_containing(base_addr) else {
         return STATUS_NOT_MAPPED_VIEW
     }
+    let _ = port_guest_mem.bump_atomic_freeze_epoch()
     let _ = (try port_guest_mem.vm_free(target, host_len)).is_ok()
     if has_code {
         state.vm.record_code_invalidation(target, host_len)

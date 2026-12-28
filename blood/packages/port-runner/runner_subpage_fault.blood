@@ -794,12 +794,16 @@ priv fn try_emulate_subpage_stack_insn(
     }
 }
 
-priv fn string_op_info(mn: x86_ir.Mnemonic) -> Option<(u8, u64)> {
+priv fn string_op_info(insn: x86_ir.DecodedInsn) -> Option<(u8, u64)> {
     // kind: 1=movs, 2=stos, 3=lods, 4=cmps, 5=scas
-    match mn {
+    // `Mnemonic.Movsd` and `Mnemonic.Cmpsd` are shared with SSE2 scalar double
+    // instructions, which carry an XMM `.Reg` operand; legacy string forms use
+    // only `.Mem` operands (or zero explicit operands).
+    let has_reg_op = insn.op(0u8).kind == .Reg || insn.op(1u8).kind == .Reg
+    match insn.mnemonic {
         .Movsb => .Some((1u8, 1u64))
         .Movsw => .Some((1u8, 2u64))
-        .Movsd => .Some((1u8, 4u64))
+        .Movsd => if has_reg_op { .None } else { .Some((1u8, 4u64)) }
         .Movsq => .Some((1u8, 8u64))
         .Stosb => .Some((2u8, 1u64))
         .Stosw => .Some((2u8, 2u64))
@@ -811,7 +815,7 @@ priv fn string_op_info(mn: x86_ir.Mnemonic) -> Option<(u8, u64)> {
         .Lodsq => .Some((3u8, 8u64))
         .Cmpsb => .Some((4u8, 1u64))
         .Cmpsw => .Some((4u8, 2u64))
-        .Cmpsd => .Some((4u8, 4u64))
+        .Cmpsd => if has_reg_op { .None } else { .Some((4u8, 4u64)) }
         .Cmpsq => .Some((4u8, 8u64))
         .Scasb => .Some((5u8, 1u64))
         .Scasw => .Some((5u8, 2u64))
@@ -846,7 +850,7 @@ priv fn try_emulate_subpage_string_insn(
     if insn.addr_size_bits != 64u8 {
         return .Unhandled
     }
-    let .Some((kind, elem)) = string_op_info(insn.mnemonic) else {
+    let .Some((kind, elem)) = string_op_info(insn) else {
         return .Unhandled
     }
     let has_rep = (insn.flags & x86_ir.InsnFlags.REP) != 0u32
@@ -1065,6 +1069,28 @@ priv fn exec_subpage_single_mem_locked(
     .Some(step_res)
 }
 
+priv fn subpage_trace_unhandled(
+    h: RunnerHandle,
+    fault: port_signals.FaultInfo,
+    cur_rip: u64,
+    have: u64,
+    buf: [u8; 15],
+    reason: str,
+) needs { RunnerHostServices, OutputSink } {
+    if meta_trace_exceptions(h) {
+        eh_trace_emit(
+            h,
+            "subpage_unhandled",
+            fault.ntstatus,
+            cur_rip,
+            fault.fault_addr,
+            have.to_u32(),
+            pack_buf_u64_le(buf, 0u64, have),
+            reason,
+        )
+    }
+}
+
 priv fn try_emulate_subpage_fault(
     h: RunnerHandle,
     mut cpu: x86_cpu.Cpu,
@@ -1082,23 +1108,72 @@ priv fn try_emulate_subpage_fault(
     let fault_in_fetch = !is_write && fault.fault_addr >= cur_rip && fault.fault_addr - cur_rip < 15u64
     let is_exec = is_exec_kind || (fault_in_fetch && hpage_needs_alias_at(h, cur_rip, false))
     let buf: [u8; 15] = [0u8; 15]
+    if is_exec {
+        let (est0, eaddr0) = probe_subpage_exec_range(h, cur_rip, 1u64, is_exec_kind, bounce_va)
+        if est0 != 0u8 {
+            if est0 == 2u8 && is_exec_kind && eaddr0 == fault.fault_addr {
+                return .Unhandled
+            }
+            return dispatch_subpage_probe_err(h, mut cpu, est0, eaddr0, false, .Execute, orig_rsp, sentinel)
+        }
+    }
     let have = fetch_insn_bytes_subpage(h, cur_rip, mut buf, ps, fault.fault_addr, is_exec)
     if have == 0u64 {
         return .Unhandled
     }
-    let .Ok(insn) = x86_decode_ext.decode_ir(buf[0..have], cur_rip) else {
-        return .Unhandled
-    }
-    let ilen = insn.len.to_u64()
-    if is_exec {
-        let (est, eaddr) = probe_subpage_exec_range(h, cur_rip, ilen, is_exec_kind, bounce_va)
-        if est != 0u8 {
-            if est == 2u8 && is_exec_kind && eaddr == fault.fault_addr {
+    // On an instruction-fetch fault near a 4 KiB page boundary, decode ONLY the
+    // bytes on `cur_rip`'s already-verified 4 KiB page first. Only when the
+    // decoder reports `.Truncated` (instruction genuinely straddles into the
+    // next 4 KiB page) probe the next 4 KiB page for execute permission and
+    // re-fetch/decode across the boundary. This prevents feeding inaccessible or
+    // encrypted trailing bytes (or a truncated boundary slice) into the decoder
+    // and misreporting the fault on `cur_rip` instead of the next 4 KiB page,
+    // and avoids probing a trailing `PAGE_GUARD` for an instruction that fits on
+    // the first page.
+    let insn = if is_exec {
+        let rem0 = 4096u64 - (cur_rip & 4095u64)
+        if rem0 < 15u64 {
+            let p0_len = std.num.min(have, rem0)
+            match x86_decode_ext.decode_ir(buf[0u64..p0_len], cur_rip) {
+                .Ok(i0) => i0
+                .Err(.Truncated { .. }) if p0_len == rem0 => {
+                    let .Ok(next_pg) = try port_bytes.checked_add_u64(cur_rip, p0_len) else {
+                        return dispatch_subpage_probe_err(h, mut cpu, 2u8, 0u64, false, .Execute, orig_rsp, sentinel)
+                    }
+                    let (est2, eaddr2) = probe_subpage_exec_range(h, next_pg, 1u64, is_exec_kind, bounce_va)
+                    if est2 != 0u8 {
+                        return dispatch_subpage_probe_err(h, mut cpu, est2, eaddr2, false, .Execute, orig_rsp, sentinel)
+                    }
+                    have = fetch_insn_bytes_subpage(h, cur_rip, mut buf, ps, fault.fault_addr, is_exec)
+                    if have <= p0_len {
+                        subpage_trace_unhandled(h, fault, cur_rip, have, buf, "fetch_cross")
+                        return .Unhandled
+                    }
+                    let .Ok(i2) = x86_decode_ext.decode_ir(buf[0u64..have], cur_rip) else {
+                        subpage_trace_unhandled(h, fault, cur_rip, have, buf, "decode_cross")
+                        return .Unhandled
+                    }
+                    i2
+                }
+                .Err(_) => {
+                    subpage_trace_unhandled(h, fault, cur_rip, p0_len, buf, "decode_p0")
+                    return .Unhandled
+                }
+            }
+        } else {
+            let .Ok(i0) = x86_decode_ext.decode_ir(buf[0u64..have], cur_rip) else {
+                subpage_trace_unhandled(h, fault, cur_rip, have, buf, "decode_p0")
                 return .Unhandled
             }
-            return dispatch_subpage_probe_err(h, mut cpu, est, eaddr, false, .Execute, orig_rsp, sentinel)
+            i0
         }
+    } else {
+        let .Ok(i0) = x86_decode_ext.decode_ir(buf[0u64..have], cur_rip) else {
+            return .Unhandled
+        }
+        i0
     }
+    let ilen = insn.len.to_u64()
     let ictx = x86_interp.InterpCtx.with_segments(teb, 0u64).with_return_sentinel(sentinel)
     ictx.features = runner_cpuid_features()
     ictx.topo = x86_cpu.CpuTopology.with_cores(cpu_count)
@@ -1116,18 +1191,28 @@ priv fn try_emulate_subpage_fault(
 
     match insn.mnemonic {
         .Push | .Pop | .Call | .Ret | .Leave | .Pushf | .Pushfd | .Pushfq | .Popf | .Popfd | .Popfq => {
-            return try_emulate_subpage_stack_insn(
+            let sr = try_emulate_subpage_stack_insn(
                 h, mut cpu, insn, ictx, next_ip, fault, is_write, orig_rsp, sentinel, ps,
             )
+            if is_exec && sr is .Unhandled {
+                subpage_trace_unhandled(h, fault, cur_rip, have, buf, "stack")
+            }
+            return sr
         }
-        .Retf | .Enter => return .Unhandled
+        .Retf | .Enter => {
+            if is_exec { subpage_trace_unhandled(h, fault, cur_rip, have, buf, "retf_enter") }
+            return .Unhandled
+        }
         _ => {}
     }
-    let has_rep = (insn.flags & (x86_ir.InsnFlags.REP | x86_ir.InsnFlags.REPNE)) != 0u32
-    if has_rep || string_op_info(insn.mnemonic).is_some() {
-        return try_emulate_subpage_string_insn(
+    if string_op_info(insn).is_some() {
+        let sr = try_emulate_subpage_string_insn(
             h, mut cpu, insn, ictx, next_ip, fault, is_write, orig_rsp, sentinel, ps, bounce_va,
         )
+        if is_exec && sr is .Unhandled {
+            subpage_trace_unhandled(h, fault, cur_rip, have, buf, "string")
+        }
+        return sr
     }
 
     let n_ops = std.num.min(insn.op_count.to_u64(), x86_ir.MAX_OPERANDS)
@@ -1161,6 +1246,7 @@ priv fn try_emulate_subpage_fault(
         return finish_subpage_step(h, mut cpu, insn, cur_rip, step_res, orig_rsp, sentinel)
     }
     if !found || mem_count != 1u64 || insn.mnemonic == .Lea || mem_sz == 0u64 {
+        if is_exec { subpage_trace_unhandled(h, fault, cur_rip, have, buf, "mem_shape") }
         return .Unhandled
     }
     let insn_writes = is_write || insn_writes_mem_operand(insn, mem_idx)
@@ -1214,7 +1300,10 @@ priv fn try_emulate_subpage_fault(
             h, mut cpu, insn, ictx, mem_idx, mem_ea, mem_sz, last_addr, insn_writes, is_atomic, ps, bounce_va,
         ) {
             .Some(r) => r
-            .None => return .Unhandled
+            .None => {
+                if is_exec { subpage_trace_unhandled(h, fault, cur_rip, have, buf, "alias_exec") }
+                return .Unhandled
+            }
         }
     }
     finish_subpage_step(h, mut cpu, insn, cur_rip, step_res, orig_rsp, sentinel)

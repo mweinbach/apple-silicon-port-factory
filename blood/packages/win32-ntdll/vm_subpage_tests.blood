@@ -271,13 +271,36 @@ test "VmTable subpage safe read write terminated scan PAGE_GUARD write_watch and
             assert state.vm.register_image_section(img, hps, PAGE_NOACCESS)
             state.vm.recompute_subpage_flag()
             assert state.vm.restricted_hpage_count == 1u64
+            let ep_before = port_guest_mem.atomic_freeze_epoch()
             let _ = guest_write_u64(p_base, img)
             let _ = guest_write_u64(p_size, GUEST_PAGE_SIZE)
             assert nt_protect_virtual_memory(
                 mut state, CURRENT_PROCESS_HANDLE, p_base, p_size, PAGE_EXECUTE_READ, old_va,
             ) == STATUS_SUCCESS
+            assert port_guest_mem.atomic_freeze_epoch() > ep_before
             assert port_guest_mem.was_hpage_recently_protected(img)
             assert state.vm.restricted_hpage_count == 1u64
+            // `burst_probe_page`: subpage 0 is PAGE_EXECUTE_READ next to PAGE_NOACCESS -> 3 (aliased RO),
+            // write rejected -> 0, sibling NOACCESS -> 0, PAGE_GUARD -> 0 without clearing guard.
+            assert state.vm.burst_probe_page(img, false, true) == 3u8
+            assert state.vm.burst_probe_page(img, false, false) == 3u8
+            assert state.vm.burst_probe_page(img, true, false) == 0u8
+            assert state.vm.burst_probe_page(img + GUEST_PAGE_SIZE, false, true) == 0u8
+            let _ = guest_write_u64(p_base, img + GUEST_PAGE_SIZE)
+            let _ = guest_write_u64(p_size, hps - GUEST_PAGE_SIZE)
+            assert nt_protect_virtual_memory(
+                mut state, CURRENT_PROCESS_HANDLE, p_base, p_size, PAGE_EXECUTE_READ, old_va,
+            ) == STATUS_SUCCESS
+            // Once all siblings are PAGE_EXECUTE_READ, burst_probe_page returns 1 (direct RO).
+            assert state.vm.burst_probe_page(img, false, true) == 1u8
+            let _ = guest_write_u64(p_base, img + GUEST_PAGE_SIZE)
+            let _ = guest_write_u64(p_size, GUEST_PAGE_SIZE)
+            assert nt_protect_virtual_memory(
+                mut state, CURRENT_PROCESS_HANDLE, p_base, p_size, PAGE_READWRITE | PAGE_GUARD, old_va,
+            ) == STATUS_SUCCESS
+            assert state.vm.burst_probe_page(img + GUEST_PAGE_SIZE, false, false) == 0u8
+            // Guard must remain armed after pure read-only burst_probe_page.
+            assert state.vm.handle_access_fault(img + GUEST_PAGE_SIZE, false) == .GuardPage
             assert state.vm.unregister_mapped_image(img)
             state.vm.recompute_subpage_flag()
         }

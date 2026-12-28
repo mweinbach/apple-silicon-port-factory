@@ -168,6 +168,18 @@ test "subpage_exec_emulates_lea_data_cf_and_rejects_noaccess_data" {
         sf_write_bytes(code_base + 0x90u64, [0x0Fu8, 0x1Fu8, 0x44u8, 0x00u8, 0x00u8])
         //   +0xA0: sub rsp, 0x28                 (48 83 ec 28)          -> 4 bytes (mem_count == 0)
         sf_write_bytes(code_base + 0xA0u64, [0x48u8, 0x83u8, 0xECu8, 0x28u8])
+        //   +0xB0: movsd xmm1, qword ptr [rdx+0x10] (f2 0f 10 4a 10)    -> 5 bytes (SSE2, NOT string movsd)
+        sf_write_bytes(code_base + 0xB0u64, [0xF2u8, 0x0Fu8, 0x10u8, 0x4Au8, 0x10u8])
+        //   +0xB8: movsd qword ptr [rcx+0x18], xmm1 (f2 0f 11 49 18)    -> 5 bytes (SSE2 store)
+        sf_write_bytes(code_base + 0xB8u64, [0xF2u8, 0x0Fu8, 0x11u8, 0x49u8, 0x18u8])
+        //   +0xC0: movsd xmm2, xmm1              (f2 0f 10 d1)          -> 4 bytes (SSE2 reg-reg)
+        sf_write_bytes(code_base + 0xC0u64, [0xF2u8, 0x0Fu8, 0x10u8, 0xD1u8])
+        //   +0xC8: cmpsd xmm2, qword ptr [rdx+0x10], 0 (f2 0f c2 52 10 00) -> 6 bytes (SSE2, NOT string cmpsd)
+        sf_write_bytes(code_base + 0xC8u64, [0xF2u8, 0x0Fu8, 0xC2u8, 0x52u8, 0x10u8, 0x00u8])
+        //   +0xD0: movsd (string 32-bit)         (a5)                   -> 1 byte
+        sf_write_bytes(code_base + 0xD0u64, [0xA5u8])
+        //   +0xD4: cmpsd (string 32-bit)         (a7)                   -> 1 byte
+        sf_write_bytes(code_base + 0xD4u64, [0xA7u8])
         //   +0xFFE: mov rax, 0x1122334455667788  (48 b8 ...)            -> 10 bytes straddling into subpage 1 (NOACCESS)
         sf_write_bytes(code_base + 0xFFEu64, [0x48u8, 0xB8u8, 0x88u8, 0x77u8, 0x66u8, 0x55u8, 0x44u8, 0x33u8, 0x22u8, 0x11u8])
 
@@ -175,6 +187,8 @@ test "subpage_exec_emulates_lea_data_cf_and_rejects_noaccess_data" {
         let ro_sub = code_base + 0x2000u64
         port_guest_mem.GuestMemSys.wr_u32(ro_sub, 0x1357_2468u32)
         port_guest_mem.GuestMemSys.wr_u64(ro_sub + 0x10u64, code_base + 0x90u64)
+        let f64_bits: u64 = 0x4009_21FB_5444_2D18u64
+        port_guest_mem.GuestMemSys.wr_u64(ro_sub + 0x20u64, f64_bits)
         // Put a `nop` on subpage 2 to verify non-exec Execute fault is rejected.
         sf_write_bytes(ro_sub + 0x40u64, [0x90u8])
 
@@ -299,6 +313,65 @@ test "subpage_exec_emulates_lea_data_cf_and_rejects_noaccess_data" {
             assert r9 is .Resumed
             assert cpu.rip == code_base + 0x95u64
 
+            // 9b. SSE2 `movsd`/`cmpsd` must NOT be misrouted as legacy string ops when
+            // `rsi`/`rdi` hold unmapped addresses; legacy `0xA5`/`0xA7` still route as string ops.
+            let unmapped_si: u64 = 0x58u64
+            let unmapped_di: u64 = 0x68u64
+            cpu.gpr[x86_cpu.GPR_RSI] = unmapped_si
+            cpu.gpr[x86_cpu.GPR_RDI] = unmapped_di
+            cpu.gpr[x86_cpu.GPR_RDX] = ro_sub + 0x10u64
+            cpu.gpr[x86_cpu.GPR_RCX] = rw_sub + 0x10u64
+            cpu.xmm_set(1u8, 0x1111u64, 0x2222u64)
+            cpu.xmm_set(2u8, 0x3333u64, 0xDEAD_BEEF_CAFE_BABEu64)
+
+            cpu.rip = code_base + 0xB0u64
+            let r9_ml = try_emulate_subpage_fault(h, mut cpu, sf_exec_fault(cpu.rip), false, teb_page, sentinel, orig_rsp, ps, bounce, 2u32)
+            assert r9_ml is .Resumed
+            assert cpu.rip == code_base + 0xB5u64
+            assert cpu.xmm_get(1u8) == (f64_bits, 0u64)
+            assert cpu.gpr[x86_cpu.GPR_RSI] == unmapped_si && cpu.gpr[x86_cpu.GPR_RDI] == unmapped_di
+
+            cpu.rip = code_base + 0xB8u64
+            let r9_ms = try_emulate_subpage_fault(h, mut cpu, sf_exec_fault(cpu.rip), false, teb_page, sentinel, orig_rsp, ps, bounce, 2u32)
+            assert r9_ms is .Resumed
+            assert cpu.rip == code_base + 0xBDu64
+            assert subpage_read_u64_le(h, rw_sub + 0x28u64, ps) == .Some(f64_bits)
+            assert cpu.gpr[x86_cpu.GPR_RSI] == unmapped_si && cpu.gpr[x86_cpu.GPR_RDI] == unmapped_di
+
+            cpu.rip = code_base + 0xC0u64
+            let r9_mr = try_emulate_subpage_fault(h, mut cpu, sf_exec_fault(cpu.rip), false, teb_page, sentinel, orig_rsp, ps, bounce, 2u32)
+            assert r9_mr is .Resumed
+            assert cpu.rip == code_base + 0xC4u64
+            assert cpu.xmm_get(2u8) == (f64_bits, 0xDEAD_BEEF_CAFE_BABEu64)
+
+            cpu.rip = code_base + 0xC8u64
+            let r9_cm = try_emulate_subpage_fault(h, mut cpu, sf_exec_fault(cpu.rip), false, teb_page, sentinel, orig_rsp, ps, bounce, 2u32)
+            assert r9_cm is .Resumed
+            assert cpu.rip == code_base + 0xCEu64
+            assert cpu.xmm_get(2u8) == (std.u64.MAX, 0xDEAD_BEEF_CAFE_BABEu64)
+            assert cpu.gpr[x86_cpu.GPR_RSI] == unmapped_si && cpu.gpr[x86_cpu.GPR_RDI] == unmapped_di
+
+            cpu.set_rflags(0x2u32)
+            cpu.gpr[x86_cpu.GPR_RSI] = ro_sub
+            cpu.gpr[x86_cpu.GPR_RDI] = rw_sub + 0x40u64
+            cpu.rip = code_base + 0xD0u64
+            let r9_sm = try_emulate_subpage_fault(h, mut cpu, sf_exec_fault(cpu.rip), false, teb_page, sentinel, orig_rsp, ps, bounce, 2u32)
+            assert r9_sm is .Resumed
+            assert cpu.rip == code_base + 0xD1u64
+            assert cpu.gpr[x86_cpu.GPR_RSI] == ro_sub + 4u64 && cpu.gpr[x86_cpu.GPR_RDI] == rw_sub + 0x44u64
+            let copied: [u8; 4] = [0u8; 4]
+            assert subpage_copy_read(h, rw_sub + 0x40u64, ps, mut copied)
+            assert std.bytes.load_u32_le(copied, 0u64) == 0x1357_2468u32
+
+            cpu.gpr[x86_cpu.GPR_RSI] = ro_sub
+            cpu.gpr[x86_cpu.GPR_RDI] = rw_sub + 0x40u64
+            cpu.rip = code_base + 0xD4u64
+            let r9_sc = try_emulate_subpage_fault(h, mut cpu, sf_exec_fault(cpu.rip), false, teb_page, sentinel, orig_rsp, ps, bounce, 2u32)
+            assert r9_sc is .Resumed
+            assert cpu.rip == code_base + 0xD5u64
+            assert (cpu.rflags() & (1u32 << 6u32)) != 0u32
+            assert cpu.gpr[x86_cpu.GPR_RSI] == ro_sub + 4u64 && cpu.gpr[x86_cpu.GPR_RDI] == rw_sub + 0x44u64
+
             // 10. Negative: data load from PAGE_NOACCESS sibling faults with 0xc0000005.
             provide { SfStderrSink(std.sync.Shared.share(stderr_buf)) } {
                 cpu.rip = code_base + 0x10u64
@@ -324,15 +397,138 @@ test "subpage_exec_emulates_lea_data_cf_and_rejects_noaccess_data" {
                 cpu.rip = code_base + 0xFFEu64
                 let r_strad = try_emulate_subpage_fault(h, mut cpu, sf_exec_fault(cpu.rip), false, teb_page, sentinel, orig_rsp, ps, bounce, 2u32)
                 assert r_strad is .Done(.Stopped(.Fault { exit_code: ec3, .. })) && ec3 == EXIT_FAULT
+
+                // 14. Negative: SSE2 `movsd` store to PAGE_READONLY sibling faults on the RO address (not `rdi`).
+                cpu.gpr[x86_cpu.GPR_RSI] = unmapped_si
+                cpu.gpr[x86_cpu.GPR_RDI] = unmapped_di
+                cpu.gpr[x86_cpu.GPR_RCX] = ro_sub + 0x10u64
+                cpu.rip = code_base + 0xB8u64
+                let r_ms_ro = try_emulate_subpage_fault(h, mut cpu, sf_exec_fault(cpu.rip), false, teb_page, sentinel, orig_rsp, ps, bounce, 2u32)
+                assert r_ms_ro is .Done(.Stopped(.Fault { exit_code: ec4, .. })) && ec4 == EXIT_FAULT
             }
             let log = std.sync.Shared.with_mutex(stderr_buf) { mut out => std.text.from_utf8_lossy(out.view_of()) }
             let na_hex = win32_abi_core.format_hex_u64(na_sub + 0x18u64)
             let ro_hex = win32_abi_core.format_hex_u64(ro_sub + 0x04u64)
+            let ro_ms_hex = win32_abi_core.format_hex_u64(ro_sub + 0x28u64)
             let strad_hex = win32_abi_core.format_hex_u64(na_sub)
             assert log.contains("0xc0000005")
             assert log.contains("addr=$na_hex")
             assert log.contains("addr=$ro_hex")
+            assert log.contains("addr=$ro_ms_hex")
             assert log.contains("addr=$strad_hex")
+
+            // 15-17. Cross-4K and cross-16K instruction straddles must decode only
+            // bytes on the first verified 4 KiB page before probing/reading the next
+            // page (so inaccessible trailing bytes like `0xD0` after `48 8D` that
+            // would form `InvalidModRm` `lea rdx, rax` still fault on the next page,
+            // and a complete instruction fitting before a `PAGE_GUARD` does not trip it).
+            let code2 = sf_vm_alloc_rw(h, ps * 2u64)
+            assert code2 != 0u64
+            defer sf_vm_free(h, code2)
+            let c2_na = code2 + 0x1000u64
+            let c2_p2 = code2 + 0x2000u64
+            let c2_p3 = code2 + 0x3000u64
+            let c2_hp1 = code2 + ps
+            // Subpage 0 (+0xFFE): `48 8D` (lea prefix) straddling into `c2_na` starting with `0xD0`.
+            sf_write_bytes(code2 + 0xFFEu64, [0x48u8, 0x8Du8])
+            sf_write_bytes(c2_na, [0xD0u8, 0x00u8, 0x00u8, 0x00u8])
+            // Subpage 2 (+0x2FFE): complete 2-byte `33 C0` (`xor eax, eax`) before PAGE_GUARD subpage 3.
+            // Subpage 3 (+0x3FFC): `48 8D` straddling into `c2_hp1` (next 16 KiB host page) starting with `0xD0`.
+            sf_write_bytes(c2_p2 + 0xFFEu64, [0x33u8, 0xC0u8])
+            sf_write_bytes(c2_p3 + 0x00u64, [0xD0u8])
+            sf_write_bytes(c2_p2 + 0xFFAu64, [0x48u8, 0x8Du8, 0x05u8, 0x01u8])
+            sf_write_bytes(c2_p3 + 0xFFEu64, [0x48u8, 0x8Du8])
+            sf_write_bytes(c2_hp1, [0xD0u8, 0x12u8, 0x4Cu8, 0x3Au8])
+
+            assert sf_vm_protect(h, code2, 4096u64, win32_ntdll.PAGE_EXECUTE_READ) >= 0i32
+            assert sf_vm_protect(h, c2_na, 4096u64, 0x01u32) >= 0i32
+            assert sf_vm_protect(h, c2_p2, 4096u64, win32_ntdll.PAGE_EXECUTE_READ) >= 0i32
+            assert sf_vm_protect(h, c2_p3, 4096u64, win32_ntdll.PAGE_EXECUTE_READ | 0x100u32) >= 0i32
+            assert sf_vm_protect(h, c2_hp1, ps, 0x01u32) >= 0i32
+
+            // Complete 2-byte `xor eax, eax` at `c2_p2 + 0xFFE` must NOT trip `c2_p3`'s PAGE_GUARD.
+            cpu.gpr[x86_cpu.GPR_RAX] = 0x1234u64
+            cpu.rip = c2_p2 + 0xFFEu64
+            let r15_fit = try_emulate_subpage_fault(h, mut cpu, sf_exec_fault(cpu.rip), false, teb_page, sentinel, orig_rsp, ps, bounce, 2u32)
+            assert r15_fit is .Resumed
+            assert cpu.rip == c2_p3
+            assert cpu.gpr[x86_cpu.GPR_RAX] == 0u64
+
+            let log2_buf = std.sync.Shared.new_mutex(Vec<u8>.new())
+            defer sf_close_stderr(move log2_buf)
+            provide { SfStderrSink(std.sync.Shared.share(log2_buf)) } {
+                // Same-16K-page straddle `48 8D` | `D0` -> AV at `c2_na` (NOT `.Unhandled` at `+0xFFE`).
+                cpu.rip = code2 + 0xFFEu64
+                let r15_s4 = try_emulate_subpage_fault(h, mut cpu, sf_exec_fault(cpu.rip), false, teb_page, sentinel, orig_rsp, ps, bounce, 2u32)
+                assert r15_s4 is .Done(.Stopped(.Fault { exit_code: e15a, .. })) && e15a == EXIT_FAULT
+
+                // Straddle into PAGE_GUARD `c2_p3` -> 0x80000001 at `c2_p3` (proves guard stayed armed above, and clears it now).
+                cpu.rip = c2_p2 + 0xFFAu64
+                let r16_g = try_emulate_subpage_fault(h, mut cpu, sf_exec_fault(cpu.rip), false, teb_page, sentinel, orig_rsp, ps, bounce, 2u32)
+                assert r16_g is .Done(.Stopped(.Fault { exit_code: e16, .. })) && e16 == EXIT_FAULT
+
+                // Cross-16K-page straddle `48 8D` | `D0` (now that `c2_p3` guard is cleared) -> AV at `c2_hp1`.
+                cpu.rip = c2_p3 + 0xFFEu64
+                let r17_s16 = try_emulate_subpage_fault(h, mut cpu, sf_exec_fault(cpu.rip), false, teb_page, sentinel, orig_rsp, ps, bounce, 2u32)
+                assert r17_s16 is .Done(.Stopped(.Fault { exit_code: e17, .. })) && e17 == EXIT_FAULT
+            }
+            let log2 = std.sync.Shared.with_mutex(log2_buf) { mut out => std.text.from_utf8_lossy(out.view_of()) }
+            assert log2.contains("FAULT 0xc0000005") && log2.contains("addr=${win32_abi_core.format_hex_u64(c2_na)}")
+            assert log2.contains("FAULT 0x80000001") && log2.contains("addr=${win32_abi_core.format_hex_u64(c2_p3)}")
+            assert log2.contains("addr=${win32_abi_core.format_hex_u64(c2_hp1)}")
+
+            // 18. `try_emulate_subpage_fault_burst` executes a multi-instruction sequence
+            // (push, call, mov from aliased RO sibling, movsd, ret, pop, ret to sentinel)
+            // inside one call with `burst_ran > 1` and stops cleanly on a 4K straddle.
+            let c3 = sf_vm_alloc_rw(h, ps)
+            assert c3 != 0u64
+            defer sf_vm_free(h, c3)
+            let c3_na = c3 + 0x1000u64
+            let c3_ro = c3 + 0x2000u64
+            port_guest_mem.GuestMemSys.wr_u64(c3_ro + 0x10u64, 0x0000_0000_0000_002Au64)
+            port_guest_mem.GuestMemSys.wr_u64(c3_ro + 0x18u64, f64_bits)
+            // +0x00: push rbx (53)
+            // +0x01: xor eax, eax (33 c0)
+            // +0x03: call +0x10 (e8 08 00 00 00) -> +0x10
+            // +0x08: add rax, 1 (48 83 c0 01)
+            // +0x0C: pop rbx (5b)
+            // +0x0D: ret (c3)
+            // +0x10: mov rax, [rdx+0x10] (48 8b 42 10)
+            // +0x14: movsd xmm3, [rdx+0x18] (f2 0f 10 5a 18)
+            // +0x19: ret (c3)
+            sf_write_bytes(c3 + 0x00u64, [0x53u8, 0x33u8, 0xC0u8, 0xE8u8, 0x08u8, 0x00u8, 0x00u8, 0x00u8, 0x48u8, 0x83u8, 0xC0u8, 0x01u8, 0x5Bu8, 0xC3u8])
+            sf_write_bytes(c3 + 0x10u64, [0x48u8, 0x8Bu8, 0x42u8, 0x10u8, 0xF2u8, 0x0Fu8, 0x10u8, 0x5Au8, 0x18u8, 0xC3u8])
+            // +0xFFC: xor eax, eax (33 c0); +0xFFE: lea prefix (48 8d) straddling into c3_na (0xd0)
+            sf_write_bytes(c3 + 0xFFCu64, [0x33u8, 0xC0u8, 0x48u8, 0x8Du8])
+            sf_write_bytes(c3_na, [0xD0u8])
+            assert sf_vm_protect(h, c3, 4096u64, win32_ntdll.PAGE_EXECUTE_READ) >= 0i32
+            assert sf_vm_protect(h, c3_na, 4096u64, 0x01u32) >= 0i32
+            assert sf_vm_protect(h, c3_ro, 4096u64, 0x02u32) >= 0i32
+
+            port_guest_mem.GuestMemSys.wr_u64(orig_rsp - 8u64, sentinel)
+            cpu.gpr[x86_cpu.GPR_RSP] = orig_rsp - 8u64
+            cpu.gpr[x86_cpu.GPR_RBX] = 0xBEEFu64
+            cpu.gpr[x86_cpu.GPR_RDX] = c3_ro
+            cpu.gpr[x86_cpu.GPR_RSI] = unmapped_si
+            cpu.gpr[x86_cpu.GPR_RDI] = unmapped_di
+            cpu.xmm_set(3u8, 0u64, 0u64)
+            cpu.rip = c3
+            let b_ran: u64 = 0u64
+            let rb = try_emulate_subpage_fault_burst(h, mut cpu, sf_exec_fault(cpu.rip), false, teb_page, sentinel, orig_rsp, ps, bounce, 2u32, mut b_ran)
+            assert rb is .Done(.Returned { rax: 43u64 })
+            assert b_ran == 9u64
+            assert cpu.gpr[x86_cpu.GPR_RBX] == 0xBEEFu64
+            assert cpu.xmm_get(3u8) == (f64_bits, 0u64)
+
+            // Burst stops right before the 4K-straddling instruction at `c3 + 0xFFE`.
+            cpu.gpr[x86_cpu.GPR_RAX] = 99u64
+            cpu.rip = c3 + 0xFFCu64
+            let b_ran2: u64 = 0u64
+            let rb2 = try_emulate_subpage_fault_burst(h, mut cpu, sf_exec_fault(cpu.rip), false, teb_page, sentinel, orig_rsp, ps, bounce, 2u32, mut b_ran2)
+            assert rb2 is .Resumed
+            assert b_ran2 == 1u64
+            assert cpu.rip == c3 + 0xFFEu64
+            assert cpu.gpr[x86_cpu.GPR_RAX] == 0u64
         }
     }
 }

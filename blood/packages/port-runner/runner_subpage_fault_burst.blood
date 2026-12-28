@@ -1,0 +1,406 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Epoch-guarded burst emulation for guest code executing on logically
+/// executable 4 KiB subpages sharing a 16 KiB host page kept `PROT_NONE` by a
+/// `PAGE_NOACCESS` or `PAGE_GUARD` sibling.
+///
+/// Reuses strictly call-scoped, read-only `SubpageAlias` mappings (all unmapped
+/// via `defer` before returning or dispatching any exception/syscall/host call)
+/// and a small 4 KiB data-page mode cache, guarded on every instruction by
+/// `port_guest_mem.atomic_freeze_epoch()` and `has_terminating_threads(h)`.
+/// Breaks out immediately whenever `cpu.rip` leaves restricted pages (handing
+/// execution back to the ARM64 JIT), crosses a 4 KiB boundary mid-instruction,
+/// encounters an unverified/guarded/write-watch/writable-alias/atomic/string/
+/// trap/special instruction, or hits `SUBPAGE_BURST_MAX_STEPS`.
+namespace port_runner
+
+priv const SUBPAGE_BURST_MAX_STEPS: u64 = 2048u64
+priv const SUBPAGE_BURST_ALIAS_SLOTS: u64 = 8u64
+priv const SUBPAGE_BURST_DATA_SLOTS: u64 = 16u64
+priv const SUBPAGE_PROBE_DIRECT_RO: u8 = 1u8
+priv const SUBPAGE_PROBE_DIRECT_RW: u8 = 2u8
+priv const SUBPAGE_PROBE_ALIASED_RO: u8 = 3u8
+
+priv fn subpage_burst_is_special(mn: x86_ir.Mnemonic) -> bool {
+    match mn {
+        .Pusha | .Pushad | .Popa | .Popad | .Pushf | .Pushfd | .Popf | .Popfd
+        | .Enter | .Retf | .Iret | .Iretd | .Iretq | .Xlatb
+        | .Maskmovq | .Maskmovdqu | .Vmaskmovdqu | .Vmaskmovps | .Vmaskmovpd
+        | .Vpmaskmovd | .Vpmaskmovq
+        | .Vpgatherdd | .Vpgatherdq | .Vpgatherqd | .Vpgatherqq
+        | .Vgatherdps | .Vgatherdpd | .Vgatherqps | .Vgatherqpd
+        | .Insb | .Insw | .Insd | .Outsb | .Outsw | .Outsd
+        | .Clflush | .Clflushopt | .Clwb | .Cldemote | .Monitor | .Mwait
+        | .Fxsave | .Fxrstor | .Xsave | .Xrstor | .Ldmxcsr | .Stmxcsr
+        | .Fldenv | .Fstenv | .Fnstenv | .Fsave | .Fnsave | .Frstor
+        | .Fldcw | .Fstcw | .Fnstcw | .Fstsw | .Fnstsw
+        | .Lgdt | .Sgdt | .Lidt | .Sidt | .Invlpg | .Invpcid
+        | .Bound | .Into | .Int | .Int1 | .Int3
+        | .Syscall | .Sysenter | .Sysret | .Sysretq | .Ud2 | .Invalid => true
+        _ => false
+    }
+}
+
+priv fn subpage_burst_probe_and_alias(
+    h: RunnerHandle,
+    gpage: u64,
+    hp: u64,
+    need_write: bool,
+    need_exec: bool,
+    need_alias_map: bool,
+    expected_ep: u64,
+) -> (u8, u64, u64, bool) needs { port_guest_mem.GuestMemSys } {
+    let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+        return (0u8, 0u64, 0u64, false)
+    }
+    let cur_ep = port_guest_mem.atomic_freeze_epoch()
+    if cur_ep != expected_ep {
+        put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+        return (0u8, 0u64, 0u64, true)
+    }
+    let mode = nt.vm.burst_probe_page(gpage, need_write, need_exec)
+    let abase: u64 = 0u64
+    let alen: u64 = 0u64
+    if need_alias_map && mode == SUBPAGE_PROBE_ALIASED_RO {
+        if nt.vm.map_subpage_alias(hp, false) is .Some(al) {
+            abase = al.alias_base
+            alen = al.len
+        } else {
+            mode = 0u8
+        }
+    }
+    put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+    (mode, abase, alen, false)
+}
+
+priv fn subpage_burst_check_direct_span(
+    h: RunnerHandle,
+    ea: u64,
+    sz: u64,
+    need_write: bool,
+    teb: u64,
+    ep: u64,
+    mut data_gpages: [u64; 16],
+    mut data_modes: [u8; 16],
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if ea == 0u64 || sz == 0u64 || ea > std.u64.MAX - (sz - 1u64) {
+        return false
+    }
+    if !need_write && teb != 0u64 && ea >= teb && (ea - teb) <= 4096u64 && sz <= 4096u64 - (ea - teb) {
+        return true
+    }
+    let gmask = std.u64.MAX ^ 4095u64
+    let gp = ea & gmask
+    if ((ea + sz - 1u64) & gmask) != gp {
+        return false
+    }
+    let dslot = (gp >> 12u32) & (SUBPAGE_BURST_DATA_SLOTS - 1u64)
+    let mode: u8 = if data_gpages[dslot] == gp { data_modes[dslot] } else { 0u8 }
+    if mode == SUBPAGE_PROBE_DIRECT_RW || (!need_write && mode == SUBPAGE_PROBE_DIRECT_RO) {
+        return true
+    }
+    if mode != 0u8 && (need_write || mode == SUBPAGE_PROBE_ALIASED_RO) {
+        return false
+    }
+    let (pm, _, _, changed) = subpage_burst_probe_and_alias(h, gp, gp, need_write, false, false, ep)
+    if changed {
+        return false
+    }
+    if pm == SUBPAGE_PROBE_DIRECT_RO || pm == SUBPAGE_PROBE_DIRECT_RW || (!need_write && pm == SUBPAGE_PROBE_ALIASED_RO) {
+        data_gpages[dslot] = gp
+        data_modes[dslot] = pm
+    }
+    pm == SUBPAGE_PROBE_DIRECT_RW || (!need_write && pm == SUBPAGE_PROBE_DIRECT_RO)
+}
+
+priv fn subpage_burst_ensure_ro_alias(
+    h: RunnerHandle,
+    gpage: u64,
+    hp: u64,
+    ep: u64,
+    mut alias_hps: [u64; 8],
+    mut alias_bases: [u64; 8],
+    mut alias_lens: [u64; 8],
+    mut alias_exec_mask: [u8; 8],
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let slot = (hp >> 14u32) & (SUBPAGE_BURST_ALIAS_SLOTS - 1u64)
+    if alias_bases[slot] != 0u64 && alias_hps[slot] == hp {
+        return alias_bases[slot]
+    }
+    let (pm, abase, alen, changed) = subpage_burst_probe_and_alias(h, gpage, hp, false, false, true, ep)
+    if changed || pm != SUBPAGE_PROBE_ALIASED_RO || abase == 0u64 {
+        return 0u64
+    }
+    if alias_bases[slot] != 0u64 {
+        win32_ntdll.unmap_subpage_alias(win32_ntdll.SubpageAlias {
+            alias_base: alias_bases[slot]
+            len: alias_lens[slot]
+            guest_base: alias_hps[slot]
+        })
+    }
+    alias_hps[slot] = hp
+    alias_bases[slot] = abase
+    alias_lens[slot] = alen
+    alias_exec_mask[slot] = 0u8
+    abase
+}
+
+priv fn subpage_exec_burst_inner(
+    h: RunnerHandle,
+    mut cpu: x86_cpu.Cpu,
+    teb: u64,
+    sentinel: u64,
+    ps: u64,
+    cpu_count: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let alias_hps: [u64; 8] = [0u64; 8]
+    let alias_bases: [u64; 8] = [0u64; 8]
+    let alias_lens: [u64; 8] = [0u64; 8]
+    let alias_exec_mask: [u8; 8] = [0u8; 8]
+    defer {
+        for i in 0u64..SUBPAGE_BURST_ALIAS_SLOTS {
+            if alias_bases[i] != 0u64 {
+                win32_ntdll.unmap_subpage_alias(win32_ntdll.SubpageAlias {
+                    alias_base: alias_bases[i]
+                    len: alias_lens[i]
+                    guest_base: alias_hps[i]
+                })
+            }
+        }
+    }
+    let data_gpages: [u64; 16] = [0u64; 16]
+    let data_modes: [u8; 16] = [0u8; 16]
+    let ep = port_guest_mem.atomic_freeze_epoch()
+    let gmask = std.u64.MAX ^ 4095u64
+    let hmask = std.u64.MAX ^ (ps - 1u64)
+    let kbase = win32_abi_core.KUSER_SHARED_DATA_VA
+    let kend = kbase + win32_abi_core.KUSER_SHARED_DATA_SIZE
+    let ictx = x86_interp.InterpCtx.with_segments(teb, 0u64).with_return_sentinel(sentinel)
+    ictx.features = runner_cpuid_features()
+    ictx.topo = x86_cpu.CpuTopology.with_cores(cpu_count)
+    ictx.tso = true
+    let buf: [u8; 15] = [0u8; 15]
+    let steps: u64 = 0u64
+
+    while steps < SUBPAGE_BURST_MAX_STEPS {
+        if port_guest_mem.atomic_freeze_epoch() != ep || has_terminating_threads(h) {
+            break
+        }
+        let cur_rip = cpu.rip
+        if cur_rip == 0u64 || cur_rip == sentinel || cur_rip >= 0xFFFF_0000_0000_0000u64 {
+            break
+        }
+        let gp = cur_rip & gmask
+        let hp = cur_rip & hmask
+        let sub_bit: u8 = (1u64 << ((gp - hp) >> 12u32)).to_u8()
+        let cslot = (hp >> 14u32) & (SUBPAGE_BURST_ALIAS_SLOTS - 1u64)
+        let code_base: u64 = if alias_bases[cslot] != 0u64 && alias_hps[cslot] == hp && (alias_exec_mask[cslot] & sub_bit) != 0u8 {
+            alias_bases[cslot]
+        } else {
+            let have_hp = alias_bases[cslot] != 0u64 && alias_hps[cslot] == hp
+            let (pm, abase, alen, changed) = subpage_burst_probe_and_alias(h, gp, hp, false, true, !have_hp, ep)
+            if changed || pm != SUBPAGE_PROBE_ALIASED_RO {
+                break
+            }
+            if !have_hp {
+                if abase == 0u64 { break }
+                if alias_bases[cslot] != 0u64 {
+                    win32_ntdll.unmap_subpage_alias(win32_ntdll.SubpageAlias {
+                        alias_base: alias_bases[cslot]
+                        len: alias_lens[cslot]
+                        guest_base: alias_hps[cslot]
+                    })
+                }
+                alias_hps[cslot] = hp
+                alias_bases[cslot] = abase
+                alias_lens[cslot] = alen
+                alias_exec_mask[cslot] = sub_bit
+                abase
+            } else {
+                alias_exec_mask[cslot] = alias_exec_mask[cslot] | sub_bit
+                alias_bases[cslot]
+            }
+        }
+        let rem0 = 4096u64 - (cur_rip & 4095u64)
+        let want = std.num.min(15u64, rem0)
+        let src = code_base + (cur_rip - hp)
+        for i in 0u64..want {
+            buf[i] = port_guest_mem.GuestMemSys.rd_u8(src + i)
+        }
+        let .Ok(insn) = x86_decode_ext.decode_ir(buf[0u64..want], cur_rip) else {
+            break
+        }
+        let ilen = insn.len.to_u64()
+        let next_ip = cur_rip + ilen
+        let mn = insn.mnemonic
+        if insn_is_prefetch_hint(mn) {
+            cpu.rip = next_ip
+            steps += 1u64
+            continue
+        }
+        if mn == .Lea || mn == .Nop {
+            if (try x86_interp.step_detail_with(mut cpu, insn, ictx) { _ => false }) is .Ok(.Step) {
+                steps += 1u64
+                continue
+            }
+            cpu.rip = cur_rip
+            break
+        }
+        if subpage_burst_is_special(mn) || string_op_info(insn).is_some() || insn_is_atomic_rmw(insn) {
+            break
+        }
+        let n_ops = std.num.min(insn.op_count.to_u64(), x86_ir.MAX_OPERANDS)
+        let mem_count: u64 = 0u64
+        let mem_idx: u64 = 0u64
+        let mem_sz: u64 = 0u64
+        for i in 0u64..n_ops {
+            if insn.ops[i].kind == .Mem {
+                mem_count += 1u64
+                mem_idx = i
+                let op = insn.ops[i]
+                mem_sz = if op.mem.size_bytes > 0u8 {
+                    op.mem.size_bytes.to_u64()
+                } else if op.width_bits > 0u16 {
+                    (op.width_bits.to_u64() + 7u64) / 8u64
+                } else {
+                    8u64
+                }
+            }
+        }
+        let stack_ok = match mn {
+            .Push | .Call => {
+                if insn.op_count != 1u8 || insn.ops[0].width_bits == 16u16 {
+                    false
+                } else {
+                    let rsp = cpu.gpr[x86_cpu.GPR_RSP]
+                    rsp >= 8u64 && subpage_burst_check_direct_span(h, rsp - 8u64, 8u64, true, teb, ep, mut data_gpages, mut data_modes)
+                }
+            }
+            .Pop => {
+                if insn.op_count != 1u8 || insn.ops[0].width_bits == 16u16 {
+                    false
+                } else {
+                    subpage_burst_check_direct_span(h, cpu.gpr[x86_cpu.GPR_RSP], 8u64, false, teb, ep, mut data_gpages, mut data_modes)
+                }
+            }
+            .Ret => subpage_burst_check_direct_span(h, cpu.gpr[x86_cpu.GPR_RSP], 8u64, false, teb, ep, mut data_gpages, mut data_modes)
+            .Pushfq => {
+                let rsp = cpu.gpr[x86_cpu.GPR_RSP]
+                rsp >= 8u64 && subpage_burst_check_direct_span(h, rsp - 8u64, 8u64, true, teb, ep, mut data_gpages, mut data_modes)
+            }
+            .Popfq => subpage_burst_check_direct_span(h, cpu.gpr[x86_cpu.GPR_RSP], 8u64, false, teb, ep, mut data_gpages, mut data_modes)
+            .Leave => subpage_burst_check_direct_span(h, cpu.gpr[x86_cpu.GPR_RBP], 8u64, false, teb, ep, mut data_gpages, mut data_modes)
+            _ => true
+        }
+        if !stack_ok {
+            break
+        }
+        let exec_insn = insn
+        if mem_count > 1u64 {
+            break
+        }
+        if mem_count == 1u64 {
+            if mn == .Pop || mem_sz == 0u64 {
+                break
+            }
+            let ea = x86_interp.eff_addr(cpu, insn.ops[mem_idx].mem, insn.addr_size_bits, next_ip, ictx)
+            if ea == 0u64 || ea > std.u64.MAX - (mem_sz - 1u64) {
+                break
+            }
+            if ea >= kbase && ea < kend {
+                break
+            }
+            let dgp = ea & gmask
+            if ((ea + mem_sz - 1u64) & gmask) != dgp {
+                break
+            }
+            let insn_writes = insn_writes_mem_operand(insn, mem_idx)
+            if !subpage_burst_check_direct_span(h, ea, mem_sz, insn_writes, teb, ep, mut data_gpages, mut data_modes) {
+                if insn_writes {
+                    break
+                }
+                let dslot = (dgp >> 12u32) & (SUBPAGE_BURST_DATA_SLOTS - 1u64)
+                let dmode = if data_gpages[dslot] == dgp { data_modes[dslot] } else { 0u8 }
+                if dmode != SUBPAGE_PROBE_ALIASED_RO {
+                    let (pm, _, _, changed) = subpage_burst_probe_and_alias(h, dgp, dgp & hmask, false, false, false, ep)
+                    if changed || pm != SUBPAGE_PROBE_ALIASED_RO {
+                        break
+                    }
+                    data_gpages[dslot] = dgp
+                    data_modes[dslot] = SUBPAGE_PROBE_ALIASED_RO
+                }
+                let dhp = dgp & hmask
+                let dbase = subpage_burst_ensure_ro_alias(
+                    h, dgp, dhp, ep, mut alias_hps, mut alias_bases, mut alias_lens, mut alias_exec_mask,
+                )
+                if dbase == 0u64 {
+                    break
+                }
+                let alias_ea = dbase + (ea - dhp)
+                exec_insn.addr_size_bits = 64u8
+                exec_insn.ops[mem_idx].mem.base = .None
+                exec_insn.ops[mem_idx].mem.index = .None
+                exec_insn.ops[mem_idx].mem.scale = 0u8
+                exec_insn.ops[mem_idx].mem.seg = .None
+                exec_insn.ops[mem_idx].mem.disp = alias_ea.cast_signed()
+            }
+        }
+        match (try x86_interp.step_detail_with(mut cpu, exec_insn, ictx) { _ => false }) {
+            .Ok(.Step) => {
+                steps += 1u64
+            }
+            .Ok(.Returned) => {
+                cpu.rip = sentinel
+                steps += 1u64
+                break
+            }
+            .Ok(.HostCall { target_va, .. }) => {
+                cpu.rip = target_va
+                steps += 1u64
+                break
+            }
+            _ => {
+                cpu.rip = cur_rip
+                break
+            }
+        }
+    }
+    steps
+}
+
+/// Entry point used by `handle_guest_hw_fault` for `.SubpageEmulate` faults.
+/// Runs an epoch-guarded execute burst when faulting on an instruction fetch on
+/// a restricted `>= 16 KiB` host page, then falls back to `try_emulate_subpage_fault`
+/// whenever the first instruction cannot stay on the fast path.
+priv fn try_emulate_subpage_fault_burst(
+    h: RunnerHandle,
+    mut cpu: x86_cpu.Cpu,
+    fault: port_signals.FaultInfo,
+    is_write: bool,
+    teb: u64,
+    sentinel: u64,
+    orig_rsp: u64,
+    ps: u64,
+    bounce_va: u64,
+    cpu_count: u32,
+    mut out_steps: u64,
+) -> RuntimeExcOutcome needs { RunnerHostServices, RunnerBaseLayers } {
+    out_steps = 0u64
+    if !is_write && fault.access_kind == .Execute && ps == 16384u64 {
+        let ran = subpage_exec_burst_inner(h, mut cpu, teb, sentinel, ps, cpu_count)
+        if ran > 0u64 {
+            out_steps = ran
+            if cpu.rip == sentinel {
+                cpu.write_gpr(.RSP, orig_rsp)
+                return .Done(.Returned { rax: cpu.gpr[x86_cpu.GPR_RAX] })
+            }
+            return .Resumed
+        }
+    }
+    let res = try_emulate_subpage_fault(
+        h, mut cpu, fault, is_write, teb, sentinel, orig_rsp, ps, bounce_va, cpu_count,
+    )
+    if res is .Resumed {
+        out_steps = 1u64
+    }
+    res
+}
