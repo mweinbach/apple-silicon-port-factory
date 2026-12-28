@@ -238,19 +238,21 @@ priv layer WaveNetRas3Host: win32_t3_net_ras_3.NetRas3Host needs {
         .Some(out)
     }
 
-    fn pcap_compile_bpf(_lt: i32, _snap: i32, _expr: str, _opt: i32, _mask: u32) -> win32_t3_net_ras_3.PcapCompileResult {
-        .Unavailable
+    fn pcap_compile_bpf(lt: i32, snap: i32, expr: str, opt: i32, mask: u32) -> win32_t3_net_ras_3.PcapCompileResult {
+        r3_pcap_compile_bpf(lt, snap, expr, opt, mask)
     }
-    fn pcap_live_open(_iface: str, _snap: i32, _promisc: i32, _to_ms: i32) -> win32_t3_net_ras_3.PcapLiveOpenResult {
-        .Unavailable
+    fn pcap_live_open(iface: str, snap: i32, promisc: i32, to_ms: i32) -> win32_t3_net_ras_3.PcapLiveOpenResult {
+        r3_pcap_live_open(iface, snap, promisc, to_ms)
     }
-    fn pcap_live_close(_host_id: u64) {}
-    fn pcap_live_breakloop(_host_id: u64) {}
-    fn pcap_live_setfilter(_host_id: u64, _insns: [win32_t3_net_ras_3.BpfInsn]) -> i32 { -1i32 }
-    fn pcap_live_read(_host_id: u64) -> win32_t3_net_ras_3.PcapLiveReadResult { .Unavailable }
-    fn pcap_live_send(_host_id: u64, _data: [u8]) -> i32 { -1i32 }
-    fn pcap_live_setnonblock(_host_id: u64, _nonblock: i32) -> i32 { -1i32 }
-    fn pcap_live_getnonblock(_host_id: u64) -> i32 { -1i32 }
+    fn pcap_live_close(host_id: u64) { r3_pcap_live_close(host_id) }
+    fn pcap_live_breakloop(host_id: u64) { r3_pcap_live_breakloop(host_id) }
+    fn pcap_live_setfilter(host_id: u64, insns: [win32_t3_net_ras_3.BpfInsn]) -> i32 {
+        r3_pcap_live_setfilter(host_id, insns)
+    }
+    fn pcap_live_read(host_id: u64) -> win32_t3_net_ras_3.PcapLiveReadResult { r3_pcap_live_read(host_id) }
+    fn pcap_live_send(host_id: u64, data: [u8]) -> i32 { r3_pcap_live_send(host_id, data) }
+    fn pcap_live_setnonblock(host_id: u64, nonblock: i32) -> i32 { r3_pcap_live_setnonblock(host_id, nonblock) }
+    fn pcap_live_getnonblock(host_id: u64) -> i32 { r3_pcap_live_getnonblock(host_id) }
 
     fn pcap_file_open_read(win_path: str) -> win32_t3_net_ras_3.PcapFileOpenResult {
         r3_pcap_open(win_path, 0x8000_0000u32, 3u32, false)
@@ -612,5 +614,192 @@ priv layer WaveNetRas5Host(
         }
         let ca: [u64; 3] = [k_va, 0u64, force.to_u64()]
         if wb_op(port_wave_abi.WAVE_OP_NET_WNET_RPC, 5u64, ca) is .Some(r) { wb_u32(r.r0) } else { 2250u32 }
+    }
+}
+
+priv fn r3_pcap_rd_u16_le(b: [u8], pos: u64) -> u16 {
+    b[pos].to_u16() | (b[pos + 1u64].to_u16() << 8u16)
+}
+
+priv fn r3_pcap_rd_u32_le(b: [u8], pos: u64) -> u32 {
+    b[pos].to_u32()
+        | (b[pos + 1u64].to_u32() << 8u32)
+        | (b[pos + 2u64].to_u32() << 16u32)
+        | (b[pos + 3u64].to_u32() << 24u32)
+}
+
+priv fn r3_pcap_compile_bpf(
+    lt: i32,
+    snap: i32,
+    expr: str,
+    opt: i32,
+    mask: u32,
+) -> win32_t3_net_ras_3.PcapCompileResult needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let a: [u64; 4] = [
+        lt.cast_unsigned().to_u64(),
+        snap.cast_unsigned().to_u64(),
+        opt.cast_unsigned().to_u64(),
+        mask.to_u64(),
+    ]
+    let in_b = std.bytes.of_str(expr)
+    let .Some((rep, raw)) = wb_op_buf(port_wave_abi.WAVE_OP_NET_MIB_OP, 100u64, a, in_b.view_of(), 4096u64, 524_288u64) else {
+        return .Unavailable
+    }
+    if rep.r0 != 0u64 {
+        return .SyntaxError(std.text.from_utf8_lossy(raw.view_of()))
+    }
+    let count = raw.len() / 8u64
+    let insns: Vec<win32_t3_net_ras_3.BpfInsn> = Vec.with_capacity(count)
+    let rv = raw.view_of()
+    for i in 0u64..count {
+        let off = i * 8u64
+        insns.push(win32_t3_net_ras_3.BpfInsn {
+            code: r3_pcap_rd_u16_le(rv, off)
+            jt: rv[off + 2u64]
+            jf: rv[off + 3u64]
+            k: r3_pcap_rd_u32_le(rv, off + 4u64)
+        })
+    }
+    .Compiled(move insns)
+}
+
+priv fn r3_pcap_live_open(
+    iface: str,
+    snap: i32,
+    promisc: i32,
+    to_ms: i32,
+) -> win32_t3_net_ras_3.PcapLiveOpenResult needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let a: [u64; 3] = [
+        snap.cast_unsigned().to_u64(),
+        promisc.cast_unsigned().to_u64(),
+        to_ms.cast_unsigned().to_u64(),
+    ]
+    let in_b = std.bytes.of_str(iface)
+    let .Some((rep, raw)) = wb_op_buf(port_wave_abi.WAVE_OP_NET_MIB_OP, 101u64, a, in_b.view_of(), 512u64, 1024u64) else {
+        return .Unavailable
+    }
+    if rep.r0 != 0u64 {
+        return .Failed(std.text.from_utf8_lossy(raw.view_of()))
+    }
+    .Opened {
+        host_id: rep.r1
+        linktype: wb_u32(rep.r2).cast_signed()
+        snaplen: wb_u32(rep.r3).cast_signed()
+    }
+}
+
+priv fn r3_pcap_live_close(host_id: u64) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if host_id == 0u64 { return }
+    let a: [u64; 1] = [host_id]
+    let _ = wb_op(port_wave_abi.WAVE_OP_NET_MIB_OP, 102u64, a)
+}
+
+priv fn r3_pcap_live_breakloop(host_id: u64) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if host_id == 0u64 { return }
+    let a: [u64; 1] = [host_id]
+    let _ = wb_op(port_wave_abi.WAVE_OP_NET_MIB_OP, 103u64, a)
+}
+
+priv fn r3_pcap_live_setfilter(
+    host_id: u64,
+    insns: [win32_t3_net_ras_3.BpfInsn],
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if host_id == 0u64 { return -1i32 }
+    let b = std.bytes.Bytes.with_capacity(insns.len() * 8u64)
+    for i in 0u64..insns.len() {
+        let ins = insns[i]
+        b.push_u16_le(ins.code)
+        b.push_byte(ins.jt)
+        b.push_byte(ins.jf)
+        b.push_u32_le(ins.k)
+    }
+    let payload = std.bytes.Bytes.into_vec(move b)
+    let a: [u64; 1] = [host_id]
+    let .Some((rep, _)) = wb_op_buf(port_wave_abi.WAVE_OP_NET_MIB_OP, 104u64, a, payload.view_of(), 0u64, 0u64) else {
+        return -1i32
+    }
+    wb_u32(rep.r0).cast_signed()
+}
+
+priv fn r3_pcap_live_read(
+    host_id: u64,
+) -> win32_t3_net_ras_3.PcapLiveReadResult needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if host_id == 0u64 { return .Break }
+    let a: [u64; 1] = [host_id]
+    let empty: [u8; 0] = []
+    let .Some((rep, raw)) = wb_op_buf(port_wave_abi.WAVE_OP_NET_MIB_OP, 105u64, a, empty, 262_144u64, 4_194_304u64) else {
+        return .Unavailable
+    }
+    match rep.r0 {
+        0u64 => .Packet {
+            tv_sec: wb_u32(rep.r1).cast_signed()
+            tv_usec: wb_u32(rep.r1 >> 32u32).cast_signed()
+            caplen: wb_u32(rep.r2)
+            origlen: wb_u32(rep.r3)
+            data: move raw
+        }
+        1u64 => .Timeout
+        2u64 => .Break
+        3u64 => .Error(std.text.from_utf8_lossy(raw.view_of()))
+        _ => .Unavailable
+    }
+}
+
+priv fn r3_pcap_live_send(
+    host_id: u64,
+    data: [u8],
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if host_id == 0u64 { return -1i32 }
+    let a: [u64; 1] = [host_id]
+    let .Some((rep, _)) = wb_op_buf(port_wave_abi.WAVE_OP_NET_MIB_OP, 106u64, a, data, 0u64, 0u64) else {
+        return -1i32
+    }
+    wb_u32(rep.r0).cast_signed()
+}
+
+priv fn r3_pcap_live_setnonblock(
+    host_id: u64,
+    nonblock: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if host_id == 0u64 { return -1i32 }
+    let a: [u64; 2] = [host_id, nonblock.cast_unsigned().to_u64()]
+    if wb_op(port_wave_abi.WAVE_OP_NET_MIB_OP, 107u64, a) is .Some(rep) {
+        wb_u32(rep.r0).cast_signed()
+    } else {
+        -1i32
+    }
+}
+
+priv fn r3_pcap_live_getnonblock(
+    host_id: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if host_id == 0u64 { return -1i32 }
+    let a: [u64; 1] = [host_id]
+    if wb_op(port_wave_abi.WAVE_OP_NET_MIB_OP, 108u64, a) is .Some(rep) {
+        wb_u32(rep.r0).cast_signed()
+    } else {
+        -1i32
+    }
+}
+
+priv fn try_bridge_unlocked_t3_net_ras_3(
+    _sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    req: port_wave_abi.WaveCallReq,
+) -> UnlockedDispatchOutcome needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_t3_net_ras_3.Win32T3NetRas3StateLease,
+} {
+    let a = win32_t3_net_ras_3.Win64Args.from_host_call_xmm(
+        req.rcx, req.rdx, req.r8, req.r9, req.rsp,
+        req.xmm0_lo, req.xmm1_lo, req.xmm2_lo, req.xmm3_lo,
+    )
+    let res = provide { WaveNetRas3Host } {
+        win32_t3_net_ras_3.try_dispatch_unlocked(req.va, a)
+    }
+    match res {
+        .Handled(v) => .Replied(port_wave_abi.WaveCallReply.continue_rax(v))
+        .StateUnavailable => .StateUnavailable
+        .Fallback => .Fallback
     }
 }

@@ -63,11 +63,43 @@ priv layer WaveMiddleware2Host: win32_t3_middleware_2.Middleware2Host needs {
         let s = ws_op_str(port_wave_abi.WAVE_OP_ENV_GET, 6u64, a, "PORT_PHYSX_VERSION", 128u64)?
         if s.is_empty() { .None } else { .Some(move s) }
     }
-    fn physx_on_completion_task(_task_va: u64, _run_fn_va: u64) -> bool { false }
-    fn cohtml_on_first_advance(_view_id: u32) {}
-    fn cohtml_on_advance(_view_id: u32, _advance_count: u32) {}
-    fn cohtml_on_register_event(_view_id: u32, _event_name: str, _handler_va: u64) {}
-    fn cohtml_on_trigger_event(_view_id: u32, _advance_count: u32, _event_name: Option<str>) {}
+    fn physx_on_completion_task(task_va: u64, run_fn_va: u64) -> bool {
+        let a: [u64; 2] = [task_va, run_fn_va]
+        if ws_op(port_wave_abi.WAVE_OP_STEAM_EOS_OP, 100u64, a) is .Some(r) { r.r0 != 0u64 } else { false }
+    }
+    fn cohtml_on_first_advance(view_id: u32) {
+        let a: [u64; 1] = [view_id.to_u64()]
+        let _ = ws_op(port_wave_abi.WAVE_OP_STEAM_EOS_OP, 101u64, a)
+    }
+    fn cohtml_on_advance(view_id: u32, advance_count: u32) {
+        let a: [u64; 2] = [view_id.to_u64(), advance_count.to_u64()]
+        let _ = ws_op(port_wave_abi.WAVE_OP_STEAM_EOS_OP, 102u64, a)
+    }
+    fn cohtml_on_register_event(view_id: u32, event_name: str, handler_va: u64) {
+        let raw = std.bytes.of_str(event_name)
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_STEAM_EOS_OP)
+        req.subop = 103u64
+        req.a0 = view_id.to_u64()
+        req.a1 = handler_va
+        req.flags = 1u16
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let empty: [u8; 0] = []
+        let _ = port_wave_abi.host_call_bufs(mut req, mut rep, raw.view_of(), mut empty)
+    }
+    fn cohtml_on_trigger_event(view_id: u32, advance_count: u32, event_name: Option<str>) {
+        let (raw, has_name): (Vec<u8>, u16) = match event_name {
+            .Some(s) => (std.bytes.of_str(s), 1u16)
+            .None => ([], 0u16)
+        }
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_STEAM_EOS_OP)
+        req.subop = 104u64
+        req.a0 = view_id.to_u64()
+        req.a1 = advance_count.to_u64()
+        req.flags = has_name
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let empty: [u8; 0] = []
+        let _ = port_wave_abi.host_call_bufs(mut req, mut rep, raw.view_of(), mut empty)
+    }
     fn nvcloth_debug_nan_enabled() -> bool {
         let a: [u64; 0] = []
         if ws_op_str(port_wave_abi.WAVE_OP_ENV_GET, 6u64, a, "PORT_NVCLOTH_DEBUG_NAN", 32u64) is .Some(v) {

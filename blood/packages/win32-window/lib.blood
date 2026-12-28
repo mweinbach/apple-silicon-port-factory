@@ -643,6 +643,132 @@ pub fn clipboard_change_count() -> i64 needs { WindowAppkitFfi } fails { WindowE
     count
 }
 
+/// Modal dialog flags (`dialog_*`).
+pub const WIN_DLG_FLAG_HEADLESS: u32 = 1u32
+pub const WIN_DLG_FLAG_CAN_CREATE_DIRS: u32 = 2u32
+pub const WIN_DLG_FLAG_INCLUDE_FILES: u32 = 4u32
+pub const WIN_DLG_FLAG_CRITICAL: u32 = 8u32
+
+/// Outcome returned by `dialog_present_task`.
+@derive(Copy, Eq, Show)
+pub struct DialogTaskOutcome {
+    pub kind: u32
+    pub button_index: u32
+    pub radio_index: u32
+    pub flags: u32
+}
+
+/// Return `true` iff a native AppKit modal dialog can be presented right now.
+/// Always returns `false` when `WIN_DLG_FLAG_HEADLESS` is set, `PORT_HEADLESS`
+/// is truthy, no GUI session exists, `NSApp == nil`, on off-main calls before
+/// `pump_events`, or on iOS / non-Apple hosts.
+pub fn dialog_is_available(flags: u32) -> bool needs { WindowAppkitFfi } {
+    WindowAppkitFfi.dialog_is_available(flags) != 0
+}
+
+/// Present a macOS `NSOpenPanel` folder picker. Returns the chosen UTF-8 POSIX
+/// path, failing with `.NoGuiSession` when headless/inactive, `.NotFound` when
+/// cancelled, or `.Unsupported` on iOS / non-Apple hosts.
+pub fn dialog_browse_folder(
+    flags: u32,
+    title: str,
+) -> str needs { WindowAppkitFfi } fails { WindowError } {
+    let tbytes = std.bytes.of_str(title)
+    let dummy: [u8; 1] = [0u8]
+    let tslice: [u8] = if tbytes.is_empty() { dummy } else { tbytes.view_of() }
+    let buf: Vec<u8> = Vec.zeroed_u8(4096u64)
+    let out_len: u32 = 0u32
+    let rc = WindowAppkitFfi.dialog_browse_folder(
+        flags,
+        tslice,
+        tbytes.len().to_u32(),
+        mut buf.view_of_mut(),
+        4096u32,
+        mut out_len,
+    )
+    if rc == WIN_ERR_TOO_SMALL && out_len > 4096u32 && out_len <= 65536u32 {
+        let cap = out_len.to_u64()
+        buf = Vec.zeroed_u8(cap)
+        out_len = 0u32
+        rc = WindowAppkitFfi.dialog_browse_folder(
+            flags,
+            tslice,
+            tbytes.len().to_u32(),
+            mut buf.view_of_mut(),
+            cap.to_u32(),
+            mut out_len,
+        )
+    }
+    check_rc(rc)?
+    let n = std.num.min(out_len.to_u64(), buf.len())
+    try { std.text.from_utf8_slice(buf.view_of()[0u64..n])? } catch { std.Malformed { .. } => fail .InvalidArgument }
+}
+
+/// Present a macOS `NSAlert` with `buttons_lp32` (`u32 count`, then `count`
+/// `u32`-length-prefixed UTF-8 labels). Returns the clicked 0-based button index.
+pub fn dialog_alert(
+    flags: u32,
+    caption: str,
+    text: str,
+    buttons_lp32: [u8],
+) -> u32 needs { WindowAppkitFfi } fails { WindowError } {
+    let cb = std.bytes.of_str(caption)
+    let tb = std.bytes.of_str(text)
+    let dummy: [u8; 1] = [0u8]
+    let cs: [u8] = if cb.is_empty() { dummy } else { cb.view_of() }
+    let ts: [u8] = if tb.is_empty() { dummy } else { tb.view_of() }
+    let bs: [u8] = if buttons_lp32.is_empty() { dummy } else { buttons_lp32 }
+    let idx: u32 = 0u32
+    check_rc(WindowAppkitFfi.dialog_alert(
+        flags,
+        cs,
+        cb.len().to_u32(),
+        ts,
+        tb.len().to_u32(),
+        bs,
+        buttons_lp32.len().to_u32(),
+        mut idx,
+    ))?
+    idx
+}
+
+/// Present a macOS `NSAlert`-backed task dialog from a version-1 binary payload.
+pub fn dialog_present_task(
+    flags: u32,
+    session_id: u64,
+    payload: [u8],
+) -> DialogTaskOutcome needs { WindowAppkitFfi } fails { WindowError } {
+    let dummy: [u8; 1] = [0u8]
+    let ps: [u8] = if payload.is_empty() { dummy } else { payload }
+    let kind: u32 = 3u32
+    let btn: u32 = 0u32
+    let radio: u32 = 0u32
+    let oflags: u32 = 0u32
+    check_rc(WindowAppkitFfi.dialog_present_task(
+        flags,
+        session_id,
+        ps,
+        payload.len().to_u32(),
+        mut kind,
+        mut btn,
+        mut radio,
+        mut oflags,
+    ))?
+    DialogTaskOutcome { kind, button_index: btn, radio_index: radio, flags: oflags }
+}
+
+/// Deliver a live update payload to an active task dialog (`session_id`) via
+/// `CFRunLoopSource` (`kCFRunLoopCommonModes` + `NSModalPanelRunLoopMode`).
+pub fn dialog_update_task(
+    flags: u32,
+    session_id: u64,
+    payload: [u8],
+) needs { WindowAppkitFfi } fails { WindowError } {
+    let dummy: [u8; 1] = [0u8]
+    let ps: [u8] = if payload.is_empty() { dummy } else { payload }
+    check_rc(WindowAppkitFfi.dialog_update_task(flags, session_id, ps, payload.len().to_u32()))?
+}
+
 /// Play the macOS system alert sound via `NSBeep` (requires GUI session; never
 /// calls `dispatch_sync`). Returns `.Unsupported` on iOS / non-Apple hosts.
 pub fn beep() needs { WindowAppkitFfi } fails { WindowError } {

@@ -711,6 +711,7 @@ shadow_blood, core_pkg, flags_out = sys.argv[1:4]
 STRIP_KEYS = {"libs", "frameworks", "lib_dirs", "ld_flags"}
 LINK_KEYS = {"common", "macos", "linux", "windows"}
 MACOS_ONLY_FRAMEWORKS = {"AppKit", "Carbon", "IOKit"}
+MACOS_ONLY_LIBS = {"pcap"}
 SHARD_LIBS = {
     "wave4", "wave5a", "wave5b", "wave5c",
     "wkernel", "wntdll", "wuser32", "wwin32u", "wgdid2d", "wshell", "wole",
@@ -1002,7 +1003,7 @@ while stack:
         if fw not in MACOS_ONLY_FRAMEWORKS:
             all_fw.add(fw)
     for lib in info["libs"]:
-        if lib not in SHARD_LIBS:
+        if lib not in SHARD_LIBS and lib not in MACOS_ONLY_LIBS:
             all_libs.add(lib)
     stack.extend(info["deps"])
 

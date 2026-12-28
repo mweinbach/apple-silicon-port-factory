@@ -45,4 +45,7 @@ ASPF_WIN_INTERNAL int32_t  aspf_win_priv_host_get_metrics(AspfWinMetrics *out_me
 ASPF_WIN_INTERNAL int32_t  aspf_win_priv_host_get_metal_layer(uint64_t *out_layer_ptr);
 ASPF_WIN_INTERNAL int32_t  aspf_win_priv_host_get_monitor_info(AspfWinMonitorInfo *out_info);
 
+/* Main-runloop `CFRunLoopSource` setup for modal dialogs (defined in window_dialogs.m). */
+ASPF_WIN_INTERNAL void     aspf_win_priv_dialogs_init_main(void);
+
 #endif /* ASPF_WIN32_WINDOW_APPKIT_INTERNAL_H */

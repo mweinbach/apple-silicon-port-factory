@@ -1,0 +1,351 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Generic middleware observer hook dispatcher (`WAVE_OP_STEAM_EOS_OP` `100..=104`),
+/// native AppKit modal dialog dispatcher (`WAVE_OP_USER32_DESKTOP_SESSION` `30..=33`),
+/// and Apple `libpcap` bridge (`WAVE_OP_NET_MIB_OP` `100..=108`).
+///
+/// 100% game-agnostic; works on macOS and iOS (dialogs and `libpcap` fail closed
+/// cleanly on iOS without linking AppKit or `libpcap`).
+namespace port_runner
+
+priv const WAVE_MW_MAX_NAME_LEN: u64 = 4096u64
+priv const WAVE_DLG_MAX_IO_LEN: u64 = 512u64 * 1024u64
+priv const WAVE_PCAP_MAX_IO_LEN: u64 = 4u64 * 1024u64 * 1024u64
+
+/// Middleware observer event kinds (matching `native/pcap_apple.h`).
+pub const MW_OBS_EV_PHYSX_COMPLETION_TASK: u32 = 0u32
+pub const MW_OBS_EV_COHTML_FIRST_ADVANCE: u32 = 1u32
+pub const MW_OBS_EV_COHTML_ADVANCE: u32 = 2u32
+pub const MW_OBS_EV_COHTML_REGISTER_EVENT: u32 = 3u32
+pub const MW_OBS_EV_COHTML_TRIGGER_EVENT: u32 = 4u32
+
+/// Private FFI binding `native/pcap_apple.{h,c}` (provided directly at
+/// `@c_fn("aspf_runner_wave_host")` so `RunnerHostServices` and `runtime.blood`
+/// remain untouched).
+pub shareable extern service RunnerMwPcapFfi {
+    fn mw_register(
+        scope: u64,
+        cb: Option<std.ffi.CFn<fn(u64, u32, u64, u64, u64, u32, u32) -> i32>>,
+        ctx: u64,
+    ) -> u64 = "aspf_runner_mw_obs_register"
+    fn mw_unregister(token: u64) -> u32 = "aspf_runner_mw_obs_unregister"
+    fn mw_clear_scope(scope: u64) = "aspf_runner_mw_obs_clear_scope"
+    fn mw_count(scope: u64) -> u32 = "aspf_runner_mw_obs_count"
+    fn mw_dispatch(
+        scope: u64,
+        event_kind: u32,
+        a0: u64,
+        a1: u64,
+        @ptr name: [u8],
+        name_len: u32,
+        flags: u32,
+    ) -> i32 = "aspf_runner_mw_obs_dispatch"
+    fn pcap_dispatch(
+        subop: u32,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        @ptr in_buf: [u8],
+        in_len: u32,
+        @ptr mut out_buf: [u8],
+        out_cap: u32,
+        @ptr mut rep_u64: [u64],
+    ) -> i32 = "aspf_runner_pcap_dispatch"
+}
+
+/// Register a generic middleware observer callback for all runners (`scope = 0`)
+/// or a specific shard-table scope (`scope != 0`). Returns a non-zero token, or
+/// `0` if `cb` is `.None` or the 16-slot registry is full.
+/// External embedders call `RunnerMwPcapFfi.mw_register` directly (or the C ABI
+/// symbol `aspf_runner_mw_obs_register`).
+priv fn wave_host_register_mw_observer(
+    scope: u64,
+    cb: Option<std.ffi.CFn<fn(u64, u32, u64, u64, u64, u32, u32) -> i32>>,
+    ctx: u64,
+) -> u64 needs { RunnerMwPcapFfi } {
+    RunnerMwPcapFfi.mw_register(scope, cb, ctx)
+}
+
+/// Unregister a middleware observer token. Returns `true` if removed.
+priv fn wave_host_unregister_mw_observer(token: u64) -> bool needs { RunnerMwPcapFfi } {
+    RunnerMwPcapFfi.mw_unregister(token) != 0u32
+}
+
+/// Remove all observers scoped to non-zero `scope`.
+priv fn wave_host_clear_mw_observers(scope: u64) needs { RunnerMwPcapFfi } {
+    if scope != 0u64 {
+        RunnerMwPcapFfi.mw_clear_scope(scope)
+    }
+}
+
+/// Dispatch `WAVE_OP_STEAM_EOS_OP` subops `100..=104` to registered generic
+/// middleware observers (default no-op / `r0 = 0` when none are registered).
+priv fn wave_op_mw_observer(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { port_guest_mem.GuestMemSys, RunnerMwPcapFfi } {
+    if req.subop < 100u64 || req.subop > 104u64 {
+        return port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+    let scope = shard_table_direct_handle(ctx.shards)
+    if RunnerMwPcapFfi.mw_count(scope) == 0u32 {
+        rep.r0 = 0u64
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    let nlen = req.in_len.to_u64()
+    if nlen > WAVE_MW_MAX_NAME_LEN || (nlen > 0u64 && req.in_ptr == 0u64) {
+        return port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+    let name_buf: Vec<u8> = if nlen > 0u64 {
+        let .Some(b) = wave_read_host_bytes(req.in_ptr, nlen) else {
+            return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+        }
+        move b
+    } else {
+        []
+    }
+    let dummy: [u8; 1] = [0u8]
+    let nslice: [u8] = if name_buf.is_empty() { dummy } else { name_buf.view_of() }
+    let kind = (req.subop - 100u64).to_u32()
+    let handled = RunnerMwPcapFfi.mw_dispatch(
+        scope,
+        kind,
+        req.a0,
+        req.a1,
+        nslice,
+        nlen.to_u32(),
+        req.flags.to_u32(),
+    )
+    rep.r0 = if handled != 0i32 { 1u64 } else { 0u64 }
+    port_wave_abi.WAVE_HOST_OK
+}
+
+// ---------------------------------------------------------------------------
+// AppKit modal dialogs (`WAVE_OP_USER32_DESKTOP_SESSION` `30..=33`)
+// ---------------------------------------------------------------------------
+
+priv fn wave_dlg_base_flags(h: RunnerHandle) -> u32 {
+    let (windowed, pump_or_win) = with_meta(h) { mut m =>
+        (m.windowed, m.win_pump_active || !m.host_windows.is_empty())
+    }
+    if !windowed || !pump_or_win {
+        win32_window.WIN_DLG_FLAG_HEADLESS
+    } else {
+        0u32
+    }
+}
+
+priv fn wave_dlg_rd_u32_le(buf: [u8], pos: u64) -> Option<u32> {
+    if pos + 4u64 > buf.len() { return .None }
+    .Some(
+        buf[pos].to_u32()
+            | (buf[pos + 1u64].to_u32() << 8u32)
+            | (buf[pos + 2u64].to_u32() << 16u32)
+            | (buf[pos + 3u64].to_u32() << 24u32)
+    )
+}
+
+priv fn wave_dlg_rd_lp32(buf: [u8], pos: u64) -> Option<(u64, u64, u64)> {
+    let n = wave_dlg_rd_u32_le(buf, pos)?.to_u64()
+    let start = pos + 4u64
+    if n > buf.len() || start + n > buf.len() { return .None }
+    .Some((start, n, start + n))
+}
+
+/// Dispatch `WAVE_OP_USER32_DESKTOP_SESSION` subops `30..=33`:
+///   - `30`: `sh_browse_for_folder` (`a0=owner`, `a1=bif_flags`, `in=title utf8`, `out=win_path utf8`)
+///   - `31`: `platform_alert` (`a0=is_error`, `in=lp32(caption)+lp32(text)+buttons_lp32`)
+///   - `32`: `present_task_dialog` (`a0=session_id`, `in=v1 task payload`)
+///   - `33`: `task_dialog_live_update` (`a0=session_id`, `in=v1 update payload`)
+priv fn wave_op_ui_dialog(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_window.WindowAppkitFfi } {
+    let h = ctx.h
+    let in_len = req.in_len.to_u64()
+    if in_len > WAVE_DLG_MAX_IO_LEN || (in_len > 0u64 && req.in_ptr == 0u64) {
+        return port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+    let windowed = with_meta(h) { mut m => m.windowed }
+    let base_flags = wave_dlg_base_flags(h)
+    if !windowed || base_flags != 0u32 {
+        return port_wave_abi.WAVE_HOST_UNAVAILABLE
+    }
+    if !win32_window.is_main_thread() && !win32_window.dialog_is_available(0u32) {
+        return port_wave_abi.WAVE_HOST_UNAVAILABLE
+    }
+    let in_data: Vec<u8> = if in_len > 0u64 {
+        let .Some(b) = wave_read_host_bytes(req.in_ptr, in_len) else {
+            return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+        }
+        move b
+    } else {
+        []
+    }
+    match req.subop {
+        30u64 => {
+            let bif = (req.a1 & 0xFFFF_FFFFu64).to_u32()
+            let flags: u32 = base_flags
+            // `BIF_NONEWFOLDERBUTTON` = 0x0200; allow create dirs unless suppressed.
+            if (bif & 0x0200u32) == 0u32 {
+                flags = flags | win32_window.WIN_DLG_FLAG_CAN_CREATE_DIRS
+            }
+            // `BIF_BROWSEINCLUDEFILES` = 0x4000.
+            if (bif & 0x4000u32) != 0u32 {
+                flags = flags | win32_window.WIN_DLG_FLAG_INCLUDE_FILES
+            }
+            let title = if in_data.is_empty() {
+                "Browse for Folder"
+            } else {
+                std.text.from_utf8_lossy(in_data.view_of())
+            }
+            let host_path = match (try win32_window.dialog_browse_folder(flags, title)) {
+                .Ok(p) => p.clone()
+                .Err(.NotFound) => return port_wave_abi.WAVE_HOST_NOT_FOUND
+                .Err(.InvalidArgument) => return port_wave_abi.WAVE_HOST_INVALID_ARG
+                .Err(_) => return port_wave_abi.WAVE_HOST_UNAVAILABLE
+            }
+            let win_path = if make_vfs_snapshot(h) is .Some(vfs) {
+                match vfs.host_to_win(host_path) {
+                    .Some(wp) => move wp
+                    .None => {
+                        let replaced = host_path.replace("/", "\\")
+                        "Z:$replaced"
+                    }
+                }
+            } else {
+                let replaced = host_path.replace("/", "\\")
+                "Z:$replaced"
+            }
+            let out_bytes = std.bytes.of_str(win_path)
+            rep.out_len = out_bytes.len().to_u32()
+            if req.out_ptr == 0u64 || req.out_cap.to_u64() < out_bytes.len() {
+                return port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL
+            }
+            if !out_bytes.is_empty()
+                && (try port_guest_mem.write_from(req.out_ptr, out_bytes.view_of())).is_err()
+            {
+                return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+            }
+            rep.r0 = 1u64
+            port_wave_abi.WAVE_HOST_OK
+        }
+        31u64 => {
+            let raw = in_data.view_of()
+            let .Some((cs, cl, p1)) = wave_dlg_rd_lp32(raw, 0u64) else {
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+            let .Some((ts, tl, p2)) = wave_dlg_rd_lp32(raw, p1) else {
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+            let caption = std.text.from_utf8_lossy(raw[cs..cs + cl])
+            let text = std.text.from_utf8_lossy(raw[ts..ts + tl])
+            let btns = raw[p2..raw.len()]
+            let flags = if req.a0 != 0u64 {
+                base_flags | win32_window.WIN_DLG_FLAG_CRITICAL
+            } else {
+                base_flags
+            }
+            match (try win32_window.dialog_alert(flags, caption, text, btns)) {
+                .Ok(idx) => {
+                    rep.r0 = 1u64
+                    rep.r1 = idx.to_u64()
+                    port_wave_abi.WAVE_HOST_OK
+                }
+                .Err(.InvalidArgument) => port_wave_abi.WAVE_HOST_INVALID_ARG
+                .Err(_) => port_wave_abi.WAVE_HOST_UNAVAILABLE
+            }
+        }
+        32u64 => {
+            if req.a0 == 0u64 || in_data.is_empty() {
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+            match (try win32_window.dialog_present_task(base_flags, req.a0, in_data.view_of())) {
+                .Ok(out) => {
+                    rep.r0 = out.kind.to_u64()
+                    rep.r1 = out.button_index.to_u64()
+                    rep.r2 = out.radio_index.to_u64()
+                    rep.r3 = out.flags.to_u64()
+                    port_wave_abi.WAVE_HOST_OK
+                }
+                .Err(.InvalidArgument) => port_wave_abi.WAVE_HOST_INVALID_ARG
+                .Err(_) => port_wave_abi.WAVE_HOST_UNAVAILABLE
+            }
+        }
+        33u64 => {
+            if req.a0 == 0u64 || in_data.is_empty() {
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+            match (try win32_window.dialog_update_task(base_flags, req.a0, in_data.view_of())) {
+                .Ok(_) => port_wave_abi.WAVE_HOST_OK
+                .Err(.InvalidArgument) => port_wave_abi.WAVE_HOST_INVALID_ARG
+                .Err(_) => port_wave_abi.WAVE_HOST_UNAVAILABLE
+            }
+        }
+        _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Apple `libpcap` bridge (`WAVE_OP_NET_MIB_OP` `100..=108`)
+// ---------------------------------------------------------------------------
+
+/// Dispatch `WAVE_OP_NET_MIB_OP` subops `100..=108` to `native/pcap_apple.{h,c}`
+/// (macOS Apple `libpcap`; returns `WAVE_HOST_UNAVAILABLE` on iOS).
+priv fn wave_op_pcap(
+    _ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { port_guest_mem.GuestMemSys, RunnerMwPcapFfi } {
+    if req.subop < 100u64 || req.subop > 108u64 {
+        return port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+    let in_len = req.in_len.to_u64()
+    if in_len > WAVE_PCAP_MAX_IO_LEN || (in_len > 0u64 && req.in_ptr == 0u64) {
+        return port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+    let in_data: Vec<u8> = if in_len > 0u64 {
+        let .Some(b) = wave_read_host_bytes(req.in_ptr, in_len) else {
+            return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+        }
+        move b
+    } else {
+        []
+    }
+    let dummy_in: [u8; 1] = [0u8]
+    let out_cap = if req.out_ptr == 0u64 {
+        0u64
+    } else {
+        std.num.min(req.out_cap.to_u64(), WAVE_PCAP_MAX_IO_LEN)
+    }
+    let out_buf: Vec<u8> = if out_cap > 0u64 { Vec.zeroed_u8(out_cap) } else { [0u8] }
+    let rep_u64: [u64; 6] = [0u64; 6]
+    let in_slice: [u8] = if in_data.is_empty() { dummy_in } else { in_data.view_of() }
+    let rc = RunnerMwPcapFfi.pcap_dispatch(
+        (req.subop - 100u64).to_u32(),
+        req.a0,
+        req.a1,
+        req.a2,
+        req.a3,
+        in_slice,
+        in_len.to_u32(),
+        mut out_buf.view_of_mut(),
+        out_cap.to_u32(),
+        mut rep_u64,
+    )
+    rep.r0 = rep_u64[0]
+    rep.r1 = rep_u64[1]
+    rep.r2 = rep_u64[2]
+    rep.r3 = rep_u64[3]
+    rep.out_len = u32_lo(rep_u64[4])
+    rep.ntstatus = u32_lo(rep_u64[5]).cast_signed()
+    if rc == port_wave_abi.WAVE_HOST_OK && rep.out_len > 0u32 {
+        let wn = rep.out_len.to_u64()
+        if wn > out_cap || (try port_guest_mem.write_from(req.out_ptr, out_buf.view_of()[0u64..wn])).is_err() {
+            return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+        }
+    }
+    rc
+}

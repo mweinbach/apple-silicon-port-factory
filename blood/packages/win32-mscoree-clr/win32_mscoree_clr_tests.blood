@@ -1334,3 +1334,64 @@ test "ClrVm execution and ClrCreateManagedInstance IDispatch" {
         let _ = port_guest_mem.GuestMemSys.vm_free(rw, 131072u64)
     }
 }
+
+test "w27_clr_vm_error_writers_mono_config_and_jit_cleanup" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = MscoreeClrState.new()
+        assert vm_set_coreclr_error_writer(mut st, 0x1000_0001u64) == 0u64
+        assert vm_set_coreclr_error_writer(mut st, 0x1000_0002u64) == 0x1000_0001u64
+        assert vm_set_coreclr_error_writer(mut st, 0u64) == 0x1000_0002u64
+
+        assert vm_set_hostfxr_error_writer(mut st, 0x2000_0001u64) == 0u64
+        assert vm_set_hostfxr_error_writer(mut st, 0x2000_0002u64) == 0x2000_0001u64
+        assert vm_set_hostfxr_error_writer(mut st, 0u64) == 0x2000_0002u64
+
+        let xml = """
+<?xml version="1.0"?>
+<configuration>
+  <!-- <dllmap dll="ignored.dll" target="bad.dll"/> -->
+  <dllmap dll="foo.dll" target="foo_linux.so" os="linux"/>
+  <dllmap dll="foo.dll" target="foo_win&amp;64.dll" os="!osx,linux" cpu="x86-64"/>
+  <dllmap dll='bar.dll' target='bar_alt.dll'/>
+  <dllmap dll="bar.dll" target="bar_override.dll"/>
+</configuration>
+"""
+        let raw = std.bytes.of_str(xml)
+        let added = vm_apply_mono_config(mut st, .Some(r"C:\app\mono.config"), raw.view_of())
+        assert added == 4u64
+        let .Some(vm) = std.mem.replace(mut st.vm, .None) else { assert false; return }
+        assert vm.config_files.len() == 1u64
+        assert vm.config_files[0u64] == r"C:\app\mono.config"
+        assert vm.resolve_dllmap("FOO.DLL") == "foo_win&64.dll"
+        assert vm.resolve_dllmap("bar.dll") == "bar_override.dll"
+        assert vm.resolve_dllmap("unmapped.dll") == "unmapped.dll"
+
+        let root = vm.root_domain
+        assert root != 0u64
+        let extra = vm.create_domain("Child")
+        let _ = vm.attach_current_thread(extra)
+        assert vm.threads.len() == 1u64
+        vm.current_domain = extra
+        st.vm = .Some(move vm)
+
+        assert vm_mono_jit_cleanup(mut st, extra)
+        assert !vm_mono_jit_cleanup(mut st, extra)
+        assert !vm_mono_jit_cleanup(mut st, 0u64)
+        let .Some(vm2) = std.mem.replace(mut st.vm, .None) else { assert false; return }
+        assert !vm2.is_valid_domain(extra)
+        assert vm2.is_valid_domain(root)
+        assert vm2.current_domain == root
+        assert vm2.threads.is_empty()
+        let _ = vm2.attach_current_thread(root)
+        st.vm = .Some(move vm2)
+
+        assert vm_mono_jit_cleanup(mut st, root)
+        assert !vm_mono_jit_cleanup(mut st, root)
+        let .Some(vm3) = std.mem.replace(mut st.vm, .None) else { assert false; return }
+        assert vm3.root_domain == 0u64
+        assert vm3.current_domain == 0u64
+        assert vm3.threads.is_empty()
+        st.vm = .Some(move vm3)
+        st.destroy()
+    }
+}

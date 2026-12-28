@@ -351,6 +351,29 @@ void     aspf_win_host_set_keyboard_state(int32_t hardware_connected, int32_t so
                                           uint32_t software_height_px);
 int32_t  aspf_win_host_get_keyboard_state(AspfWinKeyboardState *out_state);
 
+/* Modal dialog flags (`aspf_win_dialog_*`). */
+#define ASPF_WIN_DLG_FLAG_HEADLESS         (1u << 0)
+#define ASPF_WIN_DLG_FLAG_CAN_CREATE_DIRS  (1u << 1)
+#define ASPF_WIN_DLG_FLAG_INCLUDE_FILES    (1u << 2)
+#define ASPF_WIN_DLG_FLAG_CRITICAL         (1u << 3)
+
+/* macOS AppKit modal dialogs (fail closed in headless mode / no GUI / NSApp == nil;
+ * `ASPF_WIN_ERR_UNSUPPORTED` on iOS and non-Apple hosts). */
+int32_t  aspf_win_dialog_is_available(uint32_t flags);
+int32_t  aspf_win_dialog_browse_folder(uint32_t flags, const uint8_t *title_utf8,
+                                       uint32_t title_len, uint8_t *out_path_utf8,
+                                       uint32_t out_cap, uint32_t *out_len);
+int32_t  aspf_win_dialog_alert(uint32_t flags, const uint8_t *caption_utf8,
+                               uint32_t caption_len, const uint8_t *text_utf8,
+                               uint32_t text_len, const uint8_t *buttons_lp32,
+                               uint32_t buttons_len, uint32_t *out_button_index);
+int32_t  aspf_win_dialog_present_task(uint32_t flags, uint64_t session_id,
+                                      const uint8_t *payload, uint32_t payload_len,
+                                      uint32_t *out_kind, uint32_t *out_button_index,
+                                      uint32_t *out_radio_index, uint32_t *out_flags);
+int32_t  aspf_win_dialog_update_task(uint32_t flags, uint64_t session_id,
+                                     const uint8_t *payload, uint32_t payload_len);
+
 #ifdef __cplusplus
 }
 #endif

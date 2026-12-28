@@ -48,6 +48,7 @@ PE_SCAN_EXTS = (".exe", ".dll", ".ocx", ".cpl", ".acm", ".ax", ".drv")
 
 # Mirrors `scripts/build_ios_staticlibs.sh` framework/library exclusions and order.
 MACOS_ONLY_FRAMEWORKS = {"AppKit", "Carbon", "IOKit"}
+MACOS_ONLY_LIBS = {"pcap"}
 SHARD_LIBS = {
     "wave4", "wave5a", "wave5b", "wave5c",
     "wkernel", "wntdll", "wuser32", "wwin32u", "wgdid2d", "wshell", "wole",
@@ -1398,7 +1399,7 @@ def collect_ios_link_deps(repo_root: Path, core_pkg: str = "port-runner") -> tup
             if fw not in MACOS_ONLY_FRAMEWORKS:
                 all_fw.add(fw)
         for lb in info["libs"]:
-            if lb not in SHARD_LIBS:
+            if lb not in SHARD_LIBS and lb not in MACOS_ONLY_LIBS:
                 all_libs.add(lb)
         stack.extend(info["deps"])
 

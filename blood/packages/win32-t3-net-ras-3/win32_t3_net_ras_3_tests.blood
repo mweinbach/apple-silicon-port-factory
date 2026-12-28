@@ -20,6 +20,9 @@ priv const SC_HMAC_ON: u64 = 32u64        // u32
 priv const SC_PCAP_FILE_LEN: u64 = 36u64  // u32
 priv const SC_PCAP_FILE_POS: u64 = 40u64  // u32
 priv const SC_SRV_ON: u64 = 44u64         // u32
+priv const SC_PCAP_LIVE_MOCK: u64 = 48u64 // u32
+priv const SC_PCAP_LEASE_HELD: u64 = 52u64 // u32
+priv const SC_PCAP_READ_OK: u64 = 56u64   // u32
 priv const SC_CURL_BUF: u64 = 64u64       // 128 B
 priv const SC_PCAP_FILE: u64 = 256u64     // 256 B
 
@@ -212,7 +215,15 @@ priv layer MockNetRas3Host(sc: u64): NetRas3Host needs { port_guest_mem.GuestMem
     fn pcap_live_close(_h: u64) {}
     fn pcap_live_breakloop(_h: u64) {}
     fn pcap_live_setfilter(_h: u64, _ins: [BpfInsn]) -> i32 { -1i32 }
-    fn pcap_live_read(_h: u64) -> PcapLiveReadResult { .Unavailable }
+    fn pcap_live_read(host_id: u64) -> PcapLiveReadResult {
+        if rd_u32(sc + SC_PCAP_LIVE_MOCK) == 0u32 { return .Unavailable }
+        if host_id == 0x77u64 && rd_u32(sc + SC_PCAP_LEASE_HELD) == 0u32 {
+            wr_u32(sc + SC_PCAP_READ_OK, 1u32)
+            .Packet { tv_sec: 10i32, tv_usec: 20i32, caplen: 3u32, origlen: 3u32, data: [0xAAu8, 0xBBu8, 0xCCu8] }
+        } else {
+            .Error("lease still held")
+        }
+    }
     fn pcap_live_send(_h: u64, _d: [u8]) -> i32 { -1i32 }
     fn pcap_live_setnonblock(_h: u64, _nb: i32) -> i32 { -1i32 }
     fn pcap_live_getnonblock(_h: u64) -> i32 { -1i32 }
@@ -706,5 +717,64 @@ test "net_ras_3_extended_coverage" {
             let _ = t_disp(mut st, "wpcap.dll", "pcap_sendqueue_destroy", sq, 0u64, 0u64, 0u64)
         }
         st.destroy()
+    }
+}
+
+priv fn w27_ras3_release(move box_mu: std.sync.Shared<std.sync.Mutex<Option<Win32T3NetRas3State>>>) {
+    std.sync.Shared.release_mutex(move box_mu)
+}
+
+priv layer W27TestRas3Lease(
+    move box_mu: std.sync.Shared<std.sync.Mutex<Option<Win32T3NetRas3State>>>,
+    held_va: u64,
+): Win32T3NetRas3StateLease needs { port_guest_mem.GuestMemSys } {
+    defer w27_ras3_release(move box_mu)
+    fn take() -> Option<Win32T3NetRas3State> {
+        let got = std.sync.Shared.with_mutex(box_mu) { mut slot => std.mem.take(mut slot) }
+        if got.is_some() { wr_u32(held_va, 1u32) }
+        got
+    }
+    fn put(move st: Win32T3NetRas3State) {
+        std.sync.Shared.with_mutex(box_mu) { mut slot => slot = .Some(move st) }
+        wr_u32(held_va, 0u32)
+    }
+}
+
+test "w27_pcap_live_read_unlocked_releases_lease" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st0) = try Win32T3NetRas3State.new() else { assert false; return }
+        let .Ok(sc) = try port_guest_mem.vm_alloc(0u64, 4096u64, port_guest_mem.PROT_RW, false) else {
+            assert false; return
+        }
+        defer { let _ = (try port_guest_mem.vm_free(sc, 4096u64)).is_ok() }
+        wr_u32(sc + SC_PCAP_LIVE_MOCK, 1u32)
+        wr_u32(sc + SC_PCAP_LEASE_HELD, 0u32)
+        wr_u32(sc + SC_PCAP_READ_OK, 0u32)
+        let pid = provide { NetRas3Host.Unavailable } {
+            alloc_pcap_handle(mut st0, PCAP_KIND_LIVE, "lo0", 0x77u64, false, false, 2u16, 4u16, 1i32, 65535i32, PCAP_TSTAMP_PRECISION_MICRO)
+        }
+        assert pid != 0u64
+        let dead_id = provide { NetRas3Host.Unavailable } {
+            alloc_pcap_handle(mut st0, PCAP_KIND_DEAD, "", 0u64, false, false, 2u16, 4u16, 1i32, 65535i32, PCAP_TSTAMP_PRECISION_MICRO)
+        }
+        let opt0: Option<Win32T3NetRas3State> = .Some(move st0)
+        let shared = std.sync.Shared.new(std.sync.Mutex.new(move opt0))
+        let h_out = sc + 512u64
+        let d_out = sc + 520u64
+        let next_ex_va = DISPATCH_BASE + 172u64 * DISPATCH_STRIDE
+        provide {
+            W27TestRas3Lease(shared.share(), sc + SC_PCAP_LEASE_HELD),
+            MockNetRas3Host(sc),
+        } {
+            assert try_dispatch_unlocked(next_ex_va, Win64Args.from_host_call(dead_id, h_out, d_out, 0u64, 0u64)) == .Fallback
+            assert try_dispatch_unlocked(next_ex_va, Win64Args.from_host_call(pid, h_out, d_out, 0u64, 0u64)) == .Handled(1u64)
+        }
+        assert rd_u32(sc + SC_PCAP_READ_OK) == 1u32
+        assert rd_u32(sc + SC_PCAP_LEASE_HELD) == 0u32
+        assert rd_u8(rd_u64(d_out)) == 0xAAu8
+        assert rd_u8(rd_u64(d_out) + 2u64) == 0xCCu8
+        let popped = std.sync.Shared.with_mutex(shared) { mut slot => std.mem.take(mut slot) }
+        w27_ras3_release(move shared)
+        if popped is .Some(st1) { st1.destroy() }
     }
 }

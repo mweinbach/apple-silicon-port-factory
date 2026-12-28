@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/wpcap.rs and Wine 12.0-rc2 dlls/wpcap/
+// (Copyright 2011, 2014 André Hentschel, 2021-2022 Hans Leidekker for CodeWeavers,
+// and the Wine project authors).
+/// Ownership-transfer lease service and unlocked dispatcher for
+/// `win32_t3_net_ras_3` (slot `0xA6`), releasing `Win32T3NetRas3State` across
+/// potentially blocking live `pcap_live_read` calls (and `pcap_loop` /
+/// `pcap_dispatch` guest callbacks) so concurrent `pcap_breakloop` and
+/// `pcap_close` calls on another thread do not deadlock or hit `BUSY`.
+namespace win32_t3_net_ras_3
+
+priv const EXPORT_ID_PCAP_DISPATCH: u64 = 130u64
+priv const EXPORT_ID_PCAP_LOOP: u64 = 167u64
+priv const EXPORT_ID_PCAP_NEXT: u64 = 170u64
+priv const EXPORT_ID_PCAP_NEXT_EX: u64 = 172u64
+
+/// Ownership-transfer lease over `Win32T3NetRas3State` (matches
+/// `gen_win32_shards.py` `"lease_service": true` `SlotLease_t3_net_ras_3`).
+pub service Win32T3NetRas3StateLease {
+    fn take() -> Option<Win32T3NetRas3State>
+    fn put(move st: Win32T3NetRas3State)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy, Eq, Show)
+pub enum NetRas3UnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+/// Read one packet from a live `pcap_id` without holding `SLOT_T3_NET_RAS_3`.
+/// Returns `(status, hdr_va, pkt_va)` where `status` matches `pcap_next_ex`,
+/// or `status = -99` to indicate the caller should fall back to the locked path
+/// (non-live handle or missing state).
+priv fn pcap_live_step_unlocked(
+    pcap_id: u64,
+) -> (i32, u64, u64) needs {
+    port_guest_mem.GuestMemSys,
+    NetRas3Host,
+    Win32T3NetRas3StateLease,
+} {
+    let .Some(st0) = Win32T3NetRas3StateLease.take() else { return (-98i32, 0u64, 0u64) }
+    if st0.destroyed {
+        Win32T3NetRas3StateLease.put(move st0)
+        return (-99i32, 0u64, 0u64)
+    }
+    let .Some(ph0) = st0.pcap_handles.remove(pcap_id) else {
+        Win32T3NetRas3StateLease.put(move st0)
+        return (-99i32, 0u64, 0u64)
+    }
+    if ph0.kind != PCAP_KIND_LIVE {
+        st0.pcap_handles.insert(pcap_id, move ph0)
+        Win32T3NetRas3StateLease.put(move st0)
+        return (-99i32, 0u64, 0u64)
+    }
+    if ph0.break_loop {
+        ph0.break_loop = false
+        st0.pcap_handles.insert(pcap_id, move ph0)
+        Win32T3NetRas3StateLease.put(move st0)
+        return (PCAP_ERROR_BREAK, 0u64, 0u64)
+    }
+    let host_id = ph0.host_id
+    st0.pcap_handles.insert(pcap_id, move ph0)
+    Win32T3NetRas3StateLease.put(move st0)
+
+    let rd = NetRas3Host.pcap_live_read(host_id)
+
+    let .Some(st1) = Win32T3NetRas3StateLease.take() else { return (-98i32, 0u64, 0u64) }
+    let .Some(ph1) = st1.pcap_handles.remove(pcap_id) else {
+        Win32T3NetRas3StateLease.put(move st1)
+        return (PCAP_ERROR_BREAK, 0u64, 0u64)
+    }
+    let rc: i32 = PCAP_ERROR
+    let lh: u64 = 0u64
+    let lp: u64 = 0u64
+    match rd {
+        .Packet { tv_sec, tv_usec, caplen, origlen, data } => {
+            if ensure_last_pkt_buf(mut st1, mut ph1, caplen.to_u64()) {
+                if !data.is_empty() { wr_bytes(ph1.last_pkt_va, data.view_of()) }
+                wr_pkthdr(ph1.last_hdr_va, tv_sec, tv_usec, caplen, origlen)
+                ph1.stats.ps_recv = wrap_add32(ph1.stats.ps_recv, 1u32)
+                ph1.stats.ps_capt = wrap_add32(ph1.stats.ps_capt, 1u32)
+                lh = ph1.last_hdr_va
+                lp = ph1.last_pkt_va
+                rc = 1i32
+            }
+        }
+        .Timeout => rc = 0i32
+        .Break => rc = PCAP_ERROR_BREAK
+        .Error(msg) => {
+            pcap_set_err(ph1, msg)
+            rc = PCAP_ERROR
+        }
+        .Unavailable => rc = PCAP_ERROR
+    }
+    st1.pcap_handles.insert(pcap_id, move ph1)
+    Win32T3NetRas3StateLease.put(move st1)
+    (rc, lh, lp)
+}
+
+priv fn pcap_is_live_handle(pcap_id: u64) -> Option<bool> needs { Win32T3NetRas3StateLease } {
+    let .Some(st) = Win32T3NetRas3StateLease.take() else { return .None }
+    let is_live = if !st.destroyed && st.pcap_handles.get_view(pcap_id) is .Some(ph) {
+        ph.kind == PCAP_KIND_LIVE
+    } else {
+        false
+    }
+    Win32T3NetRas3StateLease.put(move st)
+    .Some(is_live)
+}
+
+priv fn pcap_loop_unlocked(
+    a: Win64Args,
+    is_loop: bool,
+) -> NetRas3UnlockedResult needs {
+    port_guest_mem.GuestMemSys,
+    NetRas3Host,
+    Win32T3NetRas3StateLease,
+} {
+    let .Some(is_live) = pcap_is_live_handle(a.rcx) else { return .StateUnavailable }
+    if !is_live { return .Fallback }
+    let cb = a.r8
+    if cb == 0u64 { return .Handled(ret_i32(PCAP_ERROR)) }
+    let cnt = low_u32(a.rdx).cast_signed()
+    let user = a.r9
+    let processed = 0i32
+    while cnt <= 0i32 || processed < cnt {
+        let (rc, lh, lp) = pcap_live_step_unlocked(a.rcx)
+        if rc == -98i32 { return .StateUnavailable }
+        if rc == 1i32 {
+            processed += 1i32
+            let _ = NetRas3Host.call_guest(cb, [user, lh, lp])
+        } else if rc == 0i32 {
+            if !is_loop { break }
+        } else if rc == PCAP_ERROR_BREAK {
+            if processed == 0i32 { return .Handled(ret_i32(PCAP_ERROR_BREAK)) }
+            break
+        } else {
+            return .Handled(ret_i32(PCAP_ERROR))
+        }
+    }
+    .Handled(ret_i32(processed))
+}
+
+/// Dispatch live `pcap` capture-read exports without holding `SLOT_T3_NET_RAS_3`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> NetRas3UnlockedResult needs {
+    port_guest_mem.GuestMemSys,
+    NetRas3Host,
+    Win32T3NetRas3StateLease,
+} {
+    if va < DISPATCH_BASE || DISPATCH_STRIDE == 0u64 || ((va - DISPATCH_BASE) % DISPATCH_STRIDE) != 0u64 {
+        return .Fallback
+    }
+    let id = (va - DISPATCH_BASE) / DISPATCH_STRIDE
+    match id {
+        EXPORT_ID_PCAP_NEXT_EX => {
+            let (rc, lh, lp) = pcap_live_step_unlocked(a.rcx)
+            if rc == -99i32 { return .Fallback }
+            if rc == -98i32 { return .StateUnavailable }
+            if rc == 1i32 {
+                if accessible_bytes(a.rdx, 8u64, true) { wr_u64(a.rdx, lh) }
+                if accessible_bytes(a.r8, 8u64, true) { wr_u64(a.r8, lp) }
+            }
+            .Handled(ret_i32(rc))
+        }
+        EXPORT_ID_PCAP_NEXT => {
+            let (rc, lh, lp) = pcap_live_step_unlocked(a.rcx)
+            if rc == -99i32 { return .Fallback }
+            if rc == -98i32 { return .StateUnavailable }
+            if rc != 1i32 { return .Handled(0u64) }
+            if lh != 0u64 && accessible_bytes(a.rdx, 16u64, true) {
+                let raw = rd_bytes(lh, 16u64)
+                wr_bytes(a.rdx, raw.view_of())
+            }
+            .Handled(lp)
+        }
+        EXPORT_ID_PCAP_DISPATCH => pcap_loop_unlocked(a, false)
+        EXPORT_ID_PCAP_LOOP => pcap_loop_unlocked(a, true)
+        _ => .Fallback
+    }
+}

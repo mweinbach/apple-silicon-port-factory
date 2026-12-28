@@ -674,10 +674,12 @@ priv layer WaveUxthemeExtHost(
         port_guest_mem.GuestMemSys.wr_u32(sc.0 + 0x4Cu64, req.frame)
         wb_nz(wb_call1(sh, "comctl32.dll", "ImageList_DrawIndirect", sc.0))
     }
-    fn present_task_dialog(_req: win32_uxtheme_ext.TaskDialogRequest) -> win32_uxtheme_ext.TaskDialogOutcome {
-        .Unavailable
+    fn present_task_dialog(req: win32_uxtheme_ext.TaskDialogRequest) -> win32_uxtheme_ext.TaskDialogOutcome {
+        wb_w27_present_task_dialog(req)
     }
-    fn task_dialog_live_update(_session_id: u64, _upd: win32_uxtheme_ext.TaskDialogLiveUpdate) {}
+    fn task_dialog_live_update(session_id: u64, upd: win32_uxtheme_ext.TaskDialogLiveUpdate) {
+        wb_w27_task_dialog_live_update(session_id, upd)
+    }
 
     // Optional bridge to win32_shell_misc dark-mode state (2)
     fn shell_misc_preferred_app_mode() -> Option<i32> {
@@ -1038,5 +1040,144 @@ priv layer WaveImm32ExtHost(
     fn imp_query_ime(wanted_name: str) -> win32_imm32_ext.HostImpProfileResult { wb_v2_imp_get_or_query(sh, .Some(wanted_name.clone())) }
     fn imp_set_ime(profile: Option<win32_imm32_ext.StoredImeProfile>) -> win32_imm32_ext.HostBoolResult {
         wb_v2_imp_set(sh, profile)
+    }
+}
+
+priv fn wb_w27_push_lp_str(mut b: std.bytes.Bytes, s: str) {
+    let raw = std.bytes.of_str(s)
+    b.push_u32_le(raw.len().to_u32())
+    b.push_bytes(raw.view_of())
+}
+
+priv fn wb_w27_present_task_dialog(
+    td: win32_uxtheme_ext.TaskDialogRequest,
+) -> win32_uxtheme_ext.TaskDialogOutcome needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    b.push_u32_le(1u32) // version
+    let flags: u32 = 0u32
+    if td.has_progress { flags = flags | 1u32 }
+    if td.has_default_button { flags = flags | 2u32 }
+    if td.has_cancel_button { flags = flags | 4u32 }
+    if td.allow_cancellation { flags = flags | 8u32 }
+    if td.has_selected_radio { flags = flags | 16u32 }
+    if td.has_verification { flags = flags | 32u32 }
+    if td.verified { flags = flags | 64u32 }
+    if td.verification_enabled { flags = flags | 128u32 }
+    if td.critical { flags = flags | 256u32 }
+    if td.progress.marquee { flags = flags | 512u32 }
+    if td.progress.marquee_running { flags = flags | 1024u32 }
+    b.push_u32_le(flags)
+    b.push_u32_le(td.progress.min_val.to_u32())
+    b.push_u32_le(td.progress.max_val.to_u32())
+    b.push_u32_le(td.progress.pos.cast_unsigned())
+    b.push_u32_le(td.progress.state)
+    b.push_u32_le(td.default_button_idx.to_u32())
+    b.push_u32_le(td.cancel_button_idx.to_u32())
+    b.push_u32_le(td.selected_radio_idx.to_u32())
+    wb_w27_push_lp_str(mut b, td.caption)
+    wb_w27_push_lp_str(mut b, td.body)
+    wb_w27_push_lp_str(mut b, td.verification_text)
+    let nb = std.num.min(td.button_labels.len(), 16u64)
+    b.push_u32_le(nb.to_u32())
+    for i in 0u64..nb {
+        wb_w27_push_lp_str(mut b, td.button_labels[i])
+        let en = if i < td.button_enabled.len() { td.button_enabled[i] } else { true }
+        b.push_byte(if en { 1u8 } else { 0u8 })
+    }
+    let nr = std.num.min(td.radio_labels.len(), 16u64)
+    b.push_u32_le(nr.to_u32())
+    for i in 0u64..nr {
+        wb_w27_push_lp_str(mut b, td.radio_labels[i])
+        let en = if i < td.radio_enabled.len() { td.radio_enabled[i] } else { true }
+        b.push_byte(if en { 1u8 } else { 0u8 })
+    }
+    let nl = std.num.min(td.links.len(), 16u64)
+    b.push_u32_le(nl.to_u32())
+    for i in 0u64..nl {
+        wb_w27_push_lp_str(mut b, td.links[i].0)
+        wb_w27_push_lp_str(mut b, td.links[i].1)
+    }
+    let payload = std.bytes.Bytes.into_vec(move b)
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_USER32_DESKTOP_SESSION)
+    req.subop = 32u64
+    req.a0 = td.session_id
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let empty: [u8; 0] = []
+    if port_wave_abi.host_call_bufs(mut req, mut rep, payload.view_of(), mut empty) != port_wave_abi.WAVE_HOST_OK {
+        return .Unavailable
+    }
+    let has_radio = (rep.r3 & 1u64) != 0u64
+    let verified = (rep.r3 & 2u64) != 0u64
+    match rep.r0 {
+        0u64 => .Completed { button_index: rep.r1, has_radio, radio_index: rep.r2, verified }
+        1u64 => .Cancelled { has_radio, radio_index: rep.r2, verified }
+        2u64 => .Navigated
+        3u64 => .Quit
+        _ => .Unavailable
+    }
+}
+
+priv fn wb_w27_task_dialog_live_update(
+    session_id: u64,
+    upd: win32_uxtheme_ext.TaskDialogLiveUpdate,
+) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if session_id == 0u64 { return }
+    let b = std.bytes.Bytes.with_capacity(128u64)
+    b.push_u32_le(1u32) // version
+    let flags: u32 = 0u32
+    if upd.has_progress { flags = flags | 1u32 }
+    if upd.has_selected_radio { flags = flags | 2u32 }
+    if upd.has_verification { flags = flags | 4u32 }
+    if upd.verification_checked { flags = flags | 8u32 }
+    if upd.has_click_button { flags = flags | 16u32 }
+    if upd.navigate_page { flags = flags | 32u32 }
+    if upd.progress.marquee { flags = flags | 64u32 }
+    if upd.progress.marquee_running { flags = flags | 128u32 }
+    b.push_u32_le(flags)
+    b.push_u32_le(upd.progress.min_val.to_u32())
+    b.push_u32_le(upd.progress.max_val.to_u32())
+    b.push_u32_le(upd.progress.pos.cast_unsigned())
+    b.push_u32_le(upd.progress.state)
+    b.push_u32_le(upd.selected_radio_idx.to_u32())
+    b.push_u32_le(upd.click_button_idx.to_u32())
+    wb_w27_push_lp_str(mut b, upd.caption)
+    wb_w27_push_lp_str(mut b, upd.text)
+    let nb = std.num.min(upd.button_enabled.len(), 16u64)
+    b.push_u32_le(nb.to_u32())
+    for i in 0u64..nb { b.push_byte(if upd.button_enabled[i] { 1u8 } else { 0u8 }) }
+    let nr = std.num.min(upd.radio_enabled.len(), 16u64)
+    b.push_u32_le(nr.to_u32())
+    for i in 0u64..nr { b.push_byte(if upd.radio_enabled[i] { 1u8 } else { 0u8 }) }
+    let payload = std.bytes.Bytes.into_vec(move b)
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_USER32_DESKTOP_SESSION)
+    req.subop = 33u64
+    req.a0 = session_id
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let empty: [u8; 0] = []
+    let _ = port_wave_abi.host_call_bufs(mut req, mut rep, payload.view_of(), mut empty)
+}
+
+priv fn try_bridge_unlocked_uxtheme_ext(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    req: port_wave_abi.WaveCallReq,
+) -> UnlockedDispatchOutcome needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_uxtheme_ext.UxthemeExtStateLease,
+} {
+    let a = win32_uxtheme_ext.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
+    let res = provide { WaveUxthemeExtHost(sh.share()) } {
+        win32_uxtheme_ext.try_dispatch_unlocked(req.va, a)
+    }
+    match res {
+        .Handled(rax) => .Replied(port_wave_abi.WaveCallReply.continue_rax(rax))
+        .StateUnavailable => .StateUnavailable
+        .Fallback => .Fallback
     }
 }

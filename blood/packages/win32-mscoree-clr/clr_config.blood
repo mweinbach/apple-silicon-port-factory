@@ -1,0 +1,316 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Embedded `ClrVm` extensions for CoreCLR/hostfxr error-writer callback
+/// registration, Mono XML `<dllmap>` config parsing, and `mono_jit_cleanup`
+/// domain/thread teardown (zero external dylibs; macOS + iOS).
+namespace win32_mscoree_clr
+
+priv const MONO_CFG_MAX_BYTES: u64 = 1u64 * 1024u64 * 1024u64
+priv const MONO_CFG_MAX_MAPS: u64 = 512u64
+priv const MONO_CFG_MAX_FILES: u64 = 64u64
+
+/// One parsed `<dllmap dll="..." target="..." [os="..."] [cpu="..."]/>` entry.
+@derive(Eq, Show)
+pub struct MonoDllMapEntry {
+    pub dll: str
+    pub target: str
+    pub os_filter: str
+    pub cpu_filter: str
+}
+
+/// Register (or clear with `0`) the CoreCLR error-writer callback VA on `ClrVm`,
+/// returning the previously installed callback VA per CoreCLR ABI.
+pub fn ClrVm.set_coreclr_error_writer(mut vm: ClrVm, cb_va: u64) -> u64 {
+    let prev = vm.coreclr_error_writer
+    vm.coreclr_error_writer = cb_va
+    prev
+}
+
+/// Register (or clear with `0`) the hostfxr error-writer callback VA on `ClrVm`,
+/// returning the previously installed callback VA per hostfxr ABI.
+pub fn ClrVm.set_hostfxr_error_writer(mut vm: ClrVm, cb_va: u64) -> u64 {
+    let prev = vm.hostfxr_error_writer
+    vm.hostfxr_error_writer = cb_va
+    prev
+}
+
+/// State-level CoreCLR error-writer setter returning the previous writer VA.
+pub fn vm_set_coreclr_error_writer(mut st: MscoreeClrState, cb_va: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+} {
+    ensure_vm_initialized(mut st)
+    let .Some(vm) = std.mem.replace(mut st.vm, .None) else { return 0u64 }
+    let prev = vm.set_coreclr_error_writer(cb_va)
+    st.vm = .Some(move vm)
+    prev
+}
+
+/// State-level hostfxr error-writer setter returning the previous writer VA.
+pub fn vm_set_hostfxr_error_writer(mut st: MscoreeClrState, cb_va: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+} {
+    ensure_vm_initialized(mut st)
+    let .Some(vm) = std.mem.replace(mut st.vm, .None) else { return 0u64 }
+    let prev = vm.set_hostfxr_error_writer(cb_va)
+    st.vm = .Some(move vm)
+    prev
+}
+
+priv fn cfg_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn cfg_is_name_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b == '-'
+        || b == ':'
+}
+
+priv fn cfg_skip_ws(bytes: [u8], pos: u64) -> u64 {
+    let i = pos
+    while i < bytes.len() && cfg_is_ws(bytes[i]) { i += 1u64 }
+    i
+}
+
+priv fn cfg_ascii_eq_ci(a: str, b: str) -> bool {
+    std.text.eq_ignore_ascii_case(a, b)
+}
+
+priv fn cfg_unescape_xml_attr(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    let n = raw.len()
+    while i < n {
+        if raw[i] == '&' {
+            if i + 4u64 < n && raw[i + 1u64] == 'a' && raw[i + 2u64] == 'm' && raw[i + 3u64] == 'p' && raw[i + 4u64] == ';' {
+                out.push_byte('&'); i += 5u64; continue
+            }
+            if i + 3u64 < n && raw[i + 1u64] == 'l' && raw[i + 2u64] == 't' && raw[i + 3u64] == ';' {
+                out.push_byte('<'); i += 4u64; continue
+            }
+            if i + 3u64 < n && raw[i + 1u64] == 'g' && raw[i + 2u64] == 't' && raw[i + 3u64] == ';' {
+                out.push_byte('>'); i += 4u64; continue
+            }
+            if i + 5u64 < n && raw[i + 1u64] == 'q' && raw[i + 2u64] == 'u' && raw[i + 3u64] == 'o' && raw[i + 4u64] == 't' && raw[i + 5u64] == ';' {
+                out.push_byte('"'); i += 6u64; continue
+            }
+            if i + 5u64 < n && raw[i + 1u64] == 'a' && raw[i + 2u64] == 'p' && raw[i + 3u64] == 'o' && raw[i + 4u64] == 's' && raw[i + 5u64] == ';' {
+                out.push_byte(39u8); i += 6u64; continue
+            }
+        }
+        out.push_byte(raw[i])
+        i += 1u64
+    }
+    let v = std.bytes.Bytes.into_vec(move out)
+    std.text.from_utf8_lossy(v.view_of())
+}
+
+/// Match a Mono `<dllmap os="...">` / `cpu="..."` predicate against the current
+/// Windows-emulated host target (accepts empty filter, negated non-matching
+/// filters like `!osx`/`!windows`, and comma-separated matches).
+priv fn cfg_filter_matches(filter: str, token: str) -> bool {
+    let trimmed = filter.trim()
+    if trimmed.is_empty() { return true }
+    let negate = trimmed.starts_with("!")
+    let body = if negate { trimmed[1u64..trimmed.len()].clone() } else { trimmed.clone() }
+    let parts = body.split(",")
+    let matched = for i in 0u64..parts.len() {
+        let p = parts[i].trim()
+        if !p.is_empty() && cfg_ascii_eq_ci(p, token) {
+            break true
+        }
+    } else {
+        false
+    }
+    if negate { !matched } else { matched }
+}
+
+/// Parse bounded Mono XML configuration bytes (`<dllmap .../>`), skipping XML
+/// comments (`<!-- ... -->`) and processing instructions (`<? ... ?>`).
+pub fn parse_mono_config_xml(bytes: [u8]) -> Vec<MonoDllMapEntry> {
+    let out: Vec<MonoDllMapEntry> = []
+    let n = std.num.min(bytes.len(), MONO_CFG_MAX_BYTES)
+    let i: u64 = 0u64
+    while i < n && out.len() < MONO_CFG_MAX_MAPS {
+        if bytes[i] != '<' {
+            i += 1u64
+            continue
+        }
+        i += 1u64
+        if i >= n { break }
+        if i + 2u64 < n && bytes[i] == '!' && bytes[i + 1u64] == '-' && bytes[i + 2u64] == '-' {
+            i += 3u64
+            while i + 2u64 < n {
+                if bytes[i] == '-' && bytes[i + 1u64] == '-' && bytes[i + 2u64] == '>' {
+                    i += 3u64
+                    break
+                }
+                i += 1u64
+            }
+            continue
+        }
+        if bytes[i] == '?' || bytes[i] == '!' || bytes[i] == '/' {
+            while i < n && bytes[i] != '>' { i += 1u64 }
+            if i < n { i += 1u64 }
+            continue
+        }
+        let t_start = i
+        while i < n && cfg_is_name_char(bytes[i]) { i += 1u64 }
+        let tag = std.text.from_utf8_lossy(bytes[t_start..i])
+        let is_dllmap = cfg_ascii_eq_ci(tag, "dllmap")
+        let dll = ""
+        let target = ""
+        let os_f = ""
+        let cpu_f = ""
+        while i < n {
+            i = cfg_skip_ws(bytes, i)
+            if i >= n { break }
+            if bytes[i] == '>' {
+                i += 1u64
+                break
+            }
+            if bytes[i] == '/' {
+                i += 1u64
+                if i < n && bytes[i] == '>' { i += 1u64 }
+                break
+            }
+            let k_start = i
+            while i < n && cfg_is_name_char(bytes[i]) { i += 1u64 }
+            if i == k_start {
+                i += 1u64
+                continue
+            }
+            let key = std.text.from_utf8_lossy(bytes[k_start..i])
+            i = cfg_skip_ws(bytes, i)
+            if i >= n || bytes[i] != '=' { continue }
+            i = cfg_skip_ws(bytes, i + 1u64)
+            if i >= n || (bytes[i] != '"' && bytes[i] != 39u8) { continue }
+            let q = bytes[i]
+            i += 1u64
+            let v_start = i
+            while i < n && bytes[i] != q { i += 1u64 }
+            if is_dllmap {
+                let val = cfg_unescape_xml_attr(bytes[v_start..i])
+                if cfg_ascii_eq_ci(key, "dll") { dll = move val }
+                else if cfg_ascii_eq_ci(key, "target") { target = move val }
+                else if cfg_ascii_eq_ci(key, "os") { os_f = move val }
+                else if cfg_ascii_eq_ci(key, "cpu") { cpu_f = move val }
+            }
+            if i < n { i += 1u64 }
+        }
+        if is_dllmap && !dll.is_empty() && !target.is_empty() {
+            out.push(MonoDllMapEntry {
+                dll: move dll
+                target: move target
+                os_filter: move os_f
+                cpu_filter: move cpu_f
+            })
+        }
+    }
+    move out
+}
+
+/// Record a parsed Mono config file path (optional) and merge its XML `<dllmap>`
+/// entries into `vm.dllmaps` (later matching entries override earlier ones).
+pub fn ClrVm.apply_mono_config(mut vm: ClrVm, path_opt: Option<str>, xml_bytes: [u8]) -> u64 {
+    if path_opt is .Some(p) {
+        if !p.is_empty() && vm.config_files.len() < MONO_CFG_MAX_FILES {
+            vm.config_files.push(p.clone())
+        }
+    }
+    let parsed = parse_mono_config_xml(xml_bytes)
+    let added: u64 = 0u64
+    for i in 0u64..parsed.len() {
+        if vm.dllmaps.len() >= MONO_CFG_MAX_MAPS { break }
+        vm.dllmaps.push(MonoDllMapEntry {
+            dll: parsed[i].dll.clone()
+            target: parsed[i].target.clone()
+            os_filter: parsed[i].os_filter.clone()
+            cpu_filter: parsed[i].cpu_filter.clone()
+        })
+        added += 1u64
+    }
+    added
+}
+
+/// Resolve a P/Invoke DLL name against recorded Mono `<dllmap>` entries (last
+/// matching entry for `os=windows` / `cpu=x86-64` wins).
+pub fn ClrVm.resolve_dllmap(vm: ClrVm, dll: str) -> str {
+    let i = vm.dllmaps.len()
+    while i > 0u64 {
+        i -= 1u64
+        let e = vm.dllmaps[i]
+        if cfg_ascii_eq_ci(e.dll, dll)
+            && cfg_filter_matches(e.os_filter, "windows")
+            && cfg_filter_matches(e.cpu_filter, "x86-64")
+        {
+            return e.target.clone()
+        }
+    }
+    dll.clone()
+}
+
+/// State-level Mono config apply helper.
+pub fn vm_apply_mono_config(
+    mut st: MscoreeClrState,
+    path_opt: Option<str>,
+    xml_bytes: [u8],
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    ensure_vm_initialized(mut st)
+    let .Some(vm) = std.mem.replace(mut st.vm, .None) else { return 0u64 }
+    let added = vm.apply_mono_config(path_opt, xml_bytes)
+    st.vm = .Some(move vm)
+    added
+}
+
+/// Clean up a Mono JIT domain (`mono_jit_cleanup`): detaches threads bound to
+/// `domain_ptr`, removes the domain (including the root domain on shutdown),
+/// clears `root_domain`/`current_domain` references, and records `domain_ptr`
+/// in `mono_cleaned_domains` so repeated cleanup is idempotent.
+pub fn ClrVm.mono_jit_cleanup(mut vm: ClrVm, domain_ptr: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+} {
+    if domain_ptr == 0u64 { return false }
+    if vm.mono_cleaned_domains.contains(domain_ptr) { return false }
+    let .Some(dom_id) = vm.domains.remove(domain_ptr) else { return false }
+    let _ = vm.domains_by_id.remove(dom_id)
+    let _ = vm.mono_cleaned_domains.insert(domain_ptr)
+    if vm.root_domain == domain_ptr {
+        vm.root_domain = 0u64
+    }
+    if vm.current_domain == domain_ptr {
+        vm.current_domain = vm.root_domain
+    }
+    // Detach threads pointing at the torn-down domain (slot +8 stores domain ptr).
+    let to_detach: Vec<u64> = []
+    let tids = vm.threads.keys_view()
+    for i in 0u64..tids.len() {
+        let tid = tids[i]
+        if vm.threads.get_cloned(tid) is .Some(tptr) && tptr != 0u64 {
+            let tdom = (try port_guest_mem.probe_ld64(tptr + 8u64)).ok() ?? 0u64
+            if tdom == domain_ptr || vm.root_domain == 0u64 {
+                to_detach.push(tid)
+            }
+        }
+    }
+    for i in 0u64..to_detach.len() {
+        let _ = vm.threads.remove(to_detach[i])
+    }
+    vm.pending_context_delta = wrap_addi32(vm.pending_context_delta, -1i32)
+    true
+}
+
+/// State-level `mono_jit_cleanup` helper.
+pub fn vm_mono_jit_cleanup(mut st: MscoreeClrState, domain_ptr: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+} {
+    if st.vm.is_none() || domain_ptr == 0u64 { return false }
+    let .Some(vm) = std.mem.replace(mut st.vm, .None) else { return false }
+    let ok = vm.mono_jit_cleanup(domain_ptr)
+    let delta = vm.take_context_delta()
+    st.perf_pending_contexts += delta
+    st.vm = .Some(move vm)
+    ok
+}

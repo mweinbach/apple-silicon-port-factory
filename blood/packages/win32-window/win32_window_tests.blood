@@ -984,3 +984,32 @@ test "external host surface lifecycle, touch/mouse/wheel/key/text input, and key
         assert det2_ev.events.is_empty()
     }
 }
+
+test "modal dialogs fail closed immediately when headless or invalid" {
+    provide { WindowAppkitFfi } {
+        let empty_btns: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+        let dummy_payload: [u8; 8] = [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        let empty_payload: [u8; 0] = []
+
+        // Explicit headless flag always fails closed without popping any modal UI.
+        assert !dialog_is_available(WIN_DLG_FLAG_HEADLESS)
+        assert_werr(try dialog_browse_folder(WIN_DLG_FLAG_HEADLESS, "Select"), .NoGuiSession)
+        assert_werr(try dialog_alert(WIN_DLG_FLAG_HEADLESS, "Cap", "Txt", empty_btns), .NoGuiSession)
+        assert_werr(try dialog_present_task(WIN_DLG_FLAG_HEADLESS, 1u64, dummy_payload), .NoGuiSession)
+        assert_werr(try dialog_update_task(WIN_DLG_FLAG_HEADLESS, 1u64, dummy_payload), .NoGuiSession)
+
+        // Invalid session IDs / empty payloads fail closed before touching AppKit.
+        assert_werr(try dialog_present_task(0u32, 0u64, dummy_payload), .InvalidArgument)
+        assert_werr(try dialog_present_task(0u32, 1u64, empty_payload), .InvalidArgument)
+        assert_werr(try dialog_update_task(0u32, 0u64, dummy_payload), .InvalidArgument)
+        assert_werr(try dialog_update_task(0u32, 1u64, empty_payload), .InvalidArgument)
+
+        // When PORT_HEADLESS=1, no GUI session, or NSApp == nil, zero-flag calls also fail closed.
+        if !dialog_is_available(0u32) {
+            assert_werr(try dialog_browse_folder(0u32, "Select"), .NoGuiSession)
+            assert_werr(try dialog_alert(0u32, "Cap", "Txt", empty_btns), .NoGuiSession)
+            assert_werr(try dialog_present_task(0u32, 2u64, dummy_payload), .NoGuiSession)
+            assert_werr(try dialog_update_task(0u32, 2u64, dummy_payload), .NoGuiSession)
+        }
+    }
+}

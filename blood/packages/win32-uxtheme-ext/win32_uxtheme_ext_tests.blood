@@ -1447,3 +1447,41 @@ test "uxtheme ext internal bridge dispatch VAs" {
         }
     }
 }
+
+priv fn w27_ux_release(move bm: std.sync.Shared<std.sync.Mutex<Option<UxthemeExtState>>>) {
+    std.sync.Shared.release_mutex(move bm)
+}
+
+priv layer W27TestUxLease(move bm: std.sync.Shared<std.sync.Mutex<Option<UxthemeExtState>>>): UxthemeExtStateLease {
+    defer w27_ux_release(move bm)
+    fn take() -> Option<UxthemeExtState> { std.sync.Shared.with_mutex(bm) { mut slot => std.mem.take(mut slot) } }
+    fn put(move st: UxthemeExtState) { std.sync.Shared.with_mutex(bm) { mut slot => slot = .Some(move st) } }
+}
+
+test "w27_task_dialog_unlocked_lease_and_fallback" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st0) = try new() else { assert false; return }
+        let .Ok(buf) = try port_guest_mem.vm_alloc(0u64, 4096u64, port_guest_mem.PROT_RW, false) else { assert false; return }
+        defer { let _ = (try port_guest_mem.vm_free(buf, 4096u64)).is_ok() }
+        let mock = std.sync.Shared.new(std.sync.Mutex.new(MockState {}))
+        defer std.sync.Shared.release_mutex(move mock)
+        std.sync.Shared.with_mutex(mock) { mut s =>
+            s.td_outcome = TaskDialogOutcome.Completed { button_index: 0u64, has_radio: false, radio_index: 0u64, verified: false }
+        }
+        t_wr_u32(buf, 160u32)
+        t_wr_u32(buf + 24u64, 1u32)
+        let b_out = buf + 256u64
+        let opt0: Option<UxthemeExtState> = .Some(move st0)
+        let shared = std.sync.Shared.new(std.sync.Mutex.new(move opt0))
+        let td_va = DISPATCH_BASE + 96u64 * DISPATCH_STRIDE
+        provide { W27TestUxLease(shared.share()), MockUxHost(mock.share()) } {
+            assert try_dispatch_unlocked(INTERNAL_IS_THEME_ACTIVE_VA, t_args0()) == .Fallback
+            assert try_dispatch_unlocked(td_va, t_args4(buf, b_out, 0u64, 0u64)) == .Handled(0u64)
+            assert try_dispatch_unlocked(td_va, t_args4(0u64, 0u64, 0u64, 0u64)) == .Handled(i32_to_rax(E_INVALIDARG))
+        }
+        assert t_rd_u32(b_out) == 1u32
+        let popped = std.sync.Shared.with_mutex(shared) { mut slot => std.mem.take(mut slot) }
+        w27_ux_release(move shared)
+        if popped is .Some(st1) { st1.destroy() }
+    }
+}

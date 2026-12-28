@@ -541,7 +541,32 @@ priv layer WaveShell32CHost: win32_shell32_c.Shell32CHost needs {
     }
     fn sh_get_special_folder_path(csidl: i32) -> Option<str> { wb_sh_get_folder_path_w(csidl).1 }
     fn current_shell_folder(csidl: i32) -> Option<str> { wb_sh_get_folder_path_w(csidl).1 }
-    fn sh_browse_for_folder(_owner: u64, _flags: u32) -> Option<str> { .None }
+    fn sh_browse_for_folder(owner: u64, flags: u32) -> Option<str> {
+        let cap: u64 = 4096u64
+        let empty: [u8; 0] = []
+        for _ in 0u64..2u64 {
+            let out = Vec.zeroed_u8(cap)
+            let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_USER32_DESKTOP_SESSION)
+            req.subop = 30u64
+            req.a0 = owner
+            req.a1 = flags.to_u64()
+            let rep = port_wave_abi.WaveHostRep.zero()
+            let rc = port_wave_abi.host_call_bufs(mut req, mut rep, empty, mut out.view_of_mut())
+            if rc == port_wave_abi.WAVE_HOST_OK {
+                let n = std.num.min(rep.out_len.to_u64(), out.len())
+                if n == 0u64 { return .None }
+                return (try std.text.from_utf8_slice(out.view_of()[0u64..n])).ok()
+            }
+            if rc == port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL {
+                let need = rep.out_len.to_u64()
+                if need <= cap || need > 65536u64 { return .None }
+                cap = need
+                continue
+            }
+            return .None
+        }
+        .None
+    }
     fn sh_change_notify(event_id: u32, flags: u32, item1_pidl: [u8], item2_pidl: [u8]) {
         let o1 = wb_align8(item1_pidl.len())
         let .Some(sc) = wb_scratch_alloc(o1 + item2_pidl.len() + 2u64) else { return }

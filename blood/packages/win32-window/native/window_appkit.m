@@ -1432,6 +1432,7 @@ int32_t aspf_win_pump_events(uint32_t max_events) {
     if (max_events == 0u || NSApp == nil) {
         return ASPF_WIN_OK;
     }
+    aspf_win_priv_dialogs_init_main();
     pthread_mutex_lock(&g_win_mu);
     uint32_t open_now = g_win_open_count;
     pthread_mutex_unlock(&g_win_mu);

@@ -1,0 +1,307 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/uxtheme.rs (adapted from Wine 12.0-rc2
+// dlls/comctl32/{commctrl,taskdialog}.c and include/commctrl.h).
+// Copyright (C) 2003-2004 Kevin Koltzau, 2009 Owen Rudge for CodeWeavers,
+// and the Wine project authors.
+/// Ownership-transfer lease service and unlocked re-entrant dispatcher for
+/// `win32_uxtheme_ext` (slot `0x65`), releasing `UxthemeExtState` across
+/// `TaskDialogIndirect` callbacks (`TDN_*`), window creation/destruction, and
+/// modal `present_task_dialog` presentation so guest callbacks and other
+/// threads can send `TDM_*` messages back into `task_dialog_wndproc` without
+/// hitting `.Reentrant` / `BUSY`.
+namespace win32_uxtheme_ext
+
+priv const EXPORT_ID_TASK_DIALOG_INDIRECT: u32 = 96u32
+
+/// Ownership-transfer lease over `UxthemeExtState` (matches `gen_win32_shards.py`
+/// `"lease_service": true` `SlotLease_uxtheme_ext` contract).
+pub service UxthemeExtStateLease {
+    fn take() -> Option<UxthemeExtState>
+    fn put(move st: UxthemeExtState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy, Eq, Show)
+pub enum UxthemeExtUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn td_notify_unlocked(
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: u64,
+) -> Option<i32> needs { UxthemeExtHost, UxthemeExtStateLease } {
+    let .Some(st) = UxthemeExtStateLease.take() else { return .None }
+    let cb = 0u64
+    let ref_data = 0i64
+    if !st.destroyed && st.task_dialogs.get_view(hwnd) is .Some(dlg) {
+        cb = dlg.pf_callback
+        ref_data = dlg.lp_callback_data
+    }
+    UxthemeExtStateLease.put(move st)
+    if cb == 0u64 { return .Some(S_OK) }
+    let raw = UxthemeExtHost.call_guest8(cb, hwnd, msg.to_u64(), wp, lp, ref_data.cast_unsigned(), 0u64, 0u64, 0u64) ?? 0u64
+    .Some(low_u32(raw).cast_signed())
+}
+
+priv fn td_cleanup_unlocked(dialog_hwnd: u64) needs { UxthemeExtHost, UxthemeExtStateLease } {
+    let _ = td_notify_unlocked(dialog_hwnd, TDN_DESTROYED, 0u64, 0u64)
+    if UxthemeExtStateLease.take() is .Some(st) {
+        let _ = st.task_dialogs.remove(dialog_hwnd)
+        UxthemeExtStateLease.put(move st)
+    }
+    UxthemeExtHost.destroy_window(dialog_hwnd)
+}
+
+priv fn task_dialog_indirect_unlocked(
+    config_va: u64,
+    btn_va: u64,
+    radio_va: u64,
+    ver_va: u64,
+) -> UxthemeExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys,
+    UxthemeExtHost,
+    UxthemeExtStateLease,
+} {
+    if btn_va != 0u64 { let _ = guest_out_i32(btn_va, 0i32) }
+    if radio_va != 0u64 { let _ = guest_out_i32(radio_va, 0i32) }
+    if ver_va != 0u64 { let _ = guest_out_i32(ver_va, WIN32_FALSE) }
+    let initial = match td_parse_config(config_va) {
+        .Ok(p) => move p
+        .Err(hr) => return .Handled(i32_to_rax(hr))
+    }
+    let .Some(st0) = UxthemeExtStateLease.take() else { return .StateUnavailable }
+    if st0.destroyed {
+        UxthemeExtStateLease.put(move st0)
+        return .Fallback
+    }
+    let session_id = td_next_session(mut st0)
+    UxthemeExtStateLease.put(move st0)
+
+    let dialog_hwnd = UxthemeExtHost.create_virtual_dialog_hwnd(
+        "#32770_TaskDialog",
+        initial.caption,
+        initial.hwnd_parent,
+        TASK_DIALOG_WNDPROC_VA,
+    )
+    if dialog_hwnd == 0u64 {
+        return .Handled(i32_to_rax(HR_REQUIRES_INTERACTIVE_WINDOWSTATION))
+    }
+    let .Some(st1) = UxthemeExtStateLease.take() else {
+        UxthemeExtHost.destroy_window(dialog_hwnd)
+        return .StateUnavailable
+    }
+    st1.task_dialogs.insert(dialog_hwnd, td_from_page(session_id, move initial, ver_va != 0u64))
+    UxthemeExtStateLease.put(move st1)
+
+    let _ = td_notify_unlocked(dialog_hwnd, TDN_DIALOG_CONSTRUCTED, 0u64, 0u64)
+    let _ = td_notify_unlocked(dialog_hwnd, TDN_CREATED, 0u64, 0u64)
+    let chosen_id = 0i32
+    let iter = 0u64
+    while iter < TD_MAX_MODAL_ITERS {
+        iter += 1u64
+        let .Some(st) = UxthemeExtStateLease.take() else {
+            UxthemeExtHost.destroy_window(dialog_hwnd)
+            return .StateUnavailable
+        }
+        let .Some(d_val) = st.task_dialogs.remove(dialog_hwnd) else {
+            UxthemeExtStateLease.put(move st)
+            UxthemeExtHost.destroy_window(dialog_hwnd)
+            return .Handled(i32_to_rax(E_FAIL))
+        }
+        let dlg = move d_val
+        let (body, links) = td_compose_body_and_links(dlg)
+        dlg.reset_timer_on_present = false
+        let prog_click: Option<i32> = if dlg.has_pending_click {
+            dlg.has_pending_click = false
+            .Some(dlg.pending_click_button)
+        } else {
+            dlg.modal_open = true
+            .None
+        }
+        let presented_gen = dlg.page_generation
+        let btn_ids: Vec<i32> = Vec.with_capacity(dlg.buttons.len())
+        let btn_labels: Vec<str> = Vec.with_capacity(dlg.buttons.len())
+        let has_cancel_idx = false
+        let cancel_idx = 0u64
+        for i in 0u64..dlg.buttons.len() {
+            btn_ids.push(dlg.buttons[i].0)
+            btn_labels.push(dlg.buttons[i].1.clone())
+            if !has_cancel_idx && dlg.buttons[i].0 == TD_IDCANCEL {
+                has_cancel_idx = true
+                cancel_idx = i
+            }
+        }
+        let radio_labels: Vec<str> = Vec.with_capacity(dlg.radios.len())
+        for i in 0u64..dlg.radios.len() {
+            radio_labels.push(dlg.radios[i].1.clone())
+        }
+        let has_sel_ctrls = !radio_labels.is_empty() || dlg.has_verification
+        let single_enabled = if dlg.button_enabled.is_empty() { true } else { dlg.button_enabled[0] }
+        let allow_cancel = dlg.allow_cancellation
+        let cb_timer = dlg.callback_timer
+        let has_prog = dlg.has_progress
+        let links_empty = links.is_empty()
+        let req = TaskDialogRequest {
+            session_id: dlg.session_id
+            hwnd: dialog_hwnd
+            caption: dlg.caption.clone()
+            body: move body
+            links: move links
+            has_progress: has_prog
+            progress: dlg.progress
+            button_labels: move btn_labels
+            button_enabled: dlg.button_enabled.clone()
+            has_default_button: dlg.has_default_button
+            default_button_idx: dlg.default_button_idx
+            has_cancel_button: has_cancel_idx
+            cancel_button_idx: cancel_idx
+            allow_cancellation: allow_cancel
+            radio_labels: move radio_labels
+            radio_enabled: dlg.radio_enabled.clone()
+            has_selected_radio: dlg.has_selected_radio
+            selected_radio_idx: dlg.selected_radio_idx
+            has_verification: dlg.has_verification
+            verification_text: dlg.verification_text.clone()
+            verified: dlg.verified
+            verification_enabled: dlg.verification_enabled
+            critical: dlg.critical
+            callback_timer: cb_timer
+        }
+        st.task_dialogs.insert(dialog_hwnd, move dlg)
+        UxthemeExtStateLease.put(move st)
+
+        if prog_click is .Some(bid) {
+            chosen_id = bid
+            break
+        }
+        let presented = UxthemeExtHost.present_task_dialog(req)
+        let navigated_while_open = false
+        let consumed_prog: Option<i32> = .None
+        let .Some(st2) = UxthemeExtStateLease.take() else {
+            UxthemeExtHost.destroy_window(dialog_hwnd)
+            return .StateUnavailable
+        }
+        if st2.task_dialogs.remove(dialog_hwnd) is .Some(d2) {
+            let dlg2 = move d2
+            let navigated = dlg2.page_generation != presented_gen
+            dlg2.modal_open = false
+            if !navigated {
+                match presented {
+                    .Completed { button_index: _, has_radio, radio_index, verified } => {
+                        dlg2.has_selected_radio = has_radio
+                        dlg2.selected_radio_idx = radio_index
+                        if dlg2.has_verification && dlg2.verification_enabled {
+                            dlg2.verified = verified
+                        }
+                    }
+                    .Cancelled { has_radio, radio_index, verified } => {
+                        dlg2.has_selected_radio = has_radio
+                        dlg2.selected_radio_idx = radio_index
+                        if dlg2.has_verification && dlg2.verification_enabled {
+                            dlg2.verified = verified
+                        }
+                    }
+                    .Navigated => {}
+                    .Quit => {}
+                    .Unavailable => {}
+                }
+                if dlg2.has_pending_click {
+                    dlg2.has_pending_click = false
+                    consumed_prog = .Some(dlg2.pending_click_button)
+                }
+            } else {
+                navigated_while_open = true
+            }
+            st2.task_dialogs.insert(dialog_hwnd, move dlg2)
+        }
+        UxthemeExtStateLease.put(move st2)
+
+        if presented is .Quit {
+            chosen_id = 0i32
+            break
+        }
+        if consumed_prog is .Some(bid) {
+            chosen_id = bid
+            break
+        }
+        if presented is .Navigated || navigated_while_open {
+            continue
+        }
+        let bid = 0i32
+        let interactive = false
+        match presented {
+            .Completed { button_index, has_radio: _, radio_index: _, verified: _ } => {
+                bid = if button_index < btn_ids.len() { btn_ids[button_index] } else { btn_ids[0] }
+                interactive = true
+            }
+            .Cancelled { has_radio: _, radio_index: _, verified: _ } => {
+                bid = TD_IDCANCEL
+                interactive = true
+            }
+            .Unavailable => {
+                let cancel_adds = allow_cancel && !btn_ids.is_empty() && btn_ids[0] != TD_IDCANCEL
+                if btn_ids.len() == 1u64
+                    && !cancel_adds
+                    && !has_sel_ctrls
+                    && !cb_timer
+                    && links_empty
+                    && !has_prog
+                    && single_enabled
+                {
+                    bid = btn_ids[0]
+                    interactive = false
+                } else {
+                    td_cleanup_unlocked(dialog_hwnd)
+                    return .Handled(i32_to_rax(HR_REQUIRES_INTERACTIVE_WINDOWSTATION))
+                }
+            }
+            .Navigated => continue
+            .Quit => break
+        }
+        let cb_hr = td_notify_unlocked(dialog_hwnd, TDN_BUTTON_CLICKED, bid.to_i64().cast_unsigned(), 0u64) ?? S_OK
+        if cb_hr == S_FALSE {
+            if interactive { continue }
+            td_cleanup_unlocked(dialog_hwnd)
+            return .Handled(i32_to_rax(HR_REQUIRES_INTERACTIVE_WINDOWSTATION))
+        }
+        chosen_id = bid
+        break
+    }
+    let sel_radio = 0i32
+    let final_ver = false
+    if UxthemeExtStateLease.take() is .Some(st3) {
+        if st3.task_dialogs.get_view(dialog_hwnd) is .Some(d) {
+            if d.has_selected_radio && d.selected_radio_idx < d.radios.len() {
+                sel_radio = d.radios[d.selected_radio_idx].0
+            }
+            final_ver = d.verified
+        }
+        UxthemeExtStateLease.put(move st3)
+    }
+    td_cleanup_unlocked(dialog_hwnd)
+    if btn_va != 0u64 { let _ = guest_out_i32(btn_va, chosen_id) }
+    if radio_va != 0u64 { let _ = guest_out_i32(radio_va, sel_radio) }
+    if ver_va != 0u64 { let _ = guest_out_i32(ver_va, bool_to_win32(final_ver)) }
+    .Handled(i32_to_rax(S_OK))
+}
+
+/// Dispatch unlocked `win32_uxtheme_ext` exports without holding
+/// `UxthemeExtState` across `TaskDialogIndirect` callbacks or modal waits.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> UxthemeExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys,
+    UxthemeExtHost,
+    UxthemeExtStateLease,
+} {
+    let td_va = DISPATCH_BASE + EXPORT_ID_TASK_DIALOG_INDIRECT.to_u64() * DISPATCH_STRIDE
+    if va == td_va {
+        return task_dialog_indirect_unlocked(a.rcx, a.rdx, a.r8, a.r9)
+    }
+    .Fallback
+}
