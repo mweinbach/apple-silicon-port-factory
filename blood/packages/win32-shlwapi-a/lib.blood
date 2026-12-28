@@ -626,7 +626,7 @@ pub fn ShlwapiAState.alloc_id(mut st: ShlwapiAState) -> u64 {
 /// and releasing the owned `GuestHeap`.
 pub fn ShlwapiAState.destroy_with_host(
     mut st: ShlwapiAState,
-) needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+) needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if st.destroyed { return }
     let key_ids = st.shared_keys.keys_view()
     let raw_keys: Vec<u64> = []
@@ -670,7 +670,7 @@ pub fn ShlwapiAState.destroy_with_host(
 /// Idempotently destroy `st` using `ShlwapiAHost.Unavailable` (releases owned `GuestHeap`).
 pub fn ShlwapiAState.destroy(mut st: ShlwapiAState) needs { port_guest_mem.GuestMemSys } {
     st.saved_bags.clear()
-    provide { ShlwapiAHost.Unavailable } {
+    provide { ShlwapiAHost.Unavailable, win32_rt_base.GuestIo.Direct } {
         st.destroy_with_host()
     }
 }
@@ -735,7 +735,7 @@ pub fn free_co_task(
 pub fn alloc_bstr_units(
     mut st: ShlwapiAState,
     units: [u16],
-) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     let cch = units.len()
     if cch > 0x3FFF_FFFFu64 { return 0u64 }
     let byte_len = cch * 2u64
@@ -748,7 +748,7 @@ pub fn alloc_bstr_units(
     }
     let raw = state_heap_alloc(mut st, 4u64 + byte_len + 2u64, false)
     if raw == 0u64 { return 0u64 }
-    port_guest_mem.GuestMemSys.wr_u32(raw, low_u32(byte_len))
+    gio_wr_u32(raw, low_u32(byte_len))
     let bstr = raw + 4u64
     write_wstr_units_z(bstr, units)
     let _ = st.local_bstrs.insert(bstr)
@@ -769,11 +769,11 @@ pub fn free_bstr(
     let _ = ShlwapiAHost.sys_free_string(bstr)
 }
 
-pub fn bstr_byte_len(bstr: u64) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn bstr_byte_len(bstr: u64) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if bstr == 0u64 { return 0u32 }
     if ShlwapiAHost.sys_string_byte_len(bstr) is .Some(n) { return n }
     if bstr < 4u64 { return 0u32 }
-    port_guest_mem.GuestMemSys.rd_u32(bstr - 4u64)
+    gio_rd_u32(bstr - 4u64)
 }
 
 // ---------------------------------------------------------------------------

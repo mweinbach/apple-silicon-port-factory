@@ -493,7 +493,7 @@ priv fn scratch_alloc(mut h: win32_rt_base.GuestHeap, n: u64) -> u64 needs { por
     (try h.alloc(win32_rt_base.HEAP_ZERO_MEMORY, n)).ok() ?? 0u64
 }
 
-priv fn scratch_cstr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn scratch_cstr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let b = std.bytes.of_str(s)
     b.push(0u8)
     let p = scratch_alloc(mut h, b.len())
@@ -501,14 +501,14 @@ priv fn scratch_cstr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port
     p
 }
 
-priv fn scratch_wstr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn scratch_wstr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let b = wide_z_bytes(s)
     let p = scratch_alloc(mut h, b.len())
     let _ = guest_wr_bytes(p, b.view_of())
     p
 }
 
-priv fn scratch_bytes(mut h: win32_rt_base.GuestHeap, data: [u8]) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn scratch_bytes(mut h: win32_rt_base.GuestHeap, data: [u8]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = scratch_alloc(mut h, data.len())
     let _ = guest_wr_bytes(p, data)
     p
@@ -581,7 +581,7 @@ priv fn create_rich_sdb(
     db_guid: port_bytes.Guid,
     exe_guid: port_bytes.Guid,
     msi_guid: port_bytes.Guid,
-) needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     let pw = scratch_wstr(mut h, path)
     let w = sdb_create_database(mut st, pw, 0u32)
     assert w != 0u64
@@ -815,7 +815,7 @@ test "register_exports validates base/stride, skips concrete, upgrades wine stub
 }
 
 test "lifecycle destroy is idempotent, rejects post-destroy dispatch, discards staged writers" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let shared = std.sync.Shared.new_mutex(mock_state_new())
         provide { MockApphelpHost(shared.share()) } {
             let st = new()
@@ -844,7 +844,7 @@ test "lifecycle destroy is idempotent, rejects post-destroy dispatch, discards s
 }
 
 test "ApphelpExtHost.Unavailable fails closed" {
-    provide { port_guest_mem.GuestMemSys, ApphelpExtHost.Unavailable } {
+    provide { port_guest_mem.GuestMemSys, ApphelpExtHost.Unavailable, win32_rt_base.GuestIo.Direct } {
         let st = ApphelpExtState.new()
         let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert false; return }
         let p = scratch_wstr(mut h, r"C:\Windows\Temp\x.sdb")
@@ -874,7 +874,7 @@ test "ApphelpExtHost.Unavailable fails closed" {
 // ---------------------------------------------------------------------------
 
 test "GUIDs at unaligned offsets, standard DBs, tag strings, and check helpers" {
-    provide { port_guest_mem.GuestMemSys, ApphelpExtHost.Unavailable } {
+    provide { port_guest_mem.GuestMemSys, ApphelpExtHost.Unavailable, win32_rt_base.GuestIo.Direct } {
         let st = ApphelpExtState.new()
         let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert false; return }
         let raw = scratch_alloc(mut h, 256u64)
@@ -908,7 +908,7 @@ test "GUIDs at unaligned offsets, standard DBs, tag strings, and check helpers" 
 }
 
 test "permanent layers set/get/state and AllowPermLayer" {
-    provide { port_guest_mem.GuestMemSys, ApphelpExtHost.Unavailable } {
+    provide { port_guest_mem.GuestMemSys, ApphelpExtHost.Unavailable, win32_rt_base.GuestIo.Direct } {
         let st = ApphelpExtState.new()
         let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert false; return }
         let exe = scratch_wstr(mut h, r"C:\App\game.exe")
@@ -939,7 +939,7 @@ test "permanent layers set/get/state and AllowPermLayer" {
 // ---------------------------------------------------------------------------
 
 test "SDB writer, index, reader, query, database info, and compat round-trip" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let shared = std.sync.Shared.new_mutex(mock_state_new())
         provide { MockApphelpHost(shared.share()) } {
             let st = ApphelpExtState.new()
@@ -1064,7 +1064,7 @@ test "SDB writer, index, reader, query, database info, and compat round-trip" {
 }
 
 test "file attributes, PE image type, RT_STRING, retail helpers, and grabmi" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let shared = std.sync.Shared.new_mutex(mock_state_new())
         let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert false; release_mock(move shared); return }
         let pe = build_minimal_pe(IMAGE_FILE_MACHINE_AMD64, 0x200u64)
@@ -1152,7 +1152,7 @@ test "file attributes, PE image type, RT_STRING, retail helpers, and grabmi" {
 }
 
 test "sdb52 local DB, tagrefs, resolution, match, MSI, and retail DB metadata" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let shared = std.sync.Shared.new_mutex(mock_state_new())
         let pe = build_minimal_pe(IMAGE_FILE_MACHINE_AMD64, 0x200u64)
         let db_g = guid_make(0x12345678u32, 0x1111u16, 0x2222u16, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8)
@@ -1274,7 +1274,7 @@ test "sdb52 local DB, tagrefs, resolution, match, MSI, and retail DB metadata" {
 }
 
 test "sdb98 FILEINFO, ApphelpInformation, HelpCenterURL, diag_cache, dialog_notify, mp110" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let shared = std.sync.Shared.new_mutex(mock_state_new())
         let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert false; release_mock(move shared); return }
         let pe = build_minimal_pe(IMAGE_FILE_MACHINE_AMD64, 0x200u64)

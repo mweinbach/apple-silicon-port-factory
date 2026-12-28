@@ -260,7 +260,8 @@ priv fn ini_section_icon(sec: IniSection) -> Result<(str, i32), i32> {
 }
 
 priv fn fcs_read_input(ptr: u64, chars: u32) -> Result<str, i32> needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     if ptr == 0u64 { return .Err(E_INVALIDARG) }
     let limit = if chars == 0u32 { MAX_INI_SECTION } else { min64(chars.to_u64(), MAX_INI_SECTION) }
@@ -278,7 +279,7 @@ priv fn fcs_read_input(ptr: u64, chars: u32) -> Result<str, i32> needs {
     .Ok(move val)
 }
 
-priv fn fcs_check_out(ptr: u64, chars: u32, value: str) -> Result<(), i32> needs { Shell32CHost } {
+priv fn fcs_check_out(ptr: u64, chars: u32, value: str) -> Result<(), i32> needs { Shell32CHost, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return .Err(E_INVALIDARG) }
     let len = str_utf16_len(value)
     if len >= chars.to_u64() { return .Err(hresult_from_win32(ERR_INSUFFICIENT_BUFFER)) }
@@ -292,7 +293,8 @@ priv fn fcs_check_out(ptr: u64, chars: u32, value: str) -> Result<(), i32> needs
 /// +32 pszWebViewTemplateVersion, +40 pszInfoTip, +48 cchInfoTip, +56 pclsid,
 /// +64 dwFlags, +72 pszIconFile, +80 cchIconFile, +84 iIconIndex, +88 pszLogo, +96 cchLogo.
 pub fn sh_get_set_folder_custom_settings(settings_va: u64, path_va: u64, action: u32) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     if settings_va == 0u64 || path_va == 0u64 { return E_FAIL }
     if !readable(settings_va, 1u64, 4u64) { return E_POINTER }
@@ -484,7 +486,8 @@ pub fn parse_localized_resource_parts(value: str) -> Result<(str, i32), i32> {
 }
 
 pub fn sh_get_localized_name(path_va: u64, module_va: u64, chars: u32, res_id_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     if module_va == 0u64 || res_id_va == 0u64 || chars == 0u32 { return E_INVALIDARG }
     let p = match read_path_w(path_va) {
@@ -514,7 +517,8 @@ pub fn sh_get_localized_name(path_va: u64, module_va: u64, chars: u32, res_id_va
 }
 
 pub fn sh_set_localized_name(path_va: u64, module_va: u64, res_id: i32) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     let module = match read_path_w(module_va) {
         .Ok(s) => move s
@@ -547,7 +551,8 @@ pub fn sh_set_localized_name(path_va: u64, module_va: u64, res_id: i32) -> i32 n
 }
 
 pub fn sh_remove_localized_name(path_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     let p = match read_path_w(path_va) {
         .Ok(s) => move s
@@ -652,7 +657,7 @@ priv fn psxa_activate(
     clsid: [u8; 16],
     root: u64,
     data: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     let .Ok(pages) = Shell32CHost.co_create_instance(clsid, CLSCTX_INPROC_SERVER, IID_ISHELL_PROP_SHEET_EXT) else {
         return .None
     }
@@ -683,7 +688,7 @@ pub fn sh_create_prop_sheet_ext_array(
     root: u64,
     sub: u64,
     maximum: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     sh_create_prop_sheet_ext_array_ex(mut state, root, sub, maximum, 0u64)
 }
 
@@ -694,7 +699,7 @@ pub fn sh_create_prop_sheet_ext_array_ex(
     sub_va: u64,
     maximum: u32,
     data: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     if maximum == 0u32 { return 0u64 }
     let sub: Option<str> = if sub_va == 0u64 {
         .None
@@ -750,7 +755,8 @@ pub fn sh_create_prop_sheet_ext_array_ex(
 }
 
 priv fn psxa_release_array(mut state: Shell32CState, handle: u64, exts: Vec<u64>, rem_refs: u32) needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     let _ = handle
     if rem_refs == 0u32 {
@@ -760,7 +766,8 @@ priv fn psxa_release_array(mut state: Shell32CState, handle: u64, exts: Vec<u64>
 
 /// `#169` `SHDestroyPropSheetExtArray`.
 pub fn sh_destroy_prop_sheet_ext_array(mut state: Shell32CState, array: u64) needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(arr) = state.psxa_arrays.remove(array) else { return }
     let next = sat_sub32(arr.refs, 1u32)
@@ -768,7 +775,8 @@ pub fn sh_destroy_prop_sheet_ext_array(mut state: Shell32CState, array: u64) nee
 }
 
 pub fn propsheet_relay(mut state: Shell32CState, page: u64, token: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(call) = state.psxa_calls.remove(token) else { return WIN32_FALSE }
     if call.is_replace && call.claimed {
@@ -802,7 +810,7 @@ priv fn psxa_collect_pages(
     replace: Option<u32>,
     callback: u64,
     parameter: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     if callback == 0u64 { return 0u32 }
     let snapshot: Vec<u64> = []
     if state.psxa_arrays.get_view(array) is .Some(arr) {
@@ -849,7 +857,7 @@ pub fn sh_add_from_prop_sheet_ext_array(
     array: u64,
     callback: u64,
     parameter: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     psxa_collect_pages(mut state, array, .None, callback, parameter)
 }
 
@@ -860,6 +868,6 @@ pub fn sh_replace_from_prop_sheet_ext_array(
     page_id: u32,
     callback: u64,
     parameter: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     psxa_collect_pages(mut state, array, .Some(page_id), callback, parameter)
 }

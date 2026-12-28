@@ -46,7 +46,7 @@ priv fn winlist_obj_ptr(state: ShdocvwExtState, id: u64) -> u64 {
 priv fn winlist_obj_dec(
     mut state: ShdocvwExtState,
     id: u64,
-) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     if id == 0u64 { return }
     let .Some(obj) = state.winlist_objs.remove(id) else { return }
     if obj.refs <= 1u32 {
@@ -63,7 +63,7 @@ priv fn winlist_obj_dec(
 
 priv fn winlist_create(
     mut state: ShdocvwExtState,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let .Some(registered) = ShdocvwExtHost.find_registered_class_object(clsid_shell_windows(), WL_CLSCTX_LOCAL_SERVER) else {
         return .Err(REGDB_E_CLASSNOTREG)
     }
@@ -78,7 +78,7 @@ priv fn winlist_create(
         return .Err(E_OUTOFMEMORY)
     }
     let iid = iid_ishell_windows()
-    let _ = (try port_guest_mem.write_from(scratch, iid.bytes)).is_ok()
+    let _ = win32_rt_base.write_bytes_io(scratch, iid.bytes)
     let out_va = scratch + 16u64
     wr_u64_raw(out_va, 0u64)
     let call_res = checked_call8(factory, 3u64, 0u64, scratch, out_va, 0u64, 0u64, 0u64, 0u64)
@@ -102,7 +102,7 @@ priv fn winlist_create(
 priv fn winlist_collection(
     mut state: ShdocvwExtState,
     allow_create: bool,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let tid = ShdocvwExtHost.current_tid()
     let cache = state.winlist_caches.get_cloned(tid) ?? WinListCache {}
     if cache.current_id != 0u64 {
@@ -145,7 +145,7 @@ priv fn winlist_collection(
 /// `shdocvw.dll` `WinList_Init` (ordinal `110`).
 pub fn winlist_initialize(
     mut state: ShdocvwExtState,
-) -> u32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     match winlist_collection(mut state, true) {
         .Ok(id) => {
             winlist_obj_dec(mut state, id)
@@ -158,7 +158,7 @@ pub fn winlist_initialize(
 /// `shdocvw.dll` `#111` (`-noname` `WinList_Terminate`).
 pub fn winlist_terminate(
     mut state: ShdocvwExtState,
-) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let tid = ShdocvwExtHost.current_tid()
     let cache = state.winlist_caches.get_cloned(tid) ?? WinListCache {}
     let old_id = cache.current_id
@@ -175,7 +175,7 @@ pub fn winlist_terminate(
 pub fn winlist_get_shell_windows(
     mut state: ShdocvwExtState,
     create_flag: i32,
-) -> u64 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     match winlist_collection(mut state, create_flag != WIN_FALSE) {
         .Ok(id) => {
             let ptr = winlist_obj_ptr(state, id)
@@ -220,7 +220,7 @@ pub fn winlist_notify_location(
     windows_va: u64,
     cookie: i32,
     pidl_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     if windows_va == 0u64 { return E_POINTER }
     let buf = match alloc_location_variants(mut state, pidl_va) {
         .Ok(b) => b
@@ -241,11 +241,11 @@ pub fn winlist_find_folder(
     _unused: u32,
     hwnd_out_va: u64,
     browser_out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
-    if browser_out_va != 0u64 && ShdocvwExtHost.is_accessible(browser_out_va, 8u64, true) {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
+    if browser_out_va != 0u64 && host_guest_accessible(browser_out_va, 8u64, true) {
         wr_u64_raw(browser_out_va, 0u64)
     }
-    if hwnd_out_va != 0u64 && ShdocvwExtHost.is_accessible(hwnd_out_va, 4u64, true) {
+    if hwnd_out_va != 0u64 && host_guest_accessible(hwnd_out_va, 4u64, true) {
         wr_u32_raw(hwnd_out_va, 0u32)
     }
     let buf = match alloc_location_variants(mut state, pidl_va) {
@@ -308,7 +308,7 @@ pub fn winlist_find_folder(
             checked_release_raw(dispatch_ptr)
             if qhr < 0i32 || app_ptr == 0u64 {
                 final_hr = if qhr < 0i32 { qhr } else { E_NOINTERFACE }
-            } else if ShdocvwExtHost.is_accessible(browser_out_va, 8u64, true) {
+            } else if host_guest_accessible(browser_out_va, 8u64, true) {
                 wr_u64_raw(browser_out_va, app_ptr)
             } else {
                 checked_release_raw(app_ptr)
@@ -318,7 +318,7 @@ pub fn winlist_find_folder(
     } else if dispatch_ptr != 0u64 {
         checked_release_raw(dispatch_ptr)
     }
-    if final_hr == S_OK && hwnd_out_va != 0u64 && ShdocvwExtHost.is_accessible(hwnd_out_va, 4u64, true) {
+    if final_hr == S_OK && hwnd_out_va != 0u64 && host_guest_accessible(hwnd_out_va, 4u64, true) {
         wr_u32_raw(hwnd_out_va, handle_val)
     }
     winlist_obj_dec(mut state, win_id)
@@ -333,7 +333,7 @@ pub fn winlist_register_pending(
     pidl_va: u64,
     _unused: u32,
     cookie_out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     if cookie_out_va == 0u64 { return E_POINTER }
     let buf = match alloc_location_variants(mut state, pidl_va) {
         .Ok(b) => b
@@ -372,7 +372,7 @@ pub fn winlist_register_pending(
         .Ok(v) => low_i32(v)
         .Err(_) => return E_NOINTERFACE
     }
-    if hr == S_OK && ShdocvwExtHost.is_accessible(cookie_out_va, 4u64, true) {
+    if hr == S_OK && host_guest_accessible(cookie_out_va, 4u64, true) {
         wr_u32_raw(cookie_out_va, val)
     }
     hr
@@ -382,7 +382,7 @@ pub fn winlist_register_pending(
 pub fn winlist_revoke(
     mut state: ShdocvwExtState,
     cookie: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let win_id = match winlist_collection(mut state, true) {
         .Ok(id) => id
         .Err(hr) => return hr

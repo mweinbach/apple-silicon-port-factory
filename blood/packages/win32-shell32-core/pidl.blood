@@ -162,7 +162,7 @@ pub fn build_pidl_bytes_for_path(
     .Some(move out)
 }
 
-pub fn pidl_byte_len(state: Shell32CoreState, pidl_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn pidl_byte_len(state: Shell32CoreState, pidl_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if pidl_va == 0u64 { return 0u64 }
     let extent = std.u64.MAX
     if Shell32CoreHost.guest_heap_size(pidl_va) is .Some(gs) {
@@ -175,12 +175,12 @@ pub fn pidl_byte_len(state: Shell32CoreState, pidl_va: u64) -> u64 needs { port_
     while true {
         if off + 2u64 > extent { return 0u64 }
         let .Some(field) = checked_add64(pidl_va, off) else { return 0u64 }
-        if Shell32CoreHost.is_inaccessible(field, 2u64, false) { return 0u64 }
+        if host_inaccessible_io(field, 2u64, false) { return 0u64 }
         let .Some(cb_u16) = rd_u16(field) else { return 0u64 }
         let cb = cb_u16.to_u64()
         if cb == 0u64 {
             let total = off + 2u64
-            if Shell32CoreHost.is_inaccessible(pidl_va, total, false) { return 0u64 }
+            if host_inaccessible_io(pidl_va, total, false) { return 0u64 }
             return total
         }
         if cb < 2u64 || off + cb > MAX_PIDL_BYTES { return 0u64 }
@@ -189,7 +189,7 @@ pub fn pidl_byte_len(state: Shell32CoreState, pidl_va: u64) -> u64 needs { port_
     0u64
 }
 
-pub fn read_pidl_bytes(state: Shell32CoreState, pidl_va: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn read_pidl_bytes(state: Shell32CoreState, pidl_va: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     let len = pidl_byte_len(state, pidl_va)
     if len < 2u64 { return .None }
     rd_bytes(pidl_va, len)
@@ -378,7 +378,7 @@ pub fn istream_read_all(
     stream: u64,
     dst_va: u64,
     total: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     let scratch = alloc_internal(mut state, 8u64)
     if scratch == 0u64 { return E_OUTOFMEMORY }
     let done: u32 = 0u32
@@ -407,7 +407,7 @@ pub fn istream_write_all(
     stream: u64,
     src_va: u64,
     total: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     let scratch = alloc_internal(mut state, 8u64)
     if scratch == 0u64 { return E_OUTOFMEMORY }
     let done: u32 = 0u32
@@ -500,23 +500,23 @@ pub fn shell_il_free_inner(mut state: Shell32CoreState, pidl: u64) needs { port_
     if pidl != 0u64 { cotask_free(mut state, pidl) }
 }
 
-pub fn shell_il_get_size(state: Shell32CoreState, pidl: u64) -> u32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn shell_il_get_size(state: Shell32CoreState, pidl: u64) -> u32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     low_u32(pidl_byte_len(state, pidl))
 }
 
-pub fn shell_il_get_next(pidl: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn shell_il_get_next(pidl: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pidl == 0u64 { return 0u64 }
     let .Some(cb) = rd_u16(pidl) else { return 0u64 }
     if cb == 0u16 { return 0u64 }
     checked_add64(pidl, cb.to_u64()) ?? 0u64
 }
 
-pub fn shell_il_clone(mut state: Shell32CoreState, pidl: u64) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn shell_il_clone(mut state: Shell32CoreState, pidl: u64) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     let .Some(bytes) = read_pidl_bytes(state, pidl) else { return 0u64 }
     cotask_alloc_bytes(mut state, bytes)
 }
 
-pub fn shell_il_clone_first(mut state: Shell32CoreState, pidl: u64) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn shell_il_clone_first(mut state: Shell32CoreState, pidl: u64) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if pidl == 0u64 { return 0u64 }
     let .Some(cb_u16) = rd_u16(pidl) else { return 0u64 }
     let cb = cb_u16.to_u64()
@@ -531,7 +531,7 @@ pub fn shell_il_clone_first(mut state: Shell32CoreState, pidl: u64) -> u64 needs
     cotask_alloc_bytes(mut state, head)
 }
 
-pub fn shell_il_combine(mut state: Shell32CoreState, pidl1: u64, pidl2: u64) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn shell_il_combine(mut state: Shell32CoreState, pidl1: u64, pidl2: u64) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if pidl1 == 0u64 && pidl2 == 0u64 { return 0u64 }
     if pidl1 == 0u64 { return shell_il_clone(mut state, pidl2) }
     if pidl2 == 0u64 { return shell_il_clone(mut state, pidl1) }
@@ -553,7 +553,7 @@ pub fn shell_il_combine(mut state: Shell32CoreState, pidl1: u64, pidl2: u64) -> 
     out
 }
 
-pub fn shell_il_find_last_id(pidl: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn shell_il_find_last_id(pidl: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pidl == 0u64 { return 0u64 }
     let last = pidl
     let cur = pidl
@@ -571,7 +571,7 @@ pub fn shell_il_find_last_id(pidl: u64) -> u64 needs { port_guest_mem.GuestMemSy
     last
 }
 
-pub fn shell_il_remove_last_id(pidl: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn shell_il_remove_last_id(pidl: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pidl == 0u64 { return FALSE_I32 }
     let .Some(first_cb) = rd_u16(pidl) else { return FALSE_I32 }
     if first_cb == 0u16 { return FALSE_I32 }
@@ -579,7 +579,7 @@ pub fn shell_il_remove_last_id(pidl: u64) -> i32 needs { port_guest_mem.GuestMem
     bool_to_i32(wr_u16(last, 0u16))
 }
 
-pub fn shell_il_is_equal(state: Shell32CoreState, pidl1: u64, pidl2: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn shell_il_is_equal(state: Shell32CoreState, pidl1: u64, pidl2: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if pidl1 == 0u64 && pidl2 == 0u64 { return TRUE_I32 }
     if pidl1 == 0u64 || pidl2 == 0u64 { return FALSE_I32 }
     let .Some(b1) = read_pidl_bytes(state, pidl1) else { return FALSE_I32 }
@@ -590,7 +590,7 @@ pub fn shell_il_is_equal(state: Shell32CoreState, pidl1: u64, pidl2: u64) -> i32
     bool_to_i32(ascii_eq_ci(p1, p2))
 }
 
-pub fn shell_il_find_child(state: Shell32CoreState, parent: u64, child: u64) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn shell_il_find_child(state: Shell32CoreState, parent: u64, child: u64) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     let .Some(p) = read_pidl_bytes(state, parent) else { return 0u64 }
     let .Some(c) = read_pidl_bytes(state, child) else { return 0u64 }
     let i: u64 = 0u64
@@ -607,7 +607,7 @@ pub fn shell_il_find_child(state: Shell32CoreState, parent: u64, child: u64) -> 
     checked_add64(child, j) ?? 0u64
 }
 
-pub fn shell_il_is_parent(state: Shell32CoreState, parent: u64, child: u64, immediate: i32) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn shell_il_is_parent(state: Shell32CoreState, parent: u64, child: u64, immediate: i32) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     let rest = shell_il_find_child(state, parent, child)
     if rest == 0u64 { return FALSE_I32 }
     if immediate == FALSE_I32 { return TRUE_I32 }
@@ -616,7 +616,7 @@ pub fn shell_il_is_parent(state: Shell32CoreState, parent: u64, child: u64, imme
     bool_to_i32((rd_u16(nxt) ?? 1u16) == 0u16)
 }
 
-pub fn shell_il_append_id(mut state: Shell32CoreState, pidl: u64, item: u64, end: i32) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn shell_il_append_id(mut state: Shell32CoreState, pidl: u64, item: u64, end: i32) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if item == 0u64 { return pidl }
     let .Some(cb_u16) = rd_u16(item) else { return pidl }
     let cb = cb_u16.to_u64()
@@ -643,7 +643,7 @@ pub fn shell_parse_display_name_inner(
     ppidl_va: u64,
     sfgao_in: u32,
     psfgao_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if ppidl_va == 0u64 { return E_POINTER }
     let _ = wr_u64(ppidl_va, 0u64)
     if psfgao_out != 0u64 { let _ = wr_u32(psfgao_out, 0u32) }
@@ -663,7 +663,7 @@ pub fn shell_il_create_from_path(
     path_va: u64,
     out_va: u64,
     attrs_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     let mask = if attrs_va == 0u64 { 0u32 } else { rd_u32(attrs_va) ?? 0u32 }
     shell_parse_display_name_inner(mut state, path_va, out_va, mask, attrs_va)
 }
@@ -673,7 +673,7 @@ pub fn shell_clone_special_id_list(
     hwnd: u64,
     folder: u32,
     create: i32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     let scratch = alloc_internal(mut state, 8u64)
     if scratch == 0u64 { return 0u64 }
     let csidl = folder.cast_signed() | (if create != FALSE_I32 { CSIDL_FLAG_CREATE } else { 0i32 })
@@ -683,7 +683,7 @@ pub fn shell_clone_special_id_list(
     pidl
 }
 
-pub fn shell_il_create_from_path_w_inner(mut state: Shell32CoreState, path_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn shell_il_create_from_path_w_inner(mut state: Shell32CoreState, path_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if path_va == 0u64 { return 0u64 }
     let scratch = alloc_internal(mut state, 8u64)
     if scratch == 0u64 { return 0u64 }
@@ -693,7 +693,7 @@ pub fn shell_il_create_from_path_w_inner(mut state: Shell32CoreState, path_va: u
     if hr >= 0i32 { pidl } else { 0u64 }
 }
 
-pub fn shell_il_create_from_path_a(mut state: Shell32CoreState, path_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn shell_il_create_from_path_a(mut state: Shell32CoreState, path_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if path_va == 0u64 { return 0u64 }
     let raw = utf8_lossy_bytes(read_u8_z_bounded(path_va, DEFAULT_MAX_STR_LEN))
     let (hr, _wp, pidl_bytes, _sf) = parse_display_name_str(raw, true)
@@ -701,7 +701,7 @@ pub fn shell_il_create_from_path_a(mut state: Shell32CoreState, path_va: u64) ->
     cotask_alloc_bytes(mut state, pidl_bytes)
 }
 
-pub fn shell_simple_id_list_from_path(mut state: Shell32CoreState, path_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn shell_simple_id_list_from_path(mut state: Shell32CoreState, path_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if path_va == 0u64 { return 0u64 }
     let raw = utf16_units_to_str_lossy(read_u16_z_bounded(path_va, DEFAULT_MAX_STR_LEN))
     let (hr, _wp, pidl_bytes, _sf) = parse_display_name_str(raw, false)
@@ -715,7 +715,7 @@ pub fn shell_get_path_from_id_list_ex(
     psz_path: u64,
     cch_path: u32,
     _opts: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if psz_path == 0u64 || cch_path == 0u32 { return FALSE_I32 }
     let _ = wr_u16(psz_path, 0u16)
     let .Some(bytes) = read_pidl_bytes(state, pidl) else { return FALSE_I32 }
@@ -725,11 +725,11 @@ pub fn shell_get_path_from_id_list_ex(
     bool_to_i32(write_u16_z(psz_path, units, cch_path.to_u64()))
 }
 
-pub fn shell_get_path_from_id_list_w(state: Shell32CoreState, pidl: u64, psz_path: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn shell_get_path_from_id_list_w(state: Shell32CoreState, pidl: u64, psz_path: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     shell_get_path_from_id_list_ex(state, pidl, psz_path, low_u32(MAX_PATH_CHARS), 0u32)
 }
 
-pub fn shell_get_path_from_id_list_a(state: Shell32CoreState, pidl: u64, psz_path: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn shell_get_path_from_id_list_a(state: Shell32CoreState, pidl: u64, psz_path: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if psz_path == 0u64 { return FALSE_I32 }
     let _ = wr_u8(psz_path, 0u8)
     let .Some(bytes) = read_pidl_bytes(state, pidl) else { return FALSE_I32 }
@@ -743,7 +743,7 @@ pub fn shell_get_name_from_id_list(
     pidl: u64,
     sigdn_name: u32,
     ppsz_name: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if ppsz_name == 0u64 { return E_POINTER }
     let _ = wr_u64(ppsz_name, 0u64)
     let .Some(bytes) = read_pidl_bytes(state, pidl) else { return E_INVALIDARG }
@@ -760,7 +760,7 @@ pub fn get_persisted_pidl(
     obj: u64,
     iid: port_bytes.Guid,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     let (hr, persist) = com_call_qi_guid(mut state, obj, iid)
     if hr < 0i32 || persist == 0u64 {
         return if hr < 0i32 { hr } else { E_NOINTERFACE }
@@ -774,7 +774,7 @@ pub fn shell_get_id_list_from_object(
     mut state: Shell32CoreState,
     punk: u64,
     ppidl_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if ppidl_va == 0u64 { return E_POINTER }
     let _ = wr_u64(ppidl_va, 0u64)
     if punk == 0u64 { return E_NOINTERFACE }
@@ -833,7 +833,7 @@ pub fn shell_il_save_to_stream(
     mut state: Shell32CoreState,
     stream: u64,
     pidl: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if stream == 0u64 { return E_INVALIDARG }
     let data: Vec<u8> = if pidl == 0u64 {
         []
@@ -861,7 +861,7 @@ pub fn shell_il_load_from_stream(
     mut state: Shell32CoreState,
     stream: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if stream == 0u64 || out_va == 0u64 { return E_INVALIDARG }
     let prev = rd_u64(out_va) ?? 0u64
     let _ = wr_u64(out_va, 0u64)

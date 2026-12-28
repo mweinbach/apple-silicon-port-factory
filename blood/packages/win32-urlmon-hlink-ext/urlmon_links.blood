@@ -13,7 +13,7 @@ namespace win32_urlmon_hlink_ext
 priv fn ul_find_frame(
     mut st: UrlmonHlinkState,
     source_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } fails { HrError } {
+) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } fails { HrError } {
     if source_va == 0u64 { fail .Hr(E_NOTIMPL) }
     match try call_com_qi_hr(mut st, source_va, IID_IHLINKFRAME) {
         .Ok(f) => return f
@@ -40,7 +40,7 @@ priv fn ul_find_frame(
 priv fn ul_bind_context(
     mut st: UrlmonHlinkState,
     input_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } fails { HrError } {
+) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } fails { HrError } {
     if input_va != 0u64 {
         call_com_add_ref(mut st, input_va)
         return input_va
@@ -58,7 +58,7 @@ priv fn ul_get_iface_0(
     mut st: UrlmonHlinkState,
     obj_va: u64,
     slot: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } fails { HrError } {
+) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } fails { HrError } {
     let out_va = state_heap_alloc(mut st, 8u64, true)
     if out_va == 0u64 { fail .Hr(E_OUTOFMEMORY) }
     let args: [u64; 1] = [out_va]
@@ -78,7 +78,7 @@ priv fn ul_get_hlink(
     mut st: UrlmonHlinkState,
     browse_va: u64,
     hlid: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } fails { HrError } {
+) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } fails { HrError } {
     let out_va = state_heap_alloc(mut st, 8u64, true)
     if out_va == 0u64 { fail .Hr(E_OUTOFMEMORY) }
     let args: [u64; 2] = [hlid.to_u64(), out_va]
@@ -99,7 +99,7 @@ priv fn ul_history_target(
     source_va: u64,
     frame_va: u64,
     id: u32,
-) -> (u64, u64) needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } fails { HrError } {
+) -> (u64, u64) needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } fails { HrError } {
     let browse = ul_get_iface_0(mut st, frame_va, 4u64)?
     let current = match try ul_get_hlink(mut st, browse, HLID_CURRENT) {
         .Ok(c) => c
@@ -221,7 +221,7 @@ priv fn ul_history(
     source_va: u64,
     id: u32,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if source_va == 0u64 { return E_INVALIDARG }
     let frame = match try ul_find_frame(mut st, source_va) {
         .Ok(f) => f
@@ -254,14 +254,14 @@ priv fn ul_history(
 pub fn urlmon_hlink_go_back(
     mut st: UrlmonHlinkState,
     source_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     ul_history(mut st, source_va, HLID_PREVIOUS, HLNF_NAVIGATINGBACK)
 }
 
 pub fn urlmon_hlink_go_forward(
     mut st: UrlmonHlinkState,
     source_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     ul_history(mut st, source_va, HLID_NEXT, HLNF_NAVIGATINGFORWARD)
 }
 
@@ -276,7 +276,7 @@ priv fn ul_navigate(
     sink_va: u64,
     flags_in: u32,
     reserved: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let tgt_empty = if is_moniker { target_va == 0u64 } else { target_va == 0u64 || rd_u16(target_va) == 0u16 }
     let loc_empty = loc_va == 0u64 || rd_u16(loc_va) == 0u16
     if reserved != 0u32 || (tgt_empty && loc_empty) { return E_INVALIDARG }
@@ -340,14 +340,14 @@ priv fn ul_navigate(
 pub fn urlmon_hlink_simple_navigate_to_string(
     mut st: UrlmonHlinkState,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     ul_navigate(mut st, false, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.u32(6u64), a.u32(7u64))
 }
 
 pub fn urlmon_hlink_simple_navigate_to_moniker(
     mut st: UrlmonHlinkState,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     ul_navigate(mut st, true, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.u32(6u64), a.u32(7u64))
 }
 
@@ -355,7 +355,7 @@ pub fn urlmon_hlink_navigate_string(
     mut st: UrlmonHlinkState,
     source_va: u64,
     target_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     ul_navigate(mut st, false, target_va, 0u64, 0u64, source_va, 0u64, 0u64, 0u32, 0u32)
 }
 
@@ -363,6 +363,6 @@ pub fn urlmon_hlink_navigate_moniker(
     mut st: UrlmonHlinkState,
     source_va: u64,
     target_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     ul_navigate(mut st, true, target_va, 0u64, 0u64, source_va, 0u64, 0u64, 0u32, 0u32)
 }

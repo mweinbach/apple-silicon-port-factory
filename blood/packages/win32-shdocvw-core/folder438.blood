@@ -42,7 +42,7 @@ priv struct RawNewFolderInfo {
     clsid: [u8; 16]
 }
 
-priv fn read_newfolderinfo(pfi: u64) -> (u32, RawNewFolderInfo) needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+priv fn read_newfolderinfo(pfi: u64) -> (u32, RawNewFolderInfo) needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     let empty = RawNewFolderInfo { psz: 0u64, pidl: 0u64, u_flags: 0u32, n_show: 0i32, pidl_root: 0u64, clsid: GUID_ZERO }
     if pfi == 0u64 { return (ERROR_INVALID_PARAMETER, empty) }
     if !accessible(pfi, NEWFOLDERINFO_SIZE, false) { return (ERROR_NOACCESS, empty) }
@@ -57,7 +57,7 @@ priv fn read_newfolderinfo(pfi: u64) -> (u32, RawNewFolderInfo) needs { port_gue
     (ERROR_SUCCESS, RawNewFolderInfo { psz, pidl, u_flags, n_show, pidl_root, clsid })
 }
 
-priv fn read_guest_pidl_bytes(ptr: u64) -> (u32, Vec<u8>) needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+priv fn read_guest_pidl_bytes(ptr: u64) -> (u32, Vec<u8>) needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return (ERROR_INVALID_PARAMETER, []) }
     let out: Vec<u8> = []
     let cur = ptr
@@ -232,7 +232,7 @@ priv fn staged_err(code: u32) -> StagedFolderReq {
     }
 }
 
-priv fn stage_folder_request(pfi: u64, raw: RawNewFolderInfo) -> StagedFolderReq needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+priv fn stage_folder_request(pfi: u64, raw: RawNewFolderInfo) -> StagedFolderReq needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if (raw.u_flags & (COF_SEPARATEPROCESS | COF_INPROC)) != 0u32 {
         return staged_err(ERROR_NOT_SUPPORTED)
     }
@@ -337,7 +337,7 @@ priv fn release_folder_watches(w_req: u64, w_root: u64, w_out: u64) needs { Shdo
     if w_out != 0u64 { ShdocvwCoreHost.release_alloc_watch(w_out) }
 }
 
-priv fn fn_create_from_desktop(pfi: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+priv fn fn_create_from_desktop(pfi: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     let (rst, raw) = read_newfolderinfo(pfi)
     if rst != ERROR_SUCCESS { set_last_error(rst); return WIN_FALSE }
     let .Some(w_req) = ShdocvwCoreHost.capture_alloc_watch(pfi, NEWFOLDERINFO_SIZE) else {

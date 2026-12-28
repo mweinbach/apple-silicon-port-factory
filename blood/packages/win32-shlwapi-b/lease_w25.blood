@@ -16,7 +16,8 @@ namespace win32_shlwapi_b
 priv const WAIT_DRAIN_MAX_TICKS: u64 = 15_000u64
 
 priv fn shlb_alloc_a_u(bytes: [u8]) -> u64 needs {
-    port_guest_mem.GuestMemSys, ShlwapiBStateLease
+    port_guest_mem.GuestMemSys, ShlwapiBStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = ShlwapiBStateLease.take() else { return 0u64 }
     let va = alloc_scratch_a(mut st, bytes)
@@ -54,7 +55,8 @@ priv fn wait_sleep_1ms() needs { ShlwapiBHost } {
 }
 
 priv fn wait_dup_object_u(object: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys, ShlwapiBHost, ShlwapiBStateLease
+    port_guest_mem.GuestMemSys, ShlwapiBHost, ShlwapiBStateLease,
+    win32_rt_base.GuestIo
 } {
     if object == 0u64 || object == std.u64.MAX || object == std.u64.MAX - 1u64 { return 0u64 }
     let z: [u8; 8] = [0u8; 8]
@@ -89,7 +91,8 @@ priv fn shlb_register_wait_u(
     milliseconds: u32,
     flags: u32,
 ) -> ShlwapiBUnlockedResult needs {
-    port_guest_mem.GuestMemSys, ShlwapiBHost, ShlwapiBStateLease
+    port_guest_mem.GuestMemSys, ShlwapiBHost, ShlwapiBStateLease,
+    win32_rt_base.GuestIo
 } {
     if (flags & (TPS_KEEPALIVE ^ 0xFFFF_FFFFu32)) != 0u32 {
         set_last_error(ERR_INVALID_PARAMETER)
@@ -436,7 +439,7 @@ priv fn shlb_invoke_hh_dll_u(
     file_va: u64,
     cmd: u32,
     data: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShlwapiBHost, ShlwapiBStateLease } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShlwapiBHost, ShlwapiBStateLease, win32_rt_base.GuestIo } {
     if ShlwapiBHost.call_kernel(.HasLoader, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == 0u64 {
         return .None
     }
@@ -461,7 +464,7 @@ priv fn shlb_dispatch_html_help_u(
     cmd: u32,
     data: u64,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiBHost, ShlwapiBStateLease } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiBHost, ShlwapiBStateLease, win32_rt_base.GuestIo } {
     if file_va != 0u64 {
         let ok = if wide {
             read_wide_z_strict(file_va, ORD102_MAX_STR).is_some()
@@ -490,7 +493,7 @@ priv fn shlb_help_unmatched_proc_u(
     msg: u32,
     wp: u64,
     lp: u64,
-) -> ShlwapiBUnlockedResult needs { port_guest_mem.GuestMemSys, ShlwapiBHost, ShlwapiBStateLease } {
+) -> ShlwapiBUnlockedResult needs { port_guest_mem.GuestMemSys, ShlwapiBHost, ShlwapiBStateLease, win32_rt_base.GuestIo } {
     let .Some(st) = ShlwapiBStateLease.take() else { return .StateUnavailable }
     let .Some(idx) = help_find_unmatched(st, hwnd, msg, lp) else {
         ShlwapiBStateLease.put(move st)
@@ -573,7 +576,7 @@ priv fn shlb_help_wrapper_proc_u(
     hdlg: u64,
     msg: u32,
     lp: u64,
-) -> ShlwapiBUnlockedResult needs { port_guest_mem.GuestMemSys, ShlwapiBHost, ShlwapiBStateLease } {
+) -> ShlwapiBUnlockedResult needs { port_guest_mem.GuestMemSys, ShlwapiBHost, ShlwapiBStateLease, win32_rt_base.GuestIo } {
     let .Some(st) = ShlwapiBStateLease.take() else { return .StateUnavailable }
     let .Some(idx) = help_find_wrapper(st, hdlg, msg, lp) else {
         ShlwapiBStateLease.put(move st)
@@ -688,7 +691,7 @@ priv fn shlb_message_box_help_w_u(
     hr: i32,
     p_map: u64,
     c_map: u32,
-) -> ShlwapiBUnlockedResult needs { port_guest_mem.GuestMemSys, ShlwapiBHost, ShlwapiBStateLease } {
+) -> ShlwapiBUnlockedResult needs { port_guest_mem.GuestMemSys, ShlwapiBHost, ShlwapiBStateLease, win32_rt_base.GuestIo } {
     if (u_type & MB_TYPEMASK) > 6u32 || (u_type & 0x3000u32) == 0x3000u32 {
         set_last_error(ERR_INVALID_FLAGS)
         return .Handled(0u64)
@@ -832,7 +835,7 @@ priv fn shlb_message_box_help_a_u(
     hr: i32,
     p_map: u64,
     c_map: u32,
-) -> ShlwapiBUnlockedResult needs { port_guest_mem.GuestMemSys, ShlwapiBHost, ShlwapiBStateLease } {
+) -> ShlwapiBUnlockedResult needs { port_guest_mem.GuestMemSys, ShlwapiBHost, ShlwapiBStateLease, win32_rt_base.GuestIo } {
     let (tu_opt, terr) = help_convert_ansi(text_va, HELP_ANSI_TEXT_CAP)
     let .Some(tu) = tu_opt else {
         set_last_error(terr)

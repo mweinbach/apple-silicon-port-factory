@@ -12,7 +12,7 @@
 /// pure-helper unit tests for `win32_shdocvw_core` (slot `0x7C`).
 namespace win32_shdocvw_core
 
-priv fn t_alloc(bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_alloc(bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let va = match try port_guest_mem.vm_alloc(0u64, bytes, port_guest_mem.PROT_RW, false) {
         .Ok(p) => p
         .Err(_) => 0u64
@@ -28,14 +28,14 @@ priv fn t_free(va: u64, bytes: u64) needs { port_guest_mem.GuestMemSys } {
     }
 }
 
-priv fn t_wr_a(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+priv fn t_wr_a(va: u64, s: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     for i in 0u64..s.len() {
         let _ = wr_u8(va + i, s.byte(i))
     }
     let _ = wr_u8(va + s.len(), 0u8)
 }
 
-priv fn t_wr_w(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+priv fn t_wr_w(va: u64, s: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let u = str_to_units(s)
     for i in 0u64..u.len() {
         let _ = wr_u16(va + (i * 2u64), u[i])
@@ -43,19 +43,19 @@ priv fn t_wr_w(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
     let _ = wr_u16(va + (u.len() * 2u64), 0u16)
 }
 
-priv fn t_wr_guid(va: u64, g: [u8; 16]) needs { port_guest_mem.GuestMemSys } {
+priv fn t_wr_guid(va: u64, g: [u8; 16]) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     for i in 0u64..16u64 {
         let _ = wr_u8(va + i, g[i])
     }
 }
 
-priv fn t_rd_a(va: u64, max_len: u64) -> str needs { port_guest_mem.GuestMemSys } {
+priv fn t_rd_a(va: u64, max_len: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     provide { ShdocvwCoreHost.Unavailable } {
         read_ansi_opt_str(va, max_len) ?? ""
     }
 }
 
-priv fn t_rd_w(va: u64, max_len: u64) -> str needs { port_guest_mem.GuestMemSys } {
+priv fn t_rd_w(va: u64, max_len: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     provide { ShdocvwCoreHost.Unavailable } {
         read_wide_opt_str(va, max_len) ?? ""
     }
@@ -148,7 +148,7 @@ priv fn t_com_call_host(
     obj: u64,
     slot: u64,
     a1: u64, a2: u64, a3: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     let vt = rd_u64(obj) ?? 0u64
     let fn_va = rd_u64(vt + (slot * 8u64)) ?? 0u64
     let .Some(r) = dispatch_va_with_host(mut state, fn_va, Win64Args.from_regs(obj, a1, a2, a3, 0u64)) else {
@@ -354,7 +354,7 @@ test "registration counts, ordinal-only hiding, forward #190, overlap, and prese
 }
 
 test "lifecycle, destroy idempotence, and fail-closed Unavailable defaults" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let state = ShdocvwCoreState.new()
         assert data_exports(state).is_empty()
         assert !state.is_destroyed()
@@ -424,7 +424,7 @@ test "lifecycle, destroy idempotence, and fail-closed Unavailable defaults" {
 }
 
 test "standalone core shdocvw exports and unaligned guest memory" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let state = ShdocvwCoreState.new()
         defer state.destroy()
 
@@ -542,7 +542,7 @@ test "pure helpers: GUID, PIDL, rooted HNFBLOCK, dialog msgtable, assoc, WICK" {
     assert e_flg == E_FLAGS
 
     // IE URL PIDL extraction (ANSI + Unicode).
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         provide { ShdocvwCoreHost.Unavailable } {
             let page = t_alloc(4096u64)
             defer t_free(page, 4096u64)

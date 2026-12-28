@@ -18,7 +18,7 @@ namespace win32_shcore_ext
 // `FileStream` COM object (`IStream`, 14 vtable slots)
 // ---------------------------------------------------------------------------
 
-pub fn fstm_qi(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+pub fn fstm_qi(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let this = a.arg(0u64)
     let iid_va = a.arg(1u64)
     let out_va = a.arg(2u64)
@@ -70,7 +70,7 @@ pub fn fstm_read_raw(
     buf_va: u64,
     size: u32,
     count_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let .Some(e) = st.file_streams.get_view(this) else { return S_FALSE }
     let h = e.handle
     match try ShcoreExtHost.read_file(h, size) {
@@ -87,11 +87,11 @@ pub fn fstm_read_raw(
     }
 }
 
-pub fn fstm_read(st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+pub fn fstm_read(st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     ret_i32(fstm_read_raw(st, a.arg(0u64), a.arg(1u64), a.u32(2u64), a.arg(3u64)))
 }
 
-pub fn fstm_write(st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+pub fn fstm_write(st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let this = a.arg(0u64)
     let buf_va = a.arg(1u64)
     let size = a.u32(2u64)
@@ -109,7 +109,7 @@ pub fn fstm_write(st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_me
     }
 }
 
-pub fn fstm_seek(st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+pub fn fstm_seek(st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let this = a.arg(0u64)
     let dist = a.arg(1u64).cast_signed()
     let origin = a.u32(2u64)
@@ -149,7 +149,7 @@ pub fn fstm_set_size(st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest
 pub fn fstm_copy_to(
     mut st: ShcoreExtState,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let this = a.arg(0u64)
     let dest = a.arg(1u64)
     let rem: u64 = a.arg(2u64)
@@ -190,7 +190,7 @@ pub fn fstm_commit(st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_m
     ret_i32(S_OK)
 }
 
-pub fn fstm_clone(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn fstm_clone(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let out_va = a.arg(1u64)
     if out_va != 0u64 { wr_u64(out_va, 0u64) }
     ret_i32(E_NOTIMPL)
@@ -199,7 +199,7 @@ pub fn fstm_clone(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
 pub fn fstm_stat(
     mut st: ShcoreExtState,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let this = a.arg(0u64)
     let out_va = a.arg(1u64)
     let flags = a.u32(2u64)
@@ -251,7 +251,7 @@ pub fn sh_create_stream_on_file_ex_units(
     create: i32,
     template: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || template != 0u64 { return E_INVALIDARG }
     wr_u64(out_va, 0u64)
     let base_access = match mode & 0xFu32 {
@@ -327,7 +327,7 @@ pub fn sh_create_stream_on_file_ex_raw(
     create: i32,
     template: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     if path_va == 0u64 || out_va == 0u64 || template != 0u64 { return E_INVALIDARG }
     wr_u64(out_va, 0u64)
     let units = read_wstr_raw(path_va, MAX_PATH_UNITS)
@@ -339,7 +339,7 @@ pub fn sh_create_stream_on_file_ex_raw(
 pub fn sh_create_stream_on_file_ex(
     mut st: ShcoreExtState,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     ret_i32(sh_create_stream_on_file_ex_raw(
         mut st,
         a.arg(0u64),
@@ -354,7 +354,7 @@ pub fn sh_create_stream_on_file_ex(
 pub fn sh_create_stream_on_file_w(
     mut st: ShcoreExtState,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let path_va = a.arg(0u64)
     let mode = a.u32(1u64)
     let out_va = a.arg(2u64)
@@ -369,7 +369,7 @@ pub fn sh_create_stream_on_file_w(
 pub fn sh_create_stream_on_file_a(
     mut st: ShcoreExtState,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let path_va = a.arg(0u64)
     let mode = a.u32(1u64)
     let out_va = a.arg(2u64)
@@ -388,7 +388,7 @@ pub fn sh_create_stream_on_file_a(
 
 pub fn mode_to_create_file_flags(
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let mode = a.u32(0u64)
     let create = a.i32(1u64)
     let access_va = a.arg(2u64)

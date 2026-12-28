@@ -358,7 +358,7 @@ pub fn control_run_dll_as_user_w(
     mut state: Shell32CState,
     hwnd: u64,
     cmd_line: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     let tid = Shell32CHost.current_tid()
     let depth = state.cpl_depth_by_tid.get_cloned(tid) ?? 0u32
     if depth >= CPL_MAX_REENTRY {
@@ -380,7 +380,7 @@ priv fn control_run_dll_inner(
     mut state: Shell32CState,
     hwnd: u64,
     cmd_line: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     let owner_id: Option<u64> = if hwnd != 0u64 {
         match Shell32CHost.window_info(hwnd) {
             .Some(w) => if w.destroying { .None } else { .Some(w.identity) }
@@ -423,7 +423,7 @@ priv fn cpl_execute_verified(
     hwnd: u64,
     owner_id: Option<u64>,
     parsed: ParsedCplCmdLine,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     if !Shell32CHost.has_loader() { return .Err(ERR_MOD_NOT_FOUND) }
     let pinned = match Shell32CHost.pin_and_read_cpl(parsed.cpl_path) {
         .Ok(p) => move p
@@ -460,7 +460,7 @@ priv fn cpl_run_loaded(
     hmod: u64,
     expected_rva: u32,
     parsed: ParsedCplCmdLine,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     let proc_va = Shell32CHost.get_proc_address(hmod, CPL_APPLET_EXPORT)
     if !cpl_proc_valid(hmod, proc_va, expected_rva) { return .Err(ERR_PROC_NOT_FOUND) }
     let init_res = match cpl_revalidate_and_call(0u64, owner_id, hmod, proc_va, expected_rva, CPL_INIT, 0i64, 0i64) {
@@ -486,7 +486,7 @@ priv fn cpl_inquire_and_launch(
     expected_rva: u32,
     parsed: ParsedCplCmdLine,
     mut inquired: Vec<AppletEntry>,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     let count_raw = match cpl_revalidate_and_call(0u64, owner_id, hmod, proc_va, expected_rva, CPL_GETCOUNT, 0i64, 0i64) {
         .Ok(v) => v
         .Err(e) => return .Err(e)

@@ -76,7 +76,7 @@ priv fn hloc_get(
     obj_va: u64,
     wide: bool,
     request: u32,
-) -> Result<Option<HandlerLoc>, i32> needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> Result<Option<HandlerLoc>, i32> needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     if com_read_method(state, obj_va, 3u64).is_none() { return .Err(E_NOINTERFACE) }
     let pbuf = internal_alloc(mut state, MAX_PATH_CHARS * 2u64)
     let pidx = internal_alloc(mut state, 4u64)
@@ -140,7 +140,7 @@ priv fn hloc_draw(
     extractor: u64,
     shortcut: bool,
     epoch: u64,
-) -> Result<Option<[u64; 5]>, i32> needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> Result<Option<[u64; 5]>, i32> needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     let .Some(sizes) = images_dimensions(handles) else { return .Err(E_FAIL) }
     let icons: [u64; 5] = [0u64; 5]
     let opaque = (loc.flags & GIL_NOTFILENAME) != 0u32
@@ -239,7 +239,7 @@ priv fn hloc_materialize(
     move identity: ExtractedIdentity,
     shortcut: bool,
     epoch: u64,
-) -> Result<Option<(i32, ImageEntry)>, i32> needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> Result<Option<(i32, ImageEntry)>, i32> needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     if hloc_check_indexable(loc.flags) is .Err(hr) { return .Err(hr) }
     let opaque = (loc.flags & GIL_NOTFILENAME) != 0u32
     let key = hloc_entry(loc, move identity, shortcut)
@@ -285,7 +285,7 @@ priv fn handlers_item_index(
     wide: bool,
     item_shortcut: bool,
     request_in: u32,
-) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     let shortcut = item_shortcut || (request_in & GIL_FORSHORTCUT) != 0u32
     let request = request_in | (if shortcut { GIL_FORSHORTCUT } else { 0u32 })
     let epoch = images_epoch(state)
@@ -326,7 +326,7 @@ priv fn handler_activate(
     mut state: Shell32CState,
     cls: [u8; 16],
     path: str,
-) -> Result<(u64, bool), i32> needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> Result<(u64, bool), i32> needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     let init_obj: u64 = 0u64
     let init_iid = IID_IPERSIST_FILE
     match Shell32CHost.sh_co_create_instance(cls, IID_IPERSIST_FILE) {
@@ -458,7 +458,7 @@ pub fn handlers_refresh(
     handles: [u64; 5],
     original: ImageEntry,
     epoch: u64,
-) -> Option<[u64; 5]> needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> Option<[u64; 5]> needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     let cls: [u8; 16] = GUID_ZERO
     let file = ""
     let request: u32 = 0u32
@@ -538,7 +538,7 @@ priv fn handlers_select_file(
     directory: bool,
     flags: u32,
     shortcut: bool,
-) -> Option<HandlerSelection> needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> Option<HandlerSelection> needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     let tid = Shell32CHost.current_tid()
     let opened = (flags & SHGFI_OPENICON) != 0u32
     let inspect = (flags & SHGFI_USEFILEATTRIBUTES) == 0u32 && !state.in_handler_tids.contains(tid)
@@ -975,7 +975,7 @@ pub fn links_extract(
     large_va: u64,
     small_va: u64,
     size: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     if !separate_icon_outputs(large_va, small_va, 8u64) { return E_INVALIDARG }
     let .Some(name) = read_icon_path(file_va, wide, MAX_PATH_CHARS) else { return E_FAIL }
     let .Some(lib) = links_open_library(name) else { return E_FAIL }
@@ -1302,7 +1302,7 @@ pub fn pick_icon_dlg(
     path_va: u64,
     cap_in: u32,
     index_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     let capacity = min64(cap_in.to_u64(), PK_MAX_UNITS)
     let .Some(file) = read_icon_path(path_va, true, capacity) else {
         set_last_error(ERR_INVALID_PARAMETER)

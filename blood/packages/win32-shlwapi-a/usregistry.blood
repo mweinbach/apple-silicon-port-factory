@@ -24,11 +24,11 @@ priv const US_MACHINE: u32 = 0x10u32
 priv const US_BOTH: u32 = 0x11u32
 priv const MAX_US_VALUE_BYTES: u32 = 1024u32 * 1024u32
 
-priv fn bad_out(p: u64, size: u64) -> bool needs { ShlwapiAHost } {
-    p != 0u64 && !ShlwapiAHost.is_accessible(p, size, true)
+priv fn bad_out(p: u64, size: u64) -> bool needs { ShlwapiAHost, win32_rt_base.GuestIo } {
+    p != 0u64 && !host_accessible_io(p, size, true)
 }
 
-priv fn us_read_name_wide(p: u64, wide: bool) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+priv fn us_read_name_wide(p: u64, wide: bool) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if p == 0u64 { return .Ok([]) }
     if wide {
         let .Some(u) = checked_wstr_units(p, 0x8000u64) else { return .Err(ERROR_NOACCESS) }
@@ -42,7 +42,7 @@ priv fn us_read_name_wide(p: u64, wide: bool) -> Result<Vec<u16>, u32> needs { p
     }
 }
 
-priv fn us_name_opt_str(p: u64, wide: bool) -> Result<Option<str>, u32> needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+priv fn us_name_opt_str(p: u64, wide: bool) -> Result<Option<str>, u32> needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if p == 0u64 { return .Ok(.None) }
     match us_read_name_wide(p, wide) {
         .Ok(u) => .Ok(.Some(wunits_to_str_lossy(u.view_of())))
@@ -159,7 +159,7 @@ priv fn open_user_key_entry(
     is_create: bool,
     ignore_user: bool,
     create_flags: u32,
-) -> Result<UserKeyEntry, u32> needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+) -> Result<UserKeyEntry, u32> needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     let parent = if relative == 0u64 {
         UserKeyEntry { user: hive_root(mut st, HKCU), machine: hive_root(mut st, HKLM), access: KEY_ALL_ACCESS }
     } else {
@@ -233,34 +233,34 @@ priv fn open_us_api(
     is_create: bool,
     ignore_user: bool,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if out == 0u64 { return ERROR_INVALID_PARAMETER }
     if bad_out(out, 8u64) { return ERROR_NOACCESS }
-    port_guest_mem.GuestMemSys.wr_u64(out, 0u64)
+    gio_wr_u64(out, 0u64)
     match open_user_key_entry(mut st, path, wide, access, rel, is_create, ignore_user, flags) {
         .Ok(uk) => {
             let h = HUSKEY_HANDLE_PREFIX | (st.alloc_id() & 0x0000_0000_FFFF_FFFFu64)
             st.huskeys.insert(h, move uk)
-            port_guest_mem.GuestMemSys.wr_u64(out, h)
+            gio_wr_u64(out, h)
             ERROR_SUCCESS
         }
         .Err(rc) => rc
     }
 }
 
-pub fn sh_reg_open_us_key_a(mut st: ShlwapiAState, p: u64, acc: u32, rel: u64, out: u64, ign: i32) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn sh_reg_open_us_key_a(mut st: ShlwapiAState, p: u64, acc: u32, rel: u64, out: u64, ign: i32) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     open_us_api(mut st, p, false, acc, rel, out, false, ign != 0i32, 0u32)
 }
 
-pub fn sh_reg_open_us_key_w(mut st: ShlwapiAState, p: u64, acc: u32, rel: u64, out: u64, ign: i32) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn sh_reg_open_us_key_w(mut st: ShlwapiAState, p: u64, acc: u32, rel: u64, out: u64, ign: i32) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     open_us_api(mut st, p, true, acc, rel, out, false, ign != 0i32, 0u32)
 }
 
-pub fn sh_reg_create_us_key_a(mut st: ShlwapiAState, p: u64, acc: u32, rel: u64, out: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn sh_reg_create_us_key_a(mut st: ShlwapiAState, p: u64, acc: u32, rel: u64, out: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     open_us_api(mut st, p, false, acc, rel, out, true, false, flags)
 }
 
-pub fn sh_reg_create_us_key_w(mut st: ShlwapiAState, p: u64, acc: u32, rel: u64, out: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn sh_reg_create_us_key_w(mut st: ShlwapiAState, p: u64, acc: u32, rel: u64, out: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     open_us_api(mut st, p, true, acc, rel, out, true, false, flags)
 }
 
@@ -277,15 +277,15 @@ priv fn copy_default_us(
     cap: u32,
     fb: u64,
     fb_size: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     let n = if data == 0u64 { fb_size } else if fb_size < cap { fb_size } else { cap }
     if data != 0u64 && n != 0u32 {
-        if !ShlwapiAHost.is_accessible(fb, n.to_u64(), false) || !ShlwapiAHost.is_accessible(data, n.to_u64(), true) {
+        if !host_accessible_io(fb, n.to_u64(), false) || !host_accessible_io(data, n.to_u64(), true) {
             return ERROR_NOACCESS
         }
-        port_guest_mem.GuestMemSys.move_bytes(data, fb, n.to_u64())
+        gio_move_bytes(data, fb, n.to_u64())
     }
-    if bytes != 0u64 { port_guest_mem.GuestMemSys.wr_u32(bytes, n) }
+    if bytes != 0u64 { gio_wr_u32(bytes, n) }
     ERROR_SUCCESS
 }
 
@@ -300,11 +300,11 @@ priv fn query_us_core(
     ignore_user: i32,
     fb: u64,
     fb_size: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if data != 0u64 && bytes_va == 0u64 { return ERROR_INVALID_PARAMETER }
     if bad_out(ty_va, 4u64) || bad_out(bytes_va, 4u64) { return ERROR_NOACCESS }
-    let cap: u32 = if data == 0u64 { 0u32 } else { port_guest_mem.GuestMemSys.rd_u32(bytes_va) }
-    if cap != 0u32 && !ShlwapiAHost.is_accessible(data, cap.to_u64(), true) { return ERROR_NOACCESS }
+    let cap: u32 = if data == 0u64 { 0u32 } else { gio_rd_u32(bytes_va) }
+    if cap != 0u32 && !host_accessible_io(data, cap.to_u64(), true) { return ERROR_NOACCESS }
     let name_opt = match us_name_opt_str(name_va, wide) {
         .Ok(o) => move o
         .Err(c) => return c
@@ -325,8 +325,8 @@ priv fn query_us_core(
         for i in 0u64..2u64 {
             let h = handles[i]
             if h == 0u64 { continue }
-            port_guest_mem.GuestMemSys.wr_u32(sty, 0u32)
-            port_guest_mem.GuestMemSys.wr_u32(sbytes, cap)
+            gio_wr_u32(sty, 0u32)
+            gio_wr_u32(sbytes, cap)
             let no: Option<str> = match name_opt {
                 .Some(s) => .Some(s.clone())
                 .None => .None
@@ -336,8 +336,8 @@ priv fn query_us_core(
             } else {
                 reg_query_value_ex_a_to_guest(h, no, sty, data, sbytes)
             }
-            found_ty = port_guest_mem.GuestMemSys.rd_u32(sty)
-            needed = port_guest_mem.GuestMemSys.rd_u32(sbytes)
+            found_ty = gio_rd_u32(sty)
+            needed = gio_rd_u32(sbytes)
             if rc != ERROR_FILE_NOT_FOUND { break }
         }
     }
@@ -346,8 +346,8 @@ priv fn query_us_core(
         return copy_default_us(data, bytes_va, cap, fb, fb_size)
     }
     if rc == ERROR_SUCCESS || rc == ERROR_MORE_DATA {
-        if ty_va != 0u64 { port_guest_mem.GuestMemSys.wr_u32(ty_va, found_ty) }
-        if bytes_va != 0u64 { port_guest_mem.GuestMemSys.wr_u32(bytes_va, needed) }
+        if ty_va != 0u64 { gio_wr_u32(ty_va, found_ty) }
+        if bytes_va != 0u64 { gio_wr_u32(bytes_va, needed) }
     }
     rc
 }
@@ -363,7 +363,7 @@ pub fn sh_reg_query_us_value(
     ign: i32,
     fb: u64,
     fb_sz: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     let uk = match lookup_user_key_copy(mut st, key) {
         .Ok(u) => move u
         .Err(c) => return c
@@ -384,7 +384,7 @@ priv fn get_us_core(
     ign: i32,
     fb: u64,
     fb_sz: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if data != 0u64 && bytes == 0u64 { return ERROR_INVALID_PARAMETER }
     match open_user_key_entry(mut st, path, wide, KEY_QUERY_VALUE, 0u64, false, ign != 0i32, 0u32) {
         .Ok(uk) => {
@@ -395,7 +395,7 @@ priv fn get_us_core(
         .Err(rc) => {
             if (rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND) && fb != 0u64 && fb_sz != 0u32 {
                 if bad_out(bytes, 4u64) { return ERROR_NOACCESS }
-                let cap: u32 = if data == 0u64 { 0u32 } else { port_guest_mem.GuestMemSys.rd_u32(bytes) }
+                let cap: u32 = if data == 0u64 { 0u32 } else { gio_rd_u32(bytes) }
                 return copy_default_us(data, bytes, cap, fb, fb_sz)
             }
             rc
@@ -403,31 +403,31 @@ priv fn get_us_core(
     }
 }
 
-pub fn sh_reg_get_us_value_a(mut st: ShlwapiAState, p: u64, n: u64, ty: u64, d: u64, b: u64, ign: i32, fb: u64, fs: u32) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn sh_reg_get_us_value_a(mut st: ShlwapiAState, p: u64, n: u64, ty: u64, d: u64, b: u64, ign: i32, fb: u64, fs: u32) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     get_us_core(mut st, p, n, false, ty, d, b, ign, fb, fs)
 }
 
-pub fn sh_reg_get_us_value_w(mut st: ShlwapiAState, p: u64, n: u64, ty: u64, d: u64, b: u64, ign: i32, fb: u64, fs: u32) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn sh_reg_get_us_value_w(mut st: ShlwapiAState, p: u64, n: u64, ty: u64, d: u64, b: u64, ign: i32, fb: u64, fs: u32) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if ty == 0u64 && d == 0u64 && b == 0u64 { return ERROR_SUCCESS }
     get_us_core(mut st, p, n, true, ty, d, b, ign, fb, fs)
 }
 
-pub fn sh_reg_get_bool_us_value(mut st: ShlwapiAState, path: u64, name: u64, wide: bool, ign: i32, fb: i32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn sh_reg_get_bool_us_value(mut st: ShlwapiAState, path: u64, name: u64, wide: bool, ign: i32, fb: i32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     let scratch = state_heap_alloc(mut st, 32u64, true)
     if scratch == 0u64 { return fb }
     let ty_va = scratch
     let sz_va = scratch + 4u64
     let buf_va = scratch + 8u64
-    port_guest_mem.GuestMemSys.wr_u32(sz_va, if wide { 18u32 } else { 9u32 })
+    gio_wr_u32(sz_va, if wide { 18u32 } else { 9u32 })
     let rc = get_us_core(mut st, path, name, wide, ty_va, buf_va, sz_va, ign, 0u64, 0u32)
-    let ty = port_guest_mem.GuestMemSys.rd_u32(ty_va)
-    let sz = port_guest_mem.GuestMemSys.rd_u32(sz_va)
+    let ty = gio_rd_u32(ty_va)
+    let sz = gio_rd_u32(sz_va)
     let res = fb
     if rc == ERROR_SUCCESS {
         if ty == REG_DWORD && sz == 4u32 {
-            res = if port_guest_mem.GuestMemSys.rd_u32(buf_va) != 0u32 { TRUE } else { FALSE }
+            res = if gio_rd_u32(buf_va) != 0u32 { TRUE } else { FALSE }
         } else if ty == REG_BINARY && sz == 1u32 {
-            res = if port_guest_mem.GuestMemSys.rd_u8(buf_va) != 0u8 { TRUE } else { FALSE }
+            res = if gio_rd_u8(buf_va) != 0u8 { TRUE } else { FALSE }
         } else if ty == REG_SZ {
             let text = if wide { read_wide_as_str_lossy(buf_va, 10u64) } else { read_ansi_as_str_lossy(buf_va, 20u64) }
             if ascii_eq_ignore_case_str(text, "yes") || ascii_eq_ignore_case_str(text, "true") {
@@ -484,13 +484,13 @@ priv fn write_us_entry(
     data: u64,
     bytes: u32,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if flags == 0u32 || (flags & (std.u32.MAX ^ 0xFu32)) != 0u32 || (bytes != 0u32 && data == 0u64) {
         return ERROR_INVALID_PARAMETER
     }
     if !us_allows(uk.access, KEY_SET_VALUE) { return ERROR_ACCESS_DENIED }
     if bytes > MAX_US_VALUE_BYTES { return ERROR_NOT_ENOUGH_MEMORY }
-    if bytes != 0u32 && !ShlwapiAHost.is_accessible(data, bytes.to_u64(), false) { return ERROR_NOACCESS }
+    if bytes != 0u32 && !host_accessible_io(data, bytes.to_u64(), false) { return ERROR_NOACCESS }
     let name_opt = match us_name_opt_str(name_va, wide) {
         .Ok(o) => move o
         .Err(c) => return c
@@ -517,7 +517,7 @@ priv fn write_us_entry(
     ERROR_SUCCESS
 }
 
-pub fn sh_reg_write_us_value(mut st: ShlwapiAState, key: u64, name: u64, wide: bool, ty: u32, data: u64, bytes: u32, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn sh_reg_write_us_value(mut st: ShlwapiAState, key: u64, name: u64, wide: bool, ty: u32, data: u64, bytes: u32, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if key == 0u64 { return ERROR_INVALID_PARAMETER }
     if is_predefined_hkey(key) {
         let uk = UserKeyEntry { user: hive_root(mut st, key), machine: hive_root(mut st, key), access: KEY_ALL_ACCESS }
@@ -531,7 +531,7 @@ pub fn sh_reg_write_us_value(mut st: ShlwapiAState, key: u64, name: u64, wide: b
     rc
 }
 
-pub fn sh_reg_set_us_value(mut st: ShlwapiAState, path: u64, name: u64, wide: bool, ty: u32, data: u64, bytes: u32, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn sh_reg_set_us_value(mut st: ShlwapiAState, path: u64, name: u64, wide: bool, ty: u32, data: u64, bytes: u32, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if data == 0u64 { return ERROR_INVALID_FUNCTION }
     let ign = (flags & (SET_USER | FORCE_USER)) == 0u32
     let uk = match open_user_key_entry(mut st, path, wide, KEY_ALL_ACCESS, 0u64, false, ign, 0u32) {
@@ -566,22 +566,22 @@ priv fn select_enum_branch(mut st: ShlwapiAState, key: u64, flags: u32, access: 
     if raw == 0u64 { .Err(ERROR_INVALID_FUNCTION) } else { .Ok(raw) }
 }
 
-priv fn bad_counted_buf(buf: u64, cnt_va: u64, unit_sz: u64) -> bool needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+priv fn bad_counted_buf(buf: u64, cnt_va: u64, unit_sz: u64) -> bool needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if bad_out(cnt_va, 4u64) { return true }
     if buf == 0u64 || cnt_va == 0u64 { return false }
-    let c = port_guest_mem.GuestMemSys.rd_u32(cnt_va).to_u64()
+    let c = gio_rd_u32(cnt_va).to_u64()
     if c == 0u64 { return false }
     !accessible_units(buf, c, unit_sz, true)
 }
 
-pub fn sh_reg_enum_us_key(mut st: ShlwapiAState, key: u64, idx: u32, name: u64, chars_va: u64, flags: u32, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn sh_reg_enum_us_key(mut st: ShlwapiAState, key: u64, idx: u32, name: u64, chars_va: u64, flags: u32, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if bad_counted_buf(name, chars_va, if wide { 2u64 } else { 1u64 }) { return ERROR_NOACCESS }
     let hk = match select_enum_branch(mut st, key, flags, KEY_ENUMERATE_SUB_KEYS) {
         .Ok(h) => h
         .Err(c) => return c
     }
     if name == 0u64 || chars_va == 0u64 { return ERROR_INVALID_PARAMETER }
-    let cap = port_guest_mem.GuestMemSys.rd_u32(chars_va).to_u64()
+    let cap = gio_rd_u32(chars_va).to_u64()
     let er = try ShlwapiAHost.reg_enum_key_w(hk, idx)
     let wu = match er {
         .Ok(v) => v.clone()
@@ -589,25 +589,25 @@ pub fn sh_reg_enum_us_key(mut st: ShlwapiAState, key: u64, idx: u32, name: u64, 
     }
     if wide {
         if wu.len() >= cap {
-            port_guest_mem.GuestMemSys.wr_u32(chars_va, low_u32(wu.len() + 1u64))
+            gio_wr_u32(chars_va, low_u32(wu.len() + 1u64))
             return ERROR_MORE_DATA
         }
         write_wstr_units_z(name, wu.view_of())
-        port_guest_mem.GuestMemSys.wr_u32(chars_va, low_u32(wu.len()))
+        gio_wr_u32(chars_va, low_u32(wu.len()))
         ERROR_SUCCESS
     } else {
         let .Some(b) = wide_to_mb_cp(CP_ACP, wu.view_of()) else { return ERROR_NO_UNICODE_TRANSLATION }
         if b.len() >= cap {
-            port_guest_mem.GuestMemSys.wr_u32(chars_va, low_u32(b.len() + 1u64))
+            gio_wr_u32(chars_va, low_u32(b.len() + 1u64))
             return ERROR_MORE_DATA
         }
         write_cstr_bytes_z(name, b.view_of())
-        port_guest_mem.GuestMemSys.wr_u32(chars_va, low_u32(b.len()))
+        gio_wr_u32(chars_va, low_u32(b.len()))
         ERROR_SUCCESS
     }
 }
 
-pub fn sh_reg_enum_us_value(mut st: ShlwapiAState, key: u64, idx: u32, name: u64, chars_va: u64, ty_va: u64, data: u64, bytes_va: u64, flags: u32, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn sh_reg_enum_us_value(mut st: ShlwapiAState, key: u64, idx: u32, name: u64, chars_va: u64, ty_va: u64, data: u64, bytes_va: u64, flags: u32, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if bad_counted_buf(name, chars_va, if wide { 2u64 } else { 1u64 }) || bad_out(ty_va, 4u64) || bad_counted_buf(data, bytes_va, 1u64) {
         return ERROR_NOACCESS
     }
@@ -621,18 +621,18 @@ pub fn sh_reg_enum_us_value(mut st: ShlwapiAState, key: u64, idx: u32, name: u64
         .Ok(v) => RegEnumValue { name: v.name.clone(), ty: v.ty, data: v.data.clone() }
         .Err(.Code(c)) => return c
     }
-    let cap = port_guest_mem.GuestMemSys.rd_u32(chars_va).to_u64()
+    let cap = gio_rd_u32(chars_va).to_u64()
     if wide {
         if ev.name.len() >= cap { return ERROR_MORE_DATA }
         write_wstr_units_z(name, ev.name.view_of())
-        port_guest_mem.GuestMemSys.wr_u32(chars_va, low_u32(ev.name.len()))
+        gio_wr_u32(chars_va, low_u32(ev.name.len()))
     } else {
         let .Some(nb) = wide_to_mb_cp(CP_ACP, ev.name.view_of()) else { return ERROR_NO_UNICODE_TRANSLATION }
         if nb.len() >= cap { return ERROR_MORE_DATA }
         write_cstr_bytes_z(name, nb.view_of())
-        port_guest_mem.GuestMemSys.wr_u32(chars_va, low_u32(nb.len()))
+        gio_wr_u32(chars_va, low_u32(nb.len()))
     }
-    if ty_va != 0u64 { port_guest_mem.GuestMemSys.wr_u32(ty_va, ev.ty) }
+    if ty_va != 0u64 { gio_wr_u32(ty_va, ev.ty) }
     let dbytes = if !wide && (ev.ty == REG_SZ || ev.ty == REG_EXPAND_SZ) && (ev.data.len() % 2u64) == 0u64 {
         let du = le_bytes_to_wunits(ev.data.view_of())
         wide_to_mb_cp(CP_ACP, du.view_of()) ?? ev.data.clone()
@@ -640,8 +640,8 @@ pub fn sh_reg_enum_us_value(mut st: ShlwapiAState, key: u64, idx: u32, name: u64
         ev.data.clone()
     }
     if bytes_va != 0u64 {
-        let dcap = port_guest_mem.GuestMemSys.rd_u32(bytes_va).to_u64()
-        port_guest_mem.GuestMemSys.wr_u32(bytes_va, low_u32(dbytes.len()))
+        let dcap = gio_rd_u32(bytes_va).to_u64()
+        gio_wr_u32(bytes_va, low_u32(dbytes.len()))
         if data != 0u64 {
             if dcap < dbytes.len() { return ERROR_MORE_DATA }
             write_guest_bytes(data, dbytes.view_of())
@@ -650,7 +650,7 @@ pub fn sh_reg_enum_us_value(mut st: ShlwapiAState, key: u64, idx: u32, name: u64
     ERROR_SUCCESS
 }
 
-pub fn sh_reg_query_info_us_key(mut st: ShlwapiAState, key: u64, subkeys: u64, max_sub: u64, values: u64, max_val: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn sh_reg_query_info_us_key(mut st: ShlwapiAState, key: u64, subkeys: u64, max_sub: u64, values: u64, max_val: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if bad_out(subkeys, 4u64) || bad_out(max_sub, 4u64) || bad_out(values, 4u64) || bad_out(max_val, 4u64) {
         return ERROR_NOACCESS
     }
@@ -661,10 +661,10 @@ pub fn sh_reg_query_info_us_key(mut st: ShlwapiAState, key: u64, subkeys: u64, m
     let r = try ShlwapiAHost.reg_query_info_key(hk)
     match r {
         .Ok(info) => {
-            if subkeys != 0u64 { port_guest_mem.GuestMemSys.wr_u32(subkeys, info.subkeys) }
-            if max_sub != 0u64 { port_guest_mem.GuestMemSys.wr_u32(max_sub, info.max_subkey_len) }
-            if values != 0u64 { port_guest_mem.GuestMemSys.wr_u32(values, info.values) }
-            if max_val != 0u64 { port_guest_mem.GuestMemSys.wr_u32(max_val, info.max_value_name_len) }
+            if subkeys != 0u64 { gio_wr_u32(subkeys, info.subkeys) }
+            if max_sub != 0u64 { gio_wr_u32(max_sub, info.max_subkey_len) }
+            if values != 0u64 { gio_wr_u32(values, info.values) }
+            if max_val != 0u64 { gio_wr_u32(max_val, info.max_value_name_len) }
             ERROR_SUCCESS
         }
         .Err(.Code(c)) => c
@@ -682,15 +682,15 @@ priv fn delete_in_hive(st: ShlwapiAState, h: HiveBranch, name: str, is_null_name
     }
 }
 
-pub fn sh_reg_delete_us_value(mut st: ShlwapiAState, key: u64, name_va: u64, wide: bool, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn sh_reg_delete_us_value(mut st: ShlwapiAState, key: u64, name_va: u64, wide: bool, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     delete_us_inner(mut st, key, name_va, wide, flags, false)
 }
 
-pub fn sh_reg_delete_empty_us_key(mut st: ShlwapiAState, key: u64, name_va: u64, wide: bool, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn sh_reg_delete_empty_us_key(mut st: ShlwapiAState, key: u64, name_va: u64, wide: bool, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     delete_us_inner(mut st, key, name_va, wide, flags, true)
 }
 
-priv fn delete_us_inner(mut st: ShlwapiAState, key: u64, name_va: u64, wide: bool, flags: u32, subkey: bool) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+priv fn delete_us_inner(mut st: ShlwapiAState, key: u64, name_va: u64, wide: bool, flags: u32, subkey: bool) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     let uk = match lookup_user_key_copy(mut st, key) {
         .Ok(u) => move u
         .Err(c) => return c
@@ -730,10 +730,10 @@ priv fn delete_us_inner(mut st: ShlwapiAState, key: u64, name_va: u64, wide: boo
     rc
 }
 
-pub fn sh_reg_get_clsid_key(guid_va: u64, suffix_va: u64, wide: bool, user: i32, create: i32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn sh_reg_get_clsid_key(guid_va: u64, suffix_va: u64, wide: bool, user: i32, create: i32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if out == 0u64 || bad_out(out, 8u64) { return E_POINTER }
-    port_guest_mem.GuestMemSys.wr_u64(out, 0u64)
-    if guid_va == 0u64 || !ShlwapiAHost.is_accessible(guid_va, 16u64, false) { return E_POINTER }
+    gio_wr_u64(out, 0u64)
+    if guid_va == 0u64 || !host_accessible_io(guid_va, 16u64, false) { return E_POINTER }
     let asc = guid_to_ascii38(read_guid(guid_va))
     let gstr = utf8_bytes_to_str_lossy(asc.view_of())
     let path: str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\CLSID\"
@@ -756,7 +756,7 @@ pub fn sh_reg_get_clsid_key(guid_va: u64, suffix_va: u64, wide: bool, user: i32,
     }
     match r {
         .Ok(hk) => {
-            port_guest_mem.GuestMemSys.wr_u64(out, hk)
+            gio_wr_u64(out, hk)
             S_OK
         }
         .Err(.Code(c)) => win32_to_hr(c)

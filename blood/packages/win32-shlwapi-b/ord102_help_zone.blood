@@ -185,7 +185,7 @@ priv fn vt_help_unmatched_proc(
     msg: u32,
     wp: u64,
     lp: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     let .Some(idx) = help_find_unmatched(state, hwnd, msg, lp) else { return 0u64 }
     let def_btn = state.help_unmatched[idx].default_button
     let icon = state.help_unmatched[idx].icon
@@ -278,7 +278,7 @@ priv fn vt_help_wrapper_proc(
     hdlg: u64,
     msg: u32,
     lp: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     let .Some(idx) = help_find_wrapper(state, hdlg, msg, lp) else { return 0u64 }
     let tok = state.help_wrappers[idx].token
     let show_help = state.help_wrappers[idx].show_help
@@ -385,7 +385,7 @@ priv fn help_lookup_mapping(
     hr: i32,
     p_map: u64,
     c_map: u32,
-) -> (bool, Option<Vec<u8>>, Option<Vec<u8>>, u32) needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+) -> (bool, Option<Vec<u8>>, Option<Vec<u8>>, u32) needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     if c_map > 0u32 {
         if p_map == 0u64 { return (false, .None, .None, ERR_INVALID_PARAMETER) }
         let limit = if c_map.to_u64() < HELP_MAX_MAP_ENTRIES { c_map.to_u64() } else { HELP_MAX_MAP_ENTRIES }
@@ -436,7 +436,7 @@ priv fn fn_sh_message_box_help_w(
     hr: i32,
     p_map: u64,
     c_map: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     if (u_type & MB_TYPEMASK) > 6u32 || (u_type & 0x3000u32) == 0x3000u32 {
         set_last_error(ERR_INVALID_FLAGS)
         return 0i32
@@ -567,7 +567,7 @@ priv fn fn_sh_message_box_help_w(
     result
 }
 
-priv fn help_convert_ansi(ptr: u64, cap: u64) -> (Option<Vec<u16>>, u32) needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+priv fn help_convert_ansi(ptr: u64, cap: u64) -> (Option<Vec<u16>>, u32) needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return (.Some([]), ERR_SUCCESS) }
     let .Some(bytes) = checked_ansi_bytes(ptr, cap * 4u64) else { return (.None, ERR_NOACCESS) }
     if bytes.len() >= (cap * 4u64) { return (.Some([]), ERR_SUCCESS) }
@@ -584,7 +584,7 @@ priv fn fn_sh_message_box_help_a(
     hr: i32,
     p_map: u64,
     c_map: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     let (tu_opt, terr) = help_convert_ansi(text_va, HELP_ANSI_TEXT_CAP)
     let .Some(tu) = tu_opt else {
         set_last_error(terr)
@@ -619,7 +619,7 @@ priv fn vt_zone_add_page(
     mut state: ShlwapiBState,
     hpage: u64,
     lparam: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(col) = std.mem.take(mut state.zone_collecting) else { return 0u64 }
     if col.header_va != lparam || col.accepted.len() >= MAX_ZONE_PAGES || hpage == 0u64 {
         state.zone_collecting = .Some(move col)
@@ -643,7 +643,7 @@ priv fn fn_zone_configure_w(
     mut state: ShlwapiBState,
     hwnd: u64,
     url_va: u64,
-) needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+) needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     if state.in_zone {
         set_last_error(ERR_BUSY)
         return

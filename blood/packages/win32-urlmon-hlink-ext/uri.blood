@@ -1027,7 +1027,7 @@ pub fn uri_is_native(st: UrlmonHlinkState, ptr: u64) -> bool {
     ptr != 0u64 && st.uris.contains(ptr)
 }
 
-pub fn new_uri_obj(mut st: UrlmonHlinkState, move parsed: ParsedUri, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn new_uri_obj(mut st: UrlmonHlinkState, move parsed: ParsedUri, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !ensure_vtables(mut st) { return E_OUTOFMEMORY }
     let va = alloc_com_2(mut st, st.vtables.uri, st.vtables.uri_fac)
     if va == 0u64 { return E_OUTOFMEMORY }
@@ -1058,7 +1058,7 @@ pub fn uri_release(mut st: UrlmonHlinkState, this: u64) -> u64 needs { port_gues
     }
 }
 
-pub fn uri_qi(mut st: UrlmonHlinkState, this: u64, riid_va: u64, ppv_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn uri_qi(mut st: UrlmonHlinkState, this: u64, riid_va: u64, ppv_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return ret_i32(E_POINTER) }
     write_null_out(ppv_va)
     if !st.uris.contains(this) { return ret_i32(E_INVALIDARG) }
@@ -1082,7 +1082,7 @@ pub fn uri_get_property_bstr(
     prop: u32,
     pbstr_va: u64,
     flags: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if pbstr_va == 0u64 { return ret_i32(E_POINTER) }
     if prop == URI_PROPERTY_ZONE {
         let empty = alloc_bstr_empty(mut st)
@@ -1116,7 +1116,7 @@ pub fn uri_get_property_length(
     prop: u32,
     pcch_va: u64,
     flags: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if pcch_va == 0u64 { return ret_i32(E_POINTER) }
     if prop > URI_PROPERTY_STRING_LAST {
         wr_u32(pcch_va, 0u32)
@@ -1144,7 +1144,7 @@ pub fn uri_get_property_dword(
     this: u64,
     prop: u32,
     pdw_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pdw_va == 0u64 { return ret_i32(E_INVALIDARG) }
     if prop == URI_PROPERTY_ZONE {
         wr_u32(pdw_va, 0xFFFF_FFFFu32)
@@ -1170,7 +1170,7 @@ pub fn uri_get_property_dword(
 pub fn iuri_get_canonical_string(
     mut st: UrlmonHlinkState,
     iuri: u64,
-) -> Option<str> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> Option<str> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if iuri == 0u64 { return .None }
     if uri_native_clone(st, iuri) is .Some(p) {
         return .Some(parsed_uri_canonical(p))
@@ -1209,7 +1209,7 @@ pub fn dispatch_uri_slot(
     mut st: UrlmonHlinkState,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let this = a.rcx
     match slot {
         0u32 => .Some(uri_qi(mut st, this, a.rdx, a.r8))
@@ -1282,7 +1282,7 @@ pub fn create_uri_str(
     text: str,
     flags: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     write_null_out(out_va)
     if conflicting_create_flags(flags) { return E_INVALIDARG }
@@ -1298,7 +1298,7 @@ pub fn urlmon_create_uri(
     dw_flags: u32,
     dw_reserved: u64,
     pp_uri: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pp_uri == 0u64 { return E_INVALIDARG }
     write_null_out(pp_uri)
     if pwz_uri == 0u64 || dw_reserved != 0u64 || conflicting_create_flags(dw_flags) {
@@ -1314,7 +1314,7 @@ pub fn urlmon_create_uri_with_fragment(
     dw_flags: u32,
     dw_reserved: u64,
     pp_uri: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pp_uri == 0u64 { return E_POINTER }
     write_null_out(pp_uri)
     if pwz_uri == 0u64 || dw_reserved != 0u64 { return E_INVALIDARG }
@@ -1335,7 +1335,7 @@ pub fn urlmon_create_uri_from_multibyte(
     create_flags: u32,
     reserved: u64,
     pp_uri: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if pp_uri == 0u64 { return E_INVALIDARG }
     write_null_out(pp_uri)
     if psz_ansi == 0u64 || reserved != 0u64 || conflicting_create_flags(create_flags) {

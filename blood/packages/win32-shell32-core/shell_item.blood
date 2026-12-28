@@ -78,7 +78,7 @@ pub fn match_property_key_raw(raw: [u8; 20]) -> Option<KnownProperty> {
     }
 }
 
-pub fn match_property_key(key_va: u64) -> Option<KnownProperty> needs { port_guest_mem.GuestMemSys } {
+pub fn match_property_key(key_va: u64) -> Option<KnownProperty> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if key_va == 0u64 { return .None }
     let .Some(raw) = rd_arr20(key_va) else { return .None }
     match_property_key_raw(raw)
@@ -106,7 +106,7 @@ pub fn shell_item_new_raw(
     mut state: Shell32CoreState,
     move pidl: Vec<u8>,
     move win_path: str,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !ensure_vtables(mut state) { return 0u64 }
     let obj = alloc_dual_com_header(mut state, state.vtbl_item_va, state.vtbl_persist_va)
     if obj == 0u64 { return 0u64 }
@@ -130,7 +130,7 @@ pub fn shell_item_qi_impl(
     obj: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     let _ = wr_u64(ppv_va, 0u64)
     if obj == 0u64 { return E_INVALIDARG }
@@ -164,7 +164,7 @@ pub fn shell_item_add_ref_impl(mut state: Shell32CoreState, obj: u64) -> u32 {
 pub fn shell_item_release_impl(
     mut state: Shell32CoreState,
     obj: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if obj == 0u64 { return 0u32 }
     let .Some(rec) = state.shell_items.remove(obj) else { return 0u32 }
     if rec.refcount <= 1u32 {
@@ -187,7 +187,7 @@ pub fn shell_item_bind_to_handler(
     bhid_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     let _ = wr_u64(ppv_va, 0u64)
     if obj == 0u64 { return E_INVALIDARG }
@@ -237,7 +237,7 @@ pub fn shell_item_get_parent(
     mut state: Shell32CoreState,
     obj: u64,
     ppsi_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if ppsi_va == 0u64 { return E_POINTER }
     let _ = wr_u64(ppsi_va, 0u64)
     if obj == 0u64 { return E_INVALIDARG }
@@ -262,7 +262,7 @@ pub fn shell_item_get_display_name(
     obj: u64,
     sigdn_name: u32,
     ppsz_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if ppsz_va == 0u64 { return E_POINTER }
     let _ = wr_u64(ppsz_va, 0u64)
     if obj == 0u64 { return E_INVALIDARG }
@@ -279,7 +279,7 @@ pub fn shell_item_get_attributes(
     obj: u64,
     mask: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     let _ = wr_u32(out_va, 0u32)
     if obj == 0u64 { return E_INVALIDARG }
@@ -309,7 +309,7 @@ pub fn shell_item_compare(
     psi: u64,
     hint: u32,
     pi_order_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if pi_order_va == 0u64 { return E_POINTER }
     let _ = wr_i32(pi_order_va, 0i32)
     if obj == 0u64 || psi == 0u64 { return E_INVALIDARG }
@@ -365,7 +365,7 @@ pub fn shell_item2_get_property(
     obj: u64,
     key_va: u64,
     pv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if pv_va == 0u64 { return E_POINTER }
     let _ = zero_mem(pv_va, 24u64)
     if obj == 0u64 || key_va == 0u64 { return E_INVALIDARG }
@@ -424,7 +424,7 @@ pub fn shell_item2_get_clsid(
     obj: u64,
     key_va: u64,
     pclsid_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if !writable(pclsid_va, 16u64) { return E_POINTER }
     let value: [u8; 16] = [0u8; 16]
     let status = if obj == 0u64 || key_va == 0u64 {
@@ -459,7 +459,7 @@ pub fn shell_item2_get_file_time(
     obj: u64,
     key_va: u64,
     pft_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if pft_va == 0u64 { return E_POINTER }
     let _ = wr_u64(pft_va, 0u64)
     if obj == 0u64 || key_va == 0u64 { return E_INVALIDARG }
@@ -484,7 +484,7 @@ pub fn shell_item2_get_uint64_val(
     state: Shell32CoreState,
     obj: u64,
     key_va: u64,
-) -> (i32, u64) needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> (i32, u64) needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if obj == 0u64 || key_va == 0u64 { return (E_INVALIDARG, 0u64) }
     let .Some(win_path) = shell_item_snapshot_path(state, obj) else { return (E_FAIL, 0u64) }
     match match_property_key(key_va) {
@@ -502,7 +502,7 @@ pub fn shell_item2_get_uint64_val(
     }
 }
 
-pub fn shell_item2_get_uint64(state: Shell32CoreState, obj: u64, key_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn shell_item2_get_uint64(state: Shell32CoreState, obj: u64, key_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     let _ = wr_u64(out_va, 0u64)
     let (hr, v) = shell_item2_get_uint64_val(state, obj, key_va)
@@ -510,7 +510,7 @@ pub fn shell_item2_get_uint64(state: Shell32CoreState, obj: u64, key_va: u64, ou
     hr
 }
 
-pub fn shell_item2_get_uint32(state: Shell32CoreState, obj: u64, key_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn shell_item2_get_uint32(state: Shell32CoreState, obj: u64, key_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     let _ = wr_u32(out_va, 0u32)
     let (hr, v) = shell_item2_get_uint64_val(state, obj, key_va)
@@ -520,7 +520,7 @@ pub fn shell_item2_get_uint32(state: Shell32CoreState, obj: u64, key_va: u64, ou
     S_OK
 }
 
-pub fn shell_item2_get_int32(state: Shell32CoreState, obj: u64, key_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn shell_item2_get_int32(state: Shell32CoreState, obj: u64, key_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     let _ = wr_i32(out_va, 0i32)
     let (hr, v) = shell_item2_get_uint64_val(state, obj, key_va)
@@ -535,7 +535,7 @@ pub fn shell_item2_get_string(
     obj: u64,
     key_va: u64,
     ppsz_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if ppsz_va == 0u64 { return E_POINTER }
     let _ = wr_u64(ppsz_va, 0u64)
     if obj == 0u64 || key_va == 0u64 { return E_INVALIDARG }
@@ -548,7 +548,7 @@ pub fn shell_item2_get_string(
     S_OK
 }
 
-pub fn shell_item2_get_bool(obj: u64, key_va: u64, pf_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn shell_item2_get_bool(obj: u64, key_va: u64, pf_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pf_va == 0u64 { return E_POINTER }
     let _ = wr_i32(pf_va, FALSE_I32)
     if obj == 0u64 || key_va == 0u64 { E_INVALIDARG } else { TYPE_E_ELEMENTNOTFOUND }
@@ -556,7 +556,7 @@ pub fn shell_item2_get_bool(obj: u64, key_va: u64, pf_va: u64) -> i32 needs { po
 
 // --- IPersistIDList (secondary interface at `obj + 8`) ---
 
-pub fn persist_idlist_qi(mut state: Shell32CoreState, iface: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn persist_idlist_qi(mut state: Shell32CoreState, iface: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if iface < 8u64 {
         wr_null_ptr(ppv_va)
         return E_INVALIDARG
@@ -568,11 +568,11 @@ pub fn persist_idlist_add_ref(mut state: Shell32CoreState, iface: u64) -> u32 {
     if iface < 8u64 { 0u32 } else { shell_item_add_ref_impl(mut state, iface - 8u64) }
 }
 
-pub fn persist_idlist_release(mut state: Shell32CoreState, iface: u64) -> u32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn persist_idlist_release(mut state: Shell32CoreState, iface: u64) -> u32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if iface < 8u64 { 0u32 } else { shell_item_release_impl(mut state, iface - 8u64) }
 }
 
-pub fn persist_idlist_get_class_id(iface: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn persist_idlist_get_class_id(iface: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     if iface < 8u64 { return E_INVALIDARG }
     if wr_guid(out_va, CLSID_SHELL_ITEM) { S_OK } else { E_POINTER }
@@ -582,7 +582,7 @@ pub fn persist_idlist_set_id_list(
     mut state: Shell32CoreState,
     iface: u64,
     pidl_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if iface < 8u64 || pidl_va == 0u64 { return E_INVALIDARG }
     let .Some(bytes) = read_pidl_bytes(state, pidl_va) else { return E_INVALIDARG }
     let .Some(win_path) = decode_pidl_bytes_to_path(bytes) else { return E_INVALIDARG }
@@ -598,7 +598,7 @@ pub fn persist_idlist_get_id_list(
     mut state: Shell32CoreState,
     iface: u64,
     ppidl_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if ppidl_va == 0u64 { return E_POINTER }
     let _ = wr_u64(ppidl_va, 0u64)
     if iface < 8u64 { return E_INVALIDARG }
@@ -612,6 +612,21 @@ pub fn persist_idlist_get_id_list(
     S_OK
 }
 
+pub fn create_shell_item_for_pidl_io(
+    mut state: Shell32CoreState,
+    move pidl: Vec<u8>,
+    move win_path: str,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
+    let obj = shell_item_new_raw(mut state, move pidl, move win_path)
+    if obj == 0u64 { return E_OUTOFMEMORY }
+    let hr = shell_item_qi_impl(mut state, obj, riid_va, ppv_va)
+    let _ = shell_item_release_impl(mut state, obj)
+    hr
+}
+
+/// Legacy wrapper delegating to `create_shell_item_for_pidl_io` under `win32_rt_base.GuestIo.Direct`.
 pub fn create_shell_item_for_pidl(
     mut state: Shell32CoreState,
     move pidl: Vec<u8>,
@@ -619,11 +634,9 @@ pub fn create_shell_item_for_pidl(
     riid_va: u64,
     ppv_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
-    let obj = shell_item_new_raw(mut state, move pidl, move win_path)
-    if obj == 0u64 { return E_OUTOFMEMORY }
-    let hr = shell_item_qi_impl(mut state, obj, riid_va, ppv_va)
-    let _ = shell_item_release_impl(mut state, obj)
-    hr
+    provide { win32_rt_base.GuestIo.Direct } {
+        create_shell_item_for_pidl_io(mut state, move pidl, move win_path, riid_va, ppv_va)
+    }
 }
 
 /// COM class factory entrypoint for `CLSID_ShellItem`. Returns `.None` for other CLSIDs.
@@ -633,7 +646,7 @@ pub fn shell_item_create_instance(
     iid: port_bytes.Guid,
     outer: u64,
     out_va: u64,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if clsid != CLSID_SHELL_ITEM { return .None }
     if outer != 0u64 {
         wr_null_ptr(out_va)
@@ -642,7 +655,7 @@ pub fn shell_item_create_instance(
     let scratch = alloc_internal(mut state, 16u64)
     if scratch == 0u64 { return .Some(E_OUTOFMEMORY) }
     let _ = wr_guid(scratch, iid)
-    let hr = create_shell_item_for_pidl(mut state, [], "", scratch, out_va)
+    let hr = create_shell_item_for_pidl_io(mut state, [], "", scratch, out_va)
     let _ = free_internal(mut state, scratch)
     .Some(hr)
 }
@@ -657,7 +670,7 @@ pub fn shell_create_item_from_parsing_name(
     _pbc: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     let _ = wr_u64(ppv_va, 0u64)
     if path_va == 0u64 { return E_INVALIDARG }
@@ -665,7 +678,7 @@ pub fn shell_create_item_from_parsing_name(
     let raw = utf16_units_to_str_lossy(read_u16_z_bounded(path_va, DEFAULT_MAX_STR_LEN))
     let (hr, win_path, pidl_bytes, _sf) = parse_display_name_str(raw, true)
     if hr < 0i32 { return hr }
-    create_shell_item_for_pidl(mut state, move pidl_bytes, move win_path, riid_va, ppv_va)
+    create_shell_item_for_pidl_io(mut state, move pidl_bytes, move win_path, riid_va, ppv_va)
 }
 
 pub fn shell_create_item_from_id_list(
@@ -673,14 +686,14 @@ pub fn shell_create_item_from_id_list(
     pidl_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     let _ = wr_u64(ppv_va, 0u64)
     if pidl_va == 0u64 { return E_INVALIDARG }
     if rd_guid(riid_va).is_none() { return E_POINTER }
     let .Some(bytes) = read_pidl_bytes(state, pidl_va) else { return E_INVALIDARG }
     let .Some(win_path) = decode_pidl_bytes_to_path(bytes) else { return E_INVALIDARG }
-    create_shell_item_for_pidl(mut state, move bytes, move win_path, riid_va, ppv_va)
+    create_shell_item_for_pidl_io(mut state, move bytes, move win_path, riid_va, ppv_va)
 }
 
 pub fn shell_get_known_folder_item(
@@ -690,7 +703,7 @@ pub fn shell_get_known_folder_item(
     tok: u64,
     iid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     let _ = wr_u64(out_va, 0u64)
     let scratch = alloc_internal(mut state, 8u64)
@@ -709,7 +722,7 @@ pub fn shell_get_item_from_object(
     obj: u64,
     iid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     let _ = wr_u64(out_va, 0u64)
     let scratch = alloc_internal(mut state, 8u64)
@@ -729,7 +742,7 @@ pub fn shell_create_shell_item(
     psf_parent: u64,
     pidl: u64,
     ppsi_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if ppsi_va == 0u64 { return E_POINTER }
     let _ = wr_u64(ppsi_va, 0u64)
     if pidl == 0u64 { return E_INVALIDARG }
@@ -769,7 +782,7 @@ pub fn shell_create_item_from_relative_name(
     pbc: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     let _ = wr_u64(ppv_va, 0u64)
     if psi_parent == 0u64 || name_va == 0u64 { return E_INVALIDARG }
@@ -803,7 +816,7 @@ pub fn shell_create_item_in_known_folder(
     item_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     let _ = wr_u64(ppv_va, 0u64)
     if kfid_va == 0u64 { return E_INVALIDARG }

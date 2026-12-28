@@ -72,7 +72,7 @@ priv fn validate_msgbox_style(u_type: u32) -> u32 {
     ERROR_SUCCESS
 }
 
-priv fn read_guest_wide_dlg(va: u64, max_units: u64) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+priv fn read_guest_wide_dlg(va: u64, max_units: u64) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if va <= 0xFFFFu64 { return .None }
     read_wide_checked(va, max_units, false)
 }
@@ -503,7 +503,7 @@ priv fn format_message_two_args(
     .Some(move out)
 }
 
-priv fn resolve_dialog_title(hwnd: u64) -> str needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+priv fn resolve_dialog_title(hwnd: u64) -> str needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if is_iexplore_process() {
         if load_ie_mui_string(IDS_IE_APP_TITLE, MAX_TITLE_RES_CCH) is .Some(u) {
             return units_to_str_lossy(u.view_of())
@@ -532,7 +532,7 @@ priv fn resolve_dialog_title(hwnd: u64) -> str needs { port_guest_mem.GuestMemSy
     title
 }
 
-priv fn release_preserve_err(mut state: ShdocvwCoreState, ptr: u64) needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+priv fn release_preserve_err(mut state: ShdocvwCoreState, ptr: u64) needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if ptr != 0u64 && com_method_target(state, ptr, 2u64).is_some() {
         let saved = get_last_error()
         com_call_release(mut state, ptr)
@@ -544,7 +544,7 @@ priv fn cleanup_msgbox_refs(
     mut state: ShdocvwCoreState,
     modeless_ptr: u64,
     psb_local: u64,
-) needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if modeless_ptr != 0u64 {
         let saved = get_last_error()
         if com_method_target(state, modeless_ptr, 9u64).is_some() {
@@ -555,7 +555,7 @@ priv fn cleanup_msgbox_refs(
     release_preserve_err(mut state, psb_local)
 }
 
-priv fn sb_get_window(mut state: ShdocvwCoreState, psb: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+priv fn sb_get_window(mut state: ShdocvwCoreState, psb: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if com_method_target(state, psb, 3u64).is_none() { return .None }
     let out_va = internal_alloc(mut state, 8u64, true)
     if out_va == 0u64 { return .None }
@@ -571,7 +571,7 @@ priv fn query_service_checked(
     obj_va: u64,
     sid: [u8; 16],
     iid: [u8; 16],
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if com_method_target(state, obj_va, 0u64).is_none() { return .None }
     let (hr_qi, p_sp) = com_call_qi_guid(mut state, obj_va, IID_ISERVICE_PROVIDER)
     if hr_qi < 0i32 || p_sp == 0u64 { return .None }
@@ -603,7 +603,7 @@ priv fn fn_sh_ie_error_msg_box(
     psz_url: u64,
     id_error: u32,
     u_type: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     let url_units: Vec<u16> = if psz_url == 0u64 {
         []
     } else {

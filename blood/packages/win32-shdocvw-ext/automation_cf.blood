@@ -16,10 +16,10 @@ priv const AUTO_REGCLS_MULTIPLEUSE: u32 = 1u32
 priv fn iecf_header_valid(
     state: ShdocvwExtState,
     base: u64,
-) -> Option<ComHeader1> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> Option<ComHeader1> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     if base < MIN_USER_ADDR { return .None }
     let .Some(hdr) = state.iecf_headers.get_cloned(base) else { return .None }
-    if hdr.refs == 0u32 || !ShdocvwExtHost.is_accessible(base, 8u64, false) { return .None }
+    if hdr.refs == 0u32 || !host_guest_accessible(base, 8u64, false) { return .None }
     if rd_u64_raw(base) != hdr.vtbl0 { return .None }
     .Some(hdr)
 }
@@ -27,7 +27,7 @@ priv fn iecf_header_valid(
 priv fn iecf_pin(
     mut state: ShdocvwExtState,
     base: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let .Some(hdr) = iecf_header_valid(state, base) else { return .None }
     let .Some(sd) = state.iecf_data.remove(hdr.id) else { return .None }
     let next = sd
@@ -39,7 +39,7 @@ priv fn iecf_pin(
 priv fn iecf_finalize_if_dead(
     mut state: ShdocvwExtState,
     id: u64,
-) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let .Some(sd) = state.iecf_data.remove(id) else { return }
     if !sd.com_alive && sd.pins == 0u32 {
         let held_id = sd.held_id
@@ -53,7 +53,7 @@ priv fn iecf_finalize_if_dead(
 priv fn iecf_unpin(
     mut state: ShdocvwExtState,
     id: u64,
-) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let .Some(sd) = state.iecf_data.remove(id) else { return }
     let next = sd
     if next.pins > 0u32 { next.pins = next.pins - 1u32 }
@@ -94,7 +94,7 @@ priv fn iecf_alloc(
     mut state: ShdocvwExtState,
     held_id: u64,
     owner_tid: u32,
-) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys } {
+) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if state.iecf_headers.len() >= MAX_LIVE_CLASS_FACTORIES { return .None }
     if !ensure_vtables(mut state) { return .None }
     let base = heap_alloc(mut state, 8u64)
@@ -117,7 +117,7 @@ priv fn iecf_com_qi(
     this_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let iid_opt = read_guid_checked(riid_va)
     if !write_u64_checked_auto(state, ppv_va, 0u64) { return E_POINTER }
     let .Some(hdr) = iecf_header_valid(state, this_va) else { return E_INVALIDARG }
@@ -138,7 +138,7 @@ priv fn iecf_com_qi(
 priv fn iecf_com_add_ref(
     mut state: ShdocvwExtState,
     this_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let .Some(hdr) = iecf_header_valid(state, this_va) else { return 0u32 }
     let next = hdr
     next.refs = wrap_add_u32(next.refs, 1u32)
@@ -149,7 +149,7 @@ priv fn iecf_com_add_ref(
 priv fn iecf_com_release(
     mut state: ShdocvwExtState,
     this_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let .Some(hdr) = iecf_header_valid(state, this_va) else { return 0u32 }
     if hdr.refs <= 1u32 {
         let _ = state.iecf_headers.remove(this_va)
@@ -176,7 +176,7 @@ priv fn iecf_com_create_instance(
     p_unk_outer: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let iid_opt = read_guid_checked(riid_va)
     if !write_u64_checked_auto(state, ppv_va, 0u64) { return E_POINTER }
     let .Some(cf_id) = iecf_pin(mut state, this_va) else { return E_INVALIDARG }
@@ -212,7 +212,7 @@ priv fn iecf_com_lock_server(
     mut state: ShdocvwExtState,
     this_va: u64,
     f_lock: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let .Some(cf_id) = iecf_pin(mut state, this_va) else { return E_INVALIDARG }
     if f_lock != WIN_FALSE { ShdocvwExtHost.lock_module() } else { ShdocvwExtHost.unlock_module() }
     iecf_unpin(mut state, cf_id)
@@ -224,7 +224,7 @@ pub fn dispatch_iecf_com_slot(
     mut state: ShdocvwExtState,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     match slot {
         0u32 => .Some(i32_to_rax(iecf_com_qi(mut state, a.rcx, a.rdx, a.r8)))
         1u32 => .Some(iecf_com_add_ref(mut state, a.rcx).to_u64())
@@ -239,7 +239,7 @@ pub fn dispatch_iecf_com_slot(
 pub fn ie_on_first_browser_creation(
     mut state: ShdocvwExtState,
     punk: u64,
-) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let tid = ShdocvwExtHost.current_tid()
     drain_deferred_dde_uninit(mut state, tid)
 
@@ -320,7 +320,7 @@ pub fn ie_on_first_browser_creation(
 /// `SHDOCVW.#194` (`-noname` `IECleanUpAutomationObject`).
 pub fn ie_clean_up_automation_object(
     mut state: ShdocvwExtState,
-) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let tid = ShdocvwExtHost.current_tid()
     drain_deferred_dde_uninit(mut state, tid)
 

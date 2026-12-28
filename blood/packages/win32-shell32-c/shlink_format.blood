@@ -119,7 +119,8 @@ pub fn clone_opt_bytes(o: Option<Vec<u8>>) -> Option<Vec<u8>> {
 }
 
 pub fn sl_snapshot_data_block(va: u64) -> Result<Vec<u8>, i32> needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     if va == 0u64 { return .Err(E_INVALIDARG) }
     if !readable(va, SL_DATABLOCK_HDR_SIZE, 1u64) { return .Err(E_POINTER) }
@@ -138,7 +139,8 @@ pub fn sl_snapshot_data_block(va: u64) -> Result<Vec<u8>, i32> needs {
 }
 
 pub fn sl_read_optional_wide(va: u64) -> Result<Option<str>, i32> needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     if va == 0u64 { return .Ok(.None) }
     let units = match checked_u16_units(va, SL_MAX_TEXT_CHARS) {
@@ -155,7 +157,8 @@ pub fn sl_read_optional_wide(va: u64) -> Result<Option<str>, i32> needs {
 }
 
 pub fn sl_read_optional_ansi(va: u64) -> Result<Option<str>, i32> needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     if va == 0u64 { return .Ok(.None) }
     let bytes = match checked_u8_units(va, SL_MAX_TEXT_CHARS) {
@@ -185,7 +188,8 @@ pub fn sl_read_optional_ansi(va: u64) -> Result<Option<str>, i32> needs {
 }
 
 pub fn sl_write_ansi_trunc(text: str, dst: u64, cap: u64) needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     let units = str_to_utf16_units(text)
     if Shell32CHost.wide_to_mb(units, 0u32) is .Ok(mb) {
@@ -200,7 +204,8 @@ pub fn sl_write_ansi_trunc(text: str, dst: u64, cap: u64) needs {
 }
 
 pub fn sl_copy_optional_out(val: Option<str>, wide: bool, dst: u64, cch: i32) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     if dst == 0u64 || cch <= 0i32 { return E_INVALIDARG }
     let cap = cch.cast_unsigned().to_u64()
@@ -362,7 +367,7 @@ priv fn stream_read_exact(
     got_va: u64,
     mut total_read: u64,
     want: u64,
-) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     let .Some(end_tot) = checked_add64(total_read, want) else { return .Err(STG_E_READFAULT) }
     if end_tot > SL_MAX_LINK_BYTES { return .Err(STG_E_READFAULT) }
     let out: Vec<u8> = Vec.with_capacity(want)
@@ -392,7 +397,7 @@ priv fn stream_try_read_u32(
     buf_va: u64,
     got_va: u64,
     mut total_read: u64,
-) -> Result<Option<u32>, i32> needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> Result<Option<u32>, i32> needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     let raw: [u8; 4] = [0u8; 4]
     let filled: u64 = 0u64
     while filled < 4u64 {
@@ -429,7 +434,7 @@ priv fn read_ms_shllink_stream_inner(
     stream_va: u64,
     buf_va: u64,
     got_va: u64,
-) -> Result<ShellLinkData, i32> needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> Result<ShellLinkData, i32> needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     let total: u64 = 0u64
     let hdr = match stream_read_exact(mut state, stream_va, buf_va, got_va, mut total, SL_HEADER_SIZE) {
         .Ok(b) => move b
@@ -534,7 +539,8 @@ priv fn read_ms_shllink_stream_inner(
 }
 
 pub fn read_ms_shllink_stream(mut state: Shell32CState, stream_va: u64) -> Result<ShellLinkData, i32> needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     let buf_va = internal_alloc(mut state, 0x4000u64)
     let got_va = internal_alloc(mut state, 4u64)
@@ -625,7 +631,8 @@ pub fn encode_ms_shllink(d: ShellLinkData) -> Result<Vec<u8>, i32> {
 }
 
 pub fn write_all_to_stream(mut state: Shell32CState, stream_va: u64, data: [u8]) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     if data.is_empty() { return S_OK }
     let buf_va = internal_alloc(mut state, min64(data.len(), 0x4000u64))
@@ -688,7 +695,7 @@ priv fn sl_face_vtbl(state: Shell32CState, face: u8) -> u64 {
     }
 }
 
-pub fn sl_create(mut state: Shell32CState) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+pub fn sl_create(mut state: Shell32CState) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !ensure_vtables(mut state) { return .Err(E_OUTOFMEMORY) }
     let base = internal_alloc(mut state, 40u64)
     if base == 0u64 { return .Err(E_OUTOFMEMORY) }
@@ -714,7 +721,8 @@ pub fn sl_create(mut state: Shell32CState) -> Result<u64, i32> needs { port_gues
 }
 
 pub fn sl_pin(mut state: Shell32CState, this: u64, face: u8) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if this == 0u64 { return .None }
     let off = sl_face_offset(face)
@@ -774,7 +782,7 @@ pub fn sl_qi(
     face: u8,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 || !writable(ppv_va, 1u64, 8u64) { return E_POINTER }
     let _ = wr_u64(ppv_va, 0u64)
     if riid_va == 0u64 || !readable(riid_va, 16u64, 1u64) { return E_POINTER }
@@ -819,7 +827,8 @@ pub fn sl_qi(
 }
 
 pub fn sl_add_ref(mut state: Shell32CState, this: u64, face: u8) -> u32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let .Some(base) = sl_pin(mut state, this, face) else { return 0u32 }
     let res = if state.shell_links.remove(base) is .Some(obj) {
@@ -837,7 +846,8 @@ pub fn sl_add_ref(mut state: Shell32CState, this: u64, face: u8) -> u32 needs {
 }
 
 pub fn sl_release(mut state: Shell32CState, this: u64, face: u8) -> u32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let .Some(base) = sl_pin(mut state, this, face) else { return 0u32 }
     let rem = if state.shell_links.remove(base) is .Some(obj) {
@@ -869,13 +879,13 @@ pub fn is_shell_link_class(clsid: [u8; 16]) -> bool {
 
 /// Creates a `CLSID_ShellLink` COM object supporting `IShellLinkW`, `IShellLinkA`,
 /// `IShellLinkDataList`, `IPersistStream`, and `IPersistFile`.
-pub fn create_shell_link_instance(
+pub fn create_shell_link_instance_io(
     mut state: Shell32CState,
     clsid: [u8; 16],
     iid: [u8; 16],
     outer: u64,
     out_va: u64,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     if !guid_eq(clsid, CLSID_SHELL_LINK) { return .None }
     if out_va == 0u64 || !writable(out_va, 1u64, 8u64) { return .Some(E_POINTER) }
     let _ = wr_u64(out_va, 0u64)
@@ -893,4 +903,17 @@ pub fn create_shell_link_instance(
     internal_free(mut state, iid_va)
     let _ = sl_release(mut state, base, SL_FACE_LINK_W)
     .Some(hr)
+}
+
+/// Legacy wrapper delegating to `create_shell_link_instance_io` under `win32_rt_base.GuestIo.Direct`.
+pub fn create_shell_link_instance(
+    mut state: Shell32CState,
+    clsid: [u8; 16],
+    iid: [u8; 16],
+    outer: u64,
+    out_va: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        create_shell_link_instance_io(mut state, clsid, iid, outer, out_va)
+    }
 }

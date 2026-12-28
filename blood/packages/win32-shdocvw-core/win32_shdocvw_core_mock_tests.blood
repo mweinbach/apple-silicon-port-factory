@@ -88,24 +88,24 @@ priv const M_DESK_VA: u64 = 0x090u64
 priv const M_LAST_PATH: u64 = 0x100u64
 priv const M_LAST_BODY: u64 = 0x200u64
 
-priv fn m_inc(page: u64, off: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn m_inc(page: u64, off: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let cur = rd_u32(page + off) ?? 0u32
     let _ = wr_u32(page + off, cur + 1u32)
 }
 
-priv fn m_flag(page: u64, bit: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn m_flag(page: u64, bit: u32) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let f = rd_u32(page + M_FLAGS) ?? 0u32
     (f & (1u32 << bit)) != 0u32
 }
 
-priv fn m_set_flag(page: u64, bit: u32, on: bool) needs { port_guest_mem.GuestMemSys } {
+priv fn m_set_flag(page: u64, bit: u32, on: bool) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let f = rd_u32(page + M_FLAGS) ?? 0u32
     let mask = 1u32 << bit
     let nf = if on { f | mask } else { f & (mask ^ 0xFFFF_FFFFu32) }
     let _ = wr_u32(page + M_FLAGS, nf)
 }
 
-priv fn m_bump(page: u64, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn m_bump(page: u64, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let need = if bytes == 0u64 { 8u64 } else { ((bytes + 7u64) / 8u64) * 8u64 }
     let cur = rd_u64(page + M_CUR) ?? 0x1000u64
     let start = if cur < 0x1000u64 { 0x1000u64 } else { cur }
@@ -129,7 +129,7 @@ priv fn m_asz_rv(s: str) -> HostRegValue {
     HostRegValue { status: ERROR_SUCCESS, reg_type: REG_SZ, data: str_to_ansi_z(s) }
 }
 
-priv layer MockShdocvwHost(page: u64): ShdocvwCoreHost needs { port_guest_mem.GuestMemSys } {
+priv layer MockShdocvwHost(page: u64): ShdocvwCoreHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn is_accessible(va: u64, bytes: u64, _write: bool) -> bool {
         if bytes == 0u64 { return true }
         va >= 0x1000u64 && checked_add64(va, bytes).is_some()
@@ -642,7 +642,7 @@ priv layer MockShdocvwHost(page: u64): ShdocvwCoreHost needs { port_guest_mem.Gu
 }
 
 test "mock: URLQualify, InternetShortcut dual A/W COM, TaskbarList, RegistryPropertyBag" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let page = t_alloc(M_SIZE)
         defer t_free(page, M_SIZE)
         provide { MockShdocvwHost(page) } {
@@ -708,7 +708,7 @@ test "mock: URLQualify, InternetShortcut dual A/W COM, TaskbarList, RegistryProp
 }
 
 test "mock: restrictions, webview, url_sub, and search94" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let page = t_alloc(M_SIZE)
         defer t_free(page, M_SIZE)
         provide { MockShdocvwHost(page) } {
@@ -803,7 +803,7 @@ test "mock: restrictions, webview, url_sub, and search94" {
 }
 
 test "mock: shortcuts53, folder438, desktop325, dialog290, assoc450, ie107" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let page = t_alloc(M_SIZE)
         defer t_free(page, M_SIZE)
         provide { MockShdocvwHost(page) } {

@@ -135,7 +135,7 @@ pub fn shell_object_properties(
     kind: u32,
     obj_va: u64,
     page_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if !valid_shell_owner(owner) { return FALSE_I32 }
     if kind != 1u32 && kind != 2u32 && kind != 4u32 { return fail_bool(ERROR_INVALID_PARAMETER) }
     let (name, nc) = read_text(obj_va, true, MAX_PATH_CHARS)
@@ -177,7 +177,7 @@ pub fn shell_multi_file_properties(
     mut state: Shell32CoreState,
     object: u64,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if flags != 0u32 { return E_INVALIDARG }
     let (hr, names) = selected_paths_from_data_object(mut state, object, 4096u64)
     if hr < 0i32 { return hr }
@@ -251,7 +251,7 @@ pub fn shell_create_links(
     object: u64,
     flags: u32,
     result_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if !valid_shell_owner(owner) { return hresult_from_win32(last_error()) }
     if (flags & (0xFFFF_FFFFu32 ^ (SHCL_PREFIX | SHCL_DESKTOP))) != 0u32 { return E_INVALIDARG }
     if result_va != 0u64 && !writable(result_va, 8u64) { return E_POINTER }
@@ -473,7 +473,7 @@ pub fn browse_invoke_cb(cb: u64, param: u64, closed: bool, hwnd: u64, msg: u32, 
     }
 }
 
-pub fn browse_show(mut state: Shell32CoreState, token: i64, hwnd: u64, move sel_opt: Option<BrowseSelection>, notify: bool) needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn browse_show(mut state: Shell32CoreState, token: i64, hwnd: u64, move sel_opt: Option<BrowseSelection>, notify: bool) needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     let idx = std.u64.MAX
     for i in 0u64..state.dialogs.len() {
         if state.dialogs[i].token == token {
@@ -620,7 +620,7 @@ pub fn shell_dialog_proc(
     msg: u32,
     wp: u64,
     lp: u64,
-) -> i64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     let idx = std.u64.MAX
     if msg == WM_INITDIALOG {
         let tok = lp.cast_signed()
@@ -854,7 +854,7 @@ pub fn shell_browse_for_folder_impl(
     mut state: Shell32CoreState,
     info_va: u64,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     let field_56 = checked_add64(info_va, 56u64) ?? 0u64
     if !readable(info_va, 64u64) || !writable(field_56, 4u64) {
         set_last_error(ERROR_INVALID_PARAMETER)
@@ -988,7 +988,7 @@ pub fn shell_browse_for_folder_impl(
 // SHFindFiles@90, SHFindComputer@91, SHFind_InitMenuPopup@149 & IContextMenu
 // ---------------------------------------------------------------------------
 
-pub fn open_search_dialog(mut state: Shell32CoreState, owner: u64, dir: str) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn open_search_dialog(mut state: Shell32CoreState, owner: u64, dir: str) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if !valid_shell_owner(owner) { return FALSE_I32 }
     let layout = dialog_layout_new("Find Files", 328u16, 236u16)
     dialog_layout_ctrl(mut layout, 0x82u16, 90i32, 0u32, 10u16, 11u16, 46u16, 15u16, "Folder")
@@ -1028,7 +1028,7 @@ pub fn open_search_dialog(mut state: Shell32CoreState, owner: u64, dir: str) -> 
     bool_to_i32(shown)
 }
 
-pub fn shell_find_files(mut state: Shell32CoreState, folder_va: u64, saved_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn shell_find_files(mut state: Shell32CoreState, folder_va: u64, saved_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if saved_va != 0u64 { return fail_bool(ERROR_NOT_SUPPORTED) }
     let dir = if folder_va == 0u64 {
         Shell32CoreHost.cwd_win()
@@ -1046,7 +1046,7 @@ pub fn shell_find_files(mut state: Shell32CoreState, folder_va: u64, saved_va: u
     open_search_dialog(mut state, 0u64, dir)
 }
 
-pub fn shell_find_computer(mut state: Shell32CoreState, _folder: u64, _saved: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn shell_find_computer(mut state: Shell32CoreState, _folder: u64, _saved: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if state.find_computer_depth >= 8u32 { return FALSE_I32 }
     state.find_computer_depth += 1u32
     let params_str = "{996E1EB1-B524-11d1-9120-00A0C98BA67D}"
@@ -1082,7 +1082,7 @@ pub fn shell_find_computer(mut state: Shell32CoreState, _folder: u64, _saved: u6
     bool_to_i32(ok)
 }
 
-pub fn search_menu_qi(mut state: Shell32CoreState, iface: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn search_menu_qi(mut state: Shell32CoreState, iface: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if !writable(ppv_va, 8u64) || !readable(riid_va, 16u64) { return E_POINTER }
     let _ = wr_u64(ppv_va, 0u64)
     let .Some(iid) = rd_guid(riid_va) else { return E_POINTER }
@@ -1129,7 +1129,7 @@ pub fn search_menu_query_ctx(hmenu: u64, index: u32, first: u32, last: u32, flag
     1i32
 }
 
-pub fn search_menu_invoke(mut state: Shell32CoreState, iface: u64, info_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn search_menu_invoke(mut state: Shell32CoreState, iface: u64, info_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if !readable(info_va, 4u64) { return E_INVALIDARG }
     let size = (rd_u32(info_va) ?? 0u32).to_u64()
     let check = if size < 104u64 { size } else { 104u64 }
@@ -1155,7 +1155,7 @@ pub fn search_menu_invoke(mut state: Shell32CoreState, iface: u64, info_va: u64)
     }
 }
 
-pub fn search_menu_get_cmd_str(id: u64, flags: u32, _res: u64, out_va: u64, cap: u32) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn search_menu_get_cmd_str(id: u64, flags: u32, _res: u64, out_va: u64, cap: u32) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if flags == 2u32 || flags == 6u32 {
         return if id == 0u64 { S_OK } else { S_FALSE }
     }
@@ -1177,7 +1177,7 @@ pub fn shell_find_init_menu_popup(
     owner: u64,
     first: u32,
     last: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if !valid_shell_owner(owner) { return 0u64 }
     let count = Shell32CoreHost.get_menu_item_count(hmenu)
     if count < 0i32 || search_menu_query_ctx(hmenu, count.cast_unsigned(), first, last, 0u32) != 1i32 {

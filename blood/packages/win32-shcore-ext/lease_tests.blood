@@ -65,7 +65,7 @@ priv const RS_FN_CHANGED: u64 = 0x3100_0030u64
 
 // Mock sink layout (40 bytes): +0 vtbl, +8 refs, +12 calls, +16 last_scale,
 // +20 revoke_dev, +24 revoke_cookie, +28 revoke_hr, +32 reenter_scale, +36 busy_hits.
-priv fn rs_init_sink(obj: u64, vtbl: u64, rev_dev: i32) needs { port_guest_mem.GuestMemSys } {
+priv fn rs_init_sink(obj: u64, vtbl: u64, rev_dev: i32) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     wr_u64(obj, vtbl)
     wr_u32(obj + 8u64, 1u32)
     wr_u32(obj + 12u64, 0u32)
@@ -78,7 +78,7 @@ priv fn rs_init_sink(obj: u64, vtbl: u64, rev_dev: i32) needs { port_guest_mem.G
 }
 
 priv fn rs_dispatch_reentrant(va: u64, a: Win64Args) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, ShcoreExtStateLease
+    port_guest_mem.GuestMemSys, ShcoreExtStateLease, win32_rt_base.GuestIo
 } {
     provide { ReentrantScaleHost } {
         match try_dispatch_unlocked(va, a) {
@@ -88,7 +88,7 @@ priv fn rs_dispatch_reentrant(va: u64, a: Win64Args) -> Option<u64> needs {
     }
 }
 
-priv layer ReentrantScaleHost: ShcoreExtHost needs { port_guest_mem.GuestMemSys, ShcoreExtStateLease } {
+priv layer ReentrantScaleHost: ShcoreExtHost needs { port_guest_mem.GuestMemSys, ShcoreExtStateLease, win32_rt_base.GuestIo } {
     fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
     fn heap_alloc_size(_addr: u64) -> Option<u64> { .None }
     fn output_span_still_valid(addr: u64, len: u64, _token: u64) -> bool { is_valid_guest_span(addr, len) }
@@ -238,7 +238,7 @@ priv layer ReentrantScaleHost: ShcoreExtHost needs { port_guest_mem.GuestMemSys,
 }
 
 test "shcore_ext_scale_sink_reentrant_self_revoke_cross_revoke_and_supersede" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = (try ShcoreExtState.new()) else { assert false; return }
         let mem = state_heap_alloc(mut st, 1024u64, true)
         assert mem != 0u64

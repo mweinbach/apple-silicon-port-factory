@@ -133,7 +133,7 @@ pub fn is_rel_win_path(s: str) -> bool {
     !(s.len() >= 2u64 && is_ascii_alpha(s.byte(0)) && s.byte(1) == 0x3Au8)
 }
 
-pub fn qualify_into_str(src: str, dst_va: u64, ext_mask_opt: Option<u32>) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn qualify_into_str(src: str, dst_va: u64, ext_mask_opt: Option<u32>) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if src.is_empty() { return FALSE_I32 }
     let full = absolute_win_path(src)
     if win32_rt_base.utf16_code_unit_len(full) >= MAX_PATH_CHARS {
@@ -156,7 +156,7 @@ pub fn qualify_into_str(src: str, dst_va: u64, ext_mask_opt: Option<u32>) -> i32
     TRUE_I32
 }
 
-pub fn shell_path_qualify(path_va: u64) needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn shell_path_qualify(path_va: u64) needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     let (name, code) = path_w(path_va)
     if code != ERROR_SUCCESS {
         set_last_error(code)
@@ -194,7 +194,7 @@ pub fn path_resolve_str(name: str, extra_dirs: [str], flags: u32) -> (bool, str)
     (found, full)
 }
 
-pub fn shell_path_resolve(path_va: u64, dirs_va: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn shell_path_resolve(path_va: u64, dirs_va: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     let (name, code) = path_w(path_va)
     if code != ERROR_SUCCESS { return fail_bool(code) }
     let extra: Vec<str> = []
@@ -223,7 +223,7 @@ pub fn shell_path_resolve(path_va: u64, dirs_va: u64, flags: u32) -> i32 needs {
     qualify_into_str(cand, path_va, if !file_spec && verify { .Some(which) } else { .None })
 }
 
-pub fn shell_path_get_short_path(path_va: u64) needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn shell_path_get_short_path(path_va: u64) needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     let (name, code) = path_w(path_va)
     if code != ERROR_SUCCESS {
         set_last_error(code)
@@ -244,7 +244,7 @@ pub fn needs_escape_quotes(c: u16) -> bool {
     c == 0x20u16 || c == 0x22u16 || c == 0x2Cu16 || c == 0x3Bu16 || c == 0x5Eu16
 }
 
-pub fn shell_check_escapes_w(text_va: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn shell_check_escapes_w(text_va: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     let (units, code) = checked_units_u16(text_va, cap.to_u64())
     if code != ERROR_SUCCESS { return 0u32 }
     let len = units.len()
@@ -264,7 +264,7 @@ pub fn shell_check_escapes_w(text_va: u64, cap: u32) -> u32 needs { port_guest_m
     low_u32(len)
 }
 
-pub fn shell_check_escapes_a(text_va: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn shell_check_escapes_a(text_va: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     let (bytes, code) = checked_units_u8(text_va, cap.to_u64())
     if code != ERROR_SUCCESS { return 0u32 }
     let len = bytes.len()
@@ -340,7 +340,7 @@ pub fn mapped_drive_path_for_unc(unc: str) -> Option<str> needs { Shell32CoreHos
     .None
 }
 
-pub fn shell_validate_unc(_owner: u64, path_va: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn shell_validate_unc(_owner: u64, path_va: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     let valid = VALIDATEUNC_CONNECT | VALIDATEUNC_NOUI | VALIDATEUNC_PRINT | VALIDATEUNC_PERSIST
     if (flags & (0xFFFF_FFFFu32 ^ valid)) != 0u32 { return fail_bool(ERROR_INVALID_FLAGS) }
     if (flags & (VALIDATEUNC_PRINT | VALIDATEUNC_PERSIST)) != 0u32 { return fail_bool(ERROR_NOT_SUPPORTED) }
@@ -367,7 +367,7 @@ pub fn shell_validate_unc(_owner: u64, path_va: u64, flags: u32) -> i32 needs { 
     TRUE_I32
 }
 
-pub fn she_change_dir_impl(path_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn she_change_dir_impl(path_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     let (dir, code) = if wide { path_w(path_va) } else { path_a(path_va) }
     if code != ERROR_SUCCESS {
         set_last_error(code)
@@ -382,7 +382,7 @@ pub fn she_change_dir_impl(path_va: u64, wide: bool) -> u32 needs { port_guest_m
     rc
 }
 
-pub fn she_get_dir_impl(drive: u32, buf_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn she_get_dir_impl(drive: u32, buf_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if buf_va == 0u64 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return ERROR_INVALID_PARAMETER
@@ -401,7 +401,7 @@ pub fn she_get_dir_impl(drive: u32, buf_va: u64, wide: bool) -> u32 needs { port
     wc
 }
 
-pub fn win32_file_op_impl(path_va: u64, kind: u32, security_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn win32_file_op_impl(path_va: u64, kind: u32, security_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     // kind: 0 = CreateDirectory, 1 = RemoveDirectory, 2 = DeleteFile
     let (raw, code) = path_w(path_va)
     if code != ERROR_SUCCESS { return fail_bool(code) }
@@ -449,7 +449,7 @@ pub fn win32_file_op_impl(path_va: u64, kind: u32, security_va: u64) -> i32 need
     TRUE_I32
 }
 
-pub fn shell_path_prepare_for_write_impl(path_va: u64, flags: u32, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn shell_path_prepare_for_write_impl(path_va: u64, flags: u32, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     let (raw, code) = if wide { path_w(path_va) } else { path_a(path_va) }
     if code != ERROR_SUCCESS { return hresult_from_win32(code) }
     let dir = raw.replace("/", "\\")
@@ -522,7 +522,7 @@ pub fn compute_new_link_name(
     target_pidl_va: u64,
     dir: str,
     flags: u32,
-) -> (str, bool, u32) needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> (str, bool, u32) needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     let valid = SHGNLI_PIDL | SHGNLI_PREFIXNAME | SHGNLI_NOUNIQUE | SHGNLI_NOLNK | SHGNLI_NOLOCNAME | SHGNLI_USEURLEXT
     if (flags & (0xFFFF_FFFFu32 ^ valid)) != 0u32 { return ("", false, ERROR_INVALID_FLAGS) }
     let source = if target_is_pidl {
@@ -598,7 +598,7 @@ pub fn shell_get_new_link_info_impl(
     must_copy_va: u64,
     flags: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if must_copy_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     if !writable(must_copy_va, 4u64) { return fail_bool(ERROR_NOACCESS) }
     let _ = wr_i32(must_copy_va, FALSE_I32)
@@ -748,7 +748,7 @@ pub fn shell_evaluate_system_command_template(
     app_va: u64,
     cmdline_va: u64,
     params_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     let (units, tcode) = checked_units_u16(template_va, COMMAND_LIMIT)
     let outs: [u64; 3] = [app_va, cmdline_va, params_va]
     for i in 0u64..3u64 {
@@ -885,7 +885,7 @@ pub fn find_executable_str(raw_name: str, directory: str) -> (str, u64) needs { 
     if hr >= 0i32 { (img, 0u64) } else { ("", SE_ERR_NOASSOC) }
 }
 
-pub fn shell_find_executable_impl(file_va: u64, dir_va: u64, res_va: u64, wide: bool) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn shell_find_executable_impl(file_va: u64, dir_va: u64, res_va: u64, wide: bool) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if !writable(res_va, if wide { 2u64 } else { 1u64 }) { return SE_ERR_FNF }
     let (name, fc) = if wide { path_w(file_va) } else { path_a(file_va) }
     let (dir, dc) = if dir_va == 0u64 {
@@ -903,7 +903,7 @@ pub fn shell_find_executable_impl(file_va: u64, dir_va: u64, res_va: u64, wide: 
     if write_path_checked(found, res_va, MAX_PATH_CHARS, wide) == ERROR_SUCCESS { 33u64 } else { SE_ERR_PNF }
 }
 
-pub fn shell_parse_field(src_va: u64, field: u32, dst_va: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn shell_parse_field(src_va: u64, field: u32, dst_va: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     let limit = 4096u64
     if src_va == 0u64 || dst_va == 0u64 || cap == 0u32 { return 0u32 }
     let (line, code) = checked_units_u16(src_va, limit)
@@ -979,7 +979,7 @@ pub fn ppc_command_path(raw: str, flags: u32) -> Option<str> needs { Shell32Core
     .Some(p)
 }
 
-pub fn shell_path_process_command(src_va: u64, dst_va: u64, cap: i32, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn shell_path_process_command(src_va: u64, dst_va: u64, cap: i32, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if src_va == 0u64 || cap < 0i32 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return -1i32

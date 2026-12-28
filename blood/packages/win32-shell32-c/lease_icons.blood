@@ -4,7 +4,8 @@
 namespace win32_shell32_c
 
 priv fn s32c_item_icon_request_u(folder_va: u64, pidl_va: u64) -> Result<ItemIconReq, i32> needs {
-    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease,
+    win32_rt_base.GuestIo
 } {
     if s32c_com_read_method_u(folder_va, 10u64).is_none() { return .Err(E_POINTER) }
     let .Some(bytes) = read_pidl_checked(pidl_va, 0x10_0000u64) else { return .Err(E_INVALIDARG) }
@@ -53,7 +54,8 @@ priv fn s32c_item_icon_request_u(folder_va: u64, pidl_va: u64) -> Result<ItemIco
 }
 
 priv fn s32c_hloc_get_u(obj_va: u64, wide: bool, request: u32) -> Result<Option<HandlerLoc>, i32> needs {
-    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease,
+    win32_rt_base.GuestIo
 } {
     if s32c_com_read_method_u(obj_va, 3u64).is_none() { return .Err(E_NOINTERFACE) }
     let pbuf = s32c_alloc_u(MAX_PATH_CHARS * 2u64)
@@ -88,7 +90,8 @@ priv fn s32c_hloc_get_u(obj_va: u64, wide: bool, request: u32) -> Result<Option<
 priv fn s32c_hloc_draw_u(
     handles: [u64; 5], loc: HandlerLoc, extractor: u64, shortcut: bool, epoch: u64,
 ) -> Result<Option<[u64; 5]>, i32> needs {
-    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(sizes) = images_dimensions(handles) else { return .Err(E_FAIL) }
     let icons: [u64; 5] = [0u64; 5]
@@ -157,7 +160,8 @@ priv fn s32c_hloc_draw_u(
 priv fn s32c_handlers_item_index_u(
     pidl: [u8], extractor: u64, wide: bool, item_shortcut: bool, request_in: u32,
 ) -> Result<i32, i32> needs {
-    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease,
+    win32_rt_base.GuestIo
 } {
     let shortcut = item_shortcut || (request_in & GIL_FORSHORTCUT) != 0u32
     let request = request_in | (if shortcut { GIL_FORSHORTCUT } else { 0u32 })
@@ -220,7 +224,8 @@ priv fn s32c_handlers_item_index_u(
 priv fn s32c_item_icon_indices_u(
     pidl: [u8], extractor: u64, wide: bool, shortcut: bool, flags: u32, separate: bool,
 ) -> Result<(i32, i32), i32> needs {
-    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease,
+    win32_rt_base.GuestIo
 } {
     if separate {
         let normal = match s32c_handlers_item_index_u(pidl, extractor, wide, shortcut, flags & (GIL_OPENICON ^ 0xFFFF_FFFFu32)) {
@@ -241,7 +246,8 @@ priv fn s32c_item_icon_indices_u(
 }
 
 priv fn s32c_map_pidl_u(folder_va: u64, pidl_va: u64, large_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease,
+    win32_rt_base.GuestIo
 } {
     if !optional_icon_out(large_va, 4u64) { return -1i32 }
     let idx = match s32c_item_icon_request_u(folder_va, pidl_va) {
@@ -259,7 +265,8 @@ priv fn s32c_map_pidl_u(folder_va: u64, pidl_va: u64, large_va: u64) -> i32 need
 }
 
 priv fn s32c_task_release_u(this: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Shell32CStateLease.take() else { return 0u32 }
     let .Some(t) = st.icon_tasks.remove(this) else {
@@ -281,7 +288,8 @@ priv fn s32c_task_release_u(this: u64) -> u32 needs {
 }
 
 priv fn s32c_task_execute_u(this: u64, resume: bool) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease,
+    win32_rt_base.GuestIo
 } {
     if this == 0u64 { return E_POINTER }
     let tid = Shell32CHost.current_tid()
@@ -383,7 +391,7 @@ priv fn s32c_task_execute_u(this: u64, resume: bool) -> i32 needs {
 priv fn s32c_map_idlist_async_u(
     scheduler_va: u64, folder_va: u64, pidl_va: u64, flags: u32,
     callback: u64, data: u64, hint: u64, index_va: u64, selected_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease, win32_rt_base.GuestIo } {
     if !icon_accessible(index_va, 1u64, 4u64, true) || !optional_icon_out(selected_va, 4u64) {
         return E_POINTER
     }
@@ -480,7 +488,8 @@ priv fn s32c_map_idlist_async_u(
 }
 
 priv fn s32c_alloc_wide_u(s: str) -> u64 needs {
-    port_guest_mem.GuestMemSys, Shell32CStateLease
+    port_guest_mem.GuestMemSys, Shell32CStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Shell32CStateLease.take() else { return 0u64 }
     let p = alloc_scratch_wide(mut st, s)
@@ -503,7 +512,8 @@ priv fn s32c_hloc_materialize_u(
     shortcut: bool,
     epoch: u64,
 ) -> Result<Option<(i32, ImageEntry)>, i32> needs {
-    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease,
+    win32_rt_base.GuestIo
 } {
     if hloc_check_indexable(loc.flags) is .Err(hr) { return .Err(hr) }
     let opaque = (loc.flags & GIL_NOTFILENAME) != 0u32
@@ -563,7 +573,8 @@ priv fn s32c_handler_activate_u(
     cls: [u8; 16],
     path: str,
 ) -> Result<(u64, bool), i32> needs {
-    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease,
+    win32_rt_base.GuestIo
 } {
     let init_obj: u64 = 0u64
     let init_iid = IID_IPERSIST_FILE
@@ -734,7 +745,8 @@ priv fn s32c_handlers_select_file_u(
     shortcut: bool,
     sys_shell_dll: str,
 ) -> Option<HandlerSelection> needs {
-    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease,
+    win32_rt_base.GuestIo
 } {
     let tid = Shell32CHost.current_tid()
     let opened = (flags & SHGFI_OPENICON) != 0u32
@@ -830,7 +842,8 @@ priv fn s32c_handlers_select_file_u(
 }
 
 priv fn s32c_overlay_membership_u(path: str, attrs: u32) -> Option<(u64, i32, i32)> needs {
-    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease,
+    win32_rt_base.GuestIo
 } {
     let tid = Shell32CHost.current_tid()
     let entered = if Shell32CStateLease.take() is .Some(st) {
@@ -887,7 +900,7 @@ priv fn s32c_overlay_membership_u(path: str, attrs: u32) -> Option<(u64, i32, i3
 
 /// Unlocked `SHGetFileInfo{A,W}` icon query backing gated host calls from
 /// `port-runner` (releases `Shell32CStateLease` across COM icon/overlay calls).
-pub fn file_info_icons_u(
+pub fn file_info_icons_u_io(
     path: str,
     win_attrs: u32,
     flags: u32,
@@ -896,7 +909,8 @@ pub fn file_info_icons_u(
     wide: bool,
     sys_shell_dll: str,
 ) -> Shell32CUnlockedResult needs {
-    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(probe) = Shell32CStateLease.take() else { return .StateUnavailable }
     let dead = probe.destroyed
@@ -1012,12 +1026,30 @@ pub fn file_info_icons_u(
     .Handled(ret)
 }
 
+/// Legacy wrapper delegating to `file_info_icons_u_io` under `win32_rt_base.GuestIo.Direct`.
+pub fn file_info_icons_u(
+    path: str,
+    win_attrs: u32,
+    flags: u32,
+    info_va: u64,
+    size: u32,
+    wide: bool,
+    sys_shell_dll: str,
+) -> Shell32CUnlockedResult needs {
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        file_info_icons_u_io(path, win_attrs, flags, info_va, size, wide, sys_shell_dll)
+    }
+}
+
 priv fn s32c_handlers_refresh_u(
     handles: [u64; 5],
     original: ImageEntry,
     epoch: u64,
 ) -> Option<[u64; 5]> needs {
-    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease,
+    win32_rt_base.GuestIo
 } {
     let cls: [u8; 16] = GUID_ZERO
     let file = ""
@@ -1080,7 +1112,8 @@ priv fn s32c_images_refresh_slot_u(
     flags: u32,
     index: i32,
 ) -> Option<i32> needs {
-    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease,
+    win32_rt_base.GuestIo
 } {
     if index < 0i32 { return .None }
     let slot = index.to_u64()
@@ -1122,7 +1155,8 @@ priv fn s32c_images_refresh_slot_u(
 }
 
 priv fn s32c_sh_handle_update_image_u(pidl_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease,
+    win32_rt_base.GuestIo
 } {
     if !icon_accessible(pidl_va, 1u64, 2u64, false) { return -1i32 }
     let sz = (rd_u16(pidl_va) ?? 0u16).to_u64()
@@ -1175,7 +1209,7 @@ priv fn s32c_sh_handle_update_image_u(pidl_va: u64) -> i32 needs {
 
 /// Unlocked `IExtractIcon{W,A}::GetIconLocation` for `SHCreateFileExtractIconW`,
 /// honoring the guest's `GetSystemDirectoryW` spelling on shell fallback paths.
-pub fn file_ext_get_location_u(
+pub fn file_ext_get_location_u_io(
     wide: bool,
     this: u64,
     a1: u64,
@@ -1185,7 +1219,8 @@ pub fn file_ext_get_location_u(
     a5: u64,
     sys_shell_dll: str,
 ) -> Shell32CUnlockedResult needs {
-    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease,
+    win32_rt_base.GuestIo
 } {
     let off = if wide { 0u64 } else { 8u64 }
     let .Some(base) = def_owner(this, off) else { return .Handled(i32_to_u64(E_POINTER)) }
@@ -1224,4 +1259,22 @@ pub fn file_ext_get_location_u(
     let _ = wr_i32(a4, id)
     if a5 != 0u64 { let _ = wr_u32(a5, if custom_folder { GIL_PERINSTANCE } else { 0u32 }) }
     .Handled(i32_to_u64(S_OK))
+}
+
+/// Legacy wrapper delegating to `file_ext_get_location_u_io` under `win32_rt_base.GuestIo.Direct`.
+pub fn file_ext_get_location_u(
+    wide: bool,
+    this: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    sys_shell_dll: str,
+) -> Shell32CUnlockedResult needs {
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        file_ext_get_location_u_io(wide, this, a1, a2, a3, a4, a5, sys_shell_dll)
+    }
 }

@@ -8,7 +8,7 @@
 /// Shell display formatting and HLS/RGB color conversion exports (10 exports).
 namespace win32_shlwapi_b
 
-priv fn write_ascii_out_a(text: str, dst: u64, cap: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn write_ascii_out_a(text: str, dst: u64, cap: u32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if dst == 0u64 || cap == 0u32 { return 0u64 }
     let max_n = cap.to_u64() - 1u64
     let len = if text.len() < max_n { text.len() } else { max_n }
@@ -19,7 +19,7 @@ priv fn write_ascii_out_a(text: str, dst: u64, cap: u32) -> u64 needs { port_gue
     len
 }
 
-priv fn write_ascii_out_w(text: str, dst: u64, cap: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn write_ascii_out_w(text: str, dst: u64, cap: u32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if dst == 0u64 || cap == 0u32 { return 0u64 }
     let max_n = cap.to_u64() - 1u64
     let len = if text.len() < max_n { text.len() } else { max_n }
@@ -54,13 +54,13 @@ priv fn format_interval(ms: u32, digits: i32) -> str {
     text
 }
 
-priv fn fn_str_from_time_interval_w(dst: u64, cap: u32, ms: u32, digits: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn fn_str_from_time_interval_w(dst: u64, cap: u32, ms: u32, digits: i32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let text = format_interval(ms, digits)
     if cap == 0u32 { return (text.len() + 1u64).to_i32() }
     write_ascii_out_w(text, dst, cap).to_i32()
 }
 
-priv fn fn_str_from_time_interval_a(dst: u64, cap: u32, ms: u32, digits: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn fn_str_from_time_interval_a(dst: u64, cap: u32, ms: u32, digits: i32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let text = format_interval(ms, digits)
     if cap == 0u32 { return (text.len() + 1u64).to_i32() }
     write_ascii_out_a(text, dst, cap).to_i32()
@@ -98,7 +98,7 @@ priv fn format_kilobytes(bytes: i64) -> str {
     text
 }
 
-priv fn fn_str_format_kb_size_w(bytes: i64, dst: u64, cap: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn fn_str_format_kb_size_w(bytes: i64, dst: u64, cap: u32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let text = format_kilobytes(bytes)
     let cap64 = cap.to_u64()
     if dst == 0u64 || text.len() >= cap64 { return 0u64 }
@@ -111,7 +111,7 @@ priv fn fn_str_format_kb_size_w(bytes: i64, dst: u64, cap: u32) -> u64 needs { p
     dst
 }
 
-priv fn fn_str_format_kb_size_a(bytes: i64, dst: u64, cap: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn fn_str_format_kb_size_a(bytes: i64, dst: u64, cap: u32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let text = format_kilobytes(bytes)
     text.push(" KB")
     if dst == 0u64 || text.len() >= cap.to_u64() { return 0u64 }
@@ -172,7 +172,7 @@ priv fn format_byte_size_parts(bytes: i64, flags: u32) -> (i32, Option<(str, str
     (E_FAIL, .None)
 }
 
-priv fn fn_str_format_byte_size_ex(bytes: i64, flags: u32, dst: u64, cap: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn fn_str_format_byte_size_ex(bytes: i64, flags: u32, dst: u64, cap: u32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if dst == 0u64 || cap == 0u32 { return E_INVALIDARG }
     let (hr, pair_opt) = format_byte_size_parts(bytes, flags)
     if hr < 0i32 { return hr }
@@ -185,14 +185,14 @@ priv fn fn_str_format_byte_size_ex(bytes: i64, flags: u32, dst: u64, cap: u32) -
     S_OK
 }
 
-priv fn fn_str_format_byte_size_w(bytes: i64, dst: u64, cap: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn fn_str_format_byte_size_w(bytes: i64, dst: u64, cap: u32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if cap != 0u32 && fn_str_format_byte_size_ex(bytes, 2u32, dst, cap) < 0i32 {
         return 0u64
     }
     dst
 }
 
-priv fn fn_str_format_byte_size_64_a(bytes: i64, dst: u64, cap: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn fn_str_format_byte_size_64_a(bytes: i64, dst: u64, cap: u32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let (hr, pair_opt) = format_byte_size_parts(bytes, 2u32)
     if hr >= 0i32 {
         if pair_opt is .Some((text, suffix)) {
@@ -204,7 +204,7 @@ priv fn fn_str_format_byte_size_64_a(bytes: i64, dst: u64, cap: u32) -> u64 need
     dst
 }
 
-priv fn fn_str_format_byte_size_a(bytes: u32, dst: u64, cap: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn fn_str_format_byte_size_a(bytes: u32, dst: u64, cap: u32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn_str_format_byte_size_64_a(bytes.to_i64(), dst, cap)
 }
 
@@ -213,7 +213,7 @@ priv fn rem_euclid_i32(x: i32, m: i32) -> i32 {
     if r < 0i32 { r + m } else { r }
 }
 
-priv fn fn_color_rgb_to_hls(rgb: u32, h_va: u64, l_va: u64, s_va: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn fn_color_rgb_to_hls(rgb: u32, h_va: u64, l_va: u64, s_va: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let r = (rgb & 0xFFu32).to_i32()
     let g = ((rgb >> 8u32) & 0xFFu32).to_i32()
     let b = ((rgb >> 16u32) & 0xFFu32).to_i32()

@@ -360,7 +360,7 @@ pub fn collect_file_attributes(name: str) -> Result<CollectedFileAttrs, u32> nee
 priv fn materialize_file_attrs(
     mut st: ApphelpExtState,
     attrs: CollectedFileAttrs,
-) -> Option<OwnedFileAttrRecord> needs { port_guest_mem.GuestMemSys } {
+) -> Option<OwnedFileAttrRecord> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let n = attrs.items.len()
     let byte_len = max_u64(n * 16u64, 16u64)
     let arr_va = local_heap_alloc(mut st, byte_len, true)
@@ -406,7 +406,7 @@ pub fn sdb_get_file_attributes(
     path_va: u64,
     out_va: u64,
     count_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     if !guest_ok(out_va, 8u64, true) || !guest_ok(count_va, 4u64, true) {
         set_last_err(ERR_INVALID_PARAMETER)
         return 0u32
@@ -447,7 +447,7 @@ pub fn sdb_free_file_attributes(
 pub fn sdb_open_apphelp_details_database(
     mut st: ApphelpExtState,
     name_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 {
         sdb_open_database_str(mut st, r"C:\Windows\AppPatch\Apphelp.sdb", 0u32)
     } else {
@@ -457,7 +457,7 @@ pub fn sdb_open_apphelp_details_database(
 
 pub fn sdb_open_apphelp_resource_file(
     name_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     let name = if name_va == 0u64 {
         r"C:\Windows\AppPatch\AcRes.dll"
     } else {
@@ -655,7 +655,7 @@ priv fn grabmi_emit_file(
     mut scan: GrabScanState,
     full_win_path: str,
     rel_win_path: str,
-) -> Result<bool, u32> needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> Result<bool, u32> needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     let attrs = match collect_file_attributes(full_win_path) {
         .Ok(a) => move a
         .Err(_) => CollectedFileAttrs { items: [] }
@@ -723,7 +723,7 @@ priv fn grabmi_scan_dir(
     dir_win: str,
     rel_prefix: str,
     depth: u64,
-) -> Result<bool, u32> needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> Result<bool, u32> needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     let .Ok(entries) = ApphelpExtHost.list_guest_dir(dir_win) else {
         if depth == 0u64 { return .Err(ERR_PATH_NOT_FOUND) }
         return .Ok(true)
@@ -797,7 +797,7 @@ pub fn sdb_grab_matching_info_ex(
     out_file_va: u64,
     callback: u64,
     context: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     let filter_type = filter & 0xFFFFu32
     let .Some(filter_label) = grabmi_filter_name(filter_type) else {
         set_last_err(ERR_INVALID_PARAMETER)
@@ -894,7 +894,7 @@ priv fn grabmi_build_xml(
     filter_label: str,
     append_mode: bool,
     no_close_db: bool,
-) -> Result<bool, u32> needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> Result<bool, u32> needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     if !append_mode {
         scan.xml_bytes.push(0xFFu8)
         scan.xml_bytes.push(0xFEu8)
@@ -926,6 +926,6 @@ pub fn sdb_grab_matching_info(
     exe_path_va: u64,
     filter: u32,
     out_file_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     bool_to_u32(sdb_grab_matching_info_ex(mut st, exe_path_va, filter, out_file_va, 0u64, 0u64) == 1i32)
 }

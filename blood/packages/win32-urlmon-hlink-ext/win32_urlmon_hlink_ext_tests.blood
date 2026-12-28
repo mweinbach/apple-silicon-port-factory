@@ -92,18 +92,18 @@ priv fn tm_wsz(s: str) -> Vec<u8> {
     wunits_to_le_bytes(str_to_wunits_z(s).view_of())
 }
 
-priv fn tm_put_w(mut st: UrlmonHlinkState, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn tm_put_w(mut st: UrlmonHlinkState, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     alloc_temp_wide(mut st, s)
 }
 
-priv fn tm_put_a(mut st: UrlmonHlinkState, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn tm_put_a(mut st: UrlmonHlinkState, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let b = std.bytes.of_str(s)
     let p = state_heap_alloc(mut st, b.len() + 1u64, true)
     if b.len() > 0u64 { wr_bytes(p, b.view_of()) }
     p
 }
 
-priv fn tm_put_sid(mut st: UrlmonHlinkState, prefix: str, zone: u32) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+priv fn tm_put_sid(mut st: UrlmonHlinkState, prefix: str, zone: u32) -> (u64, u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let b = std.bytes.of_str(prefix)
     let total = b.len() + 4u64
     let p = state_heap_alloc(mut st, total, true)
@@ -112,11 +112,11 @@ priv fn tm_put_sid(mut st: UrlmonHlinkState, prefix: str, zone: u32) -> (u64, u6
     (p, total)
 }
 
-priv fn tm_put_guid(mut st: UrlmonHlinkState, g: Guid) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn tm_put_guid(mut st: UrlmonHlinkState, g: Guid) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     alloc_temp_guid(mut st, g)
 }
 
-priv fn tm_make_com(mut st: UrlmonHlinkState, slots: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn tm_make_com(mut st: UrlmonHlinkState, slots: [u64]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let vt = state_heap_alloc(mut st, slots.len() * 8u64, false)
     for i in 0u64..slots.len() { wr_u64(vt + i * 8u64, slots[i]) }
     let obj = state_heap_alloc(mut st, 16u64, true)
@@ -124,7 +124,7 @@ priv fn tm_make_com(mut st: UrlmonHlinkState, slots: [u64]) -> u64 needs { port_
     obj
 }
 
-priv fn tm_init_scratch(mut st: UrlmonHlinkState) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn tm_init_scratch(mut st: UrlmonHlinkState) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let sc = state_heap_alloc(mut st, 1024u64, true)
     wr_u32(sc + MS_HKLM_ONLY, 0xFFFF_FFFFu32)
     wr_u32(sc + MS_ESC_VAL, 0xFFFF_FFFFu32)
@@ -136,14 +136,14 @@ priv fn tm_init_scratch(mut st: UrlmonHlinkState) -> u64 needs { port_guest_mem.
     sc
 }
 
-priv fn tm_set_file(sc: u64, content: str) needs { port_guest_mem.GuestMemSys } {
+priv fn tm_set_file(sc: u64, content: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let b = std.bytes.of_str(content)
     wr_bytes(sc + MS_FILE_DATA, b.view_of())
     wr_u64(sc + MS_FILE_LEN, b.len())
     wr_u64(sc + MS_FILE_POS, 0u64)
 }
 
-priv fn tm_make_mem_stream(mut st: UrlmonHlinkState, sc: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn tm_make_mem_stream(mut st: UrlmonHlinkState, sc: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let slots: [u64; 14] = [
         GFN_QI_SELF, GFN_ADDREF, GFN_RELEASE,
         GFN_STM_READ, GFN_STM_WRITE, GFN_STM_SEEK, GFN_NOOP_OK,
@@ -155,7 +155,7 @@ priv fn tm_make_mem_stream(mut st: UrlmonHlinkState, sc: u64) -> u64 needs { por
     obj
 }
 
-priv fn tm_make_bsc(mut st: UrlmonHlinkState) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn tm_make_bsc(mut st: UrlmonHlinkState) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let slots: [u64; 11] = [
         GFN_BSC_QI, GFN_ADDREF, GFN_RELEASE,
         GFN_BSC_START, GFN_NOOP_OK, GFN_NOOP_OK, GFN_BSC_PROG,
@@ -164,7 +164,7 @@ priv fn tm_make_bsc(mut st: UrlmonHlinkState) -> u64 needs { port_guest_mem.Gues
     tm_make_com(mut st, slots)
 }
 
-priv fn tm_call_guest(sc: u64, fn_va: u64, args: [u64]) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+priv fn tm_call_guest(sc: u64, fn_va: u64, args: [u64]) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match fn_va {
         0x3100_0000u64 => .Some(0u64)
         0x3100_0010u64 => .Some(2u64)
@@ -384,7 +384,7 @@ priv fn tm_call_guest(sc: u64, fn_va: u64, args: [u64]) -> Option<u64> needs { p
     }
 }
 
-priv layer MockHost(sc: u64): UrlmonHlinkHost needs { port_guest_mem.GuestMemSys } {
+priv layer MockHost(sc: u64): UrlmonHlinkHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
     fn is_valid_com_method(addr: u64) -> bool { addr >= GFN_BASE && addr < GFN_END }
     fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> { tm_call_guest(sc, fn_va, args) }
@@ -719,7 +719,7 @@ test "urlmon hlink ext registration counts ordinals forwards disjointness" {
 }
 
 test "url dll exports translate and dialogs" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = UrlmonHlinkState.new()?
         let sc = tm_init_scratch(mut st)
         defer { provide { MockHost(sc) } { st.destroy_with_host() } }
@@ -749,7 +749,7 @@ test "url dll exports translate and dialogs" {
 }
 
 test "jsproxy dll pac lifecycle and wpad" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = UrlmonHlinkState.new()?
         let sc = tm_init_scratch(mut st)
         defer { provide { MockHost(sc) } { st.destroy_with_host() } }
@@ -785,7 +785,7 @@ test "jsproxy dll pac lifecycle and wpad" {
 }
 
 test "urlmon uri create builder and ops" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = UrlmonHlinkState.new()?
         let sc = tm_init_scratch(mut st)
         defer { provide { MockHost(sc) } { st.destroy_with_host() } }
@@ -849,7 +849,7 @@ test "urlmon uri create builder and ops" {
 }
 
 test "urlmon mime media zones and security" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = UrlmonHlinkState.new()?
         let sc = tm_init_scratch(mut st)
         defer { provide { MockHost(sc) } { st.destroy_with_host() } }
@@ -904,7 +904,7 @@ test "urlmon mime media zones and security" {
 }
 
 test "urlmon features session and browser ordinals" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = UrlmonHlinkState.new()?
         let sc = tm_init_scratch(mut st)
         defer { provide { MockHost(sc) } { st.destroy_with_host() } }

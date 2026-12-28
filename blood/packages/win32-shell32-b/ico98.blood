@@ -22,13 +22,14 @@ priv const ICO_MAX_LIST_COUNT: u64 = 4096u64
 priv const SHFILEINFOW_SIZE: u64 = 696u64
 priv const GHND: u32 = 0x0042u32
 
-priv fn valid_res_info_outputs(lp_size: u64, lp_icon_res: u64) -> bool needs { Shell32BHost } {
+priv fn valid_res_info_outputs(lp_size: u64, lp_icon_res: u64) -> bool needs { Shell32BHost, win32_rt_base.GuestIo } {
     writable(lp_size, 2u64) && writable(lp_icon_res, 8u64)
         && !ranges_overlap(lp_size, 2u64, lp_icon_res, 8u64)
 }
 
 priv fn read_ico_wide_path(va: u64) -> Option<str> needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     if va <= 0xFFFFu64 { return .None }
     let .Ok(units) = checked_units_u16(va, ICO_MAX_PATH_UNITS) else { return .None }
@@ -37,7 +38,8 @@ priv fn read_ico_wide_path(va: u64) -> Option<str> needs {
 }
 
 priv fn read_ico_ansi_path(va: u64) -> Option<str> needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     if va <= 0xFFFFu64 { return .None }
     let .Ok(bytes) = checked_units_u8(va, ICO_MAX_PATH_UNITS) else { return .None }
@@ -208,7 +210,7 @@ priv fn extract_icon_res_info_path(
     idx: u16,
     lp_size: u64,
     lp_icon_res: u64,
-) -> u16 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> u16 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     let .Some(file_len) = Shell32BHost.resolve_disk_file_size(path.clone()) else { return 0u16 }
     if file_len < 2u64 { return 0u16 }
     let .Some(magic_b) = read_disk_checked(path.clone(), file_len, 0u64, 2u64) else { return 0u16 }
@@ -250,7 +252,7 @@ pub fn extract_icon_res_info_w(
     idx: u16,
     lp_size: u64,
     lp_icon_res: u64,
-) -> u16 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> u16 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     if !valid_res_info_outputs(lp_size, lp_icon_res) { return 0u16 }
     let .Some(path) = read_ico_wide_path(file_va) else { return 0u16 }
     extract_icon_res_info_path(mut state, path, idx, lp_size, lp_icon_res)
@@ -264,7 +266,7 @@ pub fn extract_icon_res_info_a(
     idx: u16,
     lp_size: u64,
     lp_icon_res: u64,
-) -> u16 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> u16 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     if !valid_res_info_outputs(lp_size, lp_icon_res) { return 0u16 }
     let .Some(path) = read_ico_ansi_path(file_va) else { return 0u16 }
     extract_icon_res_info_path(mut state, path, idx, lp_size, lp_icon_res)
@@ -277,7 +279,8 @@ priv fn destroy_icons(icons: [u64]) needs { Shell32BHost } {
 }
 
 priv fn pack_icon_list_hglobal(icons: [u64], ids: [u32]) -> u64 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     let count = std.num.min(icons.len(), ids.len())
     if count == 0u64 {
@@ -318,7 +321,8 @@ priv fn pack_icon_list_hglobal(icons: [u64], ids: [u32]) -> u64 needs {
 }
 
 priv fn extract_ne_icon_list(path: str) -> u64 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(file_len) = Shell32BHost.resolve_disk_file_size(path.clone()) else { return 0u64 }
     let .Some(ne) = ne_parse(path.clone(), file_len) else { return 0u64 }
@@ -361,7 +365,8 @@ priv fn extract_ne_icon_list(path: str) -> u64 needs {
 }
 
 priv fn internal_extract_icon_list_path(mut state: Shell32BState, path: str) -> u64 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     let count = Shell32BHost.private_extract_icons_count_w(path.clone())
     if count == std.u32.MAX { return 0u64 }
@@ -400,7 +405,7 @@ pub fn internal_extract_icon_list_w(
     _hinst: u64,
     file_va: u64,
     _lpn: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     let .Some(path) = read_ico_wide_path(file_va) else { return 0u64 }
     internal_extract_icon_list_path(mut state, path)
 }
@@ -411,7 +416,7 @@ pub fn internal_extract_icon_list_a(
     _hinst: u64,
     file_va: u64,
     _lpn: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     let .Some(path) = read_ico_ansi_path(file_va) else { return 0u64 }
     internal_extract_icon_list_path(mut state, path)
 }
@@ -423,7 +428,7 @@ pub fn sh_get_file_icon(
     path_va: u64,
     attrs: u32,
     flags: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     if path_va == 0u64 { return 0u64 }
     let sfi_va = heap_alloc_raw(mut state, SHFILEINFOW_SIZE, true)
     if sfi_va == 0u64 { return 0u64 }

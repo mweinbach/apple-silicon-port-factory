@@ -198,7 +198,7 @@ pub fn zone_action_policy(st: UrlmonHlinkState, zone: u32, action: u32, hive: u3
 // `IInternetZoneManagerEx2` (21 slots) & `CoInternetCreateZoneManager`
 // ---------------------------------------------------------------------------
 
-priv fn zm_get_attributes(zone: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+priv fn zm_get_attributes(zone: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     let size = rd_u32(out_va)
     if size != 0u32 && size.to_u64() < ZONEATTRIBUTES_SIZE { return E_INVALIDARG }
@@ -257,7 +257,7 @@ priv fn zm_enumerate(
     id_va: u64,
     count_va: u64,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if id_va == 0u64 || count_va == 0u64 || flags != 0u32 { return E_INVALIDARG }
     let zones: Vec<u32> = [0u32, 1u32, 2u32, 3u32, 4u32]
     let keys = reg_subkeys(HKCU, ZONES_REG_ROOT) catch { HrError.Hr(hr) => return hr }
@@ -291,7 +291,7 @@ pub fn dispatch_zone_mgr_slot(
     mut st: UrlmonHlinkState,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let this = a.rcx
     match slot {
         0u32 => {
@@ -379,7 +379,7 @@ pub fn dispatch_zone_mgr_slot(
 pub fn urlmon_create_zone_manager(
     mut st: UrlmonHlinkState,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     if !ensure_vtables(mut st) { return E_OUTOFMEMORY }
     let va = alloc_com_1(mut st, st.vtables.zonemgr)
@@ -431,7 +431,7 @@ pub fn urlmon_compare_security_ids(
     second_va: u64,
     second_size: u32,
     reserved: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if reserved != 0u32 || first_va == 0u64 || second_va == 0u64
         || first_size < 5u32 || first_size > MAX_SIZE_SECURITY_ID
         || second_size < 5u32 || second_size > MAX_SIZE_SECURITY_ID
@@ -544,7 +544,7 @@ pub fn security_map_zone(uri: ParsedUri) -> u32 needs { UrlmonHlinkHost } fails 
 pub fn urlmon_is_protected_mode_url(
     mut st: UrlmonHlinkState,
     url_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let saved = get_last_error()
     let enabled = false
     if url_va != 0u64 {

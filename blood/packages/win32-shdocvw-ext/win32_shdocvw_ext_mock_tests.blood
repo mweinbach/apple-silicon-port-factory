@@ -73,13 +73,13 @@ priv const MHWND_A: u64 = 0x6001u64
 priv const MHWND_B: u64 = 0x6002u64
 priv const MHWND_SPLASH: u64 = 0x6010u64
 
-priv fn mc_inc(cfg: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn mc_inc(cfg: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let v = rd_u64_raw(cfg + off) + 1u64
     wr_u64_raw(cfg + off, v)
     v
 }
 
-priv fn mc_rd_guid(va: u64) -> Guid16 needs { port_guest_mem.GuestMemSys } {
+priv fn mc_rd_guid(va: u64) -> Guid16 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let g = Guid16 {}
     for i in 0u64..16u64 {
         g.bytes[i] = rd_u8_raw(va + i)
@@ -87,7 +87,7 @@ priv fn mc_rd_guid(va: u64) -> Guid16 needs { port_guest_mem.GuestMemSys } {
     g
 }
 
-priv layer MockShdocvwHost(cfg: u64): ShdocvwExtHost needs { port_guest_mem.GuestMemSys } {
+priv layer MockShdocvwHost(cfg: u64): ShdocvwExtHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
         if len == 0u64 { return true }
         if addr < MIN_USER_ADDR { return false }
@@ -474,7 +474,7 @@ priv layer MockShdocvwHost(cfg: u64): ShdocvwExtHost needs { port_guest_mem.Gues
     fn dde_free_data_handle(_hdata: u64) -> i32 { WIN_TRUE }
 }
 
-priv fn t_make_mock_com(obj_va: u64, vtbl_va: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn t_make_mock_com(obj_va: u64, vtbl_va: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     wr_u64_raw(vtbl_va + 0u64, MCOM_QI)
     wr_u64_raw(vtbl_va + 8u64, MCOM_ADDREF)
     wr_u64_raw(vtbl_va + 16u64, MCOM_RELEASE)
@@ -484,7 +484,7 @@ priv fn t_make_mock_com(obj_va: u64, vtbl_va: u64) needs { port_guest_mem.GuestM
 }
 
 test "mock host: retail, SHMapNbspToSp, DDECreatePostNotify, and reset450 INF readback" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let cfg = t_alloc_slab()
         defer t_free_slab(cfg)
         wr_u64_raw(cfg + MC_TID, 10u64)
@@ -566,7 +566,7 @@ test "mock host: retail, SHMapNbspToSp, DDECreatePostNotify, and reset450 INF re
 }
 
 test "mock host: CIEFrameClassFactory one-shot, IEDDE delayed exit, SUH +0x68 DISPID, and splash" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let cfg = t_alloc_slab()
         defer t_free_slab(cfg)
         wr_u64_raw(cfg + MC_TID, 10u64)

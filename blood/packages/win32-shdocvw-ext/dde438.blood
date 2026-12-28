@@ -298,14 +298,14 @@ priv fn is_new_window_mode() -> bool needs { ShdocvwExtHost } {
 priv fn query_explorer_latch(
     mut state: ShdocvwExtState,
     psb_va: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let (qhr, cmd_target) = checked_qi_heap(mut state, psb_va, iid_iole_command_target())
     if qhr < 0i32 || cmd_target == 0u64 { return false }
     let latched = if com_method_target(cmd_target, 3u64).is_ok() {
         let scratch = heap_alloc(mut state, 24u64)
         if scratch != 0u64 {
             let cgid = cgid_explorer()
-            let _ = (try port_guest_mem.write_from(scratch, cgid.bytes)).is_ok()
+            let _ = win32_rt_base.write_bytes_io(scratch, cgid.bytes)
             let cmd_va = scratch + 16u64
             wr_u32_raw(cmd_va, SBCMDID_EXPLORE_LATCH)
             wr_u32_raw(cmd_va + 4u32.to_u64(), 0u32)
@@ -326,7 +326,7 @@ priv fn query_explorer_latch(
 /// `shdocvw.dll` `#116` (`-noname` `DDECreatePostNotify`).
 pub fn dde_create_post_notify(
     pdpn_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     if pdpn_va == 0u64 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return 0u64
@@ -355,7 +355,7 @@ pub fn dde_create_post_notify(
         set_last_error(ERROR_NOT_ENOUGH_MEMORY)
         return 0u64
     }
-    let _ = (try port_guest_mem.write_from(copy_va, raw.view_of())).is_ok()
+    let _ = win32_rt_base.write_bytes_io(copy_va, raw.view_of())
     copy_va
 }
 
@@ -365,7 +365,7 @@ pub fn dde_handle_view_folder_notify(
     psb_va: u64,
     hwnd: u64,
     pdpn_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     if pdpn_va == 0u64 { return dde_fail(ERROR_INVALID_PARAMETER) }
     let .Some(raw) = guest_read_bytes(pdpn_va, DDEPOSTNOTIFY_SIZE) else {
         return dde_fail(ERROR_NOACCESS)

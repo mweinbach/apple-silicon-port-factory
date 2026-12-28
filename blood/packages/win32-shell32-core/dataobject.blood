@@ -31,9 +31,10 @@ pub fn make_formatetc_hglobal(cf: u16) -> [u8; 32] {
     out
 }
 
-pub fn rd_arr32(va: u64) -> Option<[u8; 32]> needs { port_guest_mem.GuestMemSys } {
+pub fn rd_arr32(va: u64) -> Option<[u8; 32]> needs { win32_rt_base.GuestIo } {
+    if va == 0u64 || checked_add64(va, 32u64).is_none() { return .None }
     let buf: [u8; 32] = [0u8; 32]
-    if (try port_guest_mem.read_into(va, mut buf)).is_err() { return .None }
+    if !win32_rt_base.GuestIo.read_into(va, mut buf) { return .None }
     .Some(buf)
 }
 
@@ -42,7 +43,7 @@ pub fn return_com_interface(
     obj: u64,
     riid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     let hr = com_call_hr(mut state, obj, 0u32, riid_va, out_va, 0u64)
     com_call_release(mut state, obj)
     hr
@@ -57,7 +58,7 @@ pub fn new_format_enum(
     move entries: Vec<[u8; 32]>,
     position: u64,
     shell: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !ensure_vtables(mut state) { return 0u64 }
     let obj = alloc_com_header(mut state, state.vtbl_enum_va)
     if obj == 0u64 { return 0u64 }
@@ -70,7 +71,7 @@ pub fn new_format_enum(
     obj
 }
 
-pub fn format_enum_qi(mut state: Shell32CoreState, iface: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn format_enum_qi(mut state: Shell32CoreState, iface: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     let _ = wr_u64(ppv_va, 0u64)
     let .Some(iid) = rd_guid(riid_va) else { return E_POINTER }
@@ -108,7 +109,7 @@ pub fn format_enum_next(
     requested: u32,
     out_va: u64,
     fetched_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     let .Some(rec) = state.format_enums.remove(iface) else { return E_INVALIDARG }
     let rem = sat_sub64(rec.entries.len(), rec.position)
@@ -147,7 +148,7 @@ pub fn format_enum_clone(
     mut state: Shell32CoreState,
     iface: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     let .Some(v) = state.format_enums.get_view(iface) else { return E_INVALIDARG }
     let shell = v.shell
@@ -165,7 +166,7 @@ pub fn shell_create_std_enum_fmt_etc(
     count: u32,
     formats_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     if count == 0u32 {
         let obj = new_format_enum(mut state, [], 0u64, true)
@@ -175,7 +176,7 @@ pub fn shell_create_std_enum_fmt_etc(
     }
     let n = count.to_u64()
     let .Some(bytes) = checked_mul64(n, 32u64) else { return E_INVALIDARG }
-    if formats_va == 0u64 || Shell32CoreHost.is_inaccessible(formats_va, bytes, false) {
+    if formats_va == 0u64 || host_inaccessible_io(formats_va, bytes, false) {
         return E_INVALIDARG
     }
     let entries: Vec<[u8; 32]> = Vec.with_capacity(n)
@@ -203,7 +204,7 @@ pub fn extract_global_bytes(
     mut state: Shell32CoreState,
     object: u64,
     cf: u16,
-) -> (i32, u64, u64) needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> (i32, u64, u64) needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     // Returns `(hr, hglobal, medium_va)` — caller must free via `finish_global_medium`.
     if cf == 0u16 { return (DV_E_FORMATETC, 0u64, 0u64) }
     let scratch = alloc_internal(mut state, 56u64)
@@ -233,7 +234,7 @@ pub fn finish_global_medium(mut state: Shell32CoreState, scratch: u64) needs { p
     }
 }
 
-pub fn parse_cida_from_hglobal(hglobal: u64) -> CidaSnapshot needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn parse_cida_from_hglobal(hglobal: u64) -> CidaSnapshot needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     let .Some(span) = Shell32CoreHost.global_lock_span(hglobal) else {
         return CidaSnapshot { hr: E_FAIL }
     }
@@ -242,7 +243,7 @@ pub fn parse_cida_from_hglobal(hglobal: u64) -> CidaSnapshot needs { port_guest_
     res
 }
 
-pub fn parse_cida_span(span: HostGlobalSpan) -> CidaSnapshot needs { port_guest_mem.GuestMemSys } {
+pub fn parse_cida_span(span: HostGlobalSpan) -> CidaSnapshot needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if span.va == 0u64 || span.size < 4u64 { return CidaSnapshot { hr: E_FAIL } }
     let .Some(count_u32) = rd_u32(span.va) else { return CidaSnapshot { hr: E_FAIL } }
     let count = count_u32.to_u64()
@@ -281,7 +282,7 @@ pub fn shell_create_shell_item_array_from_data_object(
     object: u64,
     iid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     let _ = wr_u64(out_va, 0u64)
     if object == 0u64 || iid_va == 0u64 { return E_INVALIDARG }
@@ -335,7 +336,7 @@ pub fn shell_get_item_from_data_object(
     flags: u32,
     iid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     let _ = wr_u64(out_va, 0u64)
     if object == 0u64 || iid_va == 0u64 { return E_INVALIDARG }
@@ -404,7 +405,7 @@ pub fn selected_paths_from_data_object(
     mut state: Shell32CoreState,
     object: u64,
     limit: u64,
-) -> (i32, Vec<str>) needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> (i32, Vec<str>) needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if !readable(object, 8u64) { return (E_INVALIDARG, []) }
     let .Some(table) = rd_u64(object) else { return (E_INVALIDARG, []) }
     if !readable(table, 32u64) { return (E_POINTER, []) }
@@ -442,7 +443,7 @@ pub fn selected_paths_from_data_object(
 // IDataObject (12 vtable slots at `VT_DATA_BASE`)
 // ---------------------------------------------------------------------------
 
-pub fn data_obj_find_format(state: Shell32CoreState, iface: u64, desc_va: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+pub fn data_obj_find_format(state: Shell32CoreState, iface: u64, desc_va: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if desc_va == 0u64 { return .None }
     let tymed = rd_u32(desc_va + 24u64) ?? 0u32
     if (tymed & TYMED_HGLOBAL) == 0u32 { return .None }
@@ -465,7 +466,7 @@ pub fn data_obj_delegate(
     a2: u64,
     a3: u64,
     fallback: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     let inner = if state.data_objects.get_view(iface) is .Some(v) { v.inner_va } else { 0u64 }
     if inner == 0u64 { return fallback }
     match com_call(mut state, inner, slot, a0, a1, a2, a3, 0u64) {
@@ -474,7 +475,7 @@ pub fn data_obj_delegate(
     }
 }
 
-pub fn data_obj_qi(mut state: Shell32CoreState, iface: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn data_obj_qi(mut state: Shell32CoreState, iface: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     let _ = wr_u64(ppv_va, 0u64)
     let .Some(iid) = rd_guid(riid_va) else { return E_POINTER }
@@ -494,7 +495,7 @@ pub fn data_obj_add_ref(mut state: Shell32CoreState, iface: u64) -> u32 {
     rc
 }
 
-pub fn data_obj_release(mut state: Shell32CoreState, iface: u64) -> u32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn data_obj_release(mut state: Shell32CoreState, iface: u64) -> u32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     let .Some(rec) = state.data_objects.remove(iface) else { return 0u32 }
     if rec.refcount > 1u32 {
         rec.refcount -= 1u32
@@ -513,7 +514,7 @@ pub fn data_obj_get_data(
     iface: u64,
     desc_va: u64,
     medium_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if desc_va == 0u64 || medium_va == 0u64 { return E_POINTER }
     let .Some(bytes) = data_obj_find_format(state, iface, desc_va) else {
         return data_obj_delegate(mut state, iface, 3u32, desc_va, medium_va, 0u64, 0u64, DV_E_FORMATETC)
@@ -543,7 +544,7 @@ pub fn data_obj_get_data_here(
     iface: u64,
     desc_va: u64,
     medium_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if desc_va == 0u64 || medium_va == 0u64 { return E_POINTER }
     let .Some(bytes) = data_obj_find_format(state, iface, desc_va) else {
         return data_obj_delegate(mut state, iface, 4u32, desc_va, medium_va, 0u64, 0u64, DV_E_FORMATETC)
@@ -562,7 +563,7 @@ pub fn data_obj_get_data_here(
     hr
 }
 
-pub fn data_obj_query_get_data(mut state: Shell32CoreState, iface: u64, desc_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn data_obj_query_get_data(mut state: Shell32CoreState, iface: u64, desc_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if desc_va == 0u64 { return E_POINTER }
     if data_obj_find_format(state, iface, desc_va).is_some() {
         S_OK
@@ -571,7 +572,7 @@ pub fn data_obj_query_get_data(mut state: Shell32CoreState, iface: u64, desc_va:
     }
 }
 
-pub fn data_obj_get_canonical(mut state: Shell32CoreState, iface: u64, desc_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn data_obj_get_canonical(mut state: Shell32CoreState, iface: u64, desc_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if desc_va == 0u64 || out_va == 0u64 { return E_POINTER }
     let has_inner = if state.data_objects.get_view(iface) is .Some(v) { v.inner_va != 0u64 } else { false }
     if data_obj_find_format(state, iface, desc_va).is_none() && has_inner {
@@ -587,7 +588,7 @@ pub fn data_obj_set_data(
     desc_va: u64,
     medium_va: u64,
     transfer: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if desc_va == 0u64 || medium_va == 0u64 { return E_POINTER }
     let d_tymed = rd_u32(desc_va + 24u64) ?? 0u32
     let m_tymed = rd_u32(medium_va) ?? 0u32
@@ -635,7 +636,7 @@ pub fn data_obj_enum_format_etc(
     iface: u64,
     direction: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     let _ = wr_u64(out_va, 0u64)
     if direction != 1u32 {
@@ -686,15 +687,15 @@ pub fn data_obj_enum_format_etc(
     S_OK
 }
 
-pub fn data_obj_dadvise(mut state: Shell32CoreState, iface: u64, d: u64, f: u64, s: u64, c: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn data_obj_dadvise(mut state: Shell32CoreState, iface: u64, d: u64, f: u64, s: u64, c: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     data_obj_delegate(mut state, iface, 9u32, d, f, s, c, OLE_E_ADVISENOTSUPPORTED)
 }
 
-pub fn data_obj_dunadvise(mut state: Shell32CoreState, iface: u64, conn: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn data_obj_dunadvise(mut state: Shell32CoreState, iface: u64, conn: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     data_obj_delegate(mut state, iface, 10u32, conn, 0u64, 0u64, 0u64, OLE_E_ADVISENOTSUPPORTED)
 }
 
-pub fn data_obj_enum_dadvise(mut state: Shell32CoreState, iface: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn data_obj_enum_dadvise(mut state: Shell32CoreState, iface: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     wr_null_ptr(out_va)
     data_obj_delegate(mut state, iface, 11u32, out_va, 0u64, 0u64, 0u64, OLE_E_ADVISENOTSUPPORTED)
 }
@@ -707,13 +708,13 @@ pub fn shell_create_data_object(
     inner_va: u64,
     iid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     let _ = wr_u64(out_va, 0u64)
     if iid_va == 0u64 { return E_INVALIDARG }
     let n = count.to_u64()
     if n > MAX_SELECTION_ITEMS { return E_OUTOFMEMORY }
-    if n == 0u64 || children_va == 0u64 || Shell32CoreHost.is_inaccessible(children_va, n * 8u64, false) {
+    if n == 0u64 || children_va == 0u64 || host_inaccessible_io(children_va, n * 8u64, false) {
         return E_INVALIDARG
     }
     let parent: Vec<u8> = if parent_va == 0u64 {
@@ -815,6 +816,7 @@ pub fn shell_create_data_object(
 priv fn drop_write_wide(out_va: u64, cch: u32, units: [u16]) -> u32 needs {
     port_guest_mem.GuestMemSys,
     Shell32CoreHost,
+    win32_rt_base.GuestIo,
 } {
     let n = low_u32(units.len())
     if out_va == 0u64 { return n }
@@ -830,6 +832,7 @@ priv fn drop_write_wide(out_va: u64, cch: u32, units: [u16]) -> u32 needs {
 priv fn drop_write_ansi(out_va: u64, cch: u32, bytes: [u8]) -> u32 needs {
     port_guest_mem.GuestMemSys,
     Shell32CoreHost,
+    win32_rt_base.GuestIo,
 } {
     let n = low_u32(bytes.len())
     if out_va == 0u64 { return n }
@@ -849,7 +852,7 @@ pub fn shell_drag_query_file(
     out_va: u64,
     cch: u32,
     want_wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if hdrop == 0u64 { return 0u32 }
     let .Some(span) = Shell32CoreHost.global_lock_span(hdrop) else { return 0u32 }
     defer Shell32CoreHost.global_unlock(hdrop)

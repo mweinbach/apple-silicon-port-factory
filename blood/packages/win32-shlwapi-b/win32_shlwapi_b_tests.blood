@@ -67,14 +67,14 @@ priv fn call_ord_args(
     r
 }
 
-priv fn read_str_a(va: u64, max_len: u64) -> str needs { port_guest_mem.GuestMemSys } {
+priv fn read_str_a(va: u64, max_len: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     provide { ShlwapiBHost.Unavailable } {
         let b = checked_ansi_bytes(va, max_len) ?? []
         bytes_to_str_lossy(b.view_of())
     }
 }
 
-priv fn read_str_w(va: u64, max_len: u64) -> str needs { port_guest_mem.GuestMemSys } {
+priv fn read_str_w(va: u64, max_len: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     provide { ShlwapiBHost.Unavailable } {
         let u = checked_wide_units(va, max_len) ?? []
         units_to_str_lossy(u.view_of())
@@ -86,7 +86,7 @@ priv fn com_invoke(
     obj: u64,
     slot: u64,
     a0: u64, a1: u64, a2: u64, a3: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let vt = rd_u64(obj) ?? 0u64
     let fn_va = rd_u64(vt + (slot * 8u64)) ?? 0u64
     let .Some(r) = dispatch_va(mut state, fn_va, Win64Args.from_regs(obj, a0, a1, a2, 0u64)) else {
@@ -102,7 +102,7 @@ priv fn com_invoke5(
     obj: u64,
     slot: u64,
     a0: u64, a1: u64, a2: u64, a3: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let vt = rd_u64(obj) ?? 0u64
     let fn_va = rd_u64(vt + (slot * 8u64)) ?? 0u64
     let stk = state.alloc_guest(8u64, false)
@@ -217,7 +217,7 @@ test "registration counts, ordinal hiding, aliases, overlap, and destroy" {
 }
 
 test "fail-closed defaults under ShlwapiBHost.Unavailable" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let state = ShlwapiBState.new()
         defer state.destroy()
 
@@ -240,7 +240,7 @@ test "fail-closed defaults under ShlwapiBHost.Unavailable" {
 }
 
 test "display formatting and HLS/RGB conversions" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let state = ShlwapiBState.new()
         defer state.destroy()
 
@@ -277,7 +277,7 @@ test "display formatting and HLS/RGB conversions" {
 }
 
 test "system, legacy, descriptor, URL contents, and pure UI helpers" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let state = ShlwapiBState.new()
         defer state.destroy()
 
@@ -365,7 +365,7 @@ test "system, legacy, descriptor, URL contents, and pure UI helpers" {
 }
 
 test "FDSA, SHDataBlockList, and SHCreateStreamWrapper round-trip" {
-    provide { port_guest_mem.GuestMemSys, ShlwapiBHost.Unavailable } {
+    provide { port_guest_mem.GuestMemSys, ShlwapiBHost.Unavailable, win32_rt_base.GuestIo.Direct } {
         let state = ShlwapiBState.new()
         defer state.destroy()
 
@@ -450,7 +450,7 @@ test "FDSA, SHDataBlockList, and SHCreateStreamWrapper round-trip" {
 }
 
 test "SHCreatePropertyBagOnMemory and typed SHPropertyBag_* helpers" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let state = ShlwapiBState.new()
         defer state.destroy()
 
@@ -544,7 +544,7 @@ test "SHCreatePropertyBagOnMemory and typed SHPropertyBag_* helpers" {
 }
 
 test "IsQSForward and SHPackDispParams / SHPackDispParamsV" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let state = ShlwapiBState.new()
         defer state.destroy()
 
@@ -593,7 +593,7 @@ priv const MOCK_ADDREF_FN: u64 = 0x1000_0010u64
 priv const MOCK_WAIT_CB: u64 = 0x1000_0020u64
 priv const MOCK_BADBAG_READ: u64 = 0x1000_0030u64
 
-priv layer MockHost(sc: u64): ShlwapiBHost needs { port_guest_mem.GuestMemSys } {
+priv layer MockHost(sc: u64): ShlwapiBHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn is_accessible(addr: u64, len: u64, _w: bool) -> bool { len == 0u64 || addr != 0u64 }
     fn heap_size(_p: u64, _po: bool) -> Option<u64> { .None }
     fn heap_alloc(_k: AllocKind, _f: u32, _b: u64) -> u64 { 0u64 }
@@ -769,7 +769,7 @@ priv layer MockHost(sc: u64): ShlwapiBHost needs { port_guest_mem.GuestMemSys } 
 }
 
 test "mock host: QISearch, strict ReadLONG, waits, MD5, msgbox, menus, assoc, graphics" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let state = ShlwapiBState.new()
         defer state.destroy()
         let sc = state.alloc_guest(256u64, true)
@@ -921,7 +921,7 @@ test "mock host: QISearch, strict ReadLONG, waits, MD5, msgbox, menus, assoc, gr
 }
 
 test "reentrant qi search and owned stream pidl write plus temp stream read" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let state = ShlwapiBState.new()
         defer state.destroy()
         provide { ShlwapiBHost.Unavailable } {

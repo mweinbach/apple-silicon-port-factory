@@ -160,7 +160,8 @@ priv fn redir_registered(root: u64, name: str) -> Result<Option<str>, i32> needs
 }
 
 priv fn redir_ensure_dir(mut state: Shell32BState, path: str, flags: u32) -> Result<(), i32> needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     let created = Shell32BHost.vfs_ensure_redirect_dir(path, flags)?
     for win_p in created {
@@ -170,7 +171,8 @@ priv fn redir_ensure_dir(mut state: Shell32BState, path: str, flags: u32) -> Res
 }
 
 priv fn redir_resolve_loc(mut state: Shell32BState, base: str, sub: str, flags: u32) -> Result<str, i32> needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     let path = redir_local_path(base, sub)?
     redir_ensure_dir(mut state, path.clone(), flags)?
@@ -178,7 +180,8 @@ priv fn redir_resolve_loc(mut state: Shell32BState, base: str, sub: str, flags: 
 }
 
 priv fn redir_resolve_idx(mut state: Shell32BState, idx: u64, flags: u32, sub: str) -> Result<Option<str>, i32> needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     let key = REDIR_KEYS[idx]
     let base: Option<str> = if REDIR_COMMON[idx] { .None } else { redir_registered(HKCU, key)? }
@@ -191,7 +194,8 @@ priv fn redir_resolve_idx(mut state: Shell32BState, idx: u64, flags: u32, sub: s
 }
 
 pub fn redirect_prepare_directory(mut state: Shell32BState, path_in: str) -> Result<(), i32> needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     let path = Shell32BHost.path_absolute(path_in)
     if str_to_u16s(path).len() >= MAX_PATH_CHARS { return .Err(redir_too_long()) }
@@ -203,13 +207,15 @@ pub fn redirect_prepare_directory(mut state: Shell32BState, path_in: str) -> Res
 }
 
 pub fn redirect_create_default(mut state: Shell32BState, base: str, sub: str, flags: u32) -> Result<str, i32> needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     redir_resolve_loc(mut state, base, sub, flags)
 }
 
 pub fn redirect_csidl(mut state: Shell32BState, id: i32, token: u64, flags: u32, sub: str) -> Result<Option<str>, i32> needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     if token != 0u64 || flags != 0u32 || id < 0i32 || id > 0xFFFFi32 { return .Ok(.None) }
     let raw_low = (id & 0xFFi32).to_u8()
@@ -223,7 +229,8 @@ pub fn redirect_csidl(mut state: Shell32BState, id: i32, token: u64, flags: u32,
 }
 
 pub fn redirect_known(mut state: Shell32BState, guid_str: str, token: u64, flags: u32) -> Result<Option<str>, i32> needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     if token != 0u64 || (flags & REDIR_DEFAULT_PATH) != 0u32 { return .Ok(.None) }
     for i in 0u64..REDIR_COUNT {
@@ -235,7 +242,8 @@ pub fn redirect_known(mut state: Shell32BState, guid_str: str, token: u64, flags
 }
 
 pub fn redirect_named(mut state: Shell32BState, name: str) -> Result<Option<str>, i32> needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     let low = str_to_ascii_lower(name.trim())
     let key = if low == "desktop" {
@@ -282,7 +290,7 @@ pub fn redirect_set_user_location(
     token: u64,
     path: str,
     literal: bool,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     if token != 0u64 { return .Err(redir_denied()) }
     let found: Option<u64> = .None
     for i in 0u64..REDIR_COUNT {

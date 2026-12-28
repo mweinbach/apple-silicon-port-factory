@@ -23,7 +23,7 @@ priv fn shd_check_alive_u() -> ShdocvwCoreUnlockedResult needs { ShdocvwCoreStat
 priv fn shd_method_target_u(
     obj_va: u64,
     slot: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease, win32_rt_base.GuestIo } {
     if obj_va == 0u64 || !accessible(obj_va, 8u64, false) { return .None }
     let .Some(vt) = rd_u64(obj_va) else { return .None }
     let .Some(off) = checked_mul64(slot, 8u64) else { return .None }
@@ -50,7 +50,7 @@ priv fn shd_com_call6_u(
     a4: u64,
     a5: u64,
     a6: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease, win32_rt_base.GuestIo } {
     let .Some(fn_va) = shd_method_target_u(obj_va, slot) else { return .None }
     let vslot_opt: Option<u32> = if ShdocvwCoreStateLease.take() is .Some(st) {
         let vs = vtable_slot_from_va(st.dispatch_base, st.dispatch_stride, fn_va)
@@ -81,7 +81,8 @@ priv fn shd_com_call6_u(
 }
 
 priv fn shd_com_add_ref_u(obj_va: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease
+    port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     match shd_com_call6_u(obj_va, 1u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) {
         .Some(v) => to_u32(v)
@@ -90,7 +91,8 @@ priv fn shd_com_add_ref_u(obj_va: u64) -> u32 needs {
 }
 
 priv fn shd_com_release_u(obj_va: u64) needs {
-    port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease
+    port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     if obj_va != 0u64 {
         let _ = shd_com_call6_u(obj_va, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
@@ -98,7 +100,8 @@ priv fn shd_com_release_u(obj_va: u64) needs {
 }
 
 priv fn shd_com_qi_guid_u(obj_va: u64, iid: [u8; 16]) -> (i32, u64) needs {
-    port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease
+    port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let scratch = shd_alloc_unlocked(24u64, true)
     if scratch == 0u64 { return (E_OUTOFMEMORY, 0u64) }
@@ -116,7 +119,7 @@ priv fn shd_com_qi_guid_u(obj_va: u64, iid: [u8; 16]) -> (i32, u64) needs {
 priv fn shd_nav_to_url_units_u(
     url_units: [u16],
     f_new_window: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease, win32_rt_base.GuestIo } {
     if f_new_window == 0u32 && ShdocvwCoreHost.ext_retail_is_ie_default_browser() {
         let ok = ShdocvwCoreHost.shell_execute_open_w(units_to_str_lossy(url_units), SW_SHOWNORMAL)
         return if ok { S_OK } else { E_FAIL }
@@ -156,7 +159,8 @@ priv fn shd_nav_to_url_units_u(
 }
 
 priv fn shd_nav_to_url_w_u(psz_url_va: u64, f_new_window: u32) -> ShdocvwCoreUnlockedResult needs {
-    port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease
+    port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     match shd_check_alive_u() {
         .Handled(_) => {}
@@ -170,7 +174,8 @@ priv fn shd_nav_to_url_w_u(psz_url_va: u64, f_new_window: u32) -> ShdocvwCoreUnl
 }
 
 priv fn shd_nav_to_url_a_u(psz_url_va: u64, f_new_window: u32) -> ShdocvwCoreUnlockedResult needs {
-    port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease
+    port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     match shd_check_alive_u() {
         .Handled(_) => {}
@@ -194,7 +199,7 @@ priv fn shd_search_for_element_in_head_u(
     psz_val_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> ShdocvwCoreUnlockedResult needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease } {
+) -> ShdocvwCoreUnlockedResult needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease, win32_rt_base.GuestIo } {
     match shd_check_alive_u() {
         .Handled(_) => {}
         other => return other
@@ -311,7 +316,8 @@ priv fn shd_search_for_element_in_head_u(
 }
 
 priv fn shd_release_preserve_err_u(ptr: u64) needs {
-    port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease
+    port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     if ptr != 0u64 && shd_method_target_u(ptr, 2u64).is_some() {
         let saved = get_last_error()
@@ -321,7 +327,8 @@ priv fn shd_release_preserve_err_u(ptr: u64) needs {
 }
 
 priv fn shd_cleanup_msgbox_refs_u(modeless_ptr: u64, psb_local: u64) needs {
-    port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease
+    port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     if modeless_ptr != 0u64 {
         let saved = get_last_error()
@@ -334,7 +341,8 @@ priv fn shd_cleanup_msgbox_refs_u(modeless_ptr: u64, psb_local: u64) needs {
 }
 
 priv fn shd_sb_get_window_u(psb: u64) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease
+    port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     if shd_method_target_u(psb, 3u64).is_none() { return .None }
     let out_va = shd_alloc_unlocked(8u64, true)
@@ -350,7 +358,7 @@ priv fn shd_query_service_checked_u(
     obj_va: u64,
     sid: [u8; 16],
     iid: [u8; 16],
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease, win32_rt_base.GuestIo } {
     if shd_method_target_u(obj_va, 0u64).is_none() { return .None }
     let (hr_qi, p_sp) = shd_com_qi_guid_u(obj_va, IID_ISERVICE_PROVIDER)
     if hr_qi < 0i32 || p_sp == 0u64 { return .None }
@@ -380,7 +388,7 @@ priv fn shd_ie_error_msg_box_u(
     psz_url: u64,
     id_error: u32,
     u_type: u32,
-) -> ShdocvwCoreUnlockedResult needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease } {
+) -> ShdocvwCoreUnlockedResult needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease, win32_rt_base.GuestIo } {
     match shd_check_alive_u() {
         .Handled(_) => {}
         other => return other
@@ -490,7 +498,7 @@ priv fn shd_ie_error_msg_box_u(
 
 priv fn shd_alloc_scratch_wide_u(
     units: [u16],
-) -> u64 needs { port_guest_mem.GuestMemSys, ShdocvwCoreStateLease } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ShdocvwCoreStateLease, win32_rt_base.GuestIo } {
     let n = units.len()
     let va = shd_alloc_unlocked((n + 1u64) * 2u64, true)
     if va == 0u64 { return 0u64 }
@@ -507,7 +515,7 @@ priv fn shd_sh_get_view_stream_u(
     psz_name_va: u64,
     psz_mru_va: u64,
     psz_streams_va: u64,
-) -> ShdocvwCoreUnlockedResult needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease } {
+) -> ShdocvwCoreUnlockedResult needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease, win32_rt_base.GuestIo } {
     match shd_check_alive_u() {
         .Handled(_) => {}
         other => return other

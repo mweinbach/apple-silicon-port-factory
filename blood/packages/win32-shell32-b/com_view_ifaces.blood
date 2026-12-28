@@ -9,7 +9,8 @@
 namespace win32_shell32_b
 
 priv fn view_get_window(state: Shell32BState, this_va: u64, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if out_va == 0u64 { return E_POINTER }
     let .Some(id) = view_primary(state, this_va) else { return E_INVALIDARG }
@@ -19,7 +20,8 @@ priv fn view_get_window(state: Shell32BState, this_va: u64, out_va: u64) -> i32 
 }
 
 priv fn view_context_help(mut state: Shell32BState, this_va: u64, enter: i32) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(id) = view_primary(state, this_va) else { return E_INVALIDARG }
     let .Some(v) = state.views.remove(id) else { return E_INVALIDARG }
@@ -49,7 +51,8 @@ priv fn view_context_help(mut state: Shell32BState, this_va: u64, enter: i32) ->
 }
 
 priv fn view_translate(mut state: Shell32BState, this_va: u64, msg_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     if msg_va == 0u64 || !readable(msg_va, 48u64) { return E_INVALIDARG }
     let m_hwnd = rd_u64(msg_va) ?? 0u64
@@ -107,7 +110,8 @@ priv fn view_activate(mut state: Shell32BState, this_va: u64, status: u32) -> i3
 }
 
 priv fn view_refresh(mut state: Shell32BState, this_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(id) = view_primary(state, this_va) else { return E_INVALIDARG }
     view_reload(mut state, id, .None, .None)
@@ -121,7 +125,7 @@ priv fn view_create_window(
     owner_va: u64,
     rect_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     wr_null_out(out_va)
     if owner_va == 0u64 { return E_UNEXPECTED }
@@ -141,7 +145,8 @@ priv fn view_destroy_window(mut state: Shell32BState, this_va: u64) -> i32 needs
 }
 
 priv fn view_get_settings(state: Shell32BState, this_va: u64, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if out_va == 0u64 { return E_INVALIDARG }
     let .Some(id) = view_primary(state, this_va) else { return E_INVALIDARG }
@@ -157,7 +162,7 @@ priv fn view_property_pages(
     reserved: u32,
     add_page: u64,
     data: i64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     if add_page == 0u64 { return E_INVALIDARG }
     let .Some(id) = view_primary(state, this_va) else { return E_INVALIDARG }
     let req = heap_alloc_raw(mut state, 24u64, true)
@@ -171,7 +176,8 @@ priv fn view_property_pages(
 }
 
 priv fn view_save_settings(mut state: Shell32BState, this_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(id) = view_primary(state, this_va) else { return E_INVALIDARG }
     let .Some(v) = state.views.remove(id) else { return E_INVALIDARG }
@@ -203,7 +209,8 @@ priv fn view_save_settings(mut state: Shell32BState, this_va: u64) -> i32 needs 
 }
 
 priv fn view_select_id_by_bytes(mut state: Shell32BState, id: u32, child_bytes: [u8], flags: u32) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     let folder_va = if state.views.get_view(id) is .Some(v) { v.folder_va } else { return E_INVALIDARG }
     let (lg, rids) = view_snapshot_row_ids(state, id)
@@ -216,7 +223,8 @@ priv fn view_select_id_by_bytes(mut state: Shell32BState, id: u32, child_bytes: 
 }
 
 priv fn view_select_id(mut state: Shell32BState, this_va: u64, child_va: u64, flags: u32) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(id) = view_primary(state, this_va) else { return E_INVALIDARG }
     if child_va == 0u64 && (flags & SVSI_DESELECTOTHERS) != 0u32 {
@@ -229,14 +237,16 @@ priv fn view_select_id(mut state: Shell32BState, this_va: u64, child_va: u64, fl
 }
 
 priv fn view_item_object(mut state: Shell32BState, this_va: u64, which: u32, iid_va: u64, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(id) = view_primary(state, this_va) else { return E_INVALIDARG }
     view_get_objects(mut state, id, which, iid_va, out_va, true)
 }
 
 priv fn view_get_view(state: Shell32BState, this_va: u64, out_va: u64, kind: u32) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if out_va == 0u64 { return E_POINTER }
     let .Some(id) = view_primary(state, this_va) else { return E_INVALIDARG }
@@ -255,7 +265,8 @@ priv fn view_get_view(state: Shell32BState, this_va: u64, out_va: u64, kind: u32
 }
 
 priv fn view_create_window2(mut state: Shell32BState, this_va: u64, params_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     if params_va == 0u64 || !readable(params_va, 4u64) || (rd_u32(params_va) ?? 0u32) != 56u32
         || !readable(params_va, 56u64)
@@ -278,7 +289,8 @@ priv fn view_create_window2(mut state: Shell32BState, this_va: u64, params_va: u
 }
 
 priv fn view_handle_rename(mut state: Shell32BState, this_va: u64, child_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(id) = view_primary(state, this_va) else { return E_INVALIDARG }
     let hwnd = if state.views.get_view(id) is .Some(v) { v.hwnd } else { 0u64 }
@@ -305,7 +317,7 @@ priv fn view_create_window3(
     vid_va: u64,
     rect_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     wr_null_out(out_va)
     if owner_va == 0u64 { return E_UNEXPECTED }
@@ -356,7 +368,8 @@ priv fn view_create_window3(
 // ---------------------------------------------------------------------------
 
 priv fn view_set_mode_by_id(mut state: Shell32BState, id: u32, mode_in: u32) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     let hwnd0 = if state.views.get_view(id) is .Some(v) { v.hwnd } else { return E_INVALIDARG }
     let mode = if mode_in == FVM_AUTO {
@@ -390,7 +403,8 @@ priv fn view_set_mode_by_id(mut state: Shell32BState, id: u32, mode_in: u32) -> 
 }
 
 priv fn fv_get_mode(state: Shell32BState, this_va: u64, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if out_va == 0u64 { return E_INVALIDARG }
     let .Some(id) = view_primary(state, this_va) else { return E_INVALIDARG }
@@ -400,14 +414,16 @@ priv fn fv_get_mode(state: Shell32BState, this_va: u64, out_va: u64) -> i32 need
 }
 
 priv fn fv_set_mode(mut state: Shell32BState, this_va: u64, mode: u32) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(id) = view_primary(state, this_va) else { return E_INVALIDARG }
     view_set_mode_by_id(mut state, id, mode)
 }
 
 priv fn fv_get_folder(mut state: Shell32BState, this_va: u64, iid_va: u64, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     if out_va == 0u64 { return E_POINTER }
     wr_null_out(out_va)
@@ -420,7 +436,8 @@ priv fn fv_get_folder(mut state: Shell32BState, this_va: u64, iid_va: u64, out_v
 }
 
 priv fn fv_item(mut state: Shell32BState, this_va: u64, index: i32, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     if out_va == 0u64 { return E_POINTER }
     wr_null_out(out_va)
@@ -439,7 +456,8 @@ priv fn fv_item(mut state: Shell32BState, this_va: u64, index: i32, out_va: u64)
 }
 
 priv fn fv_item_count(state: Shell32BState, this_va: u64, flags: u32, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if out_va == 0u64 { return E_POINTER }
     let .Some(id) = view_primary(state, this_va) else { return E_INVALIDARG }
@@ -454,14 +472,16 @@ priv fn fv_item_count(state: Shell32BState, this_va: u64, flags: u32, out_va: u6
 }
 
 priv fn fv_items(mut state: Shell32BState, this_va: u64, flags: u32, iid_va: u64, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(id) = view_primary(state, this_va) else { return E_INVALIDARG }
     view_get_objects(mut state, id, flags, iid_va, out_va, false)
 }
 
 priv fn fv_marked(state: Shell32BState, this_va: u64, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if out_va == 0u64 { return E_POINTER }
     let .Some(id) = view_primary(state, this_va) else { return E_INVALIDARG }
@@ -475,7 +495,8 @@ priv fn fv_marked(state: Shell32BState, this_va: u64, out_va: u64) -> i32 needs 
 }
 
 priv fn fv_focused(state: Shell32BState, this_va: u64, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if out_va == 0u64 { return E_POINTER }
     let .Some(id) = view_primary(state, this_va) else { return E_INVALIDARG }
@@ -489,7 +510,8 @@ priv fn fv_focused(state: Shell32BState, this_va: u64, out_va: u64) -> i32 needs
 }
 
 priv fn fv_position(mut state: Shell32BState, this_va: u64, child_va: u64, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     if out_va == 0u64 { return E_POINTER }
     let .Some(id) = view_primary(state, this_va) else { return E_INVALIDARG }
@@ -517,7 +539,8 @@ priv fn fv_position(mut state: Shell32BState, this_va: u64, child_va: u64, out_v
 }
 
 priv fn fv_spacing(state: Shell32BState, this_va: u64, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let .Some(id) = view_primary(state, this_va) else { return E_INVALIDARG }
     let (hwnd, width) = if state.views.get_view(id) is .Some(v) { (v.hwnd, v.width) } else { (0u64, 0i32) }
@@ -538,7 +561,8 @@ priv fn fv_auto_arrange(state: Shell32BState, this_va: u64) -> i32 {
 }
 
 priv fn fv_select_index(mut state: Shell32BState, this_va: u64, index: i32, flags: u32) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(id) = view_primary(state, this_va) else { return E_INVALIDARG }
     let (lg, n) = if state.views.get_view(id) is .Some(v) { (v.listing_gen, v.rows.len()) } else { return E_INVALIDARG }
@@ -558,7 +582,7 @@ priv fn fv_select_multiple(
     children_va: u64,
     _positions: u64,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     let .Some(id) = view_primary(state, this_va) else { return E_INVALIDARG }
     let n = count.to_u64()
     if n > MAX_SELECTION_ITEMS { return E_OUTOFMEMORY }

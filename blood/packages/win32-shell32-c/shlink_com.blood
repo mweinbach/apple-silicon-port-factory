@@ -26,7 +26,8 @@ priv const SL_STGM_CONVERT: u32 = 0x0002_0000u32
 priv const SL_STGM_DELETEONRELEASE: u32 = 0x0400_0000u32
 
 priv fn sl_read_str_arg(va: u64, wide: bool) -> Result<Option<str>, i32> needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     if wide { sl_read_optional_wide(va) } else { sl_read_optional_ansi(va) }
 }
@@ -37,7 +38,7 @@ priv fn sl_write_find_data_hdr(
     attrs: u32,
     times: [u8; 24],
     fsize: u32,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = mem_zero(pfd, size)
     let _ = wr_u32(pfd, attrs)
     for i in 0u64..24u64 {
@@ -53,7 +54,7 @@ priv fn sl_get_path(
     psz_file: u64,
     cch: i32,
     pfd: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     let .Some(base) = sl_pin(mut state, this, face) else { return E_INVALIDARG }
     let wide = face == SL_FACE_LINK_W
     if psz_file == 0u64 || cch <= 0i32 {
@@ -108,7 +109,8 @@ priv fn sl_get_path(
 }
 
 priv fn sl_get_id_list(mut state: Shell32CState, this: u64, face: u8, ppidl: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(base) = sl_pin(mut state, this, face) else { return E_INVALIDARG }
     if ppidl == 0u64 || !writable(ppidl, 1u64, 8u64) {
@@ -143,7 +145,8 @@ priv fn sl_get_id_list(mut state: Shell32CState, this: u64, face: u8, ppidl: u64
 }
 
 priv fn sl_set_id_list(mut state: Shell32CState, this: u64, face: u8, pidl: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(base) = sl_pin(mut state, this, face) else { return E_INVALIDARG }
     let parsed: Option<Vec<u8>> = if pidl == 0u64 {
@@ -180,7 +183,7 @@ priv fn sl_get_text_field(
     which: u8,
     dst: u64,
     cch: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     let .Some(base) = sl_pin(mut state, this, face) else { return E_INVALIDARG }
     let val: Option<str> = if sl_take_obj(mut state, base) is .Some((il, obj)) {
         let v = match which {
@@ -204,7 +207,7 @@ priv fn sl_set_text_field(
     face: u8,
     which: u8,
     va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     let .Some(base) = sl_pin(mut state, this, face) else { return E_INVALIDARG }
     let val = match sl_read_str_arg(va, face == SL_FACE_LINK_W) {
         .Ok(v) => move v
@@ -234,7 +237,7 @@ priv fn sl_get_icon_loc(
     buf: u64,
     cch: i32,
     pi_icon: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     let .Some(base) = sl_pin(mut state, this, face) else { return E_INVALIDARG }
     let wide = face == SL_FACE_LINK_W
     if buf == 0u64 || cch <= 0i32 {
@@ -285,7 +288,8 @@ priv fn sl_get_icon_loc(
 }
 
 priv fn sl_resolve(mut state: Shell32CState, this: u64, face: u8) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(base) = sl_pin(mut state, this, face) else { return E_INVALIDARG }
     let target: Option<str> = if sl_take_obj(mut state, base) is .Some((il, obj)) {
@@ -316,7 +320,7 @@ pub fn dispatch_sl_link_slot(
     a2: u64,
     a3: u64,
     _a4: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     let wide = face == SL_FACE_LINK_W
     match slot {
         0u64 => i32_to_u64(sl_qi(mut state, this, face, a1, a2))
@@ -434,7 +438,7 @@ priv fn sldl_copy_data_block(
     this: u64,
     sig: u32,
     pp_data: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     let .Some(base) = sl_pin(mut state, this, SL_FACE_DATALIST) else { return E_INVALIDARG }
     if pp_data == 0u64 || !writable(pp_data, 1u64, 8u64) {
         sl_unpin(mut state, base)
@@ -482,7 +486,7 @@ pub fn dispatch_sl_datalist_slot(
     this: u64,
     a1: u64,
     a2: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     match slot {
         0u64 => i32_to_u64(sl_qi(mut state, this, SL_FACE_DATALIST, a1, a2))
         1u64 => sl_add_ref(mut state, this, SL_FACE_DATALIST).to_u64()
@@ -594,7 +598,8 @@ pub fn dispatch_sl_datalist_slot(
 // ---------------------------------------------------------------------------
 
 priv fn sl_get_class_id(mut state: Shell32CState, this: u64, face: u8, pclsid: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(base) = sl_pin(mut state, this, face) else { return E_INVALIDARG }
     let hr = if pclsid == 0u64 || !writable(pclsid, 16u64, 1u64) {
@@ -608,7 +613,8 @@ priv fn sl_get_class_id(mut state: Shell32CState, this: u64, face: u8, pclsid: u
 }
 
 priv fn sl_is_dirty(mut state: Shell32CState, this: u64, face: u8) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let .Some(base) = sl_pin(mut state, this, face) else { return E_INVALIDARG }
     let dirty = false
@@ -621,7 +627,8 @@ priv fn sl_is_dirty(mut state: Shell32CState, this: u64, face: u8) -> i32 needs 
 }
 
 priv fn slps_load(mut state: Shell32CState, this: u64, pstm: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(base) = sl_pin(mut state, this, SL_FACE_PSTREAM) else { return E_INVALIDARG }
     if pstm == 0u64 {
@@ -666,7 +673,8 @@ priv fn slps_load(mut state: Shell32CState, this: u64, pstm: u64) -> i32 needs {
 }
 
 priv fn slps_save(mut state: Shell32CState, this: u64, pstm: u64, clear_dirty: i32) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(base) = sl_pin(mut state, this, SL_FACE_PSTREAM) else { return E_INVALIDARG }
     if pstm == 0u64 {
@@ -721,7 +729,7 @@ pub fn dispatch_sl_pstream_slot(
     this: u64,
     a1: u64,
     a2: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     match slot {
         0u64 => i32_to_u64(sl_qi(mut state, this, SL_FACE_PSTREAM, a1, a2))
         1u64 => sl_add_ref(mut state, this, SL_FACE_PSTREAM).to_u64()
@@ -782,7 +790,8 @@ pub fn sl_load_open_params(dw_mode: u32) -> Result<(u32, u32), i32> {
 }
 
 priv fn slpf_load(mut state: Shell32CState, this: u64, fname_va: u64, dw_mode: u32) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(base) = sl_pin(mut state, this, SL_FACE_PFILE) else { return E_INVALIDARG }
     let path = match sl_read_optional_wide(fname_va) {
@@ -842,7 +851,8 @@ priv fn slpf_load(mut state: Shell32CState, this: u64, fname_va: u64, dw_mode: u
 }
 
 priv fn slpf_save(mut state: Shell32CState, this: u64, fname_va: u64, f_remember: i32) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(base) = sl_pin(mut state, this, SL_FACE_PFILE) else { return E_INVALIDARG }
     let explicit = match sl_read_optional_wide(fname_va) {
@@ -911,7 +921,7 @@ pub fn dispatch_sl_pfile_slot(
     this: u64,
     a1: u64,
     a2: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     match slot {
         0u64 => i32_to_u64(sl_qi(mut state, this, SL_FACE_PFILE, a1, a2))
         1u64 => sl_add_ref(mut state, this, SL_FACE_PFILE).to_u64()
@@ -986,7 +996,8 @@ pub fn dispatch_sl_pfile_slot(
 // ---------------------------------------------------------------------------
 
 priv fn query_data_list(mut state: Shell32CState, psl: u64, required_slot: u64) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     if psl == 0u64 { return .None }
     let .Ok(dl) = com_qi_ptr(mut state, psl, IID_ISHELL_LINK_DATA_LIST) else { return .None }
@@ -999,7 +1010,8 @@ priv fn query_data_list(mut state: Shell32CState, psl: u64, required_slot: u64) 
 
 /// `#206` `Link_AddExtraDataSection(psl, pData)`.
 pub fn link_add_extra_data_section(mut state: Shell32CState, psl: u64, data_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     let .Ok(blk) = sl_snapshot_data_block(data_va) else { return WIN32_FALSE }
     let .Some(dl) = query_data_list(mut state, psl, 3u64) else { return WIN32_FALSE }
@@ -1019,7 +1031,8 @@ pub fn link_add_extra_data_section(mut state: Shell32CState, psl: u64, data_va: 
 
 /// `#207` `Link_ReadExtraDataSection(psl, dwSig)`.
 pub fn link_read_extra_data_section(mut state: Shell32CState, psl: u64, sig: u32) -> u64 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(dl) = query_data_list(mut state, psl, 4u64) else { return 0u64 }
     let out_va = internal_alloc(mut state, 8u64)
@@ -1039,7 +1052,8 @@ pub fn link_read_extra_data_section(mut state: Shell32CState, psl: u64, sig: u32
 
 /// `#208` `Link_RemoveExtraDataSection(psl, dwSig)`.
 pub fn link_remove_extra_data_section(mut state: Shell32CState, psl: u64, sig: u32) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(dl) = query_data_list(mut state, psl, 5u64) else { return WIN32_FALSE }
     let res = com_call_slot(mut state, dl, 5u64, sig.to_u64(), 0u64, 0u64)
@@ -1053,7 +1067,7 @@ pub fn link_remove_extra_data_section(mut state: Shell32CState, psl: u64, sig: u
 priv fn resolve_pidl_parsing_name(
     mut state: Shell32CState,
     pidl_bytes: [u8],
-) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     let .Ok((parent, child_off)) = Shell32CHost.sh_bind_to_parent(pidl_bytes, IID_ISHELL_FOLDER) else {
         return .None
     }
@@ -1111,7 +1125,7 @@ pub fn il_get_pseudo_name_w(
     pidl_va: u64,
     csidl: i32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     if pidl_va == 0u64 || out_va == 0u64 || !writable(out_va, 1u64, 2u64) { return WIN32_FALSE }
     let .Some(pidl_bytes) = read_pidl_checked(pidl_va, SL_MAX_PIDL_BYTES) else { return WIN32_FALSE }
     let folder = Shell32CHost.sh_get_special_folder_path(csidl) ?? ""

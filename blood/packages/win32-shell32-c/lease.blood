@@ -38,7 +38,8 @@ priv fn s32c_free_u(va: u64) needs {
 }
 
 priv fn s32c_alloc_bytes_u(data: [u8]) -> u64 needs {
-    port_guest_mem.GuestMemSys, Shell32CStateLease
+    port_guest_mem.GuestMemSys, Shell32CStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Shell32CStateLease.take() else { return 0u64 }
     let p = alloc_scratch_bytes(mut st, data)
@@ -47,7 +48,8 @@ priv fn s32c_alloc_bytes_u(data: [u8]) -> u64 needs {
 }
 
 priv fn s32c_alloc_guid_u(g: [u8; 16]) -> u64 needs {
-    port_guest_mem.GuestMemSys, Shell32CStateLease
+    port_guest_mem.GuestMemSys, Shell32CStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Shell32CStateLease.take() else { return 0u64 }
     let p = alloc_scratch_guid(mut st, g)
@@ -56,7 +58,8 @@ priv fn s32c_alloc_guid_u(g: [u8; 16]) -> u64 needs {
 }
 
 priv fn s32c_com_read_method_u(obj_va: u64, slot: u64) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease,
+    win32_rt_base.GuestIo
 } {
     if obj_va <= 0xFFFFu64 { return .None }
     let .Some(st) = Shell32CStateLease.take() else { return .None }
@@ -80,7 +83,7 @@ priv fn s32c_invoke_fn7_u(
     a4: u64,
     a5: u64,
     a6: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease, win32_rt_base.GuestIo } {
     if is_com_vtable_va(fn_va) {
         let slot = (fn_va - COM_VTABLE_BASE) / DISPATCH_STRIDE
         if slot == 72u64 { return .Some(i32_to_u64(s32c_slps_load_u(a0, a1))) }
@@ -99,20 +102,21 @@ priv fn s32c_invoke_fn7_u(
 
 priv fn s32c_com_call_slot_u(
     obj_va: u64, slot: u64, a1: u64, a2: u64, a3: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease, win32_rt_base.GuestIo } {
     let .Some(fn_va) = s32c_com_read_method_u(obj_va, slot) else { return .None }
     s32c_invoke_fn7_u(fn_va, obj_va, a1, a2, a3, 0u64, 0u64, 0u64)
 }
 
 priv fn s32c_com_call_slot6_u(
     obj_va: u64, slot: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease, win32_rt_base.GuestIo } {
     let .Some(fn_va) = s32c_com_read_method_u(obj_va, slot) else { return .None }
     s32c_invoke_fn7_u(fn_va, obj_va, a1, a2, a3, a4, a5, a6)
 }
 
 priv fn s32c_com_add_ref_u(obj_va: u64) -> bool needs {
-    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease,
+    win32_rt_base.GuestIo
 } {
     if s32c_com_read_method_u(obj_va, 2u64).is_none() { return false }
     let .Some(fn_va) = s32c_com_read_method_u(obj_va, 1u64) else { return false }
@@ -120,7 +124,8 @@ priv fn s32c_com_add_ref_u(obj_va: u64) -> bool needs {
 }
 
 priv fn s32c_com_release_u(obj_va: u64) needs {
-    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease,
+    win32_rt_base.GuestIo
 } {
     if obj_va == 0u64 { return }
     if s32c_com_read_method_u(obj_va, 2u64) is .Some(fn_va) {
@@ -129,7 +134,8 @@ priv fn s32c_com_release_u(obj_va: u64) needs {
 }
 
 priv fn s32c_com_qi_u(obj_va: u64, iid: [u8; 16]) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(qi_fn) = s32c_com_read_method_u(obj_va, 0u64) else { return .Err(E_FAIL) }
     let iid_va = s32c_alloc_guid_u(iid)
@@ -196,7 +202,8 @@ priv fn s32c_ensure_system_images_u() -> Option<[u64; 5]> needs {
 }
 
 priv fn s32c_file_icon_init_u(restore_cache: i32) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease,
+    win32_rt_base.GuestIo
 } {
     if restore_cache != 0i32 {
         set_last_error(ERR_NOT_SUPPORTED)
@@ -234,7 +241,8 @@ priv fn s32c_file_icon_init_u(restore_cache: i32) -> i32 needs {
 }
 
 priv fn s32c_overlay_location_u(obj_va: u64) -> Option<(str, CacheKey)> needs {
-    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease,
+    win32_rt_base.GuestIo
 } {
     if s32c_com_read_method_u(obj_va, 4u64).is_none() { return .None }
     let pbuf = s32c_alloc_u(MAX_PATH_CHARS * 2u64)
@@ -270,7 +278,8 @@ priv fn s32c_overlay_location_u(obj_va: u64) -> Option<(str, CacheKey)> needs {
 }
 
 priv fn s32c_ensure_overlays_u() needs {
-    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Shell32CStateLease.take() else { return }
     let .Some(imgs) = std.mem.take(mut st.images) else {
@@ -426,7 +435,8 @@ priv fn s32c_ensure_overlays_u() needs {
 }
 
 priv fn s32c_get_icon_overlay_index_u(file_va: u64, wide: bool, index: i32) -> Shell32CUnlockedResult needs {
-    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease,
+    win32_rt_base.GuestIo
 } {
     let name_opt: Option<str> = if file_va == 0u64 {
         .None
@@ -464,7 +474,8 @@ priv fn s32c_get_icon_overlay_index_u(file_va: u64, wide: bool, index: i32) -> S
 }
 
 priv fn s32c_psxa_activate_u(clsid: [u8; 16], root: u64, data: u64) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Ok(pages) = Shell32CHost.co_create_instance(clsid, CLSCTX_INPROC_SERVER, IID_ISHELL_PROP_SHEET_EXT) else {
         return .None
@@ -482,7 +493,8 @@ priv fn s32c_psxa_activate_u(clsid: [u8; 16], root: u64, data: u64) -> Option<u6
 }
 
 priv fn s32c_psxa_create_ex_u(root: u64, sub_va: u64, maximum: u32, data: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease,
+    win32_rt_base.GuestIo
 } {
     if maximum == 0u32 { return 0u64 }
     let sub: Option<str> = if sub_va == 0u64 {
@@ -542,7 +554,8 @@ priv fn s32c_psxa_create_ex_u(root: u64, sub_va: u64, maximum: u32, data: u64) -
 }
 
 priv fn s32c_psxa_destroy_u(array: u64) needs {
-    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Shell32CStateLease.take() else { return }
     let .Some(arr) = st.psxa_arrays.remove(array) else {
@@ -558,7 +571,8 @@ priv fn s32c_psxa_destroy_u(array: u64) needs {
 }
 
 priv fn s32c_propsheet_relay_u(page: u64, token: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Shell32CStateLease.take() else { return WIN32_FALSE }
     let .Some(call) = st.psxa_calls.remove(token) else {
@@ -592,7 +606,8 @@ priv fn s32c_propsheet_relay_u(page: u64, token: u64) -> i32 needs {
 }
 
 priv fn s32c_psxa_collect_u(array: u64, replace: Option<u32>, callback: u64, parameter: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease,
+    win32_rt_base.GuestIo
 } {
     if callback == 0u64 { return 0u32 }
     let .Some(st) = Shell32CStateLease.take() else { return 0u32 }
@@ -634,10 +649,11 @@ priv fn s32c_psxa_collect_u(array: u64, replace: Option<u32>, callback: u64, par
 }
 
 priv fn s32c_printers_add_pages_u(printer_name_va: u64, lpsh: u64) needs {
-    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease,
+    win32_rt_base.GuestIo
 } {
     if printer_name_va == 0u64 || lpsh == 0u64
-        || !Shell32CHost.is_accessible(lpsh, PSH_MIN_SIZE, true) { return }
+        || !host_accessible_io(lpsh, PSH_MIN_SIZE, true) { return }
     if (rd_u32(lpsh) ?? 0u32).to_u64() < PSH_MIN_SIZE { return }
     let .Ok(name) = read_text(printer_name_va, true, 1024u64) else { return }
     if name.trim().is_empty() { return }
@@ -671,7 +687,8 @@ priv fn s32c_printers_add_pages_u(printer_name_va: u64, lpsh: u64) needs {
 }
 
 priv fn s32c_sh_update_image_u(name_va: u64, wide: bool, source: i32, flags: u32, index: i32) needs {
-    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease,
+    win32_rt_base.GuestIo
 } {
     let tid = Shell32CHost.current_tid()
     let .Some(st) = Shell32CStateLease.take() else { return }
@@ -697,7 +714,8 @@ priv fn s32c_sh_update_image_u(name_va: u64, wide: bool, source: i32, flags: u32
 }
 
 priv fn s32c_com_retain_hr_u(obj_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease,
+    win32_rt_base.GuestIo
 } {
     if s32c_com_read_method_u(obj_va, 2u64).is_none() { return E_POINTER }
     let .Some(fn_va) = s32c_com_read_method_u(obj_va, 1u64) else { return E_POINTER }
@@ -710,7 +728,7 @@ priv fn s32c_stream_read_exact_u(
     got_va: u64,
     mut total_read: u64,
     want: u64,
-) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease } {
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease, win32_rt_base.GuestIo } {
     let .Some(end_tot) = checked_add64(total_read, want) else { return .Err(STG_E_READFAULT) }
     if end_tot > SL_MAX_LINK_BYTES { return .Err(STG_E_READFAULT) }
     let out: Vec<u8> = Vec.with_capacity(want)
@@ -739,7 +757,7 @@ priv fn s32c_stream_try_read_u32_u(
     buf_va: u64,
     got_va: u64,
     mut total_read: u64,
-) -> Result<Option<u32>, i32> needs { port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease } {
+) -> Result<Option<u32>, i32> needs { port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease, win32_rt_base.GuestIo } {
     let raw: [u8; 4] = [0u8; 4]
     let filled: u64 = 0u64
     while filled < 4u64 {
@@ -772,7 +790,8 @@ priv fn s32c_stream_try_read_u32_u(
 }
 
 priv fn s32c_read_shllink_stream_u(stream_va: u64) -> Result<ShellLinkData, i32> needs {
-    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease,
+    win32_rt_base.GuestIo
 } {
     let buf_va = s32c_alloc_u(0x4000u64)
     let got_va = s32c_alloc_u(4u64)
@@ -873,7 +892,8 @@ priv fn s32c_read_shllink_stream_u(stream_va: u64) -> Result<ShellLinkData, i32>
 }
 
 priv fn s32c_write_all_stream_u(stream_va: u64, data: [u8]) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease,
+    win32_rt_base.GuestIo
 } {
     if data.is_empty() { return S_OK }
     let buf_va = s32c_alloc_u(min64(data.len(), 0x4000u64))
@@ -912,7 +932,8 @@ priv fn s32c_sl_unpin_u(base: u64) needs { port_guest_mem.GuestMemSys, Shell32CS
 }
 
 priv fn s32c_slps_load_u(this: u64, pstm: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st0) = Shell32CStateLease.take() else { return E_FAIL }
     let base_opt = sl_pin(mut st0, this, SL_FACE_PSTREAM)
@@ -959,7 +980,8 @@ priv fn s32c_slps_load_u(this: u64, pstm: u64) -> i32 needs {
 }
 
 priv fn s32c_slps_save_u(this: u64, pstm: u64, clear_dirty: i32) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st0) = Shell32CStateLease.take() else { return E_FAIL }
     let base_opt = sl_pin(mut st0, this, SL_FACE_PSTREAM)
@@ -1003,7 +1025,8 @@ priv fn s32c_slps_save_u(this: u64, pstm: u64, clear_dirty: i32) -> i32 needs {
 }
 
 priv fn s32c_query_data_list_u(psl: u64, required_slot: u64) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease,
+    win32_rt_base.GuestIo
 } {
     if psl == 0u64 { return .None }
     let .Ok(dl) = s32c_com_qi_u(psl, IID_ISHELL_LINK_DATA_LIST) else { return .None }
@@ -1015,7 +1038,8 @@ priv fn s32c_query_data_list_u(psl: u64, required_slot: u64) -> Option<u64> need
 }
 
 priv fn s32c_link_add_u(psl: u64, data_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Ok(blk) = sl_snapshot_data_block(data_va) else { return WIN32_FALSE }
     let .Some(dl) = s32c_query_data_list_u(psl, 3u64) else { return WIN32_FALSE }
@@ -1034,7 +1058,8 @@ priv fn s32c_link_add_u(psl: u64, data_va: u64) -> i32 needs {
 }
 
 priv fn s32c_link_read_u(psl: u64, sig: u32) -> u64 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(dl) = s32c_query_data_list_u(psl, 4u64) else { return 0u64 }
     let out_va = s32c_alloc_u(8u64)
@@ -1053,7 +1078,8 @@ priv fn s32c_link_read_u(psl: u64, sig: u32) -> u64 needs {
 }
 
 priv fn s32c_link_remove_u(psl: u64, sig: u32) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(dl) = s32c_query_data_list_u(psl, 5u64) else { return WIN32_FALSE }
     let res = s32c_com_call_slot_u(dl, 5u64, sig.to_u64(), 0u64, 0u64)
@@ -1068,7 +1094,7 @@ priv fn s32c_sh_wait_for_file_to_open_u(
     pidl: u64,
     flags: u32,
     timeout: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease, win32_rt_base.GuestIo } {
     if flags == 0u32 || (flags & ((WOPO_CREATE | WOPO_DEC | WOPO_INC) ^ 0xFFFF_FFFFu32)) != 0u32 {
         set_last_error(ERR_INVALID_FLAGS)
         return WIN32_FALSE
@@ -1157,11 +1183,12 @@ priv fn s32c_sh_wait_for_file_to_open_u(
 }
 
 /// Dispatch callback-invoking `win32_shell32_c` tokens under `Shell32CStateLease`.
-pub fn try_dispatch_unlocked(
+pub fn try_dispatch_unlocked_io(
     va: u64,
     a: Win64Args,
 ) -> Shell32CUnlockedResult needs {
-    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease,
+    win32_rt_base.GuestIo
 } {
     if va == INTERNAL_W25_ICON_IDS_VA {
         return .Handled(write_builtin_icon_ids(a.rcx, a.rdx))
@@ -1230,5 +1257,17 @@ pub fn try_dispatch_unlocked(
         92u32 => .Handled(s32c_psxa_create_ex_u(a.rcx, a.rdx, low_u32(a.r8), a.r9))
         93u32 => .Handled(i32_to_u64(s32c_file_icon_init_u(low_u32(a.rcx).cast_signed())))
         _ => .Fallback
+    }
+}
+
+/// Legacy wrapper delegating to `try_dispatch_unlocked_io` under `win32_rt_base.GuestIo.Direct`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> Shell32CUnlockedResult needs {
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
     }
 }

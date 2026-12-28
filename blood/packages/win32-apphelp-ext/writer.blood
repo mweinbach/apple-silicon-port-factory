@@ -83,7 +83,7 @@ pub fn sdb_string_index_key(text: str) -> Option<u64> {
 priv fn writer_scratch_path(
     name: u64,
     path_type: u32,
-) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     if path_type > 1u32 { return .Err(ERR_INVALID_PARAMETER) }
     let .Ok(raw) = guest_rd_terminated_text(name, true, MAX_PATH_WCHARS) else {
         return .Err(ERR_INVALID_PARAMETER)
@@ -109,7 +109,7 @@ pub fn writer_create(
     mut st: ApphelpExtState,
     name: u64,
     path_type: u32,
-) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     let path = writer_scratch_path(name, path_type)?
     let check = ApphelpExtHost.resolve_guest_path(path, false)?
     if check.exists { return .Err(ERR_FILE_EXISTS) }
@@ -373,7 +373,7 @@ pub fn sdb_write_binary_tag(
     tag: u16,
     data_va: u64,
     length: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     let w = match take_editable_writer(mut st, handle) {
         .Ok(x) => move x
         .Err(e) => { set_last_err(e); return 0u32 }
@@ -405,7 +405,7 @@ pub fn sdb_write_binary_tag_from_file(
     handle: u64,
     tag: u16,
     name: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     if (tag & TAG_TYPE_MASK) != TAG_TYPE_BINARY {
         set_last_err(ERR_INVALID_PARAMETER)
         return 0u32
@@ -437,7 +437,7 @@ pub fn sdb_write_string_tag(
     handle: u64,
     tag: u16,
     name: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     let w = match take_editable_writer(mut st, handle) {
         .Ok(x) => move x
         .Err(e) => { set_last_err(e); return 0u32 }
@@ -463,7 +463,7 @@ pub fn sdb_write_string_tag_direct(
     handle: u64,
     tag: u16,
     data_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     let w = match take_editable_writer(mut st, handle) {
         .Ok(x) => move x
         .Err(e) => { set_last_err(e); return 0u32 }
@@ -586,7 +586,7 @@ pub fn sdb_end_write_list_tag(
 
 pub fn sdb_make_index_key_from_string(
     name: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     let raw = match guest_rd_wstr_bytes(name, WRITER_MAX_STRING_UNITS) {
         .Ok(b) => move b
         .Err(e) => { set_last_err(e); return 0u64 }
@@ -605,7 +605,7 @@ pub fn sdb_declare_index(
     count: u32,
     unique: i32,
     id_out: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     let w = match take_editable_writer(mut st, handle) {
         .Ok(x) => move x
         .Err(e) => { set_last_err(e); return 0u32 }
@@ -741,7 +741,7 @@ pub fn sdb_get_index(
     target: u16,
     key: u16,
     flags_out: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     let .Some(db) = st.pdbs.get_view(handle) else { return TAGID_NULL }
     let .Some(span) = pdb_find_index(db.bytes.view_of(), target, key, true) else { return TAGID_NULL }
     if flags_out != 0u64 {
@@ -758,7 +758,7 @@ pub fn sdb_find_first_dword_indexed_tag(
     key: u16,
     value: u32,
     info_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     if (key & TAG_TYPE_MASK) != TAG_TYPE_DWORD || !guest_ok(info_va, 40u64, true) {
         return TAGID_NULL
     }
@@ -793,7 +793,7 @@ pub fn sdb_find_next_dword_indexed_tag(
     st: ApphelpExtState,
     handle: u64,
     info_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     if !guest_ok(info_va, 40u64, false) || !guest_ok(info_va, 40u64, true) {
         return TAGID_NULL
     }
@@ -840,7 +840,7 @@ pub fn sdb_find_first_string_indexed_tag(
     key: u16,
     name_va: u64,
     info_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     let kty = key & TAG_TYPE_MASK
     if (kty != TAG_TYPE_STRINGREF && kty != TAG_TYPE_STRING) || !guest_ok(info_va, 40u64, true) {
         return TAGID_NULL
@@ -879,7 +879,7 @@ pub fn sdb_find_next_string_indexed_tag(
     st: ApphelpExtState,
     handle: u64,
     info_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     if !guest_ok(info_va, 40u64, false) || !guest_ok(info_va, 40u64, true) {
         return TAGID_NULL
     }

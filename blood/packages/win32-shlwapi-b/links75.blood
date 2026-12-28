@@ -72,7 +72,7 @@ priv fn generate_url_file_contents(
     wide_url: [u16],
     ansi_url: [u8],
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     let clean = for u in wide_url {
         if u > 0x7Fu16 { break false }
     } else { true }
@@ -99,7 +99,7 @@ priv fn fn_create_url_file_contents_w(
     mut state: ShlwapiBState,
     url_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     if url_va == 0u64 { return E_INVALIDARG }
     if out_va != 0u64 {
         if !valid_buffer(out_va, 8u64, true) { return E_POINTER }
@@ -115,7 +115,7 @@ priv fn fn_create_url_file_contents_a(
     mut state: ShlwapiBState,
     url_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     if url_va == 0u64 { return E_INVALIDARG }
     if out_va != 0u64 {
         if !valid_buffer(out_va, 8u64, true) { return E_POINTER }
@@ -132,7 +132,7 @@ priv fn check_disk_for_media_drive(
     hwnd: u64,
     site: u64,
     drive: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     let .Some(root) = path_build_root_units(drive) else { return WIN_FALSE }
     let root_va = alloc_scratch_w(mut state, root.view_of())
     if root_va == 0u64 { return WIN_FALSE }
@@ -167,7 +167,7 @@ priv fn fn_sh_check_disk_for_media_w(
     hwnd: u64,
     site: u64,
     path_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     if path_va == 0u64 { return WIN_FALSE }
     let .Some(wide) = checked_wide_units(path_va, MAX_URL_INPUT) else {
         set_last_error(ERR_NOACCESS)
@@ -183,7 +183,7 @@ priv fn fn_sh_check_disk_for_media_a(
     hwnd: u64,
     site: u64,
     path_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     if path_va == 0u64 { return WIN_FALSE }
     let .Some(ansi) = checked_ansi_bytes(path_va, MAX_URL_INPUT) else {
         set_last_error(ERR_NOACCESS)
@@ -209,7 +209,7 @@ priv fn fn_assoc_make_file_exts_to_app_w(
     mut state: ShlwapiBState,
     ext_va: u64,
     app_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     if ext_va == 0u64 { return E_INVALIDARG }
     let .Some(ext_u) = checked_wide_units(ext_va, 260u64) else { return E_POINTER }
     if !valid_ext_component(ext_u.view_of()) { return E_INVALIDARG }
@@ -243,7 +243,7 @@ priv fn fn_assoc_make_file_exts_to_app_a(
     mut state: ShlwapiBState,
     ext_va: u64,
     app_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     if ext_va == 0u64 { return E_INVALIDARG }
     let .Some(ext_a) = checked_ansi_bytes(ext_va, 260u64) else { return E_POINTER }
     let ext_w = cp1252_or_utf8_to_units(ext_a.view_of())
@@ -278,7 +278,7 @@ priv fn fn_sh_load_persisted_data_object(
     mut state: ShlwapiBState,
     punk: u64,
     ppdo: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     if ppdo == 0u64 || !valid_buffer(ppdo, 8u64, true) { return E_POINTER }
     let _ = wr_u64(ppdo, 0u64)
     if punk == 0u64 { return E_INVALIDARG }
@@ -302,7 +302,7 @@ priv fn fn_iunknown_proffer_service_old(
     sid_service_va: u64,
     provider: u64,
     cookie_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     if sid_proffer_va == 0u64 || !valid_buffer(sid_proffer_va, 16u64, false) { return E_POINTER }
     if site == 0u64 { return E_FAIL }
     if !valid_table(site, 0u64) { return E_POINTER }
@@ -351,7 +351,7 @@ priv fn fn_get_template_info_from_handle(
     file_handle: u64,
     hash_out: u64,
     size_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     if hash_out == 0u64 || !valid_buffer(hash_out, MD5_DIGEST_LEN, true)
         || size_out == 0u64 || !valid_buffer(size_out, 4u64, true)
         || ranges_overlap(hash_out, MD5_DIGEST_LEN, size_out, 4u64)

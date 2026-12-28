@@ -27,17 +27,17 @@ priv fn pidl_heap_extent(ptr: u64) -> u64 needs { ShdocvwExtHost } {
 
 priv fn validate_child_pidl(
     pidl_va: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     if pidl_va < MIN_USER_ADDR { return .Err(E_INVALIDARG) }
     let extent = pidl_heap_extent(pidl_va)
-    if extent < 4u64 || !ShdocvwExtHost.is_accessible(pidl_va, 2u64, false) {
+    if extent < 4u64 || !host_guest_accessible(pidl_va, 2u64, false) {
         return .Err(E_INVALIDARG)
     }
     let cb = rd_u16_raw(pidl_va).to_u64()
     if cb < 2u64 { return .Err(E_INVALIDARG) }
     let .Some(total) = checked_add64(cb, 2u64) else { return .Err(E_INVALIDARG) }
     if total > DRAG_MAX_PIDL_BYTES || total > extent { return .Err(E_INVALIDARG) }
-    if !ShdocvwExtHost.is_accessible(pidl_va, total, false) { return .Err(E_INVALIDARG) }
+    if !host_guest_accessible(pidl_va, total, false) { return .Err(E_INVALIDARG) }
     let .Some(next_addr) = checked_add64(pidl_va, cb) else { return .Err(E_INVALIDARG) }
     if rd_u16_raw(next_addr) != 0u16 { return .Err(E_INVALIDARG) }
     .Ok(total)
@@ -51,7 +51,7 @@ priv struct ParsedPidl {
 
 priv fn validate_absolute_pidl(
     pidl_va: u64,
-) -> Result<ParsedPidl, i32> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> Result<ParsedPidl, i32> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     if pidl_va < MIN_USER_ADDR { return .Err(E_INVALIDARG) }
     let extent = pidl_heap_extent(pidl_va)
     let off = 0u64
@@ -61,7 +61,7 @@ priv fn validate_absolute_pidl(
         let .Some(hdr_end) = checked_add64(off, 2u64) else { return .Err(E_INVALIDARG) }
         if hdr_end > extent || hdr_end > DRAG_MAX_PIDL_BYTES { return .Err(E_INVALIDARG) }
         let .Some(field) = checked_add64(pidl_va, off) else { return .Err(E_INVALIDARG) }
-        if !ShdocvwExtHost.is_accessible(field, 2u64, false) { return .Err(E_INVALIDARG) }
+        if !host_guest_accessible(field, 2u64, false) { return .Err(E_INVALIDARG) }
         let cb = rd_u16_raw(field).to_u64()
         if cb == 0u64 {
             if items == 0u64 { return .Err(E_INVALIDARG) }
@@ -108,7 +108,7 @@ priv fn parse_inner_pidl(bytes: Vec<u8>, start: u64, end_limit: u64) -> Result<P
 priv fn release_watched_com(
     obj: u64,
     watch: MethodWatch,
-) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     if method_watch_target(watch, 2u64) is .Ok(release_va) {
         let _ = ShdocvwExtHost.call_guest9(release_va, obj, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
     }
@@ -118,7 +118,7 @@ priv fn set_preferred_drop_effect(
     mut state: ShdocvwExtState,
     pdtobj: u64,
     dw_effect: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let set_data = match com_method_target(pdtobj, 7u64) {
         .Ok(addr) => addr
         .Err(hr) => return hr
@@ -157,7 +157,7 @@ priv fn set_preferred_drop_effect(
     hr
 }
 
-priv fn touch_shell_ole_allocator() needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+priv fn touch_shell_ole_allocator() needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     if ShdocvwExtHost.sh_get_malloc() is .Ok(alloc) && alloc != 0u64 {
         if com_method_target(alloc, 2u64) is .Ok(rel) {
             let _ = ShdocvwExtHost.call_guest9(rel, alloc, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
@@ -168,7 +168,7 @@ priv fn touch_shell_ole_allocator() needs { port_guest_mem.GuestMemSys, ShdocvwE
 priv fn init_drag_source_helper(
     hwnd: u64,
     pdtobj: u64,
-) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let raw_dsh = match ShdocvwExtHost.co_create_instance(
         clsid_drag_drop_helper(),
         0u64,
@@ -194,7 +194,7 @@ pub fn drag_drop(
     pidl_va: u64,
     dw_pref_effect: u32,
     pdw_effect_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let effect_out = if pdw_effect_va == 0u64 {
         OutputSpan {}
     } else {
@@ -347,7 +347,7 @@ pub fn drag_drop(
     }
     wr_u64_raw(child_slot_va, pidl_child_va)
     let iid_data = iid_idataobject()
-    let _ = (try port_guest_mem.write_from(iid_va, iid_data.bytes)).is_ok()
+    let _ = win32_rt_base.write_bytes_io(iid_va, iid_data.bytes)
     wr_u64_raw(dtobj_out_va, 0u64)
     let ui_hr = match ShdocvwExtHost.call_guest9(get_ui_va, psf_obj, 0u64, 1u64, child_slot_va, iid_va, 0u64, dtobj_out_va, 0u64, 0u64) {
         .Some(v) => low_i32(v)

@@ -39,7 +39,8 @@ pub fn sh_format_drive(owner: u64, drive: u32, _format: u32, options: u32) -> u3
 }
 
 pub fn sh_is_file_available_offline(name_va: u64, status_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     if status_va != 0u64 && !writable(status_va, 1u64, 4u64) {
         return E_POINTER
@@ -130,7 +131,8 @@ priv fn recycle_inspect_drive(
 }
 
 priv fn recycle_totals(root_va: u64, wide: bool, empty_op: bool) -> Result<(u64, u64), i32> needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     let name = if root_va == 0u64 {
         ""
@@ -167,7 +169,8 @@ priv fn recycle_totals(root_va: u64, wide: bool, empty_op: bool) -> Result<(u64,
 }
 
 pub fn sh_query_recycle_bin(root_va: u64, wide: bool, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     if !readable(out_va, RB_INFO_SIZE, 1u64) || !writable(out_va, RB_INFO_SIZE, 1u64) {
         return E_INVALIDARG
@@ -186,7 +189,8 @@ pub fn sh_query_recycle_bin(root_va: u64, wide: bool, out_va: u64) -> i32 needs 
 }
 
 pub fn sh_empty_recycle_bin(owner: u64, root_va: u64, wide: bool, flags: u32) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     if (flags & (7u32 ^ 0xFFFF_FFFFu32)) != 0u32 { return E_INVALIDARG }
     if !valid_owner_hwnd(owner) { return hresult_from_win32(ERR_INVALID_WINDOW_HANDLE) }
@@ -287,7 +291,8 @@ priv fn wait_finish_removed(entry: WaitEntry) needs { Shell32CHost } {
 
 /// `#103` `SignalFileOpen(LPCITEMIDLIST pidl)`.
 pub fn signal_file_open(state: Shell32CState, pidl: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(pb) = read_pidl_checked(pidl, WAITOP_MAX_PIDL_BYTES) else {
         set_last_error(ERR_INVALID_PARAMETER)
@@ -311,7 +316,7 @@ pub fn sh_wait_for_file_to_open(
     pidl: u64,
     flags: u32,
     timeout: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     if flags == 0u32 || (flags & ((WOPO_CREATE | WOPO_DEC | WOPO_INC) ^ 0xFFFF_FFFFu32)) != 0u32 {
         set_last_error(ERR_INVALID_FLAGS)
         return WIN32_FALSE
@@ -393,7 +398,8 @@ pub fn sh_wait_for_file_to_open(
 
 /// `#648` `SHWaitOp_Operate(HANDLE hMem, DWORD dwProcId)`.
 pub fn sh_wait_op_operate(mut state: Shell32CState, h_mem: u64, dw_proc_id: u32) needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     if h_mem == 0u64 {
         set_last_error(ERR_INVALID_HANDLE)

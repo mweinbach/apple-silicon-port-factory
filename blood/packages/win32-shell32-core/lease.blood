@@ -50,7 +50,7 @@ priv fn s32c_com_call_unlocked(
     a2: u64,
     a3: u64,
     a4: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32CoreHost, Shell32CoreStateLease } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32CoreHost, Shell32CoreStateLease, win32_rt_base.GuestIo } {
     if iface_va == 0u64 { return .None }
     let .Some(st) = Shell32CoreStateLease.take() else { return .None }
     if is_owned_com_object(st, iface_va) {
@@ -69,7 +69,7 @@ priv fn s32c_com_call_hr_unlocked(
     a0: u64,
     a1: u64,
     a2: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, Shell32CoreStateLease } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, Shell32CoreStateLease, win32_rt_base.GuestIo } {
     match s32c_com_call_unlocked(iface_va, slot, a0, a1, a2, 0u64, 0u64) {
         .Some(v) => low_u32(v).cast_signed()
         .None => E_NOINTERFACE
@@ -77,7 +77,8 @@ priv fn s32c_com_call_hr_unlocked(
 }
 
 priv fn s32c_com_release_unlocked(iface_va: u64) needs {
-    port_guest_mem.GuestMemSys, Shell32CoreHost, Shell32CoreStateLease
+    port_guest_mem.GuestMemSys, Shell32CoreHost, Shell32CoreStateLease,
+    win32_rt_base.GuestIo
 } {
     if iface_va != 0u64 {
         let _ = s32c_com_call_unlocked(iface_va, 2u32, 0u64, 0u64, 0u64, 0u64, 0u64)
@@ -88,7 +89,7 @@ priv fn s32c_return_com_unlocked(
     obj: u64,
     riid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, Shell32CoreStateLease } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, Shell32CoreStateLease, win32_rt_base.GuestIo } {
     let hr = s32c_com_call_hr_unlocked(obj, 0u32, riid_va, out_va, 0u64)
     s32c_com_release_unlocked(obj)
     hr
@@ -97,7 +98,7 @@ priv fn s32c_return_com_unlocked(
 priv fn s32c_extract_global_unlocked(
     object: u64,
     cf: u16,
-) -> (i32, u64, u64) needs { port_guest_mem.GuestMemSys, Shell32CoreHost, Shell32CoreStateLease } {
+) -> (i32, u64, u64) needs { port_guest_mem.GuestMemSys, Shell32CoreHost, Shell32CoreStateLease, win32_rt_base.GuestIo } {
     if cf == 0u16 { return (DV_E_FORMATETC, 0u64, 0u64) }
     let scratch = s32c_alloc_unlocked(56u64)
     if scratch == 0u64 { return (E_OUTOFMEMORY, 0u64, 0u64) }
@@ -129,7 +130,8 @@ priv fn s32c_finish_medium_unlocked(scratch: u64) needs {
 }
 
 priv fn shell_find_computer_unlocked() -> Shell32CoreUnlockedResult needs {
-    port_guest_mem.GuestMemSys, Shell32CoreHost, Shell32CoreStateLease
+    port_guest_mem.GuestMemSys, Shell32CoreHost, Shell32CoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Shell32CoreStateLease.take() else { return .StateUnavailable }
     if st.find_computer_depth >= 8u32 {
@@ -179,7 +181,8 @@ priv fn shell_create_item_array_from_do_unlocked(
     iid_va: u64,
     out_va: u64,
 ) -> Shell32CoreUnlockedResult needs {
-    port_guest_mem.GuestMemSys, Shell32CoreHost, Shell32CoreStateLease
+    port_guest_mem.GuestMemSys, Shell32CoreHost, Shell32CoreStateLease,
+    win32_rt_base.GuestIo
 } {
     if out_va == 0u64 { return .Handled(i32_to_u64(E_POINTER)) }
     let _ = wr_u64(out_va, 0u64)
@@ -236,7 +239,8 @@ priv fn shell_get_item_from_do_unlocked(
     iid_va: u64,
     out_va: u64,
 ) -> Shell32CoreUnlockedResult needs {
-    port_guest_mem.GuestMemSys, Shell32CoreHost, Shell32CoreStateLease
+    port_guest_mem.GuestMemSys, Shell32CoreHost, Shell32CoreStateLease,
+    win32_rt_base.GuestIo
 } {
     if out_va == 0u64 { return .Handled(i32_to_u64(E_POINTER)) }
     let _ = wr_u64(out_va, 0u64)
@@ -318,7 +322,7 @@ priv fn shell_get_item_from_do_unlocked(
 priv fn s32c_com_qi_guid_unlocked(
     obj: u64,
     iid: port_bytes.Guid,
-) -> (i32, u64) needs { port_guest_mem.GuestMemSys, Shell32CoreHost, Shell32CoreStateLease } {
+) -> (i32, u64) needs { port_guest_mem.GuestMemSys, Shell32CoreHost, Shell32CoreStateLease, win32_rt_base.GuestIo } {
     let scratch = s32c_alloc_unlocked(24u64)
     if scratch == 0u64 { return (E_OUTOFMEMORY, 0u64) }
     let _ = wr_guid(scratch, iid)
@@ -333,7 +337,7 @@ priv fn s32c_get_persisted_pidl_unlocked(
     obj: u64,
     iid: port_bytes.Guid,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, Shell32CoreStateLease } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, Shell32CoreStateLease, win32_rt_base.GuestIo } {
     let (hr, persist) = s32c_com_qi_guid_unlocked(obj, iid)
     if hr < 0i32 || persist == 0u64 {
         return if hr < 0i32 { hr } else { E_NOINTERFACE }
@@ -346,7 +350,7 @@ priv fn s32c_get_persisted_pidl_unlocked(
 priv fn s32c_get_id_list_from_object_unlocked(
     punk: u64,
     ppidl_va: u64,
-) -> Shell32CoreUnlockedResult needs { port_guest_mem.GuestMemSys, Shell32CoreHost, Shell32CoreStateLease } {
+) -> Shell32CoreUnlockedResult needs { port_guest_mem.GuestMemSys, Shell32CoreHost, Shell32CoreStateLease, win32_rt_base.GuestIo } {
     if ppidl_va == 0u64 { return .Handled(i32_to_u64(E_POINTER)) }
     let _ = wr_u64(ppidl_va, 0u64)
     if punk == 0u64 { return .Handled(i32_to_u64(E_NOINTERFACE)) }
@@ -410,7 +414,7 @@ priv fn s32c_get_item_from_object_unlocked(
     obj: u64,
     iid_va: u64,
     out_va: u64,
-) -> Shell32CoreUnlockedResult needs { port_guest_mem.GuestMemSys, Shell32CoreHost, Shell32CoreStateLease } {
+) -> Shell32CoreUnlockedResult needs { port_guest_mem.GuestMemSys, Shell32CoreHost, Shell32CoreStateLease, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return .Handled(i32_to_u64(E_POINTER)) }
     let _ = wr_u64(out_va, 0u64)
     let scratch = s32c_alloc_unlocked(8u64)
@@ -439,7 +443,7 @@ priv fn s32c_browse_show_unlocked(
     hwnd: u64,
     move sel_opt: Option<BrowseSelection>,
     notify: bool,
-) needs { port_guest_mem.GuestMemSys, Shell32CoreHost, Shell32CoreStateLease } {
+) needs { port_guest_mem.GuestMemSys, Shell32CoreHost, Shell32CoreStateLease, win32_rt_base.GuestIo } {
     let .Some(st) = Shell32CoreStateLease.take() else { return }
     let idx = std.u64.MAX
     for i in 0u64..st.dialogs.len() {
@@ -528,7 +532,7 @@ priv fn s32c_dialog_proc_unlocked(
     msg: u32,
     wp: u64,
     lp: u64,
-) -> Shell32CoreUnlockedResult needs { port_guest_mem.GuestMemSys, Shell32CoreHost, Shell32CoreStateLease } {
+) -> Shell32CoreUnlockedResult needs { port_guest_mem.GuestMemSys, Shell32CoreHost, Shell32CoreStateLease, win32_rt_base.GuestIo } {
     let .Some(st) = Shell32CoreStateLease.take() else { return .StateUnavailable }
     let idx = std.u64.MAX
     if msg == WM_INITDIALOG {
@@ -728,7 +732,7 @@ priv fn s32c_dialog_proc_unlocked(
 priv fn s32c_browse_for_folder_unlocked(
     info_va: u64,
     wide: bool,
-) -> Shell32CoreUnlockedResult needs { port_guest_mem.GuestMemSys, Shell32CoreHost, Shell32CoreStateLease } {
+) -> Shell32CoreUnlockedResult needs { port_guest_mem.GuestMemSys, Shell32CoreHost, Shell32CoreStateLease, win32_rt_base.GuestIo } {
     let field_56 = checked_add64(info_va, 56u64) ?? 0u64
     if !readable(info_va, 64u64) || !writable(field_56, 4u64) {
         set_last_error(ERROR_INVALID_PARAMETER)
@@ -873,11 +877,12 @@ priv fn s32c_browse_for_folder_unlocked(
 }
 
 /// Dispatch callback-invoking `win32_shell32_core` tokens under `Shell32CoreStateLease`.
-pub fn try_dispatch_unlocked(
+pub fn try_dispatch_unlocked_io(
     va: u64,
     a: Win64Args,
 ) -> Shell32CoreUnlockedResult needs {
-    port_guest_mem.GuestMemSys, Shell32CoreHost, Shell32CoreStateLease
+    port_guest_mem.GuestMemSys, Shell32CoreHost, Shell32CoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let dlg_proc_va = DISPATCH_BASE + COM_VTABLE_OFFSET + VT_DIALOG_PROC.to_u64() * DISPATCH_STRIDE
     if va == dlg_proc_va {
@@ -908,4 +913,16 @@ pub fn try_dispatch_unlocked(
         return s32c_get_item_from_object_unlocked(a.rcx, a.rdx, a.r8)
     }
     .Fallback
+}
+
+/// Legacy wrapper delegating to `try_dispatch_unlocked_io` under `win32_rt_base.GuestIo.Direct`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> Shell32CoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, Shell32CoreHost, Shell32CoreStateLease
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
+    }
 }

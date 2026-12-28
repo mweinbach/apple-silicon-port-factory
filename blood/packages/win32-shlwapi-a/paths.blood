@@ -22,18 +22,18 @@ priv const W_STAR: u16 = 0x2Au16
 priv const W_QMARK: u16 = 0x3Fu16
 priv const W_SEMI: u16 = 0x3Bu16
 
-pub fn path_build_root_a(out: u64, drive: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn path_build_root_a(out: u64, drive: i32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out != 0u64 && drive >= 0i32 && drive < 26i32 {
         let ch: u8 = 'A' + low_u8(drive.to_u64())
-        port_guest_mem.GuestMemSys.wr_u8(out, ch)
-        port_guest_mem.GuestMemSys.wr_u8(out + 1u64, ':')
-        port_guest_mem.GuestMemSys.wr_u8(out + 2u64, '\\')
-        port_guest_mem.GuestMemSys.wr_u8(out + 3u64, 0u8)
+        gio_wr_u8(out, ch)
+        gio_wr_u8(out + 1u64, ':')
+        gio_wr_u8(out + 2u64, '\\')
+        gio_wr_u8(out + 3u64, 0u8)
     }
     out
 }
 
-pub fn path_is_file_spec_a(path: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn path_is_file_spec_a(path: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     let .Some(bytes) = checked_cstr_z(path, DEFAULT_MAX_STR_LEN) else { return FALSE }
     let i: u64 = 0u64
     let n = bytes.len()
@@ -49,7 +49,7 @@ pub fn path_is_file_spec_a(path: u64) -> i32 needs { port_guest_mem.GuestMemSys,
     TRUE
 }
 
-pub fn path_is_file_spec_w(path: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn path_is_file_spec_w(path: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     let .Some(units) = checked_wstr_z(path, DEFAULT_MAX_STR_LEN) else { return FALSE }
     for i in 0u64..units.len() {
         let u = units[i]
@@ -72,7 +72,7 @@ pub fn drive_number_w(units: [u16]) -> i32 {
     -1i32
 }
 
-pub fn path_get_drive_number_a(path: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_get_drive_number_a(path: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let bytes = read_cstr_raw(path, 2u64)
     drive_number_a(bytes.view_of())
 }
@@ -105,24 +105,24 @@ priv fn skip_root_w_idx(s: [u16]) -> Option<u64> {
     .None
 }
 
-pub fn path_skip_root_a(path: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn path_skip_root_a(path: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if path == 0u64 { return 0u64 }
     let s = read_cstr_raw(path, DEFAULT_MAX_STR_LEN)
     let .Some(n) = skip_root_a_idx(s.view_of()) else { return 0u64 }
     path + n
 }
 
-pub fn path_skip_root_w(path: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn path_skip_root_w(path: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if path == 0u64 { return 0u64 }
     let s = read_wstr_raw(path, DEFAULT_MAX_STR_LEN)
     let .Some(n) = skip_root_w_idx(s.view_of()) else { return 0u64 }
     path + n * 2u64
 }
 
-pub fn path_skip_leading_slashes_a(path: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn path_skip_leading_slashes_a(path: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if path != 0u64
-        && port_guest_mem.GuestMemSys.rd_u8(path) == '/'
-        && port_guest_mem.GuestMemSys.rd_u8(path + 1u64) == '/'
+        && gio_rd_u8(path) == '/'
+        && gio_rd_u8(path + 1u64) == '/'
     {
         path + 2u64
     } else {
@@ -146,12 +146,12 @@ pub fn is_unc_server_w(s: [u16]) -> bool {
     true
 }
 
-pub fn path_is_unc_server_a(path: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_is_unc_server_a(path: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let s = read_cstr_raw(path, DEFAULT_MAX_STR_LEN)
     if is_unc_server_a(s.view_of()) { TRUE } else { FALSE }
 }
 
-pub fn path_is_unc_server_w(path: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_is_unc_server_w(path: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let s = read_wstr_raw(path, DEFAULT_MAX_STR_LEN)
     if is_unc_server_w(s.view_of()) { TRUE } else { FALSE }
 }
@@ -165,13 +165,13 @@ priv fn is_remote_drive(drive: i32) -> i32 needs { ShlwapiAHost } {
     if ShlwapiAHost.get_drive_type_w(root) == 4u32 { TRUE } else { FALSE }
 }
 
-pub fn path_is_network_path_a(path: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn path_is_network_path_a(path: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     let s = read_cstr_raw(path, 2u64)
     if s.len() >= 2u64 && s[0] == '\\' && s[1] == '\\' { return TRUE }
     is_remote_drive(drive_number_a(s.view_of()))
 }
 
-pub fn path_is_network_path_w(path: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn path_is_network_path_w(path: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     let s = read_wstr_raw(path, 2u64)
     if s.len() >= 2u64 && s[0] == W_BS && s[1] == W_BS { return TRUE }
     is_remote_drive(drive_number_w(s.view_of()))
@@ -219,21 +219,21 @@ priv fn prefix_len_w(a: [u16], b: [u16]) -> u64 {
     if len == 2u64 { 3u64 } else { len }
 }
 
-pub fn path_is_prefix_a(prefix: u64, path: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_is_prefix_a(prefix: u64, path: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if prefix == 0u64 || path == 0u64 { return FALSE }
     let p = read_cstr_raw(prefix, DEFAULT_MAX_STR_LEN)
     let s = read_cstr_raw(path, DEFAULT_MAX_STR_LEN)
     if prefix_len_a(s.view_of(), p.view_of()) == p.len() { TRUE } else { FALSE }
 }
 
-pub fn path_is_prefix_w(prefix: u64, path: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_is_prefix_w(prefix: u64, path: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if prefix == 0u64 || path == 0u64 { return FALSE }
     let p = read_wstr_raw(prefix, DEFAULT_MAX_STR_LEN)
     let s = read_wstr_raw(path, DEFAULT_MAX_STR_LEN)
     if prefix_len_w(s.view_of(), p.view_of()) == p.len() { TRUE } else { FALSE }
 }
 
-pub fn path_is_same_root_a(a: u64, b: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_is_same_root_a(a: u64, b: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if a == 0u64 || b == 0u64 { return FALSE }
     let sa = read_cstr_raw(a, DEFAULT_MAX_STR_LEN)
     let .Some(n) = skip_root_a_idx(sa.view_of()) else { return FALSE }
@@ -241,7 +241,7 @@ pub fn path_is_same_root_a(a: u64, b: u64) -> i32 needs { port_guest_mem.GuestMe
     if n <= prefix_len_a(sa.view_of(), sb.view_of()) + 1u64 { TRUE } else { FALSE }
 }
 
-pub fn path_is_same_root_w(a: u64, b: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_is_same_root_w(a: u64, b: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if a == 0u64 || b == 0u64 { return FALSE }
     let sa = read_wstr_raw(a, DEFAULT_MAX_STR_LEN)
     let .Some(n) = skip_root_w_idx(sa.view_of()) else { return FALSE }
@@ -267,12 +267,12 @@ priv fn is_lfn_u16(s: [u16]) -> bool {
     if dots == 0u64 { seg > 8u64 } else { seg > 3u64 }
 }
 
-pub fn path_is_lfn_file_spec_a(path: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_is_lfn_file_spec_a(path: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let s = bytes_to_u16_vec(read_cstr_raw(path, DEFAULT_MAX_STR_LEN).view_of())
     if is_lfn_u16(s.view_of()) { TRUE } else { FALSE }
 }
 
-pub fn path_is_lfn_file_spec_w(path: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_is_lfn_file_spec_w(path: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let s = read_wstr_raw(path, DEFAULT_MAX_STR_LEN)
     if is_lfn_u16(s.view_of()) { TRUE } else { FALSE }
 }
@@ -321,12 +321,12 @@ pub fn path_is_valid_char_a(ch: u8, class_mask: u32) -> i32 {
     path_is_valid_char_w(ch.to_u16(), class_mask)
 }
 
-pub fn path_get_args_a(path: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn path_get_args_a(path: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if path == 0u64 { return 0u64 }
     let s = path
     let quoted = false
     while true {
-        let c = port_guest_mem.GuestMemSys.rd_u8(s)
+        let c = gio_rd_u8(s)
         if c == 0u8 { return s }
         if c == ' ' && !quoted { return s + 1u64 }
         if c == '"' { quoted = !quoted }
@@ -335,12 +335,12 @@ pub fn path_get_args_a(path: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
     s
 }
 
-pub fn path_get_args_w(path: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn path_get_args_w(path: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if path == 0u64 { return 0u64 }
     let s = path
     let quoted = false
     while true {
-        let c = port_guest_mem.GuestMemSys.rd_u16(s)
+        let c = gio_rd_u16(s)
         if c == 0u16 { return s }
         if c == W_SP && !quoted { return s + 2u64 }
         if c == W_QUOTE { quoted = !quoted }
@@ -349,21 +349,21 @@ pub fn path_get_args_w(path: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
     s
 }
 
-pub fn path_remove_args_a(path: u64) needs { port_guest_mem.GuestMemSys } {
+pub fn path_remove_args_a(path: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let tail = path_get_args_a(path)
-    if tail > path && port_guest_mem.GuestMemSys.rd_u8(tail - 1u64) == ' ' {
-        port_guest_mem.GuestMemSys.wr_u8(tail - 1u64, 0u8)
+    if tail > path && gio_rd_u8(tail - 1u64) == ' ' {
+        gio_wr_u8(tail - 1u64, 0u8)
     }
 }
 
-pub fn path_remove_args_w(path: u64) needs { port_guest_mem.GuestMemSys } {
+pub fn path_remove_args_w(path: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let tail = path_get_args_w(path)
-    if tail >= path + 2u64 && port_guest_mem.GuestMemSys.rd_u16(tail - 2u64) == W_SP {
-        port_guest_mem.GuestMemSys.wr_u16(tail - 2u64, 0u16)
+    if tail >= path + 2u64 && gio_rd_u16(tail - 2u64) == W_SP {
+        gio_wr_u16(tail - 2u64, 0u16)
     }
 }
 
-pub fn path_remove_blanks_a(path: u64) needs { port_guest_mem.GuestMemSys } {
+pub fn path_remove_blanks_a(path: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if path == 0u64 { return }
     let s = read_cstr_raw(path, DEFAULT_MAX_STR_LEN)
     let start: u64 = 0u64
@@ -375,7 +375,7 @@ pub fn path_remove_blanks_a(path: u64) needs { port_guest_mem.GuestMemSys } {
     }
 }
 
-pub fn path_remove_blanks_w(path: u64) needs { port_guest_mem.GuestMemSys } {
+pub fn path_remove_blanks_w(path: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if path == 0u64 { return }
     let s = read_wstr_raw(path, DEFAULT_MAX_STR_LEN)
     let start: u64 = 0u64
@@ -387,29 +387,29 @@ pub fn path_remove_blanks_w(path: u64) needs { port_guest_mem.GuestMemSys } {
     }
 }
 
-pub fn path_quote_spaces_a(path: u64) needs { port_guest_mem.GuestMemSys } {
+pub fn path_quote_spaces_a(path: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if path == 0u64 { return }
     let s = read_cstr_raw(path, MAX_PATH)
     if s.len() + 3u64 < MAX_PATH && s.contains(' ') {
-        port_guest_mem.GuestMemSys.wr_u8(path, '"')
+        gio_wr_u8(path, '"')
         write_guest_bytes(path + 1u64, s.view_of())
-        port_guest_mem.GuestMemSys.wr_u8(path + s.len() + 1u64, '"')
-        port_guest_mem.GuestMemSys.wr_u8(path + s.len() + 2u64, 0u8)
+        gio_wr_u8(path + s.len() + 1u64, '"')
+        gio_wr_u8(path + s.len() + 2u64, 0u8)
     }
 }
 
-pub fn path_quote_spaces_w(path: u64) needs { port_guest_mem.GuestMemSys } {
+pub fn path_quote_spaces_w(path: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if path == 0u64 { return }
     let s = read_wstr_raw(path, MAX_PATH)
     if s.len() + 3u64 < MAX_PATH && s.contains(W_SP) {
-        port_guest_mem.GuestMemSys.wr_u16(path, W_QUOTE)
+        gio_wr_u16(path, W_QUOTE)
         write_wstr_units(path + 2u64, s.view_of())
-        port_guest_mem.GuestMemSys.wr_u16(path + (s.len() + 1u64) * 2u64, W_QUOTE)
-        port_guest_mem.GuestMemSys.wr_u16(path + (s.len() + 2u64) * 2u64, 0u16)
+        gio_wr_u16(path + (s.len() + 1u64) * 2u64, W_QUOTE)
+        gio_wr_u16(path + (s.len() + 2u64) * 2u64, 0u16)
     }
 }
 
-pub fn path_unquote_spaces_a(path: u64) needs { port_guest_mem.GuestMemSys } {
+pub fn path_unquote_spaces_a(path: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if path == 0u64 { return }
     let s = read_cstr_raw(path, DEFAULT_MAX_STR_LEN)
     if s.len() >= 1u64 && s[0] == '"' && s[s.len() - 1u64] == '"' {
@@ -418,7 +418,7 @@ pub fn path_unquote_spaces_a(path: u64) needs { port_guest_mem.GuestMemSys } {
     }
 }
 
-pub fn path_unquote_spaces_w(path: u64) needs { port_guest_mem.GuestMemSys } {
+pub fn path_unquote_spaces_w(path: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if path == 0u64 { return }
     let s = read_wstr_raw(path, DEFAULT_MAX_STR_LEN)
     if s.len() >= 1u64 && s[0] == W_QUOTE && s[s.len() - 1u64] == W_QUOTE {
@@ -427,26 +427,26 @@ pub fn path_unquote_spaces_w(path: u64) needs { port_guest_mem.GuestMemSys } {
     }
 }
 
-pub fn path_make_pretty_a(path: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_make_pretty_a(path: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if path == 0u64 { return FALSE }
     let s = read_cstr_raw(path, DEFAULT_MAX_STR_LEN)
     for i in 0u64..s.len() {
         if is_ascii_lower_u8(s[i]) { return FALSE }
     }
     for i in 1u64..s.len() {
-        port_guest_mem.GuestMemSys.wr_u8(path + i, ascii_lower_u8(s[i]))
+        gio_wr_u8(path + i, ascii_lower_u8(s[i]))
     }
     TRUE
 }
 
-pub fn path_make_pretty_w(path: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_make_pretty_w(path: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if path == 0u64 { return FALSE }
     let s = read_wstr_raw(path, DEFAULT_MAX_STR_LEN)
     for i in 0u64..s.len() {
         if is_wlower(s[i]) { return FALSE }
     }
     for i in 1u64..s.len() {
-        port_guest_mem.GuestMemSys.wr_u16(path + i * 2u64, wlower(s[i]))
+        gio_wr_u16(path + i * 2u64, wlower(s[i]))
     }
     TRUE
 }
@@ -488,7 +488,7 @@ pub fn path_find_filename_idx(s: [u16]) -> u64 {
     start
 }
 
-priv fn change_ext_a(path: u64, ext: u64, replace: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn change_ext_a(path: u64, ext: u64, replace: bool) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if path == 0u64 || ext == 0u64 { return FALSE }
     let s = read_cstr_raw(path, MAX_PATH)
     let off = ext_idx_a(s.view_of())
@@ -499,15 +499,15 @@ priv fn change_ext_a(path: u64, ext: u64, replace: bool) -> i32 needs { port_gue
     TRUE
 }
 
-pub fn path_add_extension_a(path: u64, ext: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_add_extension_a(path: u64, ext: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     change_ext_a(path, ext, false)
 }
 
-pub fn path_rename_extension_a(path: u64, ext: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_rename_extension_a(path: u64, ext: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     change_ext_a(path, ext, true)
 }
 
-pub fn path_undecorate_a(path: u64) needs { port_guest_mem.GuestMemSys } {
+pub fn path_undecorate_a(path: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if path == 0u64 { return }
     let s = read_cstr_raw(path, DEFAULT_MAX_STR_LEN)
     let end = ext_idx_a(s.view_of())
@@ -519,7 +519,7 @@ pub fn path_undecorate_a(path: u64) needs { port_guest_mem.GuestMemSys } {
     }
 }
 
-pub fn path_undecorate_w(path: u64) needs { port_guest_mem.GuestMemSys } {
+pub fn path_undecorate_w(path: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if path == 0u64 { return }
     let s = read_wstr_raw(path, DEFAULT_MAX_STR_LEN)
     let end = path_find_ext_idx(s.view_of())
@@ -531,11 +531,11 @@ pub fn path_undecorate_w(path: u64) needs { port_guest_mem.GuestMemSys } {
     }
 }
 
-pub fn path_find_suffix_array_a(path: u64, choices: u64, count: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn path_find_suffix_array_a(path: u64, choices: u64, count: i32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if path == 0u64 || choices == 0u64 || count <= 0i32 { return 0u64 }
     let s = read_cstr_raw(path, DEFAULT_MAX_STR_LEN)
     for i in 0u64..count.to_u64() {
-        let p = port_guest_mem.GuestMemSys.rd_u64(choices + i * 8u64)
+        let p = gio_rd_u64(choices + i * 8u64)
         if p == 0u64 { continue }
         let suf = read_cstr_raw(p, DEFAULT_MAX_STR_LEN)
         if suf.len() < s.len() && bytes_ends_with_exact(s.view_of(), suf.view_of()) {
@@ -545,11 +545,11 @@ pub fn path_find_suffix_array_a(path: u64, choices: u64, count: i32) -> u64 need
     0u64
 }
 
-pub fn path_find_suffix_array_w(path: u64, choices: u64, count: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn path_find_suffix_array_w(path: u64, choices: u64, count: i32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if path == 0u64 || choices == 0u64 || count <= 0i32 { return 0u64 }
     let s = read_wstr_raw(path, DEFAULT_MAX_STR_LEN)
     for i in 0u64..count.to_u64() {
-        let p = port_guest_mem.GuestMemSys.rd_u64(choices + i * 8u64)
+        let p = gio_rd_u64(choices + i * 8u64)
         if p == 0u64 { continue }
         let suf = read_wstr_raw(p, DEFAULT_MAX_STR_LEN)
         if suf.len() < s.len() && units_ends_with_exact(s.view_of(), suf.view_of()) {
@@ -559,14 +559,14 @@ pub fn path_find_suffix_array_w(path: u64, choices: u64, count: i32) -> u64 need
     0u64
 }
 
-pub fn path_parse_icon_location_a(path: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_parse_icon_location_a(path: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if path == 0u64 { return 0i32 }
     let s = read_cstr_raw(path, DEFAULT_MAX_STR_LEN)
     let value: i32 = 0i32
     let i: u64 = 0u64
     while i < s.len() && s[i] != ',' { i += 1u64 }
     if i < s.len() {
-        port_guest_mem.GuestMemSys.wr_u8(path + i, 0u8)
+        gio_wr_u8(path + i, 0u8)
         let j = i + 1u64
         let neg = j < s.len() && s[j] == '-'
         if neg { j += 1u64 }
@@ -581,14 +581,14 @@ pub fn path_parse_icon_location_a(path: u64) -> i32 needs { port_guest_mem.Guest
     value
 }
 
-pub fn path_parse_icon_location_w(path: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_parse_icon_location_w(path: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if path == 0u64 { return 0i32 }
     let s = read_wstr_raw(path, DEFAULT_MAX_STR_LEN)
     let value: i32 = 0i32
     let i: u64 = 0u64
     while i < s.len() && s[i] != W_COMMA { i += 1u64 }
     if i < s.len() {
-        port_guest_mem.GuestMemSys.wr_u16(path + i * 2u64, 0u16)
+        gio_wr_u16(path + i * 2u64, 0u16)
         let j = i + 1u64
         let neg = j < s.len() && s[j] == 45u16
         if neg { j += 1u64 }
@@ -661,7 +661,7 @@ priv fn compact_u16(s: [u16], max_n: u64) -> Vec<u16> {
     out
 }
 
-pub fn path_compact_path_ex_w(out: u64, path: u64, max_n: u32, _flags: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_compact_path_ex_w(out: u64, path: u64, max_n: u32, _flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out == 0u64 || path == 0u64 || max_n == 0u32 { return FALSE }
     let s = read_wstr_raw(path, DEFAULT_MAX_STR_LEN)
     let c = compact_u16(s.view_of(), max_n.to_u64())
@@ -669,7 +669,7 @@ pub fn path_compact_path_ex_w(out: u64, path: u64, max_n: u32, _flags: u32) -> i
     TRUE
 }
 
-pub fn path_compact_path_ex_a(out: u64, path: u64, max_n: u32, _flags: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_compact_path_ex_a(out: u64, path: u64, max_n: u32, _flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out == 0u64 || path == 0u64 || max_n == 0u32 { return FALSE }
     let w = str_to_wunits(read_ansi_as_str_lossy(path, DEFAULT_MAX_STR_LEN))
     let c = compact_u16(w.view_of(), max_n.to_u64())
@@ -680,20 +680,20 @@ pub fn path_compact_path_ex_a(out: u64, path: u64, max_n: u32, _flags: u32) -> i
     TRUE
 }
 
-pub fn path_file_exists_and_attrs_a(path: u64, attrs: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn path_file_exists_and_attrs_a(path: u64, attrs: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     let val = if path == 0u64 {
         INVALID_FILE_ATTRIBUTES
     } else {
         ShlwapiAHost.get_file_attributes_w(read_ansi_as_str_lossy(path, DEFAULT_MAX_STR_LEN))
     }
-    if attrs != 0u64 { port_guest_mem.GuestMemSys.wr_u32(attrs, val) }
+    if attrs != 0u64 { gio_wr_u32(attrs, val) }
     if val != INVALID_FILE_ATTRIBUTES { TRUE } else { FALSE }
 }
 
-pub fn path_file_exists_and_attrs_w(path: u64, attrs: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn path_file_exists_and_attrs_w(path: u64, attrs: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if path == 0u64 { return FALSE }
     let val = ShlwapiAHost.get_file_attributes_w(read_wide_as_str_lossy(path, DEFAULT_MAX_STR_LEN))
-    if attrs != 0u64 { port_guest_mem.GuestMemSys.wr_u32(attrs, val) }
+    if attrs != 0u64 { gio_wr_u32(attrs, val) }
     if val != INVALID_FILE_ATTRIBUTES { TRUE } else { FALSE }
 }
 
@@ -708,8 +708,8 @@ priv fn is_sys_folder_attrs(attrs: u32) -> i32 {
     }
 }
 
-pub fn path_is_system_folder_a(path: u64, attrs: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
-    let v = if path != 0u64 && port_guest_mem.GuestMemSys.rd_u8(path) != 0u8 {
+pub fn path_is_system_folder_a(path: u64, attrs: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
+    let v = if path != 0u64 && gio_rd_u8(path) != 0u8 {
         ShlwapiAHost.get_file_attributes_w(read_ansi_as_str_lossy(path, DEFAULT_MAX_STR_LEN))
     } else {
         attrs
@@ -717,8 +717,8 @@ pub fn path_is_system_folder_a(path: u64, attrs: u32) -> i32 needs { port_guest_
     is_sys_folder_attrs(v)
 }
 
-pub fn path_is_system_folder_w(path: u64, attrs: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
-    let v = if path != 0u64 && port_guest_mem.GuestMemSys.rd_u16(path) != 0u16 {
+pub fn path_is_system_folder_w(path: u64, attrs: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
+    let v = if path != 0u64 && gio_rd_u16(path) != 0u16 {
         ShlwapiAHost.get_file_attributes_w(read_wide_as_str_lossy(path, DEFAULT_MAX_STR_LEN))
     } else {
         attrs
@@ -733,11 +733,11 @@ priv fn dir_empty_str(path: str) -> i32 needs { ShlwapiAHost } {
     if ShlwapiAHost.is_directory_empty_w(path) { TRUE } else { FALSE }
 }
 
-pub fn path_is_directory_empty_a(path: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn path_is_directory_empty_a(path: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     dir_empty_str(read_ansi_as_str_lossy(path, DEFAULT_MAX_STR_LEN))
 }
 
-pub fn path_is_directory_empty_w(path: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn path_is_directory_empty_w(path: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     dir_empty_str(read_wide_as_str_lossy(path, DEFAULT_MAX_STR_LEN))
 }
 
@@ -772,7 +772,7 @@ priv fn unexpand_env_u16(s: [u16]) -> Option<Vec<u16>> needs { ShlwapiAHost } {
     .Some(move out)
 }
 
-pub fn path_unexpand_env_strings_w(path: u64, out: u64, len: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn path_unexpand_env_strings_w(path: u64, out: u64, len: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if out == 0u64 || path == 0u64 { return FALSE }
     let s = read_wstr_raw(path, DEFAULT_MAX_STR_LEN)
     let .Some(res) = unexpand_env_u16(s.view_of()) else { return FALSE }
@@ -781,7 +781,7 @@ pub fn path_unexpand_env_strings_w(path: u64, out: u64, len: u32) -> i32 needs {
     TRUE
 }
 
-pub fn path_unexpand_env_strings_a(path: u64, out: u64, len: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn path_unexpand_env_strings_a(path: u64, out: u64, len: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if out == 0u64 || path == 0u64 { return FALSE }
     let text = str_to_wunits(read_ansi_as_str_lossy(path, DEFAULT_MAX_STR_LEN))
     let .Some(res) = unexpand_env_u16(text.view_of()) else { return FALSE }
@@ -850,14 +850,14 @@ priv fn match_spec_u16(s: [u16], masks: [u16], flags: u32) -> i32 {
     S_FALSE
 }
 
-pub fn path_match_spec_ex_w(path: u64, mask: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_match_spec_ex_w(path: u64, mask: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if path == 0u64 || mask == 0u64 { return E_INVALIDARG }
     let s = read_wstr_raw(path, DEFAULT_MAX_STR_LEN)
     let m = read_wstr_raw(mask, DEFAULT_MAX_STR_LEN)
     match_spec_u16(s.view_of(), m.view_of(), flags)
 }
 
-pub fn path_match_spec_ex_a(path: u64, mask: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_match_spec_ex_a(path: u64, mask: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if path == 0u64 || mask == 0u64 { return E_INVALIDARG }
     let s = str_to_wunits(read_ansi_as_str_lossy(path, DEFAULT_MAX_STR_LEN))
     let m = str_to_wunits(read_ansi_as_str_lossy(mask, DEFAULT_MAX_STR_LEN))

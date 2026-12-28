@@ -757,7 +757,7 @@ pub fn ShdocvwExtState.is_destroyed(state: ShdocvwExtState) -> bool {
 /// using the caller-provided `ShdocvwExtHost` (idempotent).
 pub fn ShdocvwExtState.destroy_with_host(
     mut state: ShdocvwExtState,
-) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     if state.destroyed {
         return
     }
@@ -876,7 +876,7 @@ pub fn ShdocvwExtState.destroy_with_host(
 /// Release all internal tables and mapped guest memory using the fail-closed
 /// `ShdocvwExtHost.Unavailable` layer (idempotent).
 pub fn ShdocvwExtState.destroy(mut state: ShdocvwExtState) needs { port_guest_mem.GuestMemSys } {
-    provide { ShdocvwExtHost.Unavailable } {
+    provide { ShdocvwExtHost.Unavailable, win32_rt_base.GuestIo.Direct } {
         state.destroy_with_host()
     }
 }
@@ -886,7 +886,7 @@ pub fn ShdocvwExtState.destroy(mut state: ShdocvwExtState) needs { port_guest_me
 pub fn on_thread_exit(
     mut state: ShdocvwExtState,
     tid: u32,
-) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     if state.destroyed { return }
     let _ = state.reset_in_dialog.remove(tid)
     if state.winlist_caches.remove(tid) is .Some(c) && c.current_id != 0u64 {

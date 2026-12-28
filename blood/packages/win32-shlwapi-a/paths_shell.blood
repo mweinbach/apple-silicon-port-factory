@@ -28,7 +28,7 @@ pub fn is_unc_server_share_u16(s: [u16]) -> bool {
     seen
 }
 
-pub fn path_is_unc_a(path: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_is_unc_a(path: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if path == 0u64 { return FALSE }
     let s = std.bytes.of_str(read_ansi_as_str_lossy(path, DEFAULT_MAX_STR_LEN))
     if s.len() >= 2u64 && s[0] == '\\' && s[1] == '\\' && (s.len() < 3u64 || s[2] != '?') {
@@ -38,19 +38,19 @@ pub fn path_is_unc_a(path: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
     }
 }
 
-pub fn path_is_unc_w(path: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_is_unc_w(path: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if path == 0u64 { return FALSE }
     let s = read_wstr_raw(path, DEFAULT_MAX_STR_LEN)
     if is_unc_u16(s.view_of()) { TRUE } else { FALSE }
 }
 
-pub fn path_is_unc_server_share_w(path: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_is_unc_server_share_w(path: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if path == 0u64 { return FALSE }
     let s = read_wstr_raw(path, DEFAULT_MAX_STR_LEN)
     if is_unc_server_share_u16(s.view_of()) { TRUE } else { FALSE }
 }
 
-pub fn path_is_unc_server_share_a(path: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_is_unc_server_share_a(path: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if path == 0u64 { return FALSE }
     let s = str_to_wunits(read_ansi_as_str_lossy(path, DEFAULT_MAX_STR_LEN))
     if is_unc_server_share_u16(s.view_of()) { TRUE } else { FALSE }
@@ -69,12 +69,12 @@ priv fn is_root_u16(s: [u16]) -> bool {
     false
 }
 
-pub fn path_is_root_w(path: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_is_root_w(path: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if path == 0u64 { return FALSE }
     if is_root_u16(read_wstr_raw(path, DEFAULT_MAX_STR_LEN).view_of()) { TRUE } else { FALSE }
 }
 
-pub fn path_is_root_a(path: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_is_root_a(path: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if path == 0u64 { return FALSE }
     let w = str_to_wunits(read_ansi_as_str_lossy(path, DEFAULT_MAX_STR_LEN))
     if is_root_u16(w.view_of()) { TRUE } else { FALSE }
@@ -100,7 +100,7 @@ priv fn strip_to_root_len(s: [u16]) -> Option<u64> {
     .None
 }
 
-pub fn path_strip_to_root_w(path: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_strip_to_root_w(path: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if path == 0u64 { return FALSE }
     let s = read_wstr_raw(path, MAX_PATH)
     let .Some(n) = strip_to_root_len(s.view_of()) else { return FALSE }
@@ -109,7 +109,7 @@ pub fn path_strip_to_root_w(path: u64) -> i32 needs { port_guest_mem.GuestMemSys
     TRUE
 }
 
-pub fn path_strip_to_root_a(path: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_strip_to_root_a(path: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if path == 0u64 { return FALSE }
     let w = str_to_wunits(read_ansi_as_str_lossy(path, MAX_PATH))
     let .Some(n) = strip_to_root_len(w.view_of()) else { return FALSE }
@@ -139,8 +139,8 @@ priv fn common_prefix_len_u16(a: [u16], b: [u16]) -> u64 {
     len
 }
 
-pub fn path_common_prefix_w(f1: u64, f2: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
-    if out != 0u64 { port_guest_mem.GuestMemSys.wr_u16(out, 0u16) }
+pub fn path_common_prefix_w(f1: u64, f2: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    if out != 0u64 { gio_wr_u16(out, 0u16) }
     if f1 == 0u64 || f2 == 0u64 { return 0i32 }
     let a = read_wstr_raw(f1, DEFAULT_MAX_STR_LEN)
     let b = read_wstr_raw(f2, DEFAULT_MAX_STR_LEN)
@@ -152,8 +152,8 @@ pub fn path_common_prefix_w(f1: u64, f2: u64, out: u64) -> i32 needs { port_gues
     low_u32(len).cast_signed()
 }
 
-pub fn path_common_prefix_a(f1: u64, f2: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
-    if out != 0u64 { port_guest_mem.GuestMemSys.wr_u8(out, 0u8) }
+pub fn path_common_prefix_a(f1: u64, f2: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    if out != 0u64 { gio_wr_u8(out, 0u8) }
     if f1 == 0u64 || f2 == 0u64 { return 0i32 }
     let a = str_to_wunits(read_ansi_as_str_lossy(f1, DEFAULT_MAX_STR_LEN))
     let b = str_to_wunits(read_ansi_as_str_lossy(f2, DEFAULT_MAX_STR_LEN))
@@ -166,16 +166,16 @@ pub fn path_common_prefix_a(f1: u64, f2: u64, out: u64) -> i32 needs { port_gues
     low_u32(len).cast_signed()
 }
 
-pub fn path_find_next_component_w(path: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
-    if path == 0u64 || port_guest_mem.GuestMemSys.rd_u16(path) == 0u16 { return 0u64 }
+pub fn path_find_next_component_w(path: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    if path == 0u64 || gio_rd_u16(path) == 0u16 { return 0u64 }
     let p = path
     while true {
-        let c = port_guest_mem.GuestMemSys.rd_u16(p)
+        let c = gio_rd_u16(p)
         if c == 0u16 || c == 0x5Cu16 { break }
         p += 2u64
     }
-    if port_guest_mem.GuestMemSys.rd_u16(p) == 0x5Cu16 {
-        if port_guest_mem.GuestMemSys.rd_u16(p + 2u64) == 0x5Cu16 {
+    if gio_rd_u16(p) == 0x5Cu16 {
+        if gio_rd_u16(p + 2u64) == 0x5Cu16 {
             p += 4u64
         } else {
             p += 2u64
@@ -184,16 +184,16 @@ pub fn path_find_next_component_w(path: u64) -> u64 needs { port_guest_mem.Guest
     p
 }
 
-pub fn path_find_next_component_a(path: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
-    if path == 0u64 || port_guest_mem.GuestMemSys.rd_u8(path) == 0u8 { return 0u64 }
+pub fn path_find_next_component_a(path: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    if path == 0u64 || gio_rd_u8(path) == 0u8 { return 0u64 }
     let p = path
     while true {
-        let c = port_guest_mem.GuestMemSys.rd_u8(p)
+        let c = gio_rd_u8(p)
         if c == 0u8 || c == '\\' { break }
         p += 1u64
     }
-    if port_guest_mem.GuestMemSys.rd_u8(p) == '\\' {
-        if port_guest_mem.GuestMemSys.rd_u8(p + 1u64) == '\\' {
+    if gio_rd_u8(p) == '\\' {
+        if gio_rd_u8(p + 1u64) == '\\' {
             p += 2u64
         } else {
             p += 1u64
@@ -304,9 +304,9 @@ pub fn path_relative_path_to_w(
     attr_from: u32,
     to: u64,
     attr_to: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out == 0u64 || from == 0u64 || to == 0u64 { return FALSE }
-    port_guest_mem.GuestMemSys.wr_u16(out, 0u16)
+    gio_wr_u16(out, 0u16)
     let fw = read_wstr_raw(from, DEFAULT_MAX_STR_LEN)
     let tw = read_wstr_raw(to, DEFAULT_MAX_STR_LEN)
     let .Some(rel) = relative_path_to_u16(fw.view_of(), attr_from, tw.view_of(), attr_to) else {
@@ -322,9 +322,9 @@ pub fn path_relative_path_to_a(
     attr_from: u32,
     to: u64,
     attr_to: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out == 0u64 || from == 0u64 || to == 0u64 { return FALSE }
-    port_guest_mem.GuestMemSys.wr_u8(out, 0u8)
+    gio_wr_u8(out, 0u8)
     let fw = str_to_wunits(read_ansi_as_str_lossy(from, DEFAULT_MAX_STR_LEN))
     let tw = str_to_wunits(read_ansi_as_str_lossy(to, DEFAULT_MAX_STR_LEN))
     let .Some(rel) = relative_path_to_u16(fw.view_of(), attr_from, tw.view_of(), attr_to) else {
@@ -363,14 +363,14 @@ priv fn path_match_spec_u16(file: [u16], spec: [u16]) -> i32 {
     FALSE
 }
 
-pub fn path_match_spec_w(file: u64, spec: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_match_spec_w(file: u64, spec: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if file == 0u64 || spec == 0u64 { return FALSE }
     let f = read_wstr_raw(file, DEFAULT_MAX_STR_LEN)
     let s = read_wstr_raw(spec, DEFAULT_MAX_STR_LEN)
     path_match_spec_u16(f.view_of(), s.view_of())
 }
 
-pub fn path_match_spec_a(file: u64, spec: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_match_spec_a(file: u64, spec: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if file == 0u64 || spec == 0u64 { return FALSE }
     let f = str_to_wunits(read_ansi_as_str_lossy(file, DEFAULT_MAX_STR_LEN))
     let s = str_to_wunits(read_ansi_as_str_lossy(spec, DEFAULT_MAX_STR_LEN))

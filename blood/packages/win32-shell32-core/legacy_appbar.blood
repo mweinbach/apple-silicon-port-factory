@@ -67,7 +67,7 @@ pub fn shell_invalidate_drive_type(index: i32) -> i32 needs { port_guest_mem.Gue
     0i32
 }
 
-pub fn shell_reg_delete_key_w(root: u64, name_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn shell_reg_delete_key_w(root: u64, name_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     let (units, code) = checked_units_u16(name_va, COMMAND_LIMIT)
     if code != ERROR_SUCCESS || units.is_empty() || units.len() >= COMMAND_LIMIT {
         return ERROR_INVALID_PARAMETER.cast_signed()
@@ -97,7 +97,7 @@ pub fn try_log_il_alias(
     source: [u8],
     csidl: i32,
     id: port_bytes.Guid,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     let .Some(p) = current_folder(csidl) else { return .None }
     let .Some(parent) = build_pidl_bytes_for_path(p, true, 0u32, 0x10u16) else { return .None }
     let .Some(off) = find_pidl_child_offset(parent, source) else { return .None }
@@ -108,7 +108,7 @@ pub fn try_log_il_alias(
     if ptr == 0u64 { .None } else { .Some(ptr) }
 }
 
-pub fn shell_log_il_from_fsil(mut state: Shell32CoreState, pidl_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn shell_log_il_from_fsil(mut state: Shell32CoreState, pidl_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     let .Some(source) = read_pidl_bytes(state, pidl_va) else { return 0u64 }
     let g_desktop = port_bytes.Guid {
         data1: 0xB4BF_CC3Au32, data2: 0xDB2Cu16, data3: 0x424Cu16,
@@ -141,7 +141,7 @@ pub fn path_is_under_ci(root: str, target_lower: str) -> bool needs { Shell32Cor
     rest.is_empty() || rest.byte(0) == 0x5Cu8
 }
 
-pub fn shell_path_is_temporary_w(input_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn shell_path_is_temporary_w(input_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     let saved = last_error()
     let (name, code) = path_w(input_va)
     if code != ERROR_SUCCESS || name.is_empty() { return FALSE_I32 }
@@ -164,7 +164,7 @@ pub fn shell_path_is_temporary_w(input_va: u64) -> i32 needs { port_guest_mem.Gu
     bool_to_i32(is_tmp)
 }
 
-pub fn shell_load_ole(mut state: Shell32CoreState, _param: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn shell_load_ole(mut state: Shell32CoreState, _param: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     let scratch = alloc_internal(mut state, 8u64)
     if scratch == 0u64 { return E_OUTOFMEMORY }
     let _ = wr_u64(scratch, 0u64)
@@ -175,7 +175,7 @@ pub fn shell_load_ole(mut state: Shell32CoreState, _param: u64) -> i32 needs { p
     hr
 }
 
-pub fn shell_load_in_proc(mut state: Shell32CoreState, clsid_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn shell_load_in_proc(mut state: Shell32CoreState, clsid_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if !readable(clsid_va, 16u64) { return E_INVALIDARG }
     let scratch = alloc_internal(mut state, 24u64)
     if scratch == 0u64 { return E_OUTOFMEMORY }
@@ -358,7 +358,7 @@ pub fn appbar_taskbar_message(
     mut state: Shell32CoreState,
     msg: u32,
     data_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     appbar_prune_dead(mut state)
     let .Some((hwnd, edge, rect)) = appbar_taskbar() else { return 0u64 }
     if msg == ABM_GETTASKBARPOS {
@@ -395,7 +395,7 @@ pub fn shell_app_bar_message(
     mut state: Shell32CoreState,
     msg: u32,
     data_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if !readable(data_va, APPBARDATA_SIZE) || (rd_u32(data_va) ?? 0u32).to_u64() < APPBARDATA_SIZE {
         return 0u64
     }
@@ -484,7 +484,7 @@ pub fn shell_app_bar_message(
 priv fn cotask_alloc_size(
     mut state: Shell32CoreState,
     ptr: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     let sc = alloc_internal(mut state, 8u64)
     if sc == 0u64 { return .None }
     let _ = wr_u64(sc, 0u64)
@@ -506,7 +506,7 @@ priv fn cotask_alloc_size(
 pub fn read_cotask_limit_chars(
     mut state: Shell32CoreState,
     ptr: u64,
-) -> (i32, Option<Vec<u16>>) needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> (i32, Option<Vec<u16>>) needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return (S_OK, .None) }
     let sz_opt: Option<u64> = if Shell32CoreHost.guest_heap_size(ptr) is .Some(gs) {
         .Some(gs)
@@ -528,7 +528,7 @@ pub fn shell_limit_input_edit(
     mut state: Shell32CoreState,
     hwnd: u64,
     folder: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     let ctrl = Shell32CoreHost.get_edit_window(hwnd)
     if !ctrl.exists || !ctrl.is_edit_class || ctrl.thread_id != Shell32CoreHost.current_thread_id() {
         return E_FAIL
@@ -641,7 +641,7 @@ pub fn shell_free_name_mappings(mut state: Shell32CoreState, handle: u64) needs 
 }
 
 /// Read a double-NUL-terminated A/W multistring (`SHFileOperation` `pFrom`/`pTo`).
-pub fn paths_multistring(input_va: u64, wide: bool) -> (Vec<str>, u32) needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn paths_multistring(input_va: u64, wide: bool) -> (Vec<str>, u32) needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     let result: Vec<str> = []
     if input_va == 0u64 { return (move result, ERROR_SUCCESS) }
     let at: u64 = 0u64
@@ -695,7 +695,7 @@ pub fn shell_get_file_name_from_browse(
     def_ext_va: u64,
     filter_va: u64,
     caption_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     let ofn = alloc_internal(mut state, 152u64)
     if ofn == 0u64 { return FALSE_I32 }
     let _ = wr_u32(ofn, 152u32)
@@ -716,7 +716,7 @@ pub fn shell_get_file_name_from_browse(
 // Shell_MergeMenus@67 (`shlwapi/menu.rs`)
 // ---------------------------------------------------------------------------
 
-pub fn menu_is_separator(mii_va: u64, hmenu: u64, pos: u32) -> bool needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn menu_is_separator(mii_va: u64, hmenu: u64, pos: u32) -> bool needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     let _ = zero_mem(mii_va, 80u64)
     let _ = wr_u32(mii_va, 80u32)
     let _ = wr_u32(mii_va + 4u64, MIIM_TYPE)
@@ -734,7 +734,7 @@ pub fn merge_menus_rec(
     limit: u32,
     flags: u32,
     depth: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     let next = adjust
     if src == 0u64 || dst == 0u64 || src == dst || depth >= 30u32 { return next }
     let dst_count = Shell32CoreHost.get_menu_item_count(dst)
@@ -810,7 +810,7 @@ pub fn shell_merge_menus(
     adjust: u32,
     limit: u32,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     let scratch = alloc_internal(mut state, 80u64 + 512u64)
     if scratch == 0u64 { return adjust }
     let res = merge_menus_rec(scratch, scratch + 80u64, dst, src, insert, adjust, limit, flags, 0u32)

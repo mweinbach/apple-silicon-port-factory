@@ -18,7 +18,7 @@ priv fn write_wide_bounded(
     dst: u64,
     cap: u64,
     units: [u16],
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let n = min_u64(units.len(), cap - 1u64)
     for i in 0u64..n { wr_u16(dst + i * 2u64, units[i]) }
     wr_u16(dst + n * 2u64, 0u16)
@@ -45,7 +45,7 @@ priv fn sms_backing_release(mut st: ShcoreExtState, bid: u64) {
     }
 }
 
-priv fn alloc_sms_obj(mut st: ShcoreExtState, bid: u64, pos: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn alloc_sms_obj(mut st: ShcoreExtState, bid: u64, pos: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !ensure_com_vtables(mut st) { return 0u64 }
     let obj = alloc_com_obj2(mut st, st.vtables.sms_insp, st.vtables.sms_stm)
     if obj == 0u64 { return 0u64 }
@@ -59,7 +59,7 @@ priv fn alloc_sms_obj(mut st: ShcoreExtState, bid: u64, pos: u64) -> u64 needs {
 pub fn alloc_growable_mem_stream(
     mut st: ShcoreExtState,
     initial: [u8],
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let buf: Vec<u8> = Vec.with_capacity(initial.len())
     for i in 0u64..initial.len() { buf.push(initial[i]) }
     let init_len = buf.len()
@@ -85,7 +85,7 @@ priv fn sms_qi_raw(
     base: u64,
     iid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     if !accessible_bytes(out_va, 8u64, true) { return E_POINTER }
     wr_u64(out_va, 0u64)
     let .Some(iid) = read_checked_guid(iid_va) else { return E_POINTER }
@@ -124,7 +124,7 @@ priv fn sms_release_raw(mut st: ShcoreExtState, base: u64) -> u32 needs { port_g
     0u32
 }
 
-pub fn sms_qi(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+pub fn sms_qi(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     ret_i32(sms_qi_raw(mut st, a.arg(0u64), a.arg(1u64), a.arg(2u64)))
 }
 pub fn sms_add_ref(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
@@ -133,10 +133,10 @@ pub fn sms_add_ref(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_gue
 pub fn sms_release(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
     ret_u32(sms_release_raw(mut st, a.arg(0u64)))
 }
-pub fn sms_get_iids(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+pub fn sms_get_iids(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     ret_i32(write_inspectable_iids(mut st, [IID_ISTREAM, IID_ISEQUENTIALSTREAM], a.arg(1u64), a.arg(2u64)))
 }
-pub fn sms_get_rcn(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+pub fn sms_get_rcn(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let out_va = a.arg(1u64)
     if !accessible_bytes(out_va, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(out_va, 0u64)
@@ -145,14 +145,14 @@ pub fn sms_get_rcn(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Shco
         .Err(.Hr(hr)) => ret_i32(hr)
     }
 }
-pub fn sms_get_trust(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+pub fn sms_get_trust(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let out_va = a.arg(1u64)
     if !accessible_bytes(out_va, 4u64, true) { return ret_i32(E_POINTER) }
     wr_u32(out_va, 0u32)
     ret_i32(S_OK)
 }
 
-pub fn sms_s_qi(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+pub fn sms_s_qi(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let p = a.arg(0u64)
     let out_va = a.arg(2u64)
     if p < 8u64 {
@@ -173,7 +173,7 @@ pub fn sms_s_release(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_g
 pub fn sms_read(
     mut st: ShcoreExtState,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let p = a.arg(0u64)
     let pv = a.arg(1u64)
     let cb = a.u32(2u64)
@@ -206,7 +206,7 @@ pub fn sms_read(
 pub fn sms_write(
     mut st: ShcoreExtState,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let p = a.arg(0u64)
     let pv = a.arg(1u64)
     let cb = a.u32(2u64)
@@ -265,7 +265,7 @@ pub fn sms_write(
 pub fn sms_seek(
     mut st: ShcoreExtState,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let p = a.arg(0u64)
     let move_by = a.arg(1u64).cast_signed()
     let origin = a.u32(2u64)
@@ -329,7 +329,7 @@ pub fn sms_set_size(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_gu
 pub fn sms_copy_to(
     mut st: ShcoreExtState,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let p = a.arg(0u64)
     let dest = a.arg(1u64)
     let rem: u64 = a.arg(2u64)
@@ -380,7 +380,7 @@ pub fn sms_copy_to(
     ret_i32(hr)
 }
 
-pub fn sms_stat(st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+pub fn sms_stat(st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let p = a.arg(0u64)
     let out_va = a.arg(1u64)
     if !accessible_bytes(out_va, STATSTG_SIZE, true) || p < 8u64 { return ret_i32(STG_E_INVALIDPOINTER) }
@@ -394,7 +394,7 @@ pub fn sms_stat(st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.
 pub fn sms_clone(
     mut st: ShcoreExtState,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let p = a.arg(0u64)
     let out_va = a.arg(1u64)
     if !accessible_bytes(out_va, 8u64, true) { return ret_i32(STG_E_INVALIDPOINTER) }
@@ -413,7 +413,7 @@ pub fn sms_clone(
 pub fn sh_create_read_only_shared_memory_stream(
     mut st: ShcoreExtState,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let src = a.arg(0u64)
     let size = a.u32(1u64)
     let riid = a.arg(2u64)
@@ -459,7 +459,7 @@ pub fn sh_create_read_only_shared_memory_stream(
 pub fn create_writable_shared_memory_stream(
     mut st: ShcoreExtState,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let cap = a.u32(0u64).to_u64()
     let riid = a.arg(1u64)
     let ppv = a.arg(2u64)
@@ -488,7 +488,7 @@ pub fn create_writable_shared_memory_stream(
 // `#270` `SHCreateMemoryStreamOnSharedBuffer` (`SharedBufferStream`, 14 slots)
 // ---------------------------------------------------------------------------
 
-pub fn sbs_qi(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+pub fn sbs_qi(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let this = a.arg(0u64)
     let riid = a.arg(1u64)
     let out = a.arg(2u64)
@@ -516,7 +516,7 @@ pub fn sbs_add_ref(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_gue
     ret_u32(r)
 }
 
-pub fn sbs_release(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+pub fn sbs_release(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let this = a.arg(0u64)
     let .Some(e) = st.sbs_streams.remove(this) else { return 0u64 }
     if e.refs > 1u32 {
@@ -531,7 +531,7 @@ pub fn sbs_release(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_gue
     0u64
 }
 
-pub fn sbs_read(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+pub fn sbs_read(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let this = a.arg(0u64)
     let pv = a.arg(1u64)
     let cb = a.u32(2u64)
@@ -558,7 +558,7 @@ pub fn sbs_read(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_
     ret_i32(if take == cb.to_u64() { S_OK } else { S_FALSE })
 }
 
-pub fn sbs_write(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+pub fn sbs_write(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let pcb_w = a.arg(3u64)
     if pcb_w != 0u64 {
         if !accessible_bytes(pcb_w, 4u64, true) { return ret_i32(STG_E_INVALIDPOINTER) }
@@ -567,7 +567,7 @@ pub fn sbs_write(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Shcore
     ret_i32(STG_E_ACCESSDENIED)
 }
 
-pub fn sbs_seek(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+pub fn sbs_seek(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let this = a.arg(0u64)
     let move_by = a.arg(1u64).cast_signed()
     let origin = a.u32(2u64)
@@ -595,7 +595,7 @@ pub fn sbs_seek(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_
     ret_i32(S_OK)
 }
 
-pub fn sbs_copy_to(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+pub fn sbs_copy_to(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let this = a.arg(0u64)
     let dest = a.arg(1u64)
     let rem: u64 = a.arg(2u64)
@@ -645,7 +645,7 @@ pub fn sbs_copy_to(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_gue
     ret_i32(hr)
 }
 
-pub fn sbs_stat(st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+pub fn sbs_stat(st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let out = a.arg(1u64)
     if !accessible_bytes(out, STATSTG_SIZE, true) { return ret_i32(STG_E_INVALIDPOINTER) }
     let .Some(e) = st.sbs_streams.get_view(a.arg(0u64)) else { return ret_i32(STG_E_INVALIDPOINTER) }
@@ -653,7 +653,7 @@ pub fn sbs_stat(st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.
     ret_i32(S_OK)
 }
 
-pub fn sbs_clone(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+pub fn sbs_clone(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let out = a.arg(1u64)
     if !accessible_bytes(out, 8u64, true) { return ret_i32(STG_E_INVALIDPOINTER) }
     wr_u64(out, 0u64)
@@ -674,7 +674,7 @@ pub fn sbs_clone(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest
 pub fn sh_create_memory_stream_on_shared_buffer(
     mut st: ShcoreExtState,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let buffer = a.arg(0u64)
     let size = a.u32(1u64).to_u64()
     let ppstm = a.arg(2u64)
@@ -707,7 +707,7 @@ pub fn sh_create_memory_stream_on_shared_buffer(
 
 pub fn create_temp_stream_name(
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let src = a.arg(0u64)
     let append = a.i32(1u64)
     let dst = a.arg(2u64)
@@ -762,14 +762,14 @@ priv fn mfh_overlaps_any(st: ShcoreExtState, addr: u64, len: u64) -> bool {
     false
 }
 
-priv fn mfh_output_ok(st: ShcoreExtState, addr: u64, len: u64) -> bool needs { ShcoreExtHost } {
+priv fn mfh_output_ok(st: ShcoreExtState, addr: u64, len: u64) -> bool needs { ShcoreExtHost, win32_rt_base.GuestIo } {
     !mfh_overlaps_any(st, addr, len) && accessible_bytes(addr, len, true)
 }
 
 pub fn alloc_managed_file_with_gen(
     mut st: ShcoreExtState,
     handle: u64,
-) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     if st.managed_files.len() >= MAX_MANAGED_FILES { return .Err(E_OUTOFMEMORY) }
     let mutex = match try ShcoreExtHost.create_mutex() {
         .Ok(m) => m
@@ -813,7 +813,7 @@ priv fn mfh_qi_raw(
     base: u64,
     riid: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     if !mfh_output_ok(st, out_va, 8u64) { return E_POINTER }
     wr_u64(out_va, 0u64)
     if base == 0u64 { return E_POINTER }
@@ -859,7 +859,7 @@ priv fn mfh_release_raw(mut st: ShcoreExtState, base: u64) -> u32 needs { port_g
     0u32
 }
 
-pub fn mfh_qi(mut st: ShcoreExtState, a: Win64Args, face_off: u64) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+pub fn mfh_qi(mut st: ShcoreExtState, a: Win64Args, face_off: u64) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let p = a.arg(0u64)
     let out = a.arg(2u64)
     if p < face_off {
@@ -876,10 +876,10 @@ pub fn mfh_release(mut st: ShcoreExtState, a: Win64Args, face_off: u64) -> u64 n
     let p = a.arg(0u64)
     if p < face_off { 0u64 } else { ret_u32(mfh_release_raw(mut st, p - face_off)) }
 }
-pub fn mfh_get_iids(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+pub fn mfh_get_iids(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     ret_i32(write_inspectable_iids(mut st, [IID_IFILE_HANDLE, IID_ICLOSABLE], a.arg(1u64), a.arg(2u64)))
 }
-pub fn mfh_get_rcn(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+pub fn mfh_get_rcn(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let out = a.arg(1u64)
     if !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
     wr_u64(out, 0u64)
@@ -889,7 +889,7 @@ pub fn mfh_get_rcn(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Shco
     }
 }
 
-pub fn mfh_lock(st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+pub fn mfh_lock(st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let p = a.arg(0u64)
     let out = a.arg(1u64)
     if !mfh_output_ok(st, out, 8u64) { return ret_i32(E_POINTER) }
@@ -924,7 +924,7 @@ pub fn mfh_unlock(st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_me
     ret_i32(S_OK)
 }
 
-pub fn mfh_duplicate(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+pub fn mfh_duplicate(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let p = a.arg(0u64)
     let out = a.arg(1u64)
     if !mfh_output_ok(st, out, 8u64) { return ret_i32(E_POINTER) }
@@ -990,7 +990,7 @@ pub fn mfh_close(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest
 pub fn sh_managed_create_file(
     mut st: ShcoreExtState,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let path_va = a.arg(0u64)
     let access = a.u32(1u64)
     let share = a.u32(2u64)
@@ -1022,7 +1022,7 @@ pub fn sh_managed_create_file(
 pub fn sh_managed_create_stream_on_file(
     mut st: ShcoreExtState,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let path_va = a.arg(0u64)
     let mode = a.u32(1u64)
     let attrs = a.u32(2u64)
@@ -1046,7 +1046,7 @@ pub fn sh_managed_create_stream_on_file(
 pub fn create_random_access_stream_on_file_with_options(
     mut st: ShcoreExtState,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let path_va = a.arg(0u64)
     let opts_va = a.arg(1u64)
     let riid = a.arg(2u64)
@@ -1103,7 +1103,7 @@ pub fn create_random_access_stream_on_file_with_options(
 pub fn random_access_stream_copy_async(
     mut st: ShcoreExtState,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let source = a.arg(0u64)
     let dest = a.arg(1u64)
     let bytes_to_copy = a.arg(2u64)

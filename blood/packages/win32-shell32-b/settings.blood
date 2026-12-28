@@ -58,7 +58,8 @@ priv fn reg_set_bytes(root: u64, key: str, name: str, kind: u32, data: [u8]) -> 
 
 /// `shell32.dll!ReadCabinetState` (`#654` and `#651`).
 pub fn read_cabinet_state(state_va: u64, length: i32) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     if state_va == 0u64 || length < CABINET_SIZE.to_i32() { return WIN32_FALSE }
     let max_len = std.num.min(length.to_u64(), 0xFFFFu64)
@@ -83,10 +84,11 @@ pub fn read_cabinet_state(state_va: u64, length: i32) -> i32 needs {
 
 /// `shell32.dll!#652` (`WriteCabinetState`).
 pub fn write_cabinet_state(state_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     if !readable(state_va, 2u64) { return WIN32_FALSE }
-    let sz = port_guest_mem.GuestMemSys.rd_u16(state_va).to_u64()
+    let sz = gio_rd_u16(state_va).to_u64()
     if sz < CABINET_SIZE || !readable(state_va, sz) { return WIN32_FALSE }
     let .Some(data) = rd_bytes(state_va, sz) else { return WIN32_FALSE }
     if reg_set_bytes(HKCU, KEY_CABINET, "Settings", REG_BINARY, data.view_of()).is_ok() {
@@ -216,7 +218,8 @@ priv fn settings_load_advanced(mut s: ShellSettings, selection: u32) needs { She
 }
 
 priv fn settings_transfer(mut s: ShellSettings, va: u64, mask: u32, set: bool, compact: bool) -> u32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let changed: u32 = 0u32
     for i in 0u64..24u64 {
@@ -231,7 +234,7 @@ priv fn settings_transfer(mut s: ShellSettings, va: u64, mask: u32, set: bool, c
         }
         let dst = va + w * 4u64
         if set {
-            let enabled = (port_guest_mem.GuestMemSys.rd_u32(dst) & (1u32 << b)) != 0u32
+            let enabled = (gio_rd_u32(dst) & (1u32 << b)) != 0u32
             if (s.known & flag) == 0u32 || ((s.on & flag) != 0u32) != enabled {
                 changed = changed | flag
                 s.on = s.on & (std.u32.MAX ^ flag)
@@ -239,14 +242,14 @@ priv fn settings_transfer(mut s: ShellSettings, va: u64, mask: u32, set: bool, c
                 s.known = s.known | flag
             }
         } else if (s.known & flag) != 0u32 {
-            let raw = port_guest_mem.GuestMemSys.rd_u32(dst)
+            let raw = gio_rd_u32(dst)
             let _ = wr_u32(dst, replace_bit(raw, b, (s.on & flag) != 0u32))
         }
     }
     if !compact && (mask & SSF_SORTCOLUMNS) != 0u32 {
         if set {
-            let s0 = port_guest_mem.GuestMemSys.rd_u32(va + 12u64)
-            let s1 = port_guest_mem.GuestMemSys.rd_u32(va + 16u64)
+            let s0 = gio_rd_u32(va + 12u64)
+            let s1 = gio_rd_u32(va + 16u64)
             if (s.known & SSF_SORTCOLUMNS) == 0u32 || s.sort0 != s0 || s.sort1 != s1 {
                 changed = changed | SSF_SORTCOLUMNS
                 s.known = s.known | SSF_SORTCOLUMNS
@@ -327,7 +330,8 @@ priv fn settings_save(mut s: ShellSettings, changed: u32, new_rec: bool) -> (Res
 }
 
 priv fn settings_apply(mut state: Shell32BState, va: u64, mask: u32, set: bool, compact: bool) needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     if va == 0u64 || mask == 0u32 { return }
     let has_w7 = false
@@ -390,14 +394,16 @@ priv fn settings_apply(mut state: Shell32BState, va: u64, mask: u32, set: bool, 
 
 /// `shell32.dll!SHGetSetSettings` (`#68`).
 pub fn sh_get_set_settings(mut state: Shell32BState, va: u64, mask: u32, set: i32) needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     settings_apply(mut state, va, mask, set != 0i32, false)
 }
 
 /// `shell32.dll!SHGetSettings`.
 pub fn sh_get_settings(mut state: Shell32BState, va: u64, mask: u32) needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     settings_apply(mut state, va, mask, false, true)
 }
@@ -490,7 +496,8 @@ pub fn sh_restricted(mut state: Shell32BState, policy: u32) -> u32 needs { Shell
 }
 
 priv fn checked_str_w(va: u64, limit: u64) -> Option<str> needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     let .Ok(u) = checked_units_u16(va, limit) else { return .None }
     if u.len() == limit { return .None }
@@ -498,14 +505,16 @@ priv fn checked_str_w(va: u64, limit: u64) -> Option<str> needs {
 }
 
 priv fn policy_name_opt(va: u64) -> Option<str> needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     if va == 0u64 { .Some("") } else { checked_str_w(va, 32_768u64) }
 }
 
 /// `shell32.dll!#244` (`SHInitRestricted`).
 pub fn sh_init_restricted(mut state: Shell32BState, _reserved: u64, key_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     if key_va != 0u64 {
         let .Some(k) = policy_name_opt(key_va) else { return WIN32_FALSE }
@@ -517,7 +526,8 @@ pub fn sh_init_restricted(mut state: Shell32BState, _reserved: u64, key_va: u64)
 
 /// Helper for `SHGetRestriction` (`shlwapi.271`; not registered on `shell32.dll`).
 pub fn sh_get_restriction_helper(key_va: u64, sub_va: u64, val_va: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     let main = if key_va == 0u64 {
         KEY_POLICIES.clone()
@@ -541,7 +551,8 @@ pub fn sh_get_restriction_helper(key_va: u64, sub_va: u64, val_va: u64) -> u32 n
 
 /// `shell32.dll!SHSetUnreadMailCountW`.
 pub fn sh_set_unread_mail_count_w(addr_va: u64, count: u32, cmd_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(address) = checked_str_w(addr_va, MAX_MAIL_ACCOUNT) else { return E_INVALIDARG }
     if address.trim().is_empty() || address.contains("\\") || address.contains("/") {
@@ -589,7 +600,7 @@ pub fn sh_enumerate_unread_mail_accounts_w(
     index: u32,
     addr_va: u64,
     capacity: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     if addr_va == 0u64 || capacity <= 0i32 { return E_INVALIDARG }
     let root = if user == 0u64 { HKCU } else { user }
     let (st, hkey) = Shell32BHost.reg_open_key_ex_w(root, KEY_UNREAD_MAIL, 8u32)
@@ -604,7 +615,7 @@ pub fn sh_enumerate_unread_mail_accounts_w(
     if units.len() >= capacity.to_u64() { return hresult_from_win32(ERR_INSUFFICIENT_BUFFER) }
     let bytes = (units.len() + 1u64) * 2u64
     if !writable(addr_va, bytes) { return E_POINTER }
-    for i in 0u64..units.len() { port_guest_mem.GuestMemSys.wr_u16(addr_va + i * 2u64, units[i]) }
-    port_guest_mem.GuestMemSys.wr_u16(addr_va + units.len() * 2u64, 0u16)
+    for i in 0u64..units.len() { gio_wr_u16(addr_va + i * 2u64, units[i]) }
+    gio_wr_u16(addr_va + units.len() * 2u64, 0u16)
     S_OK
 }

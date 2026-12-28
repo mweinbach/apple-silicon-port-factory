@@ -205,7 +205,7 @@ priv fn view_notify(
     msg: u32,
     wp: u64,
     lp: i64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     let (kind, cb_va, owner_va, folder_va, parent) = if state.views.get_view(id) is .Some(v) {
         (v.cb_kind, v.cb_va, v.cb_owner_va, v.folder_va, v.browser_parent)
     } else {
@@ -223,7 +223,8 @@ priv fn view_notify(
 }
 
 priv fn view_notify_dialog(mut state: Shell32BState, id: u32, change: u32) needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     let (obj_va, dlg_va) = if state.views.get_view(id) is .Some(v) {
         (v.obj_va, v.dialog_va)
@@ -301,7 +302,7 @@ priv fn view_for_folder(
     folder_va: u64,
     iid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     wr_null_out(out_va)
     if folder_va == 0u64 { return E_UNEXPECTED }
@@ -317,7 +318,8 @@ priv fn view_for_folder(
 
 /// Find a live same-thread `IShellView` whose folder matches `pidl` (for `SHOpenFolderAndSelectItems`).
 priv fn view_find_for_folder(mut state: Shell32BState, pidl: [u8]) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     if pidl_last_offset(pidl).is_none() { return .None }
     let tid = Shell32BHost.current_thread_id()
@@ -379,7 +381,7 @@ pub fn sh_create_shell_folder_view(
     mut state: Shell32BState,
     desc_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     wr_null_out(out_va)
     if desc_va == 0u64 || !readable(desc_va, 32u64) || (rd_u32(desc_va) ?? 0u32) != 32u32 {
@@ -409,7 +411,7 @@ pub fn sh_create_shell_folder_view_ex(
     mut state: Shell32BState,
     desc_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     wr_null_out(out_va)
     if desc_va == 0u64 || !readable(desc_va, 16u64) { return E_INVALIDARG }
@@ -444,7 +446,8 @@ pub fn sh_create_shell_folder_view_ex(
 }
 
 priv fn view_qi(mut state: Shell32BState, this_va: u64, iid_va: u64, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     if this_va == 0u64 || out_va == 0u64 { return E_POINTER }
     wr_null_out(out_va)
@@ -478,7 +481,8 @@ priv fn view_add_ref(mut state: Shell32BState, this_va: u64) -> u32 {
 }
 
 priv fn view_release(mut state: Shell32BState, this_va: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(id) = view_primary(state, this_va) else { return 0u32 }
     let .Some(v) = state.views.remove(id) else { return 0u32 }
@@ -504,7 +508,8 @@ priv fn view_release(mut state: Shell32BState, this_va: u64) -> u32 needs {
 // ---------------------------------------------------------------------------
 
 priv fn view_take_text(mut state: Shell32BState, sr_va: u64, child_va: u64) -> Result<Vec<u16>, i32> needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     let utype = rd_u32(sr_va) ?? 99u32
     if utype == 0u32 {
@@ -529,7 +534,8 @@ priv fn view_take_text(mut state: Shell32BState, sr_va: u64, child_va: u64) -> R
 }
 
 priv fn view_label(mut state: Shell32BState, folder_va: u64, child_bytes: [u8], flags: u32) -> Result<Vec<u16>, i32> needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     let cva = alloc_scratch_bytes(mut state, child_bytes)
     let sr_va = heap_alloc_raw(mut state, 272u64, true)
@@ -550,7 +556,7 @@ priv fn view_cell(
     folder2_va: u64,
     child_va: u64,
     index: u32,
-) -> Result<(Vec<u16>, i32), i32> needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> Result<(Vec<u16>, i32), i32> needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     let det_va = heap_alloc_raw(mut state, 280u64, true)
     if det_va == 0u64 { return .Err(E_OUTOFMEMORY) }
     let hr = com_call_slot3(mut state, folder2_va, 18u64, child_va, index.to_u64(), det_va)
@@ -574,7 +580,7 @@ priv fn view_prepare_row(
     columns: u64,
     move id_bytes: Vec<u8>,
     mut budget: u64,
-) -> Result<(ViewRow, u64), i32> needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> Result<(ViewRow, u64), i32> needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     let name = view_label(mut state, folder_va, id_bytes.view_of(), 1u32)?
     let .Some(b1) = checked_sub64(budget, name.len() * 2u64) else { return .Err(E_OUTOFMEMORY) }
     budget = b1
@@ -613,7 +619,7 @@ priv fn view_listing(
     dialog_va: u64,
     mode: u32,
     flags: u32,
-) -> Result<ViewListingSnap, i32> needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> Result<ViewListingSnap, i32> needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     let details_va: u64 = 0u64
     if mode == FVM_DETAILS {
         let (hd, d) = com_qi(mut state, folder_va, IID_FOLDER2)
@@ -633,7 +639,7 @@ priv fn view_listing_body(
     hwnd: u64,
     dialog_va: u64,
     flags: u32,
-) -> Result<ViewListingSnap, i32> needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> Result<ViewListingSnap, i32> needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     let cols: Vec<ViewColumn> = Vec.new()
     let rows: Vec<ViewRow> = Vec.new()
     let budget = MAX_SELECTION_BYTES
@@ -750,7 +756,7 @@ priv fn view_row_for_id(
     folder_va: u64,
     row_ids: Vec<Vec<u8>>,
     child_bytes: [u8],
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     for i in 0u64..row_ids.len() {
         if eq_bytes(row_ids[i].view_of(), child_bytes) { return .Ok(i) }
     }
@@ -778,7 +784,7 @@ priv fn view_reload(
     id: u32,
     change: Option<u32>,
     renamed: Option<Vec<u8>>,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     let .Some(v) = state.views.remove(id) else { return E_INVALIDARG }
     if view_check_thread_hwnd(v.hwnd) is .Err(hr) {
         let _ = state.views.insert(id, move v)
@@ -863,7 +869,7 @@ priv fn view_select(
     expected_gen: u64,
     rows: [u64],
     flags_in: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     let check_mask = SVSI_CHECK | SVSI_CHECK2
     let supported = SVSI_SELECT | SVSI_DESELECTOTHERS | SVSI_ENSUREVISIBLE | SVSI_FOCUSED
         | SVSI_SELECTIONMARK | check_mask | 0x400u32 | 0x4000_0000u32 | SVSI_NOSTATECHANGE
@@ -976,7 +982,7 @@ priv fn view_get_objects(
     iid_va: u64,
     out_va: u64,
     as_ui: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     wr_null_out(out_va)
     let .Some(iid) = rd_guid(iid_va) else { return E_INVALIDARG }
@@ -1073,7 +1079,8 @@ priv fn view_get_objects(
 }
 
 priv fn view_state_stream(mut state: Shell32BState, browser_va: u64, access: u32) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     let out_va = heap_alloc_raw(mut state, 8u64, true)
     if out_va == 0u64 { return .Err(E_OUTOFMEMORY) }
@@ -1091,7 +1098,8 @@ priv fn view_state_stream(mut state: Shell32BState, browser_va: u64, access: u32
 }
 
 priv fn view_restore(mut state: Shell32BState, browser_va: u64) -> Option<ViewSavedState> needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     let .Ok(stream) = view_state_stream(mut state, browser_va, 0u32) else { return .None }
     let buf = heap_alloc_raw(mut state, 24u64, true)
@@ -1117,7 +1125,8 @@ priv fn view_restore(mut state: Shell32BState, browser_va: u64) -> Option<ViewSa
 }
 
 priv fn view_store(mut state: Shell32BState, browser_va: u64, mode: u32, scroll: u64, flags: u32) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     let stream = match view_state_stream(mut state, browser_va, 1u32) {
         .Ok(s) => s
@@ -1163,7 +1172,7 @@ priv fn view_open(
     mode_in: u32,
     flags_in: u32,
     policy: u32,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     if owner_in == 0u64 { return .Err(E_UNEXPECTED) }
     let owner = com_retain(mut state, owner_in)
     let p_out = heap_alloc_raw(mut state, 8u64, true)

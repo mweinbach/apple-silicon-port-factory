@@ -33,7 +33,7 @@ priv fn urlmk_add_ref(mut st: UrlmonHlinkState, owner: u64) -> u64 {
 priv fn urlmk_release(
     mut st: UrlmonHlinkState,
     owner: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let .Some(e) = st.url_monikers.remove(owner) else { return 0u64 }
     if e.refs <= 1u32 {
         let uri_va = e.uri_va
@@ -55,7 +55,7 @@ priv fn urlmk_qi(
     owner: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return ret_i32(E_INVALIDARG) }
     write_null_out(ppv_va)
     let .Some(iid) = rd_guid_opt(riid_va) else { return ret_i32(E_INVALIDARG) }
@@ -82,7 +82,7 @@ priv fn urlmk_load(
     mut st: UrlmonHlinkState,
     owner: u64,
     pstm_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if pstm_va == 0u64 { return E_INVALIDARG }
     let hdr = state_heap_alloc(mut st, 8u64, true)
     if hdr == 0u64 { return E_OUTOFMEMORY }
@@ -154,7 +154,7 @@ priv fn urlmk_save(
     mut st: UrlmonHlinkState,
     owner: u64,
     pstm_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if pstm_va == 0u64 { return E_INVALIDARG }
     let units = read_wide_units_z(urlmk_bstr(st, owner), DEFAULT_MAX_STR_LEN)
     units.push(0u16)
@@ -187,7 +187,7 @@ priv fn urlmk_save(
 priv fn container_get_iuri(
     mut st: UrlmonHlinkState,
     obj_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if obj_va == 0u64 { return 0u64 }
     let .Some(cont) = call_com_qi(mut st, obj_va, IID_IURICONTAINER) else { return 0u64 }
     let out_va = state_heap_alloc(mut st, 8u64, true)
@@ -210,7 +210,7 @@ pub fn dispatch_urlmk_slot(
     mut st: UrlmonHlinkState,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let this = a.rcx
     match slot {
         0u32 => .Some(urlmk_qi(mut st, this, a.rdx, a.r8))
@@ -306,7 +306,7 @@ pub fn dispatch_urlmk_uc_slot(
     mut st: UrlmonHlinkState,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if a.rcx < 8u64 { return .Some(ret_i32(E_INVALIDARG)) }
     let owner = a.rcx - 8u64
     match slot {
@@ -328,7 +328,7 @@ pub fn dispatch_urlmk_uc_slot(
 priv fn create_moniker_from_uri(
     mut st: UrlmonHlinkState,
     uri_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } fails { HrError } {
+) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } fails { HrError } {
     if !ensure_vtables(mut st) { fail .Hr(E_OUTOFMEMORY) }
     let obj = alloc_com_2(mut st, st.vtables.urlmk, st.vtables.urlmk_uc)
     if obj == 0u64 { fail .Hr(E_OUTOFMEMORY) }
@@ -357,7 +357,7 @@ pub fn create_url_moniker_ex_impl(
     url_va: u64,
     out_va: u64,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     write_null_out(out_va)
     if url_va == 0u64 || out_va == 0u64 || flags > URL_MK_NO_CANONICALIZE { return E_INVALIDARG }
     let create_flag: u32 = match flags {
@@ -408,7 +408,7 @@ pub fn create_url_moniker_impl(
     ctx_mk_va: u64,
     url_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     create_url_moniker_ex_impl(mut st, ctx_mk_va, url_va, out_va, URL_MK_LEGACY)
 }
 
@@ -418,7 +418,7 @@ pub fn urlmon_create_url_moniker_ex2(
     uri_va: u64,
     out_va: u64,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     write_null_out(out_va)
     if uri_va == 0u64 || out_va == 0u64 || flags > URL_MK_NO_CANONICALIZE { return E_INVALIDARG }
     let combine_flag = if flags == URL_MK_NO_CANONICALIZE { URL_DONT_SIMPLIFY } else { 0u32 }
@@ -453,7 +453,7 @@ pub fn urlmon_create_url_moniker_ex2(
 pub fn urlmon_is_async_moniker(
     mut st: UrlmonHlinkState,
     pmk_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if pmk_va == 0u64 { return E_INVALIDARG }
     if call_com_qi(mut st, pmk_va, IID_IASYNCMONIKER) is .Some(am) {
         call_com_release(mut st, am)
@@ -468,7 +468,7 @@ priv fn urlmk_cf_qi(
     this: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     write_null_out(ppv_va)
     if this == 0u64 { return E_INVALIDARG }
@@ -486,7 +486,7 @@ pub fn dispatch_urlmk_cf_slot(
     mut st: UrlmonHlinkState,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let this = a.rcx
     match slot {
         0u32 => .Some(ret_i32(urlmk_cf_qi(mut st, this, a.rdx, a.r8)))
@@ -514,7 +514,7 @@ pub fn urlmon_dll_get_class_object(
     rclsid_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     write_null_out(ppv_va)
     let .Some(clsid) = rd_guid_opt(rclsid_va) else { return E_INVALIDARG }
@@ -546,7 +546,7 @@ priv fn fmtenum_new(
     count: u64,
     move data: Vec<u8>,
     pos: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !ensure_vtables(mut st) { return 0u64 }
     let obj = alloc_com_1(mut st, st.vtables.fmtenum)
     if obj == 0u64 { return 0u64 }
@@ -572,7 +572,7 @@ pub fn dispatch_fmtenum_slot(
     mut st: UrlmonHlinkState,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let this = a.rcx
     match slot {
         0u32 => {
@@ -660,7 +660,7 @@ pub fn urlmon_create_format_enumerator(
     count: u32,
     formats_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     if count == 0u32 { return E_FAIL }
     let cnt = count.to_u64()
@@ -677,7 +677,7 @@ pub fn urlmon_register_format_enumerator(
     mut st: UrlmonHlinkState,
     ctx_va: u64,
     enum_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if ctx_va == 0u64 || enum_va == 0u64 { return E_INVALIDARG }
     let key_va = alloc_temp_wide(mut st, "_EnumFORMATETC_")
     if key_va == 0u64 { return E_OUTOFMEMORY }
@@ -690,7 +690,7 @@ pub fn urlmon_register_format_enumerator(
 pub fn urlmon_revoke_format_enumerator(
     mut st: UrlmonHlinkState,
     ctx_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if ctx_va == 0u64 { return E_INVALIDARG }
     let key_va = alloc_temp_wide(mut st, "_EnumFORMATETC_")
     if key_va == 0u64 { return E_OUTOFMEMORY }
@@ -707,7 +707,7 @@ pub fn urlmon_revoke_format_enumerator(
 pub fn release_stg_medium_impl(
     mut st: UrlmonHlinkState,
     med_va: u64,
-) needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if med_va == 0u64 || !accessible_bytes(med_va, STGMEDIUM_SIZE, true) { return }
     let tymed = rd_u32(med_va)
     let data = rd_u64(med_va + 8u64)
@@ -732,7 +732,7 @@ pub fn urlmon_copy_stg_medium(
     mut st: UrlmonHlinkState,
     src_va: u64,
     dst_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if src_va == 0u64 || dst_va == 0u64 { return E_POINTER }
     if !accessible_bytes(src_va, STGMEDIUM_SIZE, false)
         || !accessible_bytes(dst_va, STGMEDIUM_SIZE, true)
@@ -787,7 +787,7 @@ priv fn dup_bind_wide(
     src_va: u64,
     common: u64,
     off: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } fails { HrError } {
+) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } fails { HrError } {
     if common < off + 8u64 { return 0u64 }
     copy_task_wide(mut st, rd_u64(src_va + off))?
 }
@@ -796,7 +796,7 @@ pub fn urlmon_copy_bind_info(
     mut st: UrlmonHlinkState,
     src_va: u64,
     dst_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if src_va == 0u64 || dst_va == 0u64 { return E_POINTER }
     if !accessible_bytes(src_va, 4u64, false) || !accessible_bytes(dst_va, 4u64, true) {
         return E_INVALIDARG
@@ -855,7 +855,7 @@ pub fn urlmon_copy_bind_info(
 pub fn urlmon_release_bind_info(
     mut st: UrlmonHlinkState,
     info_va: u64,
-) needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if info_va == 0u64 || !accessible_bytes(info_va, 4u64, true) { return }
     let sz = rd_u32(info_va).to_u64()
     if sz < 4u64 || !accessible_bytes(info_va, sz, true) { return }

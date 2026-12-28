@@ -30,12 +30,12 @@ priv const SHDOCVW_INIT_ICC_OCHOST: u32 = 1u32
 priv fn valid_com_vtable_slots(
     obj: u64,
     min_slots: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
-    if obj < MIN_USER_ADDR || !ShdocvwExtHost.is_accessible(obj, 8u64, false) { return false }
+) -> bool needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
+    if obj < MIN_USER_ADDR || !host_guest_accessible(obj, 8u64, false) { return false }
     let vtbl = rd_u64_raw(obj)
     if vtbl < MIN_USER_ADDR { return false }
     let .Some(bytes) = checked_mul64(min_slots, 8u64) else { return false }
-    ShdocvwExtHost.is_accessible(vtbl, bytes, false)
+    host_guest_accessible(vtbl, bytes, false)
 }
 
 priv fn retail_is_dangerous_file(units: [u16]) -> bool needs { ShdocvwExtHost } {
@@ -60,7 +60,7 @@ priv fn deliver_origin_claim(
     punk_site: u64,
     claim_flags: u32,
     file_units: [u16],
-) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let (hr, p_attr) = checked_qi_heap(mut state, punk_site, iid_process_creation_props())
     if hr < 0i32 || p_attr == 0u64 { return }
     let claim_va = heap_alloc(mut state, ORIGIN_CLAIM_SIZE)
@@ -96,7 +96,7 @@ pub fn safe_open_prompt_for_shell_exec(
     psz_source_va: u64,
     dw_flags: u32,
     punk_site: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let file_units: Vec<u16> = match read_wide_checked_opt(psz_file_va, MAX_WIDE_SCAN) {
         .Ok(.Some(v)) => move v
         .Ok(.None) => []
@@ -142,8 +142,8 @@ pub fn oc_host_wndproc(
 pub fn dll_register_window_classes(
     mut state: ShdocvwExtState,
     p_info_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
-    if p_info_va == 0u64 || !ShdocvwExtHost.is_accessible(p_info_va, 8u64, false) {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
+    if p_info_va == 0u64 || !host_guest_accessible(p_info_va, 8u64, false) {
         return WIN_FALSE
     }
     let dw_size = rd_u32_raw(p_info_va)

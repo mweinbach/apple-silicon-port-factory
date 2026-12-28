@@ -145,7 +145,8 @@ pub fn validate_idlist_bytes(items: [u8]) -> bool {
 }
 
 pub fn read_pidl_checked(va: u64, max_bytes: u64) -> Option<Vec<u8>> needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     if va == 0u64 { return .None }
     let heap_ext = Shell32CHost.heap_size(va)
@@ -158,7 +159,7 @@ pub fn read_pidl_checked(va: u64, max_bytes: u64) -> Option<Vec<u8>> needs {
             if hdr_end > ext { return .None }
         }
         let .Some(addr) = checked_add64(va, off) else { return .None }
-        if checked_add64(addr, 2u64).is_none() || !Shell32CHost.is_accessible(addr, 2u64, false) {
+        if checked_add64(addr, 2u64).is_none() || !host_accessible_io(addr, 2u64, false) {
             return .None
         }
         let .Some(cb_u16) = rd_u16(addr) else { return .None }
@@ -175,7 +176,7 @@ pub fn read_pidl_checked(va: u64, max_bytes: u64) -> Option<Vec<u8>> needs {
         if heap_ext is .Some(ext) {
             if item_end > ext { return .None }
         }
-        if checked_add64(addr, cb).is_none() || !Shell32CHost.is_accessible(addr, cb, false) {
+        if checked_add64(addr, cb).is_none() || !host_accessible_io(addr, cb, false) {
             return .None
         }
         let old_len = out.len()
@@ -191,7 +192,8 @@ pub fn read_pidl_checked(va: u64, max_bytes: u64) -> Option<Vec<u8>> needs {
 }
 
 pub fn pidl_byte_len(va: u64, max_bytes: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     match read_pidl_checked(va, max_bytes) {
         .Some(b) => b.len()

@@ -534,7 +534,7 @@ priv fn assoc_get_key_hk(st: ShlwapiAState, ad: AssocData, flags: u32, kind: u32
     .Err(E_INVALIDARG)
 }
 
-pub fn assoc_read_input(ptr: u64, wide: bool) -> Result<Option<str>, i32> needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn assoc_read_input(ptr: u64, wide: bool) -> Result<Option<str>, i32> needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return .Ok(.None) }
     if wide {
         let .Some(u) = checked_wstr_z(ptr, ASSOC_STR_LIMIT) else { return .Err(E_INVALIDARG) }
@@ -547,23 +547,23 @@ pub fn assoc_read_input(ptr: u64, wide: bool) -> Result<Option<str>, i32> needs 
     }
 }
 
-priv fn assoc_copy_out_str(text: str, flags: u32, dst: u64, count_va: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+priv fn assoc_copy_out_str(text: str, flags: u32, dst: u64, count_va: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if wide {
         let u = str_to_wunits(text)
         u.push(0u16)
         let req = low_u32(u.len())
         if dst == 0u64 {
-            port_guest_mem.GuestMemSys.wr_u32(count_va, req)
+            gio_wr_u32(count_va, req)
             return S_FALSE
         }
-        let cap = port_guest_mem.GuestMemSys.rd_u32(count_va)
+        let cap = gio_rd_u32(count_va)
         let to_w: u32 = if cap < req && (flags & AF_NO_TRUNCATE) != 0u32 {
             if cap < 1u32 { cap } else { 1u32 }
         } else if cap < req { cap } else { req }
         if to_w > 0u32 && !accessible_units(dst, to_w.to_u64(), 2u64, true) { return E_POINTER }
-        port_guest_mem.GuestMemSys.wr_u32(count_va, req)
+        gio_wr_u32(count_va, req)
         if cap < req && (flags & AF_NO_TRUNCATE) != 0u32 {
-            if cap > 0u32 { port_guest_mem.GuestMemSys.wr_u16(dst, 0u16) }
+            if cap > 0u32 { gio_wr_u16(dst, 0u16) }
             return E_POINTER
         }
         let n = if cap < req { cap.to_u64() } else { req.to_u64() }
@@ -574,17 +574,17 @@ priv fn assoc_copy_out_str(text: str, flags: u32, dst: u64, count_va: u64, wide:
         b.push(0u8)
         let req = low_u32(b.len())
         if dst == 0u64 {
-            port_guest_mem.GuestMemSys.wr_u32(count_va, req)
+            gio_wr_u32(count_va, req)
             return S_FALSE
         }
-        let cap = port_guest_mem.GuestMemSys.rd_u32(count_va)
+        let cap = gio_rd_u32(count_va)
         let to_w: u32 = if cap < req && (flags & AF_NO_TRUNCATE) != 0u32 {
             if cap < 1u32 { cap } else { 1u32 }
         } else if cap < req { cap } else { req }
         if to_w > 0u32 && !accessible_bytes(dst, to_w.to_u64(), true) { return E_POINTER }
-        port_guest_mem.GuestMemSys.wr_u32(count_va, req)
+        gio_wr_u32(count_va, req)
         if cap < req && (flags & AF_NO_TRUNCATE) != 0u32 {
-            if cap > 0u32 { port_guest_mem.GuestMemSys.wr_u8(dst, 0u8) }
+            if cap > 0u32 { gio_wr_u8(dst, 0u8) }
             return E_POINTER
         }
         let n = if cap < req { cap.to_u64() } else { req.to_u64() }
@@ -593,7 +593,7 @@ priv fn assoc_copy_out_str(text: str, flags: u32, dst: u64, count_va: u64, wide:
     }
 }
 
-priv fn assoc_query_str_core(st: ShlwapiAState, ad_res: Result<AssocData, i32>, flags: u32, kind: u32, extra_va: u64, out: u64, count_va: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+priv fn assoc_query_str_core(st: ShlwapiAState, ad_res: Result<AssocData, i32>, flags: u32, kind: u32, extra_va: u64, out: u64, count_va: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if count_va == 0u64 { return E_UNEXPECTED }
     if !accessible_bytes(count_va, 4u64, true) { return E_POINTER }
     match ad_res {
@@ -611,7 +611,7 @@ priv fn assoc_query_str_core(st: ShlwapiAState, ad_res: Result<AssocData, i32>, 
     }
 }
 
-pub fn assoc_query_string_fn(mut st: ShlwapiAState, flags: u32, kind: u32, name_va: u64, extra: u64, out: u64, count: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn assoc_query_string_fn(mut st: ShlwapiAState, flags: u32, kind: u32, name_va: u64, extra: u64, out: u64, count: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if count == 0u64 { return E_UNEXPECTED }
     let ad_res: Result<AssocData, i32> = match assoc_read_input(name_va, wide) {
         .Ok(.Some(nm)) => assoc_by_name(mut st, flags, nm)
@@ -623,16 +623,16 @@ pub fn assoc_query_string_fn(mut st: ShlwapiAState, flags: u32, kind: u32, name_
     hr
 }
 
-pub fn assoc_query_string_by_key_fn(mut st: ShlwapiAState, flags: u32, kind: u32, key: u64, extra: u64, out: u64, count: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn assoc_query_string_by_key_fn(mut st: ShlwapiAState, flags: u32, kind: u32, key: u64, extra: u64, out: u64, count: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     let ad_res = assoc_from_key(mut st, key, flags)
     let hr = assoc_query_str_core(st, ad_res, flags, kind, extra, out, count, wide)
     if ad_res is .Ok(ad) { release_assoc_data(mut st, ad) }
     hr
 }
 
-pub fn assoc_query_key_fn(mut st: ShlwapiAState, flags: u32, kind: u32, name_va: u64, extra_va: u64, out: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn assoc_query_key_fn(mut st: ShlwapiAState, flags: u32, kind: u32, name_va: u64, extra_va: u64, out: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if !accessible_bytes(out, 8u64, true) { return E_POINTER }
-    port_guest_mem.GuestMemSys.wr_u64(out, 0u64)
+    gio_wr_u64(out, 0u64)
     let ad = match assoc_read_input(name_va, wide) {
         .Ok(.Some(nm)) => match assoc_by_name(mut st, flags, nm) {
             .Ok(v) => move v
@@ -652,17 +652,17 @@ pub fn assoc_query_key_fn(mut st: ShlwapiAState, flags: u32, kind: u32, name_va:
     release_assoc_data(mut st, ad)
     match r {
         .Ok(hk) => {
-            port_guest_mem.GuestMemSys.wr_u64(out, hk)
+            gio_wr_u64(out, hk)
             S_OK
         }
         .Err(hr) => hr
     }
 }
 
-pub fn assoc_create(mut st: ShlwapiAState, clsid_va: u64, iid_va: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn assoc_create(mut st: ShlwapiAState, clsid_va: u64, iid_va: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if out == 0u64 { return E_INVALIDARG }
     if !accessible_bytes(out, 8u64, true) { return E_POINTER }
-    port_guest_mem.GuestMemSys.wr_u64(out, 0u64)
+    gio_wr_u64(out, 0u64)
     if !accessible_bytes(clsid_va, 16u64, false) || !accessible_bytes(iid_va, 16u64, false) { return E_POINTER }
     if read_guid(clsid_va) != CLSID_QUERYASSOCIATIONS { return CLASS_E_CLASSNOTAVAILABLE }
     let req = read_guid(iid_va)
@@ -671,19 +671,19 @@ pub fn assoc_create(mut st: ShlwapiAState, clsid_va: u64, iid_va: u64, out: u64)
     let obj = alloc_com_obj(mut st, st.vtables.assoc)
     if obj == 0u64 { return E_OUTOFMEMORY }
     st.query_assocs.insert(obj, QueryAssocEntry { assoc: .None, refs: 1u32 })
-    port_guest_mem.GuestMemSys.wr_u64(out, obj)
+    gio_wr_u64(out, obj)
     S_OK
 }
 
 // `IQueryAssociations` COM methods (slots 15..23)
-pub fn qassoc_qi(mut st: ShlwapiAState, this: u64, iid_va: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn qassoc_qi(mut st: ShlwapiAState, this: u64, iid_va: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out == 0u64 { return E_POINTER }
-    port_guest_mem.GuestMemSys.wr_u64(out, 0u64)
+    gio_wr_u64(out, 0u64)
     if iid_va == 0u64 || !st.query_assocs.contains(this) { return E_POINTER }
     let req = read_guid(iid_va)
     if req != IID_IQUERYASSOCIATIONS && req != IID_IUNKNOWN { return E_NOINTERFACE }
     let _ = qassoc_addref(mut st, this)
-    port_guest_mem.GuestMemSys.wr_u64(out, this)
+    gio_wr_u64(out, this)
     S_OK
 }
 
@@ -708,7 +708,7 @@ pub fn qassoc_release(mut st: ShlwapiAState, this: u64) -> u32 needs { port_gues
     0u32
 }
 
-pub fn qassoc_init(mut st: ShlwapiAState, this: u64, flags: u32, name_va: u64, key: u64, _hwnd: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn qassoc_init(mut st: ShlwapiAState, this: u64, flags: u32, name_va: u64, key: u64, _hwnd: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if this == 0u64 || !st.query_assocs.contains(this) { return E_INVALIDARG }
     let ad_res: Result<AssocData, i32> = match assoc_read_input(name_va, true) {
         .Ok(.Some(nm)) => assoc_by_name(mut st, flags, nm)
@@ -740,16 +740,16 @@ priv fn qassoc_clone_cur(mut st: ShlwapiAState, this: u64) -> Result<AssocData, 
     out
 }
 
-pub fn qassoc_get_string(mut st: ShlwapiAState, this: u64, flags: u32, kind: u32, extra: u64, out: u64, count: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn qassoc_get_string(mut st: ShlwapiAState, this: u64, flags: u32, kind: u32, extra: u64, out: u64, count: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     let ad_res = qassoc_clone_cur(mut st, this)
     let hr = assoc_query_str_core(st, ad_res, flags, kind, extra, out, count, true)
     if ad_res is .Ok(ad) { release_assoc_data(mut st, ad) }
     hr
 }
 
-pub fn qassoc_get_key(mut st: ShlwapiAState, this: u64, flags: u32, kind: u32, extra_va: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn qassoc_get_key(mut st: ShlwapiAState, this: u64, flags: u32, kind: u32, extra_va: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if !accessible_bytes(out, 8u64, true) { return E_POINTER }
-    port_guest_mem.GuestMemSys.wr_u64(out, 0u64)
+    gio_wr_u64(out, 0u64)
     let ad = match qassoc_clone_cur(mut st, this) {
         .Ok(v) => move v
         .Err(hr) => return hr
@@ -765,14 +765,14 @@ pub fn qassoc_get_key(mut st: ShlwapiAState, this: u64, flags: u32, kind: u32, e
     release_assoc_data(mut st, ad)
     match r {
         .Ok(hk) => {
-            port_guest_mem.GuestMemSys.wr_u64(out, hk)
+            gio_wr_u64(out, hk)
             S_OK
         }
         .Err(hr) => hr
     }
 }
 
-pub fn qassoc_get_data(mut st: ShlwapiAState, this: u64, _flags: u32, kind: u32, extra_va: u64, out: u64, size_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn qassoc_get_data(mut st: ShlwapiAState, this: u64, _flags: u32, kind: u32, extra_va: u64, out: u64, size_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     let ad = match qassoc_clone_cur(mut st, this) {
         .Ok(v) => move v
         .Err(hr) => return hr
@@ -812,23 +812,23 @@ pub fn qassoc_get_data(mut st: ShlwapiAState, this: u64, _flags: u32, kind: u32,
     if !accessible_bytes(size_va, 4u64, true) { return E_POINTER }
     let len = low_u32(rv.data.len())
     if out == 0u64 {
-        port_guest_mem.GuestMemSys.wr_u32(size_va, len)
+        gio_wr_u32(size_va, len)
         return S_FALSE
     }
-    let cap = port_guest_mem.GuestMemSys.rd_u32(size_va)
-    port_guest_mem.GuestMemSys.wr_u32(size_va, len)
+    let cap = gio_rd_u32(size_va)
+    gio_wr_u32(size_va, len)
     if cap < len || !accessible_bytes(out, rv.data.len(), true) { return E_POINTER }
     write_guest_bytes(out, rv.data.view_of())
     S_OK
 }
 
-pub fn qassoc_get_enum(_this: u64, _flags: u32, kind: u32, _extra: u64, _iid: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn qassoc_get_enum(_this: u64, _flags: u32, kind: u32, _extra: u64, _iid: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if !accessible_bytes(out, 8u64, true) { return E_POINTER }
-    port_guest_mem.GuestMemSys.wr_u64(out, 0u64)
+    gio_wr_u64(out, 0u64)
     if kind != 0u32 { E_INVALIDARG } else { E_NOTIMPL }
 }
 
-pub fn sh_verb_exists_na(mut st: ShlwapiAState, name_va: u64, first: u64, second: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn sh_verb_exists_na(mut st: ShlwapiAState, name_va: u64, first: u64, second: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if first != 0u64 || second != 0u64 || flags != 0u32 { return 0i32 }
     let .Ok(.Some(nm)) = assoc_read_input(name_va, false) else { return 0i32 }
     if !valid_assoc_component(nm) { return 0i32 }
@@ -863,7 +863,7 @@ priv fn key_always_unsafe(hk: u64) -> bool needs { ShlwapiAHost } {
     (f & 0x0002_0000u32) != 0u32
 }
 
-pub fn assoc_is_dangerous(mut st: ShlwapiAState, name_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn assoc_is_dangerous(mut st: ShlwapiAState, name_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     let .Ok(.Some(nm)) = assoc_read_input(name_va, true) else { return FALSE }
     if !valid_assoc_component(nm) { return FALSE }
     if known_unsafe_type(nm) { return TRUE }
@@ -875,7 +875,7 @@ pub fn assoc_is_dangerous(mut st: ShlwapiAState, name_va: u64) -> i32 needs { po
     if bad { TRUE } else { FALSE }
 }
 
-pub fn sh_pin_dll_of_clsid(id_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn sh_pin_dll_of_clsid(id_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if !accessible_bytes(id_va, 16u64, false) {
         set_last_error(ERROR_INVALID_PARAMETER)
         return 0u64
@@ -1013,7 +1013,7 @@ priv fn ranges_overlap(a: u64, al: u64, b: u64, bl: u64) -> bool {
     a != 0u64 && b != 0u64 && a < b + bl && b < a + al
 }
 
-pub fn assoc_get_perceived_type(mut st: ShlwapiAState, ext_va: u64, kind_va: u64, flags_va: u64, name_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn assoc_get_perceived_type(mut st: ShlwapiAState, ext_va: u64, kind_va: u64, flags_va: u64, name_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if !accessible_bytes(kind_va, 4u64, true) || !accessible_bytes(flags_va, 4u64, true)
         || (name_va != 0u64 && !accessible_bytes(name_va, 8u64, true))
     {
@@ -1040,9 +1040,9 @@ pub fn assoc_get_perceived_type(mut st: ShlwapiAState, ext_va: u64, kind_va: u64
             }
         }
     }
-    port_guest_mem.GuestMemSys.wr_u32(kind_va, (-2i32).cast_unsigned())
-    port_guest_mem.GuestMemSys.wr_u32(flags_va, 0u32)
-    if name_va != 0u64 { port_guest_mem.GuestMemSys.wr_u64(name_va, 0u64) }
+    gio_wr_u32(kind_va, (-2i32).cast_unsigned())
+    gio_wr_u32(flags_va, 0u32)
+    if name_va != 0u64 { gio_wr_u64(name_va, 0u64) }
     let ext = match move ext_res {
         .Ok(s) => move s
         .Err(hr) => return hr
@@ -1051,9 +1051,9 @@ pub fn assoc_get_perceived_type(mut st: ShlwapiAState, ext_va: u64, kind_va: u64
     if name_va != 0u64 {
         let dup = co_dup_w_units(mut st, str_to_wunits(info.label).view_of())
         if dup == 0u64 { return E_OUTOFMEMORY }
-        port_guest_mem.GuestMemSys.wr_u64(name_va, dup)
+        gio_wr_u64(name_va, dup)
     }
-    port_guest_mem.GuestMemSys.wr_u32(kind_va, info.id.cast_unsigned())
-    port_guest_mem.GuestMemSys.wr_u32(flags_va, info.flags)
+    gio_wr_u32(kind_va, info.id.cast_unsigned())
+    gio_wr_u32(flags_va, info.flags)
     S_OK
 }

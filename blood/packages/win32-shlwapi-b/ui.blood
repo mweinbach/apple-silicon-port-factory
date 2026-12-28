@@ -68,7 +68,7 @@ priv fn fn_sh_load_menu_popup(inst: u64, name: u64) -> i32 needs { ShlwapiBHost 
     to_i32(ShlwapiBHost.call_user(.DestroyMenu, menu, 0u64, 0u64, 0u64, 0u64, 0u64))
 }
 
-priv fn fn_sh_set_default_dialog_font(mut state: ShlwapiBState, hwnd: u64, id: i32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+priv fn fn_sh_set_default_dialog_font(mut state: ShlwapiBState, hwnd: u64, id: i32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     let child = ShlwapiBHost.call_user(.GetDlgItem, hwnd, id.cast_unsigned().to_u64(), 0u64, 0u64, 0u64, 0u64)
     if child == 0u64 { return E_INVALIDARG }
     let old = ShlwapiBHost.call_user(.SendMessageW, hwnd, WM_GETFONT.to_u64(), 0u64, 0u64, 0u64, 0u64)
@@ -119,7 +119,7 @@ priv fn fn_sh_set_default_dialog_font(mut state: ShlwapiBState, hwnd: u64, id: i
     S_OK
 }
 
-priv fn fn_sh_remove_default_dialog_font(mut state: ShlwapiBState, hwnd: u64) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+priv fn fn_sh_remove_default_dialog_font(mut state: ShlwapiBState, hwnd: u64) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     let key_va = alloc_scratch_a_str(mut state, "PropDlgFont")
     if key_va == 0u64 { return 0u64 }
     let font = ShlwapiBHost.call_user(.RemovePropA, hwnd, key_va, 0u64, 0u64, 0u64, 0u64)
@@ -220,7 +220,7 @@ priv fn fn_sh_fill_rect_clr(dc: u64, rect_va: u64, color: u32) -> u32 needs { Sh
     0u32
 }
 
-priv fn fn_sh_search_map_int(keys_va: u64, vals_va: u64, count: i32, key: i32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+priv fn fn_sh_search_map_int(keys_va: u64, vals_va: u64, count: i32, key: i32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     if keys_va == 0u64 || vals_va == 0u64 || count <= 0i32 { return -1i32 }
     let n = count.to_u64()
     for i in 0u64..n {
@@ -235,7 +235,7 @@ priv fn fn_sh_search_map_int(keys_va: u64, vals_va: u64, count: i32, key: i32) -
     -1i32
 }
 
-priv fn fn_sh_wait_for_send_message_thread(mut state: ShlwapiBState, handle: u64, timeout: u32) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+priv fn fn_sh_wait_for_send_message_thread(mut state: ShlwapiBState, handle: u64, timeout: u32) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     let scratch = internal_heap_alloc(mut state, 56u64, true)
     if scratch == 0u64 { return ERR_WAIT_FAILED }
     let _ = wr_u64(scratch, handle)
@@ -260,7 +260,7 @@ priv fn fn_sh_wait_for_send_message_thread(mut state: ShlwapiBState, handle: u64
     }
 }
 
-priv fn fn_sh_register_class(mut state: ShlwapiBState, wc_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+priv fn fn_sh_register_class(mut state: ShlwapiBState, wc_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     if wc_va == 0u64 || !accessible(wc_va, WNDCLASS_SIZE, false) { return 0u32 }
     let inst = rd_u64(wc_va + 24u64) ?? 0u64
     let cls_name = rd_u64(wc_va + 64u64) ?? 0u64
@@ -280,7 +280,7 @@ priv fn fn_sh_register_class(mut state: ShlwapiBState, wc_va: u64, wide: bool) -
     }
 }
 
-priv fn fn_sh_unregister_classes(mut state: ShlwapiBState, inst: u64, classes_va: u64, count: i32, wide: bool) needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+priv fn fn_sh_unregister_classes(mut state: ShlwapiBState, inst: u64, classes_va: u64, count: i32, wide: bool) needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     if classes_va == 0u64 || count <= 0i32 { return }
     let found = internal_heap_alloc(mut state, WNDCLASS_SIZE, true)
     if found == 0u64 { return }
@@ -309,7 +309,7 @@ priv fn fn_sh_create_worker_window(
     style: u32,
     menu: u64,
     extra: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     let mod_va = alloc_scratch_w_str(mut state, "shlwapi.dll")
     let inst = if mod_va != 0u64 && ShlwapiBHost.call_kernel(.HasLoader, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) != 0u64 {
         ShlwapiBHost.call_kernel(.GetModuleHandleW, mod_va, 0u64, 0u64, 0u64, 0u64, 0u64)

@@ -19,7 +19,7 @@ priv fn enumhl_new(
     move ids: Vec<u32>,
     move names: Vec<str>,
     pos: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !ensure_vtables(mut st) { return 0u64 }
     let obj = alloc_com_1(mut st, st.vtables.enumhl)
     if obj == 0u64 { return 0u64 }
@@ -39,7 +39,7 @@ pub fn dispatch_enumhl_slot(
     mut st: UrlmonHlinkState,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let this = a.rcx
     match slot {
         0u32 => {
@@ -172,7 +172,7 @@ priv fn hbc_add_ref(mut st: UrlmonHlinkState, this: u64) -> u64 {
 priv fn hbc_release(
     mut st: UrlmonHlinkState,
     this: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let .Some(e) = st.browse_ctxs.remove(this) else { return 0u64 }
     if e.refs <= 1u32 {
         let drop_ptrs: Vec<u64> = []
@@ -199,7 +199,7 @@ priv fn hbc_create_link(
     pmk_va: u64,
     loc_va: u64,
     fname_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } fails { HrError } {
+) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } fails { HrError } {
     let sc = state_heap_alloc(mut st, 24u64, true)
     if sc == 0u64 { fail .Hr(E_OUTOFMEMORY) }
     wr_guid(sc, IID_IHLINK)
@@ -217,7 +217,7 @@ priv fn hbc_qi(
     this: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     write_null_out(ppv_va)
     if this == 0u64 { return E_INVALIDARG }
@@ -235,7 +235,7 @@ pub fn dispatch_browse_slot(
     mut st: UrlmonHlinkState,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let this = a.rcx
     match slot {
         0u32 => .Some(ret_i32(hbc_qi(mut st, this, a.rdx, a.r8)))
@@ -554,7 +554,7 @@ pub fn create_browse_ctx(
     outer_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     write_null_out(ppv_va)
     if outer_va != 0u64 { return CLASS_E_NOAGGREGATION }
@@ -621,7 +621,7 @@ priv fn ext_qi(
     owner: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     write_null_out(ppv_va)
     if owner == 0u64 || !st.ext_servs.contains(owner) { return E_INVALIDARG }
@@ -649,7 +649,7 @@ pub fn create_ext_serv(
     outer_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     write_null_out(ppv_va)
     if outer_va != 0u64 { return CLASS_E_NOAGGREGATION }
@@ -673,7 +673,7 @@ pub fn dispatch_ext_slot(
     mut st: UrlmonHlinkState,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let this = a.rcx
     match slot {
         0u32 => .Some(ret_i32(ext_qi(mut st, this, a.rdx, a.r8)))
@@ -708,7 +708,7 @@ pub fn dispatch_ext_auth_slot(
     mut st: UrlmonHlinkState,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if a.rcx < 8u64 { return .Some(ret_i32(E_INVALIDARG)) }
     let owner = a.rcx - 8u64
     match slot {
@@ -737,7 +737,7 @@ pub fn dispatch_ext_http_slot(
     mut st: UrlmonHlinkState,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if a.rcx < 16u64 { return .Some(ret_i32(E_INVALIDARG)) }
     let owner = a.rcx - 16u64
     match slot {
@@ -785,7 +785,7 @@ priv fn hlcf_qi(
     this: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     write_null_out(ppv_va)
     if this == 0u64 { return E_INVALIDARG }
@@ -804,7 +804,7 @@ pub fn hlink_create_factory(
     is_browse_ctx: bool,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !ensure_vtables(mut st) { return E_OUTOFMEMORY }
     let obj = alloc_com_1(mut st, st.vtables.hlcf)
     if obj == 0u64 { return E_OUTOFMEMORY }
@@ -818,7 +818,7 @@ pub fn dispatch_hlcf_slot(
     mut st: UrlmonHlinkState,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let this = a.rcx
     match slot {
         0u32 => .Some(ret_i32(hlcf_qi(mut st, this, a.rdx, a.r8)))

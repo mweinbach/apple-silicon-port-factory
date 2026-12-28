@@ -69,12 +69,12 @@ priv fn write_wide_checked_hr(
     dst_va: u64,
     cap: u64,
     units: [u16],
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     if dst_va == 0u64 || cap == 0u64 { return E_INVALIDARG }
     let max_copy = cap - 1u64
     let copy_len = if units.len() < max_copy { units.len() } else { max_copy }
     let .Some(byte_len) = checked_mul64(copy_len + 1u64, 2u64) else { return E_INVALIDARG }
-    if dst_va < MIN_USER_ADDR || !ShdocvwExtHost.is_accessible(dst_va, byte_len, true) {
+    if dst_va < MIN_USER_ADDR || !host_guest_accessible(dst_va, byte_len, true) {
         return E_POINTER
     }
     for i in 0u64..copy_len {
@@ -86,17 +86,17 @@ priv fn write_wide_checked_hr(
 
 priv fn validate_url_pidl_readable(
     pidl_va: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     if pidl_va < MIN_USER_ADDR { return .None }
     let offset = 0u64
     while true {
         if offset + 2u64 > URL_MAX_PIDL_BYTES { return .None }
         let .Some(addr) = checked_add64(pidl_va, offset) else { return .None }
-        if !ShdocvwExtHost.is_accessible(addr, 2u64, false) { return .None }
+        if !host_guest_accessible(addr, 2u64, false) { return .None }
         let cb = rd_u16_raw(addr).to_u64()
         if cb == 0u64 { return .Some(offset + 2u64) }
         if cb < 2u64 || offset + cb > URL_MAX_PIDL_BYTES { return .None }
-        if !ShdocvwExtHost.is_accessible(addr, cb, false) { return .None }
+        if !host_guest_accessible(addr, cb, false) { return .None }
         offset += cb
     }
     .None
@@ -104,12 +104,12 @@ priv fn validate_url_pidl_readable(
 
 priv fn is_valid_url_id(
     child_va: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
-    if child_va < MIN_USER_ADDR || !ShdocvwExtHost.is_accessible(child_va, 4u64, false) {
+) -> bool needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
+    if child_va < MIN_USER_ADDR || !host_guest_accessible(child_va, 4u64, false) {
         return false
     }
     let cb = rd_u16_raw(child_va).to_u64()
-    if cb < 0x0Cu64 || cb > URL_MAX_PIDL_BYTES || !ShdocvwExtHost.is_accessible(child_va, cb, false) {
+    if cb < 0x0Cu64 || cb > URL_MAX_PIDL_BYTES || !host_guest_accessible(child_va, cb, false) {
         return false
     }
     if rd_u8_raw(child_va + 2u64) != URLID_URL { return false }
@@ -119,14 +119,14 @@ priv fn is_valid_url_id(
 
 priv fn il_is_rooted(
     pidl_va: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
-    if pidl_va < MIN_USER_ADDR || !ShdocvwExtHost.is_accessible(pidl_va, 3u64, false) {
+) -> bool needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
+    if pidl_va < MIN_USER_ADDR || !host_guest_accessible(pidl_va, 3u64, false) {
         return false
     }
     rd_u16_raw(pidl_va) > 0x14u16 && rd_u8_raw(pidl_va + 2u64) == SHID_ROOTEDREGITEM
 }
 
-priv fn matches_clsid_internet(pidl_va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn matches_clsid_internet(pidl_va: u64) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let inet = clsid_internet()
     for i in 0u64..16u64 {
         if rd_u8_raw(pidl_va + 4u64 + i) != inet.bytes[i] { return false }
@@ -137,7 +137,7 @@ priv fn matches_clsid_internet(pidl_va: u64) -> bool needs { port_guest_mem.Gues
 priv fn extract_url_from_pidl(
     mut state: ShdocvwExtState,
     pidl_va: u64,
-) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let .Some(total) = validate_url_pidl_readable(pidl_va) else { return .None }
     if total >= 0x20u64 {
         let cb0 = rd_u16_raw(pidl_va).to_u64()
@@ -212,7 +212,7 @@ priv fn extract_url_from_pidl(
 priv fn apply_url_search(
     mut state: ShdocvwExtState,
     input: Vec<u16>,
-) -> Result<(i32, Vec<u16>), i32> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> Result<(i32, Vec<u16>), i32> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let subkey = "Software\\Microsoft\\Internet Explorer\\URLSearchHooks"
     let .Some(us_key) = ShdocvwExtHost.sh_reg_open_us_key_w(subkey, KEY_READ) else {
         return .Err(E_FAIL)
@@ -304,8 +304,8 @@ priv fn get_url_scheme_units(units: [u16]) -> i32 needs { ShdocvwExtHost } {
 pub fn is_url_child(
     pidl_va: u64,
     f_include_sub_pidls: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
-    if pidl_va < MIN_USER_ADDR || !ShdocvwExtHost.is_accessible(pidl_va, 0x16u64, false) {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
+    if pidl_va < MIN_USER_ADDR || !host_guest_accessible(pidl_va, 0x16u64, false) {
         return WIN_FALSE
     }
     if rd_u16_raw(pidl_va) != 0x14u16 || rd_u8_raw(pidl_va + 2u64) != SHID_ROOT_REGITEM {
@@ -319,7 +319,7 @@ pub fn is_url_child(
 }
 
 /// `SHDOCVW.#143` (`ILIsWeb`).
-pub fn il_is_web(pidl_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+pub fn il_is_web(pidl_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     if pidl_va == 0u64 { return WIN_FALSE }
     if is_url_child(pidl_va, WIN_TRUE) != WIN_FALSE { return WIN_TRUE }
     if il_is_rooted(pidl_va) { return WIN_FALSE }
@@ -341,15 +341,15 @@ pub fn iurl_qualify(
     psz_translated_va: u64,
     pf_was_search_va: u64,
     pf_was_corrected_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     if pf_was_search_va != 0u64 {
-        if pf_was_search_va < MIN_USER_ADDR || !ShdocvwExtHost.is_accessible(pf_was_search_va, 4u64, true) {
+        if pf_was_search_va < MIN_USER_ADDR || !host_guest_accessible(pf_was_search_va, 4u64, true) {
             return E_POINTER
         }
         wr_u32_raw(pf_was_search_va, 0u32)
     }
     if pf_was_corrected_va != 0u64 {
-        if pf_was_corrected_va < MIN_USER_ADDR || !ShdocvwExtHost.is_accessible(pf_was_corrected_va, 4u64, true) {
+        if pf_was_corrected_va < MIN_USER_ADDR || !host_guest_accessible(pf_was_corrected_va, 4u64, true) {
             return E_POINTER
         }
     }
@@ -443,10 +443,10 @@ pub fn iurl_qualify(
         if hr == S_FALSE {
             if (dw_flags & UQF_USE_DEFAULT_PROTOCOL) != 0u32 {
                 let search_res = apply_url_search(mut state, input)
-                if pf_was_search_va != 0u64 && !ShdocvwExtHost.is_accessible(pf_was_search_va, 4u64, true) {
+                if pf_was_search_va != 0u64 && !host_guest_accessible(pf_was_search_va, 4u64, true) {
                     return E_POINTER
                 }
-                if pf_was_corrected_va != 0u64 && !ShdocvwExtHost.is_accessible(pf_was_corrected_va, 4u64, true) {
+                if pf_was_corrected_va != 0u64 && !host_guest_accessible(pf_was_corrected_va, 4u64, true) {
                     return E_POINTER
                 }
                 match search_res {
@@ -477,7 +477,7 @@ pub fn iurl_qualify(
             hr = write_wide_checked_hr(psz_translated_va, INTERNET_MAX_URL_LENGTH, out_units.view_of())
         }
     }
-    if pf_was_corrected_va != 0u64 && ShdocvwExtHost.is_accessible(pf_was_corrected_va, 4u64, true) {
+    if pf_was_corrected_va != 0u64 && host_guest_accessible(pf_was_corrected_va, 4u64, true) {
         wr_u32_raw(pf_was_corrected_va, f_was_corrected.cast_unsigned())
     }
     hr
@@ -488,7 +488,7 @@ pub fn sh_map_nbsp_to_sp(
     lpwsz_in_va: u64,
     lpbuf_va: u64,
     cbsz: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     if lpwsz_in_va == 0u64 || lpbuf_va == 0u64 || cbsz == 0i32 { return E_FAIL }
     let wide = match read_wide_checked_opt(lpwsz_in_va, MAX_WIDE_SCAN) {
         .Ok(.Some(u)) => move u
@@ -496,7 +496,7 @@ pub fn sh_map_nbsp_to_sp(
     }
     if cbsz < 0i32 { return S_FALSE }
     let cap = cbsz.to_u64()
-    if lpbuf_va < MIN_USER_ADDR || !ShdocvwExtHost.is_accessible(lpbuf_va, cap, true) {
+    if lpbuf_va < MIN_USER_ADDR || !host_guest_accessible(lpbuf_va, cap, true) {
         return E_FAIL
     }
     let mapped = false
@@ -531,7 +531,7 @@ pub fn sh_map_nbsp_to_sp(
 /// `SHDOCVW.#198` (`IsErrorUrl`): case-sensitive `"res://"` prefix, slash
 /// after module segment, and case-sensitive prefix match against the 14 retail
 /// IE error-page names.
-pub fn is_error_url(psz_url_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+pub fn is_error_url(psz_url_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let units = match read_wide_checked_opt(psz_url_va, MAX_WIDE_SCAN) {
         .Ok(.Some(u)) => move u
         _ => return WIN_FALSE
@@ -574,7 +574,7 @@ pub fn is_error_url(psz_url_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, 
 pub fn url_hits_net_w(
     mut state: ShdocvwExtState,
     psz_url_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let units = match read_wide_checked_opt(psz_url_va, MAX_WIDE_SCAN) {
         .Ok(.Some(u)) => move u
         _ => return WIN_FALSE
@@ -603,7 +603,7 @@ pub fn ie_is_link_safe(
     _hwnd: u64,
     pidl_va: u64,
     _u_flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     if is_url_child(pidl_va, WIN_FALSE) == WIN_FALSE { return WIN_TRUE }
     let .Some(url_units) = extract_url_from_pidl(mut state, pidl_va) else { return WIN_TRUE }
     let scheme = get_url_scheme_units(url_units.view_of())

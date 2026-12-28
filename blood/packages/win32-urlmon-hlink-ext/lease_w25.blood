@@ -27,7 +27,7 @@ priv fn dispatch_internal_w25(
     mut st: UrlmonHlinkState,
     id: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if id == 0u64 {
         return .Some(ret_i32(create_url_moniker_impl(mut st, a.rcx, a.rdx, a.r8)))
     }
@@ -65,7 +65,8 @@ priv fn uh_resolve_bindctx_root(ctx_va: u64) -> Option<(u64, bool)> needs { Urlm
 }
 
 priv fn uh_get_or_create_ext_bag(root_va: u64, create: bool) -> Result<Option<u64>, i32> needs {
-    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease
+    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease,
+    win32_rt_base.GuestIo
 } {
     let key_va = uh_alloc_temp_wide_unlocked(MEDIA_BAG_PARAM_KEY)
     if key_va == 0u64 { return .Err(E_OUTOFMEMORY) }
@@ -101,7 +102,8 @@ priv fn uh_get_or_create_ext_bag(root_va: u64, create: bool) -> Result<Option<u6
 }
 
 priv fn uh_media_find_class(ctx_va: u64, name: str) -> Result<Guid, i32> needs {
-    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease
+    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease,
+    win32_rt_base.GuestIo
 } {
     if ctx_va != 0u64 {
         let .Some((root_va, is_local)) = uh_resolve_bindctx_root(ctx_va) else { return .Err(E_FAIL) }
@@ -145,7 +147,7 @@ priv fn uh_register_media_type_class(
     input_va: u64,
     classes_va: u64,
     reserved: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease, win32_rt_base.GuestIo } {
     if ctx_va == 0u64 || classes_va == 0u64 || reserved != 0u32 { return E_INVALIDARG }
     let list = read_media_names(count, input_va) catch { HrError.Hr(hr) => return hr }
     let .Some((root_va, is_local)) = uh_resolve_bindctx_root(ctx_va) else { return E_FAIL }
@@ -185,7 +187,7 @@ priv fn uh_find_media_type_class(
     input_va: u64,
     out_va: u64,
     reserved: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease, win32_rt_base.GuestIo } {
     if ctx_va == 0u64 || out_va == 0u64 || reserved != 0u32 { return E_INVALIDARG }
     let name = read_media_name(input_va) catch { HrError.Hr(hr) => return hr }
     match uh_media_find_class(ctx_va, name) {
@@ -202,7 +204,7 @@ priv fn uh_get_class_file_or_mime(
     mime_va: u64,
     reserved: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease, win32_rt_base.GuestIo } {
     if out_va == 0u64 || reserved != 0u32 || (buf_va == 0u64 && size != 0u32)
         || (filename_va == 0u64 && mime_va == 0u64 && size == 0u32)
     {
@@ -230,7 +232,8 @@ priv fn uh_get_class_file_or_mime(
 // ---------------------------------------------------------------------------
 
 priv fn uh_co_get_class_object_from_url(a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease
+    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease,
+    win32_rt_base.GuestIo
 } {
     let clsid_va = a.rcx; let code_url_va = a.rdx
     let ver_ms = a.u32(2u64); let ver_ls = a.u32(3u64)
@@ -276,7 +279,8 @@ priv fn uh_resolve_private_clsspec(
     pbc_va: u64,
     spec_va: u64,
 ) -> Option<Guid> needs {
-    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease
+    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease,
+    win32_rt_base.GuestIo
 } fails { HrError } {
     if !accessible_bytes(spec_va, 4u64, false) { fail .Hr(E_INVALIDARG) }
     let tyspec = rd_u32(spec_va)
@@ -330,7 +334,8 @@ priv fn uh_resolve_private_clsspec(
 }
 
 priv fn uh_private_co_install(pbc_va: u64, spec_va: u64, query_va: u64, code_base_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease
+    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease,
+    win32_rt_base.GuestIo
 } {
     let cb_opt = match read_wide_units_checked(code_base_va, MAX_URL_SCAN) {
         .Some(v) => move v
@@ -416,7 +421,8 @@ priv fn uh_private_co_install(pbc_va: u64, spec_va: u64, query_va: u64, code_bas
 // ---------------------------------------------------------------------------
 
 priv fn uh_dispatch_bindctx_unlocked(slot: u32, a: Win64Args) -> UrlmonHlinkUnlockedResult needs {
-    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease
+    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease,
+    win32_rt_base.GuestIo
 } {
     let this = a.rcx
     if slot == 2u32 {
@@ -462,7 +468,8 @@ priv fn uh_dispatch_bindctx_unlocked(slot: u32, a: Win64Args) -> UrlmonHlinkUnlo
 }
 
 priv fn uh_bsc_release(owner: u64) -> UrlmonHlinkUnlockedResult needs {
-    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease
+    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = UrlmonHlinkStateLease.take() else { return .StateUnavailable }
     let .Some(e) = st.bsc_holders.remove(owner) else {
@@ -486,7 +493,8 @@ priv fn uh_bsc_release(owner: u64) -> UrlmonHlinkUnlockedResult needs {
 }
 
 priv fn uh_bsc_snapshot(owner: u64) -> (u64, u64) needs {
-    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease
+    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease,
+    win32_rt_base.GuestIo
 } {
     let (cb, svcs) = if UrlmonHlinkStateLease.take() is .Some(st) {
         let pair = if st.bsc_holders.get_view(owner) is .Some(e) {
@@ -505,7 +513,8 @@ priv fn uh_bsc_snapshot(owner: u64) -> (u64, u64) needs {
 }
 
 priv fn uh_bsc_release_snapshot(cb: u64, svcs: u64) needs {
-    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease
+    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease,
+    win32_rt_base.GuestIo
 } {
     if svcs != 0u64 { uh_call_com_release_unlocked(svcs) }
     if cb != 0u64 { uh_call_com_release_unlocked(cb) }
@@ -517,7 +526,7 @@ priv fn uh_bsc_info_ex(
     info_va: u64,
     flags2_va: u64,
     res_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease, win32_rt_base.GuestIo } {
     let (cb, svcs) = uh_bsc_snapshot(owner)
     if cb == 0u64 {
         uh_bsc_release_snapshot(cb, svcs)
@@ -535,7 +544,8 @@ priv fn uh_bsc_info_ex(
 }
 
 priv fn uh_dispatch_bsc_unlocked(slot: u32, a: Win64Args) -> UrlmonHlinkUnlockedResult needs {
-    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease
+    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease,
+    win32_rt_base.GuestIo
 } {
     let this = a.rcx
     if slot == 2u32 { return uh_bsc_release(this) }
@@ -567,7 +577,8 @@ priv fn uh_dispatch_bsc_unlocked(slot: u32, a: Win64Args) -> UrlmonHlinkUnlocked
 }
 
 priv fn uh_bsc_registered(ctx_va: u64) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease
+    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease,
+    win32_rt_base.GuestIo
 } {
     let key_va = uh_alloc_temp_wide_unlocked(HOLDER_NAME)
     if key_va == 0u64 { return .None }
@@ -581,7 +592,8 @@ priv fn uh_bsc_registered(ctx_va: u64) -> Option<u64> needs {
 }
 
 priv fn uh_register_bsc(ctx_va: u64, callback_va: u64, prev_out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease
+    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease,
+    win32_rt_base.GuestIo
 } {
     if ctx_va == 0u64 || callback_va == 0u64 { return E_INVALIDARG }
     let cur_opt = uh_bsc_registered(ctx_va)
@@ -626,7 +638,8 @@ priv fn uh_register_bsc(ctx_va: u64, callback_va: u64, prev_out_va: u64) -> i32 
 }
 
 priv fn uh_revoke_bsc(ctx_va: u64, callback_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease
+    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease,
+    win32_rt_base.GuestIo
 } {
     if ctx_va == 0u64 || callback_va == 0u64 { return E_INVALIDARG }
     if uh_bsc_registered(ctx_va) is .Some(cur) {
@@ -648,7 +661,8 @@ priv fn uh_revoke_bsc(ctx_va: u64, callback_va: u64) -> i32 needs {
 }
 
 priv fn uh_init_async_ctx(existing_va: u64, wrap: bool, cb_va: u64, fmt_va: u64, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease
+    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease,
+    win32_rt_base.GuestIo
 } {
     let base: u64 = if existing_va == 0u64 {
         let sc = uh_alloc_unlocked(8u64, true)
@@ -714,7 +728,8 @@ priv fn uh_notif_check(bind_va: u64, hr: i32) -> i32 needs { UrlmonHlinkStateLea
 }
 
 priv fn uh_notif_progress(cb_va: u64, bind_va: u64, size: u32, status: u32, text: str) -> i32 needs {
-    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease
+    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease,
+    win32_rt_base.GuestIo
 } {
     let w_va = uh_alloc_temp_wide_unlocked(text)
     if w_va == 0u64 { return E_OUTOFMEMORY }
@@ -724,7 +739,8 @@ priv fn uh_notif_progress(cb_va: u64, bind_va: u64, size: u32, status: u32, text
 }
 
 priv fn uh_notif_stop(cb_va: u64, bind_va: u64, hr: i32) needs {
-    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease
+    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease,
+    win32_rt_base.GuestIo
 } {
     if UrlmonHlinkStateLease.take() is .Some(st) {
         if st.sync_bindings.remove(bind_va) is .Some(e) {
@@ -739,7 +755,8 @@ priv fn uh_notif_stop(cb_va: u64, bind_va: u64, hr: i32) needs {
 }
 
 priv fn uh_open_stream_url(url: str, callback_va: u64, deliver: bool) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease
+    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease,
+    win32_rt_base.GuestIo
 } {
     let parsed = parse_uri(url, URI_CREATE_ALLOW_IMPLICIT_FILE_SCHEME) catch {
         HrError.Hr(_) => return .Err(INET_E_INVALID_URL)
@@ -795,7 +812,8 @@ priv fn uh_open_stream_url(url: str, callback_va: u64, deliver: bool) -> Result<
 }
 
 priv fn uh_open_local_stream(url: str, path: str, cb_va: u64, bind_va: u64, deliver: bool) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease
+    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease,
+    win32_rt_base.GuestIo
 } {
     if cb_va != 0u64 {
         let c0 = uh_notif_check(bind_va, S_OK)
@@ -855,7 +873,8 @@ priv fn uh_open_local_stream(url: str, path: str, cb_va: u64, bind_va: u64, deli
 }
 
 priv fn uh_moniker_bind_to_storage(this: u64, ctx_va: u64, iid_va: u64, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease
+    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease,
+    win32_rt_base.GuestIo
 } {
     if out_va == 0u64 { return E_INVALIDARG }
     write_null_out(out_va)
@@ -883,7 +902,8 @@ priv fn uh_moniker_bind_to_storage(this: u64, ctx_va: u64, iid_va: u64, out_va: 
 }
 
 priv fn uh_open_stream_export(url_va: u64, wide: bool, pull: bool, caller_va: u64, reserved: u32, cb_va: u64, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease
+    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease,
+    win32_rt_base.GuestIo
 } {
     let blocking = out_va != 0u64
     if blocking { write_null_out(out_va) }
@@ -903,7 +923,8 @@ priv fn uh_open_stream_export(url_va: u64, wide: bool, pull: bool, caller_va: u6
 }
 
 priv fn uh_try_dispatch_internal_w25(iid: u64, a: Win64Args) -> UrlmonHlinkUnlockedResult needs {
-    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease
+    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease,
+    win32_rt_base.GuestIo
 } {
     if iid == 1u64 || iid == 2u64 {
         if a.r8 == 0u64 { return .Handled(ret_i32(E_INVALIDARG)) }
@@ -914,7 +935,8 @@ priv fn uh_try_dispatch_internal_w25(iid: u64, a: Win64Args) -> UrlmonHlinkUnloc
 }
 
 priv fn uh_valid_com_vtable(obj: u64, slots: u64) -> bool needs {
-    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease
+    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = UrlmonHlinkStateLease.take() else { return false }
     let ok = valid_com_vtable(st, obj, slots)
@@ -923,14 +945,16 @@ priv fn uh_valid_com_vtable(obj: u64, slots: u64) -> bool needs {
 }
 
 priv fn uh_qi_checked(obj: u64, iid: Guid, slots: u64) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease
+    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Ok(p) = uh_call_com_qi_hr_unlocked(obj, iid) else { return .None }
     if uh_valid_com_vtable(p, slots) { .Some(p) } else { .None }
 }
 
 priv fn uh_resolve_bind_host(pcaller: u64) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease
+    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease,
+    win32_rt_base.GuestIo
 } {
     if pcaller == 0u64 || !uh_valid_com_vtable(pcaller, 3u64) { return .None }
     let sp: u64 = if uh_qi_checked(pcaller, IID_ISERVICEPROVIDER, 4u64) is .Some(p) {
@@ -992,7 +1016,8 @@ priv fn uh_resolve_bind_host(pcaller: u64) -> Option<u64> needs {
 }
 
 priv fn uh_download_w(pcaller: u64, url_va: u64, cb_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease
+    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease,
+    win32_rt_base.GuestIo
 } {
     let units = match read_wide_units_checked(url_va, MAX_URL_SCAN) {
         .Some(.Some(u)) => move u
@@ -1082,7 +1107,8 @@ priv fn uh_download_w(pcaller: u64, url_va: u64, cb_va: u64) -> i32 needs {
 }
 
 priv fn uh_download_a(pcaller: u64, url_va: u64, cb_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease
+    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease,
+    win32_rt_base.GuestIo
 } {
     let ansi = match read_ansi_bytes_checked(url_va, MAX_URL_SCAN) {
         .Some(.Some(b)) => move b
@@ -1102,7 +1128,8 @@ priv fn uh_download_a(pcaller: u64, url_va: u64, cb_va: u64) -> i32 needs {
 }
 
 priv fn uh_try_dispatch_w25(id: u32, a: Win64Args) -> UrlmonHlinkUnlockedResult needs {
-    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease
+    port_guest_mem.GuestMemSys, UrlmonHlinkHost, UrlmonHlinkStateLease,
+    win32_rt_base.GuestIo
 } {
     match id {
         133u32 => .Handled(ret_u32(urlmon_build_version()))

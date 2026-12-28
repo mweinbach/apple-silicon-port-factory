@@ -155,7 +155,7 @@ priv fn read_va_slot(a: Win64Args, mut va_idx: u64) -> u64 needs { port_guest_me
     v
 }
 
-priv fn format_counted_unicode_or_ansi(va: u64, wide: bool) -> str needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+priv fn format_counted_unicode_or_ansi(va: u64, wide: bool) -> str needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     if va == 0u64 || !guest_ok(va, 16u64, false) { return "(null)" }
     let byte_len = (guest_rd_u16(va) ?? 0u16).to_u64()
     let buf = guest_rd_u64(va + 8u64) ?? 0u64
@@ -200,7 +200,7 @@ priv fn format_shim_printf(
     prefix: str,
     fmt: str,
     a: Win64Args,
-) -> Option<str> needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> Option<str> needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     let total_limit = 512u64
     let out = std.bytes.Bytes.new()
     push_lim(mut out, prefix, total_limit)
@@ -295,7 +295,7 @@ priv fn format_shim_printf(
         if spec == 'n' {
             let dst = read_va_slot(a, mut va_idx)
             if dst == 0u64 || !guest_ok(dst, 4u64, true) { return .None }
-            port_guest_mem.GuestMemSys.wr_u32(dst, body.len().to_u32())
+            if !guest_wr_u32(dst, body.len().to_u32()) { return .None }
             continue
         }
         match spec {
@@ -390,7 +390,7 @@ priv fn emit_shim_log(level: u32, func: str, message: str) needs { ApphelpExtHos
 // `ShimDbgPrint`, `ShimDumpCache`, `ApphelpUpdateCacheEntry` (3 exports)
 // ---------------------------------------------------------------------------
 
-pub fn shim_dbg_print(a: Win64Args) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+pub fn shim_dbg_print(a: Win64Args) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     let saved = get_last_err()
     let level = low_u32(a.rcx)
     let func_ptr = a.rdx
@@ -499,7 +499,7 @@ pub fn apphelp_update_cache_entry(
     file_handle: u64,
     _remove: i32,
     nt_path: i32,
-) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     if nt_path != 0i32 { return 0u32 }
     let saved = get_last_err()
     let .Ok(units) = guest_rd_wstr_units(path_name_va, MAX_APPCOMPAT_PATH_UNITS) else {
@@ -592,7 +592,7 @@ pub fn sdb_set_apphelp_debug_parameters(
     b_offline_content: i32,
     b_use_html_help: i32,
     psz_chm_file: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     let saved = get_last_err()
     if ctx_va == 0u64 || !st.apphelp_ctxs.contains(ctx_va) || !guest_ok(ctx_va, APPHELP_CTX_SIZE, true) {
         set_last_err(saved)
@@ -664,7 +664,7 @@ pub fn sdb_set_apphelp_debug_parameters(
 priv fn collect_hash_table(
     table_addr: u64,
     mut out: Vec<HashDumpEntry>,
-) needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     if table_addr == 0u64 || !guest_ok(table_addr, HASH_TABLE_SIZE, false) { return }
     let c_buckets = (guest_rd_u32(table_addr) ?? 0u32).cast_signed()
     let rg_buckets = guest_rd_u64(table_addr + 8u64) ?? 0u64
@@ -703,7 +703,7 @@ priv fn collect_hash_table(
 
 pub fn sdb_dump_search_path_part_caches(
     p_part: u64,
-) needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     let saved = get_last_err()
     if SHIM_USER > current_shim_debug_level() {
         set_last_err(saved)

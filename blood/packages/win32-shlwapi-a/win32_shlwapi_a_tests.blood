@@ -47,21 +47,21 @@ priv fn t_inc(scratch: u64, off: u64) needs { port_guest_mem.GuestMemSys } {
     port_guest_mem.GuestMemSys.wr_u64(scratch + off, v + 1u64)
 }
 
-priv fn t_alloc_a(scratch: u64, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_alloc_a(scratch: u64, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let bytes = std.bytes.of_str(s)
     let va = t_bump(scratch, bytes.len() + 1u64)
     write_cstr_bytes_z(va, bytes.view_of())
     va
 }
 
-priv fn t_alloc_w(scratch: u64, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_alloc_w(scratch: u64, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let units = str_to_wunits(s)
     let va = t_bump(scratch, (units.len() + 1u64) * 2u64)
     write_wstr_units_z(va, units.view_of())
     va
 }
 
-priv fn t_alloc_w_odd(scratch: u64, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_alloc_w_odd(scratch: u64, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let units = str_to_wunits(s)
     let va = t_bump(scratch, (units.len() + 1u64) * 2u64 + 1u64) + 1u64
     write_wstr_units_z(va, units.view_of())
@@ -98,7 +98,7 @@ priv fn t_norm_sub(sub: str) -> str {
     lo
 }
 
-priv layer TestShlwapiHost(scratch: u64): ShlwapiAHost needs { port_guest_mem.GuestMemSys } {
+priv layer TestShlwapiHost(scratch: u64): ShlwapiAHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
         if addr == 0xDEAD_0000u64 { return false }
         is_valid_guest_span(addr, len)
@@ -671,7 +671,7 @@ test "registration counts ordinals forwards and zero overlap" {
 }
 
 test "strings logical comparison strret and guid conversion" {
-    provide { port_guest_mem.GuestMemSys, ShlwapiAHost.Unavailable } {
+    provide { port_guest_mem.GuestMemSys, ShlwapiAHost.Unavailable, win32_rt_base.GuestIo.Direct } {
         let .Ok(scratch) = try make_test_scratch() else {
         assert false
         return
@@ -746,7 +746,7 @@ test "strings logical comparison strret and guid conversion" {
 }
 
 test "paths and shell path helpers with unaligned buffers" {
-    provide { port_guest_mem.GuestMemSys, ShlwapiAHost.Unavailable } {
+    provide { port_guest_mem.GuestMemSys, ShlwapiAHost.Unavailable, win32_rt_base.GuestIo.Direct } {
         let .Ok(scratch) = try make_test_scratch() else {
         assert false
         return
@@ -816,7 +816,7 @@ test "paths and shell path helpers with unaligned buffers" {
 }
 
 test "urls hashdata canonicalize combine and wine strings" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(scratch) = try make_test_scratch() else {
         assert false
         return
@@ -938,7 +938,7 @@ test "urls hashdata canonicalize combine and wine strings" {
 }
 
 test "usregistry shell key and property bags with mock host" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(scratch) = try make_test_scratch() else {
         assert false
         return
@@ -1045,7 +1045,7 @@ test "usregistry shell key and property bags with mock host" {
 }
 
 test "assoc query source com vtables search zones and restrictions" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(scratch) = try make_test_scratch() else {
         assert false
         return
@@ -1191,7 +1191,7 @@ test "assoc query source com vtables search zones and restrictions" {
 }
 
 test "fail closed unavailable host and idempotent destroy" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(scratch) = try make_test_scratch() else {
         assert false
         return

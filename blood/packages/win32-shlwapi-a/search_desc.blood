@@ -48,23 +48,23 @@ priv fn probe_def_ext(path: [u16], which_in: u32) -> Option<Vec<u16>> needs { Sh
     .None
 }
 
-priv fn read_search_w(p: u64) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+priv fn read_search_w(p: u64) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     checked_wstr_z(p, MAX_PATH)
 }
 
-priv fn read_search_a(p: u64) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+priv fn read_search_a(p: u64) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     let .Some(bytes) = checked_cstr_z(p, MAX_PATH) else { return .None }
     mb_to_wide_cp(CP_ACP, bytes.view_of())
 }
 
-priv fn write_search_w(dst: u64, res: Option<Vec<u16>>) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+priv fn write_search_w(dst: u64, res: Option<Vec<u16>>) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     let .Some(p) = res else { return FALSE }
     if p.len() + 1u64 > MAX_PATH || !accessible_units(dst, p.len() + 1u64, 2u64, true) { return FALSE }
     write_wstr_units_z(dst, p.view_of())
     TRUE
 }
 
-priv fn write_search_a(dst: u64, res: Option<Vec<u16>>) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+priv fn write_search_a(dst: u64, res: Option<Vec<u16>>) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     let .Some(p) = res else { return FALSE }
     let .Some(bytes) = wide_to_mb_cp(CP_ACP, p.view_of()) else { return FALSE }
     if bytes.len() + 1u64 > MAX_PATH || !accessible_bytes(dst, bytes.len() + 1u64, true) { return FALSE }
@@ -72,12 +72,12 @@ priv fn write_search_a(dst: u64, res: Option<Vec<u16>>) -> i32 needs { port_gues
     TRUE
 }
 
-pub fn path_file_exists_def_ext_a(path: u64, which: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn path_file_exists_def_ext_a(path: u64, which: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     let .Some(s) = read_search_a(path) else { return FALSE }
     write_search_a(path, probe_def_ext(s.view_of(), which))
 }
 
-pub fn path_file_exists_def_ext_w(path: u64, which: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn path_file_exists_def_ext_w(path: u64, which: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     let .Some(s) = read_search_w(path) else { return FALSE }
     write_search_w(path, probe_def_ext(s.view_of(), which))
 }
@@ -94,7 +94,7 @@ priv fn find_on_path_core(
     dirs_va: u64,
     which: u32,
     wide: bool,
-) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     let .Some(file) = (if wide { read_search_w(file_va) } else { read_search_a(file_va) }) else {
         return .None
     }
@@ -109,9 +109,9 @@ priv fn find_on_path_core(
             .None => std.u64.MAX
         }
         while true {
-            if !ShlwapiAHost.is_accessible(cur, 8u64, false) || rem == 0u64 { return .None }
+            if !host_accessible_io(cur, 8u64, false) || rem == 0u64 { return .None }
             rem -= 1u64
-            let dp = port_guest_mem.GuestMemSys.rd_u64(cur)
+            let dp = gio_rd_u64(cur)
             if dp == 0u64 { break }
             let .Some(dir) = (if wide { read_search_w(dp) } else { read_search_a(dp) }) else { return .None }
             if dir.is_empty() { break }
@@ -152,15 +152,15 @@ priv fn find_on_path_core(
     .None
 }
 
-pub fn path_find_on_path_ex_a(st: ShlwapiAState, file: u64, dirs: u64, which: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn path_find_on_path_ex_a(st: ShlwapiAState, file: u64, dirs: u64, which: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     write_search_a(file, find_on_path_core(st, file, dirs, which, false))
 }
 
-pub fn path_find_on_path_ex_w(st: ShlwapiAState, file: u64, dirs: u64, which: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn path_find_on_path_ex_w(st: ShlwapiAState, file: u64, dirs: u64, which: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     write_search_w(file, find_on_path_core(st, file, dirs, which, true))
 }
 
-pub fn path_search_and_qualify_a(path: u64, out: u64, count: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn path_search_and_qualify_a(path: u64, out: u64, count: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if path == 0u64 || out == 0u64 || count == 0u32 { return FALSE }
     let s = read_ansi_as_str_lossy(path, DEFAULT_MAX_STR_LEN)
     let found = ShlwapiAHost.search_path_w(s) ?? (ShlwapiAHost.get_full_path_name_w(s) ?? "")
@@ -173,7 +173,7 @@ pub fn path_search_and_qualify_a(path: u64, out: u64, count: u32) -> i32 needs {
     FALSE
 }
 
-pub fn path_search_and_qualify_w(path: u64, out: u64, count: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn path_search_and_qualify_w(path: u64, out: u64, count: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if path == 0u64 || out == 0u64 || count == 0u32 { return FALSE }
     let s = read_wide_as_str_lossy(path, DEFAULT_MAX_STR_LEN)
     let found = ShlwapiAHost.search_path_w(s) ?? (ShlwapiAHost.get_full_path_name_w(s) ?? "")
@@ -204,14 +204,14 @@ priv fn path_slice_u16(s: [u16], a: u64, b: u64) -> Vec<u16> {
     out
 }
 
-pub fn path_is_content_type_w(path: u64, requested: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn path_is_content_type_w(path: u64, requested: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if path == 0u64 || requested == 0u64 { return FALSE }
     let p = read_wstr_raw(path, DEFAULT_MAX_STR_LEN)
     let r = read_wstr_raw(requested, MAX_PATH)
     is_content_type_u16(p.view_of(), r.view_of())
 }
 
-pub fn path_is_content_type_a(path: u64, requested: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn path_is_content_type_a(path: u64, requested: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     let .Some(p) = read_search_a(path) else { return FALSE }
     let .Some(r) = read_search_a(requested) else { return FALSE }
     is_content_type_u16(p.view_of(), r.view_of())
@@ -271,33 +271,33 @@ priv fn change_system_folder(name_res: Result<str, u32>, make: bool) -> i32 need
     TRUE
 }
 
-priv fn read_folder_w(path: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+priv fn read_folder_w(path: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     let .Some(u) = checked_wstr_units(path, MAX_PATH) else { return .Err(ERROR_INVALID_PARAMETER) }
     if u.len() == MAX_PATH { return .Err(ERROR_FILENAME_EXCED_RANGE) }
     let .Some(s) = wunits_to_str_strict(u.view_of()) else { return .Err(ERROR_NO_UNICODE_TRANSLATION) }
     .Ok(move s)
 }
 
-priv fn read_folder_a(path: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+priv fn read_folder_a(path: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     let .Some(b) = checked_cstr_bytes(path, MAX_PATH) else { return .Err(ERROR_INVALID_PARAMETER) }
     if b.len() == MAX_PATH { return .Err(ERROR_FILENAME_EXCED_RANGE) }
     let .Some(s) = utf8_bytes_to_str_strict(b.view_of()) else { return .Err(ERROR_NO_UNICODE_TRANSLATION) }
     .Ok(move s)
 }
 
-pub fn path_make_system_folder_a(path: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn path_make_system_folder_a(path: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     change_system_folder(read_folder_a(path), true)
 }
 
-pub fn path_make_system_folder_w(path: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn path_make_system_folder_w(path: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     change_system_folder(read_folder_w(path), true)
 }
 
-pub fn path_unmake_system_folder_a(path: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn path_unmake_system_folder_a(path: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     change_system_folder(read_folder_a(path), false)
 }
 
-pub fn path_unmake_system_folder_w(path: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn path_unmake_system_folder_w(path: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     change_system_folder(read_folder_w(path), false)
 }
 
@@ -355,7 +355,7 @@ priv fn trim_span_in_slice(text: [u16], list: [u16]) -> TrimSpan {
     TrimSpan { len: text.len(), suffix: text.len() }
 }
 
-priv fn read_multi_sz_guest(addr: u64) -> Vec<u16> needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+priv fn read_multi_sz_guest(addr: u64) -> Vec<u16> needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     let out: Vec<u16> = []
     if addr == 0u64 { return out }
     let cur = addr
@@ -371,7 +371,7 @@ priv fn read_multi_sz_guest(addr: u64) -> Vec<u16> needs { port_guest_mem.GuestM
     out
 }
 
-priv fn compute_trim_span(text: [u16], supplied_va: u64) -> TrimSpan needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+priv fn compute_trim_span(text: [u16], supplied_va: u64) -> TrimSpan needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if registry_cuts_list() is .Some(list) {
         return trim_span_in_slice(text, list.view_of())
     }
@@ -380,14 +380,14 @@ priv fn compute_trim_span(text: [u16], supplied_va: u64) -> TrimSpan needs { por
     trim_span_in_slice(text, list.view_of())
 }
 
-pub fn prettify_file_description_w(target: u64, cuts: u64) needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn prettify_file_description_w(target: u64, cuts: u64) needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     let .Some(text) = checked_wstr_z(target, DESC_LIMIT) else { return }
     if text.is_empty() { return }
     let sp = compute_trim_span(text.view_of(), cuts)
     if sp.len < text.len() && accessible_units(target, text.len(), 2u64, true) {
         let c = sp.len
         while c <= sp.suffix {
-            port_guest_mem.GuestMemSys.wr_u16(target + c * 2u64, 0u16)
+            gio_wr_u16(target + c * 2u64, 0u16)
             c += 1u64
         }
     }
@@ -414,7 +414,7 @@ priv fn compute_description(path_u: [u16], key_opt: Option<str>, cuts_list: [u16
     .Some(val.slice(0u64, sp.len))
 }
 
-pub fn sh_get_file_description_w(path: u64, key: u64, cuts: u64, output: u64, len_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn sh_get_file_description_w(path: u64, key: u64, cuts: u64, output: u64, len_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if !accessible_bytes(len_va, 4u64, true) { return FALSE }
     let .Some(pu) = checked_wstr_z(path, DESC_LIMIT) else { return FALSE }
     if pu.is_empty() { return FALSE }
@@ -427,21 +427,21 @@ pub fn sh_get_file_description_w(path: u64, key: u64, cuts: u64, output: u64, le
     let cl = registry_cuts_list() ?? read_multi_sz_guest(cuts)
     let .Some(val) = compute_description(pu.view_of(), key_opt, cl.view_of()) else { return FALSE }
     if output == 0u64 {
-        port_guest_mem.GuestMemSys.wr_u32(len_va, low_u32(val.len() + 1u64))
+        gio_wr_u32(len_va, low_u32(val.len() + 1u64))
         return TRUE
     }
-    let cap = port_guest_mem.GuestMemSys.rd_u32(len_va).to_u64()
+    let cap = gio_rd_u32(len_va).to_u64()
     let count = if val.len() + 1u64 < cap { val.len() + 1u64 } else { cap }
     if count > 0u64 {
         if !accessible_units(output, count, 2u64, true) { return FALSE }
         write_wstr_units(output, val.slice(0u64, count - 1u64).view_of())
-        port_guest_mem.GuestMemSys.wr_u16(output + (count - 1u64) * 2u64, 0u16)
+        gio_wr_u16(output + (count - 1u64) * 2u64, 0u16)
     }
-    port_guest_mem.GuestMemSys.wr_u32(len_va, low_u32(count))
+    gio_wr_u32(len_va, low_u32(count))
     TRUE
 }
 
-priv fn read_desc_ansi(p: u64) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+priv fn read_desc_ansi(p: u64) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if p == 0u64 { return .Some([]) }
     let .Some(bytes) = checked_cstr_z(p, DESC_LIMIT) else { return .None }
     let .Some(w) = mb_to_wide_cp(CP_ACP, bytes.view_of()) else { return .None }
@@ -449,7 +449,7 @@ priv fn read_desc_ansi(p: u64) -> Option<Vec<u16>> needs { port_guest_mem.GuestM
     .Some(move w)
 }
 
-pub fn sh_get_file_description_a(path: u64, key: u64, cuts: u64, output: u64, len_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn sh_get_file_description_a(path: u64, key: u64, cuts: u64, output: u64, len_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if !accessible_bytes(len_va, 4u64, true) { return FALSE }
     let .Some(pu) = read_desc_ansi(path) else { return FALSE }
     let .Some(ku) = read_desc_ansi(key) else { return FALSE }
@@ -463,21 +463,21 @@ pub fn sh_get_file_description_a(path: u64, key: u64, cuts: u64, output: u64, le
     let cl = registry_cuts_list() ?? move cu
     let .Some(val) = compute_description(pu.view_of(), key_opt, cl.view_of()) else { return FALSE }
     if val.len() > 259u64 { val = val.slice(0u64, 259u64) }
-    let cap = if output == 0u64 { std.u64.MAX } else { port_guest_mem.GuestMemSys.rd_u32(len_va).to_u64() }
+    let cap = if output == 0u64 { std.u64.MAX } else { gio_rd_u32(len_va).to_u64() }
     while true {
         let .Some(bytes) = wide_to_mb_cp(CP_ACP, val.view_of()) else { return FALSE }
         if bytes.len() < cap || val.is_empty() {
             if output == 0u64 {
-                port_guest_mem.GuestMemSys.wr_u32(len_va, low_u32(bytes.len() + 1u64))
+                gio_wr_u32(len_va, low_u32(bytes.len() + 1u64))
                 return TRUE
             }
             let count = if bytes.len() + 1u64 < cap { bytes.len() + 1u64 } else { cap }
             if count > 0u64 {
                 if !accessible_bytes(output, count, true) { return FALSE }
                 write_guest_bytes(output, bytes.slice(0u64, count - 1u64).view_of())
-                port_guest_mem.GuestMemSys.wr_u8(output + count - 1u64, 0u8)
+                gio_wr_u8(output + count - 1u64, 0u8)
             }
-            port_guest_mem.GuestMemSys.wr_u32(len_va, low_u32(count))
+            gio_wr_u32(len_va, low_u32(count))
             return TRUE
         }
         let popped = (try val.pop()).ok() ?? 0u16

@@ -20,7 +20,8 @@ priv fn clone_u64_vec(src: [u64]) -> Vec<u64> {
 }
 
 priv fn release_u64_items(mut state: Shell32CState, items: [u64]) needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     for i in 0u64..items.len() {
         com_release_ptr(mut state, items[i])
@@ -28,7 +29,8 @@ priv fn release_u64_items(mut state: Shell32CState, items: [u64]) needs {
 }
 
 priv fn new_enum_items(mut state: Shell32CState, items: [u64], position: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     if !ensure_vtables(mut state) { return 0u64 }
     let obj = internal_alloc(mut state, 8u64)
@@ -41,7 +43,8 @@ priv fn new_enum_items(mut state: Shell32CState, items: [u64], position: u64) ->
 }
 
 priv fn new_item_array(mut state: Shell32CState, move items: Vec<u64>) -> u64 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     if !ensure_vtables(mut state) {
         release_u64_items(mut state, items)
@@ -58,7 +61,8 @@ priv fn new_item_array(mut state: Shell32CState, move items: Vec<u64>) -> u64 ne
 }
 
 priv fn qi_check_out(iid_va: u64, out_va: u64) -> Result<[u8; 16], i32> needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     if out_va == 0u64 || !writable(out_va, 1u64, 8u64) { return .Err(E_POINTER) }
     let _ = wr_u64(out_va, 0u64)
@@ -74,7 +78,7 @@ pub fn dispatch_enum_items_slot(
     a1: u64,
     a2: u64,
     a3: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     match slot {
         0u64 => {
             let iid = match qi_check_out(a1, a2) {
@@ -146,7 +150,7 @@ priv fn enum_items_next(
     requested: u32,
     output: u64,
     fetched: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     if fetched == 0u64 && requested != 1u32 { return E_INVALIDARG }
     if output == 0u64 && requested != 0u32 { return E_POINTER }
     let .Some(e) = state.enum_items.remove(this) else { return E_INVALIDARG }
@@ -172,7 +176,7 @@ pub fn dispatch_item_array_slot(
     a2: u64,
     a3: u64,
     a4: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     match slot {
         0u64 => {
             let iid = match qi_check_out(a1, a2) {
@@ -249,7 +253,7 @@ priv fn array_bind_to_handler(
     handler: u64,
     iid: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     if out == 0u64 { return E_POINTER }
     let _ = wr_u64(out, 0u64)
     if handler == 0u64 || iid == 0u64 { return E_POINTER }
@@ -271,7 +275,7 @@ priv fn array_property_iface(
     arg: u64,
     iid: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     if out == 0u64 { return E_POINTER }
     let _ = wr_u64(out, 0u64)
     if iid == 0u64 { return E_POINTER }
@@ -298,7 +302,7 @@ priv fn array_get_attributes(
     flags: u32,
     mask: u32,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     if out == 0u64 { return E_POINTER }
     let _ = wr_u32(out, 0u32)
     let snap = match state.item_arrays.get_view(this) {
@@ -336,7 +340,8 @@ priv fn array_get_attributes(
 
 /// Cross-package helper matching `items::return_interface`.
 pub fn return_com_interface(mut state: Shell32CState, obj_va: u64, iid_va: u64, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(iid) = read_guid(iid_va) else {
         com_release_ptr(mut state, obj_va)
@@ -357,7 +362,7 @@ pub fn sh_create_item_with_parent(
     child: u64,
     iid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     let _ = wr_u64(out_va, 0u64)
     if iid_va == 0u64 { return E_POINTER }
@@ -374,11 +379,11 @@ priv fn array_from_lists(
     count: u32,
     lists_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     let n = count.to_u64()
     if n > MAX_SELECTION_ITEMS { return E_OUTOFMEMORY }
     let byte_size = n * 8u64
-    if lists_va == 0u64 || !Shell32CHost.is_accessible(lists_va, byte_size, false) {
+    if lists_va == 0u64 || !host_accessible_io(lists_va, byte_size, false) {
         return E_INVALIDARG
     }
     let parent_len = if parent != 0u64 { pidl_byte_len(parent, 0x10_0000u64) } else { 0u64 }
@@ -428,7 +433,7 @@ pub fn sh_create_shell_item_array(
     count: u32,
     children: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     let _ = wr_u64(out_va, 0u64)
     if parent == 0u64 && folder == 0u64 { return E_POINTER }
@@ -464,7 +469,7 @@ pub fn sh_create_shell_item_array_from_idlists(
     count: u32,
     lists: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     let _ = wr_u64(out_va, 0u64)
     if count == 0u32 { return E_INVALIDARG }
@@ -476,7 +481,7 @@ pub fn sh_create_shell_item_array_from_shell_item(
     item: u64,
     iid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     let _ = wr_u64(out_va, 0u64)
     if iid_va == 0u64 { return E_POINTER }

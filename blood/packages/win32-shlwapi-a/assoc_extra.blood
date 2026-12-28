@@ -149,12 +149,12 @@ priv struct ParsedVerb {
     is_default: bool
 }
 
-priv fn parse_raw_verb(entry_va: u64, fallback: str, is_default: bool) -> Result<Option<ParsedVerb>, i32> needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
-    let name_p = port_guest_mem.GuestMemSys.rd_u64(entry_va)
+priv fn parse_raw_verb(entry_va: u64, fallback: str, is_default: bool) -> Result<Option<ParsedVerb>, i32> needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
+    let name_p = gio_rd_u64(entry_va)
     if name_p == 0u64 { return .Ok(.None) }
-    let cap_p = port_guest_mem.GuestMemSys.rd_u64(entry_va + 8u64)
-    let exe_p = port_guest_mem.GuestMemSys.rd_u64(entry_va + 24u64)
-    let args_p = port_guest_mem.GuestMemSys.rd_u64(entry_va + 32u64)
+    let cap_p = gio_rd_u64(entry_va + 8u64)
+    let exe_p = gio_rd_u64(entry_va + 24u64)
+    let args_p = gio_rd_u64(entry_va + 32u64)
     let name = match assoc_read_input(name_p, true) {
         .Ok(.Some(s)) => move s
         .Ok(.None) => return .Err(E_INVALIDARG)
@@ -216,16 +216,16 @@ priv fn verb_set_default(hk: u64, value: str, kind: u32) -> i32 needs { ShlwapiA
     win32_to_hr(ShlwapiAHost.reg_set_value_w(hk, .None, kind, b.view_of()))
 }
 
-pub fn assoc_make_shell(_res: u64, root: u64, exe_va: u64, shell_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn assoc_make_shell(_res: u64, root: u64, exe_va: u64, shell_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if root == 0u64 || exe_va == 0u64 || !accessible_bytes(shell_va, 16u64, false) { return E_INVALIDARG }
     let fallback = match assoc_read_input(exe_va, true) {
         .Ok(.Some(s)) => move s
         .Ok(.None) => return E_INVALIDARG
         .Err(hr) => return hr
     }
-    let verbs_va = port_guest_mem.GuestMemSys.rd_u64(shell_va)
-    let vcount = port_guest_mem.GuestMemSys.rd_u32(shell_va + 8u64)
-    let vdef = port_guest_mem.GuestMemSys.rd_u32(shell_va + 12u64)
+    let verbs_va = gio_rd_u64(shell_va)
+    let vcount = gio_rd_u32(shell_va + 8u64)
+    let vdef = gio_rd_u32(shell_va + 12u64)
     if vcount == 0u32 || !accessible_units(verbs_va, vcount.to_u64(), 40u64, false) { return E_INVALIDARG }
     let parsed: Vec<ParsedVerb> = []
     for i in 0u32..vcount {
@@ -312,7 +312,7 @@ pub fn assoc_copy_verbs(src: u64, dst: u64) -> i32 needs { ShlwapiAHost } {
 // `QuerySourceCreateFromKey` (#544) & `IQuerySource` / `IObjectWithRegistryKey` / `IEnumString`
 // ---------------------------------------------------------------------------
 
-priv fn qsrc_valid_name(p: u64) -> bool needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+priv fn qsrc_valid_name(p: u64) -> bool needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     p == 0u64 || checked_wstr_z(p, ASSOC_STR_LIMIT).is_some()
 }
 
@@ -325,9 +325,9 @@ priv fn qsrc_create_inner(
     iid_va: u64,
     out: u64,
     old: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if !accessible_bytes(out, 8u64, true) { return E_POINTER }
-    port_guest_mem.GuestMemSys.wr_u64(out, 0u64)
+    gio_wr_u64(out, 0u64)
     if !accessible_bytes(iid_va, 16u64, false) { return E_POINTER }
     if !qsrc_valid_name(sub_va) || (create_sub != FALSE && sub_va == 0u64) { return E_INVALIDARG }
     let sub_s = if sub_va == 0u64 { "" } else { read_wide_as_str_lossy(sub_va, ASSOC_STR_LIMIT) }
@@ -366,14 +366,14 @@ pub fn query_source_create_from_key(
     create_sub: i32,
     iid: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     let old = ShlwapiAHost.get_os_major_version() < 6u32
     qsrc_create_inner(mut st, root, sub, create_sub, 0u32, iid, out, old)
 }
 
-pub fn qsrc_qi(mut st: ShlwapiAState, this: u64, iid_va: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn qsrc_qi(mut st: ShlwapiAState, this: u64, iid_va: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if !accessible_bytes(out, 8u64, true) { return E_POINTER }
-    port_guest_mem.GuestMemSys.wr_u64(out, 0u64)
+    gio_wr_u64(out, 0u64)
     if this == 0u64 || !accessible_bytes(iid_va, 16u64, false) { return E_POINTER }
     let .Some(e) = st.query_sources.get_cloned(this) else { return E_POINTER }
     let qiid = if e.old { IID_IQUERYSOURCE_XP } else { IID_IQUERYSOURCE_VISTA }
@@ -387,7 +387,7 @@ pub fn qsrc_qi(mut st: ShlwapiAState, this: u64, iid_va: u64, out: u64) -> i32 n
         return E_NOINTERFACE
     }
     let _ = qsrc_addref(mut st, this)
-    port_guest_mem.GuestMemSys.wr_u64(out, ptr)
+    gio_wr_u64(out, ptr)
     S_OK
 }
 
@@ -410,20 +410,20 @@ pub fn qsrc_release(mut st: ShlwapiAState, this: u64) -> u32 needs { port_guest_
     0u32
 }
 
-pub fn qreg_get_key(st: ShlwapiAState, this: u64, access: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn qreg_get_key(st: ShlwapiAState, this: u64, access: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if !accessible_bytes(out, 8u64, true) { return E_POINTER }
     let .Some(e) = st.query_sources.get_cloned(this) else { return E_POINTER }
-    port_guest_mem.GuestMemSys.wr_u64(out, 0u64)
+    gio_wr_u64(out, 0u64)
     match try ShlwapiAHost.reg_open_key_w(skey_raw(st, e.key_id), "", access) {
         .Ok(h) => {
-            port_guest_mem.GuestMemSys.wr_u64(out, h)
+            gio_wr_u64(out, h)
             S_OK
         }
         .Err(.Code(c)) => win32_to_hr(c)
     }
 }
 
-priv fn qsrc_read_val(st: ShlwapiAState, this: u64, sub_va: u64, name_va: u64, direct: bool) -> Result<RegValue, i32> needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+priv fn qsrc_read_val(st: ShlwapiAState, this: u64, sub_va: u64, name_va: u64, direct: bool) -> Result<RegValue, i32> needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if !qsrc_valid_name(sub_va) || !qsrc_valid_name(name_va) { return .Err(E_INVALIDARG) }
     let .Some(e) = st.query_sources.get_cloned(this) else { return .Err(E_POINTER) }
     let root = skey_raw(st, e.key_id)
@@ -444,9 +444,9 @@ priv fn qsrc_read_val(st: ShlwapiAState, this: u64, sub_va: u64, name_va: u64, d
     }
 }
 
-pub fn qsrc_string(mut st: ShlwapiAState, this: u64, sub_va: u64, name_va: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn qsrc_string(mut st: ShlwapiAState, this: u64, sub_va: u64, name_va: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if !accessible_bytes(out, 8u64, true) { return E_POINTER }
-    port_guest_mem.GuestMemSys.wr_u64(out, 0u64)
+    gio_wr_u64(out, 0u64)
     let rv = match qsrc_read_val(st, this, sub_va, name_va, false) {
         .Ok(v) => move v
         .Err(hr) => return hr
@@ -455,16 +455,16 @@ pub fn qsrc_string(mut st: ShlwapiAState, this: u64, sub_va: u64, name_va: u64, 
     let wu = le_bytes_to_wunits(rv.data.view_of())
     let cnt: u64 = 0u64
     while cnt < wu.len() && wu[cnt] != 0u16 { cnt += 1u64 }
-    if cnt == 0u64 && (name_va == 0u64 || port_guest_mem.GuestMemSys.rd_u16(name_va) == 0u16) {
+    if cnt == 0u64 && (name_va == 0u64 || gio_rd_u16(name_va) == 0u16) {
         return HR_FILE_NOT_FOUND
     }
     let res = co_dup_w_units(mut st, wu.slice(0u64, cnt).view_of())
     if res == 0u64 { return E_OUTOFMEMORY }
-    port_guest_mem.GuestMemSys.wr_u64(out, res)
+    gio_wr_u64(out, res)
     S_OK
 }
 
-pub fn qsrc_dword(st: ShlwapiAState, this: u64, sub_va: u64, name_va: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn qsrc_dword(st: ShlwapiAState, this: u64, sub_va: u64, name_va: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if !accessible_bytes(out, 4u64, true) { return E_POINTER }
     let rv = match qsrc_read_val(st, this, sub_va, name_va, false) {
         .Ok(v) => move v
@@ -472,11 +472,11 @@ pub fn qsrc_dword(st: ShlwapiAState, this: u64, sub_va: u64, name_va: u64, out: 
     }
     if rv.ty != REG_DWORD || rv.data.len() != 4u64 { return HR_DATATYPE_MISMATCH }
     let v = rv.data[0].to_u32() | (rv.data[1].to_u32() << 8u32) | (rv.data[2].to_u32() << 16u32) | (rv.data[3].to_u32() << 24u32)
-    port_guest_mem.GuestMemSys.wr_u32(out, v)
+    gio_wr_u32(out, v)
     S_OK
 }
 
-pub fn qsrc_guid(st: ShlwapiAState, this: u64, sub_va: u64, name_va: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn qsrc_guid(st: ShlwapiAState, this: u64, sub_va: u64, name_va: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if !accessible_bytes(out, 16u64, true) { return E_INVALIDARG }
     let rv = match qsrc_read_val(st, this, sub_va, name_va, false) {
         .Ok(v) => move v
@@ -486,7 +486,7 @@ pub fn qsrc_guid(st: ShlwapiAState, this: u64, sub_va: u64, name_va: u64, out: u
     let wu = le_bytes_to_wunits(rv.data.view_of())
     let cnt: u64 = 0u64
     while cnt < wu.len() && wu[cnt] != 0u16 { cnt += 1u64 }
-    if cnt == 0u64 && (name_va == 0u64 || port_guest_mem.GuestMemSys.rd_u16(name_va) == 0u16) {
+    if cnt == 0u64 && (name_va == 0u64 || gio_rd_u16(name_va) == 0u16) {
         return HR_FILE_NOT_FOUND
     }
     let .Some(g) = parse_guid_units(wu.slice(0u64, cnt).view_of()) else { return HR_DATATYPE_MISMATCH }
@@ -494,7 +494,7 @@ pub fn qsrc_guid(st: ShlwapiAState, this: u64, sub_va: u64, name_va: u64, out: u
     S_OK
 }
 
-pub fn qsrc_exists(st: ShlwapiAState, this: u64, sub_va: u64, name_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn qsrc_exists(st: ShlwapiAState, this: u64, sub_va: u64, name_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if !qsrc_valid_name(sub_va) || !qsrc_valid_name(name_va) { return E_INVALIDARG }
     let .Some(e) = st.query_sources.get_cloned(this) else { return E_POINTER }
     let sub_opt: Option<str> = if sub_va == 0u64 { .None } else { .Some(read_wide_as_str_lossy(sub_va, ASSOC_STR_LIMIT)) }
@@ -505,9 +505,9 @@ pub fn qsrc_exists(st: ShlwapiAState, this: u64, sub_va: u64, name_va: u64) -> i
     }
 }
 
-pub fn qsrc_direct(mut st: ShlwapiAState, this: u64, sub_va: u64, name_va: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn qsrc_direct(mut st: ShlwapiAState, this: u64, sub_va: u64, name_va: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if !accessible_bytes(out, 8u64, true) { return E_POINTER }
-    port_guest_mem.GuestMemSys.wr_u64(out, 0u64)
+    gio_wr_u64(out, 0u64)
     let rv = match qsrc_read_val(st, this, sub_va, name_va, true) {
         .Ok(v) => move v
         .Err(hr) => return hr
@@ -515,14 +515,14 @@ pub fn qsrc_direct(mut st: ShlwapiAState, this: u64, sub_va: u64, name_va: u64, 
     let sz = if rv.data.len() + 8u64 < 12u64 { 12u64 } else { rv.data.len() + 8u64 }
     let blob = alloc_co_task(mut st, sz)
     if blob == 0u64 { return E_OUTOFMEMORY }
-    port_guest_mem.GuestMemSys.wr_u32(blob, rv.ty)
-    port_guest_mem.GuestMemSys.wr_u32(blob + 4u64, low_u32(rv.data.len()))
+    gio_wr_u32(blob, rv.ty)
+    gio_wr_u32(blob + 4u64, low_u32(rv.data.len()))
     write_guest_bytes(blob + 8u64, rv.data.view_of())
-    port_guest_mem.GuestMemSys.wr_u64(out, blob)
+    gio_wr_u64(out, blob)
     S_OK
 }
 
-pub fn qsrc_set_value(st: ShlwapiAState, this: u64, sub_va: u64, name_va: u64, kind: u32, count: u32, data: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn qsrc_set_value(st: ShlwapiAState, this: u64, sub_va: u64, name_va: u64, kind: u32, count: u32, data: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if !qsrc_valid_name(sub_va) || !qsrc_valid_name(name_va) { return E_INVALIDARG }
     if count != 0u32 && !accessible_bytes(data, count.to_u64(), false) { return E_POINTER }
     let .Some(e) = st.query_sources.get_cloned(this) else { return E_POINTER }
@@ -543,7 +543,7 @@ pub fn qsrc_set_value(st: ShlwapiAState, this: u64, sub_va: u64, name_va: u64, k
     win32_to_hr(rc)
 }
 
-pub fn qsrc_open(mut st: ShlwapiAState, this: u64, sub_va: u64, create_sub: i32, out: u64, old: bool) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn qsrc_open(mut st: ShlwapiAState, this: u64, sub_va: u64, create_sub: i32, out: u64, old: bool) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     let .Some(e) = st.query_sources.get_cloned(this) else { return E_POINTER }
     let scratch = state_heap_alloc(mut st, 16u64, false)
     if scratch == 0u64 { return E_OUTOFMEMORY }
@@ -553,7 +553,7 @@ pub fn qsrc_open(mut st: ShlwapiAState, this: u64, sub_va: u64, create_sub: i32,
     hr
 }
 
-priv fn make_enum_string(mut st: ShlwapiAState, key_id: u64, values: bool, cursor: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+priv fn make_enum_string(mut st: ShlwapiAState, key_id: u64, values: bool, cursor: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if !accessible_bytes(out, 8u64, true) {
         skey_release(mut st, key_id)
         return E_POINTER
@@ -568,24 +568,24 @@ priv fn make_enum_string(mut st: ShlwapiAState, key_id: u64, values: bool, curso
         return E_OUTOFMEMORY
     }
     st.enum_strings.insert(obj, EnumStringEntry { key_id, values, cursor, refs: 1u32 })
-    port_guest_mem.GuestMemSys.wr_u64(out, obj)
+    gio_wr_u64(out, obj)
     S_OK
 }
 
-pub fn qsrc_enum(mut st: ShlwapiAState, this: u64, values: bool, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn qsrc_enum(mut st: ShlwapiAState, this: u64, values: bool, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     let .Some(e) = st.query_sources.get_cloned(this) else { return E_POINTER }
     let kid = skey_clone(mut st, e.key_id)
     make_enum_string(mut st, kid, values, 0u32, out)
 }
 
-pub fn enum_qi(mut st: ShlwapiAState, this: u64, iid_va: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn enum_qi(mut st: ShlwapiAState, this: u64, iid_va: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if !accessible_bytes(out, 8u64, true) { return E_POINTER }
-    port_guest_mem.GuestMemSys.wr_u64(out, 0u64)
+    gio_wr_u64(out, 0u64)
     if !accessible_bytes(iid_va, 16u64, false) || !st.enum_strings.contains(this) { return E_POINTER }
     let req = read_guid(iid_va)
     if req != IID_IENUMSTRING && req != IID_IUNKNOWN { return E_NOINTERFACE }
     let _ = enum_addref(mut st, this)
-    port_guest_mem.GuestMemSys.wr_u64(out, this)
+    gio_wr_u64(out, this)
     S_OK
 }
 
@@ -634,10 +634,10 @@ priv fn enum_take_one(mut st: ShlwapiAState, this: u64) -> Result<Option<Vec<u16
     }
 }
 
-pub fn enum_next(mut st: ShlwapiAState, this: u64, count: u32, names_va: u64, fetched_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn enum_next(mut st: ShlwapiAState, this: u64, count: u32, names_va: u64, fetched_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if fetched_va != 0u64 {
         if !accessible_bytes(fetched_va, 4u64, true) { return E_POINTER }
-        port_guest_mem.GuestMemSys.wr_u32(fetched_va, 0u32)
+        gio_wr_u32(fetched_va, 0u32)
     }
     if (fetched_va == 0u64 && count > 1u32) || names_va == 0u64 { return E_INVALIDARG }
     if count > 0u32 && !accessible_units(names_va, count.to_u64(), 8u64, true) { return E_POINTER }
@@ -651,7 +651,7 @@ pub fn enum_next(mut st: ShlwapiAState, this: u64, count: u32, names_va: u64, fe
                     hr = E_OUTOFMEMORY
                     break
                 }
-                port_guest_mem.GuestMemSys.wr_u64(names_va + n.to_u64() * 8u64, dup)
+                gio_wr_u64(names_va + n.to_u64() * 8u64, dup)
                 n += 1u32
             }
             .Ok(.None) => {
@@ -667,11 +667,11 @@ pub fn enum_next(mut st: ShlwapiAState, this: u64, count: u32, names_va: u64, fe
     if hr < 0i32 {
         for i in 0u32..n {
             let slot = names_va + i.to_u64() * 8u64
-            free_co_task(mut st, port_guest_mem.GuestMemSys.rd_u64(slot))
-            port_guest_mem.GuestMemSys.wr_u64(slot, 0u64)
+            free_co_task(mut st, gio_rd_u64(slot))
+            gio_wr_u64(slot, 0u64)
         }
     } else if fetched_va != 0u64 {
-        port_guest_mem.GuestMemSys.wr_u32(fetched_va, n)
+        gio_wr_u32(fetched_va, n)
     }
     hr
 }
@@ -693,7 +693,7 @@ pub fn enum_reset(mut st: ShlwapiAState, this: u64) -> i32 {
     S_OK
 }
 
-pub fn enum_clone(mut st: ShlwapiAState, this: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn enum_clone(mut st: ShlwapiAState, this: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     let .Some(e) = st.enum_strings.get_cloned(this) else { return E_POINTER }
     let kid = skey_clone(mut st, e.key_id)
     make_enum_string(mut st, kid, e.values, e.cursor, out)

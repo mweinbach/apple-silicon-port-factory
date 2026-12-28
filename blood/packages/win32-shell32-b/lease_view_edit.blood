@@ -19,7 +19,8 @@ priv fn s32b_alloc_wide_z_unlocked(units: [u16]) -> u64 needs {
 }
 
 priv fn s32b_view_notify_dialog_unlocked(id: u32, change: u32) needs {
-    port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease
+    port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Shell32BStateLease.take() else { return }
     let pair: Option<(u64, u64)> = if st.views.get_view(id) is .Some(v) {
@@ -37,7 +38,7 @@ priv fn s32b_view_label_unlocked(
     folder_va: u64,
     child_bytes: [u8],
     flags: u32,
-) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease } {
+) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease, win32_rt_base.GuestIo } {
     let cva = s32b_alloc_bytes_unlocked(child_bytes)
     let sr_va = s32b_alloc_unlocked(272u64, true)
     if cva == 0u64 || sr_va == 0u64 {
@@ -56,7 +57,7 @@ priv fn s32b_view_row_for_id_unlocked(
     folder_va: u64,
     row_ids: [Vec<u8>],
     child_bytes: [u8],
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease, win32_rt_base.GuestIo } {
     let cva = s32b_alloc_bytes_unlocked(child_bytes)
     if cva == 0u64 { return .Err(E_OUTOFMEMORY) }
     for i in 0u64..row_ids.len() {
@@ -89,7 +90,8 @@ priv fn s32b_view_cancel_editor_unlocked(id: u32) needs { Shell32BHost, Shell32B
 }
 
 priv fn s32b_view_release_unlocked(this_va: u64) -> Shell32BUnlockedResult needs {
-    port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease
+    port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Shell32BStateLease.take() else { return .StateUnavailable }
     if st.destroyed { Shell32BStateLease.put(move st); return .Fallback }
@@ -119,7 +121,7 @@ priv fn s32b_view_reload_unlocked(
     id: u32,
     change: Option<u32>,
     renamed: Option<Vec<u8>>,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease, win32_rt_base.GuestIo } {
     let .Some(st) = Shell32BStateLease.take() else { return E_UNEXPECTED }
     let .Some(v) = st.views.remove(id) else { Shell32BStateLease.put(move st); return E_INVALIDARG }
     if view_check_thread_hwnd(v.hwnd) is .Err(hr) {
@@ -207,7 +209,7 @@ priv fn s32b_view_select_unlocked(
     expected_gen: u64,
     rows: [u64],
     flags_in: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease, win32_rt_base.GuestIo } {
     let check_mask = SVSI_CHECK | SVSI_CHECK2
     let supported = SVSI_SELECT | SVSI_DESELECTOTHERS | SVSI_ENSUREVISIBLE | SVSI_FOCUSED
         | SVSI_SELECTIONMARK | check_mask | 0x400u32 | 0x4000_0000u32 | SVSI_NOSTATECHANGE
@@ -310,7 +312,7 @@ priv fn s32b_view_begin_edit_body_unlocked(
     flags: u32,
     folder_va: u64,
     row_id: [u8],
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease, win32_rt_base.GuestIo } {
     let needed = SFGAO_CANMOVE | SFGAO_CANRENAME | SFGAO_FILESYSTEM
     let pva = s32b_alloc_bytes_unlocked(row_id)
     let scratch = s32b_alloc_unlocked(16u64, false)
@@ -402,7 +404,7 @@ priv fn s32b_view_begin_edit_unlocked(
     expected_gen: u64,
     index: u64,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease, win32_rt_base.GuestIo } {
     let .Some(st) = Shell32BStateLease.take() else { return E_UNEXPECTED }
     let .Some(v) = st.views.remove(id) else { Shell32BStateLease.put(move st); return E_INVALIDARG }
     if view_check_thread_hwnd(v.hwnd) is .Err(hr) {
@@ -434,7 +436,7 @@ priv fn s32b_view_finish_edit_unlocked(
     id: u32,
     child: u64,
     commit: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease, win32_rt_base.GuestIo } {
     let .Some(st) = Shell32BStateLease.take() else { return E_UNEXPECTED }
     let .Some(v) = st.views.remove(id) else { Shell32BStateLease.put(move st); return E_UNEXPECTED }
     let matches = if v.editor is .Some(ed) { ed.child == child } else { false }
@@ -494,7 +496,7 @@ priv fn s32b_view_select_id_by_bytes_unlocked(
     id: u32,
     child_bytes: [u8],
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease, win32_rt_base.GuestIo } {
     let .Some(st) = Shell32BStateLease.take() else { return E_UNEXPECTED }
     let folder_va = if st.views.get_view(id) is .Some(v) { v.folder_va } else {
         Shell32BStateLease.put(move st); return E_INVALIDARG
@@ -513,7 +515,7 @@ priv fn s32b_view_select_id_unlocked(
     this_va: u64,
     child_va: u64,
     flags: u32,
-) -> Shell32BUnlockedResult needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease } {
+) -> Shell32BUnlockedResult needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease, win32_rt_base.GuestIo } {
     let .Some(st) = Shell32BStateLease.take() else { return .StateUnavailable }
     if st.destroyed { Shell32BStateLease.put(move st); return .Fallback }
     let .Some(id) = view_primary(st, this_va) else {
@@ -533,7 +535,8 @@ priv fn s32b_view_select_id_unlocked(
 }
 
 priv fn s32b_view_refresh_unlocked(this_va: u64) -> Shell32BUnlockedResult needs {
-    port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease
+    port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Shell32BStateLease.take() else { return .StateUnavailable }
     if st.destroyed { Shell32BStateLease.put(move st); return .Fallback }
@@ -545,7 +548,8 @@ priv fn s32b_view_refresh_unlocked(this_va: u64) -> Shell32BUnlockedResult needs
 }
 
 priv fn s32b_view_handle_rename_inner_unlocked(this_va: u64, child_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease
+    port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Shell32BStateLease.take() else { return E_UNEXPECTED }
     let .Some(id) = view_primary(st, this_va) else { Shell32BStateLease.put(move st); return E_INVALIDARG }
@@ -562,7 +566,8 @@ priv fn s32b_view_handle_rename_inner_unlocked(this_va: u64, child_va: u64) -> i
 }
 
 priv fn s32b_view_handle_rename_unlocked(this_va: u64, child_va: u64) -> Shell32BUnlockedResult needs {
-    port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease
+    port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Shell32BStateLease.take() else { return .StateUnavailable }
     let dead = st.destroyed
@@ -572,7 +577,8 @@ priv fn s32b_view_handle_rename_unlocked(this_va: u64, child_va: u64) -> Shell32
 }
 
 priv fn s32b_view_set_mode_by_id_unlocked(id: u32, mode_in: u32) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease
+    port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease,
+    win32_rt_base.GuestIo
 } {
     if mode_in != FVM_LIST && mode_in != FVM_DETAILS { return E_NOTIMPL }
     let .Some(st) = Shell32BStateLease.take() else { return E_UNEXPECTED }
@@ -593,7 +599,8 @@ priv fn s32b_view_set_mode_by_id_unlocked(id: u32, mode_in: u32) -> i32 needs {
 }
 
 priv fn s32b_view_run_command_unlocked(id: u32, cmd: u32) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease
+    port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease,
+    win32_rt_base.GuestIo
 } {
     if cmd == VIEW_CMD_LISTVIEW { return s32b_view_set_mode_by_id_unlocked(id, FVM_LIST) }
     if cmd == VIEW_CMD_REPORTVIEW { return s32b_view_set_mode_by_id_unlocked(id, FVM_DETAILS) }
@@ -614,7 +621,7 @@ priv fn s32b_view_editor_proc_unlocked(
     wp: u64,
     lp: i64,
     owner: u64,
-) -> Shell32BUnlockedResult needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease } {
+) -> Shell32BUnlockedResult needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease, win32_rt_base.GuestIo } {
     let .Some(st) = Shell32BStateLease.take() else { return .StateUnavailable }
     if st.destroyed { Shell32BStateLease.put(move st); return .Fallback }
     let .Some(view_va) = st.view_windows.lookup(owner) else {
@@ -667,7 +674,8 @@ priv fn s32b_view_editor_proc_unlocked(
 }
 
 priv fn s32b_view_key_down_unlocked(id: u32, key: u64) -> bool needs {
-    port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease
+    port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Shell32BStateLease.take() else { return false }
     let (help, obj_va, browser_va, lg, n, focus, page, one_sel): (bool, u64, u64, u64, u64, Option<u64>, u64, Option<u64>) = if st.views.get_view(id) is .Some(v) {
@@ -740,7 +748,7 @@ priv fn s32b_view_proc_unlocked(
     msg: u32,
     wp: u64,
     lp: i64,
-) -> Shell32BUnlockedResult needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease } {
+) -> Shell32BUnlockedResult needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease, win32_rt_base.GuestIo } {
     let .Some(st) = Shell32BStateLease.take() else { return .StateUnavailable }
     if st.destroyed { Shell32BStateLease.put(move st); return .Fallback }
     let (view_va, need_retain): (u64, bool) = if msg == 0x0082u32 {
@@ -874,7 +882,8 @@ priv fn s32b_view_proc_unlocked(
 }
 
 priv fn s32b_menu_invoke_unlocked(this_va: u64, info_va: u64) -> Shell32BUnlockedResult needs {
-    port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease
+    port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Shell32BStateLease.take() else { return .StateUnavailable }
     if st.destroyed { Shell32BStateLease.put(move st); return .Fallback }

@@ -41,21 +41,21 @@ pub fn sh_is_global_offline(state: ShdocvwCoreState) -> i32 {
 // Lazy vtable allocation for internal COM classes
 // ---------------------------------------------------------------------------
 
-priv fn ensure_reg_pb_vtbl(mut state: ShdocvwCoreState) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn ensure_reg_pb_vtbl(mut state: ShdocvwCoreState) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if state.vtbl_reg_pb == 0u64 {
         state.vtbl_reg_pb = alloc_vtable(mut state, VT_REG_PB_BASE, 5u32)
     }
     state.vtbl_reg_pb
 }
 
-priv fn ensure_inst_cf_vtbl(mut state: ShdocvwCoreState) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn ensure_inst_cf_vtbl(mut state: ShdocvwCoreState) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if state.vtbl_inst_cf == 0u64 {
         state.vtbl_inst_cf = alloc_vtable(mut state, VT_INST_CF_BASE, 5u32)
     }
     state.vtbl_inst_cf
 }
 
-priv fn ensure_sc_vtbls(mut state: ShdocvwCoreState) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+priv fn ensure_sc_vtbls(mut state: ShdocvwCoreState) -> (u64, u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if state.vtbl_sc_a == 0u64 {
         state.vtbl_sc_a = alloc_vtable(mut state, VT_SC_A_BASE, 6u32)
     }
@@ -65,7 +65,7 @@ priv fn ensure_sc_vtbls(mut state: ShdocvwCoreState) -> (u64, u64) needs { port_
     (state.vtbl_sc_a, state.vtbl_sc_w)
 }
 
-priv fn ensure_sc_cf_vtbl(mut state: ShdocvwCoreState) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn ensure_sc_cf_vtbl(mut state: ShdocvwCoreState) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if state.vtbl_sc_cf == 0u64 {
         state.vtbl_sc_cf = alloc_vtable(mut state, VT_SC_CF_BASE, 5u32)
     }
@@ -88,7 +88,7 @@ priv fn cf_lock_server(mut state: ShdocvwCoreState, f_lock: i32) -> i32 {
 priv fn create_registry_property_bag(
     mut state: ShdocvwCoreState,
     hkey: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let vtbl = ensure_reg_pb_vtbl(mut state)
     if vtbl == 0u64 { return 0u64 }
     let obj_va = internal_alloc(mut state, 8u64, true)
@@ -104,7 +104,7 @@ priv fn reg_pb_qi(
     this_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     write_null_out(ppv_va)
     if this_va == 0u64 { return E_INVALIDARG }
@@ -152,7 +152,7 @@ priv fn reg_pb_read(
     this_va: u64,
     prop_name_va: u64,
     pvar_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if this_va == 0u64 || pvar_va == 0u64 || !accessible(pvar_va, 16u64, true) {
         return E_INVALIDARG
     }
@@ -191,7 +191,7 @@ priv fn inst_cf_qi(
     this_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     write_null_out(ppv_va)
     if this_va == 0u64 { return E_INVALIDARG }
@@ -217,7 +217,7 @@ priv fn inst_cf_add_ref(mut state: ShdocvwCoreState, this_va: u64) -> u32 {
 priv fn inst_cf_release(
     mut state: ShdocvwCoreState,
     this_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     let .Some(obj) = state.inst_factories.remove(this_va) else { return 0u32 }
     if obj.refs <= 1u32 {
         let pb = obj.prop_bag
@@ -240,7 +240,7 @@ priv fn inst_cf_create_instance(
     outer_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     write_null_out(ppv_va)
     if outer_va != 0u64 { return CLASS_E_NOAGGREGATION }
@@ -276,7 +276,7 @@ priv fn get_shell_instance_object_class_object(
     clsid: [u8; 16],
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     let guid_str = format_guid_braced(clsid)
     let subkey = "CLSID\\$guid_str\\Instance"
     let inst_res = ShdocvwCoreHost.reg_open_key(HKEY_CLASSES_ROOT, subkey, KEY_READ, true)
@@ -336,7 +336,7 @@ priv fn sc_qi(
     this_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     write_null_out(ppv_va)
     if this_va == 0u64 { return E_INVALIDARG }
@@ -424,7 +424,7 @@ priv fn sc_a_set_url(
     this_va: u64,
     url_va: u64,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if this_va == 0u64 { return E_INVALIDARG }
     let s = read_ansi_opt_str(url_va, MAX_WIDE_SCAN) ?? ""
     match qualify_url_str(s, flags) {
@@ -443,7 +443,7 @@ priv fn sc_w_set_url(
     this_va: u64,
     url_va: u64,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if this_va == 0u64 { return E_INVALIDARG }
     let s = read_wide_opt_str(url_va, MAX_WIDE_SCAN) ?? ""
     match qualify_url_str(s, flags) {
@@ -461,7 +461,7 @@ priv fn sc_a_get_url(
     state: ShdocvwCoreState,
     this_va: u64,
     ppsz_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if ppsz_va == 0u64 { return E_POINTER }
     write_null_out(ppsz_va)
     if this_va == 0u64 { return E_INVALIDARG }
@@ -478,7 +478,7 @@ priv fn sc_w_get_url(
     state: ShdocvwCoreState,
     this_va: u64,
     ppsz_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if ppsz_va == 0u64 { return E_POINTER }
     write_null_out(ppsz_va)
     if this_va == 0u64 { return E_INVALIDARG }
@@ -496,7 +496,7 @@ priv fn sc_cf_qi(
     this_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     write_null_out(ppv_va)
     if this_va == 0u64 { return E_INVALIDARG }
@@ -540,7 +540,7 @@ priv fn sc_cf_create(
     outer_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     write_null_out(ppv_va)
     if outer_va != 0u64 { return CLASS_E_NOAGGREGATION }
@@ -570,7 +570,7 @@ priv fn fn_dll_get_class_object(
     rclsid_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     write_null_out(ppv_va)
     let .Some(clsid) = rd_guid(rclsid_va) else { return E_INVALIDARG }
@@ -597,10 +597,10 @@ priv fn fn_dll_get_class_object(
     get_shell_instance_object_class_object(mut state, clsid, riid_va, ppv_va)
 }
 
-priv fn fn_dll_get_version(pdvi_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn fn_dll_get_version(pdvi_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pdvi_va == 0u64 { return E_INVALIDARG }
     let .Some(cb) = rd_u32(pdvi_va) else { return E_INVALIDARG }
-    if cb < DLLVERSIONINFO_SIZE { return E_INVALIDARG }
+    if cb < DLLVERSIONINFO_SIZE || !win32_rt_base.GuestIo.probe(pdvi_va, DLLVERSIONINFO_SIZE.to_u64(), true) { return E_INVALIDARG }
     let _ = wr_u32(pdvi_va, cb)
     let _ = wr_u32(pdvi_va + 4u64, 6u32)
     let _ = wr_u32(pdvi_va + 8u64, 0u32)
@@ -635,7 +635,7 @@ priv fn fn_sh_restricted2_a(
     restriction: u32,
     url_va: u64,
     reserved: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if url_va == 0u64 {
         return sh_restricted2_w_with_host(mut state, restriction, 0u64, reserved)
     }
@@ -647,18 +647,18 @@ priv fn fn_sh_restricted2_a(
 priv fn fn_import_privacy_settings(
     p_global_va: u64,
     p_per_site_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if p_global_va != 0u64 { let _ = wr_u32(p_global_va, 0u32) }
     if p_per_site_va != 0u64 { let _ = wr_u32(p_per_site_va, 0u32) }
     WIN_TRUE
 }
 
-priv fn fn_hlink_find_frame(pp_unk_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn fn_hlink_find_frame(pp_unk_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_null_out(pp_unk_va)
     E_NOTIMPL
 }
 
-priv fn fn_sh_get_idispatch_for_folder(pp_disp_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn fn_sh_get_idispatch_for_folder(pp_disp_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_null_out(pp_disp_va)
     E_NOTIMPL
 }
@@ -673,17 +673,17 @@ priv fn is_file_path_str(s: str) -> bool {
     t.len() >= 2u64 && is_ascii_alpha(t.byte(0u64)) && t.byte(1u64) == 58u8
 }
 
-priv fn fn_is_file_url_a(url_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+priv fn fn_is_file_url_a(url_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     let .Some(s) = read_ansi_opt_str(url_va, MAX_WIDE_SCAN) else { return WIN_FALSE }
     if is_file_url_str(s) { WIN_TRUE } else { WIN_FALSE }
 }
 
-priv fn fn_is_file_url_w(url_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+priv fn fn_is_file_url_w(url_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     let .Some(s) = read_wide_opt_str(url_va, MAX_WIDE_SCAN) else { return WIN_FALSE }
     if is_file_url_str(s) { WIN_TRUE } else { WIN_FALSE }
 }
 
-priv fn fn_path_is_file_path(path_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+priv fn fn_path_is_file_path(path_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     let .Some(s) = read_wide_opt_str(path_va, MAX_WIDE_SCAN) else { return WIN_FALSE }
     if is_file_path_str(s) { WIN_TRUE } else { WIN_FALSE }
 }
@@ -691,7 +691,7 @@ priv fn fn_path_is_file_path(path_va: u64) -> i32 needs { port_guest_mem.GuestMe
 priv fn fn_ie_parse_display_name_with_bcw(
     name_va: u64,
     ppidl_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     write_null_out(ppidl_va)
     if name_va == 0u64 || ppidl_va == 0u64 { return E_INVALIDARG }
     let s = read_wide_opt_str(name_va, MAX_WIDE_SCAN) ?? ""
@@ -708,7 +708,7 @@ priv fn fn_ie_parse_display_name_with_bcw(
 priv fn fn_url_qualify_w(
     psz_url_va: u64,
     ppsz_out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if ppsz_out_va == 0u64 { return E_INVALIDARG }
     write_null_out(ppsz_out_va)
     let .Some(s) = read_wide_opt_str(psz_url_va, MAX_WIDE_SCAN) else { return E_INVALIDARG }
@@ -725,7 +725,7 @@ priv fn fn_url_qualify_w(
 priv fn fn_url_qualify_a(
     psz_url_va: u64,
     ppsz_out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if ppsz_out_va == 0u64 { return E_INVALIDARG }
     write_null_out(ppsz_out_va)
     let .Some(s) = read_ansi_opt_str(psz_url_va, MAX_WIDE_SCAN) else { return E_INVALIDARG }
@@ -744,7 +744,7 @@ priv fn fn_parse_url_from_outside_source_w(
     psz_out_va: u64,
     pcch_out_va: u64,
     pwas_search_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if pwas_search_va != 0u64 { let _ = wr_u32(pwas_search_va, 0u32) }
     if psz_url_va == 0u64 || pcch_out_va == 0u64 { return WIN_FALSE }
     let s = read_wide_opt_str(psz_url_va, MAX_WIDE_SCAN) ?? ""
@@ -768,7 +768,7 @@ priv fn fn_parse_url_from_outside_source_a(
     psz_out_va: u64,
     pcch_out_va: u64,
     pwas_search_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if pwas_search_va != 0u64 { let _ = wr_u32(pwas_search_va, 0u32) }
     if psz_url_va == 0u64 || pcch_out_va == 0u64 { return WIN_FALSE }
     let s = read_ansi_opt_str(psz_url_va, MAX_WIDE_SCAN) ?? ""
@@ -791,7 +791,7 @@ priv fn fn_prepare_url_for_display_utf8_w(
     pwz_va: u64,
     pwz_out_va: u64,
     pcch_out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if pwz_va == 0u64 || pcch_out_va == 0u64 { return E_INVALIDARG }
     let s = read_wide_opt_str(pwz_va, MAX_WIDE_SCAN) ?? ""
     let units = str_to_units(s)

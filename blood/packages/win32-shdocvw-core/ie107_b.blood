@@ -24,7 +24,7 @@ priv fn nav_to_url_using_ie_units(
     mut state: ShdocvwCoreState,
     url_units: [u16],
     f_new_window: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if f_new_window == 0u32 && ShdocvwCoreHost.ext_retail_is_ie_default_browser() {
         let ok = ShdocvwCoreHost.shell_execute_open_w(units_to_str_lossy(url_units), SW_SHOWNORMAL)
         return if ok { S_OK } else { E_FAIL }
@@ -68,7 +68,7 @@ priv fn fn_nav_to_url_using_ie_w(
     mut state: ShdocvwCoreState,
     psz_url_va: u64,
     f_new_window: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if psz_url_va == 0u64 { return E_INVALIDARG }
     let .Some(u) = read_wide_checked(psz_url_va, INTERNET_MAX_URL_LENGTH, true) else { return E_INVALIDARG }
     nav_to_url_using_ie_units(mut state, u.view_of(), f_new_window)
@@ -78,7 +78,7 @@ priv fn fn_nav_to_url_using_ie_a(
     mut state: ShdocvwCoreState,
     psz_url_va: u64,
     f_new_window: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if psz_url_va == 0u64 { return E_INVALIDARG }
     let .Some(bytes) = read_ansi_checked(psz_url_va, INTERNET_MAX_URL_LENGTH, true) else { return E_INVALIDARG }
     let .Some(wide) = decode_ansi_with_host(bytes.view_of()) else { return E_INVALIDARG }
@@ -98,7 +98,7 @@ priv fn fn_search_for_element_in_head(
     psz_val_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 || !valid_buffer(ppv_va, 8u64, true) { return E_POINTER }
     let _ = wr_u64(ppv_va, 0u64)
     if !valid_com_vtable(p_doc, 9u64) || riid_va == 0u64 || !valid_buffer(riid_va, 16u64, false) {
@@ -219,7 +219,7 @@ priv fn fn_jit_co_create_instance(
     ppv_va: u64,
     hwnd_parent: u64,
     dw_flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 || !valid_buffer(ppv_va, 8u64, true) { return E_POINTER }
     let _ = wr_u64(ppv_va, 0u64)
     if rclsid_va == 0u64 || !valid_buffer(rclsid_va, 16u64, false)
@@ -258,7 +258,7 @@ priv fn pstore_read_item_blob(
     prompt_va: u64,
     cb_va: u64,
     pb_va: u64,
-) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if !valid_com_vtable(pstore, 18u64) { return .None }
     let _ = wr_u32(cb_va, 0u32)
     let _ = wr_u64(pb_va, 0u64)
@@ -312,7 +312,7 @@ priv fn build_pstore_index_name(name_u: [u16]) -> Vec<u16> {
 priv fn fn_clear_auto_suggest_for_forms(
     mut state: ShdocvwCoreState,
     dw_clear: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if dw_clear > 2u32 { return E_INVALIDARG }
     let ps_res = ShdocvwCoreHost.pstore_create_instance()
     if ps_res.hr < 0i32 { return ps_res.hr }
@@ -447,7 +447,7 @@ priv fn resolve_link_target_url(
     mut state: ShdocvwCoreState,
     psf: u64,
     pidl_va: u64,
-) -> (i32, Vec<u16>) needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> (i32, Vec<u16>) needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if psf != 0u64 {
         if !valid_com_vtable(psf, 12u64) { return (E_INVALIDARG, []) }
         let strret_va = internal_alloc(mut state, 272u64, true)
@@ -482,7 +482,7 @@ priv fn fn_get_link_info(
     pidl_va: u64,
     pf_avail_va: u64,
     pf_sticky_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if pf_avail_va != 0u64 {
         if !valid_buffer(pf_avail_va, 4u64, true) { return E_INVALIDARG }
         let _ = wr_u32(pf_avail_va, 1u32)

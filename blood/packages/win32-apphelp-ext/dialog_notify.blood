@@ -91,7 +91,7 @@ priv fn classify_db_type(g: port_bytes.Guid) -> u32 {
     }
 }
 
-priv fn is_app_container() -> bool needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+priv fn is_app_container() -> bool needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     let peb = current_peb_va()
     if peb == 0u64 { return false }
     let .Some(addr) = checked_add_u64(peb, PEB_BITFIELD_OFFSET) else { return false }
@@ -171,7 +171,7 @@ priv fn read_apphelp_display_resources(
     ti_exe: u32,
     ti_apphelp: u32,
     mut details: ApphelpExeDetails,
-) needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     let h_res = sdb_open_apphelp_resource_file(0u64)
     if h_res == 0u64 { return }
     let rc_app = read_opt_dword(st, pdb, ti_apphelp, TAG_APP_NAME_RC_ID)
@@ -204,7 +204,7 @@ pub fn read_apphelp_exe_info(
     move exe_name: Option<str>,
     pdb: u64,
     ti_exe: u32,
-) -> Option<ApphelpExeDetails> needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> Option<ApphelpExeDetails> needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     if pdb == 0u64 || !st.pdbs.contains(pdb) { return .None }
     let guid_db = sdb_get_database_id_inner(st, pdb) ?? port_bytes.Guid.nil()
     let db_type = classify_db_type(guid_db)
@@ -302,7 +302,7 @@ priv fn show_apphelp_dialog_inner(
     ti_exe: u32,
     show_ui: i32,
     pb_block: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     let _ = guest_wr_u32(pb_block, 0u32)
     let .Some(details) = read_apphelp_exe_info(mut st, move exe_name, pdb, ti_exe) else {
         return 1u32
@@ -334,7 +334,7 @@ pub fn sdb_show_apphelp_dialog(
     image_type: u16,
     ph_process: u64,
     pb_block: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     if apphelp_info_va == 0u64
         || pb_block == 0u64
         || !guest_ok(apphelp_info_va, APPHELP_INFO_SIZE, false)
@@ -368,7 +368,7 @@ pub fn sdb_show_apphelp_from_query(
     query_result_va: u64,
     show_ui: i32,
     pb_block: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     if query_result_va == 0u64
         || pb_block == 0u64
         || !guest_ok(query_result_va, SDBQUERYRESULT_SIZE, false)
@@ -397,7 +397,7 @@ pub fn sdb_apphelp_notify(
     guid_db_va: u64,
     ti_exe: u32,
     image_type: u16,
-) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     let .Some(guid_val) = guest_rd_guid(guid_db_va) else { return 0u32 }
     let exe_name: Option<str> = if exe_name_ptr == 0u64 {
         .None

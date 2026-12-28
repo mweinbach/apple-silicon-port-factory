@@ -36,7 +36,7 @@ priv struct StagedDispParams {
 
 priv fn stage_disp_params(
     p_va: u64,
-) -> Result<Option<StagedDispParams>, i32> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> Result<Option<StagedDispParams>, i32> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     if p_va == 0u64 { return .Ok(.None) }
     if p_va < MIN_USER_ADDR { return .Err(E_POINTER) }
     let .Some(raw) = guest_read_bytes(p_va, 24u64) else { return .Err(E_POINTER) }
@@ -72,7 +72,7 @@ priv fn stage_disp_params(
 priv fn alloc_staged_disp_params(
     mut state: ShdocvwExtState,
     dp_opt: Option<StagedDispParams>,
-) -> Result<(u64, u64, u64), i32> needs { port_guest_mem.GuestMemSys } {
+) -> Result<(u64, u64, u64), i32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(dp) = dp_opt else { return .Ok((0u64, 0u64, 0u64)) }
     let args_va = 0u64
     if !dp.args.is_empty() {
@@ -113,10 +113,10 @@ priv fn alloc_staged_disp_params(
 priv fn suh_header_valid(
     state: ShdocvwExtState,
     base: u64,
-) -> Option<ComHeader4> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> Option<ComHeader4> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     if base < MIN_USER_ADDR { return .None }
     let .Some(hdr) = state.suh_headers.get_cloned(base) else { return .None }
-    if hdr.refs == 0u32 || !ShdocvwExtHost.is_accessible(base, 32u64, false) { return .None }
+    if hdr.refs == 0u32 || !host_guest_accessible(base, 32u64, false) { return .None }
     if rd_u64_raw(base) != hdr.vtbl0
         || rd_u64_raw(base + 8u64) != hdr.vtbl1
         || rd_u64_raw(base + 16u64) != hdr.vtbl2
@@ -140,7 +140,7 @@ priv fn suh_pin_iface(
     mut state: ShdocvwExtState,
     iface: u64,
     iface_idx: u64,
-) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let .Some(base) = suh_base_from_iface(iface, iface_idx) else { return .None }
     let .Some(hdr) = suh_header_valid(state, base) else { return .None }
     let .Some(sd) = state.suh_data.remove(hdr.id) else { return .None }
@@ -155,7 +155,7 @@ priv fn connect_top_level_cp(
     connect: bool,
     site_ptr: u64,
     cookie: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     if site_ptr < MIN_USER_ADDR { return cookie }
     let top_sp = match query_service_checked(mut state, site_ptr, sid_stop_level_browser(), iid_iservice_provider()) {
         .Ok(p) => p
@@ -186,7 +186,7 @@ priv fn connect_top_level_cp(
 priv fn suh_finalize_if_dead(
     mut state: ShdocvwExtState,
     id: u64,
-) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let .Some(sd) = state.suh_data.remove(id) else { return }
     if !sd.com_alive && sd.pins == 0u32 {
         let base = sd.base
@@ -211,7 +211,7 @@ priv fn suh_finalize_if_dead(
 priv fn suh_unpin(
     mut state: ShdocvwExtState,
     id: u64,
-) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let .Some(sd) = state.suh_data.remove(id) else { return }
     if sd.pins > 0u32 { sd.pins = sd.pins - 1u32 }
     state.suh_data.insert(id, move sd)
@@ -242,7 +242,7 @@ priv fn suh_qi_iface(
     iface_idx: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let iid_opt = read_guid_checked(riid_va)
     if !write_u64_checked_auto(state, ppv_va, 0u64) { return E_POINTER }
     let .Some(base) = suh_base_from_iface(iface, iface_idx) else { return E_INVALIDARG }
@@ -264,7 +264,7 @@ priv fn suh_add_ref_iface(
     mut state: ShdocvwExtState,
     iface: u64,
     iface_idx: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let .Some(base) = suh_base_from_iface(iface, iface_idx) else { return 0u32 }
     let .Some(hdr) = suh_header_valid(state, base) else { return 0u32 }
     let next = hdr
@@ -277,7 +277,7 @@ priv fn suh_release_iface(
     mut state: ShdocvwExtState,
     iface: u64,
     iface_idx: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let .Some(base) = suh_base_from_iface(iface, iface_idx) else { return 0u32 }
     let .Some(hdr) = suh_header_valid(state, base) else { return 0u32 }
     if hdr.refs <= 1u32 {
@@ -301,7 +301,7 @@ priv fn suh_set_site_state(
     base: u64,
     suh_id: u64,
     new_site: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let new_held = 0u64
     if new_site != 0u64 {
         if new_site < MIN_USER_ADDR || !verify_iunknown(new_site) { return E_POINTER }
@@ -368,7 +368,7 @@ priv fn suh_get_type_info_count_iface(
     iface: u64,
     iface_idx: u64,
     pctinfo_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     if !valid_out_auto(state, pctinfo_va, 4u64) { return E_POINTER }
     let .Some(base) = suh_base_from_iface(iface, iface_idx) else { return E_INVALIDARG }
     if suh_header_valid(state, base).is_none() { return E_INVALIDARG }
@@ -381,7 +381,7 @@ priv fn suh_get_type_info_iface(
     iface: u64,
     iface_idx: u64,
     pptinfo_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     if !write_u64_checked_auto(state, pptinfo_va, 0u64) { return E_POINTER }
     let .Some(base) = suh_base_from_iface(iface, iface_idx) else { return E_INVALIDARG }
     if suh_header_valid(state, base).is_none() { return E_INVALIDARG }
@@ -392,7 +392,7 @@ priv fn suh_write_i32_array(
     state: ShdocvwExtState,
     dst_va: u64,
     vals: [i32],
-) -> bool needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let bytes = vals.len() * 4u64
     if !valid_out_auto(state, dst_va, bytes) { return false }
     for i in 0u64..vals.len() {
@@ -410,7 +410,7 @@ priv fn suh_get_ids_of_names_iface(
     c_names: u32,
     lcid: u32,
     rg_disp_id_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let iid_opt = read_guid_checked(riid_va)
     if c_names == 0u32 || c_names > MAX_DISPID_NAMES { return E_INVALIDARG }
     let ids_bytes = c_names.to_u64() * 4u64
@@ -518,7 +518,7 @@ priv fn write_back_invoke_outputs(
     p_var_va: u64,
     p_ei_va: u64,
     p_err_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     if hr >= 0i32 && p_var_va != 0u64 {
         if !valid_out_auto(state, p_var_va, 24u64) {
             if local_var.vt == VT_BSTR { safe_sys_free_string(local_var.data0) }
@@ -560,7 +560,7 @@ priv fn suh_invoke_iface(
     p_var_va: u64,
     p_ei_va: u64,
     p_err_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let iid_opt = read_guid_checked(riid_va)
     if p_var_va != 0u64 && !valid_out_auto(state, p_var_va, 24u64) { return E_POINTER }
     if p_ei_va != 0u64 && !valid_out_auto(state, p_ei_va, EXCEPINFO_SIZE) { return E_POINTER }
@@ -598,7 +598,7 @@ priv fn suh_invoke_iface(
     let var_va = scratch + 16u64
     let ei_va = scratch + 40u64
     let err_va = scratch + 104u64
-    let _ = (try port_guest_mem.write_from(iid_va, iid.bytes)).is_ok()
+    let _ = win32_rt_base.write_bytes_io(iid_va, iid.bytes)
 
     let tptr = held_com_ptr(state, target_id)
     let hr = checked_slot9_hr(
@@ -634,7 +634,7 @@ priv fn suh_navigate_and_find(
     bstr_url_va: u64,
     bstr_query_va: u64,
     pvar_target_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let .Some((_, suh_id)) = suh_pin_iface(mut state, this_va, SUH_IFACE_PRIMARY) else { return E_INVALIDARG }
     let .Some(url_units) = read_wide_bounded(bstr_url_va, INTERNET_MAX_URL_LENGTH) else {
         suh_unpin(mut state, suh_id); return S_FALSE
@@ -701,7 +701,7 @@ priv fn suh_navigate_and_find(
 priv fn suh_notimpl(
     state: ShdocvwExtState,
     this_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let .Some(base) = suh_base_from_iface(this_va, SUH_IFACE_PRIMARY) else { return E_INVALIDARG }
     if suh_header_valid(state, base).is_none() { return E_INVALIDARG }
     E_NOTIMPL
@@ -712,7 +712,7 @@ priv fn suh_get_site(
     iface: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let iid_opt = read_guid_checked(riid_va)
     if !write_u64_checked_auto(state, ppv_va, 0u64) { return E_POINTER }
     let .Some((_, suh_id)) = suh_pin_iface(mut state, iface, SUH_IFACE_SITE) else { return E_INVALIDARG }
@@ -744,7 +744,7 @@ priv fn suh_get_safety_options(
     riid_va: u64,
     psup_va: u64,
     pen_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let iid_opt = read_guid_checked(riid_va)
     if !valid_out_auto(state, psup_va, 4u64) || !valid_out_auto(state, pen_va, 4u64) { return E_POINTER }
     let .Some(base) = suh_base_from_iface(iface, SUH_IFACE_SAFETY) else { return E_INVALIDARG }
@@ -775,7 +775,7 @@ priv fn suh_set_safety_options(
     riid_va: u64,
     mask: u32,
     enabled: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let .Some((_, suh_id)) = suh_pin_iface(mut state, iface, SUH_IFACE_SAFETY) else { return E_INVALIDARG }
     let .Some(iid) = read_guid_checked(riid_va) else { suh_unpin(mut state, suh_id); return E_POINTER }
     if !guid_eq(iid, iid_idispatch()) { suh_unpin(mut state, suh_id); return E_NOINTERFACE }
@@ -796,7 +796,7 @@ priv fn suh_dispex_get_disp_id(
     bstr_name_va: u64,
     grfdex: u32,
     pid_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     if !valid_out_auto(state, pid_va, 4u64) { return E_POINTER }
     let .Some((_, suh_id)) = suh_pin_iface(mut state, iface, SUH_IFACE_DISPEX) else { return E_INVALIDARG }
     let .Some(units) = read_wide_bounded(bstr_name_va, 256u64) else {
@@ -885,7 +885,7 @@ priv fn suh_dispex_invoke_ex(
     pvar_va: u64,
     pei_va: u64,
     psp_caller: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     if pvar_va != 0u64 && !valid_out_auto(state, pvar_va, 24u64) { return E_POINTER }
     if pei_va != 0u64 && !valid_out_auto(state, pei_va, EXCEPINFO_SIZE) { return E_POINTER }
     if psp_caller != 0u64 && (psp_caller < MIN_USER_ADDR || !verify_iunknown(psp_caller)) {
@@ -923,7 +923,7 @@ priv fn suh_dispex_invoke_ex(
     let var_va = scratch + 16u64
     let ei_va = scratch + 40u64
     let err_va = scratch + 104u64
-    let _ = (try port_guest_mem.write_from(gid_va, GUID_ZERO.bytes)).is_ok()
+    let _ = win32_rt_base.write_bytes_io(gid_va, GUID_ZERO.bytes)
 
     let hr = if r_dex != 0u64 {
         held_com_dec(mut state, r_disp)
@@ -974,7 +974,7 @@ priv fn suh_dispex_delete_by_name(
     iface: u64,
     bstr_name_va: u64,
     grfdex: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let .Some((_, suh_id)) = suh_pin_iface(mut state, iface, SUH_IFACE_DISPEX) else { return E_INVALIDARG }
     let .Some(units) = read_wide_bounded(bstr_name_va, 256u64) else { suh_unpin(mut state, suh_id); return E_POINTER }
     let dex = suh_ext_dex_inc(mut state, suh_id)
@@ -994,7 +994,7 @@ priv fn suh_dispex_delete_by_dispid(
     mut state: ShdocvwExtState,
     iface: u64,
     id: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let .Some((_, suh_id)) = suh_pin_iface(mut state, iface, SUH_IFACE_DISPEX) else { return E_INVALIDARG }
     let dex = suh_ext_dex_inc(mut state, suh_id)
     if dex == 0u64 { suh_unpin(mut state, suh_id); return E_NOTIMPL }
@@ -1010,7 +1010,7 @@ priv fn suh_dispex_get_member_props(
     id: i32,
     fetch: u32,
     pout_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     if !valid_out_auto(state, pout_va, 4u64) { return E_POINTER }
     let .Some((_, suh_id)) = suh_pin_iface(mut state, iface, SUH_IFACE_DISPEX) else { return E_INVALIDARG }
     let dex = suh_ext_dex_inc(mut state, suh_id)
@@ -1033,7 +1033,7 @@ priv fn suh_dispex_get_member_name(
     iface: u64,
     id: i32,
     pout_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     if !write_u64_checked_auto(state, pout_va, 0u64) { return E_POINTER }
     let .Some((_, suh_id)) = suh_pin_iface(mut state, iface, SUH_IFACE_DISPEX) else { return E_INVALIDARG }
     let dex = suh_ext_dex_inc(mut state, suh_id)
@@ -1058,7 +1058,7 @@ priv fn suh_dispex_get_next_dispid(
     grfdex: u32,
     id: i32,
     pid_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     if !valid_out_auto(state, pid_va, 4u64) { return E_POINTER }
     let .Some((_, suh_id)) = suh_pin_iface(mut state, iface, SUH_IFACE_DISPEX) else { return E_INVALIDARG }
     let dex = suh_ext_dex_inc(mut state, suh_id)
@@ -1081,7 +1081,7 @@ priv fn suh_dispex_get_ns_parent(
     mut state: ShdocvwExtState,
     iface: u64,
     ppunk_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     if !write_u64_checked_auto(state, ppunk_va, 0u64) { return E_POINTER }
     let .Some((_, suh_id)) = suh_pin_iface(mut state, iface, SUH_IFACE_DISPEX) else { return E_INVALIDARG }
     let dex = suh_ext_dex_inc(mut state, suh_id)
@@ -1105,7 +1105,7 @@ pub fn dispatch_suh_com_slot(
     mut state: ShdocvwExtState,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     match slot {
         // Primary (`+0x00`, `IUnknown`/`IDispatch`/`IShellUIHelper`)
         0u32 => .Some(i32_to_rax(suh_qi_iface(mut state, a.rcx, SUH_IFACE_PRIMARY, a.rdx, a.r8)))
@@ -1166,7 +1166,7 @@ pub fn cshell_ui_helper_create_instance2(
     riid_va: u64,
     p_site: u64,
     p_external_disp: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let iid_opt = read_guid_checked(riid_va)
     if !write_u64_checked_auto(state, ppv_va, 0u64) { return E_POINTER }
     let .Some(iid) = iid_opt else { return E_POINTER }

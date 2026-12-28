@@ -172,7 +172,7 @@ pub fn sh_invoke_printer_command(
     second_va: u64,
     modal: i32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     if !valid_owner_hwnd(owner) { return WIN32_FALSE }
     if action > 7u32 || first_va == 0u64 {
         set_last_error(ERR_INVALID_PARAMETER)
@@ -200,8 +200,9 @@ pub fn sh_invoke_printer_command(
 }
 
 /// Cross-package helper matching `wine_print::help` (called by `SHHelpShortcuts_RunDLL*`).
-pub fn printer_help(mut state: Shell32CState, owner: u64, line_va: u64, wide: bool, show: u32) -> u32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+pub fn printer_help_io(mut state: Shell32CState, owner: u64, line_va: u64, wide: bool, show: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     if !valid_owner_hwnd(owner) { return 0u32 }
     if line_va == 0u64 || show > 11u32 {
@@ -226,6 +227,15 @@ pub fn printer_help(mut state: Shell32CState, owner: u64, line_va: u64, wide: bo
         set_last_error(ERR_INVALID_PARAMETER)
     }
     0u32
+}
+
+/// Legacy wrapper delegating to `printer_help_io` under `win32_rt_base.GuestIo.Direct`.
+pub fn printer_help(mut state: Shell32CState, owner: u64, line_va: u64, wide: bool, show: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        printer_help_io(mut state, owner, line_va, wide, show)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -331,7 +341,7 @@ pub fn shell_about(
     other_va: u64,
     icon_in: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     if !valid_owner_hwnd(owner) { return WIN32_FALSE }
     let app = match read_optional_text(app_va, wide) {
         .Ok(.Some(s)) => move s
@@ -356,7 +366,8 @@ priv fn deny_session(owner: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shel
 
 /// `#730` `RestartDialogEx`.
 pub fn restart_dialog_ex(owner: u64, prompt_va: u64, _flags: u32, _reason: u32) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     if read_optional_text(prompt_va, true) is .Err(e) {
         set_last_error(e)
@@ -367,7 +378,8 @@ pub fn restart_dialog_ex(owner: u64, prompt_va: u64, _flags: u32, _reason: u32) 
 
 /// `#59` `RestartDialog`.
 pub fn restart_dialog(owner: u64, prompt_va: u64, flags: u32) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     restart_dialog_ex(owner, prompt_va, flags, 0u32)
 }
@@ -412,7 +424,8 @@ priv fn open_with_inner(
 }
 
 pub fn sh_open_with_dialog(mut state: Shell32CState, owner: u64, input_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     if !readable(input_va, 24u64, 1u64) { return E_INVALIDARG }
     let name_va = rd_u64(input_va) ?? 0u64
@@ -430,7 +443,8 @@ pub fn sh_open_with_dialog(mut state: Shell32CState, owner: u64, input_va: u64) 
 }
 
 pub fn open_as_run_dll(mut state: Shell32CState, owner: u64, cmd_va: u64, wide: bool) needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     let input = match read_text(cmd_va, wide, 32_768u64) {
         .Ok(s) => move s
@@ -510,7 +524,8 @@ priv fn run_last_command() -> Option<str> needs { Shell32CHost } {
 }
 
 priv fn run_submit(mut state: Shell32CState, hwnd: u64, owner: u64, dir_opt: Option<str>) needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     let edit = Shell32CHost.get_dlg_item(hwnd, RUN_CMD_FIELD)
     let units_opt: Option<Vec<u16>> = if edit != 0u64 { Shell32CHost.get_window_text_units(edit, 32_768u32) } else { .None }
@@ -573,7 +588,7 @@ pub fn prompt_dialog_proc(
     msg: u32,
     wp: u64,
     lp: i64,
-) -> i64 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> i64 needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     if hwnd == 0u64 { return 0i64 }
     let idx_opt: Option<u64> = .None
     if msg == WM_INITDIALOG {
@@ -691,7 +706,7 @@ pub fn run_file_dlg_aw(
     title_va: u64,
     desc_va: u64,
     flags: u32,
-) needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     if !valid_owner_hwnd(owner) { return }
     if (flags & (0x2Fu32 ^ 0xFFFF_FFFFu32)) != 0u32 {
         set_last_error(ERR_INVALID_FLAGS)
@@ -757,31 +772,32 @@ priv const PSH_NPAGES_OFFSET: u64 = 0x28u64
 priv const PSH_PHPAGE_OFFSET: u64 = 0x38u64
 priv const MAX_PRINTER_PROP_PAGES: u32 = 0x20u32
 
-priv fn view_rd_u8(base: u64, size: u64, off: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+priv fn view_rd_u8(base: u64, size: u64, off: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if off >= size { return .None }
     rd_u8(base + off)
 }
 
-priv fn view_rd_u16(base: u64, size: u64, off: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+priv fn view_rd_u16(base: u64, size: u64, off: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(end) = checked_add64(off, 2u64) else { return .None }
     if end > size { return .None }
     rd_u16(base + off)
 }
 
-priv fn view_rd_u32(base: u64, size: u64, off: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+priv fn view_rd_u32(base: u64, size: u64, off: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(end) = checked_add64(off, 4u64) else { return .None }
     if end > size { return .None }
     rd_u32(base + off)
 }
 
-priv fn view_rd_u64(base: u64, size: u64, off: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+priv fn view_rd_u64(base: u64, size: u64, off: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(end) = checked_add64(off, 8u64) else { return .None }
     if end > size { return .None }
     rd_u64(base + off)
 }
 
 priv fn read_hglobal_wide_z(base: u64, size: u64, offset: u64) -> Option<Vec<u16>> needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if offset >= size { return .None }
     let pos = offset
@@ -797,7 +813,8 @@ priv fn read_hglobal_wide_z(base: u64, size: u64, offset: u64) -> Option<Vec<u16
 
 /// `#69` `SHGetNetResource(HANDLE hnres, UINT iItem, LPNETRESOURCEW pnres, UINT cbMax)`.
 pub fn sh_get_net_resource(hnres: u64, i_item: u32, pnres: u64, cb_max: u32) -> u32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     let .Some((base, size)) = Shell32CHost.global_lock_info(hnres) else { return 0u32 }
     let res = sh_get_net_resource_locked(base, size, i_item, pnres, cb_max)
@@ -806,7 +823,8 @@ pub fn sh_get_net_resource(hnres: u64, i_item: u32, pnres: u64, cb_max: u32) -> 
 }
 
 priv fn sh_get_net_resource_locked(base: u64, size: u64, i_item: u32, pnres: u64, cb_max: u32) -> u32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(c_items) = view_rd_u32(base, size, 0u64) else { return 0u32 }
     if i_item == 0xFFFF_FFFFu32 { return c_items }
@@ -816,7 +834,7 @@ priv fn sh_get_net_resource_locked(base: u64, size: u64, i_item: u32, pnres: u64
     let .Some(entry_end) = checked_add64(entry_off, NETRESOURCEW_SIZE) else { return 0u32 }
     if entry_end > size { return 0u32 }
     let cb = cb_max.to_u64()
-    if pnres == 0u64 || cb < NETRESOURCEW_SIZE || !Shell32CHost.is_accessible(pnres, cb, true) {
+    if pnres == 0u64 || cb < NETRESOURCEW_SIZE || !host_accessible_io(pnres, cb, true) {
         return 0u32
     }
     let .Some(raw_remote_off) = view_rd_u64(base, size, entry_off + NETRESOURCEW_REMOTE_OFFSET) else { return 0u32 }
@@ -858,7 +876,8 @@ priv enum DropEntry {
 }
 
 priv fn parse_drop_header(base: u64, size: u64) -> Option<(u64, bool, bool)> needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if size >= DROPFILES_WIN16_SIZE && view_rd_u16(base, size, 0u64) == .Some(8u16) {
         return .Some((DROPFILES_WIN16_SIZE, false, true))
@@ -872,7 +891,8 @@ priv fn parse_drop_header(base: u64, size: u64) -> Option<(u64, bool, bool)> nee
 }
 
 priv fn query_drop_entry(base: u64, size: u64, index: u32) -> Option<DropEntry> needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let .Some((pos, is_wide, _)) = parse_drop_header(base, size) else { return .None }
     let stride: u64 = if is_wide { 2u64 } else { 1u64 }
@@ -920,11 +940,12 @@ priv fn query_drop_entry(base: u64, size: u64, index: u32) -> Option<DropEntry> 
 }
 
 priv fn write_drop_ansi(out_va: u64, cch: u32, bytes: [u8]) -> u32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     if bytes.len() == 0u64 { return 0u32 }
     if out_va == 0u64 || cch == 0u32 { return low_u32(bytes.len()) }
-    if !Shell32CHost.is_accessible(out_va, cch.to_u64(), true) { return 0u32 }
+    if !host_accessible_io(out_va, cch.to_u64(), true) { return 0u32 }
     let n = min64(bytes.len(), cch.to_u64() - 1u64)
     for i in 0u64..n { let _ = wr_u8(out_va + i, bytes[i]) }
     let _ = wr_u8(out_va + n, 0u8)
@@ -932,12 +953,13 @@ priv fn write_drop_ansi(out_va: u64, cch: u32, bytes: [u8]) -> u32 needs {
 }
 
 priv fn write_drop_wide(out_va: u64, cch: u32, units: [u16]) -> u32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     if units.len() == 0u64 { return 0u32 }
     if out_va == 0u64 || cch == 0u32 { return low_u32(units.len()) }
     let .Some(cap_bytes) = checked_mul64(cch.to_u64(), 2u64) else { return 0u32 }
-    if !Shell32CHost.is_accessible(out_va, cap_bytes, true) { return 0u32 }
+    if !host_accessible_io(out_va, cap_bytes, true) { return 0u32 }
     let n = min64(units.len(), cch.to_u64() - 1u64)
     for i in 0u64..n { let _ = wr_u16(out_va + i * 2u64, units[i]) }
     let _ = wr_u16(out_va + n * 2u64, 0u16)
@@ -952,7 +974,7 @@ pub fn drag_query_file_a_or_w(
     cch: u32,
     f_ansi: i32,
     f_shorten: i32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     let .Some((base, size)) = Shell32CHost.global_lock_info(hdrop) else { return 0u32 }
     let entry = query_drop_entry(base, size, i_file)
     let ret: u32 = match move entry {
@@ -997,7 +1019,8 @@ pub fn drag_query_file_a_or_w(
 }
 
 priv fn scan_double_nul_wide(base: u64, size: u64, offset: u64) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let pos = offset
     while true {
@@ -1012,7 +1035,8 @@ priv fn scan_double_nul_wide(base: u64, size: u64, offset: u64) -> Option<u64> n
 }
 
 priv fn scan_double_nul_ansi(base: u64, size: u64, offset: u64) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let pos = offset
     while true {
@@ -1028,9 +1052,10 @@ priv fn scan_double_nul_ansi(base: u64, size: u64, offset: u64) -> Option<u64> n
 
 /// `#76` `DragQueryInfo`.
 pub fn drag_query_info(hdrop: u64, lpdi: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
-    if hdrop == 0u64 || lpdi == 0u64 || !Shell32CHost.is_accessible(lpdi, DRAGINFO_SIZE, true) {
+    if hdrop == 0u64 || lpdi == 0u64 || !host_accessible_io(lpdi, DRAGINFO_SIZE, true) {
         return WIN32_FALSE
     }
     if rd_u32(lpdi) != .Some(32u32) { return WIN32_FALSE }
@@ -1042,7 +1067,8 @@ pub fn drag_query_info(hdrop: u64, lpdi: u64) -> i32 needs {
 }
 
 priv fn drag_query_info_locked(base: u64, size: u64, lpdi: u64) -> bool needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     let .Some((offset, is_wide, is_win16)) = parse_drop_header(base, size) else { return false }
     let pt_x: i32 = 0i32
@@ -1136,7 +1162,7 @@ pub fn printers_get_command_run_dll_w(
     mut state: Shell32CState,
     hwnd: u64,
     cmd_line: u64,
-) needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     if cmd_line == 0u64 { return }
     let units = match checked_u16_units(cmd_line, 32_768u64) {
         .Ok(u) => move u
@@ -1147,21 +1173,21 @@ pub fn printers_get_command_run_dll_w(
         return
     }
     let .Some(c1) = find_u16(units, 0u64, 44u16) else { return }
-    if !Shell32CHost.is_accessible(cmd_line + c1 * 2u64, 2u64, true) {
+    if !host_accessible_io(cmd_line + c1 * 2u64, 2u64, true) {
         set_last_error(ERR_NOACCESS); return
     }
     let _ = wr_u16(cmd_line + c1 * 2u64, 0u16)
     let action = parse_str_to_int_w(units[0u64..c1])
 
     let .Some(c2) = find_u16(units, c1 + 1u64, 44u16) else { return }
-    if !Shell32CHost.is_accessible(cmd_line + c2 * 2u64, 2u64, true) {
+    if !host_accessible_io(cmd_line + c2 * 2u64, 2u64, true) {
         set_last_error(ERR_NOACCESS); return
     }
     let _ = wr_u16(cmd_line + c2 * 2u64, 0u16)
     let len1 = parse_str_to_int_w(units[c1 + 1u64..c2])
 
     let .Some(c3) = find_u16(units, c2 + 1u64, 44u16) else { return }
-    if !Shell32CHost.is_accessible(cmd_line + c3 * 2u64, 2u64, true) {
+    if !host_accessible_io(cmd_line + c3 * 2u64, 2u64, true) {
         set_last_error(ERR_NOACCESS); return
     }
     let _ = wr_u16(cmd_line + c3 * 2u64, 0u16)
@@ -1180,7 +1206,7 @@ pub fn printers_get_command_run_dll_w(
     }
     if actual_len != expected { return }
     let sep_idx = payload_off + len1_u
-    if !Shell32CHost.is_accessible(cmd_line + sep_idx * 2u64, 2u64, true) {
+    if !host_accessible_io(cmd_line + sep_idx * 2u64, 2u64, true) {
         set_last_error(ERR_NOACCESS); return
     }
     let _ = wr_u16(cmd_line + sep_idx * 2u64, 0u16)
@@ -1213,7 +1239,7 @@ pub fn printers_get_command_run_dll_a(
     mut state: Shell32CState,
     hwnd: u64,
     cmd_line: u64,
-) needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     let ole_hr = Shell32CHost.ole_initialize()
     if cmd_line != 0u64 {
         if checked_u8_units(cmd_line, 32_768u64) is .Ok(raw) {
@@ -1233,9 +1259,10 @@ pub fn printers_get_command_run_dll_a(
 }
 
 pub fn add_printer_prop_sheet_page(page: u64, lpsh: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
-    if lpsh == 0u64 || !Shell32CHost.is_accessible(lpsh, PSH_MIN_SIZE, true) {
+    if lpsh == 0u64 || !host_accessible_io(lpsh, PSH_MIN_SIZE, true) {
         return WIN32_FALSE
     }
     let n_pages = rd_u32(lpsh + PSH_NPAGES_OFFSET) ?? 0u32
@@ -1243,7 +1270,7 @@ pub fn add_printer_prop_sheet_page(page: u64, lpsh: u64) -> i32 needs {
     let phpage = rd_u64(lpsh + PSH_PHPAGE_OFFSET) ?? 0u64
     if phpage == 0u64 { return WIN32_FALSE }
     let .Some(slot) = checked_add64(phpage, n_pages.to_u64() * 8u64) else { return WIN32_FALSE }
-    if !Shell32CHost.is_accessible(slot, 8u64, true) { return WIN32_FALSE }
+    if !host_accessible_io(slot, 8u64, true) { return WIN32_FALSE }
     let _ = wr_u64(slot, page)
     let _ = wr_u32(lpsh + PSH_NPAGES_OFFSET, n_pages + 1u32)
     WIN32_TRUE
@@ -1267,9 +1294,9 @@ pub fn printers_add_printer_prop_pages(
     mut state: Shell32CState,
     printer_name_va: u64,
     lpsh: u64,
-) needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     if printer_name_va == 0u64 || lpsh == 0u64
-        || !Shell32CHost.is_accessible(lpsh, PSH_MIN_SIZE, true) {
+        || !host_accessible_io(lpsh, PSH_MIN_SIZE, true) {
         return
     }
     if (rd_u32(lpsh) ?? 0u32).to_u64() < PSH_MIN_SIZE { return }

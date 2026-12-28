@@ -74,7 +74,7 @@ priv const GFN_PH_GET_COMP: u64 = 0x3000_00E0u64
 priv const GFN_PH_GET_UNCACHED: u64 = 0x3000_00F0u64
 priv const GFN_QI_FAIL: u64 = 0x3000_0100u64
 
-priv fn t_inc(sc: u64, off: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn t_inc(sc: u64, off: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     wr_u64(sc + off, rd_u64(sc + off) + 1u64)
 }
 
@@ -88,27 +88,27 @@ priv fn t_wstr_bytes_z(s: str) -> Vec<u8> {
     wunits_to_le_bytes(u.view_of())
 }
 
-priv fn t_put_w(mut st: ShcoreExtState, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_put_w(mut st: ShcoreExtState, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let u = str_to_wunits(s)
     let p = state_heap_alloc(mut st, (u.len() + 1u64) * 2u64, false)
     write_wstr_units_z(p, u.view_of())
     p
 }
 
-priv fn t_put_a(mut st: ShcoreExtState, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_put_a(mut st: ShcoreExtState, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let b = std.bytes.of_str(s)
     let p = state_heap_alloc(mut st, b.len() + 1u64, false)
     write_cstr_bytes_z(p, b.view_of())
     p
 }
 
-priv fn t_put_guid(mut st: ShcoreExtState, g: Guid) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_put_guid(mut st: ShcoreExtState, g: Guid) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = state_heap_alloc(mut st, 16u64, false)
     wr_guid(p, g)
     p
 }
 
-priv fn t_make_com(mut st: ShcoreExtState, slots: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_make_com(mut st: ShcoreExtState, slots: [u64]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let vt = state_heap_alloc(mut st, slots.len() * 8u64, false)
     for i in 0u64..slots.len() { wr_u64(vt + i * 8u64, slots[i]) }
     let obj = state_heap_alloc(mut st, 8u64, false)
@@ -116,7 +116,7 @@ priv fn t_make_com(mut st: ShcoreExtState, slots: [u64]) -> u64 needs { port_gue
     obj
 }
 
-priv fn t_init_scratch(mut st: ShcoreExtState) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_init_scratch(mut st: ShcoreExtState) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let sc = state_heap_alloc(mut st, 1024u64, true)
     wr_u32(sc + TS_PRIMARY_DPI, 96u32)
     wr_u32(sc + TS_SYSTEM_DPI, 144u32)
@@ -137,7 +137,7 @@ priv fn t_init_scratch(mut st: ShcoreExtState) -> u64 needs { port_guest_mem.Gue
     sc
 }
 
-priv layer MockShcoreHost(sc: u64): ShcoreExtHost needs { port_guest_mem.GuestMemSys } {
+priv layer MockShcoreHost(sc: u64): ShcoreExtHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
     fn heap_alloc_size(_addr: u64) -> Option<u64> { .None }
     fn output_span_still_valid(addr: u64, len: u64, _token: u64) -> bool { is_valid_guest_span(addr, len) }
@@ -525,7 +525,7 @@ priv fn call_name(
 priv fn args_with_stack(
     mut st: ShcoreExtState,
     xs: [u64],
-) -> (Win64Args, u64) needs { port_guest_mem.GuestMemSys } {
+) -> (Win64Args, u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let r0 = if xs.len() > 0u64 { xs[0] } else { 0u64 }
     let r1 = if xs.len() > 1u64 { xs[1] } else { 0u64 }
     let r2 = if xs.len() > 2u64 { xs[2] } else { 0u64 }
@@ -619,7 +619,7 @@ test "shcore ext state destroy is idempotent and fail closed" {
 }
 
 test "shcore ext strings cp alloc and temp stream name" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = try ShcoreExtState.new() else { assert false; return }
         defer { st.destroy() }
         provide { ShcoreExtHost.Unavailable } {
@@ -657,7 +657,7 @@ test "shcore ext strings cp alloc and temp stream name" {
 }
 
 test "shcore ext counters notify mode flags shared size and streams" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = try ShcoreExtState.new() else { assert false; return }
         defer { st.destroy() }
         provide { ShcoreExtHost.Unavailable } {
@@ -726,7 +726,7 @@ test "shcore ext counters notify mode flags shared size and streams" {
 }
 
 test "shcore ext winrt adapters and scaling geometry" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = try ShcoreExtState.new() else { assert false; return }
         let sc = t_init_scratch(mut st)
         defer { provide { MockShcoreHost(sc) } { st.destroy_with_host() } }
@@ -804,7 +804,7 @@ test "shcore ext winrt adapters and scaling geometry" {
 }
 
 test "shcore ext features policies registry querysrc compat" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = try ShcoreExtState.new() else { assert false; return }
         let sc = t_init_scratch(mut st)
         defer { provide { MockShcoreHost(sc) } { st.destroy_with_host() } }
@@ -887,7 +887,7 @@ test "shcore ext features policies registry querysrc compat" {
 }
 
 test "shcore ext oplock sinks scale54 subclass and placeholder" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = try ShcoreExtState.new() else { assert false; return }
         let sc = t_init_scratch(mut st)
         defer { provide { MockShcoreHost(sc) } { st.destroy_with_host() } }

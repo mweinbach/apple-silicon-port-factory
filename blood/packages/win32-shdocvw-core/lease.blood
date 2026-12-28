@@ -49,7 +49,7 @@ priv fn shd_com_call_slot_unlocked(
     slot: u64,
     a1: u64,
     a2: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease, win32_rt_base.GuestIo } {
     if obj_va == 0u64 || !accessible(obj_va, 8u64, false) { return .None }
     let .Some(vt) = rd_u64(obj_va) else { return .None }
     let .Some(off) = checked_mul64(slot, 8u64) else { return .None }
@@ -81,7 +81,8 @@ priv fn shd_com_call_slot_unlocked(
 }
 
 priv fn shd_tray_get_tray_window_unlocked(pdt: u64) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease
+    port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let out_va = shd_alloc_unlocked(8u64, true)
     if out_va == 0u64 { return .None }
@@ -93,7 +94,8 @@ priv fn shd_tray_get_tray_window_unlocked(pdt: u64) -> Option<u64> needs {
 }
 
 priv fn shd_tray_set_desktop_window_unlocked(pdt: u64, hwnd: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease
+    port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     match shd_com_call_slot_unlocked(pdt, 5u64, hwnd, 0u64) {
         .Some(v) => to_i32(v)
@@ -102,7 +104,8 @@ priv fn shd_tray_set_desktop_window_unlocked(pdt: u64, hwnd: u64) -> i32 needs {
 }
 
 priv fn shd_validate_idesktray_unlocked(pdt: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease
+    port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     if pdt == 0u64 { return ERROR_INVALID_PARAMETER }
     let (dbase, dstride): (u64, u64) = if ShdocvwCoreStateLease.take() is .Some(st) {
@@ -176,7 +179,7 @@ priv fn shd_is_desktop_destroying_unlocked(hwnd: u64) -> bool needs { ShdocvwCor
 priv fn shd_finalize_desktop_unlocked(
     handle: u64,
     rollback_tray_desktop: bool,
-) needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease } {
+) needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease, win32_rt_base.GuestIo } {
     let snap: Option<(u64, u64, bool, bool, bool, bool)> = if ShdocvwCoreStateLease.take() is .Some(st) {
         let out: Option<(u64, u64, bool, bool, bool, bool)> = match st.desktops.remove(handle) {
             .Some(d0) => {
@@ -228,7 +231,8 @@ priv fn shd_finalize_desktop_unlocked(
 }
 
 priv fn shd_on_nccreate_unlocked(hwnd: u64, msg: u32, wp: u64, lp: u64) -> i64 needs {
-    port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease
+    port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     if hwnd == 0u64 || lp == 0u64 || !accessible(lp, 8u64, false) { return 0i64 }
     let .Some(token) = rd_u64(lp) else { return 0i64 }
@@ -267,7 +271,8 @@ priv fn shd_on_nccreate_unlocked(hwnd: u64, msg: u32, wp: u64, lp: u64) -> i64 n
 }
 
 priv fn shd_on_create_unlocked(hwnd: u64) -> i64 needs {
-    port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease
+    port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let tid = current_tid()
     let start: Option<(u64, u64, bool)> = if ShdocvwCoreStateLease.take() is .Some(st) {
@@ -444,7 +449,7 @@ priv fn shd_on_ncdestroy_unlocked(hwnd: u64) -> i64 needs { ShdocvwCoreHost, Shd
 
 priv fn shd_desktop_wnd_proc_unlocked(
     hwnd: u64, msg: u32, wp: u64, lp: u64,
-) -> ShdocvwCoreUnlockedResult needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease } {
+) -> ShdocvwCoreUnlockedResult needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease, win32_rt_base.GuestIo } {
     let .Some(probe) = ShdocvwCoreStateLease.take() else { return .StateUnavailable }
     let dead = probe.destroyed
     ShdocvwCoreStateLease.put(move probe)
@@ -520,7 +525,8 @@ priv fn shd_desktop_wnd_proc_unlocked(
 }
 
 priv fn shd_create_desktop_unlocked(pdt: u64) -> ShdocvwCoreUnlockedResult needs {
-    port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease
+    port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let tid = current_tid()
     let .Some(probe) = ShdocvwCoreStateLease.take() else { return .StateUnavailable }
@@ -599,7 +605,8 @@ priv fn shd_desktop_is_live_unlocked(handle: u64) -> Option<bool> needs { Shdocv
 }
 
 priv fn shd_desktop_message_loop_unlocked(h_desktop: u64) -> ShdocvwCoreUnlockedResult needs {
-    port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease
+    port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let tid = current_tid()
     let .Some(st) = ShdocvwCoreStateLease.take() else { return .StateUnavailable }
@@ -648,7 +655,8 @@ priv fn shd_desktop_message_loop_unlocked(h_desktop: u64) -> ShdocvwCoreUnlocked
 }
 
 priv fn shd_clear_thread_desktops_unlocked(fls_tid: u64) -> ShdocvwCoreUnlockedResult needs {
-    port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease
+    port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let tid = if fls_tid != 0u64 { to_u32(fls_tid) } else { current_tid() }
     if tid == 0u32 { return .Handled(0u64) }
@@ -667,10 +675,10 @@ priv fn shd_clear_thread_desktops_unlocked(fls_tid: u64) -> ShdocvwCoreUnlockedR
 }
 
 /// Dispatch desktop lifecycle and `Progman` window-procedure tokens under `ShdocvwCoreStateLease`.
-pub fn try_dispatch_unlocked(
+pub fn try_dispatch_unlocked_io(
     va: u64,
     a: Win64Args,
-) -> ShdocvwCoreUnlockedResult needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease } {
+) -> ShdocvwCoreUnlockedResult needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease, win32_rt_base.GuestIo } {
     if va == INTERNAL_CLEAR_THREAD_DESKTOPS_VA {
         return shd_clear_thread_desktops_unlocked(a.rcx)
     }
@@ -706,4 +714,14 @@ pub fn try_dispatch_unlocked(
         }
     }
     .Fallback
+}
+
+/// Legacy wrapper delegating to `try_dispatch_unlocked_io` under `win32_rt_base.GuestIo.Direct`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> ShdocvwCoreUnlockedResult needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
+    }
 }

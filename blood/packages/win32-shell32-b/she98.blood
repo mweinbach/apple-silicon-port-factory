@@ -254,7 +254,8 @@ pub fn real_drive_type_flags(i_drive: i32, ok_to_hit_net: i32) -> i32 needs {
 
 /// `shell32.dll!SheGetPathOffsetW`.
 pub fn she_get_path_offset_w(path_va: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     let .Ok(units) = checked_units_u16(path_va, SHE_MAX_PATH_SCAN) else { return std.u32.MAX }
     if units.len() == SHE_MAX_PATH_SCAN { return std.u32.MAX }
@@ -273,7 +274,8 @@ pub fn she_get_cur_drive() -> u32 needs { Shell32BHost } {
 }
 
 priv fn she_full_path_drive_w(drive: u32, buf_size: u32, buf_va: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     let .Ok(dir_s) = Shell32BHost.she_get_dir_w(drive) else { return 1u32 }
     let out = str_to_u16s(dir_s)
@@ -288,7 +290,8 @@ priv fn she_full_path_drive_w(drive: u32, buf_size: u32, buf_va: u64) -> u32 nee
 
 /// `shell32.dll!SheFullPathW`.
 pub fn she_full_path_w(fname_va: u64, buf_size: u32, buf_va: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     if fname_va == 0u64 || buf_va == 0u64 { return 1u32 }
     let .Ok(units) = checked_units_u16(fname_va, SHE_MAX_PATH_SCAN) else { return 1u32 }
@@ -309,7 +312,8 @@ pub fn she_full_path_w(fname_va: u64, buf_size: u32, buf_va: u64) -> u32 needs {
 }
 
 priv fn she_full_path_drive_a(drive: u32, buf_size: u32, buf_va: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     let .Ok(raw) = Shell32BHost.she_get_dir_a(drive) else { return 1u32 }
     let end = raw.len()
@@ -331,7 +335,8 @@ priv fn she_full_path_drive_a(drive: u32, buf_size: u32, buf_va: u64) -> u32 nee
 
 /// `shell32.dll!SheFullPathA`.
 pub fn she_full_path_a(fname_va: u64, buf_size: u32, buf_va: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     if fname_va == 0u64 || buf_va == 0u64 { return 1u32 }
     let .Ok(bytes) = checked_units_u8(fname_va, SHE_MAX_PATH_SCAN) else { return 1u32 }
@@ -351,10 +356,11 @@ pub fn she_full_path_a(fname_va: u64, buf_size: u32, buf_va: u64) -> u32 needs {
 
 /// `shell32.dll!SheGetDirExW`.
 pub fn she_get_dir_ex_w(drive_va: u64, len_va: u64, cur_dir_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     if !readable(len_va, 4u64) || !writable(len_va, 4u64) { return WIN32_FALSE }
-    let cap = port_guest_mem.GuestMemSys.rd_u32(len_va).to_u64()
+    let cap = gio_rd_u32(len_va).to_u64()
     if drive_va == 0u64 {
         let .Some(cur_s) = Shell32BHost.get_current_directory_w() else { return WIN32_FALSE }
         let u = str_to_u16s(cur_s)
@@ -414,7 +420,8 @@ pub fn she_get_dir_ex_w(drive_va: u64, len_va: u64, cur_dir_va: u64) -> i32 need
 
 /// `shell32.dll!SheShortenPathW`.
 pub fn she_shorten_path_w(path_va: u64, b_short: i32) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     let .Ok(units) = checked_units_u16(path_va, SHE_MAX_PATH_SCAN) else { return WIN32_FALSE }
     if units.len() == SHE_MAX_PATH_SCAN { return WIN32_FALSE }
@@ -424,7 +431,8 @@ pub fn she_shorten_path_w(path_va: u64, b_short: i32) -> i32 needs {
 
 /// `shell32.dll!SheShortenPathA`.
 pub fn she_shorten_path_a(path_va: u64, b_short: i32) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     let .Ok(bytes) = checked_units_u8(path_va, MAX_PATH_CHARS) else { return WIN32_FALSE }
     if bytes.len() == MAX_PATH_CHARS { return WIN32_FALSE }
@@ -437,7 +445,8 @@ pub fn she_shorten_path_a(path_va: u64, b_short: i32) -> i32 needs {
 
 /// `shell32.dll!SheConvertPathW`.
 pub fn she_convert_path_w(app_va: u64, file_va: u64, cch_app: u32) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     let cap = cch_app.to_u64()
     if app_va == 0u64 || cap == 0u64 { return WIN32_FALSE }

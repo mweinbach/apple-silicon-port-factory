@@ -137,7 +137,8 @@ priv fn pif_defaults(app: Option<str>) -> Result<Vec<PifBlock>, u32> {
 }
 
 priv fn pif_read_path_opt(va: u64) -> Result<Option<str>, u32> needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     if va == 0u64 { return .Ok(.None) }
     let raw = match read_text(va, true, 260u64) {
@@ -155,7 +156,8 @@ priv fn pif_read_path_opt(va: u64) -> Result<Option<str>, u32> needs {
 }
 
 priv fn pif_open_inner(app_va: u64, pif_va: u64, inf: u32, options: u32) -> Result<PifProperties, u32> needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     if inf != 0u32 && inf != 0xFFFF_FFFFu32 { return .Err(ERR_NOT_SUPPORTED) }
     if (options & (0x8000u32 ^ 0xFFFF_FFFFu32)) != 0u32 || (app_va == 0u64 && pif_va == 0u64) {
@@ -209,7 +211,7 @@ pub fn pif_mgr_open_properties(
     pif: u64,
     inf: u32,
     options: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     let props = match pif_open_inner(app, pif, inf, options) {
         .Ok(p) => move p
         .Err(e) => { set_last_error(e); return 0u64 }
@@ -230,7 +232,8 @@ pub fn pif_mgr_open_properties(
 }
 
 priv fn pif_group_name(group: u64) -> Result<Vec<u8>, u32> needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     if group <= 0xFFFFu64 { return .Err(ERR_NOT_SUPPORTED) }
     let bytes = match checked_u8_units(group, 17u64) {
@@ -248,7 +251,7 @@ pub fn pif_mgr_get_properties(
     output: u64,
     bytes: i32,
     options: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     if bytes < 0i32 || options != 0u32 {
         set_last_error(ERR_INVALID_PARAMETER)
         return 0i32
@@ -308,7 +311,7 @@ pub fn pif_mgr_set_properties(
     input: u64,
     bytes: i32,
     options: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     if bytes <= 0i32 || options != 0u32 {
         set_last_error(ERR_INVALID_PARAMETER)
         return 0i32
@@ -655,7 +658,8 @@ priv fn recent_is_excluded_ext(ext: str) -> bool {
 }
 
 priv fn recent_document(state: Shell32CState, kind: u32, payload: u64) -> Result<str, i32> needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     let obj = if kind == 4u32 || kind == 5u32 || kind == 7u32 {
         if !readable(payload, 16u64, 1u64) { return .Err(E_INVALIDARG) }
@@ -713,7 +717,8 @@ priv fn recent_document(state: Shell32CState, kind: u32, payload: u64) -> Result
 }
 
 priv fn recent_update(state: Shell32CState, kind: u32, payload: u64) -> Result<Option<str>, i32> needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     match recent_policy("NoRecentDocsHistory") {
         .Ok(.Some(v)) => if v != 0u32 { return .Ok(.None) }
@@ -772,7 +777,8 @@ priv fn recent_update(state: Shell32CState, kind: u32, payload: u64) -> Result<O
 }
 
 pub fn sh_add_to_recent_docs(state: Shell32CState, kind: u32, payload: u64) needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     match recent_update(state, kind, payload) {
         .Ok(.Some(created)) => Shell32CHost.sh_change_notify_created(created, false)

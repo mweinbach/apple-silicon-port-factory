@@ -167,7 +167,7 @@ priv fn notify_register_inner(
     count_i: i32,
     entries_va: u64,
     owner_gen: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     if state.destroyed { return notify_fail(ERR_INVALID_PARAMETER) }
     let sources = sources_i.cast_unsigned()
     let events = events_i.cast_unsigned()
@@ -238,7 +238,7 @@ pub fn sh_change_notify_register(
     msg: u32,
     count: i32,
     entries_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     let gen = alloc_gen(mut state)
     notify_register_inner(mut state, hwnd, sources, events, msg, count, entries_va, gen)
 }
@@ -252,7 +252,7 @@ pub fn sh_change_notify_nt_register(
     msg: u32,
     count: i32,
     entries_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     let s = (sources.cast_unsigned() | SHCNRF_NEW_DELIVERY).cast_signed()
     sh_change_notify_register(mut state, hwnd, s, events, msg, count, entries_va)
 }
@@ -265,7 +265,7 @@ pub fn worker_subscription_register(
     events: i32,
     msg: u32,
     entry_va: u64,
-) -> Option<WorkerSubscription> needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> Option<WorkerSubscription> needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     let owner_gen = alloc_gen(mut state)
     let id = notify_register_inner(mut state, hwnd, sources, events, msg, 1i32, entry_va, owner_gen)
     if id == 0u32 { .None } else { .Some(WorkerSubscription { id, owner_gen }) }
@@ -343,7 +343,7 @@ pub fn sh_change_notify_suspend_resume(
     pidl_va: u64,
     recursive: i32,
     reserved: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     if reserved != 0u32 {
         return notify_fail(ERR_INVALID_PARAMETER).cast_signed()
     }
@@ -405,7 +405,8 @@ priv fn sub_wants_event(sub: NotifySubscription, event: u32, i0: [u8], i1: [u8])
 }
 
 priv fn notify_path_item(ty: u32, raw_va: u64) -> Option<Vec<u8>> needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     let path = if ty == SHCNF_PATH_A {
         match read_text(raw_va, false, MAX_PATH_CHARS) {
@@ -429,7 +430,7 @@ priv fn notify_decode_event(
     ty: u32,
     a_va: u64,
     b_va: u64,
-) -> Option<(Vec<u8>, Vec<u8>)> needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> Option<(Vec<u8>, Vec<u8>)> needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     if kind == SHCNE_ASSOC_CHANGED && ty == SHCNF_IDLIST && a_va == 0u64 && b_va == 0u64 {
         return .Some((Vec.new(), Vec.new()))
     }
@@ -512,12 +513,12 @@ priv fn notify_share(event: i32, i0: [u8], i1: [u8], pid: u32) -> u64 needs { Sh
     Shell32BHost.sh_alloc_shared(bytes.view_of(), pid)
 }
 
-priv fn validate_notify_span(base_va: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn validate_notify_span(base_va: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if len == 0u64 { return true }
     let pos: u64 = 0u64
     loop {
         if pos + 2u64 > len { return false }
-        let cb = port_guest_mem.GuestMemSys.rd_u16(base_va + pos).to_u64()
+        let cb = gio_rd_u16(base_va + pos).to_u64()
         if cb == 0u64 { return pos + 2u64 == len }
         if cb < 2u64 { return false }
         pos += cb
@@ -525,16 +526,17 @@ priv fn validate_notify_span(base_va: u64, len: u64) -> bool needs { port_guest_
 }
 
 priv fn validate_notify_view(data_va: u64, extent: u64) -> Option<(i32, u64, u64)> needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if data_va < NOTIFY_SHARED_PREFIX || extent < NOTIFY_SHARED_PREFIX + NOTIFY_HEADER {
         return .None
     }
-    let n = port_guest_mem.GuestMemSys.rd_u32(data_va - NOTIFY_SHARED_PREFIX).to_u64()
+    let n = gio_rd_u32(data_va - NOTIFY_SHARED_PREFIX).to_u64()
     if n < NOTIFY_HEADER || n > extent - NOTIFY_SHARED_PREFIX { return .None }
-    let event = port_guest_mem.GuestMemSys.rd_u32(data_va).cast_signed()
-    let first = port_guest_mem.GuestMemSys.rd_u32(data_va + 4u64).to_u64()
-    let second = port_guest_mem.GuestMemSys.rd_u32(data_va + 8u64).to_u64()
+    let event = gio_rd_u32(data_va).cast_signed()
+    let first = gio_rd_u32(data_va + 4u64).to_u64()
+    let second = gio_rd_u32(data_va + 8u64).to_u64()
     if first > NOTIFY_MAX_PIDL || second > NOTIFY_MAX_PIDL { return .None }
     let mid = NOTIFY_HEADER + notify_aligned(first)
     if mid + second != n { return .None }
@@ -560,7 +562,7 @@ pub fn sh_change_notification_lock(
     pid: u32,
     pidls_va: u64,
     event_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     if state.destroyed
         || handle == 0u64
         || pid != Shell32BHost.current_process_id()
@@ -608,7 +610,7 @@ pub fn notify_file_change(
     event: i32,
     from_win: str,
     to_win: Option<str>,
-) needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     if state.destroyed { return }
     notify_drain(mut state)
     if state.notify_entries.len() == 0u64 { return }
@@ -634,21 +636,24 @@ pub fn notify_file_change(
 
 /// Notify creation of a file (`0x2`) or directory (`0x8`).
 pub fn notify_created(mut state: Shell32BState, win_path: str, directory: bool) needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     notify_file_change(mut state, if directory { 0x8i32 } else { 0x2i32 }, win_path, .None)
 }
 
 /// Notify deletion of a file (`0x4`) or directory (`0x10`).
 pub fn notify_removed(mut state: Shell32BState, win_path: str, directory: bool) needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     notify_file_change(mut state, if directory { 0x10i32 } else { 0x4i32 }, win_path, .None)
 }
 
 /// Notify rename of a file (`0x1`) or directory (`0x20000`).
 pub fn notify_renamed(mut state: Shell32BState, src_win: str, dst_win: str, directory: bool) needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     notify_file_change(mut state, if directory { 0x20000i32 } else { 0x1i32 }, src_win, .Some(dst_win.clone()))
 }
@@ -660,7 +665,7 @@ pub fn sh_change_notify(
     flags: u32,
     item1_va: u64,
     item2_va: u64,
-) needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     deliver_change(mut state, event, flags, item1_va, item2_va, true)
 }
 
@@ -672,7 +677,7 @@ pub fn deliver_change(
     item1_va: u64,
     item2_va: u64,
     notify_internals: bool,
-) needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     if state.destroyed { return }
     let kind = event.cast_unsigned() & (SHCNE_INTERRUPT ^ 0xFFFF_FFFFu32)
     let .Some((i0, i1)) = notify_decode_event(kind, flags & SHCNF_TYPE_MASK, item1_va, item2_va) else {
@@ -736,7 +741,7 @@ pub fn sh_change_notify_receive(
     flags: u32,
     pidl1_va: u64,
     pidl2_va: u64,
-) needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     if state.destroyed || event == 0i32 { return }
     let kind = event.cast_unsigned() & (SHCNE_INTERRUPT ^ 0xFFFF_FFFFu32)
     if (flags & SHCNF_NO_CLIENTS) != 0u32 {
@@ -793,7 +798,7 @@ pub fn sh_change_registration_receive(
     mut state: Shell32BState,
     handle: u64,
     pid: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     if handle == 0u64 {
         set_last_error(ERR_INVALID_HANDLE)
         return WIN32_FALSE
@@ -812,7 +817,7 @@ pub fn sh_change_registration_receive(
         set_last_error(ERR_INVALID_DATA)
         return WIN32_FALSE
     }
-    let payload_len = port_guest_mem.GuestMemSys.rd_u32(base_va - NOTIFY_SHARED_PREFIX).to_u64()
+    let payload_len = gio_rd_u32(base_va - NOTIFY_SHARED_PREFIX).to_u64()
     if payload_len < CHANGEREG_HEADER_SIZE
         || payload_len > extent - NOTIFY_SHARED_PREFIX
         || payload_len > CHANGEREG_MAX_PAYLOAD

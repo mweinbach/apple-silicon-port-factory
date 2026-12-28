@@ -104,39 +104,39 @@ pub fn parse_shell_scheme_u8(bytes: [u8]) -> Option<ParsedScheme> {
 // `ParseURL{A,W}`, `UrlUnescape{A,W}`, `UrlEscape{A,W}`, `PathCreateFromUrl{A,W}`
 // ---------------------------------------------------------------------------
 
-pub fn parse_url_w(url: u64, result: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn parse_url_w(url: u64, result: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if url == 0u64 || result == 0u64 { return E_INVALIDARG }
-    if port_guest_mem.GuestMemSys.rd_u32(result) != 40u32 { return E_INVALIDARG }
+    if gio_rd_u32(result) != 40u32 { return E_INVALIDARG }
     let units = read_wstr_raw(url, DEFAULT_MAX_STR_LEN)
     let .Some(ps) = parse_shell_scheme_u16(units.view_of()) else {
-        port_guest_mem.GuestMemSys.wr_u64(result + 8u64, 0u64)
+        gio_wr_u64(result + 8u64, 0u64)
         return URL_E_INVALID_SYNTAX
     }
-    port_guest_mem.GuestMemSys.wr_u32(result + 4u64, 0u32)
-    port_guest_mem.GuestMemSys.wr_u64(result + 8u64, url)
-    port_guest_mem.GuestMemSys.wr_u32(result + 16u64, low_u32(ps.colon_idx))
-    port_guest_mem.GuestMemSys.wr_u32(result + 20u64, 0u32)
-    port_guest_mem.GuestMemSys.wr_u64(result + 24u64, url + (ps.colon_idx + 1u64) * 2u64)
-    port_guest_mem.GuestMemSys.wr_u32(result + 32u64, low_u32(units.len() - ps.colon_idx - 1u64))
-    port_guest_mem.GuestMemSys.wr_u32(result + 36u64, ps.code)
+    gio_wr_u32(result + 4u64, 0u32)
+    gio_wr_u64(result + 8u64, url)
+    gio_wr_u32(result + 16u64, low_u32(ps.colon_idx))
+    gio_wr_u32(result + 20u64, 0u32)
+    gio_wr_u64(result + 24u64, url + (ps.colon_idx + 1u64) * 2u64)
+    gio_wr_u32(result + 32u64, low_u32(units.len() - ps.colon_idx - 1u64))
+    gio_wr_u32(result + 36u64, ps.code)
     S_OK
 }
 
-pub fn parse_url_a(url: u64, result: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn parse_url_a(url: u64, result: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if url == 0u64 || result == 0u64 { return E_INVALIDARG }
-    if port_guest_mem.GuestMemSys.rd_u32(result) != 40u32 { return E_INVALIDARG }
+    if gio_rd_u32(result) != 40u32 { return E_INVALIDARG }
     let bytes = read_cstr_raw(url, DEFAULT_MAX_STR_LEN)
     let .Some(ps) = parse_shell_scheme_u8(bytes.view_of()) else {
-        port_guest_mem.GuestMemSys.wr_u64(result + 8u64, 0u64)
+        gio_wr_u64(result + 8u64, 0u64)
         return URL_E_INVALID_SYNTAX
     }
-    port_guest_mem.GuestMemSys.wr_u32(result + 4u64, 0u32)
-    port_guest_mem.GuestMemSys.wr_u64(result + 8u64, url)
-    port_guest_mem.GuestMemSys.wr_u32(result + 16u64, low_u32(ps.colon_idx))
-    port_guest_mem.GuestMemSys.wr_u32(result + 20u64, 0u32)
-    port_guest_mem.GuestMemSys.wr_u64(result + 24u64, url + ps.colon_idx + 1u64)
-    port_guest_mem.GuestMemSys.wr_u32(result + 32u64, low_u32(bytes.len() - ps.colon_idx - 1u64))
-    port_guest_mem.GuestMemSys.wr_u32(result + 36u64, ps.code)
+    gio_wr_u32(result + 4u64, 0u32)
+    gio_wr_u64(result + 8u64, url)
+    gio_wr_u32(result + 16u64, low_u32(ps.colon_idx))
+    gio_wr_u32(result + 20u64, 0u32)
+    gio_wr_u64(result + 24u64, url + ps.colon_idx + 1u64)
+    gio_wr_u32(result + 32u64, low_u32(bytes.len() - ps.colon_idx - 1u64))
+    gio_wr_u32(result + 36u64, ps.code)
     S_OK
 }
 
@@ -209,7 +209,7 @@ pub fn url_unescape_u16(src: [u16], flags: u32) -> Vec<u16> {
     out
 }
 
-pub fn url_unescape_w(url: u64, dst: u64, len_va: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn url_unescape_w(url: u64, dst: u64, len_va: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if url == 0u64 { return E_INVALIDARG }
     let inplace = (flags & URL_UNESCAPE_INPLACE) != 0u32
     if !inplace && (dst == 0u64 || len_va == 0u64) { return E_INVALIDARG }
@@ -219,18 +219,18 @@ pub fn url_unescape_w(url: u64, dst: u64, len_va: u64, flags: u32) -> i32 needs 
         write_wstr_units_z(url, out.view_of())
         return S_OK
     }
-    let cap = port_guest_mem.GuestMemSys.rd_u32(len_va).to_u64()
+    let cap = gio_rd_u32(len_va).to_u64()
     if out.len() < cap {
         write_wstr_units_z(dst, out.view_of())
-        port_guest_mem.GuestMemSys.wr_u32(len_va, low_u32(out.len()))
+        gio_wr_u32(len_va, low_u32(out.len()))
         S_OK
     } else {
-        port_guest_mem.GuestMemSys.wr_u32(len_va, low_u32(out.len() + 1u64))
+        gio_wr_u32(len_va, low_u32(out.len() + 1u64))
         E_POINTER
     }
 }
 
-pub fn url_unescape_a(url: u64, dst: u64, len_va: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn url_unescape_a(url: u64, dst: u64, len_va: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if url == 0u64 { return E_INVALIDARG }
     let inplace = (flags & URL_UNESCAPE_INPLACE) != 0u32
     if !inplace && (dst == 0u64 || len_va == 0u64) { return E_INVALIDARG }
@@ -263,13 +263,13 @@ pub fn url_unescape_a(url: u64, dst: u64, len_va: u64, flags: u32) -> i32 needs 
         write_cstr_bytes_z(url, out.view_of())
         return S_OK
     }
-    let cap = port_guest_mem.GuestMemSys.rd_u32(len_va).to_u64()
+    let cap = gio_rd_u32(len_va).to_u64()
     if out.len() < cap {
         write_cstr_bytes_z(dst, out.view_of())
-        port_guest_mem.GuestMemSys.wr_u32(len_va, low_u32(out.len()))
+        gio_wr_u32(len_va, low_u32(out.len()))
         S_OK
     } else {
-        port_guest_mem.GuestMemSys.wr_u32(len_va, low_u32(out.len() + 1u64))
+        gio_wr_u32(len_va, low_u32(out.len() + 1u64))
         E_POINTER
     }
 }
@@ -407,25 +407,25 @@ pub fn url_escape_u16(src: [u16], flags_in: u32) -> Vec<u16> {
     out
 }
 
-pub fn url_escape_w(url: u64, dst: u64, len_va: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn url_escape_w(url: u64, dst: u64, len_va: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if url == 0u64 || dst == 0u64 || len_va == 0u64 { return E_INVALIDARG }
-    let cap = port_guest_mem.GuestMemSys.rd_u32(len_va).to_u64()
+    let cap = gio_rd_u32(len_va).to_u64()
     if cap == 0u64 { return E_INVALIDARG }
     let src = read_wstr_raw(url, DEFAULT_MAX_STR_LEN)
     let out = url_escape_u16(src.view_of(), flags)
     if out.len() < cap {
         write_wstr_units_z(dst, out.view_of())
-        port_guest_mem.GuestMemSys.wr_u32(len_va, low_u32(out.len()))
+        gio_wr_u32(len_va, low_u32(out.len()))
         S_OK
     } else {
-        port_guest_mem.GuestMemSys.wr_u32(len_va, low_u32(out.len() + 1u64))
+        gio_wr_u32(len_va, low_u32(out.len() + 1u64))
         E_POINTER
     }
 }
 
-pub fn url_escape_a(url: u64, dst: u64, len_va: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn url_escape_a(url: u64, dst: u64, len_va: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if url == 0u64 || dst == 0u64 || len_va == 0u64 { return E_INVALIDARG }
-    let cap = port_guest_mem.GuestMemSys.rd_u32(len_va).to_u64()
+    let cap = gio_rd_u32(len_va).to_u64()
     if cap == 0u64 { return E_INVALIDARG }
     if (flags & URL_ESCAPE_AS_UTF8) != 0u32 { return E_NOTIMPL }
     let w = str_to_wunits(read_ansi_as_str_lossy(url, DEFAULT_MAX_STR_LEN))
@@ -433,10 +433,10 @@ pub fn url_escape_a(url: u64, dst: u64, len_va: u64, flags: u32) -> i32 needs { 
     let bytes = std.bytes.of_str(wunits_to_str_lossy(out.view_of()))
     if bytes.len() < cap {
         write_cstr_bytes_z(dst, bytes.view_of())
-        port_guest_mem.GuestMemSys.wr_u32(len_va, low_u32(bytes.len()))
+        gio_wr_u32(len_va, low_u32(bytes.len()))
         S_OK
     } else {
-        port_guest_mem.GuestMemSys.wr_u32(len_va, low_u32(bytes.len() + 1u64))
+        gio_wr_u32(len_va, low_u32(bytes.len() + 1u64))
         E_POINTER
     }
 }
@@ -493,35 +493,35 @@ pub fn path_create_from_url_u16(raw: [u16]) -> Option<Vec<u16>> {
     .Some(move built)
 }
 
-pub fn path_create_from_url_w(url: u64, dst: u64, len_va: u64, _res: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_create_from_url_w(url: u64, dst: u64, len_va: u64, _res: u32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if url == 0u64 || dst == 0u64 || len_va == 0u64 { return E_INVALIDARG }
-    let cap = port_guest_mem.GuestMemSys.rd_u32(len_va).to_u64()
+    let cap = gio_rd_u32(len_va).to_u64()
     if cap == 0u64 { return E_INVALIDARG }
     let raw = read_wstr_raw(url, DEFAULT_MAX_STR_LEN)
     let .Some(built) = path_create_from_url_u16(raw.view_of()) else { return E_INVALIDARG }
     if built.len() < cap {
         write_wstr_units_z(dst, built.view_of())
-        port_guest_mem.GuestMemSys.wr_u32(len_va, low_u32(built.len()))
+        gio_wr_u32(len_va, low_u32(built.len()))
         S_OK
     } else {
-        port_guest_mem.GuestMemSys.wr_u32(len_va, low_u32(built.len() + 1u64))
+        gio_wr_u32(len_va, low_u32(built.len() + 1u64))
         E_POINTER
     }
 }
 
-pub fn path_create_from_url_a(url: u64, dst: u64, len_va: u64, _res: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_create_from_url_a(url: u64, dst: u64, len_va: u64, _res: u32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if url == 0u64 || dst == 0u64 || len_va == 0u64 { return E_INVALIDARG }
-    let cap = port_guest_mem.GuestMemSys.rd_u32(len_va).to_u64()
+    let cap = gio_rd_u32(len_va).to_u64()
     if cap == 0u64 { return E_INVALIDARG }
     let w = str_to_wunits(read_ansi_as_str_lossy(url, DEFAULT_MAX_STR_LEN))
     let .Some(built) = path_create_from_url_u16(w.view_of()) else { return E_INVALIDARG }
     let bytes = std.bytes.of_str(wunits_to_str_lossy(built.view_of()))
     if bytes.len() < cap {
         write_cstr_bytes_z(dst, bytes.view_of())
-        port_guest_mem.GuestMemSys.wr_u32(len_va, low_u32(bytes.len()))
+        gio_wr_u32(len_va, low_u32(bytes.len()))
         S_OK
     } else {
-        port_guest_mem.GuestMemSys.wr_u32(len_va, low_u32(bytes.len() + 1u64))
+        gio_wr_u32(len_va, low_u32(bytes.len() + 1u64))
         E_POINTER
     }
 }
@@ -549,14 +549,14 @@ priv const HASH_LOOKUP: [u8; 256] = [
     0xa3u8, 0xc8u8, 0xdeu8, 0xebu8, 0xf8u8, 0xf3u8, 0xdbu8, 0x0au8, 0x98u8, 0x83u8, 0x7bu8, 0xe5u8, 0xcbu8, 0x4cu8, 0x78u8, 0xd1u8,
 ]
 
-pub fn hash_data(src: u64, n: u32, dst: u64, size: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn hash_data(src: u64, n: u32, dst: u64, size: u32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if src == 0u64 || dst == 0u64 { return E_INVALIDARG }
     if size == 0u32 { return S_OK }
     let sz = size.to_u64()
     let j = sz
     while j > 0u64 {
         j -= 1u64
-        port_guest_mem.GuestMemSys.wr_u8(dst + j, low_u8(j))
+        gio_wr_u8(dst + j, low_u8(j))
     }
     let i = n.to_u64()
     while i > 0u64 {
@@ -564,25 +564,25 @@ pub fn hash_data(src: u64, n: u32, dst: u64, size: u32) -> i32 needs { port_gues
         let k = sz
         while k > 0u64 {
             k -= 1u64
-            let sb = port_guest_mem.GuestMemSys.rd_u8(src + i)
-            let db = port_guest_mem.GuestMemSys.rd_u8(dst + k)
-            port_guest_mem.GuestMemSys.wr_u8(dst + k, HASH_LOOKUP[(sb ^ db).to_u64()])
+            let sb = gio_rd_u8(src + i)
+            let db = gio_rd_u8(dst + k)
+            gio_wr_u8(dst + k, HASH_LOOKUP[(sb ^ db).to_u64()])
         }
     }
     S_OK
 }
 
-pub fn url_hash_a(url: u64, dst: u64, size: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn url_hash_a(url: u64, dst: u64, size: u32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if url == 0u64 || dst == 0u64 { return E_INVALIDARG }
     let n: u64 = 0u64
-    while port_guest_mem.GuestMemSys.rd_u8(url + n) != 0u8 {
+    while gio_rd_u8(url + n) != 0u8 {
         n += 1u64
         if n > std.u32.MAX.to_u64() { return E_INVALIDARG }
     }
     hash_data(url, low_u32(n), dst, size)
 }
 
-pub fn url_hash_w(url: u64, dst: u64, size: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn url_hash_w(url: u64, dst: u64, size: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if url == 0u64 || dst == 0u64 { return E_INVALIDARG }
     let text = read_wstr_raw(url, DEFAULT_MAX_STR_LEN)
     let .Some(bytes) = wide_to_mb_cp(CP_ACP, text.view_of()) else { return E_INVALIDARG }
@@ -591,7 +591,7 @@ pub fn url_hash_w(url: u64, dst: u64, size: u32) -> i32 needs { port_guest_mem.G
     let j = sz
     while j > 0u64 {
         j -= 1u64
-        port_guest_mem.GuestMemSys.wr_u8(dst + j, low_u8(j))
+        gio_wr_u8(dst + j, low_u8(j))
     }
     let i = bytes.len()
     while i > 0u64 {
@@ -600,8 +600,8 @@ pub fn url_hash_w(url: u64, dst: u64, size: u32) -> i32 needs { port_guest_mem.G
         let k = sz
         while k > 0u64 {
             k -= 1u64
-            let db = port_guest_mem.GuestMemSys.rd_u8(dst + k)
-            port_guest_mem.GuestMemSys.wr_u8(dst + k, HASH_LOOKUP[(sb ^ db).to_u64()])
+            let db = gio_rd_u8(dst + k)
+            gio_wr_u8(dst + k, HASH_LOOKUP[(sb ^ db).to_u64()])
         }
     }
     S_OK
@@ -611,7 +611,7 @@ pub fn url_hash_w(url: u64, dst: u64, size: u32) -> i32 needs { port_guest_mem.G
 // `UrlCompare`, `UrlGetLocation`, `UrlIs*`, `PathIsURL*`, `UrlGetPart`, `UrlApplyScheme`
 // ---------------------------------------------------------------------------
 
-pub fn url_compare_a(a: u64, b: u64, ignore_slash: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn url_compare_a(a: u64, b: u64, ignore_slash: i32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let ba = read_cstr_raw(a, DEFAULT_MAX_STR_LEN)
     let bb = read_cstr_raw(b, DEFAULT_MAX_STR_LEN)
     let la = ba.len()
@@ -626,7 +626,7 @@ pub fn url_compare_a(a: u64, b: u64, ignore_slash: i32) -> i32 needs { port_gues
     if la < lb { -1i32 } else if la > lb { 1i32 } else { 0i32 }
 }
 
-pub fn url_compare_w(a: u64, b: u64, ignore_slash: i32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn url_compare_w(a: u64, b: u64, ignore_slash: i32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     let wa = read_wstr_raw(a, DEFAULT_MAX_STR_LEN)
     let wb = read_wstr_raw(b, DEFAULT_MAX_STR_LEN)
     if ignore_slash == FALSE {
@@ -659,14 +659,14 @@ priv fn location_idx_u16(text: [u16]) -> Option<u64> {
     .None
 }
 
-pub fn url_get_location_a(url: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn url_get_location_a(url: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if url == 0u64 { return 0u64 }
     let u = bytes_to_u16_vec(read_cstr_raw(url, DEFAULT_MAX_STR_LEN).view_of())
     let .Some(idx) = location_idx_u16(u.view_of()) else { return 0u64 }
     url + idx
 }
 
-pub fn url_get_location_w(url: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn url_get_location_w(url: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if url == 0u64 { return 0u64 }
     let u = read_wstr_raw(url, DEFAULT_MAX_STR_LEN)
     let .Some(idx) = location_idx_u16(u.view_of()) else { return 0u64 }
@@ -706,44 +706,44 @@ priv fn url_is_u16(text: [u16], selector: u32) -> i32 {
     FALSE
 }
 
-pub fn url_is_a(url: u64, selector: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn url_is_a(url: u64, selector: u32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if url == 0u64 { return FALSE }
     let u = bytes_to_u16_vec(read_cstr_raw(url, DEFAULT_MAX_STR_LEN).view_of())
     url_is_u16(u.view_of(), selector)
 }
 
-pub fn url_is_w(url: u64, selector: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn url_is_w(url: u64, selector: u32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if url == 0u64 { return FALSE }
     url_is_u16(read_wstr_raw(url, DEFAULT_MAX_STR_LEN).view_of(), selector)
 }
 
-pub fn write_result_w(text: [u16], dst: u64, len_va: u64, success: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn write_result_w(text: [u16], dst: u64, len_va: u64, success: i32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if text.len() > std.u32.MAX.to_u64() { return E_OUTOFMEMORY }
     let n = low_u32(text.len())
-    if dst == 0u64 || port_guest_mem.GuestMemSys.rd_u32(len_va) <= n {
+    if dst == 0u64 || gio_rd_u32(len_va) <= n {
         if n == std.u32.MAX { return E_OUTOFMEMORY }
-        port_guest_mem.GuestMemSys.wr_u32(len_va, n + 1u32)
+        gio_wr_u32(len_va, n + 1u32)
         return E_POINTER
     }
     write_wstr_units_z(dst, text)
-    port_guest_mem.GuestMemSys.wr_u32(len_va, n)
+    gio_wr_u32(len_va, n)
     success
 }
 
-pub fn write_result_a(text: [u8], dst: u64, len_va: u64, success: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn write_result_a(text: [u8], dst: u64, len_va: u64, success: i32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if text.len() > std.u32.MAX.to_u64() { return E_OUTOFMEMORY }
     let n = low_u32(text.len())
-    if dst == 0u64 || port_guest_mem.GuestMemSys.rd_u32(len_va) <= n {
+    if dst == 0u64 || gio_rd_u32(len_va) <= n {
         if n == std.u32.MAX { return E_OUTOFMEMORY }
-        port_guest_mem.GuestMemSys.wr_u32(len_va, n + 1u32)
+        gio_wr_u32(len_va, n + 1u32)
         return E_POINTER
     }
     write_cstr_bytes_z(dst, text)
-    port_guest_mem.GuestMemSys.wr_u32(len_va, n)
+    gio_wr_u32(len_va, n)
     success
 }
 
-pub fn url_combine_a(base: u64, rel: u64, dst: u64, len_va: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn url_combine_a(base: u64, rel: u64, dst: u64, len_va: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if base == 0u64 || rel == 0u64 || len_va == 0u64 { return E_INVALIDARG }
     let bw = str_to_wunits(read_ansi_as_str_lossy(base, DEFAULT_MAX_STR_LEN))
     let rw = str_to_wunits(read_ansi_as_str_lossy(rel, DEFAULT_MAX_STR_LEN))
@@ -762,7 +762,7 @@ pub fn path_create_from_url_alloc(
     url: u64,
     dst: u64,
     _res: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if dst == 0u64 { return E_INVALIDARG }
     if url == 0u64 { return E_INVALIDARG }
     let raw = read_wstr_raw(url, DEFAULT_MAX_STR_LEN)
@@ -770,7 +770,7 @@ pub fn path_create_from_url_alloc(
     if built.len() >= MAX_PATH { return E_POINTER }
     let allocated = str_dup_w_units(mut st, built.view_of())
     if allocated == 0u64 { return E_OUTOFMEMORY }
-    port_guest_mem.GuestMemSys.wr_u64(dst, allocated)
+    gio_wr_u64(dst, allocated)
     S_OK
 }
 
@@ -793,15 +793,15 @@ priv fn url_create_from_path_u16(path: [u16]) -> UrlFromPathRes {
     UrlFromPathRes { text: move esc, hr: S_OK }
 }
 
-pub fn url_create_from_path_w(path: u64, dst: u64, len_va: u64, reserved: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn url_create_from_path_w(path: u64, dst: u64, len_va: u64, reserved: u32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if path == 0u64 || dst == 0u64 || len_va == 0u64 || reserved != 0u32 { return E_INVALIDARG }
     let p = read_wstr_raw(path, DEFAULT_MAX_STR_LEN)
     let r = url_create_from_path_u16(p.view_of())
-    if r.hr == S_OK && port_guest_mem.GuestMemSys.rd_u32(len_va) == 0u32 { return E_INVALIDARG }
+    if r.hr == S_OK && gio_rd_u32(len_va) == 0u32 { return E_INVALIDARG }
     write_result_w(r.text.view_of(), dst, len_va, r.hr)
 }
 
-pub fn url_create_from_path_a(path: u64, dst: u64, len_va: u64, reserved: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn url_create_from_path_a(path: u64, dst: u64, len_va: u64, reserved: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if path == 0u64 || dst == 0u64 || len_va == 0u64 || reserved != 0u32 { return E_INVALIDARG }
     let p = str_to_wunits(read_ansi_as_str_lossy(path, DEFAULT_MAX_STR_LEN))
     let r = url_create_from_path_u16(p.view_of())
@@ -925,8 +925,8 @@ priv fn url_part_u16(input: [u16], part: u32, flags: u32) -> Result<Vec<u16>, i3
     .Ok(move out)
 }
 
-pub fn url_get_part_w(url: u64, dst: u64, len_va: u64, part: u32, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
-    if url == 0u64 || dst == 0u64 || len_va == 0u64 || port_guest_mem.GuestMemSys.rd_u32(len_va) == 0u32 {
+pub fn url_get_part_w(url: u64, dst: u64, len_va: u64, part: u32, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    if url == 0u64 || dst == 0u64 || len_va == 0u64 || gio_rd_u32(len_va) == 0u32 {
         return E_INVALIDARG
     }
     let input = read_wstr_raw(url, DEFAULT_MAX_STR_LEN)
@@ -936,8 +936,8 @@ pub fn url_get_part_w(url: u64, dst: u64, len_va: u64, part: u32, flags: u32) ->
     }
 }
 
-pub fn url_get_part_a(url: u64, dst: u64, len_va: u64, part: u32, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
-    if url == 0u64 || dst == 0u64 || len_va == 0u64 || port_guest_mem.GuestMemSys.rd_u32(len_va) == 0u32 {
+pub fn url_get_part_a(url: u64, dst: u64, len_va: u64, part: u32, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
+    if url == 0u64 || dst == 0u64 || len_va == 0u64 || gio_rd_u32(len_va) == 0u32 {
         return E_INVALIDARG
     }
     let input = str_to_wunits(read_ansi_as_str_lossy(url, DEFAULT_MAX_STR_LEN))
@@ -948,7 +948,7 @@ pub fn url_get_part_a(url: u64, dst: u64, len_va: u64, part: u32, flags: u32) ->
         }
         .Err(e) => e
     }
-    if hr == S_OK && port_guest_mem.GuestMemSys.rd_u32(len_va) == 0u32 { S_FALSE } else { hr }
+    if hr == S_OK && gio_rd_u32(len_va) == 0u32 { S_FALSE } else { hr }
 }
 
 priv fn scheme_prefix_lookup(input: [u16], guess: bool) -> Option<Vec<u16>> needs { ShlwapiAHost } {
@@ -1020,17 +1020,17 @@ priv fn apply_scheme_u16(input: [u16], flags: u32, try_drive: bool) -> Result<Ve
     .Ok(move full)
 }
 
-pub fn url_apply_scheme_w(url: u64, dst: u64, len_va: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn url_apply_scheme_w(url: u64, dst: u64, len_va: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if url == 0u64 || dst == 0u64 || len_va == 0u64 { return E_INVALIDARG }
     let input = read_wstr_raw(url, DEFAULT_MAX_STR_LEN)
-    let try_drive = port_guest_mem.GuestMemSys.rd_u32(len_va) > 1u32
+    let try_drive = gio_rd_u32(len_va) > 1u32
     match apply_scheme_u16(input.view_of(), flags, try_drive) {
         .Ok(out) => write_result_w(out.view_of(), dst, len_va, S_OK)
         .Err(hr) => hr
     }
 }
 
-pub fn url_apply_scheme_a(url: u64, dst: u64, len_va: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+pub fn url_apply_scheme_a(url: u64, dst: u64, len_va: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost, win32_rt_base.GuestIo } {
     if url == 0u64 || dst == 0u64 || len_va == 0u64 { return E_INVALIDARG }
     let raw = read_cstr_raw(url, DEFAULT_MAX_STR_LEN)
     let .Some(input) = mb_to_wide_cp(CP_ACP, raw.view_of()) else { return E_FAIL }

@@ -427,7 +427,7 @@ pub fn query_sfgao(win_path: str, file_attrs: u32, flags: u32, req_mask: u32) ->
 // ---------------------------------------------------------------------------
 
 /// `SHELL32.#704`: exact braced GUID parser (`RtlGUIDFromString`).
-pub fn shell_guid_from_string_w(src_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn shell_guid_from_string_w(src_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if src_va == 0u64 || out_va == 0u64 { return FALSE_I32 }
     let units = read_u16_z_bounded(src_va, 40u64)
     let .Some(g) = parse_braced_guid_exact(units) else { return FALSE_I32 }
@@ -435,7 +435,7 @@ pub fn shell_guid_from_string_w(src_va: u64, out_va: u64) -> i32 needs { port_gu
 }
 
 /// `DllGetVersion` (`6.0.2900.6242`, `DLLVER_PLATFORM_NT = 2`).
-pub fn shell_dll_get_version(info_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn shell_dll_get_version(info_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if !readable(info_va, 4u64) { return E_INVALIDARG }
     let .Some(size) = rd_u32(info_va) else { return E_INVALIDARG }
     if (size != 20u32 && size != 32u32) || !writable(info_va, size.to_u64()) {
@@ -453,7 +453,7 @@ pub fn shell_dll_get_version(info_va: u64) -> i32 needs { port_guest_mem.GuestMe
     S_OK
 }
 
-pub fn shell_query_user_notification_state(state_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn shell_query_user_notification_state(state_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if state_va == 0u64 { return E_INVALIDARG }
     if wr_u32(state_va, 5u32) { S_OK } else { E_POINTER }
 }
@@ -467,7 +467,7 @@ pub fn shell_get_folder_path_and_sub_dir_w(
     flags: u32,
     sub_va: u64,
     path_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if path_va != 0u64 {
         if !writable(path_va, 2u64) { return E_INVALIDARG }
         let _ = wr_u16(path_va, 0u16)
@@ -528,7 +528,7 @@ pub fn shell_get_folder_path_and_sub_dir_a(
     flags: u32,
     sub_va: u64,
     path_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if path_va != 0u64 {
         if !writable(path_va, 1u64) { return E_INVALIDARG }
         let _ = wr_u8(path_va, 0u8)
@@ -605,7 +605,7 @@ pub fn shell_get_folder_path_w_str(csidl: i32, tok: u64, flags: u32) -> (i32, st
     (S_OK, base)
 }
 
-pub fn shell_get_known_folder_path_str(id_va: u64, flags: u32, tok: u64) -> (i32, str) needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn shell_get_known_folder_path_str(id_va: u64, flags: u32, tok: u64) -> (i32, str) needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if !readable(id_va, 16u64) { return (E_INVALIDARG, "") }
     if (flags & (KF_FLAG_DEFAULT_PATH | KF_FLAG_NOT_PARENT_RELATIVE)) == KF_FLAG_NOT_PARENT_RELATIVE {
         return (E_INVALIDARG, "")
@@ -632,7 +632,7 @@ pub fn shell_get_known_folder_id_list(
     flags: u32,
     tok: u64,
     ppidl_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if ppidl_va == 0u64 { return E_POINTER }
     let _ = wr_u64(ppidl_va, 0u64)
     let (hr, p) = shell_get_known_folder_path_str(rfid_va, flags, tok)
@@ -652,7 +652,7 @@ pub fn shell_get_folder_location(
     tok: u64,
     reserved: u32,
     ppidl_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if ppidl_va == 0u64 { return E_POINTER }
     let _ = wr_u64(ppidl_va, 0u64)
     if reserved != 0u32 { return E_INVALIDARG }
@@ -666,7 +666,7 @@ pub fn shell_get_folder_location(
     S_OK
 }
 
-pub fn shell_create_directory(_hwnd: u64, path_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn shell_create_directory(_hwnd: u64, path_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if path_va == 0u64 { return ERROR_INVALID_PARAMETER.cast_signed() }
     let units = read_u16_z_bounded(path_va, DEFAULT_MAX_STR_LEN)
     let w = utf16_units_to_str_lossy(units)
@@ -681,7 +681,7 @@ pub fn shell_create_directory(_hwnd: u64, path_va: u64) -> i32 needs { port_gues
     code.cast_signed()
 }
 
-pub fn shell_get_disk_free_space_ex_w(dir_va: u64, avail_va: u64, total_va: u64, free_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn shell_get_disk_free_space_ex_w(dir_va: u64, avail_va: u64, total_va: u64, free_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     let dir: Option<str> = if dir_va == 0u64 {
         .None
     } else {
@@ -696,7 +696,7 @@ pub fn shell_get_disk_free_space_ex_w(dir_va: u64, avail_va: u64, total_va: u64,
     TRUE_I32
 }
 
-pub fn shell_get_disk_free_space_ex_a(dir_va: u64, avail_va: u64, total_va: u64, free_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn shell_get_disk_free_space_ex_a(dir_va: u64, avail_va: u64, total_va: u64, free_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     let dir: Option<str> = if dir_va == 0u64 {
         .None
     } else {
@@ -711,7 +711,7 @@ pub fn shell_get_disk_free_space_ex_a(dir_va: u64, avail_va: u64, total_va: u64,
     TRUE_I32
 }
 
-pub fn shell_do_environment_subst_w(buf_va: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn shell_do_environment_subst_w(buf_va: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     let fail_ret = cap & 0xFFFFu32
     if buf_va == 0u64 || cap == 0u32 || cap >= 0x7FFF_FFFFu32 { return fail_ret }
     let units = read_u16_z_bounded(buf_va, cap.to_u64() + 1u64)
@@ -725,7 +725,7 @@ pub fn shell_do_environment_subst_w(buf_va: u64, cap: u32) -> u32 needs { port_g
     0x1_0000u32 | (low_u32(needed) & 0xFFFFu32)
 }
 
-pub fn shell_do_environment_subst_a(buf_va: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn shell_do_environment_subst_a(buf_va: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     let fail_ret = cap & 0xFFFFu32
     if buf_va == 0u64 || cap == 0u32 { return fail_ret }
     let bytes = read_u8_z_bounded(buf_va, cap.to_u64() + 1u64)
@@ -740,7 +740,7 @@ pub fn shell_do_environment_subst_a(buf_va: u64, cap: u32) -> u32 needs { port_g
     0x1_0000u32 | (low_u32(written) & 0xFFFFu32)
 }
 
-pub fn shell_create_session_key(access: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn shell_create_session_key(access: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if out_va != 0u64 { let _ = wr_u64(out_va, 0u64) }
     if access == 0u32 { return hresult_from_win32(ERROR_ACCESS_DENIED) }
     if out_va == 0u64 { return E_INVALIDARG }
@@ -752,14 +752,14 @@ pub fn shell_create_session_key(access: u32, out_va: u64) -> i32 needs { port_gu
     hresult_from_win32(code)
 }
 
-pub fn shell_path_get_extension(path_va: u64, _r1: u32, _r2: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn shell_path_get_extension(path_va: u64, _r1: u32, _r2: u32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let dot = shell_path_find_extension_w(path_va)
     if dot == 0u64 { return 0u64 }
     let ch = rd_u16(dot) ?? 0u16
     if ch == 0u16 { dot } else { dot + 2u64 }
 }
 
-pub fn shell_path_is_exe(path_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn shell_path_is_exe(path_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let ext = shell_path_get_extension(path_va, 0u32, 0u32)
     if ext == 0u64 { return FALSE_I32 }
     let units = read_u16_z_bounded(ext, 4u64)
@@ -773,7 +773,7 @@ pub fn shell_path_is_exe(path_va: u64) -> i32 needs { port_guest_mem.GuestMemSys
     bool_to_i32(s == "exe" || s == "com" || s == "pif" || s == "cmd" || s == "bat" || s == "scf" || s == "scr")
 }
 
-pub fn shell_is_lfn_drive_w(path_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn shell_is_lfn_drive_w(path_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     let root: Option<str> = if path_va == 0u64 {
         .None
     } else {
@@ -786,7 +786,7 @@ pub fn shell_is_lfn_drive_w(path_va: u64) -> i32 needs { port_guest_mem.GuestMem
     }
 }
 
-pub fn shell_is_lfn_drive_a(path_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn shell_is_lfn_drive_a(path_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     let root: Option<str> = if path_va == 0u64 {
         .None
     } else {

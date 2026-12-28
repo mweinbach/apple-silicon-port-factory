@@ -11,7 +11,7 @@ namespace win32_urlmon_hlink_ext
 // `SimpleBindCtx` (`13` slots) & `FileMoniker` (`23` slots)
 // ---------------------------------------------------------------------------
 
-pub fn create_simple_bind_ctx(mut st: UrlmonHlinkState) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn create_simple_bind_ctx(mut st: UrlmonHlinkState) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !ensure_vtables(mut st) { return 0u64 }
     let obj = alloc_com_1(mut st, st.vtables.sbc)
     if obj == 0u64 { return 0u64 }
@@ -23,7 +23,7 @@ pub fn dispatch_sbc_slot(
     mut st: UrlmonHlinkState,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let this = a.rcx
     match slot {
         0u32 => {
@@ -55,7 +55,7 @@ pub fn dispatch_sbc_slot(
 pub fn create_file_moniker_obj(
     mut st: UrlmonHlinkState,
     path: str,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !ensure_vtables(mut st) { return 0u64 }
     let obj = alloc_com_1(mut st, st.vtables.filemk)
     if obj == 0u64 { return 0u64 }
@@ -66,7 +66,7 @@ pub fn create_file_moniker_obj(
 pub fn create_moniker_for_target(
     mut st: UrlmonHlinkState,
     target: str,
-) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if find_byte(target, ':') is .Some(colon) && colon > 1u64 {
         let w_va = alloc_temp_wide(mut st, target)
         let out_va = state_heap_alloc(mut st, 8u64, true)
@@ -87,7 +87,7 @@ pub fn create_moniker_for_target(
 pub fn moniker_display_name(
     mut st: UrlmonHlinkState,
     mk_va: u64,
-) -> Option<str> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> Option<str> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if mk_va == 0u64 { return .None }
     let bc = create_simple_bind_ctx(mut st)
     if bc == 0u64 { return .None }
@@ -129,7 +129,7 @@ pub fn dispatch_filemk_slot(
     mut st: UrlmonHlinkState,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let this = a.rcx
     match slot {
         0u32 => {
@@ -227,7 +227,7 @@ priv fn stream_read_exact(
     mut st: UrlmonHlinkState,
     stm_va: u64,
     len: u64,
-) -> Vec<u8> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } fails { HrError } {
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } fails { HrError } {
     let buf = state_heap_alloc(mut st, len + 4u64, true)
     if buf == 0u64 { fail .Hr(E_OUTOFMEMORY) }
     let got_va = buf + len
@@ -254,7 +254,7 @@ priv fn stream_write_all(
     mut st: UrlmonHlinkState,
     stm_va: u64,
     data: [u8],
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let buf = state_heap_alloc(mut st, data.len() + 4u64, true)
     if buf == 0u64 { return E_OUTOFMEMORY }
     if data.len() > 0u64 { wr_bytes(buf, data) }
@@ -272,7 +272,7 @@ priv fn write_stream_wstring(
     mut st: UrlmonHlinkState,
     stm_va: u64,
     s: str,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let units = str_to_wunits_z(s)
     let b = std.bytes.Bytes.with_capacity(4u64 + units.len() * 2u64)
     b.push_u32_le(low_u32(units.len()))
@@ -283,7 +283,7 @@ priv fn write_stream_wstring(
 priv fn read_stream_wstring(
     mut st: UrlmonHlinkState,
     stm_va: u64,
-) -> str needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } fails { HrError } {
+) -> str needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } fails { HrError } {
     let hdr = stream_read_exact(mut st, stm_va, 4u64)?
     let len = hdr[0].to_u64()
         | (hdr[1].to_u64() << 8u64)
@@ -315,7 +315,7 @@ priv fn hl_add_ref(mut st: UrlmonHlinkState, owner: u64) -> u64 {
 priv fn hl_release(
     mut st: UrlmonHlinkState,
     owner: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let .Some(e) = st.hlinks.remove(owner) else { return 0u64 }
     if e.refs <= 1u32 {
         let mk = e.moniker_va
@@ -338,7 +338,7 @@ priv fn hl_qi(
     owner: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     write_null_out(ppv_va)
     if owner == 0u64 || !st.hlinks.contains(owner) { return E_INVALIDARG }
@@ -361,7 +361,7 @@ priv fn hl_resolve_moniker(
     mut st: UrlmonHlinkState,
     owner: u64,
     which_ref: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } fails { HrError } {
+) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } fails { HrError } {
     let ref_type = if which_ref == HLINKGETREF_DEFAULT { HLINKGETREF_RELATIVE } else { which_ref }
     let .Some(e) = st.hlinks.get_view(owner) else { return 0u64 }
     let mk = e.moniker_va
@@ -433,7 +433,7 @@ priv fn hl_set_moniker_ref(
     grf: u32,
     pmk_va: u64,
     loc_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if owner == 0u64 || grf == 0u32 { return E_INVALIDARG }
     if (grf & (HLINKSETF_TARGET | HLINKSETF_LOCATION)) == 0u32 { return grf.cast_signed() }
     if (grf & HLINKSETF_TARGET) != 0u32 {
@@ -477,7 +477,7 @@ priv fn hl_set_string_ref(
     grf: u32,
     tgt_va: u64,
     loc_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if owner == 0u64 { return E_INVALIDARG }
     let valid = HLINKSETF_TARGET | HLINKSETF_LOCATION
     let wrap_hi = 0xFFFF_FFFFu32 - valid + 1u32
@@ -523,7 +523,7 @@ priv fn hl_navigate(
     flags: u32,
     user_bc: u64,
     browse_ctx: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if owner == 0u64 { return E_INVALIDARG }
     let .Some(e) = st.hlinks.get_view(owner) else { return E_INVALIDARG }
     let loc_opt = clone_opt_str(e.location)
@@ -604,7 +604,7 @@ pub fn dispatch_hlink_slot(
     mut st: UrlmonHlinkState,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let this = a.rcx
     match slot {
         0u32 => .Some(ret_i32(hl_qi(mut st, this, a.rdx, a.r8)))
@@ -770,7 +770,7 @@ priv fn hl_ps_load(
     mut st: UrlmonHlinkState,
     owner: u64,
     stm_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if stm_va == 0u64 { return E_INVALIDARG }
     let .Ok(hdr) = (try stream_read_exact(mut st, stm_va, 8u64)) else { return E_FAIL }
     let magic = hdr[0].to_u32() | (hdr[1].to_u32() << 8u32) | (hdr[2].to_u32() << 16u32) | (hdr[3].to_u32() << 24u32)
@@ -828,7 +828,7 @@ priv fn hl_ps_save(
     owner: u64,
     stm_va: u64,
     clear_dirty: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if stm_va == 0u64 { return E_INVALIDARG }
     let mk = match try hl_resolve_moniker(mut st, owner, HLINKGETREF_DEFAULT) {
         .Ok(m) => m
@@ -883,7 +883,7 @@ pub fn dispatch_hlink_ps_slot(
     mut st: UrlmonHlinkState,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if a.rcx < 8u64 { return .Some(ret_i32(E_INVALIDARG)) }
     let owner = a.rcx - 8u64
     match slot {
@@ -925,7 +925,7 @@ pub fn dispatch_hlink_do_slot(
     mut st: UrlmonHlinkState,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if a.rcx < 16u64 { return .Some(ret_i32(E_INVALIDARG)) }
     let owner = a.rcx - 16u64
     match slot {
@@ -942,7 +942,7 @@ pub fn create_std_hlink(
     outer_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     write_null_out(ppv_va)
     if outer_va != 0u64 { return CLASS_E_NOAGGREGATION }

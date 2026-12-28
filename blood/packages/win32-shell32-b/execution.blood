@@ -18,7 +18,8 @@ pub fn sh_win_help(hwnd: u64, file_va: u64, command: u32, data: u64) -> i32 need
 
 /// `shell32.dll!RegenerateUserEnvironment`.
 pub fn regenerate_user_environment(out_va: u64, update_self: i32) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     if !writable(out_va, 8u64) {
         set_last_error(if out_va == 0u64 { ERR_INVALID_PARAMETER } else { ERR_NOACCESS })
@@ -68,7 +69,7 @@ pub fn shell_exec_run_dll_w(
     _instance: u64,
     command_va: u64,
     show: i32,
-) needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     if !dialog_valid_owner(hwnd) { return }
     let text = match read_text(command_va, true, 32_768u64) {
         .Ok(s) => s
@@ -107,7 +108,7 @@ pub fn shell_exec_run_dll_a(
     instance: u64,
     command_va: u64,
     show: i32,
-) needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     let text = match read_text(command_va, false, 32_768u64) {
         .Ok(s) => s
         .Err(e) => { set_last_error(e); return }
@@ -131,7 +132,7 @@ pub fn wow_shell_execute(
     dir_va: u64,
     show: i32,
     _callback: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     if !dialog_valid_owner(hwnd) { return SE_ERR_NOASSOC }
     let ptrs: [u64; 4] = [verb_va, target_va, args_va, dir_va]
     let wide_vas: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
@@ -166,7 +167,8 @@ pub fn wow_shell_execute(
 
 /// `shell32.dll!#161` (`SHRunControlPanel`).
 pub fn sh_run_control_panel(command_va: u64, owner: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     if !dialog_valid_owner(owner) { return WIN32_FALSE }
     match read_text(command_va, true, 32_768u64) {
@@ -266,7 +268,7 @@ pub fn control_run_dll_w(
     instance: u64,
     command_va: u64,
     show: u32,
-) needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     if !dialog_valid_owner(hwnd) { return }
     let input = match read_optional_text(command_va, true) {
         .Ok(opt) => opt ?? ""
@@ -319,7 +321,7 @@ pub fn control_run_dll_a(
     instance: u64,
     command_va: u64,
     show: u32,
-) needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     let input = match read_optional_text(command_va, false) {
         .Ok(opt) => opt ?? ""
         .Err(e) => { set_last_error(e); return }
@@ -351,7 +353,8 @@ pub fn call_cpl_entry16(module: u64, entry: u64, _a: u32, _b: u32, _c: u32, _d: 
 
 /// `shell32.dll!ExtractVersionResource16W`.
 pub fn extract_version_resource16_w(file_va: u64, _data: u32) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     match read_text(file_va, true, 32_768u64) {
         .Ok(s) => set_last_error(if s.is_empty() { ERR_INVALID_PARAMETER } else { ERR_BAD_EXE_FORMAT })

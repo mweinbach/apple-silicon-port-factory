@@ -283,7 +283,7 @@ priv fn reset_decline(
 priv fn reset_check_owner_and_out(
     state: ShdocvwExtState,
     token: u64,
-) -> Result<(), (i32, u32)> needs { ShdocvwExtHost } {
+) -> Result<(), (i32, u32)> needs { ShdocvwExtHost, win32_rt_base.GuestIo } {
     let .Some(idx) = find_reset_session_idx(state, token) else {
         return .Err((hresult_from_win32(ERROR_INVALID_DATA), ERROR_INVALID_DATA))
     }
@@ -307,7 +307,7 @@ pub fn reset_web_settings_dlg_proc(
     msg: u32,
     wp: u64,
     lp: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let tid = ShdocvwExtHost.current_tid()
     let found_tok = 0u64
     let i = state.reset_sessions.len()
@@ -528,7 +528,7 @@ pub fn reset_web_settings_dlg_proc(
                     .Some(idx) => state.reset_sessions[idx].phase != .Closed
                     .None => false
                 }
-                if not_closed && ShdocvwExtHost.is_accessible(lp, WINDOWPOS_SIZE, false) {
+                if not_closed && host_guest_accessible(lp, WINDOWPOS_SIZE, false) {
                     let flags = rd_u32_raw(lp + WINDOWPOS_FLAGS_OFFSET)
                     if (flags & SWP_HIDEWINDOW) != 0u32 {
                         reset_abort(mut state, found_tok, hdlg, hresult_from_win32(ERROR_INVALID_DATA), ERROR_INVALID_DATA)
@@ -559,7 +559,7 @@ pub fn reset_web_settings(
     mut state: ShdocvwExtState,
     owner: u64,
     changed_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let tid = ShdocvwExtHost.current_tid()
     if state.reset_in_dialog.get_cloned(tid) ?? false {
         set_last_error(ERROR_BUSY)

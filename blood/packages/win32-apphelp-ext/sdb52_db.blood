@@ -133,7 +133,7 @@ pub fn sdb_init_database_ex(
     flags: u32,
     path_va: u64,
     image_type: u16,
-) -> u64 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     let pdb = if (flags & HID_NO_DATABASE) != 0u32 {
         pdb_empty()
     } else if path_va == 0u64 {
@@ -203,7 +203,7 @@ pub fn sdb_open_local_database(
     mut st: ApphelpExtState,
     hsdb: u64,
     path_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     if hsdb == 0u64 {
         set_last_err(ERR_INVALID_PARAMETER)
         return 0u32
@@ -272,7 +272,7 @@ pub fn sdb_resolve_database(
     db_type_out: u64,
     path_out: u64,
     cch_size: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     if path_out == 0u64
         || cch_size == 0u32
         || guid_va == 0u64
@@ -319,7 +319,7 @@ pub fn sdb_open_db_from_guid_inner(
     mut st: ApphelpExtState,
     g: port_bytes.Guid,
     image_type: u16,
-) -> Option<OpenedDbPair> needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> Option<OpenedDbPair> needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     let hsdb = sdb_init_database_ex(mut st, HID_NO_DATABASE, 0u64, image_type)
     if hsdb == 0u64 { return .None }
     let .Some(res) = sdb_resolve_database_inner(g, true) else {
@@ -350,7 +350,7 @@ pub fn sdb_open_db_from_guid(
     image_type: u16,
     phsdb_va: u64,
     ppdb_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     if guid_va == 0u64
         || phsdb_va == 0u64
         || ppdb_va == 0u64
@@ -408,7 +408,7 @@ pub fn sdb_get_nth_user_sdb(
     is_layer: i32,
     index_inout: u64,
     guid_out: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     if hsdb == 0u64
         || index_inout == 0u64
         || guid_out == 0u64
@@ -479,7 +479,7 @@ pub fn sdb_add_layer_tag_ref_to_query(
     hsdb: u64,
     query_result_va: u64,
     layer_name_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     if hsdb == 0u64
         || query_result_va == 0u64
         || !guest_ok(query_result_va, SDBQUERYRESULT_SIZE, false)
@@ -571,7 +571,7 @@ pub fn build_compat_env_from_qr(
     env_out: u64,
     cch_env: u32,
     shim_count_out: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     let layers = std.bytes.Bytes.new()
     if (flags & 1u32) == 0u32 { layers.push_byte('!') }
     if (flags & 2u32) != 0u32 { layers.push_byte('#') }
@@ -623,7 +623,7 @@ pub fn sdb_build_compat_env_variables(
     env_out: u64,
     cch_env: u32,
     shim_count_out: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     if env_out != 0u64 && cch_env > 0u32 {
         if !guest_ok(env_out, 2u64, true) { return 0u32 }
         let _ = guest_wr_u16(env_out, 0u16)
@@ -645,7 +645,7 @@ pub fn sdb_get_dll_path(
     tr_shim_ref: u32,
     dll_path_out: u64,
     cch_dll_path: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     if hsdb == 0u64 || tr_shim_ref == TAGID_NULL || dll_path_out == 0u64 || cch_dll_path == 0u32 {
         return 0u32
     }
@@ -673,7 +673,7 @@ priv fn query_upgrade_tag(
     query_result_va: u64,
     result_out: u64,
     upgrade_tag: u16,
-) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     if result_out == 0u64 || !guest_ok(result_out, 4u64, true) { return 0u32 }
     let _ = guest_wr_u32(result_out, 0u32)
     if hsdb == 0u64 || query_result_va == 0u64 || !guest_ok(query_result_va, SDBQUERYRESULT_SIZE, false) {
@@ -696,7 +696,7 @@ pub fn sdb_query_block_upgrade(
     hsdb: u64,
     query_result_va: u64,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     query_upgrade_tag(st, hsdb, query_result_va, out_va, TAG_BLOCK_UPGRADE)
 }
 
@@ -705,7 +705,7 @@ pub fn sdb_query_reinstall_upgrade(
     hsdb: u64,
     query_result_va: u64,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     query_upgrade_tag(st, hsdb, query_result_va, out_va, TAG_REINSTALL_UPGRADE)
 }
 
@@ -716,7 +716,7 @@ pub fn sdb_query_context(
     tag: u16,
     guids_out: u64,
     count_inout: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     if hsdb == 0u64
         || query_result_va == 0u64
         || count_inout == 0u64

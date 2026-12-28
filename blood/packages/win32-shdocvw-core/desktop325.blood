@@ -43,7 +43,7 @@ priv fn desktop_handle_for_hwnd(state: ShdocvwCoreState, hwnd: u64) -> Option<u6
 priv fn validate_idesktray_all(
     state: ShdocvwCoreState,
     pdt: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if pdt == 0u64 { return ERROR_INVALID_PARAMETER }
     for slot in 0u64..IDESKTRAY_SLOT_COUNT {
         if !accessible(pdt, 8u64, false) { return ERROR_NOACCESS }
@@ -54,19 +54,19 @@ priv fn validate_idesktray_all(
     ERROR_SUCCESS
 }
 
-priv fn tray_add_ref(mut state: ShdocvwCoreState, pdt: u64) -> bool needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+priv fn tray_add_ref(mut state: ShdocvwCoreState, pdt: u64) -> bool needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     com_call_slot(mut state, pdt, 1u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64).is_some()
 }
 
-priv fn tray_release(mut state: ShdocvwCoreState, pdt: u64) needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+priv fn tray_release(mut state: ShdocvwCoreState, pdt: u64) needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     com_call_release(mut state, pdt)
 }
 
-priv fn tray_appbar_get_state(mut state: ShdocvwCoreState, pdt: u64) needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+priv fn tray_appbar_get_state(mut state: ShdocvwCoreState, pdt: u64) needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     let _ = com_call_slot(mut state, pdt, 3u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
 }
 
-priv fn tray_get_tray_window(mut state: ShdocvwCoreState, pdt: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+priv fn tray_get_tray_window(mut state: ShdocvwCoreState, pdt: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     let out_va = internal_alloc(mut state, 8u64, true)
     if out_va == 0u64 { return .None }
     let res = com_call_slot(mut state, pdt, 4u64, out_va, 0u64, 0u64, 0u64, 0u64, 0u64)
@@ -76,14 +76,14 @@ priv fn tray_get_tray_window(mut state: ShdocvwCoreState, pdt: u64) -> Option<u6
     if to_i32(v) < 0i32 { .None } else { .Some(hwnd) }
 }
 
-priv fn tray_set_desktop_window(mut state: ShdocvwCoreState, pdt: u64, hwnd: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+priv fn tray_set_desktop_window(mut state: ShdocvwCoreState, pdt: u64, hwnd: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     match com_call_slot(mut state, pdt, 5u64, hwnd, 0u64, 0u64, 0u64, 0u64, 0u64) {
         .Some(v) => to_i32(v)
         .None => E_POINTER
     }
 }
 
-priv fn tray_set_var(mut state: ShdocvwCoreState, pdt: u64, var: i32, val: u32) needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+priv fn tray_set_var(mut state: ShdocvwCoreState, pdt: u64, var: i32, val: u32) needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     let _ = com_call_slot(mut state, pdt, 6u64, var.cast_unsigned().to_u64(), val.to_u64(), 0u64, 0u64, 0u64, 0u64)
 }
 
@@ -108,7 +108,7 @@ priv fn finalize_desktop(
     mut state: ShdocvwCoreState,
     handle: u64,
     rollback_tray_desktop: bool,
-) needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     let .Some(d) = state.desktops.remove(handle) else { return }
     d.phase = .Closed
     d.destroying = true
@@ -143,7 +143,7 @@ priv fn finalize_desktop(
 /// Tear down any desktop instances owned by the exiting thread (called from thread exit).
 pub fn clear_thread_desktops(
     mut state: ShdocvwCoreState,
-) needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if state.destroyed { return }
     let tid = current_tid()
     let _ = state.exiting_threads.insert(tid)
@@ -162,7 +162,7 @@ priv fn desktop_wnd_proc(
     msg: u32,
     wp: u64,
     lp: u64,
-) -> i64 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> i64 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     match msg {
         0x0081u32 => desktop_on_nccreate(mut state, hwnd, msg, wp, lp)
         0x0001u32 => desktop_on_create(mut state, hwnd)
@@ -188,7 +188,7 @@ priv fn desktop_on_nccreate(
     msg: u32,
     wp: u64,
     lp: u64,
-) -> i64 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> i64 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if hwnd == 0u64 || lp == 0u64 { return 0i64 }
     if desktop_handle_for_hwnd(state, hwnd).is_some() { return 0i64 }
     if !accessible(lp, 8u64, false) { return 0i64 }
@@ -212,7 +212,7 @@ priv fn desktop_on_nccreate(
 priv fn desktop_on_create(
     mut state: ShdocvwCoreState,
     hwnd: u64,
-) -> i64 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> i64 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     let .Some(token) = desktop_handle_for_hwnd(state, hwnd) else { return -1i64 }
     let tid = current_tid()
     let .Some(d) = state.desktops.remove(token) else { return -1i64 }
@@ -289,7 +289,7 @@ priv fn desktop_on_erasebkgnd(
     msg: u32,
     wp: u64,
     lp: u64,
-) -> i64 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> i64 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if desktop_handle_for_hwnd(state, hwnd) is .Some(token) {
         let tray_ptr: u64 = 0u64
         if state.desktops.get_view(token) is .Some(d) {
@@ -321,7 +321,7 @@ priv fn desktop_on_endsession(
     mut state: ShdocvwCoreState,
     hwnd: u64,
     wp: u64,
-) -> i64 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> i64 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if wp == 0u64 { return 0i64 }
     let .Some(token) = desktop_handle_for_hwnd(state, hwnd) else { return 0i64 }
     let .Some(d) = state.desktops.remove(token) else { return 0i64 }
@@ -408,7 +408,7 @@ priv fn friendly_set_foreground_window(hwnd: u64) needs { ShdocvwCoreHost } {
 priv fn fn_sh_create_desktop(
     mut state: ShdocvwCoreState,
     pdt: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     let tid = current_tid()
     if state.exiting_threads.contains(tid) {
         set_last_error(ERROR_ACCESS_DENIED)
@@ -485,7 +485,7 @@ priv fn fn_sh_create_desktop(
 priv fn fn_sh_desktop_message_loop(
     mut state: ShdocvwCoreState,
     h_desktop: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if h_desktop == 0u64 || h_desktop == std.u64.MAX {
         set_last_error(ERROR_INVALID_HANDLE)
         return WIN_FALSE

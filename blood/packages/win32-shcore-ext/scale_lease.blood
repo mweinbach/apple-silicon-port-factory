@@ -12,7 +12,8 @@
 namespace win32_shcore_ext
 
 priv fn shc_com_add_ref_unlocked(obj: u64) -> bool needs {
-    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease,
+    win32_rt_base.GuestIo
 } {
     if obj == 0u64 { return false }
     shc_com_call_raw_unlocked(obj, 1u64, []).is_some()
@@ -20,7 +21,7 @@ priv fn shc_com_add_ref_unlocked(obj: u64) -> bool needs {
 
 priv fn shc_dispatch_dev_scales_unlocked(
     items: [PendingDevScale],
-) needs { port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease } {
+) needs { port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease, win32_rt_base.GuestIo } {
     for it in items {
         let .Some(st) = ShcoreExtStateLease.take() else { return }
         let cur_gen = if it.device == 0i32 { st.dev_gen_0 } else { st.dev_gen_1 }
@@ -59,7 +60,7 @@ priv fn shc_dispatch_dev_scales_unlocked(
 
 priv fn shc_scaling_window_destroyed_unlocked(
     hwnd: u64,
-) needs { port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease } {
+) needs { port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease, win32_rt_base.GuestIo } {
     let .Some(st) = ShcoreExtStateLease.take() else { return }
     let removed = st.scaling_cache.remove(hwnd)
     ShcoreExtStateLease.put(move st)
@@ -73,7 +74,7 @@ priv fn shc_refresh_scaling_entry_unlocked(
     hwnd: u64,
     set_design: bool,
     new_design: u32,
-) needs { port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease } {
+) needs { port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease, win32_rt_base.GuestIo } {
     if hwnd != 0u64 && !s54_win_exists(hwnd) {
         shc_scaling_window_destroyed_unlocked(hwnd)
         return
@@ -126,7 +127,7 @@ priv fn shc_refresh_scaling_entry_unlocked(
 priv fn shc_revoke_dev_sink_raw_unlocked(
     device: i32,
     cookie: u32,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease, win32_rt_base.GuestIo } {
     if (device != 0i32 && device != 1i32) || (cookie & SINK_COOKIE_HIGH_BIT) == 0u32 {
         return .Some(E_INVALIDARG)
     }
@@ -150,7 +151,8 @@ priv fn shc_revoke_dev_sink_raw_unlocked(
 }
 
 priv fn shc_register_dev_sink_unlocked(a: Win64Args) -> ShcoreExtUnlockedResult needs {
-    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease,
+    win32_rt_base.GuestIo
 } {
     let device = a.i32(0u64)
     let sink = a.arg(1u64)
@@ -211,7 +213,8 @@ priv fn shc_register_dev_sink_unlocked(a: Win64Args) -> ShcoreExtUnlockedResult 
 }
 
 priv fn shc_revoke_scale_notifs_unlocked(a: Win64Args) -> ShcoreExtUnlockedResult needs {
-    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease,
+    win32_rt_base.GuestIo
 } {
     let device = a.i32(0u64)
     let cookie = a.u32(1u64)
@@ -228,7 +231,8 @@ priv fn shc_revoke_scale_notifs_unlocked(a: Win64Args) -> ShcoreExtUnlockedResul
 }
 
 priv fn shc_set_design_scale_unlocked(a: Win64Args) -> ShcoreExtUnlockedResult needs {
-    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease,
+    win32_rt_base.GuestIo
 } {
     let scale = a.u32(1u64)
     let .Some(st) = ShcoreExtStateLease.take() else { return .StateUnavailable }
@@ -254,7 +258,8 @@ priv fn shc_set_design_scale_unlocked(a: Win64Args) -> ShcoreExtUnlockedResult n
 }
 
 priv fn shc_update_scaling_cache_unlocked() -> ShcoreExtUnlockedResult needs {
-    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease,
+    win32_rt_base.GuestIo
 } {
     let dev_scale = get_scale_factor_for_device_val()
     let .Some(st) = ShcoreExtStateLease.take() else { return .StateUnavailable }
@@ -277,7 +282,8 @@ priv fn shc_update_scaling_cache_unlocked() -> ShcoreExtUnlockedResult needs {
 }
 
 priv fn shc_register_win_sink_unlocked(a: Win64Args) -> ShcoreExtUnlockedResult needs {
-    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease,
+    win32_rt_base.GuestIo
 } {
     let hwnd = a.arg(0u64)
     let sink = a.arg(1u64)
@@ -312,7 +318,8 @@ priv fn shc_register_win_sink_unlocked(a: Win64Args) -> ShcoreExtUnlockedResult 
 }
 
 priv fn shc_revoke_win_notifs_unlocked(a: Win64Args) -> ShcoreExtUnlockedResult needs {
-    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease,
+    win32_rt_base.GuestIo
 } {
     let hwnd = a.arg(0u64)
     let cookie = a.u32(1u64)

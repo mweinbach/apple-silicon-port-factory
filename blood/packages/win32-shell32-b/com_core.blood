@@ -30,7 +30,7 @@ priv fn create_shell_instance(
     iid: Guid,
     outer_va: u64,
     out_va: u64,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     if create_folder_instance(mut state, clsid, iid, outer_va, out_va) is .Some(hr) {
         return .Some(hr)
     }
@@ -45,13 +45,14 @@ priv fn create_shell_instance(
 
 /// `shell32.dll!SHIsBadInterfacePtr` (`@84`).
 pub fn sh_is_bad_interface_ptr(obj_va: u64, bytes: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     if !readable(obj_va, 8u64) { return WIN32_TRUE }
-    let table = port_guest_mem.GuestMemSys.rd_u64(obj_va)
+    let table = gio_rd_u64(obj_va)
     let span = std.num.max(bytes, 24u64)
     if !readable(table, span) { return WIN32_TRUE }
-    let release = port_guest_mem.GuestMemSys.rd_u64(table + 16u64)
+    let release = gio_rd_u64(table + 16u64)
     if release == 0u64 { return WIN32_TRUE }
     if is_com_vtable_va(release) { return WIN32_FALSE }
     if Shell32BHost.is_bad_code_ptr(release) { WIN32_TRUE } else { WIN32_FALSE }
@@ -65,7 +66,7 @@ pub fn sh_co_create_instance(
     outer_va: u64,
     iid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     wr_null_out(out_va)
     let parsed_va: u64 = 0u64
@@ -106,15 +107,15 @@ pub fn sh_co_create_instance(
 // `IClassFactory` (`IDefClFImpl`)
 // ---------------------------------------------------------------------------
 
-priv fn adjust_dll_refs(count_va: u64, delta: u32) needs { port_guest_mem.GuestMemSys } {
+priv fn adjust_dll_refs(count_va: u64, delta: u32) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if count_va == 0u64 || !is_valid_span(count_va, 4u64) { return }
     if (count_va & 3u64) == 0u64 {
         let op = port_guest_mem.RmwOp.Add.to_u32()
         let ord = port_guest_mem.Ordering.SeqCst.to_u32()
         let _ = port_guest_mem.GuestMemSys.atomic_rmw_u32(count_va, op, delta, ord)
     } else {
-        let cur = port_guest_mem.GuestMemSys.rd_u32(count_va)
-        port_guest_mem.GuestMemSys.wr_u32(count_va, wrap_add_u32(cur, delta))
+        let cur = gio_rd_u32(count_va)
+        gio_wr_u32(count_va, wrap_add_u32(cur, delta))
     }
 }
 
@@ -126,7 +127,7 @@ priv fn new_factory(
     has_iface: bool,
     iface: Guid,
     dll_refs_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !ensure_vtables(mut state) { return 0u64 }
     let obj_va = heap_alloc_raw(mut state, 8u64, false)
     if obj_va == 0u64 { return 0u64 }
@@ -154,7 +155,7 @@ priv fn factory_qi(
     this_va: u64,
     iid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     wr_null_out(out_va)
     let .Some(iid) = rd_guid(iid_va) else { return E_POINTER }
@@ -181,7 +182,8 @@ priv fn factory_add_ref(mut state: Shell32BState, this_va: u64) -> u32 {
 }
 
 priv fn factory_release(mut state: Shell32BState, this_va: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let .Some(id) = state.factory_by_va.lookup(this_va) else { return 0u32 }
     let .Some(e) = state.factories.remove(id) else { return 0u32 }
@@ -204,7 +206,7 @@ priv fn factory_create(
     outer_va: u64,
     iid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     wr_null_out(out_va)
     let .Some(req) = rd_guid(iid_va) else { return E_POINTER }
@@ -261,7 +263,7 @@ pub fn sh_create_def_class_object(
     callback_va: u64,
     dll_refs_va: u64,
     instance_iid_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     let .Some(iid) = rd_guid(iid_va) else { return E_NOINTERFACE }
     if iid != IID_ICLASS_FACTORY { return E_NOINTERFACE }
     if out_va == 0u64 { return E_POINTER }
@@ -285,7 +287,7 @@ pub fn dll_get_class_object(
     clsid_va: u64,
     iid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     wr_null_out(out_va)
     let .Some(class) = rd_guid(clsid_va) else { return E_INVALIDARG }
@@ -306,7 +308,7 @@ pub fn dll_get_class_object(
 pub fn sh_create_query_cancel_auto_play_moniker(
     mut state: Shell32BState,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     let scratch = heap_alloc_raw(mut state, 16u64, false)
     if scratch == 0u64 { return E_OUTOFMEMORY }
@@ -324,7 +326,7 @@ pub fn cidl_data_create_from_id_array(
     count: u32,
     children_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     wr_null_out(out_va)
     let iid_va = heap_alloc_raw(mut state, 16u64, false)
@@ -341,7 +343,7 @@ pub fn il_get_display_name(
     mut state: Shell32BState,
     pidl_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     il_get_display_name_ex(mut state, 0u64, pidl_va, out_va, 0u32)
 }
 
@@ -352,7 +354,7 @@ pub fn il_get_display_name_ex(
     pidl_va: u64,
     out_va: u64,
     kind: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     if pidl_va == 0u64 || out_va == 0u64 || !readable(pidl_va, 2u64) { return WIN32_FALSE }
     let flags: u64 = match kind {
         1u32 => 0u64
@@ -361,7 +363,7 @@ pub fn il_get_display_name_ex(
     }
     let item_va = pidl_va
     let owned_parent: u64 = 0u64
-    if kind != 0u32 && port_guest_mem.GuestMemSys.rd_u16(pidl_va) != 0u16 {
+    if kind != 0u32 && gio_rd_u16(pidl_va) != 0u16 {
         let scratch = heap_alloc_raw(mut state, 32u64, true)
         if scratch == 0u64 { return WIN32_FALSE }
         let _ = wr_guid(scratch, IID_FOLDER)
@@ -390,8 +392,8 @@ pub fn il_get_display_name_ex(
                     .Ok(u) => {
                         let n = std.num.min(u.len(), 259u64)
                         if writable(out_va, (n + 1u64) * 2u64) {
-                            for i in 0u64..n { port_guest_mem.GuestMemSys.wr_u16(out_va + i * 2u64, u[i]) }
-                            port_guest_mem.GuestMemSys.wr_u16(out_va + n * 2u64, 0u16)
+                            for i in 0u64..n { gio_wr_u16(out_va + i * 2u64, u[i]) }
+                            gio_wr_u16(out_va + n * 2u64, 0u16)
                             true
                         } else {
                             false
@@ -420,7 +422,7 @@ pub fn sh_is_expandable_folder_helper(
     mut state: Shell32BState,
     folder_va: u64,
     child_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     if folder_va == 0u64 || child_va == 0u64 { return E_INVALIDARG }
     let .Ok(info) = child_ui_object(mut state, folder_va, child_va, IID_QUERY_INFO) else {
         return S_FALSE
@@ -443,7 +445,7 @@ pub fn child_ui_object(
     folder_va: u64,
     child_va: u64,
     iid: Guid,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     let scratch = heap_alloc_raw(mut state, 32u64, true)
     if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
     let _ = wr_u64(scratch, child_va)
@@ -467,7 +469,7 @@ pub fn sh_get_real_idl(
     folder_va: u64,
     simple_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     wr_null_out(out_va)
     if folder_va == 0u64 || simple_va == 0u64 { return E_INVALIDARG }
@@ -575,7 +577,8 @@ priv fn file_names(item: [u8]) -> Option<FileNames> {
 }
 
 priv fn fill_find_data(item: [u8], dest_va: u64, wide: bool) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(names) = file_names(item) else { return E_INVALIDARG }
     let data = zero_vec(592u64)
@@ -640,7 +643,7 @@ priv fn get_data_from_id_list(
     dest_va: u64,
     len: i32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     let required: i32 = match format {
         1i32 => if wide { 592i32 } else { 320i32 }
         3i32 => 20i32
@@ -662,14 +665,16 @@ priv fn get_data_from_id_list(
 
 /// `shell32.dll!SHGetDataFromIDListA`.
 pub fn sh_get_data_from_id_list_a(folder_va: u64, pidl_va: u64, format: i32, dest_va: u64, len: i32) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     get_data_from_id_list(folder_va, pidl_va, format, dest_va, len, false)
 }
 
 /// `shell32.dll!SHGetDataFromIDListW`.
 pub fn sh_get_data_from_id_list_w(folder_va: u64, pidl_va: u64, format: i32, dest_va: u64, len: i32) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     get_data_from_id_list(folder_va, pidl_va, format, dest_va, len, true)
 }
@@ -683,7 +688,7 @@ priv fn sh_bind_impl(
     out_va: u64,
     parent: bool,
     last_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     if last_va != 0u64 { let _ = wr_u64(last_va, 0u64) }
     wr_null_out(out_va)
     if out_va == 0u64 || (parent && pidl_va == 0u64) { return E_INVALIDARG }
@@ -755,7 +760,7 @@ pub fn sh_bind_to_parent(
     iid_va: u64,
     out_va: u64,
     last_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     sh_bind_to_folder_id_list_parent(mut state, 0u64, pidl_va, iid_va, out_va, last_va)
 }
 
@@ -767,7 +772,7 @@ pub fn sh_bind_to_folder_id_list_parent(
     iid_va: u64,
     out_va: u64,
     last_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     sh_bind_impl(mut state, root_va, pidl_va, 0u64, iid_va, out_va, true, last_va)
 }
 
@@ -779,7 +784,7 @@ pub fn sh_bind_to_object(
     ctx_va: u64,
     iid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     sh_bind_impl(mut state, folder_va, pidl_va, ctx_va, iid_va, out_va, false, 0u64)
 }
 
@@ -790,7 +795,7 @@ pub fn create_folder_instance(
     iid: Guid,
     outer_va: u64,
     out_va: u64,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     if !is_folder_class(clsid) { return .None }
     if out_va == 0u64 { return .Some(E_POINTER) }
     wr_null_out(out_va)
@@ -807,7 +812,8 @@ pub fn create_folder_instance(
 
 /// `shell32.dll!SHGetDesktopFolder`.
 pub fn sh_get_desktop_folder(mut state: Shell32BState, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if out_va == 0u64 { return E_INVALIDARG }
     let d = desktop_folder(mut state)
@@ -845,7 +851,8 @@ priv fn new_drop_source(mut state: Shell32BState) -> u64 needs { port_guest_mem.
 }
 
 priv fn drop_source_qi(mut state: Shell32BState, this_va: u64, iid_va: u64, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     if out_va == 0u64 { return E_POINTER }
     wr_null_out(out_va)
@@ -935,7 +942,8 @@ priv fn new_enumerator(mut state: Shell32BState, move items: Vec<Vec<u8>>, pos: 
 }
 
 priv fn enum_qi(mut state: Shell32BState, this_va: u64, iid_va: u64, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     if out_va == 0u64 { return E_POINTER }
     wr_null_out(out_va)
@@ -983,7 +991,7 @@ priv fn enum_next(
     count: u32,
     out_va: u64,
     fetched_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     if fetched_va != 0u64 { let _ = wr_u32(fetched_va, 0u32) }
     if count == 0u32 { return S_OK }
     if out_va == 0u64 { return E_POINTER }
@@ -1038,7 +1046,8 @@ priv fn enum_reset(mut state: Shell32BState, this_va: u64) -> i32 {
 }
 
 priv fn enum_clone(mut state: Shell32BState, this_va: u64, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if out_va == 0u64 { return E_POINTER }
     let .Some(id) = state.enum_by_va.lookup(this_va) else { return E_INVALIDARG }
@@ -1055,7 +1064,8 @@ priv fn enum_clone(mut state: Shell32BState, this_va: u64, out_va: u64) -> i32 n
 }
 
 priv fn folder_enumerate_items(mut state: Shell32BState, root: [u8], flags: u32) -> Result<Vec<Vec<u8>>, i32> needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     let items: Vec<Vec<u8>> = Vec.new()
     if is_computer(root) {
@@ -1119,7 +1129,7 @@ priv fn folder_enumerate(
     _owner: u64,
     flags: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     wr_null_out(out_va)
     let .Some(id) = folder_primary(state, this_va) else { return E_INVALIDARG }

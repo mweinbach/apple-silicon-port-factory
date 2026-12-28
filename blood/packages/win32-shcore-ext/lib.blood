@@ -234,7 +234,7 @@ pub fn Win64Args.try_arg(a: Win64Args, index: u64) -> Option<u64> needs { port_g
             let .Some(off) = checked_add64(WIN64_STACK_ARG_OFFSET, slot) else { return .None }
             let .Some(va) = checked_add64(a.rsp, off) else { return .None }
             if !is_valid_guest_span(va, 8u64) { return .None }
-            .Some(rd_u64(va))
+            .Some(port_guest_mem.GuestMemSys.rd_u64(va))
         }
     }
 }
@@ -884,7 +884,7 @@ pub fn free_co_task(mut st: ShcoreExtState, ptr: u64) needs { port_guest_mem.Gue
     state_heap_free(mut st, ptr)
 }
 
-pub fn co_dup_w_units(mut st: ShcoreExtState, units: [u16]) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+pub fn co_dup_w_units(mut st: ShcoreExtState, units: [u16]) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let .Some(plus) = checked_add64(units.len(), 1u64) else { return 0u64 }
     let .Some(bytes) = checked_mul64(plus, 2u64) else { return 0u64 }
     let dst = alloc_co_task(mut st, bytes)
@@ -901,7 +901,7 @@ pub fn internal_com_token(st: ShcoreExtState, slot: u32) -> u64 {
     st.dispatch_base + (COM_VTABLE_BASE_INDEX + slot.to_u64()) * st.dispatch_stride
 }
 
-priv fn write_vtable(mut st: ShcoreExtState, base_slot: u32, count: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn write_vtable(mut st: ShcoreExtState, base_slot: u32, count: u32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let va = state_heap_alloc(mut st, count.to_u64() * 8u64, false)
     if va == 0u64 { return 0u64 }
     for i in 0u32..count {
@@ -910,7 +910,7 @@ priv fn write_vtable(mut st: ShcoreExtState, base_slot: u32, count: u32) -> u64 
     va
 }
 
-pub fn ensure_com_vtables(mut st: ShcoreExtState) -> bool needs { port_guest_mem.GuestMemSys } {
+pub fn ensure_com_vtables(mut st: ShcoreExtState) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if st.vtables.initialized { return true }
     if st.destroyed { return false }
     let v = ComVtables {
@@ -958,14 +958,14 @@ pub fn ensure_com_vtables(mut st: ShcoreExtState) -> bool needs { port_guest_mem
     true
 }
 
-pub fn alloc_com_obj(mut st: ShcoreExtState, vt0: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn alloc_com_obj(mut st: ShcoreExtState, vt0: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let va = state_heap_alloc(mut st, 8u64, true)
     if va == 0u64 { return 0u64 }
     wr_u64(va, vt0)
     va
 }
 
-pub fn alloc_com_obj2(mut st: ShcoreExtState, vt0: u64, vt1: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn alloc_com_obj2(mut st: ShcoreExtState, vt0: u64, vt1: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let va = state_heap_alloc(mut st, 16u64, true)
     if va == 0u64 { return 0u64 }
     wr_u64(va, vt0)
@@ -973,7 +973,7 @@ pub fn alloc_com_obj2(mut st: ShcoreExtState, vt0: u64, vt1: u64) -> u64 needs {
     va
 }
 
-pub fn alloc_com_obj3(mut st: ShcoreExtState, vt0: u64, vt1: u64, vt2: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn alloc_com_obj3(mut st: ShcoreExtState, vt0: u64, vt1: u64, vt2: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let va = state_heap_alloc(mut st, 24u64, true)
     if va == 0u64 { return 0u64 }
     wr_u64(va, vt0)
@@ -982,7 +982,7 @@ pub fn alloc_com_obj3(mut st: ShcoreExtState, vt0: u64, vt1: u64, vt2: u64) -> u
     va
 }
 
-pub fn alloc_com_obj4(mut st: ShcoreExtState, vt0: u64, vt1: u64, vt2: u64, vt3: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn alloc_com_obj4(mut st: ShcoreExtState, vt0: u64, vt1: u64, vt2: u64, vt3: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let va = state_heap_alloc(mut st, 32u64, true)
     if va == 0u64 { return 0u64 }
     wr_u64(va, vt0)

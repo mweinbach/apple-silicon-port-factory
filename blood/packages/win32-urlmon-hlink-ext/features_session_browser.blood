@@ -118,7 +118,7 @@ priv fn feature_policy(
     url_va: u64,
     manager_va: u64,
     zone_elev: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if manager_va == 0u64 || url_va == 0u64 {
         return urlmon_is_feature_enabled(mut st, feature, flags)
     }
@@ -153,7 +153,7 @@ pub fn urlmon_is_feature_enabled_for_url(
     flags: u32,
     url_va: u64,
     manager_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     feature_policy(mut st, feature, flags, url_va, manager_va, false)
 }
 
@@ -162,7 +162,7 @@ pub fn urlmon_is_feature_zone_elevation_enabled(
     to_va: u64,
     manager_va: u64,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     feature_policy(mut st, FEATURE_ZONE_ELEVATION, flags, to_va, manager_va, true)
 }
 
@@ -245,7 +245,7 @@ pub fn urlmon_map_emulation_to_ua(
     mut st: UrlmonHlinkState,
     mode_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     write_null_out(out_va)
     let ua: str = if get_custom_ua(st) is .Some(v) {
@@ -274,7 +274,7 @@ pub fn urlmon_get_session_option(
     buf_va: u64,
     buf_len: u32,
     out_len_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if out_len_va == 0u64 { return E_INVALIDARG }
     if option == URLMON_OPTION_USERAGENT {
         let ua = build_user_agent(st, 0u32)
@@ -301,7 +301,7 @@ pub fn urlmon_set_session_option(
     option: u32,
     buf_va: u64,
     buf_len: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if option == URLMON_OPTION_USERAGENT {
         if buf_va == 0u64 || buf_len == 0u32 { return E_INVALIDARG }
         let count = buf_len.to_u64()
@@ -362,7 +362,7 @@ pub fn urlmon_get_browser_profile(mut st: UrlmonHlinkState, arg: u32) -> u64 nee
     ret_u32(low_u32(browser_dispatch(mut st, 446u16, 16u8, ret_i32(E_NOTIMPL), args)))
 }
 
-priv fn read_hit_time(info_va: u64, off: u64) -> Option<Option<u64>> needs { port_guest_mem.GuestMemSys } {
+priv fn read_hit_time(info_va: u64, off: u64) -> Option<Option<u64>> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = info_va + off
     let y = rd_u16(p)
     let mo = rd_u16(p + 2u64)
@@ -380,7 +380,7 @@ priv fn read_hit_time(info_va: u64, off: u64) -> Option<Option<u64>> needs { por
     }
 }
 
-pub fn urlmon_write_hit_logging(info_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn urlmon_write_hit_logging(info_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if info_va == 0u64 || rd_u32(info_va) != HIT_LOGGING_INFO_SIZE {
         set_last_error(ERROR_INVALID_PARAMETER)
         return WIN32_FALSE
@@ -424,7 +424,7 @@ pub fn urlmon_get_iuri_priv(
     mut st: UrlmonHlinkState,
     uri_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     write_null_out(out_va)
     if uri_va == 0u64 { return E_INVALIDARG }

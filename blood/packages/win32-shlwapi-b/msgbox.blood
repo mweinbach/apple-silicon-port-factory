@@ -24,7 +24,7 @@ priv const SUPPRESS_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Ex
 priv const LEGACY_SUPPRESS_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\DontShowMeThisDialogAgain"
 priv const TASK_CFG_SIZE: u64 = 160u64
 
-priv fn mb_read_text(ptr: u64, wide: bool, limit: u64) -> (Option<str>, u32) needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+priv fn mb_read_text(ptr: u64, wide: bool, limit: u64) -> (Option<str>, u32) needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     if ptr <= 0xFFFFu64 { return (.None, ERR_INVALID_PARAMETER) }
     if wide {
         let .Some(units) = checked_wide_units(ptr, limit) else { return (.None, ERR_NOACCESS) }
@@ -41,7 +41,7 @@ priv fn mb_load_resource(
     mut state: ShlwapiBState,
     inst: u64,
     id: u32,
-) -> (Option<str>, u32) needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+) -> (Option<str>, u32) needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     let slot = internal_heap_alloc(mut state, 8u64, true)
     if slot == 0u64 { return (.None, ERR_NOT_ENOUGH_MEMORY) }
     let len = to_i32(ShlwapiBHost.call_user(.LoadStringW, inst, id.to_u64(), slot, 0u64, 0u64, 0u64))
@@ -58,7 +58,7 @@ priv fn mb_read_caption(
     owner: u64,
     ptr: u64,
     wide: bool,
-) -> (Option<str>, u32) needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+) -> (Option<str>, u32) needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     if ptr >= 1u64 && ptr <= 0xFFFFu64 {
         return mb_load_resource(mut state, inst, ptr.to_u32())
     }
@@ -240,7 +240,7 @@ priv fn mb_render_spec(
     prec_val: u64,
     has_prec: bool,
     val: u64,
-) -> (Option<str>, u32) needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+) -> (Option<str>, u32) needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     if sp.verb == 's' {
         let text = if val == 0u64 {
             "(null)"
@@ -361,7 +361,7 @@ priv fn mb_format_text(
     a: Win64Args,
     base_slot: u64,
     available: u64,
-) -> (Option<str>, u32) needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+) -> (Option<str>, u32) needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     let logical: Vec<u64> = []
     for _ in 0u64..(MB_MAX_INSERTS + 2u64) { logical.push(0u64) }
     let last: u64 = 0u64
@@ -492,7 +492,7 @@ priv fn fn_shell_message_box(
     mut state: ShlwapiBState,
     a: Win64Args,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     let inst = a.rcx
     let owner = a.rdx
     let text_ptr = a.r8
@@ -547,7 +547,7 @@ priv fn fn_shell_message_box(
     }
 }
 
-priv fn mb_suppression_id(ptr: u64, wide: bool) -> (Option<Vec<u16>>, u32) needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+priv fn mb_suppression_id(ptr: u64, wide: bool) -> (Option<Vec<u16>>, u32) needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     let lim = if wide { MB_MAX_REG_VAL } else { MB_MAX_REG_VAL * 3u64 }
     let (opt, err) = mb_read_text(ptr, wide, lim)
     let .Some(s) = opt else { return (.None, err) }
@@ -558,7 +558,7 @@ priv fn mb_suppression_id(ptr: u64, wide: bool) -> (Option<Vec<u16>>, u32) needs
     (.Some(move units), ERR_SUCCESS)
 }
 
-priv fn mb_is_suppressed(mut state: ShlwapiBState, id_z: [u16]) -> bool needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+priv fn mb_is_suppressed(mut state: ShlwapiBState, id_z: [u16]) -> bool needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     let leg_va = alloc_scratch_w_str(mut state, LEGACY_SUPPRESS_KEY)
     let mod_va = alloc_scratch_w_str(mut state, SUPPRESS_KEY)
     let id_va = alloc_scratch_w(mut state, id_z)
@@ -570,7 +570,7 @@ priv fn mb_is_suppressed(mut state: ShlwapiBState, id_z: [u16]) -> bool needs { 
     to_i32(cur) == WIN_FALSE
 }
 
-priv fn mb_set_suppressed(mut state: ShlwapiBState, id_z: [u16]) needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+priv fn mb_set_suppressed(mut state: ShlwapiBState, id_z: [u16]) needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     let mod_va = alloc_scratch_w_str(mut state, SUPPRESS_KEY)
     let id_va = alloc_scratch_w(mut state, id_z)
     let zero_va = internal_heap_alloc(mut state, 4u64, true)
@@ -591,7 +591,7 @@ priv fn fn_sh_message_box_check(
     fallback: i32,
     name_ptr: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     let (id_opt, ierr) = mb_suppression_id(name_ptr, wide)
     let .Some(id_z) = id_opt else {
         set_last_error(ierr)
@@ -687,7 +687,7 @@ priv fn fn_sh_message_box_check(
 priv fn fn_sh_restricted_message_box(
     mut state: ShlwapiBState,
     owner: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     let prior = get_last_error()
     let dll_va = alloc_scratch_w_str(mut state, SHLWAPI_DLL)
     let inst = if dll_va == 0u64 { 0u64 } else { ShlwapiBHost.call_kernel(.GetModuleHandleW, dll_va, 0u64, 0u64, 0u64, 0u64, 0u64) }
@@ -736,7 +736,7 @@ priv fn vt_modal_dlg_proc(
     msg: u32,
     wp: u64,
     lp: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     if hwnd == 0u64 || ShlwapiBHost.call_user(.CanInvokeGuestHooks, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == 0u64 {
         return 0u64
     }
@@ -807,7 +807,7 @@ priv fn fn_sh_dialog_box(
     owner: u64,
     callback: u64,
     ctx: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     let neg1 = 0xFFFF_FFFF_FFFF_FFFFu64
     if ShlwapiBHost.call_user(.CanInvokeGuestHooks, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == 0u64 {
         set_last_error(ERR_INVALID_PARAMETER)
@@ -844,7 +844,7 @@ priv fn fn_sh_message_box_check_ex(
     fallback: u64,
     name_ptr: u64,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     let neg1 = 0xFFFF_FFFF_FFFF_FFFFu64
     let (id_opt, ierr) = mb_suppression_id(name_ptr, wide)
     let .Some(id_z) = id_opt else {

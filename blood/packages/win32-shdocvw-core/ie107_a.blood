@@ -39,7 +39,7 @@ priv fn looks_like_web_url_u16(units: [u16]) -> bool {
     true
 }
 
-priv fn alloc_url_pidl_wide(url_units: [u16]) -> u64 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+priv fn alloc_url_pidl_wide(url_units: [u16]) -> u64 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     let body = units_trim_nul(url_units)
     let .Some(url_bytes) = checked_mul64(body.len() + 1u64, 2u64) else { return 0u64 }
     let .Some(cb1) = checked_add64(8u64, url_bytes) else { return 0u64 }
@@ -63,7 +63,7 @@ priv fn alloc_url_pidl_wide(url_units: [u16]) -> u64 needs { port_guest_mem.Gues
     raw
 }
 
-priv fn create_pidl_from_url_or_path(units: [u16]) -> u64 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+priv fn create_pidl_from_url_or_path(units: [u16]) -> u64 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     let s = units_trim_nul(units)
     if s.is_empty() { return 0u64 }
     let wide_z = units_clone_slice(s.view_of(), 0u64, s.len())
@@ -80,7 +80,7 @@ priv fn write_wide_unaligned_raw(
     dst_va: u64,
     cch_cap: u64,
     units: [u16],
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if dst_va == 0u64 || cch_cap == 0u64 { return }
     let lim = cch_cap - 1u64
     let n = if units.len() < lim { units.len() } else { lim }
@@ -98,7 +98,7 @@ priv fn fn_open_pidl_order_stream(
     pidl_folder: u64,
     psz_key_va: u64,
     grf_mode: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     let suffix_w: Vec<u16> = if psz_key_va == 0u64 {
         []
     } else {
@@ -205,7 +205,7 @@ priv fn find_browser_wnd_of_class(class_name: str, cmd: u32, lparam: u64) -> (i3
     (last_hr, 0u64)
 }
 
-priv fn cdde_auto_common(cmd: u32, lparam: u64, phwnd_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+priv fn cdde_auto_common(cmd: u32, lparam: u64, phwnd_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if phwnd_va != 0u64 {
         let cur = rd_u64(phwnd_va) ?? 0u64
         if cur != 0u64 && cur != std.u64.MAX {
@@ -231,7 +231,7 @@ pub fn cdde_auto_navigate_with_host(
     psz_url_va: u64,
     phwnd_va: u64,
     dw_flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     fn_cdde_auto_navigate(mut state, psz_url_va, phwnd_va, dw_flags)
 }
 
@@ -240,7 +240,7 @@ priv fn fn_cdde_auto_navigate(
     psz_url_va: u64,
     phwnd_va: u64,
     dw_flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if phwnd_va == 0u64 || !valid_buffer(phwnd_va, 8u64, true) { return E_INVALIDARG }
     if psz_url_va == 0u64 { return E_OUTOFMEMORY }
     let .Some(url_units) = read_wide_checked(psz_url_va, INTERNET_MAX_URL_LENGTH, true) else {
@@ -325,7 +325,7 @@ priv fn invoke_cp_sinks(
     cp: u64,
     dispid: i32,
     with_bool_arg: bool,
-) needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if !valid_com_vtable(cp, 8u64) { return }
     // scratch: [0..16] cp_iid, [16..32] zero_guid, [32..56] DispParams, [56..80] VariantRaw,
     //          [80..96] ConnectData, [96..104] enum_out, [104..108] fetched
@@ -399,7 +399,7 @@ priv fn fire_event_with_guard(
     cp: u64,
     dispid: i32,
     with_bool_arg: bool,
-) needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     let (qhr, sb_raw) = com_call_qi_guid(mut state, punk, IID_ISHELL_BROWSER)
     let sb: u64 = if qhr >= 0i32 && sb_raw != 0u64 && com_method_target(state, sb_raw, 2u64).is_some() {
         if valid_com_vtable(sb_raw, 10u64) { sb_raw } else { com_call_release(mut state, sb_raw); 0u64 }
@@ -417,7 +417,7 @@ priv fn fire_event_with_guard(
 priv fn fn_fire_event_quit(
     mut state: ShdocvwCoreState,
     punk: u64,
-) needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if !valid_com_vtable(punk, 3u64) { return }
     let (qhr, eds) = com_call_qi_guid(mut state, punk, IID_IEXP_DISP_SUPPORT)
     if qhr < 0i32 || eds == 0u64 || com_method_target(state, eds, 2u64).is_none() { return }
@@ -505,7 +505,7 @@ priv fn fn_shd_get_page_location(
     psz_path_va: u64,
     cch_path: u32,
     ppidl_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if ppidl_va == 0u64 || !valid_buffer(ppidl_va, 8u64, true) { return E_INVALIDARG }
     let _ = wr_u64(ppidl_va, 0u64)
     let out_cap: u64 = if psz_path_va == 0u64 {
@@ -560,7 +560,7 @@ priv fn fn_shd_get_page_location(
 priv fn fn_sh_get_history_pidl(
     mut state: ShdocvwCoreState,
     ppidl_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if ppidl_va == 0u64 || !valid_buffer(ppidl_va, 8u64, true) { return E_INVALIDARG }
     let _ = wr_u64(ppidl_va, 0u64)
     let .Some(dir) = ShdocvwCoreHost.sh_get_folder_path_w(CSIDL_HISTORY_CREATE) else { return E_FAIL }
@@ -711,7 +711,7 @@ priv fn fn_sh_get_view_stream(
     psz_name_va: u64,
     psz_mru_va: u64,
     psz_streams_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     let .Some(pidl_len) = valid_pidl(pidl_va) else { return 0u64 }
     let .Some(name_u) = read_wide_checked(psz_name_va, MAX_PATH_CHARS, true) else { return 0u64 }
     let .Some(mru_u) = read_wide_checked(psz_mru_va, INTERNET_MAX_URL_LENGTH, true) else { return 0u64 }

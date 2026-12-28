@@ -146,7 +146,7 @@ pub fn extract_icon_ex_impl(
     large_va: u64,
     small_va: u64,
     count: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     let .Some(file) = read_icon_path(file_va, wide, 32_768u64) else { return 0xFFFF_FFFFu32 }
     let want_l = large_va != 0u64
     let want_s = small_va != 0u64
@@ -177,23 +177,44 @@ pub fn extract_icon_ex_impl(
 }
 
 /// Cross-package helper (not registered on `shell32.dll`; owned by `win32-com-shell`).
-pub fn extract_icon_ex_w(file_va: u64, index: i32, large_va: u64, small_va: u64, count: u32) -> u32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+pub fn extract_icon_ex_w_io(file_va: u64, index: i32, large_va: u64, small_va: u64, count: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     extract_icon_ex_impl(file_va, true, index, large_va, small_va, count)
 }
 
+/// Legacy wrapper delegating to `extract_icon_ex_w_io` under `win32_rt_base.GuestIo.Direct`.
+pub fn extract_icon_ex_w(file_va: u64, index: i32, large_va: u64, small_va: u64, count: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        extract_icon_ex_w_io(file_va, index, large_va, small_va, count)
+    }
+}
+
 /// Backs `ExtractIconEx` (alias of `ExtractIconExA`). `ExtractIconExA` itself
 /// stays owned by `win32-com-shell`.
-pub fn extract_icon_ex_a(file_va: u64, index: i32, large_va: u64, small_va: u64, count: u32) -> u32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+pub fn extract_icon_ex_a_io(file_va: u64, index: i32, large_va: u64, small_va: u64, count: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     extract_icon_ex_impl(file_va, false, index, large_va, small_va, count)
 }
 
-/// Cross-package helper (not registered on `shell32.dll`; owned by `win32-com-shell`).
-pub fn extract_icon_w(file_va: u64, index: u32) -> u64 needs {
+/// Legacy wrapper delegating to `extract_icon_ex_a_io` under `win32_rt_base.GuestIo.Direct`.
+pub fn extract_icon_ex_a(file_va: u64, index: i32, large_va: u64, small_va: u64, count: u32) -> u32 needs {
     port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        extract_icon_ex_a_io(file_va, index, large_va, small_va, count)
+    }
+}
+
+/// Cross-package helper (not registered on `shell32.dll`; owned by `win32-com-shell`).
+pub fn extract_icon_w_io(file_va: u64, index: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(file) = read_icon_path(file_va, true, 32_768u64) else { return 0u64 }
     if index == 0xFFFF_FFFFu32 {
@@ -205,9 +226,19 @@ pub fn extract_icon_w(file_va: u64, index: u32) -> u64 needs {
     if cnt != 0u32 && cnt != 0xFFFF_FFFFu32 && !icons.is_empty() { icons[0u64] } else { 0u64 }
 }
 
-/// Cross-package helper (not registered on `shell32.dll`; owned by `win32-com-shell`).
-pub fn extract_icon_a(file_va: u64, index: u32) -> u64 needs {
+/// Legacy wrapper delegating to `extract_icon_w_io` under `win32_rt_base.GuestIo.Direct`.
+pub fn extract_icon_w(file_va: u64, index: u32) -> u64 needs {
     port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        extract_icon_w_io(file_va, index)
+    }
+}
+
+/// Cross-package helper (not registered on `shell32.dll`; owned by `win32-com-shell`).
+pub fn extract_icon_a_io(file_va: u64, index: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(file) = read_icon_path(file_va, false, 32_768u64) else { return 0u64 }
     if index == 0xFFFF_FFFFu32 {
@@ -217,6 +248,15 @@ pub fn extract_icon_a(file_va: u64, index: u32) -> u64 needs {
     let (w, h) = icon_metrics(false)
     let (cnt, icons, _) = Shell32CHost.private_extract_icons_w(file, index.cast_signed(), w, h, true, false, 1u32, 0u32)
     if cnt != 0u32 && cnt != 0xFFFF_FFFFu32 && !icons.is_empty() { icons[0u64] } else { 0u64 }
+}
+
+/// Legacy wrapper delegating to `extract_icon_a_io` under `win32_rt_base.GuestIo.Direct`.
+pub fn extract_icon_a(file_va: u64, index: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        extract_icon_a_io(file_va, index)
+    }
 }
 
 pub fn duplicate_icon(source: u64) -> u64 needs { Shell32CHost } {
@@ -230,7 +270,7 @@ pub fn sh_def_extract_icon_str(
     large_va: u64,
     small_va: u64,
     size: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     if !separate_icon_outputs(large_va, small_va, 8u64) { return E_INVALIDARG }
     if (flags & GIL_NOTFILENAME) != 0u32 { return S_FALSE }
     let (lo, hi) = icon_pair_sizes(size)
@@ -281,7 +321,7 @@ pub fn sh_def_extract_icon_w(
     large_va: u64,
     small_va: u64,
     size: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     if !separate_icon_outputs(large_va, small_va, 8u64) { return E_INVALIDARG }
     if (flags & GIL_NOTFILENAME) != 0u32 { return S_FALSE }
     let .Some(file) = read_icon_path(file_va, true, 32_768u64) else { return E_FAIL }
@@ -296,7 +336,7 @@ pub fn sh_def_extract_icon_a(
     large_va: u64,
     small_va: u64,
     size: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     let .Some(file) = read_icon_path(file_va, false, 32_768u64) else { return E_FAIL }
     sh_def_extract_icon_str(file, index, flags, large_va, small_va, size)
 }
@@ -314,7 +354,7 @@ pub fn extract_associated_icon(
     wide: bool,
     index_va: u64,
     id_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     let .Some(path) = read_icon_path(file_va, wide, MAX_PATH_CHARS) else { return 0u64 }
     if !separate_icon_outputs(index_va, id_va, 2u64)
         || (index_va != 0u64 && !icon_accessible(index_va, 1u64, 2u64, false))
@@ -745,7 +785,8 @@ pub fn images_copy_entry(
 }
 
 pub fn reset_system_icons(mut state: Shell32CState) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(fresh) = build_fresh_images() else { return WIN32_FALSE }
     let .Some(imgs) = std.mem.take(mut state.images) else {
@@ -774,7 +815,8 @@ pub fn reset_system_icons(mut state: Shell32CState) -> i32 needs {
 
 /// `#660` `FileIconInit(BOOL fRestoreCache)`.
 pub fn file_icon_init(mut state: Shell32CState, restore_cache: i32) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     if restore_cache != 0i32 {
         set_last_error(ERR_NOT_SUPPORTED)
@@ -786,7 +828,8 @@ pub fn file_icon_init(mut state: Shell32CState, restore_cache: i32) -> i32 needs
 
 /// Cross-package helper invoked on `SHCNE_ASSOCCHANGED`.
 pub fn invalidate_icon_cache(mut state: Shell32CState) needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     if state.images.is_some() {
         let _ = reset_system_icons(mut state)
@@ -795,7 +838,8 @@ pub fn invalidate_icon_cache(mut state: Shell32CState) needs {
 
 /// `#71` `Shell_GetImageLists`.
 pub fn shell_get_image_lists(mut state: Shell32CState, large_va: u64, small_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     if !separate_icon_outputs(large_va, small_va, 8u64) { return WIN32_FALSE }
     let .Some(handles) = ensure_system_images(mut state) else { return WIN32_FALSE }
@@ -810,7 +854,7 @@ pub fn sh_get_image_list(
     list: i32,
     iid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     if list < 0i32 || list >= ICON_LIST_COUNT.to_i32() { return E_FAIL }
     if !icon_accessible(out_va, 1u64, 8u64, true) { return E_POINTER }
     let _ = wr_u64(out_va, 0u64)
@@ -832,7 +876,7 @@ pub fn shell_get_cached_image_index(
     wide: bool,
     index: i32,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     let .Some(path) = read_icon_path(name_va, wide, 32_768u64) else { return -1i32 }
     if (flags & GIL_NOTFILENAME) != 0u32 { return -1i32 }
     images_resolve_file(mut state, path, index, icon_style_from_gil(flags), false) ?? -1i32
@@ -843,7 +887,7 @@ pub fn sh_get_stock_icon_info(
     id: i32,
     flags: u32,
     info_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     if id < 0i32 || id >= 181i32
         || !icon_accessible(info_va, 1u64, 4u64, false)
         || rd_u32(info_va) != .Some(STOCK_INFO_SIZE.to_u32())
@@ -892,7 +936,8 @@ priv fn named_printer_resource(name: str) -> Option<i32> needs { Shell32CHost } 
 
 /// `#205` `Printer_LoadIconsW`.
 pub fn printer_load_icons_w(printer_va: u64, large_va: u64, small_va: u64) needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     if (large_va == 0u64 && small_va == 0u64) || !separate_icon_outputs(large_va, small_va, 8u64) { return }
     let resource = if printer_va == 0u64 {
@@ -982,7 +1027,7 @@ pub fn file_info_icons(
     info_va: u64,
     size: u32,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     let is_dir = (win_attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u32
     let location = (flags & SHGFI_ICONLOCATION) != 0u32
     let need = if location { 16u64 + MAX_PATH_CHARS * (if wide { 2u64 } else { 1u64 }) } else { 12u64 }
@@ -1102,7 +1147,7 @@ pub fn images_refresh_slot(
     source: i32,
     flags: u32,
     index: i32,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     if index < 0i32 { return .None }
     let slot = index.to_u64()
     let .Some((original, epoch)) = images_get_entry(state, slot) else { return .None }
@@ -1168,7 +1213,7 @@ pub fn sh_update_image(
     source: i32,
     flags: u32,
     index: i32,
-) needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     let tid = Shell32CHost.current_tid()
     if !state.in_update_tids.insert(tid) { return }
     if read_icon_path(name_va, wide, MAX_PATH_CHARS) is .Some(file) {
@@ -1186,7 +1231,8 @@ pub fn sh_update_image(
 
 /// `#193` `SHHandleUpdateImage`.
 pub fn sh_handle_update_image(mut state: Shell32CState, pidl_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     if !icon_accessible(pidl_va, 1u64, 2u64, false) { return -1i32 }
     let sz = (rd_u16(pidl_va) ?? 0u16).to_u64()

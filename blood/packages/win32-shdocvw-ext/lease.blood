@@ -92,7 +92,8 @@ priv fn shd_is_live_u(hwnd: u64, token: u64) -> bool needs { ShdocvwExtHost, Shd
 }
 
 priv fn shd_fail_unexpected_u(output: OutputSpan) -> i32 needs {
-    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease
+    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = ShdocvwExtStateLease.take() else { return E_POINTER }
     let hr = splash_fail_unexpected(st, output)
@@ -101,7 +102,8 @@ priv fn shd_fail_unexpected_u(output: OutputSpan) -> i32 needs {
 }
 
 priv fn shd_handle_create_u(hwnd: u64, lparam: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease
+    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease,
+    win32_rt_base.GuestIo
 } {
     let neg1 = (-1i64).cast_unsigned()
     if hwnd == 0u64 || lparam == 0u64 { return neg1 }
@@ -211,7 +213,8 @@ priv fn shd_is_attached_u(hwnd: u64) -> bool needs { ShdocvwExtHost, ShdocvwExtS
 }
 
 priv fn shd_splash_wnd_proc_u(hwnd: u64, msg: u32, wp: u64, lp: u64) -> ShdocvwExtUnlockedResult needs {
-    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease
+    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st0) = ShdocvwExtStateLease.take() else { return .StateUnavailable }
     let dead = st0.destroyed
@@ -288,7 +291,7 @@ priv fn shd_splash_show_u(
     i_res_id: u32,
     i_res_id_256: u32,
     phwnd_va: u64,
-) -> ShdocvwExtUnlockedResult needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease } {
+) -> ShdocvwExtUnlockedResult needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease, win32_rt_base.GuestIo } {
     let .Some(st0) = ShdocvwExtStateLease.take() else { return .StateUnavailable }
     if st0.destroyed {
         ShdocvwExtStateLease.put(move st0)
@@ -481,7 +484,8 @@ priv fn shd_splash_show_u(
 }
 
 priv fn shd_splash_dismiss_u(this_va: u64) -> ShdocvwExtUnlockedResult needs {
-    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease
+    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st0) = ShdocvwExtStateLease.take() else { return .StateUnavailable }
     if st0.destroyed {
@@ -509,10 +513,10 @@ priv fn shd_splash_dismiss_u(this_va: u64) -> ShdocvwExtUnlockedResult needs {
 
 /// Dispatch `ISplashScreen::{Show,Dismiss}` and `CB_SLOT_SPLASH_WNDPROC`
 /// without holding `ShdocvwExtState` across synchronous window-message dispatch.
-pub fn try_dispatch_unlocked(
+pub fn try_dispatch_unlocked_io(
     va: u64,
     a: Win64Args,
-) -> ShdocvwExtUnlockedResult needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease } {
+) -> ShdocvwExtUnlockedResult needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease, win32_rt_base.GuestIo } {
     if export_id_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
         if id == 25u32 { return shd_ie_clean_up_automation_object_u() }
         if id == 26u32 { return shd_ie_on_first_browser_creation_u(a.rcx) }
@@ -552,4 +556,14 @@ pub fn try_dispatch_unlocked(
         }
     }
     .Fallback
+}
+
+/// Legacy wrapper delegating to `try_dispatch_unlocked_io` under `win32_rt_base.GuestIo.Direct`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> ShdocvwExtUnlockedResult needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
+    }
 }

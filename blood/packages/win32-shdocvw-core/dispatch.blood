@@ -11,11 +11,11 @@
 /// COM vtable / WndProc / DlgProc callback thunk slots (`match` = `30` arms).
 namespace win32_shdocvw_core
 
-pub fn dispatch_by_id_with_host(
+pub fn dispatch_by_id_with_host_io(
     mut state: ShdocvwCoreState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if state.destroyed || id.to_u64() >= EXPORT_COUNT { return .None }
     match id {
         0u32 => .Some(ret_i32(E_NOTIMPL)) // AddUrlToFavorites@108
@@ -107,6 +107,17 @@ pub fn dispatch_by_id_with_host(
     }
 }
 
+/// Legacy wrapper delegating to `dispatch_by_id_with_host_io` under `win32_rt_base.GuestIo.Direct`.
+pub fn dispatch_by_id_with_host(
+    mut state: ShdocvwCoreState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut state, id, a)
+    }
+}
+
 priv fn dispatch_vtable_slot_direct(
     mut state: ShdocvwCoreState,
     slot: u32,
@@ -114,7 +125,7 @@ priv fn dispatch_vtable_slot_direct(
     a1: u64,
     a2: u64,
     a3: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if state.destroyed { return .None }
     match slot {
         0u32 => .Some(ret_i32(reg_pb_qi(mut state, a0, a1, a2)))
@@ -150,16 +161,16 @@ priv fn dispatch_vtable_slot_direct(
     }
 }
 
-pub fn dispatch_va_at_with_host(
+pub fn dispatch_va_at_with_host_io(
     mut state: ShdocvwCoreState,
     base: u64,
     stride: u64,
     va: u64,
     args: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if state.destroyed { return .None }
     if export_id_from_va(base, stride, va) is .Some(id) {
-        return dispatch_by_id_with_host(mut state, id, args)
+        return dispatch_by_id_with_host_io(mut state, id, args)
     }
     if va == INTERNAL_CLEAR_THREAD_DESKTOPS_VA {
         clear_thread_desktops(mut state)
@@ -171,12 +182,36 @@ pub fn dispatch_va_at_with_host(
     .None
 }
 
+/// Legacy wrapper delegating to `dispatch_va_at_with_host_io` under `win32_rt_base.GuestIo.Direct`.
+pub fn dispatch_va_at_with_host(
+    mut state: ShdocvwCoreState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut state, base, stride, va, args)
+    }
+}
+
+pub fn dispatch_va_with_host_io(
+    mut state: ShdocvwCoreState,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
+    dispatch_va_at_with_host_io(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, args)
+}
+
+/// Legacy wrapper delegating to `dispatch_va_with_host_io` under `win32_rt_base.GuestIo.Direct`.
 pub fn dispatch_va_with_host(
     mut state: ShdocvwCoreState,
     va: u64,
     args: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
-    dispatch_va_at_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, args)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut state, va, args)
+    }
 }
 
 pub fn dispatch_va(

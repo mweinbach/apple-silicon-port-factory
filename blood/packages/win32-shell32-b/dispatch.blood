@@ -10,7 +10,7 @@ priv fn dispatch_band_0(
     mut state: Shell32BState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     match id {
         0u32 => .Some(add_commas_w(mut state, low_u32(a.rcx), a.rdx)) // AddCommasW@203
         1u32 => .Some(i32_to_u64(cdef_folder_menu_create2(mut state, a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64), a.arg(5u64), a.arg_u32(6u64), a.arg(7u64), a.arg(8u64)))) // CDefFolderMenu_Create2@701
@@ -108,7 +108,7 @@ priv fn dispatch_band_1(
     mut state: Shell32BState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     match id {
         64u32 => .Some(she_remove_quotes_w(a.rcx)) // SheRemoveQuotesW
         65u32 => .Some(i32_to_u64(she_shorten_path_a(a.rcx, low_u32(a.rdx).cast_signed()))) // SheShortenPathA
@@ -197,7 +197,7 @@ priv fn dispatch_com_band_0(
     mut state: Shell32BState,
     slot: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     match slot {
         // IClassFactory (0..5)
         0u64 => .Some(i32_to_u64(factory_qi(mut state, a.rcx, a.rdx, a.r8)))
@@ -269,7 +269,7 @@ priv fn dispatch_com_band_1(
     mut state: Shell32BState,
     slot: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     match slot {
         55u64 => .Some(i32_to_u64(menu_command_string(mut state, a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64), a.arg_u32(5u64))))
         56u64 => .Some(i32_to_u64(menu_handle_msg(mut state, a.rcx, low_u32(a.rdx), a.r8, a.r9)))
@@ -332,7 +332,7 @@ priv fn dispatch_com_slot(
     mut state: Shell32BState,
     slot: u64,
     args: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     if state.destroyed || slot >= COM_VTABLE_COUNT { return .None }
     if slot < 55u64 {
         dispatch_com_band_0(mut state, slot, args)
@@ -342,11 +342,11 @@ priv fn dispatch_com_slot(
 }
 
 /// Dispatch an export slot by dense ID (`0..122`) with `Shell32BHost`.
-pub fn dispatch_by_id_with_host(
+pub fn dispatch_by_id_with_host_io(
     mut state: Shell32BState,
     id: u32,
     args: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     if state.destroyed || id.to_u64() >= EXPORT_COUNT { return .None }
     if id < 64u32 {
         dispatch_band_0(mut state, id, args)
@@ -355,16 +355,27 @@ pub fn dispatch_by_id_with_host(
     }
 }
 
+/// Legacy wrapper delegating to `dispatch_by_id_with_host_io` under `win32_rt_base.GuestIo.Direct`.
+pub fn dispatch_by_id_with_host(
+    mut state: Shell32BState,
+    id: u32,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut state, id, args)
+    }
+}
+
 /// Dispatch a synthetic VA at `(base, stride)` (plus default-band COM vtable tokens).
-pub fn dispatch_at_with_host(
+pub fn dispatch_at_with_host_io(
     mut state: Shell32BState,
     base: u64,
     stride: u64,
     va: u64,
     args: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     if export_id_from_va(base, stride, va) is .Some(id) {
-        return dispatch_by_id_with_host(mut state, id, args)
+        return dispatch_by_id_with_host_io(mut state, id, args)
     }
     if is_com_vtable_va(va) {
         return dispatch_com_slot(mut state, (va - COM_VTABLE_BASE) / DISPATCH_STRIDE, args)
@@ -387,13 +398,37 @@ pub fn dispatch_at_with_host(
     .None
 }
 
+/// Legacy wrapper delegating to `dispatch_at_with_host_io` under `win32_rt_base.GuestIo.Direct`.
+pub fn dispatch_at_with_host(
+    mut state: Shell32BState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_at_with_host_io(mut state, base, stride, va, args)
+    }
+}
+
 /// Dispatch a default-band synthetic VA (export or internal COM vtable token) with `Shell32BHost`.
+pub fn dispatch_va_with_host_io(
+    mut state: Shell32BState,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
+    dispatch_at_with_host_io(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, args)
+}
+
+/// Legacy wrapper delegating to `dispatch_va_with_host_io` under `win32_rt_base.GuestIo.Direct`.
 pub fn dispatch_va_with_host(
     mut state: Shell32BState,
     va: u64,
     args: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32BHost } {
-    dispatch_at_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, args)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut state, va, args)
+    }
 }
 
 /// Dispatch a default-band synthetic VA under the fail-closed `Shell32BHost.Unavailable`.

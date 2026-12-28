@@ -18,7 +18,7 @@ priv const CSIDL_SYSTEM: i32 = 0x0025i32
 priv const SHGFI_USEFILEATTRIBUTES: u32 = 0x0000_0010u32
 priv const SHGFI_SYSICONINDEX: u32 = 0x0000_4000u32
 
-priv fn valid_com_slots_readable(obj_va: u64, min_slots: u64) -> bool needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+priv fn valid_com_slots_readable(obj_va: u64, min_slots: u64) -> bool needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if !valid_com_vtable(obj_va, min_slots) { return false }
     let .Some(vt) = rd_u64(obj_va) else { return false }
     for s in 0u64..min_slots {
@@ -31,7 +31,7 @@ priv fn valid_com_slots_readable(obj_va: u64, min_slots: u64) -> bool needs { po
 priv fn extract_pidl_url_sc(
     mut state: ShdocvwCoreState,
     pidl_va: u64,
-) -> (i32, Vec<u16>) needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> (i32, Vec<u16>) needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if valid_pidl(pidl_va).is_none() { return (E_INVALIDARG, []) }
     if extract_ie_url_pidl(pidl_va, true) is .Some(u) {
         return (S_OK, move u)
@@ -332,7 +332,7 @@ priv fn fn_create_shortcut_in_dir_ex_fields(
     cch_out: i32,
     b_unique: i32,
     pcmd_target: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if psz_out != 0u64 {
         if cch_out <= 0i32 || !valid_buffer(psz_out, 2u64, true) { return E_INVALIDARG }
         let _ = wr_u16(psz_out, 0u16)
@@ -383,7 +383,7 @@ priv fn fn_create_shortcut_in_dir_ex_fields(
 priv fn fn_create_shortcut_in_dir_ex(
     mut state: ShdocvwCoreState,
     p_params_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if p_params_va == 0u64 || !valid_buffer(p_params_va, CREATE_SHORTCUT_PARAMS_SIZE, false) {
         return E_INVALIDARG
     }
@@ -404,7 +404,7 @@ priv fn fn_create_shortcut_in_dir_w(
     psz_dir: u64,
     psz_out: u64,
     _u_code_page: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     let cch = if psz_out != 0u64 { INTERNET_MAX_URL_LENGTH.to_i32() } else { 0i32 }
     fn_create_shortcut_in_dir_ex_fields(mut state, pidl, psz_title, psz_dir, psz_out, cch, WIN_FALSE, 0u64)
 }
@@ -448,7 +448,7 @@ priv fn fn_ie_map_pidl_to_system_image_list_index(
     psf_parent: u64,
     pidl_child: u64,
     pi_selected_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if pi_selected_va != 0u64 && !valid_buffer(pi_selected_va, 4u64, true) { return -1i32 }
     let icon = ShdocvwCoreHost.sh_map_pidl_to_system_image_list_index(psf_parent, pidl_child, pi_selected_va)
     if icon == -1i32 || !is_iexplore_process() { return icon }

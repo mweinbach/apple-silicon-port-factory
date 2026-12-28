@@ -454,7 +454,7 @@ pub fn cotask_free(mut state: Shell32CoreState, va: u64) needs { port_guest_mem.
     let _ = Shell32CoreHost.cotask_free(va)
 }
 
-pub fn cotask_alloc_bytes(mut state: Shell32CoreState, data: [u8]) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn cotask_alloc_bytes(mut state: Shell32CoreState, data: [u8]) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     let p = cotask_alloc(mut state, data.len())
     if p == 0u64 { return 0u64 }
     if !data.is_empty() && !wr_bytes(p, data) {
@@ -464,12 +464,12 @@ pub fn cotask_alloc_bytes(mut state: Shell32CoreState, data: [u8]) -> u64 needs 
     p
 }
 
-pub fn cotask_alloc_wide(mut state: Shell32CoreState, text: str) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn cotask_alloc_wide(mut state: Shell32CoreState, text: str) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     let bytes = win32_rt_base.utf8_to_utf16le_z(text)
     cotask_alloc_bytes(mut state, bytes)
 }
 
-pub fn ensure_vtables(mut state: Shell32CoreState) -> bool needs { port_guest_mem.GuestMemSys } {
+pub fn ensure_vtables(mut state: Shell32CoreState) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if state.destroyed { return false }
     if state.vtbl_page_va != 0u64 { return true }
     let .Ok(page) = (try port_guest_mem.vm_alloc(0u64, 4096u64, port_guest_mem.PROT_RW, false)) else {
@@ -493,7 +493,7 @@ pub fn ensure_vtables(mut state: Shell32CoreState) -> bool needs { port_guest_me
     true
 }
 
-pub fn alloc_com_header(mut state: Shell32CoreState, vtbl_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn alloc_com_header(mut state: Shell32CoreState, vtbl_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let obj = alloc_internal(mut state, 16u64)
     if obj == 0u64 { return 0u64 }
     if !wr_u64(obj, vtbl_va) {
@@ -503,7 +503,7 @@ pub fn alloc_com_header(mut state: Shell32CoreState, vtbl_va: u64) -> u64 needs 
     obj
 }
 
-pub fn alloc_dual_com_header(mut state: Shell32CoreState, vtbl0: u64, vtbl1: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn alloc_dual_com_header(mut state: Shell32CoreState, vtbl0: u64, vtbl1: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let obj = alloc_internal(mut state, 16u64)
     if obj == 0u64 { return 0u64 }
     if !wr_u64(obj, vtbl0) || !wr_u64(obj + 8u64, vtbl1) {
@@ -524,7 +524,7 @@ pub fn com_call(
     a2: u64,
     a3: u64,
     a4: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if iface_va == 0u64 { return .None }
     if is_owned_com_object(state, iface_va) {
         let .Some(vtbl) = rd_u64(iface_va) else { return .None }
@@ -534,7 +534,7 @@ pub fn com_call(
             if (off % state.com_stride) == 0u64 {
                 let com_slot = off / state.com_stride
                 if com_slot < COM_VTABLE_SLOT_COUNT {
-                    return dispatch_com_slot_direct(mut state, low_u32(com_slot), iface_va, a0, a1, a2, a3, a4)
+                    return dispatch_com_slot_direct_io(mut state, low_u32(com_slot), iface_va, a0, a1, a2, a3, a4)
                 }
             }
         }
@@ -551,27 +551,27 @@ pub fn com_call_hr(
     a0: u64,
     a1: u64,
     a2: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     match com_call(mut state, iface_va, slot, a0, a1, a2, 0u64, 0u64) {
         .Some(v) => low_u32(v).cast_signed()
         .None => E_NOINTERFACE
     }
 }
 
-pub fn com_call_add_ref(mut state: Shell32CoreState, iface_va: u64) needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn com_call_add_ref(mut state: Shell32CoreState, iface_va: u64) needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if iface_va != 0u64 {
         let _ = com_call(mut state, iface_va, 1u32, 0u64, 0u64, 0u64, 0u64, 0u64)
     }
 }
 
-pub fn com_call_release(mut state: Shell32CoreState, iface_va: u64) needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn com_call_release(mut state: Shell32CoreState, iface_va: u64) needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if iface_va != 0u64 {
         let _ = com_call(mut state, iface_va, 2u32, 0u64, 0u64, 0u64, 0u64, 0u64)
     }
 }
 
 /// Shared `wine_storage::interface` helper exposed for `win32-shell32-{b,c}` wiring.
-pub fn wine_storage_interface(ptr_va: u64, slots: u64) -> bool needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn wine_storage_interface(ptr_va: u64, slots: u64) -> bool needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     readable_interface(ptr_va, slots)
 }
 
@@ -580,7 +580,7 @@ pub fn com_call_qi_guid(
     mut state: Shell32CoreState,
     iface_va: u64,
     iid: port_bytes.Guid,
-) -> (i32, u64) needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> (i32, u64) needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if iface_va == 0u64 { return (E_INVALIDARG, 0u64) }
     let scratch = alloc_internal(mut state, 24u64)
     if scratch == 0u64 { return (E_OUTOFMEMORY, 0u64) }
@@ -597,7 +597,7 @@ pub fn pv_copy_or_host(
     mut state: Shell32CoreState,
     dst_va: u64,
     src_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     let hr = Shell32CoreHost.propvariant_copy(dst_va, src_va)
     if hr != E_NOTIMPL { return hr }
     let .Some(raw) = rd_arr24(src_va) else { return E_POINTER }
@@ -636,7 +636,7 @@ pub fn pv_copy_or_host(
 pub fn pv_clear_or_host(
     mut state: Shell32CoreState,
     pv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if pv_va == 0u64 { return S_OK }
     let .Some(raw) = rd_arr24(pv_va) else { return E_POINTER }
     let vt = std.bytes.load_u16_le(raw, 0u64)

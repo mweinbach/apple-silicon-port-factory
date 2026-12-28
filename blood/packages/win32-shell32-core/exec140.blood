@@ -40,7 +40,7 @@ pub fn map_win32_to_se_err(code: u32) -> u64 {
     }
 }
 
-pub fn exec_fail_out(out_proc: u64, code: u32) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn exec_fail_out(out_proc: u64, code: u32) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if out_proc != 0u64 && writable(out_proc, 8u64) {
         let _ = wr_u64(out_proc, 0u64)
     }
@@ -321,7 +321,7 @@ pub fn shell_real_execute_impl(
     show: i32,
     out_proc: u64,
     flags: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if out_proc != 0u64 && !writable(out_proc, 8u64) {
         set_last_error(ERROR_NOACCESS)
         return SE_ERR_ACCESSDENIED
@@ -420,7 +420,7 @@ pub fn expand_if_requested(s: str, do_expand: bool) -> str needs { Shell32CoreHo
     if r.ok { r.text } else { s }
 }
 
-pub fn shell_create_process_as_user_w(info_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+pub fn shell_create_process_as_user_w(info_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, win32_rt_base.GuestIo } {
     if info_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     if !readable(info_va, 4u64) { return fail_bool(ERROR_NOACCESS) }
     if (rd_u32(info_va) ?? 0u32) != 88u32 { return fail_bool(ERROR_INVALID_PARAMETER) }

@@ -150,7 +150,7 @@ priv fn write_url_sub_wide_out(
     dst_va: u64,
     cap_u32: u32,
     text: str,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if dst_va == 0u64 || cap_u32 == 0u32 { return E_INVALIDARG }
     let cap_lim = cap_u32.to_u64() - 1u64
     let max_lim = INTERNET_MAX_URL_LENGTH - 1u64
@@ -170,7 +170,7 @@ priv fn fn_url_substitution(
     lp_buf_va: u64,
     cch_buf: u32,
     dw_flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if lp_url_va == 0u64 || lp_buf_va == 0u64 || cch_buf == 0u32 { return E_INVALIDARG }
     if !accessible(lp_buf_va, 2u64, true) { return E_POINTER }
     let .Some(raw) = read_wide_checked(lp_url_va, INTERNET_MAX_URL_LENGTH, true) else {
@@ -207,7 +207,7 @@ priv fn fn_url_sub_load_string(
     lp_buf_va: u64,
     cch_buf: u32,
     dw_flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if lp_buf_va == 0u64 || cch_buf == 0u32 { return E_INVALIDARG }
     if !accessible(lp_buf_va, 2u64, true) { return E_POINTER }
     let .Some(result) = url_sub_load_string_inner(hinst, uid, dw_flags) else { return E_FAIL }
@@ -221,7 +221,7 @@ priv fn fn_url_sub_reg_query_a(
     lp_buf_va: u64,
     n_buf_max: u32,
     dw_flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if psz_key_va == 0u64 || lp_buf_va == 0u64 || n_buf_max == 0u32 { return E_INVALIDARG }
     if !accessible(lp_buf_va, 1u64, true) { return E_POINTER }
     let .Some(key_bytes) = read_ansi_checked(psz_key_va, INTERNET_MAX_URL_LENGTH + 1u64, false) else {
@@ -353,7 +353,7 @@ priv fn fn_get_std_location(
     psz_buf_va: u64,
     cch_buf: u32,
     dw_loc: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if psz_buf_va == 0u64 || cch_buf == 0u32 { return E_INVALIDARG }
     if !accessible(psz_buf_va, 2u64, true) { return E_POINTER }
     let .Some(units) = get_std_location_inner(dw_loc, cch_buf) else { return E_FAIL }
@@ -396,7 +396,7 @@ priv fn write_wide_as_ansi_guest(
     wide: [u16],
     dst_va: u64,
     cch_dst: i32,
-) -> bool needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if dst_va == 0u64 || cch_dst <= 0i32 || !valid_buffer(dst_va, 1u64, true) { return false }
     let trimmed = units_trim_nul(wide)
     let ansi = match encode_ansi_with_host(trimmed.view_of()) {
@@ -419,7 +419,7 @@ priv fn write_wide_as_ansi_guest(
     true
 }
 
-priv fn fn_sh_is_registered_client(client_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+priv fn fn_sh_is_registered_client(client_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     let .Some(client_u) = read_wide_checked(client_va, MAX_WIDE_SCAN, true) else { return WIN_FALSE }
     let key_u = str_to_units(CLIENTS_PREFIX)
     let avail = sat_sub_u64(CLIENT_KEY_CCH - 1u64, key_u.len())
@@ -462,7 +462,7 @@ priv fn fn_get_search_assistant_url_w(
     cch_url: i32,
     f_substitute: i32,
     f_customize: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if psz_url_va == 0u64 || cch_url <= 0i32 || !valid_buffer(psz_url_va, 2u64, true) {
         return WIN_FALSE
     }
@@ -486,7 +486,7 @@ priv fn fn_get_search_assistant_url_a(
     cch_url: i32,
     f_substitute: i32,
     f_customize: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if psz_url_va == 0u64 || cch_url <= 0i32 || !valid_buffer(psz_url_va, 1u64, true) {
         return WIN_FALSE
     }
@@ -519,7 +519,7 @@ priv fn fn_get_default_internet_search_url_w(
     psz_url_va: u64,
     cch_url: i32,
     f_substitute: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if psz_url_va == 0u64 || cch_url <= 0i32 || !valid_buffer(psz_url_va, 2u64, true) {
         return WIN_FALSE
     }
@@ -539,7 +539,7 @@ priv fn fn_get_default_internet_search_url_a(
     psz_url_va: u64,
     cch_url: i32,
     f_substitute: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     if psz_url_va == 0u64 || cch_url <= 0i32 || !valid_buffer(psz_url_va, 1u64, true) {
         return WIN_FALSE
     }

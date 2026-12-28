@@ -119,7 +119,7 @@ priv fn ensure_scaling_entry(
 priv fn scaling_window_destroyed(
     mut st: ShcoreExtState,
     hwnd: u64,
-) needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+) needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let .Some(e) = st.scaling_cache.remove(hwnd) else { return }
     for s in e.sinks.view_of() {
         if readable_com(s.sink_va, 3u64) { let _ = com_release(mut st, s.sink_va) }
@@ -131,7 +131,7 @@ priv fn refresh_scaling_entry(
     hwnd: u64,
     set_design: bool,
     new_design: u32,
-) needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+) needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     if hwnd != 0u64 && !s54_win_exists(hwnd) {
         scaling_window_destroyed(mut st, hwnd)
         return
@@ -179,7 +179,7 @@ priv fn refresh_scaling_entry(
 /// Host hook called to refresh all cached window scaling entries.
 pub fn refresh_all_windows(
     mut st: ShcoreExtState,
-) needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+) needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let keys: Vec<u64> = []
     for k in st.scaling_cache.keys_view() { keys.push(k) }
     for k in keys.view_of() {
@@ -190,7 +190,7 @@ pub fn refresh_all_windows(
 pub fn set_design_mode_scale_factor(
     mut st: ShcoreExtState,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let scale = a.u32(1u64)
     st.cache_has_design = true
     st.cache_design_scale = scale
@@ -206,7 +206,7 @@ pub fn set_design_mode_scale_factor(
 pub fn register_scale_change_sink_for_window(
     mut st: ShcoreExtState,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let hwnd = a.arg(0u64)
     let sink = a.arg(1u64)
     let cookie_va = a.arg(2u64)
@@ -233,7 +233,7 @@ pub fn register_scale_change_sink_for_window(
 pub fn register_scale_change_notifications_for_window(
     mut st: ShcoreExtState,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let hwnd_target = a.arg(0u64)
     let hwnd_notify = a.arg(1u64)
     let msg = a.u32(2u64)
@@ -254,7 +254,7 @@ pub fn register_scale_change_notifications_for_window(
 pub fn revoke_scale_change_notifications_for_window(
     mut st: ShcoreExtState,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let hwnd = a.arg(0u64)
     let cookie = a.u32(1u64)
     let .Some(e) = st.scaling_cache.remove(hwnd) else {
@@ -293,7 +293,7 @@ pub fn revoke_scale_change_notifications_for_window(
 
 pub fn update_scaling_info_cache(
     mut st: ShcoreExtState,
-) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     refresh_device_sinks(mut st)
     refresh_all_windows(mut st)
     ret_i32(S_OK)
@@ -324,7 +324,7 @@ priv fn top_level_candidate_owner(
 
 priv fn notify_cur_win_listeners(
     mut st: ShcoreExtState,
-) needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+) needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let snap: Vec<u64> = []
     for k in st.cur_win_listeners.keys_view() {
         if st.cur_win_listeners.lookup(k) is .Some(v) { snap.push(v) }
@@ -341,7 +341,7 @@ priv fn notify_cur_win_listeners(
 priv fn update_current_window(
     mut st: ShcoreExtState,
     force_notify: bool,
-) needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+) needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let dead: Vec<u64> = []
     for h in st.cur_win_candidates.keys_view() {
         if !s54_win_exists(h) { dead.push(h) }
@@ -382,7 +382,7 @@ priv fn update_current_window(
 pub fn register_current_window_change_listener(
     mut st: ShcoreExtState,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let listener = a.arg(0u64)
     let cookie_va = a.arg(1u64)
     if !accessible_bytes(cookie_va, 8u64, true) { return ret_i32(E_POINTER) }
@@ -398,7 +398,7 @@ pub fn register_current_window_change_listener(
 pub fn unregister_current_window_change_listener(
     mut st: ShcoreExtState,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let cookie = a.arg(0u64)
     let .Some(obj) = st.cur_win_listeners.remove(cookie) else {
         return ret_i32(TYPE_E_ELEMENTNOTFOUND)
@@ -410,7 +410,7 @@ pub fn unregister_current_window_change_listener(
 priv fn add_current_window_candidate_raw(
     mut st: ShcoreExtState,
     hwnd: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     if hwnd == 0u64 { return E_INVALIDARG }
     if st.cur_win_candidates.contains(hwnd) { return S_OK }
     let hr = ensure_window_hook(mut st, hwnd, HOOK_CURRENT_WINDOW)
@@ -425,14 +425,14 @@ priv fn add_current_window_candidate_raw(
 pub fn add_current_window_candidate(
     mut st: ShcoreExtState,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     ret_i32(add_current_window_candidate_raw(mut st, a.arg(0u64)))
 }
 
 pub fn get_current_window(
     st: ShcoreExtState,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let out_va = a.arg(0u64)
     if !accessible_bytes(out_va, 8u64, true) { return ret_i32(E_POINTER) }
     let cur = if st.cur_win != 0u64 && s54_win_exists(st.cur_win) { st.cur_win } else { 0u64 }
@@ -449,7 +449,7 @@ priv fn monitor_tracker_notify(
     hwnd: u64,
     slot: u64,
     remove_all: bool,
-) needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+) needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let snap: Vec<u64> = []
     if remove_all {
         if st.win_trackers.remove(hwnd) is .Some(v) {
@@ -473,7 +473,7 @@ priv fn monitor_tracker_notify(
 pub fn register_window_monitor_change_listener(
     mut st: ShcoreExtState,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let hwnd = a.arg(0u64)
     let listener = a.arg(1u64)
     let cookie_va = a.arg(2u64)
@@ -506,7 +506,7 @@ pub fn register_window_monitor_change_listener(
 pub fn unregister_window_monitor_change_listener(
     mut st: ShcoreExtState,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let hwnd = a.arg(0u64)
     let cookie = a.arg(1u64)
     if st.win_trackers.remove(hwnd) is .Some(list) {
@@ -538,7 +538,7 @@ pub fn unregister_window_monitor_change_listener(
 pub fn on_window_destroyed(
     mut st: ShcoreExtState,
     hwnd: u64,
-) needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+) needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     if st.window_hooks.remove(hwnd) is .Some(e) {
         let any_left = for k in st.window_hooks.keys_view() {
             if st.window_hooks.get_view(k) is .Some(w) && w.tid == e.tid { break true }
@@ -567,7 +567,7 @@ pub fn on_window_destroyed(
 pub fn call_wnd_proc_thunk(
     mut st: ShcoreExtState,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, win32_rt_base.GuestIo } {
     let code = a.i32(0u64)
     let wparam = a.arg(1u64)
     let lparam = a.arg(2u64).cast_signed()

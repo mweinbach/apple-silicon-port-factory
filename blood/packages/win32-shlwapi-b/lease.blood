@@ -45,7 +45,8 @@ priv fn event_trace_handler_unlocked(
     dw_event: u32,
     data_va: u64,
 ) -> ShlwapiBUnlockedResult needs {
-    port_guest_mem.GuestMemSys, ShlwapiBHost, ShlwapiBStateLease
+    port_guest_mem.GuestMemSys, ShlwapiBHost, ShlwapiBStateLease,
+    win32_rt_base.GuestIo
 } {
     let payload: Option<Vec<u16>> = if data_va == 0u64 {
         .None
@@ -124,7 +125,8 @@ priv fn event_trace_handler_unlocked(
 }
 
 priv fn shlb_alloc_w_u(units: [u16]) -> u64 needs {
-    port_guest_mem.GuestMemSys, ShlwapiBStateLease
+    port_guest_mem.GuestMemSys, ShlwapiBStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = ShlwapiBStateLease.take() else { return 0u64 }
     let va = alloc_scratch_w(mut st, units)
@@ -133,7 +135,8 @@ priv fn shlb_alloc_w_u(units: [u16]) -> u64 needs {
 }
 
 priv fn shlb_alloc_w_str_u(s: str) -> u64 needs {
-    port_guest_mem.GuestMemSys, ShlwapiBStateLease
+    port_guest_mem.GuestMemSys, ShlwapiBStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = ShlwapiBStateLease.take() else { return 0u64 }
     let va = alloc_scratch_w_str(mut st, s)
@@ -150,7 +153,8 @@ priv fn shlb_queue_user_work_item_u(
     module_va: u64,
     flags: u32,
 ) -> ShlwapiBUnlockedResult needs {
-    port_guest_mem.GuestMemSys, ShlwapiBHost, ShlwapiBStateLease
+    port_guest_mem.GuestMemSys, ShlwapiBHost, ShlwapiBStateLease,
+    win32_rt_base.GuestIo
 } {
     if callback == 0u64 || tag != 0u64 || id_va != 0u64 {
         set_last_error(ERR_INVALID_PARAMETER)
@@ -231,7 +235,8 @@ priv fn shlb_work_module_trampoline_u(tok: u64) -> ShlwapiBUnlockedResult needs 
 }
 
 priv fn mb_is_suppressed_u(id_z: [u16]) -> bool needs {
-    port_guest_mem.GuestMemSys, ShlwapiBHost, ShlwapiBStateLease
+    port_guest_mem.GuestMemSys, ShlwapiBHost, ShlwapiBStateLease,
+    win32_rt_base.GuestIo
 } {
     let leg_va = shlb_alloc_w_str_u(LEGACY_SUPPRESS_KEY)
     let mod_va = shlb_alloc_w_str_u(SUPPRESS_KEY)
@@ -245,7 +250,8 @@ priv fn mb_is_suppressed_u(id_z: [u16]) -> bool needs {
 }
 
 priv fn mb_set_suppressed_u(id_z: [u16]) needs {
-    port_guest_mem.GuestMemSys, ShlwapiBHost, ShlwapiBStateLease
+    port_guest_mem.GuestMemSys, ShlwapiBHost, ShlwapiBStateLease,
+    win32_rt_base.GuestIo
 } {
     let mod_va = shlb_alloc_w_str_u(SUPPRESS_KEY)
     let id_va = shlb_alloc_w_u(id_z)
@@ -259,7 +265,8 @@ priv fn mb_set_suppressed_u(id_z: [u16]) needs {
 }
 
 priv fn shlb_modal_dlg_proc_u(hwnd: u64, msg: u32, wp: u64, lp: u64) -> ShlwapiBUnlockedResult needs {
-    port_guest_mem.GuestMemSys, ShlwapiBHost, ShlwapiBStateLease
+    port_guest_mem.GuestMemSys, ShlwapiBHost, ShlwapiBStateLease,
+    win32_rt_base.GuestIo
 } {
     if hwnd == 0u64 || ShlwapiBHost.call_user(.CanInvokeGuestHooks, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == 0u64 {
         return .Handled(0u64)
@@ -348,7 +355,8 @@ priv fn shlb_modal_remove_token_u(token: u64) needs { ShlwapiBStateLease } {
 priv fn shlb_dialog_box_u(
     inst: u64, tmpl: u64, owner: u64, callback: u64, ctx: u64,
 ) -> ShlwapiBUnlockedResult needs {
-    port_guest_mem.GuestMemSys, ShlwapiBHost, ShlwapiBStateLease
+    port_guest_mem.GuestMemSys, ShlwapiBHost, ShlwapiBStateLease,
+    win32_rt_base.GuestIo
 } {
     let neg1 = 0xFFFF_FFFF_FFFF_FFFFu64
     if ShlwapiBHost.call_user(.CanInvokeGuestHooks, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == 0u64 {
@@ -385,7 +393,8 @@ priv fn shlb_dialog_box_u(
 priv fn shlb_message_box_check_ex_u(
     owner: u64, inst: u64, tmpl: u64, callback: u64, param: u64, fallback: u64, name_ptr: u64, wide: bool,
 ) -> ShlwapiBUnlockedResult needs {
-    port_guest_mem.GuestMemSys, ShlwapiBHost, ShlwapiBStateLease
+    port_guest_mem.GuestMemSys, ShlwapiBHost, ShlwapiBStateLease,
+    win32_rt_base.GuestIo
 } {
     let neg1 = 0xFFFF_FFFF_FFFF_FFFFu64
     let (id_opt, ierr) = mb_suppression_id(name_ptr, wide)
@@ -440,7 +449,7 @@ priv fn shlb_message_box_check_ex_u(
 priv fn shlb_vt_zone_add_page_u(
     hpage: u64,
     lparam: u64,
-) -> ShlwapiBUnlockedResult needs { port_guest_mem.GuestMemSys, ShlwapiBStateLease } {
+) -> ShlwapiBUnlockedResult needs { port_guest_mem.GuestMemSys, ShlwapiBStateLease, win32_rt_base.GuestIo } {
     let .Some(st) = ShlwapiBStateLease.take() else { return .StateUnavailable }
     let ret = vt_zone_add_page(mut st, hpage, lparam)
     ShlwapiBStateLease.put(move st)
@@ -462,7 +471,7 @@ priv fn shlb_zone_clear_active_u() needs { ShlwapiBStateLease } {
 priv fn shlb_zone_configure_w_u(
     hwnd: u64,
     url_va: u64,
-) -> ShlwapiBUnlockedResult needs { port_guest_mem.GuestMemSys, ShlwapiBHost, ShlwapiBStateLease } {
+) -> ShlwapiBUnlockedResult needs { port_guest_mem.GuestMemSys, ShlwapiBHost, ShlwapiBStateLease, win32_rt_base.GuestIo } {
     let .Some(st0) = ShlwapiBStateLease.take() else { return .StateUnavailable }
     if st0.in_zone {
         ShlwapiBStateLease.put(move st0)
@@ -598,7 +607,7 @@ priv const AC_WM_CHAR: u32 = 0x0102u32
 priv fn shlb_vt_autocomplete_commit_u(
     edit: u64,
     flags: u32,
-) needs { port_guest_mem.GuestMemSys, ShlwapiBHost, ShlwapiBStateLease } {
+) needs { port_guest_mem.GuestMemSys, ShlwapiBHost, ShlwapiBStateLease, win32_rt_base.GuestIo } {
     if ShlwapiBHost.call_user(.IsEditableControl, edit, 0u64, 0u64, 0u64, 0u64, 0u64) == 0u64 { return }
     if ShlwapiBHost.call_ole(.CoIsInitialized, 0u64, 0u64, 0u64, 0u64, 0u64) == 0u64 { return }
     let .Some(text) = ShlwapiBHost.edit_get_text(edit) else { return }
@@ -671,7 +680,7 @@ priv fn shlb_vt_autocomplete_subclass_u(
     lp: u64,
     id: u64,
     flags: u32,
-) -> ShlwapiBUnlockedResult needs { port_guest_mem.GuestMemSys, ShlwapiBHost, ShlwapiBStateLease } {
+) -> ShlwapiBUnlockedResult needs { port_guest_mem.GuestMemSys, ShlwapiBHost, ShlwapiBStateLease, win32_rt_base.GuestIo } {
     let .Some(st) = ShlwapiBStateLease.take() else { return .StateUnavailable }
     let sub_va = vtable_token(st, VT_AUTOCOMPLETE_SUBCLASS)
     ShlwapiBStateLease.put(move st)
@@ -693,11 +702,12 @@ priv fn shlb_vt_autocomplete_subclass_u(
 }
 
 /// Dispatch callback-invoking `win32_shlwapi_b` tokens under `ShlwapiBStateLease`.
-pub fn try_dispatch_unlocked(
+pub fn try_dispatch_unlocked_io(
     va: u64,
     a: Win64Args,
 ) -> ShlwapiBUnlockedResult needs {
-    port_guest_mem.GuestMemSys, ShlwapiBHost, ShlwapiBStateLease
+    port_guest_mem.GuestMemSys, ShlwapiBHost, ShlwapiBStateLease,
+    win32_rt_base.GuestIo
 } {
     if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
         if id == 17u32 {
@@ -766,4 +776,16 @@ pub fn try_dispatch_unlocked(
         }
     }
     .Fallback
+}
+
+/// Legacy wrapper delegating to `try_dispatch_unlocked_io` under `win32_rt_base.GuestIo.Direct`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> ShlwapiBUnlockedResult needs {
+    port_guest_mem.GuestMemSys, ShlwapiBHost, ShlwapiBStateLease
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
+    }
 }

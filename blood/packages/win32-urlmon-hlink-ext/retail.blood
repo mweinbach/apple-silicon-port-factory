@@ -13,7 +13,7 @@ pub fn urlmon_cdl_get_long_path_name_a(
     long_va: u64,
     short_va: u64,
     cch_buf: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let short_bytes = match read_ansi_bytes_checked(short_va, MAX_PATH_SCAN) {
         .Some(.Some(b)) => move b
         _ => {
@@ -54,7 +54,7 @@ pub fn urlmon_cdl_get_long_path_name_w(
     long_va: u64,
     short_va: u64,
     cch_buf: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let short_units = match read_wide_units_checked(short_va, MAX_PATH_SCAN) {
         .Some(.Some(u)) => move u
         _ => {
@@ -113,7 +113,7 @@ pub fn urlmon_zones_reinit(mut st: UrlmonHlinkState) -> i32 needs { UrlmonHlinkH
 priv fn strip_motw_url(
     mut st: UrlmonHlinkState,
     url_bytes: [u8],
-) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let url_va = state_heap_alloc(mut st, url_bytes.len() + 1u64, true)
     if url_va == 0u64 { return .None }
     if url_bytes.len() > 0u64 { wr_bytes(url_va, url_bytes) }
@@ -194,7 +194,7 @@ pub fn urlmon_get_mark_of_the_web(
     mut st: UrlmonHlinkState,
     url_va: u64,
     out_mark_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if out_mark_va == 0u64 || !accessible_bytes(out_mark_va, 8u64, true) { return E_POINTER }
     wr_u64(out_mark_va, 0u64)
     let url_bytes = match read_ansi_bytes_checked(url_va, MAX_URL_SCAN) {
@@ -231,7 +231,7 @@ priv fn resolve_private_clsspec(
     mut st: UrlmonHlinkState,
     pbc_va: u64,
     spec_va: u64,
-) -> Option<Guid> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } fails { HrError } {
+) -> Option<Guid> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } fails { HrError } {
     if !accessible_bytes(spec_va, 4u64, false) { fail .Hr(E_INVALIDARG) }
     let tyspec = rd_u32(spec_va)
     let needed: u64 = match tyspec {
@@ -354,7 +354,7 @@ pub fn urlmon_private_co_install(
     spec_va: u64,
     query_va: u64,
     code_base_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if pbc_va != 0u64 && !valid_com_vtable(st, pbc_va, 3u64) { return E_INVALIDARG }
     let cb_opt = match read_wide_units_checked(code_base_va, MAX_URL_SCAN) {
         .Some(v) => move v
@@ -429,7 +429,7 @@ pub fn urlmon_private_co_install(
 priv fn resolve_bind_host(
     mut st: UrlmonHlinkState,
     pcaller: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if pcaller == 0u64 || !valid_com_vtable(st, pcaller, 3u64) { return .None }
     let sp: u64 = if qi_checked(mut st, pcaller, IID_ISERVICEPROVIDER, 4u64) is .Some(p) {
         p
@@ -497,7 +497,7 @@ pub fn urlmon_download_w(
     pcaller: u64,
     url_va: u64,
     cb_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let units = match read_wide_units_checked(url_va, MAX_URL_SCAN) {
         .Some(.Some(u)) => move u
         _ => return E_INVALIDARG
@@ -591,7 +591,7 @@ pub fn urlmon_download_a(
     pcaller: u64,
     url_va: u64,
     cb_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let ansi = match read_ansi_bytes_checked(url_va, MAX_URL_SCAN) {
         .Some(.Some(b)) => move b
         _ => return E_INVALIDARG

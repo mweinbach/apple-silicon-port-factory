@@ -99,7 +99,7 @@ pub fn software_class_from_progid(name: str) -> Option<Guid> needs { UrlmonHlink
     .Some(g)
 }
 
-priv fn unit_key(unit_va: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+priv fn unit_key(unit_va: u64) -> Option<str> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if unit_va == 0u64 { return .None }
     let units = read_wide_units_z(unit_va, DEFAULT_MAX_STR_LEN)
     if units.is_empty() || units.len() >= DEFAULT_MAX_STR_LEN { return .None }
@@ -108,14 +108,14 @@ priv fn unit_key(unit_va: u64) -> Option<str> needs { port_guest_mem.GuestMemSys
     .Some(move key)
 }
 
-priv fn valid_spec(spec_va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn valid_spec(spec_va: u64) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     spec_va != 0u64 && rd_u32(spec_va) <= 6u32
 }
 
 priv fn spec_class(
     mut st: UrlmonHlinkState,
     spec_va: u64,
-) -> Option<Guid> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } fails { HrError } {
+) -> Option<Guid> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } fails { HrError } {
     let kind = rd_u32(spec_va)
     let payload = spec_va + 8u64
     if kind == 0u32 || kind == 6u32 {
@@ -153,7 +153,7 @@ priv fn spec_class(
     }
 }
 
-priv fn query_version(query_va: u64) -> (u32, u32) needs { port_guest_mem.GuestMemSys } {
+priv fn query_version(query_va: u64) -> (u32, u32) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if query_va == 0u64 { return (0u32, 0u32) }
     (rd_u32(query_va + 24u64), rd_u32(query_va + 28u64))
 }
@@ -161,7 +161,7 @@ priv fn query_version(query_va: u64) -> (u32, u32) needs { port_guest_mem.GuestM
 pub fn software_install_location(
     mut st: UrlmonHlinkState,
     url_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if url_va == 0u64 { return E_INVALIDARG }
     let text = read_wide_z(url_va)
     let .Ok(uri) = (try parse_uri(text, 0u32)) else { return INET_E_INVALID_URL }
@@ -195,7 +195,7 @@ pub fn urlmon_set_software_update_ad_state(
     ad_state: u32,
     ver_ms: u32,
     ver_ls: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ad_state > 3u32 { return E_INVALIDARG }
     let .Some(key) = unit_key(unit_va) else { return E_INVALIDARG }
     st.advertisements.insert(move key, Advertisement {
@@ -210,7 +210,7 @@ pub fn urlmon_get_software_update_info(
     st: UrlmonHlinkState,
     unit_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || rd_u32(out_va).to_u64() != SOFTDISTINFO_SIZE || rd_u32(out_va + 64u64) != 0u32 {
         return E_INVALIDARG
     }
@@ -237,7 +237,7 @@ pub fn urlmon_get_software_update_info(
     S_OK
 }
 
-pub fn urlmon_ie_install_scope(scope_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn urlmon_ie_install_scope(scope_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if scope_va == 0u64 { return E_POINTER }
     wr_u32(scope_va, 0u32)
     E_FAIL
@@ -248,7 +248,7 @@ pub fn urlmon_async_install_dist_unit(
     url_va: u64,
     reserved_va: u64,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if reserved_va != 0u64 || flags != 0u32 { return E_INVALIDARG }
     software_install_location(mut st, url_va)
 }
@@ -258,7 +258,7 @@ pub fn urlmon_fault_in_ie_feature(
     spec_va: u64,
     query_va: u64,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if !valid_spec(spec_va) || (flags & (7u32 ^ 0xFFFF_FFFFu32)) != 0u32 { return E_INVALIDARG }
     if (flags & 5u32) != 0u32 { return E_ACCESSDENIED }
     let id = match try spec_class(mut st, spec_va) {
@@ -300,7 +300,7 @@ pub fn urlmon_co_install(
     spec_va: u64,
     query_va: u64,
     code_base_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if ctx_va != 0u64 || flags != 0u32 || code_base_va != 0u64 || spec_va == 0u64 || query_va == 0u64 {
         return E_INVALIDARG
     }
@@ -342,7 +342,7 @@ pub fn urlmon_get_component_id_from_clsspec(
     mut st: UrlmonHlinkState,
     spec_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     write_null_out(out_va)
     if !valid_spec(spec_va) { return E_INVALIDARG }
@@ -375,7 +375,7 @@ pub fn urlmon_async_get_class_bits(
     pbc_va: u64,
     clsctx: u32,
     riid_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let .Some(iid) = rd_guid_opt(riid_va) else { return E_INVALIDARG }
     let class = rd_guid_opt(rclsid_va) ?? GUID_ZERO
     if class == GUID_ZERO {

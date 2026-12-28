@@ -140,7 +140,8 @@ priv fn view_paint(mut state: Shell32BState, id: u32, hwnd: u64) needs {
 }
 
 priv fn view_default_command(mut state: Shell32BState, id: u32) -> bool needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     let (obj_va, dlg_va) = if state.views.get_view(id) is .Some(v) { (v.obj_va, v.dialog_va) } else { return false }
     if dlg_va == 0u64 { return false }
@@ -151,7 +152,8 @@ priv fn view_default_command(mut state: Shell32BState, id: u32) -> bool needs {
 }
 
 priv fn view_toggle_check(mut state: Shell32BState, id: u32, expected_gen: u64, index: u64) -> bool needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(v) = state.views.remove(id) else { return false }
     if v.listing_gen != expected_gen || index >= v.rows.len() {
@@ -192,7 +194,7 @@ priv fn view_begin_edit_body(
     flags: u32,
     folder_va: u64,
     row_id: [u8],
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     let needed = SFGAO_CANMOVE | SFGAO_CANRENAME | SFGAO_FILESYSTEM
     let pva = alloc_scratch_bytes(mut state, row_id)
     let scratch = heap_alloc_raw(mut state, 16u64, false)
@@ -295,7 +297,7 @@ priv fn view_begin_edit(
     expected_gen: u64,
     index: u64,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     let .Some(v) = state.views.remove(id) else { return E_INVALIDARG }
     if view_check_thread_hwnd(v.hwnd) is .Err(hr) {
         let _ = state.views.insert(id, move v)
@@ -331,7 +333,8 @@ priv fn view_cancel_editor(mut state: Shell32BState, id: u32) needs { Shell32BHo
 }
 
 priv fn view_finish_edit(mut state: Shell32BState, id: u32, child: u64, commit: bool) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(v) = state.views.remove(id) else { return E_UNEXPECTED }
     let matches = if v.editor is .Some(ed) { ed.child == child } else { false }
@@ -397,7 +400,7 @@ priv fn view_editor_proc(
     lp: i64,
     _sub_id: u64,
     owner: u64,
-) -> i64 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> i64 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     let .Some(view_va) = state.view_windows.lookup(owner) else {
         return Shell32BHost.def_subclass_proc(hwnd, msg, wp, lp)
     }
@@ -444,7 +447,8 @@ priv fn view_editor_proc(
 }
 
 priv fn view_key_down(mut state: Shell32BState, id: u32, key: u64) -> bool needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     let (help, obj_va, browser_va) = if state.views.get_view(id) is .Some(v) {
         (v.help_mode, v.obj_va, v.browser_va)
@@ -505,7 +509,8 @@ priv fn view_key_down(mut state: Shell32BState, id: u32, key: u64) -> bool needs
 }
 
 priv fn view_arrange_column(mut state: Shell32BState, id: u32, column: u32) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     let (owner, lg, desc, ncols, folder_va, busy) = if state.views.get_view(id) is .Some(v) {
         (v.hwnd, v.listing_gen, v.has_sort && v.sort_col == column && !v.sort_desc, v.columns.len(), v.folder_va, v.loading || v.creating || v.opening_editor)
@@ -529,7 +534,8 @@ priv fn view_arrange_column(mut state: Shell32BState, id: u32, column: u32) -> i
 }
 
 priv fn view_click_header(mut state: Shell32BState, id: u32, x: i32, y: i32) -> bool needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     let (hh, width, col_opt) = if state.views.get_view(id) is .Some(v) {
         let hh = view_header_height(v)
@@ -553,7 +559,8 @@ priv fn view_click_header(mut state: Shell32BState, id: u32, x: i32, y: i32) -> 
 }
 
 priv fn view_click(mut state: Shell32BState, id: u32, x: i32, y: i32, keys: u64) needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     let (lg, ry, scroll, nrows, mark, single, was_sel) = if state.views.get_view(id) is .Some(v) {
         let ry = y - view_header_height(v)
@@ -603,7 +610,8 @@ priv fn view_click(mut state: Shell32BState, id: u32, x: i32, y: i32, keys: u64)
 }
 
 priv fn view_run_command(mut state: Shell32BState, id: u32, cmd: u32) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     if cmd == VIEW_CMD_LISTVIEW { return view_set_mode_by_id(mut state, id, FVM_LIST) }
     if cmd == VIEW_CMD_REPORTVIEW { return view_set_mode_by_id(mut state, id, FVM_DETAILS) }
@@ -618,7 +626,7 @@ priv fn view_proc(
     msg: u32,
     wp: u64,
     lp: i64,
-) -> i64 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> i64 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     let view_va: u64 = if msg == 0x0082u32 {
         match state.view_windows.remove(hwnd) {
             .Some(v) => v
@@ -741,7 +749,7 @@ priv fn rename_target_from_selection(
     owner: u64,
     folder_va: u64,
     child_va: u64,
-) -> Option<MenuRenameTarget> needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> Option<MenuRenameTarget> needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     if owner == 0u64 || Shell32BHost.get_window_thread_id(owner) != Shell32BHost.current_thread_id() {
         return .None
     }
@@ -779,7 +787,8 @@ priv fn rename_target_available(state: Shell32BState, menu_id: u32) -> bool need
 }
 
 priv fn rename_target_invoke(mut state: Shell32BState, menu_id: u32) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     if !rename_target_available(state, menu_id) { return E_UNEXPECTED }
     let (vid, pidl) = if state.menus.get_view(menu_id) is .Some(m) {
@@ -818,7 +827,8 @@ priv fn bg_checked_command(state: Shell32BState, view_va: u64, hwnd: u64) -> Res
 }
 
 priv fn bg_invoke(mut state: Shell32BState, view_va: u64, hwnd: u64, cmd: u32) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     if bg_checked_command(state, view_va, hwnd) is .Err(hr) { return hr }
     let .Some(vid) = state.view_by_va.lookup(view_va) else { return E_UNEXPECTED }
@@ -830,7 +840,8 @@ priv fn bg_invoke(mut state: Shell32BState, view_va: u64, hwnd: u64, cmd: u32) -
 // ---------------------------------------------------------------------------
 
 priv fn view_msg_target(mut state: Shell32BState, hwnd: u64) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     let tid = Shell32BHost.current_thread_id()
     if hwnd == 0u64 || Shell32BHost.get_window_thread_id(hwnd) != tid { return .None }
@@ -853,7 +864,8 @@ priv fn view_msg_target(mut state: Shell32BState, hwnd: u64) -> Option<u64> need
 }
 
 priv fn view_msg_child_pidl(raw_va: u64) -> Option<Vec<u8>> needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(id) = read_pidl_bytes(raw_va) else { return .None }
     let cb = (slice_u16(id.view_of(), 0u64) ?? 0u16).to_u64()
@@ -861,7 +873,8 @@ priv fn view_msg_child_pidl(raw_va: u64) -> Option<Vec<u8>> needs {
 }
 
 priv fn view_msg_selected(mut state: Shell32BState, vid: u32, out_va: u64) -> i64 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     if !writable(out_va, 8u64) { return 0i64 }
     wr_null_out(out_va)
@@ -900,7 +913,7 @@ priv fn view_order_rows(
     rids: Vec<Vec<u8>>,
     param: u64,
     descending: bool,
-) -> Option<Vec<u64>> needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> Option<Vec<u64>> needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     let n = rids.len()
     let order: Vec<u64> = Vec.with_capacity(n)
     let scratch: Vec<u64> = Vec.with_capacity(n)
@@ -994,7 +1007,7 @@ priv fn view_msg_stage(
     msg: u32,
     param: i64,
     descending: bool,
-) -> Option<ViewMsgChange> needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> Option<ViewMsgChange> needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     if msg == SFVM_MSG_REARRANGE {
         let .Some(perm) = view_order_rows(mut state, folder_va, rids, param.cast_unsigned(), descending) else {
             return .None
@@ -1106,7 +1119,7 @@ priv fn view_msg_dispatch(
     msg: u32,
     param: i64,
     descending: bool,
-) -> Option<i64> needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> Option<i64> needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     let .Some(view_va) = view_msg_target(mut state, hwnd) else { return .None }
     let .Some(vid) = state.view_by_va.lookup(view_va) else {
         let _ = com_release(mut state, view_va)
@@ -1202,7 +1215,8 @@ priv fn view_msg_dispatch(
 }
 
 priv fn view_msg_arrange(mut state: Shell32BState, hwnd: u64, column: u32, descending: bool) -> bool needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     view_msg_dispatch(mut state, hwnd, SFVM_MSG_REARRANGE, column.to_i64(), descending).is_some()
 }
@@ -1213,7 +1227,7 @@ pub fn sh_shell_folder_view_message(
     hwnd: u64,
     message: u32,
     param: i64,
-) -> i64 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> i64 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     let failure: i64 = if message == SFVM_MSG_ADD_OBJECT || message == SFVM_MSG_REMOVE_OBJECT || message == SFVM_MSG_UPDATE_OBJECT {
         -1i64
     } else if message == SFVM_MSG_REARRANGE || message == SFVM_MSG_GET_SELECTED {
@@ -1260,7 +1274,7 @@ pub fn sh_open_folder_and_select_items(
     count: u32,
     array_va: u64,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     if folder_va == 0u64 || (flags & ((OFASI_EDIT | OFASI_OPENDESKTOP) ^ 0xFFFF_FFFFu32)) != 0u32 {
         return E_INVALIDARG
     }

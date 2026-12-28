@@ -246,7 +246,7 @@ pub fn Win64Args.try_arg(a: Win64Args, index: u64) -> Option<u64> needs { port_g
             let .Some(off) = checked_add64(WIN64_STACK_ARG_OFFSET, slot) else { return .None }
             let .Some(va) = checked_add64(a.rsp, off) else { return .None }
             if !is_valid_guest_span(va, 8u64) { return .None }
-            .Some(rd_u64(va))
+            .Some(port_guest_mem.GuestMemSys.rd_u64(va))
         }
     }
 }
@@ -745,7 +745,7 @@ pub fn unlock_global(st: UrlmonHlinkState, handle: u64) needs { UrlmonHlinkHost 
     let _ = UrlmonHlinkHost.global_unlock(handle)
 }
 
-pub fn alloc_bstr_units(mut st: UrlmonHlinkState, units: [u16]) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+pub fn alloc_bstr_units(mut st: UrlmonHlinkState, units: [u16]) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let p = UrlmonHlinkHost.sys_alloc_string_len(units)
     if p != 0u64 { return p }
     let byte_len = units.len() * 2u64
@@ -760,12 +760,12 @@ pub fn alloc_bstr_units(mut st: UrlmonHlinkState, units: [u16]) -> u64 needs { p
     bstr
 }
 
-pub fn alloc_bstr(mut st: UrlmonHlinkState, s: str) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+pub fn alloc_bstr(mut st: UrlmonHlinkState, s: str) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let units = str_to_wunits(s)
     alloc_bstr_units(mut st, units.view_of())
 }
 
-pub fn alloc_bstr_empty(mut st: UrlmonHlinkState) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+pub fn alloc_bstr_empty(mut st: UrlmonHlinkState) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let empty: Vec<u16> = []
     alloc_bstr_units(mut st, empty.view_of())
 }
@@ -779,7 +779,7 @@ pub fn free_bstr(mut st: UrlmonHlinkState, bstr: u64) needs { port_guest_mem.Gue
     let _ = UrlmonHlinkHost.sys_free_string(bstr)
 }
 
-pub fn bstr_len(st: UrlmonHlinkState, bstr: u64) -> u32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+pub fn bstr_len(st: UrlmonHlinkState, bstr: u64) -> u32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if bstr == 0u64 { return 0u32 }
     if st.owned_bstrs.lookup(bstr) is .Some(n) { return n }
     if UrlmonHlinkHost.sys_string_len(bstr) is .Some(n) { return n }
@@ -787,7 +787,7 @@ pub fn bstr_len(st: UrlmonHlinkState, bstr: u64) -> u32 needs { port_guest_mem.G
     rd_u32(bstr - 4u64) / 2u32
 }
 
-pub fn alloc_co_wide(mut st: UrlmonHlinkState, s: str) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+pub fn alloc_co_wide(mut st: UrlmonHlinkState, s: str) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let units = str_to_wunits_z(s)
     let raw = wunits_to_le_bytes(units.view_of())
     let mem = alloc_co_task(mut st, raw.len())
@@ -796,14 +796,14 @@ pub fn alloc_co_wide(mut st: UrlmonHlinkState, s: str) -> u64 needs { port_guest
     mem
 }
 
-pub fn alloc_co_wide_opt(mut st: UrlmonHlinkState, s: Option<str>) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+pub fn alloc_co_wide_opt(mut st: UrlmonHlinkState, s: Option<str>) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     match s {
         .Some(v) => alloc_co_wide(mut st, v)
         .None => 0u64
     }
 }
 
-pub fn copy_task_wide(mut st: UrlmonHlinkState, src: u64) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } fails { HrError } {
+pub fn copy_task_wide(mut st: UrlmonHlinkState, src: u64) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } fails { HrError } {
     if src == 0u64 { return 0u64 }
     let units = read_wide_units_z(src, DEFAULT_MAX_STR_LEN)
     units.push(0u16)
@@ -822,7 +822,7 @@ priv fn alloc_one_vtbl(
     mut st: UrlmonHlinkState,
     slot_base: u32,
     count: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let va = state_heap_alloc(mut st, count.to_u64() * 8u64, false)
     if va == 0u64 { return 0u64 }
     for i in 0u64..count.to_u64() {
@@ -832,7 +832,7 @@ priv fn alloc_one_vtbl(
     va
 }
 
-pub fn ensure_vtables(mut st: UrlmonHlinkState) -> bool needs { port_guest_mem.GuestMemSys } {
+pub fn ensure_vtables(mut st: UrlmonHlinkState) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if st.vtables.initialized { return true }
     let v = ComVtables {
         initialized: true
@@ -874,13 +874,13 @@ pub fn ensure_vtables(mut st: UrlmonHlinkState) -> bool needs { port_guest_mem.G
     true
 }
 
-pub fn alloc_com_1(mut st: UrlmonHlinkState, vt0: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn alloc_com_1(mut st: UrlmonHlinkState, vt0: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let va = state_heap_alloc(mut st, 16u64, true)
     if va != 0u64 { wr_u64(va, vt0) }
     va
 }
 
-pub fn alloc_com_2(mut st: UrlmonHlinkState, vt0: u64, vt1: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn alloc_com_2(mut st: UrlmonHlinkState, vt0: u64, vt1: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let va = state_heap_alloc(mut st, 24u64, true)
     if va != 0u64 {
         wr_u64(va, vt0)
@@ -889,7 +889,7 @@ pub fn alloc_com_2(mut st: UrlmonHlinkState, vt0: u64, vt1: u64) -> u64 needs { 
     va
 }
 
-pub fn alloc_com_3(mut st: UrlmonHlinkState, vt0: u64, vt1: u64, vt2: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn alloc_com_3(mut st: UrlmonHlinkState, vt0: u64, vt1: u64, vt2: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let va = state_heap_alloc(mut st, 32u64, true)
     if va != 0u64 {
         wr_u64(va, vt0)
@@ -899,7 +899,7 @@ pub fn alloc_com_3(mut st: UrlmonHlinkState, vt0: u64, vt1: u64, vt2: u64) -> u6
     va
 }
 
-pub fn alloc_com_5(mut st: UrlmonHlinkState, vt0: u64, vt1: u64, vt2: u64, vt3: u64, vt4: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn alloc_com_5(mut st: UrlmonHlinkState, vt0: u64, vt1: u64, vt2: u64, vt3: u64, vt4: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let va = state_heap_alloc(mut st, 48u64, true)
     if va != 0u64 {
         wr_u64(va, vt0)
@@ -928,7 +928,7 @@ pub fn call_com_raw(
     obj: u64,
     slot: u64,
     extra_args: [u64],
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if obj == 0u64 || st.destroyed || st.com_depth >= MAX_COM_DEPTH { return .None }
     if !is_valid_guest_span(obj, 8u64) { return .None }
     let vtbl = rd_u64(obj)
@@ -943,9 +943,9 @@ pub fn call_com_raw(
     for i in 0u64..extra_args.len() { full.push(extra_args[i]) }
     st.com_depth += 1u32
     let res = if com_slot_from_va_at(st.dispatch_base, st.dispatch_stride, method) is .Some(com_slot) {
-        dispatch_com_slot_with_host(mut st, com_slot, Win64Args.from_slice(full.view_of()))
+        dispatch_com_slot_with_host_io(mut st, com_slot, Win64Args.from_slice(full.view_of()))
     } else if export_id_from_va_at(st.dispatch_base, st.dispatch_stride, method) is .Some(exp_id) {
-        dispatch_by_id_with_host(mut st, exp_id, Win64Args.from_slice(full.view_of()))
+        dispatch_by_id_with_host_io(mut st, exp_id, Win64Args.from_slice(full.view_of()))
     } else {
         UrlmonHlinkHost.call_guest(method, full.view_of())
     }
@@ -958,20 +958,20 @@ pub fn call_com_hr(
     obj: u64,
     slot: u64,
     extra_args: [u64],
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     match call_com_raw(mut st, obj, slot, extra_args) {
         .Some(v) => low_u32(v).cast_signed()
         .None => E_NOINTERFACE
     }
 }
 
-pub fn call_com_add_ref(mut st: UrlmonHlinkState, obj: u64) needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+pub fn call_com_add_ref(mut st: UrlmonHlinkState, obj: u64) needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if obj == 0u64 { return }
     let empty: Vec<u64> = []
     let _ = call_com_raw(mut st, obj, 1u64, empty.view_of())
 }
 
-pub fn call_com_release(mut st: UrlmonHlinkState, obj: u64) needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+pub fn call_com_release(mut st: UrlmonHlinkState, obj: u64) needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if obj == 0u64 { return }
     let empty: Vec<u64> = []
     let _ = call_com_raw(mut st, obj, 2u64, empty.view_of())
@@ -981,7 +981,7 @@ pub fn call_com_qi(
     mut st: UrlmonHlinkState,
     obj: u64,
     iid: Guid,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     match try call_com_qi_hr(mut st, obj, iid) {
         .Ok(p) => .Some(p)
         .Err(_) => .None
@@ -992,7 +992,7 @@ pub fn call_com_qi_hr(
     mut st: UrlmonHlinkState,
     obj: u64,
     iid: Guid,
-) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } fails { HrError } {
+) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } fails { HrError } {
     if obj == 0u64 { fail .Hr(E_NOINTERFACE) }
     let scratch = state_heap_alloc(mut st, 24u64, true)
     if scratch == 0u64 { fail .Hr(E_OUTOFMEMORY) }
@@ -1012,18 +1012,18 @@ pub fn call_com_qi_raw_out(
     obj: u64,
     iid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let args: [u64; 2] = [iid_va, out_va]
     call_com_hr(mut st, obj, 0u64, args)
 }
 
-pub fn alloc_temp_guid(mut st: UrlmonHlinkState, g: Guid) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn alloc_temp_guid(mut st: UrlmonHlinkState, g: Guid) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = state_heap_alloc(mut st, 16u64, false)
     if p != 0u64 { wr_guid(p, g) }
     p
 }
 
-pub fn alloc_temp_wide(mut st: UrlmonHlinkState, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn alloc_temp_wide(mut st: UrlmonHlinkState, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let units = str_to_wunits_z(s)
     let raw = wunits_to_le_bytes(units.view_of())
     let p = state_heap_alloc(mut st, raw.len(), false)
@@ -1031,7 +1031,7 @@ pub fn alloc_temp_wide(mut st: UrlmonHlinkState, s: str) -> u64 needs { port_gue
     p
 }
 
-pub fn valid_com_vtable(st: UrlmonHlinkState, obj: u64, min_slots: u64) -> bool needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+pub fn valid_com_vtable(st: UrlmonHlinkState, obj: u64, min_slots: u64) -> bool needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if !accessible_bytes(obj, 8u64, false) { return false }
     let vtbl = rd_u64(obj)
     let .Some(bytes) = checked_mul64(min_slots, 8u64) else { return false }
@@ -1050,7 +1050,7 @@ pub fn qi_checked(
     obj: u64,
     iid: Guid,
     min_slots: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if obj == 0u64 || !valid_com_vtable(st, obj, 1u64) { return .None }
     let .Some(out) = call_com_qi(mut st, obj, iid) else { return .None }
     let req = if min_slots < 3u64 { 3u64 } else { min_slots }
@@ -1058,7 +1058,7 @@ pub fn qi_checked(
     .Some(out)
 }
 
-pub fn release_if_valid(mut st: UrlmonHlinkState, obj: u64) needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+pub fn release_if_valid(mut st: UrlmonHlinkState, obj: u64) needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if obj != 0u64 && valid_com_vtable(st, obj, 3u64) {
         call_com_release(mut st, obj)
     }

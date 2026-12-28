@@ -168,7 +168,7 @@ pub fn sdb_find_first_named_tag(
     wanted: u32,
     key: u32,
     name_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     if wanted > 0xFFFFu32 || key > 0xFFFFu32 { return TAGID_NULL }
     let .Ok(name) = guest_rd_terminated_text(name_va, true, MAX_PATH_WCHARS) else { return TAGID_NULL }
     let .Some(db) = st.pdbs.get_view(handle) else { return TAGID_NULL }
@@ -185,7 +185,7 @@ priv fn query_data_inner(
     out_va: u64,
     size_va: u64,
     tag_va: u64,
-) -> Result<bool, u32> needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> Result<bool, u32> needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     if (kind_va != 0u64 && !guest_ok(kind_va, 4u64, true))
         || (size_va != 0u64 && !guest_ok(size_va, 4u64, true))
         || (tag_va != 0u64 && !guest_ok(tag_va, 4u64, true))
@@ -241,7 +241,7 @@ pub fn sdb_query_data_ex_tag_id(
     out_va: u64,
     size_va: u64,
     tag_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     if tag_va == 0u64 { return ERR_INVALID_PARAMETER }
     match query_data_inner(st, handle, false, exe, name_va, kind_va, out_va, size_va, tag_va) {
         .Ok(_) => 0u32
@@ -258,7 +258,7 @@ pub fn sdb_query_data_ex(
     out_va: u64,
     size_va: u64,
     tag_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     match query_data_inner(st, handle, true, exe, name_va, kind_va, out_va, size_va, tag_va) {
         .Ok(_) => 0u32
         .Err(e) => e
@@ -273,7 +273,7 @@ pub fn sdb_query_data(
     kind_va: u64,
     out_va: u64,
     size_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     match query_data_inner(st, handle, true, exe, name_va, kind_va, out_va, size_va, 0u64) {
         .Ok(_) => 0u32
         .Err(e) => e
@@ -284,7 +284,7 @@ pub fn sdb_query_data(
 // 6 `information.rs` exports
 // ---------------------------------------------------------------------------
 
-pub fn sdb_is_standard_database(id_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+pub fn sdb_is_standard_database(id_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     let .Some(g) = guest_rd_guid(id_va) else { return 0u32 }
     bool_to_u32(g == guid_sysmain() || g == guid_messages() || g == guid_msimain() || g == guid_drvmain())
 }
@@ -292,7 +292,7 @@ pub fn sdb_is_standard_database(id_va: u64) -> u32 needs { port_guest_mem.GuestM
 pub fn sdb_get_standard_database_guid(
     flags: u32,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     let id = match flags {
         0x8003_0000u32 => guid_sysmain()
         0x8002_0000u32 => guid_msimain()
@@ -331,7 +331,7 @@ priv fn write_db_metadata(
     mut st: ApphelpExtState,
     move meta: DbMetadata,
     info_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if meta.desc_text is .Some(text) {
         let va = alloc_local_wide_str_z(mut st, text)
         if va == 0u64 { return 0u32 }
@@ -346,7 +346,7 @@ pub fn sdb_get_database_information(
     mut st: ApphelpExtState,
     pdb: u64,
     info_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     if !guest_ok(info_va, 40u64, true) { return 0u32 }
     let meta_opt: Option<DbMetadata> = match st.pdbs.get_view(pdb) {
         .Some(db) => pdb_metadata(db.major_version, db.minor_version, db.bytes.view_of(), db.stringtable_id)
@@ -360,7 +360,7 @@ pub fn sdb_get_database_information_by_name(
     mut st: ApphelpExtState,
     path_va: u64,
     info_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     if !guest_ok(info_va, 40u64, true) {
         set_last_err(ERR_INVALID_PARAMETER)
         return 0u32
@@ -383,7 +383,7 @@ pub fn sdb_get_database_information_by_name(
 pub fn sdb_free_database_information(
     mut st: ApphelpExtState,
     info_va: u64,
-) needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     if !guest_ok(info_va, 40u64, true) { return }
     let slot = info_va + 16u64
     let ptr = guest_rd_u64(slot) ?? 0u64
@@ -421,7 +421,7 @@ pub fn sdb_read_apphelp_details_data(
     mut st: ApphelpExtState,
     pdb: u64,
     data_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     if pdb == 0u64 || !guest_ok(data_va, 80u64, false) || !guest_ok(data_va, 80u64, true) {
         return 0u32
     }

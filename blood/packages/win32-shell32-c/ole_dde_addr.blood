@@ -15,7 +15,8 @@ namespace win32_shell32_c
 // ---------------------------------------------------------------------------
 
 priv fn ole_write_text(dst: u64, src: u64, limit: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     let units: Vec<u16> = if limit == 0u64 {
         []
@@ -39,7 +40,8 @@ priv fn ole_write_text(dst: u64, src: u64, limit: u64) -> i32 needs {
 /// `#78` `OleStrToStrN` and `#79` `StrToOleStrN` (Win64 selects the wide branch).
 /// Returns the number of UTF-16 code units copied (without NUL), preserving surrogates.
 pub fn ole_text_copy_n(dst: u64, capacity: i32, src: u64, _input_count: i32) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     if capacity == 0i32 {
         let .Ok(u) = checked_u16_units(dst, DEFAULT_MAX_STR_LEN) else { return WIN32_FALSE }
@@ -54,14 +56,16 @@ pub fn ole_text_copy_n(dst: u64, capacity: i32, src: u64, _input_count: i32) -> 
 
 /// `#163` `StrToOleStr` (unbounded copy up to `DEFAULT_MAX_STR_LEN`).
 pub fn ole_text_copy(dst: u64, src: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     ole_write_text(dst, src, std.u64.MAX)
 }
 
 /// `#96` `StrRetToStrN` legacy wrapper over `StrRetToBufW`.
 pub fn ole_text_strret(dst: u64, capacity: u32, src: u64, pidl: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     if !accessible(src, 4u64, 1u64, false)
         || (capacity != 0u32 && !accessible(dst, 1u64, 2u64, true)) {
@@ -265,7 +269,8 @@ pub fn init_network_address_control(mut state: Shell32CState) -> i32 needs {
 }
 
 priv fn netaddr_get_address(hwnd: u64, mask: u32, output: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     if !readable(output, NC_ADDRESS_SIZE, 1u64) || !writable(output, NC_ADDRESS_SIZE, 1u64) {
         return E_INVALIDARG
@@ -299,7 +304,7 @@ priv fn netaddr_get_address(hwnd: u64, mask: u32, output: u64) -> i32 needs {
     }
 }
 
-priv fn netaddr_show_error(hwnd: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+priv fn netaddr_show_error(hwnd: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     let title = str_to_utf16le_z("Invalid network address")
     let text = str_to_utf16le_z("Enter a network address of an allowed type.")
     let total = 32u64 + title.len() + text.len()
@@ -321,7 +326,8 @@ priv fn netaddr_show_error(hwnd: u64) -> i32 needs { port_guest_mem.GuestMemSys,
 }
 
 pub fn network_wndproc(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     if msg < NCM_GETADDRESS || msg > NCM_DISPLAYERRORTIP {
         return Shell32CHost.edit_wndproc(hwnd, msg, wp, i64_to_u64(lp))

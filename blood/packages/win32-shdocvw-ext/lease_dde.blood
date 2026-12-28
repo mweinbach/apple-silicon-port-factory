@@ -42,7 +42,8 @@ priv fn shd_ext_alloc_wstr_u(s: str) -> u64 needs {
 }
 
 priv fn shd_held_com_dec_u(id: u64) needs {
-    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease
+    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease,
+    win32_rt_base.GuestIo
 } {
     if id == 0u64 { return }
     let release_ptr = 0u64
@@ -62,7 +63,8 @@ priv fn shd_held_com_dec_u(id: u64) needs {
 }
 
 priv fn shd_iecf_finalize_u(id: u64) needs {
-    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease
+    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease,
+    win32_rt_base.GuestIo
 } {
     let held_id = 0u64
     if ShdocvwExtStateLease.take() is .Some(st) {
@@ -80,7 +82,8 @@ priv fn shd_iecf_finalize_u(id: u64) needs {
 }
 
 priv fn shd_iecf_unpin_u(id: u64) needs {
-    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease
+    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease,
+    win32_rt_base.GuestIo
 } {
     let check = false
     if ShdocvwExtStateLease.take() is .Some(st) {
@@ -96,7 +99,8 @@ priv fn shd_iecf_unpin_u(id: u64) needs {
 }
 
 priv fn shd_iecf_release_raw_u(this_va: u64) -> Option<u32> needs {
-    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease
+    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = ShdocvwExtStateLease.take() else { return .None }
     if st.destroyed {
@@ -130,7 +134,8 @@ priv fn shd_iecf_release_raw_u(this_va: u64) -> Option<u32> needs {
 }
 
 priv fn shd_iecf_release_u(this_va: u64) -> ShdocvwExtUnlockedResult needs {
-    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease
+    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = ShdocvwExtStateLease.take() else { return .StateUnavailable }
     let dead = st.destroyed
@@ -148,7 +153,8 @@ priv fn shd_iecf_create_instance_u(
     riid_va: u64,
     ppv_va: u64,
 ) -> ShdocvwExtUnlockedResult needs {
-    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease
+    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease,
+    win32_rt_base.GuestIo
 } {
     let iid_opt = read_guid_checked(riid_va)
     let .Some(st) = ShdocvwExtStateLease.take() else { return .StateUnavailable }
@@ -191,7 +197,7 @@ priv fn shd_iecf_create_instance_u(
     let (hr, local_out) = if scratch == 0u64 {
         (E_OUTOFMEMORY, 0u64)
     } else {
-        let _ = (try port_guest_mem.write_from(scratch, iid.bytes)).is_ok()
+        let _ = win32_rt_base.write_bytes_io(scratch, iid.bytes)
         let out_va = scratch + 16u64
         wr_u64_raw(out_va, 0u64)
         let qhr = checked_slot_hr(ptr, 0u64, scratch, out_va, 0u64, 0u64, 0u64, 0u64, 0u64)
@@ -220,7 +226,8 @@ priv fn shd_iecf_create_instance_u(
 }
 
 priv fn shd_iecf_lock_server_u(this_va: u64, f_lock: i32) -> ShdocvwExtUnlockedResult needs {
-    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease
+    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = ShdocvwExtStateLease.take() else { return .StateUnavailable }
     if st.destroyed {
@@ -306,7 +313,8 @@ priv fn shd_iedde_automation_started_u() needs { ShdocvwExtHost, ShdocvwExtState
 }
 
 priv fn shd_ie_on_first_browser_creation_u(punk: u64) -> ShdocvwExtUnlockedResult needs {
-    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease
+    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st0) = ShdocvwExtStateLease.take() else { return .StateUnavailable }
     let dead = st0.destroyed
@@ -420,7 +428,8 @@ priv fn shd_ie_on_first_browser_creation_u(punk: u64) -> ShdocvwExtUnlockedResul
 }
 
 priv fn shd_ie_clean_up_automation_object_u() -> ShdocvwExtUnlockedResult needs {
-    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease
+    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st0) = ShdocvwExtStateLease.take() else { return .StateUnavailable }
     let dead = st0.destroyed
@@ -515,7 +524,8 @@ priv fn shd_handle_www_list_windows_u(id_inst: u32, hsz_return: u64) -> u64 need
 }
 
 priv fn shd_handle_www_get_window_info_u(id_inst: u32, hsz_return: u64, item: str) -> u64 needs {
-    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease
+    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease,
+    win32_rt_base.GuestIo
 } {
     let target_hwnd = match shd_parse_winitem_u(item, 0u64) {
         .Some((.Window(w), _)) => w.hwnd
@@ -555,7 +565,8 @@ priv fn shd_handle_www_get_window_info_u(id_inst: u32, hsz_return: u64, item: st
 }
 
 priv fn shd_handle_www_activate_u(id_inst: u32, hsz_return: u64, item: str) -> (u64, bool) needs {
-    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease
+    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease,
+    win32_rt_base.GuestIo
 } {
     let resolved: Option<DdeWinItem> = match shd_parse_winitem_u(item, 0u64) {
         .Some((.Window(w), _)) => .Some(w)
@@ -606,7 +617,7 @@ priv fn shd_handle_www_open_url_u(
     hsz_return: u64,
     item: str,
     new_window: bool,
-) -> (u64, bool) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease } {
+) -> (u64, bool) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease, win32_rt_base.GuestIo } {
     if item.is_empty() || item.starts_with("*") { return (0u64, false) }
     let .Some((url, p1)) = parse_dde_qstring(item, 0u64) else { return (0u64, false) }
     if url.is_empty() { return (0u64, false) }
@@ -644,7 +655,8 @@ priv fn shd_iedde_callback_u(
     first: u64,
     second: u64,
 ) -> ShdocvwExtUnlockedResult needs {
-    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease
+    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease,
+    win32_rt_base.GuestIo
 } {
     let tid = ShdocvwExtHost.current_tid()
     let .Some(st) = ShdocvwExtStateLease.take() else { return .StateUnavailable }

@@ -38,7 +38,7 @@ priv struct ParsedAssocVerb {
     pub params: Option<str>
 }
 
-priv fn retail_read_wide(ptr: u64, max_units: u64) -> (Option<str>, i32) needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+priv fn retail_read_wide(ptr: u64, max_units: u64) -> (Option<str>, i32) needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return (.None, E_INVALIDARG) }
     let units: Vec<u16> = []
     for i in 0u64..=max_units {
@@ -52,14 +52,14 @@ priv fn retail_read_wide(ptr: u64, max_units: u64) -> (Option<str>, i32) needs {
     (.None, E_INVALIDARG)
 }
 
-priv fn retail_read_wide_opt(ptr: u64, max_units: u64) -> (Option<Option<str>>, i32) needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+priv fn retail_read_wide_opt(ptr: u64, max_units: u64) -> (Option<Option<str>>, i32) needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return (.Some(.None), S_OK) }
     let (opt, hr) = retail_read_wide(ptr, max_units)
     if hr < 0i32 { return (.None, hr) }
     (.Some(opt), S_OK)
 }
 
-priv fn retail_read_multi_wide(ptr: u64) -> (Option<Vec<str>>, i32) needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+priv fn retail_read_multi_wide(ptr: u64) -> (Option<Vec<str>>, i32) needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     let list: Vec<str> = []
     let off: u64 = 0u64
     while true {
@@ -115,7 +115,7 @@ priv fn retail_format_assoc_cmd(
     flags: u32,
     app: str,
     params_opt: Option<str>,
-) -> (str, u32) needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+) -> (str, u32) needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     let params_str = match params_opt {
         .Some(p) => if p.is_empty() { "\"%1\"" } else { p }
         .None => "\"%1\""
@@ -168,7 +168,7 @@ priv fn retail_open_subkey(
     subkey: str,
     sam: u32,
     create: bool,
-) -> (u64, i32) needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+) -> (u64, i32) needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     if parent == 0u64 { return (0u64, HR_NO_ASSOCIATION) }
     let sub_va = alloc_scratch_w_str(mut state, subkey)
     let out_va = internal_heap_alloc(mut state, 8u64, true)
@@ -194,7 +194,7 @@ priv fn retail_set_reg_str(
     sub: Option<str>,
     value: str,
     reg_type: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     let sub_va = match sub {
         .Some(s) => alloc_scratch_w_str(mut state, s)
         .None => 0u64
@@ -208,7 +208,7 @@ priv fn retail_set_reg_str(
     st
 }
 
-priv fn restore_pinv_dp(pinv: u64, empty_ptr: u64, installed: bool) needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+priv fn restore_pinv_dp(pinv: u64, empty_ptr: u64, installed: bool) needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     if installed && valid_buffer(pinv, SHINVOKEPARAMS_SIZE, true) {
         if (rd_u64(pinv + 22u64) ?? 0u64) == empty_ptr {
             let _ = wr_u64(pinv + 22u64, 0u64)
@@ -221,7 +221,7 @@ priv fn fn_iunknown_cp_invoke_indirect(
     punk: u64,
     riid_cp: u64,
     pinv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     if punk == 0u64 { return E_NOINTERFACE }
     if !valid_table(punk, 0u64)
         || !valid_buffer(riid_cp, 16u64, false)
@@ -383,7 +383,7 @@ priv fn fn_iunknown_do_ctx_menu_popup(
     punk_cm: u64,
     flags: u32,
     pt: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     if punk_site == 0u64 { return E_FAIL }
     if !valid_table(punk_site, 0u64) { return E_POINTER }
     let (hr, site) = com_query_service_guid(mut state, punk_site, IID_ICONTEXT_MENU_SITE, IID_ICONTEXT_MENU_SITE, false)
@@ -399,7 +399,7 @@ priv fn fn_assoc_make_progid(
     app_va: u64,
     progid_va: u64,
     out_key_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     if app_va == 0u64 || progid_va == 0u64 { return E_INVALIDARG }
     if !valid_buffer(progid_va, ASSOCPROGID_SIZE, false) { return E_POINTER }
     if out_key_va != 0u64 && !valid_buffer(out_key_va, 8u64, true) { return E_POINTER }
@@ -536,7 +536,7 @@ priv fn query_assoc_exe(
     pqa: u64,
     assoc_flags: u32,
     verb_opt: Option<str>,
-) -> Option<str> needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+) -> Option<str> needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     let verb_va = match verb_opt {
         .Some(v) => alloc_scratch_w_str(mut state, v)
         .None => 0u64
@@ -568,7 +568,7 @@ priv fn copy_verb_if_new(
     hk_shell_src: u64,
     hk_app_dst: u64,
     verb_name: str,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     let sub_va = alloc_scratch_w_str(mut state, "shell\\${verb_name}")
     let meta = internal_heap_alloc(mut state, 12u64, true)
     if sub_va == 0u64 || meta == 0u64 {
@@ -598,7 +598,7 @@ priv fn fn_assoc_make_app_by_key_w(
     flags: u32,
     key: u64,
     verb_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     let (vopt, vhr) = retail_read_wide_opt(verb_va, 255u64)
     let .Some(verb_str) = vopt else { return vhr }
     if verb_str is .Some(v) {
@@ -723,7 +723,7 @@ priv fn fn_assoc_make_app_by_key_a(
     flags: u32,
     key: u64,
     verb_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost, win32_rt_base.GuestIo } {
     if verb_va == 0u64 { return fn_assoc_make_app_by_key_w(mut state, flags, key, 0u64) }
     let bytes: Vec<u8> = []
     for i in 0u64..=255u64 {

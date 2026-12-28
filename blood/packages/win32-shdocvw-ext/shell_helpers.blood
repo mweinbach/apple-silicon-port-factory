@@ -28,10 +28,10 @@ priv fn sh_query_attributes(
     folder_va: u64,
     child_va: u64,
     rgf_in_out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let attrs = rd_u32_raw(rgf_in_out_va)
     let empty_desktop = child_va == 0u64
-        || !ShdocvwExtHost.is_accessible(child_va, 2u64, false)
+        || !host_guest_accessible(child_va, 2u64, false)
         || rd_u16_raw(child_va) == 0u16
     let scratch = heap_alloc(mut state, 16u64)
     if scratch == 0u64 { return E_OUTOFMEMORY }
@@ -50,7 +50,7 @@ priv fn sh_query_attributes(
         .Ok(v) => low_i32(v)
         .Err(_) => E_FAIL
     }
-    if hr >= 0i32 && ShdocvwExtHost.is_accessible(rgf_in_out_va, 4u64, true) {
+    if hr >= 0i32 && host_guest_accessible(rgf_in_out_va, 4u64, true) {
         wr_u32_raw(rgf_in_out_va, out_attrs)
     }
     hr
@@ -62,8 +62,8 @@ pub fn ie_get_attributes_of(
     mut state: ShdocvwExtState,
     pidl_va: u64,
     rgf_in_out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
-    if pidl_va == 0u64 || rgf_in_out_va == 0u64 || !ShdocvwExtHost.is_accessible(rgf_in_out_va, 4u64, true) {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
+    if pidl_va == 0u64 || rgf_in_out_va == 0u64 || !host_guest_accessible(rgf_in_out_va, 4u64, true) {
         return E_INVALIDARG
     }
     let (folder, child) = match sh_bind_parent(pidl_va) {
@@ -82,8 +82,8 @@ pub fn ie_bind_to_object_ex(
     pbc_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
-    if ppv_va == 0u64 || !ShdocvwExtHost.is_accessible(ppv_va, 8u64, true) {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
+    if ppv_va == 0u64 || !host_guest_accessible(ppv_va, 8u64, true) {
         return E_INVALIDARG
     }
     wr_u64_raw(ppv_va, 0u64)
@@ -91,7 +91,7 @@ pub fn ie_bind_to_object_ex(
     let .Some(iid) = read_guid_checked(riid_va) else { return E_INVALIDARG }
     match ShdocvwExtHost.sh_bind_to_object(0u64, pidl_va, pbc_va, iid) {
         .Ok(obj) => {
-            if ShdocvwExtHost.is_accessible(ppv_va, 8u64, true) {
+            if host_guest_accessible(ppv_va, 8u64, true) {
                 wr_u64_raw(ppv_va, obj)
                 S_OK
             } else {
@@ -108,7 +108,7 @@ pub fn ie_bind_to_object(
     pidl_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     ie_bind_to_object_ex(pidl_va, 0u64, riid_va, ppv_va)
 }
 
@@ -121,15 +121,15 @@ pub fn ie_get_name_and_flags(
     psz_buf_va: u64,
     cch_buf: u32,
     rgf_in_out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     if pidl_va == 0u64 { return E_INVALIDARG }
     if psz_buf_va != 0u64 {
-        if cch_buf == 0u32 || !ShdocvwExtHost.is_accessible(psz_buf_va, 2u64, true) {
+        if cch_buf == 0u32 || !host_guest_accessible(psz_buf_va, 2u64, true) {
             return E_INVALIDARG
         }
         wr_u16_raw(psz_buf_va, 0u16)
     }
-    if rgf_in_out_va != 0u64 && !ShdocvwExtHost.is_accessible(rgf_in_out_va, 4u64, true) {
+    if rgf_in_out_va != 0u64 && !host_guest_accessible(rgf_in_out_va, 4u64, true) {
         return E_INVALIDARG
     }
     let (folder, child) = match sh_bind_parent(pidl_va) {
@@ -175,15 +175,15 @@ pub fn ie_get_display_name(
     pidl_va: u64,
     pwsz_name_va: u64,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     if pidl_va == 0u64 || pwsz_name_va == 0u64 { return E_INVALIDARG }
     ie_get_name_and_flags(mut state, pidl_va, flags, pwsz_name_va, INTERNET_MAX_URL_LENGTH.to_u32(), 0u64)
 }
 
 /// `SHDOCVW.#171` (`_DeletePidlDPA`): destroy a `comctl32` DPA and free every
 /// non-null PIDL element via `shell32::ILFree`.
-pub fn delete_pidl_dpa(hdpa: u64) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
-    if hdpa == 0u64 || !ShdocvwExtHost.is_accessible(hdpa, 4u64, false) { return }
+pub fn delete_pidl_dpa(hdpa: u64) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
+    if hdpa == 0u64 || !host_guest_accessible(hdpa, 4u64, false) { return }
     let raw_count = rd_u32_raw(hdpa).cast_signed()
     let count = if raw_count > 0i32 { raw_count.to_u64() } else { 0u64 }
     let cap = if count < SH_MAX_DPA_PREALLOC { count } else { SH_MAX_DPA_PREALLOC }
@@ -206,7 +206,7 @@ pub fn ie_create_from_path_cp_with_bc_w(
     _cp: u32,
     psz_path_va: u64,
     pbc_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let .Some(units) = read_wide_bounded(psz_path_va, MAX_WIDE_SCAN) else { return 0u64 }
     if units.is_empty() { return 0u64 }
     let raw = u16_units_to_str_lossy(units.view_of())
@@ -252,7 +252,7 @@ pub fn ie_create_from_path_cp_with_bc_a(
     cp: u32,
     psz_path_va: u64,
     pbc_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     if psz_path_va == 0u64 { return 0u64 }
     let .Some(bytes) = read_cstr_bytes_checked(psz_path_va, MAX_WIDE_SCAN + 1u64) else {
         return 0u64

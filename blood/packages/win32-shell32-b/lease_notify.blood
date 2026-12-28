@@ -17,7 +17,7 @@ priv fn s32b_notify_lock_unlocked(
     pid: u32,
     pidls_va: u64,
     event_va: u64,
-) -> Shell32BUnlockedResult needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease } {
+) -> Shell32BUnlockedResult needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease, win32_rt_base.GuestIo } {
     let .Some(probe) = Shell32BStateLease.take() else { return .StateUnavailable }
     let dead = probe.destroyed
     Shell32BStateLease.put(move probe)
@@ -87,7 +87,7 @@ priv fn s32b_deliver_change_unlocked(
     item1_va: u64,
     item2_va: u64,
     notify_internals: bool,
-) -> Shell32BUnlockedResult needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease } {
+) -> Shell32BUnlockedResult needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease, win32_rt_base.GuestIo } {
     let .Some(probe) = Shell32BStateLease.take() else { return .StateUnavailable }
     let dead = probe.destroyed
     Shell32BStateLease.put(move probe)
@@ -174,7 +174,7 @@ priv fn s32b_notify_receive_unlocked(
     flags: u32,
     pidl1_va: u64,
     pidl2_va: u64,
-) -> Shell32BUnlockedResult needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease } {
+) -> Shell32BUnlockedResult needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease, win32_rt_base.GuestIo } {
     let .Some(probe) = Shell32BStateLease.take() else { return .StateUnavailable }
     let dead = probe.destroyed
     Shell32BStateLease.put(move probe)
@@ -218,7 +218,8 @@ priv fn s32b_notify_receive_unlocked(
 }
 
 priv fn s32b_reg_receive_unlocked(handle: u64, pid: u32) -> Shell32BUnlockedResult needs {
-    port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease
+    port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(probe) = Shell32BStateLease.take() else { return .StateUnavailable }
     let dead = probe.destroyed
@@ -242,7 +243,7 @@ priv fn s32b_reg_receive_unlocked(handle: u64, pid: u32) -> Shell32BUnlockedResu
         set_last_error(ERR_INVALID_DATA)
         return .Handled(i32_to_u64(WIN32_FALSE))
     }
-    let payload_len = port_guest_mem.GuestMemSys.rd_u32(base_va - NOTIFY_SHARED_PREFIX).to_u64()
+    let payload_len = gio_rd_u32(base_va - NOTIFY_SHARED_PREFIX).to_u64()
     if payload_len < CHANGEREG_HEADER_SIZE
         || payload_len > extent - NOTIFY_SHARED_PREFIX
         || payload_len > CHANGEREG_MAX_PAYLOAD

@@ -266,14 +266,14 @@ pub fn detected_mime(
 // Media type registration & CLSID lookup (`urlmon/media.rs`)
 // ---------------------------------------------------------------------------
 
-priv fn read_media_name(ptr: u64) -> str needs { port_guest_mem.GuestMemSys } fails { HrError } {
+priv fn read_media_name(ptr: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } fails { HrError } {
     if ptr == 0u64 { fail .Hr(E_INVALIDARG) }
     let bytes = read_ansi_bytes_z(ptr, MAX_FORMAT_NAME + 1u64)
     if bytes.len() > MAX_FORMAT_NAME { fail .Hr(E_INVALIDARG) }
     media_canonical(bytes_to_str_lossy(bytes.view_of()))?
 }
 
-priv fn read_media_names(count: u32, input_va: u64) -> Vec<str> needs { port_guest_mem.GuestMemSys } fails { HrError } {
+priv fn read_media_names(count: u32, input_va: u64) -> Vec<str> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } fails { HrError } {
     if count == 0u32 || input_va == 0u64 || count > REGISTERED_FORMAT_COUNT {
         fail .Hr(E_INVALIDARG)
     }
@@ -290,7 +290,7 @@ pub fn urlmon_register_media_types(
     count: u32,
     input_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     let list = read_media_names(count, input_va) catch {
         HrError.Hr(hr) => return hr
@@ -317,7 +317,7 @@ pub fn urlmon_find_media_type(
     st: UrlmonHlinkState,
     input_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     let name = read_media_name(input_va) catch { HrError.Hr(hr) => return hr }
     let fmt = st.media_formats.lookup(name) ?? UrlmonHlinkHost.global_find_atom_w(name)
@@ -333,7 +333,7 @@ pub fn urlmon_register_media_type_class(
     input_va: u64,
     classes_va: u64,
     reserved: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ctx_va == 0u64 || classes_va == 0u64 || reserved != 0u32 { return E_INVALIDARG }
     let list = read_media_names(count, input_va) catch {
         HrError.Hr(hr) => return hr
@@ -386,7 +386,7 @@ pub fn urlmon_find_media_type_class(
     input_va: u64,
     out_va: u64,
     reserved: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if ctx_va == 0u64 || out_va == 0u64 || reserved != 0u32 { return E_INVALIDARG }
     let name = read_media_name(input_va) catch { HrError.Hr(hr) => return hr }
     match try media_find_class(st, ctx_va, name) {
@@ -407,7 +407,7 @@ pub fn urlmon_get_class_file_or_mime(
     mime_va: u64,
     reserved: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || reserved != 0u32 || (buf_va == 0u64 && size != 0u32)
         || (filename_va == 0u64 && mime_va == 0u64 && size == 0u32)
     {
@@ -447,7 +447,7 @@ pub fn urlmon_co_get_class_object_from_url(
     reserved: u64,
     iid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     write_null_out(out_va)
     let .Some(class_in) = rd_guid_opt(clsid_va) else { return E_INVALIDARG }

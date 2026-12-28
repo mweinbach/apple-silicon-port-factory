@@ -32,7 +32,7 @@ priv fn empty_builder_slots() -> Vec<BuilderStrSlot> {
 priv fn alloc_builder_slot_str(
     mut st: UrlmonHlinkState,
     text: str,
-) -> Option<BuilderStrSlot> needs { port_guest_mem.GuestMemSys } {
+) -> Option<BuilderStrSlot> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let units = str_to_wunits_z(text)
     let raw = wunits_to_le_bytes(units.view_of())
     let va = state_heap_alloc(mut st, raw.len(), false)
@@ -49,7 +49,7 @@ priv fn alloc_builder_slot_str(
 priv fn alloc_builder_slot_units(
     mut st: UrlmonHlinkState,
     units: [u16],
-) -> Option<BuilderStrSlot> needs { port_guest_mem.GuestMemSys } {
+) -> Option<BuilderStrSlot> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = wunits_to_le_bytes(units)
     let va = state_heap_alloc(mut st, raw.len() + 2u64, false)
     if va == 0u64 { return .None }
@@ -74,7 +74,7 @@ priv fn free_builder_slots(mut st: UrlmonHlinkState, slots: Vec<BuilderStrSlot>)
 priv fn builder_entry_from_base(
     mut st: UrlmonHlinkState,
     base: u64,
-) -> UriBuilderEntry needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } fails { HrError } {
+) -> UriBuilderEntry needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } fails { HrError } {
     if base == 0u64 {
         return UriBuilderEntry {
             refs: 1u32
@@ -235,7 +235,7 @@ priv fn builder_build(
     builder_flags: u32,
     encoding_mask: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     write_null_out(out_va)
     let .Some(e) = st.uri_builders.remove(this) else { return E_INVALIDARG }
@@ -268,7 +268,7 @@ priv fn builder_build(
     new_uri_obj(mut st, move parsed, out_va)
 }
 
-priv fn builder_get_str(st: UrlmonHlinkState, this: u64, prop: u32, len_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn builder_get_str(st: UrlmonHlinkState, this: u64, prop: u32, len_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if len_va == 0u64 || out_va == 0u64 {
         if len_va != 0u64 { wr_u32(len_va, 0u32) }
         write_null_out(out_va)
@@ -287,7 +287,7 @@ priv fn builder_get_str(st: UrlmonHlinkState, this: u64, prop: u32, len_va: u64,
     }
 }
 
-priv fn builder_set_str(mut st: UrlmonHlinkState, this: u64, prop: u32, input_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn builder_set_str(mut st: UrlmonHlinkState, this: u64, prop: u32, input_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if prop == URI_PROPERTY_HOST && input_va == 0u64 { return E_INVALIDARG }
     if prop == URI_PROPERTY_SCHEME_NAME && (input_va == 0u64 || rd_u16(input_va) == 0u16) {
         return E_INVALIDARG
@@ -323,7 +323,7 @@ priv fn builder_set_str(mut st: UrlmonHlinkState, this: u64, prop: u32, input_va
     S_OK
 }
 
-priv fn builder_release(mut st: UrlmonHlinkState, this: u64) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+priv fn builder_release(mut st: UrlmonHlinkState, this: u64) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let .Some(e) = st.uri_builders.remove(this) else { return 0u64 }
     if e.refs <= 1u32 {
         let base = e.base_uri
@@ -343,7 +343,7 @@ pub fn dispatch_uri_builder_slot(
     mut st: UrlmonHlinkState,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let this = a.rcx
     match slot {
         0u32 => {
@@ -484,7 +484,7 @@ pub fn urlmon_create_iuri_builder(
     mut st: UrlmonHlinkState,
     base: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     write_null_out(out_va)
     let entry = builder_entry_from_base(mut st, base) catch {
@@ -512,7 +512,7 @@ pub fn dispatch_uri_factory_slot(
     mut st: UrlmonHlinkState,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let owner = sat_sub64(a.rcx, 8u64)
     match slot {
         0u32 => .Some(uri_qi(mut st, owner, a.rdx, a.r8))
@@ -538,7 +538,7 @@ pub fn dispatch_uri_factory_slot(
 pub fn urlmon_wine_get_canonicalized_uri(
     mut st: UrlmonHlinkState,
     ptr: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(e) = st.uris.remove(ptr) else { return 0u64 }
     if e.canonical_wide_va != 0u64 {
         let va = e.canonical_wide_va
@@ -678,7 +678,7 @@ pub fn urlmon_private_parse_iuri(
     out_va: u64,
     capacity: u32,
     written_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if written_va == 0u64 { return E_POINTER }
     if uri_va == 0u64 || out_va == 0u64 {
         wr_u32(written_va, 0u32)
@@ -718,7 +718,7 @@ priv fn combine_registered(
     relative: str,
     flags: u32,
     out_va: u64,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let .Some(proto) = protocol_info(mut st, base) else { return .None }
     let a_va = alloc_temp_wide(mut st, base)
     let b_va = alloc_temp_wide(mut st, relative)
@@ -763,7 +763,7 @@ pub fn urlmon_private_combine_iuri(
     flags: u32,
     out_va: u64,
     extras: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     write_null_out(out_va)
     if base_va == 0u64 || rel_va == 0u64 { return E_INVALIDARG }
@@ -827,7 +827,7 @@ pub fn urlmon_combine_iuri(
     rel_va: u64,
     flags: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     write_null_out(out_va)
     if base_va == 0u64 || rel_va == 0u64 { return E_INVALIDARG }
@@ -845,7 +845,7 @@ pub fn urlmon_combine_url_ex(
     rel_va: u64,
     flags: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     write_null_out(out_va)
     if rel_va == 0u64 { return E_UNEXPECTED }

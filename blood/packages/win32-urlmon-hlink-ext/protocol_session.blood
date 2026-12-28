@@ -54,7 +54,7 @@ pub fn has_registered_factory(st: UrlmonHlinkState, name: str) -> bool {
 pub fn registered_factory(
     mut st: UrlmonHlinkState,
     name: str,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let found: u64 = 0u64
     let i = st.session_namespaces.len()
     while i > 0u64 {
@@ -73,7 +73,7 @@ pub fn registered_factory(
 pub fn protocol_info(
     mut st: UrlmonHlinkState,
     url: str,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let .Some(sc) = url_scheme_name(url) else { return .None }
     let .Some(factory) = registered_factory(mut st, sc) else { return .None }
     let info: u64 = call_com_qi(mut st, factory, IID_IINTERNETPROTOCOLINFO) ?? 0u64
@@ -120,7 +120,7 @@ pub fn urlmon_compare_url(
     a_va: u64,
     b_va: u64,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if a_va == 0u64 || b_va == 0u64 { return E_INVALIDARG }
     let a_str = read_wide_z(a_va)
     if protocol_info(mut st, a_str) is .Some(info) {
@@ -153,7 +153,7 @@ pub fn urlmon_query_info(
     capacity: u32,
     written_va: u64,
     reserved: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if url_va == 0u64 { return E_INVALIDARG }
     let url_str = read_wide_z(url_va)
     if protocol_info(mut st, url_str) is .Some(info) {
@@ -184,7 +184,7 @@ priv fn parse_security_part(
     info_va: u64,
     url: str,
     action: u32,
-) -> Option<str> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } fails { HrError } {
+) -> Option<str> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } fails { HrError } {
     let units = str_to_wunits_z(url)
     let input_raw = wunits_to_le_bytes(units.view_of())
     let input_va = state_heap_alloc(mut st, input_raw.len(), false)
@@ -270,7 +270,7 @@ pub fn protocol_security_url(
     mut st: UrlmonHlinkState,
     url_in: str,
     action: u32,
-) -> str needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } fails { HrError } {
+) -> str needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } fails { HrError } {
     let url = url_in.clone()
     for _ in 0u32..32u32 {
         let .Some(info) = protocol_info(mut st, url) else { return move url }
@@ -305,7 +305,7 @@ pub fn urlmon_get_security_url(
     url_va: u64,
     out_va: u64,
     action: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if url_va == 0u64 || out_va == 0u64 { return E_INVALIDARG }
     let orig = read_wide_z(url_va)
     let result = protocol_security_url(mut st, orig, action) catch {
@@ -340,7 +340,7 @@ pub fn urlmon_get_security_url_ex(
     uri_va: u64,
     out_va: u64,
     action: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if uri_va == 0u64 || out_va == 0u64 { return E_INVALIDARG }
     let scratch = state_heap_alloc(mut st, 8u64, true)
     if scratch == 0u64 { return E_OUTOFMEMORY }
@@ -384,7 +384,7 @@ pub fn urlmon_mk_parse_display_name_ex(
     display_va: u64,
     eaten_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if ctx_va == 0u64 || display_va == 0u64 || rd_u16(display_va) == 0u16 || eaten_va == 0u64 || out_va == 0u64 {
         return E_INVALIDARG
     }
@@ -432,7 +432,7 @@ pub fn dispatch_session_slot(
     mut st: UrlmonHlinkState,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let this = a.rcx
     match slot {
         0u32 => {
@@ -505,7 +505,7 @@ pub fn dispatch_session_slot(
 pub fn urlmon_get_session(
     mut st: UrlmonHlinkState,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     if !ensure_vtables(mut st) { return E_OUTOFMEMORY }
     let obj = alloc_com_1(mut st, st.vtables.session)
@@ -530,7 +530,7 @@ priv fn fprot_add_ref(mut st: UrlmonHlinkState, owner: u64) -> u64 {
 priv fn fprot_release(
     mut st: UrlmonHlinkState,
     owner: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let .Some(e) = st.file_protocols.remove(owner) else { return 0u64 }
     if e.refs <= 1u32 {
         let sink = e.sink_va
@@ -556,7 +556,7 @@ priv fn fprot_qi(
     owner: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return ret_i32(E_POINTER) }
     write_null_out(ppv_va)
     if owner == 0u64 || !st.file_protocols.contains(owner) { return ret_i32(E_INVALIDARG) }
@@ -591,7 +591,7 @@ priv fn fprot_check_active(st: UrlmonHlinkState, owner: u64) -> i32 {
 priv fn fprot_retain_sink(
     mut st: UrlmonHlinkState,
     owner: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } fails { HrError } {
+) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } fails { HrError } {
     let status = fprot_check_active(st, owner)
     if status < 0i32 { fail .Hr(status) }
     let .Some(e) = st.file_protocols.get_view(owner) else { fail .Hr(E_FAIL) }
@@ -605,7 +605,7 @@ priv fn fprot_get_bind_info(
     owner: u64,
     flags_va: u64,
     info_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if flags_va == 0u64 || info_va == 0u64 { return E_INVALIDARG }
     let .Some(e) = st.file_protocols.get_view(owner) else { return E_FAIL }
     let cb_info = e.info_va
@@ -625,7 +625,7 @@ priv fn fprot_report_progress(
     owner: u64,
     status: u32,
     text_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let sink = match try fprot_retain_sink(mut st, owner) {
         .Ok(s) => s
         .Err(HrError.Hr(hr)) => return hr
@@ -642,7 +642,7 @@ priv fn fprot_report_data(
     flags: u32,
     current: u32,
     total: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let sink = match try fprot_retain_sink(mut st, owner) {
         .Ok(s) => s
         .Err(HrError.Hr(hr)) => return hr
@@ -659,7 +659,7 @@ priv fn fprot_report_result(
     hr_in: i32,
     error: u32,
     msg_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let .Some(e) = st.file_protocols.remove(owner) else { return E_FAIL }
     if e.phase != FPROT_PHASE_ACTIVE || (hr_in >= 0i32 && e.file_handle == 0u64) || e.sink_va == 0u64 {
         st.file_protocols.insert(owner, move e)
@@ -690,7 +690,7 @@ priv fn fprot_progress_str(
     owner: u64,
     status: u32,
     msg: str,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let msg_va = alloc_temp_wide(mut st, msg)
     if msg_va == 0u64 { return E_OUTOFMEMORY }
     let hr = fprot_report_progress(mut st, owner, status, msg_va)
@@ -704,7 +704,7 @@ priv fn fprot_open(
     mut st: UrlmonHlinkState,
     owner: u64,
     path: str,
-) -> (i32, u32) needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> (i32, u32) needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let p0 = fprot_progress_str(mut st, owner, BINDSTATUS_PROTOCOLCLASSID, FILE_PROTOCOL_ID)
     if p0 < 0i32 { return (p0, 0u32) }
     let info_va = state_heap_alloc(mut st, BINDINFO_SIZE + 8u64, true)
@@ -784,7 +784,7 @@ priv fn fprot_bind(
     info_va: u64,
     flags: u32,
     reserved: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if sink_va == 0u64 || info_va == 0u64 || reserved != 0u64
         || sink_va == owner + 16u64 || info_va == owner + 8u64
     {
@@ -873,7 +873,7 @@ pub fn file_protocol_create(
     unk_out_va: u64,
     out_va: u64,
     options: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_null_out(unk_out_va)
     write_null_out(out_va)
     if url_va == 0u64 || out_va == 0u64 { return E_INVALIDARG }
@@ -914,7 +914,7 @@ pub fn dispatch_fprot_slot(
     mut st: UrlmonHlinkState,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let this = a.rcx
     match slot {
         0u32 => .Some(fprot_qi(mut st, this, a.rdx, a.r8))
@@ -1045,7 +1045,7 @@ pub fn dispatch_fprot_bi_slot(
     mut st: UrlmonHlinkState,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if a.rcx < 8u64 { return .Some(ret_i32(E_INVALIDARG)) }
     let owner = a.rcx - 8u64
     match slot {
@@ -1071,7 +1071,7 @@ pub fn dispatch_fprot_sink_slot(
     mut st: UrlmonHlinkState,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if a.rcx < 16u64 { return .Some(ret_i32(E_INVALIDARG)) }
     let owner = a.rcx - 16u64
     match slot {
@@ -1090,7 +1090,7 @@ pub fn dispatch_fprot_sp_slot(
     mut st: UrlmonHlinkState,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if a.rcx < 24u64 { return .Some(ret_i32(E_INVALIDARG)) }
     let owner = a.rcx - 24u64
     match slot {
@@ -1118,7 +1118,7 @@ pub fn dispatch_fprot_pri_slot(
     mut st: UrlmonHlinkState,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if a.rcx < 32u64 { return .Some(ret_i32(E_INVALIDARG)) }
     let owner = a.rcx - 32u64
     match slot {

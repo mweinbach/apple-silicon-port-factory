@@ -277,7 +277,7 @@ priv fn dispatch_lo(
     mut st: ApphelpExtState,
     id: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     match id {
         0u64 => .Some(allow_perm_layer(a.rcx).to_u64())
         1u64 => .Some(apphelp_check_exe(a.rcx, low_i32(a.rdx), low_i32(a.r8), low_i32(a.r9)).to_u64())
@@ -397,7 +397,7 @@ priv fn dispatch_hi(
     mut st: ApphelpExtState,
     id: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
     match id {
         80u64 => .Some(sdb_get_show_debug_info_option_value(st).to_u64())
         81u64 => .Some(sdb_get_standard_database_guid(low_u32(a.rcx), a.rdx).to_u64())
@@ -502,16 +502,40 @@ priv fn dispatch_hi(
 // ---------------------------------------------------------------------------
 
 /// Dispatch dense export ID `0..160` using the active `ApphelpExtHost`.
+pub fn dispatch_by_id_with_host_io(
+    mut st: ApphelpExtState,
+    id: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
+    if st.destroyed { return .None }
+    if id < 80u64 { dispatch_lo(mut st, id, a) } else { dispatch_hi(mut st, id, a) }
+}
+
+/// Legacy wrapper delegating to `dispatch_by_id_with_host_io` under `win32_rt_base.GuestIo.Direct`.
 pub fn dispatch_by_id_with_host(
     mut st: ApphelpExtState,
     id: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
-    if st.destroyed { return .None }
-    if id < 80u64 { dispatch_lo(mut st, id, a) } else { dispatch_hi(mut st, id, a) }
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut st, id, a)
+    }
 }
 
 /// Dispatch an export VA relative to `(base_va, stride)` with active `ApphelpExtHost`.
+pub fn dispatch_va_at_with_host_io(
+    mut st: ApphelpExtState,
+    base_va: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
+    if st.destroyed { return .None }
+    let .Some(id) = export_id_from_va(base_va, stride, va) else { return .None }
+    dispatch_by_id_with_host_io(mut st, id, a)
+}
+
+/// Legacy wrapper delegating to `dispatch_va_at_with_host_io` under `win32_rt_base.GuestIo.Direct`.
 pub fn dispatch_va_at_with_host(
     mut st: ApphelpExtState,
     base_va: u64,
@@ -519,9 +543,9 @@ pub fn dispatch_va_at_with_host(
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
-    if st.destroyed { return .None }
-    let .Some(id) = export_id_from_va(base_va, stride, va) else { return .None }
-    dispatch_by_id_with_host(mut st, id, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut st, base_va, stride, va, a)
+    }
 }
 
 /// Dispatch an export VA at `(base_va, stride)` using `ApphelpExtHost.Unavailable`.
@@ -538,12 +562,23 @@ pub fn dispatch_va_at(
 }
 
 /// Dispatch an export VA in `[DISPATCH_BASE, DISPATCH_END)` with active `ApphelpExtHost`.
+pub fn dispatch_va_with_host_io(
+    mut st: ApphelpExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ApphelpExtHost, win32_rt_base.GuestIo } {
+    dispatch_va_at_with_host_io(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Legacy wrapper delegating to `dispatch_va_with_host_io` under `win32_rt_base.GuestIo.Direct`.
 pub fn dispatch_va_with_host(
     mut st: ApphelpExtState,
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
-    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut st, va, a)
+    }
 }
 
 /// Dispatch an export VA in `[DISPATCH_BASE, DISPATCH_END)` using `ApphelpExtHost.Unavailable`.

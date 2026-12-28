@@ -312,7 +312,7 @@ priv fn install_reg_assoc(
     mut state: ShdocvwCoreState,
     platform: u32,
     f_no_clobber: bool,
-) -> bool needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     let ok0 = install_reg_set_by_id(0u8, f_no_clobber)
     let ok1 = install_reg_set_by_id(1u8, f_no_clobber)
     let plat = if platform == 0u32 { host_platform() } else { platform }
@@ -369,13 +369,22 @@ pub fn is_ie_default_browser() -> bool needs { port_guest_mem.GuestMemSys } {
 }
 
 /// Shared WS03 post-confirmation install helper exposed for `win32-shdocvw-ext` (`reset450.rs`).
-pub fn install_browser_associations_with_host(
+pub fn install_browser_associations_with_host_io(
     mut state: ShdocvwCoreState,
-) -> bool needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     let plat = host_platform()
     let a = install_reg_assoc(mut state, plat, false)
     let c = install_after_confirmation()
     a && c
+}
+
+/// Legacy wrapper delegating to `install_browser_associations_with_host_io` under `win32_rt_base.GuestIo.Direct`.
+pub fn install_browser_associations_with_host(
+    mut state: ShdocvwCoreState,
+) -> bool needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        install_browser_associations_with_host_io(mut state)
+    }
 }
 
 pub fn install_browser_associations(mut state: ShdocvwCoreState) -> bool needs { port_guest_mem.GuestMemSys } {
@@ -581,7 +590,7 @@ priv fn association_dialog_proc(
     msg: u32,
     wp: u64,
     lp: u64,
-) -> i64 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) -> i64 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     let .Some(idx0) = find_assoc_session_idx(state, msg, hdlg, lp) else { return 0i64 }
     let token = state.assoc_sessions[idx0].token
     match msg {
@@ -804,7 +813,7 @@ priv fn build_association_dialog_template() -> Vec<u8> {
 
 priv fn fn_detect_and_fix_associations(
     mut state: ShdocvwCoreState,
-) needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+) needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, win32_rt_base.GuestIo } {
     let tid = current_tid()
     if state.in_assoc_threads.contains(tid) {
         set_last_error(ERROR_BUSY)
@@ -848,7 +857,7 @@ priv fn fn_detect_and_fix_associations(
     match outcome {
         .Accepted => {
             if ended && dlg_ret == IDYES.to_i64() {
-                let _ = install_browser_associations_with_host(mut state)
+                let _ = install_browser_associations_with_host_io(mut state)
             } else {
                 set_last_error(ERROR_INVALID_DATA)
             }

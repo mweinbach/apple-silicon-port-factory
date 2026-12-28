@@ -158,7 +158,7 @@ pub fn dialog_run(
     layout: DialogLayout,
     callback_va: u64,
     callback_driven: bool,
-) -> i64 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> i64 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     if !dialog_valid_owner(owner) { return -1i64 }
     let modal = dialog_interactive()
     if !modal && (!callback_driven || Shell32BHost.is_macos_active()) {
@@ -270,7 +270,7 @@ priv fn tray_append_bitmap(
     mut state: Shell32BState,
     hbm: u64,
     mut data: Vec<u8>,
-) -> Option<[u32; 4]> needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> Option<[u32; 4]> needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     let info_va = heap_alloc_raw(mut state, 32u64, true)
     if info_va == 0u64 { return .None }
     let got = Shell32BHost.get_object_w(hbm, 32i32, info_va)
@@ -309,7 +309,7 @@ priv fn tray_append_image(
     icon: u64,
     mut data: Vec<u8>,
     at: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     if icon == 0u64 { return true }
     let info = Shell32BHost.get_icon_info(icon)
     if !info.ok { return false }
@@ -344,11 +344,11 @@ priv fn tray_copy_text(
     mut data: Vec<u8>,
     out_off: u64,
     out_bytes: u64,
-) -> bool needs { port_guest_mem.GuestMemSys } {
+) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let units: Vec<u16> = if wide {
         let v: Vec<u16> = []
         for i in 0u64..count {
-            let u = port_guest_mem.GuestMemSys.rd_u16(input_va + i * 2u64)
+            let u = gio_rd_u16(input_va + i * 2u64)
             if u == 0u16 { break }
             v.push(u)
         }
@@ -356,7 +356,7 @@ priv fn tray_copy_text(
     } else {
         let raw: Vec<u8> = []
         for i in 0u64..count {
-            let b = port_guest_mem.GuestMemSys.rd_u8(input_va + i)
+            let b = gio_rd_u8(input_va + i)
             if b == 0u8 { break }
             raw.push(b)
         }
@@ -386,10 +386,11 @@ priv struct TrayPacket {
 }
 
 priv fn build_tray_packet(mut state: Shell32BState, msg: u32, ptr: u64, wide: bool) -> Option<TrayPacket> needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     if !readable(ptr, 4u64) || msg > NIM_SETVERSION { return .None }
-    let raw_size = port_guest_mem.GuestMemSys.rd_u32(ptr).to_u64()
+    let raw_size = gio_rd_u32(ptr).to_u64()
     let v1: u64 = if wide { 168u64 } else { 104u64 }
     let v2: u64 = if wide { 952u64 } else { 504u64 }
     let v3: u64 = if wide { 968u64 } else { 520u64 }
@@ -397,22 +398,22 @@ priv fn build_tray_packet(mut state: Shell32BState, msg: u32, ptr: u64, wide: bo
     if raw_size < v1 { return .None }
     let size = if raw_size == v2 || raw_size == v3 || raw_size == full { raw_size } else { v1 }
     if !readable(ptr, size) { return .None }
-    let owner = port_guest_mem.GuestMemSys.rd_u64(ptr + 8u64)
-    let id = port_guest_mem.GuestMemSys.rd_u32(ptr + 16u64)
-    let flags = port_guest_mem.GuestMemSys.rd_u32(ptr + 20u64)
+    let owner = gio_rd_u64(ptr + 8u64)
+    let id = gio_rd_u32(ptr + 16u64)
+    let flags = gio_rd_u32(ptr + 20u64)
     let data = zero_vec(TRAY_PACKET_SIZE)
     vec_put_u32(mut data, 0u64, low_u32(owner))
     vec_put_u32(mut data, 4u64, id)
     vec_put_u32(mut data, 8u64, flags)
     if (flags & NIF_MESSAGE) != 0u32 {
-        vec_put_u32(mut data, 12u64, port_guest_mem.GuestMemSys.rd_u32(ptr + 24u64))
+        vec_put_u32(mut data, 12u64, gio_rd_u32(ptr + 24u64))
     }
     if (flags & NIF_TIP) != 0u32 {
         let tip_len: u64 = if size == v1 { 64u64 } else { 128u64 }
         if !tray_copy_text(ptr + 40u64, wide, tip_len, mut data, 32u64, 256u64) { return .None }
     }
     if (flags & NIF_ICON) != 0u32 {
-        let icon = port_guest_mem.GuestMemSys.rd_u64(ptr + 32u64)
+        let icon = gio_rd_u64(ptr + 32u64)
         if !tray_append_image(mut state, icon, mut data, 16u64) { return .None }
     }
     let guid_bytes: [u8; 16] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
@@ -421,25 +422,25 @@ priv fn build_tray_packet(mut state: Shell32BState, msg: u32, ptr: u64, wide: bo
         let st_off = 40u64 + 128u64 * width
         let ver_off = st_off + 8u64 + 256u64 * width
         if (flags & NIF_STATE) != 0u32 {
-            vec_put_u32(mut data, 288u64, port_guest_mem.GuestMemSys.rd_u32(ptr + st_off))
-            vec_put_u32(mut data, 292u64, port_guest_mem.GuestMemSys.rd_u32(ptr + st_off + 4u64))
+            vec_put_u32(mut data, 288u64, gio_rd_u32(ptr + st_off))
+            vec_put_u32(mut data, 292u64, gio_rd_u32(ptr + st_off + 4u64))
         }
         if msg == NIM_SETVERSION || (flags & NIF_INFO) != 0u32 {
-            vec_put_u32(mut data, 808u64, port_guest_mem.GuestMemSys.rd_u32(ptr + ver_off))
+            vec_put_u32(mut data, 808u64, gio_rd_u32(ptr + ver_off))
         }
         if (flags & NIF_INFO) != 0u32 {
             if !tray_copy_text(ptr + st_off + 8u64, wide, 256u64, mut data, 296u64, 512u64) { return .None }
             if !tray_copy_text(ptr + ver_off + 4u64, wide, 64u64, mut data, 812u64, 128u64) { return .None }
-            let info_flags = port_guest_mem.GuestMemSys.rd_u32(ptr + v2 - 4u64)
+            let info_flags = gio_rd_u32(ptr + v2 - 4u64)
             vec_put_u32(mut data, 940u64, info_flags)
             if size == full && (info_flags & 15u32) == 4u32 {
-                let balloon = port_guest_mem.GuestMemSys.rd_u64(ptr + v3)
+                let balloon = gio_rd_u64(ptr + v3)
                 if !tray_append_image(mut state, balloon, mut data, 960u64) { return .None }
             }
         }
         if size >= v3 && (flags & NIF_GUID) != 0u32 {
             for i in 0u64..16u64 {
-                let b = port_guest_mem.GuestMemSys.rd_u8(ptr + v2 + i)
+                let b = gio_rd_u8(ptr + v2 + i)
                 guid_bytes[i] = b
                 data[944u64 + i] = b
             }
@@ -450,7 +451,8 @@ priv fn build_tray_packet(mut state: Shell32BState, msg: u32, ptr: u64, wide: bo
 
 /// `Shell_NotifyIcon{,A,W}` implementation.
 pub fn tray_notify(mut state: Shell32BState, msg: u32, ptr: u64, wide: bool) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(pkt) = build_tray_packet(mut state, msg, ptr, wide) else {
         set_last_error(ERR_INVALID_PARAMETER)
@@ -511,18 +513,19 @@ pub fn tray_notify(mut state: Shell32BState, msg: u32, ptr: u64, wide: bool) -> 
 
 /// `shell32.dll!Shell_NotifyIconGetRect`.
 pub fn shell_notify_icon_get_rect(state: Shell32BState, ident_va: u64, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     if !readable(ident_va, 40u64)
-        || port_guest_mem.GuestMemSys.rd_u32(ident_va) != 40u32
+        || gio_rd_u32(ident_va) != 40u32
         || !writable(out_va, 16u64)
     {
         return E_INVALIDARG
     }
-    let owner = port_guest_mem.GuestMemSys.rd_u64(ident_va + 8u64)
-    let id = port_guest_mem.GuestMemSys.rd_u32(ident_va + 16u64)
+    let owner = gio_rd_u64(ident_va + 8u64)
+    let id = gio_rd_u32(ident_va + 16u64)
     let gb: [u8; 16] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
-    for i in 0u64..16u64 { gb[i] = port_guest_mem.GuestMemSys.rd_u8(ident_va + 20u64 + i) }
+    for i in 0u64..16u64 { gb[i] = gio_rd_u8(ident_va + 20u64 + i) }
     let key = tray_key_str(owner, id, gb)
     let .Some(adapter) = state.tray_adapters.lookup(key) else { return E_FAIL }
     if Shell32BHost.get_parent(adapter.child) != adapter.tray
@@ -600,7 +603,8 @@ pub fn set_app_starting_cursor(hwnd: u64, reserved: u32) -> i32 needs {
 
 /// `shell32.dll!#126` (`SHOutOfMemoryMessageBox`).
 pub fn sh_out_of_memory_message_box(owner: u64, caption_va: u64, kind: u32) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32BHost
+    port_guest_mem.GuestMemSys, Shell32BHost,
+    win32_rt_base.GuestIo
 } {
     if !dialog_valid_owner(owner) { return 0i32 }
     let caption = if caption_va == 0u64 {
@@ -638,7 +642,7 @@ pub fn printers_register_window_w(
     view: u32,
     token_va: u64,
     hwnd_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     if !writable(token_va, 8u64) || !readable(hwnd_va, 8u64) || !writable(hwnd_va, 8u64)
         || abs_diff64(token_va, hwnd_va) < 8u64
     {
@@ -671,7 +675,7 @@ pub fn printers_register_window_w(
         let _ = wr_u64(hwnd_va, existing.hwnd)
         return WIN32_TRUE
     }
-    let hwnd = port_guest_mem.GuestMemSys.rd_u64(hwnd_va)
+    let hwnd = gio_rd_u64(hwnd_va)
     if hwnd == 0u64 || !Shell32BHost.is_window(hwnd) {
         set_last_error(ERR_INVALID_WINDOW_HANDLE)
         return WIN32_FALSE
@@ -714,7 +718,7 @@ pub fn sh_net_connection_dialog(
     owner: u64,
     remote_va: u64,
     kind: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     let buf = heap_alloc_raw(mut state, 80u64, true)
     if buf == 0u64 { return ERR_NOT_ENOUGH_MEMORY }
     // NETRESOURCEW at buf + 32 (48 bytes)
@@ -737,7 +741,7 @@ pub fn sh_start_net_connection_dialog(
     owner: u64,
     remote_va: u64,
     kind: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost, win32_rt_base.GuestIo } {
     if !dialog_valid_owner(owner) { return hresult_from_win32(get_last_error()) }
     if kind != 1u32 && kind != 2u32 { return E_INVALIDARG }
     let status = if remote_va == 0u64 {

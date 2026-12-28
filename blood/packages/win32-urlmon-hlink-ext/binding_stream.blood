@@ -75,7 +75,7 @@ priv fn bindctx_add_ref(mut st: UrlmonHlinkState, this: u64) -> u64 {
 priv fn bindctx_release(
     mut st: UrlmonHlinkState,
     this: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let .Some(e) = st.bind_ctxs.remove(this) else { return 0u64 }
     if e.refs <= 1u32 {
         let base = if e.is_async { e.base_ctx } else { 0u64 }
@@ -107,7 +107,7 @@ priv fn bindctx_forward(
     base: u64,
     slot: u64,
     args: [u64],
-) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     call_com_add_ref(mut st, base)
     let hr = call_com_hr(mut st, base, slot, args)
     call_com_release(mut st, base)
@@ -121,7 +121,7 @@ priv fn bindctx_register(
     has_key: bool,
     move key: Vec<u16>,
     obj_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     call_com_add_ref(mut st, obj_va)
     let .Some(e) = st.bind_ctxs.remove(this) else {
         call_com_release(mut st, obj_va)
@@ -156,7 +156,7 @@ priv fn bindctx_revoke_param(
     this: u64,
     has_key: bool,
     key: [u16],
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let .Some(e) = st.bind_ctxs.remove(this) else { return E_FAIL }
     let found: Option<u64> = .None
     for i in 0u64..e.entries.len() {
@@ -181,7 +181,7 @@ pub fn dispatch_bindctx_slot(
     mut st: UrlmonHlinkState,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let this = a.rcx
     match slot {
         0u32 => {
@@ -361,7 +361,7 @@ pub fn create_bind_context(
     mut st: UrlmonHlinkState,
     reserved: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     write_null_out(out_va)
     if reserved != 0u32 { return E_INVALIDARG }
@@ -387,7 +387,7 @@ priv fn init_async_context(
     callback_va: u64,
     formats_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let base: u64 = 0u64
     if existing_va == 0u64 {
         let scratch = state_heap_alloc(mut st, 8u64, true)
@@ -461,7 +461,7 @@ pub fn urlmon_create_async_bind_ctx(
     callback_va: u64,
     formats_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || callback_va == 0u64 { return E_INVALIDARG }
     init_async_context(mut st, 0u64, false, callback_va, formats_va, out_va)
 }
@@ -472,7 +472,7 @@ pub fn urlmon_create_async_bind_ctx_ex(
     callback_va: u64,
     formats_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     init_async_context(mut st, existing_va, true, callback_va, formats_va, out_va)
 }
@@ -483,7 +483,7 @@ pub fn urlmon_bind_async_moniker(
     callback_va: u64,
     iid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if moniker_va == 0u64 || out_va == 0u64 { return E_INVALIDARG }
     write_null_out(out_va)
     let scratch = state_heap_alloc(mut st, 8u64, true)
@@ -513,7 +513,7 @@ priv fn bsc_add_ref(mut st: UrlmonHlinkState, owner: u64) -> u64 {
 priv fn bsc_release(
     mut st: UrlmonHlinkState,
     owner: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let .Some(e) = st.bsc_holders.remove(owner) else { return 0u64 }
     if e.refs <= 1u32 {
         let cb = e.callback_va
@@ -535,7 +535,7 @@ priv fn bsc_qi(
     owner: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return ret_i32(E_POINTER) }
     write_null_out(ppv_va)
     let .Some(iid) = rd_guid_opt(riid_va) else { return ret_i32(E_POINTER) }
@@ -558,7 +558,7 @@ priv fn bsc_qi(
 priv fn bsc_snapshot(
     mut st: UrlmonHlinkState,
     owner: u64,
-) -> (u64, u64) needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> (u64, u64) needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let .Some(e) = st.bsc_holders.get_view(owner) else { return (0u64, 0u64) }
     let cb = e.callback_va
     let svcs = e.services_va
@@ -571,7 +571,7 @@ priv fn bsc_release_snapshot(
     mut st: UrlmonHlinkState,
     cb: u64,
     svcs: u64,
-) needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if svcs != 0u64 { call_com_release(mut st, svcs) }
     if cb != 0u64 { call_com_release(mut st, cb) }
 }
@@ -583,7 +583,7 @@ priv fn bsc_info_ex(
     info_va: u64,
     flags2_va: u64,
     res_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let (cb, svcs) = bsc_snapshot(mut st, owner)
     if cb == 0u64 {
         bsc_release_snapshot(mut st, cb, svcs)
@@ -606,7 +606,7 @@ pub fn dispatch_bsc_slot(
     mut st: UrlmonHlinkState,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let this = a.rcx
     match slot {
         0u32 => .Some(bsc_qi(mut st, this, a.rdx, a.r8))
@@ -677,7 +677,7 @@ pub fn dispatch_bsc_sp_slot(
     mut st: UrlmonHlinkState,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if a.rcx < 8u64 { return .Some(ret_i32(E_INVALIDARG)) }
     let owner = a.rcx - 8u64
     match slot {
@@ -712,7 +712,7 @@ pub fn dispatch_bsc_bi_slot(
     mut st: UrlmonHlinkState,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if a.rcx < 16u64 { return .Some(ret_i32(E_INVALIDARG)) }
     let owner = a.rcx - 16u64
     match slot {
@@ -749,7 +749,7 @@ pub fn dispatch_bsc_bi_slot(
 pub fn bsc_registered(
     mut st: UrlmonHlinkState,
     ctx_va: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let key_va = alloc_temp_wide(mut st, HOLDER_NAME)
     if key_va == 0u64 { return .None }
     let out_va = state_heap_alloc(mut st, 8u64, true)
@@ -771,7 +771,7 @@ pub fn bsc_registered(
 priv fn bsc_make_target(
     mut st: UrlmonHlinkState,
     callback_va: u64,
-) -> (u64, u64) needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> (u64, u64) needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     call_com_add_ref(mut st, callback_va)
     let svcs = call_com_qi(mut st, callback_va, IID_ISERVICEPROVIDER) ?? 0u64
     (callback_va, svcs)
@@ -782,7 +782,7 @@ pub fn urlmon_register_bsc(
     ctx_va: u64,
     callback_va: u64,
     prev_out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if ctx_va == 0u64 || callback_va == 0u64 { return E_INVALIDARG }
     let cur_opt = bsc_registered(mut st, ctx_va)
     if cur_opt is .Some(cur) && st.bsc_holders.contains(cur) {
@@ -855,7 +855,7 @@ pub fn urlmon_revoke_bsc(
     mut st: UrlmonHlinkState,
     ctx_va: u64,
     callback_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if ctx_va == 0u64 || callback_va == 0u64 { return E_INVALIDARG }
     if bsc_registered(mut st, ctx_va) is .Some(cur) {
         let matches = if st.bsc_holders.get_view(cur) is .Some(e) {
@@ -883,7 +883,7 @@ pub fn urlmon_revoke_bsc(
 priv fn fstm_wrap(
     mut st: UrlmonHlinkState,
     inner_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if !ensure_vtables(mut st) {
         call_com_release(mut st, inner_va)
         return 0u64
@@ -906,7 +906,7 @@ priv fn fstm_fwd(
     this: u64,
     slot: u64,
     args: [u64],
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let inner = fstm_inner(st, this)
     if inner == 0u64 { return E_NOINTERFACE }
     call_com_add_ref(mut st, inner)
@@ -927,7 +927,7 @@ pub fn dispatch_fstm_slot(
     mut st: UrlmonHlinkState,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let this = a.rcx
     match slot {
         0u32 => {
@@ -1050,7 +1050,7 @@ pub fn dispatch_fstm_slot(
     }
 }
 
-priv fn binding_create(mut st: UrlmonHlinkState) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn binding_create(mut st: UrlmonHlinkState) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !ensure_vtables(mut st) { return 0u64 }
     let obj = alloc_com_1(mut st, st.vtables.binding)
     if obj == 0u64 { return 0u64 }
@@ -1070,7 +1070,7 @@ pub fn dispatch_binding_slot(
     mut st: UrlmonHlinkState,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let this = a.rcx
     match slot {
         0u32 => {
@@ -1149,7 +1149,7 @@ priv fn notif_stop(
     cb_va: u64,
     bind_va: u64,
     hr: i32,
-) needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if st.sync_bindings.remove(bind_va) is .Some(e) {
         let ent = e
         ent.phase = BIND_PHASE_STOPPED
@@ -1167,7 +1167,7 @@ priv fn notif_progress(
     size: u32,
     status: u32,
     text: str,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let w_va = alloc_temp_wide(mut st, text)
     if w_va == 0u64 { return E_OUTOFMEMORY }
     let args: [u64; 4] = [size.to_u64(), size.to_u64(), status.to_u64(), w_va]
@@ -1183,7 +1183,7 @@ priv fn notif_deliver(
     stream_va: u64,
     size: u32,
     mime: str,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let fmt = UrlmonHlinkHost.register_clipboard_format_w(mime)
     let buf = state_heap_alloc(mut st, FORMATETC_SIZE + STGMEDIUM_SIZE, true)
     if buf == 0u64 { return E_OUTOFMEMORY }
@@ -1204,7 +1204,7 @@ priv fn notif_deliver(
 priv fn notif_start(
     mut st: UrlmonHlinkState,
     cb_va: u64,
-) -> (u64, u64) needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } fails { HrError } {
+) -> (u64, u64) needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } fails { HrError } {
     let bind_va = binding_create(mut st)
     if bind_va == 0u64 { fail .Hr(E_OUTOFMEMORY) }
     call_com_add_ref(mut st, cb_va)
@@ -1251,7 +1251,7 @@ priv fn open_local_stream(
     cb_va: u64,
     bind_va: u64,
     deliver: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } fails { HrError } {
+) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } fails { HrError } {
     if cb_va != 0u64 {
         let c0 = notif_check(st, bind_va, S_OK)
         if c0 < 0i32 { fail .Hr(c0) }
@@ -1321,7 +1321,7 @@ priv fn open_stream_url(
     url: str,
     callback_va: u64,
     deliver: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } fails { HrError } {
+) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } fails { HrError } {
     let parsed = parse_uri(url, URI_CREATE_ALLOW_IMPLICIT_FILE_SCHEME) catch {
         HrError.Hr(_) => fail .Hr(INET_E_INVALID_URL)
     }
@@ -1355,7 +1355,7 @@ pub fn moniker_bind_to_storage(
     ctx_va: u64,
     iid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     write_null_out(out_va)
     if ctx_va == 0u64 { return E_INVALIDARG }
@@ -1382,7 +1382,7 @@ pub fn urlmon_open_stream_w(
     mut st: UrlmonHlinkState,
     url_va: u64,
     cb_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if url_va == 0u64 { return E_INVALIDARG }
     match try open_stream_url(mut st, read_wide_z(url_va), cb_va, true) {
         .Ok(stream) => {
@@ -1397,7 +1397,7 @@ pub fn urlmon_open_stream_a(
     mut st: UrlmonHlinkState,
     url_va: u64,
     cb_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let .Some(url) = read_ansi_z_opt(url_va, DEFAULT_MAX_STR_LEN) else { return E_INVALIDARG }
     match try open_stream_url(mut st, url, cb_va, true) {
         .Ok(stream) => {
@@ -1414,7 +1414,7 @@ pub fn urlmon_open_pull_stream_w(
     url_va: u64,
     reserved: u32,
     cb_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     if url_va == 0u64 || cb_va == 0u64 || reserved != 0u32 { return E_INVALIDARG }
     if caller_va != 0u64 { return E_NOTIMPL }
     match try open_stream_url(mut st, read_wide_z(url_va), cb_va, true) {
@@ -1432,7 +1432,7 @@ pub fn urlmon_open_pull_stream_a(
     url_va: u64,
     reserved: u32,
     cb_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost, win32_rt_base.GuestIo } {
     let .Some(url) = read_ansi_z_opt(url_va, DEFAULT_MAX_STR_LEN) else { return E_INVALIDARG }
     if cb_va == 0u64 || reserved != 0u32 { return E_INVALIDARG }
     if caller_va != 0u64 { return E_NOTIMPL }

@@ -76,10 +76,10 @@ priv fn splash_gdi_dec(mut state: ShdocvwExtState, id: u64) needs { ShdocvwExtHo
 priv fn splash_header_valid(
     state: ShdocvwExtState,
     base: u64,
-) -> Option<ComHeader1> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> Option<ComHeader1> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     if base < MIN_USER_ADDR { return .None }
     let .Some(hdr) = state.splash_headers.get_cloned(base) else { return .None }
-    if hdr.refs == 0u32 || !ShdocvwExtHost.is_accessible(base, 8u64, false) { return .None }
+    if hdr.refs == 0u32 || !host_guest_accessible(base, 8u64, false) { return .None }
     if rd_u64_raw(base) != hdr.vtbl0 { return .None }
     .Some(hdr)
 }
@@ -87,7 +87,7 @@ priv fn splash_header_valid(
 priv fn splash_pin(
     mut state: ShdocvwExtState,
     base: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let .Some(hdr) = splash_header_valid(state, base) else { return .None }
     let .Some(sd) = state.splash_data.remove(hdr.id) else { return .None }
     let next = sd
@@ -136,7 +136,7 @@ priv fn splash_write_out_ptr(
     state: ShdocvwExtState,
     ppv_va: u64,
     val: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     if !valid_out_splash(state, ppv_va, 8u64) { return false }
     wr_u64_raw(ppv_va, val)
     true
@@ -304,7 +304,7 @@ priv fn splash_handle_create(
     mut state: ShdocvwExtState,
     hwnd: u64,
     lparam: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let neg1 = (-1i64).cast_unsigned()
     if hwnd == 0u64 || lparam == 0u64 { return neg1 }
     if state.splash_live.contains(hwnd) { return 0u64 }
@@ -387,7 +387,7 @@ pub fn splash_wnd_proc(
     msg: u32,
     wp: u64,
     lp: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     match msg {
         WM_CREATE => splash_handle_create(mut state, hwnd, lp)
         WM_ERASEBKGND => {
@@ -450,7 +450,7 @@ priv fn splash_com_qi(
     this_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let iid_opt = read_guid_checked(riid_va)
     if !splash_write_out_ptr(state, ppv_va, 0u64) { return E_POINTER }
     let .Some(hdr) = splash_header_valid(state, this_va) else { return E_INVALIDARG }
@@ -471,7 +471,7 @@ priv fn splash_com_qi(
 priv fn splash_com_add_ref(
     mut state: ShdocvwExtState,
     this_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let .Some(hdr) = splash_header_valid(state, this_va) else { return 0u32 }
     let next = hdr
     next.refs = wrap_add_u32(next.refs, 1u32)
@@ -482,7 +482,7 @@ priv fn splash_com_add_ref(
 priv fn splash_com_release(
     mut state: ShdocvwExtState,
     this_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let .Some(hdr) = splash_header_valid(state, this_va) else { return 0u32 }
     if hdr.refs <= 1u32 {
         let _ = state.splash_headers.remove(this_va)
@@ -504,7 +504,7 @@ priv fn splash_com_release(
 priv fn splash_fail_unexpected(
     state: ShdocvwExtState,
     output: OutputSpan,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     if valid_out_splash(state, output.addr, output.len) && output_span_still_valid(output) {
         wr_u64_raw(output.addr, 0u64)
         E_UNEXPECTED
@@ -520,7 +520,7 @@ priv fn splash_com_show(
     i_res_id: u32,
     i_res_id_256: u32,
     phwnd_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let .Some(sid) = splash_pin(mut state, this_va) else { return E_INVALIDARG }
     if phwnd_va == 0u64 {
         splash_unpin(mut state, sid)
@@ -672,7 +672,7 @@ priv fn splash_com_show(
 priv fn splash_com_dismiss(
     mut state: ShdocvwExtState,
     this_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let .Some(sid) = splash_pin(mut state, this_va) else { return E_INVALIDARG }
     let (hwnd, token) = match state.splash_data.get_cloned(sid) {
         .Some(sd) => (sd.hwnd, sd.window_token)
@@ -693,7 +693,7 @@ pub fn dispatch_splash_com_slot(
     mut state: ShdocvwExtState,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     match slot {
         0u32 => .Some(i32_to_rax(splash_com_qi(mut state, a.rcx, a.rdx, a.r8)))
         1u32 => .Some(splash_com_add_ref(mut state, a.rcx).to_u64())
@@ -708,7 +708,7 @@ pub fn dispatch_splash_com_slot(
 pub fn sh_create_splash_screen(
     mut state: ShdocvwExtState,
     ppss_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     if !splash_write_out_ptr(state, ppss_va, 0u64) { return E_POINTER }
     if state.splash_headers.len() >= MAX_LIVE_SPLASH_SCREENS { return E_OUTOFMEMORY }
     if !ensure_vtables(mut state) { return E_OUTOFMEMORY }

@@ -370,57 +370,57 @@ priv fn auto_overlaps_any(state: ShdocvwExtState, addr: u64, len: u64) -> bool {
     false
 }
 
-priv fn rd_u8_raw(addr: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.rd_u8(addr)
+priv fn host_guest_accessible(addr: u64, len: u64, write: bool) -> bool needs { ShdocvwExtHost, win32_rt_base.GuestIo } {
+    ShdocvwExtHost.is_accessible(addr, len, write) && win32_rt_base.GuestIo.probe(addr, len, write)
 }
-priv fn rd_u16_raw(addr: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.rd_u16(addr)
+
+priv fn rd_u8_raw(addr: u64) -> u8 needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u8_io(addr) ?? 0u8
 }
-priv fn rd_u32_raw(addr: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.rd_u32(addr)
+priv fn rd_u16_raw(addr: u64) -> u16 needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u16_io(addr) ?? 0u16
 }
-priv fn rd_u64_raw(addr: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.rd_u64(addr)
+priv fn rd_u32_raw(addr: u64) -> u32 needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u32_io(addr) ?? 0u32
 }
-priv fn wr_u8_raw(addr: u64, v: u8) needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.wr_u8(addr, v)
+priv fn rd_u64_raw(addr: u64) -> u64 needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u64_io(addr) ?? 0u64
 }
-priv fn wr_u16_raw(addr: u64, v: u16) needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.wr_u16(addr, v)
+priv fn wr_u8_raw(addr: u64, v: u8) needs { win32_rt_base.GuestIo } {
+    let _ = win32_rt_base.wr_u8_io(addr, v)
 }
-priv fn wr_u32_raw(addr: u64, v: u32) needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.wr_u32(addr, v)
+priv fn wr_u16_raw(addr: u64, v: u16) needs { win32_rt_base.GuestIo } {
+    let _ = win32_rt_base.wr_u16_io(addr, v)
 }
-priv fn wr_u64_raw(addr: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.wr_u64(addr, v)
+priv fn wr_u32_raw(addr: u64, v: u32) needs { win32_rt_base.GuestIo } {
+    let _ = win32_rt_base.wr_u32_io(addr, v)
+}
+priv fn wr_u64_raw(addr: u64, v: u64) needs { win32_rt_base.GuestIo } {
+    let _ = win32_rt_base.wr_u64_io(addr, v)
 }
 
 priv fn guest_read_bytes(
     addr: u64,
     len: u64,
-) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> Option<Vec<u8>> needs { ShdocvwExtHost, win32_rt_base.GuestIo } {
     if len == 0u64 { return .Some([]) }
     if addr < MIN_USER_ADDR || checked_add64(addr, len).is_none() { return .None }
-    if !ShdocvwExtHost.is_accessible(addr, len, false) { return .None }
-    let buf = Vec.zeroed_u8(len)
-    if (try port_guest_mem.read_into(addr, mut buf.view_of_mut())).is_err() {
-        return .None
-    }
-    .Some(move buf)
+    if !host_guest_accessible(addr, len, false) { return .None }
+    win32_rt_base.read_bytes_io(addr, len)
 }
 
 priv fn guest_write_bytes(
     addr: u64,
     data: [u8],
-) -> bool needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> bool needs { ShdocvwExtHost, win32_rt_base.GuestIo } {
     let len = data.len()
     if len == 0u64 { return true }
     if addr < MIN_USER_ADDR || checked_add64(addr, len).is_none() { return false }
-    if !ShdocvwExtHost.is_accessible(addr, len, true) { return false }
-    (try port_guest_mem.write_from(addr, data)).is_ok()
+    if !host_guest_accessible(addr, len, true) { return false }
+    win32_rt_base.write_bytes_io(addr, data)
 }
 
-priv fn read_guid_checked(addr: u64) -> Option<Guid16> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+priv fn read_guid_checked(addr: u64) -> Option<Guid16> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let .Some(buf) = guest_read_bytes(addr, 16u64) else { return .None }
     let g = Guid16 {}
     for i in 0u64..16u64 {
@@ -435,14 +435,14 @@ priv fn read_guid_checked(addr: u64) -> Option<Guid16> needs { port_guest_mem.Gu
 priv fn read_wide_checked_opt(
     ptr: u64,
     max_units: u64,
-) -> Result<Option<Vec<u16>>, ()> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> Result<Option<Vec<u16>>, ()> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return .Ok(.None) }
     if ptr < MIN_USER_ADDR { return .Err(()) }
     let out: Vec<u16> = []
     for i in 0u64..max_units {
         let .Some(off) = checked_mul64(i, 2u64) else { return .Err(()) }
         let .Some(cur) = checked_add64(ptr, off) else { return .Err(()) }
-        if !ShdocvwExtHost.is_accessible(cur, 2u64, false) { return .Err(()) }
+        if !host_guest_accessible(cur, 2u64, false) { return .Err(()) }
         let u = rd_u16_raw(cur)
         if u == 0u16 { return .Ok(.Some(move out)) }
         out.push(u)
@@ -453,7 +453,7 @@ priv fn read_wide_checked_opt(
 priv fn read_wide_bounded(
     ptr: u64,
     max_units: u64,
-) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     if ptr < MIN_USER_ADDR { return .None }
     let .Some(limit) = checked_add64(max_units, 1u64) else { return .None }
     match read_wide_checked_opt(ptr, limit) {
@@ -465,12 +465,12 @@ priv fn read_wide_bounded(
 priv fn read_cstr_bytes_checked(
     ptr: u64,
     max_bytes: u64,
-) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     if ptr < MIN_USER_ADDR { return .None }
     let out = std.bytes.Bytes.new()
     for i in 0u64..max_bytes {
         let .Some(cur) = checked_add64(ptr, i) else { return .None }
-        if !ShdocvwExtHost.is_accessible(cur, 1u64, false) { return .None }
+        if !host_guest_accessible(cur, 1u64, false) { return .None }
         let b = rd_u8_raw(cur)
         if b == 0u8 { return .Some(std.bytes.Bytes.into_vec(move out)) }
         out.push_byte(b)
@@ -482,9 +482,9 @@ priv fn valid_out_auto(
     state: ShdocvwExtState,
     addr: u64,
     len: u64,
-) -> bool needs { ShdocvwExtHost } {
+) -> bool needs { ShdocvwExtHost, win32_rt_base.GuestIo } {
     if addr < MIN_USER_ADDR || len == 0u64 { return false }
-    if !ShdocvwExtHost.is_accessible(addr, len, true) { return false }
+    if !host_guest_accessible(addr, len, true) { return false }
     !auto_overlaps_any(state, addr, len)
 }
 
@@ -492,9 +492,9 @@ priv fn valid_out_splash(
     state: ShdocvwExtState,
     addr: u64,
     len: u64,
-) -> bool needs { ShdocvwExtHost } {
+) -> bool needs { ShdocvwExtHost, win32_rt_base.GuestIo } {
     if addr < MIN_USER_ADDR || len == 0u64 { return false }
-    if !ShdocvwExtHost.is_accessible(addr, len, true) { return false }
+    if !host_guest_accessible(addr, len, true) { return false }
     !splash_overlaps_any(state, addr, len)
 }
 
@@ -502,7 +502,7 @@ priv fn write_u64_checked_auto(
     state: ShdocvwExtState,
     addr: u64,
     val: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     if !valid_out_auto(state, addr, 8u64) { return false }
     wr_u64_raw(addr, val)
     true
@@ -512,7 +512,7 @@ priv fn write_u32_checked_auto(
     state: ShdocvwExtState,
     addr: u64,
     val: u32,
-) -> bool needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     if !valid_out_auto(state, addr, 4u64) { return false }
     wr_u32_raw(addr, val)
     true
@@ -522,7 +522,7 @@ priv fn write_i32_checked_auto(
     state: ShdocvwExtState,
     addr: u64,
     val: i32,
-) -> bool needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     write_u32_checked_auto(state, addr, val.cast_unsigned())
 }
 
@@ -533,10 +533,10 @@ priv fn write_i32_checked_auto(
 priv fn output_span_capture(
     addr: u64,
     len: u64,
-) -> Option<OutputSpan> needs { ShdocvwExtHost } {
+) -> Option<OutputSpan> needs { ShdocvwExtHost, win32_rt_base.GuestIo } {
     if addr < MIN_USER_ADDR || len == 0u64 { return .None }
     if checked_add64(addr, len).is_none() { return .None }
-    if !ShdocvwExtHost.is_accessible(addr, len, true) { return .None }
+    if !host_guest_accessible(addr, len, true) { return .None }
     match ShdocvwExtHost.heap_block_info(addr) {
         .Some(blk) => {
             if blk.size < len { return .None }
@@ -550,14 +550,14 @@ priv fn output_span_capture_splash(
     state: ShdocvwExtState,
     addr: u64,
     len: u64,
-) -> Option<OutputSpan> needs { ShdocvwExtHost } {
+) -> Option<OutputSpan> needs { ShdocvwExtHost, win32_rt_base.GuestIo } {
     if !valid_out_splash(state, addr, len) { return .None }
     output_span_capture(addr, len)
 }
 
-priv fn output_span_still_valid(span: OutputSpan) -> bool needs { ShdocvwExtHost } {
+priv fn output_span_still_valid(span: OutputSpan) -> bool needs { ShdocvwExtHost, win32_rt_base.GuestIo } {
     if !span.active { return true }
-    if !ShdocvwExtHost.is_accessible(span.addr, span.len, true) { return false }
+    if !host_guest_accessible(span.addr, span.len, true) { return false }
     match ShdocvwExtHost.heap_block_info(span.addr) {
         .Some(cur) => {
             if cur.size < span.len { return false }
@@ -581,7 +581,7 @@ priv struct InputWatch {
 priv fn input_watch_capture(
     addr: u64,
     len: u64,
-) -> Option<InputWatch> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> Option<InputWatch> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let .Some(snap) = guest_read_bytes(addr, len) else { return .None }
     match ShdocvwExtHost.heap_block_info(addr) {
         .Some(blk) => {
@@ -592,8 +592,8 @@ priv fn input_watch_capture(
     }
 }
 
-priv fn input_watch_live(w: InputWatch) -> bool needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
-    if !ShdocvwExtHost.is_accessible(w.addr, w.len, false) { return false }
+priv fn input_watch_live(w: InputWatch) -> bool needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
+    if !host_guest_accessible(w.addr, w.len, false) { return false }
     match ShdocvwExtHost.heap_block_info(w.addr) {
         .Some(cur) => {
             if cur.size < w.len { return false }
@@ -625,14 +625,14 @@ priv struct MethodWatch {
 priv fn com_method_target(
     obj: u64,
     slot: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     if obj < MIN_USER_ADDR { return .Err(E_POINTER) }
-    if !ShdocvwExtHost.is_accessible(obj, 8u64, false) { return .Err(E_POINTER) }
+    if !host_guest_accessible(obj, 8u64, false) { return .Err(E_POINTER) }
     let vtbl = rd_u64_raw(obj)
     if vtbl < MIN_USER_ADDR { return .Err(E_POINTER) }
     let .Some(off) = checked_mul64(slot, 8u64) else { return .Err(E_POINTER) }
     let .Some(entry) = checked_add64(vtbl, off) else { return .Err(E_POINTER) }
-    if !ShdocvwExtHost.is_accessible(entry, 8u64, false) { return .Err(E_POINTER) }
+    if !host_guest_accessible(entry, 8u64, false) { return .Err(E_POINTER) }
     let target = rd_u64_raw(entry)
     if target == 0u64 { return .Err(E_NOTIMPL) }
     if !ShdocvwExtHost.is_valid_callback(target) { return .Err(E_POINTER) }
@@ -642,8 +642,8 @@ priv fn com_method_target(
 priv fn method_watch_capture(
     obj: u64,
     slots: [u64],
-) -> Result<MethodWatch, i32> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
-    if obj < MIN_USER_ADDR || !ShdocvwExtHost.is_accessible(obj, 8u64, false) {
+) -> Result<MethodWatch, i32> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
+    if obj < MIN_USER_ADDR || !host_guest_accessible(obj, 8u64, false) {
         return .Err(E_POINTER)
     }
     let vtbl = rd_u64_raw(obj)
@@ -667,7 +667,7 @@ priv fn method_watch_capture(
         let .Some(end_off) = checked_add64(off, 8u64) else { return .Err(E_POINTER) }
         if has_vb && vb.size < end_off { return .Err(E_POINTER) }
         let .Some(entry) = checked_add64(vtbl, off) else { return .Err(E_POINTER) }
-        if !ShdocvwExtHost.is_accessible(entry, 8u64, false) { return .Err(E_POINTER) }
+        if !host_guest_accessible(entry, 8u64, false) { return .Err(E_POINTER) }
         let t = rd_u64_raw(entry)
         if t == 0u64 { return .Err(E_NOTIMPL) }
         if !ShdocvwExtHost.is_valid_callback(t) { return .Err(E_POINTER) }
@@ -689,8 +689,8 @@ priv fn method_watch_capture(
 priv fn method_watch_target(
     w: MethodWatch,
     slot: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
-    if !ShdocvwExtHost.is_accessible(w.obj, 8u64, false) { return .Err(E_POINTER) }
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
+    if !host_guest_accessible(w.obj, 8u64, false) { return .Err(E_POINTER) }
     if w.has_obj_blk {
         let .Some(cur) = ShdocvwExtHost.heap_block_info(w.obj) else { return .Err(E_POINTER) }
         if cur.size < 8u64 || (w.obj_blk.token != 0u64 && cur.token != w.obj_blk.token) {
@@ -714,7 +714,7 @@ priv fn method_watch_target(
     if !found { return .Err(E_POINTER) }
     let .Some(off) = checked_mul64(slot, 8u64) else { return .Err(E_POINTER) }
     let .Some(entry) = checked_add64(w.vtbl, off) else { return .Err(E_POINTER) }
-    if !ShdocvwExtHost.is_accessible(entry, 8u64, false) { return .Err(E_POINTER) }
+    if !host_guest_accessible(entry, 8u64, false) { return .Err(E_POINTER) }
     let now = rd_u64_raw(entry)
     if now != expected || !ShdocvwExtHost.is_valid_callback(now) { return .Err(E_POINTER) }
     .Ok(now)
@@ -728,7 +728,7 @@ priv fn checked_call8(
     obj: u64,
     slot: u64,
     a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let target = match com_method_target(obj, slot) {
         .Ok(t) => t
         .Err(hr) => return .Err(hr)
@@ -743,7 +743,7 @@ priv fn checked_slot_hr(
     obj: u64,
     slot: u64,
     a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     match checked_call8(obj, slot, a1, a2, a3, a4, a5, a6, a7) {
         .Ok(v) => low_i32(v)
         .Err(hr) => hr
@@ -754,7 +754,7 @@ priv fn checked_slot9_hr(
     obj: u64,
     slot: u64,
     a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64, a8: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let target = match com_method_target(obj, slot) {
         .Ok(t) => t
         .Err(hr) => return hr
@@ -765,19 +765,19 @@ priv fn checked_slot9_hr(
     }
 }
 
-priv fn checked_add_ref(obj: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+priv fn checked_add_ref(obj: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     match checked_call8(obj, 1u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) {
         .Ok(v) => .Ok(low_u32(v))
         .Err(hr) => .Err(hr)
     }
 }
 
-priv fn checked_release_raw(obj: u64) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+priv fn checked_release_raw(obj: u64) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     if obj == 0u64 { return }
     let _ = checked_call8(obj, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
 }
 
-priv fn verify_iunknown(obj: u64) -> bool needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+priv fn verify_iunknown(obj: u64) -> bool needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     com_method_target(obj, 0u64).is_ok()
         && com_method_target(obj, 1u64).is_ok()
         && com_method_target(obj, 2u64).is_ok()
@@ -787,10 +787,10 @@ priv fn checked_qi_heap(
     mut state: ShdocvwExtState,
     obj: u64,
     iid: Guid16,
-) -> (i32, u64) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> (i32, u64) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let scratch = heap_alloc(mut state, 24u64)
     if scratch == 0u64 { return (E_OUTOFMEMORY, 0u64) }
-    let _ = (try port_guest_mem.write_from(scratch, iid.bytes)).is_ok()
+    let _ = win32_rt_base.write_bytes_io(scratch, iid.bytes)
     let out_va = scratch + 16u64
     wr_u64_raw(out_va, 0u64)
     let hr = checked_slot_hr(obj, 0u64, scratch, out_va, 0u64, 0u64, 0u64, 0u64, 0u64)
@@ -804,7 +804,7 @@ priv fn query_service_checked(
     obj: u64,
     sid: Guid16,
     iid: Guid16,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     let (hr, sp) = checked_qi_heap(mut state, obj, iid_iservice_provider())
     if hr < 0i32 || sp == 0u64 {
         return .Err(if hr < 0i32 { hr } else { E_NOINTERFACE })
@@ -817,8 +817,8 @@ priv fn query_service_checked(
         checked_release_raw(sp)
         return .Err(E_OUTOFMEMORY)
     }
-    let _ = (try port_guest_mem.write_from(scratch, sid.bytes)).is_ok()
-    let _ = (try port_guest_mem.write_from(scratch + 16u64, iid.bytes)).is_ok()
+    let _ = win32_rt_base.write_bytes_io(scratch, sid.bytes)
+    let _ = win32_rt_base.write_bytes_io(scratch + 16u64, iid.bytes)
     let out_va = scratch + 32u64
     wr_u64_raw(out_va, 0u64)
     let qs_hr = checked_slot_hr(sp, 3u64, scratch, scratch + 16u64, out_va, 0u64, 0u64, 0u64, 0u64)
@@ -861,7 +861,7 @@ priv fn held_com_ptr(state: ShdocvwExtState, id: u64) -> u64 {
 priv fn held_com_dec(
     mut state: ShdocvwExtState,
     id: u64,
-) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost } {
+) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, win32_rt_base.GuestIo } {
     if id == 0u64 { return }
     let .Some(hc) = state.held_com.remove(id) else { return }
     if hc.refs <= 1u32 {
@@ -1101,7 +1101,7 @@ priv fn variant_from_bytes(b: Vec<u8>) -> VariantRaw {
     }
 }
 
-priv fn variant_write_to(addr: u64, v: VariantRaw) needs { port_guest_mem.GuestMemSys } {
+priv fn variant_write_to(addr: u64, v: VariantRaw) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     wr_u16_raw(addr, v.vt)
     wr_u16_raw(addr + 2u64, v.w_reserved1)
     wr_u16_raw(addr + 4u64, v.w_reserved2)

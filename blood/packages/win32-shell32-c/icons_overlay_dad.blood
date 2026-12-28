@@ -55,7 +55,8 @@ priv fn overlay_classes() -> Vec<[u8; 16]> needs { Shell32CHost } {
 }
 
 priv fn overlay_location(mut state: Shell32CState, obj_va: u64) -> Option<(str, CacheKey)> needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     if com_read_method(state, obj_va, 4u64).is_none() { return .None }
     let pbuf = internal_alloc(mut state, MAX_PATH_CHARS * 2u64)
@@ -98,7 +99,7 @@ pub fn overlay_provider_still_live(state: Shell32CState, pid: u64) -> bool {
     false
 }
 
-pub fn ensure_overlays(mut state: Shell32CState) needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+pub fn ensure_overlays(mut state: Shell32CState) needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     let .Some(imgs) = std.mem.take(mut state.images) else { return }
     if !imgs.pending || imgs.scanning || overlay_next_slot(imgs.providers) > LAST_OVERLAY_SLOT {
         if imgs.pending && !imgs.scanning { imgs.pending = false }
@@ -255,7 +256,7 @@ pub fn overlay_membership(
     mut state: Shell32CState,
     path: str,
     attrs: u32,
-) -> Option<(u64, i32, i32)> needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> Option<(u64, i32, i32)> needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     let tid = Shell32CHost.current_tid()
     if !state.in_membership_tids.insert(tid) { return .None }
     ensure_overlays(mut state)
@@ -311,7 +312,7 @@ pub fn sh_get_icon_overlay_index(
     file_va: u64,
     wide: bool,
     index: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     let name_opt: Option<str> = if file_va == 0u64 {
         .None
     } else {
@@ -372,7 +373,8 @@ priv fn scroll_line(hwnd: u64, vertical: bool, forward: bool) -> bool needs { Sh
 
 /// `#129` `DAD_AutoScroll`.
 pub fn dad_auto_scroll(hwnd: u64, samples_va: u64, now_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     if !Shell32CHost.is_window(hwnd)
         || !icon_accessible(samples_va, 48u64, 1u64, false)
@@ -428,7 +430,8 @@ priv fn refresh_drag(mut state: Shell32CState) -> Option<ShellDragState> needs {
 
 /// `#136` `DAD_SetDragImage`.
 pub fn dad_set_drag_image(mut state: Shell32CState, list_va: u64, offset_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Shell32CHost
+    port_guest_mem.GuestMemSys, Shell32CHost,
+    win32_rt_base.GuestIo
 } {
     let tid = Shell32CHost.current_tid()
     let cur = refresh_drag(mut state)
@@ -520,7 +523,7 @@ pub fn dad_set_drag_image_from_list_view(
     mut state: Shell32CState,
     hwnd_lv: u64,
     pt_offset: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost, win32_rt_base.GuestIo } {
     if hwnd_lv == 0u64 || !Shell32CHost.is_window(hwnd_lv) { return WIN32_FALSE }
     let item = Shell32CHost.send_message_w(hwnd_lv, 0x100Cu32, std.u64.MAX, 2u64)
     if item < 0i64 {
