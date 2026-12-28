@@ -324,7 +324,7 @@ priv fn insn_is_call_at(
     trap_buf: u64,
     page_sz: u64,
     mut decode_cache: x86_exec.DecodeCache,
-) -> bool needs { port_guest_mem.GuestMemSys, ExecTrap } {
+) -> bool needs { port_guest_mem.GuestMemSys, ExecTrap, SubpageCodeFetch } {
     if call_rip == 0u64 {
         return false
     }
@@ -363,7 +363,7 @@ priv fn reconcile_synthetic_stop(
     tso: bool,
     mut decode_cache: x86_exec.DecodeCache,
     mut stats: x86_exec.JitBurstStats,
-) -> Option<x86_exec.JitBurstOutcome> needs { port_guest_mem.GuestMemSys, ExecTrap } {
+) -> Option<x86_exec.JitBurstOutcome> needs { port_guest_mem.GuestMemSys, ExecTrap, SubpageCodeFetch } {
     if call_rip == 0u64 {
         // Block-entry intercept popped `[RSP]` and incremented `steps` before executing.
         let adj = if steps > 0u64 { steps - 1u64 } else { 0u64 }
@@ -686,7 +686,7 @@ priv fn decode_trapped_burst_outcome(
     hooks: x86_exec.HookRegistry,
     mut decode_cache: x86_exec.DecodeCache,
     mut stats: x86_exec.JitBurstStats,
-) -> (bool, u64, Option<x86_exec.JitBurstOutcome>) needs { port_guest_mem.GuestMemSys, ExecTrap } {
+) -> (bool, u64, Option<x86_exec.JitBurstOutcome>) needs { port_guest_mem.GuestMemSys, ExecTrap, SubpageCodeFetch } {
     let pkt = trap_buf + TRAP_BUF_OFF_PKT
     let tag = port_guest_mem.GuestMemSys.rd_u64(pkt + SP_OUT_TAG)
     let out_a = port_guest_mem.GuestMemSys.rd_u64(pkt + SP_OUT_A)
@@ -829,7 +829,7 @@ priv fn finish_fast_burst_outcome(
     tso: bool,
     mut decode_cache: x86_exec.DecodeCache,
     mut stats: x86_exec.JitBurstStats,
-) -> (bool, u64, Option<x86_exec.JitBurstOutcome>) needs { port_guest_mem.GuestMemSys, ExecTrap } {
+) -> (bool, u64, Option<x86_exec.JitBurstOutcome>) needs { port_guest_mem.GuestMemSys, ExecTrap, SubpageCodeFetch } {
     match out {
         .Stopped { stop: .HostCall { target_va, return_rip }, call_rip, steps } => {
             if has_hooks && hooks.is_host_target(target_va) {
@@ -920,7 +920,7 @@ priv fn run_aot_only_fast_fallback(
     aot: AotCodeTable,
     mut pinned_aot: bool,
     mut stats: x86_exec.JitBurstStats,
-) -> Option<x86_exec.JitBurstOutcome> needs { port_guest_mem.GuestMemSys, ExecTrap } {
+) -> Option<x86_exec.JitBurstOutcome> needs { port_guest_mem.GuestMemSys, ExecTrap, SubpageCodeFetch } {
     if remaining == 0u64 {
         return .None
     }
@@ -1034,6 +1034,7 @@ priv fn run_aot_only_fast_fallback(
         let needs_fpcr = false
         let writes_rsp = false
         let has_mem_tail = true
+        let subpage_host = false
         let cached_opt = slot.fast_cache.peek_block(cur_rip)
         if cached_opt is .Some(blk) {
             let cls = classify_cached_fast_block(mut slot, blk, has_hooks, filter_opt)
@@ -1042,16 +1043,27 @@ priv fn run_aot_only_fast_fallback(
             writes_rsp = cls.2
             has_mem_tail = cls.3
         } else {
-            match move decode_guest_block_trapped(
-                trap_buf, cur_rip, x86_exec.FAST_BLK_MAX_INSNS.to_u32(), 512u32, page_sz, mut decode_cache, true,
+            let blk_subpage = false
+            let blk_cache = false
+            match move decode_guest_block_trapped_ex(
+                trap_buf, cur_rip, x86_exec.FAST_BLK_MAX_INSNS.to_u32(), 512u32, page_sz,
+                mut decode_cache, true, mut blk_subpage, mut blk_cache,
             ) {
                 .Ok(insns) => {
                     if !insns.is_empty() {
-                        let (sn, fp) = count_safe_decoded_prefix(insns.view_of(), has_hooks, hooks, filter_opt)
-                        safe_n = sn
-                        needs_fpcr = fp
-                        has_mem_tail = sn < insns.len()
-                        writes_rsp = true
+                        // Never invoke untrapped `FastBlockCache.fill_fast_block` when
+                        // `cur_rip` resides on a `PROT_NONE` host page (its speculative
+                        // tail fetch stops at the host page, not 4 KiB subpage).
+                        let probe_b: u64 = 0u64
+                        if blk_subpage || (blk_cache && port_guest_mem.GuestMemSys.probe_ld8(cur_rip, mut probe_b) != 0i32) {
+                            subpage_host = true
+                        } else {
+                            let (sn, fp) = count_safe_decoded_prefix(insns.view_of(), has_hooks, hooks, filter_opt)
+                            safe_n = sn
+                            needs_fpcr = fp
+                            has_mem_tail = sn < insns.len()
+                            writes_rsp = true
+                        }
                     }
                 }
                 .NullRip => {
@@ -1148,7 +1160,7 @@ priv fn run_aot_only_fast_fallback(
         }
 
         // Memory-touching (or generic/hook-branch) instruction at `cur_rip`.
-        if !has_hooks || hooks.low_band_len() == 0u64 {
+        if !subpage_host && (!has_hooks || hooks.low_band_len() == 0u64) {
             let probe_base: u64 = if aot_active {
                 if !pinned_aot {
                     aot.reader_enter()

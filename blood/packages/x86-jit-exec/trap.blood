@@ -207,6 +207,48 @@ pub layer ExecTrap.On: ExecTrap needs {
     }
 }
 
+priv const GUEST_SUBPAGE_SIZE: u64 = 0x1000u64
+priv const GUEST_SUBPAGE_MASK: u64 = 0xFFFu64
+
+/// Optional read-only code-fetch fallback for logically executable 4 KiB guest
+/// subpages sharing a `PROT_NONE` host page (e.g. a 16 KiB Apple Silicon host
+/// page mixed with a `PAGE_NOACCESS` or `PAGE_GUARD` sibling).
+///
+/// Invoked strictly outside `port_signals.with_fault_trap` (never inside the
+/// zero-heap, zero-lock `siglongjmp` callback) when `fetch_bytes_trapped` faults
+/// inside the requested fetch range, while `JitExecState`'s internal mutex is
+/// held (implementations must not re-enter `JitRunner` or `JitExecState`).
+///
+/// Opt in via `JitRunnerLiveTrappedWithSubpage` (or
+/// `JitExecState.run_burst_trapped_with_subpage`); `JitRunnerLiveTrapped` and
+/// `JitExecState.run_burst_trapped` keep `SubpageCodeFetch.None` for backward
+/// compatibility with existing callers.
+pub service SubpageCodeFetch default SubpageCodeFetch.None {
+    /// Attempt a pure read-only fetch of up to `dst.len()` executable guest code
+    /// bytes starting at `addr`, strictly within the single 4 KiB guest subpage
+    /// `addr & ~0xFFF`. Callers clamp `dst.len()` to
+    /// `1..=min(15, 0x1000 - (addr & 0xFFF))`.
+    ///
+    /// Implementations must verify without side effects (never clearing
+    /// `PAGE_GUARD` or marking `MEM_WRITE_WATCH` dirty bits, e.g.
+    /// `VmTable.burst_probe_page(gpage, false, true)`) that the 4 KiB subpage is
+    /// committed, logically executable, and neither `PAGE_NOACCESS`, `PAGE_GUARD`,
+    /// nor `MEM_WRITE_WATCH`, copy `1..=dst.len()` bytes into `dst[0..n]` (via an
+    /// ephemeral read-only alias for mode `3`, unmapped before returning so the
+    /// guest VA stays `PROT_NONE`, or directly for modes `1`/`2` when straddling
+    /// into a uniform executable host page), and return `.Some(n)`. Return
+    /// `.None` (or `.Some(0)`) when ineligible so `x86_jit_exec` preserves the
+    /// exact original hardware `FaultInfo`.
+    fn fetch_exec_bytes(addr: u64, mut dst: [u8]) -> Option<u64>
+}
+
+/// Default fail-closed `SubpageCodeFetch` layer returning `.None`.
+pub layer SubpageCodeFetch.None: SubpageCodeFetch {
+    fn fetch_exec_bytes(_addr: u64, mut _dst: [u8]) -> Option<u64> {
+        .None
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Zero-heap, lock-free `@c_fn` trampoline invoked under `with_fault_trap`
 // ---------------------------------------------------------------------------
@@ -862,35 +904,135 @@ priv fn fetch_bytes_trapped(
     }
 }
 
+priv fn fetch_max_cap(rip: u64) -> u64 {
+    let rem = std.u64.MAX - rip
+    if rem < 14u64 { rem + 1u64 } else { 15u64 }
+}
+
+priv fn fetch_page_want(addr: u64, page_sz: u64, cap: u64) -> u64 {
+    let ps = if page_sz >= GUEST_SUBPAGE_SIZE { page_sz } else { GUEST_SUBPAGE_SIZE }
+    let page_rem = ps - (addr & (ps - 1u64))
+    if page_rem < cap { page_rem } else { cap }
+}
+
+priv fn fault_in_fetch_range(info: port_signals.FaultInfo, base: u64, len: u64) -> bool {
+    if len == 0u64 {
+        return false
+    }
+    if info.sig != port_signals.SIGSEGV && info.sig != port_signals.SIGBUS {
+        return false
+    }
+    info.fault_addr >= base && (info.fault_addr - base) < len
+}
+
+priv fn fetch_subpage_clamped(
+    addr: u64,
+    max_len: u64,
+    mut dst: [u8],
+) -> u64 needs { SubpageCodeFetch } {
+    if addr == 0u64 || max_len == 0u64 || dst.is_empty() {
+        return 0u64
+    }
+    let sub_rem = GUEST_SUBPAGE_SIZE - (addr & GUEST_SUBPAGE_MASK)
+    let want = std.num.min(std.num.min(max_len, sub_rem), dst.len())
+    if want == 0u64 {
+        return 0u64
+    }
+    match SubpageCodeFetch.fetch_exec_bytes(addr, mut dst[0u64..want]) {
+        .Some(n) if n > 0u64 => if n > want { want } else { n }
+        _ => 0u64
+    }
+}
+
 priv fn decode_one_trapped(
     trap_buf: u64,
     rip: u64,
     page_sz: u64,
-) -> FetchDecodeTrapped needs { port_guest_mem.GuestMemSys, ExecTrap } {
+) -> FetchDecodeTrapped needs { port_guest_mem.GuestMemSys, ExecTrap, SubpageCodeFetch } {
+    let used_subpage = false
+    decode_one_trapped_ex(trap_buf, rip, page_sz, mut used_subpage)
+}
+
+priv fn decode_one_trapped_ex(
+    trap_buf: u64,
+    rip: u64,
+    page_sz: u64,
+    mut used_subpage: bool,
+) -> FetchDecodeTrapped needs { port_guest_mem.GuestMemSys, ExecTrap, SubpageCodeFetch } {
     if rip == 0u64 {
         return .NullRip
     }
     let buf: [u8; 15] = [0u8; 15]
+    let cap = fetch_max_cap(rip)
+    let raw_want0 = fetch_page_want(rip, page_sz, cap)
+    let from_subpage = false
+    let sub_want0: u64 = 0u64
+    let orig_fault = port_signals.FaultInfo.zeroed()
     let have = match fetch_bytes_trapped(trap_buf, rip, page_sz, false, mut buf) {
         .Ok(n) => n
-        .Fault(info) => return .Fault(info)
+        .Fault(info) => {
+            if !fault_in_fetch_range(info, rip, raw_want0) {
+                return .Fault(info)
+            }
+            let sub_rem0 = GUEST_SUBPAGE_SIZE - (rip & GUEST_SUBPAGE_MASK)
+            sub_want0 = std.num.min(cap, sub_rem0)
+            let fb = fetch_subpage_clamped(rip, sub_want0, mut buf[0u64..sub_want0])
+            if fb == 0u64 {
+                return .Fault(info)
+            }
+            from_subpage = true
+            orig_fault = info
+            fb
+        }
         .Err(me) => return .Error(me)
     }
     if have == 0u64 {
         return .Decode(.Empty)
     }
     let dec = x86_decode_ext.decode_ir(buf[0u64..have], rip)
-    if dec is .Err(.Truncated { .. }) && have < 15u64 {
-        match fetch_bytes_trapped(trap_buf, rip, page_sz, true, mut buf) {
-            .Ok(n2) => {
-                if n2 > have {
-                    have = n2
+    if dec is .Err(.Truncated { .. }) && have < cap {
+        if from_subpage {
+            // Only cross into the next 4 KiB subpage when we reached the exact
+            // 4 KiB boundary (never on a short read inside the first subpage).
+            if have < sub_want0 {
+                return .Fault(orig_fault)
+            }
+            let next_rip = rip + have
+            let rem_cap = cap - have
+            let fb2 = fetch_subpage_clamped(next_rip, rem_cap, mut buf[have..have + rem_cap])
+            if fb2 == 0u64 {
+                return .Fault(orig_fault)
+            }
+            have += fb2
+            dec = x86_decode_ext.decode_ir(buf[0u64..have], rip)
+        } else {
+            match fetch_bytes_trapped(trap_buf, rip, page_sz, true, mut buf) {
+                .Ok(n2) => {
+                    if n2 > have {
+                        have = n2
+                        dec = x86_decode_ext.decode_ir(buf[0u64..have], rip)
+                    }
+                }
+                .Fault(info2) => {
+                    let next_rip = rip + have
+                    let rem_cap = cap - have
+                    if !fault_in_fetch_range(info2, next_rip, rem_cap) {
+                        return .Fault(info2)
+                    }
+                    let fb2 = fetch_subpage_clamped(next_rip, rem_cap, mut buf[have..have + rem_cap])
+                    if fb2 == 0u64 {
+                        return .Fault(info2)
+                    }
+                    from_subpage = true
+                    have += fb2
                     dec = x86_decode_ext.decode_ir(buf[0u64..have], rip)
                 }
+                .Err(me) => return .Error(me)
             }
-            .Fault(info) => return .Fault(info)
-            .Err(me) => return .Error(me)
         }
+    }
+    if from_subpage {
+        used_subpage = true
     }
     match move dec {
         .Ok(ins) => .Ok(move ins)
@@ -929,8 +1071,10 @@ priv fn clone_decoded_insn_local(ins: x86_ir.DecodedInsn) -> x86_ir.DecodedInsn 
 /// Trap-safe equivalent of `x86_jit.decode_guest_block`. Uses `decode_cache` on
 /// hits and trapped `fetch_bytes_trapped` on misses (populating `decode_cache`
 /// when `allow_cache` is `true` so subsequent `call [iat]` fast-path peeks hit);
-/// stops cleanly before a faulting trailing page once at least one instruction
-/// has been decoded.
+/// once `SubpageCodeFetch` is used in a block, crossing into a new 4 KiB subpage
+/// bypasses `decode_cache` so the next subpage is always re-verified. Stops
+/// cleanly before a faulting trailing page once at least one instruction has
+/// been decoded.
 priv fn decode_guest_block_trapped(
     trap_buf: u64,
     entry_rip: u64,
@@ -939,30 +1083,70 @@ priv fn decode_guest_block_trapped(
     page_sz: u64,
     mut decode_cache: x86_exec.DecodeCache,
     allow_cache: bool,
-) -> BlockDecodeTrapped needs { port_guest_mem.GuestMemSys, ExecTrap } {
+) -> BlockDecodeTrapped needs { port_guest_mem.GuestMemSys, ExecTrap, SubpageCodeFetch } {
+    let used_subpage = false
+    let used_cache = false
+    decode_guest_block_trapped_ex(
+        trap_buf, entry_rip, max_insns, max_bytes, page_sz, mut decode_cache, allow_cache,
+        mut used_subpage, mut used_cache,
+    )
+}
+
+priv fn decode_guest_block_trapped_ex(
+    trap_buf: u64,
+    entry_rip: u64,
+    max_insns: u32,
+    max_bytes: u32,
+    page_sz: u64,
+    mut decode_cache: x86_exec.DecodeCache,
+    allow_cache: bool,
+    mut used_subpage: bool,
+    mut used_cache: bool,
+) -> BlockDecodeTrapped needs { port_guest_mem.GuestMemSys, ExecTrap, SubpageCodeFetch } {
     if max_insns == 0u32 || max_bytes == 0u32 {
         return .Error(.InvalidArgument)
     }
+    let subpage_mask = std.u64.MAX ^ GUEST_SUBPAGE_MASK
     let out: Vec<x86_ir.DecodedInsn> = []
     let rip = entry_rip
     let count: u32 = 0u32
     let total_bytes: u32 = 0u32
+    let seen_subpage = false
+    let verified_subpage: u64 = 0u64
     while count < max_insns {
+        let cur_subpage = rip & subpage_mask
+        let crossed_unverified_subpage = seen_subpage && cur_subpage != verified_subpage
         let from_cache = false
-        let fetched: FetchDecodeTrapped = if allow_cache && decode_cache.peek(rip).is_some() {
+        let ins_subpage = false
+        let fetched: FetchDecodeTrapped = if allow_cache && !crossed_unverified_subpage && decode_cache.peek(rip).is_some() {
             from_cache = true
             match move decode_cache.lookup(rip) {
                 .Some(ins) => .Ok(move ins)
                 .None => {
                     from_cache = false
-                    decode_one_trapped(trap_buf, rip, page_sz)
+                    decode_one_trapped_ex(trap_buf, rip, page_sz, mut ins_subpage)
                 }
             }
         } else {
-            decode_one_trapped(trap_buf, rip, page_sz)
+            decode_one_trapped_ex(trap_buf, rip, page_sz, mut ins_subpage)
         }
         match move fetched {
             .Ok(ins) => {
+                if from_cache {
+                    used_cache = true
+                }
+                if ins_subpage {
+                    used_subpage = true
+                    seen_subpage = true
+                }
+                if !from_cache {
+                    let end_byte = if ins.len > 0u8 {
+                        std.u64.wrapping_add(rip, (ins.len - 1u8).to_u64())
+                    } else {
+                        rip
+                    }
+                    verified_subpage = end_byte & subpage_mask
+                }
                 if allow_cache && !from_cache && ins.is_valid() {
                     decode_cache.insert(clone_decoded_insn_local(ins))
                 }
@@ -1008,7 +1192,7 @@ priv fn decode_block_for_burst(
     max_bytes: u32,
     page_sz: u64,
     mut decode_cache: x86_exec.DecodeCache,
-) -> BlockDecodeTrapped needs { port_guest_mem.GuestMemSys, ExecTrap } {
+) -> BlockDecodeTrapped needs { port_guest_mem.GuestMemSys, ExecTrap, SubpageCodeFetch } {
     if trap_buf != 0u64 {
         return decode_guest_block_trapped(
             trap_buf, entry_rip, max_insns, max_bytes, page_sz, mut decode_cache, true,
@@ -1305,7 +1489,7 @@ priv fn step_interp_trapped(
     mut decode_cache: x86_exec.DecodeCache,
     hooks: x86_exec.HookRegistry,
     mut stats: x86_exec.JitBurstStats,
-) -> Option<x86_exec.JitBurstOutcome> needs { port_guest_mem.GuestMemSys, ExecTrap } {
+) -> Option<x86_exec.JitBurstOutcome> needs { port_guest_mem.GuestMemSys, ExecTrap, SubpageCodeFetch } {
     let cur_rip = cpu.rip
     if cur_rip == 0u64 {
         if cpu_in_buf {
@@ -1855,7 +2039,7 @@ priv fn target_entry_live_flags_trapped(
     hooks: x86_exec.HookRegistry,
     target_va: u64,
     mut decode_cache: x86_exec.DecodeCache,
-) -> u8 needs { port_guest_mem.GuestMemSys, ExecTrap } {
+) -> u8 needs { port_guest_mem.GuestMemSys, ExecTrap, SubpageCodeFetch } {
     if target_va == 0u64 || (has_hooks && hooks.is_host_target(target_va)) {
         return x86_jit.FLAG_ALL
     }
@@ -1911,7 +2095,7 @@ priv fn compute_exit_live_flags_trapped(
     hooks: x86_exec.HookRegistry,
     insns: [x86_ir.DecodedInsn],
     mut decode_cache: x86_exec.DecodeCache,
-) -> u8 needs { port_guest_mem.GuestMemSys, ExecTrap } {
+) -> u8 needs { port_guest_mem.GuestMemSys, ExecTrap, SubpageCodeFetch } {
     if !opts.pin_regs || insns.is_empty() {
         return x86_jit.FLAG_ALL
     }
@@ -1973,7 +2157,7 @@ priv fn gather_region_candidates_trapped(
     entry_va: u64,
     entry_insns: [x86_ir.DecodedInsn],
     mut decode_cache: x86_exec.DecodeCache,
-) -> (Vec<x86_jit.RegionBlock>, Vec<u64>) needs { port_guest_mem.GuestMemSys, ExecTrap } {
+) -> (Vec<x86_jit.RegionBlock>, Vec<u64>) needs { port_guest_mem.GuestMemSys, ExecTrap, SubpageCodeFetch } {
     let out: Vec<x86_jit.RegionBlock> = []
     let skip_vas: Vec<u64> = []
     if entry_insns.is_empty() || max_bytes == 0u32 {
@@ -2706,7 +2890,7 @@ priv fn trace_matched_block_pc(
     hooks: x86_exec.HookRegistry,
     clean_pc: u64,
     mut decode_cache: x86_exec.DecodeCache,
-) -> Option<(x86_jit.BlockPcTrace, u32)> needs { port_guest_mem.GuestMemSys, ExecTrap } {
+) -> Option<(x86_jit.BlockPcTrace, u32)> needs { port_guest_mem.GuestMemSys, ExecTrap, SubpageCodeFetch } {
     if entry_rip == 0u64 || host_addr == 0u64 || (clean_pc & 3u64) != 0u64 {
         return .None
     }
@@ -2968,12 +3152,14 @@ priv fn recover_jit_hw_fault(
     is_lse2_align: bool,
     mut stats: x86_exec.JitBurstStats,
 ) -> x86_exec.JitBurstOutcome needs { port_guest_mem.GuestMemSys, ExecTrap } {
-    recover_jit_hw_fault_ex(
-        mut slot, trap_buf, page_sz, cpu_buf_addr, mut cpu, mut cpu_in_buf,
-        saved_ic, saved_ctx, saved_table, entry_rip, enter_va, aot_enter_va,
-        blk_is_pinned, false, clamped_budget, eff_opts, use_stubs, aot, hooks,
-        mut decode_cache, sig, fault_addr, esr, pc, is_write, is_lse2_align, mut stats,
-    )
+    provide { SubpageCodeFetch.None } {
+        recover_jit_hw_fault_ex(
+            mut slot, trap_buf, page_sz, cpu_buf_addr, mut cpu, mut cpu_in_buf,
+            saved_ic, saved_ctx, saved_table, entry_rip, enter_va, aot_enter_va,
+            blk_is_pinned, false, clamped_budget, eff_opts, use_stubs, aot, hooks,
+            mut decode_cache, sig, fault_addr, esr, pc, is_write, is_lse2_align, mut stats,
+        )
+    }
 }
 
 @overflow(wrap)
@@ -3005,7 +3191,7 @@ priv fn recover_jit_hw_fault_ex(
     is_write: bool,
     is_lse2_align: bool,
     mut stats: x86_exec.JitBurstStats,
-) -> x86_exec.JitBurstOutcome needs { port_guest_mem.GuestMemSys, ExecTrap } {
+) -> x86_exec.JitBurstOutcome needs { port_guest_mem.GuestMemSys, ExecTrap, SubpageCodeFetch } {
     let regs_va = trap_buf + TRAP_BUF_OFF_REGS
     let xmm_va = trap_buf + TRAP_BUF_OFF_XMM
     let clean_pc = pc & port_signals.VA_MASK_48

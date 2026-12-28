@@ -1,0 +1,691 @@
+/// Tests for `SubpageCodeFetch` fallback on mixed `PROT_NONE` host pages:
+/// - 4 KiB subpage clamping (`0x1000 - (rip & 0xFFF)`) without probing sibling subpages
+/// - cross-4 KiB `.Truncated` re-fetch (same 16 KiB host page and cross-host-page `L884`)
+/// - exact original `FaultInfo` preservation when the fallback returns `.None` / `0`
+/// - fault-range & signal-kind guard, `u64.MAX` non-wrapping, oversized/short returns
+/// - `decode_guest_block_trapped` never silently crossing a 4 KiB subpage via stale `DecodeCache`
+/// - 4 KiB invalidation granularity across `JitCache` (including chained-link unpatch and
+///   straddling blocks), `DecodeCache`, and `AotCodeTable`
+/// - `aot_only` fast fallback skipping untrapped `FastBlockCache` fills on `PROT_NONE` pages
+/// - backward compatibility of `JitRunnerLiveTrapped` (keeps `SubpageCodeFetch.None`)
+namespace x86_jit_exec
+
+priv struct SfMockState {
+    guest_base: u64
+    mirror_base: u64
+    span: u64
+    exec_mask: u64
+    calls: Vec<(u64, u64)>
+    override_ret: Option<u64>
+    fill_byte: Option<u8>
+}
+
+priv linear struct SfMock {
+    inner: std.sync.Shared<std.sync.Mutex<SfMockState>>
+}
+
+priv fn SfMock.new(guest_base: u64, mirror_base: u64, span: u64, exec_mask: u64) -> SfMock {
+    SfMock {
+        inner: std.sync.Shared.new_mutex(SfMockState {
+            guest_base
+            mirror_base
+            span
+            exec_mask
+            calls: []
+            override_ret: .None
+            fill_byte: .None
+        })
+    }
+}
+
+priv fn SfMock.share(m: SfMock) -> SfMock {
+    SfMock { inner: std.sync.Shared.share(m.inner) }
+}
+
+priv fn sf_mock_release(move m: SfMock) {
+    let SfMock { inner } = m
+    std.sync.Shared.release_mutex(move inner)
+}
+
+priv fn sf_mock_set_mask(m: SfMock, exec_mask: u64) {
+    std.sync.Shared.with_mutex(m.inner) { mut st =>
+        st.exec_mask = exec_mask
+    }
+}
+
+priv fn sf_mock_set_region(m: SfMock, guest_base: u64, mirror_base: u64, span: u64, exec_mask: u64) {
+    std.sync.Shared.with_mutex(m.inner) { mut st =>
+        st.guest_base = guest_base
+        st.mirror_base = mirror_base
+        st.span = span
+        st.exec_mask = exec_mask
+    }
+}
+
+priv fn sf_mock_set_override(m: SfMock, override_ret: Option<u64>, fill_byte: Option<u8>) {
+    std.sync.Shared.with_mutex(m.inner) { mut st =>
+        st.override_ret = override_ret
+        st.fill_byte = fill_byte
+    }
+}
+
+priv fn sf_mock_clear_calls(m: SfMock) {
+    std.sync.Shared.with_mutex(m.inner) { mut st =>
+        st.calls.clear()
+    }
+}
+
+priv fn sf_mock_take_calls(m: SfMock) -> Vec<(u64, u64)> {
+    std.sync.Shared.with_mutex(m.inner) { mut st =>
+        std.mem.take(mut st.calls)
+    }
+}
+
+priv fn sf_mock_call_count(m: SfMock) -> u64 {
+    std.sync.Shared.with_mutex(m.inner) { st =>
+        st.calls.len()
+    }
+}
+
+priv layer SfMockFetch(move mock: SfMock): SubpageCodeFetch needs { port_guest_mem.GuestMemSys } {
+    defer sf_mock_release(move mock)
+
+    fn fetch_exec_bytes(addr: u64, mut dst: [u8]) -> Option<u64> {
+        let req_len = dst.len()
+        std.sync.Shared.with_mutex(mock.inner) { mut st =>
+            st.calls.push((addr, req_len))
+            if st.fill_byte is .Some(b) {
+                for i in 0u64..req_len {
+                    dst[i] = b
+                }
+                return match st.override_ret {
+                    .Some(v) => .Some(v)
+                    .None => .Some(req_len)
+                }
+            }
+            if req_len == 0u64 || addr < st.guest_base {
+                return .None
+            }
+            let off = addr - st.guest_base
+            if off >= st.span {
+                return .None
+            }
+            let sub_idx = off >> 12u32
+            if sub_idx >= 64u64 || ((st.exec_mask >> sub_idx) & 1u64) == 0u64 {
+                return .None
+            }
+            let sub_rem = GUEST_SUBPAGE_SIZE - (addr & GUEST_SUBPAGE_MASK)
+            let avail = std.num.min(std.num.min(req_len, sub_rem), st.span - off)
+            for i in 0u64..avail {
+                dst[i] = port_guest_mem.GuestMemSys.rd_u8(st.mirror_base + off + i)
+            }
+            match st.override_ret {
+                .Some(v) => .Some(v)
+                .None => .Some(avail)
+            }
+        }
+    }
+}
+
+priv layer SfFakeTrap(info: port_signals.FaultInfo): ExecTrap {
+    fn is_trapped() -> bool {
+        true
+    }
+
+    fn call_jit(
+        _code_addr: u64,
+        _cpu_addr: u64,
+        _regs_out: u64,
+        _xmm_out: u64,
+    ) -> port_signals.JitTrapOutcome fails { port_signals.SignalError } {
+        fail .NotInstalled
+    }
+
+    fn run_step_trap(
+        _guard_va: u64,
+        _pkt_va: u64,
+    ) -> port_signals.GuardOutcome<()> fails { port_signals.SignalError } {
+        .Faulted(info)
+    }
+}
+
+priv fn sf_fault_eq(a: port_signals.FaultInfo, b: port_signals.FaultInfo) -> bool {
+    a.sig == b.sig
+        && a.fault_addr == b.fault_addr
+        && a.pc == b.pc
+        && a.lr == b.lr
+        && a.sp == b.sp
+        && a.esr == b.esr
+        && a.ntstatus == b.ntstatus
+        && a.access_kind == b.access_kind
+}
+
+priv fn sf_mk_fault(sig: i32, fault_addr: u64, tag: u64) -> port_signals.FaultInfo {
+    port_signals.FaultInfo {
+        sig
+        fault_addr
+        pc: 0x0000_0001_0000_0000u64 | tag
+        lr: 0x0000_0001_0000_1000u64 | tag
+        sp: 0x0000_0001_0000_2000u64 | tag
+        esr: 0x9200_0007u32
+        ntstatus: port_signals.EXCEPTION_ACCESS_VIOLATION
+        access_kind: .Read
+    }
+}
+
+test "subpage code fetch guards: fault range, signal, u64.MAX, clamp, short read" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (trap_buf, trap_len) = tt_alloc_pages(1u64)?
+        defer { let _ = try port_guest_mem.vm_free(trap_buf, trap_len) }
+
+        let mock = SfMock.new(0u64, 0u64, 0u64, 0u64)
+        defer sf_mock_release(move mock)
+        sf_mock_set_override(mock, .None, .Some(0x90u8))
+
+        let rip = 0x0000_0002_0000_3FFCu64
+        // `fault_addr` below `rip`, at `rip + raw_want0` (`4` on 16 KiB host page),
+        // or on a non-SEGV/BUS signal must NOT invoke `SubpageCodeFetch`.
+        let bad_cases = [
+            sf_mk_fault(port_signals.SIGSEGV, rip - 1u64, 1u64),
+            sf_mk_fault(port_signals.SIGBUS, rip + 4u64, 2u64),
+            sf_mk_fault(port_signals.SIGBUS, rip + 15u64, 3u64),
+            sf_mk_fault(5i32, rip, 4u64),
+        ]
+        for fi in bad_cases {
+            sf_mock_clear_calls(mock)
+            let got = provide { SfFakeTrap(fi), SfMockFetch(mock.share()) } {
+                decode_one_trapped(trap_buf, rip, 16384u64)
+            }
+            assert got is .Fault(out_fi) && sf_fault_eq(out_fi, fi)
+            assert sf_mock_call_count(mock) == 0u64
+        }
+
+        // Default `SubpageCodeFetch.None` preserves the exact original `FaultInfo`.
+        let in_fi = sf_mk_fault(port_signals.SIGBUS, rip + 1u64, 5u64)
+        let none_got = provide { SfFakeTrap(in_fi), SubpageCodeFetch.None } {
+            decode_one_trapped(trap_buf, rip, 16384u64)
+        }
+        assert none_got is .Fault(out_fi) && sf_fault_eq(out_fi, in_fi)
+
+        // `SubpageCodeFetch` returning `.Some(0)` is treated identically to `.None`.
+        sf_mock_set_override(mock, .Some(0u64), .Some(0x90u8))
+        sf_mock_clear_calls(mock)
+        let zero_got = provide { SfFakeTrap(in_fi), SfMockFetch(mock.share()) } {
+            decode_one_trapped(trap_buf, rip, 16384u64)
+        }
+        assert zero_got is .Fault(out_fi) && sf_fault_eq(out_fi, in_fi)
+        let zcalls = sf_mock_take_calls(mock)
+        assert zcalls.len() == 1u64 && zcalls[0u64] == (rip, 4u64)
+
+        // Oversized return (`.Some(99)`) is clamped to `want` (`4`) without trapping.
+        sf_mock_set_override(mock, .Some(99u64), .Some(0x90u8))
+        let big_got = provide { SfFakeTrap(in_fi), SfMockFetch(mock.share()) } {
+            decode_one_trapped(trap_buf, rip, 16384u64)
+        }
+        assert big_got is .Ok(ins) && ins.mnemonic == .Nop && ins.len == 1u8
+
+        // Short read (`.Some(1)` when `want0 == 4`) on a truncated prefix (`0x48`)
+        // preserves original `FaultInfo` without crossing into the next 4 KiB subpage.
+        sf_mock_set_override(mock, .Some(1u64), .Some(0x48u8))
+        sf_mock_clear_calls(mock)
+        let short_got = provide { SfFakeTrap(in_fi), SfMockFetch(mock.share()) } {
+            decode_one_trapped(trap_buf, rip, 16384u64)
+        }
+        assert short_got is .Fault(out_fi) && sf_fault_eq(out_fi, in_fi)
+        let scalls = sf_mock_take_calls(mock)
+        assert scalls.len() == 1u64 && scalls[0u64] == (rip, 4u64)
+
+        // `u64.MAX` clamps to `1` byte with no wrap or second subpage query.
+        let max_fi = sf_mk_fault(port_signals.SIGSEGV, std.u64.MAX, 6u64)
+        sf_mock_set_override(mock, .None, .Some(0x90u8))
+        sf_mock_clear_calls(mock)
+        let max_ok = provide { SfFakeTrap(max_fi), SfMockFetch(mock.share()) } {
+            decode_one_trapped(trap_buf, std.u64.MAX, 16384u64)
+        }
+        assert max_ok is .Ok(ins) && ins.mnemonic == .Nop
+        let mcalls = sf_mock_take_calls(mock)
+        assert mcalls.len() == 1u64 && mcalls[0u64] == (std.u64.MAX, 1u64)
+
+        sf_mock_set_override(mock, .None, .Some(0x48u8))
+        sf_mock_clear_calls(mock)
+        let max_trunc = provide { SfFakeTrap(max_fi), SfMockFetch(mock.share()) } {
+            decode_one_trapped(trap_buf, std.u64.MAX, 16384u64)
+        }
+        assert max_trunc is .Decode(.Truncated { .. })
+        assert sf_mock_call_count(mock) == 1u64
+    }
+}
+
+priv fn sf_check_compile_and_clamping(
+    base: u64,
+    mirror: u64,
+    ps: u64,
+    trap_buf: u64,
+    rsp_top: u64,
+    cpu_buf: u64,
+) needs {
+    port_guest_mem.GuestMemSys,
+    port_signals.SignalSyms,
+    JitExecSyms,
+    std.r#test.Asserts,
+} fails {
+    port_guest_mem.MemError,
+    x86_exec.ExecError,
+} {
+    // Subpage 0 (`+0x000`): `mov rax, rcx; add rax, 0x2A; ret`
+    port_guest_mem.write_from(mirror + 0x000u64, [
+        0x48u8, 0x89u8, 0xC8u8,
+        0x48u8, 0x83u8, 0xC0u8, 0x2Au8,
+        0xC3u8,
+    ])?
+    // Subpage 0 (`+0x040`): `mov rax, [rdx]; ret` (tests data load to `PROT_NONE` sibling)
+    port_guest_mem.write_from(mirror + 0x040u64, [
+        0x48u8, 0x8Bu8, 0x02u8,
+        0xC3u8,
+    ])?
+    // Subpage 0 (`+0x0FFF`): 1-byte `ret` right at 4 KiB end (must NOT probe subpage 1).
+    port_guest_mem.write_from(mirror + 0x0FFFu64, [0xC3u8])?
+    // Subpage 0 -> 1 (`+0x0FFE`): `mov rax, 0x1122334455667788` (10 B) + `ret` (1 B) at `+0x1008`.
+    // Placed in a separate test slot after checking `+0x0FFF` so bytes do not collide.
+
+    let mock = SfMock.new(base, mirror, 2u64 * ps, 0b0001u64)
+    defer sf_mock_release(move mock)
+
+    // 1. Default `JitRunnerLiveTrapped` (legacy signature) keeps `SubpageCodeFetch.None`.
+    let st_def = tt_mk_state(true, 0u32, false)
+    let obs_def = st_def.share()
+    defer obs_def.destroy()
+    provide { SfMockFetch(mock.share()), JitRunnerLiveTrapped(move st_def) } {
+        let eng = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+        defer { let _ = try eng.destroy_jit() }
+        let c = x86_cpu.Cpu.new()
+        c.write_gpr(.RSP, rsp_top)
+        assert eng.call_guest_jit_no_hooks(mut c, base, x86_exec.GuestArgs.empty(), 64u64)? is .Fault { .. }
+        let .Some(hw) = take_last_hw_fault(obs_def) else { assert false; return }
+        assert tt_is_mem_sig(hw.sig) && !hw.from_jit && hw.guest_rip == base && hw.fault_addr == base
+        assert hw.access_kind == .Execute
+    }
+    assert sf_mock_call_count(mock) == 0u64
+
+    // 2. `JitRunnerLiveTrappedWithSubpage` compiles, caches, and executes subpage 0 while
+    //    keeping the guest VA strictly `PROT_NONE` (sibling data load still traps).
+    let st = tt_mk_state(true, 0u32, false)
+    let obs = st.share()
+    defer obs.destroy()
+    provide { SfMockFetch(mock.share()), JitRunnerLiveTrappedWithSubpage(move st) } {
+        let eng = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+        defer { let _ = try eng.destroy_jit() }
+
+        let c = x86_cpu.Cpu.new()
+        c.write_gpr(.RSP, rsp_top)
+        let r1 = eng.call_guest_jit_no_hooks(mut c, base, x86_exec.GuestArgs.regs(0x10u64, 0u64, 0u64, 0u64), 64u64)?
+        assert r1 is .Returned { rax: 0x3Au64, .. }
+        assert state_block_host_addr(obs, base).is_some()
+        assert eng.last_jit_stats().jit_insns > 0u64
+        let calls1 = sf_mock_take_calls(mock)
+        assert !calls1.is_empty()
+        for pair in calls1 {
+            let a = pair.0
+            let n = pair.1
+            assert n >= 1u64 && n <= 15u64 && n <= GUEST_SUBPAGE_SIZE - (a & GUEST_SUBPAGE_MASK)
+            assert (a & (std.u64.MAX ^ GUEST_SUBPAGE_MASK)) == base
+        }
+
+        // Second call executes from JIT cache with zero additional `SubpageCodeFetch` calls.
+        c.reset()
+        c.write_gpr(.RSP, rsp_top)
+        let r2 = eng.call_guest_jit_no_hooks(mut c, base, x86_exec.GuestArgs.regs(0x100u64, 0u64, 0u64, 0u64), 64u64)?
+        assert r2 is .Returned { rax: 0x12Au64, .. }
+        assert sf_mock_call_count(mock) == 0u64
+
+        // Guest VA remains strictly `PROT_NONE`; data load into sibling subpage 1 traps.
+        assert (try port_guest_mem.probe_ld8(base)).is_err()
+        c.reset()
+        c.write_gpr(.RSP, rsp_top)
+        let r_sib = eng.call_guest_jit_no_hooks(mut c, base + 0x040u64, x86_exec.GuestArgs.regs(0u64, base + 0x1000u64, 0u64, 0u64), 64u64)?
+        assert r_sib is .Fault { .. }
+        let .Some(hw_sib) = take_last_hw_fault(obs) else { assert false; return }
+        assert hw_sib.from_jit && hw_sib.fault_addr == base + 0x1000u64 && hw_sib.guest_rip == base + 0x040u64
+
+        // 3. Instruction ending right at 4 KiB (`+0x0FFF`, `ret`) clamps fetch to `1` byte
+        //    and NEVER probes subpage 1 (`+0x1000`).
+        sf_mock_clear_calls(mock)
+        c.reset()
+        c.write_gpr(.RSP, rsp_top)
+        let r_end = eng.call_guest_jit_no_hooks(mut c, base + 0x0FFFu64, x86_exec.GuestArgs.empty(), 64u64)?
+        assert r_end is .Returned { .. }
+        let end_calls = sf_mock_take_calls(mock)
+        assert end_calls.len() == 1u64 && end_calls[0u64] == (base + 0x0FFFu64, 1u64)
+
+        // 4. Cross-4 KiB `.Truncated` instruction (`+0x0FFE..+0x1008`):
+        //    - When subpage 1 is denied, exact original `FaultInfo` is preserved.
+        //    - When subpage 1 is allowed, it decodes, compiles, and returns `0x1122334455667788`.
+        let straddle_rip = base + 0x0FFEu64
+        port_guest_mem.write_from(mirror + 0x0FFEu64, [
+            0x48u8, 0xB8u8,
+            0x88u8, 0x77u8, 0x66u8, 0x55u8, 0x44u8, 0x33u8, 0x22u8, 0x11u8,
+            0xC3u8,
+        ])?
+        let _ = eng.invalidate_code_range_jit(base + 0x0FFEu64, 16u64)?
+        let orig_res = provide { ExecTrap.On, SubpageCodeFetch.None } {
+            decode_one_trapped(trap_buf, straddle_rip, ps)
+        }
+        let .Fault(orig_fi) = orig_res else { assert false; return }
+
+        sf_mock_set_mask(mock, 0b0001u64)
+        sf_mock_clear_calls(mock)
+        let deny_res = provide { ExecTrap.On, SfMockFetch(mock.share()) } {
+            decode_one_trapped(trap_buf, straddle_rip, ps)
+        }
+        let .Fault(deny_fi) = deny_res else { assert false; return }
+        assert sf_fault_eq(deny_fi, orig_fi)
+        let dcalls = sf_mock_take_calls(mock)
+        assert dcalls.len() == 2u64
+        assert dcalls[0u64] == (straddle_rip, 2u64)
+        assert dcalls[1u64] == (base + 0x1000u64, 13u64)
+
+        sf_mock_set_mask(mock, 0b0011u64)
+        sf_mock_clear_calls(mock)
+        c.reset()
+        c.write_gpr(.RSP, rsp_top)
+        let r_str = eng.call_guest_jit_no_hooks(mut c, straddle_rip, x86_exec.GuestArgs.empty(), 64u64)?
+        assert r_str is .Returned { rax: 0x1122_3344_5566_7788u64, .. }
+        assert state_block_host_addr(obs, straddle_rip).is_some()
+        let scalls = sf_mock_take_calls(mock)
+        assert scalls.len() >= 2u64
+        assert scalls[0u64] == (straddle_rip, 2u64)
+        assert scalls[1u64] == (base + 0x1000u64, 13u64)
+    }
+
+    // 5. `JitExecState.run_burst_trapped_with_subpage` uses the ambient `SubpageCodeFetch`.
+    sf_mock_set_mask(mock, 0b0001u64)
+    sf_mock_clear_calls(mock)
+    let solo = tt_mk_state(true, 0u32, false)
+    defer solo.release()
+    let arena = x86_exec.JitArena.with_default_size()?
+    defer { let _ = try arena.destroy() }
+    let dc = x86_exec.DecodeCache.with_capacity(16u64)
+    let hooks = x86_exec.HookRegistry.new()
+    let sentinel = 0xFFFF_8000_0000_0000u64
+    let sc = x86_cpu.Cpu.new()
+    sc.rip = base
+    sc.write_gpr(.RCX, 5u64)
+    sc.write_gpr(.RSP, rsp_top - 8u64)
+    port_guest_mem.wr_u64(rsp_top - 8u64, sentinel)?
+    let ctx = x86_interp.InterpCtx.default().with_return_sentinel(sentinel)
+    let bout = provide { SfMockFetch(mock.share()) } {
+        solo.run_burst_trapped_with_subpage(mut sc, ctx, 64u64, cpu_buf, mut dc, mut arena, hooks)
+    }
+    assert bout is .Stopped { stop: .Returned, .. } && sc.read_gpr(.RAX) == 0x2Fu64
+    assert sf_mock_call_count(mock) > 0u64
+}
+
+priv fn sf_check_cross_host_page_and_block_cache(
+    base: u64,
+    mirror: u64,
+    ps: u64,
+    trap_buf: u64,
+    rsp_top: u64,
+) needs {
+    port_guest_mem.GuestMemSys,
+    port_signals.SignalSyms,
+    JitExecSyms,
+    std.r#test.Asserts,
+} fails {
+    port_guest_mem.MemError,
+    x86_exec.ExecError,
+} {
+    // Cross-host-page `L884`: readable `H0` (`cross_base`) + `PROT_NONE` `H1` (`cross_base + ps`).
+    let (cross_base, cross_len) = tt_alloc_pages(2u64)?
+    let (cross_mirror, cm_len) = tt_alloc_pages(1u64)?
+    defer {
+        let _ = try port_guest_mem.vm_free(cross_base, cross_len)
+        let _ = try port_guest_mem.vm_free(cross_mirror, cm_len)
+    }
+    let h1 = cross_base + ps
+    let xrip = h1 - 2u64
+    port_guest_mem.write_from(xrip, [0x48u8, 0xB8u8])?
+    port_guest_mem.write_from(cross_mirror, [
+        0x78u8, 0x56u8, 0x34u8, 0x12u8, 0xBEu8, 0xBAu8, 0xFEu8, 0xCAu8,
+        0xC3u8,
+    ])?
+    port_guest_mem.vm_protect(h1, ps, port_guest_mem.PROT_NONE)?
+
+    let mock = SfMock.new(h1, cross_mirror, ps, 0u64)
+    defer sf_mock_release(move mock)
+
+    let orig_res = provide { ExecTrap.On, SubpageCodeFetch.None } {
+        decode_one_trapped(trap_buf, xrip, ps)
+    }
+    let .Fault(orig_fi) = orig_res else { assert false; return }
+    assert orig_fi.fault_addr == h1
+
+    let deny_res = provide { ExecTrap.On, SfMockFetch(mock.share()) } {
+        decode_one_trapped(trap_buf, xrip, ps)
+    }
+    let .Fault(deny_fi) = deny_res else { assert false; return }
+    assert sf_fault_eq(deny_fi, orig_fi)
+    let dcalls = sf_mock_take_calls(mock)
+    assert dcalls.len() == 1u64 && dcalls[0u64] == (h1, 13u64)
+
+    sf_mock_set_mask(mock, 0b0001u64)
+    let st = tt_mk_state(true, 0u32, false)
+    let obs = st.share()
+    defer obs.destroy()
+    provide { SfMockFetch(mock.share()), JitRunnerLiveTrappedWithSubpage(move st) } {
+        let eng = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+        defer { let _ = try eng.destroy_jit() }
+        let c = x86_cpu.Cpu.new()
+        c.write_gpr(.RSP, rsp_top)
+        let r = eng.call_guest_jit_no_hooks(mut c, xrip, x86_exec.GuestArgs.empty(), 64u64)?
+        assert r is .Returned { rax: 0xCAFE_BABE_1234_5678u64, .. }
+        assert state_block_host_addr(obs, xrip).is_some()
+        let xcalls = sf_mock_take_calls(mock)
+        assert xcalls.len() >= 1u64 && xcalls[0u64] == (h1, 13u64)
+        for pair in xcalls {
+            assert pair.0 >= h1
+        }
+    }
+
+    // `decode_guest_block_trapped` never silently crosses a 4 KiB subpage via stale `DecodeCache`.
+    port_guest_mem.write_from(mirror + 0x0FFEu64, [0x90u8, 0x90u8, 0xC3u8])?
+    sf_mock_set_region(mock, base, mirror, 2u64 * ps, 0b0011u64)
+    sf_mock_clear_calls(mock)
+    let dc = x86_exec.DecodeCache.with_capacity(64u64)
+    let full = provide { ExecTrap.On, SfMockFetch(mock.share()) } {
+        decode_guest_block_trapped(trap_buf, base + 0x0FFEu64, 16u32, 64u32, ps, mut dc, true)
+    }
+    assert full is .Ok(v3) && v3.len() == 3u64
+    assert dc.peek(base + 0x1000u64).is_some()
+
+    // Evict only the 2 `nop` bytes on subpage 0, leaving `ret` at `+0x1000` stale in `dc`,
+    // then deny subpage 1. The block must stop at 2 instructions without consuming stale `+0x1000`.
+    assert dc.invalidate_range(base + 0x0FFEu64, 2u64) == 2u64
+    assert dc.peek(base + 0x1000u64).is_some()
+    sf_mock_set_mask(mock, 0b0001u64)
+    let clipped = provide { ExecTrap.On, SfMockFetch(mock.share()) } {
+        decode_guest_block_trapped(trap_buf, base + 0x0FFEu64, 16u32, 64u32, ps, mut dc, true)
+    }
+    assert clipped is .Ok(v2) && v2.len() == 2u64
+
+    // At `count == 0`, entering denied subpage 1 preserves `.Fault`.
+    let denied0 = provide { ExecTrap.On, SfMockFetch(mock.share()) } {
+        decode_guest_block_trapped(trap_buf, base + 0x1000u64, 16u32, 64u32, ps, mut dc, false)
+    }
+    assert denied0 is .Fault(fi1) && fi1.fault_addr == base + 0x1000u64
+}
+
+priv fn sf_check_4k_invalidation_and_aot_only(
+    base: u64,
+    mirror: u64,
+    ps: u64,
+    rsp_top: u64,
+) needs {
+    port_guest_mem.GuestMemSys,
+    port_signals.SignalSyms,
+    JitExecSyms,
+    std.r#test.Asserts,
+} fails {
+    port_guest_mem.MemError,
+    x86_exec.ExecError,
+} {
+    // Subpage 0 (`+0x010`): `mov eax, 1; ret`
+    let p_a = base + 0x010u64
+    port_guest_mem.write_from(mirror + 0x010u64, [0xB8u8, 1u8, 0u8, 0u8, 0u8, 0xC3u8])?
+    // Subpage 1 (`+0x1010`): `add eax, 2; ret`
+    let p_b = base + 0x1010u64
+    port_guest_mem.write_from(mirror + 0x1010u64, [0x83u8, 0xC0u8, 2u8, 0xC3u8])?
+    // Subpage 0 (`+0x040`): `mov eax, 10; jmp p_b` (chains across subpage 0 -> 1)
+    let p_chain = base + 0x040u64
+    let ch_code: Vec<u8> = []
+    tt_push_bytes(mut ch_code, [0xB8u8, 10u8, 0u8, 0u8, 0u8])
+    tt_push_rel32_jmp(mut ch_code, p_chain + 5u64, p_b)
+    port_guest_mem.write_from(mirror + 0x040u64, ch_code.view_of())?
+    // Straddling (`+0x0FFE..+0x1004`): `mov eax, 7` (5 B) + `ret` (1 B)
+    let p_s = base + 0x0FFEu64
+    port_guest_mem.write_from(mirror + 0x0FFEu64, [0xB8u8, 7u8, 0u8, 0u8, 0u8, 0xC3u8])?
+
+    let mock = SfMock.new(base, mirror, 2u64 * ps, 0b0011u64)
+    defer sf_mock_release(move mock)
+
+    let st = tt_mk_state(true, 0u32, false)
+    let obs = st.share()
+    defer obs.destroy()
+    provide { SfMockFetch(mock.share()), JitRunnerLiveTrappedWithSubpage(move st) } {
+        let eng = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+        defer { let _ = try eng.destroy_jit() }
+        let c = x86_cpu.Cpu.new()
+
+        c.write_gpr(.RSP, rsp_top)
+        assert eng.call_guest_jit_no_hooks(mut c, p_a, x86_exec.GuestArgs.empty(), 64u64)? is .Returned { rax: 1u64, .. }
+        c.reset()
+        c.write_gpr(.RSP, rsp_top)
+        assert eng.call_guest_jit_no_hooks(mut c, p_b, x86_exec.GuestArgs.empty(), 64u64)? is .Returned { rax: 2u64, .. }
+        c.reset()
+        c.write_gpr(.RSP, rsp_top)
+        assert eng.call_guest_jit_no_hooks(mut c, p_chain, x86_exec.GuestArgs.empty(), 64u64)? is .Returned { rax: 12u64, .. }
+        c.reset()
+        c.write_gpr(.RSP, rsp_top)
+        assert eng.call_guest_jit_no_hooks(mut c, p_s, x86_exec.GuestArgs.empty(), 64u64)? is .Returned { rax: 7u64, .. }
+        assert state_block_host_addr(obs, p_a).is_some()
+        assert state_block_host_addr(obs, p_b).is_some()
+        assert state_block_host_addr(obs, p_chain).is_some()
+        assert state_block_host_addr(obs, p_s).is_some()
+
+        // Invalidate only the single 4 KiB subpage 1 (`[base + 0x1000, +0x1000)`).
+        let _ = eng.invalidate_code_range_jit(base + 0x1000u64, 0x1000u64)?
+        assert state_block_host_addr(obs, p_a).is_some()
+        assert state_block_host_addr(obs, p_chain).is_some()
+        assert state_block_host_addr(obs, p_b).is_none()
+        assert state_block_host_addr(obs, p_s).is_none()
+        assert eng.cache.peek(p_b).is_none()
+
+        // Revoke subpage 1 (simulating `VirtualProtect(base + 0x1000, 0x1000, PAGE_NOACCESS)`).
+        sf_mock_set_mask(mock, 0b0001u64)
+        sf_mock_clear_calls(mock)
+        c.reset()
+        c.write_gpr(.RSP, rsp_top)
+        assert eng.call_guest_jit_no_hooks(mut c, p_a, x86_exec.GuestArgs.empty(), 64u64)? is .Returned { rax: 1u64, .. }
+        assert sf_mock_call_count(mock) == 0u64
+
+        c.reset()
+        c.write_gpr(.RSP, rsp_top)
+        assert eng.call_guest_jit_no_hooks(mut c, p_b, x86_exec.GuestArgs.empty(), 64u64)? is .Fault { .. }
+        c.reset()
+        c.write_gpr(.RSP, rsp_top)
+        assert eng.call_guest_jit_no_hooks(mut c, p_s, x86_exec.GuestArgs.empty(), 64u64)? is .Fault { .. }
+        c.reset()
+        c.write_gpr(.RSP, rsp_top)
+        assert eng.call_guest_jit_no_hooks(mut c, p_chain, x86_exec.GuestArgs.empty(), 64u64)? is .Fault { .. }
+        let .Some(hw_ch) = take_last_hw_fault(obs) else { assert false; return }
+        assert hw_ch.guest_rip == p_b && hw_ch.fault_addr == p_b
+    }
+
+    // `AotCodeTable.invalidate_range` on a single 4 KiB subpage evicts subpage 1 + straddling
+    // while retaining subpage 0 within the same 16 KiB host page.
+    let tbl = AotCodeTable.new()
+    defer tbl.release()
+    tbl.set_pinned(true)
+    assert tbl.insert_batch([
+        (p_a, AotBlockEntry { host_addr: 0x20_0000u64, chain_addr: 0x20_0000u64, insn_count: 2u32, guest_bytes: 6u32, is_pinned: true, enter_addr: 0x1000u64, host_bytes: 16u32 }),
+        (p_s, AotBlockEntry { host_addr: 0x20_0100u64, chain_addr: 0x20_0100u64, insn_count: 2u32, guest_bytes: 6u32, is_pinned: true, enter_addr: 0x1000u64, host_bytes: 16u32 }),
+        (p_b, AotBlockEntry { host_addr: 0x20_0200u64, chain_addr: 0x20_0200u64, insn_count: 2u32, guest_bytes: 4u32, is_pinned: true, enter_addr: 0x1000u64, host_bytes: 16u32 }),
+    ]) == 3u64
+    assert tbl.invalidate_range(base + 0x1000u64, 0x1000u64) == 2u64
+    assert tbl.lookup(p_a).is_some()
+    assert tbl.lookup(p_s).is_none()
+    assert tbl.lookup(p_b).is_none()
+
+    // `aot_only` fast fallback must NOT enter untrapped `FastBlockCache.fill_fast_block`
+    // on a `PROT_NONE` page (pure-reg `mov eax, 55` executes via `step_interp_trapped`,
+    // and memory-touching `ret` traps cleanly to `.Fault`).
+    port_guest_mem.write_from(mirror + 0x080u64, [0xB8u8, 55u8, 0u8, 0u8, 0u8, 0xC3u8])?
+    let p_ao = base + 0x080u64
+    sf_mock_set_mask(mock, 0b0001u64)
+    let st_ao = tt_mk_state(true, 0u32, false)
+    st_ao.set_aot_only(true)
+    let obs_ao = st_ao.share()
+    defer obs_ao.destroy()
+    provide { SfMockFetch(mock.share()), JitRunnerLiveTrappedWithSubpage(move st_ao) } {
+        let eng = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+        defer { let _ = try eng.destroy_jit() }
+        let c = x86_cpu.Cpu.new()
+        c.write_gpr(.RSP, rsp_top)
+        let r_ao = eng.call_guest_jit_no_hooks(mut c, p_ao, x86_exec.GuestArgs.empty(), 16u64)?
+        assert r_ao is .Fault { .. }
+        assert c.read_gpr(.RAX) == 55u64
+        assert c.rip == p_ao + 5u64
+        // Repeat when `p_ao` is already warm in `DecodeCache` (exercises the
+        // `blk_cache && probe_ld8 != 0` guard against untrapped `FastBlockCache` fill).
+        assert eng.cache.peek(p_ao).is_some()
+        c.reset()
+        c.write_gpr(.RSP, rsp_top)
+        let r_ao2 = eng.call_guest_jit_no_hooks(mut c, p_ao, x86_exec.GuestArgs.empty(), 16u64)?
+        assert r_ao2 is .Fault { .. }
+        assert c.read_gpr(.RAX) == 55u64
+        assert c.rip == p_ao + 5u64
+    }
+}
+
+test "subpage code fetch fallback, 4 KiB clamping, cross-page, and 4 KiB invalidation" {
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys, port_signals.SignalSyms, JitExecSyms } {
+        if !ensure_jit_or_skip() {
+            return
+        }
+        let before = snap_tls()
+        let ps = port_guest_mem.page_size()
+        assert ps >= GUEST_SUBPAGE_SIZE
+        let (base, base_len) = tt_alloc_pages(2u64)?
+        let (mirror, mirror_len) = tt_alloc_pages(2u64)?
+        let (trap_buf, trap_len) = tt_alloc_pages(1u64)?
+        let (stack_pg, stack_len) = tt_alloc_pages(1u64)?
+        let (cpu_buf, cpu_len) = tt_alloc_pages(1u64)?
+        defer {
+            let _ = try port_guest_mem.vm_free(base, base_len)
+            let _ = try port_guest_mem.vm_free(mirror, mirror_len)
+            let _ = try port_guest_mem.vm_free(trap_buf, trap_len)
+            let _ = try port_guest_mem.vm_free(stack_pg, stack_len)
+            let _ = try port_guest_mem.vm_free(cpu_buf, cpu_len)
+            assert_tls_eq(before)
+        }
+        port_guest_mem.vm_protect(base, base_len, port_guest_mem.PROT_NONE)?
+        let rsp_top = (stack_pg + stack_len - 0x80u64) & (std.u64.MAX ^ 15u64)
+
+        let was_installed = port_signals.is_installed()
+        if !was_installed {
+            let _ = (try port_signals.install_altstack(0u64)).is_ok()
+            port_signals.install()?
+        } else {
+            let _ = (try port_signals.install_altstack(0u64)).is_ok()
+        }
+        defer {
+            if !was_installed {
+                let _ = (try port_signals.restore()).is_ok()
+            }
+        }
+
+        sf_check_compile_and_clamping(base, mirror, ps, trap_buf, rsp_top, cpu_buf)?
+        sf_check_cross_host_page_and_block_cache(base, mirror, ps, trap_buf, rsp_top)?
+        sf_check_4k_invalidation_and_aot_only(base, mirror, ps, rsp_top)?
+    }
+}

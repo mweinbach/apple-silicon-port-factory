@@ -2523,7 +2523,7 @@ priv fn step_interp_synced(
     mut decode_cache: x86_exec.DecodeCache,
     hooks: x86_exec.HookRegistry,
     mut stats: x86_exec.JitBurstStats,
-) -> Option<x86_exec.JitBurstOutcome> needs { port_guest_mem.GuestMemSys, ExecTrap } {
+) -> Option<x86_exec.JitBurstOutcome> needs { port_guest_mem.GuestMemSys, ExecTrap, SubpageCodeFetch } {
     if trap_buf != 0u64 && ExecTrap.is_trapped() {
         return step_interp_trapped(
             mut slot, trap_buf, page_sz, cpu_buf_addr, mut cpu, mut cpu_in_buf,
@@ -2603,7 +2603,7 @@ priv fn run_burst_locked(
     mut host_fpcr: u64,
     mut host_fpcr_loaded: bool,
     aot: AotCodeTable,
-) -> x86_exec.JitBurstOutcome needs { port_guest_mem.GuestMemSys, ExecTrap } {
+) -> x86_exec.JitBurstOutcome needs { port_guest_mem.GuestMemSys, ExecTrap, SubpageCodeFetch } {
     let stats = x86_exec.JitBurstStats.zero()
     slot.last_hw_fault = .None
     sync_generations(mut slot, arena, hooks, aot)
@@ -3530,7 +3530,7 @@ priv fn run_state_burst(
     mut decode_cache: x86_exec.DecodeCache,
     mut arena: x86_exec.JitArena,
     hooks: x86_exec.HookRegistry,
-) -> x86_exec.JitBurstOutcome needs { port_guest_mem.GuestMemSys, ExecTrap } {
+) -> x86_exec.JitBurstOutcome needs { port_guest_mem.GuestMemSys, ExecTrap, SubpageCodeFetch } {
     std.sync.Shared.with_mutex(state.inner) { mut slot =>
         let saved_sys_helpers = cpu.jx.sys_helpers
         let saved_avx512_helper = cpu.jx.avx512_helper
@@ -3856,6 +3856,29 @@ pub fn JitExecState.run_burst_trapped(
     mut arena: x86_exec.JitArena,
     hooks: x86_exec.HookRegistry,
 ) -> x86_exec.JitBurstOutcome needs { port_guest_mem.GuestMemSys, port_signals.SignalSyms, JitExecSyms } {
+    provide { ExecTrap.On, SubpageCodeFetch.None } {
+        run_state_burst(state, mut cpu, ctx, max_steps, cpu_buf_addr, mut decode_cache, mut arena, hooks)
+    }
+}
+
+/// Like `JitExecState.run_burst_trapped`, forwarding trapped instruction-fetch
+/// faults to the ambient `SubpageCodeFetch` layer (for mixed 4 KiB subpages on
+/// `PROT_NONE` host pages).
+pub fn JitExecState.run_burst_trapped_with_subpage(
+    state: JitExecState,
+    mut cpu: x86_cpu.Cpu,
+    ctx: x86_interp.InterpCtx,
+    max_steps: u64,
+    cpu_buf_addr: u64,
+    mut decode_cache: x86_exec.DecodeCache,
+    mut arena: x86_exec.JitArena,
+    hooks: x86_exec.HookRegistry,
+) -> x86_exec.JitBurstOutcome needs {
+    port_guest_mem.GuestMemSys,
+    port_signals.SignalSyms,
+    JitExecSyms,
+    SubpageCodeFetch,
+} {
     provide { ExecTrap.On } {
         run_state_burst(state, mut cpu, ctx, max_steps, cpu_buf_addr, mut decode_cache, mut arena, hooks)
     }
@@ -3880,7 +3903,7 @@ pub layer JitRunnerLive(move state: JitExecState): x86_exec.JitRunner needs { po
         mut arena: x86_exec.JitArena,
         hooks: x86_exec.HookRegistry,
     ) -> x86_exec.JitBurstOutcome {
-        provide { ExecTrap.Off } {
+        provide { ExecTrap.Off, SubpageCodeFetch.None } {
             run_state_burst(live, mut cpu, ctx, max_steps, cpu_buf_addr, mut decode_cache, mut arena, hooks)
         }
     }
@@ -3913,7 +3936,7 @@ pub layer JitRunnerLive.Default: x86_exec.JitRunner needs { port_guest_mem.Guest
         mut arena: x86_exec.JitArena,
         hooks: x86_exec.HookRegistry,
     ) -> x86_exec.JitBurstOutcome {
-        provide { ExecTrap.Off } {
+        provide { ExecTrap.Off, SubpageCodeFetch.None } {
             run_state_burst(live, mut cpu, ctx, max_steps, cpu_buf_addr, mut decode_cache, mut arena, hooks)
         }
     }
@@ -3937,10 +3960,89 @@ pub layer JitRunnerLive.Default: x86_exec.JitRunner needs { port_guest_mem.Guest
 /// On a caught fault, flushes pinned GPRs, lazy-loaded `XMM0..15`, live `NZCV`
 /// flags, and exact faulting `guest_rip` into `cpu`, records `JitHwFault`
 /// retrievable via `take_last_hw_fault(state)`, and returns `JitBurstOutcome.MemFault`.
+///
+/// Uses `SubpageCodeFetch.None` so existing callers need not provide
+/// `SubpageCodeFetch`. Use `JitRunnerLiveTrappedWithSubpage` to enable the
+/// ambient `SubpageCodeFetch` fallback.
 pub layer JitRunnerLiveTrapped(move state: JitExecState): x86_exec.JitRunner needs {
     port_guest_mem.GuestMemSys,
     port_signals.SignalSyms,
     JitExecSyms,
+} {
+    let live: JitExecState = runner_acquire(move state)
+    defer runner_release_and_destroy(move live)
+
+    fn is_enabled() -> bool {
+        true
+    }
+
+    fn run_burst(
+        mut cpu: x86_cpu.Cpu,
+        ctx: x86_interp.InterpCtx,
+        max_steps: u64,
+        cpu_buf_addr: u64,
+        mut decode_cache: x86_exec.DecodeCache,
+        mut arena: x86_exec.JitArena,
+        hooks: x86_exec.HookRegistry,
+    ) -> x86_exec.JitBurstOutcome {
+        provide { ExecTrap.On, SubpageCodeFetch.None } {
+            run_state_burst(live, mut cpu, ctx, max_steps, cpu_buf_addr, mut decode_cache, mut arena, hooks)
+        }
+    }
+
+    fn invalidate_range(start: u64, len: u64) -> u64 fails { x86_exec.ExecError } {
+        invalidate_state_range(live, start, len)?
+    }
+
+    fn clear_cache() {
+        clear_state_with_mem(live)
+    }
+}
+
+/// Convenience `JitRunnerLiveTrapped` layer owning a fresh default `JitExecState`.
+pub layer JitRunnerLiveTrapped.Default: x86_exec.JitRunner needs {
+    port_guest_mem.GuestMemSys,
+    port_signals.SignalSyms,
+    JitExecSyms,
+} {
+    let live: JitExecState = runner_acquire(JitExecState.new())
+    defer runner_release_and_destroy(move live)
+
+    fn is_enabled() -> bool {
+        true
+    }
+
+    fn run_burst(
+        mut cpu: x86_cpu.Cpu,
+        ctx: x86_interp.InterpCtx,
+        max_steps: u64,
+        cpu_buf_addr: u64,
+        mut decode_cache: x86_exec.DecodeCache,
+        mut arena: x86_exec.JitArena,
+        hooks: x86_exec.HookRegistry,
+    ) -> x86_exec.JitBurstOutcome {
+        provide { ExecTrap.On, SubpageCodeFetch.None } {
+            run_state_burst(live, mut cpu, ctx, max_steps, cpu_buf_addr, mut decode_cache, mut arena, hooks)
+        }
+    }
+
+    fn invalidate_range(start: u64, len: u64) -> u64 fails { x86_exec.ExecError } {
+        invalidate_state_range(live, start, len)?
+    }
+
+    fn clear_cache() {
+        clear_state_with_mem(live)
+    }
+}
+
+/// Like `JitRunnerLiveTrapped`, wiring trapped instruction-fetch faults to the
+/// ambient `SubpageCodeFetch` layer (for logically executable 4 KiB subpages
+/// sharing a `PROT_NONE` host page).
+pub layer JitRunnerLiveTrappedWithSubpage(move state: JitExecState): x86_exec.JitRunner needs {
+    port_guest_mem.GuestMemSys,
+    port_signals.SignalSyms,
+    JitExecSyms,
+    SubpageCodeFetch,
 } {
     let live: JitExecState = runner_acquire(move state)
     defer runner_release_and_destroy(move live)
@@ -3972,11 +4074,13 @@ pub layer JitRunnerLiveTrapped(move state: JitExecState): x86_exec.JitRunner nee
     }
 }
 
-/// Convenience `JitRunnerLiveTrapped` layer owning a fresh default `JitExecState`.
-pub layer JitRunnerLiveTrapped.Default: x86_exec.JitRunner needs {
+/// Convenience `JitRunnerLiveTrappedWithSubpage` layer owning a fresh default
+/// `JitExecState`.
+pub layer JitRunnerLiveTrappedWithSubpage.Default: x86_exec.JitRunner needs {
     port_guest_mem.GuestMemSys,
     port_signals.SignalSyms,
     JitExecSyms,
+    SubpageCodeFetch,
 } {
     let live: JitExecState = runner_acquire(JitExecState.new())
     defer runner_release_and_destroy(move live)
