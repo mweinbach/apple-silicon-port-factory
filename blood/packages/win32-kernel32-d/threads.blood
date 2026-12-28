@@ -32,7 +32,7 @@ priv fn op_create_remote_thread(
     param_va: u64,
     flags: u32,
     tid_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if !Kernel32DHost.is_self_process(process) {
         if Kernel32DHost.is_child_process(process) {
             return fail_null(win32_abi_core.ERROR_ACCESS_DENIED)
@@ -67,7 +67,7 @@ priv fn op_create_remote_thread_ex(
     flags: u32,
     attrs_va: u64,
     tid_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if !Kernel32DHost.is_self_process(process) {
         if Kernel32DHost.is_child_process(process) {
             return fail_null(win32_abi_core.ERROR_ACCESS_DENIED)
@@ -114,7 +114,7 @@ priv fn op_create_remote_thread_ex(
 priv fn op_get_thread_io_pending_flag(
     h: u64,
     pending_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if pending_va == 0u64 { return fail_bool(win32_abi_core.ERROR_NOACCESS) }
     let res = Kernel32DHost.nt_query_info_thread(h, 16u32, [], 4u32)
     if res.status < 0i32 {
@@ -207,7 +207,7 @@ priv fn op_get_thread_priority_boost(
     st: Kernel32DState,
     h: u64,
     disabled_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if disabled_va == 0u64 { return fail_bool(win32_abi_core.ERROR_INVALID_PARAMETER) }
     let tid = match Kernel32DHost.resolve_thread_tid(h) {
         .Ok(t) => t
@@ -250,7 +250,7 @@ priv fn op_set_thread_ideal_processor_ex(
     h: u64,
     p_va: u64,
     prev_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if p_va == 0u64 { return fail_bool(win32_abi_core.ERROR_INVALID_PARAMETER) }
     let number = match guest_rd_u32(p_va) {
         .Ok(v) => v
@@ -273,7 +273,7 @@ priv fn op_get_thread_ideal_processor_ex(
     st: Kernel32DState,
     h: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return fail_bool(win32_abi_core.ERROR_INVALID_PARAMETER) }
     let tid = match Kernel32DHost.resolve_thread_tid(h) {
         .Ok(t) => t
@@ -289,7 +289,7 @@ priv fn op_get_thread_ideal_processor_ex(
 priv fn op_get_current_thread_stack_limits(
     low_va: u64,
     high_va: u64,
-) needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     let teb = win32_rt_base.tls_get_teb()
     let base = if teb != 0u64 { port_guest_mem.GuestMemSys.rd_u64(teb + win32_abi_core.TEB_STACK_BASE) } else { 0u64 }
     let alloc = if teb != 0u64 { port_guest_mem.GuestMemSys.rd_u64(teb + win32_abi_core.TEB_DEALLOCATION_STACK) } else { 0u64 }
@@ -299,7 +299,7 @@ priv fn op_get_current_thread_stack_limits(
 
 priv fn op_set_thread_stack_guarantee(
     size_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if size_va == 0u64 { return fail_bool(win32_abi_core.ERROR_INVALID_PARAMETER) }
     let teb = win32_rt_base.tls_get_teb()
     if teb == 0u64 { return fail_bool(win32_abi_core.ERROR_INVALID_PARAMETER) }
@@ -328,7 +328,7 @@ priv fn op_set_thread_stack_guarantee(
 priv fn op_get_thread_description(
     h: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return win32_abi_core.E_INVALIDARG }
     let name = match Kernel32DHost.get_thread_description(h) {
         .Ok(n) => move n
@@ -343,7 +343,7 @@ priv fn op_get_thread_description(
         let _ = guest_wr_u64(out_va, 0u64)
         return win32_abi_core.E_OUTOFMEMORY
     }
-    if (try port_guest_mem.write_from(ptr, encoded.view_of())).is_err() {
+    if !win32_rt_base.write_bytes_io(ptr, encoded.view_of()) {
         Kernel32DHost.process_heap_free(ptr)
         let _ = guest_wr_u64(out_va, 0u64)
         return win32_abi_core.E_OUTOFMEMORY
@@ -377,7 +377,7 @@ priv fn op_get_thread_selector_entry(
     h: u64,
     selector: u32,
     entry_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     let query = Vec.zeroed_u8(12u64)
     write_u32_le_at(mut query, 0u64, selector)
     let res = Kernel32DHost.nt_query_info_thread(h, 6u32, query.view_of(), 12u32)
@@ -452,7 +452,7 @@ priv fn op_fls_get_value2(idx: u32) -> u64 needs { Kernel32DHost } {
     Kernel32DHost.fls_get_value2(idx)
 }
 
-priv fn read_opt_ansi_name(name_va: u64) -> Result<Option<str>, u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+priv fn read_opt_ansi_name(name_va: u64) -> Result<Option<str>, u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 { return .Ok(.None) }
     match read_guest_ansi_lossy(name_va, 32768u64) {
         .Ok(s) => if s.len() == 0u64 { .Ok(.None) } else { .Ok(.Some(move s)) }
@@ -460,7 +460,7 @@ priv fn read_opt_ansi_name(name_va: u64) -> Result<Option<str>, u32> needs { por
     }
 }
 
-priv fn read_opt_wide_name(name_va: u64) -> Result<Option<str>, u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+priv fn read_opt_wide_name(name_va: u64) -> Result<Option<str>, u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 { return .Ok(.None) }
     match read_guest_wide_units(name_va, 32768u64) {
         .Ok(u) => {
@@ -486,7 +486,7 @@ priv fn op_create_mutex_ex_a(
     name_va: u64,
     flags: u32,
     access: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if (flags & (CREATE_MUTEX_INITIAL_OWNER ^ std.u32.MAX)) != 0u32 {
         return fail_null(win32_abi_core.ERROR_INVALID_PARAMETER)
     }
@@ -508,7 +508,7 @@ priv fn op_create_semaphore_ex_a(
     name_va: u64,
     flags: u32,
     access: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if flags != 0u32 || max_count <= 0i32 || initial < 0i32 || initial > max_count {
         return fail_null(win32_abi_core.ERROR_INVALID_PARAMETER)
     }
@@ -528,7 +528,7 @@ priv fn op_create_waitable_timer_ex_a(
     name_va: u64,
     flags: u32,
     access: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     let valid = CREATE_WAITABLE_TIMER_MANUAL_RESET | CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
     if (flags & (valid ^ std.u32.MAX)) != 0u32 {
         return fail_null(win32_abi_core.ERROR_INVALID_PARAMETER)
@@ -548,7 +548,7 @@ priv fn op_create_waitable_timer_a(
     sec_va: u64,
     manual: i32,
     name_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     let flags = if manual != 0i32 { CREATE_WAITABLE_TIMER_MANUAL_RESET } else { 0u32 }
     op_create_waitable_timer_ex_a(sec_va, name_va, flags, 0u32)
 }
@@ -559,7 +559,7 @@ priv fn op_open_sync(
     inherit: i32,
     name_va: u64,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     let name_opt = if wide {
         match read_opt_wide_name(name_va) {
             .Ok(n) => move n
@@ -586,7 +586,7 @@ priv fn op_set_waitable_timer_ex(
     period: i32,
     routine_va: u64,
     arg_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if due_va == 0u64 || period < 0i32 {
         return fail_bool(win32_abi_core.ERROR_INVALID_PARAMETER)
     }

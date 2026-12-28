@@ -42,7 +42,7 @@ pub fn init_barrier(
     barrier_va: u64,
     thread_count: i32,
     spin_count: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     if barrier_va == 0u64 || !guest_accessible(barrier_va, BARRIER_SIZE, true) {
         return STATUS_INVALID_PARAMETER
     }
@@ -61,7 +61,7 @@ pub fn op_initialize_synchronization_barrier(
     barrier_va: u64,
     thread_count: i32,
     spin_count: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     if thread_count <= 0i32
         || spin_count < -1i32
         || init_barrier(barrier_va, thread_count, spin_count) != STATUS_SUCCESS
@@ -95,7 +95,7 @@ pub fn op_delete_synchronization_barrier(
 pub fn enter_barrier(
     barrier_va: u64,
     rtl_flags: u32,
-) -> u8 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> u8 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     if barrier_va == 0u64 || !guest_accessible(barrier_va, BARRIER_SIZE, true) { return 0u8 }
     let cycle_va = barrier_va + BARRIER_OFF_CYCLE
     let active_va = barrier_va + BARRIER_OFF_ACTIVE
@@ -179,7 +179,7 @@ pub fn enter_barrier(
 pub fn op_enter_synchronization_barrier(
     barrier_va: u64,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     if (flags & (BARRIER_VALID_FLAGS ^ std.u32.MAX)) != 0u32 {
         Kernel32CoreHost.raise_exception(STATUS_INVALID_PARAMETER.cast_unsigned())
         return WIN32_FALSE
@@ -207,7 +207,7 @@ pub fn op_interlocked_push_list_slist(
     first_va: u64,
     last_va: u64,
     count: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if head_va == 0u64 || first_va == 0u64 || last_va == 0u64 { return 0u64 }
     if !checked_va_span(head_va, 16u64) || !checked_va_span(last_va, 8u64) { return 0u64 }
     let .Ok(init_res) = (try port_guest_mem.atomic_cas_u128(
@@ -217,7 +217,9 @@ pub fn op_interlocked_push_list_slist(
     let add_depth = (count & 0xFFFFu32).to_u64()
     loop {
         let prev_first = expected.hi
-        let _ = (try port_guest_mem.wr_u64(last_va, prev_first)).is_ok()
+        if !win32_rt_base.wr_u64_io(last_va, prev_first) {
+            return 0u64
+        }
         let cur_depth = expected.lo & 0xFFFFu64
         let cur_seq = (expected.lo >> 16u32) & 0x0000_FFFF_FFFF_FFFFu64
         let new_lo = slist_pack_lo((cur_depth + add_depth) & 0xFFFFu64, cur_seq + 1u64)
@@ -237,7 +239,7 @@ pub fn op_interlocked_push_list_slist(
 /// `ReinitializeCriticalSection`: leaves sections with a non-zero `LockSemaphore` untouched.
 pub fn op_reinitialize_critical_section(
     cs_va: u64,
-) needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     if cs_va == 0u64 { return }
     let .Some(sem_va) = (try port_bytes.checked_add_u64(cs_va, win32_rt_base.CRITSEC_OFF_LOCK_SEMAPHORE)).ok() else {
         return

@@ -346,7 +346,7 @@ priv fn pool_stack_info(
     pool: u64,
     info_va: u64,
     set: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if info_va == 0u64 || !guest_accessible(info_va, 16u64, !set) {
         return STATUS_INVALID_PARAMETER
     }
@@ -354,8 +354,8 @@ priv fn pool_stack_info(
         return STATUS_INVALID_HANDLE
     }
     if set {
-        let reserve = port_guest_mem.GuestMemSys.rd_u64(info_va)
-        let commit = port_guest_mem.GuestMemSys.rd_u64(info_va + 8u64)
+        let .Some(reserve) = win32_rt_base.rd_u64_io(info_va) else { return STATUS_INVALID_PARAMETER }
+        let .Some(commit) = win32_rt_base.rd_u64_io(info_va + 8u64) else { return STATUS_INVALID_PARAMETER }
         state.tp_pool_stacks.insert(pool, (reserve, commit))
         return STATUS_SUCCESS
     }
@@ -367,8 +367,9 @@ priv fn pool_stack_info(
         }
     }
     let (reserve, commit) = sizes
-    port_guest_mem.GuestMemSys.wr_u64(info_va, reserve)
-    port_guest_mem.GuestMemSys.wr_u64(info_va + 8u64, commit)
+    if !win32_rt_base.wr_u64_io(info_va, reserve) || !win32_rt_base.wr_u64_io(info_va + 8u64, commit) {
+        return STATUS_INVALID_PARAMETER
+    }
     STATUS_SUCCESS
 }
 
@@ -376,7 +377,7 @@ pub fn k32_query_threadpool_stack_information(
     mut state: Kernel32EState,
     pool: u64,
     info_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     bool_from_status(pool_stack_info(mut state, pool, info_va, false))
 }
 
@@ -384,7 +385,7 @@ pub fn k32_set_threadpool_stack_information(
     mut state: Kernel32EState,
     pool: u64,
     info_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     bool_from_status(pool_stack_info(mut state, pool, info_va, true))
 }
 
@@ -398,7 +399,7 @@ pub fn k32_set_threadpool_timer_ex(
     due_va: u64,
     period: u32,
     window: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if timer == 0u64 { return WIN32_FALSE }
     let has_due = due_va != 0u64
     let due_ft: u64 = 0u64
@@ -406,7 +407,8 @@ pub fn k32_set_threadpool_timer_ex(
         if !guest_accessible(due_va, 8u64, false) {
             return fail_bool(ERROR_NOACCESS)
         }
-        due_ft = port_guest_mem.GuestMemSys.rd_u64(due_va)
+        let .Some(ft_val) = win32_rt_base.rd_u64_io(due_va) else { return fail_bool(ERROR_NOACCESS) }
+        due_ft = ft_val
     }
     match Kernel32EHost.tp_set_timer_ex(timer, has_due, due_ft, period, window) {
         .Some(prev) => if prev { WIN32_TRUE } else { WIN32_FALSE }
@@ -477,7 +479,7 @@ pub fn create_legacy_timer_inner(
     due_time_ms: u32,
     period_ms: u32,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if out_timer_va == 0u64 || cb_va == 0u64 {
         return fail_bool(ERROR_INVALID_PARAMETER)
     }
@@ -521,7 +523,7 @@ pub fn k32_create_timer_queue_timer(
     due_time_ms: u32,
     period_ms: u32,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     let ok = create_legacy_timer_inner(mut state, out_timer_va, timer_queue, cb_va, param, due_time_ms, period_ms, flags)
     if ok == WIN32_FALSE && out_timer_va != 0u64 {
         let _ = store_qword_checked(out_timer_va, 0u64)
@@ -709,7 +711,7 @@ pub fn register_wait_inner(
     ctx: u64,
     milliseconds: u32,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if out_wait_va == 0u64 || cb_va == 0u64 {
         return fail_bool(ERROR_INVALID_PARAMETER)
     }
@@ -763,7 +765,7 @@ pub fn k32_register_wait_for_single_object(
     ctx: u64,
     milliseconds: u32,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     let ok = register_wait_inner(mut state, out_wait_va, object, cb_va, ctx, milliseconds, flags)
     if ok == WIN32_FALSE && out_wait_va != 0u64 {
         let _ = store_qword_checked(out_wait_va, 0u64)
@@ -1041,24 +1043,29 @@ priv struct ParsedTpEnv {
 
 priv fn parse_tp_env(
     env_va: u64,
-) -> Option<ParsedTpEnv> needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> Option<ParsedTpEnv> needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if env_va == 0u64 { return .Some(ParsedTpEnv {}) }
     if !guest_accessible(env_va, 64u64, false) {
         set_last_error(ERROR_INVALID_PARAMETER)
         return .None
     }
-    let version = port_guest_mem.GuestMemSys.rd_u32(env_va)
-    let pool = port_guest_mem.GuestMemSys.rd_u64(env_va + 8u64)
-    let group = port_guest_mem.GuestMemSys.rd_u64(env_va + 16u64)
-    let cancel_cb = port_guest_mem.GuestMemSys.rd_u64(env_va + 24u64)
-    let race_dll = port_guest_mem.GuestMemSys.rd_u64(env_va + 32u64)
-    let act_ctx = port_guest_mem.GuestMemSys.rd_u64(env_va + 40u64)
-    let finalizer = port_guest_mem.GuestMemSys.rd_u64(env_va + 48u64)
-    let flags = port_guest_mem.GuestMemSys.rd_u32(env_va + 56u64)
+    let .Some(raw) = win32_rt_base.read_bytes_io(env_va, 64u64) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return .None
+    }
+    let sl = raw.view_of()
+    let version = std.bytes.load_u32_le(sl, 0u64)
+    let pool = std.bytes.load_u64_le(sl, 8u64)
+    let group = std.bytes.load_u64_le(sl, 16u64)
+    let cancel_cb = std.bytes.load_u64_le(sl, 24u64)
+    let race_dll = std.bytes.load_u64_le(sl, 32u64)
+    let act_ctx = std.bytes.load_u64_le(sl, 40u64)
+    let finalizer = std.bytes.load_u64_le(sl, 48u64)
+    let flags = std.bytes.load_u32_le(sl, 56u64)
     let priority: u32 = if version == 1u32 {
         1u32
     } else if version == 3u32 {
-        port_guest_mem.GuestMemSys.rd_u32(env_va + 60u32.to_u64())
+        std.bytes.load_u32_le(sl, 60u64)
     } else {
         set_last_error(ERROR_INVALID_PARAMETER)
         return .None
@@ -1123,7 +1130,7 @@ pub fn k32_create_native_threadpool_io(
     pfnio: u64,
     pv: u64,
     pcbe: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     create_threadpool_io_impl(mut state, fl, pfnio, pv, pcbe, true)
 }
 
@@ -1133,7 +1140,7 @@ pub fn k32_create_threadpool_io(
     pfnio: u64,
     pv: u64,
     pcbe: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     create_threadpool_io_impl(mut state, fl, pfnio, pv, pcbe, false)
 }
 
@@ -1144,7 +1151,7 @@ priv fn create_threadpool_io_impl(
     pv: u64,
     pcbe: u64,
     native: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if fl == 0u64 || fl == INVALID_HANDLE_VALUE || pfnio == 0u64 {
         return fail_null(ERROR_INVALID_PARAMETER)
     }
@@ -1244,7 +1251,7 @@ pub fn pop_tp_io_item(
     mut state: Kernel32EState,
     pio: u64,
     out_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return 0u64 }
     let .Some(raw) = state.tp_ios.remove(pio) else { return 0u64 }
     let io = move raw
@@ -1258,16 +1265,18 @@ pub fn pop_tp_io_item(
     io.queued = move rest
     io.running_callbacks += 1u64
     let flags: u64 = (if io.long_function { 1u64 } else { 0u64 }) | (if io.native { 2u64 } else { 0u64 })
-    port_guest_mem.GuestMemSys.wr_u64(out_va + 0u64, io.cb_va)
-    port_guest_mem.GuestMemSys.wr_u64(out_va + 8u64, io.ctx)
-    port_guest_mem.GuestMemSys.wr_u64(out_va + 16u64, io.pool)
-    port_guest_mem.GuestMemSys.wr_u64(out_va + 24u64, io.finalizer)
-    port_guest_mem.GuestMemSys.wr_u64(out_va + 32u64, flags)
-    port_guest_mem.GuestMemSys.wr_u64(out_va + 40u64, item.overlapped)
-    port_guest_mem.GuestMemSys.wr_u64(out_va + 48u64, item.nt_status)
-    port_guest_mem.GuestMemSys.wr_u64(out_va + 56u64, item.bytes)
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_u64_le(io.cb_va)
+    out.push_u64_le(io.ctx)
+    out.push_u64_le(io.pool)
+    out.push_u64_le(io.finalizer)
+    out.push_u64_le(flags)
+    out.push_u64_le(item.overlapped)
+    out.push_u64_le(item.nt_status)
+    out.push_u64_le(item.bytes)
+    let ok = win32_rt_base.write_bytes_io(out_va, out.view_of())
     state.tp_ios.insert(pio, move io)
-    1u64
+    if ok { 1u64 } else { 0u64 }
 }
 
 /// Decrement `running_callbacks` (and `disassociated`) after an unlocked `TpIo` callback finishes.

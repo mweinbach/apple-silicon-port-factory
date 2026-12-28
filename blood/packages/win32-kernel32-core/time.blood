@@ -192,7 +192,7 @@ priv fn push_systime(mut b: std.bytes.Bytes, st: SysTime) {
     b.push_u16_le(st.ms)
 }
 
-pub fn read_guest_systime(va: u64) -> Result<SysTime, u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+pub fn read_guest_systime(va: u64) -> Result<SysTime, u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     let raw = match guest_read_bytes(va, SYSTEMTIME_SIZE) {
         .Ok(v) => move v
         .Err(e) => return .Err(e)
@@ -200,7 +200,7 @@ pub fn read_guest_systime(va: u64) -> Result<SysTime, u32> needs { port_guest_me
     .Ok(read_systime_from(raw.view_of(), 0u64))
 }
 
-priv fn write_guest_systime(va: u64, st: SysTime) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+priv fn write_guest_systime(va: u64, st: SysTime) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     let b = std.bytes.Bytes.with_capacity(SYSTEMTIME_SIZE)
     push_systime(mut b, st)
     let raw = std.bytes.Bytes.into_vec(move b)
@@ -282,7 +282,7 @@ pub fn now_unix() -> i64 needs { Kernel32CoreHost } {
 // ---------------------------------------------------------------------------
 
 /// `QueryInterruptTime` and `QueryInterruptTimePrecise`.
-pub fn op_query_interrupt_time(out_va: u64) needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+pub fn op_query_interrupt_time(out_va: u64) needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return }
     let val = Kernel32CoreHost.continuous_time_100ns() ?? cntvct_to_100ns()
     let _ = guest_wr_u64(out_va, val)
@@ -291,7 +291,7 @@ pub fn op_query_interrupt_time(out_va: u64) needs { port_guest_mem.GuestMemSys, 
 /// `QueryUnbiasedInterruptTime`.
 pub fn op_query_unbiased_interrupt_time(
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     let val = Kernel32CoreHost.unbiased_time_100ns() ?? cntvct_to_100ns()
     if guest_wr_u64(out_va, val) is .Err(e) { return fail_bool(e) }
@@ -301,7 +301,7 @@ pub fn op_query_unbiased_interrupt_time(
 /// `QueryUnbiasedInterruptTimePrecise`.
 pub fn op_query_unbiased_interrupt_time_precise(
     out_va: u64,
-) needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return }
     let val = Kernel32CoreHost.unbiased_time_100ns() ?? cntvct_to_100ns()
     let _ = guest_wr_u64(out_va, val)
@@ -312,7 +312,7 @@ pub fn op_get_system_time_adjustment(
     adj_va: u64,
     inc_va: u64,
     dis_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     if adj_va == 0u64 || inc_va == 0u64 || dis_va == 0u64 {
         return fail_bool(ERROR_INVALID_PARAMETER)
     }
@@ -340,7 +340,7 @@ pub fn op_dos_date_time_to_file_time(
     date: u16,
     time: u16,
     ft_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     if ft_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     let st = SysTime {
         year: (1980u32 + (date.to_u32() >> 9u32)).to_u16()
@@ -362,7 +362,7 @@ pub fn op_file_time_to_dos_date_time(
     ft_va: u64,
     date_va: u64,
     time_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     if ft_va == 0u64 || date_va == 0u64 || time_va == 0u64 {
         return fail_bool(ERROR_INVALID_PARAMETER)
     }
@@ -393,7 +393,7 @@ priv fn convert_local_filetime(
     ft_va: u64,
     out_va: u64,
     direction: i64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     if ft_va == 0u64 || out_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     let ticks = match guest_rd_u64(ft_va) {
         .Ok(x) => x
@@ -409,7 +409,7 @@ priv fn convert_local_filetime(
 pub fn op_file_time_to_local_file_time(
     ft_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     convert_local_filetime(ft_va, out_va, 1i64)
 }
 
@@ -417,7 +417,7 @@ pub fn op_file_time_to_local_file_time(
 pub fn op_local_file_time_to_file_time(
     ft_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     convert_local_filetime(ft_va, out_va, -1i64)
 }
 
@@ -431,7 +431,7 @@ pub fn op_set_wall_time(
     mut state: Kernel32CoreState,
     st_va: u64,
     local: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     if st_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     let st = match read_guest_systime(st_va) {
         .Ok(v) => v
@@ -468,7 +468,7 @@ pub fn op_set_wall_time(
 pub fn op_query_process_cycle_time(
     handle: u64,
     cycles_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     if cycles_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     let (_, _, kernel, user) = match Kernel32CoreHost.query_process_times(handle) {
         .Ok(t) => t
@@ -485,7 +485,7 @@ pub fn op_query_idle_processor_cycle_time_ex(
     group: u16,
     size_va: u64,
     cycles_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     if group != 0u16 || size_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     let cpus = Kernel32CoreHost.num_cpus()
     let needed = cpus * 8u32
@@ -602,7 +602,7 @@ pub fn transition_ticks(rule: SysTime, year: i64) -> Option<I128> {
 }
 
 /// Shared `NtSetSystemInformation(SystemTimeZoneInformation)` validator.
-pub fn set_zone_info(info_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+pub fn set_zone_info(info_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     if info_va == 0u64 { return STATUS_INVALID_PARAMETER }
     let raw = match guest_read_bytes(info_va, TZI_SIZE) {
         .Ok(v) => move v
@@ -637,7 +637,7 @@ pub fn set_zone_info(info_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ke
 /// `SetTimeZoneInformation`.
 pub fn op_set_time_zone_information(
     info_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     let st = set_zone_info(info_va)
     if st >= 0i32 { WIN32_TRUE } else { fail_bool(ntstatus_to_dos_error(st)) }
 }
@@ -971,7 +971,7 @@ priv fn with_host_names(host: ZoneInfo, year: u16) -> ZoneInfo needs { Kernel32C
     }
 }
 
-priv fn read_zone_key(zone_va: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+priv fn read_zone_key(zone_va: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     if zone_va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
     if (try port_bytes.checked_add_u64(zone_va, 428u64)).is_err() {
         return .Err(ERROR_NOACCESS)
@@ -989,7 +989,7 @@ priv fn read_zone_key(zone_va: u64) -> Result<str, u32> needs { port_guest_mem.G
     .Ok(move key)
 }
 
-priv fn zone_for_year(zone_va: u64, year: u16) -> Result<ZoneInfo, u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+priv fn zone_for_year(zone_va: u64, year: u16) -> Result<ZoneInfo, u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     if zone_va == 0u64 {
         let host = local_zone(year)
         let eff = if year == 0u16 {
@@ -1066,7 +1066,7 @@ priv fn op_convert_zone_time(
     dst_va: u64,
     to_utc: bool,
     dynamic: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     if src_va == 0u64 || dst_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     let date = match read_guest_systime(src_va) {
         .Ok(v) => v
@@ -1108,7 +1108,7 @@ pub fn op_get_dynamic_tz_effective_years(
     zone_va: u64,
     first_va: u64,
     last_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     if first_va == 0u64 || last_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let key = match read_zone_key(zone_va) {
         .Ok(k) => move k
@@ -1128,11 +1128,12 @@ pub fn op_get_dynamic_tz_effective_years(
 }
 
 /// `EnumDynamicTimeZoneInformation` helper (exposed for `kernelbase`/`advapi32`
-/// bridges; intentionally not registered on `kernel32.dll`).
-pub fn enum_dynamic_time_zone_information(
+/// bridges; intentionally not registered on `kernel32.dll`), using
+/// `win32_rt_base.GuestIo`.
+pub fn enum_dynamic_time_zone_information_io(
     index: u32,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> u32 needs { Kernel32CoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let root = match Kernel32CoreHost.reg_open_subkey(HKEY_LOCAL_MACHINE, TIME_ZONES_KEY) {
         .Ok(k) => k
@@ -1170,12 +1171,22 @@ pub fn enum_dynamic_time_zone_information(
     }
 }
 
+/// `EnumDynamicTimeZoneInformation` helper using `win32_rt_base.GuestIo.Direct`.
+pub fn enum_dynamic_time_zone_information(
+    index: u32,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        enum_dynamic_time_zone_information_io(index, out_va)
+    }
+}
+
 /// `GetTimeZoneInformationForYear`.
 pub fn op_get_tz_info_for_year(
     year: u16,
     zone_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     match zone_for_year(zone_va, year) {
         .Ok(info) => {

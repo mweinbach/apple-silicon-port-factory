@@ -729,7 +729,7 @@ pub fn wide_to_mb_write_guest(
     src: [u16],
     dst: u64,
     cap: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost, win32_rt_base.GuestIo } {
     if src.len() == 0u64 || cap < 0i32 || (cap > 0i32 && dst == 0u64) {
         return fail_i32(ERROR_INVALID_PARAMETER)
     }
@@ -755,12 +755,23 @@ pub fn wide_to_mb_write_guest(
     need
 }
 
-/// Internal `GetCPInfo` helper (used by `GetCPInfoEx{A,W}`).
+/// Internal `GetCPInfo` helper (used by `GetCPInfoEx{A,W}`), using `GuestIo.Direct`.
 pub fn get_cp_info_internal(
     mut state: Kernel32CState,
     cp: u32,
     info: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        get_cp_info_internal_io(mut state, cp, info)
+    }
+}
+
+/// Internal `GetCPInfo` helper (used by `GetCPInfoEx{A,W}`), using `GuestIo`.
+pub fn get_cp_info_internal_io(
+    mut state: Kernel32CState,
+    cp: u32,
+    info: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost, win32_rt_base.GuestIo } {
     if !valid_cp(mut state, cp) || info == 0u64 {
         return fail_bool(ERROR_INVALID_PARAMETER)
     }
@@ -782,8 +793,8 @@ priv fn cp_info_ex(
     cp: u32,
     info: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
-    if get_cp_info_internal(mut state, cp, info) == 0i32 {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost, win32_rt_base.GuestIo } {
+    if get_cp_info_internal_io(mut state, cp, info) == 0i32 {
         return WIN32_FALSE
     }
     let c = resolve_cp(mut state, cp)
@@ -802,11 +813,11 @@ priv fn cp_info_ex(
     WIN32_TRUE
 }
 
-pub fn get_cp_info_ex_w(mut state: Kernel32CState, cp: u32, _flags: u32, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+pub fn get_cp_info_ex_w(mut state: Kernel32CState, cp: u32, _flags: u32, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost, win32_rt_base.GuestIo } {
     cp_info_ex(mut state, cp, info, true)
 }
 
-pub fn get_cp_info_ex_a(mut state: Kernel32CState, cp: u32, _flags: u32, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+pub fn get_cp_info_ex_a(mut state: Kernel32CState, cp: u32, _flags: u32, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost, win32_rt_base.GuestIo } {
     cp_info_ex(mut state, cp, info, false)
 }
 

@@ -364,7 +364,7 @@ priv fn dispatch_part_0(
     mut state: Kernel32EState,
     id: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     match id {
         0u64 => .Some(bool_to_rax(k32_add_alias_a(mut state, a.rcx, a.rdx, a.r8)))
         1u64 => .Some(bool_to_rax(k32_add_alias_w(mut state, a.rcx, a.rdx, a.r8)))
@@ -462,7 +462,7 @@ priv fn dispatch_part_1(
     mut state: Kernel32EState,
     id: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     match id {
         70u64 => .Some(bool_to_rax(k32_get_console_keyboard_layout_name_w(a.rcx)))
         71u64 => .Some(bool_to_rax(k32_get_console_nls_mode(state, a.rcx, a.rdx)))
@@ -548,7 +548,7 @@ priv fn dispatch_part_2(
     mut state: Kernel32EState,
     id: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     match id {
         140u64 => .Some(bool_to_rax(k32_register_wait_for_single_object(mut state, a.rcx, a.rdx, a.r8, a.r9, low_u32(a.arg(4u64)), low_u32(a.arg(5u64)))))
         141u64 => .Some(k32_register_wait_for_single_object_ex(mut state, a.rcx, a.rdx, a.r8, low_u32(a.r9), low_u32(a.arg(4u64))))
@@ -629,13 +629,13 @@ priv fn dispatch_part_2(
     }
 }
 
-/// Dispatch dense export ID `0..200` using the active `Kernel32EHost`.
+/// Dispatch dense export ID `0..200` using `Kernel32EHost` and `win32_rt_base.GuestIo`.
 /// Returns `.None` if `state.destroyed` or `id >= EXPORT_COUNT`.
-pub fn dispatch_by_id_with_host(
+pub fn dispatch_by_id_with_host_io(
     mut state: Kernel32EState,
     id: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if state.destroyed { return .None }
     if id < 70u64 { return dispatch_part_0(mut state, id, a) }
     if id < 140u64 { return dispatch_part_1(mut state, id, a) }
@@ -643,14 +643,27 @@ pub fn dispatch_by_id_with_host(
     .None
 }
 
-/// Dispatch a synthetic VA relative to `(base_va, stride)` using `Kernel32EHost`.
-pub fn dispatch_va_at_with_host(
+/// Dispatch dense export ID `0..200` using the active `Kernel32EHost`.
+/// Returns `.None` if `state.destroyed` or `id >= EXPORT_COUNT`.
+pub fn dispatch_by_id_with_host(
+    mut state: Kernel32EState,
+    id: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut state, id, a)
+    }
+}
+
+/// Dispatch a synthetic VA relative to `(base_va, stride)` using
+/// `Kernel32EHost` and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_at_with_host_io(
     mut state: Kernel32EState,
     base_va: u64,
     stride: u64,
     va: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if state.destroyed { return .None }
     if va == CONSOLE_WNDPROC_VA {
         return .Some(console_wndproc(mut state, a.rcx, low_u32(a.rdx), a.r8, a.r9))
@@ -661,7 +674,7 @@ pub fn dispatch_va_at_with_host(
             0u64 => .Some(bool_to_rax(k32_alloc_console(mut state)))
             1u64 => .Some(bool_to_rax(k32_free_console(mut state)))
             2u64 => .Some(console_window_hwnd(mut state))
-            3u64 => .Some(bool_to_rax(console_screen_info(state, a.rcx, a.rdx, false)))
+            3u64 => .Some(bool_to_rax(console_screen_info_io(state, a.rcx, a.rdx, false)))
             4u64 => .Some(bool_to_rax(console_set_buffer_size(mut state, a.rcx, low_u32(a.rdx))))
             5u64 => .Some(bool_to_rax(k32_set_console_window_info(mut state, a.rcx, low_i32(a.rdx), a.r8)))
             6u64 => .Some(bool_to_rax(k32_set_console_text_attribute(mut state, a.rcx, (a.rdx & 0xFFFFu64).to_u16())))
@@ -699,7 +712,30 @@ pub fn dispatch_va_at_with_host(
         }
     }
     let .Some(id) = export_id_from_va(base_va, stride, va) else { return .None }
-    dispatch_by_id_with_host(mut state, id, a)
+    dispatch_by_id_with_host_io(mut state, id, a)
+}
+
+/// Dispatch a synthetic VA relative to `(base_va, stride)` using `Kernel32EHost`.
+pub fn dispatch_va_at_with_host(
+    mut state: Kernel32EState,
+    base_va: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut state, base_va, stride, va, a)
+    }
+}
+
+/// Dispatch a synthetic VA in `[DISPATCH_BASE, DISPATCH_END)` (or `CONSOLE_WNDPROC_VA`)
+/// using `Kernel32EHost` and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_with_host_io(
+    mut state: Kernel32EState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
+    dispatch_va_at_with_host_io(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
 }
 
 /// Dispatch a synthetic VA in `[DISPATCH_BASE, DISPATCH_END)` (or `CONSOLE_WNDPROC_VA`)
@@ -709,7 +745,20 @@ pub fn dispatch_va_with_host(
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
-    dispatch_va_at_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut state, va, a)
+    }
+}
+
+/// Dispatch a synthetic VA using `Kernel32EHost.Unavailable` and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_with_io(
+    mut state: Kernel32EState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    provide { Kernel32EHost.Unavailable } {
+        dispatch_va_with_host_io(mut state, va, a)
+    }
 }
 
 /// Dispatch a synthetic VA using `Kernel32EHost.Unavailable` (fail-closed).
@@ -721,6 +770,15 @@ pub fn dispatch_va(
     provide { Kernel32EHost.Unavailable } {
         dispatch_va_with_host(mut state, va, a)
     }
+}
+
+/// Alias for `dispatch_va_with_host_io` using the default synthetic token band.
+pub fn dispatch_token_with_host_io(
+    mut state: Kernel32EState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
+    dispatch_va_with_host_io(mut state, token, a)
 }
 
 /// Alias for `dispatch_va_with_host` using the default synthetic token band.

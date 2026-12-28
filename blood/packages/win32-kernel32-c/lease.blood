@@ -36,7 +36,7 @@ priv enum CbTextEnc {
 priv fn alloc_cb_text_leased(
     s: str,
     enc: CbTextEnc,
-) -> Option<Option<u64>> needs { port_guest_mem.GuestMemSys, Kernel32CHost, Kernel32CStateLease } {
+) -> Option<Option<u64>> needs { port_guest_mem.GuestMemSys, Kernel32CHost, Kernel32CStateLease, win32_rt_base.GuestIo } {
     let .Some(st) = Kernel32CStateLease.take() else { return .None }
     let p = alloc_cb_text(mut st, s, enc == .Wide)
     Kernel32CStateLease.put(move st)
@@ -46,7 +46,7 @@ priv fn alloc_cb_text_leased(
 priv fn alloc_cb_text_cp_leased(
     s: str,
     cp_opt: Option<u32>,
-) -> Option<Result<u64, u32>> needs { port_guest_mem.GuestMemSys, Kernel32CHost, Kernel32CStateLease } {
+) -> Option<Result<u64, u32>> needs { port_guest_mem.GuestMemSys, Kernel32CHost, Kernel32CStateLease, win32_rt_base.GuestIo } {
     let .Some(st) = Kernel32CStateLease.take() else { return .None }
     let r = alloc_cb_text_cp(mut st, s, cp_opt)
     Kernel32CStateLease.put(move st)
@@ -73,7 +73,8 @@ priv fn alloc_raw_heap_leased(
 }
 
 priv fn get_thread_ui_language_unlocked() -> Kernel32CUnlockedResult needs {
-    port_guest_mem.GuestMemSys, Kernel32CHost, Kernel32CStateLease
+    port_guest_mem.GuestMemSys, Kernel32CHost, Kernel32CStateLease,
+    win32_rt_base.GuestIo
 } {
     match check_alive_leased() {
         .Handled(_) => {}
@@ -86,7 +87,7 @@ priv fn get_thread_ui_language_unlocked() -> Kernel32CUnlockedResult needs {
         if !free_cb_text_leased(size_va) { return .StateUnavailable }
         return .Handled(0u64)
     }
-    let sz = port_guest_mem.GuestMemSys.rd_u32(size_va).to_u64()
+    let sz = (win32_rt_base.rd_u32_io(size_va) ?? 0u32).to_u64()
     if sz == 0u64 || sz > 65_536u64 {
         if !free_cb_text_leased(size_va) { return .StateUnavailable }
         return .Handled(0u64)
@@ -110,7 +111,8 @@ priv fn get_thread_ui_language_unlocked() -> Kernel32CUnlockedResult needs {
 }
 
 priv fn set_thread_ui_language_unlocked(language: u16) -> Kernel32CUnlockedResult needs {
-    port_guest_mem.GuestMemSys, Kernel32CHost, Kernel32CStateLease
+    port_guest_mem.GuestMemSys, Kernel32CHost, Kernel32CStateLease,
+    win32_rt_base.GuestIo
 } {
     if language == 0u16 { return get_thread_ui_language_unlocked() }
     let lu = language.to_u32()
@@ -159,7 +161,7 @@ priv fn enum_system_locales_unlocked(
     wanted: u32,
     enc: CbTextEnc,
     param_opt: Option<u64>,
-) -> Kernel32CUnlockedResult needs { port_guest_mem.GuestMemSys, Kernel32CHost, Kernel32CStateLease } {
+) -> Kernel32CUnlockedResult needs { port_guest_mem.GuestMemSys, Kernel32CHost, Kernel32CStateLease, win32_rt_base.GuestIo } {
     let f_windows: u32 = 1u32
     let f_alternate: u32 = 4u32
     let f_neutral: u32 = 0x10u32
@@ -226,7 +228,7 @@ priv fn enum_system_code_pages_unlocked(
     callback: u64,
     flags: u32,
     enc: CbTextEnc,
-) -> Kernel32CUnlockedResult needs { port_guest_mem.GuestMemSys, Kernel32CHost, Kernel32CStateLease } {
+) -> Kernel32CUnlockedResult needs { port_guest_mem.GuestMemSys, Kernel32CHost, Kernel32CStateLease, win32_rt_base.GuestIo } {
     if check_alive_leased() is .StateUnavailable { return .StateUnavailable }
     if callback == 0u64 { return .Handled(bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))) }
     if flags > 2u32 { return .Handled(bool_to_rax(fail_bool(ERROR_INVALID_FLAGS))) }
@@ -260,7 +262,7 @@ priv fn enum_system_language_groups_unlocked(
     flags_in: u32,
     param: u64,
     enc: CbTextEnc,
-) -> Kernel32CUnlockedResult needs { port_guest_mem.GuestMemSys, Kernel32CHost, Kernel32CStateLease } {
+) -> Kernel32CUnlockedResult needs { port_guest_mem.GuestMemSys, Kernel32CHost, Kernel32CStateLease, win32_rt_base.GuestIo } {
     match check_alive_leased() {
         .StateUnavailable => return .StateUnavailable
         .Fallback => return .Fallback
@@ -303,7 +305,7 @@ priv fn enum_language_group_locales_unlocked(
     flags: u32,
     param: u64,
     enc: CbTextEnc,
-) -> Kernel32CUnlockedResult needs { port_guest_mem.GuestMemSys, Kernel32CHost, Kernel32CStateLease } {
+) -> Kernel32CUnlockedResult needs { port_guest_mem.GuestMemSys, Kernel32CHost, Kernel32CStateLease, win32_rt_base.GuestIo } {
     match check_alive_leased() {
         .StateUnavailable => return .StateUnavailable
         .Fallback => return .Fallback
@@ -338,7 +340,7 @@ priv fn enum_ui_languages_unlocked(
     flags: u32,
     param: u64,
     enc: CbTextEnc,
-) -> Kernel32CUnlockedResult needs { port_guest_mem.GuestMemSys, Kernel32CHost, Kernel32CStateLease } {
+) -> Kernel32CUnlockedResult needs { port_guest_mem.GuestMemSys, Kernel32CHost, Kernel32CStateLease, win32_rt_base.GuestIo } {
     let .Some(st) = Kernel32CStateLease.take() else { return .StateUnavailable }
     if st.destroyed {
         Kernel32CStateLease.put(move st)
@@ -386,7 +388,7 @@ priv fn enum_formats_unlocked(
     enc: CbTextEnc,
     kind: u32,
     param: u64,
-) -> Kernel32CUnlockedResult needs { port_guest_mem.GuestMemSys, Kernel32CHost, Kernel32CStateLease } {
+) -> Kernel32CUnlockedResult needs { port_guest_mem.GuestMemSys, Kernel32CHost, Kernel32CStateLease, win32_rt_base.GuestIo } {
     let wide = enc == .Wide
     let by_name = kind == ENUM_FMT_DATE_EX_EX || kind == ENUM_FMT_TIME_EX
     let .Some(st) = Kernel32CStateLease.take() else { return .StateUnavailable }
@@ -479,7 +481,7 @@ priv fn enum_calendars_unlocked(
     enc: CbTextEnc,
     kind: u32,
     param: u64,
-) -> Kernel32CUnlockedResult needs { port_guest_mem.GuestMemSys, Kernel32CHost, Kernel32CStateLease } {
+) -> Kernel32CUnlockedResult needs { port_guest_mem.GuestMemSys, Kernel32CHost, Kernel32CStateLease, win32_rt_base.GuestIo } {
     let wide = enc == .Wide
     let by_name = kind == ENUM_CAL_EX_EX
     let .Some(st) = Kernel32CStateLease.take() else { return .StateUnavailable }
@@ -524,14 +526,15 @@ priv fn enum_calendars_unlocked(
 }
 
 /// Dispatch NLS enumeration callback exports without holding `Kernel32CState`
-/// across guest callbacks.
-pub fn try_dispatch_unlocked(
+/// across guest callbacks, using `win32_rt_base.GuestIo`.
+pub fn try_dispatch_unlocked_io(
     va: u64,
     a: Win64Args,
 ) -> Kernel32CUnlockedResult needs {
     port_guest_mem.GuestMemSys,
     Kernel32CHost,
     Kernel32CStateLease,
+    win32_rt_base.GuestIo,
 } {
     let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else {
         return .Fallback
@@ -618,5 +621,20 @@ pub fn try_dispatch_unlocked(
         }
         126u64 => set_thread_ui_language_unlocked(low_u16(a.rcx))
         _ => .Fallback
+    }
+}
+
+/// Dispatch NLS enumeration callback exports without holding `Kernel32CState`
+/// across guest callbacks, using `win32_rt_base.GuestIo.Direct`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> Kernel32CUnlockedResult needs {
+    port_guest_mem.GuestMemSys,
+    Kernel32CHost,
+    Kernel32CStateLease,
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
     }
 }

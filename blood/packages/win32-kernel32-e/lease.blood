@@ -69,7 +69,7 @@ priv fn blit_gfx_snap_unlocked(
     hwnd: u64,
     snap: GfxPaintSnap,
     target_dc: u64,
-) needs { Kernel32EHost, Kernel32EStateLease } {
+) needs { Kernel32EHost, Kernel32EStateLease, win32_rt_base.GuestIo } {
     if target_dc == 0u64 { return }
     if !Kernel32EHost.wait_mutex(snap.server_mutex) { return }
     let still_current = match Kernel32EStateLease.take() {
@@ -110,7 +110,7 @@ priv fn console_paint_target_unlocked(
     clip_r: i32,
     clip_b: i32,
     ensure_bm: bool,
-) needs { port_guest_mem.GuestMemSys, Kernel32EHost, Kernel32EStateLease } {
+) needs { port_guest_mem.GuestMemSys, Kernel32EHost, Kernel32EStateLease, win32_rt_base.GuestIo } {
     if hdc == 0u64 { return }
     let gfx_opt: Option<GfxPaintSnap> = .None
     let text_opt: Option<(i32, i32, Vec<u8>)> = .None
@@ -149,7 +149,7 @@ priv fn console_wndproc_unlocked(
     msg: u32,
     wparam: u64,
     lparam: u64,
-) -> Kernel32EUnlockedResult needs { port_guest_mem.GuestMemSys, Kernel32EHost, Kernel32EStateLease } {
+) -> Kernel32EUnlockedResult needs { port_guest_mem.GuestMemSys, Kernel32EHost, Kernel32EStateLease, win32_rt_base.GuestIo } {
     if msg != 0x0020u32 && msg != 0x000Fu32 && msg != 0x0318u32 && msg != 0x0014u32 {
         return .Handled(Kernel32EHost.user_def_window_proc(hwnd, msg, wparam, lparam))
     }
@@ -232,7 +232,26 @@ priv fn console_wndproc_unlocked(
 }
 
 /// Dispatch `CONSOLE_WNDPROC_VA` without holding `Kernel32EState` across
-/// re-entrant `USER32`/`GDI32` or mutex-wait host calls.
+/// re-entrant `USER32`/`GDI32` or mutex-wait host calls, using
+/// `win32_rt_base.GuestIo`.
+pub fn try_dispatch_unlocked_io(
+    va: u64,
+    a: Win64Args,
+) -> Kernel32EUnlockedResult needs {
+    port_guest_mem.GuestMemSys,
+    Kernel32EHost,
+    Kernel32EStateLease,
+    win32_rt_base.GuestIo,
+} {
+    if va == CONSOLE_WNDPROC_VA {
+        return console_wndproc_unlocked(a.rcx, low_u32(a.rdx), a.r8, a.r9)
+    }
+    .Fallback
+}
+
+/// Dispatch `CONSOLE_WNDPROC_VA` without holding `Kernel32EState` across
+/// re-entrant `USER32`/`GDI32` or mutex-wait host calls, using
+/// `win32_rt_base.GuestIo.Direct`.
 pub fn try_dispatch_unlocked(
     va: u64,
     a: Win64Args,
@@ -241,8 +260,7 @@ pub fn try_dispatch_unlocked(
     Kernel32EHost,
     Kernel32EStateLease,
 } {
-    if va == CONSOLE_WNDPROC_VA {
-        return console_wndproc_unlocked(a.rcx, low_u32(a.rdx), a.r8, a.r9)
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
     }
-    .Fallback
 }

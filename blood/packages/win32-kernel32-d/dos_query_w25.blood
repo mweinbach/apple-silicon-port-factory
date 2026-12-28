@@ -4,11 +4,10 @@
 /// - `GetApplicationRecoveryCallback` (read-only accessor over `st.recovery_reg`)
 namespace win32_kernel32_d
 
-priv fn read_dos_name_w(va: u64) -> Option<str> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
-    if !guest_accessible(va, 2u64, false) { return .None }
+priv fn read_dos_name_w(va: u64) -> Option<str> needs { Kernel32DHost, win32_rt_base.GuestIo } {
     let bytes = std.bytes.Bytes.new()
     for i in 0u64..4096u64 {
-        let u = port_guest_mem.GuestMemSys.rd_u16(va + i * 2u64)
+        let .Ok(u) = guest_rd_u16(va + i * 2u64) else { return .None }
         if u == 0u16 { break }
         bytes.push_u16_le(u)
     }
@@ -16,11 +15,10 @@ priv fn read_dos_name_w(va: u64) -> Option<str> needs { port_guest_mem.GuestMemS
     (try win32_rt_base.utf16le_to_utf8_lossy(raw.view_of())).ok()
 }
 
-priv fn read_dos_name_a(va: u64) -> Option<str> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
-    if !guest_accessible(va, 1u64, false) { return .None }
+priv fn read_dos_name_a(va: u64) -> Option<str> needs { Kernel32DHost, win32_rt_base.GuestIo } {
     let bytes: Vec<u8> = Vec.new()
     for i in 0u64..4096u64 {
-        let b = port_guest_mem.GuestMemSys.rd_u8(va + i)
+        let .Ok(b) = guest_rd_u8(va + i) else { return .None }
         if b == 0u8 { break }
         bytes.push(b)
     }
@@ -48,7 +46,7 @@ priv fn write_multi_sz_dos(
     out_va: u64,
     max_chars: u32,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if max_chars == 0u32 || out_va == 0u64 {
         return fail_u32(win32_abi_core.ERROR_INSUFFICIENT_BUFFER)
     }
@@ -66,8 +64,12 @@ priv fn write_multi_sz_dos(
         if !guest_accessible(out_va, units.len() * 2u64, true) {
             return fail_u32(win32_abi_core.ERROR_NOACCESS)
         }
+        let encoded = std.bytes.Bytes.with_capacity(units.len() * 2u64)
         for i in 0u64..units.len() {
-            port_guest_mem.GuestMemSys.wr_u16(out_va + i * 2u64, units[i])
+            encoded.push_u16_le(units[i])
+        }
+        if !win32_rt_base.write_bytes_io(out_va, encoded.view_of()) {
+            return fail_u32(win32_abi_core.ERROR_NOACCESS)
         }
         return units.len().to_u32()
     }
@@ -81,11 +83,8 @@ priv fn write_multi_sz_dos(
     if raw.len() > max_chars.to_u64() {
         return fail_u32(win32_abi_core.ERROR_INSUFFICIENT_BUFFER)
     }
-    if !guest_accessible(out_va, raw.len(), true) {
+    if guest_write_slice(out_va, raw.view_of()) is .Err(_) {
         return fail_u32(win32_abi_core.ERROR_NOACCESS)
-    }
-    for i in 0u64..raw.len() {
-        port_guest_mem.GuestMemSys.wr_u8(out_va + i, raw[i])
     }
     raw.len().to_u32()
 }
@@ -96,7 +95,7 @@ priv fn op_query_dos_device(
     out_va: u64,
     max_chars: u32,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if name_va != 0u64 {
         let name_opt = if wide { read_dos_name_w(name_va) } else { read_dos_name_a(name_va) }
         let .Some(name) = name_opt else { return fail_u32(win32_abi_core.ERROR_INVALID_PARAMETER) }
@@ -135,7 +134,7 @@ priv fn op_get_application_recovery_callback(
     out_param: u64,
     out_ping: u64,
     out_flags: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if !Kernel32DHost.is_self_process(process) {
         return win32_abi_core.E_INVALIDARG
     }
@@ -145,15 +144,17 @@ priv fn op_get_application_recovery_callback(
     let .Some(reg) = st.recovery_reg else {
         return 1i32 // S_FALSE
     }
-    port_guest_mem.GuestMemSys.wr_u64(out_cb, reg.callback)
-    if out_param != 0u64 && guest_accessible(out_param, 8u64, true) {
-        port_guest_mem.GuestMemSys.wr_u64(out_param, reg.parameter)
+    if !win32_rt_base.wr_u64_io(out_cb, reg.callback) {
+        return win32_abi_core.E_INVALIDARG
     }
-    if out_ping != 0u64 && guest_accessible(out_ping, 4u64, true) {
-        port_guest_mem.GuestMemSys.wr_u32(out_ping, (reg.interval_ns / 1_000_000u64).to_u32())
+    if out_param != 0u64 {
+        let _ = guest_wr_u64(out_param, reg.parameter)
     }
-    if out_flags != 0u64 && guest_accessible(out_flags, 4u64, true) {
-        port_guest_mem.GuestMemSys.wr_u32(out_flags, 0u32)
+    if out_ping != 0u64 {
+        let _ = guest_wr_u32(out_ping, (reg.interval_ns / 1_000_000u64).to_u32())
+    }
+    if out_flags != 0u64 {
+        let _ = guest_wr_u32(out_flags, 0u32)
     }
     win32_abi_core.S_OK
 }

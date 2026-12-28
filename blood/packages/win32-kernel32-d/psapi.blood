@@ -18,7 +18,7 @@ priv fn op_k32_enum_processes(
     ids_va: u64,
     bytes: u32,
     used_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if !guest_accessible(used_va, 4u64, true) || used_va == 0u64 {
         return fail_bool(win32_abi_core.ERROR_NOACCESS)
     }
@@ -75,7 +75,7 @@ priv fn psapi_write_image_w(
     text: str,
     out_va: u64,
     size_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if size_va == 0u64 || !guest_accessible(size_va, 4u64, false) {
         return fail_bool(win32_abi_core.ERROR_NOACCESS)
     }
@@ -107,7 +107,7 @@ priv fn psapi_query_process_image_w(
     flags: u32,
     out_va: u64,
     size_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if size_va == 0u64 { return fail_bool(win32_abi_core.ERROR_INVALID_PARAMETER) }
     match psapi_process_image(handle, flags) {
         .Ok(path) => psapi_write_image_w(path, out_va, size_va)
@@ -119,7 +119,7 @@ priv fn psapi_process_image_name_w(
     handle: u64,
     out_va: u64,
     cap: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     let path = match psapi_process_image(handle, PROCESS_NAME_NATIVE) {
         .Ok(p) => move p
         .Err(e) => return fail_u32(e)
@@ -142,7 +142,7 @@ priv fn op_k32_get_process_image_file_name_a(
     handle: u64,
     out_va: u64,
     cap: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     let path = match psapi_process_image(handle, PROCESS_NAME_NATIVE) {
         .Ok(p) => move p
         .Err(e) => return fail_u32(e)
@@ -186,7 +186,7 @@ priv fn query_working_set_local(
     process: u64,
     info_va: u64,
     len: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if !Kernel32DHost.is_self_process(process) {
         if Kernel32DHost.is_child_process(process) {
             return STATUS_NOT_SUPPORTED
@@ -230,7 +230,7 @@ priv fn op_k32_query_working_set(
     process: u64,
     info_va: u64,
     bytes: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     let status = Kernel32DHost.nt_query_virtual_memory(process, 1u32, info_va, bytes.to_u64())
     let final_st = if status == win32_abi_core.STATUS_NOT_IMPLEMENTED {
         query_working_set_local(process, info_va, bytes.to_u64())
@@ -247,7 +247,7 @@ priv fn op_k32_query_working_set_ex(
     process: u64,
     info_va: u64,
     bytes: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     let status = Kernel32DHost.nt_query_virtual_memory(process, 4u32, info_va, bytes.to_u64())
     let final_st = if status == win32_abi_core.STATUS_NOT_IMPLEMENTED {
         if process != win32_abi_core.CURRENT_PROCESS_HANDLE {
@@ -337,7 +337,7 @@ priv fn build_performance_info(basic: [u8], perf: [u8], processes: [u8]) -> Resu
 priv fn op_k32_get_performance_info(
     info_va: u64,
     size: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if size < 104u32 { return fail_bool(win32_abi_core.ERROR_BAD_LENGTH) }
     if info_va == 0u64 || !guest_accessible(info_va, 104u64, true) {
         return fail_bool(win32_abi_core.ERROR_NOACCESS)
@@ -368,7 +368,7 @@ priv fn op_k32_enum_device_drivers(
     bases_va: u64,
     capacity: u32,
     needed_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if needed_va == 0u64 || !guest_accessible(needed_va, 4u64, true) {
         return fail_bool(win32_abi_core.ERROR_NOACCESS)
     }
@@ -411,7 +411,7 @@ priv fn op_k32_get_device_driver_name(
     capacity: u32,
     full_path: bool,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     let data = match query_system_info_buf(11u32, 304u32) {
         .Ok(p) => move p.0
         .Err(e) => return fail_u32(e)
@@ -576,7 +576,7 @@ priv fn ws_get_limits(
     min_va: u64,
     max_va: u64,
     flags_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if !local_process_query(handle) { return win32_abi_core.FALSE }
     if min_va == 0u64 || max_va == 0u64 {
         return fail_bool(win32_abi_core.ERROR_INVALID_PARAMETER)
@@ -709,7 +709,7 @@ priv fn ws_changes(
     info_va: u64,
     size: u32,
     size_ptr: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if !local_process_query(handle) { return win32_abi_core.FALSE }
     if st.ws_querying { return fail_bool(win32_abi_core.ERROR_NO_MORE_ITEMS) }
     if st.ws_baseline.is_none() { return fail_bool(win32_abi_core.ERROR_INVALID_FUNCTION) }
@@ -754,7 +754,7 @@ priv fn op_k32_get_ws_changes(
     handle: u64,
     info_va: u64,
     size: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     ws_changes(mut st, handle, info_va, size, 0u64)
 }
 
@@ -763,7 +763,7 @@ priv fn op_k32_get_ws_changes_ex(
     handle: u64,
     info_va: u64,
     size_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     match guest_rd_u32(size_va) {
         .Ok(sz) => ws_changes(mut st, handle, info_va, sz, size_va)
         .Err(e) => fail_bool(e)

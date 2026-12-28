@@ -660,7 +660,7 @@ pub fn k32_set_console_key_shortcuts(
     reserved: u8,
     application_keys_va: u64,
     count: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if set != WIN32_FALSE {
         if (reserved & bnot8(0x7Fu8)) != 0u8 || (count != 0u32 && application_keys_va == 0u64) {
             return fail_bool(ERROR_INVALID_PARAMETER)
@@ -681,7 +681,7 @@ pub fn k32_open_console_w(
     access: u32,
     inherit: i32,
     creation: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 || creation != CONSOLE_OPEN_EXISTING {
         return fail_handle(ERROR_INVALID_PARAMETER)
     }
@@ -801,7 +801,7 @@ pub fn k32_get_console_process_list(
     state: Kernel32EState,
     list_va: u64,
     count: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if list_va == 0u64 || count == 0u32 { return fail_u32(ERROR_INVALID_PARAMETER) }
     if !state.console_attached { return fail_u32(ERROR_INVALID_HANDLE) }
     let pid = Kernel32EHost.current_process_id()
@@ -811,7 +811,7 @@ pub fn k32_get_console_process_list(
 
 pub fn k32_get_console_keyboard_layout_name_a(
     name_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     let .Some(klid) = Kernel32EHost.user_get_keyboard_layout_name() else {
         return fail_bool(ERROR_NOT_SUPPORTED)
@@ -825,7 +825,7 @@ pub fn k32_get_console_keyboard_layout_name_a(
 
 pub fn k32_get_console_keyboard_layout_name_w(
     name_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     let .Some(klid) = Kernel32EHost.user_get_keyboard_layout_name() else {
         return fail_bool(ERROR_NOT_SUPPORTED)
@@ -839,7 +839,7 @@ pub fn k32_get_console_keyboard_layout_name_w(
 
 pub fn k32_get_number_of_console_mouse_buttons(
     count_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if count_va == 0u64 { return fail_bool(ERROR_INVALID_ACCESS) }
     let .Some(n) = Kernel32EHost.user_get_mouse_buttons() else {
         return fail_bool(ERROR_NOT_SUPPORTED)
@@ -852,7 +852,7 @@ pub fn read_console_text(
     src_va: u64,
     wide: bool,
     cp: u32,
-) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if src_va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
     let units = if wide {
         match read_terminated_u16(src_va, CONSOLE_MAX_TEXT) {
@@ -882,7 +882,7 @@ pub fn console_set_title(
     mut state: Kernel32EState,
     src_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if !state.console_attached { return fail_bool(ERROR_INVALID_HANDLE) }
     match read_console_text(src_va, wide, state.console_out_cp) {
         .Ok(u) => {
@@ -899,7 +899,7 @@ priv fn get_title_impl(
     cap: u32,
     wide: bool,
     original: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if dst_va == 0u64 || cap == 0u32 { return 0u32 }
     if !state.console_attached { return fail_u32(ERROR_INVALID_HANDLE) }
     let units = if original {
@@ -925,16 +925,16 @@ priv fn get_title_impl(
     units.len().to_u32()
 }
 
-pub fn k32_get_console_title_w(state: Kernel32EState, dst: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_get_console_title_w(state: Kernel32EState, dst: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     get_title_impl(state, dst, cap, true, false)
 }
-pub fn k32_get_console_title_a(state: Kernel32EState, dst: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_get_console_title_a(state: Kernel32EState, dst: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     get_title_impl(state, dst, cap, false, false)
 }
-pub fn k32_get_console_original_title_w(state: Kernel32EState, dst: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_get_console_original_title_w(state: Kernel32EState, dst: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     get_title_impl(state, dst, cap, true, true)
 }
-pub fn k32_get_console_original_title_a(state: Kernel32EState, dst: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_get_console_original_title_a(state: Kernel32EState, dst: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     get_title_impl(state, dst, cap, false, true)
 }
 
@@ -961,7 +961,7 @@ pub fn current_input_exe(state: Kernel32EState) -> Vec<u16> needs { Kernel32EHos
 pub fn k32_set_console_input_exe_name_w(
     mut state: Kernel32EState,
     name_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     let units = match read_wide_prefix(name_va, CONSOLE_MAX_PATH) {
         .Ok(u) => move u
         .Err(e) => { return fail_bool(e) }
@@ -974,7 +974,7 @@ pub fn k32_set_console_input_exe_name_w(
 pub fn k32_set_console_input_exe_name_a(
     mut state: Kernel32EState,
     name_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     let units = match read_console_text(name_va, false, CP_ACP_RUNTIME) {
         .Ok(u) => move u
         .Err(e) => { return fail_bool(e) }
@@ -989,7 +989,7 @@ pub fn k32_get_console_input_exe_name_w(
     state: Kernel32EState,
     capacity: u32,
     name_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     let exe = current_input_exe(state)
     if exe.len() >= capacity.to_u64() {
         set_last_error(ERROR_BUFFER_OVERFLOW)
@@ -1005,7 +1005,7 @@ pub fn k32_get_console_input_exe_name_a(
     state: Kernel32EState,
     capacity: u32,
     name_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     let exe = current_input_exe(state)
     let enc = match Kernel32EHost.encode_cp(CP_ACP_RUNTIME, exe.view_of()) {
         .Ok(v) => move v
@@ -1027,7 +1027,7 @@ pub fn write_packed_strings(
     cp: u32,
     out_va: Option<u64>,
     capacity: u32,
-) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if wide {
         let size = units.len() * 2u64
         if size > std.u32.MAX.to_u64() { return .Err(ERROR_BUFFER_OVERFLOW) }
@@ -1064,7 +1064,7 @@ priv fn add_alias_impl(
     target_va: u64,
     exe_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if !state.console_attached { return fail_bool(ERROR_INVALID_HANDLE) }
     let cp = state.console_in_cp
     let src_raw = match read_console_text(source_va, wide, cp) {
@@ -1105,10 +1105,10 @@ priv fn add_alias_impl(
     WIN32_TRUE
 }
 
-pub fn k32_add_alias_a(mut state: Kernel32EState, src: u64, target: u64, exe: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_add_alias_a(mut state: Kernel32EState, src: u64, target: u64, exe: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     add_alias_impl(mut state, src, target, exe, false)
 }
-pub fn k32_add_alias_w(mut state: Kernel32EState, src: u64, target: u64, exe: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_add_alias_w(mut state: Kernel32EState, src: u64, target: u64, exe: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     add_alias_impl(mut state, src, target, exe, true)
 }
 
@@ -1119,7 +1119,7 @@ priv fn get_alias_impl(
     capacity: u32,
     exe_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if !state.console_attached { return fail_u32(ERROR_INVALID_HANDLE) }
     let cp = state.console_in_cp
     let src_raw = match read_console_text(source_va, wide, cp) {
@@ -1171,10 +1171,10 @@ priv fn get_alias_impl(
     (enc.bytes.len() + 1u64).to_u32()
 }
 
-pub fn k32_get_console_alias_a(state: Kernel32EState, src: u64, dst: u64, cap: u32, exe: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_get_console_alias_a(state: Kernel32EState, src: u64, dst: u64, cap: u32, exe: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     get_alias_impl(state, src, dst, cap, exe, false)
 }
-pub fn k32_get_console_alias_w(state: Kernel32EState, src: u64, dst: u64, cap: u32, exe: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_get_console_alias_w(state: Kernel32EState, src: u64, dst: u64, cap: u32, exe: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     get_alias_impl(state, src, dst, cap, exe, true)
 }
 
@@ -1186,7 +1186,7 @@ priv fn alias_list_impl(
     has_out: bool,
     dst_va: u64,
     capacity: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if !state.console_attached { return fail_u32(ERROR_INVALID_HANDLE) }
     let cp = state.console_in_cp
     let units: Vec<u16> = Vec.new()
@@ -1227,27 +1227,27 @@ priv fn alias_list_impl(
     }
 }
 
-pub fn k32_get_console_aliases_length_a(state: Kernel32EState, exe: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_get_console_aliases_length_a(state: Kernel32EState, exe: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     alias_list_impl(state, true, exe, false, false, 0u64, 0u32)
 }
-pub fn k32_get_console_aliases_length_w(state: Kernel32EState, exe: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_get_console_aliases_length_w(state: Kernel32EState, exe: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     alias_list_impl(state, true, exe, true, false, 0u64, 0u32)
 }
-pub fn k32_get_console_alias_exes_length_a(state: Kernel32EState) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_get_console_alias_exes_length_a(state: Kernel32EState) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     alias_list_impl(state, false, 0u64, false, false, 0u64, 0u32)
 }
-pub fn k32_get_console_alias_exes_length_w(state: Kernel32EState) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_get_console_alias_exes_length_w(state: Kernel32EState) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     alias_list_impl(state, false, 0u64, true, false, 0u64, 0u32)
 }
-pub fn k32_get_console_aliases_a(state: Kernel32EState, dst: u64, cap: u32, exe: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_get_console_aliases_a(state: Kernel32EState, dst: u64, cap: u32, exe: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     alias_list_impl(state, true, exe, false, true, dst, cap)
 }
-pub fn k32_get_console_aliases_w(state: Kernel32EState, dst: u64, cap: u32, exe: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_get_console_aliases_w(state: Kernel32EState, dst: u64, cap: u32, exe: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     alias_list_impl(state, true, exe, true, true, dst, cap)
 }
-pub fn k32_get_console_alias_exes_a(state: Kernel32EState, dst: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_get_console_alias_exes_a(state: Kernel32EState, dst: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     alias_list_impl(state, false, 0u64, false, true, dst, cap)
 }
-pub fn k32_get_console_alias_exes_w(state: Kernel32EState, dst: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_get_console_alias_exes_w(state: Kernel32EState, dst: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     alias_list_impl(state, false, 0u64, true, true, dst, cap)
 }

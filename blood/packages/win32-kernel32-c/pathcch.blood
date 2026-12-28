@@ -108,18 +108,18 @@ priv fn pathcch_strip_len(s: [u16]) -> Option<u64> {
     .Some(end)
 }
 
-priv fn read_path_buffer(path_va: u64, size: u64) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys } {
+priv fn read_path_buffer(path_va: u64, size: u64) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if path_va == 0u64 || size < 1u64 || size > PATHCCH_MAX_CCH { return .None }
     let s = guest_read_wide_z(path_va, size)
     if s.len() < size { .Some(move s) } else { .None }
 }
 
-priv fn write_path_u16(path_va: u64, s: [u16]) needs { port_guest_mem.GuestMemSys } {
+priv fn write_path_u16(path_va: u64, s: [u16]) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_write_wide_units(path_va, s)
     let _ = guest_write_u16(path_va + s.len() * 2u64, 0u16)
 }
 
-pub fn path_cch_skip_root(path_va: u64, end_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_cch_skip_root(path_va: u64, end_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if end_va == 0u64 { return E_INVALIDARG }
     let off_opt: Option<u64> = match read_path_buffer(path_va, PATHCCH_MAX_CCH) {
         .Some(s) => pathcch_root_len(s.view_of())
@@ -133,7 +133,7 @@ pub fn path_cch_skip_root(path_va: u64, end_va: u64) -> i32 needs { port_guest_m
     E_INVALIDARG
 }
 
-pub fn path_is_unc_ex(path_va: u64, server_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_is_unc_ex(path_va: u64, server_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let head = guest_read_wide_z(path_va, 8u64)
     if unc_server_offset(head.view_of()) is .Some(off) {
         if server_va != 0u64 { let _ = guest_write_u64(server_va, path_va + off * 2u64) }
@@ -143,7 +143,7 @@ pub fn path_is_unc_ex(path_va: u64, server_va: u64) -> i32 needs { port_guest_me
     WIN32_FALSE
 }
 
-pub fn path_cch_is_root(path_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_cch_is_root(path_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(s) = read_path_buffer(path_va, PATHCCH_MAX_CCH) else { return WIN32_FALSE }
     let sv = s.view_of()
     if unc_server_offset(sv) is .Some(prefix) {
@@ -161,7 +161,7 @@ pub fn path_cch_is_root(path_va: u64) -> i32 needs { port_guest_mem.GuestMemSys 
     }
 }
 
-pub fn path_cch_add_backslash_ex(path_va: u64, size: u64, end_va: u64, rem_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_cch_add_backslash_ex(path_va: u64, size: u64, end_va: u64, rem_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let capped = if size < PATHCCH_MAX_CCH { size } else { PATHCCH_MAX_CCH }
     let s_opt = read_path_buffer(path_va, capped)
     let (has_s, len, last_bs) = match s_opt {
@@ -185,11 +185,11 @@ pub fn path_cch_add_backslash_ex(path_va: u64, size: u64, end_va: u64, rem_va: u
     S_OK
 }
 
-pub fn path_cch_add_backslash(path_va: u64, size: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_cch_add_backslash(path_va: u64, size: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     path_cch_add_backslash_ex(path_va, size, 0u64, 0u64)
 }
 
-pub fn path_cch_remove_backslash_ex(path_va: u64, size: u64, end_va: u64, rem_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_cch_remove_backslash_ex(path_va: u64, size: u64, end_va: u64, rem_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if end_va != 0u64 { let _ = guest_write_u64(end_va, 0u64) }
     if rem_va != 0u64 { let _ = guest_write_u64(rem_va, 0u64) }
     if end_va == 0u64 || rem_va == 0u64 { return E_INVALIDARG }
@@ -204,7 +204,7 @@ pub fn path_cch_remove_backslash_ex(path_va: u64, size: u64, end_va: u64, rem_va
     S_OK
 }
 
-pub fn path_cch_remove_backslash(path_va: u64, size: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_cch_remove_backslash(path_va: u64, size: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let capped = if size < PATHCCH_MAX_CCH { size } else { PATHCCH_MAX_CCH }
     let .Some(s) = read_path_buffer(path_va, capped) else { return E_INVALIDARG }
     let slash = s.len() > 0u64 && s[s.len() - 1u64] == U_BS
@@ -225,7 +225,7 @@ priv fn path_extension_pos(s: [u16]) -> u64 {
     s.len()
 }
 
-pub fn path_cch_find_extension(path_va: u64, size: u64, ext_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_cch_find_extension(path_va: u64, size: u64, ext_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ext_va == 0u64 { return E_INVALIDARG }
     let .Some(s) = read_path_buffer(path_va, size) else {
         let _ = guest_write_u64(ext_va, 0u64)
@@ -235,7 +235,7 @@ pub fn path_cch_find_extension(path_va: u64, size: u64, ext_va: u64) -> i32 need
     S_OK
 }
 
-pub fn path_cch_add_extension(path_va: u64, size: u64, ext_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_cch_add_extension(path_va: u64, size: u64, ext_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(s) = read_path_buffer(path_va, size) else { return E_INVALIDARG }
     let .Some(suffix) = read_path_buffer(ext_va, PATHCCH_MAX_CCH) else { return E_INVALIDARG }
     for i in 0u64..suffix.len() {
@@ -253,7 +253,7 @@ pub fn path_cch_add_extension(path_va: u64, size: u64, ext_va: u64) -> i32 needs
     S_OK
 }
 
-pub fn path_cch_remove_extension(path_va: u64, size: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_cch_remove_extension(path_va: u64, size: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(s) = read_path_buffer(path_va, size) else { return E_INVALIDARG }
     let pos = path_extension_pos(s.view_of())
     if pos == s.len() { return S_FALSE }
@@ -261,14 +261,14 @@ pub fn path_cch_remove_extension(path_va: u64, size: u64) -> i32 needs { port_gu
     S_OK
 }
 
-pub fn path_cch_rename_extension(path_va: u64, size: u64, ext_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_cch_rename_extension(path_va: u64, size: u64, ext_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let hr = path_cch_remove_extension(path_va, size)
     if hr < 0i32 { return hr }
     let hr2 = path_cch_add_extension(path_va, size, ext_va)
     if hr2 < 0i32 { hr2 } else { S_OK }
 }
 
-pub fn path_cch_remove_file_spec(path_va: u64, size: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_cch_remove_file_spec(path_va: u64, size: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(s) = read_path_buffer(path_va, size) else { return E_INVALIDARG }
     let root = pathcch_strip_len(s.view_of()) ?? 0u64
     let rel: u64 = 0u64
@@ -289,7 +289,7 @@ pub fn path_cch_remove_file_spec(path_va: u64, size: u64) -> i32 needs { port_gu
     S_OK
 }
 
-pub fn path_cch_strip_to_root(path_va: u64, size: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_cch_strip_to_root(path_va: u64, size: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(s) = read_path_buffer(path_va, size) else { return E_INVALIDARG }
     let .Some(root) = pathcch_strip_len(s.view_of()) else {
         let _ = guest_write_u16(path_va, 0u16)
@@ -314,7 +314,7 @@ priv fn strip_prefix_vec(move s: Vec<u16>) -> (Vec<u16>, bool) {
     (move s, false)
 }
 
-pub fn path_cch_strip_prefix(path_va: u64, size: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_cch_strip_prefix(path_va: u64, size: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(s) = read_path_buffer(path_va, size) else { return E_INVALIDARG }
     let (stripped, changed) = strip_prefix_vec(move s)
     if !changed { return S_FALSE }
@@ -417,7 +417,7 @@ priv fn canonicalize_pathcch(s: [u16], flags: u32, combined: bool) -> Result<Vec
     if result.len() >= PATHCCH_MAX_CCH { .Err(HRESULT_FILENAME_EXCED_RANGE) } else { .Ok(move result) }
 }
 
-priv fn read_path_input(path_va: u64) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys } {
+priv fn read_path_input(path_va: u64) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if path_va == 0u64 { return .Err(E_INVALIDARG) }
     match read_path_buffer(path_va, PATHCCH_MAX_CCH) {
         .Some(s) => .Ok(move s)
@@ -425,7 +425,7 @@ priv fn read_path_input(path_va: u64) -> Result<Vec<u16>, i32> needs { port_gues
     }
 }
 
-priv fn combine_pathcch(first_va: u64, more_va: u64, flags: u32, append: bool) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys } {
+priv fn combine_pathcch(first_va: u64, more_va: u64, flags: u32, append: bool) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !check_path_flags(flags) { return .Err(E_INVALIDARG) }
     if first_va == 0u64 || more_va == 0u64 {
         let single = match read_path_input(if first_va == 0u64 { more_va } else { first_va }) {
@@ -473,7 +473,7 @@ priv fn allocate_path_result(
     mut state: Kernel32CState,
     res: Result<Vec<u16>, i32>,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost, win32_rt_base.GuestIo } {
     match res {
         .Ok(v) => {
             let mem = alloc_local_mem(mut state, (v.len() + 1u64) * 2u64)
@@ -486,7 +486,7 @@ priv fn allocate_path_result(
     }
 }
 
-pub fn path_alloc_canonicalize(mut state: Kernel32CState, path_va: u64, flags: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+pub fn path_alloc_canonicalize(mut state: Kernel32CState, path_va: u64, flags: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     let _ = guest_write_u64(out_va, 0u64)
     let res: Result<Vec<u16>, i32> = match read_path_input(path_va) {
@@ -496,14 +496,14 @@ pub fn path_alloc_canonicalize(mut state: Kernel32CState, path_va: u64, flags: u
     allocate_path_result(mut state, res, out_va)
 }
 
-pub fn path_alloc_combine(mut state: Kernel32CState, first_va: u64, more_va: u64, flags: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+pub fn path_alloc_combine(mut state: Kernel32CState, first_va: u64, more_va: u64, flags: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     let _ = guest_write_u64(out_va, 0u64)
     let res = combine_pathcch(first_va, more_va, flags, false)
     allocate_path_result(mut state, res, out_va)
 }
 
-priv fn canonicalize_into(out_va: u64, size: u64, input_va: u64, flags: u32, legacy: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn canonicalize_into(out_va: u64, size: u64, input_va: u64, flags: u32, legacy: bool) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 || size == 0u64 { return E_INVALIDARG }
     let s = match read_path_input(input_va) {
         .Ok(v) => move v
@@ -531,19 +531,19 @@ priv fn canonicalize_into(out_va: u64, size: u64, input_va: u64, flags: u32, leg
     S_OK
 }
 
-pub fn path_cch_canonicalize(out_va: u64, size: u64, input_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_cch_canonicalize(out_va: u64, size: u64, input_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     canonicalize_into(out_va, size, input_va, 0u32, true)
 }
 
-pub fn path_cch_canonicalize_ex(out_va: u64, size: u64, input_va: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_cch_canonicalize_ex(out_va: u64, size: u64, input_va: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     canonicalize_into(out_va, size, input_va, flags, false)
 }
 
-pub fn path_cch_combine(out_va: u64, size: u64, first_va: u64, more_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_cch_combine(out_va: u64, size: u64, first_va: u64, more_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     path_cch_combine_ex(out_va, size, first_va, more_va, 0u32)
 }
 
-pub fn path_cch_combine_ex(out_va: u64, size: u64, first_va: u64, more_va: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_cch_combine_ex(out_va: u64, size: u64, first_va: u64, more_va: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 || size < 1u64 || size > PATHCCH_MAX_CCH { return E_INVALIDARG }
     let hr = match combine_pathcch(first_va, more_va, flags, false) {
         .Ok(s) => if s.len() < size {
@@ -556,11 +556,11 @@ pub fn path_cch_combine_ex(out_va: u64, size: u64, first_va: u64, more_va: u64, 
     hr
 }
 
-pub fn path_cch_append(path_va: u64, size: u64, more_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_cch_append(path_va: u64, size: u64, more_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     path_cch_append_ex(path_va, size, more_va, 0u32)
 }
 
-pub fn path_cch_append_ex(path_va: u64, size: u64, more_va: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_cch_append_ex(path_va: u64, size: u64, more_va: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if read_path_buffer(path_va, size).is_none() { return E_INVALIDARG }
     match combine_pathcch(path_va, more_va, flags, true) {
         .Ok(s) => if s.len() < size {

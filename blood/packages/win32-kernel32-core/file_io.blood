@@ -61,7 +61,7 @@ pub fn op_set_cached_signing_level(
     count: u32,
     flags: u32,
     target: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     if count == 0u32 || sources_va == 0u64 || (flags & (SIGNING_VALID_FLAGS ^ std.u32.MAX)) != 0u32 {
         return fail_bool(ERROR_INVALID_PARAMETER)
     }
@@ -88,7 +88,7 @@ priv fn snapshot_segment_pages(
     segments_va: u64,
     bytes: u64,
     is_read: bool,
-) -> Result<Vec<u64>, i32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> Result<Vec<u64>, i32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     let n = if bytes == 0u64 { 0u64 } else { ((bytes - 1u64) / GUEST_PAGE_SIZE) + 1u64 }
     let .Ok(list_bytes) = (try port_bytes.checked_mul_u64(n, 8u64)) else {
         return .Err(STATUS_ACCESS_VIOLATION)
@@ -125,7 +125,7 @@ pub fn scatter_gather_io(
     segments_va: u64,
     count: u32,
     offset: u64,
-) -> Result<(i32, u64), i32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> Result<(i32, u64), i32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     let count64 = count.to_u64()
     if !info.is_disk
         || (info.flags & SCATTER_REQUIRED_FLAGS) != SCATTER_REQUIRED_FLAGS
@@ -212,7 +212,7 @@ pub fn op_scatter_gather_request(
     reserved_va: u64,
     ov_va: u64,
     is_read: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     if reserved_va != 0u64 || ov_va == 0u64 {
         return fail_bool(ERROR_INVALID_PARAMETER)
     }

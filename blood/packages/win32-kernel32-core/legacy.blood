@@ -28,7 +28,7 @@ priv const DIRECTORY_QUERY_TRAVERSE: u32 = 0x6u32
 pub fn op_get_system_registry_quota(
     allowed_va: u64,
     used_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     if (allowed_va != 0u64 && !guest_accessible(allowed_va, 4u64, true))
         || (used_va != 0u64 && !guest_accessible(used_va, 4u64, true))
     {
@@ -101,7 +101,7 @@ pub fn op_get_handle_context(
 pub fn op_convert_to_global_handle(
     mut state: Kernel32CoreState,
     src: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     if state.local_handles.contains(src) {
         match duplicate_local_handle(mut state, src, true) {
             .Some(dst) => return dst
@@ -137,7 +137,7 @@ pub fn release_global_semaphore(
 pub fn op_make_critical_section_global(
     mut state: Kernel32CoreState,
     cs_va: u64,
-) needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     let bytes = match guest_read_bytes(cs_va, CRITSEC_SIZE_BYTES) {
         .Ok(v) => move v
         .Err(_) => {
@@ -240,7 +240,7 @@ priv fn create_boundary_common(
     name_va: u64,
     wide: bool,
     flags: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     if (flags & (1u32 ^ std.u32.MAX)) != 0u32 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return 0u64
@@ -287,7 +287,7 @@ pub fn op_create_boundary_descriptor_w(
     mut state: Kernel32CoreState,
     name_va: u64,
     flags: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     create_boundary_common(mut state, name_va, true, flags)
 }
 
@@ -296,7 +296,7 @@ pub fn op_create_boundary_descriptor_a(
     mut state: Kernel32CoreState,
     name_va: u64,
     flags: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     create_boundary_common(mut state, name_va, false, flags)
 }
 
@@ -331,7 +331,7 @@ priv fn read_session_id() -> u32 needs { port_guest_mem.GuestMemSys, Kernel32Cor
 pub fn op_base_get_named_object_directory(
     mut state: Kernel32CoreState,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     if !guest_accessible(out_va, 8u64, true) {
         return STATUS_ACCESS_VIOLATION
     }

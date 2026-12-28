@@ -80,7 +80,7 @@ pub fn get_final_path_name_by_handle_a(
     buf_va: u64,
     cap: u32,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32BHost, win32_rt_base.GuestIo } {
     let s = match (try format_final_path(handle, flags)) {
         .Ok(v) => v
         .Err(e) => { return fail_u32(e.code, 0u32) }
@@ -96,10 +96,14 @@ pub fn get_final_path_name_by_handle_a(
     if !guest_accessible(buf_va, raw.len() + 1u64, true) {
         return fail_u32(ERROR_NOACCESS, 0u32)
     }
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 1u64)
     if raw.len() > 0u64 {
-        port_guest_mem.GuestMemSys.write_from(buf_va, raw.view_of(), raw.len())
+        out.push_bytes(raw.view_of())
     }
-    port_guest_mem.GuestMemSys.wr_u8(buf_va + raw.len(), 0u8)
+    out.push_byte(0u8)
+    if !win32_rt_base.write_bytes_io(buf_va, out.view_of()) {
+        return fail_u32(ERROR_NOACCESS, 0u32)
+    }
     need
 }
 
@@ -212,7 +216,7 @@ pub fn search_path_w(
     cap: u32,
     out_va: u64,
     part_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32BHost, win32_rt_base.GuestIo } {
     let paths = match (try read_wide_opt(paths_va)) {
         .Ok(v) => v
         .Err(e) => { return fail_u32(e.code, 0u32) }
@@ -252,7 +256,7 @@ pub fn search_path_w(
                 break
             }
         }
-        port_guest_mem.GuestMemSys.wr_u64(part_va, fp)
+        let _ = win32_rt_base.wr_u64_io(part_va, fp)
     }
     units.len().to_u32()
 }
@@ -265,7 +269,7 @@ pub fn search_path_a(
     cap: u32,
     out_va: u64,
     part_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32BHost, win32_rt_base.GuestIo } {
     let paths = match (try read_ansi_opt(paths_va)) {
         .Ok(v) => v
         .Err(e) => { return fail_u32(e.code, 0u32) }
@@ -298,7 +302,7 @@ pub fn search_path_a(
     }
     if part_va != 0u64 && guest_accessible(part_va, 8u64, true) {
         let idx = if rfind_byte(full, 92u8) is .Some(i) { i + 1u64 } else { 0u64 }
-        port_guest_mem.GuestMemSys.wr_u64(part_va, out_va + idx)
+        let _ = win32_rt_base.wr_u64_io(part_va, out_va + idx)
     }
     n.to_u32()
 }
@@ -316,7 +320,7 @@ priv fn need_current_dir_inner(name: str) -> i32 needs { Kernel32BHost } {
 /// `kernel32!NeedCurrentDirectoryForExePathW` (`file.rs:5420`).
 pub fn need_current_directory_for_exe_path_w(
     name_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 { return WIN32_TRUE }
     let name = match (try read_wide_or_empty(name_va)) {
         .Ok(s) => s
@@ -328,7 +332,7 @@ pub fn need_current_directory_for_exe_path_w(
 /// `kernel32!NeedCurrentDirectoryForExePathA` (`file.rs:5425`).
 pub fn need_current_directory_for_exe_path_a(
     name_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 { return WIN32_TRUE }
     let name = match (try read_ansi_or_empty(name_va)) {
         .Ok(s) => s
@@ -417,7 +421,7 @@ pub fn get_long_path_name_a(
     short_va: u64,
     buf_va: u64,
     cap: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32BHost, win32_rt_base.GuestIo } {
     let name = match (try read_ansi_opt(short_va)) {
         .Ok(v) => v
         .Err(e) => { return fail_u32(e.code, 0u32) }
@@ -433,7 +437,7 @@ pub fn get_short_path_name_w(
     long_va: u64,
     buf_va: u64,
     cap: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32BHost, win32_rt_base.GuestIo } {
     let name = match (try read_wide_opt(long_va)) {
         .Ok(v) => v
         .Err(e) => { return fail_u32(e.code, 0u32) }
@@ -449,7 +453,7 @@ pub fn get_short_path_name_a(
     long_va: u64,
     buf_va: u64,
     cap: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32BHost, win32_rt_base.GuestIo } {
     let name = match (try read_ansi_opt(long_va)) {
         .Ok(v) => v
         .Err(e) => { return fail_u32(e.code, 0u32) }
@@ -464,7 +468,7 @@ pub fn get_short_path_name_a(
 pub fn get_temp_path2_w(
     cap: u32,
     buf_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32BHost, win32_rt_base.GuestIo } {
     let t = match (try Kernel32BHost.temp_dir()) {
         .Ok(v) => v
         .Err(e) => { return fail_u32(e.code, 0u32) }
@@ -484,7 +488,7 @@ pub fn get_temp_path2_w(
 pub fn get_temp_path2_a(
     cap: u32,
     buf_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32BHost, win32_rt_base.GuestIo } {
     let t = match (try Kernel32BHost.temp_dir()) {
         .Ok(v) => v
         .Err(e) => { return fail_u32(e.code, 0u32) }

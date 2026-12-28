@@ -14,9 +14,8 @@ namespace win32_kernel32_b
 
 priv const WIN32_FIND_DATAA_SIZE: u64 = 320u64
 
-priv fn write_filetime(addr: u64, ft: u64) needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.wr_u32(addr, low_u32(ft))
-    port_guest_mem.GuestMemSys.wr_u32(addr + 4u64, low_u32(ft >> 32u64))
+priv fn write_filetime(addr: u64, ft: u64) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u64_io(addr, ft)
 }
 
 /// Format a `FindEntryInfo` into a 320-byte Win32 `WIN32_FIND_DATAA` buffer
@@ -24,19 +23,24 @@ priv fn write_filetime(addr: u64, ft: u64) needs { port_guest_mem.GuestMemSys } 
 pub fn fill_find_data_a(
     entry: FindEntryInfo,
     out_va: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, Kernel32BHost, win32_rt_base.GuestIo } {
     if !guest_accessible(out_va, WIN32_FIND_DATAA_SIZE, true) {
         return false
     }
-    port_guest_mem.GuestMemSys.zero(out_va, WIN32_FIND_DATAA_SIZE)
-    port_guest_mem.GuestMemSys.wr_u32(out_va + 0u64, entry.attrs)
-    write_filetime(out_va + 4u64, entry.create_ft)
-    write_filetime(out_va + 12u64, entry.access_ft)
-    write_filetime(out_va + 20u64, entry.write_ft)
-    port_guest_mem.GuestMemSys.wr_u32(out_va + 28u64, low_u32(entry.size >> 32u64))
-    port_guest_mem.GuestMemSys.wr_u32(out_va + 32u64, low_u32(entry.size))
+    if !win32_rt_base.zero_io(out_va, WIN32_FIND_DATAA_SIZE)
+        || !win32_rt_base.wr_u32_io(out_va + 0u64, entry.attrs)
+        || !write_filetime(out_va + 4u64, entry.create_ft)
+        || !write_filetime(out_va + 12u64, entry.access_ft)
+        || !write_filetime(out_va + 20u64, entry.write_ft)
+        || !win32_rt_base.wr_u32_io(out_va + 28u64, low_u32(entry.size >> 32u64))
+        || !win32_rt_base.wr_u32_io(out_va + 32u64, low_u32(entry.size))
+    {
+        return false
+    }
     if (entry.attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0u32 {
-        port_guest_mem.GuestMemSys.wr_u32(out_va + 36u64, IO_REPARSE_SYMLINK)
+        if !win32_rt_base.wr_u32_io(out_va + 36u64, IO_REPARSE_SYMLINK) {
+            return false
+        }
     }
     let _ = write_ansi_trunc(entry.name, out_va + 44u64, 260u64)
     true
@@ -50,7 +54,7 @@ pub fn find_first_file_ex_a(
     search_op: u32,
     filter_va: u64,
     flags: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32BHost, win32_rt_base.GuestIo } {
     let pattern = match (try read_ansi_or_empty(pattern_va)) {
         .Ok(s) => s
         .Err(e) => { return fail_handle(e.code, INVALID_HANDLE_VALUE) }
@@ -97,7 +101,7 @@ pub fn find_first_change_notification_w(
     path_va: u64,
     watch_subtree: i32,
     filter: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32BHost, win32_rt_base.GuestIo } {
     if path_va == 0u64 || filter == 0u32 {
         return fail_handle(ERROR_INVALID_PARAMETER, INVALID_HANDLE_VALUE)
     }
@@ -113,7 +117,7 @@ pub fn find_first_change_notification_a(
     path_va: u64,
     watch_subtree: i32,
     filter: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32BHost, win32_rt_base.GuestIo } {
     if path_va == 0u64 {
         return fail_handle(ERROR_INVALID_PARAMETER, INVALID_HANDLE_VALUE)
     }

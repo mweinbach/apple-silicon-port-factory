@@ -23,7 +23,7 @@ priv const BUFFER_INFO_EX_SIZE: u32 = 96u32
 pub fn k32_get_console_display_mode(
     state: Kernel32EState,
     flags_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if flags_va == 0u64 { return fail_bool(ERROR_INVALID_ACCESS) }
     if !state.console_attached { return fail_bool(ERROR_INVALID_HANDLE) }
     if store_dword_checked(flags_va, 0u32) is .Err(e) { return fail_bool(e) }
@@ -35,7 +35,7 @@ pub fn k32_set_console_display_mode(
     handle: u64,
     flags: u32,
     dims_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     let (sid, _) = match resolve_screen_handle(state, handle, CONSOLE_WRITE) {
         .Ok(v) => v
         .Err(e) => { return fail_bool(e) }
@@ -71,7 +71,7 @@ pub fn k32_get_console_char_type(
     handle: u64,
     pos: u32,
     kind_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     let (sid, _) = match resolve_screen_handle(state, handle, CONSOLE_READ) {
         .Ok(v) => v
         .Err(e) => { return fail_bool(e) }
@@ -137,7 +137,7 @@ priv fn get_current_font_impl(
     maximum: i32,
     info_va: u64,
     extended: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if info_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     if extended {
         let cb = match read_dword_checked(info_va) {
@@ -177,10 +177,10 @@ priv fn get_current_font_impl(
     WIN32_TRUE
 }
 
-pub fn k32_get_current_console_font(mut state: Kernel32EState, h: u64, max: i32, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_get_current_console_font(mut state: Kernel32EState, h: u64, max: i32, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     get_current_font_impl(mut state, h, max, info, false)
 }
-pub fn k32_get_current_console_font_ex(mut state: Kernel32EState, h: u64, max: i32, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_get_current_console_font_ex(mut state: Kernel32EState, h: u64, max: i32, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     get_current_font_impl(mut state, h, max, info, true)
 }
 
@@ -190,7 +190,7 @@ pub fn k32_get_console_font_info(
     maximum: i32,
     count: u32,
     info_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     let (sid, _) = match resolve_screen_handle(state, handle, CONSOLE_READ) {
         .Ok(v) => v
         .Err(e) => { return fail_u32(e) }
@@ -257,7 +257,7 @@ pub fn k32_get_console_cursor_mode(
     handle: u64,
     blink_va: u64,
     double_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     let (sid, _) = match resolve_screen_handle(state, handle, CONSOLE_READ) {
         .Ok(v) => v
         .Err(e) => { return fail_bool(e) }
@@ -269,8 +269,11 @@ pub fn k32_get_console_cursor_mode(
     let .Some(s) = state.console_screens.get_view(sid) else { return fail_bool(ERROR_INVALID_HANDLE) }
     let b: u32 = if s.cur_blink { 1u32 } else { 0u32 }
     let d: u32 = if s.cur_double { 1u32 } else { 0u32 }
-    port_guest_mem.GuestMemSys.wr_u32(blink_va, b)
-    port_guest_mem.GuestMemSys.wr_u32(double_va, d)
+    if !win32_rt_base.wr_u32_io(blink_va, b)
+        || !win32_rt_base.wr_u32_io(double_va, d)
+    {
+        return fail_bool(ERROR_NOACCESS)
+    }
     WIN32_TRUE
 }
 
@@ -297,7 +300,7 @@ pub fn k32_get_console_cursor_info(
     state: Kernel32EState,
     handle: u64,
     info_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     let (sid, _) = match resolve_screen_handle(state, handle, CONSOLE_READ) {
         .Ok(v) => v
         .Err(e) => { return fail_bool(e) }
@@ -315,15 +318,15 @@ pub fn k32_set_console_cursor_info(
     mut state: Kernel32EState,
     handle: u64,
     info_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     let (sid, _) = match resolve_screen_handle(state, handle, CONSOLE_WRITE) {
         .Ok(v) => v
         .Err(e) => { return fail_bool(e) }
     }
     if info_va == 0u64 { return fail_bool(ERROR_INVALID_ACCESS) }
     if !guest_accessible(info_va, 8u64, false) { return fail_bool(ERROR_NOACCESS) }
-    let size = port_guest_mem.GuestMemSys.rd_u32(info_va)
-    let vis = port_guest_mem.GuestMemSys.rd_u32(info_va + 4u64)
+    let .Some(size) = win32_rt_base.rd_u32_io(info_va) else { return fail_bool(ERROR_NOACCESS) }
+    let .Some(vis) = win32_rt_base.rd_u32_io(info_va + 4u64) else { return fail_bool(ERROR_NOACCESS) }
     if size < 1u32 || size > 100u32 { return fail_bool(ERROR_INVALID_PARAMETER) }
     let .Some(raw) = state.console_screens.remove(sid) else { return fail_bool(ERROR_INVALID_HANDLE) }
     let s = move raw
@@ -366,7 +369,7 @@ pub fn k32_create_console_screen_buffer(
     security_va: u64,
     flags: u32,
     data_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     let is_text = flags == 1u32
     let is_gfx = flags == 2u32
     if (!is_text && !is_gfx) || (is_text && data_va != 0u64) || (is_gfx && data_va == 0u64) || (share & bnot32(3u32)) != 0u32 {
@@ -375,10 +378,12 @@ pub fn k32_create_console_screen_buffer(
     let handle_flags: u32 = 0u32
     if security_va != 0u64 {
         if !guest_accessible(security_va, 24u64, false) { return fail_handle(ERROR_NOACCESS) }
-        let sz = port_guest_mem.GuestMemSys.rd_u32(security_va)
-        let desc_lo = port_guest_mem.GuestMemSys.rd_u32(security_va + 8u64)
-        let desc_hi = port_guest_mem.GuestMemSys.rd_u32(security_va + 12u64)
-        let inherit = port_guest_mem.GuestMemSys.rd_u32(security_va + 16u64)
+        let .Some(raw) = win32_rt_base.read_bytes_io(security_va, 24u64) else { return fail_handle(ERROR_NOACCESS) }
+        let sl = raw.view_of()
+        let sz = std.bytes.load_u32_le(sl, 0u64)
+        let desc_lo = std.bytes.load_u32_le(sl, 8u64)
+        let desc_hi = std.bytes.load_u32_le(sl, 12u64)
+        let inherit = std.bytes.load_u32_le(sl, 16u64)
         if sz < 24u32 { return fail_handle(ERROR_INVALID_PARAMETER) }
         if desc_lo != 0u32 || desc_hi != 0u32 { return fail_handle(ERROR_NOT_SUPPORTED) }
         if inherit != 0u32 { handle_flags = HANDLE_FLAG_INHERIT }
@@ -406,7 +411,7 @@ pub fn k32_create_console_screen_buffer(
 pub fn k32_set_console_active_screen_buffer(
     mut state: Kernel32EState,
     handle: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if !state.console_attached { return fail_bool(ERROR_INVALID_HANDLE) }
     let (sid, _) = match resolve_screen_handle(state, handle, CONSOLE_WRITE) {
         .Ok(v) => v
@@ -618,7 +623,7 @@ priv fn linear_console_op(
     length: u32,
     pos: u32,
     count_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if count_va == 0u64 { return fail_bool(ERROR_INVALID_ACCESS) }
     let reading = kind <= 2u32
     let uses_buf = kind <= 5u32
@@ -660,7 +665,7 @@ priv fn linear_op_on_screen(
     length: u32,
     x: i32,
     y: i32,
-) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if screen_materialize(mut s) is .Err(e) { return .Err(e) }
     let start = screen_cell_index(s, x, y)
     let n = min_u64(length.to_u64(), s.cells.len() - start)
@@ -748,31 +753,31 @@ priv fn linear_op_on_screen(
     }
 }
 
-pub fn k32_read_console_output_character_w(mut st: Kernel32EState, h: u64, dst: u64, len: u32, pos: u32, cnt: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_read_console_output_character_w(mut st: Kernel32EState, h: u64, dst: u64, len: u32, pos: u32, cnt: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     linear_console_op(mut st, h, 0u32, dst, 0u16, len, pos, cnt)
 }
-pub fn k32_read_console_output_attribute(mut st: Kernel32EState, h: u64, dst: u64, len: u32, pos: u32, cnt: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_read_console_output_attribute(mut st: Kernel32EState, h: u64, dst: u64, len: u32, pos: u32, cnt: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     linear_console_op(mut st, h, 1u32, dst, 0u16, len, pos, cnt)
 }
-pub fn k32_read_console_output_character_a(mut st: Kernel32EState, h: u64, dst: u64, len: u32, pos: u32, cnt: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_read_console_output_character_a(mut st: Kernel32EState, h: u64, dst: u64, len: u32, pos: u32, cnt: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     linear_console_op(mut st, h, 2u32, dst, 0u16, len, pos, cnt)
 }
-pub fn k32_write_console_output_character_w(mut st: Kernel32EState, h: u64, src: u64, len: u32, pos: u32, cnt: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_write_console_output_character_w(mut st: Kernel32EState, h: u64, src: u64, len: u32, pos: u32, cnt: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     linear_console_op(mut st, h, 3u32, src, 0u16, len, pos, cnt)
 }
-pub fn k32_write_console_output_attribute(mut st: Kernel32EState, h: u64, src: u64, len: u32, pos: u32, cnt: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_write_console_output_attribute(mut st: Kernel32EState, h: u64, src: u64, len: u32, pos: u32, cnt: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     linear_console_op(mut st, h, 4u32, src, 0u16, len, pos, cnt)
 }
-pub fn k32_write_console_output_character_a(mut st: Kernel32EState, h: u64, src: u64, len: u32, pos: u32, cnt: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_write_console_output_character_a(mut st: Kernel32EState, h: u64, src: u64, len: u32, pos: u32, cnt: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     linear_console_op(mut st, h, 5u32, src, 0u16, len, pos, cnt)
 }
-pub fn k32_fill_console_output_character_w(mut st: Kernel32EState, h: u64, val: u16, len: u32, pos: u32, cnt: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_fill_console_output_character_w(mut st: Kernel32EState, h: u64, val: u16, len: u32, pos: u32, cnt: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     linear_console_op(mut st, h, 6u32, 0u64, val, len, pos, cnt)
 }
-pub fn k32_fill_console_output_attribute(mut st: Kernel32EState, h: u64, val: u16, len: u32, pos: u32, cnt: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_fill_console_output_attribute(mut st: Kernel32EState, h: u64, val: u16, len: u32, pos: u32, cnt: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     linear_console_op(mut st, h, 7u32, 0u64, val, len, pos, cnt)
 }
-pub fn k32_fill_console_output_character_a(mut st: Kernel32EState, h: u64, val: u8, len: u32, pos: u32, cnt: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_fill_console_output_character_a(mut st: Kernel32EState, h: u64, val: u8, len: u32, pos: u32, cnt: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     linear_console_op(mut st, h, 8u32, 0u64, val.to_u16(), len, pos, cnt)
 }
 
@@ -843,7 +848,7 @@ priv fn transfer_console_output(
     region_va: u64,
     write: bool,
     ansi: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if region_va == 0u64 || buf_va == 0u64 { return fail_bool(ERROR_INVALID_ACCESS) }
     let rect = match read_small_rect(region_va) {
         .Ok(r) => r
@@ -911,7 +916,7 @@ priv fn transfer_on_screen(
     region_va: u64,
     write: bool,
     ansi: bool,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     let first_x = max_i32(left, 0i32)
     let first_y = max_i32(top, 0i32)
     let last_x = min_i32(right, s.width - 1i32)
@@ -976,16 +981,16 @@ priv fn transfer_on_screen(
     write_small_rect(region_va, [first_x, first_y, last_x, last_y])
 }
 
-pub fn k32_read_console_output_a(mut st: Kernel32EState, h: u64, dst: u64, sz: u32, pos: u32, reg: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_read_console_output_a(mut st: Kernel32EState, h: u64, dst: u64, sz: u32, pos: u32, reg: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     transfer_console_output(mut st, h, dst, sz, pos, reg, false, true)
 }
-pub fn k32_read_console_output_w(mut st: Kernel32EState, h: u64, dst: u64, sz: u32, pos: u32, reg: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_read_console_output_w(mut st: Kernel32EState, h: u64, dst: u64, sz: u32, pos: u32, reg: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     transfer_console_output(mut st, h, dst, sz, pos, reg, false, false)
 }
-pub fn k32_write_console_output_a(mut st: Kernel32EState, h: u64, src: u64, sz: u32, pos: u32, reg: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_write_console_output_a(mut st: Kernel32EState, h: u64, src: u64, sz: u32, pos: u32, reg: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     transfer_console_output(mut st, h, src, sz, pos, reg, true, true)
 }
-pub fn k32_write_console_output_w(mut st: Kernel32EState, h: u64, src: u64, sz: u32, pos: u32, reg: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_write_console_output_w(mut st: Kernel32EState, h: u64, src: u64, sz: u32, pos: u32, reg: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     transfer_console_output(mut st, h, src, sz, pos, reg, true, false)
 }
 
@@ -997,7 +1002,7 @@ priv fn scroll_console_impl(
     dst: u32,
     fill_va: u64,
     ansi: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if src_va == 0u64 || fill_va == 0u64 { return fail_bool(ERROR_INVALID_ACCESS) }
     let (sid, cp) = match resolve_screen_handle(state, handle, CONSOLE_WRITE) {
         .Ok(v) => v
@@ -1024,7 +1029,7 @@ priv fn scroll_on_screen(
     dst: u32,
     fill_va: u64,
     ansi: bool,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     let sr = match read_small_rect(src_va) {
         .Ok(r) => r
         .Err(e) => { return .Err(e) }
@@ -1036,8 +1041,8 @@ priv fn scroll_on_screen(
     let dx = unpack_coord_x(dst)
     let dy = unpack_coord_y(dst)
     if !guest_accessible(fill_va, 4u64, false) { return .Err(ERROR_NOACCESS) }
-    let rep_ch = port_guest_mem.GuestMemSys.rd_u16(fill_va)
-    let rep_attr = port_guest_mem.GuestMemSys.rd_u16(fill_va + 2u64)
+    let .Some(rep_ch) = win32_rt_base.rd_u16_io(fill_va) else { return .Err(ERROR_NOACCESS) }
+    let .Some(rep_attr) = win32_rt_base.rd_u16_io(fill_va + 2u64) else { return .Err(ERROR_NOACCESS) }
     let cr = if clip_va == 0u64 {
         [0i32, 0i32, s.width - 1i32, s.height - 1i32]
     } else {
@@ -1112,10 +1117,10 @@ priv fn scroll_on_screen(
     .Ok(())
 }
 
-pub fn k32_scroll_console_screen_buffer_w(mut st: Kernel32EState, h: u64, src: u64, clip: u64, dst: u32, fill: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_scroll_console_screen_buffer_w(mut st: Kernel32EState, h: u64, src: u64, clip: u64, dst: u32, fill: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     scroll_console_impl(mut st, h, src, clip, dst, fill, false)
 }
-pub fn k32_scroll_console_screen_buffer_a(mut st: Kernel32EState, h: u64, src: u64, clip: u64, dst: u32, fill: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_scroll_console_screen_buffer_a(mut st: Kernel32EState, h: u64, src: u64, clip: u64, dst: u32, fill: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     scroll_console_impl(mut st, h, src, clip, dst, fill, true)
 }
 
@@ -1129,6 +1134,17 @@ pub fn console_screen_info(
     dst_va: u64,
     extended: bool,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        console_screen_info_io(state, handle, dst_va, extended)
+    }
+}
+
+pub fn console_screen_info_io(
+    state: Kernel32EState,
+    handle: u64,
+    dst_va: u64,
+    extended: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if extended {
         if dst_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
         let cb = match read_dword_checked(dst_va) {

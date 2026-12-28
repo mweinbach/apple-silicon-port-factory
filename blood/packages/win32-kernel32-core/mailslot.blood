@@ -75,7 +75,7 @@ pub fn parse_mailslot_name(name: str, creating: bool) -> Option<Result<str, u32>
     .Some(.Ok(ascii_lower_str(rest)))
 }
 
-priv fn sec_attr_inherit_flags(sec_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+priv fn sec_attr_inherit_flags(sec_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     if sec_va == 0u64 { return 0u32 }
     // SECURITY_ATTRIBUTES on Win64: nLength(0..4), lpSecurityDescriptor(8..16), bInheritHandle(16..20).
     let .Ok(off) = (try port_bytes.checked_add_u64(sec_va, 16u64)) else { return 0u32 }
@@ -89,7 +89,7 @@ priv fn finish_mail_request(
     req: MailReadRequest,
     res: Result<u32, u32>,
     synchronous: bool,
-) needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     let (status, bytes) = match res {
         .Ok(n) => (STATUS_SUCCESS, n)
         .Err(ERROR_SEM_TIMEOUT) => (STATUS_IO_TIMEOUT, 0u32)
@@ -124,7 +124,7 @@ pub fn mailslot_on_ref_removed(
     mut state: Kernel32CoreState,
     slot_id: u64,
     reader: bool,
-) needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     let .Some(s) = state.mailslots.remove(slot_id) else { return }
     let slot = move s
     if !reader {
@@ -168,7 +168,7 @@ priv fn create_mailslot_common(
     max_size: u32,
     timeout: u32,
     sec_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     let .Some(raw_name) = name_opt else {
         set_last_error(ERROR_PATH_NOT_FOUND)
         return INVALID_HANDLE_VALUE
@@ -218,7 +218,7 @@ pub fn op_create_mailslot_w(
     max_size: u32,
     timeout: u32,
     sec_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     let name_opt: Option<str> = if name_va == 0u64 {
         .None
     } else {
@@ -237,7 +237,7 @@ pub fn op_create_mailslot_a(
     max_size: u32,
     timeout: u32,
     sec_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     let name_opt: Option<str> = if name_va == 0u64 {
         .None
     } else {
@@ -301,7 +301,7 @@ pub fn op_get_mailslot_info(
     next_va: u64,
     avail_va: u64,
     timeout_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     let .Some((slot_id, reader)) = lookup_mail_endpoint(state, handle) else {
         return fail_bool(ERROR_INVALID_HANDLE)
     }
@@ -355,7 +355,7 @@ priv fn receive_front(
     mut slot: MailSlot,
     buf_va: u64,
     capacity: u32,
-) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     if slot.messages.is_empty() { return .Err(ERROR_SEM_TIMEOUT) }
     let n = slot.messages[0u64].len()
     if n > capacity.to_u64() { return .Err(ERROR_INSUFFICIENT_BUFFER) }
@@ -380,7 +380,7 @@ pub fn mailslot_transfer(
     count_va: u64,
     ov_va: u64,
     apc_callback: Option<u64>,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     let has_apc = apc_callback.is_some()
     let apc_va = apc_callback ?? 0u64
     let .Some((slot_id, reader)) = lookup_mail_endpoint(state, handle) else { return .None }
@@ -498,7 +498,7 @@ priv fn complete_mail_sync(
     has_apc: bool,
     apc_callback: u64,
     res: Result<u32, u32>,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     match res {
         .Ok(n) => {
             if count_va != 0u64 {
@@ -530,7 +530,7 @@ pub fn mailslot_cancel(
     handle: u64,
     ov_filter: Option<u64>,
     tid_filter: Option<u32>,
-) -> Option<bool> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> Option<bool> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     let .Some((slot_id, reader)) = lookup_mail_endpoint(state, handle) else { return .None }
     if !reader { return .Some(false) }
     let .Some(s) = state.mailslots.remove(slot_id) else { return .Some(false) }
@@ -566,7 +566,7 @@ pub fn mailslot_cancel(
 pub fn mailslot_expire_deadlines(
     mut state: Kernel32CoreState,
     now_ms: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     let ids: Vec<u64> = Vec.new()
     for k in state.mailslots.keys_view() {
         ids.push(k)

@@ -122,7 +122,7 @@ priv fn compute_memory_status() -> Option<ComputedMemStatus> needs { Kernel32EHo
 pub fn k32_get_machine_type_attributes(
     machine: u16,
     attributes_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if attributes_out == 0u64 { return E_POINTER }
     let .Some(res) = Kernel32EHost.nt_query_supported_architectures() else {
         return E_NOTIMPL
@@ -152,7 +152,7 @@ pub fn k32_get_product_info(
     _sp_major: u32,
     _sp_minor: u32,
     out_product_type: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if out_product_type == 0u64 { return WIN32_FALSE }
     if os_major < 6u32 {
         let _ = store_dword_checked(out_product_type, 0u32)
@@ -172,7 +172,7 @@ pub fn k32_get_process_dep_policy(
     process: u64,
     flags_out: u64,
     permanent_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if !check_local_process(process) { return WIN32_FALSE }
     let .Some(res) = Kernel32EHost.nt_query_process_execute_flags(process) else {
         return fail_bool(ERROR_NOT_SUPPORTED)
@@ -202,7 +202,7 @@ pub fn k32_get_process_dep_policy(
 
 pub fn k32_global_memory_status(
     m_va: u64,
-) needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if m_va == 0u64 { return }
     let .Some(st) = compute_memory_status() else { return }
     let buf: Vec<u8> = Vec.with_capacity(56u64)
@@ -219,7 +219,7 @@ pub fn k32_global_memory_status(
 
 pub fn k32_get_physically_installed_system_memory(
     kb_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if kb_out == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     let .Some(info) = Kernel32EHost.memory_status() else {
         return fail_bool(ERROR_GEN_FAILURE)
@@ -489,7 +489,7 @@ pub fn k32_get_system_firmware_table(
     table_id: u32,
     buf_va: u64,
     buf_size: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if provider == PROVIDER_RSMB {
         if table_id != 0u32 { return fail_u32(ERROR_NOT_FOUND) }
         let data = build_raw_smbios_table()
@@ -513,7 +513,7 @@ pub fn k32_enum_system_firmware_tables(
     provider: u32,
     buf_va: u64,
     size: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if provider != PROVIDER_RSMB {
         return k32_get_system_firmware_table(provider, 0u32, 0u64, 0u32)
     }
@@ -527,7 +527,7 @@ pub fn k32_enum_system_firmware_tables(
 
 pub fn k32_get_firmware_type(
     firmware_type_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if firmware_type_out == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     if store_dword_checked(firmware_type_out, 0u32) is .Err(e) { return fail_bool(e) }
     WIN32_TRUE
@@ -537,7 +537,7 @@ priv fn read_guest_text_units(
     addr: u64,
     wide: bool,
     max_units: u64,
-) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if wide {
         read_terminated_u16(addr, max_units)
     } else {
@@ -554,7 +554,7 @@ priv fn firmware_env_var(
     wide: bool,
     data_va: u64,
     n: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 || guid_va == 0u64 || (n != 0u32 && data_va == 0u64) {
         return fail_bool(ERROR_INVALID_PARAMETER)
     }
@@ -568,16 +568,16 @@ priv fn firmware_env_var(
     fail_bool(ERROR_INVALID_FUNCTION)
 }
 
-pub fn k32_get_firmware_environment_variable_a(name: u64, guid: u64, data: u64, n: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_get_firmware_environment_variable_a(name: u64, guid: u64, data: u64, n: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     firmware_env_var(name, guid, false, data, n).cast_unsigned()
 }
-pub fn k32_get_firmware_environment_variable_w(name: u64, guid: u64, data: u64, n: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_get_firmware_environment_variable_w(name: u64, guid: u64, data: u64, n: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     firmware_env_var(name, guid, true, data, n).cast_unsigned()
 }
-pub fn k32_set_firmware_environment_variable_a(name: u64, guid: u64, data: u64, n: u32) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_set_firmware_environment_variable_a(name: u64, guid: u64, data: u64, n: u32) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     firmware_env_var(name, guid, false, data, n)
 }
-pub fn k32_set_firmware_environment_variable_w(name: u64, guid: u64, data: u64, n: u32) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_set_firmware_environment_variable_w(name: u64, guid: u64, data: u64, n: u32) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     firmware_env_var(name, guid, true, data, n)
 }
 
@@ -595,7 +595,7 @@ priv fn push_lpi_entry(mut out: Vec<u8>, mask: u64, rel: u32, payload: [u8; 16])
 pub fn k32_get_logical_processor_information(
     buf_va: u64,
     len_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if len_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     let topo = host_topology()
     let n = min_u64(topo.guest_logical.to_u64(), 64u64)
@@ -634,38 +634,40 @@ pub fn k32_get_process_group_affinity(
     process: u64,
     count_va: u64,
     groups_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if !check_local_process(process) { return WIN32_FALSE }
     if count_va == 0u64 || !guest_accessible(count_va, 2u64, true) {
         return fail_bool(ERROR_INVALID_PARAMETER)
     }
-    let cap = port_guest_mem.GuestMemSys.rd_u16(count_va)
+    let .Some(cap) = win32_rt_base.rd_u16_io(count_va) else { return fail_bool(ERROR_INVALID_PARAMETER) }
     if cap == 0u16 {
-        port_guest_mem.GuestMemSys.wr_u16(count_va, 1u16)
+        if !win32_rt_base.wr_u16_io(count_va, 1u16) { return fail_bool(ERROR_INVALID_PARAMETER) }
         return fail_bool(ERROR_INSUFFICIENT_BUFFER)
     }
     if groups_va == 0u64 || !guest_accessible(groups_va, 2u64, true) {
         return fail_bool(ERROR_INVALID_PARAMETER)
     }
-    port_guest_mem.GuestMemSys.wr_u16(groups_va, 0u16)
-    port_guest_mem.GuestMemSys.wr_u16(count_va, 1u16)
+    if !win32_rt_base.wr_u16_io(groups_va, 0u16) || !win32_rt_base.wr_u16_io(count_va, 1u16) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
     WIN32_TRUE
 }
 
 priv fn write_group_affinity16(
     addr: u64,
     mask: u64,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> Result<(), u32> needs { Kernel32EHost, win32_rt_base.GuestIo } {
     if !guest_accessible(addr, 16u64, true) { return .Err(ERROR_NOACCESS) }
-    port_guest_mem.GuestMemSys.wr_u64(addr, mask)
-    port_guest_mem.GuestMemSys.wr_u64(addr + 8u64, 0u64)
+    if !win32_rt_base.wr_u64_io(addr, mask) || !win32_rt_base.wr_u64_io(addr + 8u64, 0u64) {
+        return .Err(ERROR_NOACCESS)
+    }
     .Ok(())
 }
 
 pub fn k32_get_numa_node_processor_mask_ex(
     node: u16,
     aff_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if node != 0u16 || aff_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     let topo = host_topology()
     if write_group_affinity16(aff_va, topo.active_mask) is .Err(e) { return fail_bool(e) }
@@ -675,70 +677,70 @@ pub fn k32_get_numa_node_processor_mask_ex(
 pub fn k32_get_numa_processor_node_ex(
     proc_num_va: u64,
     node_num_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if proc_num_va == 0u64 || node_num_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     if !guest_accessible(proc_num_va, 4u64, false) || !guest_accessible(node_num_va, 2u64, true) {
         return fail_bool(ERROR_NOACCESS)
     }
-    let group = port_guest_mem.GuestMemSys.rd_u16(proc_num_va)
-    let processor = port_guest_mem.GuestMemSys.rd_u8(proc_num_va + 2u64)
-    let reserved = port_guest_mem.GuestMemSys.rd_u8(proc_num_va + 3u64)
+    let .Some(group) = win32_rt_base.rd_u16_io(proc_num_va) else { return fail_bool(ERROR_NOACCESS) }
+    let .Some(processor) = win32_rt_base.rd_u8_io(proc_num_va + 2u64) else { return fail_bool(ERROR_NOACCESS) }
+    let .Some(reserved) = win32_rt_base.rd_u8_io(proc_num_va + 3u64) else { return fail_bool(ERROR_NOACCESS) }
     let topo = host_topology()
     if group != 0u16 || processor.to_u32() >= topo.guest_logical || reserved != 0u8 {
-        port_guest_mem.GuestMemSys.wr_u16(node_num_va, 0xFFFFu16)
+        if !win32_rt_base.wr_u16_io(node_num_va, 0xFFFFu16) { return fail_bool(ERROR_NOACCESS) }
         return fail_bool(ERROR_INVALID_PARAMETER)
     }
-    port_guest_mem.GuestMemSys.wr_u16(node_num_va, 0u16)
+    if !win32_rt_base.wr_u16_io(node_num_va, 0u16) { return fail_bool(ERROR_NOACCESS) }
     WIN32_TRUE
 }
 
 pub fn k32_get_numa_processor_node(
     cpu: u8,
     node_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if node_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     if !guest_accessible(node_va, 1u64, true) { return fail_bool(ERROR_NOACCESS) }
     let topo = host_topology()
     if cpu.to_u32() >= topo.guest_logical {
-        port_guest_mem.GuestMemSys.wr_u8(node_va, 0xFFu8)
+        if !win32_rt_base.wr_u8_io(node_va, 0xFFu8) { return fail_bool(ERROR_NOACCESS) }
         return fail_bool(ERROR_INVALID_PARAMETER)
     }
-    port_guest_mem.GuestMemSys.wr_u8(node_va, 0u8)
+    if !win32_rt_base.wr_u8_io(node_va, 0u8) { return fail_bool(ERROR_NOACCESS) }
     WIN32_TRUE
 }
 
 pub fn k32_get_numa_proximity_node_ex(
     proximity: u32,
     node_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if node_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     if !guest_accessible(node_va, 2u64, true) { return fail_bool(ERROR_NOACCESS) }
     if proximity != 0u32 {
-        port_guest_mem.GuestMemSys.wr_u16(node_va, 0xFFFFu16)
+        if !win32_rt_base.wr_u16_io(node_va, 0xFFFFu16) { return fail_bool(ERROR_NOACCESS) }
         return fail_bool(ERROR_INVALID_PARAMETER)
     }
-    port_guest_mem.GuestMemSys.wr_u16(node_va, 0u16)
+    if !win32_rt_base.wr_u16_io(node_va, 0u16) { return fail_bool(ERROR_NOACCESS) }
     WIN32_TRUE
 }
 
 pub fn k32_get_numa_proximity_node(
     proximity: u32,
     node_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if node_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     if !guest_accessible(node_va, 1u64, true) { return fail_bool(ERROR_NOACCESS) }
     if proximity != 0u32 {
-        port_guest_mem.GuestMemSys.wr_u8(node_va, 0xFFu8)
+        if !win32_rt_base.wr_u8_io(node_va, 0xFFu8) { return fail_bool(ERROR_NOACCESS) }
         return fail_bool(ERROR_INVALID_PARAMETER)
     }
-    port_guest_mem.GuestMemSys.wr_u8(node_va, 0u8)
+    if !win32_rt_base.wr_u8_io(node_va, 0u8) { return fail_bool(ERROR_NOACCESS) }
     WIN32_TRUE
 }
 
 pub fn k32_get_numa_available_memory_node_ex(
     node: u16,
     bytes_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if node != 0u16 || bytes_out == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     let .Some(st) = compute_memory_status() else {
         return fail_bool(ERROR_GEN_FAILURE)
@@ -750,7 +752,7 @@ pub fn k32_get_numa_available_memory_node_ex(
 pub fn k32_get_numa_available_memory_node(
     node: u8,
     bytes_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     k32_get_numa_available_memory_node_ex(node.to_u16(), bytes_out)
 }
 
@@ -760,7 +762,7 @@ pub fn k32_get_system_cpu_set_information(
     ret_len_va: u64,
     process: u64,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if ret_len_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     if store_dword_checked(ret_len_va, 0u32) is .Err(e) { return fail_bool(e) }
     if flags != 0u32 { return fail_bool(ERROR_INVALID_PARAMETER) }
@@ -788,14 +790,16 @@ pub fn k32_get_system_cpu_set_information(
         out.push(if i < topo.guest_p_cores { 1u8 } else { 0u8 })
         for _ in 0u64..13u64 { out.push(0u8) }
     }
-    port_guest_mem.GuestMemSys.write_from(info_va, out.view_of(), need.to_u64())
+    if !win32_rt_base.write_bytes_io(info_va, out.view_of()[0u64..need.to_u64()]) {
+        return fail_bool(ERROR_NOACCESS)
+    }
     WIN32_TRUE
 }
 
 priv fn read_cpu_ids(
     ids_va: u64,
     count: u32,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     let topo = host_topology()
     if count != 0u32 && (ids_va == 0u64 || count > topo.guest_logical) {
         return .None
@@ -805,7 +809,7 @@ priv fn read_cpu_ids(
     }
     let mask: u64 = 0u64
     for i in 0u32..count {
-        let raw = port_guest_mem.GuestMemSys.rd_u32(ids_va + i.to_u64() * 4u64)
+        let .Some(raw) = win32_rt_base.rd_u32_io(ids_va + i.to_u64() * 4u64) else { return .None }
         if raw < CPU_SET_BASE { return .None }
         let idx = raw - CPU_SET_BASE
         if idx >= topo.guest_logical || idx >= 64u32 { return .None }
@@ -817,15 +821,16 @@ priv fn read_cpu_ids(
 priv fn read_cpu_masks(
     masks_va: u64,
     count: u16,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if count == 0u16 { return .Some(0u64) }
     if count != 1u16 || masks_va == 0u64 || !guest_accessible(masks_va, 16u64, false) {
         return .None
     }
-    if port_guest_mem.GuestMemSys.rd_u64(masks_va + 8u64) != 0u64 {
+    let .Some(hi_word) = win32_rt_base.rd_u64_io(masks_va + 8u64) else { return .None }
+    if hi_word != 0u64 {
         return .None
     }
-    let mask = port_guest_mem.GuestMemSys.rd_u64(masks_va)
+    let .Some(mask) = win32_rt_base.rd_u64_io(masks_va) else { return .None }
     let topo = host_topology()
     if mask != 0u64 && (mask & bnot64(topo.active_mask)) == 0u64 {
         .Some(mask)
@@ -839,7 +844,7 @@ priv fn write_cpu_ids(
     ids_va: u64,
     count: u32,
     req_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if req_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     let need = popcount_u64(mask)
     if store_dword_checked(req_va, need) is .Err(e) { return fail_bool(e) }
@@ -853,7 +858,7 @@ priv fn write_cpu_ids(
     let i: u64 = 0u64
     while bits != 0u64 {
         let tz = ctz_u64(bits)
-        port_guest_mem.GuestMemSys.wr_u32(ids_va + i * 4u64, CPU_SET_BASE + tz)
+        if !win32_rt_base.wr_u32_io(ids_va + i * 4u64, CPU_SET_BASE + tz) { return fail_bool(ERROR_NOACCESS) }
         bits = bits & (bits - 1u64)
         i += 1u64
     }
@@ -865,12 +870,12 @@ priv fn write_cpu_masks(
     masks_va: u64,
     count: u16,
     req_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if req_va == 0u64 || !guest_accessible(req_va, 2u64, true) {
         return fail_bool(ERROR_INVALID_PARAMETER)
     }
     let need: u16 = if mask != 0u64 { 1u16 } else { 0u16 }
-    port_guest_mem.GuestMemSys.wr_u16(req_va, need)
+    if !win32_rt_base.wr_u16_io(req_va, need) { return fail_bool(ERROR_INVALID_PARAMETER) }
     if mask != 0u64 {
         if count == 0u16 || masks_va == 0u64 {
             return fail_bool(ERROR_INSUFFICIENT_BUFFER)
@@ -909,35 +914,35 @@ priv fn select_default_cpus(
     WIN32_TRUE
 }
 
-pub fn k32_get_thread_selected_cpu_sets(state: Kernel32EState, thread: u64, ids: u64, count: u32, req: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_get_thread_selected_cpu_sets(state: Kernel32EState, thread: u64, ids: u64, count: u32, req: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     let tid = Kernel32EHost.thread_id_from_handle(thread)
     if tid == 0u32 { return fail_bool(ERROR_INVALID_HANDLE) }
     let mask = state.thread_cpu_sets.lookup(tid) ?? 0u64
     write_cpu_ids(mask, ids, count, req)
 }
-pub fn k32_set_thread_selected_cpu_sets(mut state: Kernel32EState, thread: u64, ids: u64, count: u32) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_set_thread_selected_cpu_sets(mut state: Kernel32EState, thread: u64, ids: u64, count: u32) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     select_thread_cpus(mut state, thread, read_cpu_ids(ids, count))
 }
-pub fn k32_set_process_default_cpu_sets(mut state: Kernel32EState, process: u64, ids: u64, count: u32) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_set_process_default_cpu_sets(mut state: Kernel32EState, process: u64, ids: u64, count: u32) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     select_default_cpus(mut state, process, read_cpu_ids(ids, count))
 }
-pub fn k32_get_process_default_cpu_sets(state: Kernel32EState, process: u64, ids: u64, count: u32, req: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_get_process_default_cpu_sets(state: Kernel32EState, process: u64, ids: u64, count: u32, req: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if !check_local_process(process) { return WIN32_FALSE }
     write_cpu_ids(state.process_cpu_sets, ids, count, req)
 }
-pub fn k32_set_thread_selected_cpu_set_masks(mut state: Kernel32EState, thread: u64, masks: u64, count: u16) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_set_thread_selected_cpu_set_masks(mut state: Kernel32EState, thread: u64, masks: u64, count: u16) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     select_thread_cpus(mut state, thread, read_cpu_masks(masks, count))
 }
-pub fn k32_get_thread_selected_cpu_set_masks(state: Kernel32EState, thread: u64, masks: u64, count: u16, req: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_get_thread_selected_cpu_set_masks(state: Kernel32EState, thread: u64, masks: u64, count: u16, req: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     let tid = Kernel32EHost.thread_id_from_handle(thread)
     if tid == 0u32 { return fail_bool(ERROR_INVALID_HANDLE) }
     let mask = state.thread_cpu_sets.lookup(tid) ?? 0u64
     write_cpu_masks(mask, masks, count, req)
 }
-pub fn k32_set_process_default_cpu_set_masks(mut state: Kernel32EState, process: u64, masks: u64, count: u16) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_set_process_default_cpu_set_masks(mut state: Kernel32EState, process: u64, masks: u64, count: u16) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     select_default_cpus(mut state, process, read_cpu_masks(masks, count))
 }
-pub fn k32_get_process_default_cpu_set_masks(state: Kernel32EState, process: u64, masks: u64, count: u16, req: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_get_process_default_cpu_set_masks(state: Kernel32EState, process: u64, masks: u64, count: u16, req: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if !check_local_process(process) { return WIN32_FALSE }
     write_cpu_masks(state.process_cpu_sets, masks, count, req)
 }
@@ -971,11 +976,11 @@ priv fn checked_add_signed_i32(base: u64, off: i32) -> Option<u64> {
 pub fn k32_get_xstate_features_mask(
     context_va: u64,
     feature_mask_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if context_va == 0u64 || !guest_accessible(context_va, X64_CTX_SIZE, false) {
         return WIN32_FALSE
     }
-    let flags = port_guest_mem.GuestMemSys.rd_u32(context_va + X64_CTX_FLAGS_OFFSET)
+    let .Some(flags) = win32_rt_base.rd_u32_io(context_va + X64_CTX_FLAGS_OFFSET) else { return WIN32_FALSE }
     if (flags & CTX_ARCH_MASK) != CTX_AMD64 {
         return WIN32_FALSE
     }
@@ -986,20 +991,23 @@ pub fn k32_get_xstate_features_mask(
     if (flags & CTX_XSTATE) != 0u32 {
         let ex_va = context_va + X64_CTX_SIZE
         if !guest_accessible(ex_va, 24u64, false) { return WIN32_FALSE }
-        let all_off = port_guest_mem.GuestMemSys.rd_u32(ex_va).cast_signed()
-        let all_len = port_guest_mem.GuestMemSys.rd_u32(ex_va + 4u64)
-        let xs_off = port_guest_mem.GuestMemSys.rd_u32(ex_va + 16u64).cast_signed()
-        let xs_len = port_guest_mem.GuestMemSys.rd_u32(ex_va + 20u64)
+        let .Some(all_off_u) = win32_rt_base.rd_u32_io(ex_va) else { return WIN32_FALSE }
+        let all_off = all_off_u.cast_signed()
+        let .Some(all_len) = win32_rt_base.rd_u32_io(ex_va + 4u64) else { return WIN32_FALSE }
+        let .Some(xs_off_u) = win32_rt_base.rd_u32_io(ex_va + 16u64) else { return WIN32_FALSE }
+        let xs_off = xs_off_u.cast_signed()
+        let .Some(xs_len) = win32_rt_base.rd_u32_io(ex_va + 20u64) else { return WIN32_FALSE }
         if xs_off < 24i32 || xs_len < XSTATE_HEADER_SIZE { return WIN32_FALSE }
         let xs_end = xs_off.to_i64() + xs_len.to_u64().cast_signed()
         let all_end = all_off.to_i64() + all_len.to_u64().cast_signed()
         if xs_off < all_off || xs_end > all_end { return WIN32_FALSE }
         let .Some(xs_ptr) = checked_add_signed_i32(ex_va, xs_off) else { return WIN32_FALSE }
         if !guest_accessible(xs_ptr, xs_len.to_u64(), false) { return WIN32_FALSE }
-        let xs_mask = port_guest_mem.GuestMemSys.rd_u64(xs_ptr) & bnot64(XSTATE_LEGACY)
+        let .Some(xs_mask_raw) = win32_rt_base.rd_u64_io(xs_ptr) else { return WIN32_FALSE }
+        let xs_mask = xs_mask_raw & bnot64(XSTATE_LEGACY)
         features = features | xs_mask
     }
-    port_guest_mem.GuestMemSys.wr_u64(feature_mask_out, features)
+    if !win32_rt_base.wr_u64_io(feature_mask_out, features) { return WIN32_FALSE }
     WIN32_TRUE
 }
 
@@ -1023,7 +1031,7 @@ priv fn get_computer_name_impl(
     size_va: u64,
     wide: bool,
     too_small: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if fmt >= 8u32 || size_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     let value = if fmt == 2u32 || fmt == 6u32 { "" } else { Kernel32EHost.computer_name() }
     let cap = match read_dword_checked(size_va) {
@@ -1040,13 +1048,13 @@ priv fn get_computer_name_impl(
     WIN32_TRUE
 }
 
-pub fn k32_get_computer_name_a(buf: u64, size: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_get_computer_name_a(buf: u64, size: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     get_computer_name_impl(0u32, buf, size, false, ERROR_BUFFER_OVERFLOW)
 }
-pub fn k32_get_computer_name_ex_w(fmt: u32, buf: u64, size: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_get_computer_name_ex_w(fmt: u32, buf: u64, size: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     get_computer_name_impl(fmt, buf, size, true, ERROR_MORE_DATA)
 }
-pub fn k32_get_computer_name_ex_a(fmt: u32, buf: u64, size: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_get_computer_name_ex_a(fmt: u32, buf: u64, size: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     get_computer_name_impl(fmt, buf, size, false, ERROR_MORE_DATA)
 }
 
@@ -1090,7 +1098,7 @@ priv fn set_computer_name_impl(
     fmt: u32,
     name_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if fmt != 0u32 && fmt != 1u32 && fmt != 2u32 && fmt != 4u32 && fmt != 5u32 && fmt != 6u32 {
         return fail_bool(ERROR_INVALID_PARAMETER)
     }
@@ -1128,16 +1136,16 @@ priv fn set_computer_name_impl(
     WIN32_TRUE
 }
 
-pub fn k32_set_computer_name_ex_w(fmt: u32, name: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_set_computer_name_ex_w(fmt: u32, name: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     set_computer_name_impl(fmt, name, true)
 }
-pub fn k32_set_computer_name_ex_a(fmt: u32, name: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_set_computer_name_ex_a(fmt: u32, name: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     set_computer_name_impl(fmt, name, false)
 }
-pub fn k32_set_computer_name_a(name: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_set_computer_name_a(name: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     set_computer_name_impl(4u32, name, false)
 }
-pub fn k32_set_computer_name_w(name: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_set_computer_name_w(name: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     set_computer_name_impl(4u32, name, true)
 }
 
@@ -1145,7 +1153,7 @@ pub fn k32_dns_hostname_to_computer_name_ex_w(
     host_va: u64,
     name_va: u64,
     size_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if host_va == 0u64 || size_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     let labels = match read_wide_prefix(host_va, MAX_COMPUTERNAME_LENGTH) {
         .Ok(u) => move u
@@ -1165,7 +1173,7 @@ pub fn k32_dns_hostname_to_computer_name_ex_w(
     WIN32_TRUE
 }
 
-pub fn k32_dns_hostname_to_computer_name_w(host: u64, name: u64, size: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_dns_hostname_to_computer_name_w(host: u64, name: u64, size: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     k32_dns_hostname_to_computer_name_ex_w(host, name, size)
 }
 
@@ -1173,7 +1181,7 @@ pub fn k32_dns_hostname_to_computer_name_a(
     host_va: u64,
     name_va: u64,
     size_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if host_va == 0u64 || size_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     let raw = match read_terminated_u8(host_va, 32_768u64) {
         .Ok(b) => move b
@@ -1199,26 +1207,26 @@ pub fn k32_dns_hostname_to_computer_name_a(
     WIN32_TRUE
 }
 
-priv fn sysdir_w(dir: str, buf: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+priv fn sysdir_w(dir: str, buf: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     let (_, n) = write_str_wide_counted(dir, buf, size.to_u64())
     n.to_u32()
 }
 
-priv fn sysdir_a(dir: str, buf: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+priv fn sysdir_a(dir: str, buf: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     let (_, n) = write_str_ansi_counted(dir, buf, size.to_u64())
     n.to_u32()
 }
 
-pub fn k32_get_system_windows_directory_w(buf: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_get_system_windows_directory_w(buf: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     sysdir_w(WINDOWS_DIR, buf, size)
 }
-pub fn k32_get_system_windows_directory_a(buf: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_get_system_windows_directory_a(buf: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     sysdir_a(WINDOWS_DIR, buf, size)
 }
-pub fn k32_get_system_wow64_directory_w(buf: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_get_system_wow64_directory_w(buf: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     sysdir_w(SYSWOW64_DIR, buf, size)
 }
-pub fn k32_get_system_wow64_directory_a(buf: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_get_system_wow64_directory_a(buf: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     sysdir_a(SYSWOW64_DIR, buf, size)
 }
 
@@ -1231,13 +1239,13 @@ priv fn wow64_dir_for_machine(machine: u16) -> Option<str> {
     }
 }
 
-pub fn k32_get_system_wow64_directory2_w(buf: u64, size: u32, machine: u16) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_get_system_wow64_directory2_w(buf: u64, size: u32, machine: u16) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     match wow64_dir_for_machine(machine) {
         .Some(dir) => sysdir_w(dir, buf, size)
         .None => 0u32
     }
 }
-pub fn k32_get_system_wow64_directory2_a(buf: u64, size: u32, machine: u16) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_get_system_wow64_directory2_a(buf: u64, size: u32, machine: u16) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     match wow64_dir_for_machine(machine) {
         .Some(dir) => sysdir_a(dir, buf, size)
         .None => 0u32

@@ -47,7 +47,7 @@ priv fn op_register_application_recovery_callback(
 priv fn op_application_recovery_in_progress(
     mut st: Kernel32DState,
     cancelled_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if cancelled_va == 0u64 || !guest_accessible(cancelled_va, 4u64, true) {
         return win32_abi_core.E_INVALIDARG
     }
@@ -174,7 +174,7 @@ priv fn dup_power_handle(mut st: Kernel32DState, src: u64, dst: u64) -> bool {
     false
 }
 
-priv fn validate_power_reason(p_va: u64) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+priv fn validate_power_reason(p_va: u64) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if p_va == 0u64 { return .Err(win32_abi_core.ERROR_INVALID_PARAMETER) }
     let hdr = match guest_read_vec(p_va, 16u64) {
         .Ok(b) => move b
@@ -229,7 +229,7 @@ priv fn validate_power_reason(p_va: u64) -> Result<(), u32> needs { port_guest_m
 priv fn op_power_create_request(
     mut st: Kernel32DState,
     ctx_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if validate_power_reason(ctx_va) is .Err(e) {
         return fail_invalid_handle(e)
     }
@@ -315,7 +315,7 @@ priv fn check_power_device(h: u64) -> Result<(), u32> needs { Kernel32DHost } {
 priv fn op_get_device_power_state(
     h: u64,
     on_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if check_power_device(h) is .Err(e) { return fail_bool(e) }
     match guest_wr_u32(on_va, 1u32) {
         .Ok(_) => win32_abi_core.TRUE
@@ -400,7 +400,7 @@ priv fn op_raise_fail_fast_exception(
     record_va: u64,
     context_va: u64,
     flags: u32,
-) needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     let rip = 0u64
     if (flags & FAIL_FAST_NO_DIALOG) == 0u32 {
         if Kernel32DHost.guest_caller_rip() is .Some(caller_rip) {
@@ -438,7 +438,7 @@ priv fn check_process_creation(
     startup_va: u64,
     info_va: u64,
     flags: u32,
-) -> Result<(), u32> needs { Kernel32DHost } {
+) -> Result<(), u32> needs { Kernel32DHost, win32_rt_base.GuestIo } {
     if startup_va == 0u64 || info_va == 0u64 {
         return .Err(win32_abi_core.ERROR_INVALID_PARAMETER)
     }
@@ -466,7 +466,7 @@ priv fn op_create_process_internal(
     a: Win64Args,
     unicode: bool,
     has_new_token: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     let token = a.rcx
     let app = a.rdx
     let cmd = a.r8
@@ -562,7 +562,7 @@ priv fn op_win_exec(
     mut st: Kernel32DState,
     cmd_va: u64,
     show: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     let cmd = match read_guest_ansi_bytes(cmd_va, 32768u64) {
         .Ok(b) => move b
         .Err(_) => return 11u32
@@ -575,7 +575,7 @@ priv fn op_load_module(
     mut st: Kernel32DState,
     name_va: u64,
     params_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 { return win32_abi_core.ERROR_FILE_NOT_FOUND }
     let name = match read_guest_ansi_lossy(name_va, 32768u64) {
         .Ok(s) => move s
@@ -622,7 +622,7 @@ priv fn op_toolhelp32_read_process_memory(
     buf_va: u64,
     size: u64,
     bytes_read_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     let process = if pid == 0u32 {
         win32_abi_core.CURRENT_PROCESS_HANDLE
     } else {

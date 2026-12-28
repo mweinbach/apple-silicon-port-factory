@@ -384,7 +384,7 @@ priv fn dos_transfer(
     out_va: u64,
     cap: u32,
     wide: bool,
-) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     let units = win32_rt_base.utf8_to_utf16_units(s)
     units.push(0u16)
     let data = if wide {
@@ -416,7 +416,7 @@ priv fn op_define_dos_device(
     device_va: u64,
     dest_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     let valid = DDD_RAW_TARGET_PATH | DDD_REMOVE_DEFINITION | DDD_EXACT_MATCH_ON_REMOVE | DDD_NO_BROADCAST_SYSTEM
     if (flags & (valid ^ std.u32.MAX)) != 0u32
         || ((flags & DDD_EXACT_MATCH_ON_REMOVE) != 0u32 && (flags & DDD_REMOVE_DEFINITION) == 0u32)
@@ -481,7 +481,7 @@ priv fn op_define_dos_device(
     }
 }
 
-priv fn dos_read_mount_path(va: u64, wide: bool) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+priv fn dos_read_mount_path(va: u64, wide: bool) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     let raw = match read_guest_text_strict(va, wide, 32768u64) {
         .Ok(s) => move s
         .Err(e) => return .Err(e)
@@ -507,7 +507,7 @@ priv fn op_set_volume_mount_point(
     name_va: u64,
     vol_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     let name = match dos_read_mount_path(name_va, wide) {
         .Ok(s) => move s
         .Err(e) => return fail_bool(e)
@@ -557,7 +557,7 @@ priv fn op_delete_volume_mount_point(
     mut st: Kernel32DState,
     name_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     let name = match dos_read_mount_path(name_va, wide) {
         .Ok(s) => move s
         .Err(e) => return fail_bool(e)
@@ -614,7 +614,7 @@ priv fn advance_mount_search(
     out_va: u64,
     cap: u32,
     wide: bool,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if obj.pos >= obj.items.len() {
         return .Err(win32_abi_core.ERROR_NO_MORE_FILES)
     }
@@ -632,7 +632,7 @@ priv fn op_find_first_volume_mount_point(
     out_va: u64,
     cap: u32,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     let vol = match read_guest_text_strict(vol_va, wide, 32768u64) {
         .Ok(s) => move s
         .Err(e) => return fail_invalid_handle(e)
@@ -666,7 +666,7 @@ priv fn op_find_next_volume_mount_point(
     out_va: u64,
     cap: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     let .Some(obj_id) = st.mount_handles.lookup(h) else {
         return fail_bool(win32_abi_core.ERROR_INVALID_HANDLE)
     }

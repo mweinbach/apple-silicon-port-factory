@@ -95,7 +95,7 @@ priv fn write_entry_chain(
     base: u64,
     start_idx: u64,
     items: [(u64, u64)],
-) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys } {
+) -> Result<(u64, u64), i32> needs { win32_rt_base.GuestIo } {
     if items.is_empty() { return .Ok((0u64, start_idx)) }
     let head = base + start_idx * HEAP_USAGE_ENTRY_SIZE
     let idx = start_idx
@@ -108,10 +108,10 @@ priv fn write_entry_chain(
         }
         let item = items[pos]
         let dst = base + idx * HEAP_USAGE_ENTRY_SIZE
-        if (try port_guest_mem.wr_u64(dst, next)).is_err()
-            || (try port_guest_mem.wr_u64(dst + 8u64, item.0)).is_err()
-            || (try port_guest_mem.wr_u64(dst + 16u64, item.1)).is_err()
-            || (try port_guest_mem.wr_u64(dst + 24u64, 0u64)).is_err()
+        if !win32_rt_base.wr_u64_io(dst, next)
+            || !win32_rt_base.wr_u64_io(dst + 8u64, item.0)
+            || !win32_rt_base.wr_u64_io(dst + 16u64, item.1)
+            || !win32_rt_base.wr_u64_io(dst + 24u64, 0u64)
         {
             return .Err(STATUS_NO_MEMORY)
         }
@@ -124,7 +124,7 @@ priv fn build_usage_entry_buffer(
     entries: [(u64, u64)],
     added: [(u64, u64)],
     removed: [(u64, u64)],
-) -> Result<(UsageBufferAlloc, u64, u64, u64), i32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> Result<(UsageBufferAlloc, u64, u64, u64), i32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     let .Ok(s1) = (try port_bytes.checked_add_u64(entries.len(), added.len())) else {
         return .Err(STATUS_NO_MEMORY)
     }
@@ -188,7 +188,7 @@ priv fn write_heap_usage_struct(
     r1: u64,
     r2: u64,
     r3: u64,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     let b = std.bytes.Bytes.with_capacity(HEAP_USAGE_SIZE)
     b.push_u32_le(HEAP_USAGE_SIZE.to_u32())
     b.push_u32_le(0u32)
@@ -253,7 +253,7 @@ pub fn op_heap_usage(
     b_first_call: i32,
     b_last_call: i32,
     usage_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     if usage_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     let cb = match guest_rd_u32(usage_va) {
         .Ok(v) => v

@@ -664,74 +664,87 @@ priv fn span_plausible(addr: u64, len: u64) -> bool {
     end <= GUEST_ADDR_MAX
 }
 
-priv fn guest_accessible(addr: u64, len: u64, write: bool) -> bool needs { Kernel32DHost } {
+priv fn guest_accessible(addr: u64, len: u64, write: bool) -> bool needs { Kernel32DHost, win32_rt_base.GuestIo } {
     if len > 0u64 && !span_plausible(addr, len) { return false }
     if Kernel32DHost.check_memory(addr, len, write) is .Some(ok) {
-        return ok
+        if !ok || len == 0u64 { return ok }
+    } else if len == 0u64 {
+        return true
     }
-    true
+    win32_rt_base.GuestIo.probe(addr, len, write)
 }
 
-priv fn guest_read_vec(addr: u64, len: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+priv fn guest_read_vec(addr: u64, len: u64) -> Result<Vec<u8>, u32> needs { Kernel32DHost, win32_rt_base.GuestIo } {
     if len == 0u64 { return .Ok([]) }
     if !guest_accessible(addr, len, false) { return .Err(win32_abi_core.ERROR_NOACCESS) }
-    let buf = Vec.zeroed_u8(len)
-    if (try port_guest_mem.read_into(addr, mut buf.view_of_mut())).is_err() {
-        return .Err(win32_abi_core.ERROR_NOACCESS)
+    match win32_rt_base.read_bytes_io(addr, len) {
+        .Some(buf) => .Ok(move buf)
+        .None => .Err(win32_abi_core.ERROR_NOACCESS)
     }
-    .Ok(move buf)
 }
 
-priv fn guest_write_slice(addr: u64, data: [u8]) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+priv fn guest_write_slice(addr: u64, data: [u8]) -> Result<(), u32> needs { Kernel32DHost, win32_rt_base.GuestIo } {
     if data.len() == 0u64 { return .Ok(()) }
     if !guest_accessible(addr, data.len(), true) { return .Err(win32_abi_core.ERROR_NOACCESS) }
-    if (try port_guest_mem.write_from(addr, data)).is_err() {
+    if !win32_rt_base.write_bytes_io(addr, data) {
         return .Err(win32_abi_core.ERROR_NOACCESS)
     }
     .Ok(())
 }
 
-priv fn guest_rd_u8(addr: u64) -> Result<u8, u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+priv fn guest_rd_u8(addr: u64) -> Result<u8, u32> needs { Kernel32DHost, win32_rt_base.GuestIo } {
     if !guest_accessible(addr, 1u64, false) { return .Err(win32_abi_core.ERROR_NOACCESS) }
-    .Ok(port_guest_mem.GuestMemSys.rd_u8(addr))
+    match win32_rt_base.rd_u8_io(addr) {
+        .Some(v) => .Ok(v)
+        .None => .Err(win32_abi_core.ERROR_NOACCESS)
+    }
 }
 
-priv fn guest_rd_u16(addr: u64) -> Result<u16, u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+priv fn guest_rd_u16(addr: u64) -> Result<u16, u32> needs { Kernel32DHost, win32_rt_base.GuestIo } {
     if !guest_accessible(addr, 2u64, false) { return .Err(win32_abi_core.ERROR_NOACCESS) }
-    .Ok(port_guest_mem.GuestMemSys.rd_u16(addr))
+    match win32_rt_base.rd_u16_io(addr) {
+        .Some(v) => .Ok(v)
+        .None => .Err(win32_abi_core.ERROR_NOACCESS)
+    }
 }
 
-priv fn guest_rd_u32(addr: u64) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+priv fn guest_rd_u32(addr: u64) -> Result<u32, u32> needs { Kernel32DHost, win32_rt_base.GuestIo } {
     if !guest_accessible(addr, 4u64, false) { return .Err(win32_abi_core.ERROR_NOACCESS) }
-    .Ok(port_guest_mem.GuestMemSys.rd_u32(addr))
+    match win32_rt_base.rd_u32_io(addr) {
+        .Some(v) => .Ok(v)
+        .None => .Err(win32_abi_core.ERROR_NOACCESS)
+    }
 }
 
-priv fn guest_rd_u64(addr: u64) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+priv fn guest_rd_u64(addr: u64) -> Result<u64, u32> needs { Kernel32DHost, win32_rt_base.GuestIo } {
     if !guest_accessible(addr, 8u64, false) { return .Err(win32_abi_core.ERROR_NOACCESS) }
-    .Ok(port_guest_mem.GuestMemSys.rd_u64(addr))
+    match win32_rt_base.rd_u64_io(addr) {
+        .Some(v) => .Ok(v)
+        .None => .Err(win32_abi_core.ERROR_NOACCESS)
+    }
 }
 
-priv fn guest_wr_u8(addr: u64, v: u8) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+priv fn guest_wr_u8(addr: u64, v: u8) -> Result<(), u32> needs { Kernel32DHost, win32_rt_base.GuestIo } {
     if !guest_accessible(addr, 1u64, true) { return .Err(win32_abi_core.ERROR_NOACCESS) }
-    port_guest_mem.GuestMemSys.wr_u8(addr, v)
+    if !win32_rt_base.wr_u8_io(addr, v) { return .Err(win32_abi_core.ERROR_NOACCESS) }
     .Ok(())
 }
 
-priv fn guest_wr_u16(addr: u64, v: u16) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+priv fn guest_wr_u16(addr: u64, v: u16) -> Result<(), u32> needs { Kernel32DHost, win32_rt_base.GuestIo } {
     if !guest_accessible(addr, 2u64, true) { return .Err(win32_abi_core.ERROR_NOACCESS) }
-    port_guest_mem.GuestMemSys.wr_u16(addr, v)
+    if !win32_rt_base.wr_u16_io(addr, v) { return .Err(win32_abi_core.ERROR_NOACCESS) }
     .Ok(())
 }
 
-priv fn guest_wr_u32(addr: u64, v: u32) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+priv fn guest_wr_u32(addr: u64, v: u32) -> Result<(), u32> needs { Kernel32DHost, win32_rt_base.GuestIo } {
     if !guest_accessible(addr, 4u64, true) { return .Err(win32_abi_core.ERROR_NOACCESS) }
-    port_guest_mem.GuestMemSys.wr_u32(addr, v)
+    if !win32_rt_base.wr_u32_io(addr, v) { return .Err(win32_abi_core.ERROR_NOACCESS) }
     .Ok(())
 }
 
-priv fn guest_wr_u64(addr: u64, v: u64) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+priv fn guest_wr_u64(addr: u64, v: u64) -> Result<(), u32> needs { Kernel32DHost, win32_rt_base.GuestIo } {
     if !guest_accessible(addr, 8u64, true) { return .Err(win32_abi_core.ERROR_NOACCESS) }
-    port_guest_mem.GuestMemSys.wr_u64(addr, v)
+    if !win32_rt_base.wr_u64_io(addr, v) { return .Err(win32_abi_core.ERROR_NOACCESS) }
     .Ok(())
 }
 
@@ -745,15 +758,14 @@ priv fn win64_arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestM
             let .Some(slot_off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
             let .Some(off) = checked_add64(WIN64_HOST_CALL_STACK_OFFSET, slot_off) else { return 0u64 }
             let .Some(addr) = checked_add64(a.rsp, off) else { return 0u64 }
-            match guest_rd_u64(addr) {
-                .Ok(v) => v
-                .Err(_) => 0u64
-            }
+            if !span_plausible(addr, 8u64) { return 0u64 }
+            if Kernel32DHost.check_memory(addr, 8u64, false) is .Some(false) { return 0u64 }
+            port_guest_mem.GuestMemSys.rd_u64(addr)
         }
     }
 }
 
-priv fn read_guest_wide_units(addr: u64, max_units: u64) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+priv fn read_guest_wide_units(addr: u64, max_units: u64) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if addr == 0u64 { return .Err(win32_abi_core.ERROR_INVALID_PARAMETER) }
     let out: Vec<u16> = []
     for i in 0u64..max_units {
@@ -771,7 +783,7 @@ priv fn read_guest_wide_units(addr: u64, max_units: u64) -> Result<Vec<u16>, u32
 
 /// Like `strings::read_wide_units_z`: reads up to `limit` code units (returns `[]` on NULL,
 /// stops at NUL or `limit` without failing on reaching `limit`).
-priv fn read_wide_units_capped(addr: u64, limit: u64) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+priv fn read_wide_units_capped(addr: u64, limit: u64) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if addr == 0u64 { return .Ok([]) }
     let out: Vec<u16> = []
     for i in 0u64..limit {
@@ -787,7 +799,7 @@ priv fn read_wide_units_capped(addr: u64, limit: u64) -> Result<Vec<u16>, u32> n
     .Ok(move out)
 }
 
-priv fn read_guest_ansi_bytes(addr: u64, max_bytes: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+priv fn read_guest_ansi_bytes(addr: u64, max_bytes: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if addr == 0u64 { return .Err(win32_abi_core.ERROR_INVALID_PARAMETER) }
     let out: Vec<u8> = []
     for i in 0u64..max_bytes {
@@ -802,7 +814,7 @@ priv fn read_guest_ansi_bytes(addr: u64, max_bytes: u64) -> Result<Vec<u8>, u32>
     .Err(win32_abi_core.ERROR_INVALID_PARAMETER)
 }
 
-priv fn read_ansi_bytes_capped(addr: u64, limit: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+priv fn read_ansi_bytes_capped(addr: u64, limit: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if addr == 0u64 { return .Ok([]) }
     let out: Vec<u8> = []
     for i in 0u64..limit {
@@ -838,7 +850,7 @@ priv fn u16_units_to_str_lossy(units: [u16]) -> str {
     (try win32_rt_base.utf16le_to_utf8_lossy(raw.view_of())).ok() ?? ""
 }
 
-priv fn read_guest_text_strict(addr: u64, wide: bool, limit: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+priv fn read_guest_text_strict(addr: u64, wide: bool, limit: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if wide {
         let units = match read_guest_wide_units(addr, limit) {
             .Ok(u) => move u
@@ -856,7 +868,7 @@ priv fn read_guest_text_strict(addr: u64, wide: bool, limit: u64) -> Result<str,
     .Ok(std.text.from_utf8_lossy(bytes.view_of()))
 }
 
-priv fn read_guest_ansi_lossy(addr: u64, limit: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+priv fn read_guest_ansi_lossy(addr: u64, limit: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     let bytes = match read_guest_ansi_bytes(addr, limit) {
         .Ok(b) => move b
         .Err(e) => return .Err(e)
@@ -864,7 +876,7 @@ priv fn read_guest_ansi_lossy(addr: u64, limit: u64) -> Result<str, u32> needs {
     .Ok(std.text.from_utf8_lossy(bytes.view_of()))
 }
 
-priv fn sec_attr_inherit(sec_va: u64) -> Result<bool, u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+priv fn sec_attr_inherit(sec_va: u64) -> Result<bool, u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if sec_va == 0u64 { return .Ok(false) }
     match guest_rd_u32(sec_va + 16u64) {
         .Ok(v) => .Ok(v != 0u32)

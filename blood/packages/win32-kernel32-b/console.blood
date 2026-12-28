@@ -29,7 +29,7 @@ pub fn set_std_handle_ex(
     which: u32,
     handle: u64,
     previous_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost, win32_rt_base.GuestIo } {
     if which != STD_INPUT_HANDLE && which != STD_OUTPUT_HANDLE && which != STD_ERROR_HANDLE {
         return fail_bool(ERROR_INVALID_HANDLE)
     }
@@ -38,8 +38,8 @@ pub fn set_std_handle_ex(
     }
     match (try Kernel32BHost.set_std_handle(which, handle)) {
         .Ok(prev) => {
-            if previous_va != 0u64 {
-                port_guest_mem.GuestMemSys.wr_u64(previous_va, prev)
+            if previous_va != 0u64 && !win32_rt_base.wr_u64_io(previous_va, prev) {
+                return fail_bool(ERROR_NOACCESS)
             }
             WIN32_TRUE
         }
@@ -51,7 +51,7 @@ pub fn set_std_handle_ex(
 pub fn get_number_of_console_input_events(
     handle: u64,
     count_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost, win32_rt_base.GuestIo } {
     if count_va == 0u64 {
         return fail_bool(ERROR_INVALID_PARAMETER)
     }
@@ -60,7 +60,9 @@ pub fn get_number_of_console_input_events(
     }
     match (try Kernel32BHost.console_input_count(handle)) {
         .Ok(n) => {
-            port_guest_mem.GuestMemSys.wr_u32(count_va, n)
+            if !win32_rt_base.wr_u32_io(count_va, n) {
+                return fail_bool(ERROR_NOACCESS)
+            }
             WIN32_TRUE
         }
         .Err(e) => fail_bool(e.code)
@@ -132,7 +134,7 @@ priv fn u16_to_i16(v: u16) -> i16 {
 priv fn check_struct_cb_size(
     addr: u64,
     expected: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32BHost, win32_rt_base.GuestIo } {
     if addr == 0u64 {
         return ERROR_INVALID_PARAMETER
     }
@@ -148,7 +150,7 @@ priv fn check_struct_cb_size(
 pub fn get_console_screen_buffer_info_ex(
     handle: u64,
     dst_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost, win32_rt_base.GuestIo } {
     let ec = check_struct_cb_size(dst_va, CONSOLE_BUFFER_INFO_EX_SIZE)
     if ec != ERROR_SUCCESS {
         return fail_bool(ec)
@@ -160,27 +162,31 @@ pub fn get_console_screen_buffer_info_ex(
     if !guest_accessible(dst_va, 96u64, true) {
         return fail_bool(ERROR_NOACCESS)
     }
-    port_guest_mem.GuestMemSys.wr_u32(dst_va + 0u64, CONSOLE_BUFFER_INFO_EX_SIZE)
-    port_guest_mem.GuestMemSys.wr_u16(dst_va + 4u64, i16_to_u16(info.width))
-    port_guest_mem.GuestMemSys.wr_u16(dst_va + 6u64, i16_to_u16(info.height))
     let clamped_x = if info.width > 0i16 && info.cursor_x >= info.width {
         info.width - 1i16
     } else {
         info.cursor_x
     }
-    port_guest_mem.GuestMemSys.wr_u16(dst_va + 8u64, i16_to_u16(clamped_x))
-    port_guest_mem.GuestMemSys.wr_u16(dst_va + 10u64, i16_to_u16(info.cursor_y))
-    port_guest_mem.GuestMemSys.wr_u16(dst_va + 12u64, info.attributes)
-    port_guest_mem.GuestMemSys.wr_u16(dst_va + 14u64, i16_to_u16(info.win_left))
-    port_guest_mem.GuestMemSys.wr_u16(dst_va + 16u64, i16_to_u16(info.win_top))
-    port_guest_mem.GuestMemSys.wr_u16(dst_va + 18u64, i16_to_u16(info.win_right))
-    port_guest_mem.GuestMemSys.wr_u16(dst_va + 20u64, i16_to_u16(info.win_bottom))
-    port_guest_mem.GuestMemSys.wr_u16(dst_va + 22u64, i16_to_u16(info.max_width))
-    port_guest_mem.GuestMemSys.wr_u16(dst_va + 24u64, i16_to_u16(info.max_height))
-    port_guest_mem.GuestMemSys.wr_u16(dst_va + 26u64, info.popup_attributes)
-    port_guest_mem.GuestMemSys.wr_u32(dst_va + 28u64, 0u32) // bFullscreenSupported = FALSE
+    let out = std.bytes.Bytes.with_capacity(96u64)
+    out.push_u32_le(CONSOLE_BUFFER_INFO_EX_SIZE)
+    out.push_u16_le(i16_to_u16(info.width))
+    out.push_u16_le(i16_to_u16(info.height))
+    out.push_u16_le(i16_to_u16(clamped_x))
+    out.push_u16_le(i16_to_u16(info.cursor_y))
+    out.push_u16_le(info.attributes)
+    out.push_u16_le(i16_to_u16(info.win_left))
+    out.push_u16_le(i16_to_u16(info.win_top))
+    out.push_u16_le(i16_to_u16(info.win_right))
+    out.push_u16_le(i16_to_u16(info.win_bottom))
+    out.push_u16_le(i16_to_u16(info.max_width))
+    out.push_u16_le(i16_to_u16(info.max_height))
+    out.push_u16_le(info.popup_attributes)
+    out.push_u32_le(0u32) // bFullscreenSupported = FALSE
     for i in 0u64..16u64 {
-        port_guest_mem.GuestMemSys.wr_u32(dst_va + 32u64 + (i * 4u64), info.colors[i])
+        out.push_u32_le(info.colors[i])
+    }
+    if !win32_rt_base.write_bytes_io(dst_va, out.view_of()) {
+        return fail_bool(ERROR_NOACCESS)
     }
     WIN32_TRUE
 }
@@ -189,7 +195,7 @@ pub fn get_console_screen_buffer_info_ex(
 pub fn set_console_screen_buffer_info_ex(
     handle: u64,
     src_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost, win32_rt_base.GuestIo } {
     let ec = check_struct_cb_size(src_va, CONSOLE_BUFFER_INFO_EX_SIZE)
     if ec != ERROR_SUCCESS {
         return fail_bool(ec)
@@ -197,22 +203,26 @@ pub fn set_console_screen_buffer_info_ex(
     if !guest_accessible(src_va, 96u64, false) {
         return fail_bool(ERROR_NOACCESS)
     }
-    let w = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(src_va + 4u64))
-    let h = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(src_va + 6u64))
-    let x = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(src_va + 8u64))
-    let y = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(src_va + 10u64))
-    let attr = port_guest_mem.GuestMemSys.rd_u16(src_va + 12u64)
-    let left = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(src_va + 14u64))
-    let top = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(src_va + 16u64))
-    let right = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(src_va + 18u64))
-    let bottom = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(src_va + 20u64))
-    let max_w = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(src_va + 22u64))
-    let max_h = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(src_va + 24u64))
-    let popup = port_guest_mem.GuestMemSys.rd_u16(src_va + 26u64)
-    let fullscreen = port_guest_mem.GuestMemSys.rd_u32(src_va + 28u64).cast_signed()
+    let .Some(raw) = win32_rt_base.read_bytes_io(src_va, 96u64) else {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    let sl = raw.view_of()
+    let w = u16_to_i16(std.bytes.load_u16_le(sl, 4u64))
+    let h = u16_to_i16(std.bytes.load_u16_le(sl, 6u64))
+    let x = u16_to_i16(std.bytes.load_u16_le(sl, 8u64))
+    let y = u16_to_i16(std.bytes.load_u16_le(sl, 10u64))
+    let attr = std.bytes.load_u16_le(sl, 12u64)
+    let left = u16_to_i16(std.bytes.load_u16_le(sl, 14u64))
+    let top = u16_to_i16(std.bytes.load_u16_le(sl, 16u64))
+    let right = u16_to_i16(std.bytes.load_u16_le(sl, 18u64))
+    let bottom = u16_to_i16(std.bytes.load_u16_le(sl, 20u64))
+    let max_w = u16_to_i16(std.bytes.load_u16_le(sl, 22u64))
+    let max_h = u16_to_i16(std.bytes.load_u16_le(sl, 24u64))
+    let popup = std.bytes.load_u16_le(sl, 26u64)
+    let fullscreen = std.bytes.load_u32_le(sl, 28u64).cast_signed()
     let colors: [u32; 16] = [0u32; 16]
     for i in 0u64..16u64 {
-        colors[i] = port_guest_mem.GuestMemSys.rd_u32(src_va + 32u64 + (i * 4u64))
+        colors[i] = std.bytes.load_u32_le(sl, 32u64 + (i * 4u64))
     }
     if fullscreen != 0i32 {
         return fail_bool(ERROR_NOT_SUPPORTED)
@@ -269,7 +279,7 @@ pub fn set_current_console_font_ex(
     handle: u64,
     _max_window: i32,
     src_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost, win32_rt_base.GuestIo } {
     if !Kernel32BHost.console_is_handle(handle) {
         return fail_bool(ERROR_INVALID_HANDLE)
     }
@@ -280,14 +290,18 @@ pub fn set_current_console_font_ex(
     if !guest_accessible(src_va, 84u64, false) {
         return fail_bool(ERROR_NOACCESS)
     }
-    let font_index = port_guest_mem.GuestMemSys.rd_u32(src_va + 4u64)
-    let font_x = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(src_va + 8u64))
-    let font_y = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(src_va + 10u64))
-    let font_family = port_guest_mem.GuestMemSys.rd_u32(src_va + 12u64)
-    let font_weight = port_guest_mem.GuestMemSys.rd_u32(src_va + 16u64)
+    let .Some(raw) = win32_rt_base.read_bytes_io(src_va, 84u64) else {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    let sl = raw.view_of()
+    let font_index = std.bytes.load_u32_le(sl, 4u64)
+    let font_x = u16_to_i16(std.bytes.load_u16_le(sl, 8u64))
+    let font_y = u16_to_i16(std.bytes.load_u16_le(sl, 10u64))
+    let font_family = std.bytes.load_u32_le(sl, 12u64)
+    let font_weight = std.bytes.load_u32_le(sl, 16u64)
     let face: [u16; 32] = [0u16; 32]
     for i in 0u64..32u64 {
-        face[i] = port_guest_mem.GuestMemSys.rd_u16(src_va + 20u64 + (i * 2u64))
+        face[i] = std.bytes.load_u16_le(sl, 20u64 + (i * 2u64))
     }
     let info = ConsoleFontInfo {
         font_index
@@ -306,7 +320,7 @@ pub fn set_current_console_font_ex(
 /// `kernel32!SetConsoleTitleW` (`file.rs:969`, `console.rs:386`).
 pub fn set_console_title_w(
     title_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost, win32_rt_base.GuestIo } {
     let units = match (try read_guest_wide_units(title_va, MAX_CONSOLE_TITLE_UNITS)) {
         .Ok(u) => move u
         .Err(e) => { return fail_bool(e.code) }

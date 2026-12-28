@@ -24,7 +24,7 @@ priv fn op_priv_copy_file_ex_w(
     data_va: u64,
     cancel_va: u64,
     copy_flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if (copy_flags & ((PUBLIC_COPY_FLAGS | UNSUPPORTED_BASEP_COPY_FLAGS) ^ std.u32.MAX)) != 0u32 {
         return fail_bool(win32_abi_core.ERROR_INVALID_PARAMETER)
     }
@@ -76,7 +76,7 @@ priv fn check_dos83_units(
     oem_cap: u32,
     spaces_va: u64,
     legal_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     // Match `RtlInitUnicodeString` / `RtlUpcaseUnicodeStringToCountedOemString` / `RtlIsNameLegalDOS8Dot3`.
     let oem_res: Option<Vec<u8>> = match Kernel32DHost.upcase_wide_to_oem(units) {
         .Some(b) => .Some(move b)
@@ -154,7 +154,7 @@ priv fn op_check_name_legal_dos83_w(
     cap: u32,
     spaces_va: u64,
     legal_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 || legal_va == 0u64 { return win32_abi_core.FALSE }
     let units = match read_guest_wide_units(name_va, 32768u64) {
         .Ok(u) => move u
@@ -169,7 +169,7 @@ priv fn op_check_name_legal_dos83_a(
     cap: u32,
     spaces_va: u64,
     legal_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 || legal_va == 0u64 { return win32_abi_core.FALSE }
     let raw = match read_guest_ansi_bytes(name_va, 32768u64) {
         .Ok(b) => move b
@@ -184,7 +184,7 @@ priv fn op_create_hard_link_a(
     new_va: u64,
     existing_va: u64,
     sec_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if new_va == 0u64 || existing_va == 0u64 {
         return fail_bool(win32_abi_core.ERROR_INVALID_PARAMETER)
     }
@@ -206,7 +206,7 @@ priv fn op_create_symbolic_link_a(
     link_va: u64,
     target_va: u64,
     flags: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if link_va == 0u64 || target_va == 0u64 {
         set_last_err(win32_abi_core.ERROR_INVALID_PARAMETER)
         return 0u64
@@ -280,7 +280,7 @@ priv fn op_get_compressed_file_size(
     name_va: u64,
     high_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     let name_opt: Option<str> = if name_va == 0u64 {
         .None
     } else if wide {
@@ -364,7 +364,7 @@ priv fn op_find_first_stream_w(
     level: u32,
     data_va: u64,
     flags: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 || data_va == 0u64 || level != 0u32 || flags != 0u32 {
         return fail_invalid_handle(win32_abi_core.ERROR_INVALID_PARAMETER)
     }
@@ -419,7 +419,7 @@ priv fn op_open_file_by_id(
     share: u32,
     sec_va: u64,
     flags: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if desc_va == 0u64 || (flags & FILE_FLAG_DELETE_ON_CLOSE) != 0u32 {
         return fail_invalid_handle(win32_abi_core.ERROR_INVALID_PARAMETER)
     }
@@ -493,7 +493,7 @@ priv fn advance_link_search(
     mut obj: StringSearch,
     len_va: u64,
     out_va: u64,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if len_va == 0u64 { return .Err(win32_abi_core.ERROR_INVALID_PARAMETER) }
     if obj.pos >= obj.items.len() { return .Err(win32_abi_core.ERROR_HANDLE_EOF) }
     let name = obj.items[obj.pos].clone()
@@ -519,7 +519,7 @@ priv fn op_find_first_file_name_w(
     flags: u32,
     len_va: u64,
     out_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if flags != 0u32 || len_va == 0u64 || name_va == 0u64 {
         return fail_invalid_handle(win32_abi_core.ERROR_INVALID_PARAMETER)
     }
@@ -556,7 +556,7 @@ priv fn op_find_next_file_name_w(
     h: u64,
     len_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     let .Some(obj_id) = st.link_handles.lookup(h) else {
         return fail_bool(win32_abi_core.ERROR_INVALID_HANDLE)
     }

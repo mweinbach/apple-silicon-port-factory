@@ -223,7 +223,7 @@ pub fn console_input_count(
     mut state: Kernel32EState,
     handle: u64,
     count_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if count_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     if resolve_input_handle(state, handle, CONSOLE_READ) is .Err(e) { return fail_bool(e) }
     poll_host_input_into_queue(mut state)
@@ -254,7 +254,7 @@ pub fn k32_flush_console_input_buffer(
 priv fn read_guest_records(
     src_va: u64,
     n: u64,
-) -> Result<Vec<InputRecord>, u32> needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> Result<Vec<InputRecord>, u32> needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     let raw = match read_guest_bytes(src_va, n * RECORD_BYTES) {
         .Ok(b) => move b
         .Err(e) => { return .Err(e) }
@@ -274,7 +274,7 @@ priv fn read_guest_records(
 priv fn write_guest_records(
     dst_va: u64,
     recs: [InputRecord],
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if recs.len() == 0u64 { return .Ok(()) }
     let out: Vec<u8> = Vec.with_capacity(recs.len() * RECORD_BYTES)
     for i in 0u64..recs.len() {
@@ -319,7 +319,7 @@ priv fn write_input_impl(
     written_va: u64,
     ansi: bool,
     prepend: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if written_va == 0u64 || (length != 0u32 && src_va == 0u64) {
         return fail_bool(ERROR_INVALID_ACCESS)
     }
@@ -416,7 +416,7 @@ priv fn read_input_impl(
     count_va: u64,
     flags: u16,
     ansi: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if count_va == 0u64 || (length != 0u32 && dst_va == 0u64) {
         return fail_bool(ERROR_INVALID_ACCESS)
     }
@@ -485,34 +485,34 @@ priv fn read_input_impl(
     WIN32_TRUE
 }
 
-pub fn k32_write_console_input_w(mut st: Kernel32EState, h: u64, src: u64, len: u32, cnt: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_write_console_input_w(mut st: Kernel32EState, h: u64, src: u64, len: u32, cnt: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     write_input_impl(mut st, h, src, len, cnt, false, false)
 }
-pub fn k32_write_console_input_a(mut st: Kernel32EState, h: u64, src: u64, len: u32, cnt: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_write_console_input_a(mut st: Kernel32EState, h: u64, src: u64, len: u32, cnt: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     write_input_impl(mut st, h, src, len, cnt, true, false)
 }
-pub fn k32_write_console_input_vdm_w(mut st: Kernel32EState, h: u64, src: u64, len: u32, cnt: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_write_console_input_vdm_w(mut st: Kernel32EState, h: u64, src: u64, len: u32, cnt: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     write_input_impl(mut st, h, src, len, cnt, false, true)
 }
-pub fn k32_write_console_input_vdm_a(mut st: Kernel32EState, h: u64, src: u64, len: u32, cnt: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_write_console_input_vdm_a(mut st: Kernel32EState, h: u64, src: u64, len: u32, cnt: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     write_input_impl(mut st, h, src, len, cnt, true, true)
 }
-pub fn k32_read_console_input_ex_w(mut st: Kernel32EState, h: u64, dst: u64, len: u32, cnt: u64, flags: u16) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_read_console_input_ex_w(mut st: Kernel32EState, h: u64, dst: u64, len: u32, cnt: u64, flags: u16) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     read_input_impl(mut st, h, dst, len, cnt, flags, false)
 }
-pub fn k32_read_console_input_ex_a(mut st: Kernel32EState, h: u64, dst: u64, len: u32, cnt: u64, flags: u16) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_read_console_input_ex_a(mut st: Kernel32EState, h: u64, dst: u64, len: u32, cnt: u64, flags: u16) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     read_input_impl(mut st, h, dst, len, cnt, flags, true)
 }
-pub fn k32_read_console_input_w(mut st: Kernel32EState, h: u64, dst: u64, len: u32, cnt: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_read_console_input_w(mut st: Kernel32EState, h: u64, dst: u64, len: u32, cnt: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     read_input_impl(mut st, h, dst, len, cnt, 0u16, false)
 }
-pub fn k32_read_console_input_a(mut st: Kernel32EState, h: u64, dst: u64, len: u32, cnt: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_read_console_input_a(mut st: Kernel32EState, h: u64, dst: u64, len: u32, cnt: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     read_input_impl(mut st, h, dst, len, cnt, 0u16, true)
 }
-pub fn k32_peek_console_input_w(mut st: Kernel32EState, h: u64, dst: u64, len: u32, cnt: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_peek_console_input_w(mut st: Kernel32EState, h: u64, dst: u64, len: u32, cnt: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     read_input_impl(mut st, h, dst, len, cnt, CONSOLE_READ_NOREMOVE | CONSOLE_READ_NOWAIT, false)
 }
-pub fn k32_peek_console_input_a(mut st: Kernel32EState, h: u64, dst: u64, len: u32, cnt: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_peek_console_input_a(mut st: Kernel32EState, h: u64, dst: u64, len: u32, cnt: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     read_input_impl(mut st, h, dst, len, cnt, CONSOLE_READ_NOREMOVE | CONSOLE_READ_NOWAIT, true)
 }
 
@@ -603,7 +603,7 @@ pub fn k32_conio_key_op(
     handle: u64,
     op: u32,
     out_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     let .Ok((cp, _)) = resolve_input_handle(state, handle, CONSOLE_READ) else { return 0u64 }
     if state.console_input.closed { return 0u64 }
     if op == 0u32 {
@@ -617,18 +617,19 @@ pub fn k32_conio_key_op(
     let uchar = rec.words[7]
     if uchar == 0u16 {
         let (pfx, code) = conio_ext_pair(rec.words[6], rec_flags(rec))
-        if op == 1u32 {
-            port_guest_mem.GuestMemSys.wr_u8(out_va, pfx)
-            port_guest_mem.GuestMemSys.wr_u8(out_va + 1u64, code)
+        let ok = if op == 1u32 {
+            let pair: [u8; 2] = [pfx, code]
+            win32_rt_base.write_bytes_io(out_va, pair)
         } else {
-            port_guest_mem.GuestMemSys.wr_u16(out_va, pfx.to_u16())
-            port_guest_mem.GuestMemSys.wr_u16(out_va + 2u64, code.to_u16())
+            let b = std.bytes.Bytes.with_capacity(4u64)
+            b.push_u16_le(pfx.to_u16())
+            b.push_u16_le(code.to_u16())
+            win32_rt_base.write_bytes_io(out_va, b.view_of())
         }
-        return 2u64
+        return if ok { 2u64 } else { 0u64 }
     }
     if op == 2u32 {
-        port_guest_mem.GuestMemSys.wr_u16(out_va, uchar)
-        return 1u64
+        return if win32_rt_base.wr_u16_io(out_va, uchar) { 1u64 } else { 0u64 }
     }
     let units: Vec<u16> = Vec.with_capacity(2u64)
     units.push(uchar)
@@ -650,37 +651,35 @@ pub fn k32_conio_key_op(
         } else {
             units[0].to_u32()
         }
+        let b = std.bytes.Bytes.with_capacity(4u64)
         if cp_val < 0x80u32 {
-            port_guest_mem.GuestMemSys.wr_u8(out_va, cp_val.to_u8())
-            return 1u64
+            b.push_byte(cp_val.to_u8())
         } else if cp_val < 0x800u32 {
-            port_guest_mem.GuestMemSys.wr_u8(out_va, (0xC0u32 | (cp_val >> 6u32)).to_u8())
-            port_guest_mem.GuestMemSys.wr_u8(out_va + 1u64, (0x80u32 | (cp_val & 0x3Fu32)).to_u8())
-            return 2u64
+            b.push_byte((0xC0u32 | (cp_val >> 6u32)).to_u8())
+            b.push_byte((0x80u32 | (cp_val & 0x3Fu32)).to_u8())
         } else if cp_val < 0x1_0000u32 {
-            port_guest_mem.GuestMemSys.wr_u8(out_va, (0xE0u32 | (cp_val >> 12u32)).to_u8())
-            port_guest_mem.GuestMemSys.wr_u8(out_va + 1u64, (0x80u32 | ((cp_val >> 6u32) & 0x3Fu32)).to_u8())
-            port_guest_mem.GuestMemSys.wr_u8(out_va + 2u64, (0x80u32 | (cp_val & 0x3Fu32)).to_u8())
-            return 3u64
+            b.push_byte((0xE0u32 | (cp_val >> 12u32)).to_u8())
+            b.push_byte((0x80u32 | ((cp_val >> 6u32) & 0x3Fu32)).to_u8())
+            b.push_byte((0x80u32 | (cp_val & 0x3Fu32)).to_u8())
         } else {
-            port_guest_mem.GuestMemSys.wr_u8(out_va, (0xF0u32 | (cp_val >> 18u32)).to_u8())
-            port_guest_mem.GuestMemSys.wr_u8(out_va + 1u64, (0x80u32 | ((cp_val >> 12u32) & 0x3Fu32)).to_u8())
-            port_guest_mem.GuestMemSys.wr_u8(out_va + 2u64, (0x80u32 | ((cp_val >> 6u32) & 0x3Fu32)).to_u8())
-            port_guest_mem.GuestMemSys.wr_u8(out_va + 3u64, (0x80u32 | (cp_val & 0x3Fu32)).to_u8())
-            return 4u64
+            b.push_byte((0xF0u32 | (cp_val >> 18u32)).to_u8())
+            b.push_byte((0x80u32 | ((cp_val >> 12u32) & 0x3Fu32)).to_u8())
+            b.push_byte((0x80u32 | ((cp_val >> 6u32) & 0x3Fu32)).to_u8())
+            b.push_byte((0x80u32 | (cp_val & 0x3Fu32)).to_u8())
         }
+        return if win32_rt_base.write_bytes_io(out_va, b.view_of()) { b.len() } else { 0u64 }
     }
     match Kernel32EHost.encode_cp(cp, units.view_of()) {
         .Ok(enc) => {
             let cnt = min_u64(enc.bytes.len(), 8u64)
-            for k in 0u64..cnt {
-                port_guest_mem.GuestMemSys.wr_u8(out_va + k, enc.bytes[k])
+            if cnt > 0u64 && !win32_rt_base.write_bytes_io(out_va, enc.bytes.view_of()[0u64..cnt]) {
+                return 0u64
             }
             cnt
         }
         .Err(_) => {
-            port_guest_mem.GuestMemSys.wr_u8(out_va, if uchar < 0x80u16 { uchar.to_u8() } else { 0x3Fu8 })
-            1u64
+            let fb: u8 = if uchar < 0x80u16 { uchar.to_u8() } else { 0x3Fu8 }
+            if win32_rt_base.wr_u8_io(out_va, fb) { 1u64 } else { 0u64 }
         }
     }
 }
@@ -731,7 +730,7 @@ priv fn command_history_impl(
     has_out: bool,
     dst_va: u64,
     capacity: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if !state.console_attached { return fail_u32(ERROR_INVALID_HANDLE) }
     let cp = state.console_in_cp
     let exe_raw = match read_console_text(exe_va, wide, cp) {
@@ -760,7 +759,7 @@ priv fn history_limit_impl(
     wide: bool,
     has_limit: bool,
     limit: u32,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if !state.console_attached { return .Err(ERROR_INVALID_HANDLE) }
     let cp = state.console_in_cp
     let exe_raw = match read_console_text(exe_va, wide, cp) {
@@ -789,25 +788,25 @@ priv fn history_limit_impl(
     .Ok(())
 }
 
-pub fn k32_get_console_command_history_length_a(st: Kernel32EState, exe: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_get_console_command_history_length_a(st: Kernel32EState, exe: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     command_history_impl(st, exe, false, false, 0u64, 0u32)
 }
-pub fn k32_get_console_command_history_length_w(st: Kernel32EState, exe: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_get_console_command_history_length_w(st: Kernel32EState, exe: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     command_history_impl(st, exe, true, false, 0u64, 0u32)
 }
-pub fn k32_get_console_command_history_a(st: Kernel32EState, dst: u64, bytes: u32, exe: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_get_console_command_history_a(st: Kernel32EState, dst: u64, bytes: u32, exe: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     command_history_impl(st, exe, false, true, dst, bytes)
 }
-pub fn k32_get_console_command_history_w(st: Kernel32EState, dst: u64, bytes: u32, exe: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_get_console_command_history_w(st: Kernel32EState, dst: u64, bytes: u32, exe: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     command_history_impl(st, exe, true, true, dst, bytes)
 }
-pub fn k32_set_console_number_of_commands_a(mut st: Kernel32EState, limit: u32, exe: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_set_console_number_of_commands_a(mut st: Kernel32EState, limit: u32, exe: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     match history_limit_impl(mut st, exe, false, true, limit) {
         .Ok(_) => WIN32_TRUE
         .Err(e) => fail_bool(e)
     }
 }
-pub fn k32_set_console_number_of_commands_w(mut st: Kernel32EState, limit: u32, exe: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_set_console_number_of_commands_w(mut st: Kernel32EState, limit: u32, exe: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     match history_limit_impl(mut st, exe, true, true, limit) {
         .Ok(_) => WIN32_TRUE
         .Err(e) => fail_bool(e)
@@ -824,9 +823,9 @@ pub fn k32_set_console_command_history_mode(mut st: Kernel32EState, mode: u32) -
     }
     WIN32_TRUE
 }
-pub fn k32_expunge_console_command_history_a(mut st: Kernel32EState, exe: u64) needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_expunge_console_command_history_a(mut st: Kernel32EState, exe: u64) needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if history_limit_impl(mut st, exe, false, false, 0u32) is .Err(e) { set_last_error(e) }
 }
-pub fn k32_expunge_console_command_history_w(mut st: Kernel32EState, exe: u64) needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_expunge_console_command_history_w(mut st: Kernel32EState, exe: u64) needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if history_limit_impl(mut st, exe, true, false, 0u32) is .Err(e) { set_last_error(e) }
 }

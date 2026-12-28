@@ -229,7 +229,7 @@ priv fn ctype_extended(c: u16, kind: u32, info: IcuCharInfo) -> u16 needs { Kern
     ty | bits
 }
 
-priv fn get_string_type_units(info: u32, units: [u16], out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+priv fn get_string_type_units(info: u32, units: [u16], out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost, win32_rt_base.GuestIo } {
     if !Kernel32CHost.icu_available() { return fail_bool(ERROR_NOT_SUPPORTED) }
     if info == 1u32 {
         for i in 0u64..units.len() {
@@ -245,7 +245,7 @@ priv fn get_string_type_units(info: u32, units: [u16], out_va: u64) -> i32 needs
     WIN32_TRUE
 }
 
-pub fn get_string_type_ex_w(_lcid: u32, info: u32, src_va: u64, n: i32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+pub fn get_string_type_ex_w(_lcid: u32, info: u32, src_va: u64, n: i32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost, win32_rt_base.GuestIo } {
     if src_va == 0u64 || out_va == 0u64 || n < -1i32 || !(info == 1u32 || info == 2u32 || info == 4u32) {
         return fail_bool(ERROR_INVALID_PARAMETER)
     }
@@ -254,7 +254,7 @@ pub fn get_string_type_ex_w(_lcid: u32, info: u32, src_va: u64, n: i32, out_va: 
     get_string_type_units(info, units.view_of(), out_va)
 }
 
-pub fn get_string_type_ex_a(mut state: Kernel32CState, lcid: u32, info: u32, src_va: u64, n: i32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+pub fn get_string_type_ex_a(mut state: Kernel32CState, lcid: u32, info: u32, src_va: u64, n: i32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost, win32_rt_base.GuestIo } {
     if src_va == 0u64 || out_va == 0u64 || n < -1i32 || !(info == 1u32 || info == 2u32 || info == 4u32) {
         return fail_bool(ERROR_INVALID_PARAMETER)
     }
@@ -409,7 +409,7 @@ priv fn fold_normalized(
     mut state: Kernel32CState,
     form: i32,
     src: [u16],
-) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, Kernel32CHost, win32_rt_base.GuestIo } {
     if src.len() > 0x7FFF_FFFFu64 { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
     let len_i = src.len().to_u32().cast_signed()
     let saved = get_last_error()
@@ -452,7 +452,7 @@ priv fn fold_transform(
     flags: u32,
     src: [u16],
     cap: u64,
-) -> Result<(Vec<u16>, u64), u32> needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+) -> Result<(Vec<u16>, u64), u32> needs { port_guest_mem.GuestMemSys, Kernel32CHost, win32_rt_base.GuestIo } {
     let input = if (flags & FOLD_DIGITS_FLAG) != 0u32 { fold_digits_vec(src) } else { clone_u16s(src) }
     if (flags & FOLD_EXPAND_LIGATURES) != 0u32 {
         let out: Vec<u16> = Vec.with_capacity(input.len())
@@ -500,7 +500,7 @@ pub fn fold_string_w(
     n: i32,
     dst_va: u64,
     cap: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost, win32_rt_base.GuestIo } {
     if src_va == 0u64 || src_va == dst_va || n == 0i32 || n < -1i32 || cap < 0i32 || (cap > 0i32 && dst_va == 0u64) {
         return fail_i32(ERROR_INVALID_PARAMETER)
     }
@@ -527,7 +527,7 @@ pub fn fold_string_a(
     n: i32,
     dst_va: u64,
     cap: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost, win32_rt_base.GuestIo } {
     if src_va == 0u64 || src_va == dst_va || n == 0i32 || n < -1i32 || cap < 0i32 || (cap > 0i32 && dst_va == 0u64) {
         return fail_i32(ERROR_INVALID_PARAMETER)
     }

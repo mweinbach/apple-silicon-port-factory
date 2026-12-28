@@ -154,7 +154,7 @@ priv fn appcompat_insert_entry(
 //   [16..24] HANDLE ImageHandle
 priv fn read_lookup_request(
     service_data: u64,
-) -> Result<(NormalizedAppPath, u64), i32> needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+) -> Result<(NormalizedAppPath, u64), i32> needs { port_guest_mem.GuestMemSys, Kernel32CHost, win32_rt_base.GuestIo } {
     if service_data == 0u64 {
         return .Err(STATUS_INVALID_PARAMETER)
     }
@@ -388,7 +388,7 @@ pub fn nt_apphelp_cache_control(
     mut state: Kernel32CState,
     service: u32,
     service_data: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost, win32_rt_base.GuestIo } {
     match service {
         APPHELP_CACHE_SERVICE_LOOKUP => match read_lookup_request(service_data) {
             .Ok((path, handle)) => appcompat_cache_lookup(mut state, path.key, handle)
@@ -433,7 +433,7 @@ priv fn entry_has_nonempty_compat_layer(units: [u16]) -> bool {
 
 priv fn env_has_compat_layer(
     env: u64,
-) -> Result<bool, u32> needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+) -> Result<bool, u32> needs { port_guest_mem.GuestMemSys, Kernel32CHost, win32_rt_base.GuestIo } {
     if env == 0u64 {
         return .Ok(false)
     }
@@ -484,7 +484,7 @@ priv fn has_perm_compat_layer(path: NormalizedAppPath) -> bool needs { Kernel32C
     false
 }
 
-priv fn write_reason_opt(reason: u64, val: u32) needs { port_guest_mem.GuestMemSys } {
+priv fn write_reason_opt(reason: u64, val: u32) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if reason != 0u64 {
         let _ = guest_write_u32(reason, val)
     }
@@ -496,7 +496,7 @@ pub fn base_check_appcompat_cache(
     file_handle: u64,
     environment: u64,
     reason: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost, win32_rt_base.GuestIo } {
     if reason != 0u64 && !guest_accessible(reason, 4u64, true) {
         return fail_bool(ERROR_NOACCESS)
     }
@@ -561,7 +561,7 @@ pub fn base_update_appcompat_cache(
     path_name: u64,
     file_handle: u64,
     remove: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost, win32_rt_base.GuestIo } {
     if remove == WIN32_FALSE {
         return WIN32_FALSE
     }
@@ -601,7 +601,7 @@ pub fn base_update_appcompat_cache(
 pub fn set_vdm_current_directories(
     cch: u32,
     lpszz: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost, win32_rt_base.GuestIo } {
     if Kernel32CHost.console_vdm_dirs_get().is_none() {
         return fail_bool(ERROR_INVALID_PARAMETER)
     }
@@ -628,7 +628,7 @@ pub fn set_vdm_current_directories(
 pub fn get_vdm_current_directories(
     cch: u32,
     lpszz: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32CHost, win32_rt_base.GuestIo } {
     let .Some(snapshot) = Kernel32CHost.console_vdm_dirs_get() else {
         set_last_error(ERROR_INVALID_PARAMETER)
         return 0u32
@@ -727,7 +727,7 @@ priv fn vb_round_up_page(size: u64) -> Option<u64> {
 
 priv fn vb_read(
     buffer: u64,
-) -> Option<VirtualBufferDesc> needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+) -> Option<VirtualBufferDesc> needs { port_guest_mem.GuestMemSys, Kernel32CHost, win32_rt_base.GuestIo } {
     if buffer == 0u64 || !guest_accessible(buffer, VB_SIZE, true) {
         return .None
     }
@@ -741,7 +741,7 @@ priv fn vb_read(
     })
 }
 
-priv fn vb_write(buffer: u64, vb: VirtualBufferDesc) needs { port_guest_mem.GuestMemSys } {
+priv fn vb_write(buffer: u64, vb: VirtualBufferDesc) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_write_u64(buffer, vb.base)
     let _ = guest_write_u64(buffer + 8u64, vb.commit_limit)
     let _ = guest_write_u64(buffer + 16u64, vb.reserve_limit)
@@ -788,7 +788,7 @@ pub fn create_virtual_buffer(
     buffer: u64,
     commit_size: u64,
     reserve_size: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost, win32_rt_base.GuestIo } {
     if buffer == 0u64 {
         return fail_bool(ERROR_INVALID_PARAMETER)
     }
@@ -831,7 +831,7 @@ pub fn create_virtual_buffer(
 pub fn extend_virtual_buffer(
     buffer: u64,
     address: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost, win32_rt_base.GuestIo } {
     let .Some(vb) = vb_read(buffer) else {
         return fail_bool(ERROR_INVALID_PARAMETER)
     }
@@ -871,7 +871,7 @@ pub fn extend_virtual_buffer(
 
 pub fn trim_virtual_buffer(
     buffer: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost, win32_rt_base.GuestIo } {
     let .Some(vb) = vb_read(buffer) else {
         return fail_bool(ERROR_INVALID_PARAMETER)
     }
@@ -891,7 +891,7 @@ pub fn trim_virtual_buffer(
 
 pub fn free_virtual_buffer(
     buffer: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost, win32_rt_base.GuestIo } {
     let .Some(vb) = vb_read(buffer) else {
         return fail_bool(ERROR_INVALID_PARAMETER)
     }
@@ -911,7 +911,7 @@ pub fn virtual_buffer_exception_handler(
     exception_code: u32,
     exception_info: u64,
     buffer: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost, win32_rt_base.GuestIo } {
     if exception_code != STATUS_ACCESS_VIOLATION_U32 || exception_info == 0u64 || buffer == 0u64 {
         return EXCEPTION_CONTINUE_SEARCH
     }

@@ -597,10 +597,11 @@ pub fn spans_overlap(a: u64, a_len: u64, b: u64, b_len: u64) -> bool {
     a < b_end && b < a_end
 }
 
-pub fn guest_accessible(addr: u64, len: u64, write: bool) -> bool needs { Kernel32CoreHost } {
+pub fn guest_accessible(addr: u64, len: u64, write: bool) -> bool needs { Kernel32CoreHost, win32_rt_base.GuestIo } {
     if !checked_va_span(addr, len) { return false }
     if len == 0u64 { return true }
-    Kernel32CoreHost.is_accessible(addr, len, write)
+    if !Kernel32CoreHost.is_accessible(addr, len, write) { return false }
+    win32_rt_base.GuestIo.probe(addr, len, write)
 }
 
 pub fn guest_rd_u64_raw(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
@@ -608,87 +609,74 @@ pub fn guest_rd_u64_raw(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMe
     (try port_guest_mem.rd_u64(addr)).ok()
 }
 
-pub fn guest_rd_u8(addr: u64) -> Result<u8, u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+pub fn guest_rd_u8(addr: u64) -> Result<u8, u32> needs { Kernel32CoreHost, win32_rt_base.GuestIo } {
     if !guest_accessible(addr, 1u64, false) { return .Err(ERROR_NOACCESS) }
-    match (try port_guest_mem.rd_u8(addr)) {
-        .Ok(v) => .Ok(v)
-        .Err(_) => .Err(ERROR_NOACCESS)
+    match win32_rt_base.rd_u8_io(addr) {
+        .Some(v) => .Ok(v)
+        .None => .Err(ERROR_NOACCESS)
     }
 }
 
-pub fn guest_rd_u16(addr: u64) -> Result<u16, u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+pub fn guest_rd_u16(addr: u64) -> Result<u16, u32> needs { Kernel32CoreHost, win32_rt_base.GuestIo } {
     if !guest_accessible(addr, 2u64, false) { return .Err(ERROR_NOACCESS) }
-    match (try port_guest_mem.rd_u16(addr)) {
-        .Ok(v) => .Ok(v)
-        .Err(_) => .Err(ERROR_NOACCESS)
+    match win32_rt_base.rd_u16_io(addr) {
+        .Some(v) => .Ok(v)
+        .None => .Err(ERROR_NOACCESS)
     }
 }
 
-pub fn guest_rd_u32(addr: u64) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+pub fn guest_rd_u32(addr: u64) -> Result<u32, u32> needs { Kernel32CoreHost, win32_rt_base.GuestIo } {
     if !guest_accessible(addr, 4u64, false) { return .Err(ERROR_NOACCESS) }
-    match (try port_guest_mem.rd_u32(addr)) {
-        .Ok(v) => .Ok(v)
-        .Err(_) => .Err(ERROR_NOACCESS)
+    match win32_rt_base.rd_u32_io(addr) {
+        .Some(v) => .Ok(v)
+        .None => .Err(ERROR_NOACCESS)
     }
 }
 
-pub fn guest_rd_u64(addr: u64) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+pub fn guest_rd_u64(addr: u64) -> Result<u64, u32> needs { Kernel32CoreHost, win32_rt_base.GuestIo } {
     if !guest_accessible(addr, 8u64, false) { return .Err(ERROR_NOACCESS) }
-    match (try port_guest_mem.rd_u64(addr)) {
-        .Ok(v) => .Ok(v)
-        .Err(_) => .Err(ERROR_NOACCESS)
+    match win32_rt_base.rd_u64_io(addr) {
+        .Some(v) => .Ok(v)
+        .None => .Err(ERROR_NOACCESS)
     }
 }
 
-pub fn guest_wr_u16(addr: u64, v: u16) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+pub fn guest_wr_u16(addr: u64, v: u16) -> Result<(), u32> needs { Kernel32CoreHost, win32_rt_base.GuestIo } {
     if !guest_accessible(addr, 2u64, true) { return .Err(ERROR_NOACCESS) }
-    match (try port_guest_mem.wr_u16(addr, v)) {
-        .Ok(_) => .Ok(())
-        .Err(_) => .Err(ERROR_NOACCESS)
-    }
+    if !win32_rt_base.wr_u16_io(addr, v) { return .Err(ERROR_NOACCESS) }
+    .Ok(())
 }
 
-pub fn guest_wr_u32(addr: u64, v: u32) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+pub fn guest_wr_u32(addr: u64, v: u32) -> Result<(), u32> needs { Kernel32CoreHost, win32_rt_base.GuestIo } {
     if !guest_accessible(addr, 4u64, true) { return .Err(ERROR_NOACCESS) }
-    match (try port_guest_mem.wr_u32(addr, v)) {
-        .Ok(_) => .Ok(())
-        .Err(_) => .Err(ERROR_NOACCESS)
-    }
+    if !win32_rt_base.wr_u32_io(addr, v) { return .Err(ERROR_NOACCESS) }
+    .Ok(())
 }
 
-pub fn guest_wr_u64(addr: u64, v: u64) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+pub fn guest_wr_u64(addr: u64, v: u64) -> Result<(), u32> needs { Kernel32CoreHost, win32_rt_base.GuestIo } {
     if !guest_accessible(addr, 8u64, true) { return .Err(ERROR_NOACCESS) }
-    match (try port_guest_mem.wr_u64(addr, v)) {
-        .Ok(_) => .Ok(())
-        .Err(_) => .Err(ERROR_NOACCESS)
-    }
+    if !win32_rt_base.wr_u64_io(addr, v) { return .Err(ERROR_NOACCESS) }
+    .Ok(())
 }
 
-pub fn guest_read_bytes(addr: u64, len: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+pub fn guest_read_bytes(addr: u64, len: u64) -> Result<Vec<u8>, u32> needs { Kernel32CoreHost, win32_rt_base.GuestIo } {
     if len == 0u64 { return .Ok(Vec.new()) }
     if !guest_accessible(addr, len, false) { return .Err(ERROR_NOACCESS) }
-    let b = std.bytes.Bytes.with_capacity(len)
-    for _ in 0u64..len {
-        b.push_byte(0u8)
+    match win32_rt_base.read_bytes_io(addr, len) {
+        .Some(out) => .Ok(move out)
+        .None => .Err(ERROR_NOACCESS)
     }
-    let out = std.bytes.Bytes.into_vec(move b)
-    if (try port_guest_mem.read_into(addr, mut out.items.slice_mut(0u64, len))).is_err() {
-        return .Err(ERROR_NOACCESS)
-    }
-    .Ok(move out)
 }
 
-pub fn guest_write_bytes(addr: u64, data: [u8]) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+pub fn guest_write_bytes(addr: u64, data: [u8]) -> Result<(), u32> needs { Kernel32CoreHost, win32_rt_base.GuestIo } {
     if data.len() == 0u64 { return .Ok(()) }
     if !guest_accessible(addr, data.len(), true) { return .Err(ERROR_NOACCESS) }
-    if (try port_guest_mem.write_from(addr, data)).is_err() {
-        return .Err(ERROR_NOACCESS)
-    }
+    if !win32_rt_base.write_bytes_io(addr, data) { return .Err(ERROR_NOACCESS) }
     .Ok(())
 }
 
 /// Read a NUL-terminated ASCII/ANSI byte sequence capped at `limit` bytes (excluding NUL).
-pub fn guest_read_ansi_bytes(addr: u64, limit: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+pub fn guest_read_ansi_bytes(addr: u64, limit: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     if addr == 0u64 { return .Err(ERROR_NOACCESS) }
     let out = std.bytes.Bytes.new()
     for i in 0u64..limit {
@@ -704,7 +692,7 @@ pub fn guest_read_ansi_bytes(addr: u64, limit: u64) -> Result<Vec<u8>, u32> need
 }
 
 /// Read a NUL-terminated UTF-16LE code-unit slice capped at `limit` units (excluding NUL).
-pub fn guest_read_wide_units(addr: u64, limit: u64) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+pub fn guest_read_wide_units(addr: u64, limit: u64) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     if addr == 0u64 { return .Err(ERROR_NOACCESS) }
     let out: Vec<u16> = Vec.new()
     for i in 0u64..limit {
@@ -1112,7 +1100,7 @@ pub fn duplicate_local_handle(
     mut state: Kernel32CoreState,
     src: u64,
     close_source: bool,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     let .Some(entry) = state.local_handles.lookup(src) else { return .None }
     let .Some(slot) = state.local_objects.remove(entry.obj_id) else { return .None }
     let s = move slot
@@ -1146,7 +1134,7 @@ pub fn duplicate_local_handle(
 priv fn close_local_obj_ref(
     mut state: Kernel32CoreState,
     obj_id: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     let .Some(slot) = state.local_objects.remove(obj_id) else { return false }
     let s = move slot
     if s.refs > 1u64 {
@@ -1167,7 +1155,7 @@ priv fn close_local_obj_ref(
 pub fn close_local_handle(
     mut state: Kernel32CoreState,
     handle: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     let .Some(entry) = state.local_handles.remove(handle) else { return false }
     let host_owned = match state.local_objects.get_view(entry.obj_id) {
         .Some(v) => v.host_allocated

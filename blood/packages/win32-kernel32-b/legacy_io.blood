@@ -27,7 +27,7 @@ pub fn create_file2(
     share: u32,
     disposition: u32,
     params_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32BHost, win32_rt_base.GuestIo } {
     let flags: u32 = 0u32
     let sec_va: u64 = 0u64
     let template_h: u64 = 0u64
@@ -35,16 +35,20 @@ pub fn create_file2(
         if !guest_accessible(params_va, 32u64, false) {
             return fail_handle(ERROR_NOACCESS, INVALID_HANDLE_VALUE)
         }
-        let sz = port_guest_mem.GuestMemSys.rd_u32(params_va)
+        let .Some(raw) = win32_rt_base.read_bytes_io(params_va, 32u64) else {
+            return fail_handle(ERROR_NOACCESS, INVALID_HANDLE_VALUE)
+        }
+        let sl = raw.view_of()
+        let sz = std.bytes.load_u32_le(sl, 0u64)
         if sz < 32u32 {
             return fail_handle(ERROR_INVALID_PARAMETER, INVALID_HANDLE_VALUE)
         }
-        let file_attrs = port_guest_mem.GuestMemSys.rd_u32(params_va + 4u64) & 0x0000_FFFFu32
-        let file_flags = port_guest_mem.GuestMemSys.rd_u32(params_va + 8u64) & 0xFFFF_0000u32
-        let qos_flags = port_guest_mem.GuestMemSys.rd_u32(params_va + 12u64) & 0x001F_0000u32
+        let file_attrs = std.bytes.load_u32_le(sl, 4u64) & 0x0000_FFFFu32
+        let file_flags = std.bytes.load_u32_le(sl, 8u64) & 0xFFFF_0000u32
+        let qos_flags = std.bytes.load_u32_le(sl, 12u64) & 0x001F_0000u32
         flags = file_attrs | file_flags | qos_flags
-        sec_va = port_guest_mem.GuestMemSys.rd_u64(params_va + 16u64)
-        template_h = port_guest_mem.GuestMemSys.rd_u64(params_va + 24u64)
+        sec_va = std.bytes.load_u64_le(sl, 16u64)
+        template_h = std.bytes.load_u64_le(sl, 24u64)
     }
     let name = match (try read_wide_or_empty(name_va)) {
         .Ok(s) => s
@@ -103,7 +107,7 @@ priv fn open_hfile_ansi(
     name_va: u64,
     mode: u32,
     attrs: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 {
         return fail_i32(ERROR_FILE_NOT_FOUND, HFILE_ERROR_I32)
     }
@@ -118,7 +122,7 @@ priv fn open_hfile_ansi(
 pub fn lcreat(
     name_va: u64,
     attrs: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost, win32_rt_base.GuestIo } {
     open_hfile_ansi(name_va, OF_CREATE, attrs.cast_unsigned() & 7u32)
 }
 
@@ -126,7 +130,7 @@ pub fn lcreat(
 pub fn lopen(
     name_va: u64,
     mode: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost, win32_rt_base.GuestIo } {
     open_hfile_ansi(name_va, mode.cast_unsigned() & bnot32(OF_CREATE), FILE_ATTRIBUTE_NORMAL)
 }
 
@@ -161,7 +165,7 @@ pub fn lread(
     h: i32,
     buf_va: u64,
     count: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32BHost, win32_rt_base.GuestIo } {
     if count > 0u32 && (buf_va == 0u64 || !guest_accessible(buf_va, count.to_u64(), true)) {
         return fail_u32(if buf_va == 0u64 { ERROR_INVALID_PARAMETER } else { ERROR_NOACCESS }, HFILE_ERROR_U32)
     }
@@ -176,7 +180,7 @@ pub fn hread(
     h: i32,
     buf_va: u64,
     count: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost, win32_rt_base.GuestIo } {
     if count < 0i32 {
         return fail_i32(ERROR_INVALID_PARAMETER, HFILE_ERROR_I32)
     }
@@ -188,7 +192,7 @@ pub fn lwrite(
     h: i32,
     buf_va: u64,
     count: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32BHost, win32_rt_base.GuestIo } {
     let handle = hfile_to_handle(h)
     if count == 0u32 {
         return match (try Kernel32BHost.set_end_of_file(handle)) {
@@ -210,15 +214,15 @@ pub fn hwrite(
     h: i32,
     buf_va: u64,
     count: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost, win32_rt_base.GuestIo } {
     if count < 0i32 {
         return fail_i32(ERROR_INVALID_PARAMETER, HFILE_ERROR_I32)
     }
     lwrite(h, buf_va, count.cast_unsigned()).cast_signed()
 }
 
-priv fn open_file_fail(ofs_va: u64, code: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.wr_u16(ofs_va + 2u64, (code & 0xFFFFu32).to_u16())
+priv fn open_file_fail(ofs_va: u64, code: u32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    let _ = win32_rt_base.wr_u16_io(ofs_va + 2u64, (code & 0xFFFFu32).to_u16())
     fail_i32(code, HFILE_ERROR_I32)
 }
 
@@ -228,15 +232,18 @@ pub fn open_file(
     name_va: u64,
     ofs_va: u64,
     mode: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost, win32_rt_base.GuestIo } {
     if ofs_va == 0u64 {
         return fail_i32(ERROR_INVALID_PARAMETER, HFILE_ERROR_I32)
     }
     if !guest_accessible(ofs_va, OFSTRUCT_SIZE, true) {
         return fail_i32(ERROR_NOACCESS, HFILE_ERROR_I32)
     }
-    port_guest_mem.GuestMemSys.wr_u8(ofs_va, OFSTRUCT_SIZE.to_u8())
-    port_guest_mem.GuestMemSys.wr_u16(ofs_va + 2u64, 0u16)
+    if !win32_rt_base.wr_u8_io(ofs_va, OFSTRUCT_SIZE.to_u8())
+        || !win32_rt_base.wr_u16_io(ofs_va + 2u64, 0u16)
+    {
+        return fail_i32(ERROR_NOACCESS, HFILE_ERROR_I32)
+    }
     let out_va = ofs_va + 8u64
 
     let raw = if (mode & OF_REOPEN) != 0u32 {
@@ -264,7 +271,9 @@ pub fn open_file(
     }
     if (mode & OF_PARSE) != 0u32 {
         let dt = drive_type_of_str(full)
-        port_guest_mem.GuestMemSys.wr_u8(ofs_va + 1u64, if dt != DRIVE_REMOVABLE { 1u8 } else { 0u8 })
+        if !win32_rt_base.wr_u8_io(ofs_va + 1u64, if dt != DRIVE_REMOVABLE { 1u8 } else { 0u8 }) {
+            return fail_i32(ERROR_NOACCESS, HFILE_ERROR_I32)
+        }
         return 0i32
     }
     let target = if (mode & OF_CREATE) == 0u32 {
@@ -301,16 +310,26 @@ pub fn open_file(
             let _ = lclose(mut state, h)
             return open_file_fail(ofs_va, ERROR_INVALID_PARAMETER)
         }
-        let old_date = port_guest_mem.GuestMemSys.rd_u16(ofs_va + 4u64)
-        let old_time = port_guest_mem.GuestMemSys.rd_u16(ofs_va + 6u64)
+        let .Some(old_date) = win32_rt_base.rd_u16_io(ofs_va + 4u64) else {
+            let _ = lclose(mut state, h)
+            return fail_i32(ERROR_NOACCESS, HFILE_ERROR_I32)
+        }
+        let .Some(old_time) = win32_rt_base.rd_u16_io(ofs_va + 6u64) else {
+            let _ = lclose(mut state, h)
+            return fail_i32(ERROR_NOACCESS, HFILE_ERROR_I32)
+        }
         if (mode & (OF_REOPEN | OF_VERIFY)) == (OF_REOPEN | OF_VERIFY)
             && (old_date != dt.date || old_time != dt.time)
         {
             let _ = lclose(mut state, h)
             return open_file_fail(ofs_va, ERROR_FILE_NOT_FOUND)
         }
-        port_guest_mem.GuestMemSys.wr_u16(ofs_va + 4u64, dt.date)
-        port_guest_mem.GuestMemSys.wr_u16(ofs_va + 6u64, dt.time)
+        if !win32_rt_base.wr_u16_io(ofs_va + 4u64, dt.date)
+            || !win32_rt_base.wr_u16_io(ofs_va + 6u64, dt.time)
+        {
+            let _ = lclose(mut state, h)
+            return fail_i32(ERROR_NOACCESS, HFILE_ERROR_I32)
+        }
     }
     if (mode & OF_EXIST) != 0u32 {
         let _ = lclose(mut state, h)

@@ -151,11 +151,13 @@ pub fn write_iosb(
     iosb_va: u64,
     nt_status: u32,
     bytes: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, Kernel32BHost, win32_rt_base.GuestIo } {
     if !guest_accessible(iosb_va, 16u64, true) {
         return false
     }
-    port_guest_mem.GuestMemSys.wr_u64(iosb_va + 8u64, bytes)
+    if !win32_rt_base.wr_u64_io(iosb_va + 8u64, bytes) {
+        return false
+    }
     port_guest_mem.GuestMemSys.wr_rel_u32(iosb_va, nt_status)
     true
 }
@@ -168,7 +170,7 @@ pub fn deliver_native_completion(
     nt_status: u32,
     bytes: u64,
     synchronous: bool,
-) -> bool needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, Kernel32BHost, win32_rt_base.GuestIo } {
     if !write_iosb(desc.iosb_va, nt_status, bytes) {
         return false
     }

@@ -56,7 +56,7 @@ pub fn utf7_bytes(src: [u16]) -> Result<(Vec<u8>, bool), u32> {
     .Ok((move out, false))
 }
 
-pub fn utf7_write(src: [u16], dst: u64, cap: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn utf7_write(src: [u16], dst: u64, cap: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let pos: u64 = 0u64
     let i: u64 = 0u64
     while i < src.len() {
@@ -65,13 +65,17 @@ pub fn utf7_write(src: [u16], dst: u64, cap: u64) -> i32 needs { port_guest_mem.
             if pos + 1u64 > 0x7FFF_FFFFu64 || (cap > 0u64 && pos + 1u64 > cap) {
                 return fail_i32(ERROR_INSUFFICIENT_BUFFER)
             }
-            if cap > 0u64 { port_guest_mem.GuestMemSys.wr_u8(dst + pos, u.to_u8()) }
+            if cap > 0u64 && !win32_rt_base.wr_u8_io(dst + pos, u.to_u8()) {
+                return fail_i32(ERROR_NOACCESS)
+            }
             pos += 1u64
             if u == 0x2Bu16 {
                 if pos + 1u64 > 0x7FFF_FFFFu64 || (cap > 0u64 && pos + 1u64 > cap) {
                     return fail_i32(ERROR_INSUFFICIENT_BUFFER)
                 }
-                if cap > 0u64 { port_guest_mem.GuestMemSys.wr_u8(dst + pos, 0x2Du8) }
+                if cap > 0u64 && !win32_rt_base.wr_u8_io(dst + pos, 0x2Du8) {
+                    return fail_i32(ERROR_NOACCESS)
+                }
                 pos += 1u64
             }
             i += 1u64
@@ -80,7 +84,9 @@ pub fn utf7_write(src: [u16], dst: u64, cap: u64) -> i32 needs { port_guest_mem.
         if pos + 1u64 > 0x7FFF_FFFFu64 || (cap > 0u64 && pos + 1u64 > cap) {
             return fail_i32(ERROR_INSUFFICIENT_BUFFER)
         }
-        if cap > 0u64 { port_guest_mem.GuestMemSys.wr_u8(dst + pos, 0x2Bu8) }
+        if cap > 0u64 && !win32_rt_base.wr_u8_io(dst + pos, 0x2Bu8) {
+            return fail_i32(ERROR_NOACCESS)
+        }
         pos += 1u64
         let bits: u32 = 0u32
         let value: u32 = 0u32
@@ -93,8 +99,8 @@ pub fn utf7_write(src: [u16], dst: u64, cap: u64) -> i32 needs { port_guest_mem.
                 if pos + 1u64 > 0x7FFF_FFFFu64 || (cap > 0u64 && pos + 1u64 > cap) {
                     return fail_i32(ERROR_INSUFFICIENT_BUFFER)
                 }
-                if cap > 0u64 {
-                    port_guest_mem.GuestMemSys.wr_u8(dst + pos, UTF7_BASE64.byte(((value >> bits) & 63u32).to_u64()))
+                if cap > 0u64 && !win32_rt_base.wr_u8_io(dst + pos, UTF7_BASE64.byte(((value >> bits) & 63u32).to_u64())) {
+                    return fail_i32(ERROR_NOACCESS)
                 }
                 pos += 1u64
             }
@@ -103,7 +109,9 @@ pub fn utf7_write(src: [u16], dst: u64, cap: u64) -> i32 needs { port_guest_mem.
             if pos + 1u64 > 0x7FFF_FFFFu64 || (cap > 0u64 && pos + 1u64 > cap) {
                 return fail_i32(ERROR_INSUFFICIENT_BUFFER)
             }
-            if cap > 0u64 { port_guest_mem.GuestMemSys.wr_u8(dst + pos, 0x2Du8) }
+            if cap > 0u64 && !win32_rt_base.wr_u8_io(dst + pos, 0x2Du8) {
+                return fail_i32(ERROR_NOACCESS)
+            }
             pos += 1u64
         } else {
             // A padded final sextet is emitted only if the dash also fits.
@@ -112,8 +120,9 @@ pub fn utf7_write(src: [u16], dst: u64, cap: u64) -> i32 needs { port_guest_mem.
             }
             let tail = UTF7_BASE64.byte(((value << (6u32 - bits)) & 63u32).to_u64())
             if cap > 0u64 {
-                port_guest_mem.GuestMemSys.wr_u8(dst + pos, tail)
-                port_guest_mem.GuestMemSys.wr_u8(dst + pos + 1u64, 0x2Du8)
+                if !win32_rt_base.wr_u8_io(dst + pos, tail) || !win32_rt_base.wr_u8_io(dst + pos + 1u64, 0x2Du8) {
+                    return fail_i32(ERROR_NOACCESS)
+                }
             }
             pos += 2u64
         }

@@ -19,7 +19,7 @@ priv fn finish_ex_io(
     cb_va: u64,
     nt_status: u32,
     bytes: u32,
-) needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+) needs { port_guest_mem.GuestMemSys, Kernel32BHost, win32_rt_base.GuestIo } {
     store_ov_status(ov_va, nt_status.to_u64(), bytes.to_u64())
     if cb_va != 0u64 {
         Kernel32BHost.queue_io_completion_apc(
@@ -41,7 +41,7 @@ pub fn read_file_ex(
     count: u32,
     ov_va: u64,
     cb_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost, win32_rt_base.GuestIo } {
     if ov_va == 0u64 || (count > 0u32 && buf_va == 0u64) {
         return fail_bool(ERROR_INVALID_PARAMETER)
     }
@@ -119,7 +119,7 @@ pub fn write_file_ex(
     count: u32,
     ov_va: u64,
     cb_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost, win32_rt_base.GuestIo } {
     if ov_va == 0u64 || (count > 0u32 && buf_va == 0u64) {
         return fail_bool(ERROR_INVALID_PARAMETER)
     }
@@ -223,12 +223,14 @@ pub fn transact_named_pipe(
     out_size: u32,
     bytes_read_va: u64,
     ov_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost, win32_rt_base.GuestIo } {
     if bytes_read_va != 0u64 {
         if !guest_accessible(bytes_read_va, 4u64, true) {
             return fail_bool(ERROR_NOACCESS)
         }
-        port_guest_mem.GuestMemSys.wr_u32(bytes_read_va, 0u32)
+        if !win32_rt_base.wr_u32_io(bytes_read_va, 0u32) {
+            return fail_bool(ERROR_NOACCESS)
+        }
     }
     if handle == 0u64 || handle == INVALID_HANDLE_VALUE {
         return fail_bool(ERROR_INVALID_HANDLE)
@@ -268,14 +270,14 @@ pub fn transact_named_pipe(
         match (try Kernel32BHost.pipe_transact_async(handle, in_va, in_size, out_va, out_size, bytes_read_va, ov_va)) {
             .Ok(outcome) => match outcome {
                 .Completed(got) => {
-                    if bytes_read_va != 0u64 {
-                        port_guest_mem.GuestMemSys.wr_u32(bytes_read_va, got)
+                    if bytes_read_va != 0u64 && !win32_rt_base.wr_u32_io(bytes_read_va, got) {
+                        return fail_bool(ERROR_NOACCESS)
                     }
                     WIN32_TRUE
                 }
                 .MoreData(got) => {
-                    if bytes_read_va != 0u64 {
-                        port_guest_mem.GuestMemSys.wr_u32(bytes_read_va, got)
+                    if bytes_read_va != 0u64 && !win32_rt_base.wr_u32_io(bytes_read_va, got) {
+                        return fail_bool(ERROR_NOACCESS)
                     }
                     fail_bool(ERROR_MORE_DATA)
                 }
@@ -289,8 +291,8 @@ pub fn transact_named_pipe(
         }
         match (try Kernel32BHost.pipe_read_sync(handle, out_va, out_size)) {
             .Ok(r) => {
-                if bytes_read_va != 0u64 {
-                    port_guest_mem.GuestMemSys.wr_u32(bytes_read_va, r.bytes)
+                if bytes_read_va != 0u64 && !win32_rt_base.wr_u32_io(bytes_read_va, r.bytes) {
+                    return fail_bool(ERROR_NOACCESS)
                 }
                 if r.more_data {
                     fail_bool(ERROR_MORE_DATA)

@@ -300,14 +300,15 @@ priv fn settings_read_text(
     mut state: Kernel32CState,
     data_va: u64,
     cp_opt: Option<u32>,
-) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, Kernel32CHost, win32_rt_base.GuestIo } {
     if data_va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
     if cp_opt is .Some(cp) {
         let max_b = SETTINGS_LIMIT * 4u64
         let len: u64 = 0u64
         let found = false
         while len < max_b {
-            if port_guest_mem.GuestMemSys.rd_u8(data_va + len) == 0u8 {
+            let .Some(b) = win32_rt_base.rd_u8_io(data_va + len) else { return .Err(ERROR_NOACCESS) }
+            if b == 0u8 {
                 found = true
                 break
             }
@@ -324,7 +325,8 @@ priv fn settings_read_text(
     let len: u64 = 0u64
     let found = false
     while len < SETTINGS_LIMIT {
-        if port_guest_mem.GuestMemSys.rd_u16(data_va + len * 2u64) == 0u16 {
+        let .Some(u) = win32_rt_base.rd_u16_io(data_va + len * 2u64) else { return .Err(ERROR_NOACCESS) }
+        if u == 0u16 {
             found = true
             break
         }
@@ -336,7 +338,7 @@ priv fn settings_read_text(
     .Ok(s)
 }
 
-pub fn set_locale_info_w(mut state: Kernel32CState, _lcid: u32, lctype: u32, value_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+pub fn set_locale_info_w(mut state: Kernel32CState, _lcid: u32, lctype: u32, value_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost, win32_rt_base.GuestIo } {
     let s = match settings_read_text(mut state, value_va, .None) {
         .Ok(v) => v
         .Err(e) => { return fail_bool(e) }
@@ -344,7 +346,7 @@ pub fn set_locale_info_w(mut state: Kernel32CState, _lcid: u32, lctype: u32, val
     settings_finish(settings_set(mut state, lctype & 0xFFFFu32, s))
 }
 
-pub fn set_locale_info_a(mut state: Kernel32CState, lcid: u32, lctype: u32, value_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+pub fn set_locale_info_a(mut state: Kernel32CState, lcid: u32, lctype: u32, value_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost, win32_rt_base.GuestIo } {
     let cp = if locale_names_specific_by_id(mut state, lcid) is .Some(loc) {
         locale_ansi_code_page(mut state, loc, lctype)
     } else {
@@ -398,7 +400,7 @@ pub fn settings_set_year(
     ty: u32,
     data_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost, win32_rt_base.GuestIo } {
     if settings_default_year(cal).is_none() || data_va == 0u64 {
         return fail_bool(ERROR_INVALID_PARAMETER)
     }

@@ -15,23 +15,23 @@ namespace win32_kernel32_c
 // lstr* (Wine 12.0-rc2 dlls/kernelbase/string.c)
 // ---------------------------------------------------------------------------
 
-priv fn guest_memmove_bytes(dst: u64, src: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn guest_memmove_bytes(dst: u64, src: u64, len: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if len == 0u64 || dst == src { return }
     let tmp = guest_read_bytes(src, len)
     let _ = guest_write_bytes(dst, tmp.view_of())
 }
 
-pub fn lstrlen_a(s: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn lstrlen_a(s: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if s == 0u64 { return fail_i32(ERROR_INVALID_PARAMETER) }
     guest_strlen(s, DEFAULT_MAX_STR_LEN).to_u32().cast_signed()
 }
 
-pub fn lstrlen_w(s: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn lstrlen_w(s: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if s == 0u64 { return fail_i32(ERROR_INVALID_PARAMETER) }
     guest_wcslen(s, DEFAULT_MAX_STR_LEN).to_u32().cast_signed()
 }
 
-pub fn lstrcpy_w(d: u64, s: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn lstrcpy_w(d: u64, s: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if d == 0u64 || s == 0u64 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return 0u64
@@ -41,7 +41,7 @@ pub fn lstrcpy_w(d: u64, s: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
     d
 }
 
-pub fn lstrcpy_a(d: u64, s: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn lstrcpy_a(d: u64, s: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if d == 0u64 || s == 0u64 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return 0u64
@@ -51,7 +51,7 @@ pub fn lstrcpy_a(d: u64, s: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
     d
 }
 
-pub fn lstrcpyn_a(d: u64, s: u64, n: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn lstrcpyn_a(d: u64, s: u64, n: i32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let count = n.cast_unsigned().to_u64()
     if count == 0u64 { return d }
     if d == 0u64 || (count > 1u64 && s == 0u64) {
@@ -60,16 +60,25 @@ pub fn lstrcpyn_a(d: u64, s: u64, n: i32) -> u64 needs { port_guest_mem.GuestMem
     }
     let i: u64 = 0u64
     while i + 1u64 < count {
-        let u = port_guest_mem.GuestMemSys.rd_u8(s + i)
+        let .Some(u) = win32_rt_base.rd_u8_io(s + i) else {
+            set_last_error(ERROR_NOACCESS)
+            return 0u64
+        }
         if u == 0u8 { break }
-        port_guest_mem.GuestMemSys.wr_u8(d + i, u)
+        if !win32_rt_base.wr_u8_io(d + i, u) {
+            set_last_error(ERROR_NOACCESS)
+            return 0u64
+        }
         i += 1u64
     }
-    port_guest_mem.GuestMemSys.wr_u8(d + i, 0u8)
+    if !win32_rt_base.wr_u8_io(d + i, 0u8) {
+        set_last_error(ERROR_NOACCESS)
+        return 0u64
+    }
     d
 }
 
-pub fn lstrcpyn_w(d: u64, s: u64, n: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn lstrcpyn_w(d: u64, s: u64, n: i32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let count = n.cast_unsigned().to_u64()
     if count == 0u64 { return d }
     if d == 0u64 || (count > 1u64 && s == 0u64) {
@@ -78,16 +87,25 @@ pub fn lstrcpyn_w(d: u64, s: u64, n: i32) -> u64 needs { port_guest_mem.GuestMem
     }
     let i: u64 = 0u64
     while i + 1u64 < count {
-        let u = port_guest_mem.GuestMemSys.rd_u16(s + i * 2u64)
+        let .Some(u) = win32_rt_base.rd_u16_io(s + i * 2u64) else {
+            set_last_error(ERROR_NOACCESS)
+            return 0u64
+        }
         if u == 0u16 { break }
-        port_guest_mem.GuestMemSys.wr_u16(d + i * 2u64, u)
+        if !win32_rt_base.wr_u16_io(d + i * 2u64, u) {
+            set_last_error(ERROR_NOACCESS)
+            return 0u64
+        }
         i += 1u64
     }
-    port_guest_mem.GuestMemSys.wr_u16(d + i * 2u64, 0u16)
+    if !win32_rt_base.wr_u16_io(d + i * 2u64, 0u16) {
+        set_last_error(ERROR_NOACCESS)
+        return 0u64
+    }
     d
 }
 
-pub fn lstrcat_a(d: u64, s: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn lstrcat_a(d: u64, s: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if d == 0u64 || s == 0u64 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return 0u64
@@ -97,7 +115,7 @@ pub fn lstrcat_a(d: u64, s: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
     d
 }
 
-pub fn lstrcat_w(d: u64, s: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn lstrcat_w(d: u64, s: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if d == 0u64 || s == 0u64 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return 0u64
@@ -107,7 +125,7 @@ pub fn lstrcat_w(d: u64, s: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
     d
 }
 
-pub fn lstrcmp_w(mut state: Kernel32CState, a: u64, b: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+pub fn lstrcmp_w(mut state: Kernel32CState, a: u64, b: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost, win32_rt_base.GuestIo } {
     if a == 0u64 || b == 0u64 {
         let bn: i32 = if b == 0u64 { 1i32 } else { 0i32 }
         let an: i32 = if a == 0u64 { 1i32 } else { 0i32 }
@@ -117,7 +135,7 @@ pub fn lstrcmp_w(mut state: Kernel32CState, a: u64, b: u64) -> i32 needs { port_
     compare_string_w_internal(mut state, tid_loc, 0u32, a, -1i32, b, -1i32) - 2i32
 }
 
-pub fn lstrcmpi_w(mut state: Kernel32CState, a: u64, b: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+pub fn lstrcmpi_w(mut state: Kernel32CState, a: u64, b: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost, win32_rt_base.GuestIo } {
     if a == 0u64 || b == 0u64 {
         let bn: i32 = if b == 0u64 { 1i32 } else { 0i32 }
         let an: i32 = if a == 0u64 { 1i32 } else { 0i32 }
@@ -127,7 +145,7 @@ pub fn lstrcmpi_w(mut state: Kernel32CState, a: u64, b: u64) -> i32 needs { port
     compare_string_w_internal(mut state, tid_loc, 1u32, a, -1i32, b, -1i32) - 2i32
 }
 
-pub fn lstrcmp_a(mut state: Kernel32CState, a: u64, b: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+pub fn lstrcmp_a(mut state: Kernel32CState, a: u64, b: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost, win32_rt_base.GuestIo } {
     if a == 0u64 || b == 0u64 {
         let bn: i32 = if b == 0u64 { 1i32 } else { 0i32 }
         let an: i32 = if a == 0u64 { 1i32 } else { 0i32 }
@@ -137,7 +155,7 @@ pub fn lstrcmp_a(mut state: Kernel32CState, a: u64, b: u64) -> i32 needs { port_
     compare_string_a(mut state, tid_loc, 0x4000_0000u32, a, -1i32, b, -1i32) - 2i32
 }
 
-pub fn lstrcmpi_a(mut state: Kernel32CState, a: u64, b: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+pub fn lstrcmpi_a(mut state: Kernel32CState, a: u64, b: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost, win32_rt_base.GuestIo } {
     if a == 0u64 || b == 0u64 {
         let bn: i32 = if b == 0u64 { 1i32 } else { 0i32 }
         let an: i32 = if a == 0u64 { 1i32 } else { 0i32 }
@@ -439,7 +457,7 @@ priv fn ord_to_cstr(o: i32) -> i32 {
     if o < 0i32 { CSTR_LESS_THAN } else if o > 0i32 { CSTR_GREATER_THAN } else { CSTR_EQUAL }
 }
 
-priv fn read_wslice_nul(addr: u64, n: i32) -> Vec<u16> needs { port_guest_mem.GuestMemSys } {
+priv fn read_wslice_nul(addr: u64, n: i32) -> Vec<u16> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if addr == 0u64 { return Vec.new() }
     let limit = if n < 0i32 { DEFAULT_MAX_STR_LEN } else { n.cast_unsigned().to_u64() }
     guest_read_wide_z(addr, limit)
@@ -453,7 +471,7 @@ pub fn compare_string_w_internal(
     na: i32,
     b: u64,
     nb: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost, win32_rt_base.GuestIo } {
     if (flags & bnot32(COMPARE_FLAGS)) != 0u32 { return fail_i32(ERROR_INVALID_FLAGS) }
     if a == 0u64 || b == 0u64 { return fail_i32(ERROR_INVALID_PARAMETER) }
     let .Some(loc) = locale_names_sort_by_id(mut state, lcid) else { return fail_i32(ERROR_INVALID_PARAMETER) }
@@ -471,7 +489,7 @@ pub fn compare_string_a(
     na: i32,
     b: u64,
     nb: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost, win32_rt_base.GuestIo } {
     if a == 0u64 || b == 0u64 { return fail_i32(ERROR_INVALID_PARAMETER) }
     if (flags & (bnot32(COMPARE_FLAGS) | SORT_DIGITSASNUMBERS)) != 0u32 { return fail_i32(ERROR_INVALID_FLAGS) }
     let .Some(loc) = locale_names_sort_by_id(mut state, lcid) else { return fail_i32(ERROR_INVALID_PARAMETER) }
@@ -498,14 +516,14 @@ priv const FIND_ENDS_WITH: u32 = 0x0020_0000u32
 priv const FIND_FROM_START: u32 = 0x0040_0000u32
 priv const FIND_FROM_END: u32 = 0x0080_0000u32
 
-priv fn ordinal_len(addr: u64, n: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn ordinal_len(addr: u64, n: i32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if n < 0i32 { guest_wcslen(addr, DEFAULT_MAX_STR_LEN) } else { n.cast_unsigned().to_u64() }
 }
 
-priv fn ordinal_eq(a: u64, b: u64, len: u64, fold: bool) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn ordinal_eq(a: u64, b: u64, len: u64, fold: bool) -> bool needs { win32_rt_base.GuestIo } {
     for i in 0u64..len {
-        let ca = port_guest_mem.GuestMemSys.rd_u16(a + i * 2u64)
-        let cb = port_guest_mem.GuestMemSys.rd_u16(b + i * 2u64)
+        let .Some(ca) = win32_rt_base.rd_u16_io(a + i * 2u64) else { return false }
+        let .Some(cb) = win32_rt_base.rd_u16_io(b + i * 2u64) else { return false }
         if ca != cb {
             if !fold || wupper_bmp(ca) != wupper_bmp(cb) { return false }
         }
@@ -520,7 +538,7 @@ pub fn find_string_ordinal(
     value: u64,
     m_in: i32,
     ignore_case: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if source == 0u64 || value == 0u64 || n_in < -1i32 || m_in < -1i32 {
         return fail_neg1(ERROR_INVALID_PARAMETER)
     }
@@ -581,7 +599,7 @@ priv fn find_nls_impl(
     val_va: u64,
     m_in: i32,
     found_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost, win32_rt_base.GuestIo } {
     if src_va == 0u64 || val_va == 0u64 || n_in < -1i32 || m_in < -1i32 || n_in == 0i32 || m_in == 0i32 {
         return fail_neg1(ERROR_INVALID_PARAMETER)
     }
@@ -664,7 +682,7 @@ pub fn find_nls_string(
     val_va: u64,
     m: i32,
     found_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost, win32_rt_base.GuestIo } {
     let loc = locale_names_sort_by_id(mut state, lcid)
     find_nls_impl(loc, flags, src_va, n, val_va, m, found_va)
 }
@@ -681,7 +699,7 @@ pub fn find_nls_string_ex(
     ver_va: u64,
     res_va: u64,
     handle: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost, win32_rt_base.GuestIo } {
     if ver_va != 0u64 || res_va != 0u64 || handle != 0u64 {
         return fail_neg1(ERROR_INVALID_PARAMETER)
     }
@@ -728,10 +746,10 @@ priv fn nls_version_fill(
     function: u32,
     info_va: u64,
     loc_opt: Option<ResolvedLocale>,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost, win32_rt_base.GuestIo } {
     if function != NLS_COMPARE_STRING { return fail_bool(ERROR_INVALID_FLAGS) }
     if info_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
-    let size = port_guest_mem.GuestMemSys.rd_u32(info_va)
+    let .Some(size) = win32_rt_base.rd_u32_io(info_va) else { return fail_bool(ERROR_NOACCESS) }
     if size != NLS_VER_LEGACY && size < NLS_VER_FULL { return fail_bool(ERROR_INSUFFICIENT_BUFFER) }
     let .Some(loc) = loc_opt else { return fail_bool(ERROR_INVALID_PARAMETER) }
     let .Some(ver) = nls_table_version(mut state) else { return fail_bool(ERROR_NOT_SUPPORTED) }
@@ -747,24 +765,28 @@ priv fn nls_version_fill(
     WIN32_TRUE
 }
 
-pub fn get_nls_version(mut state: Kernel32CState, function: u32, lcid: u32, info_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+pub fn get_nls_version(mut state: Kernel32CState, function: u32, lcid: u32, info_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost, win32_rt_base.GuestIo } {
     if info_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
-    if port_guest_mem.GuestMemSys.rd_u32(info_va) < NLS_VER_LEGACY { return fail_bool(ERROR_INSUFFICIENT_BUFFER) }
+    let .Some(size) = win32_rt_base.rd_u32_io(info_va) else { return fail_bool(ERROR_NOACCESS) }
+    if size < NLS_VER_LEGACY { return fail_bool(ERROR_INSUFFICIENT_BUFFER) }
     let .Some(loc) = locale_names_sort_by_id(mut state, lcid) else { return fail_bool(ERROR_INVALID_PARAMETER) }
     nls_version_fill(mut state, function, info_va, .Some(move loc))
 }
 
-pub fn get_nls_version_ex(mut state: Kernel32CState, function: u32, name_va: u64, info_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+pub fn get_nls_version_ex(mut state: Kernel32CState, function: u32, name_va: u64, info_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost, win32_rt_base.GuestIo } {
     let loc = resolve_locale_name_w(mut state, name_va)
     nls_version_fill(mut state, function, info_va, loc)
 }
 
-pub fn is_valid_nls_version(mut state: Kernel32CState, function: u32, name_va: u64, info_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+pub fn is_valid_nls_version(mut state: Kernel32CState, function: u32, name_va: u64, info_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32CHost, win32_rt_base.GuestIo } {
     if function != NLS_COMPARE_STRING || info_va == 0u64 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return 0u32
     }
-    let size = port_guest_mem.GuestMemSys.rd_u32(info_va)
+    let .Some(size) = win32_rt_base.rd_u32_io(info_va) else {
+        set_last_error(ERROR_NOACCESS)
+        return 0u32
+    }
     if (size != NLS_VER_LEGACY && size < NLS_VER_FULL) || resolve_locale_name_w(mut state, name_va).is_none() {
         set_last_error(ERROR_INVALID_PARAMETER)
         return 0u32
@@ -773,7 +795,10 @@ pub fn is_valid_nls_version(mut state: Kernel32CState, function: u32, name_va: u
         set_last_error(ERROR_NOT_SUPPORTED)
         return 0u32
     }
-    let saved = port_guest_mem.GuestMemSys.rd_u32(info_va + 4u64)
+    let .Some(saved) = win32_rt_base.rd_u32_io(info_va + 4u64) else {
+        set_last_error(ERROR_NOACCESS)
+        return 0u32
+    }
     if ((saved ^ ver) & bnot32(0xFFu32)) != 0u32 {
         set_last_error(ERROR_SUCCESS)
         return 0u32
@@ -794,10 +819,10 @@ pub fn is_nls_defined_string(
     info_va: u64,
     src_va: u64,
     n_in: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost, win32_rt_base.GuestIo } {
     if function != NLS_COMPARE_STRING { return fail_bool(ERROR_INVALID_FLAGS) }
     if info_va != 0u64 {
-        let sz = port_guest_mem.GuestMemSys.rd_u32(info_va)
+        let .Some(sz) = win32_rt_base.rd_u32_io(info_va) else { return fail_bool(ERROR_NOACCESS) }
         if sz != NLS_VER_LEGACY && sz != NLS_VER_FULL { return fail_bool(ERROR_INSUFFICIENT_BUFFER) }
     }
     if src_va == 0u64 && n_in != 0i32 { return fail_bool(ERROR_INVALID_PARAMETER) }
@@ -805,11 +830,11 @@ pub fn is_nls_defined_string(
     let n = if n_in < 0i32 { guest_wcslen(src_va, DEFAULT_MAX_STR_LEN) + 1u64 } else { n_in.cast_unsigned().to_u64() }
     let i: u64 = 0u64
     while i < n {
-        let unit = port_guest_mem.GuestMemSys.rd_u16(src_va + i * 2u64)
+        let .Some(unit) = win32_rt_base.rd_u16_io(src_va + i * 2u64) else { return fail_bool(ERROR_NOACCESS) }
         i += 1u64
         if unit >= 0xD800u16 && unit <= 0xDBFFu16 {
             if i == n { return WIN32_FALSE }
-            let lo = port_guest_mem.GuestMemSys.rd_u16(src_va + i * 2u64)
+            let .Some(lo) = win32_rt_base.rd_u16_io(src_va + i * 2u64) else { return fail_bool(ERROR_NOACCESS) }
             if lo < 0xDC00u16 || lo > 0xDFFFu16 { return WIN32_FALSE }
             i += 1u64
         } else if unit >= 0xDC00u16 && unit <= 0xF8FFu16 {

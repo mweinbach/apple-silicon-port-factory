@@ -28,7 +28,7 @@ pub enum Kernel32DUnlockedResult {
 
 priv fn enter_ums_scheduling_mode_unlocked(
     info_va: u64,
-) -> Kernel32DUnlockedResult needs { port_guest_mem.GuestMemSys, Kernel32DHost, Kernel32DStateLease } {
+) -> Kernel32DUnlockedResult needs { port_guest_mem.GuestMemSys, Kernel32DHost, Kernel32DStateLease, win32_rt_base.GuestIo } {
     if info_va == 0u64 {
         let .Some(st0) = Kernel32DStateLease.take() else { return .StateUnavailable }
         let dead = st0.destroyed
@@ -135,14 +135,16 @@ priv fn recover_submitted_application_unlocked(
 }
 
 /// Dispatch `EnterUmsSchedulingMode` and internal `INTERNAL_RECOVER_APP_VA`
-/// without holding `Kernel32DState` across guest callbacks.
-pub fn try_dispatch_unlocked(
+/// without holding `Kernel32DState` across guest callbacks, using
+/// `win32_rt_base.GuestIo`.
+pub fn try_dispatch_unlocked_io(
     va: u64,
     a: Win64Args,
 ) -> Kernel32DUnlockedResult needs {
     port_guest_mem.GuestMemSys,
     Kernel32DHost,
     Kernel32DStateLease,
+    win32_rt_base.GuestIo,
 } {
     if va == INTERNAL_RECOVER_APP_VA {
         return recover_submitted_application_unlocked(a.rcx != 0u64, (a.rdx & 0xFFFF_FFFFu64).to_u32())
@@ -153,5 +155,21 @@ pub fn try_dispatch_unlocked(
     match id {
         50u32 => enter_ums_scheduling_mode_unlocked(a.rcx)
         _ => .Fallback
+    }
+}
+
+/// Dispatch `EnterUmsSchedulingMode` and internal `INTERNAL_RECOVER_APP_VA`
+/// without holding `Kernel32DState` across guest callbacks, using
+/// `win32_rt_base.GuestIo.Direct`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> Kernel32DUnlockedResult needs {
+    port_guest_mem.GuestMemSys,
+    Kernel32DHost,
+    Kernel32DStateLease,
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
     }
 }

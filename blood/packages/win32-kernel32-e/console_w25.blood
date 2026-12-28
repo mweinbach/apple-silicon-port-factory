@@ -39,7 +39,7 @@ pub fn k32_get_console_mode(
     state: Kernel32EState,
     handle: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     if resolve_input_handle(state, handle, CONSOLE_READ).is_ok() {
         if store_dword_checked(out_va, state.console_in_mode) is .Err(e) { return fail_bool(e) }
@@ -95,7 +95,7 @@ pub fn k32_set_console_window_info(
     handle: u64,
     absolute: i32,
     rect_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if rect_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     let (sid, _) = match resolve_screen_handle(state, handle, CONSOLE_WRITE) {
         .Ok(v) => v
@@ -238,7 +238,7 @@ priv fn read_console_impl(
     n_chars: u32,
     read_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if read_va == 0u64 || (n_chars > 0u32 && dst_va == 0u64) {
         return fail_bool(ERROR_INVALID_PARAMETER)
     }
@@ -385,11 +385,11 @@ priv fn read_console_impl(
     WIN32_TRUE
 }
 
-pub fn k32_read_console_a(mut st: Kernel32EState, h: u64, dst: u64, n: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_read_console_a(mut st: Kernel32EState, h: u64, dst: u64, n: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     read_console_impl(mut st, h, dst, n, out, false)
 }
 
-pub fn k32_read_console_w(mut st: Kernel32EState, h: u64, dst: u64, n: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_read_console_w(mut st: Kernel32EState, h: u64, dst: u64, n: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     read_console_impl(mut st, h, dst, n, out, true)
 }
 
@@ -497,7 +497,7 @@ priv fn write_console_impl(
     n_chars: u32,
     written_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     if n_chars > 0u32 && src_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     if written_va != 0u64 {
         if store_dword_checked(written_va, 0u32) is .Err(e) { return fail_bool(e) }
@@ -660,10 +660,10 @@ priv fn write_console_impl(
     WIN32_TRUE
 }
 
-pub fn k32_write_console_a(mut st: Kernel32EState, h: u64, src: u64, n: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_write_console_a(mut st: Kernel32EState, h: u64, src: u64, n: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     write_console_impl(mut st, h, src, n, out, false)
 }
 
-pub fn k32_write_console_w(mut st: Kernel32EState, h: u64, src: u64, n: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+pub fn k32_write_console_w(mut st: Kernel32EState, h: u64, src: u64, n: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost, win32_rt_base.GuestIo } {
     write_console_impl(mut st, h, src, n, out, true)
 }

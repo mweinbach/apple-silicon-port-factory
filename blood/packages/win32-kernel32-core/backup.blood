@@ -99,7 +99,7 @@ priv fn backup_stream_read(
     handle: u64,
     buf_va: u64,
     amount: u64,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     let copied: u64 = 0u64
     if s.position < BACKUP_HEADER_SIZE {
         let start = s.position
@@ -144,7 +144,7 @@ priv fn backup_stream_restore(
     handle: u64,
     buf_va: u64,
     n: u64,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     let copied: u64 = 0u64
     if s.position < BACKUP_HEADER_SIZE {
         let start = s.position
@@ -212,13 +212,13 @@ priv fn backup_stream_restore(
     .Ok(())
 }
 
-priv fn backup_check_writable(ptr: u64, bytes: u64) -> Result<(), u32> needs { Kernel32CoreHost } {
+priv fn backup_check_writable(ptr: u64, bytes: u64) -> Result<(), u32> needs { Kernel32CoreHost, win32_rt_base.GuestIo } {
     if bytes != 0u64 && ptr == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
     if !guest_accessible(ptr, bytes, true) { return .Err(ERROR_NOACCESS) }
     .Ok(())
 }
 
-priv fn backup_read_slot(slot_va: u64) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+priv fn backup_read_slot(slot_va: u64) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     if slot_va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
     guest_rd_u64(slot_va)
 }
@@ -228,7 +228,7 @@ priv fn backup_close_slot(
     id: u64,
     slot_va: u64,
     writing: bool,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     if id == 0u64 { return .Ok(()) }
     let .Some(s) = state.backup_streams.get_view(id) else {
         return .Err(ERROR_INVALID_PARAMETER)
@@ -266,7 +266,7 @@ priv fn backup_read_impl(
     abort: i32,
     security: i32,
     slot_va: u64,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     let id = match backup_read_slot(slot_va) {
         .Ok(v) => v
         .Err(e) => return .Err(e)
@@ -349,7 +349,7 @@ priv fn backup_write_impl(
     abort: i32,
     security: i32,
     slot_va: u64,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     let id = match backup_read_slot(slot_va) {
         .Ok(v) => v
         .Err(e) => return .Err(e)
@@ -424,7 +424,7 @@ priv fn backup_seek_impl(
     low_va: u64,
     high_va: u64,
     slot_va: u64,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     let id = match backup_read_slot(slot_va) {
         .Ok(v) => v
         .Err(e) => return .Err(e)
@@ -475,7 +475,7 @@ pub fn op_backup_read(
     abort: i32,
     security: i32,
     slot_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     backup_finish(backup_read_impl(
         mut state, handle, buf_va, capacity, transferred_va, abort, security, slot_va,
     ))
@@ -491,7 +491,7 @@ pub fn op_backup_write(
     abort: i32,
     security: i32,
     slot_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     backup_finish(backup_write_impl(
         mut state, handle, buf_va, amount, transferred_va, abort, security, slot_va,
     ))
@@ -506,7 +506,7 @@ pub fn op_backup_seek(
     skipped_low_va: u64,
     skipped_high_va: u64,
     slot_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost, win32_rt_base.GuestIo } {
     let distance = seek_low.to_u64() | (seek_high.to_u64() << 32u32)
     backup_finish(backup_seek_impl(
         mut state, handle, distance, skipped_low_va, skipped_high_va, slot_va,

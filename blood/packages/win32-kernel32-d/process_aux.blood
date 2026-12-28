@@ -227,7 +227,7 @@ priv fn op_pss_capture_snapshot(
     process: u64,
     flags: u32,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     let saved_outer = get_last_err()
     defer set_last_err(saved_outer)
     if pss_check_local(process) is .Err(e) { return e }
@@ -328,7 +328,7 @@ priv fn op_pss_query_snapshot(
     class: u32,
     out_va: u64,
     len: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     let .Some(snap) = st.pss_snapshots.get_view(handle) else {
         return win32_abi_core.ERROR_INVALID_HANDLE
     }
@@ -376,7 +376,7 @@ priv fn op_pss_free_snapshot(
 priv fn toolhelp_check_heap_output(
     out_va: u64,
     min_bytes: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 {
         set_last_err(win32_abi_core.ERROR_INVALID_PARAMETER)
         return false
@@ -403,7 +403,7 @@ priv fn op_heap32_list(
     snapshot: u64,
     out_va: u64,
     first: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if !toolhelp_check_heap_output(out_va, HEAPLIST_BYTES) {
         return win32_abi_core.FALSE
     }
@@ -433,7 +433,7 @@ priv fn op_heap32_entry(
     is_first: bool,
     first_pid: u32,
     first_heap_id: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if !toolhelp_check_heap_output(out_va, HEAPENTRY_BYTES) {
         return win32_abi_core.FALSE
     }
@@ -491,7 +491,7 @@ priv fn op_wer_get_flags(
     st: Kernel32DState,
     process: u64,
     flags_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if flags_va == 0u64 { return win32_abi_core.E_INVALIDARG }
     if Kernel32DHost.wer_get_flags(process) is .Some(res) {
         return match res {
@@ -517,7 +517,7 @@ priv fn op_wer_register_file(
     file_va: u64,
     kind: u32,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if file_va == 0u64 || kind == 0u32 || kind >= WER_REG_FILE_TYPE_MAX {
         return win32_abi_core.E_INVALIDARG
     }
@@ -532,7 +532,7 @@ priv fn op_wer_register_file(
 priv fn op_wer_unregister_file(
     mut st: Kernel32DState,
     file_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if file_va == 0u64 { return win32_abi_core.E_INVALIDARG }
     let .Ok(units) = read_wide_units_capped(file_va, 32768u64) else { return win32_abi_core.E_INVALIDARG }
     let path = u16_units_to_str_lossy(units.view_of())
@@ -575,7 +575,7 @@ priv fn op_wer_register_exception_module(
     mut st: Kernel32DState,
     dll_va: u64,
     ctx: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if dll_va == 0u64 { return win32_abi_core.E_INVALIDARG }
     let .Ok(units) = read_wide_units_capped(dll_va, 261u64) else { return win32_abi_core.E_INVALIDARG }
     let dll = u16_units_to_str_lossy(units.view_of())
@@ -604,7 +604,7 @@ priv fn op_wer_unregister_exception_module(
     mut st: Kernel32DState,
     dll_va: u64,
     ctx: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if dll_va == 0u64 { return win32_abi_core.E_INVALIDARG }
     let .Ok(units) = read_wide_units_capped(dll_va, 32768u64) else { return win32_abi_core.E_INVALIDARG }
     let dll = u16_units_to_str_lossy(units.view_of())
@@ -633,7 +633,7 @@ priv fn op_register_application_restart(
     mut st: Kernel32DState,
     cmd_va: u64,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if (flags & (RESTART_VALID_FLAGS ^ std.u32.MAX)) != 0u32 { return win32_abi_core.E_INVALIDARG }
     let .Ok(units) = read_wide_units_capped(cmd_va, RESTART_MAX_CMD_LINE + 1u64) else {
         return win32_abi_core.E_INVALIDARG
@@ -650,7 +650,7 @@ priv fn op_get_application_restart_settings(
     cmd_va: u64,
     size_va: u64,
     flags_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost, win32_rt_base.GuestIo } {
     if !Kernel32DHost.is_self_process(process) || size_va == 0u64 {
         return win32_abi_core.E_INVALIDARG
     }
