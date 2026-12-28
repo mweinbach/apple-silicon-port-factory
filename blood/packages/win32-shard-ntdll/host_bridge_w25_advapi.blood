@@ -489,12 +489,12 @@ priv fn wh_w25_ab_open_process_token(
     defer wh_scratch_free(sc)
     let saved = win32_rt_base.tls_get_last_error()
     defer win32_rt_base.tls_set_last_error(saved)
-    let (ok, err): (bool, u32) = provide { WaveAdvapi32BHost(sh.share()) } {
+    let (ok, err): (bool, u32) = provide { WaveAdvapi32BHost(sh.share()), port_wave_abi.WaveGuestIo } {
         sh.with { tbl =>
             match tbl.claim<Vec<win32_advapi32_b.Advapi32BState>>(SLOT_ADVAPI32_B, 0u64) {
                 .Claimed { lease, value } => {
                     if value.is_empty() { value.push(win32_advapi32_b.Advapi32BState.new()) }
-                    let r = win32_advapi32_b.open_process_token_inner(mut value[0], proc_h, access, sc.0) != 0i32
+                    let r = win32_advapi32_b.open_process_token_inner_io(mut value[0], proc_h, access, sc.0) != 0i32
                     let e = if r { 0u32 } else { win32_rt_base.tls_get_last_error() }
                     tbl.release<Vec<win32_advapi32_b.Advapi32BState>>(SLOT_ADVAPI32_B, move lease, move value)
                     (r, e)
@@ -516,12 +516,12 @@ priv fn wh_w25_ab_get_token_info(
 ) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     let saved = win32_rt_base.tls_get_last_error()
     defer win32_rt_base.tls_set_last_error(saved)
-    provide { WaveAdvapi32BHost(sh.share()) } {
+    provide { WaveAdvapi32BHost(sh.share()), port_wave_abi.WaveGuestIo } {
         sh.with { tbl =>
             match tbl.claim<Vec<win32_advapi32_b.Advapi32BState>>(SLOT_ADVAPI32_B, 0u64) {
                 .Claimed { lease, value } => {
                     if value.is_empty() { value.push(win32_advapi32_b.Advapi32BState.new()) }
-                    let r = win32_advapi32_b.get_token_information_inner(mut value[0], tok, cls, out_va, size, ret_va) != 0i32
+                    let r = win32_advapi32_b.get_token_information_inner_io(mut value[0], tok, cls, out_va, size, ret_va) != 0i32
                     let e = if r { 0u32 } else { win32_rt_base.tls_get_last_error() }
                     tbl.release<Vec<win32_advapi32_b.Advapi32BState>>(SLOT_ADVAPI32_B, move lease, move value)
                     e
@@ -543,12 +543,12 @@ priv fn wh_w25_ab_adjust_privs(
 ) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     let saved = win32_rt_base.tls_get_last_error()
     defer win32_rt_base.tls_set_last_error(saved)
-    provide { WaveAdvapi32BHost(sh.share()) } {
+    provide { WaveAdvapi32BHost(sh.share()), port_wave_abi.WaveGuestIo } {
         sh.with { tbl =>
             match tbl.claim<Vec<win32_advapi32_b.Advapi32BState>>(SLOT_ADVAPI32_B, 0u64) {
                 .Claimed { lease, value } => {
                     if value.is_empty() { value.push(win32_advapi32_b.Advapi32BState.new()) }
-                    let _ = win32_advapi32_b.adjust_token_privileges_inner(
+                    let _ = win32_advapi32_b.adjust_token_privileges_inner_io(
                         mut value[0], tok, if disable_all { 1i32 } else { 0i32 }, new_va, size, prev_va, ret_va,
                     )
                     let e = win32_rt_base.tls_get_last_error()
@@ -568,12 +568,12 @@ priv fn wh_w25_ab_privilege_check(
     res_va: u64,
     win32: bool,
 ) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    provide { WaveAdvapi32BHost(sh.share()) } {
+    provide { WaveAdvapi32BHost(sh.share()), port_wave_abi.WaveGuestIo } {
         sh.with { tbl =>
             match tbl.claim<Vec<win32_advapi32_b.Advapi32BState>>(SLOT_ADVAPI32_B, 0u64) {
                 .Claimed { lease, value } => {
                     if value.is_empty() { value.push(win32_advapi32_b.Advapi32BState.new()) }
-                    let ec = win32_advapi32_b.privilege_check_inner(mut value[0], tok, req_va, res_va, win32)
+                    let ec = win32_advapi32_b.privilege_check_inner_io(mut value[0], tok, req_va, res_va, win32)
                     tbl.release<Vec<win32_advapi32_b.Advapi32BState>>(SLOT_ADVAPI32_B, move lease, move value)
                     ec
                 }
@@ -901,17 +901,17 @@ priv fn wh_w25_ab_convert_string_sd_domain(
     output: u64,
     size: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    provide { WaveAdvapi32BHost(sh.share()) } {
+    provide { WaveAdvapi32BHost(sh.share()), port_wave_abi.WaveGuestIo } {
         sh.with { tbl =>
             match tbl.claim<Vec<win32_advapi32_b.Advapi32BState>>(SLOT_ADVAPI32_B, 0u64) {
                 .Claimed { lease, value } => {
                     if value.is_empty() { value.push(win32_advapi32_b.Advapi32BState.new()) }
                     let r = if !has_domain {
-                        win32_advapi32_b.convert_string_sd_to_sd_root_domain_w(mut value[0], root, text, revision, output, size)
+                        win32_advapi32_b.convert_string_sd_to_sd_root_domain_w_io(mut value[0], root, text, revision, output, size)
                     } else if wide {
-                        win32_advapi32_b.convert_string_sd_to_sd_domain_w(mut value[0], domain, root, text, revision, output, size)
+                        win32_advapi32_b.convert_string_sd_to_sd_domain_w_io(mut value[0], domain, root, text, revision, output, size)
                     } else {
-                        win32_advapi32_b.convert_string_sd_to_sd_domain_a(mut value[0], domain, root, text, revision, output, size)
+                        win32_advapi32_b.convert_string_sd_to_sd_domain_a_io(mut value[0], domain, root, text, revision, output, size)
                     }
                     tbl.release<Vec<win32_advapi32_b.Advapi32BState>>(SLOT_ADVAPI32_B, move lease, move value)
                     r
@@ -934,12 +934,12 @@ priv fn wh_w25_ab_convert_sd_to_string_root_domain_w(
     output: u64,
     len: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    provide { WaveAdvapi32BHost(sh.share()) } {
+    provide { WaveAdvapi32BHost(sh.share()), port_wave_abi.WaveGuestIo } {
         sh.with { tbl =>
             match tbl.claim<Vec<win32_advapi32_b.Advapi32BState>>(SLOT_ADVAPI32_B, 0u64) {
                 .Claimed { lease, value } => {
                     if value.is_empty() { value.push(win32_advapi32_b.Advapi32BState.new()) }
-                    let r = win32_advapi32_b.convert_sd_to_string_sd_root_domain_w(mut value[0], root, sd, revision, info, output, len)
+                    let r = win32_advapi32_b.convert_sd_to_string_sd_root_domain_w_io(mut value[0], root, sd, revision, info, output, len)
                     tbl.release<Vec<win32_advapi32_b.Advapi32BState>>(SLOT_ADVAPI32_B, move lease, move value)
                     r
                 }
@@ -958,12 +958,12 @@ priv fn wh_w25_ab_lsa_manage_sidmap(
     op_input: u64,
     op_output: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    provide { WaveAdvapi32BHost(sh.share()) } {
+    provide { WaveAdvapi32BHost(sh.share()), port_wave_abi.WaveGuestIo } {
         sh.with { tbl =>
             match tbl.claim<Vec<win32_advapi32_b.Advapi32BState>>(SLOT_ADVAPI32_B, 0u64) {
                 .Claimed { lease, value } => {
                     if value.is_empty() { value.push(win32_advapi32_b.Advapi32BState.new()) }
-                    let rc = win32_advapi32_b.lsa_lookup_manage_sid_name_mapping(mut value[0], op_type, op_input, op_output)
+                    let rc = win32_advapi32_b.lsa_lookup_manage_sid_name_mapping_io(mut value[0], op_type, op_input, op_output)
                     tbl.release<Vec<win32_advapi32_b.Advapi32BState>>(SLOT_ADVAPI32_B, move lease, move value)
                     rc.cast_unsigned()
                 }

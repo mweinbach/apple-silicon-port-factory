@@ -191,6 +191,7 @@ priv fn wb26_win32u_core_try_internal(
 ) -> Option<UnlockedDispatchOutcome> needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
     win32_win32u_core.Win32uCoreStateLease,
 } {
     let base = win32_win32u_core.INTERNAL_W25_BASE
@@ -253,7 +254,7 @@ priv fn wb26_win32u_core_try_internal(
         let .Some(st) = win32_win32u_core.Win32uCoreStateLease.take() else {
             return .Some(.StateUnavailable)
         }
-        let hit = win32_win32u_core.sprite_compose_desktop_guest_va(
+        let hit = win32_win32u_core.sprite_compose_desktop_guest_va_io(
             st,
             wb3e_lo32_i(req.rcx),
             wb3e_hi32_i(req.rcx),
@@ -472,6 +473,7 @@ priv fn wb26_win32u_core_try_sprite_export(
 ) -> Option<UnlockedDispatchOutcome> needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
     win32_win32u_core.Win32uCoreStateLease,
 } {
     let id = win32_win32u_core.export_id_from_va(req.va)?
@@ -480,7 +482,7 @@ priv fn wb26_win32u_core_try_sprite_export(
         return .Some(.StateUnavailable)
     }
     let rax_opt = provide { WaveWin32uCoreHost(sh.share()) } {
-        win32_win32u_core.dispatch_by_id_with_host(mut st, id, a)
+        win32_win32u_core.dispatch_by_id_with_host_io(mut st, id, a)
     }
     wb26_sync_sprite_counts(st)
     let dead_hbms = win32_win32u_core.sprite_take_pending_delete_hbms(mut st)
@@ -508,15 +510,17 @@ priv fn wb26_sprite_compose_guest(
     let saved_le = win32_rt_base.tls_get_last_error()
     defer win32_rt_base.tls_set_last_error(saved_le)
     if wb_dwm_enabled() != .Some(true) { return }
-    let _ = sh.with { tbl =>
-        match tbl.claim<Vec<win32_win32u_core.Win32uCoreState>>(SLOT_WIN32U_CORE, WB_SIB_TIMEOUT_NS) {
-            .Claimed { lease, value } => {
-                if !value.is_empty() {
-                    let _ = win32_win32u_core.sprite_compose_desktop_guest_va(value[0u64], x, y, w, h, dib_va)
+    let _ = provide { port_wave_abi.WaveGuestIo } {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_win32u_core.Win32uCoreState>>(SLOT_WIN32U_CORE, WB_SIB_TIMEOUT_NS) {
+                .Claimed { lease, value } => {
+                    if !value.is_empty() {
+                        let _ = win32_win32u_core.sprite_compose_desktop_guest_va_io(value[0u64], x, y, w, h, dib_va)
+                    }
+                    tbl.release<Vec<win32_win32u_core.Win32uCoreState>>(SLOT_WIN32U_CORE, move lease, move value)
                 }
-                tbl.release<Vec<win32_win32u_core.Win32uCoreState>>(SLOT_WIN32U_CORE, move lease, move value)
+                .Invalid | .Reentrant | .Contended => {}
             }
-            .Invalid | .Reentrant | .Contended => {}
         }
     }
 }

@@ -577,18 +577,20 @@ priv fn wb_call_gdi32_internal(
             let old_va = wb_arg(args, 2u64)
             if old_va != 0u64 && !wb_probe(old_va, 4u64, true) { return .Some(0u64) }
             wb_ensure_gdi_a_dc(hdc)
-            let r = sh.with { tbl =>
-                match tbl.claim<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, WB_SIB_TIMEOUT_NS) {
-                    .Claimed { lease, value } => {
-                        let v = if sib_gdi_a_ensure_init(mut value) {
-                            win32_gdi32_a.set_miter_limit_bits_local(mut value[0u64], hdc, bits, old_va)
-                        } else {
-                            0i32
+            let r = provide { port_wave_abi.WaveGuestIo } {
+                sh.with { tbl =>
+                    match tbl.claim<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, WB_SIB_TIMEOUT_NS) {
+                        .Claimed { lease, value } => {
+                            let v = if sib_gdi_a_ensure_init(mut value) {
+                                win32_gdi32_a.set_miter_limit_bits_local_io(mut value[0u64], hdc, bits, old_va)
+                            } else {
+                                0i32
+                            }
+                            tbl.release<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, move lease, move value)
+                            v
                         }
-                        tbl.release<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, move lease, move value)
-                        v
+                        .Invalid | .Reentrant | .Contended => 0i32
                     }
-                    .Invalid | .Reentrant | .Contended => 0i32
                 }
             }
             .Some(wb_i32_u64(r))
@@ -679,18 +681,20 @@ priv fn wb_call_gdi32_internal(
             if pal_va == 0u64 || n == 0u64 || n > 0xFFFFu64 || !wb_probe(pal_va, 4u64 + n * 4u64, false) {
                 return .Some(0u64)
             }
-            let h = sh.with { tbl =>
-                match tbl.claim<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, WB_SIB_TIMEOUT_NS) {
-                    .Claimed { lease, value } => {
-                        let v = if sib_gdi_a_ensure_init(mut value) {
-                            win32_gdi32_a.create_palette_internal_local(mut value[0u64], pal_va, cnt)
-                        } else {
-                            0u64
+            let h = provide { port_wave_abi.WaveGuestIo } {
+                sh.with { tbl =>
+                    match tbl.claim<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, WB_SIB_TIMEOUT_NS) {
+                        .Claimed { lease, value } => {
+                            let v = if sib_gdi_a_ensure_init(mut value) {
+                                win32_gdi32_a.create_palette_internal_local_io(mut value[0u64], pal_va, cnt)
+                            } else {
+                                0u64
+                            }
+                            tbl.release<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, move lease, move value)
+                            v
                         }
-                        tbl.release<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, move lease, move value)
-                        v
+                        .Invalid | .Reentrant | .Contended => 0u64
                     }
-                    .Invalid | .Reentrant | .Contended => 0u64
                 }
             }
             .Some(h)

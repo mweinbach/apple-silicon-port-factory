@@ -12,12 +12,13 @@ priv fn try_bridge_unlocked_gdi32_a(
 ) -> UnlockedDispatchOutcome needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
     win32_gdi32_a.Gdi32AStateLease,
 } {
     let a = win32_gdi32_a.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
     let pending: std.sync.Shared<std.sync.Mutex<Vec<WbPendingTextBlit>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
     let res = provide { WaveGdi32AHost(sh.share(), WbGdiASnap {}, pending.share()) } {
-        win32_gdi32_a.try_dispatch_unlocked(req.va, a)
+        win32_gdi32_a.try_dispatch_unlocked_io(req.va, a)
     }
     std.sync.Shared.release_mutex(move pending)
     match res {
@@ -34,6 +35,7 @@ priv fn bridge_gdi32_a(
 ) -> port_wave_abi.WaveCallReply needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     let gdc_va = win32_gdi32_a.INTERNAL_DELETE_DC_VA
         + (win32_gdi32_a.INTERNAL_SLOT_GET_DEVICE_CAPS.to_u64() * win32_gdi32_a.DISPATCH_STRIDE)
@@ -68,11 +70,12 @@ priv fn try_bridge_unlocked_gdi32_b(
 ) -> UnlockedDispatchOutcome needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
     win32_gdi32_b.Gdi32BStateLease,
 } {
     let a = win32_gdi32_b.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
     let res = provide { WaveGdi32BHost(sh.share()) } {
-        win32_gdi32_b.try_dispatch_unlocked(req.va, a)
+        win32_gdi32_b.try_dispatch_unlocked_io(req.va, a)
     }
     match res {
         .Handled(rax) => .Replied(port_wave_abi.WaveCallReply.continue_rax(rax))
@@ -88,6 +91,7 @@ priv fn bridge_gdi32_b(
 ) -> port_wave_abi.WaveCallReply needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     let rep = provide { WaveGdi32BHost(sh.share()) } {
         dispatch_body_gdi32_b(mut st, req)
@@ -102,6 +106,7 @@ priv fn try_bridge_unlocked_win32u_core(
 ) -> UnlockedDispatchOutcome needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
     win32_win32u_core.Win32uCoreStateLease,
 } {
     if req.va == win32_win32u_core.INTERNAL_W25_BASE {
@@ -114,13 +119,13 @@ priv fn try_bridge_unlocked_win32u_core(
     let a = win32_win32u_core.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
     if req.va == win32_win32u_core.INTERNAL_W25_BASE + 2u64 * win32_win32u_core.DISPATCH_STRIDE {
         let r = provide { WaveWin32uCoreHost(sh.share()) } {
-            win32_win32u_core.query_config2_nt(a.u32(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64))
+            win32_win32u_core.query_config2_nt_io(a.u32(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64))
         }
         return .Replied(port_wave_abi.WaveCallReply.continue_rax(r.to_u64()))
     }
     if req.va == win32_win32u_core.INTERNAL_W25_BASE + 3u64 * win32_win32u_core.DISPATCH_STRIDE {
         let r = provide { WaveWin32uCoreHost(sh.share()) } {
-            win32_win32u_core.set_config2_nt(a.u32(0u64), a.arg(1u64), a.u32(2u64), a.arg(3u64), a.arg(4u64))
+            win32_win32u_core.set_config2_nt_io(a.u32(0u64), a.arg(1u64), a.u32(2u64), a.arg(3u64), a.arg(4u64))
         }
         return .Replied(port_wave_abi.WaveCallReply.continue_rax(r.to_u64()))
     }
@@ -150,6 +155,7 @@ priv fn bridge_win32u_core(
 ) -> port_wave_abi.WaveCallReply needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     let before_glass = win32_win32u_core.start_glass_state(st)
     let is_show_glass = req.va == win32_win32u_core.DISPATCH_BASE + 465u64 * win32_win32u_core.DISPATCH_STRIDE
@@ -191,6 +197,7 @@ priv fn bridge_win32u_b(
 ) -> port_wave_abi.WaveCallReply needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     provide { WaveWin32uBHost(sh.share()) } {
         dispatch_body_win32u_b(mut st, req)
@@ -203,6 +210,7 @@ priv fn try_bridge_unlocked_win32u_c(
 ) -> UnlockedDispatchOutcome needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
     win32_win32u_c.Win32uCStateLease,
 } {
     if req.va == win32_win32u_c.INTERNAL_W25_BASE {
@@ -213,7 +221,7 @@ priv fn try_bridge_unlocked_win32u_c(
     }
     let a = win32_win32u_c.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
     let res = provide { WaveWin32uCHost(sh.share()) } {
-        win32_win32u_c.try_dispatch_unlocked(req.va, a)
+        win32_win32u_c.try_dispatch_unlocked_io(req.va, a)
     }
     match res {
         .Handled(rax) => .Replied(port_wave_abi.WaveCallReply.continue_rax(rax))
@@ -229,6 +237,7 @@ priv fn bridge_win32u_c(
 ) -> port_wave_abi.WaveCallReply needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     if req.va == win32_win32u_c.DISPATCH_BASE + 141u64 * win32_win32u_c.DISPATCH_STRIDE {
         return wb5f_win32u_c_hide_pointer_contact(sh, mut st, req)
@@ -256,10 +265,11 @@ priv fn bridge_win32u_d(
 ) -> port_wave_abi.WaveCallReply needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     if req.va == win32_win32u_d.INTERNAL_W25_BASE {
         provide { WaveWin32uDHost(sh.share()) } {
-            win32_win32u_d.on_begin_size_drag(mut st, req.rcx, req.rdx, req.r8, req.r9 != 0u64)
+            win32_win32u_d.on_begin_size_drag_io(mut st, req.rcx, req.rdx, req.r8, req.r9 != 0u64)
         }
         return port_wave_abi.WaveCallReply.continue_rax(1u64)
     }
@@ -297,12 +307,13 @@ priv fn try_bridge_unlocked_win32u_e(
 ) -> UnlockedDispatchOutcome needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
     win32_win32u_e.Win32uEStateLease,
 } {
     let a = win32_win32u_e.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
     if req.va == win32_win32u_e.INTERNAL_W25_BASE + 1u64 * win32_win32u_e.DISPATCH_STRIDE {
         let sres = provide { WaveWin32uEHost(sh.share()) } {
-            win32_win32u_e.spi_set_touchpad_parameters_unlocked(wb_u32(req.rcx), req.rdx, wb_u32(req.r8))
+            win32_win32u_e.spi_set_touchpad_parameters_unlocked_io(wb_u32(req.rcx), req.rdx, wb_u32(req.r8))
         }
         return match sres {
             .Handled(rax) => .Replied(port_wave_abi.WaveCallReply.continue_rax(rax))
@@ -315,7 +326,7 @@ priv fn try_bridge_unlocked_win32u_e(
         return .Replied(port_wave_abi.WaveCallReply.continue_rax(1u64))
     }
     let res = provide { WaveWin32uEHost(sh.share()) } {
-        win32_win32u_e.try_dispatch_unlocked(req.va, a)
+        win32_win32u_e.try_dispatch_unlocked_io(req.va, a)
     }
     match res {
         .Handled(rax) => .Replied(port_wave_abi.WaveCallReply.continue_rax(rax))
@@ -331,6 +342,7 @@ priv fn bridge_win32u_e(
 ) -> port_wave_abi.WaveCallReply needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     if wb6_win32u_e_try_internal(sh, mut st, req) is .Some(irep) {
         return irep
@@ -404,6 +416,7 @@ priv fn bridge_win32u_f(
 ) -> port_wave_abi.WaveCallReply needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     if wb5f_win32u_f_try_internal(sh, mut st, req) is .Some(irep) {
         return irep

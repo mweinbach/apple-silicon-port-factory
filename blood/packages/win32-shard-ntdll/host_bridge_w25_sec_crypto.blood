@@ -173,14 +173,14 @@ priv fn wh_w25_should_forward_low_resources(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     service_name: str,
 ) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    provide { WaveSechostCfgmgrHost(sh.share()) } {
+    provide { WaveSechostCfgmgrHost(sh.share()), port_wave_abi.WaveGuestIo } {
         let begin: win32_sechost_cfgmgr_ext.SvchostNotifyBegin = sh.with { tbl =>
             match tbl.claim<Vec<win32_sechost_cfgmgr_ext.SechostCfgmgrState>>(SLOT_SECHOST_CFGMGR_EXT, 0u64) {
                 .Claimed { lease, value } => {
                     let b = if value.is_empty() {
                         win32_sechost_cfgmgr_ext.SvchostNotifyBegin.Done(true)
                     } else {
-                        win32_sechost_cfgmgr_ext.svchost_notify_begin(mut value[0], service_name)
+                        win32_sechost_cfgmgr_ext.svchost_notify_begin_io(mut value[0], service_name)
                     }
                     tbl.release<Vec<win32_sechost_cfgmgr_ext.SechostCfgmgrState>>(SLOT_SECHOST_CFGMGR_EXT, move lease, move value)
                     b
@@ -200,7 +200,7 @@ priv fn wh_w25_should_forward_low_resources(
                             let fwd = if value.is_empty() {
                                 false
                             } else {
-                                win32_sechost_cfgmgr_ext.svchost_notify_finish(mut value[0], call, rc_opt)
+                                win32_sechost_cfgmgr_ext.svchost_notify_finish_io(mut value[0], call, rc_opt)
                             }
                             tbl.release<Vec<win32_sechost_cfgmgr_ext.SechostCfgmgrState>>(SLOT_SECHOST_CFGMGR_EXT, move lease, move value)
                             fwd
@@ -808,12 +808,12 @@ priv fn wh_w25_lsa_lookup_names2(
         port_guest_mem.GuestMemSys.wr_u64(e + 8u64, cur)
         cur += blen + 2u64
     }
-    let st_u: u32 = provide { WaveAdvapi32BHost(sh.share()) } {
+    let st_u: u32 = provide { WaveAdvapi32BHost(sh.share()), port_wave_abi.WaveGuestIo } {
         sh.with { tbl =>
             match tbl.claim<Vec<win32_advapi32_b.Advapi32BState>>(SLOT_ADVAPI32_B, 0u64) {
                 .Claimed { lease, value } => {
                     if value.is_empty() { value.push(win32_advapi32_b.Advapi32BState.new()) }
-                    let rc = win32_advapi32_b.lsa_lookup_names_2(mut value[0], policy, flags, count, arr_va, dom_va, ent_va)
+                    let rc = win32_advapi32_b.lsa_lookup_names_2_io(mut value[0], policy, flags, count, arr_va, dom_va, ent_va)
                     tbl.release<Vec<win32_advapi32_b.Advapi32BState>>(SLOT_ADVAPI32_B, move lease, move value)
                     rc.cast_unsigned()
                 }
@@ -856,12 +856,12 @@ priv fn wh_w25_lsa_lookup_sids(
         port_guest_mem.GuestMemSys.wr_u64(arr_va + i * 8u64, cur)
         cur += blen + 8u64
     }
-    let st_u: u32 = provide { WaveAdvapi32BHost(sh.share()) } {
+    let st_u: u32 = provide { WaveAdvapi32BHost(sh.share()), port_wave_abi.WaveGuestIo } {
         sh.with { tbl =>
             match tbl.claim<Vec<win32_advapi32_b.Advapi32BState>>(SLOT_ADVAPI32_B, 0u64) {
                 .Claimed { lease, value } => {
                     if value.is_empty() { value.push(win32_advapi32_b.Advapi32BState.new()) }
-                    let rc = win32_advapi32_b.lsa_lookup_sids(mut value[0], policy, count, arr_va, dom_va, ent_va)
+                    let rc = win32_advapi32_b.lsa_lookup_sids_io(mut value[0], policy, count, arr_va, dom_va, ent_va)
                     tbl.release<Vec<win32_advapi32_b.Advapi32BState>>(SLOT_ADVAPI32_B, move lease, move value)
                     rc.cast_unsigned()
                 }

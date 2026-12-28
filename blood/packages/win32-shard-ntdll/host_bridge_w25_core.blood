@@ -608,11 +608,11 @@ priv fn wh_w25_record_unload_event(
     path: str,
 ) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     defer port_wave_abi.shared_table_release(move sh)
-    provide { WaveNtdllBHost(sh.share()) } {
+    provide { WaveNtdllBHost(sh.share()), port_wave_abi.WaveGuestIo } {
         sh.with { tbl =>
             if tbl.claim<Vec<win32_ntdll_b.NtdllBState>>(SLOT_NTDLL_B, 0u64) is .Claimed { lease, value } {
                 if !value.is_empty() {
-                    win32_ntdll_b.record_unload_event(mut value[0u64], base, size, path)
+                    win32_ntdll_b.record_unload_event_io(mut value[0u64], base, size, path)
                 }
                 tbl.release<Vec<win32_ntdll_b.NtdllBState>>(SLOT_NTDLL_B, move lease, move value)
             }
@@ -747,12 +747,12 @@ priv fn wh_w25_dbg_buf_publish_bt(
     data: [u8],
 ) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     if buf == 0u64 { return WH_ST_INVALID_PARAMETER }
-    let sib: Option<i32> = provide { WaveNtdllCHost(sh.share()) } {
+    let sib: Option<i32> = provide { WaveNtdllCHost(sh.share()), port_wave_abi.WaveGuestIo } {
         sh.with { tbl =>
             match tbl.claim<Vec<win32_ntdll_c.NtdllCState>>(SLOT_NTDLL_C, 0u64) {
                 .Claimed { lease, value } => {
                     let out: Option<i32> = if !value.is_empty() {
-                        let st_u = win32_ntdll_c.debug_buffer_publish(
+                        let st_u = win32_ntdll_c.debug_buffer_publish_io(
                             mut value[0], buf, owner, pid, win32_ntdll_c.PDI_BACKTRACES, data,
                         )
                         .Some(st_u.cast_signed())

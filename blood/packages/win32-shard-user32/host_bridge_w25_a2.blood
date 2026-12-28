@@ -203,7 +203,7 @@ priv fn wbw25a2_imm_init_window_ctx(
     if hwnd == 0u64 { return }
     let .Some(snap) = wb_win_snap(hwnd) else { return }
     if (snap.style & 0x4000_0000u32) != 0u32 || snap.parent == WB_HWND_MESSAGE { return }
-    provide { WaveImm32ExtHost(sh.share()) } {
+    provide { WaveImm32ExtHost(sh.share()), port_wave_abi.WaveGuestIo } {
         sh.with { tbl =>
             if tbl.claim<Vec<win32_imm32_ext.Imm32ExtState>>(SLOT_IMM32_EXT, 0u64) is .Claimed { lease, value } {
                 if value.is_empty() {
@@ -212,7 +212,7 @@ priv fn wbw25a2_imm_init_window_ctx(
                     }
                 }
                 if !value.is_empty() {
-                    win32_imm32_ext.initialize_window_context(mut value[0u64])
+                    win32_imm32_ext.initialize_window_context_io(mut value[0u64])
                 }
                 tbl.release<Vec<win32_imm32_ext.Imm32ExtState>>(SLOT_IMM32_EXT, move lease, move value)
             }
@@ -226,7 +226,7 @@ priv fn wbw25a2_imm_switch_layout(
     new_hkl: u64,
 ) -> Option<bool> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     let base_ok = wb3f_imm_switch_layout(old_hkl, new_hkl) ?? true
-    let switched: Option<bool> = provide { WaveImm32ExtHost(sh.share()) } {
+    let switched: Option<bool> = provide { WaveImm32ExtHost(sh.share()), port_wave_abi.WaveGuestIo } {
         sh.with { tbl =>
             match tbl.claim<Vec<win32_imm32_ext.Imm32ExtState>>(SLOT_IMM32_EXT, 0u64) {
                 .Claimed { lease, value } => {
@@ -236,7 +236,7 @@ priv fn wbw25a2_imm_switch_layout(
                         }
                     }
                     let ok = if !value.is_empty() {
-                        win32_imm32_ext.switch_layout(mut value[0u64], old_hkl, new_hkl)
+                        win32_imm32_ext.switch_layout_io(mut value[0u64], old_hkl, new_hkl)
                     } else {
                         false
                     }
@@ -923,22 +923,22 @@ priv fn wbw25a2_e_slot(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     slot: u64,
     req: port_wave_abi.WaveCallReq,
-) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys, win32_rt_base.GuestIo } {
     let meta = new_lease_meta()
     let lctx = LeaseCtx_user32_e { sh: sh.share(), meta: meta.share(), timeout_ns: 0u64 }
     let out: u64 = provide { SlotLease_user32_e(move lctx), WaveUser32EHost(sh.share()) } {
         if win32_user32_e.User32EStateLease.take() is .Some(se) {
             let v: u64 = match slot {
-                12u64 => wb_i32(win32_user32_e.fn_get_icon_info(mut se, req.rcx, req.rdx))
+                12u64 => wb_i32(win32_user32_e.fn_get_icon_info_io(mut se, req.rcx, req.rdx))
                 13u64 => wb_i32(win32_user32_e.destroy_icon_or_cursor_impl(mut se, req.rcx))
                 14u64 => {
                     if req.rcx == 0u64 {
-                        win32_user32_e.fn_load_cursor_a(mut se, req.rdx, req.r8)
+                        win32_user32_e.fn_load_cursor_a_io(mut se, req.rdx, req.r8)
                     } else if req.rcx == 1u64 {
-                        win32_user32_e.fn_load_icon_a(mut se, req.rdx, req.r8)
+                        win32_user32_e.fn_load_icon_a_io(mut se, req.rdx, req.r8)
                     } else if req.rcx == 2u64 && req.rdx != 0u64 {
                         let p = req.rdx
-                        win32_user32_e.fn_create_cursor(
+                        win32_user32_e.fn_create_cursor_io(
                             mut se,
                             port_guest_mem.GuestMemSys.rd_u64(p + 0u64),
                             wb_lo32_i(port_guest_mem.GuestMemSys.rd_u64(p + 8u64)),

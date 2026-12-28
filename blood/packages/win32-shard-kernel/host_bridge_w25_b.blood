@@ -84,12 +84,12 @@ priv fn wb_w3f_is_table_codepage(
     defer wb_free_scratch(sc)
     let saved = win32_rt_base.tls_get_last_error()
     defer win32_rt_base.tls_set_last_error(saved)
-    let ok = provide { WaveKernel32CHost(sh.share(), 0u8) } {
+    let ok = provide { WaveKernel32CHost(sh.share(), 0u8), port_wave_abi.WaveGuestIo } {
         sh.with { tbl =>
             match tbl.claim<Vec<win32_kernel32_c.Kernel32CState>>(SLOT_KERNEL32_C, WB_SIBLING_WAIT_NS) {
                 .Claimed { lease, value } => {
                     if value.is_empty() { value.push(win32_kernel32_c.Kernel32CState.new()) }
-                    let r = win32_kernel32_c.get_cp_info_internal(mut value[0], cp, sc.0) != 0i32
+                    let r = win32_kernel32_c.get_cp_info_internal_io(mut value[0], cp, sc.0) != 0i32
                     tbl.release<Vec<win32_kernel32_c.Kernel32CState>>(SLOT_KERNEL32_C, move lease, move value)
                     r
                 }

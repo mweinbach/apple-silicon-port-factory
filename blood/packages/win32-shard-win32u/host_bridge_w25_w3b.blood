@@ -460,8 +460,8 @@ priv fn wbw3b_sib_c_icons_get_info(
         let r = wb_w2f_icons_get_info(icon, iv)
         if r != 0i32 { return r }
     }
-    provide { WaveWin32uCHost(sh.share()) } {
-        win32_win32u_c.icons_info(icon, iv, mv, rv)
+    provide { WaveWin32uCHost(sh.share()), port_wave_abi.WaveGuestIo } {
+        win32_win32u_c.icons_info_io(icon, iv, mv, rv)
     }
 }
 
@@ -568,12 +568,12 @@ priv fn wbw3b_sib_c_icons_install(
     port_guest_mem.GuestMemSys.wr_u64(desc_va + 32u64, rt_va)
     port_guest_mem.GuestMemSys.wr_u64(desc_va + 40u64, rk)
     let fallback = false
-    let res: Result<(), u32> = provide { WaveWin32uCHost(sh.share()) } {
+    let res: Result<(), u32> = provide { WaveWin32uCHost(sh.share()), port_wave_abi.WaveGuestIo } {
         sh.with { tbl =>
             match tbl.claim<Vec<win32_win32u_c.Win32uCState>>(SLOT_WIN32U_C, WB_SIB_TIMEOUT_NS) {
                 .Claimed { lease, value } => {
                     if value.is_empty() { value.push(win32_win32u_c.Win32uCState.new()) }
-                    let r = win32_win32u_c.icons_install(
+                    let r = win32_win32u_c.icons_install_io(
                         mut value[0u64], hc, mod_us, res_us, desc_va, .Some(ii), ia,
                     )
                     tbl.release<Vec<win32_win32u_c.Win32uCState>>(SLOT_WIN32U_C, move lease, move value)

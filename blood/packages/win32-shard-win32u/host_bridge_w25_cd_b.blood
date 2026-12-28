@@ -696,12 +696,12 @@ priv fn wb3d_gdi_ext_surface_mark_changed(
     pso_va: u64,
 ) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     if pso_va == 0u64 { return false }
-    provide { WaveWin32uDHost(sh.share()) } {
+    provide { WaveWin32uDHost(sh.share()), port_wave_abi.WaveGuestIo } {
         sh.with { tbl =>
             match tbl.claim<Vec<win32_win32u_d.Win32uDState>>(SLOT_WIN32U_D, WB_SIB_TIMEOUT_NS) {
                 .Claimed { lease, value } => {
                     let ok = if !value.is_empty() {
-                        win32_win32u_d.surface_mark_changed(mut value[0u64], pso_va)
+                        win32_win32u_d.surface_mark_changed_io(mut value[0u64], pso_va)
                     } else {
                         false
                     }
@@ -738,12 +738,12 @@ priv fn wb3d_gdi_ext_path_enum_next(
     pd_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     if ppo_va == 0u64 || pd_va == 0u64 { return 0i32 }
-    provide { WaveWin32uDHost(sh.share()) } {
+    provide { WaveWin32uDHost(sh.share()), port_wave_abi.WaveGuestIo } {
         sh.with { tbl =>
             match tbl.claim<Vec<win32_win32u_d.Win32uDState>>(SLOT_WIN32U_D, WB_SIB_TIMEOUT_NS) {
                 .Claimed { lease, value } => {
                     let r = if !value.is_empty() {
-                        win32_win32u_d.fn_nt_gdi_pathobj_b_enum(mut value[0u64], ppo_va, pd_va)
+                        win32_win32u_d.fn_nt_gdi_pathobj_b_enum_io(mut value[0u64], ppo_va, pd_va)
                     } else {
                         0i32
                     }
@@ -763,7 +763,7 @@ priv fn wb3d_gdi_ext_create_outline_path(
     b2: i32,
     b3: i32,
     subpaths: [win32_win32u_c.GlyphSubpath],
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     let pts: Vec<win32_win32u_d.Point> = []
     let counts: Vec<u32> = Vec.with_capacity(subpaths.len())
     for i in 0u64..subpaths.len() {
@@ -774,15 +774,17 @@ priv fn wb3d_gdi_ext_create_outline_path(
         }
     }
     let bounds = win32_win32u_d.Rect { left: b0, top: b1, right: b2, bottom: b3 }
-    sh.with { tbl =>
-        match tbl.claim<Vec<win32_win32u_d.Win32uDState>>(SLOT_WIN32U_D, WB_SIB_TIMEOUT_NS) {
-            .Claimed { lease, value } => {
-                if value.is_empty() { value.push(win32_win32u_d.Win32uDState.new()) }
-                let h = win32_win32u_d.create_outline_path(mut value[0u64], bounds, pts.view_of(), counts.view_of())
-                tbl.release<Vec<win32_win32u_d.Win32uDState>>(SLOT_WIN32U_D, move lease, move value)
-                h
+    provide { port_wave_abi.WaveGuestIo } {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_win32u_d.Win32uDState>>(SLOT_WIN32U_D, WB_SIB_TIMEOUT_NS) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_win32u_d.Win32uDState.new()) }
+                    let h = win32_win32u_d.create_outline_path_io(mut value[0u64], bounds, pts.view_of(), counts.view_of())
+                    tbl.release<Vec<win32_win32u_d.Win32uDState>>(SLOT_WIN32U_D, move lease, move value)
+                    h
+                }
+                .Invalid | .Reentrant | .Contended => 0u64
             }
-            .Invalid | .Reentrant | .Contended => 0u64
         }
     }
 }

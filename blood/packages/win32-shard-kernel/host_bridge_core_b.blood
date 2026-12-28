@@ -524,14 +524,14 @@ priv fn wb_b_console_screen_info(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     handle: u64,
     dst_va: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, win32_kernel32_e.Kernel32EHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, win32_kernel32_e.Kernel32EHost, win32_rt_base.GuestIo } {
     sh.with { tbl =>
         match tbl.claim<Vec<win32_kernel32_e.Kernel32EState>>(SLOT_KERNEL32_E, WB_SIBLING_WAIT_NS) {
             .Claimed { lease, value } => {
                 let ret = if value.is_empty() {
                     false
                 } else {
-                    win32_kernel32_e.console_screen_info(value[0], handle, dst_va, true) != 0i32
+                    win32_kernel32_e.console_screen_info_io(value[0], handle, dst_va, true) != 0i32
                 }
                 tbl.release<Vec<win32_kernel32_e.Kernel32EState>>(SLOT_KERNEL32_E, move lease, move value)
                 ret
@@ -795,7 +795,7 @@ priv layer WaveKernel32BHost(
         }
         defer wb_free_scratch(sc)
         port_guest_mem.GuestMemSys.wr_u32(sc.0, 96u32)
-        let ok = provide { WaveKernel32EHost(sh.share()) } { wb_b_console_screen_info(sh, handle, sc.0) }
+        let ok = provide { WaveKernel32EHost(sh.share()), port_wave_abi.WaveGuestIo } { wb_b_console_screen_info(sh, handle, sc.0) }
         if !ok {
             fail win32_kernel32_b.HostWin32Error { code: wb_last_err_or(WB_ERR_INVALID_HANDLE) }
         }

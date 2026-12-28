@@ -86,12 +86,12 @@ priv fn sib_c_km_open(
     out_va: u64,
     size: u64,
 ) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    provide { WaveWin32uCHost(sh.share()) } {
+    provide { WaveWin32uCHost(sh.share()), port_wave_abi.WaveGuestIo } {
         sh.with { tbl =>
             match tbl.claim<Vec<win32_win32u_c.Win32uCState>>(SLOT_WIN32U_C, WB_SIB_TIMEOUT_NS) {
                 .Claimed { lease, value } => {
                     let r = if !value.is_empty() {
-                        win32_win32u_c.km_nt_share_open(mut value[0u64], wb_u32(sid), out_va, size)
+                        win32_win32u_c.km_nt_share_open_io(mut value[0u64], wb_u32(sid), out_va, size)
                     } else {
                         .Err(WB_ST_INVALID_PARAM)
                     }
@@ -827,12 +827,12 @@ priv fn sib_core_open_adapter_from_gdi(
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    provide { WaveWin32uCoreHost(sh.share()) } {
+    provide { WaveWin32uCoreHost(sh.share()), port_wave_abi.WaveGuestIo } {
         sh.with { tbl =>
             match tbl.claim<Vec<win32_win32u_core.Win32uCoreState>>(SLOT_WIN32U_CORE, WB_SIB_TIMEOUT_NS) {
                 .Claimed { lease, value } => {
                     if value.is_empty() { value.push(win32_win32u_core.Win32uCoreState.new()) }
-                    let res = win32_win32u_core.open_adapter_from_gdi_display_name(mut value[0u64], desc_va)
+                    let res = win32_win32u_core.open_adapter_from_gdi_display_name_io(mut value[0u64], desc_va)
                     tbl.release<Vec<win32_win32u_core.Win32uCoreState>>(SLOT_WIN32U_CORE, move lease, move value)
                     res
                 }

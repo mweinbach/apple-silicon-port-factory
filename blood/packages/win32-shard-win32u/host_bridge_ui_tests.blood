@@ -335,30 +335,32 @@ test "vblank internal step dispatches unlocked without claiming SLOT_WIN32U_F" {
         let locked_req = port_wave_abi.WaveCallReq.zero()
         locked_req.va = win32_win32u_f.INTERNAL_W25_BASE
 
-        sh.with { tbl =>
-            match tbl.claim<Vec<win32_win32u_f.Win32uFState>>(SLOT_WIN32U_F, 0u64) {
-                .Claimed { lease: lf, value: vf } => {
-                    // Positive control: slot 0 requires `SLOT_WIN32U_F` and reports `.Busy`.
-                    assert dispatch_pkg_win32u_f(sh, locked_req) is .Busy
-                    // Slot 5 (`wb5f_vblank_step`) must not claim `SLOT_WIN32U_F`.
-                    match dispatch_pkg_win32u_f(sh, vblank_req) {
-                        .Replied(rep) => assert rep.rax == 0u64
-                        .Busy | .Invalid => assert false
-                    }
-                    // Same-thread `SLOT_WIN32U_B` re-entry returns immediately via `.Reentrant`.
-                    match tbl.claim<Vec<win32_win32u_b.Win32uBState>>(SLOT_WIN32U_B, 0u64) {
-                        .Claimed { lease: lb, value: vb } => {
-                            match dispatch_pkg_win32u_f(sh, vblank_req) {
-                                .Replied(rep) => assert rep.rax == 0u64
-                                .Busy | .Invalid => assert false
-                            }
-                            tbl.release<Vec<win32_win32u_b.Win32uBState>>(SLOT_WIN32U_B, move lb, move vb)
+        provide { port_wave_abi.WaveGuestIo } {
+            sh.with { tbl =>
+                match tbl.claim<Vec<win32_win32u_f.Win32uFState>>(SLOT_WIN32U_F, 0u64) {
+                    .Claimed { lease: lf, value: vf } => {
+                        // Positive control: slot 0 requires `SLOT_WIN32U_F` and reports `.Busy`.
+                        assert dispatch_pkg_win32u_f(sh, locked_req) is .Busy
+                        // Slot 5 (`wb5f_vblank_step`) must not claim `SLOT_WIN32U_F`.
+                        match dispatch_pkg_win32u_f(sh, vblank_req) {
+                            .Replied(rep) => assert rep.rax == 0u64
+                            .Busy | .Invalid => assert false
                         }
-                        .Invalid | .Reentrant | .Contended => assert false
+                        // Same-thread `SLOT_WIN32U_B` re-entry returns immediately via `.Reentrant`.
+                        match tbl.claim<Vec<win32_win32u_b.Win32uBState>>(SLOT_WIN32U_B, 0u64) {
+                            .Claimed { lease: lb, value: vb } => {
+                                match dispatch_pkg_win32u_f(sh, vblank_req) {
+                                    .Replied(rep) => assert rep.rax == 0u64
+                                    .Busy | .Invalid => assert false
+                                }
+                                tbl.release<Vec<win32_win32u_b.Win32uBState>>(SLOT_WIN32U_B, move lb, move vb)
+                            }
+                            .Invalid | .Reentrant | .Contended => assert false
+                        }
+                        tbl.release<Vec<win32_win32u_f.Win32uFState>>(SLOT_WIN32U_F, move lf, move vf)
                     }
-                    tbl.release<Vec<win32_win32u_f.Win32uFState>>(SLOT_WIN32U_F, move lf, move vf)
+                    .Invalid | .Reentrant | .Contended => assert false
                 }
-                .Invalid | .Reentrant | .Contended => assert false
             }
         }
         assert win32_rt_base.tls_get_last_error() == 0x6750_5555u32
