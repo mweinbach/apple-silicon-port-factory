@@ -422,6 +422,9 @@ priv fn take_or_init_d3d12_com_flagged(
                     std.sync.Shared.with(ext.inner) { ex => ex.d3d12_trace_enabled.store(1u32, .Release) }
                 }
             }
+            if std.sync.Shared.with(h.inner, { ri => ri.ext.ngx_call_active.load(.SeqCst) != 0u32 }) {
+                s.set_uav_track_enabled(true)
+            }
             .Some(move s)
         }
         .Busy => {
@@ -1464,7 +1467,7 @@ priv fn runner_ngx_host_call_enter(h: RunnerHandle) -> u64 needs { port_guest_me
             let cur = m.lookup(key) ?? 0u32
             m.insert(key, std.u32.saturating_add(cur, 1u32))
         }
-        let _ = ri.ext.ngx_call_active.fetch_add(1u32, .AcqRel)
+        let _ = ri.ext.ngx_call_active.fetch_add(1u32, .SeqCst)
     }
     key
 }
@@ -1487,7 +1490,7 @@ priv fn runner_ngx_host_call_leave(h: RunnerHandle, key: u64) {
             }
         }
         if dec {
-            let _ = ri.ext.ngx_call_active.fetch_sub(1u32, .AcqRel)
+            let _ = ri.ext.ngx_call_active.fetch_sub(1u32, .SeqCst)
         }
     }
 }
@@ -3913,12 +3916,7 @@ priv fn dispatch_ext_media_input(
         }
         .Bink2(va) => dispatch_ext_bink2(h, ext, target, va, rcx, rdx, r8, r9, rsp)
         .D3dx(va) => dispatch_ext_d3dx_reentrant(h, ext, target, va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3, mut cpu)
-        .GpuVendor(va) => provide {
-            RunnerCubinHostHook(share_runner_handle(h), share_ext_handle(ext)),
-            win32_gpu_vendor.NgxDllHostHook.Unsupported,
-        } {
-            dispatch_ext_gpu_vendor_with_hooks(h, ext, target, va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3)
-        }
+        .GpuVendor(va) => dispatch_ext_gpu_vendor_ngx(h, ext, target, va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3)
         .Gdiplus(va) => {
             if w3c_gdiplus_pre_dispatch(va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3) is .Some(pre_rax) {
                 return .Continue { rax: pre_rax }
@@ -4260,6 +4258,68 @@ priv fn dispatch_ext_dxgi(
     let sc_resize_buffers_va = win32_dxgi.com_slot_va(.SwapChain, 13u64)
     let sc_resize_buffers1_va = win32_dxgi.com_slot_va(.SwapChain, 39u64)
     let blitted_sc: Option<d3d12_resources.SwapchainId> = .None
+    let precomputed_present: Option<Option<f64>> = .None
+    if (va == sc_present_va || va == sc_present1_va) && has_ext_ngx_present_pending(ext) {
+        let sync_interval = (rdx & 0xFFFF_FFFFu64).to_u32()
+        let p_flags = (r8 & 0xFFFF_FFFFu64).to_u32()
+        let params_ok = va == sc_present_va || ngx_present1_params_valid(r9)
+        if params_ok
+            && sync_interval <= d3d12_resources.SWAPCHAIN_MAX_SYNC_INTERVAL
+            && (p_flags & d3d12_resources.DXGI_PRESENT_TEST) == 0u32
+            && !be.dev.is_destroyed()
+            && be.dev.device_removed_reason() == 0u32
+        {
+            if dxgi_st.swapchain_id(rcx) is .Some(sc_id) {
+                let (info_ok, p_info, bb_va): (bool, win32_dxgi.DxgiPresentInfo, u64) = match (try be.dev.get_swapchain(sc_id)) {
+                    .Ok(sc_view) => {
+                        let tear_bad = (p_flags & d3d12_resources.DXGI_PRESENT_ALLOW_TEARING) != 0u32
+                            && (sync_interval != 0u32 || (sc_view.flags() & d3d12_resources.SWAPCHAIN_FLAG_ALLOW_TEARING) == 0u32)
+                        if tear_bad {
+                            (false, win32_dxgi.DxgiPresentInfo.default(), 0u64)
+                        } else {
+                            let bb_idx = sc_view.current_back_buffer_index()
+                            let bb_res = match (try sc_view.get_buffer(bb_idx)) {
+                                .Ok(rid) => rid.to_raw()
+                                .Err(_) => 0u64
+                            }
+                            let q_va = match dxgi_st.swapchain_queue_and_hwnd(rcx) {
+                                .Some((qv, _)) => qv
+                                .None => 0u64
+                            }
+                            let bva = if bb_res != 0u64 { d3d12_st.external_res_va.lookup(bb_res) ?? 0u64 } else { 0u64 }
+                            (true, win32_dxgi.DxgiPresentInfo {
+                                swapchain_id: sc_id.to_raw()
+                                swapchain_va: rcx
+                                queue_va: q_va
+                                back_buffer_res_id: bb_res
+                                back_buffer_index: bb_idx
+                                sync_interval
+                                flags: p_flags
+                                width: sc_view.width()
+                                height: sc_view.height()
+                                format: sc_view.format()
+                                refresh_hz: sc_view.refresh_hz()
+                                sole_swapchain: true
+                            }, bva)
+                        }
+                    }
+                    .Err(_) => (false, win32_dxgi.DxgiPresentInfo.default(), 0u64)
+                }
+                if info_ok {
+                    d3d12_st.backend.push(move be)
+                    put_ext_lazy_with(ext, move d3d12_st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+                    put_ext_lazy_with(ext, move dxgi_st) { ex_h, sg_h => put_lazy_staged(ex_h.dxgi, sg_h) }
+                    precomputed_present = .Some(ngx_run_before_present_unlocked(h, ext, p_info, bb_va))
+                    let .Some((dx2, d12_2, be2)) = reacquire_dxgi_d3d12(ext) else {
+                        return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "dxgi/d3d12 re-acquire failed after DLSS-G Present" })
+                    }
+                    dxgi_st = move dx2
+                    d3d12_st = move d12_2
+                    be = move be2
+                }
+            }
+        }
+    }
     let prep_opt: Option<d3d12_cmdlist.PreparedPresent> = .None
     let prep_sc_id: Option<d3d12_resources.SwapchainId> = .None
     if va == sc_present_va || va == sc_present1_va {
@@ -4332,8 +4392,9 @@ priv fn dispatch_ext_dxgi(
     let res = provide {
         RunnerDxgiSurfaceHook(share_runner_handle(h)),
         RunnerDxgiResourceHook(std.sync.Shared.share(d3d12_box)),
+        RunnerDxgiPresentExtHook(share_runner_handle(h), share_ext_handle(ext), precomputed_present),
     } {
-        win32_dxgi.dispatch_va(mut dxgi_st, mut be.dev, va, args)
+        win32_dxgi.dispatch_va_with_present(mut dxgi_st, mut be.dev, va, args)
     }
     if blitted_sc is .Some(sc_id) {
         if !(res is .Some(0u64)) {
@@ -4465,6 +4526,11 @@ priv fn dispatch_ext_dxgi(
         }
     }
     if is_d12_present {
+        bump_ext_ngx_present_epoch(ext)
+        if precomputed_present is .Some(p_opt) {
+            ngx_note_present_completed(ext, p_opt.is_some())
+        }
+        ngx_notify_sl_on_present(ext)
         if d3d12_has_icb {
             try_reclaim_d3d12_icb_pool(h, ext, 0u64, 0u64)
         }

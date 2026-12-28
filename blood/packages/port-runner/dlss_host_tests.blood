@@ -1,0 +1,1127 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Integration tests for Wave 28C-2 (`port-runner` real-DLL NGX host
+/// `ngx_host.blood`, `load_host_library_bypass_builtin`, scoped
+/// `with_ngx_host_call`, `RunnerNgxDllHostHook`, and `RunnerDxgiPresentExtHook`
+/// MFG present pacing).
+namespace port_runner
+
+priv fn dh_patch_u16_le(mut buf: Vec<u8>, off: u64, v: u16) {
+    buf[off] = (v & 0xFFu16).to_u8()
+    buf[off + 1u64] = ((v >> 8u16) & 0xFFu16).to_u8()
+}
+
+priv fn dh_patch_u32_le(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = (v & 0xFFu32).to_u8()
+    buf[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    buf[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    buf[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn dh_patch_u64_le(mut buf: Vec<u8>, off: u64, v: u64) {
+    dh_patch_u32_le(mut buf, off, (v & 0xFFFF_FFFFu64).to_u32())
+    dh_patch_u32_le(mut buf, off + 4u64, ((v >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+}
+
+priv fn dh_patch_bytes(mut buf: Vec<u8>, off: u64, src: [u8]) {
+    for i in 0u64..src.len() {
+        buf[off + i] = src[i]
+    }
+}
+
+priv fn dh_emit_rip32(mut buf: Vec<u8>, text_file_off: u64, rva: u32, op0: u8, op1: u8, target_rva: u32) {
+    let off = text_file_off + (rva - 0x1000u32).to_u64()
+    buf[off] = op0
+    buf[off + 1u64] = op1
+    let disp = target_rva - (rva + 6u32)
+    dh_patch_u32_le(mut buf, off + 2u64, disp)
+}
+
+priv fn dh_patch_section_hdr(
+    mut buf: Vec<u8>,
+    off: u64,
+    name: [u8],
+    vsize: u32,
+    vaddr: u32,
+    raw_size: u32,
+    raw_ptr: u32,
+    chars: u32,
+) {
+    dh_patch_bytes(mut buf, off, name)
+    dh_patch_u32_le(mut buf, off + 8u64, vsize)
+    dh_patch_u32_le(mut buf, off + 12u64, vaddr)
+    dh_patch_u32_le(mut buf, off + 16u64, raw_size)
+    dh_patch_u32_le(mut buf, off + 20u64, raw_ptr)
+    dh_patch_u32_le(mut buf, off + 36u64, chars)
+}
+
+/// Construct a minimal valid, 100% RIP-relative PE32+ x86-64 mock NGX DLL.
+///
+/// Layout (`SectionAlignment = 0x1000`, `FileAlignment = 0x200`):
+/// - `0x000..0x200`: DOS + PE32+ optional header + 3 section headers.
+/// - `0x200..0x400`: `.text` (RVA `0x1000`) — `DllMain` + mock exports.
+/// - `0x400..0x800`: `.rdata` (RVA `0x2000`) — sorted 11-entry export directory.
+/// - `0x800..0xA00`: `.data` (RVA `0x3000`) — call counters (`dllmain`, `create`, `eval`, `release`, `shutdown`).
+priv fn dh_build_mock_ngx_dll(image_base: u64, pad_to_64k: bool) -> Vec<u8> {
+    let total: u64 = if pad_to_64k { 65_536u64 } else { 0xA00u64 }
+    let buf: Vec<u8> = Vec.with_capacity(total)
+    for _ in 0u64..total {
+        buf.push(0u8)
+    }
+
+    // DOS header + PE signature.
+    buf[0] = 'M'
+    buf[1] = 'Z'
+    dh_patch_u32_le(mut buf, 0x3Cu64, 0x80u32)
+    buf[0x80u64] = 'P'
+    buf[0x81u64] = 'E'
+
+    // COFF header (`0x84..0x98`).
+    dh_patch_u16_le(mut buf, 0x84u64, 0x8664u16)
+    dh_patch_u16_le(mut buf, 0x86u64, 3u16)
+    dh_patch_u16_le(mut buf, 0x94u64, 0xF0u16)
+    dh_patch_u16_le(mut buf, 0x96u64, 0x2022u16) // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE | DLL
+
+    // Optional header PE32+ (`0x98..0x188`).
+    dh_patch_u16_le(mut buf, 0x98u64, 0x020Bu16)
+    dh_patch_u32_le(mut buf, 0xA8u64, 0x1000u32) // AddressOfEntryPoint
+    dh_patch_u64_le(mut buf, 0xB0u64, image_base)
+    dh_patch_u32_le(mut buf, 0xB8u64, 0x1000u32) // SectionAlignment
+    dh_patch_u32_le(mut buf, 0xBCu64, 0x200u32)  // FileAlignment
+    dh_patch_u16_le(mut buf, 0xC0u64, 6u16)      // MajorOperatingSystemVersion
+    dh_patch_u16_le(mut buf, 0xC8u64, 6u16)      // MajorSubsystemVersion
+    dh_patch_u32_le(mut buf, 0xD0u64, 0x4000u32) // SizeOfImage
+    dh_patch_u32_le(mut buf, 0xD4u64, 0x200u32)  // SizeOfHeaders
+    dh_patch_u16_le(mut buf, 0xDCu64, 3u16)      // Subsystem = CONSOLE
+    dh_patch_u16_le(mut buf, 0xDEu64, 0x0140u16) // DYNAMIC_BASE | NX_COMPAT
+    dh_patch_u32_le(mut buf, 0x104u64, 16u32)    // NumberOfRvaAndSizes
+    dh_patch_u32_le(mut buf, 0x108u64, 0x2000u32) // Export Directory RVA
+    dh_patch_u32_le(mut buf, 0x10Cu64, 0x400u32)  // Export Directory Size
+
+    // Section headers (`0x188..0x200`).
+    dh_patch_section_hdr(mut buf, 0x188u64, b".text", 0x200u32, 0x1000u32, 0x200u32, 0x200u32, 0x6000_0020u32)
+    dh_patch_section_hdr(mut buf, 0x1B0u64, b".rdata", 0x400u32, 0x2000u32, 0x400u32, 0x400u32, 0x4000_0040u32)
+    dh_patch_section_hdr(mut buf, 0x1D8u64, b".data", 0x200u32, 0x3000u32, 0x200u32, 0x800u32, 0xC000_0040u32)
+
+    let text_f: u64 = 0x200u64
+    let ret_one: [u8; 6] = [0xB8u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8]
+
+    // `0x1000` DllMain(hinst, reason, reserved): inc [0x3000] when reason == 1, return 1.
+    dh_patch_bytes(mut buf, text_f + 0x00u64, [0x83u8, 0xFAu8, 0x01u8, 0x75u8, 0x06u8])
+    dh_emit_rip32(mut buf, text_f, 0x1005u32, 0xFFu8, 0x05u8, 0x3000u32)
+    dh_patch_bytes(mut buf, text_f + 0x0Bu64, ret_one)
+
+    // `0x1020` MockAdd(rcx, rdx): lea rax, [rcx + rdx]; ret.
+    dh_patch_bytes(mut buf, text_f + 0x20u64, [0x48u8, 0x8Du8, 0x04u8, 0x11u8, 0xC3u8])
+
+    // `0x1030` MockDllMainCount(): mov eax, [0x3000]; ret.
+    dh_emit_rip32(mut buf, text_f, 0x1030u32, 0x8Bu8, 0x05u8, 0x3000u32)
+    buf[text_f + 0x36u64] = 0xC3u8
+
+    // `0x1040` MockEvalCount(): mov eax, [0x3008]; ret.
+    dh_emit_rip32(mut buf, text_f, 0x1040u32, 0x8Bu8, 0x05u8, 0x3008u32)
+    buf[text_f + 0x46u64] = 0xC3u8
+
+    // `0x1050` MockShutdownCount(): mov eax, [0x3010]; ret.
+    dh_emit_rip32(mut buf, text_f, 0x1050u32, 0x8Bu8, 0x05u8, 0x3010u32)
+    buf[text_f + 0x56u64] = 0xC3u8
+
+    // `0x1058` MockReleaseCount(): mov eax, [0x300C]; ret.
+    dh_emit_rip32(mut buf, text_f, 0x1058u32, 0x8Bu8, 0x05u8, 0x300Cu32)
+    buf[text_f + 0x5Eu64] = 0xC3u8
+
+    // `0x1060` NVSDK_NGX_D3D12_CreateFeature(cl, feat, params, out_handle):
+    //   inc [0x3004]; rax = [0x3004] + 0x1336; if r9 != 0 { *r9 = rax }; return 1.
+    dh_emit_rip32(mut buf, text_f, 0x1060u32, 0xFFu8, 0x05u8, 0x3004u32)
+    dh_emit_rip32(mut buf, text_f, 0x1066u32, 0x8Bu8, 0x05u8, 0x3004u32)
+    dh_patch_bytes(mut buf, text_f + 0x6Cu64, [
+        0x48u8, 0x05u8, 0x36u8, 0x13u8, 0x00u8, 0x00u8, // add rax, 0x1336
+        0x4Du8, 0x85u8, 0xC9u8,                         // test r9, r9
+        0x74u8, 0x03u8,                                 // jz +3
+        0x49u8, 0x89u8, 0x01u8,                         // mov [r9], rax
+    ])
+    dh_patch_bytes(mut buf, text_f + 0x7Au64, ret_one)
+
+    // `0x1090` NVSDK_NGX_D3D12_EvaluateFeature: inc [0x3008]; return 1.
+    dh_emit_rip32(mut buf, text_f, 0x1090u32, 0xFFu8, 0x05u8, 0x3008u32)
+    dh_patch_bytes(mut buf, text_f + 0x96u64, ret_one)
+
+    // `0x10B0` NVSDK_NGX_D3D12_Init_Ext / PopulateParameters_Impl: return 1.
+    dh_patch_bytes(mut buf, text_f + 0xB0u64, ret_one)
+
+    // `0x10C0` NVSDK_NGX_D3D12_ReleaseFeature: inc [0x300C]; return 1.
+    dh_emit_rip32(mut buf, text_f, 0x10C0u32, 0xFFu8, 0x05u8, 0x300Cu32)
+    dh_patch_bytes(mut buf, text_f + 0xC6u64, ret_one)
+
+    // `0x10E0` NVSDK_NGX_D3D12_Shutdown1: inc [0x3010]; return 1.
+    dh_emit_rip32(mut buf, text_f, 0x10E0u32, 0xFFu8, 0x05u8, 0x3010u32)
+    dh_patch_bytes(mut buf, text_f + 0xE6u64, ret_one)
+
+    // Export directory at `.rdata` (`0x400`, RVA `0x2000`).
+    let rd_f: u64 = 0x400u64
+    let n_exp: u32 = 11u32
+    dh_patch_u32_le(mut buf, rd_f + 12u64, 0x2100u32) // Name RVA
+    dh_patch_u32_le(mut buf, rd_f + 16u64, 1u32)      // Base ordinal
+    dh_patch_u32_le(mut buf, rd_f + 20u64, n_exp)     // NumberOfFunctions
+    dh_patch_u32_le(mut buf, rd_f + 24u64, n_exp)     // NumberOfNames
+    dh_patch_u32_le(mut buf, rd_f + 28u64, 0x2040u32) // AddressOfFunctions
+    dh_patch_u32_le(mut buf, rd_f + 32u64, 0x2080u32) // AddressOfNames
+    dh_patch_u32_le(mut buf, rd_f + 36u64, 0x20C0u32) // AddressOfNameOrdinals
+    dh_patch_bytes(mut buf, rd_f + 0x100u64, b"mock_ngx.dll\x00")
+
+    // Strictly ASCII-sorted export names matching PE binary-search contract.
+    let names: [str; 11] = [
+        "MockAdd",
+        "MockDllMainCount",
+        "MockEvalCount",
+        "MockReleaseCount",
+        "MockShutdownCount",
+        "NVSDK_NGX_D3D12_CreateFeature",
+        "NVSDK_NGX_D3D12_EvaluateFeature",
+        "NVSDK_NGX_D3D12_Init_Ext",
+        "NVSDK_NGX_D3D12_PopulateParameters_Impl",
+        "NVSDK_NGX_D3D12_ReleaseFeature",
+        "NVSDK_NGX_D3D12_Shutdown1",
+    ]
+    let rvas: [u32; 11] = [
+        0x1020u32,
+        0x1030u32,
+        0x1040u32,
+        0x1058u32,
+        0x1050u32,
+        0x1060u32,
+        0x1090u32,
+        0x10B0u32,
+        0x10B0u32,
+        0x10C0u32,
+        0x10E0u32,
+    ]
+    let str_cur: u32 = 0x2120u32
+    for i in 0u64..11u64 {
+        dh_patch_u32_le(mut buf, rd_f + 0x40u64 + i * 4u64, rvas[i])
+        dh_patch_u32_le(mut buf, rd_f + 0x80u64 + i * 4u64, str_cur)
+        dh_patch_u16_le(mut buf, rd_f + 0xC0u64 + i * 2u64, i.to_u16())
+        let nb = std.bytes.of_str(names[i])
+        let dst = rd_f + (str_cur - 0x2000u32).to_u64()
+        dh_patch_bytes(mut buf, dst, nb.view_of())
+        buf[dst + nb.len()] = 0u8
+        str_cur += nb.len().to_u32() + 1u32
+    }
+    move buf
+}
+
+priv fn dh_read_uav_track(ext: ExtHandle) -> Option<bool> {
+    std.sync.Shared.with(ext.inner) { ex_h =>
+        std.sync.Shared.with_mutex(ex_h.d3d12.mu) { mut inner =>
+            if inner.state == LAZY_READY && !inner.val.is_empty() {
+                Option<bool>.Some(inner.val[0].uav_track_enabled)
+            } else {
+                Option<bool>.None
+            }
+        }
+    }
+}
+
+priv fn dh_early_return_inside_scope(
+    h: RunnerHandle,
+    ext: ExtHandle,
+    bail: bool,
+) -> Result<u32, str> needs { port_guest_mem.GuestMemSys } {
+    with_ngx_host_call(h, ext) {
+        assert runner_in_ngx_host_call(h)
+        if bail {
+            return .Err("early")
+        }
+        .Ok(7u32)
+    }
+}
+
+priv fn dh_create_d3d12_queue_and_sc(
+    h: RunnerHandle,
+    ext: ExtHandle,
+    scratch: u64,
+    rsp: u64,
+) -> (u64, u64, u64, u64, u64) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, win32_window.WindowAppkitFfi, std.sys.Fs } {
+    let .Some(st) = take_or_init_d3d12_com(h, ext) else {
+        assert false
+        return (0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+    assert win32_d3d12_com.iid_id3d12_device().write_guest(scratch + 0x00u64)
+    assert win32_d3d12_com.d3d12_create_device(mut st, 0u64, 0xC100u32, scratch + 0x00u64, scratch + 0x20u64) == 0u32
+    let dev_va = port_guest_mem.GuestMemSys.rd_u64(scratch + 0x20u64)
+    assert dev_va != 0u64
+
+    // D3D12_COMMAND_QUEUE_DESC (20 bytes): DIRECT, priority 0, flags 0, node_mask 0.
+    for i in 0u64..20u64 { port_guest_mem.GuestMemSys.wr_u8(scratch + 0x40u64 + i, 0u8) }
+    assert win32_d3d12_com.iid_id3d12_command_queue().write_guest(scratch + 0x60u64)
+    assert win32_d3d12_com.device_create_command_queue(mut st, dev_va, scratch + 0x40u64, scratch + 0x60u64, scratch + 0x80u64) == 0u32
+    let q_va = port_guest_mem.GuestMemSys.rd_u64(scratch + 0x80u64)
+    assert q_va != 0u64
+
+    let .Some(be) = (try st.backend.pop()).ok() else {
+        put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+        assert false
+        return (0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+    let dx_res = try win32_dxgi.DxgiState.new(win32_dxgi.AdapterInfo.default_headless())
+    let .Ok(dx_st) = move dx_res else {
+        st.backend.push(move be)
+        put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+        assert false
+        return (0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+    assert win32_dxgi.iid_idxgi_factory2().write_guest(scratch + 0xA0u64)
+    assert win32_dxgi.create_dxgi_factory2(mut dx_st, 0u32, scratch + 0xA0u64, scratch + 0xC0u64) == 0u32
+    let fac_va = port_guest_mem.GuestMemSys.rd_u64(scratch + 0xC0u64)
+    assert fac_va != 0u64
+
+    let desc = win32_dxgi.SwapChainDesc1 {
+        width: 64u32
+        height: 64u32
+        format: 87u32 // DXGI_FORMAT_B8G8R8A8_UNORM
+        sample_count: 1u32
+        buffer_count: 2u32
+        swap_effect: win32_dxgi.DXGI_SWAP_EFFECT_FLIP_DISCARD
+        flags: 0u32
+    }
+    let desc_va = scratch + 0x100u64
+    let sc_out_va = scratch + 0x180u64
+    assert desc.write_guest(desc_va)
+    port_guest_mem.GuestMemSys.wr_u64(sc_out_va, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(rsp + win32_dxgi.WIN64_STACK_ARG_OFFSET + 0u64, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(rsp + win32_dxgi.WIN64_STACK_ARG_OFFSET + 8u64, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(rsp + win32_dxgi.WIN64_STACK_ARG_OFFSET + 16u64, sc_out_va)
+    let fac_fn = win32_dxgi.com_slot_va(.Factory, 15u64) // CreateSwapChainForHwnd
+    let c_res = provide {
+        win32_dxgi.DxgiSurfaceHook.Headless,
+        win32_dxgi.DxgiResourceHook.Standalone,
+    } {
+        win32_dxgi.dispatch_va(
+            mut dx_st,
+            mut be.dev,
+            fac_fn,
+            win32_dxgi.Win64Args.from_host_call(fac_va, q_va, 0x3000u64, desc_va, rsp),
+        )
+    }
+    assert c_res == .Some(0u64)
+    let sc_va = port_guest_mem.GuestMemSys.rd_u64(sc_out_va)
+    assert sc_va != 0u64
+    let .Some(sc_id) = dx_st.swapchain_id(sc_va) else {
+        st.backend.push(move be)
+        put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+        put_ext_lazy_with(ext, move dx_st) { ex_h, sg_h => put_lazy_staged(ex_h.dxgi, sg_h) }
+        assert false
+        return (0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+    let bb0_id = (try be.dev.swapchain_get_buffer(sc_id, 0u32)).ok() ?? d3d12_resources.ResourceId.from_raw(0u64)
+    assert !bb0_id.is_null()
+    let bb0_va = st.wrap_external_resource(bb0_id, d3d12_resources.STATE_PRESENT)
+    assert bb0_va != 0u64
+    st.backend.push(move be)
+    put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+    put_ext_lazy_with(ext, move dx_st) { ex_h, sg_h => put_lazy_staged(ex_h.dxgi, sg_h) }
+    (dev_va, q_va, sc_va, sc_id.to_raw(), bb0_va)
+}
+
+test "dlss_host_discovery_policy_and_native_45" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        port_wave_abi.WaveHostSys,
+        RunnerSyms,
+        WaveShardFfi,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+        win32_d2d.DWriteAppleFfi,
+        shader_tools.DxcDylibSys,
+        win32_vulkan.MoltenVkSys,
+        OutputSink.Discard,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("pr-w28c2-disc-")?
+        defer { let _ = (try tmp.close()).is_ok() }
+        let root = (try std.sys.Fs.resolve(tmp.path())).ok() ?? tmp.path()
+        let (h, spawn_ch, ext) = dcb_make_runner_and_ext(root)?
+        defer {
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_ext_cold_states(ext, false)
+            destroy_runner_state(h)
+            close_ext_handle(move ext)
+            close_runner_handle(move h)
+        }
+
+        let valid_64k = dh_build_mock_ngx_dll(0x1_8100_0000u64, true)
+        let tiny_dll = dh_build_mock_ngx_dll(0x1_8100_0000u64, false)
+        let x86_64k = valid_64k.clone()
+        dh_patch_u16_le(mut x86_64k, 0x84u64, 0x014Cu16) // i386 (must be rejected)
+        let bogus_64k: Vec<u8> = Vec.with_capacity(65_536u64)
+        for _ in 0u64..65_536u64 { bogus_64k.push(0x41u8) }
+
+        // Directory layout under `root`:
+        //   ue/Engine/Plugins/DLSS/nvngx_dlss.dll
+        //   ue/App/Binaries/Win64/                 (exe_dir -> climbs to ue/Engine)
+        //   flat_top/sub/deep/                     (exe_dir -> must NOT climb to flat_top/)
+        //   game_dir/nvngx_dlssd.dll
+        //   legacy_dir/nvngx_dlssg.dll
+        //   bad/                                   (tiny, x86, bogus, symlink file, symlink dir, dir named dll)
+        let ue_root = std.path.join(root, "ue")
+        let ue_plug = std.path.join(ue_root, "Engine/Plugins/DLSS")
+        let ue_exe = std.path.join(ue_root, "App/Binaries/Win64")
+        let flat_top = std.path.join(root, "flat_top")
+        let flat_exe = std.path.join(flat_top, "sub/deep")
+        let game_dir = std.path.join(root, "game_dir")
+        let legacy_dir = std.path.join(root, "legacy_dir")
+        let bad_dir = std.path.join(root, "bad")
+        let real_outside = std.path.join(root, "outside")
+        std.sys.Fs.make_dir_all(ue_plug)?
+        std.sys.Fs.make_dir_all(ue_exe)?
+        std.sys.Fs.make_dir_all(flat_exe)?
+        std.sys.Fs.make_dir_all(game_dir)?
+        std.sys.Fs.make_dir_all(legacy_dir)?
+        std.sys.Fs.make_dir_all(bad_dir)?
+        std.sys.Fs.make_dir_all(real_outside)?
+
+        let ue_sr = std.path.join(ue_plug, "nvngx_dlss.dll")
+        let flat_top_sr = std.path.join(flat_top, "nvngx_dlss.dll")
+        let game_rr = std.path.join(game_dir, "nvngx_dlssd.dll")
+        let legacy_fg = std.path.join(legacy_dir, "nvngx_dlssg.dll")
+        let explicit_sr = std.path.join(real_outside, "custom_dlss.dll")
+        let out_fg = std.path.join(real_outside, "nvngx_dlssg.dll")
+        std.sys.Fs.write(ue_sr, valid_64k)?
+        std.sys.Fs.write(flat_top_sr, valid_64k)?
+        std.sys.Fs.write(game_rr, valid_64k)?
+        std.sys.Fs.write(legacy_fg, valid_64k)?
+        std.sys.Fs.write(explicit_sr, tiny_dll)?
+        std.sys.Fs.write(out_fg, valid_64k)?
+
+        // 1. Flat dir does NOT climb past its immediate parent.
+        set_ext_ngx_paths(ext, flat_exe, "", "")
+        assert ngx_discover_dll(h, ext, .SuperResolution).is_none()
+        assert !ngx_kind_enabled(h, ext, .SuperResolution) // auto + absent -> false
+
+        // 2. Reject tiny (< 64 KiB), x86 (0x014c), non-PE, symlinked file, symlinked dir, and dir-named DLL.
+        let bad_tiny = std.path.join(bad_dir, "nvngx_dlss.dll")
+        std.sys.Fs.write(bad_tiny, tiny_dll)?
+        set_ext_ngx_paths(ext, bad_dir, "", "")
+        assert ngx_discover_dll(h, ext, .SuperResolution).is_none()
+
+        let bad_x86_dir = std.path.join(root, "bad_x86")
+        std.sys.Fs.make_dir_all(bad_x86_dir)?
+        std.sys.Fs.write(std.path.join(bad_x86_dir, "nvngx_dlss.dll"), x86_64k)?
+        set_ext_ngx_paths(ext, bad_x86_dir, "", "")
+        assert ngx_discover_dll(h, ext, .SuperResolution).is_none()
+
+        let bad_bogus_dir = std.path.join(root, "bad_bogus")
+        std.sys.Fs.make_dir_all(bad_bogus_dir)?
+        std.sys.Fs.write(std.path.join(bad_bogus_dir, "nvngx_dlss.dll"), bogus_64k)?
+        set_ext_ngx_paths(ext, bad_bogus_dir, "", "")
+        assert ngx_discover_dll(h, ext, .SuperResolution).is_none()
+
+        let bad_sym_dir = std.path.join(root, "bad_sym")
+        std.sys.Fs.make_dir_all(bad_sym_dir)?
+        let sym_file = std.path.join(bad_sym_dir, "nvngx_dlss.dll")
+        std.sys.Fs.symlink(ue_sr, sym_file)?
+        std.sys.Fs.symlink(real_outside, std.path.join(bad_sym_dir, "linked_sub"))?
+        std.sys.Fs.make_dir_all(std.path.join(bad_sym_dir, "nvngx_dlssd.dll"))?
+        set_ext_ngx_paths(ext, bad_sym_dir, "", "")
+        assert ngx_discover_dll(h, ext, .SuperResolution).is_none()
+        assert ngx_discover_dll(h, ext, .FrameGeneration).is_none()
+        assert ngx_discover_dll(h, ext, .RayReconstruction).is_none()
+
+        // Explicit symlinked override must also be refused.
+        set_ext_dlss_cfg(ext, DlssEnvConfig { dlss_dll: .Some(sym_file.clone()) })
+        assert ngx_discover_dll(h, ext, .SuperResolution).is_none()
+        // Explicit directory override must be refused.
+        set_ext_dlss_cfg(ext, DlssEnvConfig { dlss_dll: .Some(bad_sym_dir.clone()) })
+        assert ngx_discover_dll(h, ext, .SuperResolution).is_none()
+        set_ext_dlss_cfg(ext, DlssEnvConfig.empty())
+
+        // 3. UE `Binaries/Win64` climbs to `Engine/` root; `game_dir` and `legacy_game_dir` follow in order.
+        set_ext_ngx_paths(ext, ue_exe, game_dir, legacy_dir)
+        assert ngx_discover_dll(h, ext, .SuperResolution) == .Some(ue_sr.clone())
+        assert ngx_discover_dll(h, ext, .RayReconstruction) == .Some(game_rr.clone())
+        assert ngx_discover_dll(h, ext, .FrameGeneration) == .Some(legacy_fg.clone())
+        // Discovering `nvngx_dlss.dll` must register it with `dlss45_register_discovered_dll`.
+        let reg_path = with_dlss_cubin_ext(ext) { mut dc => dc.dlss45_discovered_dll.clone() }
+        assert reg_path == .Some(ue_sr.clone())
+
+        // 4. `exe_dir` beats `Engine/` and `game_dir`; explicit `PORT_DLSS_DLL` beats `exe_dir`.
+        let exe_sr = std.path.join(ue_exe, "nvngx_dlss.dll")
+        std.sys.Fs.write(exe_sr, valid_64k)?
+        set_ext_ngx_paths(ext, ue_exe, game_dir, "") // force cache invalidation via legacy_game_dir change
+        assert ngx_discover_dll(h, ext, .SuperResolution) == .Some(exe_sr.clone())
+
+        set_ext_dlss_cfg(ext, DlssEnvConfig { dlss_dll: .Some(explicit_sr.clone()) })
+        assert ngx_discover_dll(h, ext, .SuperResolution) == .Some(explicit_sr.clone())
+
+        // 5. Tri-state `auto` / `1` / `0` policy.
+        set_ext_ngx_paths(ext, flat_exe, "", "") // no DLLs discoverable
+        set_ext_dlss_cfg(ext, DlssEnvConfig.empty())
+        assert !ngx_kind_enabled(h, ext, .FrameGeneration)
+        set_ext_dlss_cfg(ext, DlssEnvConfig { dlssg: .Some("1") })
+        assert ngx_kind_enabled(h, ext, .FrameGeneration)
+        set_ext_ngx_paths(ext, ue_exe, game_dir, legacy_dir) // DLLs discoverable
+        set_ext_dlss_cfg(ext, DlssEnvConfig { dlssg: .Some("0") })
+        assert !ngx_kind_enabled(h, ext, .FrameGeneration)
+        set_ext_dlss_cfg(ext, DlssEnvConfig { dlssg: .Some("auto") })
+        assert ngx_kind_enabled(h, ext, .FrameGeneration)
+
+        // 6. `try_use_native_dlss45` rejects non-rrlite mock, presets 1..11, `PORT_DLSS=0`, `PORT_DLSS45=0`.
+        set_ext_dlss_cfg(ext, DlssEnvConfig.empty())
+        assert !ngx_try_use_native_dlss45(h, ext, 0u32)  // mock PE has no rrlite tables
+        assert !ngx_try_use_native_dlss45(h, ext, 5u32)  // preset outside {0, 12, 13}
+        assert !ngx_try_use_native_dlss45(h, ext, 11u32)
+        set_ext_dlss_cfg(ext, DlssEnvConfig { dlss45: .Some(false) })
+        assert !ngx_try_use_native_dlss45(h, ext, 13u32)
+        set_ext_dlss_cfg(ext, DlssEnvConfig { dlss: .Some("0") })
+        assert !ngx_try_use_native_dlss45(h, ext, 13u32)
+
+        // When gated real DLL env var is set, cross-check sibling `310.7+` vs `310.1` `nvngx_dlss.dll`.
+        if std.sys.Env.var("PORT_DLSSG_DLL") is .Some(fg_env) {
+            let ver_dir = path_dirname(fg_env)
+            let sr_cur = std.path.join(ver_dir, "nvngx_dlss.dll")
+            if ngx_is_real_dll(sr_cur) {
+                set_ext_dlss_cfg(ext, DlssEnvConfig { dlss_dll: .Some(sr_cur.clone()) })
+                assert ngx_try_use_native_dlss45(h, ext, 0u32)
+                assert ngx_try_use_native_dlss45(h, ext, 12u32)
+                assert ngx_try_use_native_dlss45(h, ext, 13u32)
+                assert !ngx_try_use_native_dlss45(h, ext, 5u32)
+                set_ext_dlss_cfg(ext, DlssEnvConfig { dlss_dll: .Some(sr_cur.clone()), dlss45: .Some(false) })
+                assert !ngx_try_use_native_dlss45(h, ext, 13u32)
+                set_ext_dlss_cfg(ext, DlssEnvConfig { dlss_dll: .Some(sr_cur), dlss: .Some("0") })
+                assert !ngx_try_use_native_dlss45(h, ext, 13u32)
+            }
+            let parent_dir = path_dirname(ver_dir)
+            let sr_310_1 = std.path.join(parent_dir, "310.1.0.0/nvngx_dlss.dll")
+            if ngx_is_real_dll(sr_310_1) {
+                set_ext_dlss_cfg(ext, DlssEnvConfig { dlss_dll: .Some(sr_310_1) })
+                assert !ngx_try_use_native_dlss45(h, ext, 0u32)
+                assert !ngx_try_use_native_dlss45(h, ext, 13u32)
+            }
+        }
+    }
+}
+
+test "dlss_host_scoped_call_uav_and_module_info" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        port_wave_abi.WaveHostSys,
+        RunnerSyms,
+        WaveShardFfi,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+        win32_d2d.DWriteAppleFfi,
+        shader_tools.DxcDylibSys,
+        win32_vulkan.MoltenVkSys,
+        OutputSink.Discard,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("pr-w28c2-scope-")?
+        defer { let _ = (try tmp.close()).is_ok() }
+        let root = (try std.sys.Fs.resolve(tmp.path())).ok() ?? tmp.path()
+        let (h, spawn_ch, ext) = dcb_make_runner_and_ext(root)?
+        defer {
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_ext_cold_states(ext, false)
+            destroy_runner_state(h)
+            close_ext_handle(move ext)
+            close_runner_handle(move h)
+        }
+
+        // 1. Before `ext.d3d12` is initialized, `with_ngx_host_call` stays safe and
+        //    initializing `d3d12` inside the scope starts it with `uav_track_enabled = true`.
+        assert dh_read_uav_track(ext).is_none()
+        with_ngx_host_call(h, ext) {
+            assert runner_in_ngx_host_call(h)
+            if take_or_init_d3d12_com(h, ext) is .Some(st) {
+                assert st.uav_track_enabled
+                put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+            } else {
+                assert false
+            }
+            assert dh_read_uav_track(ext) == .Some(true)
+        }
+        assert !runner_in_ngx_host_call(h)
+        assert dh_read_uav_track(ext) == .Some(false)
+
+        // 2. Nested depth + early-return `defer` cleanup.
+        with_ngx_host_call(h, ext) {
+            assert dh_read_uav_track(ext) == .Some(true)
+            let r_err = dh_early_return_inside_scope(h, ext, true)
+            assert r_err.is_err()
+            // Outer scope is still active after inner early return.
+            assert runner_in_ngx_host_call(h)
+            assert dh_read_uav_track(ext) == .Some(true)
+            let r_ok = dh_early_return_inside_scope(h, ext, false)
+            assert r_ok == .Ok(7u32)
+            assert runner_in_ngx_host_call(h)
+        }
+        assert !runner_in_ngx_host_call(h)
+        assert dh_read_uav_track(ext) == .Some(false)
+        assert dh_early_return_inside_scope(h, ext, true).is_err()
+        assert !runner_in_ngx_host_call(h)
+        assert dh_read_uav_track(ext) == .Some(false)
+
+        // 3. `RunnerModuleInfoHooks` returns synthetic handle / path / add_ref strictly inside scope.
+        let sentinel = x86_exec.DEFAULT_RETURN_SENTINEL
+        let synth = win32_gpu_vendor.NGX_CORE_SYNTH_HMODULE
+        provide { RunnerModuleInfoHooks(share_runner_handle(h)) } {
+            assert win32_kernel32.ModuleInfoHooks.module_from_address(sentinel).is_none()
+            assert win32_kernel32.ModuleInfoHooks.get_module_file_name(synth).is_none()
+            assert !win32_kernel32.ModuleInfoHooks.add_ref(synth)
+
+            with_ngx_host_call(h, ext) {
+                assert win32_kernel32.ModuleInfoHooks.module_from_address(sentinel) == .Some(synth)
+                assert win32_kernel32.ModuleInfoHooks.get_module_file_name(synth) == .Some("C:\\Windows\\System32\\_nvngx.dll")
+                assert win32_kernel32.ModuleInfoHooks.add_ref(synth)
+                // Non-sentinel unmapped addresses remain `.None`.
+                assert win32_kernel32.ModuleInfoHooks.module_from_address(sentinel + 0x10u64).is_none()
+            }
+
+            assert win32_kernel32.ModuleInfoHooks.module_from_address(sentinel).is_none()
+            assert win32_kernel32.ModuleInfoHooks.get_module_file_name(synth).is_none()
+            assert !win32_kernel32.ModuleInfoHooks.add_ref(synth)
+        }
+    }
+}
+
+test "dlss_host_load_bypass_builtin_and_present_pacing" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        port_wave_abi.WaveHostSys,
+        RunnerSyms,
+        WaveShardFfi,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+        win32_d2d.DWriteAppleFfi,
+        shader_tools.DxcDylibSys,
+        win32_vulkan.MoltenVkSys,
+        OutputSink.Discard,
+    } {
+        let was_sig = port_signals.is_installed()
+        let _ = (try port_signals.install_altstack(0u64)).is_ok()
+        if !was_sig { port_signals.install()? }
+        defer { if !was_sig { let _ = (try port_signals.restore()).is_ok() } }
+
+        let tmp = std.r#test.TempDir.with_prefix("pr-w28c2-load-")?
+        defer { let _ = (try tmp.close()).is_ok() }
+        let root = (try std.sys.Fs.resolve(tmp.path())).ok() ?? tmp.path()
+
+        let ps = host_page_bytes()
+        let stack_sz = ps * 8u64
+        let stack_limit = port_guest_mem.vm_alloc(0u64, stack_sz, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(stack_limit, stack_sz)).is_ok() }
+        let stack_base = stack_limit + stack_sz - 0x100u64
+        let teb_va = port_guest_mem.vm_alloc(0u64, ps * 2u64, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(teb_va, ps * 2u64)).is_ok() }
+        let scratch = teb_va + ps
+        for i in 0u64..0x200u64 { port_guest_mem.GuestMemSys.wr_u8(teb_va + i, 0u8) }
+        port_guest_mem.GuestMemSys.wr_u64(teb_va + 0x08u64, stack_base)
+        port_guest_mem.GuestMemSys.wr_u64(teb_va + 0x10u64, stack_limit)
+        port_guest_mem.GuestMemSys.wr_u64(teb_va + 0x30u64, teb_va)
+
+        let prev_teb = win32_rt_base.tls_get_teb()
+        let prev_err = win32_rt_base.tls_get_last_error()
+        win32_rt_base.tls_set_teb(teb_va)
+        win32_rt_base.tls_set_last_error(0u32)
+        defer {
+            win32_rt_base.tls_set_teb(prev_teb)
+            win32_rt_base.tls_set_last_error(prev_err)
+        }
+
+        let (h, spawn_ch, ext) = dcb_make_runner_and_ext(root)?
+        defer {
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_ext_cold_states(ext, false)
+            destroy_ext_cold_states(ext, false) // idempotent teardown
+            destroy_runner_state(h)
+            close_ext_handle(move ext)
+            close_runner_handle(move h)
+        }
+        with_meta(h) { mut m =>
+            m.teb_va = teb_va
+            m.stack_limit = stack_limit
+            m.stack_base = stack_base
+            m.active_rsp = stack_base
+            m.jit_enabled = false
+            m.fail_on_unimpl_op = true
+        }
+
+        // Pre-load builtin `nvngx_dlss.dll` so we verify bypass keeps builtin intact.
+        let builtin_base: u64 = with_mapper(h) { mut slot =>
+            let .Some(m) = std.mem.take(mut slot) else { return 0u64 }
+            win32_gpu_vendor.register_exports(mut m.registry)
+            let idx = (try m.load_builtin("nvngx_dlss.dll")).ok()
+            let b = if idx is .Some(i) { m.modules()[i].base } else { 0u64 }
+            slot = .Some(move m)
+            b
+        }
+        assert builtin_base != 0u64
+        sync_mapper_artifacts(h)
+
+        let sr_path = std.path.join(root, "nvngx_dlss.dll")
+        let fg_path = std.path.join(root, "nvngx_dlssg.dll")
+        let sym_path = std.path.join(root, "sym_dlss.dll")
+        std.sys.Fs.write(sr_path, dh_build_mock_ngx_dll(0x1_8100_0000u64, false))?
+        std.sys.Fs.write(fg_path, dh_build_mock_ngx_dll(0x1_8200_0000u64, false))?
+        std.sys.Fs.symlink(sr_path, sym_path)?
+
+        let (dev_va, q_va, sc_va, sc_id_raw, bb0_va) = dh_create_d3d12_queue_and_sc(h, ext, scratch + 0x00u64, scratch + 0x800u64)
+        assert dev_va != 0u64 && q_va != 0u64 && sc_va != 0u64 && sc_id_raw != 0u64 && bb0_va != 0u64
+
+        let tl = new_thread_local_state(teb_va, stack_limit, stack_base, false, 0u64)
+
+        provide {
+            RunnerRuntimeClock,
+            RunnerStdioSink,
+            RunnerExternalHandleHook(share_runner_handle(h)),
+            RunnerModuleInfoHooks(share_runner_handle(h)),
+            win32_crt.CrtAllocator.Unavailable,
+            RunnerCrtStdio,
+            RunnerEventSignaler(share_runner_handle(h)),
+            RunnerComRegistry(share_runner_handle(h)),
+            RunnerChainHooks(share_runner_handle(h)),
+            x86_exec.JitRunner.Disabled,
+            RunnerJitObsNone,
+            RunnerThreadLocalLive(move tl),
+            W24TestW2Dispatch,
+            ExtDispatchEmpty,
+        } {
+            set_thread_frame_stack(h, teb_va, stack_limit, stack_base, stack_base)
+
+            // 1. Refuse symlink, directory, and missing path.
+            assert load_host_library_bypass_builtin(h, ext, sym_path).is_err()
+            assert load_host_library_bypass_builtin(h, ext, root).is_err()
+            assert load_host_library_bypass_builtin(h, ext, std.path.join(root, "nope.dll")).is_err()
+
+            // 2. Load real synthetic `nvngx_dlss.dll` bypassing builtin; dedup on repeat; call exports.
+            let .Ok(hmod_sr) = load_host_library_bypass_builtin(h, ext, sr_path) else {
+                assert false
+                return
+            }
+            assert hmod_sr != 0u64 && hmod_sr != builtin_base
+            assert load_host_library_bypass_builtin(h, ext, sr_path) == .Ok(hmod_sr)
+
+            // Builtin `nvngx_dlss.dll` stays at `builtin_base`.
+            let builtin_after: u64 = with_mapper(h) { mut slot =>
+                if slot is .Some(m) {
+                    if m.find_module("nvngx_dlss.dll") is .Some(lm) { return lm.base }
+                }
+                0u64
+            }
+            assert builtin_after == builtin_base
+
+            // `hmod_sr` is hidden from `RunnerModuleInfoHooks` outside `runner_in_ngx_host_call` and visible inside.
+            assert win32_kernel32.ModuleInfoHooks.module_from_address(hmod_sr + 0x1020u64).is_none()
+            assert win32_kernel32.ModuleInfoHooks.get_module_file_name(hmod_sr).is_none()
+            assert !win32_kernel32.ModuleInfoHooks.add_ref(hmod_sr)
+            with_ngx_host_call(h, ext) {
+                assert win32_kernel32.ModuleInfoHooks.module_from_address(hmod_sr + 0x1020u64) == .Some(hmod_sr)
+                assert win32_kernel32.ModuleInfoHooks.get_module_file_name(hmod_sr).is_some()
+                assert win32_kernel32.ModuleInfoHooks.add_ref(hmod_sr)
+            }
+
+            let fn_add = ngx_resolve_host_export(h, hmod_sr, "MockAdd")
+            let fn_dm = ngx_resolve_host_export(h, hmod_sr, "MockDllMainCount")
+            let fn_ev = ngx_resolve_host_export(h, hmod_sr, "MockEvalCount")
+            let fn_rel = ngx_resolve_host_export(h, hmod_sr, "MockReleaseCount")
+            let fn_sd = ngx_resolve_host_export(h, hmod_sr, "MockShutdownCount")
+            assert fn_add != 0u64 && fn_dm != 0u64 && fn_ev != 0u64 && fn_rel != 0u64 && fn_sd != 0u64
+            let add_args: [u64; 2] = [19u64, 23u64]
+            assert ngx_call_guest(h, ext, fn_add, add_args) == .Ok(42u64)
+            let empty_args: [u64; 0] = []
+            assert ngx_call_guest(h, ext, fn_dm, empty_args) == .Ok(1u64)
+
+            // 3. Direct `RunnerNgxDllHostHook` create / evaluate / release round-trip.
+            set_ext_dlss_cfg(ext, DlssEnvConfig {
+                dlss_dll: .Some(sr_path.clone())
+                dlssg_dll: .Some(fg_path.clone())
+                dlss: .Some("1")
+                dlssg: .Some("1")
+                dlssg_pacing: .Some(true)
+            })
+            let p_va = ngx_alloc_raw_params(ext)
+            assert p_va != 0u64
+            provide { RunnerNgxDllHostHook(share_runner_handle(h), share_ext_handle(ext)) } {
+                win32_gpu_vendor.NgxDllHostHook.set_device(dev_va)
+                let .Ok(feat_h) = win32_gpu_vendor.NgxDllHostHook.create_feature(.SuperResolution, 0x100u64, p_va) else {
+                    assert false
+                    return
+                }
+                assert feat_h == 0x1337u64
+                assert win32_gpu_vendor.NgxDllHostHook.evaluate_feature(.SuperResolution, 0x100u64, feat_h, p_va, 0u64) == win32_gpu_vendor.NVSDK_NGX_RESULT_SUCCESS
+                assert win32_gpu_vendor.NgxDllHostHook.release_feature(.SuperResolution, feat_h) == win32_gpu_vendor.NVSDK_NGX_RESULT_SUCCESS
+            }
+            assert ngx_call_guest(h, ext, fn_ev, empty_args) == .Ok(1u64)
+            assert ngx_call_guest(h, ext, fn_rel, empty_args) == .Ok(1u64)
+            ngx_destroy_raw_params(ext, p_va)
+
+            // 4. Two-phase `dispatch_ext_gpu_vendor_ngx` (`CreateFeature` -> `ReleaseFeature`) completes unlocked.
+            let p2_va = ngx_alloc_raw_params(ext)
+            assert p2_va != 0u64
+            let out_h_va = scratch + 0x400u64
+            port_guest_mem.GuestMemSys.wr_u64(out_h_va, 0u64)
+            let .Some(va_create) = win32_gpu_vendor.export_va_for_dll(win32_gpu_vendor.DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_CreateFeature") else {
+                assert false
+                return
+            }
+            let .Some(va_release) = win32_gpu_vendor.export_va_for_dll(win32_gpu_vendor.DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_ReleaseFeature") else {
+                assert false
+                return
+            }
+            let act_c = dispatch_ext_gpu_vendor_ngx(
+                h, ext, .GpuVendor(va_create), va_create,
+                0x100u64, win32_gpu_vendor.NVSDK_NGX_FEATURE_SUPER_SAMPLING.to_u64(), p2_va, out_h_va,
+                scratch + 0x800u64, 0u64, 0u64, 0u64, 0u64,
+            )
+            assert act_c is .Continue { rax: 1u64 }
+            let guest_h = port_guest_mem.GuestMemSys.rd_u64(out_h_va)
+            assert guest_h != 0u64 && (guest_h & NGX_SYNTH_HANDLE_BIT) == 0u64
+            let mapped_n = with_ngx_host_ext(ext) { mut nh => nh.synth_handle_map.len() }
+            assert mapped_n == 1u64
+            let act_r = dispatch_ext_gpu_vendor_ngx(
+                h, ext, .GpuVendor(va_release), va_release,
+                guest_h, 0u64, 0u64, 0u64,
+                scratch + 0x800u64, 0u64, 0u64, 0u64, 0u64,
+            )
+            assert act_r is .Continue { rax: 1u64 }
+            let mapped_after = with_ngx_host_ext(ext) { mut nh => nh.synth_handle_map.len() }
+            assert mapped_after == 0u64
+            assert ngx_call_guest(h, ext, fn_rel, empty_args) == .Ok(2u64)
+            ngx_destroy_raw_params(ext, p2_va)
+
+            // 5. Pacing helper math + `RunnerDxgiPresentExtHook` inactive -> `.None`.
+            assert compute_dlssg_pacing_min_duration(1u32, 60u32, 0.016, 0u32, 0u32, 0.0f32, 0.0, true).is_none()
+            assert compute_dlssg_pacing_min_duration(1u32, 60u32, 0.016, 2u32, 0u32, 0.0f32, 0.0, false).is_none()
+            assert compute_dlssg_pacing_min_duration(1u32, 60u32, 0.016, 2u32, 1u32, 0.0f32, 0.0, false) == .Some(1.0e-6)
+            assert compute_dlssg_pacing_min_duration(1u32, 60u32, 0.016, 2u32, 0u32, 0.0f32, 0.005, true) == .Some(0.005)
+            let p_info = win32_dxgi.DxgiPresentInfo {
+                swapchain_id: sc_id_raw
+                swapchain_va: sc_va
+                queue_va: q_va
+                back_buffer_index: 0u32
+                sync_interval: 1u32
+                flags: 0u32
+                width: 64u32
+                height: 64u32
+                format: 87u32
+                refresh_hz: 60u32
+                sole_swapchain: true
+            }
+            assert !has_ext_ngx_present_pending(ext)
+            provide { RunnerDxgiPresentExtHook(share_runner_handle(h), share_ext_handle(ext), .None) } {
+                assert win32_dxgi.DxgiPresentExtHook.before_present(p_info).is_none()
+            }
+
+            // 6. Queued MFG (`num_frames_to_generate = 2`) with `PORT_DLSSG_PACING=1` returns `.Some(d > 0.0)`.
+            let fg_job = win32_gpu_vendor.PendingDlssgJob {
+                vp_id: 1u32
+                num_frames_to_generate: 2u32
+                use_real_dll: true
+                pacing_enabled: true
+                dll_inputs: win32_gpu_vendor.DlssgEvalInputs {
+                    vp_id: 1u32
+                    frame_id: 1u64
+                    width: 64u32
+                    height: 64u32
+                    backbuffer_format: 87u32
+                    backbuffer_va: bb0_va
+                    camera: win32_gpu_vendor.DlssgCamera.empty()
+                }
+            }
+            assert ngx_enqueue_present_dlssg_job(ext, fg_job.clone())
+            assert has_ext_ngx_present_pending(ext)
+            let dur_on = provide { RunnerDxgiPresentExtHook(share_runner_handle(h), share_ext_handle(ext), .None) } {
+                win32_dxgi.DxgiPresentExtHook.before_present(p_info)
+            }
+            assert dur_on is .Some(d) && d > 0.0 && std.f64.is_finite(d)
+
+            // Same queued job with `PORT_DLSSG_PACING=0` on headless swapchain returns `.None`.
+            set_ext_dlss_cfg(ext, DlssEnvConfig {
+                dlss_dll: .Some(sr_path.clone())
+                dlssg_dll: .Some(fg_path.clone())
+                dlss: .Some("1")
+                dlssg: .Some("1")
+                dlssg_pacing: .Some(false)
+            })
+            assert ngx_enqueue_present_dlssg_job(ext, fg_job)
+            let dur_off = provide { RunnerDxgiPresentExtHook(share_runner_handle(h), share_ext_handle(ext), .None) } {
+                win32_dxgi.DxgiPresentExtHook.before_present(p_info)
+            }
+            assert dur_off.is_none()
+
+            // Exercise `dispatch_va_with_present` directly with `RunnerDxgiPresentExtHook` -> `S_OK`.
+            let pres_va = win32_dxgi.com_slot_va(.SwapChain, 8u64) // IDXGISwapChain::Present
+            if try_take_ready_d3d12_com(ext) is .Some(d12_st) {
+                let dx_opt = match std.sync.Shared.with(ext.inner, { ex_h => take_lazy(ex_h.dxgi) }) {
+                    .Ready(s) => Option<win32_dxgi.DxgiState>.Some(move s)
+                    _ => Option<win32_dxgi.DxgiState>.None
+                }
+                if move dx_opt is .Some(dx_st) {
+                    if (try d12_st.backend.pop()).ok() is .Some(be) {
+                        let pr = provide {
+                            win32_dxgi.DxgiSurfaceHook.Headless,
+                            win32_dxgi.DxgiResourceHook.Standalone,
+                            RunnerDxgiPresentExtHook(share_runner_handle(h), share_ext_handle(ext), .Some(dur_on)),
+                        } {
+                            win32_dxgi.dispatch_va_with_present(
+                                mut dx_st, mut be.dev, pres_va,
+                                win32_dxgi.Win64Args.from_host_call(sc_va, 1u64, 0u64, 0u64, scratch + 0x800u64),
+                            )
+                        }
+                        assert pr == .Some(0u64)
+                        d12_st.backend.push(move be)
+                    } else {
+                        assert false
+                    }
+                    put_ext_lazy_with(ext, move dx_st) { ex_h, sg_h => put_lazy_staged(ex_h.dxgi, sg_h) }
+                } else {
+                    assert false
+                }
+                put_ext_lazy_with(ext, move d12_st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+            } else {
+                assert false
+            }
+
+            // 7. Graceful guest shutdown invokes `NVSDK_NGX_D3D12_Shutdown1` cleanly.
+            ngx_host_shutdown_guest(h, ext)
+            assert ngx_call_guest(h, ext, fn_sd, empty_args) == .Ok(1u64)
+        }
+    }
+}
+
+/// Gated real-DLL smoke test: runs only when `PORT_DLSSG_DLL` is set in the
+/// environment (no-op otherwise). Loads the user-supplied `nvngx_dlssg.dll`
+/// via `load_host_library_bypass_builtin` and attempts `ngx_ensure_kind_loaded`,
+/// recording the exact outcome to `PORT_DLSSG_SMOKE_LOG` when provided.
+test "dlss_host_real_dlssg_dll_smoke" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        port_wave_abi.WaveHostSys,
+        RunnerSyms,
+        WaveShardFfi,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+        win32_d2d.DWriteAppleFfi,
+        shader_tools.DxcDylibSys,
+        win32_vulkan.MoltenVkSys,
+        OutputSink.Discard,
+    } {
+        assert !ngx_is_real_dll("")
+        assert std.mem.size_of<NgxFgSession>() <= 64u64
+        let .Some(dll_path) = std.sys.Env.var("PORT_DLSSG_DLL") else {
+            return
+        }
+        if dll_path.is_empty() || !ngx_is_real_dll(dll_path) {
+            return
+        }
+        let log_opt = std.sys.Env.var("PORT_DLSSG_SMOKE_LOG")
+        let was_sig = port_signals.is_installed()
+        let _ = (try port_signals.install_altstack(0u64)).is_ok()
+        if !was_sig { port_signals.install()? }
+        defer { if !was_sig { let _ = (try port_signals.restore()).is_ok() } }
+
+        let tmp = std.r#test.TempDir.with_prefix("pr-w28c2-real-")?
+        defer { let _ = (try tmp.close()).is_ok() }
+        let root = (try std.sys.Fs.resolve(tmp.path())).ok() ?? tmp.path()
+
+        let ps = host_page_bytes()
+        let stack_sz = ps * 32u64
+        let stack_limit = port_guest_mem.vm_alloc(0u64, stack_sz, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(stack_limit, stack_sz)).is_ok() }
+        let stack_base = stack_limit + stack_sz - 0x100u64
+        let teb_va = port_guest_mem.vm_alloc(0u64, ps * 2u64, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(teb_va, ps * 2u64)).is_ok() }
+        let scratch = teb_va + ps
+        for i in 0u64..0x200u64 { port_guest_mem.GuestMemSys.wr_u8(teb_va + i, 0u8) }
+        port_guest_mem.GuestMemSys.wr_u64(teb_va + 0x08u64, stack_base)
+        port_guest_mem.GuestMemSys.wr_u64(teb_va + 0x10u64, stack_limit)
+        port_guest_mem.GuestMemSys.wr_u64(teb_va + 0x30u64, teb_va)
+
+        let prev_teb = win32_rt_base.tls_get_teb()
+        let prev_err = win32_rt_base.tls_get_last_error()
+        win32_rt_base.tls_set_teb(teb_va)
+        win32_rt_base.tls_set_last_error(0u32)
+        defer {
+            win32_rt_base.tls_set_teb(prev_teb)
+            win32_rt_base.tls_set_last_error(prev_err)
+        }
+
+        let (h, spawn_ch, ext) = dcb_make_runner_and_ext(root)?
+        defer {
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_ext_cold_states(ext, false)
+            destroy_runner_state(h)
+            close_ext_handle(move ext)
+            close_runner_handle(move h)
+        }
+        let lim = RunLimits.new(.Some(2_000_000u64), .Some(10_000_000_000u64), std.sys.Clock.now())
+        with_meta(h) { mut m =>
+            m.teb_va = teb_va
+            m.stack_limit = stack_limit
+            m.stack_base = stack_base
+            m.active_rsp = stack_base
+            m.jit_enabled = false
+            m.fail_on_unimpl_op = false
+            m.limits = lim
+        }
+        let crt_data: Vec<win32_crt.CrtDataExport> = []
+        let msvcp_data: Vec<win32_msvcp.MsvcpDataExport> = []
+        let ext_skip = ext_band_skip_flags_from_mask(0u32)
+        with_mapper(h) { mut slot =>
+            let .Some(m) = std.mem.take(mut slot) else { return }
+            let _ = (try register_builtin_bands_full_with_skip(
+                mut m.registry, 0u64, 0u64, crt_data.view_of(), 0u64, ext_skip,
+            )).is_ok()
+            let repo_root: Option<str> = if std.sys.Fs.exists("../db/win32_versioned_forwards.tsv") ?? false {
+                .Some("..")
+            } else {
+                .None
+            }
+            let _ = load_registry_tsv_tables(mut m.registry, repo_root, false)
+            let bl = build_builtin_export_lists_with_skip(
+                0u64, 0u64, crt_data.view_of(), msvcp_data.view_of(), 0u64, false, ext_skip,
+            )
+            flush_builtin_export_lists(mut m, mut bl)
+            let _ = (try m.load_builtin("ntdll.dll")).is_ok()
+            let _ = (try m.load_builtin("kernel32.dll")).is_ok()
+            let _ = (try m.load_builtin("kernelbase.dll")).is_ok()
+            let _ = (try m.load_builtin("version.dll")).is_ok()
+            let _ = (try m.load_builtin("advapi32.dll")).is_ok()
+            let _ = (try m.load_builtin("user32.dll")).is_ok()
+            slot = .Some(move m)
+        }
+        sync_mapper_artifacts(h)
+
+        let dev_va: u64 = if take_or_init_d3d12_com(h, ext) is .Some(st) {
+            let _ = win32_d3d12_com.iid_id3d12_device().write_guest(scratch + 0x00u64)
+            let _ = win32_d3d12_com.d3d12_create_device(mut st, 0u64, 0xC100u32, scratch + 0x00u64, scratch + 0x20u64)
+            let dv = port_guest_mem.GuestMemSys.rd_u64(scratch + 0x20u64)
+            put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+            dv
+        } else {
+            0u64
+        }
+        assert dev_va != 0u64
+        set_ext_dlss_cfg(ext, DlssEnvConfig {
+            dlssg_dll: .Some(dll_path.clone())
+            dlssg: .Some("1")
+        })
+
+        let crt_heap = win32_crt.CrtHeap.new()?
+        defer crt_heap.destroy()
+        let tl = new_thread_local_state(teb_va, stack_limit, stack_base, false, 0u64)
+
+        let report: str = ""
+        provide {
+            RunnerRuntimeClock,
+            RunnerStdioSink,
+            RunnerExternalHandleHook(share_runner_handle(h)),
+            RunnerModuleInfoHooks(share_runner_handle(h)),
+            win32_crt.CrtAllocator.SharedHeap(crt_heap.share()),
+            RunnerCrtStdio,
+            RunnerEventSignaler(share_runner_handle(h)),
+            RunnerComRegistry(share_runner_handle(h)),
+            RunnerChainHooks(share_runner_handle(h)),
+            x86_exec.JitRunner.Disabled,
+            RunnerJitObsNone,
+            RunnerThreadLocalLive(move tl),
+            W24TestW2Dispatch,
+            ExtDispatchEmpty,
+        } {
+            set_thread_frame_stack(h, teb_va, stack_limit, stack_base, stack_base)
+            let load_res = load_host_library_bypass_builtin(h, ext, dll_path)
+            match load_res {
+                .Ok(hmod) => {
+                    assert hmod != 0u64
+                    let has_init_ext = ngx_resolve_host_export(h, hmod, "NVSDK_NGX_D3D12_Init_Ext") != 0u64
+                    let has_init = ngx_resolve_host_export(h, hmod, "NVSDK_NGX_D3D12_Init") != 0u64
+                    let has_pop = ngx_resolve_host_export(h, hmod, "NVSDK_NGX_D3D12_PopulateParameters_Impl") != 0u64
+                    let has_create = ngx_resolve_host_export(h, hmod, "NVSDK_NGX_D3D12_CreateFeature") != 0u64
+                    let has_eval = ngx_resolve_host_export(h, hmod, "NVSDK_NGX_D3D12_EvaluateFeature") != 0u64
+                    let has_rel = ngx_resolve_host_export(h, hmod, "NVSDK_NGX_D3D12_ReleaseFeature") != 0u64
+                    let has_sd = ngx_resolve_host_export(h, hmod, "NVSDK_NGX_D3D12_Shutdown1") != 0u64
+                    assert (has_init_ext || has_init) && has_create && has_eval && has_rel
+                    report.push("load=ok hmod=${win32_abi_core.format_hex_u64(hmod)} exports(init_ext=$has_init_ext,init=$has_init,pop=$has_pop,create=$has_create,eval=$has_eval,rel=$has_rel,sd1=$has_sd)\n")
+                    match ngx_ensure_kind_loaded(h, ext, .FrameGeneration, dev_va) {
+                        .Ok(exp) => {
+                            report.push("ensure=ok max_mfg=${exp.max_frames_to_generate}\n")
+                            ngx_host_shutdown_guest(h, ext)
+                        }
+                        .Err(e) => {
+                            report.push("ensure=err msg=$e\n")
+                        }
+                    }
+                }
+                .Err(e) => {
+                    report.push("load=err msg=$e\n")
+                }
+            }
+        }
+        let unres = with_meta(h) { mut m => m.unresolved_labels.len() }
+        report.push("unresolved_count=$unres\n")
+        if log_opt is .Some(lp) && !lp.is_empty() {
+            let _ = (try std.sys.write_text(lp, report)).is_ok()
+        }
+    }
+}

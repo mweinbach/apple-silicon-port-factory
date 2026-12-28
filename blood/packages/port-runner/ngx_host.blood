@@ -1,0 +1,3466 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Host runtime for unmodified user-supplied NVIDIA NGX snippet DLLs
+/// (`nvngx_dlss.dll`, `nvngx_dlssd.dll`, `nvngx_dlssg.dll`), implementing
+/// bounded `O_NOFOLLOW` discovery, tri-state policy, native DLSS 4.5 probe,
+/// scoped `with_ngx_host_call` (toggling `D3d12ComState.uav_track_enabled`),
+/// `RunnerNgxDllHostHook`, two-phase re-entrancy-safe `.GpuVendor` dispatch,
+/// and `RunnerDxgiPresentExtHook` with MFG present-time frame pacing.
+///
+/// Zero NVIDIA binaries, weights, shader code, game names, virtual addresses,
+/// `std.crypto`, `.Process`, private Apple SPI, or `port_guest_mem` TLS/global
+/// slots are used.
+///
+/// Strict lock ordering invariant:
+/// - `ExtColdStates.ngx_host` is a leaf mutex: never hold it while calling
+///   `run_guest_call_ext`, `std.sys.Fs`, `take_lazy(gpu_vendor | d3d12 | dxgi)`,
+///   `with_dlss_cubin_ext`, `with_upscalers_ext`, `with_mapper`, or `with_meta`.
+/// - `runner_ngx_host_call_enter` / `leave` updates `ngx_call_depths` and
+///   `ngx_call_active` (`.SeqCst`) before `ngx_sync_uav_track` acquires
+///   `ex_h.d3d12.mu` and re-reads `ngx_call_active` (`.SeqCst`).
+/// - Structs larger than 64 bytes intentionally omit `@derive(Copy)`.
+namespace port_runner
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+priv const NGX_VERSION_API: u64 = 0x15u64
+/// Disjoint synthetic callback VA inside `[DISPATCH_RANGE_LO, DISPATCH_RANGE_HI)`
+/// passed to optional `NVSDK_NGX_SetInfoCallback` (zero executable pages; iOS-safe).
+priv const NGX_INFO_CALLBACK_VA: u64 = BAND_RUNNER_SYNTH_BASE + 0x1000u64
+priv const NGX_MIN_REAL_DLL_BYTES: u64 = 64u64 * 1024u64
+priv const NGX_DISCOVERY_MAX_DEPTH: u64 = 8u64
+priv const NGX_DISCOVERY_MAX_ENTRIES: u64 = 16_384u64
+priv const NGX_FG_RING_LEN: u64 = 3u64
+priv const NGX_FG_MAX_OUT: u32 = 3u32
+priv const NGX_MAX_PENDING_FG_JOBS: u64 = 4u64
+priv const NGX_DLSS45_PROBE_CACHE_CAP: u64 = 64u64
+priv const NGX_OPTIMAL_CACHE_CAP: u64 = 256u64
+priv const NGX_INFO_LOG_MAX_BYTES: u64 = 1024u64
+priv const NGX_SYNTH_HANDLE_BIT: u64 = 0x8000_0000_0000_0000u64
+
+/// Wait-free `ExtColdStates.ngx_present_pending` flag bits.
+priv const NGX_PRESENT_BIT_QUEUED: u32 = 1u32
+priv const NGX_PRESENT_BIT_SL_ACTIVE: u32 = 2u32
+
+/// `win32_gpu_vendor` `SL_FUNC_BASE` slot indices for `slDLSSGSetOptions` / `slSetTagForFrame`.
+priv const NGX_SL_FN_DLSSG_SET_OPT: u64 = 6u64
+priv const NGX_SL_FN_SET_TAG_FOR_FRAME: u64 = 14u64
+
+/// `win32_gpu_vendor` `NVNGX_DLSS_FIRST_SLOT` sub-indices.
+priv const NGX_EXP_SUB_CREATE_FEATURE: u64 = 1u64
+priv const NGX_EXP_SUB_RELEASE_FEATURE: u64 = 9u64
+
+/// `win32_gpu_vendor` `STREAMLINE_FIRST_SLOT` sub-index for `slSetTag`.
+priv const NGX_SL_EXP_SUB_SET_TAG: u64 = 25u64
+priv const NGX_SL_EXP_SUB_SHUTDOWN: u64 = 26u64
+
+// ---------------------------------------------------------------------------
+// State types (structs > 64 B omit `@derive(Copy)`)
+// ---------------------------------------------------------------------------
+
+priv struct NgxDllExports {
+    hmod: u64
+    fn_init_ext: u64
+    fn_init_legacy: u64
+    fn_shutdown1: u64
+    fn_pop_params: u64
+    fn_pop_dev_params: u64
+    fn_create: u64
+    fn_release: u64
+    fn_evaluate: u64
+    fn_set_info_cb: u64
+    fn_optimal_settings: u64
+    opt_params: u64
+    max_frames_to_generate: u32
+}
+
+priv enum NgxDllSlot {
+    Uninit
+    Ready(NgxDllExports)
+    Failed(str)
+}
+
+/// Cache key for `DLSS[D]OptimalSettingsCallback` (16 B <= 64 B).
+@derive(Copy, Eq, Hash)
+priv struct NgxOptKey {
+    kind_idx: u8
+    perf_quality: i32
+    out_w: u32
+    out_h: u32
+}
+
+/// Hosted Streamline `kFeatureDLSS_G` session state (56 B <= 64 B).
+@derive(Copy)
+priv struct NgxFgSession {
+    handle: u64
+    params: u64
+    matrices_va: u64
+    matrices_len: u64
+    width: u32
+    height: u32
+    format: u32
+    mfc: u32
+    eval_count: u64
+}
+
+/// Session-compatibility key for Streamline SR / RR (36 B <= 64 B).
+@derive(Copy, Eq, Hash)
+priv struct NgxUpscaleKey {
+    opt_w: u32
+    opt_h: u32
+    out_w: u32
+    out_h: u32
+    pq: i32
+    flags: u32
+    preset: u32
+    enable_output_subrects: bool
+    rr_roughness_mode: u32
+    rr_hw_depth: bool
+}
+
+priv struct NgxUpscaleSession {
+    handle: u64
+    params: u64
+    matrices_va: u64
+    matrices_len: u64
+    key: NgxUpscaleKey
+}
+
+priv struct NgxFgRingSlot {
+    alloc_va: u64
+    list_va: u64
+    output_vas: Vec<u64>
+    output_rids: Vec<u64>
+}
+
+priv fn new_ngx_fg_ring_slot() -> NgxFgRingSlot {
+    NgxFgRingSlot {
+        alloc_va: 0u64
+        list_va: 0u64
+        output_vas: []
+        output_rids: []
+    }
+}
+
+priv struct NgxFgPresentState {
+    width: u32
+    height: u32
+    format: u32
+    next: u64
+    slots: Vec<NgxFgRingSlot>
+    saved_bb_rid: u64
+    saved_bb_fmt: u32
+    saved_bb_w: u32
+    saved_bb_h: u32
+    mfx_handle: u64
+    mfx_w: u32
+    mfx_h: u32
+    mfx_fmt: u32
+    last_present_done_ns: u64
+    ema_render_s: f64
+    total_generated: u64
+    logged_first: bool
+}
+
+priv fn new_ngx_fg_present_state() -> NgxFgPresentState {
+    let slots: Vec<NgxFgRingSlot> = Vec.with_capacity(NGX_FG_RING_LEN)
+    for _ in 0u64..NGX_FG_RING_LEN {
+        slots.push(new_ngx_fg_ring_slot())
+    }
+    NgxFgPresentState {
+        width: 0u32
+        height: 0u32
+        format: 0u32
+        next: 0u64
+        slots: move slots
+        saved_bb_rid: 0u64
+        saved_bb_fmt: 0u32
+        saved_bb_w: 0u32
+        saved_bb_h: 0u32
+        mfx_handle: 0u64
+        mfx_w: 0u32
+        mfx_h: 0u32
+        mfx_fmt: 0u32
+        last_present_done_ns: 0u64
+        ema_render_s: 0.0
+        total_generated: 0u64
+        logged_first: false
+    }
+}
+
+priv struct NgxHostState {
+    exe_dir: str
+    game_dir: str
+    legacy_game_dir: str
+    device_va: u64
+    disc_sr: Option<Option<str>>
+    disc_rr: Option<Option<str>>
+    disc_fg: Option<Option<str>>
+    dlss45_probe_cache: Map<str, bool>
+    dll_sr: NgxDllSlot
+    dll_rr: NgxDllSlot
+    dll_fg: NgxDllSlot
+    opt_params_busy: [bool; 3]
+    optimal_cache: Map<NgxOptKey, Option<win32_gpu_vendor.NgxOptimalBounds>>
+    fg_sessions: Map<u32, NgxFgSession>
+    sr_sessions: Map<u32, NgxUpscaleSession>
+    rr_sessions: Map<u32, NgxUpscaleSession>
+    next_synth_handle: u64
+    synth_handle_map: Map<u64, u64>
+    pending_fg_jobs: Vec<win32_gpu_vendor.PendingDlssgJob>
+    present_flags: u32
+    fg_present: NgxFgPresentState
+    info_cb_registered: bool
+    logged_first_fg_eval: bool
+    logged_fg_err: bool
+    logged_aux_err: bool
+    destroyed: bool
+}
+
+priv fn new_ngx_host_state() -> NgxHostState {
+    NgxHostState {
+        exe_dir: ""
+        game_dir: ""
+        legacy_game_dir: ""
+        device_va: 0u64
+        disc_sr: .None
+        disc_rr: .None
+        disc_fg: .None
+        dlss45_probe_cache: Map.new()
+        dll_sr: .Uninit
+        dll_rr: .Uninit
+        dll_fg: .Uninit
+        opt_params_busy: [false, false, false]
+        optimal_cache: Map.new()
+        fg_sessions: Map.new()
+        sr_sessions: Map.new()
+        rr_sessions: Map.new()
+        next_synth_handle: 1u64
+        synth_handle_map: Map.new()
+        pending_fg_jobs: []
+        present_flags: 0u32
+        fg_present: new_ngx_fg_present_state()
+        info_cb_registered: false
+        logged_first_fg_eval: false
+        logged_fg_err: false
+        logged_aux_err: false
+        destroyed: false
+    }
+}
+
+/// Guest/GPU resources drained from `NgxHostState` during `destroy_ext_cold_inner`
+/// so cleanup runs unlocked against `upscalers`, `d3d12`, `gpu_vendor`, and VM.
+priv struct NgxTeardownHandles {
+    vm_pages: Vec<(u64, u64)>
+    d3d12_com_vas: Vec<u64>
+    d3d12_res_ids: Vec<u64>
+    param_vas: Vec<u64>
+    mfx_handle: u64
+}
+
+priv fn drain_ngx_host_for_teardown(mut nh: NgxHostState) -> NgxTeardownHandles {
+    let out = NgxTeardownHandles {
+        vm_pages: []
+        d3d12_com_vas: []
+        d3d12_res_ids: []
+        param_vas: []
+        mfx_handle: nh.fg_present.mfx_handle
+    }
+    if nh.destroyed {
+        return move out
+    }
+    nh.destroyed = true
+    nh.fg_present.mfx_handle = 0u64
+    nh.fg_present.mfx_w = 0u32
+    nh.fg_present.mfx_h = 0u32
+    nh.fg_present.mfx_fmt = 0u32
+    nh.present_flags = 0u32
+    nh.pending_fg_jobs.clear()
+    nh.synth_handle_map.clear()
+    nh.optimal_cache.clear()
+    nh.dlss45_probe_cache.clear()
+
+    if nh.dll_sr is .Ready(d) && d.opt_params != 0u64 { out.param_vas.push(d.opt_params) }
+    if nh.dll_rr is .Ready(d) && d.opt_params != 0u64 { out.param_vas.push(d.opt_params) }
+    if nh.dll_fg is .Ready(d) && d.opt_params != 0u64 { out.param_vas.push(d.opt_params) }
+    nh.dll_sr = .Uninit
+    nh.dll_rr = .Uninit
+    nh.dll_fg = .Uninit
+
+    let fg_keys: Vec<u32> = []
+    for k in nh.fg_sessions.keys_view() { fg_keys.push(k) }
+    for k in fg_keys {
+        if nh.fg_sessions.remove(k) is .Some(s) {
+            if s.params != 0u64 { out.param_vas.push(s.params) }
+            if s.matrices_va != 0u64 && s.matrices_len != 0u64 {
+                out.vm_pages.push((s.matrices_va, s.matrices_len))
+            }
+        }
+    }
+    let sr_keys: Vec<u32> = []
+    for k in nh.sr_sessions.keys_view() { sr_keys.push(k) }
+    for k in sr_keys {
+        if nh.sr_sessions.remove(k) is .Some(s) {
+            if s.params != 0u64 { out.param_vas.push(s.params) }
+            if s.matrices_va != 0u64 && s.matrices_len != 0u64 {
+                out.vm_pages.push((s.matrices_va, s.matrices_len))
+            }
+        }
+    }
+    let rr_keys: Vec<u32> = []
+    for k in nh.rr_sessions.keys_view() { rr_keys.push(k) }
+    for k in rr_keys {
+        if nh.rr_sessions.remove(k) is .Some(s) {
+            if s.params != 0u64 { out.param_vas.push(s.params) }
+            if s.matrices_va != 0u64 && s.matrices_len != 0u64 {
+                out.vm_pages.push((s.matrices_va, s.matrices_len))
+            }
+        }
+    }
+    let old_slots = std.mem.replace(mut nh.fg_present.slots, [])
+    for i in 0u64..old_slots.len() {
+        let sl = old_slots[i]
+        if sl.list_va != 0u64 { out.d3d12_com_vas.push(sl.list_va) }
+        if sl.alloc_va != 0u64 { out.d3d12_com_vas.push(sl.alloc_va) }
+        for j in 0u64..sl.output_vas.len() {
+            if sl.output_vas[j] != 0u64 { out.d3d12_com_vas.push(sl.output_vas[j]) }
+        }
+        for j in 0u64..sl.output_rids.len() {
+            if sl.output_rids[j] != 0u64 { out.d3d12_res_ids.push(sl.output_rids[j]) }
+        }
+    }
+    if nh.fg_present.saved_bb_rid != 0u64 {
+        out.d3d12_res_ids.push(nh.fg_present.saved_bb_rid)
+        nh.fg_present.saved_bb_rid = 0u64
+    }
+    move out
+}
+
+priv fn destroy_upscaler_handle_in_table(
+    mut tbl: UpscalerTable,
+    mut dev: d3d12_resources.D3d12Device,
+    handle: u64,
+) needs { port_metal4.Metal4Ffi } {
+    if handle == 0u64 { return }
+    let _ = tbl.temporal_meta.remove(handle)
+    let _ = tbl.td_meta.remove(handle)
+    let _ = tbl.fi_meta.remove(handle)
+    let _ = tbl.spatial_desc.remove(handle)
+    if tbl.spatial_fb.remove(handle) is .Some(fb) {
+        let f = fb
+        f.destroy(mut dev)
+    }
+    if tbl.scalers.remove(handle) is .Some(sc) {
+        let s = sc
+        s.destroy(mut dev)
+    }
+}
+
+/// Clear cached discovery / DLSS 4.5 probe results when `DlssEnvConfig` changes.
+priv fn ngx_host_on_dlss_cfg_changed(ext: ExtHandle) {
+    with_ngx_host_ext(ext) { mut nh =>
+        nh.disc_sr = .None
+        nh.disc_rr = .None
+        nh.disc_fg = .None
+        nh.dlss45_probe_cache.clear()
+        nh.optimal_cache.clear()
+        // Allow re-attempting initialization if a previous attempt failed with
+        // an older path/config (never discards an already-loaded DLL).
+        if nh.dll_sr is .Failed(_) { nh.dll_sr = .Uninit }
+        if nh.dll_rr is .Failed(_) { nh.dll_rr = .Uninit }
+        if nh.dll_fg is .Failed(_) { nh.dll_fg = .Uninit }
+    }
+}
+
+/// Configure discovery roots (`exe_dir`, `game_dir`, optional `legacy_game_dir`)
+/// on `ext`'s `NgxHostState` and invalidate prior discovery cache entries.
+priv fn set_ext_ngx_paths(
+    ext: ExtHandle,
+    exe_dir: str,
+    game_dir: str,
+    legacy_game_dir: str,
+) {
+    let staged = std.sync.Mutex.new(Option<(str, str, str)>.Some((exe_dir.clone(), game_dir.clone(), legacy_game_dir.clone())))
+    with_ngx_host_ext(ext) { mut nh =>
+        if (staged.with { mut s => std.mem.take(mut s) }) is .Some((ed, gd, lgd)) {
+            if nh.exe_dir != ed || nh.game_dir != gd || nh.legacy_game_dir != lgd {
+                nh.exe_dir = move ed
+                nh.game_dir = move gd
+                nh.legacy_game_dir = move lgd
+                nh.disc_sr = .None
+                nh.disc_rr = .None
+                nh.disc_fg = .None
+            }
+        }
+    }
+    let _ = std.sync.Mutex.into_inner(move staged)
+}
+
+// ---------------------------------------------------------------------------
+// `NgxKind` helpers
+// ---------------------------------------------------------------------------
+
+priv fn ngx_kind_dll_name(kind: win32_gpu_vendor.NgxKind) -> str {
+    match kind {
+        .SuperResolution => "nvngx_dlss.dll"
+        .RayReconstruction => "nvngx_dlssd.dll"
+        .FrameGeneration => "nvngx_dlssg.dll"
+    }
+}
+
+priv fn ngx_kind_tag(kind: win32_gpu_vendor.NgxKind) -> str {
+    match kind {
+        .SuperResolution => "dlss"
+        .RayReconstruction => "dlssd"
+        .FrameGeneration => "dlssg"
+    }
+}
+
+priv fn ngx_kind_idx(kind: win32_gpu_vendor.NgxKind) -> u8 {
+    match kind {
+        .SuperResolution => 0u8
+        .RayReconstruction => 1u8
+        .FrameGeneration => 2u8
+    }
+}
+
+priv fn ngx_kind_env_mode(kind: win32_gpu_vendor.NgxKind) -> str {
+    match kind {
+        .SuperResolution => "PORT_DLSS"
+        .RayReconstruction => "PORT_DLSSD"
+        .FrameGeneration => "PORT_DLSSG"
+    }
+}
+
+priv fn ngx_kind_explicit_dll(cfg: DlssEnvConfig, kind: win32_gpu_vendor.NgxKind) -> Option<str> {
+    let raw: Option<str> = match kind {
+        .SuperResolution => dlss_env_effective_dlss_dll(cfg)
+        .RayReconstruction => cfg.dlssd_dll.clone()
+        .FrameGeneration => cfg.dlssg_dll.clone()
+    }
+    match raw {
+        .Some(p) => {
+            let t = p.trim()
+            if t.is_empty() { .None } else { .Some(move t) }
+        }
+        .None => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scoped `with_ngx_host_call` + UAV tracking toggle (zero new TLS slots)
+// ---------------------------------------------------------------------------
+
+/// Synchronize `D3d12ComState.uav_track_enabled` with `ngx_call_active != 0`
+/// when `ext.d3d12` is currently `LAZY_READY` (no-op if `.Uninit` or `.Busy`).
+priv fn ngx_sync_uav_track(h: RunnerHandle, ext: ExtHandle) {
+    std.sync.Shared.with(ext.inner) { ex_h =>
+        std.sync.Shared.with_mutex(ex_h.d3d12.mu) { mut inner =>
+            if inner.state == LAZY_READY && !inner.val.is_empty() {
+                let want = std.sync.Shared.with(h.inner) { ri =>
+                    ri.ext.ngx_call_active.load(.SeqCst) != 0u32
+                }
+                inner.val[0].set_uav_track_enabled(want)
+            }
+        }
+    }
+}
+
+/// Run `f` inside a nested scoped NGX host-call frame, toggling
+/// `D3d12ComState.uav_track_enabled` on entry and restoring via `defer` on
+/// normal return, early return, or failure (zero new TLS/global slots).
+priv fn with_ngx_host_call<R: ?Discard>(
+    h: RunnerHandle,
+    ext: ExtHandle,
+    f: || -> R from { f },
+) -> R needs { port_guest_mem.GuestMemSys } {
+    let k = runner_ngx_host_call_enter(h)
+    ngx_sync_uav_track(h, ext)
+    defer {
+        runner_ngx_host_call_leave(h, k)
+        ngx_sync_uav_track(h, ext)
+    }
+    f()
+}
+
+/// Handle `NVSDK_NGX_SetInfoCallback` invocation at `NGX_INFO_CALLBACK_VA`.
+priv fn dispatch_ngx_info_callback(
+    h: RunnerHandle,
+    msg_va: u64,
+    level_u64: u64,
+) -> DispatchAction needs { port_guest_mem.GuestMemSys, OutputSink } {
+    if msg_va == 0u64 {
+        return .Continue { rax: 0u64 }
+    }
+    let level = (level_u64 & 0xFFFF_FFFFu64).to_u32()
+    let buf = std.bytes.Bytes.new()
+    for i in 0u64..NGX_INFO_LOG_MAX_BYTES {
+        let .Ok(addr) = (try port_bytes.checked_add_u64(msg_va, i)) else { break }
+        let .Ok(b) = (try port_guest_mem.rd_u8(addr)) else { break }
+        if b == 0u8 { break }
+        buf.push_byte(if b >= 0x20u8 && b <= 0x7Eu8 { b } else if b == '\t' { ' ' } else { '?' })
+    }
+    let text = ((try buf.to_str()).ok() ?? "").trim()
+    if !text.is_empty() {
+        let loud = meta_is_verbose(h) || meta_trace_gpu(h)
+        if (level == 0u32 && loud) || (level == 1u32 && text.contains("Error:")) {
+            emit_stderr_line("[ngx-dll] $text")
+        }
+    }
+    .Continue { rax: 0u64 }
+}
+
+// ---------------------------------------------------------------------------
+// Bounded `O_NOFOLLOW` DLL discovery & tri-state policy
+// ---------------------------------------------------------------------------
+
+priv fn ngx_is_regular_file_nofollow(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() || str_contains_nul(path) {
+        return false
+    }
+    match (try std.sys.Fs.lstat(path)) {
+        .Ok(st) => st.kind == .File
+        .Err(_) => false
+    }
+}
+
+/// True when `path` is a non-symlink regular file (`>= 64 KiB`) with a valid
+/// PE32+ x86-64 (`0x8664`) header.
+priv fn ngx_is_real_dll(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() || str_contains_nul(path) {
+        return false
+    }
+    let .Ok(st) = (try std.sys.Fs.lstat(path)) else { return false }
+    if st.kind != .File || st.len < NGX_MIN_REAL_DLL_BYTES {
+        return false
+    }
+    let .Ok(fd) = (try std.sys.Fs.open(path, .Read)) else { return false }
+    defer { let _ = (try std.sys.Fs.close(move fd)).is_ok() }
+    let dos = std.bytes.Bytes.new()
+    if (try std.sys.Fs.read_at(fd, 0u64, 64u64, mut dos)).is_err() {
+        return false
+    }
+    let dv = dos.view_of()
+    if dv.len() < 64u64 || dv[0] != 'M' || dv[1] != 'Z' {
+        return false
+    }
+    let pe_off = std.bytes.load_u32_le(dv, 60u64).to_u64()
+    if pe_off > st.len || st.len - pe_off < 6u64 {
+        return false
+    }
+    let hdr = std.bytes.Bytes.new()
+    if (try std.sys.Fs.read_at(fd, pe_off, 6u64, mut hdr)).is_err() {
+        return false
+    }
+    let hv = hdr.view_of()
+    if hv.len() < 6u64 {
+        return false
+    }
+    let is_pe = hv[0] == 'P' && hv[1] == 'E' && hv[2] == 0u8 && hv[3] == 0u8
+    let machine = hv[4].to_u16() | (hv[5].to_u16() << 8u16)
+    is_pe && machine == 0x8664u16 && ngx_is_regular_file_nofollow(path)
+}
+
+priv fn ngx_path_component_count(p: str) -> u64 {
+    if p.is_empty() { return 0u64 }
+    let count: u64 = if p.byte(0u64) == '/' { 1u64 } else { 0u64 }
+    let in_seg = false
+    for i in 0u64..p.len() {
+        if p.byte(i) == '/' {
+            in_seg = false
+        } else if !in_seg {
+            in_seg = true
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn ngx_parent_dir(p: str) -> Option<str> {
+    let trimmed = trim_trailing_posix_slashes(p)
+    if trimmed.is_empty() || trimmed == "/" {
+        return .None
+    }
+    match (try std.path.parent(trimmed)) {
+        .Ok(par) if !par.is_empty() && par != trimmed => .Some(move par)
+        _ => .None
+    }
+}
+
+priv fn ngx_push_unique_root(mut roots: Vec<str>, candidate: str) {
+    let trimmed = trim_trailing_posix_slashes(candidate)
+    if trimmed.is_empty() || str_contains_nul(trimmed) { return }
+    if !roots.contains(trimmed) {
+        roots.push(move trimmed)
+    }
+}
+
+priv fn ngx_is_dir_nofollow(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() || str_contains_nul(path) { return false }
+    match (try std.sys.Fs.lstat(path)) {
+        .Ok(st) => st.kind == .Dir
+        .Err(_) => false
+    }
+}
+
+/// Expand `exe_dir` into candidate discovery roots matching Rust
+/// `dlssg_host::exe_dir_to_roots` (only climbs known arch/bin subdirectories,
+/// plus `<GameRoot>` when `<GameRoot>/<Proj>/Binaries/Win64` has sibling `Engine/`).
+priv fn ngx_exe_dir_to_roots(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let roots: Vec<str> = []
+    let clean = trim_trailing_posix_slashes(dir)
+    if clean.is_empty() { return move roots }
+    roots.push(clean.clone())
+    let leaf = port_manifest.to_ascii_lower(path_basename(clean))
+    let is_arch_bin = leaf == "win64" || leaf == "x64" || leaf == "x86_64"
+        || leaf == "bin" || leaf == "bin64" || leaf == "shipping"
+    if !is_arch_bin {
+        return move roots
+    }
+    let .Some(p1) = ngx_parent_dir(clean) else { return move roots }
+    if ngx_path_component_count(p1) >= 3u64 {
+        ngx_push_unique_root(mut roots, p1)
+    }
+    let p1_name = port_manifest.to_ascii_lower(path_basename(p1))
+    if p1_name == "binaries" || p1_name == "bin" || p1_name == "bin64" {
+        if ngx_parent_dir(p1) is .Some(p2) {
+            if ngx_path_component_count(p2) >= 3u64 {
+                ngx_push_unique_root(mut roots, p2)
+            }
+            if ngx_parent_dir(p2) is .Some(p3) {
+                if ngx_path_component_count(p3) >= 3u64
+                    && ngx_is_dir_nofollow(std.path.join(p3, "Engine"))
+                {
+                    ngx_push_unique_root(mut roots, p3)
+                }
+            }
+        }
+    }
+    move roots
+}
+
+/// Bounded BFS (depth <= 8, entries <= 16,384, skipping symlinks) searching
+/// `roots` (direct child first, then subdirectories sorted deterministically)
+/// for `file_name` passing `ngx_is_real_dll`.
+priv fn ngx_discover_dll_in_roots(roots: [str], file_name: str) -> Option<str> needs { std.sys.Fs } {
+    let want = port_manifest.to_ascii_lower(file_name)
+    let q_dirs: Vec<str> = []
+    let q_depths: Vec<u64> = []
+    let visited: Set<str> = Set.new()
+    for i in 0u64..roots.len() {
+        let r = roots[i]
+        if !ngx_is_dir_nofollow(r) {
+            continue
+        }
+        let direct = std.path.join(r, file_name)
+        if ngx_is_real_dll(direct) {
+            return .Some(move direct)
+        }
+        if (try std.sys.Fs.resolve(r)) is .Ok(canon) {
+            if visited.insert(move canon) {
+                q_dirs.push(r.clone())
+                q_depths.push(0u64)
+            }
+        }
+    }
+    let head: u64 = 0u64
+    let scanned: u64 = 0u64
+    while head < q_dirs.len() {
+        let dir = q_dirs[head].clone()
+        let depth = q_depths[head]
+        head += 1u64
+        if depth > NGX_DISCOVERY_MAX_DEPTH || scanned >= NGX_DISCOVERY_MAX_ENTRIES {
+            break
+        }
+        let .Ok(entries) = (try std.sys.Fs.list(dir)) else { continue }
+        let subdirs: Vec<str> = []
+        for ei in 0u64..entries.len() {
+            scanned += 1u64
+            if scanned > NGX_DISCOVERY_MAX_ENTRIES {
+                break
+            }
+            let name = entries[ei].name.clone()
+            if name.is_empty() || name == "." || name == ".." || str_contains_nul(name) {
+                continue
+            }
+            let full = std.path.join(dir, name)
+            let .Ok(st) = (try std.sys.Fs.lstat(full)) else { continue }
+            if st.kind == .Symlink {
+                continue
+            }
+            if st.kind == .File {
+                if port_manifest.to_ascii_lower(name) == want && ngx_is_real_dll(full) {
+                    return .Some(move full)
+                }
+            } else if st.kind == .Dir && depth < NGX_DISCOVERY_MAX_DEPTH {
+                if name == ".git" || name == "node_modules" || name == "__pycache__" {
+                    continue
+                }
+                subdirs.push(move full)
+            }
+        }
+        subdirs.sort()
+        for si in 0u64..subdirs.len() {
+            let sd = subdirs[si]
+            if (try std.sys.Fs.resolve(sd)) is .Ok(canon) {
+                if visited.insert(move canon) {
+                    q_dirs.push(sd.clone())
+                    q_depths.push(depth + 1u64)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn ngx_discovery_roots(h: RunnerHandle, ext: ExtHandle) -> (Vec<str>, bool) needs { std.sys.Fs } {
+    let (exe_dir, game_dir, legacy_game_dir) = with_ngx_host_ext(ext) { mut nh =>
+        (nh.exe_dir.clone(), nh.game_dir.clone(), nh.legacy_game_dir.clone())
+    }
+    let roots: Vec<str> = []
+    let loader_ready = !exe_dir.is_empty() || !game_dir.is_empty() || !legacy_game_dir.is_empty()
+    let eff_exe_dir = exe_dir
+    if eff_exe_dir.is_empty() {
+        let win_exe_opt: Option<str> = with_mapper(h) { mut slot =>
+            if slot is .Some(m) {
+                if m.exe_module() is .Some(em) {
+                    return .Some(em.full_path.clone())
+                }
+            }
+            .None
+        }
+        if win_exe_opt is .Some(we) {
+            loader_ready = true
+            if resolve_vfs_guest_path(h, we) is .Ok(hp) {
+                eff_exe_dir = path_dirname(hp)
+            }
+        }
+    }
+    if !eff_exe_dir.is_empty() {
+        let expanded = ngx_exe_dir_to_roots(eff_exe_dir)
+        for i in 0u64..expanded.len() {
+            ngx_push_unique_root(mut roots, expanded[i].clone())
+        }
+    }
+    let eff_game_dir = if !game_dir.is_empty() {
+        game_dir
+    } else {
+        with_meta(h) { mut m => m.runner_game_dir.clone() }
+    }
+    if !eff_game_dir.is_empty() {
+        loader_ready = true
+        ngx_push_unique_root(mut roots, eff_game_dir)
+    }
+    if !legacy_game_dir.is_empty() {
+        loader_ready = true
+        ngx_push_unique_root(mut roots, legacy_game_dir)
+    }
+    (move roots, loader_ready)
+}
+
+/// Resolve the host path to `kind`'s NGX snippet DLL.
+/// Precedence: explicit `PORT_DLSS{,D,G}_DLL` (aliases `*_PATH`) ->
+/// `exe_dir` (plus `Binaries/Win64` / UE `Engine/` root) -> `PORT_GAME_DIR` ->
+/// legacy game dir. Refuses symlinks and non-regular files on every path.
+priv fn ngx_discover_dll(
+    h: RunnerHandle,
+    ext: ExtHandle,
+    kind: win32_gpu_vendor.NgxKind,
+) -> Option<str> needs { std.sys.Fs } {
+    let cfg = get_ext_dlss_cfg(ext)
+    if ngx_kind_explicit_dll(cfg, kind) is .Some(explicit) {
+        if !ngx_is_regular_file_nofollow(explicit) {
+            return .None
+        }
+        if kind == .SuperResolution {
+            dlss45_register_discovered_dll(ext, explicit)
+        }
+        return .Some(move explicit)
+    }
+    let cached: Option<Option<str>> = with_ngx_host_ext(ext) { mut nh =>
+        match kind {
+            .SuperResolution => nh.disc_sr.clone()
+            .RayReconstruction => nh.disc_rr.clone()
+            .FrameGeneration => nh.disc_fg.clone()
+        }
+    }
+    if cached is .Some(hit) {
+        return hit
+    }
+    let (roots, loader_ready) = ngx_discovery_roots(h, ext)
+    let found = ngx_discover_dll_in_roots(roots.view_of(), ngx_kind_dll_name(kind))
+    if found is .Some(p) && kind == .SuperResolution {
+        dlss45_register_discovered_dll(ext, p)
+    }
+    if loader_ready || found.is_some() {
+        let staged = std.sync.Mutex.new(Option<Option<str>>.Some(found.clone()))
+        with_ngx_host_ext(ext) { mut nh =>
+            if (staged.with { mut s => std.mem.take(mut s) }) is .Some(val) {
+                match kind {
+                    .SuperResolution => nh.disc_sr = .Some(move val)
+                    .RayReconstruction => nh.disc_rr = .Some(move val)
+                    .FrameGeneration => nh.disc_fg = .Some(move val)
+                }
+            }
+        }
+        let _ = std.sync.Mutex.into_inner(move staged)
+    }
+    found
+}
+
+/// Tri-state policy (`1` -> true, `0` -> false, `auto` -> true iff discovered).
+priv fn ngx_kind_enabled(
+    h: RunnerHandle,
+    ext: ExtHandle,
+    kind: win32_gpu_vendor.NgxKind,
+) -> bool needs { std.sys.Fs } {
+    let cfg = get_ext_dlss_cfg(ext)
+    let mode: DlssBackendMode = match kind {
+        .SuperResolution => dlss_env_effective_dlss_mode(cfg)
+        .RayReconstruction => dlss_env_effective_dlssd_mode(cfg)
+        .FrameGeneration => dlss_env_effective_dlssg_mode(cfg)
+    }
+    match mode {
+        .Off => false
+        .On => true
+        .Auto => ngx_discover_dll(h, ext, kind).is_some()
+    }
+}
+
+priv fn ngx_dlss45_enabled(ext: ExtHandle) -> bool {
+    get_ext_dlss_cfg(ext).dlss45 == .Some(true)
+}
+
+/// True when the discovered `nvngx_dlss.dll` contains 310.7+ DLSS 4.5 rrlite
+/// (preset M/L) tables, the caller requested `auto` (`0`), `L` (`12`), or
+/// `M` (`13`), `PORT_DLSS` is not `0`, and `PORT_DLSS45` is not `0`.
+priv fn ngx_try_use_native_dlss45(
+    h: RunnerHandle,
+    ext: ExtHandle,
+    render_preset: u32,
+) -> bool needs { std.sys.Fs } {
+    if render_preset != 0u32 && render_preset != 12u32 && render_preset != 13u32 {
+        return false
+    }
+    let cfg = get_ext_dlss_cfg(ext)
+    if cfg.dlss45 == .Some(false) {
+        return false
+    }
+    if dlss_env_effective_dlss_mode(cfg) == .Off {
+        return false
+    }
+    let .Some(path) = ngx_discover_dll(h, ext, .SuperResolution) else {
+        return false
+    }
+    dlss45_register_discovered_dll(ext, path)
+    if (with_ngx_host_ext(ext) { mut nh => nh.dlss45_probe_cache.lookup(path) }) is .Some(hit) {
+        return hit
+    }
+    let already_loaded = with_dlss_cubin_ext(ext) { mut dc =>
+        dc.dlss45_engine.is_some() && dc.dlss45_loaded_path == .Some(path.clone())
+    }
+    if already_loaded {
+        with_ngx_host_ext(ext) { mut nh => nh.dlss45_probe_cache.insert(path.clone(), true) }
+        return true
+    }
+    let ok = match read_regular_dll_bounded(path) {
+        .Some(bytes) => {
+            if bytes.len() >= 64u64 && bytes[0] == 'M' && bytes[1] == 'Z' {
+                (try dlss45_metal.load_bytes_with_sha(bytes.view_of(), .M, "")).is_ok()
+            } else {
+                false
+            }
+        }
+        .None => false
+    }
+    with_ngx_host_ext(ext) { mut nh =>
+        if nh.dlss45_probe_cache.len() >= NGX_DLSS45_PROBE_CACHE_CAP {
+            nh.dlss45_probe_cache.clear()
+        }
+        nh.dlss45_probe_cache.insert(path.clone(), ok)
+    }
+    ok
+}
+
+priv fn ngx_multiplier_override(ext: ExtHandle) -> u32 {
+    dlss_env_effective_dlssg_multiplier(get_ext_dlss_cfg(ext))
+}
+
+priv fn ngx_pacing_enabled(ext: ExtHandle) -> bool {
+    dlss_env_effective_dlssg_pacing(get_ext_dlss_cfg(ext))
+}
+
+priv fn ngx_max_frames_to_generate(h: RunnerHandle, ext: ExtHandle) -> u32 needs { std.sys.Fs } {
+    if !ngx_kind_enabled(h, ext, .FrameGeneration) {
+        return 1u32
+    }
+    with_ngx_host_ext(ext) { mut nh =>
+        match nh.dll_fg {
+            .Ready(d) => d.max_frames_to_generate
+            _ => 3u32
+        }
+    }
+}
+
+priv fn ngx_set_device(h: RunnerHandle, ext: ExtHandle, device_va: u64) needs { std.sys.Fs } {
+    if device_va != 0u64 {
+        with_ngx_host_ext(ext) { mut nh =>
+            if !nh.destroyed {
+                nh.device_va = device_va
+            }
+        }
+    }
+    if ngx_kind_enabled(h, ext, .SuperResolution) || ngx_dlss45_enabled(ext) {
+        let _ = ngx_discover_dll(h, ext, .SuperResolution)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Guest call helper & unlocked `NVSDK_NGX_Parameter` raw-block wrappers
+// ---------------------------------------------------------------------------
+
+priv fn ngx_call_guest(
+    h: RunnerHandle,
+    ext: ExtHandle,
+    fn_va: u64,
+    args: [u64],
+) -> Result<u64, str> needs { RunnerHostServices, RunnerBaseLayers } {
+    if fn_va == 0u64 {
+        return .Err("null NGX export VA")
+    }
+    let depth = with_meta(h) { mut m => m.callback_depth }
+    if depth >= MAX_CALLBACK_DEPTH {
+        return .Err("NGX callback depth exceeded")
+    }
+    let tf = get_thread_frame(h)
+    let base_rsp = if tf.active_rsp != 0u64 { tf.active_rsp } else { tf.stack_base }
+    let .Some(cb_rsp) = callback_entry_rsp(base_rsp, tf.stack_limit, tf.stack_base) else {
+        return .Err("NGX callback RSP outside guest stack bounds")
+    }
+    let n = args.len()
+    let rcx = if n > 0u64 { args[0] } else { 0u64 }
+    let rdx = if n > 1u64 { args[1] } else { 0u64 }
+    let r8 = if n > 2u64 { args[2] } else { 0u64 }
+    let r9 = if n > 3u64 { args[3] } else { 0u64 }
+    let stack_args: Vec<u64> = []
+    if n > 4u64 {
+        for i in 4u64..n {
+            stack_args.push(args[i])
+        }
+    }
+    if validate_win64_frame_bounds(cb_rsp, stack_args.len(), tf.stack_limit, tf.stack_base).is_none() {
+        return .Err("NGX Win64 call frame outside guest stack bounds")
+    }
+    with_meta(h) { mut m => m.callback_depth += 1u64 }
+    defer {
+        with_meta(h) { mut m =>
+            if m.callback_depth > 0u64 { m.callback_depth -= 1u64 }
+        }
+    }
+    let prev_active = tf.active_rsp
+    set_thread_active_rsp(h, cb_rsp)
+    defer set_thread_active_rsp(h, prev_active)
+
+    let k = runner_ngx_host_call_enter(h)
+    ngx_sync_uav_track(h, ext)
+    defer {
+        runner_ngx_host_call_leave(h, k)
+        ngx_sync_uav_track(h, ext)
+    }
+    let cpu = x86_cpu.Cpu.new()
+    cpu.write_gpr(.RSP, cb_rsp)
+    cpu.jx.teb = tf.teb_va
+    let ga = if stack_args.is_empty() {
+        x86_exec.GuestArgs.regs(rcx, rdx, r8, r9)
+    } else {
+        x86_exec.GuestArgs.with_stack(rcx, rdx, r8, r9, stack_args.view_of())
+    }
+    let ext_v = single_ext_handle_vec(ext)
+    defer close_ext_handle_vec(move ext_v)
+    match run_guest_call_ext(h, ext_v, mut cpu, fn_va, move ga) {
+        .Returned { rax } => .Ok(rax)
+        .Stopped(ps) => .Err("guest stopped: ${std.text.show(ps)}")
+    }
+}
+
+priv fn ngx_with_gpu_vendor<R>(
+    ext: ExtHandle,
+    f: |mut win32_gpu_vendor.GpuVendorState| -> R from { f },
+) -> Option<R> needs { port_guest_mem.GuestMemSys } {
+    let st = match std.sync.Shared.with(ext.inner, { ex_h => take_lazy(ex_h.gpu_vendor) }) {
+        .Ready(s) => move s
+        .Init => win32_gpu_vendor.GpuVendorState.new()
+        .Busy => return .None
+    }
+    let out = f(mut st)
+    put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.gpu_vendor, sg_h) }
+    .Some(move out)
+}
+
+priv fn ngx_alloc_raw_params(ext: ExtHandle) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match ngx_with_gpu_vendor(ext, { mut st => win32_gpu_vendor.alloc_raw_params(mut st, false) }) {
+        .Some(.Some(va)) => va
+        _ => 0u64
+    }
+}
+
+priv fn ngx_destroy_raw_params(ext: ExtHandle, params_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if params_va == 0u64 { return }
+    let _ = ngx_with_gpu_vendor(ext, { mut st => win32_gpu_vendor.destroy_raw_params(mut st, params_va) })
+}
+
+priv fn ngx_param_reset(ext: ExtHandle, params_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if params_va == 0u64 { return }
+    let _ = ngx_with_gpu_vendor(ext, { mut st => win32_gpu_vendor.param_reset(mut st, params_va) })
+}
+
+priv fn ngx_param_set_ui(ext: ExtHandle, params_va: u64, key: str, val: u32) needs { port_guest_mem.GuestMemSys } {
+    let _ = ngx_with_gpu_vendor(ext, { mut st => win32_gpu_vendor.param_set_ui(mut st, params_va, key, val) })
+}
+
+priv fn ngx_param_get_i(ext: ExtHandle, params_va: u64, key: str) -> Option<i32> needs { port_guest_mem.GuestMemSys } {
+    match ngx_with_gpu_vendor(ext, { mut st => win32_gpu_vendor.param_get_i(st, params_va, key) }) {
+        .Some(v) => v
+        .None => .None
+    }
+}
+
+priv fn ngx_param_get_ui(ext: ExtHandle, params_va: u64, key: str) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    match ngx_with_gpu_vendor(ext, { mut st => win32_gpu_vendor.param_get_ui(st, params_va, key) }) {
+        .Some(v) => v
+        .None => .None
+    }
+}
+
+priv fn ngx_param_get_ptr(ext: ExtHandle, params_va: u64, key: str) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    match ngx_with_gpu_vendor(ext, { mut st => win32_gpu_vendor.param_get_ptr(st, params_va, key) }) {
+        .Some(v) => v
+        .None => .None
+    }
+}
+
+priv fn ngx_set_subrect_st(
+    mut st: win32_gpu_vendor.GpuVendorState,
+    params_va: u64,
+    prefix: str,
+    r: win32_gpu_vendor.Subrect,
+    fallback_w: u32,
+    fallback_h: u32,
+) {
+    let w = if r.width > 0u32 && r.height > 0u32 { r.width } else { fallback_w }
+    let h = if r.width > 0u32 && r.height > 0u32 { r.height } else { fallback_h }
+    win32_gpu_vendor.param_set_ui(mut st, params_va, "${prefix}SubrectBaseX", r.left)
+    win32_gpu_vendor.param_set_ui(mut st, params_va, "${prefix}SubrectBaseY", r.top)
+    win32_gpu_vendor.param_set_ui(mut st, params_va, "${prefix}SubrectWidth", w)
+    win32_gpu_vendor.param_set_ui(mut st, params_va, "${prefix}SubrectHeight", h)
+}
+
+priv fn ngx_set_dlss_subrect_base_st(
+    mut st: win32_gpu_vendor.GpuVendorState,
+    params_va: u64,
+    prefix: str,
+    r: win32_gpu_vendor.Subrect,
+) {
+    win32_gpu_vendor.param_set_ui(mut st, params_va, "${prefix}.Subrect.Base.X", r.left)
+    win32_gpu_vendor.param_set_ui(mut st, params_va, "${prefix}.Subrect.Base.Y", r.top)
+}
+
+priv fn ngx_alloc_utf16_ascii_guest(text: str) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys } {
+    let need = (text.len() + 1u64) * 2u64
+    let .Some((va, len)) = alloc_aligned_rw_scratch(need) else { return .None }
+    for i in 0u64..text.len() {
+        port_guest_mem.GuestMemSys.wr_u16(va + i * 2u64, text.byte(i).to_u16())
+    }
+    port_guest_mem.GuestMemSys.wr_u16(va + text.len() * 2u64, 0u16)
+    .Some((va, len))
+}
+
+priv fn ngx_write_mat4_bits(dst_va: u64, bits: [u32; 16]) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..16u64 {
+        port_guest_mem.GuestMemSys.wr_u32(dst_va + i * 4u64, bits[i])
+    }
+}
+
+priv fn ngx_uav_linear_dxgi_format(dxgi: u32) -> u32 {
+    match dxgi {
+        29u32 => 28u32
+        91u32 => 87u32
+        93u32 => 87u32
+        other => other
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DLL initialization (`ensure_kind_loaded`) & guest shutdown
+// ---------------------------------------------------------------------------
+
+priv fn ngx_resolve_device_va(ext: ExtHandle, dev_override: u64) -> (u64, bool) needs { port_guest_mem.GuestMemSys } {
+    if dev_override != 0u64 {
+        return (dev_override, false)
+    }
+    let cached = with_ngx_host_ext(ext) { mut nh => nh.device_va }
+    if cached != 0u64 {
+        return (cached, false)
+    }
+    if try_take_ready_d3d12_com(ext) is .Some(st) {
+        let dva = st.device_va
+        if dva != 0u64 {
+            let _ = win32_d3d12_com.com_add_ref(mut st, dva)
+        }
+        put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+        return (dva, dva != 0u64)
+    }
+    (0u64, false)
+}
+
+priv fn ngx_release_d3d12_com_va(ext: ExtHandle, va: u64) needs { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi } {
+    if va == 0u64 { return }
+    if try_take_ready_d3d12_com(ext) is .Some(st) {
+        let _ = win32_d3d12_com.com_release(mut st, va)
+        put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+    }
+}
+
+priv fn ngx_record_dll_failure(ext: ExtHandle, kind: win32_gpu_vendor.NgxKind, msg: str) {
+    let staged = std.sync.Mutex.new(Option<str>.Some(msg.clone()))
+    with_ngx_host_ext(ext) { mut nh =>
+        if (staged.with { mut s => std.mem.take(mut s) }) is .Some(m) {
+            match kind {
+                .SuperResolution => if nh.dll_sr is .Uninit { nh.dll_sr = .Failed(move m) }
+                .RayReconstruction => if nh.dll_rr is .Uninit { nh.dll_rr = .Failed(move m) }
+                .FrameGeneration => if nh.dll_fg is .Uninit { nh.dll_fg = .Failed(move m) }
+            }
+        }
+    }
+    let _ = std.sync.Mutex.into_inner(move staged)
+}
+
+priv fn ngx_get_dll_slot(ext: ExtHandle, kind: win32_gpu_vendor.NgxKind) -> (bool, NgxDllSlot) {
+    with_ngx_host_ext(ext) { mut nh =>
+        let slot = match kind {
+            .SuperResolution => nh.dll_sr.clone()
+            .RayReconstruction => nh.dll_rr.clone()
+            .FrameGeneration => nh.dll_fg.clone()
+        }
+        (nh.destroyed, move slot)
+    }
+}
+
+/// Load and initialize `kind`'s real NGX snippet DLL once against `dev_override`
+/// (or the recorded/current `ID3D12Device`). Caches failures once an active
+/// device exists so frames never retry-stall.
+priv fn ngx_ensure_kind_loaded(
+    h: RunnerHandle,
+    ext: ExtHandle,
+    kind: win32_gpu_vendor.NgxKind,
+    dev_override: u64,
+) -> Result<NgxDllExports, str> needs { RunnerHostServices, RunnerBaseLayers } {
+    let (destroyed, existing) = ngx_get_dll_slot(ext, kind)
+    if destroyed {
+        return .Err("${ngx_kind_tag(kind)}: NGX host is destroyed")
+    }
+    match existing {
+        .Ready(exp) => return .Ok(exp)
+        .Failed(msg) => return .Err(msg)
+        .Uninit => {}
+    }
+    let tag = ngx_kind_tag(kind)
+    let .Some(path) = ngx_discover_dll(h, ext, kind) else {
+        let msg = "$tag: ${ngx_kind_dll_name(kind)} not found (set ${ngx_kind_env_mode(kind)}_DLL)"
+        ngx_record_dll_failure(ext, kind, msg)
+        return .Err(msg)
+    }
+    let (device_va, owned_dev) = ngx_resolve_device_va(ext, dev_override)
+    defer {
+        if owned_dev {
+            ngx_release_d3d12_com_va(ext, device_va)
+        }
+    }
+    if device_va == 0u64 {
+        return .Err("$tag: no active ID3D12Device")
+    }
+    let t0_ns = std.sys.Clock.now()
+    let hmod = match load_host_library_bypass_builtin(h, ext, path) {
+        .Ok(b) => b
+        .Err(e) => {
+            let msg = "$tag: load_host_library_bypass_builtin failed: $e"
+            ngx_record_dll_failure(ext, kind, msg)
+            return .Err(msg)
+        }
+    }
+    let fn_init_ext = ngx_resolve_host_export(h, hmod, "NVSDK_NGX_D3D12_Init_Ext")
+    let fn_init_legacy = ngx_resolve_host_export(h, hmod, "NVSDK_NGX_D3D12_Init")
+    if fn_init_ext == 0u64 && fn_init_legacy == 0u64 {
+        let msg = "$tag: missing NVSDK_NGX_D3D12_Init[_Ext] in ${ngx_kind_dll_name(kind)}"
+        ngx_record_dll_failure(ext, kind, msg)
+        return .Err(msg)
+    }
+    let fn_shutdown1 = ngx_resolve_host_export(h, hmod, "NVSDK_NGX_D3D12_Shutdown1")
+    let fn_pop_params = ngx_resolve_host_export(h, hmod, "NVSDK_NGX_D3D12_PopulateParameters_Impl")
+    let fn_pop_dev_params = ngx_resolve_host_export(h, hmod, "NVSDK_NGX_D3D12_PopulateDeviceParameters_Impl")
+    let fn_create = ngx_resolve_host_export(h, hmod, "NVSDK_NGX_D3D12_CreateFeature")
+    if fn_create == 0u64 {
+        let msg = "$tag: missing NVSDK_NGX_D3D12_CreateFeature"
+        ngx_record_dll_failure(ext, kind, msg)
+        return .Err(msg)
+    }
+    let fn_release = ngx_resolve_host_export(h, hmod, "NVSDK_NGX_D3D12_ReleaseFeature")
+    if fn_release == 0u64 {
+        let msg = "$tag: missing NVSDK_NGX_D3D12_ReleaseFeature"
+        ngx_record_dll_failure(ext, kind, msg)
+        return .Err(msg)
+    }
+    let fn_evaluate = ngx_resolve_host_export(h, hmod, "NVSDK_NGX_D3D12_EvaluateFeature")
+    if fn_evaluate == 0u64 {
+        let msg = "$tag: missing NVSDK_NGX_D3D12_EvaluateFeature"
+        ngx_record_dll_failure(ext, kind, msg)
+        return .Err(msg)
+    }
+    let fn_set_info_cb = ngx_resolve_host_export(h, hmod, "NVSDK_NGX_SetInfoCallback")
+    if fn_set_info_cb != 0u64 {
+        let need_reg = with_ngx_host_ext(ext) { mut nh =>
+            let prev = nh.info_cb_registered
+            nh.info_cb_registered = true
+            !prev
+        }
+        if need_reg {
+            ngx_register_info_callback_hook(h)
+        }
+        let cb_args: [u64; 3] = [NGX_INFO_CALLBACK_VA, 0u64, 0u64]
+        let _ = ngx_call_guest(h, ext, fn_set_info_cb, cb_args).is_ok()
+    }
+    let .Some((app_data_va, app_data_len)) = ngx_alloc_utf16_ascii_guest("C:\\Users\\Public\\Documents\\NGX") else {
+        let msg = "$tag: failed to allocate NGX app-data path page"
+        ngx_record_dll_failure(ext, kind, msg)
+        return .Err(msg)
+    }
+    defer { let _ = (try port_guest_mem.vm_free(app_data_va, app_data_len)).is_ok() }
+
+    let init_params = ngx_alloc_raw_params(ext)
+    if init_params == 0u64 {
+        let msg = "$tag: failed to allocate NVSDK_NGX_Parameter for Init"
+        ngx_record_dll_failure(ext, kind, msg)
+        return .Err(msg)
+    }
+    defer ngx_destroy_raw_params(ext, init_params)
+    ngx_param_set_ui(ext, init_params, "Context.GPU.ArchID", 0x1B0u32)
+    ngx_param_set_ui(ext, init_params, "LoggingLevel", 1u32)
+
+    let init_call = if fn_init_ext != 0u64 {
+        let a: [u64; 5] = [1u64, app_data_va, device_va, NGX_VERSION_API, init_params]
+        ngx_call_guest(h, ext, fn_init_ext, a)
+    } else {
+        let a: [u64; 5] = [1u64, app_data_va, device_va, 0u64, NGX_VERSION_API]
+        ngx_call_guest(h, ext, fn_init_legacy, a)
+    }
+    let init_res: i32 = match init_call {
+        .Ok(rax) => (rax & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        .Err(e) => {
+            let msg = "$tag: Init_Ext trap/stop: $e"
+            ngx_record_dll_failure(ext, kind, msg)
+            return .Err(msg)
+        }
+    }
+    if init_res != win32_gpu_vendor.NVSDK_NGX_RESULT_SUCCESS {
+        let msg = "$tag: Init_Ext failed: 0x${ds_hex_u32(init_res.cast_unsigned())}"
+        if meta_is_verbose(h) || meta_trace_gpu(h) {
+            emit_stderr_line("warning: $msg")
+        }
+        ngx_record_dll_failure(ext, kind, msg)
+        return .Err(msg)
+    }
+
+    let cap_params = ngx_alloc_raw_params(ext)
+    let avail: i32 = 1i32
+    let max_mfg: u32 = 3u32
+    let fn_optimal_settings: u64 = 0u64
+    let opt_params: u64 = 0u64
+    if cap_params != 0u64 {
+        if fn_pop_params != 0u64 {
+            let a: [u64; 1] = [cap_params]
+            let _ = ngx_call_guest(h, ext, fn_pop_params, a).is_ok()
+        }
+        if fn_pop_dev_params != 0u64 {
+            let a: [u64; 1] = [cap_params]
+            let _ = ngx_call_guest(h, ext, fn_pop_dev_params, a).is_ok()
+        }
+        avail = match kind {
+            .SuperResolution => ngx_param_get_i(ext, cap_params, "SuperSampling.Available")
+                ?? (ngx_param_get_i(ext, cap_params, "DLSS.Available") ?? 1i32)
+            .RayReconstruction => ngx_param_get_i(ext, cap_params, "SuperSamplingDenoising.Available")
+                ?? (ngx_param_get_i(ext, cap_params, "DLSSD.Available") ?? 1i32)
+            .FrameGeneration => ngx_param_get_i(ext, cap_params, "DLSSG.Available")
+                ?? (ngx_param_get_i(ext, cap_params, "FrameGeneration.Available") ?? 1i32)
+        }
+        let raw_mfg = ngx_param_get_ui(ext, cap_params, "DLSSG.MultiFrameCountMax") ?? 3u32
+        max_mfg = std.num.clamp(raw_mfg, 1u32, 5u32)
+        fn_optimal_settings = match kind {
+            .SuperResolution => ngx_param_get_ptr(ext, cap_params, "DLSSOptimalSettingsCallback") ?? 0u64
+            .RayReconstruction => ngx_param_get_ptr(ext, cap_params, "DLSSDOptimalSettingsCallback") ?? 0u64
+            .FrameGeneration => 0u64
+        }
+        if fn_optimal_settings != 0u64 {
+            opt_params = cap_params
+        } else {
+            ngx_destroy_raw_params(ext, cap_params)
+        }
+    }
+
+    let exports = NgxDllExports {
+        hmod
+        fn_init_ext
+        fn_init_legacy
+        fn_shutdown1
+        fn_pop_params
+        fn_pop_dev_params
+        fn_create
+        fn_release
+        fn_evaluate
+        fn_set_info_cb
+        fn_optimal_settings
+        opt_params
+        max_frames_to_generate: max_mfg
+    }
+    let staged = std.sync.Mutex.new(Option<NgxDllExports>.Some(exports.clone()))
+    let installed = with_ngx_host_ext(ext) { mut nh =>
+        if nh.destroyed {
+            false
+        } else {
+            match (staged.with { mut s => std.mem.take(mut s) }) {
+                .Some(e) => match kind {
+                    .SuperResolution => { nh.dll_sr = .Ready(move e); true }
+                    .RayReconstruction => { nh.dll_rr = .Ready(move e); true }
+                    .FrameGeneration => { nh.dll_fg = .Ready(move e); true }
+                }
+                .None => false
+            }
+        }
+    }
+    let _ = std.sync.Mutex.into_inner(move staged)
+    if !installed {
+        ngx_destroy_raw_params(ext, opt_params)
+        return .Err("$tag: NGX host destroyed during init")
+    }
+    let now_ns = std.sys.Clock.now()
+    let elapsed_ms = if now_ns > t0_ns { (now_ns - t0_ns) / 1_000_000u64 } else { 0u64 }
+    if meta_is_verbose(h) || meta_trace_gpu(h) {
+        if kind == .FrameGeneration {
+            emit_stderr_line("[ngx] $tag: loaded ${ngx_kind_dll_name(kind)} in ${elapsed_ms} ms (available=$avail, max_frames_to_generate=$max_mfg)")
+        } else {
+            emit_stderr_line("[ngx] $tag: loaded ${ngx_kind_dll_name(kind)} in ${elapsed_ms} ms (available=$avail)")
+        }
+    }
+    .Ok(move exports)
+}
+
+/// Gracefully release active hosted sessions and invoke `NVSDK_NGX_D3D12_Shutdown1`
+/// while `RunnerBaseLayers` is still active (optional; `destroy_ext_cold_inner`
+/// reclaims all host/GPU/VM resources even if this is not called).
+priv fn ngx_host_shutdown_guest(
+    h: RunnerHandle,
+    ext: ExtHandle,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    let (dev_va, dlls, fn_rel_fg, fn_rel_sr, fn_rel_rr, fg_list, sr_list, rr_list) = with_ngx_host_ext(ext) { mut nh =>
+        let ds: Vec<NgxDllExports> = []
+        let r_fg: u64 = 0u64
+        let r_sr: u64 = 0u64
+        let r_rr: u64 = 0u64
+        if std.mem.replace(mut nh.dll_fg, .Uninit) is .Ready(d) {
+            r_fg = d.fn_release
+            ds.push(d)
+        }
+        if std.mem.replace(mut nh.dll_sr, .Uninit) is .Ready(d) {
+            r_sr = d.fn_release
+            ds.push(d)
+        }
+        if std.mem.replace(mut nh.dll_rr, .Uninit) is .Ready(d) {
+            r_rr = d.fn_release
+            ds.push(d)
+        }
+        let fgs: Vec<NgxFgSession> = []
+        let fk: Vec<u32> = []
+        for k in nh.fg_sessions.keys_view() { fk.push(k) }
+        for k in fk { if nh.fg_sessions.remove(k) is .Some(s) { fgs.push(s) } }
+        let srs: Vec<NgxUpscaleSession> = []
+        let sk: Vec<u32> = []
+        for k in nh.sr_sessions.keys_view() { sk.push(k) }
+        for k in sk { if nh.sr_sessions.remove(k) is .Some(s) { srs.push(s) } }
+        let rrs: Vec<NgxUpscaleSession> = []
+        let rk: Vec<u32> = []
+        for k in nh.rr_sessions.keys_view() { rk.push(k) }
+        for k in rk { if nh.rr_sessions.remove(k) is .Some(s) { rrs.push(s) } }
+        nh.synth_handle_map.clear()
+        (nh.device_va, move ds, r_fg, r_sr, r_rr, move fgs, move srs, move rrs)
+    }
+    for i in 0u64..fg_list.len() {
+        let s = fg_list[i]
+        if s.handle != 0u64 && fn_rel_fg != 0u64 {
+            let a: [u64; 1] = [s.handle]
+            let _ = ngx_call_guest(h, ext, fn_rel_fg, a).is_ok()
+        }
+        ngx_destroy_raw_params(ext, s.params)
+        if s.matrices_va != 0u64 && s.matrices_len != 0u64 {
+            let _ = (try port_guest_mem.vm_free(s.matrices_va, s.matrices_len)).is_ok()
+        }
+    }
+    for i in 0u64..sr_list.len() {
+        let s = sr_list[i]
+        if s.handle != 0u64 && fn_rel_sr != 0u64 {
+            let a: [u64; 1] = [s.handle]
+            let _ = ngx_call_guest(h, ext, fn_rel_sr, a).is_ok()
+        }
+        ngx_destroy_raw_params(ext, s.params)
+        if s.matrices_va != 0u64 && s.matrices_len != 0u64 {
+            let _ = (try port_guest_mem.vm_free(s.matrices_va, s.matrices_len)).is_ok()
+        }
+    }
+    for i in 0u64..rr_list.len() {
+        let s = rr_list[i]
+        if s.handle != 0u64 && fn_rel_rr != 0u64 {
+            let a: [u64; 1] = [s.handle]
+            let _ = ngx_call_guest(h, ext, fn_rel_rr, a).is_ok()
+        }
+        ngx_destroy_raw_params(ext, s.params)
+        if s.matrices_va != 0u64 && s.matrices_len != 0u64 {
+            let _ = (try port_guest_mem.vm_free(s.matrices_va, s.matrices_len)).is_ok()
+        }
+    }
+    for i in 0u64..dlls.len() {
+        let d = dlls[i]
+        if d.fn_shutdown1 != 0u64 {
+            let a: [u64; 1] = [dev_va]
+            let _ = ngx_call_guest(h, ext, d.fn_shutdown1, a).is_ok()
+        }
+        ngx_destroy_raw_params(ext, d.opt_params)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Optimal settings, direct NGX passthrough, and Streamline SR / RR / FG
+// ---------------------------------------------------------------------------
+
+priv fn ngx_lookup_optimal_cache(
+    ext: ExtHandle,
+    kind: win32_gpu_vendor.NgxKind,
+    perf_quality: i32,
+    out_w: u32,
+    out_h: u32,
+) -> Option<Option<win32_gpu_vendor.NgxOptimalBounds>> {
+    let key = NgxOptKey { kind_idx: ngx_kind_idx(kind), perf_quality, out_w, out_h }
+    with_ngx_host_ext(ext) { mut nh => nh.optimal_cache.lookup(key) }
+}
+
+priv fn ngx_query_optimal_settings_unlocked(
+    h: RunnerHandle,
+    ext: ExtHandle,
+    kind: win32_gpu_vendor.NgxKind,
+    perf_quality: i32,
+    out_w: u32,
+    out_h: u32,
+) -> Option<win32_gpu_vendor.NgxOptimalBounds> needs { RunnerHostServices, RunnerBaseLayers } {
+    if kind == .FrameGeneration || out_w == 0u32 || out_h == 0u32 || !ngx_kind_enabled(h, ext, kind) {
+        return .None
+    }
+    let has_dev = with_ngx_host_ext(ext) { mut nh => nh.device_va != 0u64 }
+    if !has_dev {
+        return .None
+    }
+    let key = NgxOptKey { kind_idx: ngx_kind_idx(kind), perf_quality, out_w, out_h }
+    if (with_ngx_host_ext(ext) { mut nh => nh.optimal_cache.lookup(key) }) is .Some(hit) {
+        return hit
+    }
+    let .Ok(dll) = ngx_ensure_kind_loaded(h, ext, kind, 0u64) else {
+        return .None
+    }
+    let cb = dll.fn_optimal_settings
+    if cb == 0u64 || dll.opt_params == 0u64 {
+        with_ngx_host_ext(ext) { mut nh => nh.optimal_cache.insert(key, .None) }
+        return .None
+    }
+    let kidx = ngx_kind_idx(kind).to_u64()
+    let borrowed_shared = with_ngx_host_ext(ext) { mut nh =>
+        if !nh.opt_params_busy[kidx] {
+            nh.opt_params_busy[kidx] = true
+            true
+        } else {
+            false
+        }
+    }
+    let p = if borrowed_shared { dll.opt_params } else { ngx_alloc_raw_params(ext) }
+    defer {
+        if borrowed_shared {
+            with_ngx_host_ext(ext) { mut nh => nh.opt_params_busy[kidx] = false }
+        } else if p != 0u64 {
+            ngx_destroy_raw_params(ext, p)
+        }
+    }
+    if p == 0u64 {
+        return .None
+    }
+    let _ = ngx_with_gpu_vendor(ext) { mut st =>
+        win32_gpu_vendor.param_set_ui(mut st, p, "Width", out_w)
+        win32_gpu_vendor.param_set_ui(mut st, p, "Height", out_h)
+        win32_gpu_vendor.param_set_i(mut st, p, "PerfQualityValue", perf_quality)
+        win32_gpu_vendor.param_set_i(mut st, p, "RTXValue", 0i32)
+        win32_gpu_vendor.param_set_ui(mut st, p, "OutWidth", 0u32)
+        win32_gpu_vendor.param_set_ui(mut st, p, "OutHeight", 0u32)
+        win32_gpu_vendor.param_set_ui(mut st, p, "DLSS.Get.Dynamic.Min.Render.Width", 0u32)
+        win32_gpu_vendor.param_set_ui(mut st, p, "DLSS.Get.Dynamic.Min.Render.Height", 0u32)
+        win32_gpu_vendor.param_set_ui(mut st, p, "DLSS.Get.Dynamic.Max.Render.Width", 0u32)
+        win32_gpu_vendor.param_set_ui(mut st, p, "DLSS.Get.Dynamic.Max.Render.Height", 0u32)
+    }
+    let call_args: [u64; 1] = [p]
+    let res_opt: Option<win32_gpu_vendor.NgxOptimalBounds> = match ngx_call_guest(h, ext, cb, call_args) {
+        .Ok(rax) => {
+            if (rax & 0xFFFF_FFFFu64).to_u32().cast_signed() != win32_gpu_vendor.NVSDK_NGX_RESULT_SUCCESS {
+                Option<win32_gpu_vendor.NgxOptimalBounds>.None
+            } else {
+                let vals = ngx_with_gpu_vendor(ext) { mut st =>
+                    (
+                        win32_gpu_vendor.param_get_ui(st, p, "OutWidth") ?? 0u32,
+                        win32_gpu_vendor.param_get_ui(st, p, "OutHeight") ?? 0u32,
+                        win32_gpu_vendor.param_get_ui(st, p, "DLSS.Get.Dynamic.Min.Render.Width") ?? 0u32,
+                        win32_gpu_vendor.param_get_ui(st, p, "DLSS.Get.Dynamic.Min.Render.Height") ?? 0u32,
+                        win32_gpu_vendor.param_get_ui(st, p, "DLSS.Get.Dynamic.Max.Render.Width") ?? 0u32,
+                        win32_gpu_vendor.param_get_ui(st, p, "DLSS.Get.Dynamic.Max.Render.Height") ?? 0u32,
+                    )
+                }
+                match vals {
+                    .Some((ow, oh, mnw0, mnh0, mxw0, mxh0)) if ow > 0u32 && oh > 0u32 => {
+                        let min_w = if mnw0 > 0u32 { std.num.min(mnw0, ow) } else { ow }
+                        let min_h = if mnh0 > 0u32 { std.num.min(mnh0, oh) } else { oh }
+                        let max_w = if mxw0 > 0u32 { std.num.max(mxw0, ow) } else { ow }
+                        let max_h = if mxh0 > 0u32 { std.num.max(mxh0, oh) } else { oh }
+                        .Some(win32_gpu_vendor.NgxOptimalBounds {
+                            opt_width: ow
+                            opt_height: oh
+                            min_width: min_w
+                            min_height: min_h
+                            max_width: max_w
+                            max_height: max_h
+                        })
+                    }
+                    _ => .None
+                }
+            }
+        }
+        _ => .None
+    }
+    with_ngx_host_ext(ext) { mut nh =>
+        if nh.optimal_cache.len() >= NGX_OPTIMAL_CACHE_CAP {
+            nh.optimal_cache.clear()
+        }
+        nh.optimal_cache.insert(key, res_opt)
+    }
+    res_opt
+}
+
+priv fn ngx_resolve_real_handle(ext: ExtHandle, handle: u64) -> u64 {
+    if (handle & NGX_SYNTH_HANDLE_BIT) == 0u64 {
+        return handle
+    }
+    with_ngx_host_ext(ext) { mut nh => nh.synth_handle_map.lookup(handle) ?? 0u64 }
+}
+
+priv fn ngx_create_feature_for_unlocked(
+    h: RunnerHandle,
+    ext: ExtHandle,
+    kind: win32_gpu_vendor.NgxKind,
+    cmd_list_va: u64,
+    params_va: u64,
+) -> Result<u64, i32> needs { RunnerHostServices, RunnerBaseLayers } {
+    let .Ok(dll) = ngx_ensure_kind_loaded(h, ext, kind, 0u64) else {
+        return .Err(win32_gpu_vendor.NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_SUPPORTED)
+    }
+    let .Some((out_va, out_len)) = alloc_aligned_rw_scratch(16u64) else {
+        return .Err(win32_gpu_vendor.NVSDK_NGX_RESULT_FAIL_PLATFORM_ERROR)
+    }
+    defer { let _ = (try port_guest_mem.vm_free(out_va, out_len)).is_ok() }
+    port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
+    let a: [u64; 4] = [cmd_list_va, kind.feature_id().to_u64(), params_va, out_va]
+    let res: i32 = match ngx_call_guest(h, ext, dll.fn_create, a) {
+        .Ok(rax) => (rax & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        .Err(_) => win32_gpu_vendor.NVSDK_NGX_RESULT_FAIL_PLATFORM_ERROR
+    }
+    let handle = port_guest_mem.GuestMemSys.rd_u64(out_va)
+    if res == win32_gpu_vendor.NVSDK_NGX_RESULT_SUCCESS && handle != 0u64 {
+        .Ok(handle)
+    } else if res == win32_gpu_vendor.NVSDK_NGX_RESULT_SUCCESS {
+        .Err(win32_gpu_vendor.NVSDK_NGX_RESULT_FAIL_PLATFORM_ERROR)
+    } else {
+        .Err(res)
+    }
+}
+
+priv fn ngx_evaluate_feature_for_unlocked(
+    h: RunnerHandle,
+    ext: ExtHandle,
+    kind: win32_gpu_vendor.NgxKind,
+    cmd_list_va: u64,
+    handle: u64,
+    params_va: u64,
+    callback_va: u64,
+) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
+    let real_h = ngx_resolve_real_handle(ext, handle)
+    if real_h == 0u64 {
+        return win32_gpu_vendor.NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_SUPPORTED
+    }
+    let .Ok(dll) = ngx_ensure_kind_loaded(h, ext, kind, 0u64) else {
+        return win32_gpu_vendor.NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_SUPPORTED
+    }
+    let a: [u64; 4] = [cmd_list_va, real_h, params_va, callback_va]
+    match ngx_call_guest(h, ext, dll.fn_evaluate, a) {
+        .Ok(rax) => (rax & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        .Err(_) => win32_gpu_vendor.NVSDK_NGX_RESULT_FAIL_PLATFORM_ERROR
+    }
+}
+
+priv fn ngx_release_feature_for_unlocked(
+    h: RunnerHandle,
+    ext: ExtHandle,
+    kind: win32_gpu_vendor.NgxKind,
+    handle: u64,
+) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
+    let real_h: u64 = if (handle & NGX_SYNTH_HANDLE_BIT) != 0u64 {
+        with_ngx_host_ext(ext) { mut nh => nh.synth_handle_map.remove(handle) ?? 0u64 }
+    } else {
+        handle
+    }
+    if real_h == 0u64 {
+        return win32_gpu_vendor.NVSDK_NGX_RESULT_SUCCESS
+    }
+    let (_, slot) = ngx_get_dll_slot(ext, kind)
+    let .Ready(dll) = slot else {
+        return win32_gpu_vendor.NVSDK_NGX_RESULT_SUCCESS
+    }
+    let a: [u64; 1] = [real_h]
+    match ngx_call_guest(h, ext, dll.fn_release, a) {
+        .Ok(rax) => (rax & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        .Err(_) => win32_gpu_vendor.NVSDK_NGX_RESULT_FAIL_PLATFORM_ERROR
+    }
+}
+
+priv fn ngx_effective_mfc(ext: ExtHandle, requested: u32, max_mfg: u32) -> u32 {
+    let over = ngx_multiplier_override(ext)
+    let want = if over >= 2u32 { over - 1u32 } else { std.num.max(requested, 1u32) }
+    std.num.clamp(want, 1u32, std.num.min(max_mfg, NGX_FG_MAX_OUT))
+}
+
+priv fn ngx_destroy_fg_session(
+    h: RunnerHandle,
+    ext: ExtHandle,
+    fn_release: u64,
+    sess: NgxFgSession,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    if sess.handle != 0u64 && fn_release != 0u64 {
+        let a: [u64; 1] = [sess.handle]
+        let _ = ngx_call_guest(h, ext, fn_release, a).is_ok()
+    }
+    ngx_destroy_raw_params(ext, sess.params)
+    if sess.matrices_va != 0u64 && sess.matrices_len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(sess.matrices_va, sess.matrices_len)).is_ok()
+    }
+}
+
+/// Generate up to `outputs.len()` (`1..=3`) intermediate frames onto `cmd_list_va`
+/// using the loaded `nvngx_dlssg.dll`.
+priv fn ngx_evaluate_streamline_fg_unlocked(
+    h: RunnerHandle,
+    ext: ExtHandle,
+    cmd_list_va: u64,
+    inp: win32_gpu_vendor.DlssgEvalInputs,
+    outputs: [u64],
+) -> Result<u32, str> needs { RunnerHostServices, RunnerBaseLayers } {
+    if cmd_list_va == 0u64 || inp.backbuffer_va == 0u64 || outputs.is_empty() {
+        return .Ok(0u32)
+    }
+    let dll = ngx_ensure_kind_loaded(h, ext, .FrameGeneration, 0u64)?
+    let out_n = std.num.min(outputs.len(), NGX_FG_MAX_OUT.to_u64()).to_u32()
+    let mfc = std.num.min(ngx_effective_mfc(ext, out_n, dll.max_frames_to_generate), out_n)
+    let bb_fmt = ngx_uav_linear_dxgi_format(inp.backbuffer_format)
+
+    // Take session out of `ngx_host` so the mutex is never held across guest calls.
+    let taken = with_ngx_host_ext(ext) { mut nh => nh.fg_sessions.remove(inp.vp_id) }
+    let sess_opt: Option<NgxFgSession> = match taken {
+        .Some(old) => {
+            if old.width == inp.width && old.height == inp.height && old.format == bb_fmt && old.mfc == mfc {
+                .Some(old)
+            } else {
+                ngx_destroy_fg_session(h, ext, dll.fn_release, old)
+                .None
+            }
+        }
+        .None => .None
+    }
+    let sess: NgxFgSession = match sess_opt {
+        .Some(s) => s
+        .None => {
+            let params = ngx_alloc_raw_params(ext)
+            if params == 0u64 {
+                return .Err("dlssg: failed to allocate parameter block")
+            }
+            let _ = ngx_with_gpu_vendor(ext) { mut st =>
+                win32_gpu_vendor.param_set_ui(mut st, params, "Width", inp.width)
+                win32_gpu_vendor.param_set_ui(mut st, params, "Height", inp.height)
+                win32_gpu_vendor.param_set_ui(mut st, params, "OutWidth", inp.width)
+                win32_gpu_vendor.param_set_ui(mut st, params, "OutHeight", inp.height)
+                win32_gpu_vendor.param_set_ui(mut st, params, "DLSSG.InternalWidth", inp.width)
+                win32_gpu_vendor.param_set_ui(mut st, params, "DLSSG.InternalHeight", inp.height)
+                win32_gpu_vendor.param_set_ui(mut st, params, "DLSSG.BackbufferFormat", bb_fmt)
+                win32_gpu_vendor.param_set_ui(mut st, params, "DLSSG.MultiFrameCount", mfc)
+                win32_gpu_vendor.param_set_ui(mut st, params, "DLSSG.ColorBuffersHDR", if inp.is_hdr { 1u32 } else { 0u32 })
+                win32_gpu_vendor.param_set_ui(mut st, params, "DLSSG.DynamicResolution", if inp.dynamic_res { 1u32 } else { 0u32 })
+                win32_gpu_vendor.param_set_ui(mut st, params, "DLSSG.DepthInverted", if inp.camera.depth_inverted { 1u32 } else { 0u32 })
+                win32_gpu_vendor.param_set_ui(mut st, params, "DLSSG.MvecDilated", if inp.camera.mvec_dilated { 1u32 } else { 0u32 })
+                win32_gpu_vendor.param_set_f(mut st, params, "DLSSG.MvecInvalidValue", std.f32.from_bits(inp.camera.mvec_invalid_value_bits))
+                win32_gpu_vendor.param_set_ui(mut st, params, "DLSSG.MenuDetectionEnabled", 0u32)
+                win32_gpu_vendor.param_set_ui(mut st, params, "DLSSG.AsyncCreateEnabled", 0u32)
+                win32_gpu_vendor.param_set_ui(mut st, params, "CreationNodeMask", 1u32)
+                win32_gpu_vendor.param_set_ui(mut st, params, "VisibilityNodeMask", 1u32)
+            }
+            let .Some((out_va, out_len)) = alloc_aligned_rw_scratch(16u64) else {
+                ngx_destroy_raw_params(ext, params)
+                return .Err("dlssg: out-handle allocation failed")
+            }
+            port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
+            let ca: [u64; 4] = [
+                cmd_list_va,
+                win32_gpu_vendor.NVSDK_NGX_FEATURE_FRAME_GENERATION.to_u64(),
+                params,
+                out_va,
+            ]
+            let cres = ngx_call_guest(h, ext, dll.fn_create, ca)
+            let handle = port_guest_mem.GuestMemSys.rd_u64(out_va)
+            let _ = (try port_guest_mem.vm_free(out_va, out_len)).is_ok()
+            let code: i32 = match cres {
+                .Ok(rax) => (rax & 0xFFFF_FFFFu64).to_u32().cast_signed()
+                .Err(e) => {
+                    ngx_destroy_raw_params(ext, params)
+                    return .Err("dlssg: CreateFeature stop: $e")
+                }
+            }
+            if code != win32_gpu_vendor.NVSDK_NGX_RESULT_SUCCESS || handle == 0u64 {
+                ngx_destroy_raw_params(ext, params)
+                return .Err("dlssg: CreateFeature(${inp.width}x${inp.height}, fmt=$bb_fmt, mfc=$mfc) failed: 0x${ds_hex_u32(code.cast_unsigned())}")
+            }
+            let .Some((mat_va, mat_len)) = alloc_aligned_rw_scratch(5u64 * 64u64) else {
+                let ra: [u64; 1] = [handle]
+                let _ = ngx_call_guest(h, ext, dll.fn_release, ra).is_ok()
+                ngx_destroy_raw_params(ext, params)
+                return .Err("dlssg: camera matrix page allocation failed")
+            }
+            NgxFgSession {
+                handle
+                params
+                matrices_va: mat_va
+                matrices_len: mat_len
+                width: inp.width
+                height: inp.height
+                format: bb_fmt
+                mfc
+                eval_count: 0u64
+            }
+        }
+    }
+
+    ngx_write_mat4_bits(sess.matrices_va + 0u64, inp.camera.view_to_clip_bits)
+    ngx_write_mat4_bits(sess.matrices_va + 64u64, inp.camera.clip_to_view_bits)
+    ngx_write_mat4_bits(sess.matrices_va + 128u64, inp.camera.clip_to_lens_bits)
+    ngx_write_mat4_bits(sess.matrices_va + 192u64, inp.camera.clip_to_prev_bits)
+    ngx_write_mat4_bits(sess.matrices_va + 256u64, inp.camera.prev_to_clip_bits)
+
+    let p = sess.params
+    let mat_va = sess.matrices_va
+    let produced: u32 = 0u32
+    let eval_err: Option<str> = .None
+    let dw = if inp.depth_width > 0u32 { inp.depth_width } else { inp.width }
+    let dh = if inp.depth_height > 0u32 { inp.depth_height } else { inp.height }
+    let mw = if inp.mvecs_width > 0u32 { inp.mvecs_width } else { inp.width }
+    let mh = if inp.mvecs_height > 0u32 { inp.mvecs_height } else { inp.height }
+    for idx in 0u32..mfc {
+        let out_res = outputs[idx.to_u64()]
+        if out_res == 0u64 {
+            break
+        }
+        let reset_u32: u32 = if (inp.camera.reset || sess.eval_count == 0u64) && idx == 0u32 { 1u32 } else { 0u32 }
+        let _ = ngx_with_gpu_vendor(ext) { mut st =>
+            win32_gpu_vendor.param_reset(mut st, p)
+            win32_gpu_vendor.param_set_ptr(mut st, p, "DLSSG.Backbuffer", inp.backbuffer_va)
+            if inp.hudless_va != 0u64 { win32_gpu_vendor.param_set_ptr(mut st, p, "DLSSG.HUDLess", inp.hudless_va) }
+            if inp.ui_va != 0u64 { win32_gpu_vendor.param_set_ptr(mut st, p, "DLSSG.UI", inp.ui_va) }
+            if inp.depth_va != 0u64 { win32_gpu_vendor.param_set_ptr(mut st, p, "DLSSG.Depth", inp.depth_va) }
+            if inp.mvecs_va != 0u64 { win32_gpu_vendor.param_set_ptr(mut st, p, "DLSSG.MVecs", inp.mvecs_va) }
+            win32_gpu_vendor.param_set_ptr(mut st, p, "DLSSG.OutputInterpolated", out_res)
+            win32_gpu_vendor.param_set_ui(mut st, p, "DLSSG.MultiFrameCount", mfc)
+            win32_gpu_vendor.param_set_ui(mut st, p, "DLSSG.MultiFrameIndex", idx + 1u32)
+            win32_gpu_vendor.param_set_ull(mut st, p, "DLSSG.BackbufferFrameID", inp.frame_id)
+            win32_gpu_vendor.param_set_ui(mut st, p, "DLSSG.BackbufferFormat", bb_fmt)
+            win32_gpu_vendor.param_set_ui(mut st, p, "DLSSG.InternalWidth", inp.width)
+            win32_gpu_vendor.param_set_ui(mut st, p, "DLSSG.InternalHeight", inp.height)
+            win32_gpu_vendor.param_set_ui(mut st, p, "DLSSG.ColorBuffersHDR", if inp.is_hdr { 1u32 } else { 0u32 })
+            win32_gpu_vendor.param_set_ui(mut st, p, "DLSSG.DynamicResolution", if inp.dynamic_res { 1u32 } else { 0u32 })
+            win32_gpu_vendor.param_set_ui(mut st, p, "DLSSG.Reset", reset_u32)
+            win32_gpu_vendor.param_set_ui(mut st, p, "DLSSG.MustCallEval", 1u32)
+            win32_gpu_vendor.param_set_ui(mut st, p, "DLSSG.NotRenderingGameFrames", 0u32)
+            win32_gpu_vendor.param_set_ui(mut st, p, "DLSSG.DepthInverted", if inp.camera.depth_inverted { 1u32 } else { 0u32 })
+            win32_gpu_vendor.param_set_ui(mut st, p, "DLSSG.MvecDilated", if inp.camera.mvec_dilated { 1u32 } else { 0u32 })
+            win32_gpu_vendor.param_set_f(mut st, p, "DLSSG.MvecInvalidValue", std.f32.from_bits(inp.camera.mvec_invalid_value_bits))
+            win32_gpu_vendor.param_set_f(mut st, p, "DLSSG.MvecScaleX", std.f32.from_bits(inp.camera.mvec_scale_uv_bits[0]))
+            win32_gpu_vendor.param_set_f(mut st, p, "DLSSG.MvecScaleY", std.f32.from_bits(inp.camera.mvec_scale_uv_bits[1]))
+            win32_gpu_vendor.param_set_f(mut st, p, "DLSSG.JitterOffsetX", std.f32.from_bits(inp.camera.jitter_bits[0]))
+            win32_gpu_vendor.param_set_f(mut st, p, "DLSSG.JitterOffsetY", std.f32.from_bits(inp.camera.jitter_bits[1]))
+            win32_gpu_vendor.param_set_f(mut st, p, "DLSSG.CameraNear", std.f32.from_bits(inp.camera.near_bits))
+            win32_gpu_vendor.param_set_f(mut st, p, "DLSSG.CameraFar", std.f32.from_bits(inp.camera.far_bits))
+            win32_gpu_vendor.param_set_f(mut st, p, "DLSSG.CameraFOV", std.f32.from_bits(inp.camera.fov_bits))
+            win32_gpu_vendor.param_set_f(mut st, p, "DLSSG.CameraAspectRatio", std.f32.from_bits(inp.camera.aspect_bits))
+            win32_gpu_vendor.param_set_ui(mut st, p, "DLSSG.CameraMotionIncluded", if inp.camera.camera_motion_included { 1u32 } else { 0u32 })
+            win32_gpu_vendor.param_set_ui(mut st, p, "DLSSG.OrthoProjection", if inp.camera.ortho { 1u32 } else { 0u32 })
+            win32_gpu_vendor.param_set_f(mut st, p, "DLSSG.CameraPosX", std.f32.from_bits(inp.camera.pos_bits[0]))
+            win32_gpu_vendor.param_set_f(mut st, p, "DLSSG.CameraPosY", std.f32.from_bits(inp.camera.pos_bits[1]))
+            win32_gpu_vendor.param_set_f(mut st, p, "DLSSG.CameraPosZ", std.f32.from_bits(inp.camera.pos_bits[2]))
+            win32_gpu_vendor.param_set_f(mut st, p, "DLSSG.CameraUpX", std.f32.from_bits(inp.camera.up_bits[0]))
+            win32_gpu_vendor.param_set_f(mut st, p, "DLSSG.CameraUpY", std.f32.from_bits(inp.camera.up_bits[1]))
+            win32_gpu_vendor.param_set_f(mut st, p, "DLSSG.CameraUpZ", std.f32.from_bits(inp.camera.up_bits[2]))
+            win32_gpu_vendor.param_set_f(mut st, p, "DLSSG.CameraRightX", std.f32.from_bits(inp.camera.right_bits[0]))
+            win32_gpu_vendor.param_set_f(mut st, p, "DLSSG.CameraRightY", std.f32.from_bits(inp.camera.right_bits[1]))
+            win32_gpu_vendor.param_set_f(mut st, p, "DLSSG.CameraRightZ", std.f32.from_bits(inp.camera.right_bits[2]))
+            win32_gpu_vendor.param_set_f(mut st, p, "DLSSG.CameraFwdX", std.f32.from_bits(inp.camera.fwd_bits[0]))
+            win32_gpu_vendor.param_set_f(mut st, p, "DLSSG.CameraFwdY", std.f32.from_bits(inp.camera.fwd_bits[1]))
+            win32_gpu_vendor.param_set_f(mut st, p, "DLSSG.CameraFwdZ", std.f32.from_bits(inp.camera.fwd_bits[2]))
+            win32_gpu_vendor.param_set_f(mut st, p, "DLSSG.CameraPinholeOffsetX", std.f32.from_bits(inp.camera.pinhole_offset_bits[0]))
+            win32_gpu_vendor.param_set_f(mut st, p, "DLSSG.CameraPinholeOffsetY", std.f32.from_bits(inp.camera.pinhole_offset_bits[1]))
+            win32_gpu_vendor.param_set_ptr(mut st, p, "DLSSG.CameraViewToClip", mat_va + 0u64)
+            win32_gpu_vendor.param_set_ptr(mut st, p, "DLSSG.ClipToCameraView", mat_va + 64u64)
+            win32_gpu_vendor.param_set_ptr(mut st, p, "DLSSG.ClipToLensClip", mat_va + 128u64)
+            win32_gpu_vendor.param_set_ptr(mut st, p, "DLSSG.ClipToPrevClip", mat_va + 192u64)
+            win32_gpu_vendor.param_set_ptr(mut st, p, "DLSSG.PrevClipToClip", mat_va + 256u64)
+            ngx_set_subrect_st(mut st, p, "DLSSG.Backbuffer", inp.backbuffer_rect, inp.width, inp.height)
+            ngx_set_subrect_st(mut st, p, "DLSSG.Depth", inp.depth_rect, dw, dh)
+            ngx_set_subrect_st(mut st, p, "DLSSG.MVecs", inp.mvecs_rect, mw, mh)
+            if inp.hudless_va != 0u64 {
+                ngx_set_subrect_st(mut st, p, "DLSSG.HUDLess", inp.hudless_rect, inp.width, inp.height)
+            }
+            if inp.ui_va != 0u64 {
+                ngx_set_subrect_st(mut st, p, "DLSSG.UI", inp.ui_rect, inp.width, inp.height)
+            }
+            win32_gpu_vendor.param_set_i(mut st, p, "DLSSG.OutputDisableInterpolation", 0i32)
+        }
+        let ea: [u64; 4] = [cmd_list_va, sess.handle, p, 0u64]
+        let code: i32 = match ngx_call_guest(h, ext, dll.fn_evaluate, ea) {
+            .Ok(rax) => (rax & 0xFFFF_FFFFu64).to_u32().cast_signed()
+            .Err(e) => {
+                eval_err = .Some("dlssg: EvaluateFeature(idx=$idx/$mfc) stop: $e")
+                break
+            }
+        }
+        if code != win32_gpu_vendor.NVSDK_NGX_RESULT_SUCCESS {
+            eval_err = .Some("dlssg: EvaluateFeature(idx=$idx/$mfc) failed: 0x${ds_hex_u32(code.cast_unsigned())}")
+            break
+        }
+        let disabled = ngx_param_get_i(ext, p, "DLSSG.OutputDisableInterpolation") ?? 0i32
+        if disabled != 0i32 {
+            break
+        }
+        produced += 1u32
+    }
+    if eval_err.is_none() {
+        sess.eval_count += 1u64
+    }
+    let staged_s = std.sync.Mutex.new(Option<NgxFgSession>.Some(move sess))
+    let kept = with_ngx_host_ext(ext) { mut nh =>
+        if nh.destroyed || nh.fg_sessions.contains(inp.vp_id) {
+            false
+        } else {
+            if (staged_s.with { mut s => std.mem.take(mut s) }) is .Some(val) {
+                nh.fg_sessions.insert(inp.vp_id, move val)
+                true
+            } else {
+                false
+            }
+        }
+    }
+    if std.sync.Mutex.into_inner(move staged_s) is .Some(leftover) {
+        if !kept {
+            ngx_destroy_fg_session(h, ext, dll.fn_release, leftover)
+        }
+    }
+    if eval_err is .Some(msg) {
+        return .Err(msg)
+    }
+    let log_first = with_ngx_host_ext(ext) { mut nh =>
+        let prev = nh.logged_first_fg_eval
+        nh.logged_first_fg_eval = true
+        !prev
+    }
+    if log_first && (meta_is_verbose(h) || meta_trace_gpu(h)) {
+        emit_stderr_line("[ngx] dlssg: first EvaluateFeature ok (vp=${inp.vp_id}, ${inp.width}x${inp.height}, mfc=$mfc, produced=$produced)")
+    }
+    .Ok(produced)
+}
+
+priv fn ngx_preset_key(kind: win32_gpu_vendor.NgxKind, pq: i32) -> str {
+    if kind == .RayReconstruction {
+        match pq {
+            0i32 => "RayReconstruction.Hint.Render.Preset.Performance"
+            1i32 => "RayReconstruction.Hint.Render.Preset.Balanced"
+            2i32 => "RayReconstruction.Hint.Render.Preset.Quality"
+            3i32 => "RayReconstruction.Hint.Render.Preset.UltraPerformance"
+            4i32 => "RayReconstruction.Hint.Render.Preset.UltraQuality"
+            5i32 => "RayReconstruction.Hint.Render.Preset.DLAA"
+            _ => "RayReconstruction.Hint.Render.Preset.Quality"
+        }
+    } else {
+        match pq {
+            0i32 => "DLSS.Hint.Render.Preset.Performance"
+            1i32 => "DLSS.Hint.Render.Preset.Balanced"
+            2i32 => "DLSS.Hint.Render.Preset.Quality"
+            3i32 => "DLSS.Hint.Render.Preset.UltraPerformance"
+            4i32 => "DLSS.Hint.Render.Preset.UltraQuality"
+            5i32 => "DLSS.Hint.Render.Preset.DLAA"
+            _ => "DLSS.Hint.Render.Preset.Quality"
+        }
+    }
+}
+
+priv fn ngx_build_sr_create_flags(b: win32_gpu_vendor.SrEvalInputs) -> u32 {
+    let f: u32 = 0u32
+    if b.is_hdr { f = f | win32_gpu_vendor.NVSDK_NGX_DLSS_FLAG_IS_HDR }
+    if b.mv_low_res { f = f | win32_gpu_vendor.NVSDK_NGX_DLSS_FLAG_MV_LOW_RES }
+    if b.mv_jittered { f = f | win32_gpu_vendor.NVSDK_NGX_DLSS_FLAG_MV_JITTERED }
+    if b.depth_inverted { f = f | win32_gpu_vendor.NVSDK_NGX_DLSS_FLAG_DEPTH_INVERTED }
+    if b.auto_exposure { f = f | win32_gpu_vendor.NVSDK_NGX_DLSS_FLAG_AUTO_EXPOSURE }
+    if b.alpha_upscaling { f = f | win32_gpu_vendor.NVSDK_NGX_DLSS_FLAG_ALPHA_UPSCALING }
+    f
+}
+
+priv fn ngx_upscale_key(
+    b: win32_gpu_vendor.SrEvalInputs,
+    has_rr: bool,
+    rr_roughness_mode: u32,
+    rr_hw_depth: bool,
+) -> NgxUpscaleKey {
+    let in_w = std.num.max(b.render_width, 1u32)
+    let in_h = std.num.max(b.render_height, 1u32)
+    NgxUpscaleKey {
+        opt_w: if b.optimal_render_width > 0u32 { b.optimal_render_width } else { in_w }
+        opt_h: if b.optimal_render_height > 0u32 { b.optimal_render_height } else { in_h }
+        out_w: std.num.max(b.out_width, 1u32)
+        out_h: std.num.max(b.out_height, 1u32)
+        pq: b.perf_quality
+        flags: ngx_build_sr_create_flags(b)
+        preset: b.render_preset
+        enable_output_subrects: b.output_rect.left != 0u32 || b.output_rect.top != 0u32
+        rr_roughness_mode: if has_rr && rr_roughness_mode != 0u32 { 1u32 } else { 0u32 }
+        rr_hw_depth: has_rr && rr_hw_depth
+    }
+}
+
+priv fn ngx_destroy_upscale_session(
+    h: RunnerHandle,
+    ext: ExtHandle,
+    fn_release: u64,
+    sess: NgxUpscaleSession,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    if sess.handle != 0u64 && fn_release != 0u64 {
+        let a: [u64; 1] = [sess.handle]
+        let _ = ngx_call_guest(h, ext, fn_release, a).is_ok()
+    }
+    ngx_destroy_raw_params(ext, sess.params)
+    if sess.matrices_va != 0u64 && sess.matrices_len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(sess.matrices_va, sess.matrices_len)).is_ok()
+    }
+}
+
+priv fn ngx_evaluate_streamline_upscale_unlocked(
+    h: RunnerHandle,
+    ext: ExtHandle,
+    kind: win32_gpu_vendor.NgxKind,
+    cmd_list_va: u64,
+    b: win32_gpu_vendor.SrEvalInputs,
+    rr: Option<win32_gpu_vendor.RrEvalInputs>,
+) -> Result<(), str> needs { RunnerHostServices, RunnerBaseLayers } {
+    let tag = ngx_kind_tag(kind)
+    if cmd_list_va == 0u64 || b.color_va == 0u64 || b.output_va == 0u64 {
+        return .Err("$tag: null command list or color/output")
+    }
+    let dll = ngx_ensure_kind_loaded(h, ext, kind, 0u64)?
+    let in_w = std.num.max(b.render_width, 1u32)
+    let in_h = std.num.max(b.render_height, 1u32)
+    let (has_rr, rr_rm, rr_hwd) = match rr {
+        .Some(ri) => (true, ri.normal_roughness_mode, ri.use_hw_depth)
+        .None => (false, 0u32, false)
+    }
+    let key = ngx_upscale_key(b, has_rr, rr_rm, rr_hwd)
+    let is_rr = kind == .RayReconstruction
+    let taken = with_ngx_host_ext(ext) { mut nh =>
+        if is_rr { nh.rr_sessions.remove(b.vp_id) } else { nh.sr_sessions.remove(b.vp_id) }
+    }
+    let sess_opt: Option<NgxUpscaleSession> = match taken {
+        .Some(old) => {
+            if old.key == key {
+                .Some(old)
+            } else {
+                ngx_destroy_upscale_session(h, ext, dll.fn_release, old)
+                .None
+            }
+        }
+        .None => .None
+    }
+    let sess: NgxUpscaleSession = match sess_opt {
+        .Some(s) => s
+        .None => {
+            let params = ngx_alloc_raw_params(ext)
+            if params == 0u64 {
+                return .Err("$tag: failed to allocate parameter block")
+            }
+            let _ = ngx_with_gpu_vendor(ext) { mut st =>
+                win32_gpu_vendor.param_set_ui(mut st, params, "Width", key.opt_w)
+                win32_gpu_vendor.param_set_ui(mut st, params, "Height", key.opt_h)
+                win32_gpu_vendor.param_set_ui(mut st, params, "OutWidth", key.out_w)
+                win32_gpu_vendor.param_set_ui(mut st, params, "OutHeight", key.out_h)
+                win32_gpu_vendor.param_set_i(mut st, params, "PerfQualityValue", b.perf_quality)
+                win32_gpu_vendor.param_set_i(mut st, params, "DLSS.Feature.Create.Flags", key.flags.cast_signed())
+                win32_gpu_vendor.param_set_ui(mut st, params, "CreationNodeMask", 1u32)
+                win32_gpu_vendor.param_set_ui(mut st, params, "VisibilityNodeMask", 1u32)
+                win32_gpu_vendor.param_set_i(mut st, params, "FreeMemOnReleaseFeature", 1i32)
+                win32_gpu_vendor.param_set_ui(mut st, params, "DLSS.Enable.Output.Subrects", if key.enable_output_subrects { 1u32 } else { 0u32 })
+                if b.render_preset != 0u32 {
+                    win32_gpu_vendor.param_set_ui(mut st, params, ngx_preset_key(kind, b.perf_quality), b.render_preset)
+                }
+                if has_rr {
+                    win32_gpu_vendor.param_set_ui(mut st, params, "DLSS.Denoise.Mode", 1u32)
+                    win32_gpu_vendor.param_set_ui(mut st, params, "DLSS.Roughness.Mode", if rr_rm != 0u32 { 1u32 } else { 0u32 })
+                    win32_gpu_vendor.param_set_ui(mut st, params, "DLSS.Use.HW.Depth", if rr_hwd { 1u32 } else { 0u32 })
+                }
+            }
+            let .Some((out_va, out_len)) = alloc_aligned_rw_scratch(16u64) else {
+                ngx_destroy_raw_params(ext, params)
+                return .Err("$tag: out-handle allocation failed")
+            }
+            port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
+            let ca: [u64; 4] = [cmd_list_va, kind.feature_id().to_u64(), params, out_va]
+            let cres = ngx_call_guest(h, ext, dll.fn_create, ca)
+            let handle = port_guest_mem.GuestMemSys.rd_u64(out_va)
+            let _ = (try port_guest_mem.vm_free(out_va, out_len)).is_ok()
+            let code: i32 = match cres {
+                .Ok(rax) => (rax & 0xFFFF_FFFFu64).to_u32().cast_signed()
+                .Err(e) => {
+                    ngx_destroy_raw_params(ext, params)
+                    return .Err("$tag: CreateFeature stop: $e")
+                }
+            }
+            if code != win32_gpu_vendor.NVSDK_NGX_RESULT_SUCCESS || handle == 0u64 {
+                ngx_destroy_raw_params(ext, params)
+                return .Err("$tag: CreateFeature failed: 0x${ds_hex_u32(code.cast_unsigned())}")
+            }
+            let .Some((mat_va, mat_len)) = alloc_aligned_rw_scratch(2u64 * 64u64) else {
+                let ra: [u64; 1] = [handle]
+                let _ = ngx_call_guest(h, ext, dll.fn_release, ra).is_ok()
+                ngx_destroy_raw_params(ext, params)
+                return .Err("$tag: matrix page allocation failed")
+            }
+            NgxUpscaleSession {
+                handle
+                params
+                matrices_va: mat_va
+                matrices_len: mat_len
+                key
+            }
+        }
+    }
+    let p = sess.params
+    let mat_va = sess.matrices_va
+    if rr is .Some(ri) {
+        ngx_write_mat4_bits(mat_va + 0u64, ri.world_to_view_bits)
+        ngx_write_mat4_bits(mat_va + 64u64, ri.view_to_clip_bits)
+    }
+    let _ = ngx_with_gpu_vendor(ext) { mut st =>
+        win32_gpu_vendor.param_reset(mut st, p)
+        win32_gpu_vendor.param_set_ptr(mut st, p, "Color", b.color_va)
+        win32_gpu_vendor.param_set_ptr(mut st, p, "Output", b.output_va)
+        if b.depth_va != 0u64 {
+            win32_gpu_vendor.param_set_ptr(mut st, p, "Depth", b.depth_va)
+            ngx_set_dlss_subrect_base_st(mut st, p, "DLSS.Input.Depth", b.depth_rect)
+        }
+        if b.mvec_va != 0u64 {
+            win32_gpu_vendor.param_set_ptr(mut st, p, "MotionVectors", b.mvec_va)
+            ngx_set_dlss_subrect_base_st(mut st, p, "DLSS.Input.MV", b.mvec_rect)
+        }
+        if b.exposure_va != 0u64 {
+            win32_gpu_vendor.param_set_ptr(mut st, p, "ExposureTexture", b.exposure_va)
+        }
+        if b.reactive_va != 0u64 {
+            win32_gpu_vendor.param_set_ptr(mut st, p, "DLSS.Input.Bias.Current.Color.Mask", b.reactive_va)
+            ngx_set_dlss_subrect_base_st(mut st, p, "DLSS.Input.Bias.Current.Color", b.reactive_rect)
+        }
+        ngx_set_dlss_subrect_base_st(mut st, p, "DLSS.Input.Color", b.color_rect)
+        ngx_set_dlss_subrect_base_st(mut st, p, "DLSS.Output", b.output_rect)
+        win32_gpu_vendor.param_set_ui(mut st, p, "DLSS.Render.Subrect.Dimensions.Width", in_w)
+        win32_gpu_vendor.param_set_ui(mut st, p, "DLSS.Render.Subrect.Dimensions.Height", in_h)
+        win32_gpu_vendor.param_set_f(mut st, p, "Jitter.Offset.X", std.f32.from_bits(b.jitter_x_bits))
+        win32_gpu_vendor.param_set_f(mut st, p, "Jitter.Offset.Y", std.f32.from_bits(b.jitter_y_bits))
+        win32_gpu_vendor.param_set_f(mut st, p, "MV.Scale.X", std.f32.from_bits(b.mv_scale_x_bits))
+        win32_gpu_vendor.param_set_f(mut st, p, "MV.Scale.Y", std.f32.from_bits(b.mv_scale_y_bits))
+        win32_gpu_vendor.param_set_f(mut st, p, "DLSS.Pre.Exposure", std.f32.from_bits(b.pre_exposure_bits))
+        win32_gpu_vendor.param_set_f(mut st, p, "DLSS.Exposure.Scale", std.f32.from_bits(b.exposure_scale_bits))
+        win32_gpu_vendor.param_set_f(mut st, p, "Sharpness", 0.0f32)
+        win32_gpu_vendor.param_set_i(mut st, p, "Reset", if b.reset { 1i32 } else { 0i32 })
+        if rr is .Some(ri) {
+            if ri.diffuse_albedo_va != 0u64 {
+                win32_gpu_vendor.param_set_ptr(mut st, p, "DLSS.Input.DiffuseAlbedo", ri.diffuse_albedo_va)
+                ngx_set_dlss_subrect_base_st(mut st, p, "DLSS.Input.DiffuseAlbedo", ri.diffuse_rect)
+            }
+            if ri.specular_albedo_va != 0u64 {
+                win32_gpu_vendor.param_set_ptr(mut st, p, "DLSS.Input.SpecularAlbedo", ri.specular_albedo_va)
+                ngx_set_dlss_subrect_base_st(mut st, p, "DLSS.Input.SpecularAlbedo", ri.specular_rect)
+            }
+            if ri.normals_va != 0u64 {
+                win32_gpu_vendor.param_set_ptr(mut st, p, "GBuffer.Normals", ri.normals_va)
+                ngx_set_dlss_subrect_base_st(mut st, p, "DLSS.Input.Normals", ri.normals_rect)
+            }
+            if ri.roughness_va != 0u64 {
+                win32_gpu_vendor.param_set_ptr(mut st, p, "GBuffer.Roughness", ri.roughness_va)
+                ngx_set_dlss_subrect_base_st(mut st, p, "DLSS.Input.Roughness", ri.roughness_rect)
+            }
+            if ri.specular_hit_dist_va != 0u64 {
+                win32_gpu_vendor.param_set_ptr(mut st, p, "DLSSD.SpecularHitDistance", ri.specular_hit_dist_va)
+                ngx_set_dlss_subrect_base_st(mut st, p, "DLSSD.SpecularHitDistance", ri.specular_hit_rect)
+            }
+            if ri.specular_mvec_va != 0u64 {
+                win32_gpu_vendor.param_set_ptr(mut st, p, "GBuffer.SpecularMvec", ri.specular_mvec_va)
+            }
+            if ri.transparency_layer_va != 0u64 {
+                win32_gpu_vendor.param_set_ptr(mut st, p, "DLSS.TransparencyLayer", ri.transparency_layer_va)
+                ngx_set_dlss_subrect_base_st(mut st, p, "DLSS.TransparencyLayer", ri.transparency_rect)
+            }
+            if ri.sss_guide_va != 0u64 {
+                win32_gpu_vendor.param_set_ptr(mut st, p, "DLSSD.ScreenSpaceSubsurfaceScatteringGuide", ri.sss_guide_va)
+                ngx_set_dlss_subrect_base_st(mut st, p, "DLSSD.ScreenSpaceSubsurfaceScatteringGuide", ri.sss_guide_rect)
+            }
+            if ri.dof_guide_va != 0u64 {
+                win32_gpu_vendor.param_set_ptr(mut st, p, "DLSSD.DepthOfFieldGuide", ri.dof_guide_va)
+                ngx_set_dlss_subrect_base_st(mut st, p, "DLSSD.DepthOfFieldGuide", ri.dof_guide_rect)
+            }
+            win32_gpu_vendor.param_set_ptr(mut st, p, "WorldToViewMatrix", mat_va + 0u64)
+            win32_gpu_vendor.param_set_ptr(mut st, p, "ViewToClipMatrix", mat_va + 64u64)
+        }
+    }
+    let ea: [u64; 4] = [cmd_list_va, sess.handle, p, 0u64]
+    let eval_res = ngx_call_guest(h, ext, dll.fn_evaluate, ea)
+    let staged_u = std.sync.Mutex.new(Option<NgxUpscaleSession>.Some(move sess))
+    let kept = with_ngx_host_ext(ext) { mut nh =>
+        let exists = if is_rr { nh.rr_sessions.contains(b.vp_id) } else { nh.sr_sessions.contains(b.vp_id) }
+        if nh.destroyed || exists {
+            false
+        } else {
+            if (staged_u.with { mut s => std.mem.take(mut s) }) is .Some(val) {
+                if is_rr { nh.rr_sessions.insert(b.vp_id, move val) } else { nh.sr_sessions.insert(b.vp_id, move val) }
+                true
+            } else {
+                false
+            }
+        }
+    }
+    if std.sync.Mutex.into_inner(move staged_u) is .Some(leftover) {
+        if !kept {
+            ngx_destroy_upscale_session(h, ext, dll.fn_release, leftover)
+        }
+    }
+    match eval_res {
+        .Ok(rax) => {
+            let code = (rax & 0xFFFF_FFFFu64).to_u32().cast_signed()
+            if code == win32_gpu_vendor.NVSDK_NGX_RESULT_SUCCESS {
+                .Ok(())
+            } else {
+                .Err("$tag: EvaluateFeature failed: 0x${ds_hex_u32(code.cast_unsigned())}")
+            }
+        }
+        .Err(e) => .Err("$tag: EvaluateFeature stop: $e")
+    }
+}
+
+priv fn ngx_release_viewport_unlocked(
+    h: RunnerHandle,
+    ext: ExtHandle,
+    kind: win32_gpu_vendor.NgxKind,
+    vp_id: u32,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    let (_, slot) = ngx_get_dll_slot(ext, kind)
+    let fn_rel: u64 = match slot {
+        .Ready(d) => d.fn_release
+        _ => 0u64
+    }
+    match kind {
+        .FrameGeneration => {
+            if (with_ngx_host_ext(ext) { mut nh => nh.fg_sessions.remove(vp_id) }) is .Some(s) {
+                ngx_destroy_fg_session(h, ext, fn_rel, s)
+            }
+        }
+        .SuperResolution => {
+            if (with_ngx_host_ext(ext) { mut nh => nh.sr_sessions.remove(vp_id) }) is .Some(s) {
+                ngx_destroy_upscale_session(h, ext, fn_rel, s)
+            }
+        }
+        .RayReconstruction => {
+            if (with_ngx_host_ext(ext) { mut nh => nh.rr_sessions.remove(vp_id) }) is .Some(s) {
+                ngx_destroy_upscale_session(h, ext, fn_rel, s)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pending FG queue & two-phase re-entrancy-safe `RunnerNgxDllHostHook`
+// ---------------------------------------------------------------------------
+
+priv fn ngx_enqueue_present_dlssg_job(
+    ext: ExtHandle,
+    job: win32_gpu_vendor.PendingDlssgJob,
+) -> bool {
+    let staged = std.sync.Mutex.new(Option<win32_gpu_vendor.PendingDlssgJob>.Some(job.clone()))
+    let (ok, new_flags) = with_ngx_host_ext(ext) { mut nh =>
+        if nh.destroyed {
+            (false, nh.present_flags)
+        } else {
+            if (staged.with { mut s => std.mem.take(mut s) }) is .Some(j) {
+                if nh.pending_fg_jobs.len() >= NGX_MAX_PENDING_FG_JOBS {
+                    nh.pending_fg_jobs.clear()
+                }
+                nh.pending_fg_jobs.push(move j)
+                nh.present_flags = nh.present_flags | NGX_PRESENT_BIT_QUEUED
+                (true, nh.present_flags)
+            } else {
+                (false, nh.present_flags)
+            }
+        }
+    }
+    let _ = std.sync.Mutex.into_inner(move staged)
+    if ok {
+        store_ext_ngx_present_flags(ext, new_flags)
+    }
+    ok
+}
+
+priv fn ngx_pop_pending_fg_job(ext: ExtHandle) -> Option<win32_gpu_vendor.PendingDlssgJob> {
+    let (job_opt, new_flags, changed) = with_ngx_host_ext(ext) { mut nh =>
+        if nh.pending_fg_jobs.is_empty() {
+            let had = (nh.present_flags & NGX_PRESENT_BIT_QUEUED) != 0u32
+            nh.present_flags = nh.present_flags & (std.u32.MAX ^ NGX_PRESENT_BIT_QUEUED)
+            (Option<win32_gpu_vendor.PendingDlssgJob>.None, nh.present_flags, had)
+        } else {
+            let rest: Vec<win32_gpu_vendor.PendingDlssgJob> = []
+            let first = nh.pending_fg_jobs[0].clone()
+            for i in 1u64..nh.pending_fg_jobs.len() {
+                rest.push(nh.pending_fg_jobs[i].clone())
+            }
+            nh.pending_fg_jobs = move rest
+            let prev = nh.present_flags
+            if nh.pending_fg_jobs.is_empty() {
+                nh.present_flags = nh.present_flags & (std.u32.MAX ^ NGX_PRESENT_BIT_QUEUED)
+            }
+            (Option<win32_gpu_vendor.PendingDlssgJob>.Some(move first), nh.present_flags, prev != nh.present_flags)
+        }
+    }
+    if changed {
+        store_ext_ngx_present_flags(ext, new_flags)
+    }
+    move job_opt
+}
+
+priv fn ngx_set_sl_active_flag(ext: ExtHandle, active: bool) {
+    let (flags, changed) = with_ngx_host_ext(ext) { mut nh =>
+        let prev = nh.present_flags
+        nh.present_flags = if active && !nh.destroyed {
+            prev | NGX_PRESENT_BIT_SL_ACTIVE
+        } else {
+            prev & (std.u32.MAX ^ NGX_PRESENT_BIT_SL_ACTIVE)
+        }
+        (nh.present_flags, prev != nh.present_flags)
+    }
+    if changed {
+        store_ext_ngx_present_flags(ext, flags)
+    }
+}
+
+priv fn ngx_alloc_synth_handle(ext: ExtHandle) -> u64 {
+    with_ngx_host_ext(ext) { mut nh =>
+        let id = nh.next_synth_handle
+        nh.next_synth_handle += 1u64
+        NGX_SYNTH_HANDLE_BIT | id
+    }
+}
+
+/// Guest-calling NGX actions deferred until `dispatch_ext_gpu_vendor_with_hooks`
+/// returns `GpuVendorState` back into `ExtColdStates.gpu_vendor`, preventing
+/// `LAZY_BUSY` re-entrancy when the hosted DLL calls `nvapi64.dll` or
+/// `NVSDK_NGX_Parameter` methods.
+priv struct NgxDeferredWork {
+    force_fallback: bool
+    deferred_create: Option<(win32_gpu_vendor.NgxKind, u64, u64, u64)>
+    deferred_eval: Option<(win32_gpu_vendor.NgxKind, u64, u64, u64, u64)>
+    deferred_sl_sr: Option<(u64, win32_gpu_vendor.SrEvalInputs)>
+    deferred_sl_rr: Option<(u64, win32_gpu_vendor.RrEvalInputs)>
+    deferred_opt: Option<(win32_gpu_vendor.NgxKind, i32, u32, u32)>
+    deferred_releases: Vec<(win32_gpu_vendor.NgxKind, u64)>
+    deferred_vp_releases: Vec<(win32_gpu_vendor.NgxKind, u32)>
+}
+
+priv fn new_ngx_deferred_work(force_fallback: bool) -> NgxDeferredWork {
+    NgxDeferredWork {
+        force_fallback
+        deferred_create: .None
+        deferred_eval: .None
+        deferred_sl_sr: .None
+        deferred_sl_rr: .None
+        deferred_opt: .None
+        deferred_releases: []
+        deferred_vp_releases: []
+    }
+}
+
+priv fn ngx_deferred_is_empty(w: NgxDeferredWork) -> bool {
+    w.deferred_create.is_none()
+        && w.deferred_eval.is_none()
+        && w.deferred_sl_sr.is_none()
+        && w.deferred_sl_rr.is_none()
+        && w.deferred_opt.is_none()
+        && w.deferred_releases.is_empty()
+        && w.deferred_vp_releases.is_empty()
+}
+
+/// Live `win32_gpu_vendor.NgxDllHostHook` for direct (unlocked) callers such as
+/// `Present` evaluation and integration tests (executes guest calls inline).
+priv layer RunnerNgxDllHostHook(
+    move h: RunnerHandle,
+    move ext: ExtHandle,
+): win32_gpu_vendor.NgxDllHostHook needs { RunnerHostServices, RunnerBaseLayers } {
+    defer close_ext_handle(move ext)
+    defer close_runner_handle(move h)
+
+    fn kind_enabled(kind: win32_gpu_vendor.NgxKind) -> bool {
+        ngx_kind_enabled(h, ext, kind)
+    }
+
+    fn dlss45_enabled() -> bool {
+        ngx_dlss45_enabled(ext)
+    }
+
+    fn try_use_native_dlss45(render_preset: u32) -> bool {
+        ngx_try_use_native_dlss45(h, ext, render_preset)
+    }
+
+    fn set_device(device_va: u64) {
+        ngx_set_device(h, ext, device_va)
+    }
+
+    fn max_frames_to_generate() -> u32 {
+        ngx_max_frames_to_generate(h, ext)
+    }
+
+    fn multiplier_override() -> u32 {
+        ngx_multiplier_override(ext)
+    }
+
+    fn pacing_enabled() -> bool {
+        ngx_pacing_enabled(ext)
+    }
+
+    fn query_optimal_settings(
+        kind: win32_gpu_vendor.NgxKind,
+        perf_quality: i32,
+        out_width: u32,
+        out_height: u32,
+    ) -> Option<win32_gpu_vendor.NgxOptimalBounds> {
+        ngx_query_optimal_settings_unlocked(h, ext, kind, perf_quality, out_width, out_height)
+    }
+
+    fn create_feature(kind: win32_gpu_vendor.NgxKind, cmd_list_va: u64, params_va: u64) -> Result<u64, i32> {
+        ngx_create_feature_for_unlocked(h, ext, kind, cmd_list_va, params_va)
+    }
+
+    fn evaluate_feature(
+        kind: win32_gpu_vendor.NgxKind,
+        cmd_list_va: u64,
+        handle: u64,
+        params_va: u64,
+        callback_va: u64,
+    ) -> i32 {
+        ngx_evaluate_feature_for_unlocked(h, ext, kind, cmd_list_va, handle, params_va, callback_va)
+    }
+
+    fn release_feature(kind: win32_gpu_vendor.NgxKind, handle: u64) -> i32 {
+        ngx_release_feature_for_unlocked(h, ext, kind, handle)
+    }
+
+    fn evaluate_streamline_sr(cmd_list_va: u64, inputs: win32_gpu_vendor.SrEvalInputs) -> Result<(), i32> {
+        match ngx_evaluate_streamline_upscale_unlocked(h, ext, .SuperResolution, cmd_list_va, inputs, .None) {
+            .Ok(_) => .Ok(())
+            .Err(_) => .Err(win32_gpu_vendor.SL_RESULT_ERROR_D3D_API)
+        }
+    }
+
+    fn evaluate_streamline_rr(cmd_list_va: u64, inputs: win32_gpu_vendor.RrEvalInputs) -> Result<(), i32> {
+        let base = inputs.base.clone()
+        match ngx_evaluate_streamline_upscale_unlocked(h, ext, .RayReconstruction, cmd_list_va, base, .Some(inputs.clone())) {
+            .Ok(_) => .Ok(())
+            .Err(_) => .Err(win32_gpu_vendor.SL_RESULT_ERROR_D3D_API)
+        }
+    }
+
+    fn evaluate_streamline_fg(
+        cmd_list_va: u64,
+        inputs: win32_gpu_vendor.DlssgEvalInputs,
+        outputs_va: [u64],
+    ) -> Result<u32, i32> {
+        match ngx_evaluate_streamline_fg_unlocked(h, ext, cmd_list_va, inputs, outputs_va) {
+            .Ok(n) => .Ok(n)
+            .Err(_) => .Err(win32_gpu_vendor.SL_RESULT_ERROR_D3D_API)
+        }
+    }
+
+    fn release_viewport(kind: win32_gpu_vendor.NgxKind, vp_id: u32) {
+        ngx_release_viewport_unlocked(h, ext, kind, vp_id)
+    }
+
+    fn enqueue_present_dlssg_job(job: win32_gpu_vendor.PendingDlssgJob) -> bool {
+        ngx_enqueue_present_dlssg_job(ext, job)
+    }
+
+    fn current_present_epoch() -> u32 {
+        ext_ngx_present_epoch(ext)
+    }
+}
+
+priv fn close_ngx_deferred_handles(
+    move deferred: std.sync.Shared<std.sync.Mutex<NgxDeferredWork>>,
+    move ext: ExtHandle,
+    move h: RunnerHandle,
+) {
+    std.sync.Shared.release_mutex(move deferred)
+    close_ext_handle(move ext)
+    close_runner_handle(move h)
+}
+
+priv fn ngx_defer_sl_sr(
+    deferred: std.sync.Shared<std.sync.Mutex<NgxDeferredWork>>,
+    cmd_list_va: u64,
+    inputs: win32_gpu_vendor.SrEvalInputs,
+) -> Result<(), i32> {
+    let staged = std.sync.Mutex.new(Option<win32_gpu_vendor.SrEvalInputs>.Some(inputs.clone()))
+    let ok = std.sync.Shared.with_mutex(deferred) { mut w =>
+        if w.force_fallback {
+            false
+        } else {
+            if (staged.with { mut s => std.mem.take(mut s) }) is .Some(inp) {
+                w.deferred_sl_sr = .Some((cmd_list_va, move inp))
+                true
+            } else {
+                false
+            }
+        }
+    }
+    let _ = std.sync.Mutex.into_inner(move staged)
+    if ok { .Ok(()) } else { .Err(win32_gpu_vendor.SL_RESULT_ERROR_FEATURE_NOT_SUPPORTED) }
+}
+
+priv fn ngx_defer_sl_rr(
+    deferred: std.sync.Shared<std.sync.Mutex<NgxDeferredWork>>,
+    cmd_list_va: u64,
+    inputs: win32_gpu_vendor.RrEvalInputs,
+) -> Result<(), i32> {
+    let staged = std.sync.Mutex.new(Option<win32_gpu_vendor.RrEvalInputs>.Some(inputs.clone()))
+    let ok = std.sync.Shared.with_mutex(deferred) { mut w =>
+        if w.force_fallback {
+            false
+        } else {
+            if (staged.with { mut s => std.mem.take(mut s) }) is .Some(inp) {
+                w.deferred_sl_rr = .Some((cmd_list_va, move inp))
+                true
+            } else {
+                false
+            }
+        }
+    }
+    let _ = std.sync.Mutex.into_inner(move staged)
+    if ok { .Ok(()) } else { .Err(win32_gpu_vendor.SL_RESULT_ERROR_FEATURE_NOT_SUPPORTED) }
+}
+
+/// Deferred-execution `NgxDllHostHook` used inside `dispatch_ext_gpu_vendor_ngx`
+/// while `ExtColdStates.gpu_vendor` is checked out by `dispatch_va_with_all_hooks`.
+priv layer RunnerNgxDllHostHookDeferred(
+    move h: RunnerHandle,
+    move ext: ExtHandle,
+    move deferred: std.sync.Shared<std.sync.Mutex<NgxDeferredWork>>,
+): win32_gpu_vendor.NgxDllHostHook needs { RunnerHostServices, RunnerBaseLayers } {
+    defer close_ngx_deferred_handles(move deferred, move ext, move h)
+
+    fn kind_enabled(kind: win32_gpu_vendor.NgxKind) -> bool {
+        ngx_kind_enabled(h, ext, kind)
+    }
+
+    fn dlss45_enabled() -> bool {
+        ngx_dlss45_enabled(ext)
+    }
+
+    fn try_use_native_dlss45(render_preset: u32) -> bool {
+        ngx_try_use_native_dlss45(h, ext, render_preset)
+    }
+
+    fn set_device(device_va: u64) {
+        ngx_set_device(h, ext, device_va)
+    }
+
+    fn max_frames_to_generate() -> u32 {
+        ngx_max_frames_to_generate(h, ext)
+    }
+
+    fn multiplier_override() -> u32 {
+        ngx_multiplier_override(ext)
+    }
+
+    fn pacing_enabled() -> bool {
+        ngx_pacing_enabled(ext)
+    }
+
+    fn query_optimal_settings(
+        kind: win32_gpu_vendor.NgxKind,
+        perf_quality: i32,
+        out_width: u32,
+        out_height: u32,
+    ) -> Option<win32_gpu_vendor.NgxOptimalBounds> {
+        if kind == .FrameGeneration || out_width == 0u32 || out_height == 0u32 || !ngx_kind_enabled(h, ext, kind) {
+            return .None
+        }
+        if ngx_lookup_optimal_cache(ext, kind, perf_quality, out_width, out_height) is .Some(hit) {
+            return hit
+        }
+        let has_dev = with_ngx_host_ext(ext) { mut nh => nh.device_va != 0u64 }
+        if !has_dev {
+            return .None
+        }
+        std.sync.Shared.with_mutex(deferred) { mut w =>
+            if !w.force_fallback {
+                w.deferred_opt = .Some((kind, perf_quality, out_width, out_height))
+            }
+        }
+        .None
+    }
+
+    fn create_feature(kind: win32_gpu_vendor.NgxKind, cmd_list_va: u64, params_va: u64) -> Result<u64, i32> {
+        let fb = std.sync.Shared.with_mutex(deferred) { mut w => w.force_fallback }
+        if fb {
+            return .Err(win32_gpu_vendor.NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_SUPPORTED)
+        }
+        let synth = ngx_alloc_synth_handle(ext)
+        std.sync.Shared.with_mutex(deferred) { mut w =>
+            w.deferred_create = .Some((kind, cmd_list_va, params_va, synth))
+        }
+        .Ok(synth)
+    }
+
+    fn evaluate_feature(
+        kind: win32_gpu_vendor.NgxKind,
+        cmd_list_va: u64,
+        handle: u64,
+        params_va: u64,
+        callback_va: u64,
+    ) -> i32 {
+        let fb = std.sync.Shared.with_mutex(deferred) { mut w => w.force_fallback }
+        if fb {
+            return win32_gpu_vendor.NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_SUPPORTED
+        }
+        std.sync.Shared.with_mutex(deferred) { mut w =>
+            w.deferred_eval = .Some((kind, cmd_list_va, handle, params_va, callback_va))
+        }
+        win32_gpu_vendor.NVSDK_NGX_RESULT_SUCCESS
+    }
+
+    fn release_feature(kind: win32_gpu_vendor.NgxKind, handle: u64) -> i32 {
+        std.sync.Shared.with_mutex(deferred) { mut w =>
+            w.deferred_releases.push((kind, handle))
+        }
+        win32_gpu_vendor.NVSDK_NGX_RESULT_SUCCESS
+    }
+
+    fn evaluate_streamline_sr(cmd_list_va: u64, inputs: win32_gpu_vendor.SrEvalInputs) -> Result<(), i32> {
+        ngx_defer_sl_sr(deferred, cmd_list_va, inputs)
+    }
+
+    fn evaluate_streamline_rr(cmd_list_va: u64, inputs: win32_gpu_vendor.RrEvalInputs) -> Result<(), i32> {
+        ngx_defer_sl_rr(deferred, cmd_list_va, inputs)
+    }
+
+    fn evaluate_streamline_fg(
+        _cmd_list_va: u64,
+        _inputs: win32_gpu_vendor.DlssgEvalInputs,
+        _outputs_va: [u64],
+    ) -> Result<u32, i32> {
+        // Streamline FG is dispatched unlocked at `Present` via `enqueue_present_dlssg_job`.
+        .Err(win32_gpu_vendor.SL_RESULT_ERROR_FEATURE_NOT_SUPPORTED)
+    }
+
+    fn release_viewport(kind: win32_gpu_vendor.NgxKind, vp_id: u32) {
+        std.sync.Shared.with_mutex(deferred) { mut w =>
+            w.deferred_vp_releases.push((kind, vp_id))
+        }
+    }
+
+    fn enqueue_present_dlssg_job(job: win32_gpu_vendor.PendingDlssgJob) -> bool {
+        ngx_enqueue_present_dlssg_job(ext, job)
+    }
+
+    fn current_present_epoch() -> u32 {
+        ext_ngx_present_epoch(ext)
+    }
+}
+
+priv fn ngx_maybe_refresh_sl_active_flag(
+    ext: ExtHandle,
+    va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let sl_set_opt_va = win32_gpu_vendor.SL_FUNC_BASE + NGX_SL_FN_DLSSG_SET_OPT * win32_gpu_vendor.DISPATCH_STRIDE
+    let sl_set_tag_fr_va = win32_gpu_vendor.SL_FUNC_BASE + NGX_SL_FN_SET_TAG_FOR_FRAME * win32_gpu_vendor.DISPATCH_STRIDE
+    let sl_set_tag_va = win32_gpu_vendor.DISPATCH_BASE + (win32_gpu_vendor.STREAMLINE_FIRST_SLOT + NGX_SL_EXP_SUB_SET_TAG) * win32_gpu_vendor.DISPATCH_STRIDE
+    let sl_shutdown_va = win32_gpu_vendor.DISPATCH_BASE + (win32_gpu_vendor.STREAMLINE_FIRST_SLOT + NGX_SL_EXP_SUB_SHUTDOWN) * win32_gpu_vendor.DISPATCH_STRIDE
+    if va != sl_set_opt_va && va != sl_set_tag_fr_va && va != sl_set_tag_va && va != sl_shutdown_va {
+        return
+    }
+    if ngx_with_gpu_vendor(ext, { mut st => st.sl_has_active_dlssg() }) is .Some(active) {
+        ngx_set_sl_active_flag(ext, active)
+    }
+}
+
+/// Dispatch `.GpuVendor(va)` with `RunnerCubinHostHook` and `NgxDllHostHook`,
+/// running any guest-calling NGX operations strictly after `gpu_vendor` is
+/// returned to `ExtColdStates.gpu_vendor` (zero `LAZY_BUSY` re-entrancy).
+priv fn dispatch_ext_gpu_vendor_ngx(
+    h: RunnerHandle,
+    ext: ExtHandle,
+    target: DispatchTarget,
+    va: u64,
+    rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
+    x0: u64, x1: u64, x2: u64, x3: u64,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    // Recursive calls from inside a hosted NGX snippet DLL (e.g. `nvapi64.dll`
+    // or `NVSDK_NGX_Parameter`) must not re-enter `NgxDllHostHook`.
+    if runner_in_ngx_host_call(h) {
+        return provide {
+            RunnerCubinHostHook(share_runner_handle(h), share_ext_handle(ext)),
+            win32_gpu_vendor.NgxDllHostHook.Unsupported,
+        } {
+            dispatch_ext_gpu_vendor_with_hooks(h, ext, target, va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3)
+        }
+    }
+    let deferred = std.sync.Shared.new_mutex(new_ngx_deferred_work(false))
+    defer std.sync.Shared.release_mutex(move deferred)
+    let act = provide {
+        RunnerCubinHostHook(share_runner_handle(h), share_ext_handle(ext)),
+        RunnerNgxDllHostHookDeferred(share_runner_handle(h), share_ext_handle(ext), std.sync.Shared.share(deferred)),
+    } {
+        dispatch_ext_gpu_vendor_with_hooks(h, ext, target, va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3)
+    }
+    ngx_maybe_refresh_sl_active_flag(ext, va)
+    let has_work = std.sync.Shared.with_mutex(deferred) { mut w => !ngx_deferred_is_empty(w) }
+    if !has_work {
+        return move act
+    }
+    let work = std.sync.Shared.with_mutex(deferred) { mut w =>
+        std.mem.replace(mut w, new_ngx_deferred_work(false))
+    }
+    for i in 0u64..work.deferred_releases.len() {
+        let pair = work.deferred_releases[i]
+        let _ = ngx_release_feature_for_unlocked(h, ext, pair.0, pair.1)
+    }
+    for i in 0u64..work.deferred_vp_releases.len() {
+        let pair = work.deferred_vp_releases[i]
+        ngx_release_viewport_unlocked(h, ext, pair.0, pair.1)
+    }
+    let opt_bounds: Option<win32_gpu_vendor.NgxOptimalBounds> = match work.deferred_opt {
+        .Some((okind, pq, ow, oh)) => ngx_query_optimal_settings_unlocked(h, ext, okind, pq, ow, oh)
+        .None => .None
+    }
+    let need_redispatch_fallback = false
+    let override_rax: Option<u64> = .None
+    if work.deferred_create is .Some((ckind, cmd_va, params_va, synth)) {
+        match ngx_create_feature_for_unlocked(h, ext, ckind, cmd_va, params_va) {
+            .Ok(real_h) => {
+                with_ngx_host_ext(ext) { mut nh =>
+                    if !nh.destroyed {
+                        nh.synth_handle_map.insert(synth, real_h)
+                    }
+                }
+            }
+            .Err(_) => {
+                // Clean up the provisional `NgxFeatureBody` created in pass 1, then fall back once.
+                let create_va = win32_gpu_vendor.DISPATCH_BASE + (win32_gpu_vendor.NVNGX_DLSS_FIRST_SLOT + NGX_EXP_SUB_CREATE_FEATURE) * win32_gpu_vendor.DISPATCH_STRIDE
+                if va == create_va && r9 != 0u64 {
+                    let guest_h = (try port_guest_mem.rd_u64(r9)).ok() ?? 0u64
+                    if guest_h != 0u64 {
+                        let rel_va = win32_gpu_vendor.DISPATCH_BASE + (win32_gpu_vendor.NVNGX_DLSS_FIRST_SLOT + NGX_EXP_SUB_RELEASE_FEATURE) * win32_gpu_vendor.DISPATCH_STRIDE
+                        let _ = provide {
+                            RunnerCubinHostHook(share_runner_handle(h), share_ext_handle(ext)),
+                            win32_gpu_vendor.NgxDllHostHook.Unsupported,
+                        } {
+                            dispatch_ext_gpu_vendor_with_hooks(h, ext, .GpuVendor(rel_va), rel_va, guest_h, 0u64, 0u64, 0u64, rsp, 0u64, 0u64, 0u64, 0u64)
+                        }
+                    }
+                    let _ = (try port_guest_mem.wr_u64(r9, 0u64)).is_ok()
+                }
+                need_redispatch_fallback = true
+            }
+        }
+    }
+    if work.deferred_eval is .Some((ekind, cmd_va, handle, params_va, cb_va)) {
+        let rc = ngx_evaluate_feature_for_unlocked(h, ext, ekind, cmd_va, handle, params_va, cb_va)
+        if rc != win32_gpu_vendor.NVSDK_NGX_RESULT_SUCCESS {
+            if ekind == .FrameGeneration {
+                override_rax = .Some(rc.cast_unsigned().to_u64())
+            } else {
+                need_redispatch_fallback = true
+            }
+        }
+    }
+    if move work.deferred_sl_sr is .Some((cmd_va, sr_in)) {
+        let adj = move sr_in
+        if opt_bounds is .Some(ob) && ob.opt_width > 0u32 && ob.opt_height > 0u32 {
+            adj.optimal_render_width = ob.opt_width
+            adj.optimal_render_height = ob.opt_height
+        }
+        if ngx_evaluate_streamline_upscale_unlocked(h, ext, .SuperResolution, cmd_va, adj, .None).is_err() {
+            need_redispatch_fallback = true
+        }
+    } else if move work.deferred_sl_rr is .Some((cmd_va, rr_in)) {
+        let adj = move rr_in
+        if opt_bounds is .Some(ob) && ob.opt_width > 0u32 && ob.opt_height > 0u32 {
+            adj.base.optimal_render_width = ob.opt_width
+            adj.base.optimal_render_height = ob.opt_height
+        }
+        let base = adj.base.clone()
+        if ngx_evaluate_streamline_upscale_unlocked(h, ext, .RayReconstruction, cmd_va, base, .Some(move adj)).is_err() {
+            need_redispatch_fallback = true
+        }
+    } else if work.deferred_opt.is_some() && work.deferred_create.is_none() && work.deferred_eval.is_none() {
+        // Re-dispatch `GetOptimalSettings` now that `optimal_cache` is populated.
+        let retry_def = std.sync.Shared.new_mutex(new_ngx_deferred_work(true))
+        defer std.sync.Shared.release_mutex(move retry_def)
+        return provide {
+            RunnerCubinHostHook(share_runner_handle(h), share_ext_handle(ext)),
+            RunnerNgxDllHostHookDeferred(share_runner_handle(h), share_ext_handle(ext), std.sync.Shared.share(retry_def)),
+        } {
+            dispatch_ext_gpu_vendor_with_hooks(h, ext, target, va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3)
+        }
+    }
+    if need_redispatch_fallback {
+        let fb_def = std.sync.Shared.new_mutex(new_ngx_deferred_work(true))
+        defer std.sync.Shared.release_mutex(move fb_def)
+        let fb_act = provide {
+            RunnerCubinHostHook(share_runner_handle(h), share_ext_handle(ext)),
+            RunnerNgxDllHostHookDeferred(share_runner_handle(h), share_ext_handle(ext), std.sync.Shared.share(fb_def)),
+        } {
+            dispatch_ext_gpu_vendor_with_hooks(h, ext, target, va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3)
+        }
+        // Drain any cleanup releases produced by the fallback pass.
+        let fb_rels = std.sync.Shared.with_mutex(fb_def) { mut w =>
+            std.mem.replace(mut w.deferred_releases, [])
+        }
+        for i in 0u64..fb_rels.len() {
+            let _ = ngx_release_feature_for_unlocked(h, ext, fb_rels[i].0, fb_rels[i].1)
+        }
+        return move fb_act
+    }
+    if override_rax is .Some(rv) {
+        return .Continue { rax: rv }
+    }
+    move act
+}
+
+// ---------------------------------------------------------------------------
+// MFG present pacing & `RunnerDxgiPresentExtHook`
+// ---------------------------------------------------------------------------
+
+/// Compute the `Drawable.present_min_duration` override in seconds for a
+/// frame-generation present (`produced` in `1..=3` interpolated frames).
+/// Returns `.None` when `produced == 0` or pacing is inactive with no auxiliary
+/// drawable presented; returns `.Some(1e-6)` FIFO sentinel when `pacing_on` is
+/// `false` and at least one auxiliary frame was presented on a layer.
+priv fn compute_dlssg_pacing_min_duration(
+    sync_interval: u32,
+    refresh_hz: u32,
+    ema_render_s: f64,
+    produced: u32,
+    presented: u32,
+    target_fps: f32,
+    hint_secs: f64,
+    pacing_on: bool,
+) -> Option<f64> {
+    if produced == 0u32 {
+        return .None
+    }
+    if !pacing_on {
+        return if presented > 0u32 { .Some(1.0e-6) } else { .None }
+    }
+    if std.f64.is_finite(hint_secs) && hint_secs > 0.0 {
+        return .Some(hint_secs)
+    }
+    let hz = std.num.max(refresh_hz, 1u32).to_f64()
+    let hz_period = 1.0 / hz
+    let base: f64 = if sync_interval > 0u32 {
+        d3d12_resources.present_min_duration(sync_interval, refresh_hz)
+            ?? (hz_period * std.num.min(sync_interval, 4u32).to_f64())
+    } else if std.f32.is_finite(target_fps) && target_fps > 0.0f32 {
+        1.0 / target_fps.to_f64()
+    } else if ema_render_s > hz_period {
+        ema_render_s
+    } else {
+        hz_period
+    }
+    let paced = (base / (produced.to_f64() + 1.0)) * 0.9
+    let floor_dur = hz_period * 0.85
+    .Some(if paced > floor_dur { paced } else { floor_dur })
+}
+
+priv fn ngx_present1_params_valid(p_params_va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if p_params_va == 0u64 { return false }
+    let .Ok(cnt) = (try port_guest_mem.rd_u32(p_params_va)) else { return false }
+    if cnt == 0u32 { return true }
+    let .Ok(ptr) = (try port_guest_mem.rd_u64(p_params_va + 8u64)) else { return false }
+    ptr != 0u64
+}
+
+priv fn ngx_note_present_completed(ext: ExtHandle, had_fg_pacing: bool) needs { std.sys.Clock } {
+    if had_fg_pacing {
+        let now_ns = std.sys.Clock.now()
+        with_ngx_host_ext(ext) { mut nh => nh.fg_present.last_present_done_ns = now_ns }
+    } else {
+        with_ngx_host_ext(ext) { mut nh =>
+            nh.fg_present.last_present_done_ns = 0u64
+            nh.fg_present.ema_render_s = 0.0
+        }
+    }
+}
+
+priv fn ngx_notify_sl_on_present(ext: ExtHandle) needs { port_guest_mem.GuestMemSys } {
+    if (ext_ngx_present_flags(ext) & NGX_PRESENT_BIT_SL_ACTIVE) == 0u32 {
+        return
+    }
+    if ngx_with_gpu_vendor(ext, { mut st =>
+        st.sl_on_present()
+        st.sl_has_active_dlssg()
+    }) is .Some(active) {
+        if !active {
+            ngx_set_sl_active_flag(ext, false)
+        }
+    }
+}
+
+priv fn ngx_fg_clear_outputs_unlocked(
+    h: RunnerHandle,
+    ext: ExtHandle,
+    queue_va: u64,
+    new_w: u32,
+    new_h: u32,
+    new_fmt: u32,
+) needs { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi } {
+    let (old_vas, old_rids, old_saved, old_mfx) = with_ngx_host_ext(ext) { mut nh =>
+        let vas: Vec<u64> = []
+        let rids: Vec<u64> = []
+        for i in 0u64..nh.fg_present.slots.len() {
+            let sl = nh.fg_present.slots[i]
+            for j in 0u64..sl.output_vas.len() { vas.push(sl.output_vas[j]) }
+            for j in 0u64..sl.output_rids.len() { rids.push(sl.output_rids[j]) }
+            nh.fg_present.slots[i] = NgxFgRingSlot {
+                alloc_va: sl.alloc_va
+                list_va: sl.list_va
+                output_vas: []
+                output_rids: []
+            }
+        }
+        let sv = nh.fg_present.saved_bb_rid
+        nh.fg_present.saved_bb_rid = 0u64
+        nh.fg_present.saved_bb_w = 0u32
+        nh.fg_present.saved_bb_h = 0u32
+        nh.fg_present.saved_bb_fmt = 0u32
+        let mh = nh.fg_present.mfx_handle
+        nh.fg_present.mfx_handle = 0u64
+        nh.fg_present.width = new_w
+        nh.fg_present.height = new_h
+        nh.fg_present.format = new_fmt
+        (move vas, move rids, sv, mh)
+    }
+    if old_vas.is_empty() && old_rids.is_empty() && old_saved == 0u64 && old_mfx == 0u64 {
+        return
+    }
+    if try_take_ready_d3d12_com(ext) is .Some(st) {
+        if queue_va != 0u64 {
+            if st.queue_id(queue_va) is .Some(qid) {
+                let _ = win32_d3d12_com.with_backend_mut(mut st.backend, { mut be =>
+                    let _ = (try be.cmd.queue_wait_idle(be.dev, qid)).is_ok()
+                })
+            }
+        }
+        for i in 0u64..old_vas.len() {
+            let _ = win32_d3d12_com.com_release(mut st, old_vas[i])
+        }
+        let _ = win32_d3d12_com.with_backend_mut(mut st.backend, { mut be =>
+            if old_mfx != 0u64 {
+                with_upscalers_ext(ext) { mut u => destroy_upscaler_handle_in_table(mut u, mut be.dev, old_mfx) }
+            }
+            for i in 0u64..old_rids.len() {
+                let _ = (try be.dev.destroy_resource(d3d12_resources.ResourceId.from_raw(old_rids[i]))).is_ok()
+            }
+            if old_saved != 0u64 {
+                let _ = (try be.dev.destroy_resource(d3d12_resources.ResourceId.from_raw(old_saved))).is_ok()
+            }
+        })
+        put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+    }
+    let _ = h
+}
+
+priv fn ngx_ensure_fg_ring_slot(
+    h: RunnerHandle,
+    ext: ExtHandle,
+    queue_va: u64,
+    w: u32,
+    h_px: u32,
+    fmt: u32,
+    want: u32,
+) -> Option<(u64, u64, Vec<u64>, Vec<u64>)> needs { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi } {
+    if w == 0u32 || h_px == 0u32 || want == 0u32 {
+        return .None
+    }
+    let lin_fmt = ngx_uav_linear_dxgi_format(if fmt != 0u32 { fmt } else { 28u32 })
+    let (need_resize, si) = with_ngx_host_ext(ext) { mut nh =>
+        let nr = nh.fg_present.width != w || nh.fg_present.height != h_px || nh.fg_present.format != lin_fmt
+        let idx = nh.fg_present.next % NGX_FG_RING_LEN
+        nh.fg_present.next = (idx + 1u64) % NGX_FG_RING_LEN
+        (nr, idx)
+    }
+    if need_resize {
+        ngx_fg_clear_outputs_unlocked(h, ext, queue_va, w, h_px, lin_fmt)
+    }
+    let (alloc_va, list_va, out_vas, out_rids) = with_ngx_host_ext(ext) { mut nh =>
+        if si < nh.fg_present.slots.len() {
+            let sl = nh.fg_present.slots[si]
+            (sl.alloc_va, sl.list_va, sl.output_vas.clone(), sl.output_rids.clone())
+        } else {
+            (0u64, 0u64, Vec.new<u64>(), Vec.new<u64>())
+        }
+    }
+    let need_cl = alloc_va == 0u64 || list_va == 0u64
+    let need_outs = out_vas.len() < want.to_u64()
+    if need_cl || need_outs {
+        let .Some(st) = try_take_ready_d3d12_com(ext) else { return .None }
+        let dev_va = st.device_va
+        if dev_va == 0u64 {
+            put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+            return .None
+        }
+        if need_cl {
+            if alloc_aligned_rw_scratch(128u64) is .Some((sc, sc_len)) {
+                if win32_d3d12_com.iid_id3d12_command_allocator().write_guest(sc + 0u64)
+                    && win32_d3d12_com.device_create_command_allocator(mut st, dev_va, 0u32, sc + 0u64, sc + 16u64) == 0u32
+                {
+                    let a_va = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+                    if a_va != 0u64
+                        && win32_d3d12_com.iid_id3d12_graphics_command_list().write_guest(sc + 32u64)
+                        && win32_d3d12_com.device_create_command_list(mut st, dev_va, 0u32, 0u32, a_va, 0u64, sc + 32u64, sc + 48u64) == 0u32
+                    {
+                        let l_va = port_guest_mem.GuestMemSys.rd_u64(sc + 48u64)
+                        if l_va != 0u64 {
+                            let _ = win32_d3d12_com.cmdlist_close(mut st, l_va)
+                            alloc_va = a_va
+                            list_va = l_va
+                        } else {
+                            let _ = win32_d3d12_com.com_release(mut st, a_va)
+                        }
+                    } else if a_va != 0u64 {
+                        let _ = win32_d3d12_com.com_release(mut st, a_va)
+                    }
+                }
+                let _ = (try port_guest_mem.vm_free(sc, sc_len)).is_ok()
+            }
+        }
+        if alloc_va != 0u64 && list_va != 0u64 && out_vas.len() < want.to_u64() {
+            let desc = d3d12_resources.texture_2d_desc(
+                lin_fmt, w, h_px, 1u16, 1u16, 1u32,
+                d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | d3d12_types.RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            )
+            while out_vas.len() < want.to_u64() {
+                let rid_opt: Option<d3d12_resources.ResourceId> = match win32_d3d12_com.with_backend_mut(mut st.backend, { mut be =>
+                    (try be.dev.create_committed_resource(
+                        d3d12_resources.heap_props_default(),
+                        d3d12_resources.HEAP_FLAG_NONE,
+                        desc,
+                        d3d12_resources.STATE_COMMON,
+                        .None,
+                        "ngx-fg-out",
+                    )).ok()
+                }) {
+                    .Some(r) => r
+                    .None => .None
+                }
+                let .Some(rid) = rid_opt else { break }
+                let rva = st.wrap_external_resource(rid, d3d12_resources.STATE_COMMON)
+                if rva == 0u64 {
+                    let _ = win32_d3d12_com.with_backend_mut(mut st.backend, { mut be =>
+                        let _ = (try be.dev.destroy_resource(rid)).is_ok()
+                    })
+                    break
+                }
+                out_vas.push(rva)
+                out_rids.push(rid.to_raw())
+            }
+        }
+        put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+        let staged_v = std.sync.Mutex.new(Option<(Vec<u64>, Vec<u64>)>.Some((out_vas.clone(), out_rids.clone())))
+        with_ngx_host_ext(ext) { mut nh =>
+            if !nh.destroyed && si < nh.fg_present.slots.len() {
+                if (staged_v.with { mut s => std.mem.take(mut s) }) is .Some((ov, or)) {
+                    nh.fg_present.slots[si] = NgxFgRingSlot {
+                        alloc_va
+                        list_va
+                        output_vas: move ov
+                        output_rids: move or
+                    }
+                }
+            }
+        }
+        let _ = std.sync.Mutex.into_inner(move staged_v)
+    }
+    if alloc_va == 0u64 || list_va == 0u64 || out_vas.len() < want.to_u64() {
+        return .None
+    }
+    .Some((alloc_va, list_va, move out_vas, move out_rids))
+}
+
+/// Present `produced` auxiliary FG output resources on a layer-backed swapchain
+/// without advancing `sc.current_index`, returning `(is_headless, presented_count)`.
+priv fn ngx_present_aux_outputs_unlocked(
+    h: RunnerHandle,
+    ext: ExtHandle,
+    info: win32_dxgi.DxgiPresentInfo,
+    alloc_va: u64,
+    list_va: u64,
+    out_rids: [u64],
+    produced: u32,
+    min_dur: Option<f64>,
+) -> (bool, u32) needs { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, OutputSink } {
+    if produced == 0u32 || info.swapchain_id == 0u64 || info.queue_va == 0u64 || info.back_buffer_res_id == 0u64 {
+        return (true, 0u32)
+    }
+    let sc_id = d3d12_resources.SwapchainId.from_raw(info.swapchain_id)
+    let bb_rid = d3d12_resources.ResourceId.from_raw(info.back_buffer_res_id)
+    let .Some(st0) = try_take_ready_d3d12_com(ext) else { return (true, 0u32) }
+    let (is_headless, qid_opt, cl_id_opt, bb_fmt, bb_w, bb_h) = {
+        let qid = st0.queue_id(info.queue_va)
+        let cid = resolve_d3d12_cmdlist_id(st0, list_va)
+        match st0.backend.get_view(0) {
+            .Some(be) => match (try be.dev.get_swapchain(sc_id)) {
+                .Ok(sc) => {
+                    let (bf, bw, bh) = match (try be.dev.get_resource(bb_rid)) {
+                        .Ok(r) => (r.desc().format, r.desc().width.to_u32(), r.desc().height)
+                        .Err(_) => (info.format, info.width, info.height)
+                    }
+                    (sc.is_headless(), qid, cid, bf, bw, bh)
+                }
+                .Err(_) => (true, qid, cid, 0u32, 0u32, 0u32)
+            }
+            .None => (true, qid, cid, 0u32, 0u32, 0u32)
+        }
+    }
+    if is_headless {
+        put_ext_lazy_with(ext, move st0) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+        return (true, 0u32)
+    }
+    let (.Some(qid), .Some(cl_id)) = (qid_opt, cl_id_opt) else {
+        put_ext_lazy_with(ext, move st0) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+        return (false, 0u32)
+    }
+    // Wait for the FG eval submission to finish before reusing `alloc_va`/`list_va` for copies.
+    let _ = win32_d3d12_com.with_backend_mut(mut st0.backend, { mut be =>
+        let _ = (try be.cmd.queue_wait_idle(be.dev, qid)).is_ok()
+    })
+    let (saved_raw, saved_ok_dim) = with_ngx_host_ext(ext) { mut nh =>
+        let ok = nh.fg_present.saved_bb_rid != 0u64
+            && nh.fg_present.saved_bb_w == bb_w
+            && nh.fg_present.saved_bb_h == bb_h
+            && nh.fg_present.saved_bb_fmt == bb_fmt
+        (nh.fg_present.saved_bb_rid, ok)
+    }
+    let saved_rid_u64 = saved_raw
+    if !saved_ok_dim {
+        let desc = d3d12_resources.texture_2d_desc(bb_fmt, bb_w, bb_h, 1u16, 1u16, 1u32, 0u32)
+        let created = win32_d3d12_com.with_backend_mut(mut st0.backend, { mut be =>
+            if saved_raw != 0u64 {
+                let _ = (try be.dev.destroy_resource(d3d12_resources.ResourceId.from_raw(saved_raw))).is_ok()
+            }
+            (try be.dev.create_committed_resource(
+                d3d12_resources.heap_props_default(), d3d12_resources.HEAP_FLAG_NONE,
+                desc, d3d12_resources.STATE_COMMON, .None, "ngx-fg-saved-bb",
+            )).ok()
+        })
+        saved_rid_u64 = match created {
+            .Some(.Some(r)) => r.to_raw()
+            _ => 0u64
+        }
+        with_ngx_host_ext(ext) { mut nh =>
+            nh.fg_present.saved_bb_rid = saved_rid_u64
+            nh.fg_present.saved_bb_w = bb_w
+            nh.fg_present.saved_bb_h = bb_h
+            nh.fg_present.saved_bb_fmt = bb_fmt
+        }
+    }
+    if saved_rid_u64 == 0u64 {
+        put_ext_lazy_with(ext, move st0) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+        return (false, 0u32)
+    }
+    let saved_rid = d3d12_resources.ResourceId.from_raw(saved_rid_u64)
+    // Snapshot the real back buffer before presenting auxiliary frames.
+    let copied_ok = win32_d3d12_com.allocator_reset(mut st0, alloc_va) == 0u32
+        && win32_d3d12_com.cmdlist_reset(mut st0, list_va, alloc_va, 0u64) == 0u32
+        && match win32_d3d12_com.with_backend_mut(mut st0.backend, { mut be =>
+            (try be.cmd.copy_resource(be.dev, cl_id, saved_rid, bb_rid)).is_ok()
+                && (try be.cmd.close_command_list(be.dev, cl_id)).is_ok()
+                && (try be.cmd.execute_command_lists(mut be.dev, qid, [cl_id])).is_ok()
+                && (try be.cmd.queue_wait_idle(be.dev, qid)).is_ok()
+        }) {
+            .Some(ok) => ok
+            .None => false
+        }
+    put_ext_lazy_with(ext, move st0) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+    if !copied_ok {
+        return (false, 0u32)
+    }
+
+    let presented: u32 = 0u32
+    let limit = std.num.min(produced.to_u64(), out_rids.len())
+    for i in 0u64..limit {
+        let out_rid = d3d12_resources.ResourceId.from_raw(out_rids[i])
+        let .Some(st1) = try_take_ready_d3d12_com(ext) else { break }
+        let prep_opt: Option<d3d12_cmdlist.PreparedPresent> = {
+            let bl_ok = win32_d3d12_com.allocator_reset(mut st1, alloc_va) == 0u32
+                && win32_d3d12_com.cmdlist_reset(mut st1, list_va, alloc_va, 0u64) == 0u32
+                && match win32_d3d12_com.with_backend_mut(mut st1.backend, { mut be =>
+                    (try be.cmd.copy_resource(be.dev, cl_id, bb_rid, out_rid)).is_ok()
+                        && (try be.cmd.close_command_list(be.dev, cl_id)).is_ok()
+                        && (try be.cmd.execute_command_lists(mut be.dev, qid, [cl_id])).is_ok()
+                }) {
+                    .Some(ok) => ok
+                    .None => false
+                }
+            if bl_ok {
+                match win32_d3d12_com.with_backend_mut(mut st1.backend, { mut be =>
+                    (try be.cmd.prepare_present_blit(be.dev, qid, sc_id)).ok() ?? .None
+                }) {
+                    .Some(p) => move p
+                    .None => .None
+                }
+            } else {
+                .None
+            }
+        }
+        put_ext_lazy_with(ext, move st1) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+        let .Some(prep) = move prep_opt else { break }
+        let ad_opt = (try d3d12_cmdlist.acquire_prepared_drawable(prep)).ok() ?? .None
+        let .Some(ad) = ad_opt else {
+            prep.release()
+            break
+        }
+        let .Some(st2) = try_take_ready_d3d12_com(ext) else {
+            prep.release()
+            port_metal4.release(ad.texture.handle())
+            port_metal4.release(ad.drawable.handle())
+            break
+        }
+        let staged_p = std.sync.Mutex.new(Option<d3d12_cmdlist.PreparedPresent>.Some(move prep))
+        let fin_ok = match win32_d3d12_com.with_backend_mut(mut st2.backend, { mut be =>
+            if (staged_p.with { mut s => std.mem.take(mut s) }) is .Some(p) {
+                let ok = (try be.cmd.finish_present_blit(mut be.dev, move p, ad)).ok() ?? false
+                if ok {
+                    match min_dur {
+                        .Some(secs) if std.f64.is_finite(secs) && secs > 0.0 => ad.drawable.present_min_duration(secs)
+                        _ => ad.drawable.present()
+                    }
+                    // Release swapchain's pending reference without advancing `current_index`;
+                    // `finish_present_blit` retains `ad.drawable` until GPU completion.
+                    let _ = (try be.dev.swapchain_discard_pending_drawable(sc_id)).is_ok()
+                }
+                let _ = (try be.cmd.queue_wait_idle(be.dev, qid)).is_ok()
+                ok
+            } else {
+                false
+            }
+        }) {
+            .Some(ok) => ok
+            .None => false
+        }
+        if std.sync.Mutex.into_inner(move staged_p) is .Some(leftover) {
+            leftover.release()
+            port_metal4.release(ad.texture.handle())
+            port_metal4.release(ad.drawable.handle())
+        }
+        put_ext_lazy_with(ext, move st2) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+        if !fin_ok {
+            let log_e = with_ngx_host_ext(ext) { mut nh =>
+                let prev = nh.logged_aux_err
+                nh.logged_aux_err = true
+                !prev
+            }
+            if log_e && (meta_is_verbose(h) || meta_trace_gpu(h)) {
+                emit_stderr_line("warning: dlssg auxiliary present failed")
+            }
+            break
+        }
+        presented += 1u32
+    }
+
+    // Restore the original real back buffer prior to the real `Present`.
+    if try_take_ready_d3d12_com(ext) is .Some(st3) {
+        if win32_d3d12_com.allocator_reset(mut st3, alloc_va) == 0u32
+            && win32_d3d12_com.cmdlist_reset(mut st3, list_va, alloc_va, 0u64) == 0u32
+        {
+            let _ = win32_d3d12_com.with_backend_mut(mut st3.backend, { mut be =>
+                let _ = (try be.cmd.copy_resource(be.dev, cl_id, bb_rid, saved_rid)).is_ok()
+                let _ = (try be.cmd.close_command_list(be.dev, cl_id)).is_ok()
+                let _ = (try be.cmd.execute_command_lists(mut be.dev, qid, [cl_id])).is_ok()
+            })
+        }
+        put_ext_lazy_with(ext, move st3) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+    }
+    (false, presented)
+}
+
+/// Evaluate a queued MFG job (`1..=3` interpolated frames) unlocked before
+/// `IDXGISwapChain::Present` / `Present1`, returning the optional per-present
+/// `min_duration_override` in seconds (`.None` when inactive).
+priv fn ngx_run_before_present_unlocked(
+    h: RunnerHandle,
+    ext: ExtHandle,
+    info: win32_dxgi.DxgiPresentInfo,
+    bb_va: u64,
+) -> Option<f64> needs { RunnerHostServices, RunnerBaseLayers } {
+    let flags = ext_ngx_present_flags(ext)
+    if flags == 0u32 {
+        return .None
+    }
+    let job_opt = ngx_pop_pending_fg_job(ext)
+    if job_opt.is_none() && (flags & NGX_PRESENT_BIT_SL_ACTIVE) != 0u32 {
+        let gv_opt = match std.sync.Shared.with(ext.inner, { ex_h => take_lazy(ex_h.gpu_vendor) }) {
+            .Ready(s) => Option<win32_gpu_vendor.GpuVendorState>.Some(move s)
+            .Init => Option<win32_gpu_vendor.GpuVendorState>.Some(win32_gpu_vendor.GpuVendorState.new())
+            .Busy => Option<win32_gpu_vendor.GpuVendorState>.None
+        }
+        if move gv_opt is .Some(st) {
+            let j = provide {
+                RunnerUpscalerBackendHook(share_runner_handle(h), share_ext_handle(ext)),
+                RunnerNgxDllHostHook(share_runner_handle(h), share_ext_handle(ext)),
+            } {
+                st.sl_take_present_dlssg_job(
+                    bb_va, info.width, info.height, info.format, info.swapchain_id, info.sole_swapchain,
+                )
+            }
+            let active = st.sl_has_active_dlssg()
+            put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.gpu_vendor, sg_h) }
+            job_opt = move j
+            if !active {
+                ngx_set_sl_active_flag(ext, false)
+            }
+        }
+    }
+    let .Some(job) = move job_opt else {
+        return .None
+    }
+    let now_ns = std.sys.Clock.now()
+    let ema_s = with_ngx_host_ext(ext) { mut nh =>
+        let prev = nh.fg_present.last_present_done_ns
+        if prev != 0u64 && now_ns > prev {
+            let dt_raw = (now_ns - prev).to_f64() / 1.0e9
+            let dt = if dt_raw < (1.0 / 240.0) { 1.0 / 240.0 } else if dt_raw > 0.1 { 0.1 } else { dt_raw }
+            nh.fg_present.ema_render_s = if nh.fg_present.ema_render_s == 0.0 {
+                dt
+            } else {
+                nh.fg_present.ema_render_s * 0.8 + dt * 0.2
+            }
+        }
+        nh.fg_present.ema_render_s
+    }
+    let want = std.num.clamp(job.num_frames_to_generate, 1u32, NGX_FG_MAX_OUT)
+    let w = if info.width > 0u32 { info.width } else { job.dll_inputs.width }
+    let h_px = if info.height > 0u32 { info.height } else { job.dll_inputs.height }
+    let fmt = if info.format > 0u32 { info.format } else { job.dll_inputs.backbuffer_format }
+    let pacing_on = ngx_pacing_enabled(ext)
+    let target_fps = std.f32.from_bits(job.target_frame_rate_bits)
+    let hint_secs = std.f64.from_bits(job.min_duration_hint_bits)
+
+    let .Some((alloc_va, list_va, out_vas, out_rids)) = ngx_ensure_fg_ring_slot(h, ext, info.queue_va, w, h_px, fmt, want) else {
+        let _ = ngx_with_gpu_vendor(ext, { mut st => st.sl_record_dlssg_presented(job.vp_id, 1u32) })
+        return .None
+    }
+    let reset_ok = if try_take_ready_d3d12_com(ext) is .Some(st) {
+        if info.queue_va != 0u64 {
+            if st.queue_id(info.queue_va) is .Some(qid) {
+                let _ = win32_d3d12_com.with_backend_mut(mut st.backend, { mut be =>
+                    let _ = (try be.cmd.queue_wait_idle(be.dev, qid)).is_ok()
+                })
+            }
+        }
+        let ok = win32_d3d12_com.allocator_reset(mut st, alloc_va) == 0u32
+            && win32_d3d12_com.cmdlist_reset(mut st, list_va, alloc_va, 0u64) == 0u32
+        put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+        ok
+    } else {
+        false
+    }
+    if !reset_ok {
+        return .None
+    }
+
+    let dll_failed = false
+    let produced: u32 = if job.use_real_dll {
+        let inp = job.dll_inputs.clone()
+        if inp.backbuffer_va == 0u64 { inp.backbuffer_va = bb_va }
+        if inp.width == 0u32 { inp.width = w }
+        if inp.height == 0u32 { inp.height = h_px }
+        if inp.backbuffer_format == 0u32 { inp.backbuffer_format = fmt }
+        match ngx_evaluate_streamline_fg_unlocked(h, ext, list_va, inp, out_vas.view_of()[0u64..want.to_u64()]) {
+            .Ok(n) => n
+            .Err(e) => {
+                dll_failed = true
+                let log_e = with_ngx_host_ext(ext) { mut nh =>
+                    let prev = nh.logged_fg_err
+                    nh.logged_fg_err = true
+                    !prev
+                }
+                if log_e && (meta_is_verbose(h) || meta_trace_gpu(h)) {
+                    emit_stderr_line("warning: $e (skipping real DLSS-G frame)")
+                }
+                0u32
+            }
+        }
+    } else if job.mfx_desc is .Some(desc_in) {
+        let desc = desc_in.clone()
+        desc.cmd_list_va = list_va
+        desc.output_va = out_vas[0]
+        let (mfx_h, mfx_w, mfx_h_px, mfx_fmt) = with_ngx_host_ext(ext) { mut nh =>
+            (nh.fg_present.mfx_handle, nh.fg_present.mfx_w, nh.fg_present.mfx_h, nh.fg_present.mfx_fmt)
+        }
+        provide { RunnerUpscalerBackendHook(share_runner_handle(h), share_ext_handle(ext)) } {
+            let uh = mfx_h
+            if uh == 0u64 || mfx_w != w || mfx_h_px != h_px || mfx_fmt != fmt {
+                if uh != 0u64 {
+                    win32_gpu_vendor.UpscalerBackendHook.destroy(uh)
+                }
+                let cdesc = win32_gpu_vendor.UpscalerCreateDesc {
+                    input_width: if desc.render_width > 0u32 { desc.render_width } else { w }
+                    input_height: if desc.render_height > 0u32 { desc.render_height } else { h_px }
+                    output_width: w
+                    output_height: h_px
+                    color_format: win32_gpu_vendor.UpscalerBackendHook.resource_dxgi_format(desc.color_va)
+                    depth_format: win32_gpu_vendor.UpscalerBackendHook.resource_dxgi_format(desc.depth_va)
+                    motion_format: win32_gpu_vendor.UpscalerBackendHook.resource_dxgi_format(desc.motion_va)
+                    output_format: ngx_uav_linear_dxgi_format(fmt)
+                    ui_format: win32_gpu_vendor.UpscalerBackendHook.resource_dxgi_format(desc.ui_color_va)
+                    flags: (if desc.depth_reversed { win32_gpu_vendor.UPSCALER_FLAG_DEPTH_REVERSED } else { 0u32 })
+                        | (if desc.prev_color_va == 0u64 { win32_gpu_vendor.UPSCALER_FLAG_INTERNAL_HISTORY } else { 0u32 })
+                    ..win32_gpu_vendor.UpscalerCreateDesc.default()
+                }
+                uh = match win32_gpu_vendor.UpscalerBackendHook.create_frame_interp(cdesc) {
+                    .Ok(nh_id) => nh_id
+                    .Err(_) => 0u64
+                }
+                with_ngx_host_ext(ext) { mut nh =>
+                    nh.fg_present.mfx_handle = uh
+                    nh.fg_present.mfx_w = w
+                    nh.fg_present.mfx_h = h_px
+                    nh.fg_present.mfx_fmt = fmt
+                }
+            }
+            if uh != 0u64 && win32_gpu_vendor.UpscalerBackendHook.evaluate(uh, desc) == win32_abi_core.S_OK {
+                1u32
+            } else {
+                0u32
+            }
+        }
+    } else {
+        0u32
+    }
+
+    let close_ok = false
+    if try_take_ready_d3d12_com(ext) is .Some(st) {
+        close_ok = win32_d3d12_com.cmdlist_close(mut st, list_va) == 0u32
+        if close_ok && (produced > 0u32 || (job.use_real_dll && !dll_failed)) && info.queue_va != 0u64 {
+            if alloc_aligned_rw_scratch(16u64) is .Some((sc, sc_len)) {
+                port_guest_mem.GuestMemSys.wr_u64(sc, list_va)
+                win32_d3d12_com.queue_execute_command_lists(mut st, info.queue_va, 1u32, sc)
+                let _ = (try port_guest_mem.vm_free(sc, sc_len)).is_ok()
+            }
+        }
+        put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+    }
+    if !close_ok {
+        produced = 0u32
+    }
+    if produced == 0u32 {
+        let _ = ngx_with_gpu_vendor(ext, { mut st => st.sl_record_dlssg_presented(job.vp_id, 1u32) })
+        return .None
+    }
+    let min_dur = compute_dlssg_pacing_min_duration(
+        info.sync_interval, info.refresh_hz, ema_s, produced, 0u32, target_fps, hint_secs, pacing_on,
+    )
+    let (is_headless, presented) = ngx_present_aux_outputs_unlocked(
+        h, ext, info, alloc_va, list_va, out_rids.view_of(), produced, min_dur,
+    )
+    let total_pres = if is_headless { produced } else { presented }
+    with_ngx_host_ext(ext) { mut nh => nh.fg_present.total_generated += total_pres.to_u64() }
+    let _ = ngx_with_gpu_vendor(ext, { mut st => st.sl_record_dlssg_presented(job.vp_id, total_pres + 1u32) })
+    if !is_headless && presented == 0u32 {
+        return .None
+    }
+    if job.log_first {
+        let first_log = with_ngx_host_ext(ext) { mut nh =>
+            let prev = nh.fg_present.logged_first
+            nh.fg_present.logged_first = true
+            !prev
+        }
+        if first_log && (meta_is_verbose(h) || meta_trace_gpu(h)) {
+            let be_lbl = if job.use_real_dll { "nvngx_dlssg.dll" } else { "metalfx" }
+            emit_stderr_line("[ngx] dlssg present hook active: vp=${job.vp_id} backend=$be_lbl ${w}x${h_px} fmt=$fmt produced=$produced (${produced + 1u32}x)")
+        }
+    }
+    compute_dlssg_pacing_min_duration(
+        info.sync_interval, info.refresh_hz, ema_s, produced, presented, target_fps, hint_secs, pacing_on,
+    )
+}
+
+/// Live `win32_dxgi.DxgiPresentExtHook`.
+/// - When constructed from `dispatch_ext_dxgi`, receives `precomputed` computed
+///   while `dxgi`/`d3d12` were released (zero lock-order inversion).
+/// - When `ngx_present_pending == 0` (non-DLSSG games), returns `.None` via a
+///   single wait-free atomic load.
+/// - When invoked standalone with `precomputed = .None` while `dxgi`/`d3d12`
+///   are not checked out, evaluates the queued MFG job directly.
+priv layer RunnerDxgiPresentExtHook(
+    move h: RunnerHandle,
+    move ext: ExtHandle,
+    precomputed: Option<Option<f64>>,
+): win32_dxgi.DxgiPresentExtHook needs { RunnerHostServices, RunnerBaseLayers } {
+    defer close_ext_handle(move ext)
+    defer close_runner_handle(move h)
+
+    fn before_present(info: win32_dxgi.DxgiPresentInfo) -> Option<f64> {
+        if precomputed is .Some(opt) {
+            return opt
+        }
+        if !has_ext_ngx_present_pending(ext) {
+            return .None
+        }
+        if info.sync_interval > d3d12_resources.SWAPCHAIN_MAX_SYNC_INTERVAL
+            || (info.flags & d3d12_resources.DXGI_PRESENT_TEST) != 0u32
+        {
+            return .None
+        }
+        ngx_run_before_present_unlocked(h, ext, info, 0u64)
+    }
+}

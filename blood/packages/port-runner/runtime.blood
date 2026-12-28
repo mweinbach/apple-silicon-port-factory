@@ -1298,6 +1298,9 @@ priv struct SharedMeta {
     next_mountmgr_id: u64 = 1u64
     sync_io_waiters: Map<u32, u64> = Map.new()
     sync_io_cancelled: Set<u32> = Set.new()
+    ngx_host_modules: Set<u64> = Set.new()
+    ngx_host_module_paths: Map<str, u64> = Map.new()
+    next_ngx_host_mod_seq: u64 = 1u64
 }
 
 priv struct RunnerFastThunkCfg {
@@ -5686,12 +5689,27 @@ priv layer RunnerEventSignaler(
     }
 }
 
+priv fn is_ngx_host_module(h: RunnerHandle, base: u64) -> bool {
+    if base == 0u64 { return false }
+    with_meta(h) { mut m => m.ngx_host_modules.contains(base) }
+}
+
 priv layer RunnerModuleInfoHooks(
     move h: RunnerHandle,
-): win32_kernel32.ModuleInfoHooks {
+): win32_kernel32.ModuleInfoHooks needs { port_guest_mem.GuestMemSys } {
     defer close_runner_handle(move h)
 
     fn get_module_file_name(module_handle: u64) -> Option<str> {
+        if module_handle == win32_gpu_vendor.NGX_CORE_SYNTH_HMODULE {
+            return if runner_in_ngx_host_call(h) {
+                .Some("C:\\Windows\\System32\\_nvngx.dll")
+            } else {
+                .None
+            }
+        }
+        if module_handle != 0u64 && is_ngx_host_module(h, module_handle) && !runner_in_ngx_host_call(h) {
+            return .None
+        }
         with_mapper(h) { mut slot =>
             if slot is .Some(m) {
                 if module_handle == 0u64 {
@@ -5709,7 +5727,7 @@ priv layer RunnerModuleInfoHooks(
     }
 
     fn module_from_address(addr: u64) -> Option<u64> {
-        with_mapper(h) { mut slot =>
+        let base_opt: Option<u64> = with_mapper(h) { mut slot =>
             if slot is .Some(m) {
                 if m.module_at(addr) is .Some(lm) {
                     return .Some(lm.base)
@@ -5717,9 +5735,25 @@ priv layer RunnerModuleInfoHooks(
             }
             .None
         }
+        if base_opt is .Some(base) {
+            if is_ngx_host_module(h, base) && !runner_in_ngx_host_call(h) {
+                return .None
+            }
+            return .Some(base)
+        }
+        if addr == x86_exec.DEFAULT_RETURN_SENTINEL && runner_in_ngx_host_call(h) {
+            return .Some(win32_gpu_vendor.NGX_CORE_SYNTH_HMODULE)
+        }
+        .None
     }
 
     fn add_ref(module_handle: u64) -> bool {
+        if module_handle == win32_gpu_vendor.NGX_CORE_SYNTH_HMODULE {
+            return runner_in_ngx_host_call(h)
+        }
+        if is_ngx_host_module(h, module_handle) && !runner_in_ngx_host_call(h) {
+            return false
+        }
         with_mapper(h) { mut slot =>
             let .Some(m) = std.mem.take(mut slot) else { return false }
             let found = for i in 0u64..m.state.modules.len() {
@@ -6036,6 +6070,16 @@ priv fn run_pending_init_entries(
     h: RunnerHandle,
     mut cpu: x86_cpu.Cpu,
 ) -> Option<PendingStop> needs { RunnerHostServices, RunnerBaseLayers } {
+    let empty_ext: Vec<ExtHandle> = Vec.new_linear()
+    defer close_ext_handle_vec(move empty_ext)
+    run_pending_init_entries_ext(h, empty_ext, mut cpu)
+}
+
+priv fn run_pending_init_entries_ext(
+    h: RunnerHandle,
+    ext_v: Vec<ExtHandle>,
+    mut cpu: x86_cpu.Cpu,
+) -> Option<PendingStop> needs { RunnerHostServices, RunnerBaseLayers } {
     let entries: Vec<port_mapper.InitEntry> = []
     with_mapper(h) { mut slot =>
         if slot is .Some(m) {
@@ -6072,7 +6116,7 @@ priv fn run_pending_init_entries(
             emit_stderr_line("init_entry: ${symbolize_addr(h, ent.entry_va)} base=${win32_abi_core.format_hex_u64(ent.base)}")
         }
         let args = x86_exec.GuestArgs.regs(ent.base, ent.reason.to_u64(), 0u64, 0u64)
-        let stop = run_guest_call(h, mut cpu, ent.entry_va, move args)
+        let stop = run_guest_call_ext(h, ext_v, mut cpu, ent.entry_va, move args)
         match stop {
             .Returned { rax } => {
                 if ent.kind is .DllMain && ent.reason == x86_exec.DLL_PROCESS_ATTACH && rax == 0u64 {
@@ -6249,6 +6293,190 @@ priv fn map_guest_dll_with_static_hint(
         slot = .Some(move m)
         out
     }
+}
+
+priv fn map_host_dll_bypass_builtin_inner(
+    h: RunnerHandle,
+    internal_name: str,
+    win_full: str,
+    data: [u8],
+    dirs: [str],
+) -> Result<(u64, u32), str> needs { RunnerHostServices, std.sys.Fs } {
+    with_mapper(h) { mut slot =>
+        let .Some(m) = std.mem.take(mut slot) else { return .Err("mapper unavailable") }
+        let prev_sm = m.config.strict_missing_modules
+        m.config.strict_missing_modules = true
+        let out = try {
+            let idx = m.load_dll(internal_name, win_full, data) { dep =>
+                if has_path_sep_or_colon(dep) { .None } else { read_guest_dll_bytes(dirs, dep) }
+            }?
+            let lm = m.modules()[idx]
+            .Ok((lm.base, lm.size_of_image))
+        } catch {
+            e => .Err(e.to_string())
+        }
+        m.config.strict_missing_modules = prev_sm
+        slot = .Some(move m)
+        out
+    }
+}
+
+/// Host-initiated PE32+ DLL loader bypassing `dll_map` builtin redirection
+/// strictly for this load (matching Rust `LoaderOps::load_host_library`).
+/// Refuses symlinks and non-regular files, deduplicates by canonical path,
+/// uses an internal mapper key so the builtin entry stays intact, hides the
+/// module from `RunnerModuleInfoHooks` outside `runner_in_ngx_host_call(h)`,
+/// and runs `DllMain(DLL_PROCESS_ATTACH)` via `run_pending_init_entries_ext`
+/// inside `with_ngx_host_call`.
+priv fn load_host_library_bypass_builtin(
+    h: RunnerHandle,
+    ext: ExtHandle,
+    host_path: str,
+) -> Result<u64, str> needs { RunnerHostServices, RunnerBaseLayers } {
+    if host_path.is_empty() || str_contains_nul(host_path) {
+        return .Err("invalid host DLL path")
+    }
+    let .Ok(lst) = (try std.sys.Fs.lstat(host_path)) else {
+        return .Err("host DLL not found")
+    }
+    if lst.kind != .File {
+        return .Err("host DLL is not a regular file")
+    }
+    let .Some(data) = read_regular_dll_bounded(host_path) else {
+        return .Err("failed to read regular host DLL")
+    }
+    let canon = (try std.sys.Fs.resolve(host_path)).ok() ?? host_path.clone()
+    let existing_opt: Option<u64> = with_meta(h) { mut m => m.ngx_host_module_paths.lookup(canon) }
+    if existing_opt is .Some(base) && base != 0u64 {
+        let still_live = with_mapper(h) { mut slot =>
+            let .Some(m) = std.mem.take(mut slot) else { return false }
+            let ok = for i in 0u64..m.state.modules.len() {
+                if m.state.modules[i].base == base {
+                    bump_module_ref_count(mut m.state.modules[i])
+                    break true
+                }
+            } else {
+                false
+            }
+            slot = .Some(move m)
+            ok
+        }
+        if still_live {
+            return .Ok(base)
+        }
+    }
+    let leaf = path_basename(host_path)
+    if !is_safe_dll_basename(leaf) {
+        return .Err("unsafe host DLL basename")
+    }
+    let norm = pe_image.normalize_dll_name(leaf)
+    let (win_dir, search_dirs, verbose, trace_gpu, seq) = with_meta(h) { mut m =>
+        let s = m.next_ngx_host_mod_seq
+        m.next_ngx_host_mod_seq += 1u64
+        (m.win_dir.clone(), m.search_dirs.clone(), m.verbose, m.trace_gpu, s)
+    }
+    let win_full_opt: Option<str> = with_nt_slot(h) { mut slot =>
+        if slot is .Some(nt) {
+            nt.vfs.host_to_win(canon)
+        } else {
+            .None
+        }
+    }
+    let win_full = win_full_opt ?? join_win_dir_file(win_dir, leaf)
+    let dirs: Vec<str> = []
+    let parent_dir = path_dirname(canon)
+    if !parent_dir.is_empty() && !str_contains_nul(parent_dir) {
+        dirs.push(move parent_dir)
+    }
+    for i in 0u64..search_dirs.len() {
+        let d = search_dirs[i]
+        if !dirs.contains(d) { dirs.push(d.clone()) }
+    }
+    let prev_mod_count: u64 = with_mapper(h) { mut slot =>
+        if slot is .Some(m) { m.modules().len() } else { 0u64 }
+    }
+    let internal_name = "__ngx_host__${seq}_${norm}"
+    let (base, _sz) = map_host_dll_bypass_builtin_inner(h, internal_name, win_full, data.view_of(), dirs.view_of())?
+    with_meta(h) { mut m =>
+        let _ = m.ngx_host_modules.insert(base)
+        m.ngx_host_module_paths.insert(canon.clone(), base)
+        m.loaded_dll_host_paths.insert(base, canon.clone())
+    }
+    sync_mapper_artifacts(h)
+    load_aot_for_runner_modules(h, prev_mod_count, verbose || trace_gpu, false)
+    attach_tls_to_all_live_threads(h)
+
+    // Run `DllMain(DLL_PROCESS_ATTACH)` inside `with_ngx_host_call` using `ext_v`.
+    let tf = get_thread_frame(h)
+    let depth = with_meta(h) { mut m => m.callback_depth }
+    if depth >= MAX_CALLBACK_DEPTH {
+        return .Err("DllMain callback depth exceeded")
+    }
+    let base_rsp = if tf.active_rsp != 0u64 { tf.active_rsp } else { tf.stack_base }
+    let .Some(cb_rsp) = callback_entry_rsp(base_rsp, tf.stack_limit, tf.stack_base) else {
+        return .Err("DllMain RSP outside guest stack bounds")
+    }
+    with_meta(h) { mut m => m.callback_depth += 1u64 }
+    defer {
+        with_meta(h) { mut m =>
+            if m.callback_depth > 0u64 { m.callback_depth -= 1u64 }
+        }
+    }
+    let prev_active = tf.active_rsp
+    set_thread_active_rsp(h, cb_rsp)
+    defer set_thread_active_rsp(h, prev_active)
+
+    let k = runner_ngx_host_call_enter(h)
+    ngx_sync_uav_track(h, ext)
+    defer {
+        runner_ngx_host_call_leave(h, k)
+        ngx_sync_uav_track(h, ext)
+    }
+    let cb_cpu = x86_cpu.Cpu.new()
+    cb_cpu.write_gpr(.RSP, cb_rsp)
+    cb_cpu.jx.teb = tf.teb_va
+    let ext_v = single_ext_handle_vec(ext)
+    defer close_ext_handle_vec(move ext_v)
+    if run_pending_init_entries_ext(h, ext_v, mut cb_cpu) is .Some(ps) {
+        return .Err("DllMain failed: ${std.text.show(ps)}")
+    }
+    log_verbose(verbose || trace_gpu, "load_host_library_bypass_builtin($leaf) -> ${win32_abi_core.format_hex_u64(base)}")
+    .Ok(base)
+}
+
+priv fn ngx_resolve_host_export(
+    h: RunnerHandle,
+    hmod: u64,
+    name: str,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if hmod == 0u64 || name.is_empty() { return 0u64 }
+    let (found, changed): (u64, bool) = with_mapper(h) { mut slot =>
+        let .Some(m) = std.mem.take(mut slot) else { return (0u64, false) }
+        let before_t = m.thunk_table().len()
+        let before_m = m.modules().len()
+        let before_u = m.unresolved_imports().len()
+        let r = (try m.resolve_export(hmod, .Name(name.clone()))).ok() ?? .None
+        let ch = m.thunk_table().len() != before_t
+            || m.modules().len() != before_m
+            || m.unresolved_imports().len() != before_u
+        slot = .Some(move m)
+        (r ?? 0u64, ch)
+    }
+    if changed {
+        sync_mapper_artifacts(h)
+    }
+    found
+}
+
+priv fn ngx_register_info_callback_hook(h: RunnerHandle) {
+    let (hooks_len, k32_len, crt_len, d12_len, fast_len) = with_meta(h) { mut m =>
+        if !m.hook_vas.contains(NGX_INFO_CALLBACK_VA) {
+            m.hook_vas.push(NGX_INFO_CALLBACK_VA)
+            m.hook_dirty = true
+        }
+        (m.hook_vas.len(), m.leaf_k32_thunks.len(), m.leaf_crt_thunks.len(), m.d3d12_thunks.len(), m.fast_thunk_entries.len())
+    }
+    publish_synced_thunk_atomics(h, hooks_len, k32_len, crt_len, d12_len, fast_len, true, true)
 }
 
 priv layer RunnerLoaderHooks(
@@ -11433,6 +11661,9 @@ priv fn dispatch_host_call(
     let target = match resolve_dispatch_va(resolved_va) {
         .Some(t) => t
         .None => {
+            if resolved_va == NGX_INFO_CALLBACK_VA {
+                return dispatch_ngx_info_callback(h, rcx, rdx)
+            }
             if resolve_slab_meta_thunk_va(h, resolved_va) is .Some(mt) {
                 mt
             } else {
@@ -16843,7 +17074,8 @@ priv fn run_config_inner(
         limits,
         move spawn_tx,
     )
-    let ext_handle = new_ext_handle()
+    let ext_handle = new_ext_handle_with_dlss(env.dlss)
+    set_ext_ngx_paths(ext_handle, exe_dir, game_dir, env.game_dir ?? "")
     defer {
         emit_gpu_and_call_summary(handle, ext_handle)
         mark_destroying(handle)

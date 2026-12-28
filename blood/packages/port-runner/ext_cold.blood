@@ -49,6 +49,9 @@ priv struct ExtColdStates {
     upscalers: std.sync.Mutex<UpscalerTable>
     dlss_cubin: std.sync.Mutex<DlssCubinState>
     dlss_cubin_has_retired: std.sync.Atomic<u32>
+    ngx_host: std.sync.Mutex<NgxHostState>
+    ngx_present_pending: std.sync.Atomic<u32>
+    ngx_present_epoch: std.sync.Atomic<u32>
     stage_cache: std.sync.Shared<std.sync.Mutex<d3d12_pipeline.StageCache>>
     d3dx_vfs_gen: std.sync.Atomic<u64>
     gpu_vendor_vfs_gen: std.sync.Atomic<u64>
@@ -97,6 +100,9 @@ priv fn new_ext_cold_states() -> ExtColdStates needs { port_guest_mem.GuestMemSy
         upscalers: std.sync.Mutex.new(new_upscaler_table())
         dlss_cubin: std.sync.Mutex.new(new_dlss_cubin_state())
         dlss_cubin_has_retired: std.sync.Atomic.new(0u32)
+        ngx_host: std.sync.Mutex.new(new_ngx_host_state())
+        ngx_present_pending: std.sync.Atomic.new(0u32)
+        ngx_present_epoch: std.sync.Atomic.new(0u32)
         stage_cache: std.sync.Shared.new_mutex(d3d12_pipeline.StageCache.new())
         d3dx_vfs_gen: std.sync.Atomic.new(0u64)
         gpu_vendor_vfs_gen: std.sync.Atomic.new(0u64)
@@ -112,11 +118,13 @@ priv fn close_ext_cold_states(move c: ExtColdStates) {
         msi, bcrypt, crypt32, crypt_extra, cabinet, net, wldap32, steam, eos, pspc,
         dbghelp, setupapi, system_misc, d2d, mf, d3dcompiler, bink2, d3dx,
         gpu_vendor, gdiplus, media_extra, input, dsound, dxgi, d3d12, d3d11,
-        d3d10, vulkan, d3d9, opengl32, upscalers, dlss_cubin, dlss_cubin_has_retired: _, stage_cache,
+        d3d10, vulkan, d3d9, opengl32, upscalers, dlss_cubin, dlss_cubin_has_retired: _,
+        ngx_host, ngx_present_pending: _, ngx_present_epoch: _, stage_cache,
         d3dx_vfs_gen: _, gpu_vendor_vfs_gen: _, d3dcompiler_vfs_gen: _,
         d11_initialized: _, d10_initialized: _, d3d12_trace_enabled: _,
     } = c
     std.sync.Shared.release_mutex(move stage_cache)
+    let _ = std.sync.Mutex.into_inner(move ngx_host)
     let _ = std.sync.Mutex.into_inner(move dlss_cubin)
     let _ = std.sync.Mutex.into_inner(move upscalers)
     close_lazy_cell(move opengl32)
@@ -197,6 +205,30 @@ priv fn with_dlss_cubin_ext<R: ?Discard>(ext: ExtHandle, f: |mut DlssCubinState|
     std.sync.Shared.with(ext.inner) { ex => ex.dlss_cubin.with(f) }
 }
 
+priv fn with_ngx_host_ext<R: ?Discard>(ext: ExtHandle, f: |mut NgxHostState| -> R from { f }) -> R {
+    std.sync.Shared.with(ext.inner) { ex => ex.ngx_host.with(f) }
+}
+
+priv fn has_ext_ngx_present_pending(ext: ExtHandle) -> bool {
+    std.sync.Shared.with(ext.inner) { ex => ex.ngx_present_pending.load(.Acquire) != 0u32 }
+}
+
+priv fn ext_ngx_present_flags(ext: ExtHandle) -> u32 {
+    std.sync.Shared.with(ext.inner) { ex => ex.ngx_present_pending.load(.Acquire) }
+}
+
+priv fn store_ext_ngx_present_flags(ext: ExtHandle, flags: u32) {
+    std.sync.Shared.with(ext.inner) { ex => ex.ngx_present_pending.store(flags, .Release) }
+}
+
+priv fn ext_ngx_present_epoch(ext: ExtHandle) -> u32 {
+    std.sync.Shared.with(ext.inner) { ex => ex.ngx_present_epoch.load(.Acquire) }
+}
+
+priv fn bump_ext_ngx_present_epoch(ext: ExtHandle) {
+    std.sync.Shared.with(ext.inner) { ex => let _ = ex.ngx_present_epoch.fetch_add(1u32, .Release) }
+}
+
 priv fn mark_ext_dlss_cubin_retired(ext: ExtHandle) {
     std.sync.Shared.with(ext.inner) { ex => ex.dlss_cubin_has_retired.store(1u32, .Release) }
 }
@@ -220,6 +252,7 @@ priv fn set_ext_dlss_cfg(ext: ExtHandle, cfg: DlssEnvConfig) {
         }
     }
     let _ = std.sync.Mutex.into_inner(move staged)
+    ngx_host_on_dlss_cfg_changed(ext)
 }
 
 /// Construct a fresh `ExtHandle` pre-populated with `cfg`.
@@ -332,6 +365,13 @@ priv fn destroy_ext_cold_inner(
     } else if take_lazy_opt(e.d3d11) is .Some(st) {
         st.destroy()
     }
+        e.ngx_present_pending.store(0u32, .Release)
+        let ngx_td = e.ngx_host.with { mut nh => drain_ngx_host_for_teardown(mut nh) }
+        for i in 0u64..ngx_td.vm_pages.len() {
+            let pg = ngx_td.vm_pages[i]
+            let _ = (try port_guest_mem.vm_free(pg.0, pg.1)).is_ok()
+        }
+        let ngx_has_gpu = ngx_td.mfx_handle != 0u64 || !ngx_td.d3d12_res_ids.is_empty()
         let has_upscalers = e.upscalers.with { mut u => u.scalers.len() > 0u64 || !u.retired_scalers.is_empty() }
         let has_dlss_cubin = e.dlss_cubin.with { mut dc => dlss_cubin_needs_device_destroy(dc) }
         let dxgi_opt = take_lazy_opt(e.dxgi)
@@ -339,7 +379,22 @@ priv fn destroy_ext_cold_inner(
         match move dxgi_opt {
             .Some(dxgi_st) => match move d3d12_opt {
                 .Some(d3d12_st) => {
+                    for i in 0u64..ngx_td.d3d12_com_vas.len() {
+                        let _ = win32_d3d12_com.com_release(mut d3d12_st, ngx_td.d3d12_com_vas[i])
+                    }
+                    ngx_td.d3d12_com_vas.clear()
                     if (try d3d12_st.backend.pop()).ok() is .Some(be) {
+                        if ngx_has_gpu {
+                            if ngx_td.mfx_handle != 0u64 {
+                                e.upscalers.with { mut u => destroy_upscaler_handle_in_table(mut u, mut be.dev, ngx_td.mfx_handle) }
+                                ngx_td.mfx_handle = 0u64
+                            }
+                            for i in 0u64..ngx_td.d3d12_res_ids.len() {
+                                let _ = (try be.dev.destroy_resource(d3d12_resources.ResourceId.from_raw(ngx_td.d3d12_res_ids[i]))).is_ok()
+                            }
+                            ngx_td.d3d12_res_ids.clear()
+                            ngx_has_gpu = false
+                        }
                         if has_upscalers {
                             e.upscalers.with { mut u => destroy_upscaler_table(mut u, mut be.dev) }
                             has_upscalers = false
@@ -359,8 +414,23 @@ priv fn destroy_ext_cold_inner(
                 .None => dxgi_st.destroy()
             }
             .None => if move d3d12_opt is .Some(d3d12_st) {
-                if has_upscalers || has_dlss_cubin {
+                for i in 0u64..ngx_td.d3d12_com_vas.len() {
+                    let _ = win32_d3d12_com.com_release(mut d3d12_st, ngx_td.d3d12_com_vas[i])
+                }
+                ngx_td.d3d12_com_vas.clear()
+                if has_upscalers || has_dlss_cubin || ngx_has_gpu {
                     if (try d3d12_st.backend.pop()).ok() is .Some(be) {
+                        if ngx_has_gpu {
+                            if ngx_td.mfx_handle != 0u64 {
+                                e.upscalers.with { mut u => destroy_upscaler_handle_in_table(mut u, mut be.dev, ngx_td.mfx_handle) }
+                                ngx_td.mfx_handle = 0u64
+                            }
+                            for i in 0u64..ngx_td.d3d12_res_ids.len() {
+                                let _ = (try be.dev.destroy_resource(d3d12_resources.ResourceId.from_raw(ngx_td.d3d12_res_ids[i]))).is_ok()
+                            }
+                            ngx_td.d3d12_res_ids.clear()
+                            ngx_has_gpu = false
+                        }
                         if has_upscalers {
                             e.upscalers.with { mut u => destroy_upscaler_table(mut u, mut be.dev) }
                             has_upscalers = false
@@ -376,8 +446,16 @@ priv fn destroy_ext_cold_inner(
                 d3d12_st.destroy()
             }
         }
-        if has_upscalers || has_dlss_cubin {
+        if has_upscalers || has_dlss_cubin || ngx_has_gpu {
             if (try d3d12_resources.D3d12Device.open_shared()) is .Ok(dev) {
+                if ngx_has_gpu {
+                    if ngx_td.mfx_handle != 0u64 {
+                        e.upscalers.with { mut u => destroy_upscaler_handle_in_table(mut u, mut dev, ngx_td.mfx_handle) }
+                    }
+                    for i in 0u64..ngx_td.d3d12_res_ids.len() {
+                        let _ = (try dev.destroy_resource(d3d12_resources.ResourceId.from_raw(ngx_td.d3d12_res_ids[i]))).is_ok()
+                    }
+                }
                 if has_upscalers {
                     e.upscalers.with { mut u => destroy_upscaler_table(mut u, mut dev) }
                 }
@@ -400,7 +478,12 @@ priv fn destroy_ext_cold_inner(
         let _ = take_lazy_opt(e.input)
         if take_lazy_opt(e.media_extra) is .Some(st) { st.destroy() }
         if take_lazy_opt(e.gdiplus) is .Some(st) { st.destroy() }
-        if take_lazy_opt(e.gpu_vendor) is .Some(st) { st.destroy() }
+        if take_lazy_opt(e.gpu_vendor) is .Some(st) {
+            for i in 0u64..ngx_td.param_vas.len() {
+                win32_gpu_vendor.destroy_raw_params(mut st, ngx_td.param_vas[i])
+            }
+            st.destroy()
+        }
         if take_lazy_opt(e.d3dx) is .Some(st) { st.destroy() }
         if take_lazy_opt(e.bink2) is .Some(st) { destroy_bink2_with_hooks(mut st) }
         if take_lazy_opt(e.d3dcompiler) is .Some(st) { st.destroy() }
