@@ -104,6 +104,7 @@ test "subpage_jit_w28_mixed_page_compile_cache_fault_and_invalidate" {
         let fn_add_bytes: [u8; 7] = [0x48u8, 0x89u8, 0xC8u8, 0x48u8, 0x83u8, 0xC0u8, 0x2Au8]
         sf_write_bytes(sp0, [0x48u8, 0x89u8, 0xC8u8, 0x48u8, 0x83u8, 0xC0u8, 0x2Au8, 0xC3u8])
         sf_write_bytes(sp0 + 0x20u64, [0x8Bu8, 0x03u8, 0xC3u8])
+        sf_write_bytes(sp0 + 0x30u64, [0x89u8, 0x03u8, 0xC3u8])
         port_guest_mem.GuestMemSys.wr_u32(sp1, 0xDEAD_BEEFu32)
         sf_write_bytes(sp2, [0xB8u8, 0x07u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8])
         sf_write_bytes(sp3, [0xB8u8, 0x55u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8])
@@ -278,6 +279,34 @@ test "subpage_jit_w28_mixed_page_compile_cache_fault_and_invalidate" {
                 let r_na = run_guest_call(h, mut cpu, sp0 + 0x20u64, x86_exec.GuestArgs.empty())
                 assert r_na is .Stopped(.Fault { exit_code: ec_na, .. }) && ec_na == EXIT_FAULT
 
+                // Data read/write from JIT-compiled `sp0` (mixed `PROT_NONE` host page 0)
+                // targeting a *distinct* mixed `PROT_NONE` host page (`rip_page != fault_page`,
+                // `is_exec == false`) must emulate cleanly via `fetch_insn_bytes_subpage`
+                // without an untrapped `SIGBUS` on `sp0`.
+                let data_base = sf_vm_alloc_rw(h, ps)
+                assert data_base != 0u64 && data_base != base
+                defer sf_vm_free(h, data_base)
+                let dp0 = data_base
+                let dp1 = data_base + 0x1000u64
+                port_guest_mem.GuestMemSys.wr_u64(dp0, 0x1122_3344_CAFE_BABEu64)
+                assert sf_vm_protect(h, dp0, 4096u64, win32_ntdll.PAGE_READWRITE) >= 0i32
+                assert sf_vm_protect(h, dp1, 4096u64, win32_ntdll.PAGE_NOACCESS) >= 0i32
+                assert (try port_guest_mem.probe_ld8(dp0)).is_err()
+
+                cpu.gpr[x86_cpu.GPR_RSP] = orig_rsp
+                cpu.gpr[x86_cpu.GPR_RBX] = dp0
+                assert run_guest_call(h, mut cpu, sp0 + 0x20u64, x86_exec.GuestArgs.empty()) is .Returned {
+                    rax: 0xCAFE_BABEu64,
+                }
+                cpu.gpr[x86_cpu.GPR_RSP] = orig_rsp
+                cpu.gpr[x86_cpu.GPR_RAX] = 0x1234_5678u64
+                cpu.gpr[x86_cpu.GPR_RBX] = dp0
+                assert run_guest_call(h, mut cpu, sp0 + 0x30u64, x86_exec.GuestArgs.empty()) is .Returned { .. }
+                assert subpage_read_u64_le(h, dp0, ps) == .Some(0x1122_3344_1234_5678u64)
+                assert (try port_guest_mem.probe_ld8(sp0)).is_err()
+                assert (try port_guest_mem.probe_ld8(dp0)).is_err()
+                assert subpage_read_u64_le(h, 0x1000u64, ps).is_none()
+
                 // First fetch on `sp3` (`PAGE_EXECUTE_READ | PAGE_GUARD`) fires 0x80000001 and clears guard (one-shot).
                 cpu.gpr[x86_cpu.GPR_RSP] = orig_rsp
                 let r_g1 = run_guest_call(h, mut cpu, sp3, x86_exec.GuestArgs.empty())
@@ -427,8 +456,19 @@ test "subpage_jit_w28_ensure_translator_dirs" {
             assert false
             return
         }
+        // Unmounted intermediate parent `C:\users` exists as a real directory while
+        // longest-prefix mounts keep `C:\users\user*` routed to `<drive_c>/{Profile,Desktop,Documents,...}`
+        // without creating a shadow `<drive_c>/users/user` directory.
+        let users_host = vfs.resolve("C:\\users")?
+        assert users_host == std.path.join(root, "users")
+        assert (try std.sys.Fs.lstat(users_host)) is .Ok(ust) && ust.kind == .Dir
+        assert (try std.sys.Fs.lstat(std.path.join(root, "users/user"))).is_err()
+        assert vfs.resolve("C:\\users\\user")? == std.path.join(root, "Profile")
+        assert vfs.resolve("C:\\users\\user\\Desktop")? == std.path.join(root, "Desktop")
+        assert vfs.resolve("C:\\users\\user\\Pictures\\Screenshots")? == std.path.join(root, "Pictures/Screenshots")
         assert vfs.resolve(docs_win)? == std.path.join(root, "Documents")
-        let save_dir = vfs.resolve("$docs_win\\SampleTitle\\Default-User")?
+        let save_dir = vfs.resolve("$docs_win\\Sample Title's 2\\Default-Epic-User")?
+        assert save_dir == std.path.join(root, "Documents/Sample Title's 2/Default-Epic-User")
         std.sys.Fs.make_dir_all(save_dir)?
         assert (try std.sys.Fs.lstat(save_dir)) is .Ok(sst) && sst.kind == .Dir
         assert vfs.resolve("C:\\users\\user\\Saved Games")? == std.path.join(root, "Saved Games")

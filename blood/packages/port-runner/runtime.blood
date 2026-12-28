@@ -14454,18 +14454,10 @@ priv fn fetch_insn_bytes_probed(
     ps: u64,
     fault_addr: u64,
 ) -> u64 needs { RunnerHostServices } {
-    let have: u64 = 0u64
-    while have < 15u64 {
-        let .Ok(va) = (try port_bytes.checked_add_u64(rip, have)) else { break }
-        if va <= 0xFFFFu64 || va >= 0xFFFF_0000_0000_0000u64 { break }
-        let .Ok(b) = (try port_guest_mem.probe_ld8(va)) else { break }
-        buf[have] = b
-        have += 1u64
+    if rip <= 0xFFFFu64 || rip >= 0xFFFF_0000_0000_0000u64 {
+        return 0u64
     }
-    if have == 0u64 {
-        return fetch_insn_bytes_subpage(h, rip, mut buf, ps, fault_addr, true)
-    }
-    have
+    fetch_insn_bytes_subpage(h, rip, mut buf, ps, fault_addr, false)
 }
 
 /// Emulate a single read-only guest instruction targeting the architectural
@@ -15750,8 +15742,10 @@ priv fn emit_timeout_fast_exit_reports(
 
 /// Canonical subdirectories created under the active `drive_c` / `TRANSLATOR_HOME`
 /// root on runner startup (matching `crates/win32-rt/src/path.rs` and
-/// `factory-doctor/vfs.blood`).
-priv const STANDARD_TRANSLATOR_DIRS: [str; 36] = [
+/// `factory-doctor/vfs.blood`, plus `"users"` so the unmounted intermediate
+/// parent `C:\users` of `TRANSLATOR_PROFILE_MOUNTS` resolves as a real
+/// directory for prefix-walking checks such as `GetFileAttributesW("C:\\users")`).
+priv const STANDARD_TRANSLATOR_DIRS: [str; 37] = [
     "Documents",
     "Desktop",
     "Downloads",
@@ -15787,6 +15781,7 @@ priv const STANDARD_TRANSLATOR_DIRS: [str; 36] = [
     "Windows/Microsoft.NET/Framework64/v4.0.30319",
     "Windows/Microsoft.NET/Framework/v4.0.30319",
     "Profile/Favorites",
+    "users",
     "drive_c",
 ]
 

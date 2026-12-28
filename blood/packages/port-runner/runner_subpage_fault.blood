@@ -159,8 +159,10 @@ priv fn hpage_needs_alias_at(
 /// thread's `JitExecState` mutex is held; never re-enters `JitRunner` or
 /// `JitExecState`, never clears `PAGE_GUARD`, and never dirties `MEM_WRITE_WATCH`.
 /// Acquires locks strictly in the global order `subpage_atomic_rdlock` ->
-/// `hpage_lock(hp)` -> `SLOT_NT` (non-blocking `try_take_slot_mt` so contention
-/// or same-thread re-entrancy returns `.None` cleanly).
+/// `hpage_lock(hp)` -> `SLOT_NT` (`take_slot_mt` waits on brief cross-thread
+/// contention so `trace_matched_block_pc` cannot drop/truncate a mixed-page
+/// block during JIT fault recovery, while returning `.None` immediately on
+/// same-thread re-entrancy or runner teardown).
 priv layer RunnerSubpageCodeFetch(
     move h: RunnerHandle,
 ): x86_jit_exec.SubpageCodeFetch needs { port_guest_mem.GuestMemSys } {
@@ -182,7 +184,7 @@ priv layer RunnerSubpageCodeFetch(
         defer port_guest_mem.subpage_atomic_unlock()
         port_guest_mem.hpage_lock(hp)
         defer port_guest_mem.hpage_unlock(hp)
-        let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => try_take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+        let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
             return .None
         }
         let mode = nt.vm.burst_probe_page(gpage, false, true)
@@ -551,7 +553,8 @@ priv fn subpage_copy_read(
     let need1 = hp1 != hp0 && hpage_needs_alias_at(h, hp1, false)
     if !need0 && !need1 {
         for i in 0u64..sz {
-            dst[i] = port_guest_mem.GuestMemSys.rd_u8(ea + i)
+            let .Ok(b) = (try port_guest_mem.probe_ld8(ea + i)) else { return false }
+            dst[i] = b
         }
         return true
     }
@@ -571,7 +574,8 @@ priv fn subpage_copy_read(
         }
     } else {
         for i in 0u64..split {
-            dst[i] = port_guest_mem.GuestMemSys.rd_u8(ea + i)
+            let .Ok(b) = (try port_guest_mem.probe_ld8(ea + i)) else { return false }
+            dst[i] = b
         }
     }
     if split < sz {
@@ -583,7 +587,8 @@ priv fn subpage_copy_read(
             }
         } else {
             for i in split..sz {
-                dst[i] = port_guest_mem.GuestMemSys.rd_u8(ea + i)
+                let .Ok(b) = (try port_guest_mem.probe_ld8(ea + i)) else { return false }
+                dst[i] = b
             }
         }
     }
@@ -658,6 +663,86 @@ priv fn subpage_write_u64_le(h: RunnerHandle, ea: u64, ps: u64, val: u64) -> boo
     subpage_copy_write(h, ea, ps, raw)
 }
 
+/// Read up to `want` instruction bytes within a single host page into
+/// `buf[out_off..]` without ever executing an untrapped guest read.
+///
+/// With `RunnerSubpageCodeFetch`, a JIT-compiled block whose `rip` resides on
+/// a `PROT_NONE` mixed host page can take a data fault on a *different* host
+/// page (`!is_exec && rip_page != fault_page`), so `rip` can never be assumed
+/// directly readable outside `with_fault_trap`. Uses `probe_ld8` first on
+/// non-aliased pages when the signal handler is installed, then falls back to
+/// a temporary RO `SubpageAlias` under `subpage_atomic_rdlock` -> `hpage_lock`
+/// -> `SLOT_NT`.
+priv fn fetch_insn_span_subpage(
+    h: RunnerHandle,
+    va: u64,
+    want: u64,
+    out_off: u64,
+    mut buf: [u8; 15],
+    ps: u64,
+    prefer_alias: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if want == 0u64 || out_off >= 15u64 || want > 15u64 - out_off {
+        return 0u64
+    }
+    let sig_ok = port_signals.is_installed()
+    if !prefer_alias && sig_ok {
+        let fast: u64 = 0u64
+        while fast < want {
+            let .Ok(b) = (try port_guest_mem.probe_ld8(va + fast)) else { break }
+            buf[out_off + fast] = b
+            fast += 1u64
+        }
+        if fast == want {
+            return fast
+        }
+    }
+    let hp = va & (std.u64.MAX ^ (ps - 1u64))
+    port_guest_mem.subpage_atomic_rdlock()
+    defer port_guest_mem.subpage_atomic_unlock()
+    port_guest_mem.hpage_lock(hp)
+    defer port_guest_mem.hpage_unlock(hp)
+    let alias_opt: Option<win32_ntdll.SubpageAlias> = if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) }) is .Some(nt) {
+        let a = if !sig_ok || nt.vm.hpage_needs_alias(va, false) {
+            nt.vm.map_subpage_alias(hp, false)
+        } else {
+            .None
+        }
+        put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+        a
+    } else {
+        .None
+    }
+    if alias_opt is .Some(al) {
+        defer win32_ntdll.unmap_subpage_alias(al)
+        if al.alias_base != 0u64 && va >= al.guest_base && (va - al.guest_base) + want <= al.len {
+            let src = al.alias_base + (va - al.guest_base)
+            let copied: u64 = 0u64
+            while copied < want {
+                let b: u8 = if sig_ok {
+                    let .Ok(v) = (try port_guest_mem.probe_ld8(src + copied)) else { break }
+                    v
+                } else {
+                    port_guest_mem.GuestMemSys.rd_u8(src + copied)
+                }
+                buf[out_off + copied] = b
+                copied += 1u64
+            }
+            return copied
+        }
+    }
+    if !sig_ok {
+        return 0u64
+    }
+    let probed: u64 = 0u64
+    while probed < want {
+        let .Ok(b) = (try port_guest_mem.probe_ld8(va + probed)) else { break }
+        buf[out_off + probed] = b
+        probed += 1u64
+    }
+    probed
+}
+
 priv fn fetch_insn_bytes_subpage(
     h: RunnerHandle,
     rip: u64,
@@ -671,42 +756,17 @@ priv fn fetch_insn_bytes_subpage(
     let rip_page = rip & (std.u64.MAX ^ host_mask)
     let fault_page = fault_addr & (std.u64.MAX ^ host_mask)
     let max_want = std.num.min(15u64, (std.u64.MAX - rip) + 1u64)
-    if !is_exec && rip_page != fault_page && (((rip + max_want - 1u64) & (std.u64.MAX ^ host_mask)) != fault_page) {
-        return fetch_insn_bytes(rip, mut buf, ps, true)
-    }
     let avail0 = std.num.min(max_want, ps - (rip - rip_page))
-    let have: u64 = 0u64
-    if map_subpage_alias_locked(h, rip, false) is .Some(a0) {
-        defer win32_ntdll.unmap_subpage_alias(a0)
-        for i in 0u64..avail0 {
-            buf[i] = port_guest_mem.GuestMemSys.rd_u8(a0.alias_base + (rip - a0.guest_base) + i)
-        }
-        have = avail0
-    } else {
-        while have < avail0 {
-            let .Ok(b) = (try port_guest_mem.probe_ld8(rip + have)) else { break }
-            buf[have] = b
-            have += 1u64
-        }
-        if have < avail0 { return have }
+    let have = fetch_insn_span_subpage(h, rip, avail0, 0u64, mut buf, ps, is_exec || rip_page == fault_page)
+    if have < avail0 || have >= max_want {
+        return have
     }
-    if have < max_want {
-        let next_va = rip + have
-        if map_subpage_alias_locked(h, next_va, false) is .Some(a1) {
-            defer win32_ntdll.unmap_subpage_alias(a1)
-            for i in have..max_want {
-                buf[i] = port_guest_mem.GuestMemSys.rd_u8(a1.alias_base + (i - have))
-            }
-            have = max_want
-        } else {
-            while have < max_want {
-                let .Ok(b) = (try port_guest_mem.probe_ld8(rip + have)) else { break }
-                buf[have] = b
-                have += 1u64
-            }
-        }
+    let next_va = rip + have
+    if next_va <= 0xFFFFu64 || next_va >= 0xFFFF_0000_0000_0000u64 {
+        return have
     }
-    have
+    let next_page = next_va & (std.u64.MAX ^ host_mask)
+    have + fetch_insn_span_subpage(h, next_va, max_want - have, have, mut buf, ps, is_exec || next_page == fault_page)
 }
 
 /// Emulate one 64-bit stack instruction (`Push`/`Pop`/`Call`/`Ret`/`Pushfq`/
@@ -1186,6 +1246,7 @@ priv fn try_emulate_subpage_fault(
     }
     let have = fetch_insn_bytes_subpage(h, cur_rip, mut buf, ps, fault.fault_addr, is_exec)
     if have == 0u64 {
+        subpage_trace_unhandled(h, fault, cur_rip, have, buf, if is_exec { "fetch_exec" } else { "fetch_data" })
         return .Unhandled
     }
     // On an instruction-fetch fault near a 4 KiB page boundary, decode ONLY the
@@ -1236,6 +1297,7 @@ priv fn try_emulate_subpage_fault(
         }
     } else {
         let .Ok(i0) = x86_decode_ext.decode_ir(buf[0u64..have], cur_rip) else {
+            subpage_trace_unhandled(h, fault, cur_rip, have, buf, "decode_data")
             return .Unhandled
         }
         i0
@@ -1261,13 +1323,13 @@ priv fn try_emulate_subpage_fault(
             let sr = try_emulate_subpage_stack_insn(
                 h, mut cpu, insn, ictx, next_ip, fault, is_write, orig_rsp, sentinel, ps,
             )
-            if is_exec && sr is .Unhandled {
+            if sr is .Unhandled {
                 subpage_trace_unhandled(h, fault, cur_rip, have, buf, "stack")
             }
             return sr
         }
         .Retf | .Enter => {
-            if is_exec { subpage_trace_unhandled(h, fault, cur_rip, have, buf, "retf_enter") }
+            subpage_trace_unhandled(h, fault, cur_rip, have, buf, "retf_enter")
             return .Unhandled
         }
         _ => {}
@@ -1276,7 +1338,7 @@ priv fn try_emulate_subpage_fault(
         let sr = try_emulate_subpage_string_insn(
             h, mut cpu, insn, ictx, next_ip, fault, is_write, orig_rsp, sentinel, ps, bounce_va,
         )
-        if is_exec && sr is .Unhandled {
+        if sr is .Unhandled {
             subpage_trace_unhandled(h, fault, cur_rip, have, buf, "string")
         }
         return sr
@@ -1313,7 +1375,7 @@ priv fn try_emulate_subpage_fault(
         return finish_subpage_step(h, mut cpu, insn, cur_rip, step_res, orig_rsp, sentinel)
     }
     if !found || mem_count != 1u64 || insn.mnemonic == .Lea || mem_sz == 0u64 {
-        if is_exec { subpage_trace_unhandled(h, fault, cur_rip, have, buf, "mem_shape") }
+        subpage_trace_unhandled(h, fault, cur_rip, have, buf, if is_exec { "mem_shape" } else { "mem_shape_data" })
         return .Unhandled
     }
     let insn_writes = is_write || insn_writes_mem_operand(insn, mem_idx)
