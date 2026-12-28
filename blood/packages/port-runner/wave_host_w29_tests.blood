@@ -3,8 +3,9 @@
 ///   - `0x0C0C:34` (`initiate_system_shutdown` confirm prompt; never presents a
 ///     modal `NSAlert` or dispatches a `loginwindow` event here)
 ///   - `0x1109:43` (`wlan_enum_interfaces` via `SIOCGIFMEDIA`, `PORT_WLAN_ENUM`)
-///   - `0x1503:40..=43, 49` (opt-in `PORT_WINUSB=1` IOKit WinUSB bridge and
-///     `w29_usb_try_open` / `w29_usb_close` / `runner_winusb_cleanup_owner`)
+///   - `0x1503:40..=43, 49` (opt-in `PORT_WINUSB=1` IOKit WinUSB bridge,
+///     `runner_winusb_op`, `w29_usb_is_handle`, `w29_usb_rt_try_open`,
+///     `w29_usb_rt_close`, and `RunnerSyms.winusb_clear_scope`)
 namespace port_runner
 
 priv const W29_WLAN_ENV: str = "PORT_WLAN_ENUM"
@@ -237,17 +238,14 @@ priv fn w29_run_winusb_checks(
     assert win32_vulkan.mvk_set_process_env(W29_USB_ENV, "0")
     w29_assert_winusb_unavailable(sentinel)
 
-    // `w29_usb_try_open` returns `.None` cleanly for both USB and non-USB paths when disabled.
+    // `w29_usb_rt_try_open` returns `.None` cleanly for both USB and non-USB paths when disabled.
     thread_local_set_wave_ctx(tl, ctx_h)
     defer thread_local_set_wave_ctx(tl, 0u64)
     provide { RunnerThreadLocalLive(share_thread_local(tl)) } {
         w29_write_cstr_a(scratch, "C:\\Windows\\notepad.exe")
-        assert w29_usb_try_open(scratch, false).is_none()
         assert w29_usb_rt_try_open(scratch, false).is_none()
         w29_write_cstr_a(scratch, W29_USB_MISSING_PATH)
-        assert w29_usb_try_open(scratch, false).is_none()
         assert w29_usb_rt_try_open(scratch, false).is_none()
-        assert !w29_usb_close(W29_PFX_USB | 0x100u64)
         assert !w29_usb_rt_close(W29_PFX_USB | 0x100u64)
     }
 
@@ -300,42 +298,48 @@ priv fn w29_run_winusb_checks(
     assert rcl == ok && repcl.r0 == 0u64 && repcl.ntstatus == 0i32 && repcl.win32_err == sentinel
     assert win32_rt_base.tls_get_last_error() == sentinel
 
-    // `CreateFile{A,W}` / `CloseHandle` helpers with `PORT_WINUSB=1`.
+    // Direct `runner_winusb_op` check: invalid subop rejected; subop 49 cleanup succeeds.
+    if wave_host_ctx_clone(ctx_h) is .Some(dctx) {
+        defer close_wave_host_ctx(move dctx)
+        let bad_req = port_wave_abi.WaveHostReq.for_op(sa)
+        bad_req.subop = 39u64
+        let bad_rep = port_wave_abi.WaveHostRep.zero()
+        assert runner_winusb_op(dctx, bad_req, mut bad_rep) == port_wave_abi.WAVE_HOST_INVALID_ARG
+        let cl_req = port_wave_abi.WaveHostReq.for_op(sa)
+        cl_req.subop = 49u64
+        let cl_rep = port_wave_abi.WaveHostRep.zero()
+        assert runner_winusb_op(dctx, cl_req, mut cl_rep) == ok && cl_rep.ntstatus == 0i32
+    } else {
+        assert false
+    }
+
+    // `CreateFile{A,W}` / `CloseHandle` runtime helpers with `PORT_WINUSB=1`.
     provide { RunnerThreadLocalLive(share_thread_local(tl)) } {
         w29_write_cstr_a(scratch, "C:\\Windows\\notepad.exe")
-        assert w29_usb_try_open(scratch, false).is_none()
+        assert w29_usb_rt_try_open(scratch, false).is_none()
 
-        w29_write_cstr_a(scratch, W29_USB_MISSING_PATH)
-        assert w29_usb_try_open(scratch, false) == .Some(std.u64.MAX)
-        assert win32_rt_base.tls_get_last_error() == 2u32
         win32_rt_base.tls_set_last_error(0u32)
+        w29_write_cstr_a(scratch, W29_USB_MISSING_PATH)
         assert w29_usb_rt_try_open(scratch, false) == .Some(std.u64.MAX)
         assert win32_rt_base.tls_get_last_error() == 2u32
 
         win32_rt_base.tls_set_last_error(0u32)
         w29_write_cstr_w(scratch, W29_USB_MISSING_PATH)
-        assert w29_usb_try_open(scratch, true) == .Some(std.u64.MAX)
-        assert win32_rt_base.tls_get_last_error() == 2u32
-        win32_rt_base.tls_set_last_error(0u32)
         assert w29_usb_rt_try_open(scratch, true) == .Some(std.u64.MAX)
         assert win32_rt_base.tls_get_last_error() == 2u32
 
         win32_rt_base.tls_set_last_error(0u32)
         w29_write_cstr_a(scratch, "\\\\?\\usb#bad")
-        assert w29_usb_try_open(scratch, false) == .Some(std.u64.MAX)
-        assert win32_rt_base.tls_get_last_error() == 87u32
-        win32_rt_base.tls_set_last_error(0u32)
         assert w29_usb_rt_try_open(scratch, false) == .Some(std.u64.MAX)
         assert win32_rt_base.tls_get_last_error() == 87u32
 
-        assert !w29_usb_close(W29_PFX_USB | 0x100u64)
-        assert !w29_usb_close(0u64)
         assert !w29_usb_rt_close(W29_PFX_USB | 0x100u64)
+        assert !w29_usb_rt_close(W29_PFX_USB)
         assert !w29_usb_rt_close(0u64)
     }
 
-    runner_winusb_cleanup_owner(0u64)
-    runner_winusb_cleanup_owner(scope)
+    RunnerSyms.winusb_clear_scope(0u64)
+    RunnerSyms.winusb_clear_scope(scope)
 }
 
 test "wave_host_w29_shutdown_wlan_winusb" {

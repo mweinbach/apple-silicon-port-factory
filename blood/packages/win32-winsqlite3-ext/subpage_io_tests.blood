@@ -9,8 +9,12 @@ priv const SP_SQ_SPAN: u64 = 16384u64
 priv const SP_SQ_DENY_LO: u64 = 4096u64
 priv const SP_SQ_DENY_HI: u64 = 8192u64
 
+priv const SP_SQ_SLAB_MASK: u64 = 0xFFFF_FF00_0000_0000u64
+priv const SP_SQ_SLAB_MAGIC: u64 = 0x0000_5B00_0000_0000u64
+
 priv fn sp_sq_xlate(guest_base: u64, backing: u64, addr: u64, len: u64) -> Option<u64> {
     if len == 0u64 { return .Some(addr) }
+    if (addr & SP_SQ_SLAB_MASK) == SP_SQ_SLAB_MAGIC { return .None }
     let .Ok(end) = try std.u64.checked_add(addr, len) else { return .None }
     let g_end = guest_base + SP_SQ_SPAN
     if end <= guest_base || addr >= g_end { return .Some(addr) }
@@ -137,6 +141,32 @@ test "winsqlite3_ext dispatch_host_call_xmm_with_host_io routes through mock Gue
                 assert port_guest_mem.GuestMemSys.rd_u64(backing + 4096u64) == 0xCCCC_CCCC_CCCC_CCCCu64
                 assert dispatch_host_call_xmm_with_host_io(mut st, rva, 16u64, guard + 4090u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64).is_some()
                 assert port_guest_mem.GuestMemSys.rd_u8(backing + 4090u64) == 0xCCu8
+
+                // Host-authorized unmapped synthetic slab handle (`0x0000_5B00_*`) is accepted
+                // by `mapped_sqlite_handle` while data buffers remain `GuestIo`-checked.
+                let .Some(bt_id) = export_id_by_name("sqlite3_bind_text") else { assert false; return }
+                let bt_va = DISPATCH_BASE + bt_id.to_u64() * DISPATCH_STRIDE
+                let .Some(bt16_id) = export_id_by_name("sqlite3_bind_text16") else { assert false; return }
+                let bt16_va = DISPATCH_BASE + bt16_id.to_u64() * DISPATCH_STRIDE
+                let slab_stmt: u64 = 0x0000_5B00_0002_0008u64
+                assert !win32_rt_base.GuestIo.probe(slab_stmt, 8u64, false)
+                assert mapped_sqlite_handle(slab_stmt)
+                assert !mapped_sqlite_handle(0u64)
+                assert !mapped_sqlite_handle(slab_stmt + 1u64)
+                assert !mapped_sqlite_handle(MOCK_DENIED_LO)
+                // Unaligned UTF-16LE "A\0" at +129.
+                port_guest_mem.GuestMemSys.wr_u8(backing + 129u64, 'A')
+                port_guest_mem.GuestMemSys.wr_u8(backing + 130u64, 0u8)
+                port_guest_mem.GuestMemSys.wr_u8(backing + 131u64, 0u8)
+                port_guest_mem.GuestMemSys.wr_u8(backing + 132u64, 0u8)
+                let .Some(rb0) = dispatch_host_call_xmm_with_host_io(mut st, bt_va, slab_stmt, 1u64, guard, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64) else { assert false; return }
+                assert rb0.rax == SQLITE_OK.to_u64()
+                let .Some(rb1) = dispatch_host_call_xmm_with_host_io(mut st, bt16_va, slab_stmt, 1u64, guard + 129u64, 0xFFFF_FFFFu64, 0u64, 0u64, 0u64, 0u64, 0u64) else { assert false; return }
+                assert rb1.rax == SQLITE_OK.to_u64()
+                let .Some(rb_bad_h) = dispatch_host_call_xmm_with_host_io(mut st, bt_va, MOCK_DENIED_LO, 1u64, guard, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64) else { assert false; return }
+                assert rb_bad_h.rax == SQLITE_MISUSE.to_u64()
+                let .Some(rb_bad_buf) = dispatch_host_call_xmm_with_host_io(mut st, bt_va, slab_stmt, 1u64, guard + 4096u64, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64) else { assert false; return }
+                assert rb_bad_buf.rax == SQLITE_MISUSE.to_u64()
             }
         }
         assert port_guest_mem.GuestMemSys.rd_u64(count_va + 0u64) > 0u64

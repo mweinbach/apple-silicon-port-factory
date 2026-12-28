@@ -824,6 +824,7 @@ priv fn read_terminated_raw(
     if start == 0u64 { return .None }
     let width = if wide { 2u64 } else { 1u64 }
     let out = std.bytes.Bytes.new()
+    let tmp: [u8; 4096] = [0u8; 4096]
     let addr = start
     let seen: u64 = 0u64
     loop {
@@ -831,21 +832,20 @@ priv fn read_terminated_raw(
         let chunk = if rem_page == 0u64 { 1u64 } else { rem_page }
         let rem_budget = (max_units + 1u64) - seen
         let n = if chunk > rem_budget { rem_budget } else { chunk }
-        if !readable(addr, n * width) { return .None }
-        for _ in 0u64..n {
+        let n_bytes = n * width
+        if !readable(addr, n_bytes) { return .None }
+        if !win32_rt_base.GuestIo.read_into(addr, mut tmp[0u64..n_bytes]) { return .None }
+        for k in 0u64..n {
+            if checked_add64(addr, (k + 1u64) * width).is_none() { return .None }
             if wide {
-                let u = guest_rd_u16(addr)
-                let .Some(next) = checked_add64(addr, 2u64) else { return .None }
-                addr = next
+                let u = std.bytes.load_u16_le(tmp, k * 2u64)
                 if u == 0u16 {
                     return .Some(std.bytes.Bytes.into_vec(move out))
                 }
                 if seen >= max_units { return .None }
                 out.push_u16_le(u)
             } else {
-                let b = guest_rd_u8(addr)
-                let .Some(next) = checked_add64(addr, 1u64) else { return .None }
-                addr = next
+                let b = tmp[k]
                 if b == 0u8 {
                     return .Some(std.bytes.Bytes.into_vec(move out))
                 }
@@ -854,6 +854,8 @@ priv fn read_terminated_raw(
             }
             seen += 1u64
         }
+        let .Some(next) = checked_add64(addr, n_bytes) else { return .None }
+        addr = next
     }
 }
 

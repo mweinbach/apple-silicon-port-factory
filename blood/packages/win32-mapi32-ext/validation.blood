@@ -21,28 +21,34 @@ priv fn writable(addr: u64, len: u64) -> bool needs { Mapi32ExtHost, win32_rt_ba
 /// return total byte count including the NUL terminator, capped at `u32::MAX`.
 priv fn string_bytes(start: u64, wide: bool) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost, win32_rt_base.GuestIo } {
     let width = if wide { 2u64 } else { 1u64 }
+    let tmp: [u8; 4096] = [0u8; 4096]
     let addr = start
     loop {
         let count_raw = (4096u64 - (addr & 4095u64)) / width
         let count = if count_raw == 0u64 { 1u64 } else { count_raw }
-        if !readable(addr, count * width) {
+        let n_bytes = count * width
+        if !readable(addr, n_bytes) {
             return .None
         }
-        for _ in 0u64..count {
+        if !win32_rt_base.GuestIo.read_into(addr, mut tmp[0u64..n_bytes]) {
+            return .None
+        }
+        for k in 0u64..count {
             let is_end = if wide {
-                guest_rd_u16(addr) == 0u16
+                std.bytes.load_u16_le(tmp, k * 2u64) == 0u16
             } else {
-                guest_rd_u8(addr) == 0u8
+                tmp[k] == 0u8
             }
-            let .Some(next) = checked_add64(addr, width) else { return .None }
-            addr = next
-            if addr - start > 0xFFFF_FFFFu64 {
+            let .Some(next) = checked_add64(addr, (k + 1u64) * width) else { return .None }
+            if next - start > 0xFFFF_FFFFu64 {
                 return .None
             }
             if is_end {
-                return .Some(addr - start)
+                return .Some(next - start)
             }
         }
+        let .Some(next) = checked_add64(addr, n_bytes) else { return .None }
+        addr = next
     }
 }
 

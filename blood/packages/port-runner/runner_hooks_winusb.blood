@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 /// Strictly opt-in, macOS-only IOKit WinUSB Tier-1 `WaveHost` dispatcher and
-/// `CreateFile{A,W}` / `CloseHandle` / `NtClose` handle helpers for
-/// `WAVE_OP_SETUPAPI_DEV_OP` (`0x1503` subops `40..=43, 49`).
+/// `W29_PFX_USB` handle predicate for `WAVE_OP_SETUPAPI_DEV_OP` (`0x1503`
+/// subops `40..=43, 49`). `CreateFile{A,W}` / `CloseHandle` / `NtClose`
+/// route through `w29_usb_rt_{try_open,close}` in `wave_host.blood`, and
+/// context teardown calls `RunnerSyms.winusb_clear_scope`.
 ///
 /// Backed by `native/winusb_iokit.{h,c}` (gated strictly on host `PORT_WINUSB`;
 /// fails closed with `WAVE_HOST_UNAVAILABLE` on iOS and when unset or false).
@@ -18,12 +20,10 @@ priv const WAVE_WINUSB_SUBOP_CLOSE: u64 = 42u64
 priv const WAVE_WINUSB_SUBOP_INIT: u64 = 43u64
 priv const WAVE_WINUSB_SUBOP_CLEANUP_OWNER: u64 = 49u64
 priv const WAVE_WINUSB_MAX_IO_LEN: u64 = 131_072u64
-priv const WAVE_WINUSB_ERR_NOT_SUPPORTED: u32 = 50u32
 
-/// FFI surface binding `native/winusb_iokit.{h,c}` (`aspf_runner_winusb_*`).
-/// Provided at `@c_fn("aspf_runner_wave_host")` (and scoped around the
-/// `runtime.blood` open/close and `wave_host.blood` teardown hooks) so
-/// `RunnerHostServices` and `port-ios-host/lib.blood` remain untouched.
+/// FFI surface binding `native/winusb_iokit.{h,c}` (`aspf_runner_winusb_dispatch`).
+/// Provided at `@c_fn("aspf_runner_wave_host")` so `RunnerHostServices` and
+/// `port-ios-host/lib.blood` remain untouched.
 pub shareable extern service RunnerWinUsbFfi {
     fn dispatch(
         owner_scope: u64,
@@ -38,7 +38,6 @@ pub shareable extern service RunnerWinUsbFfi {
         out_cap: u32,
         @ptr mut rep_u64: [u64],
     ) -> i32 = "aspf_runner_winusb_dispatch"
-    fn clear_scope(owner_scope: u64) = "aspf_runner_winusb_clear_scope"
 }
 
 priv fn w29_usb_is_valid_subop(subop: u64) -> bool {
@@ -47,19 +46,6 @@ priv fn w29_usb_is_valid_subop(subop: u64) -> bool {
         || subop == WAVE_WINUSB_SUBOP_CLOSE
         || subop == WAVE_WINUSB_SUBOP_INIT
         || subop == WAVE_WINUSB_SUBOP_CLEANUP_OWNER
-}
-
-priv fn w29_usb_current_scope() -> u64 needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
-    let ctx_h = RunnerThreadLocal.get_wave_ctx()
-    if ctx_h == 0u64 {
-        return 0u64
-    }
-    let .Some(ctx) = wave_host_ctx_clone(ctx_h) else {
-        return 0u64
-    }
-    let scope = shard_table_direct_handle(ctx.shards)
-    close_wave_host_ctx(move ctx)
-    scope
 }
 
 /// Dispatch `WAVE_OP_SETUPAPI_DEV_OP` (`0x1503`) subops `40..=43, 49` to
@@ -73,7 +59,7 @@ priv fn w29_usb_current_scope() -> u64 needs { port_guest_mem.GuestMemSys, Runne
 /// The owning `scope` is always derived from `shard_table_direct_handle(ctx.shards)`
 /// rather than `req.a7`. Aux Win32 error codes (`rep_u64[5]`) are returned in
 /// `rep.ntstatus` (matching `dispatch_w28_ffmpeg_op`).
-pub fn runner_winusb_op(
+priv fn runner_winusb_op(
     ctx: WaveHostCtx,
     req: port_wave_abi.WaveHostReq,
     mut rep: port_wave_abi.WaveHostRep,
@@ -135,98 +121,4 @@ pub fn runner_winusb_op(
 /// Return `true` iff `handle` carries the `W29_PFX_USB` sentinel prefix.
 pub fn w29_usb_is_handle(handle: u64) -> bool {
     (handle & W25_PFX_MASK) == W29_PFX_USB
-}
-
-/// Intercept `CreateFile{A,W}` for `\\?\usb#...` and `\\.\usb#...` device
-/// paths (case-insensitive) when `PORT_WINUSB` is enabled.
-///
-/// Returns `.None` for unrelated paths, when no wave scope is active, or when
-/// `PORT_WINUSB` is unset/unavailable; returns `.Some(W29_PFX_USB | gen_id)`
-/// on success, or `.Some(std.u64.MAX)` with thread `LastError` set on error.
-pub fn w29_usb_try_open(
-    name_va: u64,
-    wide: bool,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, RunnerThreadLocal, RunnerWinUsbFfi } {
-    let .Some(name) = w26_read_guest_str(name_va, wide, 512u64) else {
-        return .None
-    }
-    let is_usb = w26_strip_prefix_ci(name, "\\\\?\\usb#").is_some()
-        || w26_strip_prefix_ci(name, "\\\\.\\usb#").is_some()
-    if !is_usb {
-        return .None
-    }
-    let scope = w29_usb_current_scope()
-    if scope == 0u64 {
-        return .None
-    }
-    let raw = std.bytes.of_str(name)
-    let dummy_in: [u8; 1] = [0u8]
-    let in_slice: [u8] = if raw.is_empty() { dummy_in } else { raw.view_of() }
-    let dummy_out: [u8; 1] = [0u8]
-    let rep_u64: [u64; 6] = [0u64; 6]
-    let rc = RunnerWinUsbFfi.dispatch(
-        scope,
-        WAVE_WINUSB_SUBOP_OPEN_PATH.to_u32(),
-        0u64,
-        0u64,
-        0u64,
-        0u64,
-        in_slice,
-        raw.len().to_u32(),
-        mut dummy_out,
-        0u32,
-        mut rep_u64,
-    )
-    if rc == port_wave_abi.WAVE_HOST_UNAVAILABLE {
-        return .None
-    }
-    let err = u32_lo(rep_u64[5])
-    if rc == port_wave_abi.WAVE_HOST_OK && err == 0u32 && rep_u64[0] != 0u64 {
-        return .Some(W29_PFX_USB | (rep_u64[0] & 0xFFFF_FFFFu64))
-    }
-    win32_rt_base.tls_set_last_error(if err != 0u32 { err } else { WAVE_WINUSB_ERR_NOT_SUPPORTED })
-    .Some(std.u64.MAX)
-}
-
-/// Close a `W29_PFX_USB`-tagged handle via subop `42` (`USB_CLOSE`).
-/// Returns `true` iff the handle was live in the active scope and released.
-pub fn w29_usb_close(
-    handle: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, RunnerThreadLocal, RunnerWinUsbFfi } {
-    if !w29_usb_is_handle(handle) {
-        return false
-    }
-    let gen_id = handle & 0xFFFF_FFFFu64
-    if gen_id == 0u64 {
-        return false
-    }
-    let scope = w29_usb_current_scope()
-    if scope == 0u64 {
-        return false
-    }
-    let dummy_in: [u8; 1] = [0u8]
-    let dummy_out: [u8; 1] = [0u8]
-    let rep_u64: [u64; 6] = [0u64; 6]
-    let rc = RunnerWinUsbFfi.dispatch(
-        scope,
-        WAVE_WINUSB_SUBOP_CLOSE.to_u32(),
-        gen_id,
-        0u64,
-        0u64,
-        0u64,
-        dummy_in,
-        0u32,
-        mut dummy_out,
-        0u32,
-        mut rep_u64,
-    )
-    rc == port_wave_abi.WAVE_HOST_OK && rep_u64[0] != 0u64
-}
-
-/// Release all open WinUSB handle slab entries tagged with non-zero `scope`
-/// (called on runner context teardown in `wave_host_ctx_destroy`).
-pub fn runner_winusb_cleanup_owner(scope: u64) needs { RunnerWinUsbFfi } {
-    if scope != 0u64 {
-        RunnerWinUsbFfi.clear_scope(scope)
-    }
 }

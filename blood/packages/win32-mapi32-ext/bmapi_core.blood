@@ -239,10 +239,29 @@ priv fn read_bstr_wide_to_ansi(
     if byte_len > MAX_BSTR_BYTES { return .Err(MAPI_E_INSUFFICIENT_MEMORY) }
     if budget.check(wide_bytes) is .Err(e) { return .Err(e) }
     let wide: Vec<u16> = Vec.with_capacity(wchar_len)
-    for i in 0u64..wchar_len {
-        let ch = guest_rd_u16(bstr + i * 2u64)
-        if ch == 0u16 { break }
-        wide.push(ch)
+    let chunk_cap = std.num.min(wide_bytes, 65536u64)
+    let buf = Vec.zeroed_u8(chunk_cap)
+    let done: u64 = 0u64
+    let hit_nul = false
+    while done < wide_bytes && !hit_nul {
+        let step = std.num.min(wide_bytes - done, chunk_cap)
+        if step < buf.len() {
+            buf = Vec.zeroed_u8(step)
+        }
+        if !win32_rt_base.GuestIo.read_into(bstr + done, mut buf.view_of_mut()) {
+            return .Err(MAPI_E_FAILURE)
+        }
+        let raw = buf.view_of()
+        let units = step / 2u64
+        for u in 0u64..units {
+            let ch = std.bytes.load_u16_le(raw, u * 2u64)
+            if ch == 0u16 {
+                hit_nul = true
+                break
+            }
+            wide.push(ch)
+        }
+        done += step
     }
     if wide.is_empty() { return .Ok(.None) }
     let .Some(acp) = Mapi32ExtHost.utf16_to_acp(wide.view_of()) else { return .Err(MAPI_E_FAILURE) }
@@ -320,9 +339,11 @@ priv fn alloc_bstr_w_bytes(
     if budget.reserve(6u64 + wide_bytes) is .Err(e) { return .Err(e) }
     let scratch = heap_alloc_zero(mut state, wide_bytes)
     if scratch == 0u64 { return .Err(MAPI_E_INSUFFICIENT_MEMORY) }
+    let packed = std.bytes.Bytes.with_capacity(wide_bytes)
     for i in 0u64..wide.len() {
-        guest_wr_u16(scratch + i * 2u64, wide[i])
+        packed.push_u16_le(wide[i])
     }
+    guest_write_bytes(scratch, packed.view_of())
     let p = Mapi32ExtHost.sys_alloc_string_len(scratch, wide.len().to_u32())
     heap_free_raw(mut state, scratch)
     if p == 0u64 { return .Err(MAPI_E_INSUFFICIENT_MEMORY) }

@@ -125,6 +125,63 @@ test "mapi32_ext dispatch_va_with_host_io and fdecode_id_io route through GuestI
                 assert dispatch_va_with_host_io(mut st, dec_va, Win64Args.from_regs(guard + 32u64, guard + 4096u64, guard + 128u64, 0u64, 0u64)) == .Some(FALSE.to_u64())
                 assert dispatch_va_with_host_io(mut st, dec_va, Win64Args.from_regs(guard + 4096u64, guard + 64u64, guard + 128u64, 0u64, 0u64)) == .Some(FALSE.to_u64())
                 assert guest_cmp_eq(guard + 64u64, guard + 96u64, 3u64)
+
+                // Chunked `read_bstr_wide_to_ansi`, `string_bytes`, and `read_terminated_raw`
+                // must avoid per-unit `GuestIo.read_into` round-trips while respecting subpage 1.
+                port_guest_mem.GuestMemSys.wr_u32(backing + 252u64, 2000u32)
+                for i in 0u64..1000u64 {
+                    port_guest_mem.GuestMemSys.wr_u16(backing + 256u64 + i * 2u64, 0x0041u16)
+                }
+                port_guest_mem.GuestMemSys.wr_u16(backing + 2256u64, 0u16)
+                let rd_before = port_guest_mem.GuestMemSys.rd_u64(count_va + 8u64)
+                let b0 = ByteBudget.new(MAX_MESSAGE_BYTES)
+                match read_bstr_wide_to_ansi(guard + 256u64, mut b0) {
+                    .Ok(.Some(v)) => assert v.len() == 1001u64 && v[0u64] == 65u8 && v[999u64] == 65u8 && v[1000u64] == 0u8
+                    _ => assert false
+                }
+                assert port_guest_mem.GuestMemSys.rd_u64(count_va + 8u64) - rd_before <= 4u64
+
+                // Embedded NUL stops wide BSTR conversion early.
+                port_guest_mem.GuestMemSys.wr_u16(backing + 266u64, 0u16)
+                let b1 = ByteBudget.new(MAX_MESSAGE_BYTES)
+                match read_bstr_wide_to_ansi(guard + 256u64, mut b1) {
+                    .Ok(.Some(v)) => assert v.len() == 6u64 && v[5u64] == 0u8
+                    _ => assert false
+                }
+
+                // Straddling wide BSTR into denied subpage 1 fails cleanly.
+                port_guest_mem.GuestMemSys.wr_u32(backing + 4088u64, 16u32)
+                let b2 = ByteBudget.new(MAX_MESSAGE_BYTES)
+                assert read_bstr_wide_to_ansi(guard + 4092u64, mut b2) == .Err(MAPI_E_FAILURE)
+
+                // Chunked `string_bytes` and `read_terminated_raw` + page-edge termination.
+                port_guest_mem.GuestMemSys.fill(backing + 256u64, 66u8, 1000u64)
+                port_guest_mem.GuestMemSys.wr_u8(backing + 1256u64, 0u8)
+                let rd_s = port_guest_mem.GuestMemSys.rd_u64(count_va + 8u64)
+                assert string_bytes(guard + 256u64, false) == .Some(1001u64)
+                assert port_guest_mem.GuestMemSys.rd_u64(count_va + 8u64) - rd_s <= 2u64
+                let rd_t = port_guest_mem.GuestMemSys.rd_u64(count_va + 8u64)
+                match read_terminated_raw(guard + 256u64, false, 2000u64) {
+                    .Some(raw) => assert raw.len() == 1000u64 && raw[0u64] == 66u8 && raw[999u64] == 66u8
+                    .None => assert false
+                }
+                assert port_guest_mem.GuestMemSys.rd_u64(count_va + 8u64) - rd_t <= 2u64
+                port_guest_mem.GuestMemSys.wr_u8(backing + 4094u64, 90u8)
+                port_guest_mem.GuestMemSys.wr_u8(backing + 4095u64, 0u8)
+                assert string_bytes(guard + 4094u64, false) == .Some(2u64)
+                assert string_bytes(guard + 4096u64, false).is_none()
+
+                // Batched `alloc_bstr_w_bytes` writes UTF-16LE payload intact.
+                let b3 = ByteBudget.new(MAX_MESSAGE_BYTES)
+                match alloc_bstr_w_bytes(mut st, [65u8, 66u8, 67u8], mut b3) {
+                    .Ok(bp) => {
+                        assert bp != 0u64
+                        assert port_guest_mem.GuestMemSys.rd_u16(bp) == 65u16
+                        assert port_guest_mem.GuestMemSys.rd_u16(bp + 2u64) == 66u16
+                        assert port_guest_mem.GuestMemSys.rd_u16(bp + 4u64) == 67u16
+                    }
+                    .Err(_) => assert false
+                }
             }
         }
         assert port_guest_mem.GuestMemSys.rd_u64(count_va + 0u64) > 0u64

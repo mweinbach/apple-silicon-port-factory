@@ -68,8 +68,19 @@ priv fn is_callable(addr: u64) -> bool needs { Winsqlite3Host } {
     Winsqlite3Host.is_callable(addr)
 }
 
+/// Validate an opaque SQLite handle (`stmt`, `ctx`, `val`) without probing it
+/// as mapped guest memory when the host already rules on it: in `port-runner`,
+/// `WaveWinsqlite3Host.check_guest_range` validates synthetic `0x0000_5B00_*`
+/// generational slab handles via `SQ_OP_PROBE` (unmapped in guest VA space)
+/// and delegates non-slab addresses to subpage-aware `wb_probe`.
 priv fn mapped_sqlite_handle(handle: u64) -> bool needs { Winsqlite3Host, win32_rt_base.GuestIo } {
-    handle != 0u64 && (handle & 7u64) == 0u64 && is_accessible(handle, 8u64, false)
+    if handle == 0u64 || (handle & 7u64) != 0u64 || !is_valid_guest_span(handle, 8u64) {
+        return false
+    }
+    match Winsqlite3Host.check_guest_range(handle, 8u64, false) {
+        .Some(ok) => ok
+        .None => win32_rt_base.GuestIo.probe(handle, 8u64, false)
+    }
 }
 
 priv fn call_guest1(target: u64, a0: u64) -> Option<u64> needs { Winsqlite3Host } {
