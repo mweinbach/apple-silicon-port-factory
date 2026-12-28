@@ -39,17 +39,17 @@ priv fn t_free(va: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
     let _ = port_guest_mem.GuestMemSys.vm_free(va, t_page_align(len))
 }
 
-priv fn t_put_a(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+priv fn t_put_a(va: u64, s: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let enc = encode_str_z(s, false)
     assert wr_bytes(va, enc.view_of())
 }
 
-priv fn t_put_w(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+priv fn t_put_w(va: u64, s: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let enc = encode_str_z(s, true)
     assert wr_bytes(va, enc.view_of())
 }
 
-priv fn t_put_multi_w(va: u64, items: [str]) needs { port_guest_mem.GuestMemSys } {
+priv fn t_put_multi_w(va: u64, items: [str]) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let out: Vec<u8> = Vec.new()
     for i in 0u64..items.len() {
         let enc = encode_str_z(items[i], true)
@@ -59,11 +59,11 @@ priv fn t_put_multi_w(va: u64, items: [str]) needs { port_guest_mem.GuestMemSys 
     assert wr_bytes(va, out.view_of())
 }
 
-priv fn t_get_a(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+priv fn t_get_a(va: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     read_opt_str(va, false, 4096u64) ?? ""
 }
 
-priv fn t_get_w(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+priv fn t_get_w(va: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     read_opt_str(va, true, 4096u64) ?? ""
 }
 
@@ -94,7 +94,7 @@ priv fn t_call_stk(
     regs: [u64; 4],
     rsp: u64,
     extra: [u64],
-) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     for i in 0u64..extra.len() {
         assert wr_u64(rsp + WIN64_HOST_CALL_STACK_OFFSET + i * 8u64, extra[i])
     }
@@ -358,7 +358,7 @@ priv fn mock_call_count(h: MockHostHandle, target: u64) -> u64 {
     }
 }
 
-priv layer MockHost(move h: MockHostHandle): Advapi32AHost needs { port_guest_mem.GuestMemSys } {
+priv layer MockHost(move h: MockHostHandle): Advapi32AHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     defer drop_mock_host(move h)
 
     fn reg_open_key(hkey: u64, sub: str, _opts: u32, sam: u32) -> u64 fails { HostError } {
@@ -868,7 +868,7 @@ test "advapi32_a contract dispatch table and forwards" {
 // ---------------------------------------------------------------------------
 
 test "advapi32_a fail closed default host and destroy" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let mem = t_alloc(16_384u64)
         defer t_free(mem, 16_384u64)
         let st = Advapi32AState.new()
@@ -988,7 +988,7 @@ priv fn build_min_pe32plus_string_res(str_id: u16, text: str) -> Vec<u8> {
 }
 
 test "advapi32_a registry operations and mui" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let mem = t_alloc(32_768u64)
         defer t_free(mem, 32_768u64)
         let heap = t_alloc(16_384u64)
@@ -1113,7 +1113,7 @@ test "advapi32_a registry operations and mui" {
 // ---------------------------------------------------------------------------
 
 test "advapi32_a scm services lifecycle and queries" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let mem = t_alloc(32_768u64)
         defer t_free(mem, 32_768u64)
         let heap = t_alloc(16_384u64)
@@ -1249,7 +1249,7 @@ test "advapi32_a scm services lifecycle and queries" {
 // ---------------------------------------------------------------------------
 
 test "advapi32_a misc wct crypt unicode tokens and sd" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let mem = t_alloc(32_768u64)
         defer t_free(mem, 32_768u64)
         let heap = t_alloc(16_384u64)

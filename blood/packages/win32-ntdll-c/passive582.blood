@@ -296,7 +296,7 @@ pub fn passive_duplicate(
     inherit: bool,
     options: u32,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let .Some(g) = st.passive.grants.lookup(handle) else { return STATUS_INVALID_HANDLE }
     let same_access = (options & 2u32) != 0u32
     let same_attrs = (options & 4u32) != 0u32
@@ -359,7 +359,7 @@ pub fn passive_open_process(
     desired: u32,
     inherit: bool,
     out_va: u64,
-) -> Option<u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let proc_id = st.passive.pid_map.lookup(pid)?
     if out_va == 0u64 || !probe_write(out_va, 8u64) { return .Some(STATUS_ACCESS_VIOLATION) }
     let access: u32 = if (desired & 0x1200_0000u32) != 0u32 {
@@ -407,7 +407,7 @@ pub fn passive_create_section_from_guest_with_path(
     out_va: u64,
     path_va: u64,
     path_len: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let rc = passive_create_section_from_guest(mut st, desired, buf_va, buf_len, handle_flags, out_va)
     if rc == STATUS_SUCCESS && path_va != 0u64 && path_len > 0u64 && path_len <= 4096u64 {
         let h = rd_u64_raw(out_va)
@@ -437,7 +437,7 @@ pub fn passive_create_section_from_guest(
     buf_len: u64,
     handle_flags: u32,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !probe_write(out_va, 8u64) { return STATUS_ACCESS_VIOLATION }
     if buf_va == 0u64 || buf_len == 0u64 || buf_len > PASSIVE_MAX_IMAGE_BYTES {
         return 0xC000_007Bu32
@@ -465,7 +465,7 @@ pub fn nt_create_process_ex(
     debug_h: u64,
     exception_h: u64,
     job_level: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if flags != 0u32 || debug_h != 0u64 || exception_h != 0u64 || job_level != 0u32 || section == 0u64 {
         return STATUS_NOT_SUPPORTED
     }
@@ -636,7 +636,7 @@ pub fn passive_terminate(mut st: NtdllCState, handle: u64, code: u32) -> Option<
     .Some(STATUS_SUCCESS)
 }
 
-pub fn passive_query(
+pub fn passive_query_io(
     st: NtdllCState,
     handle: u64,
     is_section_query: bool,
@@ -644,7 +644,7 @@ pub fn passive_query(
     out_va: u64,
     len: u64,
     ret_va: u64,
-) -> Option<u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let .Some(g) = st.passive.grants.lookup(handle) else { return .None }
     if !is_section_query && class == 37u32 {
         if len != 0u64 && (out_va & 3u64) != 0u64 { return .Some(STATUS_DATATYPE_MISALIGNMENT) }
@@ -715,14 +715,28 @@ pub fn passive_query(
     .Some(STATUS_SUCCESS)
 }
 
-pub fn passive_read_snapshot(
+pub fn passive_query(
+    st: NtdllCState,
+    handle: u64,
+    is_section_query: bool,
+    class: u32,
+    out_va: u64,
+    len: u64,
+    ret_va: u64,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        passive_query_io(st, handle, is_section_query, class, out_va, len, ret_va)
+    }
+}
+
+pub fn passive_read_snapshot_io(
     st: NtdllCState,
     handle: u64,
     address: u64,
     out_va: u64,
     size: u64,
     ret_va: u64,
-) -> Option<u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let .Some(g) = st.passive.grants.lookup(handle) else { return .None }
     if !g.is_process { return .None }
     if (g.access & 0x10u32) == 0u32 { return .Some(STATUS_ACCESS_DENIED) }
@@ -757,4 +771,17 @@ pub fn passive_read_snapshot(
         }
     }
     .Some(STATUS_ACCESS_VIOLATION)
+}
+
+pub fn passive_read_snapshot(
+    st: NtdllCState,
+    handle: u64,
+    address: u64,
+    out_va: u64,
+    size: u64,
+    ret_va: u64,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        passive_read_snapshot_io(st, handle, address, out_va, size, ret_va)
+    }
 }

@@ -50,7 +50,7 @@ priv fn make_minimal_pe64() -> Vec<u8> {
     raw
 }
 
-priv fn mk_write_oa(oa_va: u64, root: u64, us_va: u64, attrs: u32) needs { port_guest_mem.GuestMemSys } {
+priv fn mk_write_oa(oa_va: u64, root: u64, us_va: u64, attrs: u32) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     port_guest_mem.GuestMemSys.zero(oa_va, 48u64)
     wr_u32_raw(oa_va, 48u32)
     wr_u64_raw(oa_va + 8u64, root)
@@ -122,7 +122,7 @@ test "win32_ntdll_c registration, Zw aliases, contract, and idempotent destroy" 
     let st = NtdllCState.new()
     assert data_exports(st).is_empty()
     let .Some(tok_sqm) = export_token(182u32) else { assert false; return }
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         assert dispatch_token(mut st, tok_sqm, Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
         st.destroy()
         assert st.destroyed
@@ -132,7 +132,7 @@ test "win32_ntdll_c registration, Zw aliases, contract, and idempotent destroy" 
 }
 
 test "win32_ntdll_c standalone: IOCP, reserve objects, and CONTEXT_EX" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
     let (buf, buf_len) = mk_alloc(4u64)
     let st = NtdllCState.new()
     provide { NtdllCHost.Unavailable } {
@@ -210,7 +210,7 @@ test "win32_ntdll_c standalone: IOCP, reserve objects, and CONTEXT_EX" {
 }
 
 test "win32_ntdll_c standalone: directory, env, params, 8dot3, wnf, passive582, ntuser, debug" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
     let (buf, buf_len) = mk_alloc(4u64)
     let st = NtdllCState.new()
     provide { NtdllCHost.Unavailable } {
@@ -334,7 +334,7 @@ test "win32_ntdll_c standalone: directory, env, params, 8dot3, wnf, passive582, 
 }
 
 test "win32_ntdll_c standalone: language/NLS and LPC/ALPC lifecycle" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
     let (buf, buf_len) = mk_alloc(8u64)
     let st = NtdllCState.new()
     provide { NtdllCHost.Unavailable } {
@@ -493,7 +493,7 @@ test "win32_ntdll_c standalone: language/NLS and LPC/ALPC lifecycle" {
 }
 
 test "win32_ntdll_c standalone: rtl_sync, rtl_time, user_stack, and fail-closed host ops" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
     let (buf, buf_len) = mk_alloc(2u64)
     let st = NtdllCState.new()
     provide { NtdllCHost.Unavailable } {

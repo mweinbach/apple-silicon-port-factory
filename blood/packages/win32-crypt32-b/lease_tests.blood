@@ -21,7 +21,7 @@ priv layer Crypt32BTestLease(
     }
 }
 
-priv layer Crypt32BLeaseHost(scratch: u64): Crypt32BHost needs { port_guest_mem.GuestMemSys, Crypt32BStateLease } {
+priv layer Crypt32BLeaseHost(scratch: u64): Crypt32BHost needs { port_guest_mem.GuestMemSys, Crypt32BStateLease, win32_rt_base.GuestIo } {
     fn is_readable(addr: u64, len: u64) -> bool { default_va_accessible(addr, len) }
     fn is_writable(addr: u64, len: u64) -> bool { default_va_accessible(addr, len) }
     fn is_valid_callback(addr: u64) -> bool { addr == 0x3000_0001u64 || addr == 0x3000_0002u64 }
@@ -186,7 +186,7 @@ priv layer Crypt32BLeaseHost(scratch: u64): Crypt32BHost needs { port_guest_mem.
 }
 
 test "crypt32_b lease async param replace and close allow reentrant CryptGetAsyncParam" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let sc = port_guest_mem.vm_alloc(0u64, 4096u64, port_guest_mem.PROT_RW, false)?
         defer { let _ = (try port_guest_mem.vm_free(sc, 4096u64)).is_ok() }
         let set_va = DISPATCH_BASE + 63u64 * DISPATCH_STRIDE

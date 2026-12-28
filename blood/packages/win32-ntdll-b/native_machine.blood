@@ -25,7 +25,7 @@ pub fn rtl_open_cross_process_emulator_work_connection(
     _process: u64,
     section: u64,
     address: u64,
-) needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if reg_writable(section, 8u64).is_err() || reg_writable(address, 8u64).is_err() {
         return
     }
@@ -41,7 +41,7 @@ pub fn rtl_wow64_set_thread_context(
 }
 
 /// Shared validator for `ThreadWow64Context` (class 29, 716-byte `WOW64_CONTEXT`).
-pub fn nm_set_wow_context(thread: u64, context: u64, len: u32) -> i32 needs { NtdllBHost } {
+pub fn nm_set_wow_context(thread: u64, context: u64, len: u32) -> i32 needs { NtdllBHost, win32_rt_base.GuestIo } {
     if len != NM_WOW64_CONTEXT_SIZE {
         return STATUS_INFO_LENGTH_MISMATCH
     }
@@ -62,7 +62,7 @@ pub fn rtl_wow64_get_thread_selector_entry(
     info: u64,
     size: u32,
     returned: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if size != 12u32 {
         return STATUS_INFO_LENGTH_MISMATCH
     }
@@ -111,7 +111,7 @@ priv fn nm_change_suspend(
     thread: u64,
     previous: u64,
     suspend: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if previous != 0u64 && reg_writable(previous, 4u64).is_err() {
         return STATUS_ACCESS_VIOLATION
     }
@@ -135,15 +135,15 @@ priv fn nm_change_suspend(
     }
 }
 
-pub fn nt_suspend_thread(thread: u64, previous: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+pub fn nt_suspend_thread(thread: u64, previous: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     nm_change_suspend(thread, previous, true)
 }
 
-pub fn nt_resume_thread(thread: u64, previous: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+pub fn nt_resume_thread(thread: u64, previous: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     nm_change_suspend(thread, previous, false)
 }
 
-pub fn rtl_wow64_suspend_thread(thread: u64, previous: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+pub fn rtl_wow64_suspend_thread(thread: u64, previous: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     nt_suspend_thread(thread, previous)
 }
 
@@ -152,7 +152,7 @@ pub fn nt_convert_between_auxiliary_counter_and_performance_counter(
     from: u64,
     _to: u64,
     _error: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if reg_rd_u64(from).is_err() {
         return STATUS_ACCESS_VIOLATION
     }

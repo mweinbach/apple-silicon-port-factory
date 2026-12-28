@@ -48,7 +48,7 @@ priv fn dbg_write_header(
     backtraces: u64,
     heaps: u64,
     locks: u64,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let hdr = zero_vec(DBG_HEADER_SIZE)
     vec_put_u64_le(mut hdr, 0x08u64, base) // Client
     vec_put_u64_le(mut hdr, 0x10u64, target) // Target
@@ -68,7 +68,7 @@ pub fn rtl_create_query_debug_buffer(
     mut st: NtdllCState,
     max_commit: u32,
     use_event_pair: u8,
-) -> u64 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let reserved = if max_commit == 0u32 {
         DBG_DEFAULT_VIEW
     } else {
@@ -146,14 +146,14 @@ pub fn rtl_destroy_query_debug_buffer(mut st: NtdllCState, buf_va: u64) -> u32 n
 
 /// Publish a serialized payload (`PDI_MODULES`, `PDI_BACKTRACES`, `PDI_HEAPS`,
 /// or `PDI_LOCKS`) into a buffer allocated by `RtlCreateQueryDebugBuffer`.
-pub fn debug_buffer_publish(
+pub fn debug_buffer_publish_io(
     mut st: NtdllCState,
     buf_va: u64,
     expected_gen: u64,
     pid: u64,
     flags: u32,
     payload: [u8],
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let .Some(view_val) = st.debug_bufs.lookup(buf_va) else { return STATUS_INVALID_PARAMETER }
     let view = view_val
     if view.local_size == 0u64 {
@@ -209,12 +209,25 @@ pub fn debug_buffer_publish(
     STATUS_SUCCESS
 }
 
+pub fn debug_buffer_publish(
+    mut st: NtdllCState,
+    buf_va: u64,
+    expected_gen: u64,
+    pid: u64,
+    flags: u32,
+    payload: [u8],
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        debug_buffer_publish_io(mut st, buf_va, expected_gen, pid, flags, payload)
+    }
+}
+
 /// Look up the generation of a tracked debug buffer (for `RtlQueryProcessBackTraceInformation`).
 pub fn debug_buffer_generation(st: NtdllCState, buf_va: u64) -> Option<u64> {
     if st.debug_bufs.lookup(buf_va) is .Some(v) { .Some(v.generation) } else { .None }
 }
 
-pub fn rtl_query_process_heap_information(mut st: NtdllCState, buf_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+pub fn rtl_query_process_heap_information(mut st: NtdllCState, buf_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let .Some(owner) = st.debug_bufs.lookup(buf_va) else { return STATUS_INVALID_PARAMETER }
     let rows = NtdllCHost.heap_enumerate()
     let total = 8u64 + rows.len() * DBG_HEAP_ROW_SIZE
@@ -229,10 +242,10 @@ pub fn rtl_query_process_heap_information(mut st: NtdllCState, buf_va: u64) -> u
         vec_put_u64_le(mut out, off + 16u64, r.allocated)
         vec_put_u64_le(mut out, off + 24u64, r.committed)
     }
-    debug_buffer_publish(mut st, buf_va, owner.generation, NtdllCHost.process_id().to_u64(), PDI_HEAPS, out.view_of())
+    debug_buffer_publish_io(mut st, buf_va, owner.generation, NtdllCHost.process_id().to_u64(), PDI_HEAPS, out.view_of())
 }
 
-pub fn rtl_query_process_lock_information(mut st: NtdllCState, buf_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+pub fn rtl_query_process_lock_information(mut st: NtdllCState, buf_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let .Some(owner) = st.debug_bufs.lookup(buf_va) else { return STATUS_INVALID_PARAMETER }
     let snaps = NtdllCHost.snapshot_locks()
     let count = snaps.len()
@@ -255,10 +268,10 @@ pub fn rtl_query_process_lock_information(mut st: NtdllCState, buf_va: u64) -> u
         vec_put_u32_le(mut out, off + 0x28u64, s.waiting_shared)
         vec_put_u32_le(mut out, off + 0x2Cu64, s.waiting_exclusive)
     }
-    debug_buffer_publish(mut st, buf_va, owner.generation, NtdllCHost.process_id().to_u64(), PDI_LOCKS, out.view_of())
+    debug_buffer_publish_io(mut st, buf_va, owner.generation, NtdllCHost.process_id().to_u64(), PDI_LOCKS, out.view_of())
 }
 
-priv fn debug_current_pid() -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+priv fn debug_current_pid() -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let teb = win32_rt_base.tls_get_teb()
     if teb != 0u64 {
         let low = (rd_u64_raw(teb + win32_abi_core.TEB_CLIENT_ID_PROCESS) & 0xFFFF_FFFFu64).to_u32()
@@ -272,7 +285,7 @@ pub fn rtl_query_process_debug_information(
     process_id: u64,
     flags: u32,
     buf_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let saved_le = get_last_error()
     defer set_last_error(saved_le)
     if process_id != debug_current_pid().to_u64() { return STATUS_INVALID_CID }
@@ -280,7 +293,7 @@ pub fn rtl_query_process_debug_information(
         if NtdllCHost.query_backtraces_raw() is .Some(raw) {
             if buf_va == 0u64 { return STATUS_INVALID_PARAMETER }
             let .Some(owner) = st.debug_bufs.lookup(buf_va) else { return STATUS_INVALID_PARAMETER }
-            return debug_buffer_publish(mut st, buf_va, owner.generation, debug_current_pid().to_u64(), PDI_BACKTRACES, raw.view_of())
+            return debug_buffer_publish_io(mut st, buf_va, owner.generation, debug_current_pid().to_u64(), PDI_BACKTRACES, raw.view_of())
         }
         return NtdllCHost.query_backtraces(buf_va)
     }
@@ -317,7 +330,7 @@ pub fn rtl_query_process_debug_information(
         }
         vec_put_u16_le(mut out, off + 0x26u64, base_off)
     }
-    debug_buffer_publish(mut st, buf_va, owner.generation, process_id, PDI_MODULES, out.view_of())
+    debug_buffer_publish_io(mut st, buf_va, owner.generation, process_id, PDI_MODULES, out.view_of())
 }
 
 // ---------------------------------------------------------------------------
@@ -506,7 +519,7 @@ pub fn rtl_create_tag_heap(
     _flags: u32,
     prefix_va: u64,
     names_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if !heap_ext_is_valid(handle) || names_va == 0u64 { return 0u32 }
     let raw_prefix: Vec<u16> = if prefix_va == 0u64 {
         []
@@ -607,7 +620,7 @@ pub fn rtl_query_tag_heap(
     tag_index: u16,
     reset_counters: u8,
     info_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if !heap_ext_is_valid(handle) { return 0u64 }
     if info_va != 0u64 && !probe_write(info_va, 16u64) { return 0u64 }
     let proc_h = NtdllCHost.process_heap()
@@ -674,7 +687,7 @@ pub fn rtl_usage_heap(
     handle: u64,
     flags: u32,
     usage_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if usage_va == 0u64 { return STATUS_INVALID_PARAMETER }
     if !probe_write(usage_va, RTL_HEAP_USAGE_SIZE) { return STATUS_ACCESS_VIOLATION }
     if rd_u32_raw(usage_va).to_u64() != RTL_HEAP_USAGE_SIZE { return STATUS_INVALID_PARAMETER }

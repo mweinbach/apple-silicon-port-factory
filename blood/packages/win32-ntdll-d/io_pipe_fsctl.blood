@@ -97,7 +97,7 @@ pub fn is_mailslot_root_path(path: str) -> bool {
 
 pub fn pipe_timeout_ms(
     timeout: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if timeout == 0u64 { return 0u32 }
     let b = checked_read(timeout, 8u64)?
     let raw = le_u64(b.view_of(), 0u64).cast_signed()
@@ -109,7 +109,7 @@ pub fn pipe_timeout_ms(
 
 pub fn mailslot_timeout_ms(
     timeout: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if timeout == 0u64 { return 0xFFFF_FFFFu32 }
     let b = checked_read(timeout, 8u64)?
     let raw_u = le_u64(b.view_of(), 0u64)
@@ -139,7 +139,7 @@ priv fn wait_pipe_timeout_ms(specified: bool, raw_u: u64) -> u32 needs { NtdllDH
     if ms < 1u64 { 1u32 } else if ms > 0xFFFF_FFFEu64 { 0xFFFF_FFFEu32 } else { ms.to_u32() }
 }
 
-pub fn write_iosb_status(iosb: u64, status: i32) needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+pub fn write_iosb_status(iosb: u64, status: i32) needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     let _ = checked_wr_u32(iosb, status.cast_unsigned())
 }
 
@@ -147,7 +147,7 @@ pub fn write_iosb_full(
     iosb: u64,
     status: i32,
     info: u64,
-) needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     let _ = checked_wr_u32(iosb, status.cast_unsigned())
     let _ = checked_wr_u64(wrapping_add_u64(iosb, 8u64), info)
 }
@@ -173,7 +173,7 @@ priv fn finish_pipe_op(
     overlapped: bool,
     res: PipeOpRes,
     inv_handle_status: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     match res {
         .Done(bytes) => {
             NtdllDHost.file_complete_native_io(handle, event_h, iosb, apc_ctx, STATUS_SUCCESS.cast_unsigned(), bytes, true)
@@ -203,7 +203,7 @@ pub fn fsctl_pipe_listen(
     event_h: u64,
     iosb: u64,
     apc_ctx: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     let flags: u32 = match try query_pipe_flags(handle) {
         .Ok(v) => v.cast_unsigned()
         .Err(NtErr.Code(c)) => {
@@ -262,7 +262,7 @@ pub fn fsctl_pipe_peek(
     apc_ctx: u64,
     out_buf: u64,
     out_len: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     let hdr_size: u64 = 16u64
     if out_len.to_u64() < hdr_size { return STATUS_INFO_LENGTH_MISMATCH }
     if !pipe_access_ok(file_access, true, false) { return STATUS_ACCESS_DENIED }
@@ -305,10 +305,10 @@ pub fn fsctl_pipe_peek(
     let left = peek.2
     let msg_len = if is_message && avail > 0u32 { saturating_add32(read_bytes, left) } else { 0u32 }
     if !guest_writable(out_buf, hdr_size + copied) { return STATUS_ACCESS_VIOLATION }
-    port_guest_mem.GuestMemSys.wr_u32(out_buf, FILE_PIPE_CONNECTED_STATE)
-    port_guest_mem.GuestMemSys.wr_u32(out_buf + 4u64, avail)
-    port_guest_mem.GuestMemSys.wr_u32(out_buf + 8u64, 0u32)
-    port_guest_mem.GuestMemSys.wr_u32(out_buf + 12u64, msg_len)
+    let _ = win32_rt_base.wr_u32_io(out_buf, FILE_PIPE_CONNECTED_STATE)
+    let _ = win32_rt_base.wr_u32_io(out_buf + 4u64, avail)
+    let _ = win32_rt_base.wr_u32_io(out_buf + 8u64, 0u32)
+    let _ = win32_rt_base.wr_u32_io(out_buf + 12u64, msg_len)
     if copied > 0u64 {
         guest_write_slice(out_buf + hdr_size, peek.0.view_of()[0u64..copied])
     }
@@ -328,7 +328,7 @@ pub fn fsctl_pipe_transceive(
     in_len: u32,
     out_buf: u64,
     out_len: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     if !pipe_access_ok(file_access, true, true) { return STATUS_ACCESS_DENIED }
     let flags: u32 = match try query_pipe_flags(handle) {
         .Ok(v) => v.cast_unsigned()
@@ -371,7 +371,7 @@ pub fn fsctl_pipe_get_conn_attr(
     in_len: u32,
     out_buf: u64,
     out_len: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     if in_len == 0u32 || in_len > 32u32 { return STATUS_ILLEGAL_FUNCTION }
     let raw = match try checked_read(in_buf, in_len.to_u64()) {
         .Ok(v) => v
@@ -465,7 +465,7 @@ pub fn fsctl_pipe_wait(
     apc_ctx: u64,
     in_buf: u64,
     in_len: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     if in_len < 16u32 { return STATUS_INVALID_PARAMETER }
     let buf = match try checked_read(in_buf, in_len.to_u64()) {
         .Ok(v) => v
@@ -502,16 +502,16 @@ pub fn fsctl_get_object_id(
     apc_ctx: u64,
     out_buf: u64,
     out_len: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     if (file_kind != FILE_KIND_DISK && file_kind != FILE_KIND_DIR) || !has_host_path {
         return STATUS_INVALID_DEVICE_REQUEST
     }
     if out_len < 64u32 { return STATUS_BUFFER_TOO_SMALL }
     let .Some(st) = NtdllDHost.file_stat_dev_ino(handle) else { return STATUS_UNSUCCESSFUL }
     if !guest_writable(out_buf, 64u64) { return STATUS_ACCESS_VIOLATION }
-    port_guest_mem.GuestMemSys.zero(out_buf, 64u64)
-    port_guest_mem.GuestMemSys.wr_u64(out_buf, st.dev)
-    port_guest_mem.GuestMemSys.wr_u64(out_buf + 8u64, st.ino)
+    let _ = win32_rt_base.zero_io(out_buf, 64u64)
+    let _ = win32_rt_base.wr_u64_io(out_buf, st.dev)
+    let _ = win32_rt_base.wr_u64_io(out_buf + 8u64, st.ino)
     NtdllDHost.file_complete_native_io(handle, event_h, iosb, apc_ctx, STATUS_SUCCESS.cast_unsigned(), 64u64, true)
     STATUS_SUCCESS
 }
@@ -527,7 +527,7 @@ pub fn fsctl_via_ioctl(
     in_len: u32,
     out_buf: u64,
     out_len: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     if file_kind != FILE_KIND_DISK && file_kind != FILE_KIND_DIR && file_kind != FILE_KIND_DEVICE {
         return STATUS_INVALID_DEVICE_REQUEST
     }

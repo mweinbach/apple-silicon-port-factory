@@ -120,7 +120,7 @@ priv fn resolve_account_handle(
 
 priv fn read_privilege_set(
     addr: u64,
-) -> (i32, Vec<LuidAttr>) needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> (i32, Vec<LuidAttr>) needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if addr == 0u64 { return (STATUS_INVALID_PARAMETER, Vec.new()) }
     let .Some(hdr) = lsa_read_fixed(addr, 8u64) else {
         return (STATUS_INVALID_PARAMETER, Vec.new())
@@ -172,7 +172,7 @@ pub fn lsa_create_account(
     account_sid: u64,
     desired_access: u32,
     account_handle: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let outs: Vec<(u64, u64)> = [(account_handle, 8u64)]
     if account_handle == 0u64 || !valid_outputs(outs.view_of()) {
         return STATUS_INVALID_PARAMETER
@@ -211,7 +211,7 @@ pub fn lsa_add_privileges_to_account(
     mut state: Advapi32BState,
     account_handle: u64,
     privileges: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if privileges == 0u64 { return STATUS_INVALID_PARAMETER }
     let (hst, obj_id) = resolve_account_handle(state, account_handle, ACCOUNT_ADJUST_PRIVILEGES)
     if hst != STATUS_SUCCESS { return hst }
@@ -245,7 +245,7 @@ pub fn lsa_remove_privileges_from_account(
     account_handle: u64,
     all_privileges: u8,
     privileges: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let remove_all = all_privileges != 0u8
     if (remove_all && privileges != 0u64) || (!remove_all && privileges == 0u64) {
         return STATUS_INVALID_PARAMETER
@@ -340,7 +340,7 @@ pub fn accounts_open_account(
     sid: u64,
     desired: u32,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let outs: Vec<(u64, u64)> = [(out, 8u64)]
     if out == 0u64 || !valid_outputs(outs.view_of()) { return STATUS_INVALID_PARAMETER }
     let _ = guest_write_u64(out, 0u64)
@@ -365,7 +365,7 @@ pub fn accounts_get_system_access(
     state: Advapi32BState,
     handle: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let (hst, obj_id) = resolve_account_handle(state, handle, ACCOUNT_VIEW)
     if hst != STATUS_SUCCESS { return hst }
     let outs: Vec<(u64, u64)> = [(out, 4u64)]
@@ -382,7 +382,7 @@ pub fn accounts_enumerate_privileges(
     mut state: Advapi32BState,
     handle: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let outs: Vec<(u64, u64)> = [(out, 8u64)]
     if out == 0u64 || !valid_outputs(outs.view_of()) { return STATUS_INVALID_PARAMETER }
     let _ = guest_write_u64(out, 0u64)
@@ -414,7 +414,7 @@ pub fn accounts_enumerate(
     out: u64,
     preferred: u32,
     count: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let outs: Vec<(u64, u64)> = [(cursor, 4u64), (out, 8u64), (count, 4u64)]
     if cursor == 0u64 || out == 0u64 || count == 0u64 || !valid_outputs(outs.view_of()) {
         return STATUS_INVALID_PARAMETER

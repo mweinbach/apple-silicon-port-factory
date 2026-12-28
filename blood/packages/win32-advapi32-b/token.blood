@@ -268,7 +268,7 @@ pub fn set_thread_token(
     mut state: Advapi32BState,
     thread_ptr: u64,
     token: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if thread_ptr != 0u64 {
         let .Ok(raw) = (try guest_read_vec_err(thread_ptr, 8u64)) else {
             return fail_bool(ERROR_NOACCESS)
@@ -338,7 +338,7 @@ pub fn impersonate_anonymous_token(
 priv fn read_sid_attr_list(
     addr: u64,
     count: u32,
-) -> Vec<SidAttr> needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+) -> Vec<SidAttr> needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } fails { HostWin32Error } {
     if count == 0u32 { return Vec.new() }
     if count > 4096u32 { fail HostWin32Error { code: ERROR_INVALID_PARAMETER } }
     let ec = io_check(addr, count.to_u64() * 16u64, false)
@@ -361,7 +361,7 @@ priv fn read_sid_attr_list(
 priv fn read_luid_attr_list(
     addr: u64,
     count: u32,
-) -> Vec<LuidAttr> needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+) -> Vec<LuidAttr> needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } fails { HostWin32Error } {
     if count == 0u32 { return Vec.new() }
     if count > 4096u32 { fail HostWin32Error { code: ERROR_INVALID_PARAMETER } }
     let ec = io_check(addr, count.to_u64() * 12u64, false)
@@ -379,7 +379,7 @@ priv fn check_previous_slots(
     cap: u32,
     returned: u64,
     need: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if previous == 0u64 { return ERROR_SUCCESS }
     if returned == 0u64 { return ERROR_INVALID_PARAMETER }
     let sz = if need < cap.to_u64() { need } else { cap.to_u64() }
@@ -395,7 +395,7 @@ pub fn write_token_groups_buf(
     buf: u64,
     buf_len: u32,
     ret_len: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let entries_sz = groups.len() * 16u64
     let sids_sz: u64 = 0u64
     for i in 0..groups.len() { sids_sz += groups[i].sid.len() }
@@ -446,6 +446,20 @@ pub fn adjust_token_privileges_inner(
     previous: u64,
     returned: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        adjust_token_privileges_inner_io(mut state, token, disable_all, new_ptr, cap, previous, returned)
+    }
+}
+
+pub fn adjust_token_privileges_inner_io(
+    mut state: Advapi32BState,
+    token: u64,
+    disable_all: i32,
+    new_ptr: u64,
+    cap: u32,
+    previous: u64,
+    returned: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let needed = TOKEN_ADJUST_PRIVILEGES | (if previous == 0u64 { 0u32 } else { TOKEN_QUERY })
     let tok = match (try resolve_token_handle(mut state, token, needed)) {
         .Ok(t) => t
@@ -526,7 +540,7 @@ pub fn adjust_token_groups(
     cap: u32,
     previous: u64,
     returned: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let needed = TOKEN_ADJUST_GROUPS | (if previous == 0u64 { 0u32 } else { TOKEN_QUERY })
     let tok = match (try resolve_token_handle(mut state, token, needed)) {
         .Ok(t) => t
@@ -612,7 +626,7 @@ pub fn create_restricted_token(
     restricted_count: u32,
     restricted: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if (flags & bnot32(0xFu32)) != 0u32 { return fail_bool(ERROR_INVALID_PARAMETER) }
     let obj = match (try resolve_token_handle(mut state, existing, TOKEN_DUPLICATE)) {
         .Ok(t) => t
@@ -697,7 +711,7 @@ pub fn create_restricted_token(
     WIN32_TRUE
 }
 
-priv fn read_default_acl(ptr: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+priv fn read_default_acl(ptr: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } fails { HostWin32Error } {
     if ptr == 0u64 { return Vec.new() }
     let hdr = guest_read_vec_err(ptr, 8u64)?
     let sz = rd16(hdr.view_of(), 2u64).to_u64()
@@ -713,7 +727,7 @@ pub fn set_token_information(
     class: u32,
     data: u64,
     len: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let access = if class == 12u32 { TOKEN_ADJUST_SESSIONID } else { TOKEN_ADJUST_DEFAULT }
     let tok = match (try resolve_token_handle(mut state, token, access)) {
         .Ok(t) => t
@@ -765,7 +779,7 @@ pub fn set_token_information(
         }
         return WIN32_TRUE
     }
-    let val4 = port_guest_mem.GuestMemSys.rd_u32(data)
+    let val4 = (win32_rt_base.rd_u32_io(data) ?? 0u32)
     if class == 26u32 {
         return if val4 == 0u32 { WIN32_TRUE } else { fail_bool(ERROR_PRIVILEGE_NOT_HELD) }
     }
@@ -785,7 +799,7 @@ pub fn set_token_information(
     if class == 24u32 {
         return if val4 == 0u32 { WIN32_TRUE } else { fail_bool(ERROR_ACCESS_DENIED) }
     }
-    let ptr = port_guest_mem.GuestMemSys.rd_u64(data)
+    let ptr = (win32_rt_base.rd_u64_io(data) ?? 0u64)
     let .Some(td) = snapshot_token_data(state, tok.data_id) else {
         return fail_bool(ERROR_INVALID_HANDLE)
     }

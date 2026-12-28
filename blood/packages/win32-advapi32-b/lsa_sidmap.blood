@@ -75,11 +75,11 @@ priv fn is_direct_child_sid(domain_sid: [u8], account_sid: [u8]) -> bool {
     true
 }
 
-priv fn snm_read_name(addr: u64, allow_empty: bool) -> Option<str> needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+priv fn snm_read_name(addr: u64, allow_empty: bool) -> Option<str> needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if addr == 0u64 || !guest_accessible(addr, 16u64, false) { return .None }
-    let len = port_guest_mem.GuestMemSys.rd_u16(addr).to_u64()
-    let max = port_guest_mem.GuestMemSys.rd_u16(addr + 2u64).to_u64()
-    let buf = port_guest_mem.GuestMemSys.rd_u64(addr + 8u64)
+    let len = (win32_rt_base.rd_u16_io(addr) ?? 0u16).to_u64()
+    let max = (win32_rt_base.rd_u16_io(addr + 2u64) ?? 0u16).to_u64()
+    let buf = (win32_rt_base.rd_u64_io(addr + 8u64) ?? 0u64)
     if len > max || (len & 1u64) != 0u64 { return .None }
     if len == 0u64 { return if allow_empty { .Some("") } else { .None } }
     if buf == 0u64 || (len / 2u64) > SNM_MAX_NAME_CHARS { return .None }
@@ -95,12 +95,12 @@ priv struct ParsedSnmAdd {
     sid: Vec<u8>
 }
 
-priv fn snm_parse_add(addr: u64) -> Option<ParsedSnmAdd> needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+priv fn snm_parse_add(addr: u64) -> Option<ParsedSnmAdd> needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if addr == 0u64 || !guest_accessible(addr, SNM_ADD_SIZE, false) { return .None }
     let .Some(domain) = snm_read_name(addr, false) else { return .None }
     let .Some(account) = snm_read_name(addr + 16u64, true) else { return .None }
-    let sid_ptr = port_guest_mem.GuestMemSys.rd_u64(addr + 32u64)
-    let flags = port_guest_mem.GuestMemSys.rd_u32(addr + 40u64)
+    let sid_ptr = (win32_rt_base.rd_u64_io(addr + 32u64) ?? 0u64)
+    let flags = (win32_rt_base.rd_u32_io(addr + 40u64) ?? 0u32)
     if flags != 0u32 || sid_ptr == 0u64 { return .None }
     let .Ok(sid) = (try read_sid_bytes(sid_ptr)) else { return .None }
     if sid[1u64] == 0u8 { return .None }
@@ -216,6 +216,17 @@ pub fn lsa_lookup_manage_sid_name_mapping(
     operation_input: u64,
     operation_output: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        lsa_lookup_manage_sid_name_mapping_io(mut state, operation_type, operation_input, operation_output)
+    }
+}
+
+pub fn lsa_lookup_manage_sid_name_mapping_io(
+    mut state: Advapi32BState,
+    operation_type: u32,
+    operation_input: u64,
+    operation_output: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let r: Vec<(u64, u64)> = [(operation_output, 8u64)]
     if operation_output == 0u64 || !valid_outputs(r.view_of()) {
         return STATUS_INVALID_PARAMETER
@@ -253,8 +264,8 @@ pub fn lsa_lookup_manage_sid_name_mapping(
             let _ = guest_write_u64(operation_output, 0u64)
             return STATUS_INVALID_PARAMETER
         }
-        let count = port_guest_mem.GuestMemSys.rd_u32(operation_input).to_u64()
-        let mptr = port_guest_mem.GuestMemSys.rd_u64(operation_input + 8u64)
+        let count = (win32_rt_base.rd_u32_io(operation_input) ?? 0u32).to_u64()
+        let mptr = (win32_rt_base.rd_u64_io(operation_input + 8u64) ?? 0u64)
         if count == 0u64 || count > SNM_MAX_BATCH || mptr == 0u64
             || !guest_accessible(mptr, count * SNM_ADD_SIZE, false)
         {

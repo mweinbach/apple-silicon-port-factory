@@ -68,7 +68,7 @@ pub fn lsa_check_lookup(state: Advapi32BState, handle: u64) -> i32 {
 pub fn lsa_read_fixed(
     addr: u64,
     len: u64,
-) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if addr == 0u64 { return .None }
     guest_read_vec(addr, len)
 }
@@ -76,7 +76,7 @@ pub fn lsa_read_fixed(
 /// Read an unaligned Win64 `LSA_UNICODE_STRING` into UTF-16 code units.
 pub fn lsa_read_unicode_units(
     addr: u64,
-) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let .Some(raw) = lsa_read_fixed(addr, 16u64) else { return .None }
     let byte_len = rd16(raw.view_of(), 0u64).to_u64()
     let max_len = rd16(raw.view_of(), 2u64).to_u64()
@@ -98,7 +98,7 @@ pub fn lsa_read_unicode_units(
 
 pub fn lsa_read_unicode_string(
     addr: u64,
-) -> Option<str> needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> Option<str> needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let .Some(units) = lsa_read_unicode_units(addr) else { return .None }
     decode_utf16_units_strict(units.view_of())
 }
@@ -106,7 +106,7 @@ pub fn lsa_read_unicode_string(
 /// Read a guest SID returning `STATUS_INVALID_SID` for null/invalid/inaccessible.
 pub fn lsa_read_guest_sid(
     addr: u64,
-) -> (i32, Vec<u8>) needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> (i32, Vec<u8>) needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let .Some(hdr) = lsa_read_fixed(addr, 8u64) else {
         return (STATUS_INVALID_SID, Vec.new())
     }
@@ -130,7 +130,7 @@ pub fn lsa_read_guest_sid(
 /// Read a guest SID returning `STATUS_INVALID_PARAMETER` on NULL, else `STATUS_INVALID_SID`.
 pub fn lsa_read_sid_param(
     addr: u64,
-) -> (i32, Vec<u8>) needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> (i32, Vec<u8>) needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if addr == 0u64 {
         return (STATUS_INVALID_PARAMETER, Vec.new())
     }
@@ -209,7 +209,7 @@ pub fn lsa_block_string(mut b: LsaBlock, field: u64, name: str) {
 pub fn lsa_block_materialize(
     mut state: Advapi32BState,
     b: LsaBlock,
-) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let base = alloc_lsa_bytes(mut state, b.data.view_of())
     if base == 0u64 { return 0u64 }
     for i in 0..b.links.len() {
@@ -223,7 +223,7 @@ pub fn lsa_block_publish(
     mut state: Advapi32BState,
     b: LsaBlock,
     out_ptr: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let base = lsa_block_materialize(mut state, b)
     if base == 0u64 { return STATUS_NO_MEMORY }
     if out_ptr != 0u64 {
@@ -288,7 +288,7 @@ pub fn lsa_open_policy(
     attributes: u64,
     desired_access: u32,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let outs: Vec<(u64, u64)> = [(out, 8u64)]
     if out == 0u64 || !valid_outputs(outs.view_of()) {
         return STATUS_INVALID_PARAMETER
@@ -363,7 +363,7 @@ pub fn lsa_enumerate_privileges(
     buffer: u64,
     preferred: u32,
     returned: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let outs: Vec<(u64, u64)> = [(cursor, 4u64), (buffer, 8u64), (returned, 4u64)]
     if cursor == 0u64 || buffer == 0u64 || returned == 0u64 || !valid_outputs(outs.view_of()) {
         return STATUS_INVALID_PARAMETER
@@ -408,7 +408,7 @@ pub fn lsa_lookup_privilege_name(
     handle: u64,
     luid: u64,
     name_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let outs: Vec<(u64, u64)> = [(name_out, 8u64)]
     if name_out == 0u64 || !valid_outputs(outs.view_of()) {
         return STATUS_INVALID_PARAMETER
@@ -433,7 +433,7 @@ pub fn lsa_lookup_privilege_display_name(
     name: u64,
     display: u64,
     language: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let outs: Vec<(u64, u64)> = [(display, 8u64), (language, 2u64)]
     if display == 0u64 || language == 0u64 || name == 0u64 || !valid_outputs(outs.view_of()) {
         return STATUS_INVALID_PARAMETER
@@ -563,7 +563,7 @@ priv fn batch_by_sid(
     mut batch: LsaBatch,
     state: Advapi32BState,
     addr: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let (st, sid) = lsa_read_guest_sid(addr)
     if st != STATUS_SUCCESS { return st }
     if known_sid(state, sid.view_of()) is .Some((acct, dom, usage)) {
@@ -648,7 +648,7 @@ priv fn lsa_lookup_inner(
     domains_out: u64,
     trans_out: u64,
     mode: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let st = lsa_check_lookup(state, policy)
     if st != STATUS_SUCCESS { return st }
     let outs: Vec<(u64, u64)> = [(domains_out, 8u64), (trans_out, 8u64)]
@@ -711,7 +711,7 @@ pub fn lsa_lookup_names(
     names: u64,
     domains: u64,
     sids: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     lsa_lookup_inner(mut state, policy, 0u32, count, names, domains, sids, 0u32)
 }
 
@@ -724,6 +724,20 @@ pub fn lsa_lookup_names_2(
     domains: u64,
     sids: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        lsa_lookup_names_2_io(mut state, policy, flags, count, names, domains, sids)
+    }
+}
+
+pub fn lsa_lookup_names_2_io(
+    mut state: Advapi32BState,
+    policy: u64,
+    flags: u32,
+    count: u32,
+    names: u64,
+    domains: u64,
+    sids: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     lsa_lookup_inner(mut state, policy, flags, count, names, domains, sids, 1u32)
 }
 
@@ -735,6 +749,19 @@ pub fn lsa_lookup_sids(
     domains: u64,
     names: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        lsa_lookup_sids_io(mut state, policy, count, sids, domains, names)
+    }
+}
+
+pub fn lsa_lookup_sids_io(
+    mut state: Advapi32BState,
+    policy: u64,
+    count: u32,
+    sids: u64,
+    domains: u64,
+    names: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     lsa_lookup_inner(mut state, policy, 0u32, count, sids, domains, names, 2u32)
 }
 
@@ -832,7 +859,7 @@ pub fn lsa_get_user_name(
     mut state: Advapi32BState,
     user: u64,
     domain: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let outs: Vec<(u64, u64)> = [(user, 8u64), (domain, 8u64)]
     if user == 0u64 || !valid_outputs(outs.view_of()) {
         return STATUS_INVALID_PARAMETER
@@ -869,7 +896,7 @@ pub fn lsa_query_information_policy(
     handle: u64,
     class: u32,
     output: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let outs: Vec<(u64, u64)> = [(output, 8u64)]
     if output == 0u64 || !valid_outputs(outs.view_of()) {
         return STATUS_INVALID_PARAMETER
@@ -959,14 +986,14 @@ pub fn lsa_set_information_policy(
 // Account & trusted-domain forwarding entry points (`policy_state.rs`)
 // ---------------------------------------------------------------------------
 
-priv fn lsa_valid_array_output(out: u64, count: u64) -> bool needs { Advapi32BHost } {
+priv fn lsa_valid_array_output(out: u64, count: u64) -> bool needs { Advapi32BHost, win32_rt_base.GuestIo } {
     let outs: Vec<(u64, u64)> = [(out, 8u64), (count, 4u64)]
     out != 0u64 && count != 0u64 && valid_outputs(outs.view_of())
 }
 
 priv fn lsa_read_right_name(
     addr: u64,
-) -> (i32, str) needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> (i32, str) needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let .Some(name) = lsa_read_unicode_string(addr) else {
         return (STATUS_INVALID_PARAMETER, "")
     }
@@ -982,7 +1009,7 @@ pub fn lsa_open_account(
     sid: u64,
     desired: u32,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     accounts_open_account(mut state, policy, sid, desired, out)
 }
 
@@ -990,7 +1017,7 @@ pub fn lsa_get_system_access_account(
     state: Advapi32BState,
     handle: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     accounts_get_system_access(state, handle, out)
 }
 
@@ -998,7 +1025,7 @@ pub fn lsa_enumerate_privileges_of_account(
     mut state: Advapi32BState,
     handle: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     accounts_enumerate_privileges(mut state, handle, out)
 }
 
@@ -1008,7 +1035,7 @@ pub fn lsa_enumerate_account_rights(
     sid: u64,
     out: u64,
     count: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if !lsa_valid_array_output(out, count) { return STATUS_INVALID_PARAMETER }
     let _ = guest_write_u64(out, 0u64)
     let _ = guest_write_u32(count, 0u32)
@@ -1038,7 +1065,7 @@ pub fn lsa_enumerate_accounts_with_user_right(
     name: u64,
     out: u64,
     count: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if !lsa_valid_array_output(out, count) { return STATUS_INVALID_PARAMETER }
     let _ = guest_write_u64(out, 0u64)
     let _ = guest_write_u32(count, 0u32)
@@ -1071,7 +1098,7 @@ pub fn lsa_enumerate_accounts(
     out: u64,
     preferred: u32,
     count: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     accounts_enumerate(mut state, handle, cursor, out, preferred, count)
 }
 
@@ -1082,7 +1109,7 @@ pub fn lsa_enumerate_trusted_domains(
     out: u64,
     preferred: u32,
     count: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     trust_enumerate(mut state, handle, cursor, out, preferred, count, false)
 }
 
@@ -1093,7 +1120,7 @@ pub fn lsa_enumerate_trusted_domains_ex(
     out: u64,
     preferred: u32,
     count: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     trust_enumerate(mut state, handle, cursor, out, preferred, count, true)
 }
 
@@ -1105,7 +1132,7 @@ priv fn lsa_change_rights_inner(
     count: u32,
     remove: bool,
     remove_all: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let st = lsa_check_lookup(state, handle)
     if st != STATUS_SUCCESS { return st }
     let (sst, sid_bytes) = lsa_read_guest_sid(sid)
@@ -1140,7 +1167,7 @@ pub fn lsa_add_account_rights(
     sid: u64,
     names: u64,
     count: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     lsa_change_rights_inner(mut state, handle, sid, names, count, false, false)
 }
 
@@ -1151,7 +1178,7 @@ pub fn lsa_remove_account_rights(
     all: u8,
     names: u64,
     count: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     lsa_change_rights_inner(mut state, handle, sid, names, count, true, all != 0u8)
 }
 
@@ -1161,7 +1188,7 @@ pub fn lsa_query_trusted_domain_info(
     sid: u64,
     class: u32,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     trust_query_by_sid(mut state, handle, sid, class, out)
 }
 
@@ -1171,7 +1198,7 @@ pub fn lsa_query_trusted_domain_info_by_name(
     name: u64,
     class: u32,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     trust_query_by_name(mut state, handle, name, class, out)
 }
 
@@ -1181,7 +1208,7 @@ pub fn lsa_open_trusted_domain_by_name(
     name: u64,
     access: u32,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     trust_open_by_name(mut state, handle, name, access, out)
 }
 
@@ -1191,7 +1218,7 @@ pub fn lsa_set_trusted_domain_information(
     sid: u64,
     class: u32,
     data: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     trust_set_by_sid(mut state, handle, sid, class, data)
 }
 
@@ -1201,7 +1228,7 @@ pub fn lsa_set_trusted_domain_info_by_name(
     name: u64,
     class: u32,
     data: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     trust_set_by_name(mut state, handle, name, class, data)
 }
 
@@ -1209,7 +1236,7 @@ pub fn lsa_delete_trusted_domain(
     mut state: Advapi32BState,
     handle: u64,
     sid: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     trust_delete_by_sid(mut state, handle, sid)
 }
 
@@ -1220,6 +1247,6 @@ pub fn lsa_create_trusted_domain_ex(
     auth: u64,
     access: u32,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     trust_create_ex(mut state, handle, domain, auth, access, out)
 }

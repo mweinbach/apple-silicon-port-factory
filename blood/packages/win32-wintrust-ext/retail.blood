@@ -83,7 +83,7 @@ priv fn retail_find_cert_ext(
     cert_ctx: u64,
     cert_info: u64,
     oid: str,
-) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let .Ok(c_ext) = try g_read_u32(cert_info, 0xC0u64) else { return .None }
     let .Ok(rg_ext) = try g_read_u64(cert_info, 0xC8u64) else { return .None }
     if c_ext > 0u32 && c_ext <= 256u32 && rg_ext != 0u64 {
@@ -154,7 +154,7 @@ priv fn retail_check_aki_match(
     child_ctx: u64,
     child_info: u64,
     issuer_info: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let oid = if v2 { OID_STR_AKI_V2 } else { OID_STR_AKI_V1 }
     let .Some(ext) = retail_find_cert_ext(child_ctx, child_info, oid) else { return false }
     let eb = ext.view_of()
@@ -224,7 +224,7 @@ priv fn retail_score_issuer(
     issuer_ctx: u64,
     verify_ft: u64,
     sig_check_flags: u32,
-) -> (u32, u32) needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+) -> (u32, u32) needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let conf = 0u32
     if (sig_check_flags & CERT_STORE_SIGNATURE_FLAG) == 0u32 {
         conf = conf | CONF_SIG
@@ -268,7 +268,7 @@ priv fn retail_valid_blob(
     base: u64,
     len_off: u64,
     ptr_off: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let .Ok(n) = try g_read_u32(base, len_off) else { return false }
     if n == 0u32 || n.to_u64() > MAX_CERT_DER_BYTES { return false }
     let .Ok(p) = try g_read_u64(base, ptr_off) else { return false }
@@ -282,7 +282,7 @@ priv fn retail_valid_blob(
 priv fn op_crypt_sip_get_info(
     mut state: WintrustExtState,
     a: Win64Args,
-) needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+) needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let out = a.rcx
     if (try g_span(out, 16u64, true)).is_err() {
         set_last_error(ERROR_INVALID_PARAMETER)
@@ -335,7 +335,7 @@ priv fn retail_free_local(
 priv fn op_mscat_construct_hash_tag(
     mut state: WintrustExtState,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let cb_digest = low_u32(a.rcx)
     let pb_digest = a.rdx
     let out = a.r8
@@ -392,7 +392,7 @@ priv fn op_mscat_free_hash_tag(
 priv fn op_trust_decode(
     mut state: WintrustExtState,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let out_ptr = a.rdx
     let out_cb = a.r8
     let cb_hint = low_u32(a.r9)
@@ -490,7 +490,7 @@ priv fn op_trust_decode(
 priv fn op_trust_free_decode(
     mut state: WintrustExtState,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let slot = a.rdx
     let .Ok(ptr) = try g_read_u64(slot, 0u64) else {
         return fail_bool(ERROR_INVALID_PARAMETER)
@@ -514,7 +514,7 @@ priv fn op_trust_free_decode(
 
 priv fn op_trust_find_issuer_certificate(
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let child = a.rcx
     let c_stores = low_u32(a.r8)
     let stores = a.r9
@@ -605,7 +605,7 @@ priv fn retail_open_all_known_stores(h_prov: u64) -> Option<Vec<u64>> needs { Wi
 
 priv fn op_trust_open_stores(
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let h_prov = a.rcx
     let count_out = a.rdx
     let stores_out = a.r8
@@ -659,7 +659,7 @@ priv fn str_vec_contains(xs: [str], want: str) -> bool {
 priv fn cert_get_eku_oids_or_crypt32(
     cert: u64,
     flags: u32,
-) -> HostEkuResult needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+) -> HostEkuResult needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let direct = WintrustExtHost.cert_get_eku_oids(cert, flags)
     if direct.kind >= 0i32 || direct.err != ERROR_NOT_SUPPORTED {
         return direct
@@ -717,7 +717,7 @@ priv fn cert_get_eku_oids_or_crypt32(
 
 priv fn op_wt_helper_check_cert_usage(
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let cert = a.rcx
     let oid_va = a.rdx
     if (try g_span(cert, CERT_CONTEXT_SIZE, false)).is_err() || oid_va == 0u64 {
@@ -750,7 +750,7 @@ priv fn op_wt_helper_check_cert_usage(
 
 priv fn op_wt_helper_get_agency_info(
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let cert = a.rcx
     let cb_slot = a.rdx
     let out_va = a.r8
@@ -818,7 +818,7 @@ priv fn op_wt_helper_get_agency_info(
 priv fn op_wt_helper_is_in_root_store(
     mut state: WintrustExtState,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let prov = a.rcx
     let cert = a.rdx
     if (try g_span(prov, PROVIDER_SIZE, false)).is_err()
@@ -859,7 +859,7 @@ priv fn retail_append_owned_store(
     mut state: WintrustExtState,
     prov: u64,
     store: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     if store == 0u64 { return false }
     let res = try prov_add_store(mut state, prov, store)
     WintrustExtHost.cert_close_store(store)
@@ -875,7 +875,7 @@ priv fn retail_append_owned_store(
 priv fn op_wt_helper_open_known_stores(
     mut state: WintrustExtState,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let prov = a.rcx
     if (try g_span(prov, PROVIDER_SIZE, true)).is_err() {
         return fail_bool(ERROR_INVALID_PARAMETER)

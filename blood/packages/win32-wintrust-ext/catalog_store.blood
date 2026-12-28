@@ -244,7 +244,7 @@ priv fn catalog_bind(
     path: str,
     flags: u32,
     footprint: u64,
-) -> Catalog needs { port_guest_mem.GuestMemSys } fails { WtErr } {
+) -> Catalog needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } fails { WtErr } {
     let fn_va = heap_alloc_wide_z(mut state, path)
     let st_va = heap_alloc_zero(mut state, STORE_INFO_SIZE)
     if fn_va == 0u64 || st_va == 0u64 {
@@ -280,7 +280,7 @@ priv fn catalog_reserve(mut cat: Catalog, bytes: u64) fails { WtErr } {
     cat.backing = .Some(move b)
 }
 
-priv fn catalog_destination(cat: Catalog) -> str needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+priv fn catalog_destination(cat: Catalog) -> str needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     let .Some(b) = cat.backing else { fail wt_err(ERROR_INVALID_PARAMETER) }
     let sv = b.store_va
     if g_read_u32(sv, 0u64)? != 64u32 || g_read_u32(sv, 4u64)? != cat.version || g_read_u32(sv, 24u64)? != ENCODING_BOTH {
@@ -296,7 +296,7 @@ priv fn cat_store_open(
     prov: u64,
     version: u32,
     encoding: u32,
-) -> Catalog needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+) -> Catalog needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     if name_va == 0u64 { fail wt_err(ERROR_INVALID_PARAMETER) }
     if (flags != 0u32 && flags != CRYPTCAT_OPEN_CREATENEW && flags != CRYPTCAT_OPEN_ALWAYS && flags != CRYPTCAT_OPEN_EXISTING)
         || prov != 0u64
@@ -344,7 +344,7 @@ priv fn cat_add_member_to(
     subject: [u8; 16],
     version: u32,
     indirect: [u8],
-) -> u64 needs { port_guest_mem.GuestMemSys } fails { WtErr } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } fails { WtErr } {
     cat_valid_tag(name, CAT_MAX_TAG_LEN)?
     if cat.members.len() >= MAX_CTL_SUBJECTS { fail wt_err(CRYPT_E_ASN1_LARGE) }
     for i in 0u64..cat.members.len() {
@@ -386,7 +386,7 @@ priv fn cat_add_attr_to(
     name: str,
     flags: u32,
     value: [u8],
-) -> u64 needs { port_guest_mem.GuestMemSys } fails { WtErr } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } fails { WtErr } {
     cat_valid_tag(name, 1024u64)?
     let allowed: u32 = 0x1000_0000u32 | 0x0100_0000u32 | CRYPTCAT_ATTR_REPLACE | 0x0003_0000u32 | 1u32
     if (flags & (0xFFFF_FFFFu32 ^ allowed)) != 0u32 || (flags & 0x0003_0000u32) == 0x0003_0000u32 {
@@ -483,7 +483,7 @@ priv fn op_crypt_cat_handle_from_store(state: WintrustExtState, a: Win64Args) ->
     INVALID_HANDLE_VALUE
 }
 
-priv fn read_indirect_arg(data_va: u64, len: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+priv fn read_indirect_arg(data_va: u64, len: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     if len == 0u64 || len > CAT_MAX_INPUT { fail wt_err(ERROR_INVALID_PARAMETER) }
     g_span(data_va, len, false)?
     if rd_u8(data_va) == 0x30u8 {
@@ -500,7 +500,7 @@ priv fn read_indirect_arg(data_va: u64, len: u64) -> Vec<u8> needs { port_guest_
     enc_finish_to_vec(enc)?
 }
 
-priv fn op_crypt_cat_put_member_info(mut state: WintrustExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+priv fn op_crypt_cat_put_member_info(mut state: WintrustExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let h = a.rcx
     let .Some(cat) = state.catalogs.remove(h) else {
         set_last_error(ERROR_INVALID_PARAMETER)
@@ -538,7 +538,7 @@ priv fn cat_put_attr_common(
     flags: u32,
     len: u32,
     bytes_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let .Some(cat) = state.catalogs.remove(h) else {
         set_last_error(ERROR_INVALID_PARAMETER)
         return 0u64
@@ -558,7 +558,7 @@ priv fn cat_put_attr_common(
     }
 }
 
-priv fn op_crypt_cat_persist_store(mut state: WintrustExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+priv fn op_crypt_cat_persist_store(mut state: WintrustExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let res = try {
         let .Some(cat) = state.catalogs.get_view(a.rcx) else { fail wt_err(ERROR_INVALID_PARAMETER) }
         let dest = catalog_destination(cat)?

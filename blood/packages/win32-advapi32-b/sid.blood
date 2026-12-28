@@ -58,26 +58,26 @@ pub fn is_valid_sid_slice(data: [u8]) -> bool {
     data.len() == (8u64 + (data[1u64].to_u64() * 4u64))
 }
 
-pub fn rtl_valid_sid(sid: u64) -> bool needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+pub fn rtl_valid_sid(sid: u64) -> bool needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if sid == 0u64 || !guest_accessible(sid, 8u64, false) { return false }
-    let rev = port_guest_mem.GuestMemSys.rd_u8(sid)
-    let cnt = port_guest_mem.GuestMemSys.rd_u8(sid + 1u64)
+    let rev = (win32_rt_base.rd_u8_io(sid) ?? 0u8)
+    let cnt = (win32_rt_base.rd_u8_io(sid + 1u64) ?? 0u8)
     if rev != 1u8 || cnt > 15u8 { return false }
     let len = 8u64 + (cnt.to_u64() * 4u64)
     guest_accessible(sid, len, false)
 }
 
-pub fn rtl_length_sid(sid: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+pub fn rtl_length_sid(sid: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if sid == 0u64 || !checked_va_span(sid, 2u64) { return 0u32 }
-    let cnt = port_guest_mem.GuestMemSys.rd_u8(sid + 1u64)
+    let cnt = (win32_rt_base.rd_u8_io(sid + 1u64) ?? 0u8)
     8u32 + (cnt.to_u32() * 4u32)
 }
 
-pub fn read_sid_bytes(sid: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+pub fn read_sid_bytes(sid: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } fails { HostWin32Error } {
     if sid == 0u64 { fail HostWin32Error { code: ERROR_INVALID_SID } }
     if !guest_accessible(sid, 8u64, false) { fail HostWin32Error { code: ERROR_NOACCESS } }
-    let rev = port_guest_mem.GuestMemSys.rd_u8(sid)
-    let cnt = port_guest_mem.GuestMemSys.rd_u8(sid + 1u64)
+    let rev = (win32_rt_base.rd_u8_io(sid) ?? 0u8)
+    let cnt = (win32_rt_base.rd_u8_io(sid + 1u64) ?? 0u8)
     if rev != 1u8 || cnt > 15u8 { fail HostWin32Error { code: ERROR_INVALID_SID } }
     let len = 8u64 + (cnt.to_u64() * 4u64)
     let .Some(bytes) = guest_read_vec(sid, len) else { fail HostWin32Error { code: ERROR_INVALID_SID } }
@@ -85,7 +85,7 @@ pub fn read_sid_bytes(sid: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys, A
     bytes
 }
 
-pub fn read_sid_nt(sid: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+pub fn read_sid_nt(sid: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } fails { HostWin32Error } {
     if sid == 0u64 { fail HostWin32Error { code: ERROR_INVALID_PARAMETER } }
     read_sid_bytes(sid)?
 }
@@ -117,7 +117,7 @@ pub fn initialize_sid(
     sid: u64,
     authority: u64,
     count: u8,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if count > 15u8 || sid == 0u64 || authority == 0u64 {
         return fail_bool(ERROR_INVALID_PARAMETER)
     }
@@ -135,19 +135,19 @@ pub fn initialize_sid(
     WIN32_TRUE
 }
 
-pub fn rtl_equal_sid(a: u64, b: u64) -> bool needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+pub fn rtl_equal_sid(a: u64, b: u64) -> bool needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let .Ok(ba) = (try read_sid_bytes(a)) else { return false }
     let .Ok(bb) = (try read_sid_bytes(b)) else { return false }
     bytes_eq(ba.view_of(), bb.view_of())
 }
 
-pub fn equal_sid(a: u64, b: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+pub fn equal_sid(a: u64, b: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let eq = rtl_equal_sid(a, b)
     set_last_error(ERROR_SUCCESS)
     if eq { WIN32_TRUE } else { WIN32_FALSE }
 }
 
-pub fn equal_prefix_sid(a: u64, b: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+pub fn equal_prefix_sid(a: u64, b: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let .Ok(ba) = (try read_sid_bytes(a)) else { return WIN32_FALSE }
     let .Ok(bb) = (try read_sid_bytes(b)) else { return WIN32_FALSE }
     if ba[1u64] != bb[1u64] { return WIN32_FALSE }
@@ -163,7 +163,7 @@ pub fn copy_sid(
     size: u32,
     dst: u64,
     src: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if !rtl_valid_sid(src) { return fail_bool(ERROR_INVALID_SID) }
     let .Ok(data) = (try read_sid_bytes(src)) else { return fail_bool(ERROR_INVALID_SID) }
     if size.to_u64() < data.len() { return fail_bool(ERROR_INSUFFICIENT_BUFFER) }
@@ -182,14 +182,14 @@ pub fn apply_generic_map(mask: u32, gr: u32, gw: u32, gx: u32, ga: u32) -> u32 {
     v & 0x0FFF_FFFFu32
 }
 
-pub fn map_generic_mask(mask_ptr: u64, mapping_ptr: u64) needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+pub fn map_generic_mask(mask_ptr: u64, mapping_ptr: u64) needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if mask_ptr == 0u64 || mapping_ptr == 0u64 { return }
     if !guest_accessible(mask_ptr, 4u64, true) || !guest_accessible(mapping_ptr, 16u64, false) { return }
-    let mask = port_guest_mem.GuestMemSys.rd_u32(mask_ptr)
-    let gr = port_guest_mem.GuestMemSys.rd_u32(mapping_ptr)
-    let gw = port_guest_mem.GuestMemSys.rd_u32(mapping_ptr + 4u64)
-    let gx = port_guest_mem.GuestMemSys.rd_u32(mapping_ptr + 8u64)
-    let ga = port_guest_mem.GuestMemSys.rd_u32(mapping_ptr + 12u64)
+    let mask = (win32_rt_base.rd_u32_io(mask_ptr) ?? 0u32)
+    let gr = (win32_rt_base.rd_u32_io(mapping_ptr) ?? 0u32)
+    let gw = (win32_rt_base.rd_u32_io(mapping_ptr + 4u64) ?? 0u32)
+    let gx = (win32_rt_base.rd_u32_io(mapping_ptr + 8u64) ?? 0u32)
+    let ga = (win32_rt_base.rd_u32_io(mapping_ptr + 12u64) ?? 0u32)
     let _ = guest_write_u32(mask_ptr, apply_generic_map(mask, gr, gw, gx, ga))
 }
 
@@ -240,7 +240,7 @@ pub fn create_well_known_sid(
     domain: u64,
     out: u64,
     size_ptr: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if size_ptr == 0u64 || !guest_accessible(size_ptr, 4u64, true) {
         return fail_bool(ERROR_INVALID_PARAMETER)
     }
@@ -264,7 +264,7 @@ pub fn create_well_known_sid(
             move sid
         }
     }
-    let cap = port_guest_mem.GuestMemSys.rd_u32(size_ptr)
+    let cap = (win32_rt_base.rd_u32_io(size_ptr) ?? 0u32)
     if cap.to_u64() < data.len() {
         let _ = guest_write_u32(size_ptr, data.len().to_u32())
         return fail_bool(ERROR_INSUFFICIENT_BUFFER)
@@ -276,7 +276,7 @@ pub fn create_well_known_sid(
     WIN32_TRUE
 }
 
-pub fn is_well_known_sid(sid: u64, kind: u32) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+pub fn is_well_known_sid(sid: u64, kind: u32) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let .Some(target) = fixed_sid(kind) else { return WIN32_FALSE }
     let .Ok(got) = (try read_sid_bytes(sid)) else {
         set_last_error(ERROR_SUCCESS)
@@ -290,7 +290,7 @@ pub fn get_windows_account_domain_sid(
     sid: u64,
     domain: u64,
     size_ptr: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if !rtl_valid_sid(sid) { return fail_bool(ERROR_INVALID_SID) }
     if size_ptr == 0u64 || !guest_accessible(size_ptr, 4u64, true) {
         return fail_bool(ERROR_INVALID_PARAMETER)
@@ -298,7 +298,7 @@ pub fn get_windows_account_domain_sid(
     let .Ok(data) = (try read_sid_bytes(sid)) else { return fail_bool(ERROR_INVALID_SID) }
     if data[1u64] < 4u8 { return fail_bool(ERROR_INVALID_SID) }
     let required = get_sid_length_required(4u8)
-    let cap = port_guest_mem.GuestMemSys.rd_u32(size_ptr)
+    let cap = (win32_rt_base.rd_u32_io(size_ptr) ?? 0u32)
     let _ = guest_write_u32(size_ptr, required)
     if domain == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     if cap < required { return fail_bool(ERROR_INSUFFICIENT_BUFFER) }
@@ -324,7 +324,7 @@ pub fn equal_domain_sid(
     a: u64,
     b: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if !rtl_valid_sid(a) || !rtl_valid_sid(b) { return fail_bool(ERROR_INVALID_SID) }
     if out == 0u64 || !guest_accessible(out, 4u64, true) { return fail_bool(ERROR_INVALID_PARAMETER) }
     let .Ok(ba) = (try read_sid_bytes(a)) else { return fail_bool(ERROR_INVALID_SID) }
@@ -479,7 +479,7 @@ priv fn parse_sid_into_heap(
     mut state: Advapi32BState,
     text: Option<str>,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let .Some(t) = text else { return fail_bool(ERROR_INVALID_PARAMETER) }
     if out == 0u64 || !guest_accessible(out, 8u64, true) {
         return fail_bool(ERROR_INVALID_PARAMETER)
@@ -495,7 +495,7 @@ pub fn convert_string_sid_to_sid_a(
     mut state: Advapi32BState,
     text: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     parse_sid_into_heap(mut state, read_opt_text(text, false), out)
 }
 
@@ -503,7 +503,7 @@ pub fn convert_string_sid_to_sid_w(
     mut state: Advapi32BState,
     text: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     parse_sid_into_heap(mut state, read_opt_text(text, true), out)
 }
 
@@ -511,7 +511,7 @@ pub fn convert_sid_to_string_sid_w(
     mut state: Advapi32BState,
     sid: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if out == 0u64 || !guest_accessible(out, 8u64, true) {
         return fail_bool(ERROR_INVALID_PARAMETER)
     }
@@ -530,7 +530,7 @@ pub fn convert_sid_to_string_sid_a(
     mut state: Advapi32BState,
     sid: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if out == 0u64 || !guest_accessible(out, 8u64, true) {
         return fail_bool(ERROR_INVALID_PARAMETER)
     }

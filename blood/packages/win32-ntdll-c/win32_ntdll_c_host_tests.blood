@@ -29,7 +29,7 @@ priv fn mk_free(va: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
     let _ = port_guest_mem.GuestMemSys.vm_free(va, len)
 }
 
-priv fn mk_write_us(us_va: u64, buf_va: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+priv fn mk_write_us(us_va: u64, buf_va: u64, text: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = encode_utf16le(text)
     wr_bytes_raw(buf_va, raw.view_of())
     wr_u16_raw(us_va, raw.len().to_u16())
@@ -38,13 +38,13 @@ priv fn mk_write_us(us_va: u64, buf_va: u64, text: str) needs { port_guest_mem.G
     wr_u64_raw(us_va + 8u64, buf_va)
 }
 
-priv fn mk_write_wz(buf_va: u64, text: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn mk_write_wz(buf_va: u64, text: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = encode_utf16le_z(text)
     wr_bytes_raw(buf_va, raw.view_of())
     raw.len()
 }
 
-priv fn mk_read_wz(buf_va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+priv fn mk_read_wz(buf_va: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let units: Vec<u16> = []
     let i: u64 = 0u64
     while i < 1024u64 {
@@ -56,7 +56,7 @@ priv fn mk_read_wz(buf_va: u64) -> str needs { port_guest_mem.GuestMemSys } {
     decode_utf16_units_strict(units.view_of()) ?? ""
 }
 
-priv layer MockNtdllCHost(tid: u64): NtdllCHost needs { port_guest_mem.GuestMemSys } {
+priv layer MockNtdllCHost(tid: u64): NtdllCHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn is_accessible(a: u64, _l: u64, _w: bool) -> Option<bool> { .Some(a != 0u64) }
     fn is_guest_vm_addr(_a: u64) -> Option<bool> { .Some(false) }
     fn vm_query(_a: u64) -> Option<HostVmQuery> { .None }
@@ -329,7 +329,7 @@ priv layer MockNtdllCHost(tid: u64): NtdllCHost needs { port_guest_mem.GuestMemS
 }
 
 test "win32_ntdll_c mock host: uuids, ea, volume, jobs, registry, rxact, locales, heaps, debug, clocks" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
     let (buf, buf_len) = mk_alloc(4u64)
     let st = NtdllCState.new()
     provide { MockNtdllCHost(101u64) } {

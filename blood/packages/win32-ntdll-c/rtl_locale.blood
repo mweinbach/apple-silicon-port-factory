@@ -63,7 +63,7 @@ priv fn locale_by_name(units: [u16]) -> Option<HostLocale> needs { NtdllCHost } 
     NtdllCHost.resolve_locale_tag(tag)
 }
 
-pub fn rtl_is_valid_locale_name(name_va: u64, flags: u32) -> u8 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+pub fn rtl_is_valid_locale_name(name_va: u64, flags: u32) -> u8 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 { return 0u8 }
     let units = rd_wide_z_trunc(name_va, DEFAULT_MAX_STR_LEN)
     let .Some(loc) = locale_by_name(units.view_of()) else { return 0u8 }
@@ -74,7 +74,7 @@ pub fn rtl_locale_name_to_lcid(
     name_va: u64,
     id_va: u64,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 { return STATUS_INVALID_PARAMETER_1 }
     let units = rd_wide_z_trunc(name_va, DEFAULT_MAX_STR_LEN)
     let .Some(loc) = locale_by_name(units.view_of()) else { return STATUS_INVALID_PARAMETER_1 }
@@ -90,7 +90,7 @@ pub fn rtl_lcid_to_locale_name(
     out_va: u64,
     flags: u32,
     allocate: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return STATUS_INVALID_PARAMETER_2 }
     let .Some(loc) = locale_by_id(id) else { return STATUS_INVALID_PARAMETER_1 }
     if (flags & 2u32) == 0u32 && is_neutral_locale(loc) { return STATUS_INVALID_PARAMETER_1 }
@@ -137,7 +137,7 @@ priv fn check_norm_form(form: u32) -> u32 {
     }
 }
 
-priv fn read_norm_src(src_va: u64, len: i32) -> Result<(Vec<u16>, bool), u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+priv fn read_norm_src(src_va: u64, len: i32) -> Result<(Vec<u16>, bool), u32> needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if src_va == 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
     if len < 0i32 {
         match rd_wide_z_checked(src_va, DEFAULT_MAX_STR_LEN) {
@@ -164,7 +164,7 @@ pub fn rtl_is_normalized_string(
     src_va: u64,
     len: i32,
     result_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let fs = check_norm_form(form)
     if fs != STATUS_SUCCESS { return fs }
     if result_va == 0u64 { return STATUS_INVALID_PARAMETER }
@@ -196,7 +196,7 @@ pub fn rtl_normalize_string(
     len: i32,
     dst_va: u64,
     length_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let fs = check_norm_form(form)
     if fs != STATUS_SUCCESS { return fs }
     if length_va == 0u64 { return STATUS_INVALID_PARAMETER }
@@ -251,7 +251,7 @@ pub fn rtl_idn_convert(
     len: i32,
     dst_va: u64,
     length_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if (flags & (3u32 ^ 0xFFFF_FFFFu32)) != 0u32 || length_va == 0u64 || src_va == 0u64 || len < -1i32 {
         return STATUS_INVALID_PARAMETER
     }
@@ -416,7 +416,7 @@ priv fn set_preferred(
     flags: u32,
     buf_va: u64,
     count_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let langs: Vec<HostLocale> = []
     if buf_va != 0u64 {
         let .Some(first) = rd_u16_checked(buf_va) else { return STATUS_ACCESS_VIOLATION }
@@ -463,7 +463,7 @@ priv fn get_preferred(
     count_va: u64,
     buf_va: u64,
     size_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if size_va == 0u64 { return STATUS_INVALID_PARAMETER }
     let .Some(cap) = rd_u32_checked(size_va) else { return STATUS_ACCESS_VIOLATION }
     if cap != 0u32 && buf_va == 0u64 { return STATUS_INVALID_PARAMETER }
@@ -496,7 +496,7 @@ pub fn rtl_set_process_preferred_ui_languages(
     flags: u32,
     buf_va: u64,
     count_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     set_preferred(mut st, false, flags, buf_va, count_va)
 }
 
@@ -505,7 +505,7 @@ pub fn rtl_set_thread_preferred_ui_languages(
     flags: u32,
     buf_va: u64,
     count_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     set_preferred(mut st, true, flags, buf_va, count_va)
 }
 
@@ -515,7 +515,7 @@ pub fn rtl_get_process_preferred_ui_languages(
     count_va: u64,
     buf_va: u64,
     size_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     get_preferred(st.locale.process_prefs.view_of(), flags, count_va, buf_va, size_va)
 }
 
@@ -525,7 +525,7 @@ pub fn rtl_get_thread_preferred_ui_languages(
     count_va: u64,
     buf_va: u64,
     size_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if (flags & (MUI_LANGUAGE_NAME | MUI_LANGUAGE_ID)) == (MUI_LANGUAGE_NAME | MUI_LANGUAGE_ID) {
         return STATUS_INVALID_PARAMETER
     }
@@ -557,7 +557,7 @@ pub fn rtl_get_user_preferred_ui_languages(
     count_va: u64,
     buf_va: u64,
     size_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let allowed = MUI_LANGUAGE_NAME | MUI_LANGUAGE_ID
     if (flags & (allowed ^ 0xFFFF_FFFFu32)) != 0u32 || flags == allowed {
         return STATUS_INVALID_PARAMETER
@@ -573,7 +573,7 @@ pub fn rtl_get_system_preferred_ui_languages(
     count_va: u64,
     buf_va: u64,
     size_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let allowed = MUI_LANGUAGE_NAME | MUI_LANGUAGE_ID | MUI_MACHINE_SETTINGS
     if (flags & (allowed ^ 0xFFFF_FFFFu32)) != 0u32
         || (flags & (MUI_LANGUAGE_NAME | MUI_LANGUAGE_ID)) == (MUI_LANGUAGE_NAME | MUI_LANGUAGE_ID)
@@ -588,7 +588,7 @@ pub fn rtl_get_system_preferred_ui_languages(
 pub fn rtlp_query_default_ui_language(
     out_va: u64,
     system: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return STATUS_INVALID_PARAMETER }
     let id: u32 = if (system & 0xFFu32) != 0u32 { 0x0800u32 } else { 0x0400u32 }
     let .Some(dloc) = NtdllCHost.resolve_lcid(id) else { return STATUS_UNSUCCESSFUL }

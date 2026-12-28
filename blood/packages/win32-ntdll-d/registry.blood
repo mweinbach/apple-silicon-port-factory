@@ -54,7 +54,7 @@ pub fn reg_publish_2(
     minimum: u64,
     p0: [u8],
     p1: [u8],
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     let .Some(needed64) = checked_add64(p0.len(), p1.len()) else {
         fail .Code(STATUS_INSUFFICIENT_RESOURCES)
     }
@@ -213,7 +213,7 @@ priv fn reg_open_key_inner(
     attributes: u64,
     options: u32,
     rtl: bool,
-) needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if !guest_writable(output, 8u64) { fail .Code(STATUS_ACCESS_VIOLATION) }
     if attributes == 0u64 { fail .Code(STATUS_INVALID_PARAMETER) }
     let bytes = checked_read(attributes, 48u64)?
@@ -258,7 +258,7 @@ pub fn nt_open_key_ex(
     access: u32,
     attributes: u64,
     options: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     match try reg_open_key_inner(output, access, attributes, options, false) {
         .Ok(_) => STATUS_SUCCESS
         .Err(NtErr.Code(c)) => c
@@ -269,7 +269,7 @@ pub fn rtlp_nt_open_key(
     output: u64,
     access: u32,
     attributes: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     match try reg_open_key_inner(output, access, attributes, 0u32, true) {
         .Ok(_) => STATUS_SUCCESS
         .Err(NtErr.Code(c)) => c
@@ -283,7 +283,7 @@ pub fn reg_query_subkey(root: u64, sub: str) -> u64 needs { NtdllDHost } fails {
 pub fn reg_relative_target(
     relative: u32,
     path_va: u64,
-) -> str needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> str needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     let text: str = if path_va == 0u64 {
         ""
     } else {
@@ -315,7 +315,7 @@ pub fn reg_relative_target(
 pub fn rtl_check_registry_key(
     relative: u32,
     path_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     if (relative & RTL_REGISTRY_HANDLE) != 0u32 {
         match NtdllDHost.reg_key_info(path_va, false, 0u32, 0u32) {
             .Ok(_) => return STATUS_SUCCESS
@@ -373,7 +373,7 @@ priv fn reg_key_info_inner(
     out: u64,
     len: u32,
     result_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if has_index && index == 0xFFFF_FFFFu32 { fail .Code(STATUS_NO_MORE_ENTRIES) }
     if class > 4u32 { fail .Code(STATUS_INVALID_PARAMETER) }
     let record = reg_describe(key, has_index, index, class)?
@@ -435,7 +435,7 @@ pub fn nt_query_key(
     info: u64,
     len: u32,
     result_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     match try reg_key_info_inner(key, false, 0u32, class, info, len, result_va) {
         .Ok(s) => s
         .Err(NtErr.Code(c)) => c
@@ -449,7 +449,7 @@ pub fn nt_enumerate_key(
     info: u64,
     len: u32,
     result_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     match try reg_key_info_inner(key, true, index, class, info, len, result_va) {
         .Ok(s) => s
         .Err(NtErr.Code(c)) => c
@@ -460,7 +460,7 @@ priv fn reg_subkey_inner(
     handle: u64,
     output: u64,
     index: u32,
-) needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     let desc = checked_read(output, 16u64)?
     let max_b = le_u16(desc.view_of(), 2u64).to_u64()
     let buffer = le_u64(desc.view_of(), 8u64)
@@ -481,7 +481,7 @@ pub fn rtlp_nt_enumerate_sub_key(
     handle: u64,
     output: u64,
     index: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     match try reg_subkey_inner(handle, output, index) {
         .Ok(_) => STATUS_SUCCESS
         .Err(NtErr.Code(c)) => c

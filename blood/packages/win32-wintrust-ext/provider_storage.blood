@@ -65,7 +65,7 @@ priv fn release_prov_refs(move items: Vec<ProvRef>) needs { WintrustExtHost } {
 // Initialization callbacks (`initialization.rs`)
 // ---------------------------------------------------------------------------
 
-priv fn init_read_u32_opt(base: u64, offset: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+priv fn init_read_u32_opt(base: u64, offset: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let size = checked_add64(offset, 4u64)?
     if base == 0u64 || !can_read(base, size) { return .None }
     if WintrustExtHost.heap_alloc_size(base) is .Some(n) && n < size { return .None }
@@ -73,7 +73,7 @@ priv fn init_read_u32_opt(base: u64, offset: u64) -> Option<u32> needs { port_gu
     .Some(rd_u32(va))
 }
 
-priv fn init_read_u64_opt(base: u64, offset: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+priv fn init_read_u64_opt(base: u64, offset: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let size = checked_add64(offset, 8u64)?
     if base == 0u64 || !can_read(base, size) { return .None }
     if WintrustExtHost.heap_alloc_size(base) is .Some(n) && n < size { return .None }
@@ -81,7 +81,7 @@ priv fn init_read_u64_opt(base: u64, offset: u64) -> Option<u64> needs { port_gu
     .Some(rd_u64(va))
 }
 
-priv fn op_softpub_initialize(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+priv fn op_softpub_initialize(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let data = a.rcx
     let .Some(sz) = init_read_u32_opt(data, 0u64) else { return S_FALSE }
     if sz != 0u32 && sz.to_u64() < PD_OFF_ERRORS + 8u64 { return S_FALSE }
@@ -94,13 +94,13 @@ priv fn op_softpub_initialize(a: Win64Args) -> i32 needs { port_guest_mem.GuestM
 // Provider validators & lifecycle exports (`provider.rs`)
 // ---------------------------------------------------------------------------
 
-priv fn prov_check_data(data: u64) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+priv fn prov_check_data(data: u64) needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     let sz = g_read_u32(data, 0u64)?.to_u64()
     if sz != 0u64 && sz < PROVIDER_SIZE { fail wt_err(ERROR_INVALID_PARAMETER) }
     g_span(data, PROVIDER_SIZE, false)?
 }
 
-priv fn prov_errors_slot(data: u64, step: u64) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+priv fn prov_errors_slot(data: u64, step: u64) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     prov_check_data(data)?
     let count = g_read_u32(data, PD_OFF_CDW_ERRORS)?.to_u64()
     if count != 0u64 && count <= step { fail wt_err(ERROR_INVALID_PARAMETER) }
@@ -109,13 +109,13 @@ priv fn prov_errors_slot(data: u64, step: u64) -> u64 needs { port_guest_mem.Gue
     slots
 }
 
-priv fn prov_record_stage_err(slots: u64, step: u64, code: u32) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+priv fn prov_record_stage_err(slots: u64, step: u64, code: u32) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let c = if code == 0u32 { ERROR_INVALID_PARAMETER } else { code }
     let _ = (try g_put_u32(slots, step * 4u64, c)).is_ok()
     S_FALSE
 }
 
-priv fn prov_previous_errors(data: u64, step: u64) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+priv fn prov_previous_errors(data: u64, step: u64) needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     let failure = g_read_u32(data, PD_OFF_DW_ERROR)?
     if failure != 0u32 { fail wt_err(failure) }
     let slots = prov_errors_slot(data, step)?
@@ -125,7 +125,7 @@ priv fn prov_previous_errors(data: u64, step: u64) needs { port_guest_mem.GuestM
     }
 }
 
-priv fn prov_wintrust(data: u64) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+priv fn prov_wintrust(data: u64) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     let wtd = g_read_u64(data, PD_OFF_WTD)?
     let cb = g_read_u32(wtd, 0u64)?
     if cb != 0u32 && cb < 48u32 { fail wt_err(ERROR_INVALID_PARAMETER) }
@@ -133,7 +133,7 @@ priv fn prov_wintrust(data: u64) -> u64 needs { port_guest_mem.GuestMemSys, Wint
     wtd
 }
 
-priv fn prov_signer(data: u64, index: u64) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+priv fn prov_signer(data: u64, index: u64) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     let count = g_read_u32(data, PD_OFF_CS_SIGNERS)?.to_u64()
     if index >= count || count > MAX_CMS_SIGNERS { fail wt_err(ERROR_INVALID_PARAMETER) }
     let entries = g_read_u64(data, PD_OFF_SIGNERS)?
@@ -141,7 +141,7 @@ priv fn prov_signer(data: u64, index: u64) -> u64 needs { port_guest_mem.GuestMe
     g_add(entries, index * SIGNER_SIZE)?
 }
 
-priv fn prov_cert_der(ctx: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+priv fn prov_cert_der(ctx: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     if (g_read_u32(ctx, 0u64)? & 0xFFFFu32) != 1u32 { fail wt_err(ERROR_INVALID_PARAMETER) }
     let sz = g_read_u32(ctx, 16u64)?.to_u64()
     if sz == 0u64 { fail wt_err(ERROR_INVALID_PARAMETER) }
@@ -154,7 +154,7 @@ priv fn prov_cert_der(ctx: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys, W
     move der
 }
 
-priv fn prov_init_special(data: u64, action: [u8; 16]) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+priv fn prov_init_special(data: u64, action: [u8; 16]) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let .Ok(slots) = try prov_errors_slot(data, STEP_FINAL_INIT) else { return S_FALSE }
     let res = try {
         prov_previous_errors(data, STEP_FINAL_INIT)?
@@ -171,7 +171,7 @@ priv fn prov_init_special(data: u64, action: [u8; 16]) -> i32 needs { port_guest
     }
 }
 
-priv fn op_softpub_cleanup(mut state: WintrustExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+priv fn op_softpub_cleanup(mut state: WintrustExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let res = try {
         prov_check_data(a.rcx)?
         prov_storage_cleanup(mut state, a.rcx)?
@@ -185,7 +185,7 @@ priv fn op_softpub_cleanup(mut state: WintrustExtState, a: Win64Args) -> i32 nee
     }
 }
 
-priv fn op_softpub_dump_structure(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+priv fn op_softpub_dump_structure(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let res = try {
         prov_check_data(a.rcx)?
         let _ = g_read_u32(a.rcx, PD_OFF_CS_SIGNERS)?
@@ -195,7 +195,7 @@ priv fn op_softpub_dump_structure(a: Win64Args) -> i32 needs { port_guest_mem.Gu
     if res.is_ok() { S_OK } else { S_FALSE }
 }
 
-priv fn op_open_personal_trust_db_dialog(mut state: WintrustExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+priv fn op_open_personal_trust_db_dialog(mut state: WintrustExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let dlg = heap_alloc_zero(mut state, 40u64)
     if dlg == 0u64 { return WIN32_FALSE }
     wr_u32(dlg + 0u64, 40u32)
@@ -264,7 +264,7 @@ priv fn prov_replace(
     kind: ProvAllocKind,
     stride: u64,
     bytes: [u8],
-) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     let count = g_read_u32(base, count_off)?.to_u64()
     let old = g_read_u64(base, ptr_off)?
     if (old == 0u64 && count != 0u64) || (old != 0u64 && !prov_owned(state, owner, old, kind, count * stride)) {
@@ -302,7 +302,7 @@ priv fn prov_append(
     kind: ProvAllocKind,
     limit: u64,
     value: [u8],
-) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     let count_off = ptr_off - (if kind is .Certificates { 4u64 } else { 8u64 })
     let count = g_read_u32(base, count_off)?.to_u64()
     let prev = g_read_u64(base, ptr_off)?
@@ -321,7 +321,7 @@ priv fn prov_add_store(
     mut state: WintrustExtState,
     data: u64,
     store: u64,
-) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+) needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     prov_check_data(data)?
     if !WintrustExtHost.cert_store_is_valid(store) { fail wt_err(ERROR_INVALID_HANDLE) }
     let hb = std.bytes.Bytes.with_capacity(8u64)
@@ -336,7 +336,7 @@ priv fn prov_add_signer(
     data: u64,
     index: u32,
     entry_va: u64,
-) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+) needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     prov_check_data(data)?
     let count = g_read_u32(data, PD_OFF_CS_SIGNERS)?
     if index > count { fail wt_err(ERROR_INVALID_PARAMETER) }
@@ -354,7 +354,7 @@ priv fn prov_add_signer_bytes(
     mut state: WintrustExtState,
     data: u64,
     rec: [u8],
-) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+) needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     prov_check_data(data)?
     let _ = prov_append(mut state, data, data, PD_OFF_SIGNERS, .Signers, MAX_CMS_SIGNERS, rec)?
 }
@@ -364,7 +364,7 @@ priv fn prov_add_cert(
     data: u64,
     index: u32,
     ctx: u64,
-) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+) needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     prov_check_data(data)?
     let current = prov_signer(data, index.to_u64())?
     let signers_va = g_read_u64(data, PD_OFF_SIGNERS)?
@@ -387,7 +387,7 @@ priv fn prov_add_private(
     mut state: WintrustExtState,
     data: u64,
     input_va: u64,
-) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+) needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     prov_check_data(data)?
     if g_read_u32(input_va, 0u64)?.to_u64() != PRIV_DATA_SIZE { fail wt_err(ERROR_INVALID_PARAMETER) }
     let entry = g_read_bytes(input_va, PRIV_DATA_SIZE, PRIV_DATA_SIZE)?
@@ -406,7 +406,7 @@ priv fn prov_add_private(
     let _ = prov_append(mut state, data, data, PD_OFF_PRIVATE, .Private, MAX_CMS_CERTS, entry.view_of())?
 }
 
-priv fn prov_storage_cleanup(mut state: WintrustExtState, data: u64) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+priv fn prov_storage_cleanup(mut state: WintrustExtState, data: u64) needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     g_span(data, PROVIDER_SIZE, true)?
     let st_arr = g_read_u64(data, PD_OFF_STORES)?
     let sg_arr = g_read_u64(data, PD_OFF_SIGNERS)?
@@ -456,7 +456,7 @@ priv fn prov_find_binding(state: WintrustExtState, owner: u64, certs: u64, chain
     .None
 }
 
-priv fn prov_check_leaf(state: WintrustExtState, owner: u64, certs: u64, leaf: u64) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+priv fn prov_check_leaf(state: WintrustExtState, owner: u64, certs: u64, leaf: u64) needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     let digest: Vec<u8> = match state.prov_memory.get_view(certs) {
         .Some(blk) => {
             if blk.owner != owner || !(blk.kind is .Certificates) { fail wt_err(ERROR_INVALID_PARAMETER) }
@@ -482,7 +482,7 @@ priv fn prov_check_leaf(state: WintrustExtState, owner: u64, certs: u64, leaf: u
     }
 }
 
-priv fn prov_store_list(state: WintrustExtState, owner: u64) -> Vec<u64> needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+priv fn prov_store_list(state: WintrustExtState, owner: u64) -> Vec<u64> needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     let count = g_read_u32(owner, PD_OFF_CH_STORES)?.to_u64()
     let arr = g_read_u64(owner, PD_OFF_STORES)?
     if count == 0u64 && arr == 0u64 { return [] }
@@ -513,7 +513,7 @@ priv fn dispatch_util_callback(
     mut state: WintrustExtState,
     slot: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     match slot {
         0u64 => {
             match try prov_allocate(mut state, 0u64, .Buffer, low_u32(a.rcx).to_u64()) {

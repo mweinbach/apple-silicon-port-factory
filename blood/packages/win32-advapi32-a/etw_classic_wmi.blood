@@ -84,7 +84,7 @@ priv fn etw_register_trace_guids_prepare(
     image_va: u64,
     resource_va: u64,
     out_va: u64,
-) -> Result<Vec<EtwNotif>, u32> needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> Result<Vec<EtwNotif>, u32> needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     if state.destroyed { return .Err(ERR_INVALID_HANDLE) }
     if callback == 0u64 || !Advapi32AHost.is_valid_callback(callback)
         || out_va == 0u64 || (count > 0u32 && classes_va == 0u64)
@@ -156,7 +156,7 @@ pub fn etw_register_trace_guids(
     image_va: u64,
     resource_va: u64,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     match etw_register_trace_guids_prepare(
         mut state, callback, context, control_va, count, classes_va, image_va, resource_va, out_va,
     ) {
@@ -172,7 +172,7 @@ pub fn etw_unregister_trace_guids(mut state: Advapi32AState, reg_h: u64) -> u32 
 }
 
 /// `GetTraceLoggerHandle`.
-pub fn etw_get_trace_logger_handle(state: Advapi32AState, node_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+pub fn etw_get_trace_logger_handle(state: Advapi32AState, node_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     if node_va == 0u64 { return fail_u64(ERR_INVALID_PARAMETER, INVALID_HANDLE_U64) }
     let data = match etw_capture(node_va, 16u64) {
         .Ok(b) => move b
@@ -207,7 +207,7 @@ pub fn etw_get_trace_enable_level(state: Advapi32AState, key: u64) -> u8 needs {
     }
 }
 
-priv fn read_classic_payload(src: u64, size: u64, flags: u32) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+priv fn read_classic_payload(src: u64, size: u64, flags: u32) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     if (flags & WNODE_USE_MOF_PTR) == 0u32 {
         if size > ETW_MAX_PAYLOAD { return .Err(ERR_MORE_DATA) }
         return etw_capture(src, size)
@@ -232,7 +232,7 @@ priv fn read_classic_payload(src: u64, size: u64, flags: u32) -> Result<Vec<u8>,
     .Ok(move data)
 }
 
-priv fn read_instance_info(info_va: u64, header_h: u64) -> Result<(u64, u32), u32> needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+priv fn read_instance_info(info_va: u64, header_h: u64) -> Result<(u64, u32), u32> needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     if info_va == 0u64 { return .Err(ERR_INVALID_PARAMETER) }
     let b = match etw_capture(info_va, 12u64) {
         .Ok(v) => move v
@@ -251,7 +251,7 @@ priv fn trace_classic_common(
     is_instance: bool,
     cur_va: u64,
     parent_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     if logger == 0u64 || header_va == 0u64 { return ERR_INVALID_PARAMETER }
     let .Some((session, control, _)) = classic_session_for(state.etw, logger) else {
         return ERR_INVALID_HANDLE
@@ -342,7 +342,7 @@ priv fn trace_classic_common(
 }
 
 /// `TraceEvent`.
-pub fn etw_trace_event(mut state: Advapi32AState, logger: u64, header_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+pub fn etw_trace_event(mut state: Advapi32AState, logger: u64, header_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     trace_classic_common(mut state, logger, header_va, false, 0u64, 0u64)
 }
 
@@ -353,7 +353,7 @@ pub fn etw_trace_event_instance(
     header_va: u64,
     cur_va: u64,
     parent_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     trace_classic_common(mut state, logger, header_va, true, cur_va, parent_va)
 }
 
@@ -366,7 +366,7 @@ pub fn etw_trace_message_va(
     number: u16,
     args_va: u64,
     limit: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     let .Some((session, _, _)) = classic_session_for(state.etw, logger) else {
         return ERR_INVALID_HANDLE
     }
@@ -453,7 +453,7 @@ pub fn wmi_create_trace_instance_id(
     mut state: Advapi32AState,
     reg_h: u64,
     info_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     let crc = io_check(info_va, 12u64, true)
     if crc != ERR_SUCCESS { return crc }
     let found = false
@@ -478,7 +478,7 @@ pub fn wmi_set_trace_callback(
     mut state: Advapi32AState,
     guid_va: u64,
     callback: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     let id = match io_rd_guid(guid_va) {
         .Ok(g) => g
         .Err(rc) => return rc
@@ -495,7 +495,7 @@ pub fn wmi_set_trace_callback(
 pub fn wmi_remove_trace_callback(
     mut state: Advapi32AState,
     guid_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     let id = match io_rd_guid(guid_va) {
         .Ok(g) => g
         .Err(rc) => return rc
@@ -508,7 +508,7 @@ pub fn wmi_enumerate_guids(
     state: Advapi32AState,
     list_va: u64,
     count_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     let cap = match io_rd_u32(count_va) {
         .Ok(c) => c.to_u64()
         .Err(rc) => return rc
@@ -548,7 +548,7 @@ pub fn wmi_open_block(
     guid_va: u64,
     access: u32,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     let orc = io_check(out_va, 8u64, true)
     if orc != ERR_SUCCESS { return orc }
     let id = match io_rd_guid(guid_va) {
@@ -581,7 +581,7 @@ pub fn wmi_query_guid_information(
     state: Advapi32AState,
     h: u64,
     info_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     let rc = wmi_check_block(state.etw, h, WMI_QUERY | WMI_READ_DESCRIPTION)
     if rc != ERR_SUCCESS { return rc }
     let bytes: [u8; 6] = [8u8, 0u8, 0u8, 0u8, 0u8, 1u8]
@@ -593,7 +593,7 @@ pub fn wmi_mof_enumerate_resources(
     h: u64,
     count_va: u64,
     info_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     if h != 0u64 { return ERR_INVALID_HANDLE }
     if count_va == 0u64 || info_va == 0u64 { return ERR_INVALID_PARAMETER }
     let spans: [(u64, u64); 2] = [(count_va, 4u64), (info_va, 8u64)]
@@ -611,7 +611,7 @@ pub fn wmi_notification_registration(
     callback: u64,
     context: u64,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     let id = match io_rd_guid(guid_va) {
         .Ok(g) => g
         .Err(rc) => return rc
@@ -651,7 +651,7 @@ pub fn wmi_notification_registration(
     ERR_SUCCESS
 }
 
-pub fn wmi_notify_direct(mut state: Advapi32AState, rec: EtwRecord) needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+pub fn wmi_notify_direct(mut state: Advapi32AState, rec: EtwRecord) needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     if state.etw.wmi_direct.is_empty() { return }
     let targets: Vec<WmiDirectSub> = Vec.new()
     for i in 0u64..state.etw.wmi_direct.len() {
@@ -681,7 +681,7 @@ pub fn wmi_dev_inst_to_instance_name(
     devinst_va: u64,
     index: u32,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     let id = match io_read_name(devinst_va, wide, 32_768u64) {
         .Ok(s) => move s
         .Err(rc) => {
@@ -712,7 +712,7 @@ pub fn wmi_file_handle_to_instance_name(
     h: u64,
     file_h: u64,
     count_va: u64,
-) -> u32 needs { Advapi32AHost } {
+) -> u32 needs { Advapi32AHost, win32_rt_base.GuestIo } {
     let rc = wmi_check_block(state.etw, h, WMI_QUERY)
     if rc != ERR_SUCCESS { return rc }
     if !Advapi32AHost.is_kernel_handle(file_h) { return ERR_INVALID_HANDLE }
@@ -730,7 +730,7 @@ priv fn wmi_query_event_only(
     wide: bool,
     size_va: u64,
     buf_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     let rc = wmi_check_block(state.etw, h, WMI_QUERY)
     if rc != ERR_SUCCESS { return rc }
     if has_name {
@@ -742,7 +742,7 @@ priv fn wmi_query_event_only(
     }
     let src = io_check(size_va, 4u64, true)
     if src != ERR_SUCCESS { return src }
-    let cap = port_guest_mem.GuestMemSys.rd_u32(size_va)
+    let cap = (win32_rt_base.rd_u32_io(size_va) ?? 0u32)
     if cap != 0u32 && buf_va == 0u64 { return ERR_INVALID_PARAMETER }
     ERR_WMI_INSTANCE_NOT_FOUND
 }
@@ -759,7 +759,7 @@ priv fn wmi_mutate_event_only(
     is_method: bool,
     cap_va: u64,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     let rc = wmi_check_block(state.etw, h, if is_method { WMI_EXECUTE } else { WMI_SET })
     if rc != ERR_SUCCESS { return rc }
     if reserved != 0u32 { return ERR_INVALID_PARAMETER }
@@ -775,7 +775,7 @@ priv fn wmi_mutate_event_only(
     if is_method {
         let crc = io_check(cap_va, 4u64, true)
         if crc != ERR_SUCCESS { return crc }
-        let cap = port_guest_mem.GuestMemSys.rd_u32(cap_va)
+        let cap = (win32_rt_base.rd_u32_io(cap_va) ?? 0u32)
         if cap != 0u32 && out_va == 0u64 { return ERR_INVALID_PARAMETER }
         ERR_WMI_INSTANCE_NOT_FOUND
     } else {

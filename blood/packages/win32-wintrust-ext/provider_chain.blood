@@ -138,7 +138,7 @@ priv fn chain_binding_eq(a: ChainBinding, b: ChainBinding) -> bool {
     true
 }
 
-priv fn prov_chain_elements(chain: u64) -> (u32, Vec<ChainElem>) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+priv fn prov_chain_elements(chain: u64) -> (u32, Vec<ChainElem>) needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     if g_read_u32(chain, 0u64)? < 24u32 || g_read_u32(chain, 12u64)? != 1u32 {
         fail wt_err(CERT_E_CHAINING_U32)
     }
@@ -195,7 +195,7 @@ priv fn prov_verify_policy(
     policy: u64,
     has_ssl: bool,
     ssl: SslPolicyInfo,
-) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+) needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     let extra_va = 0u64
     let name_va = 0u64
     if has_ssl {
@@ -227,7 +227,7 @@ priv fn prov_saved_chain_bytes(
     leaf_der: [u8],
     result: u32,
     custom: bool,
-) -> (Vec<u8>, u32) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+) -> (Vec<u8>, u32) needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     let (status, items) = prov_chain_elements(chain)?
     if !slice_eq(prov_cert_der(items[0].certificate)?.view_of(), leaf_der) {
         fail wt_err(TRUST_E_BAD_DIGEST_U32)
@@ -249,7 +249,7 @@ priv fn prov_saved_chain_bytes(
     (move out, items.len().to_u32())
 }
 
-priv fn prov_ssl_policy(wtd: u64) -> SslPolicyInfo needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+priv fn prov_ssl_policy(wtd: u64) -> SslPolicyInfo needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     let info = g_read_u64(wtd, 8u64)?
     if g_read_u32(info, 0u64)? < 24u32 { fail wt_err(ERROR_INVALID_PARAMETER) }
     let role = g_read_u32(info, 4u64)?
@@ -261,7 +261,7 @@ priv fn prov_ssl_policy(wtd: u64) -> SslPolicyInfo needs { port_guest_mem.GuestM
     SslPolicyInfo { role, name_utf16z: win32_rt_base.utf8_to_utf16le_z(text) }
 }
 
-priv fn prov_chain_flags(data: u64, wtd: u64, generic: bool) -> u32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+priv fn prov_chain_flags(data: u64, wtd: u64, generic: bool) -> u32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     let pflags = g_read_u32(data, PD_OFF_PROV_FLAGS)?
     let wcb = g_read_u32(wtd, 0u64)?
     let flags = if wcb >= 76u32 { g_read_u32(wtd, 72u64)? } else { 0u32 }
@@ -300,7 +300,7 @@ priv fn prov_read_request(
     data: u64,
     index: u64,
     policy: u64,
-) -> ChainRequest needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+) -> ChainRequest needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     let current = prov_signer(data, index)?
     let wtd = prov_wintrust(data)?
     let target = g_read_u64(data, PD_OFF_ACTION_ID)?
@@ -411,7 +411,7 @@ priv fn prov_capture_binding(
     move req: ChainRequest,
     status: u32,
     items: [ChainElem],
-) -> ChainBinding needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+) -> ChainBinding needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     let elems: Vec<BoundElem> = Vec.with_capacity(items.len())
     for i in 0u64..items.len() {
         let der = prov_cert_der(items[i].certificate)?
@@ -434,13 +434,13 @@ priv fn prov_check_binding(
     index: u64,
     status: u32,
     items: [ChainElem],
-) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+) needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     let req = prov_read_request(state, data, index, binding.request.policy)?
     let cur = prov_capture_binding(binding.id, move req, status, items)?
     if !chain_binding_eq(binding, cur) { fail wt_err(TRUST_E_BAD_DIGEST_U32) }
 }
 
-priv fn prov_annotate(state: WintrustExtState, data: u64, index: u64) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+priv fn prov_annotate(state: WintrustExtState, data: u64, index: u64) needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     prov_check_data(data)?
     let current = prov_signer(data, index)?
     let chain = g_read_u64(current, SG_OFF_CHAIN)?
@@ -473,7 +473,7 @@ priv fn prov_annotate(state: WintrustExtState, data: u64, index: u64) needs { po
     }
 }
 
-priv fn op_softpub_check_cert(state: WintrustExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+priv fn op_softpub_check_cert(state: WintrustExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     if low_u32(a.r8) != 0u32 { return fail_bool(ERROR_NOT_SUPPORTED) }
     match try prov_annotate(state, a.rcx, low_u32(a.rdx).to_u64()) {
         .Ok(_) => WIN32_TRUE
@@ -500,7 +500,7 @@ priv fn prov_build_one(
     data: u64,
     index: u64,
     policy: u64,
-) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+) needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     let current = prov_signer(data, index)?
     if g_read_u32(current, SG_OFF_CS_CERTS)? != 1u32
         || g_read_u64(current, SG_OFF_CHAIN)? != 0u64
@@ -573,7 +573,7 @@ priv fn prov_build_one(
     }
 }
 
-priv fn prov_cert_trust_stage(mut state: WintrustExtState, data: u64, policy: u64) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+priv fn prov_cert_trust_stage(mut state: WintrustExtState, data: u64, policy: u64) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let .Ok(slots) = try prov_errors_slot(data, STEP_FINAL_CERTIFICATE) else { return S_FALSE }
     let res = try {
         prov_previous_errors(data, STEP_FINAL_CERTIFICATE)?
@@ -594,7 +594,7 @@ priv fn prov_validate_final(
     mut state: WintrustExtState,
     data: u64,
     policy: u64,
-) -> (u64, u64, ChainBinding) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+) -> (u64, u64, ChainBinding) needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     prov_previous_errors(data, STEP_FINAL_POLICY)?
     let count = g_read_u32(data, PD_OFF_CS_SIGNERS)?.to_u64()
     if count == 0u64 { fail wt_err(TRUST_E_NOSIGNATURE_U32) }
@@ -641,7 +641,7 @@ priv fn prov_validate_final(
     (current, chain, move binding)
 }
 
-priv fn prov_final_policy_stage(mut state: WintrustExtState, data: u64, policy: u64) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+priv fn prov_final_policy_stage(mut state: WintrustExtState, data: u64, policy: u64) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let .Ok(slots) = try prov_errors_slot(data, STEP_FINAL_POLICY) else { return S_FALSE }
     let res = try {
         let (signer, chain, binding) = prov_validate_final(mut state, data, policy)?
@@ -681,7 +681,7 @@ priv fn prov_final_policy_stage(mut state: WintrustExtState, data: u64, policy: 
 }
 
 /// Honest-failure export `DriverFinalPolicy` (`failing` in `db/win32_apis.tsv`).
-pub fn driver_final_policy(data: u64) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+pub fn driver_final_policy(data: u64) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let .Ok(slots) = try prov_errors_slot(data, STEP_FINAL_POLICY) else { return S_FALSE }
     if (try prov_previous_errors(data, STEP_FINAL_POLICY)) is .Err(e) {
         return prov_record_stage_err(slots, STEP_FINAL_POLICY, e.code)

@@ -86,7 +86,7 @@ priv fn file_encryption_status_inner(
     name: u64,
     ansi: bool,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if name == 0u64 || out == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     if !guest_accessible(out, 4u64, true) || !readable_guest_name(name, ansi) {
         return fail_bool(ERROR_NOACCESS)
@@ -171,7 +171,7 @@ priv fn efs_transform(
     wide: bool,
     encrypt: bool,
     reserved: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if reserved != 0u32 { return fail_bool(ERROR_INVALID_PARAMETER) }
     let text: str = match (try io_read_name(name, wide, 32_768u64)) {
         .Ok(s) => move s
@@ -193,7 +193,7 @@ priv fn efs_open_raw(
     wide: bool,
     flags: u32,
     context: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if (flags & bnot32(7u32)) != 0u32 || (flags != 0u32 && (flags & 1u32) == 0u32) {
         return ERROR_INVALID_PARAMETER
     }
@@ -226,30 +226,30 @@ priv fn efs_open_raw(
 pub fn file_encryption_status_a(
     name: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     file_encryption_status_inner(name, true, out)
 }
 
 pub fn file_encryption_status_w(
     name: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     file_encryption_status_inner(name, false, out)
 }
 
-pub fn encrypt_file_a(name: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+pub fn encrypt_file_a(name: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     efs_transform(name, false, true, 0u32)
 }
 
-pub fn encrypt_file_w(name: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+pub fn encrypt_file_w(name: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     efs_transform(name, true, true, 0u32)
 }
 
-pub fn decrypt_file_a(name: u64, reserved: u32) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+pub fn decrypt_file_a(name: u64, reserved: u32) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     efs_transform(name, false, false, reserved)
 }
 
-pub fn decrypt_file_w(name: u64, reserved: u32) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+pub fn decrypt_file_w(name: u64, reserved: u32) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     efs_transform(name, true, false, reserved)
 }
 
@@ -257,7 +257,7 @@ pub fn open_encrypted_file_raw_a(
     name: u64,
     flags: u32,
     context: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     efs_open_raw(name, false, flags, context)
 }
 
@@ -265,7 +265,7 @@ pub fn open_encrypted_file_raw_w(
     name: u64,
     flags: u32,
     context: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     efs_open_raw(name, true, flags, context)
 }
 

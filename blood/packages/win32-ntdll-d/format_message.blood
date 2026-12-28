@@ -35,26 +35,26 @@ priv struct FmArgs {
 priv fn fm_args_get(
     mut a: FmArgs,
     number: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } fails { NtErr } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } fails { NtErr } {
     if a.args == 0u64 { fail .Code(STATUS_INVALID_PARAMETER) }
     if a.is_array {
         if number > a.last { a.last = number }
-        return port_guest_mem.GuestMemSys.rd_u64(wrapping_add_u64(a.args, (number - 1u64) * 8u64))
+        return (win32_rt_base.rd_u64_io(wrapping_add_u64(a.args, (number - 1u64) * 8u64)) ?? 0u64)
     }
     if number <= a.last {
         if number == 0u64 || number > 99u64 { fail .Code(STATUS_INVALID_PARAMETER) }
         return a.cache[number - 1u64]
     }
-    let list_ptr = port_guest_mem.GuestMemSys.rd_u64(a.args)
+    let list_ptr = (win32_rt_base.rd_u64_io(a.args) ?? 0u64)
     if list_ptr == 0u64 { fail .Code(STATUS_INVALID_PARAMETER) }
     let value: u64 = 0u64
     while a.last < number {
-        value = port_guest_mem.GuestMemSys.rd_u64(list_ptr)
+        value = (win32_rt_base.rd_u64_io(list_ptr) ?? 0u64)
         list_ptr = wrapping_add_u64(list_ptr, 8u64)
         if a.last < 99u64 { a.cache[a.last] = value }
         a.last += 1u64
     }
-    port_guest_mem.GuestMemSys.wr_u64(a.args, list_ptr)
+    let _ = win32_rt_base.wr_u64_io(a.args, list_ptr)
     value
 }
 
@@ -62,7 +62,7 @@ priv fn fm_args_insert(
     mut a: FmArgs,
     number: u64,
     stars: u64,
-) -> Vec<u64> needs { port_guest_mem.GuestMemSys } fails { NtErr } {
+) -> Vec<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } fails { NtErr } {
     let slots: Vec<u64> = Vec.with_capacity(stars + 1u64)
     slots.push(fm_args_get(mut a, number)?)
     for i in 1u64..=stars {
@@ -82,13 +82,13 @@ priv struct FmBuf {
     space: u64
 }
 
-priv fn fm_append_one(mut m: FmBuf, unit: u16) needs { port_guest_mem.GuestMemSys } fails { NtErr } {
+priv fn fm_append_one(mut m: FmBuf, unit: u16) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } fails { NtErr } {
     if m.used >= m.capacity { fail .Code(STATUS_BUFFER_OVERFLOW) }
-    port_guest_mem.GuestMemSys.wr_u16(wrapping_add_u64(m.dst, m.used * 2u64), unit)
+    let _ = win32_rt_base.wr_u16_io(wrapping_add_u64(m.dst, m.used * 2u64), unit)
     m.used += 1u64
 }
 
-priv fn fm_newline_crlf(mut m: FmBuf) needs { port_guest_mem.GuestMemSys } fails { NtErr } {
+priv fn fm_newline_crlf(mut m: FmBuf) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } fails { NtErr } {
     if (m.capacity - m.used) < 2u64 { fail .Code(STATUS_BUFFER_OVERFLOW) }
     fm_append_one(mut m, FM_CR)?
     fm_append_one(mut m, FM_LF)?
@@ -96,13 +96,13 @@ priv fn fm_newline_crlf(mut m: FmBuf) needs { port_guest_mem.GuestMemSys } fails
     m.has_space = false
 }
 
-priv fn fm_newline_cr(mut m: FmBuf) needs { port_guest_mem.GuestMemSys } fails { NtErr } {
+priv fn fm_newline_cr(mut m: FmBuf) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } fails { NtErr } {
     fm_append_one(mut m, FM_CR)?
     m.line = m.used
     m.has_space = false
 }
 
-priv fn fm_wrap(mut m: FmBuf) needs { port_guest_mem.GuestMemSys } fails { NtErr } {
+priv fn fm_wrap(mut m: FmBuf) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } fails { NtErr } {
     if !m.has_space {
         fm_newline_crlf(mut m)?
         return
@@ -110,7 +110,7 @@ priv fn fm_wrap(mut m: FmBuf) needs { port_guest_mem.GuestMemSys } fails { NtErr
     let split = m.space
     let next = split + 1u64
     while split > m.line {
-        let prev = port_guest_mem.GuestMemSys.rd_u16(wrapping_add_u64(m.dst, (split - 1u64) * 2u64))
+        let prev = (win32_rt_base.rd_u16_io(wrapping_add_u64(m.dst, (split - 1u64) * 2u64)) ?? 0u16)
         if prev == FM_SPACE || prev == FM_TAB {
             split -= 1u64
         } else {
@@ -120,7 +120,7 @@ priv fn fm_wrap(mut m: FmBuf) needs { port_guest_mem.GuestMemSys } fails { NtErr
     let tail = m.used - next
     if split + 2u64 + tail > m.capacity { fail .Code(STATUS_BUFFER_OVERFLOW) }
     if tail != 0u64 {
-        port_guest_mem.GuestMemSys.move_bytes(
+        move_bytes_raw(
             wrapping_add_u64(m.dst, (split + 2u64) * 2u64),
             wrapping_add_u64(m.dst, next * 2u64),
             tail * 2u64,
@@ -165,7 +165,7 @@ priv fn native_format_single(
     slots: [u64],
     dst_va: u64,
     room: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let n = fmt.len()
     if n < 2u64 || fmt[0u64] != FM_PERCENT { return .None }
     let i: u64 = 1u64
@@ -283,7 +283,7 @@ priv fn native_format_single(
         } else if is_wide {
             let k: u64 = 0u64
             while k < max_chars {
-                let u = port_guest_mem.GuestMemSys.rd_u16(wrapping_add_u64(arg, k * 2u64))
+                let u = (win32_rt_base.rd_u16_io(wrapping_add_u64(arg, k * 2u64)) ?? 0u16)
                 if u == 0u16 { break }
                 body.push(u)
                 k += 1u64
@@ -291,7 +291,7 @@ priv fn native_format_single(
         } else {
             let k: u64 = 0u64
             while k < max_chars {
-                let b = port_guest_mem.GuestMemSys.rd_u8(wrapping_add_u64(arg, k))
+                let b = (win32_rt_base.rd_u8_io(wrapping_add_u64(arg, k)) ?? 0u8)
                 if b == 0u8 { break }
                 body.push(b.to_u16())
                 k += 1u64
@@ -387,16 +387,16 @@ priv fn native_format_single(
         if room > 0u64 {
             let keep = room - 1u64
             for k in 0u64..keep {
-                port_guest_mem.GuestMemSys.wr_u16(wrapping_add_u64(dst_va, k * 2u64), out[k])
+                let _ = win32_rt_base.wr_u16_io(wrapping_add_u64(dst_va, k * 2u64), out[k])
             }
-            port_guest_mem.GuestMemSys.wr_u16(wrapping_add_u64(dst_va, keep * 2u64), 0u16)
+            let _ = win32_rt_base.wr_u16_io(wrapping_add_u64(dst_va, keep * 2u64), 0u16)
         }
         return .None
     }
     for k in 0u64..out.len() {
-        port_guest_mem.GuestMemSys.wr_u16(wrapping_add_u64(dst_va, k * 2u64), out[k])
+        let _ = win32_rt_base.wr_u16_io(wrapping_add_u64(dst_va, k * 2u64), out[k])
     }
-    port_guest_mem.GuestMemSys.wr_u16(wrapping_add_u64(dst_va, out.len() * 2u64), 0u16)
+    let _ = win32_rt_base.wr_u16_io(wrapping_add_u64(dst_va, out.len() * 2u64), 0u16)
     .Some(out.len())
 }
 
@@ -406,9 +406,9 @@ priv fn fm_insert(
     mut src: u64,
     ansi: bool,
     mut args: FmArgs,
-) needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     let number = num_in
-    let d0 = fm_ascii(port_guest_mem.GuestMemSys.rd_u16(src))
+    let d0 = fm_ascii((win32_rt_base.rd_u16_io(src) ?? 0u16))
     if d0 >= 48u8 && d0 <= 57u8 {
         number = number * 10u64 + (d0 - 48u8).to_u64()
         src = wrapping_add_u64(src, 2u64)
@@ -416,11 +416,11 @@ priv fn fm_insert(
     let fmt: Vec<u16> = Vec.with_capacity(FM_FORMAT_SIZE)
     fmt.push(FM_PERCENT)
     let stars: u64 = 0u64
-    if port_guest_mem.GuestMemSys.rd_u16(src) == FM_BANG {
+    if (win32_rt_base.rd_u16_io(src) ?? 0u16) == FM_BANG {
         src = wrapping_add_u64(src, 2u64)
         let prefix = true
         while true {
-            let unit = port_guest_mem.GuestMemSys.rd_u16(src)
+            let unit = (win32_rt_base.rd_u16_io(src) ?? 0u16)
             if unit == 0u16 { fail .Code(STATUS_INVALID_PARAMETER) }
             src = wrapping_add_u64(src, 2u64)
             if unit == FM_BANG { break }
@@ -464,15 +464,15 @@ priv fn fm_format(
     ignore: bool,
     ansi: bool,
     mut args: FmArgs,
-) needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     let src = src_in
     while true {
-        let unit = port_guest_mem.GuestMemSys.rd_u16(src)
+        let unit = (win32_rt_base.rd_u16_io(src) ?? 0u16)
         if unit == 0u16 { break }
         src = wrapping_add_u64(src, 2u64)
         let stop = false
         if unit == FM_CR || unit == FM_LF || unit == FM_SPACE {
-            if unit == FM_CR && port_guest_mem.GuestMemSys.rd_u16(src) == FM_LF {
+            if unit == FM_CR && (win32_rt_base.rd_u16_io(src) ?? 0u16) == FM_LF {
                 src = wrapping_add_u64(src, 2u64)
             }
             if unit != FM_SPACE && width == 0u64 {
@@ -488,7 +488,7 @@ priv fn fm_format(
             }
             fm_append_one(mut m, FM_TAB)?
         } else if unit == FM_PERCENT {
-            let escaped = port_guest_mem.GuestMemSys.rd_u16(src)
+            let escaped = (win32_rt_base.rd_u16_io(src) ?? 0u16)
             src = wrapping_add_u64(src, 2u64)
             let code = fm_ascii(escaped)
             if code == 0u8 {
@@ -531,7 +531,7 @@ pub fn rtl_format_message_ex(
     size: u32,
     retsize: u64,
     _flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     if src == 0u64 || (buffer == 0u64 && size >= 2u32) {
         return STATUS_INVALID_PARAMETER
     }
@@ -552,7 +552,7 @@ pub fn rtl_format_message_ex(
     try {
         fm_format(mut message, src, width.to_u64(), ignore_inserts != 0u8, ansi != 0u8, mut arguments)?
         if retsize != 0u64 {
-            port_guest_mem.GuestMemSys.wr_u32(retsize, (message.used * 2u64).to_u32())
+            let _ = win32_rt_base.wr_u32_io(retsize, (message.used * 2u64).to_u32())
         }
         STATUS_SUCCESS
     } catch {
@@ -570,6 +570,6 @@ pub fn rtl_format_message(
     buffer: u64,
     size: u32,
     retsize: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     rtl_format_message_ex(src, width, ignore_inserts, ansi, is_array, args_va, buffer, size, retsize, 0u32)
 }

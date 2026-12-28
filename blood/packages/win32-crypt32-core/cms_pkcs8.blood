@@ -66,7 +66,7 @@ priv struct ParsedHashAlg {
     pub der: Vec<u8>
 }
 
-priv fn read_hash_algorithm_id(alg_va: u64) -> Result<ParsedHashAlg, u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+priv fn read_hash_algorithm_id(alg_va: u64) -> Result<ParsedHashAlg, u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     if !can_read_guest(alg_va, 24u64) { return .Err(E_INVALIDARG_U32) }
     let oid_ptr = rd_u64(alg_va)
     let oid_s = match oid_text_bounded(oid_ptr, 256u64) {
@@ -151,7 +151,7 @@ priv fn sign_message_with_key_inner(
     sign_para: u64,
     tbs_ptr: u64,
     tbs_len: u32,
-) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     if !can_read_guest(sign_para, 56u64) { return .Err(E_INVALIDARG_U32) }
     let sz = rd_u32(sign_para)
     let enc = rd_u32(sign_para + 4u64)
@@ -235,7 +235,7 @@ priv fn sign_message_with_key_inner(
 }
 
 /// `CryptSignMessageWithKey(para, tbs, tbs_len, out, out_len) -> BOOL`.
-priv fn op_crypt_sign_message_with_key(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+priv fn op_crypt_sign_message_with_key(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     let size_ptr = a.arg(4u64) ?? 0u64
     if !can_write_guest(size_ptr, 4u64) { return crypt_error(E_INVALIDARG_U32) }
     match sign_message_with_key_inner(a.rcx, a.rdx, low_u32(a.r8)) {
@@ -348,7 +348,7 @@ priv fn decrypt_message_inner(
     decrypt_para: u64,
     enc_ptr: u64,
     enc_len: u32,
-) -> Result<(Vec<u8>, u64), u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+) -> Result<(Vec<u8>, u64), u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     if !can_read_guest(decrypt_para, 24u64) { return .Err(E_INVALIDARG_U32) }
     let sz = rd_u32(decrypt_para)
     let enc = rd_u32(decrypt_para + 4u64)
@@ -497,7 +497,7 @@ priv fn decrypt_message_inner(
 }
 
 /// `CryptDecryptMessage(para, enc, enc_len, dec, dec_len, pp_xchg) -> BOOL`.
-priv fn op_crypt_decrypt_message(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+priv fn op_crypt_decrypt_message(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     let dec_ptr = a.r9
     let dec_len_ptr = a.arg(4u64) ?? 0u64
     let pp_xchg = a.arg(5u64) ?? 0u64
@@ -538,7 +538,7 @@ priv fn op_crypt_decrypt_message(a: Win64Args) -> i32 needs { port_guest_mem.Gue
 priv fn op_crypt_sign_and_encrypt_message(
     mut state: Crypt32CoreState,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     let sign_para = a.rcx
     let enc_para = a.rdx
     let c_recip = low_u32(a.r8)
@@ -628,7 +628,7 @@ priv fn op_crypt_sign_and_encrypt_message(
 priv fn op_crypt_decrypt_and_verify(
     mut state: Crypt32CoreState,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     let decrypt_para = a.rcx
     let verify_para = a.rdx
     let signer_index = low_u32(a.r8)
@@ -721,7 +721,7 @@ priv fn encode_cms_attr_list(
     count: u32,
     attrs_va: u64,
     forbid_reserved: bool,
-) -> Result<Vec<Vec<u8>>, u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+) -> Result<Vec<Vec<u8>>, u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     let n = count.to_u64()
     if n > 128u64 { return .Err(E_INVALIDARG_U32) }
     let .Some(abytes) = checked_mul64(n, 24u64) else { return .Err(E_INVALIDARG_U32) }
@@ -778,7 +778,7 @@ priv fn countersign_encoded_inner(
     si_len: u32,
     c_cs: u32,
     rg_cs: u64,
-) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     if (encoding & 0xFFFF_0000u32) != PKCS_7_ASN_ENCODING || c_cs != 1u32 || si_ptr == 0u64 || si_len == 0u32 {
         return .Err(E_INVALIDARG_U32)
     }
@@ -884,7 +884,7 @@ priv fn countersign_encoded_inner(
 }
 
 /// `CryptMsgCountersignEncoded(enc, si, si_len, c_cs, rg_cs, out, out_len) -> BOOL`.
-priv fn op_crypt_msg_countersign_encoded(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+priv fn op_crypt_msg_countersign_encoded(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     let out_ptr = a.arg(5u64) ?? 0u64
     let out_len_ptr = a.arg(6u64) ?? 0u64
     if !can_write_guest(out_len_ptr, 4u64) { return crypt_error(E_INVALIDARG_U32) }
@@ -1117,7 +1117,7 @@ priv fn pkcs8_der_to_capi_private_blob(
 }
 
 /// `CryptExportPKCS8(h_prov, key_spec, oid, flags, aux, out, out_len) -> BOOL`.
-priv fn op_crypt_export_pkcs8(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+priv fn op_crypt_export_pkcs8(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     let h_prov = a.rcx
     let key_spec = low_u32(a.rdx)
     let oid_ptr = a.r8
@@ -1173,7 +1173,7 @@ priv fn invoke_pkcs8_decrypt_cb(
     enc_oid_str: str,
     param_bytes: [u8],
     enc_bytes: [u8],
-) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     let oid_va = scratch_alloc_cstr(mut state, enc_oid_str)
     let param_va = if param_bytes.is_empty() { 0u64 } else { scratch_alloc_bytes(mut state, param_bytes) }
     let enc_va = if enc_bytes.is_empty() { 0u64 } else { scratch_alloc_bytes(mut state, enc_bytes) }
@@ -1229,7 +1229,7 @@ priv fn invoke_pkcs8_resolve_cb(
     alg_oid_str: str,
     params_raw: [u8],
     priv_key_bytes: [u8],
-) -> Result<u64, Option<u32>> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+) -> Result<u64, Option<u32>> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     let oid_va = scratch_alloc_cstr(mut state, alg_oid_str)
     let param_va = if params_raw.is_empty() { 0u64 } else { scratch_alloc_bytes(mut state, params_raw) }
     let key_va = if priv_key_bytes.is_empty() { 0u64 } else { scratch_alloc_bytes(mut state, priv_key_bytes) }
@@ -1262,7 +1262,7 @@ priv fn invoke_pkcs8_resolve_cb(
 priv fn op_crypt_import_pkcs8(
     mut state: Crypt32CoreState,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     let params_ptr = a.rcx
     let flags = low_u32(a.rdx)
     let ph_prov = a.r8

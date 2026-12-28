@@ -69,7 +69,7 @@ priv fn qr_invoke_cb_unlocked(
     name_opt: Option<str>,
     ty: u32,
     data_opt: Option<[u8]>,
-) -> Option<u32> needs { port_guest_mem.GuestMemSys, NtdllCHost, NtdllCStateLease } {
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, NtdllCHost, NtdllCStateLease, win32_rt_base.GuestIo } {
     if q.callbacks == 0u64 { return .Some(STATUS_INSUFFICIENT_RESOURCES) }
     q.callbacks -= 1u64
     if cb < 0x10000u64 || !NtdllCHost.is_valid_callback(cb) { return .Some(STATUS_INVALID_PARAMETER) }
@@ -124,7 +124,7 @@ priv fn qr_report_unlocked(
     name: str,
     ty_in: u32,
     move data_in: Vec<u8>,
-) -> Option<u32> needs { port_guest_mem.GuestMemSys, NtdllCHost, NtdllCStateLease } {
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, NtdllCHost, NtdllCStateLease, win32_rt_base.GuestIo } {
     let ty = ty_in
     let data = move data_in
     if (entry.flags & QR_TYPECHECK) != 0u32 && (entry.ty >> 24u32) != ty {
@@ -205,7 +205,7 @@ priv fn rtl_query_registry_values_unlocked(
     table_va: u64,
     context_va: u64,
     env_va: u64,
-) -> NtdllCUnlockedResult needs { port_guest_mem.GuestMemSys, NtdllCHost, NtdllCStateLease } {
+) -> NtdllCUnlockedResult needs { port_guest_mem.GuestMemSys, NtdllCHost, NtdllCStateLease, win32_rt_base.GuestIo } {
     if path_va == 0u64 || table_va == 0u64 || (relative & 0x3FFF_FFF8u32) != 0u32 || (relative & 7u32) > 5u32 {
         return .Handled(ret_u32(STATUS_INVALID_PARAMETER))
     }
@@ -468,7 +468,7 @@ priv fn lpc_legacy_connect_unlocked(
     max_va: u64,
     info_va: u64,
     len_va: u64,
-) -> NtdllCUnlockedResult needs { port_guest_mem.GuestMemSys, NtdllCHost, NtdllCStateLease } {
+) -> NtdllCUnlockedResult needs { port_guest_mem.GuestMemSys, NtdllCHost, NtdllCStateLease, win32_rt_base.GuestIo } {
     let .Some(st0) = lpc_take_leased() else { return .StateUnavailable }
     let begun = lpc_legacy_connect_begin(mut st0, out_va, name_va, qos_va, client_view, required_sid, server_view, max_va, info_va, len_va)
     NtdllCStateLease.put(move st0)
@@ -499,7 +499,7 @@ priv fn lpc_alpc_connect_unlocked(
     send_attrs_va: u64,
     recv_attrs_va: u64,
     timeout_va: u64,
-) -> NtdllCUnlockedResult needs { port_guest_mem.GuestMemSys, NtdllCHost, NtdllCStateLease } {
+) -> NtdllCUnlockedResult needs { port_guest_mem.GuestMemSys, NtdllCHost, NtdllCStateLease, win32_rt_base.GuestIo } {
     let .Some(st0) = lpc_take_leased() else { return .StateUnavailable }
     let begun = lpc_alpc_connect_begin(mut st0, out_va, name_va, attrs_va, port_attrs_va, flags, required_sid, msg_va, len_va, send_attrs_va, recv_attrs_va, timeout_va)
     NtdllCStateLease.put(move st0)
@@ -521,7 +521,7 @@ priv fn lpc_alpc_connect_unlocked(
 priv fn lpc_listen_unlocked(
     handle: u64,
     conn_req_va: u64,
-) -> NtdllCUnlockedResult needs { port_guest_mem.GuestMemSys, NtdllCHost, NtdllCStateLease } {
+) -> NtdllCUnlockedResult needs { port_guest_mem.GuestMemSys, NtdllCHost, NtdllCStateLease, win32_rt_base.GuestIo } {
     let clk = lpc_wait_clock_new(.None)
     while true {
         let .Some(st) = lpc_take_leased() else { return .StateUnavailable }
@@ -541,7 +541,7 @@ priv fn lpc_reply_wait_receive_unlocked(
     answer_va: u64,
     msg_va: u64,
     timeout_va: u64,
-) -> NtdllCUnlockedResult needs { port_guest_mem.GuestMemSys, NtdllCHost, NtdllCStateLease } {
+) -> NtdllCUnlockedResult needs { port_guest_mem.GuestMemSys, NtdllCHost, NtdllCStateLease, win32_rt_base.GuestIo } {
     let timeout = match checked_wait_timeout_100ns(timeout_va) {
         .Ok(t) => t
         .Err(e) => {
@@ -572,7 +572,7 @@ priv fn lpc_request_wait_reply_unlocked(
     handle: u64,
     req_va: u64,
     resp_va: u64,
-) -> NtdllCUnlockedResult needs { port_guest_mem.GuestMemSys, NtdllCHost, NtdllCStateLease } {
+) -> NtdllCUnlockedResult needs { port_guest_mem.GuestMemSys, NtdllCHost, NtdllCStateLease, win32_rt_base.GuestIo } {
     let .Some(st0) = lpc_take_leased() else { return .StateUnavailable }
     let begun = lpc_request_sync_begin(mut st0, handle, req_va, resp_va)
     NtdllCStateLease.put(move st0)
@@ -600,7 +600,7 @@ priv fn lpc_alpc_swr_unlocked(
     len_va: u64,
     recv_attrs_va: u64,
     timeout_va: u64,
-) -> NtdllCUnlockedResult needs { port_guest_mem.GuestMemSys, NtdllCHost, NtdllCStateLease } {
+) -> NtdllCUnlockedResult needs { port_guest_mem.GuestMemSys, NtdllCHost, NtdllCStateLease, win32_rt_base.GuestIo } {
     if (flags & ALPC_SYNC_REQUEST) != 0u32 {
         let .Some(st0) = lpc_take_leased() else { return .StateUnavailable }
         let begun = lpc_alpc_sync_begin(mut st0, handle, flags, send_msg_va, send_attrs_va, recv_msg_va, len_va, recv_attrs_va, timeout_va)
@@ -648,11 +648,12 @@ priv fn lpc_alpc_swr_unlocked(
 }
 
 /// Dispatch callback-invoking exports, blocking LPC/ALPC waits, and `NtUserPfn`
-/// thunks in `win32_ntdll_c` without holding `SLOT_NTDLL_C` across sleeps or callbacks.
-pub fn try_dispatch_unlocked(
+/// thunks in `win32_ntdll_c` without holding `SLOT_NTDLL_C` across sleeps or callbacks,
+/// using the active `win32_rt_base.GuestIo`.
+pub fn try_dispatch_unlocked_io(
     va: u64,
     a: Win64Args,
-) -> NtdllCUnlockedResult needs { port_guest_mem.GuestMemSys, NtdllCHost, NtdllCStateLease } {
+) -> NtdllCUnlockedResult needs { port_guest_mem.GuestMemSys, NtdllCHost, NtdllCStateLease, win32_rt_base.GuestIo } {
     if export_id_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
         return match id {
             5u32 => lpc_alpc_connect_unlocked(a.rcx, a.rdx, a.r8, a.r9, a.u32(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64), a.arg(9u64), a.arg(10u64))
@@ -681,4 +682,15 @@ pub fn try_dispatch_unlocked(
         return .Handled(0u64)
     }
     .Fallback
+}
+
+/// Dispatch callback-invoking exports, blocking LPC/ALPC waits, and `NtUserPfn`
+/// thunks in `win32_ntdll_c` without holding `SLOT_NTDLL_C` across sleeps or callbacks.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> NtdllCUnlockedResult needs { port_guest_mem.GuestMemSys, NtdllCHost, NtdllCStateLease } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
+    }
 }

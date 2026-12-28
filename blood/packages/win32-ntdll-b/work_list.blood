@@ -14,7 +14,7 @@ priv struct WlHead {
     counter: u32 = 0u32
 }
 
-priv fn wl_head_get(base: u64) -> Option<WlHead> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+priv fn wl_head_get(base: u64) -> Option<WlHead> needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if reg_writable(base, 8u64).is_err() { return .None }
     let .Ok(header) = reg_rd_u64(base) else { return .None }
     .Some(WlHead {
@@ -24,19 +24,19 @@ priv fn wl_head_get(base: u64) -> Option<WlHead> needs { port_guest_mem.GuestMem
     })
 }
 
-priv fn wl_head_replace(h: WlHead, first: u32) -> bool needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+priv fn wl_head_replace(h: WlHead, first: u32) -> bool needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let val = (wrap_add32(h.counter, 1u32).to_u64() << 32u64) | first.to_u64()
     reg_wr_u64(h.base, val).is_ok()
 }
 
-priv fn wl_head_link(h: WlHead, offset: u32) -> Option<u64> needs { NtdllBHost } {
+priv fn wl_head_link(h: WlHead, offset: u32) -> Option<u64> needs { NtdllBHost, win32_rt_base.GuestIo } {
     if offset < 8u32 || offset >= WL_FLUSH { return .None }
     let .Some(entry) = checked_add64(h.base, offset.to_u64()) else { return .None }
     if reg_writable(entry, 4u64).is_err() { return .None }
     .Some(entry)
 }
 
-priv fn wl_push(list: u64, entry: u64, work: bool) -> u8 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+priv fn wl_push(list: u64, entry: u64, work: bool) -> u8 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let .Some(head) = wl_head_get(list) else { return 0u8 }
     let .Some(diff) = checked_sub64(entry, list) else { return 0u8 }
     if diff > 0xFFFF_FFFFu64 { return 0u8 }
@@ -54,7 +54,7 @@ priv fn wl_push(list: u64, entry: u64, work: bool) -> u8 needs { port_guest_mem.
 pub fn rtl_wow64_push_cross_process_work_onto_free_list(
     list: u64,
     entry: u64,
-) -> u8 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> u8 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     wl_push(list, entry, false)
 }
 
@@ -62,21 +62,21 @@ pub fn rtl_wow64_push_cross_process_work_onto_work_list(
     list: u64,
     entry: u64,
     out: u64,
-) -> u8 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> u8 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if reg_wr_u64(out, 0u64).is_err() { return 0u8 }
     wl_push(list, entry, true)
 }
 
 pub fn rtl_wow64_request_cross_process_heavy_flush(
     list: u64,
-) -> u8 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> u8 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let .Some(head) = wl_head_get(list) else { return 0u8 }
     if wl_head_replace(head, head.first | WL_FLUSH) { 1u8 } else { 0u8 }
 }
 
 pub fn rtl_wow64_pop_cross_process_work_from_free_list(
     list: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let .Some(head) = wl_head_get(list) else { return 0u64 }
     let .Some(entry) = wl_head_link(head, head.first) else { return 0u64 }
     let .Ok(next) = reg_rd_u32(entry) else { return 0u64 }
@@ -98,7 +98,7 @@ priv struct WlNodeRef {
 pub fn rtl_wow64_pop_all_cross_process_work_from_work_list(
     list: u64,
     flush: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let .Some(head) = wl_head_get(list) else { return 0u64 }
     if reg_writable(flush, 1u64).is_err() { return 0u64 }
 

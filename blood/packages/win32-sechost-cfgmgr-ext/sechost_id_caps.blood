@@ -77,7 +77,7 @@ priv fn id_wide_eq_ci(a: [u16], b: [u16]) -> bool {
 
 priv fn id_read_query_name(
     va: u64,
-) -> Vec<u16> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } fails { HostErr } {
+) -> Vec<u16> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } fails { HostErr } {
     if va == 0u64 { fail HostErr.of(ERROR_INVALID_PARAMETER) }
     let out: Vec<u16> = Vec.with_capacity(32u64)
     for i in 0u64..=ID_MAX_QUERY_CHARS {
@@ -228,7 +228,7 @@ priv fn id_write_info(
     buf_va: u64,
     size_va: u64,
     cap: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     let needed = id_info_size(rec)
     if needed > cap {
         return if guest_io_write_u32(size_va, needed.to_u32()) {
@@ -249,7 +249,7 @@ pub fn op_enumerate_identity_providers(
     ctx_va: u64,
     flags: u32,
     guid_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if ctx_va == 0u64 || guid_va == 0u64 { return ERROR_INVALID_PARAMETER }
     if (flags & (0xFFFF_FFFFu32 ^ ID_VALID_FLAGS)) != 0u32 { return ERROR_INVALID_PARAMETER }
     if ranges_overlap(ctx_va, 8u64, guid_va, 16u64) { return ERROR_INVALID_PARAMETER }
@@ -325,7 +325,7 @@ pub fn op_release_identity_provider_enum_context(mut st: SechostCfgmgrState, ctx
 /// `GetDefaultIdentityProvider(p_guid) -> DWORD`.
 pub fn op_get_default_identity_provider(
     guid_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if guid_va == 0u64 { return ERROR_INVALID_PARAMETER }
     if !mem_accessible(guid_va, 16u64, true) { return ERROR_NOACCESS }
     let providers = match (try id_load_snapshot()) {
@@ -345,7 +345,7 @@ pub fn op_get_identity_provider_info_by_guid(
     guid_va: u64,
     buf_va: u64,
     size_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if size_va == 0u64 || guid_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(cap32) = guest_io_read_u32(size_va) else { return ERROR_NOACCESS }
     let cap = cap32.to_u64()
@@ -368,7 +368,7 @@ pub fn op_get_identity_provider_info_by_name(
     name_va: u64,
     buf_va: u64,
     size_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if size_va == 0u64 || name_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let q = match (try id_read_query_name(name_va)) {
         .Ok(u) => move u
@@ -400,7 +400,7 @@ priv const CAP_SID_LOCAL_SYSTEM: [u8; 12] = [1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 
 priv const CAP_SID_ADMINS: [u8; 16] = [1u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 5u8, 32u8, 0u8, 0u8, 0u8, 0x20u8, 0x02u8, 0u8, 0u8]
 priv const CAP_SID_DEV_OWNERS: [u8; 16] = [1u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 5u8, 32u8, 0u8, 0u8, 0u8, 0x47u8, 0x02u8, 0u8, 0u8]
 
-priv fn cap_write_bool(va: u64, val: bool) -> bool needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+priv fn cap_write_bool(va: u64, val: bool) -> bool needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     let b: [u8; 1] = [if val { 1u8 } else { 0u8 }]
     guest_io_write_bytes(va, b)
 }
@@ -474,7 +474,7 @@ priv fn cap_rtl_check(
     token: u64,
     units: [u16],
     has_cap_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if !cap_write_bool(has_cap_va, false) { return STATUS_ACCESS_VIOLATION }
     let derived = match (try SechostCfgmgrHost.derive_capability_sids(units)) {
         .Ok(d) => move d
@@ -552,7 +552,7 @@ pub fn op_capability_check(
     token: u64,
     name_va: u64,
     has_cap_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     let saved = get_err()
     if name_va == 0u64 || has_cap_va == 0u64 {
         set_err(saved)
@@ -579,7 +579,7 @@ pub fn op_capability_check_single_session(
     token: u64,
     name_va: u64,
     has_cap_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     let saved = get_err()
     let units: Vec<u16> = if name_va == 0u64 {
         Vec.new()

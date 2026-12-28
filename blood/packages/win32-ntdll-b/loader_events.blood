@@ -15,7 +15,7 @@ priv const UNLOAD_OFF_TRACE_PTR: u64 = 8u64
 priv const UNLOAD_OFF_RING: u64 = 16u64
 priv const UNLOAD_SLAB_BYTES: u64 = UNLOAD_OFF_RING + (UNLOAD_RECORD_SIZE * UNLOAD_RECORD_COUNT)
 
-priv fn ldr_ev_ensure_slab(mut st: NtdllBState) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn ldr_ev_ensure_slab(mut st: NtdllBState) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if st.unload_slab_va != 0u64 {
         return st.unload_slab_va
     }
@@ -31,7 +31,7 @@ priv fn ldr_ev_ensure_slab(mut st: NtdllBState) -> u64 needs { port_guest_mem.Gu
 pub fn ldr_find_entry_for_address(
     address: u64,
     output: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let .Some(base) = NtdllBHost.module_from_address(address) else {
         return STATUS_NO_MORE_ENTRIES
     }
@@ -44,7 +44,7 @@ pub fn ldr_find_entry_for_address(
     }
 }
 
-pub fn rtl_get_unload_event_trace(mut st: NtdllBState) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn rtl_get_unload_event_trace(mut st: NtdllBState) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let slab = ldr_ev_ensure_slab(mut st)
     if slab == 0u64 { return 0u64 }
     slab + UNLOAD_OFF_RING
@@ -55,7 +55,7 @@ pub fn rtl_get_unload_event_trace_ex(
     size_out: u64,
     count_out: u64,
     trace_out: u64,
-) needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let slab = ldr_ev_ensure_slab(mut st)
     if slab == 0u64 { return }
     let _ = reg_wr_u64(size_out, slab + UNLOAD_OFF_SIZE_U32).is_ok()
@@ -63,7 +63,7 @@ pub fn rtl_get_unload_event_trace_ex(
     let _ = reg_wr_u64(trace_out, slab + UNLOAD_OFF_TRACE_PTR).is_ok()
 }
 
-priv fn ldr_ev_pe_dword(base: u64, bytes: u64, offset: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+priv fn ldr_ev_pe_dword(base: u64, bytes: u64, offset: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let .Some(end) = checked_add64(offset, 4u64) else { return .None }
     if end > bytes { return .None }
     let .Some(addr) = checked_add64(base, offset) else { return .None }
@@ -78,6 +78,17 @@ pub fn record_unload_event(
     size: u32,
     path: str,
 ) needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        record_unload_event_io(mut st, base, size, path)
+    }
+}
+
+pub fn record_unload_event_io(
+    mut st: NtdllBState,
+    base: u64,
+    size: u32,
+    path: str,
+) needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let slab = ldr_ev_ensure_slab(mut st)
     if slab == 0u64 { return }
     let timestamp: u32 = 0u32

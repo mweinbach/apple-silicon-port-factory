@@ -57,7 +57,7 @@ pub fn sd_defaulted_bit(idx: u64) -> u16 {
     }
 }
 
-priv fn sd_header_read(base: u64) -> (i32, SdHeader) needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+priv fn sd_header_read(base: u64) -> (i32, SdHeader) needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let empty = SdHeader { base: 0u64, sbz1: 0u8, control: 0u16 }
     if base == 0u64 { return (STATUS_INVALID_PARAMETER, empty) }
     let .Some(b) = guest_read_vec(base, 4u64) else { return (STATUS_INVALID_SECURITY_DESCR, empty) }
@@ -70,7 +70,7 @@ priv fn sd_header_present(h: SdHeader, idx: u64) -> bool {
     bit == 0u16 || (h.control & bit) != 0u16
 }
 
-priv fn sd_header_field(h: SdHeader, idx: u64) -> (i32, u64) needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+priv fn sd_header_field(h: SdHeader, idx: u64) -> (i32, u64) needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if !sd_header_present(h, idx) { return (STATUS_SUCCESS, 0u64) }
     if (h.control & SE_SELF_RELATIVE) == 0u16 {
         let .Some(b) = guest_read_vec(h.base + 8u64 + (idx * 8u64), 8u64) else {
@@ -99,7 +99,7 @@ priv enum SdReadMode {
     Private { info: u32 }
 }
 
-priv fn sd_snapshot_read(h: SdHeader, mode: SdReadMode) -> (i32, SdParts) needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+priv fn sd_snapshot_read(h: SdHeader, mode: SdReadMode) -> (i32, SdParts) needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let empty = SdParts {
         sbz1: 0u8
         control: 0u16
@@ -184,7 +184,7 @@ pub fn sd_payload_size(p: SdParts) -> u64 {
     p.owner.len() + p.group.len() + p.sacl.len() + p.dacl.len()
 }
 
-priv fn sd_write_relative(p: SdParts, dest: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+priv fn sd_write_relative(p: SdParts, dest: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let total = SD_RELATIVE_SIZE + sd_payload_size(p)
     if dest == 0u64 || !guest_accessible(dest, total, true) { return STATUS_INVALID_PARAMETER }
     if (!p.owner.is_empty() && p.off_owner + p.owner.len() > total)
@@ -208,16 +208,16 @@ priv fn sd_write_relative(p: SdParts, dest: u64) -> i32 needs { port_guest_mem.G
     STATUS_SUCCESS
 }
 
-priv fn sd_write_sized(p: SdParts, dest: u64, size_ptr: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+priv fn sd_write_sized(p: SdParts, dest: u64, size_ptr: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let required = (SD_RELATIVE_SIZE + sd_payload_size(p)).to_u32()
-    if port_guest_mem.GuestMemSys.rd_u32(size_ptr) < required {
+    if (win32_rt_base.rd_u32_io(size_ptr) ?? 0u32) < required {
         let _ = guest_write_u32(size_ptr, required)
         return STATUS_BUFFER_TOO_SMALL
     }
     sd_write_relative(p, dest)
 }
 
-pub fn sd_read_parts(sd: u64) -> Option<SdParts> needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+pub fn sd_read_parts(sd: u64) -> Option<SdParts> needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let (st0, h) = sd_header_read(sd)
     if st0 != STATUS_SUCCESS { return .None }
     let (st1, parts) = sd_snapshot_read(h, .Whole)
@@ -225,7 +225,7 @@ pub fn sd_read_parts(sd: u64) -> Option<SdParts> needs { port_guest_mem.GuestMem
     .Some(move parts)
 }
 
-pub fn sd_valid_relative(sd: u64, size: u32, required: u32) -> bool needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+pub fn sd_valid_relative(sd: u64, size: u32, required: u32) -> bool needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if size.to_u64() < SD_RELATIVE_SIZE { return false }
     let (st0, h) = sd_header_read(sd)
     if st0 != STATUS_SUCCESS || (h.control & SE_SELF_RELATIVE) == 0u16 { return false }
@@ -283,7 +283,7 @@ pub fn pack_relative_default_order(control: u16, owner: [u8], group: [u8], sacl:
 pub fn initialize_security_descriptor(
     sd: u64,
     revision: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if revision != 1u32 { return nt_to_bool(STATUS_UNKNOWN_REVISION) }
     if sd == 0u64 || !guest_accessible(sd, SD_ABSOLUTE_SIZE, true) {
         return nt_to_bool(STATUS_INVALID_PARAMETER)
@@ -297,7 +297,7 @@ pub fn get_security_descriptor_control(
     sd: u64,
     control: u64,
     revision: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if sd == 0u64 || control == 0u64 || revision == 0u64
         || !guest_accessible(control, 2u64, true)
         || !guest_accessible(revision, 4u64, true)
@@ -315,7 +315,7 @@ pub fn set_security_descriptor_control(
     sd: u64,
     mask: u16,
     bits: u16,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if ((mask | bits) & SD_IMMUTABLE) != 0u16 || sd == 0u64 || !guest_accessible(sd, 4u64, true) {
         return nt_to_bool(STATUS_INVALID_PARAMETER)
     }
@@ -329,7 +329,7 @@ priv fn sd_get_field_nt(
     sd: u64,
     idx: u64,
     out: u64,
-) -> (i32, bool, bool) needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> (i32, bool, bool) needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if out == 0u64 || !guest_accessible(out, 8u64, true) { return (STATUS_INVALID_PARAMETER, false, false) }
     let (st0, h) = sd_header_read(sd)
     if st0 != STATUS_SUCCESS { return (st0, false, false) }
@@ -350,7 +350,7 @@ priv fn sd_set_field_win32(
     present: bool,
     value: u64,
     defaulted: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let (st, h) = sd_header_read(sd)
     if st != STATUS_SUCCESS { return nt_to_bool(st) }
     if (h.control & SE_SELF_RELATIVE) != 0u16 { return nt_to_bool(STATUS_INVALID_SECURITY_DESCR) }
@@ -372,7 +372,7 @@ priv fn sd_get_sid_win32(
     out: u64,
     defaulted: u64,
     group: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if defaulted == 0u64 || !guest_accessible(defaulted, 4u64, true) {
         return fail_bool(ERROR_INVALID_PARAMETER)
     }
@@ -384,19 +384,19 @@ priv fn sd_get_sid_win32(
     nt_to_bool(st)
 }
 
-pub fn get_security_descriptor_owner(sd: u64, owner: u64, defaulted: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+pub fn get_security_descriptor_owner(sd: u64, owner: u64, defaulted: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     sd_get_sid_win32(sd, owner, defaulted, false)
 }
 
-pub fn get_security_descriptor_group(sd: u64, group: u64, defaulted: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+pub fn get_security_descriptor_group(sd: u64, group: u64, defaulted: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     sd_get_sid_win32(sd, group, defaulted, true)
 }
 
-pub fn set_security_descriptor_owner(sd: u64, owner: u64, defaulted: i32) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+pub fn set_security_descriptor_owner(sd: u64, owner: u64, defaulted: i32) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     sd_set_field_win32(sd, 0u64, true, owner, defaulted != 0i32)
 }
 
-pub fn set_security_descriptor_group(sd: u64, group: u64, defaulted: i32) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+pub fn set_security_descriptor_group(sd: u64, group: u64, defaulted: i32) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     sd_set_field_win32(sd, 1u64, true, group, defaulted != 0i32)
 }
 
@@ -406,7 +406,7 @@ priv fn sd_get_acl_win32(
     out: u64,
     defaulted: u64,
     sacl: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if present == 0u64 || defaulted == 0u64
         || !guest_accessible(present, 4u64, true)
         || !guest_accessible(defaulted, 4u64, true)
@@ -422,30 +422,30 @@ priv fn sd_get_acl_win32(
     nt_to_bool(st)
 }
 
-pub fn get_security_descriptor_dacl(sd: u64, present: u64, dacl: u64, defaulted: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+pub fn get_security_descriptor_dacl(sd: u64, present: u64, dacl: u64, defaulted: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     sd_get_acl_win32(sd, present, dacl, defaulted, false)
 }
 
-pub fn get_security_descriptor_sacl(sd: u64, present: u64, sacl: u64, defaulted: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+pub fn get_security_descriptor_sacl(sd: u64, present: u64, sacl: u64, defaulted: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     sd_get_acl_win32(sd, present, sacl, defaulted, true)
 }
 
-pub fn set_security_descriptor_dacl(sd: u64, present: i32, dacl: u64, defaulted: i32) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+pub fn set_security_descriptor_dacl(sd: u64, present: i32, dacl: u64, defaulted: i32) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     sd_set_field_win32(sd, 3u64, present != 0i32, dacl, defaulted != 0i32)
 }
 
-pub fn set_security_descriptor_sacl(sd: u64, present: i32, sacl: u64, defaulted: i32) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+pub fn set_security_descriptor_sacl(sd: u64, present: i32, sacl: u64, defaulted: i32) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     sd_set_field_win32(sd, 2u64, present != 0i32, sacl, defaulted != 0i32)
 }
 
-pub fn is_valid_security_descriptor(sd: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+pub fn is_valid_security_descriptor(sd: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if sd_read_parts(sd).is_none() {
         return fail_bool(ERROR_INVALID_SECURITY_DESCR)
     }
     WIN32_TRUE
 }
 
-pub fn get_security_descriptor_length(sd: u64) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+pub fn get_security_descriptor_length(sd: u64) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let (st0, h) = sd_header_read(sd)
     if st0 != STATUS_SUCCESS { return 0u32 }
     let (st1, snap) = sd_snapshot_read(h, .Whole)
@@ -458,7 +458,7 @@ pub fn make_self_relative_sd(
     absolute: u64,
     relative: u64,
     size_ptr: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if size_ptr == 0u64 || !guest_accessible(size_ptr, 4u64, true) {
         return nt_to_bool(STATUS_INVALID_PARAMETER)
     }
@@ -482,7 +482,7 @@ pub fn make_absolute_sd(
     owner_size: u64,
     group: u64,
     group_size: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if size_ptr == 0u64 || owner_size == 0u64 || group_size == 0u64 || sacl_size == 0u64 || dacl_size == 0u64
         || !guest_accessible(size_ptr, 4u64, true)
         || !guest_accessible(owner_size, 4u64, true)
@@ -498,23 +498,23 @@ pub fn make_absolute_sd(
     let (st1, snap) = sd_snapshot_read(h, .Whole)
     if st1 != STATUS_SUCCESS { return nt_to_bool(st1) }
     let too_small: bool = false
-    if port_guest_mem.GuestMemSys.rd_u32(size_ptr).to_u64() < SD_ABSOLUTE_SIZE {
+    if (win32_rt_base.rd_u32_io(size_ptr) ?? 0u32).to_u64() < SD_ABSOLUTE_SIZE {
         let _ = guest_write_u32(size_ptr, SD_ABSOLUTE_SIZE.to_u32())
         too_small = true
     }
-    if port_guest_mem.GuestMemSys.rd_u32(owner_size).to_u64() < snap.owner.len() {
+    if (win32_rt_base.rd_u32_io(owner_size) ?? 0u32).to_u64() < snap.owner.len() {
         let _ = guest_write_u32(owner_size, snap.owner.len().to_u32())
         too_small = true
     }
-    if port_guest_mem.GuestMemSys.rd_u32(group_size).to_u64() < snap.group.len() {
+    if (win32_rt_base.rd_u32_io(group_size) ?? 0u32).to_u64() < snap.group.len() {
         let _ = guest_write_u32(group_size, snap.group.len().to_u32())
         too_small = true
     }
-    if port_guest_mem.GuestMemSys.rd_u32(sacl_size).to_u64() < snap.sacl.len() {
+    if (win32_rt_base.rd_u32_io(sacl_size) ?? 0u32).to_u64() < snap.sacl.len() {
         let _ = guest_write_u32(sacl_size, snap.sacl.len().to_u32())
         too_small = true
     }
-    if port_guest_mem.GuestMemSys.rd_u32(dacl_size).to_u64() < snap.dacl.len() {
+    if (win32_rt_base.rd_u32_io(dacl_size) ?? 0u32).to_u64() < snap.dacl.len() {
         let _ = guest_write_u32(dacl_size, snap.dacl.len().to_u32())
         too_small = true
     }
@@ -556,7 +556,7 @@ pub fn get_private_object_security(
     dest: u64,
     capacity: u32,
     size_ptr: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if size_ptr == 0u64 || !guest_accessible(size_ptr, 4u64, true) || (info & bnot32(0x0Fu32)) != 0u32 {
         return nt_to_bool(STATUS_INVALID_PARAMETER)
     }
@@ -580,7 +580,7 @@ pub fn build_security_descriptor_inner(
     p_size_new: u64,
     p_new_sd: u64,
     ansi: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if p_size_new == 0u64 || p_new_sd == 0u64
         || !guest_accessible(p_size_new, 4u64, true)
         || !guest_accessible(p_new_sd, 8u64, true)

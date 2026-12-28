@@ -154,7 +154,7 @@ priv fn nls_section_path(sec: NlsSectionKind) -> str {
     }
 }
 
-priv fn view_is_live(st: NtdllCState, v: NlsView) -> bool needs { NtdllCHost } {
+priv fn view_is_live(st: NtdllCState, v: NlsView) -> bool needs { NtdllCHost, win32_rt_base.GuestIo } {
     if v.is_local {
         return st.local_vm_allocs.contains(v.base) && v.size >= 32u64
     }
@@ -180,7 +180,7 @@ priv fn map_readonly_bytes(
     mut st: NtdllCState,
     raw: [u8],
     is_generated: bool,
-) -> Result<NlsView, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> Result<NlsView, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let n = raw.len()
     if n == 0u64 || n > MAX_NLS_SECTION {
         return .Err(if is_generated { STATUS_NO_MEMORY } else { STATUS_UNSUCCESSFUL })
@@ -249,7 +249,7 @@ priv fn map_readonly_bytes(
     }
 }
 
-priv fn map_nls_section(mut st: NtdllCState, sec: NlsSectionKind) -> Result<NlsView, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+priv fn map_nls_section(mut st: NtdllCState, sec: NlsSectionKind) -> Result<NlsView, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let path = nls_section_path(sec)
     match NtdllCHost.read_nls_file(path) {
         .Bytes(file_bytes) => {
@@ -302,7 +302,7 @@ pub fn nt_get_nls_section_ptr(
     _unknown: u64,
     out_va: u64,
     size_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let saved = get_last_error()
     let status = match nls_section_from_type(kind, id) {
         .Err(e) => e
@@ -333,7 +333,7 @@ priv fn locale_view_impl(
     out_va: u64,
     locale_va: u64,
     cache: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let saved = get_last_error()
     let status = if !probe_write(out_va, 8u64) || !probe_write(locale_va, 4u64) {
         STATUS_ACCESS_VIOLATION
@@ -379,7 +379,7 @@ pub fn nt_initialize_nls_files(
     out_va: u64,
     locale_va: u64,
     _reserved: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     locale_view_impl(mut st, out_va, locale_va, false)
 }
 
@@ -388,7 +388,7 @@ pub fn rtl_get_locale_file_mapping_address(
     out_va: u64,
     locale_va: u64,
     _reserved: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     locale_view_impl(mut st, out_va, locale_va, true)
 }
 
@@ -396,7 +396,7 @@ pub fn rtl_get_locale_file_mapping_address(
 // Caller-supplied NLS translations (`RtlResetRtlTranslations`)
 // ---------------------------------------------------------------------------
 
-priv fn rd_table_bytes(st: NtdllCState, ptr: u64, size: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+priv fn rd_table_bytes(st: NtdllCState, ptr: u64, size: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if ptr == 0u64 || !probe_read(ptr, size) { return .None }
     if heap_size_bytes(st, ptr) is .Some(hlen) {
         if hlen < size { return .None }
@@ -404,13 +404,13 @@ priv fn rd_table_bytes(st: NtdllCState, ptr: u64, size: u64) -> Option<Vec<u8>> 
     rd_bytes_checked(ptr, size)
 }
 
-priv fn rd_table_words(st: NtdllCState, ptr: u64, count: u64) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+priv fn rd_table_words(st: NtdllCState, ptr: u64, count: u64) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let .Some(nbytes) = checked_mul64(count, 2u64) else { return .None }
     let .Some(raw) = rd_table_bytes(st, ptr, nbytes) else { return .None }
     .Some(le_bytes_to_u16_vec(raw.view_of()))
 }
 
-priv fn copy_case_table(st: NtdllCState, ptr: u64) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+priv fn copy_case_table(st: NtdllCState, ptr: u64) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let .Some(high) = rd_table_words(st, ptr, 256u64) else { return .None }
     let max_h: u64 = 0u64
     for i in 0u64..256u64 {
@@ -442,7 +442,7 @@ priv fn copy_case_table(st: NtdllCState, ptr: u64) -> Option<Vec<u16>> needs { p
     .Some(move mapped)
 }
 
-priv fn copy_code_page(st: NtdllCState, raw: [u8], base_off: u64) -> Option<Option<CustomCodePage>> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+priv fn copy_code_page(st: NtdllCState, raw: [u8], base_off: u64) -> Option<Option<CustomCodePage>> needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let cp = sl_u16_le(raw, base_off + 0u64)
     let max_cs = sl_u16_le(raw, base_off + 2u64)
     let dbcs_flag = sl_u16_le(raw, base_off + 12u64)
@@ -488,7 +488,7 @@ priv fn copy_code_page(st: NtdllCState, raw: [u8], base_off: u64) -> Option<Opti
     }))
 }
 
-pub fn rtl_reset_rtl_translations(mut st: NtdllCState, info_va: u64) needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+pub fn rtl_reset_rtl_translations(mut st: NtdllCState, info_va: u64) needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let saved = get_last_error()
     if rd_bytes_checked(info_va, 144u64) is .Some(raw) {
         let oem_dbcs = sl_u16_le(raw.view_of(), 12u64).to_u8()
@@ -545,7 +545,7 @@ pub fn language_decode_ansi_opt(
     capacity: u32,
     src_va: u64,
     len: u32,
-) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(t) = st.language.translations else { return .None }
     let .Some(cp) = t.ansi else { return .None }
     let read_pos: u64 = 0u64
@@ -574,7 +574,7 @@ pub fn language_oem_strict_size(
     st: NtdllCState,
     src_va: u64,
     bytes: u32,
-) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(t) = st.language.translations else { return .None }
     let .Some(cp) = t.oem else { return .None }
     let needed: u32 = 0u32
@@ -603,7 +603,7 @@ pub fn language_oem_encode(
     capacity: u32,
     src_va: u64,
     bytes: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(t) = st.language.translations else { return 0u32 }
     let .Some(cp) = t.oem else { return 0u32 }
     let out_pos: u64 = 0u64

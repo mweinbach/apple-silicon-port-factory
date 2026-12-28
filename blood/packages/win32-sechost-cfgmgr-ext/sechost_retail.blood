@@ -58,7 +58,7 @@ priv fn replace_percent_s_units(tpl: [u16], repl: [u16]) -> Vec<u16> {
 priv fn alloc_heap_copy(
     mut st: SechostCfgmgrState,
     bytes: [u8],
-) -> u64 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     let ptr = alloc_heap_mem(mut st, bytes.len())
     if ptr == 0u64 { return 0u64 }
     if !bytes.is_empty() && !guest_write_exact(ptr, bytes) {
@@ -82,7 +82,7 @@ pub fn op_query_transient_object_sd(
     object_type: u32,
     name_va: u64,
     out_sd_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 || out_sd_va == 0u64 { return STATUS_INVALID_PARAMETER }
     if !mem_accessible(out_sd_va, 8u64, true) { return STATUS_ACCESS_VIOLATION }
     let .Some(prefix) = transient_obj_prefix(object_type) else { return STATUS_INVALID_PARAMETER }
@@ -204,7 +204,7 @@ pub fn op_build_sd_for_sharing_access(
     source_tok: u64,
     access_mask: u32,
     out_sd_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     op_build_sd_for_sharing_access_ex(mut st, target_tok, source_tok, access_mask, 0u32, out_sd_va)
 }
 
@@ -216,7 +216,7 @@ pub fn op_build_sd_for_sharing_access_ex(
     access_mask: u32,
     mandatory_policy: u32,
     out_sd_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if target_tok == 0u64 || access_mask == 0u32 || out_sd_va == 0u64 {
         return finish_sharing_st(STATUS_INVALID_PARAMETER)
     }
@@ -259,7 +259,7 @@ priv fn build_sharing_inner(
     access_mask: u32,
     mandatory_policy: u32,
     out_sd_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     let source_user = match (try SechostCfgmgrHost.token_user_sid(source_tok)) {
         .Ok(s) => move s
         .Err(e) => return e.code
@@ -530,7 +530,7 @@ priv struct CondDomains {
     domain: Vec<u8>
 }
 
-priv fn cond_read_opt_sid(va: u64) -> (bool, Vec<u8>) needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } fails { HostErr } {
+priv fn cond_read_opt_sid(va: u64) -> (bool, Vec<u8>) needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } fails { HostErr } {
     if va == 0u64 { return (false, Vec.new()) }
     let .Some(hdr) = guest_io_read_bytes(va, 8u64) else { fail HostErr.of(ERROR_NOACCESS) }
     let hv = hdr.view_of()
@@ -995,7 +995,7 @@ pub fn op_local_get_condition_for_string(
     _reserved: u64,
     _allow_domain_lookup: u64,
     complete_string: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if cond_str_va == 0u64 || end_ptr_va == 0u64 || cond_out_va == 0u64 || cond_len_va == 0u64 {
         return ERROR_INVALID_PARAMETER
     }
@@ -1306,7 +1306,7 @@ priv fn cond_decompile(data: [u8], doms: CondDomains) -> (Vec<u16>, u32) fails {
     (cond_ensure_parens(top.view_of()), token_types)
 }
 
-priv fn cond_read_bytes(va: u64, len: u32) -> Vec<u8> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } fails { HostErr } {
+priv fn cond_read_bytes(va: u64, len: u32) -> Vec<u8> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } fails { HostErr } {
     if va == 0u64 || len == 0u32 { fail HostErr.of(ERROR_INVALID_PARAMETER) }
     if len.to_u64() > COND_MAX_BYTES { fail HostErr.of(ERROR_INVALID_ACE_CONDITION) }
     let .Some(b) = guest_io_read_bytes(va, len.to_u64()) else { fail HostErr.of(ERROR_NOACCESS) }
@@ -1323,7 +1323,7 @@ pub fn op_local_get_string_for_condition(
     dom_sid_va: u64,
     _reserved: u64,
     _is_domain_sid: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if cond_va == 0u64 || cond_len == 0u32 || out_str_va == 0u64 { return ERROR_INVALID_PARAMETER }
     if !mem_accessible(out_str_va, 8u64, true) { return ERROR_NOACCESS }
     let bytes = match (try cond_read_bytes(cond_va, cond_len)) {
@@ -1357,7 +1357,7 @@ pub fn op_local_get_referenced_token_types_for_condition(
     cond_va: u64,
     cond_len: u32,
     out_mask_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if cond_va == 0u64 || cond_len == 0u32 { return ERROR_INVALID_PARAMETER }
     if out_mask_va != 0u64 && !mem_accessible(out_mask_va, 4u64, true) { return ERROR_NOACCESS }
     let bytes = match (try cond_read_bytes(cond_va, cond_len)) {

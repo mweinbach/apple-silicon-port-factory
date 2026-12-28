@@ -35,11 +35,11 @@ pub fn crt_errno(
     cell
 }
 
-priv fn rd_unit(addr: u64, wide: bool) -> u16 needs { port_guest_mem.GuestMemSys } {
+priv fn rd_unit(addr: u64, wide: bool) -> u16 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if wide {
-        port_guest_mem.GuestMemSys.rd_u16(addr)
+        (win32_rt_base.rd_u16_io(addr) ?? 0u16)
     } else {
-        port_guest_mem.GuestMemSys.rd_u8(addr).to_u16()
+        (win32_rt_base.rd_u8_io(addr) ?? 0u8).to_u16()
     }
 }
 
@@ -54,7 +54,7 @@ priv struct SkipSign {
     negative: bool
 }
 
-priv fn skip_sign(s_in: u64, wide: bool) -> SkipSign needs { port_guest_mem.GuestMemSys } {
+priv fn skip_sign(s_in: u64, wide: bool) -> SkipSign needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = s_in
     while true {
         let c = rd_unit(p, wide)
@@ -71,7 +71,7 @@ priv fn skip_sign(s_in: u64, wide: bool) -> SkipSign needs { port_guest_mem.Gues
     SkipSign { ptr: p, negative: false }
 }
 
-priv fn crt_decimal(s: u64, wide: bool) -> i64 needs { port_guest_mem.GuestMemSys } {
+priv fn crt_decimal(s: u64, wide: bool) -> i64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if s == 0u64 { return 0i64 }
     let sk = skip_sign(s, wide)
     let p = sk.ptr
@@ -85,10 +85,10 @@ priv fn crt_decimal(s: u64, wide: bool) -> i64 needs { port_guest_mem.GuestMemSy
     if sk.negative { wrapping_neg_i64(value) } else { value }
 }
 
-pub fn crt_atoi64(s: u64) -> i64 needs { port_guest_mem.GuestMemSys } { crt_decimal(s, false) }
-pub fn crt_atoi(s: u64) -> i32 needs { port_guest_mem.GuestMemSys } { low_u32(crt_decimal(s, false).cast_unsigned()).cast_signed() }
-pub fn crt_wtoi64(s: u64) -> i64 needs { port_guest_mem.GuestMemSys } { crt_decimal(s, true) }
-pub fn crt_wtoi(s: u64) -> i32 needs { port_guest_mem.GuestMemSys } { low_u32(crt_decimal(s, true).cast_unsigned()).cast_signed() }
+pub fn crt_atoi64(s: u64) -> i64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } { crt_decimal(s, false) }
+pub fn crt_atoi(s: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } { low_u32(crt_decimal(s, false).cast_unsigned()).cast_signed() }
+pub fn crt_wtoi64(s: u64) -> i64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } { crt_decimal(s, true) }
+pub fn crt_wtoi(s: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } { low_u32(crt_decimal(s, true).cast_unsigned()).cast_signed() }
 
 pub fn crt_abs(x: i32) -> i32 {
     if x < 0i32 { wrapping_neg_i32(x) } else { x }
@@ -127,12 +127,12 @@ priv fn crt_parse(
     max_val: u64,
     signed: bool,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if base_in != 0i32 && (base_in < 2i32 || base_in > 36i32) {
         return 0u64
     }
     if end_va != 0u64 {
-        port_guest_mem.GuestMemSys.wr_u64(end_va, s)
+        let _ = win32_rt_base.wr_u64_io(end_va, s)
     }
     if s == 0u64 { return 0u64 }
     let sk = skip_sign(s, wide)
@@ -165,32 +165,32 @@ priv fn crt_parse(
         p = step_unit(p, 1u64, wide)
     }
     if end_va != 0u64 && p != start {
-        port_guest_mem.GuestMemSys.wr_u64(end_va, p)
+        let _ = win32_rt_base.wr_u64_io(end_va, p)
     }
     if sk.negative { wrapping_neg_u64(value) } else { value }
 }
 
-pub fn crt_strtol(s: u64, end_va: u64, base: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn crt_strtol(s: u64, end_va: u64, base: i32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     low_u32(crt_parse(s, end_va, base, 0x7FFF_FFFFu64, true, false)).cast_signed()
 }
 
-pub fn crt_strtoul(s: u64, end_va: u64, base: i32) -> u32 needs { port_guest_mem.GuestMemSys } {
+pub fn crt_strtoul(s: u64, end_va: u64, base: i32) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     low_u32(crt_parse(s, end_va, base, 0xFFFF_FFFFu64, false, false))
 }
 
-pub fn crt_wcstol(s: u64, end_va: u64, base: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn crt_wcstol(s: u64, end_va: u64, base: i32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     low_u32(crt_parse(s, end_va, base, 0x7FFF_FFFFu64, true, true)).cast_signed()
 }
 
-pub fn crt_wcstoul(s: u64, end_va: u64, base: i32) -> u32 needs { port_guest_mem.GuestMemSys } {
+pub fn crt_wcstoul(s: u64, end_va: u64, base: i32) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     low_u32(crt_parse(s, end_va, base, 0xFFFF_FFFFu64, false, true))
 }
 
-pub fn crt_wcstoi64(s: u64, end_va: u64, base: i32) -> i64 needs { port_guest_mem.GuestMemSys } {
+pub fn crt_wcstoi64(s: u64, end_va: u64, base: i32) -> i64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     crt_parse(s, end_va, base, 0x7FFF_FFFF_FFFF_FFFFu64, true, true).cast_signed()
 }
 
-pub fn crt_wcstoui64(s: u64, end_va: u64, base: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn crt_wcstoui64(s: u64, end_va: u64, base: i32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     crt_parse(s, end_va, base, std.u64.MAX, false, true)
 }
 
@@ -204,13 +204,13 @@ priv fn write_number(
     capacity: u64,
     radix: i32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 || (has_cap && capacity == 0u64) {
         return EINVAL
     }
     if radix < 2i32 || (has_cap && radix > 36i32) {
-        if wide { port_guest_mem.GuestMemSys.wr_u16(out_va, 0u16) }
-        else { port_guest_mem.GuestMemSys.wr_u8(out_va, 0u8) }
+        if wide { let _ = win32_rt_base.wr_u16_io(out_va, 0u16) }
+        else { let _ = win32_rt_base.wr_u8_io(out_va, 0u8) }
         return EINVAL
     }
     let buf: [u32; 65] = [0u32; 65]
@@ -231,20 +231,20 @@ priv fn write_number(
     }
     let text_len = 65u64 - pos
     if has_cap && text_len > capacity {
-        if wide { port_guest_mem.GuestMemSys.wr_u16(out_va, 0u16) }
-        else { port_guest_mem.GuestMemSys.wr_u8(out_va, 0u8) }
+        if wide { let _ = win32_rt_base.wr_u16_io(out_va, 0u16) }
+        else { let _ = win32_rt_base.wr_u8_io(out_va, 0u8) }
         return ERANGE
     }
     for i in 0u64..text_len {
         let ch = buf[pos + i]
         let dst = step_unit(out_va, i, wide)
-        if wide { port_guest_mem.GuestMemSys.wr_u16(dst, u32_low_u16(ch)) }
-        else { port_guest_mem.GuestMemSys.wr_u8(dst, u32_low_u8(ch)) }
+        if wide { let _ = win32_rt_base.wr_u16_io(dst, u32_low_u16(ch)) }
+        else { let _ = win32_rt_base.wr_u8_io(dst, u32_low_u8(ch)) }
     }
     0i32
 }
 
-priv fn fmt_plain(mag: u64, neg: bool, out_va: u64, radix: i32, wide: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn fmt_plain(mag: u64, neg: bool, out_va: u64, radix: i32, wide: bool) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if write_number(mag, neg, out_va, false, 0u64, radix, wide) == 0i32 { out_va } else { 0u64 }
 }
 
@@ -264,60 +264,60 @@ priv fn i64_parts(v: i64, radix: i32) -> (u64, bool) {
     }
 }
 
-pub fn crt_itoa(v: i32, out_va: u64, r: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn crt_itoa(v: i32, out_va: u64, r: i32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = i32_parts(v, r)
     fmt_plain(p.0, p.1, out_va, r, false)
 }
-pub fn crt_itoa_s(v: i32, out_va: u64, cap: u64, r: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn crt_itoa_s(v: i32, out_va: u64, cap: u64, r: i32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = i32_parts(v, r)
     write_number(p.0, p.1, out_va, true, cap, r, false)
 }
-pub fn crt_itow(v: i32, out_va: u64, r: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn crt_itow(v: i32, out_va: u64, r: i32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = i32_parts(v, r)
     fmt_plain(p.0, p.1, out_va, r, true)
 }
-pub fn crt_itow_s(v: i32, out_va: u64, cap: u64, r: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn crt_itow_s(v: i32, out_va: u64, cap: u64, r: i32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = i32_parts(v, r)
     write_number(p.0, p.1, out_va, true, cap, r, true)
 }
-pub fn crt_ultoa(v: u32, out_va: u64, r: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn crt_ultoa(v: u32, out_va: u64, r: i32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fmt_plain(v.to_u64(), false, out_va, r, false)
 }
-pub fn crt_ultoa_s(v: u32, out_va: u64, cap: u64, r: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn crt_ultoa_s(v: u32, out_va: u64, cap: u64, r: i32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_number(v.to_u64(), false, out_va, true, cap, r, false)
 }
-pub fn crt_ultow(v: u32, out_va: u64, r: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn crt_ultow(v: u32, out_va: u64, r: i32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fmt_plain(v.to_u64(), false, out_va, r, true)
 }
-pub fn crt_ultow_s(v: u32, out_va: u64, cap: u64, r: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn crt_ultow_s(v: u32, out_va: u64, cap: u64, r: i32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_number(v.to_u64(), false, out_va, true, cap, r, true)
 }
-pub fn crt_i64toa(v: i64, out_va: u64, r: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn crt_i64toa(v: i64, out_va: u64, r: i32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = i64_parts(v, r)
     fmt_plain(p.0, p.1, out_va, r, false)
 }
-pub fn crt_i64toa_s(v: i64, out_va: u64, cap: u64, r: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn crt_i64toa_s(v: i64, out_va: u64, cap: u64, r: i32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = i64_parts(v, r)
     write_number(p.0, p.1, out_va, true, cap, r, false)
 }
-pub fn crt_i64tow(v: i64, out_va: u64, r: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn crt_i64tow(v: i64, out_va: u64, r: i32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = i64_parts(v, r)
     fmt_plain(p.0, p.1, out_va, r, true)
 }
-pub fn crt_i64tow_s(v: i64, out_va: u64, cap: u64, r: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn crt_i64tow_s(v: i64, out_va: u64, cap: u64, r: i32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = i64_parts(v, r)
     write_number(p.0, p.1, out_va, true, cap, r, true)
 }
-pub fn crt_ui64toa(v: u64, out_va: u64, r: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn crt_ui64toa(v: u64, out_va: u64, r: i32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fmt_plain(v, false, out_va, r, false)
 }
-pub fn crt_ui64toa_s(v: u64, out_va: u64, cap: u64, r: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn crt_ui64toa_s(v: u64, out_va: u64, cap: u64, r: i32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_number(v, false, out_va, true, cap, r, false)
 }
-pub fn crt_ui64tow(v: u64, out_va: u64, r: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn crt_ui64tow(v: u64, out_va: u64, r: i32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fmt_plain(v, false, out_va, r, true)
 }
-pub fn crt_ui64tow_s(v: u64, out_va: u64, cap: u64, r: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn crt_ui64tow_s(v: u64, out_va: u64, cap: u64, r: i32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_number(v, false, out_va, true, cap, r, true)
 }
 

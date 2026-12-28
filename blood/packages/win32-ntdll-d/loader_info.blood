@@ -47,7 +47,7 @@ priv fn gi_header_bytes(
     img: GuestImage,
     offset: u64,
     n: u64,
-) -> Vec<u8> needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     let .Some(start) = gi_range(img, offset, n) else { fail .Code(STATUS_INVALID_IMAGE_FORMAT) }
     if !guest_readable(start, n) { fail .Code(STATUS_ACCESS_VIOLATION) }
     let .Some(data) = safe_read_vec(start, n) else { fail .Code(STATUS_ACCESS_VIOLATION) }
@@ -56,7 +56,7 @@ priv fn gi_header_bytes(
 
 pub fn gi_headers(
     img: GuestImage,
-) -> PeHeaders needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> PeHeaders needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     let dos = gi_header_bytes(img, 0u64, 64u64)?
     let nt = le_u32(dos.view_of(), 60u64).to_u64()
     if dos[0u64] != 77u8 || dos[1u64] != 90u8 || nt < 64u64 {
@@ -92,7 +92,7 @@ pub fn gi_headers(
 pub fn pe_directory(
     hdr: PeHeaders,
     index: u16,
-) -> Option<GuestImage> needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> Option<GuestImage> needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if index.to_u32() >= hdr.count { return .None }
     let slot = gi_header_bytes(hdr.image, hdr.directories + index.to_u64() * 8u64, 8u64)?
     let rva = le_u32(slot.view_of(), 0u64).to_u64()
@@ -108,7 +108,7 @@ priv fn gi_read_rva(
     img: GuestImage,
     rva: u64,
     n: u64,
-) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     let .Some(start) = gi_address(img, rva, n) else { return .None }
     if !guest_readable(start, n) { return .None }
     safe_read_vec(start, n)
@@ -128,7 +128,7 @@ priv fn gi_find_export(
     directory: u64,
     length: u64,
     target: [u8],
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     if length < 40u64 || target.len() == 0u64 { return .None }
     if gi_address(img, directory, length).is_none() { return .None }
     let .Some(header) = gi_read_rva(img, directory, 40u64) else { return .None }
@@ -175,7 +175,7 @@ priv fn gi_find_export(
 
 pub fn ldr_disable_thread_callouts_for_dll(
     module: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     if module == 0u64 || (module & 3u64) != 0u64 { return STATUS_DLL_NOT_FOUND }
     if !NtdllDHost.has_loader() { return STATUS_NOT_SUPPORTED }
     if !NtdllDHost.loader_is_module_live(module) { return STATUS_DLL_NOT_FOUND }
@@ -188,8 +188,8 @@ pub fn ldr_disable_thread_callouts_for_dll(
             if e.base == module && e.ldr_entry_va != 0u64 {
                 let flags_va = e.ldr_entry_va + 0x68u64
                 if guest_writable(flags_va, 4u64) {
-                    let cur = port_guest_mem.GuestMemSys.rd_u32(flags_va)
-                    port_guest_mem.GuestMemSys.wr_u32(flags_va, cur | 0x0004_0000u32)
+                    let cur = (win32_rt_base.rd_u32_io(flags_va) ?? 0u32)
+                    let _ = win32_rt_base.wr_u32_io(flags_va, cur | 0x0004_0000u32)
                 }
                 break
             }
@@ -204,7 +204,7 @@ pub fn ldr_enumerate_loaded_modules(
     reserved: u64,
     callback: u64,
     context: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     if reserved != 0u64
         || callback == 0u64
         || NtdllDHost.is_unregistered_host_text(callback)
@@ -221,7 +221,7 @@ pub fn ldr_enumerate_loaded_modules(
         let e = entries[i]
         if !NtdllDHost.loader_is_module_live(e.base) { continue }
         let _ = NtdllDHost.call_guest3(callback, e.ldr_entry_va, context, stop_va)
-        if port_guest_mem.GuestMemSys.rd_u8(stop_va) != 0u8 { break }
+        if (win32_rt_base.rd_u8_io(stop_va) ?? 0u8) != 0u8 { break }
     }
     let _ = st.try_free_alloc(stop_va)
     STATUS_SUCCESS
@@ -235,23 +235,23 @@ priv fn write_proc_module_row(
     index: u16,
     load_count: u16,
     path: str,
-) needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.zero(dst, MOD_RECORD_SIZE)
-    port_guest_mem.GuestMemSys.wr_u64(dst + 8u64, base)
-    port_guest_mem.GuestMemSys.wr_u64(dst + 16u64, base)
-    port_guest_mem.GuestMemSys.wr_u32(dst + 24u64, size)
-    port_guest_mem.GuestMemSys.wr_u32(dst + 28u64, flags)
-    port_guest_mem.GuestMemSys.wr_u16(dst + 32u64, index)
-    port_guest_mem.GuestMemSys.wr_u16(dst + 36u64, load_count)
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    let _ = win32_rt_base.zero_io(dst, MOD_RECORD_SIZE)
+    let _ = win32_rt_base.wr_u64_io(dst + 8u64, base)
+    let _ = win32_rt_base.wr_u64_io(dst + 16u64, base)
+    let _ = win32_rt_base.wr_u32_io(dst + 24u64, size)
+    let _ = win32_rt_base.wr_u32_io(dst + 28u64, flags)
+    let _ = win32_rt_base.wr_u16_io(dst + 32u64, index)
+    let _ = win32_rt_base.wr_u16_io(dst + 36u64, load_count)
     let raw_end = if path.len() < 255u64 { path.len() } else { 255u64 }
     let end = path.floor_char_boundary(raw_end)
     let name_offset: u16 = 0u16
     for i in 0u64..end {
         let b = path.byte(i)
-        port_guest_mem.GuestMemSys.wr_u8(dst + 0x28u64 + i, b)
+        let _ = win32_rt_base.wr_u8_io(dst + 0x28u64 + i, b)
         if b == 92u8 || b == 47u8 { name_offset = (i + 1u64).to_u16() }
     }
-    port_guest_mem.GuestMemSys.wr_u16(dst + 38u64, name_offset)
+    let _ = win32_rt_base.wr_u16_io(dst + 38u64, name_offset)
 }
 
 @derive(Eq, Show)
@@ -267,7 +267,7 @@ pub fn ldr_query_process_module_information(
     output: u64,
     bytes: u32,
     required: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     if !NtdllDHost.has_loader() { return STATUS_NOT_SUPPORTED }
     let entries = NtdllDHost.loader_loaded_module_entries()
     if entries.len() == 0u64 { return STATUS_NOT_SUPPORTED }
@@ -308,7 +308,7 @@ pub fn ldr_query_process_module_information(
         let count = if cap < modules.len() { cap } else { modules.len() }
         let written = if count == 0u64 { 4u64 } else { MOD_ARRAY_OFFSET + count * MOD_RECORD_SIZE }
         if !guest_writable(output, written) { return STATUS_ACCESS_VIOLATION }
-        port_guest_mem.GuestMemSys.wr_u32(output, count.to_u32())
+        let _ = win32_rt_base.wr_u32_io(output, count.to_u32())
         for i in 0u64..count {
             write_proc_module_row(
                 output + MOD_ARRAY_OFFSET + i * MOD_RECORD_SIZE,
@@ -327,7 +327,7 @@ pub fn ldr_query_process_module_information(
 pub fn rtl_find_exported_routine_by_name(
     module: u64,
     name: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     if module == 0u64 || (module & 3u64) != 0u64 || name < 0x10000u64 { return 0u64 }
     let .Some(info) = NtdllDHost.loader_module_image_info(module) else { return 0u64 }
     let img = GuestImage { base: module, size: info.size.to_u64() }
@@ -342,7 +342,7 @@ pub fn rtl_lookup_function_table(
     pc: u64,
     base_out: u64,
     length_out: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     if !NtdllDHost.has_loader() { return 0u64 }
     let .Some(module) = NtdllDHost.loader_module_from_address(pc) else { return 0u64 }
     let .Some(info) = NtdllDHost.loader_module_image_info(module) else { return 0u64 }
@@ -353,10 +353,10 @@ pub fn rtl_lookup_function_table(
     if !guest_writable(base_out, 8u64) || !guest_writable(length_out, 4u64) { return 0u64 }
     if spans_overlap(base_out, 8u64, length_out, 4u64) { return 0u64 }
     // Publish image base even when no exception directory exists.
-    port_guest_mem.GuestMemSys.wr_u64(base_out, module)
+    let _ = win32_rt_base.wr_u64_io(base_out, module)
     let .Ok(tbl_opt) = try pe_directory(hdr, 3u16) else { return 0u64 }
     let .Some(tbl) = tbl_opt else { return 0u64 }
     if !guest_readable(tbl.base, tbl.size) { return 0u64 }
-    port_guest_mem.GuestMemSys.wr_u32(length_out, tbl.size.to_u32())
+    let _ = win32_rt_base.wr_u32_io(length_out, tbl.size.to_u32())
     tbl.base
 }

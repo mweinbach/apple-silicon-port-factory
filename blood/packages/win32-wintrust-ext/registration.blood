@@ -216,7 +216,7 @@ priv fn op_wintrust_set_reg_policy_flags(
 
 priv fn op_wintrust_get_reg_policy_flags(
     a: Win64Args,
-) needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+) needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let out = a.rcx
     if (try g_span(out, 4u64, true)).is_err() {
         set_last_error(ERROR_INVALID_PARAMETER)
@@ -241,7 +241,7 @@ priv fn op_wintrust_get_reg_policy_flags(
 
 priv fn op_wintrust_add_action_id(
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let action_va = a.rcx
     let flags = low_u32(a.rdx)
     let info = a.r8
@@ -277,7 +277,7 @@ priv fn op_wintrust_add_action_id(
 priv fn op_wintrust_remove_action_id(
     mut state: WintrustExtState,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     match try g_read_guid(a.rcx, 0u64) {
         .Ok(id) => {
             if reg_action_index(id) is .Some(idx) {
@@ -341,7 +341,7 @@ priv fn reg_resolve_callback(
 priv fn op_wintrust_load_function_pointers(
     state: WintrustExtState,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let action_va = a.rcx
     let funcs_va = a.rdx
     if funcs_va == 0u64 { return WIN32_FALSE }
@@ -563,7 +563,7 @@ priv fn reg_sip_server(
 
 priv fn reg_read_usage_oid(
     oid_va: u64,
-) -> str needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+) -> str needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     let text = g_ascii(oid_va, 256u64)?
     let seps: [u8; 2] = [47u8, 92u8]
     if text.is_empty()
@@ -578,7 +578,7 @@ priv fn reg_read_usage_oid(
 
 priv fn op_wintrust_add_default_for_usage(
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let res = try {
         let oid = reg_read_usage_oid(a.rcx)?
         let def = a.rdx
@@ -662,7 +662,7 @@ priv fn reg_lookup_usage(
 
 priv fn reg_validate_defusage(
     out: u64,
-) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+) needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     if g_read_u32(out, 0u64)? != 40u32 { fail wt_err(ERROR_INVALID_PARAMETER) }
     g_span(out, 40u64, true)?
 }
@@ -683,7 +683,7 @@ priv fn reg_fill_usage(
     oid: str,
     action: [u8; 16],
     https: bool,
-) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+) needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     if reg_owner_has_policy(state, out) { fail wt_err(ERROR_INVALID_PARAMETER) }
     let bytes = Vec.zeroed_u8(36u64)
     store_slice(mut bytes, 0u64, action)
@@ -712,7 +712,7 @@ priv fn reg_free_usage(
     mut state: WintrustExtState,
     out: u64,
     oid: str,
-) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+) needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     let ptr = g_read_u64(out, 24u64)?
     if g_read_u64(out, 32u64)? != 0u64 { fail wt_err(ERROR_INVALID_PARAMETER) }
     if ptr == 0u64 {
@@ -733,7 +733,7 @@ priv fn reg_free_usage(
 priv fn op_wintrust_get_default_for_usage(
     mut state: WintrustExtState,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let action = low_u32(a.rcx)
     let res = try {
         let oid = reg_read_usage_oid(a.rdx)?
@@ -757,7 +757,7 @@ priv fn op_wintrust_get_default_for_usage(
 priv fn op_softpub_load_def_usage_call_data(
     mut state: WintrustExtState,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let res = try {
         let oid = reg_read_usage_oid(a.rcx)?
         let out = a.rdx
@@ -773,7 +773,7 @@ priv fn op_softpub_load_def_usage_call_data(
 priv fn op_softpub_free_def_usage_call_data(
     mut state: WintrustExtState,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let res = try {
         let oid = reg_read_usage_oid(a.rcx)?
         let out = a.rdx

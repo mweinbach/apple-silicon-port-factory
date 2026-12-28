@@ -32,7 +32,7 @@ pub fn ldr_process_relocation_block(
     count_u32: u32,
     entries: u64,
     delta: i64,
-) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     if count_u32 == 0u32 { return entries }
     let count = count_u32.to_u64()
     if count > RELOC_MAX_ENTRIES { return 0u64 }
@@ -72,7 +72,7 @@ pub fn ldr_process_relocation_block(
     for i in 0u64..slots.len() {
         let s = slots[i]
         for k in 0u64..s.width {
-            let b = port_guest_mem.GuestMemSys.rd_u8(page + s.offset + k)
+            let b = (win32_rt_base.rd_u8_io(page + s.offset + k) ?? 0u8)
             before[s.offset + k] = b
             after[s.offset + k] = b
         }
@@ -115,12 +115,12 @@ pub fn ldr_process_relocation_block(
         return 0u64
     }
     for i in 0u64..len {
-        if port_guest_mem.GuestMemSys.rd_u8(entries + i) != descriptors[i] { return 0u64 }
+        if (win32_rt_base.rd_u8_io(entries + i) ?? 0u8) != descriptors[i] { return 0u64 }
     }
     for i in 0u64..slots.len() {
         let s = slots[i]
         for k in 0u64..s.width {
-            if port_guest_mem.GuestMemSys.rd_u8(page + s.offset + k) != before[s.offset + k] {
+            if (win32_rt_base.rd_u8_io(page + s.offset + k) ?? 0u8) != before[s.offset + k] {
                 return 0u64
             }
         }
@@ -128,7 +128,7 @@ pub fn ldr_process_relocation_block(
     for i in 0u64..slots.len() {
         let s = slots[i]
         for k in 0u64..s.width {
-            port_guest_mem.GuestMemSys.wr_u8(page + s.offset + k, after[s.offset + k])
+            let _ = win32_rt_base.wr_u8_io(page + s.offset + k, after[s.offset + k])
         }
     }
     wrapping_add_u64(entries, len)

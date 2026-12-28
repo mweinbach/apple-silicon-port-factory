@@ -163,7 +163,7 @@ priv fn populate_store_from_stream(
     mut state: Crypt32BState,
     store_h: u64,
     stream: ParsedStoreStream,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     for i in 0u64..stream.elements.len() {
         let el = stream.elements[i]
         if el.kind == 1u32 {
@@ -191,7 +191,7 @@ priv fn is_native_store(state: Crypt32BState, store_h: u64) -> bool {
 }
 
 priv fn internal_open_named_store(mut state: Crypt32BState, a: Win64Args) -> u64
-    needs { port_guest_mem.GuestMemSys, Crypt32BHost }
+    needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo }
 {
     let flags = low_u32(a.rcx)
     let prov_kind = low_u32(a.rdx)
@@ -199,12 +199,18 @@ priv fn internal_open_named_store(mut state: Crypt32BState, a: Win64Args) -> u64
     let is_wide = low_u32(a.r9) != 0u32
     let out_va = a.arg(4u64) ?? 0u64
     if name_va == 0u64 || out_va == 0u64 || !can_write(out_va, 8u64) { return 0u64 }
-    let name_res = if is_wide {
-        try win32_rt_base.read_wstr_u16(name_va, 1024u64)
+    let name_opt: Option<str> = if is_wide {
+        match win32_rt_base.GuestIo.read_cstr_z(name_va, 2u64, 1024u64) {
+            .Some(raw) => (try win32_rt_base.utf16le_to_utf8(raw.view_of())).ok()
+            .None => .None
+        }
     } else {
-        try win32_rt_base.read_cstr_u8(name_va, 1024u64)
+        match win32_rt_base.GuestIo.read_cstr_z(name_va, 1u64, 1024u64) {
+            .Some(raw) => (try std.text.from_utf8(raw)).ok()
+            .None => .None
+        }
     }
-    let .Ok(name) = name_res else { return 0u64 }
+    let .Some(name) = name_opt else { return 0u64 }
     let (ok_o, err_o, sh_opt) = state.open_named_store(name, flags, prov_kind, false)
     if !ok_o {
         wr_u64(out_va, 0u64)
@@ -221,7 +227,7 @@ priv fn internal_open_named_store(mut state: Crypt32BState, a: Win64Args) -> u64
 }
 
 priv fn internal_open_file_store(mut state: Crypt32BState, a: Win64Args) -> u64
-    needs { port_guest_mem.GuestMemSys, Crypt32BHost }
+    needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo }
 {
     let flags = low_u32(a.rcx)
     let raw_va = a.rdx
@@ -279,7 +285,7 @@ priv fn resync_store_recursive(
     mut state: Crypt32BState,
     store_h: u64,
     depth: u32,
-) -> bool needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     if depth > 16u32 { return false }
     let (is_coll, has_file, sibs) = match state.stores.get_view(store_h) {
         .Some(st) => {
@@ -324,7 +330,7 @@ priv fn resync_store_recursive(
 }
 
 priv fn internal_control_store(mut state: Crypt32BState, a: Win64Args) -> u64
-    needs { port_guest_mem.GuestMemSys, Crypt32BHost }
+    needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo }
 {
     let store_h = a.rcx
     let ctrl = low_u32(a.r8)
@@ -353,7 +359,7 @@ priv fn internal_control_store(mut state: Crypt32BState, a: Win64Args) -> u64
 }
 
 priv fn internal_enum_certs(mut state: Crypt32BState, a: Win64Args) -> u64
-    needs { port_guest_mem.GuestMemSys, Crypt32BHost }
+    needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo }
 {
     let store_h = a.rcx
     let prev = a.rdx
@@ -399,7 +405,7 @@ priv fn internal_enum_certs(mut state: Crypt32BState, a: Win64Args) -> u64
 }
 
 priv fn internal_add_encoded_cert(mut state: Crypt32BState, a: Win64Args) -> u64
-    needs { port_guest_mem.GuestMemSys, Crypt32BHost }
+    needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo }
 {
     let store_h = a.rcx
     if !is_native_store(state, store_h) { return 0u64 }
@@ -432,7 +438,7 @@ priv fn internal_add_encoded_cert(mut state: Crypt32BState, a: Win64Args) -> u64
 }
 
 priv fn internal_add_cert_context(mut state: Crypt32BState, a: Win64Args) -> u64
-    needs { port_guest_mem.GuestMemSys, Crypt32BHost }
+    needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo }
 {
     let store_h = a.rcx
     if !is_native_store(state, store_h) { return 0u64 }
@@ -501,7 +507,7 @@ priv fn internal_delete_cert(mut state: Crypt32BState, ctx_va: u64) -> u64
 }
 
 priv fn internal_cert_prop(mut state: Crypt32BState, a: Win64Args) -> u64
-    needs { port_guest_mem.GuestMemSys, Crypt32BHost }
+    needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo }
 {
     let op = low_u32(a.rcx)
     let ctx_va = a.rdx
@@ -601,7 +607,7 @@ priv fn internal_clone_cert_sidecar(mut state: Crypt32BState, src_va: u64, dst_v
 }
 
 priv fn internal_query_serialized(mut state: Crypt32BState, a: Win64Args) -> u64
-    needs { port_guest_mem.GuestMemSys, Crypt32BHost }
+    needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo }
 {
     let pv_obj = a.rdx
     let wanted = low_u32(a.r8)
@@ -684,7 +690,7 @@ priv fn dispatch_internal_w25_c2(
     mut state: Crypt32BState,
     op: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     match op {
         0u64 => .Some(internal_open_named_store(mut state, a))
         1u64 => {

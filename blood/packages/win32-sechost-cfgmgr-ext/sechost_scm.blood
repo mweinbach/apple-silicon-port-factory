@@ -51,7 +51,7 @@ priv const SVC_GENERIC_MAPPING: [u32; 4] = [0x0002_008Du32, 0x0002_0002u32, 0x00
 priv fn scm_read_multi_wide_opt(
     va: u64,
     max_units: u64,
-) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } fails { HostErr } {
+) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } fails { HostErr } {
     if va == 0u64 { return .None }
     let out: Vec<u16> = Vec.new()
     let prev_zero = false
@@ -77,7 +77,7 @@ priv fn scm_read_multi_wide_opt(
 priv fn scm_read_opt_str(
     va: u64,
     max_units: u64,
-) -> Option<str> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } fails { HostErr } {
+) -> Option<str> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } fails { HostErr } {
     if va == 0u64 { return .None }
     let u = guest_read_wide_units(va, max_units)?
     .Some(wide_units_to_str_lossy(u.view_of()))
@@ -118,7 +118,7 @@ priv fn scm_format_user_service(template: [u16], context: u64) -> Vec<u16> {
     out
 }
 
-priv fn scm_fail_user_query(len_va: u64, code: u32) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+priv fn scm_fail_user_query(len_va: u64, code: u32) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     let _ = guest_io_write_u32(len_va, USER_SVC_MIN_CCH.to_u32())
     code
 }
@@ -130,7 +130,7 @@ priv fn scm_resolve_user_service(
     out_va: u64,
     cap: u64,
     len_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     let sid_str = wide_units_to_str_lossy(sid_units)
     if parse_sid_string(sid_str).is_none() {
         return scm_fail_user_query(len_va, ERROR_INVALID_PARAMETER)
@@ -203,7 +203,7 @@ pub fn op_create_service_ex(
     start_name_va: u64,
     password_va: u64,
     create_info_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if create_info_va != 0u64 {
         let .Some(hdr) = guest_io_read_bytes(create_info_va, 4u64) else {
             set_err(ERROR_NOACCESS)
@@ -302,7 +302,7 @@ pub fn op_i_sc_rpc_bind_a(machine_va: u64) -> u64 needs { SechostCfgmgrHost } {
 }
 
 /// `I_ScRpcBindW(machine_name) -> HANDLE`.
-pub fn op_i_sc_rpc_bind_w(machine_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+pub fn op_i_sc_rpc_bind_w(machine_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if machine_va != 0u64 {
         let .Ok(u) = (try guest_read_wide_units(machine_va, 260u64)) else { return 0u64 }
         let .Some(name) = wide_units_to_str_strict(u.view_of()) else { return 0u64 }
@@ -317,7 +317,7 @@ pub fn op_query_user_service_name_for_context(
     context: u64,
     out_va: u64,
     len_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if template_va == 0u64 || context == 0u64 || len_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(cap32) = guest_io_read_u32(len_va) else { return ERROR_NOACCESS }
     let cap = cap32.to_u64()
@@ -350,7 +350,7 @@ pub fn op_query_user_service_name(
     session_id: u32,
     out_va: u64,
     len_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if len_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(cap32) = guest_io_read_u32(len_va) else { return ERROR_NOACCESS }
     let cap = cap32.to_u64()
@@ -380,7 +380,7 @@ pub fn op_query_local_user_service_name(
     template_va: u64,
     out_va: u64,
     len_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if len_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(cap32) = guest_io_read_u32(len_va) else { return ERROR_NOACCESS }
     let cap = cap32.to_u64()
@@ -406,7 +406,7 @@ pub fn op_query_local_user_service_name(
 // `svc110.rs` exports (7; `I_ScSendTSMessage` shares `I_ScBroadcastServiceControlMessage`)
 // ---------------------------------------------------------------------------
 
-priv fn svc_read_valid_name(va: u64) -> str needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } fails { HostErr } {
+priv fn svc_read_valid_name(va: u64) -> str needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } fails { HostErr } {
     if va == 0u64 { fail HostErr.of(ERROR_INVALID_PARAMETER) }
     let units = match (try guest_read_wide_units(va, SCM_MAX_NAME_UNITS)) {
         .Ok(u) => move u
@@ -446,7 +446,7 @@ pub fn op_i_sc_query_service_config(
     h_service: u64,
     info_level: u32,
     out_pp: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if out_pp == 0u64 { return ERROR_INVALID_PARAMETER }
     if !mem_accessible(out_pp, 8u64, true) { return ERROR_NOACCESS }
     if info_level == 1u32 {
@@ -512,7 +512,7 @@ pub fn op_i_sc_validate_pnp_service(
     svc_name_va: u64,
     impersonate: i32,
     ph_service_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if machine_va != 0u64 { return ERROR_NOT_SUPPORTED }
     if ph_service_va == 0u64 { return ERROR_INVALID_PARAMETER }
     if !mem_accessible(ph_service_va, 8u64, true) { return ERROR_NOACCESS }
@@ -536,7 +536,7 @@ priv fn svc_validate_pnp_inner(
     mut st: SechostCfgmgrState,
     svc_name: str,
     ph_service_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     let scm = match (try SechostCfgmgrHost.scm_open_manager(SC_MANAGER_CONNECT)) {
         .Ok(h) => h
         .Err(e) => return e.code
@@ -606,7 +606,7 @@ pub fn op_i_sc_send_pnp_message(
     event_type: u32,
     event_data_va: u64,
     result_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if status_h != 0u64 { return ERROR_NOT_SUPPORTED }
     if service_ctx == 0u64 || control == 0u32 || result_va == 0u64 { return ERROR_INVALID_PARAMETER }
     if !mem_accessible(result_va, 4u64, true) { return ERROR_NOACCESS }
@@ -752,7 +752,7 @@ priv fn svc_deliver_broadcast(
     event_type: u32,
     has_payload: bool,
     payload: [u8],
-) needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     let .Ok(svc) = (try SechostCfgmgrHost.scm_open_service(scm, name, SERVICE_ALL_ACCESS)) else { return }
     if svc_check_acl(svc, SERVICE_QUERY_STATUS | SERVICE_INTERROGATE) != ERROR_SUCCESS {
         SechostCfgmgrHost.scm_close(svc)
@@ -798,7 +798,7 @@ pub fn op_i_sc_broadcast_service_control_message(
     event_type: u32,
     cb_data: u32,
     data_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     let cb = cb_data.to_u64()
     let req_acc: u32 = 0u32
     let has_payload = false
@@ -888,7 +888,7 @@ pub fn op_i_sc_register_preshutdown_restart(
     mut st: SechostCfgmgrState,
     name_va: u64,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     let svc_name = match (try svc_read_valid_name(name_va)) {
         .Ok(s) => move s
         .Err(e) => return e.code

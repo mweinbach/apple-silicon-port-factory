@@ -67,15 +67,15 @@ pub struct GenericMap {
     pub all: u32
 }
 
-pub fn read_generic_map(ptr: u64) -> GenericMap needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+pub fn read_generic_map(ptr: u64) -> GenericMap needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } fails { HostWin32Error } {
     if ptr == 0u64 || !guest_accessible(ptr, 16u64, false) {
         fail HostWin32Error { code: ERROR_NOACCESS }
     }
     GenericMap {
-        read: port_guest_mem.GuestMemSys.rd_u32(ptr)
-        write: port_guest_mem.GuestMemSys.rd_u32(ptr + 4u64)
-        execute: port_guest_mem.GuestMemSys.rd_u32(ptr + 8u64)
-        all: port_guest_mem.GuestMemSys.rd_u32(ptr + 12u64)
+        read: (win32_rt_base.rd_u32_io(ptr) ?? 0u32)
+        write: (win32_rt_base.rd_u32_io(ptr + 4u64) ?? 0u32)
+        execute: (win32_rt_base.rd_u32_io(ptr + 8u64) ?? 0u32)
+        all: (win32_rt_base.rd_u32_io(ptr + 12u64) ?? 0u32)
     }
 }
 
@@ -97,7 +97,7 @@ priv struct ObjectTree {
 priv fn read_object_tree(
     list: u64,
     count: u32,
-) -> ObjectTree needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+) -> ObjectTree needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } fails { HostWin32Error } {
     if list == 0u64 && count == 0u32 {
         return ObjectTree { ranges: Map.new(), leaves: 1u64 }
     }
@@ -259,7 +259,7 @@ priv fn evaluate_sd_access(
     principal: Option<Vec<u8>>,
     td: TokenData,
     object_rid: u32,
-) -> AccessDecision needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+) -> AccessDecision needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } fails { HostWin32Error } {
     let .Some(parts) = sd_read_parts(sd) else {
         fail HostWin32Error { code: ERROR_INVALID_SECURITY_DESCR }
     }
@@ -357,9 +357,9 @@ priv fn access_check_impl(
     length: u64,
     granted: u64,
     status: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if length == 0u64 || !guest_accessible(length, 4u64, false) { return fail_bool(ERROR_NOACCESS) }
-    let size = port_guest_mem.GuestMemSys.rd_u32(length)
+    let size = (win32_rt_base.rd_u32_io(length) ?? 0u32)
     let pchk = if size < PRIVILEGE_SET_SIZE { size } else { PRIVILEGE_SET_SIZE }
     let ranges: Vec<(u64, u64)> = [
         (length, 4u64),
@@ -429,7 +429,7 @@ pub fn access_check(
     length: u64,
     granted: u64,
     status: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     access_check_impl(mut state, sd, 0u64, token, desired, 0u64, 0u32, mapping, privileges, length, granted, status)
 }
 
@@ -446,6 +446,6 @@ pub fn access_check_by_type(
     length: u64,
     granted: u64,
     status: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     access_check_impl(mut state, sd, principal, token, desired, list, count, mapping, privileges, length, granted, status)
 }

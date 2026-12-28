@@ -508,25 +508,25 @@ priv fn alloc_test_pages(count: u64) -> (u64, u64) needs { port_guest_mem.GuestM
     (va, len)
 }
 
-priv fn wr_cstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+priv fn wr_cstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = std.bytes.of_str(s)
     write_bytes_slice(va, raw.view_of())
     wr_u8(va + raw.len(), 0u8)
 }
 
-priv fn wr_wstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+priv fn wr_wstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let u = win32_rt_base.utf8_to_utf16_units(s)
     for i in 0u64..u.len() { wr_u16(va + i * 2u64, u[i]) }
     wr_u16(va + u.len() * 2u64, 0u16)
 }
 
-priv fn wr_stack(rsp: u64, vals: [u64]) needs { port_guest_mem.GuestMemSys } {
+priv fn wr_stack(rsp: u64, vals: [u64]) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     for i in 0u64..vals.len() {
         wr_u64(rsp + WIN64_STACK_ARG_OFFSET + i * 8u64, vals[i])
     }
 }
 
-priv fn wr_blob(blob_va: u64, data_va: u64, data: [u8]) needs { port_guest_mem.GuestMemSys } {
+priv fn wr_blob(blob_va: u64, data_va: u64, data: [u8]) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_bytes_slice(data_va, data)
     wr_u32(blob_va, data.len().to_u32())
     wr_u64(blob_va + 8u64, data_va)

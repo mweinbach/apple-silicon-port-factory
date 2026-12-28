@@ -8,12 +8,12 @@
 /// Real-time ETW session control, enablement, and consumer delivery APIs.
 namespace win32_advapi32_a
 
-priv fn read_etw_logger_name(addr: u64, wide: bool) -> Result<str, u32> needs { port_guest_mem.GuestMemSys } {
+priv fn read_etw_logger_name(addr: u64, wide: bool) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if addr == 0u64 { return .Err(ERR_INVALID_PARAMETER) }
     if wide {
         let units: Vec<u16> = Vec.new()
         for i in 0u64..=1024u64 {
-            let u = port_guest_mem.GuestMemSys.rd_u16(addr + i * 2u64)
+            let u = (win32_rt_base.rd_u16_io(addr + i * 2u64) ?? 0u16)
             if u == 0u16 {
                 if units.is_empty() { return .Err(ERR_INVALID_PARAMETER) }
                 return match wunits_to_utf8_strict(units.view_of()) {
@@ -27,7 +27,7 @@ priv fn read_etw_logger_name(addr: u64, wide: bool) -> Result<str, u32> needs { 
     }
     let bytes: Vec<u8> = Vec.new()
     for i in 0u64..=1024u64 {
-        let b = port_guest_mem.GuestMemSys.rd_u8(addr + i)
+        let b = (win32_rt_base.rd_u8_io(addr + i) ?? 0u8)
         if b == 0u8 {
             if bytes.is_empty() { return .Err(ERR_INVALID_PARAMETER) }
             return match try std.text.from_utf8(bytes) {
@@ -47,12 +47,12 @@ priv struct PropSlots {
     pub file: u64
 }
 
-priv fn read_prop_slots(data_va: u64) -> Result<PropSlots, u32> needs { port_guest_mem.GuestMemSys } {
+priv fn read_prop_slots(data_va: u64) -> Result<PropSlots, u32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if data_va == 0u64 { return .Err(ERR_INVALID_PARAMETER) }
-    let size = port_guest_mem.GuestMemSys.rd_u32(data_va).to_u64()
+    let size = (win32_rt_base.rd_u32_io(data_va) ?? 0u32).to_u64()
     if size < ETW_PROPERTY_SIZE { return .Err(ERR_BAD_LENGTH) }
-    let file = port_guest_mem.GuestMemSys.rd_u32(data_va + 112u64).to_u64()
-    let logger = port_guest_mem.GuestMemSys.rd_u32(data_va + 116u64).to_u64()
+    let file = (win32_rt_base.rd_u32_io(data_va + 112u64) ?? 0u32).to_u64()
+    let logger = (win32_rt_base.rd_u32_io(data_va + 116u64) ?? 0u32).to_u64()
     if (logger != 0u64 && (logger < ETW_PROPERTY_SIZE || logger >= size))
         || (file != 0u64 && (file < ETW_PROPERTY_SIZE || file >= size))
     {
@@ -61,7 +61,7 @@ priv fn read_prop_slots(data_va: u64) -> Result<PropSlots, u32> needs { port_gue
     .Ok(PropSlots { size, logger, file })
 }
 
-priv fn fill_prop_slots(slots: PropSlots, data_va: u64, s: EtwSession, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn fill_prop_slots(slots: PropSlots, data_va: u64, s: EtwSession, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let text = encode_str_z(s.name, wide)
     let unit: u64 = if wide { 2u64 } else { 1u64 }
     if (slots.logger != 0u64 && slots.logger + text.len() > slots.size)
@@ -105,7 +105,7 @@ pub fn etw_start_trace(
     name_va: u64,
     data_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     if state.destroyed { return ERR_INVALID_HANDLE }
     if handle_va == 0u64 { return ERR_INVALID_PARAMETER }
     let _ = wr_u64(handle_va, 0u64)
@@ -117,12 +117,12 @@ pub fn etw_start_trace(
         .Ok(s) => s
         .Err(rc) => return rc
     }
-    let wflags = port_guest_mem.GuestMemSys.rd_u32(data_va + 44u64)
+    let wflags = (win32_rt_base.rd_u32_io(data_va + 44u64) ?? 0u32)
     if slots.logger == 0u64 || (wflags & WNODE_FLAG_TRACED_GUID) == 0u32 { return ERR_INVALID_PARAMETER }
-    if port_guest_mem.GuestMemSys.rd_u32(data_va + 64u64) != TRACE_REALTIME
-        || port_guest_mem.GuestMemSys.rd_u32(data_va + 72u64) != 0u32
+    if (win32_rt_base.rd_u32_io(data_va + 64u64) ?? 0u32) != TRACE_REALTIME
+        || (win32_rt_base.rd_u32_io(data_va + 72u64) ?? 0u32) != 0u32
         || (wflags & (0xFFFF_FFFFu32 ^ WNODE_FLAG_TRACED_GUID)) != 0u32
-        || port_guest_mem.GuestMemSys.rd_u32(data_va + 60u64) != 0u32
+        || (win32_rt_base.rd_u32_io(data_va + 60u64) ?? 0u32) != 0u32
     {
         return ERR_NOT_SUPPORTED
     }
@@ -130,22 +130,22 @@ pub fn etw_start_trace(
         let unit: u64 = if wide { 2u64 } else { 1u64 }
         if slots.file + unit > slots.size { return ERR_BAD_LENGTH }
         let nonempty = if wide {
-            port_guest_mem.GuestMemSys.rd_u16(data_va + slots.file) != 0u16
+            (win32_rt_base.rd_u16_io(data_va + slots.file) ?? 0u16) != 0u16
         } else {
-            port_guest_mem.GuestMemSys.rd_u8(data_va + slots.file) != 0u8
+            (win32_rt_base.rd_u8_io(data_va + slots.file) ?? 0u8) != 0u8
         }
         if nonempty { return ERR_NOT_SUPPORTED }
     }
-    let raw_clk = port_guest_mem.GuestMemSys.rd_u32(data_va + 40u64)
+    let raw_clk = (win32_rt_base.rd_u32_io(data_va + 40u64) ?? 0u32)
     let clock = if raw_clk == 0u32 { 1u32 } else { raw_clk }
     if clock > 2u32 { return ERR_NOT_SUPPORTED }
     let id_in = rd_guid(data_va + 24u64) ?? guid_zero()
     let id = if guid_is_zero(id_in) { new_guid() } else { id_in }
-    let req_kb = port_guest_mem.GuestMemSys.rd_u32(data_va + 48u64)
+    let req_kb = (win32_rt_base.rd_u32_io(data_va + 48u64) ?? 0u32)
     let buffer_kb = if req_kb == 0u32 { 64u32 } else if req_kb < 4u32 { 4u32 } else { req_kb }
-    let raw_min = port_guest_mem.GuestMemSys.rd_u32(data_va + 52u64)
+    let raw_min = (win32_rt_base.rd_u32_io(data_va + 52u64) ?? 0u32)
     let minimum = if raw_min < 2u32 { 2u32 } else { raw_min }
-    let raw_max = port_guest_mem.GuestMemSys.rd_u32(data_va + 56u64)
+    let raw_max = (win32_rt_base.rd_u32_io(data_va + 56u64) ?? 0u32)
     let maximum = if raw_max == 0u32 {
         if minimum > 8u32 { minimum } else { 8u32 }
     } else if raw_max < minimum {
@@ -174,7 +174,7 @@ pub fn etw_start_trace(
         }
     }
     if logger_id == 0u16 { return ERR_NO_SYSTEM_RESOURCES }
-    let raw_flush = port_guest_mem.GuestMemSys.rd_u32(data_va + 68u64)
+    let raw_flush = (win32_rt_base.rd_u32_io(data_va + 68u64) ?? 0u32)
     let h = alloc_tagged_handle(mut state, ETW_HANDLE_TAG)
     let sess = EtwSession {
         handle: h
@@ -221,7 +221,7 @@ priv fn etw_control_trace_prepare(
     data_va: u64,
     code: u32,
     wide: bool,
-) -> Result<(u32, Vec<EtwNotif>), u32> needs { port_guest_mem.GuestMemSys } {
+) -> Result<(u32, Vec<EtwNotif>), u32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if code > 3u32 || (handle_in == 0u64 && name_va == 0u64) { return .Err(ERR_INVALID_PARAMETER) }
     let slots = match read_prop_slots(data_va) {
         .Ok(s) => s
@@ -241,15 +241,15 @@ priv fn etw_control_trace_prepare(
     }
     let .Some(mut_s) = state.etw.sessions.remove(h) else { return .Err(ERR_WMI_INSTANCE_NOT_FOUND) }
     if code == 2u32 {
-        let max_v = port_guest_mem.GuestMemSys.rd_u32(data_va + 56u64)
-        let mode = port_guest_mem.GuestMemSys.rd_u32(data_va + 64u64)
-        let flush_v = port_guest_mem.GuestMemSys.rd_u32(data_va + 68u64)
-        let wflags = port_guest_mem.GuestMemSys.rd_u32(data_va + 44u64)
+        let max_v = (win32_rt_base.rd_u32_io(data_va + 56u64) ?? 0u32)
+        let mode = (win32_rt_base.rd_u32_io(data_va + 64u64) ?? 0u32)
+        let flush_v = (win32_rt_base.rd_u32_io(data_va + 68u64) ?? 0u32)
+        let wflags = (win32_rt_base.rd_u32_io(data_va + 44u64) ?? 0u32)
         if (wflags & WNODE_FLAG_TRACED_GUID) == 0u32 {
             state.etw.sessions.insert(h, move mut_s)
             return .Err(ERR_INVALID_PARAMETER)
         }
-        if mode != TRACE_REALTIME || port_guest_mem.GuestMemSys.rd_u32(data_va + 72u64) != 0u32
+        if mode != TRACE_REALTIME || (win32_rt_base.rd_u32_io(data_va + 72u64) ?? 0u32) != 0u32
             || slots.file != 0u64 || (wflags & (0xFFFF_FFFFu32 ^ WNODE_FLAG_TRACED_GUID)) != 0u32
         {
             state.etw.sessions.insert(h, move mut_s)
@@ -317,7 +317,7 @@ pub fn etw_control_trace(
     data_va: u64,
     code: u32,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     match etw_control_trace_prepare(mut state, handle_in, name_va, data_va, code, wide) {
         .Err(rc) => rc
         .Ok((frc, notifs)) => {
@@ -335,7 +335,7 @@ pub fn etw_query_all_traces(
     count: u32,
     required_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if required_va == 0u64 || array_va == 0u64 || count == 0u32 { return ERR_INVALID_PARAMETER }
     let skeys = state.etw.sessions.keys_view()
     let _ = wr_u32(required_va, skeys.len().to_u32())
@@ -361,7 +361,7 @@ pub fn etw_trace_set_information(
     class_id: u32,
     info_va: u64,
     len: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     if class_id != TRACE_SET_DISALLOW_LIST { return ERR_NOT_SUPPORTED }
     if (len & 15u32) != 0u32 || h == 0u64 || (len != 0u32 && info_va == 0u64) { return ERR_INVALID_PARAMETER }
     let n = len.to_u64() / 16u64
@@ -389,7 +389,7 @@ priv fn etw_configure_prepare(
     control: u32,
     sub_in: EtwSub,
     source: Guid,
-) -> Result<Vec<EtwNotif>, u32> needs { port_guest_mem.GuestMemSys } {
+) -> Result<Vec<EtwNotif>, u32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if provider_va == 0u64 || control > 2u32 || h == 0u64 { return .Err(ERR_INVALID_PARAMETER) }
     if (sub_in.properties & (0xFFFF_FFFFu32 ^ (0x10u32 | 0x200u32 | ETW_PROVIDER_GROUP))) != 0u32 {
         return .Err(ERR_NOT_SUPPORTED)
@@ -481,7 +481,7 @@ priv fn etw_configure(
     control: u32,
     sub_in: EtwSub,
     source: Guid,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     match etw_configure_prepare(mut state, h, provider_va, control, sub_in, source) {
         .Err(rc) => rc
         .Ok(notifs) => etw_dispatch_notifs(mut state, notifs.view_of())
@@ -497,19 +497,19 @@ priv fn etw_enable_trace_ex2_prepare(
     any: u64,
     all: u64,
     params_va: u64,
-) -> Result<Vec<EtwNotif>, u32> needs { port_guest_mem.GuestMemSys } {
+) -> Result<Vec<EtwNotif>, u32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let sub = EtwSub { level, any, all, properties: 0u32, classic_handle: 0u64, classic_flags: 0u32 }
     let source = guid_zero()
     if params_va != 0u64 {
-        let ver = port_guest_mem.GuestMemSys.rd_u32(params_va)
+        let ver = (win32_rt_base.rd_u32_io(params_va) ?? 0u32)
         if ver != 1u32 && ver != 2u32 { return .Err(ERR_INVALID_PARAMETER) }
-        if port_guest_mem.GuestMemSys.rd_u32(params_va + 8u64) != 0u32
-            || port_guest_mem.GuestMemSys.rd_u64(params_va + 32u64) != 0u64
-            || (ver == 2u32 && port_guest_mem.GuestMemSys.rd_u32(params_va + 40u64) != 0u32)
+        if (win32_rt_base.rd_u32_io(params_va + 8u64) ?? 0u32) != 0u32
+            || (win32_rt_base.rd_u64_io(params_va + 32u64) ?? 0u64) != 0u64
+            || (ver == 2u32 && (win32_rt_base.rd_u32_io(params_va + 40u64) ?? 0u32) != 0u32)
         {
             return .Err(ERR_NOT_SUPPORTED)
         }
-        sub.properties = port_guest_mem.GuestMemSys.rd_u32(params_va + 4u64)
+        sub.properties = (win32_rt_base.rd_u32_io(params_va + 4u64) ?? 0u32)
         source = rd_guid(params_va + 12u64) ?? guid_zero()
     }
     etw_configure_prepare(mut state, h, provider_va, control, sub, source)
@@ -525,7 +525,7 @@ pub fn etw_enable_trace_ex2(
     any: u64,
     all: u64,
     params_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     match etw_enable_trace_ex2_prepare(mut state, h, provider_va, control, level, any, all, params_va) {
         .Err(rc) => rc
         .Ok(notifs) => etw_dispatch_notifs(mut state, notifs.view_of())
@@ -544,7 +544,7 @@ pub fn etw_enable_trace_ex(
     all: u64,
     properties: u32,
     filter_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     if filter_va != 0u64 { return ERR_NOT_SUPPORTED }
     if enable > 1u32 { return ERR_INVALID_PARAMETER }
     let source = if source_va == 0u64 { guid_zero() } else { rd_guid(source_va) ?? guid_zero() }
@@ -560,7 +560,7 @@ pub fn etw_enable_trace(
     level: u32,
     provider_va: u64,
     h: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     if level > 255u32 { return ERR_INVALID_PARAMETER }
     etw_enable_trace_ex(mut state, provider_va, 0u64, h, enable, low_u8(level.to_u64()), flags.to_u64(), 0u64, 0u32, 0u64)
 }
@@ -570,11 +570,11 @@ pub fn etw_open_trace(
     mut state: Advapi32AState,
     data_va: u64,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     if !guest_accessible(data_va, 448u64, true) { return fail_u64(ERR_INVALID_PARAMETER, INVALID_HANDLE_U64) }
-    let log_file_ptr = port_guest_mem.GuestMemSys.rd_u64(data_va)
-    let logger_ptr = port_guest_mem.GuestMemSys.rd_u64(data_va + 8u64)
-    let mode = port_guest_mem.GuestMemSys.rd_u32(data_va + 28u64)
+    let log_file_ptr = (win32_rt_base.rd_u64_io(data_va) ?? 0u64)
+    let logger_ptr = (win32_rt_base.rd_u64_io(data_va + 8u64) ?? 0u64)
+    let mode = (win32_rt_base.rd_u32_io(data_va + 28u64) ?? 0u32)
     if log_file_ptr != 0u64 {
         return fail_u64(if logger_ptr == 0u64 { ERR_NOT_SUPPORTED } else { ERR_INVALID_PARAMETER }, INVALID_HANDLE_U64)
     }
@@ -582,9 +582,9 @@ pub fn etw_open_trace(
         .Ok(s) => move s
         .Err(rc) => return fail_u64(rc, INVALID_HANDLE_U64)
     }
-    let buffer_cb = port_guest_mem.GuestMemSys.rd_u64(data_va + 400u64)
-    let cb = port_guest_mem.GuestMemSys.rd_u64(data_va + 424u64)
-    let ctx = port_guest_mem.GuestMemSys.rd_u64(data_va + 440u64)
+    let buffer_cb = (win32_rt_base.rd_u64_io(data_va + 400u64) ?? 0u64)
+    let cb = (win32_rt_base.rd_u64_io(data_va + 424u64) ?? 0u64)
+    let ctx = (win32_rt_base.rd_u64_io(data_va + 440u64) ?? 0u64)
     let allowed = TRACE_REALTIME | TRACE_RAW_TIMESTAMP | TRACE_EVENT_RECORD
     if (mode & TRACE_REALTIME) == 0u32 || (mode & (0xFFFF_FFFFu32 ^ allowed)) != 0u32
         || (cb == 0u64 && buffer_cb == 0u64)
@@ -682,7 +682,7 @@ pub fn etw_process_trace(
     count: u32,
     start_va: u64,
     end_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     if handles_va == 0u64 || count != 1u32 { return ERR_INVALID_PARAMETER }
     let h = rd_u64(handles_va) ?? 0u64
     let first = if start_va == 0u64 { 0u64 } else { rd_u64(start_va) ?? 0u64 }
@@ -773,7 +773,7 @@ priv fn prepare_etw_delivery(
     lf: [u8],
     nm: [u8],
     r: EtwRecord,
-) -> Option<PreparedEtwDelivery> needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> Option<PreparedEtwDelivery> needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     let ext_hdrs = r.extensions.len() * 16u64
     let ext_payload = 0u64
     for i in 0u64..r.extensions.len() { ext_payload += r.extensions[i].data.len() }
@@ -873,7 +873,7 @@ priv fn deliver_etw_record(
     lf: [u8],
     nm: [u8],
     r: EtwRecord,
-) -> bool needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     let .Some(prep) = prepare_etw_delivery(mut state, logger, mode, rtime, cb, buf_cb, ctx, lf, nm, r) else {
         return false
     }

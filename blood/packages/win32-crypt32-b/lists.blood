@@ -48,7 +48,7 @@ priv fn insert_list_rec_from_shared(
     shared_id: u64,
     store_h: u64,
     refs: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     let read_only = match state.stores.get_view(store_h) {
         .Some(s) => s.read_only
         .None => false
@@ -169,7 +169,7 @@ priv fn copy_list_props(mut state: Crypt32BState, dst_sid: u64, src_sid: u64) {
 priv fn clone_list_shared_independent(
     mut state: Crypt32BState,
     src_sid: u64,
-) -> (bool, u32, u64) needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> (bool, u32, u64) needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     let .Some(src) = state.list_shared.get_view(src_sid) else {
         return (false, ERROR_INVALID_HANDLE, 0u64)
     }
@@ -228,7 +228,7 @@ priv fn create_crl_shared_from_der(
     mut state: Crypt32BState,
     encoding: u32,
     der: [u8],
-) -> (bool, u32, u64) needs { port_guest_mem.GuestMemSys } {
+) -> (bool, u32, u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if (encoding & 0xFFFFu32) != X509_ASN_ENCODING {
         return (false, E_INVALIDARG_U32, 0u64)
     }
@@ -273,7 +273,7 @@ priv fn create_ctl_shared_from_der(
     mut state: Crypt32BState,
     encoding: u32,
     der: [u8],
-) -> (bool, u32, u64) needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> (bool, u32, u64) needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     if (encoding & (X509_ASN_ENCODING | PKCS_7_ASN_ENCODING)) == 0u32 || der.is_empty() {
         return (false, ERROR_INVALID_PARAMETER, 0u64)
     }
@@ -335,7 +335,7 @@ pub fn cert_create_crl_context(
     encoding: u32,
     encoded_va: u64,
     len: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     if (encoding & 0xFFFFu32) != X509_ASN_ENCODING {
         set_last_error(E_INVALIDARG_U32)
         return 0u64
@@ -366,7 +366,7 @@ pub fn cert_create_ctl_context(
     encoding: u32,
     encoded_va: u64,
     len: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     if (encoding & (X509_ASN_ENCODING | PKCS_7_ASN_ENCODING)) == 0u32 || len == 0u32 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return 0u64
@@ -453,7 +453,7 @@ pub fn cert_set_list_context_property(
     id: u32,
     flags: u32,
     value_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     if id == 0u32 || id == CERT_ACCESS_STATE_PROP_ID || (id >= 32u32 && id <= 34u32) || (flags & 0x3FFF_FFFFu32) != 0u32 {
         return crypt_error(E_INVALIDARG_U32)
     }
@@ -491,7 +491,7 @@ pub fn cert_get_list_context_property(
     id: u32,
     output_va: u64,
     size_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     if id == 0u32 || (id >= 32u32 && id <= 34u32) {
         return crypt_error(E_INVALIDARG_U32)
     }
@@ -533,7 +533,7 @@ priv fn install_list_in_store(
     data_sid: u64,
     disposition: u32,
     return_ctx: bool,
-) -> (bool, u32, u64) needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> (bool, u32, u64) needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     let visited: Vec<u64> = []
     let (ok_t, err_t, target) = resolve_add_target_store(state, store_h, mut visited)
     if !ok_t { return (false, err_t, 0u64) }
@@ -610,7 +610,7 @@ pub fn cert_add_list_context_to_store(
     ctx_va: u64,
     disposition: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     if out_va != 0u64 && !can_write(out_va, 8u64) {
         return crypt_error(ERROR_INVALID_PARAMETER)
     }
@@ -662,7 +662,7 @@ pub fn cert_add_encoded_list_to_store(
     len: u32,
     disposition: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     let ctx = if is_ctl {
         cert_create_ctl_context(mut state, encoding, encoded_va, len)
     } else {
@@ -713,14 +713,14 @@ pub fn cert_delete_list_from_store(
     WIN32_TRUE
 }
 
-priv fn read_cert_info_va(ctx_va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+priv fn read_cert_info_va(ctx_va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     if !can_read(ctx_va, CERT_CONTEXT_SIZE) { return .None }
     let info_va = rd_u64(ctx_va + 24u64)
     if !can_read(info_va, CERT_INFO_SIZE) { return .None }
     .Some(info_va)
 }
 
-priv fn read_cert_name_blob(ctx_va: u64, is_subject: bool) -> (bool, u32, Option<Vec<u8>>) needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+priv fn read_cert_name_blob(ctx_va: u64, is_subject: bool) -> (bool, u32, Option<Vec<u8>>) needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     if ctx_va == 0u64 { return (true, 0u32, .None) }
     let .Some(info_va) = read_cert_info_va(ctx_va) else { return (false, ERROR_INVALID_PARAMETER, .None) }
     let off = if is_subject { 80u64 } else { 48u64 }
@@ -745,7 +745,7 @@ pub fn cert_find_list_in_store(
     find_type: u32,
     param_va: u64,
     prev_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     // Parse query before consuming `prev_va`? Wait: Rust parses first, then always releases `prev_va`.
     let q_kind = 0u32 // 0=Any, 1=Existing, 2=CrlIssuer, 3=CtlFilter, 4=CtlHash
     let q_err = 0u32
@@ -913,7 +913,7 @@ pub fn cert_find_certificate_in_crl(
     flags: u32,
     reserved: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     if flags != 0u32 || reserved != 0u64 || !can_write(out_va, 8u64) || !can_read(crl_va, CRL_CONTEXT_SIZE) {
         return crypt_error(ERROR_INVALID_PARAMETER)
     }
@@ -956,7 +956,7 @@ pub fn cert_get_crl_from_store(
     issuer_va: u64,
     prev_va: u64,
     flags_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     if !can_read(flags_va, 4u64) || !can_write(flags_va, 4u64) {
         if prev_va != 0u64 { let _ = cert_free_list_context(mut state, false, prev_va) }
         set_last_error(E_INVALIDARG_U32)
@@ -1026,7 +1026,7 @@ pub fn cert_is_valid_crl_for_certificate(
     crl_va: u64,
     flags: u32,
     reserved: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     if flags != 0u32 || reserved != 0u64 {
         return crypt_error(E_INVALIDARG_U32)
     }

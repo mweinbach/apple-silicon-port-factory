@@ -52,7 +52,7 @@ priv fn wvt_state_publish(
     source: WvtCapture,
     verified: VerifiedAuthenticode,
     status: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     if verified.certs.is_empty() {
         if source.chain != 0u64 { WintrustExtHost.cert_free_chain(source.chain) }
         return 0u64
@@ -176,7 +176,7 @@ priv fn wvt_state_proof(
     state: WintrustExtState,
     data_va: u64,
     wtd_va: u64,
-) -> Option<(bool, u32, Vec<u8>, Vec<u8>)> needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+) -> Option<(bool, u32, Vec<u8>, Vec<u8>)> needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let .Ok(id) = try g_read_u64(wtd_va, 56u64) else { return .None }
     let .Some(entry) = state.wvt_states.get_view(id) else { return .None }
     let res = try {
@@ -243,7 +243,7 @@ priv fn wvt_verify_and_publish(
     chain_flags: u32,
     generic: Option<GenericChainPolicy>,
     p_crypto_policy: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let (rc, dup_chain, ts_ft, is_custom) = verify_pkcs7_signer_chain(
         mut state, verified, all_certs, policy_oid, policy_extra, chain_flags,
         dw_prov_flags, generic, p_crypto_policy, want_state,
@@ -274,7 +274,7 @@ pub fn win_verify_trust(
     _hwnd: u64,
     action_va: u64,
     data_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     u32_to_i32(win_verify_trust_u32(mut state, action_va, data_va))
 }
 
@@ -284,7 +284,7 @@ pub fn win_verify_trust_ex(
     hwnd: u64,
     action_va: u64,
     data_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     win_verify_trust(mut state, hwnd, action_va, data_va)
 }
 
@@ -292,7 +292,7 @@ priv fn win_verify_trust_u32(
     mut state: WintrustExtState,
     action_va: u64,
     data_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     if state.destroyed || !can_read(action_va, 16u64) || !can_read(data_va, 0x40u64) {
         return TRUST_E_PROVIDER_UNKNOWN_U32
     }
@@ -366,9 +366,9 @@ priv fn win_verify_trust_u32(
         let fdw_c = rd_u32(p_pol_cb + 0x08u64)
         let srv_va = rd_u64(p_pol_cb + 0x10u64)
         if auth_t == 2u32 && (fdw_c & 0x1000u32) == 0u32 {
-            let empty = srv_va == 0u64 || (match try win32_rt_base.read_wstr_u16(srv_va, DEFAULT_MAX_STR_LEN) {
-                .Ok(s) => s.is_empty()
-                .Err(_) => true
+            let empty = srv_va == 0u64 || (match read_wstr_strict_io(srv_va, DEFAULT_MAX_STR_LEN) {
+                .Some(s) => s.is_empty()
+                .None => true
             })
             if empty { return CERT_E_CN_NO_MATCH_U32 }
         }
@@ -391,10 +391,7 @@ priv fn win_verify_trust_u32(
             if rd_u32(p_crypto_policy + 0x04u64) != CERT_STRONG_SIGN_OID_INFO_CHOICE { return E_NOTIMPL_U32 }
             let psz = rd_u64(p_crypto_policy + 0x08u64)
             if psz == 0u64 { return E_INVALIDARG_U32 }
-            let oid = match try win32_rt_base.read_cstr_u8(psz, 256u64) {
-                .Ok(s) => move s
-                .Err(_) => ""
-            }
+            let oid = read_cstr_strict_io(psz, 256u64) ?? ""
             if oid != "1.3.6.1.4.1.311.72.1.1"
                 && oid != "1.3.6.1.4.1.311.72.1.2"
                 && oid != "1.3.6.1.4.1.311.72.1.3"
@@ -408,9 +405,9 @@ priv fn win_verify_trust_u32(
         let path_va = rd_u64(p_union + 0x08u64)
         let h_file = rd_u64(p_union + 0x10u64)
         let bytes_opt: Option<Vec<u8>> = if path_va != 0u64 {
-            match try win32_rt_base.read_wstr_u16(path_va, DEFAULT_MAX_STR_LEN) {
-                .Ok(w) => wvt_read_host_file_by_path(w)
-                .Err(_) => .None
+            match read_wstr_strict_io(path_va, DEFAULT_MAX_STR_LEN) {
+                .Some(w) => wvt_read_host_file_by_path(w)
+                .None => .None
             }
         } else if h_file != 0u64 && h_file != INVALID_HANDLE_VALUE {
             let fi = WintrustExtHost.file_info(h_file)
@@ -643,7 +640,7 @@ priv fn op_wt_helper_prov_data_from_state_data(state: WintrustExtState, a: Win64
     }
 }
 
-priv fn op_wt_helper_get_prov_signer_from_chain(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn op_wt_helper_get_prov_signer_from_chain(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let pd = a.rcx
     let idx = low_u32(a.rdx)
     let is_counter = low_u32(a.r8).cast_signed()
@@ -663,7 +660,7 @@ priv fn op_wt_helper_get_prov_signer_from_chain(a: Win64Args) -> u64 needs { por
     checked_add64(counters, coff) ?? 0u64
 }
 
-priv fn op_wt_helper_get_prov_cert_from_chain(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn op_wt_helper_get_prov_cert_from_chain(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let signer = a.rcx
     let idx = low_u32(a.rdx)
     if signer == 0u64 || !checked_va_span(signer, SG_OFF_CERTS + 8u64) { return 0u64 }
@@ -674,7 +671,7 @@ priv fn op_wt_helper_get_prov_cert_from_chain(a: Win64Args) -> u64 needs { port_
     checked_add64(certs, off) ?? 0u64
 }
 
-priv fn op_wt_helper_get_prov_private_data_from_chain(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn op_wt_helper_get_prov_private_data_from_chain(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let pd = a.rcx
     let pid_va = a.rdx
     if pd == 0u64 || pid_va == 0u64
@@ -697,20 +694,20 @@ priv fn op_wt_helper_get_prov_private_data_from_chain(a: Win64Args) -> u64 needs
     0u64
 }
 
-priv fn wintrust_file_info_va(data: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+priv fn wintrust_file_info_va(data: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if data == 0u64 || !checked_va_span(data, 0x30u64) { return .None }
     if rd_u32(data + 0x20u64) != WTD_CHOICE_FILE { return .None }
     let file = rd_u64(data + 0x28u64)
     if file == 0u64 { .None } else { .Some(file) }
 }
 
-priv fn op_wt_helper_get_file_name(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn op_wt_helper_get_file_name(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(f) = wintrust_file_info_va(a.rcx) else { return 0u64 }
     if !checked_va_span(f, 0x10u64) { return 0u64 }
     rd_u64(f + 0x08u64)
 }
 
-priv fn op_wt_helper_get_file_handle(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn op_wt_helper_get_file_handle(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(f) = wintrust_file_info_va(a.rcx) else { return INVALID_HANDLE_VALUE }
     if !checked_va_span(f, 0x18u64) { return INVALID_HANDLE_VALUE }
     rd_u64(f + 0x10u64)
@@ -752,7 +749,7 @@ priv const BUILTIN_EKU_OIDS: [str; 31] = [
 
 priv fn query_known_usage_oids_via_crypt32(
     mut state: WintrustExtState,
-) -> Vec<u64> needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+) -> Vec<u64> needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let .Some(find_va) = WintrustExtHost.resolve_builtin_va("crypt32.dll", "CryptFindOIDInfo") else {
         return []
     }
@@ -765,7 +762,7 @@ priv fn query_known_usage_oids_via_crypt32(
         let ob = std.bytes.of_str(oid)
         if ob.len() >= 64u64 { continue }
         write_bytes_slice(scratch, ob.view_of())
-        port_guest_mem.GuestMemSys.wr_u8(scratch + ob.len(), 0u8)
+        wr_u8(scratch + ob.len(), 0u8)
         let entry = WintrustExtHost.call_guest8(find_va, 1u64, scratch, 7u64, 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64
         if entry != 0u64 {
             out.push(entry)
@@ -775,7 +772,7 @@ priv fn query_known_usage_oids_via_crypt32(
     move out
 }
 
-priv fn op_wt_helper_get_known_usages(mut state: WintrustExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+priv fn op_wt_helper_get_known_usages(mut state: WintrustExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let action = low_u32(a.rcx)
     let slot = a.rdx
     if (action != 1u32 && action != 2u32) || !can_write(slot, 8u64) {

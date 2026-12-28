@@ -862,7 +862,7 @@ priv fn verify_tsa_timestamp_chain(
     chain_flags: u32,
     generic: Option<GenericChainPolicy>,
     p_crypto_policy: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     if !cert_has_eku_oid(ts.tsa_cert_der.view_of(), OID_TIME_STAMPING) { return false }
     let tsa_ctx = WintrustExtHost.cert_create_context(X509_ASN_ENCODING, ts.tsa_cert_der.view_of())
     if tsa_ctx == 0u64 { return false }
@@ -915,7 +915,7 @@ priv fn verify_pkcs7_signer_chain(
     generic: Option<GenericChainPolicy>,
     p_crypto_policy: u64,
     retain_chain: bool,
-) -> (u32, u64, Option<u64>, bool) needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+) -> (u32, u64, Option<u64>, bool) needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     if p_crypto_policy != 0u64 {
         if !is_strong_digest_oid(verified.signer.hash_alg_oid_str) {
             return (TRUST_E_BAD_DIGEST_U32, 0u64, .None, false)
@@ -989,7 +989,7 @@ priv fn verify_cert_via_chain_policy(
     generic: Option<GenericChainPolicy>,
     p_crypto_policy: u64,
     retain_chain: bool,
-) -> (u32, u64) needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+) -> (u32, u64) needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     if cert_ctx == 0u64 { return (TRUST_E_NOSIGNATURE_U32, 0u64) }
     let extra_store = 0u64
     if !caller_stores.is_empty() {
@@ -1204,7 +1204,7 @@ priv fn ctl_check_single_rsa(der: [u8]) fails { WtErr } {
     dc_finish(signer)?
 }
 
-priv fn ctl_listed_signer(stores: [u64], signer_der: [u8]) -> bool needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+priv fn ctl_listed_signer(stores: [u64], signer_der: [u8]) -> bool needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     let rem = 4096u64
     for i in 0u64..stores.len() {
         let cert = 0u64
@@ -1258,7 +1258,7 @@ pub fn ctl_verify(
     now_ft: u64,
     trusted_stores: [u64],
     opts: CtlVerifyOpts,
-) -> CtlVerifyMatch needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+) -> CtlVerifyMatch needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let res = try {
         let (ctl_cur, unsigned) = match try parse_catalog_list(der) {
             .Ok(v) => v

@@ -393,7 +393,7 @@ priv fn pkg_collect_host_hwids() -> Set<str> needs { SechostCfgmgrHost } fails {
     hwids
 }
 
-priv fn pkg_write_out_path(dst_va: u64, len_va: u64, cap: u64, text: str) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+priv fn pkg_write_out_path(dst_va: u64, len_va: u64, cap: u64, text: str) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     let units = str_to_wide_units(text)
     let needed = units.len() + 1u64
     if needed > PKG_MAX_PATH_UNITS { return ERROR_FILENAME_EXCED_RANGE }
@@ -410,7 +410,7 @@ priv fn pkg_add_impl(
     out_path_va: u64,
     out_len_va: u64,
     cap: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     let inf_root = pkg_inf_root()
     let store_root = pkg_store_root()
     let repo_root = pkg_repo_root()
@@ -1029,7 +1029,7 @@ pub fn op_cm_add_driver_package_w(
     out_len_va: u64,
     add_status_va: u64,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     let saved = get_err()
     let cr = pkg_add_entry(mut st, driver_inf_va, media_loc_va, arch, client_desktop_va, out_path_va, out_len_va, add_status_va, flags)
     set_err(saved)
@@ -1046,7 +1046,7 @@ priv fn pkg_add_entry(
     out_len_va: u64,
     add_status_va: u64,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if driver_inf_va == 0u64 || out_len_va == 0u64 || out_path_va == 0u64 || add_status_va == 0u64 {
         return CR_INVALID_POINTER
     }
@@ -1117,7 +1117,7 @@ pub fn op_cm_add_driver_package_ex_w(
     add_status_va: u64,
     flags: u32,
     machine: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if !SechostCfgmgrHost.cm_local_machine(machine) { return CR_INVALID_POINTER }
     op_cm_add_driver_package_w(mut st, driver_inf_va, media_loc_va, arch, client_desktop_va, log_token, out_path_va, out_len_va, add_status_va, flags)
 }
@@ -1130,7 +1130,7 @@ pub fn op_cm_delete_driver_package_w(
     _log_token: u64,
     delete_status_va: u64,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     let saved = get_err()
     let cr = pkg_del_entry(mut st, driver_inf_va, client_desktop_va, delete_status_va, flags)
     set_err(saved)
@@ -1143,7 +1143,7 @@ priv fn pkg_del_entry(
     client_desktop_va: u64,
     delete_status_va: u64,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if driver_inf_va == 0u64 || delete_status_va == 0u64 { return CR_INVALID_POINTER }
     if !guest_io_write_u32(delete_status_va, ERROR_SUCCESS) { return CR_FAILURE }
     let target = match (try guest_read_wide_units(driver_inf_va, PKG_MAX_PATH_UNITS)) {
@@ -1179,7 +1179,7 @@ pub fn op_cm_delete_driver_package_ex_w(
     delete_status_va: u64,
     flags: u32,
     machine: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if !SechostCfgmgrHost.cm_local_machine(machine) { return CR_INVALID_POINTER }
     op_cm_delete_driver_package_w(mut st, driver_inf_va, client_desktop_va, log_token, delete_status_va, flags)
 }

@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Unit tests verifying `win32_ntdll_c.dispatch_token_with_host_io` routes
+/// caller-buffer reads/writes and probes through `win32_rt_base.GuestIo` on a
+/// simulated 16 KiB `PROT_NONE` host page with subpage 1 (`[0x1000..0x2000)`) denied.
+namespace win32_ntdll_c
+
+priv const NTC_SUB_LEN: u64 = 16384u64
+priv const NTC_DENY_LO: u64 = 4096u64
+priv const NTC_DENY_HI: u64 = 8192u64
+
+priv fn ntc_mock_xlate(guest_base: u64, backing: u64, addr: u64, len: u64) -> Option<u64> {
+    if len == 0u64 { return .Some(addr) }
+    let .Some(end) = checked_add64(addr, len) else { return .None }
+    let g_end = guest_base + NTC_SUB_LEN
+    if addr >= g_end || end <= guest_base { return .Some(addr) }
+    if addr < guest_base || end > g_end { return .None }
+    let off = addr - guest_base
+    let off_end = end - guest_base
+    if off < NTC_DENY_HI && off_end > NTC_DENY_LO { return .None }
+    .Some(backing + off)
+}
+
+priv layer MockSubpageIoNtc(
+    guest_base: u64,
+    backing: u64,
+): win32_rt_base.GuestIo needs { port_guest_mem.GuestMemSys } {
+    fn probe(addr: u64, len: u64, write: bool) -> bool {
+        let .Some(tva) = ntc_mock_xlate(guest_base, backing, addr, len) else { return false }
+        win32_rt_base.direct_probe_span(tva, len, write)
+    }
+
+    fn read_into(addr: u64, mut dst: [u8]) -> bool {
+        let .Some(tva) = ntc_mock_xlate(guest_base, backing, addr, dst.len()) else { return false }
+        win32_rt_base.direct_read_into(tva, mut dst)
+    }
+
+    fn write_from(addr: u64, src: [u8]) -> bool {
+        let .Some(tva) = ntc_mock_xlate(guest_base, backing, addr, src.len()) else { return false }
+        win32_rt_base.direct_write_from(tva, src)
+    }
+
+    fn read_cstr_z(addr: u64, unit_bytes: u64, max_units: u64) -> Option<Vec<u8>> {
+        if (unit_bytes != 1u64 && unit_bytes != 2u64) || addr < 0x10000u64 || max_units == 0u64 {
+            return .None
+        }
+        let g_end = guest_base + NTC_SUB_LEN
+        if addr < guest_base || addr >= g_end {
+            return win32_rt_base.direct_read_cstr_z(addr, unit_bytes, max_units)
+        }
+        let out: Vec<u8> = []
+        let cur = addr
+        for _ in 0u64..max_units {
+            let .Some(tva) = ntc_mock_xlate(guest_base, backing, cur, unit_bytes) else { return .None }
+            if unit_bytes == 1u64 {
+                let b = port_guest_mem.GuestMemSys.rd_u8(tva)
+                if b == 0u8 { return .Some(move out) }
+                out.push(b)
+            } else {
+                let b0 = port_guest_mem.GuestMemSys.rd_u8(tva)
+                let b1 = port_guest_mem.GuestMemSys.rd_u8(tva + 1u64)
+                if b0 == 0u8 && b1 == 0u8 { return .Some(move out) }
+                out.push(b0)
+                out.push(b1)
+            }
+            cur += unit_bytes
+        }
+        .None
+    }
+}
+
+test "ntdll_c dispatch_token_with_host_io routes through GuestIo on PROT_NONE subpage" {
+    provide { port_guest_mem.GuestMemSys } {
+        let span = std.num.max(port_guest_mem.page_size(), NTC_SUB_LEN)
+        let guest_base = port_guest_mem.vm_alloc(0u64, span, port_guest_mem.PROT_NONE, false)?
+        let backing = port_guest_mem.vm_alloc(0u64, span, port_guest_mem.PROT_RW, false)?
+        let st = NtdllCState.new()
+        defer {
+            st.destroy()
+            let _ = (try port_guest_mem.vm_free(backing, span)).is_ok()
+            let _ = (try port_guest_mem.vm_free(guest_base, span)).is_ok()
+        }
+        port_guest_mem.GuestMemSys.fill(backing, 0xCCu8, NTC_SUB_LEN)
+        let id = export_id_by_name("RtlGetExtendedContextLength") ?? 9999u32
+        let va = DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE
+        let flags = 0x0010_0001u64
+
+        provide { NtdllCHost.Unavailable } {
+            assert dispatch_token_with_host(
+                mut st, va, Win64Args.from_host_call(flags, 0x1000u64, 0u64, 0u64, 0u64),
+            ) == .Some(ret_u32(STATUS_INVALID_PARAMETER))
+
+            provide { MockSubpageIoNtc(guest_base, backing) } {
+                assert dispatch_token_with_host_io(
+                    mut st, va, Win64Args.from_host_call(flags, guest_base + 64u64, 0u64, 0u64, 0u64),
+                ) == .Some(ret_u32(STATUS_SUCCESS))
+                assert port_guest_mem.GuestMemSys.rd_u32(backing + 64u64) > 0u32
+
+                // Straddling subpage 0/1 boundary is rejected without partial write.
+                assert dispatch_token_with_host_io(
+                    mut st, va, Win64Args.from_host_call(flags, guest_base + 4094u64, 0u64, 0u64, 0u64),
+                ) == .Some(ret_u32(STATUS_INVALID_PARAMETER))
+                assert port_guest_mem.GuestMemSys.rd_u8(backing + 4094u64) == 0xCCu8
+
+                // Denied subpage 1 is rejected.
+                assert dispatch_token_with_host_io(
+                    mut st, va, Win64Args.from_host_call(flags, guest_base + 4096u64, 0u64, 0u64, 0u64),
+                ) == .Some(ret_u32(STATUS_INVALID_PARAMETER))
+            }
+        }
+    }
+}

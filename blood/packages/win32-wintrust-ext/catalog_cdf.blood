@@ -408,7 +408,7 @@ priv fn cdf_set_position(
     end: u32,
     member: Option<u32>,
     eof: bool,
-) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { CdfFault } {
+) needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { CdfFault } {
     let sr = WintrustExtHost.file_seek(cdf.source_handle, end.to_i64(), 0u32)
     if !sr.ok { fail cdf_fault_status(sr.err) }
     wr_u32(cdf.public_va + 16u64, end)
@@ -416,7 +416,7 @@ priv fn cdf_set_position(
     wr_u32(cdf.public_va + 24u64, if eof { 1u32 } else { 0u32 })
 }
 
-priv fn op_crypt_cat_cdf_open(mut state: WintrustExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+priv fn op_crypt_cat_cdf_open(mut state: WintrustExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let filename_va = a.rcx
     let cb = a.rdx
     let res = try {
@@ -509,7 +509,7 @@ priv fn op_crypt_cat_cdf_open(mut state: WintrustExtState, a: Win64Args) -> u64 
     }
 }
 
-priv fn op_crypt_cat_cdf_close(mut state: WintrustExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+priv fn op_crypt_cat_cdf_close(mut state: WintrustExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let .Some(cdf) = state.cdfs.remove(a.rcx) else { return fail_bool(ERROR_INVALID_PARAMETER) }
     WintrustExtHost.file_close(cdf.source_handle)
     let dest = cdf.definition.destination.clone()
@@ -537,7 +537,7 @@ priv fn cdf_import_member_step(
     idx: u64,
     has_out: bool,
     out_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { CdfFault } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { CdfFault } {
     if idx >= cdf.definition.members.len() {
         cdf_set_position(cdf, cdf.length, .None, true)?
         return 0u64
@@ -600,7 +600,7 @@ priv fn cdf_enum_members_impl(
     has_out: bool,
     out_va: u64,
     keep_going: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     if !state.cdfs.contains(cdf_va) || (try check_callback(cb)).is_err() {
         set_last_error(ERROR_INVALID_PARAMETER)
         return 0u64
@@ -673,7 +673,7 @@ priv fn cdf_enum_attrs_impl(
     tag_va: u64,
     prev_va: u64,
     cb: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     if !state.cdfs.contains(cdf_va) || (try check_callback(cb)).is_err() {
         set_last_error(ERROR_INVALID_PARAMETER)
         return 0u64

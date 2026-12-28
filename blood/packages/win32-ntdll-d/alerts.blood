@@ -33,7 +33,7 @@ pub fn nt_alert_multiple_thread_by_thread_id(
     count: u32,
     reserved: u64,
     reserved2: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     if reserved != 0u64 || reserved2 != 0u64 {
         return STATUS_NOT_SUPPORTED
     }
@@ -62,7 +62,7 @@ pub fn nt_alert_multiple_thread_by_thread_id(
 pub fn nt_wait_for_alert_by_thread_id(
     _address: u64,
     timeout: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     match try checked_wait_timeout(timeout) {
         .Err(NtErr.Code(c)) => c
         .Ok(.Infinite) => NtdllDHost.alert_wait_by_tid(false, 0u64)
@@ -79,7 +79,7 @@ pub fn nt_alert_thread(handle: u64) -> i32 needs { NtdllDHost } {
 pub fn nt_alert_resume_thread(
     handle: u64,
     previous: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     if previous != 0u64 && !guest_writable(previous, 4u64) {
         return STATUS_ACCESS_VIOLATION
     }
@@ -96,7 +96,7 @@ pub fn nt_queue_apc_thread_ex2(
     a: u64,
     b: u64,
     c: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     let v = NtdllDHost.thread_validate_live(handle)
     if v < 0i32 { return v }
     if (flags & not_u32(0x0001_0001u32)) != 0u32 {
@@ -138,7 +138,7 @@ pub fn nt_queue_apc_thread_ex(
     a: u64,
     b: u64,
     c: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     nt_queue_apc_thread_ex2(
         handle,
         reserve & not_u64(3u64),
@@ -156,7 +156,7 @@ pub fn nt_queue_apc_thread(
     a: u64,
     b: u64,
     c: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     nt_queue_apc_thread_ex2(handle, 0u64, 0u32, routine, a, b, c)
 }
 
@@ -165,7 +165,7 @@ pub fn nt_signal_and_wait_for_single_object(
     wait: u64,
     alertable: u8,
     timeout: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     match try checked_wait_timeout(timeout) {
         .Err(NtErr.Code(c)) => c
         .Ok(.Infinite) => NtdllDHost.signal_and_wait_single(signal, wait, alertable != 0u8, false, 0u64)

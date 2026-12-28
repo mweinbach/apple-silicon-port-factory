@@ -11,7 +11,7 @@ pub fn rtl_get_device_family_info_enum(
     version: u64,
     family: u64,
     form: u64,
-) needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let packed = (win32_abi_core.OS_MAJOR.to_u64() << 48u64)
         | (win32_abi_core.OS_MINOR.to_u64() << 32u64)
         | (win32_abi_core.OS_BUILD.to_u64() << 16u64)
@@ -59,12 +59,12 @@ pub fn rtl_query_package_identity(
     }
 }
 
-priv fn rstate_semaphore(section: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+priv fn rstate_semaphore(section: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if section == 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
     reg_rd_u64(wrap_add64(section, 24u64))
 }
 
-priv fn rstate_waited(section: u64) needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+priv fn rstate_waited(section: u64) needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let .Ok(debug) = reg_rd_u64(section) else { return }
     if debug == 0u64 || debug == std.u64.MAX { return }
     let .Ok(back) = reg_rd_u64(wrap_add64(debug, 8u64)) else { return }
@@ -78,7 +78,7 @@ priv fn rstate_waited(section: u64) needs { port_guest_mem.GuestMemSys, NtdllBHo
 pub fn rtlp_wait_for_critical_section(
     st: NtdllBState,
     section: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     while true {
         if st.process_detaching {
             return STATUS_SUCCESS
@@ -124,7 +124,7 @@ pub fn rtlp_wait_for_critical_section(
 
 pub fn rtlp_un_wait_critical_section(
     section: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let handle = match rstate_semaphore(section) {
         .Ok(v) => v
         .Err(e) => return e

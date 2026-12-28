@@ -25,7 +25,7 @@ priv enum OptWideResult {
 priv fn read_opt_wide_checked(
     va: u64,
     max_units: u64,
-) -> OptWideResult needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> OptWideResult needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if va == 0u64 { return .Absent }
     match (try guest_read_wide_units(va, max_units)) {
         .Ok(u) => .Present(move u)
@@ -38,7 +38,7 @@ priv fn read_opt_wide_checked(
 priv fn write_install_status_checked(
     va: u64,
     code: u32,
-) -> bool needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if !mem_accessible(va, 4u64, true) { return false }
     guest_write_u32(va, code)
 }
@@ -50,7 +50,7 @@ priv fn cm_install_devnode_inner(
     reserved_va: u64,
     install_status_va: u64,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if dev_inst == 0u32 { return CR_INVALID_DEVNODE }
     let .Some(id_units) = SechostCfgmgrHost.cm_get_device_id_w(dev_inst) else {
         return CR_INVALID_DEVNODE
@@ -141,7 +141,7 @@ pub fn op_cm_install_devnode_w(
     _log_token: u64,
     install_status_va: u64,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     let saved = get_err()
     let cr = cm_install_devnode_inner(dev_inst, driver_inf_va, driver_node_va, reserved_va, install_status_va, flags)
     set_err(saved)
@@ -158,7 +158,7 @@ pub fn op_cm_install_devnode_ex_w(
     install_status_va: u64,
     flags: u32,
     machine: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if !SechostCfgmgrHost.cm_local_machine(machine) { return CR_INVALID_POINTER }
     op_cm_install_devnode_w(dev_inst, driver_inf_va, driver_node_va, reserved_va, log_token, install_status_va, flags)
 }

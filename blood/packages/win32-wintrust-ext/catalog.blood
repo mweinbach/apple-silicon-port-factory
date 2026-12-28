@@ -179,7 +179,7 @@ priv fn build_cat_attribute(
     buf: [u8],
     start: u64,
     end: u64,
-) -> CatAttribute needs { port_guest_mem.GuestMemSys } fails { WtErr } {
+) -> CatAttribute needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } fails { WtErr } {
     let (name, flags, value) = parse_cat_attribute_only(buf, start, end)?
     let allocs: Vec<u64> = []
     let tag_va = heap_alloc_wide_z(mut state, name)
@@ -214,7 +214,7 @@ priv fn build_cat_member(
     end: u64,
     index: u64,
     allocate: bool,
-) -> Option<CatMember> needs { port_guest_mem.GuestMemSys } fails { WtErr } {
+) -> Option<CatMember> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } fails { WtErr } {
     let f = der_exact_seq(buf, start, end)?
     let id_it = dc_tagged(mut f, buf, 0x04u8)?
     if id_it.val_end <= id_it.val_start { fail wt_err(CRYPT_E_ASN1_CORRUPT) }
@@ -354,7 +354,7 @@ priv fn parse_catalog_inner(
     mut state: WintrustExtState,
     bytes: [u8],
     allocate: bool,
-) -> Catalog needs { port_guest_mem.GuestMemSys } fails { WtErr } {
+) -> Catalog needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } fails { WtErr } {
     let (ctl, unsigned) = parse_catalog_list(bytes)?
     let orig_start = ctl.pos
     if dc_peek_tag(ctl, bytes) is .Some(0x02u8) { let _ = dc_der_integer(mut ctl, bytes)? }
@@ -436,7 +436,7 @@ priv fn parse_catalog_inner(
 priv fn catalog_format_is_cat(
     mut state: WintrustExtState,
     bytes: [u8],
-) -> bool needs { port_guest_mem.GuestMemSys } fails { WtErr } {
+) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } fails { WtErr } {
     if bytes.len() < 4u64 { fail wt_err(ERROR_INVALID_PARAMETER) }
     if bytes[0] == 77u8 && bytes[1] == 90u8 { return false }
     if bytes[0] == 77u8 && bytes[1] == 83u8 && bytes[2] == 67u8 && bytes[3] == 70u8 { return false }
@@ -446,7 +446,7 @@ priv fn catalog_format_is_cat(
     true
 }
 
-priv fn catalog_validate_full(mut state: WintrustExtState, bytes: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn catalog_validate_full(mut state: WintrustExtState, bytes: [u8]) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     (try parse_catalog_inner(mut state, bytes, false)).is_ok()
 }
 
@@ -525,7 +525,7 @@ priv fn catalog_contains_digest(
     mut state: WintrustExtState,
     name: str,
     hash: [u8],
-) -> bool needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+) -> bool needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     let bytes = read_catalog_file(name)?
     let cat = parse_catalog_inner(mut state, bytes.view_of(), false)?
     for i in 0u64..cat.members.len() {
@@ -542,7 +542,7 @@ priv fn catalog_contains_digest(
 // Catalog query / enumeration exports (9 functions)
 // ---------------------------------------------------------------------------
 
-priv fn op_is_catalog_file(mut state: WintrustExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+priv fn op_is_catalog_file(mut state: WintrustExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     match try sip_is_catalog(mut state, a.rcx, a.rdx) {
         .Ok(b) => {
             set_last_error(ERROR_SUCCESS)
@@ -552,7 +552,7 @@ priv fn op_is_catalog_file(mut state: WintrustExtState, a: Win64Args) -> i32 nee
     }
 }
 
-priv fn op_crypt_cat_open(mut state: WintrustExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+priv fn op_crypt_cat_open(mut state: WintrustExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let name_va = a.rcx
     let flags = low_u32(a.rdx)
     let prov = a.r8
@@ -616,7 +616,7 @@ priv fn op_crypt_cat_enumerate_member(state: WintrustExtState, a: Win64Args) -> 
     }
 }
 
-priv fn op_crypt_cat_get_member_info(state: WintrustExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+priv fn op_crypt_cat_get_member_info(state: WintrustExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let h = a.rcx
     let tag_va = a.rdx
     if tag_va == 0u64 || !state.catalogs.contains(h) {
@@ -711,7 +711,7 @@ priv fn cat_get_attr_common(
     has_member: bool,
     member_va: u64,
     tag_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     if tag_va == 0u64 || !state.catalogs.contains(h) {
         set_last_error(ERROR_INVALID_PARAMETER)
         return 0u64

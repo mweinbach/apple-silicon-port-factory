@@ -25,7 +25,7 @@ priv fn reg_require_key(key: u64, rights: u32) needs { NtdllDHost } fails { NtEr
 
 priv fn reg_value_name(
     input: u64,
-) -> str needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> str needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if input == 0u64 { return "" }
     let raw = match read_terminated_u16_bytes(input, 16384u64) {
         .Ok(v) => v
@@ -41,7 +41,7 @@ priv fn reg_value_name(
 priv fn reg_value_data(
     input: u64,
     length: u32,
-) -> Vec<u8> needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     let len = length.to_u64()
     if len == 0u64 { return [] }
     if len > REG_MAX_VALUE_BYTES { fail .Code(STATUS_INSUFFICIENT_RESOURCES) }
@@ -54,7 +54,7 @@ priv fn reg_set_value_inner(
     ty: u32,
     input: u64,
     len: u32,
-) needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     reg_require_key(key, KEY_SET_VALUE)?
     let data = reg_value_data(input, len)?
     let err = NtdllDHost.reg_set_value(key, name, ty, data.view_of())
@@ -68,7 +68,7 @@ pub fn nt_set_value_key(
     ty: u32,
     data: u64,
     len: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     let name = match try read_unicode_counted(name_va, true) {
         .Ok(s) => s
         .Err(NtErr.Code(c)) => {
@@ -86,7 +86,7 @@ pub fn rtlp_nt_set_value_key(
     ty: u32,
     data: u64,
     len: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     match try reg_set_value_inner(key, "", ty, data, len) {
         .Ok(_) => STATUS_SUCCESS
         .Err(NtErr.Code(c)) => c
@@ -105,7 +105,7 @@ priv fn reg_delete_value_inner(
 pub fn nt_delete_value_key(
     key: u64,
     name_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     let name = match try read_unicode_counted(name_va, true) {
         .Ok(s) => s
         .Err(NtErr.Code(c)) => return c
@@ -137,7 +137,7 @@ pub fn rtlp_nt_make_temporary_key(key: u64) -> i32 needs { NtdllDHost } {
 pub fn nt_rename_key(
     key: u64,
     new_name_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     let name = match try read_unicode_counted(new_name_va, false) {
         .Ok(s) => s
         .Err(NtErr.Code(c)) => return c
@@ -162,7 +162,7 @@ priv fn reg_license_value_inner(
     data_out: u64,
     len: u32,
     size_out: u64,
-) needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if name_va == 0u64 || size_out == 0u64 { fail .Code(STATUS_INVALID_PARAMETER) }
     let desc = checked_read(name_va, 16u64)?
     if le_u64(desc.view_of(), 8u64) == 0u64 || le_u16(desc.view_of(), 0u64) == 0u16 {
@@ -201,7 +201,7 @@ pub fn nt_query_license_value(
     data_out: u64,
     len: u32,
     size_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     match try reg_license_value_inner(name_va, ty_out, data_out, len, size_out) {
         .Ok(_) => STATUS_SUCCESS
         .Err(NtErr.Code(c)) => c
@@ -215,7 +215,7 @@ priv fn reg_image_option_inner(
     data_out: u64,
     len: u32,
     size_out: u64,
-) needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     let image = read_unicode_counted(image_va, false)?
     let leaf = match str_rfind_byte(image, 92u8) {
         .Some(pos) => str_slice_copy(image, pos + 1u64, image.len())
@@ -294,7 +294,7 @@ pub fn ldr_query_image_file_execution_options(
     data_out: u64,
     len: u32,
     size_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     match try reg_image_option_inner(image_va, value_va, ty, data_out, len, size_out) {
         .Ok(_) => STATUS_SUCCESS
         .Err(NtErr.Code(c)) => c
@@ -311,7 +311,7 @@ priv struct RegObjName {
 priv fn reg_object_name(
     input: u64,
     rtl: bool,
-) -> RegObjName needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> RegObjName needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if input == 0u64 { fail .Code(STATUS_INVALID_PARAMETER) }
     let bytes = checked_read(input, 48u64)?
     let root = le_u64(bytes.view_of(), 8u64)
@@ -353,7 +353,7 @@ priv fn reg_create_key_inner(
     options: u32,
     disposition: u64,
     rtl: bool,
-) needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if !checked_wr_u64(out, 0u64) { fail .Code(STATUS_ACCESS_VIOLATION) }
     if disposition != 0u64 {
         if !guest_writable(disposition, 4u64) { fail .Code(STATUS_ACCESS_VIOLATION) }
@@ -404,7 +404,7 @@ pub fn nt_create_key(
     class_va: u64,
     options: u32,
     disposition: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     match try reg_create_key_inner(out, access, attr, class_va, options, disposition, false) {
         .Ok(_) => STATUS_SUCCESS
         .Err(NtErr.Code(c)) => c
@@ -419,7 +419,7 @@ pub fn rtlp_nt_create_key(
     _class_va: u64,
     _options: u32,
     disposition: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     match try reg_create_key_inner(out, access, attr, 0u64, 0u32, disposition, true) {
         .Ok(_) => STATUS_SUCCESS
         .Err(NtErr.Code(c)) => c
@@ -430,7 +430,7 @@ priv fn rtl_open_or_create_key(
     relative: u32,
     path_va: u64,
     create: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     let target = reg_relative_target(relative, path_va)?
     let sp = reg_split_path(target)?
     let leaf = reg_checked_subkey(sp.sub)?
@@ -444,7 +444,7 @@ priv fn rtl_open_or_create_key(
 pub fn rtl_create_registry_key(
     relative: u32,
     path_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     match try rtl_open_or_create_key(relative, path_va, true) {
         .Ok(h) => {
             let _ = NtdllDHost.handle_close(h)
@@ -461,7 +461,7 @@ pub fn rtl_write_registry_value(
     ty: u32,
     data: u64,
     len: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     let owned = relative != RTL_REGISTRY_HANDLE
     let key = if owned {
         match try rtl_open_or_create_key(relative, path_va, false) {
@@ -488,7 +488,7 @@ pub fn rtl_delete_registry_value(
     relative: u32,
     path_va: u64,
     name_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     let owned = relative != RTL_REGISTRY_HANDLE
     let key = if owned {
         match try rtl_open_or_create_key(relative, path_va, false) {
@@ -516,7 +516,7 @@ pub fn nt_set_information_key(
     class: i32,
     info: u64,
     len: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     if class == 0i32 {
         if len != 8u32 { return STATUS_INFO_LENGTH_MISMATCH }
         let b = match try checked_read(info, 8u64) {
@@ -561,7 +561,7 @@ priv fn reg_notify_inner(
     buffer: u64,
     len: u32,
     asynchronous: u8,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if count > 1u32
         || (count != 0u32 && attr == 0u64)
         || (filter & not_u32(0xFu32)) != 0u32
@@ -665,7 +665,7 @@ priv fn reg_notify_inner(
     if wait_st == STATUS_SUCCESS {
         if io != 0u64 {
             if !guest_writable(io, 16u64) { fail .Code(STATUS_ACCESS_VIOLATION) }
-            port_guest_mem.GuestMemSys.zero(io, 16u64)
+            let _ = win32_rt_base.zero_io(io, 16u64)
         }
         STATUS_SUCCESS
     } else {
@@ -686,7 +686,7 @@ pub fn nt_notify_change_multiple_keys(
     buffer: u64,
     len_u64: u64,
     asynchronous: u8,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     match try reg_notify_inner(
         key, count, attr, event, apc, context, io, filter, subtree, buffer, low_u32(len_u64), asynchronous,
     ) {
@@ -706,7 +706,7 @@ pub fn nt_notify_change_key(
     buffer: u64,
     len_u64: u64,
     asynchronous: u8,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     nt_notify_change_multiple_keys(
         key, 0u32, 0u64, event, apc, context, io, filter, subtree, buffer, len_u64, asynchronous,
     )
@@ -755,7 +755,7 @@ priv fn reg_transacted_key_inner(
     transaction: u64,
     disposition: u64,
     create: bool,
-) needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if out == 0u64 || !guest_writable(out, 8u64) { fail .Code(STATUS_ACCESS_VIOLATION) }
     if disposition != 0u64 {
         if !guest_writable(disposition, 4u64) { fail .Code(STATUS_ACCESS_VIOLATION) }
@@ -819,19 +819,19 @@ priv fn reg_finish(res: Result<(), NtErr>) -> i32 {
 pub fn nt_create_key_transacted(
     out: u64, access: u32, attr: u64, _title: u32, class_va: u64,
     options: u32, transaction: u64, disposition: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     reg_finish(try reg_transacted_key_inner(out, access, attr, class_va, options, transaction, disposition, true))
 }
 
 pub fn nt_open_key_transacted_ex(
     out: u64, access: u32, attr: u64, options: u32, transaction: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     reg_finish(try reg_transacted_key_inner(out, access, attr, 0u64, options, transaction, 0u64, false))
 }
 
 pub fn nt_open_key_transacted(
     out: u64, access: u32, attr: u64, transaction: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     nt_open_key_transacted_ex(out, access, attr, 0u32, transaction)
 }
 
@@ -850,7 +850,7 @@ priv fn reg_file_handle(file: u64, required_access: u32) needs { NtdllDHost } fa
     }
 }
 
-priv fn reg_hive_file(attr: u64) needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+priv fn reg_hive_file(attr: u64) needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     let name = reg_object_name(attr, false)?
     if name.text.is_empty() { fail .Code(STATUS_OBJECT_NAME_INVALID) }
     if name.root == 0u64 {
@@ -861,7 +861,7 @@ priv fn reg_hive_file(attr: u64) needs { port_guest_mem.GuestMemSys, NtdllDHost 
     }
 }
 
-priv fn reg_hive_target(attr: u64) needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+priv fn reg_hive_target(attr: u64) needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     let name = reg_object_name(attr, false)?
     let loc = reg_key_location(name)?
     if loc.sub.is_empty() { fail .Code(STATUS_INVALID_PARAMETER) }
@@ -869,7 +869,7 @@ priv fn reg_hive_target(attr: u64) needs { port_guest_mem.GuestMemSys, NtdllDHos
 
 priv fn reg_load_hive_inner(
     attr: u64, file: u64, flags: u32, trust: u64, event: u64, access: u32, root: u64, io: u64,
-) needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     let app_hive = (flags & 0x10u32) != 0u32
     let proc_priv = (flags & 0x20u32) != 0u32
     if (flags & not_u32(0x3Fu32)) != 0u32
@@ -904,23 +904,25 @@ priv fn reg_load_hive_inner(
 
 pub fn nt_load_key_ex(
     attr: u64, file: u64, flags: u32, trust: u64, event: u64, access: u32, root: u64, io: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     reg_finish(try reg_load_hive_inner(attr, file, flags, trust, event, access, root, io))
 }
 
 pub fn nt_load_key_2(attr: u64, file: u64, flags: u32) -> i32 needs {
-    port_guest_mem.GuestMemSys, NtdllDHost
+    port_guest_mem.GuestMemSys, NtdllDHost,
+    win32_rt_base.GuestIo
 } {
     nt_load_key_ex(attr, file, flags, 0u64, 0u64, 0u32, 0u64, 0u64)
 }
 
 pub fn nt_load_key(attr: u64, file: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, NtdllDHost
+    port_guest_mem.GuestMemSys, NtdllDHost,
+    win32_rt_base.GuestIo
 } {
     nt_load_key_2(attr, file, 0u32)
 }
 
-pub fn nt_unload_key(attr: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+pub fn nt_unload_key(attr: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     if attr == 0u64 { return STATUS_ACCESS_VIOLATION }
     reg_finish(try {
         reg_hive_target(attr)?
@@ -929,7 +931,8 @@ pub fn nt_unload_key(attr: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ntdll
 }
 
 pub fn nt_replace_key(new_file: u64, key: u64, old_file: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, NtdllDHost
+    port_guest_mem.GuestMemSys, NtdllDHost,
+    win32_rt_base.GuestIo
 } {
     reg_finish(try {
         reg_require_key(key, 0u32)?

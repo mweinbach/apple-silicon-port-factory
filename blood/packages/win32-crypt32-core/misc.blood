@@ -27,7 +27,7 @@ priv const TRUSTED_PUBLISHER_SAFER_KEY: str = "Software\\Policies\\Microsoft\\Sy
 // ---------------------------------------------------------------------------
 
 /// `PFXIsPFXBlob(blob) -> BOOL`.
-priv fn op_pfx_is_pfx_blob(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+priv fn op_pfx_is_pfx_blob(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     let blob_va = a.rcx
     if !can_read_guest(blob_va, 4u64) { return crypt_error(ERROR_INVALID_PARAMETER) }
     let size = rd_u32(blob_va).to_u64()
@@ -106,7 +106,7 @@ priv fn system_store_names(location: u32) -> Result<Vec<str>, u32> needs { Crypt
 priv fn op_cert_enum_system_store(
     mut state: Crypt32CoreState,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     let flags = low_u32(a.rcx)
     let location = a.rdx
     let argument = a.r8
@@ -166,7 +166,7 @@ priv fn has_default_physical_store(system: str, location: u32) -> Result<(), u32
 priv fn op_cert_enum_physical_store(
     mut state: Crypt32CoreState,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     let input = a.rcx
     let flags = low_u32(a.rdx)
     let argument = a.r8
@@ -235,7 +235,7 @@ priv fn op_i_crypt_get_default_crypt_prov(a: Win64Args) -> u64 needs { port_gues
 }
 
 /// `I_CryptReadTrustedPublisherDWORDValueFromRegistry(name, out_value) -> BOOL`.
-priv fn op_i_crypt_read_trusted_publisher_dword(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+priv fn op_i_crypt_read_trusted_publisher_dword(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     let name_ptr = a.rcx
     let out_ptr = a.rdx
     if !can_write_guest(out_ptr, 4u64) { return crypt_error(ERROR_INVALID_PARAMETER) }
@@ -292,7 +292,7 @@ priv const LOCALIZED_LABELS: [str; 6] = [
     "Untrusted Certificates"
 ]
 
-priv fn wide_matches_ascii_ci(ptr: u64, key: str) -> bool needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+priv fn wide_matches_ascii_ci(ptr: u64, key: str) -> bool needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return false }
     let n = key.len()
     let .Some(bytes) = checked_mul64(n + 1u64, 2u64) else { return false }
@@ -311,7 +311,7 @@ priv fn wide_matches_ascii_ci(ptr: u64, key: str) -> bool needs { port_guest_mem
 priv fn op_crypt_find_localized_name(
     mut state: Crypt32CoreState,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     let name_ptr = a.rcx
     if name_ptr == 0u64 { return 0u64 }
     for i in 0u64..6u64 {
@@ -330,7 +330,7 @@ priv fn op_crypt_find_localized_name(
 // ---------------------------------------------------------------------------
 
 /// `CertCreateContext(kind, encoding, encoded, len, flags, params) -> pointer`.
-priv fn op_cert_create_context(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+priv fn op_cert_create_context(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     let kind = low_u32(a.rcx)
     let encoding = low_u32(a.rdx)
     let encoded = a.r8
@@ -361,7 +361,7 @@ priv fn op_cert_create_context(a: Win64Args) -> u64 needs { port_guest_mem.Guest
 }
 
 /// `CryptGetMessageCertificates(encoding, provider, flags, input, len) -> HCERTSTORE`.
-priv fn op_crypt_get_message_certificates(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+priv fn op_crypt_get_message_certificates(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     let encoding = low_u32(a.rcx)
     let provider = a.rdx
     let flags = low_u32(a.r8)
@@ -381,7 +381,7 @@ priv fn op_crypt_get_message_certificates(a: Win64Args) -> u64 needs { port_gues
 }
 
 /// `CryptGetMessageSignerCount(encoding, input, len) -> LONG`.
-priv fn op_crypt_get_message_signer_count(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+priv fn op_crypt_get_message_signer_count(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     let encoding = low_u32(a.rcx)
     let input = a.rdx
     let len = low_u32(a.r8)
@@ -409,7 +409,7 @@ priv fn hash_capi_bytes(
     data: [u8],
     output: u64,
     size_ptr: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     let alg = if algorithm == 0u32 { CALG_SHA1 } else { algorithm }
     let digest_res: Result<Vec<u8>, u32> = if provider != 0u64 {
         Crypt32CoreHost.capi_hash_with_provider(provider, alg, data)
@@ -424,7 +424,7 @@ priv fn hash_capi_bytes(
 }
 
 /// `CryptHashCertificate(provider, alg, flags, input, len, output, size) -> BOOL`.
-priv fn op_crypt_hash_certificate(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+priv fn op_crypt_hash_certificate(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     let provider = a.rcx
     let alg = low_u32(a.rdx)
     let flags = low_u32(a.r8)
@@ -440,7 +440,7 @@ priv fn op_crypt_hash_certificate(a: Win64Args) -> i32 needs { port_guest_mem.Gu
 }
 
 /// `CryptHashCertificate2(alg_w, flags, reserved, input, len, output, size) -> BOOL`.
-priv fn op_crypt_hash_certificate2(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+priv fn op_crypt_hash_certificate2(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     let alg_ptr = a.rcx
     let flags = low_u32(a.rdx)
     let reserved = a.r8
@@ -482,7 +482,7 @@ priv fn op_crypt_hash_certificate2(a: Win64Args) -> i32 needs { port_guest_mem.G
 }
 
 /// `CryptHashPublicKeyInfo(provider, alg, flags, encoding, info, output, size) -> BOOL`.
-priv fn op_crypt_hash_public_key_info(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+priv fn op_crypt_hash_public_key_info(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     let provider = a.rcx
     let alg = low_u32(a.rdx)
     let flags = low_u32(a.r8)
@@ -507,7 +507,7 @@ priv fn op_crypt_hash_public_key_info(a: Win64Args) -> i32 needs { port_guest_me
 }
 
 /// `CryptHashToBeSigned(provider, encoding, input, len, output, size) -> BOOL`.
-priv fn op_crypt_hash_to_be_signed(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+priv fn op_crypt_hash_to_be_signed(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     let provider = a.rcx
     let encoding = low_u32(a.rdx)
     let input = a.r8
@@ -621,7 +621,7 @@ priv fn valid_protected_memory(
     data: u64,
     len: u32,
     flags: u32,
-) -> bool needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     let n = len.to_u64()
     if data == 0u64 || len == 0u32 || (len % 16u32) != 0u32 || flags > 2u32
         || !can_read_guest(data, n) || !can_write_guest(data, n)
@@ -637,7 +637,7 @@ priv fn valid_protected_memory(
 }
 
 /// `CryptProtectMemory(data, len, flags) -> BOOL`.
-priv fn op_crypt_protect_memory(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+priv fn op_crypt_protect_memory(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     let data = a.rcx
     let len = low_u32(a.rdx)
     let flags = low_u32(a.r8)
@@ -649,7 +649,7 @@ priv fn op_crypt_protect_memory(a: Win64Args) -> i32 needs { port_guest_mem.Gues
 }
 
 /// `CryptUnprotectMemory(data, len, flags) -> BOOL`.
-priv fn op_crypt_unprotect_memory(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+priv fn op_crypt_unprotect_memory(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     let data = a.rcx
     let len = low_u32(a.rdx)
     let flags = low_u32(a.r8)

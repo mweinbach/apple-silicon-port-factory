@@ -17,7 +17,7 @@ priv fn ps_close_and_fail(
     pv: u64,
     handle_id: u64,
     status: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if pv != 0u64 {
         let _ = ps_stream_unmap(ms, scratch, false, pv)
     }
@@ -86,7 +86,7 @@ pub fn rtl_create_property_set(
     p_os_version: u64,
     p_code_page: u64,
     pnp: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if ps_span(pnp, 8u64, true).is_err() { return STATUS_INVALID_PARAMETER }
     wr_u64_raw(pnp, 0u64)
 
@@ -176,7 +176,7 @@ pub fn rtl_create_property_set(
             return ps_close_and_fail(mut st, ms, scratch, pv, handle_id, STATUS_INVALID_PARAMETER)
         }
         let buf = make_zero_vec(existing_size)
-        port_guest_mem.GuestMemSys.read_into(pv, mut buf, existing_size)
+        rd_into_raw(pv, mut buf, existing_size)
         move buf
     } else {
         []
@@ -373,7 +373,7 @@ pub fn rtl_create_property_set(
 pub fn rtl_close_property_set(
     mut st: NtdllBState,
     np: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if np == 0u64 { return STATUS_INVALID_HANDLE }
     let .Some(slot) = st.propsets.remove(np) else { return STATUS_INVALID_HANDLE }
     if slot.busy || slot.state.is_none() {
@@ -399,7 +399,7 @@ pub fn rtl_close_property_set(
 pub fn rtl_flush_property_set(
     mut st: NtdllBState,
     np: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let ps = match ps_checkout_acquire(mut st, np) { .Ok(s) => move s, .Err(e) => return e }
     let scratch = state_heap_alloc(mut st, PS_SCRATCH_BYTES, true)
     if scratch == 0u64 {
@@ -467,7 +467,7 @@ pub fn rtl_query_property_set(
     mut st: NtdllBState,
     np: u64,
     pspss: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if ps_span(pspss, 64u64, true).is_err() { return STATUS_INVALID_PARAMETER }
     let ps = match ps_checkout_acquire(mut st, np) { .Ok(s) => move s, .Err(e) => return e }
     let scratch = state_heap_alloc(mut st, PS_SCRATCH_BYTES, true)
@@ -513,7 +513,7 @@ pub fn rtl_set_property_set_class_id(
     mut st: NtdllBState,
     np: u64,
     pclsid: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if ps_span(pclsid, 16u64, false).is_err() { return STATUS_INVALID_PARAMETER }
     let new_clsid = ps_read_guid_va(pclsid)
     let ps = match ps_checkout_acquire(mut st, np) { .Ok(s) => move s, .Err(e) => return e }
@@ -562,7 +562,7 @@ priv enum PsParsedSpec {
     Name(Vec<u16>)
 }
 
-priv fn ps_read_specs(cprop: u32, aprs: u64) -> Result<Vec<PsParsedSpec>, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+priv fn ps_read_specs(cprop: u32, aprs: u64) -> Result<Vec<PsParsedSpec>, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let n = cprop.to_u64()
     let bytes = match ps_product(n, 16u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
     if ps_span(aprs, bytes, false).is_err() { return .Err(STATUS_INVALID_PARAMETER) }
@@ -592,7 +592,7 @@ pub fn rtl_set_properties(
     apid: u64,
     ppip: u64,
     avar: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if ppip != 0u64 {
         if ps_span(ppip, 8u64, true).is_err() { return STATUS_INVALID_PARAMETER }
         wr_u64_raw(ppip, 0u64)
@@ -802,7 +802,7 @@ pub fn rtl_query_properties(
     ppip: u64,
     avar: u64,
     pcprop_found: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if ps_span(pcprop_found, 4u64, true).is_err() { return STATUS_INVALID_PARAMETER }
     wr_u32_raw(pcprop_found, 0u32)
     if ppip != 0u64 {
@@ -953,7 +953,7 @@ pub fn rtl_query_properties(
     for j in 0u64..n {
         let dst = avar + j * 24u64
         match materialized[j] {
-            .Some(b) => port_guest_mem.GuestMemSys.write_from(dst, b, 24u64)
+            .Some(b) => wr_from_raw(dst, b, 24u64)
             .None => {
                 wr_u64_raw(dst, 0u64)
                 wr_u64_raw(dst + 8u64, 0u64)
@@ -978,7 +978,7 @@ pub fn rtl_enumerate_properties(
     pcprop: u64,
     aprs: u64,
     asps: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if (flags & not32(PS_ENUMPROP_NONAMES)) != 0u32 { return STATUS_INVALID_PARAMETER }
     if ps_span(pkey, 4u64, true).is_err() || ps_span(pcprop, 4u64, true).is_err() {
         return STATUS_INVALID_PARAMETER
@@ -1109,7 +1109,7 @@ pub fn rtl_query_property_names(
     cprop: u32,
     apid: u64,
     aposz: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let ps = match ps_checkout_acquire(mut st, np) { .Ok(s) => move s, .Err(e) => return e }
     let n = cprop.to_u64()
     if n == 0u64 {
@@ -1170,7 +1170,7 @@ pub fn rtl_set_property_names(
     cprop: u32,
     apid: u64,
     aposz: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let ps = match ps_checkout_acquire(mut st, np) { .Ok(s) => move s, .Err(e) => return e }
     if !ps.writeable {
         ps_checkout_abort(mut st, np)

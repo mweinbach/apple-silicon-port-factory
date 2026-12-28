@@ -21,7 +21,7 @@ priv const OID_AKI_V2_BYTES: [u8; 3] = [0x55u8, 0x1Du8, 35u8]
 priv fn issuer_read_blob(
     record: u64,
     offset: u64,
-) -> Vec<u8> needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     let cb = g_read_u32(record, offset)?.to_u64()
     let pb = g_read_u64(record, offset + 8u64)?
     g_read_bytes(pb, cb, ISSUER_MAX_NAME)?
@@ -38,7 +38,7 @@ priv fn issuer_sequence_bounds(buf: [u8]) -> (u64, u64) fails { WtErr } {
 /// Self-issuer metadata test on `CERT_INFO` (not a signature check).
 priv fn issuer_is_self_issuer(
     info: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+) -> bool needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     let issuer = issuer_read_blob(info, 0x30u64)?
     let subject = issuer_read_blob(info, 0x50u64)?
     if issuer.is_empty() || !slice_eq(issuer.view_of(), subject.view_of()) {
@@ -149,7 +149,7 @@ priv fn issuer_is_self_issuer(
 
 priv fn op_wt_helper_cert_is_self_signed(
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let encoding = low_u32(a.rcx)
     if (encoding & 0xFFFFu32) != X509_ASN_ENCODING {
         return fail_bool(ERROR_INVALID_PARAMETER)
@@ -162,7 +162,7 @@ priv fn op_wt_helper_cert_is_self_signed(
 
 priv fn op_trust_is_certificate_self_signed(
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let ctx = a.rcx
     let res = try {
         let der = prov_cert_der(ctx)?
@@ -208,7 +208,7 @@ priv fn issuer_direct_match(
     issuer: [u8],
     purpose: [u8],
     key_spec: u32,
-) -> Option<IssuerMatch> needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+) -> Option<IssuerMatch> needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     let der = prov_cert_der(ctx)?
     let .Some((elem, _)) = parse_der_item(der.view_of()) else {
         fail wt_err(ERROR_INVALID_PARAMETER)
@@ -313,7 +313,7 @@ priv fn issuer_pack_matches(matches: [IssuerMatch], base: u64) -> Vec<u8> fails 
 priv fn op_find_certs_by_issuer(
     mut state: WintrustExtState,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let chains = a.rcx
     let bytes_va = a.rdx
     let count_va = a.r8
@@ -627,7 +627,7 @@ priv fn lookup_search_issuer(
     stores: u64,
     count: u64,
     time_ft: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     let der = prov_cert_der(subject)?
     let child = lookup_parse_identity(der.view_of())?
     if time_ft < child.not_before || time_ft > child.not_after {
@@ -663,7 +663,7 @@ priv fn lookup_search_issuer(
 
 priv fn op_wt_helper_cert_find_issuer_certificate(
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let ctx = a.rcx
     let count = low_u32(a.rdx).to_u64()
     let stores = a.r8

@@ -20,14 +20,14 @@ priv const PP_NORMALIZED: u32 = 1u32
 priv const PP_DIRECTORY_BYTES: u16 = 520u16
 priv const PP_STRINGS: [u64; 8] = [0x38u64, 0x50u64, 0x60u64, 0x70u64, 0xB0u64, 0xC0u64, 0xD0u64, 0xE0u64]
 
-priv fn fast_peb_lock_va() -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn fast_peb_lock_va() -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let peb = current_peb_va()
     if peb == 0u64 { return 0u64 }
     let .Some(addr) = checked_add64(peb, win32_abi_core.PEB_FAST_PEB_LOCK) else { return 0u64 }
     rd_u64_raw(addr)
 }
 
-priv fn ensure_peb_lock_initialized(mut st: NtdllCState) needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+priv fn ensure_peb_lock_initialized(mut st: NtdllCState) needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if st.peb_lock_checked { return }
     st.peb_lock_checked = true
     let lock = fast_peb_lock_va()
@@ -47,14 +47,14 @@ priv fn ensure_peb_lock_initialized(mut st: NtdllCState) needs { port_guest_mem.
     }
 }
 
-pub fn rtl_acquire_peb_lock() needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+pub fn rtl_acquire_peb_lock() needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let lock = fast_peb_lock_va()
     if lock != 0u64 {
         NtdllCHost.enter_cs(lock)
     }
 }
 
-pub fn rtl_release_peb_lock() needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+pub fn rtl_release_peb_lock() needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let lock = fast_peb_lock_va()
     if lock == 0u64 { return }
     let tid = current_tid()
@@ -67,7 +67,7 @@ pub fn rtl_release_peb_lock() needs { port_guest_mem.GuestMemSys, NtdllCHost } {
     }
 }
 
-priv fn pp_console_flags() -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+priv fn pp_console_flags() -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     rtl_acquire_peb_lock()
     let peb = current_peb_va()
     let res: Result<u32, u32> = if peb == 0u64 {
@@ -86,7 +86,7 @@ priv fn pp_console_flags() -> Result<u32, u32> needs { port_guest_mem.GuestMemSy
     res
 }
 
-priv fn pp_rebase(params_va: u64, normalized: bool) -> u64 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+priv fn pp_rebase(params_va: u64, normalized: bool) -> u64 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let prefix = 0xF0u64
     if params_va == 0u64 || !probe_read(params_va, prefix) { return 0u64 }
     let old = rd_u32_raw(params_va + PP_FLAGS)
@@ -109,11 +109,11 @@ priv fn pp_rebase(params_va: u64, normalized: bool) -> u64 needs { port_guest_me
     params_va
 }
 
-pub fn rtl_normalize_process_params(params_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+pub fn rtl_normalize_process_params(params_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     pp_rebase(params_va, true)
 }
 
-pub fn rtl_denormalize_process_params(params_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+pub fn rtl_denormalize_process_params(params_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     pp_rebase(params_va, false)
 }
 
@@ -123,7 +123,7 @@ priv struct PpSource {
     maximum: u16
 }
 
-priv fn pp_load_source(desc_va: u64, fallback_max: u16, fallback_data: Vec<u8>, fallback_len: u16) -> Result<PpSource, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+priv fn pp_load_source(desc_va: u64, fallback_max: u16, fallback_data: Vec<u8>, fallback_len: u16) -> Result<PpSource, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if desc_va == 0u64 {
         return .Ok(PpSource { data: fallback_data.clone(), length: fallback_len, maximum: fallback_max })
     }
@@ -141,7 +141,7 @@ priv fn pp_source_space(src: PpSource) -> u64 {
     align_up64(src.maximum.to_u64(), 8u64) ?? 0u64
 }
 
-priv fn pp_env_bytes(env_va: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+priv fn pp_env_bytes(env_va: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let units: u64 = 0u64
     let after_nul = true
     while units < DEFAULT_MAX_STR_LEN {
@@ -180,7 +180,7 @@ priv fn pp_create(
     shell: u64,
     runtime: u64,
     flags: u32,
-) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if image == 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
     if (flags & (PP_NORMALIZED ^ 0xFFFF_FFFFu32)) != 0u32 { return .Err(STATUS_NOT_SUPPORTED) }
     let dir_src = if directory == 0u64 {
@@ -305,7 +305,7 @@ pub fn rtl_create_process_parameters_ex(
     shell: u64,
     runtime: u64,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if result_va == 0u64 { return STATUS_INVALID_PARAMETER }
     if !probe_write(result_va, 8u64) { return STATUS_ACCESS_VIOLATION }
     match pp_create(mut st, directory, dll, image, command, environment, title, desktop, shell, runtime, flags) {
@@ -334,7 +334,7 @@ pub fn rtl_create_process_parameters(
     desktop: u64,
     shell: u64,
     runtime: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     rtl_create_process_parameters_ex(
         mut st, result_va, image, dll, directory, command, environment,
         title, desktop, shell, runtime, 0u32,

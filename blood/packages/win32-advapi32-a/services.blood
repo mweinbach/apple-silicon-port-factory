@@ -237,7 +237,7 @@ pub fn is_service_live(scm: ScmState, idx: u64) -> bool {
     }
 }
 
-pub fn wr_service_status(addr: u64, st: ServiceStatus) -> bool needs { port_guest_mem.GuestMemSys } {
+pub fn wr_service_status(addr: u64, st: ServiceStatus) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !span_ok(addr, 28u64) { return false }
     let _ = wr_u32(addr, st.service_type)
     let _ = wr_u32(addr + 4u64, st.current_state)
@@ -249,7 +249,7 @@ pub fn wr_service_status(addr: u64, st: ServiceStatus) -> bool needs { port_gues
     true
 }
 
-pub fn wr_service_status_process(addr: u64, st: ServiceStatus, pid: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+pub fn wr_service_status_process(addr: u64, st: ServiceStatus, pid: u32) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !span_ok(addr, 36u64) { return false }
     let _ = wr_service_status(addr, st)
     let _ = wr_u32(addr + 28u64, if st.current_state == SERVICE_STOPPED { 0u32 } else { pid })
@@ -257,20 +257,20 @@ pub fn wr_service_status_process(addr: u64, st: ServiceStatus, pid: u32) -> bool
     true
 }
 
-pub fn rd_service_status(addr: u64) -> Option<ServiceStatus> needs { port_guest_mem.GuestMemSys } {
+pub fn rd_service_status(addr: u64) -> Option<ServiceStatus> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !span_ok(addr, 28u64) { return .None }
     .Some(ServiceStatus {
-        service_type: port_guest_mem.GuestMemSys.rd_u32(addr)
-        current_state: port_guest_mem.GuestMemSys.rd_u32(addr + 4u64)
-        controls_accepted: port_guest_mem.GuestMemSys.rd_u32(addr + 8u64)
-        win32_exit_code: port_guest_mem.GuestMemSys.rd_u32(addr + 12u64)
-        service_specific_exit_code: port_guest_mem.GuestMemSys.rd_u32(addr + 16u64)
-        check_point: port_guest_mem.GuestMemSys.rd_u32(addr + 20u64)
-        wait_hint: port_guest_mem.GuestMemSys.rd_u32(addr + 24u64)
+        service_type: (win32_rt_base.rd_u32_io(addr) ?? 0u32)
+        current_state: (win32_rt_base.rd_u32_io(addr + 4u64) ?? 0u32)
+        controls_accepted: (win32_rt_base.rd_u32_io(addr + 8u64) ?? 0u32)
+        win32_exit_code: (win32_rt_base.rd_u32_io(addr + 12u64) ?? 0u32)
+        service_specific_exit_code: (win32_rt_base.rd_u32_io(addr + 16u64) ?? 0u32)
+        check_point: (win32_rt_base.rd_u32_io(addr + 20u64) ?? 0u32)
+        wait_hint: (win32_rt_base.rd_u32_io(addr + 24u64) ?? 0u32)
     })
 }
 
-pub fn read_svc_dependencies(addr: u64, wide: bool) -> Result<Vec<str>, u32> needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+pub fn read_svc_dependencies(addr: u64, wide: bool) -> Result<Vec<str>, u32> needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     let list: Vec<str> = Vec.new()
     if addr == 0u64 { return .Ok(move list) }
     let stride: u64 = if wide { 2u64 } else { 1u64 }
@@ -281,9 +281,9 @@ pub fn read_svc_dependencies(addr: u64, wide: bool) -> Result<Vec<str>, u32> nee
         let .Some(cur) = checked_add64(addr, off) else { return .Err(ERR_INVALID_ADDRESS) }
         if !guest_accessible(cur, stride, false) { return .Err(ERR_INVALID_ADDRESS) }
         let v: u16 = if wide {
-            port_guest_mem.GuestMemSys.rd_u16(cur)
+            (win32_rt_base.rd_u16_io(cur) ?? 0u16)
         } else {
-            port_guest_mem.GuestMemSys.rd_u8(cur).to_u16()
+            (win32_rt_base.rd_u8_io(cur) ?? 0u8).to_u16()
         }
         if v != 0u16 {
             if wide { raw_units.push(v) } else { raw_bytes.push(v.to_u8()) }
@@ -417,7 +417,7 @@ pub fn scm_deliver_pending_notifies(
     idx: u64,
     status: ServiceStatus,
     trigger: u32,
-) needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     let pid = Advapi32AHost.process_id()
     let n = state.scm.entries[idx].notify_subs.len()
     let gen = state.scm.entries[idx].notify_gen
@@ -473,7 +473,7 @@ pub fn scm_update_status(
     mut state: Advapi32AState,
     idx: u64,
     status: ServiceStatus,
-) needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     let old_state = state.scm.entries[idx].status.current_state
     state.scm.entries[idx].status = status
     if status.current_state == SERVICE_STOPPED {
@@ -504,7 +504,7 @@ pub fn svc_open_sc_manager(
     machine_va: u64,
     desired_access: u32,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     if state.destroyed { return fail_null(ERR_INVALID_HANDLE) }
     if machine_va != 0u64 {
         let m = read_opt_str(machine_va, wide, 512u64) ?? ""
@@ -531,7 +531,7 @@ pub fn svc_create_service(
     group_va: u64,
     deps_va: u64,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     if state.destroyed || !state.scm.managers.contains(scm_h) {
         return fail_null(ERR_INVALID_HANDLE)
     }
@@ -579,7 +579,7 @@ pub fn svc_open_service(
     name_va: u64,
     desired_access: u32,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if state.destroyed || !state.scm.managers.contains(scm_h) {
         return fail_null(ERR_INVALID_HANDLE)
     }
@@ -627,7 +627,7 @@ pub fn svc_close_service_handle(mut state: Advapi32AState, h: u64) -> u64 needs 
 }
 
 /// `DeleteService`.
-pub fn svc_delete_service(mut state: Advapi32AState, h: u64) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+pub fn svc_delete_service(mut state: Advapi32AState, h: u64) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     if state.destroyed { return fail_bool(ERR_INVALID_HANDLE) }
     let .Some(obj) = state.scm.svc_handles.lookup(h) else {
         return fail_bool(ERR_INVALID_HANDLE)
@@ -657,7 +657,7 @@ priv fn svc_register_ctrl_handler(
     context: u64,
     is_ex: bool,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     if state.destroyed || proc_va == 0u64 { return fail_null(ERR_INVALID_PARAMETER) }
     let .Some(name) = read_opt_str(name_va, wide, 512u64) else {
         return fail_null(ERR_INVALID_PARAMETER)
@@ -683,7 +683,7 @@ pub fn svc_complete_shared(
     mut state: Advapi32AState,
     idx: u64,
     error: u32,
-) needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     if idx < state.scm.entries.len() {
         let cur = state.scm.entries[idx].status
         if cur.current_state != SERVICE_STOPPED {
@@ -708,7 +708,7 @@ pub fn svc_set_service_status(
     mut state: Advapi32AState,
     status_h: u64,
     status_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     if state.destroyed { return fail_bool(ERR_INVALID_HANDLE) }
     let .Some(st) = rd_service_status(status_va) else {
         return fail_bool(ERR_INVALID_PARAMETER)
@@ -726,7 +726,7 @@ pub fn svc_query_service_status(
     state: Advapi32AState,
     h: u64,
     out_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !span_ok(out_va, 28u64) { return fail_bool(ERR_INVALID_PARAMETER) }
     let .Some(obj) = state.scm.svc_handles.lookup(h) else {
         return fail_bool(ERR_INVALID_HANDLE)
@@ -743,7 +743,7 @@ pub fn svc_query_service_status_ex(
     buf_va: u64,
     buf_size: u32,
     needed_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     if needed_va == 0u64 || info_level != 0u32 || !span_ok(needed_va, 4u64) {
         return fail_bool(ERR_INVALID_PARAMETER)
     }
@@ -802,7 +802,7 @@ pub fn svc_control_service(
     h: u64,
     control: u32,
     out_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     if !guest_accessible(out_va, 28u64, true) { return fail_bool(ERR_INVALID_PARAMETER) }
     let .Some(obj) = state.scm.svc_handles.lookup(h) else {
         return fail_bool(ERR_INVALID_HANDLE)
@@ -897,7 +897,7 @@ pub fn svc_change_service_config(
     password_va: u64,
     display_va: u64,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     let .Some(obj) = state.scm.svc_handles.lookup(h) else { return fail_bool(ERR_INVALID_HANDLE) }
     if (obj.access & (SERVICE_CHANGE_CONFIG | 0x4000_0000u32 | 0x1000_0000u32 | 0x0200_0000u32)) == 0u32 {
         return fail_bool(ERR_ACCESS_DENIED)
@@ -1005,7 +1005,7 @@ pub fn svc_change_service_config2(
     level: u32,
     info_va: u64,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     let .Some(obj) = state.scm.svc_handles.lookup(h) else { return fail_bool(ERR_INVALID_HANDLE) }
     if (obj.access & (SERVICE_CHANGE_CONFIG | 0x4000_0000u32 | 0x1000_0000u32 | 0x0200_0000u32)) == 0u32 {
         return fail_bool(ERR_ACCESS_DENIED)
@@ -1052,6 +1052,17 @@ pub fn svc_change_service_config2_w(
     level: u32,
     info_va: u64,
 ) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        svc_change_service_config2_w_io(mut state, h, level, info_va)
+    }
+}
+
+pub fn svc_change_service_config2_w_io(
+    mut state: Advapi32AState,
+    h: u64,
+    level: u32,
+    info_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     svc_change_service_config2(mut state, h, level, info_va, true)
 }
 
@@ -1062,7 +1073,7 @@ pub fn svc_start_service(
     argc: u32,
     argv_va: u64,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     let .Some(obj) = state.scm.svc_handles.lookup(h) else { return fail_bool(ERR_INVALID_HANDLE) }
     if (obj.access & (SERVICE_START | 0x2000_0000u32 | 0x1000_0000u32 | 0x0200_0000u32)) == 0u32 {
         return fail_bool(ERR_ACCESS_DENIED)
@@ -1129,7 +1140,7 @@ pub fn svc_start_ctrl_dispatcher(
     mut state: Advapi32AState,
     table_va: u64,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     if table_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
     let names: Vec<str> = Vec.new()
     let procs: Vec<u64> = Vec.new()

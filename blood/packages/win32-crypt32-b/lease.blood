@@ -46,7 +46,7 @@ priv fn crypt_set_async_param_unlocked(
     id_va: u64,
     value: u64,
     free_fn: u64,
-) -> Crypt32BUnlockedResult needs { port_guest_mem.GuestMemSys, Crypt32BHost, Crypt32BStateLease } {
+) -> Crypt32BUnlockedResult needs { port_guest_mem.GuestMemSys, Crypt32BHost, Crypt32BStateLease, win32_rt_base.GuestIo } {
     let .Some(st) = Crypt32BStateLease.take() else { return .StateUnavailable }
     let prep = crypt_set_async_param_prepare(mut st, handle, id_va, value, free_fn)
     Crypt32BStateLease.put(move st)
@@ -76,11 +76,11 @@ priv fn crypt_close_async_handle_unlocked(
 }
 
 /// Dispatch async-param cleanup exports in `win32_crypt32_b` without holding
-/// `SLOT_CRYPT32_B` state across guest cleanup callbacks.
-pub fn try_dispatch_unlocked(
+/// `SLOT_CRYPT32_B` state across guest cleanup callbacks, using active `GuestIo`.
+pub fn try_dispatch_unlocked_io(
     va: u64,
     a: Win64Args,
-) -> Crypt32BUnlockedResult needs { port_guest_mem.GuestMemSys, Crypt32BHost, Crypt32BStateLease } {
+) -> Crypt32BUnlockedResult needs { port_guest_mem.GuestMemSys, Crypt32BHost, Crypt32BStateLease, win32_rt_base.GuestIo } {
     let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else {
         return .Fallback
     }
@@ -88,5 +88,16 @@ pub fn try_dispatch_unlocked(
         52u32 => crypt_close_async_handle_unlocked(a.rcx)
         63u32 => crypt_set_async_param_unlocked(a.rcx, a.rdx, a.r8, a.r9)
         _ => .Fallback
+    }
+}
+
+/// Dispatch async-param cleanup exports in `win32_crypt32_b` without holding
+/// `SLOT_CRYPT32_B` state across guest cleanup callbacks (`GuestIo.Direct`).
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> Crypt32BUnlockedResult needs { port_guest_mem.GuestMemSys, Crypt32BHost, Crypt32BStateLease } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
     }
 }

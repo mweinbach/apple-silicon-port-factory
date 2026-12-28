@@ -173,7 +173,7 @@ priv fn dispatch_0_40(
     mut state: Crypt32BState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     match id {
         0u32 => .Some(bool_to_rax(cert_add_list_context_to_store(mut state, false, a.rcx, a.rdx, low_u32(a.r8), a.r9)))
         1u32 => .Some(bool_to_rax(cert_add_list_context_to_store(mut state, true, a.rcx, a.rdx, low_u32(a.r8), a.r9)))
@@ -279,7 +279,7 @@ priv fn dispatch_41_80(
     mut state: Crypt32BState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     match id {
         41u32 => .Some(bool_to_rax(cert_serialize_store_element(state, 2u32, a.rcx, a.r8, a.r9)))
         42u32 => .Some(bool_to_rax(cert_serialize_store_element(state, 3u32, a.rcx, a.r8, a.r9)))
@@ -372,16 +372,42 @@ priv fn dispatch_41_80(
     }
 }
 
-/// Dispatch an export slot `id` (`0..EXPORT_COUNT`) using `Crypt32BHost`.
+/// Dispatch an export slot `id` (`0..EXPORT_COUNT`) using `Crypt32BHost` and `win32_rt_base.GuestIo`.
+pub fn dispatch_by_id_with_host_io(
+    mut state: Crypt32BState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
+    if state.destroyed { return .None }
+    if id <= 40u32 { return dispatch_0_40(mut state, id, a) }
+    if id.to_u64() < EXPORT_COUNT { return dispatch_41_80(mut state, id, a) }
+    .None
+}
+
+/// Dispatch an export slot `id` (`0..EXPORT_COUNT`) using `Crypt32BHost` and `GuestIo.Direct`.
 pub fn dispatch_by_id_with_host(
     mut state: Crypt32BState,
     id: u32,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
-    if state.destroyed { return .None }
-    if id <= 40u32 { return dispatch_0_40(mut state, id, a) }
-    if id.to_u64() < EXPORT_COUNT { return dispatch_41_80(mut state, id, a) }
-    .None
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut state, id, a)
+    }
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` using `Crypt32BHost` and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_at_with_host_io(
+    mut state: Crypt32BState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
+    if internal_op_from_va(va) is .Some(op) {
+        return dispatch_internal_w25_c2(mut state, op, a)
+    }
+    let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
+    dispatch_by_id_with_host_io(mut state, id, a)
 }
 
 /// Dispatch a synthetic VA relative to `(base, stride)` using `Crypt32BHost`.
@@ -392,11 +418,18 @@ pub fn dispatch_va_at_with_host(
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
-    if internal_op_from_va(va) is .Some(op) {
-        return dispatch_internal_w25_c2(mut state, op, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut state, base, stride, va, a)
     }
-    let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
-    dispatch_by_id_with_host(mut state, id, a)
+}
+
+/// Dispatch a default-band synthetic VA using `Crypt32BHost` and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_with_host_io(
+    mut state: Crypt32BState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
+    dispatch_va_at_with_host_io(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
 }
 
 /// Dispatch a default-band synthetic VA using `Crypt32BHost`.
@@ -405,7 +438,9 @@ pub fn dispatch_va_with_host(
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
-    dispatch_va_at_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut state, va, a)
+    }
 }
 
 /// Dispatch a synthetic VA relative to `(base, stride)` using `Crypt32BHost.Unavailable`.

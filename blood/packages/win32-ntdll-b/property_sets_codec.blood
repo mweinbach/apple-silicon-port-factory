@@ -107,7 +107,7 @@ pub fn ps_is_valid_user_pid(pid: u32) -> bool {
     pid >= PS_PID_FIRST_USABLE && pid < PS_PID_MIN_READONLY
 }
 
-pub fn ps_span(ptr: u64, len: u64, write: bool) -> Result<(), i32> needs { NtdllBHost } {
+pub fn ps_span(ptr: u64, len: u64, write: bool) -> Result<(), i32> needs { NtdllBHost, win32_rt_base.GuestIo } {
     if len != 0u64 {
         if ptr == 0u64 || len > PS_MAX_LEN || checked_add64(ptr, len).is_none() || !guest_accessible(ptr, len, write) {
             return .Err(STATUS_INVALID_PARAMETER)
@@ -136,7 +136,7 @@ pub fn ps_validate_fn(target: u64) -> Result<u64, i32> needs { NtdllBHost } {
     .Err(STATUS_INVALID_PARAMETER)
 }
 
-pub fn ps_vtable_method(object: u64, slot: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+pub fn ps_vtable_method(object: u64, slot: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if ps_span(object, 8u64, false).is_err() { return .Err(STATUS_INVALID_PARAMETER) }
     let vtable = rd_u64_raw(object)
     let .Some(n) = checked_add64(slot, 1u64) else { return .Err(STATUS_INVALID_PARAMETER) }
@@ -164,16 +164,16 @@ pub fn ps_pad4(mut out: Vec<u8>) -> Result<(), i32> {
     .Ok(())
 }
 
-pub fn ps_read_guid_va(va: u64) -> Guid16 needs { port_guest_mem.GuestMemSys } {
+pub fn ps_read_guid_va(va: u64) -> Guid16 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     Guid16 { lo: rd_u64_raw(va), hi: rd_u64_raw(va + 8u64) }
 }
 
-pub fn ps_write_guid_va(va: u64, g: Guid16) needs { port_guest_mem.GuestMemSys } {
+pub fn ps_write_guid_va(va: u64, g: Guid16) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     wr_u64_raw(va, g.lo)
     wr_u64_raw(va + 8u64, g.hi)
 }
 
-pub fn ps_read_terminated_bytes(addr: u64, unit_size: u64, max_units: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+pub fn ps_read_terminated_bytes(addr: u64, unit_size: u64, max_units: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if addr == 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
     let out: Vec<u8> = []
     for i in 0u64..=max_units {
@@ -199,7 +199,7 @@ pub fn ps_read_terminated_bytes(addr: u64, unit_size: u64, max_units: u64) -> Re
 // CMappedStream guest vtable bridge (scratch-backed, zero host stack pointers)
 // ---------------------------------------------------------------------------
 
-pub fn ps_stream_preflight(ms: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+pub fn ps_stream_preflight(ms: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let slots: [u64; 14] = [
         PS_SLOT_OPEN, PS_SLOT_CLOSE, PS_SLOT_REOPEN, PS_SLOT_MAP, PS_SLOT_UNMAP,
         PS_SLOT_FLUSH, PS_SLOT_GET_SIZE, PS_SLOT_SET_SIZE, PS_SLOT_LOCK, PS_SLOT_UNLOCK,
@@ -213,7 +213,7 @@ pub fn ps_stream_preflight(ms: u64) -> Result<(), i32> needs { port_guest_mem.Gu
     .Ok(())
 }
 
-pub fn ps_stream_open(ms: u64, scratch: u64, np: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+pub fn ps_stream_open(ms: u64, scratch: u64, np: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let f = match ps_vtable_method(ms, PS_SLOT_OPEN) { .Ok(v) => v, .Err(e) => return .Err(e) }
     let hr_va = scratch + PS_SCRATCH_HR
     wr_u32_raw(hr_va, 0u32)
@@ -222,7 +222,7 @@ pub fn ps_stream_open(ms: u64, scratch: u64, np: u64) -> Result<(), i32> needs {
     if hr < 0i32 { .Err(hr) } else { .Ok(()) }
 }
 
-pub fn ps_stream_close(ms: u64, scratch: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+pub fn ps_stream_close(ms: u64, scratch: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let f = match ps_vtable_method(ms, PS_SLOT_CLOSE) { .Ok(v) => v, .Err(e) => return .Err(e) }
     let hr_va = scratch + PS_SCRATCH_HR
     wr_u32_raw(hr_va, 0u32)
@@ -231,7 +231,7 @@ pub fn ps_stream_close(ms: u64, scratch: u64) -> Result<(), i32> needs { port_gu
     if hr < 0i32 { .Err(hr) } else { .Ok(()) }
 }
 
-pub fn ps_stream_reopen(ms: u64, scratch: u64, pv: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+pub fn ps_stream_reopen(ms: u64, scratch: u64, pv: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let f = match ps_vtable_method(ms, PS_SLOT_REOPEN) { .Ok(v) => v, .Err(e) => return .Err(e) }
     let pv_va = scratch + PS_SCRATCH_PV
     let hr_va = scratch + PS_SCRATCH_HR
@@ -243,7 +243,7 @@ pub fn ps_stream_reopen(ms: u64, scratch: u64, pv: u64) -> Result<u64, i32> need
     if hr < 0i32 { .Err(hr) } else { .Ok(new_pv) }
 }
 
-pub fn ps_stream_map(ms: u64, scratch: u64, create: bool, pv: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+pub fn ps_stream_map(ms: u64, scratch: u64, create: bool, pv: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let f = match ps_vtable_method(ms, PS_SLOT_MAP) { .Ok(v) => v, .Err(e) => return .Err(e) }
     let pv_va = scratch + PS_SCRATCH_PV
     wr_u64_raw(pv_va, pv)
@@ -251,7 +251,7 @@ pub fn ps_stream_map(ms: u64, scratch: u64, create: bool, pv: u64) -> Result<u64
     .Ok(rd_u64_raw(pv_va))
 }
 
-pub fn ps_stream_unmap(ms: u64, scratch: u64, flush: bool, pv: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+pub fn ps_stream_unmap(ms: u64, scratch: u64, flush: bool, pv: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let f = match ps_vtable_method(ms, PS_SLOT_UNMAP) { .Ok(v) => v, .Err(e) => return .Err(e) }
     let pv_va = scratch + PS_SCRATCH_PV
     wr_u64_raw(pv_va, pv)
@@ -259,7 +259,7 @@ pub fn ps_stream_unmap(ms: u64, scratch: u64, flush: bool, pv: u64) -> Result<u6
     .Ok(rd_u64_raw(pv_va))
 }
 
-pub fn ps_stream_flush(ms: u64, scratch: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+pub fn ps_stream_flush(ms: u64, scratch: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let f = match ps_vtable_method(ms, PS_SLOT_FLUSH) { .Ok(v) => v, .Err(e) => return .Err(e) }
     let hr_va = scratch + PS_SCRATCH_HR
     wr_u32_raw(hr_va, 0u32)
@@ -268,7 +268,7 @@ pub fn ps_stream_flush(ms: u64, scratch: u64) -> Result<(), i32> needs { port_gu
     if hr < 0i32 { .Err(hr) } else { .Ok(()) }
 }
 
-pub fn ps_stream_get_size(ms: u64, scratch: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+pub fn ps_stream_get_size(ms: u64, scratch: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let f = match ps_vtable_method(ms, PS_SLOT_GET_SIZE) { .Ok(v) => v, .Err(e) => return .Err(e) }
     let hr_va = scratch + PS_SCRATCH_HR
     wr_u32_raw(hr_va, 0u32)
@@ -277,7 +277,7 @@ pub fn ps_stream_get_size(ms: u64, scratch: u64) -> Result<u64, i32> needs { por
     if hr < 0i32 { .Err(hr) } else { .Ok(size.to_u64()) }
 }
 
-pub fn ps_stream_set_size(ms: u64, scratch: u64, cb: u32, persistent: bool, pv: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+pub fn ps_stream_set_size(ms: u64, scratch: u64, cb: u32, persistent: bool, pv: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let f = match ps_vtable_method(ms, PS_SLOT_SET_SIZE) { .Ok(v) => v, .Err(e) => return .Err(e) }
     let pv_va = scratch + PS_SCRATCH_PV
     let hr_va = scratch + PS_SCRATCH_HR
@@ -291,20 +291,20 @@ pub fn ps_stream_set_size(ms: u64, scratch: u64, cb: u32, persistent: bool, pv: 
     if hr < 0i32 { .Err(hr) } else { .Ok(new_pv) }
 }
 
-pub fn ps_stream_lock(ms: u64, exclusive: bool) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+pub fn ps_stream_lock(ms: u64, exclusive: bool) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let f = match ps_vtable_method(ms, PS_SLOT_LOCK) { .Ok(v) => v, .Err(e) => return .Err(e) }
     let st = low_u32(NtdllBHost.call_guest8(f, ms, if exclusive { 1u64 } else { 0u64 }, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)).cast_signed()
     if st < 0i32 { .Err(st) } else { .Ok(()) }
 }
 
-pub fn ps_stream_unlock(ms: u64) needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+pub fn ps_stream_unlock(ms: u64) needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if ps_vtable_method(ms, PS_SLOT_UNLOCK) is .Ok(f) {
         let _ = NtdllBHost.call_guest8(f, ms, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
     }
 }
 
 /// Returns `(mtime, ctime, atime)` packed as 3 raw 64-bit `FILETIME` values.
-pub fn ps_stream_query_timestamps(ms: u64, scratch: u64, non_simple: bool) -> Result<(u64, u64, u64), i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+pub fn ps_stream_query_timestamps(ms: u64, scratch: u64, non_simple: bool) -> Result<(u64, u64, u64), i32> needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let f = match ps_vtable_method(ms, PS_SLOT_QUERY_TIMESTAMPS) { .Ok(v) => v, .Err(e) => return .Err(e) }
     let stat_va = scratch + PS_SCRATCH_STAT
     for i in 0u64..8u64 {
@@ -314,23 +314,23 @@ pub fn ps_stream_query_timestamps(ms: u64, scratch: u64, non_simple: bool) -> Re
     .Ok((rd_u64_raw(stat_va + 36u64), rd_u64_raw(stat_va + 44u64), rd_u64_raw(stat_va + 52u64)))
 }
 
-pub fn ps_stream_is_writeable(ms: u64) -> Result<bool, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+pub fn ps_stream_is_writeable(ms: u64) -> Result<bool, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let f = match ps_vtable_method(ms, PS_SLOT_IS_WRITEABLE) { .Ok(v) => v, .Err(e) => return .Err(e) }
     .Ok(low_u8(NtdllBHost.call_guest8(f, ms, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)) != 0u8)
 }
 
-pub fn ps_stream_is_modified(ms: u64) -> Result<bool, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+pub fn ps_stream_is_modified(ms: u64) -> Result<bool, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let f = match ps_vtable_method(ms, PS_SLOT_IS_MODIFIED) { .Ok(v) => v, .Err(e) => return .Err(e) }
     .Ok(low_u8(NtdllBHost.call_guest8(f, ms, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)) != 0u8)
 }
 
-pub fn ps_stream_set_modified(ms: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+pub fn ps_stream_set_modified(ms: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let f = match ps_vtable_method(ms, PS_SLOT_SET_MODIFIED) { .Ok(v) => v, .Err(e) => return .Err(e) }
     let _ = NtdllBHost.call_guest8(f, ms, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
     .Ok(())
 }
 
-pub fn ps_stream_write_bytes(ms: u64, scratch: u64, pv: u64, bytes: [u8]) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+pub fn ps_stream_write_bytes(ms: u64, scratch: u64, pv: u64, bytes: [u8]) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if bytes.len() > PS_CBMAXPROPSETSTREAM {
         return .Err(STATUS_BUFFER_OVERFLOW)
     }
@@ -348,7 +348,7 @@ pub fn ps_stream_write_bytes(ms: u64, scratch: u64, pv: u64, bytes: [u8]) -> Res
         if ps_span(cur, bytes.len(), true).is_err() {
             return .Err(STATUS_INVALID_PARAMETER)
         }
-        port_guest_mem.GuestMemSys.write_from(cur, bytes, bytes.len())
+        wr_from_raw(cur, bytes, bytes.len())
     }
     if ps_stream_set_modified(ms) is .Err(e) {
         return .Err(e)
@@ -420,7 +420,7 @@ pub fn ps_from_wide(cp: u32, units: [u16]) -> Result<Vec<u8>, i32> needs { Ntdll
     }
 }
 
-pub fn ps_read_prop_name(ptr: u64) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+pub fn ps_read_prop_name(ptr: u64) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
     let raw = match ps_read_terminated_bytes(ptr, 2u64, PS_CCH_MAXPROPNAME) {
         .Ok(b) => move b
@@ -481,7 +481,7 @@ pub fn ps_encode_propvariant(
     value: u64,
     cp: u32,
     depth: u64,
-) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if depth > PS_MAX_DEPTH { return .Err(STATUS_INVALID_PARAMETER) }
     if ps_span(value, 24u64, false).is_err() { return .Err(STATUS_INVALID_PARAMETER) }
     let vt = rd_u16_raw(value)
@@ -524,7 +524,7 @@ pub fn ps_encode_propvariant(
         if len != 0u64 {
             if len > PS_MAX_LEN - out.len() { return .Err(STATUS_BUFFER_OVERFLOW) }
             let buf = make_zero_vec(len)
-            port_guest_mem.GuestMemSys.read_into(data, mut buf, len)
+            rd_into_raw(data, mut buf, len)
             extend_bytes(mut out, buf)
             if ps_pad4(mut out) is .Err(e) { return .Err(e) }
         }
@@ -562,7 +562,7 @@ pub fn ps_encode_propvariant(
             if payload_len != 0u64 {
                 if payload_len > PS_MAX_LEN - out.len() { return .Err(STATUS_BUFFER_OVERFLOW) }
                 let buf = make_zero_vec(payload_len)
-                port_guest_mem.GuestMemSys.read_into(payload_ptr, mut buf, payload_len)
+                rd_into_raw(payload_ptr, mut buf, payload_len)
                 extend_bytes(mut out, buf)
                 if ps_pad4(mut out) is .Err(e) { return .Err(e) }
             }
@@ -599,7 +599,7 @@ pub fn ps_encode_propvariant(
                 if ps_span(ptr, byte_len, false).is_err() { return .Err(STATUS_INVALID_PARAMETER) }
                 let raw = make_zero_vec(byte_len)
                 if byte_len != 0u64 {
-                    port_guest_mem.GuestMemSys.read_into(ptr, mut raw, byte_len)
+                    rd_into_raw(ptr, mut raw, byte_len)
                 }
                 match ps_to_wide(PS_CP_WINUNICODE.to_u32(), raw) { .Ok(u) => move u, .Err(e) => return .Err(e) }
             } else if t == PS_VT_LPSTR {
@@ -631,7 +631,7 @@ pub fn ps_encode_propvariant(
     let total = match ps_product(count, width) { .Ok(v) => v, .Err(e) => return .Err(e) }
     if ps_span(data, total, false).is_err() { return .Err(STATUS_INVALID_PARAMETER) }
     let buf = make_zero_vec(total)
-    port_guest_mem.GuestMemSys.read_into(data, mut buf, total)
+    rd_into_raw(data, mut buf, total)
     if ps_check_fixed_payload(t, buf) is .Err(e) { return .Err(e) }
     if ps_append_bytes(mut out, buf) is .Err(e) { return .Err(e) }
     if ps_pad4(mut out) is .Err(e) { return .Err(e) }
@@ -955,7 +955,7 @@ pub fn ps_batch_reserve_span(mut batch: PsAllocBatch, ptr: u64, len: u64) -> Res
 pub fn ps_batch_alloc_bytes(
     mut batch: PsAllocBatch,
     move data: Vec<u8>,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if data.is_empty() { return .Ok(0u64) }
     let alloc = match ps_vtable_method(batch.allocator, 0u64) { .Ok(f) => f, .Err(e) => return .Err(e) }
     let free_fn = match ps_vtable_method(batch.allocator, 1u64) { .Ok(f) => f, .Err(e) => return .Err(e) }
@@ -971,7 +971,7 @@ pub fn ps_batch_alloc_bytes(
 pub fn ps_batch_alloc_wide(
     mut batch: PsAllocBatch,
     units: [u16],
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let total = match ps_product(units.len() + 1u64, 2u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
     let raw: Vec<u8> = Vec.with_capacity(total)
     for u in units { push_u16_le(mut raw, u) }
@@ -984,7 +984,7 @@ pub fn ps_batch_materialize(
     mut st: NtdllBState,
     mut batch: PsAllocBatch,
     node: PropNode,
-) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let bytes: Vec<u8> = Vec.with_capacity(node.bytes.len())
     extend_bytes(mut bytes, node.bytes)
     for i in 0u64..node.fields.len() {
@@ -1027,7 +1027,7 @@ pub fn ps_batch_materialize(
 
 pub fn ps_batch_validate_and_write(
     batch: PsAllocBatch,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     for i in 0u64..batch.pending.len() {
         match batch.pending[i] {
             .Bytes { ptr, free_fn: _, data } => {
@@ -1042,7 +1042,7 @@ pub fn ps_batch_validate_and_write(
         match batch.pending[i] {
             .Bytes { ptr, free_fn: _, data } => {
                 if !data.is_empty() {
-                    port_guest_mem.GuestMemSys.write_from(ptr, data, data.len())
+                    wr_from_raw(ptr, data, data.len())
                 }
             }
             .Bstr(_) => {}

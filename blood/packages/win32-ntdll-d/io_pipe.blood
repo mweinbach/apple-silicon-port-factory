@@ -60,7 +60,7 @@ priv struct PipeOa {
 
 priv fn pipe_parse_oa(
     attr: u64,
-) -> PipeOa needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> PipeOa needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if attr == 0u64 { fail .Code(STATUS_INVALID_PARAMETER) }
     let raw = checked_read(attr, 48u64)?
     if le_u32(raw.view_of(), 0u64) != 48u32 { fail .Code(STATUS_INVALID_PARAMETER) }
@@ -138,11 +138,11 @@ priv fn nt_create_named_pipe_inner(
     inbound_quota: u32,
     outbound_quota: u32,
     default_timeout: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     if !guest_writable(file_handle, 8u64) || !guest_writable(io_status_block, 16u64) {
         return STATUS_ACCESS_VIOLATION
     }
-    port_guest_mem.GuestMemSys.wr_u64(file_handle, 0u64)
+    let _ = win32_rt_base.wr_u64_io(file_handle, 0u64)
     let oa = match try pipe_parse_oa(object_attributes) {
         .Ok(v) => v
         .Err(NtErr.Code(c)) => return c
@@ -289,7 +289,7 @@ pub fn nt_create_named_pipe_file(
     inbound_quota: u64,
     outbound_quota: u64,
     default_timeout: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     let saved = get_last_error()
     let st = nt_create_named_pipe_inner(
         file_handle, desired_access, object_attributes, io_status_block,
@@ -309,11 +309,11 @@ priv fn nt_create_mailslot_inner(
     create_options: u32,
     max_message_size: u32,
     read_timeout: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     if !guest_writable(file_handle, 8u64) || !guest_writable(io_status_block, 16u64) {
         return STATUS_ACCESS_VIOLATION
     }
-    port_guest_mem.GuestMemSys.wr_u64(file_handle, 0u64)
+    let _ = win32_rt_base.wr_u64_io(file_handle, 0u64)
     let oa = match try pipe_parse_oa(object_attributes) {
         .Ok(v) => v
         .Err(NtErr.Code(c)) => return c
@@ -353,7 +353,7 @@ pub fn nt_create_mailslot_file(
     _mailslot_quota: u32,
     max_message_size: u32,
     read_timeout: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     let saved = get_last_error()
     let st = nt_create_mailslot_inner(
         file_handle, desired_access, object_attributes, io_status_block,
@@ -390,7 +390,7 @@ priv fn nt_fs_control_inner(
     in_len: u32,
     out_buf: u64,
     out_len: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     if iosb == 0u64 { return STATUS_INVALID_PARAMETER }
     if !guest_writable(iosb, 16u64) { return STATUS_ACCESS_VIOLATION }
     let fi_opt = NtdllDHost.file_info(file_handle)
@@ -498,7 +498,7 @@ pub fn nt_fs_control_file(
     input_buffer_length: u32,
     output_buffer: u64,
     output_buffer_length: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     let saved = get_last_error()
     let st = nt_fs_control_inner(
         file_handle, event, apc_routine, apc_context, io_status_block,

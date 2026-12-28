@@ -33,7 +33,7 @@ pub fn WctState.new() -> WctState {
 // ---------------------------------------------------------------------------
 
 /// `AbortSystemShutdownA` / `AbortSystemShutdownW`.
-pub fn admin_abort_shutdown(machine_va: u64, wide: bool) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+pub fn admin_abort_shutdown(machine_va: u64, wide: bool) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     if machine_va != 0u64 {
         let name = match io_read_name(machine_va, wide, 257u64) {
             .Ok(s) => move s
@@ -85,7 +85,7 @@ pub fn hw_get_current_profile(
     state: Advapi32AState,
     out_va: u64,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
     let root = effective_predef_key(state, HKEY_LOCAL_MACHINE)
     let base_h = match try Advapi32AHost.reg_open_key(
@@ -225,7 +225,7 @@ pub fn wct_get_thread_wait_chain(
     count_va: u64,
     nodes_va: u64,
     cycle_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     let .Some(callback) = state.wct.sessions.lookup(h) else { return fail_bool(ERR_INVALID_HANDLE) }
     let spans: [(u64, u64); 3] = [(count_va, 4u64), (nodes_va, WCT_NODE_SIZE), (cycle_va, 4u64)]
     if (flags & (0xFFFF_FFFFu32 ^ 15u32)) != 0u32 || tid == 0u32
@@ -234,7 +234,7 @@ pub fn wct_get_thread_wait_chain(
     {
         return fail_bool(ERR_INVALID_PARAMETER)
     }
-    let cnt = port_guest_mem.GuestMemSys.rd_u32(count_va)
+    let cnt = (win32_rt_base.rd_u32_io(count_va) ?? 0u32)
     if cnt < 1u32 || cnt > 16u32 { return fail_bool(ERR_INVALID_PARAMETER) }
     let cur_tid = Advapi32AHost.current_thread_id()
     let status: u32 = if tid == cur_tid {
@@ -290,17 +290,17 @@ pub fn prov_system_function_040_041(
 // ---------------------------------------------------------------------------
 
 /// `IsTextUnicode` (matches `ntdll::RtlIsTextUnicode`).
-pub fn misc_is_text_unicode(buf_va: u64, len_i: i32, tests_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn misc_is_text_unicode(buf_va: u64, len_i: i32, tests_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if buf_va == 0u64 || len_i < 2i32 {
         if tests_va != 0u64 { let _ = wr_u32(tests_va, 0u32) }
         return 0u64
     }
     let requested: u32 = if tests_va == 0u64 { 0xFFFF_FFFFu32 } else { rd_u32(tests_va) ?? 0u32 }
     let len = len_i.to_u64()
-    let last_zero: u64 = if port_guest_mem.GuestMemSys.rd_u8(buf_va + len - 1u64) == 0u8 { 1u64 } else { 0u64 }
+    let last_zero: u64 = if (win32_rt_base.rd_u8_io(buf_va + len - 1u64) ?? 0u8) == 0u8 { 1u64 } else { 0u64 }
     let raw_cnt = (len - last_zero) / 2u64
     let count = if raw_cnt > 256u64 { 256u64 } else { raw_cnt }
-    let first = port_guest_mem.GuestMemSys.rd_u16(buf_va)
+    let first = (win32_rt_base.rd_u16_io(buf_va) ?? 0u16)
     let flags: u32 = if first == 0xFEFFu16 {
         0x08u32
     } else if first == 0xFFFEu16 {
@@ -311,7 +311,7 @@ pub fn misc_is_text_unicode(buf_va: u64, len_i: i32, tests_va: u64) -> u64 needs
     if (len & 1u64) != 0u64 { flags = flags | 0x200u32 }
     let ascii = 0u64
     for i in 0u64..count {
-        let c = port_guest_mem.GuestMemSys.rd_u16(buf_va + i * 2u64)
+        let c = (win32_rt_base.rd_u16_io(buf_va + i * 2u64) ?? 0u16)
         if c <= 0xFFu16 { ascii += 1u64 }
         if c <= 0xFFu16 || (c & 0xFFu16) == 0u16 { flags = flags | 0x1000u32 }
         if c == 0u16 || c == 9u16 || c == 10u16 || c == 13u16 || c == 32u16 || c == 0x3000u16 {
@@ -336,7 +336,7 @@ pub fn misc_cmd_from_msi_descriptor(desc_va: u64, out_va: u64, len_va: u64) -> u
 }
 
 /// `GetUserNameA`.
-pub fn misc_get_user_name_a(buf_va: u64, size_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+pub fn misc_get_user_name_a(buf_va: u64, size_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     if size_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
     let .Some(user) = Advapi32AHost.user_name() else { return fail_bool(ERR_NOT_SUPPORTED) }
     let raw = encode_str_z(user, false)
@@ -357,7 +357,7 @@ pub fn misc_get_user_profile_dir(
     buf_va: u64,
     size_va: u64,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     if size_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
     let tok_rc = match try Advapi32AHost.token_check_query(token) {
         .Ok(rc) => rc
@@ -384,7 +384,7 @@ pub fn misc_get_user_profile_dir(
 }
 
 /// `GetSiteSidFromToken` (returns first restricted `S-1-7-*` SID allocated via `local_alloc`).
-pub fn misc_get_site_sid_from_token(token: u64) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+pub fn misc_get_site_sid_from_token(token: u64) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     let sids = match try Advapi32AHost.token_restricted_sids(token) {
         .Ok(list) => move list
         .Err(e) => return fail_null(host_err_code(e, ERR_INVALID_HANDLE))
@@ -418,7 +418,7 @@ pub fn tok_open_thread_token(
     access: u32,
     open_as_self: i32,
     out_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
     if !guest_accessible(out_va, 8u64, true) { return fail_bool(ERR_NOACCESS) }
     let _ = wr_u64(out_va, 0u64)
@@ -437,7 +437,7 @@ pub fn tok_duplicate_token_ex(
     imp_level: u32,
     token_type: u32,
     out_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || (token_type != 1u32 && token_type != 2u32) || imp_level > 3u32 {
         return fail_bool(ERR_INVALID_PARAMETER)
     }
@@ -483,7 +483,7 @@ pub fn sd_build_explicit_access_w(
     perms: u32,
     mode: u32,
     inheritance: u32,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ea_va == 0u64 { return }
     let _ = zero_guest(ea_va, 48u64)
     let _ = wr_u32(ea_va, perms)
@@ -556,13 +556,13 @@ priv fn resolve_account_sid(name: str) -> Result<Vec<u8>, u32> needs { Advapi32A
     }
 }
 
-priv fn resolve_trustee_w(trustee_va: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+priv fn resolve_trustee_w(trustee_va: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     if !guest_accessible(trustee_va, 32u64, false) { return .Err(ERR_INVALID_PARAMETER) }
-    let p_mult = port_guest_mem.GuestMemSys.rd_u64(trustee_va)
-    let mult_op = port_guest_mem.GuestMemSys.rd_u32(trustee_va + 8u64)
+    let p_mult = (win32_rt_base.rd_u64_io(trustee_va) ?? 0u64)
+    let mult_op = (win32_rt_base.rd_u32_io(trustee_va + 8u64) ?? 0u32)
     if p_mult != 0u64 || mult_op != 0u32 { return .Err(ERR_INVALID_PARAMETER) }
-    let form = port_guest_mem.GuestMemSys.rd_u32(trustee_va + 12u64)
-    let ptr = port_guest_mem.GuestMemSys.rd_u64(trustee_va + 24u64)
+    let form = (win32_rt_base.rd_u32_io(trustee_va + 12u64) ?? 0u32)
+    let ptr = (win32_rt_base.rd_u64_io(trustee_va + 24u64) ?? 0u64)
     if form == 0u32 {
         return read_sid_checked(ptr)
     }
@@ -672,7 +672,7 @@ priv fn merge_ea_into_acl(
     entries_va: u64,
     old_acl: [u8],
     is_audit: bool,
-) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     let n = count.to_u64()
     if !guest_accessible(entries_va, n * 48u64, false) { return .Err(ERR_INVALID_PARAMETER) }
     let (rev, old) = if old_acl.is_empty() {
@@ -689,9 +689,9 @@ priv fn merge_ea_into_acl(
     let allows: Vec<AceRec> = Vec.new()
     for i in 0u64..n {
         let e = entries_va + i * 48u64
-        let mask = port_guest_mem.GuestMemSys.rd_u32(e)
-        let mode = port_guest_mem.GuestMemSys.rd_u32(e + 4u64)
-        let inh = port_guest_mem.GuestMemSys.rd_u32(e + 8u64)
+        let mask = (win32_rt_base.rd_u32_io(e) ?? 0u32)
+        let mode = (win32_rt_base.rd_u32_io(e + 4u64) ?? 0u32)
+        let inh = (win32_rt_base.rd_u32_io(e + 8u64) ?? 0u32)
         if mode == 0u32 { continue }
         if mode > 7u32 || (!is_audit && mode > 4u32) || (is_audit && mode < 4u32) {
             return .Err(ERR_INVALID_PARAMETER)
@@ -754,7 +754,7 @@ pub fn sd_build_security_descriptor_w(
     old_sd_va: u64,
     size_out_va: u64,
     sd_out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     if !guest_accessible(size_out_va, 4u64, true) || !guest_accessible(sd_out_va, 8u64, true)
         || (access_cnt > 0u32 && access_va == 0u64)
         || (audit_cnt > 0u32 && audit_va == 0u64)
@@ -768,14 +768,14 @@ pub fn sd_build_security_descriptor_w(
     let p_dacl: Vec<u8> = Vec.new()
     if old_sd_va != 0u64 {
         if !guest_accessible(old_sd_va, 20u64, false) { return ERR_INVALID_SECURITY_DESCR }
-        if port_guest_mem.GuestMemSys.rd_u8(old_sd_va) != 1u8 { return ERR_INVALID_SECURITY_DESCR }
-        let c = port_guest_mem.GuestMemSys.rd_u16(old_sd_va + 2u64)
+        if (win32_rt_base.rd_u8_io(old_sd_va) ?? 0u8) != 1u8 { return ERR_INVALID_SECURITY_DESCR }
+        let c = (win32_rt_base.rd_u16_io(old_sd_va + 2u64) ?? 0u16)
         if (c & 0x8000u16) == 0u16 { return ERR_INVALID_SECURITY_DESCR }
         control = c & (0xFFFFu16 ^ 0x4000u16)
-        let o_off = port_guest_mem.GuestMemSys.rd_u32(old_sd_va + 4u64).to_u64()
-        let g_off = port_guest_mem.GuestMemSys.rd_u32(old_sd_va + 8u64).to_u64()
-        let s_off = port_guest_mem.GuestMemSys.rd_u32(old_sd_va + 12u64).to_u64()
-        let d_off = port_guest_mem.GuestMemSys.rd_u32(old_sd_va + 16u64).to_u64()
+        let o_off = (win32_rt_base.rd_u32_io(old_sd_va + 4u64) ?? 0u32).to_u64()
+        let g_off = (win32_rt_base.rd_u32_io(old_sd_va + 8u64) ?? 0u32).to_u64()
+        let s_off = (win32_rt_base.rd_u32_io(old_sd_va + 12u64) ?? 0u32).to_u64()
+        let d_off = (win32_rt_base.rd_u32_io(old_sd_va + 16u64) ?? 0u32).to_u64()
         if o_off != 0u64 {
             match read_sid_checked(old_sd_va + o_off) {
                 .Ok(s) => p_owner = move s
@@ -790,13 +790,13 @@ pub fn sd_build_security_descriptor_w(
         }
         if s_off != 0u64 {
             if !guest_accessible(old_sd_va + s_off, 8u64, false) { return ERR_INVALID_SECURITY_DESCR }
-            let sz = port_guest_mem.GuestMemSys.rd_u16(old_sd_va + s_off + 2u64).to_u64()
+            let sz = (win32_rt_base.rd_u16_io(old_sd_va + s_off + 2u64) ?? 0u16).to_u64()
             if sz < 8u64 || !guest_accessible(old_sd_va + s_off, sz, false) { return ERR_INVALID_SECURITY_DESCR }
             p_sacl = rd_bytes(old_sd_va + s_off, sz) ?? Vec.new()
         }
         if d_off != 0u64 {
             if !guest_accessible(old_sd_va + d_off, 8u64, false) { return ERR_INVALID_SECURITY_DESCR }
-            let sz = port_guest_mem.GuestMemSys.rd_u16(old_sd_va + d_off + 2u64).to_u64()
+            let sz = (win32_rt_base.rd_u16_io(old_sd_va + d_off + 2u64) ?? 0u16).to_u64()
             if sz < 8u64 || !guest_accessible(old_sd_va + d_off, sz, false) { return ERR_INVALID_SECURITY_DESCR }
             p_dacl = rd_bytes(old_sd_va + d_off, sz) ?? Vec.new()
         }

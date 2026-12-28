@@ -237,7 +237,7 @@ priv fn alloc_cert_context_from_shared(
     store_handle: u64,
     refcount: u64,
     read_only: bool,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(cs) = state.cert_shared.remove(shared_id) else { return .None }
     let der_va = cs.der_va
     let der_len = cs.der.len().to_u32()
@@ -276,7 +276,7 @@ priv fn create_cert_context_internal(
     store_handle: u64,
     refcount: u64,
     read_only: bool,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if der.is_empty() || parse_cert_der(der).is_none() { return .None }
     let info_va = decode_cert_info_into_guest(mut state, der)
     if info_va == 0u64 { return .None }
@@ -459,7 +459,7 @@ priv fn add_cert_to_store_internal(
     kpi: Option<StoredKeyProvInfo>,
     provider_id: u64,
     has_p8: bool,
-) -> (bool, u32, u64) needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> (bool, u32, u64) needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     let visited: Vec<u64> = []
     let (ok_t, err_t, target) = resolve_add_target_store(state, store_h, mut visited)
     if !ok_t { return (false, err_t, 0u64) }
@@ -568,7 +568,7 @@ pub fn Crypt32BState.set_store_ntauth(mut state: Crypt32BState, store_h: u64, is
     true
 }
 
-pub fn Crypt32BState.create_cert_context(mut state: Crypt32BState, der: [u8]) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn Crypt32BState.create_cert_context(mut state: Crypt32BState, der: [u8]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     create_cert_context_internal(mut state, der, 0u64, 1u64, false) ?? 0u64
 }
 
@@ -582,7 +582,7 @@ pub fn Crypt32BState.add_cert_der_to_store(
     store_h: u64,
     der: [u8],
     disposition: u32,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     let empty: [PropEntry; 0] = []
     let (ok, err, h) = add_cert_to_store_internal(mut state, store_h, der, disposition, true, empty, false, .None, 0u64, false)
     if !ok {
@@ -778,7 +778,7 @@ pub fn cert_get_store_property(
     id: u32,
     output: u64,
     size_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     if !can_write(size_va, 4u64) {
         return crypt_error(ERROR_INVALID_PARAMETER)
     }
@@ -800,7 +800,7 @@ pub fn cert_set_store_property(
     handle: u64,
     id: u32,
     blob_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     if id == CERT_ACCESS_STATE_PROP_ID {
         return crypt_error(E_INVALIDARG_U32)
     }
@@ -830,7 +830,7 @@ pub fn cert_set_store_property(
     WIN32_TRUE
 }
 
-priv fn read_usage_oid(oid_va: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+priv fn read_usage_oid(oid_va: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     let .Some(raw) = read_oid_text_bounded(oid_va, MAX_STR_UNITS) else { return .None }
     let text = match try std.text.from_utf8(raw) { .Ok(v) => move v, .Err(_) => return .None }
     let .Some(encoded) = encode_oid_str(text) else { return .None }
@@ -843,7 +843,7 @@ pub fn cert_set_enhanced_key_usage(
     mut state: Crypt32BState,
     ctx_va: u64,
     usage_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     let has_enc = false
     let enc: Vec<u8> = []
     if usage_va != 0u64 {
@@ -888,7 +888,7 @@ pub fn cert_change_enhanced_key_usage(
     ctx_va: u64,
     oid_va: u64,
     is_add: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     let .Some(oid) = read_usage_oid(oid_va) else {
         return crypt_error(ERROR_INVALID_DATA)
     }
@@ -932,7 +932,7 @@ priv fn effective_usages(
     state: Crypt32BState,
     ctx_va: u64,
     flags: u32,
-) -> (bool, u32, Option<Vec<str>>) needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> (bool, u32, Option<Vec<str>>) needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     if !can_read(ctx_va, CERT_CONTEXT_SIZE) {
         return (false, ERROR_INVALID_PARAMETER, .None)
     }
@@ -1005,7 +1005,7 @@ pub fn cert_get_valid_usages(
     num_oids_va: u64,
     output_va: u64,
     size_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     let n = count.to_u64()
     let .Some(arr_bytes) = checked_mul64(n, 8u64) else {
         return crypt_error(ERROR_INVALID_PARAMETER)
@@ -1085,7 +1085,7 @@ priv fn cert_find_in_store_internal(
     match_issuer_of: bool,
     param_va: u64,
     prev_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     if ensure_ext_store(mut state, store_h) {
         return ext_store_find_cert(mut state, store_h, match_issuer_of, param_va, prev_va)
     }
@@ -1177,7 +1177,7 @@ pub fn cert_get_issuer_certificate_from_store(
     subject_va: u64,
     prev_va: u64,
     flags_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     if subject_va == 0u64 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return 0u64
@@ -1222,7 +1222,7 @@ pub fn cert_get_subject_certificate_from_store(
     mut state: Crypt32BState,
     store_h: u64,
     cert_id_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     cert_find_in_store_internal(mut state, store_h, false, cert_id_va, 0u64)
 }
 
@@ -1232,7 +1232,7 @@ pub fn cert_add_certificate_link_to_store(
     source_va: u64,
     disposition: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     if out_va != 0u64 && !can_write(out_va, 8u64) {
         return crypt_error(ERROR_INVALID_PARAMETER)
     }
@@ -1351,7 +1351,7 @@ pub fn i_cert_update_store(
     mut state: Crypt32BState,
     target_h: u64,
     source_h: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     let _ = ensure_ext_store(mut state, target_h)
     let _ = ensure_ext_store(mut state, source_h)
     let .Some(dst) = state.stores.get_view(target_h) else {

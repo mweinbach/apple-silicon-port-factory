@@ -70,7 +70,7 @@ priv fn sip_readable_file_info(handle: u64) -> HostFileInfo needs { WintrustExtH
 priv fn sip_open_checked(
     handle: u64,
     name_va: u64,
-) -> (u64, bool, u64) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+) -> (u64, bool, u64) needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     let opened = false
     let h = handle
     if h == 0u64 {
@@ -104,7 +104,7 @@ priv fn sip_classify_handle(
     mut state: WintrustExtState,
     handle: u64,
     len: u64,
-) -> (SipSubjectKind, Vec<u8>) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+) -> (SipSubjectKind, Vec<u8>) needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     if len < 4u64 { fail wt_err(ERROR_INVALID_PARAMETER) }
     let hdr = host_read_exact_at(handle, 0u64, 4u64)?
     if hdr[0] == 77u8 && hdr[1] == 90u8 { return (.Image, []) } // "MZ"
@@ -152,7 +152,7 @@ priv fn sip_is_catalog(
     mut state: WintrustExtState,
     handle: u64,
     name_va: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+) -> bool needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     let (h, opened, flen) = sip_open_checked(handle, name_va)?
     let res = try sip_classify_handle(mut state, h, flen)
     if opened { WintrustExtHost.file_close(h) }
@@ -483,7 +483,7 @@ priv fn compute_pe_authenticode_digest(bytes: [u8], alg: u32) -> Option<Vec<u8>>
 
 priv fn sip_parse_subject_info(
     info_va: u64,
-) -> (SipSubjectKind, u64, u64) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+) -> (SipSubjectKind, u64, u64) needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     if !can_read(info_va, 4u64) || rd_u32(info_va).to_u64() != SIP_SUBJECT_INFO_SIZE
         || !can_read(info_va, SIP_SUBJECT_INFO_SIZE)
         || rd_u32(info_va + 40u64) != 0u32
@@ -525,7 +525,7 @@ priv fn sip_copy_msg_out(
     required: u32,
     header: u32,
     payload: [u8],
-) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+) needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     if required == 0u32 { fail wt_err(CRYPT_E_NO_MATCH) }
     if required.to_u64() > MAX_CATALOG_BYTES { fail wt_err(CRYPT_E_ASN1_LARGE) }
     if data_va == 0u64 {
@@ -549,7 +549,7 @@ priv fn sip_copy_msg_out(
     wr_u32(size_va, required)
 }
 
-priv fn op_crypt_sip_get_signed_data_msg(mut state: WintrustExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+priv fn op_crypt_sip_get_signed_data_msg(mut state: WintrustExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let info_va = a.rcx
     let enc_va = a.rdx
     let index = low_u32(a.r8)
@@ -648,7 +648,7 @@ priv fn op_crypt_sip_get_signed_data_msg(mut state: WintrustExtState, a: Win64Ar
     }
 }
 
-priv fn sip_pe_algorithm(info_va: u64) -> (u32, Vec<u8>) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+priv fn sip_pe_algorithm(info_va: u64) -> (u32, Vec<u8>) needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     if a_read_u32(info_va, 0u64)?.to_u64() != SIP_SUBJECT_INFO_SIZE
         || !can_read(info_va, SIP_SUBJECT_INFO_SIZE)
     {
@@ -681,7 +681,7 @@ priv fn sip_pe_algorithm(info_va: u64) -> (u32, Vec<u8>) needs { port_guest_mem.
     fail wt_err(NTE_BAD_ALGID)
 }
 
-priv fn sip_validate_pe_subject(info_va: u64) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+priv fn sip_validate_pe_subject(info_va: u64) needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     if g_read_u32(info_va, 0u64)?.to_u64() != SIP_SUBJECT_INFO_SIZE
         || g_read_u32(info_va, 40u64)? != 0u32
         || g_read_u32(info_va, 88u64)? != 0u32
@@ -705,7 +705,7 @@ priv fn sip_validate_pe_subject(info_va: u64) needs { port_guest_mem.GuestMemSys
     }
 }
 
-priv fn op_crypt_sip_create_indirect_data(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+priv fn op_crypt_sip_create_indirect_data(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let info_va = a.rcx
     let size_va = a.rdx
     let data_va = a.r8
@@ -740,7 +740,7 @@ priv fn op_crypt_sip_create_indirect_data(a: Win64Args) -> i32 needs { port_gues
     }
 }
 
-priv fn op_crypt_sip_verify_indirect_data(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+priv fn op_crypt_sip_verify_indirect_data(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let info_va = a.rcx
     let data_va = a.rdx
     let res = try {
@@ -785,7 +785,7 @@ priv fn op_crypt_sip_verify_indirect_data(a: Win64Args) -> i32 needs { port_gues
     }
 }
 
-priv fn sip_open_for_edit(info_va: u64) -> (u64, bool) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+priv fn sip_open_for_edit(info_va: u64) -> (u64, bool) needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     sip_validate_pe_subject(info_va)?
     let handle = g_read_u64(info_va, 16u64)?
     let opened = handle == 0u64 || handle == INVALID_HANDLE_VALUE
@@ -806,7 +806,7 @@ priv fn sip_open_for_edit(info_va: u64) -> (u64, bool) needs { port_guest_mem.Gu
     (h, opened)
 }
 
-priv fn op_crypt_sip_put_signed_data_msg(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+priv fn op_crypt_sip_put_signed_data_msg(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let info_va = a.rcx
     let encoding = low_u32(a.rdx)
     let index_va = a.r8
@@ -841,7 +841,7 @@ priv fn op_crypt_sip_put_signed_data_msg(a: Win64Args) -> i32 needs { port_guest
     }
 }
 
-priv fn op_crypt_sip_remove_signed_data_msg(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+priv fn op_crypt_sip_remove_signed_data_msg(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let info_va = a.rcx
     let index = low_u32(a.rdx)
     if index != 0u32 { return fail_bool(ERROR_INVALID_PARAMETER) }

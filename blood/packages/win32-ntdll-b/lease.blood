@@ -85,6 +85,7 @@ priv fn res_acquire_unlocked(p: u64, access: u32, wait: u8) -> NtdllBUnlockedRes
     port_guest_mem.GuestMemSys,
     NtdllBHost,
     NtdllBStateLease,
+    win32_rt_base.GuestIo,
 } {
     let owned = match ntb_lookup_resource(p) {
         .Ok(.Some(o)) => o
@@ -172,6 +173,7 @@ priv fn res_convert_excl_to_shared_unlocked(resource: u64) -> NtdllBUnlockedResu
     port_guest_mem.GuestMemSys,
     NtdllBHost,
     NtdllBStateLease,
+    win32_rt_base.GuestIo,
 } {
     let owned = match ntb_lookup_resource(resource) {
         .Ok(.Some(o)) => o
@@ -196,6 +198,7 @@ priv fn res_release_unlocked(resource: u64) -> NtdllBUnlockedResult needs {
     port_guest_mem.GuestMemSys,
     NtdllBHost,
     NtdllBStateLease,
+    win32_rt_base.GuestIo,
 } {
     let owned = match ntb_lookup_resource(resource) {
         .Ok(.Some(o)) => o
@@ -226,13 +229,14 @@ priv fn res_release_unlocked(resource: u64) -> NtdllBUnlockedResult needs {
 
 /// Dispatch `RTL_RWLOCK` (`Rtl{Initialize,Delete,Acquire,Convert,Release}Resource*`)
 /// exports without holding `NtdllBState` across critical-section or semaphore waits.
-pub fn try_dispatch_unlocked(
+pub fn try_dispatch_unlocked_io(
     va: u64,
     a: Win64Args,
 ) -> NtdllBUnlockedResult needs {
     port_guest_mem.GuestMemSys,
     NtdllBHost,
     NtdllBStateLease,
+    win32_rt_base.GuestIo,
 } {
     let .Some(id) = export_id_from_va(va) else { return .Fallback }
     match id {
@@ -258,5 +262,18 @@ pub fn try_dispatch_unlocked(
         }
         189u64 => res_release_unlocked(a.rcx)
         _ => .Fallback
+    }
+}
+
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> NtdllBUnlockedResult needs {
+    port_guest_mem.GuestMemSys,
+    NtdllBHost,
+    NtdllBStateLease,
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
     }
 }

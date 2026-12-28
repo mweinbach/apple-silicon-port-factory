@@ -39,13 +39,13 @@ priv fn read_char_at(
     idx: u64,
     wide: bool,
     limit: u64,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if wide {
         if idx >= limit { return .None }
-        let u = port_guest_mem.GuestMemSys.rd_u16(wrapping_add_u64(addr, idx * 2u64))
+        let u = (win32_rt_base.rd_u16_io(wrapping_add_u64(addr, idx * 2u64)) ?? 0u16)
         .Some(u.to_u32().cast_signed())
     } else {
-        let b = port_guest_mem.GuestMemSys.rd_u8(wrapping_add_u64(addr, idx))
+        let b = (win32_rt_base.rd_u8_io(wrapping_add_u64(addr, idx)) ?? 0u8)
         if b == 0u8 { return .None }
         // Match Rust `b as i8 as i32` (sign-extended).
         .Some(u8_to_i32(b))
@@ -58,7 +58,7 @@ priv fn parse_nt_int(
     limit: u64,
     base: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(r0) = nt_radix(base) else { return STATUS_INVALID_PARAMETER }
     let radix = r0
     if out_va == 0u64 { return STATUS_ACCESS_VIOLATION }
@@ -102,11 +102,11 @@ priv fn parse_nt_int(
         idx += 1u64
     }
     let final_val = if negative { wrapping_neg_u32(value) } else { value }
-    port_guest_mem.GuestMemSys.wr_u32(out_va, final_val)
+    let _ = win32_rt_base.wr_u32_io(out_va, final_val)
     STATUS_SUCCESS
 }
 
-pub fn rtl_char_to_integer(input: u64, base: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn rtl_char_to_integer(input: u64, base: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if input == 0u64 { return STATUS_ACCESS_VIOLATION }
     parse_nt_int(input, false, 0u64, base, out_va)
 }
@@ -115,10 +115,10 @@ pub fn rtl_unicode_string_to_integer(
     input: u64,
     base: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if input == 0u64 { return STATUS_ACCESS_VIOLATION }
-    let len = port_guest_mem.GuestMemSys.rd_u16(input).to_u64()
-    let buf = port_guest_mem.GuestMemSys.rd_u64(wrapping_add_u64(input, 8u64))
+    let len = (win32_rt_base.rd_u16_io(input) ?? 0u16).to_u64()
+    let buf = (win32_rt_base.rd_u64_io(wrapping_add_u64(input, 8u64)) ?? 0u64)
     let count = len / 2u64
     if count != 0u64 && buf == 0u64 { return STATUS_ACCESS_VIOLATION }
     parse_nt_int(buf, true, count, base, out_va)
@@ -143,7 +143,7 @@ priv fn format_digits(value_in: u64, base: u32) -> Option<Vec<u8>> {
     .Some(move out)
 }
 
-priv fn int_to_char(value: u64, base: u32, size: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn int_to_char(value: u64, base: u32, size: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(text) = format_digits(value, base) else { return STATUS_INVALID_PARAMETER }
     let n = text.len()
     let cap = size.to_u64()
@@ -151,12 +151,12 @@ priv fn int_to_char(value: u64, base: u32, size: u32, out_va: u64) -> i32 needs 
     if out_va == 0u64 { return STATUS_ACCESS_VIOLATION }
     guest_write_slice(out_va, text.view_of())
     if n < cap {
-        port_guest_mem.GuestMemSys.wr_u8(wrapping_add_u64(out_va, n), 0u8)
+        let _ = win32_rt_base.wr_u8_io(wrapping_add_u64(out_va, n), 0u8)
     }
     STATUS_SUCCESS
 }
 
-pub fn rtl_integer_to_char(value: u32, base: u32, size: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn rtl_integer_to_char(value: u32, base: u32, size: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     int_to_char(value.to_u64(), base, size, out_va)
 }
 
@@ -165,29 +165,29 @@ pub fn rtl_large_integer_to_char(
     base: u32,
     size: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if value_va == 0u64 { return STATUS_ACCESS_VIOLATION }
-    int_to_char(port_guest_mem.GuestMemSys.rd_u64(value_va), base, size, out_va)
+    int_to_char((win32_rt_base.rd_u64_io(value_va) ?? 0u64), base, size, out_va)
 }
 
 pub fn rtl_int64_to_unicode_string(
     value: u64,
     base: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(text) = format_digits(value, base) else { return STATUS_INVALID_PARAMETER }
     if out_va == 0u64 { return STATUS_ACCESS_VIOLATION }
     let n = text.len()
     let byte_len = (n * 2u64).to_u16()
-    port_guest_mem.GuestMemSys.wr_u16(out_va, byte_len)
-    let max_len = port_guest_mem.GuestMemSys.rd_u16(wrapping_add_u64(out_va, 2u64))
+    let _ = win32_rt_base.wr_u16_io(out_va, byte_len)
+    let max_len = (win32_rt_base.rd_u16_io(wrapping_add_u64(out_va, 2u64)) ?? 0u16)
     if max_len < byte_len + 2u16 { return STATUS_BUFFER_OVERFLOW }
-    let dst = port_guest_mem.GuestMemSys.rd_u64(wrapping_add_u64(out_va, 8u64))
+    let dst = (win32_rt_base.rd_u64_io(wrapping_add_u64(out_va, 8u64)) ?? 0u64)
     if dst == 0u64 { return STATUS_ACCESS_VIOLATION }
     for i in 0u64..n {
-        port_guest_mem.GuestMemSys.wr_u16(wrapping_add_u64(dst, i * 2u64), text[i].to_u16())
+        let _ = win32_rt_base.wr_u16_io(wrapping_add_u64(dst, i * 2u64), text[i].to_u16())
     }
-    port_guest_mem.GuestMemSys.wr_u16(wrapping_add_u64(dst, n * 2u64), 0u16)
+    let _ = win32_rt_base.wr_u16_io(wrapping_add_u64(dst, n * 2u64), 0u16)
     STATUS_SUCCESS
 }
 
@@ -195,7 +195,7 @@ pub fn rtl_integer_to_unicode_string(
     value: u32,
     base: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     rtl_int64_to_unicode_string(value.to_u64(), base, out_va)
 }
 
@@ -203,14 +203,14 @@ pub fn rtl_compute_crc32(
     initial: u32,
     data_va: u64,
     len: i32,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     // Wine delegates to zlib, where a null-buffer probe returns 0.
     if data_va == 0u64 { return 0u32 }
     if len <= 0i32 { return initial }
     let count = len.cast_unsigned().to_u64()
     let c = not_u32(initial)
     for i in 0u64..count {
-        let b = port_guest_mem.GuestMemSys.rd_u8(wrapping_add_u64(data_va, i)).to_u32()
+        let b = (win32_rt_base.rd_u8_io(wrapping_add_u64(data_va, i)) ?? 0u8).to_u32()
         c = c ^ b
         for _ in 0u32..8u32 {
             if (c & 1u32) != 0u32 {
@@ -223,10 +223,10 @@ pub fn rtl_compute_crc32(
     not_u32(c)
 }
 
-pub fn rtl_uniform(seed_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+pub fn rtl_uniform(seed_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if seed_va == 0u64 { return 0u32 }
-    let cur = port_guest_mem.GuestMemSys.rd_u32(seed_va).to_u64()
+    let cur = (win32_rt_base.rd_u32_io(seed_va) ?? 0u32).to_u64()
     let next = ((cur * 0x7FFF_FFEDu64 + 0x7FFF_FFC3u64) % 0x7FFF_FFFFu64).to_u32()
-    port_guest_mem.GuestMemSys.wr_u32(seed_va, next)
+    let _ = win32_rt_base.wr_u32_io(seed_va, next)
     next
 }

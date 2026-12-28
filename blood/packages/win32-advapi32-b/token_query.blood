@@ -86,13 +86,13 @@ pub fn dispatch_token_cred_replacement(
     mut state: Advapi32BState,
     rid: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     match rid {
-        0u64 => .Some(bool_to_rax(open_process_token_inner(mut state, a.rcx, low_u32(a.rdx), a.r8)))
+        0u64 => .Some(bool_to_rax(open_process_token_inner_io(mut state, a.rcx, low_u32(a.rdx), a.r8)))
         1u64 => .Some(bool_to_rax(duplicate_token_inner(mut state, a.rcx, low_u32(a.rdx), a.r8)))
-        2u64 => .Some(bool_to_rax(get_token_information_inner(mut state, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), a.arg(4u64))))
+        2u64 => .Some(bool_to_rax(get_token_information_inner_io(mut state, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), a.arg(4u64))))
         3u64 => .Some(bool_to_rax(check_token_membership_inner(mut state, a.rcx, a.rdx, a.r8)))
-        4u64 => .Some(bool_to_rax(adjust_token_privileges_inner(mut state, a.rcx, low_i32(a.rdx), a.r8, low_u32(a.r9), a.arg(4u64), a.arg(5u64))))
+        4u64 => .Some(bool_to_rax(adjust_token_privileges_inner_io(mut state, a.rcx, low_i32(a.rdx), a.r8, low_u32(a.r9), a.arg(4u64), a.arg(5u64))))
         5u64 => .Some(bool_to_rax(lookup_privilege_value_a(a.rcx, a.rdx, a.r8)))
         6u64 => .Some(bool_to_rax(privilege_check_win32(mut state, a.rcx, a.rdx, a.r8)))
         7u64 => .Some(bool_to_rax(cred_read_w(mut state, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9)))
@@ -114,7 +114,7 @@ pub fn lookup_privilege_value_a(
     system: u64,
     name: u64,
     luid: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     lookup_privilege_value_inner(read_opt_text(system, false), read_opt_text(name, false), luid)
 }
 
@@ -128,6 +128,17 @@ pub fn open_process_token_inner(
     access: u32,
     out: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        open_process_token_inner_io(mut state, process, access, out)
+    }
+}
+
+pub fn open_process_token_inner_io(
+    mut state: Advapi32BState,
+    process: u64,
+    access: u32,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if out == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     let r: Vec<(u64, u64)> = [(out, 8u64)]
     if !valid_outputs(r.view_of()) { return fail_bool(ERROR_NOACCESS) }
@@ -167,7 +178,7 @@ pub fn open_thread_token_inner(
     access: u32,
     _open_as_self: i32,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if out == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     let r: Vec<(u64, u64)> = [(out, 8u64)]
     if !valid_outputs(r.view_of()) { return fail_bool(ERROR_NOACCESS) }
@@ -218,7 +229,7 @@ pub fn duplicate_token_inner(
     existing: u64,
     imp_level: u32,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if out == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     let r: Vec<(u64, u64)> = [(out, 8u64)]
     if !valid_outputs(r.view_of()) { return fail_bool(ERROR_NOACCESS) }
@@ -283,7 +294,7 @@ priv fn write_composite_array(
     slot: u64,
     groups: [SidAttr],
     hash: bool,
-) needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if groups.is_empty() { return }
     let _ = guest_write_u32(slot, groups.len().to_u32())
     let _ = guest_write_u64(slot + 8u64, out)
@@ -319,7 +330,7 @@ priv fn write_token_composite(
     buf: u64,
     cap: u32,
     ret_len: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let groups: Vec<SidAttr> = Vec.with_capacity(1u64 + td.groups.len())
     groups.push(SidAttr { sid: token_user_sid(), attrs: td.user_attrs })
     for i in 0u64..td.groups.len() {
@@ -366,21 +377,21 @@ priv fn write_token_composite(
     WIN32_TRUE
 }
 
-priv fn write_token_u32(val: u32, buf: u64, buf_len: u32, ret_len: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn write_token_u32(val: u32, buf: u64, buf_len: u32, ret_len: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_write_u32(ret_len, 4u32)
     if buf == 0u64 || buf_len < 4u32 { return fail_bool(ERROR_INSUFFICIENT_BUFFER) }
     let _ = guest_write_u32(buf, val)
     WIN32_TRUE
 }
 
-priv fn write_token_u64(val: u64, buf: u64, buf_len: u32, ret_len: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn write_token_u64(val: u64, buf: u64, buf_len: u32, ret_len: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_write_u32(ret_len, 8u32)
     if buf == 0u64 || buf_len < 8u32 { return fail_bool(ERROR_INSUFFICIENT_BUFFER) }
     let _ = guest_write_u64(buf, val)
     WIN32_TRUE
 }
 
-priv fn write_token_sid_attr(sid: [u8], attrs: u32, buf: u64, buf_len: u32, ret_len: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+priv fn write_token_sid_attr(sid: [u8], attrs: u32, buf: u64, buf_len: u32, ret_len: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let need = 16u64 + sid.len()
     let _ = guest_write_u32(ret_len, need.to_u32())
     if buf == 0u64 || buf_len.to_u64() < need { return fail_bool(ERROR_INSUFFICIENT_BUFFER) }
@@ -391,7 +402,7 @@ priv fn write_token_sid_attr(sid: [u8], attrs: u32, buf: u64, buf_len: u32, ret_
     WIN32_TRUE
 }
 
-priv fn write_token_sid_ptr(sid: [u8], buf: u64, buf_len: u32, ret_len: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+priv fn write_token_sid_ptr(sid: [u8], buf: u64, buf_len: u32, ret_len: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let need = 8u64 + sid.len()
     let _ = guest_write_u32(ret_len, need.to_u32())
     if buf == 0u64 || buf_len.to_u64() < need { return fail_bool(ERROR_INSUFFICIENT_BUFFER) }
@@ -408,6 +419,19 @@ pub fn get_token_information_inner(
     buf_len: u32,
     ret_len: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        get_token_information_inner_io(mut state, token, info_class, buf, buf_len, ret_len)
+    }
+}
+
+pub fn get_token_information_inner_io(
+    mut state: Advapi32BState,
+    token: u64,
+    info_class: u32,
+    buf: u64,
+    buf_len: u32,
+    ret_len: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if ret_len == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     let ranges: Vec<(u64, u64)> = if buf != 0u64 {
         [(ret_len, 4u64), (buf, buf_len.to_u64())]
@@ -654,7 +678,7 @@ pub fn check_token_membership_inner(
     handle: u64,
     sid_ptr: u64,
     member_ptr: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if member_ptr == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     let r: Vec<(u64, u64)> = [(member_ptr, 4u64)]
     if !valid_outputs(r.view_of()) { return fail_bool(ERROR_NOACCESS) }
@@ -723,6 +747,18 @@ pub fn privilege_check_inner(
     result_ptr: u64,
     win32: bool,
 ) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        privilege_check_inner_io(mut state, token, required_ptr, result_ptr, win32)
+    }
+}
+
+pub fn privilege_check_inner_io(
+    mut state: Advapi32BState,
+    token: u64,
+    required_ptr: u64,
+    result_ptr: u64,
+    win32: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let tok = match (try resolve_token_handle(mut state, token, TOKEN_QUERY)) {
         .Ok(t) => t
         .Err(e) => return e.code
@@ -748,7 +784,7 @@ pub fn privilege_check_inner(
     let present: u32 = 0u32
     for i in 0u64..count.to_u64() {
         let ent = required_ptr + 8u64 + (i * 12u64)
-        let id = port_guest_mem.GuestMemSys.rd_u64(ent)
+        let id = (win32_rt_base.rd_u64_io(ent) ?? 0u64)
         let has = false
         for j in 0u64..td.privileges.len() {
             if td.privileges[j].luid == id && (td.privileges[j].attrs & SE_PRIVILEGE_ENABLED) != 0u32 {
@@ -757,7 +793,7 @@ pub fn privilege_check_inner(
             }
         }
         if has {
-            let cur = port_guest_mem.GuestMemSys.rd_u32(ent + 8u64)
+            let cur = (win32_rt_base.rd_u32_io(ent + 8u64) ?? 0u32)
             let _ = guest_write_u32(ent + 8u64, cur | SE_PRIVILEGE_USED_FOR_ACCESS)
             present += 1u32
         }
@@ -766,7 +802,7 @@ pub fn privilege_check_inner(
     if win32 {
         let _ = guest_write_u32(result_ptr, if allowed { 1u32 } else { 0u32 })
     } else {
-        port_guest_mem.GuestMemSys.wr_u8(result_ptr, if allowed { 1u8 } else { 0u8 })
+        let _ = win32_rt_base.wr_u8_io(result_ptr, if allowed { 1u8 } else { 0u8 })
     }
     ERROR_SUCCESS
 }
@@ -776,7 +812,7 @@ pub fn privilege_check_win32(
     token: u64,
     required_ptr: u64,
     result_ptr: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
-    let ec = privilege_check_inner(mut state, token, required_ptr, result_ptr, true)
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
+    let ec = privilege_check_inner_io(mut state, token, required_ptr, result_ptr, true)
     if ec == ERROR_SUCCESS { WIN32_TRUE } else { fail_bool(ec) }
 }

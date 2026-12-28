@@ -23,12 +23,12 @@ priv struct PeSection {
     raw_offset: u32
 }
 
-priv fn pe_fetch(base: u64, offset: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+priv fn pe_fetch(base: u64, offset: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     let .Some(start) = checked_add64(base, offset) else { return .None }
     safe_read_vec(start, len)
 }
 
-priv fn pe_section_read(address: u64) -> Option<PeSection> needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+priv fn pe_section_read(address: u64) -> Option<PeSection> needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     let .Some(data) = pe_fetch(address, 12u64, 12u64) else { return .None }
     .Some(PeSection {
         address
@@ -42,7 +42,7 @@ priv fn pe_section_contains(s: PeSection, rva: u32) -> bool {
     rva >= s.virtual_start && (rva - s.virtual_start) < s.size
 }
 
-priv fn pe_section_find(nt: u64, rva: u32) -> Option<PeSection> needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+priv fn pe_section_find(nt: u64, rva: u32) -> Option<PeSection> needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     if nt == 0u64 { return .None }
     let .Some(header) = pe_fetch(nt, 0u64, 24u64) else { return .None }
     if le_u32(header.view_of(), 0u64) != IMAGE_NT_SIG { return .None }
@@ -57,7 +57,7 @@ priv fn pe_section_find(nt: u64, rva: u32) -> Option<PeSection> needs { port_gue
     .None
 }
 
-pub fn rtl_image_nt_header(base: u64) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+pub fn rtl_image_nt_header(base: u64) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     if base == 0u64 { return 0u64 }
     let .Some(dos) = safe_read_vec(base, 0x40u64) else { return 0u64 }
     if le_u16(dos.view_of(), 0u64) != IMAGE_DOS_MAGIC { return 0u64 }
@@ -73,7 +73,7 @@ pub fn rtl_image_rva_to_section(
     nt: u64,
     _base: u64,
     rva: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     match pe_section_find(nt, rva) {
         .Some(s) => s.address
         .None => 0u64
@@ -85,10 +85,10 @@ pub fn rtl_image_rva_to_va(
     base: u64,
     rva: u32,
     cache_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     let found: Option<PeSection> = .None
     if cache_va != 0u64 {
-        let cached = port_guest_mem.GuestMemSys.rd_u64(cache_va)
+        let cached = (win32_rt_base.rd_u64_io(cache_va) ?? 0u64)
         if cached != 0u64 {
             if pe_section_read(cached) is .Some(sec) {
                 if pe_section_contains(sec, rva) { found = .Some(sec) }
@@ -102,7 +102,7 @@ pub fn rtl_image_rva_to_va(
     let .Some(offset) = checked_add32(sec.raw_offset, rva - sec.virtual_start) else { return 0u64 }
     let .Some(address) = checked_add64(base, offset.to_u64()) else { return 0u64 }
     if cache_va != 0u64 {
-        port_guest_mem.GuestMemSys.wr_u64(cache_va, sec.address)
+        let _ = win32_rt_base.wr_u64_io(cache_va, sec.address)
     }
     address
 }
@@ -111,7 +111,7 @@ pub fn rtl_address_in_section_table(
     nt: u64,
     base: u64,
     rva: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     rtl_image_rva_to_va(nt, base, rva, 0u64)
 }
 
@@ -120,7 +120,7 @@ pub fn rtl_image_directory_entry_to_data(
     image: i32,
     directory: u16,
     size_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     if size_va == 0u64 { return 0u64 }
     // Tagged data-file handle (bit 0) overrides mapped-as-image; strip low 2 tag bits.
     let mapped = image != 0i32 && (module & 1u64) == 0u64
@@ -145,7 +145,7 @@ pub fn rtl_image_directory_entry_to_data(
     if rva == 0u32 { return 0u64 }
     let .Some(hdr_bytes) = pe_fetch(nt, 24u64 + 60u64, 4u64) else { return 0u64 }
     let dir_size = le_u32(entry.view_of(), 4u64)
-    port_guest_mem.GuestMemSys.wr_u32(size_va, dir_size)
+    let _ = win32_rt_base.wr_u32_io(size_va, dir_size)
     if mapped || rva < le_u32(hdr_bytes.view_of(), 0u64) {
         return checked_add64(base, rva.to_u64()) ?? 0u64
     }

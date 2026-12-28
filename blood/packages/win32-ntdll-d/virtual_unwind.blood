@@ -22,7 +22,7 @@ priv const VU_PTRS_SIZE: u64 = 256u64
 priv fn vu_read(
     addr: u64,
     len: u64,
-) -> Vec<u8> needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if len == 0u64 { return [] }
     if addr < 0x10000u64 || !guest_readable(addr, len) {
         fail .Code(STATUS_ACCESS_VIOLATION)
@@ -36,7 +36,7 @@ priv fn vu_read(
 priv fn vu_limit(
     ptr: u64,
     default_val: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if ptr == 0u64 { return default_val }
     let b = vu_read(ptr, 8u64)?
     le_u64(b.view_of(), 0u64)
@@ -87,7 +87,7 @@ priv fn vu_stack_check(s: VuStack, addr: u64, len: u64) fails { NtErr } {
 priv fn vu_stack_pop(
     s: VuStack,
     mut ctx: Vec<u8>,
-) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     let rsp = ctx_get_gpr(ctx.view_of(), VU_RSP)
     vu_stack_check(s, rsp, 8u64)?
     let b = vu_read(rsp, 8u64)?
@@ -164,7 +164,7 @@ priv fn vu_info_prologue(info: VuInfo, pc: u64) -> Option<u64> {
 priv fn vu_info_load(
     img: VuImage,
     f: VuRtFn,
-) -> VuInfo needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> VuInfo needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if f.begin_rva >= f.end_rva || f.unwind_rva == 0u32 || (f.unwind_rva & 3u32) != 0u32 {
         fail .Code(STATUS_BAD_FUNCTION_TABLE)
     }
@@ -209,7 +209,7 @@ priv fn vu_info_load(
 priv fn vu_image_chain(
     img: VuImage,
     f_in: VuRtFn,
-) -> Vec<VuInfo> needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> Vec<VuInfo> needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     let f = f_in
     let chain: Vec<VuInfo> = []
     for _ in 0u64..VU_MAX_CHAIN {
@@ -307,7 +307,7 @@ priv fn vu_stack_read(
     s: VuStack,
     addr: u64,
     len: u64,
-) -> Vec<u8> needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     vu_stack_check(s, addr, len)?
     vu_read(addr, len)?
 }
@@ -320,7 +320,7 @@ priv fn vu_plan_apply(
     mut ctx: Vec<u8>,
     mut saved: Vec<u64>,
     mut res: VuResultFrame,
-) needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     let expected_frame_reg = if plan.has_frame { ctx_get_gpr(ctx.view_of(), plan.frame_idx) } else { 0u64 }
     let frame = ctx_get_gpr(ctx.view_of(), VU_RSP)
     let mach_frame = false
@@ -484,7 +484,7 @@ priv struct VuCode {
 priv fn vu_code_take(
     mut c: VuCode,
     n: u64,
-) -> Vec<u8> needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if (c.end - c.at) < n { fail .Code(STATUS_BAD_FUNCTION_TABLE) }
     let v = vu_read(c.at, n)?
     c.at += n
@@ -493,7 +493,7 @@ priv fn vu_code_take(
 
 priv fn vu_code_byte(
     mut c: VuCode,
-) -> u8 needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> u8 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     let v = vu_code_take(mut c, 1u64)?
     v[0u64]
 }
@@ -506,7 +506,7 @@ priv struct VuOp {
 
 priv fn vu_code_opcode(
     mut c: VuCode,
-) -> VuOp needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> VuOp needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     let first = vu_code_byte(mut c)?
     if (first & 0xF0u8) == 0x40u8 {
         VuOp { rex: first & 15u8, op: vu_code_byte(mut c)? }
@@ -518,7 +518,7 @@ priv fn vu_code_opcode(
 priv fn vu_code_signed(
     mut c: VuCode,
     short: bool,
-) -> i64 needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> i64 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if short {
         u8_to_i32(vu_code_byte(mut c)?).to_i64()
     } else {
@@ -530,7 +530,7 @@ priv fn vu_code_signed(
 priv fn vu_code_indirect(
     mut c: VuCode,
     modrm: u8,
-) needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     let mode = modrm >> 6u8
     if mode == 3u8 { return }
     let base = modrm & 7u8
@@ -548,7 +548,7 @@ priv fn vu_same_function(
     info: VuInfo,
     primary: u64,
     target: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> bool needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if target >= info.begin && target < info.end { return true }
     let .Some(hit) = NtdllDHost.lookup_function_entry_no_callbacks(target) else {
         return false
@@ -577,7 +577,7 @@ priv fn vu_decode_epilogue(
     pc: u64,
     info: VuInfo,
     primary: u64,
-) -> Option<VuEpilogue> needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> Option<VuEpilogue> needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if info.raw[2u64] == 0u8 || vu_info_prologue(info, pc).is_some() {
         return .None
     }
@@ -654,7 +654,7 @@ priv fn vu_validate_outputs(
     frame: u64,
     pointers: u64,
     routine: u64,
-) needs { NtdllDHost } fails { NtErr } {
+) needs { NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if context == 0u64 || frame == 0u64 {
         fail .Code(STATUS_INVALID_PARAMETER)
     }
@@ -689,7 +689,7 @@ priv fn vu_perform(
     low: u64,
     high: u64,
     routine: u64,
-) needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     vu_validate_outputs(context, machine, data, frame, pointers, routine)?
     let stack = VuStack {
         low: vu_limit(low, 0u64)?
@@ -786,20 +786,20 @@ priv fn vu_perform(
         fail .Code(STATUS_INVALID_PARAMETER)
     }
     guest_write_slice(context, ctx.view_of())
-    port_guest_mem.GuestMemSys.wr_u64(frame, res.frame)
+    let _ = win32_rt_base.wr_u64_io(frame, res.frame)
     if machine != 0u64 && res.machine {
-        port_guest_mem.GuestMemSys.wr_u8(machine, 1u8)
+        let _ = win32_rt_base.wr_u8_io(machine, 1u8)
     }
     if routine != 0u64 {
-        port_guest_mem.GuestMemSys.wr_u64(routine, res.routine)
+        let _ = win32_rt_base.wr_u64_io(routine, res.routine)
     }
     if res.has_data {
-        port_guest_mem.GuestMemSys.wr_u64(data, res.data)
+        let _ = win32_rt_base.wr_u64_io(data, res.data)
     }
     if pointers != 0u64 {
         for i in 0u64..32u64 {
             if saved[i] != 0u64 {
-                port_guest_mem.GuestMemSys.wr_u64(pointers + i * 8u64, saved[i])
+                let _ = win32_rt_base.wr_u64_io(pointers + i * 8u64, saved[i])
             }
         }
     }
@@ -819,7 +819,7 @@ pub fn rtl_virtual_unwind2(
     high: u64,
     routine: u64,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     if flags != 0u32 {
         return STATUS_NOT_SUPPORTED
     }

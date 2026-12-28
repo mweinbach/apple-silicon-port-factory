@@ -29,25 +29,25 @@ priv struct AnsiSpan {
 // Unaligned intrusive RTL_SPLAY_LINKS helpers (parent@0, left@8, right@16)
 // ---------------------------------------------------------------------------
 
-priv fn splay_parent(n: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.rd_u64(n)
+priv fn splay_parent(n: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    (win32_rt_base.rd_u64_io(n) ?? 0u64)
 }
-priv fn splay_set_parent(n: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.wr_u64(n, v)
+priv fn splay_set_parent(n: u64, v: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    let _ = win32_rt_base.wr_u64_io(n, v)
 }
-priv fn splay_child(n: u64, right: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.rd_u64(n + if right { 16u64 } else { 8u64 })
+priv fn splay_child(n: u64, right: bool) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    (win32_rt_base.rd_u64_io(n + if right { 16u64 } else { 8u64 }) ?? 0u64)
 }
-priv fn splay_set_child(n: u64, right: bool, v: u64) needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.wr_u64(n + if right { 16u64 } else { 8u64 }, v)
+priv fn splay_set_child(n: u64, right: bool, v: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    let _ = win32_rt_base.wr_u64_io(n + if right { 16u64 } else { 8u64 }, v)
 }
 
-priv fn splay_attach(parent: u64, right: bool, node: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn splay_attach(parent: u64, right: bool, node: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     splay_set_child(parent, right, node)
     if node != 0u64 { splay_set_parent(node, parent) }
 }
 
-priv fn splay_replace(old: u64, new: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn splay_replace(old: u64, new: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = splay_parent(old)
     if p != old {
         splay_attach(p, splay_child(p, true) == old, new)
@@ -56,7 +56,7 @@ priv fn splay_replace(old: u64, new: u64) needs { port_guest_mem.GuestMemSys } {
     }
 }
 
-priv fn splay_extreme(node_in: u64, right: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn splay_extreme(node_in: u64, right: bool) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let node = node_in
     while node != 0u64 {
         let next = splay_child(node, right)
@@ -66,7 +66,7 @@ priv fn splay_extreme(node_in: u64, right: bool) -> u64 needs { port_guest_mem.G
     node
 }
 
-priv fn splay_promote(node: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn splay_promote(node: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let parent = splay_parent(node)
     let right = splay_child(parent, true) == node
     let inner = splay_child(node, !right)
@@ -75,7 +75,7 @@ priv fn splay_promote(node: u64) needs { port_guest_mem.GuestMemSys } {
     splay_attach(node, !right, parent)
 }
 
-priv fn splay_node(node: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn splay_node(node: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     while node != 0u64 && splay_parent(node) != node {
         let parent = splay_parent(node)
         let grand = splay_parent(parent)
@@ -88,7 +88,7 @@ priv fn splay_node(node: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
     node
 }
 
-priv fn splay_delete(node: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn splay_delete(node: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if node == 0u64 { return 0u64 }
     let parent = splay_parent(node)
     let left = splay_child(node, false)
@@ -113,7 +113,7 @@ priv fn splay_delete(node: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
 // Prefix table helpers
 // ---------------------------------------------------------------------------
 
-priv fn pfx_writable(p: u64, len: u64) -> bool needs { NtdllDHost } {
+priv fn pfx_writable(p: u64, len: u64) -> bool needs { NtdllDHost, win32_rt_base.GuestIo } {
     p != 0u64 && guest_writable(p, len)
 }
 
@@ -132,57 +132,57 @@ priv fn pfx_owner(link: u64) -> Option<u64> {
     checked_sub64(link, PFX_LINKS_OFF)
 }
 
-priv fn pfx_tag(head: u64) -> i16 needs { port_guest_mem.GuestMemSys } {
-    u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(head))
+priv fn pfx_tag(head: u64) -> i16 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    u16_to_i16((win32_rt_base.rd_u16_io(head) ?? 0u16))
 }
-priv fn pfx_set_tag(head: u64, v: i16) needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.wr_u16(head, i16_to_u16(v))
+priv fn pfx_set_tag(head: u64, v: i16) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    let _ = win32_rt_base.wr_u16_io(head, i16_to_u16(v))
 }
-priv fn pfx_depth(head: u64) -> i16 needs { port_guest_mem.GuestMemSys } {
-    u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(head + 2u64))
+priv fn pfx_depth(head: u64) -> i16 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    u16_to_i16((win32_rt_base.rd_u16_io(head + 2u64) ?? 0u16))
 }
-priv fn pfx_set_depth(head: u64, v: i16) needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.wr_u16(head + 2u64, i16_to_u16(v))
+priv fn pfx_set_depth(head: u64, v: i16) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    let _ = win32_rt_base.wr_u16_io(head + 2u64, i16_to_u16(v))
 }
-priv fn pfx_next(head: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.rd_u64(head + 8u64)
+priv fn pfx_next(head: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    (win32_rt_base.rd_u64_io(head + 8u64) ?? 0u64)
 }
-priv fn pfx_set_next(head: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.wr_u64(head + 8u64, v)
+priv fn pfx_set_next(head: u64, v: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    let _ = win32_rt_base.wr_u64_io(head + 8u64, v)
 }
-priv fn pfx_entry_prefix(entry: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.rd_u64(entry + 40u64)
+priv fn pfx_entry_prefix(entry: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    (win32_rt_base.rd_u64_io(entry + 40u64) ?? 0u64)
 }
-priv fn pfx_set_entry_prefix(entry: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.wr_u64(entry + 40u64, v)
+priv fn pfx_set_entry_prefix(entry: u64, v: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    let _ = win32_rt_base.wr_u64_io(entry + 40u64, v)
 }
 
-priv fn pfx_counted(name_va: u64) -> Option<AnsiSpan> needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+priv fn pfx_counted(name_va: u64) -> Option<AnsiSpan> needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 || !guest_readable(name_va, 16u64) { return .None }
-    let len = port_guest_mem.GuestMemSys.rd_u16(name_va)
-    let max = port_guest_mem.GuestMemSys.rd_u16(name_va + 2u64)
-    let buf = port_guest_mem.GuestMemSys.rd_u64(name_va + 8u64)
+    let len = (win32_rt_base.rd_u16_io(name_va) ?? 0u16)
+    let max = (win32_rt_base.rd_u16_io(name_va + 2u64) ?? 0u16)
+    let buf = (win32_rt_base.rd_u64_io(name_va + 8u64) ?? 0u64)
     if len == 0u16 || len > max || buf == 0u64 || !guest_readable(buf, len.to_u64()) {
         return .None
     }
     .Some(AnsiSpan { len, max, buf })
 }
 
-priv fn pfx_compare_ansi(left: AnsiSpan, right: AnsiSpan) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn pfx_compare_ansi(left: AnsiSpan, right: AnsiSpan) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let n = if left.len < right.len { left.len.to_u64() } else { right.len.to_u64() }
     for i in 0u64..n {
-        let a = u8_to_i32(port_guest_mem.GuestMemSys.rd_u8(left.buf + i))
-        let b = u8_to_i32(port_guest_mem.GuestMemSys.rd_u8(right.buf + i))
+        let a = u8_to_i32((win32_rt_base.rd_u8_io(left.buf + i) ?? 0u8))
+        let b = u8_to_i32((win32_rt_base.rd_u8_io(right.buf + i) ?? 0u8))
         if a != b { return a - b }
     }
     left.len.to_i32() - right.len.to_i32()
 }
 
-priv fn pfx_components(name: AnsiSpan) -> Option<i16> needs { port_guest_mem.GuestMemSys } {
+priv fn pfx_components(name: AnsiSpan) -> Option<i16> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let count: i32 = 1i32
     if name.len > 1u16 {
         for i in 0u64..name.len.to_u64() {
-            if port_guest_mem.GuestMemSys.rd_u8(name.buf + i) == PFX_SEP {
+            if (win32_rt_base.rd_u8_io(name.buf + i) ?? 0u8) == PFX_SEP {
                 if count >= 32767i32 { return .None }
                 count += 1i32
             }
@@ -191,16 +191,16 @@ priv fn pfx_components(name: AnsiSpan) -> Option<i16> needs { port_guest_mem.Gue
     .Some(count.to_i16())
 }
 
-priv fn pfx_shorten(mut name: AnsiSpan) needs { port_guest_mem.GuestMemSys } {
+priv fn pfx_shorten(mut name: AnsiSpan) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     while name.len > 1u16 {
         name.len -= 1u16
-        if port_guest_mem.GuestMemSys.rd_u8(name.buf + name.len.to_u64()) == PFX_SEP {
+        if (win32_rt_base.rd_u8_io(name.buf + name.len.to_u64()) ?? 0u8) == PFX_SEP {
             return
         }
     }
 }
 
-priv fn pfx_valid_table(table: u64) -> bool needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+priv fn pfx_valid_table(table: u64) -> bool needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     pfx_writable(table, PFX_HEADER_SIZE) && pfx_tag(table) == PFX_TABLE && pfx_depth(table) == 0i16
 }
 
@@ -211,7 +211,7 @@ priv enum NextRoot {
     Invalid
 }
 
-priv fn pfx_next_root(table: u64, previous: u64) -> NextRoot needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+priv fn pfx_next_root(table: u64, previous: u64) -> NextRoot needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     let head = pfx_next(previous)
     if head == table { return .End }
     let root = head
@@ -238,7 +238,7 @@ priv fn pfx_position(
     table: u64,
     depth: i16,
     candidate: u64,
-) -> Option<PosResult> needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> Option<PosResult> needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     let previous = table
     while true {
         match pfx_next_root(table, previous) {
@@ -259,7 +259,7 @@ priv fn pfx_position(
     .None
 }
 
-priv fn pfx_publish(previous: u64, old: u64, new: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn pfx_publish(previous: u64, old: u64, new: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let next = if old != 0u64 {
         let n = pfx_next(old)
         pfx_set_tag(old, PFX_CHILD)
@@ -284,7 +284,7 @@ priv enum PfxSearch {
     Invalid
 }
 
-priv fn pfx_children(node: u64) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+priv fn pfx_children(node: u64) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     let ln = pfx_links(node)
     let depth = pfx_depth(node)
     let left_link = splay_child(ln, false)
@@ -323,7 +323,7 @@ priv fn pfx_search(
     root: u64,
     key: AnsiSpan,
     candidate: u64,
-) -> PfxSearch needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> PfxSearch needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     let node = root
     while true {
         let .Some(pair) = pfx_children(node) else { return .Invalid }
@@ -347,7 +347,7 @@ priv fn pfx_search(
     .Invalid
 }
 
-pub fn pfx_initialize(table: u64) needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+pub fn pfx_initialize(table: u64) needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     if pfx_writable(table, PFX_HEADER_SIZE) {
         pfx_set_tag(table, PFX_TABLE)
         pfx_set_depth(table, 0i16)
@@ -359,7 +359,7 @@ pub fn pfx_insert_prefix(
     table: u64,
     prefix: u64,
     entry: u64,
-) -> u8 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> u8 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     if !pfx_valid_table(table)
         || !pfx_writable(entry, PFX_ENTRY_SIZE)
         || pfx_overlaps_entry(entry, table, PFX_HEADER_SIZE)
@@ -402,7 +402,7 @@ pub fn pfx_insert_prefix(
 pub fn pfx_find_prefix(
     table: u64,
     name: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     if !pfx_valid_table(table) { return 0u64 }
     let .Some(key0) = pfx_counted(name) else { return 0u64 }
     let key = key0
@@ -437,7 +437,7 @@ pub fn pfx_find_prefix(
 pub fn pfx_remove_prefix(
     table: u64,
     entry: u64,
-) needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     if !pfx_valid_table(table) || !pfx_writable(entry, PFX_ENTRY_SIZE) { return }
     let tag = pfx_tag(entry)
     if tag != PFX_ROOT && tag != PFX_CHILD { return }

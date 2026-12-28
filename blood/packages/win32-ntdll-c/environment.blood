@@ -82,7 +82,7 @@ priv fn env_find_value_in_units(st: NtdllCState, block: [u16], key: [u16]) -> Op
     .None
 }
 
-priv fn env_find_value(st: NtdllCState, env_va: u64, key: [u16]) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+priv fn env_find_value(st: NtdllCState, env_va: u64, key: [u16]) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if key.is_empty() { return .None }
     if env_va == 0u64 {
         let snap = env_process_block_units(st)
@@ -105,7 +105,7 @@ priv fn env_find_value(st: NtdllCState, env_va: u64, key: [u16]) -> Option<Vec<u
     .None
 }
 
-priv fn env_read_counted_u16(desc_va: u64) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+priv fn env_read_counted_u16(desc_va: u64) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if desc_va == 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
     let .Some(d) = rd_unicode_desc(desc_va) else { return .Err(STATUS_INVALID_PARAMETER) }
     if (d.len & 1u16) != 0u16 || (d.len != 0u16 && d.buf == 0u64) {
@@ -117,7 +117,7 @@ priv fn env_read_counted_u16(desc_va: u64) -> Result<Vec<u16>, u32> needs { port
     .Ok(move units)
 }
 
-pub fn rtl_create_environment(mut st: NtdllCState, inherit: u8, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+pub fn rtl_create_environment(mut st: NtdllCState, inherit: u8, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return STATUS_INVALID_PARAMETER }
     let data: Vec<u16> = if inherit != 0u8 {
         env_process_block_units(st)
@@ -150,7 +150,7 @@ pub fn rtl_destroy_environment(mut st: NtdllCState, env_va: u64) -> u32 needs { 
     }
 }
 
-priv fn env_decode_block(block_va: u64, bytes: u64) -> Option<Vec<EnvPair>> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+priv fn env_decode_block(block_va: u64, bytes: u64) -> Option<Vec<EnvPair>> needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if bytes < 2u64 || !probe_read(block_va, bytes) { return .None }
     let units = bytes / 2u64
     let vars: Vec<EnvPair> = []
@@ -185,7 +185,7 @@ priv fn env_decode_block(block_va: u64, bytes: u64) -> Option<Vec<EnvPair>> need
     .None
 }
 
-pub fn rtl_set_current_environment(mut st: NtdllCState, new_va: u64, old_va: u64) needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+pub fn rtl_set_current_environment(mut st: NtdllCState, new_va: u64, old_va: u64) needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let .Some(bytes) = heap_size_in_process(st, new_va) else { return }
     if old_va != 0u64 {
         let overlaps = old_va < sat_add64(new_va, bytes) && sat_add64(old_va, 8u64) > new_va
@@ -235,7 +235,7 @@ pub fn rtl_set_environment_variable(
     env_ptr_va: u64,
     name_va: u64,
     value_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 { return STATUS_INVALID_PARAMETER_1 }
     let key = match env_read_counted_u16(name_va) {
         .Ok(k) => k
@@ -362,7 +362,7 @@ pub fn rtl_set_environment_variable(
     STATUS_SUCCESS
 }
 
-priv fn env_write_u16_value(value: [u16], out_va: u64, cap: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn env_write_u16_value(value: [u16], out_va: u64, cap: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !value.is_empty() {
         let raw = u16_slice_to_le_bytes(value)
         wr_bytes_raw(out_va, raw.view_of())
@@ -380,7 +380,7 @@ pub fn rtl_query_environment_variable(
     value_va: u64,
     cap: u64,
     len_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let max_units: u64 = 0x3FFF_FFFF_FFFF_FFFFu64
     if len_va == 0u64
         || (name_va == 0u64 && name_len != 0u64)
@@ -409,7 +409,7 @@ pub fn rtl_query_environment_variable_u(
     env_va: u64,
     name_va: u64,
     value_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if value_va == 0u64 { return STATUS_INVALID_PARAMETER }
     let key = match env_read_counted_u16(name_va) {
         .Ok(k) => k
@@ -435,7 +435,7 @@ pub fn env_expand_units(
     st: NtdllCState,
     env_va: u64,
     input: [u16],
-) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let out: Vec<u16> = []
     let pos: u64 = 0u64
     let n = input.len()
@@ -474,7 +474,7 @@ pub fn rtl_expand_environment_strings(
     dst_va: u64,
     cap: u64,
     required_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let max_units: u64 = 0x3FFF_FFFF_FFFF_FFFFu64
     if (src_va == 0u64 && src_len != 0u64) || src_len > max_units {
         return STATUS_INVALID_PARAMETER
@@ -562,7 +562,7 @@ pub fn rtl_expand_environment_strings_u(
     src_va: u64,
     dst_va: u64,
     required_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if src_va == 0u64 || dst_va == 0u64 { return STATUS_INVALID_PARAMETER }
     let .Some(input) = rd_unicode_desc(src_va) else { return STATUS_ACCESS_VIOLATION }
     let .Some(output) = rd_unicode_desc(dst_va) else { return STATUS_ACCESS_VIOLATION }

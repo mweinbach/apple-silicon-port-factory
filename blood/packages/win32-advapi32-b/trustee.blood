@@ -61,7 +61,7 @@ pub fn parse_object_ace(ace: ParsedAce) -> ObjectAce fails { HostWin32Error } {
     ObjectAce { mask, flags, object_guid, inherited_guid, sid, sid_offset: pos }
 }
 
-priv fn write_trustee(out: u64, form: u32, kind: u32, value: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn write_trustee(out: u64, form: u32, kind: u32, value: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out == 0u64 { return }
     let _ = guest_write_u64(out, 0u64)
     let _ = guest_write_u32(out + 8u64, 0u32)
@@ -71,19 +71,19 @@ priv fn write_trustee(out: u64, form: u32, kind: u32, value: u64) needs { port_g
     let _ = guest_write_u64(out + 24u64, value)
 }
 
-pub fn build_trustee_with_name_a(out: u64, name: u64) needs { port_guest_mem.GuestMemSys } {
+pub fn build_trustee_with_name_a(out: u64, name: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_trustee(out, TRUSTEE_IS_NAME, TRUSTEE_IS_UNKNOWN, name)
 }
 
-pub fn build_trustee_with_name_w(out: u64, name: u64) needs { port_guest_mem.GuestMemSys } {
+pub fn build_trustee_with_name_w(out: u64, name: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_trustee(out, TRUSTEE_IS_NAME, TRUSTEE_IS_UNKNOWN, name)
 }
 
-pub fn build_trustee_with_sid_a(out: u64, sid: u64) needs { port_guest_mem.GuestMemSys } {
+pub fn build_trustee_with_sid_a(out: u64, sid: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_trustee(out, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, sid)
 }
 
-pub fn build_trustee_with_sid_w(out: u64, sid: u64) needs { port_guest_mem.GuestMemSys } {
+pub fn build_trustee_with_sid_w(out: u64, sid: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_trustee(out, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, sid)
 }
 
@@ -101,7 +101,7 @@ pub fn build_trustee_with_objects_and_name(
     object: u64,
     inherited: u64,
     name: u64,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out == 0u64 || objects == 0u64 { return }
     let _ = guest_write_u32(objects, objects_present_bits(object, inherited))
     let _ = guest_write_u32(objects + 4u64, object_type)
@@ -117,7 +117,7 @@ pub fn build_trustee_with_objects_and_sid(
     object: u64,
     inherited: u64,
     sid: u64,
-) needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if out == 0u64 || objects == 0u64 { return }
     let _ = guest_write_u32(objects, objects_present_bits(object, inherited))
     if object != 0u64 {
@@ -139,19 +139,19 @@ pub fn build_trustee_with_objects_and_sid(
     write_trustee(out, TRUSTEE_IS_OBJECTS_AND_SID, TRUSTEE_IS_UNKNOWN, objects)
 }
 
-pub fn get_trustee_form(trustee: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+pub fn get_trustee_form(trustee: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if trustee == 0u64 { return TRUSTEE_BAD_FORM }
-    port_guest_mem.GuestMemSys.rd_u32(trustee + 12u64)
+    (win32_rt_base.rd_u32_io(trustee + 12u64) ?? 0u32)
 }
 
-pub fn get_trustee_name(trustee: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn get_trustee_name(trustee: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if trustee == 0u64 { return 0u64 }
-    port_guest_mem.GuestMemSys.rd_u64(trustee + 24u64)
+    (win32_rt_base.rd_u64_io(trustee + 24u64) ?? 0u64)
 }
 
-pub fn get_trustee_type(trustee: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+pub fn get_trustee_type(trustee: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if trustee == 0u64 { return TRUSTEE_IS_UNKNOWN }
-    port_guest_mem.GuestMemSys.rd_u32(trustee + 16u64)
+    (win32_rt_base.rd_u32_io(trustee + 16u64) ?? 0u32)
 }
 
 pub fn build_explicit_access_with_name_a(
@@ -160,7 +160,7 @@ pub fn build_explicit_access_with_name_a(
     permissions: u32,
     mode: u32,
     inheritance: u32,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out == 0u64 { return }
     let _ = guest_write_u32(out, permissions)
     let _ = guest_write_u32(out + 4u64, mode)
@@ -180,7 +180,7 @@ pub fn build_security_descriptor_a(
     old: u64,
     size: u64,
     descriptor: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     build_security_descriptor_inner(mut state, owner, group, access_count, access, audit_count, audit, old, size, descriptor, true)
 }
 
@@ -222,7 +222,7 @@ priv fn alloc_named_trustee(
     mut state: Advapi32BState,
     sid: [u8],
     output: TrusteeOutput,
-) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } fails { HostWin32Error } {
     if sid.len() == 0u64 { return 0u64 }
     let (name_bytes, kind) = account_name_for_trustee(state, sid, output)?
     let .Ok(size) = (try port_bytes.checked_add_u64(32u64, name_bytes.len())) else {
@@ -348,7 +348,7 @@ priv fn build_explicit_list(
     mut state: Advapi32BState,
     acl: [u8],
     output: TrusteeOutput,
-) -> (u32, u64) needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+) -> (u32, u64) needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } fails { HostWin32Error } {
     if acl.len() == 0u64 { return (0u32, 0u64) }
     if acl.len() < 8u64 || rd16(acl, 2u64).to_u64() != acl.len() {
         fail HostWin32Error { code: ERROR_INVALID_ACL }
@@ -419,7 +419,7 @@ pub fn get_explicit_entries_from_acl(
     acl: u64,
     count: u64,
     list: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let ranges: Vec<(u64, u64)> = [(count, 4u64), (list, 8u64)]
     if acl == 0u64 || count == 0u64 || list == 0u64 || !valid_outputs(ranges.view_of()) {
         return ERROR_INVALID_PARAMETER
@@ -447,7 +447,7 @@ priv fn lookup_sd_parts_inner(
     audit_list: u64,
     sd: u64,
     output: TrusteeOutput,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let ranges: Vec<(u64, u64)> = [
         (owner, 8u64),
         (group, 8u64),
@@ -535,7 +535,7 @@ pub fn lookup_security_descriptor_parts_a(
     audit_count: u64,
     audit_list: u64,
     sd: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     lookup_sd_parts_inner(mut state, owner, group, access_count, access_list, audit_count, audit_list, sd, .Ansi)
 }
 
@@ -548,6 +548,6 @@ pub fn lookup_security_descriptor_parts_w(
     audit_count: u64,
     audit_list: u64,
     sd: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     lookup_sd_parts_inner(mut state, owner, group, access_count, access_list, audit_count, audit_list, sd, .Wide)
 }

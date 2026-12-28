@@ -40,7 +40,7 @@ priv fn op_cert_duplicate_certificate_chain(a: Win64Args) -> u64 needs { port_gu
     }
 }
 
-priv fn validity_at(time_va: u64, bounds_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+priv fn validity_at(time_va: u64, bounds_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     if !can_read_guest(bounds_va, 16u64) { return -1 }
     let t = if time_va == 0u64 {
         Crypt32CoreHost.now_filetime()
@@ -60,7 +60,7 @@ priv fn validity_at(time_va: u64, bounds_va: u64) -> i32 needs { port_guest_mem.
     }
 }
 
-priv fn cert_verify_time_validity(time_va: u64, cert_info_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+priv fn cert_verify_time_validity(time_va: u64, cert_info_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     if cert_info_va == 0u64 { return 0 }
     // `CERT_INFO.NotBefore` at +64, `NotAfter` at +72.
     let .Some(bounds) = checked_add64(cert_info_va, 64u64) else { return -1 }
@@ -68,12 +68,12 @@ priv fn cert_verify_time_validity(time_va: u64, cert_info_va: u64) -> i32 needs 
 }
 
 /// `CertVerifyTimeValidity(time, cert_info) -> LONG`.
-priv fn op_cert_verify_time_validity(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+priv fn op_cert_verify_time_validity(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     cert_verify_time_validity(a.rcx, a.rdx)
 }
 
 /// `CertVerifyCRLTimeValidity(time, crl_info) -> LONG`.
-priv fn op_cert_verify_crl_time_validity(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+priv fn op_cert_verify_crl_time_validity(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     let crl = a.rdx
     if crl == 0u64 {
         set_last_error(ERROR_INVALID_PARAMETER)
@@ -85,7 +85,7 @@ priv fn op_cert_verify_crl_time_validity(a: Win64Args) -> i32 needs { port_guest
 }
 
 /// `CertVerifyValidityNesting(subject_info, issuer_info) -> BOOL`.
-priv fn op_cert_verify_validity_nesting(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+priv fn op_cert_verify_validity_nesting(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     let subject = a.rcx
     let issuer = a.rdx
     if subject == 0u64 || issuer == 0u64 { return WIN32_FALSE }
@@ -97,7 +97,7 @@ priv fn op_cert_verify_validity_nesting(a: Win64Args) -> i32 needs { port_guest_
 }
 
 /// `CertVerifySubjectCertificateContext(subject, issuer, pdw_flags) -> BOOL`.
-priv fn op_cert_verify_subject_certificate_context(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+priv fn op_cert_verify_subject_certificate_context(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     let subject = a.rcx
     let issuer = a.rdx
     let flags_ptr = a.r8
@@ -174,7 +174,7 @@ priv struct ChainFindFilter {
 priv fn read_chain_find_filter(
     input_va: u64,
     flags: u32,
-) -> Result<ChainFindFilter, u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+) -> Result<ChainFindFilter, u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     if !can_read_guest(input_va, 56u64)
         || (flags & 0xFFFF_3FF0u32) != 0u32
         || (flags & (CERT_CHAIN_FIND_BY_ISSUER_NO_KEY_FLAG | CERT_CHAIN_FIND_BY_ISSUER_COMPARE_KEY_FLAG))
@@ -254,7 +254,7 @@ priv fn read_chain_find_filter(
     })
 }
 
-priv fn read_cert_context_der(ctx_va: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+priv fn read_cert_context_der(ctx_va: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     if !can_read_guest(ctx_va, 40u64) { return .Err(E_INVALIDARG_U32) }
     let pb = rd_u64(ctx_va + 8u64)
     let cb = rd_u32(ctx_va + 16u64).to_u64()
@@ -267,7 +267,7 @@ priv fn read_cert_context_der(ctx_va: u64) -> Result<Vec<u8>, u32> needs { port_
 priv fn chain_find_consider(
     filter: ChainFindFilter,
     leaf: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     if filter.usage_oid is .Some(want) {
         let .Ok(der) = read_cert_context_der(leaf) else { return false }
         let prop = Crypt32CoreHost.cert_eku_property_oids(leaf)
@@ -311,7 +311,7 @@ priv fn chain_find_match_issuer(
 priv fn op_cert_find_chain_in_store(
     mut state: Crypt32CoreState,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     let store_h = a.rcx
     let encoding = low_u32(a.rdx)
     let flags = low_u32(a.r8)
@@ -393,7 +393,7 @@ priv fn op_cert_find_chain_in_store(
 priv fn crl_info_find_serial(
     cert_info_va: u64,
     crl_info_va: u64,
-) -> Result<bool, u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+) -> Result<bool, u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     if !can_read_guest(cert_info_va, 208u64) || !can_read_guest(crl_info_va, 96u64) {
         return .Err(ERROR_INVALID_PARAMETER)
     }
@@ -418,7 +418,7 @@ priv fn crl_info_find_serial(
 }
 
 /// `CertVerifyCRLRevocation(encoding, cert_info, count, crl_infos) -> BOOL`.
-priv fn op_cert_verify_crl_revocation(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+priv fn op_cert_verify_crl_revocation(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     let cert_info = a.rdx
     let count = low_u32(a.r8).to_u64()
     let crls = a.r9
@@ -707,7 +707,7 @@ priv struct RevParams {
     pub when: u64
 }
 
-priv fn read_rev_params(ptr: u64) -> Result<RevParams, u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+priv fn read_rev_params(ptr: u64) -> Result<RevParams, u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     let out = RevParams {
         issuer: 0u64
         additional: []
@@ -761,7 +761,7 @@ priv fn rev_verify_one(
     params: RevParams,
     target: u64,
     chain_parent: u64,
-) -> Result<(), (u32, u32)> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+) -> Result<(), (u32, u32)> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     let der = match read_cert_context_der(target) {
         .Ok(v) => move v
         .Err(e) => return .Err((e, 0u32))
@@ -835,7 +835,7 @@ priv fn rev_report(
     index: u32,
     err_code: u32,
     reason: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     wr_u32(status_va + 4u64, index)
     wr_u32(status_va + 8u64, err_code)
     wr_u32(status_va + 12u64, reason)
@@ -847,7 +847,7 @@ priv fn rev_report(
 }
 
 /// `CertVerifyRevocation(encoding, kind, count, contexts, flags, params, status) -> BOOL`.
-priv fn op_cert_verify_revocation(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+priv fn op_cert_verify_revocation(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     let encoding = low_u32(a.rcx)
     let kind = low_u32(a.rdx)
     let count = low_u32(a.r8).to_u64()

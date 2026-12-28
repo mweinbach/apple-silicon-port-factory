@@ -26,7 +26,7 @@ priv fn prov_read_file_bytes(
     name_va: u64,
     limit: u64,
     pe: bool,
-) -> Vec<u8> needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     let opened = handle == 0u64 || handle == INVALID_HANDLE_VALUE
     let h = handle
     if opened {
@@ -68,7 +68,7 @@ priv fn prov_verify_image(bytes: [u8]) -> SignedSubject needs { WintrustExtHost 
     }
 }
 
-priv fn prov_verify_subject(wtd: u64) -> SignedSubject needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+priv fn prov_verify_subject(wtd: u64) -> SignedSubject needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     let info = g_read_u64(wtd, 40u64)?
     let size = g_read_u32(info, 0u64)?
     let choice = g_read_u32(wtd, 32u64)?
@@ -133,7 +133,7 @@ priv fn prov_insert_leaf(
     cert: u64,
     when_ft: u64,
     info_va: u64,
-) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+) needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     let _ = prov_cert_der(cert)?
     let rec = Vec.zeroed_u8(SIGNER_SIZE)
     store_u32_le(mut rec, 0u64, SIGNER_SIZE.to_u32())
@@ -147,7 +147,7 @@ priv fn prov_load_certificate(
     mut state: WintrustExtState,
     data: u64,
     info: u64,
-) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+) needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     let size = g_read_u32(info, 0u64)?
     if size < 24u32 { fail wt_err(ERROR_INVALID_PARAMETER) }
     let cert = g_read_u64(info, 16u64)?
@@ -170,7 +170,7 @@ priv fn prov_load_certificate(
     g_put_u64(data, PD_OFF_SYS_TIME, time_ft)?
 }
 
-priv fn op_softpub_load_message(mut state: WintrustExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+priv fn op_softpub_load_message(mut state: WintrustExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let data = a.rcx
     let .Ok(slots) = try prov_errors_slot(data, STEP_FINAL_OBJECT) else { return S_FALSE }
     let res = try {
@@ -234,7 +234,7 @@ priv fn prov_has_message(state: WintrustExtState, data: u64) -> bool {
     state.prov_messages.contains(data)
 }
 
-priv fn prov_msg_remove(mut state: WintrustExtState, data: u64) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+priv fn prov_msg_remove(mut state: WintrustExtState, data: u64) needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     let handle = g_read_u64(data, PD_OFF_MSG)?
     let expected = match state.prov_messages.get_view(data) {
         .Some(m) => m.message
@@ -251,7 +251,7 @@ priv fn prov_init_sig_state(
     mut state: WintrustExtState,
     data: u64,
     message: u64,
-) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+) needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     if g_read_u32(data, 0u64)?.to_u64() < PROVIDER_SIZE + 8u64 { return }
     if g_read_u64(data, PROVIDER_SIZE)? != 0u64 { fail wt_err(ERROR_INVALID_PARAMETER) }
     let ss = prov_allocate(mut state, data, .Signature, 64u64)?
@@ -268,7 +268,7 @@ priv fn prov_init_sig_state(
     g_put_u64(data, PROVIDER_SIZE, ss)?
 }
 
-priv fn op_softpub_load_signature(mut state: WintrustExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+priv fn op_softpub_load_signature(mut state: WintrustExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let data = a.rcx
     let .Ok(slots) = try prov_errors_slot(data, STEP_FINAL_SIGNATURE) else { return S_FALSE }
     let res = try {
@@ -332,7 +332,7 @@ priv fn op_softpub_load_signature(mut state: WintrustExtState, a: Win64Args) -> 
     }
 }
 
-priv fn prov_valid_signature(state: WintrustExtState, data: u64) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+priv fn prov_valid_signature(state: WintrustExtState, data: u64) needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     prov_check_data(data)?
     if g_read_u32(data, PD_OFF_CS_SIGNERS)? != 1u32 { fail wt_err(TRUST_E_NOSIGNATURE_U32) }
     let current = prov_signer(data, 0u64)?
@@ -386,7 +386,7 @@ priv fn prov_valid_signature(state: WintrustExtState, data: u64) needs { port_gu
     }
 }
 
-priv fn op_wt_helper_cert_check_valid_signature(state: WintrustExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+priv fn op_wt_helper_cert_check_valid_signature(state: WintrustExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     match try prov_valid_signature(state, a.rcx) {
         .Ok(_) => S_OK
         .Err(e) => {

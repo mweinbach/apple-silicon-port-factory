@@ -42,7 +42,7 @@ priv struct ResEntries {
 priv fn res_read(
     addr: u64,
     n: u64,
-) -> Vec<u8> needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     let .Some(v) = safe_read_vec(addr, n) else {
         fail .Code(STATUS_ACCESS_VIOLATION)
     }
@@ -52,7 +52,7 @@ priv fn res_read(
 priv fn res_filter_field(
     at: u64,
     n: u64,
-) -> Vec<u8> needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if !guest_readable(at, n) {
         fail .Code(STATUS_ACCESS_VIOLATION)
     }
@@ -70,7 +70,7 @@ priv fn res_bytes(
     tree: GuestImage,
     offset: u64,
     length: u64,
-) -> Vec<u8> needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if length == 0u64 { return [] }
     let at = res_address(tree, offset, length)?
     res_read(at, length)?
@@ -96,7 +96,7 @@ priv fn cmp_u16_slice(a: [u16], b: [u16]) -> i32 {
 
 priv fn res_key_from_value(
     value: u64,
-) -> ResourceKey needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> ResourceKey needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if value < 0x10000u64 {
         return .Id(low_u16(value))
     }
@@ -108,7 +108,7 @@ priv fn res_key_from_value(
 
 priv fn res_key_from_info(
     field: u64,
-) -> ResourceKey needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> ResourceKey needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     let raw = res_filter_field(field, 8u64)?
     res_key_from_value(le_u64(raw.view_of(), 0u64))?
 }
@@ -116,7 +116,7 @@ priv fn res_key_from_info(
 priv fn res_entries_at(
     tree: GuestImage,
     offset: u64,
-) -> ResEntries needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> ResEntries needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     let hdr_at = res_address(tree, offset, 16u64)?
     let header = res_read(hdr_at, 16u64)?
     let named = le_u16(header.view_of(), 12u64).to_u64()
@@ -150,7 +150,7 @@ priv struct ResNameSpan {
 priv fn res_entries_name(
     ent: ResEntries,
     field: u32,
-) -> ResNameSpan needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> ResNameSpan needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if (field & RES_NAME_STRING_BIT) == 0u32 {
         fail .Code(STATUS_RESOURCE_DATA_NOT_FOUND)
     }
@@ -192,7 +192,7 @@ priv fn res_entries_find_name(
     ent: ResEntries,
     name: [u16],
     kind: ResTarget,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     let lo: u64 = 0u64
     let hi = ent.named
     while lo < hi {
@@ -218,7 +218,7 @@ priv fn res_entries_find(
     ent: ResEntries,
     key: ResourceKey,
     kind: ResTarget,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     match key {
         .Id(id) => res_entries_find_id(ent, id, kind)?
         .Name(name) => res_entries_find_name(ent, name.view_of(), kind)?
@@ -272,7 +272,7 @@ priv fn res_find_entry(
     info: u64,
     level: u32,
     target: ResTarget,
-) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     let offset: u64 = 0u64
     if level > 0u32 {
         let ent = res_entries_at(tree, offset)?
@@ -324,7 +324,7 @@ priv fn map_res_img_err(code: i32) -> i32 {
 pub fn open_resource_image(
     st: NtdllDState,
     module: u64,
-) -> ResourceImage needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> ResourceImage needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if !NtdllDHost.has_loader() {
         fail .Code(STATUS_RESOURCE_DATA_NOT_FOUND)
     }
@@ -398,7 +398,7 @@ priv struct ResPayload {
 priv fn res_image_payload(
     img: ResourceImage,
     entry: u64,
-) -> ResPayload needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> ResPayload needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     let .Some(offset) = checked_sub64(entry, img.tree.base) else {
         fail .Code(STATUS_RESOURCE_DATA_NOT_FOUND)
     }
@@ -423,7 +423,7 @@ pub fn ldr_find_resource_directory_u(
     info: u64,
     level: u32,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     if module == 0u64 { return STATUS_RESOURCE_DATA_NOT_FOUND }
     let img = match try open_resource_image(st, module) {
         .Ok(v) => v
@@ -445,7 +445,7 @@ pub fn ldr_find_resource_u(
     info: u64,
     level: u32,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     if module == 0u64 { return STATUS_RESOURCE_DATA_NOT_FOUND }
     let img = match try open_resource_image(st, module) {
         .Ok(v) => v
@@ -467,7 +467,7 @@ pub fn ldr_access_resource(
     entry: u64,
     data_out: u64,
     size_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     if module == 0u64 { return STATUS_RESOURCE_DATA_NOT_FOUND }
     let img = match try open_resource_image(st, module) {
         .Ok(v) => v
@@ -494,7 +494,7 @@ pub fn ldr_access_resource(
 priv fn res_message_entry(
     data: GuestImage,
     id: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     let cnt_at = res_address(data, 0u64, 4u64)?
     let cnt_b = res_read(cnt_at, 4u64)?
     let count = le_u32(cnt_b.view_of(), 0u64).to_u64()
@@ -535,7 +535,7 @@ priv fn find_message_inner(
     resource_type: u32,
     language: u32,
     id: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     let e0 = res_entries_at(img.tree, 0u64)?
     let k0 = res_key_from_value(resource_type.to_u64())?
     let .Some(o1) = res_entries_find(e0, k0, .Directory)? else {
@@ -560,7 +560,7 @@ pub fn rtl_find_message(
     language: u32,
     id: u32,
     output: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     if module == 0u64 { return STATUS_RESOURCE_DATA_NOT_FOUND }
     let img = match try open_resource_image(st, module) {
         .Ok(v) => v
@@ -629,7 +629,7 @@ priv fn rq_new(
     img: ResourceImage,
     info: u64,
     level: u32,
-) -> ResourceQuery needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> ResourceQuery needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     let f0: Option<ResourceKey> = .None
     let f1: Option<ResourceKey> = .None
     let f2_has = false
@@ -666,7 +666,7 @@ priv fn rq_selected(
     depth: u64,
     index: u64,
     item_off: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     let field = le_u32(ent.data.view_of(), item_off)
     if index >= ent.named {
         if field > 0xFFFFu32 {
@@ -714,7 +714,7 @@ priv fn rq_scan(
     mut q: ResourceQuery,
     depth: u64,
     offset: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     let cache_key = (depth << 48u64) | (offset & 0x0000_FFFF_FFFF_FFFFu64)
     if q.directories.lookup(cache_key) is .Some(idx) {
         return idx
@@ -780,7 +780,7 @@ priv fn rq_write(
     depth: u64,
     out: u64,
     capacity: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let used: u64 = 0u64
     let n = lists[list_idx].items.len()
     for i in 0u64..n {
@@ -802,12 +802,12 @@ priv fn rq_write(
             )
         } else {
             let dst = out + used * RES_RECORD_SIZE
-            port_guest_mem.GuestMemSys.wr_u64(dst, np0)
-            port_guest_mem.GuestMemSys.wr_u64(dst + 8u64, np1)
-            port_guest_mem.GuestMemSys.wr_u64(dst + 16u64, np2)
-            port_guest_mem.GuestMemSys.wr_u64(dst + 24u64, it.data)
-            port_guest_mem.GuestMemSys.wr_u32(dst + 32u64, it.size)
-            port_guest_mem.GuestMemSys.wr_u32(dst + 36u64, 0u32)
+            let _ = win32_rt_base.wr_u64_io(dst, np0)
+            let _ = win32_rt_base.wr_u64_io(dst + 8u64, np1)
+            let _ = win32_rt_base.wr_u64_io(dst + 16u64, np2)
+            let _ = win32_rt_base.wr_u64_io(dst + 24u64, it.data)
+            let _ = win32_rt_base.wr_u32_io(dst + 32u64, it.size)
+            let _ = win32_rt_base.wr_u32_io(dst + 36u64, 0u32)
             used += 1u64
         }
     }
@@ -821,7 +821,7 @@ priv fn enumerate_resources_inner(
     count_va: u64,
     capacity: u32,
     output: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     let q = rq_new(img, info, level) catch { NtErr.Code(c) => return c }
     let root_idx = match try rq_scan(mut q, 0u64, 0u64) {
         .Ok(v) => v
@@ -850,7 +850,7 @@ priv fn enumerate_resources_inner(
         }
         let _ = rq_write(q.lists.view_of(), root_idx, 0u64, 0u64, 0u64, 0u64, output, take.to_u64())
     }
-    port_guest_mem.GuestMemSys.wr_u32(count_va, total)
+    let _ = win32_rt_base.wr_u32_io(count_va, total)
     if take < total { STATUS_INFO_LENGTH_MISMATCH } else { STATUS_SUCCESS }
 }
 
@@ -861,12 +861,12 @@ pub fn ldr_enum_resources(
     level: u32,
     count_va: u64,
     output: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     if count_va == 0u64 || !guest_writable(count_va, 4u64) {
         return STATUS_ACCESS_VIOLATION
     }
-    let capacity = port_guest_mem.GuestMemSys.rd_u32(count_va)
-    port_guest_mem.GuestMemSys.wr_u32(count_va, 0u32)
+    let capacity = (win32_rt_base.rd_u32_io(count_va) ?? 0u32)
+    let _ = win32_rt_base.wr_u32_io(count_va, 0u32)
     if module == 0u64 { return STATUS_RESOURCE_DATA_NOT_FOUND }
     let img = match try open_resource_image(st, module) {
         .Ok(v) => v

@@ -363,7 +363,7 @@ priv fn dispatch_part_0(
     mut state: Advapi32BState,
     id: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     match id {
         0u64 => .Some(bool_to_rax(access_check(mut state, a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64))))
         1u64 => .Some(bool_to_rax(access_check_and_audit_alarm_a(mut state, a.rcx, a.r8, a.r9, a.arg(4u64), low_u32(a.arg(5u64)), a.arg(6u64), a.arg(8u64), a.arg(9u64), a.arg(10u64))))
@@ -496,7 +496,7 @@ priv fn dispatch_part_1(
     mut state: Advapi32BState,
     id: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     match id {
         90u64 => .Some(bool_to_rax(cred_write_a(mut state, a.rcx, low_u32(a.rdx))))
         91u64 => .Some(bool_to_rax(cred_write_domain_credentials_a(mut state, a.rcx, a.rdx, low_u32(a.r8))))
@@ -596,15 +596,15 @@ priv fn dispatch_part_2(
     mut state: Advapi32BState,
     id: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     match id {
         180u64 => .Some(status_to_rax(lsa_get_system_access_account(state, a.rcx, a.rdx)))
         181u64 => .Some(status_to_rax(lsa_get_user_name(mut state, a.rcx, a.rdx)))
         182u64 => .Some(status_to_rax(lsa_lookup_names(mut state, a.rcx, low_u32(a.rdx), a.r8, a.r9, a.arg(4u64))))
-        183u64 => .Some(status_to_rax(lsa_lookup_names_2(mut state, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9, a.arg(4u64), a.arg(5u64))))
+        183u64 => .Some(status_to_rax(lsa_lookup_names_2_io(mut state, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9, a.arg(4u64), a.arg(5u64))))
         184u64 => .Some(status_to_rax(lsa_lookup_privilege_display_name(mut state, a.rcx, a.rdx, a.r8, a.r9)))
         185u64 => .Some(status_to_rax(lsa_lookup_privilege_name(mut state, a.rcx, a.rdx, a.r8)))
-        186u64 => .Some(status_to_rax(lsa_lookup_sids(mut state, a.rcx, low_u32(a.rdx), a.r8, a.r9, a.arg(4u64))))
+        186u64 => .Some(status_to_rax(lsa_lookup_sids_io(mut state, a.rcx, low_u32(a.rdx), a.r8, a.r9, a.arg(4u64))))
         187u64 => .Some(lsa_nt_status_to_win_error(low_i32(a.rcx)).to_u64())
         188u64 => .Some(status_to_rax(lsa_open_account(mut state, a.rcx, a.rdx, low_u32(a.r8), a.r9)))
         189u64 => .Some(status_to_rax(lsa_open_policy(mut state, a.rcx, a.rdx, low_u32(a.r8), a.r9)))
@@ -684,16 +684,42 @@ priv fn dispatch_part_2(
 
 /// Dispatch dense export ID `0..257` using the active `Advapi32BHost`.
 /// Returns `.None` if `state.destroyed` or `id >= EXPORT_COUNT`.
-pub fn dispatch_by_id_with_host(
+pub fn dispatch_by_id_with_host_io(
     mut state: Advapi32BState,
     id: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if state.destroyed { return .None }
     if id < 90u64 { return dispatch_part_0(mut state, id, a) }
     if id < 180u64 { return dispatch_part_1(mut state, id, a) }
     if id < EXPORT_COUNT { return dispatch_part_2(mut state, id, a) }
     .None
+}
+
+pub fn dispatch_by_id_with_host(
+    mut state: Advapi32BState,
+    id: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut state, id, a)
+    }
+}
+
+/// Dispatch a synthetic VA relative to `(base_va, stride)` using `Advapi32BHost` and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_at_with_host_io(
+    mut state: Advapi32BState,
+    base_va: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
+    if state.destroyed { return .None }
+    if token_cred_replacement_id_from_va(base_va, stride, va) is .Some(rid) {
+        return dispatch_token_cred_replacement(mut state, rid, a)
+    }
+    let .Some(id) = export_id_from_va(base_va, stride, va) else { return .None }
+    dispatch_by_id_with_host_io(mut state, id, a)
 }
 
 /// Dispatch a synthetic VA relative to `(base_va, stride)` using `Advapi32BHost`.
@@ -704,12 +730,18 @@ pub fn dispatch_va_at_with_host(
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
-    if state.destroyed { return .None }
-    if token_cred_replacement_id_from_va(base_va, stride, va) is .Some(rid) {
-        return dispatch_token_cred_replacement(mut state, rid, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut state, base_va, stride, va, a)
     }
-    let .Some(id) = export_id_from_va(base_va, stride, va) else { return .None }
-    dispatch_by_id_with_host(mut state, id, a)
+}
+
+/// Dispatch a synthetic VA in `[DISPATCH_BASE, DISPATCH_END)` using `Advapi32BHost` and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_with_host_io(
+    mut state: Advapi32BState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
+    dispatch_va_at_with_host_io(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
 }
 
 /// Dispatch a synthetic VA in `[DISPATCH_BASE, DISPATCH_END)` using `Advapi32BHost`.
@@ -718,7 +750,9 @@ pub fn dispatch_va_with_host(
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
-    dispatch_va_at_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut state, va, a)
+    }
 }
 
 /// Dispatch a synthetic VA in `[DISPATCH_BASE, DISPATCH_END)` using

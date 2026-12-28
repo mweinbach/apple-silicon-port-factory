@@ -51,7 +51,7 @@ pub fn nt_query_information_job_object(
     info_va: u64,
     len: u32,
     returned_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let minimum: u32 = match class {
         1u32 => 48u32
         2u32 => 64u32
@@ -128,7 +128,7 @@ priv fn job_connect(
     access: u32,
     attr_va: u64,
     create: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if !wr_u64_checked(out_va, 0u64) { return STATUS_ACCESS_VIOLATION }
     if !create && attr_va == 0u64 { return STATUS_INVALID_PARAMETER }
     if access != 0x001F_003Fu32 && access != 0x1000_0000u32 && access != 0x0200_0000u32 {
@@ -185,11 +185,11 @@ priv fn job_connect(
     status
 }
 
-pub fn nt_create_job_object(st: NtdllCState, out_va: u64, access: u32, attr_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+pub fn nt_create_job_object(st: NtdllCState, out_va: u64, access: u32, attr_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     job_connect(st, out_va, access, attr_va, true)
 }
 
-pub fn nt_open_job_object(st: NtdllCState, out_va: u64, access: u32, attr_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+pub fn nt_open_job_object(st: NtdllCState, out_va: u64, access: u32, attr_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     job_connect(st, out_va, access, attr_va, false)
 }
 
@@ -237,7 +237,7 @@ pub fn nt_set_information_job_object(
     class: u32,
     info_va: u64,
     len: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let valid = match class {
         2u32 => len == 64u32
         4u32 | 6u32 => len == 4u32
@@ -331,7 +331,7 @@ pub fn rtl_initialize_nt_user_pfn(
     wide_size: u32,
     workers_va: u64,
     workers_size: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if !ntuser_size_ok(ansi_size, NTUSER_PROCS)
         || !ntuser_size_ok(wide_size, NTUSER_PROCS)
         || !ntuser_size_ok(workers_size, NTUSER_WORKERS)
@@ -447,7 +447,7 @@ pub fn rtl_retrieve_nt_user_pfn(
     ansi_out: u64,
     wide_out: u64,
     workers_out: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if st.native_user.mode == .Reset { return STATUS_INVALID_PARAMETER }
     if !probe_write(ansi_out, 8u64) || !probe_write(wide_out, 8u64) || !probe_write(workers_out, 8u64) {
         return STATUS_ACCESS_VIOLATION
@@ -540,7 +540,7 @@ pub fn ldr_set_dll_manifest_prober(
 }
 
 /// Loader hook: probe a newly loaded DLL using the registered manifest prober.
-pub fn manifest_probe_module(mut st: NtdllCState, base: u64, path: str) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+pub fn manifest_probe_module(mut st: NtdllCState, base: u64, path: str) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if base == 0u64 { return STATUS_INVALID_PARAMETER }
     let cbs = st.prober.callbacks
     if cbs.prober == 0u64 || !NtdllCHost.is_valid_callback(cbs.prober) {
@@ -602,7 +602,7 @@ pub fn manifest_probe_module(mut st: NtdllCState, base: u64, path: str) -> u32 n
 }
 
 /// Loader hook: release a module's probed activation context on unload.
-pub fn manifest_release_module(base: u64) needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+pub fn manifest_release_module(base: u64) needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let .Some((ctx, ldr_entry, rel)) = NtdllCHost.take_module_actctx(base) else { return }
     if ldr_entry != 0u64 {
         if checked_add64(ldr_entry, LDR_ENTRY_ACTCTX_OFFSET) is .Some(addr) {
@@ -635,7 +635,7 @@ pub fn manifest_probe_commit(
     rc: u32,
     actctx: u64,
     out_rel_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let next: Vec<u64> = []
     let removed = false
     for b in st.prober.active_probes {
@@ -672,7 +672,7 @@ pub fn manifest_probe_commit(
 /// Reentrancy-safe module activation context release on unload: detaches the
 /// context, zeroes `LDR_ENTRY + 0x88`, and either releases via `NtdllCHost`
 /// or writes `(ctx, rel)` to `out_rel_va` and returns `1`.
-pub fn manifest_release_begin(base: u64, out_rel_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+pub fn manifest_release_begin(base: u64, out_rel_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let .Some((ctx, ldr_entry, rel)) = NtdllCHost.take_module_actctx(base) else { return 0u64 }
     if ldr_entry != 0u64 {
         if checked_add64(ldr_entry, LDR_ENTRY_ACTCTX_OFFSET) is .Some(addr) {

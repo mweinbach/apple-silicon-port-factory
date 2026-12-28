@@ -29,7 +29,7 @@ pub enum Advapi32AUnlockedResult {
 
 priv fn etw_dispatch_notifs_unlocked(
     notifs: [EtwNotif],
-) -> Option<u32> needs { port_guest_mem.GuestMemSys, Advapi32AHost, Advapi32AStateLease } {
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, Advapi32AHost, Advapi32AStateLease, win32_rt_base.GuestIo } {
     if notifs.is_empty() { return .Some(0u32) }
     let result = 0u32
     for i in 0u64..notifs.len() {
@@ -109,7 +109,7 @@ priv fn perf_notify_unlocked(
     owner_uid: u64,
     code: u32,
     sel_opt: Option<PerfSelector>,
-) -> Option<u32> needs { port_guest_mem.GuestMemSys, Advapi32AHost, Advapi32AStateLease } {
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, Advapi32AHost, Advapi32AStateLease, win32_rt_base.GuestIo } {
     let .Some(st) = Advapi32AStateLease.take() else { return .None }
     let .Some(pi) = perf_find_provider_uid(st.perf, owner_uid) else {
         Advapi32AStateLease.put(move st)
@@ -166,7 +166,7 @@ priv fn perf_notify_unlocked(
 
 priv fn perf_close_query_handle_unlocked(
     query_h: u64,
-) -> Advapi32AUnlockedResult needs { port_guest_mem.GuestMemSys, Advapi32AHost, Advapi32AStateLease } {
+) -> Advapi32AUnlockedResult needs { port_guest_mem.GuestMemSys, Advapi32AHost, Advapi32AStateLease, win32_rt_base.GuestIo } {
     let .Some(st) = Advapi32AStateLease.take() else { return .StateUnavailable }
     let .Some(qi) = perf_find_query(st.perf, query_h) else {
         Advapi32AStateLease.put(move st)
@@ -200,7 +200,7 @@ priv fn perf_close_query_handle_unlocked(
 priv fn perf_subscribe_one_unlocked(
     query_h: u64,
     move sel: PerfSelector,
-) -> Option<u32> needs { port_guest_mem.GuestMemSys, Advapi32AHost, Advapi32AStateLease } {
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, Advapi32AHost, Advapi32AStateLease, win32_rt_base.GuestIo } {
     let .Some(st) = Advapi32AStateLease.take() else { return .None }
     let .Some(qi) = perf_find_query(st.perf, query_h) else {
         Advapi32AStateLease.put(move st)
@@ -245,7 +245,7 @@ priv fn perf_add_counters_unlocked(
     query_h: u64,
     ids_va: u64,
     size: u32,
-) -> Advapi32AUnlockedResult needs { port_guest_mem.GuestMemSys, Advapi32AHost, Advapi32AStateLease } {
+) -> Advapi32AUnlockedResult needs { port_guest_mem.GuestMemSys, Advapi32AHost, Advapi32AStateLease, win32_rt_base.GuestIo } {
     let .Some(st) = Advapi32AStateLease.take() else { return .StateUnavailable }
     let exists = perf_find_query(st.perf, query_h).is_some()
     Advapi32AStateLease.put(move st)
@@ -261,11 +261,11 @@ priv fn perf_add_counters_unlocked(
         if sz - at < 40u64 { return .Handled(ERR_INVALID_PARAMETER.to_u64()) }
         let p = ids_va + at
         let guid = rd_guid(p) ?? guid_zero()
-        let len = port_guest_mem.GuestMemSys.rd_u32(p + 20u64).to_u64()
-        let counter = port_guest_mem.GuestMemSys.rd_u32(p + 24u64)
-        let instance = port_guest_mem.GuestMemSys.rd_u32(p + 28u64)
-        let index = port_guest_mem.GuestMemSys.rd_u32(p + 32u64)
-        let reserved = port_guest_mem.GuestMemSys.rd_u32(p + 36u64)
+        let len = (win32_rt_base.rd_u32_io(p + 20u64) ?? 0u32).to_u64()
+        let counter = (win32_rt_base.rd_u32_io(p + 24u64) ?? 0u32)
+        let instance = (win32_rt_base.rd_u32_io(p + 28u64) ?? 0u32)
+        let index = (win32_rt_base.rd_u32_io(p + 32u64) ?? 0u32)
+        let reserved = (win32_rt_base.rd_u32_io(p + 36u64) ?? 0u32)
         if len < 40u64 || (len & 7u64) != 0u64 || len > sz - at { return .Handled(ERR_INVALID_PARAMETER.to_u64()) }
         offsets.push(at)
         if reserved != 0u32 || index != 0u32 {
@@ -302,7 +302,7 @@ priv fn perf_query_counter_data_unlocked(
     data_va: u64,
     capacity: u32,
     needed_va: u64,
-) -> Advapi32AUnlockedResult needs { port_guest_mem.GuestMemSys, Advapi32AHost, Advapi32AStateLease } {
+) -> Advapi32AUnlockedResult needs { port_guest_mem.GuestMemSys, Advapi32AHost, Advapi32AStateLease, win32_rt_base.GuestIo } {
     if !guest_accessible(needed_va, 4u64, true) { return .Handled(ERR_INVALID_PARAMETER.to_u64()) }
     let .Some(st) = Advapi32AStateLease.take() else { return .StateUnavailable }
     let .Some(qi) = perf_find_query(st.perf, query_h) else {
@@ -385,7 +385,7 @@ priv fn svc_alloc_argv_block(
     mut st: Advapi32AState,
     args: [str],
     wide: bool,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let encs: Vec<Vec<u8>> = Vec.with_capacity(args.len())
     let ptr_bytes = (args.len() + 1u64) * 8u64
     let total = ptr_bytes
@@ -407,7 +407,7 @@ priv fn svc_alloc_argv_block(
 
 priv fn svc_internal_main_unlocked(
     pending_id: u64,
-) -> Advapi32AUnlockedResult needs { port_guest_mem.GuestMemSys, Advapi32AHost, Advapi32AStateLease } {
+) -> Advapi32AUnlockedResult needs { port_guest_mem.GuestMemSys, Advapi32AHost, Advapi32AStateLease, win32_rt_base.GuestIo } {
     let .Some(st) = Advapi32AStateLease.take() else { return .StateUnavailable }
     let pm_opt = st.scm.pending_mains.remove(pending_id)
     Advapi32AStateLease.put(move st)
@@ -444,7 +444,7 @@ priv fn svc_control_service_unlocked(
     h: u64,
     control: u32,
     out_va: u64,
-) -> Advapi32AUnlockedResult needs { port_guest_mem.GuestMemSys, Advapi32AHost, Advapi32AStateLease } {
+) -> Advapi32AUnlockedResult needs { port_guest_mem.GuestMemSys, Advapi32AHost, Advapi32AStateLease, win32_rt_base.GuestIo } {
     if !guest_accessible(out_va, 28u64, true) { return .Handled(fail_bool(ERR_INVALID_PARAMETER)) }
     let .Some(st) = Advapi32AStateLease.take() else { return .StateUnavailable }
     let .Some(obj) = st.scm.svc_handles.lookup(h) else {
@@ -503,7 +503,7 @@ priv fn svc_start_service_unlocked(
     argc: u32,
     argv_va: u64,
     wide: bool,
-) -> Advapi32AUnlockedResult needs { port_guest_mem.GuestMemSys, Advapi32AHost, Advapi32AStateLease } {
+) -> Advapi32AUnlockedResult needs { port_guest_mem.GuestMemSys, Advapi32AHost, Advapi32AStateLease, win32_rt_base.GuestIo } {
     if argc > 4096u32 || (argc != 0u32 && argv_va == 0u64) {
         return .Handled(fail_bool(ERR_INVALID_PARAMETER))
     }
@@ -708,7 +708,7 @@ priv fn svc_wait_service_state_unlocked(
 priv fn svc_start_ctrl_dispatcher_unlocked(
     table_va: u64,
     wide: bool,
-) -> Advapi32AUnlockedResult needs { port_guest_mem.GuestMemSys, Advapi32AHost, Advapi32AStateLease } {
+) -> Advapi32AUnlockedResult needs { port_guest_mem.GuestMemSys, Advapi32AHost, Advapi32AStateLease, win32_rt_base.GuestIo } {
     if table_va == 0u64 { return .Handled(fail_bool(ERR_INVALID_PARAMETER)) }
     let names: Vec<str> = Vec.new()
     let procs: Vec<u64> = Vec.new()
@@ -847,7 +847,7 @@ priv fn svc_start_ctrl_dispatcher_unlocked(
 
 priv fn etw_finish_notifs_unlocked(
     move prep: Result<Vec<EtwNotif>, u32>,
-) -> Advapi32AUnlockedResult needs { port_guest_mem.GuestMemSys, Advapi32AHost, Advapi32AStateLease } {
+) -> Advapi32AUnlockedResult needs { port_guest_mem.GuestMemSys, Advapi32AHost, Advapi32AStateLease, win32_rt_base.GuestIo } {
     match prep {
         .Err(rc) => .Handled(rc.to_u64())
         .Ok(notifs) => match etw_dispatch_notifs_unlocked(notifs.view_of()) {
@@ -870,7 +870,7 @@ priv fn etw_process_trace_unlocked(
     count: u32,
     start_va: u64,
     end_va: u64,
-) -> Advapi32AUnlockedResult needs { port_guest_mem.GuestMemSys, Advapi32AHost, Advapi32AStateLease } {
+) -> Advapi32AUnlockedResult needs { port_guest_mem.GuestMemSys, Advapi32AHost, Advapi32AStateLease, win32_rt_base.GuestIo } {
     if handles_va == 0u64 || count != 1u32 { return .Handled(ERR_INVALID_PARAMETER.to_u64()) }
     let h = rd_u64(handles_va) ?? 0u64
     let first = if start_va == 0u64 { 0u64 } else { rd_u64(start_va) ?? 0u64 }
@@ -983,10 +983,10 @@ priv fn etw_process_trace_unlocked(
 
 /// Dispatch callback-invoking ETW, Perflib, and SCM dispatcher exports in
 /// `win32_advapi32_a` without holding `SLOT_ADVAPI32_A` state across guest callbacks.
-pub fn try_dispatch_unlocked(
+pub fn try_dispatch_unlocked_io(
     va: u64,
     a: Win64Args,
-) -> Advapi32AUnlockedResult needs { port_guest_mem.GuestMemSys, Advapi32AHost, Advapi32AStateLease } {
+) -> Advapi32AUnlockedResult needs { port_guest_mem.GuestMemSys, Advapi32AHost, Advapi32AStateLease, win32_rt_base.GuestIo } {
     if va == INTERNAL_SVC_MAIN_TRAMPOLINE_VA {
         return svc_internal_main_unlocked(a.rcx)
     }
@@ -1091,5 +1091,14 @@ pub fn try_dispatch_unlocked(
         163u32 => svc_start_service_unlocked(a.rcx, low_u32(a.rdx), a.r8, true)
         179u32 => svc_wait_service_state_unlocked(a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9)
         _ => .Fallback
+    }
+}
+
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> Advapi32AUnlockedResult needs { port_guest_mem.GuestMemSys, Advapi32AHost, Advapi32AStateLease } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
     }
 }

@@ -307,7 +307,7 @@ priv fn dispatch_cfgmgr_0_18(
     mut st: SechostCfgmgrState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     match id {
         0u32 => .Some(u32_to_rax(op_cmp_get_server_side_device_install_flags(a.rcx, a.u32(1u64), a.r8)))
         1u32 => .Some(u32_to_rax(op_cmp_register_notification(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64))))
@@ -352,7 +352,7 @@ priv fn dispatch_sechost_19_79(
     mut st: SechostCfgmgrState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     match id {
         19u32 => .Some(ntstatus_to_rax(op_build_sd_for_sharing_access(mut st, a.rcx, a.rdx, a.u32(2u64), a.r9)))
         20u32 => .Some(ntstatus_to_rax(op_build_sd_for_sharing_access_ex(mut st, a.rcx, a.rdx, a.u32(2u64), a.u32(3u64), a.arg(4u64))))
@@ -443,12 +443,12 @@ priv fn dispatch_sechost_19_79(
     }
 }
 
-/// Dispatch local slot `id` (`0..80`) using the active `SechostCfgmgrHost`.
-pub fn dispatch_by_id_with_host(
+/// Dispatch local slot `id` (`0..80`) using the active `SechostCfgmgrHost` and `win32_rt_base.GuestIo`.
+pub fn dispatch_by_id_with_host_io(
     mut state: SechostCfgmgrState,
     id: u32,
     args: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if state.destroyed { return .None }
     if id < 19u32 {
         dispatch_cfgmgr_0_18(mut state, id, args)
@@ -456,6 +456,17 @@ pub fn dispatch_by_id_with_host(
         dispatch_sechost_19_79(mut state, id, args)
     } else {
         .None
+    }
+}
+
+/// Dispatch local slot `id` (`0..80`) using the active `SechostCfgmgrHost`.
+pub fn dispatch_by_id_with_host(
+    mut state: SechostCfgmgrState,
+    id: u32,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut state, id, args)
     }
 }
 
@@ -470,6 +481,18 @@ pub fn dispatch_by_id(
     }
 }
 
+/// Dispatch a synthetic VA relative to `(base, stride)` with active `SechostCfgmgrHost` and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_at_with_host_io(
+    mut state: SechostCfgmgrState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
+    let .Some(id) = export_id_from_va_at(base, stride, va) else { return .None }
+    dispatch_by_id_with_host_io(mut state, id, args)
+}
+
 /// Dispatch a synthetic VA relative to `(base, stride)` with active `SechostCfgmgrHost`.
 pub fn dispatch_va_at_with_host(
     mut state: SechostCfgmgrState,
@@ -478,8 +501,9 @@ pub fn dispatch_va_at_with_host(
     va: u64,
     args: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
-    let .Some(id) = export_id_from_va_at(base, stride, va) else { return .None }
-    dispatch_by_id_with_host(mut state, id, args)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut state, base, stride, va, args)
+    }
 }
 
 /// Dispatch a synthetic VA relative to `(base, stride)` under `SechostCfgmgrHost.Unavailable`.
@@ -495,13 +519,24 @@ pub fn dispatch_va_at(
     }
 }
 
+/// Dispatch a default-band synthetic VA with active `SechostCfgmgrHost` and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_with_host_io(
+    mut state: SechostCfgmgrState,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
+    dispatch_va_at_with_host_io(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, args)
+}
+
 /// Dispatch a default-band synthetic VA with active `SechostCfgmgrHost`.
 pub fn dispatch_va_with_host(
     mut state: SechostCfgmgrState,
     va: u64,
     args: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
-    dispatch_va_at_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, args)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut state, va, args)
+    }
 }
 
 /// Dispatch a default-band synthetic VA under `SechostCfgmgrHost.Unavailable`.

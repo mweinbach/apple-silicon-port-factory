@@ -37,7 +37,7 @@ priv fn dispatch_range_0(
     mut st: NtdllDState,
     id: u32,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     match id {
         0u32 => ok_rax(alpc_get_header_size(a.u32(0u64)))
         1u32 => ok_rax(alpc_get_message_attribute(a.arg(0u64), a.u32(1u64)))
@@ -144,7 +144,7 @@ priv fn dispatch_range_1(
     mut st: NtdllDState,
     id: u32,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     match id {
         67u32 => ok_rax(ret_i32(nt_query_io_completion(a.arg(0u64), a.u32(1u64), a.arg(2u64), a.u32(3u64), a.arg(4u64))))
         68u32 => ok_rax(ret_i32(nt_query_key(a.arg(0u64), a.u32(1u64), a.arg(2u64), a.u32(3u64), a.arg(4u64))))
@@ -236,7 +236,7 @@ priv fn dispatch_range_2(
     st: NtdllDState,
     id: u32,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     match id {
         128u32 => ok_rax(ret_u32(rtl_find_clear_bits(a.arg(0u64), a.u32(1u64), a.u32(2u64))))
         129u32 => ok_rax(ret_u32(rtl_find_clear_runs(a.arg(0u64), a.arg(1u64), a.u32(2u64), a.u8(3u64))))
@@ -319,7 +319,7 @@ priv fn dispatch_range_3(
     id: u32,
     a: Win64Args,
     xmm: Win64XmmArgs,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     match id {
         185u32 => ok_rax(ret_u8(rtl_valid_sid(a.arg(0u64))))
         186u32 => ok_rax(ret_i32(rtl_virtual_unwind2(
@@ -382,12 +382,12 @@ priv fn dispatch_range_3(
     }
 }
 
-pub fn dispatch_by_id_xmm(
+pub fn dispatch_by_id_xmm_io(
     mut st: NtdllDState,
     id: u32,
     a: Win64Args,
     xmm: Win64XmmArgs,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     if st.destroyed { return .None }
     if id < 67u32 {
         dispatch_range_0(mut st, id, a)
@@ -399,6 +399,17 @@ pub fn dispatch_by_id_xmm(
         dispatch_range_3(mut st, id, a, xmm)
     } else {
         .None
+    }
+}
+
+pub fn dispatch_by_id_xmm(
+    mut st: NtdllDState,
+    id: u32,
+    a: Win64Args,
+    xmm: Win64XmmArgs,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_xmm_io(mut st, id, a, xmm)
     }
 }
 
@@ -414,6 +425,22 @@ pub fn dispatch_by_id(
     }
 }
 
+pub fn dispatch_va_xmm_at_with_host_io(
+    mut st: NtdllDState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+    xmm: Win64XmmArgs,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
+    if checked_add64(base, 0x0001_0000u64) == .Some(va) {
+        if st.destroyed { return .None }
+        return ok_rax(ret_i32(nt_open_process_token_ex(a.arg(0u64), a.u32(1u64), 0u32, a.arg(2u64))))
+    }
+    let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
+    dispatch_by_id_xmm_io(mut st, id, a, xmm)
+}
+
 pub fn dispatch_va_xmm_at_with_host(
     mut st: NtdllDState,
     base: u64,
@@ -422,12 +449,18 @@ pub fn dispatch_va_xmm_at_with_host(
     a: Win64Args,
     xmm: Win64XmmArgs,
 ) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, NtdllDHost } {
-    if checked_add64(base, 0x0001_0000u64) == .Some(va) {
-        if st.destroyed { return .None }
-        return ok_rax(ret_i32(nt_open_process_token_ex(a.arg(0u64), a.u32(1u64), 0u32, a.arg(2u64))))
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_xmm_at_with_host_io(mut st, base, stride, va, a, xmm)
     }
-    let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
-    dispatch_by_id_xmm(mut st, id, a, xmm)
+}
+
+pub fn dispatch_va_xmm_with_host_io(
+    mut st: NtdllDState,
+    va: u64,
+    a: Win64Args,
+    xmm: Win64XmmArgs,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
+    dispatch_va_xmm_at_with_host_io(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a, xmm)
 }
 
 pub fn dispatch_va_xmm_with_host(
@@ -436,7 +469,9 @@ pub fn dispatch_va_xmm_with_host(
     a: Win64Args,
     xmm: Win64XmmArgs,
 ) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, NtdllDHost } {
-    dispatch_va_xmm_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a, xmm)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_xmm_with_host_io(mut st, va, a, xmm)
+    }
 }
 
 pub fn dispatch_va_xmm(
@@ -459,7 +494,9 @@ pub fn dispatch_va_at_with_host(
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllDHost } {
     if checked_add64(base, 0x0001_0000u64) == .Some(va) {
         if st.destroyed { return .None }
-        return .Some(ret_i32(nt_open_process_token_ex(a.arg(0u64), a.u32(1u64), 0u32, a.arg(2u64))))
+        return provide { win32_rt_base.GuestIo.Direct } {
+            .Some(ret_i32(nt_open_process_token_ex(a.arg(0u64), a.u32(1u64), 0u32, a.arg(2u64))))
+        }
     }
     let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
     dispatch_by_id(mut st, id, a)

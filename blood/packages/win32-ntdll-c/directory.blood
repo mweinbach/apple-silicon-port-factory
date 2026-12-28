@@ -232,7 +232,7 @@ priv struct DirAttrs {
     text: str
 }
 
-priv fn dir_parse_attrs(st: NtdllCState, attr_va: u64) -> Result<DirAttrs, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+priv fn dir_parse_attrs(st: NtdllCState, attr_va: u64) -> Result<DirAttrs, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if attr_va == 0u64 {
         return .Ok(DirAttrs { flags: 0u32, root_handle: .None, text: "" })
     }
@@ -505,7 +505,7 @@ priv fn dir_connect(
     create: bool,
     link: bool,
     target_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if !probe_write(out_va, 8u64) { return STATUS_ACCESS_VIOLATION }
     if !create && attr_va == 0u64 { return STATUS_INVALID_PARAMETER }
     let attrs = match dir_parse_attrs(st, attr_va) {
@@ -536,19 +536,19 @@ priv fn dir_connect(
     status
 }
 
-pub fn nt_create_directory_object(mut st: NtdllCState, out_va: u64, access: u32, attr_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+pub fn nt_create_directory_object(mut st: NtdllCState, out_va: u64, access: u32, attr_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     dir_connect(mut st, out_va, access, attr_va, true, false, 0u64)
 }
 
-pub fn nt_open_directory_object(mut st: NtdllCState, out_va: u64, access: u32, attr_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+pub fn nt_open_directory_object(mut st: NtdllCState, out_va: u64, access: u32, attr_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     dir_connect(mut st, out_va, access, attr_va, false, false, 0u64)
 }
 
-pub fn nt_create_symbolic_link_object(mut st: NtdllCState, out_va: u64, access: u32, attr_va: u64, target_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+pub fn nt_create_symbolic_link_object(mut st: NtdllCState, out_va: u64, access: u32, attr_va: u64, target_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     dir_connect(mut st, out_va, access, attr_va, true, true, target_va)
 }
 
-pub fn nt_open_symbolic_link_object(mut st: NtdllCState, out_va: u64, access: u32, attr_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+pub fn nt_open_symbolic_link_object(mut st: NtdllCState, out_va: u64, access: u32, attr_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     dir_connect(mut st, out_va, access, attr_va, false, true, 0u64)
 }
 
@@ -557,7 +557,7 @@ pub fn nt_query_symbolic_link_object(
     handle: u64,
     target_va: u64,
     length_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let .Some(desc) = rd_unicode_desc(target_va) else { return STATUS_ACCESS_VIOLATION }
     let hh = match dir_get(st, handle, true, 1u32) {
         .Ok(v) => v
@@ -648,7 +648,7 @@ pub fn nt_query_directory_object(
     restart: u8,
     ctx_va: u64,
     returned_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let hh = match dir_get(st, handle, false, DIRECTORY_QUERY) {
         .Ok(v) => v
         .Err(e) => return e
@@ -757,7 +757,7 @@ pub fn nt_open_private_namespace(
     _access: u32,
     attr_va: u64,
     desc_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if !probe_write(out_va, 8u64) { return STATUS_ACCESS_VIOLATION }
     if dir_parse_attrs(st, attr_va) is .Err(e) { return e }
     let .Some(hdr) = rd_bytes_checked(desc_va, 16u64) else { return STATUS_ACCESS_VIOLATION }

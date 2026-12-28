@@ -95,7 +95,7 @@ priv fn ctx_required(layout: CtxLayout, flags: u32, mask: u64) -> u64 {
     }
 }
 
-priv fn ctx_acc(addr: u64, bytes: u64, write: bool) -> bool needs { NtdllCHost } {
+priv fn ctx_acc(addr: u64, bytes: u64, write: bool) -> bool needs { NtdllCHost, win32_rt_base.GuestIo } {
     addr != 0u64 && guest_accessible(addr, bytes, write)
 }
 
@@ -124,7 +124,7 @@ priv fn ctx_child(desc: CtxDesc, ex_va: u64, chunk: CtxChunk) -> Option<u64> {
     .Some(addr)
 }
 
-priv fn ctx_read_desc(ex_va: u64) -> Option<CtxDesc> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+priv fn ctx_read_desc(ex_va: u64) -> Option<CtxDesc> needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if !ctx_acc(ex_va, CONTEXT_DESC_SIZE, false) { return .None }
     let .Some(b) = rd_bytes_checked(ex_va, CONTEXT_DESC_SIZE) else { return .None }
     let s = b.view_of()
@@ -135,7 +135,7 @@ priv fn ctx_read_desc(ex_va: u64) -> Option<CtxDesc> needs { port_guest_mem.Gues
     })
 }
 
-priv fn ctx_write_desc(ex_va: u64, desc: CtxDesc) needs { port_guest_mem.GuestMemSys } {
+priv fn ctx_write_desc(ex_va: u64, desc: CtxDesc) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let b = zero_vec(CONTEXT_DESC_SIZE)
     vec_put_u32_le(mut b, 0u64, desc.all.offset.cast_unsigned())
     vec_put_u32_le(mut b, 4u64, desc.all.length)
@@ -146,7 +146,7 @@ priv fn ctx_write_desc(ex_va: u64, desc: CtxDesc) needs { port_guest_mem.GuestMe
     wr_bytes_raw(ex_va, b.view_of())
 }
 
-priv fn ctx_ext_from_desc(ex_va: u64, desc: CtxDesc, write: bool) -> Option<(u64, u64)> needs { NtdllCHost } {
+priv fn ctx_ext_from_desc(ex_va: u64, desc: CtxDesc, write: bool) -> Option<(u64, u64)> needs { NtdllCHost, win32_rt_base.GuestIo } {
     if desc.xstate.offset < CONTEXT_DESC_SIZE.to_i32() || desc.xstate.length < XSTATE_HEADER_SIZE.to_u32() {
         return .None
     }
@@ -155,18 +155,18 @@ priv fn ctx_ext_from_desc(ex_va: u64, desc: CtxDesc, write: bool) -> Option<(u64
     if ctx_acc(ptr, len, write) { .Some((ptr, len)) } else { .None }
 }
 
-priv fn ctx_ext_get(ex_va: u64, write: bool) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+priv fn ctx_ext_get(ex_va: u64, write: bool) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let .Some(d) = ctx_read_desc(ex_va) else { return .None }
     ctx_ext_from_desc(ex_va, d, write)
 }
 
-priv fn ctx_copy_range_if(dst: u64, src: u64, flags: u32, start: u64, end: u64, sel: u32) needs { port_guest_mem.GuestMemSys } {
+priv fn ctx_copy_range_if(dst: u64, src: u64, flags: u32, start: u64, end: u64, sel: u32) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if (flags & sel) != 0u32 {
-        port_guest_mem.GuestMemSys.move_bytes(dst + start, src + start, end - start)
+        move_bytes_raw_io(dst + start, src + start, end - start)
     }
 }
 
-priv fn ctx_copy_ranges(layout: CtxLayout, dst: u64, flags: u32, src: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn ctx_copy_ranges(layout: CtxLayout, dst: u64, flags: u32, src: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let cur = rd_u32_raw(dst + layout.flags_offset)
     wr_u32_raw(dst + layout.flags_offset, cur | flags)
     if layout.arch == CTX_AMD64 {
@@ -208,7 +208,7 @@ pub fn rtl_get_extended_context_length2(
     flags: u32,
     len_va: u64,
     compaction_mask: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let layout = match ctx_parameters(flags) {
         .Ok(l) => l
         .Err(e) => return e
@@ -218,7 +218,7 @@ pub fn rtl_get_extended_context_length2(
     STATUS_SUCCESS
 }
 
-pub fn rtl_get_extended_context_length(flags: u32, len_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+pub fn rtl_get_extended_context_length(flags: u32, len_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     rtl_get_extended_context_length2(flags, len_va, std.u64.MAX)
 }
 
@@ -227,7 +227,7 @@ pub fn rtl_initialize_extended_context2(
     flags: u32,
     ex_out_va: u64,
     compaction_mask: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let layout = match ctx_parameters(flags) {
         .Ok(l) => l
         .Err(e) => return e
@@ -244,7 +244,7 @@ pub fn rtl_initialize_extended_context2(
         let xs_va = after_desc + align_offset64(after_desc, 64u64)
         let delta = xs_va - desc_va
         let sz = ctx_xstate_size(compaction_mask)
-        port_guest_mem.GuestMemSys.zero(xs_va, sz)
+        let _ = win32_rt_base.zero_io(xs_va, sz)
         wr_u64_raw(xs_va + 8u64, XSTATE_COMPACTED | (compaction_mask & CONTEXT_ENABLED_FEATURES))
         (layout.size + delta + sz, CtxChunk { offset: delta.to_i32(), length: sz.to_u32() })
     } else {
@@ -260,21 +260,21 @@ pub fn rtl_initialize_extended_context2(
     STATUS_SUCCESS
 }
 
-pub fn rtl_initialize_extended_context(buf_va: u64, flags: u32, ex_out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+pub fn rtl_initialize_extended_context(buf_va: u64, flags: u32, ex_out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     rtl_initialize_extended_context2(buf_va, flags, ex_out_va, std.u64.MAX)
 }
 
-pub fn rtl_get_extended_features_mask(ex_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+pub fn rtl_get_extended_features_mask(ex_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let .Some((xs_va, _)) = ctx_ext_get(ex_va, false) else { return 0u64 }
     rd_u64_raw(xs_va) & (XSTATE_LEGACY ^ std.u64.MAX)
 }
 
-pub fn rtl_set_extended_features_mask(ex_va: u64, mask: u64) needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+pub fn rtl_set_extended_features_mask(ex_va: u64, mask: u64) needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let .Some((xs_va, _)) = ctx_ext_get(ex_va, true) else { return }
     wr_u64_raw(xs_va, mask & CONTEXT_ENABLED_FEATURES & (XSTATE_LEGACY ^ std.u64.MAX))
 }
 
-pub fn rtl_locate_legacy_context(ex_va: u64, len_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+pub fn rtl_locate_legacy_context(ex_va: u64, len_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let .Some(desc) = ctx_read_desc(ex_va) else { return 0u64 }
     let .Some(p) = ctx_child(desc, ex_va, desc.legacy) else { return 0u64 }
     if len_va != 0u64 {
@@ -289,7 +289,7 @@ priv fn ctx_locate_impl(
     id: u32,
     cfg_opt: Option<Vec<u8>>,
     len_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if id < 2u32 || id >= 64u32 || (len_va != 0u64 && !ctx_acc(len_va, 4u64, true)) {
         return 0u64
     }
@@ -339,7 +339,7 @@ priv fn ctx_locate_impl(
     xs_va + offset
 }
 
-pub fn rtl_locate_extended_feature(ex_va: u64, feature: u32, len_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+pub fn rtl_locate_extended_feature(ex_va: u64, feature: u32, len_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     ctx_locate_impl(ex_va, feature, .None, len_va)
 }
 
@@ -348,7 +348,7 @@ pub fn rtl_locate_extended_feature2(
     feature: u32,
     config_va: u64,
     len_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if config_va == win32_abi_core.KUSER_SHARED_DATA_VA + win32_abi_core.KUSER_XSTATE_OFFSET {
         return rtl_locate_extended_feature(ex_va, feature, len_va)
     }
@@ -370,7 +370,7 @@ priv fn ctx_check_legacy(desc: CtxDesc, ex_va: u64, layout: CtxLayout, flags: u3
     ctx_child(desc, ex_va, desc.legacy)
 }
 
-pub fn rtl_copy_extended_context(dst_ex: u64, flags: u32, src_ex: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+pub fn rtl_copy_extended_context(dst_ex: u64, flags: u32, src_ex: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let layout = match ctx_parameters(flags) {
         .Ok(l) => l
         .Err(e) => return e
@@ -393,17 +393,17 @@ pub fn rtl_copy_extended_context(dst_ex: u64, flags: u32, src_ex: u64) -> u32 ne
     let mask = src_mask & CONTEXT_ENABLED_FEATURES
     let src_comp = rd_u64_raw(src_xs + 8u64)
     let compaction = XSTATE_COMPACTED | (src_comp & CONTEXT_ENABLED_FEATURES)
-    port_guest_mem.GuestMemSys.zero(dst_xs, XSTATE_HEADER_SIZE)
+    let _ = win32_rt_base.zero_io(dst_xs, XSTATE_HEADER_SIZE)
     wr_u64_raw(dst_xs, mask & (XSTATE_LEGACY ^ std.u64.MAX))
     wr_u64_raw(dst_xs + 8u64, compaction)
     let avx_sz = ctx_xstate_size(XSTATE_AVX)
     if (mask & XSTATE_AVX) != 0u64 && dst_xs_len >= avx_sz && src_xs_len >= avx_sz {
-        port_guest_mem.GuestMemSys.move_bytes(dst_xs + XSTATE_HEADER_SIZE, src_xs + XSTATE_HEADER_SIZE, XSTATE_YMM_SIZE)
+        move_bytes_raw_io(dst_xs + XSTATE_HEADER_SIZE, src_xs + XSTATE_HEADER_SIZE, XSTATE_YMM_SIZE)
     }
     STATUS_SUCCESS
 }
 
-pub fn rtl_copy_context(dst: u64, flags: u32, src: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+pub fn rtl_copy_context(dst: u64, flags: u32, src: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let layout = match ctx_parameters(flags) {
         .Ok(l) => l
         .Err(e) => return e
@@ -425,7 +425,7 @@ pub fn rtl_copy_context(dst: u64, flags: u32, src: u64) -> u32 needs { port_gues
     STATUS_SUCCESS
 }
 
-pub fn rtl_wow64_get_cpu_area_info(cpu_va: u64, _reserved: u32, info_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+pub fn rtl_wow64_get_cpu_area_info(cpu_va: u64, _reserved: u32, info_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if cpu_va == 0u64 || info_va == 0u64 { return STATUS_INVALID_PARAMETER }
     if !probe_read(cpu_va, 4u64) { return STATUS_ACCESS_VIOLATION }
     let machine = rd_u16_raw(cpu_va + 2u64)
@@ -462,7 +462,7 @@ pub fn rtl_initialize_context(
     start_param: u64,
     start_addr: u64,
     stack_base: u64,
-) needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let sz: u64 = 0x4D0u64
     if ctx_va == 0u64 || !probe_write(ctx_va, sz) { return }
     let ctx = zero_vec(sz)

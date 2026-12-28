@@ -30,7 +30,7 @@ priv const MOCK_LSA_POLICY: u64 = 0xB001u64
 priv const MOCK_GUID_IDP1_STR: str = "{11111111-2222-3333-4444-555555555555}"
 priv const MOCK_GUID_IDP2_STR: str = "{66666666-7777-8888-9999-AAAAAAAAAAAA}"
 
-priv fn t_alloc(mut st: SechostCfgmgrState, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_alloc(mut st: SechostCfgmgrState, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(p) = state_vm_alloc(mut st, bytes) else {
         assert false
         return 0u64
@@ -40,20 +40,20 @@ priv fn t_alloc(mut st: SechostCfgmgrState, bytes: u64) -> u64 needs { port_gues
     p
 }
 
-priv fn t_put_wstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+priv fn t_put_wstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let u = str_to_wide_units(s)
     u.push(0u16)
     let raw = units_to_utf16le_bytes(u.view_of())
     assert(guest_write_exact(va, raw.view_of()))
 }
 
-priv fn t_put_cstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+priv fn t_put_cstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let b = std.bytes.of_str(s)
     b.push(0u8)
     assert(guest_write_exact(va, b.view_of()))
 }
 
-priv fn t_get_wstr(va: u64) -> str needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+priv fn t_get_wstr(va: u64) -> str needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     let .Ok(u) = (try guest_read_wide_units(va, 4096u64)) else {
         assert false
         return ""
@@ -61,7 +61,7 @@ priv fn t_get_wstr(va: u64) -> str needs { port_guest_mem.GuestMemSys, SechostCf
     wide_units_to_str_lossy(u.view_of())
 }
 
-priv fn t_put_stack(rsp: u64, k: u64, val: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn t_put_stack(rsp: u64, k: u64, val: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     assert(guest_write_u64(rsp + WIN64_STACK_ARG_BASE + k * 8u64, val))
 }
 
@@ -141,7 +141,7 @@ priv fn t_contains_str(arr: [str], target: str) -> bool {
     false
 }
 
-priv layer MockHost(multi_session: bool, lsa_scratch: u64, pow_guid: [u8; 16]): SechostCfgmgrHost needs { port_guest_mem.GuestMemSys } {
+priv layer MockHost(multi_session: bool, lsa_scratch: u64, pow_guid: [u8; 16]): SechostCfgmgrHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn check_memory(addr: u64, len: u64, _write: bool) -> bool { checked_va_span(addr, len) }
     fn windows_dir() -> str { "C:\\Windows" }
     fn system_dir() -> str { "C:\\Windows\\system32" }
@@ -577,7 +577,7 @@ priv fn t_build_minimal_pow_hive() -> Vec<u8> {
 }
 
 test "band constants sorted unique tables and win32-setupapi exclusion" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         assert(DISPATCH_BASE == 0xFFFF_4000_6A00_0000u64)
         assert(DISPATCH_STRIDE == 16u64)
         assert(DISPATCH_BAND_END == 0xFFFF_4000_6B00_0000u64)
@@ -639,7 +639,7 @@ test "band constants sorted unique tables and win32-setupapi exclusion" {
 }
 
 test "register_exports preserves concrete and preloaded forwards upgrades stubs and terminates cycles" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let reg = win32_abi_core.DllRegistry.new()
         assert((try register_exports_at(mut reg, 0u64, 16u64)) == .Err(.NullBase))
         assert((try register_exports_at(mut reg, DISPATCH_BASE, 0u64)) == .Err(.ZeroStride))
@@ -691,7 +691,7 @@ test "register_exports preserves concrete and preloaded forwards upgrades stubs 
 }
 
 test "cfgmgr pnp power hive and devnode install" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = SechostCfgmgrState.new()
         let sc = t_alloc(mut st, 4096u64)
         let rsp = sc + 2048u64
@@ -782,7 +782,7 @@ test "cfgmgr pnp power hive and devnode install" {
 }
 
 test "cfgmgr package path and inf parsing helpers" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         assert(pkg_is_reserved_dos_device("CON"))
         assert(pkg_is_reserved_dos_device("nul.inf"))
         assert(!pkg_is_reserved_dos_device("driver.inf"))
@@ -824,7 +824,7 @@ test "cfgmgr package path and inf parsing helpers" {
 }
 
 test "sechost cred parse convert and lsa account type and ic lookup" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = SechostCfgmgrState.new()
         let sc = t_alloc(mut st, 4096u64)
         let rsp = sc + 2048u64
@@ -941,7 +941,7 @@ test "sechost cred parse convert and lsa account type and ic lookup" {
 }
 
 test "sechost event access etw device notify and svchost callback" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = SechostCfgmgrState.new()
         let sc = t_alloc(mut st, 4096u64)
         let rsp = sc + 2048u64
@@ -1009,7 +1009,7 @@ test "sechost event access etw device notify and svchost callback" {
 }
 
 test "sechost identity providers and capability checks" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = SechostCfgmgrState.new()
         let sc = t_alloc(mut st, 4096u64)
         provide { MockHost(false, 0u64, [0u8; 16]) } {
@@ -1050,7 +1050,7 @@ test "sechost identity providers and capability checks" {
 }
 
 test "sechost scm rpc bind query config and user service name" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = SechostCfgmgrState.new()
         let sc = t_alloc(mut st, 4096u64)
         let rsp = sc + 2048u64
@@ -1133,7 +1133,7 @@ test "sechost scm rpc bind query config and user service name" {
 }
 
 test "sechost retail sharing sd transient sd and artx condition round trip" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = SechostCfgmgrState.new()
         let sc = t_alloc(mut st, 4096u64)
         let rsp = sc + 2048u64

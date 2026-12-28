@@ -68,7 +68,7 @@ priv fn admin_basename(dir: str, name: str) -> str needs { WintrustExtHost } fai
     admin_catalog_path(dir, name)?
 }
 
-priv fn admin_write_info(out_va: u64, path: str) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+priv fn admin_write_info(out_va: u64, path: str) needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     if !can_read(out_va, 4u64) || rd_u32(out_va) != CATINFO_STRUCT_SIZE {
         fail wt_err(ERROR_INVALID_PARAMETER)
     }
@@ -86,7 +86,7 @@ priv fn admin_acquire(
     alg_va: u64,
     policy_va: u64,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let res = try {
         if flags != 0u32 || !can_write(out_va, 8u64) { fail wt_err(ERROR_INVALID_PARAMETER) }
         if policy_va != 0u64 { fail wt_err(ERROR_NOT_SUPPORTED) }
@@ -142,7 +142,7 @@ priv fn admin_calc_hash(
     size_va: u64,
     out_va: u64,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let res = try {
         if flags != 0u32 || handle == 0u64 || size_va == 0u64 || !can_read(size_va, 4u64) || !can_write(size_va, 4u64) {
             fail wt_err(ERROR_INVALID_PARAMETER)
@@ -170,12 +170,12 @@ priv fn admin_calc_hash(
     }
 }
 
-priv fn op_crypt_cat_admin_calc_hash2(state: WintrustExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+priv fn op_crypt_cat_admin_calc_hash2(state: WintrustExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let .Some(ctx) = state.admins.get_view(a.rcx) else { return fail_bool(ERROR_INVALID_PARAMETER) }
     admin_calc_hash(ctx.algorithm, a.rdx, a.r8, a.r9, low_u32(a.stack(0u64)))
 }
 
-priv fn op_crypt_cat_admin_resolve_catalog_path(state: WintrustExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+priv fn op_crypt_cat_admin_resolve_catalog_path(state: WintrustExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let flags = low_u32(a.r9)
     if flags != 0u32 || a.rdx == 0u64 || a.r8 == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     let .Some(ctx) = state.admins.get_view(a.rcx) else { return fail_bool(ERROR_INVALID_PARAMETER) }
@@ -191,7 +191,7 @@ priv fn op_crypt_cat_admin_resolve_catalog_path(state: WintrustExtState, a: Win6
     }
 }
 
-priv fn op_crypt_cat_catalog_info_from_context(state: WintrustExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+priv fn op_crypt_cat_catalog_info_from_context(state: WintrustExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     if low_u32(a.r8) != 0u32 || a.rdx == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     let .Some(ci) = state.catinfos.get_view(a.rcx) else { return fail_bool(ERROR_INVALID_PARAMETER) }
     if ci.index >= ci.paths.len() { return fail_bool(ERROR_INVALID_PARAMETER) }
@@ -216,7 +216,7 @@ priv fn op_crypt_cat_admin_release_catalog_context(mut state: WintrustExtState, 
 priv fn op_crypt_cat_admin_enum_catalog_from_hash(
     mut state: WintrustExtState,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let owner = a.rcx
     let hash_va = a.rdx
     let length = low_u32(a.r8)
@@ -286,7 +286,7 @@ priv fn op_crypt_cat_admin_enum_catalog_from_hash(
     }
 }
 
-priv fn op_crypt_cat_admin_add_catalog(mut state: WintrustExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+priv fn op_crypt_cat_admin_add_catalog(mut state: WintrustExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let owner = a.rcx
     let src_va = a.rdx
     let sel_va = a.r8
@@ -349,7 +349,7 @@ priv fn op_crypt_cat_admin_add_catalog(mut state: WintrustExtState, a: Win64Args
     }
 }
 
-priv fn op_crypt_cat_admin_remove_catalog(state: WintrustExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+priv fn op_crypt_cat_admin_remove_catalog(state: WintrustExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let flags = low_u32(a.r8)
     let dir = match state.admins.get_view(a.rcx) {
         .Some(c) => c.directory.clone()

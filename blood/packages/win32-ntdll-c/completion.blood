@@ -128,7 +128,7 @@ priv fn completion_connect(
     access: u32,
     attr_va: u64,
     create: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if !probe_write(out_va, 8u64) { return STATUS_ACCESS_VIOLATION }
     if !create && attr_va == 0u64 { return STATUS_INVALID_PARAMETER }
     if (access & 0x0100_0000u32) != 0u32 { return STATUS_PRIVILEGE_NOT_HELD }
@@ -232,7 +232,7 @@ pub fn nt_create_io_completion(
     access: u32,
     attr_va: u64,
     _concurrency: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     completion_connect(mut st, out_va, access, attr_va, true)
 }
 
@@ -241,7 +241,7 @@ pub fn nt_open_io_completion(
     out_va: u64,
     access: u32,
     attr_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     completion_connect(mut st, out_va, access, attr_va, false)
 }
 
@@ -250,7 +250,7 @@ pub fn nt_allocate_reserve_object(
     out_va: u64,
     attr_va: u64,
     kind: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if !probe_write(out_va, 8u64) { return STATUS_ACCESS_VIOLATION }
     if kind > 1u32 { return STATUS_INVALID_PARAMETER }
     let attr = match parse_sync_object_attrs(st, attr_va, true) {
@@ -423,7 +423,7 @@ pub fn nt_remove_io_completion_ex(
     written_va: u64,
     timeout_va: u64,
     alertable: u8,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if count == 0u32 { return STATUS_INVALID_PARAMETER }
     let delay = match checked_wait_timeout_100ns(timeout_va) {
         .Ok(d) => d

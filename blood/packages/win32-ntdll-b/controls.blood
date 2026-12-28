@@ -27,7 +27,7 @@ pub fn nt_power_information(
     input_len: u32,
     output: u64,
     output_len: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if input_len != 0u32 && input == 0u64 {
         return STATUS_INVALID_PARAMETER
     }
@@ -45,7 +45,7 @@ pub fn nt_power_information(
 pub fn nt_set_thread_execution_state(
     requested: u32,
     previous: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if reg_writable(previous, 4u64) is .Err(e) {
         return e
     }
@@ -62,7 +62,7 @@ pub fn nt_set_thread_execution_state(
 pub fn nt_set_system_time(
     requested: u64,
     previous: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let raw = match reg_rd_u64(requested) {
         .Ok(v) => v
         .Err(e) => return e
@@ -92,7 +92,7 @@ pub fn nt_set_system_information(
     class: u32,
     input: u64,
     length: u32,
-) -> i32 needs { NtdllBHost } {
+) -> i32 needs { NtdllBHost, win32_rt_base.GuestIo } {
     let size: u32 = match class {
         21u32 | 81u32 => 64u32
         28u32 => 8u32
@@ -112,7 +112,7 @@ pub fn nt_set_system_information(
     }
 }
 
-priv fn ctl_driver_request(name: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+priv fn ctl_driver_request(name: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let path = match reg_read_counted_unicode(name, false) {
         .Ok(s) => move s
         .Err(e) => return e
@@ -123,11 +123,11 @@ priv fn ctl_driver_request(name: u64) -> i32 needs { port_guest_mem.GuestMemSys,
     ctl_unavailable(10u32)
 }
 
-pub fn nt_load_driver(name: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+pub fn nt_load_driver(name: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     ctl_driver_request(name)
 }
 
-pub fn nt_unload_driver(name: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+pub fn nt_unload_driver(name: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     ctl_driver_request(name)
 }
 
@@ -136,7 +136,7 @@ pub fn nt_create_paging_file(
     minimum: u64,
     maximum: u64,
     actual: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let path = match reg_read_counted_unicode(name, false) {
         .Ok(s) => move s
         .Err(e) => return e
@@ -162,7 +162,7 @@ priv fn ctl_firmware_request(
     buffer: u64,
     length: u32,
     length_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if reg_read_counted_unicode(name, false) is .Err(e) {
         return e
     }
@@ -180,7 +180,7 @@ pub fn nt_query_system_environment_value(
     buffer: u64,
     length: u32,
     written: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     ctl_firmware_request(name, buffer, length, written)
 }
 
@@ -190,7 +190,7 @@ pub fn nt_query_system_environment_value_ex(
     buffer: u64,
     length: u64,
     attributes: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if reg_read_bytes(vendor, 16u64).is_err()
         || (attributes != 0u64 && reg_writable(attributes, 4u64).is_err())
     {
@@ -203,7 +203,7 @@ pub fn nt_query_system_environment_value_ex(
     ctl_firmware_request(name, buffer, size, length)
 }
 
-pub fn nt_display_string(text: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+pub fn nt_display_string(text: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     match reg_read_counted_unicode(text, false) {
         .Ok(s) => {
             NtdllBHost.display_string(s)
@@ -220,7 +220,7 @@ pub fn nt_raise_hard_error(
     args: u64,
     option: u32,
     response: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if count > 4u32 || (string_mask >> count) != 0u32 || option > 6u32 {
         return STATUS_INVALID_PARAMETER
     }
@@ -255,7 +255,7 @@ pub fn nt_trace_control(
     output: u64,
     output_size: u32,
     needed: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let class: u32 = match control {
         21u32 => 0u32
         22u32 => 1u32

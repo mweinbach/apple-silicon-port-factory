@@ -40,30 +40,30 @@ priv fn a_add(base: u64, off: u64) -> u64 fails { WtErr } {
     va
 }
 
-priv fn a_read_u32(base: u64, off: u64) -> u32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+priv fn a_read_u32(base: u64, off: u64) -> u32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     let va = a_add(base, off)?
     if !can_read(va, 4u64) { fail wt_err(STATUS_ACCESS_VIOLATION_U32) }
     rd_u32(va)
 }
 
-priv fn a_read_u64(base: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+priv fn a_read_u64(base: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     let va = a_add(base, off)?
     if !can_read(va, 8u64) { fail wt_err(STATUS_ACCESS_VIOLATION_U32) }
     rd_u64(va)
 }
 
-priv fn a_read_bytes(base: u64, off: u64, len: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+priv fn a_read_bytes(base: u64, off: u64, len: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     let va = a_add(base, off)?
     if !can_read(va, len) { fail wt_err(STATUS_ACCESS_VIOLATION_U32) }
     read_bytes_vec(va, len)
 }
 
-priv fn a_write_bytes(dst: u64, bytes: [u8]) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+priv fn a_write_bytes(dst: u64, bytes: [u8]) needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     if !can_write(dst, bytes.len()) { fail wt_err(STATUS_ACCESS_VIOLATION_U32) }
     write_bytes_slice(dst, bytes)
 }
 
-priv fn a_write_u32(dst: u64, v: u32) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+priv fn a_write_u32(dst: u64, v: u32) needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     if !can_write(dst, 4u64) { fail wt_err(STATUS_ACCESS_VIOLATION_U32) }
     wr_u32(dst, v)
 }
@@ -75,13 +75,13 @@ priv struct Asn1Output {
     pub capacity: u64 = 0u64
 }
 
-priv fn Asn1Output.open(dst: u64, size_va: u64) -> Asn1Output needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+priv fn Asn1Output.open(dst: u64, size_va: u64) -> Asn1Output needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     if !can_write(size_va, 4u64) { fail wt_err(STATUS_ACCESS_VIOLATION_U32) }
     let cap = if dst == 0u64 { 0u64 } else { a_read_u32(size_va, 0u64)?.to_u64() }
     Asn1Output { dst, size_va, capacity: cap }
 }
 
-priv fn Asn1Output.ready(out: Asn1Output, needed: u32) -> bool needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+priv fn Asn1Output.ready(out: Asn1Output, needed: u32) -> bool needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     a_write_u32(out.size_va, needed)?
     if out.dst == 0u64 { return false }
     if out.capacity < needed.to_u64() { fail wt_err(ERROR_MORE_DATA) }
@@ -145,7 +145,7 @@ priv fn Encoded.wrap_tlv(tag_byte: u8, move body: Encoded) -> Encoded fails { Wt
     move out
 }
 
-priv fn Encoded.finish_to_vec(enc: Encoded) -> Vec<u8> needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+priv fn Encoded.finish_to_vec(enc: Encoded) -> Vec<u8> needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     let out = std.bytes.Bytes.with_capacity(enc.size.to_u64())
     for i in 0u64..enc.pieces.len() {
         if !enc.pieces[i].is_blob {
@@ -165,20 +165,20 @@ priv fn Encoded.finish_to_vec(enc: Encoded) -> Vec<u8> needs { port_guest_mem.Gu
     std.bytes.Bytes.into_vec(move out)
 }
 
-priv fn Encoded.finish(enc: Encoded, output: Asn1Output) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+priv fn Encoded.finish(enc: Encoded, output: Asn1Output) needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     if !output.ready(enc.size)? { return }
     let bytes = enc.finish_to_vec()?
     if !can_write(output.dst, bytes.len()) { fail wt_err(STATUS_ACCESS_VIOLATION_U32) }
     write_bytes_slice(output.dst, bytes.view_of())
 }
 
-priv fn a_blob(base: u64, off: u64) -> Encoded needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+priv fn a_blob(base: u64, off: u64) -> Encoded needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     let sz = a_read_u32(base, off)?
     if sz == 0u32 { return Encoded.empty() }
     Encoded.from_blob(a_read_u64(base, off + 8u64)?, sz, 0xFFu8)
 }
 
-priv fn a_oid(ptr: u64) -> Encoded needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+priv fn a_oid(ptr: u64) -> Encoded needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     let bytes: Vec<u8> = if ptr == 0u64 {
         []
     } else {
@@ -190,7 +190,7 @@ priv fn a_oid(ptr: u64) -> Encoded needs { port_guest_mem.GuestMemSys, WintrustE
     Encoded.wrap_tlv(0x06u8, Encoded.from_bytes(move bytes))?
 }
 
-priv fn enc_link(link: u64) -> Encoded needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+priv fn enc_link(link: u64) -> Encoded needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     let choice = a_read_u32(link, 0u64)?
     if choice == SPC_URL_LINK_CHOICE {
         let wide = asn1_read_string_units(a_read_u64(link, 8u64)?, true)?
@@ -215,18 +215,18 @@ priv fn enc_link(link: u64) -> Encoded needs { port_guest_mem.GuestMemSys, Wintr
     }
 }
 
-priv fn enc_opt_link(tag_byte: u8, link: u64) -> Encoded needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+priv fn enc_opt_link(tag_byte: u8, link: u64) -> Encoded needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     if link == 0u64 { return Encoded.empty() }
     Encoded.wrap_tlv(tag_byte, enc_link(link)?)?
 }
 
-priv fn enc_opt_text(tag_byte: u8, text: u64) -> Encoded needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+priv fn enc_opt_text(tag_byte: u8, text: u64) -> Encoded needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     if text == 0u64 { return Encoded.empty() }
     let bmp = Encoded.wrap_tlv(0x80u8, Encoded.from_bytes(asn1_read_string_units(text, true)?))?
     Encoded.wrap_tlv(tag_byte, move bmp)?
 }
 
-priv fn enc_agency_image(img: u64) -> Encoded needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+priv fn enc_agency_image(img: u64) -> Encoded needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     if img == 0u64 { return Encoded.empty() }
     let fields = enc_opt_link(0xA0u8, a_read_u64(img, 0u64)?)?
     let offs: [u64; 4] = [8u64, 24u64, 40u64, 56u64]
@@ -240,7 +240,7 @@ priv fn enc_agency_image(img: u64) -> Encoded needs { port_guest_mem.GuestMemSys
     Encoded.wrap_tlv(0xA2u8, move fields)?
 }
 
-priv fn enc_flags(img: u64) -> Encoded needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+priv fn enc_flags(img: u64) -> Encoded needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     let raw_len = a_read_u32(img, 0u64)?
     if raw_len == 0u32 { return Encoded.empty() }
     let raw_unused = a_read_u32(img, 16u64)?
@@ -275,7 +275,7 @@ priv fn enc_bool_tlv(v: u32) -> Encoded {
     Encoded.from_bytes(move b)
 }
 
-priv fn asn1_encode(codec: Asn1Codec, src: u64) -> Encoded needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+priv fn asn1_encode(codec: Asn1Codec, src: u64) -> Encoded needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     if src == 0u64 { fail wt_err(STATUS_ACCESS_VIOLATION_U32) }
     match codec {
         .Member | .NameValue => {
@@ -718,7 +718,7 @@ priv fn wvt_asn1_encode(
     info_va: u64,
     encoded_va: u64,
     size_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let res = try {
         let out = Asn1Output.open(encoded_va, size_va)?
         let enc = asn1_encode(codec, info_va)?
@@ -742,7 +742,7 @@ priv fn wvt_asn1_decode(
     flags: u32,
     info_va: u64,
     size_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let res = try {
         let out = Asn1Output.open(info_va, size_va)?
         let n = count.to_u64()
@@ -761,7 +761,7 @@ priv fn wvt_asn1_decode(
 
 /// Map a numeric `MAKEINTRESOURCE` struct type or ASCII OID string to one of our
 /// 11 built-in `WVTAsn1*` codecs (used by `WTHelperGetAgencyInfo` / `TrustDecode`).
-priv fn lookup_builtin_wvt_codec(struct_type_va: u64) -> Option<Asn1Codec> needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+priv fn lookup_builtin_wvt_codec(struct_type_va: u64) -> Option<Asn1Codec> needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     if struct_type_va == 0u64 { return .None }
     if struct_type_va <= 0xFFFFu64 {
         return match struct_type_va {
@@ -797,13 +797,13 @@ priv fn lookup_builtin_wvt_codec(struct_type_va: u64) -> Option<Asn1Codec> needs
 priv fn asn1_output_open(
     dst: u64,
     size_va: u64,
-) -> Asn1Output needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+) -> Asn1Output needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     Asn1Output.open(dst, size_va)?
 }
 
 priv fn enc_finish_to_vec(
     enc: Encoded,
-) -> Vec<u8> needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } fails { WtErr } {
     enc.finish_to_vec()?
 }
 
@@ -836,7 +836,7 @@ priv fn decode_object_builtin_or_host(
     flags: u32,
     out_va: u64,
     cap: u32,
-) -> HostU32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+) -> HostU32 needs { port_guest_mem.GuestMemSys, WintrustExtHost, win32_rt_base.GuestIo } {
     let h = WintrustExtHost.crypt_decode_object(encoding, struct_type_va, encoded, flags, out_va, cap)
     let should_fallback = h.unavailable
         || (!h.ok && (h.err == ERROR_NOT_SUPPORTED || h.err == ERROR_FILE_NOT_FOUND))

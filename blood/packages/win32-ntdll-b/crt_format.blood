@@ -16,7 +16,7 @@ priv struct CfCursor {
     wide: bool = false
 }
 
-priv fn cf_cur_at(c: CfCursor, offset: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+priv fn cf_cur_at(c: CfCursor, offset: u64) -> u8 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if c.wide {
         let u = rd_u16_raw(c.ptr + offset * 2u64)
         if u <= 0xFFu16 { u.to_u8() } else { 0xFFu8 }
@@ -25,7 +25,7 @@ priv fn cf_cur_at(c: CfCursor, offset: u64) -> u8 needs { port_guest_mem.GuestMe
     }
 }
 
-priv fn cf_cur_pop(mut c: CfCursor) -> u8 needs { port_guest_mem.GuestMemSys } {
+priv fn cf_cur_pop(mut c: CfCursor) -> u8 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let ch = cf_cur_at(c, 0u64)
     if ch != 0u8 {
         c.ptr += if c.wide { 2u64 } else { 1u64 }
@@ -33,13 +33,13 @@ priv fn cf_cur_pop(mut c: CfCursor) -> u8 needs { port_guest_mem.GuestMemSys } {
     ch
 }
 
-priv fn cf_cur_take(mut c: CfCursor, want: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn cf_cur_take(mut c: CfCursor, want: u8) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if cf_cur_at(c, 0u64) != want { return false }
     c.ptr += if c.wide { 2u64 } else { 1u64 }
     true
 }
 
-priv fn cf_cur_decimal(mut c: CfCursor) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+priv fn cf_cur_decimal(mut c: CfCursor) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let n: u64 = 0u64
     while ascii_is_digit(cf_cur_at(c, 0u64)) {
         n = n * 10u64 + (cf_cur_pop(mut c) - '0').to_u64()
@@ -69,7 +69,7 @@ priv fn cf_is_int_code(b: u8) -> bool {
 priv fn cf_parse_spec(
     mut fmt: CfCursor,
     mut args: VaCursor,
-) -> Option<CfSpec> needs { port_guest_mem.GuestMemSys } {
+) -> Option<CfSpec> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let spec = CfSpec {}
     while true {
         let ch = cf_cur_at(fmt, 0u64)
@@ -151,7 +151,7 @@ priv struct CfOut {
     wide: bool = false
 }
 
-priv fn cf_out_write_unit(out: CfOut, idx: u64, u: u16) needs { port_guest_mem.GuestMemSys } {
+priv fn cf_out_write_unit(out: CfOut, idx: u64, u: u16) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out.dst == 0u64 { return }
     if out.wide {
         wr_u16_raw(out.dst + idx * 2u64, u)
@@ -160,17 +160,17 @@ priv fn cf_out_write_unit(out: CfOut, idx: u64, u: u16) needs { port_guest_mem.G
     }
 }
 
-priv fn cf_out_native(mut out: CfOut, src: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn cf_out_native(mut out: CfOut, src: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let n = min_u64(len, out.limit - out.used)
     let stride = if out.wide { 2u64 } else { 1u64 }
     if n != 0u64 && out.dst != 0u64 {
-        port_guest_mem.GuestMemSys.move_bytes(out.dst + out.used * stride, src, n * stride)
+        move_bytes_raw(out.dst + out.used * stride, src, n * stride)
     }
     out.used += n
     n == len
 }
 
-priv fn cf_out_ascii(mut out: CfOut, bytes: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn cf_out_ascii(mut out: CfOut, bytes: [u8]) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let len = bytes.len()
     let n = min_u64(len, out.limit - out.used)
     if n != 0u64 && out.dst != 0u64 {
@@ -182,7 +182,7 @@ priv fn cf_out_ascii(mut out: CfOut, bytes: [u8]) -> bool needs { port_guest_mem
     n == len
 }
 
-priv fn cf_out_pad(mut out: CfOut, len: u64, ch: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn cf_out_pad(mut out: CfOut, len: u64, ch: u8) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let n = min_u64(len, out.limit - out.used)
     if n != 0u64 && out.dst != 0u64 {
         let u = ch.to_u16()
@@ -199,7 +199,7 @@ priv fn cf_out_text(
     src: u64,
     src_wide: bool,
     len: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if src_wide == out.wide {
         return cf_out_native(mut out, src, len)
     }
@@ -228,7 +228,7 @@ priv fn cf_out_text(
         let (_, needed32) = cp_to_utf16(0u64, 0u32, src, bytes)
         if NtdllBHost.nls_has_custom_codec(false) {
             let raw = make_zero_vec(len)
-            port_guest_mem.GuestMemSys.read_into(src, mut raw, len)
+            rd_into_raw(src, mut raw, len)
             if NtdllBHost.nls_decode(false, raw, 0u64, true) is .Some(r) {
                 needed32 = (r.total_units * 2u64).to_u32()
             }
@@ -249,7 +249,7 @@ priv fn cf_out_padded_text(
     src: u64,
     src_wide: bool,
     len: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let padding = sat_sub64(spec.width, len)
     if !spec.left {
         if !cf_out_pad(mut out, padding, if spec.zero { '0' } else { ' ' }) { return false }
@@ -266,7 +266,7 @@ priv fn cf_out_string(
     spec: CfSpec,
     code: u8,
     value: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let inverted = code >= 'A' && code <= 'Z'
     let wide = if out.wide {
         !spec.short && (!inverted || spec.wide)
@@ -334,7 +334,7 @@ priv fn cf_out_counted(
     mut out: CfOut,
     spec: CfSpec,
     value: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if value == 0u64 { return cf_out_string(mut out, spec, 's', 0u64) }
     let bytes = rd_u16_raw(value).to_u64()
     let cap = rd_u16_raw(value + 2u64).to_u64()
@@ -351,7 +351,7 @@ priv fn cf_out_number(
     spec: CfSpec,
     code: u8,
     value: u64,
-) -> bool needs { port_guest_mem.GuestMemSys } {
+) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let signed = code == 'd' || code == 'i'
     let sign: u8 = if signed { spec.sign } else { 0u8 }
     let mag: u64 = 0u64
@@ -433,7 +433,7 @@ priv fn cf_format(
     fmt_ptr: u64,
     va: VaCursor,
     debug_mode: bool,
-) -> bool needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if fmt_ptr == 0u64 { return false }
     let fmt = CfCursor { ptr: fmt_ptr, wide: out.wide }
     let args = va
@@ -494,7 +494,7 @@ pub fn cf_debug_buffer(
     cap: u64,
     fmt: u64,
     va: VaCursor,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let out = CfOut { dst, limit: cap, used: 0u64, wide: false }
     let ok = cf_format(mut out, fmt, va, true)
     if out.used < out.limit && !ok { return .None }
@@ -508,7 +508,7 @@ pub fn cf_render(
     fmt: u64,
     va: VaCursor,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let has_count = count_opt.is_some()
     let count = count_opt ?? 0u64
     if (dst == 0u64 && size != 0u64) || (has_count && size == 0u64) {
@@ -537,13 +537,13 @@ pub fn cf_render(
 
 priv fn cf_is_space(c: u8) -> bool { (c >= 9u8 && c <= 13u8) || c == ' ' }
 
-priv fn cf_skip_space(mut c: CfCursor) needs { port_guest_mem.GuestMemSys } {
+priv fn cf_skip_space(mut c: CfCursor) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     while cf_is_space(cf_cur_at(c, 0u64)) {
         let _ = cf_cur_pop(mut c)
     }
 }
 
-priv fn cf_scan_number(mut c: CfCursor, code: u8, init_width: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+priv fn cf_scan_number(mut c: CfCursor, code: u8, init_width: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     cf_skip_space(mut c)
     let width = init_width
     let base: u32 = if code == 'p' || code == 'P' || code == 'x' || code == 'X' {
@@ -587,7 +587,7 @@ priv fn cf_scan_number(mut c: CfCursor, code: u8, init_width: u64) -> Option<u64
     .Some(if neg { wrap_sub64(0u64, value) } else { value })
 }
 
-priv fn cf_scan_set(mut c: CfCursor) -> Option<Vec<bool>> needs { port_guest_mem.GuestMemSys } {
+priv fn cf_scan_set(mut c: CfCursor) -> Option<Vec<bool>> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let invert = cf_cur_take(mut c, '^')
     let set: Vec<bool> = Vec.with_capacity(256u64)
     for _i in 0u64..256u64 { set.push(invert) }
@@ -621,7 +621,7 @@ priv fn cf_scan_set(mut c: CfCursor) -> Option<Vec<bool>> needs { port_guest_mem
     .None
 }
 
-pub fn cf_sscanf(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn cf_sscanf(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let src = a.rcx
     let fmt_ptr = a.rdx
     if src == 0u64 || fmt_ptr == 0u64 { return -1i32 }

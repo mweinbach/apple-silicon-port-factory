@@ -97,7 +97,7 @@ priv fn dbg_print_core(
     level: u32,
     fmt: u64,
     va: VaCursor,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let mask = dbg_importance(level)
     if (mask & dbg_filter(st, component)) == 0u32 {
         return STATUS_SUCCESS
@@ -111,7 +111,7 @@ priv fn dbg_print_core(
     if has_prefix {
         start = ct_strnlen(prefix, DBG_PAYLOAD_LIMIT)
         if start > 0u64 {
-            port_guest_mem.GuestMemSys.copy(scratch, prefix, start)
+            move_bytes_raw(scratch, prefix, start)
         }
     }
     let rem = DBG_PAYLOAD_LIMIT - start
@@ -122,7 +122,7 @@ priv fn dbg_print_core(
     let total = start + written
     let raw = make_zero_vec(total)
     if total > 0u64 {
-        port_guest_mem.GuestMemSys.read_into(scratch, mut raw, total)
+        rd_into_raw(scratch, mut raw, total)
     }
     let _ = state_heap_free(mut st, scratch)
     dbg_emit_bytes(component, mask, raw)
@@ -136,7 +136,7 @@ pub fn v_dbg_print_ex_with_prefix(
     level: u32,
     fmt: u64,
     va_ptr: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     dbg_print_core(mut st, prefix, true, component, level, fmt, VaCursor.from_guest(va_ptr))
 }
 
@@ -146,21 +146,21 @@ pub fn v_dbg_print_ex(
     level: u32,
     fmt: u64,
     va_ptr: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     dbg_print_core(mut st, 0u64, false, component, level, fmt, VaCursor.from_guest(va_ptr))
 }
 
 pub fn dbg_print(
     mut st: NtdllBState,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     dbg_print_core(mut st, 0u64, false, 0u32, 0u32, a.rcx, VaCursor.from_win64(a, 1u64))
 }
 
 pub fn dbg_print_ex(
     mut st: NtdllBState,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     dbg_print_core(mut st, 0u64, false, a.u32(0u64), a.u32(1u64), a.r8, VaCursor.from_win64(a, 3u64))
 }
 

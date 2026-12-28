@@ -585,20 +585,20 @@ priv fn default_va_accessible(addr: u64, len: u64) -> bool {
     checked_add64(addr, len - 1u64).is_some()
 }
 
-priv fn can_read_guest(addr: u64, len: u64) -> bool needs { Crypt32CoreHost } {
+priv fn can_read_guest(addr: u64, len: u64) -> bool needs { Crypt32CoreHost, win32_rt_base.GuestIo } {
     if len == 0u64 { return true }
     if !checked_va_span(addr, len) { return false }
-    Crypt32CoreHost.is_readable(addr, len)
+    Crypt32CoreHost.is_readable(addr, len) && win32_rt_base.GuestIo.probe(addr, len, false)
 }
 
-priv fn can_write_guest(addr: u64, len: u64) -> bool needs { Crypt32CoreHost } {
+priv fn can_write_guest(addr: u64, len: u64) -> bool needs { Crypt32CoreHost, win32_rt_base.GuestIo } {
     if len == 0u64 { return true }
     if !checked_va_span(addr, len) { return false }
-    Crypt32CoreHost.is_writable(addr, len)
+    Crypt32CoreHost.is_writable(addr, len) && win32_rt_base.GuestIo.probe(addr, len, true)
 }
 
 priv fn is_valid_callback(va: u64) -> bool needs { Crypt32CoreHost } {
-    va != 0u64 && can_read_guest(va, 1u64) && Crypt32CoreHost.is_valid_callback(va)
+    checked_va_span(va, 1u64) && Crypt32CoreHost.is_readable(va, 1u64) && Crypt32CoreHost.is_valid_callback(va)
 }
 
 priv fn low_u32(v: u64) -> u32 { (v & 0xFFFF_FFFFu64).to_u32() }
@@ -629,12 +629,9 @@ priv fn wipe_vec(mut buf: Vec<u8>) {
     }
 }
 
-priv fn zero_guest_bytes(va: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn zero_guest_bytes(va: u64, len: u64) needs { win32_rt_base.GuestIo } {
     if va != 0u64 && len > 0u64 {
-        match try port_guest_mem.zero(va, len) {
-            .Ok(_) => {}
-            .Err(_) => {}
-        }
+        let _ = win32_rt_base.zero_io(va, len)
     }
 }
 
@@ -642,7 +639,7 @@ priv fn wipe_and_free_guest(
     mut state: Crypt32CoreState,
     va: u64,
     len: u64,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if va == 0u64 { return }
     zero_guest_bytes(va, len)
     scratch_free(mut state, va)
@@ -685,7 +682,7 @@ priv fn scratch_free(mut state: Crypt32CoreState, ptr: u64) needs { port_guest_m
     }
 }
 
-priv fn scratch_alloc_bytes(mut state: Crypt32CoreState, src: [u8]) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn scratch_alloc_bytes(mut state: Crypt32CoreState, src: [u8]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let n = src.len()
     let va = scratch_alloc(mut state, n, n == 0u64)
     if va != 0u64 && n > 0u64 {
@@ -694,7 +691,7 @@ priv fn scratch_alloc_bytes(mut state: Crypt32CoreState, src: [u8]) -> u64 needs
     va
 }
 
-priv fn scratch_alloc_cstr(mut state: Crypt32CoreState, text: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn scratch_alloc_cstr(mut state: Crypt32CoreState, text: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let n = text.len()
     let va = scratch_alloc(mut state, n + 1u64, true)
     if va == 0u64 { return 0u64 }
@@ -705,7 +702,7 @@ priv fn scratch_alloc_cstr(mut state: Crypt32CoreState, text: str) -> u64 needs 
     va
 }
 
-priv fn scratch_alloc_wstr_z(mut state: Crypt32CoreState, text: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn scratch_alloc_wstr_z(mut state: Crypt32CoreState, text: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = win32_rt_base.utf8_to_utf16le_z(text)
     scratch_alloc_bytes(mut state, raw.view_of())
 }
@@ -714,67 +711,46 @@ priv fn scratch_alloc_wstr_z(mut state: Crypt32CoreState, text: str) -> u64 need
 // Unaligned-safe (`align 1`) guest memory accessors
 // ---------------------------------------------------------------------------
 
-priv fn rd_u8(va: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
-    (try port_guest_mem.rd_u8(va)).ok() ?? 0u8
+priv fn rd_u8(va: u64) -> u8 needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u8_io(va) ?? 0u8
 }
 
-priv fn rd_u16(va: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
-    (try port_guest_mem.rd_u16(va)).ok() ?? 0u16
+priv fn rd_u16(va: u64) -> u16 needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u16_io(va) ?? 0u16
 }
 
-priv fn rd_u32(va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
-    (try port_guest_mem.rd_u32(va)).ok() ?? 0u32
+priv fn rd_u32(va: u64) -> u32 needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u32_io(va) ?? 0u32
 }
 
-priv fn rd_u64(va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
-    (try port_guest_mem.rd_u64(va)).ok() ?? 0u64
+priv fn rd_u64(va: u64) -> u64 needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u64_io(va) ?? 0u64
 }
 
-priv fn wr_u8(va: u64, v: u8) needs { port_guest_mem.GuestMemSys } {
-    match try port_guest_mem.wr_u8(va, v) {
-        .Ok(_) => {}
-        .Err(_) => {}
-    }
+priv fn wr_u8(va: u64, v: u8) needs { win32_rt_base.GuestIo } {
+    let _ = win32_rt_base.wr_u8_io(va, v)
 }
 
-priv fn wr_u16(va: u64, v: u16) needs { port_guest_mem.GuestMemSys } {
-    match try port_guest_mem.wr_u16(va, v) {
-        .Ok(_) => {}
-        .Err(_) => {}
-    }
+priv fn wr_u16(va: u64, v: u16) needs { win32_rt_base.GuestIo } {
+    let _ = win32_rt_base.wr_u16_io(va, v)
 }
 
-priv fn wr_u32(va: u64, v: u32) needs { port_guest_mem.GuestMemSys } {
-    match try port_guest_mem.wr_u32(va, v) {
-        .Ok(_) => {}
-        .Err(_) => {}
-    }
+priv fn wr_u32(va: u64, v: u32) needs { win32_rt_base.GuestIo } {
+    let _ = win32_rt_base.wr_u32_io(va, v)
 }
 
-priv fn wr_u64(va: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
-    match try port_guest_mem.wr_u64(va, v) {
-        .Ok(_) => {}
-        .Err(_) => {}
-    }
+priv fn wr_u64(va: u64, v: u64) needs { win32_rt_base.GuestIo } {
+    let _ = win32_rt_base.wr_u64_io(va, v)
 }
 
-priv fn read_guest_bytes(va: u64, len: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys } {
-    let out = Vec.zeroed_u8(len)
-    if len > 0u64 {
-        match try port_guest_mem.read_into(va, mut out.view_of_mut()) {
-            .Ok(_) => {}
-            .Err(_) => {}
-        }
-    }
-    move out
+priv fn read_guest_bytes(va: u64, len: u64) -> Vec<u8> needs { win32_rt_base.GuestIo } {
+    if len == 0u64 { return Vec.new() }
+    win32_rt_base.read_bytes_io(va, len) ?? Vec.zeroed_u8(len)
 }
 
-priv fn write_guest_bytes(va: u64, src: [u8]) needs { port_guest_mem.GuestMemSys } {
+priv fn write_guest_bytes(va: u64, src: [u8]) needs { win32_rt_base.GuestIo } {
     if !src.is_empty() {
-        match try port_guest_mem.write_from(va, src) {
-            .Ok(_) => {}
-            .Err(_) => {}
-        }
+        let _ = win32_rt_base.write_bytes_io(va, src)
     }
 }
 
@@ -784,8 +760,8 @@ pub fn read_stack_arg(rsp: u64, k: u64) -> Option<u64> needs { port_guest_mem.Gu
     let .Some(slot_off) = checked_mul64(k, 8u64) else { return .None }
     let .Some(total) = checked_add64(WIN64_STACK_ARG_OFFSET, slot_off) else { return .None }
     let .Some(addr) = checked_add64(rsp, total) else { return .None }
-    if !can_read_guest(addr, 8u64) { return .None }
-    .Some(rd_u64(addr))
+    if !checked_va_span(addr, 8u64) || !Crypt32CoreHost.is_readable(addr, 8u64) { return .None }
+    .Some((try port_guest_mem.rd_u64(addr)).ok() ?? 0u64)
 }
 
 /// Read 0-based Win64 argument `index` (`0..=3` GPR, `4 + k` stack slot).
@@ -800,7 +776,7 @@ pub fn Win64Args.arg(a: Win64Args, index: u64) -> Option<u64> needs { port_guest
 }
 
 /// Read a bounded guest input buffer (`len == 0` succeeds with empty `Vec<u8>`).
-priv fn read_input_bounded(ptr: u64, len: u32) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+priv fn read_input_bounded(ptr: u64, len: u32) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     let n = len.to_u64()
     if n == 0u64 { return .Ok([]) }
     if n > MAX_BLOB_LIMIT || !can_read_guest(ptr, n) {
@@ -810,7 +786,7 @@ priv fn read_input_bounded(ptr: u64, len: u32) -> Result<Vec<u8>, u32> needs { p
 }
 
 /// Read a `CRYPT_DATA_BLOB` (`cbData` at +0, `pbData` at +8) and its bytes.
-priv fn read_blob_bytes(blob_va: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+priv fn read_blob_bytes(blob_va: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     if !can_read_guest(blob_va, 16u64) { return .None }
     let cb = rd_u32(blob_va).to_u64()
     if cb == 0u64 { return .Some([]) }
@@ -824,7 +800,7 @@ priv fn write_out_bytes(
     value: [u8],
     output: u64,
     size_ptr: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     if !can_write_guest(size_ptr, 4u64) {
         return crypt_error(ERROR_INVALID_PARAMETER)
     }
@@ -851,14 +827,14 @@ priv fn write_out_bytes(
 }
 
 /// Write a `CRYPT_DATA_BLOB` (16 bytes) at `dst_va` (zeroing padding at +4).
-priv fn wr_blob(dst_va: u64, cb: u32, pb: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn wr_blob(dst_va: u64, cb: u32, pb: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     wr_u32(dst_va, cb)
     wr_u32(dst_va + 4u64, 0u32)
     wr_u64(dst_va + 8u64, pb)
 }
 
 /// Write a `CRYPT_ALGORITHM_IDENTIFIER` (24 bytes) at `dst_va`.
-priv fn wr_alg_id(dst_va: u64, oid_va: u64, param_cb: u32, param_pb: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn wr_alg_id(dst_va: u64, oid_va: u64, param_cb: u32, param_pb: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     wr_u64(dst_va, oid_va)
     wr_blob(dst_va + 8u64, param_cb, param_pb)
 }
@@ -869,7 +845,7 @@ priv fn wr_alg_id(dst_va: u64, oid_va: u64, param_cb: u32, param_pb: u64) needs 
 
 /// Read a NUL-terminated ASCII/ANSI string up to `limit` bytes (excluding NUL).
 /// Returns `.Err(ERROR_INVALID_PARAMETER)` if null, unreadable, or unterminated.
-priv fn read_cstr_bounded(ptr: u64, limit: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+priv fn read_cstr_bounded(ptr: u64, limit: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
     let out: Vec<u8> = []
     let i = 0u64
@@ -885,7 +861,7 @@ priv fn read_cstr_bounded(ptr: u64, limit: u64) -> Result<Vec<u8>, u32> needs { 
 }
 
 /// Read a NUL-terminated OID/name string and ASCII-lowercase it (`oid::text_bounded`).
-priv fn oid_text_bounded(ptr: u64, limit: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+priv fn oid_text_bounded(ptr: u64, limit: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     let raw = match read_cstr_bounded(ptr, limit) {
         .Ok(v) => move v
         .Err(e) => return .Err(e)
@@ -901,7 +877,7 @@ priv fn oid_text_bounded(ptr: u64, limit: u64) -> Result<str, u32> needs { port_
 }
 
 /// Read a NUL-terminated UTF-16LE string strictly (rejecting lone surrogates).
-priv fn read_wide_strict_bounded(ptr: u64, limit_units: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+priv fn read_wide_strict_bounded(ptr: u64, limit_units: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
     let raw = std.bytes.Bytes.new()
     let i = 0u64
@@ -924,7 +900,7 @@ priv fn read_wide_strict_bounded(ptr: u64, limit_units: u64) -> Result<str, u32>
 }
 
 /// Read a NUL-terminated UTF-16LE string lossily up to `limit_units`.
-priv fn read_wide_lossy_bounded(ptr: u64, limit_units: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+priv fn read_wide_lossy_bounded(ptr: u64, limit_units: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
     let raw = std.bytes.Bytes.new()
     let i = 0u64

@@ -153,7 +153,7 @@ priv fn validate_readable_disk_file(handle: u64, check_attrs: bool) -> (bool, u3
 priv fn sip_open_or_validate(
     handle: u64,
     name_va: u64,
-) -> (bool, u32, u64, u64, bool) needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> (bool, u32, u64, u64, bool) needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     if handle != 0u64 {
         let (ok, err, flen) = validate_readable_disk_file(handle, false)
         return (ok, err, handle, flen, false)
@@ -227,7 +227,7 @@ pub fn crypt_sip_retrieve_subject_guid(
     handle: u64,
     out_va: u64,
     for_catalog_member: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     if !can_write(out_va, 16u64) || (handle == 0u64 && name_va == 0u64) {
         return crypt_error(ERROR_INVALID_PARAMETER)
     }
@@ -339,7 +339,7 @@ priv fn sip_write_output(
     required: u32,
     header_extra: u32,
     payload: [u8],
-) -> u32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     if required == 0u32 { return CRYPT_E_NO_MATCH }
     if required.to_u64() > MAX_BLOB_BYTES { return CRYPT_E_ASN1_LARGE }
     if data_va == 0u64 {
@@ -370,7 +370,7 @@ pub fn crypt_sip_get_signed_data_msg(
     index: u32,
     size_va: u64,
     data_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     if !can_write(size_va, 4u64) { return crypt_error(ERROR_INVALID_PARAMETER) }
     if data_va != 0u64 {
         if !can_write(enc_va, 4u64) || !can_read(size_va, 4u64) || spans_overlap(enc_va, 4u64, size_va, 4u64) {
@@ -471,7 +471,7 @@ pub fn crypt_sip_get_signed_data_msg(
 // Async parameter bags & MSASN1 module lifetimes (`runtime.rs`)
 // ---------------------------------------------------------------------------
 
-priv fn read_async_param_id(id_va: u64) -> (bool, bool, u16, Vec<u8>) needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+priv fn read_async_param_id(id_va: u64) -> (bool, bool, u16, Vec<u8>) needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     if id_va == 0u64 { return (false, false, 0u16, []) }
     if id_va <= 0xFFFFu64 { return (true, true, id_va.to_u16(), []) }
     let .Some(oid) = read_oid_text_bounded(id_va, 4096u64) else {
@@ -501,7 +501,7 @@ pub fn crypt_create_async_handle(
     mut state: Crypt32BState,
     flags: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     if flags != 0u32 || !can_write(out_va, 8u64) {
         return crypt_error(ERROR_INVALID_PARAMETER)
     }
@@ -519,7 +519,7 @@ priv fn crypt_set_async_param_prepare(
     id_va: u64,
     value: u64,
     free_fn: u64,
-) -> Result<Option<(AsyncParam, bool)>, i32> needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> Result<Option<(AsyncParam, bool)>, i32> needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     if !state.async_bags.contains(handle) { return .Err(crypt_error(ERROR_INVALID_HANDLE)) }
     if free_fn != 0u64 && !Crypt32BHost.is_valid_callback(free_fn) {
         return .Err(crypt_error(ERROR_INVALID_PARAMETER))
@@ -569,7 +569,7 @@ pub fn crypt_set_async_param(
     id_va: u64,
     value: u64,
     free_fn: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     match crypt_set_async_param_prepare(mut state, handle, id_va, value, free_fn) {
         .Err(rc) => rc
         .Ok(.Some((old, invoke))) => {
@@ -586,7 +586,7 @@ pub fn crypt_get_async_param(
     id_va: u64,
     value_va: u64,
     free_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     if !can_write(value_va, 8u64) || (free_va != 0u64 && !can_write(free_va, 8u64)) {
         return crypt_error(ERROR_INVALID_PARAMETER)
     }
@@ -625,7 +625,7 @@ pub fn i_crypt_install_asn1_module(
     module_va: u64,
     flags: u32,
     reserved: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     if flags != 0u32 || reserved != 0u64 || module_va == 0u64 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return 0u32
@@ -746,7 +746,7 @@ pub fn crypt_load_sip(
     guid_va: u64,
     flags: u32,
     dispatch_va_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     if flags != 0u32 || !can_read(guid_va, 16u64) || !can_read(dispatch_va_out, 4u64)
         || !can_write(dispatch_va_out, SIP_DISPATCH_INFO_SIZE)
     {
@@ -884,7 +884,7 @@ pub fn i_crypt_create_lru_cache(
     mut state: Crypt32BState,
     para_va: u64,
     ph_cache: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     if !can_write(ph_cache, 8u64) { return crypt_error(ERROR_INVALID_PARAMETER) }
     wr_u64(ph_cache, 0u64)
     if !can_read(para_va, LRU_CACHE_PARA_SIZE) { return crypt_error(ERROR_INVALID_PARAMETER) }
@@ -921,7 +921,7 @@ pub fn i_crypt_create_lru_entry(
     id_va: u64,
     pv_data: u64,
     ph_entry: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     if !can_write(ph_entry, 8u64) { return crypt_error(ERROR_INVALID_PARAMETER) }
     if !can_read(id_va, CRYPT_DATA_BLOB_SIZE) { return crypt_error(ERROR_INVALID_PARAMETER) }
     let cb = rd_u32(id_va)
@@ -1072,7 +1072,7 @@ priv fn find_lru_entry_impl(
     h_cache: u64,
     id_va: u64,
     touch: bool,
-) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     let .Some(target) = read_guest_blob(id_va, MAX_BLOB_BYTES) else {
         set_last_error(ERROR_INVALID_PARAMETER)
         return .None
@@ -1138,7 +1138,7 @@ pub fn i_crypt_find_lru_entry(
     mut state: Crypt32BState,
     h_cache: u64,
     id_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     match find_lru_entry_impl(mut state, h_cache, id_va, false) {
         .Some((eh, _)) => eh
         .None => 0u64
@@ -1150,7 +1150,7 @@ pub fn i_crypt_find_lru_entry_data(
     h_cache: u64,
     id_va: u64,
     ph_entry: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     if !can_write(ph_entry, 8u64) {
         set_last_error(ERROR_INVALID_PARAMETER)
         return 0u64

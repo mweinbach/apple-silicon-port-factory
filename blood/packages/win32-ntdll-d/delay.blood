@@ -22,7 +22,7 @@ priv struct DelayImport {
 priv fn delay_read_name(
     img: GuestImage,
     rva: u64,
-) -> Option<(u64, Vec<u8>)> needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> Option<(u64, Vec<u8>)> needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     let .Some(p) = gi_range(img, rva, 1u64) else { return .None }
     let rem = img.size - rva
     let lim = if rem < 65535u64 { rem } else { 65535u64 }
@@ -35,15 +35,15 @@ priv fn delay_decode(
     img: GuestImage,
     desc: u64,
     thunk: u64,
-) -> Option<DelayImport> needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> Option<DelayImport> needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     if img.base == 0u64 || desc == 0u64 || thunk == 0u64 || !guest_readable(desc, 32u64) {
         return .None
     }
-    let attrs = port_guest_mem.GuestMemSys.rd_u32(desc)
-    let name = port_guest_mem.GuestMemSys.rd_u32(desc + 4u64).to_u64()
-    let handle = port_guest_mem.GuestMemSys.rd_u32(desc + 8u64).to_u64()
-    let iat = port_guest_mem.GuestMemSys.rd_u32(desc + 12u64).to_u64()
-    let int_rva = port_guest_mem.GuestMemSys.rd_u32(desc + 16u64).to_u64()
+    let attrs = (win32_rt_base.rd_u32_io(desc) ?? 0u32)
+    let name = (win32_rt_base.rd_u32_io(desc + 4u64) ?? 0u32).to_u64()
+    let handle = (win32_rt_base.rd_u32_io(desc + 8u64) ?? 0u32).to_u64()
+    let iat = (win32_rt_base.rd_u32_io(desc + 12u64) ?? 0u32).to_u64()
+    let int_rva = (win32_rt_base.rd_u32_io(desc + 16u64) ?? 0u32).to_u64()
     if attrs != 1u32 || name == 0u64 || handle == 0u64 || iat == 0u64 || int_rva == 0u64 {
         return .None
     }
@@ -59,7 +59,7 @@ priv fn delay_decode(
     if !guest_readable(entry, 8u64) || !guest_readable(slot, 8u64) || abs_diff64(slot, thunk) < 8u64 {
         return .None
     }
-    let id = port_guest_mem.GuestMemSys.rd_u64(entry)
+    let id = (win32_rt_base.rd_u64_io(entry) ?? 0u64)
     let .Some(dll_pair) = delay_read_name(img, name) else { return .None }
     if (id >> 63u64) != 0u64 {
         return .Some(DelayImport {
@@ -83,8 +83,8 @@ priv fn delay_decode(
     })
 }
 
-priv fn delay_load(imp: DelayImport) -> HandleStatus needs { port_guest_mem.GuestMemSys, NtdllDHost } {
-    let cached = port_guest_mem.GuestMemSys.rd_u64(imp.slot)
+priv fn delay_load(imp: DelayImport) -> HandleStatus needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
+    let cached = (win32_rt_base.rd_u64_io(imp.slot) ?? 0u64)
     if cached != 0u64 { return .Ok { handle: cached, status: STATUS_SUCCESS } }
     if !guest_writable(imp.slot, 8u64) { return .Err(STATUS_ACCESS_VIOLATION) }
     let module: u64 = match NtdllDHost.loader_load_dll_ascii(imp.dll_bytes.view_of()) {
@@ -98,9 +98,9 @@ priv fn delay_load(imp: DelayImport) -> HandleStatus needs { port_guest_mem.Gues
         let _ = NtdllDHost.loader_unload_dll(module)
         return .Err(STATUS_ACCESS_VIOLATION)
     }
-    let cached2 = port_guest_mem.GuestMemSys.rd_u64(imp.slot)
+    let cached2 = (win32_rt_base.rd_u64_io(imp.slot) ?? 0u64)
     if cached2 == 0u64 {
-        port_guest_mem.GuestMemSys.wr_u64(imp.slot, module)
+        let _ = win32_rt_base.wr_u64_io(imp.slot, module)
         return .Ok { handle: module, status: STATUS_SUCCESS }
     }
     let _ = NtdllDHost.loader_unload_dll(module)
@@ -115,7 +115,7 @@ pub fn ldr_resolve_delay_loaded_api(
     system_hook: u64,
     thunk: u64,
     flags: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     if flags != 0u32 || !NtdllDHost.has_loader() { return 0u64 }
     let size = match NtdllDHost.loader_module_image_info(base) {
         .Some(mi) => mi.size.to_u64()
@@ -136,7 +136,7 @@ pub fn ldr_resolve_delay_loaded_api(
                     if !guest_writable(thunk, 8u64) {
                         err_status = STATUS_ACCESS_VIOLATION
                     } else {
-                        port_guest_mem.GuestMemSys.wr_u64(thunk, target)
+                        let _ = win32_rt_base.wr_u64_io(thunk, target)
                         return target
                     }
                 }
@@ -154,14 +154,14 @@ pub fn ldr_resolve_delay_loaded_api(
     let info_va: u64 = if dll_hook != 0u64 {
         let p = st.alloc_local(DELAY_INFO_SIZE, true)
         if p == 0u64 { return 0u64 }
-        port_guest_mem.GuestMemSys.wr_u32(p + 0u64, 72u32)
-        port_guest_mem.GuestMemSys.wr_u64(p + 8u64, descriptor)
-        port_guest_mem.GuestMemSys.wr_u64(p + 16u64, thunk)
-        port_guest_mem.GuestMemSys.wr_u64(p + 24u64, imp.dll_va)
-        port_guest_mem.GuestMemSys.wr_u32(p + 32u64, if imp.by_name { 1u32 } else { 0u32 })
-        port_guest_mem.GuestMemSys.wr_u64(p + 40u64, imp.api_va)
-        port_guest_mem.GuestMemSys.wr_u64(p + 48u64, loaded_mod)
-        port_guest_mem.GuestMemSys.wr_u32(p + 64u64, err_status.cast_unsigned())
+        let _ = win32_rt_base.wr_u32_io(p + 0u64, 72u32)
+        let _ = win32_rt_base.wr_u64_io(p + 8u64, descriptor)
+        let _ = win32_rt_base.wr_u64_io(p + 16u64, thunk)
+        let _ = win32_rt_base.wr_u64_io(p + 24u64, imp.dll_va)
+        let _ = win32_rt_base.wr_u32_io(p + 32u64, if imp.by_name { 1u32 } else { 0u32 })
+        let _ = win32_rt_base.wr_u64_io(p + 40u64, imp.api_va)
+        let _ = win32_rt_base.wr_u64_io(p + 48u64, loaded_mod)
+        let _ = win32_rt_base.wr_u32_io(p + 64u64, err_status.cast_unsigned())
         p
     } else {
         0u64

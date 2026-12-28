@@ -549,7 +549,7 @@ priv fn format_sddl(
     out
 }
 
-priv fn sddl_slots_ok(output: u64, size: u64) -> bool needs { Advapi32BHost } {
+priv fn sddl_slots_ok(output: u64, size: u64) -> bool needs { Advapi32BHost, win32_rt_base.GuestIo } {
     output != 0u64
         && guest_accessible(output, 8u64, true)
         && (size == 0u64 || guest_accessible(size, 4u64, true))
@@ -561,7 +561,7 @@ priv fn sddl_publish(
     count: u64,
     output: u64,
     size: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let ptr = alloc_local_bytes(mut state, bytes)
     if ptr == 0u64 { return fail_bool(ERROR_NOT_ENOUGH_MEMORY) }
     let _ = guest_write_u64(output, ptr)
@@ -576,7 +576,7 @@ priv fn sddl_decode_inner(
     output: u64,
     size: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if text == 0u64 || !sddl_slots_ok(output, size) { return fail_bool(ERROR_INVALID_PARAMETER) }
     if revision != 1u32 { return fail_bool(ERROR_UNKNOWN_REVISION) }
     if !readable_guest_name(text, !wide) { return fail_bool(ERROR_INVALID_PARAMETER) }
@@ -598,7 +598,7 @@ priv fn sddl_encode_inner(
     len: u64,
     wide: bool,
     root: Option<Vec<u8>>,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if sd == 0u64 || !sddl_slots_ok(output, len) { return fail_bool(ERROR_INVALID_PARAMETER) }
     if revision != 1u32 { return fail_bool(ERROR_UNKNOWN_REVISION) }
     let .Some(parts) = sd_read_parts(sd) else { return fail_bool(ERROR_INVALID_SECURITY_DESCR) }
@@ -617,7 +617,7 @@ pub fn convert_string_sd_to_sd_a(
     revision: u32,
     output: u64,
     size: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     sddl_decode_inner(mut state, text, revision, output, size, false)
 }
 
@@ -627,7 +627,7 @@ pub fn convert_string_sd_to_sd_w(
     revision: u32,
     output: u64,
     size: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     sddl_decode_inner(mut state, text, revision, output, size, true)
 }
 
@@ -638,7 +638,7 @@ pub fn convert_sd_to_string_sd_a(
     info: u32,
     output: u64,
     len: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     sddl_encode_inner(mut state, sd, revision, info, output, len, false, .None)
 }
 
@@ -649,7 +649,7 @@ pub fn convert_sd_to_string_sd_w(
     info: u32,
     output: u64,
     len: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     sddl_encode_inner(mut state, sd, revision, info, output, len, true, .None)
 }
 
@@ -668,7 +668,7 @@ priv fn sddl_decode_scoped(
     revision: u32,
     output: u64,
     size: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if text == 0u64 || !sddl_slots_ok(output, size) { return fail_bool(ERROR_INVALID_PARAMETER) }
     let dom_opt: Option<Vec<u8>> = if has_domain {
         let .Ok(d) = (try read_sid_bytes(domain)) else { return fail_bool(ERROR_INVALID_PARAMETER) }
@@ -709,6 +709,20 @@ pub fn convert_string_sd_to_sd_domain_a(
     output: u64,
     size: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        convert_string_sd_to_sd_domain_a_io(mut state, domain, root, text, revision, output, size)
+    }
+}
+
+pub fn convert_string_sd_to_sd_domain_a_io(
+    mut state: Advapi32BState,
+    domain: u64,
+    root: u64,
+    text: u64,
+    revision: u32,
+    output: u64,
+    size: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     sddl_decode_scoped(mut state, true, domain, root, text, false, revision, output, size)
 }
 
@@ -721,6 +735,20 @@ pub fn convert_string_sd_to_sd_domain_w(
     output: u64,
     size: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        convert_string_sd_to_sd_domain_w_io(mut state, domain, root, text, revision, output, size)
+    }
+}
+
+pub fn convert_string_sd_to_sd_domain_w_io(
+    mut state: Advapi32BState,
+    domain: u64,
+    root: u64,
+    text: u64,
+    revision: u32,
+    output: u64,
+    size: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     sddl_decode_scoped(mut state, true, domain, root, text, true, revision, output, size)
 }
 
@@ -732,6 +760,19 @@ pub fn convert_string_sd_to_sd_root_domain_w(
     output: u64,
     size: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        convert_string_sd_to_sd_root_domain_w_io(mut state, root, text, revision, output, size)
+    }
+}
+
+pub fn convert_string_sd_to_sd_root_domain_w_io(
+    mut state: Advapi32BState,
+    root: u64,
+    text: u64,
+    revision: u32,
+    output: u64,
+    size: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     sddl_decode_scoped(mut state, false, 0u64, root, text, true, revision, output, size)
 }
 
@@ -744,6 +785,20 @@ pub fn convert_sd_to_string_sd_root_domain_w(
     output: u64,
     len: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        convert_sd_to_string_sd_root_domain_w_io(mut state, root, sd, revision, info, output, len)
+    }
+}
+
+pub fn convert_sd_to_string_sd_root_domain_w_io(
+    mut state: Advapi32BState,
+    root: u64,
+    sd: u64,
+    revision: u32,
+    info: u32,
+    output: u64,
+    len: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if info == 0u32 { return fail_bool(ERROR_INVALID_PARAMETER) }
     let root_opt: Option<Vec<u8>> = if root != 0u64 {
         let .Ok(r) = (try read_sid_bytes(root)) else { return fail_bool(ERROR_INVALID_PARAMETER) }

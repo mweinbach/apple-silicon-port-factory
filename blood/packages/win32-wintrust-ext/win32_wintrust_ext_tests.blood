@@ -121,6 +121,10 @@ priv fn MockHostState.new() -> MockHostState {
     }
 }
 
+priv fn make_mock_wt_state() -> MockHostState {
+    MockHostState.new()
+}
+
 priv fn release_mock_wt(move sh: std.sync.Shared<std.sync.Mutex<MockHostState>>) {
     std.sync.Shared.release_mutex(move sh)
 }
@@ -170,7 +174,7 @@ priv fn mock_clone_open_file(f: MockOpenFile) -> MockOpenFile {
 
 priv layer MockWtHost(
     move sh: std.sync.Shared<std.sync.Mutex<MockHostState>>,
-): WintrustExtHost needs { port_guest_mem.GuestMemSys } {
+): WintrustExtHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     defer release_mock_wt(move sh)
 
     fn is_readable(addr: u64, len: u64) -> bool { default_va_accessible(addr, len) }
@@ -645,25 +649,25 @@ priv fn th_alloc(mut h: win32_rt_base.GuestHeap, sz: u64) -> u64 needs { port_gu
     va
 }
 
-priv fn th_bytes(mut h: win32_rt_base.GuestHeap, data: [u8]) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn th_bytes(mut h: win32_rt_base.GuestHeap, data: [u8]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let va = th_alloc(mut h, data.len())
     write_bytes_slice(va, data)
     va
 }
 
-priv fn th_wide(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn th_wide(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let b = win32_rt_base.utf8_to_utf16le_z(s)
     th_bytes(mut h, b.view_of())
 }
 
-priv fn th_cstr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn th_cstr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let b = std.bytes.Bytes.with_capacity(s.len() + 1u64)
     b.push_str(s)
     b.push_byte(0u8)
     th_bytes(mut h, b.view_of())
 }
 
-priv fn th_stack(mut h: win32_rt_base.GuestHeap, extra: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn th_stack(mut h: win32_rt_base.GuestHeap, extra: [u64]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let rsp = th_alloc(mut h, WIN64_STACK_ARG_OFFSET + (extra.len() + 2u64) * 8u64)
     for i in 0u64..extra.len() {
         wr_u64(rsp + WIN64_STACK_ARG_OFFSET + i * 8u64, extra[i])
@@ -671,7 +675,7 @@ priv fn th_stack(mut h: win32_rt_base.GuestHeap, extra: [u64]) -> u64 needs { po
     rsp
 }
 
-priv fn read_cstr_test(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+priv fn read_cstr_test(va: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let b = std.bytes.Bytes.new()
     let i = 0u64
     while i < 4096u64 {
@@ -683,7 +687,7 @@ priv fn read_cstr_test(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
     (try b.to_str()).ok() ?? ""
 }
 
-priv fn read_wide_test(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+priv fn read_wide_test(va: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let b = std.bytes.Bytes.new()
     let i = 0u64
     while i < 4096u64 {
@@ -831,7 +835,7 @@ test "registration contract and slot 0x61 bounds" {
     let st2 = register_exports(mut reg)
     assert(st2.fn_added == 0u64 && st2.skipped_existing == 119u64)
 
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         state.destroy()
         assert(state.is_destroyed())
         state.destroy()
@@ -840,7 +844,7 @@ test "registration contract and slot 0x61 bounds" {
 }
 
 test "fail-closed unavailable host layer and destroy_with_host" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(h) = try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64) else { assert(false); return }
         let state = WintrustExtState.new()
         let cnt = th_alloc(mut h, 4u64)
@@ -901,7 +905,7 @@ priv fn test_encode_decode(
     dec_name: str,
     src_va: u64,
     flags: u32,
-) -> (Vec<u8>, u64) needs { port_guest_mem.GuestMemSys } {
+) -> (Vec<u8>, u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let sz_va = th_alloc(mut h, 4u64)
     let rsp_e = th_stack(mut h, [sz_va])
     assert(call_unavail(mut state, enc_name, 1u64, 0u64, src_va, 0u64, rsp_e) == 1u64)
@@ -927,7 +931,7 @@ priv fn test_encode_decode(
 }
 
 test "all 11 WVTAsn1 codecs roundtrip and edge cases" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(h) = try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64) else { assert(false); return }
         let state = WintrustExtState.new()
 
@@ -1043,7 +1047,7 @@ test "all 11 WVTAsn1 codecs roundtrip and edge cases" {
 // ---------------------------------------------------------------------------
 
 test "retail SIP info, hash tag, TrustDecode, agency info, stores, EKU, issuer" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(h) = try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64) else { assert(false); return }
         let state = WintrustExtState.new()
 
@@ -1170,7 +1174,7 @@ test "retail SIP info, hash tag, TrustDecode, agency info, stores, EKU, issuer" 
 // ---------------------------------------------------------------------------
 
 test "registration, policy flags, usages, and utility callbacks" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(h) = try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64) else { assert(false); return }
         let state = WintrustExtState.new()
         let ms = std.sync.Shared.new_mutex(MockHostState.new())
@@ -1274,7 +1278,7 @@ test "registration, policy flags, usages, and utility callbacks" {
 // ---------------------------------------------------------------------------
 
 test "provider init, helpers, issuer lookup, and parity hooks" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(h) = try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64) else { assert(false); return }
         let state = WintrustExtState.new()
         let prov = th_alloc(mut h, PROVIDER_SIZE + 4u64) + 1u64
@@ -1368,7 +1372,7 @@ test "provider init, helpers, issuer lookup, and parity hooks" {
 // ---------------------------------------------------------------------------
 
 test "catalog store, admin, CDF, and SIP roundtrip" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(h) = try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64) else { assert(false); return }
         let state = WintrustExtState.new()
         let ms = std.sync.Shared.new_mutex(MockHostState.new())

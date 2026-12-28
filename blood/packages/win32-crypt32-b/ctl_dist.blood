@@ -53,7 +53,7 @@ priv fn dist_find_extension(
     count: u32,
     exts_va: u64,
     desired_oid: str,
-) -> (bool, u32, Option<Vec<u8>>) needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> (bool, u32, Option<Vec<u8>>) needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     let n = count.to_u64()
     if n > DIST_MAX_ITEMS { return (false, CRYPT_E_ASN1_LARGE, .None) }
     let .Some(arr_bytes) = checked_mul64(n, CERT_EXTENSION_SIZE) else {
@@ -374,7 +374,7 @@ priv fn read_ctl_subject(
     state: Crypt32BState,
     kind: u32,
     subject_va: u64,
-) -> (bool, u32, Option<CtlSubject>) needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> (bool, u32, Option<CtlSubject>) needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     if kind == CTL_ANY_SUBJECT_TYPE {
         if !can_read(subject_va, 40u64) { return (false, E_INVALIDARG_U32, .None) }
         let .Some(alg) = read_oid_text_bounded(rd_u64(subject_va), MAX_STR_UNITS) else {
@@ -441,7 +441,7 @@ priv fn read_ctl_subject(
 priv fn ctl_subject_find_entry(
     subj: CtlSubject,
     info_va: u64,
-) -> (bool, u32, u64) needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> (bool, u32, u64) needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     if !can_read(info_va, CTL_INFO_SIZE) { return (false, E_INVALIDARG_U32, 0u64) }
     let .Some(oid) = read_oid_text_bounded(rd_u64(info_va + 72u64), MAX_STR_UNITS) else {
         return (false, ERROR_INVALID_PARAMETER, 0u64)
@@ -491,7 +491,7 @@ pub fn cert_find_subject_in_ctl(
     subject_va: u64,
     ctl_va: u64,
     flags: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     if flags != 0u32 || !can_read(ctl_va, CTL_CONTEXT_SIZE) {
         set_last_error(E_INVALIDARG_U32)
         return 0u64
@@ -514,7 +514,7 @@ pub fn cert_find_subject_in_ctl(
     entry_va
 }
 
-priv fn read_usage_set(usage_va: u64) -> (bool, u32, Vec<Vec<u8>>) needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+priv fn read_usage_set(usage_va: u64) -> (bool, u32, Vec<Vec<u8>>) needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     let count = rd_u32(usage_va).to_u64()
     if count == 0u64 { return (true, 0u32, []) }
     let ids_va = rd_u64(usage_va + 8u64)
@@ -542,7 +542,7 @@ priv fn read_usage_set(usage_va: u64) -> (bool, u32, Vec<Vec<u8>>) needs { port_
 priv fn read_ctl_usage_filter(
     p_va: u64,
     flags: u32,
-) -> (bool, u32, Option<CtlUsageFilter>) needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> (bool, u32, Option<CtlUsageFilter>) needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     if !can_read(p_va, 48u64) || rd_u32(p_va) != 48u32 {
         return (false, E_INVALIDARG_U32, .None)
     }
@@ -597,7 +597,7 @@ priv fn ctl_usage_filter_matches(
     f: CtlUsageFilter,
     info_va: u64,
     encoded: [u8],
-) -> bool needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     if f.list_id_mode == 1u32 {
         if rd_u32(info_va + 24u64) != 0u32 { return false }
     } else if f.list_id_mode == 2u32 {
@@ -638,7 +638,7 @@ priv fn read_ctl_filter(
     kind: u32,
     flags: u32,
     param_va: u64,
-) -> (bool, u32, Option<CtlFilter>) needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> (bool, u32, Option<CtlFilter>) needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     if (flags & (0xFFFF_FFFFu32 ^ CTL_FIND_SAME_USAGE_FLAG)) != 0u32 {
         return (false, E_INVALIDARG_U32, .None)
     }
@@ -669,7 +669,7 @@ priv fn ctl_filter_matches(
     f: CtlFilter,
     info_va: u64,
     encoded: [u8],
-) -> bool needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     if !can_read(info_va, CTL_INFO_SIZE) { return false }
     if f.usage is .Some(uf) {
         if !ctl_usage_filter_matches(uf, info_va, encoded) { return false }
@@ -690,7 +690,7 @@ pub fn cert_verify_ctl_usage(
     flags: u32,
     params_va: u64,
     status_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     if !can_read(status_va, 48u64) || !can_write(status_va, 48u64) || rd_u32(status_va) != 48u32 {
         return crypt_error(E_INVALIDARG_U32)
     }
@@ -719,7 +719,7 @@ priv fn verify_ctl_usage_inner(
     out_ctl_va: u64,
     out_signer_va: u64,
     status_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     if (encoding & 0x0001_0001u32) == 0u32 { return E_INVALIDARG_U32 }
     let (ok_sub, err_sub, subj_opt) = read_ctl_subject(state, subject_type, subject_va)
     if !ok_sub { return err_sub }

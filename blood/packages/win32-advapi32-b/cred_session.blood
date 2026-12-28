@@ -62,7 +62,7 @@ priv fn cred_pack_str(mut p: CredPack, at: u64, val: Option<str>, wide: bool) ->
 priv fn cred_pack_finish(
     mut state: Advapi32BState,
     p: CredPack,
-) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let base = alloc_cred_bytes(mut state, p.data.view_of())
     if base == 0u64 { return 0u64 }
     for i in 0..p.links.len() {
@@ -166,7 +166,7 @@ priv fn cred_marshal_inner(
     source: u64,
     out: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let eo = io_check(out, 8u64, true)
     if eo != ERROR_SUCCESS { return fail_bool(eo) }
     let name_b = std.bytes.Bytes.new()
@@ -212,7 +212,7 @@ priv fn cred_marshal_inner(
 priv fn cred_parse_marshaled(
     name: u64,
     wide: bool,
-) -> (u32, u32, Option<CredPack>) needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> (u32, u32, Option<CredPack>) needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let s: str = match (try io_read_name(name, wide, 2048u64)) {
         .Ok(v) => move v
         .Err(e) => { return (e.code, 0u32, .None) }
@@ -271,7 +271,7 @@ priv fn cred_parse_marshaled(
 priv fn cred_check_pair_out(
     a: u64,
     b: u64,
-) -> bool needs { Advapi32BHost } {
+) -> bool needs { Advapi32BHost, win32_rt_base.GuestIo } {
     let outs: Vec<(u64, u64)> = [(a, 4u64), (b, 8u64)]
     a != 0u64 && b != 0u64 && valid_outputs(outs.view_of())
 }
@@ -282,7 +282,7 @@ priv fn cred_unmarshal_inner(
     wide: bool,
     kind: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if !cred_check_pair_out(kind, out) { return fail_bool(ERROR_INVALID_PARAMETER) }
     let (err, id, po) = cred_parse_marshaled(name, wide)
     if err != ERROR_SUCCESS { return fail_bool(err) }
@@ -311,7 +311,7 @@ priv fn clone_cred_target(t: CredTargetInfo) -> CredTargetInfo {
 priv fn read_cred_target_info(
     info: u64,
     wide: bool,
-) -> (u32, Option<CredTargetInfo>) needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> (u32, Option<CredTargetInfo>) needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let raw: Vec<u8> = match (try guest_read_vec_err(info, 72u64)) {
         .Ok(b) => move b
         .Err(e) => { return (e.code, .None) }
@@ -381,7 +381,7 @@ priv fn cred_target_publish(
     t: CredTargetInfo,
     wide: bool,
     out: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let pack = cred_pack_new()
     if cred_pack_space(mut pack, 72u64, 8u64).is_none() { return ERROR_NOT_ENOUGH_MEMORY }
     for i in 0..t.names.len() {
@@ -419,7 +419,7 @@ priv fn cred_read_opt_str(
     ptr: u64,
     wide: bool,
     limit: u64,
-) -> (u32, Option<str>) needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> (u32, Option<str>) needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return (ERROR_SUCCESS, .None) }
     match (try io_read_name(ptr, wide, limit)) {
         .Ok(s) => (ERROR_SUCCESS, .Some(move s))
@@ -431,7 +431,7 @@ priv fn cred_read_bytes(
     ptr: u64,
     size: u32,
     limit: u64,
-) -> (u32, Vec<u8>) needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> (u32, Vec<u8>) needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let sz = size.to_u64()
     if sz == 0u64 { return (ERROR_SUCCESS, Vec.new()) }
     if sz > limit { return (ERROR_INVALID_PARAMETER, Vec.new()) }
@@ -469,7 +469,7 @@ priv fn cred_write_inner(
     has_domain_info: bool,
     domain_info: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let se = safer_data_access(state)
     if se != ERROR_SUCCESS { return fail_bool(se) }
     if (flags & bnot32(CRED_PRESERVE_CREDENTIAL_BLOB)) != 0u32 {
@@ -613,7 +613,7 @@ priv fn cred_read_inner(
     flags: u32,
     out: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let se = safer_data_access(state)
     if se != ERROR_SUCCESS { return fail_bool(se) }
     let eo = io_check(out, 8u64, true)
@@ -653,7 +653,7 @@ priv fn cred_select_and_pack(
     wide: bool,
     count_out: u64,
     out: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if keys.len() == 0u64 { return ERROR_NOT_FOUND }
     let sorted: Vec<str> = Vec.with_capacity(keys.len())
     for i in 0..keys.len() { sorted.push(keys[i].clone()) }
@@ -686,7 +686,7 @@ pub fn cred_marshal_credential_a(
     kind: u32,
     source: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     cred_marshal_inner(mut state, kind, source, out, false)
 }
 
@@ -695,7 +695,7 @@ pub fn cred_marshal_credential_w(
     kind: u32,
     source: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     cred_marshal_inner(mut state, kind, source, out, true)
 }
 
@@ -704,7 +704,7 @@ pub fn cred_unmarshal_credential_a(
     name: u64,
     kind: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     cred_unmarshal_inner(mut state, name, false, kind, out)
 }
 
@@ -713,20 +713,20 @@ pub fn cred_unmarshal_credential_w(
     name: u64,
     kind: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     cred_unmarshal_inner(mut state, name, true, kind, out)
 }
 
 pub fn cred_is_marshaled_credential_a(
     name: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let (e, _, _) = cred_parse_marshaled(name, false)
     if e == ERROR_SUCCESS { WIN32_TRUE } else { fail_bool(e) }
 }
 
 pub fn cred_is_marshaled_credential_w(
     name: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let (e, _, _) = cred_parse_marshaled(name, true)
     if e == ERROR_SUCCESS { WIN32_TRUE } else { fail_bool(e) }
 }
@@ -737,7 +737,7 @@ pub fn cred_read_a(
     kind: u32,
     flags: u32,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     cred_read_inner(mut state, target, kind, flags, out, false)
 }
 
@@ -747,7 +747,7 @@ pub fn cred_read_w(
     kind: u32,
     flags: u32,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     cred_read_inner(mut state, target, kind, flags, out, true)
 }
 
@@ -757,7 +757,7 @@ pub fn cred_find_best_credential_a(
     kind: u32,
     flags: u32,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     cred_read_inner(mut state, target, kind, flags, out, false)
 }
 
@@ -767,7 +767,7 @@ pub fn cred_find_best_credential_w(
     kind: u32,
     flags: u32,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     cred_read_inner(mut state, target, kind, flags, out, true)
 }
 
@@ -775,7 +775,7 @@ pub fn cred_write_a(
     mut state: Advapi32BState,
     source: u64,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     cred_write_inner(mut state, source, flags, false, 0u64, false)
 }
 
@@ -783,7 +783,7 @@ pub fn cred_write_w(
     mut state: Advapi32BState,
     source: u64,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     cred_write_inner(mut state, source, flags, false, 0u64, true)
 }
 
@@ -792,7 +792,7 @@ pub fn cred_write_domain_credentials_a(
     info: u64,
     source: u64,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     cred_write_inner(mut state, source, flags, true, info, false)
 }
 
@@ -801,7 +801,7 @@ pub fn cred_write_domain_credentials_w(
     info: u64,
     source: u64,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     cred_write_inner(mut state, source, flags, true, info, true)
 }
 
@@ -811,7 +811,7 @@ priv fn cred_delete_inner(
     kind: u32,
     flags: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let se = safer_data_access(state)
     if se != ERROR_SUCCESS { return fail_bool(se) }
     if flags != 0u32 { return fail_bool(ERROR_INVALID_FLAGS) }
@@ -839,7 +839,7 @@ pub fn cred_delete_a(
     target: u64,
     kind: u32,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     cred_delete_inner(mut state, target, kind, flags, false)
 }
 
@@ -848,7 +848,7 @@ pub fn cred_delete_w(
     target: u64,
     kind: u32,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     cred_delete_inner(mut state, target, kind, flags, true)
 }
 
@@ -865,7 +865,7 @@ pub fn cred_get_session_types(
     state: Advapi32BState,
     count: u32,
     persist: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let se = safer_data_access(state)
     if se != ERROR_SUCCESS { return fail_bool(se) }
     if count > 1007u32 { return fail_bool(ERROR_INVALID_PARAMETER) }
@@ -891,7 +891,7 @@ priv fn cred_get_target_info_inner(
     flags: u32,
     out: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let se = safer_data_access(state)
     if se != ERROR_SUCCESS { return fail_bool(se) }
     let eo = io_check(out, 8u64, true)
@@ -927,7 +927,7 @@ pub fn cred_get_target_info_a(
     target: u64,
     flags: u32,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     cred_get_target_info_inner(mut state, target, flags, out, false)
 }
 
@@ -936,7 +936,7 @@ pub fn cred_get_target_info_w(
     target: u64,
     flags: u32,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     cred_get_target_info_inner(mut state, target, flags, out, true)
 }
 
@@ -947,7 +947,7 @@ priv fn cred_enumerate_inner(
     flags: u32,
     count_out: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let se = safer_data_access(state)
     if se != ERROR_SUCCESS { return fail_bool(se) }
     if !cred_check_pair_out(count_out, out) { return fail_bool(ERROR_INVALID_PARAMETER) }
@@ -988,7 +988,7 @@ pub fn cred_enumerate_a(
     flags: u32,
     count_out: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     cred_enumerate_inner(mut state, filter, false, flags, count_out, out)
 }
 
@@ -998,7 +998,7 @@ pub fn cred_enumerate_w(
     flags: u32,
     count_out: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     cred_enumerate_inner(mut state, filter, true, flags, count_out, out)
 }
 
@@ -1009,7 +1009,7 @@ priv fn cred_read_domain_inner(
     flags: u32,
     count_out: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let se = safer_data_access(state)
     if se != ERROR_SUCCESS { return fail_bool(se) }
     if !cred_check_pair_out(count_out, out) { return fail_bool(ERROR_INVALID_PARAMETER) }
@@ -1049,7 +1049,7 @@ pub fn cred_read_domain_credentials_a(
     flags: u32,
     count_out: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     cred_read_domain_inner(mut state, info, false, flags, count_out, out)
 }
 
@@ -1059,6 +1059,6 @@ pub fn cred_read_domain_credentials_w(
     flags: u32,
     count_out: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     cred_read_domain_inner(mut state, info, true, flags, count_out, out)
 }

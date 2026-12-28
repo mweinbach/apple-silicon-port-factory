@@ -73,6 +73,15 @@ pub fn actctx_activate_module(
     mut st: NtdllBState,
     base: u64,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        actctx_activate_module_io(mut st, base)
+    }
+}
+
+pub fn actctx_activate_module_io(
+    mut st: NtdllBState,
+    base: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let id = actctx_module_context(st, base)
     if id == 0u64 { return .None }
     (actctx_push(mut st, id, 0u64)).ok()
@@ -202,7 +211,7 @@ priv fn actctx_release(mut st: NtdllBState, id: u64) needs { port_guest_mem.Gues
     }
 }
 
-priv fn actctx_read_str_w(address: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+priv fn actctx_read_str_w(address: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if address == 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
     let .Some(units) = read_wide_units_z_checked(address, 65536u64) else {
         return .Err(STATUS_ACCESS_VIOLATION)
@@ -220,8 +229,8 @@ priv fn actctx_active(st: NtdllBState) -> u64 needs { port_guest_mem.GuestMemSys
 priv fn actctx_set_top(address: u64) needs { port_guest_mem.GuestMemSys } {
     let teb_va = win32_rt_base.tls_get_teb()
     if teb_va == 0u64 { return }
-    wr_u64_raw(wrap_add64(teb_va, TEB_ACTCTX_STACK_PTR), wrap_add64(teb_va, TEB_ACTCTX_STACK))
-    wr_u64_raw(wrap_add64(teb_va, TEB_ACTCTX_STACK), address)
+    let _ = (try port_guest_mem.wr_u64(wrap_add64(teb_va, TEB_ACTCTX_STACK_PTR), wrap_add64(teb_va, TEB_ACTCTX_STACK))).is_ok()
+    let _ = (try port_guest_mem.wr_u64(wrap_add64(teb_va, TEB_ACTCTX_STACK), address)).is_ok()
 }
 
 priv fn actctx_drop_frame(mut st: NtdllBState, frame: ActCtxFrame) needs { port_guest_mem.GuestMemSys } {
@@ -235,7 +244,7 @@ priv fn actctx_push(
     mut st: NtdllBState,
     context: u64,
     provided_addr: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let tid = port_guest_mem.GuestMemSys.thr_self_id()
     let frames = st.actctx_stacks.remove(tid) ?? []
     let previous = if frames.is_empty() { 0u64 } else { frames[frames.len() - 1u64].address }
@@ -338,7 +347,7 @@ pub fn actctx_create(
     mut st: NtdllBState,
     desc: u64,
     wide: bool,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if desc == 0u64 {
         return .Err(STATUS_INVALID_PARAMETER)
     }
@@ -356,7 +365,7 @@ pub fn rtl_create_activation_context(
     mut st: NtdllBState,
     out: u64,
     desc: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if reg_writable(out, 8u64).is_err() {
         return STATUS_ACCESS_VIOLATION
     }
@@ -400,7 +409,7 @@ pub fn rtl_activate_activation_context_ex(
     thread: u64,
     ctx: u64,
     cookie: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if thread == 0u64 {
         return STATUS_INVALID_PARAMETER
     }
@@ -429,7 +438,7 @@ pub fn rtl_activate_activation_context(
     flags: u32,
     ctx: u64,
     cookie: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let teb_va = win32_rt_base.tls_get_teb()
     rtl_activate_activation_context_ex(mut st, flags, teb_va, ctx, cookie)
 }
@@ -451,7 +460,7 @@ pub fn rtl_activate_activation_context_unsafe_fast(
     mut st: NtdllBState,
     frame: u64,
     ctx: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if frame == 0u64 { return 0u64 }
     let slot = wrap_add64(frame, 16u64)
     if slot == 0u64 { return 0u64 }
@@ -490,7 +499,7 @@ pub fn rtl_free_activation_context_stack(
 pub fn rtl_get_active_activation_context(
     mut st: NtdllBState,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let id = actctx_active(st)
     if reg_writable(out, 8u64).is_err() {
         return STATUS_ACCESS_VIOLATION
@@ -534,7 +543,7 @@ pub fn rtl_query_activation_context_application_settings(
     buffer: u64,
     capacity: u64,
     written: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if flags != 0u32 {
         return STATUS_INVALID_PARAMETER
     }
@@ -595,7 +604,7 @@ priv fn actctx_keyed_size(
     flags: u32,
     ns_ptr: u64,
     data: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if ns_ptr != 0u64 || (flags & not32(1u32)) != 0u32 {
         return .Err(STATUS_INVALID_PARAMETER)
     }
@@ -622,7 +631,7 @@ priv fn actctx_publish_key(
     span: ActCtxSpan,
     data: u64,
     size: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if data == 0u64 {
         return STATUS_SUCCESS
     }
@@ -664,7 +673,7 @@ pub fn rtl_find_activation_context_section_string(
     kind: u32,
     key_ptr: u64,
     data: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let size = match actctx_keyed_size(flags, ns_ptr, data) {
         .Ok(n) => n
         .Err(e) => return e
@@ -726,7 +735,7 @@ pub fn rtl_find_activation_context_section_guid(
     kind: u32,
     key_ptr: u64,
     data: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if key_ptr == 0u64 || data == 0u64 {
         return STATUS_INVALID_PARAMETER
     }
@@ -781,7 +790,7 @@ priv fn actctx_build_query_record_from(
     index: u64,
     class: u32,
     base: u64,
-) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if class == 2u32 {
         let out = make_zero_vec(64u64)
         let path_len = actctx_add_record_string(mut out, base, 40u64, m_path)
@@ -856,7 +865,7 @@ priv fn actctx_query_record(
     index: u64,
     class: u32,
     base: u64,
-) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if class == 1u32 {
         if id != 0u64 {
             let rc = actctx_check_live(st, id)
@@ -924,7 +933,7 @@ pub fn rtl_query_information_activation_context(
     buffer: u64,
     capacity: u64,
     returned: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if returned != 0u64 && reg_wr_u64(returned, 0u64).is_err() {
         return STATUS_ACCESS_VIOLATION
     }
@@ -984,6 +993,6 @@ pub fn rtl_query_information_active_activation_context(
     buffer: u64,
     capacity: u64,
     returned: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     rtl_query_information_activation_context(mut st, 4u32, 0u64, 0u64, class, buffer, capacity, returned)
 }

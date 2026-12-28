@@ -788,7 +788,7 @@ priv fn DecodeArena.write_attributes(mut a: DecodeArena, off: u64, src: [u8], at
     true
 }
 
-priv fn DecodeArena.materialize(mut a: DecodeArena, mut state: Crypt32BState) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn DecodeArena.materialize(mut a: DecodeArena, mut state: Crypt32BState) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let va = heap_alloc_zero(mut state, a.buf.len())
     if va == 0u64 { return 0u64 }
     for i in 0u64..a.relocs.len() {
@@ -801,7 +801,7 @@ priv fn DecodeArena.materialize(mut a: DecodeArena, mut state: Crypt32BState) ->
     va
 }
 
-priv fn decode_cert_info_into_guest(mut state: Crypt32BState, der: [u8]) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn decode_cert_info_into_guest(mut state: Crypt32BState, der: [u8]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(p) = parse_cert_der(der) else { return 0u64 }
     let a = DecodeArena.new()
     let off = a.alloc_aligned(CERT_INFO_SIZE, 8u64)
@@ -832,7 +832,7 @@ priv struct DecodedCrl {
     scope: CrlScope
 }
 
-priv fn decode_crl_tbs_into_guest(mut state: Crypt32BState, tbs: [u8]) -> Option<DecodedCrl> needs { port_guest_mem.GuestMemSys } {
+priv fn decode_crl_tbs_into_guest(mut state: Crypt32BState, tbs: [u8]) -> Option<DecodedCrl> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(root) = parse_der_one(tbs) else { return .None }
     if root.der_id != 0x30u8 || root.end != tbs.len() { return .None }
     let .Some(kids) = der_children_bounded(tbs, root.val_start, root.val_end, MAX_BER_ITEMS) else { return .None }
@@ -927,7 +927,7 @@ priv fn snapshot_crl_scope_from_der(tbs: [u8], exts: [DerSpan]) -> CrlScope {
     move scope
 }
 
-priv fn decode_ctl_info_into_guest(mut state: Crypt32BState, ctl_der: [u8]) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys } {
+priv fn decode_ctl_info_into_guest(mut state: Crypt32BState, ctl_der: [u8]) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(root) = parse_der_one(ctl_der) else { return .None }
     if root.der_id != 0x30u8 || root.end != ctl_der.len() { return .None }
     let .Some(kids) = der_children_bounded(ctl_der, root.val_start, root.val_end, MAX_BER_ITEMS) else { return .None }

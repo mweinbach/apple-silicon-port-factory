@@ -93,7 +93,7 @@ priv fn perf_alloc_block(
     mut state: Advapi32AState,
     size: u64,
     ctx: PerfProviderCtx,
-) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     if ctx.alloc == 0u64 {
         return match state.arena.alloc_block(size) {
             .Some(va) => .Ok(va)
@@ -195,7 +195,7 @@ priv fn perf_start_inner(
     guid_va: u64,
     ctx: PerfProviderCtx,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     if state.destroyed { return ERR_INVALID_HANDLE }
     if !guest_accessible(guid_va, 16u64, false) || !guest_accessible(out_va, 8u64, true)
         || ctx.reserved != 0u32 || (ctx.alloc == 0u64) != (ctx.free == 0u64)
@@ -228,7 +228,7 @@ pub fn perf_start_provider(
     guid_va: u64,
     callback: u64,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     let ctx = PerfProviderCtx { size: 0u32, reserved: 0u32, control: callback, alloc: 0u64, free: 0u64, context: 0u64 }
     perf_start_inner(mut state, guid_va, ctx, out_va)
 }
@@ -239,20 +239,20 @@ pub fn perf_start_provider_ex(
     guid_va: u64,
     ctx_va: u64,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     let ctx = if ctx_va == 0u64 {
         PerfProviderCtx {}
     } else {
         if !guest_accessible(ctx_va, 4u64, false) { return ERR_INVALID_PARAMETER }
-        let sz = port_guest_mem.GuestMemSys.rd_u32(ctx_va)
+        let sz = (win32_rt_base.rd_u32_io(ctx_va) ?? 0u32)
         if sz < 40u32 || !guest_accessible(ctx_va, 40u64, false) { return ERR_INVALID_PARAMETER }
         PerfProviderCtx {
             size: sz
-            reserved: port_guest_mem.GuestMemSys.rd_u32(ctx_va + 4u64)
-            control: port_guest_mem.GuestMemSys.rd_u64(ctx_va + 8u64)
-            alloc: port_guest_mem.GuestMemSys.rd_u64(ctx_va + 16u64)
-            free: port_guest_mem.GuestMemSys.rd_u64(ctx_va + 24u64)
-            context: port_guest_mem.GuestMemSys.rd_u64(ctx_va + 32u64)
+            reserved: (win32_rt_base.rd_u32_io(ctx_va + 4u64) ?? 0u32)
+            control: (win32_rt_base.rd_u64_io(ctx_va + 8u64) ?? 0u64)
+            alloc: (win32_rt_base.rd_u64_io(ctx_va + 16u64) ?? 0u64)
+            free: (win32_rt_base.rd_u64_io(ctx_va + 24u64) ?? 0u64)
+            context: (win32_rt_base.rd_u64_io(ctx_va + 32u64) ?? 0u64)
         }
     }
     perf_start_inner(mut state, guid_va, ctx, out_va)
@@ -296,14 +296,14 @@ pub fn perf_set_counter_set_info(
     provider_h: u64,
     tmpl_va: u64,
     size: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     let sz = size.to_u64()
     if provider_h == 0u64 || sz < 40u64 || !guest_accessible(tmpl_va, 40u64, false) {
         return ERR_INVALID_PARAMETER
     }
     let guid = rd_guid(tmpl_va) ?? guid_zero()
-    let count = port_guest_mem.GuestMemSys.rd_u32(tmpl_va + 32u64).to_u64()
-    let kind = port_guest_mem.GuestMemSys.rd_u32(tmpl_va + 36u64)
+    let count = (win32_rt_base.rd_u32_io(tmpl_va + 32u64) ?? 0u32).to_u64()
+    let kind = (win32_rt_base.rd_u32_io(tmpl_va + 36u64) ?? 0u32)
     if count == 0u64 || count > 65_536u64 || count > (sz - 40u64) / 32u64
         || !guest_accessible(tmpl_va, 40u64 + count * 32u64, false)
     {
@@ -317,9 +317,9 @@ pub fn perf_set_counter_set_info(
     let ids: Set<u32> = Set.new()
     for i in 0u64..count {
         let r = tmpl_va + 40u64 + i * 32u64
-        let cid = port_guest_mem.GuestMemSys.rd_u32(r)
-        let ckind = port_guest_mem.GuestMemSys.rd_u32(r + 4u64)
-        let cattr = port_guest_mem.GuestMemSys.rd_u64(r + 8u64)
+        let cid = (win32_rt_base.rd_u32_io(r) ?? 0u32)
+        let ckind = (win32_rt_base.rd_u32_io(r + 4u64) ?? 0u32)
+        let cattr = (win32_rt_base.rd_u64_io(r + 8u64) ?? 0u64)
         if cid == PERF_WILDCARD || !ids.insert(cid) { return ERR_INVALID_PARAMETER }
         if ckind == PERF_COUNTER_NODATA {
             if (cattr & PERF_ATTRIB_BY_REFERENCE) != 0u64 { return ERR_INVALID_PARAMETER }
@@ -345,7 +345,7 @@ pub fn perf_create_instance(
     guid_va: u64,
     name_va: u64,
     id: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     if provider_h == 0u64 || name_va == 0u64 || !guest_accessible(guid_va, 16u64, false) {
         return fail_null(ERR_INVALID_PARAMETER)
     }
@@ -445,7 +445,7 @@ pub fn perf_set_counter_value(
     counter_id: u32,
     val: u64,
     mode: u8,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if provider_h == 0u64 || inst_va == 0u64 { return ERR_INVALID_PARAMETER }
     let .Some(pi) = perf_find_provider(state.perf, provider_h) else { return ERR_INVALID_HANDLE }
     for si in 0u64..state.perf.providers[pi].sets.len() {
@@ -485,7 +485,7 @@ priv fn perf_notify(
     owner_uid: u64,
     code: u32,
     sel_opt: Option<PerfSelector>,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     let .Some(pi) = perf_find_provider_uid(state.perf, owner_uid) else {
         return if code == PERF_ADD_COUNTER { ERR_WMI_GUID_NOT_FOUND } else { ERR_SUCCESS }
     }
@@ -531,7 +531,7 @@ pub fn perf_open_query_handle(
     mut state: Advapi32AState,
     machine_va: u64,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     if state.destroyed { return ERR_INVALID_HANDLE }
     if !guest_accessible(out_va, 8u64, true) { return ERR_INVALID_PARAMETER }
     if machine_va != 0u64 {
@@ -551,7 +551,7 @@ pub fn perf_open_query_handle(
 pub fn perf_close_query_handle(
     mut state: Advapi32AState,
     query_h: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     let .Some(qi) = perf_find_query(state.perf, query_h) else { return ERR_INVALID_HANDLE }
     let old = std.mem.replace(mut state.perf.queries, Vec.new())
     let rev: Vec<PerfQuery> = Vec.new()
@@ -618,7 +618,7 @@ pub fn perf_add_counters(
     query_h: u64,
     ids_va: u64,
     size: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     if perf_find_query(state.perf, query_h).is_none() { return ERR_INVALID_HANDLE }
     let sz = size.to_u64()
     if sz < 40u64 || (sz & 7u64) != 0u64 || !guest_accessible(ids_va, sz, true) {
@@ -631,11 +631,11 @@ pub fn perf_add_counters(
         if sz - at < 40u64 { return ERR_INVALID_PARAMETER }
         let p = ids_va + at
         let guid = rd_guid(p) ?? guid_zero()
-        let len = port_guest_mem.GuestMemSys.rd_u32(p + 20u64).to_u64()
-        let counter = port_guest_mem.GuestMemSys.rd_u32(p + 24u64)
-        let instance = port_guest_mem.GuestMemSys.rd_u32(p + 28u64)
-        let index = port_guest_mem.GuestMemSys.rd_u32(p + 32u64)
-        let reserved = port_guest_mem.GuestMemSys.rd_u32(p + 36u64)
+        let len = (win32_rt_base.rd_u32_io(p + 20u64) ?? 0u32).to_u64()
+        let counter = (win32_rt_base.rd_u32_io(p + 24u64) ?? 0u32)
+        let instance = (win32_rt_base.rd_u32_io(p + 28u64) ?? 0u32)
+        let index = (win32_rt_base.rd_u32_io(p + 32u64) ?? 0u32)
+        let reserved = (win32_rt_base.rd_u32_io(p + 36u64) ?? 0u32)
         if len < 40u64 || (len & 7u64) != 0u64 || len > sz - at { return ERR_INVALID_PARAMETER }
         offsets.push(at)
         if reserved != 0u32 || index != 0u32 {
@@ -666,7 +666,7 @@ priv fn perf_subscribe_one(
     mut state: Advapi32AState,
     query_h: u64,
     move sel: PerfSelector,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     let .Some(qi) = perf_find_query(state.perf, query_h) else { return ERR_INVALID_HANDLE }
     let owner_uid = match perf_select_provider(state.perf, sel) {
         .Ok(u) => u
@@ -694,7 +694,7 @@ priv fn encode_perf_sub_payload(
     perf: PerfState,
     sub: PerfSub,
     mut buf: Vec<u8>,
-) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     let .Some(pi) = perf_find_provider_uid(perf, sub.owner_uid) else { return .Err(ERR_WMI_GUID_NOT_FOUND) }
     let .Some(si) = perf_find_set(perf.providers[pi], sub.selector.guid) else { return .Err(ERR_NOT_FOUND) }
     let all_c = sub.selector.counter == PERF_WILDCARD
@@ -741,7 +741,7 @@ priv fn encode_perf_sub_payload(
                 let width: u64 = if (c.kind & PERF_SIZE_LARGE) != 0u32 { 8u64 } else { 4u64 }
                 let p = inst_addr + c.offset.to_u64()
                 if (c.attributes & PERF_ATTRIB_BY_REFERENCE) != 0u64 {
-                    p = port_guest_mem.GuestMemSys.rd_u64(p)
+                    p = (win32_rt_base.rd_u64_io(p) ?? 0u64)
                     if p == 0u64 { return .Err(ERR_NO_DATA) }
                     if !guest_accessible(p, width, false) { return .Err(ERR_NOACCESS) }
                 }
@@ -750,9 +750,9 @@ priv fn encode_perf_sub_payload(
                 vec_set_u32_le(mut buf, at, width.to_u32())
                 vec_set_u32_le(mut buf, at + 4u64, 16u32)
                 if width == 8u64 {
-                    vec_set_u64_le(mut buf, at + 8u64, port_guest_mem.GuestMemSys.rd_u64(p))
+                    vec_set_u64_le(mut buf, at + 8u64, (win32_rt_base.rd_u64_io(p) ?? 0u64))
                 } else {
-                    vec_set_u32_le(mut buf, at + 8u64, port_guest_mem.GuestMemSys.rd_u32(p))
+                    vec_set_u32_le(mut buf, at + 8u64, (win32_rt_base.rd_u32_io(p) ?? 0u32))
                 }
             }
         }
@@ -779,7 +779,7 @@ pub fn perf_query_counter_data(
     data_va: u64,
     capacity: u32,
     needed_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     if !guest_accessible(needed_va, 4u64, true) { return ERR_INVALID_PARAMETER }
     let .Some(qi) = perf_find_query(state.perf, query_h) else { return ERR_INVALID_HANDLE }
     let subs: Vec<PerfSub> = Vec.with_capacity(state.perf.queries[qi].subs.len())

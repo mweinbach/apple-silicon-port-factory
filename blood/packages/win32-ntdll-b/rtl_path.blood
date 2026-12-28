@@ -42,7 +42,7 @@ pub fn rp_kind_units(name: [u16]) -> u32 {
     }
 }
 
-pub fn rtl_determine_dos_path_name_type_u(name: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+pub fn rtl_determine_dos_path_name_type_u(name: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if name == 0u64 { return 0u32 }
     let head = [0u16; 4]
     for i in 0u64..4u64 {
@@ -104,7 +104,7 @@ priv fn rp_device(name: [u16]) -> Option<(u64, u64)> {
     if valid { .Some((begin, end)) } else { .None }
 }
 
-pub fn rtl_is_dos_device_name_u(name: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+pub fn rtl_is_dos_device_name_u(name: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if name == 0u64 { return 0u32 }
     let units = read_wide_units_z_raw(name, 32768u64)
     match rp_device(units) {
@@ -244,7 +244,7 @@ priv fn rp_file_offset(path: [u16]) -> Option<u64> {
     if idx >= 2u64 && idx + 1u64 < path.len() { .Some(idx + 1u64) } else { .None }
 }
 
-priv fn rp_copy_path(path: [u16], bytes: u32, buffer: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn rp_copy_path(path: [u16], bytes: u32, buffer: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(sz64) = checked_mul64(path.len(), 2u64) else { return 0u32 }
     if sz64 > 0xFFFF_FFFDu64 { return 0u32 }
     let sz = sz64.to_u32()
@@ -259,7 +259,7 @@ priv fn rp_full_path_call_units(
     buffer: u64,
     part: u64,
     ty_out: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if name.is_empty() { return 0u32 }
     if part != 0u64 { wr_u64_raw(part, 0u64) }
     if ty_out != 0u64 { wr_u32_raw(ty_out, rp_kind_units(name)) }
@@ -279,7 +279,7 @@ pub fn rtl_get_full_path_name_u_ex(
     buffer: u64,
     part: u64,
     ty_out: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let units = read_wide_units_z_raw(name, 32768u64)
     rp_full_path_call_units(units, bytes, buffer, part, ty_out)
 }
@@ -289,13 +289,13 @@ pub fn rtl_get_full_path_name_u(
     bytes: u32,
     buffer: u64,
     part: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     rtl_get_full_path_name_u_ex(name, bytes, buffer, part, 0u64)
 }
 
 pub fn rtl_get_longest_nt_path_length() -> u32 { 277u32 }
 
-pub fn rtl_get_current_directory_u(bytes: u32, buffer: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+pub fn rtl_get_current_directory_u(bytes: u32, buffer: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let cwd = str_to_wide(NtdllBHost.cwd())
     if cwd.len() > 1u64 && cwd[cwd.len() - 1u64] == RP_SEP && cwd[cwd.len() - 2u64] != RP_COLON {
         let _ = (try cwd.pop()).is_ok()
@@ -303,7 +303,7 @@ pub fn rtl_get_current_directory_u(bytes: u32, buffer: u64) -> u32 needs { port_
     rp_copy_path(cwd, bytes, buffer)
 }
 
-pub fn rtl_set_current_directory_u(dir: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+pub fn rtl_set_current_directory_u(dir: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if dir == 0u64 { return STATUS_INVALID_PARAMETER }
     let s_len = rd_u16_raw(dir).to_u64()
     let s_buf = rd_u64_raw(dir + 8u64)
@@ -332,7 +332,7 @@ priv fn rp_file_exists_units(units: [u16]) -> bool needs { NtdllBHost } {
     NtdllBHost.file_attributes_w(units) != INVALID_FILE_ATTRIBUTES
 }
 
-pub fn rtl_does_file_exists_u(name: u64) -> u8 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+pub fn rtl_does_file_exists_u(name: u64) -> u8 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if name == 0u64 || rd_u16_raw(name) == 0u16 { return 0u8 }
     let units = read_wide_units_z_raw(name, 32768u64)
     if rp_file_exists_units(units) { 1u8 } else { 0u8 }
@@ -345,7 +345,7 @@ pub fn rtl_dos_search_path_u(
     bytes: u32,
     buffer: u64,
     part: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let file = read_wide_units_z_raw(search_ptr, 32768u64)
     if file.is_empty() { return 0u32 }
     if rp_kind_units(file) != RP_RELATIVE {
@@ -423,7 +423,7 @@ pub fn rtl_dos_path_name_to_nt_path_name_u_with_status(
     nt: u64,
     part: u64,
     directory: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if (directory != 0u64 && !guest_accessible(directory, 24u64, true))
         || (part != 0u64 && !guest_accessible(part, 8u64, true))
         || (nt != 0u64 && !guest_accessible(nt, 16u64, true))
@@ -431,7 +431,7 @@ pub fn rtl_dos_path_name_to_nt_path_name_u_with_status(
         return STATUS_ACCESS_VIOLATION
     }
     if directory != 0u64 {
-        port_guest_mem.GuestMemSys.zero(directory, 24u64)
+        let _ = win32_rt_base.zero_io(directory, 24u64)
     }
     if nt == 0u64 { return STATUS_INVALID_PARAMETER }
     if dos == 0u64 { return STATUS_OBJECT_NAME_INVALID }
@@ -478,7 +478,7 @@ pub fn rtl_dos_path_name_to_nt_path_name_u(
     nt: u64,
     part: u64,
     relative: u64,
-) -> u8 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> u8 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if rtl_dos_path_name_to_nt_path_name_u_with_status(mut st, dos, nt, part, relative) == STATUS_SUCCESS {
         1u8
     } else {
@@ -492,10 +492,10 @@ pub fn rtl_dos_path_name_to_relative_nt_path_name_u_with_status(
     nt: u64,
     part: u64,
     relative: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if relative != 0u64 {
         if !guest_accessible(relative, 32u64, true) { return STATUS_ACCESS_VIOLATION }
-        port_guest_mem.GuestMemSys.zero(relative, 32u64)
+        let _ = win32_rt_base.zero_io(relative, 32u64)
     }
     rtl_dos_path_name_to_nt_path_name_u_with_status(mut st, dos, nt, part, 0u64)
 }
@@ -506,7 +506,7 @@ pub fn rtl_dos_path_name_to_relative_nt_path_name_u(
     nt: u64,
     part: u64,
     relative: u64,
-) -> u8 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> u8 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if rtl_dos_path_name_to_relative_nt_path_name_u_with_status(mut st, dos, nt, part, relative) == STATUS_SUCCESS {
         1u8
     } else {
@@ -529,7 +529,7 @@ pub fn rtl_is_name_legal_dos8dot3(
     unicode: u64,
     oem: u64,
     spaces_out: u64,
-) -> u8 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> u8 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let scratch: u64 = 0u64
     let dst = oem
     if dst == 0u64 {
@@ -549,7 +549,7 @@ pub fn rtl_is_name_legal_dos8dot3(
         if out_len <= 12u64 {
             let bytes = make_zero_vec(out_len)
             if out_len > 0u64 {
-                port_guest_mem.GuestMemSys.read_into(out_buf, mut bytes, out_len)
+                rd_into_raw(out_buf, mut bytes, out_len)
             }
             if out_len > 0u64 && bytes[0u64] == '.' {
                 ok = out_len == 1u64 || (out_len == 2u64 && bytes[1u64] == '.')

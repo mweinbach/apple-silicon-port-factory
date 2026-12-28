@@ -118,7 +118,7 @@ pub fn op_dev_set_object_properties(
     object_id_va: u64,
     property_count: u32,
     props_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if object_type == 0u32 || object_id_va == 0u64 { return E_INVALIDARG_U32 }
     if (property_count == 0u32) != (props_va == 0u64) { return E_INVALIDARG_U32 }
     let count = property_count.to_u64()
@@ -183,7 +183,7 @@ pub fn op_cmp_get_server_side_device_install_flags(
     flags_out: u64,
     flags: u32,
     machine: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if !mem_accessible(flags_out, 4u64, true) { return CR_INVALID_POINTER }
     if flags != 0u32 { return CR_INVALID_FLAG }
     if !SechostCfgmgrHost.cm_local_machine(machine) { return CR_CALL_NOT_IMPLEMENTED }
@@ -216,7 +216,7 @@ priv const CM_FILTER_TYPE_INSTANCE: u32 = 2u32
 priv const CM_FLAG_ALL_IFACE: u32 = 1u32
 priv const CM_FLAG_ALL_INST: u32 = 2u32
 
-priv fn cm_valid_filter_header(filter_va: u64) -> bool needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+priv fn cm_valid_filter_header(filter_va: u64) -> bool needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if !mem_accessible(filter_va, CM_FILTER_SIZE, false) { return false }
     let .Some(cb) = guest_read_u32(filter_va) else { return false }
     if cb.to_u64() != CM_FILTER_SIZE { return false }
@@ -249,7 +249,7 @@ priv fn cm_valid_filter_header(filter_va: u64) -> bool needs { port_guest_mem.Gu
     false
 }
 
-priv fn cm_valid_client_name(name_va: u64) -> bool needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+priv fn cm_valid_client_name(name_va: u64) -> bool needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 { return true }
     for i in 0u64..0x104u64 {
         let .Some(addr) = checked_add64(name_va, i * 2u64) else { return false }
@@ -267,7 +267,7 @@ pub fn op_cmp_register_notification(
     callback: u64,
     client_name_va: u64,
     notify_out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if notify_out_va == 0u64 || !mem_accessible(notify_out_va, 8u64, true) { return CR_FAILURE }
     if !guest_write_u64(notify_out_va, 0u64) { return CR_FAILURE }
     if filter_va == 0u64 || callback == 0u64 || !cm_valid_filter_header(filter_va) {
@@ -602,12 +602,12 @@ pub fn parse_pow_hive(bytes: [u8]) -> ParsedPowScheme fails { HostErr } {
 // Power scheme exports (`powercfg.rs`, 8 exports)
 // ---------------------------------------------------------------------------
 
-priv fn pow_write_err(err_va: u64, code: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn pow_write_err(err_va: u64, code: u32) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_write_u32(err_va, code)
     CR_SUCCESS
 }
 
-priv fn pow_read_opt_guid(va: u64) -> Option<Option<[u8; 16]>> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+priv fn pow_read_opt_guid(va: u64) -> Option<Option<[u8; 16]>> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if va == 0u64 { return .Some(.None) }
     let .Some(g) = guest_io_read_guid(va) else { return .None }
     .Some(.Some(g))
@@ -619,7 +619,7 @@ priv enum DestGuidMode {
     Provided([u8; 16])
 }
 
-priv fn pow_read_dest_guid(dest_pp: u64) -> Option<DestGuidMode> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+priv fn pow_read_dest_guid(dest_pp: u64) -> Option<DestGuidMode> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if dest_pp == 0u64 || !mem_accessible(dest_pp, 8u64, true) { return .None }
     let .Some(existing) = guest_read_u64(dest_pp) else { return .None }
     if existing == 0u64 { return .Some(.Allocate) }
@@ -659,7 +659,7 @@ pub fn op_cm_write_user_power_key(
     buf_va: u64,
     buf_size: u32,
     err_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if err_va == 0u64 || !mem_accessible(err_va, 4u64, true) { return CR_INVALID_POINTER }
     let .Some(scheme_opt) = pow_read_opt_guid(scheme_va) else { return CR_INVALID_POINTER }
     let .Some(sub_opt) = pow_read_opt_guid(subgroup_va) else { return CR_INVALID_POINTER }
@@ -707,7 +707,7 @@ pub fn op_cm_write_user_power_key(
 pub fn op_cm_set_active_scheme(
     scheme_va: u64,
     err_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if err_va == 0u64 || !mem_accessible(err_va, 4u64, true) { return CR_INVALID_POINTER }
     let .Some(id) = guest_io_read_guid(scheme_va) else { return CR_INVALID_POINTER }
     pow_write_err(err_va, SechostCfgmgrHost.pow_set_active(id))
@@ -717,7 +717,7 @@ pub fn op_cm_set_active_scheme(
 pub fn op_cm_restore_default_power_scheme(
     scheme_va: u64,
     err_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if err_va == 0u64 || !mem_accessible(err_va, 4u64, true) { return CR_INVALID_POINTER }
     let .Some(id) = guest_io_read_guid(scheme_va) else { return CR_INVALID_POINTER }
     pow_write_err(err_va, SechostCfgmgrHost.pow_restore_default(id))
@@ -726,7 +726,7 @@ pub fn op_cm_restore_default_power_scheme(
 /// `CM_RestoreAll_DefaultPowerSchemes(error) -> CONFIGRET`.
 pub fn op_cm_restore_all_default_power_schemes(
     err_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if err_va == 0u64 || !mem_accessible(err_va, 4u64, true) { return CR_INVALID_POINTER }
     pow_write_err(err_va, SechostCfgmgrHost.pow_restore_all())
 }
@@ -735,7 +735,7 @@ pub fn op_cm_restore_all_default_power_schemes(
 pub fn op_cm_delete_power_scheme(
     scheme_va: u64,
     err_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if err_va == 0u64 || !mem_accessible(err_va, 4u64, true) { return CR_INVALID_POINTER }
     let .Some(id) = guest_io_read_guid(scheme_va) else { return CR_INVALID_POINTER }
     pow_write_err(err_va, SechostCfgmgrHost.pow_delete(id))
@@ -745,7 +745,7 @@ priv fn pow_commit_alloc_guid(
     mut st: SechostCfgmgrState,
     dest_pp: u64,
     guid: [u8; 16],
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     let mem = alloc_local_mem(mut st, 16u64, false)
     if mem == 0u64 { return ERROR_NOT_ENOUGH_MEMORY }
     if !guest_write_exact(mem, guid) || !guest_write_u64(dest_pp, mem) {
@@ -761,7 +761,7 @@ pub fn op_cm_duplicate_power_scheme(
     src_va: u64,
     dest_pp: u64,
     err_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if err_va == 0u64 || !mem_accessible(err_va, 4u64, true) { return CR_INVALID_POINTER }
     let .Some(src) = guest_io_read_guid(src_va) else { return CR_INVALID_POINTER }
     let .Some(mode) = pow_read_dest_guid(dest_pp) else { return CR_INVALID_POINTER }
@@ -784,7 +784,7 @@ pub fn op_cm_import_power_scheme(
     path_va: u64,
     dest_pp: u64,
     err_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if err_va == 0u64 || !mem_accessible(err_va, 4u64, true) { return CR_INVALID_POINTER }
     if path_va == 0u64 { return CR_INVALID_POINTER }
     let .Some(mode) = pow_read_dest_guid(dest_pp) else { return CR_INVALID_POINTER }

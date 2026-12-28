@@ -51,12 +51,12 @@ priv const MAX_ALT_NAMES: u64 = 256u64
 // ---------------------------------------------------------------------------
 
 /// Encode `CERT_PUBLIC_KEY_INFO` verbatim (used by `CryptHashPublicKeyInfo`).
-priv fn encode_spki_for_hash(info_va: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+priv fn encode_spki_for_hash(info_va: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     if !can_read_guest(info_va, 48u64) { return .None }
     encode_spki_value(info_va, true)
 }
 
-priv fn encode_spki_from_struct(info_va: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+priv fn encode_spki_from_struct(info_va: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     if Crypt32CoreHost.lookup_spki_raw_der(info_va) is .Some(raw) {
         return .Some(move raw)
     }
@@ -67,7 +67,7 @@ priv fn encode_spki_from_struct(info_va: u64) -> Option<Vec<u8>> needs { port_gu
 priv fn encode_spki_value(
     info_va: u64,
     allow_null_oid: bool,
-) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     let oid_ptr = rd_u64(info_va)
     if oid_ptr == 0u64 && !allow_null_oid { return .None }
     let .Some(params) = read_blob_bytes(info_va + 8u64) else { return .None }
@@ -102,7 +102,7 @@ priv fn encode_spki_value(
     .Some(encode_der_tlv(0x30u8, spki_inner.view_of()))
 }
 
-priv fn encode_alg_id(alg_va: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+priv fn encode_alg_id(alg_va: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     if !can_read_guest(alg_va, 24u64) { return .None }
     let oid_ptr = rd_u64(alg_va)
     if oid_ptr == 0u64 { return .None }
@@ -117,7 +117,7 @@ priv fn encode_alg_id(alg_va: u64) -> Option<Vec<u8>> needs { port_guest_mem.Gue
     .Some(encode_der_tlv(0x30u8, inner.view_of()))
 }
 
-priv fn encode_bit_blob(bb_va: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+priv fn encode_bit_blob(bb_va: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     if !can_read_guest(bb_va, 24u64) { return .None }
     let cb = rd_u32(bb_va).to_u64()
     let pb = rd_u64(bb_va + 8u64)
@@ -140,7 +140,7 @@ priv fn encode_rdn_value(
     dw_value_type: u32,
     blob_va: u64,
     unicode: bool,
-) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     if !can_read_guest(blob_va, 16u64) { return .None }
     let cb = rd_u32(blob_va).to_u64()
     let pb = rd_u64(blob_va + 8u64)
@@ -214,7 +214,7 @@ priv fn encode_rdn_value(
 priv fn encode_cert_name_info(
     info_va: u64,
     unicode: bool,
-) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     if !can_read_guest(info_va, 16u64) { return .None }
     let c_rdn = rd_u32(info_va).to_u64()
     let rg_rdn = rd_u64(info_va + 8u64)
@@ -255,7 +255,7 @@ priv fn encode_cert_name_info(
 priv fn encode_extensions_list(
     c_ext: u32,
     rg_ext: u64,
-) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     let n = c_ext.to_u64()
     if n > 0u64 {
         let .Some(bytes) = checked_mul64(n, 32u64) else { return .None }
@@ -297,7 +297,7 @@ priv fn append_bounded_tlv(mut out: Vec<u8>, tag_byte: u8, data: [u8]) -> Result
     .Ok(())
 }
 
-priv fn read_alt_ia5(ptr: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+priv fn read_alt_ia5(ptr: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return .Err(STATUS_ACCESS_VIOLATION_U32) }
     let out: Vec<u8> = []
     let i = 0u64
@@ -316,7 +316,7 @@ priv fn read_alt_ia5(ptr: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.Gu
     .Err(CRYPT_E_ASN1_LARGE)
 }
 
-priv fn encode_alt_name_info(info_va: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+priv fn encode_alt_name_info(info_va: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     if !can_read_guest(info_va, 16u64) { return .Err(STATUS_ACCESS_VIOLATION_U32) }
     let count = rd_u32(info_va).to_u64()
     if count > MAX_ALT_NAMES { return .Err(CRYPT_E_ASN1_LARGE) }
@@ -376,7 +376,7 @@ priv fn encode_alt_name_info(info_va: u64) -> Result<Vec<u8>, u32> needs { port_
 // `encode_x509_object` & `CryptEncodeObject`
 // ---------------------------------------------------------------------------
 
-priv fn encode_pkcs_attribute(attr_va: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+priv fn encode_pkcs_attribute(attr_va: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     if !can_read_guest(attr_va, 24u64) { return .Err(ERROR_INVALID_DATA) }
     let oid_ptr = rd_u64(attr_va)
     let c_val = rd_u32(attr_va + 8u64).to_u64()
@@ -405,7 +405,7 @@ priv fn encode_pkcs_attribute(attr_va: u64) -> Result<Vec<u8>, u32> needs { port
     .Ok(encode_der_tlv(0x30u8, inner.view_of()))
 }
 
-priv fn encode_cert_tbs(ci_va: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+priv fn encode_cert_tbs(ci_va: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     if !can_read_guest(ci_va, 208u64) { return .Err(ERROR_INVALID_DATA) }
     let dw_version = rd_u32(ci_va)
     let tbs: Vec<u8> = []
@@ -451,7 +451,7 @@ priv fn encode_cert_tbs(ci_va: u64) -> Result<Vec<u8>, u32> needs { port_guest_m
     .Ok(encode_der_tlv(0x30u8, tbs.view_of()))
 }
 
-priv fn resolve_encode_stype(raw: u64) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+priv fn resolve_encode_stype(raw: u64) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     if raw <= 0xFFFFu64 { return raw }
     let .Ok(s) = oid_text_bounded(raw, DEFAULT_MAX_STR_LEN) else { return 0u64 }
     if s == "2.5.29.14" { return X509_OCTET_STRING }
@@ -466,7 +466,7 @@ priv fn resolve_encode_stype(raw: u64) -> u64 needs { port_guest_mem.GuestMemSys
 priv fn encode_x509_object(
     raw_stype: u64,
     info_va: u64,
-) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     let stype = resolve_encode_stype(raw_stype)
     match stype {
         X509_PUBLIC_KEY_INFO => {
@@ -735,7 +735,7 @@ priv fn encode_x509_object(
 }
 
 /// `CryptEncodeObject(encoding, struct_type, info, output, size) -> BOOL`.
-priv fn op_crypt_encode_object(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+priv fn op_crypt_encode_object(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     let encoding = low_u32(a.rcx)
     let struct_type = a.rdx
     let info = a.r8
@@ -774,7 +774,7 @@ priv fn find_oid_entry_va(
     count: u32,
     entries_va: u64,
     stride: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     if count == 0u32 { return 0u64 }
     let n = count.to_u64()
     if oid_va == 0u64 {
@@ -813,7 +813,7 @@ priv fn find_oid_entry_lit(
     count: u32,
     entries_va: u64,
     stride: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     if count == 0u32 { return 0u64 }
     let n = count.to_u64()
     let .Some(total) = checked_mul64(n, stride) else {
@@ -840,14 +840,14 @@ priv fn find_oid_entry_lit(
 }
 
 /// `CertCompareCertificateName(encoding, name1, name2) -> BOOL`.
-priv fn op_cert_compare_certificate_name(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+priv fn op_cert_compare_certificate_name(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     let .Some(b1) = read_blob_bytes(a.rdx) else { return WIN32_FALSE }
     let .Some(b2) = read_blob_bytes(a.r8) else { return WIN32_FALSE }
     bool_to_win32(bytes_eq(b1.view_of(), b2.view_of()))
 }
 
 /// `CertCompareCertificate(encoding, first, second) -> BOOL`.
-priv fn op_cert_compare_certificate(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+priv fn op_cert_compare_certificate(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     let first = a.rdx
     let second = a.r8
     if first == 0u64 || second == 0u64 || !can_read_guest(first, 64u64) || !can_read_guest(second, 64u64) {
@@ -863,13 +863,13 @@ priv fn op_cert_compare_certificate(a: Win64Args) -> i32 needs { port_guest_mem.
 }
 
 /// `CertFindAttribute(oid, count, attributes) -> PCRYPT_ATTRIBUTE`.
-priv fn op_cert_find_attribute(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+priv fn op_cert_find_attribute(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     // Win64 `CRYPT_ATTRIBUTE` is 24 bytes.
     find_oid_entry_va(a.rcx, low_u32(a.rdx), a.r8, 24u64)
 }
 
 /// `CertFindRDNAttr(oid, name) -> PCERT_RDN_ATTR`.
-priv fn op_cert_find_rdn_attr(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+priv fn op_cert_find_rdn_attr(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     let oid = a.rcx
     let name_va = a.rdx
     if oid == 0u64 || !can_read_guest(name_va, 16u64) {
@@ -899,7 +899,7 @@ priv fn op_cert_find_rdn_attr(a: Win64Args) -> u64 needs { port_guest_mem.GuestM
 }
 
 /// `CertGetIntendedKeyUsage(encoding, cert_info, usage, capacity) -> BOOL`.
-priv fn op_cert_get_intended_key_usage(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+priv fn op_cert_get_intended_key_usage(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     let encoding = low_u32(a.rcx)
     let info_va = a.rdx
     let usage_va = a.r8
@@ -958,7 +958,7 @@ priv fn op_cert_get_intended_key_usage(a: Win64Args) -> i32 needs { port_guest_m
     WIN32_TRUE
 }
 
-priv fn rdn_value_units(kind: u32, blob_va: u64) -> Vec<u16> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+priv fn rdn_value_units(kind: u32, blob_va: u64) -> Vec<u16> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     let .Some(bytes) = read_blob_bytes(blob_va) else { return [] }
     if kind >= 3u32 && kind <= 10u32 {
         let out = Vec.with_capacity<u16>(bytes.len())
@@ -981,7 +981,7 @@ priv fn rdn_value_units(kind: u32, blob_va: u64) -> Vec<u16> needs { port_guest_
 }
 
 /// `CertRDNValueToStrW(value_type, value, output, capacity) -> DWORD`.
-priv fn op_cert_rdn_value_to_str_w(a: Win64Args) -> u32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+priv fn op_cert_rdn_value_to_str_w(a: Win64Args) -> u32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     let units = rdn_value_units(low_u32(a.rcx), a.rdx)
     let output = a.r8
     let cap = low_u32(a.r9).to_u64()
@@ -1002,7 +1002,7 @@ priv fn op_cert_rdn_value_to_str_w(a: Win64Args) -> u32 needs { port_guest_mem.G
 }
 
 /// `CertRDNValueToStrA(value_type, value, output, capacity) -> DWORD`.
-priv fn op_cert_rdn_value_to_str_a(a: Win64Args) -> u32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+priv fn op_cert_rdn_value_to_str_a(a: Win64Args) -> u32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     let units = rdn_value_units(low_u32(a.rcx), a.rdx)
     let bytes = match Crypt32CoreHost.encode_acp(units.view_of()) {
         .Some(b) => move b

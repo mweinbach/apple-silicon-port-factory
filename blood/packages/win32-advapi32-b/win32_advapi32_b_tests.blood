@@ -227,7 +227,7 @@ priv fn t_write_wide(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
     t_write_bytes(va, b.view_of())
 }
 
-priv fn t_write_lsa_str(struct_va: u64, buf_va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+priv fn t_write_lsa_str(struct_va: u64, buf_va: u64, s: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = win32_rt_base.utf8_to_utf16le(s)
     t_write_bytes(buf_va, raw.view_of())
     let _ = guest_write_u16(struct_va, raw.len().to_u16())
@@ -236,7 +236,7 @@ priv fn t_write_lsa_str(struct_va: u64, buf_va: u64, s: str) needs { port_guest_
     let _ = guest_write_u64(struct_va + 8u64, buf_va)
 }
 
-priv fn t_write_lsa_raw(struct_va: u64, buf_va: u64, raw: [u8]) needs { port_guest_mem.GuestMemSys } {
+priv fn t_write_lsa_raw(struct_va: u64, buf_va: u64, raw: [u8]) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     t_write_bytes(buf_va, raw)
     let _ = guest_write_u16(struct_va, raw.len().to_u16())
     let _ = guest_write_u16(struct_va + 2u64, raw.len().to_u16())
@@ -338,7 +338,7 @@ test "export registry count uniqueness bounds and exclusions" {
 }
 
 test "sid names acl conditional descriptor trustee sddl round trip" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let saved = get_last_error()
         set_last_error(0u32)
         let page = port_guest_mem.vm_alloc(0u64, TEST_BUF_SIZE, port_guest_mem.PROT_RW, false)?
@@ -500,7 +500,7 @@ test "sid names acl conditional descriptor trustee sddl round trip" {
 }
 
 test "lsa policy accounts secrets trust and sidmap" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let saved = get_last_error()
         let page = port_guest_mem.vm_alloc(0u64, TEST_BUF_SIZE, port_guest_mem.PROT_RW, false)?
         port_guest_mem.zero(page, TEST_BUF_SIZE)?
@@ -666,7 +666,7 @@ test "lsa policy accounts secrets trust and sidmap" {
 }
 
 test "audit alarms catalog policy safer credentials protect efs and destroy" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let saved = get_last_error()
         let page = port_guest_mem.vm_alloc(0u64, TEST_BUF_SIZE, port_guest_mem.PROT_RW, false)?
         port_guest_mem.zero(page, TEST_BUF_SIZE)?
@@ -870,7 +870,7 @@ test "audit alarms catalog policy safer credentials protect efs and destroy" {
 }
 
 test "duplicate_token_ex_windows_semantics_vs_nt_non_widening" {
-    provide { port_guest_mem.GuestMemSys, MockAdvapi32BHost } {
+    provide { port_guest_mem.GuestMemSys, MockAdvapi32BHost, win32_rt_base.GuestIo.Direct } {
         let .Ok(page) = (try port_guest_mem.vm_alloc(0u64, 4096u64, port_guest_mem.PROT_RW, false)) else {
             assert false
             return

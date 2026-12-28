@@ -38,7 +38,7 @@ priv const IMAGE_FLAGS_DYNAMICALLY_RELOCATED: u8 = 0x04u8
 
 pub fn up_parse_object_attributes(
     ptr: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if ptr == 0u64 { return 0u32 }
     let bytes = checked_read(ptr, 48u64)?
     if le_u32(bytes.view_of(), 0u64) != 48u32 { fail .Code(STATUS_INVALID_PARAMETER) }
@@ -64,7 +64,7 @@ pub fn up_decode_utf16_guest(
     addr: u64,
     byte_len: u64,
     allow_trailing_nul: bool,
-) -> str needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> str needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if byte_len == 0u64 { return "" }
     if (byte_len & 1u64) != 0u64 || byte_len > 65534u64 {
         fail .Code(STATUS_OBJECT_NAME_INVALID)
@@ -86,7 +86,7 @@ pub fn up_decode_utf16_guest(
 pub fn up_read_unicode_string(
     ptr: u64,
     allow_empty: bool,
-) -> str needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> str needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if ptr == 0u64 { fail .Code(STATUS_INVALID_PARAMETER) }
     let desc = checked_read(ptr, 16u64)?
     let len = le_u16(desc.view_of(), 0u64).to_u64()
@@ -105,7 +105,7 @@ priv fn read_param_ustr(
     raw: [u8],
     offset: u64,
     normalized: bool,
-) -> Option<str> needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> Option<str> needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     let len = le_u16(raw, offset).to_u64()
     let max_b = le_u16(raw, offset + 2u64).to_u64()
     let raw_buf = le_u64(raw, offset + 8u64)
@@ -135,7 +135,7 @@ pub struct ParsedProcParams {
 
 pub fn up_parse_process_parameters(
     params: u64,
-) -> ParsedProcParams needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> ParsedProcParams needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if params == 0u64 { fail .Code(STATUS_INVALID_PARAMETER) }
     let raw = checked_read(params, PROCESS_PARAMS_MIN_LEN)?
     let flags = le_u32(raw.view_of(), PROCESS_PARAMS_FLAGS_OFF)
@@ -332,11 +332,11 @@ pub fn up_inspect_pe_image(
 
 pub fn up_write_create_info_success(
     create_info: u64,
-) needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if !guest_writable(create_info, PS_CREATE_INFO_SIZE) { fail .Code(STATUS_ACCESS_VIOLATION) }
-    port_guest_mem.GuestMemSys.zero(create_info, PS_CREATE_INFO_SIZE)
-    port_guest_mem.GuestMemSys.wr_u64(create_info, PS_CREATE_INFO_SIZE)
-    port_guest_mem.GuestMemSys.wr_u32(create_info + 8u64, PS_CREATE_SUCCESS)
+    let _ = win32_rt_base.zero_io(create_info, PS_CREATE_INFO_SIZE)
+    let _ = win32_rt_base.wr_u64_io(create_info, PS_CREATE_INFO_SIZE)
+    let _ = win32_rt_base.wr_u32_io(create_info + 8u64, PS_CREATE_SUCCESS)
 }
 
 pub fn up_write_client_id(
@@ -344,10 +344,10 @@ pub fn up_write_client_id(
     ret_len: u64,
     pid: u32,
     tid: u32,
-) needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if !guest_writable(dest, CLIENT_ID_SIZE) { fail .Code(STATUS_ACCESS_VIOLATION) }
-    port_guest_mem.GuestMemSys.wr_u64(dest, pid.to_u64())
-    port_guest_mem.GuestMemSys.wr_u64(dest + 8u64, tid.to_u64())
+    let _ = win32_rt_base.wr_u64_io(dest, pid.to_u64())
+    let _ = win32_rt_base.wr_u64_io(dest + 8u64, tid.to_u64())
     if ret_len != 0u64 && !checked_wr_u64(ret_len, CLIENT_ID_SIZE) {
         fail .Code(STATUS_ACCESS_VIOLATION)
     }
@@ -357,7 +357,7 @@ pub fn up_write_image_info(
     dest: u64,
     ret_len: u64,
     info_bytes: [u8],
-) needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     checked_write(dest, info_bytes)?
     if ret_len != 0u64 && !checked_wr_u64(ret_len, SECTION_IMAGE_INFORMATION_SIZE) {
         fail .Code(STATUS_ACCESS_VIOLATION)
@@ -371,15 +371,15 @@ pub fn up_write_rtl_process_info(
     pid: u32,
     tid: u32,
     info_bytes: [u8],
-) needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if !guest_writable(dest, RTL_USER_PROCESS_INFORMATION_SIZE) {
         fail .Code(STATUS_ACCESS_VIOLATION)
     }
-    port_guest_mem.GuestMemSys.zero(dest, 0x28u64)
-    port_guest_mem.GuestMemSys.wr_u32(dest, RTL_USER_PROCESS_INFORMATION_SIZE.to_u32())
-    port_guest_mem.GuestMemSys.wr_u64(dest + 0x08u64, process)
-    port_guest_mem.GuestMemSys.wr_u64(dest + 0x10u64, thread)
-    port_guest_mem.GuestMemSys.wr_u64(dest + 0x18u64, pid.to_u64())
-    port_guest_mem.GuestMemSys.wr_u64(dest + 0x20u64, tid.to_u64())
+    let _ = win32_rt_base.zero_io(dest, 0x28u64)
+    let _ = win32_rt_base.wr_u32_io(dest, RTL_USER_PROCESS_INFORMATION_SIZE.to_u32())
+    let _ = win32_rt_base.wr_u64_io(dest + 0x08u64, process)
+    let _ = win32_rt_base.wr_u64_io(dest + 0x10u64, thread)
+    let _ = win32_rt_base.wr_u64_io(dest + 0x18u64, pid.to_u64())
+    let _ = win32_rt_base.wr_u64_io(dest + 0x20u64, tid.to_u64())
     guest_write_slice(dest + 0x28u64, info_bytes)
 }

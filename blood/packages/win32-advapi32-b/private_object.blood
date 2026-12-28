@@ -60,13 +60,13 @@ priv fn priv_desc_empty() -> PrivDesc {
     PrivDesc { control: 0u16, owner: Vec.new(), group: Vec.new(), sacl: Vec.new(), dacl: Vec.new() }
 }
 
-priv fn priv_desc_read(ptr: u64) -> PrivDesc needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+priv fn priv_desc_read(ptr: u64) -> PrivDesc needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } fails { HostWin32Error } {
     let .Some(parts) = sd_read_parts(ptr) else { fail HostWin32Error { code: ERROR_INVALID_SECURITY_DESCR } }
     if (parts.control & SE_RM_CONTROL_VALID) != 0u16 { fail HostWin32Error { code: ERROR_NOT_SUPPORTED } }
     PrivDesc { control: parts.control, owner: move parts.owner, group: move parts.group, sacl: move parts.sacl, dacl: move parts.dacl }
 }
 
-priv fn priv_desc_optional(ptr: u64) -> PrivDesc needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+priv fn priv_desc_optional(ptr: u64) -> PrivDesc needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } fails { HostWin32Error } {
     if ptr == 0u64 { return priv_desc_empty() }
     priv_desc_read(ptr)?
 }
@@ -127,7 +127,7 @@ priv fn po_read_types(
     many: bool,
     ptr: u64,
     count: u32,
-) -> Vec<str> needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+) -> Vec<str> needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } fails { HostWin32Error } {
     let out: Vec<str> = Vec.new()
     if !many {
         if ptr == 0u64 { return out }
@@ -142,7 +142,7 @@ priv fn po_read_types(
         fail HostWin32Error { code: ERROR_INVALID_PARAMETER }
     }
     for i in 0..n {
-        let addr = port_guest_mem.GuestMemSys.rd_u64(ptr + (i * 8u64))
+        let addr = (win32_rt_base.rd_u64_io(ptr + (i * 8u64)) ?? 0u64)
         if addr == 0u64 || !guest_accessible(addr, 16u64, false) {
             fail HostWin32Error { code: ERROR_INVALID_PARAMETER }
         }
@@ -377,7 +377,7 @@ priv fn po_create_impl(
     flags: u32,
     token: u64,
     mapping: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } fails { HostWin32Error } {
     if out == 0u64 || !guest_accessible(out, 8u64, true) {
         fail HostWin32Error { code: ERROR_INVALID_PARAMETER }
     }
@@ -445,7 +445,7 @@ pub fn create_private_object_security(
     container: i32,
     token: u64,
     mapping: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     create_private_object_security_ex(mut state, parent, creator, out, 0u64, container, 0u32, token, mapping)
 }
 
@@ -459,7 +459,7 @@ pub fn create_private_object_security_ex(
     flags: u32,
     token: u64,
     mapping: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     match (try po_create_impl(mut state, parent, creator, out, false, object_type, 0u32, container, flags, token, mapping)) {
         .Ok(_) => WIN32_TRUE
         .Err(e) => fail_bool(e.code)
@@ -477,7 +477,7 @@ pub fn create_private_object_security_with_multiple_inheritance(
     flags: u32,
     token: u64,
     mapping: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     match (try po_create_impl(mut state, parent, creator, out, true, types, count, container, flags, token, mapping)) {
         .Ok(_) => WIN32_TRUE
         .Err(e) => fail_bool(e.code)
@@ -487,11 +487,11 @@ pub fn create_private_object_security_with_multiple_inheritance(
 priv fn po_current_descriptor(
     state: Advapi32BState,
     slot: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } fails { HostWin32Error } {
     if slot == 0u64 || !guest_accessible(slot, 8u64, true) {
         fail HostWin32Error { code: ERROR_INVALID_PARAMETER }
     }
-    let ptr = port_guest_mem.GuestMemSys.rd_u64(slot)
+    let ptr = (win32_rt_base.rd_u64_io(slot) ?? 0u64)
     if ptr == 0u64 { fail HostWin32Error { code: ERROR_INVALID_PARAMETER } }
     let .Some(size) = query_heap_size(state, ptr) else {
         fail HostWin32Error { code: ERROR_INVALID_PARAMETER }
@@ -506,7 +506,7 @@ priv fn po_current_descriptor(
 pub fn destroy_private_object_security(
     mut state: Advapi32BState,
     slot: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let ptr = match (try po_current_descriptor(state, slot)) {
         .Ok(p) => p
         .Err(e) => { return fail_bool(e.code) }
@@ -601,7 +601,7 @@ priv fn po_convert_impl(
     object_type: u64,
     container: u8,
     mapping: u64,
-) needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+) needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } fails { HostWin32Error } {
     if out == 0u64 || !guest_accessible(out, 8u64, true) {
         fail HostWin32Error { code: ERROR_INVALID_PARAMETER }
     }
@@ -635,7 +635,7 @@ pub fn convert_to_auto_inherit_private_object_security(
     object_type: u64,
     container: u8,
     mapping: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     match (try po_convert_impl(mut state, parent, current, out, object_type, container, mapping)) {
         .Ok(()) => WIN32_TRUE
         .Err(e) => fail_bool(e.code)
@@ -685,7 +685,7 @@ priv fn po_modify_impl(
     flags: u32,
     mapping: u64,
     token: u64,
-) needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+) needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } fails { HostWin32Error } {
     if info == 0u32 || (info & bnot32(15u32)) != 0u32
         || (flags & (bnot32(SEF_KNOWN_FLAGS) | SEF_DEFAULT_DESCRIPTOR_FOR_OBJECT)) != 0u32
     {
@@ -740,7 +740,7 @@ pub fn set_private_object_security(
     slot: u64,
     mapping: u64,
     token: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     set_private_object_security_ex(mut state, info, modification, slot, 0u32, mapping, token)
 }
 
@@ -752,7 +752,7 @@ pub fn set_private_object_security_ex(
     flags: u32,
     mapping: u64,
     token: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     match (try po_modify_impl(mut state, info, modification, slot, flags, mapping, token)) {
         .Ok(()) => WIN32_TRUE
         .Err(e) => fail_bool(e.code)

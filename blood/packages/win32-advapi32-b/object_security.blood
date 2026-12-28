@@ -64,7 +64,7 @@ pub fn default_security_obj() -> SecurityObj {
     }
 }
 
-priv fn security_obj_read(sd: u64, info: u32) -> SecurityObj needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+priv fn security_obj_read(sd: u64, info: u32) -> SecurityObj needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } fails { HostWin32Error } {
     let _ = obj_access_rights(info, true)?
     if sd == 0u64 { fail HostWin32Error { code: ERROR_INVALID_PARAMETER } }
     let .Some(parts) = sd_read_parts(sd) else { fail HostWin32Error { code: ERROR_INVALID_SECURITY_DESCR } }
@@ -203,7 +203,7 @@ priv fn resolve_sec_named(
     wide: bool,
     kind: u32,
     required: u32,
-) -> SecTarget needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+) -> SecTarget needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } fails { HostWin32Error } {
     let name = io_read_name(raw, wide, 32768u64)?
     if name.is_empty() { fail HostWin32Error { code: ERROR_INVALID_NAME } }
     if kind == SE_FILE_OBJECT {
@@ -329,7 +329,7 @@ priv fn query_sec_buf(
     buffer: u64,
     capacity: u32,
     size: u64,
-) needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+) needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } fails { HostWin32Error } {
     let oec = io_check(size, 4u64, true)
     if oec != ERROR_SUCCESS { fail HostWin32Error { code: oec } }
     let sec = run_sec_target(mut state, move target, info, .None)?
@@ -358,7 +358,7 @@ priv fn wrap_status(res: Result<(), HostWin32Error>) -> u32 {
     }
 }
 
-pub fn get_file_security_a(mut state: Advapi32BState, name: u64, info: u32, out: u64, cap: u32, size: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+pub fn get_file_security_a(mut state: Advapi32BState, name: u64, info: u32, out: u64, cap: u32, size: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     wrap_bool(try {
         let mask = obj_access_rights(info, false)?
         let obj = resolve_sec_named(name, false, SE_FILE_OBJECT, mask)?
@@ -366,7 +366,7 @@ pub fn get_file_security_a(mut state: Advapi32BState, name: u64, info: u32, out:
     })
 }
 
-pub fn get_file_security_w(mut state: Advapi32BState, name: u64, info: u32, out: u64, cap: u32, size: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+pub fn get_file_security_w(mut state: Advapi32BState, name: u64, info: u32, out: u64, cap: u32, size: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     wrap_bool(try {
         let mask = obj_access_rights(info, false)?
         let obj = resolve_sec_named(name, true, SE_FILE_OBJECT, mask)?
@@ -374,7 +374,7 @@ pub fn get_file_security_w(mut state: Advapi32BState, name: u64, info: u32, out:
     })
 }
 
-pub fn get_kernel_object_security(mut state: Advapi32BState, handle: u64, info: u32, out: u64, cap: u32, size: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+pub fn get_kernel_object_security(mut state: Advapi32BState, handle: u64, info: u32, out: u64, cap: u32, size: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     wrap_bool(try {
         let mask = obj_access_rights(info, false)?
         let obj = resolve_sec_handle(state, handle, SE_KERNEL_OBJECT, mask)?
@@ -382,7 +382,7 @@ pub fn get_kernel_object_security(mut state: Advapi32BState, handle: u64, info: 
     })
 }
 
-pub fn query_service_object_security(mut state: Advapi32BState, handle: u64, info: u32, out: u64, cap: u32, size: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+pub fn query_service_object_security(mut state: Advapi32BState, handle: u64, info: u32, out: u64, cap: u32, size: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     wrap_bool(try {
         let mask = obj_access_rights(info, false)?
         let obj = resolve_sec_handle(state, handle, SE_SERVICE, mask)?
@@ -390,7 +390,7 @@ pub fn query_service_object_security(mut state: Advapi32BState, handle: u64, inf
     })
 }
 
-pub fn reg_get_key_security(mut state: Advapi32BState, handle: u64, info: u32, out: u64, size: u64) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+pub fn reg_get_key_security(mut state: Advapi32BState, handle: u64, info: u32, out: u64, size: u64) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     wrap_status(try {
         let mask = obj_access_rights(info, false)?
         let obj = resolve_sec_handle(state, handle, SE_REGISTRY_KEY, mask)?
@@ -400,7 +400,7 @@ pub fn reg_get_key_security(mut state: Advapi32BState, handle: u64, info: u32, o
     })
 }
 
-pub fn set_file_security_a(mut state: Advapi32BState, name: u64, info: u32, sd: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+pub fn set_file_security_a(mut state: Advapi32BState, name: u64, info: u32, sd: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     wrap_bool(try {
         let mask = obj_access_rights(info, true)?
         let obj = resolve_sec_named(name, false, SE_FILE_OBJECT, mask)?
@@ -409,7 +409,7 @@ pub fn set_file_security_a(mut state: Advapi32BState, name: u64, info: u32, sd: 
     })
 }
 
-pub fn set_file_security_w(mut state: Advapi32BState, name: u64, info: u32, sd: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+pub fn set_file_security_w(mut state: Advapi32BState, name: u64, info: u32, sd: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     wrap_bool(try {
         let mask = obj_access_rights(info, true)?
         let obj = resolve_sec_named(name, true, SE_FILE_OBJECT, mask)?
@@ -418,7 +418,7 @@ pub fn set_file_security_w(mut state: Advapi32BState, name: u64, info: u32, sd: 
     })
 }
 
-pub fn set_kernel_object_security(mut state: Advapi32BState, handle: u64, info: u32, sd: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+pub fn set_kernel_object_security(mut state: Advapi32BState, handle: u64, info: u32, sd: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     wrap_bool(try {
         let mask = obj_access_rights(info, true)?
         let obj = resolve_sec_handle(state, handle, SE_KERNEL_OBJECT, mask)?
@@ -427,7 +427,7 @@ pub fn set_kernel_object_security(mut state: Advapi32BState, handle: u64, info: 
     })
 }
 
-pub fn set_service_object_security(mut state: Advapi32BState, handle: u64, info: u32, sd: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+pub fn set_service_object_security(mut state: Advapi32BState, handle: u64, info: u32, sd: u64) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     wrap_bool(try {
         let mask = obj_access_rights(info, true)?
         let obj = resolve_sec_handle(state, handle, SE_SERVICE, mask)?
@@ -436,7 +436,7 @@ pub fn set_service_object_security(mut state: Advapi32BState, handle: u64, info:
     })
 }
 
-pub fn reg_set_key_security(mut state: Advapi32BState, handle: u64, info: u32, sd: u64) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+pub fn reg_set_key_security(mut state: Advapi32BState, handle: u64, info: u32, sd: u64) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     wrap_status(try {
         let mask = obj_access_rights(info, true)?
         if sd == 0u64 { fail HostWin32Error { code: ERROR_INVALID_PARAMETER } }
@@ -455,7 +455,7 @@ priv fn publish_sec_info(
     f2: u64,
     f3: u64,
     sd_out: u64,
-) needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+) needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } fails { HostWin32Error } {
     if sd_out != 0u64 {
         let ec = io_check(sd_out, 8u64, true)
         if ec != ERROR_SUCCESS { fail HostWin32Error { code: ec } }
@@ -490,7 +490,7 @@ priv fn build_applied_security(
     group: u64,
     sacl: u64,
     dacl: u64,
-) -> SecurityObj needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+) -> SecurityObj needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } fails { HostWin32Error } {
     let _ = obj_access_rights(info, true)?
     let control: u16 = if (info & SI_DACL) != 0u32 { SE_DACL_PRESENT } else { 0u16 }
     let ob: Vec<u8> = if (info & SI_OWNER) != 0u32 && owner != 0u64 {
@@ -539,7 +539,7 @@ priv fn build_applied_security(
     SecurityObj { control, owner: move ob, group: move gb, sacl: move sb, dacl: move db }
 }
 
-pub fn get_security_info(mut state: Advapi32BState, h: u64, kind: u32, info: u32, o: u64, g: u64, d: u64, s: u64, sd: u64) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+pub fn get_security_info(mut state: Advapi32BState, h: u64, kind: u32, info: u32, o: u64, g: u64, d: u64, s: u64, sd: u64) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     wrap_status(try {
         let mask = obj_access_rights(info, false)?
         let obj = resolve_sec_handle(state, h, kind, mask)?
@@ -547,7 +547,7 @@ pub fn get_security_info(mut state: Advapi32BState, h: u64, kind: u32, info: u32
     })
 }
 
-pub fn set_security_info(mut state: Advapi32BState, h: u64, kind: u32, info: u32, o: u64, g: u64, d: u64, s: u64) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+pub fn set_security_info(mut state: Advapi32BState, h: u64, kind: u32, info: u32, o: u64, g: u64, d: u64, s: u64) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     wrap_status(try {
         let mask = obj_access_rights(info, true)?
         let obj = resolve_sec_handle(state, h, kind, mask)?
@@ -556,7 +556,7 @@ pub fn set_security_info(mut state: Advapi32BState, h: u64, kind: u32, info: u32
     })
 }
 
-pub fn get_named_security_info_a(mut state: Advapi32BState, name: u64, kind: u32, info: u32, o: u64, g: u64, d: u64, s: u64, sd: u64) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+pub fn get_named_security_info_a(mut state: Advapi32BState, name: u64, kind: u32, info: u32, o: u64, g: u64, d: u64, s: u64, sd: u64) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     wrap_status(try {
         let mask = obj_access_rights(info, false)?
         let obj = resolve_sec_named(name, false, kind, mask)?
@@ -564,7 +564,7 @@ pub fn get_named_security_info_a(mut state: Advapi32BState, name: u64, kind: u32
     })
 }
 
-pub fn get_named_security_info_w(mut state: Advapi32BState, name: u64, kind: u32, info: u32, o: u64, g: u64, d: u64, s: u64, sd: u64) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+pub fn get_named_security_info_w(mut state: Advapi32BState, name: u64, kind: u32, info: u32, o: u64, g: u64, d: u64, s: u64, sd: u64) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     wrap_status(try {
         let mask = obj_access_rights(info, false)?
         let obj = resolve_sec_named(name, true, kind, mask)?
@@ -572,7 +572,7 @@ pub fn get_named_security_info_w(mut state: Advapi32BState, name: u64, kind: u32
     })
 }
 
-pub fn set_named_security_info_a(mut state: Advapi32BState, name: u64, kind: u32, info: u32, o: u64, g: u64, d: u64, s: u64) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+pub fn set_named_security_info_a(mut state: Advapi32BState, name: u64, kind: u32, info: u32, o: u64, g: u64, d: u64, s: u64) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     wrap_status(try {
         let mask = obj_access_rights(info, true)?
         let obj = resolve_sec_named(name, false, kind, mask)?
@@ -581,7 +581,7 @@ pub fn set_named_security_info_a(mut state: Advapi32BState, name: u64, kind: u32
     })
 }
 
-pub fn set_named_security_info_w(mut state: Advapi32BState, name: u64, kind: u32, info: u32, o: u64, g: u64, d: u64, s: u64) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+pub fn set_named_security_info_w(mut state: Advapi32BState, name: u64, kind: u32, info: u32, o: u64, g: u64, d: u64, s: u64) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     wrap_status(try {
         let mask = obj_access_rights(info, true)?
         let obj = resolve_sec_named(name, true, kind, mask)?
@@ -621,7 +621,7 @@ priv fn build_actrl_access(
     mut state: Advapi32BState,
     value: SecurityObj,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } fails { HostWin32Error } {
     let list_flags = if (value.control & SE_DACL_PROTECTED) != 0u16 { ACTRL_ACCESS_PROTECTED } else { 0u32 }
     if value.dacl.is_empty() {
         let base = alloc_local_zeroed(mut state, 40u64)
@@ -708,7 +708,7 @@ priv fn extended_sec_info(
     access_out: u64,
     owner: u64,
     group: u64,
-) needs { port_guest_mem.GuestMemSys, Advapi32BHost } fails { HostWin32Error } {
+) needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } fails { HostWin32Error } {
     if provider != 0u64 {
         let pv = io_read_name(provider, wide, 32768u64)?
         if !pv.is_empty() { fail HostWin32Error { code: ERROR_BAD_PROVIDER } }
@@ -777,7 +777,7 @@ priv fn extended_sec_info(
     if (info & SI_GROUP) != 0u32 { let _ = guest_write_u64(group, group_ptr) }
 }
 
-pub fn get_named_security_info_ex(mut state: Advapi32BState, name: u64, kind: u32, info: u32, prov: u64, prop: u64, acc: u64, owner: u64, group: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+pub fn get_named_security_info_ex(mut state: Advapi32BState, name: u64, kind: u32, info: u32, prov: u64, prop: u64, acc: u64, owner: u64, group: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     wrap_status(try {
         let mask = obj_access_rights(info, false)?
         let obj = resolve_sec_named(name, wide, kind, mask)?
@@ -785,7 +785,7 @@ pub fn get_named_security_info_ex(mut state: Advapi32BState, name: u64, kind: u3
     })
 }
 
-pub fn get_security_info_ex(mut state: Advapi32BState, h: u64, kind: u32, info: u32, prov: u64, prop: u64, acc: u64, owner: u64, group: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+pub fn get_security_info_ex(mut state: Advapi32BState, h: u64, kind: u32, info: u32, prov: u64, prop: u64, acc: u64, owner: u64, group: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     wrap_status(try {
         let mask = obj_access_rights(info, false)?
         let obj = resolve_sec_handle(state, h, kind, mask)?
@@ -897,14 +897,14 @@ priv fn invoke_tree_progress(
     status: u32,
     mut setting: u32,
     args: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if progress != 0u64 && (setting == 2u32 || (setting == 3u32 && status != 0u32)) && name_ptr != 0u64 {
         let cell = alloc_raw_heap(mut state, 4u64, false)
         if cell != 0u64 {
             let _ = guest_write_u32(cell, setting)
             let ok_flag: u64 = if status == 0u32 { 1u64 } else { 0u64 }
             let _ = (try Advapi32BHost.call_guest5(progress, name_ptr, status.to_u64(), cell, args, ok_flag)).is_ok()
-            setting = port_guest_mem.GuestMemSys.rd_u32(cell)
+            setting = (win32_rt_base.rd_u32_io(cell) ?? 0u32)
             let _ = free_raw_heap(mut state, cell)
         }
     }
@@ -918,12 +918,12 @@ priv fn invoke_tree_progress_str(
     status: u32,
     mut setting: u32,
     args: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if progress == 0u64 { return setting == PROGRESS_CANCEL_OPERATION }
     let wide = win32_rt_base.utf8_to_utf16le_z(display)
     let p = alloc_raw_heap(mut state, wide.len(), false)
     if p == 0u64 { return setting == PROGRESS_CANCEL_OPERATION }
-    port_guest_mem.GuestMemSys.write_from(p, wide.view_of(), wide.len())
+    let _ = win32_rt_base.write_bytes_io(p, wide.view_of())
     let cancel = invoke_tree_progress(mut state, progress, p, status, mut setting, args)
     let _ = free_raw_heap(mut state, p)
     cancel
@@ -950,7 +950,7 @@ pub fn tree_set_named_security_info_w(
     progress: u64,
     setting_in: u32,
     args: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let setting = setting_in
     if action < TREE_SEC_INFO_SET || action > TREE_SEC_INFO_RESET_KEEP_EXPLICIT
         || (kind != SE_FILE_OBJECT && kind != SE_REGISTRY_KEY)
@@ -1146,7 +1146,7 @@ pub fn tree_reset_named_security_info_w(
     progress: u64,
     setting: u32,
     args: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let act = if keep == 0i32 { TREE_SEC_INFO_RESET } else { TREE_SEC_INFO_RESET_KEEP_EXPLICIT }
     tree_set_named_security_info_w(mut state, name, kind, info, owner, group, dacl, sacl, act, progress, setting, args)
 }

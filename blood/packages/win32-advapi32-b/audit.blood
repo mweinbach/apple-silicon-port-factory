@@ -74,7 +74,7 @@ priv fn audit_check_right(
 priv fn audit_check_name(
     ptr: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     match (try io_read_name(ptr, wide, 32_768u64)) {
         .Ok(_) => ERROR_SUCCESS
         .Err(e) => e.code
@@ -83,7 +83,7 @@ priv fn audit_check_name(
 
 priv fn audit_validate_privileges(
     ptr: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let hdr: Vec<u8> = match (try guest_read_vec_err(ptr, 4u64)) {
         .Ok(b) => move b
         .Err(e) => { return e.code }
@@ -101,7 +101,7 @@ priv fn audit_validate_privileges(
 
 priv fn audit_validate_descriptor(
     ptr: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let .Some(parts) = sd_read_parts(ptr) else { return ERROR_INVALID_SECURITY_DESCR }
     if parts.owner.is_empty() || parts.group.is_empty() {
         return ERROR_INVALID_SECURITY_DESCR
@@ -121,7 +121,7 @@ priv fn audit_check_and_alarm_inner(
     granted: u64,
     access: u64,
     on_close: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if granted == 0u64 || access == 0u64 || on_close == 0u64 {
         return fail_bool(ERROR_INVALID_PARAMETER)
     }
@@ -157,7 +157,7 @@ priv fn audit_open_alarm_inner(
     token: u64,
     privileges: u64,
     on_close: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     match (try resolve_token_handle(mut state, token, TOKEN_QUERY)) {
         .Ok(_) => {}
         .Err(e) => { return fail_bool(e.code) }
@@ -189,7 +189,7 @@ priv fn audit_priv_alarm_inner(
     wide: bool,
     token: u64,
     privileges: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     match (try resolve_token_handle(mut state, token, TOKEN_QUERY)) {
         .Ok(_) => {}
         .Err(e) => { return fail_bool(e.code) }
@@ -216,7 +216,7 @@ pub fn access_check_and_audit_alarm_a(
     granted: u64,
     access: u64,
     on_close: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     audit_check_and_alarm_inner(mut state, subsystem, kind, name, false, sd, desired, mapping, granted, access, on_close)
 }
 
@@ -231,14 +231,14 @@ pub fn access_check_and_audit_alarm_w(
     granted: u64,
     access: u64,
     on_close: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     audit_check_and_alarm_inner(mut state, subsystem, kind, name, true, sd, desired, mapping, granted, access, on_close)
 }
 
 pub fn object_close_audit_alarm_a(
     mut state: Advapi32BState,
     subsystem: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let e = audit_check_name(subsystem, false)
     if e != ERROR_SUCCESS { return fail_bool(e) }
     fail_bool(audit_check_right(mut state))
@@ -247,7 +247,7 @@ pub fn object_close_audit_alarm_a(
 pub fn object_close_audit_alarm_w(
     mut state: Advapi32BState,
     subsystem: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let e = audit_check_name(subsystem, true)
     if e != ERROR_SUCCESS { return fail_bool(e) }
     fail_bool(audit_check_right(mut state))
@@ -256,7 +256,7 @@ pub fn object_close_audit_alarm_w(
 pub fn object_delete_audit_alarm_w(
     mut state: Advapi32BState,
     subsystem: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     object_close_audit_alarm_w(mut state, subsystem)
 }
 
@@ -269,7 +269,7 @@ pub fn object_open_audit_alarm_a(
     token: u64,
     privileges: u64,
     on_close: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     audit_open_alarm_inner(mut state, subsystem, kind, name, false, sd, token, privileges, on_close)
 }
 
@@ -282,7 +282,7 @@ pub fn object_open_audit_alarm_w(
     token: u64,
     privileges: u64,
     on_close: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     audit_open_alarm_inner(mut state, subsystem, kind, name, true, sd, token, privileges, on_close)
 }
 
@@ -291,7 +291,7 @@ pub fn object_privilege_audit_alarm_a(
     subsystem: u64,
     token: u64,
     privileges: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     audit_priv_alarm_inner(mut state, subsystem, false, 0u64, false, token, privileges)
 }
 
@@ -300,7 +300,7 @@ pub fn object_privilege_audit_alarm_w(
     subsystem: u64,
     token: u64,
     privileges: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     audit_priv_alarm_inner(mut state, subsystem, false, 0u64, true, token, privileges)
 }
 
@@ -310,7 +310,7 @@ pub fn privileged_service_audit_alarm_a(
     service: u64,
     token: u64,
     privileges: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     audit_priv_alarm_inner(mut state, subsystem, true, service, false, token, privileges)
 }
 
@@ -320,7 +320,7 @@ pub fn privileged_service_audit_alarm_w(
     service: u64,
     token: u64,
     privileges: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     audit_priv_alarm_inner(mut state, subsystem, true, service, true, token, privileges)
 }
 
@@ -396,11 +396,11 @@ priv fn serialize_audit_security_sd(sec: AuditSecurityObject, relevant: u32) -> 
 
 priv fn audit_read_sid_param(
     sid: u64,
-) -> (u32, Vec<u8>) needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> (u32, Vec<u8>) needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if sid == 0u64 { return (ERROR_INVALID_PARAMETER, Vec.new()) }
     if !guest_accessible(sid, 8u64, false) { return (ERROR_NOACCESS, Vec.new()) }
-    let rev = port_guest_mem.GuestMemSys.rd_u8(sid)
-    let cnt = port_guest_mem.GuestMemSys.rd_u8(sid + 1u64)
+    let rev = (win32_rt_base.rd_u8_io(sid) ?? 0u8)
+    let cnt = (win32_rt_base.rd_u8_io(sid + 1u64) ?? 0u8)
     if rev != 1u8 || cnt > 15u8 { return (ERROR_INVALID_SID, Vec.new()) }
     let len = 8u64 + (cnt.to_u64() * 4u64)
     let .Some(bytes) = guest_read_vec(sid, len) else { return (ERROR_NOACCESS, Vec.new()) }
@@ -420,7 +420,7 @@ priv struct AuditPolicyEntry {
 priv fn audit_read_sub_guids(
     guids: u64,
     count: u32,
-) -> (u32, Vec<AuditSubPair>) needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> (u32, Vec<AuditSubPair>) needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let n = count.to_u64()
     if n == 0u64 || n > MAX_AUDIT_POLICY_COUNT || guids == 0u64 {
         return (ERROR_INVALID_PARAMETER, Vec.new())
@@ -444,7 +444,7 @@ priv fn audit_read_sub_guids(
 priv fn audit_read_policy_entries(
     policy: u64,
     count: u32,
-) -> (u32, Vec<AuditPolicyEntry>) needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> (u32, Vec<AuditPolicyEntry>) needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let n = count.to_u64()
     if n == 0u64 || n > MAX_AUDIT_POLICY_COUNT || policy == 0u64 {
         return (ERROR_INVALID_PARAMETER, Vec.new())
@@ -509,10 +509,10 @@ priv fn compute_effective_audit_flags(sys_flags: u32, user_flags: u32) -> u32 {
 
 priv fn audit_read_valid_acl(
     acl: u64,
-) -> (u32, Vec<u8>) needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> (u32, Vec<u8>) needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if !guest_accessible(acl, 8u64, false) { return (ERROR_NOACCESS, Vec.new()) }
     if rtl_valid_acl(acl) == 0u8 { return (ERROR_INVALID_ACL, Vec.new()) }
-    let size = port_guest_mem.GuestMemSys.rd_u16(acl + 2u64).to_u64()
+    let size = (win32_rt_base.rd_u16_io(acl + 2u64) ?? 0u16).to_u64()
     if size < 8u64 { return (ERROR_INVALID_ACL, Vec.new()) }
     let .Some(bytes) = guest_read_vec(acl, size) else { return (ERROR_NOACCESS, Vec.new()) }
     (ERROR_SUCCESS, move bytes)
@@ -550,7 +550,7 @@ priv fn compute_effective_for_sid_inner(
     sub_guids: u64,
     count: u32,
     out_policy: u64,
-) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let eo = io_check(out_policy, 8u64, true)
     if eo != ERROR_SUCCESS { return fail_u8(eo) }
     let (ge, req) = audit_read_sub_guids(sub_guids, count)
@@ -579,7 +579,7 @@ priv fn query_global_sacl_by_name_inner(
     mut state: Advapi32BState,
     name: str,
     out_acl: u64,
-) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let eo = io_check(out_acl, 8u64, true)
     if eo != ERROR_SUCCESS { return fail_u8(eo) }
     let .Some(kind) = canonical_global_sacl_kind(name) else {
@@ -600,7 +600,7 @@ priv fn set_global_sacl_by_name_inner(
     mut state: Advapi32BState,
     name: str,
     acl: u64,
-) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let .Some(kind) = canonical_global_sacl_kind(name) else {
         return fail_u8(ERROR_INVALID_PARAMETER)
     }
@@ -632,7 +632,7 @@ pub fn audit_set_system_policy(
     mut state: Advapi32BState,
     audit_policy: u64,
     policy_count: u32,
-) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let (re, entries) = audit_read_policy_entries(audit_policy, policy_count)
     if re != ERROR_SUCCESS { return fail_u8(re) }
     for i in 0..entries.len() {
@@ -657,7 +657,7 @@ pub fn audit_query_system_policy(
     sub_guids: u64,
     policy_count: u32,
     out_policy: u64,
-) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let eo = io_check(out_policy, 8u64, true)
     if eo != ERROR_SUCCESS { return fail_u8(eo) }
     let (ge, req) = audit_read_sub_guids(sub_guids, policy_count)
@@ -681,7 +681,7 @@ pub fn audit_set_per_user_policy(
     sid: u64,
     audit_policy: u64,
     policy_count: u32,
-) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let (se, sid_bytes) = audit_read_sid_param(sid)
     if se != ERROR_SUCCESS { return fail_u8(se) }
     let (re, entries) = audit_read_policy_entries(audit_policy, policy_count)
@@ -725,7 +725,7 @@ pub fn audit_query_per_user_policy(
     sub_guids: u64,
     policy_count: u32,
     out_policy: u64,
-) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let eo = io_check(out_policy, 8u64, true)
     if eo != ERROR_SUCCESS { return fail_u8(eo) }
     let (se, sid_bytes) = audit_read_sid_param(sid)
@@ -757,7 +757,7 @@ pub fn audit_query_per_user_policy(
 pub fn audit_enumerate_per_user_policy(
     mut state: Advapi32BState,
     out_sid_array: u64,
-) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let eo = io_check(out_sid_array, 8u64, true)
     if eo != ERROR_SUCCESS { return fail_u8(eo) }
     let sids: Vec<Vec<u8>> = Vec.new()
@@ -811,7 +811,7 @@ pub fn audit_compute_effective_policy_by_sid(
     sub_guids: u64,
     policy_count: u32,
     out_policy: u64,
-) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let eo = io_check(out_policy, 8u64, true)
     if eo != ERROR_SUCCESS { return fail_u8(eo) }
     let (se, sid_bytes) = audit_read_sid_param(sid)
@@ -825,7 +825,7 @@ pub fn audit_compute_effective_policy_by_token(
     sub_guids: u64,
     policy_count: u32,
     out_policy: u64,
-) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let eo = io_check(out_policy, 8u64, true)
     if eo != ERROR_SUCCESS { return fail_u8(eo) }
     let tok: TokenHandle = match (try resolve_token_handle(mut state, token_handle, TOKEN_QUERY)) {
@@ -840,7 +840,7 @@ pub fn audit_query_security(
     mut state: Advapi32BState,
     security_info: u32,
     out_sd: u64,
-) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let eo = io_check(out_sd, 8u64, true)
     if eo != ERROR_SUCCESS { return fail_u8(eo) }
     let relevant = security_info & (AUDIT_DACL_SECURITY_INFORMATION | AUDIT_SACL_SECURITY_INFORMATION)
@@ -857,7 +857,7 @@ pub fn audit_set_security(
     mut state: Advapi32BState,
     security_info: u32,
     sd: u64,
-) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let relevant = security_info & (AUDIT_DACL_SECURITY_INFORMATION | AUDIT_SACL_SECURITY_INFORMATION)
     if relevant == 0u32 || sd == 0u64 { return fail_u8(ERROR_INVALID_PARAMETER) }
     if !guest_accessible(sd, 20u64, false) { return fail_u8(ERROR_NOACCESS) }
@@ -926,7 +926,7 @@ pub fn audit_query_global_sacl_a(
     mut state: Advapi32BState,
     object_type_name: u64,
     out_acl: u64,
-) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let eo = io_check(out_acl, 8u64, true)
     if eo != ERROR_SUCCESS { return fail_u8(eo) }
     if object_type_name == 0u64 { return fail_u8(ERROR_INVALID_PARAMETER) }
@@ -941,7 +941,7 @@ pub fn audit_query_global_sacl_w(
     mut state: Advapi32BState,
     object_type_name: u64,
     out_acl: u64,
-) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let eo = io_check(out_acl, 8u64, true)
     if eo != ERROR_SUCCESS { return fail_u8(eo) }
     if object_type_name == 0u64 { return fail_u8(ERROR_INVALID_PARAMETER) }
@@ -956,7 +956,7 @@ pub fn audit_set_global_sacl_a(
     mut state: Advapi32BState,
     object_type_name: u64,
     acl: u64,
-) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if object_type_name == 0u64 { return fail_u8(ERROR_INVALID_PARAMETER) }
     let name: str = match (try io_read_name(object_type_name, false, 256u64)) {
         .Ok(s) => move s
@@ -969,7 +969,7 @@ pub fn audit_set_global_sacl_w(
     mut state: Advapi32BState,
     object_type_name: u64,
     acl: u64,
-) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if object_type_name == 0u64 { return fail_u8(ERROR_INVALID_PARAMETER) }
     let name: str = match (try io_read_name(object_type_name, true, 256u64)) {
         .Ok(s) => move s
@@ -983,7 +983,7 @@ priv fn audit_lookup_name_a(
     target_guid: u64,
     out_name: u64,
     is_sub: bool,
-) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let eo = io_check(out_name, 8u64, true)
     if eo != ERROR_SUCCESS { return fail_u8(eo) }
     let g: Vec<u8> = match (try audit_read_guid(target_guid)) {
@@ -1007,7 +1007,7 @@ pub fn audit_lookup_category_name_a(
     mut state: Advapi32BState,
     category_guid: u64,
     category_name_out: u64,
-) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     audit_lookup_name_a(mut state, category_guid, category_name_out, false)
 }
 
@@ -1015,14 +1015,14 @@ pub fn audit_lookup_sub_category_name_a(
     mut state: Advapi32BState,
     subcategory_guid: u64,
     subcategory_name_out: u64,
-) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     audit_lookup_name_a(mut state, subcategory_guid, subcategory_name_out, true)
 }
 
 pub fn audit_lookup_category_guid_from_category_id(
     category_id: u32,
     out_guid: u64,
-) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let eo = io_check(out_guid, 16u64, true)
     if eo != ERROR_SUCCESS { return fail_u8(eo) }
     let .Some(g) = audit_category_guid_from_id(category_id) else {
@@ -1035,7 +1035,7 @@ pub fn audit_lookup_category_guid_from_category_id(
 pub fn audit_lookup_category_id_from_category_guid(
     category_guid: u64,
     out_id: u64,
-) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let eo = io_check(out_id, 4u64, true)
     if eo != ERROR_SUCCESS { return fail_u8(eo) }
     let g: Vec<u8> = match (try audit_read_guid(category_guid)) {

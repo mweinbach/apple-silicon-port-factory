@@ -30,7 +30,7 @@ pub fn op_cred_parse_user_name_with_type(
     user_va: u64,
     domain_va: u64,
     kind_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if input_va == 0u64 { return STATUS_INVALID_ACCOUNT_NAME }
     let name = match (try guest_read_wide_units(input_va, 514u64)) {
         .Ok(u) => move u
@@ -94,7 +94,7 @@ priv const TI_HEADER: u64 = 0x48u64
 priv const TI_MAX_TYPES: u64 = 1007u64
 priv const CRED_MAX_NAME: u64 = 1024u64
 
-priv fn cred_convert_text(mode: u32, ptr_va: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } fails { HostErr } {
+priv fn cred_convert_text(mode: u32, ptr_va: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } fails { HostErr } {
     if mode == 2u32 {
         let src = match (try guest_read_ansi_bytes(ptr_va, CRED_MAX_NAME)) {
             .Ok(b) => move b
@@ -153,7 +153,7 @@ priv fn cred_packed_append_text(
     mode: u32,
     at: u64,
     name_va: u64,
-) needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } fails { HostErr } {
+) needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } fails { HostErr } {
     if name_va != 0u64 {
         p.links.push((at, p.bytes.len()))
         let t = cred_convert_text(mode, name_va)?
@@ -164,7 +164,7 @@ priv fn cred_packed_append_text(
 priv fn cred_packed_alloc(
     mut st: SechostCfgmgrState,
     mut p: CredPacked,
-) -> u64 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } fails { HostErr } {
+) -> u64 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } fails { HostErr } {
     let block = alloc_local_mem(mut st, p.bytes.len(), true)
     if block == 0u64 { fail HostErr.of(ERROR_NOT_ENOUGH_MEMORY) }
     for i in 0u64..p.links.len() {
@@ -182,7 +182,7 @@ priv fn cred_packed_alloc(
 priv fn cred_pack_target_info(
     mode: u32,
     info_va: u64,
-) -> CredPacked needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } fails { HostErr } {
+) -> CredPacked needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } fails { HostErr } {
     if mode < 1u32 || mode > 3u32 { fail HostErr.of(ERROR_INVALID_PARAMETER) }
     let .Some(raw) = guest_io_read_bytes(info_va, TI_HEADER) else { fail HostErr.of(ERROR_INVALID_PARAMETER) }
     let rv = raw.view_of()
@@ -218,7 +218,7 @@ pub fn op_credp_convert_target_info(
     info_va: u64,
     out_va: u64,
     size_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !mem_accessible(out_va, 8u64, true) || !guest_write_u64(out_va, 0u64) {
         return ERROR_INVALID_PARAMETER
     }
@@ -247,7 +247,7 @@ priv fn cred_pack_metadata(
     mode: u32,
     input_va: u64,
     copy_values: bool,
-) -> CredPacked needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } fails { HostErr } {
+) -> CredPacked needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } fails { HostErr } {
     if mode < 1u32 || mode > 3u32 { fail HostErr.of(ERROR_INVALID_PARAMETER) }
     let .Some(raw) = guest_io_read_bytes(input_va, 80u64) else { fail HostErr.of(ERROR_INVALID_PARAMETER) }
     let rv = raw.view_of()
@@ -309,7 +309,7 @@ priv fn cred_pack_metadata(
 pub fn op_credp_convert_one_credential_size(
     mode: u32,
     input_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     match (try cred_pack_metadata(mode, input_va, false)) {
         .Ok(p) => p.bytes.len().to_u32()
         .Err(_) => 0u32
@@ -323,7 +323,7 @@ pub fn op_credp_convert_credential(
     _blob_action: u32,
     input_va: u64,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !mem_accessible(out_va, 8u64, true) { return ERROR_INVALID_PARAMETER }
     let packed = match (try cred_pack_metadata(mode, input_va, true)) {
         .Ok(p) => move p
@@ -347,7 +347,7 @@ pub fn op_credp_convert_credential(
 // `LsaICLookupNames` / `LsaICLookupSids` (`luid187.rs`)
 // ---------------------------------------------------------------------------
 
-priv fn lsa_validate_outputs(ranges: [(u64, u64)]) -> bool needs { SechostCfgmgrHost } {
+priv fn lsa_validate_outputs(ranges: [(u64, u64)]) -> bool needs { SechostCfgmgrHost, win32_rt_base.GuestIo } {
     for i in 0u64..ranges.len() {
         let r = ranges[i]
         if r.0 == 0u64 { continue }
@@ -360,7 +360,7 @@ priv fn lsa_validate_outputs(ranges: [(u64, u64)]) -> bool needs { SechostCfgmgr
     true
 }
 
-priv fn lsa_count_mapped(entries_va: u64, count: u64, stride: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn lsa_count_mapped(entries_va: u64, count: u64, stride: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if entries_va == 0u64 { return 0u32 }
     let mapped: u32 = 0u32
     for i in 0u64..count {
@@ -386,7 +386,7 @@ pub fn op_lsa_ic_lookup_names(
     options: u32,
     mapped_va: u64,
     client_rev_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if domains_va == 0u64 || sids_va == 0u64 || mapped_va == 0u64 { return STATUS_INVALID_PARAMETER }
     let ranges: [(u64, u64); 4] = [(domains_va, 8u64), (sids_va, 8u64), (mapped_va, 4u64), (client_rev_va, 4u64)]
     if !lsa_validate_outputs(ranges) { return STATUS_INVALID_PARAMETER }
@@ -457,7 +457,7 @@ pub fn op_lsa_ic_lookup_sids(
     options: u32,
     mapped_va: u64,
     client_rev_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if domains_va == 0u64 || names_va == 0u64 || mapped_va == 0u64 { return STATUS_INVALID_PARAMETER }
     let ranges: [(u64, u64); 4] = [(domains_va, 8u64), (names_va, 8u64), (mapped_va, 4u64), (client_rev_va, 4u64)]
     if !lsa_validate_outputs(ranges) { return STATUS_INVALID_PARAMETER }

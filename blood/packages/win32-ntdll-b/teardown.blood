@@ -24,7 +24,7 @@ pub fn mirror_fls(
     mut st: NtdllBState,
     index: u64,
     value: u64,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let teb_va = win32_rt_base.tls_get_teb()
     if teb_va == 0u64 { return }
     let tid = port_guest_mem.GuestMemSys.thr_self_id()
@@ -63,21 +63,21 @@ pub fn mirror_fls(
     }
     let hdr_va = view.header_va
     st.fls_views.insert(tid, move view)
-    wr_u64_raw(teb_va + win32_abi_core.TEB_FLS_DATA, hdr_va)
+    let _ = (try port_guest_mem.wr_u64(teb_va + win32_abi_core.TEB_FLS_DATA, hdr_va)).is_ok()
 }
 
 /// Zero (and optionally release) the calling thread's mirrored `TEB_FLS_DATA` view.
 pub fn clear_fls_view(
     mut st: NtdllBState,
     free_blocks: bool,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let tid = port_guest_mem.GuestMemSys.thr_self_id()
     let .Some(view) = st.fls_views.remove(tid) else { return }
     for ord in 0u64..8u64 {
         let chunk_va = view.chunks[ord]
         if chunk_va != 0u64 {
             let size = 0x10u64 << ord
-            port_guest_mem.GuestMemSys.zero(chunk_va, (size + 1u64) * 8u64)
+            let _ = win32_rt_base.zero_io(chunk_va, (size + 1u64) * 8u64)
             if free_blocks {
                 let _ = state_heap_free(mut st, chunk_va)
             }
@@ -86,7 +86,7 @@ pub fn clear_fls_view(
     if free_blocks {
         let teb_va = win32_rt_base.tls_get_teb()
         if teb_va != 0u64 {
-            wr_u64_raw(teb_va + win32_abi_core.TEB_FLS_DATA, 0u64)
+            let _ = (try port_guest_mem.wr_u64(teb_va + win32_abi_core.TEB_FLS_DATA, 0u64)).is_ok()
         }
         let _ = state_heap_free(mut st, view.header_va)
     } else {

@@ -41,7 +41,7 @@ priv struct RxactHdr {
     current_size: u32
 }
 
-priv fn rxact_rd_ctx(ptr: u64) -> Result<RxactCtx, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+priv fn rxact_rd_ctx(ptr: u64) -> Result<RxactCtx, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
     let .Some(b) = rd_bytes_checked(ptr, RXACT_CONTEXT_SIZE) else { return .Err(STATUS_ACCESS_VIOLATION) }
     if !probe_write(ptr, RXACT_CONTEXT_SIZE) { return .Err(STATUS_ACCESS_VIOLATION) }
@@ -54,7 +54,7 @@ priv fn rxact_rd_ctx(ptr: u64) -> Result<RxactCtx, u32> needs { port_guest_mem.G
     })
 }
 
-priv fn rxact_wr_ctx(ptr: u64, c: RxactCtx) -> bool needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+priv fn rxact_wr_ctx(ptr: u64, c: RxactCtx) -> bool needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let b = zero_vec(RXACT_CONTEXT_SIZE)
     vec_put_u64_le(mut b, 0u64, c.root_dir)
     vec_put_u64_le(mut b, 8u64, c.key_handle)
@@ -63,7 +63,7 @@ priv fn rxact_wr_ctx(ptr: u64, c: RxactCtx) -> bool needs { port_guest_mem.Guest
     wr_bytes_checked(ptr, b.view_of())
 }
 
-priv fn rxact_rd_hdr(ptr: u64) -> Result<RxactHdr, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+priv fn rxact_rd_hdr(ptr: u64) -> Result<RxactHdr, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return .Err(STATUS_RXACT_INVALID_STATE) }
     let .Some(b) = rd_bytes_checked(ptr, RXACT_DATA_SIZE) else { return .Err(STATUS_ACCESS_VIOLATION) }
     let s = b.view_of()
@@ -74,7 +74,7 @@ priv fn rxact_rd_hdr(ptr: u64) -> Result<RxactHdr, u32> needs { port_guest_mem.G
     })
 }
 
-priv fn rxact_wr_hdr(ptr: u64, h: RxactHdr) -> bool needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+priv fn rxact_wr_hdr(ptr: u64, h: RxactHdr) -> bool needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let b = zero_vec(RXACT_DATA_SIZE)
     vec_put_u32_le(mut b, 0u64, h.action_count)
     vec_put_u32_le(mut b, 4u64, h.buffer_size)
@@ -103,7 +103,7 @@ priv fn rxact_trim_trailing_nuls(s: str) -> str {
     if end == s.len() { s.clone() } else { str_slice_copy(s, 0u64, end) }
 }
 
-priv fn rxact_read_unicode_raw(va: u64, is_value: bool) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+priv fn rxact_read_unicode_raw(va: u64, is_value: bool) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if va == 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
     let .Some(d) = rd_unicode_desc(va) else { return .Err(STATUS_ACCESS_VIOLATION) }
     let len = d.len.to_u64()
@@ -267,7 +267,7 @@ pub fn rtl_initialize_rxact(
     root_dir: u64,
     commit: u8,
     out_ctx_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if out_ctx_va == 0u64 { return STATUS_INVALID_PARAMETER }
     if !wr_u64_checked(out_ctx_va, 0u64) { return STATUS_ACCESS_VIOLATION }
     if root_dir == 0u64 || root_dir == INVALID_HANDLE_VAL { return STATUS_INVALID_HANDLE }
@@ -392,7 +392,7 @@ pub fn rtl_initialize_rxact(
     STATUS_RXACT_COMMITTED
 }
 
-pub fn rtl_start_rxact(mut st: NtdllCState, ctx_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+pub fn rtl_start_rxact(mut st: NtdllCState, ctx_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let ctx = match rxact_rd_ctx(ctx_va) {
         .Ok(c) => c
         .Err(e) => return e
@@ -421,7 +421,7 @@ pub fn rtl_start_rxact(mut st: NtdllCState, ctx_va: u64) -> u32 needs { port_gue
     STATUS_SUCCESS
 }
 
-pub fn rtl_abort_rxact(mut st: NtdllCState, ctx_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+pub fn rtl_abort_rxact(mut st: NtdllCState, ctx_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let ctx = match rxact_rd_ctx(ctx_va) {
         .Ok(c) => c
         .Err(e) => return e
@@ -446,7 +446,7 @@ pub fn rtl_add_attribute_action_to_rxact(
     val_type: u32,
     val_data_va: u64,
     val_data_size: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if action_type != RXACT_DELETE_KEY && action_type != RXACT_SET_VALUE_KEY {
         return STATUS_INVALID_PARAMETER
     }
@@ -551,12 +551,12 @@ pub fn rtl_add_attribute_action_to_rxact(
     let base = ctx.data
     wr_bytes_raw(base + cur_sz, rec.view_of())
     if !key_raw.is_empty() { wr_bytes_raw(base + key_off, key_raw.view_of()) }
-    if k_al > key_raw.len() { port_guest_mem.GuestMemSys.zero(base + key_off + key_raw.len(), k_al - key_raw.len()) }
+    if k_al > key_raw.len() { let _ = win32_rt_base.zero_io(base + key_off + key_raw.len(), k_al - key_raw.len()) }
     if !val_raw.is_empty() { wr_bytes_raw(base + val_off, val_raw.view_of()) }
-    if v_al > val_raw.len() { port_guest_mem.GuestMemSys.zero(base + val_off + val_raw.len(), v_al - val_raw.len()) }
+    if v_al > val_raw.len() { let _ = win32_rt_base.zero_io(base + val_off + val_raw.len(), v_al - val_raw.len()) }
     if action_type == RXACT_SET_VALUE_KEY {
         if !data_raw.is_empty() { wr_bytes_raw(base + data_off, data_raw.view_of()) }
-        if d_al > data_raw.len() { port_guest_mem.GuestMemSys.zero(base + data_off + data_raw.len(), d_al - data_raw.len()) }
+        if d_al > data_raw.len() { let _ = win32_rt_base.zero_io(base + data_off + data_raw.len(), d_al - data_raw.len()) }
     }
     hdr.current_size = req_sz.to_u32()
     hdr.action_count += 1u32
@@ -564,7 +564,7 @@ pub fn rtl_add_attribute_action_to_rxact(
     STATUS_SUCCESS
 }
 
-pub fn rtl_apply_rxact(mut st: NtdllCState, ctx_va: u64, flush: bool) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+pub fn rtl_apply_rxact(mut st: NtdllCState, ctx_va: u64, flush: bool) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let ctx = match rxact_rd_ctx(ctx_va) {
         .Ok(c) => c
         .Err(e) => return e

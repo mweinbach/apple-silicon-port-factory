@@ -70,7 +70,7 @@ priv fn release_mock(move sh: std.sync.Shared<std.sync.Mutex<MockState>>) {
 
 /// Deterministic mock host layer for unit-testing host-delegated paths without
 /// touching Apple frameworks or unaudited crypto libraries.
-priv layer MockHost(move sh: std.sync.Shared<std.sync.Mutex<MockState>>): Crypt32CoreHost needs { port_guest_mem.GuestMemSys } {
+priv layer MockHost(move sh: std.sync.Shared<std.sync.Mutex<MockState>>): Crypt32CoreHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     defer release_mock(move sh)
 
     fn is_readable(addr: u64, len: u64) -> bool { default_va_accessible(addr, len) }
@@ -325,7 +325,7 @@ priv fn capi_mock_digest(alg_id: u32, data: [u8]) -> Result<Vec<u8>, u32> {
     .Ok(move out)
 }
 
-priv fn read_wide_z_test(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+priv fn read_wide_z_test(va: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = std.bytes.Bytes.new()
     let i = 0u64
     while i < 1024u64 {
@@ -338,7 +338,7 @@ priv fn read_wide_z_test(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
     (try win32_rt_base.utf16le_to_utf8_lossy(v.view_of())).ok() ?? ""
 }
 
-priv fn read_cstr_test(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+priv fn read_cstr_test(va: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = std.bytes.Bytes.new()
     let i = 0u64
     while i < 1024u64 {
@@ -350,7 +350,7 @@ priv fn read_cstr_test(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
     (try std.bytes.Bytes.into_str(move raw)).ok() ?? ""
 }
 
-priv fn make_stack(mut st: Crypt32CoreState, args: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn make_stack(mut st: Crypt32CoreState, args: [u64]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let sp = scratch_alloc(mut st, 0x20u64 + args.len() * 8u64, true)
     for i in 0u64..args.len() {
         wr_u64(sp + 0x20u64 + i * 8u64, args[i])
@@ -526,7 +526,7 @@ test "OID, FILETIME, and ASN.1 DER/BER helpers" {
 }
 
 test "standalone comparisons, attributes, key usage, RDN, PFX, localized names, and heap" {
-    provide { port_guest_mem.GuestMemSys, Crypt32CoreHost.Unavailable } {
+    provide { port_guest_mem.GuestMemSys, Crypt32CoreHost.Unavailable, win32_rt_base.GuestIo.Direct } {
         let st = Crypt32CoreState.new()
         let base = scratch_alloc(mut st, 4096u64, true)
         assert base != 0u64
@@ -674,7 +674,7 @@ test "standalone comparisons, attributes, key usage, RDN, PFX, localized names, 
 }
 
 test "CryptEncodeObject and CryptFormatObject (incl. basic constraints, SAN IPv6, binary)" {
-    provide { port_guest_mem.GuestMemSys, Crypt32CoreHost.Unavailable } {
+    provide { port_guest_mem.GuestMemSys, Crypt32CoreHost.Unavailable, win32_rt_base.GuestIo.Direct } {
         let st = Crypt32CoreState.new()
         let id_enc = export_id_by_name("CryptEncodeObject") ?? 99u32
         let id_fmt = export_id_by_name("CryptFormatObject") ?? 99u32
@@ -720,7 +720,7 @@ test "CryptEncodeObject and CryptFormatObject (incl. basic constraints, SAN IPv6
 }
 
 test "mock host: store enum, provider, registry, TLS, DPAPI, hashing, context, chain, revocation, PKCS#8, CMS" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let m = MockState.new()
         m.now_ft = parse_asn1_time_filetime(0x17u8, std.bytes.of_str("250101000000Z").view_of())
         m.reg_dwords.insert("AuthenticodeFlags", 42u32)
@@ -1006,7 +1006,7 @@ test "mock host: store enum, provider, registry, TLS, DPAPI, hashing, context, c
 }
 
 test "crypt encode object spc structs fallback" {
-    provide { port_guest_mem.GuestMemSys, Crypt32CoreHost.Unavailable } {
+    provide { port_guest_mem.GuestMemSys, Crypt32CoreHost.Unavailable, win32_rt_base.GuestIo.Direct } {
         let st = Crypt32CoreState.new()
         let id_enc = export_id_by_name("CryptEncodeObject") ?? 99u32
         let out = scratch_alloc(mut st, 256u64, true)

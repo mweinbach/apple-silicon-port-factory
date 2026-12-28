@@ -252,7 +252,8 @@ pub fn Win64Args.stack_arg(a: Win64Args, k: u64) -> u64 needs { port_guest_mem.G
     let .Some(slot_off) = checked_mul64(k, 8u64) else { return 0u64 }
     let .Some(off) = checked_add64(WIN64_STACK_ARG_BASE, slot_off) else { return 0u64 }
     let .Some(addr) = checked_add64(a.rsp, off) else { return 0u64 }
-    guest_read_u64(addr) ?? 0u64
+    if !checked_va_span(addr, 8u64) { return 0u64 }
+    (try port_guest_mem.rd_u64(addr)).ok() ?? 0u64
 }
 
 /// Read zero-based Win64 argument `index` (`0..=3` registers, `4+` stack).
@@ -559,104 +560,83 @@ pub fn ranges_overlap(a: u64, a_len: u64, b: u64, b_len: u64) -> bool {
     a < b_end && b < a_end
 }
 
-pub fn mem_accessible(addr: u64, len: u64, write: bool) -> bool needs { SechostCfgmgrHost } {
+pub fn mem_accessible(addr: u64, len: u64, write: bool) -> bool needs { SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if len == 0u64 { return true }
     if !checked_va_span(addr, len) { return false }
-    SechostCfgmgrHost.check_memory(addr, len, write)
+    SechostCfgmgrHost.check_memory(addr, len, write) && win32_rt_base.GuestIo.probe(addr, len, write)
 }
 
-pub fn guest_read_exact(va: u64, mut dst: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+pub fn guest_read_exact(va: u64, mut dst: [u8]) -> bool needs { win32_rt_base.GuestIo } {
     if dst.len() == 0u64 { return true }
     if !checked_va_span(va, dst.len()) { return false }
-    (try port_guest_mem.read_into(va, mut dst)).is_ok()
+    win32_rt_base.GuestIo.read_into(va, mut dst)
 }
 
-pub fn guest_write_exact(va: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
-    if src.len() == 0u64 { return true }
-    if !checked_va_span(va, src.len()) { return false }
-    (try port_guest_mem.write_from(va, src)).is_ok()
+pub fn guest_write_exact(va: u64, src: [u8]) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.write_bytes_io(va, src)
 }
 
-pub fn guest_read_u16(va: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
-    let buf: [u8; 2] = [0u8; 2]
-    if !guest_read_exact(va, mut buf) { return .None }
-    .Some(std.bytes.load_u16_le(buf, 0u64))
+pub fn guest_read_u16(va: u64) -> Option<u16> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u16_io(va)
 }
 
-pub fn guest_write_u16(va: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
-    let buf: [u8; 2] = [0u8; 2]
-    std.bytes.store_u16_le_slice(mut buf, 0u64, v)
-    guest_write_exact(va, buf)
+pub fn guest_write_u16(va: u64, v: u16) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u16_io(va, v)
 }
 
-pub fn guest_read_u32(va: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
-    let buf: [u8; 4] = [0u8; 4]
-    if !guest_read_exact(va, mut buf) { return .None }
-    .Some(std.bytes.load_u32_le(buf, 0u64))
+pub fn guest_read_u32(va: u64) -> Option<u32> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u32_io(va)
 }
 
-pub fn guest_write_u32(va: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
-    let buf: [u8; 4] = [0u8; 4]
-    std.bytes.store_u32_le_slice(mut buf, 0u64, v)
-    guest_write_exact(va, buf)
+pub fn guest_write_u32(va: u64, v: u32) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u32_io(va, v)
 }
 
-pub fn guest_read_u64(va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
-    let buf: [u8; 8] = [0u8; 8]
-    if !guest_read_exact(va, mut buf) { return .None }
-    .Some(std.bytes.load_u64_le(buf, 0u64))
+pub fn guest_read_u64(va: u64) -> Option<u64> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u64_io(va)
 }
 
-pub fn guest_write_u64(va: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
-    let buf: [u8; 8] = [0u8; 8]
-    std.bytes.store_u64_le_slice(mut buf, 0u64, v)
-    guest_write_exact(va, buf)
+pub fn guest_write_u64(va: u64, v: u64) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u64_io(va, v)
 }
 
-pub fn guest_read_bytes_vec(va: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
-    if len == 0u64 { return .Some(Vec.new()) }
-    if !checked_va_span(va, len) { return .None }
-    let out = Vec.with_capacity(len)
-    for _ in 0u64..len { out.push(0u8) }
-    if (try port_guest_mem.read_into(va, mut out.view_of_mut())).is_err() {
-        return .None
-    }
-    .Some(move out)
+pub fn guest_read_bytes_vec(va: u64, len: u64) -> Option<Vec<u8>> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.read_bytes_io(va, len)
 }
 
-pub fn guest_io_read_bytes(va: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+pub fn guest_io_read_bytes(va: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if len == 0u64 { return .Some(Vec.new()) }
     if !mem_accessible(va, len, false) { return .None }
     guest_read_bytes_vec(va, len)
 }
 
-pub fn guest_io_write_bytes(va: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+pub fn guest_io_write_bytes(va: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if src.len() == 0u64 { return true }
     if !mem_accessible(va, src.len(), true) { return false }
     guest_write_exact(va, src)
 }
 
-pub fn guest_io_read_u32(va: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+pub fn guest_io_read_u32(va: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if !mem_accessible(va, 4u64, false) { return .None }
     guest_read_u32(va)
 }
 
-pub fn guest_io_write_u32(va: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+pub fn guest_io_write_u32(va: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if !mem_accessible(va, 4u64, true) { return false }
     guest_write_u32(va, v)
 }
 
-pub fn guest_io_read_u64(va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+pub fn guest_io_read_u64(va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if !mem_accessible(va, 8u64, false) { return .None }
     guest_read_u64(va)
 }
 
-pub fn guest_io_write_u64(va: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+pub fn guest_io_write_u64(va: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if !mem_accessible(va, 8u64, true) { return false }
     guest_write_u64(va, v)
 }
 
-pub fn guest_io_read_guid(va: u64) -> Option<[u8; 16]> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+pub fn guest_io_read_guid(va: u64) -> Option<[u8; 16]> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if !mem_accessible(va, 16u64, false) { return .None }
     let g: [u8; 16] = [0u8; 16]
     if !guest_read_exact(va, mut g) { return .None }
@@ -669,7 +649,7 @@ pub fn guest_io_read_guid(va: u64) -> Option<[u8; 16]> needs { port_guest_mem.Gu
 pub fn guest_read_wide_units(
     va: u64,
     max_units: u64,
-) -> Vec<u16> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } fails { HostErr } {
+) -> Vec<u16> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } fails { HostErr } {
     if va == 0u64 { fail HostErr.of(ERROR_INVALID_PARAMETER) }
     let out: Vec<u16> = Vec.new()
     for i in 0u64..max_units {
@@ -687,7 +667,7 @@ pub fn guest_read_wide_units(
 pub fn guest_read_ansi_bytes(
     va: u64,
     max_bytes: u64,
-) -> Vec<u8> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } fails { HostErr } {
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } fails { HostErr } {
     if va == 0u64 { fail HostErr.of(ERROR_INVALID_PARAMETER) }
     let out: Vec<u8> = Vec.new()
     for i in 0u64..max_bytes {
@@ -705,7 +685,7 @@ pub fn guest_read_ansi_bytes(
 pub fn guest_write_wide_z(
     va: u64,
     units: [u16],
-) -> bool needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     let .Some(byte_len) = checked_mul64(units.len() + 1u64, 2u64) else { return false }
     let buf = std.bytes.Bytes.with_capacity(byte_len)
     for i in 0u64..units.len() {

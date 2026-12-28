@@ -105,7 +105,7 @@ pub fn crypt_export_public_key_info(
     encoding: u32,
     out_va: u64,
     size_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     crypt_export_public_key_info_ex(handle, spec, encoding, 0u64, 0u32, 0u64, out_va, size_va)
 }
 
@@ -118,7 +118,7 @@ pub fn crypt_export_public_key_info_ex(
     aux_va: u64,
     out_va: u64,
     size_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     if !can_write(size_va, 4u64) || handle == 0u64 || aux_va != 0u64 {
         return crypt_error(ERROR_INVALID_PARAMETER)
     }
@@ -212,7 +212,7 @@ priv fn make_sig_alg(oid: str, params: [u8]) -> (bool, u32, SigAlg) {
     (true, 0u32, SigAlg { kind, hash_alg: halg, hash_name: hname, der: encode_der_tlv(0x30u8, inner.view_of()) })
 }
 
-priv fn read_sig_alg(alg_va: u64) -> (bool, u32, SigAlg) needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+priv fn read_sig_alg(alg_va: u64) -> (bool, u32, SigAlg) needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     let empty = SigAlg { kind: 0u32, hash_alg: 0u32, hash_name: "", der: [] }
     if !can_read(alg_va, CRYPT_ALG_ID_SIZE) { return (false, ERROR_INVALID_PARAMETER, move empty) }
     let .Some(raw_oid) = read_oid_text_bounded(rd_u64(alg_va), 256u64) else {
@@ -285,7 +285,7 @@ pub fn crypt_sign_certificate(
     aux_va: u64,
     out_va: u64,
     size_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     if !can_write(size_va, 4u64) || aux_va != 0u64 {
         return crypt_error(ERROR_INVALID_PARAMETER)
     }
@@ -312,7 +312,7 @@ pub fn crypt_sign_and_encode_certificate(
     aux_va: u64,
     out_va: u64,
     size_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     if !can_write(size_va, 4u64) || aux_va != 0u64 || kind_va == 0u64 || !can_read(info_va, 1u64) {
         return crypt_error(ERROR_INVALID_PARAMETER)
     }
@@ -345,7 +345,7 @@ priv fn empty_key_prov_info() -> StoredKeyProvInfo {
     }
 }
 
-priv fn read_key_prov_info(va: u64) -> (bool, u32, StoredKeyProvInfo) needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+priv fn read_key_prov_info(va: u64) -> (bool, u32, StoredKeyProvInfo) needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     if !can_read(va, CRYPT_KEY_PROV_INFO_SIZE) {
         return (false, ERROR_INVALID_PARAMETER, empty_key_prov_info())
     }
@@ -512,7 +512,7 @@ priv fn host_provider_metadata(handle: u64, spec: u32) -> (bool, u32, StoredKeyP
     })
 }
 
-priv fn read_systime(va: u64) -> Option<SysTime> needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+priv fn read_systime(va: u64) -> Option<SysTime> needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     if !can_read(va, 16u64) { return .None }
     .Some(SysTime {
         year: rd_u16(va)
@@ -525,7 +525,7 @@ priv fn read_systime(va: u64) -> Option<SysTime> needs { port_guest_mem.GuestMem
     })
 }
 
-priv fn encode_cert_extensions_va(ext_va: u64) -> (bool, u32, Vec<u8>) needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+priv fn encode_cert_extensions_va(ext_va: u64) -> (bool, u32, Vec<u8>) needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     if ext_va == 0u64 { return (true, 0u32, []) }
     if !can_read(ext_va, 16u64) { return (false, ERROR_INVALID_PARAMETER, []) }
     let count = rd_u32(ext_va).to_u64()
@@ -575,7 +575,7 @@ pub fn cert_create_self_sign_certificate(
     start_va: u64,
     end_va: u64,
     ext_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     if (flags & (0xFFFF_FFFFu32 ^ 3u32)) != 0u32 {
         set_last_error(NTE_BAD_FLAGS)
         return 0u64
@@ -810,7 +810,7 @@ pub fn crypt_set_key_identifier_property(
     computer_va: u64,
     reserved: u64,
     value_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     if (flags & (0xFFFF_FFFFu32 ^ 0x2030u32)) != 0u32 || (flags & 0x2010u32) == 0x2010u32 || reserved != 0u64 {
         return crypt_error(ERROR_INVALID_PARAMETER)
     }
@@ -1096,7 +1096,7 @@ priv fn acquire_cert_private_key(
 priv fn verify_ext_cert_sidecar_live(
     mut state: Crypt32BState,
     cert_va: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     let sid = 0u64
     if state.certs.get_view(cert_va) is .Some(c) {
         if c.header_va != 0u64 { return true }
@@ -1126,7 +1126,7 @@ priv fn verify_ext_cert_sidecar_live(
 
 priv fn gc_dead_ext_cert_sidecars(
     mut state: Crypt32BState,
-) needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     let ext_vas: Vec<u64> = []
     for k in state.certs.keys_view() {
         if state.certs.get_view(k) is .Some(c) && c.header_va == 0u64 {
@@ -1141,7 +1141,7 @@ priv fn gc_dead_ext_cert_sidecars(
 priv fn resolve_ext_store_copy_sidecar(
     state: Crypt32BState,
     cert_va: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     if state.certs.contains(cert_va) || !can_read(cert_va, 40u64) { return .None }
     if rd_u64(cert_va + 32u64) == 0u64 { return .None }
     let pb = rd_u64(cert_va + 8u64)
@@ -1168,7 +1168,7 @@ pub fn crypt_acquire_certificate_private_key(
     out_va: u64,
     spec_va: u64,
     free_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     if !can_write(out_va, 8u64)
         || (spec_va != 0u64 && !can_write(spec_va, 4u64))
         || (free_va != 0u64 && !can_write(free_va, 4u64))
@@ -1214,7 +1214,7 @@ pub fn crypt_find_certificate_key_prov_info(
     cert_va: u64,
     flags: u32,
     reserved: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost, win32_rt_base.GuestIo } {
     if cert_va == 0u64 || reserved != 0u64 { return crypt_error(ERROR_INVALID_PARAMETER) }
     let cng_bits = flags & 0x70000u32
     let cng_ones = (if (cng_bits & 0x10000u32) != 0u32 { 1u32 } else { 0u32 })

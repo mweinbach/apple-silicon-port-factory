@@ -23,7 +23,7 @@ priv struct W23MockState {
 
 priv layer W23MockWtHost(
     move sh: std.sync.Shared<std.sync.Mutex<W23MockState>>,
-): WintrustExtHost needs { port_guest_mem.GuestMemSys } {
+): WintrustExtHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn is_readable(addr: u64, len: u64) -> bool { probe_guest_span(addr, len, false) }
     fn is_writable(addr: u64, len: u64) -> bool { probe_guest_span(addr, len, true) }
     fn heap_alloc_size(_addr: u64) -> Option<u64> { .None }
@@ -153,7 +153,7 @@ priv layer W23MockWtHost(
     fn cryptui_dlg_cert_mgr(_d: u64) -> i32 { 0i32 }
 }
 
-priv fn w23_wt_cstr(va: u64, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn w23_wt_cstr(va: u64, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let b = std.bytes.of_str(s)
     write_bytes_slice(va, b.view_of())
     port_guest_mem.GuestMemSys.wr_u8(va + b.len(), 0u8)
@@ -161,7 +161,7 @@ priv fn w23_wt_cstr(va: u64, s: str) -> u64 needs { port_guest_mem.GuestMemSys }
 }
 
 test "w23 wintrust system32 normalization and host fallbacks" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let page = port_guest_mem.GuestMemSys.vm_alloc(0, 16_384, port_guest_mem.PROT_RW, 0)
         assert page != 0u64
         let oid_entry = page + 0x100u64

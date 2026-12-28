@@ -17,7 +17,7 @@ priv fn lpc_port_info(st: NtdllCState, h: u64) -> Result<(u64, Endpoint, LpcConf
     .Ok((g.port_id, p.endpoint, p.cfg))
 }
 
-priv fn lpc_publish_handle(mut st: NtdllCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+priv fn lpc_publish_handle(mut st: NtdllCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if !wr_u64_checked(out_va, h) {
         let _ = lpc_close_handle(mut st, h)
         let _ = st.handle_flags.remove(h)
@@ -31,7 +31,7 @@ priv fn lpc_create_port(
     out_va: u64,
     attrs_va: u64,
     cfg: LpcConfig,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if !probe_write(out_va, 8u64) { return STATUS_ACCESS_VIOLATION }
     let attrs = match lpc_object_attrs(st, attrs_va) {
         .Ok(a) => a
@@ -64,7 +64,7 @@ pub fn nt_create_port(
     max_info: u32,
     max_message: u32,
     max_pool: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let cfg = match lpc_config_legacy(max_info, max_message, max_pool) {
         .Ok(c) => c
         .Err(e) => return e
@@ -77,7 +77,7 @@ pub fn nt_alpc_create_port(
     out_va: u64,
     attrs_va: u64,
     port_attrs_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     // NtAlpcCreatePort initializes its output to 0 before validating port_attrs.
     if !wr_u64_checked(out_va, 0u64) { return STATUS_ACCESS_VIOLATION }
     let cfg = match lpc_config_alpc(port_attrs_va) {
@@ -95,7 +95,7 @@ pub fn lpc_begin_connect(
     is_alpc: bool,
     client_max_msg: u64,
     payload: [u8],
-) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let raw_name = match read_counted_unicode(name_va, false) {
         .Ok(s) => s
         .Err(e) => return .Err(e)
@@ -164,7 +164,7 @@ pub fn lpc_begin_request(
     handle: u64,
     req_va: u64,
     allow_entries: bool,
-) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let (pid, ep, cfg) = match lpc_port_info(st, handle) {
         .Ok(v) => v
         .Err(e) => return .Err(e)
@@ -207,7 +207,7 @@ priv fn lpc_legacy_connect_begin(
     max_va: u64,
     info_va: u64,
     len_va: u64,
-) -> Result<(u32, u64), u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> Result<(u32, u64), u32> needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if !probe_write(out_va, 8u64) { return .Err(STATUS_ACCESS_VIOLATION) }
     let .Some(q) = rd_bytes_checked(qos_va, 12u64) else { return .Err(STATUS_ACCESS_VIOLATION) }
     if sl_u32_le(q.view_of(), 0u64) != 12u32 || sl_u32_le(q.view_of(), 4u64) > 3u32 || q[8] > 1u8 {
@@ -249,7 +249,7 @@ priv fn lpc_legacy_connect_finish(
     info_va: u64,
     len_va: u64,
     resp: [u8],
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let client_ep = ep_client(id)
     let link = match lpc_link_for(st, client_ep) {
         .Ok(l) => l
@@ -282,7 +282,7 @@ priv fn lpc_legacy_connect(
     max_va: u64,
     info_va: u64,
     len_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let (id, cap) = match lpc_legacy_connect_begin(mut st, out_va, name_va, qos_va, client_view, required_sid, server_view, max_va, info_va, len_va) {
         .Ok(v) => v
         .Err(e) => return e
@@ -304,7 +304,7 @@ pub fn nt_connect_port(
     max_va: u64,
     info_va: u64,
     len_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     lpc_legacy_connect(mut st, out_va, name_va, qos_va, client_view, 0u64, server_view, max_va, info_va, len_va)
 }
 
@@ -319,7 +319,7 @@ pub fn nt_secure_connect_port(
     max_va: u64,
     info_va: u64,
     len_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     lpc_legacy_connect(mut st, out_va, name_va, qos_va, client_view, required_sid, server_view, max_va, info_va, len_va)
 }
 
@@ -345,7 +345,7 @@ priv fn lpc_alpc_connect_begin(
     send_attrs_va: u64,
     recv_attrs_va: u64,
     timeout_va: u64,
-) -> Result<AlpcConnPending, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> Result<AlpcConnPending, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if !probe_write(out_va, 8u64) { return .Err(STATUS_ACCESS_VIOLATION) }
     let allowed = ALPC_SYNC_REQUEST | ALPC_WAIT_USER_MODE
     if required_sid != 0u64 || (flags & (allowed ^ 0xFFFF_FFFFu32)) != 0u32 {
@@ -401,7 +401,7 @@ priv fn lpc_alpc_connect_finish(
     p: AlpcConnPending,
     out_va: u64,
     resp: [u8],
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let client_ep = ep_client(p.id)
     let link = match lpc_link_for(st, client_ep) {
         .Ok(l) => l
@@ -433,7 +433,7 @@ pub fn nt_alpc_connect_port(
     send_attrs_va: u64,
     recv_attrs_va: u64,
     timeout_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let p = match lpc_alpc_connect_begin(mut st, out_va, name_va, attrs_va, port_attrs_va, flags, required_sid, msg_va, len_va, send_attrs_va, recv_attrs_va, timeout_va) {
         .Ok(v) => v
         .Err(e) => return e
@@ -455,7 +455,7 @@ priv fn lpc_accept_conn(
     hflags: u32,
     addr: u64,
     accept: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if !probe_write(out_va, 8u64) { return STATUS_ACCESS_VIOLATION }
     let resp_msg = match lpc_msg_capture(st, addr, 0xFFFFu64, false) {
         .Ok(m) => m
@@ -520,7 +520,7 @@ pub fn nt_accept_connect_port(
     accept: u8,
     server_view: u64,
     client_view: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if server_view != 0u64 || client_view != 0u64 { return STATUS_NOT_SUPPORTED }
     lpc_accept_conn(mut st, out_va, false, ep_listener(0u64), context, .None, 0u32, conn_req_va, accept != 0u8)
 }
@@ -536,7 +536,7 @@ pub fn nt_alpc_accept_connect_port(
     conn_req_va: u64,
     msg_attrs_va: u64,
     accept: u8,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let (_, ep, cfg) = match lpc_port_info(st, listener_h) {
         .Ok(v) => v
         .Err(e) => return e
@@ -591,7 +591,7 @@ pub fn nt_listen_port(
     mut st: NtdllCState,
     handle: u64,
     conn_req_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let (pid, ep, _) = match lpc_port_info(st, handle) {
         .Ok(v) => v
         .Err(e) => return e
@@ -614,7 +614,7 @@ pub fn nt_reply_wait_receive_port_ex(
     answer_va: u64,
     msg_va: u64,
     timeout_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let (pid, ep, cfg) = match lpc_port_info(st, handle) {
         .Ok(v) => v
         .Err(e) => return e
@@ -643,7 +643,7 @@ pub fn nt_reply_wait_receive_port(
     ctx_va: u64,
     answer_va: u64,
     msg_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     nt_reply_wait_receive_port_ex(mut st, handle, ctx_va, answer_va, msg_va, 0u64)
 }
 
@@ -652,7 +652,7 @@ priv fn lpc_request_sync_begin(
     handle: u64,
     req_va: u64,
     resp_va: u64,
-) -> Result<(u32, LpcOutput), u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> Result<(u32, LpcOutput), u32> needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let (pid, ep, cfg) = match lpc_port_info(st, handle) {
         .Ok(v) => v
         .Err(e) => return .Err(e)
@@ -683,7 +683,7 @@ pub fn nt_request_wait_reply_port(
     handle: u64,
     req_va: u64,
     resp_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let (id, out) = match lpc_request_sync_begin(mut st, handle, req_va, resp_va) {
         .Ok(v) => v
         .Err(e) => return e
@@ -701,7 +701,7 @@ pub fn nt_reply_port(
     mut st: NtdllCState,
     handle: u64,
     resp_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let (pid, ep, cfg) = match lpc_port_info(st, handle) {
         .Ok(v) => v
         .Err(e) => return e
@@ -726,7 +726,7 @@ priv fn lpc_alpc_sync_begin(
     len_va: u64,
     recv_attrs_va: u64,
     timeout_va: u64,
-) -> Result<(u32, LpcOutput, Option<u64>), u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> Result<(u32, LpcOutput, Option<u64>), u32> needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let (pid, ep, cfg) = match lpc_port_info(st, handle) {
         .Ok(v) => v
         .Err(e) => return .Err(e)
@@ -767,7 +767,7 @@ pub fn nt_alpc_send_wait_receive_port(
     len_va: u64,
     recv_attrs_va: u64,
     timeout_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let (pid, ep, cfg) = match lpc_port_info(st, handle) {
         .Ok(v) => v
         .Err(e) => return e
@@ -857,7 +857,7 @@ priv fn lpc_transfer_data(
     len: u64,
     copied_va: u64,
     write_entry: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let (pid, ep, _) = match lpc_port_info(st, handle) {
         .Ok(v) => v
         .Err(e) => return e
@@ -901,7 +901,7 @@ pub fn nt_read_request_data(
     buf_va: u64,
     len: u64,
     copied_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     lpc_transfer_data(st, handle, msg_va, index, buf_va, len, copied_va, false)
 }
 
@@ -913,7 +913,7 @@ pub fn nt_write_request_data(
     buf_va: u64,
     len: u64,
     copied_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     lpc_transfer_data(st, handle, msg_va, index, buf_va, len, copied_va, true)
 }
 
@@ -922,7 +922,7 @@ priv fn lpc_impersonate(
     handle: u64,
     msg_va: u64,
     flags: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let (pid, ep, _) = match lpc_port_info(st, handle) {
         .Ok(v) => v
         .Err(e) => return e
@@ -941,7 +941,7 @@ pub fn nt_impersonate_client_of_port(
     st: NtdllCState,
     handle: u64,
     msg_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     lpc_impersonate(st, handle, msg_va, 0u64)
 }
 
@@ -950,7 +950,7 @@ pub fn nt_alpc_impersonate_client_of_port(
     handle: u64,
     msg_va: u64,
     flags: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     lpc_impersonate(st, handle, msg_va, flags)
 }
 

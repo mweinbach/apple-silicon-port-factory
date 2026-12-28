@@ -31,7 +31,7 @@ priv const DBT_DEVTYP_DEVICEINTERFACE: u32 = 5u32
 
 priv fn read_dev_notify_filter(
     filter_va: u64,
-) -> (bool, [u8; 16]) needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } fails { HostErr } {
+) -> (bool, [u8; 16]) needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } fails { HostErr } {
     if filter_va == 0u64 { fail HostErr.of(ERROR_INVALID_PARAMETER) }
     let .Some(hdr) = guest_io_read_bytes(filter_va, 12u64) else { fail HostErr.of(ERROR_NOACCESS) }
     let size = rd_u32_le(hdr.view_of(), 0u64) ?? 0u32
@@ -59,7 +59,7 @@ pub fn op_i_sc_register_device_notification(
     context: u64,
     filter_va: u64,
     callback: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if !SechostCfgmgrHost.is_valid_callback(callback) {
         set_err(ERROR_INVALID_PARAMETER)
         return 0u64
@@ -140,7 +140,7 @@ pub fn op_lsa_lookup_sids2(
     sids_va: u64,
     domains_va: u64,
     names_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if options != 0u32 { return STATUS_NOT_SUPPORTED }
     if domains_va == 0u64 || names_va == 0u64 || !mem_accessible(domains_va, 8u64, true) || !mem_accessible(names_va, 8u64, true) {
         return STATUS_INVALID_PARAMETER
@@ -180,7 +180,7 @@ pub fn op_lsa_lookup_get_domain_info(
     policy: u64,
     info_class: u32,
     domain_info_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if domain_info_va == 0u64 || !mem_accessible(domain_info_va, 8u64, true) {
         return STATUS_INVALID_PARAMETER
     }
@@ -219,7 +219,7 @@ pub fn op_lsa_lookup_manage_sid_name_mapping(op_type: u32, op_input: u64, op_out
     SechostCfgmgrHost.advapi_lsa_manage_sid_name_mapping(op_type, op_input, op_output)
 }
 
-priv fn write_ssp_at(va: u64, s: HostServiceStatus) needs { port_guest_mem.GuestMemSys } {
+priv fn write_ssp_at(va: u64, s: HostServiceStatus) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let buf: [u8; 36] = [0u8; 36]
     std.bytes.store_u32_le_slice(mut buf, 0u64, s.service_type)
     std.bytes.store_u32_le_slice(mut buf, 4u64, s.current_state)
@@ -244,7 +244,7 @@ pub fn op_control_service_ex(
     info_level: u32,
     params_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if info_level != 1u32 {
         set_err(ERROR_INVALID_LEVEL)
         return WIN32_FALSE
@@ -354,7 +354,7 @@ pub fn op_query_service_dynamic_information(
     status_handle: u64,
     info_level: u32,
     out_pp: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if info_level != 1u32 || out_pp == 0u64 || !mem_accessible(out_pp, 8u64, true) {
         set_err(ERROR_INVALID_PARAMETER)
         return WIN32_FALSE
@@ -410,7 +410,7 @@ pub fn op_get_service_directory(
     buf_va: u64,
     buf_len: u32,
     req_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     let bl = buf_len.to_u64()
     if dir_type != 0u32 || req_va == 0u64 || !mem_accessible(req_va, 4u64, true)
         || (bl != 0u64 && (buf_va == 0u64 || !mem_accessible(buf_va, bl * 2u64, true)))
@@ -443,7 +443,7 @@ pub fn op_get_service_registry_state_key(
     state_type: u32,
     access_mask: u32,
     out_key_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     let leaf = if state_type == 0u32 {
         "Parameters"
     } else if state_type == 1u32 {
@@ -507,7 +507,7 @@ pub fn op_trace_query_information(
     info_va: u64,
     info_len: u32,
     ret_len_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     let il = info_len.to_u64()
     if (ret_len_va != 0u64 && !mem_accessible(ret_len_va, 4u64, true))
         || (il != 0u64 && (info_va == 0u64 || !mem_accessible(info_va, il, true)))
@@ -554,7 +554,7 @@ pub fn op_query_trace_processing_handle(
     out_va: u64,
     out_len: u32,
     ret_len_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     let il = in_len.to_u64()
     let ol = out_len.to_u64()
     if (ret_len_va != 0u64 && !mem_accessible(ret_len_va, 4u64, true))
@@ -626,7 +626,7 @@ priv fn classify_sid_account_type(sid: [u8]) -> Option<u32> {
 pub fn op_lsa_lookup_user_account_type(
     sid_va: u64,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !mem_accessible(out_va, 4u64, true) || !guest_write_u32(out_va, 0u32) {
         return STATUS_ACCESS_VIOLATION
     }
@@ -727,7 +727,7 @@ priv fn etw_to_sd(sec: EtwProviderSecurity) -> Vec<u8> {
     sd
 }
 
-priv fn read_guest_sid_checked(sid_va: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+priv fn read_guest_sid_checked(sid_va: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     let .Some(hdr) = guest_io_read_bytes(sid_va, 8u64) else { return .None }
     let hv = hdr.view_of()
     if hv[0u64] != 1u8 || hv[1u64] > 15u8 { return .None }
@@ -745,7 +745,7 @@ pub fn op_event_access_control(
     sid_va: u64,
     rights: u32,
     allow_or_deny: u8,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if guid_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(guid) = guest_io_read_guid(guid_va) else { return ERROR_NOACCESS }
     if op > 3u32 { return ERROR_INVALID_PARAMETER }
@@ -814,7 +814,7 @@ pub fn op_event_access_query(
     guid_va: u64,
     buf_va: u64,
     size_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if guid_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(guid) = guest_io_read_guid(guid_va) else { return ERROR_NOACCESS }
     if size_va == 0u64 || !mem_accessible(size_va, 4u64, true) { return ERROR_INVALID_PARAMETER }
@@ -835,7 +835,7 @@ pub fn op_event_access_query(
 pub fn op_event_access_remove(
     mut st: SechostCfgmgrState,
     guid_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if guid_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(guid) = guest_io_read_guid(guid_va) else { return ERROR_NOACCESS }
     let _ = st.etw_security.remove(format_guid_hex(guid))
@@ -851,7 +851,7 @@ pub fn op_etw_query_realtime_consumer(
     trace_handle: u64,
     events_va: u64,
     buffers_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if trace_handle == 0u64 || trace_handle == INVALID_HANDLE_U64 {
         return ERROR_INVALID_HANDLE
     }
@@ -874,7 +874,7 @@ pub fn op_i_sc_pnp_get_service_name(
     status_handle: u64,
     out_va: u64,
     cch: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if status_handle == 0u64 { return ERROR_SERVICE_NOT_IN_EXE }
     let .Some(info) = SechostCfgmgrHost.scm_status_handle_info(status_handle) else {
         return ERROR_SERVICE_NOT_IN_EXE
@@ -929,10 +929,10 @@ pub enum SvchostNotifyBegin {
 
 /// Phase 1 of `should_forward_low_resources`: validate callback, guard against
 /// re-entry, and populate guest scratch while holding `SechostCfgmgrState`.
-pub fn svchost_notify_begin(
+pub fn svchost_notify_begin_io(
     mut st: SechostCfgmgrState,
     service_name: str,
-) -> SvchostNotifyBegin needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+) -> SvchostNotifyBegin needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
     if st.destroyed { return .Done(false) }
     let cb = st.svchost_notify_cb
     if cb == 0u64 { return .Done(true) }
@@ -954,13 +954,22 @@ pub fn svchost_notify_begin(
     .Invoke(SvchostNotifyCall { callback: cb, scratch, notif_va })
 }
 
+pub fn svchost_notify_begin(
+    mut st: SechostCfgmgrState,
+    service_name: str,
+) -> SvchostNotifyBegin needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        svchost_notify_begin_io(mut st, service_name)
+    }
+}
+
 /// Phase 2 of `should_forward_low_resources`: read outcome, release scratch,
 /// and clear the re-entry guard after `call_guest8` returns.
-pub fn svchost_notify_finish(
+pub fn svchost_notify_finish_io(
     mut st: SechostCfgmgrState,
     call: SvchostNotifyCall,
     rc_opt: Option<u64>,
-) -> bool needs { port_guest_mem.GuestMemSys } {
+) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let fwd = guest_read_u32(call.notif_va + 8u64) ?? 0u32
     let _ = st.try_free_alloc(call.scratch)
     st.svchost_notify_active = false
@@ -970,18 +979,28 @@ pub fn svchost_notify_finish(
     }
 }
 
+pub fn svchost_notify_finish(
+    mut st: SechostCfgmgrState,
+    call: SvchostNotifyCall,
+    rc_opt: Option<u64>,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        svchost_notify_finish_io(mut st, call, rc_opt)
+    }
+}
+
 /// Shared hook for `ControlService(..., SERVICE_CONTROL_LOWRESOURCES = 0x60)`.
 pub fn should_forward_low_resources(
     mut st: SechostCfgmgrState,
     service_name: str,
-) -> bool needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
-    match svchost_notify_begin(mut st, service_name) {
+) -> bool needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, win32_rt_base.GuestIo } {
+    match svchost_notify_begin_io(mut st, service_name) {
         .Done(b) => b
         .Invoke(call) => {
             let rc_res = try SechostCfgmgrHost.call_guest8(
                 call.callback, 0x60u64, call.scratch, call.notif_va, 0u64, 0u64, 0u64, 0u64, 0u64,
             )
-            svchost_notify_finish(mut st, call, rc_res.ok())
+            svchost_notify_finish_io(mut st, call, rc_res.ok())
         }
     }
 }

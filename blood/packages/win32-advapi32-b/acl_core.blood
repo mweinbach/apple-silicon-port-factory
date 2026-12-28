@@ -42,7 +42,7 @@ pub fn is_deny_ace_type(ace_type: u8) -> bool {
         || ace_type == 12u8
 }
 
-priv fn read_acl_header(acl: u64) -> Option<AclHeader> needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+priv fn read_acl_header(acl: u64) -> Option<AclHeader> needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if acl == 0u64 { return .None }
     let .Some(h) = guest_read_vec(acl, ACL_HEADER_SIZE) else { return .None }
     .Some(AclHeader {
@@ -58,7 +58,7 @@ priv fn ace_size_from_slice(bytes: [u8], off: u64) -> Option<u64> {
     if len >= ACE_HEADER_SIZE && (len % 4u64) == 0u64 { .Some(len) } else { .None }
 }
 
-pub fn parse_acl_layout(acl: u64) -> Option<ParsedAclLayout> needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+pub fn parse_acl_layout(acl: u64) -> Option<ParsedAclLayout> needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let .Some(header) = read_acl_header(acl) else { return .None }
     if header.revision < 2u8 || header.revision > 4u8 { return .None }
     let min_sz = ACL_HEADER_SIZE + (header.count.to_u64() * ACE_HEADER_SIZE)
@@ -95,7 +95,7 @@ pub fn valid_acl_slice(data: [u8]) -> Option<u64> {
     .Some(size)
 }
 
-pub fn acl_size(acl: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+pub fn acl_size(acl: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let .Some(layout) = parse_acl_layout(acl) else { return .None }
     if !guest_accessible(acl, layout.header.size, false) { return .None }
     .Some(layout.header.size)
@@ -108,7 +108,7 @@ priv fn acl_insert(
     index: u32,
     bytes: [u8],
     add_count: u16,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let sum_count = layout.header.count.to_u32() + add_count.to_u32()
     if sum_count > 0xFFFFu32 { return STATUS_INVALID_PARAMETER }
     let new_used = layout.used + bytes.len()
@@ -118,9 +118,9 @@ priv fn acl_insert(
     let at = if idx < layout.offsets.len() { layout.offsets[idx] } else { layout.used }
     let tail_len = layout.used - at
     if tail_len > 0u64 {
-        port_guest_mem.GuestMemSys.move_bytes(acl + at + bytes.len(), acl + at, tail_len)
+        move_bytes_raw(acl + at + bytes.len(), acl + at, tail_len)
     }
-    port_guest_mem.GuestMemSys.write_from(acl + at, bytes, bytes.len())
+    let _ = win32_rt_base.write_bytes_io(acl + at, bytes)
     let hrev = layout.header.revision.to_u32()
     let out_rev = if revision > hrev { revision } else { hrev }
     let _ = guest_write_u8(acl, (out_rev & 0xFFu32).to_u8())
@@ -132,7 +132,7 @@ pub fn rtl_create_acl(
     acl: u64,
     size: u32,
     revision: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if revision < 2u32 || revision > 4u32 || size > 0xFFFFu32 {
         return STATUS_INVALID_PARAMETER
     }
@@ -143,18 +143,18 @@ pub fn rtl_create_acl(
     let lo = (size & 0xFFu32).to_u8()
     let hi = ((size >> 8) & 0xFFu32).to_u8()
     let hdr: Vec<u8> = [revision.to_u8(), 0u8, lo, hi, 0u8, 0u8, 0u8, 0u8]
-    port_guest_mem.GuestMemSys.write_from(acl, hdr.view_of(), ACL_HEADER_SIZE)
+    let _ = win32_rt_base.write_bytes_io(acl, hdr.view_of())
     STATUS_SUCCESS
 }
 
-pub fn rtl_valid_acl(acl: u64) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+pub fn rtl_valid_acl(acl: u64) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if parse_acl_layout(acl).is_some() { 1u8 } else { 0u8 }
 }
 
 pub fn rtl_first_free_ace(
     acl: u64,
     out: u64,
-) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> u8 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if out == 0u64 || !guest_accessible(out, 8u64, true) { return 0u8 }
     let _ = guest_write_u64(out, 0u64)
     let .Some(h) = read_acl_header(acl) else { return 0u8 }
@@ -179,7 +179,7 @@ pub fn rtl_get_ace(
     acl: u64,
     index: u32,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let .Some(layout) = parse_acl_layout(acl) else { return STATUS_INVALID_PARAMETER }
     let idx = index.to_u64()
     if idx >= layout.offsets.len() { return STATUS_INVALID_PARAMETER }
@@ -191,7 +191,7 @@ pub fn rtl_get_ace(
 pub fn rtl_delete_ace(
     acl: u64,
     index: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let .Some(layout) = parse_acl_layout(acl) else { return STATUS_INVALID_PARAMETER }
     let idx = index.to_u64()
     if idx >= layout.offsets.len() { return STATUS_INVALID_PARAMETER }
@@ -199,7 +199,7 @@ pub fn rtl_delete_ace(
     let at = layout.offsets[idx]
     let next = if idx + 1u64 < layout.offsets.len() { layout.offsets[idx + 1u64] } else { layout.used }
     if layout.used > next {
-        port_guest_mem.GuestMemSys.move_bytes(acl + at, acl + next, layout.used - next)
+        move_bytes_raw(acl + at, acl + next, layout.used - next)
     }
     let _ = guest_write_u16(acl + 4u64, layout.header.count - 1u16)
     STATUS_SUCCESS
@@ -211,7 +211,7 @@ pub fn rtl_add_ace(
     index: u32,
     list: u64,
     len: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let .Some(layout) = parse_acl_layout(acl) else { return STATUS_INVALID_PARAMETER }
     if len == 0u32 || list == 0u64 { return STATUS_INVALID_PARAMETER }
     if len.to_u64() > (layout.header.size - layout.used) { return STATUS_BUFFER_TOO_SMALL }
@@ -239,7 +239,7 @@ pub fn rtl_query_info_acl(
     info: u64,
     len: u32,
     class: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     let .Some(layout) = parse_acl_layout(acl) else { return STATUS_INVALID_PARAMETER }
     if class == 1u32 && len >= 4u32 && info != 0u64 && guest_accessible(info, 4u64, true) {
         let _ = guest_write_u32(info, layout.header.revision.to_u32())
@@ -259,12 +259,12 @@ pub fn rtl_set_info_acl(
     info: u64,
     len: u32,
     class: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if class != 1u32 || len < 4u32 || info == 0u64 || !guest_accessible(info, 4u64, false) {
         return STATUS_INVALID_PARAMETER
     }
     let .Some(layout) = parse_acl_layout(acl) else { return STATUS_INVALID_ACL }
-    let rev = port_guest_mem.GuestMemSys.rd_u32(info)
+    let rev = (win32_rt_base.rd_u32_io(info) ?? 0u32)
     if rev < layout.header.revision.to_u32() || rev > 4u32 || !guest_accessible(acl, 1u64, true) {
         return STATUS_INVALID_PARAMETER
     }
@@ -282,10 +282,10 @@ pub fn rtl_append_ace(
     has_guids: bool,
     obj_guid: u64,
     inh_guid: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if sid == 0u64 || !guest_accessible(sid, 2u64, false) { return STATUS_INVALID_SID }
-    let p0 = port_guest_mem.GuestMemSys.rd_u8(sid)
-    let p1 = port_guest_mem.GuestMemSys.rd_u8(sid + 1u64)
+    let p0 = (win32_rt_base.rd_u8_io(sid) ?? 0u8)
+    let p1 = (win32_rt_base.rd_u8_io(sid + 1u64) ?? 0u8)
     if p0 != 1u8 || p1 > 15u8 { return STATUS_INVALID_SID }
     let sid_len = 8u64 + (p1.to_u64() * 4u64)
     if revision > 4u32 || (has_guids && revision != 4u32) {
@@ -336,7 +336,7 @@ pub fn rtl_add_mandatory_ace(
     policy: u32,
     kind: u32,
     sid: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost, win32_rt_base.GuestIo } {
     if kind != 0x11u32 || (policy & bnot32(7u32)) != 0u32 { return STATUS_INVALID_PARAMETER }
     rtl_append_ace(acl, revision, flags, policy, sid, kind.to_u8(), false, 0u64, 0u64)
 }

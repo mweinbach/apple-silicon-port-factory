@@ -222,13 +222,13 @@ pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> RegisterStats {
     (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).ok() ?? RegisterStats {}
 }
 
-/// Dispatch local export slot `id` (`0..47`) using `Crypt32CoreHost`.
+/// Dispatch local export slot `id` (`0..47`) using `Crypt32CoreHost` and `win32_rt_base.GuestIo`.
 /// Returns `.None` if `state` is destroyed or `id >= EXPORT_COUNT`.
-pub fn dispatch_by_id_with_host(
+pub fn dispatch_by_id_with_host_io(
     mut state: Crypt32CoreState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
     if state.destroyed { return .None }
     match id {
         0u32 => .Some(bool_to_rax(op_cert_compare_certificate(a)))
@@ -285,6 +285,29 @@ pub fn dispatch_by_id_with_host(
     }
 }
 
+/// Dispatch local export slot `id` (`0..47`) using `Crypt32CoreHost` and `GuestIo.Direct`.
+pub fn dispatch_by_id_with_host(
+    mut state: Crypt32CoreState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut state, id, a)
+    }
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` using `Crypt32CoreHost` and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_at_with_host_io(
+    mut state: Crypt32CoreState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
+    let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
+    dispatch_by_id_with_host_io(mut state, id, a)
+}
+
 /// Dispatch a synthetic VA relative to `(base, stride)` using `Crypt32CoreHost`.
 pub fn dispatch_va_at_with_host(
     mut state: Crypt32CoreState,
@@ -293,8 +316,18 @@ pub fn dispatch_va_at_with_host(
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
-    let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
-    dispatch_by_id_with_host(mut state, id, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut state, base, stride, va, a)
+    }
+}
+
+/// Dispatch a default-band synthetic VA using `Crypt32CoreHost` and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_with_host_io(
+    mut state: Crypt32CoreState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost, win32_rt_base.GuestIo } {
+    dispatch_va_at_with_host_io(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
 }
 
 /// Dispatch a default-band synthetic VA using `Crypt32CoreHost`.
@@ -303,7 +336,9 @@ pub fn dispatch_va_with_host(
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
-    dispatch_va_at_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut state, va, a)
+    }
 }
 
 /// Dispatch a synthetic VA relative to `(base, stride)` using fail-closed

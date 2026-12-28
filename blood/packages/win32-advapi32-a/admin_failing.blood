@@ -200,7 +200,7 @@ priv fn af_has_priv(luid: u32) -> bool needs { Advapi32AHost } {
     (try Advapi32AHost.has_privilege(luid)).ok() ?? false
 }
 
-priv fn af_local_machine(machine_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+priv fn af_local_machine(machine_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     if machine_va == 0u64 { return ERR_SUCCESS }
     let name = match io_read_name(machine_va, wide, 257u64) {
         .Ok(s) => move s
@@ -225,7 +225,7 @@ priv fn af_initiate_shutdown(
     timeout: u32,
     flags: u32,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     if timeout > AF_MAX_SHUTDOWN_TIMEOUT
         || (flags & (0xFFFF_FFFFu32 ^ 0x3FFFu32)) != 0u32
         || af_popcount32(flags & 0x1Cu32) > 1u32
@@ -253,7 +253,7 @@ priv fn af_logon(
     provider: u32,
     out_va: u64,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     let orc = io_check(out_va, 8u64, true)
     if orc != ERR_SUCCESS { return fail_bool(orc) }
     if io_read_name(user_va, wide, 257u64) is .Err(rc) { return fail_bool(rc) }
@@ -276,7 +276,7 @@ priv fn af_process_args(
     cwd_va: u64,
     startup_va: u64,
     info_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     if logon_flags > 2u32
         || (app_va == 0u64 && cmd_va == 0u64)
         || (creation_flags & 0x18u32) == 0x18u32
@@ -297,7 +297,7 @@ priv fn af_process_args(
     io_check(info_va, 24u64, true)
 }
 
-priv fn af_required_name(va: u64, wide: bool) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+priv fn af_required_name(va: u64, wide: bool) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     let s = match io_read_name(va, wide, 32_768u64) {
         .Ok(v) => move v
         .Err(rc) => return .Err(rc)
@@ -312,7 +312,7 @@ priv fn af_require_hive_right(luid: u32) -> u32 needs { Advapi32AHost } {
 priv fn af_reg_create_transacted_a(
     st: Advapi32AState,
     a: Win64Args,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     let key = a.rcx
     let sub_va = a.rdx
     let reserved = low_u32(a.r8)
@@ -378,7 +378,7 @@ priv fn af_reg_load_app(
     opts: u32,
     reserved: u32,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     if (opts & (0xFFFF_FFFFu32 ^ 1u32)) != 0u32 || reserved != 0u32 || (access & 0x300u32) == 0x300u32 {
         return ERR_INVALID_PARAMETER
     }
@@ -417,7 +417,7 @@ priv fn af_mount_key(
     has_file: bool,
     file_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     let eff = effective_predef_key(st, key)
     let vrc = reg_host_validate(eff, 0u32)
     if vrc != ERR_SUCCESS { return vrc }
@@ -448,7 +448,7 @@ priv fn af_replace_key(
     new_va: u64,
     old_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     let vrc = reg_host_validate(effective_predef_key(st, key), 0u32)
     if vrc != ERR_SUCCESS { return vrc }
     if sub_va != 0u64 {
@@ -465,7 +465,7 @@ priv fn af_restore_key(
     file_va: u64,
     flags: u32,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     if af_required_name(file_va, wide) is .Err(rc) { return rc }
     let vrc = reg_host_validate(effective_predef_key(st, key), 0u32)
     if vrc != ERR_SUCCESS { return vrc }
@@ -480,7 +480,7 @@ priv fn af_save_key(
     attrs_va: u64,
     flags: u32,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     if af_required_name(file_va, wide) is .Err(rc) { return rc }
     let vrc = reg_host_validate(effective_predef_key(st, key), 0u32)
     if vrc != ERR_SUCCESS { return vrc }
@@ -498,7 +498,7 @@ pub fn dispatch_admin_failing_with_host(
     st: Advapi32AState,
     fid: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     match fid {
         0u32 => { // CreateProcessWithLogonW
             if io_read_name(a.rcx, true, 257u64) is .Err(rc) { return .Some(fail_bool(rc)) }

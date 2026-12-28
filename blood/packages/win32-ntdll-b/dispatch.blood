@@ -10,7 +10,7 @@ priv fn dispatch_band_0(
     mut st: NtdllBState,
     id: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     match id {
         0u64 => .Some(ret_i32(csr_client_call_server(a.rcx, a.rdx, a.u32(2u64), a.u32(3u64)))) // CsrClientCallServer
         1u64 => .Some(ret_i32(dbg_print(mut st, a))) // DbgPrint
@@ -164,7 +164,7 @@ priv fn dispatch_band_1(
     mut st: NtdllBState,
     id: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     match id {
         105u64 => .Some(ret_i32(rtl_find_char_in_unicode_string(a.u32(0u64), a.rdx, a.r8, a.r9))) // RtlFindCharInUnicodeString
         106u64 => .Some(ret_i32(rtl_find_range(mut st, a.rcx, a.rdx, a.r8, a.u32(3u64), a.u32(4u64), a.u32(5u64), a.u8(6u64), a.arg(7u64), a.arg(8u64), a.arg(9u64)))) // RtlFindRange
@@ -340,7 +340,7 @@ priv fn dispatch_band_2(
     mut st: NtdllBState,
     id: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     match id {
         205u64 => .Some(ret_i32(rtl_utf8_to_unicode_n(a.rcx, a.u32(1u64), a.r8, a.r9, a.u32(4u64)))) // RtlUTF8ToUnicodeN
         206u64 => .Some(ret_u32(rtl_unicode_string_to_ansi_size(a.rcx))) // RtlUnicodeStringToAnsiSize
@@ -454,7 +454,7 @@ priv fn dispatch_band_3(
     mut st: NtdllBState,
     id: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     match id {
         306u64 => .Some(ret_i32(cf_sscanf(a))) // sscanf
         307u64 => .Some(ct_strcat(a.rcx, a.rdx)) // strcat
@@ -513,11 +513,11 @@ priv fn dispatch_band_3(
 
 /// Dispatch by slot ID (`0..EXPORT_COUNT`), returning the full `DispatchOutcome`
 /// (preserving `RaiseException` / `ExitProcess` / `ExitThread` signals).
-pub fn dispatch_by_id_outcome(
+pub fn dispatch_by_id_outcome_io(
     mut st: NtdllBState,
     id: u64,
     a: Win64Args,
-) -> Option<DispatchOutcome> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> Option<DispatchOutcome> needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if st.destroyed || id >= EXPORT_COUNT { return .None }
     st.pending_outcome = .None
     let res = if id < 105u64 {
@@ -538,6 +538,29 @@ pub fn dispatch_by_id_outcome(
     }
 }
 
+pub fn dispatch_by_id_outcome(
+    mut st: NtdllBState,
+    id: u64,
+    a: Win64Args,
+) -> Option<DispatchOutcome> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_outcome_io(mut st, id, a)
+    }
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` with active `NtdllBHost` and `win32_rt_base.GuestIo`,
+/// returning the full `DispatchOutcome`.
+pub fn dispatch_va_outcome_with_host_io(
+    mut st: NtdllBState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchOutcome> needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
+    let .Some(id) = export_id_from_va_at(base, stride, va) else { return .None }
+    dispatch_by_id_outcome_io(mut st, id, a)
+}
+
 /// Dispatch a synthetic VA relative to `(base, stride)` with active `NtdllBHost`,
 /// returning the full `DispatchOutcome`.
 pub fn dispatch_va_outcome_with_host(
@@ -547,8 +570,9 @@ pub fn dispatch_va_outcome_with_host(
     va: u64,
     a: Win64Args,
 ) -> Option<DispatchOutcome> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
-    let .Some(id) = export_id_from_va_at(base, stride, va) else { return .None }
-    dispatch_by_id_outcome(mut st, id, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_outcome_with_host_io(mut st, base, stride, va, a)
+    }
 }
 
 /// Dispatch a synthetic VA relative to `(base, stride)` under `NtdllBHost.Unavailable`,

@@ -160,13 +160,13 @@ priv fn encode_evt_record(
     move out
 }
 
-priv fn read_evt_text_units(addr: u64, wide: bool, limit: u64) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys } {
+priv fn read_evt_text_units(addr: u64, wide: bool, limit: u64) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if addr == 0u64 { return .Err(ERR_INVALID_PARAMETER) }
     if wide {
         let out: Vec<u16> = Vec.new()
         for i in 0u64..=limit {
             let .Some(cur) = checked_add64(addr, i * 2u64) else { return .Err(ERR_INVALID_PARAMETER) }
-            let u = port_guest_mem.GuestMemSys.rd_u16(cur)
+            let u = (win32_rt_base.rd_u16_io(cur) ?? 0u16)
             if u == 0u16 { return .Ok(move out) }
             out.push(u)
         }
@@ -176,7 +176,7 @@ priv fn read_evt_text_units(addr: u64, wide: bool, limit: u64) -> Result<Vec<u16
     let bytes: Vec<u8> = Vec.new()
     for i in 0u64..=max_b {
         let .Some(cur) = checked_add64(addr, i) else { return .Err(ERR_INVALID_PARAMETER) }
-        let b = port_guest_mem.GuestMemSys.rd_u8(cur)
+        let b = (win32_rt_base.rd_u8_io(cur) ?? 0u8)
         if b == 0u8 {
             let s = (try std.text.from_utf8(bytes)).ok() ?? ""
             let units = win32_rt_base.utf8_to_utf16_units(s)
@@ -271,7 +271,7 @@ pub fn evt_open_event_log(
     server_va: u64,
     source_va: u64,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     let source = match read_evt_text_units(source_va, wide, 255u64) {
         .Ok(u) => move u
         .Err(rc) => return fail_null(rc)
@@ -513,7 +513,7 @@ priv fn decode_evt_backup(bytes: [u8]) -> Result<EvtChannel, u32> {
     .Ok(move ch)
 }
 
-priv fn save_evt_channel(ch: EvtChannel, name_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+priv fn save_evt_channel(ch: EvtChannel, name_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     if ch.immutable { return ERR_ACCESS_DENIED }
     let name = match io_read_name(name_va, wide, 32_768u64) {
         .Ok(s) => move s
@@ -538,7 +538,7 @@ pub fn evt_backup_event_log(
     h: u64,
     name_va: u64,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     let .Some(ch_idx) = state.evt.handles.get_view(h).map { move v => v.channel_idx } else {
         return fail_bool(ERR_INVALID_HANDLE)
     }
@@ -552,7 +552,7 @@ pub fn evt_open_backup_event_log(
     server_va: u64,
     name_va: u64,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     if state.destroyed { return fail_null(ERR_INVALID_HANDLE) }
     if server_va != 0u64 {
         let m = match io_read_name(server_va, wide, 256u64) {
@@ -600,7 +600,7 @@ pub fn evt_clear_event_log(
     h: u64,
     backup_va: u64,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     let .Some(ch_idx) = state.evt.handles.get_view(h).map { move v => v.channel_idx } else {
         return fail_bool(ERR_INVALID_HANDLE)
     }
@@ -626,7 +626,7 @@ pub fn evt_get_information(
     buf_va: u64,
     size: u32,
     needed_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if level != 0u32 { return fail_bool(ERR_INVALID_LEVEL) }
     let .Some(ch_idx) = state.evt.handles.get_view(h).map { move v => v.channel_idx } else {
         return fail_bool(ERR_INVALID_HANDLE)
@@ -644,7 +644,7 @@ pub fn evt_query_count(
     h: u64,
     out_va: u64,
     oldest: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
     let .Some(ch_idx) = state.evt.handles.get_view(h).map { move v => v.channel_idx } else {
         return fail_bool(ERR_INVALID_HANDLE)
@@ -674,7 +674,7 @@ priv fn evt_report_inner(
     strings_va: u64,
     data_va: u64,
     mode: u8,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     let .Some((ch_idx, src_units)) = state.evt.handles.get_view(h).map { move v =>
         (v.channel_idx, vec_clone_u16(v.source_units.view_of()))
     } else {
@@ -700,7 +700,7 @@ priv fn evt_report_inner(
     }
     let inserts: Vec<u16> = Vec.new()
     for i in 0u64..count.to_u64() {
-        let sp = port_guest_mem.GuestMemSys.rd_u64(strings_va + i * 8u64)
+        let sp = (win32_rt_base.rd_u64_io(strings_va + i * 8u64) ?? 0u64)
         let units = if mode == 2u8 {
             let .Some(u) = read_unicode_string_units(sp) else { return ERR_INVALID_PARAMETER }
             if u.len() > EVT_MAX_INSERT_UNITS { return ERR_INVALID_PARAMETER }
@@ -771,7 +771,7 @@ pub fn evt_report_event(
     strings_va: u64,
     data_va: u64,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     let rc = evt_report_inner(mut state, h, ty, category, id, sid_va, count, data_len, strings_va, data_va, if wide { 1u8 } else { 0u8 })
     if rc == ERR_SUCCESS { 1u64 } else { fail_bool(rc) }
 }
@@ -782,7 +782,7 @@ pub fn evt_elf_register_w(
     server_va: u64,
     source_va: u64,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     if !guest_accessible(out_va, 8u64, true) { return NT_STATUS_INVALID_PARAMETER }
     let _ = wr_u64(out_va, 0u64)
     let .Some(source) = read_unicode_string_units(source_va) else { return NT_STATUS_INVALID_PARAMETER }
@@ -822,7 +822,7 @@ pub fn evt_elf_report_w(
     data_len: u32,
     strings_va: u64,
     data_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     let rc = evt_report_inner(mut state, h, ty, category, id, sid_va, count, data_len, strings_va, data_va, 2u8)
     if rc == ERR_SUCCESS { NT_STATUS_SUCCESS }
     else if rc == ERR_INVALID_HANDLE { NT_STATUS_INVALID_HANDLE }
@@ -842,7 +842,7 @@ pub fn evt_read_event_log(
     read_va: u64,
     needed_va: u64,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if (flags != 5u32 && flags != 6u32 && flags != 9u32 && flags != 10u32)
         || buf_va == 0u64 || read_va == 0u64 || needed_va == 0u64
         || capacity.to_u64() > EVT_MAX_READ
@@ -910,7 +910,7 @@ pub fn evt_read_event_log(
 }
 
 /// Public helpers for the 3 exports registered by `win32_user_gdi_advapi`.
-pub fn evt_register_event_source_w(mut state: Advapi32AState, server_va: u64, source_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+pub fn evt_register_event_source_w(mut state: Advapi32AState, server_va: u64, source_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     evt_open_event_log(mut state, server_va, source_va, true)
 }
 
@@ -929,6 +929,6 @@ pub fn evt_report_event_w(
     data_len: u32,
     strings_va: u64,
     data_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost, win32_rt_base.GuestIo } {
     evt_report_event(mut state, h, ty, category, id, sid_va, count, data_len, strings_va, data_va, true)
 }

@@ -196,7 +196,7 @@ priv fn lpc_config_legacy(info: u32, max: u32, quota: u32) -> Result<LpcConfig, 
     })
 }
 
-priv fn lpc_config_alpc(attrs_va: u64) -> Result<LpcConfig, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+priv fn lpc_config_alpc(attrs_va: u64) -> Result<LpcConfig, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if attrs_va == 0u64 {
         return .Ok(LpcConfig {
             alpc: true
@@ -243,7 +243,7 @@ priv fn lpc_data_entry_belongs(st: NtdllCState, e: DataEntry, length: u64) -> bo
     }
 }
 
-priv fn lpc_data_entry_capture(st: NtdllCState, base: u64, size: u64) -> Result<DataEntry, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+priv fn lpc_data_entry_capture(st: NtdllCState, base: u64, size: u64) -> Result<DataEntry, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if size == 0u64 { return .Ok(DataEntry { base, size: 0u64, stack: false }) }
     let .Some(end) = checked_add64(base, size) else { return .Err(STATUS_ACCESS_VIOLATION) }
     if base == 0u64 { return .Err(STATUS_ACCESS_VIOLATION) }
@@ -272,7 +272,7 @@ priv fn lpc_msg_capture(
     addr: u64,
     max: u64,
     allow_entries: bool,
-) -> Result<LpcMessage, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> Result<LpcMessage, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let .Some(head) = rd_bytes_checked(addr, LPC_HEADER) else { return .Err(STATUS_ACCESS_VIOLATION) }
     let payload = sl_u16_le(head.view_of(), 0u64).to_u64()
     let total = sl_u16_le(head.view_of(), 2u64).to_u64()
@@ -317,7 +317,7 @@ priv fn lpc_msg_mark(mut bytes: Vec<u8>, kind: u16, client: LpcIdentity, id: u32
     for i in 28u64..LPC_HEADER { bytes[i] = 0u8 }
 }
 
-priv fn lpc_attrs_out_parse(base: u64) -> Result<AttrsOut, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+priv fn lpc_attrs_out_parse(base: u64) -> Result<AttrsOut, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if base == 0u64 {
         return .Ok(AttrsOut { base: 0u64, has_context: false, context_off: 0u64 })
     }
@@ -331,7 +331,7 @@ priv fn lpc_attrs_out_parse(base: u64) -> Result<AttrsOut, u32> needs { port_gue
     }
 }
 
-priv fn lpc_attrs_out_publish(a: AttrsOut, msg: [u8], context: u64) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+priv fn lpc_attrs_out_publish(a: AttrsOut, msg: [u8], context: u64) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if a.base == 0u64 { return .Ok(()) }
     let valid: u32 = if a.has_context {
         let attr = zero_vec(28u64)
@@ -347,7 +347,7 @@ priv fn lpc_attrs_out_publish(a: AttrsOut, msg: [u8], context: u64) -> Result<()
     .Ok(())
 }
 
-priv fn lpc_check_send_attrs(input: u64) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+priv fn lpc_check_send_attrs(input: u64) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if input == 0u64 { return .Ok(()) }
     let .Some(h) = rd_bytes_checked(input, 8u64) else { return .Err(STATUS_ACCESS_VIOLATION) }
     let flags = sl_u32_le(h.view_of(), 0u64)
@@ -359,7 +359,7 @@ priv fn lpc_check_send_attrs(input: u64) -> Result<(), u32> needs { port_guest_m
     .Ok(())
 }
 
-priv fn lpc_out_legacy(addr: u64, ctx_va: u64) -> Result<LpcOutput, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+priv fn lpc_out_legacy(addr: u64, ctx_va: u64) -> Result<LpcOutput, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if !probe_write(addr, LPC_HEADER) { return .Err(STATUS_ACCESS_VIOLATION) }
     if ctx_va != 0u64 && !probe_write(ctx_va, 8u64) { return .Err(STATUS_ACCESS_VIOLATION) }
     .Ok(LpcOutput {
@@ -371,7 +371,7 @@ priv fn lpc_out_legacy(addr: u64, ctx_va: u64) -> Result<LpcOutput, u32> needs {
     })
 }
 
-priv fn lpc_out_alpc(addr: u64, len_va: u64, attrs_va: u64) -> Result<LpcOutput, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+priv fn lpc_out_alpc(addr: u64, len_va: u64, attrs_va: u64) -> Result<LpcOutput, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if len_va == 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
     let .Some(cap) = rd_u64_checked(len_va) else { return .Err(STATUS_ACCESS_VIOLATION) }
     if !probe_write(len_va, 8u64) { return .Err(STATUS_ACCESS_VIOLATION) }
@@ -383,7 +383,7 @@ priv fn lpc_out_alpc(addr: u64, len_va: u64, attrs_va: u64) -> Result<LpcOutput,
     .Ok(LpcOutput { address: addr, capacity: cap, length_va: len_va, port_context_va: 0u64, attrs })
 }
 
-priv fn lpc_out_publish(out: LpcOutput, msg: [u8], ctx: u64) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+priv fn lpc_out_publish(out: LpcOutput, msg: [u8], ctx: u64) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let n = msg.len()
     if n > out.capacity {
         if out.length_va != 0u64 && !wr_u64_checked(out.length_va, n) {
@@ -422,7 +422,7 @@ priv fn lpc_local_key(full: str, insensitive: bool) -> Result<str, u32> {
     .Err(STATUS_OBJECT_PATH_NOT_FOUND)
 }
 
-priv fn lpc_object_attrs(st: NtdllCState, raw_va: u64) -> Result<SyncObjAttrs, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+priv fn lpc_object_attrs(st: NtdllCState, raw_va: u64) -> Result<SyncObjAttrs, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if raw_va == 0u64 { return .Ok(SyncObjAttrs { flags: 0u32, name: .None }) }
     let .Some(desc) = rd_bytes_checked(raw_va, 48u64) else { return .Err(STATUS_ACCESS_VIOLATION) }
     if sl_u32_le(desc.view_of(), 0u64) != 48u32 { return .Err(STATUS_INVALID_PARAMETER) }
@@ -450,7 +450,7 @@ priv fn lpc_object_attrs(st: NtdllCState, raw_va: u64) -> Result<SyncObjAttrs, u
     }
 }
 
-priv fn lpc_endpoint_flags(st: NtdllCState, raw_va: u64) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+priv fn lpc_endpoint_flags(st: NtdllCState, raw_va: u64) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     match lpc_object_attrs(st, raw_va) {
         .Err(e) => .Err(e)
         .Ok(a) => {
@@ -676,7 +676,7 @@ pub fn lpc_duplicate(
     inherit: bool,
     options: u32,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     let .Some(g) = st.lpc.handles.lookup(handle) else { return STATUS_INVALID_HANDLE }
     let same_access = (options & 2u32) != 0u32
     let same_attrs = (options & 4u32) != 0u32
@@ -878,7 +878,7 @@ priv fn lpc_receive(
     ep: Endpoint,
     out: LpcOutput,
     listen: bool,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, NtdllCHost, win32_rt_base.GuestIo } {
     if !lpc_port_active_id(st, pid) { return .Err(STATUS_PORT_DISCONNECTED) }
     let found: Option<u64> = .None
     for i in 0u64..st.lpc.queue.len() {

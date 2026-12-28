@@ -42,11 +42,11 @@ priv struct SdHeader {
     control: u16 = 0u16
 }
 
-priv fn sd_writable(out: u64, len: u64) -> bool needs { NtdllBHost } {
+priv fn sd_writable(out: u64, len: u64) -> bool needs { NtdllBHost, win32_rt_base.GuestIo } {
     out != 0u64 && guest_accessible(out, len, true)
 }
 
-priv fn sd_read_bytes(addr: u64, len: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+priv fn sd_read_bytes(addr: u64, len: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if addr == 0u64 { return .Err(STATUS_INVALID_SECURITY_DESCR) }
     match guest_read_bytes(addr, len) {
         .Some(b) => .Ok(move b)
@@ -54,7 +54,7 @@ priv fn sd_read_bytes(addr: u64, len: u64) -> Result<Vec<u8>, i32> needs { port_
     }
 }
 
-priv fn sd_read_header(base: u64) -> Result<SdHeader, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+priv fn sd_read_header(base: u64) -> Result<SdHeader, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if base == 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
     let raw = match sd_read_bytes(base, 4u64) {
         .Ok(b) => move b
@@ -73,7 +73,7 @@ priv fn sd_is_present(h: SdHeader, idx: u64) -> bool {
     SD_PRESENT_BITS[idx] == 0u16 || (h.control & SD_PRESENT_BITS[idx]) != 0u16
 }
 
-priv fn sd_field_ptr(h: SdHeader, idx: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+priv fn sd_field_ptr(h: SdHeader, idx: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if !sd_is_present(h, idx) { return .Ok(0u64) }
     if !sd_is_relative(h) {
         let raw = match sd_read_bytes(wrap_add64(h.base, 8u64 + idx * 8u64), 8u64) {
@@ -129,7 +129,7 @@ priv fn sd_read_snapshot(
     h: SdHeader,
     mode: u32,
     param: u64,
-) -> Result<SdSnapshot, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> Result<SdSnapshot, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let hdr_size = if sd_is_relative(h) { SD_RELATIVE_SIZE } else { SD_ABSOLUTE_SIZE }
     if !guest_accessible(h.base, hdr_size, false) {
         return .Err(STATUS_INVALID_SECURITY_DESCR)
@@ -204,7 +204,7 @@ priv fn sd_payload_size(snap: SdSnapshot) -> u64 {
     total
 }
 
-priv fn sd_write_relative(snap: SdSnapshot, dest: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+priv fn sd_write_relative(snap: SdSnapshot, dest: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let total = SD_RELATIVE_SIZE + sd_payload_size(snap)
     if !sd_writable(dest, total) { return STATUS_INVALID_PARAMETER }
     for i in 0u64..4u64 {
@@ -219,13 +219,13 @@ priv fn sd_write_relative(snap: SdSnapshot, dest: u64) -> i32 needs { port_guest
         wr_u32_raw(dest + 4u64 + 4u64 * i, snap.offsets[i].to_u32())
         let n = snap.data[i].len()
         if n > 0u64 {
-            port_guest_mem.GuestMemSys.write_from(dest + snap.offsets[i], snap.data[i], n)
+            wr_from_raw(dest + snap.offsets[i], snap.data[i], n)
         }
     }
     STATUS_SUCCESS
 }
 
-priv fn sd_write_sized(snap: SdSnapshot, dest: u64, size_ptr: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+priv fn sd_write_sized(snap: SdSnapshot, dest: u64, size_ptr: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let required = (SD_RELATIVE_SIZE + sd_payload_size(snap)).to_u32()
     if rd_u32_raw(size_ptr) < required {
         wr_u32_raw(size_ptr, required)
@@ -234,24 +234,24 @@ priv fn sd_write_sized(snap: SdSnapshot, dest: u64, size_ptr: u64) -> i32 needs 
     sd_write_relative(snap, dest)
 }
 
-priv fn sd_write_absolute(snap: SdSnapshot, dest: u64, bufs: [u64; 4]) needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.zero(dest, SD_ABSOLUTE_SIZE)
+priv fn sd_write_absolute(snap: SdSnapshot, dest: u64, bufs: [u64; 4]) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    let _ = win32_rt_base.zero_io(dest, SD_ABSOLUTE_SIZE)
     wr_u8_raw(dest, 1u8)
     wr_u8_raw(dest + 1u64, snap.sbz1)
     wr_u16_raw(dest + 2u64, snap.control & not16(SD_SELF_RELATIVE))
     for i in 0u64..4u64 {
         let n = snap.data[i].len()
         if n > 0u64 {
-            port_guest_mem.GuestMemSys.write_from(bufs[i], snap.data[i], n)
+            wr_from_raw(bufs[i], snap.data[i], n)
             wr_u64_raw(dest + 8u64 + 8u64 * i, bufs[i])
         }
     }
 }
 
-pub fn rtl_create_security_descriptor(sd: u64, revision: u32) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+pub fn rtl_create_security_descriptor(sd: u64, revision: u32) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if revision != 1u32 { return STATUS_UNKNOWN_REVISION }
     if !sd_writable(sd, SD_ABSOLUTE_SIZE) { return STATUS_INVALID_PARAMETER }
-    port_guest_mem.GuestMemSys.zero(sd, SD_ABSOLUTE_SIZE)
+    let _ = win32_rt_base.zero_io(sd, SD_ABSOLUTE_SIZE)
     wr_u8_raw(sd, 1u8)
     STATUS_SUCCESS
 }
@@ -260,7 +260,7 @@ pub fn rtl_copy_security_descriptor(
     mut st: NtdllBState,
     src: u64,
     dest: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let hdr = match sd_read_header(src) {
         .Ok(h) => h
         .Err(e) => return e
@@ -291,7 +291,7 @@ pub fn rtl_copy_security_descriptor(
     STATUS_SUCCESS
 }
 
-pub fn rtl_valid_security_descriptor(sd: u64) -> u8 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+pub fn rtl_valid_security_descriptor(sd: u64) -> u8 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let .Ok(hdr) = sd_read_header(sd) else { return 0u8 }
     if sd_read_snapshot(hdr, 0u32, 0u64).is_ok() { 1u8 } else { 0u8 }
 }
@@ -300,7 +300,7 @@ pub fn rtl_valid_relative_security_descriptor(
     sd: u64,
     size: u32,
     required: u32,
-) -> u8 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> u8 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if size.to_u64() < SD_RELATIVE_SIZE { return 0u8 }
     let .Ok(hdr) = sd_read_header(sd) else { return 0u8 }
     if !sd_is_relative(hdr) { return 0u8 }
@@ -310,7 +310,7 @@ pub fn rtl_valid_relative_security_descriptor(
     1u8
 }
 
-pub fn rtl_length_security_descriptor(sd: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+pub fn rtl_length_security_descriptor(sd: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let .Ok(hdr) = sd_read_header(sd) else { return 0u32 }
     let .Ok(snap) = sd_read_snapshot(hdr, 0u32, 0u64) else { return 0u32 }
     let base_sz = if sd_is_relative(hdr) { SD_RELATIVE_SIZE } else { SD_ABSOLUTE_SIZE }
@@ -321,7 +321,7 @@ pub fn rtl_get_control_security_descriptor(
     sd: u64,
     control: u64,
     revision: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if sd == 0u64 || !sd_writable(control, 2u64) || !sd_writable(revision, 4u64) {
         return STATUS_INVALID_PARAMETER
     }
@@ -339,7 +339,7 @@ pub fn rtl_set_control_security_descriptor(
     sd: u64,
     mask: u16,
     bits: u16,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if ((mask | bits) & SD_IMMUTABLE) != 0u16 || !sd_writable(sd, 4u64) {
         return STATUS_INVALID_PARAMETER
     }
@@ -357,7 +357,7 @@ priv fn sd_get_field(
     present: u64,
     out: u64,
     defaulted: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if !sd_writable(out, 8u64) || !sd_writable(defaulted, 1u64)
         || (idx >= SD_IDX_SACL && !sd_writable(present, 1u64))
     {
@@ -387,7 +387,7 @@ priv fn sd_set_field(
     present: u8,
     value: u64,
     defaulted: u8,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let hdr = match sd_read_header(sd) {
         .Ok(h) => h
         .Err(e) => return e
@@ -406,28 +406,28 @@ priv fn sd_set_field(
     STATUS_SUCCESS
 }
 
-pub fn rtl_get_owner_security_descriptor(sd: u64, owner: u64, def: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+pub fn rtl_get_owner_security_descriptor(sd: u64, owner: u64, def: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     sd_get_field(sd, SD_IDX_OWNER, 0u64, owner, def)
 }
-pub fn rtl_set_owner_security_descriptor(sd: u64, owner: u64, def: u8) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+pub fn rtl_set_owner_security_descriptor(sd: u64, owner: u64, def: u8) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     sd_set_field(sd, SD_IDX_OWNER, 1u8, owner, def)
 }
-pub fn rtl_get_group_security_descriptor(sd: u64, group: u64, def: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+pub fn rtl_get_group_security_descriptor(sd: u64, group: u64, def: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     sd_get_field(sd, SD_IDX_GROUP, 0u64, group, def)
 }
-pub fn rtl_set_group_security_descriptor(sd: u64, group: u64, def: u8) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+pub fn rtl_set_group_security_descriptor(sd: u64, group: u64, def: u8) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     sd_set_field(sd, SD_IDX_GROUP, 1u8, group, def)
 }
-pub fn rtl_get_dacl_security_descriptor(sd: u64, pres: u64, acl: u64, def: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+pub fn rtl_get_dacl_security_descriptor(sd: u64, pres: u64, acl: u64, def: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     sd_get_field(sd, SD_IDX_DACL, pres, acl, def)
 }
-pub fn rtl_set_dacl_security_descriptor(sd: u64, pres: u8, acl: u64, def: u8) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+pub fn rtl_set_dacl_security_descriptor(sd: u64, pres: u8, acl: u64, def: u8) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     sd_set_field(sd, SD_IDX_DACL, pres, acl, def)
 }
-pub fn rtl_get_sacl_security_descriptor(sd: u64, pres: u64, acl: u64, def: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+pub fn rtl_get_sacl_security_descriptor(sd: u64, pres: u64, acl: u64, def: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     sd_get_field(sd, SD_IDX_SACL, pres, acl, def)
 }
-pub fn rtl_set_sacl_security_descriptor(sd: u64, pres: u8, acl: u64, def: u8) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+pub fn rtl_set_sacl_security_descriptor(sd: u64, pres: u8, acl: u64, def: u8) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     sd_set_field(sd, SD_IDX_SACL, pres, acl, def)
 }
 
@@ -436,7 +436,7 @@ priv fn sd_make_relative(
     dest: u64,
     size: u64,
     require_abs: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if !sd_writable(size, 4u64) { return STATUS_INVALID_PARAMETER }
     let hdr = match sd_read_header(sd) {
         .Ok(h) => h
@@ -450,11 +450,11 @@ priv fn sd_make_relative(
     sd_write_sized(snap, dest, size)
 }
 
-pub fn rtl_make_self_relative_sd(src: u64, dest: u64, size: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+pub fn rtl_make_self_relative_sd(src: u64, dest: u64, size: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     sd_make_relative(src, dest, size, false)
 }
 
-pub fn rtl_absolute_to_self_relative_sd(src: u64, dest: u64, size: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+pub fn rtl_absolute_to_self_relative_sd(src: u64, dest: u64, size: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     sd_make_relative(src, dest, size, true)
 }
 
@@ -470,7 +470,7 @@ pub fn rtl_self_relative_to_absolute_sd(
     owner_sz: u64,
     group: u64,
     group_sz: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     let sizes = [abs_sz, owner_sz, group_sz, sacl_sz, dacl_sz]
     for s in sizes {
         if !sd_writable(s, 4u64) { return STATUS_INVALID_PARAMETER }
@@ -515,7 +515,7 @@ pub fn rtl_query_security_object(
     dest: u64,
     cap: u32,
     required: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if !sd_writable(required, 4u64) || (info & not32(0x0Fu32)) != 0u32 {
         return STATUS_INVALID_PARAMETER
     }
@@ -570,7 +570,7 @@ pub fn rtl_new_instance_security_object(
     container: u8,
     token: u64,
     mapping: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost, win32_rt_base.GuestIo } {
     if old_modified_id == 0u64 || new_modified_id == 0u64 || out == 0u64 {
         return STATUS_INVALID_PARAMETER
     }

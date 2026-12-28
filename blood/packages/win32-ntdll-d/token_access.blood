@@ -67,7 +67,7 @@ priv fn tok_publish(
     handle: u64,
     flags: u32,
     out: u64,
-) needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if (flags & OBJ_INHERIT) != 0u32 {
         if !NtdllDHost.handle_set_flags(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) {
             let _ = NtdllDHost.handle_close(handle)
@@ -92,7 +92,7 @@ priv fn tok_open_process_ex_inner(
     access: u32,
     attributes: u32,
     out: u64,
-) needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if !checked_wr_u64(out, 0u64) { fail .Code(STATUS_ACCESS_VIOLATION) }
     tok_typed(process, "Process")?
     tok_handle_attrs(attributes)?
@@ -110,7 +110,7 @@ pub fn nt_open_process_token_ex(
     access: u32,
     attributes: u32,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     let saved = get_last_error()
     let st = match try tok_open_process_ex_inner(process, access, attributes, out) {
         .Ok(_) => STATUS_SUCCESS
@@ -127,7 +127,7 @@ priv fn tok_open_thread_ex_inner(
     open_as_self: u8,
     attributes: u32,
     out: u64,
-) needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if !checked_wr_u64(out, 0u64) { fail .Code(STATUS_ACCESS_VIOLATION) }
     tok_typed(thread, "Thread")?
     tok_handle_attrs(attributes)?
@@ -139,7 +139,7 @@ priv fn tok_open_thread_ex_inner(
         let scratch = st.alloc_local(8u64, true)
         if scratch == 0u64 { fail .Code(STATUS_NO_MEMORY) }
         let rc = nt_query_information_token(THREAD_TOKEN_HANDLE, 9u32, scratch, 4u32, scratch + 4u64)
-        let level = port_guest_mem.GuestMemSys.rd_u32(scratch)
+        let level = (win32_rt_base.rd_u32_io(scratch) ?? 0u32)
         let _ = st.try_free_alloc(scratch)
         if rc == STATUS_SUCCESS {
             if current && level == 0u32 { fail .Code(STATUS_CANT_OPEN_ANONYMOUS) }
@@ -161,7 +161,7 @@ pub fn nt_open_thread_token(
     access: u32,
     open_as_self: u8,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     nt_open_thread_token_ex(mut st, thread, access, open_as_self, 0u32, out)
 }
 
@@ -172,7 +172,7 @@ pub fn nt_open_thread_token_ex(
     open_as_self: u8,
     attributes: u32,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     let saved = get_last_error()
     let res = match try tok_open_thread_ex_inner(mut st, thread, access, open_as_self, attributes, out) {
         .Ok(_) => STATUS_SUCCESS
@@ -188,7 +188,7 @@ priv fn tok_query_info_inner(
     out: u64,
     size: u32,
     returned: u64,
-) needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if !guest_writable(returned, 4u64) { fail .Code(STATUS_ACCESS_VIOLATION) }
     if class < 1u32 || class > 48u32 { fail .Code(STATUS_INVALID_INFO_CLASS) }
     tok_typed(token, "Token")?
@@ -203,7 +203,7 @@ pub fn nt_query_information_token(
     out: u64,
     size: u32,
     returned: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     let saved = get_last_error()
     let res = match try tok_query_info_inner(token, class, out, size, returned) {
         .Ok(_) => STATUS_SUCCESS
@@ -253,7 +253,7 @@ priv fn tok_adj_params(
     new_state: u64,
     previous: u64,
     returned: u64,
-) needs { NtdllDHost } fails { NtErr } {
+) needs { NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     tok_typed(token, "Token")?
     if reset == 0u8 && new_state == 0u64 { fail .Code(STATUS_ACCESS_VIOLATION) }
     if previous != 0u64 && !guest_writable(returned, 4u64) { fail .Code(STATUS_ACCESS_VIOLATION) }
@@ -266,7 +266,7 @@ pub fn nt_adjust_privileges_token(
     size: u32,
     previous: u64,
     returned: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     let saved = get_last_error()
     let res = match try tok_adj_params(token, disable_all, new_state, previous, returned) {
         .Err(NtErr.Code(c)) => c
@@ -286,7 +286,7 @@ pub fn nt_adjust_groups_token(
     size: u32,
     previous: u64,
     returned: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     let saved = get_last_error()
     let res = match try tok_adj_params(token, reset, new_state, previous, returned) {
         .Err(NtErr.Code(c)) => c
@@ -308,7 +308,7 @@ priv struct TokList {
 priv fn tok_entries(
     list: u64,
     offset: u64,
-) -> TokList needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> TokList needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if list == 0u64 { return TokList { count: 0u32, ptr: 0u64 } }
     let b = checked_read(list, 4u64)?
     TokList { count: le_u32(b.view_of(), 0u64), ptr: wrapping_add_u64(list, offset) }
@@ -321,7 +321,7 @@ priv fn tok_filter_inner(
     remove: u64,
     restrict: u64,
     out: u64,
-) needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if !guest_writable(out, 8u64) { fail .Code(STATUS_ACCESS_VIOLATION) }
     tok_typed(token, "Token")?
     let dis = tok_entries(disable, 8u64)?
@@ -344,7 +344,7 @@ pub fn nt_filter_token(
     remove: u64,
     restrict: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     let saved = get_last_error()
     let res = match try tok_filter_inner(token, flags, disable, remove, restrict, out) {
         .Ok(_) => STATUS_SUCCESS
@@ -385,7 +385,7 @@ priv fn rtl_adjust_priv_inner(
     enable: u8,
     current_thread: u8,
     was_enabled: u64,
-) needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if !guest_writable(was_enabled, 1u64) { fail .Code(STATUS_ACCESS_VIOLATION) }
     let scratch = st.alloc_local(48u64, true)
     if scratch == 0u64 { fail .Code(STATUS_NO_MEMORY) }
@@ -403,15 +403,15 @@ priv fn rtl_adjust_priv_inner(
         let _ = st.try_free_alloc(scratch)
         fail .Code(open_st)
     }
-    let token = port_guest_mem.GuestMemSys.rd_u64(tok_va)
-    port_guest_mem.GuestMemSys.wr_u32(req_va, 1u32)
-    port_guest_mem.GuestMemSys.wr_u32(req_va + 4u64, privilege)
-    port_guest_mem.GuestMemSys.wr_u32(req_va + 8u64, 0u32)
-    port_guest_mem.GuestMemSys.wr_u32(req_va + 12u64, if enable != 0u8 { 2u32 } else { 0u32 })
+    let token = (win32_rt_base.rd_u64_io(tok_va) ?? 0u64)
+    let _ = win32_rt_base.wr_u32_io(req_va, 1u32)
+    let _ = win32_rt_base.wr_u32_io(req_va + 4u64, privilege)
+    let _ = win32_rt_base.wr_u32_io(req_va + 8u64, 0u32)
+    let _ = win32_rt_base.wr_u32_io(req_va + 12u64, if enable != 0u8 { 2u32 } else { 0u32 })
     let adj_st = nt_adjust_privileges_token(token, 0u8, req_va, 16u32, prev_va, len_va)
     let _ = NtdllDHost.handle_close(token)
-    let prev0 = port_guest_mem.GuestMemSys.rd_u32(prev_va)
-    let prev3 = port_guest_mem.GuestMemSys.rd_u32(prev_va + 12u64)
+    let prev0 = (win32_rt_base.rd_u32_io(prev_va) ?? 0u32)
+    let prev3 = (win32_rt_base.rd_u32_io(prev_va + 12u64) ?? 0u32)
     let _ = st.try_free_alloc(scratch)
     if adj_st == STATUS_NOT_ALL_ASSIGNED { fail .Code(STATUS_PRIVILEGE_NOT_HELD) }
     if adj_st != STATUS_SUCCESS { fail .Code(adj_st) }
@@ -427,7 +427,7 @@ pub fn rtl_adjust_privilege(
     enable: u8,
     current_thread: u8,
     was_enabled: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     let saved = get_last_error()
     let res = match try rtl_adjust_priv_inner(mut st, privilege, enable, current_thread, was_enabled) {
         .Ok(_) => STATUS_SUCCESS
@@ -446,7 +446,7 @@ priv fn bytes_any_nonzero(b: [u8], start: u64, end: u64) -> bool {
 
 priv fn tok_parse_sd(
     sd: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     let header = checked_read(sd, 20u64)?
     let control = le_u16(header.view_of(), 2u64)
     let relative = (control & 0x8000u16) != 0u16
@@ -495,7 +495,7 @@ priv struct TokAttrs {
 
 priv fn tok_parse_attrs(
     attributes: u64,
-) -> TokAttrs needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> TokAttrs needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if attributes == 0u64 {
         return TokAttrs {
             flags: 0u32
@@ -549,7 +549,7 @@ priv fn tok_dup_inner(
     effective_only: u8,
     token_type: u32,
     out: u64,
-) needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if !checked_wr_u64(out, 0u64) { fail .Code(STATUS_ACCESS_VIOLATION) }
     tok_typed(token, "Token")?
     tok_check_access(access)?
@@ -578,7 +578,7 @@ pub fn nt_duplicate_token(
     effective_only: u8,
     token_type: u32,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     let saved = get_last_error()
     let res = match try tok_dup_inner(token, access, attributes, effective_only, token_type, out) {
         .Ok(_) => STATUS_SUCCESS
@@ -592,7 +592,7 @@ priv fn tok_compare_inner(
     first: u64,
     second: u64,
     equal_va: u64,
-) needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if !guest_writable(equal_va, 1u64) { fail .Code(STATUS_ACCESS_VIOLATION) }
     tok_typed(first, "Token")?
     tok_typed(second, "Token")?
@@ -609,7 +609,7 @@ pub fn nt_compare_tokens(
     first: u64,
     second: u64,
     equal_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     let saved = get_last_error()
     let res = match try tok_compare_inner(first, second, equal_va) {
         .Ok(_) => STATUS_SUCCESS
@@ -646,7 +646,7 @@ priv fn tok_query_sec_inner(
     descriptor: u64,
     capacity: u32,
     returned: u64,
-) needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if !guest_writable(returned, 4u64) { fail .Code(STATUS_ACCESS_VIOLATION) }
     if descriptor == 0u64 && capacity != 0u32 { fail .Code(STATUS_ACCESS_VIOLATION) }
     tok_object_exists(handle)?
@@ -677,7 +677,7 @@ pub fn nt_query_security_object(
     descriptor: u64,
     capacity: u32,
     returned: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     let saved = get_last_error()
     let res = match try tok_query_sec_inner(handle, info, descriptor, capacity, returned) {
         .Ok(_) => STATUS_SUCCESS
@@ -691,7 +691,7 @@ priv fn tok_set_sec_inner(
     handle: u64,
     info: u32,
     descriptor: u64,
-) needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if descriptor == 0u64 { fail .Code(STATUS_ACCESS_VIOLATION) }
     tok_object_exists(handle)?
     let acc_err = NtdllDHost.sec_user_object_access(info, true)
@@ -725,7 +725,7 @@ pub fn nt_set_security_object(
     handle: u64,
     info: u32,
     descriptor: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     let saved = get_last_error()
     let res = match try tok_set_sec_inner(handle, info, descriptor) {
         .Ok(_) => STATUS_SUCCESS
@@ -749,7 +749,7 @@ priv fn push_allowed_ace(mut buf: Vec<u8>, mask: u32, sid: [u8]) {
 pub fn rtl_default_np_acl(
     mut st: NtdllDState,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     let saved = get_last_error()
     if !guest_writable(out, 8u64) {
         set_last_error(saved)
@@ -802,7 +802,7 @@ priv fn tok_access_check_by_type_inner(
     granted: u64,
     decision: u64,
     on_close: u64,
-) needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if audit_type > 1u32
         || (flags & not_u32(AUDIT_ALLOW_NO_PRIVILEGE)) != 0u32
         || ((objects == 0u64) != (count == 0u32))
@@ -872,7 +872,7 @@ pub fn nt_access_check_by_type_and_audit_alarm(
     granted: u64,
     decision: u64,
     on_close: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     let saved = get_last_error()
     let res = match try tok_access_check_by_type_inner(
         subsystem, kind, name, descriptor, principal, desired,
@@ -891,7 +891,7 @@ priv fn tok_create_token_inner(
     out: u64, access: u32, attributes: u64, token_type: u32,
     auth: u64, exp: u64, user: u64, groups: u64, privs: u64,
     owner: u64, primary_group: u64, default_acl: u64, source: u64,
-) needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if !checked_wr_u64(out, 0u64) { fail .Code(STATUS_ACCESS_VIOLATION) }
     if token_type != 1u32 && token_type != 2u32 { fail .Code(STATUS_INVALID_PARAMETER) }
     tok_check_access(access)?
@@ -918,7 +918,7 @@ pub fn nt_create_token(
     out: u64, access: u32, attributes: u64, token_type: u32,
     auth: u64, exp: u64, user: u64, groups: u64, privs: u64,
     owner: u64, primary_group: u64, default_acl: u64, source: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     let saved = get_last_error()
     let res = match try tok_create_token_inner(
         out, access, attributes, token_type, auth, exp, user, groups, privs,
@@ -933,7 +933,7 @@ pub fn nt_create_token(
 
 priv fn tok_app_sid(
     sid: u64, package: bool,
-) needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if sid == 0u64 { fail .Code(STATUS_ACCESS_VIOLATION) }
     let hdr = checked_read(sid, 8u64)?
     let count = hdr[1u64]
@@ -958,7 +958,7 @@ priv fn tok_app_sid(
 priv fn tok_create_low_box_inner(
     out: u64, token: u64, access: u32, attributes: u64, package: u64,
     cap_count: u32, caps: u64, handle_count: u32, handles: u64,
-) needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if out == 0u64 || !guest_writable(out, 8u64) { fail .Code(STATUS_ACCESS_VIOLATION) }
     tok_typed(token, "Token")?
     tok_check_access(access)?
@@ -984,7 +984,7 @@ priv fn tok_create_low_box_inner(
 pub fn nt_create_low_box_token(
     out: u64, token: u64, access: u32, attributes: u64, package: u64,
     cap_count: u32, caps: u64, handle_count: u32, handles: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     let saved = get_last_error()
     let res = match try tok_create_low_box_inner(
         out, token, access, attributes, package, cap_count, caps, handle_count, handles,
@@ -998,7 +998,7 @@ pub fn nt_create_low_box_token(
 
 priv fn tok_sd_has_owner_and_group(
     sd_va: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     if sd_va == 0u64 || !guest_readable(sd_va, 20u64) { return false }
     let hdr = guest_read_vec(sd_va, 20u64)
     if hdr[0u64] != 1u8 { return false }
@@ -1016,7 +1016,7 @@ priv fn tok_access_check_and_audit_alarm_inner(
     mut st: NtdllDState,
     subsystem: u64, kind: u64, name: u64, descriptor: u64,
     desired: u32, mapping: u64, granted: u64, decision: u64, on_close: u64,
-) needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if granted == 0u64 || decision == 0u64 || on_close == 0u64
         || !guest_writable(granted, 4u64)
         || !guest_writable(decision, 4u64)
@@ -1047,7 +1047,7 @@ priv fn tok_access_check_and_audit_alarm_inner(
             let is_anon = false
             if sc != 0u64 {
                 if NtdllDHost.token_get_info(handle, 9u32, sc, 4u32, sc + 4u64) == 0u32 {
-                    is_anon = port_guest_mem.GuestMemSys.rd_u32(sc) == 0u32
+                    is_anon = (win32_rt_base.rd_u32_io(sc) ?? 0u32) == 0u32
                 }
                 let _ = st.try_free_alloc(sc)
             }
@@ -1065,7 +1065,7 @@ pub fn nt_access_check_and_audit_alarm(
     mut st: NtdllDState,
     subsystem: u64, _id: u64, kind: u64, name: u64, descriptor: u64,
     desired: u32, mapping: u64, _creation: u8, granted: u64, decision: u64, on_close: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     let saved = get_last_error()
     let res = match try tok_access_check_and_audit_alarm_inner(
         mut st, subsystem, kind, name, descriptor, desired, mapping, granted, decision, on_close,
@@ -1079,7 +1079,7 @@ pub fn nt_access_check_and_audit_alarm(
 
 priv fn tok_close_object_audit_alarm_inner(
     subsystem: u64,
-) needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     let _ = read_unicode_counted(subsystem, false)?
     if !tok_holds_privilege(PROCESS_TOKEN_HANDLE, 21u32)? {
         fail .Code(STATUS_PRIVILEGE_NOT_HELD)
@@ -1089,7 +1089,7 @@ priv fn tok_close_object_audit_alarm_inner(
 
 pub fn nt_close_object_audit_alarm(
     subsystem: u64, _id: u64, _on_close: u8,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     let saved = get_last_error()
     let res = match try tok_close_object_audit_alarm_inner(subsystem) {
         .Ok(_) => STATUS_SUCCESS

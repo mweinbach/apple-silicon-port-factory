@@ -38,7 +38,7 @@ priv fn check_data_protection(protect: u32) -> i32 {
 
 priv fn sec_optional_size(
     field: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if field == 0u64 { return 0u64 }
     let .Some(raw) = checked_rd_u64(field) else { fail .Code(STATUS_ACCESS_VIOLATION) }
     let v = raw.cast_signed()
@@ -56,7 +56,7 @@ pub fn nt_create_section_ex(
     file_handle: u64,
     parameters: u64,
     count: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     if !guest_writable(out, 8u64) { return STATUS_ACCESS_VIOLATION }
     let ps = check_creation_params(parameters, count)
     if ps != STATUS_SUCCESS { return ps }
@@ -147,7 +147,7 @@ pub fn nt_map_view_of_section_ex(
     protect: u32,
     parameters: u64,
     count: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     let ps = NtdllDHost.vm_check_process_handle(process)
     if ps != STATUS_SUCCESS { return ps }
     let ds = check_data_protection(protect)
@@ -162,8 +162,8 @@ pub fn nt_map_view_of_section_ex(
     if !guest_readable(address, 8u64) || !guest_readable(view_size, 8u64) {
         return STATUS_ACCESS_VIOLATION
     }
-    let req_addr = port_guest_mem.GuestMemSys.rd_u64(address)
-    let req_size = port_guest_mem.GuestMemSys.rd_u64(view_size)
+    let req_addr = (win32_rt_base.rd_u64_io(address) ?? 0u64)
+    let req_size = (win32_rt_base.rd_u64_io(view_size) ?? 0u64)
     if !guest_writable(address, 8u64) || !guest_writable(view_size, 8u64) {
         return STATUS_ACCESS_VIOLATION
     }

@@ -21,7 +21,7 @@ pub struct SyncAttributes {
 priv fn sync_read(
     addr: u64,
     len: u64,
-) -> Vec<u8> needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if !guest_readable(addr, len) {
         fail .Code(STATUS_ACCESS_VIOLATION)
     }
@@ -57,7 +57,7 @@ priv fn strip_base_named_prefix(full: str, ci: bool) -> Option<str> {
 pub fn parse_sync_object_attributes(
     attr: u64,
     create: bool,
-) -> SyncAttributes needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> SyncAttributes needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     if attr == 0u64 {
         return SyncAttributes { flags: 0u32, has_name: false, name: "" }
     }
@@ -122,7 +122,7 @@ pub fn parse_sync_object_attributes(
 /// Parse bounded `OBJECT_ATTRIBUTES` for data sections (exact spelling only).
 pub fn parse_section_attributes(
     attr: u64,
-) -> SyncAttributes needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+) -> SyncAttributes needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } fails { NtErr } {
     let parsed = parse_sync_object_attributes(attr, true)?
     if parsed.has_name && (parsed.flags & OBJ_CASE_INSENSITIVE) != 0u32 {
         fail .Code(STATUS_NOT_SUPPORTED)
@@ -137,7 +137,7 @@ priv fn sync_query_basic(
     out: u64,
     len: u32,
     returned: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     if class != 0u32 { return STATUS_INVALID_INFO_CLASS }
     if len != 8u32 { return STATUS_INFO_LENGTH_MISMATCH }
     if out == 0u64 || !guest_writable(out, 8u64)
@@ -151,14 +151,14 @@ priv fn sync_query_basic(
     match NtdllDHost.handle_query_sync(handle, kind) {
         .Err(code) => code
         .Pair { first, second, width } => {
-            port_guest_mem.GuestMemSys.wr_u32(out, first.cast_unsigned())
+            let _ = win32_rt_base.wr_u32_io(out, first.cast_unsigned())
             if width == 2u32 {
-                port_guest_mem.GuestMemSys.wr_u16(out + 4u64, u32_low_u16(second.cast_unsigned()))
+                let _ = win32_rt_base.wr_u16_io(out + 4u64, u32_low_u16(second.cast_unsigned()))
             } else {
-                port_guest_mem.GuestMemSys.wr_u32(out + 4u64, second.cast_unsigned())
+                let _ = win32_rt_base.wr_u32_io(out + 4u64, second.cast_unsigned())
             }
             if returned != 0u64 {
-                port_guest_mem.GuestMemSys.wr_u32(returned, 8u32)
+                let _ = win32_rt_base.wr_u32_io(returned, 8u32)
             }
             STATUS_SUCCESS
         }
@@ -172,7 +172,7 @@ pub fn nt_query_event(
     info: u64,
     len: u32,
     returned: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     sync_query_basic(handle, SYNC_KIND_EVENT, class, info, len, returned)
 }
 
@@ -182,7 +182,7 @@ pub fn nt_query_semaphore(
     info: u64,
     len: u32,
     returned: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     sync_query_basic(handle, SYNC_KIND_SEMAPHORE, class, info, len, returned)
 }
 
@@ -192,7 +192,7 @@ pub fn nt_query_mutant(
     info: u64,
     len: u32,
     returned: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     sync_query_basic(handle, SYNC_KIND_MUTANT, class, info, len, returned)
 }
 
@@ -209,11 +209,11 @@ priv fn sync_open(
     output: u64,
     access: u32,
     attrs_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     if output == 0u64 || !guest_writable(output, 8u64) {
         return STATUS_ACCESS_VIOLATION
     }
-    port_guest_mem.GuestMemSys.wr_u64(output, 0u64)
+    let _ = win32_rt_base.wr_u64_io(output, 0u64)
     if !sync_kind_accepts(kind, access) {
         return STATUS_NOT_SUPPORTED
     }
@@ -230,7 +230,7 @@ priv fn sync_open(
     match NtdllDHost.handle_open_sync(kind, access, attrs.name, attrs.flags) {
         .Err(code) => code
         .Ok { handle, status } => {
-            port_guest_mem.GuestMemSys.wr_u64(output, handle)
+            let _ = win32_rt_base.wr_u64_io(output, handle)
             status
         }
     }
@@ -240,7 +240,7 @@ pub fn nt_open_event(
     handle: u64,
     access: u32,
     attrs: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     sync_open(SYNC_KIND_EVENT, handle, access, attrs)
 }
 
@@ -248,7 +248,7 @@ pub fn nt_open_mutant(
     handle: u64,
     access: u32,
     attrs: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     sync_open(SYNC_KIND_MUTANT, handle, access, attrs)
 }
 
@@ -256,7 +256,7 @@ pub fn nt_open_semaphore(
     handle: u64,
     access: u32,
     attrs: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     sync_open(SYNC_KIND_SEMAPHORE, handle, access, attrs)
 }
 
@@ -264,7 +264,7 @@ pub fn nt_open_timer(
     handle: u64,
     access: u32,
     attrs: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     sync_open(SYNC_KIND_TIMER, handle, access, attrs)
 }
 
@@ -274,7 +274,7 @@ pub fn nt_query_timer(
     info: u64,
     len: u32,
     returned: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     if class != 0u32 { return STATUS_INVALID_INFO_CLASS }
     if len < 16u32 { return STATUS_INFO_LENGTH_MISMATCH }
     if info == 0u64 || !guest_writable(info, 16u64)
@@ -288,10 +288,10 @@ pub fn nt_query_timer(
     match NtdllDHost.handle_query_sync(handle, SYNC_KIND_TIMER) {
         .Err(code) => code
         .Timer { remaining, signaled } => {
-            port_guest_mem.GuestMemSys.wr_u64(info, remaining.cast_unsigned())
-            port_guest_mem.GuestMemSys.wr_u8(info + 8u64, if signaled { 1u8 } else { 0u8 })
+            let _ = win32_rt_base.wr_u64_io(info, remaining.cast_unsigned())
+            let _ = win32_rt_base.wr_u8_io(info + 8u64, if signaled { 1u8 } else { 0u8 })
             if returned != 0u64 {
-                port_guest_mem.GuestMemSys.wr_u32(returned, 16u32)
+                let _ = win32_rt_base.wr_u32_io(returned, 16u32)
             }
             STATUS_SUCCESS
         }
@@ -305,13 +305,13 @@ pub fn nt_query_io_completion(
     info: u64,
     len: u32,
     returned: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     if class != 0u32 || info == 0u64 {
         return STATUS_INVALID_PARAMETER
     }
     if returned != 0u64 {
         if !guest_writable(returned, 4u64) { return STATUS_ACCESS_VIOLATION }
-        port_guest_mem.GuestMemSys.wr_u32(returned, 4u32)
+        let _ = win32_rt_base.wr_u32_io(returned, 4u32)
     }
     if len != 4u32 { return STATUS_INFO_LENGTH_MISMATCH }
     if !guest_writable(info, 4u64) { return STATUS_ACCESS_VIOLATION }
@@ -321,7 +321,7 @@ pub fn nt_query_io_completion(
     match NtdllDHost.handle_query_io_completion_depth(handle) {
         .Err(code) => code
         .Ok(depth) => {
-            port_guest_mem.GuestMemSys.wr_u32(info, depth)
+            let _ = win32_rt_base.wr_u32_io(info, depth)
             STATUS_SUCCESS
         }
     }
@@ -339,7 +339,7 @@ pub fn nt_set_information_object(
     class: u32,
     info: u64,
     len: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost, win32_rt_base.GuestIo } {
     if class != 4u32 { return STATUS_INVALID_INFO_CLASS }
     if len != 2u32 { return STATUS_INVALID_BUFFER_SIZE }
     let bytes = match try sync_read(info, 2u64) {
