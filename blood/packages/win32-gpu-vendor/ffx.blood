@@ -100,6 +100,29 @@ priv struct FfxContextBody {
     saw_dynamic_res: bool = false
 }
 
+/// Full cached-scaler key for an FFX upscale context (56 bytes <= 64 B).
+/// `spatial_width`/`spatial_height` track the active spatial scaler extent when
+/// temporal upscaling is inactive so DRS temporal scalers do not recreate on
+/// per-frame render-size changes while spatial scalers stay matched to input size.
+@derive(Copy, Default, Eq)
+priv struct FfxScalerKey {
+    input_width: u32 = 0
+    input_height: u32 = 0
+    output_width: u32 = 0
+    output_height: u32 = 0
+    color_format: u32 = 0
+    depth_format: u32 = 0
+    motion_format: u32 = 0
+    output_format: u32 = 0
+    flags: u32 = 0
+    min_input_width: u32 = 0
+    min_input_height: u32 = 0
+    spatial_width: u32 = 0
+    spatial_height: u32 = 0
+    want_temporal: bool = false
+    valid: bool = false
+}
+
 /// Walk an `ffxApiHeader.pNext` chain (bounded, cycle-safe) and return the
 /// first descriptor belonging to an effect (`(type & FFX_API_EFFECT_MASK) != 0`),
 /// falling back to the head descriptor when only core/backend headers appear.
@@ -164,6 +187,7 @@ pub fn ffx_quality_mode_ratio(mode: u32) -> f32 {
 
 priv fn ffx_ensure_backend_scaler(
     mut ctx: FfxContextBody,
+    mut cur_key: FfxScalerKey,
     want_temporal: bool,
     render_w: u32,
     render_h: u32,
@@ -174,19 +198,31 @@ priv fn ffx_ensure_backend_scaler(
     depth_va: u64,
     motion_va: u64,
     output_va: u64,
-) -> bool needs { UpscalerBackendHook } {
-    let eff_temporal = want_temporal && !ctx.temporal_failed
-    if ctx.backend_handle != 0u64 && ctx.backend_temporal == eff_temporal {
-        return true
+) -> (bool, bool) needs { UpscalerBackendHook } {
+    let out_w = if upscale_w != 0u32 { upscale_w } else { ctx.max_upscale_w }
+    let out_h = if upscale_h != 0u32 { upscale_h } else { ctx.max_upscale_h }
+    let in_w = if want_temporal {
+        if ctx.max_render_w >= render_w && ctx.max_render_w != 0u32 { ctx.max_render_w } else { render_w }
+    } else if render_w != 0u32 {
+        render_w
+    } else {
+        ctx.max_render_w
     }
-    if ctx.backend_handle != 0u64 {
-        UpscalerBackendHook.destroy(ctx.backend_handle)
-        ctx.backend_handle = 0u64
+    let in_h = if want_temporal {
+        if ctx.max_render_h >= render_h && ctx.max_render_h != 0u32 { ctx.max_render_h } else { render_h }
+    } else if render_h != 0u32 {
+        render_h
+    } else {
+        ctx.max_render_h
     }
-    let in_w = if ctx.max_render_w != 0u32 { ctx.max_render_w } else { render_w }
-    let in_h = if ctx.max_render_h != 0u32 { ctx.max_render_h } else { render_h }
-    let out_w = if ctx.max_upscale_w != 0u32 { ctx.max_upscale_w } else { upscale_w }
-    let out_h = if ctx.max_upscale_h != 0u32 { ctx.max_upscale_h } else { upscale_h }
+    if want_temporal && out_w != 0u32 && in_w > out_w && render_w <= out_w {
+        in_w = out_w
+    }
+    if want_temporal && out_h != 0u32 && in_h > out_h && render_h <= out_h {
+        in_h = out_h
+    }
+    let sp_w = if render_w != 0u32 { render_w } else { in_w }
+    let sp_h = if render_h != 0u32 { render_h } else { in_h }
     let uflags = 0u32
     if (ctx.upscale_flags & FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE) != 0u32 { uflags = uflags | UPSCALER_FLAG_HDR }
     if (ctx.upscale_flags & FFX_UPSCALE_ENABLE_AUTO_EXPOSURE) != 0u32 { uflags = uflags | UPSCALER_FLAG_AUTO_EXPOSURE }
@@ -199,10 +235,12 @@ priv fn ffx_ensure_backend_scaler(
         uflags = uflags | UPSCALER_FLAG_JITTERED_MV
     }
     let color_fmt = UpscalerBackendHook.resource_dxgi_format(color_va)
-    let depth_fmt = if eff_temporal { UpscalerBackendHook.resource_dxgi_format(depth_va) } else { 0u32 }
-    let motion_fmt = if eff_temporal { UpscalerBackendHook.resource_dxgi_format(motion_va) } else { 0u32 }
+    let depth_fmt = if want_temporal { UpscalerBackendHook.resource_dxgi_format(depth_va) } else { 0u32 }
+    let motion_fmt = if want_temporal { UpscalerBackendHook.resource_dxgi_format(motion_va) } else { 0u32 }
     let out_fmt = UpscalerBackendHook.resource_dxgi_format(output_va)
-    let desc = UpscalerCreateDesc {
+    let min_in_w = if dynamic_res && in_w >= 3u32 { (in_w - 1u32) / 3u32 + 1u32 } else { in_w }
+    let min_in_h = if dynamic_res && in_h >= 3u32 { (in_h - 1u32) / 3u32 + 1u32 } else { in_h }
+    let base_key = FfxScalerKey {
         input_width: in_w
         input_height: in_h
         output_width: out_w
@@ -212,9 +250,44 @@ priv fn ffx_ensure_backend_scaler(
         motion_format: motion_fmt
         output_format: out_fmt
         flags: uflags
-        min_input_width: if dynamic_res && in_w >= 3u32 { in_w / 3u32 } else { in_w }
-        min_input_height: if dynamic_res && in_h >= 3u32 { in_h / 3u32 } else { in_h }
+        min_input_width: min_in_w
+        min_input_height: min_in_h
+        spatial_width: 0u32
+        spatial_height: 0u32
+        want_temporal
+        valid: true
+    }
+    let prev_base = FfxScalerKey { spatial_width: 0u32, spatial_height: 0u32, ..cur_key }
+    let base_matches = cur_key.valid && prev_base == base_key
+    let spatial_matches = ctx.backend_temporal || (cur_key.spatial_width == sp_w && cur_key.spatial_height == sp_h)
+    if ctx.backend_handle != 0u64 && base_matches && spatial_matches {
+        return (true, false)
+    }
+    if !base_matches {
+        ctx.temporal_failed = false
+    }
+    let eff_temporal = want_temporal && !ctx.temporal_failed
+    let old_handle = ctx.backend_handle
+    let desc = UpscalerCreateDesc {
+        input_width: in_w
+        input_height: in_h
+        output_width: out_w
+        output_height: out_h
+        color_format: color_fmt
+        depth_format: if eff_temporal { depth_fmt } else { 0u32 }
+        motion_format: if eff_temporal { motion_fmt } else { 0u32 }
+        output_format: out_fmt
+        flags: uflags
+        min_input_width: min_in_w
+        min_input_height: min_in_h
         ..UpscalerCreateDesc.default()
+    }
+    let spatial_desc = UpscalerCreateDesc {
+        input_width: sp_w
+        input_height: sp_h
+        depth_format: 0u32
+        motion_format: 0u32
+        ..desc
     }
     let used_temporal = false
     let created: Result<u64, i32> = if eff_temporal && UpscalerBackendHook.is_available(.Temporal) {
@@ -226,24 +299,38 @@ priv fn ffx_ensure_backend_scaler(
             .Err(e) => {
                 ctx.temporal_failed = true
                 if UpscalerBackendHook.is_available(.Spatial) {
-                    UpscalerBackendHook.create_spatial(desc)
+                    UpscalerBackendHook.create_spatial(spatial_desc)
                 } else {
                     .Err(e)
                 }
             }
         }
     } else if UpscalerBackendHook.is_available(.Spatial) {
-        UpscalerBackendHook.create_spatial(desc)
+        UpscalerBackendHook.create_spatial(spatial_desc)
     } else {
         .Err(E_NOTIMPL)
+    }
+    if old_handle != 0u64 {
+        // The backend hook retires displaced scalers until in-flight GPU work drains.
+        UpscalerBackendHook.destroy(old_handle)
     }
     match created {
         .Ok(h) => {
             ctx.backend_handle = h
             ctx.backend_temporal = used_temporal
-            true
+            cur_key = FfxScalerKey {
+                spatial_width: if used_temporal { 0u32 } else { sp_w }
+                spatial_height: if used_temporal { 0u32 } else { sp_h }
+                ..base_key
+            }
+            (true, true)
         }
-        .Err(_) => false
+        .Err(_) => {
+            ctx.backend_handle = 0u64
+            ctx.backend_temporal = false
+            cur_key = FfxScalerKey.default()
+            (false, false)
+        }
     }
 }
 
@@ -269,6 +356,7 @@ priv fn ffx_alloc_context(
             (idx, 1u32)
         }
     }
+    let _ = state.ffx_scaler_keys.remove(slot.to_u64())
     let handle = make_ffx_handle(slot, gen)
     if !guest_wr_u64(ctx_out_va, handle) {
         state.ffx_contexts[slot.to_u64()].alive = false
@@ -466,6 +554,7 @@ pub fn ffx_destroy_context_with_hook(
     ctx.backend_handle = 0u64
     ctx.swapchain_va = 0u64
     state.ffx_contexts[idx] = ctx
+    let _ = state.ffx_scaler_keys.remove(idx)
     state.free_ffx_contexts.push(idx.to_u32())
     let _ = guest_wr_u64(ctx_ptr_va, 0u64)
     if bh != 0u64 {
@@ -754,10 +843,17 @@ pub fn ffx_dispatch(
                 ctx.saw_dynamic_res = true
             }
             let want_temporal = UpscalerBackendHook.is_available(.Temporal) && depth_in != 0u64 && motion_in != 0u64
-            if !ffx_ensure_backend_scaler(
-                mut ctx, want_temporal, rw, rh, uw, uh, ctx.saw_dynamic_res,
+            let cur_key = state.ffx_scaler_keys.lookup(idx) ?? FfxScalerKey.default()
+            let (ready, recreated) = ffx_ensure_backend_scaler(
+                mut ctx, mut cur_key, want_temporal, rw, rh, uw, uh, ctx.saw_dynamic_res,
                 color_in, depth_in, motion_in, color_out,
-            ) {
+            )
+            if cur_key.valid {
+                state.ffx_scaler_keys.insert(idx, cur_key)
+            } else {
+                let _ = state.ffx_scaler_keys.remove(idx)
+            }
+            if !ready {
                 state.ffx_contexts[idx] = ctx
                 return FFX_API_RETURN_NO_PROVIDER
             }
@@ -766,7 +862,7 @@ pub fn ffx_dispatch(
             let pre_bits = if std.f32.is_finite(pre_f) && pre_f > 0.0f32 { pre_exp_raw } else { 0x3F80_0000u32 }
             let mvx_bits = if std.f32.is_finite(std.f32.from_bits(mvx_raw)) { mvx_raw } else { 0x3F80_0000u32 }
             let mvy_bits = if std.f32.is_finite(std.f32.from_bits(mvy_raw)) { mvy_raw } else { 0x3F80_0000u32 }
-            let reset = desc_reset || ctx.first_dispatch
+            let reset = desc_reset || ctx.first_dispatch || recreated
             ctx.first_dispatch = false
             let eval = UpscalerEvalDesc {
                 context_id: handle

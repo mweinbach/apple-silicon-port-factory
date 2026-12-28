@@ -644,10 +644,118 @@ priv fn ds_test_wait_event_worker(
     }
 }
 
-/// Encode a temporal MetalFX scaler, falling back once to a spatial scaler when
-/// the guest supplies undersized/dummy auxiliary textures (e.g. `4x4` motion vectors
-/// on transition frames) so MetalFX validation never aborts and output stays valid.
+priv fn plan_spatial_fallback(
+    dev: d3d12_resources.D3d12Device,
+    c_rid: d3d12_resources.ResourceId,
+    o_rid: d3d12_resources.ResourceId,
+    req_cw: u32,
+    req_ch: u32,
+    color_mode: d3d12_resources.ColorProcessingMode,
+) -> Option<(d3d12_resources.SpatialScalerDesc, u32, u32)> needs { port_metal4.Metal4Ffi } {
+    let .Ok(c_res) = try dev.get_resource(c_rid) else { return .None }
+    let .Some(c_tex) = c_res.mtl_texture() else { return .None }
+    let .Ok(o_res) = try dev.get_resource(o_rid) else { return .None }
+    let .Some(o_tex) = o_res.mtl_texture() else { return .None }
+    let .Ok(ci) = try c_tex.info() else { return .None }
+    let .Ok(oi) = try o_tex.info() else { return .None }
+    if ci.width == 0u32 || ci.height == 0u32 || oi.width == 0u32 || oi.height == 0u32 {
+        return .None
+    }
+    if ci.pixel_format == port_metal4.PIXEL_FORMAT_INVALID
+        || oi.pixel_format == port_metal4.PIXEL_FORMAT_INVALID
+    {
+        return .None
+    }
+    let cw = if req_cw > 0u32 && req_cw < ci.width { req_cw } else { ci.width }
+    let ch = if req_ch > 0u32 && req_ch < ci.height { req_ch } else { ci.height }
+    if cw == 0u32 || ch == 0u32 {
+        return .None
+    }
+    let (in_w, in_h) = if ci.width <= oi.width && ci.height <= oi.height {
+        (ci.width, ci.height)
+    } else if cw <= oi.width && ch <= oi.height {
+        (cw, ch)
+    } else {
+        return .None
+    }
+    let sd = d3d12_resources.SpatialScalerDesc {
+        input_width: in_w
+        input_height: in_h
+        output_width: oi.width
+        output_height: oi.height
+        color_format: ci.pixel_format
+        output_format: oi.pixel_format
+        color_mode
+    }
+    .Some((sd, cw, ch))
+}
+
+/// Validate extents/formats and encode a spatial MetalFX scaler via
+/// `begin_ext_command_buffer` / `finish_ext_command_buffer` (mirroring
+/// `MetalFxScaler.encode_temporal`) so an internal upscaler mismatch never
+/// poisons the guest D3D12 command list's `recorded_error`.
+priv fn encode_spatial_scaler_checked(
+    mut cmd: d3d12_cmdlist.CmdRuntime,
+    mut dev: d3d12_resources.D3d12Device,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    sc: d3d12_extras.MetalFxScaler,
+    c_rid: d3d12_resources.ResourceId,
+    o_rid: d3d12_resources.ResourceId,
+    req_cw: u32,
+    req_ch: u32,
+) -> i32 needs { port_metal4.Metal4Ffi } {
+    let .Spatial(sid) = sc else { return win32_abi_core.E_INVALIDARG }
+    let .Ok(info) = try cmd.cmdlist_info(cmd_id) else { return win32_abi_core.E_INVALIDARG }
+    if info.status != .Open || info.list_type == .Copy {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let .Ok((sd, closed, mtl_h)) = try {
+        let s = dev.get_scaler(sid)?
+        (s.desc(), s.is_closed(), s.mtl_scaler().handle())
+    } else {
+        return win32_abi_core.E_INVALIDARG
+    }
+    if closed || mtl_h.is_null() {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let .Ok(c_res) = try dev.get_resource(c_rid) else { return win32_abi_core.E_INVALIDARG }
+    let .Some(c_tex) = c_res.mtl_texture() else { return win32_abi_core.E_INVALIDARG }
+    let .Ok(o_res) = try dev.get_resource(o_rid) else { return win32_abi_core.E_INVALIDARG }
+    let .Some(o_tex) = o_res.mtl_texture() else { return win32_abi_core.E_INVALIDARG }
+    let .Ok(ci) = try c_tex.info() else { return win32_abi_core.E_FAIL }
+    let .Ok(oi) = try o_tex.info() else { return win32_abi_core.E_FAIL }
+    if ci.pixel_format != sd.color_format || ci.width < sd.input_width || ci.height < sd.input_height {
+        return win32_abi_core.E_INVALIDARG
+    }
+    if oi.pixel_format != sd.output_format || oi.width < sd.output_width || oi.height < sd.output_height {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let max_cw = if ci.width < sd.input_width { ci.width } else { sd.input_width }
+    let max_ch = if ci.height < sd.input_height { ci.height } else { sd.input_height }
+    let cw = if req_cw > 0u32 && req_cw < max_cw { req_cw } else { max_cw }
+    let ch = if req_ch > 0u32 && req_ch < max_ch { req_ch } else { max_ch }
+    if cw == 0u32 || ch == 0u32 {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let .Ok(cb) = try cmd.begin_ext_command_buffer(dev, cmd_id) else {
+        return win32_abi_core.E_FAIL
+    }
+    match (try dev.encode_spatial_scaler(sid, cb, c_rid, o_rid, cw, ch, port_metal4.Fence.null())) {
+        .Ok(_) => match (try cmd.finish_ext_command_buffer(cmd_id, [mtl_h])) {
+            .Ok(_) => win32_abi_core.S_OK
+            .Err(_) => win32_abi_core.E_FAIL
+        }
+        .Err(_) => win32_abi_core.E_FAIL
+    }
+}
+
+/// Encode a temporal MetalFX scaler, falling back to a spatial scaler keyed on
+/// actual `color` and `output` texture formats and extents when the guest
+/// supplies undersized/dummy auxiliary textures (e.g. on transition frames) so
+/// MetalFX validation never aborts and the command list stays unpoisoned.
 priv fn eval_temporal_or_spatial_fb(
+    ext: ExtHandle,
+    handle: u64,
     sc: d3d12_extras.MetalFxScaler,
     mut cmd: d3d12_cmdlist.CmdRuntime,
     mut dev: d3d12_resources.D3d12Device,
@@ -656,9 +764,8 @@ priv fn eval_temporal_or_spatial_fb(
     enc: port_metal4.TemporalScalerEncode,
     c_rid_opt: Option<d3d12_resources.ResourceId>,
     o_rid_opt: Option<d3d12_resources.ResourceId>,
-    fb_opt: Option<d3d12_extras.MetalFxScaler>,
     sdesc_opt: Option<d3d12_resources.SpatialScalerDesc>,
-) -> (i32, Option<d3d12_extras.MetalFxScaler>) needs { port_metal4.Metal4Ffi } {
+) -> (i32, Option<(d3d12_resources.SpatialScalerDesc, d3d12_extras.MetalFxScaler)>) needs { port_metal4.Metal4Ffi } {
     match (try sc.encode_temporal(mut cmd, dev, cmd_id, enc)) {
         .Ok(_) => return (win32_abi_core.S_OK, .None)
         .Err(.OutOfBounds { .. }) => {}
@@ -666,44 +773,52 @@ priv fn eval_temporal_or_spatial_fb(
     }
     let .Some(c_rid) = c_rid_opt else { return (win32_abi_core.E_INVALIDARG, .None) }
     let .Some(o_rid) = o_rid_opt else { return (win32_abi_core.E_INVALIDARG, .None) }
-    if fb_opt is .Some(fb) {
-        let hr = match (try fb.encode_spatial(mut cmd, mut dev, cmd_id, c_rid, o_rid, port_metal4.Fence.null())) {
-            .Ok(_) => win32_abi_core.S_OK
-            .Err(_) => win32_abi_core.E_FAIL
-        }
-        return (hr, .None)
+    let color_mode = match sdesc_opt {
+        .Some(sd) => sd.color_mode
+        .None => d3d12_resources.ColorProcessingMode.Perceptual
     }
-    let .Some(sd) = sdesc_opt else { return (win32_abi_core.E_INVALIDARG, .None) }
-    let .Ok(nfb) = (try d3d12_extras.create_metalfx_scaler(mut dev, compiler, .Spatial(sd))) else {
+    let .Some((want_sd, cw, ch)) = plan_spatial_fallback(
+        dev, c_rid, o_rid, enc.content_width, enc.content_height, color_mode,
+    ) else {
         return (win32_abi_core.E_FAIL, .None)
     }
-    match (try nfb.encode_spatial(mut cmd, mut dev, cmd_id, c_rid, o_rid, port_metal4.Fence.null())) {
-        .Ok(_) => (win32_abi_core.S_OK, .Some(nfb))
-        .Err(_) => {
-            let f = nfb
-            f.destroy(mut dev)
-            (win32_abi_core.E_FAIL, .None)
-        }
+    let fb_key = SpatialFbKey { handle, desc: want_sd }
+    let cached_fb = with_upscalers_ext(ext) { mut tbl => tbl.spatial_fb.lookup(fb_key) }
+    if cached_fb is .Some(fb) {
+        return (encode_spatial_scaler_checked(mut cmd, mut dev, cmd_id, fb, c_rid, o_rid, cw, ch), .None)
+    }
+    let .Ok(nfb) = (try d3d12_extras.create_metalfx_scaler(mut dev, compiler, .Spatial(want_sd))) else {
+        return (win32_abi_core.E_FAIL, .None)
+    }
+    let hr = encode_spatial_scaler_checked(mut cmd, mut dev, cmd_id, nfb, c_rid, o_rid, cw, ch)
+    if hr >= 0i32 {
+        (win32_abi_core.S_OK, .Some((want_sd, nfb)))
+    } else {
+        let f = nfb
+        f.destroy(mut dev)
+        (hr, .None)
     }
 }
 
 priv fn store_temporal_spatial_fb(
     ext: ExtHandle,
     handle: u64,
+    sd: d3d12_resources.SpatialScalerDesc,
     nfb: d3d12_extras.MetalFxScaler,
-) needs { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi } {
-    let kept = with_upscalers_ext(ext) { mut tbl =>
-        if tbl.scalers.contains(handle) && !tbl.spatial_fb.contains(handle) {
-            tbl.spatial_fb.insert(handle, nfb)
+) {
+    let key = SpatialFbKey { handle, desc: sd }
+    let retired = with_upscalers_ext(ext) { mut tbl =>
+        if tbl.scalers.contains(handle) && !tbl.spatial_fb.contains(key) && tbl.spatial_fb.len() < SPATIAL_FB_CACHE_CAP {
+            tbl.spatial_fb.insert(key, nfb)
+            false
+        } else {
+            // Already encoded onto the command buffer; retire rather than destroy synchronously.
+            tbl.retired_scalers.push(nfb)
             true
-        } else { false }
-    }
-    if !kept {
-        if (try d3d12_resources.D3d12Device.open_shared()) is .Ok(dev) {
-            let f = nfb
-            f.destroy(mut dev)
-            dev.destroy()
         }
+    }
+    if retired {
+        mark_ext_dlss_cubin_retired(ext)
     }
 }
 
@@ -1849,3 +1964,4 @@ test "w27_runner_frame_interp_lifecycle_and_dispatch" {
         }
     }
 }
+

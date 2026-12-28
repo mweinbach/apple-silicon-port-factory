@@ -36,6 +36,14 @@ priv struct TemporalDenoisedMeta {
     ever_encoded: bool
 }
 
+@derive(Copy, Eq, Hash)
+priv struct SpatialFbKey {
+    handle: u64
+    desc: d3d12_resources.SpatialScalerDesc
+}
+
+priv const SPATIAL_FB_CACHE_CAP: u64 = 64u64
+
 priv struct UpscalerTable {
     next_id: u64
     scalers: Map<u64, d3d12_extras.MetalFxScaler>
@@ -43,7 +51,7 @@ priv struct UpscalerTable {
     td_meta: Map<u64, TemporalDenoisedMeta>
     fi_meta: Map<u64, FrameInterpMeta>
     spatial_desc: Map<u64, d3d12_resources.SpatialScalerDesc>
-    spatial_fb: Map<u64, d3d12_extras.MetalFxScaler>
+    spatial_fb: Map<SpatialFbKey, d3d12_extras.MetalFxScaler>
     retired_scalers: Vec<d3d12_extras.MetalFxScaler>
 }
 
@@ -70,6 +78,25 @@ priv fn reclaim_retired_upscalers(
     }
 }
 
+priv fn remove_spatial_fbs_for_handle(
+    mut tbl: UpscalerTable,
+    handle: u64,
+) -> Vec<d3d12_extras.MetalFxScaler> {
+    let match_keys: Vec<SpatialFbKey> = []
+    for k in tbl.spatial_fb.keys_view() {
+        if k.handle == handle {
+            match_keys.push(k)
+        }
+    }
+    let out: Vec<d3d12_extras.MetalFxScaler> = []
+    for k in match_keys {
+        if tbl.spatial_fb.remove(k) is .Some(fb) {
+            out.push(fb)
+        }
+    }
+    out
+}
+
 priv fn destroy_upscaler_table(
     mut tbl: UpscalerTable,
     mut dev: d3d12_resources.D3d12Device,
@@ -83,10 +110,23 @@ priv fn destroy_upscaler_table(
         let _ = tbl.td_meta.remove(k)
         let _ = tbl.fi_meta.remove(k)
         let _ = tbl.spatial_desc.remove(k)
-        if tbl.spatial_fb.remove(k) is .Some(fb) { let f = fb; f.destroy(mut dev) }
+        for fb in remove_spatial_fbs_for_handle(mut tbl, k) {
+            let f = fb
+            f.destroy(mut dev)
+        }
         if tbl.scalers.remove(k) is .Some(sc) {
             let s = sc
             s.destroy(mut dev)
+        }
+    }
+    let stray_keys: Vec<SpatialFbKey> = []
+    for k in tbl.spatial_fb.keys_view() {
+        stray_keys.push(k)
+    }
+    for k in stray_keys {
+        if tbl.spatial_fb.remove(k) is .Some(fb) {
+            let f = fb
+            f.destroy(mut dev)
         }
     }
     reclaim_retired_upscalers(mut tbl, mut dev)
@@ -775,7 +815,21 @@ priv fn create_upscaler_with_desc(
     let created: Result<d3d12_extras.MetalFxScaler, i32> = match move desc_opt {
         .Some(md) => match win32_d3d12_com.with_backend_mut(mut st.backend, { mut be =>
             let tried_temporal = md is .Temporal(_)
-            match (try d3d12_extras.create_metalfx_scaler(mut be.dev, compiler, md)) {
+            let create_res = match md {
+                .Temporal(td) if td.dynamic_resolution => {
+                    let hw_max = (try d3d12_extras.temporal_scaler_max_scale(be.dev)).ok() ?? 0.0f32
+                    let clamped = if hw_max >= td.min_scale && td.max_scale > hw_max {
+                        d3d12_extras.TemporalScalerDesc { max_scale: hw_max, ..td }
+                    } else {
+                        td
+                    }
+                    try d3d12_extras.create_metalfx_scaler(
+                        mut be.dev, compiler, d3d12_extras.MetalFxScalerDesc.Temporal(clamped),
+                    )
+                }
+                _ => try d3d12_extras.create_metalfx_scaler(mut be.dev, compiler, md)
+            }
+            match create_res {
                 .Ok(sc) => Result.Ok(sc)
                 .Err(_) if allow_spatial_fallback && tried_temporal => {
                     let sdesc = build_spatial_scaler_desc(d, color_fmt, out_fmt)
@@ -838,13 +892,12 @@ priv fn evaluate_upscaler_handle(
     handle: u64,
     desc: win32_gpu_vendor.UpscalerEvalDesc,
 ) -> i32 needs { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, win32_bcrypt.BcryptAppleFfi, std.sys.Fs } {
-    let (sc_opt, tm_opt, td_opt, fm_opt, fb_opt, sdesc_opt) = with_upscalers_ext(ext) { mut tbl =>
+    let (sc_opt, tm_opt, td_opt, fm_opt, sdesc_opt) = with_upscalers_ext(ext) { mut tbl =>
         (
             tbl.scalers.lookup(handle),
             tbl.temporal_meta.lookup(handle),
             tbl.td_meta.lookup(handle),
             tbl.fi_meta.lookup(handle),
-            tbl.spatial_fb.lookup(handle),
             tbl.spatial_desc.lookup(handle),
         )
     }
@@ -880,7 +933,7 @@ priv fn evaluate_upscaler_handle(
     }
     let flags: u32 = (if desc.reset { port_metal4.FX_TEMPORAL_ENC_RESET } else { 0u32 })
         | (if desc.depth_reversed { port_metal4.FX_TEMPORAL_ENC_DEPTH_REVERSED } else { 0u32 })
-    let new_fb_opt: Option<d3d12_extras.MetalFxScaler> = .None
+    let new_fb_opt: Option<(d3d12_resources.SpatialScalerDesc, d3d12_extras.MetalFxScaler)> = .None
     let updated_tm_offsets: Option<bool> = .None
     let new_td_opt: Option<(d3d12_extras.MetalFxScaler, TemporalDenoisedMeta, bool)> = .None
     let mark_retired = false
@@ -895,10 +948,9 @@ priv fn evaluate_upscaler_handle(
                 return win32_abi_core.E_INVALIDARG
             }
             win32_d3d12_com.with_backend_mut(mut st.backend, { mut be =>
-                match (try sc.encode_spatial(mut be.cmd, mut be.dev, cmd_id, c_rid, o_rid, port_metal4.Fence.null())) {
-                    .Ok(_) => win32_abi_core.S_OK
-                    .Err(_) => win32_abi_core.E_FAIL
-                }
+                encode_spatial_scaler_checked(
+                    mut be.cmd, mut be.dev, cmd_id, sc, c_rid, o_rid, desc.render_width, desc.render_height,
+                )
             }) ?? win32_abi_core.E_FAIL
         }
         .Temporal(_) => {
@@ -1017,7 +1069,7 @@ priv fn evaluate_upscaler_handle(
                 enc.flags = flags
                 win32_d3d12_com.with_backend_mut(mut st.backend, { mut be =>
                     let (r_hr, created_fb) = eval_temporal_or_spatial_fb(
-                        sc, mut be.cmd, mut be.dev, be.psos.compiler(), cmd_id, enc, c_rid_opt, o_rid_opt, fb_opt, sdesc_opt,
+                        ext, handle, sc, mut be.cmd, mut be.dev, be.psos.compiler(), cmd_id, enc, c_rid_opt, o_rid_opt, sdesc_opt,
                     )
                     if created_fb is .Some(nfb) { new_fb_opt = .Some(nfb) }
                     r_hr
@@ -1138,7 +1190,7 @@ priv fn evaluate_upscaler_handle(
         }
     }
     put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
-    if new_fb_opt is .Some(nfb) { store_temporal_spatial_fb(ext, handle, nfb) }
+    if new_fb_opt is .Some((nfb_desc, nfb)) { store_temporal_spatial_fb(ext, handle, nfb_desc, nfb) }
     if updated_tm_offsets is .Some(nz) {
         with_upscalers_ext(ext) { mut tbl =>
             if tbl.temporal_meta.lookup(handle) is .Some(tm) {
@@ -1240,19 +1292,25 @@ priv layer RunnerUpscalerBackendHook(
     }
 
     fn destroy(handle: u64) {
-        let (sc_opt, fb_opt) = with_upscalers_ext(ext) { mut tbl =>
+        let retired_any = with_upscalers_ext(ext) { mut tbl =>
             let _ = tbl.temporal_meta.remove(handle)
             let _ = tbl.td_meta.remove(handle)
             let _ = tbl.fi_meta.remove(handle)
             let _ = tbl.spatial_desc.remove(handle)
-            (tbl.scalers.remove(handle), tbl.spatial_fb.remove(handle))
-        }
-        if sc_opt.is_some() || fb_opt.is_some() {
-            if (try d3d12_resources.D3d12Device.open_shared()) is .Ok(dev) {
-                if sc_opt is .Some(sc) { let s = sc; s.destroy(mut dev) }
-                if fb_opt is .Some(fb) { let f = fb; f.destroy(mut dev) }
-                dev.destroy()
+            let added = false
+            if tbl.scalers.remove(handle) is .Some(sc) {
+                tbl.retired_scalers.push(sc)
+                added = true
             }
+            for fb in remove_spatial_fbs_for_handle(mut tbl, handle) {
+                tbl.retired_scalers.push(fb)
+                added = true
+            }
+            added
+        }
+        if retired_any {
+            // Retire rather than destroy synchronously while command buffers may still be in flight.
+            mark_ext_dlss_cubin_retired(ext)
         }
     }
 

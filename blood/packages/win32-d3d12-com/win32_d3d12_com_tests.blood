@@ -1746,3 +1746,54 @@ test "set_cs_implicit_uav_barrier propagates pre and post create_device and rese
         assert !st.cs_implicit_uav_barrier
     }
 }
+
+test "cmdlist_close records backend error message when empty and preserves existing message" {
+    provide { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+        let st = D3d12ComState.new()?
+        defer st.destroy()
+        let (base, len) = alloc_scratch(8)?
+        defer free_scratch(base, len)
+        let rsp = base + 0x200
+        let dev = create_test_device(mut st, base, rsp)
+        let iid_al = base + 0x400
+        let out_al = base + 0x420
+        let iid_cl = base + 0x440
+        let out_cl = base + 0x460
+        assert iid_id3d12_command_allocator().write_guest(iid_al)
+        assert iid_id3d12_graphics_command_list().write_guest(iid_cl)
+
+        // 1. Empty last_error_msg is populated from CmdRuntime.close_command_list's error.
+        assert device_create_command_allocator(mut st, dev, 0u32, iid_al, out_al) == S_OK
+        let al1 = port_guest_mem.GuestMemSys.rd_u64(out_al)
+        assert device_create_command_list(mut st, dev, 0u32, 0u32, al1, 0u64, iid_cl, out_cl) == S_OK
+        let cl1 = port_guest_mem.GuestMemSys.rd_u64(out_cl)
+        let .Some((_, rec1)) = lookup_cmdlist(st, cl1) else {
+            assert false
+            return
+        }
+        let _ = with_backend_mut(mut st.backend, { mut be =>
+            let _ = (try be.cmd.dispatch(be.dev, be.psos, rec1.id, 1u32, 1u32, 1u32)).is_ok()
+        })
+        st.last_error_msg = ""
+        let hr1 = cmdlist_close(mut st, cl1)
+        assert hr1 != S_OK
+        assert !st.last_error_msg.is_empty()
+
+        // 2. Non-empty last_error_msg is preserved across cmdlist_close.
+        assert device_create_command_allocator(mut st, dev, 0u32, iid_al, out_al) == S_OK
+        let al2 = port_guest_mem.GuestMemSys.rd_u64(out_al)
+        assert device_create_command_list(mut st, dev, 0u32, 0u32, al2, 0u64, iid_cl, out_cl) == S_OK
+        let cl2 = port_guest_mem.GuestMemSys.rd_u64(out_cl)
+        let .Some((_, rec2)) = lookup_cmdlist(st, cl2) else {
+            assert false
+            return
+        }
+        let _ = with_backend_mut(mut st.backend, { mut be =>
+            let _ = (try be.cmd.dispatch(be.dev, be.psos, rec2.id, 1u32, 1u32, 1u32)).is_ok()
+        })
+        st.last_error_msg = "prior diagnostic"
+        let hr2 = cmdlist_close(mut st, cl2)
+        assert hr2 != S_OK
+        assert st.last_error_msg == "prior diagnostic"
+    }
+}

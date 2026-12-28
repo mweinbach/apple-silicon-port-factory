@@ -2050,3 +2050,171 @@ test "w27_frame_interp_streamline_and_ngx_formats" {
         }
     }
 }
+
+priv layer MockFfxKeyedUpscaler(
+    log_va: u64,
+): UpscalerBackendHook needs { port_guest_mem.GuestMemSys } {
+    fn is_available(mode: UpscalerMode) -> bool {
+        mode is .Temporal | .Spatial
+    }
+    fn create_spatial(desc: UpscalerCreateDesc) -> Result<u64, i32> {
+        let n = (guest_rd_u32(log_va + 4u64) ?? 0u32) + 1u32
+        let next = (guest_rd_u64(log_va + 48u64) ?? 0u64) + 1u64
+        let _ = guest_wr_u32(log_va + 4u64, n)
+        let _ = guest_wr_u64(log_va + 48u64, next)
+        let _ = guest_wr_u32(log_va + 16u64, desc.input_width)
+        let _ = guest_wr_u32(log_va + 20u64, desc.output_width)
+        let _ = guest_wr_u32(log_va + 24u64, desc.flags)
+        let _ = guest_wr_u32(log_va + 28u64, desc.min_input_width)
+        .Ok(0x2000u64 + next)
+    }
+    fn create_temporal(desc: UpscalerCreateDesc) -> Result<u64, i32> {
+        let n = (guest_rd_u32(log_va + 0u64) ?? 0u32) + 1u32
+        let _ = guest_wr_u32(log_va + 0u64, n)
+        let _ = guest_wr_u32(log_va + 16u64, desc.input_width)
+        let _ = guest_wr_u32(log_va + 20u64, desc.output_width)
+        let _ = guest_wr_u32(log_va + 24u64, desc.flags)
+        let _ = guest_wr_u32(log_va + 28u64, desc.min_input_width)
+        let _ = guest_wr_u32(log_va + 32u64, desc.color_format)
+        let _ = guest_wr_u32(log_va + 36u64, desc.depth_format)
+        let _ = guest_wr_u32(log_va + 40u64, desc.motion_format)
+        let _ = guest_wr_u32(log_va + 44u64, desc.output_format)
+        if desc.color_format == 87u32 {
+            return .Err(E_FAIL)
+        }
+        let next = (guest_rd_u64(log_va + 48u64) ?? 0u64) + 1u64
+        let _ = guest_wr_u64(log_va + 48u64, next)
+        .Ok(0x1000u64 + next)
+    }
+    fn create_temporal_denoised(_desc: UpscalerCreateDesc) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn create_frame_interp(_desc: UpscalerCreateDesc) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn destroy(handle: u64) {
+        let n = (guest_rd_u32(log_va + 8u64) ?? 0u32) + 1u32
+        let _ = guest_wr_u32(log_va + 8u64, n)
+        let _ = guest_wr_u64(log_va + 56u64, handle)
+    }
+    fn evaluate(handle: u64, desc: UpscalerEvalDesc) -> i32 {
+        let _ = guest_wr_u64(log_va + 64u64, handle)
+        let _ = guest_wr_u32(log_va + 12u64, if desc.reset { 1u32 } else { 0u32 })
+        S_OK
+    }
+    fn generate_reactive_mask(_desc: UpscalerReactiveMaskDesc) -> i32 { E_NOTIMPL }
+    fn resource_dxgi_format(resource_va: u64) -> u32 {
+        match resource_va {
+            0x3001u64 => 10u32
+            0x3002u64 => 28u32
+            0x3003u64 => 87u32
+            0x3101u64 => 40u32
+            0x3102u64 => 45u32
+            0x3201u64 => 34u32
+            0x3202u64 => 16u32
+            0x3301u64 => 10u32
+            0x3302u64 => 24u32
+            _ => 0u32
+        }
+    }
+}
+
+test "ffx keys backend scaler on drs dimensions formats and retries temporal after change" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (base, len) = alloc_scratch(2u64)?
+        defer free_scratch(base, len)
+        let _ = guest_zero(base, 0x800u64)
+        let ctx_va = base + 0x00u64
+        let cdesc_va = base + 0x40u64
+        let ddesc_va = base + 0x100u64
+        let log_va = base + 0x400u64
+
+        assert guest_wr_u64(cdesc_va + 0x00u64, FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE)
+        assert guest_wr_u32(cdesc_va + 0x10u64, FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE)
+        assert guest_wr_u32(cdesc_va + 0x14u64, 1920u32)
+        assert guest_wr_u32(cdesc_va + 0x18u64, 1080u32)
+        assert guest_wr_u32(cdesc_va + 0x1Cu64, 1920u32)
+        assert guest_wr_u32(cdesc_va + 0x20u64, 1080u32)
+
+        assert guest_wr_u64(ddesc_va + 0x00u64, FFX_API_DISPATCH_DESC_TYPE_UPSCALE)
+        assert guest_wr_u64(ddesc_va + 0x10u64, 0x1001u64)
+        assert guest_wr_u64(ddesc_va + 0x18u64, 0x3001u64)
+        assert guest_wr_u64(ddesc_va + 0x48u64, 0x3101u64)
+        assert guest_wr_u64(ddesc_va + 0x78u64, 0x3201u64)
+        assert guest_wr_u64(ddesc_va + 0x138u64, 0x3301u64)
+        assert guest_wr_u32(ddesc_va + 0x178u64, 1920u32)
+        assert guest_wr_u32(ddesc_va + 0x17Cu64, 1080u32)
+        assert guest_wr_u32(ddesc_va + 0x180u64, 1920u32)
+        assert guest_wr_u32(ddesc_va + 0x184u64, 1080u32)
+
+        let st = GpuVendorState.new()
+        provide { MockFfxKeyedUpscaler(log_va), D3dForwardHook.Unsupported } {
+            assert ffx_create_context_with_hook(mut st, ctx_va, cdesc_va, 0u64) == FFX_API_RETURN_OK
+
+            // 1. Native 1920x1080 creates non-DRS temporal #1 with reset=true.
+            assert ffx_dispatch(mut st, ctx_va, ddesc_va) == FFX_API_RETURN_OK
+            assert (guest_rd_u32(log_va) ?? 0u32) == 1u32
+            assert ((guest_rd_u32(log_va + 24u64) ?? 0u32) & UPSCALER_FLAG_DYNAMIC_RES) == 0u32
+            assert (guest_rd_u32(log_va + 12u64) ?? 0u32) == 1u32
+            let h1 = guest_rd_u64(log_va + 64u64) ?? 0u64
+
+            // 2. Identical dispatch reuses #1 with reset=false.
+            assert ffx_dispatch(mut st, ctx_va, ddesc_va) == FFX_API_RETURN_OK
+            assert (guest_rd_u32(log_va) ?? 0u32) == 1u32
+            assert (guest_rd_u32(log_va + 8u64) ?? 0u32) == 0u32
+            assert (guest_rd_u32(log_va + 12u64) ?? 0u32) == 0u32
+
+            // 3. Dropping render size to 960x540 flips saw_dynamic_res -> recreates with DRS & retires h1.
+            assert guest_wr_u32(ddesc_va + 0x178u64, 960u32)
+            assert guest_wr_u32(ddesc_va + 0x17Cu64, 540u32)
+            assert ffx_dispatch(mut st, ctx_va, ddesc_va) == FFX_API_RETURN_OK
+            assert (guest_rd_u32(log_va) ?? 0u32) == 2u32
+            assert ((guest_rd_u32(log_va + 24u64) ?? 0u32) & UPSCALER_FLAG_DYNAMIC_RES) != 0u32
+            assert (guest_rd_u32(log_va + 16u64) ?? 0u32) == 1920u32
+            assert (guest_rd_u32(log_va + 28u64) ?? 0u32) == 640u32
+            assert (guest_rd_u32(log_va + 8u64) ?? 0u32) == 1u32
+            assert (guest_rd_u64(log_va + 56u64) ?? 0u64) == h1
+            assert (guest_rd_u32(log_va + 12u64) ?? 0u32) == 1u32
+
+            // 4. Subsequent DRS resize (1280x720) reuses the DRS temporal scaler without thrashing.
+            assert guest_wr_u32(ddesc_va + 0x178u64, 1280u32)
+            assert guest_wr_u32(ddesc_va + 0x17Cu64, 720u32)
+            assert ffx_dispatch(mut st, ctx_va, ddesc_va) == FFX_API_RETURN_OK
+            assert (guest_rd_u32(log_va) ?? 0u32) == 2u32
+            assert (guest_rd_u32(log_va + 12u64) ?? 0u32) == 0u32
+
+            // 5. Color, depth, motion, and output format changes each recreate the scaler.
+            assert guest_wr_u64(ddesc_va + 0x18u64, 0x3002u64)
+            assert ffx_dispatch(mut st, ctx_va, ddesc_va) == FFX_API_RETURN_OK
+            assert (guest_rd_u32(log_va) ?? 0u32) == 3u32 && (guest_rd_u32(log_va + 32u64) ?? 0u32) == 28u32
+            assert guest_wr_u64(ddesc_va + 0x48u64, 0x3102u64)
+            assert ffx_dispatch(mut st, ctx_va, ddesc_va) == FFX_API_RETURN_OK
+            assert (guest_rd_u32(log_va) ?? 0u32) == 4u32 && (guest_rd_u32(log_va + 36u64) ?? 0u32) == 45u32
+            assert guest_wr_u64(ddesc_va + 0x78u64, 0x3202u64)
+            assert ffx_dispatch(mut st, ctx_va, ddesc_va) == FFX_API_RETURN_OK
+            assert (guest_rd_u32(log_va) ?? 0u32) == 5u32 && (guest_rd_u32(log_va + 40u64) ?? 0u32) == 16u32
+            assert guest_wr_u64(ddesc_va + 0x138u64, 0x3302u64)
+            assert ffx_dispatch(mut st, ctx_va, ddesc_va) == FFX_API_RETURN_OK
+            assert (guest_rd_u32(log_va) ?? 0u32) == 6u32 && (guest_rd_u32(log_va + 44u64) ?? 0u32) == 24u32
+
+            // 6. Output dimension change recreates and clamps in_w when render_w <= out_w.
+            assert guest_wr_u32(ddesc_va + 0x180u64, 1280u32)
+            assert guest_wr_u32(ddesc_va + 0x184u64, 720u32)
+            assert ffx_dispatch(mut st, ctx_va, ddesc_va) == FFX_API_RETURN_OK
+            assert (guest_rd_u32(log_va) ?? 0u32) == 7u32
+            assert (guest_rd_u32(log_va + 16u64) ?? 0u32) == 1280u32
+            assert (guest_rd_u32(log_va + 20u64) ?? 0u32) == 1280u32
+
+            // 7. Unsupported temporal color format (87) falls back to spatial and caches;
+            //    switching back to a supported format (10) retries and recovers temporal.
+            assert guest_wr_u64(ddesc_va + 0x18u64, 0x3003u64)
+            assert ffx_dispatch(mut st, ctx_va, ddesc_va) == FFX_API_RETURN_OK
+            assert (guest_rd_u32(log_va) ?? 0u32) == 8u32 && (guest_rd_u32(log_va + 4u64) ?? 0u32) == 1u32
+            assert ffx_dispatch(mut st, ctx_va, ddesc_va) == FFX_API_RETURN_OK
+            assert (guest_rd_u32(log_va) ?? 0u32) == 8u32 && (guest_rd_u32(log_va + 4u64) ?? 0u32) == 1u32
+            assert guest_wr_u64(ddesc_va + 0x18u64, 0x3001u64)
+            assert ffx_dispatch(mut st, ctx_va, ddesc_va) == FFX_API_RETURN_OK
+            assert (guest_rd_u32(log_va) ?? 0u32) == 9u32 && (guest_rd_u32(log_va + 4u64) ?? 0u32) == 1u32
+
+            assert ffx_destroy_context_with_hook(mut st, ctx_va, 0u64) == FFX_API_RETURN_OK
+            assert (guest_rd_u32(log_va + 8u64) ?? 0u32) == 9u32
+        }
+        st.destroy()
+    }
+}

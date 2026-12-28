@@ -881,3 +881,239 @@ test "dlss_cubin_bridge_upscaler_dlss45_fallback_and_real_dll" {
         }
     }
 }
+
+test "w30_fix metalfx spatial fallback keys actual extents avoids cmdlist poisoning and retires on destroy" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        port_wave_abi.WaveHostSys,
+        RunnerSyms,
+        WaveShardFfi,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+        win32_d2d.DWriteAppleFfi,
+        shader_tools.DxcDylibSys,
+        win32_vulkan.MoltenVkSys,
+        OutputSink.Discard,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("pr-mfx-fb-")?
+        defer { let _ = (try tmp.close()).is_ok() }
+        let (h, spawn_ch, ext) = dcb_make_runner_and_ext(tmp.path())?
+        defer {
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_ext_cold_states(ext, false)
+            destroy_runner_state(h)
+            close_ext_handle(move ext)
+            close_runner_handle(move h)
+        }
+        let ps = host_page_bytes()
+        let scratch = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(scratch, ps)).is_ok() }
+
+        provide {
+            RunnerUpscalerBackendHook(share_runner_handle(h), share_ext_handle(ext)),
+        } {
+            if !win32_gpu_vendor.UpscalerBackendHook.is_available(.Temporal)
+                || !win32_gpu_vendor.UpscalerBackendHook.is_available(.Spatial)
+            {
+                return
+            }
+            let .Some(st) = take_or_init_d3d12_com(h, ext) else {
+                assert false
+                return
+            }
+            let iid_dev = scratch + 0x00u64
+            let out_dev = scratch + 0x20u64
+            let iid_al = scratch + 0x40u64
+            let out_al = scratch + 0x60u64
+            let iid_cl = scratch + 0x80u64
+            let out_cl = scratch + 0xA0u64
+            assert win32_d3d12_com.iid_id3d12_device().write_guest(iid_dev)
+            assert win32_d3d12_com.d3d12_create_device(mut st, 0u64, 0xC100u32, iid_dev, out_dev) == 0u32
+            let dev_va = port_guest_mem.GuestMemSys.rd_u64(out_dev)
+            assert win32_d3d12_com.iid_id3d12_command_allocator().write_guest(iid_al)
+            assert win32_d3d12_com.device_create_command_allocator(mut st, dev_va, 0u32, iid_al, out_al) == 0u32
+            let al_va = port_guest_mem.GuestMemSys.rd_u64(out_al)
+            assert win32_d3d12_com.iid_id3d12_graphics_command_list().write_guest(iid_cl)
+            assert win32_d3d12_com.device_create_command_list(mut st, dev_va, 0u32, 0u32, al_va, 0u64, iid_cl, out_cl) == 0u32
+            let cl_va = port_guest_mem.GuestMemSys.rd_u64(out_cl)
+            let .Some(cl_id) = resolve_d3d12_cmdlist_id(st, cl_va) else {
+                put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+                assert false
+                return
+            }
+            let .Some(be) = (try st.backend.pop()).ok() else {
+                put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+                assert false
+                return
+            }
+            let cq = be.cmd.create_command_queue(
+                be.dev,
+                d3d12_types.CommandQueueDesc { list_type: d3d12_cmdlist.CMD_LIST_TYPE_DIRECT },
+                "pr-mfx-fb-q",
+            )?
+            let rt_flag = d3d12_types.RESOURCE_FLAG_ALLOW_RENDER_TARGET
+            let out_flag = rt_flag | d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+            let c64 = be.dev.create_committed_resource(
+                d3d12_resources.heap_props_default(), d3d12_resources.HEAP_FLAG_NONE,
+                d3d12_resources.texture_2d_desc(10u32, 64u32, 64u32, 1u16, 1u16, 1u32, rt_flag),
+                d3d12_resources.STATE_COMMON, .None, "pr-mfx-c64",
+            )?
+            let c96 = be.dev.create_committed_resource(
+                d3d12_resources.heap_props_default(), d3d12_resources.HEAP_FLAG_NONE,
+                d3d12_resources.texture_2d_desc(10u32, 96u32, 96u32, 1u16, 1u16, 1u32, rt_flag),
+                d3d12_resources.STATE_COMMON, .None, "pr-mfx-c96",
+            )?
+            let c256 = be.dev.create_committed_resource(
+                d3d12_resources.heap_props_default(), d3d12_resources.HEAP_FLAG_NONE,
+                d3d12_resources.texture_2d_desc(10u32, 256u32, 256u32, 1u16, 1u16, 1u32, rt_flag),
+                d3d12_resources.STATE_COMMON, .None, "pr-mfx-c256",
+            )?
+            let d4 = be.dev.create_committed_resource(
+                d3d12_resources.heap_props_default(), d3d12_resources.HEAP_FLAG_NONE,
+                d3d12_resources.texture_2d_desc(40u32, 4u32, 4u32, 1u16, 1u16, 1u32, d3d12_types.RESOURCE_FLAG_ALLOW_DEPTH_STENCIL),
+                d3d12_resources.STATE_COMMON, .None, "pr-mfx-d4",
+            )?
+            let m4 = be.dev.create_committed_resource(
+                d3d12_resources.heap_props_default(), d3d12_resources.HEAP_FLAG_NONE,
+                d3d12_resources.texture_2d_desc(34u32, 4u32, 4u32, 1u16, 1u16, 1u32, rt_flag),
+                d3d12_resources.STATE_COMMON, .None, "pr-mfx-m4",
+            )?
+            let o128 = be.dev.create_committed_resource(
+                d3d12_resources.heap_props_default(), d3d12_resources.HEAP_FLAG_NONE,
+                d3d12_resources.texture_2d_desc(10u32, 128u32, 128u32, 1u16, 1u16, 1u32, out_flag),
+                d3d12_resources.STATE_COMMON, .None, "pr-mfx-o128",
+            )?
+            st.backend.push(move be)
+            let c64_va = st.wrap_external_resource(c64, d3d12_resources.STATE_COMMON)
+            let c96_va = st.wrap_external_resource(c96, d3d12_resources.STATE_COMMON)
+            let c256_va = st.wrap_external_resource(c256, d3d12_resources.STATE_COMMON)
+            let d4_va = st.wrap_external_resource(d4, d3d12_resources.STATE_COMMON)
+            let m4_va = st.wrap_external_resource(m4, d3d12_resources.STATE_COMMON)
+            let o128_va = st.wrap_external_resource(o128, d3d12_resources.STATE_COMMON)
+            put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+
+            let tdesc = win32_gpu_vendor.UpscalerCreateDesc {
+                input_width: 128u32, input_height: 128u32
+                output_width: 128u32, output_height: 128u32
+                color_format: 10u32, depth_format: 40u32, motion_format: 34u32, output_format: 10u32
+                device_va: dev_va
+                ..win32_gpu_vendor.UpscalerCreateDesc.default()
+            }
+            let .Ok(th) = win32_gpu_vendor.UpscalerBackendHook.create_temporal(tdesc) else {
+                assert false
+                return
+            }
+            let .Ok(sh) = win32_gpu_vendor.UpscalerBackendHook.create_spatial(tdesc) else {
+                assert false
+                return
+            }
+
+            // 1. Undersized transition textures with oversized render_width/height fall back to
+            //    a spatial scaler matched to 64x64 -> 128x128 and clamp content_w/h to 64x64.
+            let ev64 = win32_gpu_vendor.UpscalerEvalDesc {
+                cmd_list_va: cl_va
+                color_va: c64_va
+                depth_va: d4_va
+                motion_va: m4_va
+                output_va: o128_va
+                render_width: 128u32
+                render_height: 128u32
+                output_width: 128u32
+                output_height: 128u32
+                ..win32_gpu_vendor.UpscalerEvalDesc.default()
+            }
+            assert win32_gpu_vendor.UpscalerBackendHook.evaluate(th, ev64) == win32_abi_core.S_OK
+            assert with_upscalers_ext(ext) { mut tbl => tbl.spatial_fb.len() } == 1u64
+            // Same size hits the cached fallback entry.
+            let ev64_b = win32_gpu_vendor.UpscalerEvalDesc {
+                cmd_list_va: cl_va, color_va: c64_va, depth_va: d4_va, motion_va: m4_va, output_va: o128_va,
+                render_width: 128u32, render_height: 128u32, output_width: 128u32, output_height: 128u32,
+                ..win32_gpu_vendor.UpscalerEvalDesc.default()
+            }
+            assert win32_gpu_vendor.UpscalerBackendHook.evaluate(th, ev64_b) == win32_abi_core.S_OK
+            assert with_upscalers_ext(ext) { mut tbl => tbl.spatial_fb.len() } == 1u64
+
+            // 2. Different actual color extent (96x96 -> 128x128) caches a distinct fallback entry.
+            let ev96 = win32_gpu_vendor.UpscalerEvalDesc {
+                cmd_list_va: cl_va, color_va: c96_va, depth_va: d4_va, motion_va: m4_va, output_va: o128_va,
+                render_width: 96u32, render_height: 96u32, output_width: 128u32, output_height: 128u32,
+                ..win32_gpu_vendor.UpscalerEvalDesc.default()
+            }
+            assert win32_gpu_vendor.UpscalerBackendHook.evaluate(th, ev96) == win32_abi_core.S_OK
+            assert with_upscalers_ext(ext) { mut tbl => tbl.spatial_fb.len() } == 2u64
+
+            // 3. Impossible downscale (256x256 -> 128x128) fails honestly without poisoning cl_id.
+            let ev_down = win32_gpu_vendor.UpscalerEvalDesc {
+                cmd_list_va: cl_va, color_va: c256_va, depth_va: d4_va, motion_va: m4_va, output_va: o128_va,
+                render_width: 256u32, render_height: 256u32, output_width: 128u32, output_height: 128u32,
+                ..win32_gpu_vendor.UpscalerEvalDesc.default()
+            }
+            assert win32_gpu_vendor.UpscalerBackendHook.evaluate(th, ev_down) < 0i32
+
+            // 4. Direct spatial handle with undersized color fails honestly without poisoning cl_id.
+            let ev_sp_bad = win32_gpu_vendor.UpscalerEvalDesc {
+                cmd_list_va: cl_va, color_va: c64_va, output_va: o128_va,
+                render_width: 64u32, render_height: 64u32, output_width: 128u32, output_height: 128u32,
+                ..win32_gpu_vendor.UpscalerEvalDesc.default()
+            }
+            assert win32_gpu_vendor.UpscalerBackendHook.evaluate(sh, ev_sp_bad) < 0i32
+
+            // 5. Command list stays unpoisoned and closes with S_OK.
+            let .Some(st2) = try_take_ready_d3d12_com(ext) else {
+                assert false
+                return
+            }
+            let poisoned = match st2.backend.get_view(0) {
+                .Some(b) => (try b.cmd.cmdlist_info(cl_id)).ok().map { move i => i.has_recorded_error } ?? true
+                .None => true
+            }
+            assert !poisoned
+            assert win32_d3d12_com.cmdlist_close(mut st2, cl_va) == 0u32
+            let .Some(be2) = (try st2.backend.pop()).ok() else {
+                put_ext_lazy_with(ext, move st2) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+                assert false
+                return
+            }
+            be2.cmd.execute_command_lists(mut be2.dev, cq, [cl_id])?
+            be2.cmd.queue_wait_idle(be2.dev, cq)?
+            be2.cmd.destroy_command_queue(cq)?
+            be2.dev.destroy_resource(o128)?
+            be2.dev.destroy_resource(m4)?
+            be2.dev.destroy_resource(d4)?
+            be2.dev.destroy_resource(c256)?
+            be2.dev.destroy_resource(c96)?
+            be2.dev.destroy_resource(c64)?
+            st2.backend.push(move be2)
+            let _ = win32_d3d12_com.com_release(mut st2, cl_va)
+            let _ = win32_d3d12_com.com_release(mut st2, al_va)
+            let _ = win32_d3d12_com.com_release(mut st2, dev_va)
+            put_ext_lazy_with(ext, move st2) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+
+            // 6. Destroying retires active and cached fallback scalers until idle reclaim.
+            win32_gpu_vendor.UpscalerBackendHook.destroy(th)
+            win32_gpu_vendor.UpscalerBackendHook.destroy(sh)
+            assert win32_gpu_vendor.UpscalerBackendHook.evaluate(th, win32_gpu_vendor.UpscalerEvalDesc.default()) == win32_abi_core.E_INVALIDARG
+            assert with_upscalers_ext(ext) { mut tbl => tbl.scalers.len() == 0u64 && tbl.spatial_fb.len() == 0u64 && tbl.retired_scalers.len() == 4u64 }
+            assert has_ext_dlss_cubin_retired(ext)
+            try_reclaim_dlss_cubin_retired_if_idle(ext)
+            assert !has_ext_dlss_cubin_retired(ext)
+            assert with_upscalers_ext(ext) { mut tbl => tbl.retired_scalers.is_empty() }
+        }
+    }
+}
