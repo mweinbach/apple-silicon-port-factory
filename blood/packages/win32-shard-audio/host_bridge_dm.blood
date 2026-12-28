@@ -22,12 +22,12 @@ priv fn ab_dm_create_segment_sibling(
     ppv_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     let sh_inner = sh.share()
-    provide { WaveAudioDm2Host(move sh_inner) } {
+    provide { WaveAudioDm2Host(move sh_inner), port_wave_abi.WaveGuestIo } {
         sh.with { tbl =>
             match tbl.try_claim<Vec<win32_t3_audio_dm_2.AudioDm2State>>(SLOT_T3_AUDIO_DM_2) {
                 .Claimed { lease, value } => {
                     if value.is_empty() { value.push(win32_t3_audio_dm_2.AudioDm2State.new()) }
-                    let hr = win32_t3_audio_dm_2.create_dm_segment_qi(mut value[0], riid_va, ppv_va)
+                    let hr = win32_t3_audio_dm_2.create_dm_segment_qi_io(mut value[0], riid_va, ppv_va)
                     tbl.release<Vec<win32_t3_audio_dm_2.AudioDm2State>>(SLOT_T3_AUDIO_DM_2, move lease, move value)
                     hr
                 }
@@ -49,16 +49,18 @@ priv fn ab_dm_create_dmusic8_sibling(
     // IID_IDirectMusic8 = {2D3629F7-813D-4939-8508-F05C6B75FD97}
     let iid = win32_t3_audio_dm_3.IID_IDIRECTMUSIC8
     ab_write_guid_parts(va, iid.data1, iid.data2, iid.data3, iid.data4)
-    sh.with { tbl =>
-        match tbl.try_claim<Vec<win32_t3_audio_dm_3.AudioDm3State>>(SLOT_T3_AUDIO_DM_3) {
-            .Claimed { lease, value } => {
-                if value.is_empty() { value.push(win32_t3_audio_dm_3.AudioDm3State.new()) }
-                let hr = win32_t3_audio_dm_3.create_dmusic_qi(mut value[0], va, va + 16u64)
-                let ptr = if hr >= 0i32 { port_guest_mem.GuestMemSys.rd_u64(va + 16u64) } else { 0u64 }
-                tbl.release<Vec<win32_t3_audio_dm_3.AudioDm3State>>(SLOT_T3_AUDIO_DM_3, move lease, move value)
-                .Handled { hr, ptr }
+    provide { port_wave_abi.WaveGuestIo } {
+        sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_t3_audio_dm_3.AudioDm3State>>(SLOT_T3_AUDIO_DM_3) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_t3_audio_dm_3.AudioDm3State.new()) }
+                    let hr = win32_t3_audio_dm_3.create_dmusic_qi_io(mut value[0], va, va + 16u64)
+                    let ptr = if hr >= 0i32 { port_guest_mem.GuestMemSys.rd_u64(va + 16u64) } else { 0u64 }
+                    tbl.release<Vec<win32_t3_audio_dm_3.AudioDm3State>>(SLOT_T3_AUDIO_DM_3, move lease, move value)
+                    .Handled { hr, ptr }
+                }
+                .Invalid | .Reentrant | .Contended => .Unavailable
             }
-            .Invalid | .Reentrant | .Contended => .Unavailable
         }
     }
 }
@@ -71,22 +73,24 @@ priv fn ab_dm_instantiate_dm3_cf(
     let out = ab_scratch_alloc(8u64)
     if out == 0u64 { return .None }
     defer ab_scratch_free(out)
-    sh.with { tbl =>
-        match tbl.try_claim<Vec<win32_t3_audio_dm_3.AudioDm3State>>(SLOT_T3_AUDIO_DM_3) {
-            .Claimed { lease, value } => {
-                if value.is_empty() { value.push(win32_t3_audio_dm_3.AudioDm3State.new()) }
-                let hr = win32_t3_audio_dm_3.dmusic_dll_get_class_object(mut value[0], clsid_va, cf_iid_va, out)
-                if hr == AB_CLS_NOT_AVAIL {
-                    hr = win32_t3_audio_dm_3.dmband_dll_get_class_object(mut value[0], clsid_va, cf_iid_va, out)
+    provide { port_wave_abi.WaveGuestIo } {
+        sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_t3_audio_dm_3.AudioDm3State>>(SLOT_T3_AUDIO_DM_3) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_t3_audio_dm_3.AudioDm3State.new()) }
+                    let hr = win32_t3_audio_dm_3.dmusic_dll_get_class_object_io(mut value[0], clsid_va, cf_iid_va, out)
+                    if hr == AB_CLS_NOT_AVAIL {
+                        hr = win32_t3_audio_dm_3.dmband_dll_get_class_object_io(mut value[0], clsid_va, cf_iid_va, out)
+                    }
+                    if hr == AB_CLS_NOT_AVAIL {
+                        hr = win32_t3_audio_dm_3.dswave_dll_get_class_object_io(mut value[0], clsid_va, cf_iid_va, out)
+                    }
+                    let cf = if hr >= 0i32 { port_guest_mem.GuestMemSys.rd_u64(out) } else { 0u64 }
+                    tbl.release<Vec<win32_t3_audio_dm_3.AudioDm3State>>(SLOT_T3_AUDIO_DM_3, move lease, move value)
+                    .Some((hr, cf))
                 }
-                if hr == AB_CLS_NOT_AVAIL {
-                    hr = win32_t3_audio_dm_3.dswave_dll_get_class_object(mut value[0], clsid_va, cf_iid_va, out)
-                }
-                let cf = if hr >= 0i32 { port_guest_mem.GuestMemSys.rd_u64(out) } else { 0u64 }
-                tbl.release<Vec<win32_t3_audio_dm_3.AudioDm3State>>(SLOT_T3_AUDIO_DM_3, move lease, move value)
-                .Some((hr, cf))
+                .Invalid | .Reentrant | .Contended => .None
             }
-            .Invalid | .Reentrant | .Contended => .None
         }
     }
 }
@@ -278,12 +282,12 @@ priv layer WaveAudioDm1Host(
 
     fn dm_create_segment_state(seg_va: u64, start_time: i32, start_point: i32, repeats: u32) -> u64 {
         let sh_inner = sh.share()
-        provide { WaveAudioDm2Host(move sh_inner) } {
+        provide { WaveAudioDm2Host(move sh_inner), port_wave_abi.WaveGuestIo } {
             sh.with { tbl =>
                 match tbl.try_claim<Vec<win32_t3_audio_dm_2.AudioDm2State>>(SLOT_T3_AUDIO_DM_2) {
                     .Claimed { lease, value } => {
                         if value.is_empty() { value.push(win32_t3_audio_dm_2.AudioDm2State.new()) }
-                        let out = win32_t3_audio_dm_2.create_dm_segstate(mut value[0], seg_va, repeats, start_time, start_point)
+                        let out = win32_t3_audio_dm_2.create_dm_segstate_io(mut value[0], seg_va, repeats, start_time, start_point)
                         tbl.release<Vec<win32_t3_audio_dm_2.AudioDm2State>>(SLOT_T3_AUDIO_DM_2, move lease, move value)
                         out
                     }
@@ -298,15 +302,17 @@ priv layer WaveAudioDm1Host(
         if va == 0u64 { return .Err(win32_t3_audio_dm_1.CLASS_E_CLASSNOTAVAILABLE) }
         defer ab_scratch_free(va)
         ab_write_guid_parts(va, iid.data1, iid.data2, iid.data3, iid.data4)
-        let hr = sh.with { tbl =>
-            match tbl.try_claim<Vec<win32_t3_audio_dm_3.AudioDm3State>>(SLOT_T3_AUDIO_DM_3) {
-                .Claimed { lease, value } => {
-                    if value.is_empty() { value.push(win32_t3_audio_dm_3.AudioDm3State.new()) }
-                    let r = win32_t3_audio_dm_3.create_dmband_qi(mut value[0], va, va + 16u64)
-                    tbl.release<Vec<win32_t3_audio_dm_3.AudioDm3State>>(SLOT_T3_AUDIO_DM_3, move lease, move value)
-                    r
+        let hr = provide { port_wave_abi.WaveGuestIo } {
+            sh.with { tbl =>
+                match tbl.try_claim<Vec<win32_t3_audio_dm_3.AudioDm3State>>(SLOT_T3_AUDIO_DM_3) {
+                    .Claimed { lease, value } => {
+                        if value.is_empty() { value.push(win32_t3_audio_dm_3.AudioDm3State.new()) }
+                        let r = win32_t3_audio_dm_3.create_dmband_qi_io(mut value[0], va, va + 16u64)
+                        tbl.release<Vec<win32_t3_audio_dm_3.AudioDm3State>>(SLOT_T3_AUDIO_DM_3, move lease, move value)
+                        r
+                    }
+                    .Invalid | .Reentrant | .Contended => AB_CLS_NOT_AVAIL
                 }
-                .Invalid | .Reentrant | .Contended => AB_CLS_NOT_AVAIL
             }
         }
         if hr < 0i32 { .Err(hr) } else { .Ok(port_guest_mem.GuestMemSys.rd_u64(va + 16u64)) }
@@ -651,14 +657,14 @@ priv layer WaveAudioDm2Host(
         let c1 = win32_t3_audio_dm_1.Guid.new(clsid.data1, clsid.data2, clsid.data3, clsid.data4)
         let i1 = win32_t3_audio_dm_1.Guid.new(iid.data1, iid.data2, iid.data3, iid.data4)
         let sh_inner = sh.share()
-        let dm1_res: Option<(i32, u64)> = provide { WaveAudioDm1Host(move sh_inner) } {
+        let dm1_res: Option<(i32, u64)> = provide { WaveAudioDm1Host(move sh_inner), port_wave_abi.WaveGuestIo } {
             sh.with { tbl =>
                 match tbl.try_claim<Vec<win32_t3_audio_dm_1.AudioDm1State>>(SLOT_T3_AUDIO_DM_1) {
                     .Claimed { lease, value } => {
                         if value.is_empty() { value.push(win32_t3_audio_dm_1.AudioDm1State.new()) }
-                        let h = win32_t3_audio_dm_1.dmstyle_create_instance(mut value[0], c1, i1, va + 48u64)
+                        let h = win32_t3_audio_dm_1.dmstyle_create_instance_io(mut value[0], c1, i1, va + 48u64)
                         let hr = if h == AB_CLS_NOT_AVAIL {
-                            win32_t3_audio_dm_1.dmcompos_create_instance(mut value[0], c1, i1, va + 48u64)
+                            win32_t3_audio_dm_1.dmcompos_create_instance_io(mut value[0], c1, i1, va + 48u64)
                         } else {
                             h
                         }

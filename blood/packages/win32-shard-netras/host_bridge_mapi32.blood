@@ -228,8 +228,8 @@ priv layer WaveMapi32CoreHost(
         if !ascii.is_empty() && (try port_guest_mem.write_from(in_va, ascii)).is_err() { return .None }
         port_guest_mem.GuestMemSys.wr_u8(in_va + ascii.len(), 0u8)
         port_guest_mem.GuestMemSys.wr_u32(cb_va, cap.to_u32())
-        let ok = provide { WaveMapi32ExtHost(sh.share()) } {
-            win32_mapi32_ext.fdecode_id(in_va, out_va, cb_va)
+        let ok = provide { WaveMapi32ExtHost(sh.share()), port_wave_abi.WaveGuestIo } {
+            win32_mapi32_ext.fdecode_id_io(in_va, out_va, cb_va)
         }
         if ok == 0i32 { return .None }
         let got = std.num.min(port_guest_mem.GuestMemSys.rd_u32(cb_va).to_u64(), cap)
@@ -447,8 +447,8 @@ priv fn mb_run_alloc_buf(
     cb: u32,
     out_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    provide { WaveMapi32CoreHost(move sh) } {
-        win32_mapi32_core.mapi_allocate_buffer(mut st, cb, out_va)
+    provide { WaveMapi32CoreHost(move sh), port_wave_abi.WaveGuestIo } {
+        win32_mapi32_core.mapi_allocate_buffer_io(mut st, cb, out_va)
     }
 }
 
@@ -459,8 +459,8 @@ priv fn mb_run_alloc_more(
     orig: u64,
     out_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    provide { WaveMapi32CoreHost(move sh) } {
-        win32_mapi32_core.mapi_allocate_more(mut st, cb, orig, out_va)
+    provide { WaveMapi32CoreHost(move sh), port_wave_abi.WaveGuestIo } {
+        win32_mapi32_core.mapi_allocate_more_io(mut st, cb, orig, out_va)
     }
 }
 
@@ -480,8 +480,8 @@ priv fn mb_run_resolve_name(
     name_va: u64,
     out_va: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    provide { WaveMapi32CoreHost(move sh) } {
-        win32_mapi32_core.mapi_resolve_name(mut st, name_va, out_va)
+    provide { WaveMapi32CoreHost(move sh), port_wave_abi.WaveGuestIo } {
+        win32_mapi32_core.mapi_resolve_name_io(mut st, name_va, out_va)
     }
 }
 
@@ -670,17 +670,19 @@ priv layer WaveMapi32ExtHost(
         let va_buf = b + win32_mapi32_core.ID_MAPI_ALLOCATE_BUFFER.to_u64() * s
         let va_more = b + win32_mapi32_core.ID_MAPI_ALLOCATE_MORE.to_u64() * s
         let va_free = b + win32_mapi32_core.ID_MAPI_FREE_BUFFER.to_u64() * s
-        sh.with { tbl =>
-            match tbl.claim<Vec<win32_mapi32_core.Mapi32CoreState>>(SLOT_MAPI32_CORE, 0u64) {
-                .Claimed { lease, value } => {
-                    let res = if mb_ensure_core(mut value) {
-                        let hr = win32_mapi32_core.create_iprop(mut value[0], 0u64, va_buf, va_more, va_free, 0u64, sc.0)
-                        win32_mapi32_ext.HostPtrResult { hr, ptr: port_guest_mem.GuestMemSys.rd_u64(sc.0) }
-                    } else { win32_mapi32_ext.HostPtrResult { hr: WB_E_OUTOFMEMORY, ptr: 0u64 } }
-                    tbl.release<Vec<win32_mapi32_core.Mapi32CoreState>>(SLOT_MAPI32_CORE, move lease, move value)
-                    res
+        provide { port_wave_abi.WaveGuestIo } {
+            sh.with { tbl =>
+                match tbl.claim<Vec<win32_mapi32_core.Mapi32CoreState>>(SLOT_MAPI32_CORE, 0u64) {
+                    .Claimed { lease, value } => {
+                        let res = if mb_ensure_core(mut value) {
+                            let hr = win32_mapi32_core.create_iprop_io(mut value[0], 0u64, va_buf, va_more, va_free, 0u64, sc.0)
+                            win32_mapi32_ext.HostPtrResult { hr, ptr: port_guest_mem.GuestMemSys.rd_u64(sc.0) }
+                        } else { win32_mapi32_ext.HostPtrResult { hr: WB_E_OUTOFMEMORY, ptr: 0u64 } }
+                        tbl.release<Vec<win32_mapi32_core.Mapi32CoreState>>(SLOT_MAPI32_CORE, move lease, move value)
+                        res
+                    }
+                    .Reentrant | .Contended | .Invalid => win32_mapi32_ext.HostPtrResult { hr: -0x7FFB_FFE4i32, ptr: 0u64 }
                 }
-                .Reentrant | .Contended | .Invalid => win32_mapi32_ext.HostPtrResult { hr: -0x7FFB_FFE4i32, ptr: 0u64 }
             }
         }
     }

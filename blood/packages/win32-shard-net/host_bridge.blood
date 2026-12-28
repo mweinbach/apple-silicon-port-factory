@@ -13,6 +13,7 @@ priv fn bridge_netapi32_core(
 ) -> port_wave_abi.WaveCallReply needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     let sh_owned = sh.share()
     provide { WaveNetApi32CoreHost(move sh_owned) } {
@@ -26,12 +27,13 @@ priv fn try_bridge_unlocked_netapi32_b(
 ) -> UnlockedDispatchOutcome needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
     win32_netapi32_b.NetApi32BStateLease,
 } {
     let a = win32_netapi32_b.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
     let sh_owned = sh.share()
     let res = provide { WaveNetApi32BHost(move sh_owned) } {
-        win32_netapi32_b.try_dispatch_unlocked(req.va, a)
+        win32_netapi32_b.try_dispatch_unlocked_io(req.va, a)
     }
     match res {
         .Handled(v) => .Replied(port_wave_abi.WaveCallReply.continue_rax(v))
@@ -47,6 +49,7 @@ priv fn bridge_netapi32_b(
 ) -> port_wave_abi.WaveCallReply needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     let sh_owned = sh.share()
     provide { WaveNetApi32BHost(move sh_owned) } {
@@ -61,6 +64,7 @@ priv fn bridge_winsock_ext(
 ) -> port_wave_abi.WaveCallReply needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     let sh_owned = sh.share()
     provide { WaveWinsockExtHost(move sh_owned) } {
@@ -68,7 +72,7 @@ priv fn bridge_winsock_ext(
             let crep = port_wave_abi.WaveHostRep.zero()
             let crc = nb_op(port_wave_abi.WAVE_OP_WININET_OP, 20u64, 0u64, 0u64, 0u64, 0u64, mut crep)
             if crc == port_wave_abi.WAVE_HOST_OK && crep.r0 != 0u64 {
-                win32_winsock_ext.on_wsa_cleanup(mut st)
+                win32_winsock_ext.on_wsa_cleanup_io(mut st)
                 return port_wave_abi.WaveCallReply.continue_rax(0u64)
             }
         }
@@ -83,6 +87,7 @@ priv fn bridge_dnsapi_ext(
 ) -> port_wave_abi.WaveCallReply needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     provide { WaveDnsapiExtHost } {
         dispatch_body_dnsapi_ext(mut st, req)
@@ -110,6 +115,7 @@ priv fn bridge_wininet_ext(
 ) -> port_wave_abi.WaveCallReply needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     let sh_owned = sh.share()
     provide { WaveWininetExtHost(move sh_owned) } {
@@ -124,6 +130,7 @@ priv fn bridge_winhttp_ext(
 ) -> port_wave_abi.WaveCallReply needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     let sh_owned = sh.share()
     provide { WaveWinHttpExtHost(move sh_owned) } {
@@ -138,6 +145,7 @@ priv fn bridge_t3_ad_clus(
 ) -> port_wave_abi.WaveCallReply needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     provide { WaveAdClusHost } {
         dispatch_body_t3_ad_clus(mut st, req)
@@ -150,12 +158,13 @@ priv fn try_bridge_unlocked_wininet_ext(
 ) -> UnlockedDispatchOutcome needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
     win32_wininet_ext.WininetExtStateLease,
 } {
     let a = win32_wininet_ext.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
     let sh_owned = sh.share()
     let res = provide { WaveWininetExtHost(move sh_owned) } {
-        win32_wininet_ext.try_dispatch_unlocked(req.va, a)
+        win32_wininet_ext.try_dispatch_unlocked_io(req.va, a)
     }
     match res {
         .Handled(v) => .Replied(port_wave_abi.WaveCallReply.continue_rax(v))
@@ -170,11 +179,12 @@ priv fn try_bridge_unlocked_dnsapi_ext(
 ) -> UnlockedDispatchOutcome needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
     win32_dnsapi_ext.DnsapiExtStateLease,
 } {
     let a = win32_dnsapi_ext.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
     let res = provide { WaveDnsapiExtHost } {
-        win32_dnsapi_ext.try_dispatch_unlocked(req.va, a)
+        win32_dnsapi_ext.try_dispatch_unlocked_io(req.va, a)
     }
     match res {
         .Handled(v) => .Replied(port_wave_abi.WaveCallReply.continue_rax(v))

@@ -59,9 +59,9 @@ priv fn init_fault() -> port_wave_abi.WaveCallReply {
 priv fn dispatch_body_icu_core(
     mut st: win32_icu_core.IcuCoreState,
     req: port_wave_abi.WaveCallReq,
-) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys, win32_icu_core.IcuCoreHost } {
+) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys, win32_icu_core.IcuCoreHost, win32_rt_base.GuestIo } {
     let a = win32_icu_core.Win64Args.from_host_call_xmm(req.rcx, req.rdx, req.r8, req.r9, req.rsp, req.xmm0_lo, req.xmm1_lo, req.xmm2_lo, req.xmm3_lo)
-    match win32_icu_core.dispatch_va_with_host(mut st, req.va, a) {
+    match win32_icu_core.dispatch_va_with_host_io(mut st, req.va, a) {
         .Some(r) => reply_xmm_or_rax(r.rax, r.xmm0, r.returns_xmm0)
         .None => port_wave_abi.WaveCallReply.unhandled()
     }
@@ -73,6 +73,7 @@ priv fn dispatch_pkg_icu_core(
 ) -> DispatchSlotOutcome needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     if try_bridge_unleased_icu_core(sh, req) is .Some(reply) {
         return .Replied(move reply)
@@ -94,10 +95,10 @@ priv fn dispatch_pkg_icu_core(
 priv fn dispatch_body_icu_b(
     mut st: win32_icu_b.IcuBState,
     req: port_wave_abi.WaveCallReq,
-) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys, win32_icu_b.IcuBHost } {
+) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys, win32_icu_b.IcuBHost, win32_rt_base.GuestIo } {
     let a = win32_icu_b.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
     let xmm = win32_icu_b.Win64XmmArgs.new(req.xmm0_lo, req.xmm1_lo, req.xmm2_lo, req.xmm3_lo)
-    match win32_icu_b.dispatch_va_xmm_with_host(mut st, req.va, a, xmm) {
+    match win32_icu_b.dispatch_va_xmm_with_host_io(mut st, req.va, a, xmm) {
         .Some(r) => reply_xmm_or_rax(r.rax, r.xmm0, r.returns_xmm0)
         .None => port_wave_abi.WaveCallReply.unhandled()
     }
@@ -191,6 +192,7 @@ priv fn dispatch_pkg_icu_b(
 ) -> DispatchSlotOutcome needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     let lease_meta = new_lease_meta()
     let lease_ctx = LeaseCtx_icu_b { sh: sh.share(), meta: lease_meta.share(), timeout_ns: 0u64 }
@@ -224,9 +226,9 @@ priv fn dispatch_pkg_icu_b(
 priv fn dispatch_body_mscorwks_core(
     mut st: win32_mscorwks_core.MscorwksCoreState,
     req: port_wave_abi.WaveCallReq,
-) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys, win32_mscorwks_core.MscorwksCoreHost } {
+) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys, win32_mscorwks_core.MscorwksCoreHost, win32_rt_base.GuestIo } {
     let a = win32_mscorwks_core.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
-    reply_opt_u64(win32_mscorwks_core.dispatch_va_with_host(mut st, req.va, a))
+    reply_opt_u64(win32_mscorwks_core.dispatch_va_with_host_io(mut st, req.va, a))
 }
 
 priv linear struct LeaseCtx_mscorwks_core {
@@ -324,6 +326,7 @@ priv fn dispatch_pkg_mscorwks_core(
 ) -> DispatchSlotOutcome needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     let lease_meta = new_lease_meta()
     let lease_ctx = LeaseCtx_mscorwks_core { sh: sh.share(), meta: lease_meta.share(), timeout_ns: 0u64 }
@@ -365,9 +368,9 @@ priv fn dispatch_pkg_mscorwks_core(
 priv fn dispatch_body_mscorwks_ext(
     mut st: win32_mscorwks_ext.MscorwksExtState,
     req: port_wave_abi.WaveCallReq,
-) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys, win32_mscorwks_ext.MscorwksExtHost } {
+) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys, win32_mscorwks_ext.MscorwksExtHost, win32_rt_base.GuestIo } {
     let a = win32_mscorwks_ext.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
-    reply_opt_u64(win32_mscorwks_ext.dispatch_va_with_host(mut st, req.va, a))
+    reply_opt_u64(win32_mscorwks_ext.dispatch_va_with_host_io(mut st, req.va, a))
 }
 
 priv fn dispatch_pkg_mscorwks_ext(
@@ -376,6 +379,7 @@ priv fn dispatch_pkg_mscorwks_ext(
 ) -> DispatchSlotOutcome needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     sh.with { tbl =>
         match tbl.claim<Vec<win32_mscorwks_ext.MscorwksExtState>>(SLOT_MSCORWKS_EXT, 0u64) {
@@ -394,9 +398,9 @@ priv fn dispatch_pkg_mscorwks_ext(
 priv fn dispatch_body_mscoree_core(
     mut st: win32_mscoree_core.MscoreeCoreState,
     req: port_wave_abi.WaveCallReq,
-) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys, win32_mscoree_core.MscoreeCoreHost } {
+) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys, win32_mscoree_core.MscoreeCoreHost, win32_rt_base.GuestIo } {
     let a = win32_mscoree_core.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
-    reply_opt_u64(win32_mscoree_core.dispatch_va_with_host(mut st, req.va, a))
+    reply_opt_u64(win32_mscoree_core.dispatch_va_with_host_io(mut st, req.va, a))
 }
 
 priv linear struct LeaseCtx_mscoree_core {
@@ -494,6 +498,7 @@ priv fn dispatch_pkg_mscoree_core(
 ) -> DispatchSlotOutcome needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     let lease_meta = new_lease_meta()
     let lease_ctx = LeaseCtx_mscoree_core { sh: sh.share(), meta: lease_meta.share(), timeout_ns: 0u64 }
@@ -535,9 +540,9 @@ priv fn dispatch_pkg_mscoree_core(
 priv fn dispatch_body_mscoree_clr(
     mut st: win32_mscoree_clr.MscoreeClrState,
     req: port_wave_abi.WaveCallReq,
-) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys, win32_mscoree_clr.MscoreeClrHost } {
+) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys, win32_mscoree_clr.MscoreeClrHost, win32_rt_base.GuestIo } {
     let a = win32_mscoree_clr.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
-    reply_opt_u64(win32_mscoree_clr.dispatch_va_with_host(mut st, req.va, a))
+    reply_opt_u64(win32_mscoree_clr.dispatch_va_with_host_io(mut st, req.va, a))
 }
 
 priv linear struct LeaseCtx_mscoree_clr {
@@ -628,6 +633,7 @@ priv fn dispatch_pkg_mscoree_clr(
 ) -> DispatchSlotOutcome needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     let lease_meta = new_lease_meta()
     let lease_ctx = LeaseCtx_mscoree_clr { sh: sh.share(), meta: lease_meta.share(), timeout_ns: 0u64 }
@@ -661,9 +667,9 @@ priv fn dispatch_pkg_mscoree_clr(
 priv fn dispatch_body_t3_dotnet_aux(
     mut st: win32_t3_dotnet_aux.DotnetAuxState,
     req: port_wave_abi.WaveCallReq,
-) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys, win32_t3_dotnet_aux.DotnetAuxHost } {
+) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys, win32_t3_dotnet_aux.DotnetAuxHost, win32_rt_base.GuestIo } {
     let a = win32_t3_dotnet_aux.Win64Args.from_host_call_xmm(req.rcx, req.rdx, req.r8, req.r9, req.rsp, req.xmm0_lo, req.xmm1_lo, req.xmm2_lo, req.xmm3_lo)
-    reply_opt_u64(win32_t3_dotnet_aux.dispatch_va_with_host(mut st, req.va, a))
+    reply_opt_u64(win32_t3_dotnet_aux.dispatch_va_with_host_io(mut st, req.va, a))
 }
 
 priv fn dispatch_pkg_t3_dotnet_aux(
@@ -672,6 +678,7 @@ priv fn dispatch_pkg_t3_dotnet_aux(
 ) -> DispatchSlotOutcome needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     sh.with { tbl =>
         match tbl.claim<Vec<win32_t3_dotnet_aux.DotnetAuxState>>(SLOT_T3_DOTNET_AUX, 0u64) {
@@ -700,6 +707,7 @@ priv fn dispatch_by_slot(
 ) -> DispatchSlotOutcome needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     match slot_of(req.va) {
         0x56u64 => dispatch_pkg_icu_core(sh, req)

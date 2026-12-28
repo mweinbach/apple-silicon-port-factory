@@ -58,6 +58,7 @@ priv layer WaveWined3dCoreHost(
     port_wave_abi.WaveHostSys,
     win32_wined3d_core.Wined3dCoreHost,
     win32_wined3d_ext.Wined3dExtHost,
+    win32_rt_base.GuestIo,
 } {
     defer port_wave_abi.shared_table_release(move sh)
 
@@ -187,15 +188,15 @@ priv layer WaveWined3dCoreHost(
     }
     fn ext_output_get_raster_status(output: u64, status_va: u64) -> i32 {
         wd_with_ext(sh) { mut est =>
-            win32_wined3d_ext.wined3d_output_get_raster_status_impl(est, output, status_va)
+            win32_wined3d_ext.wined3d_output_get_raster_status_impl_io(est, output, status_va)
         } ?? WD_D3DERR_INVALIDCALL
     }
     fn ext_output_gamma(output: u64, ramp_va: u64, set: bool) -> i32 {
-        wd_with_ext(sh) { mut est => win32_wined3d_ext.output_gamma(mut est, output, ramp_va, set) } ?? WD_D3DERR_INVALIDCALL
+        wd_with_ext(sh) { mut est => win32_wined3d_ext.output_gamma_io(mut est, output, ramp_va, set) } ?? WD_D3DERR_INVALIDCALL
     }
     fn ext_get_device_caps(adapter: u64, kind: u32, dst_va: u64) -> i32 {
         wd_with_ext(sh) { mut est =>
-            win32_wined3d_ext.wined3d_get_device_caps_impl(est, adapter, kind, dst_va)
+            win32_wined3d_ext.wined3d_get_device_caps_impl_io(est, adapter, kind, dst_va)
         } ?? WD_D3DERR_INVALIDCALL
     }
     fn ext_decl_info(decl: u64) -> win32_wined3d_core.HostDeclInfo {
@@ -282,7 +283,7 @@ priv layer WaveWined3dCoreHost(
         root: u64, desc: win32_wined3d_core.ChainDesc, window: u64, parent: u64,
     ) -> win32_wined3d_core.HostChainStateCreate {
         wd_with_ext(sh) { mut est =>
-            match win32_wined3d_ext.create_swapchain_state(mut est, root, wd_chain_core_to_ext(desc), window, parent, true) {
+            match win32_wined3d_ext.create_swapchain_state_io(mut est, root, wd_chain_core_to_ext(desc), window, parent, true) {
                 .Ok(handle) => {
                     let out_desc = match win32_wined3d_ext.swapchain_state_desc(est, handle) {
                         .Some(ed) => wd_chain_ext_to_core(ed)
@@ -360,7 +361,7 @@ priv layer WaveWined3dCoreHost(
         } ?? WD_D3DERR_INVALIDCALL
     }
     fn ext_run_command(cmd_id: u64) -> i32 {
-        wd_with_ext(sh) { mut est => win32_wined3d_ext.exec_ext_cmd(mut est, cmd_id) ?? WD_E_NOTIMPL } ?? WD_E_NOTIMPL
+        wd_with_ext(sh) { mut est => win32_wined3d_ext.exec_ext_cmd_io(mut est, cmd_id) ?? WD_E_NOTIMPL } ?? WD_E_NOTIMPL
     }
     fn ext_retain_command(cmd_id: u64) {
         let _ = wd_with_ext(sh) { mut est =>
@@ -436,6 +437,7 @@ priv layer WaveWined3dExtHost(
     port_wave_abi.WaveHostSys,
     win32_wined3d_ext.Wined3dExtHost,
     win32_wined3d_core.Wined3dCoreHost,
+    win32_rt_base.GuestIo,
 } {
     defer port_wave_abi.shared_table_release(move sh)
 
@@ -617,7 +619,7 @@ priv layer WaveWined3dExtHost(
         wd_ext_ops_core_to_ext(move ops)
     }
     fn ctx_enqueue_cmd(ctx: u64, cmd_id: u64) -> i32 {
-        wd_with_core(sh) { mut cst => win32_wined3d_core.ctx_enqueue_ext_command(mut cst, ctx, cmd_id) } ?? WDE_HR_INVALID
+        wd_with_core(sh) { mut cst => win32_wined3d_core.ctx_enqueue_ext_command_io(mut cst, ctx, cmd_id) } ?? WDE_HR_INVALID
     }
     fn ctx_take_cmds(ctx: u64) -> Option<Vec<u64>> { w25_wd_ctx_take_cmds(sh, ctx) }
     fn ctx_extend_cmds(ctx: u64, cmd_ids: [u64]) { w25_wd_ctx_extend_cmds(sh, ctx, cmd_ids) }
@@ -763,7 +765,7 @@ priv layer WaveWined3dExtHost(
     }
     fn vk_new_instance(create_info_va: u64) -> win32_wined3d_ext.HostU64 {
         wd_with_core(sh) { mut cst =>
-            match win32_wined3d_core.vk_create_instance_internal(mut cst, create_info_va) {
+            match win32_wined3d_core.vk_create_instance_internal_io(mut cst, create_info_va) {
                 .Ok(v) => win32_wined3d_ext.HostU64 { hr: 0i32, value: v }
                 .Err(e) => win32_wined3d_ext.HostU64 { hr: e, value: 0u64 }
             }

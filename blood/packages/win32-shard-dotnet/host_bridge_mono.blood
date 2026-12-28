@@ -682,6 +682,7 @@ priv fn wdn_mono_runtime_invoke(
 ) -> win32_t3_dotnet_aux.HostMonoInvokeResult needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     if method == 0u64 { return .Ok { ret: 0u64, exc: 0u64 } }
     sh.with { tbl =>
@@ -722,7 +723,7 @@ priv fn wdn_mono_runtime_invoke(
                                     if slot_ptr == 0u64 || (esz > 0u64 && !wdn_probe(slot_ptr, esz, false)) {
                                         win32_mscoree_clr.default_val_for_sig(pty)
                                     } else {
-                                        win32_mscoree_clr.read_kind_from_va(sk, slot_ptr)
+                                        win32_mscoree_clr.read_kind_from_va_io(sk, slot_ptr)
                                     }
                                 } else {
                                     .Obj(slot_ptr)
@@ -738,7 +739,7 @@ priv fn wdn_mono_runtime_invoke(
                                         let boxed: u64 = 0u64
                                         if std.mem.replace(mut value[0].vm, .None) is .Some(vm2) {
                                             let cid = vm2.class_id_for_sig(asm_id, sig.ret)
-                                            boxed = vm2.box_value(cid, v)
+                                            boxed = vm2.box_value_io(cid, v)
                                             wdn_clr_put_vm(mut value[0], move vm2)
                                         }
                                         .Ok { ret: boxed, exc: 0u64 }
@@ -849,7 +850,7 @@ priv fn wdn_mono_string_new_utf16(
 priv fn wdn_mono_string_to_utf8(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     s_obj: u64,
-) -> win32_t3_dotnet_aux.HostMonoUtf8Result needs { port_guest_mem.GuestMemSys } {
+) -> win32_t3_dotnet_aux.HostMonoUtf8Result needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if s_obj == 0u64 { return .Ptr(0u64) }
     sh.with { tbl =>
         match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
@@ -860,7 +861,7 @@ priv fn wdn_mono_string_to_utf8(
                     match value[0].vm {
                         .Some(vm) => {
                             if vm.heap.slot_for_untrusted(s_obj) is .Some(slot) && vm.heap.entries[slot].kind is .String {
-                                match vm.heap.read_string(s_obj) {
+                                match vm.heap.read_string_io(s_obj) {
                                     .Some(text) => .Owned(move text)
                                     .None => .Ptr(0u64)
                                 }
@@ -1065,7 +1066,7 @@ priv fn wdn_mono_field_set(
     obj: u64,
     field: u64,
     val_va: u64,
-) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys, win32_rt_base.GuestIo } {
     if field == 0u64 { return }
     sh.with { tbl =>
         match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
@@ -1082,7 +1083,7 @@ priv fn wdn_mono_field_set(
                                 if sig.is_value_type() {
                                     let esz = sig.elem_size()
                                     if val_va != 0u64 && (esz == 0u64 || wdn_probe(val_va, esz, false)) {
-                                        vm.fields[fid].static_value = win32_mscoree_clr.read_kind_from_va(kind, val_va)
+                                        vm.fields[fid].static_value = win32_mscoree_clr.read_kind_from_va_io(kind, val_va)
                                     }
                                 } else {
                                     vm.fields[fid].static_value = .Obj(val_va)

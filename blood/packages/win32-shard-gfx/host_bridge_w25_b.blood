@@ -137,6 +137,7 @@ priv fn w25_wd_block_snapshot(
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
     win32_wined3d_core.Wined3dCoreHost,
+    win32_rt_base.GuestIo,
 } {
     if block == 0u64 || device == 0u64 {
         return win32_wined3d_ext.HostBlockSnapshot {}
@@ -265,6 +266,7 @@ priv fn w25_wd_ctx_extend_cmds(
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
     win32_wined3d_core.Wined3dCoreHost,
+    win32_rt_base.GuestIo,
 } {
     if ctx == 0u64 { return }
     for cid in cmd_ids {
@@ -273,13 +275,13 @@ priv fn w25_wd_ctx_extend_cmds(
             // `execute_command_batch` clones commands into `ctx` without taking
             // ownership of `bid`, so drop the ref retained by the caller.
             let _ = wd_with_core(sh) { mut cst =>
-                let _ = win32_wined3d_core.execute_command_batch(mut cst, ctx, bid)
+                let _ = win32_wined3d_core.execute_command_batch_io(mut cst, ctx, bid)
                 ()
             }
             w25_wd_ctx_release_cmd(sh, cid)
         } else {
             let _ = wd_with_core(sh) { mut cst =>
-                let _ = win32_wined3d_core.ctx_enqueue_ext_command(mut cst, ctx, cid)
+                let _ = win32_wined3d_core.ctx_enqueue_ext_command_io(mut cst, ctx, cid)
                 ()
             }
         }
@@ -293,6 +295,7 @@ priv fn w25_wd_ctx_exec_cmd(
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
     win32_wined3d_core.Wined3dCoreHost,
+    win32_rt_base.GuestIo,
 } {
     if (cmd_id & W25_WD_BATCH_FLAG) == 0u64 { return WDE_HR_INVALID }
     let bid = cmd_id & (std.u64.MAX ^ W25_WD_BATCH_FLAG)
@@ -302,7 +305,7 @@ priv fn w25_wd_ctx_exec_cmd(
     let ok = wd_with_core(sh) { mut cst =>
         let a: [u64; 1] = [dev]
         let imm = wd_core_dispatch_name(mut cst, "wined3d_device_get_immediate_context", a) ?? 0u64
-        if imm == 0u64 { false } else { win32_wined3d_core.execute_command_batch(mut cst, imm, bid) }
+        if imm == 0u64 { false } else { win32_wined3d_core.execute_command_batch_io(mut cst, imm, bid) }
     } ?? false
     if ok { 0i32 } else { WDE_HR_INVALID }
 }
@@ -367,6 +370,7 @@ priv fn w25_wd_ctx_extend_cmds_drain(
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
     win32_wined3d_core.Wined3dCoreHost,
+    win32_rt_base.GuestIo,
 } {
     let all = win32_wined3d_ext.HostExtOps {}
     if ctx == 0u64 { return move all }
@@ -374,13 +378,13 @@ priv fn w25_wd_ctx_extend_cmds_drain(
         if (cid & W25_WD_BATCH_FLAG) != 0u64 {
             let bid = cid & (std.u64.MAX ^ W25_WD_BATCH_FLAG)
             let ops = wd_with_core(sh) { mut cst =>
-                win32_wined3d_core.extend_command_batch_drain_ext(mut cst, ctx, bid)
+                win32_wined3d_core.extend_command_batch_drain_ext_io(mut cst, ctx, bid)
             } ?? win32_wined3d_core.DeferredExtOps {}
             wd_ext_ops_append(mut all, wd_ext_ops_core_to_ext(move ops))
             wd_ext_ops_append(mut all, w25_wd_ctx_release_cmd_drain(sh, cid))
         } else {
             let _ = wd_with_core(sh) { mut cst =>
-                let _ = win32_wined3d_core.ctx_enqueue_ext_command(mut cst, ctx, cid)
+                let _ = win32_wined3d_core.ctx_enqueue_ext_command_io(mut cst, ctx, cid)
                 ()
             }
         }
@@ -418,11 +422,12 @@ priv fn w25_wd_ctx_step_cmd_batch(
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
     win32_wined3d_core.Wined3dCoreHost,
+    win32_rt_base.GuestIo,
 } {
     if (batch_id & W25_WD_TEMP_BATCH_FLAG) == 0u64 { return win32_wined3d_ext.HostBatchStep {} }
     let bid = batch_id & (std.u64.MAX ^ W25_WD_TEMP_BATCH_FLAG)
     let sr = wd_with_core(sh) { mut cst =>
-        win32_wined3d_core.step_command_batch(mut cst, bid, idx)
+        win32_wined3d_core.step_command_batch_io(mut cst, bid, idx)
     } ?? win32_wined3d_core.BatchStepResult {}
     win32_wined3d_ext.HostBatchStep {
         status: sr.status

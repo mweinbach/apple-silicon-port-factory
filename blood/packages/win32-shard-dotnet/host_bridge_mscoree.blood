@@ -55,8 +55,8 @@ priv fn wdn_ro_reopen_with_wave(
     flags: u32,
 ) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     let ah = sh.share()
-    provide { WaveDotnetAuxHost(move ah) } {
-        win32_t3_dotnet_aux.rometadata_reopen_scope_with_host(mut st, scope_va, data_va, size, flags)
+    provide { WaveDotnetAuxHost(move ah), port_wave_abi.WaveGuestIo } {
+        win32_t3_dotnet_aux.rometadata_reopen_scope_with_host_io(mut st, scope_va, data_va, size, flags)
     }
 }
 
@@ -341,7 +341,10 @@ priv layer WaveMscoreeCoreHost(
         path: str,
         iid: [u8; 16],
     ) -> win32_mscoree_core.HostU64HrResult {
-        match wdn_ro_open_scope(sh, bytes, path, iid) {
+        let opened = provide { port_wave_abi.WaveGuestIo } {
+            wdn_ro_open_scope(sh, bytes, path, iid)
+        }
+        match opened {
             .Some(.Ok(ptr)) => .Ok(ptr)
             .Some(.Err(hr)) => .Err(hr)
             .None => .Unavailable
@@ -735,26 +738,28 @@ priv layer WaveMscoreeClrHost(
         let .Some(sc) = wdn_alloc_scratch(32u64) else { return .None }
         defer wdn_free_scratch(sc)
         port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
-        sh.with { tbl =>
-            match tbl.claim<Vec<win32_mscoree_core.MscoreeCoreState>>(SLOT_MSCOREE_CORE, 0u64) {
-                .Claimed { lease, value } => {
-                    let ready = true
-                    if value.is_empty() {
-                        if (try win32_mscoree_core.MscoreeCoreState.new()) is .Ok(fresh) {
-                            value.push(move fresh)
-                        } else {
-                            ready = false
+        provide { port_wave_abi.WaveGuestIo } {
+            sh.with { tbl =>
+                match tbl.claim<Vec<win32_mscoree_core.MscoreeCoreState>>(SLOT_MSCOREE_CORE, 0u64) {
+                    .Claimed { lease, value } => {
+                        let ready = true
+                        if value.is_empty() {
+                            if (try win32_mscoree_core.MscoreeCoreState.new()) is .Ok(fresh) {
+                                value.push(move fresh)
+                            } else {
+                                ready = false
+                            }
                         }
+                        let res = if ready && win32_mscoree_core.strong_name_publish_buffer_io(mut value[0], sc.0, sc.0 + 8u64, data).is_ok() {
+                            .Some(port_guest_mem.GuestMemSys.rd_u64(sc.0))
+                        } else {
+                            .None
+                        }
+                        tbl.release<Vec<win32_mscoree_core.MscoreeCoreState>>(SLOT_MSCOREE_CORE, move lease, move value)
+                        res
                     }
-                    let res = if ready && win32_mscoree_core.strong_name_publish_buffer(mut value[0], sc.0, sc.0 + 8u64, data).is_ok() {
-                        .Some(port_guest_mem.GuestMemSys.rd_u64(sc.0))
-                    } else {
-                        .None
-                    }
-                    tbl.release<Vec<win32_mscoree_core.MscoreeCoreState>>(SLOT_MSCOREE_CORE, move lease, move value)
-                    res
+                    .Reentrant | .Contended | .Invalid => .None
                 }
-                .Reentrant | .Contended | .Invalid => .None
             }
         }
     }
@@ -996,6 +1001,7 @@ priv layer WaveDotnetAuxHost(
 ): win32_t3_dotnet_aux.DotnetAuxHost needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     defer port_wave_abi.shared_table_release(move sh)
 
@@ -1382,13 +1388,13 @@ priv fn wdn_w27_mono_config_parse(
 priv fn wdn_w27_mono_jit_cleanup(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     domain: u64,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if domain == 0u64 { return }
     sh.with { tbl =>
         match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
             .Claimed { lease, value } => {
                 if !value.is_empty() && !value[0].destroyed {
-                    let _ = win32_mscoree_clr.vm_mono_jit_cleanup(mut value[0], domain)
+                    let _ = win32_mscoree_clr.vm_mono_jit_cleanup_io(mut value[0], domain)
                 }
                 tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
             }

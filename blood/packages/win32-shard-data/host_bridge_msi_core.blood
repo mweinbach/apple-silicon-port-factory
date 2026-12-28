@@ -241,7 +241,7 @@ priv layer WaveMsiCoreHost(
         defer wb_scratch_free(sc)
         if (try port_guest_mem.write_from(sc, riid_le)).is_err() { return win32_msi_core.HostComCreate {} }
         wb_wr_u64(sc + 16u64, 0u64)
-        provide { WaveMsiBHost(sh) } {
+        provide { WaveMsiBHost(sh), port_wave_abi.WaveGuestIo } {
             sh.with { tbl =>
                 match tbl.try_claim<Vec<win32_msi_b.MsiBState>>(SLOT_MSI_B) {
                     .Claimed { lease, value } => {
@@ -250,7 +250,7 @@ priv layer WaveMsiCoreHost(
                         let res = if obj == 0u64 {
                             win32_msi_core.HostComCreate { hr: -0x7FF8_FFF2i32, iface_va: 0u64 }
                         } else {
-                            let hr = win32_msi_b.auto_obj_qi(mut value[0], obj, sc, sc + 16u64)
+                            let hr = win32_msi_b.auto_obj_qi_io(mut value[0], obj, sc, sc + 16u64)
                             let _ = win32_msi_b.auto_obj_release(mut value[0], obj)
                             let out_va = if hr >= 0i32 { wb_rd_u64(sc + 16u64) } else { 0u64 }
                             win32_msi_core.HostComCreate { hr, iface_va: out_va }

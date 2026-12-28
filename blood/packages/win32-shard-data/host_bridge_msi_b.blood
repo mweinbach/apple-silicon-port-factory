@@ -1027,12 +1027,12 @@ priv layer WaveMsiBHost(
         defer { wb_scratch_free(pva); wb_scratch_free(hva) }
         if pva == 0u64 || hva == 0u64 { return .Err(WB_ERR_NOT_ENOUGH_MEM) }
         wb_wr_u32(hva, 0u32)
-        provide { WaveMsiCoreHost(sh) } {
+        provide { WaveMsiCoreHost(sh), port_wave_abi.WaveGuestIo } {
             sh.with { tbl =>
                 match tbl.try_claim<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE) {
                     .Claimed { lease, value } => {
                         if value.is_empty() { value.push(win32_msi_core.MsiCoreState.new()) }
-                        let rc = win32_msi_core.msi_open_product(mut value[0], pva, hva, true)
+                        let rc = win32_msi_core.msi_open_product_io(mut value[0], pva, hva, true)
                         tbl.release<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE, move lease, move value)
                         if rc == 0u32 { .Ok(wb_rd_u32(hva)) } else { .Err(rc) }
                     }
@@ -1084,7 +1084,10 @@ priv layer WaveMsiBHost(
         if va == 0u64 { return .None }
         defer wb_scratch_free(va)
         wb_wr_u32(va, 20u32)
-        if win32_msi_core.msi_dll_get_version(va) < 0i32 { return .None }
+        let hr = provide { port_wave_abi.WaveGuestIo } {
+            win32_msi_core.msi_dll_get_version_io(va)
+        }
+        if hr < 0i32 { return .None }
         let maj = wb_rd_u32(va + 4u64)
         let min = wb_rd_u32(va + 8u64)
         let bld = wb_rd_u32(va + 12u64)

@@ -59,9 +59,9 @@ priv fn init_fault() -> port_wave_abi.WaveCallReply {
 priv fn dispatch_body_setupapi_core(
     mut st: win32_setupapi_core.SetupApiCoreState,
     req: port_wave_abi.WaveCallReq,
-) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys, win32_setupapi_core.SetupApiCoreHost } {
+) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys, win32_setupapi_core.SetupApiCoreHost, win32_rt_base.GuestIo } {
     let a = win32_setupapi_core.Win64Args.from_regs(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
-    reply_opt_u64(win32_setupapi_core.dispatch_va_with_host(mut st, req.va, a))
+    reply_opt_u64(win32_setupapi_core.dispatch_va_with_host_io(mut st, req.va, a))
 }
 
 priv linear struct LeaseCtx_setupapi_core {
@@ -152,6 +152,7 @@ priv fn dispatch_pkg_setupapi_core(
 ) -> DispatchSlotOutcome needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     let lease_meta = new_lease_meta()
     let lease_ctx = LeaseCtx_setupapi_core { sh: sh.share(), meta: lease_meta.share(), timeout_ns: 0u64 }
@@ -185,9 +186,9 @@ priv fn dispatch_pkg_setupapi_core(
 priv fn dispatch_body_setupapi_b(
     mut st: win32_setupapi_b.SetupApiBState,
     req: port_wave_abi.WaveCallReq,
-) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys, win32_setupapi_b.SetupApiBHost } {
+) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys, win32_setupapi_b.SetupApiBHost, win32_rt_base.GuestIo } {
     let a = win32_setupapi_b.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
-    reply_opt_u64(win32_setupapi_b.dispatch_token_with_host(mut st, req.va, a))
+    reply_opt_u64(win32_setupapi_b.dispatch_token_with_host_io(mut st, req.va, a))
 }
 
 priv fn dispatch_pkg_setupapi_b(
@@ -196,6 +197,7 @@ priv fn dispatch_pkg_setupapi_b(
 ) -> DispatchSlotOutcome needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     sh.with { tbl =>
         match tbl.claim<Vec<win32_setupapi_b.SetupApiBState>>(SLOT_SETUPAPI_B, 0u64) {
@@ -214,9 +216,9 @@ priv fn dispatch_pkg_setupapi_b(
 priv fn dispatch_body_dbghelp_ext(
     mut st: win32_dbghelp_ext.DbghelpExtState,
     req: port_wave_abi.WaveCallReq,
-) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys, win32_dbghelp_ext.DbghelpExtHost } {
+) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys, win32_dbghelp_ext.DbghelpExtHost, win32_rt_base.GuestIo } {
     let a = win32_dbghelp_ext.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
-    reply_opt_u64(win32_dbghelp_ext.dispatch_va_with_host(mut st, req.va, a))
+    reply_opt_u64(win32_dbghelp_ext.dispatch_va_with_host_io(mut st, req.va, a))
 }
 
 priv linear struct LeaseCtx_dbghelp_ext {
@@ -314,6 +316,7 @@ priv fn dispatch_pkg_dbghelp_ext(
 ) -> DispatchSlotOutcome needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     let lease_meta = new_lease_meta()
     let lease_ctx = LeaseCtx_dbghelp_ext { sh: sh.share(), meta: lease_meta.share(), timeout_ns: 0u64 }
@@ -355,13 +358,13 @@ priv fn dispatch_pkg_dbghelp_ext(
 priv fn dispatch_body_pdh_perf_ext(
     mut st: win32_pdh_perf_ext.PdhPerfExtState,
     req: port_wave_abi.WaveCallReq,
-) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys, win32_pdh_perf_ext.PdhPerfExtHost } {
+) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys, win32_pdh_perf_ext.PdhPerfExtHost, win32_rt_base.GuestIo } {
     let a = win32_pdh_perf_ext.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
     a.xmm0 = req.xmm0_lo
     a.xmm1 = req.xmm1_lo
     a.xmm2 = req.xmm2_lo
     a.xmm3 = req.xmm3_lo
-    match win32_pdh_perf_ext.dispatch_va_with_host(mut st, req.va, a) {
+    match win32_pdh_perf_ext.dispatch_va_with_host_io(mut st, req.va, a) {
         .Some(r) => reply_xmm_or_rax(r.rax, r.xmm0, r.returns_xmm0)
         .None => port_wave_abi.WaveCallReply.unhandled()
     }
@@ -462,6 +465,7 @@ priv fn dispatch_pkg_pdh_perf_ext(
 ) -> DispatchSlotOutcome needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     let lease_meta = new_lease_meta()
     let lease_ctx = LeaseCtx_pdh_perf_ext { sh: sh.share(), meta: lease_meta.share(), timeout_ns: 0u64 }
@@ -503,9 +507,9 @@ priv fn dispatch_pkg_pdh_perf_ext(
 priv fn dispatch_body_t3_diag_wmi_1(
     mut st: win32_t3_diag_wmi_1.DiagWmi1State,
     req: port_wave_abi.WaveCallReq,
-) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys, win32_t3_diag_wmi_1.DiagWmi1Host } {
+) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys, win32_t3_diag_wmi_1.DiagWmi1Host, win32_rt_base.GuestIo } {
     let a = win32_t3_diag_wmi_1.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
-    reply_opt_u64(win32_t3_diag_wmi_1.dispatch_va_with_host(mut st, req.va, a))
+    reply_opt_u64(win32_t3_diag_wmi_1.dispatch_va_with_host_io(mut st, req.va, a))
 }
 
 priv linear struct LeaseCtx_t3_diag_wmi_1 {
@@ -596,6 +600,7 @@ priv fn dispatch_pkg_t3_diag_wmi_1(
 ) -> DispatchSlotOutcome needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     let lease_meta = new_lease_meta()
     let lease_ctx = LeaseCtx_t3_diag_wmi_1 { sh: sh.share(), meta: lease_meta.share(), timeout_ns: 0u64 }
@@ -629,9 +634,9 @@ priv fn dispatch_pkg_t3_diag_wmi_1(
 priv fn dispatch_body_t3_diag_wmi_2(
     mut st: win32_t3_diag_wmi_2.DiagWmi2State,
     req: port_wave_abi.WaveCallReq,
-) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys, win32_t3_diag_wmi_2.DiagWmi2Host } {
+) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys, win32_t3_diag_wmi_2.DiagWmi2Host, win32_rt_base.GuestIo } {
     let a = win32_t3_diag_wmi_2.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
-    reply_opt_u64(win32_t3_diag_wmi_2.dispatch_va_with_host(mut st, req.va, a))
+    reply_opt_u64(win32_t3_diag_wmi_2.dispatch_va_with_host_io(mut st, req.va, a))
 }
 
 priv fn dispatch_pkg_t3_diag_wmi_2(
@@ -640,6 +645,7 @@ priv fn dispatch_pkg_t3_diag_wmi_2(
 ) -> DispatchSlotOutcome needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     sh.with { tbl =>
         match tbl.claim<Vec<win32_t3_diag_wmi_2.DiagWmi2State>>(SLOT_T3_DIAG_WMI_2, 0u64) {
@@ -665,10 +671,10 @@ priv fn dispatch_pkg_t3_diag_wmi_2(
 priv fn dispatch_body_t3_diag_wmi_3(
     mut st: win32_t3_diag_wmi_3.DiagWmi3State,
     req: port_wave_abi.WaveCallReq,
-) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys, win32_t3_diag_wmi_3.DiagWmi3Host } {
+) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys, win32_t3_diag_wmi_3.DiagWmi3Host, win32_rt_base.GuestIo } {
     let a = win32_t3_diag_wmi_3.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
     let xmm = win32_t3_diag_wmi_3.Win64XmmArgs.new(req.xmm0_lo, req.xmm1_lo, req.xmm2_lo, req.xmm3_lo)
-    match win32_t3_diag_wmi_3.dispatch_va_xmm_with_host(mut st, req.va, a, xmm) {
+    match win32_t3_diag_wmi_3.dispatch_va_xmm_with_host_io(mut st, req.va, a, xmm) {
         .Some(r) => reply_xmm_or_rax(r.rax, r.xmm0, r.returns_xmm0)
         .None => port_wave_abi.WaveCallReply.unhandled()
     }
@@ -680,6 +686,7 @@ priv fn dispatch_pkg_t3_diag_wmi_3(
 ) -> DispatchSlotOutcome needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     sh.with { tbl =>
         match tbl.claim<Vec<win32_t3_diag_wmi_3.DiagWmi3State>>(SLOT_T3_DIAG_WMI_3, 0u64) {
@@ -701,6 +708,7 @@ priv fn dispatch_by_slot(
 ) -> DispatchSlotOutcome needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     match slot_of(req.va) {
         0x0Fu64 => dispatch_pkg_setupapi_core(sh, req)

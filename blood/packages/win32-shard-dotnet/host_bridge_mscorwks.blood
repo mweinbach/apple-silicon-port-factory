@@ -644,11 +644,11 @@ priv layer WaveMscorwksCoreHost(
     fn regasm_run_override(hmod: u64, unregister: bool) -> win32_mscorwks_core.HostI32Result {
         // Call `mscoree`'s workstation helper directly so shim `runtime_bind` is
         // skipped (`#1515`) without re-entering `SLOT_MSCOREE_CORE`.
-        provide { WaveMscoreeCoreHost(sh.share()) } {
+        provide { WaveMscoreeCoreHost(sh.share()), port_wave_abi.WaveGuestIo } {
             let hr = if unregister {
-                win32_mscoree_core.workstation_ee_dll_unregister_server(hmod)
+                win32_mscoree_core.workstation_ee_dll_unregister_server_io(hmod)
             } else {
-                win32_mscoree_core.workstation_ee_dll_register_server(hmod)
+                win32_mscoree_core.workstation_ee_dll_register_server_io(hmod)
             }
             .Handled(hr)
         }
@@ -790,7 +790,10 @@ priv layer WaveMscorwksExtHost(
         name: str,
         riid: port_bytes.Guid,
     ) -> win32_mscorwks_ext.HostPtrResult {
-        match wdn_ro_open_scope(sh, bytes, name, wdn_pb_bytes(riid)) {
+        let opened = provide { port_wave_abi.WaveGuestIo } {
+            wdn_ro_open_scope(sh, bytes, name, wdn_pb_bytes(riid))
+        }
+        match opened {
             .Some(.Ok(ptr)) => win32_mscorwks_ext.HostPtrResult { hr: win32_abi_core.S_OK, ptr }
             .Some(.Err(hr)) => win32_mscorwks_ext.HostPtrResult { hr, ptr: 0u64 }
             .None => win32_mscorwks_ext.HostPtrResult { hr: WDN_E_NOTIMPL, ptr: 0u64 }

@@ -13,6 +13,7 @@ priv fn bridge_msi_core(
 ) -> port_wave_abi.WaveCallReply needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     let rid = win32_msi_core.repl_id_from_default_va(req.va)
     if rid == .Some(win32_msi_core.REPL_ID_SET_INTERNAL_UI) {
@@ -110,6 +111,7 @@ priv fn bridge_msi_b(
 ) -> port_wave_abi.WaveCallReply needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     provide { WaveMsiBHost(sh) } {
         dispatch_body_msi_b(mut st, req)
@@ -123,6 +125,7 @@ priv fn bridge_msi_c(
 ) -> port_wave_abi.WaveCallReply needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     let reply = provide { WaveMsiCHost(sh) } {
         dispatch_body_msi_c(mut st, req)
@@ -162,6 +165,7 @@ priv fn bridge_winsqlite3_ext(
 ) -> port_wave_abi.WaveCallReply needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     let id_opt = win32_winsqlite3_ext.export_id_from_va(
         win32_winsqlite3_ext.DISPATCH_BASE,
@@ -206,6 +210,7 @@ priv fn bridge_esent_ext(
 ) -> port_wave_abi.WaveCallReply needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     provide { WaveEsentExtHost } {
         dispatch_body_esent_ext(mut st, req)
@@ -219,6 +224,7 @@ priv fn bridge_odbc_ext(
 ) -> port_wave_abi.WaveCallReply needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     provide { WaveOdbcExtHost } {
         dispatch_body_odbc_ext(mut st, req)
@@ -231,11 +237,12 @@ priv fn try_bridge_unlocked_msi_core(
 ) -> UnlockedDispatchOutcome needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
     win32_msi_core.MsiCoreStateLease,
 } {
     let a = win32_msi_core.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
     let res = provide { WaveMsiCoreHost(sh) } {
-        win32_msi_core.try_dispatch_unlocked(req.va, a)
+        win32_msi_core.try_dispatch_unlocked_io(req.va, a)
     }
     match res {
         .Handled(rax) => .Replied(port_wave_abi.WaveCallReply.continue_rax(rax))
@@ -250,11 +257,12 @@ priv fn try_bridge_unlocked_msi_c(
 ) -> UnlockedDispatchOutcome needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
     win32_msi_c.MsiCStateLease,
 } {
     let a = win32_msi_c.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
     let res = provide { WaveMsiCHost(sh) } {
-        win32_msi_c.try_dispatch_unlocked(req.va, a)
+        win32_msi_c.try_dispatch_unlocked_io(req.va, a)
     }
     match res {
         .Handled(rax) => .Replied(port_wave_abi.WaveCallReply.continue_rax(rax))
@@ -269,11 +277,12 @@ priv fn try_bridge_unlocked_esent_ext(
 ) -> UnlockedDispatchOutcome needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
     win32_esent_ext.EsentExtStateLease,
 } {
     let a = win32_esent_ext.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
     let res = provide { WaveEsentExtHost } {
-        win32_esent_ext.try_dispatch_unlocked(req.va, a)
+        win32_esent_ext.try_dispatch_unlocked_io(req.va, a)
     }
     match res {
         .Handled(rax) => .Replied(port_wave_abi.WaveCallReply.continue_rax(rax))
@@ -288,11 +297,12 @@ priv fn try_bridge_unlocked_odbc_ext(
 ) -> UnlockedDispatchOutcome needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
     win32_odbc_ext.OdbcExtStateLease,
 } {
     let a = win32_odbc_ext.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
     let res = provide { WaveOdbcExtHost } {
-        win32_odbc_ext.try_dispatch_unlocked(req.va, a)
+        win32_odbc_ext.try_dispatch_unlocked_io(req.va, a)
     }
     match res {
         .Handled(rax) => .Replied(port_wave_abi.WaveCallReply.continue_rax(rax))
@@ -307,6 +317,7 @@ priv fn try_bridge_unlocked_winsqlite3_ext(
 ) -> UnlockedDispatchOutcome needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
     win32_winsqlite3_ext.Winsqlite3ExtStateLease,
 } {
     let id_opt = win32_winsqlite3_ext.export_id_from_va(
@@ -340,7 +351,7 @@ priv fn try_bridge_unlocked_winsqlite3_ext(
         }
     }
     let res = provide { WaveWinsqlite3Host(pending) } {
-        win32_winsqlite3_ext.try_dispatch_unlocked(req.va, a)
+        win32_winsqlite3_ext.try_dispatch_unlocked_io(req.va, a)
     }
     if prev_vtab is .Some(old) {
         if win32_winsqlite3_ext.Winsqlite3ExtStateLease.take() is .Some(st) {
@@ -389,8 +400,8 @@ priv fn msi_c_run_custom_action_unlocked(
     if sh.with({ tbl => tbl.is_owned_by_self(SLOT_MSI_C) }) { return fallback }
     let meta = new_lease_meta()
     let ctx = LeaseCtx_msi_c { sh: sh.share(), meta: meta.share(), timeout_ns: 0u64 }
-    let out = provide { SlotLease_msi_c(move ctx), WaveMsiCHost(sh) } {
-        win32_msi_c.custom_action_unlocked(h_install, action)
+    let out = provide { SlotLease_msi_c(move ctx), WaveMsiCHost(sh), port_wave_abi.WaveGuestIo } {
+        win32_msi_c.custom_action_unlocked_io(h_install, action)
     }
     std.sync.Shared.release(move meta)
     match out {
@@ -408,8 +419,8 @@ priv fn msi_c_ui_show_error_unlocked(
     if sh.with({ tbl => tbl.is_owned_by_self(SLOT_MSI_C) }) { return }
     let meta = new_lease_meta()
     let ctx = LeaseCtx_msi_c { sh: sh.share(), meta: meta.share(), timeout_ns: 0u64 }
-    let _ = provide { SlotLease_msi_c(move ctx), WaveMsiCHost(sh) } {
-        win32_msi_c.ui_show_error_unlocked(level, code, text)
+    let _ = provide { SlotLease_msi_c(move ctx), WaveMsiCHost(sh), port_wave_abi.WaveGuestIo } {
+        win32_msi_c.ui_show_error_unlocked_io(level, code, text)
     }
     std.sync.Shared.release(move meta)
 }

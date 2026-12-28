@@ -151,14 +151,14 @@ priv fn nb_query_emulated_domains_sibling(
     if out_va == 0u64 { return [] }
     defer nb_scratch_free(out_va)
     let sh_inner = sh.share()
-    let (rows, ext_ptr): (Vec<win32_netapi32_core.HostEmulatedDomain>, u64) = provide { WaveNetApi32BHost(move sh_inner) } {
+    let (rows, ext_ptr): (Vec<win32_netapi32_core.HostEmulatedDomain>, u64) = provide { WaveNetApi32BHost(move sh_inner), port_wave_abi.WaveGuestIo } {
         sh.with { tbl =>
             match tbl.try_claim<Vec<win32_netapi32_b.NetApi32BState>>(SLOT_NETAPI32_B) {
                 .Claimed { lease, value } => {
                     let res: Vec<win32_netapi32_core.HostEmulatedDomain> = []
                     let free_after: u64 = 0u64
                     if !value.is_empty() {
-                        let st_code = win32_netapi32_b.op_i_browser_query_emulated_domains(mut value[0], 0u64, out_va, out_va + 8u64)
+                        let st_code = win32_netapi32_b.op_i_browser_query_emulated_domains_io(mut value[0], 0u64, out_va, out_va + 8u64)
                         let ptr = port_guest_mem.GuestMemSys.rd_u64(out_va)
                         let cnt = port_guest_mem.GuestMemSys.rd_u32(out_va + 8u64).to_u64()
                         if st_code == 0u32 && ptr != 0u64 {
@@ -565,12 +565,12 @@ priv fn nb_browser_server_enum_sibling(
     defer nb_scratch_free(meta)
     if meta == 0u64 { return .Err(NB_ERR_CALL_NOT_IMPLEMENTED) }
     let sh_inner = sh.share()
-    let (res, ext_ptr): (Result<Vec<win32_netapi32_b.HostServerRow>, u32>, u64) = provide { WaveNetApi32CoreHost(move sh_inner) } {
+    let (res, ext_ptr): (Result<Vec<win32_netapi32_b.HostServerRow>, u32>, u64) = provide { WaveNetApi32CoreHost(move sh_inner), port_wave_abi.WaveGuestIo } {
         sh.with { tbl =>
             match tbl.try_claim<Vec<win32_netapi32_core.NetApi32CoreState>>(SLOT_NETAPI32_CORE) {
                 .Claimed { lease, value } => {
                     if value.is_empty() { value.push(win32_netapi32_core.NetApi32CoreState.new()) }
-                    let st_code = win32_netapi32_core.api_i_browser_server_enum(
+                    let st_code = win32_netapi32_core.api_i_browser_server_enum_io(
                         mut value[0], srv_v, tr_v, 0u64, level, meta, 0xFFFF_FFFFu32,
                         meta + 8u64, meta + 12u64, server_type, dom_v, meta + 16u64,
                     )
