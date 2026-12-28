@@ -33,6 +33,14 @@ pub fn ClrVm.set_hostfxr_error_writer(mut vm: ClrVm, cb_va: u64) -> u64 {
     prev
 }
 
+/// Register (or clear with `0`) the Unity Mono `vprintf` callback VA on `ClrVm`,
+/// returning the previously stored callback VA.
+pub fn ClrVm.set_mono_unity_vprintf(mut vm: ClrVm, cb_va: u64) -> u64 {
+    let prev = vm.mono_unity_vprintf
+    vm.mono_unity_vprintf = cb_va
+    prev
+}
+
 /// State-level CoreCLR error-writer setter returning the previous writer VA.
 pub fn vm_set_coreclr_error_writer(mut st: MscoreeClrState, cb_va: u64) -> u64 needs {
     port_guest_mem.GuestMemSys,
@@ -51,6 +59,19 @@ pub fn vm_set_hostfxr_error_writer(mut st: MscoreeClrState, cb_va: u64) -> u64 n
     ensure_vm_initialized(mut st)
     let .Some(vm) = std.mem.replace(mut st.vm, .None) else { return 0u64 }
     let prev = vm.set_hostfxr_error_writer(cb_va)
+    st.vm = .Some(move vm)
+    prev
+}
+
+/// State-level Unity Mono `vprintf` callback setter returning the previous VA.
+/// Clearing with `0` before the VM is initialized is a no-op returning `0`.
+pub fn vm_set_mono_unity_vprintf(mut st: MscoreeClrState, cb_va: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+} {
+    if cb_va == 0u64 && st.vm.is_none() { return 0u64 }
+    ensure_vm_initialized(mut st)
+    let .Some(vm) = std.mem.replace(mut st.vm, .None) else { return 0u64 }
+    let prev = vm.set_mono_unity_vprintf(cb_va)
     st.vm = .Some(move vm)
     prev
 }

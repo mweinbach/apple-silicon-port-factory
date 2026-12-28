@@ -1191,8 +1191,17 @@ priv layer WaveDotnetAuxHost(
     }
     fn hostfxr_get_properties(c: u64) -> win32_t3_dotnet_aux.HostPropsResult { wdn_fxr_get_props(c) }
     fn hostfxr_close(c: u64) -> win32_t3_dotnet_aux.HostHrResult { wdn_fxr_close(sh, c) }
-    fn hostfxr_main_native(_a: [str]) -> win32_t3_dotnet_aux.HostHrResult { .Unavailable }
-    fn hostfxr_main_startupinfo_native(_a: [str], _h: Option<str>, _r: Option<str>, _p: Option<str>) -> win32_t3_dotnet_aux.HostHrResult { .Unavailable }
+    fn hostfxr_main_native(args: [str]) -> win32_t3_dotnet_aux.HostHrResult {
+        wdn_w28_hostfxr_main(args, false, .None, .None, .None)
+    }
+    fn hostfxr_main_startupinfo_native(
+        args: [str],
+        host_path: Option<str>,
+        dotnet_root: Option<str>,
+        app_path: Option<str>,
+    ) -> win32_t3_dotnet_aux.HostHrResult {
+        wdn_w28_hostfxr_main(args, true, host_path, dotnet_root, app_path)
+    }
 
     fn mono_set_dirs(a: Option<str>, c: Option<str>) { wdn_mono_set_dirs(sh, a, c) }
     fn mono_set_assemblies_path(p: Option<str>) { wdn_mono_set_assemblies_path(sh, p) }
@@ -1271,7 +1280,7 @@ priv layer WaveDotnetAuxHost(
     fn mono_gchandle_get_target(gchandle: u32) -> u64 { wdn_mono_ptr_lookup(sh, 17u32, gchandle.to_u64()) }
     fn mono_gchandle_free(gchandle: u32) { wdn_mono_gchandle_free(sh, gchandle) }
     fn mono_builtin_class(which: u8) -> u64 { wdn_mono_builtin_class(sh, which) }
-    fn mono_unity_set_vprintf_func(_fn_ptr: u64) {}
+    fn mono_unity_set_vprintf_func(fn_ptr: u64) { wdn_w28_mono_set_vprintf(sh, fn_ptr) }
 }
 
 priv const WDN_W27_MONO_CFG_MAX_BYTES: u64 = 1u64 * 1024u64 * 1024u64
@@ -1386,4 +1395,114 @@ priv fn wdn_w27_mono_jit_cleanup(
             .Reentrant | .Contended | .Invalid => ()
         }
     }
+}
+
+priv const WDN_W28_SUBOP_HOSTFXR_MAIN: u64 = 110u64
+priv const WDN_W28_SUBOP_HOSTFXR_MAIN_STARTUPINFO: u64 = 111u64
+priv const WDN_W28_SUBOP_MONO_SET_VPRINTF: u64 = 112u64
+priv const WDN_W28_HOSTFXR_MAX_ARGC: u64 = 1024u64
+priv const WDN_W28_HOSTFXR_MAX_PAYLOAD: u64 = 1024u64 * 1024u64
+priv const WDN_W28_OPT_NONE: u32 = 0xFFFF_FFFFu32
+priv const WDN_W28_KEY_MONO_VPRINTF: u64 = 2u64
+
+priv fn wdn_w28_push_lp32(mut b: std.bytes.Bytes, s: str) -> bool {
+    let n = s.len()
+    if n >= WDN_W28_OPT_NONE.to_u64() { return false }
+    if n + 4u64 > WDN_W28_HOSTFXR_MAX_PAYLOAD || b.len() > WDN_W28_HOSTFXR_MAX_PAYLOAD - (n + 4u64) {
+        return false
+    }
+    b.push_u32_le(n.to_u32())
+    b.push_str(s)
+    true
+}
+
+priv fn wdn_w28_push_opt_lp32(mut b: std.bytes.Bytes, s_opt: Option<str>) -> bool {
+    match s_opt {
+        .Some(s) => wdn_w28_push_lp32(mut b, s)
+        .None => {
+            if b.len() > WDN_W28_HOSTFXR_MAX_PAYLOAD - 4u64 { return false }
+            b.push_u32_le(WDN_W28_OPT_NONE)
+            true
+        }
+    }
+}
+
+priv fn wdn_w28_hostfxr_main(
+    args: [str],
+    with_startupinfo: bool,
+    host_path: Option<str>,
+    dotnet_root: Option<str>,
+    app_path: Option<str>,
+) -> win32_t3_dotnet_aux.HostHrResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let argc = args.len()
+    if argc > WDN_W28_HOSTFXR_MAX_ARGC {
+        return .Unavailable
+    }
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    b.push_u32_le(argc.to_u32())
+    for i in 0u64..argc {
+        if !wdn_w28_push_lp32(mut b, args[i]) { return .Unavailable }
+    }
+    if with_startupinfo {
+        if !wdn_w28_push_opt_lp32(mut b, host_path) { return .Unavailable }
+        if !wdn_w28_push_opt_lp32(mut b, dotnet_root) { return .Unavailable }
+        if !wdn_w28_push_opt_lp32(mut b, app_path) { return .Unavailable }
+    }
+    let payload = std.bytes.Bytes.into_vec(move b)
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_STEAM_EOS_OP)
+    req.subop = if with_startupinfo {
+        WDN_W28_SUBOP_HOSTFXR_MAIN_STARTUPINFO
+    } else {
+        WDN_W28_SUBOP_HOSTFXR_MAIN
+    }
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let empty: [u8; 0] = []
+    let rc = port_wave_abi.host_call_bufs(mut req, mut rep, payload.view_of(), mut empty)
+    if rc == port_wave_abi.WAVE_HOST_OK {
+        .Hr(wdn_i32_lo(rep.r0))
+    } else {
+        .Unavailable
+    }
+}
+
+priv fn wdn_w28_mono_set_vprintf(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    fn_ptr: u64,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+            .Claimed { lease, value } => {
+                if fn_ptr != 0u64 {
+                    if wdn_clr_ensure_slot(mut value) {
+                        let _ = win32_mscoree_clr.vm_set_mono_unity_vprintf(mut value[0], fn_ptr)
+                    }
+                } else if !value.is_empty() && !value[0].destroyed {
+                    let _ = win32_mscoree_clr.vm_set_mono_unity_vprintf(mut value[0], 0u64)
+                }
+                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+            }
+            .Reentrant | .Contended | .Invalid => ()
+        }
+    }
+    let reg_req = port_wave_abi.WaveHostReq.for_op(
+        if fn_ptr != 0u64 {
+            port_wave_abi.WAVE_OP_SHARED_HANDLE_REGISTER
+        } else {
+            port_wave_abi.WAVE_OP_SHARED_HANDLE_REMOVE
+        }
+    )
+    reg_req.a0 = WDN_W27_SHK_ERROR_WRITER
+    reg_req.a1 = WDN_W28_KEY_MONO_VPRINTF
+    reg_req.a2 = fn_ptr
+    let reg_rep = port_wave_abi.WaveHostRep.zero()
+    let _ = port_wave_abi.host_call(mut reg_req, mut reg_rep)
+
+    let host_req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_STEAM_EOS_OP)
+    host_req.subop = WDN_W28_SUBOP_MONO_SET_VPRINTF
+    host_req.a0 = if fn_ptr != 0u64 { 1u64 } else { 0u64 }
+    let host_rep = port_wave_abi.WaveHostRep.zero()
+    let _ = port_wave_abi.host_call(mut host_req, mut host_rep)
 }

@@ -1395,3 +1395,30 @@ test "w27_clr_vm_error_writers_mono_config_and_jit_cleanup" {
         st.destroy()
     }
 }
+
+test "w28_clr_vm_mono_unity_vprintf_and_destroy_reset" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = MscoreeClrState.new()
+        assert vm_set_mono_unity_vprintf(mut st, 0u64) == 0u64
+        assert st.vm.is_none()
+
+        assert vm_set_mono_unity_vprintf(mut st, 0x3000_0001u64) == 0u64
+        assert vm_set_mono_unity_vprintf(mut st, 0x3000_0002u64) == 0x3000_0001u64
+        let .Some(vm) = std.mem.replace(mut st.vm, .None) else { assert false; return }
+        assert vm.mono_unity_vprintf == 0x3000_0002u64
+        assert vm.set_mono_unity_vprintf(0xDEAD_BEEFu64) == 0x3000_0002u64
+        assert vm.mono_unity_vprintf == 0xDEAD_BEEFu64
+        vm.destroy()
+        assert vm.mono_unity_vprintf == 0u64
+        st.vm = .Some(move vm)
+
+        assert vm_set_mono_unity_vprintf(mut st, 0u64) == 0u64
+        st.destroy()
+        assert vm_set_mono_unity_vprintf(mut st, 0x4000_0001u64) == 0u64
+        assert st.vm.is_none()
+
+        let fresh = ClrVm.new()
+        assert fresh.mono_unity_vprintf == 0u64
+        fresh.destroy()
+    }
+}
