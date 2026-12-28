@@ -172,7 +172,7 @@ Key host paths and env vars:
 
 ### Blood packages
 
-The incremental Blood `0.0.25` rewrite workspace lives under `blood/` (`316` packages; see
+The incremental Blood `0.0.25` rewrite workspace lives under `blood/` (`317` packages; see
 [`blood/README.md`](blood/README.md) and [`blood/workspace.blood`](blood/workspace.blood) for
 layout, `BLOOD_DB` store isolation, and FFI rules). Blood packages use `package.blood` /
 `workspace.blood` manifests alongside `.blood` source files (the local `.blood/` compiler store and
