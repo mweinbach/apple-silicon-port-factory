@@ -13,7 +13,7 @@ priv fn dispatch_band_0(
     mut state: User32CoreState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     match id {
         0u32 => .Some(i32_to_u64(u32_adjust_window_rect(a.rcx, low_u32(a.rdx), low_u32(a.r8).cast_signed())))
         1u32 => .Some(i32_to_u64(u32_adjust_window_rect_ex_for_dpi(a.rcx, low_u32(a.rdx), low_u32(a.r8).cast_signed(), low_u32(a.r9), a.arg_u32(4u64))))
@@ -107,7 +107,7 @@ priv fn dispatch_band_1(
     mut state: User32CoreState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     match id {
         84u32 => .Some(i32_to_u64(u32_get_window_text_length_w(mut state, a.rcx)))
         85u32 => .Some(u32_get_window_word(a.rcx, low_u32(a.rdx).cast_signed()).to_u64())
@@ -200,19 +200,44 @@ priv fn dispatch_band_1(
     }
 }
 
-/// Dispatch a `win32_user32_core` export by dense slot ID (`0..168`) with `User32CoreHost`.
+/// Dispatch a `win32_user32_core` export by dense slot ID (`0..168`) with
+/// `User32CoreHost` and `win32_rt_base.GuestIo`.
 /// Returns `.None` when `state` is destroyed or `id >= EXPORT_COUNT`.
-pub fn dispatch_by_id_with_host(
+pub fn dispatch_by_id_with_host_io(
     mut state: User32CoreState,
     id: u32,
     args: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     if state.destroyed || id.to_u64() >= EXPORT_COUNT { return .None }
     if id < 84u32 {
         dispatch_band_0(mut state, id, args)
     } else {
         dispatch_band_1(mut state, id, args)
     }
+}
+
+/// Dispatch a `win32_user32_core` export by dense slot ID (`0..168`) with
+/// `User32CoreHost` and `win32_rt_base.GuestIo.Direct`.
+pub fn dispatch_by_id_with_host(
+    mut state: User32CoreState,
+    id: u32,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut state, id, args)
+    }
+}
+
+/// Dispatch a synthetic VA at `(base, stride)` with `User32CoreHost` and `win32_rt_base.GuestIo`.
+pub fn dispatch_at_with_host_io(
+    mut state: User32CoreState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
+    let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
+    dispatch_by_id_with_host_io(mut state, id, args)
 }
 
 /// Dispatch a synthetic VA at `(base, stride)` with `User32CoreHost`.
@@ -223,8 +248,18 @@ pub fn dispatch_at_with_host(
     va: u64,
     args: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32CoreHost } {
-    let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
-    dispatch_by_id_with_host(mut state, id, args)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_at_with_host_io(mut state, base, stride, va, args)
+    }
+}
+
+/// Dispatch a default-band synthetic VA with `User32CoreHost` and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_with_host_io(
+    mut state: User32CoreState,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
+    dispatch_at_with_host_io(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, args)
 }
 
 /// Dispatch a default-band synthetic VA with `User32CoreHost`.
@@ -233,7 +268,20 @@ pub fn dispatch_va_with_host(
     va: u64,
     args: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32CoreHost } {
-    dispatch_at_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, args)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut state, va, args)
+    }
+}
+
+/// Dispatch a default-band synthetic VA under `User32CoreHost.Unavailable` and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_with_io(
+    mut state: User32CoreState,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    provide { User32CoreHost.Unavailable } {
+        dispatch_va_with_host_io(mut state, va, args)
+    }
 }
 
 /// Dispatch a default-band synthetic VA under the fail-closed `User32CoreHost.Unavailable`.
@@ -245,6 +293,24 @@ pub fn dispatch_va(
     provide { User32CoreHost.Unavailable } {
         dispatch_va_with_host(mut state, va, args)
     }
+}
+
+/// Convenience alias for `dispatch_va_with_host_io`.
+pub fn dispatch_token_with_host_io(
+    mut state: User32CoreState,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
+    dispatch_va_with_host_io(mut state, va, args)
+}
+
+/// Convenience alias for `dispatch_va_with_io`.
+pub fn dispatch_token_with_io(
+    mut state: User32CoreState,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    dispatch_va_with_io(mut state, va, args)
 }
 
 /// Convenience alias for `dispatch_va`.

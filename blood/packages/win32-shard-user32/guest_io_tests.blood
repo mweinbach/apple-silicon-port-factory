@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Focused unit tests verifying `win32_shard_user32` PE resource scanning reads
+/// through `win32_rt_base.GuestIo` rather than raw `port_guest_mem.GuestMemSys`.
+namespace win32_shard_user32
+
+priv layer Wb3fMockPeGuestIo(
+    guest_base: u64,
+    backing: u64,
+    backing_len: u64,
+    count_va: u64,
+): win32_rt_base.GuestIo needs { port_guest_mem.GuestMemSys } {
+    fn probe(addr: u64, len: u64, _write: bool) -> bool {
+        if len == 0u64 { return true }
+        addr >= guest_base && (addr - guest_base) <= backing_len && len <= backing_len - (addr - guest_base)
+    }
+
+    fn read_into(addr: u64, mut dst: [u8]) -> bool {
+        let n = dst.len()
+        if n == 0u64 { return true }
+        if addr < guest_base || (addr - guest_base) > backing_len || n > backing_len - (addr - guest_base) {
+            return false
+        }
+        let prev = port_guest_mem.GuestMemSys.rd_u64(count_va)
+        port_guest_mem.GuestMemSys.wr_u64(count_va, prev + 1u64)
+        win32_rt_base.direct_read_into(backing + (addr - guest_base), mut dst)
+    }
+
+    fn write_from(_addr: u64, _src: [u8]) -> bool { false }
+    fn read_cstr_z(_addr: u64, _unit_bytes: u64, _max_units: u64) -> Option<Vec<u8>> { .None }
+}
+
+test "wb3f_pe_rsrc_and_group_icons_use_guest_io" {
+    provide { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+        let img_len: u64 = 0x4000u64
+        let .Ok(backing) = try port_guest_mem.vm_alloc(0u64, img_len, port_guest_mem.PROT_RW, false) else {
+            assert false; return
+        }
+        defer { let _ = (try port_guest_mem.vm_free(backing, img_len)).is_ok() }
+        let .Ok(unmapped_guard) = try port_guest_mem.vm_alloc(0u64, img_len, port_guest_mem.PROT_NONE, false) else {
+            assert false; return
+        }
+        defer { let _ = (try port_guest_mem.vm_free(unmapped_guard, img_len)).is_ok() }
+        wb_zero_mem(backing, img_len)
+        // Minimal PE32+ header at offset 0x80 with `.rsrc` directory at RVA 0x1000, size 0x200.
+        port_guest_mem.GuestMemSys.wr_u16(backing + 0u64, 0x5A4Du16)
+        port_guest_mem.GuestMemSys.wr_u32(backing + 0x3Cu64, 0x80u32)
+        port_guest_mem.GuestMemSys.wr_u32(backing + 0x80u64, 0x0000_4550u32)
+        port_guest_mem.GuestMemSys.wr_u16(backing + 0x98u64, 0x020Bu16)
+        port_guest_mem.GuestMemSys.wr_u32(backing + 0x104u64, 16u32)
+        port_guest_mem.GuestMemSys.wr_u32(backing + 0x118u64, 0x1000u32)
+        port_guest_mem.GuestMemSys.wr_u32(backing + 0x11Cu64, 0x0200u32)
+        // L1 `.rsrc`: 0 named, 1 id entry -> RT_GROUP_ICON (14) subdir at offset 0x20.
+        port_guest_mem.GuestMemSys.wr_u16(backing + 0x100Eu64, 1u16)
+        port_guest_mem.GuestMemSys.wr_u32(backing + 0x1010u64, WB3F_RT_GROUP_ICON.to_u32())
+        port_guest_mem.GuestMemSys.wr_u32(backing + 0x1014u64, 0x8000_0020u32)
+        // L2 subdir at 0x1020: 0 named, 2 id entries (42 and 7, unsorted).
+        port_guest_mem.GuestMemSys.wr_u16(backing + 0x102Eu64, 2u16)
+        port_guest_mem.GuestMemSys.wr_u32(backing + 0x1030u64, 42u32)
+        port_guest_mem.GuestMemSys.wr_u32(backing + 0x1038u64, 7u32)
+
+        let count_va = backing + 0x3FF8u64
+        let span: Option<(u64, u64)> = provide { Wb3fMockPeGuestIo(unmapped_guard, backing, 0x2000u64, count_va) } {
+            wb3f_pe_rsrc_span(unmapped_guard, 0x2000u64)
+        }
+        assert span == .Some((unmapped_guard + 0x1000u64, 0x0200u64))
+        let ids: Vec<u16> = provide { Wb3fMockPeGuestIo(unmapped_guard, backing, 0x2000u64, count_va) } {
+            wb3f_scan_pe_group_icon_ids_io(unmapped_guard, 0x2000u64)
+        }
+        assert ids.len() == 2u64 && ids[0u64] == 7u16 && ids[1u64] == 42u16
+        assert port_guest_mem.GuestMemSys.rd_u64(count_va) >= 7u64
+        // `wb_read_guest_bytes` rejects low/zero addresses and overflowing spans cleanly.
+        assert wb_read_guest_bytes(0u64, 4u64).is_none()
+        assert wb_read_guest_bytes(0x1000u64, 4u64).is_none()
+        assert wb_read_guest_bytes(std.u64.MAX - 2u64, 8u64).is_none()
+    }
+}

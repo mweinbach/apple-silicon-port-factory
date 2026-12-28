@@ -146,7 +146,7 @@ priv fn slice_u16(src: [u16], a: u64, b: u64) -> Vec<u16> {
     move out
 }
 
-priv fn read_string_units(text_va: u64, count: i32, wide: bool) -> (Vec<u16>, u64) needs { port_guest_mem.GuestMemSys } {
+priv fn read_string_units(text_va: u64, count: i32, wide: bool) -> (Vec<u16>, u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let max_cap: u64 = 1u64 << 24u64
     let limit = if count < 0i32 { max_cap } else { min_u64(count.to_u64(), max_cap) }
     if wide {
@@ -182,7 +182,7 @@ priv fn tabbed_impl(
     origin: i32,
     wide: bool,
     paint: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if text_va == 0u64 || count <= 0i32 { return 0u32 }
     let .Some(tm) = User32BHost.gdi_get_text_metrics_w(dc) else { return 0u32 }
     let cnt = count.to_u64()
@@ -222,16 +222,16 @@ priv fn tabbed_impl(
     (tm.height.cast_unsigned() << 16u32) | (std.i32.wrapping_sub(end_x, x).cast_unsigned() & 0xFFFFu32)
 }
 
-pub fn u32b_tabbed_text_out_w(dc: u64, x: i32, y: i32, text: u64, len: i32, stops: i32, pos: u64, origin: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_tabbed_text_out_w(dc: u64, x: i32, y: i32, text: u64, len: i32, stops: i32, pos: u64, origin: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     tabbed_impl(dc, x, y, text, len, stops, pos, origin, true, true).cast_signed()
 }
-pub fn u32b_tabbed_text_out_a(dc: u64, x: i32, y: i32, text: u64, len: i32, stops: i32, pos: u64, origin: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_tabbed_text_out_a(dc: u64, x: i32, y: i32, text: u64, len: i32, stops: i32, pos: u64, origin: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     tabbed_impl(dc, x, y, text, len, stops, pos, origin, false, true).cast_signed()
 }
-pub fn u32b_get_tabbed_text_extent_w(dc: u64, text: u64, len: i32, stops: i32, pos: u64) -> u32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_get_tabbed_text_extent_w(dc: u64, text: u64, len: i32, stops: i32, pos: u64) -> u32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     tabbed_impl(dc, 0i32, 0i32, text, len, stops, pos, 0i32, true, false)
 }
-pub fn u32b_get_tabbed_text_extent_a(dc: u64, text: u64, len: i32, stops: i32, pos: u64) -> u32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_get_tabbed_text_extent_a(dc: u64, text: u64, len: i32, stops: i32, pos: u64) -> u32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     tabbed_impl(dc, 0i32, 0i32, text, len, stops, pos, 0i32, false, false)
 }
 
@@ -321,7 +321,7 @@ priv fn draw_text_core(
     wide: bool,
     extended: bool,
     caption: bool,
-) -> (i32, bool) needs { port_guest_mem.GuestMemSys, User32BHost } {
+) -> (i32, bool) needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     let .Some(tm) = User32BHost.gdi_get_text_metrics_w(dc) else { return (0i32, false) }
     let format = format0
     let tab_len = 8i32
@@ -486,13 +486,13 @@ priv fn draw_text_core(
     (total, wrote_rc)
 }
 
-pub fn draw_caption_text_units(dc: u64, units: [u16], mut rc: Rect, format: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn draw_caption_text_units(dc: u64, units: [u16], mut rc: Rect, format: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if dc == 0u64 { return 0i32 }
     let (h, _) = draw_text_core(dc, units, units.len(), 0u64, units.len().to_i32(), mut rc, format, 0u64, true, false, true)
     h
 }
 
-pub fn draw_text_units(dc: u64, units: [u16], mut rc: Rect, format: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn draw_text_units(dc: u64, units: [u16], mut rc: Rect, format: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if dc == 0u64 { return 0i32 }
     let (h, _) = draw_text_core(dc, units, units.len(), 0u64, units.len().to_i32(), mut rc, format, 0u64, true, false, false)
     h
@@ -507,7 +507,7 @@ priv fn draw_text_entry(
     params_va: u64,
     wide: bool,
     extended: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if dc == 0u64 || rect_va == 0u64 || text_va == 0u64 || count < -1i32 {
         return fail_bool(ERR_INVALID_PARAMETER)
     }
@@ -518,16 +518,16 @@ priv fn draw_text_entry(
     h
 }
 
-pub fn u32b_draw_text_w(dc: u64, text: u64, count: i32, rect: u64, fmt: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_draw_text_w(dc: u64, text: u64, count: i32, rect: u64, fmt: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     draw_text_entry(dc, text, count, rect, fmt, 0u64, true, false)
 }
-pub fn u32b_draw_text_a(dc: u64, text: u64, count: i32, rect: u64, fmt: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_draw_text_a(dc: u64, text: u64, count: i32, rect: u64, fmt: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     draw_text_entry(dc, text, count, rect, fmt, 0u64, false, false)
 }
-pub fn u32b_draw_text_ex_w(dc: u64, text: u64, count: i32, rect: u64, fmt: u32, params: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_draw_text_ex_w(dc: u64, text: u64, count: i32, rect: u64, fmt: u32, params: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     draw_text_entry(dc, text, count, rect, fmt, params, true, true)
 }
-pub fn u32b_draw_text_ex_a(dc: u64, text: u64, count: i32, rect: u64, fmt: u32, params: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_draw_text_ex_a(dc: u64, text: u64, count: i32, rect: u64, fmt: u32, params: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     draw_text_entry(dc, text, count, rect, fmt, params, false, true)
 }
 
@@ -540,7 +540,7 @@ priv struct StateText {
     count: i32
 }
 
-priv fn capture_state_text(lp: i64, count: i32, ansi: bool) -> Option<StateText> needs { port_guest_mem.GuestMemSys, User32BHost } {
+priv fn capture_state_text(lp: i64, count: i32, ansi: bool) -> Option<StateText> needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     let src = lp.cast_unsigned()
     if count == 0i32 {
         if ansi {
@@ -565,7 +565,7 @@ priv fn capture_state_text(lp: i64, count: i32, ansi: bool) -> Option<StateText>
     .Some(StateText { units: move units, count })
 }
 
-priv fn state_text_draw(mut s: User32BState, units: [u16], rect0: Rect, dc: u64, flags: u32) -> bool needs { port_guest_mem.GuestMemSys, User32BHost } {
+priv fn state_text_draw(mut s: User32BState, units: [u16], rect0: Rect, dc: u64, flags: u32) -> bool needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     let prefix = (flags & 15u32) == DST_PREFIXTEXT
     let right = (flags & DSS_RIGHT) != 0u32
     let fmt = 0x100u32 | (if right { 2u32 } else { 0u32 }) | (if prefix { 0u32 } else { 0x800u32 })
@@ -709,7 +709,7 @@ priv fn draw_state_impl(
     cy: i32,
     flags: u32,
     ansi: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if User32BHost.gdi_get_current_object(dc, 7u32) == 0u64
         || (flags & (0x86FFu32 ^ 0xFFFF_FFFFu32)) != 0u32
         || ((flags & (DSS_PREFIXONLY | DSS_HIDEPREFIX)) != 0u32 && (flags & 15u32) != DST_PREFIXTEXT)
@@ -774,7 +774,7 @@ priv fn render_state_image(
     wp: u64,
     rect: Rect,
     flags: u32,
-) -> bool needs { port_guest_mem.GuestMemSys, User32BHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     let x = rect.left
     let y = rect.top
     let w = rect.width()
@@ -799,11 +799,11 @@ priv fn render_state_image(
     }
 }
 
-pub fn u32b_draw_state_a(mut s: User32BState, dc: u64, br: u64, cb: u64, lp: i64, wp: u64, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_draw_state_a(mut s: User32BState, dc: u64, br: u64, cb: u64, lp: i64, wp: u64, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     draw_state_impl(mut s, dc, br, cb, lp, wp, x, y, cx, cy, flags, true)
 }
 
-pub fn u32b_draw_state_w(mut s: User32BState, dc: u64, br: u64, cb: u64, lp: i64, wp: u64, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_draw_state_w(mut s: User32BState, dc: u64, br: u64, cb: u64, lp: i64, wp: u64, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     draw_state_impl(mut s, dc, br, cb, lp, wp, x, y, cx, cy, flags, false)
 }
 
@@ -819,7 +819,7 @@ priv fn gray_string_impl(
     cx: i32,
     cy: i32,
     ansi: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if User32BHost.gdi_get_current_object(dc, 7u32) == 0u64
         || count0 < -1i32
         || (callback != 0u64 && (callback <= 0xFFFFu64 || !User32BHost.audit_guest_callable(callback)))
@@ -884,10 +884,10 @@ priv fn gray_string_impl(
     if transferred { result } else { WIN32_FALSE }
 }
 
-pub fn u32b_gray_string_a(mut s: User32BState, dc: u64, br: u64, cb: u64, lp: i64, cnt: i32, x: i32, y: i32, cx: i32, cy: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_gray_string_a(mut s: User32BState, dc: u64, br: u64, cb: u64, lp: i64, cnt: i32, x: i32, y: i32, cx: i32, cy: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     gray_string_impl(mut s, dc, br, cb, lp, cnt, x, y, cx, cy, true)
 }
 
-pub fn u32b_gray_string_w(mut s: User32BState, dc: u64, br: u64, cb: u64, lp: i64, cnt: i32, x: i32, y: i32, cx: i32, cy: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_gray_string_w(mut s: User32BState, dc: u64, br: u64, cb: u64, lp: i64, cnt: i32, x: i32, y: i32, cx: i32, cy: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     gray_string_impl(mut s, dc, br, cb, lp, cnt, x, y, cx, cy, false)
 }

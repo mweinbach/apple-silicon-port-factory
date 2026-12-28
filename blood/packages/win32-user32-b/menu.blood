@@ -472,7 +472,7 @@ pub fn u32b_get_menu_state(_s: User32BState, h: u64, id: u32, flags: u32) -> u32
     (sm.items.len().to_u32() << 8u32) | ((state | MF_POPUP) & 0xFFu32)
 }
 
-priv fn menu_read_caption(text_va: u64, wide: bool) -> Result<Option<Vec<u16>>, ()> needs { port_guest_mem.GuestMemSys, User32BHost } {
+priv fn menu_read_caption(text_va: u64, wide: bool) -> Result<Option<Vec<u16>>, ()> needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if text_va == 0u64 { return .Ok(.None) }
     let max_u: u64 = 1u64 << 20u64
     let cap: Option<Vec<u16>> = if wide {
@@ -487,7 +487,7 @@ priv fn menu_read_caption(text_va: u64, wide: bool) -> Result<Option<Vec<u16>>, 
     .Err(())
 }
 
-priv fn menu_legacy(mut s: User32BState, h: u64, pos: u32, flags0: u32, id: u64, text_va: u64, wide: bool, insert: bool) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+priv fn menu_legacy(mut s: User32BState, h: u64, pos: u32, flags0: u32, id: u64, text_va: u64, wide: bool, insert: bool) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     let flags = flags0
     let mask = MIIM_STATE | MIIM_ID | MIIM_FTYPE
     let item = menu_item_default()
@@ -531,26 +531,26 @@ priv fn menu_legacy(mut s: User32BState, h: u64, pos: u32, flags0: u32, id: u64,
     menu_change(mut s, h, pos, (flags & MF_BYPOSITION) != 0u32, insert, mask, move item)
 }
 
-pub fn u32b_append_menu_w(mut s: User32BState, h: u64, flags: u32, id: u64, text: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_append_menu_w(mut s: User32BState, h: u64, flags: u32, id: u64, text: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     menu_legacy(mut s, h, std.u32.MAX, flags | MF_BYPOSITION, id, text, true, true)
 }
-pub fn u32b_append_menu_a(mut s: User32BState, h: u64, flags: u32, id: u64, text: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_append_menu_a(mut s: User32BState, h: u64, flags: u32, id: u64, text: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     menu_legacy(mut s, h, std.u32.MAX, flags | MF_BYPOSITION, id, text, false, true)
 }
-pub fn u32b_insert_menu_w(mut s: User32BState, h: u64, pos: u32, flags: u32, id: u64, text: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_insert_menu_w(mut s: User32BState, h: u64, pos: u32, flags: u32, id: u64, text: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     menu_legacy(mut s, h, pos, flags, id, text, true, true)
 }
-pub fn u32b_insert_menu_a(mut s: User32BState, h: u64, pos: u32, flags: u32, id: u64, text: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_insert_menu_a(mut s: User32BState, h: u64, pos: u32, flags: u32, id: u64, text: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     menu_legacy(mut s, h, pos, flags, id, text, false, true)
 }
-pub fn u32b_modify_menu_w(mut s: User32BState, h: u64, pos: u32, flags: u32, id: u64, text: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_modify_menu_w(mut s: User32BState, h: u64, pos: u32, flags: u32, id: u64, text: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     menu_legacy(mut s, h, pos, flags, id, text, true, false)
 }
-pub fn u32b_modify_menu_a(mut s: User32BState, h: u64, pos: u32, flags: u32, id: u64, text: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_modify_menu_a(mut s: User32BState, h: u64, pos: u32, flags: u32, id: u64, text: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     menu_legacy(mut s, h, pos, flags, id, text, false, false)
 }
 
-priv fn menu_change_old(mut s: User32BState, h: u64, pos: u32, data: u64, id: u32, flags: u32, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+priv fn menu_change_old(mut s: User32BState, h: u64, pos: u32, data: u64, id: u32, flags: u32, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if (flags & 0x100u32) != 0u32 {
         menu_legacy(mut s, h, std.u32.MAX, (flags & (0x100u32 ^ 0xFFFF_FFFFu32)) | MF_BYPOSITION, id.to_u64(), data, wide, true)
     } else if (flags & 0x200u32) != 0u32 {
@@ -563,10 +563,10 @@ priv fn menu_change_old(mut s: User32BState, h: u64, pos: u32, data: u64, id: u3
         menu_legacy(mut s, h, pos, flags, id.to_u64(), data, wide, true)
     }
 }
-pub fn u32b_change_menu_a(mut s: User32BState, h: u64, pos: u32, data: u64, id: u32, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_change_menu_a(mut s: User32BState, h: u64, pos: u32, data: u64, id: u32, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     menu_change_old(mut s, h, pos, data, id, flags, false)
 }
-pub fn u32b_change_menu_w(mut s: User32BState, h: u64, pos: u32, data: u64, id: u32, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_change_menu_w(mut s: User32BState, h: u64, pos: u32, data: u64, id: u32, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     menu_change_old(mut s, h, pos, data, id, flags, true)
 }
 
@@ -714,7 +714,7 @@ pub fn u32b_set_menu_item_bitmaps(mut s: User32BState, h: u64, pos: u32, flags: 
     WIN32_TRUE
 }
 
-priv fn menu_struct_size(info: u64, s0: u32, s1: u32, output: bool) -> Option<u32> needs { port_guest_mem.GuestMemSys, User32BHost } {
+priv fn menu_struct_size(info: u64, s0: u32, s1: u32, output: bool) -> Option<u32> needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if info == 0u64 {
         set_last_error(ERR_INVALID_PARAMETER)
         return .None
@@ -738,7 +738,7 @@ priv fn menu_struct_size(info: u64, s0: u32, s1: u32, output: bool) -> Option<u3
     .Some(sz)
 }
 
-priv fn menu_item_header(info: u64, output: bool) -> Option<(u32, u32)> needs { port_guest_mem.GuestMemSys, User32BHost } {
+priv fn menu_item_header(info: u64, output: bool) -> Option<(u32, u32)> needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     let .Some(sz) = menu_struct_size(info, 72u32, 80u32, output) else { return .None }
     let mask = rd_u32(info + 4u64) ?? 0u32
     if (mask & MIIM_TYPE) != 0u32 && (mask & (MIIM_FTYPE | MIIM_BITMAP | MIIM_STRING)) != 0u32 {
@@ -748,7 +748,7 @@ priv fn menu_item_header(info: u64, output: bool) -> Option<(u32, u32)> needs { 
     .Some((sz, mask))
 }
 
-priv fn menu_set_item(mut s: User32BState, h: u64, id: u32, by_pos: i32, info: u64, wide: bool, insert: bool) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+priv fn menu_set_item(mut s: User32BState, h: u64, id: u32, by_pos: i32, info: u64, wide: bool, insert: bool) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     let .Some(hdr) = menu_item_header(info, false) else { return WIN32_FALSE }
     let sz = hdr.0
     let mask = hdr.1
@@ -792,20 +792,20 @@ priv fn menu_set_item(mut s: User32BState, h: u64, id: u32, by_pos: i32, info: u
     menu_change(mut s, h, id, by_pos != 0i32, insert, mask, move item)
 }
 
-pub fn u32b_insert_menu_item_w(mut s: User32BState, h: u64, id: u32, by_pos: i32, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_insert_menu_item_w(mut s: User32BState, h: u64, id: u32, by_pos: i32, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     menu_set_item(mut s, h, id, by_pos, info, true, true)
 }
-pub fn u32b_insert_menu_item_a(mut s: User32BState, h: u64, id: u32, by_pos: i32, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_insert_menu_item_a(mut s: User32BState, h: u64, id: u32, by_pos: i32, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     menu_set_item(mut s, h, id, by_pos, info, false, true)
 }
-pub fn u32b_set_menu_item_info_w(mut s: User32BState, h: u64, id: u32, by_pos: i32, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_set_menu_item_info_w(mut s: User32BState, h: u64, id: u32, by_pos: i32, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     menu_set_item(mut s, h, id, by_pos, info, true, false)
 }
-pub fn u32b_set_menu_item_info_a(mut s: User32BState, h: u64, id: u32, by_pos: i32, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_set_menu_item_info_a(mut s: User32BState, h: u64, id: u32, by_pos: i32, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     menu_set_item(mut s, h, id, by_pos, info, false, false)
 }
 
-priv fn menu_copy_caption(text: [u16], out: u64, count: u64, wide: bool) -> Option<u32> needs { port_guest_mem.GuestMemSys, User32BHost } {
+priv fn menu_copy_caption(text: [u16], out: u64, count: u64, wide: bool) -> Option<u32> needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if !wide {
         let utf8 = utf16_to_str_lossy(text)
         if out == 0u64 || count == 0u64 { return .Some(utf8.len().to_u32()) }
@@ -830,7 +830,7 @@ priv fn menu_copy_caption(text: [u16], out: u64, count: u64, wide: bool) -> Opti
     .Some(n.to_u32())
 }
 
-priv fn menu_get_item_info(s: User32BState, h: u64, id: u32, by_pos: i32, info: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+priv fn menu_get_item_info(s: User32BState, h: u64, id: u32, by_pos: i32, info: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     let .Some(hdr) = menu_item_header(info, true) else { return WIN32_FALSE }
     let sz = hdr.0
     let mask = hdr.1
@@ -867,28 +867,28 @@ priv fn menu_get_item_info(s: User32BState, h: u64, id: u32, by_pos: i32, info: 
     WIN32_TRUE
 }
 
-pub fn u32b_get_menu_item_info_w(s: User32BState, h: u64, id: u32, by_pos: i32, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_get_menu_item_info_w(s: User32BState, h: u64, id: u32, by_pos: i32, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     menu_get_item_info(s, h, id, by_pos, info, true)
 }
-pub fn u32b_get_menu_item_info_a(s: User32BState, h: u64, id: u32, by_pos: i32, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_get_menu_item_info_a(s: User32BState, h: u64, id: u32, by_pos: i32, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     menu_get_item_info(s, h, id, by_pos, info, false)
 }
 
-priv fn menu_get_string(s: User32BState, h: u64, id: u32, out: u64, count: i32, flags: u32, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+priv fn menu_get_string(s: User32BState, h: u64, id: u32, out: u64, count: i32, flags: u32, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     let .Some(item) = menu_get_item_cloned(s, h, id, (flags & MF_BYPOSITION) != 0u32) else { return fail_bool(ERR_MENU_ITEM_NOT_FOUND) }
     let cap: u64 = if count <= 0i32 { 0u64 } else { count.to_u64() }
     let empty: [u16] = []
     let n = if item.text is .Some(t) { menu_copy_caption(t.view_of(), out, cap, wide) } else { menu_copy_caption(empty, out, cap, wide) }
     (n ?? 0u32).to_i32()
 }
-pub fn u32b_get_menu_string_w(s: User32BState, h: u64, id: u32, out: u64, count: i32, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_get_menu_string_w(s: User32BState, h: u64, id: u32, out: u64, count: i32, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     menu_get_string(s, h, id, out, count, flags, true)
 }
-pub fn u32b_get_menu_string_a(s: User32BState, h: u64, id: u32, out: u64, count: i32, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_get_menu_string_a(s: User32BState, h: u64, id: u32, out: u64, count: i32, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     menu_get_string(s, h, id, out, count, flags, false)
 }
 
-pub fn u32b_get_menu_info(s: User32BState, h: u64, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_get_menu_info(s: User32BState, h: u64, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if menu_struct_size(p, 40u32, 40u32, true).is_none() { return WIN32_FALSE }
     let .Some(menu) = s.menus.get_view(h) else { return fail_bool(ERR_INVALID_PARAMETER) }
     let mask = rd_u32(p + 4u64) ?? 0u32
@@ -900,7 +900,7 @@ pub fn u32b_get_menu_info(s: User32BState, h: u64, p: u64) -> i32 needs { port_g
     WIN32_TRUE
 }
 
-pub fn u32b_set_menu_info(mut s: User32BState, h: u64, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_set_menu_info(mut s: User32BState, h: u64, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if menu_struct_size(p, 40u32, 40u32, false).is_none() { return WIN32_FALSE }
     let mask = rd_u32(p + 4u64) ?? 0u32
     let req = if (mask & 8u32) != 0u32 { MENU_ACCESS_DATA } else { MENU_ACCESS_MODIFY }
@@ -962,7 +962,7 @@ priv fn parse_menu_template(
     help: u32,
     depth: u64,
     mut nodes: Vec<MenuTemplateNode>,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32BHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if depth > MENU_MAX_DEPTH { return .None }
     let entries: Vec<MenuTemplateEntry> = []
     loop {
@@ -1029,7 +1029,7 @@ priv fn parse_menu_template(
     }
 }
 
-priv fn menu_from_template(mut s: User32BState, data: u64, size: Option<u64>) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost } {
+priv fn menu_from_template(mut s: User32BState, data: u64, size: Option<u64>) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if data == 0u64 { return fail_u64(ERR_INVALID_DATA) }
     let cur = TemplateCursor.new(data, size)
     let .Some(version) = cur.read_u16() else { return fail_u64(ERR_INVALID_DATA) }
@@ -1069,17 +1069,17 @@ priv fn menu_from_template(mut s: User32BState, data: u64, size: Option<u64>) ->
     handles[root_idx]
 }
 
-pub fn u32b_load_menu_indirect_w(mut s: User32BState, tmpl: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_load_menu_indirect_w(mut s: User32BState, tmpl: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     menu_from_template(mut s, tmpl, .None)
 }
-pub fn u32b_load_menu_indirect_a(mut s: User32BState, tmpl: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_load_menu_indirect_a(mut s: User32BState, tmpl: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     menu_from_template(mut s, tmpl, .None)
 }
-pub fn u32b_load_menu_w(mut s: User32BState, instance: u64, name: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_load_menu_w(mut s: User32BState, instance: u64, name: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     let .Some(rv) = ui_resource(instance, name, true, 4u32) else { return 0u64 }
     menu_from_template(mut s, rv.ptr, .Some(rv.size))
 }
-pub fn u32b_load_menu_a(mut s: User32BState, instance: u64, name: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_load_menu_a(mut s: User32BState, instance: u64, name: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     let .Some(rv) = ui_resource(instance, name, false, 4u32) else { return 0u64 }
     menu_from_template(mut s, rv.ptr, .Some(rv.size))
 }

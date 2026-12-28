@@ -57,7 +57,7 @@ priv fn dde_words(lo: u64, hi: u64) -> u32 {
     (low_u16(lo).to_u32()) | ((low_u16(hi).to_u32()) << 16u32)
 }
 
-priv fn dde_pair_rw(mut state: User32CoreState, param: u64, write: bool, new_lo: u64, new_hi: u64) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+priv fn dde_pair_rw(mut state: User32CoreState, param: u64, write: bool, new_lo: u64, new_hi: u64) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     if param == 0u64 || gheap_size(state, param) < DDE_PAIR_SIZE { return .None }
     let p = gheap_lock(mut state, param)
     if p == 0u64 { return .None }
@@ -74,7 +74,7 @@ priv fn dde_pair_rw(mut state: User32CoreState, param: u64, write: bool, new_lo:
     out
 }
 
-pub fn u32_pack_dde_lparam(mut state: User32CoreState, msg: u32, lo: u64, hi: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+pub fn u32_pack_dde_lparam(mut state: User32CoreState, msg: u32, lo: u64, hi: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     if dde_is_packed(msg) {
         let h = gheap_alloc(mut state, GMEM_DDESHARE, DDE_PAIR_SIZE)
         if h == 0u64 { return 0u64 }
@@ -91,7 +91,7 @@ pub fn u32_pack_dde_lparam(mut state: User32CoreState, msg: u32, lo: u64, hi: u6
     }
 }
 
-pub fn u32_unpack_dde_lparam(mut state: User32CoreState, msg: u32, param: u64, lo_va: u64, hi_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+pub fn u32_unpack_dde_lparam(mut state: User32CoreState, msg: u32, param: u64, lo_va: u64, hi_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     if (lo_va != 0u64 && !guest_valid(lo_va, 8u64, true)) || (hi_va != 0u64 && !guest_valid(hi_va, 8u64, true)) {
         set_last_error(ERROR_NOACCESS)
         return WIN32_FALSE
@@ -116,7 +116,7 @@ pub fn u32_free_dde_lparam(mut state: User32CoreState, msg: u32, param: u64) -> 
     bool_to_i32(gheap_free(mut state, param) == 0u64)
 }
 
-pub fn u32_reuse_dde_lparam(mut state: User32CoreState, param: u64, from: u32, to: u32, lo: u64, hi: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+pub fn u32_reuse_dde_lparam(mut state: User32CoreState, param: u64, from: u32, to: u32, lo: u64, hi: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     if !dde_is_packed(from) {
         return u32_pack_dde_lparam(mut state, to, lo, hi)
     }
@@ -172,7 +172,7 @@ pub fn dde_qos_apply(id: HostDdeIdentity) -> i32 needs { port_guest_mem.GuestMem
     WIN32_FALSE
 }
 
-priv fn wr_qos(va: u64, q: DdeQuality) needs { port_guest_mem.GuestMemSys } {
+priv fn wr_qos(va: u64, q: DdeQuality) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = wr_u32(va, q.size)
     let _ = wr_u32(va + 4u64, q.level)
     let _ = wr_u8(va + 8u64, q.dynamic)
@@ -244,7 +244,7 @@ pub fn dde_after_send(mut state: User32CoreState, move pending_key: Option<str>)
     }
 }
 
-pub fn u32_dde_set_quality_of_service(mut state: User32CoreState, client: u64, new_va: u64, prev_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+pub fn u32_dde_set_quality_of_service(mut state: User32CoreState, client: u64, new_va: u64, prev_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     let .Some(w) = require_window(client) else { return WIN32_FALSE }
     if w.tid != current_tid() {
         set_last_error(ERROR_ACCESS_DENIED)
@@ -275,7 +275,7 @@ pub fn u32_dde_set_quality_of_service(mut state: User32CoreState, client: u64, n
     WIN32_TRUE
 }
 
-pub fn u32_dde_get_quality_of_service(state: User32CoreState, client: u64, server: u64, qos_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+pub fn u32_dde_get_quality_of_service(state: User32CoreState, client: u64, server: u64, qos_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     let .Some(cw) = require_window(client) else { return WIN32_FALSE }
     if qos_va == 0u64 {
         set_last_error(ERROR_INVALID_PARAMETER)

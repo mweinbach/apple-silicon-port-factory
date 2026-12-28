@@ -232,7 +232,7 @@ pub fn touch_forget_window(mut state: User32DState, hwnd: u64) needs { User32DHo
 // Legacy WM_TOUCH / WM_GESTURE packet handles
 // ---------------------------------------------------------------------------
 
-priv fn rd_touch_input_rec(va: u64) -> TouchInputRec needs { port_guest_mem.GuestMemSys } {
+priv fn rd_touch_input_rec(va: u64) -> TouchInputRec needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     TouchInputRec {
         x: rd_i32(va) ?? 0i32
         y: rd_i32(va + 4u64) ?? 0i32
@@ -247,7 +247,7 @@ priv fn rd_touch_input_rec(va: u64) -> TouchInputRec needs { port_guest_mem.Gues
     }
 }
 
-priv fn wr_touch_input_rec(va: u64, t: TouchInputRec) needs { port_guest_mem.GuestMemSys } {
+priv fn wr_touch_input_rec(va: u64, t: TouchInputRec) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = wr_i32(va, t.x)
     let _ = wr_i32(va + 4u64, t.y)
     let _ = wr_u64(va + 8u64, t.source)
@@ -260,7 +260,7 @@ priv fn wr_touch_input_rec(va: u64, t: TouchInputRec) needs { port_guest_mem.Gue
     let _ = wr_u32(va + 44u64, t.height)
 }
 
-priv fn rd_gesture_info_rec(va: u64) -> GestureInfoRec needs { port_guest_mem.GuestMemSys } {
+priv fn rd_gesture_info_rec(va: u64) -> GestureInfoRec needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     GestureInfoRec {
         size: rd_u32(va) ?? 0u32
         flags: rd_u32(va + 4u64) ?? 0u32
@@ -278,7 +278,7 @@ priv fn rd_gesture_info_rec(va: u64) -> GestureInfoRec needs { port_guest_mem.Gu
     }
 }
 
-priv fn wr_gesture_info_rec(va: u64, g: GestureInfoRec) needs { port_guest_mem.GuestMemSys } {
+priv fn wr_gesture_info_rec(va: u64, g: GestureInfoRec) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = wr_u32(va, g.size)
     let _ = wr_u32(va + 4u64, g.flags)
     let _ = wr_u32(va + 8u64, g.id)
@@ -356,7 +356,7 @@ pub fn api_get_touch_input_info(
     count: u32,
     output_va: u64,
     size: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     if count == 0u32 || size.to_u64() != TOUCH_INPUT_SIZE || output_va == 0u64 {
         return fail_bool(ERR_INVALID_PARAMETER)
     }
@@ -389,7 +389,7 @@ pub fn api_get_gesture_info(
     state: User32DState,
     handle: u64,
     output_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     if output_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
     if !guest_valid(output_va, 4u64, false) { return fail_bool(ERR_NOACCESS) }
     if (rd_u32(output_va) ?? 0u32).to_u64() != GESTURE_INFO_SIZE {
@@ -416,7 +416,7 @@ pub fn api_get_gesture_extra_args(
     handle: u64,
     count: u32,
     args_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     let pkt = LegacyPacket { hwnd: 0u64, tid: 0u32, is_touch: false, touches: [], gesture: GestureInfoRec {}, extra: [] }
     match read_packet(state, handle) {
         .Ok(p) => pkt = move p
@@ -480,7 +480,7 @@ pub fn ord_send_touch_frame(
     hwnd: u64,
     count: u32,
     inputs_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     let tid = 0u32
     match validate_same_thread_window(hwnd) {
         .Ok((_, t)) => tid = t
@@ -520,7 +520,7 @@ pub fn ord_send_gesture(
     hwnd: u64,
     gesture_info_va: u64,
     extra_args_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     let tid = 0u32
     match validate_same_thread_window(hwnd) {
         .Ok((_, t)) => tid = t
@@ -741,7 +741,7 @@ priv fn capture_inject_samples(
     count: u64,
     raw_va: u64,
     screen: WinRect,
-) -> Result<Vec<PointerContact>, u32> needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> Result<Vec<PointerContact>, u32> needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     if count == 0u64 || count > dev.limit || raw_va == 0u64 {
         return .Err(ERR_INVALID_PARAMETER)
     }
@@ -977,7 +977,7 @@ priv fn inject_frame_with_feedback(
     raw_va: u64,
     count: u64,
     mut feedback_out: Vec<(u32, u32)>,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     if injection_blocked(state) || !User32DHost.on_interactive_station() {
         return .Err(ERR_ACCESS_DENIED)
     }
@@ -1270,7 +1270,7 @@ pub fn api_inject_touch_input(
     mut state: User32DState,
     count: u32,
     samples_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     let fb: Vec<(u32, u32)> = []
     match inject_frame_with_feedback(mut state, 0u64, samples_va, count.to_u64(), mut fb) {
         .Ok(_) => WIN32_TRUE
@@ -1283,7 +1283,7 @@ pub fn api_inject_synthetic_pointer_input(
     device: u64,
     samples_va: u64,
     count: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     if device == 0u64 { return fail_bool(ERR_INVALID_HANDLE) }
     let fb: Vec<(u32, u32)> = []
     match inject_frame_with_feedback(mut state, device, samples_va, count.to_u64(), mut fb) {

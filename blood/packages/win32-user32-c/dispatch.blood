@@ -181,7 +181,7 @@ pub fn register_exports_at(mut reg: win32_abi_core.DllRegistry, base: u64, strid
 }
 
 /// Dispatch public export `id` (`0..54`) against `User32CHost`.
-pub fn dispatch_by_id_with_host(mut s: User32CState, id: u64, a: Win64Args) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32CHost } {
+pub fn dispatch_by_id_with_host_io(mut s: User32CState, id: u64, a: Win64Args) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     if id >= EXPORT_COUNT { return .None }
     let rax: u64 = match id {
         0u64 => i32_to_rax(u32_animate_window(mut s, a.arg(0u64), a.u32(1u64), a.u32(2u64)))
@@ -252,6 +252,18 @@ pub fn dispatch_by_id_with_host(mut s: User32CState, id: u64, a: Win64Args) -> O
     .Some(rax)
 }
 
+pub fn dispatch_by_id_with_host(mut s: User32CState, id: u64, a: Win64Args) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32CHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut s, id, a)
+    }
+}
+
+pub fn dispatch_by_id_with_io(mut s: User32CState, id: u64, a: Win64Args) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    provide { User32CHost.Unavailable } {
+        dispatch_by_id_with_host_io(mut s, id, a)
+    }
+}
+
 /// Dispatch public export `id` using the fail-closed `User32CHost.Unavailable` layer.
 pub fn dispatch_by_id(mut s: User32CState, id: u64, a: Win64Args) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
     provide { User32CHost.Unavailable } {
@@ -259,8 +271,9 @@ pub fn dispatch_by_id(mut s: User32CState, id: u64, a: Win64Args) -> Option<u64>
     }
 }
 
-/// Dispatch internal synthetic callback `slot` (`0..23`) against `User32CHost`.
-pub fn dispatch_internal_with_host(mut s: User32CState, slot: u64, a: Win64Args) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32CHost } {
+/// Dispatch internal synthetic callback `slot` (`0..23`) against `User32CHost`
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_internal_with_host_io(mut s: User32CState, slot: u64, a: Win64Args) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     if slot >= INTERNAL_COUNT { return .None }
     let rax: u64 = match slot {
         0u64 => i64_to_rax(button_wndproc(mut s, a.arg(0u64), a.u32(1u64), a.arg(2u64), a.i64(3u64)))
@@ -282,16 +295,38 @@ pub fn dispatch_internal_with_host(mut s: User32CState, slot: u64, a: Win64Args)
     .Some(rax)
 }
 
+/// Dispatch internal synthetic callback `slot` (`0..23`) against `User32CHost`.
+pub fn dispatch_internal_with_host(mut s: User32CState, slot: u64, a: Win64Args) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32CHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_internal_with_host_io(mut s, slot, a)
+    }
+}
+
+/// Dispatch any slot-`0x28` synthetic VA (public export or internal callback)
+/// using the active `User32CHost` and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_with_host_io(mut s: User32CState, va: u64, a: Win64Args) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
+    if export_id_from_va(va) is .Some(id) {
+        return dispatch_by_id_with_host_io(mut s, id, a)
+    }
+    if internal_slot_from_va(va) is .Some(slot) {
+        return dispatch_internal_with_host_io(mut s, slot, a)
+    }
+    .None
+}
+
 /// Dispatch any slot-`0x28` synthetic VA (public export or internal callback)
 /// using the active `User32CHost`.
 pub fn dispatch_va_with_host(mut s: User32CState, va: u64, a: Win64Args) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32CHost } {
-    if export_id_from_va(va) is .Some(id) {
-        return dispatch_by_id_with_host(mut s, id, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut s, va, a)
     }
-    if internal_slot_from_va(va) is .Some(slot) {
-        return dispatch_internal_with_host(mut s, slot, a)
+}
+
+/// Dispatch any slot-`0x28` synthetic VA using `User32CHost.Unavailable` and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_with_io(mut s: User32CState, va: u64, a: Win64Args) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    provide { User32CHost.Unavailable } {
+        dispatch_va_with_host_io(mut s, va, a)
     }
-    .None
 }
 
 /// Dispatch any slot-`0x28` synthetic VA using `User32CHost.Unavailable`.
@@ -301,8 +336,16 @@ pub fn dispatch_va(mut s: User32CState, va: u64, a: Win64Args) -> Option<u64> ne
     }
 }
 
+pub fn dispatch_token_with_host_io(mut s: User32CState, token: u64, a: Win64Args) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
+    dispatch_va_with_host_io(mut s, token, a)
+}
+
 pub fn dispatch_token_with_host(mut s: User32CState, token: u64, a: Win64Args) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32CHost } {
     dispatch_va_with_host(mut s, token, a)
+}
+
+pub fn dispatch_token_with_io(mut s: User32CState, token: u64, a: Win64Args) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    dispatch_va_with_io(mut s, token, a)
 }
 
 pub fn dispatch_token(mut s: User32CState, token: u64, a: Win64Args) -> Option<u64> needs { port_guest_mem.GuestMemSys } {

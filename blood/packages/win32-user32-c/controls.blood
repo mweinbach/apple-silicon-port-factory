@@ -124,7 +124,7 @@ pub struct StaticState {
 }
 
 /// Capture transient wide control text; `0` means empty.
-pub fn input_text(lp: i64) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, User32CHost } {
+pub fn input_text(lp: i64) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     if lp == 0i64 { return .Some([]) }
     match guest_wide_units(lp.cast_unsigned(), 1_048_576u64) {
         .Some(t) => .Some(move t)
@@ -295,7 +295,7 @@ priv fn set_static_image_u(h: u64, req: u32, handle: u64, loaded: bool) -> i64 n
     prev.cast_signed()
 }
 
-priv fn load_static_image_u(h: u64, lp: i64) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+priv fn load_static_image_u(h: u64, lp: i64) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease, win32_rt_base.GuestIo } {
     let .Some(w) = User32CHost.window_snapshot(h) else { return }
     let kind = w.style & SS_TYPEMASK
     if (kind != SS_ICON && kind != SS_BITMAP) || !guest_valid(lp.cast_unsigned(), 80u64, false) { return }
@@ -379,7 +379,7 @@ priv fn prepare_paint(h: u64, c: PaintCanvas, font: u64, color_msg: u32) -> Opti
     if User32CHost.window_exists(h) && caret_drawable(c.dc) { .Some(brush) } else { .None }
 }
 
-priv fn paint_static(h: u64, c: PaintCanvas) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+priv fn paint_static(h: u64, c: PaintCanvas) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease, win32_rt_base.GuestIo } {
     let .Some(w) = User32CHost.window_snapshot(h) else { return }
     let .Some(st) = u32c_static_get(h) else { return }
     let .Some(brush) = prepare_paint(h, c, st.font, WM_CTLCOLORSTATIC) else { return }
@@ -479,7 +479,7 @@ priv fn is_check_kind(k: u32) -> bool {
     k == BS_CHECKBOX || k == BS_AUTOCHECKBOX || k == BS_3STATE || k == BS_AUTO3STATE || k == BS_RADIOBUTTON || k == BS_AUTORADIOBUTTON
 }
 
-priv fn paint_button(h: u64, c: PaintCanvas) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+priv fn paint_button(h: u64, c: PaintCanvas) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease, win32_rt_base.GuestIo } {
     let .Some(w) = User32CHost.window_snapshot(h) else { return }
     let .Some(st) = u32c_btn_get(h) else { return }
     let kind = w.style & BS_TYPEMASK
@@ -578,7 +578,7 @@ priv fn paint_button_non_owner(h: u64, c: PaintCanvas, w: WindowSnapshot, st: Bu
     }
 }
 
-priv fn paint_control_u(h: u64, msg: u32, wp: u64, is_button: bool) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+priv fn paint_control_u(h: u64, msg: u32, wp: u64, is_button: bool) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease, win32_rt_base.GuestIo } {
     if msg == WM_ERASEBKGND {
         if is_button {
             if User32CHost.window_snapshot(h) is .Some(w) && (w.style & BS_TYPEMASK) == BS_OWNERDRAW {
@@ -699,7 +699,7 @@ priv fn end_button_press(h: u64, release: bool) -> bool needs { User32CHost , Us
     pressed
 }
 
-pub fn button_wndproc_u(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+pub fn button_wndproc_u(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease, win32_rt_base.GuestIo } {
     if msg == WM_PAINT || msg == WM_PRINTCLIENT || msg == WM_ERASEBKGND {
         return paint_control_u(hwnd, msg, wp, true)
     }
@@ -866,7 +866,7 @@ pub fn button_wndproc_u(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { po
     User32CHost.def_window_proc_w(hwnd, msg, wp, lp)
 }
 
-priv fn edit_wndproc_u(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+priv fn edit_wndproc_u(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease, win32_rt_base.GuestIo } {
     if (msg == WM_CHAR || msg == WM_KEYDOWN) && (wp == VK_RETURN || wp == 0x1Bu64) {
         if u32c_combo_edit_owner(hwnd) is .Some((parent, true)) {
             return User32CHost.send_message(parent, WM_KEYDOWN, wp, lp)
@@ -1036,7 +1036,7 @@ priv fn edit_wndproc_u(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { por
     User32CHost.def_window_proc_w(hwnd, msg, wp, lp)
 }
 
-pub fn static_wndproc_u(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+pub fn static_wndproc_u(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease, win32_rt_base.GuestIo } {
     if msg == WM_PAINT || msg == WM_PRINTCLIENT || msg == WM_ERASEBKGND {
         return paint_control_u(hwnd, msg, wp, false)
     }
@@ -1082,7 +1082,7 @@ pub fn static_wndproc_u(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { po
     User32CHost.def_window_proc_w(hwnd, msg, wp, lp)
 }
 
-priv fn default_control_wndproc_u(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+priv fn default_control_wndproc_u(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease, win32_rt_base.GuestIo } {
     if User32CHost.window_snapshot(hwnd) is .Some(w) {
         if ascii_eq_ignore_case(w.class_name, "MDIClient") {
             return u32c_mdi_wndproc_call(hwnd, msg, wp, lp)

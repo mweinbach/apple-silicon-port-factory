@@ -146,7 +146,7 @@ pub fn api_cli_imm_set_hot_key(
 // `desktop400.rs` (`#1550`, `#1551`, `#1552`, `#2001`, `#2002`)
 // ---------------------------------------------------------------------------
 
-priv fn desktop_range_ok(base: u64, offset: u64, len: u64, write: bool) -> bool needs { User32DHost } {
+priv fn desktop_range_ok(base: u64, offset: u64, len: u64, write: bool) -> bool needs { User32DHost, win32_rt_base.GuestIo } {
     if base <= 0xFFFFu64 { return false }
     if checked_add64(offset, len).is_none() { return false }
     let .Some(addr) = checked_add64(base, offset) else { return false }
@@ -160,7 +160,7 @@ pub fn ord_dwm_get_redir_surface_update_id(
     hwnd: u64,
     out_uid_va: u64,
     out_rev_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     let .Some(info) = User32DHost.nt_hwnd_query_redir_update(hwnd) else {
         if get_last_error() == ERR_SUCCESS { set_last_error(ERR_CALL_NOT_IMPLEMENTED) }
         return WIN32_FALSE
@@ -190,7 +190,7 @@ pub fn ord_dwm_set_redir_surface_present_flags(
 pub fn ord_dwm_get_redir_surface_present_flags(
     hwnd: u64,
     out_flags_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     let .Some(flags) = User32DHost.nt_hwnd_query_redir_flags(hwnd) else {
         if get_last_error() == ERR_SUCCESS { set_last_error(ERR_CALL_NOT_IMPLEMENTED) }
         return WIN32_FALSE
@@ -205,7 +205,7 @@ pub fn ord_dwm_get_redir_surface_present_flags(
 }
 
 /// `user32!#2001` (`SetMagnificationInputTransform`, `-noname`).
-pub fn ord_set_magnification_input_transform(transform_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+pub fn ord_set_magnification_input_transform(transform_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     if transform_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
     if !desktop_range_ok(transform_va, 0u64, 4u64, false) { return fail_bool(ERR_NOACCESS) }
     let cb = rd_u32(transform_va) ?? 0u32
@@ -223,7 +223,7 @@ pub fn ord_set_magnification_input_transform(transform_va: u64) -> i32 needs { p
 }
 
 /// `user32!#2002` (`GetMagnificationInputTransform`, `-noname`).
-pub fn ord_get_magnification_input_transform(transform_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+pub fn ord_get_magnification_input_transform(transform_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     if transform_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
     if !desktop_range_ok(transform_va, 0u64, 4u64, false) { return fail_bool(ERR_NOACCESS) }
     let cb = rd_u32(transform_va) ?? 0u32
@@ -282,7 +282,7 @@ pub fn ord_to_unicode_ex_non_destructive(
     cap: i32,
     flags: u32,
     hkl: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     if !User32DHost.desktop_handle_allowed(hwnd) { return 0i32 }
     if hwnd != User32DHost.desktop_hwnd() && User32DHost.window_info(hwnd).is_none() {
         set_last_error(ERR_INVALID_PARAMETER)
@@ -319,7 +319,7 @@ pub fn ord_transform_point(
     pt_va: u64,
     from_ctx: i64,
     to_ctx: i64,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     let sys_dpi = User32DHost.system_dpi()
     let .Some(from_bits) = normalize_dpi_context(from_ctx, sys_dpi) else {
         return fail_bool(ERR_INVALID_PARAMETER)
@@ -351,7 +351,7 @@ pub fn ord_transform_rect(
     rect_va: u64,
     from_ctx: i64,
     to_ctx: i64,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     let sys_dpi = User32DHost.system_dpi()
     let .Some(from_bits) = normalize_dpi_context(from_ctx, sys_dpi) else {
         return fail_bool(ERR_INVALID_PARAMETER)
@@ -387,7 +387,7 @@ pub fn ord_get_himetric_scale_factor_from_pixel_location(
     _arg2: u64,
     out_sx_va: u64,
     out_sy_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     if arg1 == 0u64 || out_sx_va == 0u64 || out_sy_va == 0u64 {
         return fail_bool(ERR_INVALID_PARAMETER)
     }

@@ -30,7 +30,7 @@ priv fn owner_target(h: u64) -> Option<(u64, u32)> needs { User32CHost } {
     if d.parent == 0u64 { .None } else { .Some((d.parent, low_u32(d.id))) }
 }
 
-priv fn owner_measure_u(h: u64, kind: u32, index: u32, initial: i32, data: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+priv fn owner_measure_u(h: u64, kind: u32, index: u32, initial: i32, data: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease, win32_rt_base.GuestIo } {
     let .Some((parent, id)) = owner_target(h) else { return initial }
     let width: u32 = if kind == ODT_COMBOBOX {
         let (cw, _ch) = User32CHost.client_size(h) ?? (0i32, 0i32)
@@ -53,7 +53,7 @@ priv fn owner_measure_u(h: u64, kind: u32, index: u32, initial: i32, data: u64) 
     clamped.cast_signed()
 }
 
-priv fn owner_compare_u(h: u64, first: u32, data1: u64, data2: u64, locale: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+priv fn owner_compare_u(h: u64, first: u32, data1: u64, data2: u64, locale: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease, win32_rt_base.GuestIo } {
     let .Some((parent, id)) = owner_target(h) else { return 0i32 }
     let va = u32c_lease_alloc_zero(COMPARE_ITEM_SIZE)
     if va == 0u64 { return 0i32 }
@@ -70,7 +70,7 @@ priv fn owner_compare_u(h: u64, first: u32, data1: u64, data2: u64, locale: u32)
     low_u32(res.cast_unsigned()).cast_signed()
 }
 
-priv fn owner_delete_u(h: u64, index: u32, data: u64) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+priv fn owner_delete_u(h: u64, index: u32, data: u64) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease, win32_rt_base.GuestIo } {
     let .Some((parent, id)) = owner_target(h) else { return }
     let va = u32c_lease_alloc_zero(DELETE_ITEM_SIZE)
     if va == 0u64 { return }
@@ -83,7 +83,7 @@ priv fn owner_delete_u(h: u64, index: u32, data: u64) needs { port_guest_mem.Gue
     u32c_lease_free_va(va)
 }
 
-priv fn owner_draw_u(h: u64, kind: u32, index: u32, state: u32, dc: u64, rect: Rect, data: u64) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+priv fn owner_draw_u(h: u64, kind: u32, index: u32, state: u32, dc: u64, rect: Rect, data: u64) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease, win32_rt_base.GuestIo } {
     let .Some((parent, id)) = owner_target(h) else { return }
     let va = u32c_lease_alloc_zero(DRAW_ITEM_SIZE)
     if va == 0u64 { return }
@@ -102,7 +102,7 @@ priv fn owner_draw_u(h: u64, kind: u32, index: u32, state: u32, dc: u64, rect: R
 
 /// Forward a combo dropdown list's owner-draw message to the combo's parent,
 /// rewriting `CtlType = ODT_COMBOBOX`, `CtlID`, and `hwndItem` (when present).
-pub fn owner_forward(h: u64, msg: u32, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+pub fn owner_forward(h: u64, msg: u32, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     let .Some((parent, id)) = owner_target(h) else { return 0i64 }
     let size: u64 = 0u64
     let hwnd_off: Option<u64> = .None
@@ -134,7 +134,7 @@ pub fn owner_forward(h: u64, msg: u32, lp: i64) -> i64 needs { port_guest_mem.Gu
 }
 
 /// Copy a caller-owned `INT` tab-stop array for `EM_SETTABSTOPS` / `LB_SETTABSTOPS`.
-pub fn paint_read_tab_stops(count: u64, pointer: i64) -> Option<Vec<i32>> needs { port_guest_mem.GuestMemSys, User32CHost } {
+pub fn paint_read_tab_stops(count: u64, pointer: i64) -> Option<Vec<i32>> needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     if count > std.i32.MAX.cast_unsigned().to_u64() {
         set_last_error(ERR_INVALID_PARAMETER)
         return .None
@@ -235,7 +235,7 @@ priv fn paint_item_u(
     flags: PaintItemFlags,
     text: [u16],
     tabs: [i32],
-) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease, win32_rt_base.GuestIo } {
     let dc = c.dc
     let saved = User32CHost.gdi_save_dc(dc)
     if saved == 0i32 { return }

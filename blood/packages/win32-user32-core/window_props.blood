@@ -79,7 +79,7 @@ priv enum PropKey {
     Invalid
 }
 
-priv fn resolve_prop(mut state: User32CoreState, key_va: u64, ansi: bool, create: bool) -> PropKey needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+priv fn resolve_prop(mut state: User32CoreState, key_va: u64, ansi: bool, create: bool) -> PropKey needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     if key_va == 0u64 { return .Invalid }
     if key_va <= 0xFFFFu64 { return .Atom(key_va.to_u16()) }
     let .Some(s) = guest_read_text(key_va, ansi, if ansi { 1024u64 } else { 256u64 }) else { return .Invalid }
@@ -94,7 +94,7 @@ priv fn resolve_prop(mut state: User32CoreState, key_va: u64, ansi: bool, create
     }
 }
 
-priv fn set_prop_impl(mut state: User32CoreState, hwnd: u64, key_va: u64, data: u64, ansi: bool) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+priv fn set_prop_impl(mut state: User32CoreState, hwnd: u64, key_va: u64, data: u64, ansi: bool) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     let is_str = key_va > 0xFFFFu64
     let key = resolve_prop(mut state, key_va, ansi, true)
     let .Atom(atom) = key else {
@@ -128,7 +128,7 @@ priv fn set_prop_impl(mut state: User32CoreState, hwnd: u64, key_va: u64, data: 
     WIN32_TRUE
 }
 
-priv fn get_prop_impl(mut state: User32CoreState, hwnd: u64, key_va: u64, ansi: bool) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+priv fn get_prop_impl(mut state: User32CoreState, hwnd: u64, key_va: u64, ansi: bool) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     let key = resolve_prop(mut state, key_va, ansi, false)
     if !User32CoreHost.window_exists(hwnd) {
         set_last_error(ERROR_INVALID_WINDOW_HANDLE)
@@ -150,7 +150,7 @@ priv fn get_prop_impl(mut state: User32CoreState, hwnd: u64, key_va: u64, ansi: 
     0u64
 }
 
-priv fn remove_prop_impl(mut state: User32CoreState, hwnd: u64, key_va: u64, ansi: bool) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+priv fn remove_prop_impl(mut state: User32CoreState, hwnd: u64, key_va: u64, ansi: bool) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     let key = resolve_prop(mut state, key_va, ansi, false)
     if !User32CoreHost.window_exists(hwnd) {
         set_last_error(ERROR_INVALID_WINDOW_HANDLE)
@@ -185,14 +185,14 @@ priv fn remove_prop_impl(mut state: User32CoreState, hwnd: u64, key_va: u64, ans
     removed.data
 }
 
-pub fn u32_set_prop_a(mut state: User32CoreState, hwnd: u64, key_va: u64, data: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } { set_prop_impl(mut state, hwnd, key_va, data, true) }
-pub fn u32_set_prop_w(mut state: User32CoreState, hwnd: u64, key_va: u64, data: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } { set_prop_impl(mut state, hwnd, key_va, data, false) }
-pub fn u32_get_prop_a(mut state: User32CoreState, hwnd: u64, key_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } { get_prop_impl(mut state, hwnd, key_va, true) }
-pub fn u32_get_prop_w(mut state: User32CoreState, hwnd: u64, key_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } { get_prop_impl(mut state, hwnd, key_va, false) }
-pub fn u32_remove_prop_a(mut state: User32CoreState, hwnd: u64, key_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } { remove_prop_impl(mut state, hwnd, key_va, true) }
-pub fn u32_remove_prop_w(mut state: User32CoreState, hwnd: u64, key_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } { remove_prop_impl(mut state, hwnd, key_va, false) }
+pub fn u32_set_prop_a(mut state: User32CoreState, hwnd: u64, key_va: u64, data: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } { set_prop_impl(mut state, hwnd, key_va, data, true) }
+pub fn u32_set_prop_w(mut state: User32CoreState, hwnd: u64, key_va: u64, data: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } { set_prop_impl(mut state, hwnd, key_va, data, false) }
+pub fn u32_get_prop_a(mut state: User32CoreState, hwnd: u64, key_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } { get_prop_impl(mut state, hwnd, key_va, true) }
+pub fn u32_get_prop_w(mut state: User32CoreState, hwnd: u64, key_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } { get_prop_impl(mut state, hwnd, key_va, false) }
+pub fn u32_remove_prop_a(mut state: User32CoreState, hwnd: u64, key_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } { remove_prop_impl(mut state, hwnd, key_va, true) }
+pub fn u32_remove_prop_w(mut state: User32CoreState, hwnd: u64, key_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } { remove_prop_impl(mut state, hwnd, key_va, false) }
 
-pub fn enum_props_impl(state: User32CoreState, hwnd: u64, cb: u64, param: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+pub fn enum_props_impl(state: User32CoreState, hwnd: u64, cb: u64, param: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     if cb == 0u64 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return -1i32
@@ -325,7 +325,7 @@ pub fn u32_flash_window(mut state: User32CoreState, hwnd: u64, invert: i32) -> i
     }
 }
 
-pub fn u32_flash_window_ex(mut state: User32CoreState, info_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+pub fn u32_flash_window_ex(mut state: User32CoreState, info_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     if info_va == 0u64 {
         set_last_error(ERROR_NOACCESS)
         return WIN32_FALSE
@@ -492,7 +492,7 @@ priv fn tme_start(mut state: User32CoreState, tid: u32, hwnd: u64, flags: u32, h
     })
 }
 
-pub fn u32_track_mouse_event(mut state: User32CoreState, tme_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+pub fn u32_track_mouse_event(mut state: User32CoreState, tme_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     if tme_va == 0u64 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return WIN32_FALSE

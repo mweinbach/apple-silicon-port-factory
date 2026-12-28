@@ -191,7 +191,7 @@ pub fn register_class_local(mut s: User32CState, desc: ClassRecord) -> u16 needs
     atom
 }
 
-priv fn class_name_from_guest(ptr: u64, unicode: bool) -> ClassName needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn class_name_from_guest(ptr: u64, unicode: bool) -> ClassName needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     if ptr <= 0xFFFFu64 {
         return .Atom(low_u16(ptr))
     }
@@ -231,7 +231,7 @@ pub fn find_class(s: User32CState, target: ClassName) -> Option<ClassRecord> nee
 
 /// Write `WNDCLASS` / `WNDCLASSEX` fields individually, preserving caller-owned
 /// `cbSize` (offset `0` when `ex`) and `lpszClassName` (offset `64`).
-pub fn fill_class_info(c: ClassRecord, out: u64, ex: bool) needs { port_guest_mem.GuestMemSys } {
+pub fn fill_class_info(c: ClassRecord, out: u64, ex: bool) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let style_off: u64 = if ex { 4u64 } else { 0u64 }
     let _ = wr_u32(out + style_off, c.style)
     let _ = wr_u64(out + 8u64, c.wndproc)
@@ -247,7 +247,7 @@ pub fn fill_class_info(c: ClassRecord, out: u64, ex: bool) needs { port_guest_me
     }
 }
 
-priv fn get_class_info_impl(s: User32CState, target: ClassName, out: u64, ex: bool) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn get_class_info_impl(s: User32CState, target: ClassName, out: u64, ex: bool) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     if out == 0u64 {
         set_last_error(ERR_INVALID_PARAMETER)
         return WIN32_FALSE
@@ -269,19 +269,19 @@ priv fn get_class_info_impl(s: User32CState, target: ClassName, out: u64, ex: bo
     }
 }
 
-pub fn u32_get_class_info_a(s: User32CState, _inst: u64, name: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+pub fn u32_get_class_info_a(s: User32CState, _inst: u64, name: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     get_class_info_impl(s, class_name_from_guest(name, false), out, false)
 }
 
-pub fn u32_get_class_info_w(s: User32CState, _inst: u64, name: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+pub fn u32_get_class_info_w(s: User32CState, _inst: u64, name: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     get_class_info_impl(s, class_name_from_guest(name, true), out, false)
 }
 
-pub fn u32_get_class_info_ex_a(s: User32CState, _inst: u64, name: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+pub fn u32_get_class_info_ex_a(s: User32CState, _inst: u64, name: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     get_class_info_impl(s, class_name_from_guest(name, false), out, true)
 }
 
-pub fn u32_get_class_info_ex_w(s: User32CState, _inst: u64, name: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+pub fn u32_get_class_info_ex_w(s: User32CState, _inst: u64, name: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     get_class_info_impl(s, class_name_from_guest(name, true), out, true)
 }
 
@@ -316,7 +316,7 @@ pub fn unregister_class_local(mut s: User32CState, target: ClassName) -> i32 nee
     WIN32_TRUE
 }
 
-pub fn u32_unregister_class_a(mut s: User32CState, name: u64, inst: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+pub fn u32_unregister_class_a(mut s: User32CState, name: u64, inst: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     if s.destroyed {
         set_last_error(ERR_CLASS_DOES_NOT_EXIST)
         return WIN32_FALSE

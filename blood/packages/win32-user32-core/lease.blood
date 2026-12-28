@@ -50,7 +50,7 @@ priv fn dde_invoke_event_unlocked(
     token: u64,
     arg1_in: u64,
     arg2: u64,
-) -> Result<DdeAnswer, u32> needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+) -> Result<DdeAnswer, u32> needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease, win32_rt_base.GuestIo } {
     let .Some(state) = User32CoreStateLease.take() else { return .Err(DMLERR_BUSY) }
     let prep_out = dde_prepare_event(mut state, id, kind, format, conv, first, second, ev_flags, ctx, body, token, arg1_in, arg2)
     User32CoreStateLease.put(move state)
@@ -72,7 +72,7 @@ priv fn dde_invoke_event_unlocked(
 priv fn dde_broadcast_service_unlocked(
     svc: DdeService,
     kind: u32,
-) needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+) needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease, win32_rt_base.GuestIo } {
     let .Some(state) = User32CoreStateLease.take() else { return }
     let ids: Vec<u32> = []
     for k in state.dde_instances.keys_view() { ids.push(k) }
@@ -99,7 +99,7 @@ priv fn dde_broadcast_service_unlocked(
 priv fn dde_unregister_services_unlocked(
     owner: u32,
     name: u64,
-) needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+) needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease, win32_rt_base.GuestIo } {
     let .Some(state) = User32CoreStateLease.take() else { return }
     let kept: Vec<DdeService> = []
     let removed: Vec<DdeService> = []
@@ -129,7 +129,7 @@ priv fn dde_name_service_unlocked(
     name: u64,
     reserved: u64,
     command: u32,
-) -> User32CoreUnlockedResult needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+) -> User32CoreUnlockedResult needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease, win32_rt_base.GuestIo } {
     let .Some(state) = User32CoreStateLease.take() else { return .StateUnavailable }
     if state.destroyed {
         User32CoreStateLease.put(move state)
@@ -217,7 +217,7 @@ priv fn dde_establish_unlocked(
     svc: u16,
     topic: u16,
     list: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease, win32_rt_base.GuestIo } {
     let state = User32CoreStateLease.take()?
     let c_closing = if state.dde_instances.get_view(q.client) is .Some(i) { i.closing } else { true }
     let s_closing = if state.dde_instances.get_view(server) is .Some(i) { i.closing } else { true }
@@ -281,7 +281,7 @@ priv fn dde_establish_unlocked(
 priv fn dde_run_connect_unlocked(
     q: DdeConnectQuery,
     list: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease, win32_rt_base.GuestIo } {
     let state = User32CoreStateLease.take()?
     let specific_owner: u32 = 0u32
     let specific_name: u16 = 0u16
@@ -387,7 +387,7 @@ priv fn dde_run_connect_unlocked(
     out
 }
 
-priv fn dde_disconnect_unlocked(h: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+priv fn dde_disconnect_unlocked(h: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease, win32_rt_base.GuestIo } {
     let .Some(state) = User32CoreStateLease.take() else { return WIN32_FALSE }
     let (owner, partner, connected) = if state.dde_endpoints.get_view(h) is .Some(e) {
         (e.owner, e.partner, dde_ep_is_connected(e.status))
@@ -440,7 +440,7 @@ priv fn dde_post_link_unlocked(
     item: u16,
     format: u32,
     left: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+) -> bool needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease, win32_rt_base.GuestIo } {
     let .Some(state) = User32CoreStateLease.take() else { return false }
     let (c_owner, partner, topic, c_ok) = if state.dde_endpoints.get_view(h) is .Some(ce) {
         (ce.owner, ce.partner, ce.topic, dde_ep_is_client(ce.status) && dde_ep_is_connected(ce.status))
@@ -527,7 +527,7 @@ priv fn dde_post_link_unlocked(
     ok
 }
 
-pub fn dde_dispatch_pending_unlocked(xid: u32) needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+pub fn dde_dispatch_pending_unlocked(xid: u32) needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease, win32_rt_base.GuestIo } {
     let .Some(state) = User32CoreStateLease.take() else { return }
     let target: u64 = 0u64
     let is_completion = false
@@ -647,7 +647,7 @@ pub fn dde_dispatch_pending_unlocked(xid: u32) needs { port_guest_mem.GuestMemSy
 
 priv fn dde_client_txn_unlocked(
     src_va: u64, count: u32, h: u64, item: u64, format_in: u32, kind: u32, timeout: u32, result_va: u64,
-) -> User32CoreUnlockedResult needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+) -> User32CoreUnlockedResult needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease, win32_rt_base.GuestIo } {
     let .Some(state) = User32CoreStateLease.take() else { return .StateUnavailable }
     let enq_opt: Option<DdeTxnEnqueued> = if state.destroyed { .None } else {
         dde_client_txn_enqueue(mut state, src_va, count, h, item, format_in, kind, timeout, result_va)
@@ -679,7 +679,7 @@ priv fn dde_client_txn_unlocked(
     .Handled(rv)
 }
 
-priv fn dde_connect_unlocked(id: u32, svc: u64, topic: u64, ctx_va: u64) -> User32CoreUnlockedResult needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+priv fn dde_connect_unlocked(id: u32, svc: u64, topic: u64, ctx_va: u64) -> User32CoreUnlockedResult needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease, win32_rt_base.GuestIo } {
     let .Some(state) = User32CoreStateLease.take() else { return .StateUnavailable }
     let q_opt: Option<DdeConnectQuery> = if state.destroyed { .None } else { dde_query_parse(mut state, id, svc, topic, ctx_va) }
     User32CoreStateLease.put(move state)
@@ -689,7 +689,7 @@ priv fn dde_connect_unlocked(id: u32, svc: u64, topic: u64, ctx_va: u64) -> User
     .Handled(res)
 }
 
-priv fn dde_connect_list_unlocked(id: u32, svc: u64, topic: u64, old: u64, ctx_va: u64) -> User32CoreUnlockedResult needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+priv fn dde_connect_list_unlocked(id: u32, svc: u64, topic: u64, old: u64, ctx_va: u64) -> User32CoreUnlockedResult needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease, win32_rt_base.GuestIo } {
     let .Some(state) = User32CoreStateLease.take() else { return .StateUnavailable }
     if state.destroyed { User32CoreStateLease.put(move state); return .Handled(0u64) }
     let .Some(q) = dde_query_parse(mut state, id, svc, topic, ctx_va) else {
@@ -734,7 +734,7 @@ priv fn dde_connect_list_unlocked(id: u32, svc: u64, topic: u64, old: u64, ctx_v
     .Handled(if ok { list } else { 0u64 })
 }
 
-priv fn dde_disconnect_list_unlocked(list: u64) -> User32CoreUnlockedResult needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+priv fn dde_disconnect_list_unlocked(list: u64) -> User32CoreUnlockedResult needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease, win32_rt_base.GuestIo } {
     let .Some(state) = User32CoreStateLease.take() else { return .StateUnavailable }
     let owner: u32 = if state.dde_lists.get_view(list) is .Some(l) { l.owner } else { 0u32 }
     if owner == 0u32 || !dde_owned(state, owner) {
@@ -756,7 +756,7 @@ priv fn dde_disconnect_list_unlocked(list: u64) -> User32CoreUnlockedResult need
     .Handled(i32_to_u64(WIN32_TRUE))
 }
 
-priv fn dde_enable_callback_unlocked(id: u32, h: u64, cmd: u32) -> User32CoreUnlockedResult needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+priv fn dde_enable_callback_unlocked(id: u32, h: u64, cmd: u32) -> User32CoreUnlockedResult needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease, win32_rt_base.GuestIo } {
     let .Some(state) = User32CoreStateLease.take() else { return .StateUnavailable }
     if cmd == EC_DISABLE || cmd == EC_QUERYWAITING {
         let r = u32_dde_enable_callback(mut state, id, h, cmd)
@@ -795,7 +795,7 @@ priv fn dde_enable_callback_unlocked(id: u32, h: u64, cmd: u32) -> User32CoreUnl
     .Handled(i32_to_u64(WIN32_TRUE))
 }
 
-priv fn dde_post_advise_unlocked(id: u32, topic: u64, item: u64) -> User32CoreUnlockedResult needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+priv fn dde_post_advise_unlocked(id: u32, topic: u64, item: u64) -> User32CoreUnlockedResult needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease, win32_rt_base.GuestIo } {
     let .Some(state) = User32CoreStateLease.take() else { return .StateUnavailable }
     if !dde_require_owned(mut state, id) { User32CoreStateLease.put(move state); return .Handled(0u64) }
     let bad = if state.dde_instances.get_view(id) is .Some(i) { i.closing || dde_client_only(i.flags) } else { true }
@@ -843,7 +843,7 @@ priv fn dde_post_advise_unlocked(id: u32, topic: u64, item: u64) -> User32CoreUn
     .Handled(i32_to_u64(bool_to_i32(ok)))
 }
 
-priv fn dde_reconnect_unlocked(h: u64) -> User32CoreUnlockedResult needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+priv fn dde_reconnect_unlocked(h: u64) -> User32CoreUnlockedResult needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease, win32_rt_base.GuestIo } {
     let .Some(state) = User32CoreStateLease.take() else { return .StateUnavailable }
     let owner: u32 = 0u32
     let status: u32 = 0u32
@@ -897,7 +897,7 @@ priv fn dde_reconnect_unlocked(h: u64) -> User32CoreUnlockedResult needs { port_
     .Handled(if ok { nh } else { 0u64 })
 }
 
-priv fn dde_uninitialize_unlocked(id: u32) -> User32CoreUnlockedResult needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+priv fn dde_uninitialize_unlocked(id: u32) -> User32CoreUnlockedResult needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease, win32_rt_base.GuestIo } {
     let .Some(state) = User32CoreStateLease.take() else { return .StateUnavailable }
     if !dde_require_owned(mut state, id) { User32CoreStateLease.put(move state); return .Handled(0u64) }
     let .Some(i) = (move state.dde_instances.remove(id)) else { User32CoreStateLease.put(move state); return .Handled(0u64) }
@@ -972,7 +972,7 @@ pub fn dde_after_send_pair(mut state: User32CoreState, sender: u64, recipient: u
 pub fn dde_monitor_error_unlocked(
     targets: [u32],
     payload: [u8],
-) -> u32 needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+) -> u32 needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease, win32_rt_base.GuestIo } {
     for i in 0u64..targets.len() {
         let id = targets[i]
         match dde_invoke_event_unlocked(
@@ -991,7 +991,7 @@ pub fn dde_notify_event_unlocked(
     kind: u32,
     first: u16,
     second: u16,
-) needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+) needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease, win32_rt_base.GuestIo } {
     let .Some(st) = User32CoreStateLease.take() else { return }
     let tid: u32 = if st.dde_instances.get_view(id) is .Some(i) { i.tid } else { 0u32 }
     User32CoreStateLease.put(move st)
@@ -1009,7 +1009,7 @@ pub fn dde_notify_event_unlocked(
 priv fn dde_data_error_unlocked(
     id: u32,
     error: u32,
-) needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+) needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease, win32_rt_base.GuestIo } {
     let (should_notify, tid): (bool, u32) = if User32CoreStateLease.take() is .Some(st) {
         let sn = false
         let t: u32 = 0u32
@@ -1041,7 +1041,7 @@ priv fn dde_create_data_handle_unlocked(
     count: u32,
     offset: u32,
     flags: u32,
-) -> User32CoreUnlockedResult needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+) -> User32CoreUnlockedResult needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease, win32_rt_base.GuestIo } {
     let owned: Option<bool> = if User32CoreStateLease.take() is .Some(st) {
         let ok = dde_require_owned(mut st, id)
         User32CoreStateLease.put(move st)
@@ -1068,6 +1068,7 @@ pub fn try_dispatch_unlocked(
 ) -> User32CoreUnlockedResult needs {
     port_guest_mem.GuestMemSys,
     User32CoreHost,
+    win32_rt_base.GuestIo,
     User32CoreStateLease,
 } {
     let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else { return .Fallback }

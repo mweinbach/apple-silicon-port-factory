@@ -198,7 +198,7 @@ pub fn api_is_touch_window(
     state: User32DState,
     hwnd: u64,
     result_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     match validate_touch_hwnd(hwnd, false) {
         .Ok(_) => {}
         .Err(code) => return fail_bool(code)
@@ -223,7 +223,7 @@ priv fn capture_gesture_configs(
     count: u64,
     raw_va: u64,
     writing: bool,
-) -> Result<Vec<GestureConfig>, u32> needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> Result<Vec<GestureConfig>, u32> needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     if count == 0u64 || count > MAX_GESTURE_CONFIGS || raw_va == 0u64 {
         return .Err(ERR_INVALID_PARAMETER)
     }
@@ -263,7 +263,7 @@ pub fn api_set_gesture_config(
     count: u32,
     input_va: u64,
     size: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     if reserved != 0u32 || size.to_u64() != GESTURE_CONFIG_SIZE {
         return fail_bool(ERR_INVALID_PARAMETER)
     }
@@ -320,7 +320,7 @@ pub fn api_get_gesture_config(
     count_va: u64,
     output_va: u64,
     size: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     if reserved != 0u32 || (flags & (1u32 ^ 0xFFFF_FFFFu32)) != 0u32 || size.to_u64() != GESTURE_CONFIG_SIZE {
         return fail_bool(ERR_INVALID_PARAMETER)
     }
@@ -414,7 +414,7 @@ pub fn api_evaluate_proximity_to_rect(
     rect_va: u64,
     input_va: u64,
     output_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     if rect_va == 0u64 || input_va == 0u64 || output_va == 0u64 {
         return fail_bool(ERR_INVALID_PARAMETER)
     }
@@ -449,7 +449,7 @@ priv fn unpack_delta24(raw: u64) -> i32 {
 pub fn api_pack_touch_hit_testing_proximity_evaluation(
     input_va: u64,
     proximity_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     if input_va == 0u64 || proximity_va == 0u64 {
         set_last_error(ERR_INVALID_PARAMETER)
         return 0u64
@@ -571,7 +571,7 @@ priv fn ptp_to_record(dev: HostPtpDevice) -> PointerDeviceRecord {
     }
 }
 
-priv fn wr_device_record(va: u64, r: PointerDeviceRecord) needs { port_guest_mem.GuestMemSys } {
+priv fn wr_device_record(va: u64, r: PointerDeviceRecord) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = wr_zero(va, POINTER_DEVICE_INFO_SIZE)
     let _ = wr_u32(va, r.orientation)
     let _ = wr_u64(va + 8u64, r.handle)
@@ -582,7 +582,7 @@ priv fn wr_device_record(va: u64, r: PointerDeviceRecord) needs { port_guest_mem
     let _ = wr_wide_trunc(va + 38u64, 520u64, r.product)
 }
 
-priv fn rd_pointer_prop(va: u64) -> PointerProperty needs { port_guest_mem.GuestMemSys } {
+priv fn rd_pointer_prop(va: u64) -> PointerProperty needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     PointerProperty {
         min: rd_i32(va) ?? 0i32
         max: rd_i32(va + 4u64) ?? 0i32
@@ -595,7 +595,7 @@ priv fn rd_pointer_prop(va: u64) -> PointerProperty needs { port_guest_mem.Guest
     }
 }
 
-priv fn wr_pointer_prop(va: u64, p: PointerProperty) needs { port_guest_mem.GuestMemSys } {
+priv fn wr_pointer_prop(va: u64, p: PointerProperty) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = wr_i32(va, p.min)
     let _ = wr_i32(va + 4u64, p.max)
     let _ = wr_i32(va + 8u64, p.physical_min)
@@ -670,7 +670,7 @@ priv fn check_count_out(
     out_va: u64,
     needed: u64,
     stride: u64,
-) -> Result<bool, u32> needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> Result<bool, u32> needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     if count_va == 0u64 { return .Err(ERR_INVALID_PARAMETER) }
     if !guest_valid(count_va, 4u64, true) || (out_va != 0u64 && !guest_valid(count_va, 4u64, false)) {
         return .Err(ERR_NOACCESS)
@@ -704,7 +704,7 @@ pub fn api_get_pointer_devices(
     state: User32DState,
     count_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     let monitor = 0u64
     if User32DHost.monitors() is .Some(ms) && ms.len() == 1u64 {
         monitor = User32DHost.hmonitor_for_id(ms[0u64].id)
@@ -736,7 +736,7 @@ priv fn write_prop_list(
     count_va: u64,
     out_va: u64,
     props: [PointerProperty],
-) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     match check_count_out(count_va, out_va, props.len(), POINTER_DEVICE_PROP_SIZE) {
         .Ok(write_items) => {
             if write_items {
@@ -756,7 +756,7 @@ pub fn api_get_pointer_device_properties(
     device: u64,
     count_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     if touch_inject_source(state, device) is .Some(src) {
         let .Some(screen) = User32DHost.virtual_screen() else {
             return fail_bool(ERR_NO_DATA)
@@ -805,7 +805,7 @@ pub fn api_get_raw_pointer_device_data(
     count_u32: u32,
     props_va: u64,
     values_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     if history == 0u32 || count_u32 == 0u32 || props_va == 0u64 || values_va == 0u64 {
         return fail_bool(ERR_INVALID_PARAMETER)
     }

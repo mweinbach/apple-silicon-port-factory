@@ -292,8 +292,8 @@ priv fn wb3f_publish_notify_window(
         .Some(v) => v
         .None => wb_call0(sh, "windows_storage.dll", "Global_WindowsStorage_hwndSCN") ?? 0u64
     }
-    if va != 0u64 && wb_probe(va, 8u64, true, false) {
-        port_guest_mem.GuestMemSys.wr_u64(va, hwnd)
+    if va > 0xFFFFu64 {
+        let _ = wb_wr_guest_u64_le(va, hwnd)
     }
 }
 
@@ -429,45 +429,68 @@ priv fn wb3f_directory_selection(
 // Builtin `shell32.dll` PE `RT_GROUP_ICON` lookup (`0x0A07` + `WB3F_SHK_SHELL_ICONS`)
 // ---------------------------------------------------------------------------
 
+priv fn wb3f_io_read_into(addr: u64, mut dst: [u8]) -> bool needs { win32_rt_base.GuestIo } {
+    let n = dst.len()
+    if n == 0u64 { return true }
+    if addr <= 0xFFFFu64 || (std.u64.MAX - addr) < n { return false }
+    win32_rt_base.GuestIo.read_into(addr, mut dst)
+}
+
+priv fn wb3f_io_read_bytes(addr: u64, len: u64) -> Option<Vec<u8>> needs { win32_rt_base.GuestIo } {
+    if len == 0u64 { return .Some([]) }
+    if addr <= 0xFFFFu64 || len > WB_MAX_IO || (std.u64.MAX - addr) < len { return .None }
+    let buf = Vec.zeroed_u8(len)
+    if win32_rt_base.GuestIo.read_into(addr, mut buf.view_of_mut()) {
+        .Some(move buf)
+    } else {
+        .None
+    }
+}
+
 priv fn wb3f_pe_rsrc_span(base: u64, img_size: u64) -> Option<(u64, u64)> needs {
-    port_guest_mem.GuestMemSys,
-    port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
-    if base == 0u64 || img_size < 0x100u64 || !wb_probe(base, 0x40u64, false, false) { return .None }
-    if port_guest_mem.GuestMemSys.rd_u16(base) != 0x5A4Du16 { return .None }
-    let lfanew = port_guest_mem.GuestMemSys.rd_u32(base + 0x3Cu64).to_u64()
+    if base <= 0xFFFFu64 || img_size < 0x100u64 || (std.u64.MAX - base) < img_size { return .None }
+    let dos: [u8; 64] = [0u8; 64]
+    if !wb3f_io_read_into(base, mut dos) { return .None }
+    if std.bytes.load_u16_le(dos, 0u64) != 0x5A4Du16 { return .None }
+    let lfanew = std.bytes.load_u32_le(dos, 0x3Cu64).to_u64()
     if lfanew < 0x40u64 || lfanew > img_size - 0x20u64 { return .None }
     let nt = base + lfanew
-    if !wb_probe(nt, 0x20u64, false, false) { return .None }
-    if port_guest_mem.GuestMemSys.rd_u32(nt) != 0x0000_4550u32 { return .None }
+    let nth: [u8; 32] = [0u8; 32]
+    if !wb3f_io_read_into(nt, mut nth) { return .None }
+    if std.bytes.load_u32_le(nth, 0u64) != 0x0000_4550u32 { return .None }
     let opt = nt + 24u64
-    let magic = port_guest_mem.GuestMemSys.rd_u16(opt)
+    let magic = std.bytes.load_u16_le(nth, 24u64)
     let dd_off: u64 = if magic == 0x020Bu16 { 112u64 } else if magic == 0x010Bu16 { 96u64 } else { return .None }
     if lfanew + 24u64 + dd_off + 24u64 > img_size { return .None }
-    if !wb_probe(opt + dd_off - 4u64, 28u64, false, false) { return .None }
-    let num_dd = port_guest_mem.GuestMemSys.rd_u32(opt + dd_off - 4u64)
+    let ddh: [u8; 28] = [0u8; 28]
+    if !wb3f_io_read_into(opt + dd_off - 4u64, mut ddh) { return .None }
+    let num_dd = std.bytes.load_u32_le(ddh, 0u64)
     if num_dd <= 2u32 { return .None }
-    let rva = port_guest_mem.GuestMemSys.rd_u32(opt + dd_off + 16u64).to_u64()
-    let sz = port_guest_mem.GuestMemSys.rd_u32(opt + dd_off + 20u64).to_u64()
+    let rva = std.bytes.load_u32_le(ddh, 20u64).to_u64()
+    let sz = std.bytes.load_u32_le(ddh, 24u64).to_u64()
     if rva == 0u64 || sz < 16u64 || rva >= img_size || sz > img_size - rva { return .None }
     .Some((base + rva, sz))
 }
 
-priv fn wb3f_scan_pe_group_icon_ids(base: u64, img_size: u64) -> Vec<u16> needs {
-    port_guest_mem.GuestMemSys,
-    port_wave_abi.WaveHostSys,
+priv fn wb3f_scan_pe_group_icon_ids_io(base: u64, img_size: u64) -> Vec<u16> needs {
+    win32_rt_base.GuestIo,
 } {
     let .Some((rsrc, rsz)) = wb3f_pe_rsrc_span(base, img_size) else { return [] }
-    if !wb_probe(rsrc, 16u64, false, false) { return [] }
-    let n_named = port_guest_mem.GuestMemSys.rd_u16(rsrc + 12u64).to_u64()
-    let n_id = port_guest_mem.GuestMemSys.rd_u16(rsrc + 14u64).to_u64()
-    let l1_end = 16u64 + (n_named + n_id) * 8u64
-    if l1_end > rsz || !wb_probe(rsrc + 16u64, (n_named + n_id) * 8u64, false, false) { return [] }
+    let l1h: [u8; 16] = [0u8; 16]
+    if !wb3f_io_read_into(rsrc, mut l1h) { return [] }
+    let n_named = std.bytes.load_u16_le(l1h, 12u64).to_u64()
+    let n_id = std.bytes.load_u16_le(l1h, 14u64).to_u64()
+    let l1_bytes = (n_named + n_id) * 8u64
+    if l1_bytes > rsz - 16u64 { return [] }
+    let .Some(l1_buf) = wb3f_io_read_bytes(rsrc + 16u64, l1_bytes) else { return [] }
+    let l1v = l1_buf.view_of()
     let grp_off: u64 = 0u64
     let found = for i in 0u64..n_id {
-        let e = rsrc + 16u64 + (n_named + i) * 8u64
-        let id = port_guest_mem.GuestMemSys.rd_u32(e)
-        let sub = port_guest_mem.GuestMemSys.rd_u32(e + 4u64)
+        let e = (n_named + i) * 8u64
+        let id = std.bytes.load_u32_le(l1v, e)
+        let sub = std.bytes.load_u32_le(l1v, e + 4u64)
         if id.to_u64() == WB3F_RT_GROUP_ICON && (sub & 0x8000_0000u32) != 0u32 {
             grp_off = (sub & 0x7FFF_FFFFu32).to_u64()
             break true
@@ -477,21 +500,32 @@ priv fn wb3f_scan_pe_group_icon_ids(base: u64, img_size: u64) -> Vec<u16> needs 
     }
     if !found || grp_off > rsz - 16u64 { return [] }
     let l2 = rsrc + grp_off
-    if !wb_probe(l2, 16u64, false, false) { return [] }
-    let g_named = port_guest_mem.GuestMemSys.rd_u16(l2 + 12u64).to_u64()
-    let g_id = port_guest_mem.GuestMemSys.rd_u16(l2 + 14u64).to_u64()
+    let l2h: [u8; 16] = [0u8; 16]
+    if !wb3f_io_read_into(l2, mut l2h) { return [] }
+    let g_named = std.bytes.load_u16_le(l2h, 12u64).to_u64()
+    let g_id = std.bytes.load_u16_le(l2h, 14u64).to_u64()
     let l2_bytes = (g_named + g_id) * 8u64
     if grp_off + 16u64 > rsz || l2_bytes > rsz - grp_off - 16u64 { return [] }
-    if !wb_probe(l2 + 16u64, l2_bytes, false, false) { return [] }
+    let .Some(l2_buf) = wb3f_io_read_bytes(l2 + 16u64, l2_bytes) else { return [] }
+    let l2v = l2_buf.view_of()
     let ids: Vec<u16> = Vec.with_capacity(std.num.min(g_id, WB3F_MAX_SHELL_ICONS))
     for i in 0u64..g_id {
         if ids.len() >= WB3F_MAX_SHELL_ICONS { break }
-        let raw_id = port_guest_mem.GuestMemSys.rd_u32(l2 + 16u64 + (g_named + i) * 8u64)
+        let raw_id = std.bytes.load_u32_le(l2v, (g_named + i) * 8u64)
         if raw_id == 0u32 || raw_id > 0xFFFFu32 { continue }
         ids.push(raw_id.to_u16())
     }
     ids.sort()
     move ids
+}
+
+priv fn wb3f_scan_pe_group_icon_ids(base: u64, img_size: u64) -> Vec<u16> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    provide { port_wave_abi.WaveGuestIo } {
+        wb3f_scan_pe_group_icon_ids_io(base, img_size)
+    }
 }
 
 priv fn wb3f_bsearch_u16(ids: [u16], target: u16) -> Option<u64> {
@@ -714,11 +748,11 @@ priv fn wb3f_builtin_shell_extract_icon(
         ))
     }
     if gsz == 0u64 || gsz > WB3F_MAX_PTP_BYTES { return .None }
-    let grp = wb_read_bytes(gptr, gsz)?
+    let grp = wb_read_guest_bytes(gptr, gsz)?
     let icon_id = wb3f_parse_grp_icon_best(grp.view_of(), want_w, want_h)?
     let (iptr, isz) = wb_find_load_resource(base, icon_id.to_u64(), WB3F_RT_ICON, true)?
     if isz == 0u64 || isz > WB_MAX_IO { return .None }
-    let raw = wb_read_bytes(iptr, isz)?
+    let raw = wb_read_guest_bytes(iptr, isz)?
     let rv = raw.view_of()
     if wb3f_is_png(rv) {
         let img = wb_v2_decode_png(rv)?

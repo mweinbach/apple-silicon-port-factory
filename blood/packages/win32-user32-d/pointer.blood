@@ -315,7 +315,7 @@ pub fn api_get_mouse_move_points_ex(
     output_va: u64,
     count_i32: i32,
     resolution: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     if size.to_u64() != MOUSEMOVEPOINT_SIZE
         || count_i32 < 0i32
         || count_i32.to_u64() > MAX_MOUSE_POINTS
@@ -374,7 +374,7 @@ pub fn api_get_mouse_move_points_ex(
     copied.to_i32()
 }
 
-pub fn rd_pointer_info(va: u64) -> PointerInfo needs { port_guest_mem.GuestMemSys } {
+pub fn rd_pointer_info(va: u64) -> PointerInfo needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     PointerInfo {
         kind: rd_u32(va) ?? 0u32
         id: rd_u32(va + 4u64) ?? 0u32
@@ -396,7 +396,7 @@ pub fn rd_pointer_info(va: u64) -> PointerInfo needs { port_guest_mem.GuestMemSy
     }
 }
 
-pub fn wr_pointer_info(va: u64, p: PointerInfo) needs { port_guest_mem.GuestMemSys } {
+pub fn wr_pointer_info(va: u64, p: PointerInfo) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = wr_u32(va, p.kind)
     let _ = wr_u32(va + 4u64, p.id)
     let _ = wr_u32(va + 8u64, p.frame)
@@ -416,7 +416,7 @@ pub fn wr_pointer_info(va: u64, p: PointerInfo) needs { port_guest_mem.GuestMemS
     let _ = wr_u32(va + 92u64, p.padding)
 }
 
-pub fn rd_pointer_touch_info(va: u64) -> PointerTouchInfo needs { port_guest_mem.GuestMemSys } {
+pub fn rd_pointer_touch_info(va: u64) -> PointerTouchInfo needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     PointerTouchInfo {
         pointer: rd_pointer_info(va)
         flags: rd_u32(va + 96u64) ?? 0u32
@@ -428,7 +428,7 @@ pub fn rd_pointer_touch_info(va: u64) -> PointerTouchInfo needs { port_guest_mem
     }
 }
 
-pub fn wr_pointer_touch_info(va: u64, t: PointerTouchInfo) needs { port_guest_mem.GuestMemSys } {
+pub fn wr_pointer_touch_info(va: u64, t: PointerTouchInfo) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     wr_pointer_info(va, t.pointer)
     let _ = wr_u32(va + 96u64, t.flags)
     let _ = wr_u32(va + 100u64, t.mask)
@@ -438,7 +438,7 @@ pub fn wr_pointer_touch_info(va: u64, t: PointerTouchInfo) needs { port_guest_me
     let _ = wr_u32(va + 140u64, t.pressure)
 }
 
-pub fn rd_pointer_pen_info(va: u64) -> PointerPenInfo needs { port_guest_mem.GuestMemSys } {
+pub fn rd_pointer_pen_info(va: u64) -> PointerPenInfo needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     PointerPenInfo {
         pointer: rd_pointer_info(va)
         flags: rd_u32(va + 96u64) ?? 0u32
@@ -450,7 +450,7 @@ pub fn rd_pointer_pen_info(va: u64) -> PointerPenInfo needs { port_guest_mem.Gue
     }
 }
 
-pub fn wr_pointer_pen_info(va: u64, pen: PointerPenInfo) needs { port_guest_mem.GuestMemSys } {
+pub fn wr_pointer_pen_info(va: u64, pen: PointerPenInfo) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     wr_pointer_info(va, pen.pointer)
     let _ = wr_u32(va + 96u64, pen.flags)
     let _ = wr_u32(va + 100u64, pen.mask)
@@ -460,7 +460,7 @@ pub fn wr_pointer_pen_info(va: u64, pen: PointerPenInfo) needs { port_guest_mem.
     let _ = wr_i32(va + 116u64, pen.y_tilt)
 }
 
-priv fn wr_contact(c: PointerContact, kind: u32, extra_flags: u32, out_va: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn wr_contact(c: PointerContact, kind: u32, extra_flags: u32, out_va: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match c {
         .Touch(t) => {
             if kind == PT_TOUCH || kind == PT_TOUCHPAD {
@@ -532,7 +532,7 @@ pub fn api_get_pointer_type(
     state: User32DState,
     id: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 {
         return fail_bool(ERR_INVALID_PARAMETER)
     }
@@ -561,7 +561,7 @@ pub fn api_get_pointer_device_rects(
     device: u64,
     device_rect_va: u64,
     display_rect_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     if device != INVALID_HANDLE_U64 && !is_pointer_source(state, device) {
         return fail_bool(ERR_NO_DATA)
     }
@@ -663,7 +663,7 @@ pub fn ord_enable_mouse_in_pointer_for_window(
     WIN32_TRUE
 }
 
-pub fn read_pointer_capacity(ptr_va: u64) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, User32DHost } {
+pub fn read_pointer_capacity(ptr_va: u64) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     if ptr_va == 0u64 { return .Err(ERR_INVALID_PARAMETER) }
     if !guest_valid(ptr_va, 4u64, false) || !guest_valid(ptr_va, 4u64, true) {
         return .Err(ERR_NOACCESS)
@@ -680,7 +680,7 @@ priv fn touch_info_query(
     has_pointers: bool,
     pointers_va: u64,
     out_va: u64,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     let stride = match kind {
         PT_POINTER => POINTER_INFO_SIZE
         PT_TOUCH => POINTER_TOUCH_INFO_SIZE
@@ -761,7 +761,7 @@ priv fn mouse_info_query(
     has_pointers: bool,
     pointers_va: u64,
     out_va: u64,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     let rows = 1u32
     if has_entries {
         match read_pointer_capacity(entries_va) {
@@ -812,7 +812,7 @@ priv fn api_pointer_info(
     has_pointers: bool,
     pointers_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     let res = if id == MOUSE_POINTER_ID && kind == PT_POINTER {
         mouse_info_query(state, has_entries, entries_va, has_pointers, pointers_va, out_va)
     } else {
@@ -832,7 +832,7 @@ pub fn api_pointer_touchpad_info(
     entries_va: u64,
     pointers_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     api_pointer_info(state, id, PT_TOUCHPAD, true, entries_va, true, pointers_va, out_va)
 }
 

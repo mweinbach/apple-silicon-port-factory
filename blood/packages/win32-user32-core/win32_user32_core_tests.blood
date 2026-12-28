@@ -71,46 +71,46 @@ priv fn t_free(va: u64, bytes: u64) needs { port_guest_mem.GuestMemSys } {
     }
 }
 
-priv fn t_wr_cstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+priv fn t_wr_cstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     for i in 0u64..s.len() { let _ = wr_u8(va + i, s.byte(i)) }
     let _ = wr_u8(va + s.len(), 0u8)
 }
 
-priv fn t_wr_wstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+priv fn t_wr_wstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     for i in 0u64..s.len() { let _ = wr_u16(va + i * 2u64, s.byte(i).to_u16()) }
     let _ = wr_u16(va + s.len() * 2u64, 0u16)
 }
 
-priv fn t_wr_wunits(va: u64, units: [u16]) needs { port_guest_mem.GuestMemSys } {
+priv fn t_wr_wunits(va: u64, units: [u16]) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     for i in 0u64..units.len() { let _ = wr_u16(va + i * 2u64, units[i]) }
     let _ = wr_u16(va + units.len() * 2u64, 0u16)
 }
 
-priv fn t_ctrl_get(c: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_ctrl_get(c: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     rd_u64(c + off) ?? 0u64
 }
 
-priv fn t_ctrl_set(c: u64, off: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn t_ctrl_set(c: u64, off: u64, v: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = wr_u64(c + off, v)
 }
 
-priv fn t_ctrl_inc(c: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_ctrl_inc(c: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let n = t_ctrl_get(c, off) + 1u64
     t_ctrl_set(c, off, n)
     n
 }
 
-priv fn t_flag(c: u64, bit: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn t_flag(c: u64, bit: u64) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     (t_ctrl_get(c, 56u64) & (1u64 << bit)) != 0u64
 }
 
-priv fn t_make_stack(base: u64, vals: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_make_stack(base: u64, vals: [u64]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let args_va = base + WIN64_HOST_CALL_STACK_OFFSET
     for i in 0u64..vals.len() { let _ = wr_u64(args_va + i * 8u64, vals[i]) }
     base
 }
 
-priv fn t_make_win(hwnd: u64, ctrl: u64) -> Option<HostWindowInfo> needs { port_guest_mem.GuestMemSys } {
+priv fn t_make_win(hwnd: u64, ctrl: u64) -> Option<HostWindowInfo> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if hwnd == T_HWND_1 {
         let ov = t_ctrl_get(ctrl, 400u64)
         let style = if ov != 0u64 { low_u32(ov) } else { WS_VISIBLE | WS_CAPTION | WS_THICKFRAME }
@@ -200,7 +200,7 @@ priv struct MockCfg {
     pub log: u64 = 0u64
 }
 
-priv layer MockHost(cfg: MockCfg): User32CoreHost needs { port_guest_mem.GuestMemSys } {
+priv layer MockHost(cfg: MockCfg): User32CoreHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn current_thread_id() -> u32 {
         let t = t_ctrl_get(cfg.ctrl, 8u64)
         if t == 0u64 { 10u32 } else { low_u32(t) }
@@ -576,7 +576,7 @@ priv layer MockHost(cfg: MockCfg): User32CoreHost needs { port_guest_mem.GuestMe
 }
 
 test "registration contract matches 247 user32 exports and 257 registry keys" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         assert DISPATCH_BASE == 0xFFFF_4000_2600_0000u64
         assert DISPATCH_STRIDE == 16u64
         assert NAMED_EXPORT_COUNT == 148u64
@@ -688,7 +688,7 @@ test "registration contract matches 247 user32 exports and 257 registry keys" {
 }
 
 test "default User32CoreHost.Unavailable fails closed" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = new()
         let page = t_alloc(4096u64)
         assert dispatch_by_name(mut st, "IsWindow", Win64Args { rcx: T_HWND_1 }) == .Some(0u64)
@@ -720,7 +720,7 @@ test "default User32CoreHost.Unavailable fails closed" {
 
 
 test "window core, props, flash, tracking, layered, placement, and scroll" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let ctrl = t_alloc(4096u64)
         let log = t_alloc(4096u64)
         let buf = t_alloc(8192u64)
@@ -913,7 +913,7 @@ test "window core, props, flash, tracking, layered, placement, and scroll" {
 }
 
 test "messages, timers, queue status, delivery, and broadcast" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let ctrl = t_alloc(4096u64)
         let log = t_alloc(4096u64)
         let buf = t_alloc(8192u64)
@@ -1064,7 +1064,7 @@ priv fn t_build_pe32plus(with_export: bool, forwarder: bool, exec_sec: bool) -> 
 }
 
 test "ordinals, prefix406, natural410, and 13 win32u wrappers" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let ctrl = t_alloc(4096u64)
         let log = t_alloc(4096u64)
         let buf = t_alloc(8192u64)
@@ -1192,7 +1192,7 @@ test "ordinals, prefix406, natural410, and 13 win32u wrappers" {
 }
 
 test "DDE lParam, QoS, and DDEML full lifecycle" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let ctrl = t_alloc(4096u64)
         let log = t_alloc(4096u64)
         let buf = t_alloc(8192u64)

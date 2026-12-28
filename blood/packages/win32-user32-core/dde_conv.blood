@@ -120,7 +120,7 @@ priv fn dde_remove_endpoint(mut state: User32CoreState, h: u64) needs { User32Co
     for i in 0u64..e.links.len() { dde_atom_release(mut state, e.links[i].item) }
 }
 
-priv fn dde_broadcast_service(mut state: User32CoreState, svc: DdeService, kind: u32) needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+priv fn dde_broadcast_service(mut state: User32CoreState, svc: DdeService, kind: u32) needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     let ids: Vec<u32> = []
     for k in state.dde_instances.keys_view() { ids.push(k) }
     ids.sort()
@@ -129,7 +129,7 @@ priv fn dde_broadcast_service(mut state: User32CoreState, svc: DdeService, kind:
     }
 }
 
-priv fn dde_unregister_services(mut state: User32CoreState, owner: u32, name: u64) needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+priv fn dde_unregister_services(mut state: User32CoreState, owner: u32, name: u64) needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     let kept: Vec<DdeService> = []
     let removed: Vec<DdeService> = []
     for i in 0u64..state.dde_services.len() {
@@ -149,7 +149,7 @@ priv fn dde_unregister_services(mut state: User32CoreState, owner: u32, name: u6
     }
 }
 
-pub fn u32_dde_name_service(mut state: User32CoreState, id: u32, name: u64, reserved: u64, command: u32) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+pub fn u32_dde_name_service(mut state: User32CoreState, id: u32, name: u64, reserved: u64, command: u32) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     if !dde_require_owned(mut state, id) { return 0u64 }
     let op = command & (DNS_REGISTER | DNS_UNREGISTER)
     let filt = command & (DNS_FILTERON | DNS_FILTEROFF)
@@ -217,7 +217,7 @@ priv fn dde_query_release(mut state: User32CoreState, q: DdeConnectQuery) needs 
     dde_atom_release(mut state, q.topic)
 }
 
-priv fn dde_query_parse(mut state: User32CoreState, id: u32, svc: u64, topic: u64, ctx_va: u64) -> Option<DdeConnectQuery> needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+priv fn dde_query_parse(mut state: User32CoreState, id: u32, svc: u64, topic: u64, ctx_va: u64) -> Option<DdeConnectQuery> needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     if !dde_require_owned(mut state, id) { return .None }
     let (closing, is_mon, unicode) = if state.dde_instances.get_view(id) is .Some(i) {
         (i.closing, (i.flags & APPCLASS_MONITOR) != 0u32, i.unicode)
@@ -290,7 +290,7 @@ priv fn dde_list_has_pair(state: User32CoreState, list: u64, svc: u16, topic: u1
     false
 }
 
-priv fn dde_establish(mut state: User32CoreState, q: DdeConnectQuery, server: u32, svc: u16, topic: u16, list: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+priv fn dde_establish(mut state: User32CoreState, q: DdeConnectQuery, server: u32, svc: u16, topic: u16, list: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     let c_closing = if state.dde_instances.get_view(q.client) is .Some(i) { i.closing } else { true }
     let s_closing = if state.dde_instances.get_view(server) is .Some(i) { i.closing } else { true }
     if c_closing || s_closing { return .None }
@@ -336,7 +336,7 @@ priv fn dde_establish(mut state: User32CoreState, q: DdeConnectQuery, server: u3
     }
 }
 
-pub fn dde_run_connect(mut state: User32CoreState, q: DdeConnectQuery, list: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+pub fn dde_run_connect(mut state: User32CoreState, q: DdeConnectQuery, list: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     let specific_owner: u32 = 0u32
     let specific_name: u16 = 0u16
     if q.service != 0u16 {
@@ -433,14 +433,14 @@ pub fn dde_run_connect(mut state: User32CoreState, q: DdeConnectQuery, list: u64
     .None
 }
 
-pub fn u32_dde_connect(mut state: User32CoreState, id: u32, svc: u64, topic: u64, ctx_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+pub fn u32_dde_connect(mut state: User32CoreState, id: u32, svc: u64, topic: u64, ctx_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     let .Some(q) = dde_query_parse(mut state, id, svc, topic, ctx_va) else { return 0u64 }
     let res = dde_run_connect(mut state, q, 0u64) ?? 0u64
     dde_query_release(mut state, q)
     res
 }
 
-pub fn dde_disconnect_impl(mut state: User32CoreState, h: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+pub fn dde_disconnect_impl(mut state: User32CoreState, h: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     let (owner, partner, connected) = if state.dde_endpoints.get_view(h) is .Some(e) {
         (e.owner, e.partner, dde_ep_is_connected(e.status))
     } else {
@@ -481,7 +481,7 @@ pub fn dde_disconnect_impl(mut state: User32CoreState, h: u64) -> i32 needs { po
     WIN32_TRUE
 }
 
-pub fn u32_dde_disconnect(mut state: User32CoreState, h: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+pub fn u32_dde_disconnect(mut state: User32CoreState, h: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     dde_disconnect_impl(mut state, h)
 }
 
@@ -511,7 +511,7 @@ pub fn u32_dde_impersonate_client(mut state: User32CoreState, h: u64) -> i32 nee
     dde_qos_apply(id)
 }
 
-pub fn u32_dde_connect_list(mut state: User32CoreState, id: u32, svc: u64, topic: u64, old: u64, ctx_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+pub fn u32_dde_connect_list(mut state: User32CoreState, id: u32, svc: u64, topic: u64, old: u64, ctx_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     let .Some(q) = dde_query_parse(mut state, id, svc, topic, ctx_va) else { return 0u64 }
     if old != 0u64 {
         let ok_old = if state.dde_lists.get_view(old) is .Some(l) { l.owner == id } else { false }
@@ -591,7 +591,7 @@ pub fn u32_dde_query_next_server(mut state: User32CoreState, list: u64, prev: u6
     0u64
 }
 
-pub fn u32_dde_disconnect_list(mut state: User32CoreState, list: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+pub fn u32_dde_disconnect_list(mut state: User32CoreState, list: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     let owner: u32 = if state.dde_lists.get_view(list) is .Some(l) { l.owner } else {
         dde_fail(mut state, 0u32, DMLERR_INVALIDPARAMETER)
         return WIN32_FALSE
@@ -629,7 +629,7 @@ pub fn u32_dde_set_user_handle(mut state: User32CoreState, h: u64, xid: u32, use
     WIN32_TRUE
 }
 
-pub fn u32_dde_query_conv_info(mut state: User32CoreState, h: u64, xid: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+pub fn u32_dde_query_conv_info(mut state: User32CoreState, h: u64, xid: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     let ep_h = h & (0xFFFF_FFFF_FFFF_FFFEu64)
     let is_query_partner = (h & 1u64) != 0u64
     let owner: u32 = 0u32
@@ -709,7 +709,7 @@ pub fn u32_dde_query_conv_info(mut state: User32CoreState, h: u64, xid: u32, out
     low_u32(len)
 }
 
-pub fn dde_close_instance(mut state: User32CoreState, id: u32) needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+pub fn dde_close_instance(mut state: User32CoreState, id: u32) needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     let eps: Vec<u64> = []
     for k in state.dde_endpoints.keys_view() {
         if state.dde_endpoints.get_view(k) is .Some(e) {

@@ -448,7 +448,7 @@ priv fn lb_hit(l: ListState, x_in: i32, y_in: i32, width: i32, height: i32) -> (
     (min_i32(index, cnt - 1i32), inside && index < cnt)
 }
 
-priv fn lb_read_text(l: ListState, index: i32, has_out: bool, out_lp: i64, ansi: bool) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn lb_read_text(l: ListState, index: i32, has_out: bool, out_lp: i64, ansi: bool) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     if index < 0i32 || index >= lb_count(l) { return lb_invalid_index() }
     if has_out && out_lp == 0i64 {
         set_last_error(ERR_INVALID_PARAMETER)
@@ -518,7 +518,7 @@ pub fn list_selected_text(s: User32CState, h: u64) -> Option<Vec<u16>> {
     .Some(l.rows[sel.cast_unsigned().to_u64()].text.clone())
 }
 
-priv fn list_paint_combo_item_u(canvas: PaintCanvas, combo_h: u64, list_h: u64, rect: Rect, state: u32) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+priv fn list_paint_combo_item_u(canvas: PaintCanvas, combo_h: u64, list_h: u64, rect: Rect, state: u32) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease, win32_rt_base.GuestIo } {
     let .Some(l) = u32c_list_get(list_h) else { return }
     let idx = lb_selection(l)
     let has_text = (l.style & (LBS_OWNERDRAWFIXED | LBS_OWNERDRAWVARIABLE)) == 0u32
@@ -533,7 +533,7 @@ priv fn list_paint_combo_item_u(canvas: PaintCanvas, combo_h: u64, list_h: u64, 
     paint_item_u(canvas, combo_h, ODT_COMBOBOX, rect, idx, state, data, PaintItemFlags { has_text, has_tabs }, text.view_of(), l.tabs.view_of())
 }
 
-pub fn list_input_ansi(s: User32CState, hwnd: u64, msg: u32, lp: i64) -> Option<Result<Vec<u16>, ()>> needs { port_guest_mem.GuestMemSys, User32CHost } {
+pub fn list_input_ansi(s: User32CState, hwnd: u64, msg: u32, lp: i64) -> Option<Result<Vec<u16>, ()>> needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     if lp == 0i64 { return .None }
     let is_lb = msg == LB_ADDSTRING || msg == LB_INSERTSTRING || msg == LB_SELECTSTRING || msg == LB_DIR || msg == LB_FINDSTRING || msg == LB_ADDFILE || msg == LB_FINDSTRINGEXACT
     let is_cb = msg == 0x143u32 || msg == 0x145u32 || msg == 0x14Au32 || msg == 0x14Cu32 || msg == 0x14Du32 || msg == 0x158u32
@@ -555,7 +555,7 @@ pub fn list_input_ansi(s: User32CState, hwnd: u64, msg: u32, lp: i64) -> Option<
     }
 }
 
-pub fn list_get_ansi(s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) -> Option<i64> needs { port_guest_mem.GuestMemSys, User32CHost } {
+pub fn list_get_ansi(s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) -> Option<i64> needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     if msg != LB_GETTEXT && msg != LB_GETTEXTLEN && msg != 0x148u32 && msg != 0x149u32 { return .None }
     let list_h = if msg < LB_ADDSTRING {
         let .Some(lh) = combo_list_handle(s, hwnd) else { return .None }
@@ -572,7 +572,7 @@ pub fn list_font_height(font: u64) -> i32 needs { User32CHost } {
     clamp_i32(h, 1i32, 0xFFFFi32)
 }
 
-priv fn list_sync_scroll(h: u64, width: i32, height: i32) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+priv fn list_sync_scroll(h: u64, width: i32, height: i32) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease, win32_rt_base.GuestIo } {
     let .Some(l0) = u32c_list_take(h) else { return }
     let l = move l0
     l.top = min_i32(l.top, lb_max_top(l, width, height))
@@ -598,7 +598,7 @@ priv fn list_sync_scroll(h: u64, width: i32, height: i32) needs { port_guest_mem
     }
 }
 
-priv fn list_sorted_position(h: u64, data: u64, exact: bool) -> Option<i32> needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+priv fn list_sorted_position(h: u64, data: u64, exact: bool) -> Option<i32> needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease, win32_rt_base.GuestIo } {
     let .Some(l0) = u32c_list_get(h) else { return .None }
     let hi = lb_count(l0) - 1i32
     let rev = l0.revision
@@ -619,7 +619,7 @@ priv fn list_sorted_position(h: u64, data: u64, exact: bool) -> Option<i32> need
     if exact { .None } else { .Some(lo) }
 }
 
-priv fn list_insert_one(h: u64, msg_in: u32, idx_in: i32, text: Vec<u16>, data: u64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+priv fn list_insert_one(h: u64, msg_in: u32, idx_in: i32, text: Vec<u16>, data: u64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease, win32_rt_base.GuestIo } {
     let .Some(l0) = u32c_list_get(h) else { return LB_ERR }
     let style = l0.style
     let strings = lb_has_strings(l0)
@@ -663,7 +663,7 @@ priv fn list_insert_one(h: u64, msg_in: u32, idx_in: i32, text: Vec<u16>, data: 
     res
 }
 
-priv fn list_directory(pattern_ptr: u64, flags: u32) -> Result<Vec<Vec<u16>>, ()> needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn list_directory(pattern_ptr: u64, flags: u32) -> Result<Vec<Vec<u16>>, ()> needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     let dir_bit: u32 = 0x10u32
     let drv_bit: u32 = 0x4000u32
     let exc_bit: u32 = 0x8000u32
@@ -709,7 +709,7 @@ priv fn list_directory(pattern_ptr: u64, flags: u32) -> Result<Vec<Vec<u16>>, ()
     .Ok(move out)
 }
 
-priv fn list_reset(h: u64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+priv fn list_reset(h: u64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease, win32_rt_base.GuestIo } {
     let .Some(l0) = u32c_list_take(h) else { return LB_ERR }
     let l = move l0
     let old_rows = l.rows.clone()
@@ -905,7 +905,7 @@ priv fn list_keyboard(h: u64, msg: u32, wp: u64, width: i32, height: i32) needs 
     if notify { notify_parent_command(h, 1u64) }
 }
 
-priv fn list_draw(h: u64, canvas: PaintCanvas) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+priv fn list_draw(h: u64, canvas: PaintCanvas) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease, win32_rt_base.GuestIo } {
     let width = Rect.width(canvas.client)
     let height = Rect.height(canvas.client)
     let brush = paint_background(canvas, h, WM_CTLCOLORLISTBOX, 5i32)
@@ -966,7 +966,7 @@ priv fn list_draw(h: u64, canvas: PaintCanvas) needs { port_guest_mem.GuestMemSy
     }
 }
 
-priv fn list_simple_msg(mut l: ListState, msg: u32, wp: u64, lp: i64, width: i32, height: i32) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn list_simple_msg(mut l: ListState, msg: u32, wp: u64, lp: i64, width: i32, height: i32) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     let index = low_u32(wp).cast_signed()
     let page = lb_page(l.clone(), height)
     if msg == WM_GETFONT { return l.font.cast_signed() }
@@ -1141,7 +1141,7 @@ priv fn list_needs_refresh(msg: u32) -> bool {
         || msg == WM_HSCROLL || msg == WM_VSCROLL
 }
 
-priv fn list_wndproc_u(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+priv fn list_wndproc_u(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease, win32_rt_base.GuestIo } {
     let (width, height) = User32CHost.client_size(hwnd) ?? (0i32, 0i32)
     if msg == WM_MOUSEMOVE || msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK || msg == WM_LBUTTONUP || msg == WM_CAPTURECHANGED || msg == WM_CANCELMODE {
         if scroll_window_message_u(hwnd, msg, wp, lp) is .Some(r) { return r }

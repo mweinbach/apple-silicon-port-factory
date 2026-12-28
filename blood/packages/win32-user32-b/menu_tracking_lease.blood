@@ -47,7 +47,7 @@ priv fn u32b_tracker_uninit_u(tr: PopupTracker, menu: u64) needs { User32BHost, 
     let _ = tracker_notify(tr, WM_UNINITMENUPOPUP, menu, lp)
 }
 
-priv fn popup_layout_measure_u(owner: u64, menu: u64) -> Option<PopupLayout> needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease } {
+priv fn popup_layout_measure_u(owner: u64, menu: u64) -> Option<PopupLayout> needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease, win32_rt_base.GuestIo } {
     let s = User32BStateLease.take()?
     if !measuring_enter(mut s, menu) {
         User32BStateLease.put(move s)
@@ -125,7 +125,7 @@ priv fn popup_layout_measure_u(owner: u64, menu: u64) -> Option<PopupLayout> nee
     .Some(PopupLayout { bounds: Rect.new(0i32, 0i32, tw, th), rows: move rows, bitmaps: move bitmaps, gutter })
 }
 
-priv fn popup_layout_paint_u(lay: PopupLayout, owner: u64, menu: u64, hwnd: u64) -> bool needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease } {
+priv fn popup_layout_paint_u(lay: PopupLayout, owner: u64, menu: u64, hwnd: u64) -> bool needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease, win32_rt_base.GuestIo } {
     let items: Vec<MenuItem> = match User32BStateLease.take() {
         .Some(s) => {
             let v = if s.menus.get_view(menu) is .Some(m) { clone_menu_items(m.items.view_of()) } else { [] }
@@ -256,7 +256,7 @@ priv fn popup_layout_paint_u(lay: PopupLayout, owner: u64, menu: u64, hwnd: u64)
     res
 }
 
-priv fn u32b_tracker_open_u(mut tr: PopupTracker, menu: u64, pos: u64, x: i32, y: i32, exclude: Option<Rect>) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease } {
+priv fn u32b_tracker_open_u(mut tr: PopupTracker, menu: u64, pos: u64, x: i32, y: i32, exclude: Option<Rect>) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease, win32_rt_base.GuestIo } {
     if tr.panes.len() >= MENU_MAX_DEPTH { return .Err(ERR_INVALID_MENU_HANDLE) }
     let .Some(s) = User32BStateLease.take() else { return .Err(ERR_INVALID_MENU_HANDLE) }
     for ap in s.active_popups.view_of() {
@@ -285,7 +285,7 @@ priv fn u32b_tracker_open_u(mut tr: PopupTracker, menu: u64, pos: u64, x: i32, y
     res
 }
 
-priv fn u32b_tracker_show_u(mut tr: PopupTracker, menu: u64, x: i32, y: i32, exclude: Option<Rect>) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease } {
+priv fn u32b_tracker_show_u(mut tr: PopupTracker, menu: u64, x: i32, y: i32, exclude: Option<Rect>) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease, win32_rt_base.GuestIo } {
     if u32b_tracker_ended_u(tr.root) { return .Err(0u32) }
     if !User32BHost.window_exists(tr.owner) { return .Err(ERR_INVALID_WINDOW_HANDLE) }
     let .Some(lay) = popup_layout_measure_u(tr.owner, menu) else {
@@ -348,7 +348,7 @@ priv fn u32b_tracker_close_to_u(mut tr: PopupTracker, keep: u64) needs { User32B
     }
 }
 
-priv fn u32b_tracker_focus_u(mut tr: PopupTracker, index: Option<u64>, mouse: bool) needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease } {
+priv fn u32b_tracker_focus_u(mut tr: PopupTracker, index: Option<u64>, mouse: bool) needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease, win32_rt_base.GuestIo } {
     let plen = tr.panes.len()
     if plen == 0u64 { return }
     let pi = plen - 1u64
@@ -387,7 +387,7 @@ priv fn u32b_tracker_focus_u(mut tr: PopupTracker, index: Option<u64>, mouse: bo
     }
 }
 
-priv fn u32b_tracker_step_u(mut tr: PopupTracker, backwards: bool, edge: bool) needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease } {
+priv fn u32b_tracker_step_u(mut tr: PopupTracker, backwards: bool, edge: bool) needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease, win32_rt_base.GuestIo } {
     if tr.panes.is_empty() { return }
     let pi = tr.panes.len() - 1u64
     let menu = tr.panes[pi].menu
@@ -413,7 +413,7 @@ priv fn u32b_tracker_step_u(mut tr: PopupTracker, backwards: bool, edge: bool) n
     u32b_tracker_focus_u(mut tr, next, false)
 }
 
-priv fn u32b_tracker_activate_u(mut tr: PopupTracker, submenu_only: bool, pt: Option<Point>) -> Result<Option<PopupCommand>, u32> needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease } {
+priv fn u32b_tracker_activate_u(mut tr: PopupTracker, submenu_only: bool, pt: Option<Point>) -> Result<Option<PopupCommand>, u32> needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease, win32_rt_base.GuestIo } {
     if u32b_tracker_ended_u(tr.root) || tr.panes.is_empty() { return .Ok(.None) }
     let pi = tr.panes.len() - 1u64
     let .Some(index) = tr.panes[pi].focus else { return .Ok(.None) }
@@ -465,7 +465,7 @@ priv fn u32b_tracker_activate_u(mut tr: PopupTracker, submenu_only: bool, pt: Op
     .Ok(.Some(PopupCommand { menu: pmenu, data, id, message: msg, wp, lp }))
 }
 
-priv fn u32b_tracker_mnemonic_u(mut tr: PopupTracker, key: u16) -> Result<Option<PopupCommand>, u32> needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease } {
+priv fn u32b_tracker_mnemonic_u(mut tr: PopupTracker, key: u16) -> Result<Option<PopupCommand>, u32> needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease, win32_rt_base.GuestIo } {
     if tr.panes.is_empty() { return .Ok(.None) }
     let pi = tr.panes.len() - 1u64
     let menu = tr.panes[pi].menu
@@ -508,7 +508,7 @@ priv fn u32b_tracker_mnemonic_u(mut tr: PopupTracker, key: u16) -> Result<Option
     if exec { u32b_tracker_activate_u(mut tr, false, .None) } else { .Ok(.None) }
 }
 
-priv fn u32b_tracker_mouse_u(mut tr: PopupTracker, m: Msg) -> Result<Option<PopupCommand>, u32> needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease } {
+priv fn u32b_tracker_mouse_u(mut tr: PopupTracker, m: Msg) -> Result<Option<PopupCommand>, u32> needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease, win32_rt_base.GuestIo } {
     let right = (tr.flags & TPM_RIGHTBUTTON) != 0u32
     let down = m.message == WM_LBUTTONDOWN || (right && m.message == WM_RBUTTONDOWN)
     let up = m.message == WM_LBUTTONUP || (right && m.message == WM_RBUTTONUP)
@@ -538,7 +538,7 @@ priv fn u32b_tracker_mouse_u(mut tr: PopupTracker, m: Msg) -> Result<Option<Popu
     u32b_tracker_activate_u(mut tr, !up, .Some(pt))
 }
 
-priv fn u32b_tracker_pump_u(mut tr: PopupTracker) -> Result<Option<PopupCommand>, u32> needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease } {
+priv fn u32b_tracker_pump_u(mut tr: PopupTracker) -> Result<Option<PopupCommand>, u32> needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease, win32_rt_base.GuestIo } {
     let idle = false
     loop {
         if u32b_tracker_ended_u(tr.root) { return .Ok(.None) }
@@ -631,7 +631,7 @@ priv fn track_popup_menu_ex_unlocked(
     y: i32,
     owner: u64,
     params_va: u64,
-) -> User32BUnlockedResult needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease } {
+) -> User32BUnlockedResult needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease, win32_rt_base.GuestIo } {
     let exclude: Option<Rect> = if params_va == 0u64 {
         .None
     } else if guest_valid(params_va, 20u64, false) && (rd_u32(params_va) ?? 0u32) == 20u32 {

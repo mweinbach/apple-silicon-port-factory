@@ -103,7 +103,7 @@ pub fn message_box_present(text_opt: Option<str>, caption_opt: Option<str>, ty: 
     0i32
 }
 
-priv fn msgbox_label(mut s: User32BState, instance: u64, raw: u64, ansi: bool) -> Result<Option<str>, u32> needs { port_guest_mem.GuestMemSys, User32BHost } {
+priv fn msgbox_label(mut s: User32BState, instance: u64, raw: u64, ansi: bool) -> Result<Option<str>, u32> needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if raw == 0u64 { return .Ok(.None) }
     if raw <= 0xFFFFu64 {
         if instance == 0u64 && !User32BHost.has_loader() { return .Ok(.None) }
@@ -139,7 +139,7 @@ priv fn msgbox_read_ex(
     help_callback: u64,
     ansi: bool,
     allow_help: bool,
-) -> Result<MsgBoxRequest, u32> needs { port_guest_mem.GuestMemSys, User32BHost } {
+) -> Result<MsgBoxRequest, u32> needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if (style & MB_TYPEMASK) > 6u32 || (style & 0x3000u32) == 0x3000u32 {
         return .Err(ERR_INVALID_FLAGS)
     }
@@ -166,7 +166,7 @@ priv fn msgbox_read_ex(
     .Ok(MsgBoxRequest { owner, text: move text, caption: move caption, style, language, context_help_id, help_callback })
 }
 
-priv fn msgbox_read_indirect(mut s: User32BState, raw: u64, ansi: bool) -> Result<MsgBoxRequest, u32> needs { port_guest_mem.GuestMemSys, User32BHost } {
+priv fn msgbox_read_indirect(mut s: User32BState, raw: u64, ansi: bool) -> Result<MsgBoxRequest, u32> needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if !guest_valid(raw, 4u64, false) { return .Err(ERR_INVALID_PARAMETER) }
     let .Some(cb) = rd_u32(raw) else { return .Err(ERR_INVALID_PARAMETER) }
     if cb.to_u64() != MSGBOXPARAMS_SIZE { return .Err(ERR_INVALID_PARAMETER) }
@@ -351,7 +351,7 @@ pub fn thunk_msgbox_help_static_proc(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i
     ret
 }
 
-priv fn send_help_message(mut s: User32BState, hwnd: u64, help_callback: u64) needs { port_guest_mem.GuestMemSys, User32BHost } {
+priv fn send_help_message(mut s: User32BState, hwnd: u64, help_callback: u64) needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if !User32BHost.window_exists(hwnd) { return }
     let ctx_id = User32BHost.window_get_context_help_id(hwnd).to_u64()
     let pos = User32BHost.get_message_pos()
@@ -388,7 +388,7 @@ pub fn thunk_msgbox_help_proc(
     msg: u32,
     wp: u64,
     lp: i64,
-) -> i64 needs { port_guest_mem.GuestMemSys, User32BHost } {
+) -> i64 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     let tid = current_tid()
     let .Some(list) = s.help_dialogs.remove(tid) else { return 0i64 }
     let match_idx: Option<u64> = .None
@@ -630,19 +630,19 @@ priv fn msgbox_show(mut s: User32BState, move res: Result<MsgBoxRequest, u32>) -
     }
 }
 
-pub fn u32b_message_box_ex_a(mut s: User32BState, owner: u64, text: u64, caption: u64, style: u32, lang: u16) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_message_box_ex_a(mut s: User32BState, owner: u64, text: u64, caption: u64, style: u32, lang: u16) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     msgbox_show(mut s, move msgbox_read_ex(mut s, owner, 0u64, text, caption, style, lang, 0u64, 0u64, true, true))
 }
 
-pub fn u32b_message_box_ex_w(mut s: User32BState, owner: u64, text: u64, caption: u64, style: u32, lang: u16) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_message_box_ex_w(mut s: User32BState, owner: u64, text: u64, caption: u64, style: u32, lang: u16) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     msgbox_show(mut s, move msgbox_read_ex(mut s, owner, 0u64, text, caption, style, lang, 0u64, 0u64, false, true))
 }
 
-pub fn u32b_message_box_indirect_a(mut s: User32BState, raw: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_message_box_indirect_a(mut s: User32BState, raw: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     msgbox_show(mut s, move msgbox_read_indirect(mut s, raw, true))
 }
 
-pub fn u32b_message_box_indirect_w(mut s: User32BState, raw: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_message_box_indirect_w(mut s: User32BState, raw: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     msgbox_show(mut s, move msgbox_read_indirect(mut s, raw, false))
 }
 
@@ -667,10 +667,10 @@ priv fn msgbox_show_timeout(mut s: User32BState, move res: Result<MsgBoxRequest,
     if r < 0i64 { 0i32 } else { r.to_i32() }
 }
 
-pub fn u32b_message_box_timeout_a(mut s: User32BState, owner: u64, text: u64, caption: u64, style: u32, lang: u16, delay: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_message_box_timeout_a(mut s: User32BState, owner: u64, text: u64, caption: u64, style: u32, lang: u16, delay: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     msgbox_show_timeout(mut s, move msgbox_read_ex(mut s, owner, 0u64, text, caption, style, lang, 0u64, 0u64, true, false), delay)
 }
 
-pub fn u32b_message_box_timeout_w(mut s: User32BState, owner: u64, text: u64, caption: u64, style: u32, lang: u16, delay: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_message_box_timeout_w(mut s: User32BState, owner: u64, text: u64, caption: u64, style: u32, lang: u16, delay: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     msgbox_show_timeout(mut s, move msgbox_read_ex(mut s, owner, 0u64, text, caption, style, lang, 0u64, 0u64, false, false), delay)
 }

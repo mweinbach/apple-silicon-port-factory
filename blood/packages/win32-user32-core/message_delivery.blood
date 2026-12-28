@@ -166,7 +166,7 @@ priv fn send_ansi_internal(
     lp: u64,
     flags: u32,
     timeout: u32,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     if msg == WM_TOUCH {
         return send_timeout_internal(mut state, hwnd, msg, wp, lp, flags, timeout)
     }
@@ -295,7 +295,7 @@ priv fn send_timeout_export(
     timeout: u32,
     result_va: u64,
     ansi: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     let valid_flags = SMTO_BLOCK | SMTO_ABORTIFHUNG | SMTO_NOTIMEOUTIFNOTHUNG | SMTO_ERRORONEXIT
     if (flags & (valid_flags ^ 0xFFFF_FFFFu32)) != 0u32 {
         set_last_error(ERROR_INVALID_PARAMETER)
@@ -320,11 +320,11 @@ priv fn send_timeout_export(
     bool_to_u64(reply.is_some())
 }
 
-pub fn u32_send_message_timeout_a(mut state: User32CoreState, hwnd: u64, msg: u32, wp: u64, lp: u64, flags: u32, timeout: u32, res_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+pub fn u32_send_message_timeout_a(mut state: User32CoreState, hwnd: u64, msg: u32, wp: u64, lp: u64, flags: u32, timeout: u32, res_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     send_timeout_export(mut state, hwnd, msg, wp, lp, flags, timeout, res_va, true)
 }
 
-pub fn u32_send_message_timeout_w(mut state: User32CoreState, hwnd: u64, msg: u32, wp: u64, lp: u64, flags: u32, timeout: u32, res_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+pub fn u32_send_message_timeout_w(mut state: User32CoreState, hwnd: u64, msg: u32, wp: u64, lp: u64, flags: u32, timeout: u32, res_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     send_timeout_export(mut state, hwnd, msg, wp, lp, flags, timeout, res_va, false)
 }
 
@@ -419,7 +419,7 @@ pub fn u32_send_message_callback_a(mut state: User32CoreState, hwnd: u64, msg: u
     u32_send_message_callback_w(mut state, hwnd, msg, ansi_wparam(msg, wp), lp, cb, data)
 }
 
-priv fn broadcast_drive(mut state: User32CoreState, wp: u64, lp: u64, info_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+priv fn broadcast_drive(mut state: User32CoreState, wp: u64, lp: u64, info_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     if info_va == 0u64 || !guest_valid(info_va, 32u64, false) {
         set_last_error(ERROR_INVALID_PARAMETER)
         return -1i32
@@ -491,7 +491,7 @@ priv fn broadcast_impl(
     lp: u64,
     info_va: u64,
     ansi: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     if (flags & (0x07FFu32 ^ 0xFFFF_FFFFu32)) != 0u32 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return 0i32
@@ -571,18 +571,18 @@ priv fn broadcast_impl(
     1i32
 }
 
-pub fn u32_broadcast_system_message_a(mut state: User32CoreState, flags: u32, rec_va: u64, msg: u32, wp: u64, lp: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+pub fn u32_broadcast_system_message_a(mut state: User32CoreState, flags: u32, rec_va: u64, msg: u32, wp: u64, lp: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     broadcast_impl(mut state, flags, rec_va, msg, wp, lp, 0u64, true)
 }
 
-pub fn u32_broadcast_system_message_w(mut state: User32CoreState, flags: u32, rec_va: u64, msg: u32, wp: u64, lp: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+pub fn u32_broadcast_system_message_w(mut state: User32CoreState, flags: u32, rec_va: u64, msg: u32, wp: u64, lp: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     broadcast_impl(mut state, flags, rec_va, msg, wp, lp, 0u64, false)
 }
 
-pub fn u32_broadcast_system_message_ex_a(mut state: User32CoreState, flags: u32, rec_va: u64, msg: u32, wp: u64, lp: u64, info_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+pub fn u32_broadcast_system_message_ex_a(mut state: User32CoreState, flags: u32, rec_va: u64, msg: u32, wp: u64, lp: u64, info_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     broadcast_impl(mut state, flags, rec_va, msg, wp, lp, info_va, true)
 }
 
-pub fn u32_broadcast_system_message_ex_w(mut state: User32CoreState, flags: u32, rec_va: u64, msg: u32, wp: u64, lp: u64, info_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+pub fn u32_broadcast_system_message_ex_w(mut state: User32CoreState, flags: u32, rec_va: u64, msg: u32, wp: u64, lp: u64, info_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     broadcast_impl(mut state, flags, rec_va, msg, wp, lp, info_va, false)
 }

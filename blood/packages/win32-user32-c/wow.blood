@@ -23,7 +23,7 @@ priv fn wow_allowed(addr: u64) -> bool needs { User32CHost } {
 /// Register guest WOW handler table (`new: *const [u64; 10]`) and write the 12
 /// synthetic internal default handler tokens into `old: *mut [u64; 12]`.
 /// Leaves `old` untouched on validation failure.
-pub fn u32_user_register_wow_handlers(mut s: User32CState, new_ptr: u64, old_ptr: u64) needs { port_guest_mem.GuestMemSys, User32CHost } {
+pub fn u32_user_register_wow_handlers(mut s: User32CState, new_ptr: u64, old_ptr: u64) needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     if !guest_valid(new_ptr, WOW_NEW_BYTES, false) || !guest_valid(old_ptr, WOW_OLD_BYTES, true) {
         set_last_error(ERR_NOACCESS)
         return
@@ -144,7 +144,7 @@ pub fn wow_create_hook(s: User32CState, cs_va: u64, cls_va: u64, module: u64, un
     .Some(User32CHost.call_guest8(p, cs_va, cls_va, module, uni, 0u64, 0u64, 0u64, 0u64))
 }
 
-priv fn wow_default_create(mut s: User32CState, raw: u64, class_ptr: u64, unicode: i32) -> u64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn wow_default_create(mut s: User32CState, raw: u64, class_ptr: u64, unicode: i32) -> u64 needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     if !guest_valid(raw, 80u64, false) {
         set_last_error(ERR_NOACCESS)
         return 0u64
@@ -177,7 +177,7 @@ priv fn wow_default_create(mut s: User32CState, raw: u64, class_ptr: u64, unicod
 }
 
 /// Dispatch one of the 12 synthetic WOW default handler slots (`wow_idx` in `0..12`).
-pub fn wow_default_dispatch(mut s: User32CState, wow_idx: u64, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+pub fn wow_default_dispatch(mut s: User32CState, wow_idx: u64, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     if wow_idx <= 6u64 {
         let hwnd = a.rcx
         let msg = low_u32(a.rdx)

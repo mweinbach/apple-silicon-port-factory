@@ -42,13 +42,13 @@ priv fn t_free(va: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
     let _ = port_guest_mem.GuestMemSys.vm_free(va, len)
 }
 
-priv fn t_write_cstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+priv fn t_write_cstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let b = std.bytes.of_str(s)
     assert wr_bytes(va, b.view_of())
     assert wr_u8(va + b.len(), 0u8)
 }
 
-priv fn t_write_wstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+priv fn t_write_wstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let u = str_to_utf16_z(s)
     assert wr_u16s_le(va, u.view_of())
 }
@@ -465,7 +465,7 @@ test "win32_user32_b dispatch catalog, ordinals, and idempotent destroy" {
     assert (try register_exports_at(mut reg2, 0x1000u64, 0u64)) is .Err(.ZeroStride)
     assert (try register_exports_at(mut reg2, std.u64.MAX - 8u64, 16u64)) is .Err(.AddressOverflow)
 
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let s = User32BState.new()
         let p = guest_vm_alloc_zero(mut s, 64u64)
         assert p != 0u64
@@ -479,12 +479,12 @@ test "win32_user32_b dispatch catalog, ordinals, and idempotent destroy" {
 }
 
 test "win32_user32_b unaligned Win64Args and chars/unicode/MBToWCSEx/WCSToMBEx" {
-    provide { port_guest_mem.GuestMemSys, User32BHost.Unavailable } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, User32BHost.Unavailable } {
         t_run_chars_and_args()
     }
 }
 
-priv fn t_run_chars_and_args() needs { port_guest_mem.GuestMemSys, User32BHost } {
+priv fn t_run_chars_and_args() needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     let (va, len) = t_alloc(1u64)
     defer { t_free(va, len) }
     let rsp = va + 3u64
@@ -530,12 +530,12 @@ priv fn t_run_chars_and_args() needs { port_guest_mem.GuestMemSys, User32BHost }
 }
 
 test "win32_user32_b fail-closed Unavailable host" {
-    provide { port_guest_mem.GuestMemSys, User32BHost.Unavailable } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, User32BHost.Unavailable } {
         t_run_fail_closed()
     }
 }
 
-priv fn t_run_fail_closed() needs { port_guest_mem.GuestMemSys, User32BHost } {
+priv fn t_run_fail_closed() needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     let s = User32BState.new()
     assert u32b_register_logon_process(mut s, 0x10u64, WIN32_TRUE) == 0u32
     assert u32b_register_services_process(mut s, 0u32) == WIN32_FALSE
@@ -557,12 +557,12 @@ priv fn t_run_fail_closed() needs { port_guest_mem.GuestMemSys, User32BHost } {
 }
 
 test "win32_user32_b accelerators, hooks, api_hook, dpi, clipboard" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         t_run_accel_hooks_dpi_clip()
     }
 }
 
-priv fn t_run_accel_hooks_dpi_clip() needs { port_guest_mem.GuestMemSys } {
+priv fn t_run_accel_hooks_dpi_clip() needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let (va, len) = t_alloc(2u64)
     defer { t_free(va, len) }
     let tid = current_tid()
@@ -655,12 +655,12 @@ priv fn t_run_accel_hooks_dpi_clip() needs { port_guest_mem.GuestMemSys } {
 }
 
 test "win32_user32_b menus, capabilities, templates, bar, tracking, stations, drawing" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         t_run_menus_stations_draw()
     }
 }
 
-priv fn t_run_menus_stations_draw() needs { port_guest_mem.GuestMemSys } {
+priv fn t_run_menus_stations_draw() needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let (va, len) = t_alloc(2u64)
     defer { t_free(va, len) }
     let tid = current_tid()
@@ -867,5 +867,98 @@ priv fn t_run_menus_stations_draw() needs { port_guest_mem.GuestMemSys } {
         s.on_window_destroyed(MOCK_HWND)
         assert u32b_is_menu(s, root) == WIN32_FALSE
         s.destroy_with_host()
+    }
+}
+
+priv layer MockSubpageResIo(
+    guard_base: u64,
+    backing: u64,
+    count_va: u64,
+): win32_rt_base.GuestIo needs { port_guest_mem.GuestMemSys } {
+    fn probe(addr: u64, len: u64, write: bool) -> bool {
+        let g_end = guard_base + 16384u64
+        if len == 0u64 { return true }
+        let .Some(end) = checked_add64(addr, len) else { return false }
+        if end <= guard_base || addr >= g_end {
+            return win32_rt_base.direct_probe_span(addr, len, write)
+        }
+        if write || addr < guard_base || end > guard_base + 4096u64 { return false }
+        win32_rt_base.direct_probe_span(backing + (addr - guard_base), len, false)
+    }
+
+    fn read_into(addr: u64, mut dst: [u8]) -> bool {
+        let n = dst.len()
+        let g_end = guard_base + 16384u64
+        if n == 0u64 { return true }
+        let .Some(end) = checked_add64(addr, n) else { return false }
+        if end <= guard_base || addr >= g_end {
+            return win32_rt_base.direct_read_into(addr, mut dst)
+        }
+        if addr < guard_base || end > guard_base + 4096u64 { return false }
+        let prev = port_guest_mem.GuestMemSys.rd_u64(count_va)
+        port_guest_mem.GuestMemSys.wr_u64(count_va, prev + 1u64)
+        win32_rt_base.direct_read_into(backing + (addr - guard_base), mut dst)
+    }
+
+    fn write_from(addr: u64, src: [u8]) -> bool {
+        let n = src.len()
+        let g_end = guard_base + 16384u64
+        if n == 0u64 { return true }
+        let .Some(end) = checked_add64(addr, n) else { return false }
+        if end <= guard_base || addr >= g_end {
+            return win32_rt_base.direct_write_from(addr, src)
+        }
+        false
+    }
+
+    fn read_cstr_z(addr: u64, unit_bytes: u64, max_units: u64) -> Option<Vec<u8>> {
+        win32_rt_base.direct_read_cstr_z(addr, unit_bytes, max_units)
+    }
+}
+
+test "u32b_load_string_w_reads_through_mock_guest_io" {
+    provide { port_guest_mem.GuestMemSys } {
+        let ps: u64 = 16384u64
+        let .Ok(guard) = try port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_NONE, false) else {
+            assert false; return
+        }
+        defer { let _ = (try port_guest_mem.vm_free(guard, ps)).is_ok() }
+        let .Ok(backing) = try port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false) else {
+            assert false; return
+        }
+        defer { let _ = (try port_guest_mem.vm_free(backing, ps)).is_ok() }
+        let .Ok(out_va) = try port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false) else {
+            assert false; return
+        }
+        defer { let _ = (try port_guest_mem.vm_free(out_va, ps)).is_ok() }
+        port_guest_mem.GuestMemSys.zero(backing, ps)
+        port_guest_mem.GuestMemSys.zero(out_va, ps)
+        // RT_STRING block 1: entry 0 = "", entry 1 = "Hi!".
+        port_guest_mem.GuestMemSys.wr_u16(backing + 0u64, 0u16)
+        port_guest_mem.GuestMemSys.wr_u16(backing + 2u64, 3u16)
+        port_guest_mem.GuestMemSys.wr_u16(backing + 4u64, 72u16)
+        port_guest_mem.GuestMemSys.wr_u16(backing + 6u64, 105u16)
+        port_guest_mem.GuestMemSys.wr_u16(backing + 8u64, 33u16)
+
+        let count_va = backing + 0x3FF8u64
+        provide { MockSubpageResIo(guard, backing, count_va), MockHost(1u32, 0u64, guard, 32u64, true, 0i64, false) } {
+            assert u32b_load_string_w(MOCK_MOD, 1u32, out_va, 16i32) == 3i32
+            assert port_guest_mem.GuestMemSys.rd_u16(out_va + 0u64) == 72u16
+            assert port_guest_mem.GuestMemSys.rd_u16(out_va + 2u64) == 105u16
+            assert port_guest_mem.GuestMemSys.rd_u16(out_va + 4u64) == 33u16
+            assert port_guest_mem.GuestMemSys.rd_u16(out_va + 6u64) == 0u16
+            let st = User32BState.new()
+            let .Some(ls_id) = export_id_by_name("LoadStringW") else { assert false; return }
+            let .Some(ls_tok) = export_token(ls_id) else { assert false; return }
+            let args = Win64Args.from_host_call(MOCK_MOD, 1u64, out_va + 64u64, 16u64, 0u64)
+            assert dispatch_va_with_host_io(mut st, ls_tok, args) == .Some(3u64)
+            assert port_guest_mem.GuestMemSys.rd_u16(out_va + 64u64) == 72u16
+            st.destroy()
+        }
+        assert port_guest_mem.GuestMemSys.rd_u64(count_va) >= 5u64
+        // Denied sibling 4 KiB subpage (`guard + 0x1000`) returns 0 without trapping.
+        provide { MockSubpageResIo(guard, backing, count_va), MockHost(1u32, 0u64, guard + 4096u64, 32u64, true, 0i64, false) } {
+            assert u32b_load_string_w(MOCK_MOD, 1u32, out_va + 128u64, 16i32) == WIN32_FALSE
+        }
     }
 }

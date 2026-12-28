@@ -150,7 +150,7 @@ priv fn map_dpi_point(pt: WinPoint, target: u32, source: u32) -> Option<WinPoint
     .Some(WinPoint { x: nx, y: ny })
 }
 
-priv fn check_point_buf(pt_va: u64, write: bool) -> bool needs { port_guest_mem.GuestMemSys, User32DHost } {
+priv fn check_point_buf(pt_va: u64, write: bool) -> bool needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     if !guest_valid(pt_va, 8u64, write) {
         set_last_error(ERR_NOACCESS)
         return false
@@ -158,7 +158,7 @@ priv fn check_point_buf(pt_va: u64, write: bool) -> bool needs { port_guest_mem.
     true
 }
 
-priv fn check_rect_buf(rc_va: u64, write: bool) -> bool needs { port_guest_mem.GuestMemSys, User32DHost } {
+priv fn check_rect_buf(rc_va: u64, write: bool) -> bool needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     if !guest_valid(rc_va, 16u64, write) {
         set_last_error(ERR_NOACCESS)
         return false
@@ -170,7 +170,7 @@ pub fn api_per_monitor_dpi_point(
     hwnd: u64,
     out_va: u64,
     to_physical: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
     let .Some(rect) = User32DHost.window_rect_screen(hwnd) else {
         return fail_bool(ERR_INVALID_WINDOW_HANDLE)
@@ -206,7 +206,7 @@ pub fn ord_dpi_point_for_window(
     hwnd: u64,
     out_va: u64,
     to_physical: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
     if !User32DHost.desktop_handle_allowed(hwnd) || (hwnd != User32DHost.desktop_hwnd() && !User32DHost.window_exists(hwnd)) {
         return fail_bool(ERR_INVALID_WINDOW_HANDLE)
@@ -521,7 +521,7 @@ pub fn api_get_window_rgn(state: User32DState, hwnd: u64, hrgn: u64) -> i32 need
     User32DHost.gdi_replace_region(hrgn, shape.rects.view_of())
 }
 
-pub fn api_get_window_rgn_box(state: User32DState, hwnd: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+pub fn api_get_window_rgn_box(state: User32DState, hwnd: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !check_rect_buf(out_va, true) { return 0i32 }
     let .Some(w) = require_window(hwnd) else { return 0i32 }
     let .Some(sv) = state.window_shapes.get_cloned(hwnd) else { return 0i32 }
@@ -536,7 +536,7 @@ pub fn api_redraw_window(
     rect_va: u64,
     hrgn: u64,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     let has_input = false
     let input = RegionRects.empty()
     if hrgn != 0u64 {
@@ -597,7 +597,7 @@ pub fn api_invalidate_rgn(
     hwnd: u64,
     hrgn: u64,
     erase: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     if hwnd == 0u64 { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
     let flags = RDW_INVALIDATE | (if erase != WIN32_FALSE { RDW_ERASE } else { 0u32 })
     api_redraw_window(mut state, hwnd, 0u64, hrgn, flags)
@@ -607,7 +607,7 @@ pub fn api_validate_rgn(
     mut state: User32DState,
     hwnd: u64,
     hrgn: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     if hwnd == 0u64 { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
     api_redraw_window(mut state, hwnd, 0u64, hrgn, RDW_VALIDATE)
 }
@@ -616,7 +616,7 @@ pub fn api_validate_rect(
     mut state: User32DState,
     hwnd: u64,
     rect_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     if hwnd == 0u64 {
         return api_redraw_window(
             mut state,
@@ -629,7 +629,7 @@ pub fn api_validate_rect(
     api_redraw_window(mut state, hwnd, rect_va, 0u64, RDW_VALIDATE)
 }
 
-pub fn api_update_window(mut state: User32DState, hwnd: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+pub fn api_update_window(mut state: User32DState, hwnd: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     if hwnd == 0u64 { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
     api_redraw_window(mut state, hwnd, 0u64, 0u64, RDW_UPDATENOW | RDW_ALLCHILDREN)
 }
@@ -655,7 +655,7 @@ pub fn api_get_update_rect(
     hwnd: u64,
     out_va: u64,
     erase: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     let .Some(w) = require_window(hwnd) else { return WIN32_FALSE }
     if out_va != 0u64 && !check_rect_buf(out_va, true) { return WIN32_FALSE }
     let .Some(reg) = paint_region_query(mut state, w, erase != WIN32_FALSE) else { return WIN32_FALSE }

@@ -219,8 +219,8 @@ pub fn current_tid() -> u32 needs { port_guest_mem.GuestMemSys, User32CoreHost }
     let h = User32CoreHost.current_thread_id()
     if h != 0u32 { return h }
     let teb = win32_rt_base.tls_get_teb()
-    if teb != 0u64 {
-        let tid = rd_u32(teb + TEB_CLIENT_ID_TID_OFF) ?? 0u32
+    if teb != 0u64 && teb <= std.u64.MAX - TEB_CLIENT_ID_TID_OFF - 4u64 {
+        let tid = (try port_guest_mem.rd_u32(teb + TEB_CLIENT_ID_TID_OFF)).ok() ?? 0u32
         if tid != 0u32 { return tid }
     }
     1u32
@@ -265,7 +265,7 @@ pub fn guest_buffer_err(addr: u64, elem_size: u64, count: u64, write: bool) -> b
     true
 }
 
-pub fn guest_read_units(addr: u64, ansi: bool, max_units: u64) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+pub fn guest_read_units(addr: u64, ansi: bool, max_units: u64) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     if addr <= 0xFFFFu64 { return .None }
     let width: u64 = if ansi { 1u64 } else { 2u64 }
     let limit = User32CoreHost.heap_alloc_size(addr) ?? std.u64.MAX
@@ -303,7 +303,7 @@ pub fn guest_read_units(addr: u64, ansi: bool, max_units: u64) -> Option<Vec<u16
     .None
 }
 
-pub fn guest_read_text(addr: u64, ansi: bool, max_units: u64) -> Option<str> needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+pub fn guest_read_text(addr: u64, ansi: bool, max_units: u64) -> Option<str> needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     let .Some(units) = guest_read_units(addr, ansi, max_units) else { return .None }
     if ansi {
         let raw: Vec<u8> = Vec.with_capacity(units.len())
@@ -313,7 +313,7 @@ pub fn guest_read_text(addr: u64, ansi: bool, max_units: u64) -> Option<str> nee
     u16_units_to_str_strict(units.view_of())
 }
 
-pub fn guest_write_name(name: str, out_va: u64, cap: u64, wide: bool) -> (u64, bool) needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+pub fn guest_write_name(name: str, out_va: u64, cap: u64, wide: bool) -> (u64, bool) needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     if cap == 0u64 { return (0u64, false) }
     if wide {
         let units = str_to_u16_units(name)
@@ -397,7 +397,7 @@ pub fn gheap_unlock(mut state: User32CoreState, h: u64) -> bool needs { User32Co
     nl > 0u32
 }
 
-pub fn gheap_realloc(mut state: User32CoreState, h: u64, bytes: u64, flags: u32) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+pub fn gheap_realloc(mut state: User32CoreState, h: u64, bytes: u64, flags: u32) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     if User32CoreHost.has_global_heap() {
         return User32CoreHost.global_realloc(h, bytes, flags)
     }

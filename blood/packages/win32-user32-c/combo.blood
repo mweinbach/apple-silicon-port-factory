@@ -150,7 +150,7 @@ pub fn combo_floating_lists(s: User32CState) -> Vec<u64> {
     move out
 }
 
-pub fn u32_get_combo_box_info(s: User32CState, hwnd: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+pub fn u32_get_combo_box_info(s: User32CState, hwnd: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     if !User32CHost.window_exists(hwnd) {
         set_last_error(ERR_INVALID_WINDOW_HANDLE)
         return WIN32_FALSE
@@ -208,7 +208,7 @@ priv fn combo_resize(h: u64, c: ComboState) needs { User32CHost } {
     combo_place_children(h, c)
 }
 
-priv fn combo_create_child(hwnd: u64, inst: u64, cls_name: str, id: u64, r: Rect, exstyle: u32, flags: u32) -> u64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+priv fn combo_create_child(hwnd: u64, inst: u64, cls_name: str, id: u64, r: Rect, exstyle: u32, flags: u32) -> u64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease, win32_rt_base.GuestIo } {
     let va = u32c_alloc_str_wstr_z(cls_name)
     if va == 0u64 { return 0u64 }
     let ch = User32CHost.create_window_ex_w(exstyle, va, 0u64, flags | WS_CHILD, r.left, r.top, Rect.width(r), Rect.height(r), hwnd, id, inst, 0u64)
@@ -216,7 +216,7 @@ priv fn combo_create_child(hwnd: u64, inst: u64, cls_name: str, id: u64, r: Rect
     ch
 }
 
-priv fn combo_create(hwnd: u64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+priv fn combo_create(hwnd: u64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease, win32_rt_base.GuestIo } {
     let .Some(w) = User32CHost.window_snapshot(hwnd) else { return -1i64 }
     if u32c_combo_contains(hwnd) { return -1i64 }
     let style = w.style
@@ -294,7 +294,7 @@ priv fn combo_set_edit(h: u64, c: ComboState, ptr: i64) -> i64 needs { User32CHo
     res
 }
 
-priv fn combo_sync_edit_selection(h: u64, c: ComboState) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+priv fn combo_sync_edit_selection(h: u64, c: ComboState) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease, win32_rt_base.GuestIo } {
     if c.edit == 0u64 || !combo_strings(c) { return CB_ERR }
     let .Some(text) = User32CHost.internal_text(c.edit) else { return CB_ERR }
     let index = if text.is_empty() {
@@ -317,7 +317,7 @@ priv fn combo_sync_edit_selection(h: u64, c: ComboState) -> i64 needs { port_gue
     index
 }
 
-priv fn combo_update_text(h: u64, c: ComboState) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+priv fn combo_update_text(h: u64, c: ComboState) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease, win32_rt_base.GuestIo } {
     if !combo_strings(c) { return }
     let text = u32c_list_selected_text(c.list) ?? []
     if c.edit != 0u64 {
@@ -356,7 +356,7 @@ priv fn combo_position_dropdown(h: u64, c: ComboState) -> bool needs { User32CHo
     )
 }
 
-priv fn combo_close_dropdown(h: u64, accept: bool) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+priv fn combo_close_dropdown(h: u64, accept: bool) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease, win32_rt_base.GuestIo } {
     let .Some(old) = u32c_combo_take(h) else { return CB_ERR }
     let st = old
     st.dropped = false
@@ -388,7 +388,7 @@ priv fn combo_close_dropdown(h: u64, accept: bool) -> i64 needs { port_guest_mem
     1i64
 }
 
-priv fn combo_show_dropdown(h: u64, show: bool) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+priv fn combo_show_dropdown(h: u64, show: bool) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease, win32_rt_base.GuestIo } {
     let .Some(c) = u32c_combo_get(h) else { return CB_ERR }
     if combo_simple(c) || c.dropped == show { return 1i64 }
     if !show { return combo_close_dropdown(h, false) }
@@ -426,7 +426,7 @@ priv fn combo_show_dropdown(h: u64, show: bool) -> i64 needs { port_guest_mem.Gu
     1i64
 }
 
-priv fn combo_list_pointer_u(list: u64, msg: u32, lp: i64, width: i32, height: i32) -> Option<i64> needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+priv fn combo_list_pointer_u(list: u64, msg: u32, lp: i64, width: i32, height: i32) -> Option<i64> needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease, win32_rt_base.GuestIo } {
     let .Some(lw) = User32CHost.window_snapshot(list) else { return .None }
     let h = lw.parent
     let .Some(c) = u32c_combo_get(h) else { return .None }
@@ -492,7 +492,7 @@ priv fn combo_map_list_msg(msg: u32, wp: u64, c: ComboState) -> Option<u32> {
     }
 }
 
-priv fn combo_message(hwnd: u64, c: ComboState, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+priv fn combo_message(hwnd: u64, c: ComboState, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease, win32_rt_base.GuestIo } {
     let (width, height) = User32CHost.client_size(hwnd) ?? (0i32, 0i32)
     if msg == CB_GETCOMBOBOXINFO { return u32c_get_combo_box_info_u(hwnd, lp.cast_unsigned()).to_i64() }
     if msg == CB_GETEDITSEL && c.edit != 0u64 { return User32CHost.send_message(c.edit, EM_GETSEL, wp, lp) }
@@ -572,7 +572,7 @@ priv fn combo_message(hwnd: u64, c: ComboState, msg: u32, wp: u64, lp: i64) -> i
     if msg == CB_RESETCONTENT { 1i64 } else { res }
 }
 
-priv fn combo_draw(h: u64, c: ComboState, canvas: PaintCanvas) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+priv fn combo_draw(h: u64, c: ComboState, canvas: PaintCanvas) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease, win32_rt_base.GuestIo } {
     if !c.redraw { return }
     let disabled = !User32CHost.is_window_enabled(h)
     let brush = paint_background(canvas, h, if disabled { WM_CTLCOLORSTATIC } else { WM_CTLCOLOREDIT }, if disabled { 15i32 } else { 5i32 })
@@ -599,7 +599,7 @@ priv fn combo_draw(h: u64, c: ComboState, canvas: PaintCanvas) needs { port_gues
     }
 }
 
-priv fn combo_wndproc_u(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+priv fn combo_wndproc_u(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease, win32_rt_base.GuestIo } {
     if msg == WM_CREATE { return combo_create(hwnd) }
     let .Some(c) = u32c_combo_get(hwnd) else { return User32CHost.def_window_proc_w(hwnd, msg, wp, lp) }
     if c.redraw && (msg == WM_SETFOCUS || msg == WM_KILLFOCUS || msg == WM_ENABLE || msg == WM_SIZE || msg == WM_COMMAND

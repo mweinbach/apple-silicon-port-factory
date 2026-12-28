@@ -249,7 +249,7 @@ priv fn outcome_from_reply(kind: u32, move ans: Result<DdeAnswer, u32>) -> DdeTx
 }
 
 /// Dispatch pending DDEML transaction `xid` on its target's thread.
-pub fn dde_dispatch_pending(mut state: User32CoreState, xid: u32) needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+pub fn dde_dispatch_pending(mut state: User32CoreState, xid: u32) needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     let target: u64 = 0u64
     let is_completion = false
     let client_h: u64 = 0u64
@@ -414,7 +414,7 @@ priv fn dde_client_txn_enqueue(
     kind: u32,
     timeout: u32,
     result_va: u64,
-) -> Option<DdeTxnEnqueued> needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+) -> Option<DdeTxnEnqueued> needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     let (owner, partner, is_cli, is_conn) = if state.dde_endpoints.get_view(h) is .Some(e) {
         (e.owner, e.partner, dde_ep_is_client(e.status), dde_ep_is_connected(e.status))
     } else {
@@ -526,7 +526,7 @@ priv fn dde_client_txn_finish_sync(
     enq: DdeTxnEnqueued,
     kind: u32,
     result_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     let _ = state.dde_sync_tids.remove(enq.tid)
     let .Some(p) = (move state.dde_txns.remove(enq.xid)) else {
         dde_fail(mut state, enq.owner, DMLERR_SERVER_DIED)
@@ -562,7 +562,7 @@ pub fn u32_dde_client_transaction(
     kind: u32,
     timeout: u32,
     result_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     let .Some(enq) = dde_client_txn_enqueue(mut state, src_va, count, h, item, format_in, kind, timeout, result_va) else { return 0u64 }
     if !enq.is_async && enq.srv_tid == enq.tid {
         dde_dispatch_pending(mut state, enq.xid)
@@ -618,7 +618,7 @@ pub fn u32_dde_abandon_transaction(mut state: User32CoreState, id: u32, h: u64, 
     WIN32_TRUE
 }
 
-pub fn u32_dde_enable_callback(mut state: User32CoreState, id: u32, h: u64, cmd: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+pub fn u32_dde_enable_callback(mut state: User32CoreState, id: u32, h: u64, cmd: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     if !dde_require_owned(mut state, id) { return WIN32_FALSE }
     let cmd_ok = cmd == EC_ENABLEALL || cmd == EC_ENABLEONE || cmd == EC_DISABLE || cmd == EC_QUERYWAITING
     let h_ok = h == 0u64 || (state.dde_endpoints.get_view(h) is .Some(e) && e.owner == id)
@@ -669,7 +669,7 @@ priv fn dde_clear_link_wait(mut state: User32CoreState, h: u64, item: u16, forma
     }
 }
 
-priv fn dde_post_link(mut state: User32CoreState, h: u64, item: u16, format: u32, left: u64) -> bool needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+priv fn dde_post_link(mut state: User32CoreState, h: u64, item: u16, format: u32, left: u64) -> bool needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     let (c_owner, partner, topic, c_ok) = if state.dde_endpoints.get_view(h) is .Some(ce) {
         (ce.owner, ce.partner, ce.topic, dde_ep_is_client(ce.status) && dde_ep_is_connected(ce.status))
     } else {
@@ -742,7 +742,7 @@ priv fn dde_post_link(mut state: User32CoreState, h: u64, item: u16, format: u32
     false
 }
 
-pub fn u32_dde_post_advise(mut state: User32CoreState, id: u32, topic: u64, item: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+pub fn u32_dde_post_advise(mut state: User32CoreState, id: u32, topic: u64, item: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     if !dde_require_owned(mut state, id) { return WIN32_FALSE }
     let bad = if state.dde_instances.get_view(id) is .Some(i) { i.closing || dde_client_only(i.flags) } else { true }
     if bad {
@@ -797,7 +797,7 @@ pub fn u32_dde_post_advise(mut state: User32CoreState, id: u32, topic: u64, item
     bool_to_i32(ok)
 }
 
-pub fn u32_dde_reconnect(mut state: User32CoreState, h: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+pub fn u32_dde_reconnect(mut state: User32CoreState, h: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     let owner: u32 = 0u32
     let status: u32 = 0u32
     let svc_want: u16 = 0u16

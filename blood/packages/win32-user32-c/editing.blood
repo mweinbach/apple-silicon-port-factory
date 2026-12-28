@@ -173,12 +173,12 @@ priv fn edit_undo_remember(u_in: EditUndo, start: u64, deleted: [u16], inserted:
     EditUndo { active: true, start, inserted, removed: move rem }
 }
 
-priv fn edit_changed(h: u64) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+priv fn edit_changed(h: u64) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease, win32_rt_base.GuestIo } {
     let _ = edit_message_u(h, EM_SCROLLCARET, 0u64, 0i64)
     User32CHost.invalidate_rect(h, false, Rect {}, false)
 }
 
-priv fn edit_select_u(h: u64, anchor_in: u64, end_in: u64) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+priv fn edit_select_u(h: u64, anchor_in: u64, end_in: u64) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease, win32_rt_base.GuestIo } {
     let .Some(text) = User32CHost.internal_text(h) else { return }
     let len = text.len()
     let anchor = min_u64(anchor_in, len)
@@ -199,7 +199,7 @@ priv fn edit_replace(
     insert: [u16],
     can_undo: bool,
     reversing: bool,
-) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease, win32_rt_base.GuestIo } {
     let .Some(w) = User32CHost.window_snapshot(h) else { return }
     let .Some(text) = User32CHost.internal_text(h) else { return }
     let .Some(st0) = u32c_edit_get(h) else { return }
@@ -270,13 +270,13 @@ priv fn edit_replace(
     }
 }
 
-priv fn edit_replace_selection_u(h: u64, insert: [u16], undoable: bool) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+priv fn edit_replace_selection_u(h: u64, insert: [u16], undoable: bool) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease, win32_rt_base.GuestIo } {
     if u32c_edit_get(h) is .Some(st) {
         edit_replace(h, st.sel_start, st.sel_end, insert, undoable, false)
     }
 }
 
-priv fn edit_delete(h: u64, back: bool) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+priv fn edit_delete(h: u64, back: bool) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease, win32_rt_base.GuestIo } {
     let .Some(st) = u32c_edit_get(h) else { return }
     let .Some(text) = User32CHost.internal_text(h) else { return }
     let start = st.sel_start
@@ -292,7 +292,7 @@ priv fn edit_delete(h: u64, back: bool) needs { port_guest_mem.GuestMemSys, User
     edit_replace(h, start, end, empty.view_of(), true, false)
 }
 
-priv fn edit_undo(h: u64, style: u32) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+priv fn edit_undo(h: u64, style: u32) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease, win32_rt_base.GuestIo } {
     if (style & ES_READONLY) != 0u32 {
         return if (style & ES_MULTILINE) == 0u32 { 1i64 } else { 0i64 }
     }
@@ -303,7 +303,7 @@ priv fn edit_undo(h: u64, style: u32) -> i64 needs { port_guest_mem.GuestMemSys,
     1i64
 }
 
-priv fn edit_clipboard(h: u64, style: u32, msg: u32) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+priv fn edit_clipboard(h: u64, style: u32, msg: u32) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease, win32_rt_base.GuestIo } {
     if User32CHost.is_main_thread() { return }
     let .Some(w) = User32CHost.window_snapshot(h) else { return }
     if w.tid != current_tid() { return }
@@ -331,7 +331,7 @@ priv fn edit_clipboard(h: u64, style: u32, msg: u32) needs { port_guest_mem.Gues
     }
 }
 
-priv fn edit_editing_message_u(h: u64, msg: u32, wp: u64, lp: i64) -> Option<i64> needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+priv fn edit_editing_message_u(h: u64, msg: u32, wp: u64, lp: i64) -> Option<i64> needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease, win32_rt_base.GuestIo } {
     let handled = msg == EM_CANUNDO || msg == EM_UNDO || msg == EM_EMPTYUNDOBUFFER
         || (msg >= WM_CUT && msg <= WM_UNDO)
         || msg == WM_CHAR || msg == EM_REPLACESEL || msg == WM_KEYDOWN
@@ -497,7 +497,7 @@ priv fn edit_wordbreak_call_u(
     start: u64,
     index: u64,
     end: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease, win32_rt_base.GuestIo } {
     if proc == 0u64 || u32c_wb_contains(h) { return .None }
     let .Some(w) = User32CHost.window_snapshot(h) else { return .None }
     if w.tid != current_tid()

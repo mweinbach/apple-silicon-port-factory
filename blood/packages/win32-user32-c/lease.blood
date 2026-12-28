@@ -58,7 +58,7 @@ priv fn u32c_create_mdi_unlocked(
     args: MdiCreate,
     parent_h: u64,
     ansi: bool,
-) -> User32CUnlockedResult needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease } {
+) -> User32CUnlockedResult needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease, win32_rt_base.GuestIo } {
     let .Some(s) = User32CStateLease.take() else { return .StateUnavailable }
     if s.destroyed || !s.mdi_clients.contains(parent_h) {
         User32CStateLease.put(move s)
@@ -180,7 +180,7 @@ pub fn try_create_mdi_unlocked(
     parent_h: u64,
     lpu: u64,
     ansi: bool,
-) -> User32CUnlockedResult needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease } {
+) -> User32CUnlockedResult needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease, win32_rt_base.GuestIo } {
     if !guest_valid(lpu, MDICREATE_SIZE, false) {
         set_last_error(ERR_NOACCESS)
         return .Handled(0u64)
@@ -260,7 +260,7 @@ priv fn u32c_mdi_zoom_changed_unlocked(h: u64, child: u64, zoomed: bool) needs {
     }
 }
 
-priv fn u32c_mdi_activate_unlocked(h: u64, child: u64) needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease } {
+priv fn u32c_mdi_activate_unlocked(h: u64, child: u64) needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease, win32_rt_base.GuestIo } {
     let .Some(c) = u32c_mdi_get_unlocked(h) else { return }
     if child == c.active { return }
     if child != 0u64 && (vec_u64_index_of(c.children.view_of(), child).is_none() || !mdi_eligible(child, true)) { return }
@@ -313,7 +313,7 @@ priv fn u32c_mdi_wndproc_unlocked(
     msg: u32,
     wp: u64,
     lp: i64,
-) -> User32CUnlockedResult needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease } {
+) -> User32CUnlockedResult needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease, win32_rt_base.GuestIo } {
     if msg == WM_MDICREATE {
         return try_create_mdi_unlocked(hwnd, lp.cast_unsigned(), false)
     }
@@ -420,7 +420,7 @@ priv fn u32c_mdi_frame_unlocked(
     wp: u64,
     lp: i64,
     ansi: bool,
-) -> User32CUnlockedResult needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease } {
+) -> User32CUnlockedResult needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease, win32_rt_base.GuestIo } {
     if msg != WM_COMMAND && msg != WM_NCACTIVATE && msg != WM_SETFOCUS && msg != WM_SIZE {
         return .Fallback
     }
@@ -464,7 +464,7 @@ priv fn u32c_mdi_child_unlocked(
     wp: u64,
     lp: i64,
     ansi: bool,
-) -> User32CUnlockedResult needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease } {
+) -> User32CUnlockedResult needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease, win32_rt_base.GuestIo } {
     let .Some(client) = mdi_parent(hwnd) else {
         return .Handled(mdi_default_proc(hwnd, msg, wp, lp, ansi).cast_unsigned())
     }
@@ -543,6 +543,7 @@ pub fn try_dispatch_unlocked(
 ) -> User32CUnlockedResult needs {
     port_guest_mem.GuestMemSys,
     User32CHost,
+    win32_rt_base.GuestIo,
     User32CStateLease,
 } {
     if internal_slot_from_va(va) is .Some(slot) {

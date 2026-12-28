@@ -162,7 +162,7 @@ priv fn source_index(monitors: [HostMonitor], has_name: bool, name: str) -> Opti
     if !monitors.is_empty() { .Some(0u64) } else { .None }
 }
 
-priv fn read_display_name(device_va: u64, wide: bool) -> Result<(bool, str), ()> needs { port_guest_mem.GuestMemSys, User32DHost } {
+priv fn read_display_name(device_va: u64, wide: bool) -> Result<(bool, str), ()> needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     if device_va == 0u64 { return .Ok((false, "")) }
     let .Some(text) = rd_guest_text(device_va, !wide, 260u64) else {
         set_last_error(ERR_NOACCESS)
@@ -213,7 +213,7 @@ priv fn enum_display_settings_impl(
     mode: u32,
     dm_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     if dm_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
     let monitors: Vec<HostMonitor> = if mode == ENUM_CURRENT_SETTINGS {
         guest_monitors(mut state.monitors, false)
@@ -299,7 +299,7 @@ pub fn api_enum_display_settings(
     mode: u32,
     dm_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     let has_dev = false
     let dev = ""
     match read_display_name(device_va, wide) {
@@ -316,7 +316,7 @@ priv fn monitor_interface_name(idx: u64) -> str {
     s
 }
 
-priv fn write_dd_field(dd_va: u64, cb: u64, off: u64, units: u64, wide: bool, text: str) needs { port_guest_mem.GuestMemSys } {
+priv fn write_dd_field(dd_va: u64, cb: u64, off: u64, units: u64, wide: bool, text: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let width = if wide { 2u64 } else { 1u64 }
     let bytes = units * width
     if cb < off + bytes { return }
@@ -334,7 +334,7 @@ pub fn api_enum_display_devices(
     dd_va: u64,
     flags: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     if !guest_valid(dd_va, 4u64, false) { return fail_bool(ERR_NOACCESS) }
     let cb = (rd_u32(dd_va) ?? 0u32).to_u64()
     if cb < 4u64 { return fail_bool(ERR_INVALID_PARAMETER) }
@@ -403,7 +403,7 @@ priv fn change_display_settings_plan(
     hwnd: u64,
     flags: u32,
     wide: bool,
-) -> (i32, Option<(u32, i32, i32)>) needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> (i32, Option<(u32, i32, i32)>) needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     if hwnd != 0u64 { return (DISP_CHANGE_BADPARAM, .None) }
     let ms = guest_monitors(mut state.monitors, false)
     let .Some(idx) = source_index(ms.view_of(), has_dev, dev) else {
@@ -488,7 +488,7 @@ pub fn api_change_display_settings_ex_plan(
     hwnd: u64,
     flags: u32,
     wide: bool,
-) -> (i32, Option<(u32, i32, i32)>) needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> (i32, Option<(u32, i32, i32)>) needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     let has_dev = false
     let dev = ""
     match read_display_name(device_va, wide) {
@@ -505,7 +505,7 @@ pub fn api_change_display_settings_ex(
     hwnd: u64,
     flags: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     let (rc, bc) = api_change_display_settings_ex_plan(mut state, device_va, dm_va, hwnd, flags, wide)
     if bc is .Some((bpp, w, h)) {
         User32DHost.broadcast_display_change(bpp, w, h)
@@ -536,7 +536,7 @@ priv fn sdc_valid_flags(flags: u32) -> bool {
         && ((flags & SDC_REORDER) == 0u32 || supplied_paths)
 }
 
-priv fn sdc_capture_words(count: u32, base_va: u64, stride_words: u64) -> Result<Vec<u32>, i32> needs { port_guest_mem.GuestMemSys, User32DHost } {
+priv fn sdc_capture_words(count: u32, base_va: u64, stride_words: u64) -> Result<Vec<u32>, i32> needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     if count == 0u32 {
         return if base_va == 0u64 { .Ok([]) } else { .Err(ERR_INVALID_PARAMETER.to_i32()) }
     }
@@ -701,7 +701,7 @@ pub fn api_set_display_config(
     nm: u32,
     m_va: u64,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     let inv = ERR_INVALID_PARAMETER.to_i32()
     let bad = ERR_BAD_CONFIGURATION.to_i32()
     if !sdc_valid_flags(flags) { return inv }

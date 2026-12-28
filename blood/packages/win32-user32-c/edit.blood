@@ -65,7 +65,7 @@ priv fn layout_state_unchanged(h: u64, orig: EditState, orig_text: [u16]) -> boo
         && (!cur.has_format || cur.format == orig.format)
 }
 
-priv fn layout_break_lines(h: u64, mut l: EditLayout) -> bool needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+priv fn layout_break_lines(h: u64, mut l: EditLayout) -> bool needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease, win32_rt_base.GuestIo } {
     if (l.style & ES_MULTILINE) == 0u32 {
         l.lines.push((0u64, l.text.len()))
         return true
@@ -117,7 +117,7 @@ priv fn layout_break_lines(h: u64, mut l: EditLayout) -> bool needs { port_guest
     true
 }
 
-priv fn edit_layout_read_u(h: u64) -> Option<EditLayout> needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+priv fn edit_layout_read_u(h: u64) -> Option<EditLayout> needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease, win32_rt_base.GuestIo } {
     let .Some(w) = User32CHost.window_snapshot(h) else { return .None }
     let .Some(state) = u32c_edit_get(h) else { return .None }
     let .Some(text) = User32CHost.internal_text(h) else { return .None }
@@ -264,7 +264,7 @@ priv fn layout_thumb(l: EditLayout, h: u64, bar: i32) -> i32 needs { port_guest_
     sat_i64_to_i32((min_i32(pos, extent).to_i64() * 100i64) / extent.to_i64())
 }
 
-priv fn layout_scroll(mut l: EditLayout, h: u64, x: i32, y: i32, cause: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+priv fn layout_scroll(mut l: EditLayout, h: u64, x: i32, y: i32, cause: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease, win32_rt_base.GuestIo } {
     let row = clamp_i32(y, 0i32, layout_scroll_extent(l, 1i32))
     let col = if x <= 0i32 || layout_wrap(l) {
         0i32
@@ -303,7 +303,7 @@ priv fn layout_scroll(mut l: EditLayout, h: u64, x: i32, y: i32, cause: u32) -> 
     dy
 }
 
-priv fn layout_get_line(l: EditLayout, row_in: u64, lp: i64, ansi: bool) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn layout_get_line(l: EditLayout, row_in: u64, lp: i64, ansi: bool) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     let row = if (l.style & ES_MULTILINE) != 0u32 { row_in } else { 0u64 }
     if row >= l.lines.len() { return 0i64 }
     let (start, end) = l.lines[row]
@@ -327,7 +327,7 @@ priv fn layout_get_line(l: EditLayout, row_in: u64, lp: i64, ansi: bool) -> i64 
     n.cast_signed()
 }
 
-priv fn edit_focus_u(h: u64) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+priv fn edit_focus_u(h: u64) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease, win32_rt_base.GuestIo } {
     let .Some(l) = edit_layout_read_u(h) else { return }
     if u32c_caret_create(h, 0u64, 1i32, l.height) == WIN32_TRUE {
         let p = layout_pos(l, edit_active_end(l.state))
@@ -336,7 +336,7 @@ priv fn edit_focus_u(h: u64) needs { port_guest_mem.GuestMemSys, User32CHost , U
     }
 }
 
-priv fn edit_sync_u(h: u64) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+priv fn edit_sync_u(h: u64) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease, win32_rt_base.GuestIo } {
     if edit_layout_read_u(h) is .Some(l) {
         let sx = l.state.scroll_x
         let sy = l.state.scroll_y
@@ -344,7 +344,7 @@ priv fn edit_sync_u(h: u64) needs { port_guest_mem.GuestMemSys, User32CHost , Us
     }
 }
 
-priv fn edit_set_word_break_u(h: u64, proc: u64, ansi: bool) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+priv fn edit_set_word_break_u(h: u64, proc: u64, ansi: bool) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease, win32_rt_base.GuestIo } {
     let .Some(st0) = u32c_edit_take(h) else { return }
     let st = move st0
     let same = st.word_break_proc == proc && st.word_break_ansi == ansi
@@ -370,7 +370,7 @@ priv fn edit_default_break(text: [u16], index: u64, right: bool) -> u64 {
     i
 }
 
-priv fn edit_word_break(h: u64, l: EditLayout, index_in: u64, right: bool) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+priv fn edit_word_break(h: u64, l: EditLayout, index_in: u64, right: bool) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease, win32_rt_base.GuestIo } {
     let row = layout_line(l, index_in)
     let (start, end) = l.lines[row]
     let index = clamp_u64(index_in, start, end)
@@ -413,7 +413,7 @@ priv fn edit_paint_span(dc: u64, l: EditLayout, origin: Point, from: u64, a: u64
     }
 }
 
-priv fn edit_paint(h: u64, dc: u64) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+priv fn edit_paint(h: u64, dc: u64) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease, win32_rt_base.GuestIo } {
     if !caret_drawable(dc) { return }
     let .Some(w) = User32CHost.window_snapshot(h) else { return }
     let disabled = (w.style & WS_DISABLED) != 0u32
@@ -453,7 +453,7 @@ priv fn edit_paint(h: u64, dc: u64) needs { port_guest_mem.GuestMemSys, User32CH
     let _ = User32CHost.gdi_restore_dc(dc, saved)
 }
 
-priv fn edit_message_u(h: u64, msg: u32, wp: u64, lp: i64) -> Option<i64> needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+priv fn edit_message_u(h: u64, msg: u32, wp: u64, lp: i64) -> Option<i64> needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease, win32_rt_base.GuestIo } {
     if msg == WM_KEYDOWN {
         if !((wp >= 0x21u64 && wp <= 0x28u64) || wp == 0x73u64) { return .None }
         if User32CHost.get_key_state(0x12i32) < 0i16 { return .Some(0i64) }
@@ -753,7 +753,7 @@ priv fn edit_message_u(h: u64, msg: u32, wp: u64, lp: i64) -> Option<i64> needs 
 }
 
 /// Public `user32!EditWndProc` export (ANSI edit window procedure).
-priv fn u32_edit_wndproc_ansi_u(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+priv fn u32_edit_wndproc_ansi_u(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease, win32_rt_base.GuestIo } {
     let .Some(w) = User32CHost.window_snapshot(hwnd) else {
         set_last_error(ERR_INVALID_WINDOW_HANDLE)
         return 0i64

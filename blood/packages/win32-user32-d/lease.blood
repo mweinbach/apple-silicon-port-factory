@@ -60,7 +60,7 @@ priv fn ord_send_touch_frame_unlocked(
     hwnd: u64,
     count: u32,
     inputs_va: u64,
-) -> User32DUnlockedResult needs { port_guest_mem.GuestMemSys, User32DHost, User32DStateLease } {
+) -> User32DUnlockedResult needs { port_guest_mem.GuestMemSys, User32DHost, User32DStateLease, win32_rt_base.GuestIo } {
     let tid = 0u32
     match validate_same_thread_window(hwnd) {
         .Ok((_, t)) => tid = t
@@ -90,7 +90,7 @@ priv fn ord_send_gesture_unlocked(
     hwnd: u64,
     gesture_info_va: u64,
     extra_args_va: u64,
-) -> User32DUnlockedResult needs { port_guest_mem.GuestMemSys, User32DHost, User32DStateLease } {
+) -> User32DUnlockedResult needs { port_guest_mem.GuestMemSys, User32DHost, User32DStateLease, win32_rt_base.GuestIo } {
     let tid = 0u32
     match validate_same_thread_window(hwnd) {
         .Ok((_, t)) => tid = t
@@ -138,7 +138,7 @@ priv fn change_display_settings_unlocked(
     hwnd: u64,
     flags: u32,
     wide: bool,
-) -> User32DUnlockedResult needs { port_guest_mem.GuestMemSys, User32DHost, User32DStateLease } {
+) -> User32DUnlockedResult needs { port_guest_mem.GuestMemSys, User32DHost, User32DStateLease, win32_rt_base.GuestIo } {
     let .Some(state) = User32DStateLease.take() else { return .StateUnavailable }
     if state.destroyed {
         User32DStateLease.put(move state)
@@ -191,7 +191,7 @@ priv fn redraw_window_unlocked(
     rect_va: u64,
     hrgn: u64,
     flags: u32,
-) -> User32DUnlockedResult needs { port_guest_mem.GuestMemSys, User32DHost, User32DStateLease } {
+) -> User32DUnlockedResult needs { port_guest_mem.GuestMemSys, User32DHost, User32DStateLease, win32_rt_base.GuestIo } {
     let mut_flags = flags & (0xFFFF_FFFFu32 ^ (RDW_UPDATENOW | RDW_ERASENOW))
     let .Some(s) = User32DStateLease.take() else { return .StateUnavailable }
     let ok = api_redraw_window(mut s, hwnd, rect_va, hrgn, mut_flags)
@@ -217,6 +217,7 @@ pub fn try_dispatch_unlocked(
 ) -> User32DUnlockedResult needs {
     port_guest_mem.GuestMemSys,
     User32DHost,
+    win32_rt_base.GuestIo,
     User32DStateLease,
 } {
     let .Some(id) = export_id_from_va(va) else { return .Fallback }

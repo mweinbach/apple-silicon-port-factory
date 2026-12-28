@@ -248,7 +248,7 @@ priv fn mdi_remove_entries(c: MdiClient) needs { User32CHost } {
     }
 }
 
-priv fn mdi_refresh(mut s: User32CState, h: u64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn mdi_refresh(mut s: User32CState, h: u64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     let .Some(c) = mdi_get(s, h) else { return 0i64 }
     if c.window_menu == 0u64 || !User32CHost.is_menu(c.window_menu) { return 0i64 }
     mdi_remove_entries(c)
@@ -311,7 +311,7 @@ priv fn mdi_active_is(s: User32CState, h: u64, child: u64) -> bool {
     if s.mdi_clients.get_view(h) is .Some(v) { v.active == child } else { false }
 }
 
-priv fn mdi_activate(mut s: User32CState, h: u64, child: u64) needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn mdi_activate(mut s: User32CState, h: u64, child: u64) needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     let .Some(c) = mdi_get(s, h) else { return }
     if child == c.active { return }
     if child != 0u64 && (vec_u64_index_of(c.children.view_of(), child).is_none() || !mdi_eligible(child, true)) { return }
@@ -351,7 +351,7 @@ priv fn mdi_activate(mut s: User32CState, h: u64, child: u64) needs { port_guest
     }
 }
 
-pub fn mdi_child_created(mut s: User32CState, child: u64) needs { port_guest_mem.GuestMemSys, User32CHost } {
+pub fn mdi_child_created(mut s: User32CState, child: u64) needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     let .Some(h) = mdi_parent(child) else { return }
     let .Some(c0) = s.mdi_clients.remove(h) else { return }
     let c = move c0
@@ -371,7 +371,7 @@ pub fn mdi_child_created(mut s: User32CState, child: u64) needs { port_guest_mem
     mdi_defer_scroll(mut s, h)
 }
 
-pub fn mdi_forget(mut s: User32CState, h: u64) needs { port_guest_mem.GuestMemSys, User32CHost } {
+pub fn mdi_forget(mut s: User32CState, h: u64) needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     if s.mdi_clients.remove(h) is .Some(c) {
         mdi_frame_menu_remove(c.decorations)
         mdi_remove_entries(c)
@@ -413,7 +413,7 @@ priv fn mdi_max_rect(h: u64, child: u64) -> Option<Rect> needs { User32CHost } {
     .Some(User32CHost.window_from_client(child, Rect.new(0i32, 0i32, cx, cy), w.style, w.exstyle))
 }
 
-priv fn mdi_calc_scroll_inner(mut s: User32CState, hwnd: u64, which: i32) needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn mdi_calc_scroll_inner(mut s: User32CState, hwnd: u64, which: i32) needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     let .Some((cx, cy)) = User32CHost.client_size(hwnd) else { return }
     let bl = 0i32
     let bt = 0i32
@@ -443,7 +443,7 @@ priv fn mdi_calc_scroll_inner(mut s: User32CState, hwnd: u64, which: i32) needs 
     }
 }
 
-pub fn u32_calc_child_scroll(mut s: User32CState, hwnd: u64, bar: i32) needs { port_guest_mem.GuestMemSys, User32CHost } {
+pub fn u32_calc_child_scroll(mut s: User32CState, hwnd: u64, bar: i32) needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     let ctx = User32CHost.get_window_dpi_context(hwnd)
     if ctx == 0i64 { return }
     let prev = User32CHost.set_thread_dpi_context(ctx)
@@ -451,7 +451,7 @@ pub fn u32_calc_child_scroll(mut s: User32CState, hwnd: u64, bar: i32) needs { p
     if prev != 0i64 { let _ = User32CHost.set_thread_dpi_context(prev) }
 }
 
-priv fn mdi_scroll_children_inner(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn mdi_scroll_children_inner(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     let .Some((cx, cy)) = User32CHost.client_size(hwnd) else { return }
     let bar = if msg == WM_HSCROLL { SB_HORZ } else if msg == WM_VSCROLL { SB_VERT } else { return }
     let line = if bar == SB_HORZ { User32CHost.get_system_metrics(3i32) } else { User32CHost.get_system_metrics(2i32) }
@@ -484,7 +484,7 @@ priv fn mdi_scroll_children_inner(mut s: User32CState, hwnd: u64, msg: u32, wp: 
     }
 }
 
-pub fn u32_scroll_children(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) needs { port_guest_mem.GuestMemSys, User32CHost } {
+pub fn u32_scroll_children(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     let ctx = User32CHost.get_window_dpi_context(hwnd)
     if ctx == 0i64 { return }
     let prev = User32CHost.set_thread_dpi_context(ctx)
@@ -492,7 +492,7 @@ pub fn u32_scroll_children(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp
     if prev != 0i64 { let _ = User32CHost.set_thread_dpi_context(prev) }
 }
 
-priv fn mdi_create_impl(mut s: User32CState, args: MdiCreate, parent_h: u64, ansi: bool) -> u64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn mdi_create_impl(mut s: User32CState, args: MdiCreate, parent_h: u64, ansi: bool) -> u64 needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     if !s.mdi_clients.contains(parent_h) {
         set_last_error(ERR_INVALID_WINDOW_HANDLE)
         return 0u64
@@ -533,7 +533,7 @@ priv fn mdi_create_impl(mut s: User32CState, args: MdiCreate, parent_h: u64, ans
     hwnd
 }
 
-pub fn u32_create_mdi_window_w(mut s: User32CState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+pub fn u32_create_mdi_window_w(mut s: User32CState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     let args = MdiCreate {
         class: a.arg(0u64), title: a.arg(1u64), style: a.u32(2u64),
         x: a.i32(3u64), y: a.i32(4u64), width: a.i32(5u64), height: a.i32(6u64),
@@ -542,7 +542,7 @@ pub fn u32_create_mdi_window_w(mut s: User32CState, a: Win64Args) -> u64 needs {
     mdi_create_impl(mut s, args, a.arg(7u64), false)
 }
 
-pub fn u32_create_mdi_window_a(mut s: User32CState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+pub fn u32_create_mdi_window_a(mut s: User32CState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     let args = MdiCreate {
         class: a.arg(0u64), title: a.arg(1u64), style: a.u32(2u64),
         x: a.i32(3u64), y: a.i32(4u64), width: a.i32(5u64), height: a.i32(6u64),
@@ -596,7 +596,7 @@ pub fn mdi_chooser_template() -> Vec<u8> {
     std.bytes.Bytes.into_vec(move buf)
 }
 
-priv fn mdi_chooser_populate(mut s: User32CState, hwnd: u64, client: u64) -> bool needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn mdi_chooser_populate(mut s: User32CState, hwnd: u64, client: u64) -> bool needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     let .Some(c) = mdi_get(s, client) else { return false }
     let list = User32CHost.get_dlg_item(hwnd, MDI_CHOOSER_LIST.to_i32())
     if list == 0u64 { return false }
@@ -634,7 +634,7 @@ priv fn mdi_chooser_populate(mut s: User32CState, hwnd: u64, client: u64) -> boo
     true
 }
 
-pub fn mdi_chooser_dlgproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+pub fn mdi_chooser_dlgproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     if msg == WM_INITDIALOG {
         if !mdi_chooser_populate(mut s, hwnd, lp.cast_unsigned()) {
             User32CHost.end_dialog(hwnd, 0i64)
@@ -661,7 +661,7 @@ pub fn mdi_chooser_dlgproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp
     0i64
 }
 
-pub fn mdi_chooser_select(mut s: User32CState, client: u64, owner: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32CHost } {
+pub fn mdi_chooser_select(mut s: User32CState, client: u64, owner: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     let tmpl = mdi_chooser_template()
     let va = alloc_guest_bytes(mut s, tmpl.view_of())
     if va == 0u64 { return .None }
@@ -674,7 +674,7 @@ pub fn mdi_chooser_select(mut s: User32CState, client: u64, owner: u64) -> Optio
     if vec_u64_index_of(c.children.view_of(), child).is_some() { .Some(child) } else { .None }
 }
 
-priv fn mdi_set_menu(mut s: User32CState, h: u64, c: MdiClient, frame_menu: u64, window_menu: u64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn mdi_set_menu(mut s: User32CState, h: u64, c: MdiClient, frame_menu: u64, window_menu: u64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     if (frame_menu != 0u64 && !User32CHost.is_menu(frame_menu)) || (window_menu != 0u64 && !User32CHost.is_menu(window_menu)) {
         set_last_error(ERR_INVALID_MENU_HANDLE)
         return 0i64
@@ -703,7 +703,7 @@ priv fn mdi_set_menu(mut s: User32CState, h: u64, c: MdiClient, frame_menu: u64,
     if frame_menu != 0u64 && c.frame_menu != frame_menu { c.frame_menu.cast_signed() } else { 0i64 }
 }
 
-pub fn mdi_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+pub fn mdi_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     if msg == WM_CREATE {
         if !guest_valid(lp.cast_unsigned(), 80u64, false) {
             set_last_error(ERR_NOACCESS)
@@ -846,7 +846,7 @@ pub fn mdi_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) -
     User32CHost.def_window_proc_w(hwnd, msg, wp, lp)
 }
 
-pub fn u32_translate_mdi_sys_accel(s: User32CState, hwnd: u64, ptr: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+pub fn u32_translate_mdi_sys_accel(s: User32CState, hwnd: u64, ptr: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     if !guest_valid(ptr, 48u64, false) {
         set_last_error(ERR_NOACCESS)
         return WIN32_FALSE
@@ -868,13 +868,13 @@ pub fn u32_translate_mdi_sys_accel(s: User32CState, hwnd: u64, ptr: u64) -> i32 
     WIN32_TRUE
 }
 
-priv fn mdi_write_next_menu(lp: i64, menu: u64, target: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn mdi_write_next_menu(lp: i64, menu: u64, target: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let base = lp.cast_unsigned()
     let _ = wr_u64(base + 8u64, menu)
     let _ = wr_u64(base + 16u64, target)
 }
 
-priv fn mdi_default_proc(hwnd: u64, msg: u32, wp: u64, lp: i64, ansi: bool) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn mdi_default_proc(hwnd: u64, msg: u32, wp: u64, lp: i64, ansi: bool) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     if !ansi { return User32CHost.def_window_proc_w(hwnd, msg, wp, lp) }
     if msg == WM_GETTEXT || msg == WM_GETTEXTLENGTH {
         let text = User32CHost.internal_text(hwnd) ?? []
@@ -891,7 +891,7 @@ priv fn mdi_is_child_sc(id: u64) -> bool {
         || id == SC_NEXTWINDOW || id == SC_PREVWINDOW || id == SC_CLOSE || id == SC_RESTORE
 }
 
-priv fn mdi_frame_impl(mut s: User32CState, hwnd: u64, client: u64, msg: u32, wp: u64, lp: i64, ansi: bool) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn mdi_frame_impl(mut s: User32CState, hwnd: u64, client: u64, msg: u32, wp: u64, lp: i64, ansi: bool) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     let .Some(c) = mdi_get(s, client) else { return mdi_default_proc(hwnd, msg, wp, lp, ansi) }
     if c.frame != hwnd { return mdi_default_proc(hwnd, msg, wp, lp, ansi) }
     if msg == WM_COMMAND {
@@ -949,15 +949,15 @@ priv fn mdi_frame_impl(mut s: User32CState, hwnd: u64, client: u64, msg: u32, wp
     mdi_default_proc(hwnd, msg, wp, lp, ansi)
 }
 
-pub fn u32_def_frame_proc_a(mut s: User32CState, hwnd: u64, client: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+pub fn u32_def_frame_proc_a(mut s: User32CState, hwnd: u64, client: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     mdi_frame_impl(mut s, hwnd, client, msg, wp, lp, true)
 }
 
-pub fn u32_def_frame_proc_w(mut s: User32CState, hwnd: u64, client: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+pub fn u32_def_frame_proc_w(mut s: User32CState, hwnd: u64, client: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     mdi_frame_impl(mut s, hwnd, client, msg, wp, lp, false)
 }
 
-priv fn mdi_child_impl(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64, ansi: bool) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn mdi_child_impl(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64, ansi: bool) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     let .Some(client) = mdi_parent(hwnd) else { return mdi_default_proc(hwnd, msg, wp, lp, ansi) }
     let .Some(c) = mdi_get(s, client) else { return mdi_default_proc(hwnd, msg, wp, lp, ansi) }
     if msg == WM_SETTEXT {
@@ -1013,10 +1013,10 @@ priv fn mdi_child_impl(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i6
     mdi_default_proc(hwnd, msg, wp, lp, ansi)
 }
 
-pub fn u32_def_mdi_child_proc_a(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+pub fn u32_def_mdi_child_proc_a(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     mdi_child_impl(mut s, hwnd, msg, wp, lp, true)
 }
 
-pub fn u32_def_mdi_child_proc_w(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+pub fn u32_def_mdi_child_proc_w(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     mdi_child_impl(mut s, hwnd, msg, wp, lp, false)
 }

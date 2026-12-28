@@ -214,7 +214,7 @@ priv fn placement_set(
     WIN32_TRUE
 }
 
-pub fn u32_set_window_placement(mut state: User32CoreState, hwnd: u64, pl_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+pub fn u32_set_window_placement(mut state: User32CoreState, hwnd: u64, pl_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     let .Some(w) = require_window(hwnd) else { return WIN32_FALSE }
     if pl_va == 0u64 {
         set_last_error(ERROR_INVALID_PARAMETER)
@@ -235,7 +235,7 @@ pub fn u32_set_window_placement(mut state: User32CoreState, hwnd: u64, pl_va: u6
     placement_set(mut state, w, show_cmd, .Some(normal), min_opt, .Some(max_pos), flags, true)
 }
 
-pub fn u32_get_internal_window_pos(state: User32CoreState, hwnd: u64, rect_va: u64, pt_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+pub fn u32_get_internal_window_pos(state: User32CoreState, hwnd: u64, rect_va: u64, pt_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     let .Some(w) = require_window(hwnd) else { return 0u32 }
     if (rect_va != 0u64 && !guest_buffer_err(rect_va, 16u64, 1u64, true))
         || (pt_va != 0u64 && !guest_buffer_err(pt_va, 8u64, 1u64, true))
@@ -248,7 +248,7 @@ pub fn u32_get_internal_window_pos(state: User32CoreState, hwnd: u64, rect_va: u
     pl.show_cmd
 }
 
-pub fn u32_set_internal_window_pos(mut state: User32CoreState, hwnd: u64, cmd: u32, rect_va: u64, pt_va: u64) needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+pub fn u32_set_internal_window_pos(mut state: User32CoreState, hwnd: u64, cmd: u32, rect_va: u64, pt_va: u64) needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     let .Some(w) = require_window(hwnd) else { return }
     if (rect_va != 0u64 && !guest_buffer_err(rect_va, 16u64, 1u64, false))
         || (pt_va != 0u64 && !guest_buffer_err(pt_va, 8u64, 1u64, false))
@@ -384,7 +384,7 @@ priv struct ScrollArgs {
     pub update_va: u64 = 0u64
 }
 
-priv fn read_scroll_args(scroll_va: u64, clip_va: u64, hrgn: u64, update_va: u64) -> Option<ScrollArgs> needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+priv fn read_scroll_args(scroll_va: u64, clip_va: u64, hrgn: u64, update_va: u64) -> Option<ScrollArgs> needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     if (scroll_va != 0u64 && !guest_buffer_err(scroll_va, 16u64, 1u64, false))
         || (clip_va != 0u64 && !guest_buffer_err(clip_va, 16u64, 1u64, false))
         || (update_va != 0u64 && !guest_buffer_err(update_va, 16u64, 1u64, true))
@@ -403,7 +403,7 @@ priv fn read_scroll_args(scroll_va: u64, clip_va: u64, hrgn: u64, update_va: u64
     })
 }
 
-priv fn write_scroll_out(args: ScrollArgs, exposed: [U32Rect], bounds: U32Rect) -> bool needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+priv fn write_scroll_out(args: ScrollArgs, exposed: [U32Rect], bounds: U32Rect) -> bool needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     if args.hrgn != 0u64 && !User32CoreHost.gdi_replace_region_rects(args.hrgn, exposed) {
         set_last_error(ERROR_INVALID_HANDLE)
         return false
@@ -481,7 +481,7 @@ priv fn execute_scroll_dc(
     .Some(move exposed)
 }
 
-pub fn u32_scroll_dc(hdc: u64, dx: i32, dy: i32, scroll_va: u64, clip_va: u64, hrgn: u64, update_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+pub fn u32_scroll_dc(hdc: u64, dx: i32, dy: i32, scroll_va: u64, clip_va: u64, hrgn: u64, update_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     let .Some(args) = read_scroll_args(scroll_va, clip_va, hrgn, update_va) else { return WIN32_FALSE }
     let wh = User32CoreHost.gdi_dc_window_handle(hdc)
     if wh != 0u64 && User32CoreHost.window_exists(wh) {
@@ -502,7 +502,7 @@ pub fn u32_scroll_dc(hdc: u64, dx: i32, dy: i32, scroll_va: u64, clip_va: u64, h
     bool_to_i32(write_scroll_out(args, exposed.view_of(), bounds))
 }
 
-pub fn u32_scroll_window_ex(hwnd: u64, dx: i32, dy: i32, scroll_va: u64, clip_va: u64, hrgn: u64, update_va: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+pub fn u32_scroll_window_ex(hwnd: u64, dx: i32, dy: i32, scroll_va: u64, clip_va: u64, hrgn: u64, update_va: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     let .Some(w) = require_window(hwnd) else { return 0i32 }
     let .Some(args) = read_scroll_args(scroll_va, clip_va, hrgn, update_va) else { return 0i32 }
     let tid = current_tid()
@@ -634,7 +634,7 @@ pub fn u32_scroll_window_ex(hwnd: u64, dx: i32, dy: i32, scroll_va: u64, clip_va
     }
 }
 
-pub fn u32_scroll_window(hwnd: u64, dx: i32, dy: i32, scroll_va: u64, clip_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+pub fn u32_scroll_window(hwnd: u64, dx: i32, dy: i32, scroll_va: u64, clip_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     let flags = SW_INVALIDATE | SW_ERASE | SW_NODCCACHE | (if scroll_va == 0u64 { SW_SCROLLCHILDREN } else { 0u32 })
     u32_scroll_window_ex(hwnd, dx, dy, scroll_va, clip_va, 0u64, 0u64, flags)
 }

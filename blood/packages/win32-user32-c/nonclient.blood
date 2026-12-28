@@ -76,7 +76,7 @@ priv fn nc_hit_to_button_idx(hit_code: i64) -> Option<u64> {
     else { .None }
 }
 
-pub fn nc_title_info(s: User32CState, hwnd: u64, wp: u64, lp: i64) needs { port_guest_mem.GuestMemSys, User32CHost } {
+pub fn nc_title_info(s: User32CState, hwnd: u64, wp: u64, lp: i64) needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     let out = lp.cast_unsigned()
     if wp != 0u64 || out == 0u64 {
         set_last_error(ERR_INVALID_PARAMETER)
@@ -152,7 +152,7 @@ pub fn u32_is_window_arranged(hwnd: u64) -> i32 needs { port_guest_mem.GuestMemS
     }
 }
 
-pub fn u32_set_window_composition_attribute(hwnd: u64, data: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+pub fn u32_set_window_composition_attribute(hwnd: u64, data: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     let .Some(d) = User32CHost.window_snapshot(hwnd) else {
         set_last_error(ERR_INVALID_WINDOW_HANDLE)
         return WIN32_FALSE
@@ -366,7 +366,7 @@ priv fn nc_snap_target(hwnd: u64, drag: NcDrag, p: Point) -> Option<Rect> needs 
     .None
 }
 
-priv fn nc_begin_drag(mut s: User32CState, hwnd: u64, edge: u64, origin: Point, keyboard: bool) needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn nc_begin_drag(mut s: User32CState, hwnd: u64, edge: u64, origin: Point, keyboard: bool) needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     let .Some(d) = User32CHost.window_snapshot(hwnd) else { return }
     if !nc_can_drag(d, edge != 0u64) { return }
     let .Some(original) = User32CHost.window_rect_screen(hwnd) else { return }
@@ -420,7 +420,7 @@ priv fn nc_begin_drag(mut s: User32CState, hwnd: u64, edge: u64, origin: Point, 
     }
 }
 
-priv fn nc_choose_edge(mut s: User32CState, hwnd: u64, id: u64, edge: u64, origin: Point, keyboard: bool) needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn nc_choose_edge(mut s: User32CState, hwnd: u64, id: u64, edge: u64, origin: Point, keyboard: bool) needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     if !nc_current(s, hwnd, id) { return }
     let .Some(g) = s.gestures.remove(hwnd) else { return }
     if g.id != id || !(g.action is .ChooseSize) {
@@ -433,7 +433,7 @@ priv fn nc_choose_edge(mut s: User32CState, hwnd: u64, id: u64, edge: u64, origi
     }
 }
 
-priv fn nc_motion(mut s: User32CState, hwnd: u64, id: u64, p: Point) needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn nc_motion(mut s: User32CState, hwnd: u64, id: u64, p: Point) needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     if !nc_current(s, hwnd, id) { return }
     let .Some(g) = s.gestures.remove(hwnd) else { return }
     if g.id != id || g.last == p {
@@ -596,7 +596,7 @@ priv fn nc_press(mut s: User32CState, hwnd: u64, hit_code: i64, lp: i64, double:
 }
 
 /// Non-client message filter called from `DefWindowProc`.
-pub fn nc_message(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) -> Option<i64> needs { port_guest_mem.GuestMemSys, User32CHost } {
+pub fn nc_message(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) -> Option<i64> needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     if msg == WM_GETTITLEBARINFOEX {
         nc_title_info(s, hwnd, wp, lp)
         return .Some(0i64)
@@ -748,7 +748,7 @@ priv fn nc_capture_u(hwnd: u64, at: Point, action: NcAction) -> Option<u64> need
     .Some(id)
 }
 
-priv fn nc_query_minmax_u(hwnd: u64, initial: MinMaxInfo) -> MinMaxInfo needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease } {
+priv fn nc_query_minmax_u(hwnd: u64, initial: MinMaxInfo) -> MinMaxInfo needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease, win32_rt_base.GuestIo } {
     let va = u32c_lease_alloc_zero(MINMAXINFO_SIZE)
     if va == 0u64 { return initial }
     wr_minmaxinfo(va, initial)
@@ -758,7 +758,7 @@ priv fn nc_query_minmax_u(hwnd: u64, initial: MinMaxInfo) -> MinMaxInfo needs { 
     out
 }
 
-priv fn nc_begin_drag_u(hwnd: u64, edge: u64, origin: Point, keyboard: bool) needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease } {
+priv fn nc_begin_drag_u(hwnd: u64, edge: u64, origin: Point, keyboard: bool) needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease, win32_rt_base.GuestIo } {
     let .Some(d) = User32CHost.window_snapshot(hwnd) else { return }
     if !nc_can_drag(d, edge != 0u64) { return }
     let .Some(original) = User32CHost.window_rect_screen(hwnd) else { return }
@@ -808,7 +808,7 @@ priv fn nc_begin_drag_u(hwnd: u64, edge: u64, origin: Point, keyboard: bool) nee
     }
 }
 
-priv fn nc_choose_edge_u(hwnd: u64, id: u64, edge: u64, origin: Point, keyboard: bool) needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease } {
+priv fn nc_choose_edge_u(hwnd: u64, id: u64, edge: u64, origin: Point, keyboard: bool) needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease, win32_rt_base.GuestIo } {
     if !nc_current_u(hwnd, id) { return }
     let ok = false
     if User32CStateLease.take() is .Some(s) {
@@ -825,7 +825,7 @@ priv fn nc_choose_edge_u(hwnd: u64, id: u64, edge: u64, origin: Point, keyboard:
     }
 }
 
-priv fn nc_motion_u(hwnd: u64, id: u64, p: Point) needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease } {
+priv fn nc_motion_u(hwnd: u64, id: u64, p: Point) needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease, win32_rt_base.GuestIo } {
     if !nc_current_u(hwnd, id) { return }
     let act_opt: Option<NcAction> = .None
     if User32CStateLease.take() is .Some(s) {
@@ -999,7 +999,7 @@ priv fn nc_press_u(hwnd: u64, hit_code: i64, lp: i64, double: bool) needs { User
 
 /// Unlocked non-client message filter that releases `User32CStateLease` across
 /// all `User32CHost` callbacks (`WM_SYSCOMMAND`, `WM_GETMINMAXINFO`, etc.).
-pub fn nc_message_unlocked(hwnd: u64, msg: u32, wp: u64, lp: i64) -> Option<i64> needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease } {
+pub fn nc_message_unlocked(hwnd: u64, msg: u32, wp: u64, lp: i64) -> Option<i64> needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease, win32_rt_base.GuestIo } {
     if msg == WM_GETTITLEBARINFOEX {
         if User32CStateLease.take() is .Some(s) {
             nc_title_info(s, hwnd, wp, lp)

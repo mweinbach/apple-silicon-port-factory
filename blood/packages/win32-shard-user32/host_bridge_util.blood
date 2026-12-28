@@ -108,6 +108,122 @@ priv fn wb_read_bytes(va: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_m
     .Some(move out)
 }
 
+/// Subpage-aware guest read into `dst` via `port_wave_abi.WaveGuestIo`.
+priv fn wb_read_guest_into(
+    addr: u64,
+    mut dst: [u8],
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let n = dst.len()
+    if n == 0u64 { return true }
+    if addr <= 0xFFFFu64 || n > WB_MAX_IO || (std.u64.MAX - addr) < n { return false }
+    provide { port_wave_abi.WaveGuestIo } {
+        win32_rt_base.GuestIo.read_into(addr, mut dst)
+    }
+}
+
+/// Subpage-aware chunked guest read up to `max_len` bytes via `port_wave_abi.WaveGuestIo`.
+priv fn wb_read_guest_bytes_max(
+    addr: u64,
+    len: u64,
+    max_len: u64,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if len == 0u64 { return .Some([]) }
+    if addr <= 0xFFFFu64 || len > max_len || (std.u64.MAX - addr) < len { return .None }
+    provide { port_wave_abi.WaveGuestIo } {
+        if len <= WB_MAX_IO {
+            let buf = Vec.zeroed_u8(len)
+            if win32_rt_base.GuestIo.read_into(addr, mut buf.view_of_mut()) {
+                .Some(move buf)
+            } else {
+                .None
+            }
+        } else {
+            let out: Vec<u8> = Vec.with_capacity(len)
+            let off: u64 = 0u64
+            let ok = true
+            while off < len {
+                let rem = len - off
+                let step = if rem > WB_MAX_IO { WB_MAX_IO } else { rem }
+                let part = Vec.zeroed_u8(step)
+                if !win32_rt_base.GuestIo.read_into(addr + off, mut part.view_of_mut()) {
+                    ok = false
+                    break
+                }
+                for i in 0u64..step { out.push(part[i]) }
+                off += step
+            }
+            if ok { .Some(move out) } else { .None }
+        }
+    }
+}
+
+/// Subpage-aware guest read (capped at `WB_MAX_IO`) via `port_wave_abi.WaveGuestIo`.
+priv fn wb_read_guest_bytes(
+    addr: u64,
+    len: u64,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    wb_read_guest_bytes_max(addr, len, WB_MAX_IO)
+}
+
+/// Subpage-aware guest write (capped at `WB_MAX_IO`) via `port_wave_abi.WaveGuestIo`.
+priv fn wb_write_guest_bytes(
+    addr: u64,
+    src: [u8],
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let n = src.len()
+    if n == 0u64 { return true }
+    if addr <= 0xFFFFu64 || n > WB_MAX_IO || (std.u64.MAX - addr) < n { return false }
+    provide { port_wave_abi.WaveGuestIo } {
+        win32_rt_base.GuestIo.write_from(addr, src)
+    }
+}
+
+priv fn wb_rd_guest_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let b: [u8; 1] = [0u8; 1]
+    if !wb_read_guest_into(addr, mut b) { return .None }
+    .Some(b[0u64])
+}
+
+priv fn wb_rd_guest_u16_le(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let b: [u8; 2] = [0u8; 2]
+    if !wb_read_guest_into(addr, mut b) { return .None }
+    .Some(std.bytes.load_u16_le(b, 0u64))
+}
+
+priv fn wb_rd_guest_u32_le(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let b: [u8; 4] = [0u8; 4]
+    if !wb_read_guest_into(addr, mut b) { return .None }
+    .Some(std.bytes.load_u32_le(b, 0u64))
+}
+
+priv fn wb_rd_guest_u64_le(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let b: [u8; 8] = [0u8; 8]
+    if !wb_read_guest_into(addr, mut b) { return .None }
+    .Some(std.bytes.load_u64_le(b, 0u64))
+}
+
+priv fn wb_wr_guest_u32_le(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let b: [u8; 4] = [0u8; 4]
+    std.bytes.store_u32_le_slice(mut b, 0u64, v)
+    wb_write_guest_bytes(addr, b)
+}
+
+priv fn wb_wr_guest_u64_le(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let b: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut b, 0u64, v)
+    wb_write_guest_bytes(addr, b)
+}
+
+priv fn wb_read_guest_cstr_z(
+    addr: u64,
+    unit_bytes: u64,
+    max_units: u64,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    provide { port_wave_abi.WaveGuestIo } {
+        win32_rt_base.GuestIo.read_cstr_z(addr, unit_bytes, max_units)
+    }
+}
+
 priv fn wb_read_wstr_lossy(va: u64, max_units: u64) -> str needs { port_guest_mem.GuestMemSys } {
     if va == 0u64 || max_units == 0u64 { return "" }
     (try win32_rt_base.read_wstr_u16_lossy(va, max_units)).ok() ?? ""

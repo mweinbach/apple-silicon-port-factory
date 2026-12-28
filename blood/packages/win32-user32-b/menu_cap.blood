@@ -71,7 +71,7 @@ priv fn map_generic_menu(mask0: u32) -> u32 {
     mask & 0x0CFF_FFFFu32
 }
 
-priv fn capture_sid(sid_va: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, User32BHost } {
+priv fn capture_sid(sid_va: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if sid_va <= 0xFFFFu64 || (sid_va & 3u64) != 0u64 { return .None }
     if !guest_valid(sid_va, 8u64, false) { return .None }
     let .Some(head) = rd_bytes(sid_va, 8u64) else { return .None }
@@ -247,7 +247,7 @@ pub fn u32b_set_user_object_capability(
     access_mask: u32,
     sid_va: u64,
     remove: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     let .Some(sid) = capture_sid(sid_va) else { return WIN32_FALSE }
     if handle == 0u64 { return fail_bool(ERR_INVALID_HANDLE) }
     let cap_none_opt: Option<bool> = if s.menus.get_view(handle) is .Some(m) {
@@ -320,7 +320,7 @@ pub fn u32b_set_window_message_capability(
     message: u32,
     sid_va: u64,
     remove: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     let desk = User32BHost.desktop_hwnd()
     if desk != 0u64 && hwnd == desk { return fail_bool(ERR_ACCESS_DENIED) }
     let .Some(snap) = User32BHost.window_snapshot(hwnd) else { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }

@@ -103,7 +103,7 @@ pub fn u32b_double_click_time(s: User32BState) -> u32 {
     s.double_click_ms
 }
 
-pub fn u32b_set_double_click_time(mut s: User32BState, ms: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_set_double_click_time(mut s: User32BState, ms: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     spi_impl(mut s, SPI_SETDOUBLECLICKTIME, ms, 0u64, true, 0u32, .None)
 }
 
@@ -222,12 +222,12 @@ pub fn trigger_sound_sentry(s: User32BState) -> i32 needs { User32BHost } {
     WIN32_TRUE
 }
 
-priv fn put_spi_u32(pv: u64, v: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn put_spi_u32(pv: u64, v: u32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pv == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
     bool_i32(wr_u32(pv, v))
 }
 
-priv fn write_ncm_w(pv: u64, cb: u64, cap: i32, dpi: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn write_ncm_w(pv: u64, cb: u64, cap: i32, dpi: u32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let buf = Vec.zeroed_u8(504u64)
     let sc = dpi >= 48u32 && dpi != 96u32
     let bw = if sc { scale_dpi(1i32, dpi) } else { 1i32 }
@@ -259,7 +259,7 @@ priv fn write_ncm_w(pv: u64, cb: u64, cap: i32, dpi: u32) -> i32 needs { port_gu
     bool_i32(wr_bytes(pv, buf.view_range(0u64, wlen)))
 }
 
-priv fn write_ncm_a(pv: u64, cb: u64, cap: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn write_ncm_a(pv: u64, cb: u64, cap: i32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let buf = Vec.zeroed_u8(344u64)
     buf.put_u32_le(0u64, cb.to_u32())
     buf.put_u32_le(4u64, 1u32)
@@ -290,7 +290,7 @@ pub fn spi_impl(
     wide: bool,
     winini: u32,
     dpi_override: Option<u32>,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     let dpi = dpi_override ?? 96u32
     let has_dpi = dpi_override.is_some()
     if !has_dpi && (action == SPI_GETTOUCHPADPARAMETERS || action == SPI_SETTOUCHPADPARAMETERS) {
@@ -487,6 +487,6 @@ pub fn u32b_system_parameters_info_for_dpi(
     pv: u64,
     winini: u32,
     dpi: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     spi_impl(mut s, action, uparam, pv, true, winini, .Some(dpi))
 }

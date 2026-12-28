@@ -108,7 +108,7 @@ priv fn user_object_access(info: u32, writing: bool) -> Result<u32, u32> {
     .Ok(req)
 }
 
-priv fn read_rel_sid(sd_va: u64, off: u32) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, User32BHost } {
+priv fn read_rel_sid(sd_va: u64, off: u32) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if off == 0u32 { return .Some([]) }
     if off < 20u32 || (off & 3u32) != 0u32 { return .None }
     let .Some(addr) = checked_add64(sd_va, off.to_u64()) else { return .None }
@@ -120,7 +120,7 @@ priv fn read_rel_sid(sd_va: u64, off: u32) -> Option<Vec<u8>> needs { port_guest
     rd_bytes(addr, len)
 }
 
-priv fn read_rel_acl(sd_va: u64, off: u32) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, User32BHost } {
+priv fn read_rel_acl(sd_va: u64, off: u32) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if off == 0u32 { return .Some([]) }
     if off < 20u32 || (off & 3u32) != 0u32 { return .None }
     let .Some(addr) = checked_add64(sd_va, off.to_u64()) else { return .None }
@@ -142,7 +142,7 @@ priv fn read_rel_acl(sd_va: u64, off: u32) -> Option<Vec<u8>> needs { port_guest
     .Some(move raw)
 }
 
-priv fn sec_desc_read_guest(sd_va: u64, info: u32) -> Result<SecurityDesc, u32> needs { port_guest_mem.GuestMemSys, User32BHost } {
+priv fn sec_desc_read_guest(sd_va: u64, info: u32) -> Result<SecurityDesc, u32> needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if sd_va == 0u64 { return .Err(ERR_INVALID_PARAMETER) }
     if !guest_valid(sd_va, 20u64, false) { return .Err(ERR_NOACCESS) }
     let .Some(rev) = rd_u8(sd_va) else { return .Err(ERR_NOACCESS) }
@@ -472,14 +472,14 @@ priv fn station_open_helper(
     }
 }
 
-priv fn station_input_name(name_va: u64, ansi: bool) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, User32BHost } {
+priv fn station_input_name(name_va: u64, ansi: bool) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 { return .Err(ERR_INVALID_PARAMETER) }
     let max_u: u64 = if ansi { 4u64 * 260u64 } else { 261u64 }
     let .Some(t) = guest_text(name_va, ansi, max_u) else { return .Err(ERR_FILENAME_EXCED_RANGE) }
     .Ok(move t)
 }
 
-priv fn station_name_or_service(name_va: u64, ansi: bool) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, User32BHost } {
+priv fn station_name_or_service(name_va: u64, ansi: bool) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if name_va != 0u64 {
         let n = match station_input_name(name_va, ansi) {
             .Ok(v) => move v
@@ -499,7 +499,7 @@ priv fn station_name_or_service(name_va: u64, ansi: bool) -> Result<str, u32> ne
     .Ok(move out)
 }
 
-priv fn station_sa_inherit(sa_va: u64) -> Result<bool, u32> needs { port_guest_mem.GuestMemSys, User32BHost } {
+priv fn station_sa_inherit(sa_va: u64) -> Result<bool, u32> needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if sa_va == 0u64 { return .Ok(false) }
     if !guest_valid(sa_va, 24u64, false) || (rd_u32(sa_va) ?? 0u32) != 24u32 {
         return .Err(ERR_INVALID_PARAMETER)
@@ -512,7 +512,7 @@ priv fn desktop_flags_ok(flags: u32) -> Result<(), u32> {
     if flags == 0u32 { .Ok(()) } else if flags == 1u32 { .Err(ERR_NOT_SUPPORTED) } else { .Err(ERR_INVALID_PARAMETER) }
 }
 
-priv fn create_station_impl(mut s: User32BState, name: u64, ansi: bool, flags: u32, access: u32, sa: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost } {
+priv fn create_station_impl(mut s: User32BState, name: u64, ansi: bool, flags: u32, access: u32, sa: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     let req = if flags == 0u32 { REQ_OPEN_IF } else if flags == 1u32 { REQ_CREATE } else { return fail_u64(ERR_INVALID_PARAMETER) }
     let n = match station_name_or_service(name, ansi) {
         .Ok(v) => move v
@@ -525,27 +525,27 @@ priv fn create_station_impl(mut s: User32BState, name: u64, ansi: bool, flags: u
     station_open_helper(mut s, n, false, 0u64, req, inh, access)
 }
 
-pub fn u32b_create_window_station_w(mut s: User32BState, name: u64, flags: u32, access: u32, sa: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_create_window_station_w(mut s: User32BState, name: u64, flags: u32, access: u32, sa: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     create_station_impl(mut s, name, false, flags, access, sa)
 }
-pub fn u32b_create_window_station_a(mut s: User32BState, name: u64, flags: u32, access: u32, sa: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_create_window_station_a(mut s: User32BState, name: u64, flags: u32, access: u32, sa: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     create_station_impl(mut s, name, true, flags, access, sa)
 }
 
-pub fn u32b_open_window_station_w(mut s: User32BState, name: u64, inherit: i32, access: u32) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_open_window_station_w(mut s: User32BState, name: u64, inherit: i32, access: u32) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     match station_name_or_service(name, false) {
         .Ok(n) => station_open_helper(mut s, n, false, 0u64, REQ_OPEN, inherit != WIN32_FALSE, access)
         .Err(e) => fail_u64(e)
     }
 }
-pub fn u32b_open_window_station_a(mut s: User32BState, name: u64, inherit: i32, access: u32) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_open_window_station_a(mut s: User32BState, name: u64, inherit: i32, access: u32) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     match station_name_or_service(name, true) {
         .Ok(n) => station_open_helper(mut s, n, false, 0u64, REQ_OPEN, inherit != WIN32_FALSE, access)
         .Err(e) => fail_u64(e)
     }
 }
 
-priv fn create_desktop_impl(mut s: User32BState, name: u64, dev: u64, mode: u64, ansi: bool, flags: u32, access: u32, sa: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost } {
+priv fn create_desktop_impl(mut s: User32BState, name: u64, dev: u64, mode: u64, ansi: bool, flags: u32, access: u32, sa: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if dev != 0u64 || mode != 0u64 { return fail_u64(ERR_INVALID_PARAMETER) }
     if desktop_flags_ok(flags) is .Err(e) { return fail_u64(e) }
     let n = match station_input_name(name, ansi) {
@@ -559,21 +559,21 @@ priv fn create_desktop_impl(mut s: User32BState, name: u64, dev: u64, mode: u64,
     station_open_helper(mut s, n, true, 0u64, REQ_OPEN_IF, inh, access)
 }
 
-pub fn u32b_create_desktop_w(mut s: User32BState, name: u64, dev: u64, mode: u64, flags: u32, access: u32, sa: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_create_desktop_w(mut s: User32BState, name: u64, dev: u64, mode: u64, flags: u32, access: u32, sa: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     create_desktop_impl(mut s, name, dev, mode, false, flags, access, sa)
 }
-pub fn u32b_create_desktop_a(mut s: User32BState, name: u64, dev: u64, mode: u64, flags: u32, access: u32, sa: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_create_desktop_a(mut s: User32BState, name: u64, dev: u64, mode: u64, flags: u32, access: u32, sa: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     create_desktop_impl(mut s, name, dev, mode, true, flags, access, sa)
 }
 
-pub fn u32b_open_desktop_w(mut s: User32BState, name: u64, flags: u32, inherit: i32, access: u32) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_open_desktop_w(mut s: User32BState, name: u64, flags: u32, inherit: i32, access: u32) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if desktop_flags_ok(flags) is .Err(e) { return fail_u64(e) }
     match station_input_name(name, false) {
         .Ok(n) => station_open_helper(mut s, n, true, 0u64, REQ_OPEN, inherit != WIN32_FALSE, access)
         .Err(e) => fail_u64(e)
     }
 }
-pub fn u32b_open_desktop_a(mut s: User32BState, name: u64, flags: u32, inherit: i32, access: u32) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_open_desktop_a(mut s: User32BState, name: u64, flags: u32, inherit: i32, access: u32) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if desktop_flags_ok(flags) is .Err(e) { return fail_u64(e) }
     match station_input_name(name, true) {
         .Ok(n) => station_open_helper(mut s, n, true, 0u64, REQ_OPEN, inherit != WIN32_FALSE, access)
@@ -692,7 +692,7 @@ priv fn station_obj_flags(is_desktop: bool, interactive: bool) -> u32 {
     if !is_desktop && interactive { WSF_VISIBLE } else { 0u32 }
 }
 
-priv fn get_user_object_info_impl(s: User32BState, h: u64, index: i32, out_va: u64, len: u32, needed_va: u64, ansi: bool) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+priv fn get_user_object_info_impl(s: User32BState, h: u64, index: i32, out_va: u64, len: u32, needed_va: u64, ansi: bool) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     let .Some(oh) = s.station_handles.get_cloned(h) else { return fail_bool(ERR_INVALID_HANDLE) }
     if needed_va != 0u64 && !guest_valid(needed_va, 4u64, true) { return fail_bool(ERR_NOACCESS) }
     let .Some(obj) = s.station_objects.get_view(oh.object_id) else { return fail_bool(ERR_INVALID_HANDLE) }
@@ -736,14 +736,14 @@ priv fn get_user_object_info_impl(s: User32BState, h: u64, index: i32, out_va: u
     WIN32_TRUE
 }
 
-pub fn u32b_get_user_object_information_w(s: User32BState, h: u64, index: i32, out: u64, len: u32, needed: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_get_user_object_information_w(s: User32BState, h: u64, index: i32, out: u64, len: u32, needed: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     get_user_object_info_impl(s, h, index, out, len, needed, false)
 }
-pub fn u32b_get_user_object_information_a(s: User32BState, h: u64, index: i32, out: u64, len: u32, needed: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_get_user_object_information_a(s: User32BState, h: u64, index: i32, out: u64, len: u32, needed: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     get_user_object_info_impl(s, h, index, out, len, needed, true)
 }
 
-pub fn u32b_set_user_object_information(mut s: User32BState, h: u64, index: i32, src_va: u64, len: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_set_user_object_information(mut s: User32BState, h: u64, index: i32, src_va: u64, len: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if index != UOI_FLAGS || len < 12u32 || src_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
     if !guest_valid(src_va, 12u64, false) { return fail_bool(ERR_NOACCESS) }
     let inherit = rd_u32(src_va) ?? 0u32
@@ -779,7 +779,7 @@ priv fn station_snapshot_names(s: User32BState, station: u64) -> Result<Vec<str>
     .Ok(move names)
 }
 
-priv fn station_enum_impl(mut s: User32BState, station: u64, callback: u64, param: i64, ansi: bool) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+priv fn station_enum_impl(mut s: User32BState, station: u64, callback: u64, param: i64, ansi: bool) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if callback <= 0xFFFFu64 { return fail_bool(ERR_INVALID_PARAMETER) }
     let names = match station_snapshot_names(s, station) {
         .Ok(v) => move v
@@ -805,17 +805,17 @@ priv fn station_enum_impl(mut s: User32BState, station: u64, callback: u64, para
     result
 }
 
-pub fn u32b_enum_window_stations_w(mut s: User32BState, cb: u64, param: i64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_enum_window_stations_w(mut s: User32BState, cb: u64, param: i64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     station_enum_impl(mut s, 0u64, cb, param, false)
 }
-pub fn u32b_enum_window_stations_a(mut s: User32BState, cb: u64, param: i64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_enum_window_stations_a(mut s: User32BState, cb: u64, param: i64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     station_enum_impl(mut s, 0u64, cb, param, true)
 }
-pub fn u32b_enum_desktops_w(mut s: User32BState, station: u64, cb: u64, param: i64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_enum_desktops_w(mut s: User32BState, station: u64, cb: u64, param: i64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     let st = if station == 0u64 { s.process_station } else { station }
     station_enum_impl(mut s, st, cb, param, false)
 }
-pub fn u32b_enum_desktops_a(mut s: User32BState, station: u64, cb: u64, param: i64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_enum_desktops_a(mut s: User32BState, station: u64, cb: u64, param: i64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     let st = if station == 0u64 { s.process_station } else { station }
     station_enum_impl(mut s, st, cb, param, true)
 }
@@ -824,7 +824,7 @@ pub fn u32b_enum_desktops_a(mut s: User32BState, station: u64, cb: u64, param: i
 // `GetUserObjectSecurity` / `SetUserObjectSecurity` (`misc/station/security.rs`)
 // ---------------------------------------------------------------------------
 
-priv fn station_authorize_sec(s: User32BState, handle: u64, info_va: u64, writing: bool) -> Result<(u32, u32), u32> needs { port_guest_mem.GuestMemSys, User32BHost } {
+priv fn station_authorize_sec(s: User32BState, handle: u64, info_va: u64, writing: bool) -> Result<(u32, u32), u32> needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     let .Some(oh) = s.station_handles.get_cloned(handle) else { return .Err(ERR_INVALID_HANDLE) }
     if info_va == 0u64 { return .Err(ERR_INVALID_PARAMETER) }
     if !guest_valid(info_va, 4u64, false) { return .Err(ERR_NOACCESS) }
@@ -844,7 +844,7 @@ pub fn u32b_get_user_object_security(
     out_va: u64,
     cap: u32,
     needed_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     let (obj_id, info) = match station_authorize_sec(s, handle, info_va, false) {
         .Ok(v) => v
         .Err(e) => return fail_bool(e)
@@ -870,7 +870,7 @@ pub fn u32b_set_user_object_security(
     handle: u64,
     info_va: u64,
     sd_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     let (obj_id, info) = match station_authorize_sec(s, handle, info_va, true) {
         .Ok(v) => v
         .Err(e) => return fail_bool(e)

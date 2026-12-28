@@ -35,8 +35,9 @@ priv const WB_INFINITE_MS: u32 = 0xFFFF_FFFFu32
 // Internal sequence key base inside `W25_SHK_XMSG_{SLOT,REPLY}` (bit 52, not a Win32 handle tag).
 priv const WB_XMSG_KEY_BASE: u64 = 0x0010_0000_0000_0000u64
 priv const WB_XMSG_NOTIMEOUT_CAP_MS: u64 = 5000u64
+priv const WB_XMSG_ENQUEUE_RETRIES: u64 = 16u64
 
-priv fn wb3w25_sh_reg_full(kind: u64, key: u64, native_val: u64, flags: u64, data: [u8]) -> bool needs {
+priv fn wb3w25_sh_reg_full_rc(kind: u64, key: u64, native_val: u64, flags: u64, data: [u8]) -> i32 needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
@@ -47,7 +48,39 @@ priv fn wb3w25_sh_reg_full(kind: u64, key: u64, native_val: u64, flags: u64, dat
     req.a3 = flags
     let rep = port_wave_abi.WaveHostRep.zero()
     let empty: [u8; 0] = []
-    port_wave_abi.host_call_bufs(mut req, mut rep, data, mut empty) == port_wave_abi.WAVE_HOST_OK
+    port_wave_abi.host_call_bufs(mut req, mut rep, data, mut empty)
+}
+
+priv fn wb3w25_sh_reg_full(kind: u64, key: u64, native_val: u64, flags: u64, data: [u8]) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    wb3w25_sh_reg_full_rc(kind, key, native_val, flags, data) == port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn wb3w25_sh_get_rc(kind: u64, key: u64) -> (i32, Vec<u8>) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_LOOKUP)
+    req.a0 = kind
+    req.a1 = key
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let empty: [u8; 0] = []
+    let buf = Vec.zeroed_u8(128u64)
+    let rc = port_wave_abi.host_call_bufs(mut req, mut rep, empty, mut buf.view_of_mut())
+    if rc == port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL {
+        let need = rep.out_len.to_u64()
+        if need > 4096u64 { return (port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL, []) }
+        buf = Vec.zeroed_u8(need)
+        rep = port_wave_abi.WaveHostRep.zero()
+        rc = port_wave_abi.host_call_bufs(mut req, mut rep, empty, mut buf.view_of_mut())
+    }
+    if rc != port_wave_abi.WAVE_HOST_OK { return (rc, []) }
+    let n = std.num.min(rep.out_len.to_u64(), buf.len())
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0u64..n { out.push(buf[i]) }
+    (port_wave_abi.WAVE_HOST_OK, move out)
 }
 
 priv fn wb3w25_sh_take_val(kind: u64, key: u64) -> Option<u64> needs {
@@ -121,16 +154,54 @@ priv fn wb3w25_send_message_timeout(
     pb.push_u64_le(lp)
     pb.push_u64_le(1u64)
     let payload = std.bytes.Bytes.into_vec(move pb)
-    if !wb3w25_sh_reg_full(WB_SHK_XMSG_SLOT, req_id, owner_tid.to_u64(), cur_tid.to_u64(), payload.view_of()) {
-        return win32_user32_core.HostSendResult { ok: false, lresult: 0u64, error: WB_ERR_NOT_SUPPORTED }
+    let slot_rc = port_wave_abi.WAVE_HOST_UNAVAILABLE
+    for attempt in 0u64..WB_XMSG_ENQUEUE_RETRIES {
+        slot_rc = wb3w25_sh_reg_full_rc(WB_SHK_XMSG_SLOT, req_id, owner_tid.to_u64(), cur_tid.to_u64(), payload.view_of())
+        if slot_rc == port_wave_abi.WAVE_HOST_OK || slot_rc != port_wave_abi.WAVE_HOST_BUSY_REENTRANT {
+            break
+        }
+        if attempt < 4u64 {
+            let _ = wb_fwd0(port_wave_abi.WAVE_OP_THREAD_OP, 6u64)
+        } else {
+            let _ = wb_fwd1(port_wave_abi.WAVE_OP_THREAD_OP, 8u64, 1u64)
+        }
     }
-    let qb = std.bytes.Bytes.new()
-    if wb_v2_sh_get(WB_SHK_XMSG_QUEUE, owner_tid.to_u64()) is .Some(prev_q) {
-        qb.push_bytes(prev_q.view_of())
+    if slot_rc != port_wave_abi.WAVE_HOST_OK {
+        let err = if slot_rc == port_wave_abi.WAVE_HOST_BUSY_REENTRANT { WB_ERR_TIMEOUT } else { WB_ERR_NOT_SUPPORTED }
+        return win32_user32_core.HostSendResult { ok: false, lresult: 0u64, error: err }
     }
-    qb.push_u64_le(req_id)
-    let qv = std.bytes.Bytes.into_vec(move qb)
-    let _ = wb3w25_sh_reg_full(WB_SHK_XMSG_QUEUE, owner_tid.to_u64(), 0u64, 0u64, qv.view_of())
+    // No `WAVE_OP_*` currently exposes `runner_xmsg_enqueue` atomically; retry
+    // transiently on `WAVE_HOST_BUSY_REENTRANT` (preserving existing queue bytes)
+    // and clean up the orphan slot on failure.
+    let q_rc = port_wave_abi.WAVE_HOST_UNAVAILABLE
+    for attempt in 0u64..WB_XMSG_ENQUEUE_RETRIES {
+        let (grc, prev_q) = wb3w25_sh_get_rc(WB_SHK_XMSG_QUEUE, owner_tid.to_u64())
+        if grc != port_wave_abi.WAVE_HOST_OK && grc != port_wave_abi.WAVE_HOST_NOT_FOUND {
+            q_rc = grc
+            if grc != port_wave_abi.WAVE_HOST_BUSY_REENTRANT { break }
+        } else {
+            let qb = std.bytes.Bytes.with_capacity(prev_q.len() + 8u64)
+            if grc == port_wave_abi.WAVE_HOST_OK {
+                qb.push_bytes(prev_q.view_of())
+            }
+            qb.push_u64_le(req_id)
+            let qv = std.bytes.Bytes.into_vec(move qb)
+            q_rc = wb3w25_sh_reg_full_rc(WB_SHK_XMSG_QUEUE, owner_tid.to_u64(), 0u64, 0u64, qv.view_of())
+            if q_rc == port_wave_abi.WAVE_HOST_OK || q_rc != port_wave_abi.WAVE_HOST_BUSY_REENTRANT {
+                break
+            }
+        }
+        if attempt < 4u64 {
+            let _ = wb_fwd0(port_wave_abi.WAVE_OP_THREAD_OP, 6u64)
+        } else {
+            let _ = wb_fwd1(port_wave_abi.WAVE_OP_THREAD_OP, 8u64, 1u64)
+        }
+    }
+    if q_rc != port_wave_abi.WAVE_HOST_OK {
+        let _ = wb3w25_sh_take_val(WB_SHK_XMSG_SLOT, req_id)
+        let err = if q_rc == port_wave_abi.WAVE_HOST_BUSY_REENTRANT { WB_ERR_TIMEOUT } else { WB_ERR_NOT_SUPPORTED }
+        return win32_user32_core.HostSendResult { ok: false, lresult: 0u64, error: err }
+    }
     wb3f_comp_void(0xFEu64, 0u16, [owner_tid.to_u64()])
     let start_ms = wb_now_ms() ?? 0u64
     let no_timeout = (flags & WB_SMTO_NOTIMEOUTIFNOTHUNG) != 0u32

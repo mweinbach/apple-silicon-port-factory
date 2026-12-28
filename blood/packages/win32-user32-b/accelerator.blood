@@ -54,7 +54,7 @@ priv fn accel_create(
     count: i32,
     ansi: bool,
     stride: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if s.destroyed || src == 0u64 || count < 1i32 {
         return fail_u64(ERR_INVALID_PARAMETER)
     }
@@ -87,15 +87,15 @@ priv fn accel_create(
     h
 }
 
-pub fn u32b_create_accelerator_table_w(mut s: User32BState, src: u64, count: i32) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_create_accelerator_table_w(mut s: User32BState, src: u64, count: i32) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     accel_create(mut s, src, count, false, 6u64)
 }
 
-pub fn u32b_create_accelerator_table_a(mut s: User32BState, src: u64, count: i32) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_create_accelerator_table_a(mut s: User32BState, src: u64, count: i32) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     accel_create(mut s, src, count, true, 6u64)
 }
 
-priv fn accel_load(mut s: User32BState, instance: u64, name: u64, wide: bool) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost } {
+priv fn accel_load(mut s: User32BState, instance: u64, name: u64, wide: bool) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     let .Some(rv) = ui_resource(instance, name, wide, 9u32) else {
         return 0u64
     }
@@ -106,15 +106,15 @@ priv fn accel_load(mut s: User32BState, instance: u64, name: u64, wide: bool) ->
     accel_create(mut s, rv.ptr, count.to_i32(), false, 8u64)
 }
 
-pub fn u32b_load_accelerators_w(mut s: User32BState, instance: u64, name: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_load_accelerators_w(mut s: User32BState, instance: u64, name: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     accel_load(mut s, instance, name, true)
 }
 
-pub fn u32b_load_accelerators_a(mut s: User32BState, instance: u64, name: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_load_accelerators_a(mut s: User32BState, instance: u64, name: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     accel_load(mut s, instance, name, false)
 }
 
-priv fn accel_copy(s: User32BState, h: u64, dst: u64, count: i32, ansi: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn accel_copy(s: User32BState, h: u64, dst: u64, count: i32, ansi: bool) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(entries) = s.accelerators.get_view(h) else {
         return 0i32
     }
@@ -141,11 +141,11 @@ priv fn accel_copy(s: User32BState, h: u64, dst: u64, count: i32, ansi: bool) ->
     n.to_i32()
 }
 
-pub fn u32b_copy_accelerator_table_w(s: User32BState, h: u64, dst: u64, count: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn u32b_copy_accelerator_table_w(s: User32BState, h: u64, dst: u64, count: i32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     accel_copy(s, h, dst, count, false)
 }
 
-pub fn u32b_copy_accelerator_table_a(s: User32BState, h: u64, dst: u64, count: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn u32b_copy_accelerator_table_a(s: User32BState, h: u64, dst: u64, count: i32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     accel_copy(s, h, dst, count, true)
 }
 
@@ -216,7 +216,7 @@ priv fn accel_translate(
     h: u64,
     msg_va: u64,
     ansi: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if hwnd == 0u64 || msg_va == 0u64 {
         return 0i32
     }
@@ -254,10 +254,10 @@ priv fn accel_translate(
     1i32
 }
 
-pub fn u32b_translate_accelerator_w(mut s: User32BState, hwnd: u64, h: u64, msg: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_translate_accelerator_w(mut s: User32BState, hwnd: u64, h: u64, msg: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     accel_translate(mut s, hwnd, h, msg, false)
 }
 
-pub fn u32b_translate_accelerator_a(mut s: User32BState, hwnd: u64, h: u64, msg: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_translate_accelerator_a(mut s: User32BState, hwnd: u64, h: u64, msg: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     accel_translate(mut s, hwnd, h, msg, true)
 }

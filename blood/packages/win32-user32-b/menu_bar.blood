@@ -181,7 +181,7 @@ priv fn callback_owner_ok(owner: u64) -> bool needs { port_guest_mem.GuestMemSys
     true
 }
 
-priv fn measure_owner_item(mut s: User32BState, owner: u64, item: MenuItem, init_h: u32) -> Option<(i32, i32)> needs { port_guest_mem.GuestMemSys, User32BHost } {
+priv fn measure_owner_item(mut s: User32BState, owner: u64, item: MenuItem, init_h: u32) -> Option<(i32, i32)> needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if !callback_owner_ok(owner) { return .None }
     let buf = guest_vm_alloc_zero(mut s, 32u64)
     if buf == 0u64 { return .None }
@@ -212,7 +212,7 @@ priv fn measure_owner_item(mut s: User32BState, owner: u64, item: MenuItem, init
     .Some((w.to_i32(), h.to_i32()))
 }
 
-priv fn measure_menu_bitmap(mut s: User32BState, owner: u64, item: MenuItem) -> Option<MenuBitmap> needs { port_guest_mem.GuestMemSys, User32BHost } {
+priv fn measure_menu_bitmap(mut s: User32BState, owner: u64, item: MenuItem) -> Option<MenuBitmap> needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     let art = ART_BITMAP
     let handle = item.bitmap
     let param: u32 = 0u32
@@ -285,7 +285,7 @@ priv fn measure_menu_bitmap(mut s: User32BState, owner: u64, item: MenuItem) -> 
     if w > 0i32 && h > 0i32 { .Some(MenuBitmap { width: w, height: h, art, handle, param }) } else { .None }
 }
 
-priv fn draw_owner_item(mut s: User32BState, mdc: MenuDc, owner: u64, menu: u64, item: MenuItem, rect: Rect, origin: Option<Rect>) -> bool needs { port_guest_mem.GuestMemSys, User32BHost } {
+priv fn draw_owner_item(mut s: User32BState, mdc: MenuDc, owner: u64, menu: u64, item: MenuItem, rect: Rect, origin: Option<Rect>) -> bool needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if !callback_owner_ok(owner) { return false }
     let selected = (item.state & MF_HILITE) != 0u32
     let disabled = (item.state & MF_DISABLED_MASK) != 0u32
@@ -320,7 +320,7 @@ priv fn draw_owner_item(mut s: User32BState, mdc: MenuDc, owner: u64, menu: u64,
     ok
 }
 
-priv fn draw_menu_bitmap(mut s: User32BState, bmp: MenuBitmap, mdc: MenuDc, owner: u64, menu: u64, item: MenuItem, rect: Rect) -> bool needs { port_guest_mem.GuestMemSys, User32BHost } {
+priv fn draw_menu_bitmap(mut s: User32BState, bmp: MenuBitmap, mdc: MenuDc, owner: u64, menu: u64, item: MenuItem, rect: Rect) -> bool needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     let selected = (item.state & MF_HILITE) != 0u32
     let disabled = (item.state & MF_DISABLED_MASK) != 0u32
     if bmp.art == ART_CALLBACK {
@@ -360,7 +360,7 @@ priv fn draw_menu_bitmap(mut s: User32BState, bmp: MenuBitmap, mdc: MenuDc, owne
     }
 }
 
-priv fn menu_dc_item_size(mut s: User32BState, mdc: MenuDc, owner: u64, item: MenuItem, bmp: Option<MenuBitmap>) -> Option<(i32, i32)> needs { port_guest_mem.GuestMemSys, User32BHost } {
+priv fn menu_dc_item_size(mut s: User32BState, mdc: MenuDc, owner: u64, item: MenuItem, bmp: Option<MenuBitmap>) -> Option<(i32, i32)> needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     let .Some(pad) = checked_mul_i32(mdc.char_width, 2i32) else { return .None }
     if (item.kind & MF_OWNERDRAW) != 0u32 {
         let .Some(d) = measure_owner_item(mut s, owner, item, mdc.height.cast_unsigned()) else { return .None }
@@ -413,7 +413,7 @@ priv fn items_have_default(items: [MenuItem]) -> bool {
     false
 }
 
-priv fn bar_calculate(mut s: User32BState, owner: u64, move items: Vec<MenuItem>, origin: Rect, mdc: MenuDc, rtl: bool) -> Option<MenuBarLayout> needs { port_guest_mem.GuestMemSys, User32BHost } {
+priv fn bar_calculate(mut s: User32BState, owner: u64, move items: Vec<MenuItem>, origin: Rect, mdc: MenuDc, rtl: bool) -> Option<MenuBarLayout> needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     let .Some(w_raw) = checked_sub_i32(origin.right, origin.left) else { return .None }
     let width = max_i32(w_raw, 0i32)
     let boxes: Vec<Rect> = Vec.with_capacity(items.len())
@@ -472,7 +472,7 @@ priv fn bar_calculate(mut s: User32BState, owner: u64, move items: Vec<MenuItem>
     .Some(MenuBarLayout { rect, boxes: move boxes, bitmaps: move bitmaps, items: move items })
 }
 
-priv fn bar_measure(mut s: User32BState, owner: u64, menu: u64, origin: Rect, rtl: bool) -> Option<MenuBarLayout> needs { port_guest_mem.GuestMemSys, User32BHost } {
+priv fn bar_measure(mut s: User32BState, owner: u64, menu: u64, origin: Rect, rtl: bool) -> Option<MenuBarLayout> needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if !measuring_enter(mut s, menu) { return .None }
     let items: Vec<MenuItem> = []
     let menu_rtl = false
@@ -496,7 +496,7 @@ priv fn bar_measure(mut s: User32BState, owner: u64, menu: u64, origin: Rect, rt
     move out
 }
 
-priv fn bar_attached(mut s: User32BState, owner0: u64, menu: u64) -> Option<MenuBarLayout> needs { port_guest_mem.GuestMemSys, User32BHost } {
+priv fn bar_attached(mut s: User32BState, owner0: u64, menu: u64) -> Option<MenuBarLayout> needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if !s.menus.contains(menu) {
         set_last_error(ERR_INVALID_MENU_HANDLE)
         return .None
@@ -522,13 +522,13 @@ priv fn bar_attached(mut s: User32BState, owner0: u64, menu: u64) -> Option<Menu
     bar_measure(mut s, owner, menu, w.client_origin, (w.exstyle & WS_EX_LAYOUTRTL) != 0u32)
 }
 
-pub fn menu_bar_height(mut s: User32BState, hwnd: u64, width: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn menu_bar_height(mut s: User32BState, hwnd: u64, width: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     let .Some(menu) = s.attached_menus.get_cloned(hwnd) else { return 0i32 }
     let origin = Rect.new(0i32, 0i32, max_i32(width, 0i32), 0i32)
     if bar_measure(mut s, hwnd, menu, origin, false) is .Some(b) { b.rect.height() } else { 0i32 }
 }
 
-priv fn draw_bar_item(mut s: User32BState, mdc: MenuDc, owner: u64, menu: u64, item: MenuItem, rect: Rect, bmp: Option<MenuBitmap>) -> bool needs { port_guest_mem.GuestMemSys, User32BHost } {
+priv fn draw_bar_item(mut s: User32BState, mdc: MenuDc, owner: u64, menu: u64, item: MenuItem, rect: Rect, bmp: Option<MenuBitmap>) -> bool needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if rect.left >= rect.right || rect.top >= rect.bottom { return true }
     let selected = (item.state & MF_HILITE) != 0u32
     let disabled = (item.state & MF_DISABLED_MASK) != 0u32
@@ -556,7 +556,7 @@ priv fn draw_bar_item(mut s: User32BState, mdc: MenuDc, owner: u64, menu: u64, i
     true
 }
 
-pub fn u32b_get_menu_item_rect(mut s: User32BState, hwnd: u64, menu: u64, index: u32, rect_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_get_menu_item_rect(mut s: User32BState, hwnd: u64, menu: u64, index: u32, rect_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if !guest_valid(rect_va, 16u64, true) { return fail_bool(ERR_INVALID_PARAMETER) }
     if !check_menu_access(s, menu, MENU_ACCESS_QUERY) { return WIN32_FALSE }
     let idx = index.to_u64()
@@ -570,7 +570,7 @@ pub fn u32b_get_menu_item_rect(mut s: User32BState, hwnd: u64, menu: u64, index:
     bool_i32(wr_rect(rect_va, bar.boxes[idx]))
 }
 
-pub fn u32b_menu_item_from_point(mut s: User32BState, hwnd: u64, menu: u64, point: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_menu_item_from_point(mut s: User32BState, hwnd: u64, menu: u64, point: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if !check_menu_access(s, menu, MENU_ACCESS_QUERY) { return -1i32 }
     let x = (point & 0xFFFF_FFFFu64).to_u32().cast_signed()
     let y = ((point >> 32u64) & 0xFFFF_FFFFu64).to_u32().cast_signed()
@@ -587,7 +587,7 @@ pub fn u32b_menu_item_from_point(mut s: User32BState, hwnd: u64, menu: u64, poin
     -1i32
 }
 
-pub fn u32b_get_menu_bar_info(mut s: User32BState, hwnd: u64, id: i32, item: i32, info_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_get_menu_bar_info(mut s: User32BState, hwnd: u64, id: i32, item: i32, info_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if !User32BHost.window_exists(hwnd) { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
     if item < 0i32 || !guest_valid(info_va, BAR_INFO_SIZE.to_u64(), true) || (rd_u32(info_va) ?? 0u32) != BAR_INFO_SIZE {
         return fail_bool(ERR_INVALID_PARAMETER)
@@ -630,7 +630,7 @@ pub fn u32b_get_menu_bar_info(mut s: User32BState, hwnd: u64, id: i32, item: i32
     WIN32_TRUE
 }
 
-pub fn u32b_draw_menu_bar_temp(mut s: User32BState, hwnd: u64, dc: u64, rect_va: u64, menu0: u64, font: u64) -> u32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_draw_menu_bar_temp(mut s: User32BState, hwnd: u64, dc: u64, rect_va: u64, menu0: u64, font: u64) -> u32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if !guest_valid(rect_va, 16u64, true) {
         set_last_error(ERR_INVALID_PARAMETER)
         return 0u32
@@ -679,7 +679,7 @@ pub fn u32b_draw_menu_bar_temp(mut s: User32BState, hwnd: u64, dc: u64, rect_va:
     if bar.items.is_empty() { menu_bar_metric(s, hwnd, 15i32).cast_unsigned() } else { bar.rect.height().cast_unsigned() }
 }
 
-pub fn u32b_calc_menu_bar(mut s: User32BState, hwnd: u64, left: u32, right: u32, top: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_calc_menu_bar(mut s: User32BState, hwnd: u64, left: u32, right: u32, top: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     let .Some(w) = User32BHost.window_snapshot(hwnd) else {
         set_last_error(ERR_INVALID_WINDOW_HANDLE)
         return 0u32
@@ -713,7 +713,7 @@ pub struct PopupLayout {
     pub gutter: i32
 }
 
-pub fn popup_layout_measure(mut s: User32BState, owner: u64, menu: u64) -> Option<PopupLayout> needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn popup_layout_measure(mut s: User32BState, owner: u64, menu: u64) -> Option<PopupLayout> needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if !measuring_enter(mut s, menu) { return .None }
     let items: Vec<MenuItem> = if s.menus.get_view(menu) is .Some(m) {
         clone_menu_items(m.items.view_of())
@@ -767,7 +767,7 @@ pub fn popup_layout_measure(mut s: User32BState, owner: u64, menu: u64) -> Optio
     .Some(PopupLayout { bounds: Rect.new(0i32, 0i32, tw, th), rows: move rows, bitmaps: move bitmaps, gutter })
 }
 
-pub fn popup_layout_paint(mut s: User32BState, lay: PopupLayout, owner: u64, menu: u64, hwnd: u64) -> bool needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn popup_layout_paint(mut s: User32BState, lay: PopupLayout, owner: u64, menu: u64, hwnd: u64) -> bool needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     let items: Vec<MenuItem> = if s.menus.get_view(menu) is .Some(m) { clone_menu_items(m.items.view_of()) } else { return false }
     if items.len() != lay.rows.len() { return false }
     let hdc = User32BHost.window_get_dc(hwnd)

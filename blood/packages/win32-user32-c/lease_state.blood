@@ -49,28 +49,28 @@ priv fn u32c_is_destroyed() -> bool needs { User32CStateLease } {
     d
 }
 
-priv fn u32c_alloc_wstr_z(units: [u16]) -> u64 needs { port_guest_mem.GuestMemSys, User32CStateLease } {
+priv fn u32c_alloc_wstr_z(units: [u16]) -> u64 needs { port_guest_mem.GuestMemSys, User32CStateLease, win32_rt_base.GuestIo } {
     let .Some(s) = User32CStateLease.take() else { return 0u64 }
     let va = alloc_guest_wstr_z(mut s, units)
     User32CStateLease.put(move s)
     va
 }
 
-priv fn u32c_alloc_str_wstr_z(text: str) -> u64 needs { port_guest_mem.GuestMemSys, User32CStateLease } {
+priv fn u32c_alloc_str_wstr_z(text: str) -> u64 needs { port_guest_mem.GuestMemSys, User32CStateLease, win32_rt_base.GuestIo } {
     let .Some(s) = User32CStateLease.take() else { return 0u64 }
     let va = alloc_guest_str_as_wstr_z(mut s, text)
     User32CStateLease.put(move s)
     va
 }
 
-priv fn u32c_alloc_bytes(data: [u8]) -> u64 needs { port_guest_mem.GuestMemSys, User32CStateLease } {
+priv fn u32c_alloc_bytes(data: [u8]) -> u64 needs { port_guest_mem.GuestMemSys, User32CStateLease, win32_rt_base.GuestIo } {
     let .Some(s) = User32CStateLease.take() else { return 0u64 }
     let va = alloc_guest_bytes(mut s, data)
     User32CStateLease.put(move s)
     va
 }
 
-priv fn u32c_alloc_scroll_info(mask: u32, min: i32, max: i32, page: i32, pos: i32) -> u64 needs { port_guest_mem.GuestMemSys, User32CStateLease } {
+priv fn u32c_alloc_scroll_info(mask: u32, min: i32, max: i32, page: i32, pos: i32) -> u64 needs { port_guest_mem.GuestMemSys, User32CStateLease, win32_rt_base.GuestIo } {
     let .Some(s) = User32CStateLease.take() else { return 0u64 }
     let va = alloc_scroll_info_guest(mut s, mask, min, max, page, pos)
     User32CStateLease.put(move s)
@@ -122,7 +122,7 @@ priv fn u32c_combo_edit_owner(edit: u64) -> Option<(u64, bool)> needs { User32CH
     if c.edit == edit { .Some((w.parent, c.dropped)) } else { .None }
 }
 
-priv fn u32c_get_combo_box_info_u(hwnd: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease } {
+priv fn u32c_get_combo_box_info_u(hwnd: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease, win32_rt_base.GuestIo } {
     if !User32CHost.window_exists(hwnd) {
         set_last_error(ERR_INVALID_WINDOW_HANDLE)
         return WIN32_FALSE
@@ -475,7 +475,7 @@ priv fn u32c_caret_draw(h: u64, dc: u64) needs { port_guest_mem.GuestMemSys, Use
     }
 }
 
-priv fn u32c_mdi_wndproc_call(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease } {
+priv fn u32c_mdi_wndproc_call(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease, win32_rt_base.GuestIo } {
     match u32c_mdi_wndproc_unlocked(hwnd, msg, wp, lp) {
         .Handled(r) => r.cast_signed()
         .StateUnavailable => 0i64
@@ -491,56 +491,56 @@ priv fn u32c_mdi_wndproc_call(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 need
 
 // --- Legacy `mut s` forwarding wrappers ---
 
-pub fn button_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+pub fn button_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     let m = u32c_box_enter(mut s)
     let r = provide { LocalU32CLease(m.share()) } { button_wndproc_u(hwnd, msg, wp, lp) }
     u32c_box_exit(move m, mut s)
     r
 }
 
-pub fn edit_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+pub fn edit_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     let m = u32c_box_enter(mut s)
     let r = provide { LocalU32CLease(m.share()) } { edit_wndproc_u(hwnd, msg, wp, lp) }
     u32c_box_exit(move m, mut s)
     r
 }
 
-pub fn static_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+pub fn static_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     let m = u32c_box_enter(mut s)
     let r = provide { LocalU32CLease(m.share()) } { static_wndproc_u(hwnd, msg, wp, lp) }
     u32c_box_exit(move m, mut s)
     r
 }
 
-pub fn default_control_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+pub fn default_control_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     let m = u32c_box_enter(mut s)
     let r = provide { LocalU32CLease(m.share()) } { default_control_wndproc_u(hwnd, msg, wp, lp) }
     u32c_box_exit(move m, mut s)
     r
 }
 
-pub fn combo_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+pub fn combo_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     let m = u32c_box_enter(mut s)
     let r = provide { LocalU32CLease(m.share()) } { combo_wndproc_u(hwnd, msg, wp, lp) }
     u32c_box_exit(move m, mut s)
     r
 }
 
-pub fn list_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+pub fn list_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     let m = u32c_box_enter(mut s)
     let r = provide { LocalU32CLease(m.share()) } { list_wndproc_u(hwnd, msg, wp, lp) }
     u32c_box_exit(move m, mut s)
     r
 }
 
-pub fn scroll_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+pub fn scroll_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     let m = u32c_box_enter(mut s)
     let r = provide { LocalU32CLease(m.share()) } { scroll_wndproc_u(hwnd, msg, wp, lp) }
     u32c_box_exit(move m, mut s)
     r
 }
 
-pub fn u32_edit_wndproc_ansi(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+pub fn u32_edit_wndproc_ansi(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     let m = u32c_box_enter(mut s)
     let r = provide { LocalU32CLease(m.share()) } { u32_edit_wndproc_ansi_u(hwnd, msg, wp, lp) }
     u32c_box_exit(move m, mut s)
@@ -561,14 +561,14 @@ pub fn u32_enable_scroll_bar(mut s: User32CState, hwnd: u64, bar: i32, flags_in:
     r
 }
 
-pub fn u32_get_scroll_info(mut s: User32CState, hwnd: u64, bar: i32, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+pub fn u32_get_scroll_info(mut s: User32CState, hwnd: u64, bar: i32, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     let m = u32c_box_enter(mut s)
     let r = provide { LocalU32CLease(m.share()) } { u32_get_scroll_info_u(hwnd, bar, info) }
     u32c_box_exit(move m, mut s)
     r
 }
 
-pub fn u32_set_scroll_info(mut s: User32CState, hwnd: u64, bar: i32, info: u64, redraw: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+pub fn u32_set_scroll_info(mut s: User32CState, hwnd: u64, bar: i32, info: u64, redraw: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     let m = u32c_box_enter(mut s)
     let r = provide { LocalU32CLease(m.share()) } { u32_set_scroll_info_u(hwnd, bar, info, redraw) }
     u32c_box_exit(move m, mut s)
@@ -582,49 +582,49 @@ pub fn u32_get_scroll_pos(mut s: User32CState, hwnd: u64, bar: i32) -> i32 needs
     r
 }
 
-pub fn u32_set_scroll_pos(mut s: User32CState, hwnd: u64, bar: i32, pos: i32, redraw: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+pub fn u32_set_scroll_pos(mut s: User32CState, hwnd: u64, bar: i32, pos: i32, redraw: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     let m = u32c_box_enter(mut s)
     let r = provide { LocalU32CLease(m.share()) } { u32_set_scroll_pos_u(hwnd, bar, pos, redraw) }
     u32c_box_exit(move m, mut s)
     r
 }
 
-pub fn u32_get_scroll_range(mut s: User32CState, hwnd: u64, bar: i32, min_ptr: u64, max_ptr: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+pub fn u32_get_scroll_range(mut s: User32CState, hwnd: u64, bar: i32, min_ptr: u64, max_ptr: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     let m = u32c_box_enter(mut s)
     let r = provide { LocalU32CLease(m.share()) } { u32_get_scroll_range_u(hwnd, bar, min_ptr, max_ptr) }
     u32c_box_exit(move m, mut s)
     r
 }
 
-pub fn u32_set_scroll_range(mut s: User32CState, hwnd: u64, bar: i32, min: i32, max: i32, redraw: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+pub fn u32_set_scroll_range(mut s: User32CState, hwnd: u64, bar: i32, min: i32, max: i32, redraw: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     let m = u32c_box_enter(mut s)
     let r = provide { LocalU32CLease(m.share()) } { u32_set_scroll_range_u(hwnd, bar, min, max, redraw) }
     u32c_box_exit(move m, mut s)
     r
 }
 
-pub fn u32_get_scroll_bar_info(mut s: User32CState, hwnd: u64, id: i32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+pub fn u32_get_scroll_bar_info(mut s: User32CState, hwnd: u64, id: i32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     let m = u32c_box_enter(mut s)
     let r = provide { LocalU32CLease(m.share()) } { u32_get_scroll_bar_info_u(hwnd, id, out) }
     u32c_box_exit(move m, mut s)
     r
 }
 
-priv fn scroll_set_info_words(mut s: User32CState, hwnd: u64, bar: i32, mask: u32, min: i32, max: i32, page: i32, pos: i32, redraw: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn scroll_set_info_words(mut s: User32CState, hwnd: u64, bar: i32, mask: u32, min: i32, max: i32, page: i32, pos: i32, redraw: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     let m = u32c_box_enter(mut s)
     let r = provide { LocalU32CLease(m.share()) } { scroll_set_info_words_u(hwnd, bar, mask, min, max, page, pos, redraw) }
     u32c_box_exit(move m, mut s)
     r
 }
 
-priv fn scroll_get_range_pair(mut s: User32CState, hwnd: u64, bar: i32) -> Option<(i32, i32)> needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn scroll_get_range_pair(mut s: User32CState, hwnd: u64, bar: i32) -> Option<(i32, i32)> needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     let m = u32c_box_enter(mut s)
     let r = provide { LocalU32CLease(m.share()) } { scroll_get_range_pair_u(hwnd, bar) }
     u32c_box_exit(move m, mut s)
     r
 }
 
-priv fn scroll_original_draw(mut s: User32CState, a: Win64Args) needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn scroll_original_draw(mut s: User32CState, a: Win64Args) needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     let m = u32c_box_enter(mut s)
     provide { LocalU32CLease(m.share()) } { scroll_original_draw_u(a) }
     u32c_box_exit(move m, mut s)

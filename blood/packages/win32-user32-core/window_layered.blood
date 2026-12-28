@@ -92,7 +92,7 @@ pub fn u32_get_layered_window_attributes(
     key_va: u64,
     alpha_va: u64,
     flags_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     let .Some(w) = require_window(hwnd) else { return WIN32_FALSE }
     if (w.exstyle & WS_EX_LAYERED) == 0u32 { return layer_fail(ERROR_INVALID_WINDOW_HANDLE) }
     let attrs: Option<LayerAttrs> = if state.layers.get_view(hwnd) is .Some(l) { l.attrs } else { .None }
@@ -211,7 +211,7 @@ priv fn update_layered_impl(
     blend_va: u64,
     flags: u32,
     dirty_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     let .Some(w) = require_window(hwnd) else { return WIN32_FALSE }
     let has_attrs = if state.layers.get_view(hwnd) is .Some(l) { l.attrs.is_some() } else { false }
     if (flags & ((LWA_COLORKEY | LWA_ALPHA | ULW_OPAQUE | ULW_EX_NORESIZE) ^ 0xFFFF_FFFFu32)) != 0u32
@@ -340,14 +340,14 @@ pub fn u32_update_layered_window(
     color_key: u32,
     blend_va: u64,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     if (flags & ULW_EX_NORESIZE) != 0u32 {
         return layer_fail(ERROR_INVALID_PARAMETER)
     }
     update_layered_impl(mut state, hwnd, hdc_dst, dst_va, size_va, hdc_src, src_va, color_key, blend_va, flags, 0u64)
 }
 
-pub fn u32_update_layered_window_indirect(mut state: User32CoreState, hwnd: u64, info_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+pub fn u32_update_layered_window_indirect(mut state: User32CoreState, hwnd: u64, info_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     if info_va == 0u64 { return layer_fail(ERROR_INVALID_PARAMETER) }
     if !guest_buffer_err(info_va, 4u64, 1u64, false) { return WIN32_FALSE }
     if (rd_u32(info_va) ?? 0u32).to_u64() != ULWINFO_SIZE {

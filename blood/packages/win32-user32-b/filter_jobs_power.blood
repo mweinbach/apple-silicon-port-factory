@@ -32,7 +32,7 @@ pub fn u32b_change_window_message_filter_ex(
     message: u32,
     action: u32,
     change: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if !User32BHost.window_exists(hwnd) { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
     if message > 0xFFFFu32 || action > 2u32 { return fail_bool(ERR_INVALID_PARAMETER) }
     if change != 0u64 {
@@ -135,7 +135,7 @@ pub fn u32b_unregister_power_setting_notification(handle: u64) -> i32 needs { po
     if code == 0u32 { WIN32_TRUE } else { fail_bool(code) }
 }
 
-pub fn u32b_register_suspend_resume_notification(recipient: u64, flags: u32) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_register_suspend_resume_notification(recipient: u64, flags: u32) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if flags == 0u32 {
         let st = power_window_status(recipient)
         if st != 0u32 { return fail_u64(st) }
@@ -168,7 +168,7 @@ pub fn u32b_unregister_suspend_resume_notification(handle: u64) -> i32 needs { p
 // Auto-rotation & shutdown block reasons (`misc/settings.rs`)
 // ---------------------------------------------------------------------------
 
-priv fn write_setting_u32(out: u64, value: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+priv fn write_setting_u32(out: u64, value: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if out == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
     if !guest_valid(out, 4u64, true) { return fail_bool(ERR_NOACCESS) }
     let _ = wr_u32(out, value)
@@ -180,13 +180,13 @@ pub fn set_auto_rotation(mut s: User32BState, enable: bool) -> i32 {
     WIN32_TRUE
 }
 
-pub fn u32b_get_auto_rotation_state(s: User32BState, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_get_auto_rotation_state(s: User32BState, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     let multi: u32 = if u32b_get_system_metrics(s, 80i32) > 1i32 { 0x08u32 } else { 0u32 }
     let disabled: u32 = if s.auto_rotation_disabled { 0x01u32 } else { 0u32 }
     write_setting_u32(out, 0x20u32 | multi | disabled)
 }
 
-pub fn u32b_get_display_auto_rotation_preferences(s: User32BState, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_get_display_auto_rotation_preferences(s: User32BState, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     write_setting_u32(out, s.auto_rotation_pref)
 }
 
@@ -202,7 +202,7 @@ pub fn u32b_get_display_auto_rotation_prefs_by_pid(
     pid: u32,
     orientation: u64,
     rotate_screen: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if orientation == 0u64 || rotate_screen == 0u64 || pid == 0u32 {
         return fail_bool(ERR_INVALID_PARAMETER)
     }
@@ -223,7 +223,7 @@ priv fn check_reason_owner(hwnd: u64) -> Result<u64, u32> needs { port_guest_mem
     .Ok(hwnd)
 }
 
-pub fn u32b_shutdown_block_reason_create(mut s: User32BState, hwnd: u64, reason: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_shutdown_block_reason_create(mut s: User32BState, hwnd: u64, reason: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     let .Ok(id) = check_reason_owner(hwnd) else {
         return fail_bool(if User32BHost.window_exists(hwnd) { ERR_ACCESS_DENIED } else { ERR_INVALID_WINDOW_HANDLE })
     }
@@ -242,7 +242,7 @@ pub fn u32b_shutdown_block_reason_destroy(mut s: User32BState, hwnd: u64) -> i32
     WIN32_TRUE
 }
 
-pub fn u32b_shutdown_block_reason_query(s: User32BState, hwnd: u64, text: u64, size: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_shutdown_block_reason_query(s: User32BState, hwnd: u64, text: u64, size: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     let .Ok(id) = check_reason_owner(hwnd) else {
         return fail_bool(if User32BHost.window_exists(hwnd) { ERR_ACCESS_DENIED } else { ERR_INVALID_WINDOW_HANDLE })
     }
@@ -274,7 +274,7 @@ pub fn u32b_shutdown_block_reason_query(s: User32BState, hwnd: u64, text: u64, s
 // Desktop wallpaper (`misc/wallpaper.rs`)
 // ---------------------------------------------------------------------------
 
-pub fn wallpaper_set(mut s: User32BState, name: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn wallpaper_set(mut s: User32BState, name: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     let path: Vec<u16> = if name == 0u64 {
         clone_u16_vec(s.wallpaper_path.view_of())
     } else if wide {
@@ -318,7 +318,7 @@ pub fn wallpaper_set(mut s: User32BState, name: u64, wide: bool) -> i32 needs { 
     WIN32_TRUE
 }
 
-pub fn wallpaper_get(s: User32BState, count: u32, output: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn wallpaper_get(s: User32BState, count: u32, output: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if count == 0u32 || output == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
     let units = clone_u16_vec(s.wallpaper_path.view_of())
     units.push(0u16)
@@ -336,7 +336,7 @@ pub fn wallpaper_get(s: User32BState, count: u32, output: u64, wide: bool) -> i3
     bool_i32(wr_bytes(output, bytes.view_of()))
 }
 
-pub fn u32b_set_desk_wallpaper(mut s: User32BState, name: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_set_desk_wallpaper(mut s: User32BState, name: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     spi_impl(mut s, SPI_SETDESKWALLPAPER, 260u32, name, false, 1u32, .None)
 }
 
@@ -365,7 +365,7 @@ pub fn wallpaper_paint(s: User32BState, hdc: u64, client: Rect) -> i32 needs { U
 priv const WINHELP_HEADER: u64 = 16u64
 priv const WINHELP_MAX_PACKET: u64 = 65535u64
 
-priv fn winhelp_capture_text(ptr: u64, wide: bool) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, User32BHost } {
+priv fn winhelp_capture_text(ptr: u64, wide: bool) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return .Ok([]) }
     let bytes = if wide {
         let .Some(u) = guest_wide_units(ptr, WINHELP_MAX_PACKET) else { return .Err(ERR_NOACCESS) }
@@ -379,7 +379,7 @@ priv fn winhelp_capture_text(ptr: u64, wide: bool) -> Result<Vec<u8>, u32> needs
     .Ok(move bytes)
 }
 
-priv fn winhelp_build_packet(file: u64, command: u32, data: u64, wide: bool) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, User32BHost } {
+priv fn winhelp_build_packet(file: u64, command: u32, data: u64, wide: bool) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     let extra: Vec<u8> = match command {
         1u32 | 2u32 | 3u32 | 4u32 | 5u32 | 8u32 | 9u32 | 11u32 | 13u32 => []
         0x101u32 | 0x102u32 | 0x105u32 => winhelp_capture_text(data, wide)?
@@ -450,7 +450,7 @@ priv fn winhelp_build_packet(file: u64, command: u32, data: u64, wide: bool) -> 
     .Ok(move out)
 }
 
-priv fn winhelp_impl(hwnd: u64, file: u64, command: u32, data: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+priv fn winhelp_impl(hwnd: u64, file: u64, command: u32, data: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     let viewer = User32BHost.window_find_by_class("MS_WINHELP")
     let .Some(target) = User32BHost.window_snapshot(viewer) else {
         if command == 2u32 { return WIN32_TRUE } // HELP_QUIT
@@ -469,11 +469,11 @@ priv fn winhelp_impl(hwnd: u64, file: u64, command: u32, data: u64, wide: bool) 
     }
 }
 
-pub fn u32b_win_help_a(hwnd: u64, file: u64, command: u32, data: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_win_help_a(hwnd: u64, file: u64, command: u32, data: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     winhelp_impl(hwnd, file, command, data, false)
 }
 
-pub fn u32b_win_help_w(hwnd: u64, file: u64, command: u32, data: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_win_help_w(hwnd: u64, file: u64, command: u32, data: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     winhelp_impl(hwnd, file, command, data, true)
 }
 

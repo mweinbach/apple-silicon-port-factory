@@ -81,7 +81,7 @@ pub fn u32_unregister_pointer_input_target(hwnd: u64, ptr_type: u32) -> i32 need
 // Palm rejection delay zones (`#2640`, `#2641`, `#2645`)
 // ---------------------------------------------------------------------------
 
-priv fn com_vtable_method(obj: u64, slot: u64) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+priv fn com_vtable_method(obj: u64, slot: u64) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     if obj <= 0xFFFFu64 || !guest_valid(obj, 8u64, false) { return .Err(E_POINTER) }
     let .Some(vt) = rd_u64(obj) else { return .Err(E_POINTER) }
     let .Some(off) = checked_mul64(slot, 8u64) else { return .Err(E_POINTER) }
@@ -93,7 +93,7 @@ priv fn com_vtable_method(obj: u64, slot: u64) -> Result<u64, u32> needs { port_
     .Ok(fn_va)
 }
 
-priv fn write_iid_ivisual(va: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn write_iid_ivisual(va: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     // {117e202d-a859-4c89-873b-c2aa566788e3}
     let _ = wr_u32(va, 0x117E_202Du32)
     let _ = wr_u16(va + 4u64, 0xA859u16)
@@ -102,7 +102,7 @@ priv fn write_iid_ivisual(va: u64) needs { port_guest_mem.GuestMemSys } {
     for i in 0u64..8u64 { let _ = wr_u8(va + 8u64 + i, b[i]) }
 }
 
-priv fn write_iid_ivisual_internal(va: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn write_iid_ivisual_internal(va: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     // {92179cc0-ae1f-48bc-a354-8f7a8800f2fb}
     let _ = wr_u32(va, 0x9217_9CC0u32)
     let _ = wr_u16(va + 4u64, 0xAE1Fu16)
@@ -111,14 +111,14 @@ priv fn write_iid_ivisual_internal(va: u64) needs { port_guest_mem.GuestMemSys }
     for i in 0u64..8u64 { let _ = wr_u8(va + 8u64 + i, b[i]) }
 }
 
-priv fn com_release(obj: u64) needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+priv fn com_release(obj: u64) needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     if obj == 0u64 { return }
     if com_vtable_method(obj, SLOT_IUNKNOWN_RELEASE) is .Ok(fn_va) {
         let _ = User32CoreHost.call_guest8(fn_va, obj, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
     }
 }
 
-priv fn com_qi(obj: u64, iid_va: u64, out_slot_va: u64) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+priv fn com_qi(obj: u64, iid_va: u64, out_slot_va: u64) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     let fn_va = com_vtable_method(obj, SLOT_IUNKNOWN_QI)?
     let _ = wr_u64(out_slot_va, 0u64)
     let .Some(hr_raw) = User32CoreHost.call_guest8(fn_va, obj, iid_va, out_slot_va, 0u64, 0u64, 0u64, 0u64, 0u64) else {
@@ -132,7 +132,7 @@ priv fn com_qi(obj: u64, iid_va: u64, out_slot_va: u64) -> Result<u64, u32> need
     .Ok(out)
 }
 
-priv fn add_input_sink_to_visual(vi: u64, scratch: u64) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+priv fn add_input_sink_to_visual(vi: u64, scratch: u64) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     let sink_slot = scratch + 48u64
     let created_slot = scratch + 56u64
     let params_va = scratch + 64u64
@@ -146,7 +146,7 @@ priv fn add_input_sink_to_visual(vi: u64, scratch: u64) -> Result<u64, u32> need
     let sink = rd_u64(sink_slot) ?? 0u64
     if sink != 0u64 { return .Ok(sink) }
 
-    let _ = (try port_guest_mem.zero(params_va, COMPOSITION_INPUT_SINK_V1_SIZE.to_u64())).is_ok()
+    let _ = wr_bytes(params_va, zero_bytes(COMPOSITION_INPUT_SINK_V1_SIZE.to_u64()).view_of())
     let _ = wr_u32(params_va, COMPOSITION_INPUT_SINK_V1_SIZE)
     let _ = wr_u64(created_slot, 0u64)
     let st = User32CoreHost.nt_create_composition_input_sink(params_va, created_slot)
@@ -176,7 +176,7 @@ priv fn add_input_sink_to_visual(vi: u64, scratch: u64) -> Result<u64, u32> need
     .Ok(rd_u64(sink_slot) ?? 0u64)
 }
 
-priv fn palm_zone_create_inner(vi: u64, rect_va: u64, vp_vi: u64, vp_rect_va: u64, fg_only: i32, out_id_va: u64, scratch: u64) -> u32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+priv fn palm_zone_create_inner(vi: u64, rect_va: u64, vp_vi: u64, vp_rect_va: u64, fg_only: i32, out_id_va: u64, scratch: u64) -> u32 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     if out_id_va != 0u64 && (!guest_valid(out_id_va, 4u64, true) || !wr_u32(out_id_va, 0u32)) {
         return E_POINTER
     }
@@ -207,7 +207,7 @@ pub fn u32_ord_2640_create_palm_rejection_delay_zone(
     rect_va: u64,
     fg_only: i32,
     out_id_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     if out_id_va != 0u64 && (!guest_valid(out_id_va, 4u64, true) || !wr_u32(out_id_va, 0u32)) {
         return E_POINTER
     }
@@ -243,7 +243,7 @@ pub fn u32_ord_2641_create_palm_rejection_delay_zone_clip(
     vp_rect_va: u64,
     fg_only: i32,
     out_id_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     if out_id_va != 0u64 && (!guest_valid(out_id_va, 4u64, true) || !wr_u32(out_id_va, 0u32)) {
         return E_POINTER
     }

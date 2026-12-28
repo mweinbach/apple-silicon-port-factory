@@ -102,7 +102,7 @@ pub fn nc_insets_for_scale_menu(style: u32, exstyle: u32, menu: bool, raw_scale:
     (border, top, border, border)
 }
 
-priv fn adjust_rect_impl(rect_va: u64, style: u32, menu: i32, exstyle: u32, scale: f64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+priv fn adjust_rect_impl(rect_va: u64, style: u32, menu: i32, exstyle: u32, scale: f64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     if rect_va == 0u64 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return WIN32_FALSE
@@ -125,11 +125,11 @@ priv fn adjust_rect_impl(rect_va: u64, style: u32, menu: i32, exstyle: u32, scal
     WIN32_TRUE
 }
 
-pub fn u32_adjust_window_rect(rect_va: u64, style: u32, menu: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+pub fn u32_adjust_window_rect(rect_va: u64, style: u32, menu: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     adjust_rect_impl(rect_va, style, menu, 0u32, User32CoreHost.display_scale())
 }
 
-pub fn u32_adjust_window_rect_ex_for_dpi(rect_va: u64, style: u32, menu: i32, exstyle: u32, dpi_arg: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+pub fn u32_adjust_window_rect_ex_for_dpi(rect_va: u64, style: u32, menu: i32, exstyle: u32, dpi_arg: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     if dpi_arg == 0u32 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return WIN32_FALSE
@@ -217,7 +217,7 @@ priv fn mapping_origin(hwnd: u64) -> Option<(U32Point, bool)> needs { port_guest
     .Some((U32Point { x, y: w.client.top }, mirror))
 }
 
-pub fn map_points_impl(from: u64, to: u64, pts_va: u64, count: u32) -> Option<i32> needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+pub fn map_points_impl(from: u64, to: u64, pts_va: u64, count: u32) -> Option<i32> needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     if count > 0u32 && pts_va == 0u64 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return .None
@@ -250,13 +250,13 @@ pub fn map_points_impl(from: u64, to: u64, pts_va: u64, count: u32) -> Option<i3
     .Some(make_long_u32(dx, dy).cast_signed())
 }
 
-pub fn u32_map_window_points(from: u64, to: u64, pts_va: u64, count: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+pub fn u32_map_window_points(from: u64, to: u64, pts_va: u64, count: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     let .Some(off) = map_points_impl(from, to, pts_va, count) else { return 0i32 }
     set_last_error(ERROR_SUCCESS)
     off
 }
 
-pub fn u32_get_window_info(hwnd: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+pub fn u32_get_window_info(hwnd: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     let .Some(w) = require_window(hwnd) else { return WIN32_FALSE }
     if out_va == 0u64 {
         set_last_error(ERROR_INVALID_PARAMETER)
@@ -299,7 +299,7 @@ pub fn u32_set_window_display_affinity(hwnd: u64, affinity: u32) -> i32 needs { 
     WIN32_TRUE
 }
 
-pub fn u32_get_window_display_affinity(hwnd: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+pub fn u32_get_window_display_affinity(hwnd: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     if require_window(hwnd).is_none() || out_va == 0u64 || !guest_buffer_err(out_va, 4u64, 1u64, true) {
         if out_va == 0u64 && User32CoreHost.window_exists(hwnd) {
             set_last_error(ERROR_NOACCESS)
@@ -404,7 +404,7 @@ priv enum FindClassKey {
     Name(Vec<u16>)
 }
 
-priv fn read_find_class(ptr: u64, ansi: bool) -> Option<FindClassKey> needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+priv fn read_find_class(ptr: u64, ansi: bool) -> Option<FindClassKey> needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return .None }
     if ptr <= 0xFFFFu64 { return .Some(.Atom(ptr.to_u16())) }
     let .Some(s) = guest_read_text(ptr, ansi, if ansi { 1024u64 } else { 256u64 }) else {
@@ -414,7 +414,7 @@ priv fn read_find_class(ptr: u64, ansi: bool) -> Option<FindClassKey> needs { po
     .Some(.Name(str_to_u16_units(s)))
 }
 
-priv fn read_find_title(ptr: u64, ansi: bool) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+priv fn read_find_title(ptr: u64, ansi: bool) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     if ansi {
         let .Some(s) = guest_read_text(ptr, true, MAX_WINDOW_TEXT_UNITS) else {
             set_last_error(ERROR_NOACCESS)
@@ -429,7 +429,7 @@ priv fn read_find_title(ptr: u64, ansi: bool) -> Option<Vec<u16>> needs { port_g
     .Some(move u)
 }
 
-priv fn find_window_ex_impl(parent: u64, child_after: u64, class_va: u64, title_va: u64, ansi: bool) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+priv fn find_window_ex_impl(parent: u64, child_after: u64, class_va: u64, title_va: u64, ansi: bool) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     let class_key: Option<FindClassKey> = .None
     if class_va != 0u64 {
         let .Some(k) = read_find_class(class_va, ansi) else { return 0u64 }
@@ -494,15 +494,15 @@ priv fn find_window_ex_impl(parent: u64, child_after: u64, class_va: u64, title_
     0u64
 }
 
-pub fn u32_find_window_w(class_va: u64, title_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+pub fn u32_find_window_w(class_va: u64, title_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     find_window_ex_impl(User32CoreHost.desktop_hwnd(), 0u64, class_va, title_va, false)
 }
 
-pub fn u32_find_window_a(class_va: u64, title_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+pub fn u32_find_window_a(class_va: u64, title_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     find_window_ex_impl(User32CoreHost.desktop_hwnd(), 0u64, class_va, title_va, true)
 }
 
-pub fn u32_find_window_ex_w(parent: u64, child_after: u64, class_va: u64, title_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+pub fn u32_find_window_ex_w(parent: u64, child_after: u64, class_va: u64, title_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     if !desktop_handle_allowed(parent) { return 0u64 }
     find_window_ex_impl(parent, child_after, class_va, title_va, false)
 }
@@ -626,17 +626,17 @@ pub fn u32_set_class_long_w(hwnd: u64, idx: i32, v: u32) -> u32 needs { port_gue
 pub fn u32_set_class_long_a(hwnd: u64, idx: i32, v: u32) -> u32 needs { port_guest_mem.GuestMemSys, User32CoreHost } { low_u32(replace_class_value_impl(hwnd, idx, 4u32, v.to_u64())) }
 pub fn u32_set_class_word(hwnd: u64, idx: i32, v: u16) -> u16 needs { port_guest_mem.GuestMemSys, User32CoreHost } { low_u16(replace_class_value_impl(hwnd, idx, 2u32, v.to_u64())) }
 
-priv fn class_name_impl(hwnd: u64, out_va: u64, count: i32, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+priv fn class_name_impl(hwnd: u64, out_va: u64, count: i32, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || count <= 0i32 { return 0i32 }
     let .Some(w) = require_window(hwnd) else { return 0i32 }
     let (n, _) = guest_write_name(w.class_name, out_va, count.cast_unsigned().to_u64(), wide)
     low_u32(n).cast_signed()
 }
 
-pub fn u32_get_class_name_w(hwnd: u64, out_va: u64, count: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } { class_name_impl(hwnd, out_va, count, true) }
-pub fn u32_get_class_name_a(hwnd: u64, out_va: u64, count: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } { class_name_impl(hwnd, out_va, count, false) }
+pub fn u32_get_class_name_w(hwnd: u64, out_va: u64, count: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } { class_name_impl(hwnd, out_va, count, true) }
+pub fn u32_get_class_name_a(hwnd: u64, out_va: u64, count: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } { class_name_impl(hwnd, out_va, count, false) }
 
-priv fn real_class_name_impl(hwnd: u64, out_va: u64, count: u32, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+priv fn real_class_name_impl(hwnd: u64, out_va: u64, count: u32, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || count == 0u32 { return 0u32 }
     let .Some(w) = require_window(hwnd) else { return 0u32 }
     let name = if !w.builtin_class_name.is_empty() { w.builtin_class_name } else { w.class_name }
@@ -644,10 +644,10 @@ priv fn real_class_name_impl(hwnd: u64, out_va: u64, count: u32, wide: bool) -> 
     low_u32(n)
 }
 
-pub fn u32_real_get_window_class_w(hwnd: u64, out_va: u64, count: u32) -> u32 needs { port_guest_mem.GuestMemSys, User32CoreHost } { real_class_name_impl(hwnd, out_va, count, true) }
-pub fn u32_real_get_window_class_a(hwnd: u64, out_va: u64, count: u32) -> u32 needs { port_guest_mem.GuestMemSys, User32CoreHost } { real_class_name_impl(hwnd, out_va, count, false) }
+pub fn u32_real_get_window_class_w(hwnd: u64, out_va: u64, count: u32) -> u32 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } { real_class_name_impl(hwnd, out_va, count, true) }
+pub fn u32_real_get_window_class_a(hwnd: u64, out_va: u64, count: u32) -> u32 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } { real_class_name_impl(hwnd, out_va, count, false) }
 
-priv fn window_module_file_name_impl(hwnd: u64, out_va: u64, cap: u32, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+priv fn window_module_file_name_impl(hwnd: u64, out_va: u64, cap: u32, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } {
     let .Some(w) = require_window(hwnd) else { return 0u32 }
     if out_va == 0u64 || cap == 0u32 {
         set_last_error(ERROR_INVALID_PARAMETER)
@@ -666,8 +666,8 @@ priv fn window_module_file_name_impl(hwnd: u64, out_va: u64, cap: u32, wide: boo
     }
 }
 
-pub fn u32_get_window_module_file_name_w(hwnd: u64, out_va: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys, User32CoreHost } { window_module_file_name_impl(hwnd, out_va, cap, true) }
-pub fn u32_get_window_module_file_name_a(hwnd: u64, out_va: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys, User32CoreHost } { window_module_file_name_impl(hwnd, out_va, cap, false) }
+pub fn u32_get_window_module_file_name_w(hwnd: u64, out_va: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } { window_module_file_name_impl(hwnd, out_va, cap, true) }
+pub fn u32_get_window_module_file_name_a(hwnd: u64, out_va: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys, User32CoreHost, win32_rt_base.GuestIo } { window_module_file_name_impl(hwnd, out_va, cap, false) }
 
 pub fn u32_get_window_text_length_w(mut state: User32CoreState, hwnd: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
     let .Some(w) = require_window(hwnd) else { return 0i32 }

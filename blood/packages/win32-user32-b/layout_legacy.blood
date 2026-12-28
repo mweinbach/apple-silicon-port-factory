@@ -72,13 +72,13 @@ pub fn process_layout(mut s: User32BState) -> u32 needs { port_guest_mem.GuestMe
     s.process_layout
 }
 
-pub fn nt_get_process_default_layout(s: User32BState, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn nt_get_process_default_layout(s: User32BState, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if !guest_valid(out, 4u64, true) { return fail_bool(ERR_NOACCESS) }
     let _ = wr_u32(out, s.process_layout)
     WIN32_TRUE
 }
 
-pub fn u32b_get_process_default_layout(mut s: User32BState, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_get_process_default_layout(mut s: User32BState, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if !guest_valid(out, 4u64, true) { return fail_bool(ERR_NOACCESS) }
     let val = process_layout(mut s)
     let _ = wr_u32(out, val)
@@ -184,7 +184,7 @@ pub fn u32b_user_realize_palette(hdc: u64) -> u32 needs { User32BHost } {
 // Rectangles, window/device/input/enum helpers, `DrawFrameControl`
 // ---------------------------------------------------------------------------
 
-pub fn u32b_subtract_rect(dst: u64, src: u64, cut: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn u32b_subtract_rect(dst: u64, src: u64, cut: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if dst == 0u64 { return WIN32_FALSE }
     let empty = Rect {}
     let .Some(s_rect) = rd_rect(src) else {
@@ -225,7 +225,7 @@ pub fn u32b_window_from_dc(hdc: u64) -> u64 needs { User32BHost } {
     User32BHost.window_from_dc(hdc)
 }
 
-pub fn u32b_register_window_message_a(lp_string: u64) -> u32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_register_window_message_a(lp_string: u64) -> u32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if lp_string == 0u64 {
         set_last_error(ERR_INVALID_PARAMETER)
         return 0u32
@@ -319,7 +319,7 @@ pub fn u32b_enum_desktop_windows(s: User32BState, desktop: u64, callback: u64, p
     User32BHost.window_enum_windows(callback, param)
 }
 
-pub fn u32b_draw_frame_control(hdc: u64, lprc: u64, u_type: u32, u_state: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+pub fn u32b_draw_frame_control(hdc: u64, lprc: u64, u_type: u32, u_state: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost, win32_rt_base.GuestIo } {
     if hdc == 0u64 || lprc == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
     let .Some(rc0) = rd_rect(lprc) else { return fail_bool(ERR_INVALID_PARAMETER) }
     let rc = rc0

@@ -151,7 +151,7 @@ pub fn api_get_keyboard_layout_list(
     state: User32DState,
     count: i32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     if count < 0i32 {
         set_last_error(ERR_INVALID_PARAMETER)
         return 0i32
@@ -176,7 +176,7 @@ pub fn api_get_keyboard_layout_name(
     state: User32DState,
     out_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     let need = if wide { 18u64 } else { 9u64 }
     if !guest_valid(out_va, need, true) {
         return fail_bool(ERR_INVALID_PARAMETER)
@@ -273,7 +273,7 @@ pub fn api_load_keyboard_layout(
     name_va: u64,
     ansi: bool,
     flags: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     let .Some(raw_val) = rd_guest_text(name_va, ansi, 9u64) else {
         set_last_error(ERR_INVALID_PARAMETER)
         return 0u64
@@ -319,7 +319,7 @@ pub fn api_load_keyboard_layout_ex(
     previous: u64,
     name_va: u64,
     flags: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     if previous == 0u64 {
         set_last_error(ERR_INVALID_PARAMETER)
         return 0u64
@@ -356,7 +356,7 @@ pub fn api_unload_keyboard_layout(
 // Keyboard translation & key names (`input.rs`)
 // ---------------------------------------------------------------------------
 
-priv fn wr_utf16_result(chars: [u16], buf_va: u64, cap: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn wr_utf16_result(chars: [u16], buf_va: u64, cap: i32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if cap < 1i32 || buf_va == 0u64 || chars.is_empty() { return 0i32 }
     let cap_u = cap.to_u64()
     let n = if chars.len() < cap_u { chars.len() } else { cap_u }
@@ -395,7 +395,7 @@ pub fn api_to_unicode_ex(
     cap: i32,
     flags: u32,
     _hkl: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     if (scan & 0x8000u32) != 0u32 { return 0i32 }
     if forced_numpad_char(state.force_numpad, vk, scan) is .Some(ch) {
         return wr_utf16_result([ch], buf_va, cap)
@@ -446,7 +446,7 @@ pub fn api_to_ascii_ex(
     out_va: u64,
     flags: u32,
     hkl: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 {
         set_last_error(ERR_INVALID_PARAMETER)
         return 0i32
@@ -556,7 +556,7 @@ pub fn api_get_key_name_text_w(
     lparam: i32,
     buf_va: u64,
     cap: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     if buf_va == 0u64 || cap <= 0i32 { return 0i32 }
     let lp = lparam.cast_unsigned()
     let scan = (lp >> 16u32) & 0xFFu32
@@ -593,7 +593,7 @@ pub fn api_get_key_name_text_a(
     lparam: i32,
     buf_va: u64,
     cap: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     if buf_va == 0u64 || cap <= 0i32 { return 0i32 }
     let lp = lparam.cast_unsigned()
     let scan = (lp >> 16u32) & 0xFFu32
@@ -716,7 +716,7 @@ pub fn api_get_raw_input_device_info(
     data_va: u64,
     pcb_size_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     if pcb_size_va == 0u64 {
         set_last_error(ERR_NOACCESS)
         return 0xFFFF_FFFFu32
@@ -839,7 +839,7 @@ pub fn api_get_raw_input_buffer(
     _data_va: u64,
     pcb_size_va: u64,
     _header_size: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     if pcb_size_va != 0u64 && guest_valid(pcb_size_va, 4u64, true) {
         let _ = wr_u32(pcb_size_va, 0u32)
     }
@@ -849,7 +849,7 @@ pub fn api_get_raw_input_buffer(
 pub fn api_get_last_input_info(
     mut state: User32DState,
     plii_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost, win32_rt_base.GuestIo } {
     if plii_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
     if !guest_valid(plii_va, 8u64, true) { return fail_bool(ERR_NOACCESS) }
     let cb = rd_u32(plii_va) ?? 0u32

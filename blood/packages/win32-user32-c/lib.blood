@@ -511,7 +511,8 @@ pub fn Win64Args.try_arg(a: Win64Args, index: u64) -> Option<u64> needs { port_g
             if a.stack_args_va == 0u64 { return .None }
             let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return .None }
             let .Some(addr) = checked_add64(a.stack_args_va, off) else { return .None }
-            rd_u64(addr)
+            if !span_ok(addr, 8u64) { return .None }
+            (try port_guest_mem.rd_u64(addr)).ok()
         }
     }
 }
@@ -562,7 +563,7 @@ pub fn guest_vm_free(mut s: User32CState, va: u64) needs { port_guest_mem.GuestM
 
 /// Write a NUL-terminated UTF-16LE copy of `units` into a tracked scratch guest page.
 /// Caller must free the returned non-zero VA via `guest_vm_free`.
-pub fn alloc_guest_wstr_z(mut s: User32CState, units: [u16]) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn alloc_guest_wstr_z(mut s: User32CState, units: [u16]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(bytes) = checked_mul64(units.len() + 1u64, 2u64) else { return 0u64 }
     let va = guest_vm_alloc_zero(mut s, bytes)
     if va == 0u64 { return 0u64 }
@@ -576,7 +577,7 @@ pub fn alloc_guest_wstr_z(mut s: User32CState, units: [u16]) -> u64 needs { port
 }
 
 /// Write a UTF-16LE NUL-terminated copy of UTF-8 `text` into a tracked scratch guest page.
-pub fn alloc_guest_str_as_wstr_z(mut s: User32CState, text: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn alloc_guest_str_as_wstr_z(mut s: User32CState, text: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = win32_rt_base.utf8_to_utf16le_z(text)
     let va = guest_vm_alloc_zero(mut s, raw.len())
     if va == 0u64 { return 0u64 }
@@ -585,7 +586,7 @@ pub fn alloc_guest_str_as_wstr_z(mut s: User32CState, text: str) -> u64 needs { 
 }
 
 /// Write raw bytes into a tracked scratch guest page.
-pub fn alloc_guest_bytes(mut s: User32CState, data: [u8]) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn alloc_guest_bytes(mut s: User32CState, data: [u8]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let va = guest_vm_alloc_zero(mut s, data.len())
     if va == 0u64 { return 0u64 }
     let _ = wr_bytes(va, data)
@@ -749,7 +750,7 @@ pub fn User32CState.destroy_with_host(mut s: User32CState) needs { port_guest_me
 }
 
 /// Cross-package teardown hook invoked when `hwnd` is destroyed.
-pub fn User32CState.forget_window(mut s: User32CState, hwnd: u64) needs { port_guest_mem.GuestMemSys, User32CHost } {
+pub fn User32CState.forget_window(mut s: User32CState, hwnd: u64) needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     if hwnd == 0u64 || s.destroyed { return }
     let _ = s.animating_hwnds.remove(hwnd)
     let _ = s.gestures.remove(hwnd)

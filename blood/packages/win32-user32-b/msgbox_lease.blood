@@ -30,7 +30,7 @@ priv fn msgbox_label_u(
     instance: u64,
     raw: u64,
     ansi: bool,
-) -> Result<Option<str>, u32> needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease } {
+) -> Result<Option<str>, u32> needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease, win32_rt_base.GuestIo } {
     if raw == 0u64 { return .Ok(.None) }
     if raw <= 0xFFFFu64 {
         if instance == 0u64 && !User32BHost.has_loader() { return .Ok(.None) }
@@ -67,7 +67,7 @@ priv fn msgbox_read_ex_u(
     help_callback: u64,
     ansi: bool,
     allow_help: bool,
-) -> Result<MsgBoxRequest, u32> needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease } {
+) -> Result<MsgBoxRequest, u32> needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease, win32_rt_base.GuestIo } {
     if (style & MB_TYPEMASK) > 6u32 || (style & 0x3000u32) == 0x3000u32 {
         return .Err(ERR_INVALID_FLAGS)
     }
@@ -97,7 +97,7 @@ priv fn msgbox_read_ex_u(
 priv fn msgbox_read_indirect_u(
     raw: u64,
     ansi: bool,
-) -> Result<MsgBoxRequest, u32> needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease } {
+) -> Result<MsgBoxRequest, u32> needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease, win32_rt_base.GuestIo } {
     if !guest_valid(raw, 4u64, false) { return .Err(ERR_INVALID_PARAMETER) }
     let .Some(cb) = rd_u32(raw) else { return .Err(ERR_INVALID_PARAMETER) }
     if cb.to_u64() != MSGBOXPARAMS_SIZE { return .Err(ERR_INVALID_PARAMETER) }
@@ -116,7 +116,7 @@ priv fn msgbox_read_indirect_u(
 priv fn send_help_message_u(
     hwnd: u64,
     help_callback: u64,
-) needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease } {
+) needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease, win32_rt_base.GuestIo } {
     if !User32BHost.window_exists(hwnd) { return }
     let ctx_id = User32BHost.window_get_context_help_id(hwnd).to_u64()
     let pos = User32BHost.get_message_pos()
@@ -154,7 +154,7 @@ priv fn thunk_msgbox_help_proc_unlocked(
     msg: u32,
     wp: u64,
     lp: i64,
-) -> User32BUnlockedResult needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease } {
+) -> User32BUnlockedResult needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease, win32_rt_base.GuestIo } {
     let tid = current_tid()
     let .Some(s) = User32BStateLease.take() else { return .StateUnavailable }
     let .Some(list) = s.help_dialogs.remove(tid) else {

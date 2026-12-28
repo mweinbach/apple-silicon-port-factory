@@ -678,36 +678,7 @@ priv layer WaveUser32EHost(
     // Memory / heap validation (4)
     fn is_accessible(addr: u64, len: u64, write: bool) -> bool { wb_probe(addr, len, write, false) }
     fn read_guest(addr: u64, len: u64) -> Option<Vec<u8>> {
-        if len == 0u64 { return .Some([]) }
-        if addr == 0u64 || len > win32_user32_e.MAX_RESOURCE_BYTES { return .None }
-        if (std.u64.MAX - addr) < len { return .None }
-        let chunk_max: u64 = 16u64 * 1024u64 * 1024u64
-        provide { port_wave_abi.WaveGuestIo } {
-            if len <= chunk_max {
-                let buf = Vec.zeroed_u8(len)
-                if win32_rt_base.GuestIo.read_into(addr, mut buf.view_of_mut()) {
-                    .Some(move buf)
-                } else {
-                    .None
-                }
-            } else {
-                let out: Vec<u8> = Vec.with_capacity(len)
-                let off: u64 = 0u64
-                let ok = true
-                while off < len {
-                    let rem = len - off
-                    let step = if rem > chunk_max { chunk_max } else { rem }
-                    let part = Vec.zeroed_u8(step)
-                    if !win32_rt_base.GuestIo.read_into(addr + off, mut part.view_of_mut()) {
-                        ok = false
-                        break
-                    }
-                    for i in 0u64..step { out.push(part[i]) }
-                    off += step
-                }
-                if ok { .Some(move out) } else { .None }
-            }
-        }
+        wb_read_guest_bytes_max(addr, len, win32_user32_e.MAX_RESOURCE_BYTES)
     }
     fn heap_size(ptr: u64) -> Option<u64> { wb_heap_size(ptr) }
     fn system_dir() -> str { wb_system_dir() ?? win32_user32_e.DEFAULT_SYSTEM_DIR }

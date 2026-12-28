@@ -73,7 +73,7 @@ priv fn layout_input(
     bounds: u64,
     count: u32,
     list: u64,
-) -> Option<(Rect, Vec<u64>)> needs { port_guest_mem.GuestMemSys, User32CHost } {
+) -> Option<(Rect, Vec<u64>)> needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     let .Some((width, height)) = User32CHost.client_size(parent) else {
         set_last_error(ERR_INVALID_WINDOW_HANDLE)
         return .None
@@ -118,7 +118,7 @@ priv fn layout_input(
 }
 
 /// Dispatch `WM_GETMINMAXINFO` using a tracked guest scratch allocation.
-pub fn query_minmax_info(mut s: User32CState, hwnd: u64, initial: MinMaxInfo) -> MinMaxInfo needs { port_guest_mem.GuestMemSys, User32CHost } {
+pub fn query_minmax_info(mut s: User32CState, hwnd: u64, initial: MinMaxInfo) -> MinMaxInfo needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     let va = guest_vm_alloc_zero(mut s, MINMAXINFO_SIZE)
     if va == 0u64 { return initial }
     wr_minmaxinfo(va, initial)
@@ -137,7 +137,7 @@ priv fn layout_place(
     pos: Point,
     width_in: i32,
     height_in: i32,
-) -> bool needs { port_guest_mem.GuestMemSys, User32CHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     let .Some((style, exstyle)) = layout_style(hwnd, parent, desktop, flags) else { return false }
     let swp = SWP_NOZORDER | SWP_NOACTIVATE
     let width = width_in
@@ -160,7 +160,7 @@ pub fn u32_cascade_windows(
     bounds: u64,
     count: u32,
     list: u64,
-) -> u16 needs { port_guest_mem.GuestMemSys, User32CHost } {
+) -> u16 needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     if !User32CHost.desktop_handle_allowed(parent_in) { return 0u16 }
     let desktop = resolve_desktop_hwnd()
     let parent = if parent_in == 0u64 { desktop } else { parent_in }
@@ -187,7 +187,7 @@ pub fn u32_cascade_windows(
     placed
 }
 
-pub fn u32_cascade_child_windows(mut s: User32CState, parent: u64, flags: u32) -> u16 needs { port_guest_mem.GuestMemSys, User32CHost } {
+pub fn u32_cascade_child_windows(mut s: User32CState, parent: u64, flags: u32) -> u16 needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     u32_cascade_windows(mut s, parent, flags, 0u64, 0u32, 0u64)
 }
 
@@ -198,7 +198,7 @@ pub fn u32_tile_windows(
     bounds: u64,
     count: u32,
     list: u64,
-) -> u16 needs { port_guest_mem.GuestMemSys, User32CHost } {
+) -> u16 needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     if !User32CHost.desktop_handle_allowed(parent_in) { return 0u16 }
     let desktop = resolve_desktop_hwnd()
     let parent = if parent_in == 0u64 { desktop } else { parent_in }
@@ -230,7 +230,7 @@ pub fn u32_tile_windows(
     placed
 }
 
-pub fn u32_tile_child_windows(mut s: User32CState, parent: u64, flags: u32) -> u16 needs { port_guest_mem.GuestMemSys, User32CHost } {
+pub fn u32_tile_child_windows(mut s: User32CState, parent: u64, flags: u32) -> u16 needs { port_guest_mem.GuestMemSys, User32CHost, win32_rt_base.GuestIo } {
     u32_tile_windows(mut s, parent, flags, 0u64, 0u32, 0u64)
 }
 
