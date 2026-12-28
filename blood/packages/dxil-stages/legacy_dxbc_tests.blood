@@ -1,0 +1,390 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Unit and live `xcrun -sdk macosx metal -std=metal4.0` tests for the legacy
+/// SM 4/5 DXBC linked VS, GS, HS, and DS emitters in `legacy_dxbc.blood`.
+namespace dxil_stages
+
+priv struct LdxSigRow {
+    name: str
+    idx: u32
+    sys: u32
+    ty: u32
+    reg: u32
+    mask: u8
+    rw: u8
+}
+
+priv fn ldx_push_inst(mut b: Vec<u32>, op_flags: u32, args: [u32]) {
+    let len = (args.len() + 1u64).to_u32()
+    b.push(op_flags | (len << 24u32))
+    for i in 0u64..args.len() {
+        b.push(args[i])
+    }
+}
+
+priv fn ldx_build_shex(version: u32, body: [u32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity((body.len() + 2u64) * 4u64)
+    out.push_u32_le(version)
+    out.push_u32_le(body.len().to_u32() + 2u32)
+    for w in body {
+        out.push_u32_le(w)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn ldx_build_sig(rows: [LdxSigRow]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(rows.len().to_u32())
+    out.push_u32_le(8u32)
+    let names = std.bytes.Bytes.new()
+    for r in rows {
+        let off = 8u64 + 24u64 * rows.len() + names.len()
+        out.push_u32_le(off.to_u32())
+        out.push_u32_le(r.idx)
+        out.push_u32_le(r.sys)
+        out.push_u32_le(r.ty)
+        out.push_u32_le(r.reg)
+        out.push_u32_le(r.mask.to_u32() | (r.rw.to_u32() << 8u32))
+        names.push_str(r.name)
+        names.push_byte(0u8)
+    }
+    out.push_bytes(names.view_of())
+    while (out.len() % 4u64) != 0u64 {
+        out.push_byte(0u8)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn ldx_build_dxbc(
+    profile: u32,
+    inputs: [LdxSigRow],
+    outputs: [LdxSigRow],
+    patch: Option<[LdxSigRow]>,
+    body: [u32],
+) -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let code = ldx_build_shex(profile, body)
+    let isgn = ldx_build_sig(inputs)
+    let osgn = ldx_build_sig(outputs)
+    let b = dxbc_core.ContainerBuilder.new()
+    b.push(dxbc_core.FOURCC_ISGN, isgn)?
+    b.push(dxbc_core.FOURCC_OSGN, osgn)?
+    if patch is .Some(pc) {
+        b.push(dxbc_core.FOURCC_PCSG, ldx_build_sig(pc))?
+    }
+    let part = if (profile & 0xFFu32) < 0x50u32 { dxbc_core.FOURCC_SHDR } else { dxbc_core.FOURCC_SHEX }
+    b.push(part, code)?
+    b.finish()?
+}
+
+priv fn ldx_row(name: str, sys: u32, ty: u32, reg: u32, mask: u8, rw: u8) -> LdxSigRow {
+    LdxSigRow { name: name.clone(), idx: 0u32, sys, ty, reg, mask, rw }
+}
+
+priv fn ldx_decode(bytes: [u8], is_vs: bool) -> native_dxbc.RegisterProgram fails { native_dxbc.DxbcLowerError } {
+    let opts = shader_types.CompileOptions.default()
+    opts.geometry_tessellation_emulation = true
+    if is_vs {
+        opts.stage_in_mode = .SeparateFunction
+    }
+    let req = native_dxbc.CompileRequest.new(bytes, .None, opts)
+    native_dxbc.decode_register_program_with_profile(req, .Strict, false)?
+}
+
+/// SM 5.0 pre-raster VS forwarding `POSITION0` -> `POSITION0` (no `SV_Position`).
+priv fn ldx_vs_no_svpos(with_uav: bool) -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let b: Vec<u32> = []
+    if with_uav {
+        ldx_push_inst(mut b, 156u32 | (1u32 << 11u32), [0x0011_E000u32, 0u32, 0x5555u32])
+    }
+    ldx_push_inst(mut b, 95u32, [0x0010_10F2u32, 0u32])
+    ldx_push_inst(mut b, 101u32, [0x0010_20F2u32, 0u32])
+    if with_uav {
+        ldx_push_inst(mut b, 164u32, [0x0011_E0F2u32, 0u32, 0x0000_4001u32, 0u32, 0x0000_4001u32, 0u32])
+    }
+    ldx_push_inst(mut b, 54u32, [0x0010_20F2u32, 0u32, 0x0010_1E46u32, 0u32])
+    ldx_push_inst(mut b, 62u32, [])
+    ldx_build_dxbc(
+        0x0001_0050u32,
+        [ldx_row("POSITION", 0u32, 3u32, 0u32, 15u8, 15u8)],
+        [ldx_row("POSITION", 0u32, 3u32, 0u32, 15u8, 0u8)],
+        .None,
+        b.view_of(),
+    )?
+}
+
+/// SM 5.0 GS triangle passthrough with configurable `max_out`, `with_uav`, and `routed`.
+priv fn ldx_gs_tri(max_out: u32, with_uav: bool, routed: bool) -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let b: Vec<u32> = []
+    if with_uav {
+        ldx_push_inst(mut b, 156u32 | (1u32 << 11u32), [0x0011_E000u32, 0u32, 0x5555u32])
+    }
+    ldx_push_inst(mut b, 93u32 | (3u32 << 11u32), [])
+    ldx_push_inst(mut b, 92u32 | (5u32 << 11u32), [])
+    ldx_push_inst(mut b, 95u32, [0x0020_10F2u32, 3u32, 0u32])
+    ldx_push_inst(mut b, 103u32, [0x0010_20F2u32, 0u32, 1u32])
+    if routed {
+        ldx_push_inst(mut b, 103u32, [0x0010_2012u32, 1u32, 4u32])
+        ldx_push_inst(mut b, 103u32, [0x0010_2012u32, 2u32, 5u32])
+        ldx_push_inst(mut b, 103u32, [0x0010_2012u32, 3u32, 7u32])
+    }
+    ldx_push_inst(mut b, 94u32, [max_out])
+    if with_uav {
+        ldx_push_inst(mut b, 164u32, [0x0011_E0F2u32, 0u32, 0x0000_4001u32, 0u32, 0x0000_4001u32, 0u32])
+    }
+    for i in 0u32..3u32 {
+        ldx_push_inst(mut b, 54u32, [0x0010_20F2u32, 0u32, 0x0020_1E46u32, i, 0u32])
+        if routed {
+            ldx_push_inst(mut b, 54u32, [0x0010_2012u32, 1u32, 0x0000_4001u32, 0u32])
+            ldx_push_inst(mut b, 54u32, [0x0010_2012u32, 2u32, 0x0000_4001u32, 0u32])
+            ldx_push_inst(mut b, 54u32, [0x0010_2012u32, 3u32, 0x0000_4001u32, i])
+        }
+        ldx_push_inst(mut b, 19u32, [])
+    }
+    ldx_push_inst(mut b, 9u32, [])
+    ldx_push_inst(mut b, 62u32, [])
+    let outs: Vec<LdxSigRow> = [ldx_row("SV_Position", 1u32, 3u32, 0u32, 15u8, 0u8)]
+    if routed {
+        outs.push(ldx_row("SV_RenderTargetArrayIndex", 4u32, 1u32, 1u32, 1u8, 0u8))
+        outs.push(ldx_row("SV_ViewportArrayIndex", 5u32, 1u32, 2u32, 1u8, 0u8))
+        outs.push(ldx_row("SV_PrimitiveID", 7u32, 1u32, 3u32, 1u8, 0u8))
+    }
+    ldx_build_dxbc(
+        0x0002_0050u32,
+        [ldx_row("POSITION", 0u32, 3u32, 0u32, 15u8, 15u8)],
+        outs.view_of(),
+        .None,
+        b.view_of(),
+    )?
+}
+
+/// SM 5.0 point-to-point GS outputting `SV_Position` (or plain `TEXCOORD0` when `!with_pos`).
+priv fn ldx_gs_point(with_pos: bool) -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let b: Vec<u32> = []
+    ldx_push_inst(mut b, 93u32 | (1u32 << 11u32), [])
+    ldx_push_inst(mut b, 92u32 | (1u32 << 11u32), [])
+    ldx_push_inst(mut b, 95u32, [0x0020_10F2u32, 1u32, 0u32])
+    if with_pos {
+        ldx_push_inst(mut b, 103u32, [0x0010_20F2u32, 0u32, 1u32])
+    } else {
+        ldx_push_inst(mut b, 101u32, [0x0010_20F2u32, 0u32])
+    }
+    ldx_push_inst(mut b, 94u32, [1u32])
+    ldx_push_inst(mut b, 54u32, [0x0010_20F2u32, 0u32, 0x0020_1E46u32, 0u32, 0u32])
+    ldx_push_inst(mut b, 19u32, [])
+    ldx_push_inst(mut b, 62u32, [])
+    let out_row = if with_pos {
+        ldx_row("SV_Position", 1u32, 3u32, 0u32, 15u8, 0u8)
+    } else {
+        ldx_row("TEXCOORD", 0u32, 3u32, 0u32, 15u8, 0u8)
+    }
+    ldx_build_dxbc(
+        0x0002_0050u32,
+        [ldx_row("POSITION", 0u32, 3u32, 0u32, 15u8, 15u8)],
+        [out_row],
+        .None,
+        b.view_of(),
+    )?
+}
+
+/// SM 5.0 HS: 4->4 quad, integer, triangle_cw, max factor 4.0, all 6 factors = 2.0.
+priv fn ldx_hs_quad() -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let pcsg: [LdxSigRow; 6] = [
+        LdxSigRow { name: "SV_TessFactor", idx: 0u32, sys: 11u32, ty: 3u32, reg: 0u32, mask: 1u8, rw: 0u8 },
+        LdxSigRow { name: "SV_TessFactor", idx: 1u32, sys: 11u32, ty: 3u32, reg: 1u32, mask: 1u8, rw: 0u8 },
+        LdxSigRow { name: "SV_TessFactor", idx: 2u32, sys: 11u32, ty: 3u32, reg: 2u32, mask: 1u8, rw: 0u8 },
+        LdxSigRow { name: "SV_TessFactor", idx: 3u32, sys: 11u32, ty: 3u32, reg: 3u32, mask: 1u8, rw: 0u8 },
+        LdxSigRow { name: "SV_InsideTessFactor", idx: 0u32, sys: 12u32, ty: 3u32, reg: 4u32, mask: 1u8, rw: 0u8 },
+        LdxSigRow { name: "SV_InsideTessFactor", idx: 1u32, sys: 12u32, ty: 3u32, reg: 5u32, mask: 1u8, rw: 0u8 },
+    ]
+    ldx_build_dxbc(
+        0x0003_0050u32,
+        [ldx_row("POSITION", 0u32, 3u32, 0u32, 15u8, 15u8)],
+        [ldx_row("POSITION", 0u32, 3u32, 0u32, 15u8, 0u8)],
+        .Some(pcsg),
+        [
+            0x0100_0071u32, 0x0100_2093u32, 0x0100_2094u32, 0x0100_1895u32, 0x0100_0896u32, 0x0100_1897u32,
+            0x0200_0098u32, 0x4080_0000u32,
+            0x0100_0073u32, 0x0200_0099u32, 4u32, 0x0200_005Fu32, 0x0001_7001u32,
+            0x0400_0067u32, 0x0010_2012u32, 0u32, 11u32,
+            0x0400_0067u32, 0x0010_2012u32, 1u32, 11u32,
+            0x0400_0067u32, 0x0010_2012u32, 2u32, 11u32,
+            0x0400_0067u32, 0x0010_2012u32, 3u32, 11u32,
+            0x0400_005Bu32, 0x0010_2012u32, 0u32, 4u32,
+            0x0500_0036u32, 0x0090_2012u32, 0x0001_7001u32, 0x0000_4001u32, 0x4000_0000u32,
+            0x0100_003Eu32,
+            0x0100_0074u32, 0x0300_005Fu32, 0x0011_B012u32, 0u32,
+            0x0400_0067u32, 0x0010_2012u32, 4u32, 12u32,
+            0x0400_0067u32, 0x0010_2012u32, 5u32, 12u32,
+            0x0500_0036u32, 0x0010_2012u32, 4u32, 0x0011_B00Au32, 0u32,
+            0x0500_0036u32, 0x0010_2012u32, 5u32, 0x0011_B00Au32, 0u32,
+            0x0100_003Eu32,
+        ],
+    )?
+}
+
+/// SM 5.0 DS: 4-cp quad, outputs `vicp[0][0] + vDomain * (2, -2)`.
+priv fn ldx_ds_quad() -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let b: Vec<u32> = []
+    b.push(0x0100_2093u32)
+    b.push(0x0100_1895u32)
+    ldx_push_inst(mut b, 95u32, [0x0001_C032u32])
+    ldx_push_inst(mut b, 95u32, [0x0021_90F2u32, 4u32, 0u32])
+    ldx_push_inst(mut b, 103u32, [0x0010_20F2u32, 0u32, 1u32])
+    ldx_push_inst(mut b, 50u32, [
+        0x0010_2032u32, 0u32,
+        0x0001_C046u32,
+        0x0000_4002u32, 0x4000_0000u32, 0xC000_0000u32, 0u32, 0u32,
+        0x0021_9E46u32, 0u32, 0u32,
+    ])
+    ldx_push_inst(mut b, 54u32, [0x0010_20C2u32, 0u32, 0x0000_4002u32, 0u32, 0u32, 0u32, 0x3F80_0000u32])
+    ldx_push_inst(mut b, 62u32, [])
+    let pc: [LdxSigRow; 1] = [ldx_row("SV_TessFactor", 11u32, 3u32, 0u32, 1u8, 0u8)]
+    ldx_build_dxbc(
+        0x0004_0050u32,
+        [ldx_row("POSITION", 0u32, 3u32, 0u32, 15u8, 15u8)],
+        [ldx_row("SV_Position", 1u32, 3u32, 0u32, 15u8, 0u8)],
+        .Some(pc),
+        b.view_of(),
+    )?
+}
+
+test "legacy dxbc emitters emit expected abi and reflection for vs gs hs ds" {
+    assert legacy_tess_mesh_entry_name(1u32)? == "pf_tess_points"
+    assert legacy_tess_mesh_entry_name(2u32)? == "pf_tess_lines"
+    assert legacy_tess_mesh_entry_name(3u32)? == "pf_tess_triangles"
+    assert legacy_tess_mesh_entry_name(4u32)? == "pf_tess_triangles"
+    assert (try legacy_tess_mesh_entry_name(0u32)) is .Err(.Invalid(_))
+    assert (try legacy_tess_mesh_entry_name(5u32)) is .Err(.Invalid(_))
+
+    // VS body, GS object, and tessellation vertex wrappers.
+    let vs_bc = ldx_vs_no_svpos(false)?
+    let vs_p = ldx_decode(vs_bc.view_of(), true)?
+    let (vs_body, vs_info) = emit_legacy_vertex_body(vs_p)?
+    assert vs_body.contains("inline PFRegisters pf_run_vertex(")
+    assert vs_body.contains("pf_fetch(ia, 0u,")
+    assert vs_info is .Vertex { vertex_output_size_in_bytes: 512u32, needs_draw_params: true, inputs, .. } && inputs.len() == 1u64
+
+    let (gs_obj, _) = emit_legacy_gs_object_msl(vs_p)?
+    assert gs_obj.starts_with(vs_body)
+    assert gs_obj.contains("host_name(\"pf_geometry_object_v3\")")
+    assert gs_obj.contains("sizeof(PFGeometryPayload) == 3088")
+
+    let (tess_vs, _) = emit_legacy_tess_vertex_msl(vs_p)?
+    assert tess_vs.starts_with(vs_body)
+    assert tess_vs.contains("extern \"C\" [[visible]] PFRegisters pf_tess_vertex_v2(")
+
+    // GS body, standalone GS mesh, routed GS, point GS, and post-tessellation GS.
+    let gs_bc = ldx_gs_tri(3u32, false, false)?
+    let gs_p = ldx_decode(gs_bc.view_of(), false)?
+    let gs_body = emit_legacy_geometry_body(gs_p)?
+    assert gs_body.msl.contains("inline void pf_run_geometry(")
+    assert gs_body.geometry.input_primitive == 3u32
+    assert gs_body.geometry.output_topology == 5u32
+    assert gs_body.geometry.max_output_vertices == 3u32
+    assert gs_body.instances == 1u32
+    assert !gs_body.routed
+
+    let gs_mesh = emit_legacy_gs_mesh_msl(gs_p)?
+    assert gs_mesh.msl.starts_with(gs_body.msl)
+    assert gs_mesh.msl.contains("host_name(\"pf_geometry_mesh\")")
+    assert gs_mesh.info is .Geometry { max_payload_size_in_bytes: 3088u32, instance_count: 1u32, .. }
+
+    let routed_bc = ldx_gs_tri(3u32, false, true)?
+    let routed_p = ldx_decode(routed_bc.view_of(), false)?
+    let routed_mesh = emit_legacy_gs_mesh_msl(routed_p)?
+    assert routed_mesh.routed
+    assert routed_mesh.msl.contains("uint2(pf_draw[6], pf_draw[7])")
+    assert routed_mesh.info is .Geometry { rt_array_index_record_id: 1i32, viewport_array_index_record_id: 2i32, .. }
+
+    let tess_gs = emit_legacy_tess_geometry_msl(routed_p)?
+    assert tess_gs.routed
+    assert tess_gs.msl.contains("void pf_tess_geometry_v3(")
+    assert tess_gs.msl.contains("uint2(pf_draw[14], pf_draw[15])")
+
+    let pt_bc = ldx_gs_point(true)?
+    let pt_mesh = emit_legacy_gs_mesh_msl(ldx_decode(pt_bc.view_of(), false)?)?
+    assert pt_mesh.msl.contains("metal::topology::point")
+    assert pt_mesh.msl.contains("[[point_size]]")
+
+    // HS quad and DS quad.
+    let hs_bc = ldx_hs_quad()?
+    let (hs_msl, hs_info) = emit_legacy_tess_hull_msl(ldx_decode(hs_bc.view_of(), false)?)?
+    assert hs_msl.contains("void pf_tess_object_v2(")
+    assert hs_msl.contains("inline PFPattern pf_factors(")
+    assert hs_info is .Hull {
+        tessellator_domain: 3u32,
+        input_control_point_count: 4u32,
+        output_control_point_count: 4u32,
+        payload_size_per_patch: 16048u32,
+        ..
+    }
+
+    let ds_bc = ldx_ds_quad()?
+    let (ds_msl, ds_info) = emit_legacy_tess_domain_msl(ldx_decode(ds_bc.view_of(), false)?)?
+    assert ds_msl.contains("extern \"C\" [[visible]] PFRegisters pf_tess_domain_v3(")
+    assert ds_msl.contains("void pf_tess_points(")
+    assert ds_msl.contains("void pf_tess_triangles(")
+    assert ds_info is .Domain { tessellator_domain: 3u32, input_control_point_count: 4u32, .. }
+
+    // Determinism check.
+    let (ds_msl_2, _) = emit_legacy_tess_domain_msl(ldx_decode(ds_bc.view_of(), false)?)?
+    assert ds_msl == ds_msl_2
+}
+
+test "legacy dxbc emitters reject unsupported uav vertex limit and missing position" {
+    let vs_uav = ldx_vs_no_svpos(true)?
+    assert (try emit_legacy_vertex_body(ldx_decode(vs_uav.view_of(), true)?)) is .Err(.Unsupported(_))
+
+    let gs_uav = ldx_gs_tri(3u32, true, false)?
+    assert (try emit_legacy_geometry_body(ldx_decode(gs_uav.view_of(), false)?)) is .Err(.Unsupported(_))
+
+    let gs_big = ldx_gs_tri(257u32, false, false)?
+    assert (try emit_legacy_geometry_body(ldx_decode(gs_big.view_of(), false)?)) is .Err(.Unsupported(_))
+
+    let gs_nopos = ldx_gs_point(false)?
+    assert (try emit_legacy_geometry_body(ldx_decode(gs_nopos.view_of(), false)?)) is .Err(.Unsupported(_))
+
+    // Non-tessellation programs rejected by hull/domain emitters, non-GS by geometry emitter.
+    let vs_ok = ldx_decode(ldx_vs_no_svpos(false)?.view_of(), true)?
+    assert (try emit_legacy_geometry_body(vs_ok)) is .Err(.Invalid(_))
+    assert (try emit_legacy_tess_hull_msl(vs_ok)) is .Err(.Invalid(_))
+    assert (try emit_legacy_tess_domain_msl(vs_ok)) is .Err(.Invalid(_))
+}
+
+test "live metal4 compilation succeeds for all legacy dxbc emitters" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let require_metal = std.sys.Env.var_non_empty("DXIL_REQUIRE_METAL") is .Some(v) && v != "0"
+        if !probe_xcrun_metal() {
+            if require_metal {
+                std.r#test.fail_msg("DXIL_REQUIRE_METAL=1 but xcrun -sdk macosx metal is unavailable")
+            }
+            return
+        }
+
+        let compiled: u64 = 0u64
+        let vs_p = ldx_decode(ldx_vs_no_svpos(false)?.view_of(), true)?
+        let (gs_obj, _) = emit_legacy_gs_object_msl(vs_p)?
+        assert_compiles_metal4("legacy_gs_object", gs_obj, mut compiled)
+
+        let (tess_vs, _) = emit_legacy_tess_vertex_msl(vs_p)?
+        assert_compiles_metal4("legacy_tess_vertex", tess_vs, mut compiled)
+
+        let gs_p = ldx_decode(ldx_gs_tri(3u32, false, false)?.view_of(), false)?
+        assert_compiles_metal4("legacy_gs_mesh_tri", emit_legacy_gs_mesh_msl(gs_p)?.msl, mut compiled)
+        assert_compiles_metal4("legacy_tess_gs_tri", emit_legacy_tess_geometry_msl(gs_p)?.msl, mut compiled)
+
+        let routed_p = ldx_decode(ldx_gs_tri(3u32, false, true)?.view_of(), false)?
+        assert_compiles_metal4("legacy_gs_mesh_routed", emit_legacy_gs_mesh_msl(routed_p)?.msl, mut compiled)
+        assert_compiles_metal4("legacy_tess_gs_routed", emit_legacy_tess_geometry_msl(routed_p)?.msl, mut compiled)
+
+        let pt_p = ldx_decode(ldx_gs_point(true)?.view_of(), false)?
+        assert_compiles_metal4("legacy_gs_mesh_point", emit_legacy_gs_mesh_msl(pt_p)?.msl, mut compiled)
+
+        let (hs_msl, _) = emit_legacy_tess_hull_msl(ldx_decode(ldx_hs_quad()?.view_of(), false)?)?
+        assert_compiles_metal4("legacy_tess_hull_quad", hs_msl, mut compiled)
+
+        let (ds_msl, _) = emit_legacy_tess_domain_msl(ldx_decode(ldx_ds_quad()?.view_of(), false)?)?
+        assert_compiles_metal4("legacy_tess_domain_quad", ds_msl, mut compiled)
+
+        assert compiled == 9u64
+    }
+}

@@ -50,6 +50,13 @@ priv fn map_dxbc_err(err: native_dxbc.DxbcLowerError) -> HubError {
     }
 }
 
+priv fn map_dxil_stage_dxbc_err(err: dxil_stages.StageError) -> HubError {
+    match err {
+        .Invalid(msg) => .InvalidInput { message: "invalid DXBC: $msg" }
+        .Unsupported(msg) => .UnsupportedShader { producer: .NativeDxbc, message: "unsupported native DXBC: $msg" }
+    }
+}
+
 priv fn map_dxil_err(err: native_dxil.Error) -> HubError {
     match err {
         .Invalid(_) => .InvalidInput { message: err.to_string() }
@@ -405,6 +412,19 @@ priv fn dxbc_binding_kind(b: native_dxbc.Binding) -> (BindingKind, u64) {
     }
 }
 
+priv fn dxbc_space_suffix(space: u32) -> str {
+    let full: str = ""
+    std.text.push_hex_u64(mut full, space.to_u64(), 16)
+    let raw: [u8] = full
+    let start: u64 = 0
+    while start < 15 && raw[start] == '0' {
+        start += 1
+    }
+    let out: str = ""
+    out.push(full[start..16])
+    out
+}
+
 priv fn dxbc_binding_name(b: native_dxbc.Binding) -> str {
     let prefix = match b.class {
         .Cbv => "cb"
@@ -415,14 +435,54 @@ priv fn dxbc_binding_name(b: native_dxbc.Binding) -> str {
     if b.space == 0u32 {
         return "$prefix${b.register}"
     }
-    let full: str = ""
-    std.text.push_hex_u64(mut full, b.space.to_u64(), 16)
-    let raw: [u8] = full
-    let start: u64 = 0
-    while start < 15 && raw[start] == '0' {
-        start += 1
+    "$prefix${b.register}_s${dxbc_space_suffix(b.space)}"
+}
+
+priv fn dxbc_resource_location(b: native_dxbc.Binding) -> shader_types.ResourceLocation {
+    let (top_level_offset, size_bytes) = match b.location {
+        .Table { offset, .. } | .StaticSampler { offset, .. } | .RootDescriptor { offset } => (offset, 8u64)
+        .Constants { offset, words } => (offset, words.to_u64() * 4u64)
+        .Linear { offset } => (offset, dxbc_core.DESCRIPTOR_TABLE_ENTRY_SIZE)
     }
-    "$prefix${b.register}_s${full[start..16]}"
+    let (resource_type, prefix): (shader_types.ResourceType, str) = match b.class {
+        .Cbv => (.Cbv, "b")
+        .Srv => (.Srv, "t")
+        .Uav => (.Uav, "u")
+        .Sampler => (.Sampler, "s")
+    }
+    let name = if b.space == 0u32 {
+        "$prefix${b.register}"
+    } else {
+        "$prefix${b.register}_s${dxbc_space_suffix(b.space)}"
+    }
+    shader_types.ResourceLocation {
+        resource_type
+        space: b.space
+        slot: b.register
+        top_level_offset
+        size_bytes
+        name
+    }
+}
+
+priv fn dxbc_binding_list(raw_bindings: [native_dxbc.Binding]) -> (Vec<BindingInfo>, u64) {
+    let bindings: Vec<BindingInfo> = Vec.with_capacity(raw_bindings.len())
+    let const_bytes: u64 = 0u64
+    for b in raw_bindings {
+        let (kind, sz) = dxbc_binding_kind(b)
+        const_bytes = std.u64.saturating_add(const_bytes, sz)
+        bindings.push(BindingInfo {
+            kind
+            space: b.space
+            slot: b.register
+            msl_index: .None
+            size_bytes: sz
+            read: b.read
+            write: b.write
+            name: dxbc_binding_name(b)
+        })
+    }
+    (bindings, const_bytes)
 }
 
 priv fn translate_dxbc(
@@ -437,22 +497,7 @@ priv fn translate_dxbc(
     }
     let stage = t.reflection.stage
     let entry_point = t.reflection.function_name.clone()
-    let bindings: Vec<BindingInfo> = Vec.with_capacity(t.bindings.len())
-    let const_bytes: u64 = 0u64
-    for b in t.bindings {
-        let (kind, sz) = dxbc_binding_kind(b)
-        const_bytes = std.u64.saturating_add(const_bytes, sz)
-        bindings.push(BindingInfo {
-            kind
-            space: b.space
-            slot: b.register
-            msl_index: .None
-            size_bytes: sz
-            read: b.read
-            write: b.write
-            name: dxbc_binding_name(b)
-        })
-    }
+    let (bindings, const_bytes) = dxbc_binding_list(t.bindings.view_of())
     let discards = match t.reflection.info.fragment_summary() {
         .Some(fs) => fs.discards
         .None => false
@@ -479,6 +524,174 @@ priv fn translate_dxbc(
         reflection
         warnings: []
         input_hash
+    }
+}
+
+/// Translate a legacy SM 4/5 DXBC `Hull`, `Domain`, `Geometry`, or linked
+/// pre-tessellation/pre-geometry `Vertex` stage with
+/// `geometry_tessellation_emulation = true` via `dxil_stages.emit_legacy_*`.
+///
+/// Leaves default single-stage `translate` unchanged. `Vertex` emits
+/// pre-tessellation `pf_tess_vertex_v2` by default (or `pf_geometry_object_v3`
+/// when `req.compile_options.input_topology` is `Point`/`Line`/`Triangle` or
+/// `metal_function_name` requests it); `Geometry` emits `pf_geometry_mesh` by
+/// default (or `pf_tess_geometry_v3` when `input_topology` is `Patch` or
+/// `metal_function_name` requests it). Always attaches a warning noting that
+/// the output is a linked emulated stage.
+pub fn translate_dxbc_legacy_linked(
+    req: ShaderRequest,
+) -> TranslatedShader fails { HubError } {
+    let (_, producer) = resolve_format_and_producer(req)?
+    if producer != .NativeDxbc {
+        fail .InvalidInput {
+            message: "translate_dxbc_legacy_linked requires a native-dxbc input, got '${producer.as_str()}'"
+        }
+    }
+    check_compiler_policy(req.policy ?? .Native)?
+    let opts = req.compile_options.clone()
+    opts.geometry_tessellation_emulation = true
+    if opts.sample_mask.is_some() {
+        fail .UnsupportedShader {
+            producer: .NativeDxbc
+            message: "unsupported native DXBC: sample mask on linked pre-raster stage"
+        }
+    }
+    let for_tess_gs = opts.input_topology == .Some(.Patch)
+        || opts.metal_function_name == .Some(dxil_stages.TESSELLATION_GEOMETRY_ENTRY)
+    let for_gs_vs = (opts.input_topology is .Some(.Point) | .Some(.Line) | .Some(.Triangle))
+        || opts.metal_function_name == .Some(dxil_stages.GEOMETRY_OBJECT_ENTRY)
+    if req.expected_stage == .Some(.Vertex) && opts.stage_in_mode == .MetalVertexFetch {
+        opts.stage_in_mode = .SeparateFunction
+        if opts.input_topology is .None | .Some(.Undefined) {
+            opts.input_topology = .Some(.Patch)
+        }
+    }
+    let dxbc_req = native_dxbc.CompileRequest.new(req.bytes, req.root_signature, opts)
+    dxbc_req.entry_point = req.entry_point.clone()
+    dxbc_req.expected_stage = req.expected_stage
+    let prog = try { native_dxbc.decode_register_program_with_profile(dxbc_req, req.profile, req.rtz_half_pack)? } catch {
+        e => fail map_dxbc_err(e)
+    }
+    let stage = prog.stage()
+    let (msl, entry_point, info, note): (str, str, shader_types.StageInfo, str) = match stage {
+        .Hull => {
+            let (m, i) = try { dxil_stages.emit_legacy_tess_hull_msl(prog)? } catch {
+                e => fail map_dxil_stage_dxbc_err(e)
+            }
+            (
+                move m,
+                dxil_stages.TESS_OBJECT_ENTRY,
+                move i,
+                "linked emulated legacy DXBC Hull stage (${dxil_stages.TESS_OBJECT_ENTRY}; requires paired pre-tessellation vertex and domain stages at pipeline creation)",
+            )
+        }
+        .Domain => {
+            let (m, i) = try { dxil_stages.emit_legacy_tess_domain_msl(prog)? } catch {
+                e => fail map_dxil_stage_dxbc_err(e)
+            }
+            (
+                move m,
+                dxil_stages.TESS_DOMAIN_ENTRY,
+                move i,
+                "linked emulated legacy DXBC Domain stage (${dxil_stages.TESS_DOMAIN_ENTRY}; requires paired hull stage at pipeline creation)",
+            )
+        }
+        .Geometry => {
+            if for_tess_gs {
+                let em = try { dxil_stages.emit_legacy_tess_geometry_msl(prog)? } catch {
+                    e => fail map_dxil_stage_dxbc_err(e)
+                }
+                (
+                    em.msl,
+                    dxil_stages.TESSELLATION_GEOMETRY_ENTRY,
+                    em.info,
+                    "linked emulated legacy DXBC post-tessellation Geometry stage (${dxil_stages.TESSELLATION_GEOMETRY_ENTRY}; requires static-linked domain stage at pipeline creation)",
+                )
+            } else {
+                let em = try { dxil_stages.emit_legacy_gs_mesh_msl(prog)? } catch {
+                    e => fail map_dxil_stage_dxbc_err(e)
+                }
+                (
+                    em.msl,
+                    dxil_stages.GEOMETRY_MESH_ENTRY,
+                    em.info,
+                    "linked emulated legacy DXBC Geometry stage (${dxil_stages.GEOMETRY_MESH_ENTRY}; requires paired object vertex stage at pipeline creation)",
+                )
+            }
+        }
+        .Vertex => {
+            if for_gs_vs {
+                let (m, i) = try { dxil_stages.emit_legacy_gs_object_msl(prog)? } catch {
+                    e => fail map_dxil_stage_dxbc_err(e)
+                }
+                (
+                    move m,
+                    dxil_stages.GEOMETRY_OBJECT_ENTRY,
+                    move i,
+                    "linked emulated legacy DXBC pre-geometry Vertex stage (${dxil_stages.GEOMETRY_OBJECT_ENTRY}; requires paired geometry mesh stage at pipeline creation)",
+                )
+            } else {
+                let (m, i) = try { dxil_stages.emit_legacy_tess_vertex_msl(prog)? } catch {
+                    e => fail map_dxil_stage_dxbc_err(e)
+                }
+                (
+                    move m,
+                    dxil_stages.TESS_VERTEX_ENTRY,
+                    move i,
+                    "linked emulated legacy DXBC pre-tessellation Vertex stage (${dxil_stages.TESS_VERTEX_ENTRY}; requires static linking into a paired hull stage at pipeline creation)",
+                )
+            }
+        }
+        _ => {
+            fail .UnsupportedShader {
+                producer: .NativeDxbc
+                message: "unsupported native DXBC: ${stage.as_str()} stage is not a linked geometry/tessellation stage"
+            }
+        }
+    }
+    if req.compile_options.metal_function_name is .Some(want) && want != entry_point {
+        fail .UnsupportedShader {
+            producer: .NativeDxbc
+            message: "unsupported native DXBC: linked ${stage.as_str()} entry \"$entry_point\" does not match requested \"$want\""
+        }
+    }
+    let raw_bindings = prog.bindings()
+    let (bindings, const_bytes) = dxbc_binding_list(raw_bindings)
+    let resources: Vec<shader_types.ResourceLocation> = Vec.with_capacity(raw_bindings.len())
+    for b in raw_bindings {
+        resources.push(dxbc_resource_location(b))
+    }
+    let raw = shader_types.ShaderReflection {
+        stage
+        function_name: entry_point.clone()
+        info
+        resources
+        needs_function_constants: false
+        function_constants: []
+        json: if req.profile == .Compat { "{\"compat\":true}" } else { "" }
+    }
+    let reflection = ReflectionSummary {
+        stage
+        entry_point: entry_point.clone()
+        threadgroup_size: raw.threadgroup_size()
+        bindings
+        input_count: prog.inputs().len()
+        output_count: prog.outputs().len()
+        constant_bytes: const_bytes
+        push_constant_bytes: 0u32
+        discards: false
+        uses_derivatives: false
+        raw
+    }
+    TranslatedShader {
+        msl
+        entry_point
+        stage
+        format: .DxbcSm45
+        producer: .NativeDxbc
+        reflection
+        warnings: [note]
+        input_hash: shader_types.hash128(req.bytes)
     }
 }
 

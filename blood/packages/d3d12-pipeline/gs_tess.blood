@@ -259,209 +259,14 @@ priv fn mix_gs_tess_cache_key(
 }
 
 // ---------------------------------------------------------------------------
-// Legacy SM 4/5 DXBC VS and GS linked register-body MSL emission
+// Legacy SM 4/5 DXBC VS and GS linked register-body MSL emission (delegated)
 // ---------------------------------------------------------------------------
 
-@derive(Copy, Eq)
-priv enum GsSemantic {
-    Varying
-    Position
-    PrimitiveId
-    Layer
-    Viewport
-}
-
-priv struct GsField {
-    id: u32
-    name: str
-    index: u32
-    semantic: GsSemantic
-    scalar: native_dxbc.Scalar
-    width: u32
-    register: u32
-    mask: u8
-}
-
-priv fn gs_classify_field(
-    f: native_dxbc.SignatureElement,
-    id: u32,
-    geometry_output: bool,
-) -> GsField fails { PipelineError } {
-    if f.register >= 32u32 || !gs_is_contiguous_lanes(f.mask) {
-        fail .Unsupported { message: "unsupported linked register for ${f.semantic_name}${f.semantic_index}" }
+priv fn err_from_dxil_stage(e: dxil_stages.StageError) -> PipelineError {
+    match e {
+        .Unsupported(msg) => .Unsupported { message: msg.clone() }
+        .Invalid(msg) => .ShaderLower { message: msg.clone() }
     }
-    let width = std.u8.popcount(f.mask).to_u32()
-    let sem: GsSemantic = if f.system_value == 0u32 && !gs_is_sv_prefix(f.semantic_name) {
-        .Varying
-    } else if f.system_value == 1u32
-        && std.text.eq_ignore_ascii_case(f.semantic_name, "SV_POSITION")
-        && f.semantic_index == 0u32
-        && f.scalar == .Float
-        && width == 4u32
-    {
-        .Position
-    } else if geometry_output
-        && f.system_value == 7u32
-        && std.text.eq_ignore_ascii_case(f.semantic_name, "SV_PRIMITIVEID")
-        && f.semantic_index == 0u32
-        && f.scalar == .Uint
-        && width == 1u32
-    {
-        .PrimitiveId
-    } else if geometry_output
-        && f.system_value == 4u32
-        && std.text.eq_ignore_ascii_case(f.semantic_name, "SV_RENDERTARGETARRAYINDEX")
-        && f.semantic_index == 0u32
-        && f.scalar == .Uint
-        && width == 1u32
-    {
-        .Layer
-    } else if geometry_output
-        && f.system_value == 5u32
-        && std.text.eq_ignore_ascii_case(f.semantic_name, "SV_VIEWPORTARRAYINDEX")
-        && f.semantic_index == 0u32
-        && f.scalar == .Uint
-        && width == 1u32
-    {
-        .Viewport
-    } else {
-        fail .Unsupported { message: "unsupported linked semantic ${f.semantic_name}${f.semantic_index}" }
-    }
-    GsField {
-        id
-        name: f.semantic_name.clone()
-        index: f.semantic_index
-        semantic: sem
-        scalar: f.scalar
-        width
-        register: f.register
-        mask: f.mask
-    }
-}
-
-priv fn gs_check_no_uav(bindings: [native_dxbc.Binding]) fails { PipelineError } {
-    for i in 0u64..bindings.len() {
-        if bindings[i].class == .Uav {
-            fail .Unsupported { message: "UAV in a linked pre-raster geometry/vertex stage is not supported" }
-        }
-    }
-}
-
-priv fn gs_check_state(g: native_dxbc.GeometryInfo, instances: u32) fails { PipelineError } {
-    let ok_in = g.input_primitive is 1u32 | 2u32 | 3u32 | 6u32 | 7u32
-    if !ok_in {
-        fail .Unsupported { message: "unsupported geometry input primitive ${g.input_primitive}" }
-    }
-    if !(g.output_topology is 1u32 | 3u32 | 5u32) {
-        fail .Unsupported { message: "unsupported geometry output topology ${g.output_topology}" }
-    }
-    if instances < 1u32 || instances > 32u32 || g.max_output_vertices == 0u32 || g.max_output_vertices > 1024u32 {
-        fail .ShaderLower { message: "invalid geometry instance or maximum vertex count" }
-    }
-    if instances * g.max_output_vertices > 1024u32 {
-        fail .ShaderLower { message: "geometry instances exceed 1024 output vertices per input primitive" }
-    }
-    if g.max_output_vertices > 256u32 {
-        fail .Unsupported { message: "geometry output (${g.max_output_vertices}) exceeds the 256 vertex Metal mesh limit" }
-    }
-}
-
-priv fn gs_collect_outputs(
-    outputs: [native_dxbc.SignatureElement],
-    is_gs: bool,
-    mut pack: str,
-) -> Vec<GsField> fails { PipelineError } {
-    let out: Vec<GsField> = Vec.with_capacity(outputs.len())
-    let packed: u32 = 0u32
-    for i in 0u64..outputs.len() {
-        let f = outputs[i]
-        let field = gs_classify_field(f, i.to_u32(), is_gs)?
-        if f.declared_mask != f.mask || (f.read_write_mask & f.mask) != 0u8 {
-            fail .Unsupported { message: "partially declared linked output ${f.semantic_name}${f.semantic_index}" }
-        }
-        let r = f.register
-        if (packed & (1u32 << r)) == 0u32 {
-            pack.push("pf_out.row[$r] = o$r;\n")
-            packed |= 1u32 << r
-        }
-        out.push(move field)
-    }
-    out
-}
-
-/// Emit `pf_run_vertex(root, ia, vertexID, instanceID, baseVertex, firstInstance)` and its `StageInfo`.
-priv fn emit_legacy_vertex_body(
-    p: native_dxbc.RegisterProgram,
-) -> (str, shader_types.StageInfo) fails { PipelineError } {
-    gs_check_no_uav(p.bindings())?
-    let pack: str = ""
-    let _ = gs_collect_outputs(p.outputs(), false, mut pack)?
-    let init: str = ""
-    let ia_attrs: Vec<shader_types.VertexAttribute> = []
-    let occupied: u32 = 0u32
-    let ins = p.inputs()
-    for i in 0u64..ins.len() {
-        let f = ins[i]
-        let r = f.register
-        if r >= 32u32 || (occupied & (1u32 << r)) != 0u32 {
-            fail .Unsupported { message: "packed geometry VS input ${f.semantic_name}${f.semantic_index}" }
-        }
-        occupied |= 1u32 << r
-        let simple_mask = f.mask == 1u8 || f.mask == 3u8 || f.mask == 7u8 || f.mask == 15u8
-        if f.system_value == 0u32 && !gs_is_sv_prefix(f.semantic_name) && simple_mask {
-            ia_attrs.push(shader_types.VertexAttribute {
-                name: "${f.semantic_name}${f.semantic_index}"
-                attribute_index: ia_attrs.len().to_u8()
-            })
-            if f.declared_mask != 0u8 {
-                init.push("v$r = pf_fetch(ia, ${r}u, vertexID + baseVertex, instanceID, firstInstance);\n")
-            }
-        } else if f.system_value == 6u32
-            && std.text.eq_ignore_ascii_case(f.semantic_name, "SV_VERTEXID")
-            && f.semantic_index == 0u32
-            && f.scalar == .Uint
-            && f.mask == 1u8
-        {
-            if f.declared_mask != 0u8 {
-                init.push("v$r.x = vertexID;\n")
-            }
-        } else if f.system_value == 8u32
-            && std.text.eq_ignore_ascii_case(f.semantic_name, "SV_INSTANCEID")
-            && f.semantic_index == 0u32
-            && f.scalar == .Uint
-            && f.mask == 1u8
-        {
-            if f.declared_mask != 0u8 {
-                init.push("v$r.x = instanceID;\n")
-            }
-        } else {
-            fail .Unsupported { message: "unsupported geometry VS input ${f.semantic_name}${f.semantic_index}" }
-        }
-    }
-    let finish = "PFRegisters pf_out = {};\n${pack}return pf_out;"
-    let code = try {
-        p.emit(native_dxbc.EmitHooks { init, on_return: finish })?
-    } catch {
-        e => fail err_from_native_dxbc(e)
-    }
-    let out = std.bytes.Bytes.new()
-    out.push_str("#include <metal_stdlib>\nusing namespace metal;\n")
-    out.push_str(dxil_stages.TESS_REGISTER_MSL)
-    out.push_str(code.prelude)
-    out.push_str(GS_VERTEX_FETCH_MSL)
-    out.push_str("\ninline PFRegisters pf_run_vertex(constant uint* root, constant PFVertexInputs& ia,\n")
-    out.push_str("    uint vertexID, uint instanceID, uint baseVertex, uint firstInstance) {\n")
-    out.push_str("  (void)root; (void)ia; (void)vertexID; (void)instanceID; (void)baseVertex; (void)firstInstance;\n")
-    out.push_str(code.body)
-    out.push_str("}\n")
-    let info: shader_types.StageInfo = .Vertex {
-        instance_id_index: -1i32
-        vertex_id_index: -1i32
-        vertex_output_size_in_bytes: 512u32
-        needs_draw_params: true
-        inputs: move ia_attrs
-    }
-    (gs_bytes_to_str(move out)?, move info)
 }
 
 priv struct EmittedGsBody {
@@ -469,248 +274,40 @@ priv struct EmittedGsBody {
     info: shader_types.StageInfo
     g: native_dxbc.GeometryInfo
     instances: u32
-    routed: bool
 }
 
-priv fn gs_emit_stream_decls(
-    mut out: std.bytes.Bytes,
-    g: native_dxbc.GeometryInfo,
-    instances: u32,
-    fields: [GsField],
-) -> (shader_types.StageInfo, bool) fails { PipelineError } {
-    let (topo_name, width): (str, u32) = match g.output_topology {
-        1u32 => ("point", 1u32)
-        3u32 => ("line", 2u32)
-        5u32 => ("triangle", 3u32)
-        _ => fail .ShaderLower { message: "unverified geometry output topology ${g.output_topology}" }
+priv fn wrap_legacy_gs(move em: dxil_stages.LegacyGsBody) -> EmittedGsBody {
+    EmittedGsBody {
+        msl: em.msl
+        info: em.info
+        g: em.geometry
+        instances: em.instances
     }
-    let max_v = g.max_output_vertices
-    let max_prims = std.num.max(std.u32.saturating_sub(max_v, width - 1u32), 1u32)
-    let total_comps: u32 = 0u32
-    for i in 0u64..fields.len() {
-        total_comps += fields[i].width
-    }
-    if total_comps * max_v > 1024u32 {
-        fail .ShaderLower { message: "geometry output exceeds 1024 components" }
-    }
-    let vertex: str = ""
-    let primitive: str = ""
-    let routing: str = ""
-    let rt_id: i32 = -1i32
-    let vp_id: i32 = -1i32
-    let outputs: Vec<shader_types.VertexAttribute> = Vec.with_capacity(fields.len())
-    for i in 0u64..fields.len() {
-        let f = fields[i]
-        let member = "s${f.id}_0"
-        match f.semantic {
-            .Position => vertex.push("  float4 $member [[position]];\n")
-            .Varying => {
-                let vty = gs_scalar_vec_type(f.scalar, f.width)
-                let user = gs_varying_user(f.name, f.index)
-                vertex.push("  $vty $member [[user($user)]];\n")
-            }
-            .PrimitiveId => primitive.push("  uint $member [[primitive_id]];\n")
-            .Layer => {
-                rt_id = i.to_i32()
-                primitive.push("  uint $member [[render_target_array_index]];\n")
-                vertex.push("  uint raw_$member [[user(${gs_varying_user(f.name, f.index)})]];\n")
-                routing.push("    if (prim.$member >= stream.limits.x) prim.$member = 0u;\n")
-            }
-            .Viewport => {
-                vp_id = i.to_i32()
-                primitive.push("  uint $member [[viewport_array_index]];\n")
-                vertex.push("  uint raw_$member [[user(${gs_varying_user(f.name, f.index)})]];\n")
-                routing.push("    if (prim.$member >= 16u) prim.$member = 0u;\n")
-                routing.push("    if (prim.$member >= stream.limits.y) return;\n")
-            }
-        }
-        outputs.push(shader_types.VertexAttribute {
-            name: "${f.name}${f.index}"
-            attribute_index: f.register.to_u8()
-        })
-    }
-    if width == 1u32 {
-        vertex.push("  float size [[point_size]];\n")
-    }
-    out.push_str("struct PFGeometryVertex {\n$vertex};\n")
-    let (prim_ty, history): (str, str) = if primitive.is_empty() {
-        ("void", "")
-    } else {
-        out.push_str("struct PFGeometryPrimitive {\n$primitive};\n")
-        ("PFGeometryPrimitive", "PFGeometryPrimitive history[3];")
-    }
-    let routed = !routing.is_empty()
-    let limits_decl = if routed { "uint2 limits;" } else { "" }
-    out.push_str("using PFGeometryMesh = metal::mesh<PFGeometryVertex, $prim_ty, $max_v, $max_prims, metal::topology::$topo_name>;\n")
-    out.push_str("struct PFStream { uint vertices, strip, primitives; $history $limits_decl };\n")
-    out.push_str("inline void pf_append(PFGeometryMesh output, thread PFStream& stream, thread const PFRegisters& regs) {\n")
-    out.push_str("    if (stream.vertices >= ${max_v}u) return;\n")
-    out.push_str("    uint index = stream.vertices++;\n")
-    out.push_str("    PFGeometryVertex v;\n")
-    if width == 1u32 {
-        out.push_str("    v.size = 1.0f;\n")
-    }
-    for i in 0u64..fields.len() {
-        let f = fields[i]
-        let member = "s${f.id}_0"
-        let dst = if f.semantic is .Layer | .Viewport | .PrimitiveId {
-            "stream.history[index % 3u]"
-        } else {
-            "v"
-        }
-        let swiz = gs_mask_lanes(f.mask)
-        if f.semantic == .Position {
-            out.push_str("    uint4 pf_pos = regs.row[${f.register}].$swiz;\n")
-            out.push_str("    $dst.$member = as_type<decltype($dst.$member)>(select(pf_pos, uint4(0x7fc00000u), (pf_pos & 0x7fffffffu) == 0x7f800000u));\n")
-        } else {
-            out.push_str("    $dst.$member = as_type<decltype($dst.$member)>(regs.row[${f.register}].$swiz);\n")
-        }
-        if f.semantic is .Layer | .Viewport {
-            out.push_str("    v.raw_$member = $dst.$member;\n")
-        }
-    }
-    out.push_str("    output.set_vertex(index, v);\n")
-    out.push_str("    if (++stream.strip < ${width}u) return;\n")
-    out.push_str("    uint first = index + 1u - ${width}u;\n")
-    if !primitive.is_empty() {
-        out.push_str("    PFGeometryPrimitive prim = stream.history[first % 3u];\n")
-        out.push_str(routing)
-    }
-    out.push_str("    uint p = stream.primitives++;\n")
-    out.push_str("    output.set_index(p * ${width}u, uchar(first));\n")
-    if width == 2u32 {
-        out.push_str("    output.set_index(p * 2u + 1u, uchar(index));\n")
-    } else if width == 3u32 {
-        out.push_str("    bool odd = (stream.strip & 1u) == 0u;\n")
-        out.push_str("    output.set_index(p * 3u + 1u, uchar(odd ? index : index - 1u));\n")
-        out.push_str("    output.set_index(p * 3u + 2u, uchar(odd ? index - 1u : index));\n")
-    }
-    if !primitive.is_empty() {
-        out.push_str("    output.set_primitive(p, prim);\n")
-    }
-    out.push_str("}\n")
-    let info: shader_types.StageInfo = .Geometry {
-        outputs: move outputs
-        is_passthrough: false
-        rt_array_index_record_id: rt_id
-        viewport_array_index_record_id: vp_id
-        input_primitive: g.input_primitive
-        max_input_primitives_per_mesh_threadgroup: 1u32
-        max_payload_size_in_bytes: GS_PAYLOAD_BYTES
-        instance_count: instances
-    }
-    (move info, routed)
-}
-
-priv fn emit_legacy_geometry_body(
-    p: native_dxbc.RegisterProgram,
-) -> EmittedGsBody fails { PipelineError } {
-    gs_check_no_uav(p.bindings())?
-    let .Some(g) = p.geometry() else {
-        fail .ShaderLower { message: "missing geometry shader declarations" }
-    }
-    let instances = p.geometry_instance_count() ?? 1u32
-    gs_check_state(g, instances)?
-    let pack: str = ""
-    let fields = gs_collect_outputs(p.outputs(), true, mut pack)?
-    let has_pos = for i in 0u64..fields.len() {
-        if fields[i].semantic == .Position { break true }
-    } else {
-        false
-    }
-    if !has_pos {
-        fail .Unsupported { message: "raster geometry shader requires float4 SV_Position output" }
-    }
-    let init: str = ""
-    let ins = p.inputs()
-    for i in 0u64..ins.len() {
-        let f = ins[i]
-        if f.register == std.u32.MAX {
-            continue
-        }
-        let _ = gs_classify_field(f, i.to_u32(), false)?
-        if f.declared_mask != 0u8 {
-            init.push("for (uint i = 0u; i < ${g.input_vertices}u; ++i) v${f.register}[i] = pf_input[i].row[${f.register}];\n")
-        }
-    }
-    pack.push("pf_append(output, pf_stream, pf_out);\n")
-    let code = try {
-        p.emit(native_dxbc.EmitHooks {
-            init
-            on_return: "output.set_primitive_count(pf_stream.primitives); return;"
-            on_emit: pack
-            on_cut: "pf_stream.strip = 0u;"
-        })?
-    } catch {
-        e => fail err_from_native_dxbc(e)
-    }
-    let out = std.bytes.Bytes.new()
-    out.push_str("#include <metal_stdlib>\nusing namespace metal;\n")
-    out.push_str(dxil_stages.TESS_REGISTER_MSL)
-    out.push_str(code.prelude)
-    let (info, routed) = gs_emit_stream_decls(mut out, g, instances, fields.view_of())?
-    let bounds = if routed { ", uint2 pf_limits" } else { "" }
-    out.push_str("\ntemplate<typename Inputs>\n")
-    out.push_str("inline void pf_run_geometry(constant uint* root, Inputs pf_input, uint primitiveID,\n")
-    out.push_str("                            uint gsInstanceID, PFGeometryMesh output$bounds) {\n")
-    out.push_str("  (void)root; (void)pf_input; (void)primitiveID; (void)gsInstanceID;\n")
-    out.push_str("  PFStream pf_stream = {};\n  PFRegisters pf_out = {};\n")
-    if routed {
-        out.push_str("  pf_stream.limits = pf_limits;\n")
-    }
-    out.push_str(code.body)
-    out.push_str("}\n")
-    EmittedGsBody { msl: gs_bytes_to_str(move out)?, info: move info, g, instances, routed }
 }
 
 priv fn emit_legacy_gs_object_msl(
     p: native_dxbc.RegisterProgram,
 ) -> (str, shader_types.StageInfo) fails { PipelineError } {
-    let (body, info) = emit_legacy_vertex_body(p)?
-    let out = std.bytes.Bytes.new()
-    out.push_str(body)
-    out.push_str(GS_PAYLOAD_MSL)
-    out.push_str(GS_OBJECT_MSL)
-    (gs_bytes_to_str(move out)?, move info)
+    try { dxil_stages.emit_legacy_gs_object_msl(p)? } catch { e => fail err_from_dxil_stage(e) }
 }
 
 priv fn emit_legacy_gs_mesh_msl(
     p: native_dxbc.RegisterProgram,
 ) -> EmittedGsBody fails { PipelineError } {
-    let emitted = emit_legacy_geometry_body(p)?
-    let (draw_param, limits_arg): (str, str) = if emitted.routed {
-        (", constant ushort* pf_draw [[buffer(5)]]", ", uint2(pf_draw[6], pf_draw[7])")
-    } else {
-        ("", "")
-    }
-    let out = std.bytes.Bytes.new()
-    out.push_str(emitted.msl)
-    out.push_str(GS_PAYLOAD_MSL)
-    out.push_str("\n[[mesh, max_total_threads_per_threadgroup(1), host_name(\"$GS_MESH_ENTRY\")]]\n")
-    out.push_str("void pf_mesh_main(object_data const PFGeometryPayload& payload [[payload]],\n")
-    out.push_str("                  uint3 group [[threadgroup_position_in_grid]],\n")
-    out.push_str("                  constant uint* root [[buffer(2)]]$draw_param, PFGeometryMesh output) {\n")
-    out.push_str("    pf_run_geometry(root, &payload.vertices[0], payload.primitiveID, group.x, output$limits_arg);\n")
-    out.push_str("}\n")
-    EmittedGsBody {
-        msl: gs_bytes_to_str(move out)?
-        info: emitted.info
-        g: emitted.g
-        instances: emitted.instances
-        routed: emitted.routed
-    }
+    let em = try { dxil_stages.emit_legacy_gs_mesh_msl(p)? } catch { e => fail err_from_dxil_stage(e) }
+    wrap_legacy_gs(move em)
 }
 
 /// Validate that a decoded SM 4/5 DXBC vertex register program can be lowered
 /// for emulated GS or tessellation pipelines (no Metal device required).
 pub fn validate_legacy_vertex_shader(p: native_dxbc.RegisterProgram) fails { PipelineError } {
-    let _ = emit_legacy_vertex_body(p)?
+    let _ = try { dxil_stages.emit_legacy_vertex_body(p)? } catch { e => fail err_from_dxil_stage(e) }
 }
 
 /// Validate that a decoded SM 4/5 DXBC geometry register program can be lowered
 /// by the native Metal 4 GS emulation path (no Metal device required).
 pub fn validate_legacy_geometry_shader(p: native_dxbc.RegisterProgram) fails { PipelineError } {
-    let _ = emit_legacy_geometry_body(p)?
+    let _ = try { dxil_stages.emit_legacy_geometry_body(p)? } catch { e => fail err_from_dxil_stage(e) }
 }
 
 // ---------------------------------------------------------------------------
