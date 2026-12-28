@@ -184,11 +184,12 @@ priv fn bit_fact_nonzero(bf: BitFact, mask: u32) -> Option<bool> {
 
 priv struct Decisions {
     pub equal: Map<(u64, u64), bool>
+    pub equal_const: Map<u64, u32>
     pub bits: Map<u64, BitFact>
 }
 
 priv fn decisions_empty() -> Decisions {
-    Decisions { equal: Map.new(), bits: Map.new() }
+    Decisions { equal: Map.new(), equal_const: Map.new(), bits: Map.new() }
 }
 
 /// Negative 64-bit bloom filter for per-block PHI use scans. Collisions only
@@ -422,6 +423,30 @@ priv fn edge_decisions(
     loop {
         if ir.blocks[from].exit is .Branch { cond, yes, no } && yes != no {
             stack.push((cond, yes == to))
+        } else if ir.blocks[from].exit is .Switch { selector, default_target, cases }
+            && to != default_target
+            && selector < ir.values.len()
+            && ir.values[selector].ty == dxil_parse.UINT
+        {
+            let matched: Option<u32> = .None
+            let unique = true
+            for c in cases {
+                if c.target == to {
+                    if matched is .Some(prev) && prev != c.value {
+                        unique = false
+                        break
+                    }
+                    matched = .Some(c.value)
+                }
+            }
+            if unique {
+                if matched is .Some(val) {
+                    if val_is_stable(g.defs, stale, selector) {
+                        facts.equal_const.insert(selector, val)
+                    }
+                    stack.push((selector, val != 0u32))
+                }
+            }
         }
         while !stack.is_empty() {
             let .Ok((v, nonzero)) = try stack.pop() else { break }
@@ -514,6 +539,16 @@ priv fn eval_fact(
             if icmp_equality(inst) is .Some((x, y, eq)) {
                 if facts.equal.get_cloned((x, y)) is .Some(same) {
                     return .Some(eq == same)
+                }
+                if facts.equal_const.get_cloned(x) is .Some(cx) {
+                    if u32_literal(ir, y) is .Some(cy) {
+                        return .Some(eq == (cx == cy))
+                    }
+                }
+                if facts.equal_const.get_cloned(y) is .Some(cy) {
+                    if u32_literal(ir, x) is .Some(cx) {
+                        return .Some(eq == (cx == cy))
+                    }
                 }
             }
             compare_nonzero(predicate, known[a[0]], known[a[1]])

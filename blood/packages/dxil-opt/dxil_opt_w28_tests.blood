@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Regression tests for sound `.Switch` unique-case constant-equality facts in
+/// `edge_decisions` (`guards.blood`): proves `undef` PHIs unobserved along a
+/// unique switch-case edge without refining, while rejecting multi-case,
+/// default-target, and mismatched-constant edges.
+namespace dxil_opt
+
+priv fn make_switch_guarded_undef_shader(
+    cases: Vec<dxil_parse.SwitchCase>,
+    default_target: u64,
+    cmp_pred: u32,
+    cmp_val: u32,
+    swap_cmp_ops: bool,
+) -> dxil_parse.Shader {
+    let sh = base_compute(32u32, 1u32, 1u32)
+    add_raw_uav(mut sh, 0u32, 0u32)
+    let fn_ch = add_fn(mut sh, "dx.op.createHandle")
+    let fn_tid = add_fn(mut sh, "dx.op.threadId.i32")
+    let fn_st = add_fn(mut sh, "dx.op.rawBufferStore.i32")
+    let c0 = add_u32(mut sh, 0u32)
+    let c4 = add_u32(mut sh, 4u32)
+    let c42 = add_u32(mut sh, 42u32)
+    let c99 = add_u32(mut sh, 99u32)
+    let c288 = add_u32(mut sh, 288u32)
+    let c_cmp = add_u32(mut sh, cmp_val)
+    let undef_u32 = add_val(mut sh, dxil_parse.UINT, .Undef)
+    let sel = add_res(mut sh, dxil_parse.UINT)
+    let phi1 = add_res(mut sh, dxil_parse.UINT)
+    let phi2 = add_res(mut sh, dxil_parse.UINT)
+    let is_case = add_res(mut sh, dxil_parse.BOOL)
+    let picked = add_res(mut sh, dxil_parse.UINT)
+    let joined = add_res(mut sh, dxil_parse.UINT)
+
+    let b0: Vec<dxil_parse.Inst> = []
+    let h = emit_create_handle(mut sh, mut b0, 0u64, fn_ch, 1u8, 0u32, 0u32)
+    b0.push(mk_inst(0u64, 1u64, .Some(sel), .Dx { opcode: 93u32, callee: fn_tid }, [c0]))
+    sh.blocks.push(dxil_parse.Block {
+        code: move b0
+        exit: .Switch { selector: sel, default_target, cases: cases.clone() }
+    })
+    // bb1: alternate defined predecessor into bb2.
+    sh.blocks.push(dxil_parse.Block { code: [], exit: .Jump(2u64) })
+    // bb2: merges undef from bb0 with defined c42 from bb1; guards use on `sel == 1`.
+    let cmp_args: Vec<u64> = if swap_cmp_ops { [c_cmp, sel] } else { [sel, c_cmp] }
+    sh.blocks.push(dxil_parse.Block {
+        code: [
+            mk_inst(2u64, 0u64, .Some(phi1), .Phi([0u64, 1u64]), [undef_u32, c42]),
+            mk_inst(2u64, 1u64, .Some(phi2), .Phi([0u64, 1u64]), [undef_u32, c99]),
+            mk_inst(2u64, 2u64, .Some(is_case), .Compare { predicate: cmp_pred, flags: 0u32 }, move cmp_args),
+        ]
+        exit: .Branch { cond: is_case, yes: 3u64, no: 4u64 }
+    })
+    // bb3: safe constant path taken when `is_case` is true (so bb4 skips phi1).
+    sh.blocks.push(dxil_parse.Block { code: [], exit: .Jump(4u64) })
+    // bb4: consumes phi1 only along bb2->bb4 and phi2 only when `is_case` is false.
+    let b4: Vec<dxil_parse.Inst> = [
+        mk_inst(4u64, 0u64, .Some(joined), .Phi([2u64, 3u64]), [phi1, c99]),
+        mk_inst(4u64, 1u64, .Some(picked), .Select, [is_case, c288, phi2]),
+    ]
+    emit_store_raw_u32(mut sh, mut b4, 4u64, fn_st, h, c0, joined)
+    emit_store_raw_u32(mut sh, mut b4, 4u64, fn_st, h, c4, picked)
+    sh.blocks.push(dxil_parse.Block { code: move b4, exit: .Return })
+    // bb5: independent default exit.
+    sh.blocks.push(dxil_parse.Block { code: [], exit: .Return })
+    sh
+}
+
+test "guards proves switch unique-case undef phi unobserved and rejects ambiguous edges" {
+    // 1. Unique case `1 -> bb2` with `icmp eq sel, 1` -> proved unobserved, 0 refinements.
+    let ok_cases: Vec<dxil_parse.SwitchCase> = [
+        dxil_parse.SwitchCase { value: 1u32, target: 2u64 },
+        dxil_parse.SwitchCase { value: 2u32, target: 1u64 },
+    ]
+    let sh_ok = make_switch_guarded_undef_shader(ok_cases, 5u64, 32u32, 1u32, false)
+    assert (try verify_guards(sh_ok)).is_ok()
+    let (p_ok, rs_ok, cfg_ok) = plan_strict(sh_ok)?
+    let res_ok = optimize_default(sh_ok, p_ok, rs_ok, cfg_ok)?
+    assert res_ok.stats.refined_phis == 0u64
+    assert res_ok.hints.refined_edges.is_empty()
+
+    // 2. Commuted `icmp eq 1, sel` -> also proved unobserved.
+    let ok_swap = make_switch_guarded_undef_shader(ok_cases, 5u64, 32u32, 1u32, true)
+    assert (try verify_guards(ok_swap)).is_ok()
+
+    // 3. Unique case `0 -> bb2` with `icmp eq sel, 0` -> proved unobserved.
+    let zero_cases: Vec<dxil_parse.SwitchCase> = [
+        dxil_parse.SwitchCase { value: 0u32, target: 2u64 },
+        dxil_parse.SwitchCase { value: 2u32, target: 1u64 },
+    ]
+    let sh_zero = make_switch_guarded_undef_shader(zero_cases, 5u64, 32u32, 0u32, false)
+    assert (try verify_guards(sh_zero)).is_ok()
+
+    // 4. Multiple distinct case values (`1` and `3`) targeting bb2 -> MUST stay rejected.
+    let multi_cases: Vec<dxil_parse.SwitchCase> = [
+        dxil_parse.SwitchCase { value: 1u32, target: 2u64 },
+        dxil_parse.SwitchCase { value: 3u32, target: 2u64 },
+        dxil_parse.SwitchCase { value: 2u32, target: 1u64 },
+    ]
+    let sh_multi = make_switch_guarded_undef_shader(multi_cases, 5u64, 32u32, 1u32, false)
+    assert (try verify_guards(sh_multi)) is .Err(.Unsupported(_))
+
+    // 5. Target bb2 is also `default_target` -> MUST stay rejected.
+    let sh_def = make_switch_guarded_undef_shader(ok_cases, 2u64, 32u32, 1u32, false)
+    assert (try verify_guards(sh_def)) is .Err(.Unsupported(_))
+
+    // 6. Mismatched constant `icmp eq sel, 2` -> MUST stay rejected.
+    let sh_wrong = make_switch_guarded_undef_shader(ok_cases, 5u64, 32u32, 2u32, false)
+    assert (try verify_guards(sh_wrong)) is .Err(.Unsupported(_))
+
+    // 7. Inverted predicate `icmp ne sel, 1` (false on case 1, takes bb2->bb4) -> MUST stay rejected.
+    let sh_ne = make_switch_guarded_undef_shader(ok_cases, 5u64, 33u32, 1u32, false)
+    assert (try verify_guards(sh_ne)) is .Err(.Unsupported(_))
+}

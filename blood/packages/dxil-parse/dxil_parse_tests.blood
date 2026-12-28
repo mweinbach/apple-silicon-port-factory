@@ -809,3 +809,72 @@ test "PAQ metadata parsing enforces stage shifts, reserved bits, and unknown tag
     let empty_tbl: Map<u64, Vec<u32>> = Map.new()
     assert (try build_payload_access_mask(empty_tbl, types.view_of(), vtypes.view_of(), 6u64, 8u32, 8u32)) is .Err(.Unsupported(_))
 }
+
+priv fn make_sig_field_md(
+    name: str,
+    component: u32,
+    kind: u32,
+    interp: u32,
+) -> (Shader, Metadata, u64) {
+    let ir = Shader.new()
+    ir.values.push(Value { ty: UINT, data: .Bits(0u64) })                   // %0 = 0 (id/index/reg/col)
+    ir.values.push(Value { ty: UINT, data: .Bits(component.to_u64()) })     // %1 = component
+    ir.values.push(Value { ty: UINT, data: .Bits(kind.to_u64()) })          // %2 = semantic kind
+    ir.values.push(Value { ty: UINT, data: .Bits(interp.to_u64()) })        // %3 = interpolation
+    ir.values.push(Value { ty: UINT, data: .Bits(1u64) })                   // %4 = 1 (rows/cols)
+    let raw_name: [u8] = name
+    let name_words: Vec<u64> = Vec.with_capacity(raw_name.len())
+    for b in raw_name {
+        name_words.push(b.to_u64())
+    }
+    let md = Metadata {
+        nodes: [
+            StreamRecord { code: MD_VALUE, data: [0u64, 0u64] },  // 1: 0
+            StreamRecord { code: MD_VALUE, data: [0u64, 1u64] },  // 2: component
+            StreamRecord { code: MD_VALUE, data: [0u64, 2u64] },  // 3: kind
+            StreamRecord { code: MD_VALUE, data: [0u64, 3u64] },  // 4: interp
+            StreamRecord { code: MD_VALUE, data: [0u64, 4u64] },  // 5: 1
+            StreamRecord { code: MD_STRING, data: move name_words }, // 6: name
+            StreamRecord { code: MD_NODE, data: [1u64] },         // 7: indices = {0}
+            // 8: {id, name, component, kind, indices, interp, rows, cols, startRow, startCol, props}
+            StreamRecord { code: MD_NODE, data: [1u64, 6u64, 2u64, 3u64, 7u64, 4u64, 5u64, 5u64, 1u64, 1u64, 0u64] },
+            StreamRecord { code: MD_NODE, data: [8u64] },         // 9: list = {elem}
+        ]
+        names: Map.new()
+    }
+    (ir, md, 9u64)
+}
+
+test "graphics signature accepts I1 component only on flat user-defined elements" {
+    // Valid flat HLSL `bool` user varying (`component=1`, `kind=0`, `interp=1`).
+    let (ir_ok, md_ok, list_ok) = make_sig_field_md("DO_COLOR_CODE", 1u32, 0u32, 1u32)
+    let fs = graphics_parse_fields(md_ok, ir_ok, list_ok, .Pixel, true)?
+    assert fs.len() == 1u64
+    assert fs[0].name == "DO_COLOR_CODE"
+    assert fs[0].component == .Uint
+    assert fs[0].semantic == .Varying
+    assert fs[0].interpolation == .Flat
+
+    // Valid VS `bool` vertex attribute (`component=1`, `kind=0`, `interp=0`).
+    let (ir_vs, md_vs, list_vs) = make_sig_field_md("FLAG", 1u32, 0u32, 0u32)
+    let vfs = graphics_parse_fields(md_vs, ir_vs, list_vs, .Vertex, true)?
+    assert vfs.len() == 1u64 && vfs[0].component == .Uint
+
+    // Non-flat pixel input `I1` varying is invalid (integer/bool must be flat).
+    let (ir_nf, md_nf, list_nf) = make_sig_field_md("DO_COLOR_CODE", 1u32, 0u32, 2u32)
+    assert (try graphics_parse_fields(md_nf, ir_nf, list_nf, .Pixel, true)) is .Err(.Invalid(_))
+
+    // System values and `SV_Target` (`kind != 0`) reject `component=1`.
+    let (ir_rt, md_rt, list_rt) = make_sig_field_md("SV_Target", 1u32, 16u32, 0u32)
+    assert (try graphics_parse_fields(md_rt, ir_rt, list_rt, .Pixel, false)) is .Err(.Unsupported(_))
+    let (ir_vid, md_vid, list_vid) = make_sig_field_md("SV_VertexID", 1u32, 1u32, 0u32)
+    assert (try graphics_parse_fields(md_vid, ir_vid, list_vid, .Vertex, true)) is .Err(.Unsupported(_))
+
+    // Arbitrary `SV_*` user semantic with `component=1` still stays rejected.
+    let (ir_sv, md_sv, list_sv) = make_sig_field_md("SV_Custom", 1u32, 0u32, 1u32)
+    assert (try graphics_parse_fields(md_sv, ir_sv, list_sv, .Pixel, true)) is .Err(.Unsupported(_))
+
+    // Other unsupported components (e.g. `I16` = 2) still stay rejected.
+    let (ir_i16, md_i16, list_i16) = make_sig_field_md("DO_COLOR_CODE", 2u32, 0u32, 1u32)
+    assert (try graphics_parse_fields(md_i16, ir_i16, list_i16, .Pixel, true)) is .Err(.Unsupported(_))
+}
