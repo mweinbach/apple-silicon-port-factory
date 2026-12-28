@@ -48,7 +48,8 @@ priv struct TvdEntry {
 }
 
 priv fn views_alloc_sh_str_dup(mut state: WinStorageEState, text: str, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     if !writable_guest(state, out_va, 8u64) { return E_POINTER }
     let mem = match alloc_cotask_wide_str(mut state, text) {
@@ -59,7 +60,7 @@ priv fn views_alloc_sh_str_dup(mut state: WinStorageEState, text: str, out_va: u
         task_free(mut state, mem)
         return E_POINTER
     }
-    port_guest_mem.GuestMemSys.wr_u64(out_va, mem)
+    let _ = win32_rt_base.wr_u64_io(out_va, mem)
     S_OK
 }
 
@@ -76,7 +77,7 @@ priv fn views_create_prop_desc_list_from_string(
     proplist: str,
     riid: port_bytes.Guid,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
     if !writable_guest(state, ppv_va, 8u64) { return E_POINTER }
     if WinStorageEHost.ps_create_property_description_list(IID_IPROPERTY_DESCRIPTION_LIST_INIT) is .Some((hr, init_raw)) {
         if hr < 0i32 { return hr }
@@ -108,7 +109,7 @@ priv fn views_create_prop_desc_list_from_string(
         guest_write_guid_raw(sc, riid)
         let qa: [u64; 2] = [sc, sc + 16u64]
         let r_qi = invoke_com_hr(mut state, init_obj, 0u64, qa)
-        let out_raw = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+        let out_raw = (win32_rt_base.rd_u64_io(sc + 16u64) ?? 0u64)
         priv_free(mut state, sc)
         com_release_quiet(mut state, init_obj)
         let hr_qi = match r_qi {
@@ -121,7 +122,7 @@ priv fn views_create_prop_desc_list_from_string(
             com_release_quiet(mut state, out_raw)
             return E_POINTER
         }
-        port_guest_mem.GuestMemSys.wr_u64(ppv_va, out_raw)
+        let _ = win32_rt_base.wr_u64_io(ppv_va, out_raw)
         return S_OK
     }
     let (hr, out_raw) = WinStorageEHost.ps_get_property_description_list_from_string(proplist, riid)
@@ -131,7 +132,7 @@ priv fn views_create_prop_desc_list_from_string(
         com_release_quiet(mut state, out_raw)
         return E_POINTER
     }
-    port_guest_mem.GuestMemSys.wr_u64(ppv_va, out_raw)
+    let _ = win32_rt_base.wr_u64_io(ppv_va, out_raw)
     S_OK
 }
 
@@ -146,7 +147,8 @@ priv fn views_name_from_pkey(pk: PropertyKey) -> Option<str> needs { WinStorageE
 }
 
 priv fn views_string_from_pdl(mut state: WinStorageEState, pdl: u64) -> Result<str, i32> needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     if pdl == 0u64 { return .Err(E_POINTER) }
     if state.views_cb_depth >= VIEWS_MAX_CB_DEPTH { return .Err(E_FAIL) }
@@ -157,7 +159,8 @@ priv fn views_string_from_pdl(mut state: WinStorageEState, pdl: u64) -> Result<s
 }
 
 priv fn views_string_from_pdl_body(mut state: WinStorageEState, pdl: u64) -> Result<str, i32> needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     let sc = priv_alloc_zero(mut state, 32u64)
     if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
@@ -166,7 +169,7 @@ priv fn views_string_from_pdl_body(mut state: WinStorageEState, pdl: u64) -> Res
         .Ok(h) => h
         .Err(h) => { priv_free(mut state, sc); return .Err(h) }
     }
-    let count = port_guest_mem.GuestMemSys.rd_u32(sc)
+    let count = (win32_rt_base.rd_u32_io(sc) ?? 0u32)
     if hr_cnt < 0i32 { priv_free(mut state, sc); return .Err(hr_cnt) }
     if count.to_u64() > VIEWS_MAX_PROP_LIST_ITEMS { priv_free(mut state, sc); return .Err(E_OUTOFMEMORY) }
 
@@ -174,13 +177,13 @@ priv fn views_string_from_pdl_body(mut state: WinStorageEState, pdl: u64) -> Res
     guest_write_guid_raw(sc, IID_IPROPERTY_DESCRIPTION)
     let empty_req: [u64; 0] = []
     for i in 0u64..count.to_u64() {
-        port_guest_mem.GuestMemSys.wr_u64(sc + 16u64, 0u64)
+        let _ = win32_rt_base.wr_u64_io(sc + 16u64, 0u64)
         let aa: [u64; 3] = [i, sc, sc + 16u64]
         let hr_at = match invoke_com_hr(mut state, pdl, 4u64, aa) {
             .Ok(h) => h
             .Err(h) => { priv_free(mut state, sc); return .Err(h) }
         }
-        let desc_raw = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+        let desc_raw = (win32_rt_base.rd_u64_io(sc + 16u64) ?? 0u64)
         if hr_at < 0i32 { priv_free(mut state, sc); return .Err(hr_at) }
         let desc = match com_adopt_checked(mut state, desc_raw, empty_req, E_NOINTERFACE) {
             .Ok(d) => d
@@ -188,14 +191,14 @@ priv fn views_string_from_pdl_body(mut state: WinStorageEState, pdl: u64) -> Res
         }
         if i > 0u64 { out.push(";") }
 
-        port_guest_mem.GuestMemSys.wr_u32(sc + 24u64, 0u32)
+        let _ = win32_rt_base.wr_u32_io(sc + 24u64, 0u32)
         let va: [u64; 1] = [sc + 24u64]
         let hr_vf = match invoke_com_hr(mut state, desc, 9u64, va) {
             .Ok(h) => h
             .Err(h) => { com_release_quiet(mut state, desc); priv_free(mut state, sc); return .Err(h) }
         }
         if hr_vf < 0i32 { com_release_quiet(mut state, desc); priv_free(mut state, sc); return .Err(hr_vf) }
-        let vflags = port_guest_mem.GuestMemSys.rd_u32(sc + 24u64)
+        let vflags = (win32_rt_base.rd_u32_io(sc + 24u64) ?? 0u32)
         if (vflags & 0x0040u32) != 0u32 { out.push("0") }
         else if (vflags & 0x0080u32) != 0u32 { out.push("1") }
         else if (vflags & 0x0100u32) != 0u32 { out.push("2") }
@@ -209,21 +212,21 @@ priv fn views_string_from_pdl_body(mut state: WinStorageEState, pdl: u64) -> Res
         if (vflags & 0x0800u32) != 0u32 { out.push("3") }
         if (vflags & 0x1000u32) != 0u32 { out.push("!") }
 
-        port_guest_mem.GuestMemSys.wr_u32(sc + 24u64, 0u32)
+        let _ = win32_rt_base.wr_u32_io(sc + 24u64, 0u32)
         let hr_w = match invoke_com_hr(mut state, desc, 10u64, va) {
             .Ok(h) => h
             .Err(h) => { com_release_quiet(mut state, desc); priv_free(mut state, sc); return .Err(h) }
         }
         if hr_w < 0i32 { com_release_quiet(mut state, desc); priv_free(mut state, sc); return .Err(hr_w) }
-        let width = port_guest_mem.GuestMemSys.rd_u32(sc + 24u64).cast_signed()
+        let width = (win32_rt_base.rd_u32_io(sc + 24u64) ?? 0u32).cast_signed()
         out.push("(${width})")
 
-        port_guest_mem.GuestMemSys.wr_u64(sc + 24u64, 0u64)
+        let _ = win32_rt_base.wr_u64_io(sc + 24u64, 0u64)
         let hr_n = match invoke_com_hr(mut state, desc, 4u64, va) {
             .Ok(h) => h
             .Err(h) => { com_release_quiet(mut state, desc); priv_free(mut state, sc); return .Err(h) }
         }
-        let name_raw = port_guest_mem.GuestMemSys.rd_u64(sc + 24u64)
+        let name_raw = (win32_rt_base.rd_u64_io(sc + 24u64) ?? 0u64)
         com_release_quiet(mut state, desc)
         if hr_n < 0i32 { priv_free(mut state, sc); return .Err(hr_n) }
         if name_raw == 0u64 { priv_free(mut state, sc); return .Err(E_FAIL) }
@@ -267,7 +270,8 @@ priv fn tvd_persistence_bag_name(state: WinStorageEState, idx: u64) -> str {
 }
 
 priv fn tvd_header_intact(state: WinStorageEState, base: u64) -> bool needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     state.vtables.initialized
         && header_vtbl_intact(base, state.vtables.tvd_main)
@@ -276,7 +280,8 @@ priv fn tvd_header_intact(state: WinStorageEState, base: u64) -> bool needs {
 }
 
 priv fn tvd_pin_base(mut state: WinStorageEState, base: u64) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     if base == 0u64 { return .None }
     let .Some(idx) = state.tvd_by_va.lookup(base) else { return .None }
@@ -288,7 +293,7 @@ priv fn tvd_pin_base(mut state: WinStorageEState, base: u64) -> Option<u64> need
     .Some(idx)
 }
 
-priv fn tvd_unpin(mut state: WinStorageEState, idx: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn tvd_unpin(mut state: WinStorageEState, idx: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     state.tvds[idx].pins = sat_sub32(state.tvds[idx].pins, 1u32)
     if state.tvds[idx].retired && state.tvds[idx].pins == 0u32 && state.tvds[idx].alive {
         state.tvds[idx].alive = false
@@ -300,7 +305,8 @@ priv fn tvd_unpin(mut state: WinStorageEState, idx: u64) needs { port_guest_mem.
 }
 
 priv fn tvd_add_ref_base(mut state: WinStorageEState, base: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     if base == 0u64 { return 0u32 }
     let .Some(idx) = state.tvd_by_va.lookup(base) else { return 0u32 }
@@ -314,7 +320,8 @@ priv fn tvd_add_ref_base(mut state: WinStorageEState, base: u64) -> u32 needs {
 }
 
 priv fn tvd_release_base(mut state: WinStorageEState, base: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if base == 0u64 { return 0u32 }
     let .Some(idx) = state.tvd_by_va.lookup(base) else { return 0u32 }
@@ -343,9 +350,9 @@ priv fn tvd_qi_iid(
     base: u64,
     iid: port_bytes.Guid,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
     if !writable_guest(state, ppv_va, 8u64) { return E_POINTER }
-    port_guest_mem.GuestMemSys.wr_u64(ppv_va, 0u64)
+    let _ = win32_rt_base.wr_u64_io(ppv_va, 0u64)
     let .Some(idx) = tvd_pin_base(mut state, base) else { return E_INVALIDARG }
     let off: u64 = if iid == IID_IUNKNOWN || iid == IID_ITOP_VIEW_DESCRIPTION || iid == IID_IVIEW_DESCRIPTION {
         0u64
@@ -367,7 +374,7 @@ priv fn tvd_qi_iid(
         tvd_unpin(mut state, idx)
         return E_POINTER
     }
-    port_guest_mem.GuestMemSys.wr_u64(ppv_va, base + off)
+    let _ = win32_rt_base.wr_u64_io(ppv_va, base + off)
     tvd_unpin(mut state, idx)
     S_OK
 }
@@ -377,16 +384,16 @@ priv fn tvd_qi_common(
     base_opt: Option<u64>,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
     if !writable_guest(state, ppv_va, 8u64) { return E_POINTER }
     let iid = match read_guid_checked(riid_va) {
         .Ok(g) => g
         .Err(hr) => {
-            port_guest_mem.GuestMemSys.wr_u64(ppv_va, 0u64)
+            let _ = win32_rt_base.wr_u64_io(ppv_va, 0u64)
             return hr
         }
     }
-    port_guest_mem.GuestMemSys.wr_u64(ppv_va, 0u64)
+    let _ = win32_rt_base.wr_u64_io(ppv_va, 0u64)
     let .Some(base) = base_opt else { return E_INVALIDARG }
     tvd_qi_iid(mut state, base, iid, ppv_va)
 }
@@ -501,7 +508,8 @@ priv fn tvd_create(
 }
 
 priv fn tvd_update_related_folder_types(mut state: WinStorageEState, idx: u64) needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let targets: Vec<port_bytes.Guid> = [state.tvds[idx].ftid]
     for g in state.tvds[idx].related_folder_types { targets.push(g) }
@@ -512,7 +520,8 @@ priv fn tvd_update_related_folder_types(mut state: WinStorageEState, idx: u64) n
 }
 
 priv fn tvd_write_back(mut state: WinStorageEState, idx: u64, mark_customized: bool) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     if mark_customized { state.tvds[idx].top_view_state = 1u32 }
     let key_path = tvd_persistence_key(state, idx)
@@ -570,9 +579,9 @@ priv fn tvd_get_sort_columns(
     rg_cols_va: u64,
     c_cols_in: u32,
     pc_cols_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
     if !writable_guest(state, pc_cols_out, 4u64) { return E_POINTER }
-    port_guest_mem.GuestMemSys.wr_u32(pc_cols_out, 0u32)
+    let _ = win32_rt_base.wr_u32_io(pc_cols_out, 0u32)
     let cap = c_cols_in.to_u64()
     if cap > VIEWS_MAX_SORT_COLUMNS { return E_INVALIDARG }
     if cap > 0u64 {
@@ -591,7 +600,7 @@ priv fn tvd_get_sort_columns(
     let sc = priv_alloc_zero(mut state, 64u64)
     if sc == 0u64 { tvd_unpin(mut state, idx); return E_OUTOFMEMORY }
     let hr = views_create_prop_desc_list_from_string(mut state, sort_text, IID_IPROPERTY_DESCRIPTION_LIST, sc)
-    let pdl_raw = port_guest_mem.GuestMemSys.rd_u64(sc)
+    let pdl_raw = (win32_rt_base.rd_u64_io(sc) ?? 0u64)
     if hr < 0i32 { priv_free(mut state, sc); tvd_unpin(mut state, idx); return hr }
     let empty_req: [u64; 0] = []
     let .Ok(pdl) = com_adopt_checked(mut state, pdl_raw, empty_req, E_FAIL) else {
@@ -604,7 +613,7 @@ priv fn tvd_get_sort_columns(
         .Ok(h) => h
         .Err(h) => { com_release_quiet(mut state, pdl); priv_free(mut state, sc); tvd_unpin(mut state, idx); return h }
     }
-    let total = port_guest_mem.GuestMemSys.rd_u32(sc + 8u64)
+    let total = (win32_rt_base.rd_u32_io(sc + 8u64) ?? 0u32)
     if hr_cnt < 0i32 { com_release_quiet(mut state, pdl); priv_free(mut state, sc); tvd_unpin(mut state, idx); return hr_cnt }
     if total == 0u32 { com_release_quiet(mut state, pdl); priv_free(mut state, sc); tvd_unpin(mut state, idx); return E_FAIL }
     if total.to_u64() > VIEWS_MAX_PROP_LIST_ITEMS { com_release_quiet(mut state, pdl); priv_free(mut state, sc); tvd_unpin(mut state, idx); return E_OUTOFMEMORY }
@@ -613,13 +622,13 @@ priv fn tvd_get_sort_columns(
     let cols: Vec<SortColumn> = Vec.with_capacity(to_copy)
     guest_write_guid_raw(sc, IID_IPROPERTY_DESCRIPTION)
     for i in 0u64..to_copy {
-        port_guest_mem.GuestMemSys.wr_u64(sc + 16u64, 0u64)
+        let _ = win32_rt_base.wr_u64_io(sc + 16u64, 0u64)
         let aa: [u64; 3] = [i, sc, sc + 16u64]
         let hr_at = match invoke_com_hr(mut state, pdl, 4u64, aa) {
             .Ok(h) => h
             .Err(h) => { com_release_quiet(mut state, pdl); priv_free(mut state, sc); tvd_unpin(mut state, idx); return h }
         }
-        let desc_raw = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+        let desc_raw = (win32_rt_base.rd_u64_io(sc + 16u64) ?? 0u64)
         if hr_at < 0i32 { com_release_quiet(mut state, pdl); priv_free(mut state, sc); tvd_unpin(mut state, idx); return hr_at }
         let .Ok(desc) = com_adopt_checked(mut state, desc_raw, empty_req, E_FAIL) else {
             com_release_quiet(mut state, pdl); priv_free(mut state, sc); tvd_unpin(mut state, idx); return E_FAIL
@@ -632,13 +641,13 @@ priv fn tvd_get_sort_columns(
         }
         if hr_pk < 0i32 { com_release_quiet(mut state, desc); com_release_quiet(mut state, pdl); priv_free(mut state, sc); tvd_unpin(mut state, idx); return hr_pk }
         let pk = guest_read_pkey_raw(sc + 24u64)
-        port_guest_mem.GuestMemSys.wr_u32(sc + 48u64, 0u32)
+        let _ = win32_rt_base.wr_u32_io(sc + 48u64, 0u32)
         let vfa: [u64; 1] = [sc + 48u64]
         let hr_vf = match invoke_com_hr(mut state, desc, 9u64, vfa) {
             .Ok(h) => h
             .Err(h) => { com_release_quiet(mut state, desc); com_release_quiet(mut state, pdl); priv_free(mut state, sc); tvd_unpin(mut state, idx); return h }
         }
-        let vflags = port_guest_mem.GuestMemSys.rd_u32(sc + 48u64)
+        let vflags = (win32_rt_base.rd_u32_io(sc + 48u64) ?? 0u32)
         com_release_quiet(mut state, desc)
         if hr_vf < 0i32 { com_release_quiet(mut state, pdl); priv_free(mut state, sc); tvd_unpin(mut state, idx); return hr_vf }
         let dir: i32 = if (vflags & 0x0010u32) != 0u32 { -1i32 } else { 1i32 }
@@ -655,7 +664,7 @@ priv fn tvd_get_sort_columns(
     for i in 0u64..cols.len() {
         guest_write_sortcol_raw(rg_cols_va + i * SORT_COLUMN_SIZE, cols[i])
     }
-    port_guest_mem.GuestMemSys.wr_u32(pc_cols_out, cols.len().to_u32())
+    let _ = win32_rt_base.wr_u32_io(pc_cols_out, cols.len().to_u32())
     S_OK
 }
 
@@ -664,14 +673,14 @@ priv fn tvd_is_other_stacked_differently(
     ftid: port_bytes.Guid,
     my_stack: PropertyKey,
     other_tvid: port_bytes.Guid,
-) -> bool needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
     let sc = priv_alloc_zero(mut state, 64u64)
     if sc == 0u64 { return true }
     guest_write_guid_raw(sc, ftid)
     guest_write_guid_raw(sc + 16u64, other_tvid)
     guest_write_guid_raw(sc + 32u64, IID_ITOP_VIEW_DESCRIPTION)
     let hr = sh_get_top_view_description_impl(mut state, sc, sc + 32u64, sc + 48u64)
-    let other_raw = port_guest_mem.GuestMemSys.rd_u64(sc + 48u64)
+    let other_raw = (win32_rt_base.rd_u64_io(sc + 48u64) ?? 0u64)
     if hr < 0i32 || other_raw == 0u64 { priv_free(mut state, sc); return true }
     let empty_req: [u64; 0] = []
     let .Ok(other) = com_adopt_checked(mut state, other_raw, empty_req, E_FAIL) else {
@@ -688,7 +697,8 @@ priv fn tvd_is_other_stacked_differently(
 }
 
 priv fn tvd_get_child_top_view_id(mut state: WinStorageEState, this: u64, ptvid: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     if !writable_guest(state, ptvid, 16u64) { return E_POINTER }
     let .Some(idx) = tvd_pin_base(mut state, this) else { return E_INVALIDARG }
@@ -737,7 +747,8 @@ priv fn tvd_get_child_top_view_id(mut state: WinStorageEState, this: u64, ptvid:
 }
 
 priv fn dispatch_tvd_main(mut state: WinStorageEState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => hresult_to_rax(tvd_qi_common(mut state, .Some(a.rcx), a.rdx, a.r8))
@@ -747,9 +758,9 @@ priv fn dispatch_tvd_main(mut state: WinStorageEState, slot: u64, a: Win64Args) 
             if !writable_guest(state, a.r8, 8u64) { return hresult_to_rax(E_POINTER) }
             let iid = match read_guid_checked(a.rdx) {
                 .Ok(g) => g
-                .Err(hr) => { port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64); return hresult_to_rax(hr) }
+                .Err(hr) => { let _ = win32_rt_base.wr_u64_io(a.r8, 0u64); return hresult_to_rax(hr) }
             }
-            port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64)
+            let _ = win32_rt_base.wr_u64_io(a.r8, 0u64)
             let .Some(idx) = tvd_pin_base(mut state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
             let col_opt: Option<str> = match state.tvds[idx].column_list {
                 .Some(s) => .Some(s.clone())
@@ -768,7 +779,7 @@ priv fn dispatch_tvd_main(mut state: WinStorageEState, slot: u64, a: Win64Args) 
             let asc = state.tvds[idx].group_ascending
             tvd_unpin(mut state, idx)
             guest_write_pkey_raw(a.rdx, pk)
-            port_guest_mem.GuestMemSys.wr_u32(a.r8, asc.cast_unsigned())
+            let _ = win32_rt_base.wr_u32_io(a.r8, asc.cast_unsigned())
             hresult_to_rax(if pk.is_null() { E_FAIL } else { S_OK })
         }
         5u64 => {
@@ -776,7 +787,7 @@ priv fn dispatch_tvd_main(mut state: WinStorageEState, slot: u64, a: Win64Args) 
             let .Some(idx) = tvd_pin_base(mut state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
             let vm = state.tvds[idx].view_mode
             tvd_unpin(mut state, idx)
-            port_guest_mem.GuestMemSys.wr_u32(a.rdx, vm)
+            let _ = win32_rt_base.wr_u32_io(a.rdx, vm)
             hresult_to_rax(if vm == 0xFFFF_FFFFu32 { E_FAIL } else { S_OK })
         }
         6u64 => {
@@ -784,7 +795,7 @@ priv fn dispatch_tvd_main(mut state: WinStorageEState, slot: u64, a: Win64Args) 
             let .Some(idx) = tvd_pin_base(mut state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
             let sz = state.tvds[idx].icon_size
             tvd_unpin(mut state, idx)
-            port_guest_mem.GuestMemSys.wr_u32(a.rdx, sz)
+            let _ = win32_rt_base.wr_u32_io(a.rdx, sz)
             hresult_to_rax(if sz == 0xFFFF_FFFFu32 { E_FAIL } else { S_OK })
         }
         7u64 => {
@@ -794,8 +805,8 @@ priv fn dispatch_tvd_main(mut state: WinStorageEState, slot: u64, a: Win64Args) 
             let .Some(idx) = tvd_pin_base(mut state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
             let hide = state.tvds[idx].hide_file_names
             tvd_unpin(mut state, idx)
-            port_guest_mem.GuestMemSys.wr_u32(a.rdx, FWF_HIDEFILENAMES)
-            port_guest_mem.GuestMemSys.wr_u32(a.r8, if hide != 0u32 { FWF_HIDEFILENAMES } else { 0u32 })
+            let _ = win32_rt_base.wr_u32_io(a.rdx, FWF_HIDEFILENAMES)
+            let _ = win32_rt_base.wr_u32_io(a.r8, if hide != 0u32 { FWF_HIDEFILENAMES } else { 0u32 })
             hresult_to_rax(S_OK)
         }
         8u64 => hresult_to_rax(tvd_get_sort_columns(mut state, a.rcx, a.rdx, a.u32(2u64), a.r9))
@@ -834,7 +845,7 @@ priv fn dispatch_tvd_main(mut state: WinStorageEState, slot: u64, a: Win64Args) 
             let .Some(idx) = tvd_pin_base(mut state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
             let st = state.tvds[idx].top_view_state
             tvd_unpin(mut state, idx)
-            port_guest_mem.GuestMemSys.wr_u32(a.rdx, st)
+            let _ = win32_rt_base.wr_u32_io(a.rdx, st)
             hresult_to_rax(S_OK)
         }
         15u64 => {
@@ -842,7 +853,7 @@ priv fn dispatch_tvd_main(mut state: WinStorageEState, slot: u64, a: Win64Args) 
             let .Some(idx) = tvd_pin_base(mut state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
             let qt = state.tvds[idx].query_type
             tvd_unpin(mut state, idx)
-            port_guest_mem.GuestMemSys.wr_u32(a.rdx, qt)
+            let _ = win32_rt_base.wr_u32_io(a.rdx, qt)
             hresult_to_rax(S_OK)
         }
         18u64 => hresult_to_rax(tvd_get_child_top_view_id(mut state, a.rcx, a.rdx))
@@ -873,9 +884,9 @@ priv fn dispatch_tvd_main(mut state: WinStorageEState, slot: u64, a: Win64Args) 
             if !writable_guest(state, a.r8, 8u64) { return hresult_to_rax(E_POINTER) }
             let iid = match read_guid_checked(a.rdx) {
                 .Ok(g) => g
-                .Err(hr) => { port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64); return hresult_to_rax(hr) }
+                .Err(hr) => { let _ = win32_rt_base.wr_u64_io(a.r8, 0u64); return hresult_to_rax(hr) }
             }
-            port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64)
+            let _ = win32_rt_base.wr_u64_io(a.r8, 0u64)
             let .Some(idx) = tvd_pin_base(mut state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
             let raw_unit = state.tvds[idx].date_categorizer_info
             tvd_unpin(mut state, idx)
@@ -887,7 +898,7 @@ priv fn dispatch_tvd_main(mut state: WinStorageEState, slot: u64, a: Win64Args) 
                 com_release_quiet(mut state, out_raw)
                 return hresult_to_rax(E_POINTER)
             }
-            port_guest_mem.GuestMemSys.wr_u64(a.r8, out_raw)
+            let _ = win32_rt_base.wr_u64_io(a.r8, out_raw)
             hresult_to_rax(hr)
         }
         22u64 => {
@@ -895,7 +906,7 @@ priv fn dispatch_tvd_main(mut state: WinStorageEState, slot: u64, a: Win64Args) 
             let .Some(idx) = tvd_pin_base(mut state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
             let v = state.tvds[idx].version
             tvd_unpin(mut state, idx)
-            port_guest_mem.GuestMemSys.wr_u32(a.rdx, v)
+            let _ = win32_rt_base.wr_u32_io(a.rdx, v)
             hresult_to_rax(S_OK)
         }
         23u64 => {
@@ -918,7 +929,7 @@ priv fn dispatch_tvd_main(mut state: WinStorageEState, slot: u64, a: Win64Args) 
             let .Some(idx) = tvd_pin_base(mut state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
             let ps = state.tvds[idx].primary_settings
             tvd_unpin(mut state, idx)
-            port_guest_mem.GuestMemSys.wr_u32(a.rdx, ps)
+            let _ = win32_rt_base.wr_u32_io(a.rdx, ps)
             hresult_to_rax(S_OK)
         }
         26u64 => {
@@ -1006,7 +1017,8 @@ priv fn dispatch_tvd_main(mut state: WinStorageEState, slot: u64, a: Win64Args) 
 }
 
 priv fn dispatch_tvd_priv(mut state: WinStorageEState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     let base_opt: Option<u64> = if a.rcx >= 8u64 { .Some(a.rcx - 8u64) } else { .None }
     match slot {
@@ -1046,7 +1058,8 @@ priv fn dispatch_tvd_priv(mut state: WinStorageEState, slot: u64, a: Win64Args) 
 }
 
 priv fn dispatch_tvd_user(mut state: WinStorageEState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     let base_opt: Option<u64> = if a.rcx >= 16u64 { .Some(a.rcx - 16u64) } else { .None }
     match slot {

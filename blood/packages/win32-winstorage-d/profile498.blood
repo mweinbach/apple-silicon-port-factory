@@ -697,7 +697,7 @@ priv fn profile_adopt(
     sess: ProfileSession,
     ptr: u64,
     slots: [u64],
-) -> Result<MethodWatch, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> Result<MethodWatch, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     let s2: [u64; 1] = [2u64]
     let rel_w = method_watch_capture(state, ptr, s2)?
     let w = match method_watch_capture(state, ptr, slots) {
@@ -720,7 +720,7 @@ priv fn profile_call(
     w: MethodWatch,
     slot: u64,
     args: [u64],
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     if !profile_session_live(sess) { return .Err(E_FAIL) }
     let hr = invoke_watch_hr(mut state, w, slot, args)?
     if hr < 0i32 { .Err(hr) } else { .Ok(()) }
@@ -730,12 +730,12 @@ priv fn profile_read_base(
     mut state: WinstorageDState,
     sess: ProfileSession,
     w: MethodWatch,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     let out = priv_alloc_zero(mut state, 8u64)
     if out == 0u64 { return .Err(E_OUTOFMEMORY) }
     let a: [u64; 1] = [out]
     let r = profile_call(mut state, sess, w, 5u64, a)
-    let val = port_guest_mem.GuestMemSys.rd_u64(out)
+    let val = (win32_rt_base.rd_u64_io(out) ?? 0u64)
     priv_free(mut state, out)
     r?
     .Ok(val)
@@ -746,13 +746,13 @@ priv fn profile_suballoc(
     sess: ProfileSession,
     w: MethodWatch,
     size: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     let out = priv_alloc_zero(mut state, 4u64)
     if out == 0u64 { return .Err(E_OUTOFMEMORY) }
-    port_guest_mem.GuestMemSys.wr_u32(out, std.u32.MAX)
+    let _ = win32_rt_base.wr_u32_io(out, std.u32.MAX)
     let a: [u64; 2] = [size, out]
     let r = profile_call(mut state, sess, w, 3u64, a)
-    let off = port_guest_mem.GuestMemSys.rd_u32(out).to_u64()
+    let off = (win32_rt_base.rd_u32_io(out) ?? 0u32).to_u64()
     priv_free(mut state, out)
     r?
     .Ok(off)
@@ -765,12 +765,12 @@ priv fn profile_child(
     slot: u64,
     arg: u64,
     slots: [u64],
-) -> Result<MethodWatch, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> Result<MethodWatch, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     let out = priv_alloc_zero(mut state, 8u64)
     if out == 0u64 { return .Err(E_OUTOFMEMORY) }
     let a: [u64; 2] = [arg, out]
     let r = profile_call(mut state, sess, w, slot, a)
-    let ptr = port_guest_mem.GuestMemSys.rd_u64(out)
+    let ptr = (win32_rt_base.rd_u64_io(out) ?? 0u64)
     priv_free(mut state, out)
     r?
     profile_adopt(mut state, sess, ptr, slots)
@@ -805,13 +805,13 @@ priv fn profile_save_with_objects(
     total_count: u64,
     selected: [ProfileEntry],
     payloads: [Vec<u8>],
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     let args = priv_alloc_zero(mut state, 32u64)
     if args == 0u64 { return E_OUTOFMEMORY }
     guest_write_guid_raw(args, GUID_PROFILE_CACHE_KEY)
     let am: [u64; 6] = [args, 1u64, 0xAu64, 0u64, args + 16u64, args + 24u64]
     let r_open = profile_call(mut state, sess, manager, 3u64, am)
-    let cache_ptr = port_guest_mem.GuestMemSys.rd_u64(args + 24u64)
+    let cache_ptr = (win32_rt_base.rd_u64_io(args + 24u64) ?? 0u64)
     priv_free(mut state, args)
     if r_open is .Err(e) { return e }
 
@@ -982,7 +982,8 @@ priv fn profile_save_with_objects(
 }
 
 priv fn profile_save_entries(mut state: WinstorageDState, entries: [ProfileEntry]) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     let selected: Vec<ProfileEntry> = []
     let payloads: Vec<Vec<u8>> = []
@@ -1024,7 +1025,7 @@ priv fn profile_save_entries(mut state: WinstorageDState, entries: [ProfileEntry
     guest_write_guid_raw(stage, IID_ICLASS_FACTORY)
     let aqi: [u64; 2] = [stage, stage + 16u64]
     let qi_res = invoke_watch_hr(mut state, registered, 0u64, aqi)
-    let fac_ptr = port_guest_mem.GuestMemSys.rd_u64(stage + 16u64)
+    let fac_ptr = (win32_rt_base.rd_u64_io(stage + 16u64) ?? 0u64)
     let qi_hr = match qi_res {
         .Ok(v) => v
         .Err(e) => {
@@ -1048,10 +1049,10 @@ priv fn profile_save_entries(mut state: WinstorageDState, entries: [ProfileEntry
         }
     }
     guest_write_guid_raw(stage, IID_SHARED_MEM_CACHE_MGR)
-    port_guest_mem.GuestMemSys.wr_u64(stage + 16u64, 0u64)
+    let _ = win32_rt_base.wr_u64_io(stage + 16u64, 0u64)
     let aci: [u64; 3] = [0u64, stage, stage + 16u64]
     let ci_res = profile_call(mut state, sess, factory, 3u64, aci)
-    let mgr_ptr = port_guest_mem.GuestMemSys.rd_u64(stage + 16u64)
+    let mgr_ptr = (win32_rt_base.rd_u64_io(stage + 16u64) ?? 0u64)
     priv_free(mut state, stage)
     safe_release_watched(mut state, factory)
     if ci_res is .Err(e) {
@@ -1087,7 +1088,8 @@ priv fn profile_apply_pending(mut state: WinstorageDState) needs {
 }
 
 priv fn cprivate_profile_cache_save(mut state: WinstorageDState) needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     if !WinstorageDHost.explorer_server_mode() || state.profile_saving { return }
     state.profile_saving = true

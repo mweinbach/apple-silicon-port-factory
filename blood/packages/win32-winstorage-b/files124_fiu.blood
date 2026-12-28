@@ -47,7 +47,8 @@ priv fn fiu_wrap_pin(mut state: WinstorageBState, this: u64) -> Option<u64> {
 }
 
 priv fn fiu_wrap_unpin(mut state: WinstorageBState, this: u64) needs {
-    port_guest_mem.GuestMemSys, WinstorageBHost
+    port_guest_mem.GuestMemSys, WinstorageBHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(obj) = state.fiu_wraps.get_cloned(this) else { return }
     let next = obj
@@ -71,7 +72,8 @@ priv fn fiu_wrap_addref(mut state: WinstorageBState, this: u64) -> u32 {
 }
 
 priv fn fiu_wrap_release(mut state: WinstorageBState, this: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, WinstorageBHost
+    port_guest_mem.GuestMemSys, WinstorageBHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(obj) = state.fiu_wraps.get_cloned(this) else { return 0u32 }
     if obj.refs == 0u32 || obj.retired { return 0u32 }
@@ -94,7 +96,7 @@ priv fn fiu_wrap_release(mut state: WinstorageBState, this: u64) -> u32 needs {
 priv fn get_app_name_from_clsid(
     mut state: WinstorageBState,
     clsid: Guid,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     let qa_raw = match WinstorageBHost.assoc_create(CLSID_QUERY_ASSOCIATIONS, IID_IQUERY_ASSOCIATIONS) {
         .Ok(p) => p
         .Err(hr) => return .Err(hr)
@@ -147,7 +149,7 @@ priv fn get_app_name_from_clsid(
         4u64,
         [ASSOCF_NOTRUNCATE.to_u64(), ASSOCSTR_FRIENDLYAPPNAME.to_u64(), 0u64, 0u64, cch_va],
     )
-    let cch = port_guest_mem.GuestMemSys.rd_u32(cch_va).to_u64()
+    let cch = (win32_rt_base.rd_u32_io(cch_va) ?? 0u32).to_u64()
     if hr_len < 0i32 || cch == 0u64 || cch > MAX_WIDE_INPUT {
         priv_free(mut state, cch_va)
         let _ = com_call_release(mut state, qa)
@@ -173,7 +175,7 @@ priv fn get_app_name_from_clsid(
     }
     let units: Vec<u16> = []
     for i in 0u64..cch {
-        let u = port_guest_mem.GuestMemSys.rd_u16(buf + i * 2u64)
+        let u = (win32_rt_base.rd_u16_io(buf + i * 2u64) ?? 0u16)
         if u == 0u16 { break }
         units.push(u)
     }
@@ -185,7 +187,7 @@ priv fn get_app_name_from_clsid(
 priv fn fiu_wrap_get_switch_to_hwnd_inner(
     mut state: WinstorageBState,
     ole_obj_va: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     let (hr_qi, ole_win_raw) = com_call_qi(mut state, ole_obj_va, IID_IOLE_WINDOW)
     if hr_qi < 0i32 { return .Err(hr_qi) }
     let ole_win = match com_adopt_checked(mut state, ole_win_raw, [3u64], E_NOINTERFACE) {
@@ -198,7 +200,7 @@ priv fn fiu_wrap_get_switch_to_hwnd_inner(
         return .Err(E_OUTOFMEMORY)
     }
     let hr = com_call_hr(mut state, ole_win, 3u64, [scratch])
-    let hwnd = port_guest_mem.GuestMemSys.rd_u64(scratch)
+    let hwnd = (win32_rt_base.rd_u64_io(scratch) ?? 0u64)
     priv_free(mut state, scratch)
     let _ = com_call_release(mut state, ole_win)
     if hr < 0i32 { .Err(hr) } else { .Ok(hwnd) }
@@ -227,7 +229,8 @@ priv fn fiu_rm_addref(mut state: WinstorageBState, this: u64) -> u32 {
 }
 
 priv fn fiu_rm_release(mut state: WinstorageBState, this: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let .Some(obj) = state.fiu_rms.remove(this) else { return 0u32 }
     if obj.refs <= 1u32 {
@@ -244,7 +247,7 @@ priv fn dispatch_fiu_vtable(
     mut state: WinstorageBState,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     match slot {
         // CFileInUseWrapper (0..8)
         0u64 => {
@@ -257,7 +260,7 @@ priv fn dispatch_fiu_vtable(
             }
             if iid == IID_IUNKNOWN || iid == IID_IFILE_IS_IN_USE {
                 let _ = fiu_wrap_addref(mut state, a.rcx)
-                port_guest_mem.GuestMemSys.wr_u64(a.r8, a.rcx)
+                let _ = win32_rt_base.wr_u64_io(a.r8, a.rcx)
                 hr_rax(S_OK)
             } else {
                 hr_rax(E_NOINTERFACE)
@@ -287,7 +290,7 @@ priv fn dispatch_fiu_vtable(
                 task_free(mut state, name_ptr)
                 return hr_rax(E_POINTER)
             }
-            port_guest_mem.GuestMemSys.wr_u64(a.rdx, name_ptr)
+            let _ = win32_rt_base.wr_u64_io(a.rdx, name_ptr)
             hr_rax(S_OK)
         }
         4u64 => {
@@ -315,7 +318,7 @@ priv fn dispatch_fiu_vtable(
             fiu_wrap_unpin(mut state, a.rcx)
             let hwnd = match res { .Ok(h) => h, .Err(e) => return hr_rax(e) }
             if !writable_guest_ptr(state, a.rdx) { return hr_rax(E_POINTER) }
-            port_guest_mem.GuestMemSys.wr_u64(a.rdx, hwnd)
+            let _ = win32_rt_base.wr_u64_io(a.rdx, hwnd)
             hr_rax(S_OK)
         }
         7u64 => {
@@ -330,7 +333,7 @@ priv fn dispatch_fiu_vtable(
             if !state.fiu_rms.contains(a.rcx) { return hr_rax(E_POINTER) }
             if iid == IID_IUNKNOWN || iid == IID_IFILE_IS_IN_USE {
                 let _ = fiu_rm_addref(mut state, a.rcx)
-                port_guest_mem.GuestMemSys.wr_u64(a.r8, a.rcx)
+                let _ = win32_rt_base.wr_u64_io(a.r8, a.rcx)
                 hr_rax(S_OK)
             } else {
                 hr_rax(E_NOINTERFACE)
@@ -355,7 +358,7 @@ priv fn dispatch_fiu_vtable(
                 task_free(mut state, out_str)
                 return hr_rax(E_POINTER)
             }
-            port_guest_mem.GuestMemSys.wr_u64(a.rdx, out_str)
+            let _ = win32_rt_base.wr_u64_io(a.rdx, out_str)
             hr_rax(S_OK)
         }
         12u64 => {
@@ -384,11 +387,11 @@ priv fn get_info_from_moniker(
     mut state: WinstorageBState,
     rot: u64,
     mk: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     let scratch = priv_alloc_zero(mut state, 8u64)
     if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
     let hr = com_call_hr(mut state, rot, 6u64, [mk, scratch])
-    let punk_raw = port_guest_mem.GuestMemSys.rd_u64(scratch)
+    let punk_raw = (win32_rt_base.rd_u64_io(scratch) ?? 0u64)
     priv_free(mut state, scratch)
     if hr != S_OK { return .Err(E_FAIL) }
     let punk = match com_adopt_checked(mut state, punk_raw, [0u64], E_FAIL) {
@@ -418,7 +421,7 @@ priv fn get_info_from_moniker(
 priv fn search_running_object_table(
     mut state: WinstorageBState,
     path_va: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     let rot_raw = match WinstorageBHost.get_running_object_table(0u32) {
         .Ok(p) => p
         .Err(e) => return .Err(e)
@@ -448,7 +451,7 @@ priv fn search_running_object_table(
         return .Err(E_OUTOFMEMORY)
     }
     let hr_en = com_call_hr(mut state, rot, 9u64, [scratch])
-    let enum_raw = port_guest_mem.GuestMemSys.rd_u64(scratch)
+    let enum_raw = (win32_rt_base.rd_u64_io(scratch) ?? 0u64)
     if hr_en < 0i32 {
         priv_free(mut state, scratch)
         let _ = com_call_release(mut state, file_mk)
@@ -469,8 +472,8 @@ priv fn search_running_object_table(
     for _ in 0u64..MAX_ROT_ITEMS {
         let _ = guest_zero(scratch, 24u64)
         let next_hr = com_call_hr(mut state, enum_mk, 3u64, [1u64, scratch, scratch + 8u64])
-        let mk_raw = port_guest_mem.GuestMemSys.rd_u64(scratch)
-        let fetched = port_guest_mem.GuestMemSys.rd_u32(scratch + 8u64)
+        let mk_raw = (win32_rt_base.rd_u64_io(scratch) ?? 0u64)
+        let fetched = (win32_rt_base.rd_u32_io(scratch + 8u64) ?? 0u32)
         if next_hr != S_OK || fetched == 0u32 { break }
         let mk = match com_adopt_checked(mut state, mk_raw, [22u64], E_POINTER) {
             .Ok(p) => p
@@ -479,16 +482,16 @@ priv fn search_running_object_table(
                 continue
             }
         }
-        port_guest_mem.GuestMemSys.wr_u32(scratch + 12u64, 0u32)
+        let _ = win32_rt_base.wr_u32_io(scratch + 12u64, 0u32)
         let hr_sys = com_call_hr(mut state, mk, 22u64, [scratch + 12u64])
-        let sys_mk = port_guest_mem.GuestMemSys.rd_u32(scratch + 12u64)
+        let sys_mk = (win32_rt_base.rd_u32_io(scratch + 12u64) ?? 0u32)
         if hr_sys < 0i32 || sys_mk != MKSYS_FILEMONIKER {
             let _ = com_call_release(mut state, mk)
             continue
         }
-        port_guest_mem.GuestMemSys.wr_u64(scratch + 16u64, 0u64)
+        let _ = win32_rt_base.wr_u64_io(scratch + 16u64, 0u64)
         let hr_pre = com_call_hr(mut state, file_mk, 18u64, [mk, scratch + 16u64])
-        let pre_raw = port_guest_mem.GuestMemSys.rd_u64(scratch + 16u64)
+        let pre_raw = (win32_rt_base.rd_u64_io(scratch + 16u64) ?? 0u64)
         if hr_pre < 0i32 {
             let _ = com_call_release(mut state, mk)
             continue
@@ -528,7 +531,7 @@ priv fn search_running_object_table(
 priv fn fiu_restart_manager_create(
     mut state: WinstorageBState,
     path_va: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     let key_buf = priv_alloc_zero(mut state, 66u64)
     if key_buf == 0u64 { return .Err(E_OUTOFMEMORY) }
     let start_res = WinstorageBHost.rm_start_session(key_buf)
@@ -564,7 +567,7 @@ priv fn fiu_restart_manager_create(
                     let name_base = buf + i * RM_PROCESS_INFO_SIZE + 12u64
                     let units: Vec<u16> = []
                     for j in 0u64..256u64 {
-                        let u = port_guest_mem.GuestMemSys.rd_u16(name_base + j * 2u64)
+                        let u = (win32_rt_base.rd_u16_io(name_base + j * 2u64) ?? 0u16)
                         if u == 0u16 { break }
                         units.push(u)
                     }
@@ -593,6 +596,16 @@ pub fn get_info_for_file_in_use(
     psi: u64,
     ppfiu: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        get_info_for_file_in_use_io(mut state, psi, ppfiu)
+    }
+}
+
+pub fn get_info_for_file_in_use_io(
+    mut state: WinstorageBState,
+    psi: u64,
+    ppfiu: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     if prepare_out_ptr(state, ppfiu) is .Err(hr) { return hr }
     if psi == 0u64 { return E_INVALIDARG }
     match com_method_hr(psi, 5u64) {
@@ -602,7 +615,7 @@ pub fn get_info_for_file_in_use(
     let out_va = priv_alloc_zero(mut state, 8u64)
     if out_va == 0u64 { return E_OUTOFMEMORY }
     let hr_dn = com_call_hr(mut state, psi, 5u64, [SIGDN_FILESYSPATH.to_u64(), out_va])
-    let path_raw = port_guest_mem.GuestMemSys.rd_u64(out_va)
+    let path_raw = (win32_rt_base.rd_u64_io(out_va) ?? 0u64)
     priv_free(mut state, out_va)
     if hr_dn < 0i32 { return hr_dn }
     if path_raw == 0u64 { return E_FAIL }

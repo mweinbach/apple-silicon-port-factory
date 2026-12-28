@@ -13,7 +13,8 @@ priv const PSC_NORMAL: u32 = 0u32
 priv const PSC_NOTINSOURCE: u32 = 2u32
 
 priv fn sc_guarded_qi(mut state: WinstorageDState, obj: u64, iid: Guid) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     let _ = checked_com_method(state, obj, 0u64)?
     let out = checked_qi_raw(mut state, obj, iid)?
@@ -22,7 +23,8 @@ priv fn sc_guarded_qi(mut state: WinstorageDState, obj: u64, iid: Guid) -> Resul
 }
 
 priv fn validate_bind_ctx(mut state: WinstorageDState, pbc: u64) -> Result<(), i32> needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     let ctx = sc_guarded_qi(mut state, pbc, IID_IBIND_CTX)?
     let bo = priv_alloc_zero(mut state, 16u64)
@@ -30,7 +32,7 @@ priv fn validate_bind_ctx(mut state: WinstorageDState, pbc: u64) -> Result<(), i
         safe_release_com(mut state, ctx)
         return .Err(E_OUTOFMEMORY)
     }
-    port_guest_mem.GuestMemSys.wr_u32(bo, 16u32)
+    let _ = win32_rt_base.wr_u32_io(bo, 16u32)
     let a: [u64; 1] = [bo]
     let hr_res = invoke_com_hr(mut state, ctx, 7u64, a)
     priv_free(mut state, bo)
@@ -55,7 +57,8 @@ priv fn cached_pin(mut state: WinstorageDState, base: u64) -> bool {
 }
 
 priv fn cached_unpin(mut state: WinstorageDState, base: u64) needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(obj) = state.cached_items.remove(base) else { return }
     obj.pins = sat_sub32(obj.pins, 1u32)
@@ -84,7 +87,8 @@ priv fn cached_add_ref(mut state: WinstorageDState, base: u64) -> u32 {
 }
 
 priv fn cached_release(mut state: WinstorageDState, base: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(obj) = state.cached_items.remove(base) else { return 0u32 }
     if obj.refs == 0u32 {
@@ -107,7 +111,8 @@ priv fn cached_release(mut state: WinstorageDState, base: u64) -> u32 needs {
 }
 
 priv fn cached_qi_iid(mut state: WinstorageDState, base: u64, iid: Guid, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     let off: u64 = if iid == IID_IUNKNOWN || iid == IID_IPROPERTY_VALUE_PROVIDER {
         0u64
@@ -125,12 +130,13 @@ priv fn cached_qi_iid(mut state: WinstorageDState, base: u64, iid: Guid, ppv: u6
         let _ = cached_release(mut state, base)
         return E_POINTER
     }
-    port_guest_mem.GuestMemSys.wr_u64(ppv, base + off)
+    let _ = win32_rt_base.wr_u64_io(ppv, base + off)
     S_OK
 }
 
 priv fn cached_qi(mut state: WinstorageDState, base: u64, riid: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     if prepare_out_ptr(ppv) is .Err(hr) { return hr }
     let iid = match read_guest_guid(riid) { .Ok(g) => g, .Err(hr) => return hr }
@@ -148,7 +154,7 @@ priv fn cached_get_property_value_impl(
     key: u64,
     flags: u32,
     ppropvar: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     if ppropvar == 0u64 || !writable_range(ppropvar, PROPVARIANT_SIZE) { return E_POINTER }
     let _ = guest_zero(ppropvar, PROPVARIANT_SIZE)
     if key == 0u64 || !readable_range(key, PROPERTYKEY_SIZE) { return E_POINTER }
@@ -159,10 +165,10 @@ priv fn cached_get_property_value_impl(
     if !force_refresh {
         let st_va = priv_alloc_zero(mut state, 4u64)
         if st_va == 0u64 { return E_OUTOFMEMORY }
-        port_guest_mem.GuestMemSys.wr_u32(st_va, PSC_NORMAL)
+        let _ = win32_rt_base.wr_u32_io(st_va, PSC_NORMAL)
         let ast: [u64; 2] = [key, st_va]
         let hr_state_res = invoke_com_hr(mut state, cache, 8u64, ast)
-        let psc = port_guest_mem.GuestMemSys.rd_u32(st_va)
+        let psc = (win32_rt_base.rd_u32_io(st_va) ?? 0u32)
         priv_free(mut state, st_va)
         let hr_state = match hr_state_res { .Ok(v) => v, .Err(e) => return e }
         if hr_state >= 0i32 && (cache_only || psc != PSC_NOTINSOURCE) {
@@ -183,12 +189,13 @@ priv fn cached_get_property_value_impl(
 }
 
 priv fn cached_try_read_pv(mut state: WinstorageDState, base: u64, key: u64) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     let pv_va = priv_alloc_zero(mut state, PROPVARIANT_SIZE)
     if pv_va == 0u64 { return .None }
     let hr = cached_get_property_value_impl(mut state, base, key, 1u32, pv_va)
-    if hr >= 0i32 && port_guest_mem.GuestMemSys.rd_u16(pv_va) != VT_EMPTY {
+    if hr >= 0i32 && (win32_rt_base.rd_u16_io(pv_va) ?? 0u16) != VT_EMPTY {
         return .Some(pv_va)
     }
     prop_variant_clear(mut state, pv_va)
@@ -202,7 +209,7 @@ priv fn cached_item_get_typed(
     slot: u64,
     key: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     let .Some((inner, _, _)) = cached_get_ptrs(state, base) else { return E_POINTER }
     let out_len: u64 = match slot {
         14u64 => 16u64
@@ -219,9 +226,9 @@ priv fn cached_item_get_typed(
     if key == 0u64 || !readable_range(key, PROPERTYKEY_SIZE) { return E_POINTER }
 
     if cached_try_read_pv(mut state, base, key) is .Some(pv_va) {
-        let vt = port_guest_mem.GuestMemSys.rd_u16(pv_va)
+        let vt = (win32_rt_base.rd_u16_io(pv_va) ?? 0u16)
         if slot == 14u64 && vt == VT_CLSID {
-            let gp = port_guest_mem.GuestMemSys.rd_u64(pv_va + 8u64)
+            let gp = (win32_rt_base.rd_u64_io(pv_va + 8u64) ?? 0u64)
             let gres = read_guest_guid(gp)
             prop_variant_clear(mut state, pv_va)
             priv_free(mut state, pv_va)
@@ -231,29 +238,29 @@ priv fn cached_item_get_typed(
             }
             return E_FAIL
         } else if (slot == 15u64 && vt == VT_FILETIME) || (slot == 19u64 && vt == VT_UI8) {
-            let v = port_guest_mem.GuestMemSys.rd_u64(pv_va + 8u64)
+            let v = (win32_rt_base.rd_u64_io(pv_va + 8u64) ?? 0u64)
             prop_variant_clear(mut state, pv_va)
             priv_free(mut state, pv_va)
-            port_guest_mem.GuestMemSys.wr_u64(out, v)
+            let _ = win32_rt_base.wr_u64_io(out, v)
             return S_OK
         } else if (slot == 16u64 && vt == VT_I4) || (slot == 18u64 && vt == VT_UI4) {
-            let v = port_guest_mem.GuestMemSys.rd_u32(pv_va + 8u64)
+            let v = (win32_rt_base.rd_u32_io(pv_va + 8u64) ?? 0u32)
             prop_variant_clear(mut state, pv_va)
             priv_free(mut state, pv_va)
-            port_guest_mem.GuestMemSys.wr_u32(out, v)
+            let _ = win32_rt_base.wr_u32_io(out, v)
             return S_OK
         } else if slot == 17u64 && vt == VT_LPWSTR {
-            let p = port_guest_mem.GuestMemSys.rd_u64(pv_va + 8u64)
+            let p = (win32_rt_base.rd_u64_io(pv_va + 8u64) ?? 0u64)
             if p != 0u64 {
                 priv_free(mut state, pv_va)
-                port_guest_mem.GuestMemSys.wr_u64(out, p)
+                let _ = win32_rt_base.wr_u64_io(out, p)
                 return S_OK
             }
         } else if slot == 20u64 && vt == VT_BOOL {
-            let vb = port_guest_mem.GuestMemSys.rd_u16(pv_va + 8u64)
+            let vb = (win32_rt_base.rd_u16_io(pv_va + 8u64) ?? 0u16)
             prop_variant_clear(mut state, pv_va)
             priv_free(mut state, pv_va)
-            port_guest_mem.GuestMemSys.wr_u32(out, if vb != 0u16 { 1u32 } else { 0u32 })
+            let _ = win32_rt_base.wr_u32_io(out, if vb != 0u16 { 1u32 } else { 0u32 })
             return S_OK
         }
         prop_variant_clear(mut state, pv_va)
@@ -277,7 +284,7 @@ priv fn dispatch_cached_item_slot(
     base: u64,
     m: u64,
     args: [u64],
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     let .Some((inner, cache, _)) = cached_get_ptrs(state, base) else { return E_POINTER }
     match m {
         3u64 => {
@@ -297,9 +304,9 @@ priv fn dispatch_cached_item_slot(
             guest_write_guid_raw(st + 16u64, gi)
             let a: [u64; 4] = [pbc, st, st + 16u64, st + 32u64]
             let hr = match invoke_com_hr(mut state, inner, 3u64, a) { .Ok(v) => v, .Err(_) => E_FAIL }
-            let local = port_guest_mem.GuestMemSys.rd_u64(st + 32u64)
+            let local = (win32_rt_base.rd_u64_io(st + 32u64) ?? 0u64)
             priv_free(mut state, st)
-            if hr >= 0i32 && writable_range(ppv, 8u64) { port_guest_mem.GuestMemSys.wr_u64(ppv, local) }
+            if hr >= 0i32 && writable_range(ppv, 8u64) { let _ = win32_rt_base.wr_u64_io(ppv, local) }
             hr
         }
         4u64 => {
@@ -309,9 +316,9 @@ priv fn dispatch_cached_item_slot(
             if st == 0u64 { return E_OUTOFMEMORY }
             let a: [u64; 1] = [st]
             let hr = match invoke_com_hr(mut state, inner, 4u64, a) { .Ok(v) => v, .Err(e) => e }
-            let local = port_guest_mem.GuestMemSys.rd_u64(st)
+            let local = (win32_rt_base.rd_u64_io(st) ?? 0u64)
             priv_free(mut state, st)
-            if hr >= 0i32 && writable_range(ppsi, 8u64) { port_guest_mem.GuestMemSys.wr_u64(ppsi, local) }
+            if hr >= 0i32 && writable_range(ppsi, 8u64) { let _ = win32_rt_base.wr_u64_io(ppsi, local) }
             hr
         }
         5u64 => {
@@ -322,9 +329,9 @@ priv fn dispatch_cached_item_slot(
             if st == 0u64 { return E_OUTOFMEMORY }
             let a: [u64; 2] = [sigdn, st]
             let hr = match invoke_com_hr(mut state, inner, 5u64, a) { .Ok(v) => v, .Err(e) => e }
-            let local = port_guest_mem.GuestMemSys.rd_u64(st)
+            let local = (win32_rt_base.rd_u64_io(st) ?? 0u64)
             priv_free(mut state, st)
-            if hr >= 0i32 && writable_range(ppsz, 8u64) { port_guest_mem.GuestMemSys.wr_u64(ppsz, local) }
+            if hr >= 0i32 && writable_range(ppsz, 8u64) { let _ = win32_rt_base.wr_u64_io(ppsz, local) }
             hr
         }
         6u64 => {
@@ -335,9 +342,9 @@ priv fn dispatch_cached_item_slot(
             if st == 0u64 { return E_OUTOFMEMORY }
             let a: [u64; 2] = [mask, st]
             let hr = match invoke_com_hr(mut state, inner, 6u64, a) { .Ok(v) => v, .Err(e) => e }
-            let local = port_guest_mem.GuestMemSys.rd_u32(st)
+            let local = (win32_rt_base.rd_u32_io(st) ?? 0u32)
             priv_free(mut state, st)
-            if writable_range(out, 4u64) { port_guest_mem.GuestMemSys.wr_u32(out, local) }
+            if writable_range(out, 4u64) { let _ = win32_rt_base.wr_u32_io(out, local) }
             hr
         }
         7u64 => {
@@ -350,9 +357,9 @@ priv fn dispatch_cached_item_slot(
             if st == 0u64 { return E_OUTOFMEMORY }
             let a: [u64; 3] = [other, hint, st]
             let hr = match invoke_com_hr(mut state, inner, 7u64, a) { .Ok(v) => v, .Err(e) => e }
-            let local = port_guest_mem.GuestMemSys.rd_u32(st)
+            let local = (win32_rt_base.rd_u32_io(st) ?? 0u32)
             priv_free(mut state, st)
-            if writable_range(order, 4u64) { port_guest_mem.GuestMemSys.wr_u32(order, local) }
+            if writable_range(order, 4u64) { let _ = win32_rt_base.wr_u32_io(order, local) }
             hr
         }
         8u64 => {
@@ -363,7 +370,7 @@ priv fn dispatch_cached_item_slot(
             let iid = match read_guest_guid(riid) { .Ok(g) => g, .Err(hr) => return hr }
             if iid == IID_IPROPERTY_STORE || iid == IID_IPROPERTY_STORE_CACHE || iid == IID_IUNKNOWN {
                 if sc_guarded_qi(mut state, cache, iid) is .Ok(store) {
-                    port_guest_mem.GuestMemSys.wr_u64(ppv, store)
+                    let _ = win32_rt_base.wr_u64_io(ppv, store)
                     return S_OK
                 }
             }
@@ -372,9 +379,9 @@ priv fn dispatch_cached_item_slot(
             guest_write_guid_raw(st, iid)
             let a: [u64; 3] = [flags, st, st + 16u64]
             let hr = match invoke_com_hr(mut state, inner, 8u64, a) { .Ok(v) => v, .Err(e) => e }
-            let local = port_guest_mem.GuestMemSys.rd_u64(st + 16u64)
+            let local = (win32_rt_base.rd_u64_io(st + 16u64) ?? 0u64)
             priv_free(mut state, st)
-            if hr >= 0i32 && writable_range(ppv, 8u64) { port_guest_mem.GuestMemSys.wr_u64(ppv, local) }
+            if hr >= 0i32 && writable_range(ppv, 8u64) { let _ = win32_rt_base.wr_u64_io(ppv, local) }
             hr
         }
         9u64 => {
@@ -389,9 +396,9 @@ priv fn dispatch_cached_item_slot(
             guest_write_guid_raw(st, iid)
             let a: [u64; 4] = [flags, punk, st, st + 16u64]
             let hr = match invoke_com_hr(mut state, inner, 9u64, a) { .Ok(v) => v, .Err(_) => E_FAIL }
-            let local = port_guest_mem.GuestMemSys.rd_u64(st + 16u64)
+            let local = (win32_rt_base.rd_u64_io(st + 16u64) ?? 0u64)
             priv_free(mut state, st)
-            if hr >= 0i32 && writable_range(ppv, 8u64) { port_guest_mem.GuestMemSys.wr_u64(ppv, local) }
+            if hr >= 0i32 && writable_range(ppv, 8u64) { let _ = win32_rt_base.wr_u64_io(ppv, local) }
             hr
         }
         10u64 => {
@@ -408,7 +415,7 @@ priv fn dispatch_cached_item_slot(
             }
             if iid == IID_IPROPERTY_STORE || iid == IID_IPROPERTY_STORE_CACHE || iid == IID_IUNKNOWN {
                 if sc_guarded_qi(mut state, cache, iid) is .Ok(store) {
-                    port_guest_mem.GuestMemSys.wr_u64(ppv, store)
+                    let _ = win32_rt_base.wr_u64_io(ppv, store)
                     return S_OK
                 }
             }
@@ -417,9 +424,9 @@ priv fn dispatch_cached_item_slot(
             guest_write_guid_raw(st, iid)
             let a: [u64; 5] = [keys, count, flags, st, st + 16u64]
             let hr = match invoke_com_hr(mut state, inner, 10u64, a) { .Ok(v) => v, .Err(_) => E_FAIL }
-            let local = port_guest_mem.GuestMemSys.rd_u64(st + 16u64)
+            let local = (win32_rt_base.rd_u64_io(st + 16u64) ?? 0u64)
             priv_free(mut state, st)
-            if hr >= 0i32 && writable_range(ppv, 8u64) { port_guest_mem.GuestMemSys.wr_u64(ppv, local) }
+            if hr >= 0i32 && writable_range(ppv, 8u64) { let _ = win32_rt_base.wr_u64_io(ppv, local) }
             hr
         }
         11u64 => {
@@ -434,9 +441,9 @@ priv fn dispatch_cached_item_slot(
             guest_write_guid_raw(st, iid)
             let a: [u64; 3] = [key, st, st + 16u64]
             let hr = match invoke_com_hr(mut state, inner, 11u64, a) { .Ok(v) => v, .Err(e) => e }
-            let local = port_guest_mem.GuestMemSys.rd_u64(st + 16u64)
+            let local = (win32_rt_base.rd_u64_io(st + 16u64) ?? 0u64)
             priv_free(mut state, st)
-            if hr >= 0i32 && writable_range(ppv, 8u64) { port_guest_mem.GuestMemSys.wr_u64(ppv, local) }
+            if hr >= 0i32 && writable_range(ppv, 8u64) { let _ = win32_rt_base.wr_u64_io(ppv, local) }
             hr
         }
         12u64 => {
@@ -456,7 +463,7 @@ priv fn dispatch_cached_item_vtable(
     mut state: WinstorageDState,
     slot: u64,
     args: [u64],
-) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     let this = arg_at(args, 0u64)
     let (slot_off, m): (u64, u64) = if slot < 6u64 {
         (0u64, slot)
@@ -508,7 +515,7 @@ priv fn dispatch_cached_item_vtable(
                 } else {
                     let a: [u64; 2] = [key, st]
                     let h = match invoke_com_hr(mut state, cache, 8u64, a) { .Ok(v) => v, .Err(e) => e }
-                    let psc = port_guest_mem.GuestMemSys.rd_u32(st)
+                    let psc = (win32_rt_base.rd_u32_io(st) ?? 0u32)
                     priv_free(mut state, st)
                     if h >= 0i32 && psc == PSC_NOTINSOURCE { E_FAIL } else { h }
                 }
@@ -565,9 +572,9 @@ priv fn dispatch_cached_item_vtable(
                         } else {
                             let a: [u64; 1] = [st]
                             let r = match invoke_com_hr(mut state, persist, 5u64, a) { .Ok(v) => v, .Err(e) => e }
-                            let local = port_guest_mem.GuestMemSys.rd_u64(st)
+                            let local = (win32_rt_base.rd_u64_io(st) ?? 0u64)
                             priv_free(mut state, st)
-                            if r >= 0i32 && writable_range(ppidl, 8u64) { port_guest_mem.GuestMemSys.wr_u64(ppidl, local) }
+                            if r >= 0i32 && writable_range(ppidl, 8u64) { let _ = win32_rt_base.wr_u64_io(ppidl, local) }
                             r
                         }
                         safe_release_com(mut state, persist)
@@ -595,7 +602,7 @@ priv fn cached_parent_get(
     ppidl_parent: u64,
     ppsf: u64,
     ppidl_child: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     if ppidl_parent != 0u64 { if prepare_out_ptr(ppidl_parent) is .Err(h) { return h } }
     if ppsf != 0u64 { if prepare_out_ptr(ppsf) is .Err(h) { return h } }
     if ppidl_child != 0u64 { if prepare_out_ptr(ppidl_child) is .Err(h) { return h } }
@@ -610,7 +617,7 @@ priv fn cached_parent_get(
         }
         let a: [u64; 1] = [st]
         let r = invoke_com_hr(mut state, pf2, 5u64, a)
-        parent_pidl = port_guest_mem.GuestMemSys.rd_u64(st)
+        parent_pidl = (win32_rt_base.rd_u64_io(st) ?? 0u64)
         priv_free(mut state, st)
         safe_release_com(mut state, pf2)
         match r {
@@ -636,10 +643,10 @@ priv fn cached_parent_get(
             if child_copy != 0u64 { il_free_or_task(mut state, child_copy) }
             return E_FAIL
         }
-        port_guest_mem.GuestMemSys.wr_u64(ppsf, psf_parent)
+        let _ = win32_rt_base.wr_u64_io(ppsf, psf_parent)
     }
-    if ppidl_parent != 0u64 { port_guest_mem.GuestMemSys.wr_u64(ppidl_parent, parent_pidl) }
-    if ppidl_child != 0u64 { port_guest_mem.GuestMemSys.wr_u64(ppidl_child, child_copy) }
+    if ppidl_parent != 0u64 { let _ = win32_rt_base.wr_u64_io(ppidl_parent, parent_pidl) }
+    if ppidl_child != 0u64 { let _ = win32_rt_base.wr_u64_io(ppidl_child, child_copy) }
     S_OK
 }
 
@@ -651,7 +658,7 @@ priv fn ccached_shell_item_create_instance(
     punk_extra: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     if prepare_out_ptr(ppv) is .Err(hr) { return hr }
     let iid = match read_guest_guid(riid) { .Ok(g) => g, .Err(hr) => return hr }
     if psf_parent == 0u64 || child_id == 0u64 || punk_store == 0u64 { return E_INVALIDARG }

@@ -12,15 +12,16 @@ namespace win32_winstorage_d
 priv const EXPORT_ID_CHECK_SMART_SCREEN_WITH_ALT_FILE: u32 = 6u32
 
 priv fn wd_view_alloc_wide_z_unlocked(text: str) -> (u64, bool) needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost, WinstorageDStateLease
+    port_guest_mem.GuestMemSys, WinstorageDHost, WinstorageDStateLease,
+    win32_rt_base.GuestIo
 } {
     let n = text.len()
     let (va, fb) = wd_view_alloc_zero_unlocked((n + 1u64) * 2u64)
     if va != 0u64 {
         for i in 0u64..n {
-            port_guest_mem.GuestMemSys.wr_u16(va + i * 2u64, text.byte(i).to_u16())
+            let _ = win32_rt_base.wr_u16_io(va + i * 2u64, text.byte(i).to_u16())
         }
-        port_guest_mem.GuestMemSys.wr_u16(va + n * 2u64, 0u16)
+        let _ = win32_rt_base.wr_u16_io(va + n * 2u64, 0u16)
     }
     (va, fb)
 }
@@ -29,7 +30,7 @@ priv fn should_invoke_smart_screen_unlocked(
     site_watch: Option<MethodWatch>,
     pae: u64,
     pae_watch: Option<MethodWatch>,
-) -> Result<bool, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost, WinstorageDStateLease } {
+) -> Result<bool, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost, WinstorageDStateLease, win32_rt_base.GuestIo } {
     if site_watch is .Some(sw) {
         let s23: [u64; 2] = [2u64, 3u64]
         if wd_assoc_guarded_qi_unlocked(sw, IID_ISERVICE_PROVIDER, s23)? is .Some(provider) {
@@ -42,7 +43,7 @@ priv fn should_invoke_smart_screen_unlocked(
             guest_write_guid_raw(stage + 16u64, IID_IUNKNOWN)
             let a: [u64; 3] = [stage, stage + 16u64, stage + 32u64]
             let hr_res = wd_invoke_watch_hr_unlocked(provider, 3u64, a)
-            let svc = port_guest_mem.GuestMemSys.rd_u64(stage + 32u64)
+            let svc = (win32_rt_base.rd_u64_io(stage + 32u64) ?? 0u64)
             wd_view_free_unlocked(stage, fb)
             wd_safe_release_watched_unlocked(provider)
             let hr = hr_res?
@@ -76,7 +77,7 @@ priv fn should_invoke_smart_screen_unlocked(
 priv fn assoc_get_parent_window_unlocked(
     punk_site: u64,
     site_watch: Option<MethodWatch>,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost, WinstorageDStateLease } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost, WinstorageDStateLease, win32_rt_base.GuestIo } {
     if punk_site == 0u64 { return .Ok(0u64) }
     let .Some(root_w) = site_watch else { return .Err(E_POINTER) }
     let (stage, fb) = wd_view_alloc_zero_unlocked(32u64)
@@ -102,10 +103,10 @@ priv fn assoc_get_parent_window_unlocked(
                 .None => wd_assoc_guarded_qi_unlocked(root_w, win_iids[wi], s23)?
             }
             if win_opt is .Some(win_iface) {
-                port_guest_mem.GuestMemSys.wr_u64(stage, 0u64)
+                let _ = win32_rt_base.wr_u64_io(stage, 0u64)
                 let a: [u64; 1] = [stage]
                 let hr_res = wd_invoke_watch_hr_unlocked(win_iface, 3u64, a)
-                let hwnd = port_guest_mem.GuestMemSys.rd_u64(stage)
+                let hwnd = (win32_rt_base.rd_u64_io(stage) ?? 0u64)
                 wd_safe_release_watched_unlocked(win_iface)
                 if hr_res? >= 0i32 { return .Ok(hwnd) }
             }
@@ -118,10 +119,10 @@ priv fn assoc_get_parent_window_unlocked(
         }
         let .Some(ows) = ows_opt else { break }
         guest_write_guid_raw(stage + 8u64, IID_IUNKNOWN)
-        port_guest_mem.GuestMemSys.wr_u64(stage + 24u64, 0u64)
+        let _ = win32_rt_base.wr_u64_io(stage + 24u64, 0u64)
         let ag: [u64; 2] = [stage + 8u64, stage + 24u64]
         let hr_res = wd_invoke_watch_hr_unlocked(ows, 4u64, ag)
-        let next = port_guest_mem.GuestMemSys.rd_u64(stage + 24u64)
+        let next = (win32_rt_base.rd_u64_io(stage + 24u64) ?? 0u64)
         wd_safe_release_watched_unlocked(ows)
         if hr_res? < 0i32 || next == 0u64 { break }
         let s02: [u64; 2] = [0u64, 2u64]
@@ -137,7 +138,7 @@ priv fn deliver_origin_claim_unlocked(
     site_watch: Option<MethodWatch>,
     dw_flags: u32,
     path_z: [u16],
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost, WinstorageDStateLease } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost, WinstorageDStateLease, win32_rt_base.GuestIo } {
     if punk_site == 0u64 { return .Ok(()) }
     let .Some(sw) = site_watch else { return .Err(E_POINTER) }
     let s210: [u64; 2] = [2u64, 10u64]
@@ -157,7 +158,7 @@ priv fn deliver_origin_claim_unlocked(
         wd_safe_release_watched_unlocked(p_attr)
         return .Err(E_OUTOFMEMORY)
     }
-    port_guest_mem.GuestMemSys.wr_u32(claim_va, claim_flags)
+    let _ = win32_rt_base.wr_u32_io(claim_va, claim_flags)
     let raw_len = if !path_z.is_empty() && path_z[path_z.len() - 1u64] == 0u16 {
         path_z.len() - 1u64
     } else {
@@ -165,7 +166,7 @@ priv fn deliver_origin_claim_unlocked(
     }
     let copy_len = if raw_len < ORIGIN_CLAIM_PATH_CHARS - 1u64 { raw_len } else { ORIGIN_CLAIM_PATH_CHARS - 1u64 }
     for i in 0u64..copy_len {
-        port_guest_mem.GuestMemSys.wr_u16(claim_va + 4u64 + i * 2u64, path_z[i])
+        let _ = win32_rt_base.wr_u16_io(claim_va + 4u64 + i * 2u64, path_z[i])
     }
     let au: [u64; 3] = [PROC_THREAD_ATTR_SAFE_OPEN_ORIGIN_CLAIM, claim_va, ORIGIN_CLAIM_BYTES]
     let _ = wd_invoke_watch_hr_unlocked(p_attr, 10u64, au)
@@ -181,7 +182,7 @@ priv fn zone_check_file_unlocked(
     has_source: bool,
     source_z: [u16],
     in_flags: u32,
-) -> Result<(u32, i32), i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost, WinstorageDStateLease } {
+) -> Result<(u32, i32), i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost, WinstorageDStateLease, win32_rt_base.GuestIo } {
     let dw_flags = in_flags
     let policy = invoke_zone_check(path_z)?
     if policy == URLPOLICY_QUERY {
@@ -222,7 +223,7 @@ priv fn check_smart_screen_inner_unlocked(
     punk_site: u64,
     pae: u64,
     f_force_prompt: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost, WinstorageDStateLease } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost, WinstorageDStateLease, win32_rt_base.GuestIo } {
     let alt_file = match read_wide_watched_inner(psz_alt_file, true) { .Ok(v) => v, .Err(hr) => return hr }
     let source = match read_wide_watched_inner(psz_source, true) { .Ok(v) => v, .Err(hr) => return hr }
     let s0: [u64; 1] = [0u64]
@@ -259,7 +260,7 @@ priv fn check_smart_screen_inner_unlocked(
     }
     let aa: [u64; 3] = [psi, SFGAO_FILE_OR_SYMLINK_MASK.to_u64(), stage]
     let attrs_ret = wd_invoke_fn_unlocked(get_attrs, aa)
-    let attrs = port_guest_mem.GuestMemSys.rd_u32(stage)
+    let attrs = (win32_rt_base.rd_u32_io(stage) ?? 0u32)
     let attrs_hr: i32 = match attrs_ret {
         .Some(r) => (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
         .None => E_FAIL
@@ -275,10 +276,10 @@ priv fn check_smart_screen_inner_unlocked(
         .Ok(t) => t
         .Err(hr) => { wd_view_free_unlocked(stage, fb); return hr }
     }
-    port_guest_mem.GuestMemSys.wr_u64(stage + 8u64, 0u64)
+    let _ = win32_rt_base.wr_u64_io(stage + 8u64, 0u64)
     let an: [u64; 3] = [psi, SIGDN_FILESYSPATH, stage + 8u64]
     let name_ret = wd_invoke_fn_unlocked(get_name, an)
-    let raw_file = port_guest_mem.GuestMemSys.rd_u64(stage + 8u64)
+    let raw_file = (win32_rt_base.rd_u64_io(stage + 8u64) ?? 0u64)
     wd_view_free_unlocked(stage, fb)
     let name_hr: i32 = match name_ret {
         .Some(r) => (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
@@ -330,7 +331,7 @@ priv fn check_smart_screen_inner_unlocked(
 
 priv fn check_smart_screen_with_alt_file_unlocked(
     a: Win64Args,
-) -> WinstorageDUnlockedResult needs { port_guest_mem.GuestMemSys, WinstorageDHost, WinstorageDStateLease } {
+) -> WinstorageDUnlockedResult needs { port_guest_mem.GuestMemSys, WinstorageDHost, WinstorageDStateLease, win32_rt_base.GuestIo } {
     let .Some(st) = WinstorageDStateLease.take() else { return .StateUnavailable }
     if st.destroyed {
         WinstorageDStateLease.put(move st)

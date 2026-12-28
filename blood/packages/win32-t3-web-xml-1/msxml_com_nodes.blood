@@ -48,7 +48,8 @@ pub fn xml_doc_add_ref(mut st: WebXml1State, doc_id: u32) {
 }
 
 pub fn xml_doc_release(mut st: WebXml1State, doc_id: u32) needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let .Some(d) = st.xml_docs.remove(doc_id) else { return }
     if d.ref_count > 1u32 {
@@ -63,7 +64,8 @@ pub fn xml_doc_release(mut st: WebXml1State, doc_id: u32) needs {
 }
 
 pub fn xml_dispose_node(mut st: WebXml1State, base: u64) needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     if st.xml_nodes.remove(base) is .Some(rec) {
         xml_doc_release(mut st, rec.doc_id)
@@ -71,7 +73,8 @@ pub fn xml_dispose_node(mut st: WebXml1State, base: u64) needs {
 }
 
 pub fn xml_dispose_nlist(mut st: WebXml1State, base: u64) needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     if st.xml_nlists.remove(base) is .Some(rec) {
         xml_doc_release(mut st, rec.doc_id)
@@ -79,7 +82,8 @@ pub fn xml_dispose_nlist(mut st: WebXml1State, base: u64) needs {
 }
 
 pub fn xml_dispose_nev(mut st: WebXml1State, base: u64) needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     if st.xml_nevs.remove(base) is .Some(rec) {
         xml_doc_release(mut st, rec.doc_id)
@@ -87,7 +91,8 @@ pub fn xml_dispose_nev(mut st: WebXml1State, base: u64) needs {
 }
 
 pub fn xml_dispose_nmap(mut st: WebXml1State, base: u64) needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     if st.xml_nmaps.remove(base) is .Some(rec) {
         xml_doc_release(mut st, rec.doc_id)
@@ -127,7 +132,7 @@ pub fn create_node_wrapper_for_snapshot(
     doc_epoch: u64,
     node_id: u64,
     kind: i32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !st.xml_docs.contains(doc_id) { return 0u64 }
     let vt = xml_vtbl_for_kind(kind)
     let base = alloc_obj(mut st, OKIND_XML_NODE, [vt])
@@ -141,7 +146,8 @@ pub fn create_node_wrapper_for_snapshot(
 }
 
 pub fn create_node_wrapper(mut st: WebXml1State, doc_id: u32, node_id: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let .Some(d) = st.xml_docs.get_view(doc_id) else { return 0u64 }
     let kind = if node_id < d.nodes.len() { d.nodes[node_id].kind } else { NODE_ELEMENT }
@@ -154,7 +160,7 @@ pub fn create_live_node_wrapper(
     doc_id: u32,
     doc_epoch: u64,
     node_id: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(d) = st.xml_docs.get_view(doc_id) else { return 0u64 }
     if !doc_is_live_node(d, doc_epoch, node_id) { return 0u64 }
     let kind = d.nodes[node_id].kind
@@ -163,7 +169,8 @@ pub fn create_live_node_wrapper(
 }
 
 pub fn create_parse_error(mut st: WebXml1State, move info: ParseErrorInfo) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let base = alloc_obj(mut st, OKIND_XML_PERR, [VT_XML_PERR])
     if base == 0u64 { return 0u64 }
@@ -171,7 +178,7 @@ pub fn create_parse_error(mut st: WebXml1State, move info: ParseErrorInfo) -> u6
     base
 }
 
-pub fn create_dom_impl(mut st: WebXml1State) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn create_dom_impl(mut st: WebXml1State) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     alloc_obj(mut st, OKIND_XML_IMPL, [VT_XML_IMPL])
 }
 
@@ -181,7 +188,7 @@ pub fn create_node_enum(
     doc_epoch: u64,
     move nodes: Vec<u64>,
     pos: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let base = alloc_obj(mut st, OKIND_XML_NEV, [VT_XML_NEV])
     if base == 0u64 { return 0u64 }
     xml_doc_add_ref(mut st, doc_id)
@@ -194,7 +201,7 @@ pub fn create_node_list(
     doc_id: u32,
     doc_epoch: u64,
     move nodes: Vec<u64>,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let base = alloc_obj(mut st, OKIND_XML_NLIST, [VT_XML_NLIST])
     if base == 0u64 { return 0u64 }
     xml_doc_add_ref(mut st, doc_id)
@@ -207,7 +214,7 @@ pub fn create_named_map(
     doc_id: u32,
     doc_epoch: u64,
     elem_id: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let base = alloc_obj(mut st, OKIND_XML_NMAP, [VT_XML_NMAP])
     if base == 0u64 { return 0u64 }
     xml_doc_add_ref(mut st, doc_id)
@@ -220,7 +227,8 @@ pub fn create_named_map(
 // ---------------------------------------------------------------------------
 
 pub fn xml_pe_i32(st: WebXml1State, a: Win64Args, field: u8) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_XML_PERR)
     if base == 0u64 || a.rdx == 0u64 || !accessible_bytes(a.rdx, 4u64, true) {
@@ -238,7 +246,8 @@ pub fn xml_pe_i32(st: WebXml1State, a: Win64Args, field: u8) -> u64 needs {
 }
 
 pub fn xml_pe_str(mut st: WebXml1State, a: Win64Args, field: u8) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_XML_PERR)
     if base == 0u64 || a.rdx == 0u64 || !accessible_bytes(a.rdx, 8u64, true) {
@@ -257,7 +266,8 @@ pub fn xml_pe_str(mut st: WebXml1State, a: Win64Args, field: u8) -> u64 needs {
 }
 
 pub fn xml_pe_xpath(mut st: WebXml1State, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     if a.rdx == 0u64 || !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
     let b = alloc_bstr(mut st, "")
@@ -265,12 +275,12 @@ pub fn xml_pe_xpath(mut st: WebXml1State, a: Win64Args) -> u64 needs {
     ret_i32(S_FALSE)
 }
 
-pub fn xml_pe_param(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+pub fn xml_pe_param(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host, win32_rt_base.GuestIo } {
     wr_null_out(a.r8)
     ret_i32(E_INVALIDARG)
 }
 
-pub fn xml_pe_param_cnt(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+pub fn xml_pe_param_cnt(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host, win32_rt_base.GuestIo } {
     if a.rdx == 0u64 || !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
     wr_i32(a.rdx, 0i32)
     ret_i32(S_OK)
@@ -280,7 +290,7 @@ pub fn xml_pe_param_cnt(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys,
 // IXMLDOMImplementation
 // ---------------------------------------------------------------------------
 
-pub fn xml_impl_has_feature(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+pub fn xml_impl_has_feature(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host, win32_rt_base.GuestIo } {
     if a.rdx == 0u64 || a.r9 == 0u64 || !accessible_bytes(a.r9, 2u64, true) {
         return ret_i32(E_INVALIDARG)
     }
@@ -297,7 +307,8 @@ pub fn xml_impl_has_feature(a: Win64Args) -> u64 needs { port_guest_mem.GuestMem
 // ---------------------------------------------------------------------------
 
 pub fn xml_nev_next(mut st: WebXml1State, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_XML_NEV)
     let celt = low_u32(a.rdx)
@@ -358,7 +369,8 @@ pub fn xml_nev_reset(mut st: WebXml1State, a: Win64Args) -> u64 {
 }
 
 pub fn xml_nev_clone(mut st: WebXml1State, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     wr_null_out(a.rdx)
     let base = resolve_obj_base(st, a.rcx, OKIND_XML_NEV)
@@ -381,7 +393,8 @@ pub fn xml_nev_clone(mut st: WebXml1State, a: Win64Args) -> u64 needs {
 // ---------------------------------------------------------------------------
 
 pub fn xml_nl_item(mut st: WebXml1State, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     wr_null_out(a.r8)
     let base = resolve_obj_base(st, a.rcx, OKIND_XML_NLIST)
@@ -401,7 +414,8 @@ pub fn xml_nl_item(mut st: WebXml1State, a: Win64Args) -> u64 needs {
 }
 
 pub fn xml_nl_len(st: WebXml1State, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_XML_NLIST)
     if base == 0u64 || a.rdx == 0u64 || !accessible_bytes(a.rdx, 4u64, true) {
@@ -413,7 +427,8 @@ pub fn xml_nl_len(st: WebXml1State, a: Win64Args) -> u64 needs {
 }
 
 pub fn xml_nl_next(mut st: WebXml1State, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     wr_null_out(a.rdx)
     let base = resolve_obj_base(st, a.rcx, OKIND_XML_NLIST)
@@ -446,7 +461,8 @@ pub fn xml_nl_reset(mut st: WebXml1State, a: Win64Args) -> u64 {
 }
 
 pub fn xml_nl_new_enum(mut st: WebXml1State, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     wr_null_out(a.rdx)
     let base = resolve_obj_base(st, a.rcx, OKIND_XML_NLIST)
@@ -464,7 +480,8 @@ pub fn xml_nl_new_enum(mut st: WebXml1State, a: Win64Args) -> u64 needs {
 }
 
 pub fn xml_nl_peek(mut st: WebXml1State, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     wr_null_out(a.rdx)
     let base = resolve_obj_base(st, a.rcx, OKIND_XML_NLIST)
@@ -499,7 +516,8 @@ priv fn find_qualified_attr(d: XmlDocument, elem_id: u64, local: str, uri: str) 
 }
 
 pub fn xml_nm_get(mut st: WebXml1State, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     wr_null_out(a.r8)
     let base = resolve_obj_base(st, a.rcx, OKIND_XML_NMAP)
@@ -523,7 +541,8 @@ pub fn xml_nm_get(mut st: WebXml1State, a: Win64Args) -> u64 needs {
 }
 
 pub fn xml_nm_set(mut st: WebXml1State, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     wr_null_out(a.r8)
     let base = resolve_obj_base(st, a.rcx, OKIND_XML_NMAP)
@@ -548,7 +567,8 @@ pub fn xml_nm_set(mut st: WebXml1State, a: Win64Args) -> u64 needs {
 }
 
 pub fn xml_nm_rem(mut st: WebXml1State, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     wr_null_out(a.r8)
     let base = resolve_obj_base(st, a.rcx, OKIND_XML_NMAP)
@@ -571,7 +591,8 @@ pub fn xml_nm_rem(mut st: WebXml1State, a: Win64Args) -> u64 needs {
 }
 
 pub fn xml_nm_item(mut st: WebXml1State, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     wr_null_out(a.r8)
     let base = resolve_obj_base(st, a.rcx, OKIND_XML_NMAP)
@@ -597,7 +618,8 @@ pub fn xml_nm_item(mut st: WebXml1State, a: Win64Args) -> u64 needs {
 }
 
 pub fn xml_nm_len(st: WebXml1State, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_XML_NMAP)
     if base == 0u64 || a.rdx == 0u64 || !accessible_bytes(a.rdx, 4u64, true) {
@@ -613,7 +635,8 @@ pub fn xml_nm_len(st: WebXml1State, a: Win64Args) -> u64 needs {
 }
 
 pub fn xml_nm_get_q(mut st: WebXml1State, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     wr_null_out(a.r9)
     let base = resolve_obj_base(st, a.rcx, OKIND_XML_NMAP)
@@ -637,7 +660,8 @@ pub fn xml_nm_get_q(mut st: WebXml1State, a: Win64Args) -> u64 needs {
 }
 
 pub fn xml_nm_rem_q(mut st: WebXml1State, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     wr_null_out(a.r9)
     let base = resolve_obj_base(st, a.rcx, OKIND_XML_NMAP)
@@ -672,7 +696,8 @@ pub fn xml_nm_rem_q(mut st: WebXml1State, a: Win64Args) -> u64 needs {
 }
 
 pub fn xml_nm_next(mut st: WebXml1State, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     wr_null_out(a.rdx)
     let base = resolve_obj_base(st, a.rcx, OKIND_XML_NMAP)
@@ -705,7 +730,8 @@ pub fn xml_nm_reset(mut st: WebXml1State, a: Win64Args) -> u64 {
 }
 
 pub fn xml_nm_new_enum(mut st: WebXml1State, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     wr_null_out(a.rdx)
     let base = resolve_obj_base(st, a.rcx, OKIND_XML_NMAP)

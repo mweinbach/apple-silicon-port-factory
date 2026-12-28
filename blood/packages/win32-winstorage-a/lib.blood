@@ -241,7 +241,7 @@ pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.Gue
             if a.stack_args_va == 0u64 { return 0u64 }
             let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
             let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
-            guest_rd_u64(va) ?? 0u64
+            (try port_guest_mem.rd_u64(va)).ok() ?? 0u64
         }
     }
 }
@@ -495,10 +495,10 @@ pub fn alloc_com_header(
     .Some(base)
 }
 
-pub fn free_com_header(mut st: WinstorageAState, base: u64, num_views: u32) needs { port_guest_mem.GuestMemSys } {
+pub fn free_com_header(mut st: WinstorageAState, base: u64, num_views: u32) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     for i in 0u64..num_views.to_u64() {
         let _ = st.com_map.remove(base + i * 8u64)
-        let _ = (try port_guest_mem.wr_u64(base + i * 8u64, 0u64)).is_ok()
+        let _ = win32_rt_base.wr_u64_io(base + i * 8u64, 0u64)
     }
     let _ = st.com_spans.remove(base)
     if st.retired_headers.len() < RETIRED_HEADER_LIMIT {
@@ -539,7 +539,7 @@ pub fn simple_add_ref(mut st: WinstorageAState, id: u32) -> u32 {
     next
 }
 
-pub fn simple_release(mut st: WinstorageAState, e: ComEntry) -> u32 needs { port_guest_mem.GuestMemSys } {
+pub fn simple_release(mut st: WinstorageAState, e: ComEntry) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let cur = st.simple_refs.lookup(e.id) ?? 0u32
     if cur <= 1u32 {
         let _ = st.simple_refs.remove(e.id)

@@ -221,7 +221,7 @@ priv fn je_bump(mut ev: JsEvalCtx) -> Option<JsTok> {
 priv fn je_eval_stmt(
     mut st: WebXml2State,
     mut ev: JsEvalCtx,
-) -> Result<ScriptVal, str> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> Result<ScriptVal, str> needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     if je_peek(ev) is .Some(.Ident(kw)) {
         if kw == "var" || kw == "let" || kw == "const" {
             let _ = je_bump(mut ev)
@@ -252,7 +252,7 @@ priv fn je_eval_stmt(
 priv fn je_eval_expr(
     mut st: WebXml2State,
     mut ev: JsEvalCtx,
-) -> Result<ScriptVal, str> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> Result<ScriptVal, str> needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     if ev.depth >= MAX_JS_EVAL_DEPTH { return .Err("max recursion depth exceeded") }
     ev.depth += 1u32
     let res = je_eval_expr_inner(mut st, mut ev)
@@ -263,7 +263,7 @@ priv fn je_eval_expr(
 priv fn je_eval_expr_inner(
     mut st: WebXml2State,
     mut ev: JsEvalCtx,
-) -> Result<ScriptVal, str> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> Result<ScriptVal, str> needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     if ev.pos + 1u64 < ev.toks.len() {
         if ev.toks[ev.pos] is .Ident(name) && ev.toks[ev.pos + 1u64] is .Assign {
             let nm = name.clone()
@@ -299,7 +299,7 @@ priv fn je_eval_expr_inner(
 priv fn je_eval_or(
     mut st: WebXml2State,
     mut ev: JsEvalCtx,
-) -> Result<ScriptVal, str> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> Result<ScriptVal, str> needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     let lhs = je_eval_and(mut st, mut ev)?
     while je_peek(ev) is .Some(.OrOr) {
         let _ = je_bump(mut ev)
@@ -317,7 +317,7 @@ priv fn je_eval_or(
 priv fn je_eval_and(
     mut st: WebXml2State,
     mut ev: JsEvalCtx,
-) -> Result<ScriptVal, str> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> Result<ScriptVal, str> needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     let lhs = je_eval_eq(mut st, mut ev)?
     while je_peek(ev) is .Some(.AndAnd) {
         let _ = je_bump(mut ev)
@@ -339,7 +339,7 @@ priv fn sv_is_num(v: ScriptVal) -> bool {
 priv fn je_eval_eq(
     mut st: WebXml2State,
     mut ev: JsEvalCtx,
-) -> Result<ScriptVal, str> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> Result<ScriptVal, str> needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     let lhs = je_eval_rel(mut st, mut ev)?
     while je_peek(ev) is .Some(op) {
         let is_loose = op is .EqEq || op is .NotEq
@@ -374,7 +374,7 @@ priv fn je_eval_eq(
 priv fn je_eval_rel(
     mut st: WebXml2State,
     mut ev: JsEvalCtx,
-) -> Result<ScriptVal, str> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> Result<ScriptVal, str> needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     let lhs = je_eval_add(mut st, mut ev)?
     while je_peek(ev) is .Some(op) {
         let kind: u8 = match op {
@@ -414,7 +414,7 @@ priv fn je_eval_rel(
 priv fn je_eval_add(
     mut st: WebXml2State,
     mut ev: JsEvalCtx,
-) -> Result<ScriptVal, str> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> Result<ScriptVal, str> needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     let lhs = je_eval_mul(mut st, mut ev)?
     while je_peek(ev) is .Some(op) {
         let is_add = op is .Plus
@@ -440,7 +440,7 @@ priv fn je_eval_add(
 priv fn je_eval_mul(
     mut st: WebXml2State,
     mut ev: JsEvalCtx,
-) -> Result<ScriptVal, str> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> Result<ScriptVal, str> needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     let lhs = je_eval_unary(mut st, mut ev)?
     while je_peek(ev) is .Some(op) {
         let kind: u8 = match op {
@@ -469,7 +469,7 @@ priv fn je_eval_mul(
 priv fn je_eval_unary(
     mut st: WebXml2State,
     mut ev: JsEvalCtx,
-) -> Result<ScriptVal, str> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> Result<ScriptVal, str> needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     if ev.depth >= MAX_JS_EVAL_DEPTH { return .Err("max recursion depth exceeded") }
     ev.depth += 1u32
     let res = match je_peek(ev) {
@@ -533,7 +533,7 @@ priv fn je_eval_unary(
 priv fn je_eval_args(
     mut st: WebXml2State,
     mut ev: JsEvalCtx,
-) -> Result<Vec<ScriptVal>, str> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> Result<Vec<ScriptVal>, str> needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     let args: Vec<ScriptVal> = []
     if !(je_peek(ev) is .Some(.RParen)) {
         loop {
@@ -589,7 +589,7 @@ priv fn eval_js_method(recv: ScriptVal, method: str, args: [ScriptVal]) -> Scrip
 priv fn je_eval_postfix(
     mut st: WebXml2State,
     mut ev: JsEvalCtx,
-) -> Result<ScriptVal, str> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> Result<ScriptVal, str> needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     let val = je_eval_primary(mut st, mut ev)?
     while je_peek(ev) is .Some(.Dot) {
         let _ = je_bump(mut ev)
@@ -626,7 +626,7 @@ priv fn je_eval_postfix(
 priv fn je_eval_primary(
     mut st: WebXml2State,
     mut ev: JsEvalCtx,
-) -> Result<ScriptVal, str> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> Result<ScriptVal, str> needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     match je_bump(mut ev) {
         .Some(.Num(x)) => .Ok(num_to_sv(x))
         .Some(.Str(s)) => .Ok(.Str(move s))
@@ -714,7 +714,7 @@ priv fn eval_js_source(
     mut st: WebXml2State,
     src: str,
     sid: u32,
-) -> Result<ScriptVal, str> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> Result<ScriptVal, str> needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     let toks = lex_js(src)?
     let ev = JsEvalCtx { toks: move toks, pos: 0u64, sid, depth: 0u32 }
     let last: ScriptVal = .Empty
@@ -758,7 +758,7 @@ priv struct ActiveScriptData {
 priv fn notify_site_state(
     site_va: u64,
     new_state: i32,
-) needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     if site_va != 0u64 {
         let _ = call_ext_com3(site_va, 7u64, i32_to_rax(new_state), 0u64, 0u64)
     }
@@ -773,7 +773,7 @@ priv fn create_active_script_engine(
     build: i32,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     let sid = alloc_disp_store(mut st, false)
     let did = low_u32(st.active_scripts.len())
     let tid = WebXml2Host.current_tid()
@@ -805,7 +805,7 @@ priv fn create_active_script_engine(
 priv fn release_active_script_data(
     mut st: WebXml2State,
     did: u32,
-) needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     let i = did.to_u64()
     if i >= st.active_scripts.len() || !st.active_scripts[i].live { return }
     st.active_scripts[i].live = false
@@ -833,7 +833,7 @@ priv fn dispatch_vt_active_script(
     mut st: WebXml2State,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     let .Some(did) = resolve_kind_data(st, a.rcx, .ActiveScript) else {
         return hr_some(E_INVALIDARG)
     }
@@ -1054,7 +1054,7 @@ priv fn jscript_dll_get_class_object(
     rclsid: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(clsid) = read_guid(rclsid) else { return E_INVALIDARG }

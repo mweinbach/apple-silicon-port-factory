@@ -376,7 +376,7 @@ priv fn xrl_commit_attrs(
     mut st: WebXml1State,
     mut r: XrlReader,
     raw: [XrlAttrRaw],
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     for i in 0u64..raw.len() {
         let a = raw[i]
         let qn = xrl_intern(mut st, mut r, a.qname)
@@ -398,7 +398,7 @@ priv fn xrl_commit_attrs(
     }
 }
 
-priv fn xrl_parse_pi_or_decl(mut st: WebXml1State, mut r: XrlReader) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn xrl_parse_pi_or_decl(mut st: WebXml1State, mut r: XrlReader) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let was_initial = r.read_state == XRL_RS_INITIAL && r.node_line == 1u32 && r.node_col == 1u32
     xrl_skip_n(mut r, 2u64) // "<?"
     let .Some(target) = xrl_read_name(mut r) else { return xrl_fail(mut st, mut r, XRL_WC_E_NAME) }
@@ -449,7 +449,7 @@ priv fn xrl_parse_pi_or_decl(mut st: WebXml1State, mut r: XrlReader) -> i32 need
     S_OK
 }
 
-priv fn xrl_parse_comment(mut st: WebXml1State, mut r: XrlReader) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn xrl_parse_comment(mut st: WebXml1State, mut r: XrlReader) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     xrl_skip_n(mut r, 4u64) // "<!--"
     let start = r.pos
     while r.pos < r.chars.len() && !xrl_starts_ascii(r.chars.view_of(), r.pos, "-->") {
@@ -464,7 +464,7 @@ priv fn xrl_parse_comment(mut st: WebXml1State, mut r: XrlReader) -> i32 needs {
     S_OK
 }
 
-priv fn xrl_parse_cdata(mut st: WebXml1State, mut r: XrlReader) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn xrl_parse_cdata(mut st: WebXml1State, mut r: XrlReader) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     xrl_skip_n(mut r, 9u64) // "<![CDATA["
     let start = r.pos
     while r.pos < r.chars.len() && !xrl_starts_ascii(r.chars.view_of(), r.pos, "]]>") {
@@ -478,7 +478,7 @@ priv fn xrl_parse_cdata(mut st: WebXml1State, mut r: XrlReader) -> i32 needs { p
     S_OK
 }
 
-priv fn xrl_parse_doctype(mut st: WebXml1State, mut r: XrlReader) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn xrl_parse_doctype(mut st: WebXml1State, mut r: XrlReader) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if r.dtd_processing == 0i64 { return xrl_fail(mut st, mut r, XRL_WC_E_DTDPROHIBITED) }
     xrl_skip_n(mut r, 9u64)
     let _ = xrl_skip_ws(mut r)
@@ -505,7 +505,7 @@ priv fn xrl_parse_doctype(mut st: WebXml1State, mut r: XrlReader) -> i32 needs {
     xrl_fail(mut st, mut r, XRL_MX_E_INPUTEND)
 }
 
-priv fn xrl_parse_end_element(mut st: WebXml1State, mut r: XrlReader) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn xrl_parse_end_element(mut st: WebXml1State, mut r: XrlReader) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     xrl_skip_n(mut r, 2u64) // "</"
     let .Some(qn) = xrl_read_name(mut r) else { return xrl_fail(mut st, mut r, XRL_WC_E_NAME) }
     let _ = xrl_skip_ws(mut r)
@@ -524,7 +524,7 @@ priv fn xrl_parse_end_element(mut st: WebXml1State, mut r: XrlReader) -> i32 nee
     S_OK
 }
 
-priv fn xrl_parse_start_element(mut st: WebXml1State, mut r: XrlReader) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn xrl_parse_start_element(mut st: WebXml1State, mut r: XrlReader) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if r.conformance == 2i64 && r.root_closed { return xrl_fail(mut st, mut r, XRL_WC_E_ROOTELEMENT) }
     let _ = xrl_bump(mut r) // '<'
     let .Some(qn) = xrl_read_name(mut r) else { return xrl_fail(mut st, mut r, XRL_WC_E_NAME) }
@@ -614,7 +614,7 @@ priv fn xrl_parse_start_element(mut st: WebXml1State, mut r: XrlReader) -> i32 n
     S_OK
 }
 
-priv fn xrl_parse_text(mut st: WebXml1State, mut r: XrlReader) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn xrl_parse_text(mut st: WebXml1State, mut r: XrlReader) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let out = std.bytes.Bytes.new()
     let all_ws = true
     while r.pos < r.chars.len() && r.chars[r.pos] != 60u32 {
@@ -638,7 +638,7 @@ priv fn xrl_parse_text(mut st: WebXml1State, mut r: XrlReader) -> i32 needs { po
     S_OK
 }
 
-priv fn xrl_parse_next(mut st: WebXml1State, mut r: XrlReader) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn xrl_parse_next(mut st: WebXml1State, mut r: XrlReader) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if r.pop_pending {
         r.pop_pending = false
         if (try r.elems.pop()) is .Ok(frame) {

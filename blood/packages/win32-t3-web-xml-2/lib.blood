@@ -535,7 +535,7 @@ priv fn populate_vtables(
 
 priv fn ensure_static_page(
     mut st: WebXml2State,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if st.destroyed { return .None }
     if st.static_page_va != 0u64 { return .Some(st.static_page_va) }
     let ps = host_page_size()
@@ -569,7 +569,7 @@ priv fn spawn_com_multi(
     kind: ObjKind,
     ifaces: [u64],
     data_id: u32,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ifaces.len() == 0u64 { return .None }
     let _ = ensure_static_page(mut st)?
     let bytes = ifaces.len() * 8u64
@@ -611,7 +611,7 @@ priv fn spawn_com_single(
     kind: ObjKind,
     iface: u64,
     data_id: u32,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let arr: [u64; 1] = [iface]
     spawn_com_multi(mut st, dll_grp, kind, arr, data_id)
 }
@@ -639,7 +639,7 @@ priv fn com_add_ref_va(mut st: WebXml2State, va: u64) -> u32 {
 priv fn finalize_obj_slot(
     mut st: WebXml2State,
     obj_id: u32,
-) needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     let oi = obj_id.to_u64()
     if oi >= st.objs.len() { return }
     let slot = st.objs[oi]
@@ -730,7 +730,7 @@ priv fn finalize_obj_slot(
 priv fn com_release_va(
     mut st: WebXml2State,
     va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     let .Some(r) = resolve_obj_ref(st, va) else { return 0u32 }
     let oi = r.obj_id.to_u64()
     if st.objs[oi].refs > 1u32 {
@@ -846,7 +846,7 @@ priv fn com_qi_va(
     va: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(r) = resolve_obj_ref(st, va) else { return E_INVALIDARG }
@@ -864,7 +864,7 @@ priv fn qi_and_release_new(
     obj_opt: Option<u64>,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     let .Some(obj) = obj_opt else { return E_OUTOFMEMORY }
     let hr = com_qi_va(mut st, obj, riid, ppv)
     let _ = com_release_va(mut st, obj)
@@ -877,7 +877,7 @@ priv fn cf_create_instance(
     outer: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     if outer != 0u64 { return CLASS_E_NOAGGREGATION }
@@ -967,7 +967,7 @@ priv fn dispatch_vt_common(
     mut st: WebXml2State,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     match slot {
         0u32 => hr_some(com_qi_va(mut st, a.rcx, a.rdx, a.r8))
         1u32 => .Some(com_add_ref_va(mut st, a.rcx).to_u64())
@@ -1016,7 +1016,7 @@ priv fn dll_can_unload_now_grp(st: WebXml2State, grp: u8) -> i32 {
 /// Idempotent.
 pub fn WebXml2State.destroy_with_host(
     mut st: WebXml2State,
-) needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     if st.destroyed { return }
     for i in 0u64..st.opc_streams.len() {
         if st.opc_streams[i].live && st.opc_streams[i].is_file {

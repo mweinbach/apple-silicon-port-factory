@@ -633,7 +633,7 @@ priv fn build_all_vtable_slots() -> (Vec<u32>, Vec<u64>) {
     (move b, move o)
 }
 
-pub fn ensure_vtables(mut st: WebXml1State) -> bool needs { port_guest_mem.GuestMemSys } {
+pub fn ensure_vtables(mut st: WebXml1State) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if st.vtables_init { return true }
     if st.destroyed { return false }
     let (slots, offs) = build_all_vtable_slots()
@@ -712,7 +712,7 @@ priv fn alloc_obj_full(
     kind: u8,
     cf_kind: u8,
     vt_ids: [u64],
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !ensure_vtables(mut st) { return 0u64 }
     let n = vt_ids.len()
     let base = state_heap_alloc(mut st, n * 8u64, true)
@@ -727,7 +727,8 @@ priv fn alloc_obj_full(
 }
 
 pub fn alloc_obj(mut st: WebXml1State, kind: u8, vt_ids: [u64]) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     alloc_obj_full(mut st, kind, 0u8, vt_ids)
 }
@@ -843,7 +844,8 @@ priv fn resolve_iface_offset(st: WebXml1State, base: u64, kind: u8, iid: Guid) -
 }
 
 pub fn shared_qi(mut st: WebXml1State, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let iface = a.rcx
     let riid = a.rdx
@@ -874,7 +876,8 @@ pub fn shared_add_ref(mut st: WebXml1State, a: Win64Args) -> u64 {
 }
 
 priv fn dispose_obj(mut st: WebXml1State, base: u64, kind: u8) needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     match kind {
         1u8 => bui_dispose_ac(mut st, base)
@@ -907,7 +910,8 @@ priv fn dispose_obj(mut st: WebXml1State, base: u64, kind: u8) needs {
 }
 
 pub fn shared_release(mut st: WebXml1State, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let .Some(ie) = st.iface_to_obj.lookup(a.rcx) else { return 0u64 }
     let .Some(hdr) = st.objs.remove(ie.base) else { return 0u64 }
@@ -927,7 +931,8 @@ pub fn shared_release(mut st: WebXml1State, a: Win64Args) -> u64 needs {
 }
 
 pub fn qi_and_release_new(mut st: WebXml1State, base: u64, riid: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let hr = low_u32(shared_qi(mut st, Win64Args.from_host_call(base, riid, ppv, 0u64, 0u64))).cast_signed()
     let _ = shared_release(mut st, Win64Args.from_host_call(base, 0u64, 0u64, 0u64, 0u64))
@@ -935,7 +940,8 @@ pub fn qi_and_release_new(mut st: WebXml1State, base: u64, riid: u64, ppv: u64) 
 }
 
 pub fn spawn_class_factory(mut st: WebXml1State, cf_kind: u8, riid: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let cf = alloc_obj_full(mut st, OKIND_CF, cf_kind, [VT_CF])
     if cf == 0u64 { return E_OUTOFMEMORY }
@@ -947,7 +953,8 @@ pub fn spawn_class_factory(mut st: WebXml1State, cf_kind: u8, riid: u64, ppv: u6
 // ---------------------------------------------------------------------------
 
 pub fn shared_cf_create(mut st: WebXml1State, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let outer = a.rdx
     let riid = a.r8
@@ -1000,7 +1007,8 @@ pub fn shared_cf_lock(mut st: WebXml1State, a: Win64Args) -> u64 {
 }
 
 pub fn shared_disp_get_tinfo_count(a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     if a.rdx == 0u64 || !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
     wr_u32(a.rdx, 0u32)
@@ -1008,14 +1016,16 @@ pub fn shared_disp_get_tinfo_count(a: Win64Args) -> u64 needs {
 }
 
 pub fn shared_disp_get_tinfo(a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     wr_null_out(a.r9)
     ret_i32(E_NOTIMPL)
 }
 
 pub fn shared_disp_get_ids_none(a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let cnames = low_u32(a.r9).to_u64()
     let rgdispid = a.arg(5u64)
@@ -1035,7 +1045,8 @@ pub fn shared_disp_invoke_none() -> u64 {
 }
 
 pub fn shared_ret_notimpl_out(a: Win64Args, out_idx: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     wr_null_out(a.arg(out_idx))
     ret_i32(E_NOTIMPL)

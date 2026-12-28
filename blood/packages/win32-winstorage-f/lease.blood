@@ -36,7 +36,7 @@ pub enum WinStorageFUnlockedResult {
 priv fn invoke_target_unlocked(
     fn_va: u64,
     args: [u64],
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease, win32_rt_base.GuestIo } {
     if is_com_vtable_va(fn_va) {
         let slot = (fn_va - COM_VTABLE_BASE) / DISPATCH_STRIDE
         if slot >= 88u64 && slot < 104u64 {
@@ -56,7 +56,7 @@ priv fn com_call_hr_unlocked(
     obj_va: u64,
     slot: u64,
     extra: [u64],
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease, win32_rt_base.GuestIo } {
     let fn_va = match com_method_hr(obj_va, slot) {
         .Ok(v) => v
         .Err(hr) => return hr
@@ -71,7 +71,8 @@ priv fn com_call_hr_unlocked(
 }
 
 priv fn com_call_release_unlocked(obj_va: u64) needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease
+    port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease,
+    win32_rt_base.GuestIo
 } {
     if obj_va == 0u64 { return }
     let empty: [u64; 0] = []
@@ -79,7 +80,8 @@ priv fn com_call_release_unlocked(obj_va: u64) needs {
 }
 
 priv fn status_unpin_unlocked(this: u64) needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease
+    port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(state) = WinStorageFStateLease.take() else { return }
     if state.destroyed {
@@ -106,7 +108,8 @@ priv fn status_unpin_unlocked(this: u64) needs {
 }
 
 priv fn status_release_unlocked(this: u64) -> WinStorageFUnlockedResult needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease
+    port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(state) = WinStorageFStateLease.take() else { return .StateUnavailable }
     if state.destroyed {
@@ -147,7 +150,8 @@ priv fn status_release_unlocked(this: u64) -> WinStorageFUnlockedResult needs {
 }
 
 priv fn status_should_show_unlocked(msg_guid: port_bytes.Guid) -> bool needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease
+    port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease,
+    win32_rt_base.GuestIo
 } {
     let guid_str = format_guid_braced_upper(msg_guid)
     let mgr_raw = match WinStorageFHost.co_create_instance(
@@ -189,7 +193,7 @@ priv fn status_get_message_id_unlocked(
     this: u64,
     pguid: u64,
     pflags: u64,
-) -> WinStorageFUnlockedResult needs { port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease } {
+) -> WinStorageFUnlockedResult needs { port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease, win32_rt_base.GuestIo } {
     let .Some(state) = WinStorageFStateLease.take() else { return .StateUnavailable }
     if state.destroyed {
         WinStorageFStateLease.put(move state)
@@ -240,7 +244,7 @@ priv fn status_get_message_id_unlocked(
         return .Handled(hr_rax(E_INVALIDARG))
     }
     guest_write_guid_raw(pguid, msg_guid)
-    port_guest_mem.GuestMemSys.wr_u32(pflags, 0u32)
+    let _ = win32_rt_base.wr_u32_io(pflags, 0u32)
     status_unpin_unlocked(this)
     .Handled(hr_rax(S_OK))
 }
@@ -248,7 +252,7 @@ priv fn status_get_message_id_unlocked(
 priv fn keys_call_hr_unlocked(
     target: u64,
     args: [u64],
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease, win32_rt_base.GuestIo } {
     match invoke_target_unlocked(target, args) {
         .Some(raw) => (raw & 0xFFFF_FFFFu64).to_u32().cast_signed()
         .None => E_NOTIMPL
@@ -262,7 +266,7 @@ priv fn keys_fill_loop_unlocked(
     ppks_watch: MethodWatch,
     pqr_watch: MethodWatch,
     stage: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease, win32_rt_base.GuestIo } {
     let count_ptr = stage + KEYS_OFF_COUNT
     let key_ptr = stage + KEYS_OFF_KEY
     let state_ptr = stage + KEYS_OFF_STATE
@@ -272,11 +276,11 @@ priv fn keys_fill_loop_unlocked(
         .Ok(t) => t
         .Err(hr) => return hr
     }
-    port_guest_mem.GuestMemSys.wr_u32(count_ptr, 0u32)
+    let _ = win32_rt_base.wr_u32_io(count_ptr, 0u32)
     let hr = keys_call_hr_unlocked(get_key_count, [ppks, count_ptr])
     if hr < 0i32 { return hr }
 
-    let count = port_guest_mem.GuestMemSys.rd_u32(count_ptr).cast_signed()
+    let count = (win32_rt_base.rd_u32_io(count_ptr) ?? 0u32).cast_signed()
     if count <= 0i32 { return hr }
     if count > KEYS_MAX_KEY_COUNT { return E_INVALIDARG }
 
@@ -299,9 +303,9 @@ priv fn keys_fill_loop_unlocked(
                 .Err(err_hr) => return err_hr
             }
             guest_write_pkey_raw(key_ptr, key)
-            port_guest_mem.GuestMemSys.wr_u32(state_ptr, PSC_NORMAL)
+            let _ = win32_rt_base.wr_u32_io(state_ptr, PSC_NORMAL)
             let state_hr = keys_call_hr_unlocked(get_state, [pqr, key_ptr, state_ptr])
-            state_hr < 0i32 || port_guest_mem.GuestMemSys.rd_u32(state_ptr) == PSC_DIRTY
+            state_hr < 0i32 || (win32_rt_base.rd_u32_io(state_ptr) ?? 0u32) == PSC_DIRTY
         }
 
         if should_set {
@@ -321,7 +325,7 @@ priv fn keys_fill_inner_unlocked(
     pqr: u64,
     ppks: u64,
     f_overwrite: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease, win32_rt_base.GuestIo } {
     let overwrite = f_overwrite == 1i32
     let ppks_watch = match method_watch_capture(ppks, [KEYS_SLOT_GET_KEY_COUNT, KEYS_SLOT_GET_KEY_AT]) {
         .Ok(w) => move w
@@ -359,7 +363,7 @@ priv fn storage_fill_result_with_null_for_keys_unlocked(
     pqr: u64,
     ppks: u64,
     f_overwrite: i32,
-) -> WinStorageFUnlockedResult needs { port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease } {
+) -> WinStorageFUnlockedResult needs { port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease, win32_rt_base.GuestIo } {
     let .Some(state) = WinStorageFStateLease.take() else { return .StateUnavailable }
     if state.destroyed {
         WinStorageFStateLease.put(move state)
@@ -389,6 +393,15 @@ pub fn try_dispatch_unlocked(
     va: u64,
     a: Win64Args,
 ) -> WinStorageFUnlockedResult needs { port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
+    }
+}
+
+pub fn try_dispatch_unlocked_io(
+    va: u64,
+    a: Win64Args,
+) -> WinStorageFUnlockedResult needs { port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease, win32_rt_base.GuestIo } {
     if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
         return match id {
             6u32 => storage_fill_result_with_null_for_keys_unlocked(a.rcx, a.rdx, a.i32(2u64))

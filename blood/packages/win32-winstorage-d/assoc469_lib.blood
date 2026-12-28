@@ -148,7 +148,8 @@ pub fn is_library_file_with_host(path: str) -> bool needs { WinstorageDHost } {
 }
 
 priv fn is_library_item(mut state: WinstorageDState, item: u64) -> Result<bool, i32> needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     let s0: [u64; 1] = [0u64]
     let watch = method_watch_capture(state, item, s0)?
@@ -174,7 +175,7 @@ priv fn is_library_item(mut state: WinstorageDState, item: u64) -> Result<bool, 
         return .Err(E_OUTOFMEMORY)
     }
     guest_write_guid_raw(stage, FMTID_NAMESPACE_CLSID)
-    port_guest_mem.GuestMemSys.wr_u32(stage + 16u64, 6u32)
+    let _ = win32_rt_base.wr_u32_io(stage + 16u64, 6u32)
     let args: [u64; 2] = [stage, stage + 20u64]
     let hr_res = invoke_watch_hr(mut state, method, 14u64, args)
     let clsid = guest_read_guid_raw(stage + 20u64)
@@ -188,7 +189,8 @@ priv fn is_library_item(mut state: WinstorageDState, item: u64) -> Result<bool, 
 }
 
 priv fn data_access_caches_invalidate_for_library(mut state: WinstorageDState, item: u64) needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     if !state.denial_cache.initialized { return }
     if state.assoc_depth >= ASSOC_MAX_REENTRANCY_DEPTH { return }

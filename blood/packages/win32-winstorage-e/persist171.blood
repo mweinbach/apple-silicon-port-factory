@@ -147,7 +147,8 @@ priv fn safe_extension(p: str) -> Option<str> {
 }
 
 priv fn read_wide_str_persist(ptr: u64, max_units: u64) -> Result<str, i32> needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     let units = match read_wide_units_bounded(ptr, max_units) {
         .Ok(u) => u
@@ -157,7 +158,8 @@ priv fn read_wide_str_persist(ptr: u64, max_units: u64) -> Result<str, i32> need
 }
 
 priv fn read_opt_wide_str_persist(ptr: u64, max_units: u64) -> Result<Option<str>, i32> needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     if ptr == 0u64 { return .Ok(.None) }
     match read_wide_str_persist(ptr, max_units) {
@@ -321,7 +323,8 @@ priv fn task_face_vtbl(vt: ComVtables, face: u64) -> u64 {
 }
 
 priv fn task_finalize_retired(mut state: WinStorageEState, idx: u64) needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     if !state.tasks[idx].alive || !state.tasks[idx].retired || state.tasks[idx].pins != 0u32 {
         return
@@ -339,7 +342,8 @@ priv fn task_finalize_retired(mut state: WinStorageEState, idx: u64) needs {
 }
 
 priv fn task_pin_iface(mut state: WinStorageEState, this: u64, face: u64) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     let off = face * 8u64
     if this == 0u64 || this < off || !state.vtables.initialized { return .None }
@@ -354,7 +358,8 @@ priv fn task_pin_iface(mut state: WinStorageEState, this: u64, face: u64) -> Opt
 }
 
 priv fn task_unpin(mut state: WinStorageEState, idx: u64) needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     state.tasks[idx].pins = sat_sub32(state.tasks[idx].pins, 1u32)
     if state.tasks[idx].retired && state.tasks[idx].pins == 0u32 {
@@ -363,7 +368,8 @@ priv fn task_unpin(mut state: WinStorageEState, idx: u64) needs {
 }
 
 priv fn task_add_ref_iface(mut state: WinStorageEState, this: u64, face: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(idx) = task_pin_iface(mut state, this, face) else { return 0u32 }
     state.tasks[idx].refs = sat_add32(state.tasks[idx].refs, 1u32)
@@ -373,7 +379,8 @@ priv fn task_add_ref_iface(mut state: WinStorageEState, this: u64, face: u64) ->
 }
 
 priv fn task_release_iface(mut state: WinStorageEState, this: u64, face: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     let off = face * 8u64
     if this == 0u64 || this < off { return 0u32 }
@@ -402,7 +409,7 @@ priv fn task_qi_iface(
     face: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
     if prepare_out_ptr(state, ppv_va) is .Err(hr) { return hr }
     let .Ok(iid) = read_guid_checked(riid_va) else { return E_POINTER }
     let .Some(idx) = task_pin_iface(mut state, this, face) else { return E_INVALIDARG }
@@ -431,13 +438,14 @@ priv fn task_qi_iface(
         task_unpin(mut state, idx)
         return E_POINTER
     }
-    port_guest_mem.GuestMemSys.wr_u64(ppv_va, out_ptr)
+    let _ = win32_rt_base.wr_u64_io(ppv_va, out_ptr)
     task_unpin(mut state, idx)
     S_OK
 }
 
 priv fn internal_resume_add_doc(mut state: WinStorageEState, idx: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     let h_shared = state.tasks[idx].h_shared
     state.tasks[idx].h_shared = 0u64
@@ -514,7 +522,8 @@ priv fn internal_resume_add_doc(mut state: WinStorageEState, idx: u64) -> i32 ne
 }
 
 priv fn run_task_once(mut state: WinStorageEState, idx: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     let cur = state.tasks[idx].task_state
     if cur == IRTIR_TASK_RUNNING { return S_FALSE }
@@ -528,7 +537,8 @@ priv fn run_task_once(mut state: WinStorageEState, idx: u64) -> i32 needs {
 }
 
 priv fn dispatch_task_runnable(mut state: WinStorageEState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => hresult_to_rax(task_qi_iface(mut state, a.rcx, 0u64, a.rdx, a.r8))
@@ -576,7 +586,8 @@ priv fn dispatch_task_runnable(mut state: WinStorageEState, slot: u64, a: Win64A
 }
 
 priv fn dispatch_task_sp(mut state: WinStorageEState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => hresult_to_rax(task_qi_iface(mut state, a.rcx, 1u64, a.rdx, a.r8))
@@ -598,7 +609,8 @@ priv fn dispatch_task_sp(mut state: WinStorageEState, slot: u64, a: Win64Args) -
 }
 
 priv fn dispatch_task_qc(mut state: WinStorageEState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => hresult_to_rax(task_qi_iface(mut state, a.rcx, 2u64, a.rdx, a.r8))
@@ -615,7 +627,8 @@ priv fn dispatch_task_qc(mut state: WinStorageEState, slot: u64, a: Win64Args) -
 }
 
 priv fn dispatch_task_cancel(mut state: WinStorageEState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => hresult_to_rax(task_qi_iface(mut state, a.rcx, 3u64, a.rdx, a.r8))
@@ -647,7 +660,7 @@ priv fn dispatch_task_cancel(mut state: WinStorageEState, slot: u64, a: Win64Arg
                 task_unpin(mut state, idx)
                 return hresult_to_rax(E_POINTER)
             }
-            port_guest_mem.GuestMemSys.wr_u64(a.rdx, dup)
+            let _ = win32_rt_base.wr_u64_io(a.rdx, dup)
             task_unpin(mut state, idx)
             hresult_to_rax(S_OK)
         }
@@ -656,7 +669,8 @@ priv fn dispatch_task_cancel(mut state: WinStorageEState, slot: u64, a: Win64Arg
 }
 
 priv fn dispatch_task_test(mut state: WinStorageEState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => hresult_to_rax(task_qi_iface(mut state, a.rcx, 4u64, a.rdx, a.r8))
@@ -677,7 +691,7 @@ priv fn ctask_add_doc_create(
     h_shared: u64,
     dw_proc_id: u32,
     pp_task: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
     if prepare_out_ptr(state, pp_task) is .Err(hr) { return hr }
     if h_shared == 0u64 { return E_FAIL }
     let cur_pid = WinStorageEHost.get_current_process_id()
@@ -725,7 +739,7 @@ priv fn ctask_add_doc_create(
     })
     state.task_by_va.insert(base, idx)
     state.task_live += 1u64
-    port_guest_mem.GuestMemSys.wr_u64(pp_task, base)
+    let _ = win32_rt_base.wr_u64_io(pp_task, base)
     S_OK
 }
 
@@ -734,7 +748,8 @@ priv fn ctask_add_doc_create(
 // ---------------------------------------------------------------------------
 
 priv fn persist_treat_as_folder(mut state: WinStorageEState, psi: u64) -> bool needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     let sc = priv_alloc_zero(mut state, 56u64)
     if sc == 0u64 { return true }
@@ -742,7 +757,7 @@ priv fn persist_treat_as_folder(mut state: WinStorageEState, psi: u64) -> bool n
     guest_write_guid_raw(sc + 16u64, IID_IENUM_ASSOC_HANDLERS)
     let ba: [u64; 4] = [0u64, sc, sc + 16u64, sc + 32u64]
     let hr = com_call_hr_flat(mut state, psi, 3u64, ba)
-    let enum_raw = port_guest_mem.GuestMemSys.rd_u64(sc + 32u64)
+    let enum_raw = (win32_rt_base.rd_u64_io(sc + 32u64) ?? 0u64)
     if hr < 0i32 || enum_raw == 0u64 { priv_free(mut state, sc); return true }
     let req: [u64; 1] = [3u64]
     let .Ok(enumerator) = com_adopt_checked(mut state, enum_raw, req, E_FAIL) else {
@@ -751,8 +766,8 @@ priv fn persist_treat_as_folder(mut state: WinStorageEState, psi: u64) -> bool n
     }
     let na: [u64; 3] = [1u64, sc + 40u64, sc + 48u64]
     let next_hr = com_call_hr_flat(mut state, enumerator, 3u64, na)
-    let h_raw = port_guest_mem.GuestMemSys.rd_u64(sc + 40u64)
-    let fetched = port_guest_mem.GuestMemSys.rd_u32(sc + 48u64)
+    let h_raw = (win32_rt_base.rd_u64_io(sc + 40u64) ?? 0u64)
+    let fetched = (win32_rt_base.rd_u32_io(sc + 48u64) ?? 0u32)
     priv_free(mut state, sc)
     if h_raw != 0u64 { com_release_quiet(mut state, h_raw) }
     com_release_quiet(mut state, enumerator)
@@ -763,14 +778,14 @@ priv fn persist_set_best_handler(
     mut state: WinStorageEState,
     handler: u64,
     fallback_name: Option<str>,
-) -> Result<(str, bool), i32> needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+) -> Result<(str, bool), i32> needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
     let sc = priv_alloc_zero(mut state, 8u64)
     if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
     let req4: [u64; 1] = [4u64]
     if com_qi_checked(mut state, handler, IID_IOBJECT_WITH_PROG_ID, req4) is .Ok(wp) {
         let ga: [u64; 1] = [sc]
         let hr = com_call_hr_flat(mut state, wp, 4u64, ga)
-        let raw_pid = port_guest_mem.GuestMemSys.rd_u64(sc)
+        let raw_pid = (win32_rt_base.rd_u64_io(sc) ?? 0u64)
         com_release_quiet(mut state, wp)
         if hr >= 0i32 && raw_pid != 0u64 {
             let pid_res = read_wide_str_persist(raw_pid, MAX_RECENT_WCHARS)
@@ -792,10 +807,10 @@ priv fn persist_set_best_handler(
         }
     }
     if validate_com_method(handler, 3u64) is .Ok(_) {
-        port_guest_mem.GuestMemSys.wr_u64(sc, 0u64)
+        let _ = win32_rt_base.wr_u64_io(sc, 0u64)
         let ga: [u64; 1] = [sc]
         let hr = com_call_hr_flat(mut state, handler, 3u64, ga)
-        let raw_name = port_guest_mem.GuestMemSys.rd_u64(sc)
+        let raw_name = (win32_rt_base.rd_u64_io(sc) ?? 0u64)
         if hr >= 0i32 && raw_name != 0u64 {
             let nm_res = read_wide_str_persist(raw_name, MAX_RECENT_WCHARS)
             task_free(mut state, raw_name)
@@ -819,7 +834,7 @@ priv fn persist_find_destination_handler(
     psi: u64,
     app_id: str,
     process_path: Option<str>,
-) -> Result<(str, bool), i32> needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+) -> Result<(str, bool), i32> needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
     let sc = priv_alloc_zero(mut state, 64u64)
     if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
     guest_write_guid_raw(sc, BHID_ENUM_ASSOC_HANDLERS_ALL)
@@ -829,7 +844,7 @@ priv fn persist_find_destination_handler(
         .Ok(h) => h
         .Err(_) => { priv_free(mut state, sc); return .Err(E_POINTER) }
     }
-    let enum_raw = port_guest_mem.GuestMemSys.rd_u64(sc + 32u64)
+    let enum_raw = (win32_rt_base.rd_u64_io(sc + 32u64) ?? 0u64)
     if hr < 0i32 { priv_free(mut state, sc); return .Err(hr) }
     let req3: [u64; 1] = [3u64]
     let enumerator = match com_adopt_checked(mut state, enum_raw, req3, E_FAIL) {
@@ -840,12 +855,12 @@ priv fn persist_find_destination_handler(
     let req0: [u64; 1] = [0u64]
     let req4: [u64; 1] = [4u64]
     for _ in 0u64..MAX_ASSOC_HANDLERS {
-        port_guest_mem.GuestMemSys.wr_u64(sc + 40u64, 0u64)
-        port_guest_mem.GuestMemSys.wr_u32(sc + 48u64, 0u32)
+        let _ = win32_rt_base.wr_u64_io(sc + 40u64, 0u64)
+        let _ = win32_rt_base.wr_u32_io(sc + 48u64, 0u32)
         let na: [u64; 3] = [1u64, sc + 40u64, sc + 48u64]
         let next_hr = com_call_hr_flat(mut state, enumerator, 3u64, na)
-        let h_raw = port_guest_mem.GuestMemSys.rd_u64(sc + 40u64)
-        let fetched = port_guest_mem.GuestMemSys.rd_u32(sc + 48u64)
+        let h_raw = (win32_rt_base.rd_u64_io(sc + 40u64) ?? 0u64)
+        let fetched = (win32_rt_base.rd_u32_io(sc + 48u64) ?? 0u32)
         if next_hr != S_OK || fetched == 0u32 || h_raw == 0u64 { break }
         let handler = match com_adopt_checked(mut state, h_raw, req0, E_FAIL) {
             .Ok(h) => h
@@ -857,10 +872,10 @@ priv fn persist_find_destination_handler(
         }
         if !app_id.is_empty() {
             if com_qi_checked(mut state, handler, IID_IOBJECT_WITH_APP_USER_MODEL_ID, req4) is .Ok(wa) {
-                port_guest_mem.GuestMemSys.wr_u64(sc + 56u64, 0u64)
+                let _ = win32_rt_base.wr_u64_io(sc + 56u64, 0u64)
                 let ga: [u64; 1] = [sc + 56u64]
                 let id_hr = com_call_hr_flat(mut state, wa, 4u64, ga)
-                let raw_id = port_guest_mem.GuestMemSys.rd_u64(sc + 56u64)
+                let raw_id = (win32_rt_base.rd_u64_io(sc + 56u64) ?? 0u64)
                 com_release_quiet(mut state, wa)
                 if id_hr >= 0i32 && raw_id != 0u64 {
                     let cid_res = read_wide_str_persist(raw_id, MAX_RECENT_WCHARS)
@@ -882,10 +897,10 @@ priv fn persist_find_destination_handler(
         }
         if process_path is .Some(pp) {
             if validate_com_method(handler, 3u64) is .Ok(_) {
-                port_guest_mem.GuestMemSys.wr_u64(sc + 56u64, 0u64)
+                let _ = win32_rt_base.wr_u64_io(sc + 56u64, 0u64)
                 let ga: [u64; 1] = [sc + 56u64]
                 let nm_hr = com_call_hr_flat(mut state, handler, 3u64, ga)
-                let raw_nm = port_guest_mem.GuestMemSys.rd_u64(sc + 56u64)
+                let raw_nm = (win32_rt_base.rd_u64_io(sc + 56u64) ?? 0u64)
                 if nm_hr >= 0i32 && raw_nm != 0u64 {
                     let nm_res = read_wide_str_persist(raw_nm, MAX_RECENT_WCHARS)
                     task_free(mut state, raw_nm)
@@ -918,7 +933,7 @@ priv fn persist_bind_item_to_assoc_handler(
     psi: u64,
     handler_name: str,
     is_progid: bool,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
     let req12: [u64; 1] = [12u64]
     let item2 = match com_qi_checked(mut state, psi, IID_ISHELL_ITEM2, req12) {
         .Ok(v) => v
@@ -970,8 +985,8 @@ priv fn persist_bind_item_to_assoc_handler(
         if bstr == 0u64 {
             .Err(E_OUTOFMEMORY)
         } else {
-            port_guest_mem.GuestMemSys.wr_u16(var_va, VT_BSTR)
-            port_guest_mem.GuestMemSys.wr_u64(var_va + 8u64, bstr)
+            let _ = win32_rt_base.wr_u16_io(var_va, VT_BSTR)
+            let _ = win32_rt_base.wr_u64_io(var_va + 8u64, bstr)
             let wa: [u64; 2] = [val_key_va, var_va]
             let write_hr = com_call_hr_flat(mut state, bag, 4u64, wa)
             let _ = WinStorageEHost.variant_clear(var_va)
@@ -983,10 +998,10 @@ priv fn persist_bind_item_to_assoc_handler(
                 if upd_hr < 0i32 {
                     .Err(upd_hr)
                 } else {
-                    port_guest_mem.GuestMemSys.wr_u64(var_va + 24u64, 0u64)
+                    let _ = win32_rt_base.wr_u64_io(var_va + 24u64, 0u64)
                     let ga: [u64; 2] = [bag_key_va, var_va + 24u64]
                     let get_hr = com_call_hr_flat(mut state, pbc, 10u64, ga)
-                    let out_unk = port_guest_mem.GuestMemSys.rd_u64(var_va + 24u64)
+                    let out_unk = (win32_rt_base.rd_u64_io(var_va + 24u64) ?? 0u64)
                     if get_hr < 0i32 || out_unk == 0u64 {
                         .Err(DESTS_E_NO_MATCHING_ASSOC_HANDLER)
                     } else {
@@ -1001,11 +1016,11 @@ priv fn persist_bind_item_to_assoc_handler(
                                     .Err(hr) => .Err(hr)
                                     .Ok(cbag) => {
                                         let _ = guest_zero(var_va, 24u64)
-                                        port_guest_mem.GuestMemSys.wr_u16(var_va, VT_BOOL)
+                                        let _ = win32_rt_base.wr_u16_io(var_va, VT_BOOL)
                                         let rda: [u64; 3] = [succ_key_va, var_va, 0u64]
                                         let rd_hr = com_call_hr_flat(mut state, cbag, 3u64, rda)
-                                        let vt = port_guest_mem.GuestMemSys.rd_u16(var_va)
-                                        let bv = port_guest_mem.GuestMemSys.rd_u16(var_va + 8u64)
+                                        let vt = (win32_rt_base.rd_u16_io(var_va) ?? 0u16)
+                                        let bv = (win32_rt_base.rd_u16_io(var_va + 8u64) ?? 0u16)
                                         let _ = WinStorageEHost.variant_clear(var_va)
                                         com_release_quiet(mut state, cbag)
                                         if rd_hr < 0i32 || vt != VT_BOOL || bv == 0u16 {
@@ -1036,13 +1051,13 @@ priv fn persist_should_add_to_dest_list(
     mut state: WinStorageEState,
     psi: u64,
     skip_assoc_flags: bool,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
     let sc = priv_alloc_zero(mut state, 48u64)
     if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
     let mask = (SFGAO_CANLINK | SFGAO_NONENUMERATED).to_u64()
     let aa: [u64; 2] = [mask, sc]
     let hr = com_call_hr_flat(mut state, psi, 6u64, aa)
-    let attrs = port_guest_mem.GuestMemSys.rd_u32(sc)
+    let attrs = (win32_rt_base.rd_u32_io(sc) ?? 0u32)
     if hr < 0i32 { priv_free(mut state, sc); return .Err(hr) }
     if (attrs & (SFGAO_CANLINK | SFGAO_NONENUMERATED)) != SFGAO_CANLINK {
         priv_free(mut state, sc)
@@ -1053,21 +1068,21 @@ priv fn persist_should_add_to_dest_list(
     guest_write_guid_raw(sc + 16u64, IID_IQUERY_ASSOCIATIONS)
     let ba: [u64; 4] = [0u64, sc, sc + 16u64, sc + 32u64]
     let b_hr = com_call_hr_flat(mut state, psi, 3u64, ba)
-    let qa_raw = port_guest_mem.GuestMemSys.rd_u64(sc + 32u64)
+    let qa_raw = (win32_rt_base.rd_u64_io(sc + 32u64) ?? 0u64)
     if b_hr < 0i32 || qa_raw == 0u64 { priv_free(mut state, sc); return .Ok(()) }
     let req6: [u64; 1] = [6u64]
     let qa = match com_adopt_checked(mut state, qa_raw, req6, E_FAIL) {
         .Ok(v) => v
         .Err(e) => { priv_free(mut state, sc); return .Err(e) }
     }
-    port_guest_mem.GuestMemSys.wr_u32(sc, 0u32)
-    port_guest_mem.GuestMemSys.wr_u32(sc + 4u64, 4u32)
+    let _ = win32_rt_base.wr_u32_io(sc, 0u32)
+    let _ = win32_rt_base.wr_u32_io(sc + 4u64, 4u32)
     let da: [u64; 5] = [0u64, ASSOCDATA_EDITFLAGS, 0u64, sc, sc + 4u64]
     let d_hr = match invoke_com_hr(mut state, qa, 6u64, da) {
         .Ok(h) => h
         .Err(_) => { com_release_quiet(mut state, qa); priv_free(mut state, sc); return .Err(E_POINTER) }
     }
-    let edit_flags = port_guest_mem.GuestMemSys.rd_u32(sc)
+    let edit_flags = (win32_rt_base.rd_u32_io(sc) ?? 0u32)
     com_release_quiet(mut state, qa)
     priv_free(mut state, sc)
     if d_hr >= 0i32 && (edit_flags & FTA_NO_RECENT_DOCS) != 0u32 {
@@ -1085,25 +1100,25 @@ priv fn storage_make_destination_item(
     psz_process_path: u64,
     flags: u32,
     ppsz_app_id_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
     if ppsz_app_id_out != 0u64 && !writable_guest(state, ppsz_app_id_out, 8u64) {
         return E_POINTER
     }
     let explicit_app_id = match read_opt_wide_str_persist(psz_app_id, MAX_RECENT_WCHARS) {
         .Ok(v) => v
         .Err(hr) => {
-            if ppsz_app_id_out != 0u64 { port_guest_mem.GuestMemSys.wr_u64(ppsz_app_id_out, 0u64) }
+            if ppsz_app_id_out != 0u64 { let _ = win32_rt_base.wr_u64_io(ppsz_app_id_out, 0u64) }
             return hr
         }
     }
     let process_path = match read_opt_wide_str_persist(psz_process_path, MAX_RECENT_WCHARS) {
         .Ok(v) => v
         .Err(hr) => {
-            if ppsz_app_id_out != 0u64 { port_guest_mem.GuestMemSys.wr_u64(ppsz_app_id_out, 0u64) }
+            if ppsz_app_id_out != 0u64 { let _ = win32_rt_base.wr_u64_io(ppsz_app_id_out, 0u64) }
             return hr
         }
     }
-    if ppsz_app_id_out != 0u64 { port_guest_mem.GuestMemSys.wr_u64(ppsz_app_id_out, 0u64) }
+    if ppsz_app_id_out != 0u64 { let _ = win32_rt_base.wr_u64_io(ppsz_app_id_out, 0u64) }
 
     if explicit_app_id is .Some(aid) {
         if ascii_eq_ci(aid, EXPLORER_RECENT_APP_ID) || ascii_eq_ci(aid, EXPLORER_APP_ID) {
@@ -1140,7 +1155,7 @@ priv fn storage_make_destination_item(
         }
         let ga: [u64; 5] = [dw_process_id.to_u64(), sc, 0u64, 0u64, 0u64]
         let g_hr = com_call_hr_flat(mut state, app_res, 6u64, ga)
-        let raw_id = port_guest_mem.GuestMemSys.rd_u64(sc)
+        let raw_id = (win32_rt_base.rd_u64_io(sc) ?? 0u64)
         priv_free(mut state, sc)
         if g_hr < 0i32 {
             if raw_id != 0u64 { task_free(mut state, raw_id) }
@@ -1168,7 +1183,7 @@ priv fn storage_make_destination_item(
     }
     let aa: [u64; 2] = [(SFGAO_FOLDER | SFGAO_STREAM).to_u64(), sc_attr]
     let attr_hr = com_call_hr_flat(mut state, item, 6u64, aa)
-    let sfgao = port_guest_mem.GuestMemSys.rd_u32(sc_attr)
+    let sfgao = (win32_rt_base.rd_u32_io(sc_attr) ?? 0u32)
     priv_free(mut state, sc_attr)
     if attr_hr < 0i32 {
         com_release_quiet(mut state, app_res)
@@ -1270,7 +1285,7 @@ priv fn storage_make_destination_item(
             task_free(mut state, mem)
             return E_POINTER
         }
-        port_guest_mem.GuestMemSys.wr_u64(ppsz_app_id_out, mem)
+        let _ = win32_rt_base.wr_u64_io(ppsz_app_id_out, mem)
     }
     S_OK
 }
@@ -1284,7 +1299,7 @@ priv fn test_hook_cshellitem_get_property_impl(
     psi: u64,
     pkey_va: u64,
     ppropvar_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
     if !writable_guest(state, ppropvar_va, PROPVARIANT_BYTES) { return E_POINTER }
     let key_res = read_pkey_checked(pkey_va)
     let _ = guest_zero(ppropvar_va, PROPVARIANT_BYTES)
@@ -1303,7 +1318,7 @@ priv fn test_hook_cshellitem_get_property_impl(
     guest_write_guid_raw(sc + 24u64, IID_IPROPERTY_STORE)
     let ga: [u64; 5] = [sc, 1u64, GPS_OPENSLOWITEM_AND_DELAYCREATION, sc + 24u64, sc + 40u64]
     let hr = com_call_hr_flat(mut state, item, 10u64, ga)
-    let store_raw = port_guest_mem.GuestMemSys.rd_u64(sc + 40u64)
+    let store_raw = (win32_rt_base.rd_u64_io(sc + 40u64) ?? 0u64)
     if hr < 0i32 {
         priv_free(mut state, sc)
         com_release_quiet(mut state, item)
@@ -1334,7 +1349,7 @@ priv fn test_hook_cshellitem_get_property_impl(
         return E_POINTER
     }
     for i in 0u64..PROPVARIANT_BYTES {
-        port_guest_mem.GuestMemSys.wr_u8(ppropvar_va + i, port_guest_mem.GuestMemSys.rd_u8(pv_va + i))
+        let _ = win32_rt_base.wr_u8_io(ppropvar_va + i, (win32_rt_base.rd_u8_io(pv_va + i) ?? 0u8))
     }
     priv_free(mut state, sc)
     get_hr
@@ -1344,9 +1359,9 @@ priv fn test_hook_query_feature_state_impl(
     state: WinStorageEState,
     feature_id: u32,
     out_state_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
     if !writable_guest(state, out_state_va, 4u64) { return 0u32 }
-    port_guest_mem.GuestMemSys.wr_u32(out_state_va, 1u32)
+    let _ = win32_rt_base.wr_u32_io(out_state_va, 1u32)
     if feature_id == FEATURE_POWERSHELL_REPLACE_CMD_A || feature_id == FEATURE_POWERSHELL_REPLACE_CMD_B {
         let proc_h = WinStorageEHost.get_current_process()
         let replace = match WinStorageEHost.is_wow64_process2(proc_h) {
@@ -1355,7 +1370,7 @@ priv fn test_hook_query_feature_state_impl(
         }
         if !writable_guest(state, out_state_va, 4u64) { return 0u32 }
         let val: u32 = if replace { 2u32 } else { 1u32 }
-        port_guest_mem.GuestMemSys.wr_u32(out_state_va, val)
+        let _ = win32_rt_base.wr_u32_io(out_state_va, val)
         1u32
     } else {
         0u32

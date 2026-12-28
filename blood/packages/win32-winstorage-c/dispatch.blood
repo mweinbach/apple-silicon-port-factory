@@ -11,11 +11,11 @@ priv fn dispatch_primary(
     mut state: WinStorageCState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinStorageCHost, win32_rt_base.GuestIo } {
     match id {
         0u32 => .Some(hresult_to_rax(apply_provider_settings(state, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), a.arg(4u64)))) // ApplyProviderSettings
         1u32 => .Some(hresult_to_rax(gather_provider_settings(mut state, a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64)))) // GatherProviderSettings@7
-        2u32 => .Some(hresult_to_rax(get_command_provider_for_folder_type(mut state, a.rcx, a.rdx))) // GetCommandProviderForFolderType
+        2u32 => .Some(hresult_to_rax(get_command_provider_for_folder_type_io(mut state, a.rcx, a.rdx))) // GetCommandProviderForFolderType
         3u32 => .Some(hresult_to_rax(get_reg_data_driven_command(mut state, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64)))) // GetRegDataDrivenCommand
         4u32 => .Some(hresult_to_rax(get_reg_data_driven_command_with_association(mut state, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64)))) // GetRegDataDrivenCommandWithAssociation
         5u32 => .Some(i32_to_rax(is_library_created_by_policy(a.rcx))) // IsLibraryCreatedByPolicy
@@ -69,7 +69,7 @@ priv fn dispatch_com_vtable(
     mut state: WinStorageCState,
     slot: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinStorageCHost, win32_rt_base.GuestIo } {
     if state.destroyed || slot >= COM_VTABLE_COUNT { return .None }
     if slot < VT_FTC_CMD_BASE {
         return .Some(dispatch_reg_cmd_slot(mut state, slot, a))
@@ -88,14 +88,14 @@ priv fn dispatch_com_vtable(
 }
 
 /// Dispatch a synthetic VA at `(base, stride)` (or internal COM/callback band)
-/// with caller-provided `WinStorageCHost`.
-pub fn dispatch_va_at_with_host(
+/// with caller-provided `WinStorageCHost` and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_at_with_host_io(
     mut state: WinStorageCState,
     base: u64,
     stride: u64,
     va: u64,
     args: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinStorageCHost, win32_rt_base.GuestIo } {
     if state.destroyed { return .None }
     if export_id_from_va(base, stride, va) is .Some(id) {
         return dispatch_primary(mut state, id, args)
@@ -104,6 +104,20 @@ pub fn dispatch_va_at_with_host(
         return dispatch_com_vtable(mut state, (va - COM_VTABLE_BASE) / DISPATCH_STRIDE, args)
     }
     .None
+}
+
+/// Dispatch a synthetic VA at `(base, stride)` (or internal COM/callback band)
+/// with caller-provided `WinStorageCHost`.
+pub fn dispatch_va_at_with_host(
+    mut state: WinStorageCState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut state, base, stride, va, args)
+    }
 }
 
 /// Dispatch at `(base, stride)` under fail-closed `WinStorageCHost.Unavailable`.
@@ -119,13 +133,25 @@ pub fn dispatch_va_at(
     }
 }
 
+/// Dispatch a default-band synthetic VA with caller-provided `WinStorageCHost`
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_with_host_io(
+    mut state: WinStorageCState,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinStorageCHost, win32_rt_base.GuestIo } {
+    dispatch_va_at_with_host_io(mut state, state.dispatch_base, state.dispatch_stride, va, args)
+}
+
 /// Dispatch a default-band synthetic VA with caller-provided `WinStorageCHost`.
 pub fn dispatch_va_with_host(
     mut state: WinStorageCState,
     va: u64,
     args: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
-    dispatch_va_at_with_host(mut state, state.dispatch_base, state.dispatch_stride, va, args)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut state, va, args)
+    }
 }
 
 /// Dispatch a default-band synthetic VA under fail-closed `WinStorageCHost.Unavailable`.
@@ -157,14 +183,26 @@ pub fn dispatch_token(
     dispatch_va(mut state, token, args)
 }
 
+/// Dispatch primary export `id` (`0..33`) with caller-provided `WinStorageCHost`
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_by_id_with_host_io(
+    mut state: WinStorageCState,
+    id: u32,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinStorageCHost, win32_rt_base.GuestIo } {
+    if state.destroyed { return .None }
+    dispatch_primary(mut state, id, args)
+}
+
 /// Dispatch primary export `id` (`0..33`) with caller-provided `WinStorageCHost`.
 pub fn dispatch_by_id_with_host(
     mut state: WinStorageCState,
     id: u32,
     args: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
-    if state.destroyed { return .None }
-    dispatch_primary(mut state, id, args)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut state, id, args)
+    }
 }
 
 /// Dispatch primary export `id` (`0..33`) under `WinStorageCHost.Unavailable`.
@@ -184,9 +222,8 @@ pub fn dispatch_by_name_with_host(
     name: str,
     args: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
-    if state.destroyed { return .None }
     let .Some(id) = export_id_by_name(name) else { return .None }
-    dispatch_primary(mut state, id, args)
+    dispatch_by_id_with_host(mut state, id, args)
 }
 
 /// Dispatch named export `name` (`0..20`) under `WinStorageCHost.Unavailable`.

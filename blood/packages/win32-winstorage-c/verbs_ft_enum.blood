@@ -28,7 +28,8 @@ priv fn ftc_pin(mut state: WinStorageCState, this: u64) -> Option<u64> {
 }
 
 priv fn ftc_finalize(mut state: WinStorageCState, idx: u64) needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost
+    port_guest_mem.GuestMemSys, WinStorageCHost,
+    win32_rt_base.GuestIo
 } {
     if state.destroyed || idx >= state.ftcs.len() { return }
     let base = state.ftcs[idx].base_va
@@ -44,7 +45,8 @@ priv fn ftc_finalize(mut state: WinStorageCState, idx: u64) needs {
 }
 
 priv fn ftc_unpin(mut state: WinStorageCState, idx: u64) needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost
+    port_guest_mem.GuestMemSys, WinStorageCHost,
+    win32_rt_base.GuestIo
 } {
     if state.destroyed || idx >= state.ftcs.len() { return }
     if state.ftcs[idx].pin_count > 0u32 { state.ftcs[idx].pin_count -= 1u32 }
@@ -85,7 +87,8 @@ priv fn create_folder_type_command(
 }
 
 priv fn ftc_qi(mut state: WinStorageCState, this: u64, riid: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost
+    port_guest_mem.GuestMemSys, WinStorageCHost,
+    win32_rt_base.GuestIo
 } {
     if prepare_out_ptr(state, ppv) is .Err(hr) { return hr }
     let .Some(target) = read_guid_checked(riid) else { return E_POINTER }
@@ -110,7 +113,8 @@ priv fn ftc_addref(mut state: WinStorageCState, this: u64) -> u32 {
 }
 
 priv fn ftc_release(mut state: WinStorageCState, this: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost
+    port_guest_mem.GuestMemSys, WinStorageCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(idx) = ftc_find(state, this) else { return 0u32 }
     let cur = state.ftcs[idx].refs
@@ -129,7 +133,8 @@ priv fn ftc_release(mut state: WinStorageCState, this: u64) -> u32 needs {
 }
 
 priv fn ftc_read_value(mut state: WinStorageCState, this: u64, psia: u64, val_name: str, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost
+    port_guest_mem.GuestMemSys, WinStorageCHost,
+    win32_rt_base.GuestIo
 } {
     if psia != 0u64 && validate_com_method(psia, 0u64).is_err() {
         let _ = prepare_out_ptr(state, out_va).is_ok()
@@ -154,7 +159,8 @@ priv fn ftc_read_value(mut state: WinStorageCState, this: u64, psia: u64, val_na
 }
 
 priv fn ftc_invoke(mut state: WinStorageCState, this: u64, psia: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost
+    port_guest_mem.GuestMemSys, WinStorageCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(idx) = ftc_pin(mut state, this) else { return E_INVALIDARG }
     let sel = if psia == 0u64 {
@@ -194,7 +200,8 @@ priv fn ftc_invoke(mut state: WinStorageCState, this: u64, psia: u64) -> i32 nee
 }
 
 priv fn ftc_set_site(mut state: WinStorageCState, this: u64, punk_site: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost
+    port_guest_mem.GuestMemSys, WinStorageCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(idx) = ftc_pin(mut state, this) else { return E_INVALIDARG }
     let new_site = if punk_site == 0u64 {
@@ -216,7 +223,8 @@ priv fn ftc_set_site(mut state: WinStorageCState, this: u64, punk_site: u64) -> 
 }
 
 priv fn ftc_get_site(mut state: WinStorageCState, this: u64, riid: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost
+    port_guest_mem.GuestMemSys, WinStorageCHost,
+    win32_rt_base.GuestIo
 } {
     if prepare_out_ptr(state, ppv) is .Err(hr) { return hr }
     let .Some(target) = read_guid_checked(riid) else { return E_POINTER }
@@ -237,7 +245,8 @@ priv fn ftc_get_site(mut state: WinStorageCState, this: u64, riid: u64, ppv: u64
 }
 
 priv fn dispatch_ftc_slot(mut state: WinStorageCState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost
+    port_guest_mem.GuestMemSys, WinStorageCHost,
+    win32_rt_base.GuestIo
 } {
     if slot >= VT_FTC_CMD_SLOTS {
         return match slot - VT_FTC_CMD_SLOTS {
@@ -368,7 +377,7 @@ priv fn materialize_reg_verb(
     mut state: WinStorageCState,
     parent_key: u64,
     name_w: [u16],
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinStorageCHost, win32_rt_base.GuestIo } {
     let nz = priv_write_wide_z(mut state, name_w)
     if nz == 0u64 { return .Err(E_OUTOFMEMORY) }
     let sc = priv_alloc_zero(mut state, 24u64)
@@ -378,7 +387,7 @@ priv fn materialize_reg_verb(
     }
     guest_write_guid_raw(sc, IID_IEXPLORER_COMMAND)
     let hr = get_reg_data_driven_command_with_association(mut state, 0u64, 0u64, parent_key, nz, sc, sc + 16u64)
-    let cmd_raw = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+    let cmd_raw = (win32_rt_base.rd_u64_io(sc + 16u64) ?? 0u64)
     priv_free(mut state, sc)
     priv_free(mut state, nz)
     if hr < 0i32 || cmd_raw == 0u64 {
@@ -390,7 +399,7 @@ priv fn materialize_reg_verb(
 priv fn materialize_canonical_command(
     mut state: WinStorageCState,
     name_w: [u16],
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinStorageCHost, win32_rt_base.GuestIo } {
     match WinStorageCHost.co_create_instance(CLSID_COMMAND_STORE, 0u64, CLSCTX_INPROC_SERVER, IID_ICOMMAND_STORE) {
         .Ok(store_raw) => {
             if com_adopt_checked(mut state, store_raw, [0u64, 1u64, 2u64, 3u64], E_FAIL) is .Ok(store) {
@@ -404,7 +413,7 @@ priv fn materialize_canonical_command(
                 }
                 guest_write_guid_raw(sc, IID_IEXPLORER_COMMAND)
                 let hr = com_call_hr(mut state, store, 3u64, [nz, sc, sc + 16u64])
-                let cmd_raw = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+                let cmd_raw = (win32_rt_base.rd_u64_io(sc + 16u64) ?? 0u64)
                 priv_free(mut state, sc)
                 priv_free(mut state, nz)
                 com_call_release(mut state, store)
@@ -438,7 +447,8 @@ priv fn enum_pin(mut state: WinStorageCState, this: u64) -> Option<u64> {
 }
 
 priv fn enum_finalize(mut state: WinStorageCState, idx: u64) needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost
+    port_guest_mem.GuestMemSys, WinStorageCHost,
+    win32_rt_base.GuestIo
 } {
     if state.destroyed || idx >= state.cmd_enums.len() { return }
     let base = state.cmd_enums[idx].base_va
@@ -450,7 +460,8 @@ priv fn enum_finalize(mut state: WinStorageCState, idx: u64) needs {
 }
 
 priv fn enum_unpin(mut state: WinStorageCState, idx: u64) needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost
+    port_guest_mem.GuestMemSys, WinStorageCHost,
+    win32_rt_base.GuestIo
 } {
     if state.destroyed || idx >= state.cmd_enums.len() { return }
     if state.cmd_enums[idx].pin_count > 0u32 { state.cmd_enums[idx].pin_count -= 1u32 }
@@ -464,7 +475,7 @@ priv fn enum_qi_guid(
     this: u64,
     target: port_bytes.Guid,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost, win32_rt_base.GuestIo } {
     if prepare_out_ptr(state, ppv) is .Err(hr) { return hr }
     let iface_idx = if target == IID_IUNKNOWN || target == IID_IENUM_EXPLORER_COMMAND {
         0u64
@@ -480,7 +491,8 @@ priv fn enum_qi_guid(
 }
 
 priv fn enum_qi(mut state: WinStorageCState, this: u64, riid: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost
+    port_guest_mem.GuestMemSys, WinStorageCHost,
+    win32_rt_base.GuestIo
 } {
     if prepare_out_ptr(state, ppv) is .Err(hr) { return hr }
     let .Some(target) = read_guid_checked(riid) else { return E_POINTER }
@@ -495,7 +507,8 @@ priv fn enum_addref(mut state: WinStorageCState, this: u64) -> u32 {
 }
 
 priv fn enum_release(mut state: WinStorageCState, this: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost
+    port_guest_mem.GuestMemSys, WinStorageCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(idx) = enum_find(state, this) else { return 0u32 }
     let cur = state.cmd_enums[idx].refs
@@ -519,7 +532,7 @@ priv fn enum_next(
     celt: u32,
     p_ui_command: u64,
     pcelt_fetched: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost, win32_rt_base.GuestIo } {
     if pcelt_fetched != 0u64 {
         if write_u32_checked(state, pcelt_fetched, 0u32) is .Err(hr) { return hr }
     } else if celt > 1u32 {
@@ -544,7 +557,7 @@ priv fn enum_next(
         return E_INVALIDARG
     }
     for i in 0u64..want {
-        port_guest_mem.GuestMemSys.wr_u64(p_ui_command + i * 8u64, 0u64)
+        let _ = win32_rt_base.wr_u64_io(p_ui_command + i * 8u64, 0u64)
     }
     let produced: Vec<u64> = []
     while produced.len() < want {
@@ -595,10 +608,10 @@ priv fn enum_next(
     }
     let fetched = produced.len()
     for i in 0u64..fetched {
-        port_guest_mem.GuestMemSys.wr_u64(p_ui_command + i * 8u64, produced[i])
+        let _ = win32_rt_base.wr_u64_io(p_ui_command + i * 8u64, produced[i])
     }
     if pcelt_fetched != 0u64 {
-        port_guest_mem.GuestMemSys.wr_u32(pcelt_fetched, fetched.to_u32())
+        let _ = win32_rt_base.wr_u32_io(pcelt_fetched, fetched.to_u32())
     }
     enum_unpin(mut state, idx)
     if fetched == want { S_OK } else { S_FALSE }
@@ -625,7 +638,7 @@ priv fn create_explorer_command_enumerator_from_keys(
     move keys: Vec<u64>,
     riid: port_bytes.Guid,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost, win32_rt_base.GuestIo } {
     let entries: Vec<CmdEnumItem> = []
     for i in 0u64..keys.len() {
         collect_entries_from_key(keys[i], mut entries)
@@ -658,7 +671,8 @@ priv fn create_explorer_command_enumerator_from_keys(
 }
 
 priv fn dispatch_enum_slot(mut state: WinStorageCState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost
+    port_guest_mem.GuestMemSys, WinStorageCHost,
+    win32_rt_base.GuestIo
 } {
     if slot >= VT_ENUM_SLOTS {
         return match slot - VT_ENUM_SLOTS {
@@ -723,7 +737,7 @@ priv fn ft_provider_find(state: WinStorageCState, this: u64) -> Option<u64> {
     .Some(idx)
 }
 
-priv fn ft_provider_unpin(mut state: WinStorageCState, idx: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn ft_provider_unpin(mut state: WinStorageCState, idx: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if state.destroyed || idx >= state.ft_providers.len() { return }
     if state.ft_providers[idx].pin_count > 0u32 { state.ft_providers[idx].pin_count -= 1u32 }
     if state.ft_providers[idx].pin_count == 0u32 && !state.ft_providers[idx].alive && state.ft_providers[idx].base_va != 0u64 {
@@ -734,7 +748,8 @@ priv fn ft_provider_unpin(mut state: WinStorageCState, idx: u64) needs { port_gu
 }
 
 priv fn ft_provider_qi(mut state: WinStorageCState, this: u64, riid: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost
+    port_guest_mem.GuestMemSys, WinStorageCHost,
+    win32_rt_base.GuestIo
 } {
     if prepare_out_ptr(state, ppv) is .Err(hr) { return hr }
     let .Some(target) = read_guid_checked(riid) else { return E_POINTER }
@@ -744,7 +759,7 @@ priv fn ft_provider_qi(mut state: WinStorageCState, this: u64, riid: u64, ppv: u
     pin_and_write_out_ptr(mut state, ppv, this)
 }
 
-priv fn ft_provider_release(mut state: WinStorageCState, this: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn ft_provider_release(mut state: WinStorageCState, this: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(idx) = ft_provider_find(state, this) else { return 0u32 }
     let cur = state.ft_providers[idx].refs
     if cur > 1u32 {
@@ -768,7 +783,7 @@ priv fn ft_provider_get_commands(
     punk_site: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost, win32_rt_base.GuestIo } {
     if prepare_out_ptr(state, ppv) is .Err(hr) { return hr }
     let .Some(target_iid) = read_guid_checked(riid) else { return E_POINTER }
     let .Some(idx) = ft_provider_find(state, this) else { return E_INVALIDARG }
@@ -811,7 +826,8 @@ priv fn ft_provider_get_commands(
 }
 
 priv fn dispatch_ft_provider_slot(mut state: WinStorageCState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost
+    port_guest_mem.GuestMemSys, WinStorageCHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => hresult_to_rax(ft_provider_qi(mut state, a.rcx, a.rdx, a.r8))

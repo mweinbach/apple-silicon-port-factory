@@ -24,7 +24,7 @@ pub fn write_dll_version_info(
     minor: u32,
     build: u32,
     platform_id: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml1Host, win32_rt_base.GuestIo } {
     if pdvi == 0u64 || !accessible_bytes(pdvi, 20u64, true) { return E_INVALIDARG }
     let cb = rd_u32(pdvi)
     if cb < 20u32 { return E_INVALIDARG }
@@ -43,7 +43,8 @@ pub fn write_dll_version_info(
 pub fn cdosys_dll_can_unload_now() -> u64 { ret_i32(S_OK) }
 
 pub fn cdosys_dll_get_class_object(a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let rclsid = a.rcx
     let riid = a.rdx
@@ -98,7 +99,8 @@ pub fn load_shdoclc_resource_string(id: u32) -> Option<str> {
 pub fn shdoclc_dll_can_unload_now() -> u64 { ret_i32(S_OK) }
 
 pub fn shdoclc_dll_get_class_object(a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let ppv = a.r8
     if ppv == 0u64 || !accessible_bytes(ppv, 8u64, true) { return ret_i32(E_POINTER) }
@@ -108,7 +110,8 @@ pub fn shdoclc_dll_get_class_object(a: Win64Args) -> u64 needs {
 }
 
 pub fn shdoclc_dll_get_version(a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     ret_i32(write_dll_version_info(a.rcx, 6u32, 0u32, 2900u32, 2u32))
 }
@@ -140,7 +143,8 @@ priv fn new_scr_tlib_record() -> ScrTlibRecord {
 }
 
 pub fn scrobj_create_tlib(mut st: WebXml1State, riid: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let base = alloc_obj(mut st, OKIND_SCR_TLIB, [VT_SCR_TLIB])
     if base == 0u64 { return E_OUTOFMEMORY }
@@ -154,7 +158,8 @@ pub fn scrobj_dll_can_unload_now(st: WebXml1State) -> u64 {
 }
 
 pub fn scrobj_dll_get_class_object(mut st: WebXml1State, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let ppv = a.r8
     if ppv == 0u64 || !accessible_bytes(ppv, 8u64, true) { return ret_i32(E_POINTER) }
@@ -164,12 +169,13 @@ pub fn scrobj_dll_get_class_object(mut st: WebXml1State, a: Win64Args) -> u64 ne
     ret_i32(spawn_class_factory(mut st, CF_SCR_TLIB, a.rdx, ppv))
 }
 
-priv fn read_bstr_opt_str(va: u64) -> str needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+priv fn read_bstr_opt_str(va: u64) -> str needs { port_guest_mem.GuestMemSys, WebXml1Host, win32_rt_base.GuestIo } {
     if va == 0u64 { "" } else { read_wide_z(va, DEFAULT_MAX_STR_LEN) }
 }
 
 pub fn scr_add_url(mut st: WebXml1State, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_SCR_TLIB)
     if base == 0u64 || a.rdx == 0u64 { return ret_i32(E_INVALIDARG) }
@@ -181,7 +187,8 @@ pub fn scr_add_url(mut st: WebXml1State, a: Win64Args) -> u64 needs {
 }
 
 pub fn scr_put_str(mut st: WebXml1State, a: Win64Args, field: u8) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_SCR_TLIB)
     if base == 0u64 { return ret_i32(E_INVALIDARG) }
@@ -198,7 +205,8 @@ pub fn scr_put_str(mut st: WebXml1State, a: Win64Args, field: u8) -> u64 needs {
 }
 
 pub fn scr_get_str(mut st: WebXml1State, a: Win64Args, field: u8) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_SCR_TLIB)
     if base == 0u64 { return ret_i32(E_INVALIDARG) }
@@ -222,7 +230,8 @@ pub fn scr_put_u16(mut st: WebXml1State, a: Win64Args, is_major: bool) -> u64 {
 }
 
 pub fn scr_get_u16(st: WebXml1State, a: Win64Args, is_major: bool) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_SCR_TLIB)
     if base == 0u64 || a.rdx == 0u64 || !accessible_bytes(a.rdx, 2u64, true) {
@@ -250,7 +259,8 @@ pub fn msxml_v1_v4_dll_can_unload_now(st: WebXml1State) -> u64 {
 }
 
 pub fn msxml_v1_v4_dll_get_class_object(mut st: WebXml1State, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     msxml3_dll_get_class_object(mut st, a)
 }

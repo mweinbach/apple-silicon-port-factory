@@ -30,7 +30,7 @@ priv fn st_adopt_checked(
     raw: u64,
     required_slots: [u64],
     err_if_null: i32,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinStorageFHost, win32_rt_base.GuestIo } {
     if raw == 0u64 { return .Err(err_if_null) }
     if com_method_hr(raw, 2u64) is .Err(hr) { return .Err(hr) }
     for i in 0u64..required_slots.len() {
@@ -46,7 +46,7 @@ priv fn st_retain_checked(
     mut state: WinStorageFState,
     raw: u64,
     required_slots: [u64],
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinStorageFHost, win32_rt_base.GuestIo } {
     if raw == 0u64 { return .Err(E_INVALIDARG) }
     if com_method_hr(raw, 0u64) is .Err(hr) { return .Err(hr) }
     let add_ref = match com_method_hr(raw, 1u64) {
@@ -66,7 +66,8 @@ priv fn st_retain_checked(
 }
 
 priv fn st_copy_pidl_checked(pidl: u64) -> Result<Vec<u8>, i32> needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost
+    port_guest_mem.GuestMemSys, WinStorageFHost,
+    win32_rt_base.GuestIo
 } {
     if pidl == 0u64 { return .Err(E_INVALIDARG) }
     let off: u64 = 0u64
@@ -76,7 +77,7 @@ priv fn st_copy_pidl_checked(pidl: u64) -> Result<Vec<u8>, i32> needs {
         if end2 > ST_MAX_PIDL_BYTES { return .Err(E_INVALIDARG) }
         let .Some(cur) = checked_add64(pidl, off) else { return .Err(E_POINTER) }
         if !readable_range(cur, 2u64) { return .Err(E_POINTER) }
-        let cb_u16 = port_guest_mem.GuestMemSys.rd_u16(cur)
+        let cb_u16 = (win32_rt_base.rd_u16_io(cur) ?? 0u16)
         let cb = cb_u16.to_u64()
         if cb == 0u64 {
             out.push_u16_le(0u16)
@@ -88,7 +89,7 @@ priv fn st_copy_pidl_checked(pidl: u64) -> Result<Vec<u8>, i32> needs {
         if !readable_range(cur, cb) { return .Err(E_POINTER) }
         out.push_u16_le(cb_u16)
         for i in 2u64..cb {
-            out.push_byte(port_guest_mem.GuestMemSys.rd_u8(cur + i))
+            out.push_byte((win32_rt_base.rd_u8_io(cur + i) ?? 0u8))
         }
         off = next
     }
@@ -117,7 +118,8 @@ priv fn st_release_pidl_bytes(mut state: WinStorageFState, len: u64) {
 // ---------------------------------------------------------------------------
 
 priv fn status_finalize(mut state: WinStorageFState, base: u64, pct_va: u64, hmod: u64, owned: bool) needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost
+    port_guest_mem.GuestMemSys, WinStorageFHost,
+    win32_rt_base.GuestIo
 } {
     free_com_header(mut state, base)
     if pct_va != 0u64 { com_call_release(mut state, pct_va) }
@@ -136,7 +138,8 @@ priv fn status_pin(mut state: WinStorageFState, this: u64) -> bool {
 }
 
 priv fn status_unpin(mut state: WinStorageFState, this: u64) needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost
+    port_guest_mem.GuestMemSys, WinStorageFHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(obj) = state.status_providers.remove(this) else { return }
     if obj.pinned > 0u32 { obj.pinned -= 1u32 }
@@ -160,7 +163,8 @@ priv fn status_add_ref(mut state: WinStorageFState, this: u64) -> u32 {
 }
 
 priv fn status_release(mut state: WinStorageFState, this: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost
+    port_guest_mem.GuestMemSys, WinStorageFHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(obj) = state.status_providers.remove(this) else { return 0u32 }
     if obj.retired {
@@ -219,7 +223,8 @@ priv fn status_get_shell32_datafile(mut state: WinStorageFState, this: u64) -> R
 }
 
 priv fn status_should_show(mut state: WinStorageFState, msg_guid: port_bytes.Guid) -> bool needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost
+    port_guest_mem.GuestMemSys, WinStorageFHost,
+    win32_rt_base.GuestIo
 } {
     let guid_str = format_guid_braced_upper(msg_guid)
     let mgr_raw = match WinStorageFHost.co_create_instance(
@@ -249,7 +254,7 @@ priv fn status_load_res_string_cotask(
     mut state: WinStorageFState,
     hinst: u64,
     ids: u32,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinStorageFHost, win32_rt_base.GuestIo } {
     let block_id = u16_wrap_add1(((ids >> 4u32) & 0xFFFFu32).to_u16())
     let slot = (ids & 0xFu32).to_u64()
     let data = match WinStorageFHost.load_module_resource_bytes(hinst, 6u32, block_id, 0u16) {
@@ -279,12 +284,13 @@ priv fn status_load_res_string_cotask(
     if byte_len > 0u64 {
         guest_write_bytes_raw(dst, bv[data_off..data_end])
     }
-    port_guest_mem.GuestMemSys.wr_u16(dst + byte_len, 0u16)
+    let _ = win32_rt_base.wr_u16_io(dst + byte_len, 0u16)
     .Ok(dst)
 }
 
 priv fn status_qi(mut state: WinStorageFState, this: u64, riid: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost
+    port_guest_mem.GuestMemSys, WinStorageFHost,
+    win32_rt_base.GuestIo
 } {
     if !writable_range(ppv, 8u64) { return E_POINTER }
     if riid != 0u64 && spans_overlap(ppv, 8u64, riid, GUID_SIZE) { return E_INVALIDARG }
@@ -293,7 +299,7 @@ priv fn status_qi(mut state: WinStorageFState, this: u64, riid: u64, ppv: u64) -
         .None => false
     }
     if is_live && spans_overlap(ppv, 8u64, this, STATUS_HEADER_BYTES) { return E_INVALIDARG }
-    port_guest_mem.GuestMemSys.wr_u64(ppv, 0u64)
+    let _ = win32_rt_base.wr_u64_io(ppv, 0u64)
     if !is_live { return E_INVALIDARG }
     let .Some(iid) = read_guest_guid(riid) else { return E_POINTER }
     if iid == IID_IUNKNOWN || iid == IID_IINFOBAR_MESSAGE {
@@ -312,14 +318,15 @@ priv fn status_qi(mut state: WinStorageFState, this: u64, riid: u64, ppv: u64) -
             let _ = status_release(mut state, this)
             return E_POINTER
         }
-        port_guest_mem.GuestMemSys.wr_u64(ppv, this)
+        let _ = win32_rt_base.wr_u64_io(ppv, this)
         return S_OK
     }
     E_NOINTERFACE
 }
 
 priv fn status_get_message_id(mut state: WinStorageFState, this: u64, pguid: u64, pflags: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost
+    port_guest_mem.GuestMemSys, WinStorageFHost,
+    win32_rt_base.GuestIo
 } {
     if !status_pin(mut state, this) { return E_INVALIDARG }
     let hr = status_get_message_id_pinned(mut state, this, pguid, pflags)
@@ -332,7 +339,7 @@ priv fn status_get_message_id_pinned(
     this: u64,
     pguid: u64,
     pflags: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost, win32_rt_base.GuestIo } {
     if !writable_range(pguid, GUID_SIZE) || !writable_range(pflags, 4u64) { return E_POINTER }
     if spans_overlap(pguid, GUID_SIZE, pflags, 4u64)
         || spans_overlap(pguid, GUID_SIZE, this, STATUS_HEADER_BYTES)
@@ -353,12 +360,13 @@ priv fn status_get_message_id_pinned(
         return E_INVALIDARG
     }
     guest_write_guid_raw(pguid, msg_guid)
-    port_guest_mem.GuestMemSys.wr_u32(pflags, 0u32)
+    let _ = win32_rt_base.wr_u32_io(pflags, 0u32)
     S_OK
 }
 
 priv fn status_get_message_w(mut state: WinStorageFState, this: u64, ppsz: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost
+    port_guest_mem.GuestMemSys, WinStorageFHost,
+    win32_rt_base.GuestIo
 } {
     if !writable_range(ppsz, 8u64) { return E_POINTER }
     let pinned = status_pin(mut state, this)
@@ -366,7 +374,7 @@ priv fn status_get_message_w(mut state: WinStorageFState, this: u64, ppsz: u64) 
         status_unpin(mut state, this)
         return E_INVALIDARG
     }
-    port_guest_mem.GuestMemSys.wr_u64(ppsz, 0u64)
+    let _ = win32_rt_base.wr_u64_io(ppsz, 0u64)
     if !pinned { return E_INVALIDARG }
     let hr = status_get_message_w_pinned(mut state, this, ppsz)
     status_unpin(mut state, this)
@@ -374,7 +382,8 @@ priv fn status_get_message_w(mut state: WinStorageFState, this: u64, ppsz: u64) 
 }
 
 priv fn status_get_message_w_pinned(mut state: WinStorageFState, this: u64, ppsz: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost
+    port_guest_mem.GuestMemSys, WinStorageFHost,
+    win32_rt_base.GuestIo
 } {
     let ids = match state.status_providers.get_view(this) {
         .Some(o) => o.ids_message
@@ -396,12 +405,13 @@ priv fn status_get_message_w_pinned(mut state: WinStorageFState, this: u64, ppsz
         task_free(mut state, dst)
         return E_INVALIDARG
     }
-    port_guest_mem.GuestMemSys.wr_u64(ppsz, dst)
+    let _ = win32_rt_base.wr_u64_io(ppsz, dst)
     S_OK
 }
 
 priv fn status_create_menu(mut state: WinStorageFState, this: u64, phmenu: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost
+    port_guest_mem.GuestMemSys, WinStorageFHost,
+    win32_rt_base.GuestIo
 } {
     if !writable_range(phmenu, 8u64) { return E_POINTER }
     let pinned = status_pin(mut state, this)
@@ -409,7 +419,7 @@ priv fn status_create_menu(mut state: WinStorageFState, this: u64, phmenu: u64) 
         status_unpin(mut state, this)
         return E_INVALIDARG
     }
-    port_guest_mem.GuestMemSys.wr_u64(phmenu, 0u64)
+    let _ = win32_rt_base.wr_u64_io(phmenu, 0u64)
     if !pinned { return E_INVALIDARG }
     let hr = status_create_menu_pinned(mut state, this, phmenu)
     status_unpin(mut state, this)
@@ -417,7 +427,8 @@ priv fn status_create_menu(mut state: WinStorageFState, this: u64, phmenu: u64) 
 }
 
 priv fn status_create_menu_pinned(mut state: WinStorageFState, this: u64, phmenu: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost
+    port_guest_mem.GuestMemSys, WinStorageFHost,
+    win32_rt_base.GuestIo
 } {
     let id_menu = match state.status_providers.get_view(this) {
         .Some(o) => o.id_menu
@@ -435,12 +446,13 @@ priv fn status_create_menu_pinned(mut state: WinStorageFState, this: u64, phmenu
         WinStorageFHost.destroy_menu(sub)
         return E_INVALIDARG
     }
-    port_guest_mem.GuestMemSys.wr_u64(phmenu, sub)
+    let _ = win32_rt_base.wr_u64_io(phmenu, sub)
     S_OK
 }
 
 priv fn status_handle_menu(mut state: WinStorageFState, this: u64, cmd_id: i32) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost
+    port_guest_mem.GuestMemSys, WinStorageFHost,
+    win32_rt_base.GuestIo
 } {
     if !status_pin(mut state, this) { return E_INVALIDARG }
     let (pct_va, has_guid, msg_guid) = match state.status_providers.get_view(this) {
@@ -473,7 +485,7 @@ priv fn dispatch_status_msg_vtable(
     mut state: WinStorageFState,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WinStorageFHost, win32_rt_base.GuestIo } {
     match slot {
         0u64 => hr_rax(status_qi(mut state, a.rcx, a.rdx, a.r8))
         1u64 => status_add_ref(mut state, a.rcx).to_u64()
@@ -493,24 +505,24 @@ priv fn storage_cstatus_provider_create_instance(
     pct: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost, win32_rt_base.GuestIo } {
     if !writable_range(ppv, 8u64) { return E_POINTER }
     if riid != 0u64 && spans_overlap(ppv, 8u64, riid, GUID_SIZE) { return E_INVALIDARG }
     if pism != 0u64 && spans_overlap(ppv, 8u64, pism, 16u64) { return E_INVALIDARG }
     if pct != 0u64 && spans_overlap(ppv, 8u64, pct, 8u64) { return E_INVALIDARG }
     if readable_range(pism, 16u64) {
-        let pguid_peek = port_guest_mem.GuestMemSys.rd_u64(pism)
+        let pguid_peek = (win32_rt_base.rd_u64_io(pism) ?? 0u64)
         if pguid_peek != 0u64 && spans_overlap(ppv, 8u64, pguid_peek, GUID_SIZE) {
             return E_INVALIDARG
         }
     }
-    port_guest_mem.GuestMemSys.wr_u64(ppv, 0u64)
+    let _ = win32_rt_base.wr_u64_io(ppv, 0u64)
 
     let .Some(iid) = read_guest_guid(riid) else { return E_POINTER }
     if !readable_range(pism, 16u64) { return E_POINTER }
-    let pguid_raw = port_guest_mem.GuestMemSys.rd_u64(pism)
-    let ids_message = port_guest_mem.GuestMemSys.rd_u32(pism + 8u64)
-    let id_menu = port_guest_mem.GuestMemSys.rd_u32(pism + 12u64)
+    let pguid_raw = (win32_rt_base.rd_u64_io(pism) ?? 0u64)
+    let ids_message = (win32_rt_base.rd_u32_io(pism + 8u64) ?? 0u32)
+    let id_menu = (win32_rt_base.rd_u32_io(pism + 12u64) ?? 0u32)
 
     let has_guid = false
     let msg_guid = GUID_ZERO
@@ -553,7 +565,7 @@ priv fn storage_cstatus_provider_create_instance(
         let _ = status_release(mut state, base)
         return E_INVALIDARG
     }
-    port_guest_mem.GuestMemSys.wr_u64(ppv, base)
+    let _ = win32_rt_base.wr_u64_io(ppv, base)
     S_OK
 }
 
@@ -567,7 +579,8 @@ priv fn rec_base_from(this: u64, is_rec_slot: bool) -> Option<u64> {
 }
 
 priv fn rec_finalize(mut state: WinStorageFState, base: u64, folder_len: u64, rec_bytes: u64) needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     free_com_header(mut state, base)
     st_release_pidl_bytes(mut state, folder_len)
@@ -586,7 +599,7 @@ priv fn rec_pin_at(mut state: WinStorageFState, this: u64, is_rec_slot: bool) ->
     .Some(base)
 }
 
-priv fn rec_unpin(mut state: WinStorageFState, base: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn rec_unpin(mut state: WinStorageFState, base: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(obj) = state.recorders.remove(base) else { return }
     if obj.pinned > 0u32 { obj.pinned -= 1u32 }
     if obj.retired && obj.pinned == 0u32 {
@@ -610,7 +623,8 @@ priv fn rec_add_ref_at(mut state: WinStorageFState, this: u64, is_rec_slot: bool
 }
 
 priv fn rec_release_at(mut state: WinStorageFState, this: u64, is_rec_slot: bool) -> u32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let .Some(base) = rec_base_from(this, is_rec_slot) else { return 0u32 }
     let .Some(obj) = state.recorders.remove(base) else { return 0u32 }
@@ -640,7 +654,7 @@ priv fn rec_qi_at(
     is_rec_slot: bool,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost, win32_rt_base.GuestIo } {
     if !writable_range(ppv, 8u64) { return E_POINTER }
     if riid != 0u64 && spans_overlap(ppv, 8u64, riid, GUID_SIZE) { return E_INVALIDARG }
     let pinned = rec_pin_at(mut state, this, is_rec_slot)
@@ -650,7 +664,7 @@ priv fn rec_qi_at(
             return E_INVALIDARG
         }
     }
-    port_guest_mem.GuestMemSys.wr_u64(ppv, 0u64)
+    let _ = win32_rt_base.wr_u64_io(ppv, 0u64)
     let .Some(base) = pinned else { return E_INVALIDARG }
     let .Some(iid) = read_guest_guid(riid) else {
         rec_unpin(mut state, base)
@@ -684,7 +698,7 @@ priv fn rec_qi_at(
         let _ = rec_release_at(mut state, base, false)
         return E_POINTER
     }
-    port_guest_mem.GuestMemSys.wr_u64(ppv, out_va)
+    let _ = win32_rt_base.wr_u64_io(ppv, out_va)
     S_OK
 }
 
@@ -703,7 +717,8 @@ priv fn st_bytes_eq(a: [u8], b: [u8]) -> bool {
 }
 
 priv fn st_get_identity_pidl(mut state: WinStorageFState, pidl: [u8]) -> Result<Vec<u8>, i32> needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost
+    port_guest_mem.GuestMemSys, WinStorageFHost,
+    win32_rt_base.GuestIo
 } {
     let p_va = alloc_priv_bytes(mut state, pidl)
     if p_va == 0u64 { return .Err(E_OUTOFMEMORY) }
@@ -725,7 +740,7 @@ priv fn st_get_identity_pidl(mut state: WinStorageFState, pidl: [u8]) -> Result<
     guest_write_guid_raw(scratch, BHID_SFOBJECT)
     guest_write_guid_raw(scratch + 16u64, IID_STATUS_IDENTITY_NAME)
     let hr_bind = com_call_hr(mut state, psi, 3u64, [0u64, scratch, scratch + 16u64, scratch + 32u64])
-    let ident_raw = port_guest_mem.GuestMemSys.rd_u64(scratch + 32u64)
+    let ident_raw = (win32_rt_base.rd_u64_io(scratch + 32u64) ?? 0u64)
     com_call_release(mut state, psi)
     if hr_bind < 0i32 {
         priv_free(mut state, scratch)
@@ -738,9 +753,9 @@ priv fn st_get_identity_pidl(mut state: WinStorageFState, pidl: [u8]) -> Result<
             return .Err(hr)
         }
     }
-    port_guest_mem.GuestMemSys.wr_u64(scratch, 0u64)
+    let _ = win32_rt_base.wr_u64_io(scratch, 0u64)
     let hr_id = com_call_hr(mut state, ident, 3u64, [scratch])
-    let out_pidl = port_guest_mem.GuestMemSys.rd_u64(scratch)
+    let out_pidl = (win32_rt_base.rd_u64_io(scratch) ?? 0u64)
     priv_free(mut state, scratch)
     com_call_release(mut state, ident)
     if hr_id < 0i32 {
@@ -753,7 +768,8 @@ priv fn st_get_identity_pidl(mut state: WinStorageFState, pidl: [u8]) -> Result<
 }
 
 priv fn st_il_equal_pair(mut state: WinStorageFState, a: [u8], b: [u8]) -> bool needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost
+    port_guest_mem.GuestMemSys, WinStorageFHost,
+    win32_rt_base.GuestIo
 } {
     if st_bytes_eq(a, b) { return true }
     let pa = alloc_priv_bytes(mut state, a)
@@ -769,7 +785,8 @@ priv fn st_il_equal_pair(mut state: WinStorageFState, a: [u8], b: [u8]) -> bool 
 }
 
 priv fn shil_is_equal_by_identity(mut state: WinStorageFState, p1: [u8], p2: [u8]) -> bool needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost
+    port_guest_mem.GuestMemSys, WinStorageFHost,
+    win32_rt_base.GuestIo
 } {
     if st_il_equal_pair(mut state, p1, p2) { return true }
     let .Ok(id1) = st_get_identity_pidl(mut state, p1) else { return false }
@@ -783,7 +800,7 @@ priv fn recorder_record_item(
     psi_item: u64,
     hr_op: i32,
     op_flag: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost, win32_rt_base.GuestIo } {
     let .Some(base) = rec_pin_at(mut state, this_sink, false) else { return E_INVALIDARG }
     recorder_record_item_pinned(mut state, base, psi_item, hr_op, op_flag)
     rec_unpin(mut state, base)
@@ -796,7 +813,7 @@ priv fn recorder_record_item_pinned(
     psi_item: u64,
     hr_op: i32,
     op_flag: u32,
-) needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+) needs { port_guest_mem.GuestMemSys, WinStorageFHost, win32_rt_base.GuestIo } {
     if psi_item == 0u64 || hr_op < 0i32 { return }
     let .Some(obj) = state.recorders.remove(base) else { return }
     if (obj.flags & op_flag) != op_flag || obj.retired || obj.hr_state < 0i32 {
@@ -826,8 +843,8 @@ priv fn recorder_record_item_pinned(
         return
     }
     let hr_get = com_call_hr(mut state, pai, 4u64, [scratch, 0u64, scratch + 8u64])
-    let pidl_parent = port_guest_mem.GuestMemSys.rd_u64(scratch)
-    let pidl_child = port_guest_mem.GuestMemSys.rd_u64(scratch + 8u64)
+    let pidl_parent = (win32_rt_base.rd_u64_io(scratch) ?? 0u64)
+    let pidl_child = (win32_rt_base.rd_u64_io(scratch + 8u64) ?? 0u64)
     priv_free(mut state, scratch)
     com_call_release(mut state, pai)
 
@@ -924,7 +941,7 @@ priv fn rec_get_results(
     this_rec: u64,
     pc_items: u64,
     pppidl: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost, win32_rt_base.GuestIo } {
     let .Some(base) = rec_pin_at(mut state, this_rec, true) else { return E_INVALIDARG }
     let hr = rec_get_results_pinned(mut state, base, pc_items, pppidl)
     rec_unpin(mut state, base)
@@ -936,7 +953,7 @@ priv fn rec_get_results_pinned(
     base: u64,
     pc_items: u64,
     pppidl: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost, win32_rt_base.GuestIo } {
     if !writable_range(pc_items, 4u64) || !writable_range(pppidl, 8u64) { return E_POINTER }
     if spans_overlap(pc_items, 4u64, pppidl, 8u64)
         || spans_overlap(pc_items, 4u64, base, RECORDER_HEADER_BYTES)
@@ -982,7 +999,7 @@ priv fn rec_get_results_pinned(
                 break false
             }
             guest_write_bytes_raw(dst, item.view_of())
-            port_guest_mem.GuestMemSys.wr_u64(arr + i * 8u64, dst)
+            let _ = win32_rt_base.wr_u64_io(arr + i * 8u64, dst)
             alloc_ptrs.push(dst)
             alloc_lens.push(ilen)
         }
@@ -1017,8 +1034,8 @@ priv fn rec_get_results_pinned(
         rec_restore_taken(mut state, base, move taken, taken_bytes)
         return out_err
     }
-    port_guest_mem.GuestMemSys.wr_u32(pc_items, taken.len().to_u32())
-    port_guest_mem.GuestMemSys.wr_u64(pppidl, arr)
+    let _ = win32_rt_base.wr_u32_io(pc_items, taken.len().to_u32())
+    let _ = win32_rt_base.wr_u64_io(pppidl, arr)
     st_release_pidl_bytes(mut state, taken_bytes)
     S_OK
 }
@@ -1034,7 +1051,7 @@ priv fn dispatch_rec_sink_vtable(
     mut state: WinStorageFState,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WinStorageFHost, win32_rt_base.GuestIo } {
     match slot {
         0u64 => hr_rax(rec_qi_at(mut state, a.rcx, false, a.rdx, a.r8))
         1u64 => rec_add_ref_at(mut state, a.rcx, false).to_u64()
@@ -1051,7 +1068,7 @@ priv fn dispatch_rec_iface_vtable(
     mut state: WinStorageFState,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WinStorageFHost, win32_rt_base.GuestIo } {
     match slot {
         0u64 => hr_rax(rec_qi_at(mut state, a.rcx, true, a.rdx, a.r8))
         1u64 => rec_add_ref_at(mut state, a.rcx, true).to_u64()
@@ -1068,11 +1085,11 @@ priv fn cfile_operation_recorder_create_instance(
     flags: u32,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost, win32_rt_base.GuestIo } {
     if !writable_range(ppv, 8u64) { return E_POINTER }
     if riid != 0u64 && spans_overlap(ppv, 8u64, riid, GUID_SIZE) { return E_INVALIDARG }
     let .Some(iid) = read_guest_guid(riid) else {
-        port_guest_mem.GuestMemSys.wr_u64(ppv, 0u64)
+        let _ = win32_rt_base.wr_u64_io(ppv, 0u64)
         return E_POINTER
     }
     let folder_res = st_copy_pidl_checked(pidl_folder)
@@ -1081,7 +1098,7 @@ priv fn cfile_operation_recorder_create_instance(
             return E_INVALIDARG
         }
     }
-    port_guest_mem.GuestMemSys.wr_u64(ppv, 0u64)
+    let _ = win32_rt_base.wr_u64_io(ppv, 0u64)
     let folder_bytes = match move folder_res {
         .Ok(b) => move b
         .Err(hr) => return hr
@@ -1117,6 +1134,6 @@ priv fn cfile_operation_recorder_create_instance(
         let _ = rec_release_at(mut state, base, false)
         return E_INVALIDARG
     }
-    port_guest_mem.GuestMemSys.wr_u64(ppv, if is_rec_target { base + 8u64 } else { base })
+    let _ = win32_rt_base.wr_u64_io(ppv, if is_rec_target { base + 8u64 } else { base })
     S_OK
 }

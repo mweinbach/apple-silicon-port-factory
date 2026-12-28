@@ -15,7 +15,8 @@ priv const CACHE_MAX_CALLBACK_DEPTH: u32 = 16u32
 priv const CACHE_MAX_RELEASE_DEPTH: u32 = 20u32
 
 priv fn cache_release_com(mut state: WinstorageDState, ptr: u64) needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     if ptr == 0u64 { return }
     if state.cache_depth >= CACHE_MAX_RELEASE_DEPTH { return }
@@ -29,7 +30,7 @@ priv fn cache_query_persisted_pidl(
     obj: u64,
     iid: Guid,
     null_means_file_not_found: bool,
-) -> Result<Option<u64>, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> Result<Option<u64>, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     let persist = match checked_qi_raw(mut state, obj, iid) {
         .Ok(p) => p
         .Err(hr) => {
@@ -44,7 +45,7 @@ priv fn cache_query_persisted_pidl(
     }
     let a: [u64; 1] = [stage]
     let hr_res = invoke_com_hr(mut state, persist, 5u64, a)
-    let pidl = port_guest_mem.GuestMemSys.rd_u64(stage)
+    let pidl = (win32_rt_base.rd_u64_io(stage) ?? 0u64)
     priv_free(mut state, stage)
     cache_release_com(mut state, persist)
     let hr = match hr_res {
@@ -67,7 +68,7 @@ priv fn cache_query_persisted_pidl(
 priv fn cache_get_idlist_from_object(
     mut state: WinstorageDState,
     psi: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     if psi == 0u64 { return .Err(E_NOINTERFACE) }
     let _ = checked_com_method(state, psi, 0u64)?
     if cache_query_persisted_pidl(mut state, psi, IID_IPERSIST_IDLIST, false)? is .Some(p) {
@@ -85,7 +86,7 @@ priv fn cache_get_idlist_from_object(
         guest_write_guid_raw(stage, IID_ISHELL_FOLDER)
         let a: [u64; 2] = [stage, stage + 16u64]
         let hr_res = invoke_com_hr(mut state, view, 5u64, a)
-        let folder = port_guest_mem.GuestMemSys.rd_u64(stage + 16u64)
+        let folder = (win32_rt_base.rd_u64_io(stage + 16u64) ?? 0u64)
         priv_free(mut state, stage)
         cache_release_com(mut state, view)
         let hr = hr_res?
@@ -111,11 +112,12 @@ priv fn cache_get_idlist_from_object(
 }
 
 priv fn snapshot_last_shitemid(pidl: u64) -> Result<Vec<u8>, i32> needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     if pidl == 0u64 { return .Err(HRESULT_NOT_FOUND) }
     if !readable_range(pidl, 2u64) { return .Err(E_POINTER) }
-    let first_cb = port_guest_mem.GuestMemSys.rd_u16(pidl).to_u64()
+    let first_cb = (win32_rt_base.rd_u16_io(pidl) ?? 0u16).to_u64()
     if first_cb == 0u64 { return .Err(HRESULT_NOT_FOUND) }
 
     let cur = pidl
@@ -124,7 +126,7 @@ priv fn snapshot_last_shitemid(pidl: u64) -> Result<Vec<u8>, i32> needs {
     let last_cb: u64 = 0u64
     loop {
         if !readable_range(cur, 2u64) { return .Err(E_POINTER) }
-        let cb = port_guest_mem.GuestMemSys.rd_u16(cur).to_u64()
+        let cb = (win32_rt_base.rd_u16_io(cur) ?? 0u16).to_u64()
         if cb == 0u64 { break }
         if cb < 2u64 { return .Err(HRESULT_NOT_FOUND) }
         let .Some(next_total) = checked_add64(total, cb) else { return .Err(HRESULT_NOT_FOUND) }
@@ -231,7 +233,7 @@ priv fn read_named_hstring(
     mut state: WinstorageDState,
     named_store: u64,
     name: str,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     let name_va = priv_alloc_wide_z(mut state, name)
     let pv_va = priv_alloc_zero(mut state, PROPVARIANT_SIZE)
     if name_va == 0u64 || pv_va == 0u64 {
@@ -250,8 +252,8 @@ priv fn read_named_hstring(
             return .Err(e)
         }
     }
-    let vt = port_guest_mem.GuestMemSys.rd_u16(pv_va)
-    let pwsz = port_guest_mem.GuestMemSys.rd_u64(pv_va + 8u64)
+    let vt = (win32_rt_base.rd_u16_io(pv_va) ?? 0u16)
+    let pwsz = (win32_rt_base.rd_u64_io(pv_va + 8u64) ?? 0u64)
     if hr < 0i32 || vt != VT_LPWSTR || pwsz == 0u64 {
         prop_variant_clear(mut state, pv_va)
         priv_free(mut state, pv_va)
@@ -276,7 +278,7 @@ priv fn get_cached_file_update_info_inner(
     psi: u64,
     content_id: u64,
     app_id: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     if content_id != 0u64 {
         if !writable_range(content_id, 8u64) || spans_overlap(content_id, 8u64, psi, 8u64) {
             return E_POINTER
@@ -288,12 +290,12 @@ priv fn get_cached_file_update_info_inner(
         }
     }
     if content_id != 0u64 && app_id != 0u64 && spans_overlap(content_id, 8u64, app_id, 8u64) {
-        port_guest_mem.GuestMemSys.wr_u64(content_id, 0u64)
-        port_guest_mem.GuestMemSys.wr_u64(app_id, 0u64)
+        let _ = win32_rt_base.wr_u64_io(content_id, 0u64)
+        let _ = win32_rt_base.wr_u64_io(app_id, 0u64)
         return E_INVALIDARG
     }
-    if content_id != 0u64 { port_guest_mem.GuestMemSys.wr_u64(content_id, 0u64) }
-    if app_id != 0u64 { port_guest_mem.GuestMemSys.wr_u64(app_id, 0u64) }
+    if content_id != 0u64 { let _ = win32_rt_base.wr_u64_io(content_id, 0u64) }
+    if app_id != 0u64 { let _ = win32_rt_base.wr_u64_io(app_id, 0u64) }
 
     let pidl = match cache_get_idlist_from_object(mut state, psi) {
         .Ok(p) => p
@@ -391,8 +393,8 @@ priv fn get_cached_file_update_info_inner(
         if has_app && out_app != 0u64 { WinstorageDHost.windows_delete_string(out_app) }
         return E_POINTER
     }
-    if has_content { port_guest_mem.GuestMemSys.wr_u64(content_id, out_content) }
-    if has_app { port_guest_mem.GuestMemSys.wr_u64(app_id, out_app) }
+    if has_content { let _ = win32_rt_base.wr_u64_io(content_id, out_content) }
+    if has_app { let _ = win32_rt_base.wr_u64_io(app_id, out_app) }
     S_OK
 }
 
@@ -401,7 +403,7 @@ priv fn get_cached_file_update_information(
     psi: u64,
     content_id: u64,
     app_id: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     if state.cache_depth >= CACHE_MAX_CALLBACK_DEPTH { return E_FAIL }
     state.cache_depth += 1u32
     let hr = get_cached_file_update_info_inner(mut state, psi, content_id, app_id)

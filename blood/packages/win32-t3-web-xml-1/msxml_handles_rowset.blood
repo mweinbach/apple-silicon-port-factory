@@ -184,7 +184,8 @@ priv fn handle_table_release(mut tbl: DocHandleTable, handle: i64) {
 
 /// Ordinal `#6`: `HRESULT GetDOMNodeFromHandle(IUnknown *pDoc, INT_PTR handle, IXMLDOMNode **ppNode)`
 pub fn msxml3_ord6_get_node_from_handle(mut st: WebXml1State, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let p_doc = a.rcx
     let handle = a.rdx.cast_signed()
@@ -227,7 +228,8 @@ pub fn msxml3_ord6_get_node_from_handle(mut st: WebXml1State, a: Win64Args) -> u
 
 /// Ordinal `#7`: `HRESULT GetDOMNodeHandle(IXMLDOMNode *pNode, IXMLDOMNode *pRootElem, INT_PTR *pHandle)`
 pub fn msxml3_ord7_get_node_handle(mut st: WebXml1State, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let p_node = a.rcx
     let p_root = a.rdx
@@ -375,7 +377,7 @@ priv fn watch_com_capture(
     st: WebXml1State,
     obj: u64,
     slots: [u64],
-) -> Result<WatchedCom, i32> needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+) -> Result<WatchedCom, i32> needs { port_guest_mem.GuestMemSys, WebXml1Host, win32_rt_base.GuestIo } {
     if obj == 0u64 || !accessible_bytes(obj, 8u64, false) { return .Err(E_POINTER) }
     let vtbl = rd_u64(obj)
     if vtbl == 0u64 { return .Err(E_POINTER) }
@@ -399,7 +401,7 @@ priv fn watch_com_target(
     st: WebXml1State,
     wc: WatchedCom,
     slot: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WebXml1Host, win32_rt_base.GuestIo } {
     if wc.raw == 0u64 || !accessible_bytes(wc.raw, 8u64, false) { return .Err(E_POINTER) }
     if rd_u64(wc.raw) != wc.vtbl { return .Err(E_POINTER) }
     let .Some(off) = checked_mul64(slot, 8u64) else { return .Err(E_POINTER) }
@@ -444,7 +446,8 @@ priv fn watch_com_overlaps(wc: WatchedCom, b0: u64, b1: u64) -> bool {
 }
 
 priv fn watch_com_release(mut st: WebXml1State, wc: WatchedCom) needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     if watch_com_target(st, wc, RS_SLOT_RELEASE) is .Ok(fn_va) {
         let _ = invoke_fn(mut st, fn_va, [wc.raw])
@@ -452,7 +455,8 @@ priv fn watch_com_release(mut st: WebXml1State, wc: WatchedCom) needs {
 }
 
 priv fn safe_release_fresh_com(mut st: WebXml1State, ptr: u64) needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     if ptr == 0u64 { return }
     if watch_com_capture(st, ptr, [RS_SLOT_RELEASE]) is .Ok(wc) {
@@ -546,7 +550,8 @@ priv fn capture_binding_watch(binding: u64) -> BindingWatch needs { WebXml1Host 
 }
 
 priv fn snapshot_unchanged(binding: u64, expected: [u8], watch: BindingWatch) -> bool needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     if !accessible_bytes(binding, BINDING_ARRAY_BYTES, false) { return false }
     let cur_w = capture_binding_watch(binding)
@@ -572,7 +577,7 @@ priv fn rs_query_watched(
     slots: [u64],
     b0: u64,
     b1: u64,
-) -> Result<WatchedCom, i32> needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+) -> Result<WatchedCom, i32> needs { port_guest_mem.GuestMemSys, WebXml1Host, win32_rt_base.GuestIo } {
     let (scratch, from_host) = rs_alloc_scratch(mut st, 24u64)
     if scratch == 0u64 || !accessible_bytes(scratch, 24u64, true) {
         rs_free_scratch(mut st, scratch, from_host)
@@ -620,7 +625,8 @@ priv fn rs_query_watched(
 }
 
 priv fn rs_release_accessor(mut st: WebXml1State, accessor: WatchedCom, handle: u64) needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     if handle == DB_INVALID_HACCESSOR { return }
     if watch_com_target(st, accessor, RS_SLOT_RELEASE_ACCESSOR) is .Ok(fn_va) {
@@ -633,7 +639,7 @@ priv fn rs_create_accessor(
     accessor: WatchedCom,
     bindings: u64,
     count: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WebXml1Host, win32_rt_base.GuestIo } {
     let (scratch, from_host) = rs_alloc_scratch(mut st, 8u64)
     if scratch == 0u64 || !accessible_bytes(scratch, 8u64, true) {
         rs_free_scratch(mut st, scratch, from_host)
@@ -672,7 +678,8 @@ priv fn rs_create_accessor(
 }
 
 priv fn rowset_dispose_val(mut st: WebXml1State, rs: ExternalRowset) needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     if rs.accessor is .Some(acc) {
         if rs.h_accessor_row != DB_INVALID_HACCESSOR {
@@ -690,7 +697,8 @@ priv fn rowset_dispose_val(mut st: WebXml1State, rs: ExternalRowset) needs {
 }
 
 pub fn rowset_dispose(mut st: WebXml1State, rid: u32) needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     if st.xml_rowsets.remove(rid) is .Some(rs) {
         rowset_dispose_val(mut st, rs)
@@ -705,7 +713,7 @@ priv fn rowset_acquire(
     mut st: WebXml1State,
     rowset_ptr: u64,
     binding: u64,
-) -> Result<ExternalRowset, i32> needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+) -> Result<ExternalRowset, i32> needs { port_guest_mem.GuestMemSys, WebXml1Host, win32_rt_base.GuestIo } {
     if rowset_ptr == 0u64 || binding == 0u64 { return .Err(E_POINTER) }
     let .Some(b_end) = checked_add64(binding, BINDING_ARRAY_BYTES) else { return .Err(E_POINTER) }
     if st.rowset_attachments >= MAX_ROWSET_ATTACHMENTS { return .Err(E_OUTOFMEMORY) }
@@ -852,7 +860,8 @@ priv fn rowset_acquire(
 
 /// Ordinal `#11`: `HRESULT SetDocumentRowset(IUnknown *pDoc, IUnknown *pRowset, DBBINDING *pBindings)`
 pub fn msxml3_ord11_set_document_rowset(mut st: WebXml1State, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let doc_ptr = a.rcx
     let rowset_ptr = a.rdx

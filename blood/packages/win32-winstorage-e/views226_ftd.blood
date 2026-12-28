@@ -90,7 +90,8 @@ priv struct FtdEntry {
 }
 
 priv fn release_tv_refs(mut state: WinStorageEState, refs: [TopViewRef]) needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     for r in refs {
         if r.tvd_base != 0u64 {
@@ -122,7 +123,8 @@ priv fn tv_ref_insert_at(mut v: Vec<TopViewRef>, idx: u64, val: TopViewRef) {
 }
 
 priv fn ftd_header_intact(state: WinStorageEState, base: u64) -> bool needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     state.vtables.initialized
         && header_vtbl_intact(base, state.vtables.ftd_main)
@@ -130,7 +132,8 @@ priv fn ftd_header_intact(state: WinStorageEState, base: u64) -> bool needs {
 }
 
 priv fn ftd_pin_base(mut state: WinStorageEState, base: u64) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     if base == 0u64 { return .None }
     let .Some(idx) = state.ftd_by_va.lookup(base) else { return .None }
@@ -143,7 +146,8 @@ priv fn ftd_pin_base(mut state: WinStorageEState, base: u64) -> Option<u64> need
 }
 
 priv fn ftd_finalize_retired(mut state: WinStorageEState, idx: u64) needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if !state.ftds[idx].alive || !state.ftds[idx].retired || state.ftds[idx].pins != 0u32 {
         return
@@ -157,7 +161,7 @@ priv fn ftd_finalize_retired(mut state: WinStorageEState, idx: u64) needs {
     release_tv_refs(mut state, old_tvs.view_of())
 }
 
-priv fn ftd_unpin(mut state: WinStorageEState, idx: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn ftd_unpin(mut state: WinStorageEState, idx: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     state.ftds[idx].pins = sat_sub32(state.ftds[idx].pins, 1u32)
     if state.ftds[idx].retired && state.ftds[idx].pins == 0u32 {
         ftd_finalize_retired(mut state, idx)
@@ -165,7 +169,8 @@ priv fn ftd_unpin(mut state: WinStorageEState, idx: u64) needs { port_guest_mem.
 }
 
 priv fn ftd_add_ref_base(mut state: WinStorageEState, base: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     if base == 0u64 { return 0u32 }
     let .Some(idx) = state.ftd_by_va.lookup(base) else { return 0u32 }
@@ -179,7 +184,8 @@ priv fn ftd_add_ref_base(mut state: WinStorageEState, base: u64) -> u32 needs {
 }
 
 priv fn ftd_release_base(mut state: WinStorageEState, base: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if base == 0u64 { return 0u32 }
     let .Some(idx) = state.ftd_by_va.lookup(base) else { return 0u32 }
@@ -209,9 +215,9 @@ priv fn ftd_qi_iid(
     base: u64,
     iid: port_bytes.Guid,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
     if !writable_guest(state, ppv_va, 8u64) { return E_POINTER }
-    port_guest_mem.GuestMemSys.wr_u64(ppv_va, 0u64)
+    let _ = win32_rt_base.wr_u64_io(ppv_va, 0u64)
     let .Some(idx) = ftd_pin_base(mut state, base) else { return E_INVALIDARG }
     let off: u64 = if iid == IID_IUNKNOWN || iid == IID_IFOLDER_TYPE_DESCRIPTION {
         0u64
@@ -231,7 +237,7 @@ priv fn ftd_qi_iid(
         ftd_unpin(mut state, idx)
         return E_POINTER
     }
-    port_guest_mem.GuestMemSys.wr_u64(ppv_va, base + off)
+    let _ = win32_rt_base.wr_u64_io(ppv_va, base + off)
     ftd_unpin(mut state, idx)
     S_OK
 }
@@ -241,13 +247,13 @@ priv fn ftd_qi_common(
     base_opt: Option<u64>,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
     if !writable_guest(state, ppv_va, 8u64) { return E_POINTER }
     let iid = match read_guid_checked(riid_va) {
         .Ok(g) => g
-        .Err(hr) => { port_guest_mem.GuestMemSys.wr_u64(ppv_va, 0u64); return hr }
+        .Err(hr) => { let _ = win32_rt_base.wr_u64_io(ppv_va, 0u64); return hr }
     }
-    port_guest_mem.GuestMemSys.wr_u64(ppv_va, 0u64)
+    let _ = win32_rt_base.wr_u64_io(ppv_va, 0u64)
     let .Some(base) = base_opt else { return E_INVALIDARG }
     ftd_qi_iid(mut state, base, iid, ppv_va)
 }
@@ -292,7 +298,8 @@ priv fn ftd_alloc_new(mut state: WinStorageEState, ftid: port_bytes.Guid) -> Res
 }
 
 priv fn ftd_get_or_create_base(mut state: WinStorageEState, ftid: port_bytes.Guid) -> Result<(u64, u64), i32> needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     if !ensure_vtables(mut state) { return .Err(E_OUTOFMEMORY) }
     if state.ftd_cache.lookup(ftid) is .Some(base) {
@@ -330,7 +337,7 @@ priv fn ftd_invalidate_cached_by_guid(
     mut state: WinStorageEState,
     ftid: port_bytes.Guid,
     mut visited: Set<port_bytes.Guid>,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ftid == GUID_ZERO || visited.contains(ftid) || visited.len() >= VIEWS_MAX_PARENT_HOPS {
         return
     }
@@ -348,7 +355,7 @@ priv fn ftd_invalidate_inner(
     mut state: WinStorageEState,
     idx: u64,
     mut visited: Set<port_bytes.Guid>,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let parent = state.ftds[idx].parent_ftid
     if parent != GUID_ZERO {
         ftd_invalidate_cached_by_guid(mut state, parent, mut visited)
@@ -403,7 +410,7 @@ priv fn ftd_load_top_views_into(
     mut data: FolderTypeSnapshot,
     ftid_str: str,
     is_parent: bool,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
     let tv_path = "${FOLDER_TYPES_SUBKEY}\\${ftid_str}\\TopViews"
     let .Ok(tv_root) = WinStorageEHost.reg_open_key(HKLM, .Some(tv_path), KEY_READ) else {
         return .Ok(())
@@ -423,9 +430,9 @@ priv fn ftd_load_top_views_into(
                     guest_write_guid_raw(sc, parent_ftid)
                     guest_write_guid_raw(sc + 16u64, p_tvid)
                     guest_write_guid_raw(sc + 32u64, IID_ITOP_VIEW_DESCRIPTION_PRIV)
-                    port_guest_mem.GuestMemSys.wr_u64(sc + 48u64, 0u64)
+                    let _ = win32_rt_base.wr_u64_io(sc + 48u64, 0u64)
                     if sh_get_top_view_description_impl(mut state, sc, sc + 32u64, sc + 48u64) >= 0i32 {
-                        let tv_raw = port_guest_mem.GuestMemSys.rd_u64(sc + 48u64)
+                        let tv_raw = (win32_rt_base.rd_u64_io(sc + 48u64) ?? 0u64)
                         if tv_raw != 0u64 && validate_com_method(tv_raw, 2u64) is .Ok(_) {
                             guest_write_guid_raw(sc, owner_ftid)
                             let aa: [u64; 1] = [sc]
@@ -501,7 +508,7 @@ priv fn ftd_load_info_recursive(
     ftid_str: str,
     is_parent: bool,
     mut visited: Set<str>,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
     if visited.len() >= VIEWS_MAX_PARENT_HOPS { return .Err(E_FAIL) }
     let key_ci = ascii_to_upper(ftid_str)
     if visited.contains(key_ci) { return .Err(E_FAIL) }
@@ -582,7 +589,8 @@ priv fn ftd_load_info_recursive(
 }
 
 priv fn ftd_ensure_info(mut state: WinStorageEState, idx: u64) -> Result<(), i32> needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     if state.ftds[idx].loaded { return .Ok(()) }
     if state.ftd_load_depth >= VIEWS_MAX_PARENT_HOPS { return .Err(E_FAIL) }
@@ -622,7 +630,8 @@ priv fn ftd_ensure_info(mut state: WinStorageEState, idx: u64) -> Result<(), i32
 }
 
 priv fn ftd_pin_and_ensure(mut state: WinStorageEState, this: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(idx) = ftd_pin_base(mut state, this) else { return .Err(E_INVALIDARG) }
     if ftd_ensure_info(mut state, idx) is .Err(hr) {
@@ -637,7 +646,7 @@ priv fn ftd_qi_retained_tvd(
     tvd_base: u64,
     iid: port_bytes.Guid,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
     let hr = tvd_qi_iid(mut state, tvd_base, iid, ppv_va)
     let _ = tvd_release_base(mut state, tvd_base)
     hr
@@ -649,7 +658,7 @@ priv fn ftd_get_top_view_by_id_inner(
     tvid: port_bytes.Guid,
     iid: port_bytes.Guid,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
     let found_base: u64 = 0u64
     for e in state.ftds[idx].top_views {
         if e.tvid == tvid { found_base = e.tvd_base; break }
@@ -664,9 +673,9 @@ priv fn ftd_get_default_top_view_iid(
     this: u64,
     iid: port_bytes.Guid,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
     if !writable_guest(state, ppv_va, 8u64) { return E_POINTER }
-    port_guest_mem.GuestMemSys.wr_u64(ppv_va, 0u64)
+    let _ = win32_rt_base.wr_u64_io(ppv_va, 0u64)
     let idx = match ftd_pin_and_ensure(mut state, this) {
         .Ok(i) => i
         .Err(hr) => return hr
@@ -685,7 +694,8 @@ priv fn ftd_get_default_top_view_iid(
 }
 
 priv fn dispatch_ftd_main(mut state: WinStorageEState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => hresult_to_rax(ftd_qi_common(mut state, .Some(a.rcx), a.rdx, a.r8))
@@ -747,7 +757,7 @@ priv fn dispatch_ftd_main(mut state: WinStorageEState, slot: u64, a: Win64Args) 
                 com_release_quiet(mut state, raw)
                 return hresult_to_rax(E_POINTER)
             }
-            port_guest_mem.GuestMemSys.wr_u64(a.rdx, raw)
+            let _ = win32_rt_base.wr_u64_io(a.rdx, raw)
             hresult_to_rax(S_OK)
         }
         6u64 => {
@@ -763,7 +773,7 @@ priv fn dispatch_ftd_main(mut state: WinStorageEState, slot: u64, a: Win64Args) 
         }
         7u64 => {
             if !writable_guest(state, a.rdx, 4u64) { return hresult_to_rax(E_POINTER) }
-            port_guest_mem.GuestMemSys.wr_u32(a.rdx, PERCEIVED_TYPE_CUSTOM.cast_unsigned())
+            let _ = win32_rt_base.wr_u32_io(a.rdx, PERCEIVED_TYPE_CUSTOM.cast_unsigned())
             let idx = match ftd_pin_and_ensure(mut state, a.rcx) {
                 .Ok(i) => i
                 .Err(hr) => return hresult_to_rax(hr)
@@ -771,7 +781,7 @@ priv fn dispatch_ftd_main(mut state: WinStorageEState, slot: u64, a: Win64Args) 
             let pt = state.ftds[idx].perceived_type
             ftd_unpin(mut state, idx)
             if !writable_guest(state, a.rdx, 4u64) { return hresult_to_rax(E_POINTER) }
-            port_guest_mem.GuestMemSys.wr_u32(a.rdx, pt.cast_unsigned())
+            let _ = win32_rt_base.wr_u32_io(a.rdx, pt.cast_unsigned())
             hresult_to_rax(if pt == 0i32 { E_FAIL } else { S_OK })
         }
         8u64 => {
@@ -786,7 +796,7 @@ priv fn dispatch_ftd_main(mut state: WinStorageEState, slot: u64, a: Win64Args) 
         }
         9u64 => {
             if !writable_guest(state, a.rdx, 4u64) { return hresult_to_rax(E_POINTER) }
-            port_guest_mem.GuestMemSys.wr_u32(a.rdx, LAYOUTTYPE_NORMAL)
+            let _ = win32_rt_base.wr_u32_io(a.rdx, LAYOUTTYPE_NORMAL)
             let idx = match ftd_pin_and_ensure(mut state, a.rcx) {
                 .Ok(i) => i
                 .Err(hr) => return hresult_to_rax(hr)
@@ -794,7 +804,7 @@ priv fn dispatch_ftd_main(mut state: WinStorageEState, slot: u64, a: Win64Args) 
             let lay = state.ftds[idx].layout_type
             ftd_unpin(mut state, idx)
             if !writable_guest(state, a.rdx, 4u64) { return hresult_to_rax(E_POINTER) }
-            port_guest_mem.GuestMemSys.wr_u32(a.rdx, lay)
+            let _ = win32_rt_base.wr_u32_io(a.rdx, lay)
             hresult_to_rax(if lay == 0u32 { E_FAIL } else { S_OK })
         }
         10u64 => {
@@ -831,7 +841,7 @@ priv fn dispatch_ftd_main(mut state: WinStorageEState, slot: u64, a: Win64Args) 
         }
         12u64 => {
             if !writable_guest(state, a.rdx, 4u64) { return hresult_to_rax(E_POINTER) }
-            port_guest_mem.GuestMemSys.wr_u32(a.rdx, 0u32)
+            let _ = win32_rt_base.wr_u32_io(a.rdx, 0u32)
             let idx = match ftd_pin_and_ensure(mut state, a.rcx) {
                 .Ok(i) => i
                 .Err(hr) => return hresult_to_rax(hr)
@@ -839,12 +849,12 @@ priv fn dispatch_ftd_main(mut state: WinStorageEState, slot: u64, a: Win64Args) 
             let v = state.ftds[idx].top_view_persistence
             ftd_unpin(mut state, idx)
             if !writable_guest(state, a.rdx, 4u64) { return hresult_to_rax(E_POINTER) }
-            port_guest_mem.GuestMemSys.wr_u32(a.rdx, v)
+            let _ = win32_rt_base.wr_u32_io(a.rdx, v)
             hresult_to_rax(S_OK)
         }
         13u64 => {
             if !writable_guest(state, a.rdx, 4u64) { return hresult_to_rax(E_POINTER) }
-            port_guest_mem.GuestMemSys.wr_u32(a.rdx, FTVS_DEFAULT_PERSIST)
+            let _ = win32_rt_base.wr_u32_io(a.rdx, FTVS_DEFAULT_PERSIST)
             let idx = match ftd_pin_and_ensure(mut state, a.rcx) {
                 .Ok(i) => i
                 .Err(hr) => return hresult_to_rax(hr)
@@ -852,12 +862,12 @@ priv fn dispatch_ftd_main(mut state: WinStorageEState, slot: u64, a: Win64Args) 
             let v = state.ftds[idx].view_settings_persistence
             ftd_unpin(mut state, idx)
             if !writable_guest(state, a.rdx, 4u64) { return hresult_to_rax(E_POINTER) }
-            port_guest_mem.GuestMemSys.wr_u32(a.rdx, v)
+            let _ = win32_rt_base.wr_u32_io(a.rdx, v)
             hresult_to_rax(S_OK)
         }
         14u64 => {
             if !writable_guest(state, a.rdx, 4u64) { return hresult_to_rax(E_POINTER) }
-            port_guest_mem.GuestMemSys.wr_u32(a.rdx, 0u32)
+            let _ = win32_rt_base.wr_u32_io(a.rdx, 0u32)
             let idx = match ftd_pin_and_ensure(mut state, a.rcx) {
                 .Ok(i) => i
                 .Err(hr) => return hresult_to_rax(hr)
@@ -865,16 +875,16 @@ priv fn dispatch_ftd_main(mut state: WinStorageEState, slot: u64, a: Win64Args) 
             let v = state.ftds[idx].mode
             ftd_unpin(mut state, idx)
             if !writable_guest(state, a.rdx, 4u64) { return hresult_to_rax(E_POINTER) }
-            port_guest_mem.GuestMemSys.wr_u32(a.rdx, v)
+            let _ = win32_rt_base.wr_u32_io(a.rdx, v)
             hresult_to_rax(S_OK)
         }
         15u64 => {
             if !writable_guest(state, a.r8, 8u64) { return hresult_to_rax(E_POINTER) }
             let iid = match read_guid_checked(a.rdx) {
                 .Ok(g) => g
-                .Err(hr) => { port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64); return hresult_to_rax(hr) }
+                .Err(hr) => { let _ = win32_rt_base.wr_u64_io(a.r8, 0u64); return hresult_to_rax(hr) }
             }
-            port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64)
+            let _ = win32_rt_base.wr_u64_io(a.r8, 0u64)
             let idx = match ftd_pin_and_ensure(mut state, a.rcx) {
                 .Ok(i) => i
                 .Err(hr) => return hresult_to_rax(hr)
@@ -889,7 +899,7 @@ priv fn dispatch_ftd_main(mut state: WinStorageEState, slot: u64, a: Win64Args) 
         }
         16u64 => {
             if !writable_guest(state, a.rdx, 4u64) { return hresult_to_rax(E_POINTER) }
-            port_guest_mem.GuestMemSys.wr_u32(a.rdx, 0u32)
+            let _ = win32_rt_base.wr_u32_io(a.rdx, 0u32)
             let idx = match ftd_pin_and_ensure(mut state, a.rcx) {
                 .Ok(i) => i
                 .Err(hr) => return hresult_to_rax(hr)
@@ -897,16 +907,16 @@ priv fn dispatch_ftd_main(mut state: WinStorageEState, slot: u64, a: Win64Args) 
             let cnt = state.ftds[idx].top_views.len().to_u32()
             ftd_unpin(mut state, idx)
             if !writable_guest(state, a.rdx, 4u64) { return hresult_to_rax(E_POINTER) }
-            port_guest_mem.GuestMemSys.wr_u32(a.rdx, cnt)
+            let _ = win32_rt_base.wr_u32_io(a.rdx, cnt)
             hresult_to_rax(S_OK)
         }
         17u64 => {
             if !writable_guest(state, a.r9, 8u64) { return hresult_to_rax(E_POINTER) }
             let iid = match read_guid_checked(a.r8) {
                 .Ok(g) => g
-                .Err(hr) => { port_guest_mem.GuestMemSys.wr_u64(a.r9, 0u64); return hresult_to_rax(hr) }
+                .Err(hr) => { let _ = win32_rt_base.wr_u64_io(a.r9, 0u64); return hresult_to_rax(hr) }
             }
-            port_guest_mem.GuestMemSys.wr_u64(a.r9, 0u64)
+            let _ = win32_rt_base.wr_u64_io(a.r9, 0u64)
             let idx = match ftd_pin_and_ensure(mut state, a.rcx) {
                 .Ok(i) => i
                 .Err(hr) => return hresult_to_rax(hr)
@@ -925,13 +935,13 @@ priv fn dispatch_ftd_main(mut state: WinStorageEState, slot: u64, a: Win64Args) 
             if !writable_guest(state, a.r9, 8u64) { return hresult_to_rax(E_POINTER) }
             let tvid = match read_guid_checked(a.rdx) {
                 .Ok(g) => g
-                .Err(hr) => { port_guest_mem.GuestMemSys.wr_u64(a.r9, 0u64); return hresult_to_rax(hr) }
+                .Err(hr) => { let _ = win32_rt_base.wr_u64_io(a.r9, 0u64); return hresult_to_rax(hr) }
             }
             let iid = match read_guid_checked(a.r8) {
                 .Ok(g) => g
-                .Err(hr) => { port_guest_mem.GuestMemSys.wr_u64(a.r9, 0u64); return hresult_to_rax(hr) }
+                .Err(hr) => { let _ = win32_rt_base.wr_u64_io(a.r9, 0u64); return hresult_to_rax(hr) }
             }
-            port_guest_mem.GuestMemSys.wr_u64(a.r9, 0u64)
+            let _ = win32_rt_base.wr_u64_io(a.r9, 0u64)
             let idx = match ftd_pin_and_ensure(mut state, a.rcx) {
                 .Ok(i) => i
                 .Err(hr) => return hresult_to_rax(hr)
@@ -944,7 +954,7 @@ priv fn dispatch_ftd_main(mut state: WinStorageEState, slot: u64, a: Win64Args) 
             if !writable_guest(state, a.r8, 8u64) { return hresult_to_rax(E_POINTER) }
             let iid = match read_guid_checked(a.rdx) {
                 .Ok(g) => g
-                .Err(hr) => { port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64); return hresult_to_rax(hr) }
+                .Err(hr) => { let _ = win32_rt_base.wr_u64_io(a.r8, 0u64); return hresult_to_rax(hr) }
             }
             hresult_to_rax(ftd_get_default_top_view_iid(mut state, a.rcx, iid, a.r8))
         }
@@ -954,7 +964,7 @@ priv fn dispatch_ftd_main(mut state: WinStorageEState, slot: u64, a: Win64Args) 
             let sc = priv_alloc_zero(mut state, 24u64)
             if sc == 0u64 { return hresult_to_rax(E_OUTOFMEMORY) }
             let hr = ftd_get_default_top_view_iid(mut state, a.rcx, IID_ITOP_VIEW_DESCRIPTION, sc)
-            let tv_raw = port_guest_mem.GuestMemSys.rd_u64(sc)
+            let tv_raw = (win32_rt_base.rd_u64_io(sc) ?? 0u64)
             if hr < 0i32 { priv_free(mut state, sc); return hresult_to_rax(hr) }
             if tv_raw == 0u64 { priv_free(mut state, sc); return hresult_to_rax(E_FAIL) }
             let ga: [u64; 1] = [sc + 8u64]
@@ -993,7 +1003,8 @@ priv fn dispatch_ftd_main(mut state: WinStorageEState, slot: u64, a: Win64Args) 
 }
 
 priv fn dispatch_ftd_cached(mut state: WinStorageEState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     let base_opt: Option<u64> = if a.rcx >= 8u64 { .Some(a.rcx - 8u64) } else { .None }
     match slot {
@@ -1028,17 +1039,17 @@ priv fn sh_get_folder_type_description_impl(
     pftid_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
     if !writable_guest(state, ppv_va, 8u64) { return E_POINTER }
     let ftid = match read_guid_checked(pftid_va) {
         .Ok(g) => g
-        .Err(hr) => { port_guest_mem.GuestMemSys.wr_u64(ppv_va, 0u64); return hr }
+        .Err(hr) => { let _ = win32_rt_base.wr_u64_io(ppv_va, 0u64); return hr }
     }
     let iid = match read_guid_checked(riid_va) {
         .Ok(g) => g
-        .Err(hr) => { port_guest_mem.GuestMemSys.wr_u64(ppv_va, 0u64); return hr }
+        .Err(hr) => { let _ = win32_rt_base.wr_u64_io(ppv_va, 0u64); return hr }
     }
-    port_guest_mem.GuestMemSys.wr_u64(ppv_va, 0u64)
+    let _ = win32_rt_base.wr_u64_io(ppv_va, 0u64)
     let (base, _) = match ftd_get_or_create_base(mut state, ftid) {
         .Ok(pair) => pair
         .Err(hr) => return hr
@@ -1053,19 +1064,19 @@ priv fn sh_get_top_view_description_impl(
     ptvk_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
     if !writable_guest(state, ppv_va, 8u64) { return E_POINTER }
     if !readable_range_nonzero(ptvk_va, TOP_VIEW_KEY_SIZE) {
-        port_guest_mem.GuestMemSys.wr_u64(ppv_va, 0u64)
+        let _ = win32_rt_base.wr_u64_io(ppv_va, 0u64)
         return E_POINTER
     }
     let ftid = guest_read_guid_raw(ptvk_va)
     let tvid = guest_read_guid_raw(ptvk_va + 16u64)
     let iid = match read_guid_checked(riid_va) {
         .Ok(g) => g
-        .Err(hr) => { port_guest_mem.GuestMemSys.wr_u64(ppv_va, 0u64); return hr }
+        .Err(hr) => { let _ = win32_rt_base.wr_u64_io(ppv_va, 0u64); return hr }
     }
-    port_guest_mem.GuestMemSys.wr_u64(ppv_va, 0u64)
+    let _ = win32_rt_base.wr_u64_io(ppv_va, 0u64)
     let (base, idx) = match ftd_get_or_create_base(mut state, ftid) {
         .Ok(pair) => pair
         .Err(hr) => return hr

@@ -25,7 +25,8 @@ pub enum WebXml1UnlockedResult {
 }
 
 priv fn wxml_invoke_fn_u(fn_va: u64, args: [u64]) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease
+    port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease,
+    win32_rt_base.GuestIo
 } {
     if fn_va == 0u64 { return .None }
     let .Some(st) = WebXml1StateLease.take() else { return .None }
@@ -57,7 +58,8 @@ priv fn wxml_invoke_fn_u(fn_va: u64, args: [u64]) -> Option<u64> needs {
 }
 
 priv fn wxml_watch_capture_u(obj: u64, slots: [u64]) -> Result<WatchedCom, i32> needs {
-    port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease
+    port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = WebXml1StateLease.take() else { return .Err(E_FAIL) }
     let r = watch_com_capture(st, obj, slots)
@@ -66,7 +68,8 @@ priv fn wxml_watch_capture_u(obj: u64, slots: [u64]) -> Result<WatchedCom, i32> 
 }
 
 priv fn wxml_watch_target_u(wc: WatchedCom, slot: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease
+    port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = WebXml1StateLease.take() else { return .Err(E_FAIL) }
     let r = watch_com_target(st, wc, slot)
@@ -75,7 +78,8 @@ priv fn wxml_watch_target_u(wc: WatchedCom, slot: u64) -> Result<u64, i32> needs
 }
 
 priv fn wxml_watch_release_u(wc: WatchedCom) needs {
-    port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease
+    port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease,
+    win32_rt_base.GuestIo
 } {
     if wxml_watch_target_u(wc, RS_SLOT_RELEASE) is .Ok(fn_va) {
         let _ = wxml_invoke_fn_u(fn_va, [wc.raw])
@@ -83,7 +87,8 @@ priv fn wxml_watch_release_u(wc: WatchedCom) needs {
 }
 
 priv fn wxml_safe_release_fresh_u(ptr: u64) needs {
-    port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease
+    port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease,
+    win32_rt_base.GuestIo
 } {
     if ptr == 0u64 { return }
     if wxml_watch_capture_u(ptr, [RS_SLOT_RELEASE]) is .Ok(wc) {
@@ -121,7 +126,8 @@ priv fn wxml_rs_release_slot_u() needs { WebXml1StateLease } {
 }
 
 priv fn wxml_rs_release_accessor_u(accessor: WatchedCom, handle: u64) needs {
-    port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease
+    port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease,
+    win32_rt_base.GuestIo
 } {
     if handle == DB_INVALID_HACCESSOR { return }
     if wxml_watch_target_u(accessor, RS_SLOT_RELEASE_ACCESSOR) is .Ok(fn_va) {
@@ -135,7 +141,7 @@ priv fn wxml_rs_query_watched_u(
     slots: [u64],
     b0: u64,
     b1: u64,
-) -> Result<WatchedCom, i32> needs { port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease } {
+) -> Result<WatchedCom, i32> needs { port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease, win32_rt_base.GuestIo } {
     let (scratch, from_host) = wxml_alloc_scratch_u(24u64)
     if scratch == 0u64 || !accessible_bytes(scratch, 24u64, true) {
         wxml_free_scratch_u(scratch, from_host)
@@ -178,7 +184,7 @@ priv fn wxml_rs_create_accessor_u(
     accessor: WatchedCom,
     bindings: u64,
     count: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease, win32_rt_base.GuestIo } {
     let (scratch, from_host) = wxml_alloc_scratch_u(8u64)
     if scratch == 0u64 || !accessible_bytes(scratch, 8u64, true) {
         wxml_free_scratch_u(scratch, from_host)
@@ -213,7 +219,8 @@ priv fn wxml_rs_create_accessor_u(
 }
 
 priv fn wxml_rowset_dispose_val_u(rs: ExternalRowset) needs {
-    port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease
+    port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease,
+    win32_rt_base.GuestIo
 } {
     if rs.accessor is .Some(acc) {
         if rs.h_accessor_row != DB_INVALID_HACCESSOR {
@@ -231,7 +238,8 @@ priv fn wxml_rowset_dispose_val_u(rs: ExternalRowset) needs {
 }
 
 priv fn wxml_doc_release_u(doc_id: u32) needs {
-    port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease
+    port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease,
+    win32_rt_base.GuestIo
 } {
     let old_rs: Option<ExternalRowset> = .None
     if WebXml1StateLease.take() is .Some(st) {
@@ -252,7 +260,8 @@ priv fn wxml_doc_release_u(doc_id: u32) needs {
 }
 
 priv fn wxml_shared_release_xml_u(this_va: u64) -> WebXml1UnlockedResult needs {
-    port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease
+    port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = WebXml1StateLease.take() else { return .StateUnavailable }
     if st.destroyed {
@@ -290,7 +299,8 @@ priv fn wxml_shared_release_xml_u(this_va: u64) -> WebXml1UnlockedResult needs {
 }
 
 priv fn wxml_rowset_acquire_u(rowset_ptr: u64, binding: u64) -> Result<ExternalRowset, i32> needs {
-    port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease
+    port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease,
+    win32_rt_base.GuestIo
 } {
     if rowset_ptr == 0u64 || binding == 0u64 { return .Err(E_POINTER) }
     let .Some(b_end) = checked_add64(binding, BINDING_ARRAY_BYTES) else { return .Err(E_POINTER) }
@@ -432,7 +442,8 @@ priv fn wxml_rowset_acquire_u(rowset_ptr: u64, binding: u64) -> Result<ExternalR
 }
 
 priv fn wxml_set_document_rowset_u(a: Win64Args) -> WebXml1UnlockedResult needs {
-    port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease
+    port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease,
+    win32_rt_base.GuestIo
 } {
     let doc_ptr = a.rcx
     let rowset_ptr = a.rdx
@@ -541,6 +552,15 @@ pub fn try_dispatch_unlocked(
     va: u64,
     a: Win64Args,
 ) -> WebXml1UnlockedResult needs { port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
+    }
+}
+
+pub fn try_dispatch_unlocked_io(
+    va: u64,
+    a: Win64Args,
+) -> WebXml1UnlockedResult needs { port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease, win32_rt_base.GuestIo } {
     if internal_w26_slot_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(wslot) {
         return xrl_dispatch_unlocked(wslot, a)
     }

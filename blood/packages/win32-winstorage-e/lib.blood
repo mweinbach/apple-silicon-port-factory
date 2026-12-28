@@ -295,20 +295,34 @@ pub fn set_thread_flags_tls_slot(mut state: WinStorageEState, slot: u32) {
 
 /// Cross-slice helper for `0x72` `DllGetClassObject`: returns `.Some(hr)` when
 /// `rclsid` is `CLSID_MruLongList`, or `.None` otherwise.
+pub fn mru_get_class_object_io(
+    mut state: WinStorageEState,
+    rclsid_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
+    if state.destroyed { return .None }
+    mru_get_class_object_impl(mut state, rclsid_va, riid_va, ppv_va)
+}
+
+/// Cross-slice helper for `0x72` `DllGetClassObject`: returns `.Some(hr)` when
+/// `rclsid` is `CLSID_MruLongList`, or `.None` otherwise.
 pub fn mru_get_class_object(
     mut state: WinStorageEState,
     rclsid_va: u64,
     riid_va: u64,
     ppv_va: u64,
 ) -> Option<i32> needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
-    if state.destroyed { return .None }
-    mru_get_class_object_impl(mut state, rclsid_va, riid_va, ppv_va)
+    provide { win32_rt_base.GuestIo.Direct } {
+        mru_get_class_object_io(mut state, rclsid_va, riid_va, ppv_va)
+    }
 }
 
 /// Cross-slice helper for `0x72` `parser256` / callers checking output span safety
 /// against this package's live COM headers and sealed vtable page.
 pub fn is_valid_out_span(state: WinStorageEState, addr: u64, len: u64) -> bool needs {
-    WinStorageEHost
+    WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     writable_guest(state, addr, len)
 }

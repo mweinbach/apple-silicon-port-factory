@@ -13,7 +13,7 @@ priv fn dispatch_export_lo(
     mut st: WinstorageAState,
     id: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     if id >= 24u32 && id <= 50u32 {
         return dispatch_global_getter(mut st, id - 24u32)
     }
@@ -30,9 +30,9 @@ priv fn dispatch_export_lo(
         9u32 => i32_to_rax(copy_default_libraries_from_group_policy(mut st, a.rcx)) // CopyDefaultLibrariesFromGroupPolicy
         10u32 => i32_to_rax(create_item_array_from_item_store(mut st, a.u32(0u64), a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64))) // CreateItemArrayFromItemStore
         11u32 => i32_to_rax(create_item_array_from_object_array(mut st, a.rcx, a.rdx, a.r8, a.r9)) // CreateItemArrayFromObjectArray
-        12u32 => i32_to_rax(create_storage_item_from_path_full_trust(mut st, a.rcx, a.u32(1u64), a.r8, a.r9)) // CreateStorageItemFromPath_FullTrustCaller @5
+        12u32 => i32_to_rax(create_storage_item_from_path_full_trust_io(mut st, a.rcx, a.u32(1u64), a.r8, a.r9)) // CreateStorageItemFromPath_FullTrustCaller @5
         13u32 => i32_to_rax(create_storage_item_from_path_partial_trust(mut st, a.rcx, a.u32(1u64), a.r8, a.r9)) // CreateStorageItemFromPath_PartialTrustCaller
-        14u32 => i32_to_rax(determine_folder_destination_parent_app_id(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64))) // DetermineFolderDestinationParentAppID
+        14u32 => i32_to_rax(determine_folder_destination_parent_app_id_io(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64))) // DetermineFolderDestinationParentAppID
         15u32 => i32_to_rax(S_FALSE) // DllCanUnloadNow
         16u32 => i32_to_rax(dll_get_activation_factory(mut st, a.rcx, a.rdx)) // DllGetActivationFactory
         17u32 => i32_to_rax(dll_get_class_object(st, a.rcx, a.rdx, a.r8)) // DllGetClassObject
@@ -40,7 +40,7 @@ priv fn dispatch_export_lo(
         19u32 => i32_to_rax(S_OK) // DllRegisterServer
         20u32 => i32_to_rax(S_OK) // DllUnregisterServer
         21u32 => i32_to_rax(enum_shell_items_from_enum_full_id_list(mut st, a.rcx, a.rdx)) // EnumShellItemsFromEnumFullIdList
-        22u32 => get_selection_state_from_item_array(mut st, a.rcx).to_u64() // GetSelectionStateFromItemArray
+        22u32 => get_selection_state_from_item_array_io(mut st, a.rcx).to_u64() // GetSelectionStateFromItemArray
         23u32 => i32_to_rax(get_user_choice_for_url(mut st, a.rcx, a.rdx, a.r8)) // GetUserChoiceForUrl @8
         _ => i32_to_rax(E_NOTIMPL)
     }
@@ -50,7 +50,7 @@ priv fn dispatch_export_hi(
     mut st: WinstorageAState,
     id: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     match id {
         51u32 => i32_to_rax(il_load_from_stream_ex(st, a.rcx, a.rdx)) // ILLoadFromStreamEx @846
         52u32 => i32_to_rax(never_provided_by_junction(a.rcx)) // NeverProvidedByJunction
@@ -71,7 +71,7 @@ priv fn dispatch_export_hi(
             0u64
         } // SHChangeNotifyRegisterThread
         61u32 => i32_to_rax(sh_co_create_instance_worker(st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64))) // SHCoCreateInstanceWorker
-        62u32 => i32_to_rax(sh_create_assoc_handler(mut st, a.u32(0u64), a.rdx, a.r8, a.r9)) // SHCreateAssocHandler
+        62u32 => i32_to_rax(sh_create_assoc_handler_io(mut st, a.u32(0u64), a.rdx, a.r8, a.r9)) // SHCreateAssocHandler
         63u32 => i32_to_rax(sh_create_association_registration(mut st, a.rcx, a.rdx)) // SHCreateAssociationRegistration
         64u32 => i32_to_rax(sh_create_default_extract_icon(mut st, a.rcx, a.rdx)) // SHCreateDefaultExtractIcon
         65u32 => i32_to_rax(sh_create_item_with_parent_and_child_id(mut st, a.rcx, a.rdx, a.r8, a.r9)) // SHCreateItemWithParentAndChildId
@@ -86,7 +86,7 @@ priv fn dispatch_export_hi(
         74u32 => i32_to_rax(sh_set_known_folder_path(a.rcx, a.u32(1u64), a.r8, a.r9)) // SHSetKnownFolderPath
         75u32 => i32_to_rax(sh_sys_error_message_box(a.rcx, a.rdx, a.u32(2u64), a.u32(3u64), a.arg(4u64), a.u32(5u64))) // SHSysErrorMessageBox
         76u32 => i32_to_rax(sh_test_token_membership(a.rcx, a.u32(1u64))) // SHTestTokenMembership @245
-        77u32 => i32_to_rax(create_storage_item_from_path_full_trust(mut st, a.rcx, a.u32(1u64), a.r8, a.r9)) // STORAGE_CreateStorageItemFromPath_FullTrustCaller
+        77u32 => i32_to_rax(create_storage_item_from_path_full_trust_io(mut st, a.rcx, a.u32(1u64), a.r8, a.r9)) // STORAGE_CreateStorageItemFromPath_FullTrustCaller
         78u32 => i32_to_rax(create_storage_item_from_path_partial_trust(mut st, a.rcx, a.u32(1u64), a.r8, a.r9)) // STORAGE_CreateStorageItemFromPath_PartialTrustCaller
         79u32 => i32_to_rax(storage_get_shell_item_from_storage_item(mut st, a.rcx, a.rdx, a.r8)) // STORAGE_GetShellItemFromStorageItem
         80u32 => i32_to_rax(storage_sh_get_desktop_folder_worker(st, a.rcx)) // STORAGE_SHGetDesktopFolderWorker
@@ -105,7 +105,7 @@ priv fn dispatch_export_id(
     mut st: WinstorageAState,
     id: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     if id < 51u32 { dispatch_export_lo(mut st, id, a) } else { dispatch_export_hi(mut st, id, a) }
 }
 
@@ -114,7 +114,7 @@ pub fn dispatch_com_vtable(
     iface: u32,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     if st.destroyed { return i32_to_rax(E_INVALIDARG) }
     match iface {
         0u32 => dispatch_buffer_slot(mut st, slot, a)
@@ -162,13 +162,23 @@ pub fn dispatch_com_vtable(
     }
 }
 
+pub fn dispatch_by_id_with_host_io(
+    mut st: WinstorageAState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
+    if st.destroyed || id.to_u64() >= EXPORT_COUNT { return .None }
+    .Some(dispatch_export_id(mut st, id, a))
+}
+
 pub fn dispatch_by_id_with_host(
     mut st: WinstorageAState,
     id: u32,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
-    if st.destroyed || id.to_u64() >= EXPORT_COUNT { return .None }
-    .Some(dispatch_export_id(mut st, id, a))
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut st, id, a)
+    }
 }
 
 pub fn dispatch_by_id(
@@ -181,13 +191,13 @@ pub fn dispatch_by_id(
     }
 }
 
-pub fn dispatch_va_at_with_host(
+pub fn dispatch_va_at_with_host_io(
     mut st: WinstorageAState,
     base: u64,
     stride: u64,
     va: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     if st.destroyed { return .None }
     if export_id_from_va(base, stride, va) is .Some(id) {
         return .Some(dispatch_export_id(mut st, id, a))
@@ -196,6 +206,18 @@ pub fn dispatch_va_at_with_host(
         return .Some(dispatch_com_vtable(mut st, target.iface, target.slot, a))
     }
     .None
+}
+
+pub fn dispatch_va_at_with_host(
+    mut st: WinstorageAState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut st, base, stride, va, a)
+    }
 }
 
 pub fn dispatch_va_at(
@@ -210,12 +232,22 @@ pub fn dispatch_va_at(
     }
 }
 
+pub fn dispatch_va_with_host_io(
+    mut st: WinstorageAState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
+    dispatch_va_at_with_host_io(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
 pub fn dispatch_va_with_host(
     mut st: WinstorageAState,
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
-    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut st, va, a)
+    }
 }
 
 pub fn dispatch_va(

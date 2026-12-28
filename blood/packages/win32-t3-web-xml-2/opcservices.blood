@@ -424,7 +424,7 @@ priv fn spawn_opc_uri(
     mut st: WebXml2State,
     path: str,
     is_part_uri: bool,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let id = low_u32(st.opc_uris.len())
     st.opc_uris.push(OpcUriData { live: true, path: path.clone(), is_part_uri })
     let res = spawn_com_single(mut st, DLL_GRP_OPCSERVICES, .OpcUri, IFACE_OPC_URI, id)
@@ -436,7 +436,7 @@ priv fn spawn_opc_vec_stream(
     mut st: WebXml2State,
     buf_id: u32,
     pos: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let id = low_u32(st.opc_streams.len())
     st.opc_streams.push(OpcStreamData {
         live: true
@@ -459,7 +459,7 @@ priv fn spawn_opc_file_stream(
     mut st: WebXml2State,
     file_handle: u64,
     writable: bool,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let id = low_u32(st.opc_streams.len())
     st.opc_streams.push(OpcStreamData {
         live: true
@@ -477,7 +477,7 @@ priv fn spawn_opc_file_stream(
 priv fn spawn_opc_rel(
     mut st: WebXml2State,
     move item: OpcRelItem,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let id = low_u32(st.opc_rels.len())
     st.opc_rels.push(OpcRelObjData { live: true, item: move item })
     let res = spawn_com_single(mut st, DLL_GRP_OPCSERVICES, .OpcRel, IFACE_OPC_REL, id)
@@ -489,7 +489,7 @@ priv fn spawn_opc_rel_enum(
     mut st: WebXml2State,
     move items: Vec<OpcRelItem>,
     pos: i64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let id = low_u32(st.opc_rel_enums.len())
     st.opc_rel_enums.push(OpcRelEnumData { live: true, items: move items, pos })
     let res = spawn_com_single(mut st, DLL_GRP_OPCSERVICES, .OpcRelEnum, IFACE_OPC_REL_ENUM, id)
@@ -500,7 +500,7 @@ priv fn spawn_opc_rel_enum(
 priv fn spawn_opc_rel_set(
     mut st: WebXml2State,
     rset_id: u32,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let va = spawn_com_single(mut st, DLL_GRP_OPCSERVICES, .OpcRelSet, IFACE_OPC_REL_SET, rset_id)?
     opc_rset_add_ref(mut st, rset_id)
     .Some(va)
@@ -509,7 +509,7 @@ priv fn spawn_opc_rel_set(
 priv fn spawn_opc_part(
     mut st: WebXml2State,
     part_id: u32,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let va = spawn_com_single(mut st, DLL_GRP_OPCSERVICES, .OpcPart, IFACE_OPC_PART, part_id)?
     opc_part_add_ref(mut st, part_id)
     .Some(va)
@@ -519,7 +519,7 @@ priv fn spawn_opc_part_enum(
     mut st: WebXml2State,
     move items: Vec<u32>,
     pos: i64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let id = low_u32(st.opc_part_enums.len())
     for k in 0u64..items.len() {
         opc_part_add_ref(mut st, items[k])
@@ -536,7 +536,7 @@ priv fn spawn_opc_part_enum(
 priv fn spawn_opc_part_set(
     mut st: WebXml2State,
     pkg_id: u32,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let va = spawn_com_single(mut st, DLL_GRP_OPCSERVICES, .OpcPartSet, IFACE_OPC_PART_SET, pkg_id)?
     opc_pkg_add_ref(mut st, pkg_id)
     .Some(va)
@@ -545,7 +545,7 @@ priv fn spawn_opc_part_set(
 priv fn spawn_opc_pkg(
     mut st: WebXml2State,
     pkg_id: u32,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let va = spawn_com_single(mut st, DLL_GRP_OPCSERVICES, .OpcPackage, IFACE_OPC_PKG, pkg_id)?
     opc_pkg_add_ref(mut st, pkg_id)
     .Some(va)
@@ -554,7 +554,7 @@ priv fn spawn_opc_pkg(
 priv fn extract_uri_path(
     mut st: WebXml2State,
     uri_va: u64,
-) -> Option<str> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> Option<str> needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     if uri_va == 0u64 { return .None }
     if resolve_kind_data(st, uri_va, .OpcUri) is .Some(uid) {
         return .Some(st.opc_uris[uid.to_u64()].path.clone())
@@ -623,7 +623,7 @@ priv fn dispatch_vt_opc(
     mut st: WebXml2State,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     match slot {
         344u32 => {
             // IUri::GetPropertyBSTR
@@ -1013,7 +1013,7 @@ priv fn opcservices_dll_get_class_object(
     rclsid: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(clsid) = read_guid(rclsid) else { return E_INVALIDARG }

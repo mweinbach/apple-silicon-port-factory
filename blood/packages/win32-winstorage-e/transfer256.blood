@@ -33,7 +33,8 @@ priv fn transfer_cb_leave(mut state: WinStorageEState) {
 }
 
 priv fn transfer_release_folder_ptr(mut state: WinStorageEState, ptr: u64) needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     if ptr == 0u64 { return }
     if !transfer_cb_enter(mut state, TRANSFER_MAX_REL_DEPTH) { return }
@@ -42,7 +43,8 @@ priv fn transfer_release_folder_ptr(mut state: WinStorageEState, ptr: u64) needs
 }
 
 priv fn transfer_pin_base(mut state: WinStorageEState, base: u64) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     if base == 0u64 || !state.vtables.initialized { return .None }
     let .Some(idx) = state.transfer_by_va.lookup(base) else { return .None }
@@ -57,7 +59,8 @@ priv fn transfer_pin_base(mut state: WinStorageEState, base: u64) -> Option<u64>
 }
 
 priv fn transfer_unpin(mut state: WinStorageEState, idx: u64) needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     if idx >= state.transfers.len() { return }
     state.transfers[idx].pins = sat_sub32(state.transfers[idx].pins, 1u32)
@@ -73,7 +76,8 @@ priv fn transfer_unpin(mut state: WinStorageEState, idx: u64) needs {
 }
 
 priv fn transfer_lookup_source(state: WinStorageEState, this: u64) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     if this == 0u64 || !state.vtables.initialized { return .None }
     let .Some(idx) = state.transfer_by_va.lookup(this) else { return .None }
@@ -86,14 +90,16 @@ priv fn transfer_lookup_source(state: WinStorageEState, this: u64) -> Option<u64
 }
 
 priv fn transfer_lookup_dest(state: WinStorageEState, this: u64) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     if this < 8u64 { return .None }
     transfer_lookup_source(state, this - 8u64)
 }
 
 priv fn transfer_add_ref_base(mut state: WinStorageEState, base: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(_) = transfer_lookup_source(state, base) else { return 0u32 }
     let .Some(idx) = state.transfer_by_va.lookup(base) else { return 0u32 }
@@ -103,7 +109,8 @@ priv fn transfer_add_ref_base(mut state: WinStorageEState, base: u64) -> u32 nee
 }
 
 priv fn transfer_release_base(mut state: WinStorageEState, base: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(idx) = state.transfer_by_va.lookup(base) else { return 0u32 }
     if !state.transfers[idx].alive || state.transfers[idx].retired || state.transfers[idx].refs == 0u32 {
@@ -133,14 +140,14 @@ priv fn transfer_prepare_out_disjoint(
     out_va: u64,
     in1: u64,
     in2: u64,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
     if !writable_guest(state, out_va, 8u64)
         || overlaps_com_header(out_va, 8u64, in1)
         || overlaps_com_header(out_va, 8u64, in2)
     {
         return .Err(E_POINTER)
     }
-    port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
+    let _ = win32_rt_base.wr_u64_io(out_va, 0u64)
     .Ok(())
 }
 
@@ -149,9 +156,9 @@ priv fn transfer_qi_iid(
     base: u64,
     iid: port_bytes.Guid,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
     if !writable_guest(state, ppv_va, 8u64) { return E_POINTER }
-    port_guest_mem.GuestMemSys.wr_u64(ppv_va, 0u64)
+    let _ = win32_rt_base.wr_u64_io(ppv_va, 0u64)
     let iface = if iid == IID_IUNKNOWN || iid == IID_ITRANSFER_SOURCE {
         base
     } else if iid == IID_ITRANSFER_DESTINATION {
@@ -160,7 +167,7 @@ priv fn transfer_qi_iid(
         return E_NOINTERFACE
     }
     if transfer_add_ref_base(mut state, base) == 0u32 { return E_POINTER }
-    port_guest_mem.GuestMemSys.wr_u64(ppv_va, iface)
+    let _ = win32_rt_base.wr_u64_io(ppv_va, iface)
     S_OK
 }
 
@@ -169,7 +176,7 @@ priv fn transfer_qi_obj(
     base: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
     let requested = read_guid_checked(riid_va)
     if prepare_out_ptr(state, ppv_va) is .Err(hr) { return hr }
     let iid = match requested {
@@ -180,12 +187,13 @@ priv fn transfer_qi_obj(
 }
 
 priv fn transfer_advise_common(state: WinStorageEState, psink: u64, pdw_cookie: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     if !writable_guest(state, pdw_cookie, 4u64) || overlaps_com_header(pdw_cookie, 4u64, psink) {
         return E_POINTER
     }
-    port_guest_mem.GuestMemSys.wr_u32(pdw_cookie, 0u32)
+    let _ = win32_rt_base.wr_u32_io(pdw_cookie, 0u32)
     E_NOTIMPL
 }
 
@@ -193,7 +201,7 @@ priv fn transfer_source_remove_item(
     mut state: WinStorageEState,
     this: u64,
     psi_source: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
     let .Some(idx) = transfer_pin_base(mut state, this) else { return E_POINTER }
     if psi_source == 0u64 {
         transfer_unpin(mut state, idx)
@@ -220,7 +228,7 @@ priv fn transfer_remove_item_body(
     this: u64,
     folder_psi: u64,
     psi_source: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
     // 1. m_psiFolder->BindToHandler(NULL, &BHID_Storage, &IID_IStorage, &pstg)
     let sc = priv_alloc_zero(mut state, 48u64)
     if sc == 0u64 { return E_OUTOFMEMORY }
@@ -228,7 +236,7 @@ priv fn transfer_remove_item_body(
     guest_write_guid_raw(sc + 16u64, IID_ISTORAGE)
     let bind_args: [u64; 4] = [0u64, sc, sc + 16u64, sc + 32u64]
     let bind_res = invoke_com_hr(mut state, folder_psi, 3u64, bind_args)
-    let stg_raw = port_guest_mem.GuestMemSys.rd_u64(sc + 32u64)
+    let stg_raw = (win32_rt_base.rd_u64_io(sc + 32u64) ?? 0u64)
     priv_free(mut state, sc)
     let hr_bind = match bind_res {
         .Ok(h) => h
@@ -246,7 +254,7 @@ priv fn transfer_remove_item_body(
     }
     let dn_args: [u64; 2] = [SIGDN_PARENTRELATIVEPARSING.to_u64(), sc_name]
     let name_res = invoke_com_hr(mut state, psi_source, 5u64, dn_args)
-    let name_raw = port_guest_mem.GuestMemSys.rd_u64(sc_name)
+    let name_raw = (win32_rt_base.rd_u64_io(sc_name) ?? 0u64)
     priv_free(mut state, sc_name)
     let hr_name = match name_res {
         .Ok(h) => h
@@ -324,7 +332,8 @@ priv fn transfer_remove_item_body(
 }
 
 priv fn dispatch_transfer_src(mut state: WinStorageEState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => {
@@ -402,7 +411,8 @@ priv fn dispatch_transfer_src(mut state: WinStorageEState, slot: u64, a: Win64Ar
 }
 
 priv fn dispatch_transfer_dst(mut state: WinStorageEState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => {
@@ -436,12 +446,12 @@ priv fn dispatch_transfer_dst(mut state: WinStorageEState, slot: u64, a: Win64Ar
             let res_ok = writable_guest(state, ppv_res, 8u64)
             let ov = spans_overlap(ppv_item, 8u64, ppv_res, 8u64)
             if !item_ok || !res_ok || ov {
-                if item_ok && !ov { port_guest_mem.GuestMemSys.wr_u64(ppv_item, 0u64) }
-                if res_ok && !ov { port_guest_mem.GuestMemSys.wr_u64(ppv_res, 0u64) }
+                if item_ok && !ov { let _ = win32_rt_base.wr_u64_io(ppv_item, 0u64) }
+                if res_ok && !ov { let _ = win32_rt_base.wr_u64_io(ppv_res, 0u64) }
                 return hresult_to_rax(E_POINTER)
             }
-            port_guest_mem.GuestMemSys.wr_u64(ppv_item, 0u64)
-            port_guest_mem.GuestMemSys.wr_u64(ppv_res, 0u64)
+            let _ = win32_rt_base.wr_u64_io(ppv_item, 0u64)
+            let _ = win32_rt_base.wr_u64_io(ppv_res, 0u64)
             hresult_to_rax(E_NOTIMPL)
         }
         _ => hresult_to_rax(E_NOTIMPL)
@@ -453,7 +463,7 @@ priv fn sh_create_transfer_fallback_impl(
     psi: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
     let requested = read_guid_checked(riid_va)
     if transfer_prepare_out_disjoint(state, ppv_va, psi, 0u64) is .Err(hr) { return hr }
     let iid = match requested {

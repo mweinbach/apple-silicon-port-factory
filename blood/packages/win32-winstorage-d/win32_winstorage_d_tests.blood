@@ -92,7 +92,7 @@ priv fn t_inc(cfg: u64, off: u64) needs { port_guest_mem.GuestMemSys } {
     t_wr(cfg, off, t_rd(cfg, off) + 1u64)
 }
 
-priv fn t_alloc(cfg: u64, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_alloc(cfg: u64, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let cur = t_rd(cfg, 0x00u64)
     let end = t_rd(cfg, 0x08u64)
     let aligned = (bytes + 7u64) & (std.u64.MAX ^ 7u64)
@@ -102,7 +102,7 @@ priv fn t_alloc(cfg: u64, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys 
     cur
 }
 
-priv fn t_wide(cfg: u64, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_wide(cfg: u64, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = win32_rt_base.utf8_to_utf16le_z(s)
     let p = t_alloc(cfg, raw.len())
     assert(p != 0u64)
@@ -122,7 +122,7 @@ priv fn t_read_wide(ptr: u64) -> str needs { port_guest_mem.GuestMemSys } {
     units_to_str_lossy(units.view_of())
 }
 
-priv fn t_guid(cfg: u64, g: Guid) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_guid(cfg: u64, g: Guid) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = t_alloc(cfg, 16u64)
     assert(p != 0u64)
     guest_write_guid_raw(p, g)
@@ -130,7 +130,7 @@ priv fn t_guid(cfg: u64, g: Guid) -> u64 needs { port_guest_mem.GuestMemSys } {
 }
 
 priv fn t_new_obj(cfg: u64, kind: u32, data0: u64, data1: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys, win32_rt_base.GuestIo
 } {
     let obj = t_alloc(cfg, T_OBJ_SIZE)
     assert(obj != 0u64)
@@ -143,7 +143,7 @@ priv fn t_new_obj(cfg: u64, kind: u32, data0: u64, data1: u64) -> u64 needs {
     obj
 }
 
-priv fn t_make_hstr(cfg: u64, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_make_hstr(cfg: u64, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let idx = t_rd(cfg, 0x20u64)
     if idx >= 32u64 { return 0u64 }
     let p = t_wide(cfg, s)
@@ -183,7 +183,7 @@ priv fn t_call(mut st: WinstorageDState, name: str, a: Win64Args) -> i32 needs {
 }
 
 priv fn t_vcall(mut st: WinstorageDState, obj: u64, slot: u64, extra: [u64]) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo
 } {
     match invoke_com_hr(mut st, obj, slot, extra) {
         .Ok(hr) => hr
@@ -192,7 +192,7 @@ priv fn t_vcall(mut st: WinstorageDState, obj: u64, slot: u64, extra: [u64]) -> 
 }
 
 priv fn t_vcall_u32(mut st: WinstorageDState, obj: u64, slot: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo
 } {
     let empty: [u64; 0] = []
     match invoke_com_raw(mut st, obj, slot, empty) {
@@ -213,7 +213,7 @@ priv fn t_write_sid_info(buf_va: u64, auth_last: u8, rid: u32, attrs: u32) needs
     port_guest_mem.GuestMemSys.wr_u32(sid_va + 8u64, rid)
 }
 
-priv fn t_build_drive_pidl(cfg: u64, leaf: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_build_drive_pidl(cfg: u64, leaf: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let buf: Vec<u8> = []
     append_pidl_guid_item(mut buf, CLSID_MY_COMPUTER_BYTES)
     push_u16_le(mut buf, 25u16)
@@ -231,7 +231,7 @@ priv fn t_build_drive_pidl(cfg: u64, leaf: str) -> u64 needs { port_guest_mem.Gu
 }
 
 priv fn t_build_beef0023_pidl(cfg: u64, body: [u8], append_trailer: bool) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys, win32_rt_base.GuestIo
 } {
     let item: Vec<u8> = []
     let first_off: u16 = 8u16
@@ -253,7 +253,7 @@ priv fn t_build_beef0023_pidl(cfg: u64, body: [u8], append_trailer: bool) -> u64
 }
 
 priv fn t_mock_call_guest(cfg: u64, slot: u64, args: [u64]) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys, win32_rt_base.GuestIo
 } {
     if args.is_empty() { return hr_rax(E_INVALIDARG) }
     let this = args[0u64]
@@ -537,7 +537,7 @@ priv fn t_mock_call_guest(cfg: u64, slot: u64, args: [u64]) -> u64 needs {
     hr_rax(E_NOTIMPL)
 }
 
-priv layer MockWinstorageDHost(cfg: u64): WinstorageDHost needs { port_guest_mem.GuestMemSys } {
+priv layer MockWinstorageDHost(cfg: u64): WinstorageDHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
         is_valid_guest_span(addr, len) && addr != T_BAD_VA
     }
@@ -1001,7 +1001,7 @@ test "lifecycle destroy idempotent and unavailable host fails closed" { provide 
 // 2. Pure helpers & unaligned pointers across all 7 domain modules
 // ---------------------------------------------------------------------------
 
-test "pure helpers and unaligned guest memory reads and writes" { provide { port_guest_mem.GuestMemSys } {
+test "pure helpers and unaligned guest memory reads and writes" { provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
     let st = new()
     let raw = priv_alloc_zero(mut st, 64u64)
     assert(raw != 0u64)
@@ -1073,7 +1073,7 @@ test "pure helpers and unaligned guest memory reads and writes" { provide { port
 // 3. cache269 (`GetCachedFileUpdateInformation` #938) & items63 (11 exports)
 // ---------------------------------------------------------------------------
 
-test "cache269 and items63 end to end flows" { provide { port_guest_mem.GuestMemSys } {
+test "cache269 and items63 end to end flows" { provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
     let st = new()
     let cfg = t_make_cfg(mut st)
     provide { MockWinstorageDHost(cfg) } {
@@ -1135,7 +1135,7 @@ test "cache269 and items63 end to end flows" { provide { port_guest_mem.GuestMem
 // 4. storage_files (9 exports)
 // ---------------------------------------------------------------------------
 
-test "storage files shfileop directory ms uri and volume rebase" { provide { port_guest_mem.GuestMemSys } {
+test "storage files shfileop directory ms uri and volume rebase" { provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
     let st = new()
     let cfg = t_make_cfg(mut st)
     provide { MockWinstorageDHost(cfg) } {
@@ -1203,7 +1203,7 @@ test "storage files shfileop directory ms uri and volume rebase" { provide { por
 // 5. assoc469 (4 exports) & profile498 (`CPrivateProfileCache_Save` #127)
 // ---------------------------------------------------------------------------
 
-test "assoc469 smartscreen known folders denial cache and profile498 save" { provide { port_guest_mem.GuestMemSys } {
+test "assoc469 smartscreen known folders denial cache and profile498 save" { provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
     let st = new()
     let cfg = t_make_cfg(mut st)
     provide { MockWinstorageDHost(cfg) } {
@@ -1299,7 +1299,7 @@ test "assoc469 smartscreen known folders denial cache and profile498 save" { pro
 // 6. storage_cached (5 exports) & element226 (#764 / #765)
 // ---------------------------------------------------------------------------
 
-test "storage cached com objects and element226 noname 764 765" { provide { port_guest_mem.GuestMemSys } {
+test "storage cached com objects and element226 noname 764 765" { provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
     let st_host = new()
     let cfg = t_make_cfg(mut st_host)
     let st = new()

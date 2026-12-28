@@ -65,7 +65,7 @@ priv fn sia_add_ref(mut st: WinstorageAState, id: u32) -> u32 {
     r
 }
 
-priv fn release_array_backing(mut st: WinstorageAState, move b: ArrayBacking) needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+priv fn release_array_backing(mut st: WinstorageAState, move b: ArrayBacking) needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     match move b {
         .Empty => {}
         .Collection(v) => release_vec(mut st, v.view_of())
@@ -80,7 +80,7 @@ priv fn release_array_backing(mut st: WinstorageAState, move b: ArrayBacking) ne
     }
 }
 
-priv fn sia_release(mut st: WinstorageAState, e: ComEntry) -> u32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+priv fn sia_release(mut st: WinstorageAState, e: ComEntry) -> u32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     let .Some(a) = st.item_arrays.remove(e.id) else { return 0u32 }
     if a.refs <= 1u32 {
         let bk = move a.backing
@@ -115,7 +115,7 @@ priv fn sia_qi_guid(mut st: WinstorageAState, e: ComEntry, iid: port_bytes.Guid)
     .Ok(target)
 }
 
-priv fn sia_qi(mut st: WinstorageAState, e: ComEntry, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+priv fn sia_qi(mut st: WinstorageAState, e: ComEntry, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     let phr = prepare_out_ptr(st, ppv_va)
     if phr < 0i32 { return phr }
     let .Some(iid) = read_guest_guid(riid_va) else { return E_POINTER }
@@ -128,7 +128,7 @@ priv fn sia_qi(mut st: WinstorageAState, e: ComEntry, riid_va: u64, ppv_va: u64)
     }
 }
 
-priv fn sia_count_inner(mut st: WinstorageAState, id: u32, estimated: bool) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+priv fn sia_count_inner(mut st: WinstorageAState, id: u32, estimated: bool) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     let virt: u64 = match st.item_arrays.get_view(id) {
         .Some(a) => match a.backing {
             .Empty => return .Ok(0u32)
@@ -171,7 +171,7 @@ priv fn sia_count_inner(mut st: WinstorageAState, id: u32, estimated: bool) -> R
     if hr < 0i32 { .Err(hr) } else { .Ok(cnt) }
 }
 
-priv fn sia_get_at_inner(mut st: WinstorageAState, id: u32, index: u32, iid: port_bytes.Guid) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+priv fn sia_get_at_inner(mut st: WinstorageAState, id: u32, index: u32, iid: port_bytes.Guid) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     let idx = index.to_u64()
     let (direct_item, virt_arr) = match st.item_arrays.get_view(id) {
         .Some(a) => match a.backing {
@@ -213,7 +213,7 @@ priv fn sia_get_at_inner(mut st: WinstorageAState, id: u32, index: u32, iid: por
     else { .Ok(out) }
 }
 
-priv fn sia_snapshot_items(mut st: WinstorageAState, id: u32) -> (bool, Vec<u64>, u64) needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+priv fn sia_snapshot_items(mut st: WinstorageAState, id: u32) -> (bool, Vec<u64>, u64) needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     let .Some(a) = st.item_arrays.remove(id) else { return (false, [], 0u64) }
     let res: (bool, Vec<u64>, u64) = match a.backing {
         .Empty => (false, [], 0u64)
@@ -230,7 +230,7 @@ priv fn sia_snapshot_items(mut st: WinstorageAState, id: u32) -> (bool, Vec<u64>
     move res
 }
 
-priv fn sia_add_object_inner(mut st: WinstorageAState, id: u32, punk: u64) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+priv fn sia_add_object_inner(mut st: WinstorageAState, id: u32, punk: u64) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     if punk == 0u64 || !readable_iface(punk, 3u64) { return E_INVALIDARG }
     let allowed = match st.item_arrays.get_view(id) {
         .Some(a) => match a.backing {
@@ -281,7 +281,7 @@ priv fn alloc_shell_item_array(
     move backing: ArrayBacking,
     riid: port_bytes.Guid,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     let .Some(id) = alloc_obj_id(mut st) else {
         release_array_backing(mut st, move backing)
         return E_OUTOFMEMORY
@@ -308,7 +308,7 @@ priv fn alloc_shell_item_array(
     hr
 }
 
-priv fn sia_single_prop(mut st: WinstorageAState, id: u32, slot: u32, arg: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+priv fn sia_single_prop(mut st: WinstorageAState, id: u32, slot: u32, arg: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     let phr = prepare_out_ptr(st, ppv_va)
     if phr < 0i32 { return phr }
     let .Some(iid) = read_guest_guid(riid_va) else { return E_POINTER }
@@ -332,7 +332,7 @@ priv fn new_array_enum(mut st: WinstorageAState, move source: ArrayEnumSource, p
     .Some(base)
 }
 
-pub fn dispatch_sia_array_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+pub fn dispatch_sia_array_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_SHELL_ITEM_ARRAY) else { return i32_to_rax(E_INVALIDARG) }
     match slot {
         0u32 => i32_to_rax(sia_qi(mut st, e, a.rdx, a.r8))
@@ -457,7 +457,7 @@ pub fn dispatch_sia_array_slot(mut st: WinstorageAState, slot: u32, a: Win64Args
     }
 }
 
-pub fn dispatch_sia_collection_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+pub fn dispatch_sia_collection_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_SHELL_ITEM_ARRAY) else { return i32_to_rax(E_INVALIDARG) }
     match slot {
         0u32 => i32_to_rax(sia_qi(mut st, e, a.rdx, a.r8))
@@ -513,7 +513,7 @@ pub fn dispatch_sia_collection_slot(mut st: WinstorageAState, slot: u32, a: Win6
     }
 }
 
-pub fn dispatch_sia_persist_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+pub fn dispatch_sia_persist_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_SHELL_ITEM_ARRAY) else { return i32_to_rax(E_INVALIDARG) }
     match slot {
         0u32 => i32_to_rax(sia_qi(mut st, e, a.rdx, a.r8))
@@ -543,7 +543,7 @@ pub fn dispatch_sia_persist_slot(mut st: WinstorageAState, slot: u32, a: Win64Ar
     }
 }
 
-pub fn dispatch_sia_priv_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+pub fn dispatch_sia_priv_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_SHELL_ITEM_ARRAY) else { return i32_to_rax(E_INVALIDARG) }
     match slot {
         0u32 => i32_to_rax(sia_qi(mut st, e, a.rdx, a.r8))
@@ -561,7 +561,7 @@ pub fn dispatch_sia_priv_slot(mut st: WinstorageAState, slot: u32, a: Win64Args)
     }
 }
 
-pub fn dispatch_sia_init_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+pub fn dispatch_sia_init_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_SHELL_ITEM_ARRAY) else { return i32_to_rax(E_INVALIDARG) }
     match slot {
         0u32 => i32_to_rax(sia_qi(mut st, e, a.rdx, a.r8))
@@ -599,7 +599,7 @@ pub fn dispatch_sia_init_slot(mut st: WinstorageAState, slot: u32, a: Win64Args)
     }
 }
 
-pub fn dispatch_sia_devirt_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+pub fn dispatch_sia_devirt_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_SHELL_ITEM_ARRAY) else { return i32_to_rax(E_INVALIDARG) }
     match slot {
         0u32 => i32_to_rax(sia_qi(mut st, e, a.rdx, a.r8))
@@ -636,7 +636,7 @@ pub fn dispatch_sia_devirt_slot(mut st: WinstorageAState, slot: u32, a: Win64Arg
 // `ArrayEnumObj` (`IEnumShellItems`)
 // ---------------------------------------------------------------------------
 
-pub fn dispatch_array_enum_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+pub fn dispatch_array_enum_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_ARRAY_ENUM) else { return i32_to_rax(E_INVALIDARG) }
     match slot {
         0u32 => {

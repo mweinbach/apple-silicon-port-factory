@@ -69,11 +69,11 @@ priv fn dei_qi(
     this_va: u64,
     iid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
-    if out_va == 0u64 || !WinstorageAHost.is_accessible(out_va, 8u64, true) { return E_POINTER }
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
+    if out_va == 0u64 || !writable(out_va, 8u64) { return E_POINTER }
     let _ = guest_wr_u64(out_va, 0u64)
     let .Some(entry) = lookup_com(st, this_va, KIND_DEFAULT_EXTRACT_ICON) else { return E_POINTER }
-    if iid_va == 0u64 || !WinstorageAHost.is_accessible(iid_va, 16u64, false) { return E_POINTER }
+    if iid_va == 0u64 || !readable(iid_va, 16u64) { return E_POINTER }
     let .Some(iid) = read_guid(iid_va) else { return E_POINTER }
     let target: Option<u64> = if iid == IID_IUNKNOWN || iid == iid_default_extract_icon_init() {
         .Some(entry.base)
@@ -101,7 +101,7 @@ priv fn dei_add_ref(mut st: WinstorageAState, this_va: u64) -> u32 {
     r
 }
 
-priv fn dei_release(mut st: WinstorageAState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn dei_release(mut st: WinstorageAState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(entry) = lookup_com(st, this_va, KIND_DEFAULT_EXTRACT_ICON) else { return 0u32 }
     let .Some(obj) = st.default_extractors.remove(entry.id) else { return 0u32 }
     if obj.refs > 1u32 {
@@ -137,7 +137,7 @@ priv fn dei_selected(obj: DefaultExtractIconObj, flags: u32) -> Option<(str, i32
     .None
 }
 
-priv fn dei_read_path(va: u64, wide: bool) -> Option<str> needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+priv fn dei_read_path(va: u64, wide: bool) -> Option<str> needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     if va == 0u64 { return .None }
     if wide {
         return match read_wide_string_checked(va, DEI_MAX_PATH) {
@@ -147,8 +147,8 @@ priv fn dei_read_path(va: u64, wide: bool) -> Option<str> needs { port_guest_mem
     }
     let out = std.bytes.Bytes.new()
     for i in 0u64..DEI_MAX_PATH {
-        if !WinstorageAHost.is_accessible(va + i, 1u64, false) { return .None }
-        let b = port_guest_mem.GuestMemSys.rd_u8(va + i)
+        if !readable(va + i, 1u64) { return .None }
+        let .Some(b) = win32_rt_base.rd_u8_io(va + i) else { return .None }
         if b == 0u8 {
             return (try std.text.from_utf8_slice(out.view_of())).ok()
         }
@@ -161,7 +161,7 @@ pub fn dispatch_dei_init_slot(
     mut st: WinstorageAState,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     match slot {
         0u32 => i32_to_rax(dei_qi(mut st, a.rcx, a.rdx, a.r8))
         1u32 => dei_add_ref(mut st, a.rcx).to_u64()
@@ -190,7 +190,7 @@ pub fn dispatch_dei_extract_slot(
     wide: bool,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     match slot {
         0u32 => i32_to_rax(dei_qi(mut st, a.rcx, a.rdx, a.r8))
         1u32 => dei_add_ref(mut st, a.rcx).to_u64()
@@ -200,8 +200,8 @@ pub fn dispatch_dei_extract_slot(
             let cap = a.u32(3u64).to_u64()
             let idx_va = a.arg(4u64)
             let flg_va = a.arg(5u64)
-            if buf_va == 0u64 || idx_va == 0u64 || !WinstorageAHost.is_accessible(idx_va, 4u64, true)
-                || (flg_va != 0u64 && !WinstorageAHost.is_accessible(flg_va, 4u64, true))
+            if buf_va == 0u64 || idx_va == 0u64 || !writable(idx_va, 4u64)
+                || (flg_va != 0u64 && !writable(flg_va, 4u64))
             {
                 return i32_to_rax(E_POINTER)
             }
@@ -217,16 +217,18 @@ pub fn dispatch_dei_extract_slot(
                 if cap < units.len() + 1u64 {
                     return i32_to_rax(dei_hresult_from_win32(DEI_ERR_INSUFFICIENT_BUFFER))
                 }
-                if !WinstorageAHost.is_accessible(buf_va, need_bytes, true) { return i32_to_rax(E_POINTER) }
+                if !writable(buf_va, need_bytes) { return i32_to_rax(E_POINTER) }
                 if !write_wide_units_z(buf_va, units.view_of()) { return i32_to_rax(E_POINTER) }
             } else {
                 let need_bytes = p.len() + 1u64
                 if cap < need_bytes {
                     return i32_to_rax(dei_hresult_from_win32(DEI_ERR_INSUFFICIENT_BUFFER))
                 }
-                if !WinstorageAHost.is_accessible(buf_va, need_bytes, true) { return i32_to_rax(E_POINTER) }
-                for i in 0u64..p.len() { port_guest_mem.GuestMemSys.wr_u8(buf_va + i, p.byte(i)) }
-                port_guest_mem.GuestMemSys.wr_u8(buf_va + p.len(), 0u8)
+                if !writable(buf_va, need_bytes) { return i32_to_rax(E_POINTER) }
+                let out = std.bytes.Bytes.with_capacity(need_bytes)
+                out.push_str(p)
+                out.push_byte(0u8)
+                if !win32_rt_base.write_bytes_io(buf_va, out.view_of()) { return i32_to_rax(E_POINTER) }
             }
             let _ = guest_wr_u32(idx_va, id.cast_unsigned())
             if flg_va != 0u64 { let _ = guest_wr_u32(flg_va, oflags) }
@@ -239,8 +241,8 @@ pub fn dispatch_dei_extract_slot(
             let small_va = a.arg(4u64)
             let size = a.u32(5u64)
             if (large_va == 0u64 && small_va == 0u64)
-                || (large_va != 0u64 && !WinstorageAHost.is_accessible(large_va, 8u64, true))
-                || (small_va != 0u64 && !WinstorageAHost.is_accessible(small_va, 8u64, true))
+                || (large_va != 0u64 && !writable(large_va, 8u64))
+                || (small_va != 0u64 && !writable(small_va, 8u64))
                 || (large_va != 0u64 && small_va != 0u64 && spans_overlap(large_va, 8u64, small_va, 8u64))
             {
                 return i32_to_rax(E_INVALIDARG)
@@ -271,10 +273,10 @@ pub fn create_local_default_extract_icon(
     mut st: WinstorageAState,
     iid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
-    if out_va == 0u64 || !WinstorageAHost.is_accessible(out_va, 8u64, true) { return E_POINTER }
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
+    if out_va == 0u64 || !writable(out_va, 8u64) { return E_POINTER }
     let _ = guest_wr_u64(out_va, 0u64)
-    if iid_va == 0u64 || !WinstorageAHost.is_accessible(iid_va, 16u64, false) { return E_POINTER }
+    if iid_va == 0u64 || !readable(iid_va, 16u64) { return E_POINTER }
     let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
     let .Some(base) = alloc_com_header(
         mut st, KIND_DEFAULT_EXTRACT_ICON, id,

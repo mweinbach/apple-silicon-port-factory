@@ -152,7 +152,8 @@ priv fn tok_is_kw(toks: [VbsTok], pos: u64, kw: str) -> bool {
 }
 
 priv fn vbs_eval_program(mut st: WebXml1State, sid: u32, toks: [VbsTok]) -> Result<ScriptVal, str> needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let pos: u64 = 0u64
     let last: ScriptVal = .Empty
@@ -171,7 +172,8 @@ priv fn vbs_eval_program(mut st: WebXml1State, sid: u32, toks: [VbsTok]) -> Resu
 }
 
 priv fn vbs_eval_stmt(mut st: WebXml1State, sid: u32, toks: [VbsTok], mut pos: u64) -> Result<ScriptVal, str> needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     if tok_is_kw(toks, pos, "option") {
         pos += 1u64
@@ -208,7 +210,8 @@ priv fn vbs_eval_stmt(mut st: WebXml1State, sid: u32, toks: [VbsTok], mut pos: u
 }
 
 priv fn vbs_eval_or(mut st: WebXml1State, sid: u32, toks: [VbsTok], mut pos: u64) -> Result<ScriptVal, str> needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let lhs = match vbs_eval_and(mut st, sid, toks, mut pos) { .Ok(v) => move v, .Err(e) => return .Err(move e) }
     while tok_is_kw(toks, pos, "or") {
@@ -226,7 +229,8 @@ priv fn vbs_eval_or(mut st: WebXml1State, sid: u32, toks: [VbsTok], mut pos: u64
 }
 
 priv fn vbs_eval_and(mut st: WebXml1State, sid: u32, toks: [VbsTok], mut pos: u64) -> Result<ScriptVal, str> needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let lhs = match vbs_eval_not(mut st, sid, toks, mut pos) { .Ok(v) => move v, .Err(e) => return .Err(move e) }
     while tok_is_kw(toks, pos, "and") {
@@ -244,7 +248,8 @@ priv fn vbs_eval_and(mut st: WebXml1State, sid: u32, toks: [VbsTok], mut pos: u6
 }
 
 priv fn vbs_eval_not(mut st: WebXml1State, sid: u32, toks: [VbsTok], mut pos: u64) -> Result<ScriptVal, str> needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     if tok_is_kw(toks, pos, "not") {
         pos += 1u64
@@ -257,7 +262,8 @@ priv fn vbs_eval_not(mut st: WebXml1State, sid: u32, toks: [VbsTok], mut pos: u6
 }
 
 priv fn vbs_eval_cmp(mut st: WebXml1State, sid: u32, toks: [VbsTok], mut pos: u64) -> Result<ScriptVal, str> needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let lhs = match vbs_eval_concat(mut st, sid, toks, mut pos) { .Ok(v) => move v, .Err(e) => return .Err(move e) }
     while true {
@@ -297,7 +303,8 @@ priv fn vbs_eval_cmp(mut st: WebXml1State, sid: u32, toks: [VbsTok], mut pos: u6
 }
 
 priv fn vbs_eval_concat(mut st: WebXml1State, sid: u32, toks: [VbsTok], mut pos: u64) -> Result<ScriptVal, str> needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let lhs = match vbs_eval_add(mut st, sid, toks, mut pos) { .Ok(v) => move v, .Err(e) => return .Err(move e) }
     while tok_kind(toks, pos) == TK_AMP {
@@ -316,7 +323,8 @@ priv fn vbs_eval_concat(mut st: WebXml1State, sid: u32, toks: [VbsTok], mut pos:
 }
 
 priv fn vbs_eval_add(mut st: WebXml1State, sid: u32, toks: [VbsTok], mut pos: u64) -> Result<ScriptVal, str> needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let lhs = match vbs_eval_mul(mut st, sid, toks, mut pos) { .Ok(v) => move v, .Err(e) => return .Err(move e) }
     while tok_kind(toks, pos) == TK_PLUS || tok_kind(toks, pos) == TK_MINUS {
@@ -352,7 +360,8 @@ priv fn f64_to_i64_checked(v: f64) -> i64 {
 }
 
 priv fn vbs_eval_mul(mut st: WebXml1State, sid: u32, toks: [VbsTok], mut pos: u64) -> Result<ScriptVal, str> needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let lhs = match vbs_eval_unary(mut st, sid, toks, mut pos) { .Ok(v) => move v, .Err(e) => return .Err(move e) }
     while true {
@@ -390,7 +399,8 @@ priv fn vbs_eval_mul(mut st: WebXml1State, sid: u32, toks: [VbsTok], mut pos: u6
 }
 
 priv fn vbs_eval_unary(mut st: WebXml1State, sid: u32, toks: [VbsTok], mut pos: u64) -> Result<ScriptVal, str> needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let k = tok_kind(toks, pos)
     if k == TK_MINUS || k == TK_PLUS {
@@ -404,7 +414,8 @@ priv fn vbs_eval_unary(mut st: WebXml1State, sid: u32, toks: [VbsTok], mut pos: 
 }
 
 priv fn vbs_eval_primary(mut st: WebXml1State, sid: u32, toks: [VbsTok], mut pos: u64) -> Result<ScriptVal, str> needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let k = tok_kind(toks, pos)
     if k == TK_NUM { let n = toks[pos].num; pos += 1u64; return .Ok(vbs_num(n)) }
@@ -509,7 +520,8 @@ priv fn vbs_call_builtin(lower: str, args: [ScriptVal]) -> ScriptVal {
 }
 
 pub fn eval_vbs_source(mut st: WebXml1State, sid: u32, src: str) -> Result<ScriptVal, str> needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let toks = match lex_vbs(src) { .Ok(t) => move t, .Err(e) => return .Err(move e) }
     vbs_eval_program(mut st, sid, toks.view_of())
@@ -678,7 +690,8 @@ priv fn run_regex_find(pat: str, src: str, icase: bool, global: bool) -> Vec<Vbs
 }
 
 pub fn vbs_create_regexp(mut st: WebXml1State, riid: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let base = alloc_obj(mut st, OKIND_VBS_REGEXP, [VT_VBS_REGEXP2, VT_VBS_REGEXP1])
     if base == 0u64 { return E_OUTOFMEMORY }
@@ -686,7 +699,7 @@ pub fn vbs_create_regexp(mut st: WebXml1State, riid: u64, ppv: u64) -> i32 needs
     qi_and_release_new(mut st, base, riid, ppv)
 }
 
-pub fn vbs_re_get_pat(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+pub fn vbs_re_get_pat(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_VBS_REGEXP)
     if base == 0u64 { return ret_i32(E_INVALIDARG) }
     if a.rdx == 0u64 { return ret_i32(E_POINTER) }
@@ -694,7 +707,7 @@ pub fn vbs_re_get_pat(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_gu
     ret_i32(write_bstr_out(mut st, a.rdx, r.pattern.clone()))
 }
 
-pub fn vbs_re_put_pat(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+pub fn vbs_re_put_pat(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_VBS_REGEXP)
     if base == 0u64 { return ret_i32(E_INVALIDARG) }
     let pat = if a.rdx == 0u64 { "" } else { read_wide_z(a.rdx, DEFAULT_MAX_STR_LEN) }
@@ -704,7 +717,7 @@ pub fn vbs_re_put_pat(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_gu
     ret_i32(S_OK)
 }
 
-pub fn vbs_re_get_flag(st: WebXml1State, a: Win64Args, which: u8) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+pub fn vbs_re_get_flag(st: WebXml1State, a: Win64Args, which: u8) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_VBS_REGEXP)
     if base == 0u64 { return ret_i32(E_INVALIDARG) }
     if a.rdx == 0u64 || !accessible_bytes(a.rdx, 2u64, true) { return ret_i32(E_POINTER) }
@@ -724,7 +737,7 @@ pub fn vbs_re_put_flag(mut st: WebXml1State, a: Win64Args, which: u8) -> u64 {
     ret_i32(S_OK)
 }
 
-pub fn vbs_re_exec(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+pub fn vbs_re_exec(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_VBS_REGEXP)
     if base == 0u64 { return ret_i32(E_INVALIDARG) }
     if a.r8 == 0u64 || !accessible_bytes(a.r8, 8u64, true) { return ret_i32(E_POINTER) }
@@ -741,7 +754,7 @@ pub fn vbs_re_exec(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest
     ret_i32(S_OK)
 }
 
-pub fn vbs_re_test(st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+pub fn vbs_re_test(st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_VBS_REGEXP)
     if base == 0u64 { return ret_i32(E_INVALIDARG) }
     if a.r8 == 0u64 || !accessible_bytes(a.r8, 2u64, true) { return ret_i32(E_POINTER) }
@@ -753,7 +766,8 @@ pub fn vbs_re_test(st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem
 }
 
 pub fn vbs_re_replace(mut st: WebXml1State, a: Win64Args, var_arg: bool) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_VBS_REGEXP)
     if base == 0u64 { return ret_i32(E_INVALIDARG) }
@@ -791,7 +805,7 @@ pub fn vbs_re_replace(mut st: WebXml1State, a: Win64Args, var_arg: bool) -> u64 
     ret_i32(write_bstr_out(mut st, a.r9, out))
 }
 
-pub fn vbs_mcol_item(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+pub fn vbs_mcol_item(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_VBS_MCOL)
     let out = a.r8
     if base == 0u64 || out == 0u64 || !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
@@ -810,7 +824,7 @@ pub fn vbs_mcol_item(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_gue
     ret_i32(S_OK)
 }
 
-pub fn vbs_mcol_count(st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+pub fn vbs_mcol_count(st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_VBS_MCOL)
     if base == 0u64 || a.rdx == 0u64 || !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
     let len = match st.vbs_mcols.get_view(base) { .Some(v) => v.len(), .None => 0u64 }
@@ -818,14 +832,14 @@ pub fn vbs_mcol_count(st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_
     ret_i32(S_OK)
 }
 
-pub fn vbs_match_val(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+pub fn vbs_match_val(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_VBS_MATCH)
     if base == 0u64 || a.rdx == 0u64 { return ret_i32(E_POINTER) }
     let .Some(m) = st.vbs_matches.get_view(base) else { return ret_i32(E_POINTER) }
     ret_i32(write_bstr_out(mut st, a.rdx, m.value.clone()))
 }
 
-pub fn vbs_match_i32(st: WebXml1State, a: Win64Args, is_len: bool) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+pub fn vbs_match_i32(st: WebXml1State, a: Win64Args, is_len: bool) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, a.rcx, OKIND_VBS_MATCH)
     if base == 0u64 || a.rdx == 0u64 || !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
     let .Some(m) = st.vbs_matches.get_view(base) else { return ret_i32(E_POINTER) }
@@ -833,7 +847,7 @@ pub fn vbs_match_i32(st: WebXml1State, a: Win64Args, is_len: bool) -> u64 needs 
     ret_i32(S_OK)
 }
 
-pub fn vbs_match_subm(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+pub fn vbs_match_subm(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host, win32_rt_base.GuestIo } {
     if a.rdx == 0u64 || !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
     let sm = alloc_obj(mut st, OKIND_VBS_SUBM, [VT_VBS_SUBM])
     if sm == 0u64 { return ret_i32(E_OUTOFMEMORY) }
@@ -841,12 +855,12 @@ pub fn vbs_match_subm(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_gu
     ret_i32(S_OK)
 }
 
-pub fn vbs_subm_item(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+pub fn vbs_subm_item(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host, win32_rt_base.GuestIo } {
     variant_init(a.r8)
     ret_i32(CTL_E_INVALIDPROCEDURECALL)
 }
 
-pub fn vbs_subm_count(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+pub fn vbs_subm_count(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host, win32_rt_base.GuestIo } {
     if a.rdx == 0u64 || !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
     wr_i32(a.rdx, 0i32)
     ret_i32(S_OK)
@@ -859,7 +873,8 @@ pub fn vbs_dll_can_unload_now(st: WebXml1State) -> u64 {
 }
 
 pub fn vbs_dll_get_class_object(mut st: WebXml1State, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let ppv = a.r8
     if ppv == 0u64 || !accessible_bytes(ppv, 8u64, true) { return ret_i32(E_POINTER) }

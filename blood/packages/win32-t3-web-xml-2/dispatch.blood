@@ -21,7 +21,7 @@ priv fn dispatch_chakra_0(
     mut st: WebXml2State,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     match id {
         0u32 => {
             // CreateChakraEngine(riid, ppv)
@@ -113,7 +113,7 @@ priv fn dispatch_chakra_1(
     mut st: WebXml2State,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     match id {
         80u32 => u32_some(js_has_indexed_property(st, a.rcx, a.rdx, a.r8))
         81u32 => u32_some(js_has_property(st, a.rcx, a.rdx, a.r8))
@@ -194,7 +194,7 @@ priv fn dispatch_other_dlls(
     mut st: WebXml2State,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     match id {
         // dispex.dll (160..164)
         160u32 => hr_some(dll_can_unload_now_grp(st, DLL_GRP_DISPEX))
@@ -288,12 +288,13 @@ priv fn dispatch_other_dlls(
     }
 }
 
-/// Dispatch one of the 229 primary DLL export IDs with active `WebXml2Host`.
-pub fn dispatch_by_id_with_host(
+/// Dispatch one of the 229 primary DLL export IDs with active `WebXml2Host`
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_by_id_with_host_io(
     mut st: WebXml2State,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     if st.destroyed { return .None }
     if id < 80u32 {
         dispatch_chakra_0(mut st, id, a)
@@ -303,6 +304,17 @@ pub fn dispatch_by_id_with_host(
         dispatch_other_dlls(mut st, id, a)
     } else {
         .None
+    }
+}
+
+/// Dispatch one of the 229 primary DLL export IDs with active `WebXml2Host`.
+pub fn dispatch_by_id_with_host(
+    mut st: WebXml2State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut st, id, a)
     }
 }
 
@@ -323,7 +335,7 @@ pub fn dispatch_vtable_slot_with_host(
     mut st: WebXml2State,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     if st.destroyed { return .None }
     if slot < 16u32 {
         dispatch_vt_common(mut st, slot, a)
@@ -355,13 +367,36 @@ pub fn dispatch_msxml6_replacement_slot(
     st: WebXml2State,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     if st.destroyed { return .None }
     match slot {
         0u32 => hr_some(msxml_fwd_get_class_object(a.rcx, a.rdx, a.r8))
         1u32 => hr_some(msxml_fwd_can_unload_now())
         _ => .None
     }
+}
+
+/// Dispatch a primary export, internal COM/NPAPI, or opt-in `msxml6.dll`
+/// replacement VA relative to `(base, stride)` with active `WebXml2Host` and
+/// `win32_rt_base.GuestIo`.
+pub fn dispatch_va_at_with_host_io(
+    mut st: WebXml2State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
+    if st.destroyed { return .None }
+    if export_id_from_va_at(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host_io(mut st, id, a)
+    }
+    if vtable_slot_from_va_at(base, stride, va) is .Some(slot) {
+        return dispatch_vtable_slot_with_host(mut st, slot, a)
+    }
+    if msxml6_repl_slot_from_va_at(base, stride, va) is .Some(slot) {
+        return dispatch_msxml6_replacement_slot(st, slot, a)
+    }
+    .None
 }
 
 /// Dispatch a primary export, internal COM/NPAPI, or opt-in `msxml6.dll`
@@ -373,17 +408,9 @@ pub fn dispatch_va_at_with_host(
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
-    if st.destroyed { return .None }
-    if export_id_from_va_at(base, stride, va) is .Some(id) {
-        return dispatch_by_id_with_host(mut st, id, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut st, base, stride, va, a)
     }
-    if vtable_slot_from_va_at(base, stride, va) is .Some(slot) {
-        return dispatch_vtable_slot_with_host(mut st, slot, a)
-    }
-    if msxml6_repl_slot_from_va_at(base, stride, va) is .Some(slot) {
-        return dispatch_msxml6_replacement_slot(st, slot, a)
-    }
-    .None
 }
 
 /// Dispatch a primary export or internal COM/NPAPI VA relative to `(base, stride)`
@@ -401,15 +428,28 @@ pub fn dispatch_va_at(
 }
 
 /// Dispatch a primary export or internal COM/NPAPI VA using `st`'s own
+/// `(dispatch_base, dispatch_stride)` with active `WebXml2Host` and
+/// `win32_rt_base.GuestIo`.
+pub fn dispatch_va_with_host_io(
+    mut st: WebXml2State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
+    let base = st.dispatch_base
+    let stride = st.dispatch_stride
+    dispatch_va_at_with_host_io(mut st, base, stride, va, a)
+}
+
+/// Dispatch a primary export or internal COM/NPAPI VA using `st`'s own
 /// `(dispatch_base, dispatch_stride)` with active `WebXml2Host`.
 pub fn dispatch_va_with_host(
     mut st: WebXml2State,
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
-    let base = st.dispatch_base
-    let stride = st.dispatch_stride
-    dispatch_va_at_with_host(mut st, base, stride, va, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut st, va, a)
+    }
 }
 
 /// Dispatch a primary export or internal COM/NPAPI VA using `st`'s own

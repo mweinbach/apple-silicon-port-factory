@@ -45,7 +45,7 @@ priv fn disp_store_add_ref(mut st: WebXml2State, sid: u32) {
 priv fn disp_store_release(
     mut st: WebXml2State,
     sid: u32,
-) needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     let i = sid.to_u64()
     if i >= st.disp_stores.len() || !st.disp_stores[i].live { return }
     if st.disp_stores[i].refs > 1u32 {
@@ -103,7 +103,7 @@ priv fn disp_store_set_by_name(
     sid: u32,
     name: str,
     move val: ScriptVal,
-) needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     let i = sid.to_u64()
     if i >= st.disp_stores.len() || !st.disp_stores[i].live {
         sv_drop_release(mut st, val)
@@ -129,7 +129,7 @@ priv fn disp_store_get_by_name(
     mut st: WebXml2State,
     sid: u32,
     name: str,
-) -> Option<ScriptVal> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> Option<ScriptVal> needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     let i = sid.to_u64()
     if i >= st.disp_stores.len() || !st.disp_stores[i].live { return .None }
     let ci = st.disp_stores[i].case_insensitive_default
@@ -142,7 +142,7 @@ priv fn disp_store_get_by_id(
     mut st: WebXml2State,
     sid: u32,
     dispid: i32,
-) -> Option<ScriptVal> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> Option<ScriptVal> needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     let i = sid.to_u64()
     if i >= st.disp_stores.len() || !st.disp_stores[i].live { return .None }
     for k in 0u64..st.disp_stores[i].members.len() {
@@ -170,7 +170,7 @@ priv fn disp_store_set_by_id(
     sid: u32,
     dispid: i32,
     move val: ScriptVal,
-) -> bool needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> bool needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     let i = sid.to_u64()
     if i >= st.disp_stores.len() || !st.disp_stores[i].live {
         sv_drop_release(mut st, val)
@@ -192,7 +192,7 @@ priv fn disp_store_delete_by_name(
     sid: u32,
     name: str,
     ci: bool,
-) needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     let i = sid.to_u64()
     if i >= st.disp_stores.len() || !st.disp_stores[i].live { return }
     if disp_store_find_idx(st.disp_stores[i], name, ci) is .Some(idx) {
@@ -206,7 +206,7 @@ priv fn disp_store_delete_by_id(
     mut st: WebXml2State,
     sid: u32,
     dispid: i32,
-) needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     let i = sid.to_u64()
     if i >= st.disp_stores.len() || !st.disp_stores[i].live { return }
     for k in 0u64..st.disp_stores[i].members.len() {
@@ -257,7 +257,7 @@ priv fn disp_store_next_dispid(st: WebXml2State, sid: u32, cur: i32) -> Option<i
 priv fn spawn_dispatch_ex_with_store(
     mut st: WebXml2State,
     sid: u32,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let va = spawn_com_single(mut st, DLL_GRP_DISPEX, .DispatchEx, IFACE_DISP_EX, sid)?
     disp_store_add_ref(mut st, sid)
     .Some(va)
@@ -277,7 +277,7 @@ priv fn dex_invoke_ex_impl(
     flags: u16,
     params: u64,
     result: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     if (flags & (DISPATCH_PROPERTYPUT | DISPATCH_PROPERTYPUTREF)) != 0u16 {
         if params == 0u64 || !is_valid_span(params, 24u64) { return DISP_E_BADPARAMCOUNT }
         let rgvarg = guest_rd_u64(params) ?? 0u64
@@ -299,7 +299,7 @@ priv fn dispatch_vt_dispex(
     mut st: WebXml2State,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     let .Some(sid) = resolve_kind_data(st, a.rcx, .DispatchEx) else {
         return hr_some(if a.rcx == 0u64 { E_POINTER } else { E_INVALIDARG })
     }
@@ -429,7 +429,7 @@ priv fn dispex_dll_get_class_object(
     rclsid: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(clsid) = read_guid(rclsid) else { return E_INVALIDARG }

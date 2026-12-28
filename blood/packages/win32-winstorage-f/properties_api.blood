@@ -20,7 +20,8 @@ priv const QITIPF_SINGLELINE: u32 = 0x10u32
 priv const SFGAO_READONLY: u32 = 0x0004_0000u32
 
 priv fn prop_read_pidl_bytes(pidl: u64) -> Option<Vec<u8>> needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost
+    port_guest_mem.GuestMemSys, WinStorageFHost,
+    win32_rt_base.GuestIo
 } {
     if pidl == 0u64 { return .None }
     let total: u64 = 0u64
@@ -28,7 +29,7 @@ priv fn prop_read_pidl_bytes(pidl: u64) -> Option<Vec<u8>> needs {
         if total + 2u64 > PROP_MAX_PIDL_BYTES { return .None }
         let .Some(cur) = checked_add64(pidl, total) else { return .None }
         if !readable_range(cur, 2u64) { return .None }
-        let cb = port_guest_mem.GuestMemSys.rd_u16(cur).to_u64()
+        let cb = (win32_rt_base.rd_u16_io(cur) ?? 0u16).to_u64()
         if cb == 0u64 {
             total += 2u64
             break
@@ -42,7 +43,8 @@ priv fn prop_read_pidl_bytes(pidl: u64) -> Option<Vec<u8>> needs {
 }
 
 priv fn prop_call_hr(mut state: WinStorageFState, obj: u64, slot: u64, extra: [u64]) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost
+    port_guest_mem.GuestMemSys, WinStorageFHost,
+    win32_rt_base.GuestIo
 } {
     cond_call_hr(mut state, obj, slot, extra)
 }
@@ -57,7 +59,7 @@ priv fn sh_get_property_store_from_id_list(
     flags: u32,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost, win32_rt_base.GuestIo } {
     if init_out_ptr(state, ppv) is .Err(hr) { return hr }
     let .Some(iid) = read_guest_guid(riid) else { return E_POINTER }
     if prop_read_pidl_bytes(pidl).is_none() { return E_INVALIDARG }
@@ -72,10 +74,10 @@ priv fn sh_get_property_store_from_id_list(
     }
     guest_write_guid_raw(sc, iid)
     let hr = prop_call_hr(mut state, item2, 8u64, [flags.to_u64(), sc, sc + 16u64])
-    let local = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+    let local = (win32_rt_base.rd_u64_io(sc + 16u64) ?? 0u64)
     priv_free(mut state, sc)
     com_call_release(mut state, item2)
-    if hr >= 0i32 { port_guest_mem.GuestMemSys.wr_u64(ppv, local) }
+    if hr >= 0i32 { let _ = win32_rt_base.wr_u64_io(ppv, local) }
     hr
 }
 
@@ -102,7 +104,8 @@ priv fn related_pin(mut state: WinStorageFState, this: u64) -> bool {
 }
 
 priv fn related_unpin(mut state: WinStorageFState, this: u64) needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost
+    port_guest_mem.GuestMemSys, WinStorageFHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(o) = state.related_items.remove(this) else { return }
     if o.pinned > 0u32 { o.pinned -= 1u32 }
@@ -127,7 +130,8 @@ priv fn related_add_ref(mut state: WinStorageFState, this: u64) -> u32 {
 }
 
 priv fn related_release(mut state: WinStorageFState, this: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost
+    port_guest_mem.GuestMemSys, WinStorageFHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(o) = state.related_items.remove(this) else { return 0u32 }
     if o.retired {
@@ -152,7 +156,8 @@ priv fn related_release(mut state: WinStorageFState, this: u64) -> u32 needs {
 }
 
 priv fn related_get_item(mut state: WinStorageFState, this: u64, ppsi: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost
+    port_guest_mem.GuestMemSys, WinStorageFHost,
+    win32_rt_base.GuestIo
 } {
     if init_out_ptr(state, ppsi) is .Err(hr) { return hr }
     if !related_pin(mut state, this) { return E_INVALIDARG }
@@ -169,21 +174,21 @@ priv fn related_get_item(mut state: WinStorageFState, this: u64, ppsi: u64) -> i
             guest_write_guid_raw(sc, BHID_SFOBJECT)
             guest_write_guid_raw(sc + 16u64, IID_ITRANSFER_MEDIUM_ITEM)
             let hr_b = prop_call_hr(mut state, item_va, 3u64, [0u64, sc, sc + 16u64, sc + 32u64])
-            let med = port_guest_mem.GuestMemSys.rd_u64(sc + 32u64)
+            let med = (win32_rt_base.rd_u64_io(sc + 32u64) ?? 0u64)
             if hr_b >= 0i32 && med != 0u64 {
                 if readable_iface(state, med, 5u64) {
-                    port_guest_mem.GuestMemSys.wr_u64(sc, 0u64)
+                    let _ = win32_rt_base.wr_u64_io(sc, 0u64)
                     let hr_g = prop_call_hr(mut state, med, 4u64, [sc])
-                    let del = port_guest_mem.GuestMemSys.rd_u64(sc)
+                    let del = (win32_rt_base.rd_u64_io(sc) ?? 0u64)
                     com_call_release(mut state, med)
                     priv_free(mut state, sc)
                     if hr_g >= 0i32 && del != 0u64 {
-                        port_guest_mem.GuestMemSys.wr_u64(ppsi, del)
+                        let _ = win32_rt_base.wr_u64_io(ppsi, del)
                         related_unpin(mut state, this)
                         return hr_g
                     }
                     let (hr_q, loc) = com_call_qi(mut state, item_va, IID_ISHELL_ITEM)
-                    if hr_q >= 0i32 { port_guest_mem.GuestMemSys.wr_u64(ppsi, loc) }
+                    if hr_q >= 0i32 { let _ = win32_rt_base.wr_u64_io(ppsi, loc) }
                     related_unpin(mut state, this)
                     return hr_q
                 }
@@ -193,7 +198,7 @@ priv fn related_get_item(mut state: WinStorageFState, this: u64, ppsi: u64) -> i
         }
     }
     let (hr_q, loc) = com_call_qi(mut state, item_va, IID_ISHELL_ITEM)
-    if hr_q >= 0i32 { port_guest_mem.GuestMemSys.wr_u64(ppsi, loc) }
+    if hr_q >= 0i32 { let _ = win32_rt_base.wr_u64_io(ppsi, loc) }
     related_unpin(mut state, this)
     hr_q
 }
@@ -202,7 +207,7 @@ priv fn dispatch_related_vtable(
     mut state: WinStorageFState,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WinStorageFHost, win32_rt_base.GuestIo } {
     match slot {
         0u64 => {
             if init_out_ptr(state, a.r8) is .Err(hr) { return hr_rax(hr) }
@@ -213,7 +218,7 @@ priv fn dispatch_related_vtable(
             }
             if iid == IID_IUNKNOWN || iid == IID_IRELATED_ITEM || iid == rel_iid {
                 let _ = related_add_ref(mut state, a.rcx)
-                port_guest_mem.GuestMemSys.wr_u64(a.r8, a.rcx)
+                let _ = win32_rt_base.wr_u64_io(a.r8, a.rcx)
                 return hr_rax(S_OK)
             }
             hr_rax(E_NOINTERFACE)
@@ -225,14 +230,14 @@ priv fn dispatch_related_vtable(
             let sc = priv_alloc_zero(mut state, 8u64)
             if sc == 0u64 { return hr_rax(E_OUTOFMEMORY) }
             let hr = related_get_item(mut state, a.rcx, sc)
-            let item = port_guest_mem.GuestMemSys.rd_u64(sc)
+            let item = (win32_rt_base.rd_u64_io(sc) ?? 0u64)
             priv_free(mut state, sc)
             if hr < 0i32 || item == 0u64 { return hr_rax(if hr < 0i32 { hr } else { E_FAIL }) }
             let res = WinStorageFHost.sh_get_id_list_from_object(item)
             com_call_release(mut state, item)
             match res {
                 .Ok(pidl) => {
-                    port_guest_mem.GuestMemSys.wr_u64(a.rdx, pidl)
+                    let _ = win32_rt_base.wr_u64_io(a.rdx, pidl)
                     hr_rax(S_OK)
                 }
                 .Err(eh) => hr_rax(eh)
@@ -248,7 +253,7 @@ priv fn wrap_related_item(
     item_va: u64,
     iid: port_bytes.Guid,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost, win32_rt_base.GuestIo } {
     if !ensure_vtables(mut state) {
         com_call_release(mut state, item_va)
         return E_OUTOFMEMORY
@@ -261,7 +266,7 @@ priv fn wrap_related_item(
     state.related_items.insert(hdr, RelatedItemObj {
         refs: 1u32, pinned: 0u32, retired: false, item_va, related_iid: iid
     })
-    port_guest_mem.GuestMemSys.wr_u64(ppv, hdr)
+    let _ = win32_rt_base.wr_u64_io(ppv, hdr)
     S_OK
 }
 
@@ -270,7 +275,7 @@ priv fn sh_create_related_item_from_id_list(
     pidl: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost, win32_rt_base.GuestIo } {
     if init_out_ptr(state, ppv) is .Err(hr) { return hr }
     let .Some(iid) = read_guest_guid(riid) else { return E_POINTER }
     if !is_allowed_related_iid(iid) || prop_read_pidl_bytes(pidl).is_none() { return E_INVALIDARG }
@@ -287,7 +292,7 @@ priv fn sh_create_related_item_with_parent(
     pidl: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost, win32_rt_base.GuestIo } {
     if init_out_ptr(state, ppv) is .Err(hr) { return hr }
     let .Some(iid) = read_guest_guid(riid) else { return E_POINTER }
     if !is_allowed_related_iid(iid) || psf == 0u64 || !readable_iface(state, psf, 3u64) || prop_read_pidl_bytes(pidl).is_none() {
@@ -305,7 +310,7 @@ priv fn sh_create_related_item(
     psi: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost, win32_rt_base.GuestIo } {
     if init_out_ptr(state, ppv) is .Err(hr) { return hr }
     let .Some(iid) = read_guest_guid(riid) else { return E_POINTER }
     if !is_allowed_related_iid(iid) || psi == 0u64 || !readable_iface(state, psi, 8u64) { return E_INVALIDARG }
@@ -322,13 +327,13 @@ priv fn notify_file_failure(
     sink: u64,
     psi: u64,
     hr_error: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost, win32_rt_base.GuestIo } {
     let eff = hr_error
     if eff == STG_E_ACCESSDENIED && readable_iface(state, psi, 7u64) {
         let sc = priv_alloc_zero(mut state, 4u64)
         if sc != 0u64 {
             let hr_a = prop_call_hr(mut state, psi, 6u64, [SFGAO_READONLY.to_u64(), sc])
-            let attrs = port_guest_mem.GuestMemSys.rd_u32(sc)
+            let attrs = (win32_rt_base.rd_u32_io(sc) ?? 0u32)
             priv_free(mut state, sc)
             if hr_a >= 0i32 && (attrs & SFGAO_READONLY) != 0u32 {
                 eff = COPYENGINE_E_ACCESS_DENIED_SRC
@@ -347,7 +352,7 @@ priv fn notify_property_failure(
     key_va: u64,
     psi: u64,
     hr_error: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost, win32_rt_base.GuestIo } {
     match com_call_hr_res(mut state, sink, 9u64, [psi, key_va, hr_error.cast_unsigned().to_u64()]) {
         .Ok(h) => h
         .Err(_) => hr_error
@@ -360,7 +365,7 @@ priv fn sh_apply_properties_to_item(
     ppca: u64,
     p_sink: u64,
     ppca_undo: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost, win32_rt_base.GuestIo } {
     if ppca_undo != 0u64 && init_out_ptr(state, ppca_undo) is .Err(hr) { return hr }
     if psi == 0u64 || !readable_iface(state, psi, 3u64) || ppca == 0u64 || !readable_iface(state, ppca, 6u64) {
         return E_INVALIDARG
@@ -383,7 +388,7 @@ priv fn sh_apply_properties_to_item(
         return E_OUTOFMEMORY
     }
     let hr_cnt = prop_call_hr(mut state, ppca, 3u64, [sc])
-    let count = port_guest_mem.GuestMemSys.rd_u32(sc)
+    let count = (win32_rt_base.rd_u32_io(sc) ?? 0u32)
     if hr_cnt < 0i32 {
         priv_free(mut state, sc)
         if undo_arr != 0u64 { com_call_release(mut state, undo_arr) }
@@ -391,7 +396,7 @@ priv fn sh_apply_properties_to_item(
     }
     if count == 0u32 {
         priv_free(mut state, sc)
-        if undo_arr != 0u64 { port_guest_mem.GuestMemSys.wr_u64(ppca_undo, undo_arr) }
+        if undo_arr != 0u64 { let _ = win32_rt_base.wr_u64_io(ppca_undo, undo_arr) }
         return S_OK
     }
     if count > PROP_MAX_CHANGE_COUNT {
@@ -410,9 +415,9 @@ priv fn sh_apply_properties_to_item(
     guest_write_guid_raw(sc, IID_IPROPERTY_CHANGE)
     let collect_err = S_OK
     for i in 0u64..n {
-        port_guest_mem.GuestMemSys.wr_u64(sc + 16u64, 0u64)
+        let _ = win32_rt_base.wr_u64_io(sc + 16u64, 0u64)
         let h = prop_call_hr(mut state, ppca, 4u64, [i, sc, sc + 16u64])
-        let ch = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+        let ch = (win32_rt_base.rd_u64_io(sc + 16u64) ?? 0u64)
         if h < 0i32 || ch == 0u64 {
             if ch != 0u64 { com_call_release(mut state, ch) }
             collect_err = if h < 0i32 { h } else { E_FAIL }
@@ -463,9 +468,9 @@ priv fn sh_apply_properties_to_item(
     let open_err = S_OK
     let retries: u64 = 0u64
     loop {
-        port_guest_mem.GuestMemSys.wr_u64(sc + 16u64, 0u64)
+        let _ = win32_rt_base.wr_u64_io(sc + 16u64, 0u64)
         let hr_open = prop_call_hr(mut state, item2, 10u64, [packed_va, n, GPS_READWRITE.to_u64(), sc, sc + 16u64])
-        let raw_s = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+        let raw_s = (win32_rt_base.rd_u64_io(sc + 16u64) ?? 0u64)
         if hr_open >= 0i32 {
             if raw_s == 0u64 || !readable_iface(state, raw_s, 8u64) {
                 if raw_s != 0u64 { com_call_release(mut state, raw_s) }
@@ -572,7 +577,7 @@ priv fn sh_apply_properties_to_item(
     priv_free(mut state, sc)
     if undo_arr != 0u64 {
         if final_hr >= 0i32 {
-            port_guest_mem.GuestMemSys.wr_u64(ppca_undo, undo_arr)
+            let _ = win32_rt_base.wr_u64_io(ppca_undo, undo_arr)
         } else {
             com_call_release(mut state, undo_arr)
         }
@@ -601,7 +606,8 @@ priv fn info_pin(mut state: WinStorageFState, base: u64) -> bool {
 }
 
 priv fn info_unpin(mut state: WinStorageFState, base: u64) needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost
+    port_guest_mem.GuestMemSys, WinStorageFHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(o) = state.info_tips.remove(base) else { return }
     if o.pinned > 0u32 { o.pinned -= 1u32 }
@@ -626,7 +632,8 @@ priv fn info_add_ref(mut state: WinStorageFState, base: u64) -> u32 {
 }
 
 priv fn info_release(mut state: WinStorageFState, base: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost
+    port_guest_mem.GuestMemSys, WinStorageFHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(o) = state.info_tips.remove(base) else { return 0u32 }
     if o.retired {
@@ -651,7 +658,8 @@ priv fn info_release(mut state: WinStorageFState, base: u64) -> u32 needs {
 }
 
 priv fn info_qi(mut state: WinStorageFState, base: u64, riid: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost
+    port_guest_mem.GuestMemSys, WinStorageFHost,
+    win32_rt_base.GuestIo
 } {
     if init_out_ptr(state, ppv) is .Err(hr) { return hr }
     let alive = match state.info_tips.get_view(base) { .Some(o) => !o.retired, .None => false }
@@ -667,7 +675,7 @@ priv fn info_qi(mut state: WinStorageFState, base: u64, riid: u64, ppv: u64) -> 
         return E_NOINTERFACE
     }
     let _ = info_add_ref(mut state, base)
-    port_guest_mem.GuestMemSys.wr_u64(ppv, out_va)
+    let _ = win32_rt_base.wr_u64_io(ppv, out_va)
     S_OK
 }
 
@@ -676,7 +684,8 @@ priv fn is_prop_list_string(s: str) -> bool {
 }
 
 priv fn read_cotask_wide_lossy_free(mut state: WinStorageFState, ptr: u64) -> str needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost
+    port_guest_mem.GuestMemSys, WinStorageFHost,
+    win32_rt_base.GuestIo
 } {
     if ptr == 0u64 { return "" }
     let s = match read_terminated_wide_units(ptr, MAX_WIDE_INPUT, E_INVALIDARG) {
@@ -693,7 +702,7 @@ priv fn format_prop_list_entries(
     parent_va: u64,
     child_pidl: [u8],
     mut parts: Vec<str>,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost, win32_rt_base.GuestIo } {
     let desc_list = match WinStorageFHost.ps_get_property_description_list_from_string(
         prop_list, IID_IPROPERTY_DESCRIPTION_LIST,
     ) {
@@ -712,9 +721,9 @@ priv fn format_prop_list_entries(
     if WinStorageFHost.sh_create_item_with_parent(parent_va, pidl_va, IID_ISHELL_ITEM2) is .Ok(item2) {
         if item2 != 0u64 {
             guest_write_guid_raw(sc, IID_IPROPERTY_STORE)
-            port_guest_mem.GuestMemSys.wr_u64(sc + 16u64, 0u64)
+            let _ = win32_rt_base.wr_u64_io(sc + 16u64, 0u64)
             let hs = prop_call_hr(mut state, item2, 8u64, [GPS_DEFAULT.to_u64(), sc, sc + 16u64])
-            if hs >= 0i32 { store = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64) }
+            if hs >= 0i32 { store = (win32_rt_base.rd_u64_io(sc + 16u64) ?? 0u64) }
             com_call_release(mut state, item2)
         }
     }
@@ -722,9 +731,9 @@ priv fn format_prop_list_entries(
         .Ok(p) => p
         .Err(_) => 0u64
     }
-    port_guest_mem.GuestMemSys.wr_u32(sc, 0u32)
+    let _ = win32_rt_base.wr_u32_io(sc, 0u32)
     let hr_c = prop_call_hr(mut state, desc_list, 3u64, [sc])
-    let count = port_guest_mem.GuestMemSys.rd_u32(sc).to_u64()
+    let count = (win32_rt_base.rd_u32_io(sc) ?? 0u32).to_u64()
     if hr_c >= 0i32 {
         let iid_va = sc
         let pd_va = sc + 16u64
@@ -734,9 +743,9 @@ priv fn format_prop_list_entries(
         let lbl_va = sc + 96u64
         guest_write_guid_raw(iid_va, IID_IPROPERTY_DESCRIPTION)
         for i in 0u64..count {
-            port_guest_mem.GuestMemSys.wr_u64(pd_va, 0u64)
+            let _ = win32_rt_base.wr_u64_io(pd_va, 0u64)
             if prop_call_hr(mut state, desc_list, 4u64, [i, iid_va, pd_va]) < 0i32 { continue }
-            let pd = port_guest_mem.GuestMemSys.rd_u64(pd_va)
+            let pd = (win32_rt_base.rd_u64_io(pd_va) ?? 0u64)
             if pd == 0u64 { continue }
             guest_zero(key_va, PROPERTYKEY_SIZE)
             if prop_call_hr(mut state, pd, 3u64, [key_va]) < 0i32 {
@@ -745,15 +754,15 @@ priv fn format_prop_list_entries(
             }
             guest_zero(pv_va, PROPVARIANT_SIZE)
             if store != 0u64 { let _ = prop_call_hr(mut state, store, 5u64, [key_va, pv_va]) }
-            if port_guest_mem.GuestMemSys.rd_u16(pv_va) == VT_EMPTY && folder2 != 0u64 && readable_iface(state, folder2, 18u64) {
+            if (win32_rt_base.rd_u16_io(pv_va) ?? 0u16) == VT_EMPTY && folder2 != 0u64 && readable_iface(state, folder2, 18u64) {
                 guest_zero(var_va, PROPVARIANT_SIZE)
                 let hd = prop_call_hr(mut state, folder2, 17u64, [pidl_va, key_va, var_va])
-                if hd >= 0i32 && port_guest_mem.GuestMemSys.rd_u16(var_va) != VT_EMPTY {
+                if hd >= 0i32 && (win32_rt_base.rd_u16_io(var_va) ?? 0u16) != VT_EMPTY {
                     let _ = WinStorageFHost.variant_to_prop_variant(var_va, pv_va)
                 }
                 let _ = variant_clear_guest(mut state, var_va)
             }
-            if port_guest_mem.GuestMemSys.rd_u16(pv_va) == VT_EMPTY {
+            if (win32_rt_base.rd_u16_io(pv_va) ?? 0u16) == VT_EMPTY {
                 let _ = prop_variant_clear_guest(mut state, pv_va)
                 com_call_release(mut state, pd)
                 continue
@@ -771,9 +780,9 @@ priv fn format_prop_list_entries(
                 com_call_release(mut state, pd)
                 continue
             }
-            port_guest_mem.GuestMemSys.wr_u64(lbl_va, 0u64)
+            let _ = win32_rt_base.wr_u64_io(lbl_va, 0u64)
             let hl = prop_call_hr(mut state, pd, 6u64, [lbl_va])
-            let lbl_ptr = port_guest_mem.GuestMemSys.rd_u64(lbl_va)
+            let lbl_ptr = (win32_rt_base.rd_u64_io(lbl_va) ?? 0u64)
             let label = if hl >= 0i32 { read_cotask_wide_lossy_free(mut state, lbl_ptr) } else { "" }
             com_call_release(mut state, pd)
             if !label.is_empty() {
@@ -792,7 +801,8 @@ priv fn format_prop_list_entries(
 }
 
 priv fn info_get_info_tip(mut state: WinStorageFState, base: u64, dw_flags: u32, ppwsz: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost
+    port_guest_mem.GuestMemSys, WinStorageFHost,
+    win32_rt_base.GuestIo
 } {
     if init_out_ptr(state, ppwsz) is .Err(hr) { return hr }
     if !info_pin(mut state, base) { return E_INVALIDARG }
@@ -844,7 +854,7 @@ priv fn info_get_info_tip(mut state: WinStorageFState, base: u64, dw_flags: u32,
     if final_text.is_empty() { return E_FAIL }
     match alloc_cotask_wide_str(mut state, final_text) {
         .Ok(mem) => {
-            port_guest_mem.GuestMemSys.wr_u64(ppwsz, mem)
+            let _ = win32_rt_base.wr_u64_io(ppwsz, mem)
             S_OK
         }
         .Err(eh) => eh
@@ -856,7 +866,7 @@ priv fn dispatch_info_tip_vtable(
     iface_off: u64,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WinStorageFHost, win32_rt_base.GuestIo } {
     if slot == 0u64 {
         let .Some(base) = info_base_from(a.rcx, iface_off) else { return hr_rax(E_INVALIDARG) }
         return hr_rax(info_qi(mut state, base, a.rdx, a.r8))
@@ -874,7 +884,7 @@ priv fn dispatch_info_tip_vtable(
         if slot == 3u64 { return hr_rax(info_get_info_tip(mut state, base, a.u32(1u64), a.r8)) }
         if slot == 4u64 {
             if !writable_guest_bytes(state, a.rdx, 4u64) { return hr_rax(E_POINTER) }
-            port_guest_mem.GuestMemSys.wr_u32(a.rdx, 0u32)
+            let _ = win32_rt_base.wr_u32_io(a.rdx, 0u32)
             return hr_rax(S_OK)
         }
     } else if iface_off == 8u64 && (slot == 3u64 || slot == 4u64) {
@@ -900,7 +910,7 @@ priv fn info_set_parent_and_item(
     base: u64,
     psf: u64,
     pidl_child: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost, win32_rt_base.GuestIo } {
     if !info_pin(mut state, base) { return E_INVALIDARG }
     let new_parent: u64 = 0u64
     if psf != 0u64 {
@@ -947,7 +957,7 @@ priv fn info_get_parent_and_item(
     pp_parent: u64,
     ppsf: u64,
     pp_child: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost, win32_rt_base.GuestIo } {
     if pp_parent != 0u64 && init_out_ptr(state, pp_parent) is .Err(hr) { return hr }
     if ppsf != 0u64 && init_out_ptr(state, ppsf) is .Err(hr) { return hr }
     if pp_child != 0u64 && init_out_ptr(state, pp_child) is .Err(hr) { return hr }
@@ -1002,9 +1012,9 @@ priv fn info_get_parent_and_item(
         if out_cp != 0u64 && !WinStorageFHost.il_free(out_cp) { task_free(mut state, out_cp) }
         return hr
     }
-    if pp_parent != 0u64 { port_guest_mem.GuestMemSys.wr_u64(pp_parent, out_pp) }
-    if ppsf != 0u64 { port_guest_mem.GuestMemSys.wr_u64(ppsf, out_sf) }
-    if pp_child != 0u64 { port_guest_mem.GuestMemSys.wr_u64(pp_child, out_cp) }
+    if pp_parent != 0u64 { let _ = win32_rt_base.wr_u64_io(pp_parent, out_pp) }
+    if ppsf != 0u64 { let _ = win32_rt_base.wr_u64_io(ppsf, out_sf) }
+    if pp_child != 0u64 { let _ = win32_rt_base.wr_u64_io(pp_child, out_cp) }
     S_OK
 }
 
@@ -1016,7 +1026,7 @@ priv fn create_info_tip_from_item2(
     psz_prop_list: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost, win32_rt_base.GuestIo } {
     if init_out_ptr(state, ppv) is .Err(hr) { return hr }
     let .Some(iid) = read_guest_guid(riid) else { return E_POINTER }
     let prop_list_text: str = if psz_prop_list != 0u64 {
@@ -1033,8 +1043,8 @@ priv fn create_info_tip_from_item2(
         let var_va = priv_alloc_zero(mut state, PROPVARIANT_SIZE)
         if var_va == 0u64 { return E_OUTOFMEMORY }
         let hd = prop_call_hr(mut state, psf, 17u64, [pidl, pkey, var_va])
-        let vt = port_guest_mem.GuestMemSys.rd_u16(var_va)
-        let bstr = port_guest_mem.GuestMemSys.rd_u64(var_va + 8u64)
+        let vt = (win32_rt_base.rd_u16_io(var_va) ?? 0u16)
+        let bstr = (win32_rt_base.rd_u64_io(var_va + 8u64) ?? 0u64)
         let extracted: str = if hd >= 0i32 && vt == VT_BSTR && bstr != 0u64 {
             match read_terminated_wide_units(bstr, MAX_WIDE_INPUT, E_INVALIDARG) {
                 .Ok(u) => decode_utf16_lossy(u.view_of())
@@ -1082,6 +1092,6 @@ priv fn create_info_tip_from_item2(
         prop_list: move prop_list_text, prefix: "", extra_props: ""
         parent_va, has_child_pidl: has_child, child_pidl: move child_pidl
     })
-    port_guest_mem.GuestMemSys.wr_u64(ppv, base + out_off)
+    let _ = win32_rt_base.wr_u64_io(ppv, base + out_off)
     S_OK
 }

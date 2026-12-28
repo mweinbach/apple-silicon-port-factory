@@ -38,7 +38,8 @@ priv fn list_leave(mut state: WinStorageEState) {
 }
 
 priv fn ensure_pali_writable(state: WinStorageEState, pali: u64) -> Result<(), i32> needs {
-    WinStorageEHost
+    WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     if !writable_guest(state, pali, AUTOLISTINIT_SIZE) { return .Err(E_POINTER) }
     .Ok(())
@@ -48,7 +49,7 @@ priv fn list_should_suppress_grouping(
     mut state: WinStorageEState,
     ptvd: u64,
     psi: u64,
-) -> Result<bool, i32> needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+) -> Result<bool, i32> needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
     // 1. GetTopViewID (slot 11)
     let sc = priv_alloc_zero(mut state, 128u64)
     if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
@@ -94,9 +95,9 @@ priv fn list_should_suppress_grouping(
     // 4. SHGetFolderTypeDescription(&ftid, &IID_IFolderTypeDescription, &ftd)
     guest_write_guid_raw(sc, ftid)
     guest_write_guid_raw(sc + 16u64, IID_IFOLDER_TYPE_DESCRIPTION)
-    port_guest_mem.GuestMemSys.wr_u64(sc + 32u64, 0u64)
+    let _ = win32_rt_base.wr_u64_io(sc + 32u64, 0u64)
     let hr_ftd = sh_get_folder_type_description_impl(mut state, sc, sc + 16u64, sc + 32u64)
-    let ftd_raw = port_guest_mem.GuestMemSys.rd_u64(sc + 32u64)
+    let ftd_raw = (win32_rt_base.rd_u64_io(sc + 32u64) ?? 0u64)
     if hr_ftd < 0i32 || ftd_raw == 0u64 {
         priv_free(mut state, sc)
         return .Ok(false)
@@ -107,10 +108,10 @@ priv fn list_should_suppress_grouping(
     }
 
     // 5. ftd->GetCanonicalName (slot 6)
-    port_guest_mem.GuestMemSys.wr_u64(sc + 40u64, 0u64)
+    let _ = win32_rt_base.wr_u64_io(sc + 40u64, 0u64)
     let an: [u64; 1] = [sc + 40u64]
     let r_name = invoke_com_hr(mut state, ftd_raw, 6u64, an)
-    let name_raw = port_guest_mem.GuestMemSys.rd_u64(sc + 40u64)
+    let name_raw = (win32_rt_base.rd_u64_io(sc + 40u64) ?? 0u64)
     com_release_quiet(mut state, ftd_raw)
     let hr_name = match r_name {
         .Ok(h) => h
@@ -146,10 +147,10 @@ priv fn list_should_suppress_grouping(
     // 6. psi->BindToHandler(NULL, BHID_SFOBJECT, IID_ILibraryDescription, &lib)
     guest_write_guid_raw(sc, BHID_SFOBJECT)
     guest_write_guid_raw(sc + 16u64, IID_ILIBRARY_DESCRIPTION)
-    port_guest_mem.GuestMemSys.wr_u64(sc + 32u64, 0u64)
+    let _ = win32_rt_base.wr_u64_io(sc + 32u64, 0u64)
     let ab: [u64; 4] = [0u64, sc, sc + 16u64, sc + 32u64]
     let r_lib = invoke_com_hr(mut state, psi, 3u64, ab)
-    let lib_raw = port_guest_mem.GuestMemSys.rd_u64(sc + 32u64)
+    let lib_raw = (win32_rt_base.rd_u64_io(sc + 32u64) ?? 0u64)
     let hr_lib = match r_lib {
         .Ok(h) => h
         .Err(h) => { priv_free(mut state, sc); return .Err(h) }
@@ -165,10 +166,10 @@ priv fn list_should_suppress_grouping(
 
     // 7. lib->GetPropertyBag(0, IID_INamedPropertyStore, &bag) (slot 12)
     guest_write_guid_raw(sc, IID_INAMED_PROPERTY_STORE)
-    port_guest_mem.GuestMemSys.wr_u64(sc + 16u64, 0u64)
+    let _ = win32_rt_base.wr_u64_io(sc + 16u64, 0u64)
     let agb: [u64; 3] = [0u64, sc, sc + 16u64]
     let r_bag = invoke_com_hr(mut state, lib_raw, 12u64, agb)
-    let bag_raw = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+    let bag_raw = (win32_rt_base.rd_u64_io(sc + 16u64) ?? 0u64)
     com_release_quiet(mut state, lib_raw)
     let hr_bag = match r_bag {
         .Ok(h) => h
@@ -193,8 +194,8 @@ priv fn list_should_suppress_grouping(
     let _ = guest_zero(sc, 24u64)
     let anv: [u64; 2] = [pname_va, sc]
     let r_val = invoke_com_hr(mut state, bag_raw, 3u64, anv)
-    let w0 = port_guest_mem.GuestMemSys.rd_u64(sc)
-    let w1 = port_guest_mem.GuestMemSys.rd_u64(sc + 8u64)
+    let w0 = (win32_rt_base.rd_u64_io(sc) ?? 0u64)
+    let w1 = (win32_rt_base.rd_u64_io(sc + 8u64) ?? 0u64)
     priv_free(mut state, pname_va)
     com_release_quiet(mut state, bag_raw)
     priv_free(mut state, sc)
@@ -214,7 +215,7 @@ priv fn list_rollback(
     stack_keys: u64,
     sort_cols: u64,
     hr: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
     if stack_data != 0u64 { let _ = com_release_checked(mut state, stack_data) }
     if stack_keys != 0u64 { task_free(mut state, stack_keys) }
     if sort_cols != 0u64 { task_free(mut state, sort_cols) }
@@ -226,7 +227,7 @@ priv fn update_auto_list_init_from_top_view_desc_impl(
     ptvd: u64,
     psi: u64,
     pali: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
     if ensure_pali_writable(state, pali) is .Err(hr) { return hr }
     if ptvd == 0u64
         || overlaps_com_header(pali, AUTOLISTINIT_SIZE, ptvd)
@@ -249,7 +250,7 @@ priv fn update_auto_list_init_body(
     ptvd: u64,
     psi: u64,
     pali: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
     let sc = priv_alloc_zero(mut state, 160u64)
     if sc == 0u64 { return E_OUTOFMEMORY }
 
@@ -258,17 +259,17 @@ priv fn update_auto_list_init_body(
     let r_icon = invoke_com_hr(mut state, ptvd, 6u64, a1)
     let icon_size: u32 = match r_icon {
         .Err(hr) => { priv_free(mut state, sc); return hr }
-        .Ok(hr) => if hr < 0i32 { 0u32 } else { port_guest_mem.GuestMemSys.rd_u32(sc) }
+        .Ok(hr) => if hr < 0i32 { 0u32 } else { (win32_rt_base.rd_u32_io(sc) ?? 0u32) }
     }
     if ensure_pali_writable(state, pali) is .Err(hr) { priv_free(mut state, sc); return hr }
 
     // 2. GetViewMode (slot 5)
-    let prev_mode = port_guest_mem.GuestMemSys.rd_u32(pali + ALI_OFF_VIEW_MODE)
-    port_guest_mem.GuestMemSys.wr_u32(sc, prev_mode)
+    let prev_mode = (win32_rt_base.rd_u32_io(pali + ALI_OFF_VIEW_MODE) ?? 0u32)
+    let _ = win32_rt_base.wr_u32_io(sc, prev_mode)
     let r_vm = invoke_com_hr(mut state, ptvd, 5u64, a1)
     let view_mode: u32 = match r_vm {
         .Err(hr) => { priv_free(mut state, sc); return hr }
-        .Ok(hr) => if hr < 0i32 { prev_mode } else { port_guest_mem.GuestMemSys.rd_u32(sc) }
+        .Ok(hr) => if hr < 0i32 { prev_mode } else { (win32_rt_base.rd_u32_io(sc) ?? 0u32) }
     }
     if ensure_pali_writable(state, pali) is .Err(hr) { priv_free(mut state, sc); return hr }
 
@@ -277,16 +278,16 @@ priv fn update_auto_list_init_body(
     let group_asc: u32 = 1u32
     if psi == 0u64 {
         let cur_pk = guest_read_pkey_raw(pali + ALI_OFF_GROUP_BY)
-        let cur_asc = port_guest_mem.GuestMemSys.rd_u32(pali + ALI_OFF_GROUP_ASC)
+        let cur_asc = (win32_rt_base.rd_u32_io(pali + ALI_OFF_GROUP_ASC) ?? 0u32)
         guest_write_pkey_raw(sc, cur_pk)
-        port_guest_mem.GuestMemSys.wr_u32(sc + 24u64, cur_asc)
+        let _ = win32_rt_base.wr_u32_io(sc + 24u64, cur_asc)
         let agb: [u64; 2] = [sc, sc + 24u64]
         if invoke_com_hr(mut state, ptvd, 4u64, agb) is .Err(hr) {
             priv_free(mut state, sc)
             return hr
         }
         group_pk = guest_read_pkey_raw(sc)
-        group_asc = port_guest_mem.GuestMemSys.rd_u32(sc + 24u64)
+        group_asc = (win32_rt_base.rd_u32_io(sc + 24u64) ?? 0u32)
     } else {
         let suppress = match list_should_suppress_grouping(mut state, ptvd, psi) {
             .Ok(b) => b
@@ -294,22 +295,22 @@ priv fn update_auto_list_init_body(
         }
         if !suppress {
             guest_write_pkey_raw(sc, PropertyKey.zero())
-            port_guest_mem.GuestMemSys.wr_u32(sc + 24u64, 1u32)
+            let _ = win32_rt_base.wr_u32_io(sc + 24u64, 1u32)
             let agb: [u64; 2] = [sc, sc + 24u64]
             if invoke_com_hr(mut state, ptvd, 4u64, agb) is .Err(hr) {
                 priv_free(mut state, sc)
                 return hr
             }
             group_pk = guest_read_pkey_raw(sc)
-            group_asc = port_guest_mem.GuestMemSys.rd_u32(sc + 24u64)
+            group_asc = (win32_rt_base.rd_u32_io(sc + 24u64) ?? 0u32)
         }
     }
     if ensure_pali_writable(state, pali) is .Err(hr) { priv_free(mut state, sc); return hr }
 
     // 4. Validate and clear prior allocations
-    let old_stack_keys = port_guest_mem.GuestMemSys.rd_u64(pali + ALI_OFF_STACK_KEYS)
-    let old_stack_data = port_guest_mem.GuestMemSys.rd_u64(pali + ALI_OFF_STACK_DATA)
-    let old_sort_cols = port_guest_mem.GuestMemSys.rd_u64(pali + ALI_OFF_SORT_COLS)
+    let old_stack_keys = (win32_rt_base.rd_u64_io(pali + ALI_OFF_STACK_KEYS) ?? 0u64)
+    let old_stack_data = (win32_rt_base.rd_u64_io(pali + ALI_OFF_STACK_DATA) ?? 0u64)
+    let old_sort_cols = (win32_rt_base.rd_u64_io(pali + ALI_OFF_SORT_COLS) ?? 0u64)
     if old_stack_data != 0u64 {
         if overlaps_com_header(pali, AUTOLISTINIT_SIZE, old_stack_data) {
             priv_free(mut state, sc)
@@ -350,11 +351,11 @@ priv fn update_auto_list_init_body(
             return E_INVALIDARG
         }
     }
-    port_guest_mem.GuestMemSys.wr_u64(pali + ALI_OFF_SORT_COLS, 0u64)
-    port_guest_mem.GuestMemSys.wr_u32(pali + ALI_OFF_SORT_COUNT, 0u32)
-    port_guest_mem.GuestMemSys.wr_u64(pali + ALI_OFF_STACK_KEYS, 0u64)
-    port_guest_mem.GuestMemSys.wr_u32(pali + ALI_OFF_STACK_COUNT, 0u32)
-    port_guest_mem.GuestMemSys.wr_u64(pali + ALI_OFF_STACK_DATA, 0u64)
+    let _ = win32_rt_base.wr_u64_io(pali + ALI_OFF_SORT_COLS, 0u64)
+    let _ = win32_rt_base.wr_u32_io(pali + ALI_OFF_SORT_COUNT, 0u32)
+    let _ = win32_rt_base.wr_u64_io(pali + ALI_OFF_STACK_KEYS, 0u64)
+    let _ = win32_rt_base.wr_u32_io(pali + ALI_OFF_STACK_COUNT, 0u32)
+    let _ = win32_rt_base.wr_u64_io(pali + ALI_OFF_STACK_DATA, 0u64)
     if old_stack_keys != 0u64 { task_free(mut state, old_stack_keys) }
     if old_sort_cols != 0u64 {
         if !task_owns(state, old_sort_cols) {
@@ -386,13 +387,13 @@ priv fn update_auto_list_init_body(
     }
     if hr_stack >= 0i32 {
         guest_write_guid_raw(sc, IID_IUNKNOWN)
-        port_guest_mem.GuestMemSys.wr_u64(sc + 16u64, 0u64)
+        let _ = win32_rt_base.wr_u64_io(sc + 16u64, 0u64)
         let acat: [u64; 2] = [sc, sc + 16u64]
         let hr_cat = match invoke_com_hr(mut state, ptvd, 21u64, acat) {
             .Ok(h) => h
             .Err(h) => { priv_free(mut state, sc); return list_rollback(mut state, pend_stack_data, pend_stack_keys, pend_sort_cols, h) }
         }
-        let cat_raw = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+        let cat_raw = (win32_rt_base.rd_u64_io(sc + 16u64) ?? 0u64)
         if hr_cat >= 0i32 && cat_raw != 0u64 {
             if overlaps_com_header(pali, AUTOLISTINIT_SIZE, cat_raw) {
                 priv_free(mut state, sc)
@@ -425,7 +426,7 @@ priv fn update_auto_list_init_body(
         .Ok(h) => h
         .Err(h) => { priv_free(mut state, sc); return list_rollback(mut state, pend_stack_data, pend_stack_keys, pend_sort_cols, h) }
     }
-    let sort_count = port_guest_mem.GuestMemSys.rd_u32(sc + sort_bytes)
+    let sort_count = (win32_rt_base.rd_u32_io(sc + sort_bytes) ?? 0u32)
     if ensure_pali_writable(state, pali) is .Err(hr) {
         priv_free(mut state, sc)
         return list_rollback(mut state, pend_stack_data, pend_stack_keys, pend_sort_cols, hr)
@@ -445,52 +446,52 @@ priv fn update_auto_list_init_body(
                 return list_rollback(mut state, pend_stack_data, pend_stack_keys, pend_sort_cols, E_OUTOFMEMORY)
             }
             for i in 0u64..need {
-                port_guest_mem.GuestMemSys.wr_u8(dup + i, port_guest_mem.GuestMemSys.rd_u8(sc + i))
+                let _ = win32_rt_base.wr_u8_io(dup + i, (win32_rt_base.rd_u8_io(sc + i) ?? 0u8))
             }
             pend_sort_cols = dup
         }
     }
 
     // 7. GetFolderFlags (slot 7)
-    port_guest_mem.GuestMemSys.wr_u32(sc, 0u32)
-    port_guest_mem.GuestMemSys.wr_u32(sc + 4u64, 0u32)
+    let _ = win32_rt_base.wr_u32_io(sc, 0u32)
+    let _ = win32_rt_base.wr_u32_io(sc + 4u64, 0u32)
     let aff: [u64; 2] = [sc, sc + 4u64]
     let hr_ff = match invoke_com_hr(mut state, ptvd, 7u64, aff) {
         .Ok(h) => h
         .Err(h) => { priv_free(mut state, sc); return list_rollback(mut state, pend_stack_data, pend_stack_keys, pend_sort_cols, h) }
     }
-    let ff_mask = port_guest_mem.GuestMemSys.rd_u32(sc)
-    let ff_flags = port_guest_mem.GuestMemSys.rd_u32(sc + 4u64)
+    let ff_mask = (win32_rt_base.rd_u32_io(sc) ?? 0u32)
+    let ff_flags = (win32_rt_base.rd_u32_io(sc + 4u64) ?? 0u32)
     priv_free(mut state, sc)
 
     // 8. Atomic commit
     if ensure_pali_writable(state, pali) is .Err(hr) {
         return list_rollback(mut state, pend_stack_data, pend_stack_keys, pend_sort_cols, hr)
     }
-    if port_guest_mem.GuestMemSys.rd_u64(pali + ALI_OFF_STACK_KEYS) != 0u64
-        || port_guest_mem.GuestMemSys.rd_u64(pali + ALI_OFF_STACK_DATA) != 0u64
-        || port_guest_mem.GuestMemSys.rd_u64(pali + ALI_OFF_SORT_COLS) != 0u64
+    if (win32_rt_base.rd_u64_io(pali + ALI_OFF_STACK_KEYS) ?? 0u64) != 0u64
+        || (win32_rt_base.rd_u64_io(pali + ALI_OFF_STACK_DATA) ?? 0u64) != 0u64
+        || (win32_rt_base.rd_u64_io(pali + ALI_OFF_SORT_COLS) ?? 0u64) != 0u64
     {
         return list_rollback(mut state, pend_stack_data, pend_stack_keys, pend_sort_cols, E_FAIL)
     }
-    port_guest_mem.GuestMemSys.wr_u32(pali + ALI_OFF_ICON_SIZE, icon_size)
-    port_guest_mem.GuestMemSys.wr_u32(pali + ALI_OFF_VIEW_MODE, view_mode)
+    let _ = win32_rt_base.wr_u32_io(pali + ALI_OFF_ICON_SIZE, icon_size)
+    let _ = win32_rt_base.wr_u32_io(pali + ALI_OFF_VIEW_MODE, view_mode)
     guest_write_pkey_raw(pali + ALI_OFF_GROUP_BY, group_pk)
-    port_guest_mem.GuestMemSys.wr_u32(pali + ALI_OFF_GROUP_ASC, group_asc)
+    let _ = win32_rt_base.wr_u32_io(pali + ALI_OFF_GROUP_ASC, group_asc)
     if pend_stack_keys != 0u64 {
-        port_guest_mem.GuestMemSys.wr_u32(pali + ALI_OFF_STACK_ICON_SIZE, icon_size)
-        port_guest_mem.GuestMemSys.wr_u32(pali + ALI_OFF_STACK_VIEW_MODE, view_mode)
+        let _ = win32_rt_base.wr_u32_io(pali + ALI_OFF_STACK_ICON_SIZE, icon_size)
+        let _ = win32_rt_base.wr_u32_io(pali + ALI_OFF_STACK_VIEW_MODE, view_mode)
     }
     if hr_ff >= 0i32 {
-        let cur = port_guest_mem.GuestMemSys.rd_u32(pali + ALI_OFF_FOLDER_FLAGS)
+        let cur = (win32_rt_base.rd_u32_io(pali + ALI_OFF_FOLDER_FLAGS) ?? 0u32)
         let inv = ff_mask ^ 0xFFFF_FFFFu32
-        port_guest_mem.GuestMemSys.wr_u32(pali + ALI_OFF_FOLDER_FLAGS, (cur & inv) | (ff_flags & ff_mask))
+        let _ = win32_rt_base.wr_u32_io(pali + ALI_OFF_FOLDER_FLAGS, (cur & inv) | (ff_flags & ff_mask))
     }
-    port_guest_mem.GuestMemSys.wr_u64(pali + ALI_OFF_STACK_DATA, pend_stack_data)
-    port_guest_mem.GuestMemSys.wr_u64(pali + ALI_OFF_STACK_KEYS, pend_stack_keys)
+    let _ = win32_rt_base.wr_u64_io(pali + ALI_OFF_STACK_DATA, pend_stack_data)
+    let _ = win32_rt_base.wr_u64_io(pali + ALI_OFF_STACK_KEYS, pend_stack_keys)
     let scount: u32 = if pend_stack_keys != 0u64 { 1u32 } else { 0u32 }
-    port_guest_mem.GuestMemSys.wr_u32(pali + ALI_OFF_STACK_COUNT, scount)
-    port_guest_mem.GuestMemSys.wr_u64(pali + ALI_OFF_SORT_COLS, pend_sort_cols)
-    port_guest_mem.GuestMemSys.wr_u32(pali + ALI_OFF_SORT_COUNT, final_sort_count)
+    let _ = win32_rt_base.wr_u32_io(pali + ALI_OFF_STACK_COUNT, scount)
+    let _ = win32_rt_base.wr_u64_io(pali + ALI_OFF_SORT_COLS, pend_sort_cols)
+    let _ = win32_rt_base.wr_u32_io(pali + ALI_OFF_SORT_COUNT, final_sort_count)
     S_OK
 }

@@ -28,7 +28,8 @@ priv fn canonical_store_path(raw: str) -> str needs { WinStorageFHost } {
 }
 
 priv fn is_innate_property(mut state: WinStorageFState, key: PropertyKey) -> bool needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost
+    port_guest_mem.GuestMemSys, WinStorageFHost,
+    win32_rt_base.GuestIo
 } {
     let sc = priv_alloc_zero(mut state, 24u64)
     if sc == 0u64 { return false }
@@ -45,19 +46,20 @@ priv fn is_innate_property(mut state: WinStorageFState, key: PropertyKey) -> boo
         }
     }
     let hr = prop_call_hr(mut state, pd, 8u64, [PDTF_ISINNATE.to_u64(), sc + 20u64])
-    let flags = port_guest_mem.GuestMemSys.rd_u32(sc + 20u64)
+    let flags = (win32_rt_base.rd_u32_io(sc + 20u64) ?? 0u32)
     priv_free(mut state, sc)
     com_call_release(mut state, pd)
     hr >= 0i32 && (flags & PDTF_ISINNATE) != 0u32
 }
 
 priv fn copy_property_store(mut state: WinStorageFState, src: u64, dst: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost
+    port_guest_mem.GuestMemSys, WinStorageFHost,
+    win32_rt_base.GuestIo
 } {
     let sc = priv_alloc_zero(mut state, 48u64)
     if sc == 0u64 { return E_OUTOFMEMORY }
     let hr_c = prop_call_hr(mut state, src, 3u64, [sc])
-    let count = port_guest_mem.GuestMemSys.rd_u32(sc).to_u64()
+    let count = (win32_rt_base.rd_u32_io(sc) ?? 0u32).to_u64()
     if hr_c < 0i32 {
         priv_free(mut state, sc)
         return hr_c
@@ -91,14 +93,15 @@ priv fn copy_property_store(mut state: WinStorageFState, src: u64, dst: u64) -> 
 }
 
 priv fn dispatch_named_notimpl(state: WinStorageFState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost
+    port_guest_mem.GuestMemSys, WinStorageFHost,
+    win32_rt_base.GuestIo
 } {
     if slot == 3u64 && writable_guest_bytes(state, a.r8, PROPVARIANT_SIZE) {
         guest_zero(a.r8, PROPVARIANT_SIZE)
     } else if slot == 5u64 && writable_guest_bytes(state, a.rdx, 4u64) {
-        port_guest_mem.GuestMemSys.wr_u32(a.rdx, 0u32)
+        let _ = win32_rt_base.wr_u32_io(a.rdx, 0u32)
     } else if slot == 6u64 && writable_guest_ptr(state, a.r8) {
-        port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64)
+        let _ = win32_rt_base.wr_u64_io(a.r8, 0u64)
     }
     hr_rax(E_NOTIMPL)
 }
@@ -115,7 +118,7 @@ priv fn vol_add_ref(mut state: WinStorageFState, base: u64) -> u32 {
     r
 }
 
-priv fn vol_release(mut state: WinStorageFState, base: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn vol_release(mut state: WinStorageFState, base: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(o) = state.volatile_stores.remove(base) else { return 0u32 }
     if o.refs > 1u32 {
         o.refs -= 1u32
@@ -136,20 +139,21 @@ priv fn store_iid_offset(iid: port_bytes.Guid) -> Option<u64> {
 }
 
 priv fn vol_extract_u32_pair(pv_va: u64) -> Result<(u32, u32), i32> needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost
+    port_guest_mem.GuestMemSys, WinStorageFHost,
+    win32_rt_base.GuestIo
 } {
-    let vt = port_guest_mem.GuestMemSys.rd_u16(pv_va)
-    let count = port_guest_mem.GuestMemSys.rd_u32(pv_va + 8u64)
+    let vt = (win32_rt_base.rd_u16_io(pv_va) ?? 0u16)
+    let count = (win32_rt_base.rd_u32_io(pv_va + 8u64) ?? 0u32)
     if count != 2u32 { return .Err(E_INVALIDARG) }
-    let ptr = port_guest_mem.GuestMemSys.rd_u64(pv_va + 16u64)
+    let ptr = (win32_rt_base.rd_u64_io(pv_va + 16u64) ?? 0u64)
     if vt == (VT_VECTOR | VT_UI4) {
         if !readable_range(ptr, 8u64) { return .Err(E_INVALIDARG) }
-        return .Ok((port_guest_mem.GuestMemSys.rd_u32(ptr), port_guest_mem.GuestMemSys.rd_u32(ptr + 4u64)))
+        return .Ok(((win32_rt_base.rd_u32_io(ptr) ?? 0u32), (win32_rt_base.rd_u32_io(ptr + 4u64) ?? 0u32)))
     }
     if vt == (VT_VECTOR | VT_UI8) {
         if !readable_range(ptr, 16u64) { return .Err(E_INVALIDARG) }
-        let a = port_guest_mem.GuestMemSys.rd_u64(ptr)
-        let b = port_guest_mem.GuestMemSys.rd_u64(ptr + 8u64)
+        let a = (win32_rt_base.rd_u64_io(ptr) ?? 0u64)
+        let b = (win32_rt_base.rd_u64_io(ptr + 8u64) ?? 0u64)
         if a > std.u32.MAX.to_u64() || b > std.u32.MAX.to_u64() { return .Err(E_INVALIDARG) }
         return .Ok((a.to_u32(), b.to_u32()))
     }
@@ -157,7 +161,8 @@ priv fn vol_extract_u32_pair(pv_va: u64) -> Result<(u32, u32), i32> needs {
 }
 
 priv fn vol_get_value(mut state: WinStorageFState, base: u64, pkey_va: u64, pv_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost
+    port_guest_mem.GuestMemSys, WinStorageFHost,
+    win32_rt_base.GuestIo
 } {
     if !writable_guest_bytes(state, pv_va, PROPVARIANT_SIZE) { return E_POINTER }
     guest_zero(pv_va, PROPVARIANT_SIZE)
@@ -173,11 +178,11 @@ priv fn vol_get_value(mut state: WinStorageFState, base: u64, pkey_va: u64, pv_v
                 if entry.has_progress {
                     let buf = task_alloc(mut state, 16u64)
                     if buf == 0u64 { return E_OUTOFMEMORY }
-                    port_guest_mem.GuestMemSys.wr_u64(buf, entry.completed.to_u64())
-                    port_guest_mem.GuestMemSys.wr_u64(buf + 8u64, entry.total.to_u64())
-                    port_guest_mem.GuestMemSys.wr_u16(pv_va, VT_VECTOR | VT_UI8)
-                    port_guest_mem.GuestMemSys.wr_u32(pv_va + 8u64, 2u32)
-                    port_guest_mem.GuestMemSys.wr_u64(pv_va + 16u64, buf)
+                    let _ = win32_rt_base.wr_u64_io(buf, entry.completed.to_u64())
+                    let _ = win32_rt_base.wr_u64_io(buf + 8u64, entry.total.to_u64())
+                    let _ = win32_rt_base.wr_u16_io(pv_va, VT_VECTOR | VT_UI8)
+                    let _ = win32_rt_base.wr_u32_io(pv_va + 8u64, 2u32)
+                    let _ = win32_rt_base.wr_u64_io(pv_va + 16u64, buf)
                 }
             }
         }
@@ -189,8 +194,8 @@ priv fn vol_get_value(mut state: WinStorageFState, base: u64, pkey_va: u64, pv_v
                 .Some(entry) => if entry.has_status { entry.ui_status } else { 0u32 }
                 .None => 0u32
             }
-            port_guest_mem.GuestMemSys.wr_u16(pv_va, VT_UI4)
-            port_guest_mem.GuestMemSys.wr_u32(pv_va + 8u64, st)
+            let _ = win32_rt_base.wr_u16_io(pv_va, VT_UI4)
+            let _ = win32_rt_base.wr_u32_io(pv_va + 8u64, st)
         }
         return S_OK
     }
@@ -198,7 +203,8 @@ priv fn vol_get_value(mut state: WinStorageFState, base: u64, pkey_va: u64, pv_v
 }
 
 priv fn vol_set_value(mut state: WinStorageFState, base: u64, pkey_va: u64, pv_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost
+    port_guest_mem.GuestMemSys, WinStorageFHost,
+    win32_rt_base.GuestIo
 } {
     if !state.volatile_stores.contains(base) { return E_INVALIDARG }
     let .Some(key) = read_guest_pkey(pkey_va) else { return E_POINTER }
@@ -277,7 +283,7 @@ priv fn dispatch_vol_vtable(
     iface_off: u64,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WinStorageFHost, win32_rt_base.GuestIo } {
     if slot == 0u64 {
         if init_out_ptr(state, a.r8) is .Err(hr) { return hr_rax(hr) }
         let .Some(base) = info_base_from(a.rcx, iface_off) else { return hr_rax(E_INVALIDARG) }
@@ -285,7 +291,7 @@ priv fn dispatch_vol_vtable(
         let .Some(iid) = read_guest_guid(a.rdx) else { return hr_rax(E_POINTER) }
         let .Some(off) = store_iid_offset(iid) else { return hr_rax(E_NOINTERFACE) }
         let _ = vol_add_ref(mut state, base)
-        port_guest_mem.GuestMemSys.wr_u64(a.r8, base + off)
+        let _ = win32_rt_base.wr_u64_io(a.r8, base + off)
         return hr_rax(S_OK)
     }
     if slot == 1u64 {
@@ -302,7 +308,7 @@ priv fn dispatch_vol_vtable(
             3u64 => {
                 if !state.volatile_stores.contains(base) { return hr_rax(E_INVALIDARG) }
                 if !writable_guest_bytes(state, a.rdx, 4u64) { return hr_rax(E_POINTER) }
-                port_guest_mem.GuestMemSys.wr_u32(a.rdx, 0u32)
+                let _ = win32_rt_base.wr_u32_io(a.rdx, 0u32)
                 return hr_rax(S_OK)
             }
             4u64 => {
@@ -339,7 +345,8 @@ priv fn dispatch_vol_vtable(
 }
 
 priv fn create_volatile_property_store(mut state: WinStorageFState, riid: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost
+    port_guest_mem.GuestMemSys, WinStorageFHost,
+    win32_rt_base.GuestIo
 } {
     if init_out_ptr(state, ppv) is .Err(hr) { return hr }
     let .Some(iid) = read_guest_guid(riid) else { return E_POINTER }
@@ -354,7 +361,7 @@ priv fn create_volatile_property_store(mut state: WinStorageFState, riid: u64, p
         staged_completed: 0u32, staged_total: 0u32, progress_dirty: false
         staged_status: 0u32, status_dirty: false
     })
-    port_guest_mem.GuestMemSys.wr_u64(ppv, base + off)
+    let _ = win32_rt_base.wr_u64_io(ppv, base + off)
     S_OK
 }
 
@@ -374,7 +381,8 @@ priv fn ext_pin(mut state: WinStorageFState, base: u64) -> bool {
 }
 
 priv fn ext_unpin(mut state: WinStorageFState, base: u64) needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost
+    port_guest_mem.GuestMemSys, WinStorageFHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(o) = state.extrinsic_stores.remove(base) else { return }
     if o.pinned > 0u32 { o.pinned -= 1u32 }
@@ -400,7 +408,8 @@ priv fn ext_add_ref(mut state: WinStorageFState, base: u64) -> u32 {
 }
 
 priv fn ext_release(mut state: WinStorageFState, base: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost
+    port_guest_mem.GuestMemSys, WinStorageFHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(o) = state.extrinsic_stores.remove(base) else { return 0u32 }
     if o.retired {
@@ -426,7 +435,8 @@ priv fn ext_release(mut state: WinStorageFState, base: u64) -> u32 needs {
 }
 
 priv fn ext_retain_pair(mut state: WinStorageFState, base: u64) -> (u64, u64) needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost
+    port_guest_mem.GuestMemSys, WinStorageFHost,
+    win32_rt_base.GuestIo
 } {
     let (p, i) = match state.extrinsic_stores.get_view(base) {
         .Some(o) => (o.primary_va, o.innate_va)
@@ -445,7 +455,8 @@ priv fn ext_create_mem_store() -> Result<u64, i32> needs { WinStorageFHost } {
 }
 
 priv fn ext_ensure_stores(mut state: WinStorageFState, base: u64) -> Result<(u64, u64), i32> needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost
+    port_guest_mem.GuestMemSys, WinStorageFHost,
+    win32_rt_base.GuestIo
 } {
     let (cur_p, cur_i) = ext_retain_pair(mut state, base)
     if cur_p != 0u64 && cur_i != 0u64 { return .Ok((cur_p, cur_i)) }
@@ -487,14 +498,15 @@ priv fn ext_ensure_stores(mut state: WinStorageFState, base: u64) -> Result<(u64
 }
 
 priv fn ext_get_count(mut state: WinStorageFState, base: u64, count_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost
+    port_guest_mem.GuestMemSys, WinStorageFHost,
+    win32_rt_base.GuestIo
 } {
     if !ext_pin(mut state, base) { return E_INVALIDARG }
     if !writable_guest_bytes(state, count_va, 4u64) {
         ext_unpin(mut state, base)
         return E_POINTER
     }
-    port_guest_mem.GuestMemSys.wr_u32(count_va, 0u32)
+    let _ = win32_rt_base.wr_u32_io(count_va, 0u32)
     let (p, i) = ext_retain_pair(mut state, base)
     let sc = priv_alloc_zero(mut state, 4u64)
     if sc == 0u64 {
@@ -508,11 +520,11 @@ priv fn ext_get_count(mut state: WinStorageFState, base: u64, count_va: u64) -> 
     let hr = S_OK
     if p != 0u64 {
         hr = prop_call_hr(mut state, p, 3u64, [sc])
-        c1 = port_guest_mem.GuestMemSys.rd_u32(sc)
+        c1 = (win32_rt_base.rd_u32_io(sc) ?? 0u32)
     }
     if hr >= 0i32 && i != 0u64 {
         hr = prop_call_hr(mut state, i, 3u64, [sc])
-        c2 = port_guest_mem.GuestMemSys.rd_u32(sc)
+        c2 = (win32_rt_base.rd_u32_io(sc) ?? 0u32)
     }
     priv_free(mut state, sc)
     if p != 0u64 { com_call_release(mut state, p) }
@@ -520,12 +532,13 @@ priv fn ext_get_count(mut state: WinStorageFState, base: u64, count_va: u64) -> 
     ext_unpin(mut state, base)
     if hr < 0i32 { return hr }
     let .Some(total) = checked_add32(c1, c2) else { return E_FAIL }
-    port_guest_mem.GuestMemSys.wr_u32(count_va, total)
+    let _ = win32_rt_base.wr_u32_io(count_va, total)
     S_OK
 }
 
 priv fn ext_get_at(mut state: WinStorageFState, base: u64, idx: u32, pkey_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost
+    port_guest_mem.GuestMemSys, WinStorageFHost,
+    win32_rt_base.GuestIo
 } {
     if !ext_pin(mut state, base) { return E_INVALIDARG }
     if !writable_guest_bytes(state, pkey_va, PROPERTYKEY_SIZE) {
@@ -543,7 +556,7 @@ priv fn ext_get_at(mut state: WinStorageFState, base: u64, idx: u32, pkey_va: u6
         let done = false
         if p != 0u64 {
             let hc = prop_call_hr(mut state, p, 3u64, [sc])
-            c1 = port_guest_mem.GuestMemSys.rd_u32(sc)
+            c1 = (win32_rt_base.rd_u32_io(sc) ?? 0u32)
             if hc < 0i32 {
                 hr = hc
                 done = true
@@ -555,7 +568,7 @@ priv fn ext_get_at(mut state: WinStorageFState, base: u64, idx: u32, pkey_va: u6
         }
         if !done && i != 0u64 {
             let hc = prop_call_hr(mut state, i, 3u64, [sc])
-            let c2 = port_guest_mem.GuestMemSys.rd_u32(sc)
+            let c2 = (win32_rt_base.rd_u32_io(sc) ?? 0u32)
             if hc < 0i32 {
                 hr = hc
             } else if (idx - c1) < c2 {
@@ -572,7 +585,8 @@ priv fn ext_get_at(mut state: WinStorageFState, base: u64, idx: u32, pkey_va: u6
 }
 
 priv fn ext_get_value(mut state: WinStorageFState, base: u64, pkey_va: u64, pv_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost
+    port_guest_mem.GuestMemSys, WinStorageFHost,
+    win32_rt_base.GuestIo
 } {
     if !writable_guest_bytes(state, pv_va, PROPVARIANT_SIZE) { return E_POINTER }
     guest_zero(pv_va, PROPVARIANT_SIZE)
@@ -611,7 +625,8 @@ priv fn ext_get_value(mut state: WinStorageFState, base: u64, pkey_va: u64, pv_v
 }
 
 priv fn ext_set_value(mut state: WinStorageFState, base: u64, pkey_va: u64, pv_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost
+    port_guest_mem.GuestMemSys, WinStorageFHost,
+    win32_rt_base.GuestIo
 } {
     if !ext_pin(mut state, base) { return E_INVALIDARG }
     let .Some(key) = read_guest_pkey(pkey_va) else {
@@ -659,7 +674,8 @@ priv fn ext_set_value(mut state: WinStorageFState, base: u64, pkey_va: u64, pv_v
 }
 
 priv fn ext_commit(mut state: WinStorageFState, base: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost
+    port_guest_mem.GuestMemSys, WinStorageFHost,
+    win32_rt_base.GuestIo
 } {
     if !ext_pin(mut state, base) { return E_INVALIDARG }
     let (grf_mode, has_path, canon) = match state.extrinsic_stores.get_view(base) {
@@ -725,7 +741,8 @@ priv fn ext_commit(mut state: WinStorageFState, base: u64) -> i32 needs {
 }
 
 priv fn ext_init_file(mut state: WinStorageFState, base: u64, psz_path: u64, grf_mode: u32) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost
+    port_guest_mem.GuestMemSys, WinStorageFHost,
+    win32_rt_base.GuestIo
 } {
     if psz_path == 0u64 || !ext_pin(mut state, base) { return E_INVALIDARG }
     let .Ok(u) = read_terminated_wide_units(psz_path, MAX_WIDE_INPUT, E_INVALIDARG) else {
@@ -810,7 +827,7 @@ priv fn dispatch_ext_vtable(
     iface_off: u64,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WinStorageFHost, win32_rt_base.GuestIo } {
     if slot == 0u64 {
         if init_out_ptr(state, a.r8) is .Err(hr) { return hr_rax(hr) }
         let .Some(base) = info_base_from(a.rcx, iface_off) else { return hr_rax(E_INVALIDARG) }
@@ -819,7 +836,7 @@ priv fn dispatch_ext_vtable(
         let .Some(iid) = read_guest_guid(a.rdx) else { return hr_rax(E_POINTER) }
         let .Some(off) = store_iid_offset(iid) else { return hr_rax(E_NOINTERFACE) }
         let _ = ext_add_ref(mut state, base)
-        port_guest_mem.GuestMemSys.wr_u64(a.r8, base + off)
+        let _ = win32_rt_base.wr_u64_io(a.r8, base + off)
         return hr_rax(S_OK)
     }
     if slot == 1u64 {
@@ -849,7 +866,8 @@ priv fn dispatch_ext_vtable(
 }
 
 priv fn create_extrinsic_property_store(mut state: WinStorageFState, riid: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost
+    port_guest_mem.GuestMemSys, WinStorageFHost,
+    win32_rt_base.GuestIo
 } {
     if init_out_ptr(state, ppv) is .Err(hr) { return hr }
     let .Some(iid) = read_guest_guid(riid) else { return E_POINTER }
@@ -864,6 +882,6 @@ priv fn create_extrinsic_property_store(mut state: WinStorageFState, riid: u64, 
         has_path: false, canonical_path: "", grf_mode: 0u32, initialized: false
         primary_va: 0u64, innate_va: 0u64
     })
-    port_guest_mem.GuestMemSys.wr_u64(ppv, base + off)
+    let _ = win32_rt_base.wr_u64_io(ppv, base + off)
     S_OK
 }

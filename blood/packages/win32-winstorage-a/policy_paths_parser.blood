@@ -39,7 +39,7 @@ priv const DONT_UNEXPAND: u32 = 0x2000u32
 pub fn storage_item_helpers_is_supported_removable_path(
     path_va: u64,
     supported_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     if supported_va == 0u64 || !writable(supported_va, 4u64) { return E_POINTER }
     let units = match checked_wide_units(path_va, MAX_WIDE_INPUT) {
         .Ok(u) => move u
@@ -74,7 +74,7 @@ priv fn first_component_is_wpsystem(full: str) -> bool {
     ascii_eq_ci(full[3u64..end].clone(), "WPSystem")
 }
 
-pub fn cfs_folder_is_common_item(pidl_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+pub fn cfs_folder_is_common_item(pidl_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     if pidl_va == 0u64 || !readable(pidl_va, 2u64) { return WIN32_FALSE }
     let .Some(cb) = guest_rd_u16(pidl_va) else { return WIN32_FALSE }
     if cb < 3u16 || !readable(pidl_va, 3u64) { return WIN32_FALSE }
@@ -82,7 +82,7 @@ pub fn cfs_folder_is_common_item(pidl_va: u64) -> i32 needs { port_guest_mem.Gue
     if (flags & SHID_FS_COMMON_MASK) == SHID_FS_COMMON_VALUE { WIN32_TRUE } else { WIN32_FALSE }
 }
 
-pub fn never_provided_by_junction(riid_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+pub fn never_provided_by_junction(riid_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     if riid_va == 0u64 || !readable(riid_va, GUID_SIZE) { return WIN32_FALSE }
     let .Some(target) = read_guid(riid_va) else { return WIN32_FALSE }
     for i in 0u64..13u64 {
@@ -124,7 +124,7 @@ pub fn create_auto_list_parser(
     mut st: WinstorageAState,
     iid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !writable_guest(st, out_va, 8u64) { return E_POINTER }
     let .Some(requested) = read_guest_guid(iid_va) else {
         write_null_out(out_va)
@@ -156,7 +156,7 @@ pub fn sh_get_folder_path_ex(
     h_token: u64,
     psz_path_va: u64,
     cch_path: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     if psz_path_va == 0u64 || cch_path == 0u32 { return E_INVALIDARG }
     let .Some(rfid) = read_guest_guid(rfid_va) else { return E_POINTER }
     let units = match WinstorageAHost.shell_get_known_folder_path(rfid, dw_flags, h_token) {
@@ -179,7 +179,7 @@ priv fn path_char_is_replaced(c: u16) -> bool {
         || b == '*' || b == '?' || b == '\\' || b == ':'
 }
 
-pub fn path_cleanup_spec(dir_va: u64, spec_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+pub fn path_cleanup_spec(dir_va: u64, spec_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     if spec_va == 0u64 { return 0i32 }
     let prefix: u64 = if dir_va == 0u64 {
         0u64
@@ -263,7 +263,7 @@ pub fn path_make_unique_name(
     short_va: u64,
     long_va: u64,
     dir_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     let name_va = if long_va == 0u64 { short_va } else { long_va }
     if dst_va == 0u64 || cap == 0u32 || name_va == 0u64 || !readable(name_va, 2u64) {
         return WIN32_FALSE
@@ -308,7 +308,7 @@ pub fn path_make_unique_name(
     }
 }
 
-pub fn sh_create_default_extract_icon(mut st: WinstorageAState, iid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+pub fn sh_create_default_extract_icon(mut st: WinstorageAState, iid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     match WinstorageAHost.shell_create_default_extract_icon(iid_va, out_va) {
         .Handled(hr) => hr
         .Unavailable => create_local_default_extract_icon(mut st, iid_va, out_va)
@@ -346,7 +346,7 @@ pub fn il_load_from_stream_ex(
     st: WinstorageAState,
     stream_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !writable_guest(st, out_va, 8u64) { return E_INVALIDARG }
     write_null_out(out_va)
     if !readable_iface(stream_va, 4u64) { return E_INVALIDARG }
@@ -367,7 +367,7 @@ pub fn sh_bind_to_folder_id_list_parent_ex(
     iid_va: u64,
     out_va: u64,
     last_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !writable_guest(st, out_va, 8u64) { return E_INVALIDARG }
     if last_va != 0u64 {
         if !writable_guest(st, last_va, 8u64) || abs_diff64(last_va, out_va) < 8u64 {
@@ -392,7 +392,7 @@ pub fn sh_set_folder_path(
     flags: u32,
     input_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     let id_u = id.cast_unsigned()
     let allowed = 0xFFu32 | DONT_UNEXPAND
     if flags != 0u32 || (id_u & (allowed ^ 0xFFFF_FFFFu32)) != 0u32 || input_va == 0u64 {
@@ -413,7 +413,7 @@ pub fn sh_set_known_folder_path(
     flags: u32,
     token: u64,
     input_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     if (flags & (DONT_UNEXPAND ^ 0xFFFF_FFFFu32)) != 0u32 || input_va == 0u64 {
         return E_INVALIDARG
     }

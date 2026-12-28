@@ -97,7 +97,7 @@ priv struct WatchedWide {
 priv fn read_wide_watched_inner(
     ptr: u64,
     with_nul: bool,
-) -> Result<Option<WatchedWide>, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> Result<Option<WatchedWide>, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return .Ok(.None) }
     let heap_limit: Option<u64> = match WinstorageDHost.heap_alloc_size(ptr) {
         .Some(n) => .Some(n / 2u64)
@@ -137,14 +137,14 @@ priv fn assoc_guarded_qi(
     obj_watch: MethodWatch,
     iid: Guid,
     out_slots: [u64],
-) -> Result<Option<MethodWatch>, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> Result<Option<MethodWatch>, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     let qi = method_watch_target(state, obj_watch, 0u64)?
     let stage = view_alloc_zero(mut state, 24u64)
     if stage == 0u64 { return .Err(E_OUTOFMEMORY) }
     guest_write_guid_raw(stage, iid)
     let args: [u64; 3] = [obj_watch.ptr, stage, stage + 16u64]
     let ret_opt = invoke_fn(mut state, qi, args)
-    let iface = port_guest_mem.GuestMemSys.rd_u64(stage + 16u64)
+    let iface = (win32_rt_base.rd_u64_io(stage + 16u64) ?? 0u64)
     view_free(mut state, stage)
     let .Some(ret) = ret_opt else { return .Err(E_FAIL) }
     let hr = (ret & 0xFFFF_FFFFu64).to_u32().cast_signed()
@@ -173,12 +173,13 @@ priv enum StorageTarget {
 }
 
 priv fn query_token_u32(mut state: WinstorageDState, token: u64, cls: u32) -> Result<u32, i32> needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     let buf = priv_alloc_zero(mut state, 4u64)
     if buf == 0u64 { return .Err(E_OUTOFMEMORY) }
     let res = WinstorageDHost.get_token_information(token, cls, buf, 4u32)
-    let val = port_guest_mem.GuestMemSys.rd_u32(buf)
+    let val = (win32_rt_base.rd_u32_io(buf) ?? 0u32)
     priv_free(mut state, buf)
     if !res.ok {
         return .Err(if res.win32_err != 0u32 { win32_hr(res.win32_err) } else { E_FAIL })
@@ -197,7 +198,7 @@ priv fn query_token_sid_and_attrs(
     token: u64,
     cls: u32,
     min_bytes: u64,
-) -> Result<SidAndAttrs, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> Result<SidAndAttrs, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     let probe = WinstorageDHost.get_token_information(token, cls, 0u64, 0u32)
     let needed = probe.returned_len.to_u64()
     if probe.ok || probe.win32_err != ERROR_INSUFFICIENT_BUFFER
@@ -215,15 +216,15 @@ priv fn query_token_sid_and_attrs(
         if !res.ok && res.win32_err != 0u32 { return .Err(win32_hr(res.win32_err)) }
         return .Err(E_FAIL)
     }
-    let sid_addr = port_guest_mem.GuestMemSys.rd_u64(buf_va)
-    let attrs = port_guest_mem.GuestMemSys.rd_u32(buf_va + 8u64)
+    let sid_addr = (win32_rt_base.rd_u64_io(buf_va) ?? 0u64)
+    let attrs = (win32_rt_base.rd_u32_io(buf_va + 8u64) ?? 0u32)
     let end = sat_add64(buf_va, ret_len)
     if sid_addr == 0u64 || sid_addr < buf_va || sat_add64(sid_addr, 12u64) > end {
         priv_free(mut state, buf_va)
         return .Err(E_FAIL)
     }
-    let rev = port_guest_mem.GuestMemSys.rd_u8(sid_addr)
-    let sub_count = port_guest_mem.GuestMemSys.rd_u8(sid_addr + 1u64).to_u64()
+    let rev = (win32_rt_base.rd_u8_io(sid_addr) ?? 0u8)
+    let sub_count = (win32_rt_base.rd_u8_io(sid_addr + 1u64) ?? 0u8).to_u64()
     if rev != 1u8 || sub_count == 0u64 || sub_count > 15u64 {
         priv_free(mut state, buf_va)
         return .Err(E_ACCESSDENIED)
@@ -239,7 +240,8 @@ priv fn query_token_sid_and_attrs(
 }
 
 priv fn token_integrity_bucket(mut state: WinstorageDState, token: u64) -> Result<u32, i32> needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     let sa = query_token_sid_and_attrs(mut state, token, TOKEN_INTEGRITY_LEVEL_CLASS, 28u64)?
     if (sa.attrs & SE_GROUP_INTEGRITY) == 0u32
@@ -268,7 +270,8 @@ priv fn token_integrity_bucket(mut state: WinstorageDState, token: u64) -> Resul
 }
 
 priv fn inspect_token_identity(mut state: WinstorageDState, token: u64) -> Result<TokenIdentity, i32> needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     let bucket = token_integrity_bucket(mut state, token)?
     let app_c = query_token_u32(mut state, token, TOKEN_IS_APP_CONTAINER_CLASS)? != 0u32
@@ -299,7 +302,8 @@ priv fn open_caller_effective_token() -> Result<u64, i32> needs { WinstorageDHos
 }
 
 priv fn dupe_as_impersonation_token(mut state: WinstorageDState, h_token: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     if h_token == 0u64 { return .Err(win32_hr(ERROR_INVALID_HANDLE)) }
     let tok_type = query_token_u32(mut state, h_token, TOKEN_TYPE_CLASS)?
@@ -323,7 +327,7 @@ priv fn dupe_as_impersonation_token(mut state: WinstorageDState, h_token: u64) -
 priv fn capture_full_trust_token_context(
     mut state: WinstorageDState,
     h_token: u64,
-) -> Result<StorageTarget, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> Result<StorageTarget, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     let caller_tok = open_caller_effective_token()?
     let caller_dup_res = dupe_as_impersonation_token(mut state, caller_tok)
     WinstorageDHost.close_handle(caller_tok)
@@ -374,7 +378,7 @@ priv fn should_invoke_smart_screen(
     site_watch: Option<MethodWatch>,
     pae: u64,
     pae_watch: Option<MethodWatch>,
-) -> Result<bool, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> Result<bool, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     if site_watch is .Some(sw) {
         let s23: [u64; 2] = [2u64, 3u64]
         if assoc_guarded_qi(mut state, sw, IID_ISERVICE_PROVIDER, s23)? is .Some(provider) {
@@ -387,7 +391,7 @@ priv fn should_invoke_smart_screen(
             guest_write_guid_raw(stage + 16u64, IID_IUNKNOWN)
             let a: [u64; 3] = [stage, stage + 16u64, stage + 32u64]
             let hr_res = invoke_watch_hr(mut state, provider, 3u64, a)
-            let svc = port_guest_mem.GuestMemSys.rd_u64(stage + 32u64)
+            let svc = (win32_rt_base.rd_u64_io(stage + 32u64) ?? 0u64)
             view_free(mut state, stage)
             safe_release_watched(mut state, provider)
             let hr = hr_res?
@@ -422,7 +426,7 @@ priv fn assoc_get_parent_window(
     mut state: WinstorageDState,
     punk_site: u64,
     site_watch: Option<MethodWatch>,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     if punk_site == 0u64 { return .Ok(0u64) }
     let .Some(root_w) = site_watch else { return .Err(E_POINTER) }
     let stage = view_alloc_zero(mut state, 32u64)
@@ -455,10 +459,10 @@ priv fn assoc_get_parent_window(
                 }
             }
             if win_opt is .Some(win_iface) {
-                port_guest_mem.GuestMemSys.wr_u64(stage, 0u64)
+                let _ = win32_rt_base.wr_u64_io(stage, 0u64)
                 let a: [u64; 1] = [stage]
                 let hr_res = invoke_watch_hr(mut state, win_iface, 3u64, a)
-                let hwnd = port_guest_mem.GuestMemSys.rd_u64(stage)
+                let hwnd = (win32_rt_base.rd_u64_io(stage) ?? 0u64)
                 safe_release_watched(mut state, win_iface)
                 let hr = match hr_res {
                     .Ok(v) => v
@@ -491,10 +495,10 @@ priv fn assoc_get_parent_window(
         }
         let .Some(ows) = ows_opt else { break }
         guest_write_guid_raw(stage + 8u64, IID_IUNKNOWN)
-        port_guest_mem.GuestMemSys.wr_u64(stage + 24u64, 0u64)
+        let _ = win32_rt_base.wr_u64_io(stage + 24u64, 0u64)
         let ag: [u64; 2] = [stage + 8u64, stage + 24u64]
         let hr_res = invoke_watch_hr(mut state, ows, 4u64, ag)
-        let next = port_guest_mem.GuestMemSys.rd_u64(stage + 24u64)
+        let next = (win32_rt_base.rd_u64_io(stage + 24u64) ?? 0u64)
         safe_release_watched(mut state, ows)
         let hr = match hr_res {
             .Ok(v) => v
@@ -528,7 +532,7 @@ priv fn deliver_origin_claim(
     site_watch: Option<MethodWatch>,
     dw_flags: u32,
     path_z: [u16],
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     if punk_site == 0u64 { return .Ok(()) }
     let .Some(sw) = site_watch else { return .Err(E_POINTER) }
     let s210: [u64; 2] = [2u64, 10u64]
@@ -548,7 +552,7 @@ priv fn deliver_origin_claim(
         safe_release_watched(mut state, p_attr)
         return .Err(E_OUTOFMEMORY)
     }
-    port_guest_mem.GuestMemSys.wr_u32(claim_va, claim_flags)
+    let _ = win32_rt_base.wr_u32_io(claim_va, claim_flags)
     let raw_len = if !path_z.is_empty() && path_z[path_z.len() - 1u64] == 0u16 {
         path_z.len() - 1u64
     } else {
@@ -556,7 +560,7 @@ priv fn deliver_origin_claim(
     }
     let copy_len = if raw_len < ORIGIN_CLAIM_PATH_CHARS - 1u64 { raw_len } else { ORIGIN_CLAIM_PATH_CHARS - 1u64 }
     for i in 0u64..copy_len {
-        port_guest_mem.GuestMemSys.wr_u16(claim_va + 4u64 + i * 2u64, path_z[i])
+        let _ = win32_rt_base.wr_u16_io(claim_va + 4u64 + i * 2u64, path_z[i])
     }
     let au: [u64; 3] = [PROC_THREAD_ATTR_SAFE_OPEN_ORIGIN_CLAIM, claim_va, ORIGIN_CLAIM_BYTES]
     let _ = invoke_watch_hr(mut state, p_attr, 10u64, au)
@@ -587,7 +591,7 @@ priv fn zone_check_file(
     has_source: bool,
     source_z: [u16],
     in_flags: u32,
-) -> Result<(u32, i32), i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> Result<(u32, i32), i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     let dw_flags = in_flags
     let policy = invoke_zone_check(path_z)?
     if policy == URLPOLICY_QUERY {
@@ -631,7 +635,7 @@ priv fn check_smart_screen_inner(
     punk_site: u64,
     pae: u64,
     f_force_prompt: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     let alt_file = match read_wide_watched_inner(psz_alt_file, true) { .Ok(v) => v, .Err(hr) => return hr }
     let source = match read_wide_watched_inner(psz_source, true) { .Ok(v) => v, .Err(hr) => return hr }
     let s0: [u64; 1] = [0u64]
@@ -671,7 +675,7 @@ priv fn check_smart_screen_inner(
     }
     let aa: [u64; 3] = [psi, SFGAO_FILE_OR_SYMLINK_MASK.to_u64(), stage]
     let attrs_ret = invoke_fn(mut state, get_attrs, aa)
-    let attrs = port_guest_mem.GuestMemSys.rd_u32(stage)
+    let attrs = (win32_rt_base.rd_u32_io(stage) ?? 0u32)
     let attrs_hr: i32 = match attrs_ret {
         .Some(r) => (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
         .None => E_FAIL
@@ -690,10 +694,10 @@ priv fn check_smart_screen_inner(
             return hr
         }
     }
-    port_guest_mem.GuestMemSys.wr_u64(stage + 8u64, 0u64)
+    let _ = win32_rt_base.wr_u64_io(stage + 8u64, 0u64)
     let an: [u64; 3] = [psi, SIGDN_FILESYSPATH, stage + 8u64]
     let name_ret = invoke_fn(mut state, get_name, an)
-    let raw_file = port_guest_mem.GuestMemSys.rd_u64(stage + 8u64)
+    let raw_file = (win32_rt_base.rd_u64_io(stage + 8u64) ?? 0u64)
     view_free(mut state, stage)
     let name_hr: i32 = match name_ret {
         .Some(r) => (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
@@ -760,7 +764,7 @@ priv fn check_smart_screen_with_alt_file(
     punk_site: u64,
     pae: u64,
     f_force_prompt: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     if state.assoc_depth >= ASSOC_MAX_REENTRANCY_DEPTH { return E_UNEXPECTED }
     state.assoc_depth += 1u32
     let hr = check_smart_screen_inner(mut state, psi, psz_alt_file, psz_source, punk_site, pae, f_force_prompt)
@@ -981,12 +985,12 @@ priv fn publish_two_bools(
     pf_out2: u64,
     val1: i32,
     val2: i32,
-) -> bool needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     if !output_span_live(s1) || !output_span_live(s2) { return false }
     if pf_contained != pf_out2 {
-        port_guest_mem.GuestMemSys.wr_u32(pf_out2, val2.cast_unsigned())
+        let _ = win32_rt_base.wr_u32_io(pf_out2, val2.cast_unsigned())
     }
-    port_guest_mem.GuestMemSys.wr_u32(pf_contained, val1.cast_unsigned())
+    let _ = win32_rt_base.wr_u32_io(pf_contained, val1.cast_unsigned())
     true
 }
 
@@ -996,7 +1000,7 @@ priv fn path_contained_inner(
     h_token: u64,
     pf_contained: u64,
     pf_out2: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     let .Some(s1) = output_span_capture(pf_contained, 4u64) else { return E_POINTER }
     let .Some(s2) = output_span_capture(pf_out2, 4u64) else { return E_POINTER }
     if !publish_two_bools(s1, s2, pf_contained, pf_out2, FALSE_BOOL, FALSE_BOOL) {
@@ -1085,7 +1089,7 @@ priv fn path_contained_by_manifested_known_folder(
     h_token: u64,
     pf_contained: u64,
     pf_out2: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     if state.assoc_depth >= ASSOC_MAX_REENTRANCY_DEPTH { return E_UNEXPECTED }
     state.assoc_depth += 1u32
     let hr = path_contained_inner(mut state, psz_nt_path, h_token, pf_contained, pf_out2)
@@ -1102,9 +1106,9 @@ priv fn query_storage_access_for_token(
     h_token: u64,
     psz_path: u64,
     pf_has_access: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     let .Some(out_span) = output_span_capture(pf_has_access, 4u64) else { return E_POINTER }
-    port_guest_mem.GuestMemSys.wr_u32(pf_has_access, FALSE_BOOL.cast_unsigned())
+    let _ = win32_rt_base.wr_u32_io(pf_has_access, FALSE_BOOL.cast_unsigned())
 
     let path_watched = match read_wide_watched_inner(psz_path, false) {
         .Ok(v) => v
@@ -1127,7 +1131,7 @@ priv fn query_storage_access_for_token(
         if !input_watch_live(pw.watch) { return E_POINTER }
     }
     if !output_span_live(out_span) { return E_POINTER }
-    port_guest_mem.GuestMemSys.wr_u32(
+    let _ = win32_rt_base.wr_u32_io(
         pf_has_access,
         if has_access { TRUE_BOOL.cast_unsigned() } else { FALSE_BOOL.cast_unsigned() },
     )

@@ -46,7 +46,8 @@ priv const SFGAO_STREAM: u32 = 0x0040_0000u32
 priv const SLTIF_ITEM_CREATED: u32 = 0x0000_0002u32
 
 priv fn lookup_provider_known_folders_notify(provider_name: u64) -> Result<(), i32> needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost
+    port_guest_mem.GuestMemSys, WinStorageCHost,
+    win32_rt_base.GuestIo
 } {
     let units = match read_wide_units_checked(provider_name, NOTIFY_MAX_PROVIDER_CCH) {
         .Ok(u) => move u
@@ -73,7 +74,7 @@ pub fn register_change_notifications(
     mut state: WinStorageCState,
     provider_name: u64,
     callback: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost, win32_rt_base.GuestIo } {
     if callback == 0u64 { return E_INVALIDARG }
     let .Some(pinned_mod) = WinStorageCHost.retain_callback(callback) else {
         return E_INVALIDARG
@@ -142,7 +143,7 @@ pub fn register_change_notifications(
 pub fn unregister_change_notifications(
     mut state: WinStorageCState,
     provider_name: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost, win32_rt_base.GuestIo } {
     if lookup_provider_known_folders_notify(provider_name) is .Err(hr) {
         return hr
     }
@@ -159,7 +160,7 @@ pub fn unregister_change_notifications(
 pub fn deliver_known_folders_notification(
     mut state: WinStorageCState,
     watcher_id: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, WinStorageCHost, win32_rt_base.GuestIo } {
     if state.destroyed { return false }
     let sid_copy: Vec<u8> = []
     let cb_va: u64 = 0u64
@@ -192,7 +193,8 @@ pub fn deliver_known_folders_notification(
 // ---------------------------------------------------------------------------
 
 priv fn notify_retain(mut state: WinStorageCState, raw: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost
+    port_guest_mem.GuestMemSys, WinStorageCHost,
+    win32_rt_base.GuestIo
 } {
     let addref = match validate_com_method(raw, 1u64) {
         .Ok(v) => v
@@ -204,7 +206,8 @@ priv fn notify_retain(mut state: WinStorageCState, raw: u64) -> Result<u64, i32>
 }
 
 priv fn notify_adopt(raw: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost
+    port_guest_mem.GuestMemSys, WinStorageCHost,
+    win32_rt_base.GuestIo
 } {
     if raw == 0u64 { return .Err(E_FAIL) }
     if validate_com_method(raw, 2u64) is .Err(hr) { return .Err(hr) }
@@ -212,20 +215,22 @@ priv fn notify_adopt(raw: u64) -> Result<u64, i32> needs {
 }
 
 priv fn notify_qi(mut state: WinStorageCState, obj: u64, iid: port_bytes.Guid) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost
+    port_guest_mem.GuestMemSys, WinStorageCHost,
+    win32_rt_base.GuestIo
 } {
     let sc = priv_alloc_zero(mut state, 24u64)
     if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
     guest_write_guid_raw(sc, iid)
     let hr = com_call_hr(mut state, obj, 0u64, [sc, sc + 16u64])
-    let out = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+    let out = (win32_rt_base.rd_u64_io(sc + 16u64) ?? 0u64)
     priv_free(mut state, sc)
     if hr < 0i32 { return .Err(hr) }
     notify_adopt(out)
 }
 
 priv fn get_related_identity_item(mut state: WinStorageCState, psi: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost
+    port_guest_mem.GuestMemSys, WinStorageCHost,
+    win32_rt_base.GuestIo
 } {
     if validate_com_method(psi, 3u64).is_ok() {
         let sc = priv_alloc_zero(mut state, 48u64)
@@ -233,13 +238,13 @@ priv fn get_related_identity_item(mut state: WinStorageCState, psi: u64) -> Resu
             guest_write_guid_raw(sc, BHID_SFOBJECT)
             guest_write_guid_raw(sc + 16u64, IID_IIDENTITY_NAME)
             let hr = com_call_hr(mut state, psi, 3u64, [0u64, sc, sc + 16u64, sc + 32u64])
-            let raw_id = port_guest_mem.GuestMemSys.rd_u64(sc + 32u64)
+            let raw_id = (win32_rt_base.rd_u64_io(sc + 32u64) ?? 0u64)
             if hr >= 0i32 {
                 if notify_adopt(raw_id) is .Ok(id_obj) {
                     if validate_com_method(id_obj, 4u64).is_ok() {
-                        port_guest_mem.GuestMemSys.wr_u64(sc + 40u64, 0u64)
+                        let _ = win32_rt_base.wr_u64_io(sc + 40u64, 0u64)
                         let hr_item = com_call_hr(mut state, id_obj, 4u64, [sc + 40u64])
-                        let raw_inner = port_guest_mem.GuestMemSys.rd_u64(sc + 40u64)
+                        let raw_inner = (win32_rt_base.rd_u64_io(sc + 40u64) ?? 0u64)
                         if hr_item >= 0i32 {
                             if notify_adopt(raw_inner) is .Ok(inner) {
                                 let res_item = notify_qi(mut state, inner, IID_ISHELL_ITEM)
@@ -265,7 +270,7 @@ priv fn bind_up_to_interface(
     mut state: WinStorageCState,
     psi: u64,
     target_iid: port_bytes.Guid,
-) -> Result<(u64, Vec<u8>), i32> needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+) -> Result<(u64, Vec<u8>), i32> needs { port_guest_mem.GuestMemSys, WinStorageCHost, win32_rt_base.GuestIo } {
     let cur = match notify_retain(mut state, psi) {
         .Ok(p) => p
         .Err(hr) => return .Err(hr)
@@ -281,9 +286,9 @@ priv fn bind_up_to_interface(
 
     for _ in 0u64..NOTIFY_MAX_PARENT_WALK {
         if validate_com_method(cur, 3u64).is_ok() {
-            port_guest_mem.GuestMemSys.wr_u64(sc + 32u64, 0u64)
+            let _ = win32_rt_base.wr_u64_io(sc + 32u64, 0u64)
             let hr = com_call_hr(mut state, cur, 3u64, [0u64, sc, sc + 16u64, sc + 32u64])
-            let raw_conv = port_guest_mem.GuestMemSys.rd_u64(sc + 32u64)
+            let raw_conv = (win32_rt_base.rd_u64_io(sc + 32u64) ?? 0u64)
             if hr >= 0i32 {
                 if notify_adopt(raw_conv) is .Ok(conv) {
                     priv_free(mut state, sc)
@@ -310,12 +315,12 @@ priv fn bind_up_to_interface(
                 return .Err(hr)
             }
         }
-        port_guest_mem.GuestMemSys.wr_u64(sc + 32u64, 0u64)
+        let _ = win32_rt_base.wr_u64_io(sc + 32u64, 0u64)
         let hr_pai = match invoke_target_8(mut state, get_pai, [pai, 0u64, 0u64, sc + 32u64]) {
             .Some(r) => low_u32(r).cast_signed()
             .None => E_POINTER
         }
-        let raw_child = port_guest_mem.GuestMemSys.rd_u64(sc + 32u64)
+        let raw_child = (win32_rt_base.rd_u64_io(sc + 32u64) ?? 0u64)
         com_call_release(mut state, pai)
         if hr_pai < 0i32 || raw_child == 0u64 {
             priv_free(mut state, sc)
@@ -354,12 +359,12 @@ priv fn bind_up_to_interface(
                 return .Err(hr)
             }
         }
-        port_guest_mem.GuestMemSys.wr_u64(sc + 40u64, 0u64)
+        let _ = win32_rt_base.wr_u64_io(sc + 40u64, 0u64)
         let hr_parent = match invoke_target_8(mut state, get_parent, [cur, sc + 40u64]) {
             .Some(r) => low_u32(r).cast_signed()
             .None => E_POINTER
         }
-        let raw_parent = port_guest_mem.GuestMemSys.rd_u64(sc + 40u64)
+        let raw_parent = (win32_rt_base.rd_u64_io(sc + 40u64) ?? 0u64)
         com_call_release(mut state, cur)
         if hr_parent < 0i32 || raw_parent == 0u64 {
             priv_free(mut state, sc)
@@ -382,7 +387,7 @@ priv fn convert_library_item(
     psi_id: u64,
     converter_iid: port_bytes.Guid,
     fallback_loc_type: u32,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinStorageCHost, win32_rt_base.GuestIo } {
     let (conv, rel_pidl) = match bind_up_to_interface(mut state, psi_id, converter_iid) {
         .Ok(pair) => move pair
         .Err(_) => return notify_qi(mut state, psi_id, IID_ISHELL_ITEM)
@@ -413,7 +418,7 @@ priv fn convert_library_item(
         .Some(r) => low_u32(r).cast_signed()
         .None => E_POINTER
     }
-    let loc_type = port_guest_mem.GuestMemSys.rd_u32(sc)
+    let loc_type = (win32_rt_base.rd_u32_io(sc) ?? 0u32)
     com_call_release(mut state, loc_query)
 
     if hr_loc < 0i32 || loc_type == fallback_loc_type {
@@ -437,12 +442,12 @@ priv fn convert_library_item(
         return .Err(E_OUTOFMEMORY)
     }
     guest_write_guid_raw(sc, IID_ISHELL_ITEM)
-    port_guest_mem.GuestMemSys.wr_u64(sc + 16u64, 0u64)
+    let _ = win32_rt_base.wr_u64_io(sc + 16u64, 0u64)
     let hr_conv = match invoke_target_8(mut state, conv_fn, [conv, pidl_va, 1u64, sc, sc + 16u64]) {
         .Some(r) => low_u32(r).cast_signed()
         .None => E_POINTER
     }
-    let raw_out = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+    let raw_out = (win32_rt_base.rd_u64_io(sc + 16u64) ?? 0u64)
     priv_free(mut state, pidl_va)
     priv_free(mut state, sc)
     com_call_release(mut state, conv)
@@ -454,7 +459,7 @@ priv fn send_notification_for_item(
     mut state: WinStorageCState,
     flags: u32,
     item: u64,
-) needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+) needs { port_guest_mem.GuestMemSys, WinStorageCHost, win32_rt_base.GuestIo } {
     let .Ok(pidl_va) = WinStorageCHost.sh_get_idlist_from_object(item) else { return }
     if pidl_va == 0u64 { return }
     let pidl_opt = read_pidl_bytes_checked(pidl_va, NOTIFY_MAX_PIDL_BYTES)
@@ -468,7 +473,7 @@ priv fn send_notification_for_item(
             let av = priv_alloc_zero(mut state, 4u64)
             if av != 0u64 {
                 let _ = com_call_hr(mut state, item, 6u64, [SFGAO_STREAM.to_u64(), av])
-                attrs = port_guest_mem.GuestMemSys.rd_u32(av)
+                attrs = (win32_rt_base.rd_u32_io(av) ?? 0u32)
                 priv_free(mut state, av)
             }
         }
@@ -490,7 +495,7 @@ pub fn send_notifications_for_library_item(
     mut state: WinStorageCState,
     flags: u32,
     psi: u64,
-) needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+) needs { port_guest_mem.GuestMemSys, WinStorageCHost, win32_rt_base.GuestIo } {
     let empty: [u8] = []
     WinStorageCHost.sh_change_notify(0i32, SHCNF_FLUSH, empty, empty)
     let .Ok(item) = notify_retain(mut state, psi) else { return }

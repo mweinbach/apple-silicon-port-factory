@@ -51,11 +51,11 @@ priv const MFN_SAX_CHR: u64 = 0x3200_00A0u64
 priv const MFN_SAX_FATAL: u64 = 0x3200_00B0u64
 priv const MFN_WB_PUTWORD: u64 = 0x3200_00C0u64
 
-priv fn m_inc(sc: u64, off: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn m_inc(sc: u64, off: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     wr_u64(sc + off, rd_u64(sc + off) + 1u64)
 }
 
-priv layer MockWebXml1Host(sc: u64): WebXml1Host needs { port_guest_mem.GuestMemSys } {
+priv layer MockWebXml1Host(sc: u64): WebXml1Host needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
     fn is_valid_com_method(addr: u64) -> bool {
         addr >= MFN_RS_QI && addr <= MFN_WB_PUTWORD
@@ -156,18 +156,18 @@ priv layer MockWebXml1Host(sc: u64): WebXml1Host needs { port_guest_mem.GuestMem
     }
 }
 
-priv fn t_guid(mut st: WebXml1State, g: Guid) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_guid(mut st: WebXml1State, g: Guid) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = state_heap_alloc(mut st, 16u64, false)
     wr_guid(p, g)
     p
 }
 
-priv fn t_wstr(mut st: WebXml1State, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_wstr(mut st: WebXml1State, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let (p, _) = alloc_heap_wstr(mut st, s)
     p
 }
 
-priv fn t_astr(mut st: WebXml1State, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_astr(mut st: WebXml1State, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = state_heap_alloc(mut st, s.len() + 1u64, true)
     for i in 0u64..s.len() { wr_u8(p + i, s.byte(i)) }
     p
@@ -181,7 +181,7 @@ priv fn t_exp(mut st: WebXml1State, id: u32, rcx: u64, rdx: u64, r8: u64) -> i32
 }
 
 priv fn t_co_create(mut st: WebXml1State, gco_id: u32, clsid: Guid, iid: Guid) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host, win32_rt_base.GuestIo
 } {
     let gc = t_guid(mut st, clsid)
     let gf = t_guid(mut st, IID_ICLASS_FACTORY)
@@ -198,18 +198,18 @@ priv fn t_co_create(mut st: WebXml1State, gco_id: u32, clsid: Guid, iid: Guid) -
 }
 
 priv fn t_var_bstr(mut st: WebXml1State, s: str) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host, win32_rt_base.GuestIo
 } {
     let v = state_heap_alloc(mut st, 24u64, true)
     let _ = write_variant_bstr(mut st, v, s)
     v
 }
 
-priv fn t_read_bstr_out(out: u64) -> str needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+priv fn t_read_bstr_out(out: u64) -> str needs { port_guest_mem.GuestMemSys, WebXml1Host, win32_rt_base.GuestIo } {
     read_wide_z(rd_u64(out), DEFAULT_MAX_STR_LEN)
 }
 
-priv fn t_make_com(mut st: WebXml1State, slots: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_make_com(mut st: WebXml1State, slots: [u64]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let vt = state_heap_alloc(mut st, slots.len() * 8u64, false)
     for i in 0u64..slots.len() { wr_u64(vt + i * 8u64, slots[i]) }
     let obj = state_heap_alloc(mut st, 8u64, false)
@@ -306,7 +306,7 @@ test "webxml1 catalog registration and ordinals" {
 }
 
 test "webxml1 state lifecycle destroy idempotent" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = try new() else { assert false; return }
         assert !st.is_destroyed()
         assert ensure_vtables(mut st)
@@ -326,7 +326,7 @@ test "webxml1 state lifecycle destroy idempotent" {
 // ---------------------------------------------------------------------------
 
 test "webxml1 browseui infosoft inseng scrobj shdoclc cdosys" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = try WebXml1State.new() else { assert false; return }
         let sc = state_heap_alloc(mut st, MS_SIZE, true)
         wr_u64(sc + MS_TICK, 1000u64)
@@ -458,7 +458,7 @@ priv fn build_minimal_chm() -> Vec<u8> {
 }
 
 test "webxml1 itss chm storage and dllmain" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = try WebXml1State.new() else { assert false; return }
         let sc = state_heap_alloc(mut st, MS_SIZE, true)
         let chm = build_minimal_chm()
@@ -495,7 +495,7 @@ test "webxml1 itss chm storage and dllmain" {
 // ---------------------------------------------------------------------------
 
 test "webxml1 vbscript activescript and regexp" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = try WebXml1State.new() else { assert false; return }
         let sc = state_heap_alloc(mut st, MS_SIZE, true)
         wr_u64(sc + MS_TID, 42u64)
@@ -529,7 +529,7 @@ test "webxml1 vbscript activescript and regexp" {
 // ---------------------------------------------------------------------------
 
 test "webxml1 msxml dom xpath handles budget sax http" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = try WebXml1State.new() else { assert false; return }
         let sc = state_heap_alloc(mut st, MS_SIZE, true)
         provide { MockWebXml1Host(sc) } {
@@ -625,7 +625,7 @@ test "webxml1 msxml dom xpath handles budget sax http" {
     }
 }
 
-priv fn fill_valid_dbbindings(b: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn fill_valid_dbbindings(b: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     wr_zero(b, 0xB0u64)
     // binding[0]: key (DBTYPE_UI4, DBPART_VALUE | DBPART_STATUS)
     wr_u32(b + 0x38u64, 5u32)
@@ -637,7 +637,7 @@ priv fn fill_valid_dbbindings(b: u64) needs { port_guest_mem.GuestMemSys } {
 }
 
 test "webxml1 msxml ord11 rowset fail closed and mock" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = try WebXml1State.new() else { assert false; return }
         let doc = create_dom_document_from_xml(mut st, "<a/>")
         let rs_obj = t_make_com(mut st, [MFN_RS_QI, MFN_RS_ADDREF, MFN_RS_RELEASE])

@@ -60,7 +60,7 @@ priv fn dispatch_lks(
     mut state: WinstorageBState,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     match slot {
         0u64 => {
             if prepare_out_ptr(state, a.r8) is .Err(hr) { return hr_rax(hr) }
@@ -71,7 +71,7 @@ priv fn dispatch_lks(
                     o.refs = sat_add32(o.refs, 1u32)
                     state.lks_objs.insert(a.rcx, move o)
                 }
-                port_guest_mem.GuestMemSys.wr_u64(a.r8, a.rcx)
+                let _ = win32_rt_base.wr_u64_io(a.r8, a.rcx)
                 hr_rax(S_OK)
             } else {
                 hr_rax(E_NOINTERFACE)
@@ -220,7 +220,8 @@ priv fn vs_pin(mut state: WinstorageBState, base: u64) -> bool {
 }
 
 priv fn vs_release_list(mut state: WinstorageBState, list: Vec<u64>) needs {
-    port_guest_mem.GuestMemSys, WinstorageBHost
+    port_guest_mem.GuestMemSys, WinstorageBHost,
+    win32_rt_base.GuestIo
 } {
     for i in 0u64..list.len() {
         let p = list[i]
@@ -229,7 +230,8 @@ priv fn vs_release_list(mut state: WinstorageBState, list: Vec<u64>) needs {
 }
 
 priv fn vs_unpin(mut state: WinstorageBState, base: u64) needs {
-    port_guest_mem.GuestMemSys, WinstorageBHost
+    port_guest_mem.GuestMemSys, WinstorageBHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(obj) = state.vs_objs.remove(base) else { return }
     if obj.pins > 0u32 { obj.pins -= 1u32 }
@@ -266,7 +268,8 @@ priv fn vs_addref_base(mut state: WinstorageBState, base: u64) -> u32 {
 }
 
 priv fn vs_release_base(mut state: WinstorageBState, base: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, WinstorageBHost
+    port_guest_mem.GuestMemSys, WinstorageBHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(obj) = state.vs_objs.remove(base) else { return 0u32 }
     if obj.refs == 0u32 || obj.retired {
@@ -302,11 +305,11 @@ priv fn vs_qi_base(
     base: u64,
     iid: Guid,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     if prepare_out_ptr(state, ppv) is .Err(hr) { return hr }
     let .Some(slot_idx) = vs_slot_for_iid(iid) else { return E_NOINTERFACE }
     if vs_addref_base(mut state, base) == 0u32 { return E_POINTER }
-    port_guest_mem.GuestMemSys.wr_u64(ppv, base + slot_idx * 8u64)
+    let _ = win32_rt_base.wr_u64_io(ppv, base + slot_idx * 8u64)
     S_OK
 }
 
@@ -316,7 +319,7 @@ priv fn vs_qi_at(
     slot_idx: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     if prepare_out_ptr(state, ppv) is .Err(hr) { return hr }
     let .Some(base) = vs_base_at(p, slot_idx) else { return E_POINTER }
     let .Some(iid) = read_guid_checked(riid) else { return E_POINTER }
@@ -328,7 +331,8 @@ priv fn vs_qi_at(
 // ---------------------------------------------------------------------------
 
 priv fn vs_fire_change(mut state: WinstorageBState, base: u64, flags: u32) needs {
-    port_guest_mem.GuestMemSys, WinstorageBHost
+    port_guest_mem.GuestMemSys, WinstorageBHost,
+    win32_rt_base.GuestIo
 } {
     if flags == 0u32 { return }
     let sinks: Vec<u64> = []
@@ -358,7 +362,8 @@ priv fn vs_fire_change(mut state: WinstorageBState, base: u64, flags: u32) needs
 }
 
 priv fn vs_ensure_columns(mut state: WinstorageBState, base: u64) needs {
-    port_guest_mem.GuestMemSys, WinstorageBHost
+    port_guest_mem.GuestMemSys, WinstorageBHost,
+    win32_rt_base.GuestIo
 } {
     let psf_va: u64 = match state.vs_objs.get_view(base) {
         .Some(o) => {
@@ -385,9 +390,9 @@ priv fn vs_ensure_columns(mut state: WinstorageBState, base: u64) needs {
                     if discovered[j].key == key { dup = true }
                 }
                 if dup { continue }
-                port_guest_mem.GuestMemSys.wr_u32(st_va, 0x11u32)
+                let _ = win32_rt_base.wr_u32_io(st_va, 0x11u32)
                 let _ = com_call_hr(mut state, psf_va, 16u64, [idx, st_va])
-                let col_state = port_guest_mem.GuestMemSys.rd_u32(st_va)
+                let col_state = (win32_rt_base.rd_u32_io(st_va) ?? 0u32)
                 let visible = (col_state & 0x10u32) != 0u32
 
                 let _ = guest_zero(sd_va, SHELLDETAILS_BYTES)
@@ -395,12 +400,12 @@ priv fn vs_ensure_columns(mut state: WinstorageBState, base: u64) needs {
                 let lv_fmt: u32 = 0u32
                 let width: u32 = 120u32
                 if com_call_hr(mut state, psf_va, 18u64, [0u64, idx, sd_va]) >= 0i32 {
-                    lv_fmt = port_guest_mem.GuestMemSys.rd_u32(sd_va)
-                    let cx_char = port_guest_mem.GuestMemSys.rd_u32(sd_va + 4u64)
+                    lv_fmt = (win32_rt_base.rd_u32_io(sd_va) ?? 0u32)
+                    let cx_char = (win32_rt_base.rd_u32_io(sd_va + 4u64) ?? 0u32)
                     if cx_char > 0u32 && cx_char <= 256u32 { width = cx_char * 8u32 }
-                    let u_type = port_guest_mem.GuestMemSys.rd_u32(sd_va + 8u64)
+                    let u_type = (win32_rt_base.rd_u32_io(sd_va + 8u64) ?? 0u32)
                     if u_type == STRRET_WSTR {
-                        let wstr = port_guest_mem.GuestMemSys.rd_u64(sd_va + 16u64)
+                        let wstr = (win32_rt_base.rd_u64_io(sd_va + 16u64) ?? 0u64)
                         if wstr != 0u64 {
                             if read_wide_z_checked(wstr, 260u64) is .Ok(u) {
                                 name = decode_utf16_lossy(u.view_of())
@@ -410,7 +415,7 @@ priv fn vs_ensure_columns(mut state: WinstorageBState, base: u64) needs {
                     } else if u_type == STRRET_CSTR {
                         let bytes: Vec<u8> = []
                         for k in 0u64..260u64 {
-                            let b = port_guest_mem.GuestMemSys.rd_u8(sd_va + 16u64 + k)
+                            let b = (win32_rt_base.rd_u8_io(sd_va + 16u64 + k) ?? 0u8)
                             if b == 0u8 { break }
                             bytes.push(b)
                         }
@@ -455,7 +460,8 @@ priv fn legacy_fvm_from_logical(mode: i32) -> u32 {
 }
 
 priv fn vs_acquire_property_bag(mut state: WinstorageBState, base: u64) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, WinstorageBHost
+    port_guest_mem.GuestMemSys, WinstorageBHost,
+    win32_rt_base.GuestIo
 } {
     let site_va = match state.vs_objs.get_view(base) {
         .Some(o) => o.site_va
@@ -475,7 +481,7 @@ priv fn vs_acquire_property_bag(mut state: WinstorageBState, base: u64) -> Optio
             if sc != 0u64 {
                 guest_write_guid_raw(sc, IID_IPROPERTY_BAG)
                 let hr3 = com_call_hr(mut state, sp, 3u64, [sc, sc, sc + 16u64])
-                let bag2 = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+                let bag2 = (win32_rt_base.rd_u64_io(sc + 16u64) ?? 0u64)
                 priv_free(mut state, sc)
                 let _ = com_call_release(mut state, sp)
                 if hr3 >= 0i32 && bag2 != 0u64 {
@@ -492,7 +498,8 @@ priv fn vs_acquire_property_bag(mut state: WinstorageBState, base: u64) -> Optio
 }
 
 priv fn bag_write_dword(mut state: WinstorageBState, bag: u64, name: str, val: u32) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinstorageBHost
+    port_guest_mem.GuestMemSys, WinstorageBHost,
+    win32_rt_base.GuestIo
 } {
     let name_va = match alloc_priv_wide_str(mut state, name) { .Ok(p) => p, .Err(hr) => return hr }
     let v_va = priv_alloc_zero(mut state, VARIANT_SIZE)
@@ -500,8 +507,8 @@ priv fn bag_write_dword(mut state: WinstorageBState, bag: u64, name: str, val: u
         priv_free(mut state, name_va)
         return E_OUTOFMEMORY
     }
-    port_guest_mem.GuestMemSys.wr_u16(v_va, VT_UI4_U16)
-    port_guest_mem.GuestMemSys.wr_u64(v_va + 8u64, val.to_u64())
+    let _ = win32_rt_base.wr_u16_io(v_va, VT_UI4_U16)
+    let _ = win32_rt_base.wr_u64_io(v_va + 8u64, val.to_u64())
     let hr = com_call_hr(mut state, bag, 4u64, [name_va, v_va])
     priv_free(mut state, v_va)
     priv_free(mut state, name_va)
@@ -509,7 +516,8 @@ priv fn bag_write_dword(mut state: WinstorageBState, bag: u64, name: str, val: u
 }
 
 priv fn bag_read_dword(mut state: WinstorageBState, bag: u64, name: str) -> Option<u32> needs {
-    port_guest_mem.GuestMemSys, WinstorageBHost
+    port_guest_mem.GuestMemSys, WinstorageBHost,
+    win32_rt_base.GuestIo
 } {
     let .Ok(name_va) = alloc_priv_wide_str(mut state, name) else { return .None }
     let v_va = priv_alloc_zero(mut state, VARIANT_SIZE)
@@ -517,10 +525,10 @@ priv fn bag_read_dword(mut state: WinstorageBState, bag: u64, name: str) -> Opti
         priv_free(mut state, name_va)
         return .None
     }
-    port_guest_mem.GuestMemSys.wr_u16(v_va, VT_UI4_U16)
+    let _ = win32_rt_base.wr_u16_io(v_va, VT_UI4_U16)
     let hr = com_call_hr(mut state, bag, 3u64, [name_va, v_va, 0u64])
-    let vt = port_guest_mem.GuestMemSys.rd_u16(v_va)
-    let val = port_guest_mem.GuestMemSys.rd_u32(v_va + 8u64)
+    let vt = (win32_rt_base.rd_u16_io(v_va) ?? 0u16)
+    let val = (win32_rt_base.rd_u32_io(v_va + 8u64) ?? 0u32)
     priv_free(mut state, v_va)
     priv_free(mut state, name_va)
     if hr >= 0i32 && (vt == VT_UI4_U16 || vt == VT_I4_U16) { .Some(val) } else { .None }
@@ -531,7 +539,8 @@ priv fn bag_read_dword(mut state: WinstorageBState, bag: u64, name: str) -> Opti
 // ---------------------------------------------------------------------------
 
 priv fn vs_set_site(mut state: WinstorageBState, base: u64, punk_site: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinstorageBHost
+    port_guest_mem.GuestMemSys, WinstorageBHost,
+    win32_rt_base.GuestIo
 } {
     if !vs_pin(mut state, base) { return E_POINTER }
     defer { vs_unpin(mut state, base) }
@@ -551,7 +560,8 @@ priv fn vs_set_site(mut state: WinstorageBState, base: u64, punk_site: u64) -> i
 }
 
 priv fn vs_get_site(mut state: WinstorageBState, base: u64, riid: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinstorageBHost
+    port_guest_mem.GuestMemSys, WinstorageBHost,
+    win32_rt_base.GuestIo
 } {
     if prepare_out_ptr(state, ppv) is .Err(hr) { return hr }
     if !vs_pin(mut state, base) { return E_POINTER }
@@ -566,7 +576,8 @@ priv fn vs_get_site(mut state: WinstorageBState, base: u64, riid: u64, ppv: u64)
 }
 
 priv fn vs_get_sort_columns(mut state: WinstorageBState, base: u64, riid: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinstorageBHost
+    port_guest_mem.GuestMemSys, WinstorageBHost,
+    win32_rt_base.GuestIo
 } {
     if prepare_out_ptr(state, ppv) is .Err(hr) { return hr }
     if !vs_pin(mut state, base) { return E_POINTER }
@@ -578,7 +589,7 @@ priv fn vs_get_sort_columns(mut state: WinstorageBState, base: u64, riid: u64, p
         let sc = priv_alloc_zero(mut state, 8u64)
         if sc == 0u64 { return E_OUTOFMEMORY }
         let hr_c = sca_create_from_slice(mut state, 0u32, [def_col], IID_ISORT_COLUMN_ARRAY, sc)
-        let raw = port_guest_mem.GuestMemSys.rd_u64(sc)
+        let raw = (win32_rt_base.rd_u64_io(sc) ?? 0u64)
         priv_free(mut state, sc)
         if hr_c < 0i32 { return hr_c }
         let created = match com_adopt_checked(mut state, raw, [0u64, 3u64, 4u64], E_FAIL) {
@@ -603,7 +614,8 @@ priv fn vs_get_sort_columns(mut state: WinstorageBState, base: u64, riid: u64, p
 }
 
 priv fn vs_set_sort_columns(mut state: WinstorageBState, base: u64, psca: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinstorageBHost
+    port_guest_mem.GuestMemSys, WinstorageBHost,
+    win32_rt_base.GuestIo
 } {
     if !vs_pin(mut state, base) { return E_POINTER }
     defer { vs_unpin(mut state, base) }
@@ -627,7 +639,7 @@ priv fn vs_dispatch_basic(
     base: u64,
     slot: u64,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     if !vs_pin(mut state, base) { return E_POINTER }
     defer { vs_unpin(mut state, base) }
     match slot {
@@ -638,7 +650,7 @@ priv fn vs_dispatch_basic(
             let k = o.group_by
             let asc = o.group_asc
             if a.rdx != 0u64 { guest_write_pkey_raw(a.rdx, k) }
-            if a.r8 != 0u64 { port_guest_mem.GuestMemSys.wr_u32(a.r8, asc.cast_unsigned()) }
+            if a.r8 != 0u64 { let _ = win32_rt_base.wr_u32_io(a.r8, asc.cast_unsigned()) }
             S_OK
         }
         4u64 => {
@@ -738,7 +750,7 @@ pub fn cview_settings_create_instance(
     pif: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     if prepare_out_ptr(state, ppv) is .Err(hr) { return hr }
     let .Some(iid) = read_guid_checked(riid) else { return E_POINTER }
     if psfvcb != 0u64 || pif != 0u64 { return E_NOTIMPL }
@@ -800,6 +812,6 @@ pub fn cview_settings_create_instance(
         group_states: Map.new()
         deferred_releases: []
     })
-    port_guest_mem.GuestMemSys.wr_u64(ppv, base + slot_idx * 8u64)
+    let _ = win32_rt_base.wr_u64_io(ppv, base + slot_idx * 8u64)
     S_OK
 }

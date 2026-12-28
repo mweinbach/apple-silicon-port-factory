@@ -34,7 +34,8 @@ priv fn sca_add_ref(mut state: WinstorageBState, base: u64) -> u32 {
 }
 
 priv fn sca_release(mut state: WinstorageBState, base: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let .Some(obj) = state.sca_objs.remove(base) else { return 0u32 }
     if obj.refs <= 1u32 {
@@ -52,7 +53,7 @@ priv fn sca_qi_base(
     base: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     let req = read_guid_checked(riid)
     if prepare_out_ptr(state, ppv) is .Err(hr) { return hr }
     let from_sc = match state.sca_objs.get_view(base) {
@@ -73,7 +74,7 @@ priv fn sca_qi_base(
         return E_NOINTERFACE
     }
     let _ = sca_add_ref(mut state, base)
-    port_guest_mem.GuestMemSys.wr_u64(ppv, iface)
+    let _ = win32_rt_base.wr_u64_io(ppv, iface)
     S_OK
 }
 
@@ -101,7 +102,7 @@ priv fn sca_initialize_base(
 priv fn sca_read_guest_cols(
     rg_cols: u64,
     c_columns: u32,
-) -> Result<Vec<SortColumn>, i32> needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> Result<Vec<SortColumn>, i32> needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     let count = c_columns.to_u64()
     if count > MAX_SORT_COLUMNS { return .Err(E_UNEXPECTED) }
     let out: Vec<SortColumn> = Vec.with_capacity(count)
@@ -123,7 +124,7 @@ priv fn sca_create_from_slice(
     cols: [SortColumn],
     iid: Guid,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     if prepare_out_ptr(state, ppv) is .Err(hr) { return hr }
     if !ensure_vtables(mut state) { return E_OUTOFMEMORY }
     let base = alloc_com_header(
@@ -158,7 +159,7 @@ priv fn sca_arr_get_at(
     this: u64,
     index: u32,
     psc: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     let .Some(base) = sca_base_from(this, 8u64) else { return E_POINTER }
     let idx = index.to_u64()
     let found: Option<SortColumn> = match state.sca_objs.get_view(base) {
@@ -188,7 +189,7 @@ priv fn dispatch_sca_vtable(
     mut state: WinstorageBState,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     match slot {
         0u64 => hr_rax(sca_qi_base(mut state, a.rcx, a.rdx, a.r8))
         1u64 => sca_add_ref(mut state, a.rcx).to_u64()
@@ -266,7 +267,7 @@ pub fn create_sort_column_array(
     c_columns: u32,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     if prepare_out_ptr(state, ppv) is .Err(hr) { return hr }
     let cols = match sca_read_guest_cols(rg_sort_columns, c_columns) {
         .Ok(v) => move v
@@ -283,6 +284,16 @@ pub fn storage_create_sort_column_array_from_list_desc(
     pld: u64,
     ppsca: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        storage_create_sort_column_array_from_list_desc_io(mut state, pld, ppsca)
+    }
+}
+
+pub fn storage_create_sort_column_array_from_list_desc_io(
+    mut state: WinstorageBState,
+    pld: u64,
+    ppsca: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     if prepare_out_ptr(state, ppsca) is .Err(hr) { return hr }
     if pld == 0u64 { return E_INVALIDARG }
     match com_method_hr(pld, 7u64) {
@@ -336,7 +347,7 @@ pub fn cfs_folder_adjust_for_slow_column(
     ppdl: u64,
     i_elem: u32,
     pcs_flags: u64,
-) needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     if !writable_guest_bytes(state, pcs_flags, 4u64) { return }
     if ppdl == 0u64 { return }
     match com_method_hr(ppdl, 4u64) {
@@ -347,7 +358,7 @@ pub fn cfs_folder_adjust_for_slow_column(
     if scratch == 0u64 { return }
     guest_write_guid_raw(scratch, IID_IPROPERTY_DESCRIPTION)
     let hr_at = com_call_hr(mut state, ppdl, 4u64, [i_elem.to_u64(), scratch, scratch + 16u64])
-    let prop_desc = port_guest_mem.GuestMemSys.rd_u64(scratch + 16u64)
+    let prop_desc = (win32_rt_base.rd_u64_io(scratch + 16u64) ?? 0u64)
     if hr_at < 0i32 || prop_desc == 0u64 {
         priv_free(mut state, scratch)
         if prop_desc != 0u64 { let _ = com_call_release(mut state, prop_desc) }
@@ -361,7 +372,7 @@ pub fn cfs_folder_adjust_for_slow_column(
     if hr_key < 0i32 { return }
     let add_flags = lookup_fs_column_flags(pkey, is_process_search_protocol_host())
     if writable_guest_bytes(state, pcs_flags, 4u64) {
-        let cur = port_guest_mem.GuestMemSys.rd_u32(pcs_flags)
-        port_guest_mem.GuestMemSys.wr_u32(pcs_flags, cur | add_flags)
+        let cur = (win32_rt_base.rd_u32_io(pcs_flags) ?? 0u32)
+        let _ = win32_rt_base.wr_u32_io(pcs_flags, cur | add_flags)
     }
 }

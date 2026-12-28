@@ -68,7 +68,8 @@ priv fn vs_apply_column_keys(
 }
 
 priv fn vs_reload_inner(mut state: WinstorageBState, base: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinstorageBHost
+    port_guest_mem.GuestMemSys, WinstorageBHost,
+    win32_rt_base.GuestIo
 } {
     let has_bag = false
     let bag_lvm: Option<i32> = .None
@@ -110,7 +111,7 @@ priv fn vs_dispatch_columns(
     base: u64,
     slot: u64,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     if slot == 15u64 && prepare_out_ptr(state, a.r9) is .Err(hr) { return hr }
     if !vs_pin(mut state, base) { return E_POINTER }
     defer { vs_unpin(mut state, base) }
@@ -142,7 +143,7 @@ priv fn vs_dispatch_columns(
             defer { priv_free(mut state, sc) }
             let hr = com_call_hr(mut state, pks, 3u64, [sc])
             if hr < 0i32 { return hr }
-            let count = port_guest_mem.GuestMemSys.rd_u32(sc).cast_signed()
+            let count = (win32_rt_base.rd_u32_io(sc) ?? 0u32).cast_signed()
             if count < 0i32 || count.cast_unsigned().to_u64() > MAX_COLUMNS { return E_INVALIDARG }
             let new_keys: Vec<PropertyKey> = []
             for i in 0u64..count.cast_unsigned().to_u64() {
@@ -183,9 +184,9 @@ priv fn vs_dispatch_columns(
             if units.len() + 1u64 > cch { return HRESULT_INSUFFICIENT_BUFFER }
             if !writable_guest_bytes(state, psz_name, bytes) { return E_POINTER }
             for i in 0u64..units.len() {
-                port_guest_mem.GuestMemSys.wr_u16(psz_name + i * 2u64, units[i])
+                let _ = win32_rt_base.wr_u16_io(psz_name + i * 2u64, units[i])
             }
-            port_guest_mem.GuestMemSys.wr_u16(psz_name + units.len() * 2u64, 0u16)
+            let _ = win32_rt_base.wr_u16_io(psz_name + units.len() * 2u64, 0u16)
             S_OK
         }
         18u64 | 19u64 => {
@@ -353,7 +354,7 @@ priv fn vs_dispatch_tail(
     base: u64,
     slot: u64,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     if slot == 30u64 {
         if prepare_out_ptr(state, a.r9) is .Err(hr) { return hr }
         if !vs_pin(mut state, base) { return E_POINTER }
@@ -573,7 +574,7 @@ priv fn vs_dispatch_cm(
     base: u64,
     slot: u64,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     if !vs_pin(mut state, base) { return E_POINTER }
     defer { vs_unpin(mut state, base) }
     match slot {
@@ -581,16 +582,16 @@ priv fn vs_dispatch_cm(
             let .Some(key) = read_pkey_checked(a.rdx) else { return E_POINTER }
             let pci = a.r8
             if !readable_range(pci, CM_COLUMNINFO_SIZE) { return E_POINTER }
-            let cb_size = port_guest_mem.GuestMemSys.rd_u32(pci)
+            let cb_size = (win32_rt_base.rd_u32_io(pci) ?? 0u32)
             if cb_size.to_u64() != CM_COLUMNINFO_SIZE { return E_UNEXPECTED }
-            let dw_mask = port_guest_mem.GuestMemSys.rd_u32(pci + 4u64)
-            let dw_state = port_guest_mem.GuestMemSys.rd_u32(pci + 8u64)
-            let u_width = port_guest_mem.GuestMemSys.rd_u32(pci + 12u64)
-            let u_def = port_guest_mem.GuestMemSys.rd_u32(pci + 16u64)
-            let u_ideal = port_guest_mem.GuestMemSys.rd_u32(pci + 20u64)
+            let dw_mask = (win32_rt_base.rd_u32_io(pci + 4u64) ?? 0u32)
+            let dw_state = (win32_rt_base.rd_u32_io(pci + 8u64) ?? 0u32)
+            let u_width = (win32_rt_base.rd_u32_io(pci + 12u64) ?? 0u32)
+            let u_def = (win32_rt_base.rd_u32_io(pci + 16u64) ?? 0u32)
+            let u_ideal = (win32_rt_base.rd_u32_io(pci + 20u64) ?? 0u32)
             let nunits: Vec<u16> = []
             for i in 0u64..80u64 {
-                let u = port_guest_mem.GuestMemSys.rd_u16(pci + 24u64 + i * 2u64)
+                let u = (win32_rt_base.rd_u16_io(pci + 24u64 + i * 2u64) ?? 0u16)
                 if u == 0u16 { break }
                 nunits.push(u)
             }
@@ -638,9 +639,9 @@ priv fn vs_dispatch_cm(
             let .Some(key) = read_pkey_checked(a.rdx) else { return E_POINTER }
             let pci = a.r8
             if !writable_guest_bytes(state, pci, CM_COLUMNINFO_SIZE) { return E_POINTER }
-            let cb_size = port_guest_mem.GuestMemSys.rd_u32(pci)
+            let cb_size = (win32_rt_base.rd_u32_io(pci) ?? 0u32)
             if cb_size.to_u64() != CM_COLUMNINFO_SIZE { return E_UNEXPECTED }
-            let dw_mask = port_guest_mem.GuestMemSys.rd_u32(pci + 4u64)
+            let dw_mask = (win32_rt_base.rd_u32_io(pci + 4u64) ?? 0u32)
             vs_ensure_columns(mut state, base)
             let col_opt: Option<ColumnEntry> = .None
             if state.vs_objs.get_view(base) is .Some(o) {
@@ -658,18 +659,18 @@ priv fn vs_dispatch_cm(
             }
             let .Some(col) = move col_opt else { return E_FAIL }
             if !writable_guest_bytes(state, pci, CM_COLUMNINFO_SIZE) { return E_POINTER }
-            if (dw_mask & CM_MASK_WIDTH) != 0u32 { port_guest_mem.GuestMemSys.wr_u32(pci + 12u64, col.width) }
-            if (dw_mask & CM_MASK_DEFAULTWIDTH) != 0u32 { port_guest_mem.GuestMemSys.wr_u32(pci + 16u64, col.default_width) }
-            if (dw_mask & CM_MASK_IDEALWIDTH) != 0u32 { port_guest_mem.GuestMemSys.wr_u32(pci + 20u64, col.ideal_width) }
+            if (dw_mask & CM_MASK_WIDTH) != 0u32 { let _ = win32_rt_base.wr_u32_io(pci + 12u64, col.width) }
+            if (dw_mask & CM_MASK_DEFAULTWIDTH) != 0u32 { let _ = win32_rt_base.wr_u32_io(pci + 16u64, col.default_width) }
+            if (dw_mask & CM_MASK_IDEALWIDTH) != 0u32 { let _ = win32_rt_base.wr_u32_io(pci + 20u64, col.ideal_width) }
             if (dw_mask & CM_MASK_STATE) != 0u32 {
-                port_guest_mem.GuestMemSys.wr_u32(pci + 8u64, if col.visible { CM_STATE_VISIBLE } else { 0u32 })
+                let _ = win32_rt_base.wr_u32_io(pci + 8u64, if col.visible { CM_STATE_VISIBLE } else { 0u32 })
             }
             if (dw_mask & CM_MASK_NAME) != 0u32 {
                 let _ = guest_zero(pci + 24u64, 160u64)
                 let units = win32_rt_base.utf8_to_utf16_units(col.name)
                 let n = if units.len() < 79u64 { units.len() } else { 79u64 }
                 for i in 0u64..n {
-                    port_guest_mem.GuestMemSys.wr_u16(pci + 24u64 + i * 2u64, units[i])
+                    let _ = win32_rt_base.wr_u16_io(pci + 24u64 + i * 2u64, units[i])
                 }
             }
             S_OK
@@ -735,7 +736,8 @@ priv fn vs_dispatch_cm(
 }
 
 priv fn vs_persist_initialize(mut state: WinstorageBState, base: u64, pidl: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinstorageBHost
+    port_guest_mem.GuestMemSys, WinstorageBHost,
+    win32_rt_base.GuestIo
 } {
     if !vs_pin(mut state, base) { return E_POINTER }
     defer { vs_unpin(mut state, base) }
@@ -766,7 +768,7 @@ priv fn vs_iunk_dispatch(
     s: u64,
     iface_idx: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     if s == 0u64 { return hr_rax(vs_qi_at(mut state, a.rcx, iface_idx, a.rdx, a.r8)) }
     let .Some(base) = vs_base_at(a.rcx, iface_idx) else { return 0u64 }
     if s == 1u64 { vs_addref_base(mut state, base).to_u64() }
@@ -777,7 +779,7 @@ priv fn dispatch_vs_vtable(
     mut state: WinstorageBState,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     if slot < 9u64 { return dispatch_lks(mut state, slot, a) }
     if slot < 14u64 {
         let s = slot - 9u64

@@ -76,7 +76,8 @@ priv fn parse_cif_text(text: str) -> CifFileRecord {
 }
 
 priv fn create_cif_from_path(mut st: WebXml1State, win_path: str) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let .Ok(bytes) = read_file_host(win_path) else { return .Err(E_FAIL) }
     let .Ok(text) = try std.text.from_utf8_slice(bytes.view_of()) else { return .Err(E_FAIL) }
@@ -88,7 +89,8 @@ priv fn create_cif_from_path(mut st: WebXml1State, win_path: str) -> Result<u64,
 }
 
 pub fn inseng_create_engine(mut st: WebXml1State, riid: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let base = alloc_obj(mut st, OKIND_IE, [VT_INSTALL_ENGINE])
     if base == 0u64 { return E_OUTOFMEMORY }
@@ -110,7 +112,8 @@ pub fn inseng_create_engine(mut st: WebXml1State, riid: u64, ppv: u64) -> i32 ne
 }
 
 pub fn inseng_dispose_engine(mut st: WebXml1State, base: u64) needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     if st.install_engines.remove(base) is .Some(rec) {
         if rec.callback != 0u64 { let _ = com_release(mut st, rec.callback) }
@@ -122,7 +125,8 @@ pub fn inseng_dispose_engine(mut st: WebXml1State, base: u64) needs {
 // --- ICifFile methods ---
 
 pub fn cif_find_component(st: WebXml1State, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     wr_null_out(a.r8)
     let base = resolve_obj_base(st, a.rcx, OKIND_CIF)
@@ -133,14 +137,16 @@ pub fn cif_find_component(st: WebXml1State, a: Win64Args) -> u64 needs {
 }
 
 pub fn cif_find_fail_out2(a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     wr_null_out(a.r8)
     ret_i32(E_FAIL)
 }
 
 pub fn cif_get_desc(st: WebXml1State, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_CIF)
     let desc_va = a.rdx
@@ -157,7 +163,8 @@ pub fn cif_get_desc(st: WebXml1State, a: Win64Args) -> u64 needs {
 // --- IInstallEngine / IInstallEngine2 methods ---
 
 pub fn ie_get_status(st: WebXml1State, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_IE)
     if base == 0u64 || a.rdx == 0u64 || !accessible_bytes(a.rdx, 4u64, true) {
@@ -169,7 +176,8 @@ pub fn ie_get_status(st: WebXml1State, a: Win64Args) -> u64 needs {
 }
 
 pub fn ie_set_cif_file(mut st: WebXml1State, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_IE)
     if base == 0u64 || a.r8 == 0u64 { return ret_i32(E_INVALIDARG) }
@@ -182,7 +190,8 @@ pub fn ie_set_cif_file(mut st: WebXml1State, a: Win64Args) -> u64 needs {
 }
 
 pub fn ie_enum_ids(mut st: WebXml1State, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_IE)
     let idx = low_u32(a.rdx).to_u64()
@@ -207,7 +216,8 @@ pub fn ie_enum_ids(mut st: WebXml1State, a: Win64Args) -> u64 needs {
 }
 
 pub fn ie_is_installed(st: WebXml1State, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_IE)
     if base == 0u64 || a.rdx == 0u64 || a.r8 == 0u64 || !accessible_bytes(a.r8, 4u64, true) {
@@ -218,7 +228,8 @@ pub fn ie_is_installed(st: WebXml1State, a: Win64Args) -> u64 needs {
 }
 
 pub fn ie_reg_callback(mut st: WebXml1State, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_IE)
     if base == 0u64 { return ret_i32(E_INVALIDARG) }
@@ -236,7 +247,8 @@ pub fn ie_reg_callback(mut st: WebXml1State, a: Win64Args) -> u64 needs {
 }
 
 pub fn ie_unreg_callback(mut st: WebXml1State, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_IE)
     if base == 0u64 { return ret_i32(E_INVALIDARG) }
@@ -249,7 +261,8 @@ pub fn ie_unreg_callback(mut st: WebXml1State, a: Win64Args) -> u64 needs {
 }
 
 pub fn ie_set_action(mut st: WebXml1State, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_IE)
     if base == 0u64 || a.rdx == 0u64 { return ret_i32(E_INVALIDARG) }
@@ -269,7 +282,8 @@ pub fn ie_set_action(mut st: WebXml1State, a: Win64Args) -> u64 needs {
 }
 
 pub fn ie_get_sizes(st: WebXml1State, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_IE)
     let sz_va = a.r8
@@ -286,7 +300,8 @@ pub fn ie_get_sizes(st: WebXml1State, a: Win64Args) -> u64 needs {
 }
 
 pub fn ie_set_str(mut st: WebXml1State, a: Win64Args, is_url: bool) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_IE)
     if base == 0u64 { return ret_i32(E_INVALIDARG) }
@@ -325,7 +340,8 @@ pub fn ie_set_hwnd(mut st: WebXml1State, a: Win64Args) -> u64 {
 }
 
 pub fn ie_set_istream(mut st: WebXml1State, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_IE)
     if base == 0u64 { return ret_i32(E_INVALIDARG) }
@@ -361,7 +377,8 @@ pub fn ie_set_suspended(mut st: WebXml1State, a: Win64Args, susp: bool) -> u64 {
 }
 
 pub fn ie2_set_local_cif(mut st: WebXml1State, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_IE)
     if base == 0u64 || a.rdx == 0u64 { return ret_i32(E_INVALIDARG) }
@@ -385,7 +402,8 @@ pub fn ie2_set_local_cif(mut st: WebXml1State, a: Win64Args) -> u64 needs {
 }
 
 pub fn ie2_get_icif_file(mut st: WebXml1State, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let out = a.rdx
     if out == 0u64 || !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
@@ -403,7 +421,8 @@ pub fn ie2_get_icif_file(mut st: WebXml1State, a: Win64Args) -> u64 needs {
 // --- DLL Exports ---
 
 pub fn inseng_dll_get_class_object(mut st: WebXml1State, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let ppv = a.r8
     if ppv == 0u64 || !accessible_bytes(ppv, 8u64, true) { return ret_i32(E_POINTER) }
@@ -422,7 +441,8 @@ pub fn inseng_dll_can_unload_now(st: WebXml1State) -> u64 {
 pub fn inseng_check_trust_ex() -> u64 { ret_i32(WIN32_TRUE) }
 
 pub fn inseng_get_cif_from_file(mut st: WebXml1State, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let pp = a.rcx
     let psz = a.rdx
@@ -437,7 +457,8 @@ pub fn inseng_get_cif_from_file(mut st: WebXml1State, a: Win64Args) -> u64 needs
 }
 
 pub fn inseng_purge_download_dir(a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     if a.rcx == 0u64 { return ret_i32(E_INVALIDARG) }
     let dir = read_ansi_z(a.rcx, DEFAULT_MAX_STR_LEN)

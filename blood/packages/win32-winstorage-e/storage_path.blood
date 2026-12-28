@@ -23,10 +23,11 @@ priv const SIGDN_FILESYSPATH: u64 = 0x8005_8000u64
 priv const NAMING_TEMPLATES_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\NamingTemplates"
 
 priv fn readable_iface_slots(ptr: u64, slots: u64) -> bool needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     if ptr == 0u64 || !readable_range(ptr, 8u64) { return false }
-    let vtbl = port_guest_mem.GuestMemSys.rd_u64(ptr)
+    let vtbl = (win32_rt_base.rd_u64_io(ptr) ?? 0u64)
     let .Some(bytes) = checked_mul64(slots, 8u64) else { return false }
     vtbl != 0u64 && readable_range(vtbl, bytes)
 }
@@ -60,15 +61,16 @@ priv fn find_extension_index(units: [u16]) -> u64 {
 }
 
 priv fn copy_wide_cch_guest(dst: u64, cap: u64, src: [u16]) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if cap == 0u64 { return E_INVALIDARG }
     let limit = cap - 1u64
     let copy_len = if src.len() < limit { src.len() } else { limit }
     for i in 0u64..copy_len {
-        port_guest_mem.GuestMemSys.wr_u16(dst + i * 2u64, src[i])
+        let _ = win32_rt_base.wr_u16_io(dst + i * 2u64, src[i])
     }
-    port_guest_mem.GuestMemSys.wr_u16(dst + copy_len * 2u64, 0u16)
+    let _ = win32_rt_base.wr_u16_io(dst + copy_len * 2u64, 0u16)
     if src.len() >= cap { HRESULT_INSUFFICIENT_BUFFER } else { S_OK }
 }
 
@@ -109,7 +111,8 @@ priv fn split_parent_and_leaf(win_path: str) -> Option<(str, str)> {
 }
 
 priv fn write_find_data_from_bhfi(find_data: u64, info: [u8; 52], file_name: [u16]) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let _ = guest_zero(find_data, FIND_DATA_EX_SIZE)
     let attrs = read_le_u32_slice(info, 0u64) ?? 0u32
@@ -121,14 +124,14 @@ priv fn write_find_data_from_bhfi(find_data: u64, info: [u8; 52], file_name: [u1
     let idx_hi = read_le_u32_slice(info, 44u64) ?? 0u32
     let idx_lo = read_le_u32_slice(info, 48u64) ?? 0u32
 
-    port_guest_mem.GuestMemSys.wr_u32(find_data, attrs)
-    port_guest_mem.GuestMemSys.wr_u64(find_data + 4u64, ct)
-    port_guest_mem.GuestMemSys.wr_u64(find_data + 12u64, at)
-    port_guest_mem.GuestMemSys.wr_u64(find_data + 20u64, wt)
-    port_guest_mem.GuestMemSys.wr_u32(find_data + 28u64, sz_hi)
-    port_guest_mem.GuestMemSys.wr_u32(find_data + 32u64, sz_lo)
-    port_guest_mem.GuestMemSys.wr_u32(find_data + FILE_ID_OFFSET, idx_lo)
-    port_guest_mem.GuestMemSys.wr_u32(find_data + FILE_ID_OFFSET + 4u64, idx_hi)
+    let _ = win32_rt_base.wr_u32_io(find_data, attrs)
+    let _ = win32_rt_base.wr_u64_io(find_data + 4u64, ct)
+    let _ = win32_rt_base.wr_u64_io(find_data + 12u64, at)
+    let _ = win32_rt_base.wr_u64_io(find_data + 20u64, wt)
+    let _ = win32_rt_base.wr_u32_io(find_data + 28u64, sz_hi)
+    let _ = win32_rt_base.wr_u32_io(find_data + 32u64, sz_lo)
+    let _ = win32_rt_base.wr_u32_io(find_data + FILE_ID_OFFSET, idx_lo)
+    let _ = win32_rt_base.wr_u32_io(find_data + FILE_ID_OFFSET + 4u64, idx_hi)
     copy_wide_cch_guest(find_data + C_FILE_NAME_OFFSET, C_FILE_NAME_CAP, file_name)
 }
 
@@ -136,7 +139,7 @@ priv fn get_find_data_from_file_info_units(
     units: [u16],
     handle_out: u64,
     find_data: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
     if units.is_empty() { return HRESULT_PATH_NOT_FOUND }
     let path_str = utf16_units_to_str_lossy(units)
     let handle = match WinStorageEHost.create_file_read_attrs(path_str) {
@@ -157,7 +160,7 @@ priv fn get_find_data_from_file_info_units(
         return hr
     }
     if handle_out != 0u64 {
-        port_guest_mem.GuestMemSys.wr_u64(handle_out, handle)
+        let _ = win32_rt_base.wr_u64_io(handle_out, handle)
     } else {
         WinStorageEHost.close_handle(handle)
     }
@@ -169,10 +172,10 @@ priv fn get_find_data_from_file_info_by_handle(
     path_va: u64,
     handle_out: u64,
     find_data: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
     if handle_out != 0u64 {
         if !writable_guest(state, handle_out, 8u64) { return E_POINTER }
-        port_guest_mem.GuestMemSys.wr_u64(handle_out, 0u64)
+        let _ = win32_rt_base.wr_u64_io(handle_out, 0u64)
     }
     if !writable_guest(state, find_data, FIND_DATA_EX_SIZE) { return E_POINTER }
     let _ = guest_zero(find_data, FIND_DATA_EX_SIZE)
@@ -188,7 +191,7 @@ priv fn get_find_data_for_path(
     path_va: u64,
     flags: u32,
     find_data: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
     if !writable_guest(state, find_data, FIND_DATA_EX_SIZE) { return E_POINTER }
     let _ = guest_zero(find_data, FIND_DATA_EX_SIZE)
     let units = match read_wide_units_checked(path_va, MAX_WIDE_INPUT) {
@@ -299,7 +302,8 @@ priv fn check_class_ext_flags(
 }
 
 priv fn hide_extension(state: WinStorageEState, path_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     let units = match read_wide_units_checked(path_va, MAX_WIDE_INPUT) {
         .Ok(u) => u
@@ -329,16 +333,17 @@ priv fn hide_extension(state: WinStorageEState, path_va: u64) -> i32 needs {
         let .Some(boff) = checked_mul64(ext_idx, 2u64) else { return HRESULT_ACCESS_DENIED }
         let .Some(dot_va) = checked_add64(path_va, boff) else { return HRESULT_ACCESS_DENIED }
         if !writable_guest(state, dot_va, 2u64) { return HRESULT_ACCESS_DENIED }
-        port_guest_mem.GuestMemSys.wr_u16(dot_va, 0u16)
+        let _ = win32_rt_base.wr_u16_io(dot_va, 0u16)
     }
     S_OK
 }
 
 priv fn get_thread_flags(state: WinStorageEState, mask: u32, flags_out: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     if !writable_guest(state, flags_out, 4u64) { return E_POINTER }
-    port_guest_mem.GuestMemSys.wr_u32(flags_out, 0u32)
+    let _ = win32_rt_base.wr_u32_io(flags_out, 0u32)
     let slot = state.thread_flags_tls
     if slot == TLS_INIT_FAILED { return E_FAIL }
     if slot == TLS_OUT_OF_INDEXES { return S_OK }
@@ -346,7 +351,7 @@ priv fn get_thread_flags(state: WinStorageEState, mask: u32, flags_out: u64) -> 
         .Ok(v) => v
         .Err(code) => return hresult_from_win32(code)
     }
-    port_guest_mem.GuestMemSys.wr_u32(flags_out, low_u32(raw) & mask)
+    let _ = win32_rt_base.wr_u32_io(flags_out, low_u32(raw) & mask)
     S_OK
 }
 
@@ -375,7 +380,8 @@ priv fn set_thread_flags(mut state: WinStorageEState, mask: u32, flags: u32) -> 
 }
 
 priv fn is_name_listed_under_key(name_va: u64, subkey_va: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     let .Ok(name_units) = read_wide_units_checked(name_va, MAX_WIDE_INPUT) else { return 0u32 }
     let .Ok(sub_units) = read_wide_units_checked(subkey_va, MAX_WIDE_INPUT) else { return 0u32 }
@@ -410,7 +416,8 @@ priv fn is_name_listed_under_key(name_va: u64, subkey_va: u64) -> u32 needs {
 }
 
 priv fn path_compare_paths_impl(parent_or_csidl: u64, child_va: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     let .Ok(child_units) = read_wide_units_checked(child_va, MAX_WIDE_INPUT) else { return PCP_FAIL }
     let parent_units = if parent_or_csidl < 0x10000u64 {
@@ -552,7 +559,7 @@ priv fn create_unique_name_impl(
     attributes: u32,
     template_type: u32,
     unique_name_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
     if prepare_out_ptr(state, unique_name_out) is .Err(hr) { return hr }
     if !readable_iface_slots(parent, 6u64) { return E_INVALIDARG }
     let desired = match read_wide_units_checked(desired_name_va, MAX_WIDE_INPUT) {
@@ -584,9 +591,9 @@ priv fn create_unique_name_impl(
         .Ok(h) => h
         .Err(_) => E_FAIL
     }
-    let handler = port_guest_mem.GuestMemSys.rd_u64(sc + 32u64)
+    let handler = (win32_rt_base.rd_u64_io(sc + 32u64) ?? 0u64)
     if bind_hr >= 0i32 && handler != 0u64 {
-        port_guest_mem.GuestMemSys.wr_u64(sc + 40u64, 0u64)
+        let _ = win32_rt_base.wr_u64_io(sc + 40u64, 0u64)
         let custom_hr = if readable_iface_slots(handler, 7u64) {
             let c_args: [u64; 4] = [base_va, ext_va, tmpl_va, sc + 40u64]
             match invoke_com_hr(mut state, handler, 6u64, c_args) {
@@ -596,7 +603,7 @@ priv fn create_unique_name_impl(
         } else {
             E_FAIL
         }
-        let custom_out = port_guest_mem.GuestMemSys.rd_u64(sc + 40u64)
+        let custom_out = (win32_rt_base.rd_u64_io(sc + 40u64) ?? 0u64)
         com_release_quiet(mut state, handler)
         if custom_hr >= 0i32 {
             priv_free(mut state, base_va)
@@ -608,7 +615,7 @@ priv fn create_unique_name_impl(
                 task_free(mut state, custom_out)
                 return E_POINTER
             }
-            port_guest_mem.GuestMemSys.wr_u64(unique_name_out, custom_out)
+            let _ = win32_rt_base.wr_u64_io(unique_name_out, custom_out)
             return custom_hr
         }
         if custom_out != 0u64 { task_free(mut state, custom_out) }
@@ -625,10 +632,10 @@ priv fn create_unique_name_impl(
     priv_free(mut state, tmpl_va)
 
     // Verify parent exposes a filesystem path.
-    port_guest_mem.GuestMemSys.wr_u64(sc, 0u64)
+    let _ = win32_rt_base.wr_u64_io(sc, 0u64)
     let dn_args: [u64; 2] = [SIGDN_FILESYSPATH, sc]
     let path_hr = com_call_hr_flat(mut state, parent, 5u64, dn_args)
-    let parent_path = port_guest_mem.GuestMemSys.rd_u64(sc)
+    let parent_path = (win32_rt_base.rd_u64_io(sc) ?? 0u64)
     priv_free(mut state, sc)
     if path_hr < 0i32 || parent_path == 0u64 {
         return if path_hr < 0i32 { path_hr } else { E_FAIL }
@@ -654,7 +661,7 @@ priv fn create_unique_name_impl(
                     task_free(mut state, mem)
                     return E_POINTER
                 }
-                port_guest_mem.GuestMemSys.wr_u64(unique_name_out, mem)
+                let _ = win32_rt_base.wr_u64_io(unique_name_out, mem)
                 return S_OK
             } else {
                 return probe_hr

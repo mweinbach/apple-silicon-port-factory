@@ -43,7 +43,7 @@ priv const G_OFF_AF_NOT_REDIRECTED: u64 = 0x140u64 // [u32; 181] = 724 bytes (0x
 priv const G_SLAB_BYTES: u64 = 0x420u64
 priv const NOT_REDIRECTED_COUNT: u64 = 181u64
 
-priv fn ensure_globals_slab(mut st: WinstorageAState) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn ensure_globals_slab(mut st: WinstorageAState) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if st.destroyed { return 0u64 }
     if st.globals_page_va != 0u64 { return st.globals_page_va }
     let ps = port_guest_mem.page_size()
@@ -80,7 +80,7 @@ priv fn init_cs_at(va: u64) needs { port_guest_mem.GuestMemSys, WinstorageAHost 
 pub fn dispatch_global_getter(
     mut st: WinstorageAState,
     idx: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     if idx == 25u32 {
         return tls_thread_flags_va(mut st)
     }
@@ -133,7 +133,7 @@ pub fn dispatch_global_getter(
 
 /// Return the shared `DWORD` VA for `Global_WindowsStorage_tlsThreadFlags`
 /// (shared with sibling slice `0x76` `storage_path::GetThreadFlags` / `SetThreadFlags`).
-pub fn tls_thread_flags_va(mut st: WinstorageAState) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+pub fn tls_thread_flags_va(mut st: WinstorageAState) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     if WinstorageAHost.globals_tls_thread_flags_va() is .Handled(va) {
         if va != 0u64 { return va }
     }
@@ -146,7 +146,7 @@ pub fn tls_thread_flags_va(mut st: WinstorageAState) -> u64 needs { port_guest_m
 @overflow(wrap)
 priv fn wrap_add_u32(a: u32, b: u32) -> u32 { a + b }
 
-pub fn next_change_id(mut st: WinstorageAState) -> u32 needs { port_guest_mem.GuestMemSys } {
+pub fn next_change_id(mut st: WinstorageAState) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let base = ensure_globals_slab(mut st)
     if base == 0u64 { return 0u32 }
     let va = base + G_OFF_UL_NEXT_ID
@@ -157,16 +157,23 @@ pub fn next_change_id(mut st: WinstorageAState) -> u32 needs { port_guest_mem.Gu
 }
 
 /// Mirror `globals::publish_notify_window` (`Global_WindowsStorage_hwndSCN`).
-pub fn publish_notify_window(mut st: WinstorageAState, hwnd: u64) needs { port_guest_mem.GuestMemSys } {
+pub fn publish_notify_window(mut st: WinstorageAState, hwnd: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let base = ensure_globals_slab(mut st)
     if base == 0u64 { return }
     let _ = guest_wr_u64(base + G_OFF_HWND_SCN, hwnd)
 }
 
 /// Mirror `globals::explorer_server_mode` (`esServerMode == 3`).
-pub fn explorer_server_mode(st: WinstorageAState) -> bool needs { port_guest_mem.GuestMemSys } {
+pub fn explorer_server_mode_io(st: WinstorageAState) -> bool needs { win32_rt_base.GuestIo } {
     if st.globals_page_va == 0u64 || st.destroyed { return false }
     (guest_rd_u32(st.globals_page_va + G_OFF_ES_SERVER_MODE) ?? 0u32) == 3u32
+}
+
+/// Mirror `globals::explorer_server_mode` (`esServerMode == 3`).
+pub fn explorer_server_mode(st: WinstorageAState) -> bool needs { port_guest_mem.GuestMemSys } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        explorer_server_mode_io(st)
+    }
 }
 
 /// Mirror `globals::publish_images` for system image list initialization.
@@ -175,7 +182,7 @@ pub fn publish_images(
     handles: [u64; 5],
     count: u64,
     tid: u32,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let base = ensure_globals_slab(mut st)
     if base == 0u64 { return }
     let _ = guest_wr_u32(base + G_OFF_DW_THREAD_INIT, tid)

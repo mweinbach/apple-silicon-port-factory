@@ -89,7 +89,7 @@ priv fn new_web_browser_data() -> WebBrowserData {
 priv fn release_web_browser_data(
     mut st: WebXml2State,
     did: u32,
-) needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     let i = did.to_u64()
     if i >= st.web_browsers.len() || !st.web_browsers[i].live { return }
     st.web_browsers[i].live = false
@@ -104,7 +104,7 @@ priv fn release_web_browser_data(
 
 priv fn spawn_web_browser(
     mut st: WebXml2State,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let did = low_u32(st.web_browsers.len())
     st.web_browsers.push(new_web_browser_data())
     let res = spawn_com_single(mut st, DLL_GRP_IEFRAME, .WebBrowser, IFACE_WEB_BROWSER2, did)
@@ -116,7 +116,7 @@ priv fn spawn_web_browser(
 
 priv fn spawn_url_history(
     mut st: WebXml2State,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let did = low_u32(st.url_histories.len())
     st.url_histories.push(UrlHistoryData { live: true, entries: Map.new() })
     let res = spawn_com_single(mut st, DLL_GRP_IEFRAME, .UrlHistory, IFACE_URL_HISTORY, did)
@@ -128,7 +128,7 @@ priv fn spawn_url_history(
 
 priv fn spawn_shortcut(
     mut st: WebXml2State,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let did = low_u32(st.shortcuts.len())
     st.shortcuts.push(ShortcutData { live: true, url: "" })
     let res = spawn_com_single(mut st, DLL_GRP_IEFRAME, .InternetShortcut, IFACE_SHORTCUT, did)
@@ -151,7 +151,7 @@ priv fn wb_replace_doc(
     mut st: WebXml2State,
     i: u64,
     url: str,
-) needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     let new_doc = create_html_document(mut st, .Some(url.clone())) ?? 0u64
     let old_doc = st.web_browsers[i].document_va
     st.web_browsers[i].document_va = new_doc
@@ -164,7 +164,7 @@ priv fn wb_navigate_to(
     mut st: WebXml2State,
     i: u64,
     url: str,
-) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     if st.web_browsers[i].history_idx is .Some(idx) {
         let keep = idx + 1u64
         while st.web_browsers[i].history.len() > keep {
@@ -180,13 +180,13 @@ priv fn wb_navigate_to(
     S_OK
 }
 
-priv fn wr_vbool(out: u64, b: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn wr_vbool(out: u64, b: bool) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out == 0u64 { return E_POINTER }
     let _ = guest_wr_i16(out, if b { VARIANT_TRUE } else { VARIANT_FALSE })
     S_OK
 }
 
-priv fn wr_i32_ptr(out: u64, v: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn wr_i32_ptr(out: u64, v: i32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out == 0u64 { return E_POINTER }
     let _ = guest_wr_i32(out, v)
     S_OK
@@ -196,7 +196,7 @@ priv fn dispatch_vt_web_browser(
     mut st: WebXml2State,
     rel: u32,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     let this = a.rcx
     let .Some(did) = resolve_kind_data(st, this, .WebBrowser) else { return E_INVALIDARG }
     let i = did.to_u64()
@@ -427,7 +427,7 @@ priv fn dispatch_vt_ieframe(
     mut st: WebXml2State,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     if slot >= VT_WB_BASE && slot < VT_WB_BASE + 64u32 {
         return hr_some(dispatch_vt_web_browser(mut st, slot - VT_WB_BASE, a))
     }
@@ -527,7 +527,7 @@ priv fn ieframe_dll_get_class_object(
     rclsid: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(clsid) = read_guid(rclsid) else { return E_INVALIDARG }
@@ -554,7 +554,7 @@ priv fn ieframe_dll_get_class_object(
 
 priv fn ieframe_get_writeable_hkcu(
     pkey: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     if pkey == 0u64 { return E_INVALIDARG }
     write_null_out(pkey)
     let r = WebXml2Host.reg_create_key_ex_w(
@@ -586,7 +586,7 @@ priv fn ieframe_set_query_net_session_count(mut st: WebXml2State, op: u32) -> i3
 
 priv fn ieframe_is_protected_mode_process(
     pb: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pb == 0u64 { return E_INVALIDARG }
     let _ = guest_wr_i32(pb, WIN32_FALSE)
     S_OK
@@ -597,7 +597,7 @@ priv fn ieframe_set_protected_mode_cookie(
     url_va: u64,
     name_va: u64,
     data_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if url_va == 0u64 || data_va == 0u64 {
         return hresult_from_win32(ERROR_INVALID_PARAMETER)
     }
@@ -640,7 +640,7 @@ priv fn ieframe_get_protected_mode_cookie(
     name_va: u64,
     out_va: u64,
     pcch_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if url_va == 0u64 || pcch_va == 0u64 {
         return hresult_from_win32(ERROR_INVALID_PARAMETER)
     }

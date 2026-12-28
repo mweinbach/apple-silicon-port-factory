@@ -130,23 +130,23 @@ priv struct ConfirmOp {
     c_remaining_items: u32
 }
 
-priv fn read_confirm_op(pco: u64) -> ConfirmOp needs { port_guest_mem.GuestMemSys } {
+priv fn read_confirm_op(pco: u64) -> ConfirmOp needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let b = pco + 8u64 // skip cbSize (4) + pad (4)
     ConfirmOp {
-        dw_flags: port_guest_mem.GuestMemSys.rd_u32(b + 0x00u64)
-        stg_op: port_guest_mem.GuestMemSys.rd_u32(b + 0x04u64)
-        is_folder: port_guest_mem.GuestMemSys.rd_u32(b + 0x08u64)
+        dw_flags: (win32_rt_base.rd_u32_io(b + 0x00u64) ?? 0u32)
+        stg_op: (win32_rt_base.rd_u32_io(b + 0x04u64) ?? 0u32)
+        is_folder: (win32_rt_base.rd_u32_io(b + 0x08u64) ?? 0u32)
         cop: guest_read_guid_raw(b + 0x0Cu64)
-        item_index: port_guest_mem.GuestMemSys.rd_u32(b + 0x1Cu64)
-        item_total: port_guest_mem.GuestMemSys.rd_u32(b + 0x20u64)
-        c_items: port_guest_mem.GuestMemSys.rd_u32(b + 0x24u64)
-        psi_item: port_guest_mem.GuestMemSys.rd_u64(b + 0x28u64)
-        psi_dest: port_guest_mem.GuestMemSys.rd_u64(b + 0x30u64)
-        hr_error: port_guest_mem.GuestMemSys.rd_u32(b + 0x38u64).cast_signed()
-        psz_msg: port_guest_mem.GuestMemSys.rd_u64(b + 0x40u64)
-        p_auto_retry: port_guest_mem.GuestMemSys.rd_u64(b + 0x48u64)
-        hwnd_owner: port_guest_mem.GuestMemSys.rd_u64(b + 0x50u64)
-        c_remaining_items: port_guest_mem.GuestMemSys.rd_u32(b + 0x58u64)
+        item_index: (win32_rt_base.rd_u32_io(b + 0x1Cu64) ?? 0u32)
+        item_total: (win32_rt_base.rd_u32_io(b + 0x20u64) ?? 0u32)
+        c_items: (win32_rt_base.rd_u32_io(b + 0x24u64) ?? 0u32)
+        psi_item: (win32_rt_base.rd_u64_io(b + 0x28u64) ?? 0u64)
+        psi_dest: (win32_rt_base.rd_u64_io(b + 0x30u64) ?? 0u64)
+        hr_error: (win32_rt_base.rd_u32_io(b + 0x38u64) ?? 0u32).cast_signed()
+        psz_msg: (win32_rt_base.rd_u64_io(b + 0x40u64) ?? 0u64)
+        p_auto_retry: (win32_rt_base.rd_u64_io(b + 0x48u64) ?? 0u64)
+        hwnd_owner: (win32_rt_base.rd_u64_io(b + 0x50u64) ?? 0u64)
+        c_remaining_items: (win32_rt_base.rd_u32_io(b + 0x58u64) ?? 0u32)
     }
 }
 
@@ -199,7 +199,8 @@ priv fn resolve_dialog_id(dlg_id: u32, dw_flags: u32) -> u32 {
 // ---------------------------------------------------------------------------
 
 priv fn qi_shell_item2(mut state: WinStorageCState, item: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost
+    port_guest_mem.GuestMemSys, WinStorageCHost,
+    win32_rt_base.GuestIo
 } {
     if item == 0u64 { return .Err(E_POINTER) }
     if validate_com_method(item, 0u64) is .Err(hr) { return .Err(hr) }
@@ -210,13 +211,14 @@ priv fn qi_shell_item2(mut state: WinStorageCState, item: u64) -> Result<u64, i3
 }
 
 priv fn query_item_display_name(mut state: WinStorageCState, item: u64, sigdn: u32) -> Option<Vec<u16>> needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost
+    port_guest_mem.GuestMemSys, WinStorageCHost,
+    win32_rt_base.GuestIo
 } {
     if item == 0u64 || validate_com_method(item, 5u64).is_err() { return .None }
     let sc = priv_alloc_zero(mut state, 8u64)
     if sc == 0u64 { return .None }
     let hr = com_call_hr(mut state, item, 5u64, [sigdn.to_u64(), sc])
-    let raw = port_guest_mem.GuestMemSys.rd_u64(sc)
+    let raw = (win32_rt_base.rd_u64_io(sc) ?? 0u64)
     priv_free(mut state, sc)
     if hr < 0i32 || raw == 0u64 { return .None }
     let txt = read_guest_wide_bounded(raw, CONFIRM_MAX_GUEST_STR_CCH)
@@ -229,7 +231,7 @@ priv fn query_item2_string_prop(
     item2: u64,
     fmtid: port_bytes.Guid,
     pid: u32,
-) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, WinStorageCHost, win32_rt_base.GuestIo } {
     if item2 == 0u64 || validate_com_method(item2, 17u64).is_err() { return .None }
     let pk = priv_write_pkey(mut state, fmtid, pid)
     let sc = priv_alloc_zero(mut state, 8u64)
@@ -239,7 +241,7 @@ priv fn query_item2_string_prop(
         return .None
     }
     let hr = com_call_hr(mut state, item2, 17u64, [pk, sc])
-    let raw = port_guest_mem.GuestMemSys.rd_u64(sc)
+    let raw = (win32_rt_base.rd_u64_io(sc) ?? 0u64)
     priv_free(mut state, pk)
     priv_free(mut state, sc)
     if hr < 0i32 || raw == 0u64 { return .None }
@@ -249,7 +251,8 @@ priv fn query_item2_string_prop(
 }
 
 priv fn query_item_parent_path(mut state: WinStorageCState, item2: u64) -> Option<Vec<u16>> needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost
+    port_guest_mem.GuestMemSys, WinStorageCHost,
+    win32_rt_base.GuestIo
 } {
     if query_item2_string_prop(mut state, item2, PKEY_FMT_FOLDER_PATH, 6u32) is .Some(s) {
         return .Some(move s)
@@ -258,7 +261,7 @@ priv fn query_item_parent_path(mut state: WinStorageCState, item2: u64) -> Optio
     let sc = priv_alloc_zero(mut state, 8u64)
     if sc == 0u64 { return .None }
     let hr = com_call_hr(mut state, item2, 4u64, [sc])
-    let parent = port_guest_mem.GuestMemSys.rd_u64(sc)
+    let parent = (win32_rt_base.rd_u64_io(sc) ?? 0u64)
     priv_free(mut state, sc)
     if hr < 0i32 || parent == 0u64 { return .None }
     let res: Option<Vec<u16>> = match query_item_display_name(mut state, parent, SIGDN_FILESYSPATH) {
@@ -282,7 +285,7 @@ priv fn load_confirm_item(
     psi: u64,
     load_owner: bool,
     store_id: u64,
-) -> Result<LoadedConfirmItem, i32> needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+) -> Result<LoadedConfirmItem, i32> needs { port_guest_mem.GuestMemSys, WinStorageCHost, win32_rt_base.GuestIo } {
     if psi == 0u64 {
         return .Ok(LoadedConfirmItem { has_name: false, name: [], has_owner: false, owner: [], item2: 0u64 })
     }
@@ -661,7 +664,7 @@ pub fn dispatch_confirm_dialog_proc(
     msg: u32,
     wp: u64,
     lp: i64,
-) -> i64 needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+) -> i64 needs { port_guest_mem.GuestMemSys, WinStorageCHost, win32_rt_base.GuestIo } {
     if state.destroyed { return 0i64 }
     let .Some(idx) = find_confirm_session_for_msg(state, hwnd, msg, lp) else { return 0i64 }
     let snap = state.active_confirm_dialogs[idx]
@@ -689,7 +692,7 @@ pub fn dispatch_confirm_dialog_proc(
             let iv = priv_alloc_zero(mut state, 4u64)
             if iv != 0u64 {
                 let hr = com_call_hr(mut state, snap.auto_retry, 3u64, [iv])
-                let interval_ms = port_guest_mem.GuestMemSys.rd_u32(iv)
+                let interval_ms = (win32_rt_base.rd_u32_io(iv) ?? 0u32)
                 priv_free(mut state, iv)
                 if hr >= 0i32 {
                     let tid = WinStorageCHost.set_timer(hwnd, AUTO_RETRY_TIMER_ID, interval_ms)
@@ -726,7 +729,7 @@ pub fn dispatch_confirm_dialog_proc(
                 let hv = priv_alloc_zero(mut state, 8u64)
                 if hv != 0u64 {
                     let hr = com_call_hr(mut state, snap.file_in_use, 6u64, [hv])
-                    let target_hwnd = port_guest_mem.GuestMemSys.rd_u64(hv)
+                    let target_hwnd = (win32_rt_base.rd_u64_io(hv) ?? 0u64)
                     priv_free(mut state, hv)
                     if hr >= 0i32 && target_hwnd != 0u64 {
                         WinStorageCHost.set_foreground_window(target_hwnd)
@@ -825,7 +828,7 @@ priv fn prepare_conflict_proxy_plan(
     op: ConfirmOp,
     dw_flags: u32,
     store_id: u64,
-) -> Result<DialogPlan, i32> needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+) -> Result<DialogPlan, i32> needs { port_guest_mem.GuestMemSys, WinStorageCHost, win32_rt_base.GuestIo } {
     let item1 = match qi_shell_item2(mut state, op.psi_item) {
         .Ok(p) => p
         .Err(hr) => return .Err(hr)
@@ -915,7 +918,7 @@ priv fn prepare_transfer_confirmation_plan(
     has_msg: bool,
     msg_units: [u16],
     store_id: u64,
-) -> Result<(DialogPlan, u64), i32> needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+) -> Result<(DialogPlan, u64), i32> needs { port_guest_mem.GuestMemSys, WinStorageCHost, win32_rt_base.GuestIo } {
     let dw_flags = dw_flags_in
     let dlg_id: u32 = 0u32
     let title_id: u32 = 0u32
@@ -1108,7 +1111,7 @@ priv fn prepare_transfer_confirmation_plan(
                         let cv = priv_alloc_zero(mut state, 4u64)
                         if cv != 0u64 {
                             let hrc = com_call_hr(mut state, pfiu, 5u64, [cv])
-                            let caps = port_guest_mem.GuestMemSys.rd_u32(cv)
+                            let caps = (win32_rt_base.rd_u32_io(cv) ?? 0u32)
                             priv_free(mut state, cv)
                             if hrc >= 0i32 {
                                 if (caps & OF_CAP_CANCLOSE) != 0u32 {
@@ -1126,13 +1129,13 @@ priv fn prepare_transfer_confirmation_plan(
                         let sc = priv_alloc_zero(mut state, 12u64)
                         if sc != 0u64 {
                             let hr_app = com_call_hr(mut state, pfiu, 3u64, [sc])
-                            let app_raw = port_guest_mem.GuestMemSys.rd_u64(sc)
+                            let app_raw = (win32_rt_base.rd_u64_io(sc) ?? 0u64)
                             if hr_app >= 0i32 && app_raw != 0u64 {
                                 let app_opt = read_guest_wide_bounded(app_raw, CONFIRM_MAX_GUEST_STR_CCH)
                                 task_free(mut state, app_raw)
-                                port_guest_mem.GuestMemSys.wr_u32(sc + 8u64, 2u32)
+                                let _ = win32_rt_base.wr_u32_io(sc + 8u64, 2u32)
                                 let hr_u = com_call_hr(mut state, pfiu, 4u64, [sc + 8u64])
-                                let usage = port_guest_mem.GuestMemSys.rd_u32(sc + 8u64)
+                                let usage = (win32_rt_base.rd_u32_io(sc + 8u64) ?? 0u32)
                                 if hr_u >= 0i32 {
                                     let base_id = if usage == 0u32 { 0x41ADu32 } else if usage == 1u32 { 0x41AEu32 } else { 0x41ACu32 }
                                     let in_use_id = base_id + (if is_dir_flag != 0u32 { 4u32 } else { 0u32 })
@@ -1304,7 +1307,7 @@ pub fn storage_sh_confirm_operation(
     pco: u64,
     p_response: u64,
     pf_all: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost, win32_rt_base.GuestIo } {
     if state.confirm_callback_depth >= CONFIRM_MAX_CALLBACK_DEPTH { return E_FAIL }
     state.confirm_callback_depth += 1u32
     let hr = storage_sh_confirm_operation_inner(mut state, pco, p_response, pf_all)
@@ -1317,10 +1320,10 @@ priv fn storage_sh_confirm_operation_inner(
     pco: u64,
     p_response: u64,
     pf_all: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost, win32_rt_base.GuestIo } {
     if pco == 0u64 { return E_INVALIDARG }
     if !readable_range(pco, 4u64) { return hresult_from_win32_strict(ERROR_NOACCESS) }
-    let cb_size = port_guest_mem.GuestMemSys.rd_u32(pco).to_u64()
+    let cb_size = (win32_rt_base.rd_u32_io(pco) ?? 0u32).to_u64()
     if cb_size != CONFIRMOP_WITH_SIZE_BYTES { return E_INVALIDARG }
     if !readable_range(pco, CONFIRMOP_WITH_SIZE_BYTES) { return hresult_from_win32_strict(ERROR_NOACCESS) }
 
@@ -1389,9 +1392,9 @@ priv fn storage_sh_confirm_operation_inner(
     if !writable_guest(state, p_response, 4u64) { return hresult_from_win32_strict(ERROR_NOACCESS) }
     if pf_all != 0u64 && !writable_guest(state, pf_all, 4u64) { return hresult_from_win32_strict(ERROR_NOACCESS) }
 
-    port_guest_mem.GuestMemSys.wr_u32(p_response, response)
+    let _ = win32_rt_base.wr_u32_io(p_response, response)
     if pf_all != 0u64 {
-        port_guest_mem.GuestMemSys.wr_u32(pf_all, f_all.cast_unsigned())
+        let _ = win32_rt_base.wr_u32_io(pf_all, f_all.cast_unsigned())
     }
     S_OK
 }

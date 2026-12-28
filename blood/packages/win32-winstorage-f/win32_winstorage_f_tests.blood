@@ -93,7 +93,7 @@ priv fn t_arena(cfg: u64, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys 
     cur
 }
 
-priv fn t_wide(mut st: WinStorageFState, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_wide(mut st: WinStorageFState, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = alloc_priv_wide_str(mut st, s)
     assert(p != 0u64)
     p
@@ -132,7 +132,7 @@ priv fn t_read_wide(ptr: u64) -> str needs { port_guest_mem.GuestMemSys } {
 }
 
 priv fn t_guid(mut st: WinStorageFState, g: port_bytes.Guid) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys, win32_rt_base.GuestIo
 } {
     let p = t_alloc(mut st, 16u64)
     guest_write_guid_raw(p, g)
@@ -140,7 +140,7 @@ priv fn t_guid(mut st: WinStorageFState, g: port_bytes.Guid) -> u64 needs {
 }
 
 priv fn t_pkey(mut st: WinStorageFState, pk: PropertyKey) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys, win32_rt_base.GuestIo
 } {
     let p = t_alloc(mut st, 24u64)
     guest_write_pkey_raw(p, pk)
@@ -208,13 +208,13 @@ priv fn t_hr(raw: Option<u64>) -> i32 {
 }
 
 priv fn t_vcall(mut st: WinStorageFState, obj: u64, slot: u64, extra: [u64]) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost
+    port_guest_mem.GuestMemSys, WinStorageFHost, win32_rt_base.GuestIo
 } {
     com_call_hr(mut st, obj, slot, extra)
 }
 
 priv fn t_vcall_u32(mut st: WinStorageFState, obj: u64, slot: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost
+    port_guest_mem.GuestMemSys, WinStorageFHost, win32_rt_base.GuestIo
 } {
     let empty: [u64; 0] = []
     match com_call_checked(mut st, obj, slot, empty) {
@@ -332,7 +332,7 @@ priv fn t_build_pe_with_string_block(block_id: u16, block: [u8]) -> Vec<u8> {
 }
 
 priv fn t_mock_prop_store(obj: u64, slot: u64, a1: u64, a2: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys, win32_rt_base.GuestIo
 } {
     let cnt = t_rd(obj, 0x18u64)
     if slot == 3u64 {
@@ -384,7 +384,7 @@ priv fn t_mock_prop_store(obj: u64, slot: u64, a1: u64, a2: u64) -> u64 needs {
 }
 
 priv fn t_dispatch_mock(cfg: u64, obj: u64, slot: u64, args: [u64]) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys, win32_rt_base.GuestIo
 } {
     let kind = t_rd(obj, 0x08u64)
     let a1 = if args.len() > 1u64 { args[1u64] } else { 0u64 }
@@ -670,7 +670,7 @@ priv fn t_dispatch_mock(cfg: u64, obj: u64, slot: u64, args: [u64]) -> u64 needs
     hr_rax(E_NOTIMPL)
 }
 
-priv layer MockWsHost(cfg: u64): WinStorageFHost needs { port_guest_mem.GuestMemSys } {
+priv layer MockWsHost(cfg: u64): WinStorageFHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
         let extra = t_rd(cfg, 0x138u64)
         is_valid_guest_span(addr, len) && addr != T_BAD_VA && (extra == 0u64 || addr != extra)
@@ -1067,7 +1067,7 @@ test "registration exports ordinals and band contract" {
 }
 
 test "lifecycle destroy idempotent and fail closed unavailable host" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = new()
         assert(!st.is_destroyed())
         assert(data_exports(st).len() == 0u64)
@@ -1110,7 +1110,7 @@ test "lifecycle destroy idempotent and fail closed unavailable host" {
 // ---------------------------------------------------------------------------
 
 test "dest411 validator flags replace remove and safety gates" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         assert(dest_is_known_list(t_make_dest_v2([], false).view_of()))
         assert(dest_is_known_list(t_make_dest_v2([1u32, 2u32, std.u32.MAX], false).view_of()))
         assert(!dest_is_known_list(t_make_dest_v2([1u32], true).view_of()))
@@ -1148,7 +1148,7 @@ test "dest411 validator flags replace remove and safety gates" {
 }
 
 test "keys448 overwrite modes null slot8 tamper and method watch" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = new()
         let cfg = t_make_cfg(mut st)
         let ks = t_new_obj(cfg, TK_KEY_STORE)
@@ -1202,7 +1202,7 @@ test "keys448 overwrite modes null slot8 tamper and method watch" {
 }
 
 test "undo200 pe rsrc parser formatters compaction and last error" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let blk = t_make_rt_string_block(["zero", "one"])
         let s1 = parse_string_block_slot(blk.view_of(), 1u64, 16u64)
         assert(s1.is_some())

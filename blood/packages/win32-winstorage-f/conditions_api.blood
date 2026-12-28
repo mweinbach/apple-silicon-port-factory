@@ -11,7 +11,7 @@ namespace win32_winstorage_f
 priv fn acquire_condition_factory(
     mut state: WinStorageFState,
     riid: port_bytes.Guid,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinStorageFHost, win32_rt_base.GuestIo } {
     match WinStorageFHost.co_create_instance(CLSID_CONDITION_FACTORY, CLSCTX_INPROC_SERVER, riid) {
         .Ok(p) => if p != 0u64 { .Ok(p) } else { .Err(E_NOINTERFACE) }
         .Err(hr) => {
@@ -21,7 +21,7 @@ priv fn acquire_condition_factory(
                 let hr_fb = create_condition_factory_instance(
                     mut state, CLSID_CONDITION_FACTORY, riid, 0u64, sc,
                 ) ?? REGDB_E_CLASSNOTREG
-                let out = port_guest_mem.GuestMemSys.rd_u64(sc)
+                let out = (win32_rt_base.rd_u64_io(sc) ?? 0u64)
                 priv_free(mut state, sc)
                 if hr_fb >= 0i32 && out != 0u64 { return .Ok(out) }
                 return .Err(if hr_fb < 0i32 { hr_fb } else { E_NOINTERFACE })
@@ -42,7 +42,7 @@ priv fn format_propvariant_for_range(
     propvar_va: u64,
     prefix: str,
     suffix: str,
-) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, WinStorageFHost, win32_rt_base.GuestIo } {
     let raw = match cond_read_pv_checked(propvar_va) {
         .Ok(v) => v
         .Err(hr) => return .Err(hr)
@@ -85,13 +85,14 @@ priv fn format_propvariant_for_range(
 
 /// `#849` `SHCreateConditionFactory(REFIID riid, void **ppv)`.
 priv fn sh_create_condition_factory(mut state: WinStorageFState, riid: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost
+    port_guest_mem.GuestMemSys, WinStorageFHost,
+    win32_rt_base.GuestIo
 } {
     if init_out_ptr(state, ppv) is .Err(hr) { return hr }
     let .Ok(iid) = cond_read_guid(riid) else { return E_INVALIDARG }
     match acquire_condition_factory(mut state, iid) {
         .Ok(p) => {
-            port_guest_mem.GuestMemSys.wr_u64(ppv, p)
+            let _ = win32_rt_base.wr_u64_io(ppv, p)
             S_OK
         }
         .Err(hr) => hr
@@ -112,7 +113,7 @@ priv fn sh_create_leaf_condition_ex(
     pcf: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost, win32_rt_base.GuestIo } {
     if init_out_ptr(state, ppv) is .Err(hr) { return hr }
     if !readable_iface(state, pcf, 15u64) { return E_INVALIDARG }
     if read_guest_pkey(propkey).is_none() || cond_read_pv_checked(propvar).is_err() || cond_read_guid(riid).is_err() {
@@ -133,9 +134,9 @@ priv fn sh_create_leaf_condition_ex(
         mut state, pcf, 14u64,
         [propkey, cop.to_u64(), propvar, vtype, locale, p_pt, p_ot, p_vt, CONDITION_CREATION_DEFAULT.to_u64(), riid, out_va],
     )
-    let local = port_guest_mem.GuestMemSys.rd_u64(out_va)
+    let local = (win32_rt_base.rd_u64_io(out_va) ?? 0u64)
     priv_free(mut state, out_va)
-    if hr >= 0i32 { port_guest_mem.GuestMemSys.wr_u64(ppv, local) }
+    if hr >= 0i32 { let _ = win32_rt_base.wr_u64_io(ppv, local) }
     hr
 }
 
@@ -148,7 +149,7 @@ priv fn sh_create_leaf_condition(
     locale: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost, win32_rt_base.GuestIo } {
     if init_out_ptr(state, ppv) is .Err(hr) { return hr }
     if read_guest_pkey(propkey).is_none() || cond_read_pv_checked(propvar).is_err()
         || cond_read_guid(riid).is_err() || cond_read_opt_wide(locale).is_err()
@@ -172,16 +173,16 @@ priv fn sh_create_and_or_condition_ex(
     pcf: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost, win32_rt_base.GuestIo } {
     if init_out_ptr(state, ppv) is .Err(hr) { return hr }
     if !readable_iface(state, pcf, 10u64) || cond_read_guid(riid).is_err() { return E_INVALIDARG }
     if poa != 0u64 && !readable_iface(state, poa, 5u64) { return E_INVALIDARG }
     let out_va = priv_alloc_zero(mut state, 8u64)
     if out_va == 0u64 { return E_OUTOFMEMORY }
     let hr = cond_call_hr(mut state, pcf, 9u64, [ct.to_u64(), poa, CONDITION_CREATION_DEFAULT.to_u64(), riid, out_va])
-    let local = port_guest_mem.GuestMemSys.rd_u64(out_va)
+    let local = (win32_rt_base.rd_u64_io(out_va) ?? 0u64)
     priv_free(mut state, out_va)
-    if hr >= 0i32 { port_guest_mem.GuestMemSys.wr_u64(ppv, local) }
+    if hr >= 0i32 { let _ = win32_rt_base.wr_u64_io(ppv, local) }
     hr
 }
 
@@ -192,7 +193,7 @@ priv fn sh_create_and_or_condition(
     poa: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost, win32_rt_base.GuestIo } {
     if init_out_ptr(state, ppv) is .Err(hr) { return hr }
     if cond_read_guid(riid).is_err() { return E_INVALIDARG }
     if poa != 0u64 && !readable_iface(state, poa, 5u64) { return E_INVALIDARG }
@@ -212,7 +213,7 @@ priv fn sh_create_not_condition_ex(
     pcf: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost, win32_rt_base.GuestIo } {
     if init_out_ptr(state, ppv) is .Err(hr) { return hr }
     if !readable_iface(state, pc_sub, 3u64) || !readable_iface(state, pcf, 9u64) || cond_read_guid(riid).is_err() {
         return E_INVALIDARG
@@ -227,10 +228,10 @@ priv fn sh_create_not_condition_ex(
         return E_OUTOFMEMORY
     }
     let hr = cond_call_hr(mut state, pcf, 8u64, [pc2, CONDITION_CREATION_DEFAULT.to_u64(), riid, out_va])
-    let local = port_guest_mem.GuestMemSys.rd_u64(out_va)
+    let local = (win32_rt_base.rd_u64_io(out_va) ?? 0u64)
     priv_free(mut state, out_va)
     com_call_release(mut state, pc2)
-    if hr >= 0i32 { port_guest_mem.GuestMemSys.wr_u64(ppv, local) }
+    if hr >= 0i32 { let _ = win32_rt_base.wr_u64_io(ppv, local) }
     hr
 }
 
@@ -240,7 +241,7 @@ priv fn sh_create_not_condition(
     pc_sub: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost, win32_rt_base.GuestIo } {
     if init_out_ptr(state, ppv) is .Err(hr) { return hr }
     if !readable_iface(state, pc_sub, 3u64) || cond_read_guid(riid).is_err() { return E_INVALIDARG }
     let pcf = match acquire_condition_factory(mut state, IID_ICONDITION_FACTORY2) {
@@ -261,7 +262,7 @@ priv fn sh_combine_multiple_conditions_ex(
     pcf: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost, win32_rt_base.GuestIo } {
     if init_out_ptr(state, ppv) is .Err(hr) { return hr }
     if ct > CT_OR_CONDITION || cond_read_guid(riid).is_err() { return E_INVALIDARG }
     let count = count_u32.to_u64()
@@ -270,7 +271,7 @@ priv fn sh_combine_multiple_conditions_ex(
     if col == 0u64 { return E_OUTOFMEMORY }
     let non_null: u32 = 0u32
     for i in 0u64..count {
-        let elem = port_guest_mem.GuestMemSys.rd_u64(arr_va + i * 8u64)
+        let elem = (win32_rt_base.rd_u64_io(arr_va + i * 8u64) ?? 0u64)
         if elem == 0u64 { continue }
         if !readable_iface(state, elem, 3u64) {
             let _ = oc_release(mut state, col)
@@ -302,7 +303,7 @@ priv fn sh_combine_multiple_conditions(
     count_u32: u32,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost, win32_rt_base.GuestIo } {
     if init_out_ptr(state, ppv) is .Err(hr) { return hr }
     if ct > CT_OR_CONDITION || cond_read_guid(riid).is_err() { return E_INVALIDARG }
     if count_u32 > 0u32 && !readable_range(arr_va, sat_mul64(count_u32.to_u64(), 8u64)) {
@@ -328,7 +329,7 @@ priv fn create_condition_range(
     sem_va: u64,
     loc_va: u64,
     ppc: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost, win32_rt_base.GuestIo } {
     if init_out_ptr(state, ppc) is .Err(hr) { return hr }
     if read_guest_pkey(propkey).is_none() || cond_read_pv_checked(pv_min).is_err()
         || cond_read_pv_checked(pv_max).is_err() || cond_read_opt_wide(loc_va).is_err()
@@ -363,7 +364,7 @@ priv fn create_condition_range_with_pcf(
     sem_units: [u16],
     loc_va: u64,
     ppc: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost, win32_rt_base.GuestIo } {
     let sc = priv_alloc_zero(mut state, 80u64)
     if sc == 0u64 { return E_OUTOFMEMORY }
     let iid_va = sc
@@ -383,7 +384,7 @@ priv fn create_condition_range_with_pcf(
             let min_prefix = if cop_min == COP_GREATERTHANOREQUAL { "[" } else { "(" }
             if format_propvariant_for_range(mut state, pv_min, min_prefix, "|") is .Ok(range_start) {
                 let range_str = range_start.clone()
-                let max_vt = port_guest_mem.GuestMemSys.rd_u16(pv_max)
+                let max_vt = (win32_rt_base.rd_u16_io(pv_max) ?? 0u16)
                 let tail_ok = if max_vt == VT_EMPTY {
                     range_str.push("+F")
                     true
@@ -402,22 +403,22 @@ priv fn create_condition_range_with_pcf(
                     if ru.len() <= COND_MAX_RANGE_CHARS {
                         if pv_from_wide_units(mut state, ru.view_of()) is .Ok(pvr) {
                             guest_write_pv_raw(pv_range_va, pvr)
-                            port_guest_mem.GuestMemSys.wr_u64(out_a, 0u64)
+                            let _ = win32_rt_base.wr_u64_io(out_a, 0u64)
                             let hr_leaf = sh_create_leaf_condition_ex(
                                 mut state, propkey, COP_IMPLICIT, pv_range_va, sem_va, empty_loc_va,
                                 0u64, 0u64, 0u64, pcf, iid_va, out_a,
                             )
                             let _ = prop_variant_clear_guest(mut state, pv_range_va)
-                            let pc_temp = port_guest_mem.GuestMemSys.rd_u64(out_a)
+                            let pc_temp = (win32_rt_base.rd_u64_io(out_a) ?? 0u64)
                             if hr_leaf >= 0i32 && pc_temp != 0u64 {
-                                port_guest_mem.GuestMemSys.wr_u64(out_b, 0u64)
+                                let _ = win32_rt_base.wr_u64_io(out_b, 0u64)
                                 let hr_res = cond_call_hr(
                                     mut state, pcf, 15u64,
                                     [pc_temp, SQRO_DONT_RESOLVE_DATETIME.to_u64(), 0u64, iid_va, out_b],
                                 )
                                 com_call_release(mut state, pc_temp)
                                 hr = hr_res
-                                result_out = port_guest_mem.GuestMemSys.rd_u64(out_b)
+                                result_out = (win32_rt_base.rd_u64_io(out_b) ?? 0u64)
                                 if hr_res < 0i32 && result_out != 0u64 {
                                     com_call_release(mut state, result_out)
                                     result_out = 0u64
@@ -433,40 +434,40 @@ priv fn create_condition_range_with_pcf(
     }
 
     if result_out == 0u64 {
-        port_guest_mem.GuestMemSys.wr_u64(out_a, 0u64)
+        let _ = win32_rt_base.wr_u64_io(out_a, 0u64)
         hr = sh_create_leaf_condition_ex(
             mut state, propkey, cop_min, pv_min, sem_va, loc_va, 0u64, 0u64, 0u64, pcf, iid_va, out_a,
         )
         if hr >= 0i32 {
-            let c_min = port_guest_mem.GuestMemSys.rd_u64(out_a)
+            let c_min = (win32_rt_base.rd_u64_io(out_a) ?? 0u64)
             if c_min == 0u64 {
                 priv_free(mut state, sc)
                 return E_FAIL
             }
-            port_guest_mem.GuestMemSys.wr_u64(out_b, 0u64)
+            let _ = win32_rt_base.wr_u64_io(out_b, 0u64)
             hr = sh_create_leaf_condition_ex(
                 mut state, propkey, cop_max, pv_max, sem_va, loc_va, 0u64, 0u64, 0u64, pcf, iid_va, out_b,
             )
             if hr >= 0i32 {
-                let c_max = port_guest_mem.GuestMemSys.rd_u64(out_b)
+                let c_max = (win32_rt_base.rd_u64_io(out_b) ?? 0u64)
                 if c_max == 0u64 {
                     com_call_release(mut state, c_min)
                     priv_free(mut state, sc)
                     return E_FAIL
                 }
-                port_guest_mem.GuestMemSys.wr_u64(pair_va, c_min)
-                port_guest_mem.GuestMemSys.wr_u64(pair_va + 8u64, c_max)
-                port_guest_mem.GuestMemSys.wr_u64(out_a, 0u64)
+                let _ = win32_rt_base.wr_u64_io(pair_va, c_min)
+                let _ = win32_rt_base.wr_u64_io(pair_va + 8u64, c_max)
+                let _ = win32_rt_base.wr_u64_io(out_a, 0u64)
                 hr = sh_combine_multiple_conditions_ex(
                     mut state, CT_AND_CONDITION, pair_va, 2u32, pcf, iid_va, out_a,
                 )
-                result_out = port_guest_mem.GuestMemSys.rd_u64(out_a)
+                result_out = (win32_rt_base.rd_u64_io(out_a) ?? 0u64)
                 com_call_release(mut state, c_max)
             }
             com_call_release(mut state, c_min)
         }
     }
     priv_free(mut state, sc)
-    if hr >= 0i32 { port_guest_mem.GuestMemSys.wr_u64(ppc, result_out) }
+    if hr >= 0i32 { let _ = win32_rt_base.wr_u64_io(ppc, result_out) }
     hr
 }

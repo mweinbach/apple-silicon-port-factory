@@ -45,7 +45,8 @@ priv fn u16_vecs_equal(a: [u16], b: [u16]) -> bool {
 }
 
 priv fn retain_opt_com(mut state: WinStorageEState, ptr: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     if ptr == 0u64 { return 0u64 }
     let _ = com_add_ref_checked(mut state, ptr)
@@ -53,7 +54,8 @@ priv fn retain_opt_com(mut state: WinStorageEState, ptr: u64) -> u64 needs {
 }
 
 priv fn spps_finalize_retired(mut state: WinStorageEState, idx: u64) needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     if !state.spps[idx].alive || !state.spps[idx].retired || state.spps[idx].pins != 0u32 {
         return
@@ -87,7 +89,8 @@ priv fn spps_pin_at(mut state: WinStorageEState, this: u64, slot: u64) -> Option
 }
 
 priv fn spps_unpin(mut state: WinStorageEState, idx: u64) needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     state.spps[idx].pins = sat_sub32(state.spps[idx].pins, 1u32)
     if state.spps[idx].retired && state.spps[idx].pins == 0u32 {
@@ -108,7 +111,8 @@ priv fn spps_add_ref_at(mut state: WinStorageEState, this: u64, slot: u64) -> u3
 }
 
 priv fn spps_release_at(mut state: WinStorageEState, this: u64, slot: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     let off = slot * 8u64
     if this == 0u64 || this < off { return 0u32 }
@@ -132,7 +136,8 @@ priv fn spps_release_at(mut state: WinStorageEState, this: u64, slot: u64) -> u3
 }
 
 priv fn spps_get_or_create_ftm(mut state: WinStorageEState, idx: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     if state.spps[idx].retired { return .Err(E_INVALIDARG) }
     if state.spps[idx].ftm_va != 0u64 {
@@ -165,8 +170,8 @@ priv fn spps_qi_iid_at(
     slot: u64,
     iid: port_bytes.Guid,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
-    if ppv_va == 0u64 || checked_add64(ppv_va, 8u64).is_none() || !WinStorageEHost.is_accessible(ppv_va, 8u64, true) {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
+    if ppv_va == 0u64 || checked_add64(ppv_va, 8u64).is_none() || !writable_range(ppv_va, 8u64) {
         return E_POINTER
     }
     let pinned = spps_pin_at(mut state, this, slot)
@@ -176,7 +181,7 @@ priv fn spps_qi_iid_at(
             return E_INVALIDARG
         }
     }
-    port_guest_mem.GuestMemSys.wr_u64(ppv_va, 0u64)
+    let _ = win32_rt_base.wr_u64_io(ppv_va, 0u64)
     let .Some(idx) = pinned else { return E_INVALIDARG }
     let base = state.spps[idx].base_va
 
@@ -191,12 +196,12 @@ priv fn spps_qi_iid_at(
     }
     if direct_slot is .Some(ts) {
         state.spps[idx].refs = sat_add32(state.spps[idx].refs, 1u32)
-        if !WinStorageEHost.is_accessible(ppv_va, 8u64, true) {
+        if !writable_range(ppv_va, 8u64) {
             let _ = spps_release_at(mut state, base, 0u64)
             spps_unpin(mut state, idx)
             return E_POINTER
         }
-        port_guest_mem.GuestMemSys.wr_u64(ppv_va, base + ts * 8u64)
+        let _ = win32_rt_base.wr_u64_io(ppv_va, base + ts * 8u64)
         spps_unpin(mut state, idx)
         return S_OK
     }
@@ -221,7 +226,7 @@ priv fn spps_qi_iid_at(
                 return hr
             }
         }
-        let hr_final = if !WinStorageEHost.is_accessible(ppv_va, 8u64, true) {
+        let hr_final = if !writable_range(ppv_va, 8u64) {
             com_release_quiet(mut state, out_iface)
             E_POINTER
         } else if spans_overlap(ppv_va, 8u64, base, SPPS_HEADER_BYTES)
@@ -230,7 +235,7 @@ priv fn spps_qi_iid_at(
             com_release_quiet(mut state, out_iface)
             E_INVALIDARG
         } else {
-            port_guest_mem.GuestMemSys.wr_u64(ppv_va, out_iface)
+            let _ = win32_rt_base.wr_u64_io(ppv_va, out_iface)
             S_OK
         }
         let _ = spps_release_at(mut state, base, 0u64)
@@ -242,21 +247,23 @@ priv fn spps_qi_iid_at(
 }
 
 priv fn spps_qi_at(mut state: WinStorageEState, this: u64, slot: u64, riid_va: u64, ppv_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
-    if ppv_va == 0u64 || checked_add64(ppv_va, 8u64).is_none() || !WinStorageEHost.is_accessible(ppv_va, 8u64, true) {
+    if ppv_va == 0u64 || checked_add64(ppv_va, 8u64).is_none() || !writable_range(ppv_va, 8u64) {
         return E_POINTER
     }
     if riid_va != 0u64 && spans_overlap(ppv_va, 8u64, riid_va, 16u64) { return E_INVALIDARG }
     let .Ok(iid) = read_guid_checked(riid_va) else {
-        port_guest_mem.GuestMemSys.wr_u64(ppv_va, 0u64)
+        let _ = win32_rt_base.wr_u64_io(ppv_va, 0u64)
         return E_POINTER
     }
     spps_qi_iid_at(mut state, this, slot, iid, ppv_va)
 }
 
 priv fn spps_create_property_handler(mut state: WinStorageEState, path_units: [u16]) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     let req6: [u64; 1] = [6u64]
     let mgr = match prop_co_create_sync_root_manager(mut state, req6) {
@@ -274,7 +281,7 @@ priv fn spps_create_property_handler(mut state: WinStorageEState, path_units: [u
     guest_write_guid_raw(sc, IID_ISTORAGE_PROVIDER_HANDLER)
     let ga: [u64; 3] = [path_va, sc, sc + 16u64]
     let hr_h = com_call_hr_flat(mut state, mgr, 6u64, ga)
-    let raw_h = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+    let raw_h = (win32_rt_base.rd_u64_io(sc + 16u64) ?? 0u64)
     if hr_h < 0i32 {
         priv_free(mut state, path_va)
         priv_free(mut state, sc)
@@ -291,10 +298,10 @@ priv fn spps_create_property_handler(mut state: WinStorageEState, path_units: [u
             return .Err(hr)
         }
     }
-    port_guest_mem.GuestMemSys.wr_u64(sc + 24u64, 0u64)
+    let _ = win32_rt_base.wr_u64_io(sc + 24u64, 0u64)
     let pa: [u64; 2] = [path_va, sc + 24u64]
     let hr_ph = com_call_hr_flat(mut state, handler, 3u64, pa)
-    let raw_ph = port_guest_mem.GuestMemSys.rd_u64(sc + 24u64)
+    let raw_ph = (win32_rt_base.rd_u64_io(sc + 24u64) ?? 0u64)
     priv_free(mut state, path_va)
     priv_free(mut state, sc)
     if hr_ph < 0i32 {
@@ -324,14 +331,15 @@ priv fn spps_create_property_handler(mut state: WinStorageEState, path_units: [u
 }
 
 priv fn spps_resolve_handler(mut state: WinStorageEState, agile_va: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     let sc = priv_alloc_zero(mut state, 24u64)
     if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
     guest_write_guid_raw(sc, IID_ISTORAGE_PROVIDER_PROPERTY_HANDLER)
     let ra: [u64; 2] = [sc, sc + 16u64]
     let hr = com_call_hr_flat(mut state, agile_va, 3u64, ra)
-    let raw_ph = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+    let raw_ph = (win32_rt_base.rd_u64_io(sc + 16u64) ?? 0u64)
     priv_free(mut state, sc)
     if hr < 0i32 { return .Err(hr) }
     let req_ph: [u64; 5] = [0u64, 1u64, 2u64, 3u64, 4u64]
@@ -342,7 +350,7 @@ priv fn spps_try_retrieve_properties(
     mut state: WinStorageEState,
     idx: u64,
     keys: [PropertyKey],
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
     let ag = retain_opt_com(mut state, state.spps[idx].agile_handler_va)
     if ag == 0u64 { return .Err(E_HANDLE) }
     let ph_res = spps_resolve_handler(mut state, ag)
@@ -371,7 +379,7 @@ priv fn spps_try_retrieve_properties(
     }
     let ra: [u64; 3] = [keys_va, keys.len(), sc]
     let hr = com_call_hr_flat(mut state, ph, 3u64, ra)
-    let raw_store = port_guest_mem.GuestMemSys.rd_u64(sc)
+    let raw_store = (win32_rt_base.rd_u64_io(sc) ?? 0u64)
     priv_free(mut state, sc)
     priv_free(mut state, keys_va)
     com_release_quiet(mut state, ph)
@@ -386,7 +394,7 @@ priv fn spps_copy_selected(
     src_va: u64,
     dst_va: u64,
     keys: [PropertyKey],
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
     let k_va = priv_alloc_zero(mut state, 24u64)
     if k_va == 0u64 { return E_OUTOFMEMORY }
     for key in keys {
@@ -395,7 +403,7 @@ priv fn spps_copy_selected(
         guest_write_pkey_raw(k_va, key)
         let ga: [u64; 2] = [k_va, pv_va]
         let hr_get = com_call_hr_flat(mut state, src_va, 5u64, ga)
-        if hr_get >= 0i32 && port_guest_mem.GuestMemSys.rd_u16(pv_va) != VT_EMPTY {
+        if hr_get >= 0i32 && (win32_rt_base.rd_u16_io(pv_va) ?? 0u16) != VT_EMPTY {
             let hr_set = com_call_hr_flat(mut state, dst_va, 6u64, ga)
             safe_clear_and_free_pv(mut state, pv_va)
             if hr_set < 0i32 { priv_free(mut state, k_va); return hr_set }
@@ -411,12 +419,12 @@ priv fn spps_copy_all_bounded(
     mut state: WinStorageEState,
     src_va: u64,
     dst_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
     let sc = priv_alloc_zero(mut state, 32u64)
     if sc == 0u64 { return E_OUTOFMEMORY }
     let ca: [u64; 1] = [sc]
     let hr_cnt = com_call_hr_flat(mut state, src_va, 3u64, ca)
-    let count = port_guest_mem.GuestMemSys.rd_u32(sc)
+    let count = (win32_rt_base.rd_u32_io(sc) ?? 0u32)
     if hr_cnt < 0i32 { priv_free(mut state, sc); return hr_cnt }
     let limit = if count < MAX_CACHE_KEYS { count } else { MAX_CACHE_KEYS }
     let k_va = sc + 8u64
@@ -446,7 +454,7 @@ priv fn spps_initialize_core(
     idx: u64,
     move path_units: Vec<u16>,
     grf_mode: u32,
-) -> Result<(u64, SppsInitSnapshot), i32> needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+) -> Result<(u64, SppsInitSnapshot), i32> needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
     if state.spps[idx].retired { return .Err(E_INVALIDARG) }
     let need_handler = !(state.spps[idx].agile_handler_va != 0u64
         && state.spps[idx].has_file_path
@@ -492,14 +500,16 @@ priv fn spps_initialize_core(
 }
 
 priv fn spps_drop_snapshot(mut state: WinStorageEState, move prev: SppsInitSnapshot) needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     com_release_quiet(mut state, prev.cache_va)
     com_release_quiet(mut state, prev.agile_handler_va)
 }
 
 priv fn spps_rollback_init(mut state: WinStorageEState, idx: u64, epoch: u64, move prev: SppsInitSnapshot) needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     if !state.spps[idx].retired && state.spps[idx].init_epoch == epoch {
         let old_c = state.spps[idx].cache_va
@@ -523,7 +533,7 @@ priv fn spps_initialize_with_keys(
     grf_mode: u32,
     rg_keys_va: u64,
     c_keys: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
     let .Some(idx) = spps_pin_at(mut state, this, 2u64) else { return E_INVALIDARG }
     let count = c_keys.to_u64()
     if count > PROP_MAX_KEYS { spps_unpin(mut state, idx); return E_INVALIDARG }
@@ -588,9 +598,9 @@ priv fn spps_get_value(
     this: u64,
     key_ptr: u64,
     pv_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
     if pv_out == 0u64 || checked_add64(pv_out, PROPVARIANT_BYTES).is_none()
-        || !WinStorageEHost.is_accessible(pv_out, PROPVARIANT_BYTES, true)
+        || !writable_range(pv_out, PROPVARIANT_BYTES)
     {
         return E_POINTER
     }
@@ -628,10 +638,10 @@ priv fn spps_get_value(
     guest_write_pkey_raw(k_va, key)
     let ga: [u64; 2] = [k_va, tmp_pv]
     let hr_cached = com_call_hr_flat(mut state, cache, 5u64, ga)
-    if hr_cached >= 0i32 && port_guest_mem.GuestMemSys.rd_u16(tmp_pv) != VT_EMPTY {
+    if hr_cached >= 0i32 && (win32_rt_base.rd_u16_io(tmp_pv) ?? 0u16) != VT_EMPTY {
         com_release_quiet(mut state, cache)
         priv_free(mut state, k_va)
-        let hr_m = if !WinStorageEHost.is_accessible(pv_out, PROPVARIANT_BYTES, true) {
+        let hr_m = if !writable_range(pv_out, PROPVARIANT_BYTES) {
             safe_clear_and_free_pv(mut state, tmp_pv)
             E_POINTER
         } else if spans_overlap(pv_out, PROPVARIANT_BYTES, base, SPPS_HEADER_BYTES) {
@@ -639,7 +649,7 @@ priv fn spps_get_value(
             E_INVALIDARG
         } else {
             for i in 0u64..PROPVARIANT_BYTES {
-                port_guest_mem.GuestMemSys.wr_u8(pv_out + i, port_guest_mem.GuestMemSys.rd_u8(tmp_pv + i))
+                let _ = win32_rt_base.wr_u8_io(pv_out + i, (win32_rt_base.rd_u8_io(tmp_pv + i) ?? 0u8))
             }
             priv_free(mut state, tmp_pv)
             S_OK
@@ -688,7 +698,7 @@ priv fn spps_get_value(
         spps_unpin(mut state, idx)
         return hr_get
     }
-    if !WinStorageEHost.is_accessible(pv_out, PROPVARIANT_BYTES, true) {
+    if !writable_range(pv_out, PROPVARIANT_BYTES) {
         safe_clear_and_free_pv(mut state, val_pv)
         priv_free(mut state, k_va)
         com_release_quiet(mut state, cache)
@@ -702,7 +712,7 @@ priv fn spps_get_value(
         spps_unpin(mut state, idx)
         return E_INVALIDARG
     }
-    if port_guest_mem.GuestMemSys.rd_u16(val_pv) != VT_EMPTY && !state.spps[idx].retired {
+    if (win32_rt_base.rd_u16_io(val_pv) ?? 0u16) != VT_EMPTY && !state.spps[idx].retired {
         let active = retain_opt_com(mut state, state.spps[idx].cache_va)
         let target = if active != 0u64 { active } else { retain_opt_com(mut state, cache) }
         let hr_set = com_call_hr_flat(mut state, target, 6u64, gva)
@@ -717,12 +727,12 @@ priv fn spps_get_value(
     }
     priv_free(mut state, k_va)
     com_release_quiet(mut state, cache)
-    let hr_end = if !WinStorageEHost.is_accessible(pv_out, PROPVARIANT_BYTES, true) {
+    let hr_end = if !writable_range(pv_out, PROPVARIANT_BYTES) {
         safe_clear_and_free_pv(mut state, val_pv)
         E_POINTER
     } else {
         for i in 0u64..PROPVARIANT_BYTES {
-            port_guest_mem.GuestMemSys.wr_u8(pv_out + i, port_guest_mem.GuestMemSys.rd_u8(val_pv + i))
+            let _ = win32_rt_base.wr_u8_io(pv_out + i, (win32_rt_base.rd_u8_io(val_pv + i) ?? 0u8))
         }
         priv_free(mut state, val_pv)
         S_OK
@@ -732,7 +742,8 @@ priv fn spps_get_value(
 }
 
 priv fn spps_commit(mut state: WinStorageEState, this: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(idx) = spps_pin_at(mut state, this, 0u64) else { return E_INVALIDARG }
     let grf = state.spps[idx].grf_mode
@@ -790,7 +801,8 @@ priv fn spps_commit(mut state: WinStorageEState, this: u64) -> i32 needs {
 }
 
 priv fn dispatch_spps_store(mut state: WinStorageEState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => hresult_to_rax(spps_qi_at(mut state, a.rcx, 0u64, a.rdx, a.r8))
@@ -798,7 +810,7 @@ priv fn dispatch_spps_store(mut state: WinStorageEState, slot: u64, a: Win64Args
         2u64 => spps_release_at(mut state, a.rcx, 0u64).to_u64()
         3u64 => {
             let pc = a.rdx
-            if pc == 0u64 || checked_add64(pc, 4u64).is_none() || !WinStorageEHost.is_accessible(pc, 4u64, true) {
+            if pc == 0u64 || checked_add64(pc, 4u64).is_none() || !writable_range(pc, 4u64) {
                 return hresult_to_rax(E_POINTER)
             }
             let pinned = spps_pin_at(mut state, a.rcx, 0u64)
@@ -808,7 +820,7 @@ priv fn dispatch_spps_store(mut state: WinStorageEState, slot: u64, a: Win64Args
                     return hresult_to_rax(E_INVALIDARG)
                 }
             }
-            port_guest_mem.GuestMemSys.wr_u32(pc, 0u32)
+            let _ = win32_rt_base.wr_u32_io(pc, 0u32)
             let .Some(idx) = pinned else { return hresult_to_rax(E_INVALIDARG) }
             let cache = retain_opt_com(mut state, state.spps[idx].cache_va)
             if cache == 0u64 { spps_unpin(mut state, idx); return hresult_to_rax(E_UNEXPECTED) }
@@ -816,20 +828,20 @@ priv fn dispatch_spps_store(mut state: WinStorageEState, slot: u64, a: Win64Args
             if sc == 0u64 { com_release_quiet(mut state, cache); spps_unpin(mut state, idx); return hresult_to_rax(E_OUTOFMEMORY) }
             let ca: [u64; 1] = [sc]
             let hr = com_call_hr_flat(mut state, cache, 3u64, ca)
-            let cnt = port_guest_mem.GuestMemSys.rd_u32(sc)
+            let cnt = (win32_rt_base.rd_u32_io(sc) ?? 0u32)
             priv_free(mut state, sc)
             com_release_quiet(mut state, cache)
             spps_unpin(mut state, idx)
             if hr >= 0i32 {
-                if !WinStorageEHost.is_accessible(pc, 4u64, true) { return hresult_to_rax(E_POINTER) }
-                port_guest_mem.GuestMemSys.wr_u32(pc, cnt)
+                if !writable_range(pc, 4u64) { return hresult_to_rax(E_POINTER) }
+                let _ = win32_rt_base.wr_u32_io(pc, cnt)
             }
             hresult_to_rax(hr)
         }
         4u64 => {
             let pk_out = a.r8
             if pk_out == 0u64 || checked_add64(pk_out, PROPERTY_KEY_SIZE).is_none()
-                || !WinStorageEHost.is_accessible(pk_out, PROPERTY_KEY_SIZE, true)
+                || !writable_range(pk_out, PROPERTY_KEY_SIZE)
             {
                 return hresult_to_rax(E_POINTER)
             }
@@ -853,7 +865,7 @@ priv fn dispatch_spps_store(mut state: WinStorageEState, slot: u64, a: Win64Args
             com_release_quiet(mut state, cache)
             spps_unpin(mut state, idx)
             if hr >= 0i32 {
-                if !WinStorageEHost.is_accessible(pk_out, PROPERTY_KEY_SIZE, true) { return hresult_to_rax(E_POINTER) }
+                if !writable_range(pk_out, PROPERTY_KEY_SIZE) { return hresult_to_rax(E_POINTER) }
                 guest_write_pkey_raw(pk_out, got)
             }
             hresult_to_rax(hr)
@@ -885,7 +897,8 @@ priv fn dispatch_spps_store(mut state: WinStorageEState, slot: u64, a: Win64Args
 }
 
 priv fn dispatch_spps_init_file(mut state: WinStorageEState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => hresult_to_rax(spps_qi_at(mut state, a.rcx, 1u64, a.rdx, a.r8))
@@ -909,7 +922,8 @@ priv fn dispatch_spps_init_file(mut state: WinStorageEState, slot: u64, a: Win64
 }
 
 priv fn dispatch_spps_init_keys(mut state: WinStorageEState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => hresult_to_rax(spps_qi_at(mut state, a.rcx, 2u64, a.rdx, a.r8))
@@ -924,16 +938,16 @@ priv fn create_storage_provider_property_store(
     mut state: WinStorageEState,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
-    if ppv_va == 0u64 || checked_add64(ppv_va, 8u64).is_none() || !WinStorageEHost.is_accessible(ppv_va, 8u64, true) {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
+    if ppv_va == 0u64 || checked_add64(ppv_va, 8u64).is_none() || !writable_range(ppv_va, 8u64) {
         return E_POINTER
     }
     if riid_va != 0u64 && spans_overlap(ppv_va, 8u64, riid_va, 16u64) { return E_INVALIDARG }
     let .Ok(iid) = read_guid_checked(riid_va) else {
-        port_guest_mem.GuestMemSys.wr_u64(ppv_va, 0u64)
+        let _ = win32_rt_base.wr_u64_io(ppv_va, 0u64)
         return E_POINTER
     }
-    port_guest_mem.GuestMemSys.wr_u64(ppv_va, 0u64)
+    let _ = win32_rt_base.wr_u64_io(ppv_va, 0u64)
     if iid != IID_IUNKNOWN
         && iid != IID_IPROPERTY_STORE
         && iid != IID_IINITIALIZE_WITH_FILE

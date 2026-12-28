@@ -71,7 +71,8 @@ priv fn reg_cmd_pin(mut state: WinStorageCState, this: u64) -> Option<u64> {
 }
 
 priv fn reg_cmd_finalize(mut state: WinStorageCState, idx: u64) needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost
+    port_guest_mem.GuestMemSys, WinStorageCHost,
+    win32_rt_base.GuestIo
 } {
     if state.destroyed || idx >= state.reg_cmds.len() { return }
     let base = state.reg_cmds[idx].base_va
@@ -104,7 +105,8 @@ priv fn reg_cmd_finalize(mut state: WinStorageCState, idx: u64) needs {
 }
 
 priv fn reg_cmd_unpin(mut state: WinStorageCState, idx: u64) needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost
+    port_guest_mem.GuestMemSys, WinStorageCHost,
+    win32_rt_base.GuestIo
 } {
     if state.destroyed || idx >= state.reg_cmds.len() { return }
     if state.reg_cmds[idx].pin_count > 0u32 {
@@ -123,7 +125,8 @@ priv fn reg_cmd_add_ref(mut state: WinStorageCState, this: u64) -> u32 {
 }
 
 priv fn reg_cmd_release(mut state: WinStorageCState, this: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost
+    port_guest_mem.GuestMemSys, WinStorageCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(idx) = reg_cmd_find(state, this) else { return 0u32 }
     let cur = state.reg_cmds[idx].refs
@@ -148,7 +151,7 @@ priv fn reg_cmd_qi_guid(
     this: u64,
     target_iid: port_bytes.Guid,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost, win32_rt_base.GuestIo } {
     if prepare_out_ptr(state, ppv) is .Err(hr) { return hr }
     let iface_idx = if target_iid == IID_IUNKNOWN || target_iid == IID_IEXPLORER_COMMAND {
         REG_CMD_IDX_EXPLORER_CMD
@@ -180,7 +183,8 @@ priv fn reg_cmd_qi_guid(
 }
 
 priv fn reg_cmd_qi(mut state: WinStorageCState, this: u64, riid: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost
+    port_guest_mem.GuestMemSys, WinStorageCHost,
+    win32_rt_base.GuestIo
 } {
     if prepare_out_ptr(state, ppv) is .Err(hr) { return hr }
     let .Some(target_iid) = read_guid_checked(riid) else { return E_POINTER }
@@ -204,7 +208,7 @@ priv fn reg_cmd_implied_selection(
     mut state: WinStorageCState,
     idx: u64,
     explicit: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinStorageCHost, win32_rt_base.GuestIo } {
     if explicit != 0u64 {
         return com_retain_checked(mut state, explicit, [0u64, 1u64, 2u64], true)
     }
@@ -218,7 +222,7 @@ priv fn reg_cmd_query_string_value(
     assoc_query: u32,
     has_name: bool,
     value_name: str,
-) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, WinStorageCHost, win32_rt_base.GuestIo } {
     let ae = verbs_addref_opt(mut state, state.reg_cmds[idx].assoc_elem)
     let vk = reg_cmd_dup_verb_key(state, idx)
     if ae != 0u64 {
@@ -243,7 +247,7 @@ priv fn reg_cmd_query_guid_value(
     assoc_query: u32,
     has_name: bool,
     value_name: str,
-) -> Result<port_bytes.Guid, i32> needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+) -> Result<port_bytes.Guid, i32> needs { port_guest_mem.GuestMemSys, WinStorageCHost, win32_rt_base.GuestIo } {
     let ae = verbs_addref_opt(mut state, state.reg_cmds[idx].assoc_elem)
     let vk = reg_cmd_dup_verb_key(state, idx)
     if ae != 0u64 {
@@ -272,7 +276,7 @@ priv fn reg_cmd_query_guid_value(
 priv fn reg_cmd_open_extended_subcommands(
     mut state: WinStorageCState,
     idx: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WinStorageCHost, win32_rt_base.GuestIo } {
     let .Ok(ext_w) = reg_cmd_query_string_value(mut state, idx, ASSOCQUERY_DIRECT_VALUE, true, "ExtendedSubCommandsKey") else {
         return 0u64
     }
@@ -300,7 +304,7 @@ priv fn reg_cmd_activate_handler(
     clsid: port_bytes.Guid,
     riid: port_bytes.Guid,
     required_slots: [u64],
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinStorageCHost, win32_rt_base.GuestIo } {
     if state.activation_depth >= VERBS_MAX_ACTIVATION_DEPTH { return .Err(E_FAIL) }
     state.activation_depth += 1u32
     let site = verbs_addref_opt(mut state, state.reg_cmds[idx].site)
@@ -330,7 +334,7 @@ priv fn reg_cmd_set_key_and_name_impl(
     idx: u64,
     hkey: u64,
     psz_name: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost, win32_rt_base.GuestIo } {
     let name_units = match verbs_read_wide_z(psz_name, VERBS_MAX_WIDE_LEN) {
         .Ok(u) => move u
         .Err(hr) => return hr
@@ -430,7 +434,7 @@ priv fn reg_cmd_init_delegate(
     existing_site: u64,
     existing_sel: u64,
     existing_ae: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost, win32_rt_base.GuestIo } {
     let .Ok(handler_clsid) = reg_cmd_query_guid_value(
         mut state,
         idx,
@@ -520,7 +524,7 @@ priv fn reg_cmd_delegate_get_str(
     slot: u64,
     psia: u64,
     out_va: u64,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, WinStorageCHost, win32_rt_base.GuestIo } {
     if delegate_ptr == 0u64 { return .None }
     let sel = match reg_cmd_implied_selection(mut state, idx, psia) {
         .Ok(s) => s
@@ -532,7 +536,7 @@ priv fn reg_cmd_delegate_get_str(
         return .Some(E_OUTOFMEMORY)
     }
     let hr = com_call_hr(mut state, delegate_ptr, slot, [sel, sc])
-    let out_w = port_guest_mem.GuestMemSys.rd_u64(sc)
+    let out_w = (win32_rt_base.rd_u64_io(sc) ?? 0u64)
     priv_free(mut state, sc)
     verbs_release_opt(mut state, sel)
     if hr == E_NOTIMPL { return .None }
@@ -541,13 +545,14 @@ priv fn reg_cmd_delegate_get_str(
             if out_w != 0u64 { task_free(mut state, out_w) }
             return .Some(E_POINTER)
         }
-        port_guest_mem.GuestMemSys.wr_u64(out_va, out_w)
+        let _ = win32_rt_base.wr_u64_io(out_va, out_w)
     }
     .Some(hr)
 }
 
 priv fn reg_cmd_get_title(mut state: WinStorageCState, this: u64, psia: u64, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost
+    port_guest_mem.GuestMemSys, WinStorageCHost,
+    win32_rt_base.GuestIo
 } {
     if prepare_out_ptr(state, out_va) is .Err(hr) { return hr }
     if psia != 0u64 && validate_com_method(psia, 0u64).is_err() { return E_POINTER }
@@ -595,7 +600,7 @@ priv fn reg_cmd_get_str_prop(
     slot: u64,
     assoc_query: u32,
     reg_name: str,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost, win32_rt_base.GuestIo } {
     if prepare_out_ptr(state, out_va) is .Err(hr) { return hr }
     if psia != 0u64 && validate_com_method(psia, 0u64).is_err() { return E_POINTER }
     let .Some(idx) = reg_cmd_pin(mut state, this) else { return E_INVALIDARG }
@@ -616,7 +621,8 @@ priv fn reg_cmd_get_str_prop(
 }
 
 priv fn reg_cmd_get_canonical_name(mut state: WinStorageCState, this: u64, pguid: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost
+    port_guest_mem.GuestMemSys, WinStorageCHost,
+    win32_rt_base.GuestIo
 } {
     if write_guid_checked(state, pguid, GUID_ZERO) is .Err(hr) { return hr }
     let .Some(idx) = reg_cmd_pin(mut state, this) else { return E_INVALIDARG }
@@ -652,7 +658,7 @@ priv fn reg_cmd_get_state(
     psia: u64,
     f_ok_to_be_slow: i32,
     p_cmd_state: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost, win32_rt_base.GuestIo } {
     if write_u32_checked(state, p_cmd_state, ECS_ENABLED) is .Err(hr) { return hr }
     let .Some(idx) = reg_cmd_pin(mut state, this) else { return E_INVALIDARG }
     let sel = match reg_cmd_implied_selection(mut state, idx, psia) {
@@ -685,7 +691,7 @@ priv fn reg_cmd_get_state_inner(
     site: u64,
     f_ok_to_be_slow: i32,
     p_cmd_state: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost, win32_rt_base.GuestIo } {
     if d != 0u64 {
         if vk != 0u64 && !verb_supports_selection_mode(mut state, vk, sel) {
             return hr_status(write_u32_checked(state, p_cmd_state, ECS_HIDDEN))
@@ -693,7 +699,7 @@ priv fn reg_cmd_get_state_inner(
         let sc = priv_alloc_zero(mut state, 4u64)
         if sc == 0u64 { return E_OUTOFMEMORY }
         let hr = com_call_hr(mut state, d, 7u64, [sel, f_ok_to_be_slow.cast_unsigned().to_u64(), sc])
-        let sval = port_guest_mem.GuestMemSys.rd_u32(sc)
+        let sval = (win32_rt_base.rd_u32_io(sc) ?? 0u32)
         priv_free(mut state, sc)
         if hr >= 0i32 { return hr_status(write_u32_checked(state, p_cmd_state, sval)) }
         return hr
@@ -743,9 +749,9 @@ priv fn reg_cmd_get_state_inner(
                 com_call_release(mut state, handler)
                 return E_OUTOFMEMORY
             }
-            port_guest_mem.GuestMemSys.wr_u32(sc, ECS_DISABLED)
+            let _ = win32_rt_base.wr_u32_io(sc, ECS_DISABLED)
             let hr_st = com_call_hr(mut state, handler, 3u64, [sel, f_ok_to_be_slow.cast_unsigned().to_u64(), sc])
-            let sval = port_guest_mem.GuestMemSys.rd_u32(sc)
+            let sval = (win32_rt_base.rd_u32_io(sc) ?? 0u32)
             priv_free(mut state, sc)
             com_call_release(mut state, handler)
             if hr_st >= 0i32 { return hr_status(write_u32_checked(state, p_cmd_state, sval)) }
@@ -756,13 +762,14 @@ priv fn reg_cmd_get_state_inner(
 }
 
 priv fn reg_cmd_check_sel_attr(mut state: WinStorageCState, sel: u64, mask: u32, expected: u32) -> bool needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost
+    port_guest_mem.GuestMemSys, WinStorageCHost,
+    win32_rt_base.GuestIo
 } {
     if sel == 0u64 { return false }
     let sc = priv_alloc_zero(mut state, 8u64)
     if sc == 0u64 { return false }
     let hr_item = com_call_hr(mut state, sel, 8u64, [0u64, sc])
-    let item_raw = port_guest_mem.GuestMemSys.rd_u64(sc)
+    let item_raw = (win32_rt_base.rd_u64_io(sc) ?? 0u64)
     if hr_item < 0i32 || item_raw == 0u64 {
         priv_free(mut state, sc)
         return false
@@ -771,16 +778,17 @@ priv fn reg_cmd_check_sel_attr(mut state: WinStorageCState, sel: u64, mask: u32,
         priv_free(mut state, sc)
         return false
     }
-    port_guest_mem.GuestMemSys.wr_u32(sc, 0u32)
+    let _ = win32_rt_base.wr_u32_io(sc, 0u32)
     let hr_attr = com_call_hr(mut state, item, 6u64, [mask.to_u64(), sc])
-    let actual = port_guest_mem.GuestMemSys.rd_u32(sc)
+    let actual = (win32_rt_base.rd_u32_io(sc) ?? 0u32)
     priv_free(mut state, sc)
     com_call_release(mut state, item)
     hr_attr >= 0i32 && actual == expected
 }
 
 priv fn reg_cmd_invoke(mut state: WinStorageCState, this: u64, psia: u64, pbc: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost
+    port_guest_mem.GuestMemSys, WinStorageCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(idx) = reg_cmd_pin(mut state, this) else { return E_INVALIDARG }
     let sel = match reg_cmd_implied_selection(mut state, idx, psia) {
@@ -823,7 +831,8 @@ priv fn reg_cmd_invoke(mut state: WinStorageCState, this: u64, psia: u64, pbc: u
 }
 
 priv fn reg_cmd_get_flags(mut state: WinStorageCState, this: u64, p_flags: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost
+    port_guest_mem.GuestMemSys, WinStorageCHost,
+    win32_rt_base.GuestIo
 } {
     if write_u32_checked(state, p_flags, ECF_DEFAULT) is .Err(hr) { return hr }
     let .Some(idx) = reg_cmd_pin(mut state, this) else { return E_INVALIDARG }
@@ -836,7 +845,7 @@ priv fn reg_cmd_get_flags(mut state: WinStorageCState, this: u64, p_flags: u64) 
             E_OUTOFMEMORY
         } else {
             let r = com_call_hr(mut state, d, 9u64, [sc])
-            let f = port_guest_mem.GuestMemSys.rd_u32(sc)
+            let f = (win32_rt_base.rd_u32_io(sc) ?? 0u32)
             priv_free(mut state, sc)
             if r >= 0i32 { hr_status(write_u32_checked(state, p_flags, f)) } else { r }
         }
@@ -877,7 +886,8 @@ priv fn reg_cmd_get_flags(mut state: WinStorageCState, this: u64, p_flags: u64) 
 }
 
 priv fn reg_cmd_enum_subcommands(mut state: WinStorageCState, this: u64, pp_enum: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost
+    port_guest_mem.GuestMemSys, WinStorageCHost,
+    win32_rt_base.GuestIo
 } {
     if prepare_out_ptr(state, pp_enum) is .Err(hr) { return hr }
     let .Some(idx) = reg_cmd_pin(mut state, this) else { return E_INVALIDARG }
@@ -889,7 +899,7 @@ priv fn reg_cmd_enum_subcommands(mut state: WinStorageCState, this: u64, pp_enum
             E_OUTOFMEMORY
         } else {
             let r = com_call_hr(mut state, d, 10u64, [sc])
-            let out_e = port_guest_mem.GuestMemSys.rd_u64(sc)
+            let out_e = (win32_rt_base.rd_u64_io(sc) ?? 0u64)
             priv_free(mut state, sc)
             if r >= 0i32 { pin_and_write_out_ptr(mut state, pp_enum, out_e) } else { r }
         }
@@ -930,7 +940,7 @@ priv fn reg_cmd_get_icon_as_bitmap(
     psia: u64,
     size_packed: u64,
     phbmp: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost, win32_rt_base.GuestIo } {
     if prepare_out_ptr(state, phbmp) is .Err(hr) { return hr }
     let .Some(idx) = reg_cmd_pin(mut state, this) else { return E_INVALIDARG }
     let d2 = verbs_addref_opt(mut state, state.reg_cmds[idx].delegate2)
@@ -945,11 +955,11 @@ priv fn reg_cmd_get_icon_as_bitmap(
                     E_OUTOFMEMORY
                 } else {
                     let c = com_call_hr(mut state, d2, 13u64, [sel, size_packed, sc])
-                    let bmp = port_guest_mem.GuestMemSys.rd_u64(sc)
+                    let bmp = (win32_rt_base.rd_u64_io(sc) ?? 0u64)
                     priv_free(mut state, sc)
                     if c >= 0i32 {
                         if !writable_guest(state, phbmp, 8u64) { E_POINTER } else {
-                            port_guest_mem.GuestMemSys.wr_u64(phbmp, bmp)
+                            let _ = win32_rt_base.wr_u64_io(phbmp, bmp)
                             c
                         }
                     } else { c }
@@ -965,7 +975,8 @@ priv fn reg_cmd_get_icon_as_bitmap(
 }
 
 priv fn reg_cmd_preview_slot(mut state: WinStorageCState, this: u64, psia: u64, slot: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost
+    port_guest_mem.GuestMemSys, WinStorageCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(idx) = reg_cmd_pin(mut state, this) else { return E_INVALIDARG }
     let d2 = verbs_addref_opt(mut state, state.reg_cmds[idx].delegate2)
@@ -991,7 +1002,8 @@ priv fn reg_cmd_preview_slot(mut state: WinStorageCState, this: u64, psia: u64, 
 // ---------------------------------------------------------------------------
 
 priv fn reg_cmd_set_key_and_name(mut state: WinStorageCState, this: u64, hkey: u64, psz_name: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost
+    port_guest_mem.GuestMemSys, WinStorageCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(idx) = reg_cmd_pin(mut state, this) else { return E_INVALIDARG }
     let hr = reg_cmd_set_key_and_name_impl(mut state, idx, hkey, psz_name)
@@ -1000,12 +1012,13 @@ priv fn reg_cmd_set_key_and_name(mut state: WinStorageCState, this: u64, hkey: u
 }
 
 priv fn reg_cmd_get_key_and_name(mut state: WinStorageCState, this: u64, phkey: u64, ppsz_name: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost
+    port_guest_mem.GuestMemSys, WinStorageCHost,
+    win32_rt_base.GuestIo
 } {
     if !writable_guest(state, phkey, 8u64) || !writable_guest(state, ppsz_name, 8u64) { return E_POINTER }
     if spans_overlap(phkey, 8u64, ppsz_name, 8u64) { return E_INVALIDARG }
-    port_guest_mem.GuestMemSys.wr_u64(phkey, 0u64)
-    port_guest_mem.GuestMemSys.wr_u64(ppsz_name, 0u64)
+    let _ = win32_rt_base.wr_u64_io(phkey, 0u64)
+    let _ = win32_rt_base.wr_u64_io(ppsz_name, 0u64)
     let .Some(idx) = reg_cmd_pin(mut state, this) else { return E_INVALIDARG }
     let pk = state.reg_cmds[idx].parent_key
     let dup_pk = if pk != 0u64 {
@@ -1046,18 +1059,19 @@ priv fn reg_cmd_get_key_and_name(mut state: WinStorageCState, this: u64, phkey: 
         reg_cmd_unpin(mut state, idx)
         return E_POINTER
     }
-    port_guest_mem.GuestMemSys.wr_u64(phkey, resolved_key)
-    port_guest_mem.GuestMemSys.wr_u64(ppsz_name, name_mem)
+    let _ = win32_rt_base.wr_u64_io(phkey, resolved_key)
+    let _ = win32_rt_base.wr_u64_io(ppsz_name, name_mem)
     reg_cmd_unpin(mut state, idx)
     S_OK
 }
 
 priv fn reg_cmd_get_position(mut state: WinStorageCState, this: u64, p_pos: u64, pguid: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost
+    port_guest_mem.GuestMemSys, WinStorageCHost,
+    win32_rt_base.GuestIo
 } {
     if !writable_guest(state, p_pos, 4u64) || !writable_guest(state, pguid, 16u64) { return E_POINTER }
     if spans_overlap(p_pos, 4u64, pguid, 16u64) { return E_INVALIDARG }
-    port_guest_mem.GuestMemSys.wr_u32(p_pos, CMDPOS_DEFAULT)
+    let _ = win32_rt_base.wr_u32_io(p_pos, CMDPOS_DEFAULT)
     guest_write_guid_raw(pguid, GUID_ZERO)
     let .Some(idx) = reg_cmd_pin(mut state, this) else { return E_INVALIDARG }
     let pos_w = match reg_cmd_query_string_value(mut state, idx, ASSOCQUERY_DIRECT_VALUE, true, "Position") {
@@ -1095,7 +1109,7 @@ priv fn reg_cmd_set_internal_extension_classes(
     this: u64,
     rgclsid: u64,
     cclsid: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost, win32_rt_base.GuestIo } {
     let .Some(idx) = reg_cmd_find(state, this) else { return E_INVALIDARG }
     let count = cclsid.to_u64()
     if count > VERBS_MAX_EXTENSION_CLASSES { return E_INVALIDARG }
@@ -1112,7 +1126,8 @@ priv fn reg_cmd_set_internal_extension_classes(
 }
 
 priv fn reg_cmd_set_site(mut state: WinStorageCState, this: u64, punk_site: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost
+    port_guest_mem.GuestMemSys, WinStorageCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(idx) = reg_cmd_pin(mut state, this) else { return E_INVALIDARG }
     let new_site = if punk_site == 0u64 {
@@ -1147,7 +1162,7 @@ priv fn reg_cmd_get_qi_member(
     ppv: u64,
     kind: u32,
     empty_hr: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost, win32_rt_base.GuestIo } {
     if prepare_out_ptr(state, ppv) is .Err(hr) { return hr }
     let .Some(target_iid) = read_guid_checked(riid) else { return E_POINTER }
     let .Some(idx) = reg_cmd_pin(mut state, this) else { return E_INVALIDARG }
@@ -1174,7 +1189,8 @@ priv fn reg_cmd_get_qi_member(
 }
 
 priv fn reg_cmd_set_selection(mut state: WinStorageCState, this: u64, psia: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost
+    port_guest_mem.GuestMemSys, WinStorageCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(idx) = reg_cmd_pin(mut state, this) else { return E_INVALIDARG }
     let new_sel = if psia == 0u64 {
@@ -1203,7 +1219,8 @@ priv fn reg_cmd_set_selection(mut state: WinStorageCState, this: u64, psia: u64)
 }
 
 priv fn reg_cmd_set_assoc_element(mut state: WinStorageCState, this: u64, pae: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost
+    port_guest_mem.GuestMemSys, WinStorageCHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(idx) = reg_cmd_pin(mut state, this) else { return E_INVALIDARG }
     let new_ae = if pae == 0u64 {
@@ -1230,7 +1247,7 @@ priv fn reg_cmd_handler_info_query(
     assoc_query: u32,
     fallback_reg_value: str,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost, win32_rt_base.GuestIo } {
     if prepare_out_ptr(state, out_va) is .Err(hr) { return hr }
     let .Some(idx) = reg_cmd_pin(mut state, this) else { return E_INVALIDARG }
     let ae = verbs_addref_opt(mut state, state.reg_cmds[idx].assoc_elem)
@@ -1265,7 +1282,7 @@ priv fn reg_cmd_query_service(
     guid_service: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost, win32_rt_base.GuestIo } {
     if prepare_out_ptr(state, ppv) is .Err(hr) { return hr }
     let .Some(sid) = read_guid_checked(guid_service) else { return E_POINTER }
     let .Some(target_iid) = read_guid_checked(riid) else { return E_POINTER }
@@ -1291,7 +1308,8 @@ priv fn reg_cmd_query_service(
 }
 
 priv fn reg_cmd_get_bg_color(mut state: WinStorageCState, this: u64, psia: u64, p_color: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost
+    port_guest_mem.GuestMemSys, WinStorageCHost,
+    win32_rt_base.GuestIo
 } {
     if write_u32_checked(state, p_color, 0u32) is .Err(hr) { return hr }
     let .Some(idx) = reg_cmd_pin(mut state, this) else { return E_INVALIDARG }
@@ -1308,7 +1326,7 @@ priv fn reg_cmd_get_bg_color(mut state: WinStorageCState, this: u64, psia: u64, 
                                 E_OUTOFMEMORY
                             } else {
                                 let hr2 = com_call_hr(mut state, bg, 3u64, [sel, sc])
-                                let col = port_guest_mem.GuestMemSys.rd_u32(sc)
+                                let col = (win32_rt_base.rd_u32_io(sc) ?? 0u32)
                                 priv_free(mut state, sc)
                                 if hr2 >= 0i32 { hr_status(write_u32_checked(state, p_color, col)) } else { hr2 }
                             }
@@ -1336,7 +1354,8 @@ priv fn reg_cmd_get_bg_color(mut state: WinStorageCState, this: u64, psia: u64, 
 // ---------------------------------------------------------------------------
 
 priv fn dispatch_reg_cmd_ec2(mut state: WinStorageCState, rel: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost
+    port_guest_mem.GuestMemSys, WinStorageCHost,
+    win32_rt_base.GuestIo
 } {
     match rel {
         0u64 => hresult_to_rax(reg_cmd_qi(mut state, a.rcx, a.rdx, a.r8))
@@ -1360,7 +1379,8 @@ priv fn dispatch_reg_cmd_ec2(mut state: WinStorageCState, rel: u64, a: Win64Args
 }
 
 priv fn dispatch_reg_cmd_slot(mut state: WinStorageCState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost
+    port_guest_mem.GuestMemSys, WinStorageCHost,
+    win32_rt_base.GuestIo
 } {
     if slot < VT_REG_CMD2_BASE { return dispatch_reg_cmd_ec2(mut state, slot, a) }
     if slot < VT_REG_DRIVEN_BASE { return dispatch_reg_cmd_ec2(mut state, slot - VT_REG_CMD2_BASE, a) }

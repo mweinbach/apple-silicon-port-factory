@@ -21,7 +21,7 @@ priv fn opc_stm_read(
     pv: u64,
     cb: u32,
     pcb_read: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     if pcb_read != 0u64 { let _ = guest_wr_u32(pcb_read, 0u32) }
     let .Some(sid) = resolve_kind_data(st, this, .OpcStream) else { return E_POINTER }
     if cb > 0u32 && pv == 0u64 { return E_POINTER }
@@ -57,7 +57,7 @@ priv fn opc_stm_write(
     pv: u64,
     cb: u32,
     pcb_written: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     if pcb_written != 0u64 { let _ = guest_wr_u32(pcb_written, 0u32) }
     let .Some(sid) = resolve_kind_data(st, this, .OpcStream) else { return E_POINTER }
     if cb > 0u32 && pv == 0u64 { return E_POINTER }
@@ -79,7 +79,7 @@ priv fn opc_stm_seek(
     dlib_move: i64,
     origin: u32,
     plib_new_pos: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     let .Some(sid) = resolve_kind_data(st, this, .OpcStream) else { return E_POINTER }
     let si = sid.to_u64()
     if st.opc_streams[si].is_file {
@@ -137,7 +137,7 @@ priv fn opc_stm_copy_to(
     cb: u64,
     pcb_read: u64,
     pcb_written: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     if pcb_read != 0u64 { let _ = guest_wr_u64(pcb_read, 0u64) }
     if pcb_written != 0u64 { let _ = guest_wr_u64(pcb_written, 0u64) }
     let .Some(sid) = resolve_kind_data(st, this, .OpcStream) else { return E_POINTER }
@@ -161,7 +161,7 @@ priv fn opc_write_bytes_to_any_stream(
     mut st: WebXml2State,
     stream_va: u64,
     bytes: [u8],
-) -> (i32, u64) needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> (i32, u64) needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     if resolve_kind_data(st, stream_va, .OpcStream) is .Some(dsid) {
         let hr = opc_stream_write_slice(mut st, dsid, bytes)
         return if hr == S_OK { (S_OK, bytes.len()) } else { (hr, 0u64) }
@@ -188,7 +188,7 @@ priv fn opc_stm_stat(
     st: WebXml2State,
     this: u64,
     pstatstg: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     let .Some(sid) = resolve_kind_data(st, this, .OpcStream) else { return E_POINTER }
     if pstatstg == 0u64 { return E_POINTER }
     let si = sid.to_u64()
@@ -209,7 +209,7 @@ priv fn opc_stm_clone(
     mut st: WebXml2State,
     this: u64,
     ppstm: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppstm == 0u64 { return E_POINTER }
     write_null_out(ppstm)
     let .Some(sid) = resolve_kind_data(st, this, .OpcStream) else { return E_POINTER }
@@ -227,7 +227,7 @@ priv fn opc_enum_step(
     this: u64,
     forward: bool,
     out_has: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_has == 0u64 { return E_POINTER }
     if resolve_kind_data(st, this, .OpcRelEnum) is .Some(eid) {
         let i = eid.to_u64()
@@ -262,7 +262,7 @@ priv fn opc_enum_current(
     mut st: WebXml2State,
     this: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out == 0u64 { return E_POINTER }
     write_null_out(out)
     if resolve_kind_data(st, this, .OpcRelEnum) is .Some(eid) {
@@ -294,7 +294,7 @@ priv fn opc_enum_clone(
     mut st: WebXml2State,
     this: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out == 0u64 { return E_POINTER }
     write_null_out(out)
     if resolve_kind_data(st, this, .OpcRelEnum) is .Some(eid) {
@@ -327,7 +327,7 @@ priv fn opc_rset_get(
     this: u64,
     rel_id_va: u64,
     pp_rel: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pp_rel == 0u64 { return E_POINTER }
     write_null_out(pp_rel)
     let .Some(rsid) = resolve_kind_data(st, this, .OpcRelSet) else { return E_POINTER }
@@ -353,7 +353,7 @@ priv fn opc_rset_create(
     target_va: u64,
     target_mode: u32,
     pp_rel: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     write_null_out(pp_rel)
     let .Some(rsid) = resolve_kind_data(st, this, .OpcRelSet) else { return E_POINTER }
     if rel_type_va == 0u64 || target_va == 0u64 { return E_POINTER }
@@ -394,7 +394,7 @@ priv fn opc_rset_delete(
     mut st: WebXml2State,
     this: u64,
     rel_id_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(rsid) = resolve_kind_data(st, this, .OpcRelSet) else { return E_POINTER }
     if rel_id_va == 0u64 { return E_POINTER }
     let want = read_wstr_or_empty(rel_id_va)
@@ -418,7 +418,7 @@ priv fn opc_rset_exists(
     this: u64,
     rel_id_va: u64,
     pf_exists: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(rsid) = resolve_kind_data(st, this, .OpcRelSet) else { return E_POINTER }
     if rel_id_va == 0u64 || pf_exists == 0u64 { return E_POINTER }
     let want = read_wstr_or_empty(rel_id_va)
@@ -439,7 +439,7 @@ priv fn opc_rset_enum(
     this: u64,
     filter_type: Option<str>,
     pp_enum: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pp_enum == 0u64 { return E_POINTER }
     write_null_out(pp_enum)
     let .Some(rsid) = resolve_kind_data(st, this, .OpcRelSet) else { return E_POINTER }
@@ -464,7 +464,7 @@ priv fn opc_pset_get(
     this: u64,
     name_va: u64,
     pp_part: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     if pp_part == 0u64 { return E_POINTER }
     write_null_out(pp_part)
     let .Some(pkg_id) = resolve_kind_data(st, this, .OpcPartSet) else { return E_POINTER }
@@ -486,7 +486,7 @@ priv fn opc_pset_create(
     ctype_va: u64,
     compression: i32,
     pp_part: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     if pp_part == 0u64 { return E_POINTER }
     write_null_out(pp_part)
     let .Some(pkg_id) = resolve_kind_data(st, this, .OpcPartSet) else { return E_POINTER }
@@ -510,7 +510,7 @@ priv fn opc_pset_delete(
     mut st: WebXml2State,
     this: u64,
     name_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     let .Some(pkg_id) = resolve_kind_data(st, this, .OpcPartSet) else { return E_POINTER }
     if name_va == 0u64 { return E_POINTER }
     let .Some(path) = extract_uri_path(mut st, name_va) else { return E_INVALIDARG }
@@ -527,7 +527,7 @@ priv fn opc_pset_exists(
     this: u64,
     name_va: u64,
     pf_exists: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     let .Some(pkg_id) = resolve_kind_data(st, this, .OpcPartSet) else { return E_POINTER }
     if name_va == 0u64 || pf_exists == 0u64 { return E_POINTER }
     let .Some(path) = extract_uri_path(mut st, name_va) else { return E_INVALIDARG }
@@ -541,7 +541,7 @@ priv fn opc_fac_create_stream_on_file(
     filename_va: u64,
     io_mode: u32,
     pp_stream: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     if pp_stream == 0u64 { return E_POINTER }
     write_null_out(pp_stream)
     let .Some(win_path) = read_wstr_opt(filename_va) else { return E_POINTER }
@@ -879,7 +879,7 @@ priv fn opc_read_package_from_stream(
     mut st: WebXml2State,
     stream_va: u64,
     pp_package: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     if pp_package == 0u64 { return E_POINTER }
     write_null_out(pp_package)
     if stream_va == 0u64 { return E_POINTER }
@@ -959,7 +959,7 @@ priv fn opc_write_package_to_stream(
     mut st: WebXml2State,
     pkg_va: u64,
     stream_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     if pkg_va == 0u64 || stream_va == 0u64 { return E_POINTER }
     let .Some(pkg_id) = resolve_kind_data(st, pkg_va, .OpcPackage) else { return E_INVALIDARG }
     let zip_bytes = build_opc_zip(st, pkg_id)

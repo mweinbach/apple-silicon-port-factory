@@ -104,7 +104,7 @@ priv fn encode_stream_to_local_wide(
     mut state: WinstorageBState,
     stream: u64,
     cb: u32,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     if cb.to_u64() > MAX_SERIALIZED_STREAM_BYTES { return .Err(E_OUTOFMEMORY) }
     match com_method_hr(stream, 3u64) {
         .Ok(_) => {}
@@ -133,9 +133,9 @@ priv fn encode_stream_to_local_wide(
 
     while remaining > 0u64 {
         let chunk = if remaining < 0x200u64 { remaining } else { 0x200u64 }
-        port_guest_mem.GuestMemSys.wr_u32(read_va, 0u32)
+        let _ = win32_rt_base.wr_u32_io(read_va, 0u32)
         let hr = com_call_hr(mut state, stream, 3u64, [scratch, chunk, read_va])
-        let got = port_guest_mem.GuestMemSys.rd_u32(read_va).to_u64()
+        let got = (win32_rt_base.rd_u32_io(read_va) ?? 0u32).to_u64()
         if hr < 0i32 {
             priv_free(mut state, scratch)
             local_free(mut state, out)
@@ -147,14 +147,14 @@ priv fn encode_stream_to_local_wide(
             return .Err(E_FAIL)
         }
         for i in 0u64..chunk {
-            let byte = port_guest_mem.GuestMemSys.rd_u8(scratch + i)
+            let byte = (win32_rt_base.rd_u8_io(scratch + i) ?? 0u8)
             acc = acc | (byte.to_u32() << bits)
             bits += 2u32
-            port_guest_mem.GuestMemSys.wr_u16(out + pos * 2u64, LINK_TEXT_TABLE[(acc & 0x3Fu32).to_u64()].to_u16())
+            let _ = win32_rt_base.wr_u16_io(out + pos * 2u64, LINK_TEXT_TABLE[(acc & 0x3Fu32).to_u64()].to_u16())
             pos += 1u64
             acc = acc >> 6u32
             if bits >= 6u32 {
-                port_guest_mem.GuestMemSys.wr_u16(out + pos * 2u64, LINK_TEXT_TABLE[(acc & 0x3Fu32).to_u64()].to_u16())
+                let _ = win32_rt_base.wr_u16_io(out + pos * 2u64, LINK_TEXT_TABLE[(acc & 0x3Fu32).to_u64()].to_u16())
                 pos += 1u64
                 acc = acc >> 6u32
                 bits -= 6u32
@@ -164,10 +164,10 @@ priv fn encode_stream_to_local_wide(
     }
 
     if bits != 0u32 {
-        port_guest_mem.GuestMemSys.wr_u16(out + pos * 2u64, LINK_TEXT_TABLE[(acc & 0x3Fu32).to_u64()].to_u16())
+        let _ = win32_rt_base.wr_u16_io(out + pos * 2u64, LINK_TEXT_TABLE[(acc & 0x3Fu32).to_u64()].to_u16())
         pos += 1u64
     }
-    port_guest_mem.GuestMemSys.wr_u16(out + pos * 2u64, 0u16)
+    let _ = win32_rt_base.wr_u16_io(out + pos * 2u64, 0u16)
     priv_free(mut state, scratch)
     .Ok(out)
 }
@@ -176,7 +176,7 @@ priv fn write_all_to_stream(
     mut state: WinstorageBState,
     stream: u64,
     data: [u8],
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     match com_method_hr(stream, 4u64) {
         .Ok(_) => {}
         .Err(hr) => return hr
@@ -189,11 +189,11 @@ priv fn write_all_to_stream(
         let rem = data.len() - offset
         let chunk = if rem < 4096u64 { rem } else { 4096u64 }
         for i in 0u64..chunk {
-            port_guest_mem.GuestMemSys.wr_u8(scratch + i, data[offset + i])
+            let _ = win32_rt_base.wr_u8_io(scratch + i, data[offset + i])
         }
-        port_guest_mem.GuestMemSys.wr_u32(written_va, 0u32)
+        let _ = win32_rt_base.wr_u32_io(written_va, 0u32)
         let hr = com_call_hr(mut state, stream, 4u64, [scratch, chunk, written_va])
-        let written = port_guest_mem.GuestMemSys.rd_u32(written_va).to_u64()
+        let written = (win32_rt_base.rd_u32_io(written_va) ?? 0u32).to_u64()
         if hr < 0i32 {
             priv_free(mut state, scratch)
             return hr
@@ -450,7 +450,7 @@ priv fn sl_pin(mut state: WinstorageBState, base: u64) -> bool {
     ok
 }
 
-priv fn sl_unpin(mut state: WinstorageBState, base: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn sl_unpin(mut state: WinstorageBState, base: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(obj) = state.sl_objs.remove(base) else { return }
     if obj.pins > 0u32 { obj.pins -= 1u32 }
     if obj.refs == 0u32 && obj.pins == 0u32 {
@@ -473,7 +473,8 @@ priv fn sl_add_ref(mut state: WinstorageBState, base: u64) -> u32 {
 }
 
 priv fn sl_release(mut state: WinstorageBState, base: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let .Some(obj) = state.sl_objs.remove(base) else { return 0u32 }
     if obj.refs == 0u32 {
@@ -495,7 +496,7 @@ priv fn sl_qi(
     base: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     let req = read_guid_checked(riid)
     if prepare_out_ptr(state, ppv) is .Err(hr) { return hr }
     let .Some(iid) = req else { return E_POINTER }
@@ -507,7 +508,7 @@ priv fn sl_qi(
         return E_NOINTERFACE
     }
     if sl_add_ref(mut state, base) == 0u32 { return E_POINTER }
-    port_guest_mem.GuestMemSys.wr_u64(ppv, target)
+    let _ = win32_rt_base.wr_u64_io(ppv, target)
     S_OK
 }
 
@@ -516,7 +517,7 @@ priv fn copy_optional_wide_out(
     value: Option<str>,
     buf: u64,
     cch: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     if buf == 0u64 || cch <= 0i32 { return E_INVALIDARG }
     let cap = cch.cast_unsigned().to_u64()
     if !writable_guest_bytes(state, buf, cap * 2u64) { return E_POINTER }
@@ -530,7 +531,7 @@ priv fn copy_optional_wide_out(
 priv fn read_optional_link_string(
     state: WinstorageBState,
     ptr: u64,
-) -> Result<Option<str>, i32> needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> Result<Option<str>, i32> needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return .Ok(.None) }
     let units = match checked_units_u16(state, ptr, MAX_INI_VALUE_CHARS) {
         .Ok(u) => move u
@@ -549,7 +550,7 @@ priv fn sl_get_path(
     psz_file: u64,
     cch: i32,
     pfd: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     if pfd != 0u64 {
         if !writable_guest_bytes(state, pfd, WIN32_FIND_DATAW_SIZE) { return E_POINTER }
         let _ = guest_zero(pfd, WIN32_FIND_DATAW_SIZE)
@@ -571,9 +572,9 @@ priv fn sl_get_path(
         .None => .None
     }
     if pfd != 0u64 {
-        port_guest_mem.GuestMemSys.wr_u32(pfd, attrs)
+        let _ = win32_rt_base.wr_u32_io(pfd, attrs)
         guest_write_bytes_raw(pfd + 4u64, times)
-        port_guest_mem.GuestMemSys.wr_u32(pfd + 0x20u64, fsize)
+        let _ = win32_rt_base.wr_u32_io(pfd + 0x20u64, fsize)
     }
     let resolved = move path_opt
     if resolved.is_none() {
@@ -585,7 +586,7 @@ priv fn sl_get_path(
                 if WinstorageBHost.sh_get_path_from_idlist_w(tmp_idl, tmp_w) {
                     let units: Vec<u16> = []
                     for i in 0u64..MAX_PATH_CHARS {
-                        let u = port_guest_mem.GuestMemSys.rd_u16(tmp_w + i * 2u64)
+                        let u = (win32_rt_base.rd_u16_io(tmp_w + i * 2u64) ?? 0u16)
                         if u == 0u16 { break }
                         units.push(u)
                     }
@@ -602,14 +603,15 @@ priv fn sl_get_path(
             S_OK
         }
         .None => {
-            port_guest_mem.GuestMemSys.wr_u16(psz_file, 0u16)
+            let _ = win32_rt_base.wr_u16_io(psz_file, 0u16)
             S_FALSE
         }
     }
 }
 
 priv fn sl_get_id_list(mut state: WinstorageBState, this: u64, ppidl: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinstorageBHost
+    port_guest_mem.GuestMemSys, WinstorageBHost,
+    win32_rt_base.GuestIo
 } {
     if prepare_out_ptr(state, ppidl) is .Err(hr) { return hr }
     let idl_opt: Option<Vec<u8>> = match state.sl_objs.get_view(this) {
@@ -625,12 +627,13 @@ priv fn sl_get_id_list(mut state: WinstorageBState, this: u64, ppidl: u64) -> i3
     let .Some(idl) = move idl_opt else { return S_FALSE }
     let cloned = il_clone_bytes(mut state, idl.view_of())
     if cloned == 0u64 { return E_OUTOFMEMORY }
-    port_guest_mem.GuestMemSys.wr_u64(ppidl, cloned)
+    let _ = win32_rt_base.wr_u64_io(ppidl, cloned)
     S_OK
 }
 
 priv fn sl_set_id_list(mut state: WinstorageBState, this: u64, pidl: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinstorageBHost
+    port_guest_mem.GuestMemSys, WinstorageBHost,
+    win32_rt_base.GuestIo
 } {
     let next_idl: Option<Vec<u8>> = if pidl == 0u64 {
         .None
@@ -654,7 +657,7 @@ priv fn sl_set_string_field(
     this: u64,
     field_id: u32,
     ptr: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     let val = match read_optional_link_string(state, ptr) {
         .Ok(v) => move v
         .Err(hr) => return hr
@@ -677,7 +680,8 @@ priv fn sl_set_string_field(
 }
 
 priv fn sl_set_path(mut state: WinstorageBState, this: u64, psz_file: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinstorageBHost
+    port_guest_mem.GuestMemSys, WinstorageBHost,
+    win32_rt_base.GuestIo
 } {
     let val = match read_optional_link_string(state, psz_file) {
         .Ok(v) => move v
@@ -709,7 +713,8 @@ priv fn sl_set_path(mut state: WinstorageBState, this: u64, psz_file: u64) -> i3
 }
 
 priv fn slp_load(mut state: WinstorageBState, this: u64, pstm: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinstorageBHost
+    port_guest_mem.GuestMemSys, WinstorageBHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(base) = sl_from_persist(this) else { return E_POINTER }
     if !sl_pin(mut state, base) { return E_POINTER }
@@ -728,14 +733,14 @@ priv fn slp_load(mut state: WinstorageBState, this: u64, pstm: u64) -> i32 needs
     let read_va = scratch + 4096u64
     let data: Vec<u8> = []
     while true {
-        port_guest_mem.GuestMemSys.wr_u32(read_va, 0u32)
+        let _ = win32_rt_base.wr_u32_io(read_va, 0u32)
         let hr = com_call_hr(mut state, pstm, 3u64, [scratch, 4096u64, read_va])
         if hr < 0i32 {
             priv_free(mut state, scratch)
             sl_unpin(mut state, base)
             return hr
         }
-        let got_u = port_guest_mem.GuestMemSys.rd_u32(read_va).to_u64()
+        let got_u = (win32_rt_base.rd_u32_io(read_va) ?? 0u32).to_u64()
         if got_u == 0u64 { break }
         let n = if got_u < 4096u64 { got_u } else { 4096u64 }
         if sat_add64(data.len(), n) > MAX_LINK_BYTES {
@@ -744,7 +749,7 @@ priv fn slp_load(mut state: WinstorageBState, this: u64, pstm: u64) -> i32 needs
             return STG_E_READFAULT
         }
         for i in 0u64..n {
-            data.push(port_guest_mem.GuestMemSys.rd_u8(scratch + i))
+            data.push((win32_rt_base.rd_u8_io(scratch + i) ?? 0u8))
         }
         if hr == S_FALSE || n < 4096u64 { break }
     }
@@ -767,7 +772,7 @@ priv fn slp_save(
     this: u64,
     pstm: u64,
     clear_dirty: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     let .Some(base) = sl_from_persist(this) else { return E_POINTER }
     if !sl_pin(mut state, base) { return E_POINTER }
     let encoded = {
@@ -799,7 +804,7 @@ priv fn sl_get_string_field(
     field_id: u32,
     buf: u64,
     cch: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     let .Some(obj) = state.sl_objs.get_view(this) else { return E_POINTER }
     if obj.refs == 0u32 { return E_POINTER }
     let val: Option<str> = match field_id {
@@ -815,7 +820,7 @@ priv fn dispatch_sl_vtable(
     mut state: WinstorageBState,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     match slot {
         0u64 => hr_rax(sl_qi(mut state, a.rcx, a.rdx, a.r8))
         1u64 => sl_add_ref(mut state, a.rcx).to_u64()
@@ -833,7 +838,7 @@ priv fn dispatch_sl_vtable(
             if !writable_guest_bytes(state, a.rdx, 2u64) { return hr_rax(E_POINTER) }
             let .Some(obj) = state.sl_objs.get_view(a.rcx) else { return hr_rax(E_POINTER) }
             if obj.refs == 0u32 { return hr_rax(E_POINTER) }
-            port_guest_mem.GuestMemSys.wr_u16(a.rdx, obj.hotkey)
+            let _ = win32_rt_base.wr_u16_io(a.rdx, obj.hotkey)
             hr_rax(S_OK)
         }
         13u64 => {
@@ -873,7 +878,7 @@ priv fn dispatch_sl_vtable(
             let hr = copy_optional_wide_out(state, loc, a.rdx, a.i32(2u64))
             if hr < 0i32 { return hr_rax(hr) }
             if a.r9 != 0u64 {
-                port_guest_mem.GuestMemSys.wr_u32(a.r9, idx.cast_unsigned())
+                let _ = win32_rt_base.wr_u32_io(a.r9, idx.cast_unsigned())
             }
             hr_rax(S_OK)
         }
@@ -938,7 +943,7 @@ priv fn dispatch_sl_vtable(
             state.sl_objs.insert(base, move obj)
             match move res {
                 .Ok(b) => {
-                    port_guest_mem.GuestMemSys.wr_u64(a.rdx, b.len())
+                    let _ = win32_rt_base.wr_u64_io(a.rdx, b.len())
                     hr_rax(S_OK)
                 }
                 .Err(hr) => hr_rax(hr)
@@ -1040,7 +1045,7 @@ pub fn serialize_link_to_text(
     mut state: WinstorageBState,
     punk: u64,
     ppsz_text: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     if prepare_out_ptr(state, ppsz_text) is .Err(hr) { return hr }
     match com_method_hr(punk, 0u64) {
         .Ok(_) => {}
@@ -1110,7 +1115,7 @@ pub fn serialize_link_to_text(
         local_free(mut state, out)
         return E_POINTER
     }
-    port_guest_mem.GuestMemSys.wr_u64(ppsz_text, out)
+    let _ = win32_rt_base.wr_u64_io(ppsz_text, out)
     S_OK
 }
 
@@ -1120,7 +1125,7 @@ pub fn deserialize_text_to_link(
     psz_text: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     if prepare_out_ptr(state, ppv) is .Err(hr) { return hr }
     if riid == 0u64 { return E_INVALIDARG }
     let .Some(iid) = read_guid_checked(riid) else { return E_POINTER }
@@ -1202,7 +1207,7 @@ pub fn deserialize_text_to_link(
         let _ = com_call_release(mut state, out_iface)
         return E_POINTER
     }
-    port_guest_mem.GuestMemSys.wr_u64(ppv, out_iface)
+    let _ = win32_rt_base.wr_u64_io(ppv, out_iface)
     qi_hr
 }
 
@@ -1211,7 +1216,7 @@ pub fn create_localization_desktop_ini(
     state: WinstorageBState,
     psz_path: u64,
     psz_localized_resource_name: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     if psz_path == 0u64 { return E_INVALIDARG }
     let path_units = match checked_units_u16(state, psz_path, MAX_PATH_CHARS) {
         .Ok(u) => move u

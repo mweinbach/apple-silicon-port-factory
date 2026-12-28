@@ -77,7 +77,7 @@ priv fn t_alloc(mut st: WinstorageBState, n: u64) -> u64 needs { port_guest_mem.
     p
 }
 
-priv fn t_wide(mut st: WinstorageBState, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_wide(mut st: WinstorageBState, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Ok(p) = alloc_priv_wide_str(mut st, s) else {
         assert(false)
         return 0u64
@@ -97,13 +97,13 @@ priv fn t_read_wide(ptr: u64) -> str needs { port_guest_mem.GuestMemSys } {
     decode_utf16_lossy(units.view_of())
 }
 
-priv fn t_guid(mut st: WinstorageBState, g: Guid) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_guid(mut st: WinstorageBState, g: Guid) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = t_alloc(mut st, GUID_SIZE)
     guest_write_guid_raw(p, g)
     p
 }
 
-priv fn t_pkey(mut st: WinstorageBState, pk: PropertyKey) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_pkey(mut st: WinstorageBState, pk: PropertyKey) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = t_alloc(mut st, PROPERTYKEY_SIZE)
     guest_write_pkey_raw(p, pk)
     p
@@ -138,7 +138,7 @@ priv fn t_new_obj(cfg: u64, kind: u64) -> u64 needs { port_guest_mem.GuestMemSys
     obj
 }
 
-priv fn t_new_stream(cfg: u64, cap: u64, init: [u8]) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_new_stream(cfg: u64, cap: u64, init: [u8]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let o = t_new_obj(cfg, K_STREAM)
     let real_cap = if cap > init.len() { cap } else { init.len() }
     let buf = t_arena_alloc(cfg, if real_cap == 0u64 { 64u64 } else { real_cap })
@@ -153,7 +153,7 @@ priv fn t_new_stream(cfg: u64, cap: u64, init: [u8]) -> u64 needs { port_guest_m
     o
 }
 
-priv fn t_new_cond(cfg: u64, clsid: Guid, payload: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_new_cond(cfg: u64, clsid: Guid, payload: u32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let o = t_new_obj(cfg, K_COND)
     guest_write_guid_raw(o + 0x18u64, clsid)
     port_guest_mem.GuestMemSys.wr_u32(o + 0x28u64, payload)
@@ -188,13 +188,13 @@ priv fn t_hr(raw: Option<u64>) -> i32 {
 }
 
 priv fn t_vcall(mut st: WinstorageBState, obj: u64, slot: u64, extra: [u64]) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinstorageBHost
+    port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo
 } {
     t_hr(com_call_raw(mut st, obj, slot, extra))
 }
 
 priv fn t_vcall_u32(mut st: WinstorageBState, obj: u64, slot: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, WinstorageBHost
+    port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo
 } {
     let empty: [u64; 0] = []
     ((com_call_raw(mut st, obj, slot, empty) ?? 0u64) & 0xFFFF_FFFFu64).to_u32()
@@ -288,7 +288,7 @@ priv fn t_bag_slot_idx(name: str) -> u64 {
     else { 99u64 }
 }
 
-priv fn t_mock_com_call(cfg: u64, slot: u64, args: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_mock_com_call(cfg: u64, slot: u64, args: [u64]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if args.is_empty() { return hr_rax(E_POINTER) }
     let obj = args[0u64]
     let a1 = if args.len() > 1u64 { args[1u64] } else { 0u64 }
@@ -614,7 +614,7 @@ priv layer MockHost(cfg: u64): WinstorageBHost needs { port_guest_mem.GuestMemSy
     fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> {
         if fn_va < T_SLOT_BASE || fn_va >= T_SLOT_BASE + T_SLOT_COUNT * 16u64 { return .None }
         let slot = (fn_va - T_SLOT_BASE) / 16u64
-        .Some(t_mock_com_call(cfg, slot, args))
+        .Some(provide { win32_rt_base.GuestIo.Direct } { t_mock_com_call(cfg, slot, args) })
     }
     fn process_heap_size(_ptr: u64) -> Option<u64> { .None }
 
@@ -630,7 +630,7 @@ priv layer MockHost(cfg: u64): WinstorageBHost needs { port_guest_mem.GuestMemSy
             return .Ok(t_new_obj(cfg, K_AUTOPLAY_UI))
         }
         if clsid == CLSID_LEAF_CONDITION || clsid == CLSID_COMPOUND_CONDITION || clsid == CLSID_NOT_CONDITION {
-            let c = t_new_cond(cfg, clsid, 0u32)
+            let c = provide { win32_rt_base.GuestIo.Direct } { t_new_cond(cfg, clsid, 0u32) }
             t_wr(cfg, 0x178u64, c)
             return .Ok(c)
         }
@@ -652,12 +652,14 @@ priv layer MockHost(cfg: u64): WinstorageBHost needs { port_guest_mem.GuestMemSy
         .Err(REGDB_E_CLASSNOTREG)
     }
     fn sh_create_mem_stream(init_va: u64, init_len: u32) -> Result<u64, i32> {
-        let init: Vec<u8> = if init_va != 0u64 && init_len > 0u32 {
-            guest_read_bytes_raw(init_va, init_len.to_u64())
-        } else {
-            []
+        provide { win32_rt_base.GuestIo.Direct } {
+            let init: Vec<u8> = if init_va != 0u64 && init_len > 0u32 {
+                guest_read_bytes_raw(init_va, init_len.to_u64())
+            } else {
+                []
+            }
+            .Ok(t_new_stream(cfg, 4096u64, init.view_of()))
         }
-        .Ok(t_new_stream(cfg, 4096u64, init.view_of()))
     }
     fn clsid_from_string(_wide_z_va: u64) -> Option<Result<Guid, i32>> { .None }
     fn prog_id_from_clsid(clsid: Guid) -> Result<str, i32> {
@@ -861,7 +863,7 @@ priv layer MockHost(cfg: u64): WinstorageBHost needs { port_guest_mem.GuestMemSy
     fn scn_snapshot_shared_packet(_handle: u64, _pid: u32, _consume: bool, _max_bytes: u64) -> Option<Vec<u8>> {
         let p = t_rd(cfg, 0xB8u64)
         let n = t_rd(cfg, 0xC0u64)
-        if p == 0u64 || n == 0u64 { .None } else { .Some(guest_read_bytes_raw(p, n)) }
+        if p == 0u64 || n == 0u64 { .None } else { .Some(provide { win32_rt_base.GuestIo.Direct } { guest_read_bytes_raw(p, n) }) }
     }
     fn scn_register_subscription(
         _client_hwnd: u64, _sources: i32, _events: i32, _msg: u32, _pidl: Option<Vec<u8>>, _recursive: bool,
@@ -1067,7 +1069,7 @@ test "lifecycle destroy idempotent and fail closed" { provide { port_guest_mem.G
 // 3. date226 (#910 CreateDateGroupDescription)
 // ---------------------------------------------------------------------------
 
-test "date226 unaligned aliased qi persist and overlap" { provide { port_guest_mem.GuestMemSys } {
+test "date226 unaligned aliased qi persist and overlap" { provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
     let st = new()
     let cfg = t_make_cfg(mut st)
     provide { MockHost(cfg) } {
@@ -1156,7 +1158,7 @@ test "date226 unaligned aliased qi persist and overlap" { provide { port_guest_m
 // 4. storage_sort (CreateSortColumnArray, FromListDesc, AdjustForSlowColumn)
 // ---------------------------------------------------------------------------
 
-test "storage_sort array list_desc and adjust_for_slow_column" { provide { port_guest_mem.GuestMemSys } {
+test "storage_sort array list_desc and adjust_for_slow_column" { provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
     let st = new()
     let cfg = t_make_cfg(mut st)
     provide { MockHost(cfg) } {
@@ -1252,7 +1254,7 @@ test "storage_sort array list_desc and adjust_for_slow_column" { provide { port_
 // 5. storage_links (codec, Serialize/Deserialize, ShellLinkObj, desktop.ini)
 // ---------------------------------------------------------------------------
 
-test "storage_links codec roundtrip and desktop ini" { provide { port_guest_mem.GuestMemSys } {
+test "storage_links codec roundtrip and desktop ini" { provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
     let st = new()
     let cfg = t_make_cfg(mut st)
     provide { MockHost(cfg) } {

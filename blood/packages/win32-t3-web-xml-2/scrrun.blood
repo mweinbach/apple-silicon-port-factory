@@ -159,7 +159,7 @@ priv fn map_fs_err(handled: bool, err_kind: u8) -> i32 {
 priv fn release_enum_var_data(
     mut st: WebXml2State,
     eid: u32,
-) needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     let i = eid.to_u64()
     if i >= st.enum_vars.len() || !st.enum_vars[i].live { return }
     st.enum_vars[i].live = false
@@ -172,7 +172,7 @@ priv fn release_enum_var_data(
 priv fn release_dict_data(
     mut st: WebXml2State,
     did: u32,
-) needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     let i = did.to_u64()
     if i >= st.dicts.len() || !st.dicts[i].live { return }
     st.dicts[i].live = false
@@ -222,7 +222,7 @@ priv fn spawn_enum_variant(
     mut st: WebXml2State,
     move items: Vec<ScriptVal>,
     pos: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     let id = low_u32(st.enum_vars.len())
     st.enum_vars.push(EnumVariantData { live: true, items: move items, pos })
     let res = spawn_com_single(mut st, DLL_GRP_SCRRUN, .EnumVariant, IFACE_ENUM_VAR, id)
@@ -235,7 +235,7 @@ priv fn spawn_enum_variant(
 
 priv fn spawn_dictionary(
     mut st: WebXml2State,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let id = low_u32(st.dicts.len())
     st.dicts.push(DictData { live: true, compare_mode: COMPARE_BINARY, entries: [] })
     let res = spawn_com_single(mut st, DLL_GRP_SCRRUN, .Dictionary, IFACE_DICT, id)
@@ -246,7 +246,7 @@ priv fn spawn_dictionary(
 priv fn spawn_text_stream(
     mut st: WebXml2State,
     move data: TextStreamData,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let id = low_u32(st.text_streams.len())
     st.text_streams.push(move data)
     let res = spawn_com_single(mut st, DLL_GRP_SCRRUN, .TextStream, IFACE_TEXT_STREAM, id)
@@ -295,7 +295,7 @@ priv fn vec_to_variant_safearray(
     mut st: WebXml2State,
     vals: [ScriptVal],
     out_var: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     if out_var == 0u64 { return E_POINTER }
     variant_init(out_var)
     let .Some(psa) = WebXml2Host.safe_array_create_vector(VT_VARIANT, 0i32, low_u32(vals.len())) else {
@@ -336,7 +336,7 @@ priv fn dispatch_vt_scrrun_core(
     mut st: WebXml2State,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     match slot {
         408u32 => {
             // IEnumVARIANT::Next(celt, rgvar, pfetched)
@@ -572,7 +572,7 @@ priv fn dispatch_vt_text_stream(
     mut st: WebXml2State,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     match slot {
         426u32 => {
             let .Some(tid) = resolve_kind_data(st, a.rcx, .TextStream) else { return hr_some(E_POINTER) }
@@ -798,7 +798,7 @@ priv fn scrrun_dll_get_class_object(
     rclsid: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(clsid) = read_guid(rclsid) else { return E_INVALIDARG }
@@ -821,7 +821,7 @@ priv fn scrrun_do_open_pipe_stream(
     mut st: WebXml2State,
     mode: i32,
     ret: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ret == 0u64 { return E_POINTER }
     let .Some(ts) = spawn_text_stream(mut st, TextStreamData {
         live: true

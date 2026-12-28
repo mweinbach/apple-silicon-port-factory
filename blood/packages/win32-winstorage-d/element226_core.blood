@@ -199,7 +199,8 @@ priv fn resolve_qkv(table_kind: u32, aq: u32, extra: Option<str>) -> Result<QkvP
 }
 
 priv fn elem_read_wide_opt(ptr: u64, max_units: u64) -> Result<Option<str>, i32> needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     if ptr == 0u64 { return .Ok(.None) }
     let units = match checked_wide_units(ptr, max_units) {
@@ -216,7 +217,8 @@ priv fn elem_read_wide_opt(ptr: u64, max_units: u64) -> Result<Option<str>, i32>
 }
 
 priv fn elem_read_owned_wide(ptr: u64) -> Result<str, i32> needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     if ptr == 0u64 { return .Err(E_POINTER) }
     match elem_read_wide_opt(ptr, MAX_WIDE_INPUT)? {
@@ -226,7 +228,8 @@ priv fn elem_read_owned_wide(ptr: u64) -> Result<str, i32> needs {
 }
 
 priv fn adopt_external_com(state: WinstorageDState, raw: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     if raw == 0u64 { return .Err(E_NOINTERFACE) }
     if overlaps_elem_or_verb(state, raw, 1u64) { return .Err(E_INVALIDARG) }
@@ -235,7 +238,8 @@ priv fn adopt_external_com(state: WinstorageDState, raw: u64) -> Result<u64, i32
 }
 
 priv fn retain_external_com(mut state: WinstorageDState, raw: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     if raw == 0u64 || overlaps_elem_or_verb(state, raw, 1u64) { return .Err(E_INVALIDARG) }
     safe_retain_com(mut state, raw)
@@ -245,7 +249,7 @@ priv fn query_source_from_key_ro(
     mut state: WinstorageDState,
     root: u64,
     subkey: Option<str>,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     let sub_copy: Option<str> = match subkey { .Some(s) => .Some(s.clone()), .None => .None }
     let raw = match WinstorageDHost.query_source_create_from_key_ex(root, subkey, 0u32) {
         .Ok(p) => p
@@ -263,7 +267,8 @@ priv fn query_source_from_key_ro(
 }
 
 priv fn open_subsource_ro(mut state: WinstorageDState, src: u64, subkey: str) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     if checked_qi_raw(mut state, src, IID_IOBJECT_WITH_REGISTRY_KEY) is .Ok(reg_raw) {
         if reg_raw != 0u64 {
@@ -272,7 +277,7 @@ priv fn open_subsource_ro(mut state: WinstorageDState, src: u64, subkey: str) ->
                 if st != 0u64 {
                     let ag: [u64; 2] = [KEY_READ.to_u64(), st]
                     let hr_res = invoke_com_hr(mut state, owned_reg, 4u64, ag)
-                    let hkey = port_guest_mem.GuestMemSys.rd_u64(st)
+                    let hkey = (win32_rt_base.rd_u64_io(st) ?? 0u64)
                     priv_free(mut state, st)
                     safe_release_com(mut state, owned_reg)
                     if hr_res is .Ok(hr) {
@@ -299,7 +304,7 @@ priv fn open_subsource_ro(mut state: WinstorageDState, src: u64, subkey: str) ->
     }
     let ao: [u64; 2] = [sub_va, out_va]
     let hr_res = invoke_com_hr(mut state, src, 10u64, ao)
-    let out = port_guest_mem.GuestMemSys.rd_u64(out_va)
+    let out = (win32_rt_base.rd_u64_io(out_va) ?? 0u64)
     priv_free(mut state, sub_va)
     priv_free(mut state, out_va)
     let hr = hr_res?
@@ -308,7 +313,8 @@ priv fn open_subsource_ro(mut state: WinstorageDState, src: u64, subkey: str) ->
 }
 
 priv fn alloc_opt_wide_z(mut state: WinstorageDState, opt: Option<str>) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let .Some(s) = opt else { return .Ok(0u64) }
     let p = priv_alloc_wide_z(mut state, s)
@@ -320,7 +326,7 @@ priv fn qs_query_string(
     src: u64,
     subkey: Option<str>,
     value: Option<str>,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     let sub_va = alloc_opt_wide_z(mut state, subkey)?
     let val_va = match alloc_opt_wide_z(mut state, value) {
         .Ok(p) => p
@@ -337,7 +343,7 @@ priv fn qs_query_string(
     }
     let a: [u64; 3] = [sub_va, val_va, out_va]
     let hr_res = invoke_com_hr(mut state, src, 4u64, a)
-    let out = port_guest_mem.GuestMemSys.rd_u64(out_va)
+    let out = (win32_rt_base.rd_u64_io(out_va) ?? 0u64)
     priv_free(mut state, sub_va)
     priv_free(mut state, val_va)
     priv_free(mut state, out_va)
@@ -357,7 +363,7 @@ priv fn qs_query_mui_string(
     aq: u32,
     subkey: Option<str>,
     value: Option<str>,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     let raw = qs_query_string(mut state, src, subkey, value)?
     if (aq & AQF_MUI_BIT) == 0u32 { return .Ok(raw) }
     let raw_str = match elem_read_owned_wide(raw) {
@@ -377,7 +383,7 @@ priv fn qs_query_dword(
     src: u64,
     subkey: Option<str>,
     value: Option<str>,
-) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     let sub_va = alloc_opt_wide_z(mut state, subkey)?
     let val_va = match alloc_opt_wide_z(mut state, value) {
         .Ok(p) => p
@@ -394,7 +400,7 @@ priv fn qs_query_dword(
     }
     let a: [u64; 3] = [sub_va, val_va, out_va]
     let hr_res = invoke_com_hr(mut state, src, 5u64, a)
-    let out = port_guest_mem.GuestMemSys.rd_u32(out_va)
+    let out = (win32_rt_base.rd_u32_io(out_va) ?? 0u32)
     priv_free(mut state, sub_va)
     priv_free(mut state, val_va)
     priv_free(mut state, out_va)
@@ -407,7 +413,7 @@ priv fn qs_query_guid(
     src: u64,
     subkey: Option<str>,
     value: Option<str>,
-) -> Result<Guid, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> Result<Guid, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     let sub_va = alloc_opt_wide_z(mut state, subkey)?
     let val_va = match alloc_opt_wide_z(mut state, value) {
         .Ok(p) => p
@@ -437,7 +443,7 @@ priv fn qs_query_exists(
     src: u64,
     subkey: Option<str>,
     value: Option<str>,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     let sub_va = match alloc_opt_wide_z(mut state, subkey) { .Ok(p) => p, .Err(e) => return e }
     let val_va = match alloc_opt_wide_z(mut state, value) {
         .Ok(p) => p
@@ -458,7 +464,7 @@ priv fn qs_query_direct(
     src: u64,
     subkey: Option<str>,
     value: Option<str>,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     let sub_va = alloc_opt_wide_z(mut state, subkey)?
     let val_va = match alloc_opt_wide_z(mut state, value) {
         .Ok(p) => p
@@ -475,14 +481,14 @@ priv fn qs_query_direct(
     }
     let a: [u64; 3] = [sub_va, val_va, out_va]
     let hr_res = invoke_com_hr(mut state, src, 8u64, a)
-    let out = port_guest_mem.GuestMemSys.rd_u64(out_va)
+    let out = (win32_rt_base.rd_u64_io(out_va) ?? 0u64)
     priv_free(mut state, sub_va)
     priv_free(mut state, val_va)
     priv_free(mut state, out_va)
     let hr = hr_res?
     if hr < 0i32 { return .Err(hr) }
     if out == 0u64 || !readable_range(out, 8u64) { return .Err(E_POINTER) }
-    let cl_size = port_guest_mem.GuestMemSys.rd_u32(out + 4u64).to_u64()
+    let cl_size = (win32_rt_base.rd_u32_io(out + 4u64) ?? 0u32).to_u64()
     let .Some(total) = checked_add64(8u64, cl_size) else {
         task_free(mut state, out)
         return .Err(E_POINTER)
@@ -565,7 +571,7 @@ priv fn base_query_string(
     table_kind: u32,
     aq: u32,
     extra: Option<str>,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     if aq == AQ_DIRECT || aq == AQ_INDIRECT {
         match qs_query_mui_string(mut state, src, aq, .None, opt_str_clone(extra)) {
             .Ok(s) => return .Ok(s)
@@ -597,7 +603,7 @@ priv fn base_query_dword(
     table_kind: u32,
     aq: u32,
     extra: Option<str>,
-) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     if aq == AQ_DIRECT || aq == AQ_INDIRECT {
         match qs_query_dword(mut state, src, .None, opt_str_clone(extra)) {
             .Ok(v) => return .Ok(v)
@@ -629,7 +635,7 @@ priv fn base_query_guid(
     table_kind: u32,
     aq: u32,
     extra: Option<str>,
-) -> Result<Guid, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> Result<Guid, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     if aq == AQ_DIRECT || aq == AQ_INDIRECT {
         match qs_query_guid(mut state, src, .None, opt_str_clone(extra)) {
             .Ok(g) => return .Ok(g)
@@ -661,7 +667,7 @@ priv fn base_query_exists(
     table_kind: u32,
     aq: u32,
     extra: Option<str>,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     if aq == AQ_DIRECT || aq == AQ_INDIRECT {
         let hr = qs_query_exists(mut state, src, .None, opt_str_clone(extra))
         if hr >= 0i32 { return hr }
@@ -684,7 +690,7 @@ priv fn base_query_direct(
     table_kind: u32,
     aq: u32,
     extra: Option<str>,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     if aq == AQ_DIRECT || aq == AQ_INDIRECT {
         match qs_query_direct(mut state, src, .None, opt_str_clone(extra)) {
             .Ok(b) => return .Ok(b)
@@ -711,7 +717,8 @@ priv fn base_query_direct(
 }
 
 priv fn open_progid_with_curver(mut state: WinstorageDState, progid: str) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     if !ascii_eq_ci(progid, "Excel.Sheet.8") {
         if reg_read_sz(HKCR, "${progid}\\CurVer", .None) is .Some(curver) {
@@ -726,7 +733,8 @@ priv fn open_progid_with_curver(mut state: WinstorageDState, progid: str) -> Res
 }
 
 priv fn elem_replace_source(mut state: WinstorageDState, base: u64, new_src: u64, new_progid: Option<str>) needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(obj) = state.elements.remove(base) else {
         if new_src != 0u64 { safe_release_com(mut state, new_src) }
@@ -740,7 +748,8 @@ priv fn elem_replace_source(mut state: WinstorageDState, base: u64, new_src: u64
 }
 
 priv fn elem_replace_ext_source(mut state: WinstorageDState, base: u64, new_src: u64) needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(obj) = state.elements.remove(base) else {
         if new_src != 0u64 { safe_release_com(mut state, new_src) }
@@ -753,7 +762,8 @@ priv fn elem_replace_ext_source(mut state: WinstorageDState, base: u64, new_src:
 }
 
 priv fn init_progid_source(mut state: WinstorageDState, base: u64, progid: str, options: u32) -> Result<(), i32> needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     let fixed = (options & 2u32) != 0u32
     let src = if fixed {
@@ -773,7 +783,8 @@ priv fn elem_set_default_flags(mut state: WinstorageDState, base: u64, is_user: 
 }
 
 priv fn init_source_for_kind(mut state: WinstorageDState, base: u64, key: str) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(kind) = (match state.elements.get_view(base) { .Some(o) => .Some(o.kind), .None => .None }) else {
         return E_POINTER
@@ -982,7 +993,8 @@ priv fn init_source_for_kind(mut state: WinstorageDState, base: u64, key: str) -
 }
 
 priv fn verb_is_never_default(mut state: WinstorageDState, verb_src: u64) -> bool needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     qs_query_exists(mut state, verb_src, .None, .Some("NeverDefault")) >= 0i32
 }
@@ -991,7 +1003,7 @@ priv fn default_verb_source(
     mut state: WinstorageDState,
     kind: ElementKind,
     src: u64,
-) -> Result<(u64, str), i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> Result<(u64, str), i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     if qs_query_exists(mut state, src, .None, .Some("NoStaticDefaultVerb")) >= 0i32 {
         return .Err(HRESULT_NO_ASSOCIATION)
     }
@@ -1052,7 +1064,7 @@ priv fn default_verb_source(
     }
     let ae: [u64; 1] = [st]
     let enum_hr_res = invoke_com_hr(mut state, shell_src, 9u64, ae)
-    let enum_raw = port_guest_mem.GuestMemSys.rd_u64(st)
+    let enum_raw = (win32_rt_base.rd_u64_io(st) ?? 0u64)
     let enum_hr = match enum_hr_res {
         .Ok(v) => v
         .Err(e) => {
@@ -1075,8 +1087,8 @@ priv fn default_verb_source(
         }
     }
     for _ in 0u64..256u64 {
-        port_guest_mem.GuestMemSys.wr_u64(st, 0u64)
-        port_guest_mem.GuestMemSys.wr_u32(st + 8u64, 0u32)
+        let _ = win32_rt_base.wr_u64_io(st, 0u64)
+        let _ = win32_rt_base.wr_u32_io(st + 8u64, 0u32)
         let an: [u64; 3] = [1u64, st, st + 8u64]
         let next_hr = match invoke_com_hr(mut state, enumerator, 3u64, an) {
             .Ok(v) => v
@@ -1087,8 +1099,8 @@ priv fn default_verb_source(
                 return .Err(e)
             }
         }
-        let name_raw = port_guest_mem.GuestMemSys.rd_u64(st)
-        let fetched = port_guest_mem.GuestMemSys.rd_u32(st + 8u64)
+        let name_raw = (win32_rt_base.rd_u64_io(st) ?? 0u64)
+        let fetched = (win32_rt_base.rd_u32_io(st + 8u64) ?? 0u32)
         if next_hr != S_OK || fetched == 0u32 || name_raw == 0u64 { break }
         let name_res = elem_read_owned_wide(name_raw)
         if !(name_res is .Err(e) && e == E_POINTER) { task_free(mut state, name_raw) }
@@ -1128,7 +1140,7 @@ priv fn open_verb_source(
     mut state: WinstorageDState,
     base: u64,
     verb: Option<str>,
-) -> Result<(u64, str), i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> Result<(u64, str), i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     let (kind, src) = match state.elements.get_view(base) {
         .Some(o) => (o.kind, o.source)
         .None => return .Err(E_POINTER)
@@ -1154,7 +1166,8 @@ priv fn open_verb_source(
 }
 
 priv fn exe_from_cmd(mut state: WinstorageDState, cmd: str, allow_missing_quoted: bool) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     let trimmed = cmd.trim()
     if trimmed.starts_with("\"%1\"") || trimmed.starts_with("%1") {

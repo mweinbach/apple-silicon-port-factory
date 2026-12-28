@@ -59,7 +59,7 @@ priv fn new_text_stream_file(
     mode: i32,
     create: bool,
     unicode: bool,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     let stat = WebXml2Host.fs_stat(win_path)
     if !stat.handled { return .Err(E_NOTIMPL) }
     let read_chars: Vec<u32> = []
@@ -175,7 +175,7 @@ priv fn byte_to_ascii_str(b: u8) -> str {
 priv fn spawn_drive_obj(
     mut st: WebXml2State,
     letter: u8,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let id = low_u32(st.drives.len())
     st.drives.push(DriveData { live: true, letter: ascii_upper_byte(letter), vol_name: "Local Disk" })
     let res = spawn_com_single(mut st, DLL_GRP_SCRRUN, .Drive, IFACE_DRIVE, id)
@@ -186,7 +186,7 @@ priv fn spawn_drive_obj(
 priv fn spawn_drive_col(
     mut st: WebXml2State,
     move drives: Vec<u8>,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let id = low_u32(st.drive_cols.len())
     st.drive_cols.push(DriveColData { live: true, drives: move drives })
     let res = spawn_com_single(mut st, DLL_GRP_SCRRUN, .DriveCol, IFACE_DRIVE_COL, id)
@@ -198,7 +198,7 @@ priv fn spawn_path_item(
     mut st: WebXml2State,
     win_path: str,
     is_folder: bool,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let id = low_u32(st.path_items.len())
     st.path_items.push(PathItemData { live: true, win_path: win_path.clone(), is_folder })
     let kind: ObjKind = if is_folder { .Folder } else { .File }
@@ -212,7 +212,7 @@ priv fn spawn_path_collection(
     mut st: WebXml2State,
     dir_win: str,
     is_folder: bool,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     let rd = WebXml2Host.fs_read_dir(dir_win)
     if !rd.handled { return .Err(E_NOTIMPL) }
     let entries: Vec<str> = []
@@ -250,7 +250,7 @@ priv fn dispatch_vt_scrrun_fs(
     mut st: WebXml2State,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     if slot >= VT_SCR_FS_BASE && slot < VT_SCR_FS_BASE + 27u32 {
         return hr_some(dispatch_vt_fs3(mut st, slot - VT_SCR_FS_BASE, a))
     }
@@ -539,7 +539,7 @@ priv fn dispatch_vt_fs3(
     mut st: WebXml2State,
     rel: u32,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     match rel {
         0u32 => {
             // 7: Drives

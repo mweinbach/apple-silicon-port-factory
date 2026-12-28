@@ -91,7 +91,8 @@ priv fn flt_charge_callback(mut state: WinstorageBState) -> Result<(), i32> {
 // ---------------------------------------------------------------------------
 
 priv fn flt_valid_out(state: WinstorageBState, addr: u64, len: u64) -> bool needs {
-    WinstorageBHost
+    WinstorageBHost,
+    win32_rt_base.GuestIo
 } {
     addr != 0u64
         && writable_range(addr, len)
@@ -100,15 +101,17 @@ priv fn flt_valid_out(state: WinstorageBState, addr: u64, len: u64) -> bool need
 }
 
 priv fn flt_init_out_ptr(state: WinstorageBState, ppv: u64) -> Result<(), i32> needs {
-    port_guest_mem.GuestMemSys, WinstorageBHost
+    port_guest_mem.GuestMemSys, WinstorageBHost,
+    win32_rt_base.GuestIo
 } {
     if !flt_valid_out(state, ppv, 8u64) { return .Err(E_POINTER) }
-    port_guest_mem.GuestMemSys.wr_u64(ppv, 0u64)
+    let _ = win32_rt_base.wr_u64_io(ppv, 0u64)
     .Ok(())
 }
 
 priv fn flt_read_wide(state: WinstorageBState, ptr: u64) -> Result<Vec<u16>, i32> needs {
-    port_guest_mem.GuestMemSys, WinstorageBHost
+    port_guest_mem.GuestMemSys, WinstorageBHost,
+    win32_rt_base.GuestIo
 } {
     if ptr == 0u64 { return .Err(E_INVALIDARG) }
     let units = match checked_units_u16(state, ptr, MAX_WIDE_INPUT + 1u64) {
@@ -126,13 +129,14 @@ priv fn flt_call_slot(
     a1: u64,
     a2: u64,
     a3: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     if flt_charge_callback(mut state) is .Err(hr) { return hr }
     com_call_hr(mut state, obj_va, slot, [a1, a2, a3])
 }
 
 priv fn flt_release_com(mut state: WinstorageBState, obj_va: u64) needs {
-    port_guest_mem.GuestMemSys, WinstorageBHost
+    port_guest_mem.GuestMemSys, WinstorageBHost,
+    win32_rt_base.GuestIo
 } {
     if obj_va == 0u64 { return }
     if !flt_work_enter(mut state, MAX_RELEASE_DEPTH) { return }
@@ -145,12 +149,12 @@ priv fn flt_qi_checked(
     obj_va: u64,
     iid: Guid,
     required_slots: [u64],
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     let scratch = priv_alloc_zero(mut state, 24u64)
     if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
     guest_write_guid_raw(scratch, iid)
     let hr = flt_call_slot(mut state, obj_va, 0u64, scratch, scratch + 16u64, 0u64)
-    let out = port_guest_mem.GuestMemSys.rd_u64(scratch + 16u64)
+    let out = (win32_rt_base.rd_u64_io(scratch + 16u64) ?? 0u64)
     priv_free(mut state, scratch)
     if hr < 0i32 { return .Err(hr) }
     if out == 0u64 { return .Err(E_FAIL) }
@@ -178,7 +182,7 @@ priv fn flt_stream_read_exact_uncharged(
     mut state: WinstorageBState,
     pstm: u64,
     len: u64,
-) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     let out: Vec<u8> = Vec.with_capacity(len)
     let buf_sz = if len < STREAM_READ_CHUNK { len } else { STREAM_READ_CHUNK }
     let scratch = priv_alloc_zero(mut state, buf_sz + 4u64)
@@ -187,19 +191,19 @@ priv fn flt_stream_read_exact_uncharged(
     while out.len() < len {
         let rem = len - out.len()
         let want = if rem < buf_sz { rem } else { buf_sz }
-        port_guest_mem.GuestMemSys.wr_u32(got_va, 0u32)
+        let _ = win32_rt_base.wr_u32_io(got_va, 0u32)
         let hr = flt_call_slot(mut state, pstm, 3u64, scratch, want, got_va)
         if hr < 0i32 {
             priv_free(mut state, scratch)
             return .Err(hr)
         }
-        let got = port_guest_mem.GuestMemSys.rd_u32(got_va).to_u64()
+        let got = (win32_rt_base.rd_u32_io(got_va) ?? 0u32).to_u64()
         if got == 0u64 || got > want || (got != want && hr == S_FALSE) {
             priv_free(mut state, scratch)
             return .Err(E_FAIL)
         }
         for i in 0u64..got {
-            out.push(port_guest_mem.GuestMemSys.rd_u8(scratch + i))
+            out.push((win32_rt_base.rd_u8_io(scratch + i) ?? 0u8))
         }
     }
     priv_free(mut state, scratch)
@@ -210,7 +214,7 @@ priv fn flt_stream_read_exact(
     mut state: WinstorageBState,
     pstm: u64,
     len: u64,
-) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     if len > MAX_FILTER_STREAM_BYTES { return .Err(E_OUTOFMEMORY) }
     if flt_charge_bytes(mut state, len) is .Err(hr) { return .Err(hr) }
     flt_stream_read_exact_uncharged(mut state, pstm, len)
@@ -220,7 +224,7 @@ priv fn flt_stream_write_exact(
     mut state: WinstorageBState,
     pstm: u64,
     data: [u8],
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     let len = data.len()
     if len == 0u64 { return .Ok(()) }
     let buf_sz = if len < STREAM_READ_CHUNK { len } else { STREAM_READ_CHUNK }
@@ -232,11 +236,11 @@ priv fn flt_stream_write_exact(
         let rem = len - off
         let want = if rem < buf_sz { rem } else { buf_sz }
         for i in 0u64..want {
-            port_guest_mem.GuestMemSys.wr_u8(scratch + i, data[off + i])
+            let _ = win32_rt_base.wr_u8_io(scratch + i, data[off + i])
         }
-        port_guest_mem.GuestMemSys.wr_u32(wr_va, 0u32)
+        let _ = win32_rt_base.wr_u32_io(wr_va, 0u32)
         let hr = flt_call_slot(mut state, pstm, 4u64, scratch, want, wr_va)
-        let written = port_guest_mem.GuestMemSys.rd_u32(wr_va).to_u64()
+        let written = (win32_rt_base.rd_u32_io(wr_va) ?? 0u32).to_u64()
         if hr < 0i32 {
             priv_free(mut state, scratch)
             return .Err(hr)
@@ -252,12 +256,13 @@ priv fn flt_stream_write_exact(
 }
 
 priv fn flt_stream_size(mut state: WinstorageBState, pstm: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, WinstorageBHost
+    port_guest_mem.GuestMemSys, WinstorageBHost,
+    win32_rt_base.GuestIo
 } {
     let stat = priv_alloc_zero(mut state, 80u64)
     if stat == 0u64 { return .Err(E_OUTOFMEMORY) }
     let hr = flt_call_slot(mut state, pstm, 12u64, stat, 1u64, 0u64)
-    let cb = port_guest_mem.GuestMemSys.rd_u64(stat + 16u64)
+    let cb = (win32_rt_base.rd_u64_io(stat + 16u64) ?? 0u64)
     priv_free(mut state, stat)
     if hr < 0i32 { return .Err(hr) }
     if cb > MAX_FILTER_STREAM_BYTES { return .Err(E_OUTOFMEMORY) }
@@ -267,7 +272,7 @@ priv fn flt_stream_size(mut state: WinstorageBState, pstm: u64) -> Result<u64, i
 priv fn flt_stream_read_all_from_start(
     mut state: WinstorageBState,
     pstm: u64,
-) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     let cb = match flt_stream_size(mut state, pstm) {
         .Ok(n) => n
         .Err(hr) => return .Err(hr)
@@ -281,7 +286,7 @@ priv fn flt_create_mem_stream_from(
     mut state: WinstorageBState,
     data: [u8],
     required_slots: [u64],
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     if data.len() > std.u32.MAX.to_u64() { return .Err(E_OUTOFMEMORY) }
     let tmp: u64 = 0u64
     if data.len() > 0u64 {
@@ -307,7 +312,7 @@ priv fn save_condition_to_stream(
     mut state: WinstorageBState,
     pstm: u64,
     cond_va: u64,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     let persist = match flt_qi_checked(mut state, cond_va, IID_IPERSIST_STREAM, [0u64, 1u64, 2u64, 3u64, 6u64]) {
         .Ok(p) => p
         .Err(hr) => return .Err(hr)
@@ -342,7 +347,7 @@ priv fn load_condition_from_stream(
     mut state: WinstorageBState,
     pstm: u64,
     riid: Guid,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     let clsid_b = match flt_stream_read_exact(mut state, pstm, 16u64) {
         .Ok(b) => move b
         .Err(hr) => return .Err(hr)
@@ -763,7 +768,8 @@ priv fn flt_pin(mut state: WinstorageBState, base: u64) -> bool {
 }
 
 priv fn flt_drop_owned(mut state: WinstorageBState, base: u64, cond_va: u64, subs: Vec<u64>) needs {
-    port_guest_mem.GuestMemSys, WinstorageBHost
+    port_guest_mem.GuestMemSys, WinstorageBHost,
+    win32_rt_base.GuestIo
 } {
     free_com_header(mut state, base)
     for i in 0u64..subs.len() {
@@ -775,7 +781,8 @@ priv fn flt_drop_owned(mut state: WinstorageBState, base: u64, cond_va: u64, sub
 }
 
 priv fn flt_unpin(mut state: WinstorageBState, base: u64) needs {
-    port_guest_mem.GuestMemSys, WinstorageBHost
+    port_guest_mem.GuestMemSys, WinstorageBHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(obj) = state.filter_objs.remove(base) else { return }
     if obj.pins > 0u32 { obj.pins -= 1u32 }
@@ -801,7 +808,8 @@ priv fn flt_add_ref(mut state: WinstorageBState, base: u64) -> u32 {
 }
 
 priv fn flt_release(mut state: WinstorageBState, base: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, WinstorageBHost
+    port_guest_mem.GuestMemSys, WinstorageBHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(obj) = state.filter_objs.remove(base) else { return 0u32 }
     if obj.refs == 0u32 || obj.retired {
@@ -828,9 +836,9 @@ priv fn flt_qi_iid(
     base: u64,
     iid: Guid,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     if !flt_valid_out(state, ppv, 8u64) { return E_POINTER }
-    port_guest_mem.GuestMemSys.wr_u64(ppv, 0u64)
+    let _ = win32_rt_base.wr_u64_io(ppv, 0u64)
     let iface = if iid == IID_IUNKNOWN
         || iid == IID_IPERSIST
         || iid == IID_IPERSIST_STREAM
@@ -847,7 +855,7 @@ priv fn flt_qi_iid(
         let _ = flt_release(mut state, base)
         return E_POINTER
     }
-    port_guest_mem.GuestMemSys.wr_u64(ppv, iface)
+    let _ = win32_rt_base.wr_u64_io(ppv, iface)
     S_OK
 }
 
@@ -856,10 +864,10 @@ priv fn flt_qi_obj(
     base: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     if !flt_valid_out(state, ppv, 8u64) { return E_POINTER }
     let req = read_guid_checked(riid)
-    port_guest_mem.GuestMemSys.wr_u64(ppv, 0u64)
+    let _ = win32_rt_base.wr_u64_io(ppv, 0u64)
     let .Some(iid) = req else { return E_INVALIDARG }
     flt_qi_iid(mut state, base, iid, ppv)
 }
@@ -873,7 +881,7 @@ priv fn flt_load_into_base(
     mut state: WinstorageBState,
     base: u64,
     pstm: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     if !flt_work_enter(mut state, MAX_CALLBACK_DEPTH) { return HRESULT_INVALID_DATA }
     defer { flt_work_leave(mut state) }
     if !flt_charge_object(mut state) { return HRESULT_INVALID_DATA }
@@ -957,9 +965,9 @@ priv fn flt_load_into_base(
         }
         guest_write_guid_raw(scratch, IID_IFILTER_CONDITION)
         for _ in 0u64..count {
-            port_guest_mem.GuestMemSys.wr_u64(scratch + 16u64, 0u64)
+            let _ = win32_rt_base.wr_u64_io(scratch + 16u64, 0u64)
             let hr_sub = sh_load_filter_from_stream(mut state, sub_stm, scratch, scratch + 16u64)
-            let sub_raw = port_guest_mem.GuestMemSys.rd_u64(scratch + 16u64)
+            let sub_raw = (win32_rt_base.rd_u64_io(scratch + 16u64) ?? 0u64)
             if hr_sub < 0i32 {
                 priv_free(mut state, scratch)
                 flt_release_com(mut state, sub_stm)
@@ -1009,7 +1017,7 @@ priv fn flt_save(
     this: u64,
     pstm: u64,
     f_clear_dirty: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     if !flt_pin(mut state, this) { return E_POINTER }
     defer { flt_unpin(mut state, this) }
     if pstm == 0u64 { return E_POINTER }
@@ -1139,9 +1147,9 @@ priv fn flt_get_filter_name(
     this: u64,
     fn_type: u32,
     ppsz_name: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     if !flt_valid_out(state, ppsz_name, 8u64) { return E_POINTER }
-    port_guest_mem.GuestMemSys.wr_u64(ppsz_name, 0u64)
+    let _ = win32_rt_base.wr_u64_io(ppsz_name, 0u64)
     let units = match state.filter_objs.get_view(this) {
         .Some(o) => {
             if o.refs == 0u32 || o.retired { return E_POINTER }
@@ -1163,12 +1171,13 @@ priv fn flt_get_filter_name(
         task_free(mut state, mem)
         return E_POINTER
     }
-    port_guest_mem.GuestMemSys.wr_u64(ppsz_name, mem)
+    let _ = win32_rt_base.wr_u64_io(ppsz_name, mem)
     S_OK
 }
 
 priv fn flt_get_condition(mut state: WinstorageBState, this: u64, ppc: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinstorageBHost
+    port_guest_mem.GuestMemSys, WinstorageBHost,
+    win32_rt_base.GuestIo
 } {
     if flt_init_out_ptr(state, ppc) is .Err(hr) { return hr }
     if !flt_pin(mut state, this) { return E_POINTER }
@@ -1188,7 +1197,7 @@ priv fn flt_get_condition(mut state: WinstorageBState, this: u64, ppc: u64) -> i
         flt_release_com(mut state, out)
         return E_POINTER
     }
-    port_guest_mem.GuestMemSys.wr_u64(ppc, out)
+    let _ = win32_rt_base.wr_u64_io(ppc, out)
     S_OK
 }
 
@@ -1198,10 +1207,10 @@ priv fn flt_coll_get_at(
     ui_index: u32,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     if !flt_valid_out(state, ppv, 8u64) { return E_POINTER }
     let req = read_guid_checked(riid)
-    port_guest_mem.GuestMemSys.wr_u64(ppv, 0u64)
+    let _ = win32_rt_base.wr_u64_io(ppv, 0u64)
     let .Some(base) = flt_base_from_coll(this) else { return E_POINTER }
     if !flt_pin(mut state, base) { return E_POINTER }
     defer { flt_unpin(mut state, base) }
@@ -1224,12 +1233,13 @@ priv fn flt_coll_get_at(
         flt_release_com(mut state, out)
         return E_POINTER
     }
-    port_guest_mem.GuestMemSys.wr_u64(ppv, out)
+    let _ = win32_rt_base.wr_u64_io(ppv, out)
     S_OK
 }
 
 priv fn flt_coll_add_object(mut state: WinstorageBState, this: u64, punk: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinstorageBHost
+    port_guest_mem.GuestMemSys, WinstorageBHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(base) = flt_base_from_coll(this) else { return E_POINTER }
     if !flt_pin(mut state, base) { return E_POINTER }
@@ -1259,7 +1269,7 @@ priv fn dispatch_flt_vtable(
     mut state: WinstorageBState,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     match slot {
         0u64 => {
             if !flt_is_live(state, a.rcx) {
@@ -1285,7 +1295,7 @@ priv fn dispatch_flt_vtable(
             if o.refs == 0u32 || o.retired { return hr_rax(E_POINTER) }
             let fl = o.flags
             if !flt_valid_out(state, a.rdx, 4u64) { return hr_rax(E_POINTER) }
-            port_guest_mem.GuestMemSys.wr_u32(a.rdx, fl)
+            let _ = win32_rt_base.wr_u32_io(a.rdx, fl)
             hr_rax(S_OK)
         }
         10u64 => {
@@ -1322,7 +1332,7 @@ priv fn dispatch_flt_vtable(
             if o.refs == 0u32 || o.retired { return hr_rax(E_POINTER) }
             let cnt = o.subfilters.len().to_u32()
             if !flt_valid_out(state, a.rdx, 4u64) { return hr_rax(E_POINTER) }
-            port_guest_mem.GuestMemSys.wr_u32(a.rdx, cnt)
+            let _ = win32_rt_base.wr_u32_io(a.rdx, cnt)
             hr_rax(S_OK)
         }
         16u64 => hr_rax(flt_coll_get_at(mut state, a.rcx, a.u32(1u64), a.r8, a.r9))
@@ -1345,10 +1355,10 @@ pub fn sh_create_filter(
     pc: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     if !flt_valid_out(state, ppv, 8u64) { return E_POINTER }
     let req = read_guid_checked(riid)
-    port_guest_mem.GuestMemSys.wr_u64(ppv, 0u64)
+    let _ = win32_rt_base.wr_u64_io(ppv, 0u64)
     let .Some(iid) = req else { return E_INVALIDARG }
     if !flt_work_enter(mut state, MAX_CALLBACK_DEPTH) { return E_FAIL }
     defer { flt_work_leave(mut state) }
@@ -1412,10 +1422,10 @@ pub fn sh_load_filter_from_stream(
     pstm: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost, win32_rt_base.GuestIo } {
     if !flt_valid_out(state, ppv, 8u64) { return E_POINTER }
     let req = read_guid_checked(riid)
-    port_guest_mem.GuestMemSys.wr_u64(ppv, 0u64)
+    let _ = win32_rt_base.wr_u64_io(ppv, 0u64)
     let .Some(iid) = req else { return E_INVALIDARG }
     if pstm == 0u64 { return E_POINTER }
     match com_method_hr(pstm, 3u64) {

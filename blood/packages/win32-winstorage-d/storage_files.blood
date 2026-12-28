@@ -166,7 +166,7 @@ priv fn storage_sh_create_directory_ex_w_worker(
     hwnd: u64,
     psz_path: u64,
     psa: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     if psz_path == 0u64 {
         win32_rt_base.tls_set_last_error(ERROR_INVALID_PARAMETER)
         return ERROR_INVALID_PARAMETER.cast_signed()
@@ -228,14 +228,28 @@ priv fn storage_sh_create_directory_ex_w_worker(
 // ---------------------------------------------------------------------------
 
 /// Direct cross-slice entry point for sibling `0x74` (`scache110`).
+pub fn sh_file_operation_with_additional_flags_with_host_io(
+    mut state: WinstorageDState,
+    lp_file_op: u64,
+    additional_flags: u32,
+    operation_flags2: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
+    if state.destroyed { return ERROR_INVALID_PARAMETER.cast_signed() }
+    sh_file_operation_with_additional_flags(mut state, lp_file_op, additional_flags, operation_flags2)
+}
+
+/// Direct cross-slice entry point for sibling `0x74` (`scache110`).
 pub fn sh_file_operation_with_additional_flags_with_host(
     mut state: WinstorageDState,
     lp_file_op: u64,
     additional_flags: u32,
     operation_flags2: u32,
 ) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
-    if state.destroyed { return ERROR_INVALID_PARAMETER.cast_signed() }
-    sh_file_operation_with_additional_flags(mut state, lp_file_op, additional_flags, operation_flags2)
+    provide { win32_rt_base.GuestIo.Direct } {
+        sh_file_operation_with_additional_flags_with_host_io(
+            mut state, lp_file_op, additional_flags, operation_flags2,
+        )
+    }
 }
 
 priv fn sh_file_operation_with_additional_flags(
@@ -243,20 +257,20 @@ priv fn sh_file_operation_with_additional_flags(
     lp_file_op: u64,
     additional_flags: u32,
     operation_flags2: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     if lp_file_op == 0u64 { return ERROR_INVALID_PARAMETER.cast_signed() }
     if !writable_range(lp_file_op, SHFILEOPSTRUCTW_SIZE) { return ERROR_NOACCESS.cast_signed() }
 
-    let hwnd = port_guest_mem.GuestMemSys.rd_u64(lp_file_op)
-    let w_func = port_guest_mem.GuestMemSys.rd_u32(lp_file_op + 0x08u64)
-    let p_from = port_guest_mem.GuestMemSys.rd_u64(lp_file_op + 0x10u64)
-    let p_to = port_guest_mem.GuestMemSys.rd_u64(lp_file_op + 0x18u64)
-    let f_flags = port_guest_mem.GuestMemSys.rd_u16(lp_file_op + 0x20u64)
-    let title = port_guest_mem.GuestMemSys.rd_u64(lp_file_op + 0x30u64)
+    let hwnd = (win32_rt_base.rd_u64_io(lp_file_op) ?? 0u64)
+    let w_func = (win32_rt_base.rd_u32_io(lp_file_op + 0x08u64) ?? 0u32)
+    let p_from = (win32_rt_base.rd_u64_io(lp_file_op + 0x10u64) ?? 0u64)
+    let p_to = (win32_rt_base.rd_u64_io(lp_file_op + 0x18u64) ?? 0u64)
+    let f_flags = (win32_rt_base.rd_u16_io(lp_file_op + 0x20u64) ?? 0u16)
+    let title = (win32_rt_base.rd_u64_io(lp_file_op + 0x30u64) ?? 0u64)
 
     if p_from == 0u64 { return ERROR_INVALID_PARAMETER.cast_signed() }
-    port_guest_mem.GuestMemSys.wr_u32(lp_file_op + 0x24u64, 0u32)
-    port_guest_mem.GuestMemSys.wr_u64(lp_file_op + 0x28u64, 0u64)
+    let _ = win32_rt_base.wr_u32_io(lp_file_op + 0x24u64, 0u32)
+    let _ = win32_rt_base.wr_u64_io(lp_file_op + 0x28u64, 0u64)
 
     if w_func < FO_MOVE || w_func > FO_RENAME { return ERROR_INVALID_PARAMETER.cast_signed() }
     if operation_flags2 != 0u32
@@ -269,30 +283,30 @@ priv fn sh_file_operation_with_additional_flags(
         combined = combined | FOF_NOERRORUI
     }
     if w_func == FO_DELETE && (combined & (FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE)) != 0u32 {
-        port_guest_mem.GuestMemSys.wr_u32(lp_file_op + 0x24u64, TRUE_BOOL.cast_unsigned())
+        let _ = win32_rt_base.wr_u32_io(lp_file_op + 0x24u64, TRUE_BOOL.cast_unsigned())
         return DE_OPCANCELLED
     }
 
     let local_va = priv_alloc_zero(mut state, SHFILEOPSTRUCTW_SIZE)
     if local_va == 0u64 { return ERROR_NOT_SUPPORTED.cast_signed() }
-    port_guest_mem.GuestMemSys.wr_u64(local_va, hwnd)
-    port_guest_mem.GuestMemSys.wr_u32(local_va + 0x08u64, w_func)
-    port_guest_mem.GuestMemSys.wr_u64(local_va + 0x10u64, p_from)
-    port_guest_mem.GuestMemSys.wr_u64(local_va + 0x18u64, p_to)
-    port_guest_mem.GuestMemSys.wr_u16(local_va + 0x20u64, (combined & 0xFFFFu32).to_u16())
-    port_guest_mem.GuestMemSys.wr_u64(local_va + 0x30u64, title)
+    let _ = win32_rt_base.wr_u64_io(local_va, hwnd)
+    let _ = win32_rt_base.wr_u32_io(local_va + 0x08u64, w_func)
+    let _ = win32_rt_base.wr_u64_io(local_va + 0x10u64, p_from)
+    let _ = win32_rt_base.wr_u64_io(local_va + 0x18u64, p_to)
+    let _ = win32_rt_base.wr_u16_io(local_va + 0x20u64, (combined & 0xFFFFu32).to_u16())
+    let _ = win32_rt_base.wr_u64_io(local_va + 0x30u64, title)
 
     let result = WinstorageDHost.sh_file_operation_w(local_va)
-    let aborted = port_guest_mem.GuestMemSys.rd_u32(local_va + 0x24u64)
-    let mappings = port_guest_mem.GuestMemSys.rd_u64(local_va + 0x28u64)
+    let aborted = (win32_rt_base.rd_u32_io(local_va + 0x24u64) ?? 0u32)
+    let mappings = (win32_rt_base.rd_u64_io(local_va + 0x28u64) ?? 0u64)
     priv_free(mut state, local_va)
 
     if !writable_range(lp_file_op, SHFILEOPSTRUCTW_SIZE) {
         if mappings != 0u64 { WinstorageDHost.sh_free_name_mappings(mappings) }
         return ERROR_NOACCESS.cast_signed()
     }
-    port_guest_mem.GuestMemSys.wr_u32(lp_file_op + 0x24u64, aborted)
-    port_guest_mem.GuestMemSys.wr_u64(lp_file_op + 0x28u64, mappings)
+    let _ = win32_rt_base.wr_u32_io(lp_file_op + 0x24u64, aborted)
+    let _ = win32_rt_base.wr_u64_io(lp_file_op + 0x28u64, mappings)
     result
 }
 
@@ -306,10 +320,10 @@ priv fn sh_get_known_folder_id_list_internal(
     dw_flags: u32,
     h_token: u64,
     ppidl: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     if ppidl == 0u64 { return E_INVALIDARG }
     if !writable_range(ppidl, 8u64) { return E_POINTER }
-    port_guest_mem.GuestMemSys.wr_u64(ppidl, 0u64)
+    let _ = win32_rt_base.wr_u64_io(ppidl, 0u64)
     let folder_id = match read_guest_guid(rfid) {
         .Ok(g) => g
         .Err(_) => return E_INVALIDARG
@@ -322,7 +336,7 @@ priv fn sh_get_known_folder_id_list_internal(
         if out_pidl != 0u64 { il_free_or_task(mut state, out_pidl) }
         return E_POINTER
     }
-    port_guest_mem.GuestMemSys.wr_u64(ppidl, out_pidl)
+    let _ = win32_rt_base.wr_u64_io(ppidl, out_pidl)
     S_OK
 }
 
@@ -349,7 +363,7 @@ priv fn storage_path_is_equal_or_subfolder_of_known_folders(
     h_token: u64,
     rg_folders: u64,
     c_folders: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     if psz_path == 0u64 || rg_folders == 0u64 || c_folders == 0u32 { return FALSE_BOOL }
     let .Ok(candidate) = checked_wide_units(psz_path, MAX_WIDE_INPUT) else { return FALSE_BOOL }
     if candidate.is_empty() { return FALSE_BOOL }
@@ -358,7 +372,7 @@ priv fn storage_path_is_equal_or_subfolder_of_known_folders(
         let .Some(off) = checked_mul64(i, 8u64) else { return FALSE_BOOL }
         let .Some(slot) = checked_add64(rg_folders, off) else { return FALSE_BOOL }
         if !readable_range(slot, 8u64) { return FALSE_BOOL }
-        let kf_ptr = port_guest_mem.GuestMemSys.rd_u64(slot)
+        let kf_ptr = (win32_rt_base.rd_u64_io(slot) ?? 0u64)
         let .Ok(kf_id) = read_guest_guid(kf_ptr) else { continue }
         let .Ok(folder_str) = WinstorageDHost.sh_get_known_folder_path(kf_id, KF_FLAG_DONT_VERIFY, h_token) else {
             continue
@@ -385,7 +399,7 @@ priv struct ParsedWinRtUri {
 priv fn parse_via_winrt_uri(
     mut state: WinstorageDState,
     uri_units: [u16],
-) -> Result<ParsedWinRtUri, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> Result<ParsedWinRtUri, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     if uri_units.is_empty() { return .Err(E_INVALIDARG) }
     let factory = WinstorageDHost.ro_get_activation_factory(
         "Windows.Foundation.Uri",
@@ -408,7 +422,7 @@ priv fn parse_via_winrt_uri(
     }
     let ac: [u64; 2] = [uri_h, stage]
     let hr_c_res = invoke_com_hr(mut state, factory, 6u64, ac)
-    let uri_obj = port_guest_mem.GuestMemSys.rd_u64(stage)
+    let uri_obj = (win32_rt_base.rd_u64_io(stage) ?? 0u64)
     WinstorageDHost.windows_delete_string(uri_h)
     safe_release_com(mut state, factory)
     let hr_c = match hr_c_res {
@@ -438,9 +452,9 @@ priv fn parse_via_winrt_uri(
     } else {
         hr_h
     }
-    let scheme_h = port_guest_mem.GuestMemSys.rd_u64(stage)
-    let host_h = port_guest_mem.GuestMemSys.rd_u64(stage + 8u64)
-    let path_h = port_guest_mem.GuestMemSys.rd_u64(stage + 16u64)
+    let scheme_h = (win32_rt_base.rd_u64_io(stage) ?? 0u64)
+    let host_h = (win32_rt_base.rd_u64_io(stage + 8u64) ?? 0u64)
+    let path_h = (win32_rt_base.rd_u64_io(stage + 16u64) ?? 0u64)
     priv_free(mut state, stage)
     safe_release_com(mut state, uri_obj)
 
@@ -541,7 +555,8 @@ priv fn validate_ms_uri_path(path_units: [u16]) -> Result<Vec<u16>, i32> {
 }
 
 priv fn storage_sh_validate_ms_uri(mut state: WinstorageDState, psz_uri: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     if psz_uri == 0u64 { return E_INVALIDARG }
     let uri_units = match checked_wide_units(psz_uri, MAX_WIDE_INPUT) {
@@ -597,7 +612,7 @@ priv fn storage_sh_get_path_from_ms_uri(
     psz_uri: u64,
     psz_pkg: u64,
     ppsz_path: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     if prepare_out_ptr(ppsz_path) is .Err(hr) { return hr }
     if psz_uri == 0u64 { return E_INVALIDARG }
     let uri_units = match checked_wide_units(psz_uri, MAX_WIDE_INPUT) {
@@ -642,7 +657,7 @@ priv fn storage_sh_get_path_from_ms_uri(
     if !writable_range(ppsz_path, 8u64) { return E_POINTER }
     let mem = alloc_cotask_wide_units(mut state, out_units.view_of())
     if mem == 0u64 { return E_OUTOFMEMORY }
-    port_guest_mem.GuestMemSys.wr_u64(ppsz_path, mem)
+    let _ = win32_rt_base.wr_u64_io(ppsz_path, mem)
     S_OK
 }
 
@@ -672,7 +687,7 @@ priv fn rebase_on_drive_letter(
     mut state: WinstorageDState,
     psi: u64,
     ppidl: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     if prepare_out_ptr(ppidl) is .Err(hr) { return hr }
     if psi == 0u64 { return E_INVALIDARG }
     if !readable_iface_slots(state, psi, 6u64) { return E_POINTER }
@@ -681,7 +696,7 @@ priv fn rebase_on_drive_letter(
     if stage == 0u64 { return E_OUTOFMEMORY }
     let an: [u64; 2] = [SIGDN_FILESYSPATH, stage]
     let hr_name = match invoke_com_hr(mut state, psi, 5u64, an) { .Ok(v) => v, .Err(_) => E_FAIL }
-    let raw_path = port_guest_mem.GuestMemSys.rd_u64(stage)
+    let raw_path = (win32_rt_base.rd_u64_io(stage) ?? 0u64)
     priv_free(mut state, stage)
 
     let path_opt: Option<str> = if hr_name >= 0i32 && raw_path != 0u64 {
@@ -710,7 +725,7 @@ priv fn rebase_on_drive_letter(
             if fb != 0u64 { il_free_or_task(mut state, fb) }
             return E_POINTER
         }
-        port_guest_mem.GuestMemSys.wr_u64(ppidl, fb)
+        let _ = win32_rt_base.wr_u64_io(ppidl, fb)
         return S_OK
     }
 
@@ -742,7 +757,7 @@ priv fn rebase_on_drive_letter(
         if out_pidl != 0u64 { il_free_or_task(mut state, out_pidl) }
         return E_POINTER
     }
-    port_guest_mem.GuestMemSys.wr_u64(ppidl, out_pidl)
+    let _ = win32_rt_base.wr_u64_io(ppidl, out_pidl)
     S_OK
 }
 
@@ -798,14 +813,15 @@ priv fn append_pidl_fs_item(mut buf: Vec<u8>, name: str, is_dir: bool, file_size
 }
 
 priv fn read_pidl_bytes_bounded(pidl: u64, max_bytes: u64) -> Option<Vec<u8>> needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     if pidl == 0u64 { return .None }
     let total: u64 = 0u64
     loop {
         let .Some(cur) = checked_add64(pidl, total) else { return .None }
         if !readable_range(cur, 2u64) { return .None }
-        let cb = port_guest_mem.GuestMemSys.rd_u16(cur).to_u64()
+        let cb = (win32_rt_base.rd_u16_io(cur) ?? 0u16).to_u64()
         if cb == 0u64 {
             let .Some(end) = checked_add64(total, 2u64) else { return .None }
             total = end
@@ -857,7 +873,7 @@ priv fn rebase_on_volume_id(
     mut state: WinstorageDState,
     pidl: u64,
     ppidl: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     if prepare_out_ptr(ppidl) is .Err(hr) { return hr }
     if pidl == 0u64 { return E_INVALIDARG }
     let .Some(pidl_bytes) = read_pidl_bytes_bounded(pidl, MAX_PIDL_BYTES) else {
@@ -877,7 +893,7 @@ priv fn rebase_on_volume_id(
     }
     let an: [u64; 2] = [SIGDN_FILESYSPATH, stage]
     let hr_name = match invoke_com_hr(mut state, psi, 5u64, an) { .Ok(v) => v, .Err(e) => e }
-    let raw_path = port_guest_mem.GuestMemSys.rd_u64(stage)
+    let raw_path = (win32_rt_base.rd_u64_io(stage) ?? 0u64)
     priv_free(mut state, stage)
     safe_release_com(mut state, psi)
     if hr_name < 0i32 || raw_path == 0u64 {
@@ -940,6 +956,6 @@ priv fn rebase_on_volume_id(
     if !writable_range(ppidl, 8u64) { return E_POINTER }
     let mem = alloc_cotask_bytes(mut state, out_bytes.view_of())
     if mem == 0u64 { return E_OUTOFMEMORY }
-    port_guest_mem.GuestMemSys.wr_u64(ppidl, mem)
+    let _ = win32_rt_base.wr_u64_io(ppidl, mem)
     S_OK
 }

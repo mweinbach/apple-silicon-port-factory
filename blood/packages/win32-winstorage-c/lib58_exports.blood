@@ -20,7 +20,8 @@ pub fn is_library_policy_enabled() -> i32 needs { WinStorageCHost } {
 /// `BOOL WINAPI IsLibraryCreatedByPolicy(LPCWSTR pszLibraryName)`
 /// (`windows.storage.dll` RVA `0x4bd9a0`).
 pub fn is_library_created_by_policy(library_name: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost
+    port_guest_mem.GuestMemSys, WinStorageCHost,
+    win32_rt_base.GuestIo
 } {
     if is_library_policy_enabled() == FALSE { return FALSE }
     let units = match read_wide_units_checked(library_name, MAX_LIBRARY_NAME_CCH + 1u64) {
@@ -105,7 +106,8 @@ priv const CSIDL_TO_FOLDERID: [CsidlEntry; 53] = [
 
 /// `HRESULT WINAPI SHKnownFolderFromCSIDL(int csidl, GUID *pfid)`.
 pub fn sh_known_folder_from_csidl(state: WinStorageCState, csidl: i32, pfid: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost
+    port_guest_mem.GuestMemSys, WinStorageCHost,
+    win32_rt_base.GuestIo
 } {
     if pfid == 0u64 || !writable_guest(state, pfid, 16u64) { return E_POINTER }
     guest_write_guid_raw(pfid, GUID_ZERO)
@@ -123,16 +125,17 @@ pub fn sh_known_folder_from_csidl(state: WinStorageCState, csidl: i32, pfid: u64
 
 /// `HRESULT WINAPI SHKnownFolderToCSIDL(const GUID *rfid, int *pcsidl)`.
 pub fn sh_known_folder_to_csidl(state: WinStorageCState, rfid: u64, pcsidl: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost
+    port_guest_mem.GuestMemSys, WinStorageCHost,
+    win32_rt_base.GuestIo
 } {
     if pcsidl == 0u64 || !writable_guest(state, pcsidl, 4u64) { return E_POINTER }
-    port_guest_mem.GuestMemSys.wr_u32(pcsidl, 0xFFFF_FFFFu32)
+    let _ = win32_rt_base.wr_u32_io(pcsidl, 0xFFFF_FFFFu32)
     if rfid == 0u64 || !readable_range(rfid, 16u64) { return E_INVALIDARG }
     let folder_id = guest_read_guid_raw(rfid)
     if folder_id == GUID_ZERO { return E_INVALIDARG }
     for i in 0u64..53u64 {
         if CSIDL_TO_FOLDERID[i].folder_id == folder_id {
-            port_guest_mem.GuestMemSys.wr_u32(pcsidl, CSIDL_TO_FOLDERID[i].csidl.cast_unsigned())
+            let _ = win32_rt_base.wr_u32_io(pcsidl, CSIDL_TO_FOLDERID[i].csidl.cast_unsigned())
             return S_OK
         }
     }

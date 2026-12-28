@@ -302,7 +302,7 @@ priv fn get_current_user_sid() -> Result<str, i32> needs { WinstorageAHost } {
     }
 }
 
-priv fn read_all_istream(mut st: WinstorageAState, stream: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+priv fn read_all_istream(mut st: WinstorageAState, stream: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     let hs = com_call_hr_checked(mut st, stream, 5u32, [0u64, STREAM_SEEK_SET.to_u64(), 0u64])?
     if hs < 0i32 { return .Err(hs) }
     let .Some(sc) = scratch_alloc(mut st, 4104u64) else { return .Err(E_OUTOFMEMORY) }
@@ -325,7 +325,7 @@ priv fn read_all_istream(mut st: WinstorageAState, stream: u64) -> Result<Vec<u8
     .Ok(move out)
 }
 
-priv fn tag_library_com(mut st: WinstorageAState, persist: u64, raw_xml: [u8], user_sid: str) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+priv fn tag_library_com(mut st: WinstorageAState, persist: u64, raw_xml: [u8], user_sid: str) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     let stream = match WinstorageAHost.ole32_create_memory_stream(raw_xml) {
         .Handled(p) => p
         .Unavailable => 0u64
@@ -418,7 +418,7 @@ priv fn copy_and_tag_library_file(
     ft_policy: u64,
     libraries_dir: str,
     file_name: str,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     let reg_subkey = match join_dir_leaf_260(LIBRARIES_REG_PREFIX, file_name) { .Ok(v) => move v, .Err(hr) => return hr }
     let dst_str = match join_dir_leaf_260(libraries_dir, file_name) { .Ok(v) => move v, .Err(hr) => return hr }
     let user_sid = match get_current_user_sid() { .Ok(s) => move s, .Err(hr) => return hr }
@@ -488,7 +488,7 @@ priv fn rollback_library_install(dst_str: str, move backup: StagedInstallBackup)
 pub fn copy_default_libraries_from_group_policy(
     mut st: WinstorageAState,
     filter_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     let filter_str = if filter_va == 0u64 {
         DEFAULT_LIBRARY_FILTER
     } else {
@@ -556,7 +556,7 @@ pub fn copy_default_libraries_from_group_policy(
 // `DetermineFolderDestinationParentAppID`
 // ---------------------------------------------------------------------------
 
-priv fn pv_clear(mut st: WinstorageAState, pv: [u8]) needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+priv fn pv_clear(mut st: WinstorageAState, pv: [u8]) needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     if pv.len() < PROPVARIANT_SIZE { return }
     let vt = std.bytes.load_u16_le(pv, 0u64)
     if vt == VT_EMPTY || (vt & VT_BYREF) != 0u16 { return }
@@ -575,7 +575,7 @@ priv fn pv_clear(mut st: WinstorageAState, pv: [u8]) needs { port_guest_mem.Gues
     }
 }
 
-priv fn extract_validated_app_id(pv: [u8]) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+priv fn extract_validated_app_id(pv: [u8]) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     let vt = std.bytes.load_u16_le(pv, 0u64)
     if vt == VT_LPWSTR {
         let ptr = std.bytes.load_u64_le(pv, 8u64)
@@ -637,7 +637,7 @@ priv fn extract_validated_app_id(pv: [u8]) -> Result<(u64, u64), i32> needs { po
     .Err(E_INVALIDARG)
 }
 
-priv fn get_app_id_root(mut st: WinstorageAState, folder: u64) -> Result<Option<(u64, u64, u64)>, i32> needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+priv fn get_app_id_root(mut st: WinstorageAState, folder: u64) -> Result<Option<(u64, u64, u64)>, i32> needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     let .Some(sc) = scratch_alloc(mut st, 48u64) else { return .Err(E_OUTOFMEMORY) }
     let ha = match com_call_hr_checked(mut st, folder, 6u32, [SFGAO_FS_OR_STORAGE.to_u64(), sc]) {
         .Ok(h) => h
@@ -665,7 +665,7 @@ priv fn get_app_id_root(mut st: WinstorageAState, folder: u64) -> Result<Option<
             return .Ok(.None)
         }
         seen.push(cur)
-        let _ = (try port_guest_mem.zero(sc + 24u64, PROPVARIANT_SIZE)).is_ok()
+        let _ = win32_rt_base.zero_io(sc + 24u64, PROPVARIANT_SIZE)
         let hp = match com_call_hr_checked(mut st, cur, 13u32, [sc, sc + 24u64]) {
             .Ok(h) => h
             .Err(h) => { com_release(mut st, cur); scratch_free(mut st, sc); return .Err(h) }
@@ -742,7 +742,7 @@ priv fn commit_parent_appid_outputs(
     resolved_item: u64,
     is_explorer: bool,
     hr_final: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     let ok_w = writable_guest(st, out_id, 8u64)
         && (out_item == 0u64 || writable_guest(st, out_item, 8u64))
         && (out_exp == 0u64 || writable_guest(st, out_exp, 4u64))
@@ -783,6 +783,21 @@ pub fn determine_folder_destination_parent_app_id(
     out_app_id: u64,
     out_is_explorer: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        determine_folder_destination_parent_app_id_io(
+            mut st, app_resolver, folder_item, out_app_item, out_app_id, out_is_explorer,
+        )
+    }
+}
+
+pub fn determine_folder_destination_parent_app_id_io(
+    mut st: WinstorageAState,
+    app_resolver: u64,
+    folder_item: u64,
+    out_app_item: u64,
+    out_app_id: u64,
+    out_is_explorer: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     if out_app_id == 0u64 || !writable_guest(st, out_app_id, 8u64) { return E_POINTER }
     if appid_outputs_alias(out_app_id, out_app_item, out_is_explorer) { return E_INVALIDARG }
     if (folder_item != 0u64 && appid_outputs_alias_span(out_app_id, out_app_item, out_is_explorer, folder_item, 8u64))

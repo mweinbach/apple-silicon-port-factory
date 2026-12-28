@@ -56,7 +56,7 @@ pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.Gue
             let .Some(off) = checked_add64(WIN64_STACK_ARG_OFFSET, slot) else { return 0u64 }
             let .Some(va) = checked_add64(a.rsp, off) else { return 0u64 }
             if !is_valid_guest_span(va, 8u64) { return 0u64 }
-            rd_u64(va)
+            port_guest_mem.GuestMemSys.rd_u64(va)
         }
     }
 }
@@ -177,85 +177,87 @@ pub fn is_valid_guest_span(addr: u64, len: u64) -> bool {
     checked_add64(addr, len).is_some()
 }
 
-pub fn accessible_bytes(addr: u64, len: u64, write: bool) -> bool needs { WebXml1Host } {
+pub fn accessible_bytes(addr: u64, len: u64, write: bool) -> bool needs { WebXml1Host, win32_rt_base.GuestIo } {
     if len == 0u64 { return true }
     if addr == 0u64 || checked_add64(addr, len).is_none() { return false }
-    WebXml1Host.is_accessible(addr, len, write)
+    WebXml1Host.is_accessible(addr, len, write) && win32_rt_base.GuestIo.probe(addr, len, write)
 }
 
-pub fn rd_u8(addr: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.rd_u8(addr)
+pub fn rd_u8(addr: u64) -> u8 needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u8_io(addr) ?? 0u8
 }
-pub fn rd_u16(addr: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.rd_u16(addr)
+pub fn rd_u16(addr: u64) -> u16 needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u16_io(addr) ?? 0u16
 }
-pub fn rd_u32(addr: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.rd_u32(addr)
+pub fn rd_u32(addr: u64) -> u32 needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u32_io(addr) ?? 0u32
 }
-pub fn rd_i32(addr: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.rd_u32(addr).cast_signed()
+pub fn rd_i32(addr: u64) -> i32 needs { win32_rt_base.GuestIo } {
+    (win32_rt_base.rd_u32_io(addr) ?? 0u32).cast_signed()
 }
-pub fn rd_u64(addr: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.rd_u64(addr)
-}
-
-pub fn wr_u8(addr: u64, v: u8) needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.wr_u8(addr, v)
-}
-pub fn wr_u16(addr: u64, v: u16) needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.wr_u16(addr, v)
-}
-pub fn wr_i16(addr: u64, v: i16) needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.wr_u16(addr, i16_to_u16(v))
-}
-pub fn wr_u32(addr: u64, v: u32) needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.wr_u32(addr, v)
-}
-pub fn wr_i32(addr: u64, v: i32) needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.wr_u32(addr, v.cast_unsigned())
-}
-pub fn wr_u64(addr: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.wr_u64(addr, v)
-}
-pub fn wr_i64(addr: u64, v: i64) needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.wr_u64(addr, v.cast_unsigned())
+pub fn rd_u64(addr: u64) -> u64 needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u64_io(addr) ?? 0u64
 }
 
-pub fn wr_zero(addr: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+pub fn wr_u8(addr: u64, v: u8) needs { win32_rt_base.GuestIo } {
+    let _ = win32_rt_base.wr_u8_io(addr, v)
+}
+pub fn wr_u16(addr: u64, v: u16) needs { win32_rt_base.GuestIo } {
+    let _ = win32_rt_base.wr_u16_io(addr, v)
+}
+pub fn wr_i16(addr: u64, v: i16) needs { win32_rt_base.GuestIo } {
+    let _ = win32_rt_base.wr_u16_io(addr, i16_to_u16(v))
+}
+pub fn wr_u32(addr: u64, v: u32) needs { win32_rt_base.GuestIo } {
+    let _ = win32_rt_base.wr_u32_io(addr, v)
+}
+pub fn wr_i32(addr: u64, v: i32) needs { win32_rt_base.GuestIo } {
+    let _ = win32_rt_base.wr_u32_io(addr, v.cast_unsigned())
+}
+pub fn wr_u64(addr: u64, v: u64) needs { win32_rt_base.GuestIo } {
+    let _ = win32_rt_base.wr_u64_io(addr, v)
+}
+pub fn wr_i64(addr: u64, v: i64) needs { win32_rt_base.GuestIo } {
+    let _ = win32_rt_base.wr_u64_io(addr, v.cast_unsigned())
+}
+
+pub fn wr_zero(addr: u64, len: u64) needs { win32_rt_base.GuestIo } {
     if len != 0u64 && is_valid_guest_span(addr, len) {
-        port_guest_mem.GuestMemSys.zero(addr, len)
+        let _ = win32_rt_base.zero_io(addr, len)
     }
 }
 
-pub fn wr_null_out(out: u64) needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+pub fn wr_null_out(out: u64) needs { port_guest_mem.GuestMemSys, WebXml1Host, win32_rt_base.GuestIo } {
     if out != 0u64 && accessible_bytes(out, 8u64, true) {
         wr_u64(out, 0u64)
     }
 }
 
-pub fn rd_bytes(addr: u64, len: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys } {
+pub fn rd_bytes(addr: u64, len: u64) -> Vec<u8> needs { win32_rt_base.GuestIo } {
     if len == 0u64 || !is_valid_guest_span(addr, len) { return [] }
-    let buf = Vec.zeroed_u8(len)
-    let _ = (try port_guest_mem.read_into(addr, mut buf.view_of_mut())).is_ok()
-    move buf
+    win32_rt_base.read_bytes_io(addr, len) ?? Vec.zeroed_u8(len)
 }
 
-pub fn wr_bytes(addr: u64, src: [u8]) needs { port_guest_mem.GuestMemSys } {
+pub fn wr_bytes(addr: u64, src: [u8]) needs { win32_rt_base.GuestIo } {
     if src.len() != 0u64 && is_valid_guest_span(addr, src.len()) {
-        let _ = (try port_guest_mem.write_from(addr, src)).is_ok()
+        let _ = win32_rt_base.write_bytes_io(addr, src)
     }
 }
 
-pub fn rd_guid(addr: u64) -> Guid needs { port_guest_mem.GuestMemSys } {
-    Guid { lo: rd_u64(addr), hi: rd_u64(addr + 8u64) }
+pub fn rd_guid(addr: u64) -> Guid needs { win32_rt_base.GuestIo } {
+    let b: [u8; 16] = [0u8; 16]
+    let _ = win32_rt_base.GuestIo.read_into(addr, mut b)
+    Guid { lo: std.bytes.load_u64_le(b, 0u64), hi: std.bytes.load_u64_le(b, 8u64) }
 }
 
-pub fn wr_guid(addr: u64, g: Guid) needs { port_guest_mem.GuestMemSys } {
-    wr_u64(addr, g.lo)
-    wr_u64(addr + 8u64, g.hi)
+pub fn wr_guid(addr: u64, g: Guid) needs { win32_rt_base.GuestIo } {
+    let b: [u8; 16] = [0u8; 16]
+    std.bytes.store_u64_le_slice(mut b, 0u64, g.lo)
+    std.bytes.store_u64_le_slice(mut b, 8u64, g.hi)
+    let _ = win32_rt_base.write_bytes_io(addr, b)
 }
 
-pub fn read_guid_opt(addr: u64) -> Option<Guid> needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+pub fn read_guid_opt(addr: u64) -> Option<Guid> needs { port_guest_mem.GuestMemSys, WebXml1Host, win32_rt_base.GuestIo } {
     if addr == 0u64 || !accessible_bytes(addr, 16u64, false) { return .None }
     .Some(rd_guid(addr))
 }
@@ -450,7 +452,7 @@ pub fn utf8_lossy(raw: [u8]) -> str {
     (try b.to_str()).ok() ?? ""
 }
 
-pub fn read_wide_z(addr: u64, max_units: u64) -> str needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+pub fn read_wide_z(addr: u64, max_units: u64) -> str needs { port_guest_mem.GuestMemSys, WebXml1Host, win32_rt_base.GuestIo } {
     if addr == 0u64 || !is_valid_guest_span(addr, 2u64) { return "" }
     let units: Vec<u16> = []
     let i: u64 = 0u64
@@ -466,14 +468,16 @@ pub fn read_wide_z(addr: u64, max_units: u64) -> str needs { port_guest_mem.Gues
 }
 
 pub fn read_wide_z_opt(addr: u64, max_units: u64) -> Option<str> needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     if addr == 0u64 || !accessible_bytes(addr, 2u64, false) { return .None }
     .Some(read_wide_z(addr, max_units))
 }
 
 pub fn read_wide_counted(addr: u64, len: i32) -> str needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     if addr == 0u64 || len == 0i32 { return "" }
     if len < 0i32 { return read_wide_z(addr, DEFAULT_MAX_STR_LEN) }
@@ -488,7 +492,8 @@ pub fn read_wide_counted(addr: u64, len: i32) -> str needs {
 }
 
 pub fn read_ansi_z(addr: u64, max_bytes: u64) -> str needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     if addr == 0u64 || !is_valid_guest_span(addr, 1u64) { return "" }
     let b = std.bytes.Bytes.new()
@@ -505,7 +510,8 @@ pub fn read_ansi_z(addr: u64, max_bytes: u64) -> str needs {
 }
 
 pub fn write_wide_z(dst: u64, cch_cap: u64, s: str) needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     if dst == 0u64 || cch_cap == 0u64 { return }
     let units = str_to_wunits(s)
@@ -680,7 +686,8 @@ pub fn alloc_cotask(mut st: WebXml1State, bytes: u64) -> u64 needs {
 }
 
 pub fn alloc_cotask_wstr(mut st: WebXml1State, s: str) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let units = str_to_wunits(s)
     let bytes = (units.len() + 1u64) * 2u64
@@ -692,7 +699,8 @@ pub fn alloc_cotask_wstr(mut st: WebXml1State, s: str) -> u64 needs {
 }
 
 pub fn alloc_heap_wstr(mut st: WebXml1State, s: str) -> (u64, u32) needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let units = str_to_wunits(s)
     let bytes = (units.len() + 1u64) * 2u64
@@ -704,7 +712,8 @@ pub fn alloc_heap_wstr(mut st: WebXml1State, s: str) -> (u64, u32) needs {
 }
 
 pub fn alloc_bstr(mut st: WebXml1State, s: str) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     let units = str_to_wunits(s)
     match WebXml1Host.sys_alloc_string_len(units.view_of()) {
@@ -726,7 +735,8 @@ pub fn alloc_bstr(mut st: WebXml1State, s: str) -> u64 needs {
 }
 
 pub fn write_bstr_out(mut st: WebXml1State, out: u64, s: str) -> i32 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     if out == 0u64 || !accessible_bytes(out, 8u64, true) { return E_POINTER }
     let b = alloc_bstr(mut st, s)
@@ -735,13 +745,13 @@ pub fn write_bstr_out(mut st: WebXml1State, out: u64, s: str) -> i32 needs {
     S_OK
 }
 
-pub fn variant_init(va: u64) needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+pub fn variant_init(va: u64) needs { port_guest_mem.GuestMemSys, WebXml1Host, win32_rt_base.GuestIo } {
     if va != 0u64 && accessible_bytes(va, 24u64, true) {
         wr_zero(va, 24u64)
     }
 }
 
-pub fn write_variant_null(va: u64) needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+pub fn write_variant_null(va: u64) needs { port_guest_mem.GuestMemSys, WebXml1Host, win32_rt_base.GuestIo } {
     if va != 0u64 && accessible_bytes(va, 24u64, true) {
         wr_zero(va, 24u64)
         wr_u16(va, VT_NULL)
@@ -749,7 +759,8 @@ pub fn write_variant_null(va: u64) needs { port_guest_mem.GuestMemSys, WebXml1Ho
 }
 
 pub fn write_variant_bstr(mut st: WebXml1State, va: u64, s: str) -> i32 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     if va == 0u64 || !accessible_bytes(va, 24u64, true) { return E_POINTER }
     wr_zero(va, 24u64)
@@ -761,7 +772,8 @@ pub fn write_variant_bstr(mut st: WebXml1State, va: u64, s: str) -> i32 needs {
 }
 
 pub fn variant_to_string_opt(va: u64) -> Option<str> needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     if va == 0u64 || !accessible_bytes(va, 16u64, false) { return .None }
     let vt = rd_u16(va)
@@ -782,7 +794,8 @@ pub fn variant_to_string_opt(va: u64) -> Option<str> needs {
 }
 
 pub fn write_statstg(dst: u64, pwcs_name: u64, ty: u32, cb_size: u64, clsid: Guid) needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     wr_zero(dst, 80u64)
     wr_u64(dst + 0x00u64, pwcs_name)
@@ -803,7 +816,7 @@ pub fn invoke_fn(
     mut st: WebXml1State,
     fn_va: u64,
     args: [u64],
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml1Host, win32_rt_base.GuestIo } {
     if fn_va == 0u64 || st.destroyed { return .None }
     if com_slot_from_va_at(st.dispatch_base, st.dispatch_stride, fn_va) is .Some(com_slot) {
         if st.com_depth >= MAX_COM_DEPTH { return .None }
@@ -838,7 +851,7 @@ pub fn com_call_raw(
     obj: u64,
     slot: u64,
     extra: [u64],
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml1Host, win32_rt_base.GuestIo } {
     if obj == 0u64 || !accessible_bytes(obj, 8u64, false) { return .None }
     let vtbl = rd_u64(obj)
     let .Some(need) = checked_mul64(slot + 1u64, 8u64) else { return .None }
@@ -856,7 +869,7 @@ pub fn com_call_hr(
     obj: u64,
     slot: u64,
     extra: [u64],
-) -> i32 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml1Host, win32_rt_base.GuestIo } {
     match com_call_raw(mut st, obj, slot, extra) {
         .Some(v) => low_u32(v).cast_signed()
         .None => E_NOTIMPL
@@ -864,7 +877,8 @@ pub fn com_call_hr(
 }
 
 pub fn com_add_ref(mut st: WebXml1State, obj: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     if obj == 0u64 { return 0u32 }
     match com_call_raw(mut st, obj, 1u64, []) {
@@ -874,7 +888,8 @@ pub fn com_add_ref(mut st: WebXml1State, obj: u64) -> u32 needs {
 }
 
 pub fn com_release(mut st: WebXml1State, obj: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     if obj == 0u64 { return 0u32 }
     match com_call_raw(mut st, obj, 2u64, []) {
@@ -884,7 +899,8 @@ pub fn com_release(mut st: WebXml1State, obj: u64) -> u32 needs {
 }
 
 pub fn com_qi_guid(mut st: WebXml1State, obj: u64, iid: Guid) -> u64 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     if obj == 0u64 { return 0u64 }
     let scratch = state_heap_alloc(mut st, 24u64, true)
@@ -898,7 +914,8 @@ pub fn com_qi_guid(mut st: WebXml1State, obj: u64, iid: Guid) -> u64 needs {
 }
 
 pub fn com_qi_raw_guid(mut st: WebXml1State, obj: u64, riid_va: u64, ppv_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WebXml1Host
+    port_guest_mem.GuestMemSys, WebXml1Host,
+    win32_rt_base.GuestIo
 } {
     if obj == 0u64 { return E_INVALIDARG }
     com_call_hr(mut st, obj, 0u64, [riid_va, ppv_va])

@@ -13,7 +13,8 @@
 namespace win32_winstorage_f
 
 priv fn lease_priv_alloc_bytes(data: [u8]) -> u64 needs {
-    port_guest_mem.GuestMemSys, WinStorageFStateLease
+    port_guest_mem.GuestMemSys, WinStorageFStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = WinStorageFStateLease.take() else { return 0u64 }
     let p = if st.destroyed { 0u64 } else { alloc_priv_bytes(mut st, data) }
@@ -53,7 +54,8 @@ priv fn lease_task_free(ptr: u64) needs {
 }
 
 priv fn st_com_call_qi_unlocked(obj_va: u64, iid: port_bytes.Guid) -> (i32, u64) needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease
+    port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease,
+    win32_rt_base.GuestIo
 } {
     if obj_va == 0u64 { return (E_INVALIDARG, 0u64) }
     let scratch = lease_priv_alloc_zero(24u64)
@@ -61,7 +63,7 @@ priv fn st_com_call_qi_unlocked(obj_va: u64, iid: port_bytes.Guid) -> (i32, u64)
     guest_write_guid_raw(scratch, iid)
     let hr = com_call_hr_unlocked(obj_va, 0u64, [scratch, scratch + 16u64])
     let out = if readable_range(scratch, 24u64) {
-        port_guest_mem.GuestMemSys.rd_u64(scratch + 16u64)
+        (win32_rt_base.rd_u64_io(scratch + 16u64) ?? 0u64)
     } else {
         0u64
     }
@@ -73,7 +75,7 @@ priv fn st_adopt_checked_unlocked(
     raw: u64,
     required_slots: [u64],
     err_if_null: i32,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease, win32_rt_base.GuestIo } {
     if raw == 0u64 { return .Err(err_if_null) }
     if com_method_hr(raw, 2u64) is .Err(hr) { return .Err(hr) }
     for i in 0u64..required_slots.len() {
@@ -86,7 +88,8 @@ priv fn st_adopt_checked_unlocked(
 }
 
 priv fn status_handle_menu_unlocked(this: u64, cmd_id: i32) -> WinStorageFUnlockedResult needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease
+    port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(state) = WinStorageFStateLease.take() else { return .StateUnavailable }
     if state.destroyed {
@@ -116,7 +119,7 @@ priv fn status_handle_menu_unlocked(this: u64, cmd_id: i32) -> WinStorageFUnlock
     .Handled(hr_rax(hr))
 }
 
-priv fn rec_unpin_unlocked(base: u64) needs { port_guest_mem.GuestMemSys, WinStorageFStateLease } {
+priv fn rec_unpin_unlocked(base: u64) needs { port_guest_mem.GuestMemSys, WinStorageFStateLease, win32_rt_base.GuestIo } {
     if WinStorageFStateLease.take() is .Some(st) {
         if !st.destroyed { rec_unpin(mut st, base) }
         WinStorageFStateLease.put(move st)
@@ -140,7 +143,8 @@ priv fn rec_restore_taken_unlocked(base: u64, move taken: Vec<Vec<u8>>, taken_by
 }
 
 priv fn st_get_identity_pidl_unlocked(pidl: [u8]) -> Result<Vec<u8>, i32> needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease
+    port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease,
+    win32_rt_base.GuestIo
 } {
     let p_va = lease_priv_alloc_bytes(pidl)
     if p_va == 0u64 { return .Err(E_OUTOFMEMORY) }
@@ -162,7 +166,7 @@ priv fn st_get_identity_pidl_unlocked(pidl: [u8]) -> Result<Vec<u8>, i32> needs 
     guest_write_guid_raw(scratch, BHID_SFOBJECT)
     guest_write_guid_raw(scratch + 16u64, IID_STATUS_IDENTITY_NAME)
     let hr_bind = com_call_hr_unlocked(psi, 3u64, [0u64, scratch, scratch + 16u64, scratch + 32u64])
-    let ident_raw = port_guest_mem.GuestMemSys.rd_u64(scratch + 32u64)
+    let ident_raw = (win32_rt_base.rd_u64_io(scratch + 32u64) ?? 0u64)
     com_call_release_unlocked(psi)
     if hr_bind < 0i32 {
         lease_priv_free(scratch)
@@ -175,9 +179,9 @@ priv fn st_get_identity_pidl_unlocked(pidl: [u8]) -> Result<Vec<u8>, i32> needs 
             return .Err(hr)
         }
     }
-    port_guest_mem.GuestMemSys.wr_u64(scratch, 0u64)
+    let _ = win32_rt_base.wr_u64_io(scratch, 0u64)
     let hr_id = com_call_hr_unlocked(ident, 3u64, [scratch])
-    let out_pidl = port_guest_mem.GuestMemSys.rd_u64(scratch)
+    let out_pidl = (win32_rt_base.rd_u64_io(scratch) ?? 0u64)
     lease_priv_free(scratch)
     com_call_release_unlocked(ident)
     if hr_id < 0i32 {
@@ -190,7 +194,8 @@ priv fn st_get_identity_pidl_unlocked(pidl: [u8]) -> Result<Vec<u8>, i32> needs 
 }
 
 priv fn st_il_equal_pair_unlocked(a: [u8], b: [u8]) -> bool needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease
+    port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease,
+    win32_rt_base.GuestIo
 } {
     if st_bytes_eq(a, b) { return true }
     let pa = lease_priv_alloc_bytes(a)
@@ -206,7 +211,8 @@ priv fn st_il_equal_pair_unlocked(a: [u8], b: [u8]) -> bool needs {
 }
 
 priv fn shil_is_equal_by_identity_unlocked(p1: [u8], p2: [u8]) -> bool needs {
-    port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease
+    port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease,
+    win32_rt_base.GuestIo
 } {
     if st_il_equal_pair_unlocked(p1, p2) { return true }
     let .Ok(id1) = st_get_identity_pidl_unlocked(p1) else { return false }
@@ -219,7 +225,7 @@ priv fn recorder_record_item_pinned_unlocked(
     psi_item: u64,
     hr_op: i32,
     op_flag: u32,
-) needs { port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease } {
+) needs { port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease, win32_rt_base.GuestIo } {
     if psi_item == 0u64 || hr_op < 0i32 { return }
     let folder_opt: Option<Vec<u8>> = if WinStorageFStateLease.take() is .Some(st) {
         let out: Option<Vec<u8>> = if st.destroyed {
@@ -263,8 +269,8 @@ priv fn recorder_record_item_pinned_unlocked(
         return
     }
     let hr_get = com_call_hr_unlocked(pai, 4u64, [scratch, 0u64, scratch + 8u64])
-    let pidl_parent = port_guest_mem.GuestMemSys.rd_u64(scratch)
-    let pidl_child = port_guest_mem.GuestMemSys.rd_u64(scratch + 8u64)
+    let pidl_parent = (win32_rt_base.rd_u64_io(scratch) ?? 0u64)
+    let pidl_child = (win32_rt_base.rd_u64_io(scratch + 8u64) ?? 0u64)
     lease_priv_free(scratch)
     com_call_release_unlocked(pai)
 
@@ -338,7 +344,7 @@ priv fn recorder_record_item_unlocked(
     psi_item: u64,
     hr_op: i32,
     op_flag: u32,
-) -> WinStorageFUnlockedResult needs { port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease } {
+) -> WinStorageFUnlockedResult needs { port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease, win32_rt_base.GuestIo } {
     let .Some(state) = WinStorageFStateLease.take() else { return .StateUnavailable }
     if state.destroyed {
         WinStorageFStateLease.put(move state)
@@ -356,7 +362,7 @@ priv fn rec_get_results_unlocked(
     this_rec: u64,
     pc_items: u64,
     pppidl: u64,
-) -> WinStorageFUnlockedResult needs { port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease } {
+) -> WinStorageFUnlockedResult needs { port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease, win32_rt_base.GuestIo } {
     let .Some(state) = WinStorageFStateLease.take() else { return .StateUnavailable }
     if state.destroyed {
         WinStorageFStateLease.put(move state)
@@ -423,7 +429,7 @@ priv fn rec_get_results_unlocked(
             let dst = lease_task_alloc(ilen)
             if dst == 0u64 { break false }
             guest_write_bytes_raw(dst, item.view_of())
-            port_guest_mem.GuestMemSys.wr_u64(arr + i * 8u64, dst)
+            let _ = win32_rt_base.wr_u64_io(arr + i * 8u64, dst)
             alloc_ptrs.push(dst)
             alloc_lens.push(ilen)
         }
@@ -458,8 +464,8 @@ priv fn rec_get_results_unlocked(
         rec_restore_taken_unlocked(base, move taken, taken_bytes)
         return .Handled(hr_rax(out_err))
     }
-    port_guest_mem.GuestMemSys.wr_u32(pc_items, taken.len().to_u32())
-    port_guest_mem.GuestMemSys.wr_u64(pppidl, arr)
+    let _ = win32_rt_base.wr_u32_io(pc_items, taken.len().to_u32())
+    let _ = win32_rt_base.wr_u64_io(pppidl, arr)
     if WinStorageFStateLease.take() is .Some(st2) {
         if !st2.destroyed { st_release_pidl_bytes(mut st2, taken_bytes) }
         WinStorageFStateLease.put(move st2)

@@ -31,7 +31,7 @@ priv fn wsa_call_com_raw_u(
     obj: u64,
     slot: u32,
     args: [u64],
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease, win32_rt_base.GuestIo } {
     let .Ok(fn_va) = validated_com_method(obj, slot) else { return .None }
     let full = Vec.with_capacity<u64>(args.len() + 1u64)
     full.push(obj)
@@ -52,7 +52,7 @@ priv fn wsa_call_com_raw_u(
             stack_va = v
         }
         let call_args = Win64Args.from_regs(a0, a1, a2, a3, stack_va)
-        let out: Option<u64> = match try_dispatch_unlocked(fn_va, call_args) {
+        let out: Option<u64> = match try_dispatch_unlocked_io(fn_va, call_args) {
             .Handled(r) => .Some(r)
             .StateUnavailable => .None
             .Fallback => {
@@ -76,13 +76,13 @@ priv fn wsa_call_com_raw_u(
     WinstorageAHost.call_guest(fn_va, full.view_of())
 }
 
-priv fn wsa_com_add_ref_u(obj: u64) needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease } {
+priv fn wsa_com_add_ref_u(obj: u64) needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease, win32_rt_base.GuestIo } {
     if obj != 0u64 {
         let _ = wsa_call_com_raw_u(obj, 1u32, [])
     }
 }
 
-priv fn wsa_com_release_u(obj: u64) needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease } {
+priv fn wsa_com_release_u(obj: u64) needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease, win32_rt_base.GuestIo } {
     if obj != 0u64 {
         let _ = wsa_call_com_raw_u(obj, 2u32, [])
     }
@@ -91,7 +91,7 @@ priv fn wsa_com_release_u(obj: u64) needs { port_guest_mem.GuestMemSys, Winstora
 priv fn wsa_com_qi_u(
     obj: u64,
     iid: port_bytes.Guid,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease, win32_rt_base.GuestIo } {
     if obj == 0u64 { return .Err(E_POINTER) }
     let .Some(st0) = WinstorageAStateLease.take() else { return .Err(E_OUTOFMEMORY) }
     let buf_opt = scratch_alloc(mut st0, 24u64)
@@ -116,7 +116,7 @@ priv fn wsa_ftc_qi_u(
     e: ComEntry,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease, win32_rt_base.GuestIo } {
     let .Some(st0) = WinstorageAStateLease.take() else { return E_FAIL }
     let phr = prepare_out_ptr(st0, ppv_va)
     if phr < 0i32 {
@@ -195,7 +195,7 @@ priv fn wsa_ftc_qi_u(
 
 priv fn wsa_ftc_release_u(
     e: ComEntry,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease, win32_rt_base.GuestIo } {
     let .Some(st) = WinstorageAStateLease.take() else { return 0u32 }
     let .Some(f) = st.ft_containers.remove(e.id) else {
         WinstorageAStateLease.put(move st)
@@ -220,7 +220,7 @@ priv fn wsa_ftc_release_u(
 
 priv fn wsa_full_enum_release_u(
     e: ComEntry,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease, win32_rt_base.GuestIo } {
     let .Some(st) = WinstorageAStateLease.take() else { return 0u32 }
     let .Some(fe) = st.full_enums.remove(e.id) else {
         WinstorageAStateLease.put(move st)
@@ -246,7 +246,7 @@ priv fn wsa_full_enum_release_u(
 priv fn wsa_full_enum_set_site_u(
     e: ComEntry,
     site: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease, win32_rt_base.GuestIo } {
     if site != 0u64 && !readable_iface(site, 3u64) { return E_INVALIDARG }
     if site != 0u64 { wsa_com_add_ref_u(site) }
     let .Some(st) = WinstorageAStateLease.take() else {
@@ -270,7 +270,7 @@ priv fn wsa_full_enum_get_site_u(
     e: ComEntry,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease, win32_rt_base.GuestIo } {
     let .Some(st) = WinstorageAStateLease.take() else { return E_FAIL }
     let phr = prepare_out_ptr(st, ppv_va)
     if phr < 0i32 {
@@ -299,7 +299,7 @@ priv fn wsa_full_enum_get_site_u(
 priv fn wsa_ftc_create_instance_u(
     riid_va: u64,
     ppv_va: u64,
-) -> WinstorageAUnlockedResult needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease } {
+) -> WinstorageAUnlockedResult needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease, win32_rt_base.GuestIo } {
     let .Some(st) = WinstorageAStateLease.take() else { return .StateUnavailable }
     if st.destroyed {
         WinstorageAStateLease.put(move st)
@@ -345,7 +345,7 @@ priv fn wsa_scratch_free_u(va: u64) needs { port_guest_mem.GuestMemSys, Winstora
     }
 }
 
-priv fn wsa_writable_guest_u(addr: u64, len: u64) -> bool needs { WinstorageAHost, WinstorageAStateLease } {
+priv fn wsa_writable_guest_u(addr: u64, len: u64) -> bool needs { WinstorageAHost, WinstorageAStateLease, win32_rt_base.GuestIo } {
     let .Some(st) = WinstorageAStateLease.take() else { return false }
     let ok = !st.destroyed && writable_guest(st, addr, len)
     WinstorageAStateLease.put(move st)
@@ -356,13 +356,13 @@ priv fn wsa_com_call_hr_checked_u(
     obj: u64,
     slot: u32,
     args: [u64],
-) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease } {
+) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease, win32_rt_base.GuestIo } {
     let _ = validated_com_method(obj, slot)?
     let .Some(rax) = wsa_call_com_raw_u(obj, slot, args) else { return .Err(E_POINTER) }
     .Ok((rax & 0xFFFF_FFFFu64).to_u32().cast_signed())
 }
 
-priv fn wsa_pv_clear_u(pv: [u8]) needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease } {
+priv fn wsa_pv_clear_u(pv: [u8]) needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease, win32_rt_base.GuestIo } {
     if pv.len() < PROPVARIANT_SIZE { return }
     let vt = std.bytes.load_u16_le(pv, 0u64)
     if vt == VT_EMPTY || (vt & VT_BYREF) != 0u16 { return }
@@ -381,7 +381,8 @@ priv fn wsa_pv_clear_u(pv: [u8]) needs { port_guest_mem.GuestMemSys, WinstorageA
 }
 
 priv fn wsa_get_app_id_root_u(folder: u64) -> Result<Option<(u64, u64, u64)>, i32> needs {
-    port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease
+    port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(sc) = wsa_scratch_alloc_u(48u64) else { return .Err(E_OUTOFMEMORY) }
     defer wsa_scratch_free_u(sc)
@@ -398,7 +399,7 @@ priv fn wsa_get_app_id_root_u(folder: u64) -> Result<Option<(u64, u64, u64)>, i3
     for _ in 0u64..MAX_PARENT_DEPTH {
         if seen.contains(cur) { wsa_com_release_u(cur); return .Ok(.None) }
         seen.push(cur)
-        let _ = (try port_guest_mem.zero(sc + 24u64, PROPVARIANT_SIZE)).is_ok()
+        let _ = win32_rt_base.zero_io(sc + 24u64, PROPVARIANT_SIZE)
         let hp = match wsa_com_call_hr_checked_u(cur, 13u32, [sc, sc + 24u64]) {
             .Ok(h) => h
             .Err(h) => { wsa_com_release_u(cur); return .Err(h) }
@@ -449,7 +450,7 @@ priv fn wsa_commit_parent_appid_u(
     resolved_item: u64,
     is_explorer: bool,
     hr_final: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease, win32_rt_base.GuestIo } {
     let ok_w = wsa_writable_guest_u(out_id, 8u64)
         && (out_item == 0u64 || wsa_writable_guest_u(out_item, 8u64))
         && (out_exp == 0u64 || wsa_writable_guest_u(out_exp, 4u64))
@@ -488,7 +489,7 @@ priv fn wsa_resolve_item_u(
     arg0: u64,
     sc: u64,
     out_app_item: u64,
-) -> Result<(u64, i32), i32> needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease } {
+) -> Result<(u64, i32), i32> needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease, win32_rt_base.GuestIo } {
     if out_app_item == 0u64 { return .Ok((0u64, S_OK)) }
     if resolver == 0u64 { return .Err(E_POINTER) }
     let _ = guest_wr_u64(sc, 0u64)
@@ -506,7 +507,7 @@ priv fn wsa_determine_parent_appid_u(
     out_app_item: u64,
     out_app_id: u64,
     out_is_explorer: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease, win32_rt_base.GuestIo } {
     if out_app_id == 0u64 || !wsa_writable_guest_u(out_app_id, 8u64) { return E_POINTER }
     if appid_outputs_alias(out_app_id, out_app_item, out_is_explorer) { return E_INVALIDARG }
     if (folder_item != 0u64 && appid_outputs_alias_span(out_app_id, out_app_item, out_is_explorer, folder_item, 8u64))
@@ -598,7 +599,7 @@ priv fn wsa_create_storage_item_from_path_partial_trust_u(
     creation_flags: u32,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 || !wsa_writable_guest_u(ppv_va, 8u64) { return E_POINTER }
     let iid_opt = read_guest_guid(riid_va)
     write_null_out(ppv_va)
@@ -772,6 +773,15 @@ pub fn try_dispatch_unlocked(
     va: u64,
     a: Win64Args,
 ) -> WinstorageAUnlockedResult needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
+    }
+}
+
+pub fn try_dispatch_unlocked_io(
+    va: u64,
+    a: Win64Args,
+) -> WinstorageAUnlockedResult needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease, win32_rt_base.GuestIo } {
     if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(eid) {
         if eid == 3u32 {
             return wsa_ftc_create_instance_u(a.rdx, a.r8)

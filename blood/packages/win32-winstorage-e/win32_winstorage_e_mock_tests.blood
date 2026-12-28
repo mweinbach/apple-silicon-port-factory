@@ -77,7 +77,7 @@ priv const M_FN_END: u64 = 0x7000_1000u64
 
 priv fn m_fn(id: u64) -> u64 { M_FN_BASE + id * 16u64 }
 
-priv fn m_new() -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn m_new() -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Ok(base) = (try port_guest_mem.vm_alloc(0u64, M_ARENA_SIZE, port_guest_mem.PROT_RW, false)) else {
         assert(false)
         return 0u64
@@ -104,7 +104,7 @@ priv fn m_wr(base: u64, off: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
     port_guest_mem.GuestMemSys.wr_u64(base + off, v)
 }
 
-priv fn m_bump(base: u64, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn m_bump(base: u64, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let off = m_rd(base, M_OFF_BUMP)
     let sz = if bytes == 0u64 { 8u64 } else { bytes }
     let aligned = (sz + 15u64) & 0xFFFF_FFFF_FFFF_FFF8u64
@@ -117,14 +117,14 @@ priv fn m_bump(base: u64, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys 
     ptr
 }
 
-priv fn m_bump_wide(base: u64, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn m_bump_wide(base: u64, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let bytes = win32_rt_base.utf8_to_utf16le_z(s)
     let p = m_bump(base, bytes.len())
     if p != 0u64 { guest_write_bytes(p, bytes.view_of()) }
     p
 }
 
-priv fn m_scratch(base: u64, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn m_scratch(base: u64, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let cur = m_rd(base, M_OFF_SCRATCH)
     let aligned = (bytes + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64
     m_wr(base, M_OFF_SCRATCH, cur + aligned)
@@ -132,7 +132,7 @@ priv fn m_scratch(base: u64, bytes: u64) -> u64 needs { port_guest_mem.GuestMemS
     cur
 }
 
-priv fn m_make_obj(base: u64, slots: u64, default_fn: u64) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+priv fn m_make_obj(base: u64, slots: u64, default_fn: u64) -> (u64, u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let vtbl = m_scratch(base, slots * 8u64)
     for i in 0u64..slots {
         port_guest_mem.GuestMemSys.wr_u64(vtbl + i * 8u64, default_fn)
@@ -155,7 +155,7 @@ priv fn m_set_str(base: u64, slot: u64, s: str) needs { port_guest_mem.GuestMemS
     for i in 0u64..n { port_guest_mem.GuestMemSys.wr_u8(p + 4u64 + i, s.byte(i)) }
 }
 
-priv fn m_get_str(base: u64, slot: u64) -> str needs { port_guest_mem.GuestMemSys } {
+priv fn m_get_str(base: u64, slot: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = base + M_STR_BASE + slot * 256u64
     let n = port_guest_mem.GuestMemSys.rd_u32(p).to_u64()
     if n == 0u64 || n > 250u64 { return "" }
@@ -166,7 +166,7 @@ priv fn m_get_str(base: u64, slot: u64) -> str needs { port_guest_mem.GuestMemSy
     }
 }
 
-priv fn m_read_utf8(addr: u64, len: u64) -> str needs { port_guest_mem.GuestMemSys } {
+priv fn m_read_utf8(addr: u64, len: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if len == 0u64 { return "" }
     let b = guest_read_bytes(addr, len)
     match (try std.text.from_utf8(b)) {
@@ -175,14 +175,14 @@ priv fn m_read_utf8(addr: u64, len: u64) -> str needs { port_guest_mem.GuestMemS
     }
 }
 
-priv fn m_key_path(base: u64, slot: u64) -> str needs { port_guest_mem.GuestMemSys } {
+priv fn m_key_path(base: u64, slot: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = base + M_KEY_BASE + slot * M_KEY_STRIDE
     let n = port_guest_mem.GuestMemSys.rd_u32(p + 12u64).to_u64()
     m_read_utf8(p + 16u64, n)
 }
 
 priv fn m_reg_resolve(base: u64, root: u64, sub: Option<str>) -> Option<(u64, str)> needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys, win32_rt_base.GuestIo
 } {
     let (r, prefix) = if root >= M_REG_HANDLE_BASE && root < M_REG_HANDLE_BASE + M_KEY_MAX {
         let s = root - M_REG_HANDLE_BASE
@@ -208,7 +208,7 @@ priv fn m_reg_resolve(base: u64, root: u64, sub: Option<str>) -> Option<(u64, st
 }
 
 priv fn m_reg_find_key(base: u64, root: u64, lower_path: str) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys, win32_rt_base.GuestIo
 } {
     for i in 0u64..M_KEY_MAX {
         let p = base + M_KEY_BASE + i * M_KEY_STRIDE
@@ -222,7 +222,7 @@ priv fn m_reg_find_key(base: u64, root: u64, lower_path: str) -> Option<u64> nee
     .None
 }
 
-priv fn m_reg_ensure_key(base: u64, root: u64, path: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn m_reg_ensure_key(base: u64, root: u64, path: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let low = ascii_to_lower(path)
     if m_reg_find_key(base, root, low) is .Some(i) { return M_REG_HANDLE_BASE + i }
     for i in 0u64..M_KEY_MAX {
@@ -241,7 +241,7 @@ priv fn m_reg_ensure_key(base: u64, root: u64, path: str) -> u64 needs { port_gu
 }
 
 priv fn m_reg_set_raw(base: u64, hkey: u64, name: str, ty: u32, data: [u8]) -> u32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys, win32_rt_base.GuestIo
 } {
     if hkey < M_REG_HANDLE_BASE || hkey >= M_REG_HANDLE_BASE + M_KEY_MAX { return ERROR_INVALID_HANDLE }
     let ks = (hkey - M_REG_HANDLE_BASE).to_u32()
@@ -272,12 +272,12 @@ priv fn m_reg_set_raw(base: u64, hkey: u64, name: str, ty: u32, data: [u8]) -> u
     ERROR_SUCCESS
 }
 
-priv fn m_reg_set_sz(base: u64, hkey: u64, name: str, val: str) needs { port_guest_mem.GuestMemSys } {
+priv fn m_reg_set_sz(base: u64, hkey: u64, name: str, val: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let b = win32_rt_base.utf8_to_utf16le_z(val)
     let _ = m_reg_set_raw(base, hkey, name, REG_SZ, b.view_of())
 }
 
-priv fn m_reg_set_dw(base: u64, hkey: u64, name: str, val: u32) needs { port_guest_mem.GuestMemSys } {
+priv fn m_reg_set_dw(base: u64, hkey: u64, name: str, val: u32) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let b: [u8; 4] = [
         (val & 0xFFu32).to_u8(),
         ((val >> 8) & 0xFFu32).to_u8(),
@@ -288,7 +288,7 @@ priv fn m_reg_set_dw(base: u64, hkey: u64, name: str, val: u32) needs { port_gue
 }
 
 priv fn m_reg_query_raw(base: u64, hkey: u64, name: Option<str>) -> Result<(u32, Vec<u8>), u32> needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys, win32_rt_base.GuestIo
 } {
     if hkey < M_REG_HANDLE_BASE || hkey >= M_REG_HANDLE_BASE + M_KEY_MAX { return .Err(ERROR_INVALID_HANDLE) }
     let ks = (hkey - M_REG_HANDLE_BASE).to_u32()
@@ -307,7 +307,7 @@ priv fn m_reg_query_raw(base: u64, hkey: u64, name: Option<str>) -> Result<(u32,
     .Err(ERROR_FILE_NOT_FOUND)
 }
 
-priv fn m_reg_del_raw(base: u64, hkey: u64, name: str) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn m_reg_del_raw(base: u64, hkey: u64, name: str) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if hkey < M_REG_HANDLE_BASE || hkey >= M_REG_HANDLE_BASE + M_KEY_MAX { return ERROR_INVALID_HANDLE }
     let ks = (hkey - M_REG_HANDLE_BASE).to_u32()
     for i in 0u64..M_VAL_MAX {
@@ -324,7 +324,7 @@ priv fn m_reg_del_raw(base: u64, hkey: u64, name: str) -> u32 needs { port_guest
 }
 
 priv fn m_call_guest_impl(base: u64, id: u64, args: [u64]) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys, win32_rt_base.GuestIo
 } {
     match id {
         0u64 => .Some(2u64) // AddRef
@@ -512,7 +512,7 @@ priv fn m_call_guest_impl(base: u64, id: u64, args: [u64]) -> Option<u64> needs 
     }
 }
 
-priv layer MockHost(base: u64): WinStorageEHost needs { port_guest_mem.GuestMemSys } {
+priv layer MockHost(base: u64): WinStorageEHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
         is_valid_guest_span(addr, len) && addr >= 0x10000u64
     }
@@ -785,7 +785,7 @@ priv layer MockHost(base: u64): WinStorageEHost needs { port_guest_mem.GuestMemS
 // ---------------------------------------------------------------------------
 
 test "mock transfer256 RemoveItem and storage_path exports" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let m = m_new()
         let (stg, stg_v) = m_make_obj(m, 14u64, m_fn(2u64))
         m_set_slot(stg_v, 9u64, 4u64)
@@ -902,7 +902,7 @@ test "mock transfer256 RemoveItem and storage_path exports" {
 // ---------------------------------------------------------------------------
 
 test "mock mru115 CRUD, flush, legacy migration and InitData2" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let m = m_new()
         let riid = m_scratch(m, 16u64)
         let ppv = m_scratch(m, 8u64)
@@ -991,7 +991,7 @@ test "mock mru115 CRUD, flush, legacy migration and InitData2" {
 // ---------------------------------------------------------------------------
 
 test "mock persist171 CTaskAddDoc, MakeDestinationItem and TestHooks" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let m = m_new()
         let pkt = m_scratch(m, 256u64)
         // Header: off_path=0x40, off_proc=0x80, sender_pid=4242, f_add_to_recent=1
@@ -1087,7 +1087,7 @@ test "mock persist171 CTaskAddDoc, MakeDestinationItem and TestHooks" {
 }
 
 test "mock prop171 CSPD and SPPS lifecycle" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let m = m_new()
         let (ips, ips_v) = m_make_obj(m, 6u64, m_fn(2u64))
         m_set_slot(ips_v, 5u64, 60u64)
@@ -1188,7 +1188,7 @@ test "mock prop171 CSPD and SPPS lifecycle" {
 }
 
 test "mock views226 inheritance, TVD setters, categorizer 2->8 and list244" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let m = m_new()
         let (cat, _) = m_make_obj(m, 4u64, m_fn(2u64))
         m_wr(m, M_OFF_OBJ_CAT, cat)

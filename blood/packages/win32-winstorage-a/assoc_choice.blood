@@ -58,7 +58,7 @@ pub fn sh_co_create_instance_worker(
     punk_outer: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     let phr = prepare_out_ptr(st, ppv_va)
     if phr < 0i32 { return phr }
     let clsid = if psz_clsid_va != 0u64 {
@@ -99,7 +99,7 @@ pub fn sh_co_create_instance_worker(
 // `GetUserChoiceForUrl` (@8)
 // ---------------------------------------------------------------------------
 
-priv fn adopt_checked(mut st: WinstorageAState, raw: u64, slots: [u32]) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+priv fn adopt_checked(mut st: WinstorageAState, raw: u64, slots: [u32]) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     if raw == 0u64 { return .Err(E_NOINTERFACE) }
     validated_com_method(raw, 2u32)?
     for i in 0u64..slots.len() {
@@ -111,7 +111,7 @@ priv fn adopt_checked(mut st: WinstorageAState, raw: u64, slots: [u32]) -> Resul
     .Ok(raw)
 }
 
-priv fn acquire_app_uri_statics(mut st: WinstorageAState) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+priv fn acquire_app_uri_statics(mut st: WinstorageAState) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     let broker_raw = match WinstorageAHost.co_create_instance(CLSID_BROKER_PROVIDER, 0u64, CLSCTX_BROKER, IID_IBROKER_PROVIDER) {
         .Handled { hr, ptr } => {
             if hr < 0i32 { return .Err(hr) }
@@ -143,7 +143,7 @@ pub fn get_user_choice_for_url(
     psz_url_va: u64,
     psz_user_sid_va: u64,
     ppsz_choice_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     let phr = prepare_out_ptr(st, ppsz_choice_va)
     if phr < 0i32 { return phr }
     let url_units = match read_wide_units_checked(psz_url_va, MAX_WIDE_INPUT) {
@@ -742,7 +742,7 @@ priv fn alloc_assoc_handler(mut st: WinstorageAState, move data: AssocHandlerDat
     .Some(base)
 }
 
-priv fn selection_from_data_object(mut st: WinstorageAState, pdo: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+priv fn selection_from_data_object(mut st: WinstorageAState, pdo: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     if pdo == 0u64 { return .Err(E_INVALIDARG) }
     for slot in 0u32..4u32 {
         validated_com_method(pdo, slot)?
@@ -777,7 +777,7 @@ priv fn selection_from_data_object(mut st: WinstorageAState, pdo: u64) -> Result
     }
 }
 
-priv fn invocation_supports(mut st: WinstorageAState, data: AssocHandlerData, items: u64) -> bool needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+priv fn invocation_supports(mut st: WinstorageAState, data: AssocHandlerData, items: u64) -> bool needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     if data.protocol { return false }
     let .Some(sc) = scratch_alloc(mut st, 8u64) else { return false }
     let hr = com_call_hr(mut st, items, 7u32, [sc])
@@ -816,7 +816,7 @@ priv fn invocation_supports(mut st: WinstorageAState, data: AssocHandlerData, it
     true
 }
 
-priv fn invocation_execute(mut st: WinstorageAState, data: AssocHandlerData, selection: u64) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+priv fn invocation_execute(mut st: WinstorageAState, data: AssocHandlerData, selection: u64) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     if !invocation_supports(mut st, data, selection) { return HRESULT_ERROR_NO_ASSOCIATION }
     let .Some(delegate) = data.delegate else { return HRESULT_ERROR_NOT_SUPPORTED }
     let cmd_raw = match WinstorageAHost.shell_create_instance(delegate, IID_IEXECUTE_COMMAND, 0u64) ?? WinstorageAHost.co_create_instance(delegate, 0u64, CLSCTX_INPROC_SERVER, IID_IEXECUTE_COMMAND) {
@@ -843,7 +843,7 @@ priv fn invocation_execute(mut st: WinstorageAState, data: AssocHandlerData, sel
     hr_exec
 }
 
-priv fn handler_qi(mut st: WinstorageAState, e: ComEntry, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+priv fn handler_qi(mut st: WinstorageAState, e: ComEntry, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     let phr = prepare_out_ptr(st, ppv_va)
     if phr < 0i32 { return phr }
     let allow_pid = match st.assoc_handlers.get_view(e.id) { .Some(h) => h.data.allow_progid, .None => return E_INVALIDARG }
@@ -871,7 +871,7 @@ priv fn handler_add_ref(mut st: WinstorageAState, id: u32) -> u32 {
     r
 }
 
-priv fn handler_release(mut st: WinstorageAState, e: ComEntry) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn handler_release(mut st: WinstorageAState, e: ComEntry) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(h) = st.assoc_handlers.remove(e.id) else { return 0u32 }
     if h.refs <= 1u32 {
         free_com_header(mut st, e.base, e.num_views)
@@ -884,7 +884,7 @@ priv fn handler_release(mut st: WinstorageAState, e: ComEntry) -> u32 needs { po
     }
 }
 
-pub fn dispatch_assoc_handler_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+pub fn dispatch_assoc_handler_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_ASSOC_HANDLER) else { return i32_to_rax(E_INVALIDARG) }
     match slot {
         0u32 => i32_to_rax(handler_qi(mut st, e, a.rdx, a.r8))
@@ -943,7 +943,7 @@ pub fn dispatch_assoc_handler_slot(mut st: WinstorageAState, slot: u32, a: Win64
     }
 }
 
-pub fn dispatch_assoc_progid_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+pub fn dispatch_assoc_progid_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_ASSOC_HANDLER) else { return i32_to_rax(E_INVALIDARG) }
     match slot {
         0u32 => i32_to_rax(handler_qi(mut st, e, a.rdx, a.r8))
@@ -963,7 +963,7 @@ pub fn dispatch_assoc_progid_slot(mut st: WinstorageAState, slot: u32, a: Win64A
     }
 }
 
-pub fn dispatch_assoc_invoker_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+pub fn dispatch_assoc_invoker_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_ASSOC_INVOKER) else { return i32_to_rax(E_INVALIDARG) }
     match slot {
         0u32 => {
@@ -1016,7 +1016,7 @@ pub fn dispatch_assoc_invoker_slot(mut st: WinstorageAState, slot: u32, a: Win64
     }
 }
 
-pub fn dispatch_assoc_enum_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+pub fn dispatch_assoc_enum_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_ASSOC_ENUM) else { return i32_to_rax(E_INVALIDARG) }
     match slot {
         0u32 => {
@@ -1106,6 +1106,18 @@ pub fn sh_create_assoc_handler(
     psz_app_va: u64,
     ppah_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        sh_create_assoc_handler_io(mut st, flags, psz_ext_va, psz_app_va, ppah_va)
+    }
+}
+
+pub fn sh_create_assoc_handler_io(
+    mut st: WinstorageAState,
+    flags: u32,
+    psz_ext_va: u64,
+    psz_app_va: u64,
+    ppah_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     let phr = prepare_out_ptr(st, ppah_va)
     if phr < 0i32 { return phr }
     let ext = match read_wide_string_checked(psz_ext_va, MAX_WIDE_INPUT) { .Ok(s) => move s, .Err(hr) => return hr }
@@ -1158,7 +1170,7 @@ priv fn assoc_enumerate(
     protocol: bool,
     filter: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     let phr = prepare_out_ptr(st, out_va)
     if phr < 0i32 { return phr }
     let .Ok(subject) = read_text_win32(subject_va, true, MAX_WIDE_INPUT) else { return E_INVALIDARG }
@@ -1184,7 +1196,7 @@ pub fn sh_assoc_enum_handlers(
     ext_va: u64,
     filter: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     assoc_enumerate(mut st, ext_va, false, filter, out_va)
 }
 
@@ -1193,7 +1205,7 @@ pub fn sh_assoc_enum_handlers_for_protocol(
     protocol_va: u64,
     iid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     let phr = prepare_out_ptr(st, out_va)
     if phr < 0i32 { return phr }
     let .Some(iid) = read_guest_guid(iid_va) else { return E_POINTER }

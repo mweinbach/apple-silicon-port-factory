@@ -26,7 +26,8 @@ pub enum WinStorageCUnlockedResult {
 }
 
 priv fn wsc_invoke_target_ul(fn_va: u64, args: [u64]) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost, WinStorageCStateLease
+    port_guest_mem.GuestMemSys, WinStorageCHost, WinStorageCStateLease,
+    win32_rt_base.GuestIo
 } {
     if is_com_vtable_va(fn_va) {
         let s_idx = (fn_va - COM_VTABLE_BASE) / DISPATCH_STRIDE
@@ -46,7 +47,8 @@ priv fn wsc_invoke_target_ul(fn_va: u64, args: [u64]) -> Option<u64> needs {
 }
 
 priv fn wsc_com_call_raw_ul(obj_va: u64, slot: u64, extra: [u64]) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost, WinStorageCStateLease
+    port_guest_mem.GuestMemSys, WinStorageCHost, WinStorageCStateLease,
+    win32_rt_base.GuestIo
 } {
     let fn_va = match validate_com_method(obj_va, slot) {
         .Ok(v) => v
@@ -62,7 +64,8 @@ priv fn wsc_com_call_raw_ul(obj_va: u64, slot: u64, extra: [u64]) -> Result<u64,
 }
 
 priv fn wsc_com_call_hr_ul(obj_va: u64, slot: u64, extra: [u64]) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost, WinStorageCStateLease
+    port_guest_mem.GuestMemSys, WinStorageCHost, WinStorageCStateLease,
+    win32_rt_base.GuestIo
 } {
     match wsc_com_call_raw_ul(obj_va, slot, extra) {
         .Ok(r) => low_u32(r).cast_signed()
@@ -71,7 +74,8 @@ priv fn wsc_com_call_hr_ul(obj_va: u64, slot: u64, extra: [u64]) -> i32 needs {
 }
 
 priv fn wsc_addref_opt_ul(ptr: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost, WinStorageCStateLease
+    port_guest_mem.GuestMemSys, WinStorageCHost, WinStorageCStateLease,
+    win32_rt_base.GuestIo
 } {
     if ptr == 0u64 { return 0u64 }
     let _ = wsc_com_call_raw_ul(ptr, 1u64, []).is_ok()
@@ -79,7 +83,8 @@ priv fn wsc_addref_opt_ul(ptr: u64) -> u64 needs {
 }
 
 priv fn wsc_release_opt_ul(ptr: u64) needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost, WinStorageCStateLease
+    port_guest_mem.GuestMemSys, WinStorageCHost, WinStorageCStateLease,
+    win32_rt_base.GuestIo
 } {
     if ptr != 0u64 {
         let _ = wsc_com_call_raw_ul(ptr, 2u64, []).is_ok()
@@ -87,7 +92,8 @@ priv fn wsc_release_opt_ul(ptr: u64) needs {
 }
 
 priv fn reg_cmd_finalize_ul(idx: u64) needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost, WinStorageCStateLease
+    port_guest_mem.GuestMemSys, WinStorageCHost, WinStorageCStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = WinStorageCStateLease.take() else { return }
     if st.destroyed || idx >= st.reg_cmds.len() || st.reg_cmds[idx].base_va == 0u64 {
@@ -127,7 +133,8 @@ priv fn reg_cmd_finalize_ul(idx: u64) needs {
 }
 
 priv fn reg_cmd_unpin_ul(idx: u64) needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost, WinStorageCStateLease
+    port_guest_mem.GuestMemSys, WinStorageCHost, WinStorageCStateLease,
+    win32_rt_base.GuestIo
 } {
     let do_fin = false
     if WinStorageCStateLease.take() is .Some(st) {
@@ -143,7 +150,8 @@ priv fn reg_cmd_unpin_ul(idx: u64) needs {
 }
 
 priv fn reg_cmd_release_ul(this: u64) -> WinStorageCUnlockedResult needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost, WinStorageCStateLease
+    port_guest_mem.GuestMemSys, WinStorageCHost, WinStorageCStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = WinStorageCStateLease.take() else { return .StateUnavailable }
     if st.destroyed {
@@ -173,7 +181,8 @@ priv fn reg_cmd_release_ul(this: u64) -> WinStorageCUnlockedResult needs {
 }
 
 priv fn reg_cmd_invoke_ul(this: u64, psia: u64, pbc: u64) -> WinStorageCUnlockedResult needs {
-    port_guest_mem.GuestMemSys, WinStorageCHost, WinStorageCStateLease
+    port_guest_mem.GuestMemSys, WinStorageCHost, WinStorageCStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = WinStorageCStateLease.take() else { return .StateUnavailable }
     if st.destroyed {
@@ -257,6 +266,15 @@ pub fn try_dispatch_unlocked(
     va: u64,
     a: Win64Args,
 ) -> WinStorageCUnlockedResult needs { port_guest_mem.GuestMemSys, WinStorageCHost, WinStorageCStateLease } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
+    }
+}
+
+pub fn try_dispatch_unlocked_io(
+    va: u64,
+    a: Win64Args,
+) -> WinStorageCUnlockedResult needs { port_guest_mem.GuestMemSys, WinStorageCHost, WinStorageCStateLease, win32_rt_base.GuestIo } {
     if va == DISPATCH_BASE + 15u64 * DISPATCH_STRIDE {
         return storage_sh_confirm_operation_ul(a.rcx, a.rdx, a.r8)
     }

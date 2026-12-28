@@ -34,7 +34,8 @@ priv fn coll_add_ref(mut state: WinstorageDState, base: u64) -> u32 {
 }
 
 priv fn coll_release(mut state: WinstorageDState, base: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(obj) = state.coll_factories.remove(base) else { return 0u32 }
     if obj.refs == 0u32 {
@@ -55,7 +56,8 @@ priv fn coll_release(mut state: WinstorageDState, base: u64) -> u32 needs {
 }
 
 priv fn coll_qi_iid(mut state: WinstorageDState, base: u64, iid: Guid, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     if iid != IID_IUNKNOWN && iid != IID_ICOLLECTION_FACTORY { return E_NOINTERFACE }
     if coll_add_ref(mut state, base) == 0u32 { return E_POINTER }
@@ -63,12 +65,13 @@ priv fn coll_qi_iid(mut state: WinstorageDState, base: u64, iid: Guid, ppv: u64)
         let _ = coll_release(mut state, base)
         return E_POINTER
     }
-    port_guest_mem.GuestMemSys.wr_u64(ppv, base)
+    let _ = win32_rt_base.wr_u64_io(ppv, base)
     S_OK
 }
 
 priv fn coll_create_collection(mut state: WinstorageDState, base: u64, args: [u64]) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     let punk_coll = arg_at(args, 2u64)
     let punk_p4 = arg_at(args, 3u64)
@@ -121,7 +124,7 @@ priv fn coll_create_collection(mut state: WinstorageDState, base: u64, args: [u6
                                             safe_release_com(mut state, result_ptr)
                                             E_POINTER
                                         } else {
-                                            port_guest_mem.GuestMemSys.wr_u64(ppv, result_ptr)
+                                            let _ = win32_rt_base.wr_u64_io(ppv, result_ptr)
                                             S_OK
                                         }
                                     }
@@ -165,7 +168,7 @@ priv fn ccollection_factory_create_instance(
     arg8: u32,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     if prepare_out_ptr(ppv) is .Err(hr) { return hr }
     let iid = match read_guest_guid(riid) { .Ok(g) => g, .Err(hr) => return hr }
     let item: u64 = 0u64
@@ -234,7 +237,7 @@ priv fn cdesktop_folder_create_instance_with_bind_context(
     pbc: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     if prepare_out_ptr(ppv) is .Err(hr) { return hr }
     let iid = match read_guest_guid(riid) { .Ok(g) => g, .Err(hr) => return hr }
     if punk_outer != 0u64 { return CLASS_E_NOAGGREGATION }
@@ -249,7 +252,7 @@ priv fn cdesktop_folder_create_instance_with_bind_context(
         if local != 0u64 { safe_release_com(mut state, local) }
         return E_POINTER
     }
-    port_guest_mem.GuestMemSys.wr_u64(ppv, local)
+    let _ = win32_rt_base.wr_u64_io(ppv, local)
     S_OK
 }
 
@@ -261,7 +264,7 @@ priv fn cfsfolder_create_folder(
     ppfti: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     if prepare_out_ptr(ppv) is .Err(hr) { return hr }
     let iid = match read_guest_guid(riid) { .Ok(g) => g, .Err(hr) => return hr }
     if punk_outer != 0u64 { return CLASS_E_NOAGGREGATION }
@@ -291,7 +294,7 @@ priv fn cfsfolder_create_folder(
         safe_release_com(mut state, local)
         return E_POINTER
     }
-    port_guest_mem.GuestMemSys.wr_u64(ppv, local)
+    let _ = win32_rt_base.wr_u64_io(ppv, local)
     S_OK
 }
 
@@ -342,11 +345,11 @@ priv fn write_find_data_ex(
     find_data: [u8],
     info_class: u32,
     base_dir: str,
-) needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     let _ = guest_zero(dst, FIND_DATA_EX_SIZE)
     let copy_n = if find_data.len() < WIN32_FIND_DATAW_SIZE { find_data.len() } else { WIN32_FIND_DATAW_SIZE }
     for i in 0u64..copy_n {
-        port_guest_mem.GuestMemSys.wr_u8(dst + i, find_data[i])
+        let _ = win32_rt_base.wr_u8_io(dst + i, find_data[i])
     }
     if info_class == FILE_ID_BOTH_DIRECTORY_INFORMATION && find_data.len() >= 0x234u64 {
         let units: Vec<u16> = []
@@ -367,7 +370,7 @@ priv fn write_find_data_ex(
             "${t}\\${name}"
         }
         let fid = WinstorageDHost.vfs_file_inode(full_win)
-        port_guest_mem.GuestMemSys.wr_u64(dst + 0x250u64, fid)
+        let _ = win32_rt_base.wr_u64_io(dst + 0x250u64, fid)
     }
 }
 
@@ -384,7 +387,8 @@ priv fn enum_add_ref(mut state: WinstorageDState, base: u64) -> u32 {
 }
 
 priv fn enum_release(mut state: WinstorageDState, base: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(obj) = state.enum_files.remove(base) else { return 0u32 }
     if obj.refs == 0u32 {
@@ -406,7 +410,8 @@ priv fn enum_release(mut state: WinstorageDState, base: u64) -> u32 needs {
 }
 
 priv fn enum_qi_iid(mut state: WinstorageDState, base: u64, iid: Guid, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     let off: u64 = if iid == IID_IUNKNOWN || iid == IID_IENUM_FILES {
         0u64
@@ -420,7 +425,7 @@ priv fn enum_qi_iid(mut state: WinstorageDState, base: u64, iid: Guid, ppv: u64)
         let _ = enum_release(mut state, base)
         return E_POINTER
     }
-    port_guest_mem.GuestMemSys.wr_u64(ppv, base + off)
+    let _ = win32_rt_base.wr_u64_io(ppv, base + off)
     S_OK
 }
 
@@ -430,7 +435,7 @@ priv fn enum_files_start(
     raw_path: u64,
     is_folder_only: bool,
     pfd: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     if pfd == 0u64 || !writable_range(pfd, FIND_DATA_EX_SIZE) { return E_POINTER }
     if raw_path == 0u64 || !readable_range(raw_path, 2u64) { return E_INVALIDARG }
     let .Ok(raw_str) = read_terminated_text_lossy(raw_path, MAX_WIDE_INPUT) else { return E_INVALIDARG }
@@ -488,7 +493,7 @@ priv fn dispatch_cached_misc_vtable(
     mut state: WinstorageDState,
     rel_slot: u64,
     args: [u64],
-) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     let this = arg_at(args, 0u64)
     if rel_slot < 4u64 {
         // ICollectionFactory
@@ -553,7 +558,7 @@ priv fn dispatch_cached_misc_vtable(
             safe_release_com(mut state, res)
             return hr_rax(E_POINTER)
         }
-        port_guest_mem.GuestMemSys.wr_u64(ppv, res)
+        let _ = win32_rt_base.wr_u64_io(ppv, res)
         return hr_rax(S_OK)
     }
 
@@ -617,7 +622,7 @@ priv fn storage_cenum_files_create_instance(
     punk_outer: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     if prepare_out_ptr(ppv) is .Err(hr) { return hr }
     let iid = match read_guest_guid(riid) { .Ok(g) => g, .Err(hr) => return hr }
     if punk_outer != 0u64 { return CLASS_E_NOAGGREGATION }

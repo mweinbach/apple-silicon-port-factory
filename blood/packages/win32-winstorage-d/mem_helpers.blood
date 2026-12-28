@@ -83,16 +83,16 @@ priv fn spans_overlap(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> boo
     a_start < sat_add64(b_start, b_len) && b_start < sat_add64(a_start, a_len)
 }
 
-priv fn readable_range(addr: u64, len: u64) -> bool needs { WinstorageDHost } {
+priv fn readable_range(addr: u64, len: u64) -> bool needs { WinstorageDHost, win32_rt_base.GuestIo } {
     if len == 0u64 { return true }
     if addr == 0u64 || checked_add64(addr, len).is_none() { return false }
-    WinstorageDHost.is_accessible(addr, len, false)
+    WinstorageDHost.is_accessible(addr, len, false) && win32_rt_base.GuestIo.probe(addr, len, false)
 }
 
-priv fn writable_range(addr: u64, len: u64) -> bool needs { WinstorageDHost } {
+priv fn writable_range(addr: u64, len: u64) -> bool needs { WinstorageDHost, win32_rt_base.GuestIo } {
     if len == 0u64 { return true }
     if addr == 0u64 || checked_add64(addr, len).is_none() { return false }
-    WinstorageDHost.is_accessible(addr, len, true)
+    WinstorageDHost.is_accessible(addr, len, true) && win32_rt_base.GuestIo.probe(addr, len, true)
 }
 
 priv fn overlaps_map(tbl: Map<u64, u64>, addr: u64, len: u64) -> bool {
@@ -116,11 +116,11 @@ priv fn overlaps_elem_or_verb(state: WinstorageDState, addr: u64, len: u64) -> b
     overlaps_map(state.elem_verb_headers, addr, len)
 }
 
-priv fn valid_elem_out(state: WinstorageDState, addr: u64, len: u64) -> bool needs { WinstorageDHost } {
+priv fn valid_elem_out(state: WinstorageDState, addr: u64, len: u64) -> bool needs { WinstorageDHost, win32_rt_base.GuestIo } {
     addr != 0u64 && writable_range(addr, len) && !overlaps_elem_or_verb(state, addr, len)
 }
 
-priv fn writable_guest_bytes(state: WinstorageDState, addr: u64, len: u64) -> bool needs { WinstorageDHost } {
+priv fn writable_guest_bytes(state: WinstorageDState, addr: u64, len: u64) -> bool needs { WinstorageDHost, win32_rt_base.GuestIo } {
     addr != 0u64 && writable_range(addr, len) && !overlaps_own_com_header(state, addr, len)
 }
 
@@ -128,80 +128,73 @@ priv fn writable_guest_bytes(state: WinstorageDState, addr: u64, len: u64) -> bo
 // Unaligned-safe `port_guest_mem` primitives
 // ---------------------------------------------------------------------------
 
-priv fn guest_rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+priv fn guest_rd_u16(addr: u64) -> Option<u16> needs { win32_rt_base.GuestIo } {
     if !is_valid_guest_span(addr, 2u64) { return .None }
-    .Some(port_guest_mem.GuestMemSys.rd_u16(addr))
+    win32_rt_base.rd_u16_io(addr)
 }
 
-priv fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+priv fn guest_rd_u32(addr: u64) -> Option<u32> needs { win32_rt_base.GuestIo } {
     if !is_valid_guest_span(addr, 4u64) { return .None }
-    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+    win32_rt_base.rd_u32_io(addr)
 }
 
-priv fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+priv fn guest_rd_u64(addr: u64) -> Option<u64> needs { win32_rt_base.GuestIo } {
     if !is_valid_guest_span(addr, 8u64) { return .None }
-    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+    win32_rt_base.rd_u64_io(addr)
 }
 
-priv fn guest_zero(addr: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn guest_zero(addr: u64, len: u64) -> bool needs { win32_rt_base.GuestIo } {
     if len == 0u64 { return true }
     if !is_valid_guest_span(addr, len) { return false }
-    port_guest_mem.GuestMemSys.zero(addr, len)
-    true
+    win32_rt_base.zero_io(addr, len)
 }
 
-priv fn guest_read_bytes_raw(addr: u64, len: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys } {
-    let out: Vec<u8> = Vec.with_capacity(len)
-    for i in 0u64..len {
-        out.push(port_guest_mem.GuestMemSys.rd_u8(addr + i))
+priv fn guest_read_bytes_raw(addr: u64, len: u64) -> Vec<u8> needs { win32_rt_base.GuestIo } {
+    if len == 0u64 { return [] }
+    win32_rt_base.read_bytes_io(addr, len) ?? Vec.zeroed_u8(len)
+}
+
+priv fn guest_write_bytes_raw(addr: u64, data: [u8]) needs { win32_rt_base.GuestIo } {
+    let _ = win32_rt_base.write_bytes_io(addr, data)
+}
+
+priv fn guest_read_guid_raw(addr: u64) -> Guid needs { win32_rt_base.GuestIo } {
+    let raw: [u8; 16] = [0u8; 16]
+    let _ = win32_rt_base.GuestIo.read_into(addr, mut raw)
+    Guid {
+        d1: std.bytes.load_u32_le(raw, 0u64)
+        d2: std.bytes.load_u16_le(raw, 4u64)
+        d3: std.bytes.load_u16_le(raw, 6u64)
+        d4: [
+            raw[8u64], raw[9u64], raw[10u64], raw[11u64],
+            raw[12u64], raw[13u64], raw[14u64], raw[15u64],
+        ]
     }
-    out
 }
 
-priv fn guest_write_bytes_raw(addr: u64, data: [u8]) needs { port_guest_mem.GuestMemSys } {
-    for i in 0u64..data.len() {
-        port_guest_mem.GuestMemSys.wr_u8(addr + i, data[i])
-    }
-}
-
-priv fn guest_read_guid_raw(addr: u64) -> Guid needs { port_guest_mem.GuestMemSys } {
-    let d1 = port_guest_mem.GuestMemSys.rd_u32(addr)
-    let d2 = port_guest_mem.GuestMemSys.rd_u16(addr + 4u64)
-    let d3 = port_guest_mem.GuestMemSys.rd_u16(addr + 6u64)
-    let d4: [u8; 8] = [
-        port_guest_mem.GuestMemSys.rd_u8(addr + 8u64)
-        port_guest_mem.GuestMemSys.rd_u8(addr + 9u64)
-        port_guest_mem.GuestMemSys.rd_u8(addr + 10u64)
-        port_guest_mem.GuestMemSys.rd_u8(addr + 11u64)
-        port_guest_mem.GuestMemSys.rd_u8(addr + 12u64)
-        port_guest_mem.GuestMemSys.rd_u8(addr + 13u64)
-        port_guest_mem.GuestMemSys.rd_u8(addr + 14u64)
-        port_guest_mem.GuestMemSys.rd_u8(addr + 15u64)
-    ]
-    Guid { d1, d2, d3, d4 }
-}
-
-priv fn guest_write_guid_raw(addr: u64, g: Guid) needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.wr_u32(addr, g.d1)
-    port_guest_mem.GuestMemSys.wr_u16(addr + 4u64, g.d2)
-    port_guest_mem.GuestMemSys.wr_u16(addr + 6u64, g.d3)
-    for i in 0u64..8u64 {
-        port_guest_mem.GuestMemSys.wr_u8(addr + 8u64 + i, g.d4[i])
-    }
+priv fn guest_write_guid_raw(addr: u64, g: Guid) needs { win32_rt_base.GuestIo } {
+    let raw: [u8; 16] = [0u8; 16]
+    std.bytes.store_u32_le_slice(mut raw, 0u64, g.d1)
+    std.bytes.store_u16_le_slice(mut raw, 4u64, g.d2)
+    std.bytes.store_u16_le_slice(mut raw, 6u64, g.d3)
+    for i in 0u64..8u64 { raw[8u64 + i] = g.d4[i] }
+    let _ = win32_rt_base.write_bytes_io(addr, raw)
 }
 
 priv fn read_guest_guid(addr: u64) -> Result<Guid, i32> needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     if !readable_range(addr, GUID_SIZE) { return .Err(E_POINTER) }
     .Ok(guest_read_guid_raw(addr))
 }
 
 priv fn prepare_out_ptr(ppv: u64) -> Result<(), i32> needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     if ppv == 0u64 || !writable_range(ppv, 8u64) { return .Err(E_POINTER) }
-    port_guest_mem.GuestMemSys.wr_u64(ppv, 0u64)
+    let _ = win32_rt_base.wr_u64_io(ppv, 0u64)
     .Ok(())
 }
 
@@ -263,7 +256,7 @@ priv fn priv_alloc(mut state: WinstorageDState, bytes: u64) -> u64 needs { port_
 priv fn priv_alloc_zero(mut state: WinstorageDState, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
     let req = if bytes == 0u64 { 1u64 } else { bytes }
     let p = priv_alloc(mut state, req)
-    if p != 0u64 { let _ = guest_zero(p, req) }
+    if p != 0u64 { port_guest_mem.GuestMemSys.zero(p, req) }
     p
 }
 
@@ -272,7 +265,7 @@ priv fn priv_free(mut state: WinstorageDState, ptr: u64) needs { port_guest_mem.
     let _ = (try state.heaps[0u64].free(ptr)).is_ok()
 }
 
-priv fn priv_alloc_wide_z(mut state: WinstorageDState, text: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn priv_alloc_wide_z(mut state: WinstorageDState, text: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let bytes = win32_rt_base.utf8_to_utf16le_z(text)
     let p = priv_alloc(mut state, bytes.len())
     if p != 0u64 {
@@ -292,7 +285,8 @@ priv fn view_alloc_zero(mut state: WinstorageDState, bytes: u64) -> u64 needs {
 }
 
 priv fn view_alloc_wide_z(mut state: WinstorageDState, text: str) -> u64 needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     let bytes = win32_rt_base.utf8_to_utf16le_z(text)
     let p = view_alloc_zero(mut state, bytes.len())
@@ -345,7 +339,8 @@ priv fn il_free_or_task(mut state: WinstorageDState, ptr: u64) needs {
 }
 
 priv fn alloc_cotask_bytes(mut state: WinstorageDState, data: [u8]) -> u64 needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     let mem = task_alloc(mut state, data.len())
     if mem == 0u64 { return 0u64 }
@@ -354,21 +349,23 @@ priv fn alloc_cotask_bytes(mut state: WinstorageDState, data: [u8]) -> u64 needs
 }
 
 priv fn alloc_cotask_wide_units(mut state: WinstorageDState, units: [u16]) -> u64 needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(count) = checked_add64(units.len(), 1u64) else { return 0u64 }
     let .Some(bytes) = checked_mul64(count, 2u64) else { return 0u64 }
     let mem = task_alloc(mut state, bytes)
     if mem == 0u64 { return 0u64 }
     for i in 0u64..units.len() {
-        port_guest_mem.GuestMemSys.wr_u16(mem + i * 2u64, units[i])
+        let _ = win32_rt_base.wr_u16_io(mem + i * 2u64, units[i])
     }
-    port_guest_mem.GuestMemSys.wr_u16(mem + units.len() * 2u64, 0u16)
+    let _ = win32_rt_base.wr_u16_io(mem + units.len() * 2u64, 0u16)
     mem
 }
 
 priv fn alloc_cotask_wide(mut state: WinstorageDState, text: str) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     let bytes = win32_rt_base.utf8_to_utf16le_z(text)
     let mem = alloc_cotask_bytes(mut state, bytes.view_of())
@@ -376,13 +373,14 @@ priv fn alloc_cotask_wide(mut state: WinstorageDState, text: str) -> Result<u64,
 }
 
 priv fn prop_variant_clear(mut state: WinstorageDState, pv_va: u64) needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     if pv_va == 0u64 || !readable_range(pv_va, PROPVARIANT_SIZE) { return }
     if WinstorageDHost.prop_variant_clear(pv_va).is_some() { return }
-    let vt = port_guest_mem.GuestMemSys.rd_u16(pv_va)
+    let vt = (win32_rt_base.rd_u16_io(pv_va) ?? 0u16)
     if vt == VT_LPWSTR || vt == VT_CLSID {
-        let p = port_guest_mem.GuestMemSys.rd_u64(pv_va + 8u64)
+        let p = (win32_rt_base.rd_u64_io(pv_va + 8u64) ?? 0u64)
         if p != 0u64 { task_free(mut state, p) }
     }
     if writable_range(pv_va, PROPVARIANT_SIZE) {
@@ -458,7 +456,7 @@ priv fn alloc_com_header(mut state: WinstorageDState, vtbls: [u64], is_elem_verb
     p
 }
 
-priv fn free_com_header(mut state: WinstorageDState, base: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn free_com_header(mut state: WinstorageDState, base: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if base == 0u64 { return }
     let _ = state.elem_verb_headers.remove(base)
     let sz = state.live_headers.remove(base) ?? 0u64
@@ -493,29 +491,31 @@ priv fn is_own_priv_span(state: WinstorageDState, addr: u64, len: u64) -> bool {
     is_own_vtable_span(state, addr, len) || overlaps_own_com_header(state, addr, len)
 }
 
-priv fn span_readable_or_own(state: WinstorageDState, addr: u64, len: u64) -> bool needs { WinstorageDHost } {
+priv fn span_readable_or_own(state: WinstorageDState, addr: u64, len: u64) -> bool needs { WinstorageDHost, win32_rt_base.GuestIo } {
     if len == 0u64 { return true }
     if addr == 0u64 || checked_add64(addr, len).is_none() { return false }
     if is_own_priv_span(state, addr, len) { return true }
-    WinstorageDHost.is_accessible(addr, len, false)
+    WinstorageDHost.is_accessible(addr, len, false) && win32_rt_base.GuestIo.probe(addr, len, false)
 }
 
 priv fn checked_com_method(state: WinstorageDState, obj: u64, slot: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     if obj == 0u64 || !span_readable_or_own(state, obj, 8u64) { return .Err(E_POINTER) }
-    let vtbl = port_guest_mem.GuestMemSys.rd_u64(obj)
+    let vtbl = (win32_rt_base.rd_u64_io(obj) ?? 0u64)
     if vtbl == 0u64 { return .Err(E_POINTER) }
     let .Some(needed_slots) = checked_add64(slot, 1u64) else { return .Err(E_POINTER) }
     let .Some(vtbl_bytes) = checked_mul64(needed_slots, 8u64) else { return .Err(E_POINTER) }
     if !span_readable_or_own(state, vtbl, vtbl_bytes) { return .Err(E_POINTER) }
-    let target = port_guest_mem.GuestMemSys.rd_u64(vtbl + slot * 8u64)
+    let target = (win32_rt_base.rd_u64_io(vtbl + slot * 8u64) ?? 0u64)
     if !is_callable_or_own(target) { return .Err(E_POINTER) }
     .Ok(target)
 }
 
 priv fn validate_com_slots(state: WinstorageDState, obj: u64, slots: [u64]) -> Result<(), i32> needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     if obj == 0u64 { return .Err(E_POINTER) }
     for i in 0u64..slots.len() {
@@ -525,21 +525,23 @@ priv fn validate_com_slots(state: WinstorageDState, obj: u64, slots: [u64]) -> R
 }
 
 priv fn readable_iface_slots(state: WinstorageDState, ptr: u64, count: u64) -> bool needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     if ptr == 0u64 || !span_readable_or_own(state, ptr, 8u64) { return false }
-    let vtbl = port_guest_mem.GuestMemSys.rd_u64(ptr)
+    let vtbl = (win32_rt_base.rd_u64_io(ptr) ?? 0u64)
     if vtbl == 0u64 { return false }
     let .Some(bytes) = checked_mul64(count, 8u64) else { return false }
     span_readable_or_own(state, vtbl, bytes)
 }
 
 priv fn method_watch_capture(state: WinstorageDState, ptr: u64, slots: [u64]) -> Result<MethodWatch, i32> needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     if ptr == 0u64 || !span_readable_or_own(state, ptr, 8u64) { return .Err(E_POINTER) }
     let obj_gen = WinstorageDHost.span_generation(ptr, 8u64)
-    let vtbl = port_guest_mem.GuestMemSys.rd_u64(ptr)
+    let vtbl = (win32_rt_base.rd_u64_io(ptr) ?? 0u64)
     if vtbl == 0u64 { return .Err(E_POINTER) }
     let max_slot: u64 = 0u64
     for i in 0u64..slots.len() {
@@ -552,7 +554,7 @@ priv fn method_watch_capture(state: WinstorageDState, ptr: u64, slots: [u64]) ->
     let watched: Vec<WatchedSlot> = Vec.with_capacity(slots.len())
     for i in 0u64..slots.len() {
         let s = slots[i]
-        let target = port_guest_mem.GuestMemSys.rd_u64(vtbl + s * 8u64)
+        let target = (win32_rt_base.rd_u64_io(vtbl + s * 8u64) ?? 0u64)
         if !is_callable_or_own(target) { return .Err(E_POINTER) }
         watched.push(WatchedSlot { slot: s, target, gen: callback_gen_or_own(target) })
     }
@@ -560,17 +562,18 @@ priv fn method_watch_capture(state: WinstorageDState, ptr: u64, slots: [u64]) ->
 }
 
 priv fn method_watch_target(state: WinstorageDState, w: MethodWatch, slot: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     if !span_readable_or_own(state, w.ptr, 8u64) { return .Err(E_POINTER) }
     if WinstorageDHost.span_generation(w.ptr, 8u64) != w.obj_gen { return .Err(E_POINTER) }
-    if port_guest_mem.GuestMemSys.rd_u64(w.ptr) != w.vtbl { return .Err(E_POINTER) }
+    if (win32_rt_base.rd_u64_io(w.ptr) ?? 0u64) != w.vtbl { return .Err(E_POINTER) }
     if !span_readable_or_own(state, w.vtbl, w.vtbl_bytes) { return .Err(E_POINTER) }
     if WinstorageDHost.span_generation(w.vtbl, w.vtbl_bytes) != w.vtbl_gen { return .Err(E_POINTER) }
     for i in 0u64..w.slots.len() {
         let ws = w.slots[i]
         if ws.slot == slot {
-            let cur = port_guest_mem.GuestMemSys.rd_u64(w.vtbl + slot * 8u64)
+            let cur = (win32_rt_base.rd_u64_io(w.vtbl + slot * 8u64) ?? 0u64)
             if cur != ws.target || !is_callable_or_own(cur) { return .Err(E_POINTER) }
             if callback_gen_or_own(cur) != ws.gen { return .Err(E_POINTER) }
             return .Ok(cur)
@@ -583,16 +586,16 @@ priv fn method_watch_overlaps(w: MethodWatch, start: u64, len: u64) -> bool {
     spans_overlap(w.ptr, 8u64, start, len) || spans_overlap(w.vtbl, w.vtbl_bytes, start, len)
 }
 
-priv fn input_watch_capture(addr: u64, len: u64) -> Result<InputWatch, i32> needs { WinstorageDHost } {
+priv fn input_watch_capture(addr: u64, len: u64) -> Result<InputWatch, i32> needs { WinstorageDHost, win32_rt_base.GuestIo } {
     if !readable_range(addr, len) { return .Err(E_POINTER) }
     .Ok(InputWatch { addr, len, gen: WinstorageDHost.span_generation(addr, len) })
 }
 
-priv fn input_watch_live(w: InputWatch) -> bool needs { WinstorageDHost } {
+priv fn input_watch_live(w: InputWatch) -> bool needs { WinstorageDHost, win32_rt_base.GuestIo } {
     readable_range(w.addr, w.len) && WinstorageDHost.span_generation(w.addr, w.len) == w.gen
 }
 
-priv fn output_span_capture(addr: u64, len: u64) -> Option<OutputSpan> needs { WinstorageDHost } {
+priv fn output_span_capture(addr: u64, len: u64) -> Option<OutputSpan> needs { WinstorageDHost, win32_rt_base.GuestIo } {
     if addr == 0u64 || !writable_range(addr, len) { return .None }
     if WinstorageDHost.heap_alloc_size(addr) is .Some(sz) {
         if sz < len { return .None }
@@ -600,12 +603,13 @@ priv fn output_span_capture(addr: u64, len: u64) -> Option<OutputSpan> needs { W
     .Some(OutputSpan { addr, len, gen: WinstorageDHost.span_generation(addr, len) })
 }
 
-priv fn output_span_live(s: OutputSpan) -> bool needs { WinstorageDHost } {
+priv fn output_span_live(s: OutputSpan) -> bool needs { WinstorageDHost, win32_rt_base.GuestIo } {
     writable_range(s.addr, s.len) && WinstorageDHost.span_generation(s.addr, s.len) == s.gen
 }
 
 priv fn invoke_fn(mut state: WinstorageDState, fn_va: u64, args: [u64]) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     if state.destroyed || fn_va == 0u64 { return .None }
     if is_com_vtable_va(fn_va) {
@@ -616,7 +620,8 @@ priv fn invoke_fn(mut state: WinstorageDState, fn_va: u64, args: [u64]) -> Optio
 }
 
 priv fn invoke_com_hr(mut state: WinstorageDState, obj: u64, slot: u64, extra: [u64]) -> Result<i32, i32> needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     let target = checked_com_method(state, obj, slot)?
     let full: Vec<u64> = Vec.with_capacity(extra.len() + 1u64)
@@ -629,7 +634,8 @@ priv fn invoke_com_hr(mut state: WinstorageDState, obj: u64, slot: u64, extra: [
 }
 
 priv fn invoke_com_raw(mut state: WinstorageDState, obj: u64, slot: u64, extra: [u64]) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     let target = checked_com_method(state, obj, slot)?
     let full: Vec<u64> = Vec.with_capacity(extra.len() + 1u64)
@@ -646,7 +652,7 @@ priv fn invoke_watch_hr(
     w: MethodWatch,
     slot: u64,
     extra: [u64],
-) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     let target = method_watch_target(state, w, slot)?
     let full: Vec<u64> = Vec.with_capacity(extra.len() + 1u64)
     full.push(w.ptr)
@@ -658,7 +664,8 @@ priv fn invoke_watch_hr(
 }
 
 priv fn safe_release_com(mut state: WinstorageDState, ptr: u64) needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     if ptr == 0u64 { return }
     if checked_com_method(state, ptr, 2u64) is .Ok(rel) {
@@ -668,7 +675,8 @@ priv fn safe_release_com(mut state: WinstorageDState, ptr: u64) needs {
 }
 
 priv fn safe_release_watched(mut state: WinstorageDState, w: MethodWatch) needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     if method_watch_target(state, w, 2u64) is .Ok(rel) {
         let a: [u64; 1] = [w.ptr]
@@ -677,7 +685,8 @@ priv fn safe_release_watched(mut state: WinstorageDState, w: MethodWatch) needs 
 }
 
 priv fn safe_retain_com(mut state: WinstorageDState, ptr: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     let addref = checked_com_method(state, ptr, 1u64)?
     let _ = checked_com_method(state, ptr, 2u64)?
@@ -687,14 +696,15 @@ priv fn safe_retain_com(mut state: WinstorageDState, ptr: u64) -> Result<u64, i3
 }
 
 priv fn checked_qi_raw(mut state: WinstorageDState, obj: u64, iid: Guid) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     let stage = priv_alloc_zero(mut state, 24u64)
     if stage == 0u64 { return .Err(E_OUTOFMEMORY) }
     guest_write_guid_raw(stage, iid)
     let a: [u64; 2] = [stage, stage + 16u64]
     let hr_res = invoke_com_hr(mut state, obj, 0u64, a)
-    let out = port_guest_mem.GuestMemSys.rd_u64(stage + 16u64)
+    let out = (win32_rt_base.rd_u64_io(stage + 16u64) ?? 0u64)
     priv_free(mut state, stage)
     let hr = hr_res?
     if hr < 0i32 { return .Err(hr) }
@@ -710,7 +720,8 @@ priv fn checked_qi_raw(mut state: WinstorageDState, obj: u64, iid: Guid) -> Resu
 /// code units, excluding NUL). Returns `Err(ERROR_NOACCESS)` on unreadable memory
 /// or `Err(ERROR_INSUFFICIENT_BUFFER)` if no NUL appears within `max_units`.
 priv fn checked_wide_units(addr: u64, max_units: u64) -> Result<Vec<u16>, u32> needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     if addr == 0u64 { return .Err(ERROR_NOACCESS) }
     let out: Vec<u16> = []
@@ -718,7 +729,7 @@ priv fn checked_wide_units(addr: u64, max_units: u64) -> Result<Vec<u16>, u32> n
         let .Some(off) = checked_mul64(i, 2u64) else { return .Err(ERROR_NOACCESS) }
         let .Some(p) = checked_add64(addr, off) else { return .Err(ERROR_NOACCESS) }
         if !readable_range(p, 2u64) { return .Err(ERROR_NOACCESS) }
-        let u = port_guest_mem.GuestMemSys.rd_u16(p)
+        let u = (win32_rt_base.rd_u16_io(p) ?? 0u16)
         if u == 0u16 { return .Ok(out) }
         out.push(u)
     }
@@ -750,7 +761,8 @@ priv fn units_to_str_lossy(units: [u16]) -> str {
 }
 
 priv fn read_terminated_text_lossy(addr: u64, max_units: u64) -> Result<str, u32> needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     let units = checked_wide_units(addr, max_units)?
     .Ok(units_to_str_lossy(units.view_of()))

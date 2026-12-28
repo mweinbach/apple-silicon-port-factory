@@ -8,7 +8,8 @@
 namespace win32_winstorage_e
 
 priv fn dispatch_primary(mut state: WinStorageEState, id: u32, a: Win64Args) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     match id {
         0u32 => .Some(hresult_to_rax(cmru_long_list_create_instance(mut state, a.rcx, a.rdx, a.r8)))
@@ -46,7 +47,8 @@ priv fn dispatch_primary(mut state: WinStorageEState, id: u32, a: Win64Args) -> 
 }
 
 priv fn dispatch_com_vtable(mut state: WinStorageEState, s: u64, a: Win64Args) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     if s < VT_TRANSFER_DST_BASE { .Some(dispatch_transfer_src(mut state, s - VT_TRANSFER_SRC_BASE, a)) }
     else if s < VT_MRU_LIST_BASE { .Some(dispatch_transfer_dst(mut state, s - VT_TRANSFER_DST_BASE, a)) }
@@ -70,13 +72,24 @@ priv fn dispatch_com_vtable(mut state: WinStorageEState, s: u64, a: Win64Args) -
 }
 
 /// Dispatch `va` using `state`'s configured `(dispatch_base, dispatch_stride)`
+/// or internal COM vtable tokens, with caller-provided `WinStorageEHost` and
+/// `win32_rt_base.GuestIo`.
+pub fn dispatch_va_with_host_io(mut state: WinStorageEState, va: u64, args: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo
+} {
+    let base = state.dispatch_base
+    let stride = state.dispatch_stride
+    dispatch_va_at_with_host_io(mut state, base, stride, va, args)
+}
+
+/// Dispatch `va` using `state`'s configured `(dispatch_base, dispatch_stride)`
 /// or internal COM vtable tokens, with caller-provided `WinStorageEHost`.
 pub fn dispatch_va_with_host(mut state: WinStorageEState, va: u64, args: Win64Args) -> Option<u64> needs {
     port_guest_mem.GuestMemSys, WinStorageEHost
 } {
-    let base = state.dispatch_base
-    let stride = state.dispatch_stride
-    dispatch_va_at_with_host(mut state, base, stride, va, args)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut state, va, args)
+    }
 }
 
 /// Dispatch `va` with fail-closed `WinStorageEHost.Unavailable`.
@@ -89,14 +102,15 @@ pub fn dispatch_va(mut state: WinStorageEState, va: u64, args: Win64Args) -> Opt
 }
 
 /// Dispatch a primary export token at `(base, stride)` or an internal COM vtable
-/// token (`COM_VTABLE_BASE..COM_VTABLE_END`) with caller-provided `WinStorageEHost`.
-pub fn dispatch_va_at_with_host(
+/// token (`COM_VTABLE_BASE..COM_VTABLE_END`) with caller-provided `WinStorageEHost`
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_at_with_host_io(
     mut state: WinStorageEState,
     base: u64,
     stride: u64,
     va: u64,
     args: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
     if state.destroyed { return .None }
     if export_id_from_va(base, stride, va) is .Some(id) {
         return dispatch_primary(mut state, id, args)
@@ -105,6 +119,20 @@ pub fn dispatch_va_at_with_host(
         return dispatch_com_vtable(mut state, (va - COM_VTABLE_BASE) / DISPATCH_STRIDE, args)
     }
     .None
+}
+
+/// Dispatch a primary export token at `(base, stride)` or an internal COM vtable
+/// token (`COM_VTABLE_BASE..COM_VTABLE_END`) with caller-provided `WinStorageEHost`.
+pub fn dispatch_va_at_with_host(
+    mut state: WinStorageEState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut state, base, stride, va, args)
+    }
 }
 
 /// Dispatch at `(base, stride)` with fail-closed `WinStorageEHost.Unavailable`.
@@ -120,12 +148,22 @@ pub fn dispatch_va_at(
     }
 }
 
+/// Dispatch primary export `id` (`0..21`) with caller-provided `WinStorageEHost`
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_by_id_with_host_io(mut state: WinStorageEState, id: u32, args: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo
+} {
+    if state.destroyed { return .None }
+    dispatch_primary(mut state, id, args)
+}
+
 /// Dispatch primary export `id` (`0..21`) with caller-provided `WinStorageEHost`.
 pub fn dispatch_by_id_with_host(mut state: WinStorageEState, id: u32, args: Win64Args) -> Option<u64> needs {
     port_guest_mem.GuestMemSys, WinStorageEHost
 } {
-    if state.destroyed { return .None }
-    dispatch_primary(mut state, id, args)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut state, id, args)
+    }
 }
 
 /// Dispatch primary export `id` (`0..21`) with `WinStorageEHost.Unavailable`.
@@ -141,9 +179,8 @@ pub fn dispatch_by_id(mut state: WinStorageEState, id: u32, args: Win64Args) -> 
 pub fn dispatch_by_name_with_host(mut state: WinStorageEState, name: str, args: Win64Args) -> Option<u64> needs {
     port_guest_mem.GuestMemSys, WinStorageEHost
 } {
-    if state.destroyed { return .None }
     let .Some(id) = export_id_by_name(name) else { return .None }
-    dispatch_primary(mut state, id, args)
+    dispatch_by_id_with_host(mut state, id, args)
 }
 
 /// Dispatch named primary export `name` with `WinStorageEHost.Unavailable`.

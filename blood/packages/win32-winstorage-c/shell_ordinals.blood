@@ -43,7 +43,7 @@ pub fn sh_create_file_data_object(
     apidl: u64,
     pdt_inner: u64,
     pp_data_obj: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost, win32_rt_base.GuestIo } {
     if prepare_out_ptr(state, pp_data_obj) is .Err(hr) { return hr }
     if pdt_inner != 0u64 && !readable_iface(pdt_inner, 4u64) {
         return E_INVALIDARG
@@ -57,7 +57,7 @@ priv fn eval_hdrop_attributes(
     mask: u32,
     out_attrs: u64,
     out_count: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost, win32_rt_base.GuestIo } {
     let count = WinStorageCHost.drag_query_file_count(hdrop)
     if count == 0u32 { return S_FALSE }
     if count > MAX_HDROP_ITEMS { return E_OUTOFMEMORY }
@@ -85,9 +85,9 @@ priv fn eval_hdrop_attributes(
                     return hr
                 }
             }
-            port_guest_mem.GuestMemSys.wr_u32(attr_va, 0u32)
+            let _ = win32_rt_base.wr_u32_io(attr_va, 0u32)
             let hr_attr = com_call_hr(mut state, item, 6u64, [mask.to_u64(), attr_va])
-            let attr = port_guest_mem.GuestMemSys.rd_u32(attr_va)
+            let attr = (win32_rt_base.rd_u32_io(attr_va) ?? 0u32)
             com_call_release(mut state, item)
             if hr_attr < 0i32 {
                 priv_free(mut state, attr_va)
@@ -101,11 +101,11 @@ priv fn eval_hdrop_attributes(
 
     if out_count != 0u64 {
         if !writable_guest(state, out_count, 4u64) { return E_POINTER }
-        port_guest_mem.GuestMemSys.wr_u32(out_count, count)
+        let _ = win32_rt_base.wr_u32_io(out_count, count)
     }
     if out_attrs != 0u64 {
         if !writable_guest(state, out_attrs, 4u64) { return E_POINTER }
-        port_guest_mem.GuestMemSys.wr_u32(out_attrs, common)
+        let _ = win32_rt_base.wr_u32_io(out_attrs, common)
     }
     S_OK
 }
@@ -117,7 +117,7 @@ pub fn sh_get_attributes_from_data_object(
     dw_attribute_mask: u32,
     pdw_attributes: u64,
     pc_items: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost, win32_rt_base.GuestIo } {
     if pdw_attributes != 0u64 {
         if write_u32_checked(state, pdw_attributes, 0u32) is .Err(hr) { return hr }
     }
@@ -136,7 +136,7 @@ pub fn sh_get_attributes_from_data_object(
                 return E_OUTOFMEMORY
             }
             let hr_count = com_call_hr(mut state, arr, 7u64, [sc])
-            let count = port_guest_mem.GuestMemSys.rd_u32(sc)
+            let count = (win32_rt_base.rd_u32_io(sc) ?? 0u32)
             if hr_count < 0i32 {
                 priv_free(mut state, sc)
                 com_call_release(mut state, arr)
@@ -150,17 +150,17 @@ pub fn sh_get_attributes_from_data_object(
                     com_call_release(mut state, arr)
                     return hr_attr
                 }
-                attrs = port_guest_mem.GuestMemSys.rd_u32(sc + 4u64) & dw_attribute_mask
+                attrs = (win32_rt_base.rd_u32_io(sc + 4u64) ?? 0u32) & dw_attribute_mask
             }
             priv_free(mut state, sc)
             com_call_release(mut state, arr)
             if pc_items != 0u64 {
                 if !writable_guest(state, pc_items, 4u64) { return E_POINTER }
-                port_guest_mem.GuestMemSys.wr_u32(pc_items, count)
+                let _ = win32_rt_base.wr_u32_io(pc_items, count)
             }
             if pdw_attributes != 0u64 {
                 if !writable_guest(state, pdw_attributes, 4u64) { return E_POINTER }
-                port_guest_mem.GuestMemSys.wr_u32(pdw_attributes, attrs)
+                let _ = win32_rt_base.wr_u32_io(pdw_attributes, attrs)
             }
             return S_OK
         }
@@ -169,18 +169,18 @@ pub fn sh_get_attributes_from_data_object(
     // Fallback path: CF_HDROP.
     let buf = priv_alloc_zero(mut state, 56u64)
     if buf == 0u64 { return E_OUTOFMEMORY }
-    port_guest_mem.GuestMemSys.wr_u64(buf, CF_HDROP.to_u64())
-    port_guest_mem.GuestMemSys.wr_u64(buf + 8u64, 0u64)
-    port_guest_mem.GuestMemSys.wr_u64(buf + 16u64, 0xFFFF_FFFF_0000_0001u64)
-    port_guest_mem.GuestMemSys.wr_u64(buf + 24u64, TYMED_HGLOBAL.to_u64())
+    let _ = win32_rt_base.wr_u64_io(buf, CF_HDROP.to_u64())
+    let _ = win32_rt_base.wr_u64_io(buf + 8u64, 0u64)
+    let _ = win32_rt_base.wr_u64_io(buf + 16u64, 0xFFFF_FFFF_0000_0001u64)
+    let _ = win32_rt_base.wr_u64_io(buf + 24u64, TYMED_HGLOBAL.to_u64())
     let med = buf + 32u64
     let hr_drop = com_call_hr(mut state, pdo, 3u64, [buf, med])
     if hr_drop < 0i32 {
         priv_free(mut state, buf)
         return S_FALSE
     }
-    let tymed = low_u32(port_guest_mem.GuestMemSys.rd_u64(med))
-    let hdrop = port_guest_mem.GuestMemSys.rd_u64(med + 8u64)
+    let tymed = low_u32((win32_rt_base.rd_u64_io(med) ?? 0u64))
+    let hdrop = (win32_rt_base.rd_u64_io(med + 8u64) ?? 0u64)
     let res = if tymed == TYMED_HGLOBAL && hdrop != 0u64 {
         eval_hdrop_attributes(mut state, hdrop, dw_attribute_mask, pdw_attributes, pc_items)
     } else {

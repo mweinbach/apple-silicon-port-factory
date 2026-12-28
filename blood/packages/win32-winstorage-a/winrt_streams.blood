@@ -58,7 +58,7 @@ pub fn create_buffer(
     mut st: WinstorageAState,
     capacity: u32,
     initial: [u8],
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if capacity > 0x7FFF_FFFFu32 { return .Err(E_INVALIDARG) }
     let cap = max64(capacity.to_u64(), initial.len())
     if cap > 0x7FFF_FFFFu64 { return .Err(E_INVALIDARG) }
@@ -88,7 +88,7 @@ pub fn create_buffer(
     .Ok(base)
 }
 
-priv fn buf_qi(mut st: WinstorageAState, this_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+priv fn buf_qi(mut st: WinstorageAState, this_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 || !writable(ppv_va, 8u64) { return E_POINTER }
     write_null_out(ppv_va)
     let .Some(e) = lookup_com(st, this_va, KIND_BUFFER) else { return E_INVALIDARG }
@@ -113,7 +113,7 @@ priv fn buf_add_ref(mut st: WinstorageAState, id: u32) -> u32 {
     r
 }
 
-priv fn buf_release(mut st: WinstorageAState, e: ComEntry) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn buf_release(mut st: WinstorageAState, e: ComEntry) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(b) = st.buffers.remove(e.id) else { return 0u32 }
     if b.refs <= 1u32 {
         scratch_free(mut st, b.data_va)
@@ -127,7 +127,7 @@ priv fn buf_release(mut st: WinstorageAState, e: ComEntry) -> u32 needs { port_g
     }
 }
 
-priv fn write_rcn(rc: str, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+priv fn write_rcn(rc: str, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !writable(out_va, 8u64) { return E_POINTER }
     match hstring_from_str(rc) {
         .Ok(h) => {
@@ -138,13 +138,13 @@ priv fn write_rcn(rc: str, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSy
     }
 }
 
-priv fn write_trust_level(out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+priv fn write_trust_level(out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !writable(out_va, 4u64) { return E_POINTER }
     let _ = guest_wr_u32(out_va, 0u32)
     S_OK
 }
 
-pub fn dispatch_buffer_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+pub fn dispatch_buffer_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_BUFFER) else { return i32_to_rax(E_INVALIDARG) }
     match slot {
         0u32 => i32_to_rax(buf_qi(mut st, a.rcx, a.rdx, a.r8))
@@ -180,7 +180,7 @@ pub fn dispatch_buffer_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -
     }
 }
 
-pub fn dispatch_buffer_access_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+pub fn dispatch_buffer_access_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_BUFFER) else { return i32_to_rax(E_INVALIDARG) }
     match slot {
         0u32 => i32_to_rax(buf_qi(mut st, a.rcx, a.rdx, a.r8))
@@ -216,7 +216,7 @@ priv fn alloc_simple_factory(
     .Some(base)
 }
 
-priv fn bf_qi(mut st: WinstorageAState, e: ComEntry, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+priv fn bf_qi(mut st: WinstorageAState, e: ComEntry, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 || !writable(ppv_va, 8u64) { return E_POINTER }
     write_null_out(ppv_va)
     let .Some(iid) = read_guest_guid(riid_va) else { return E_POINTER }
@@ -232,7 +232,7 @@ priv fn bf_qi(mut st: WinstorageAState, e: ComEntry, riid_va: u64, ppv_va: u64) 
     S_OK
 }
 
-pub fn dispatch_buffer_factory_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+pub fn dispatch_buffer_factory_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_BUFFER_FACTORY) else { return i32_to_rax(E_INVALIDARG) }
     match slot {
         0u32 => i32_to_rax(bf_qi(mut st, e, a.rdx, a.r8))
@@ -249,7 +249,7 @@ pub fn dispatch_buffer_factory_slot(mut st: WinstorageAState, slot: u32, a: Win6
     }
 }
 
-pub fn dispatch_buffer_ifactory_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+pub fn dispatch_buffer_ifactory_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     if slot <= 5u32 { return dispatch_buffer_factory_slot(mut st, slot, a) }
     if lookup_com(st, a.rcx, KIND_BUFFER_FACTORY).is_none() { return i32_to_rax(E_INVALIDARG) }
     if slot == 6u32 {
@@ -305,7 +305,7 @@ priv fn ao_add_ref(mut st: WinstorageAState, id: u32) -> u32 {
     r
 }
 
-priv fn ao_release(mut st: WinstorageAState, e: ComEntry) -> u32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+priv fn ao_release(mut st: WinstorageAState, e: ComEntry) -> u32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     let .Some(o) = st.async_ops.remove(e.id) else { return 0u32 }
     if o.refs <= 1u32 {
         let res_ptr = match o.result {
@@ -327,7 +327,7 @@ priv fn ao_release(mut st: WinstorageAState, e: ComEntry) -> u32 needs { port_gu
     }
 }
 
-priv fn ao_qi(mut st: WinstorageAState, e: ComEntry, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+priv fn ao_qi(mut st: WinstorageAState, e: ComEntry, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 || !writable(ppv_va, 8u64) { return E_POINTER }
     write_null_out(ppv_va)
     let .Some(iid) = read_guest_guid(riid_va) else { return E_POINTER }
@@ -346,7 +346,7 @@ priv fn ao_qi(mut st: WinstorageAState, e: ComEntry, riid_va: u64, ppv_va: u64) 
     S_OK
 }
 
-priv fn ao_put_handler(mut st: WinstorageAState, e: ComEntry, handler: u64, is_completed: bool) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+priv fn ao_put_handler(mut st: WinstorageAState, e: ComEntry, handler: u64, is_completed: bool) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     if handler != 0u64 {
         com_add_ref(mut st, handler)
         if is_completed {
@@ -373,7 +373,7 @@ priv fn ao_put_handler(mut st: WinstorageAState, e: ComEntry, handler: u64, is_c
     S_OK
 }
 
-priv fn ao_get_handler(mut st: WinstorageAState, id: u32, out_va: u64, is_completed: bool) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+priv fn ao_get_handler(mut st: WinstorageAState, id: u32, out_va: u64, is_completed: bool) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !writable(out_va, 8u64) { return E_POINTER }
     write_null_out(out_va)
     let h = match st.async_ops.get_view(id) {
@@ -387,7 +387,7 @@ priv fn ao_get_handler(mut st: WinstorageAState, id: u32, out_va: u64, is_comple
     S_OK
 }
 
-priv fn ao_get_results(mut st: WinstorageAState, id: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+priv fn ao_get_results(mut st: WinstorageAState, id: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     let (closed, hr, res) = match st.async_ops.get_view(id) {
         .Some(o) => (o.closed, o.hr, o.result)
@@ -407,7 +407,7 @@ priv fn ao_get_results(mut st: WinstorageAState, id: u32, out_va: u64) -> i32 ne
     S_OK
 }
 
-priv fn ao_common_slot(mut st: WinstorageAState, e: ComEntry, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+priv fn ao_common_slot(mut st: WinstorageAState, e: ComEntry, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     match slot {
         0u32 => i32_to_rax(ao_qi(mut st, e, a.rdx, a.r8))
         1u32 => ao_add_ref(mut st, e.id).to_u64()
@@ -426,7 +426,7 @@ priv fn ao_common_slot(mut st: WinstorageAState, e: ComEntry, slot: u32, a: Win6
     }
 }
 
-pub fn dispatch_async_op_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+pub fn dispatch_async_op_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_ASYNC_OP) else { return i32_to_rax(E_INVALIDARG) }
     if slot <= 5u32 { return ao_common_slot(mut st, e, slot, a) }
     match slot {
@@ -437,7 +437,7 @@ pub fn dispatch_async_op_slot(mut st: WinstorageAState, slot: u32, a: Win64Args)
     }
 }
 
-pub fn dispatch_async_op_prog_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+pub fn dispatch_async_op_prog_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_ASYNC_OP) else { return i32_to_rax(E_INVALIDARG) }
     if slot <= 5u32 { return ao_common_slot(mut st, e, slot, a) }
     match slot {
@@ -450,7 +450,7 @@ pub fn dispatch_async_op_prog_slot(mut st: WinstorageAState, slot: u32, a: Win64
     }
 }
 
-pub fn dispatch_async_info_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+pub fn dispatch_async_info_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_ASYNC_OP) else { return i32_to_rax(E_INVALIDARG) }
     if slot <= 5u32 { return ao_common_slot(mut st, e, slot, a) }
     match slot {
@@ -508,7 +508,7 @@ priv fn ms_add_ref(mut st: WinstorageAState, id: u32) -> u32 {
     r
 }
 
-priv fn ms_release(mut st: WinstorageAState, e: ComEntry) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn ms_release(mut st: WinstorageAState, e: ComEntry) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(m) = st.mem_streams.remove(e.id) else { return 0u32 }
     if m.refs <= 1u32 {
         free_com_header(mut st, e.base, e.num_views)
@@ -521,7 +521,7 @@ priv fn ms_release(mut st: WinstorageAState, e: ComEntry) -> u32 needs { port_gu
     }
 }
 
-priv fn ms_qi(mut st: WinstorageAState, e: ComEntry, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+priv fn ms_qi(mut st: WinstorageAState, e: ComEntry, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 || !writable(ppv_va, 8u64) { return E_POINTER }
     write_null_out(ppv_va)
     let .Some(iid) = read_guest_guid(riid_va) else { return E_POINTER }
@@ -541,7 +541,7 @@ priv fn ms_qi(mut st: WinstorageAState, e: ComEntry, riid_va: u64, ppv_va: u64) 
     S_OK
 }
 
-priv fn ms_common_slot(mut st: WinstorageAState, e: ComEntry, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+priv fn ms_common_slot(mut st: WinstorageAState, e: ComEntry, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     match slot {
         0u32 => i32_to_rax(ms_qi(mut st, e, a.rdx, a.r8))
         1u32 => ms_add_ref(mut st, e.id).to_u64()
@@ -553,7 +553,7 @@ priv fn ms_common_slot(mut st: WinstorageAState, e: ComEntry, slot: u32, a: Win6
     }
 }
 
-pub fn dispatch_mem_ras_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+pub fn dispatch_mem_ras_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_MEM_STREAM) else { return i32_to_rax(E_INVALIDARG) }
     if slot <= 5u32 { return ms_common_slot(mut st, e, slot, a) }
     match slot {
@@ -640,7 +640,7 @@ pub fn dispatch_mem_ras_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) 
     }
 }
 
-priv fn ms_read_buffer_ptr(mut st: WinstorageAState, buffer_va: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+priv fn ms_read_buffer_ptr(mut st: WinstorageAState, buffer_va: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     let bba = com_qi(mut st, buffer_va, IID_IBUFFER_BYTE_ACCESS)?
     let .Some(sc) = scratch_alloc(mut st, 8u64) else {
         com_release(mut st, bba)
@@ -653,7 +653,7 @@ priv fn ms_read_buffer_ptr(mut st: WinstorageAState, buffer_va: u64) -> Result<u
     if hr < 0i32 { .Err(hr) } else { .Ok(ptr) }
 }
 
-priv fn ms_read_buffer_u32(mut st: WinstorageAState, buffer_va: u64, slot: u32) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+priv fn ms_read_buffer_u32(mut st: WinstorageAState, buffer_va: u64, slot: u32) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     let .Some(sc) = scratch_alloc(mut st, 8u64) else { return .Err(E_OUTOFMEMORY) }
     let hr = com_call_hr(mut st, buffer_va, slot, [sc])
     let val = guest_rd_u32(sc) ?? 0u32
@@ -661,7 +661,7 @@ priv fn ms_read_buffer_u32(mut st: WinstorageAState, buffer_va: u64, slot: u32) 
     if hr < 0i32 { .Err(hr) } else { .Ok(val) }
 }
 
-pub fn dispatch_mem_in_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+pub fn dispatch_mem_in_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_MEM_STREAM) else { return i32_to_rax(E_INVALIDARG) }
     if slot <= 5u32 { return ms_common_slot(mut st, e, slot, a) }
     if slot != 6u32 { return i32_to_rax(E_NOTIMPL) }
@@ -703,7 +703,7 @@ pub fn dispatch_mem_in_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -
     i32_to_rax(S_OK)
 }
 
-pub fn dispatch_mem_out_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+pub fn dispatch_mem_out_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_MEM_STREAM) else { return i32_to_rax(E_INVALIDARG) }
     if slot <= 5u32 { return ms_common_slot(mut st, e, slot, a) }
     if slot == 6u32 {
@@ -774,7 +774,7 @@ pub fn dispatch_mem_out_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) 
     i32_to_rax(E_NOTIMPL)
 }
 
-pub fn dispatch_mem_close_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+pub fn dispatch_mem_close_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_MEM_STREAM) else { return i32_to_rax(E_INVALIDARG) }
     if slot <= 5u32 { return ms_common_slot(mut st, e, slot, a) }
     if slot == 6u32 {
@@ -787,7 +787,7 @@ pub fn dispatch_mem_close_slot(mut st: WinstorageAState, slot: u32, a: Win64Args
     i32_to_rax(E_NOTIMPL)
 }
 
-pub fn dispatch_mem_factory_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+pub fn dispatch_mem_factory_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_MEM_FACTORY) else { return i32_to_rax(E_INVALIDARG) }
     match slot {
         0u32 => {
@@ -816,7 +816,7 @@ pub fn dispatch_mem_factory_slot(mut st: WinstorageAState, slot: u32, a: Win64Ar
     }
 }
 
-priv fn rrf_qi(mut st: WinstorageAState, e: ComEntry, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+priv fn rrf_qi(mut st: WinstorageAState, e: ComEntry, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 || !writable(ppv_va, 8u64) { return E_POINTER }
     write_null_out(ppv_va)
     let .Some(iid) = read_guest_guid(riid_va) else { return E_POINTER }
@@ -832,7 +832,7 @@ priv fn rrf_qi(mut st: WinstorageAState, e: ComEntry, riid_va: u64, ppv_va: u64)
     S_OK
 }
 
-pub fn dispatch_rasref_factory_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+pub fn dispatch_rasref_factory_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_RASREF_FACTORY) else { return i32_to_rax(E_INVALIDARG) }
     match slot {
         0u32 => i32_to_rax(rrf_qi(mut st, e, a.rdx, a.r8))
@@ -849,7 +849,7 @@ pub fn dispatch_rasref_factory_slot(mut st: WinstorageAState, slot: u32, a: Win6
     }
 }
 
-pub fn dispatch_rasref_statics_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+pub fn dispatch_rasref_statics_slot(mut st: WinstorageAState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     if slot <= 5u32 { return dispatch_rasref_factory_slot(mut st, slot, a) }
     if lookup_com(st, a.rcx, KIND_RASREF_FACTORY).is_none() { return i32_to_rax(E_INVALIDARG) }
     if slot == 6u32 || slot == 7u32 || slot == 8u32 {
@@ -868,7 +868,7 @@ pub fn try_get_activation_factory(
     class_name: str,
     iid: port_bytes.Guid,
     out_va: u64,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     let .Some(iid_sc) = scratch_guid(mut st, iid) else { return .Some(E_OUTOFMEMORY) }
     let hr_opt: Option<i32> = if class_name == RC_KNOWN_FOLDERS {
         match alloc_simple_factory(mut st, KIND_KF_FACTORY, [VT_KF_FACTORY, VT_KF_STATICS]) {
@@ -921,7 +921,7 @@ pub fn dll_get_activation_factory(
     mut st: WinstorageAState,
     activatable_class_id: u64,
     factory_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     if factory_va == 0u64 || !writable(factory_va, 8u64) { return E_POINTER }
     write_null_out(factory_va)
     let name = hstring_to_str_lossy(activatable_class_id)
@@ -933,7 +933,7 @@ pub fn dll_get_class_object(
     clsid_va: u64,
     iid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, win32_rt_base.GuestIo } {
     if WinstorageAHost.mru_get_class_object(clsid_va, iid_va, ppv_va) is .Some(hr) {
         return hr
     }

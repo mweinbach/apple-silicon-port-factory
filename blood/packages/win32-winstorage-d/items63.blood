@@ -52,7 +52,8 @@ priv fn parse_local_storage_path(raw: str) -> Result<str, i32> needs { Winstorag
 }
 
 priv fn check_optional_empty_wstr(ptr: u64) -> Result<(), i32> needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     if ptr == 0u64 { return .Ok(()) }
     if !readable_range(ptr, 2u64) { return .Err(E_INVALIDARG) }
@@ -76,7 +77,7 @@ priv fn create_storage_item_from_shell_item_core(
     creation_flags: u32,
     iid: Guid,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     if (creation_flags & (std.u32.MAX ^ SCF_SUPPORTED_LOCAL_MASK)) != 0u32 {
         return E_NOTIMPL
     }
@@ -100,7 +101,7 @@ priv fn create_storage_item_from_shell_item_core(
     }
     let a_name: [u64; 2] = [SIGDN_FILESYSPATH, stage]
     let hr_name_res = invoke_com_hr(mut state, sh_item, 5u64, a_name)
-    let raw_name = port_guest_mem.GuestMemSys.rd_u64(stage)
+    let raw_name = (win32_rt_base.rd_u64_io(stage) ?? 0u64)
     let hr_name = match hr_name_res {
         .Ok(v) => v
         .Err(e) => {
@@ -129,13 +130,13 @@ priv fn create_storage_item_from_shell_item_core(
     }
     task_free(mut state, raw_name)
 
-    port_guest_mem.GuestMemSys.wr_u32(stage + 8u64, 0u32)
+    let _ = win32_rt_base.wr_u32_io(stage + 8u64, 0u32)
     let a_attr: [u64; 2] = [(SFGAO_FOLDER | SFGAO_STREAM).to_u64(), stage + 8u64]
     let hr_attr = match invoke_com_hr(mut state, sh_item, 6u64, a_attr) {
         .Ok(v) => v
         .Err(_) => E_FAIL
     }
-    let sfgao = port_guest_mem.GuestMemSys.rd_u32(stage + 8u64)
+    let sfgao = (win32_rt_base.rd_u32_io(stage + 8u64) ?? 0u32)
     priv_free(mut state, stage)
     safe_release_com(mut state, sh_item)
 
@@ -184,12 +185,13 @@ priv fn create_storage_item_from_shell_item_core(
         safe_release_com(mut state, out_obj)
         return E_POINTER
     }
-    port_guest_mem.GuestMemSys.wr_u64(ppv, out_obj)
+    let _ = win32_rt_base.wr_u64_io(ppv, out_obj)
     S_OK
 }
 
 priv fn is_in_process_object(mut state: WinstorageDState, obj: u64) -> bool needs {
-    port_guest_mem.GuestMemSys, WinstorageDHost
+    port_guest_mem.GuestMemSys, WinstorageDHost,
+    win32_rt_base.GuestIo
 } {
     let rpc_opts: u64 = 0u64
     let hr: i32 = match checked_qi_raw(mut state, obj, IID_IRPC_OPTIONS) {
@@ -210,7 +212,7 @@ priv fn is_in_process_object(mut state: WinstorageDState, obj: u64) -> bool need
                         .Ok(v) => v
                         .Err(e) => e
                     }
-                    rpc_opts = port_guest_mem.GuestMemSys.rd_u64(stage + 16u64)
+                    rpc_opts = (win32_rt_base.rd_u64_io(stage + 16u64) ?? 0u64)
                     priv_free(mut state, stage)
                 }
             }
@@ -231,13 +233,13 @@ priv fn is_in_process_object(mut state: WinstorageDState, obj: u64) -> bool need
         safe_release_com(mut state, rpc_opts)
         return false
     }
-    port_guest_mem.GuestMemSys.wr_u64(loc_va, std.u64.MAX)
+    let _ = win32_rt_base.wr_u64_io(loc_va, std.u64.MAX)
     let aq: [u64; 3] = [obj, COMBND_SERVER_LOCALITY, loc_va]
     let hr_q = match invoke_com_hr(mut state, rpc_opts, 4u64, aq) {
         .Ok(v) => v
         .Err(_) => E_FAIL
     }
-    let locality = port_guest_mem.GuestMemSys.rd_u64(loc_va)
+    let locality = (win32_rt_base.rd_u64_io(loc_va) ?? 0u64)
     priv_free(mut state, loc_va)
     safe_release_com(mut state, rpc_opts)
     hr_q >= 0i32 && locality == 0u64
@@ -252,7 +254,7 @@ priv fn create_storage_item_with_opts(
     stream_va: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     if prepare_out_ptr(ppv) is .Err(hr) { return hr }
     let iid = match read_guest_guid(riid) {
         .Ok(g) => g
@@ -270,7 +272,7 @@ priv fn create_storage_item_from_shell_item(
     options: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     if prepare_out_ptr(ppv) is .Err(hr) { return hr }
     let iid = match read_guest_guid(riid) {
         .Ok(g) => g
@@ -279,10 +281,10 @@ priv fn create_storage_item_from_shell_item(
     if options == 0u64 || !readable_range(options, STORAGE_ITEM_OPTS_SIZE) {
         return E_POINTER
     }
-    let flags = port_guest_mem.GuestMemSys.rd_u32(options)
-    let pfn = port_guest_mem.GuestMemSys.rd_u64(options + 8u64)
-    let proc_h = port_guest_mem.GuestMemSys.rd_u64(options + 16u64)
-    let stream = port_guest_mem.GuestMemSys.rd_u64(options + 24u64)
+    let flags = (win32_rt_base.rd_u32_io(options) ?? 0u32)
+    let pfn = (win32_rt_base.rd_u64_io(options + 8u64) ?? 0u64)
+    let proc_h = (win32_rt_base.rd_u64_io(options + 16u64) ?? 0u64)
+    let stream = (win32_rt_base.rd_u64_io(options + 24u64) ?? 0u64)
     if check_optional_empty_wstr(pfn) is .Err(hr) { return hr }
     if check_local_process_handle(proc_h) is .Err(hr) { return hr }
     if check_optional_empty_wstr(stream) is .Err(hr) { return hr }
@@ -295,7 +297,7 @@ priv fn create_storage_item_from_shell_item_full_trust(
     creation_flags: u32,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     create_storage_item_with_opts(mut state, psi, creation_flags, 0u64, 0u64, 0u64, riid, ppv)
 }
 
@@ -306,7 +308,7 @@ priv fn create_storage_item_from_shell_item_for_pkg(
     pfn_va: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     create_storage_item_with_opts(mut state, psi, creation_flags, pfn_va, 0u64, 0u64, riid, ppv)
 }
 
@@ -318,7 +320,7 @@ priv fn create_storage_item_from_shell_item_for_pkg_proc(
     proc_handle: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     create_storage_item_with_opts(mut state, psi, creation_flags, pfn_va, proc_handle, 0u64, riid, ppv)
 }
 
@@ -328,7 +330,7 @@ priv fn create_storage_item_from_shell_item_implicit(
     extra_creation_flags: u32,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     if prepare_out_ptr(ppv) is .Err(hr) { return hr }
     let iid = match read_guest_guid(riid) {
         .Ok(g) => g
@@ -352,7 +354,7 @@ priv fn create_storage_item_from_shell_item_implicit(
     guest_write_guid_raw(stage, IID_IPROPERTY_STORE)
     let aps: [u64; 3] = [GPS_HANDLERPROPERTIESONLY, stage, stage + 16u64]
     let hr_ps_res = invoke_com_hr(mut state, item2, 8u64, aps)
-    let prop_store = port_guest_mem.GuestMemSys.rd_u64(stage + 16u64)
+    let prop_store = (win32_rt_base.rd_u64_io(stage + 16u64) ?? 0u64)
     safe_release_com(mut state, item2)
     let hr_ps = match hr_ps_res {
         .Ok(v) => v
@@ -374,15 +376,15 @@ priv fn create_storage_item_from_shell_item_implicit(
     // Read PKEY_STORAGE_ITEM_CREATION_FLAGS (VT_UI4)
     let _ = guest_zero(stage, 48u64)
     guest_write_guid_raw(stage, FMTID_STORAGE_ITEM_CREATION_FLAGS)
-    port_guest_mem.GuestMemSys.wr_u32(stage + 16u64, 100u32)
+    let _ = win32_rt_base.wr_u32_io(stage + 16u64, 100u32)
     let pv_va = stage + 24u64
     let af: [u64; 2] = [stage, pv_va]
     let hr_flags = match invoke_com_hr(mut state, prop_store, 5u64, af) {
         .Ok(v) => v
         .Err(e) => e
     }
-    let vt_flags = port_guest_mem.GuestMemSys.rd_u16(pv_va)
-    let implicit_flags = port_guest_mem.GuestMemSys.rd_u32(pv_va + 8u64)
+    let vt_flags = (win32_rt_base.rd_u16_io(pv_va) ?? 0u16)
+    let implicit_flags = (win32_rt_base.rd_u32_io(pv_va + 8u64) ?? 0u32)
     prop_variant_clear(mut state, pv_va)
     if hr_flags < 0i32 {
         priv_free(mut state, stage)
@@ -403,7 +405,7 @@ priv fn create_storage_item_from_shell_item_implicit(
     // Read optional PKEY_APPUSERMODEL_PACKAGE_FAMILY_NAME (VT_LPWSTR)
     let _ = guest_zero(stage, 48u64)
     guest_write_guid_raw(stage, FMTID_APPUSERMODEL_PFN)
-    port_guest_mem.GuestMemSys.wr_u32(stage + 16u64, 17u32)
+    let _ = win32_rt_base.wr_u32_io(stage + 16u64, 17u32)
     let hr_pfn = match invoke_com_hr(mut state, prop_store, 5u64, af) {
         .Ok(v) => v
         .Err(e) => e
@@ -411,9 +413,9 @@ priv fn create_storage_item_from_shell_item_implicit(
     let pfn_hr: i32 = if hr_pfn < 0i32 && hr_pfn != HRESULT_NOT_FOUND {
         hr_pfn
     } else if hr_pfn >= 0i32 {
-        let vt_pfn = port_guest_mem.GuestMemSys.rd_u16(pv_va)
+        let vt_pfn = (win32_rt_base.rd_u16_io(pv_va) ?? 0u16)
         if vt_pfn == VT_LPWSTR {
-            let pfn_ptr = port_guest_mem.GuestMemSys.rd_u64(pv_va + 8u64)
+            let pfn_ptr = (win32_rt_base.rd_u64_io(pv_va + 8u64) ?? 0u64)
             match check_optional_empty_wstr(pfn_ptr) {
                 .Ok(()) => S_OK
                 .Err(e) => e
@@ -460,7 +462,7 @@ priv fn create_storage_item_from_path_for_pkg(
     pfn_va: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     if prepare_out_ptr(ppv) is .Err(hr) { return hr }
     let iid = match read_guest_guid(riid) {
         .Ok(g) => g
@@ -484,7 +486,7 @@ priv fn create_storage_item_from_path_for_pkg(
         safe_release_com(mut state, out_obj)
         return E_POINTER
     }
-    port_guest_mem.GuestMemSys.wr_u64(ppv, out_obj)
+    let _ = win32_rt_base.wr_u64_io(ppv, out_obj)
     S_OK
 }
 
@@ -493,7 +495,7 @@ priv fn storage_cstorage_item_get_validated_storage_item(
     storage_item: u64,
     caller_pfn: u64,
     validated_item: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     if prepare_out_ptr(validated_item) is .Err(hr) { return hr }
     if storage_item == 0u64 || !readable_iface_slots(state, storage_item, 3u64) {
         return E_POINTER
@@ -508,7 +510,7 @@ priv fn storage_cstorage_item_get_validated_storage_item(
             if readable_iface_slots(state, local, 3u64) { safe_release_com(mut state, local) }
             return E_POINTER
         }
-        port_guest_mem.GuestMemSys.wr_u64(validated_item, local)
+        let _ = win32_rt_base.wr_u64_io(validated_item, local)
         return S_OK
     }
     if caller_pfn != 0u64 {
@@ -533,7 +535,7 @@ priv fn cstorage_item_get_validated_storage_item_object(
     caller_pfn: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost, win32_rt_base.GuestIo } {
     if prepare_out_ptr(ppv) is .Err(hr) { return hr }
     let iid = match read_guest_guid(riid) {
         .Ok(g) => g
@@ -542,7 +544,7 @@ priv fn cstorage_item_get_validated_storage_item_object(
     let stage = priv_alloc_zero(mut state, 8u64)
     if stage == 0u64 { return E_OUTOFMEMORY }
     let hr = storage_cstorage_item_get_validated_storage_item(mut state, storage_item, caller_pfn, stage)
-    let validated = port_guest_mem.GuestMemSys.rd_u64(stage)
+    let validated = (win32_rt_base.rd_u64_io(stage) ?? 0u64)
     priv_free(mut state, stage)
     if hr < 0i32 || validated == 0u64 {
         return if hr < 0i32 { hr } else { E_FAIL }
@@ -559,6 +561,6 @@ priv fn cstorage_item_get_validated_storage_item_object(
         if readable_iface_slots(state, out, 3u64) { safe_release_com(mut state, out) }
         return E_POINTER
     }
-    port_guest_mem.GuestMemSys.wr_u64(ppv, out)
+    let _ = win32_rt_base.wr_u64_io(ppv, out)
     S_OK
 }

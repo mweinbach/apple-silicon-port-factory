@@ -81,7 +81,8 @@ priv fn mru_save_slots(mut state: WinStorageEState, idx: u64) needs { WinStorage
 }
 
 priv fn mru_finalize_retired(mut state: WinStorageEState, idx: u64) needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     if !state.mrus[idx].alive || !state.mrus[idx].retired || state.mrus[idx].pins != 0u32 {
         return
@@ -102,7 +103,8 @@ priv fn mru_finalize_retired(mut state: WinStorageEState, idx: u64) needs {
 }
 
 priv fn mru_pin(mut state: WinStorageEState, this: u64) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     if this == 0u64 || !state.vtables.initialized { return .None }
     let .Some(idx) = state.mru_by_va.lookup(this) else { return .None }
@@ -115,7 +117,8 @@ priv fn mru_pin(mut state: WinStorageEState, this: u64) -> Option<u64> needs {
 }
 
 priv fn mru_unpin(mut state: WinStorageEState, idx: u64) needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     state.mrus[idx].pins = sat_sub32(state.mrus[idx].pins, 1u32)
     if state.mrus[idx].retired && state.mrus[idx].pins == 0u32 {
@@ -124,7 +127,8 @@ priv fn mru_unpin(mut state: WinStorageEState, idx: u64) needs {
 }
 
 priv fn mru_read_guest_bytes(ptr: u64, cb: u32) -> Result<Vec<u8>, i32> needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     let len = cb.to_u64()
     if len == 0u64 { return .Ok([]) }
@@ -397,7 +401,7 @@ priv fn mru_compare_entries(
     flags: u32,
     search: [u8],
     stored: [u8],
-) -> Result<bool, i32> needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+) -> Result<bool, i32> needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
     if cmp_obj != 0u64 {
         let compare_items = match validate_com_method(cmp_obj, 3u64) {
             .Ok(t) => t
@@ -483,7 +487,7 @@ priv fn mru_find_data_inner(
     mut state: WinStorageEState,
     idx: u64,
     search: [u8],
-) -> Result<Option<u64>, i32> needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+) -> Result<Option<u64>, i32> needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
     if !state.mrus[idx].initialized { return .Err(E_FAIL) }
     let revision = state.mrus[idx].revision
     let olen = state.mrus[idx].order.len()
@@ -551,7 +555,7 @@ priv fn mru_init_data_common(
     psz_subkey: u64,
     pfn_compare: u64,
     p_compare: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
     if u_max.cast_signed() < 0i32 { return INTSAFE_E_ARITHMETIC_OVERFLOW }
     if u_max > MAX_MRU_SLOTS { return E_OUTOFMEMORY }
     if pfn_compare != 0u64 {
@@ -622,7 +626,8 @@ priv fn mru_init_data_common(
 }
 
 priv fn mru_add_ref(mut state: WinStorageEState, this: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     if !state.vtables.initialized { return 0u32 }
     let .Some(idx) = state.mru_by_va.lookup(this) else { return 0u32 }
@@ -635,7 +640,8 @@ priv fn mru_add_ref(mut state: WinStorageEState, this: u64) -> u32 needs {
 }
 
 priv fn mru_release(mut state: WinStorageEState, this: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(idx) = state.mru_by_va.lookup(this) else { return 0u32 }
     if !state.mrus[idx].alive || state.mrus[idx].retired || state.mrus[idx].refs == 0u32 {
@@ -655,20 +661,22 @@ priv fn mru_release(mut state: WinStorageEState, this: u64) -> u32 needs {
 }
 
 priv fn mru_qi_iid(mut state: WinStorageEState, this: u64, iid: port_bytes.Guid, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     if prepare_out_ptr(state, ppv) is .Err(hr) { return hr }
     if this == 0u64 { return E_POINTER }
     if iid == IID_IUNKNOWN || iid == IID_IMRU_DATA_LIST || iid == IID_IMRU_DATA_LIST2 {
         if mru_add_ref(mut state, this) == 0u32 { return E_POINTER }
-        port_guest_mem.GuestMemSys.wr_u64(ppv, this)
+        let _ = win32_rt_base.wr_u64_io(ppv, this)
         return S_OK
     }
     E_NOINTERFACE
 }
 
 priv fn dispatch_mru_list(mut state: WinStorageEState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => {
@@ -723,7 +731,7 @@ priv fn dispatch_mru_list(mut state: WinStorageEState, slot: u64, a: Win64Args) 
                 }
             }
             state.mrus[idx].revision = wrap_add64(state.mrus[idx].revision, 1u64)
-            if pdw_slot != 0u64 { port_guest_mem.GuestMemSys.wr_u32(pdw_slot, slot_id) }
+            if pdw_slot != 0u64 { let _ = win32_rt_base.wr_u32_io(pdw_slot, slot_id) }
             mru_unpin(mut state, idx)
             hresult_to_rax(S_OK)
         }
@@ -758,7 +766,7 @@ priv fn dispatch_mru_list(mut state: WinStorageEState, slot: u64, a: Win64Args) 
             }
             state.mrus[idx].revision = wrap_add64(state.mrus[idx].revision, 1u64)
             state.mrus[idx].dirty = true
-            if pdw_slot != 0u64 { port_guest_mem.GuestMemSys.wr_u32(pdw_slot, slot_id) }
+            if pdw_slot != 0u64 { let _ = win32_rt_base.wr_u32_io(pdw_slot, slot_id) }
             mru_unpin(mut state, idx)
             hresult_to_rax(S_OK)
         }
@@ -783,7 +791,7 @@ priv fn dispatch_mru_list(mut state: WinStorageEState, slot: u64, a: Win64Args) 
                 mru_unpin(mut state, idx)
                 return hresult_to_rax(E_POINTER)
             }
-            if pi_index != 0u64 { port_guest_mem.GuestMemSys.wr_u32(pi_index, pos.to_u32()) }
+            if pi_index != 0u64 { let _ = win32_rt_base.wr_u32_io(pi_index, pos.to_u32()) }
             mru_unpin(mut state, idx)
             hresult_to_rax(S_OK)
         }
@@ -830,9 +838,9 @@ priv fn dispatch_mru_list(mut state: WinStorageEState, slot: u64, a: Win64Args) 
                     .Ok(d) => d
                     .Err(hr) => { mru_unpin(mut state, idx); return hresult_to_rax(hr) }
                 }
-                port_guest_mem.GuestMemSys.wr_u32(pcb_data, item.len().to_u32())
+                let _ = win32_rt_base.wr_u32_io(pcb_data, item.len().to_u32())
             }
-            if pdw_slot != 0u64 { port_guest_mem.GuestMemSys.wr_u32(pdw_slot, slot_id) }
+            if pdw_slot != 0u64 { let _ = win32_rt_base.wr_u32_io(pdw_slot, slot_id) }
             mru_unpin(mut state, idx)
             hresult_to_rax(S_OK)
         }
@@ -869,7 +877,7 @@ priv fn create_mru_long_list(
     mut state: WinStorageEState,
     iid: port_bytes.Guid,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
     if !ensure_vtables(mut state) { return E_OUTOFMEMORY }
     let vt: [u64; 1] = [state.vtables.mru_list]
     let base = alloc_com_header(mut state, vt)
@@ -912,7 +920,8 @@ priv fn mru_factory_add_ref(mut state: WinStorageEState, this: u64) -> u32 {
 }
 
 priv fn mru_factory_release(mut state: WinStorageEState, this: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let .Some(idx) = state.mru_factory_by_va.lookup(this) else { return 0u32 }
     if !state.mru_factories[idx].alive { return 0u32 }
@@ -929,20 +938,22 @@ priv fn mru_factory_release(mut state: WinStorageEState, this: u64) -> u32 needs
 }
 
 priv fn mru_factory_qi_iid(mut state: WinStorageEState, this: u64, iid: port_bytes.Guid, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     if prepare_out_ptr(state, ppv) is .Err(hr) { return hr }
     if this == 0u64 { return E_POINTER }
     if iid == IID_IUNKNOWN || iid == IID_ICLASS_FACTORY {
         if mru_factory_add_ref(mut state, this) == 0u32 { return E_POINTER }
-        port_guest_mem.GuestMemSys.wr_u64(ppv, this)
+        let _ = win32_rt_base.wr_u64_io(ppv, this)
         return S_OK
     }
     E_NOINTERFACE
 }
 
 priv fn dispatch_mru_factory(mut state: WinStorageEState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost
+    port_guest_mem.GuestMemSys, WinStorageEHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => {
@@ -968,7 +979,7 @@ priv fn mru_get_class_object_impl(
     rclsid_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
     let .Ok(clsid) = read_guid_checked(rclsid_va) else { return .None }
     if clsid != CLSID_MRU_LONG_LIST { return .None }
     if prepare_out_ptr(state, ppv_va) is .Err(hr) { return .Some(hr) }
@@ -990,7 +1001,7 @@ priv fn cmru_long_list_create_instance(
     _punk_outer: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost, win32_rt_base.GuestIo } {
     if prepare_out_ptr(state, ppv_va) is .Err(hr) { return hr }
     let .Ok(iid) = read_guid_checked(riid_va) else { return E_POINTER }
     create_mru_long_list(mut state, iid, ppv_va)

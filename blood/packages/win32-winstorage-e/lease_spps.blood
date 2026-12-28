@@ -21,7 +21,8 @@ priv fn spps_alloc_ul(bytes: u64, zero: bool) -> Option<u64> needs {
 }
 
 priv fn spps_alloc_wide_ul(units: [u16]) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, WinStorageEStateLease
+    port_guest_mem.GuestMemSys, WinStorageEStateLease,
+    win32_rt_base.GuestIo
 } {
     let st = WinStorageEStateLease.take()?
     let p = alloc_scratch_wide_z(mut st, units)
@@ -38,7 +39,8 @@ priv fn spps_free_ul(va: u64) needs { port_guest_mem.GuestMemSys, WinStorageESta
 }
 
 priv fn spps_clear_free_pv_ul(pv_va: u64) needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease
+    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease,
+    win32_rt_base.GuestIo
 } {
     if pv_va == 0u64 { return }
     if prop_variant_safe_to_clear(pv_va) {
@@ -48,7 +50,8 @@ priv fn spps_clear_free_pv_ul(pv_va: u64) needs {
 }
 
 priv fn spps_com_call_ul(obj_va: u64, slot: u64, extra: [u64]) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease
+    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease,
+    win32_rt_base.GuestIo
 } {
     let fn_va = match validate_com_method(obj_va, slot) {
         .Ok(t) => t
@@ -64,7 +67,8 @@ priv fn spps_com_call_ul(obj_va: u64, slot: u64, extra: [u64]) -> i32 needs {
 }
 
 priv fn spps_adopt_ul(obj_va: u64, req_slots: [u64], err_if_null: i32) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease
+    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease,
+    win32_rt_base.GuestIo
 } {
     if obj_va == 0u64 { return .Err(err_if_null) }
     if validate_com_method(obj_va, 2u64) is .Err(e) { return .Err(e) }
@@ -78,7 +82,8 @@ priv fn spps_adopt_ul(obj_va: u64, req_slots: [u64], err_if_null: i32) -> Result
 }
 
 priv fn spps_retain_ul(ptr: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease
+    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease,
+    win32_rt_base.GuestIo
 } {
     if ptr == 0u64 { return 0u64 }
     if validate_com_method(ptr, 1u64) is .Ok(fn_va) {
@@ -88,7 +93,8 @@ priv fn spps_retain_ul(ptr: u64) -> u64 needs {
 }
 
 priv fn spps_unpin_ul(idx: u64) needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease
+    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = WinStorageEStateLease.take() else { return }
     if st.destroyed || idx >= st.spps.len() {
@@ -119,7 +125,8 @@ priv fn spps_unpin_ul(idx: u64) needs {
 }
 
 priv fn spps_release_at_ul(this: u64, slot: u64) -> Option<u32> needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease
+    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease,
+    win32_rt_base.GuestIo
 } {
     let st = WinStorageEStateLease.take()?
     let off = slot * 8u64
@@ -163,7 +170,8 @@ priv fn spps_release_at_ul(this: u64, slot: u64) -> Option<u32> needs {
 }
 
 priv fn spps_get_or_create_ftm_ul(idx: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease
+    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = WinStorageEStateLease.take() else { return .Err(E_FAIL) }
     if st.spps[idx].retired {
@@ -202,7 +210,8 @@ priv fn spps_get_or_create_ftm_ul(idx: u64) -> Result<u64, i32> needs {
 }
 
 priv fn spps_qi_iid_at_ul(this: u64, slot: u64, iid: port_bytes.Guid, ppv_va: u64) -> Option<i32> needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease
+    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease,
+    win32_rt_base.GuestIo
 } {
     if iid != IID_IMARSHAL && iid != IID_IAGILE_OBJECT {
         let st = WinStorageEStateLease.take()?
@@ -210,7 +219,7 @@ priv fn spps_qi_iid_at_ul(this: u64, slot: u64, iid: port_bytes.Guid, ppv_va: u6
         WinStorageEStateLease.put(move st)
         return .Some(hr)
     }
-    if ppv_va == 0u64 || checked_add64(ppv_va, 8u64).is_none() || !WinStorageEHost.is_accessible(ppv_va, 8u64, true) {
+    if ppv_va == 0u64 || checked_add64(ppv_va, 8u64).is_none() || !writable_range(ppv_va, 8u64) {
         return .Some(E_POINTER)
     }
     let st = WinStorageEStateLease.take()?
@@ -224,14 +233,14 @@ priv fn spps_qi_iid_at_ul(this: u64, slot: u64, iid: port_bytes.Guid, ppv_va: u6
     }
     WinStorageEStateLease.put(move st)
     let .Some(idx) = pinned else {
-        port_guest_mem.GuestMemSys.wr_u64(ppv_va, 0u64)
+        let _ = win32_rt_base.wr_u64_io(ppv_va, 0u64)
         return .Some(E_INVALIDARG)
     }
     if overlap {
         spps_unpin_ul(idx)
         return .Some(E_INVALIDARG)
     }
-    port_guest_mem.GuestMemSys.wr_u64(ppv_va, 0u64)
+    let _ = win32_rt_base.wr_u64_io(ppv_va, 0u64)
     let ftm = match spps_get_or_create_ftm_ul(idx) {
         .Ok(f) => f
         .Err(hr) => {
@@ -247,7 +256,7 @@ priv fn spps_qi_iid_at_ul(this: u64, slot: u64, iid: port_bytes.Guid, ppv_va: u6
     } else {
         guest_write_guid_raw(sc, iid)
         let qhr = spps_com_call_ul(ftm, 0u64, [sc, sc + 16u64])
-        let out_raw = if readable_range(sc, 24u64) { port_guest_mem.GuestMemSys.rd_u64(sc + 16u64) } else { 0u64 }
+        let out_raw = if readable_range(sc, 24u64) { (win32_rt_base.rd_u64_io(sc + 16u64) ?? 0u64) } else { 0u64 }
         spps_free_ul(sc)
         com_release_quiet_unlocked(ftm)
         if qhr < 0i32 {
@@ -255,14 +264,14 @@ priv fn spps_qi_iid_at_ul(this: u64, slot: u64, iid: port_bytes.Guid, ppv_va: u6
         } else {
             match spps_adopt_ul(out_raw, [0u64, 1u64, 2u64], E_NOINTERFACE) {
                 .Err(e) => e
-                .Ok(out_iface) => if !WinStorageEHost.is_accessible(ppv_va, 8u64, true) {
+                .Ok(out_iface) => if !writable_range(ppv_va, 8u64) {
                     com_release_quiet_unlocked(out_iface)
                     E_POINTER
                 } else if spans_overlap(ppv_va, 8u64, base, SPPS_HEADER_BYTES) || spans_overlap(ppv_va, 8u64, out_iface, 8u64) {
                     com_release_quiet_unlocked(out_iface)
                     E_INVALIDARG
                 } else {
-                    port_guest_mem.GuestMemSys.wr_u64(ppv_va, out_iface)
+                    let _ = win32_rt_base.wr_u64_io(ppv_va, out_iface)
                     S_OK
                 }
             }
@@ -274,16 +283,17 @@ priv fn spps_qi_iid_at_ul(this: u64, slot: u64, iid: port_bytes.Guid, ppv_va: u6
 }
 
 priv fn spps_qi_at_ul(this: u64, slot: u64, riid_va: u64, ppv_va: u64) -> WinStorageEUnlockedResult needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease
+    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease,
+    win32_rt_base.GuestIo
 } {
-    if ppv_va == 0u64 || checked_add64(ppv_va, 8u64).is_none() || !WinStorageEHost.is_accessible(ppv_va, 8u64, true) {
+    if ppv_va == 0u64 || checked_add64(ppv_va, 8u64).is_none() || !writable_range(ppv_va, 8u64) {
         return .Handled(hresult_to_rax(E_POINTER))
     }
     if riid_va != 0u64 && spans_overlap(ppv_va, 8u64, riid_va, 16u64) {
         return .Handled(hresult_to_rax(E_INVALIDARG))
     }
     let .Ok(iid) = read_guid_checked(riid_va) else {
-        port_guest_mem.GuestMemSys.wr_u64(ppv_va, 0u64)
+        let _ = win32_rt_base.wr_u64_io(ppv_va, 0u64)
         return .Handled(hresult_to_rax(E_POINTER))
     }
     match spps_qi_iid_at_ul(this, slot, iid, ppv_va) {
@@ -293,19 +303,20 @@ priv fn spps_qi_at_ul(this: u64, slot: u64, riid_va: u64, ppv_va: u64) -> WinSto
 }
 
 priv fn spps_create_store_ul(riid_va: u64, ppv_va: u64) -> WinStorageEUnlockedResult needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease
+    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease,
+    win32_rt_base.GuestIo
 } {
-    if ppv_va == 0u64 || checked_add64(ppv_va, 8u64).is_none() || !WinStorageEHost.is_accessible(ppv_va, 8u64, true) {
+    if ppv_va == 0u64 || checked_add64(ppv_va, 8u64).is_none() || !writable_range(ppv_va, 8u64) {
         return .Handled(hresult_to_rax(E_POINTER))
     }
     if riid_va != 0u64 && spans_overlap(ppv_va, 8u64, riid_va, 16u64) {
         return .Handled(hresult_to_rax(E_INVALIDARG))
     }
     let .Ok(iid) = read_guid_checked(riid_va) else {
-        port_guest_mem.GuestMemSys.wr_u64(ppv_va, 0u64)
+        let _ = win32_rt_base.wr_u64_io(ppv_va, 0u64)
         return .Handled(hresult_to_rax(E_POINTER))
     }
-    port_guest_mem.GuestMemSys.wr_u64(ppv_va, 0u64)
+    let _ = win32_rt_base.wr_u64_io(ppv_va, 0u64)
     if iid != IID_IUNKNOWN && iid != IID_IPROPERTY_STORE && iid != IID_IINITIALIZE_WITH_FILE
         && iid != IID_IINITIALIZE_WITH_FILE_AND_PROPERTY_KEYS && iid != IID_IMARSHAL && iid != IID_IAGILE_OBJECT
     {
@@ -337,7 +348,8 @@ priv fn spps_create_store_ul(riid_va: u64, ppv_va: u64) -> WinStorageEUnlockedRe
 }
 
 priv fn spps_create_handler_ul(path_units: [u16]) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease
+    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease,
+    win32_rt_base.GuestIo
 } {
     let (hrm, raw_m) = WinStorageEHost.co_create_instance(CLSID_SYNC_ROOT_MANAGER, CLSCTX_INPROC_SERVER, IID_ISYNC_ROOT_MANAGER)
     if hrm < 0i32 { return .Err(hrm) }
@@ -350,7 +362,7 @@ priv fn spps_create_handler_ul(path_units: [u16]) -> Result<u64, i32> needs {
     }
     guest_write_guid_raw(sc, IID_ISTORAGE_PROVIDER_HANDLER)
     let hr_h = spps_com_call_ul(mgr, 6u64, [path_va, sc, sc + 16u64])
-    let raw_h = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+    let raw_h = (win32_rt_base.rd_u64_io(sc + 16u64) ?? 0u64)
     if hr_h < 0i32 {
         spps_free_ul(path_va); spps_free_ul(sc); com_release_quiet_unlocked(mgr)
         return .Err(hr_h)
@@ -359,9 +371,9 @@ priv fn spps_create_handler_ul(path_units: [u16]) -> Result<u64, i32> needs {
         .Ok(h) => h
         .Err(e) => { spps_free_ul(path_va); spps_free_ul(sc); com_release_quiet_unlocked(mgr); return .Err(e) }
     }
-    port_guest_mem.GuestMemSys.wr_u64(sc + 24u64, 0u64)
+    let _ = win32_rt_base.wr_u64_io(sc + 24u64, 0u64)
     let hr_ph = spps_com_call_ul(handler, 3u64, [path_va, sc + 24u64])
-    let raw_ph = port_guest_mem.GuestMemSys.rd_u64(sc + 24u64)
+    let raw_ph = (win32_rt_base.rd_u64_io(sc + 24u64) ?? 0u64)
     spps_free_ul(path_va); spps_free_ul(sc)
     if hr_ph < 0i32 { com_release_quiet_unlocked(handler); com_release_quiet_unlocked(mgr); return .Err(hr_ph) }
     let ph = match spps_adopt_ul(raw_ph, [0u64, 1u64, 2u64, 3u64, 4u64], E_NOINTERFACE) {
@@ -375,20 +387,22 @@ priv fn spps_create_handler_ul(path_units: [u16]) -> Result<u64, i32> needs {
 }
 
 priv fn spps_resolve_handler_ul(agile_va: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease
+    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease,
+    win32_rt_base.GuestIo
 } {
     let sc = spps_alloc_ul(24u64, true) ?? 0u64
     if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
     guest_write_guid_raw(sc, IID_ISTORAGE_PROVIDER_PROPERTY_HANDLER)
     let hr = spps_com_call_ul(agile_va, 3u64, [sc, sc + 16u64])
-    let raw_ph = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+    let raw_ph = (win32_rt_base.rd_u64_io(sc + 16u64) ?? 0u64)
     spps_free_ul(sc)
     if hr < 0i32 { return .Err(hr) }
     spps_adopt_ul(raw_ph, [0u64, 1u64, 2u64, 3u64, 4u64], E_NOINTERFACE)
 }
 
 priv fn spps_create_mem_store_ul() -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease
+    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease,
+    win32_rt_base.GuestIo
 } {
     let (hr, raw) = WinStorageEHost.ps_create_memory_property_store(IID_IPROPERTY_STORE)
     if hr < 0i32 { return .Err(hr) }
@@ -396,7 +410,8 @@ priv fn spps_create_mem_store_ul() -> Result<u64, i32> needs {
 }
 
 priv fn spps_try_retrieve_ul(idx: u64, keys: [PropertyKey]) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease
+    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = WinStorageEStateLease.take() else { return .Err(E_FAIL) }
     let ag_raw = st.spps[idx].agile_handler_va
@@ -416,7 +431,7 @@ priv fn spps_try_retrieve_ul(idx: u64, keys: [PropertyKey]) -> Result<u64, i32> 
     let sc = spps_alloc_ul(8u64, true) ?? 0u64
     if sc == 0u64 { spps_free_ul(keys_va); com_release_quiet_unlocked(ph); return .Err(E_OUTOFMEMORY) }
     let hr = spps_com_call_ul(ph, 3u64, [keys_va, keys.len(), sc])
-    let raw_store = port_guest_mem.GuestMemSys.rd_u64(sc)
+    let raw_store = (win32_rt_base.rd_u64_io(sc) ?? 0u64)
     spps_free_ul(sc); spps_free_ul(keys_va); com_release_quiet_unlocked(ph)
     if hr < 0i32 { return .Err(hr) }
     if raw_store == 0u64 { return .Ok(0u64) }
@@ -424,7 +439,8 @@ priv fn spps_try_retrieve_ul(idx: u64, keys: [PropertyKey]) -> Result<u64, i32> 
 }
 
 priv fn spps_copy_selected_ul(src_va: u64, dst_va: u64, keys: [PropertyKey]) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease
+    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease,
+    win32_rt_base.GuestIo
 } {
     let k_va = spps_alloc_ul(24u64, true) ?? 0u64
     if k_va == 0u64 { return E_OUTOFMEMORY }
@@ -433,7 +449,7 @@ priv fn spps_copy_selected_ul(src_va: u64, dst_va: u64, keys: [PropertyKey]) -> 
         if pv_va == 0u64 { spps_free_ul(k_va); return E_OUTOFMEMORY }
         guest_write_pkey_raw(k_va, key)
         let hr_get = spps_com_call_ul(src_va, 5u64, [k_va, pv_va])
-        if hr_get >= 0i32 && port_guest_mem.GuestMemSys.rd_u16(pv_va) != VT_EMPTY {
+        if hr_get >= 0i32 && (win32_rt_base.rd_u16_io(pv_va) ?? 0u16) != VT_EMPTY {
             let hr_set = spps_com_call_ul(dst_va, 6u64, [k_va, pv_va])
             spps_clear_free_pv_ul(pv_va)
             if hr_set < 0i32 { spps_free_ul(k_va); return hr_set }
@@ -446,12 +462,13 @@ priv fn spps_copy_selected_ul(src_va: u64, dst_va: u64, keys: [PropertyKey]) -> 
 }
 
 priv fn spps_copy_all_ul(src_va: u64, dst_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease
+    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease,
+    win32_rt_base.GuestIo
 } {
     let sc = spps_alloc_ul(32u64, true) ?? 0u64
     if sc == 0u64 { return E_OUTOFMEMORY }
     let hr_cnt = spps_com_call_ul(src_va, 3u64, [sc])
-    let count = port_guest_mem.GuestMemSys.rd_u32(sc)
+    let count = (win32_rt_base.rd_u32_io(sc) ?? 0u32)
     if hr_cnt < 0i32 { spps_free_ul(sc); return hr_cnt }
     let limit = if count < MAX_CACHE_KEYS { count } else { MAX_CACHE_KEYS }
     let k_va = sc + 8u64
@@ -475,14 +492,16 @@ priv fn spps_copy_all_ul(src_va: u64, dst_va: u64) -> i32 needs {
 }
 
 priv fn spps_drop_snapshot_ul(move prev: SppsInitSnapshot) needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease
+    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease,
+    win32_rt_base.GuestIo
 } {
     com_release_quiet_unlocked(prev.cache_va)
     com_release_quiet_unlocked(prev.agile_handler_va)
 }
 
 priv fn spps_rollback_init_ul(idx: u64, epoch: u64, move prev: SppsInitSnapshot) needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease
+    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = WinStorageEStateLease.take() else {
         spps_drop_snapshot_ul(move prev)
@@ -508,7 +527,8 @@ priv fn spps_rollback_init_ul(idx: u64, epoch: u64, move prev: SppsInitSnapshot)
 }
 
 priv fn spps_init_core_ul(idx: u64, move path_units: Vec<u16>, grf_mode: u32) -> Result<(u64, SppsInitSnapshot), i32> needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease
+    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = WinStorageEStateLease.take() else { return .Err(E_FAIL) }
     if st.spps[idx].retired { WinStorageEStateLease.put(move st); return .Err(E_INVALIDARG) }
@@ -563,7 +583,8 @@ priv fn spps_init_core_ul(idx: u64, move path_units: Vec<u16>, grf_mode: u32) ->
 }
 
 priv fn spps_init_file_ul(this: u64, psz_path: u64, grf_mode: u32) -> WinStorageEUnlockedResult needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease
+    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = WinStorageEStateLease.take() else { return .StateUnavailable }
     let pinned = spps_pin_at(mut st, this, 1u64)
@@ -581,7 +602,8 @@ priv fn spps_init_file_ul(this: u64, psz_path: u64, grf_mode: u32) -> WinStorage
 }
 
 priv fn spps_init_keys_ul(this: u64, psz_path: u64, grf_mode: u32, rg_keys_va: u64, c_keys: u32) -> WinStorageEUnlockedResult needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease
+    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = WinStorageEStateLease.take() else { return .StateUnavailable }
     let pinned = spps_pin_at(mut st, this, 2u64)
@@ -636,9 +658,10 @@ priv fn spps_init_keys_ul(this: u64, psz_path: u64, grf_mode: u32, rg_keys_va: u
 }
 
 priv fn spps_get_count_ul(this: u64, pc: u64) -> WinStorageEUnlockedResult needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease
+    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease,
+    win32_rt_base.GuestIo
 } {
-    if pc == 0u64 || checked_add64(pc, 4u64).is_none() || !WinStorageEHost.is_accessible(pc, 4u64, true) {
+    if pc == 0u64 || checked_add64(pc, 4u64).is_none() || !writable_range(pc, 4u64) {
         return .Handled(hresult_to_rax(E_POINTER))
     }
     let .Some(st) = WinStorageEStateLease.take() else { return .StateUnavailable }
@@ -650,27 +673,28 @@ priv fn spps_get_count_ul(this: u64, pc: u64) -> WinStorageEUnlockedResult needs
         cache_raw = st.spps[idx].cache_va
     }
     WinStorageEStateLease.put(move st)
-    let .Some(idx) = pinned else { port_guest_mem.GuestMemSys.wr_u32(pc, 0u32); return .Handled(hresult_to_rax(E_INVALIDARG)) }
+    let .Some(idx) = pinned else { let _ = win32_rt_base.wr_u32_io(pc, 0u32); return .Handled(hresult_to_rax(E_INVALIDARG)) }
     if overlap { spps_unpin_ul(idx); return .Handled(hresult_to_rax(E_INVALIDARG)) }
-    port_guest_mem.GuestMemSys.wr_u32(pc, 0u32)
+    let _ = win32_rt_base.wr_u32_io(pc, 0u32)
     let cache = spps_retain_ul(cache_raw)
     if cache == 0u64 { spps_unpin_ul(idx); return .Handled(hresult_to_rax(E_UNEXPECTED)) }
     let sc = spps_alloc_ul(4u64, true) ?? 0u64
     if sc == 0u64 { com_release_quiet_unlocked(cache); spps_unpin_ul(idx); return .Handled(hresult_to_rax(E_OUTOFMEMORY)) }
     let hr = spps_com_call_ul(cache, 3u64, [sc])
-    let cnt = port_guest_mem.GuestMemSys.rd_u32(sc)
+    let cnt = (win32_rt_base.rd_u32_io(sc) ?? 0u32)
     spps_free_ul(sc); com_release_quiet_unlocked(cache); spps_unpin_ul(idx)
     if hr >= 0i32 {
-        if !WinStorageEHost.is_accessible(pc, 4u64, true) { return .Handled(hresult_to_rax(E_POINTER)) }
-        port_guest_mem.GuestMemSys.wr_u32(pc, cnt)
+        if !writable_range(pc, 4u64) { return .Handled(hresult_to_rax(E_POINTER)) }
+        let _ = win32_rt_base.wr_u32_io(pc, cnt)
     }
     .Handled(hresult_to_rax(hr))
 }
 
 priv fn spps_get_at_ul(this: u64, iprop: u32, pk_out: u64) -> WinStorageEUnlockedResult needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease
+    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease,
+    win32_rt_base.GuestIo
 } {
-    if pk_out == 0u64 || checked_add64(pk_out, PROPERTY_KEY_SIZE).is_none() || !WinStorageEHost.is_accessible(pk_out, PROPERTY_KEY_SIZE, true) {
+    if pk_out == 0u64 || checked_add64(pk_out, PROPERTY_KEY_SIZE).is_none() || !writable_range(pk_out, PROPERTY_KEY_SIZE) {
         return .Handled(hresult_to_rax(E_POINTER))
     }
     let .Some(st) = WinStorageEStateLease.take() else { return .StateUnavailable }
@@ -693,16 +717,17 @@ priv fn spps_get_at_ul(this: u64, iprop: u32, pk_out: u64) -> WinStorageEUnlocke
     let got = guest_read_pkey_raw(sc)
     spps_free_ul(sc); com_release_quiet_unlocked(cache); spps_unpin_ul(idx)
     if hr >= 0i32 {
-        if !WinStorageEHost.is_accessible(pk_out, PROPERTY_KEY_SIZE, true) { return .Handled(hresult_to_rax(E_POINTER)) }
+        if !writable_range(pk_out, PROPERTY_KEY_SIZE) { return .Handled(hresult_to_rax(E_POINTER)) }
         guest_write_pkey_raw(pk_out, got)
     }
     .Handled(hresult_to_rax(hr))
 }
 
 priv fn spps_get_value_ul(this: u64, key_ptr: u64, pv_out: u64) -> WinStorageEUnlockedResult needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease
+    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease,
+    win32_rt_base.GuestIo
 } {
-    if pv_out == 0u64 || checked_add64(pv_out, PROPVARIANT_BYTES).is_none() || !WinStorageEHost.is_accessible(pv_out, PROPVARIANT_BYTES, true) {
+    if pv_out == 0u64 || checked_add64(pv_out, PROPVARIANT_BYTES).is_none() || !writable_range(pv_out, PROPVARIANT_BYTES) {
         return .Handled(hresult_to_rax(E_POINTER))
     }
     if key_ptr != 0u64 && spans_overlap(pv_out, PROPVARIANT_BYTES, key_ptr, PROPERTY_KEY_SIZE) {
@@ -733,14 +758,14 @@ priv fn spps_get_value_ul(this: u64, key_ptr: u64, pv_out: u64) -> WinStorageEUn
     }
     guest_write_pkey_raw(k_va, key)
     let hr_cached = spps_com_call_ul(cache, 5u64, [k_va, tmp_pv])
-    if hr_cached >= 0i32 && port_guest_mem.GuestMemSys.rd_u16(tmp_pv) != VT_EMPTY {
+    if hr_cached >= 0i32 && (win32_rt_base.rd_u16_io(tmp_pv) ?? 0u16) != VT_EMPTY {
         com_release_quiet_unlocked(cache); spps_free_ul(k_va)
-        let hr_m = if !WinStorageEHost.is_accessible(pv_out, PROPVARIANT_BYTES, true) {
+        let hr_m = if !writable_range(pv_out, PROPVARIANT_BYTES) {
             spps_clear_free_pv_ul(tmp_pv); E_POINTER
         } else if spans_overlap(pv_out, PROPVARIANT_BYTES, base, SPPS_HEADER_BYTES) {
             spps_clear_free_pv_ul(tmp_pv); E_INVALIDARG
         } else {
-            for i in 0u64..PROPVARIANT_BYTES { port_guest_mem.GuestMemSys.wr_u8(pv_out + i, port_guest_mem.GuestMemSys.rd_u8(tmp_pv + i)) }
+            for i in 0u64..PROPVARIANT_BYTES { let _ = win32_rt_base.wr_u8_io(pv_out + i, (win32_rt_base.rd_u8_io(tmp_pv + i) ?? 0u8)) }
             spps_free_ul(tmp_pv); S_OK
         }
         spps_unpin_ul(idx); return .Handled(hresult_to_rax(hr_m))
@@ -756,12 +781,12 @@ priv fn spps_get_value_ul(this: u64, key_ptr: u64, pv_out: u64) -> WinStorageEUn
     if val_pv == 0u64 { com_release_quiet_unlocked(src); spps_free_ul(k_va); com_release_quiet_unlocked(cache); spps_unpin_ul(idx); return .Handled(hresult_to_rax(E_OUTOFMEMORY)) }
     let hr_get = spps_com_call_ul(src, 5u64, [k_va, val_pv])
     com_release_quiet_unlocked(src)
-    if hr_get < 0i32 || !WinStorageEHost.is_accessible(pv_out, PROPVARIANT_BYTES, true) || spans_overlap(pv_out, PROPVARIANT_BYTES, base, SPPS_HEADER_BYTES) {
-        let out_hr = if hr_get < 0i32 { hr_get } else if !WinStorageEHost.is_accessible(pv_out, PROPVARIANT_BYTES, true) { E_POINTER } else { E_INVALIDARG }
+    if hr_get < 0i32 || !writable_range(pv_out, PROPVARIANT_BYTES) || spans_overlap(pv_out, PROPVARIANT_BYTES, base, SPPS_HEADER_BYTES) {
+        let out_hr = if hr_get < 0i32 { hr_get } else if !writable_range(pv_out, PROPVARIANT_BYTES) { E_POINTER } else { E_INVALIDARG }
         spps_clear_free_pv_ul(val_pv); spps_free_ul(k_va); com_release_quiet_unlocked(cache); spps_unpin_ul(idx)
         return .Handled(hresult_to_rax(out_hr))
     }
-    if port_guest_mem.GuestMemSys.rd_u16(val_pv) != VT_EMPTY {
+    if (win32_rt_base.rd_u16_io(val_pv) ?? 0u16) != VT_EMPTY {
         let .Some(st2) = WinStorageEStateLease.take() else {
             spps_clear_free_pv_ul(val_pv); spps_free_ul(k_va); com_release_quiet_unlocked(cache); spps_unpin_ul(idx)
             return .StateUnavailable
@@ -781,10 +806,10 @@ priv fn spps_get_value_ul(this: u64, key_ptr: u64, pv_out: u64) -> WinStorageEUn
         }
     }
     spps_free_ul(k_va); com_release_quiet_unlocked(cache)
-    let hr_end = if !WinStorageEHost.is_accessible(pv_out, PROPVARIANT_BYTES, true) {
+    let hr_end = if !writable_range(pv_out, PROPVARIANT_BYTES) {
         spps_clear_free_pv_ul(val_pv); E_POINTER
     } else {
-        for i in 0u64..PROPVARIANT_BYTES { port_guest_mem.GuestMemSys.wr_u8(pv_out + i, port_guest_mem.GuestMemSys.rd_u8(val_pv + i)) }
+        for i in 0u64..PROPVARIANT_BYTES { let _ = win32_rt_base.wr_u8_io(pv_out + i, (win32_rt_base.rd_u8_io(val_pv + i) ?? 0u8)) }
         spps_free_ul(val_pv); S_OK
     }
     spps_unpin_ul(idx)
@@ -792,7 +817,8 @@ priv fn spps_get_value_ul(this: u64, key_ptr: u64, pv_out: u64) -> WinStorageEUn
 }
 
 priv fn spps_set_value_ul(this: u64, key_va: u64, pv_va: u64) -> WinStorageEUnlockedResult needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease
+    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease,
+    win32_rt_base.GuestIo
 } {
     if !readable_range_nonzero(key_va, PROPERTY_KEY_SIZE) || !readable_range_nonzero(pv_va, PROPVARIANT_BYTES) {
         return .Handled(hresult_to_rax(E_POINTER))
@@ -816,7 +842,8 @@ priv fn spps_set_value_ul(this: u64, key_va: u64, pv_va: u64) -> WinStorageEUnlo
 }
 
 priv fn spps_commit_ul(this: u64) -> WinStorageEUnlockedResult needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease
+    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = WinStorageEStateLease.take() else { return .StateUnavailable }
     let pinned = spps_pin_at(mut st, this, 0u64)
@@ -854,7 +881,8 @@ priv fn spps_commit_ul(this: u64) -> WinStorageEUnlockedResult needs {
 }
 
 priv fn try_dispatch_spps_unlocked(slot: u64, a: Win64Args) -> WinStorageEUnlockedResult needs {
-    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease
+    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease,
+    win32_rt_base.GuestIo
 } {
     if slot >= VT_SPPS_STORE_BASE && slot < VT_SPPS_INIT_FILE_BASE {
         return match slot - VT_SPPS_STORE_BASE {

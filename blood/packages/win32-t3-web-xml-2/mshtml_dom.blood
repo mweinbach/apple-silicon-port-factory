@@ -211,7 +211,7 @@ priv fn spawn_html_doc_with_id(
     mut st: WebXml2State,
     doc_id: u32,
     clsid_idx: u8,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let hid = low_u32(st.html_doc_handles.len())
     st.html_doc_handles.push(HtmlDocHandle { live: true, doc_id, clsid_idx })
     let ifaces: [u64; 3] = [IFACE_HTML_DOC2, IFACE_PERSIST_STREAM_INIT, IFACE_OBJ_SAFETY]
@@ -227,7 +227,7 @@ priv fn spawn_html_doc_with_id(
 priv fn create_html_document(
     mut st: WebXml2State,
     initial_url: Option<str>,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let doc = new_html_doc_data()
     if initial_url is .Some(u) && !u.is_empty() {
         let host = parse_url_part(u, 2u32)
@@ -244,7 +244,7 @@ priv fn create_html_document(
 priv fn create_html_document_clsid(
     mut st: WebXml2State,
     clsid_idx: u8,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let doc_id = low_u32(st.html_docs.len())
     st.html_docs.push(new_html_doc_data())
     let res = spawn_html_doc_with_id(mut st, doc_id, clsid_idx)
@@ -255,7 +255,7 @@ priv fn create_html_document_clsid(
 priv fn spawn_html_window(
     mut st: WebXml2State,
     doc_id: u32,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let va = spawn_com_single(mut st, DLL_GRP_MSHTML, .HtmlWindow, IFACE_HTML_WIN2, doc_id)?
     html_doc_add_ref(mut st, doc_id)
     .Some(va)
@@ -264,7 +264,7 @@ priv fn spawn_html_window(
 priv fn spawn_html_location(
     mut st: WebXml2State,
     doc_id: u32,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let va = spawn_com_single(mut st, DLL_GRP_MSHTML, .HtmlLocation, IFACE_HTML_LOC, doc_id)?
     html_doc_add_ref(mut st, doc_id)
     .Some(va)
@@ -275,7 +275,7 @@ priv fn spawn_html_element(
     tag: str,
     doc_id: u32,
     is_body: bool,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let eid = low_u32(st.html_elems.len())
     st.html_elems.push(HtmlElemData {
         live: true
@@ -302,13 +302,13 @@ priv fn spawn_html_element(
 
 priv fn spawn_html_elem_col(
     mut st: WebXml2State,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     spawn_com_single(mut st, DLL_GRP_MSHTML, .HtmlElemCol, IFACE_HTML_ELEM_COL, 0u32)
 }
 
 priv fn spawn_load_opts(
     mut st: WebXml2State,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let oid = low_u32(st.load_opts.len())
     st.load_opts.push(LoadOptsData { live: true, opts: Map.new() })
     let res = spawn_com_single(mut st, DLL_GRP_MSHTML, .HtmlLoadOpts, IFACE_HTML_LOAD_OPTS, oid)
@@ -349,7 +349,7 @@ priv fn dispatch_vt_mshtml_dom(
     mut st: WebXml2State,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     if slot >= VT_MSH_LOC_PART_BASE && slot < VT_MSH_LOC_PART_BASE + 7u32 {
         let .Some(doc_id) = resolve_kind_data(st, a.rcx, .HtmlLocation) else { return hr_some(E_POINTER) }
         if a.rdx == 0u64 { return hr_some(E_POINTER) }
@@ -654,7 +654,7 @@ priv fn mshtml_dll_get_class_object(
     rclsid: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(clsid) = read_guid(rclsid) else { return E_INVALIDARG }
@@ -672,7 +672,7 @@ priv fn mshtml_dll_enum_class_objects(
     idx: u32,
     pclsid: u64,
     ppunk: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pclsid == 0u64 || ppunk == 0u64 { return E_INVALIDARG }
     write_null_out(ppunk)
     if idx >= 10u32 { return S_FALSE }
@@ -687,7 +687,7 @@ priv fn mshtml_dll_enum_class_objects(
 priv fn mshtml_match_exact_get_ids(
     cnames: u32,
     rgdispid: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if rgdispid != 0u64 {
         let cap = min64(cnames.to_u64(), 65536u64)
         for i in 0u64..cap {
@@ -702,7 +702,7 @@ priv fn mshtml_match_exact_get_ids(
 priv fn mshtml_np_get_entry_points(
     st: WebXml2State,
     funcs: u64,
-) -> i16 needs { port_guest_mem.GuestMemSys } {
+) -> i16 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if funcs == 0u64 || !is_valid_span(funcs, NP_PLUGIN_FUNCS_SIZE) {
         return NPERR_INVALID_FUNCTABLE_ERROR
     }
