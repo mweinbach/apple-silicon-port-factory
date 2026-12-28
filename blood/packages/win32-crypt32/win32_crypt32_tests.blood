@@ -476,11 +476,14 @@ test "apple security cert parsing name string and sectrust verification" {
         assert cert_verify_certificate_chain_policy(state, CERT_CHAIN_POLICY_SSL, chain2, pol_para_va, status_va) == WIN32_TRUE
         assert (guest_read_u32(status_va + 4) ?? 0u32) == CERT_E_VALIDITYPERIODNESTING
 
-        // Unsupported policy OID and non-null pTime fail honestly.
+        // Unsupported policy OID, invalid pTime, and bad engine handle fail honestly.
         assert cert_verify_certificate_chain_policy(state, CERT_CHAIN_POLICY_NT_AUTH, chain2, 0, status_va) == WIN32_FALSE
         assert get_last_error() == ERROR_NOT_SUPPORTED
+        assert guest_write_u64(base + 0x700, 1u64)
         assert cert_get_certificate_chain(mut state, HCCE_CURRENT_USER, ctx, base + 0x700, 0, 0, 0u32, 0, chain_out_va) == WIN32_FALSE
-        assert get_last_error() == ERROR_NOT_SUPPORTED
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+        assert cert_get_certificate_chain(mut state, HCCE_CURRENT_USER, ctx, std.u64.MAX - 3u64, 0, 0, 0u32, 0, chain_out_va) == WIN32_FALSE
+        assert get_last_error() == ERROR_NOACCESS
         assert cert_get_certificate_chain(mut state, 0x999, ctx, 0, 0, 0, 0u32, 0, chain_out_va) == WIN32_FALSE
         assert get_last_error() == ERROR_INVALID_HANDLE
 

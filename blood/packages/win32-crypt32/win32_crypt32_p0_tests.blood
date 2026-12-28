@@ -1122,6 +1122,90 @@ test "cryptoapi cert find criteria cryptmsg params and chain policies" {
         assert cert_free_certificate_chain(mut state, ch_bad)
         assert cert_close_store(mut state, int_store, CERT_CLOSE_STORE_CHECK_FLAG) == WIN32_TRUE
 
+        // `p_time` FILETIME support (unaligned pointer): valid inside window,
+        // NOT_TIME_VALID / CERT_E_EXPIRED before `notBefore` and after `notAfter`,
+        // zero FILETIME falls back to current time, pre-epoch -> ERROR_INVALID_PARAMETER,
+        // unreadable pointer -> ERROR_NOACCESS.
+        let ft_va = base + 0x3081u64
+        let ft_in = ymdhms_to_filetime(2027u32, 6u32, 1u32, 0u32, 0u32, 0u32) ?? 0u64
+        let ft_before = ymdhms_to_filetime(2020u32, 1u32, 1u32, 0u32, 0u32, 0u32) ?? 0u64
+        let ft_after = ymdhms_to_filetime(2030u32, 1u32, 1u32, 0u32, 0u32, 0u32) ?? 0u64
+        assert ft_in > FILETIME_UNIX_EPOCH && ft_before > FILETIME_UNIX_EPOCH && ft_after > FILETIME_UNIX_EPOCH
+
+        assert guest_write_u64(ft_va, ft_in)
+        assert cert_get_certificate_chain(mut state, HCCE_CURRENT_USER, ec_ctx, ft_va, 0u64, 0u64, 0u32, 0u64, ch_out) == WIN32_TRUE
+        let ch_in = guest_read_u64(ch_out) ?? 0u64
+        assert guest_read_u32(ch_in + 4) == .Some(CERT_TRUST_NO_ERROR)
+        assert cert_verify_certificate_chain_policy(state, CERT_CHAIN_POLICY_BASE, ch_in, 0u64, st_va) == WIN32_TRUE
+        assert guest_read_u32(st_va + 4) == .Some(ERROR_SUCCESS)
+        assert cert_verify_certificate_chain_policy(state, CERT_CHAIN_POLICY_AUTHENTICODE, ch_in, 0u64, st_va) == WIN32_TRUE
+        assert guest_read_u32(st_va + 4) == .Some(ERROR_SUCCESS)
+        assert cert_free_certificate_chain(mut state, ch_in)
+
+        assert cert_get_certificate_chain(mut state, HCCE_CURRENT_USER, tsa_ctx, ft_va, 0u64, 0u64, 0u32, 0u64, ch_out) == WIN32_TRUE
+        let ch_tsa_in = guest_read_u64(ch_out) ?? 0u64
+        assert guest_read_u32(ch_tsa_in + 4) == .Some(CERT_TRUST_NO_ERROR)
+        assert cert_verify_certificate_chain_policy(state, CERT_CHAIN_POLICY_AUTHENTICODE_TS, ch_tsa_in, 0u64, st_va) == WIN32_TRUE
+        assert guest_read_u32(st_va + 4) == .Some(ERROR_SUCCESS)
+        assert cert_free_certificate_chain(mut state, ch_tsa_in)
+
+        assert guest_write_u64(ft_va, ft_before)
+        assert cert_get_certificate_chain(mut state, HCCE_CURRENT_USER, ec_ctx, ft_va, 0u64, 0u64, 0u32, 0u64, ch_out) == WIN32_TRUE
+        let ch_pre = guest_read_u64(ch_out) ?? 0u64
+        assert ((guest_read_u32(ch_pre + 4) ?? 0u32) & CERT_TRUST_IS_NOT_TIME_VALID) != 0u32
+        assert cert_verify_certificate_chain_policy(state, CERT_CHAIN_POLICY_AUTHENTICODE, ch_pre, 0u64, st_va) == WIN32_TRUE
+        assert guest_read_u32(st_va + 4) == .Some(CERT_E_EXPIRED)
+        assert cert_free_certificate_chain(mut state, ch_pre)
+
+        assert guest_write_u64(ft_va, ft_after)
+        assert cert_get_certificate_chain(mut state, HCCE_CURRENT_USER, ec_ctx, ft_va, 0u64, 0u64, 0u32, 0u64, ch_out) == WIN32_TRUE
+        let ch_post = guest_read_u64(ch_out) ?? 0u64
+        assert ((guest_read_u32(ch_post + 4) ?? 0u32) & CERT_TRUST_IS_NOT_TIME_VALID) != 0u32
+        assert cert_verify_certificate_chain_policy(state, CERT_CHAIN_POLICY_BASE, ch_post, 0u64, st_va) == WIN32_TRUE
+        assert guest_read_u32(st_va + 4) == .Some(CERT_E_EXPIRED)
+        assert cert_free_certificate_chain(mut state, ch_post)
+
+        assert cert_get_certificate_chain(mut state, HCCE_CURRENT_USER, tsa_ctx, ft_va, 0u64, 0u64, 0u32, 0u64, ch_out) == WIN32_TRUE
+        let ch_tsa_post = guest_read_u64(ch_out) ?? 0u64
+        assert cert_verify_certificate_chain_policy(state, CERT_CHAIN_POLICY_AUTHENTICODE_TS, ch_tsa_post, 0u64, st_va) == WIN32_TRUE
+        assert guest_read_u32(st_va + 4) == .Some(CERT_E_EXPIRED)
+        assert cert_free_certificate_chain(mut state, ch_tsa_post)
+
+        assert guest_write_u64(ft_va, 0u64)
+        assert cert_get_certificate_chain(mut state, HCCE_CURRENT_USER, ec_ctx, ft_va, 0u64, 0u64, 0u32, 0u64, ch_out) == WIN32_TRUE
+        let ch_zero = guest_read_u64(ch_out) ?? 0u64
+        assert guest_read_u32(ch_zero + 4) == .Some(CERT_TRUST_NO_ERROR)
+        assert cert_free_certificate_chain(mut state, ch_zero)
+
+        assert guest_write_u64(ft_va, 1u64)
+        assert cert_get_certificate_chain(mut state, HCCE_CURRENT_USER, ec_ctx, ft_va, 0u64, 0u64, 0u32, 0u64, ch_out) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+
+        assert cert_get_certificate_chain(mut state, HCCE_CURRENT_USER, ec_ctx, std.u64.MAX - 3u64, 0u64, 0u64, 0u32, 0u64, ch_out) == WIN32_FALSE
+        assert get_last_error() == ERROR_NOACCESS
+
+        // `CERT_SIMPLE_CHAIN.rgpElement` contains the ordered issuer path
+        // `[leaf, intermediate, root]` and excludes unrelated store certs.
+        let path_store = cert_open_store(mut state, CERT_STORE_PROV_MEMORY, 0u32, 0u64, 0u32, 0u64)
+        assert cert_add_certificate_context_to_store(mut state, path_store, ec_ctx, CERT_STORE_ADD_NEW, 0u64) == WIN32_TRUE
+        assert cert_add_certificate_context_to_store(mut state, path_store, ca_ctx, CERT_STORE_ADD_NEW, 0u64) == WIN32_TRUE
+        assert cert_add_certificate_context_to_store(mut state, path_store, tsa_ctx, CERT_STORE_ADD_NEW, 0u64) == WIN32_TRUE
+        assert cert_get_certificate_chain(mut state, HCCE_CURRENT_USER, bad_ctx, 0u64, path_store, 0u64, 0u32, 0u64, ch_out) == WIN32_TRUE
+        let ch_path = guest_read_u64(ch_out) ?? 0u64
+        let p_rgp = guest_read_u64(ch_path + 0x10) ?? 0u64
+        let p_simple = guest_read_u64(p_rgp) ?? 0u64
+        assert guest_read_u32(p_simple + 0x0C) == .Some(3u32)
+        let p_elems = guest_read_u64(p_simple + 0x10) ?? 0u64
+        let pe0 = guest_read_u64(p_elems) ?? 0u64
+        let pe1 = guest_read_u64(p_elems + 8) ?? 0u64
+        let pe2 = guest_read_u64(p_elems + 16) ?? 0u64
+        assert guest_read_u64(pe0 + 8) == .Some(bad_ctx)
+        assert guest_read_u32(pe0 + 0x14) == .Some(0u32)
+        assert guest_read_u32(pe1 + 0x14) == .Some(0u32)
+        assert guest_read_u32(pe2 + 0x14) == .Some(CERT_TRUST_IS_SELF_SIGNED)
+        assert cert_free_certificate_chain(mut state, ch_path)
+        assert cert_close_store(mut state, path_store, CERT_CLOSE_STORE_CHECK_FLAG) == WIN32_TRUE
+
         assert cert_free_certificate_context(mut state, ec_ctx) == WIN32_TRUE
         assert cert_free_certificate_context(mut state, tsa_ctx) == WIN32_TRUE
         assert cert_free_certificate_context(mut state, ca_ctx) == WIN32_TRUE

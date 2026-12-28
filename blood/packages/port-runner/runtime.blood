@@ -4944,7 +4944,72 @@ priv fn create_process_runner_from_args(
             abort_unreturned_child_proc(h, hid)
         }
     }
+    if meta_is_verbose(h) {
+        let le = win32_rt_base.tls_get_last_error()
+        let unit: u64 = if wide { 2u64 } else { 1u64 }
+        let app_s = runner_verbose_guest_str(h, app_name_va, unit)
+        let cmd_s = runner_verbose_guest_str(h, cmd_line_va, unit)
+        let cwd_s = runner_verbose_guest_str(h, cwd_va, unit)
+        let fn_name = if wide { "CreateProcessW" } else { "CreateProcessA" }
+        log_verbose(true, "$fn_name(app=$app_s, cmd=$cmd_s, cwd=$cwd_s, flags=${win32_abi_core.format_hex_u64(creation_flags.to_u64())}, inherit=$inherit_handles, use_std=$use_std, std=(${win32_abi_core.format_hex_u64(h_in)},${win32_abi_core.format_hex_u64(h_out)},${win32_abi_core.format_hex_u64(h_err)})) -> ok=$ok err=$le")
+    }
     ok
+}
+
+priv fn is_crypt32_wvt_export(va: u64) -> bool {
+    if va >= win32_crypt32.INTERNAL_BRIDGE_BASE { return false }
+    match win32_crypt32.Export.from_id(va) {
+        .Some(.WinVerifyTrust) | .Some(.WinVerifyTrustEx) => true
+        _ => false
+    }
+}
+
+priv fn log_verbose_crypt32_wvt(
+    h: RunnerHandle,
+    va: u64,
+    r8: u64,
+    rax: u64,
+) needs { port_guest_mem.GuestMemSys, OutputSink } {
+    if !is_crypt32_wvt_export(va) { return }
+    let hdr: [u8; 0x40] = [0u8; 0x40]
+    let (choice, sact, hstate, path_s): (u32, u32, u64, str) = if r8 != 0u64 && runner_subpage_read(h, r8, mut hdr) {
+        let ch = std.bytes.load_u32_le(hdr, 0x20u64)
+        let pu = std.bytes.load_u64_le(hdr, 0x28u64)
+        let sa = std.bytes.load_u32_le(hdr, 0x30u64)
+        let hs = std.bytes.load_u64_le(hdr, 0x38u64)
+        let ps = if ch == 1u32 && pu != 0u64 {
+            let pbuf: [u8; 8] = [0u8; 8]
+            if runner_subpage_read(h, pu + 0x08u64, mut pbuf) {
+                runner_verbose_guest_str(h, std.bytes.load_u64_le(pbuf, 0u64), 2u64)
+            } else {
+                "<unreadable>"
+            }
+        } else {
+            "-"
+        }
+        (ch, sa, hs, move ps)
+    } else {
+        (0u32, 0u32, 0u64, "<null>")
+    }
+    log_verbose(true, "WinVerifyTrust(choice=$choice, sact=$sact, path=$path_s) -> hr=${win32_abi_core.format_hex_u64(rax)} hstate=${win32_abi_core.format_hex_u64(hstate)}")
+}
+
+priv fn runner_verbose_guest_str(
+    h: RunnerHandle,
+    va: u64,
+    unit_bytes: u64,
+) -> str needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return "NULL" }
+    let .Some(raw) = runner_subpage_read_cstr_z(h, va, unit_bytes, 512u64) else {
+        return "<unreadable@${win32_abi_core.format_hex_u64(va)}>"
+    }
+    if unit_bytes == 2u64 {
+        let s = (try win32_rt_base.utf16le_to_utf8(raw.view_of())).ok() ?? "<bad-utf16>"
+        "\"$s\""
+    } else {
+        let s = std.text.from_utf8_lossy(raw.view_of())
+        "\"$s\""
+    }
 }
 
 priv fn ucrt_win32_to_errno(code: u32) -> i32 {
@@ -11339,6 +11404,25 @@ priv fn dispatch_host_call(
                         .Some(act) => act
                         .None => {
                             let act = dispatch_ext_target(h, ext_v, target, target_va, rcx, rdx, r8, r9, rsp, mut cpu)
+                            if verbose && sid == WSHARD_NTDLL && ((va >> 24u64) & 0xFFu64) == 0x61u64 && act is .Continue { rax } {
+                                if wave_resolve_export_va(h, "wintrust.dll", "WTHelperGetProvSignerFromChain") == .Some(va) {
+                                    let sgn: [u8; 64] = [0u8; 64]
+                                    let extra = if rax != 0u64 && runner_subpage_read(h, rax, mut sgn) {
+                                        let cs_c = std.bytes.load_u32_le(sgn, 12u64)
+                                        let pas_c = std.bytes.load_u64_le(sgn, 16u64)
+                                        let dw_e = std.bytes.load_u32_le(sgn, 40u64)
+                                        let p_ch = std.bytes.load_u64_le(sgn, 56u64)
+                                        let last_tr = if cs_c > 0u32 && pas_c != 0u64 {
+                                            let cb: [u8; 88] = [0u8; 88]
+                                            if runner_subpage_read(h, pas_c + (cs_c - 1u32).to_u64() * 88u64, mut cb) {
+                                                std.bytes.load_u32_le(cb, 20u64)
+                                            } else { 99u32 }
+                                        } else { 98u32 }
+                                        " cs_certs=$cs_c dw_err=${win32_abi_core.format_hex_u64(dw_e.to_u64())} chain=${win32_abi_core.format_hex_u64(p_ch)} last_trusted_root=$last_tr"
+                                    } else { "" }
+                                    log_verbose(true, "WTHelperGetProvSignerFromChain(pd=${win32_abi_core.format_hex_u64(rcx)}, idx=$rdx, cntr=$r8, cidx=$r9) -> ${win32_abi_core.format_hex_u64(rax)}$extra")
+                                }
+                            }
                             if (va == W25_MSCOREE_GET_EXEC_HEAP_VA || va == W25_MSCORWKS_CLR_GET_EXEC_HEAP_VA) && act is .Continue { rax } {
                                 .Continue { rax: w25_get_or_create_code_heap_if_pheap(h, rax) }
                             } else {
@@ -11374,6 +11458,13 @@ priv fn dispatch_host_call(
         )
         .MsvcpLegacy(va) if va == win32_msvcp_legacy.DISPATCH_BASE + 151u64 * win32_msvcp_legacy.DISPATCH_STRIDE => {
             .Continue { rax: w1_capture_stack_back_trace(h, (rdx & 0xFFFF_FFFFu64).to_u32(), (r8 & 0xFFFF_FFFFu64).to_u32(), rcx, 0u64).to_u64() }
+        }
+        .Crypt32(va) => {
+            let act = dispatch_ext_target(h, ext_v, target, target_va, rcx, rdx, r8, r9, rsp, mut cpu)
+            if verbose && act is .Continue { rax } {
+                log_verbose_crypt32_wvt(h, va, r8, rax)
+            }
+            act
         }
         other => dispatch_ext_target(h, ext_v, other, target_va, rcx, rdx, r8, r9, rsp, mut cpu)
     }

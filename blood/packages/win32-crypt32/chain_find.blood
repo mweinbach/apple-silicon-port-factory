@@ -770,9 +770,22 @@ pub fn cert_get_certificate_chain(
             eng_anchors_only = true
         }
     }
-    if p_time != 0u64 {
-        set_last_error(ERROR_NOT_SUPPORTED)
-        return WIN32_FALSE
+    let verify_unix: Option<i64> = if p_time != 0u64 {
+        let .Some(ft) = guest_read_u64(p_time) else {
+            set_last_error(ERROR_NOACCESS)
+            return WIN32_FALSE
+        }
+        if ft == 0u64 {
+            .None
+        } else {
+            let .Some(secs) = filetime_to_unix_secs(ft) else {
+                set_last_error(ERROR_INVALID_PARAMETER)
+                return WIN32_FALSE
+            }
+            .Some(secs)
+        }
+    } else {
+        .None
     }
     if p_chain_para != 0u64 {
         let .Some(cb) = guest_read_u32(p_chain_para) else {
@@ -789,12 +802,18 @@ pub fn cert_get_certificate_chain(
         return WIN32_FALSE
     }
     let leaf_der = leaf.der.clone()
-    let leaf_self = !leaf.issuer_der.is_empty() && slices_equal(leaf.issuer_der.view_of(), leaf.subject_der.view_of())
+    let leaf_issuer = leaf.issuer_der.clone()
+    let leaf_subject = leaf.subject_der.clone()
+    let leaf_self = !leaf_issuer.is_empty() && slices_equal(leaf_issuer.view_of(), leaf_subject.view_of())
 
     let chain_certs: Vec<Vec<u8>> = Vec.new()
-    let elem_infos: Vec<u32> = Vec.new()
-    chain_certs.push(leaf_der.clone())
-    elem_infos.push(if leaf_self { CERT_TRUST_IS_SELF_SIGNED } else { 0u32 })
+    let pool_issuers: Vec<Vec<u8>> = Vec.new()
+    let pool_subjects: Vec<Vec<u8>> = Vec.new()
+    let pool_self: Vec<bool> = Vec.new()
+    chain_certs.push(move leaf_der)
+    pool_issuers.push(move leaf_issuer)
+    pool_subjects.push(move leaf_subject)
+    pool_self.push(leaf_self)
 
     if h_additional_store != 0u64 {
         let .Some(inner) = untag_handle(h_additional_store, HCERTSTORE_TAG) else {
@@ -810,13 +829,53 @@ pub fn cert_get_certificate_chain(
                 break
             }
             if state.certs.get_view(va) is .Some(rec) {
-                if !slices_equal(rec.der.view_of(), leaf_der.view_of()) {
-                    chain_certs.push(rec.der.clone())
+                let dup = for existing in chain_certs.view_of() {
+                    if slices_equal(rec.der.view_of(), existing.view_of()) {
+                        break true
+                    }
+                } else { false }
+                if !dup {
                     let is_self = !rec.issuer_der.is_empty() && slices_equal(rec.issuer_der.view_of(), rec.subject_der.view_of())
-                    elem_infos.push(if is_self { CERT_TRUST_IS_SELF_SIGNED } else { 0u32 })
+                    chain_certs.push(rec.der.clone())
+                    pool_issuers.push(rec.issuer_der.clone())
+                    pool_subjects.push(rec.subject_der.clone())
+                    pool_self.push(is_self)
                 }
             }
         }
+    }
+
+    // Build the ordered `CERT_SIMPLE_CHAIN.rgpElement` issuer path starting at
+    // `leaf` (excluding unrelated certificates from `hAdditionalStore`, and
+    // preferring a self-signed root over a cross-signed certificate with the
+    // same subject). Keep the full `chain_certs` pool for `SecTrust` and policy
+    // checks so cross-signed intermediates remain available when needed.
+    let elem_indices: Vec<u64> = Vec.new()
+    let elem_infos: Vec<u32> = Vec.new()
+    let used: Vec<bool> = Vec.with_capacity(chain_certs.len())
+    for _ in 0u64..chain_certs.len() { used.push(false) }
+    used[0] = true
+    elem_indices.push(0u64)
+    elem_infos.push(if leaf_self { CERT_TRUST_IS_SELF_SIGNED } else { 0u32 })
+    let cur_idx: u64 = 0u64
+    while !pool_self[cur_idx] && !pool_issuers[cur_idx].is_empty() && elem_indices.len() < C32_MAX_CHAIN {
+        let want_subj = pool_issuers[cur_idx].view_of()
+        let best: u64 = C32_MAX_CHAIN
+        let best_self = false
+        for j in 1u64..chain_certs.len() {
+            if !used[j] && !pool_subjects[j].is_empty() && slices_equal(pool_subjects[j].view_of(), want_subj) {
+                if best == C32_MAX_CHAIN || (pool_self[j] && !best_self) {
+                    best = j
+                    best_self = pool_self[j]
+                    if best_self { break }
+                }
+            }
+        }
+        if best == C32_MAX_CHAIN { break }
+        used[best] = true
+        elem_indices.push(best)
+        elem_infos.push(if best_self { CERT_TRUST_IS_SELF_SIGNED } else { 0u32 })
+        cur_idx = best
     }
 
     let disable_net = (dw_flags & (CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL | CERT_CHAIN_DISABLE_AIA)) != 0u32
@@ -825,22 +884,22 @@ pub fn cert_get_certificate_chain(
         anchors_only: eng_anchors_only
         allow_network: allow_net
     }
-    let err_status: u32 = match (try verify_chain_der(chain_certs.view_of(), eng_anchors.view_of(), .None, opts)) {
+    let err_status: u32 = match (try verify_chain_der_at(chain_certs.view_of(), eng_anchors.view_of(), .None, verify_unix, opts)) {
         .Ok(v) => if v.trusted { CERT_TRUST_NO_ERROR } else { map_osstatus_to_trust_error(v.osstatus) }
         .Err(_) => CERT_TRUST_IS_UNTRUSTED_ROOT
     }
-    let info_status: u32 = if chain_certs.len() == 1u64 && leaf_self { CERT_TRUST_IS_SELF_SIGNED } else { 0u32 }
+    let info_status: u32 = if elem_indices.len() == 1u64 && leaf_self { CERT_TRUST_IS_SELF_SIGNED } else { 0u32 }
 
-    // Retain the leaf `CERT_CONTEXT` and clone additional-store certificates into
+    // Retain the leaf `CERT_CONTEXT` and clone chain-path certificates into
     // standalone contexts so callers can close `hAdditionalStore` with
     // `CERT_CLOSE_STORE_CHECK_FLAG` while keeping the chain context alive.
-    let elem_vas: Vec<u64> = Vec.with_capacity(chain_certs.len())
+    let elem_vas: Vec<u64> = Vec.with_capacity(elem_indices.len())
     if !bump_cert_ref(mut state, p_cert_context) {
         return WIN32_FALSE
     }
     elem_vas.push(p_cert_context)
-    for i in 1u64..chain_certs.len() {
-        let cloned = cert_create_certificate_context_from_der(mut state, X509_ASN_ENCODING, chain_certs[i].view_of())
+    for i in 1u64..elem_indices.len() {
+        let cloned = cert_create_certificate_context_from_der(mut state, X509_ASN_ENCODING, chain_certs[elem_indices[i]].view_of())
         if cloned == 0u64 {
             for va in elem_vas.view_of() {
                 let _ = release_cert_ref(mut state, va)
@@ -869,6 +928,7 @@ pub fn cert_get_certificate_chain(
         anchors: move eng_anchors
         anchors_only: eng_anchors_only
         allow_network: allow_net
+        verify_unix
     }
     state.chains.insert(ctx_va, move record)
     let _ = guest_write_u64(pp_chain_context, ctx_va)
@@ -1081,10 +1141,11 @@ pub fn cert_verify_certificate_chain_policy(
         anchors_only: chain.anchors_only
         allow_network: chain.allow_network
     }
-    let verdict = match (try verify_chain_der(
+    let verdict = match (try verify_chain_der_at(
         chain.certs.view_of(),
         chain.anchors.view_of(),
         hostname,
+        chain.verify_unix,
         opts,
     )) {
         .Ok(v) => v

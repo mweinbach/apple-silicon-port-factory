@@ -504,12 +504,15 @@ priv fn try_dispatch_crypt32_hook(h: RunnerHandle, ext: ExtHandle, va: u64, rcx:
                 .map { move v => DispatchAction.Continue(v.cast_unsigned().to_u64()) }
         }
         .WinVerifyTrust | .WinVerifyTrustEx => {
-            // Route WTD_CHOICE_BLOB (3) and WTD_STATEACTION_CLOSE (2) or any
-            // state-action-verify with non-file subject to `win32-wintrust-ext`.
-            let use_ext = if r8 != 0u64 && runner_subpage_probe(h, r8, 0x38u64, false) {
-                let choice = port_guest_mem.GuestMemSys.rd_u32(r8 + 0x20u64)
-                let sact = port_guest_mem.GuestMemSys.rd_u32(r8 + 0x30u64)
-                choice == 3u32 || choice == 4u32 || choice == 5u32 || sact == 2u32
+            // Route non-file subjects (`WTD_CHOICE_BLOB`/`SIGNER`/`CERT`) and
+            // stateful `WTD_STATEACTION_VERIFY` (1) / `CLOSE` (2) calls to
+            // `win32-wintrust-ext` so `hWVTStateData` shares one handle table
+            // with `WTHelperProvDataFromStateData`.
+            let hdr: [u8; 0x14] = [0u8; 0x14]
+            let use_ext = if r8 != 0u64 && r8 <= std.u64.MAX - 0x20u64 && runner_subpage_read(h, r8 + 0x20u64, mut hdr) {
+                let choice = std.bytes.load_u32_le(hdr, 0u64)
+                let sact = std.bytes.load_u32_le(hdr, 0x10u64)
+                choice == 3u32 || choice == 4u32 || choice == 5u32 || sact == 1u32 || sact == 2u32
             } else { false }
             if use_ext && !(rhc_is_ext_server_thread() && com_shared_lookup(RHC_IN_WTE, 0u64).is_some()) {
                 if call_shard_internal(WSHARD_NTDLL, RHC_GATE_WTE, RHC_WTE_INTERNAL_BASE, 0u64, rcx, rdx, r8, r9, rsp) is .Some(rax) {

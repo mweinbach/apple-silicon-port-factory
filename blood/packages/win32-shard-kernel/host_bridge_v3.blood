@@ -688,3 +688,121 @@ priv fn wb_v3_has_configured_mount_under(
     }
     false
 }
+
+priv const WB_WPM_MEM_COMMIT: u32 = 0x1000u32
+priv const WB_WPM_PAGE_GUARD: u32 = 0x100u32
+priv const WB_WPM_PAGE_MOD_MASK: u32 = 0x600u32
+priv const WB_WPM_PAGE_EXECUTE: u32 = 0x10u32
+priv const WB_WPM_PAGE_EXECUTE_READ: u32 = 0x20u32
+priv const WB_WPM_PAGE_EXECUTE_READWRITE: u32 = 0x40u32
+priv const WB_WPM_MAX_REGIONS: u64 = 4096u64
+
+priv fn wb_vm_flush_icache(
+    addr: u64,
+    size: u64,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_VM_FLUSH_ICACHE)
+    req.a0 = 0u64
+    req.a1 = addr
+    req.a2 = size
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let _ = port_wave_abi.host_call(mut req, mut rep)
+}
+
+priv fn wb_wpm_is_writable_base(base_p: u32) -> bool {
+    base_p == 0x04u32 || base_p == 0x08u32 || base_p == 0x40u32 || base_p == 0x80u32
+}
+
+/// `WriteProcessMemory` copy helper implementing standard Windows semantics:
+/// writes directly when the destination is already writable, or temporarily
+/// upgrades committed `PAGE_EXECUTE` / `PAGE_EXECUTE_READ` (non-`PAGE_GUARD`)
+/// regions to `PAGE_EXECUTE_READWRITE` before restoring their exact original
+/// protections and flushing the instruction cache. Rejects `PAGE_NOACCESS`,
+/// `PAGE_READONLY`, `PAGE_GUARD` (without consuming the guard), and uncommitted
+/// pages atomically before modifying any protection or guest byte.
+priv fn wb_write_process_memory_io(
+    addr: u64,
+    buf: u64,
+    size: u64,
+) -> Result<u64, u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
+} {
+    if size == 0u64 { return .Ok(0u64) }
+    let .Ok(end_addr) = try std.u64.checked_add(addr, size) else {
+        return .Err(WB_ERR_NOACCESS)
+    }
+    let .Ok(end_plus) = try std.u64.checked_add(end_addr, 0xFFFu64) else {
+        return .Err(WB_ERR_NOACCESS)
+    }
+    let end_page = end_plus & 0xFFFF_FFFF_FFFF_F000u64
+    let bytes = match wb_safe_read_io(buf, size) {
+        .Some(b) => move b
+        .None => return .Err(WB_ERR_NOACCESS)
+    }
+    if win32_rt_base.GuestIo.write_from(addr, bytes.view_of()) {
+        wb_vm_flush_icache(addr, size)
+        return .Ok(size)
+    }
+    let upgrades: Vec<(u64, u64, u32, u32)> = []
+    let cur = addr & 0xFFFF_FFFF_FFFF_F000u64
+    while cur < end_page {
+        let qreq = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_MEM_QUERY_REGION)
+        qreq.a0 = cur
+        let qrep = port_wave_abi.WaveHostRep.zero()
+        if port_wave_abi.host_call(mut qreq, mut qrep) != port_wave_abi.WAVE_HOST_OK {
+            return .Err(WB_ERR_NOACCESS)
+        }
+        let rbase = qrep.r0
+        let rsz = qrep.r1
+        let state = wb_u32_lo(qrep.r2)
+        let prot = wb_u32_lo(qrep.r2 >> 32u64)
+        if rsz == 0u64 || state != WB_WPM_MEM_COMMIT || (prot & WB_WPM_PAGE_GUARD) != 0u32 {
+            return .Err(WB_ERR_NOACCESS)
+        }
+        let reg_end = std.u64.saturating_add(rbase, rsz)
+        let step_end = std.num.min(reg_end, end_page)
+        if step_end <= cur {
+            return .Err(WB_ERR_NOACCESS)
+        }
+        let base_p = prot & 0xFFu32
+        if !wb_wpm_is_writable_base(base_p) {
+            if base_p != WB_WPM_PAGE_EXECUTE && base_p != WB_WPM_PAGE_EXECUTE_READ {
+                return .Err(WB_ERR_NOACCESS)
+            }
+            if upgrades.len() >= WB_WPM_MAX_REGIONS {
+                return .Err(WB_ERR_NOACCESS)
+            }
+            let tmp_prot = WB_WPM_PAGE_EXECUTE_READWRITE | (prot & WB_WPM_PAGE_MOD_MASK)
+            upgrades.push((cur, step_end - cur, prot, tmp_prot))
+        }
+        cur = step_end
+    }
+    if upgrades.is_empty() {
+        return .Err(WB_ERR_NOACCESS)
+    }
+    let applied: u64 = 0u64
+    let prot_ok = for i in 0u64..upgrades.len() {
+        let seg = upgrades[i]
+        if !wb_vm_protect(seg.0, seg.1, seg.3) {
+            break false
+        }
+        applied += 1u64
+    } else { true }
+    let wrote = if prot_ok {
+        win32_rt_base.GuestIo.write_from(addr, bytes.view_of())
+    } else {
+        false
+    }
+    while applied > 0u64 {
+        applied -= 1u64
+        let seg = upgrades[applied]
+        let _ = wb_vm_protect(seg.0, seg.1, seg.2)
+    }
+    if !wrote {
+        return .Err(WB_ERR_NOACCESS)
+    }
+    wb_vm_flush_icache(addr, size)
+    .Ok(size)
+}
