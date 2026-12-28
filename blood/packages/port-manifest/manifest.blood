@@ -317,6 +317,168 @@ impl std.Eq for NativeModuleSpec {
     }
 }
 
+/// Declarative host-side synchronization hook declared under `[[runtime.sync_hooks]]`.
+///
+/// Only activates when the mapped executable matches both `exe_size` and lowercase
+/// 64-hex `exe_sha256` (and `--no-game-hooks` is not passed).
+@derive(Eq, Show)
+pub enum SyncHookSpec {
+    /// Serializes a guest ready-byte store and `WakeAllConditionVariable` under the
+    /// accompanying exclusive `SRWLOCK` to close lost-wakeup windows.
+    SrwCvNotify {
+        rva: u64
+        exe_size: u64
+        exe_sha256: str
+        ready_off: u64
+        cond_off: u64
+        lock_off: u64
+    }
+    /// Zeroes the initial guest spin count for a contiguous strided set of mutexes
+    /// while preserving original spin counts for all other callers of the initializer.
+    InitMutexZeroSpins {
+        rva: u64
+        exe_size: u64
+        exe_sha256: str
+        spin_off: u64
+        first_lock_rva: u64
+        stride: u64
+        count: u64
+    }
+}
+
+priv struct PendingSyncHook {
+    kind: Option<str> = .None
+    rva: Option<u64> = .None
+    exe_size: Option<u64> = .None
+    exe_sha256: Option<str> = .None
+    ready_off: Option<u64> = .None
+    cond_off: Option<u64> = .None
+    lock_off: Option<u64> = .None
+    spin_off: Option<u64> = .None
+    first_lock_rva: Option<u64> = .None
+    stride: Option<u64> = .None
+    count: Option<u64> = .None
+}
+
+priv fn parse_toml_u64(raw: str) -> Option<u64> {
+    let uq = unquote(raw.trim())
+    let t = uq.trim()
+    if t.is_empty() { return .None }
+    let (radix, start): (u64, u64) = if t.starts_with("0x") || t.starts_with("0X") {
+        (16u64, 2u64)
+    } else {
+        (10u64, 0u64)
+    }
+    let val: u64 = 0u64
+    let digits: u64 = 0u64
+    let prev_us = false
+    for i in start..t.len() {
+        let b = t.byte(i)
+        if b == '_' {
+            if digits == 0u64 || prev_us { return .None }
+            prev_us = true
+            continue
+        }
+        prev_us = false
+        let d: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if radix == 16u64 && b >= 'a' && b <= 'f' {
+            (b - 'a').to_u64() + 10u64
+        } else if radix == 16u64 && b >= 'A' && b <= 'F' {
+            (b - 'A').to_u64() + 10u64
+        } else {
+            return .None
+        }
+        let .Ok(scaled) = try port_bytes.checked_mul_u64(val, radix) else { return .None }
+        let .Ok(next) = try port_bytes.checked_add_u64(scaled, d) else { return .None }
+        val = next
+        digits += 1u64
+    }
+    if digits == 0u64 || prev_us { .None } else { .Some(val) }
+}
+
+priv fn normalize_sha256_hex(raw: str) -> Option<str> {
+    let uq = unquote(raw.trim())
+    let t = uq.trim()
+    if t.len() != 64u64 { return .None }
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0u64..64u64 {
+        let b = t.byte(i)
+        if (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') {
+            out.push_byte(b)
+        } else if b >= 'A' && b <= 'F' {
+            out.push_byte(b + 32u8)
+        } else {
+            return .None
+        }
+    }
+    (try std.bytes.Bytes.into_str(move out)).ok()
+}
+
+priv fn format_toml_hex(v: u64) -> str {
+    if v == 0u64 { return "0x0" }
+    let hex_digits = "0123456789abcdef"
+    let rev: [u8; 16] = [0u8; 16]
+    let n: u64 = 0u64
+    let cur = v
+    while cur > 0u64 {
+        rev[n] = hex_digits.byte(cur & 15u64)
+        cur = cur >> 4u32
+        n += 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(n + 2u64)
+    out.push_str("0x")
+    while n > 0u64 {
+        n -= 1u64
+        out.push_byte(rev[n])
+    }
+    (try std.bytes.Bytes.into_str(move out)).ok() ?? "0x0"
+}
+
+priv fn flush_pending_sync_hook(mut m: GameManifest, mut pending: Option<PendingSyncHook>) {
+    let .Some(p) = std.mem.take(mut pending) else { return }
+    let .Some(kind_raw) = p.kind else { return }
+    let .Some(rva) = p.rva else { return }
+    let .Some(exe_size) = p.exe_size else { return }
+    let .Some(exe_sha256) = p.exe_sha256 else { return }
+    if rva == 0u64 || exe_size == 0u64 { return }
+    match port_manifest.to_ascii_lower(kind_raw) {
+        "srw_cv_notify" => {
+            let .Some(ready_off) = p.ready_off else { return }
+            let .Some(cond_off) = p.cond_off else { return }
+            let .Some(lock_off) = p.lock_off else { return }
+            if cond_off == lock_off || ready_off == cond_off || ready_off == lock_off { return }
+            m.sync_hooks.push(.SrwCvNotify { rva, exe_size, exe_sha256, ready_off, cond_off, lock_off })
+        }
+        "init_mutex_zero_spins" => {
+            let .Some(spin_off) = p.spin_off else { return }
+            let .Some(first_lock_rva) = p.first_lock_rva else { return }
+            let .Some(stride) = p.stride else { return }
+            let .Some(count) = p.count else { return }
+            if spin_off < 16u64 || first_lock_rva == 0u64 || count == 0u64 { return }
+            m.sync_hooks.push(.InitMutexZeroSpins { rva, exe_size, exe_sha256, spin_off, first_lock_rva, stride, count })
+        }
+        _ => {}
+    }
+}
+
+priv fn apply_sync_hook_field(mut p: PendingSyncHook, raw_key: str, raw_val: str) {
+    match port_manifest.to_ascii_lower(raw_key.trim()) {
+        "kind" => p.kind = .Some(unquote(raw_val).trim())
+        "rva" => p.rva = parse_toml_u64(raw_val)
+        "exe_size" => p.exe_size = parse_toml_u64(raw_val)
+        "exe_sha256" => p.exe_sha256 = normalize_sha256_hex(raw_val)
+        "ready_off" => p.ready_off = parse_toml_u64(raw_val)
+        "cond_off" => p.cond_off = parse_toml_u64(raw_val)
+        "lock_off" => p.lock_off = parse_toml_u64(raw_val)
+        "spin_off" => p.spin_off = parse_toml_u64(raw_val)
+        "first_lock_rva" => p.first_lock_rva = parse_toml_u64(raw_val)
+        "stride" => p.stride = parse_toml_u64(raw_val)
+        "count" => p.count = parse_toml_u64(raw_val)
+        _ => {}
+    }
+}
+
 /// Declarative per-game manifest loaded from `games/<id>/game.toml` or an `.app` bundle.
 pub struct GameManifest {
     // [app]
@@ -346,6 +508,7 @@ pub struct GameManifest {
     pub plugin_dirs: Vec<str> = []
     pub extra_dlls: Vec<str> = []
     pub extra_shards: Vec<str> = []
+    pub sync_hooks: Vec<SyncHookSpec> = []
 
     // [dlls]
     pub dlls: Map<str, port_manifest.dll_map.DllRoute> = Map.new()
@@ -395,6 +558,7 @@ impl std.Eq for GameManifest {
             && a.plugin_dirs == b.plugin_dirs
             && a.extra_dlls == b.extra_dlls
             && a.extra_shards == b.extra_shards
+            && a.sync_hooks == b.sync_hooks
             && map_eq(a.dlls, b.dlls)
             && map_eq(a.native_modules, b.native_modules)
             && map_eq(a.middleware, b.middleware)
@@ -533,6 +697,7 @@ pub fn GameManifest.parse(text: str) -> GameManifest {
     let arr_sec = ""
     let arr_key = ""
     let arr_buf = ""
+    let pending_hook: Option<PendingSyncHook> = .None
 
     port_manifest.for_each_line(text) { raw_line =>
         let stripped = strip_comment(raw_line)
@@ -552,8 +717,21 @@ pub fn GameManifest.parse(text: str) -> GameManifest {
             return
         }
 
+        if port_manifest.strip_prefix_view(line, "[[") is .Some(after_ll) {
+            if port_manifest.strip_suffix_view(after_ll, "]]") is .Some(sec) {
+                flush_pending_sync_hook(mut m, mut pending_hook)
+                let norm_sec = normalize_section(sec)
+                section = "[[$norm_sec]]"
+                if norm_sec == "runtime.sync_hooks" {
+                    pending_hook = .Some(PendingSyncHook {})
+                }
+                return
+            }
+        }
+
         if port_manifest.strip_prefix_view(line, "[") is .Some(after_l) {
             if port_manifest.strip_suffix_view(after_l, "]") is .Some(sec) {
+                flush_pending_sync_hook(mut m, mut pending_hook)
                 section = normalize_section(sec)
                 return
             }
@@ -571,12 +749,21 @@ pub fn GameManifest.parse(text: str) -> GameManifest {
             return
         }
 
+        if section == "[[runtime.sync_hooks]]" {
+            if std.mem.take(mut pending_hook) is .Some(ph) {
+                apply_sync_hook_field(mut ph, key, val_trimmed)
+                pending_hook = .Some(move ph)
+            }
+            return
+        }
+
         apply_entry(mut m, section, key, val_trimmed)
     }
 
     if has_pending {
         apply_entry(mut m, arr_sec, arr_key, arr_buf)
     }
+    flush_pending_sync_hook(mut m, mut pending_hook)
     m
 }
 
@@ -858,6 +1045,33 @@ pub fn GameManifest.to_toml(m: GameManifest) -> str {
         push_string_array(mut out, "plugin_dirs", m.plugin_dirs)
         push_string_array(mut out, "extra_dlls", m.extra_dlls)
         push_string_array(mut out, "extra_shards", m.extra_shards)
+    }
+
+    for i in 0u64..m.sync_hooks.len() {
+        if wrote { out.push("\n") }
+        out.push("[[runtime.sync_hooks]]\n")
+        wrote = true
+        match m.sync_hooks[i] {
+            .SrwCvNotify { rva, exe_size, exe_sha256, ready_off, cond_off, lock_off } => {
+                out.push("kind = \"srw_cv_notify\"\n")
+                out.push("rva = ${format_toml_hex(rva)}\n")
+                out.push("exe_size = $exe_size\n")
+                out.push("exe_sha256 = \"$exe_sha256\"\n")
+                out.push("ready_off = ${format_toml_hex(ready_off)}\n")
+                out.push("cond_off = ${format_toml_hex(cond_off)}\n")
+                out.push("lock_off = ${format_toml_hex(lock_off)}\n")
+            }
+            .InitMutexZeroSpins { rva, exe_size, exe_sha256, spin_off, first_lock_rva, stride, count } => {
+                out.push("kind = \"init_mutex_zero_spins\"\n")
+                out.push("rva = ${format_toml_hex(rva)}\n")
+                out.push("exe_size = $exe_size\n")
+                out.push("exe_sha256 = \"$exe_sha256\"\n")
+                out.push("spin_off = ${format_toml_hex(spin_off)}\n")
+                out.push("first_lock_rva = ${format_toml_hex(first_lock_rva)}\n")
+                out.push("stride = ${format_toml_hex(stride)}\n")
+                out.push("count = $count\n")
+            }
+        }
     }
 
     let mw_keys = port_manifest.sorted_map_keys(m.middleware)

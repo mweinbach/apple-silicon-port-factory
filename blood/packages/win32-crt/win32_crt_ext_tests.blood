@@ -577,6 +577,17 @@ test "wide printf, vsscanf, vswscanf, sys_errlist, and standalone fopen ENOSYS" 
         assert n == 11i32
         assert win32_rt_base.read_wstr_u16(out_va, 64)? == "val=42 s=hi"
 
+        // Wide `LEGACY_VSPRINTF_NULL_TERMINATION` exact fit (`units == count`), overflow, precedence, and `0 -> -2`.
+        let w_leg = CRT_PRINTF_LEGACY_VSPRINTF_NULL_TERMINATION | CRT_PRINTF_LEGACY_WIDE_SPECIFIERS
+        port_guest_mem.wr_u16(out_va + 22, 0x5A5Au16)?
+        assert crt_stdio_common_vswprintf(mut state, w_leg, out_va, 11, page + 0, 0, page + 256) == 11i32
+        assert port_guest_mem.rd_u16(out_va + 20)? == 0x0069u16
+        assert port_guest_mem.rd_u16(out_va + 22)? == 0x5A5Au16
+        assert crt_stdio_common_vswprintf(mut state, w_leg | CRT_PRINTF_STANDARD_SNPRINTF_BEHAVIOR, out_va, 5, page + 0, 0, page + 256) == -1i32
+        assert port_guest_mem.rd_u16(out_va + 8)? == 0x0034u16
+        assert crt_stdio_common_vswprintf(mut state, CRT_PRINTF_LEGACY_WIDE_SPECIFIERS, out_va, 5, page + 0, 0, page + 256) == -2i32
+        assert win32_rt_base.read_wstr_u16(out_va, 64)? == "val="
+
         let ns = crt_stdio_common_vsnwprintf_s(mut state, opts, out_va, 6, CRT_TRUNCATE, page + 0, 0, page + 256)
         assert ns == -1i32
         assert win32_rt_base.read_wstr_u16(out_va, 64)? == "val=4"

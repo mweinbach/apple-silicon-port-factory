@@ -1,0 +1,449 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Game-agnostic unit tests for declarative `[[runtime.sync_hooks]]`,
+/// `--no-game-hooks` / `--no-aw2-hooks`, and unregistered `.Builtin` DLL routing.
+namespace port_runner
+
+priv fn sync_hook_notify_worker(
+    move h: RunnerHandle,
+    slot: u32,
+    obj_va: u64,
+    move done: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { port_guest_mem.GuestMemSys, std.sys.Clock } {
+    defer {
+        close_runner_handle(move h)
+        std.sync.Shared.release_atomic(move done)
+    }
+    let act = dispatch_sync_hook(h, slot, obj_va, 0u64)
+    if act is .Continue { rax: 0u64 } {
+        std.sync.Shared.with(done) { a => a.store(1u64, .Release) }
+    } else {
+        std.sync.Shared.with(done) { a => a.store(2u64, .Release) }
+    }
+}
+
+test "w27_sync_hooks_cli_resolution_dispatch_and_builtin_overlay_route" {
+    // 1. CLI parsing for `--no-game-hooks` and legacy alias `--no-aw2-hooks`.
+    let def_args: [str; 2] = ["--pe", "app.exe"]
+    assert (try parse_args(def_args)) is .Ok(.Run(cfg)) && !cfg.no_game_hooks
+    let ngh_args: [str; 3] = ["--pe", "app.exe", "--no-game-hooks"]
+    assert (try parse_args(ngh_args)) is .Ok(.Run(cfg)) && cfg.no_game_hooks
+    let alias_args: [str; 3] = ["--pe", "app.exe", "--no-aw2-hooks"]
+    assert (try parse_args(alias_args)) is .Ok(.Run(cfg)) && cfg.no_game_hooks
+
+    // 2. Unregistered `.Builtin` routes fall through to `.DiskOnly` so overlay-hooked
+    //    guest DLLs are not masked by empty synthetic builtins.
+    let tsv: Set<str> = Set.new()
+    let rt = port_manifest.dll_map.DllRoutingTable.from_legacy_override_spec(
+        .Some("overlay_sdk.dll=builtin,d3d12.dll=builtin,native_auth.dll=builtin"),
+    )
+    assert resolve_load_dll_plan(rt, "overlay_sdk.dll", tsv, false)
+        is .Some((_, .DiskOnly { disk_name: "overlay_sdk.dll" }))
+    assert resolve_load_dll_plan(rt, "d3d12.dll", tsv, false)
+        is .Some((_, .BuiltinFirst { target: "d3d12.dll", fallback_disk: false }))
+    assert resolve_load_dll_plan(rt, "native_auth.dll", tsv, true)
+        is .Some((_, .BuiltinFirst { target: "native_auth.dll", fallback_disk: false }))
+
+    // 3. Band resolution & SHA-256-verified resolution.
+    assert resolve_dispatch_va(sync_hook_va(0u32)) == .Some(.SyncHook(0u32))
+    assert dispatch_target_label(.SyncHook(3u32)) == "runner!sync_hook#3"
+    assert resolve_dispatch_va(BAND_SYNC_HOOK_BASE + MAX_SYNC_HOOKS * BAND_STRIDE).is_none()
+
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        port_wave_abi.WaveHostSys,
+        RunnerSyms,
+        WaveShardFfi,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+        win32_d2d.DWriteAppleFfi,
+        shader_tools.DxcDylibSys,
+        win32_vulkan.MoltenVkSys,
+        OutputSink.Discard,
+    } {
+        let exe_bytes = b"sample-pe-image-payload-for-sync-hook-test"
+        let exe_sha = sha256_hex_lower(exe_bytes)
+        let wrong_sha = "0000000000000000000000000000000000000000000000000000000000000000"
+        let specs: Vec<port_manifest.manifest.SyncHookSpec> = [
+            .SrwCvNotify {
+                rva: 0x1000u64,
+                exe_size: exe_bytes.len(),
+                exe_sha256: exe_sha.clone(),
+                ready_off: 0x10u64,
+                cond_off: 0x20u64,
+                lock_off: 0x28u64,
+            },
+            // Duplicate RVA -> skipped.
+            .SrwCvNotify {
+                rva: 0x1000u64,
+                exe_size: exe_bytes.len(),
+                exe_sha256: exe_sha.clone(),
+                ready_off: 0x11u64,
+                cond_off: 0x20u64,
+                lock_off: 0x28u64,
+            },
+            // Out-of-bounds RVA -> skipped.
+            .SrwCvNotify {
+                rva: 0x9000u64,
+                exe_size: exe_bytes.len(),
+                exe_sha256: exe_sha.clone(),
+                ready_off: 0x10u64,
+                cond_off: 0x20u64,
+                lock_off: 0x28u64,
+            },
+            // Wrong size -> skipped.
+            .SrwCvNotify {
+                rva: 0x2000u64,
+                exe_size: exe_bytes.len() + 1u64,
+                exe_sha256: exe_sha.clone(),
+                ready_off: 0x10u64,
+                cond_off: 0x20u64,
+                lock_off: 0x28u64,
+            },
+            // Wrong SHA-256 -> skipped.
+            .SrwCvNotify {
+                rva: 0x3000u64,
+                exe_size: exe_bytes.len(),
+                exe_sha256: wrong_sha,
+                ready_off: 0x10u64,
+                cond_off: 0x20u64,
+                lock_off: 0x28u64,
+            },
+            .InitMutexZeroSpins {
+                rva: 0x4000u64,
+                exe_size: exe_bytes.len(),
+                exe_sha256: exe_sha,
+                spin_off: 0x10u64,
+                first_lock_rva: 0x5000u64,
+                stride: 0x40u64,
+                count: 2u64,
+            },
+        ]
+        assert resolve_manifest_sync_hooks(specs.view_of(), exe_bytes, 0x1000_0000u64, 0x8000u64, true).is_empty()
+        let resolved = resolve_manifest_sync_hooks(specs.view_of(), exe_bytes, 0x1000_0000u64, 0x8000u64, false)
+        assert resolved.len() == 2
+        assert resolved[0].0 == 0x1000_1000u64
+        assert resolved[1].0 == 0x1000_4000u64
+
+        // 4. `InitMutexZeroSpins` and concurrent `SrwCvNotify` dispatch on live runner handle.
+        let tmp = std.r#test.TempDir.with_prefix("pr-sync-hooks-")?
+        defer { let _ = (try tmp.close()).is_ok() }
+        let lim = RunLimits.new(.Some(100_000u64), .None, std.sys.Clock.now())
+        let (h, spawn_ch) = make_test_runner_handle(tmp.path(), 2u32, true, lim)?
+        defer {
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_runner_state(h)
+            close_runner_handle(move h)
+        }
+        let ps = host_page_bytes()
+        let page = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, ps)).is_ok() }
+
+        // Unaligned base (`+3`) verifies unaligned guest reads/writes.
+        let pool_base = page + 0x103u64
+        let stride: u64 = 0x30u64
+        let live_hooks: [(u64, ResolvedSyncHook); 2] = [
+            (0x1000_1000u64, .SrwCvNotify { ready_off: 0x05u64, cond_off: 0x10u64, lock_off: 0x18u64 }),
+            (0x1000_4000u64, .InitMutexZeroSpins { spin_off: 0x10u64, first_lock_va: pool_base, stride, count: 2u64 }),
+        ]
+        assert install_resolved_sync_hooks(h, live_hooks) == 2u64
+
+        let lock0 = pool_base
+        let lock1 = pool_base + stride
+        let lock2 = pool_base + stride * 2u64
+        let lock_mid = pool_base + 0x10u64
+        let locks: [(u64, u32); 4] = [(lock0, 0u32), (lock1, 0u32), (lock2, 80u32), (lock_mid, 80u32)]
+        for i in 0u64..locks.len() {
+            let va = locks[i].0
+            port_guest_mem.wr_u8(va - 1u64, 0xCCu8)?
+            port_guest_mem.wr_u64(va, 0xDEAD_BEEF_CAFE_BABEu64)?
+            port_guest_mem.wr_u64(va + 8u64, 0x1122_3344_5566_7788u64)?
+            port_guest_mem.wr_u32(va + 0x10u64, 0x9999u32)?
+            port_guest_mem.wr_u8(va + 0x14u64, 0xDDu8)?
+            assert dispatch_sync_hook(h, 1u32, va, 80u64) is .Continue { rax: 1u64 }
+            assert port_guest_mem.rd_u8(va - 1u64)? == 0xCCu8
+            assert port_guest_mem.rd_u64(va)? == 0u64
+            assert port_guest_mem.rd_u64(va + 8u64)? == 0u64
+            assert port_guest_mem.rd_u32(va + 0x10u64)? == locks[i].1
+            assert port_guest_mem.rd_u8(va + 0x14u64)? == 0xDDu8
+        }
+
+        // `SrwCvNotify` must wait until the exclusive SRW lock is released, then publish
+        // `ready = 1` and wake the waiter parked in `sleep_cv_srw_unlocked`.
+        let obj = page + 0x400u64
+        let ready_va = obj + 0x05u64
+        let cv_va = obj + 0x10u64
+        let srw_va = obj + 0x18u64
+        port_guest_mem.wr_u8(ready_va, 0u8)?
+        win32_kernel32.initialize_condition_variable(cv_va)
+        win32_kernel32.initialize_srw_lock(srw_va)
+        assert acquire_guest_lock_unlocked(h, 1u8, srw_va, "test") is .Continue { rax: 0u64 }
+
+        let h_mu = std.sync.Mutex.new(share_runner_handle(h))
+        defer close_runner_handle_mutex(move h_mu)
+        let done = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move done)
+        scope {
+            let t = fork {
+                let wh = h_mu.with { inner => share_runner_handle(inner) }
+                let ds = std.sync.Shared.share(done)
+                sync_hook_notify_worker(move wh, 0u32, obj, move ds)
+            }
+            sleep_brief_ns(10_000_000u64)
+            assert (std.sync.Shared.with(done) { a => a.load(.Acquire) }) == 0u64
+            assert port_guest_mem.GuestMemSys.rd_u8(ready_va) == 0u8
+            let wr = sleep_cv_srw_unlocked(h, cv_va, srw_va, 5_000u32, 0u32)
+            assert wr is .Done(1u32)
+            assert port_guest_mem.GuestMemSys.rd_u8(ready_va) == 1u8
+            win32_kernel32.release_srw_lock_exclusive(srw_va)
+            notify_lock_all(h, srw_va)
+            std.tasks.Task.join_ok(move t)
+        }
+        assert (std.sync.Shared.with(done) { a => a.load(.Acquire) }) == 1u64
+    }
+}
+
+priv const W27_TEST_SEND_MSG_VA: u64 = 0xFFFF_4000_2600_0000u64
+
+priv fn w27_log_clear(log_va: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u64(log_va, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(log_va + 8u64, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(log_va + 16u64, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(log_va + 24u64, 0u64)
+}
+
+priv fn w27_entry_eq(
+    log_va: u64,
+    idx: u64,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let base = log_va + 32u64 + idx * 40u64
+    port_guest_mem.GuestMemSys.rd_u64(base) == va
+        && port_guest_mem.GuestMemSys.rd_u64(base + 8u64) == rcx
+        && port_guest_mem.GuestMemSys.rd_u64(base + 16u64) == rdx
+        && port_guest_mem.GuestMemSys.rd_u64(base + 24u64) == r8
+        && port_guest_mem.GuestMemSys.rd_u64(base + 32u64) == r9
+}
+
+priv layer W27RecordW2Dispatch(
+    move h: RunnerHandle,
+    log_va: u64,
+): W2Dispatch needs { RunnerHostServices, RunnerThreadLocal } {
+    defer close_runner_handle(move h)
+    fn call_w2_direct(
+        _slot: u64, _va: u64,
+        _rcx: u64, _rdx: u64, _r8: u64, _r9: u64, _rsp: u64,
+        _x0: u64, _x1: u64, _x2: u64, _x3: u64,
+    ) -> W2CallOutcome { .InitFail("w27-test") }
+
+    fn call_w2_shard(
+        _sid: u8, _host_ctx: u64, va: u64,
+        rcx: u64, rdx: u64, r8: u64, r9: u64, _rsp: u64,
+        _x0_lo: u64, _x0_hi: u64, _x1_lo: u64, _x1_hi: u64,
+        _x2_lo: u64, _x2_hi: u64, _x3_lo: u64, _x3_hi: u64,
+    ) -> W2CallOutcome {
+        let idx = port_guest_mem.GuestMemSys.rd_u64(log_va)
+        let base = log_va + 32u64 + idx * 40u64
+        port_guest_mem.GuestMemSys.wr_u64(base, va)
+        port_guest_mem.GuestMemSys.wr_u64(base + 8u64, rcx)
+        port_guest_mem.GuestMemSys.wr_u64(base + 16u64, rdx)
+        port_guest_mem.GuestMemSys.wr_u64(base + 24u64, r8)
+        port_guest_mem.GuestMemSys.wr_u64(base + 32u64, r9)
+        port_guest_mem.GuestMemSys.wr_u64(log_va, idx + 1u64)
+        let op = port_guest_mem.GuestMemSys.rd_u64(log_va + 8u64)
+        let match_msg = port_guest_mem.GuestMemSys.rd_u64(log_va + 16u64)
+        let target_hw = port_guest_mem.GuestMemSys.rd_u64(log_va + 24u64)
+        if va == W27_TEST_SEND_MSG_VA && op != 0u64 && rdx == match_msg && r8 == 1u64 {
+            with_uga_slot(h) { mut slot =>
+                if !slot.is_empty() {
+                    if op == 1u64 { slot[0].ext.focus_hwnd = target_hw }
+                    else if op == 2u64 { slot[0].ext.fg_hwnd = target_hw }
+                }
+            }
+        }
+        .Continue(0u64)
+    }
+
+    fn call_w2_shard_contains(sid: u8, va: u64) -> bool {
+        sid == WSHARD_USER32
+            && (va == W27_TEST_SEND_MSG_VA
+                || va == W25_U32_INT_BRIDGE_BASE + 31u64 * 16u64
+                || va == W25_U32_INT_BRIDGE_BASE + 22u64 * 16u64)
+    }
+}
+
+test "w27_show_window_activation_and_focus_sequence" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        port_wave_abi.WaveHostSys,
+        RunnerSyms,
+        WaveShardFfi,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+        win32_d2d.DWriteAppleFfi,
+        shader_tools.DxcDylibSys,
+        win32_vulkan.MoltenVkSys,
+        OutputSink.Discard,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("pr-show-act-")?
+        defer { let _ = (try tmp.close()).is_ok() }
+        let lim = RunLimits.new(.Some(100_000u64), .None, std.sys.Clock.now())
+        let (h, spawn_ch) = make_test_runner_handle(tmp.path(), 2u32, true, lim)?
+        defer {
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_runner_state(h)
+            close_runner_handle(move h)
+        }
+        let ps = host_page_bytes()
+        let page = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, ps)).is_ok() }
+
+        let log_va = page + 0x400u64
+        let shell_va = W25_U32_INT_BRIDGE_BASE + 31u64 * 16u64
+        let focus_va = W25_U32_INT_BRIDGE_BASE + 22u64 * 16u64
+        let reg_ok = with_mapper(h) { mut slot =>
+            if std.mem.take(mut slot) is .Some(m) {
+                m.registry.register_export("user32.dll", .Name("SendMessageW"), .FnPtr(W27_TEST_SEND_MSG_VA))
+                slot = .Some(move m)
+                true
+            } else { false }
+        }
+        assert reg_ok
+
+        provide {
+            RunnerRuntimeClock,
+            RunnerStdioSink,
+            RunnerExternalHandleHook(share_runner_handle(h)),
+            RunnerModuleInfoHooks(share_runner_handle(h)),
+            win32_crt.CrtAllocator.Unavailable,
+            RunnerCrtStdio,
+            RunnerEventSignaler(share_runner_handle(h)),
+            RunnerComRegistry(share_runner_handle(h)),
+            RunnerChainHooks(share_runner_handle(h)),
+            x86_exec.JitRunner.Disabled,
+            RunnerJitObsNone,
+            RunnerThreadLocalNone,
+            W27RecordW2Dispatch(share_runner_handle(h), log_va),
+            ExtDispatchEmpty,
+        } {
+            let cls_va = page + 0x10u64
+            let cls_bytes = std.bytes.of_str("W27ActCls")
+            for i in 0u64..cls_bytes.len() { port_guest_mem.GuestMemSys.wr_u8(cls_va + i, cls_bytes[i]) }
+            port_guest_mem.GuestMemSys.wr_u8(cls_va + cls_bytes.len(), 0u8)
+            let wc_va = page + 0x40u64
+            for i in 0u64..72u64 { port_guest_mem.GuestMemSys.wr_u8(wc_va + i, 0u8) }
+            port_guest_mem.GuestMemSys.wr_u64(wc_va + 8u64, 0x1400_1000u64)
+            port_guest_mem.GuestMemSys.wr_u64(wc_va + 64u64, cls_va)
+            let atom = with_uga_slot(h) { mut slot =>
+                if !slot.is_empty() { win32_user_gdi_advapi.register_class_a(mut slot[0].user32, wc_va) } else { 0u16 }
+            }
+            assert atom != 0u16
+            let rsp = page + 0x200u64
+            for k in 0u64..8u64 { port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20u64 + k * 8u64, 0u64) }
+            let h1: u64 = provide { W24TestWndProc } {
+                match dispatch_uga_call(h, win32_user_gdi_advapi.EXPORT_CREATE_WINDOW_EX_A, 0u64, cls_va, 0u64, 0u64, rsp) {
+                    .Continue { rax } => rax
+                    _ => 0u64
+                }
+            }
+            let h2: u64 = provide { W24TestWndProc } {
+                match dispatch_uga_call(h, win32_user_gdi_advapi.EXPORT_CREATE_WINDOW_EX_A, 0u64, cls_va, 0u64, 0u64, rsp) {
+                    .Continue { rax } => rax
+                    _ => 0u64
+                }
+            }
+            assert h1 != 0u64 && h2 != 0u64 && h1 != h2
+
+            // 1. First window activation (ofg=0, ofoc=0): ACTIVATEAPP, NCACTIVATE, ACTIVATE, HSHELL, SETFOCUS.
+            with_uga_slot(h) { mut slot =>
+                slot[0].ext.fg_hwnd = h1
+                slot[0].ext.focus_hwnd = h1
+            }
+            w27_log_clear(log_va)
+            w25_notify_show_activated(h, h1, 0u64, 0u64)
+            assert port_guest_mem.GuestMemSys.rd_u64(log_va) == 6u64
+            assert w27_entry_eq(log_va, 0u64, W27_TEST_SEND_MSG_VA, h1, 0x001Cu64, 1u64, 0u64)
+            assert w27_entry_eq(log_va, 1u64, W27_TEST_SEND_MSG_VA, h1, 0x0086u64, 1u64, 0u64)
+            assert w27_entry_eq(log_va, 2u64, W27_TEST_SEND_MSG_VA, h1, 0x0006u64, 1u64, 0u64)
+            assert w27_entry_eq(log_va, 3u64, shell_va, 7u64, 4u64, h1, 0u64)
+            assert w27_entry_eq(log_va, 4u64, W27_TEST_SEND_MSG_VA, h1, 0x0007u64, 0u64, 0u64)
+            assert w27_entry_eq(log_va, 5u64, focus_va, 0u64, h1, 0u64, 0u64)
+
+            // 2. Switching from h1 to h2: deactivates h1, omits ACTIVATEAPP, activates h2, moves focus.
+            with_uga_slot(h) { mut slot =>
+                slot[0].ext.fg_hwnd = h2
+                slot[0].ext.focus_hwnd = h2
+            }
+            w27_log_clear(log_va)
+            w25_notify_show_activated(h, h2, h1, h1)
+            assert port_guest_mem.GuestMemSys.rd_u64(log_va) == 8u64
+            assert w27_entry_eq(log_va, 0u64, W27_TEST_SEND_MSG_VA, h1, 0x0086u64, 0u64, 0u64)
+            assert w27_entry_eq(log_va, 1u64, W27_TEST_SEND_MSG_VA, h1, 0x0006u64, 0u64, h2)
+            assert w27_entry_eq(log_va, 2u64, W27_TEST_SEND_MSG_VA, h2, 0x0086u64, 1u64, 0u64)
+            assert w27_entry_eq(log_va, 3u64, W27_TEST_SEND_MSG_VA, h2, 0x0006u64, 1u64, h1)
+            assert w27_entry_eq(log_va, 4u64, shell_va, 7u64, 4u64, h2, 0u64)
+            assert w27_entry_eq(log_va, 5u64, W27_TEST_SEND_MSG_VA, h1, 0x0008u64, h2, 0u64)
+            assert w27_entry_eq(log_va, 6u64, W27_TEST_SEND_MSG_VA, h2, 0x0007u64, h1, 0u64)
+            assert w27_entry_eq(log_va, 7u64, focus_va, h1, h2, 0u64, 0u64)
+
+            // 3. Re-entrant focus redirect inside WM_ACTIVATE(1) skips duplicate KILLFOCUS/SETFOCUS.
+            with_uga_slot(h) { mut slot =>
+                slot[0].ext.fg_hwnd = h2
+                slot[0].ext.focus_hwnd = h2
+            }
+            w27_log_clear(log_va)
+            port_guest_mem.GuestMemSys.wr_u64(log_va + 8u64, 1u64)
+            port_guest_mem.GuestMemSys.wr_u64(log_va + 16u64, 0x0006u64)
+            port_guest_mem.GuestMemSys.wr_u64(log_va + 24u64, h1)
+            w25_notify_show_activated(h, h2, h1, h1)
+            assert port_guest_mem.GuestMemSys.rd_u64(log_va) == 5u64
+
+            // 4. Re-entrant foreground change inside WM_NCACTIVATE(1) aborts WM_ACTIVATE and later calls.
+            with_uga_slot(h) { mut slot =>
+                slot[0].ext.fg_hwnd = h2
+                slot[0].ext.focus_hwnd = h2
+            }
+            w27_log_clear(log_va)
+            port_guest_mem.GuestMemSys.wr_u64(log_va + 8u64, 2u64)
+            port_guest_mem.GuestMemSys.wr_u64(log_va + 16u64, 0x0086u64)
+            port_guest_mem.GuestMemSys.wr_u64(log_va + 24u64, h1)
+            w25_notify_show_activated(h, h2, h1, h1)
+            assert port_guest_mem.GuestMemSys.rd_u64(log_va) == 3u64
+        }
+    }
+}

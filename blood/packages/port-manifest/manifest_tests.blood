@@ -39,6 +39,7 @@ test "manifest parses all checked in repo game manifests" {
         assert sm2.knobs.get_cloned("PORT_D3D11") == .Some("0")
         assert sm2.knobs.get_cloned("PORT_GPU_VENDOR") == .Some("nvidia")
         assert sm2.knobs.get_cloned("PORT_CS_IMPLICIT_UAV_BARRIER") == .Some("1")
+        assert sm2.sync_hooks.len() == 2
         assert port_manifest.knobs.validate_manifest_knobs(sm2.knobs).is_empty()
 
         let tpl = GameManifest.load_file("../games/_template/game.toml")?
@@ -310,4 +311,95 @@ test "manifest discover_path and bundled_game_dir with memfs" {
         assert GameManifest.discover_path(.None, .None) == .Some("/app/Contents/Resources/game.toml")
         assert GameManifest.discover_path(.Some("/missing.toml"), .None).is_none()
     }
+}
+
+test "manifest parses runtime sync_hooks validates fail-closed and roundtrips" {
+    let sha_lower = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let src = r#"[app]
+id = "sync-hooks-demo"
+exe = "Demo.exe"
+
+[[runtime.sync_hooks]]
+kind = "srw_cv_notify"
+rva = 0x1_0000
+exe_size = 65_536
+exe_sha256 = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
+ready_off = 0x10
+cond_off = 0x20
+lock_off = 0x28
+
+[[runtime.sync_hooks]]
+kind = "init_mutex_zero_spins"
+rva = 0x20000
+exe_size = 65536
+exe_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+spin_off = 0x10
+first_lock_rva = 0x30000
+stride = 0x40
+count = 3
+
+# Malformed: bad SHA length (dropped)
+[[runtime.sync_hooks]]
+kind = "srw_cv_notify"
+rva = 0x40000
+exe_size = 65536
+exe_sha256 = "deadbeef"
+ready_off = 0x1
+cond_off = 0x8
+lock_off = 0x10
+
+# Malformed: spin_off < 16 (dropped)
+[[runtime.sync_hooks]]
+kind = "init_mutex_zero_spins"
+rva = 0x50000
+exe_size = 65536
+exe_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+spin_off = 8
+first_lock_rva = 0x30000
+stride = 0x40
+count = 1
+
+# Malformed: count = 0 (dropped)
+[[runtime.sync_hooks]]
+kind = "init_mutex_zero_spins"
+rva = 0x60000
+exe_size = 65536
+exe_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+spin_off = 16
+first_lock_rva = 0x30000
+stride = 0x40
+count = 0
+
+# Malformed: duplicate offsets (dropped)
+[[runtime.sync_hooks]]
+kind = "srw_cv_notify"
+rva = 0x70000
+exe_size = 65536
+exe_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+ready_off = 0x10
+cond_off = 0x10
+lock_off = 0x20
+"#
+    let m = GameManifest.parse(src)
+    assert m.sync_hooks.len() == 2
+    assert m.sync_hooks[0] == .SrwCvNotify {
+        rva: 0x10000u64,
+        exe_size: 65536u64,
+        exe_sha256: sha_lower.clone(),
+        ready_off: 0x10u64,
+        cond_off: 0x20u64,
+        lock_off: 0x28u64,
+    }
+    assert m.sync_hooks[1] == .InitMutexZeroSpins {
+        rva: 0x20000u64,
+        exe_size: 65536u64,
+        exe_sha256: sha_lower,
+        spin_off: 0x10u64,
+        first_lock_rva: 0x30000u64,
+        stride: 0x40u64,
+        count: 3u64,
+    }
+    let rendered = m.to_toml()
+    assert rendered.contains("[[runtime.sync_hooks]]")
+    assert GameManifest.parse(rendered) == m
 }

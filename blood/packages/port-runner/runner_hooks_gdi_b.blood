@@ -1055,3 +1055,60 @@ priv fn w25b_sync_commdlg_err(
     }
     res
 }
+
+priv fn w25_show_still_active(
+    h: RunnerHandle,
+    hwnd: u64,
+) -> bool needs { RunnerHostServices, RunnerThreadLocal } {
+    with_uga_slot(h) { mut slot =>
+        !slot.is_empty() && slot[0].user32.is_live_window(hwnd) && win32_user_gdi_advapi.t4_get_fg_hwnd(slot[0]) == hwnd
+    }
+}
+
+/// Deliver the Win32 top-level activation and focus sequence after `ShowWindow`
+/// promotes `hwnd` to the foreground window (replacing `ofg`, previous focus `ofoc`).
+priv fn w25_notify_show_activated(
+    h: RunnerHandle,
+    hwnd: u64,
+    ofg: u64,
+    ofoc: u64,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    let rep = port_wave_abi.WaveHostRep.zero()
+    if ofg != 0u64 {
+        let _ = wave_call_export(h, "user32.dll", "SendMessageW", [ofg, 0x0086u64, 0u64, 0u64], mut rep)
+        if !w25_show_still_active(h, hwnd) { return }
+        let _ = wave_call_export(h, "user32.dll", "SendMessageW", [ofg, 0x0006u64, 0u64, hwnd], mut rep)
+    } else {
+        let _ = wave_call_export(h, "user32.dll", "SendMessageW", [hwnd, 0x001Cu64, 1u64, 0u64], mut rep)
+    }
+    if !w25_show_still_active(h, hwnd) { return }
+    let _ = wave_call_export(h, "user32.dll", "SendMessageW", [hwnd, 0x0086u64, 1u64, 0u64], mut rep)
+    if !w25_show_still_active(h, hwnd) { return }
+    let _ = wave_call_export(h, "user32.dll", "SendMessageW", [hwnd, 0x0006u64, 1u64, ofg], mut rep)
+    if !w25_show_still_active(h, hwnd) { return }
+    let _ = w25_call_u32(31u64, 7u64, 4u64, hwnd, 0u64, 0u64)
+    if ofoc == hwnd { return }
+    let (still_foc, ofoc_live) = with_uga_slot(h) { mut slot =>
+        if slot.is_empty() {
+            (false, false)
+        } else {
+            let act = slot[0].user32.is_live_window(hwnd)
+                && win32_user_gdi_advapi.t4_get_fg_hwnd(slot[0]) == hwnd
+                && slot[0].ext.focus_hwnd == hwnd
+            (act, ofoc != 0u64 && slot[0].user32.is_live_window(ofoc))
+        }
+    }
+    if !still_foc { return }
+    if ofoc_live {
+        let _ = wave_call_export(h, "user32.dll", "SendMessageW", [ofoc, 0x0008u64, hwnd, 0u64], mut rep)
+        let foc_ok = with_uga_slot(h) { mut slot =>
+            !slot.is_empty()
+                && slot[0].user32.is_live_window(hwnd)
+                && win32_user_gdi_advapi.t4_get_fg_hwnd(slot[0]) == hwnd
+                && slot[0].ext.focus_hwnd == hwnd
+        }
+        if !foc_ok { return }
+    }
+    let _ = wave_call_export(h, "user32.dll", "SendMessageW", [hwnd, 0x0007u64, ofoc, 0u64], mut rep)
+    let _ = w25_call_u32(22u64, ofoc, hwnd, 0u64, 0u64, 0u64)
+}

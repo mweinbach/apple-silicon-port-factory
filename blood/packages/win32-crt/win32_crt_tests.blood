@@ -450,6 +450,38 @@ test "stdio printf snprintf ucrt common formatting truncation and percent-n reje
             // `_vsnprintf` legacy returns -1 on overflow and `__stdio_common_vsprintf_s` sets ERANGE.
             let cur_leg = PrintfArgs.from_va_list(va_list)
             assert crt_vsnprintf(mut state, out_va, 4, fmt_va, mut cur_leg, true) == -1
+            // Exact fit under `LEGACY_VSPRINTF_NULL_TERMINATION` copies all `count` bytes
+            // without overwriting the trailing byte or touching byte `count`, and returns `count`.
+            put_cstr(str_va, "03.50.00.11")
+            assert guest_write_u8(out_va + 11, 0x5Au8)
+            let legacy_opts = CRT_PRINTF_LEGACY_VSPRINTF_NULL_TERMINATION
+                | CRT_PRINTF_LEGACY_WIDE_SPECIFIERS
+                | CRT_PRINTF_STANDARD_ROUNDING
+            assert crt_stdio_common_vsprintf(mut state, legacy_opts, out_va, 11, fmt_va, 0, va_list) == 11
+            assert (guest_read_u8(out_va + 10) ?? 0u8) == '1'
+            assert (guest_read_u8(out_va + 11) ?? 0u8) == 0x5Au8
+            // Overflow under `LEGACY_VSPRINTF_NULL_TERMINATION` returns -1 without NUL overwrite.
+            assert guest_write_u8(out_va + 4, 0x5Au8)
+            assert crt_stdio_common_vsprintf(mut state, legacy_opts, out_va, 4, fmt_va, 0, va_list) == -1
+            assert (guest_read_u8(out_va + 3) ?? 0u8) == '5'
+            assert (guest_read_u8(out_va + 4) ?? 0u8) == 0x5Au8
+            // Legacy termination takes precedence when combined with `STANDARD_SNPRINTF_BEHAVIOR`.
+            let both_opts = CRT_PRINTF_LEGACY_VSPRINTF_NULL_TERMINATION | CRT_PRINTF_STANDARD_SNPRINTF_BEHAVIOR
+            assert crt_stdio_common_vsprintf(mut state, both_opts, out_va, 11, fmt_va, 0, va_list) == 11
+            assert (guest_read_u8(out_va + 10) ?? 0u8) == '1'
+            assert crt_stdio_common_vsprintf(mut state, both_opts, out_va, 4, fmt_va, 0, va_list) == -1
+            assert (guest_read_u8(out_va + 3) ?? 0u8) == '5'
+            // `options == 0` truncates with trailing NUL and returns -2 (or -1 when `count == 0`).
+            assert crt_stdio_common_vsprintf(mut state, 0, out_va, 4, fmt_va, 0, va_list) == -2
+            assert get_cstr(out_va) == "03."
+            assert crt_stdio_common_vsprintf(mut state, 0, out_va, 0, fmt_va, 0, va_list) == -1
+            // Legacy `crt_vsnprintf` exact fit matches `LEGACY_VSPRINTF_NULL_TERMINATION`.
+            assert guest_write_u8(out_va + 11, 0xA5u8)
+            let cur_exact = PrintfArgs.from_va_list(va_list)
+            assert crt_vsnprintf(mut state, out_va, 11, fmt_va, mut cur_exact, true) == 11
+            assert (guest_read_u8(out_va + 10) ?? 0u8) == '1'
+            assert (guest_read_u8(out_va + 11) ?? 0u8) == 0xA5u8
+            put_cstr(str_va, "abcdef")
             assert crt_stdio_common_vsprintf_s(mut state, 0, out_va, 4, fmt_va, 0, va_list) == -1
             assert read_errno(mut state) == ERANGE
             assert (guest_read_u8(out_va) ?? 1u8) == 0u8

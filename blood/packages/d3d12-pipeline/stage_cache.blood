@@ -1006,9 +1006,10 @@ priv fn should_reconcile_rw_disk(
     warm_pso: bool,
     cache_only: bool,
     has_rw_disk_stage: bool,
+    archive_hits: u64,
     stage_cache: std.sync.Shared<std.sync.Mutex<StageCache>>,
 ) -> bool needs { port_guest_mem.GuestMemSys } {
-    if !warm_pso || cache_only || !has_rw_disk_stage || metal_core.pipeline.is_archive_only_mode() {
+    if !warm_pso || cache_only || !has_rw_disk_stage || archive_hits != 0u64 || metal_core.pipeline.is_archive_only_mode() {
         return false
     }
     std.sync.Shared.with_mutex(stage_cache) { mut c =>
@@ -1022,11 +1023,19 @@ priv fn should_reconcile_rw_disk(
 /// `rw_dir` for the remainder of this `StageCache` lifetime, and evict cached
 /// `from_rw_disk` entries (releasing their `MTLLibrary` handles outside the
 /// mutex).
+///
+/// Only flips when `archive_hits == 0` so a single mixed `.Async` compile
+/// inside an already-matching `.Sync` archive cache cannot poison subsequent
+/// archive hits.
 priv fn mark_rw_disk_mismatched_and_evict(
     stage_cache: std.sync.Shared<std.sync.Mutex<StageCache>>,
-) -> u64 needs { port_metal4.Metal4Ffi } {
+    archive_hits: u64,
+) -> (bool, u64) needs { port_metal4.Metal4Ffi } {
+    if archive_hits != 0u64 {
+        return (false, 0u64)
+    }
     let evicted: Vec<port_metal4.Library> = []
-    std.sync.Shared.with_mutex(stage_cache) { mut c =>
+    let flipped = std.sync.Shared.with_mutex(stage_cache) { mut c =>
         if !c.cache_only && !is_sync_stage_compiler_box(c.stage_compiler_box) {
             c.prefer_online_over_rw_disk = true
             let keys = c.entries.keys_view()
@@ -1044,13 +1053,16 @@ priv fn mark_rw_disk_mismatched_and_evict(
                     evicted.push(st.lib)
                 }
             }
+            true
+        } else {
+            false
         }
     }
     let count = evicted.len()
     for i in 0u64..count {
         port_metal4.release(evicted[i].handle())
     }
-    count
+    (flipped, count)
 }
 
 priv fn graphics_has_rw_disk_stage(prep: PreparedGraphics) -> bool {
@@ -1110,23 +1122,25 @@ priv fn create_graphics_pso_with_reconcile(
     let prep = move initial_prep
     let t2 = initial_t2
     let lbl = non_empty_label(desc.label, "d3d12-gfx")
-    if should_reconcile_rw_disk(warm_pso, co, graphics_has_rw_disk_stage(prep), stage_cache) {
+    if should_reconcile_rw_disk(warm_pso, co, graphics_has_rw_disk_stage(prep), cache.stats().archive_hits, stage_cache) {
         let first = try metal_core.pipeline.run_archive_only() {
             probe_or_compile_prepared_graphics(cache, prep, desc.vs_spec, desc.ps_spec, lbl)?
         }
         match first {
             .Ok((pso, outcome)) => return (move prep, t2, pso, outcome)
             .Err(e) if is_archive_miss_err(e) => {
-                let _ = mark_rw_disk_mismatched_and_evict(stage_cache)
-                release_prepared_graphics_libs(prep)
-                let retry_stats = PsoBuildStats.zero()
-                let (re_prep, re_t2) = prepare_graphics_with_stage_cache(
-                    dev, compiler, stage_cache, desc, pso_key, warm_pso, mut retry_stats,
-                )?
-                stats.lower_ns = std.u64.saturating_add(stats.lower_ns, retry_stats.lower_ns)
-                stats.lib_ns = std.u64.saturating_add(stats.lib_ns, retry_stats.lib_ns)
-                prep = move re_prep
-                t2 = re_t2
+                let (flipped, _) = mark_rw_disk_mismatched_and_evict(stage_cache, cache.stats().archive_hits)
+                if flipped {
+                    release_prepared_graphics_libs(prep)
+                    let retry_stats = PsoBuildStats.zero()
+                    let (re_prep, re_t2) = prepare_graphics_with_stage_cache(
+                        dev, compiler, stage_cache, desc, pso_key, warm_pso, mut retry_stats,
+                    )?
+                    stats.lower_ns = std.u64.saturating_add(stats.lower_ns, retry_stats.lower_ns)
+                    stats.lib_ns = std.u64.saturating_add(stats.lib_ns, retry_stats.lib_ns)
+                    prep = move re_prep
+                    t2 = re_t2
+                }
             }
             .Err(e) => {
                 release_prepared_graphics_libs(prep)

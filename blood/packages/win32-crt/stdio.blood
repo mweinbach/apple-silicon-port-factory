@@ -1151,6 +1151,14 @@ pub fn crt_stdio_common_vfprintf_s(
 }
 
 /// Write formatted output into `buf_va[0..buf_count]` following UCRT `options` flags.
+///
+/// Matches UCRT / Wine `__stdio_common_vsprintf` (`store_counted`):
+/// `CRT_PRINTF_LEGACY_VSPRINTF_NULL_TERMINATION` takes precedence over
+/// `CRT_PRINTF_STANDARD_SNPRINTF_BEHAVIOR` and retains all `buf_count` bytes
+/// without overwriting the last byte with NUL when `len >= buf_count`
+/// (returning `len` on exact fit `len == buf_count`, else `-1`). When neither
+/// bit is set, truncation writes a trailing NUL at `buf_count - 1` and returns
+/// `-2` (or `-1` when `buf_count == 0`).
 priv fn write_formatted_buf(
     mut state: CrtState,
     options: u64,
@@ -1159,6 +1167,10 @@ priv fn write_formatted_buf(
     rendered: [u8],
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
     let len = rendered.len()
+    if len > std.i32.MAX.to_u64() {
+        let _ = crt_set_errno(mut state, ERANGE)
+        return -1
+    }
     let standard = (options & CRT_PRINTF_STANDARD_SNPRINTF_BEHAVIOR) != 0
     let legacy_nul = (options & CRT_PRINTF_LEGACY_VSPRINTF_NULL_TERMINATION) != 0
 
@@ -1169,29 +1181,25 @@ priv fn write_formatted_buf(
         let _ = crt_set_errno(mut state, EINVAL)
         return -1
     }
-    if buf_count == 0 {
-        return if standard { len_to_printf_i32(len) } else { -1 }
-    }
-    if standard {
-        let copy_len = std.num.min(len, buf_count - 1)
-        if copy_len > 0 && !guest_write_bytes(buf_va, rendered[0..copy_len]) { return -1 }
-        if !guest_write_u8(buf_va + copy_len, 0u8) { return -1 }
-        return len_to_printf_i32(len)
-    }
-    if legacy_nul {
-        let copy_len = std.num.min(len, buf_count - 1)
-        if copy_len > 0 && !guest_write_bytes(buf_va, rendered[0..copy_len]) { return -1 }
-        if !guest_write_u8(buf_va + copy_len, 0u8) { return -1 }
-        return if len < buf_count { len_to_printf_i32(len) } else { -1 }
-    }
-    // Legacy `vsprintf` / `_vsnprintf` (`options == 0`).
     if len < buf_count {
         if len > 0 && !guest_write_bytes(buf_va, rendered) { return -1 }
         if !guest_write_u8(buf_va + len, 0u8) { return -1 }
         return len_to_printf_i32(len)
     }
-    if !guest_write_bytes(buf_va, rendered[0..buf_count]) { return -1 }
-    if len == buf_count { len_to_printf_i32(len) } else { -1 }
+    // Truncation or exact fit (`len >= buf_count`).
+    if buf_count > 0 && !guest_write_bytes(buf_va, rendered[0..buf_count]) { return -1 }
+    if legacy_nul {
+        return if len == buf_count { len_to_printf_i32(len) } else { -1 }
+    }
+    if standard {
+        if buf_count > 0 && !guest_write_u8(buf_va + buf_count - 1, 0u8) { return -1 }
+        return len_to_printf_i32(len)
+    }
+    if buf_count > 0 {
+        if !guest_write_u8(buf_va + buf_count - 1, 0u8) { return -1 }
+        return -2
+    }
+    -1
 }
 
 /// C11 `vsprintf(buf, fmt, va)`.
@@ -1227,7 +1235,7 @@ pub fn crt_vsnprintf(
     mut args: PrintfArgs,
     legacy: bool,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
-    let opts = if legacy { 0u64 } else { CRT_PRINTF_STANDARD_SNPRINTF_BEHAVIOR }
+    let opts = if legacy { CRT_PRINTF_LEGACY_VSPRINTF_NULL_TERMINATION } else { CRT_PRINTF_STANDARD_SNPRINTF_BEHAVIOR }
     let .Some(rendered) = format_guest_fmt(mut state, fmt_va, mut args, opts) else { return -1 }
     write_formatted_buf(mut state, opts, buf_va, buf_count, rendered.view_of())
 }

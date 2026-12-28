@@ -3424,6 +3424,14 @@ void aspf_mtl4fx_spatial_encode(
             !aspf_handle_opt_valid(fence_opt_h)) {
             return;
         }
+        NSUInteger req_w = (content_w != 0u) ? (NSUInteger)content_w : scaler.inputWidth;
+        NSUInteger req_h = (content_h != 0u) ? (NSUInteger)content_h : scaler.inputHeight;
+        if (color_tex.width < req_w || color_tex.height < req_h ||
+            out_tex.width < scaler.outputWidth || out_tex.height < scaler.outputHeight ||
+            color_tex.pixelFormat != scaler.colorTextureFormat ||
+            out_tex.pixelFormat != scaler.outputTextureFormat) {
+            return;
+        }
         @autoreleasepool {
             BOOL has_fence = ASPF_RESPONDS(scaler, setFence:);
             id<MTLFence> fence = (id<MTLFence>)aspf_unwrap(fence_opt_h);
@@ -7551,6 +7559,24 @@ int32_t aspf_mtl4fx_temporal_encode(
             id<MTLTexture> exposure = (id<MTLTexture>)aspf_unwrap(params->exposure_tex);
             id<MTLTexture> reactive = (id<MTLTexture>)aspf_unwrap(params->reactive_mask_tex);
             id<MTLFence> fence = (id<MTLFence>)aspf_unwrap(params->fence);
+            BOOL has_drs = s.inputContentMaxScale > s.inputContentMinScale;
+            NSUInteger req_w = (has_drs && params->content_width != 0u) ? (NSUInteger)params->content_width : s.inputWidth;
+            NSUInteger req_h = (has_drs && params->content_height != 0u) ? (NSUInteger)params->content_height : s.inputHeight;
+            if (color.width < req_w || color.height < req_h ||
+                depth.width < req_w || depth.height < req_h ||
+                motion.width < req_w || motion.height < req_h ||
+                output.width < s.outputWidth || output.height < s.outputHeight ||
+                (reactive != nil && (reactive.width < req_w || reactive.height < req_h))) {
+                aspf_write_err_cstr(err, err_cap, "MTL4FXTemporalScaler texture dimensions smaller than required");
+                return ASPF_M4_ERR_OUT_OF_BOUNDS;
+            }
+            if (color.pixelFormat != s.colorTextureFormat ||
+                depth.pixelFormat != s.depthTextureFormat ||
+                motion.pixelFormat != s.motionTextureFormat ||
+                output.pixelFormat != s.outputTextureFormat) {
+                aspf_write_err_cstr(err, err_cap, "MTL4FXTemporalScaler texture pixel format mismatch");
+                return ASPF_M4_ERR_INVALID_ARG;
+            }
             int32_t rc = ASPF_M4_ERR_FAILED;
             @try {
                 s.colorTexture = color;
@@ -7792,6 +7818,14 @@ int32_t aspf_mtl4fx_temporal_denoised_encode(
             id<MTLTexture> reactive = (id<MTLTexture>)aspf_unwrap(params->reactive_mask_tex);
             id<MTLTexture> output = (id<MTLTexture>)aspf_unwrap(params->output_tex);
             id<MTLFence> fence = (id<MTLFence>)aspf_unwrap(params->fence);
+            if (color.width < s.inputWidth || color.height < s.inputHeight ||
+                depth.width < s.inputWidth || depth.height < s.inputHeight ||
+                motion.width < s.inputWidth || motion.height < s.inputHeight ||
+                output.width < s.outputWidth || output.height < s.outputHeight ||
+                (reactive != nil && (reactive.width < s.inputWidth || reactive.height < s.inputHeight))) {
+                aspf_write_err_cstr(err, err_cap, "MTL4FXTemporalDenoisedScaler texture dimensions smaller than required");
+                return ASPF_M4_ERR_OUT_OF_BOUNDS;
+            }
             int32_t rc = ASPF_M4_ERR_FAILED;
             @try {
                 s.colorTexture = color;

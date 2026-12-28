@@ -431,6 +431,7 @@ priv fn prewarm_mapped_modules(
     skip_stems: Set<str>,
     aot_pcmap: bool,
     aot_flags: x86_aot_cache.RunnerAotFlags,
+    extra_hook_vas: [u64],
     verbose: bool,
 ) -> (u8, str) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, port_guest_mem.GuestMemSys, OutputSink } {
     let store = match (try x86_aot_cache.AotStore.with_limit(aot_dir, AOT_STORE_MAX_BYTES)) {
@@ -442,6 +443,7 @@ priv fn prewarm_mapped_modules(
     }
     let eff_threads = x86_aot_cache.clamp_prewarm_threads(threads)
     let all_hooks = collect_mapper_hook_vas(mapper)
+    for hva in extra_hook_vas { all_hooks.push(hva) }
     let mods = mapper.modules()
     let total_mods: u64 = 0u64
     let total_blocks: u64 = 0u64
@@ -566,6 +568,7 @@ priv fn emit_static_o_mapped_modules(
     skip_stems: Set<str>,
     aot_flags: x86_aot_cache.RunnerAotFlags,
     aot_dir_opt: Option<str>,
+    extra_hook_vas: [u64],
     verbose: bool,
 ) -> (u8, str) needs { std.sys.Fs, std.tasks.Tasks, port_guest_mem.GuestMemSys, OutputSink } {
     if out_dir.is_empty() || str_contains_nul(out_dir) {
@@ -580,6 +583,7 @@ priv fn emit_static_o_mapped_modules(
     let jit_opts = x86_aot_cache.runner_aot_jit_opts_with_flags(aot_flags)
     let cg128 = x86_aot_cache.compute_codegen_hash_128(jit_opts, 0u64)
     let all_hooks = collect_mapper_hook_vas(mapper)
+    for hva in extra_hook_vas { all_hooks.push(hva) }
     let used_stems: Set<str> = Set.new()
     let mods = mapper.modules()
     let total_mods: u64 = 0u64

@@ -643,6 +643,69 @@ priv fn ds_test_wait_event_worker(
     }
 }
 
+/// Encode a temporal MetalFX scaler, falling back once to a spatial scaler when
+/// the guest supplies undersized/dummy auxiliary textures (e.g. `4x4` motion vectors
+/// on transition frames) so MetalFX validation never aborts and output stays valid.
+priv fn eval_temporal_or_spatial_fb(
+    sc: d3d12_extras.MetalFxScaler,
+    mut cmd: d3d12_cmdlist.CmdRuntime,
+    mut dev: d3d12_resources.D3d12Device,
+    compiler: port_metal4.Compiler,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    enc: port_metal4.TemporalScalerEncode,
+    c_rid_opt: Option<d3d12_resources.ResourceId>,
+    o_rid_opt: Option<d3d12_resources.ResourceId>,
+    fb_opt: Option<d3d12_extras.MetalFxScaler>,
+    sdesc_opt: Option<d3d12_resources.SpatialScalerDesc>,
+) -> (i32, Option<d3d12_extras.MetalFxScaler>) needs { port_metal4.Metal4Ffi } {
+    match (try sc.encode_temporal(mut cmd, dev, cmd_id, enc)) {
+        .Ok(_) => return (win32_abi_core.S_OK, .None)
+        .Err(.OutOfBounds { .. }) => {}
+        .Err(_) => return (win32_abi_core.E_FAIL, .None)
+    }
+    let .Some(c_rid) = c_rid_opt else { return (win32_abi_core.E_INVALIDARG, .None) }
+    let .Some(o_rid) = o_rid_opt else { return (win32_abi_core.E_INVALIDARG, .None) }
+    if fb_opt is .Some(fb) {
+        let hr = match (try fb.encode_spatial(mut cmd, mut dev, cmd_id, c_rid, o_rid, port_metal4.Fence.null())) {
+            .Ok(_) => win32_abi_core.S_OK
+            .Err(_) => win32_abi_core.E_FAIL
+        }
+        return (hr, .None)
+    }
+    let .Some(sd) = sdesc_opt else { return (win32_abi_core.E_INVALIDARG, .None) }
+    let .Ok(nfb) = (try d3d12_extras.create_metalfx_scaler(mut dev, compiler, .Spatial(sd))) else {
+        return (win32_abi_core.E_FAIL, .None)
+    }
+    match (try nfb.encode_spatial(mut cmd, mut dev, cmd_id, c_rid, o_rid, port_metal4.Fence.null())) {
+        .Ok(_) => (win32_abi_core.S_OK, .Some(nfb))
+        .Err(_) => {
+            let f = nfb
+            f.destroy(mut dev)
+            (win32_abi_core.E_FAIL, .None)
+        }
+    }
+}
+
+priv fn store_temporal_spatial_fb(
+    ext: ExtHandle,
+    handle: u64,
+    nfb: d3d12_extras.MetalFxScaler,
+) needs { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi } {
+    let kept = with_upscalers_ext(ext) { mut tbl =>
+        if tbl.scalers.contains(handle) && !tbl.spatial_fb.contains(handle) {
+            tbl.spatial_fb.insert(handle, nfb)
+            true
+        } else { false }
+    }
+    if !kept {
+        if (try d3d12_resources.D3d12Device.open_shared()) is .Ok(dev) {
+            let f = nfb
+            f.destroy(mut dev)
+            dev.destroy()
+        }
+    }
+}
+
 test "w26_runner_dstorage_sync_and_gpu_copy_hooks" {
     provide {
         std.sys.SystemFs,

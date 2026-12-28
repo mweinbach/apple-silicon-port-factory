@@ -1776,6 +1776,15 @@ test "live metal4 v3 mesh pipeline draw and metalfx temporal scaler" {
                 q, fx_alloc, .Some(fx_res),
                 port_metal4.TemporalScalerEncode.basic(c_t, d_t, m_t, o_t),
             )?
+            // Undersized motion texture (e.g. 4x4 transition dummy) fails cleanly instead of aborting MetalFX validation.
+            let m4_td = port_metal4.TextureDesc.shared_2d(port_metal4.PIXEL_FORMAT_RG16_FLOAT, 4u32, 4u32, u.motion)
+            m4_td.storage_mode = port_metal4.STORAGE_MODE_PRIVATE
+            let m4_t = try { port_metal4.Texture.new(mtl, m4_td, "d3d-ts-m4")? } catch { e => fail err_from_metal(e) }
+            defer port_metal4.release(m4_t.handle())
+            assert (try ts.encode_with_dedicated_cb(
+                q, fx_alloc, .Some(fx_res),
+                port_metal4.TemporalScalerEncode.basic(c_t, d_t, m4_t, o_t),
+            )) is .Err(.OutOfBounds { .. })
         }
     }
 }

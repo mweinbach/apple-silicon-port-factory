@@ -103,6 +103,10 @@ pub fn crt_stdio_common_vswprintf(
     let .Some(rendered) = format_wprintf_bytes(mut state, fmt_va, va_ptr, options) else { return -1 }
     let u16_bytes = rendered_to_utf16le(rendered.view_of())
     let units = u16_bytes.len() / 2
+    if units > std.i32.MAX.to_u64() {
+        let _ = crt_set_errno(mut state, ERANGE)
+        return -1
+    }
     let standard = (options & CRT_PRINTF_STANDARD_SNPRINTF_BEHAVIOR) != 0
     let legacy_nul = (options & CRT_PRINTF_LEGACY_VSPRINTF_NULL_TERMINATION) != 0
 
@@ -113,25 +117,24 @@ pub fn crt_stdio_common_vswprintf(
         let _ = crt_set_errno(mut state, EINVAL)
         return -1
     }
-    if buf_count == 0 {
-        return if standard { len_to_printf_i32(units) } else { -1 }
-    }
-    if standard {
-        let copy_u = std.num.min(units, buf_count - 1)
-        if !write_wbuf_units(buf_va, u16_bytes.view_of(), copy_u, true) { return -1 }
-        return len_to_printf_i32(units)
-    }
-    if legacy_nul {
-        let copy_u = std.num.min(units, buf_count - 1)
-        if !write_wbuf_units(buf_va, u16_bytes.view_of(), copy_u, true) { return -1 }
-        return if units < buf_count { len_to_printf_i32(units) } else { -1 }
-    }
     if units < buf_count {
         if !write_wbuf_units(buf_va, u16_bytes.view_of(), units, true) { return -1 }
         return len_to_printf_i32(units)
     }
-    if !write_wbuf_units(buf_va, u16_bytes.view_of(), buf_count, false) { return -1 }
-    if units == buf_count { len_to_printf_i32(units) } else { -1 }
+    // Truncation or exact fit (`units >= buf_count`), matching UCRT `store_counted`.
+    if buf_count > 0 && !write_wbuf_units(buf_va, u16_bytes.view_of(), buf_count, false) { return -1 }
+    if legacy_nul {
+        return if units == buf_count { len_to_printf_i32(units) } else { -1 }
+    }
+    if standard {
+        if buf_count > 0 && !guest_write_u16(buf_va + (buf_count - 1) * 2, 0u16) { return -1 }
+        return len_to_printf_i32(units)
+    }
+    if buf_count > 0 {
+        if !guest_write_u16(buf_va + (buf_count - 1) * 2, 0u16) { return -1 }
+        return -2
+    }
+    -1
 }
 
 /// UCRT `__stdio_common_vswprintf_s(options, buf, buf_count, fmt, locale, va)`.

@@ -42,6 +42,16 @@ pub fn runner_synth_va(slot: u32) -> u64 {
     BAND_RUNNER_SYNTH_BASE + slot.to_u64() * BAND_STRIDE
 }
 
+/// Disjoint synthetic dispatch band for verified declarative `[[runtime.sync_hooks]]`.
+pub const BAND_SYNC_HOOK_BASE: u64 = 0xFFFF_57FD_0000_0000u64
+/// Maximum number of active manifest sync hooks per runner instance.
+pub const MAX_SYNC_HOOKS: u64 = 64u64
+
+/// Return the synthetic dispatch VA for manifest sync-hook slot `slot` (`0..MAX_SYNC_HOOKS`).
+pub fn sync_hook_va(slot: u32) -> u64 {
+    BAND_SYNC_HOOK_BASE + slot.to_u64() * BAND_STRIDE
+}
+
 /// Single trap-handler sentinel VA embedded in `StubArch.X64DirectJump` trap thunks.
 pub const TRAP_HANDLER_VA: u64 = 0xFFFF_57FF_0000_0000u64
 
@@ -110,6 +120,7 @@ pub enum DispatchTarget {
     WDirect(u64)
     WShard(u8, u64)
     RunnerSynth(u32)
+    SyncHook(u32)
     TrapHandler
 }
 
@@ -173,6 +184,9 @@ pub fn resolve_dispatch_va(va: u64) -> Option<DispatchTarget> {
     }
     if band_slot(va, BAND_RUNNER_SYNTH_BASE, RUNNER_SYNTH_COUNT) is .Some(i) {
         return .Some(.RunnerSynth(i.to_u32()))
+    }
+    if band_slot(va, BAND_SYNC_HOOK_BASE, MAX_SYNC_HOOKS) is .Some(i) {
+        return .Some(.SyncHook(i.to_u32()))
     }
     if band_slot(va, BAND_NTDLL_BASE, win32_ntdll.NTDLL_EXPORT_COUNT.to_u64()) is .Some(i) {
         return .Some(.Ntdll(i.to_u32()))
@@ -264,6 +278,7 @@ pub fn dispatch_target_label(target: DispatchTarget) -> str {
             SYNTH_GET_HGLOBAL_FROM_STREAM => "ole32.dll!GetHGlobalFromStream"
             _ => "runner!synth#$slot"
         }
+        .SyncHook(slot) => "runner!sync_hook#$slot"
         .TrapHandler => "<trap>"
         other => ext_dispatch_target_label(other)
     }
@@ -1297,6 +1312,9 @@ priv fn all_dispatch_vas() -> Vec<u64> {
     push_ext_dispatch_vas(mut out)
     for i in 0u64..RUNNER_SYNTH_COUNT {
         out.push(runner_synth_va(i.to_u32()))
+    }
+    for i in 0u64..MAX_SYNC_HOOKS {
+        out.push(sync_hook_va(i.to_u32()))
     }
     out.push(TRAP_HANDLER_VA)
     out

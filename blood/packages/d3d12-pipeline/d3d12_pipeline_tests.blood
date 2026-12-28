@@ -2589,11 +2589,12 @@ test "w27_rw_disk_mismatch_eviction_and_reconcile" {
         insert_stage_cache(sc2, key_c, st_c)
         port_metal4.release(lib_c.handle())
 
-        assert !should_reconcile_rw_disk(false, false, true, sc2)
-        assert !should_reconcile_rw_disk(true, true, true, sc2)
-        assert !should_reconcile_rw_disk(true, false, false, sc2)
-        assert should_reconcile_rw_disk(true, false, true, sc2)
-        let in_ao = metal_core.pipeline.run_archive_only() { should_reconcile_rw_disk(true, false, true, sc2) }
+        assert !should_reconcile_rw_disk(false, false, true, 0u64, sc2)
+        assert !should_reconcile_rw_disk(true, true, true, 0u64, sc2)
+        assert !should_reconcile_rw_disk(true, false, false, 0u64, sc2)
+        assert !should_reconcile_rw_disk(true, false, true, 1u64, sc2)
+        assert should_reconcile_rw_disk(true, false, true, 0u64, sc2)
+        let in_ao = metal_core.pipeline.run_archive_only() { should_reconcile_rw_disk(true, false, true, 0u64, sc2) }
         assert !in_ao
         assert is_archive_miss_err(.Unavailable { message: "missed loaded MTL4 archives in archive-only mode" })
         assert !is_archive_miss_err(.Unavailable { message: "shader cache miss in cache-only mode" })
@@ -2639,7 +2640,21 @@ test "w27_rw_disk_mismatch_eviction_and_reconcile" {
         let sc_co = std.sync.Shared.new_mutex(StageCache.new())
         defer close_stage_cache_box(move sc_co)
         std.sync.Shared.with_mutex(sc_co) { mut c => c.set_cache_only(true) }
-        assert mark_rw_disk_mismatched_and_evict(sc_co) == 0u64
+        assert mark_rw_disk_mismatched_and_evict(sc_co, 0u64) == (false, 0u64)
         assert std.sync.Shared.with_mutex(sc_co) { mut c => !c.prefer_online_over_rw_disk }
+
+        // A positive `archive_hits` count (mixed compile inside an already-matching
+        // `.Sync` cache) must neither flip `prefer_online_over_rw_disk` nor evict
+        // `from_rw_disk` entries.
+        let sc_mix = std.sync.Shared.new_mutex(StageCache.new())
+        defer close_stage_cache_box(move sc_mix)
+        let lib_mix = compile_msl_library(comp, "rec-mix", src_b, copts.lang_version, copts.math_mode, copts.round_to_zero)?
+        let st_mix = CompiledStage { lib: lib_mix, entry: "rec_cs", reflection: .None, dxbc_translation: .None, dxbc_decl_threadgroup: .None, from_rw_disk: true }
+        insert_stage_cache(sc_mix, key_a, st_mix)
+        port_metal4.release(lib_mix.handle())
+        assert mark_rw_disk_mismatched_and_evict(sc_mix, 1u64) == (false, 0u64)
+        assert std.sync.Shared.with_mutex(sc_mix) { mut c => !c.prefer_online_over_rw_disk && c.entries.contains(key_a) }
+        assert mark_rw_disk_mismatched_and_evict(sc_mix, 0u64) == (true, 1u64)
+        assert std.sync.Shared.with_mutex(sc_mix) { mut c => c.prefer_online_over_rw_disk && !c.entries.contains(key_a) }
     }
 }

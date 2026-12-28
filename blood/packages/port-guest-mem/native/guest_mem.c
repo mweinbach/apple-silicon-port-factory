@@ -2849,6 +2849,17 @@ int32_t aspf_sig_emulate_lse2_align(uint64_t *ss_regs, uint32_t esr) {
         return 0;
     }
     uint32_t insn = (uint32_t)insn_u64;
+#if TARGET_OS_OSX
+    // Another thread may have concurrently patched this LSE2 instruction to
+    // `b island` while our SIGBUS was being delivered: retry at the same `pc`
+    // so we execute the exact-TSO island (mirrors `signals.rs`). An
+    // unconditional `b` performs no memory access and cannot raise DFSC=0x21.
+    if ((insn & 0xFC000000u) == 0x14000000u) {
+        atomic_thread_fence(memory_order_acquire);
+        sys_icache_invalidate((void *)(uintptr_t)pc, 4u);
+        return 1;
+    }
+#endif
     uint32_t size = (insn >> 30u) & 3u;
     if (size == 0u) {
         return 0;

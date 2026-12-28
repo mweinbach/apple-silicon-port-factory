@@ -514,6 +514,17 @@ priv fn check_live_jit_and_lse2(
     port_guest_mem.wr_u64(regs_buf + (0u64 * 8u64), 0x100u64)?
     port_guest_mem.wr_u64(regs_buf + (32u64 * 8u64), jit + 0x040u64)?
     assert call_emu_lse2(regs_buf, (EC_DABT_LOW << 26u32) | 0x21u32)? == 0u64
+    // Concurrent self-patch race: `b #imm26` at `pc` with `DFSC == 0x21` retries at same `pc`.
+    let patch_pc = rw_page + 0x300u64
+    port_guest_mem.wr_u32(patch_pc, 0x1400_0004u32)?
+    port_guest_mem.wr_u64(regs_buf + (32u64 * 8u64), patch_pc)?
+    assert call_emu_lse2(regs_buf, (EC_DABT_LOW << 26u32) | ESR_WNR_BIT | 0x21u32)? == 1u64
+    assert port_guest_mem.rd_u64(regs_buf + (32u64 * 8u64))? == patch_pc
+    assert call_emu_lse2(regs_buf, (EC_DABT_LOW << 26u32) | 0x21u32)? == 1u64
+    assert port_guest_mem.rd_u64(regs_buf + (32u64 * 8u64))? == patch_pc
+    assert call_emu_lse2(regs_buf, (EC_DABT_LOW << 26u32) | 0x0Fu32)? == 0u64
+    port_guest_mem.wr_u32(patch_pc, 0xD503_201Fu32)?
+    assert call_emu_lse2(regs_buf, (EC_DABT_LOW << 26u32) | 0x21u32)? == 0u64
 }
 
 priv fn decode_arm64_b_target(pc: u64, word: u32) -> u64 {
