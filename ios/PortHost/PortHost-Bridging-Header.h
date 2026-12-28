@@ -70,10 +70,10 @@ typedef struct StaticAotModuleDesc {
 /// emitter and consumed by Blood `port-runner`. Bytes `0..119` match v6
 /// `StaticAotModuleDesc` identically; bytes `120..135` append the 128-bit codegen digest.
 ///
-/// Rust `crates/x86-runtime` (`libport_loader.a`) still emits and accepts only v6
-/// (120 bytes), while Blood emits and accepts only v7 (136 bytes). Keep
-/// `STATIC_AOT_DESC_VERSION = 6u` until Rust `exec_mem.rs`, `static_macho.rs`,
-/// `port-loader/src/lib.rs`, and `port-manifest/src/knobs.rs` advance to v7.
+/// Blood `libport_ios_host_ios.a` emits and accepts v7 (136 bytes) via
+/// `STATIC_AOT_DESC_VERSION_V7`. `StaticAotModuleDesc` and `STATIC_AOT_DESC_VERSION = 6u`
+/// (120 bytes) are retained as the v6 prefix/header layout from the archived `legacy-rust`
+/// runtime.
 typedef struct StaticAotModuleDescV7 {
     StaticAotModuleDesc v6;
     uint64_t codegen_hash_lo;
@@ -110,7 +110,7 @@ enum {
     STATIC_AOT_MOD_HAS_FAST_THUNKS = 1u << 7,
 };
 
-/// Touch phases matching `win32_rt::platform::uikit::TOUCH_*`.
+/// Touch phases matching the `port-ios-host` UIKit `TOUCH_*` constants.
 enum {
     PORT_IOS_TOUCH_BEGAN = 0,
     PORT_IOS_TOUCH_MOVED = 1,
@@ -118,14 +118,14 @@ enum {
     PORT_IOS_TOUCH_CANCELLED = 3,
 };
 
-/// Mouse buttons matching `win32_rt::platform::uikit::MOUSE_*`.
+/// Mouse buttons matching the `port-ios-host` UIKit `MOUSE_*` constants.
 enum {
     PORT_IOS_MOUSE_LEFT = 0,
     PORT_IOS_MOUSE_RIGHT = 1,
     PORT_IOS_MOUSE_MIDDLE = 2,
 };
 
-/// XInput button bitmask matching `win32_rt::misc::xinput1_4::btn::*`.
+/// XInput button bitmask matching the `win32-*` XInput `XINPUT_GAMEPAD_*` constants.
 enum {
     PORT_IOS_BTN_DPAD_UP        = 0x0001u,
     PORT_IOS_BTN_DPAD_DOWN      = 0x0002u,
@@ -172,9 +172,9 @@ void port_ios_set_rumble_callback(PortIosRumbleCallback cb);
 void port_ios_tick(void);
 void port_ios_memory_warning(void);
 void port_static_aot_register_desc(const StaticAotModuleDesc *desc);
-/// Register a Blood v7 static AOT descriptor (136 bytes) when linking against a Blood
-/// runtime (whose `port_static_aot_register_desc` takes an opaque pointer and expects v7).
-/// Rust `libport_loader.a` accepts v6 only and rejects v7 descriptors.
+/// Register a v7 static AOT descriptor (136 bytes) when linking against
+/// `libport_ios_host_ios.a` (whose `port_static_aot_register_desc` takes an opaque
+/// pointer and expects v7).
 static inline void port_static_aot_register_desc_v7(const StaticAotModuleDescV7 *desc) {
     port_static_aot_register_desc(desc != NULL ? &desc->v6 : NULL);
 }

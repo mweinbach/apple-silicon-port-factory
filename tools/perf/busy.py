@@ -16,7 +16,7 @@ Interpreting results:
   "No mutable data on executable pages").
 * Busy guest threads whose leaves are `Rosetta Runtime Routines` called from
   `Rosetta JIT` are translating (or re-translating) code.
-* Host frames (aw2-loader) are symbolized by `sample` itself (Rust-mangled).
+* Host frames (port-runner) are symbolized by `sample` itself.
 """
 import argparse
 import collections

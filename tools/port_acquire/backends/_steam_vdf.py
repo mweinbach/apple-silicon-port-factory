@@ -24,109 +24,109 @@ COMMON_REDIST_DEPOTS: dict[str, dict[str, Any]] = {
         "name": "Visual C++ 2005 Redistributable",
         "category": "vcredist",
         "native_in_win32_rt": True,
-        "notes": "Satisfied natively by crates/win32-rt UCRT/MSVC runtime",
+        "notes": "Satisfied natively by Blood win32-* UCRT/MSVC runtime",
     },
     "228982": {
         "name": "Visual C++ 2008 Redistributable",
         "category": "vcredist",
         "native_in_win32_rt": True,
-        "notes": "Satisfied natively by crates/win32-rt UCRT/MSVC runtime",
+        "notes": "Satisfied natively by Blood win32-* UCRT/MSVC runtime",
     },
     "228983": {
         "name": "Visual C++ 2010 Redistributable",
         "category": "vcredist",
         "native_in_win32_rt": True,
-        "notes": "Satisfied natively by crates/win32-rt UCRT/MSVC runtime",
+        "notes": "Satisfied natively by Blood win32-* UCRT/MSVC runtime",
     },
     "228984": {
         "name": "Visual C++ 2012 Redistributable",
         "category": "vcredist",
         "native_in_win32_rt": True,
-        "notes": "Satisfied natively by crates/win32-rt UCRT/MSVC runtime",
+        "notes": "Satisfied natively by Blood win32-* UCRT/MSVC runtime",
     },
     "228985": {
         "name": "Visual C++ 2013 Redistributable",
         "category": "vcredist",
         "native_in_win32_rt": True,
-        "notes": "Satisfied natively by crates/win32-rt UCRT/MSVC runtime",
+        "notes": "Satisfied natively by Blood win32-* UCRT/MSVC runtime",
     },
     "228986": {
         "name": "Visual C++ 2015 Redistributable",
         "category": "vcredist",
         "native_in_win32_rt": True,
-        "notes": "Satisfied natively by crates/win32-rt UCRT/MSVC runtime",
+        "notes": "Satisfied natively by Blood win32-* UCRT/MSVC runtime",
     },
     "228987": {
         "name": "Visual C++ 2017 Redistributable",
         "category": "vcredist",
         "native_in_win32_rt": True,
-        "notes": "Satisfied natively by crates/win32-rt UCRT/MSVC runtime",
+        "notes": "Satisfied natively by Blood win32-* UCRT/MSVC runtime",
     },
     "228988": {
         "name": "Visual C++ 2019 Redistributable",
         "category": "vcredist",
         "native_in_win32_rt": True,
-        "notes": "Satisfied natively by crates/win32-rt UCRT/MSVC runtime",
+        "notes": "Satisfied natively by Blood win32-* UCRT/MSVC runtime",
     },
     "228989": {
         "name": "Visual C++ 2022 Redistributable",
         "category": "vcredist",
         "native_in_win32_rt": True,
-        "notes": "Satisfied natively by crates/win32-rt UCRT/MSVC runtime",
+        "notes": "Satisfied natively by Blood win32-* UCRT/MSVC runtime",
     },
     "228990": {
         "name": "DirectX June 2010 Redistributable",
         "category": "directx",
         "native_in_win32_rt": True,
-        "notes": "Satisfied natively by crates/win32-rt D3D11/D3D12 + crates/d3d12-metal",
+        "notes": "Satisfied natively by Blood win32-* D3D11/D3D12 + d3d12-* Metal 4 backend",
     },
     "229000": {
         "name": ".NET Framework 3.5 Redistributable",
         "category": "dotnet",
         "native_in_win32_rt": False,
-        "notes": "Inspect with `cargo opsdb -- dotnet-audit`",
+        "notes": "Inspect with `port-factory dotnet-audit`",
     },
     "229001": {
         "name": ".NET Framework 3.5 Client Profile Redistributable",
         "category": "dotnet",
         "native_in_win32_rt": False,
-        "notes": "Inspect with `cargo opsdb -- dotnet-audit`",
+        "notes": "Inspect with `port-factory dotnet-audit`",
     },
     "229002": {
         "name": ".NET Framework 4.0 Redistributable",
         "category": "dotnet",
         "native_in_win32_rt": False,
-        "notes": "Inspect with `cargo opsdb -- dotnet-audit`",
+        "notes": "Inspect with `port-factory dotnet-audit`",
     },
     "229003": {
         "name": ".NET Framework 4.0 Client Profile Redistributable",
         "category": "dotnet",
         "native_in_win32_rt": False,
-        "notes": "Inspect with `cargo opsdb -- dotnet-audit`",
+        "notes": "Inspect with `port-factory dotnet-audit`",
     },
     "229004": {
         "name": ".NET Framework 4.5.2 Redistributable",
         "category": "dotnet",
         "native_in_win32_rt": False,
-        "notes": "Inspect with `cargo opsdb -- dotnet-audit`",
+        "notes": "Inspect with `port-factory dotnet-audit`",
     },
     "229005": {
         "name": ".NET Framework 4.6.2 Redistributable",
         "category": "dotnet",
         "native_in_win32_rt": False,
-        "notes": "Inspect with `cargo opsdb -- dotnet-audit`",
+        "notes": "Inspect with `port-factory dotnet-audit`",
     },
     "229006": {
         "name": ".NET Framework 4.7.2 Redistributable",
         "category": "dotnet",
         "native_in_win32_rt": False,
-        "notes": "Inspect with `cargo opsdb -- dotnet-audit`",
+        "notes": "Inspect with `port-factory dotnet-audit`",
     },
     "229007": {
         "name": ".NET Framework 4.8 Redistributable",
         "category": "dotnet",
         "native_in_win32_rt": False,
-        "notes": "Inspect with `cargo opsdb -- dotnet-audit`",
+        "notes": "Inspect with `port-factory dotnet-audit`",
     },
     "229010": {
         "name": "Microsoft XNA Framework 3.0 Redistributable",
@@ -150,7 +150,7 @@ COMMON_REDIST_DEPOTS: dict[str, dict[str, Any]] = {
         "name": "OpenAL 2.0.7.0 Redistributable",
         "category": "other",
         "native_in_win32_rt": True,
-        "notes": "Satisfied natively by crates/win32-rt OpenAL CoreAudio shim",
+        "notes": "Satisfied natively by Blood win32-* OpenAL CoreAudio shim",
     },
     "229030": {
         "name": "NVIDIA PhysX System Software",
@@ -949,11 +949,11 @@ def extract_proton_redist_info(
     proton_notes: list[str] = []
     if any(d["native_in_win32_rt"] for d in shared_depots):
         proton_notes.append(
-            "Shared VC++/DirectX/OpenAL redistributables (App 228980) are satisfied natively by crates/win32-rt."
+            "Shared VC++/DirectX/OpenAL redistributables (App 228980) are satisfied natively by Blood win32-*."
         )
     if any(d["category"] == "dotnet" for d in shared_depots):
         proton_notes.append(
-            ".NET redistributable detected; run `cargo opsdb -- dotnet-audit <game-dir>`."
+            ".NET redistributable detected; run `port-factory dotnet-audit <game-dir>`."
         )
     if any(d["category"] == "physx" for d in shared_depots):
         proton_notes.append(

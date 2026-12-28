@@ -1,8 +1,8 @@
 import QuartzCore
 import UIKit
 
-/// Fullscreen `CAMetalLayer`-backed `UIView` that binds directly to `libport_loader.a`
-/// and forwards resize, orientation, and touch events to `win32_rt::platform::uikit`.
+/// Fullscreen `CAMetalLayer`-backed `UIView` that binds directly to `libport_ios_host_ios.a`
+/// and forwards resize, orientation, and touch events to the `port-ios-host` UIKit entry points.
 final class MetalSurfaceView: UIView {
     override class var layerClass: AnyClass {
         CAMetalLayer.self

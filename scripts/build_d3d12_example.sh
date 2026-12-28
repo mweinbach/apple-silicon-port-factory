@@ -21,7 +21,7 @@ cd "$root"
 
 # Keep debug symbols, build products and capture logs outside the game directory.
 "${ZIG:-zig}" cc -target x86_64-windows-gnu -O2 -Wall -Wextra \
-    crates/port-loader/tests/d3d12/triangle_compute.c -o "$out/triangle.exe" -ld3d12 -lkernel32
+    tests/guest-corpus/d3d12/triangle_compute.c -o "$out/triangle.exe" -ld3d12 -lkernel32
 cp "$out/triangle.exe" "$out/Game/triangle.exe"
 
 unset PORT_FACTORY_WORKSPACE PORT_RUNNER PORT_SHADERD

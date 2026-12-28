@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
 """Exercise generated Windows programs in fresh processes and isolated AOT caches.
 
-Build the native release port-runner and x86-verify binaries first. Requires Zig.
-Use --oracle on an Apple Silicon Mac with Rosetta installed to check SIMD results
-independently. Save the per-process logs and machine-readable results under out/.
+Build the native release port-runner binary first
+(`scripts/build_port_runner.sh --release --db <isolated-dir> -o out/port-runner`).
+Requires Zig. Pass --verifier PATH (for example, an external SIMD verifier) to run
+the optional SIMD step; use --oracle on an Apple Silicon Mac with Rosetta installed
+to check SIMD results independently. Save the per-process logs and machine-readable
+results under out/.
 """
 
 import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -192,15 +196,25 @@ def simd(verifier: Path, guest: Path, folder: Path, oracle: bool) -> dict:
 
 
 def main() -> None:
-    release = Path(os.environ.get("CARGO_TARGET_DIR", "target")) / "aarch64-apple-darwin/release"
+    default_runner = os.environ.get("PORT_RUNNER") or shutil.which("port-runner")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--runner", type=Path, default=release / "port-runner")
-    parser.add_argument("--verifier", type=Path, default=release / "x86-verify")
+    parser.add_argument(
+        "--runner",
+        type=Path,
+        default=Path(default_runner) if default_runner else Path("out/port-runner"),
+    )
+    parser.add_argument("--verifier", type=Path, default=None)
     parser.add_argument("--oracle", action="store_true")
     parser.add_argument("--out-root", type=Path, default=Path("out/translator-check"))
     args = parser.parse_args()
-    for binary in (args.runner, args.verifier):
-        require(binary.is_file(), f"missing {binary}, build the release binaries first")
+    require(
+        args.runner.is_file(),
+        f"missing {args.runner}; build with `scripts/build_port_runner.sh --release --db <isolated-dir> -o out/port-runner`, set PORT_RUNNER, or pass --runner",
+    )
+    if args.verifier is not None:
+        require(args.verifier.is_file(), f"missing verifier {args.verifier}")
+    elif args.oracle:
+        parser.error("--oracle requires --verifier PATH")
     args.out_root.mkdir(parents=True, exist_ok=True)
     root = Path(tempfile.mkdtemp(prefix="run-", dir=args.out_root.resolve()))
     print(f"Logs in {root}", flush=True)
@@ -222,8 +236,11 @@ def main() -> None:
                                     dest, 1, 13, steps, light=light)
     results["interpreter"] = interpreter(args.runner.resolve(), root / "interpreter/registers.exe",
                                          root / "check-interpreter")
-    results["simd"] = simd(args.verifier.resolve(), root / "simd/shuffles.exe",
-                           root / "check-simd", args.oracle)
+    if args.verifier is not None:
+        results["simd"] = simd(args.verifier.resolve(), root / "simd/shuffles.exe",
+                               root / "check-simd", args.oracle)
+    else:
+        print("SIMD verifier step skipped (pass --verifier PATH to enable)", flush=True)
     (root / "results.json").write_text(json.dumps(results, indent=2) + "\n")
 
 

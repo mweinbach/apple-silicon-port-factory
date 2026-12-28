@@ -911,10 +911,10 @@ class EpicBackend(StoreBackend):
                 low_name = p_name.lower()
                 if "visual c++" in low_name or "vcredist" in low_name or "vc_redist" in low_name:
                     cat, native = "vcredist", True
-                    note = "Satisfied natively by crates/win32-rt UCRT/MSVC runtime"
+                    note = "Satisfied natively by Blood win32-* UCRT/MSVC runtime"
                 elif "directx" in low_name:
                     cat, native = "directx", True
-                    note = "Satisfied natively by crates/win32-rt D3D11/D3D12 + crates/d3d12-metal"
+                    note = "Satisfied natively by Blood win32-* D3D11/D3D12 + d3d12-* Metal 4 backend"
                 elif "epic online services" in low_name or "eos" in low_name:
                     cat, native = "eos_sdk", False
                     note = "Epic Online Services prerequisite declared by manifest"

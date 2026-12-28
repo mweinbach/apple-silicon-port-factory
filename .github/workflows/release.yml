@@ -22,18 +22,18 @@ permissions:
 
 jobs:
   release:
-    # Align with CI. Use macos-27 or a self-hosted macOS 27/Xcode 27 image
-    # if the hosted image cannot run the macOS 27 tools or supply Metal.
-    runs-on: macos-26
-    timeout-minutes: 120
+    # Requires a high-RAM self-hosted Apple Silicon runner (`>= 64 GiB` RAM) with
+    # macOS 27 / Xcode Metal & iOS toolchains: `scripts/release_macos.sh --build-runtime-sdk`
+    # builds Blood 0.0.25 `port-runner` (`50.71 GiB` peak RSS) and iOS ARM64 staticlibs
+    # (`60.40 GiB` peak RSS), exceeding standard hosted `macos-26` (`7 GiB` RAM).
+    runs-on: [self-hosted, macOS, ARM64]
+    timeout-minutes: 180
     env:
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: sccache
+      BLOOD_VERSION: "0.0.25"
+      BLOOD_MACOS_ARM64_SHA256: "d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566"
       NOTARIZE: ${{ github.event_name == 'push' || inputs.notarize }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Validate release inputs
         env:
           REQUESTED: ${{ inputs.version }}
@@ -47,9 +47,37 @@ jobs:
           if [[ "$NOTARIZE" == true && ( "$SIGNING_READY" != true || "$NOTARY_READY" != true ) ]]; then
             fail "Missing Developer ID or Apple notarization secrets required for publication"
           fi
-      - run: scripts/audit_repo_hygiene.sh
-      - run: rustup target add aarch64-apple-ios
-      - run: cargo opsdb -- doctor
+      - name: Ensure Blood ${{ env.BLOOD_VERSION }} (macOS arm64)
+        run: |
+          if command -v blood >/dev/null 2>&1 && [ "$(blood --version 2>/dev/null | head -n 1 | awk '{print $2}')" = "${BLOOD_VERSION}" ]; then
+            echo "BLOOD=$(command -v blood)" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          cd "${RUNNER_TEMP}"
+          archive="blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
+          url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}"
+          curl --fail --location --retry 3 -o "$archive" "$url"
+          echo "${BLOOD_MACOS_ARM64_SHA256}  ${archive}" | shasum -a 256 -c -
+          extract_dir="${PWD}/blood-${BLOOD_VERSION}"
+          rm -rf "$extract_dir"
+          mkdir -p "$extract_dir"
+          tar xzf "$archive" -C "$extract_dir"
+          blood_bin="$(find "$extract_dir" -maxdepth 3 -type f -name blood -perm -u+x | head -n 1)"
+          test -n "$blood_bin" && test -x "$blood_bin"
+          echo "BLOOD=$blood_bin" >> "$GITHUB_ENV"
+          echo "$(dirname "$blood_bin")" >> "$GITHUB_PATH"
+      - run: blood --version
+      - name: Build port-factory for doctor check and SDK staging
+        working-directory: blood
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "27.0"
+        run: |
+          db="${RUNNER_TEMP}/db-pf"
+          BLOOD_DB="$db" blood --db "$db" build port_factory.main --release --opt s \
+            -o "${RUNNER_TEMP}/port-factory"
+          rm -rf "$db"
+          echo "PORT_FACTORY=${RUNNER_TEMP}/port-factory" >> "$GITHUB_ENV"
+      - run: bash scripts/audit_repo_hygiene.sh --doctor
       - run: swift test --package-path macos/ASPF
       - name: Prepare temporary signing material
         env:

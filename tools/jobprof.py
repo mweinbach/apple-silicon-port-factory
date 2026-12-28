@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Analyze out/hitch/jobprof-<pid>.bin (see crates/x86-runtime/src/jobprof.rs).
+"""Analyze out/hitch/jobprof-<pid>.bin (jobprof binary format; archived on legacy-rust in crates/x86-runtime/src/jobprof.rs).
 
 Usage: jobprof.py FILE [TOP]
 """

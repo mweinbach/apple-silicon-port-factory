@@ -2,7 +2,7 @@
 # Build a pinned, minimal, LGPL-2.1+ FFmpeg 9.0.1 dylib set for Apple Silicon
 # (libavutil 61, libavcodec 63, libavformat 63, libswscale 10, libswresample 7)
 # with only the decoders, demuxers, parsers, and bitstream filters referenced by
-# crates/win32-rt/src/misc/{mediadecoders,winedmo,wmadmod,winegstreamer,mp3dmod,l3codeca_acm}.
+# the Blood `win32-*` media packages and `blood/packages/port-runner/native/ffmpeg_opt_bridge.c`.
 #
 # Avoids Homebrew's GPLv3/version3 FFmpeg build and its external codec/TLS tree,
 # pins MACOSX_DEPLOYMENT_TARGET (default 27.0), rewrites inter-library links to

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Frame-level critical path from a jobprof timeline (crates/x86-runtime/src/jobprof.rs).
+"""Frame-level critical path from a jobprof timeline (jobprof binary format; archived on legacy-rust in crates/x86-runtime/src/jobprof.rs).
 
 Usage: jobprof_frame.py FILE [TOP]
 

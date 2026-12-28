@@ -56,7 +56,7 @@ else
         flags=(--version "$version")
         if [[ "$ios" == no ]]; then
             flags+=(--without-ios)
-        elif [[ -d "$(rustc --print target-libdir --target aarch64-apple-ios)" ]]; then
+        elif xcrun --sdk iphoneos --show-sdk-path >/dev/null 2>&1; then
             flags+=(--with-ios)
         fi
         "$root/scripts/build_runtime_sdk.sh" "${flags[@]}" "$sdk"

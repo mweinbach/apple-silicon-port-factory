@@ -53,19 +53,21 @@ def find_port_runner(explicit: str | None) -> Path:
     env_p = os.environ.get("PORT_RUNNER")
     if env_p and Path(env_p).is_file():
         return Path(env_p)
+    on_path = shutil.which("port-runner")
+    if on_path and Path(on_path).is_file():
+        return Path(on_path)
     root = repo_root()
     candidates = [
-        root / "target/aarch64-apple-darwin/release/port-runner",
-        root / "target/release/port-runner",
-        root / "target/aarch64-apple-darwin/debug/port-runner",
-        root / "target/debug/port-runner",
+        root / "out/port-runner",
     ]
     existing = [p for p in candidates if p.is_file()]
     if existing:
         existing.sort(key=lambda p: p.stat().st_mtime, reverse=True)
         return existing[0]
     raise FileNotFoundError(
-        "port-runner binary not found; build it first with `cargo runner-build` or pass --runner PATH"
+        "port-runner binary not found; build it first with "
+        "`scripts/build_port_runner.sh --release --db <isolated-dir> -o out/port-runner`, "
+        "set PORT_RUNNER, or pass --runner PATH"
     )
 
 

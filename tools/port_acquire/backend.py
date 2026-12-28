@@ -521,7 +521,7 @@ def classify_redistributable_path(
             relative_path=norm,
             native_in_win32_rt=True,
             present_on_disk=present_on_disk,
-            notes="Satisfied natively by crates/win32-rt UCRT/MSVC runtime",
+            notes="Satisfied natively by Blood win32-* UCRT/MSVC runtime",
         )
     if (
         fname_lower in ("dxsetup.exe", "dxwebsetup.exe")
@@ -535,7 +535,7 @@ def classify_redistributable_path(
             relative_path=norm,
             native_in_win32_rt=True,
             present_on_disk=present_on_disk,
-            notes="Satisfied natively by crates/win32-rt D3D11/D3D12 + crates/d3d12-metal",
+            notes="Satisfied natively by Blood win32-* D3D11/D3D12 + d3d12-* Metal 4 backend",
         )
     if (
         "eossdk" in fname_lower
@@ -562,7 +562,7 @@ def classify_redistributable_path(
             relative_path=norm,
             native_in_win32_rt=False,
             present_on_disk=present_on_disk,
-            notes="Inspect with `cargo opsdb -- dotnet-audit`",
+            notes="Inspect with `port-factory dotnet-audit`",
         )
     if "physx" in fname_lower and fname_lower.endswith((".exe", ".msi")):
         return RedistributableItem(

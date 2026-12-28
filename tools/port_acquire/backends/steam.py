@@ -345,7 +345,7 @@ class SteamBackend(StoreBackend):
         if dd is None:
             raise BackendUnavailableError(
                 "Native arm64 `DepotDownloader` not found. Install it with "
-                "`cargo opsdb -- steam-setup` (downloads the standalone native macOS arm64 "
+                "`port-factory steam-setup` (downloads the standalone native macOS arm64 "
                 "SteamRE/DepotDownloader release into ~/.local/bin/DepotDownloader), "
                 "or point `PORT_DEPOT_DOWNLOADER` to your DepotDownloader binary."
             )

@@ -7,8 +7,11 @@ run-name: >-
     'GPU, Audio & E2E (Apple Silicon)'
   }}
 
-# Runs hardware-dependent Metal 4, shader toolchain, CoreAudio/WASAPI, MoltenVK,
-# replay, and benchmark suites on a dedicated self-hosted Apple Silicon macOS runner.
+# Runs full Blood 0.0.25 builds (check: 18.58 GiB RSS, port-runner: 50.71 GiB RSS,
+# iOS staticlibs: 60.40 GiB RSS — all exceeding hosted macos-26's 7 GiB RAM),
+# hardware-dependent Metal 4, shader toolchain, CoreAudio/WASAPI, MoltenVK,
+# replay, guest corpus, and benchmark suites on a dedicated high-RAM self-hosted
+# Apple Silicon macOS runner (`>= 64 GiB` RAM).
 #
 # Security model (public repo + self-hosted runner):
 #   - NEVER triggered automatically on pull_request opened/reopened/synchronize.
@@ -46,10 +49,9 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  CARGO_TERM_COLOR: always
-  CARGO_INCREMENTAL: "0"
-  RUST_BACKTRACE: "1"
   MTL_DEBUG_LAYER: "1"
+  BLOOD_VERSION: "0.0.25"
+  BLOOD_MACOS_ARM64_SHA256: "d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566"
 
 jobs:
   # Pre-approval metadata job (runs on GitHub-hosted ubuntu-latest with zero checkout):
@@ -137,7 +139,7 @@ jobs:
     name: Apple Silicon GPU, audio & E2E (MTL_DEBUG_LAYER=1)
     needs: [approve-pr-gpu]
     runs-on: [self-hosted, macOS, ARM64]
-    timeout-minutes: 90
+    timeout-minutes: 180
     if: >-
       !cancelled() && (
         (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
@@ -169,14 +171,33 @@ jobs:
             exit 1
           fi
 
+      - name: Ensure Blood ${{ env.BLOOD_VERSION }} (macOS arm64)
+        run: |
+          if command -v blood >/dev/null 2>&1 && [ "$(blood --version 2>/dev/null | head -n 1 | awk '{print $2}')" = "${BLOOD_VERSION}" ]; then
+            echo "BLOOD=$(command -v blood)" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          cd "${RUNNER_TEMP}"
+          archive="blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
+          url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}"
+          curl --fail --location --retry 3 -o "$archive" "$url"
+          echo "${BLOOD_MACOS_ARM64_SHA256}  ${archive}" | shasum -a 256 -c -
+          extract_dir="${PWD}/blood-${BLOOD_VERSION}"
+          rm -rf "$extract_dir"
+          mkdir -p "$extract_dir"
+          tar xzf "$archive" -C "$extract_dir"
+          blood_bin="$(find "$extract_dir" -maxdepth 3 -type f -name blood -perm -u+x | head -n 1)"
+          test -n "$blood_bin" && test -x "$blood_bin"
+          echo "BLOOD=$blood_bin" >> "$GITHUB_ENV"
+          echo "$(dirname "$blood_bin")" >> "$GITHUB_PATH"
+
       - name: Inspect Apple Silicon host, Metal toolchain, and optional dylibs
         id: host
         run: |
           sw_vers
           sysctl -n machdep.cpu.brand_string
           xcodebuild -version
-          rustc -Vv
-          cargo -V
+          blood --version
           if command -v zig >/dev/null 2>&1; then
             echo "zig: $(zig version) ($(command -v zig))"
           elif [ -n "${ZIG:-}" ] && [ -x "${ZIG}" ]; then
@@ -225,61 +246,110 @@ jobs:
 
       - name: Prepare isolated run directories
         run: |
-          mkdir -p "${RUNNER_TEMP}/port-aot" "${RUNNER_TEMP}/port-crash" "${RUNNER_TEMP}/translator"
+          rm -rf "${RUNNER_TEMP}/db-"*
+          mkdir -p "${RUNNER_TEMP}/port-aot" "${RUNNER_TEMP}/port-crash" "${RUNNER_TEMP}/translator" \
+                   "${RUNNER_TEMP}/guest-corpus-cache"
           {
             echo "PORT_AOT_DIR=${RUNNER_TEMP}/port-aot"
             echo "PORT_CRASH_DIR=${RUNNER_TEMP}/port-crash"
             echo "TRANSLATOR_HOME=${RUNNER_TEMP}/translator"
+            echo "PORT_RUNNER=${RUNNER_TEMP}/port-runner"
+            echo "PORT_FACTORY=${RUNNER_TEMP}/port-factory"
+            echo "D3D12_REPLAY=${RUNNER_TEMP}/d3d12-replay"
           } >> "$GITHUB_ENV"
 
-      - name: Build universal runner (port-runner)
-        run: cargo runner-build
-
-      - name: d3d12-metal library & Metal 4 GPU integration tests
+      # Each Blood invocation profile uses its own isolated BLOOD_DB under RUNNER_TEMP
+      # (never `blood/.blood`, and never reused across profiles or after `blood lint`).
+      - name: Workspace typecheck (blood check --all-errors)
+        working-directory: blood
         run: |
-          cargo test -p d3d12-metal --lib --target aarch64-apple-darwin -- --test-threads=1
-          cargo test -p d3d12-metal --target aarch64-apple-darwin \
-            --test gpu_clear_resolve \
-            --test gpu_mesh \
-            --test gpu_rayquery \
-            -- --test-threads=1
+          db="${RUNNER_TEMP}/db-check"
+          BLOOD_DB="$db" blood --db "$db" check --all-errors
+          rm -rf "$db"
 
-      - name: dxil-metal shader compiler & PSO archive tests
-        run: >-
-          cargo test -p dxil-metal --features metal --target aarch64-apple-darwin --
-          --test-threads=1
+      - name: Build port-factory (isolated BLOOD_DB)
+        working-directory: blood
+        run: |
+          db="${RUNNER_TEMP}/db-pf"
+          BLOOD_DB="$db" blood --db "$db" build port_factory.main --release --opt s -o "${PORT_FACTORY}"
+          rm -rf "$db"
 
-      - name: Verify offline SPIR-V & WGSL .metallib compilation (when Metal toolchain present)
-        if: steps.host.outputs.has_metal_toolchain == 'true'
-        run: >-
-          cargo test -p dxil-metal --lib --features metal --target aarch64-apple-darwin --
-          spirv_to_msl_and_metallib_pipeline_works
-          wgsl_to_msl_and_metallib_pipeline_works
-          metal41_msl_and_spirv_options_compile_cleanly
-          --test-threads=1 --nocapture
+      - name: Repo hygiene and catalog drift check (port-factory doctor)
+        run: bash scripts/audit_repo_hygiene.sh --doctor
 
-      - name: win32-rt D3D11, Vulkan (MoltenVK), and CoreAudio/WASAPI tests
+      - name: Build d3d12-replay (isolated BLOOD_DB)
+        working-directory: blood
+        run: |
+          db="${RUNNER_TEMP}/db-replay"
+          BLOOD_DB="$db" blood --db "$db" build d3d12_replay.main --release --opt s -o "${D3D12_REPLAY}"
+          rm -rf "$db"
+
+      - name: Build universal port-runner (19 domain shards, isolated BLOOD_DB)
+        run: |
+          scripts/build_port_runner.sh --release --db "${RUNNER_TEMP}/db-runner" -o "${PORT_RUNNER}"
+          rm -rf "${RUNNER_TEMP}/db-runner"
+
+      - name: Sequential Blood package tests (one package per invocation)
+        working-directory: blood
+        env:
+          HAS_METAL: ${{ steps.host.outputs.has_metal_toolchain }}
+        run: |
+          db="${RUNNER_TEMP}/db-tests"
+          pkgs=(
+            port-manifest
+            factory-catalogs
+            factory-doctor
+            port-factory
+            d3d12-replay
+            dxil-parse
+            dxil-bind
+            dxil-opt
+            dxil-emit
+            dxil-stages
+            native-dxbc
+            shader-tools
+            shader-hub
+            d3d12-cmdlist
+            d3d12-extras
+            d3d12-pipeline
+          )
+          for pkg in "${pkgs[@]}"; do
+            echo "=== blood test packages/${pkg} ==="
+            BLOOD_DB="$db" blood --db "$db" test "packages/${pkg}"
+          done
+          echo "=== blood test packages/native-dxil ==="
+          if [ "$HAS_METAL" = "true" ]; then
+            DXIL_REQUIRE_METAL=1 BLOOD_DB="$db" blood --db "$db" test packages/native-dxil
+          else
+            BLOOD_DB="$db" blood --db "$db" test packages/native-dxil
+          fi
+          rm -rf "$db"
+
+      - name: Build iOS ARM64 core staticlibs (isolated shadow store)
+        run: |
+          scripts/build_ios_staticlibs.sh --core --core-pkg port-ios-host \
+            --target ios-arm64 --opt s --db "${RUNNER_TEMP}/db-ios" \
+            --out-dir "${RUNNER_TEMP}/ios-staticlibs"
+          test -s "${RUNNER_TEMP}/ios-staticlibs/libport_ios_host_ios.a"
+          test -s "${RUNNER_TEMP}/ios-staticlibs/libaspf_cryptokit.a"
+          rm -rf "${RUNNER_TEMP}/db-ios"
+
+      - name: Win64 guest corpus (tools/blood_guest_corpus.py)
         env:
           PORT_TEST_MOLTENVK: "1"
-        run: >-
-          cargo test -p win32-rt --lib --target aarch64-apple-darwin --
-          d3d11 misc::vulkan_1 audio --test-threads=1
+        run: |
+          python3 -B tools/blood_guest_corpus.py \
+            --runner "${PORT_RUNNER}" \
+            --port-factory "${PORT_FACTORY}" \
+            --suite all \
+            --mode jit \
+            --cache-dir "${RUNNER_TEMP}/guest-corpus-cache" \
+            --json "${RUNNER_TEMP}/guest_corpus.json"
 
-      - name: port-loader E2E guests (D3D11, D3D12, Vulkan)
-        env:
-          PORT_TEST_MOLTENVK: "1"
-        run: >-
-          cargo test -p port-loader --target aarch64-apple-darwin
-          --test d3d11_e2e
-          --test d3d12_e2e
-          --test vulkan_e2e
-          -- --test-threads=1
+      - name: Guest benchmark suite (port-factory bench)
+        run: |
+          "${PORT_FACTORY}" bench --out "${RUNNER_TEMP}/bench_results.json"
 
-      - name: d3d12-replay Metal 4 backend & synthetic trace tests
-        run: >-
-          cargo test -p d3d12-replay --target aarch64-apple-darwin --
-          --test-threads=1
-
-      - name: Guest benchmark suite (cargo opsdb -- bench)
-        run: >-
-          cargo opsdb -- bench --out "${RUNNER_TEMP}/bench_results.json"
+      - name: Clean temporary Blood stores
+        if: always()
+        run: rm -rf "${RUNNER_TEMP}/db-"*

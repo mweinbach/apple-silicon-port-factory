@@ -1,7 +1,7 @@
 #!/usr/bin/env zsh
 # Install Apple's Metal Shader Converter from the official .pkg WITHOUT sudo:
 # unpacks the (Apple-signed) payload into ~/.local/opt/metal-shaderconverter-<ver>
-# and points ~/.local/opt/metal-shaderconverter at it. aw2-shaders searches there first.
+# and points ~/.local/opt/metal-shaderconverter at it. port-runner / shader-hub search there first.
 #   usage: scripts/install_metal_shader_converter.sh /path/to/Metal_Shader_Converter_X.pkg
 set -euo pipefail
 PKG="${1:?usage: $0 <Metal_Shader_Converter.pkg>}"

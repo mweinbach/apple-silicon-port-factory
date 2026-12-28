@@ -7,25 +7,25 @@ ok()   { print -P "%F{green}✓%f $*"; }
 warn() { print -P "%F{yellow}!%f $*"; }
 fail() { print -P "%F{red}✗%f $*"; }
 
-# 1. Rust toolchain + native arm64 target (x86_64 optional for legacy Rosetta difftests)
-if command -v rustup >/dev/null; then
-  rustup target add aarch64-apple-darwin >/dev/null 2>&1 \
-    && ok "rust target: aarch64-apple-darwin" \
-    || fail "rustup target add aarch64-apple-darwin failed"
-else
-  fail "rustup not found (https://rustup.rs)"
-fi
-
-# 2. Git LFS check. Catalogs under db/ are plain text; only the large Alan Wake 2 analysis
-#    tables (db/progress.tsv, db/throws.tsv, ...) are stored in Git LFS.
-if head -n 1 db/progress.tsv 2>/dev/null | grep -q '^version https://git-lfs.github.com/spec/v1'; then
-  if command -v git-lfs >/dev/null 2>&1; then
-    warn "Alan Wake 2 analysis tables are Git LFS pointers (only needed for AW2 work) — run: git lfs pull"
+# 1. Blood 0.0.25 toolchain (https://github.com/anomalyco/blood)
+BLOOD="${BLOOD:-blood}"
+EXPECTED_BLOOD="0.0.25"
+if command -v "$BLOOD" >/dev/null 2>&1; then
+  BLOOD_VER="$("$BLOOD" --version 2>/dev/null | head -n 1)"
+  if [[ "$(printf '%s' "$BLOOD_VER" | awk '{print $2}')" == "$EXPECTED_BLOOD" ]]; then
+    ok "Blood toolchain: $BLOOD_VER"
   else
-    warn "git-lfs not found; only needed for Alan Wake 2 work (brew install git-lfs && git lfs install && git lfs pull)"
+    warn "Blood toolchain version mismatch: found '$BLOOD_VER' (expected $EXPECTED_BLOOD)"
   fi
 else
-  ok "Git LFS analysis tables materialized"
+  fail "blood not found (install v$EXPECTED_BLOOD from https://github.com/anomalyco/blood/releases/tag/v$EXPECTED_BLOOD)"
+fi
+
+# 2. Canonical db/ catalogs (plain text; Git LFS is not required for Blood builds/tests)
+if [[ -s db/win32_apis.tsv && -s db/ops_x86_to_arm64.tsv && -s db/wine12_exports.tsv ]]; then
+  ok "Canonical plain-text db/*.tsv catalogs present"
+else
+  fail "Missing canonical db/*.tsv catalog(s) under db/"
 fi
 
 # 3. Optional third_party references (no git submodules; fetched via plain git clone)
@@ -62,13 +62,31 @@ else
   warn "No PORT_GAME_DIR / AW2_GAME_DIR set (supply your own legally owned Windows game via --game-dir or PORT_GAME_DIR)"
 fi
 
-# 6. Optional RE tooling (Python + Ghidra)
-command -v python3 >/dev/null && ok "python3 $(python3 -c 'import sys;print(sys.version.split()[0])')"
-if command -v ghidraRun >/dev/null || [[ -d /opt/homebrew/opt/ghidra ]]; then
-  ok "Ghidra"
+# 6. Companion developer tools (Python, Swift, optional Zig for guest corpus)
+command -v python3 >/dev/null 2>&1 \
+  && ok "python3 $(python3 -c 'import sys;print(sys.version.split()[0])')" \
+  || fail "python3 not found"
+command -v swift >/dev/null 2>&1 \
+  && ok "swift $(swift --version 2>/dev/null | head -n 1)" \
+  || warn "swift not found (needed for macos/ASPF and CryptoKit staticlib)"
+if command -v zig >/dev/null 2>&1; then
+  ok "zig $(zig version)"
 else
-  warn "Ghidra missing (optional, only for bespoke decompilation): brew install ghidra"
+  warn "zig missing (optional, needed to compile tools/blood_guest_corpus.py C guests)"
 fi
 
-# 7. Universal port-runner build check
-cargo runner-build -q 2>/dev/null && ok "cargo runner-build (universal native ARM64 port-runner)" || fail "cargo runner-build failed"
+# 7. Build port-factory using an isolated BLOOD_DB (~5.5 GiB RSS).
+#    Full port-runner (`scripts/build_port_runner.sh --release --db <dir> -o out/port-runner`)
+#    requires ~50 GiB RSS and is left as an explicit step. Never share a BLOOD_DB across
+#    worktrees or reuse a store for `blood test` after `blood lint`.
+if command -v "$BLOOD" >/dev/null 2>&1; then
+  SETUP_DB="$(mktemp -d "${TMPDIR:-/tmp}/aspf-setup-pf-db.XXXXXX")"
+  trap 'rm -rf "$SETUP_DB"' EXIT
+  mkdir -p out
+  if (cd blood && BLOOD_DB="$SETUP_DB" "$BLOOD" --db "$SETUP_DB" build port_factory.main --release --opt s -o ../out/port-factory >/dev/null 2>&1); then
+    ok "Built out/port-factory (isolated BLOOD_DB)"
+  else
+    fail "Failed to build port_factory.main (run from blood/ with an isolated --db to inspect)"
+  fi
+  warn "To build the full runtime runner (~50 GiB RSS): scripts/build_port_runner.sh --release --db /tmp/aspf-runner-db -o out/port-runner"
+fi

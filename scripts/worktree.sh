@@ -1,25 +1,21 @@
 #!/usr/bin/env bash
 # Worktree environment bootstrap and settle cleanup for T3 Code (and manual git worktrees).
 #
-# Links gitignored, read-mostly local caches/references from the primary checkout into a
-# linked git worktree so builds and tools work immediately without duplicating gigabytes:
-#   - third_party/              (Wwise Vorbis codebooks for wwise-audio, DirectX/middleware refs)
-#   - db/functions.sqlite       (local fndb index, if built in primary checkout)
-#   - db/ghidra_names.tsv       (local Ghidra name export, if present)
-#   - db/ghidra_functions.jsonl (local Ghidra call-graph export, if present)
-#   - re/ghidra/AW2.{gpr,rep}   (local Ghidra project, if present)
-#   - out/{symbols,decomp}      (shared symbol table & decomp cache; crash/perf logs stay local)
+# Links gitignored, read-mostly local references from the primary checkout into a
+# linked git worktree without duplicating them:
+#   - third_party/              (optional Wwise Vorbis codebooks, DirectX/middleware refs)
 #   - .agents/mcp_config.json   (local machine MCP config, if present)
 #
-# `target/` is intentionally kept isolated per worktree: `crates/win64-abi` mirrors crate
-# sources into `target/win64-abi-aarch64/<pkg>/src/` and Cargo holds `.cargo-lock` there,
-# so sharing `target/` across concurrent worktrees would corrupt builds. `clean` removes
-# only a linked worktree's local `target/` directory on thread settle.
+# IMPORTANT — Blood 0.0.25 store isolation:
+#   NEVER share a `BLOOD_DB` (`.blood/`) directory across worktrees, and NEVER reuse a
+#   `BLOOD_DB` store for `blood test` after running `blood lint`. Always pass an isolated
+#   `--db <dir>` (e.g. under `$TMPDIR` or `/private/tmp`) per worktree and per profile.
+#   `blood/packages/port-runner/prebuilt/` also stays local to each worktree.
 #
 # Usage:
-#   ./scripts/worktree.sh setup    # link gitignored caches/refs and check host prerequisites
-#   ./scripts/worktree.sh clean    # remove linked worktree's local target/ (safe no-op on primary)
-#   ./scripts/worktree.sh status   # inspect resolved paths and worktree link status
+#   ./scripts/worktree.sh setup    # link gitignored refs and check host prerequisites
+#   ./scripts/worktree.sh clean    # remove linked worktree's local .blood/ and prebuilt/ (no-op on primary)
+#   ./scripts/worktree.sh status   # inspect resolved paths, worktree links, and local Blood caches
 set -euo pipefail
 
 ok()   { printf '  [ok]   %s\n' "$*"; }
@@ -74,7 +70,6 @@ link_shared() {
         fi
     fi
 
-    # Guard against older branches where a path (e.g. third_party/*) may still be tracked.
     if [[ -n "$(git -C "$WORKTREE_ROOT" ls-files -- "$rel" 2>/dev/null)" ]]; then
         note "skip $rel (tracked by git on this branch)"
         return 0
@@ -88,9 +83,6 @@ link_shared() {
     mkdir -p "$(dirname "$dst")"
     ln -sfn "$src" "$dst"
 
-    # On older branches whose .gitignore uses a trailing slash (e.g. `/third_party/`),
-    # Git treats directory symlinks as untracked files. Fall back cleanly so `git status`
-    # stays clean even when spinning up a worktree from an older commit.
     if [[ "$kind" == "dir" ]] && [[ -n "$(git -C "$WORKTREE_ROOT" status --porcelain -- "$rel" 2>/dev/null)" ]]; then
         rm -f "$dst"
         if [[ "$rel" == "third_party" ]]; then
@@ -123,24 +115,16 @@ cmd_setup() {
             warn "third_party/ not present in primary checkout (optional; run ./scripts/third_party.sh for Wwise Vorbis codebooks)"
         fi
 
-        # Optional local analysis databases & Ghidra project (gitignored)
-        link_shared "db/functions.sqlite" "file" || true
-        link_shared "db/ghidra_names.tsv" "file" || true
-        link_shared "db/ghidra_functions.jsonl" "file" || true
-        link_shared "re/ghidra/AW2.gpr" "file" || true
-        link_shared "re/ghidra/AW2.rep" "dir" || true
-
-        # Shared read-mostly output caches; keep out/ itself local so crash/perf/hitch logs stay isolated
-        link_shared "out/symbols" "dir" || true
-        link_shared "out/decomp" "dir" || true
-
         # Optional local machine agent MCP config (gitignored)
         link_shared ".agents/mcp_config.json" "file" || true
     fi
 
     # Non-blocking host environment checks
-    if head -n 1 "$WORKTREE_ROOT/db/progress.tsv" 2>/dev/null | grep -q '^version https://git-lfs.github.com/spec/v1'; then
-        warn "db/progress.tsv is a Git LFS pointer (only needed for Alan Wake 2 work; run 'git lfs pull' if needed)"
+    local blood_bin="${BLOOD:-blood}"
+    if command -v "$blood_bin" >/dev/null 2>&1; then
+        ok "Blood toolchain: $("$blood_bin" --version 2>/dev/null | head -n 1)"
+    else
+        warn "blood not found on PATH (install blood 0.0.25 from https://github.com/anomalyco/blood/releases/tag/v0.0.25)"
     fi
 
     local msc=""
@@ -162,30 +146,37 @@ cmd_setup() {
         ok "Using the native shader converter (Apple MSC is optional for reference tests)"
     fi
 
-    note "target/ stays isolated per worktree (required by win64-abi mirroring & Cargo locking)"
+    note "Keep BLOOD_DB isolated per worktree (never symlink or share .blood/ across worktrees, and never reuse a store after blood lint)"
     echo "Worktree ready."
+}
+
+clean_local_dir() {
+    local rel="$1"
+    local dir="$WORKTREE_ROOT/$rel"
+    if [[ -L "$dir" ]]; then
+        warn "$rel is a symlink; refusing to remove symlink target"
+        return 0
+    fi
+    if [[ -d "$dir" ]]; then
+        local size
+        size="$(du -sh "$dir" 2>/dev/null | awk '{print $1}')"
+        rm -rf "$dir"
+        ok "removed worktree $rel (${size:-unknown} reclaimed)"
+    else
+        note "no worktree $rel directory to clean"
+    fi
 }
 
 cmd_clean() {
     echo "=== Apple Silicon Port Factory — Worktree Build Cleanup ==="
     if [[ "$IS_LINKED_WORKTREE" -eq 0 ]]; then
-        note "primary checkout detected ($WORKTREE_ROOT); refusing to clean target/"
+        note "primary checkout detected ($WORKTREE_ROOT); refusing to clean local Blood caches"
         return 0
     fi
 
-    local target_dir="$WORKTREE_ROOT/target"
-    if [[ -L "$target_dir" ]]; then
-        warn "target/ is a symlink; refusing to remove symlink target"
-        return 0
-    fi
-    if [[ -d "$target_dir" ]]; then
-        local size
-        size="$(du -sh "$target_dir" 2>/dev/null | awk '{print $1}')"
-        rm -rf "$target_dir"
-        ok "removed worktree target/ (${size:-unknown} reclaimed)"
-    else
-        note "no worktree target/ directory to clean"
-    fi
+    clean_local_dir ".blood"
+    clean_local_dir "blood/.blood"
+    clean_local_dir "blood/packages/port-runner/prebuilt"
 }
 
 cmd_status() {
@@ -195,13 +186,6 @@ cmd_status() {
     local rel
     for rel in \
         "third_party" \
-        "db/functions.sqlite" \
-        "db/ghidra_names.tsv" \
-        "db/ghidra_functions.jsonl" \
-        "re/ghidra/AW2.gpr" \
-        "re/ghidra/AW2.rep" \
-        "out/symbols" \
-        "out/decomp" \
         ".agents/mcp_config.json"; do
         local p="$WORKTREE_ROOT/$rel"
         if [[ -L "$p" ]]; then
@@ -212,10 +196,23 @@ cmd_status() {
             printf '  absent   %s\n' "$rel"
         fi
     done
-    if [[ -d "$WORKTREE_ROOT/target" && ! -L "$WORKTREE_ROOT/target" ]]; then
-        printf '  target/  %s\n' "$(du -sh "$WORKTREE_ROOT/target" 2>/dev/null | awk '{print $1}')"
+    for rel in \
+        ".blood" \
+        "blood/.blood" \
+        "blood/packages/port-runner/prebuilt"; do
+        local p="$WORKTREE_ROOT/$rel"
+        if [[ -L "$p" ]]; then
+            printf '  warn     %s is a symlink -> %s (do not share BLOOD_DB across worktrees)\n' "$rel" "$(readlink "$p")"
+        elif [[ -d "$p" ]]; then
+            printf '  local    %s (%s)\n' "$rel" "$(du -sh "$p" 2>/dev/null | awk '{print $1}')"
+        else
+            printf '  absent   %s\n' "$rel"
+        fi
+    done
+    if [[ -n "${BLOOD_DB:-}" ]]; then
+        printf '  env      BLOOD_DB=%s\n' "$BLOOD_DB"
     else
-        printf '  target/  absent\n'
+        printf '  env      BLOOD_DB=(unset; pass --db <isolated-dir> per invocation)\n'
     fi
 }
 
@@ -226,7 +223,7 @@ case "${1:-setup}" in
     clean)  cmd_clean ;;
     status) cmd_status ;;
     -h|--help)
-        sed -n '2,23p' "$0"
+        sed -n '2,19p' "$0"
         ;;
     *)
         echo "Usage: $0 [setup|clean|status]" >&2

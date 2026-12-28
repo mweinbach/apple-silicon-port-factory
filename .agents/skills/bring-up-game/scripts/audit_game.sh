@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Single-pass offline bring-up audit wrapper for a Windows x86-64 game directory.
-# Delegates directly to `cargo opsdb -- audit-game` (one PE parse pass, unified readiness
+# Delegates directly to `tools/opsdb.sh audit-game` (one PE parse pass, unified readiness
 # summary with Win32 impl_kind breakdown, and optional pre-filled `game.toml` via `--init-manifest`).
 #
 # Usage:
@@ -60,4 +60,5 @@ if [[ -n "$MAIN_EXE" ]]; then
     EXTRA_ARGS+=(--exe "$MAIN_EXE")
 fi
 
-exec cargo opsdb -- audit-game "$GAME_DIR" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
+exec "$REPO_ROOT/tools/opsdb.sh" audit-game "$GAME_DIR" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}

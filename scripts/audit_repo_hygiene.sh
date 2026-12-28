@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Read-only repository hygiene, crate boundary, copyright, privacy, and db/*.tsv storage audit.
+# Read-only repository hygiene, package boundary, copyright, privacy, and db/*.tsv storage audit.
 # Usage:
 #   scripts/audit_repo_hygiene.sh [--staged] [--doctor]
 set -euo pipefail
@@ -83,9 +83,75 @@ while IFS= read -r f; do
 done < <(git ls-files 'db/*.tsv')
 [[ $LFS_BAD -eq 0 ]] && ok "db catalogs are plain text; tables over 1 MiB are in Git LFS"
 
-# 3. Hard crate boundaries & banned platform footguns
-echo "[3/10] Checking crate architectural boundaries & banned platform footguns..."
-BOUNDARY_HITS="$(python3 - <<'PY'
+# 3. Hard package/crate boundaries & banned platform footguns
+echo "[3/10] Checking architectural boundaries & banned platform footguns..."
+if [[ -d blood/packages ]]; then
+    BLOOD_BOUNDARY_HITS="$(python3 - <<'PY'
+import os, re
+
+def strip_line_comment(line):
+    in_s, esc = False, False
+    for i, ch in enumerate(line):
+        if in_s:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_s = False
+        elif ch == '"':
+            in_s = True
+        elif ch == "/" and i + 1 < len(line) and line[i + 1] == "/":
+            return line[:i]
+    return line
+
+aw2_va_re = re.compile(r"\b0x1_?4[0-3][0-9a-fA-F_]{6}\b")
+hits = []
+for root, dirs, files in os.walk("blood/packages"):
+    dirs[:] = sorted(d for d in dirs if d != ".blood")
+    for fn in sorted(files):
+        if not fn.endswith((".blood", ".c", ".h", ".m", ".S")):
+            continue
+        fp = os.path.join(root, fn)
+        rel = fp.replace("\\", "/")
+        if rel.endswith("_tests.blood") or "/tests/" in rel:
+            continue
+        parts = rel.split("/")
+        pkg = parts[2] if len(parts) >= 4 else ""
+        base = os.path.basename(rel)
+        with open(fp, encoding="utf-8", errors="ignore") as fh:
+            for idx, line in enumerate(fh, 1):
+                code = strip_line_comment(line)
+                if not code.strip():
+                    continue
+                if "CGDisplaySetDisplayMode" in code or "FullScreenPrimary" in code:
+                    hits.append(f"{rel}:{idx}: banned display/fullscreen API: {line.strip()}")
+                if (pkg.startswith("win32-audio") or base.startswith("avrt")) and "THREAD_PRECEDENCE_POLICY" in code:
+                    hits.append(f"{rel}:{idx}: banned THREAD_PRECEDENCE_POLICY in audio/avrt: {line.strip()}")
+                if "com.apple.quarantine" in code:
+                    hits.append(f"{rel}:{idx}: banned quarantine xattr reference: {line.strip()}")
+                if "AlanWake2.exe" in code and rel != "blood/packages/factory-catalogs/game_profiles.blood":
+                    hits.append(f"{rel}:{idx}: hardcoded AlanWake2.exe in universal Blood package: {line.strip()}")
+                for m in aw2_va_re.finditer(code):
+                    val = int(m.group(0).replace("_", ""), 16)
+                    if val not in (0x14292967, 0x14000000):
+                        hits.append(f"{rel}:{idx}: hardcoded AW2 guest VA literal {m.group(0)} in universal Blood package")
+
+for h in hits[:20]:
+    print(h)
+PY
+)"
+    if [[ -n "$BLOOD_BOUNDARY_HITS" ]]; then
+        fail "Blood package boundary or banned-API violation(s):"
+        echo "$BLOOD_BOUNDARY_HITS" | sed 's/^/         /'
+    else
+        ok "Blood package boundaries and platform invariants clean"
+    fi
+fi
+
+# CUTOVER_C5: once crates/ is deleted, replace this `if` branch with an error on `[ -e crates ]`.
+if [[ -d crates ]]; then
+    BOUNDARY_HITS="$(python3 - <<'PY'
 import glob, re
 hits = []
 
@@ -151,21 +217,31 @@ for h in hits[:20]:
     print(h)
 PY
 )"
-if [[ -n "$BOUNDARY_HITS" ]]; then
-    fail "Crate boundary or banned-API violation(s):"
-    echo "$BOUNDARY_HITS" | sed 's/^/         /'
+    if [[ -n "$BOUNDARY_HITS" ]]; then
+        fail "Legacy crate boundary or banned-API violation(s):"
+        echo "$BOUNDARY_HITS" | sed 's/^/         /'
+    else
+        ok "Legacy crate boundaries and platform invariants clean"
+    fi
+    if grep -qE '^default\s*=.*aw2' crates/port-loader/Cargo.toml; then
+        fail "port-loader default features must not enable aw2/aw2-core"
+    else
+        ok "crates/port-loader default features are free of aw2 targets"
+    fi
+    if grep -qE '^default\s*=.*(tools|aw2)' crates/dxil-metal/Cargo.toml; then
+        fail "dxil-metal default features must not enable tools/aw2-data"
+    else
+        ok "crates/dxil-metal default features are free of tools/aw2-data"
+    fi
 else
-    ok "Crate boundaries and platform invariants clean"
-fi
-if grep -qE '^default\s*=.*aw2' crates/port-loader/Cargo.toml; then
-    fail "port-loader default features must not enable aw2/aw2-core"
-else
-    ok "crates/port-loader default features are free of aw2 targets"
-fi
-if grep -qE '^default\s*=.*(tools|aw2)' crates/dxil-metal/Cargo.toml; then
-    fail "dxil-metal default features must not enable tools/aw2-data"
-else
-    ok "crates/dxil-metal default features are free of tools/aw2-data"
+    # CUTOVER_C5: post-cutover guard ensuring zero tracked Rust/Cargo files remain.
+    RUST_FILES="$(git ls-files | grep -E '(^|/)([^/]+\.rs|Cargo\.toml|Cargo\.lock)$' || true)"
+    if [[ -n "$RUST_FILES" ]]; then
+        fail "Tracked .rs, Cargo.toml, or Cargo.lock file(s) found after crates/ removal:"
+        echo "$RUST_FILES" | sed 's/^/         /' | head -n 25
+    else
+        ok "Zero tracked .rs, Cargo.toml, or Cargo.lock files"
+    fi
 fi
 
 # 4. Copyrighted game binaries, assets, bundles & captures
@@ -232,7 +308,35 @@ fi
 # 6. Zero-new-stub regression guard against db/stub_inventory.tsv
 echo "[6/10] Checking zero-new-stub policy against db/stub_inventory.tsv..."
 if [[ -f db/stub_inventory.tsv ]]; then
-    NEW_STUBS="$(python3 - <<'PY'
+    STUB_SCHEMA_OUT="$(python3 - <<'PY'
+with open("db/stub_inventory.tsv", encoding="utf-8") as fh:
+    lines = fh.read().splitlines()
+if not lines or lines[0] != "dll\tapi\tkind\tfile\tline\tdetail":
+    got = lines[0] if lines else "<empty>"
+    print(f"ERR:unexpected header in db/stub_inventory.tsv: {got!r}")
+    raise SystemExit(0)
+count = 0
+for idx, line in enumerate(lines[1:], 2):
+    if not line:
+        print(f"ERR:blank line at db/stub_inventory.tsv:{idx}")
+        raise SystemExit(0)
+    cols = line.split("\t")
+    if len(cols) != 6:
+        print(f"ERR:db/stub_inventory.tsv:{idx}: expected 6 columns, got {len(cols)}")
+        raise SystemExit(0)
+    dll, api, kind, src_file, line_no, _detail = cols
+    if not dll or not api or not kind or not src_file or not line_no.isdigit():
+        print(f"ERR:db/stub_inventory.tsv:{idx}: malformed row: {line!r}")
+        raise SystemExit(0)
+    count += 1
+print(f"OK:{count}")
+PY
+)"
+    if [[ "$STUB_SCHEMA_OUT" == ERR:* ]]; then
+        fail "${STUB_SCHEMA_OUT#ERR:}"
+    elif [[ -d crates ]]; then
+        # CUTOVER_C5: once crates/ is deleted, only the schema check in the `else` branch runs.
+        NEW_STUBS="$(python3 - <<'PY'
 import glob, re
 from collections import Counter
 
@@ -471,26 +575,29 @@ for v in violations[:25]:
     print(v)
 PY
 )"
-    if [[ -n "$NEW_STUBS" ]]; then
-        fail "New stub!/failing!/win64_stubs! site(s) detected beyond db/stub_inventory.tsv:"
-        echo "$NEW_STUBS" | sed 's/^/         /'
+        if [[ -n "$NEW_STUBS" ]]; then
+            fail "New stub!/failing!/win64_stubs! site(s) detected beyond db/stub_inventory.tsv:"
+            echo "$NEW_STUBS" | sed 's/^/         /'
+        else
+            ok "Zero new stub!/failing! sites beyond db/stub_inventory.tsv (${STUB_SCHEMA_OUT#OK:} row(s))"
+        fi
     else
-        ok "Zero new stub!/failing! sites beyond db/stub_inventory.tsv"
+        ok "db/stub_inventory.tsv schema valid (${STUB_SCHEMA_OUT#OK:} row(s); crates/ absent, Rust macro scan skipped)"
     fi
 else
-    fail "db/stub_inventory.tsv is missing (run cargo opsdb -- stub-sync)"
+    fail "db/stub_inventory.tsv is missing (run tools/opsdb.sh stub-sync / port-factory stub-sync)"
 fi
 
 # 7. Optional catalog drift check
 if [[ $RUN_DOCTOR -eq 1 ]]; then
-    echo "[7/10] Running cargo opsdb -- doctor..."
-    if cargo opsdb -- doctor; then
+    echo "[7/10] Running tools/opsdb.sh doctor --repo . ..."
+    if "$ROOT/tools/opsdb.sh" doctor --repo .; then
         ok "All canonical db/*.tsv catalogs are in sync"
     else
-        fail "cargo opsdb -- doctor reported drift (run cargo opsdb -- doctor --fix)"
+        fail "port-factory doctor reported drift (run tools/opsdb.sh doctor --fix --repo .)"
     fi
 else
-    echo "[7/10] Skipping cargo opsdb -- doctor (pass --doctor to include)"
+    echo "[7/10] Skipping port-factory doctor (pass --doctor to include)"
 fi
 
 # 8. Blood win32-* package manifests must remain free of direct Metal/objc2 references

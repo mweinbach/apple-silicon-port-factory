@@ -604,7 +604,7 @@ def _dispatch(args: argparse.Namespace) -> int:
         redists = backend.list_redists(args.app, platform=args.platform, offline=bool(args.offline))
         lines = [f"Redistributables for {args.app} ({len(redists)}):"]
         for r in redists:
-            native = " [native in win32-rt]" if r.native_in_win32_rt else ""
+            native = " [native in win32-*]" if r.native_in_win32_rt else ""
             lines.append(f"  [{r.category:8}] {r.name} ({r.relative_path or r.source}){native}")
         _emit(
             {

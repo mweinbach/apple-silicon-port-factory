@@ -316,7 +316,7 @@ def replay_workload(root, reference, original):
 
 
 def main():
-    release = Path(os.environ.get("CARGO_TARGET_DIR", "target")) / "aarch64-apple-darwin/release"
+    default_runner = os.environ.get("PORT_RUNNER") or shutil.which("port-runner")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=SUITES, help="new guest program (default assembly)")
     parser.add_argument("--replay", type=Path, metavar="RUN",
@@ -326,7 +326,11 @@ def main():
     parser.add_argument("--sqlite-source", type=Path, help="SQLite amalgamation directory for sqlite or sqlite-order")
     parser.add_argument("--library-opt", choices=LIBRARY_OPTS,
                         help="C optimization level for library guests and x86 controls (default O2)")
-    parser.add_argument("--runner", type=Path, default=release / "port-runner")
+    parser.add_argument(
+        "--runner",
+        type=Path,
+        default=Path(default_runner) if default_runner else Path("out/port-runner"),
+    )
     parser.add_argument("--iterations", type=int, help="iterations per sample (default 1048576, SQLite at least 16384)")
     parser.add_argument("--elements", type=int, choices=ELEMENT_COUNTS,
                         help="elements per call, except the fixed 16-byte short scan")
@@ -367,6 +371,10 @@ def main():
     root = Path(tempfile.mkdtemp(prefix="run-", dir=args.out_root.resolve()))
     print(f"Logs in {root}", flush=True)
     runner = args.runner.resolve()
+    require(
+        runner.is_file(),
+        f"missing {runner}; build with `scripts/build_port_runner.sh --release --db <isolated-dir> -o out/port-runner`, set PORT_RUNNER, or pass --runner",
+    )
     if reference is None:
         guest, sources, control = build_workload(root, args)
     else:

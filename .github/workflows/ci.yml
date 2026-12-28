@@ -1,19 +1,15 @@
 name: CI
 
-# Runs the gates the pull-request template asks contributors to run locally.
+# Runs the fast, plain-clone gates on GitHub-hosted runners: no Git LFS, no game files,
+# no Metal Shader Converter, and no physical GPU.
 #
-# Everything here works from a plain clone on a GitHub-hosted runner: no Git LFS, no game
-# files, no Metal Shader Converter and no physical GPU. The Metal 4 GPU tests, the audio
-# tests and the end-to-end tests that drive a window need real Apple Silicon hardware and
-# are not part of this workflow; run them locally (see CONTRIBUTING.md).
-#
-# Build caching has two layers:
-#   - Swatinem/rust-cache restores ~/.cargo and the compiled third-party dependencies. It is
-#     saved even when a later step fails, so a red run still warms the next one.
-#   - sccache caches compiler output for the workspace crates, which rust-cache does not keep
-#     (cargo would rebuild them regardless: a fresh checkout gives every source file a new
-#     modification time). A crate is recompiled only when its sources, its dependencies or
-#     the compiler change. The "Compiler cache statistics" step shows the hit rate.
+# Memory note for Blood 0.0.25 on GitHub-hosted macos-26 (7 GiB RAM):
+#   - `port-factory` (`5.47 GiB` peak RSS) fits on hosted `macos-26` and runs below.
+#   - Full `blood check --all-errors` (`18.58 GiB` RSS), `port-runner` (`50.71 GiB` RSS),
+#     and iOS ARM64 staticlibs (`60.40 GiB` RSS) exceed standard hosted `macos-26` (`7 GiB`)
+#     and run on the high-RAM self-hosted Apple Silicon runner in `gpu-e2e.yml` (and
+#     `release.yml` for release builds).
+#   - Always use an isolated `BLOOD_DB` per build/test profile (never `blood/.blood`).
 
 on:
   push:
@@ -29,99 +25,93 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  CARGO_TERM_COLOR: always
-  CARGO_INCREMENTAL: "0"
-  RUST_BACKTRACE: "1"
-  # Keep file and line numbers in backtraces but drop full debug info: the large workspace
-  # crates compile faster and their cached artifacts are much smaller.
-  CARGO_PROFILE_DEV_DEBUG: line-tables-only
-  # Overrides the empty `rustc-wrapper` in .cargo/config.toml for CI only.
-  SCCACHE_GHA_ENABLED: "true"
-  SCCACHE_IDLE_TIMEOUT: "0"
-  RUSTC_WRAPPER: sccache
+  BLOOD_VERSION: "0.0.25"
+  BLOOD_MACOS_ARM64_SHA256: "d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566"
 
 jobs:
   hygiene:
-    name: Repo hygiene
+    name: Repo hygiene & Python checks
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Audit submodules, db storage, crate boundaries, tracked binaries and personal paths
-        run: scripts/audit_repo_hygiene.sh
+      # Enforces submodules, db/*.tsv storage, Blood package boundaries (plus 0 tracked
+      # .rs/Cargo.toml/Cargo.lock files once crates/ is removed), tracked binaries,
+      # personal paths, stub_inventory.tsv schema, win32-* handle tags, and LGPL headers.
+      - name: Audit repo hygiene and architectural boundaries
+        run: bash scripts/audit_repo_hygiene.sh
+      - name: Verify zero tracked .rs / Cargo.toml / Cargo.lock when crates/ is absent
+        run: |
+          if [ ! -d crates ]; then
+            rust_files="$(git ls-files | grep -E '(^|/)([^/]+\.rs|Cargo\.toml|Cargo\.lock)$' || true)"
+            if [ -n "$rust_files" ]; then
+              echo "Unexpected tracked Rust/Cargo files:" >&2
+              echo "$rust_files" >&2
+              exit 1
+            fi
+          fi
       - name: Unit tests for tools/port-acquire (offline mocked backends)
-        run: python3 -m unittest discover -s tools/port_acquire/tests -v
+        run: python3 -B -m unittest discover -s tools/port_acquire/tests -v
+      - name: Unit tests for scripts/ (excluding legacy shader-kit test pending removal)
+        run: |
+          python3 -B - <<'PY'
+          import pathlib, sys, unittest
+
+          loader = unittest.TestLoader()
+          suite = unittest.TestSuite()
+          for test_file in sorted(pathlib.Path("scripts").glob("test_*.py")):
+              if test_file.name == "test_package_shader_kit.py":
+                  continue
+              suite.addTests(loader.discover(start_dir="scripts", pattern=test_file.name))
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          sys.exit(0 if result.wasSuccessful() else 1)
+          PY
+      - name: Unit tests for tools/
+        run: python3 -B -m unittest discover -s tools -p 'test_*.py' -v
+      - name: Verify Blood table generators (5/5)
+        run: |
+          for g in tools/gen_*.py; do
+            echo "Checking $g"
+            python3 -B "$g" --check
+          done
 
   test:
-    name: Build and test (macOS arm64)
+    name: Swift & port-factory (macOS arm64)
     runs-on: macos-26
-    # Leave time for readiness and the shared-signature check on a cold build.
-    timeout-minutes: 90
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          cache-on-failure: true
-      - run: swift test --package-path macos/ASPF
+      - name: Swift tests (macos/ASPF)
+        run: swift test --package-path macos/ASPF
+      - name: Install Blood ${{ env.BLOOD_VERSION }} (macOS arm64)
+        working-directory: ${{ runner.temp }}
+        run: |
+          archive="blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
+          url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}"
+          curl --fail --location --retry 3 -o "$archive" "$url"
+          echo "${BLOOD_MACOS_ARM64_SHA256}  ${archive}" | shasum -a 256 -c -
+          extract_dir="${PWD}/blood-${BLOOD_VERSION}"
+          mkdir -p "$extract_dir"
+          tar xzf "$archive" -C "$extract_dir"
+          blood_bin="$(find "$extract_dir" -maxdepth 3 -type f -name blood -perm -u+x | head -n 1)"
+          test -n "$blood_bin" && test -x "$blood_bin"
+          echo "BLOOD=$blood_bin" >> "$GITHUB_ENV"
+          echo "$(dirname "$blood_bin")" >> "$GITHUB_PATH"
       - name: Show toolchain
         run: |
           sw_vers
           sysctl -n machdep.cpu.brand_string
           xcodebuild -version
-          rustc -Vv
-          cargo -V
-          sccache --version
-      - name: Install Zig 0.16.0 for Windows x86-64 guest tests
-        working-directory: ${{ runner.temp }}
+          blood --version
+      # `port-factory` (~5.47 GiB RSS) fits on hosted macos-26 (7 GiB RAM).
+      # Full `blood check` (18.58 GiB), `port-runner` (50.71 GiB), and iOS staticlibs
+      # (60.40 GiB) exceed 7 GiB and run on the self-hosted runner in gpu-e2e.yml.
+      - name: Build port-factory (release, opt=s)
+        working-directory: blood
         run: |
-          archive=zig-aarch64-macos-0.16.0.tar.xz
-          curl --fail --location --retry 3 -o "$archive" "https://ziglang.org/download/0.16.0/$archive"
-          echo "b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489  $archive" | shasum -a 256 -c -
-          tar xf "$archive"
-          compiler="$PWD/${archive%.tar.xz}/zig"
-          test "$("$compiler" version)" = 0.16.0
-          echo "ZIG=$compiler" >> "$GITHUB_ENV"
-      - name: Catalog drift check (db/*.tsv match the source)
-        run: cargo run -p port-factory --bin port-factory --target aarch64-apple-darwin -- doctor
-      - name: Build the universal runner
-        run: cargo runner-build
-      # The library tests and the AOT integration test run from one cargo invocation so the
-      # large crates are compiled once for both. Running the AOT test on its own resolves a
-      # different feature set and rebuilds win32-rt, x86-runtime and d3d12-metal.
-      - name: Unit tests, AOT multi-module verification, dxil-metald lifecycle and headless Win32 guest corpus
-        run: >-
-          cargo factory-test --test aot_multi_module_verify --test os_guest_corpus --test worker_lifecycle
-          --test native_dxil_graphics --test native_dxbc -- --test-threads=1
-      - name: Static readiness against synthetic PEs and Zig guests
-        env:
-          PORT_CRASH_DIR: ${{ runner.temp }}/readiness-crashes
-        # Reuse the runtime crates built by factory-test with the same Cargo features.
-        run: >-
-          cargo factory-test --test audit_game_cli --test readiness_guest --
-          readiness_ --include-ignored --test-threads=1
-      - name: Check the Alan Wake 2 crate and hook lints against shared signatures
-        run: |
-          cargo check -p aw2-game --no-default-features --target aarch64-apple-darwin
-          cargo check -p port-loader --features aw2-core --target aarch64-apple-darwin
-      - name: Compiler cache statistics
-        if: always()
-        run: sccache --show-stats
-
-  ios:
-    name: iOS library check
-    runs-on: macos-26
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install the iOS target
-        run: rustup target add aarch64-apple-ios
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          cache-on-failure: true
-      - name: Check the port-loader library for iOS
-        run: cargo check -p port-loader --lib --no-default-features --target aarch64-apple-ios
-      - name: Compiler cache statistics
-        if: always()
-        run: sccache --show-stats
+          db="${RUNNER_TEMP}/db-pf"
+          BLOOD_DB="$db" blood --db "$db" build port_factory.main --release --opt s \
+            -o "${RUNNER_TEMP}/port-factory"
+          echo "PORT_FACTORY=${RUNNER_TEMP}/port-factory" >> "$GITHUB_ENV"
+      - name: Catalog drift check (port-factory doctor)
+        run: '"${RUNNER_TEMP}/port-factory" doctor --repo .'
