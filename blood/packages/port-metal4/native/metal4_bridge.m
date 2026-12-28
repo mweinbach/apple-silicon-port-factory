@@ -36,9 +36,10 @@ extern void *objc_autoreleasePoolPush(void);
 extern void  objc_autoreleasePoolPop(void *pool);
 
 // ---------------------------------------------------------------------------
-// Cached OS availability (macOS/iOS 26.0 & 27.0) and per-class selector cache
+// Cached OS availability (macOS/iOS 26.0, 26.4 & 27.0) and selector cache
 // ---------------------------------------------------------------------------
-// Bit 0: initialized; bit 1: macOS 26.0 / iOS 26.0; bit 2: macOS 27.0 / iOS 27.0.
+// Bit 0: initialized; bit 1: macOS/iOS 26.0; bit 2: macOS/iOS 27.0;
+// bit 3: macOS/iOS 26.4.
 static _Atomic uint32_t g_aspf_avail_bits = 0u;
 
 static __attribute__((noinline)) uint32_t aspf_init_avail_bits(void) {
@@ -50,6 +51,9 @@ static __attribute__((noinline)) uint32_t aspf_init_avail_bits(void) {
         }
         if (@available(macOS 27.0, iOS 27.0, *)) {
             bits |= (1u << 2);
+        }
+        if (@available(macOS 26.4, iOS 26.4, *)) {
+            bits |= (1u << 3);
         }
         atomic_store_explicit(&g_aspf_avail_bits, bits, memory_order_release);
     });
@@ -63,6 +67,10 @@ static inline uint32_t aspf_avail_bits(void) {
 
 static inline BOOL aspf_has_mtl26(void) {
     return (aspf_avail_bits() & (1u << 1)) != 0u;
+}
+
+static inline BOOL aspf_has_mtl264(void) {
+    return (aspf_avail_bits() & (1u << 3)) != 0u;
 }
 
 static inline BOOL aspf_has_mtl27(void) {
@@ -835,7 +843,10 @@ uint64_t aspf_mtl_allocation_size(aspf_mtl_t alloc_h) {
     if (obj == nil || !ASPF_RESPONDS(obj, allocatedSize)) {
         return 0;
     }
-    return (uint64_t)[(id<MTLAllocation>)obj allocatedSize];
+    if (@available(macOS 15.0, iOS 18.0, *)) {
+        return (uint64_t)[(id<MTLAllocation>)obj allocatedSize];
+    }
+    return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -847,36 +858,40 @@ aspf_mtl_t aspf_mtl_residency_new(aspf_mtl_t dev_h, uint32_t initial_cap, const 
         aspf_write_err_cstr(err, err_cap, "null MTLDevice");
         return 0;
     }
-    @autoreleasepool {
-        MTLResidencySetDescriptor *desc = nil;
-        NSString *ns_label = nil;
-        NSError *ns_err = nil;
-        id<MTLResidencySet> set = nil;
-        aspf_mtl_t out_h = 0;
-        @try {
-            desc = [MTLResidencySetDescriptor new];
-            if (desc == nil) {
-                aspf_write_err_cstr(err, err_cap, "MTLResidencySetDescriptor allocation failed");
-            } else {
-                desc.initialCapacity = (NSUInteger)initial_cap;
-                ns_label = aspf_nsstr_opt(label);
-                if (ns_label != nil) {
-                    desc.label = ns_label;
+    if (@available(macOS 15.0, iOS 18.0, *)) {
+        @autoreleasepool {
+            MTLResidencySetDescriptor *desc = nil;
+            NSString *ns_label = nil;
+            NSError *ns_err = nil;
+            id<MTLResidencySet> set = nil;
+            aspf_mtl_t out_h = 0;
+            @try {
+                desc = [MTLResidencySetDescriptor new];
+                if (desc == nil) {
+                    aspf_write_err_cstr(err, err_cap, "MTLResidencySetDescriptor allocation failed");
+                } else {
+                    desc.initialCapacity = (NSUInteger)initial_cap;
+                    ns_label = aspf_nsstr_opt(label);
+                    if (ns_label != nil) {
+                        desc.label = ns_label;
+                    }
+                    set = [dev newResidencySetWithDescriptor:desc error:&ns_err];
+                    if (set == nil) {
+                        aspf_write_err_ns(err, err_cap, ns_err, "newResidencySetWithDescriptor failed");
+                    }
                 }
-                set = [dev newResidencySetWithDescriptor:desc error:&ns_err];
-                if (set == nil) {
-                    aspf_write_err_ns(err, err_cap, ns_err, "newResidencySetWithDescriptor failed");
-                }
+            } @catch (NSException *ex) {
+                aspf_write_err_ex(err, err_cap, ex, "newResidencySetWithDescriptor");
+                set = nil;
             }
-        } @catch (NSException *ex) {
-            aspf_write_err_ex(err, err_cap, ex, "newResidencySetWithDescriptor");
-            set = nil;
+            if (set != nil) {
+                out_h = aspf_wrap(set);
+            }
+            return out_h;
         }
-        if (set != nil) {
-            out_h = aspf_wrap(set);
-        }
-        return out_h;
     }
+    aspf_write_err_cstr(err, err_cap, "MTLResidencySet requires macOS 15.0 / iOS 18.0 or later");
+    return 0;
 }
 
 void aspf_mtl_residency_add(aspf_mtl_t set_h, aspf_mtl_t alloc_h) {
@@ -897,6 +912,7 @@ void aspf_mtl_residency_remove(aspf_mtl_t set_h, aspf_mtl_t alloc_h) {
     [set removeAllocation:alloc];
 }
 
+API_AVAILABLE(macos(15.0), ios(18.0))
 static void aspf_residency_mutate_batch(id<MTLResidencySet> set, const aspf_mtl_t *allocs, uint32_t count, BOOL is_add) {
     __unsafe_unretained id<MTLAllocation> stack[64];
     uint32_t i = 0;
@@ -925,19 +941,23 @@ static void aspf_residency_mutate_batch(id<MTLResidencySet> set, const aspf_mtl_
 }
 
 void aspf_mtl_residency_add_batch(aspf_mtl_t set_h, const aspf_mtl_t *allocs, uint32_t count) {
-    id<MTLResidencySet> set = (id<MTLResidencySet>)aspf_unwrap(set_h);
-    if (set == nil || allocs == NULL || count == 0) {
-        return;
+    if (@available(macOS 15.0, iOS 18.0, *)) {
+        id<MTLResidencySet> set = (id<MTLResidencySet>)aspf_unwrap(set_h);
+        if (set == nil || allocs == NULL || count == 0) {
+            return;
+        }
+        aspf_residency_mutate_batch(set, allocs, count, YES);
     }
-    aspf_residency_mutate_batch(set, allocs, count, YES);
 }
 
 void aspf_mtl_residency_remove_batch(aspf_mtl_t set_h, const aspf_mtl_t *allocs, uint32_t count) {
-    id<MTLResidencySet> set = (id<MTLResidencySet>)aspf_unwrap(set_h);
-    if (set == nil || allocs == NULL || count == 0) {
-        return;
+    if (@available(macOS 15.0, iOS 18.0, *)) {
+        id<MTLResidencySet> set = (id<MTLResidencySet>)aspf_unwrap(set_h);
+        if (set == nil || allocs == NULL || count == 0) {
+            return;
+        }
+        aspf_residency_mutate_batch(set, allocs, count, NO);
     }
-    aspf_residency_mutate_batch(set, allocs, count, NO);
 }
 
 void aspf_mtl_residency_commit(aspf_mtl_t set_h) {
@@ -10004,6 +10024,1423 @@ int32_t aspf_mtl4_queue_copy_buffer_mappings(
         }
         if (buf != stack_ops) { free(buf); }
         return rc;
+    ASPF_MTL_AVAIL_POP }
+    return ASPF_M4_ERR_UNSUPPORTED;
+}
+
+// ---------------------------------------------------------------------------
+// v5 Additive Surface — MTLTensor & MTL4MachineLearning (macOS/iOS 26.0+)
+// ---------------------------------------------------------------------------
+
+_Static_assert(ASPF_MTL_TENSOR_MAX_RANK == MTL_TENSOR_MAX_RANK, "MTL_TENSOR_MAX_RANK mismatch");
+_Static_assert(sizeof(aspf_mtl_tensor_desc_t) == 16, "aspf_mtl_tensor_desc_t size mismatch");
+_Static_assert(sizeof(aspf_mtl_tensor_info_t) == 32, "aspf_mtl_tensor_info_t size mismatch");
+_Static_assert(sizeof(aspf_mtl_tensor_scales_attach_t) == 32, "aspf_mtl_tensor_scales_attach_t size mismatch");
+_Static_assert(sizeof(aspf_mtl4_ml_input_dims_t) == 16, "aspf_mtl4_ml_input_dims_t size mismatch");
+_Static_assert(sizeof(aspf_mtl4_ml_binding_info_t) == 32, "aspf_mtl4_ml_binding_info_t size mismatch");
+
+int32_t aspf_mtl4_has_os264_support(void) {
+    return aspf_has_mtl264() ? 1 : 0;
+}
+
+int32_t aspf_mtl4_has_os27_support(void) {
+    return aspf_has_mtl27() ? 1 : 0;
+}
+
+int32_t aspf_mtl_device_supports_tensor(aspf_mtl_t dev_h) {
+    id<MTLDevice> dev = (id<MTLDevice>)aspf_unwrap(dev_h);
+    if (dev == nil) {
+        return 0;
+    }
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
+        @try {
+            if ([dev supportsFamily:MTLGPUFamilyMetal4] &&
+                NSClassFromString(@"MTLTensorDescriptor") != Nil &&
+                NSClassFromString(@"MTLTensorExtents") != Nil &&
+                ASPF_RESPONDS(dev, newTensorWithDescriptor:error:) &&
+                ASPF_RESPONDS(dev, tensorSizeAndAlignWithDescriptor:)) {
+                return 1;
+            }
+        } @catch (NSException *ex) {
+            (void)ex;
+            return 0;
+        }
+    ASPF_MTL_AVAIL_POP }
+    return 0;
+}
+
+int32_t aspf_mtl_device_supports_ml_encoder(aspf_mtl_t dev_h) {
+    id<MTLDevice> dev = (id<MTLDevice>)aspf_unwrap(dev_h);
+    if (dev == nil) {
+        return 0;
+    }
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
+        @try {
+            if ([dev supportsFamily:MTLGPUFamilyMetal4] &&
+                NSClassFromString(@"MTL4MachineLearningPipelineDescriptor") != Nil &&
+                ASPF_RESPONDS(dev, newCommandBuffer) &&
+                ASPF_RESPONDS(dev, newCompilerWithDescriptor:error:)) {
+                return 1;
+            }
+        } @catch (NSException *ex) {
+            (void)ex;
+            return 0;
+        }
+    ASPF_MTL_AVAIL_POP }
+    return 0;
+}
+
+int32_t aspf_mtl_library_has_function(aspf_mtl_t lib_h, const char *name) {
+    id<MTLLibrary> lib = (id<MTLLibrary>)aspf_unwrap(lib_h);
+    if (lib == nil || !aspf_cstr_nonempty(name)) {
+        return 0;
+    }
+    @autoreleasepool {
+        @try {
+            NSString *ns_name = [NSString stringWithUTF8String:name];
+            if (ns_name == nil) {
+                return 0;
+            }
+            NSArray<NSString *> *names = [lib functionNames];
+            return (names != nil && [names containsObject:ns_name]) ? 1 : 0;
+        } @catch (NSException *ex) {
+            (void)ex;
+            return 0;
+        }
+    }
+}
+
+static int32_t aspf_tensor_validate_dtype(
+    uint32_t dtype, BOOL allow_scale_only,
+    uint32_t *out_bits, BOOL *out_is_sub8_or_fp8,
+    char *err, uint32_t err_cap
+) {
+    uint32_t bits = 0u;
+    BOOL sub8_or_fp8 = NO;
+    switch (dtype) {
+        case 3u:   // Float32
+        case 29u:  // Int32
+        case 33u:  // UInt32
+            bits = 32u;
+            break;
+        case 16u:  // Float16
+        case 37u:  // Int16
+        case 41u:  // UInt16
+        case 121u: // BFloat16
+            bits = 16u;
+            break;
+        case 45u:  // Int8
+        case 49u:  // UInt8
+            bits = 8u;
+            break;
+        case 143u: // Int4 (26.4+)
+        case 144u: // UInt4 (26.4+)
+            if (!aspf_has_mtl264()) {
+                aspf_write_err_cstr(err, err_cap, "Int4/UInt4 tensor data types require macOS 26.4 / iOS 26.4+");
+                return ASPF_M4_ERR_UNSUPPORTED;
+            }
+            bits = 4u;
+            sub8_or_fp8 = YES;
+            break;
+        case 145u: // MetalFloat8UE8M0 (27.0+, scales plane only)
+            if (!aspf_has_mtl27()) {
+                aspf_write_err_cstr(err, err_cap, "FP8 tensor data types require macOS 27.0 / iOS 27.0+");
+                return ASPF_M4_ERR_UNSUPPORTED;
+            }
+            if (!allow_scale_only) {
+                aspf_write_err_cstr(err, err_cap, "MetalFloat8UE8M0 is only valid on a Scales auxiliary plane");
+                return ASPF_M4_ERR_INVALID_ARG;
+            }
+            bits = 8u;
+            sub8_or_fp8 = YES;
+            break;
+        case 141u: // MetalFloat8E5M2 (27.0+)
+        case 142u: // MetalFloat8E4M3 (27.0+)
+            if (!aspf_has_mtl27()) {
+                aspf_write_err_cstr(err, err_cap, "FP8 tensor data types require macOS 27.0 / iOS 27.0+");
+                return ASPF_M4_ERR_UNSUPPORTED;
+            }
+            bits = 8u;
+            sub8_or_fp8 = YES;
+            break;
+        case 148u: // MetalFloat4E2M1 (27.0+)
+            if (!aspf_has_mtl27()) {
+                aspf_write_err_cstr(err, err_cap, "FP4 tensor data types require macOS 27.0 / iOS 27.0+");
+                return ASPF_M4_ERR_UNSUPPORTED;
+            }
+            bits = 4u;
+            sub8_or_fp8 = YES;
+            break;
+        case 149u: // UInt2 (27.0+)
+        case 150u: // Int2 (27.0+)
+            if (!aspf_has_mtl27()) {
+                aspf_write_err_cstr(err, err_cap, "Int2/UInt2 tensor data types require macOS 27.0 / iOS 27.0+");
+                return ASPF_M4_ERR_UNSUPPORTED;
+            }
+            bits = 2u;
+            sub8_or_fp8 = YES;
+            break;
+        default:
+            aspf_write_err_cstr(err, err_cap, "invalid MTLTensorDataType");
+            return ASPF_M4_ERR_INVALID_ARG;
+    }
+    if (out_bits != NULL) { *out_bits = bits; }
+    if (out_is_sub8_or_fp8 != NULL) { *out_is_sub8_or_fp8 = sub8_or_fp8; }
+    return ASPF_M4_ERR_OK;
+}
+
+static uint32_t aspf_tensor_dtype_bits(uint32_t dtype) {
+    uint32_t bits = 0u;
+    if (aspf_tensor_validate_dtype(dtype, YES, &bits, NULL, NULL, 0u) == ASPF_M4_ERR_OK) {
+        return bits;
+    }
+    return 0u;
+}
+
+API_AVAILABLE(macos(26.0), ios(26.0))
+static int32_t aspf_tensor_error_rc(NSError *ns_err) {
+    if (ns_err != nil &&
+        ns_err.domain != nil &&
+        [ns_err.domain isEqualToString:@"MTLTensorDomain"] &&
+        ns_err.code == (NSInteger)MTLTensorErrorInvalidDescriptor) {
+        return ASPF_M4_ERR_INVALID_ARG;
+    }
+    return ASPF_M4_ERR_FAILED;
+}
+
+API_AVAILABLE(macos(26.0), ios(26.0))
+static MTLTensorExtents *aspf_make_tensor_extents(const int64_t *vals, uint32_t rank) {
+    if (rank > ASPF_MTL_TENSOR_MAX_RANK || (rank > 0u && vals == NULL)) {
+        return nil;
+    }
+    if (rank == 0u) {
+        return [[MTLTensorExtents alloc] initWithRank:0u values:NULL];
+    }
+    NSInteger tmp[ASPF_MTL_TENSOR_MAX_RANK];
+    for (uint32_t i = 0u; i < rank; ++i) {
+        tmp[i] = (NSInteger)vals[i];
+    }
+    return [[MTLTensorExtents alloc] initWithRank:(NSUInteger)rank values:tmp];
+}
+
+API_AVAILABLE(macos(26.0), ios(26.0))
+static int32_t aspf_make_compact_tensor_strides(
+    const int64_t *dims, uint32_t rank, uint32_t bits, BOOL sub8_or_fp8, uint32_t usage,
+    int64_t out_strides[ASPF_MTL_TENSOR_MAX_RANK], char *err, uint32_t err_cap
+) {
+    if (rank == 0u) {
+        return ASPF_M4_ERR_OK;
+    }
+    out_strides[0] = 1;
+    uint64_t align_sub8 = sub8_or_fp8 ? (uint64_t)(1024u / bits) : 1u;
+    uint64_t align_ml1 = (!sub8_or_fp8 && (usage & 0x4u) != 0u && bits > 0u) ? (uint64_t)(512u / bits) : 1u;
+    if (align_sub8 == 0u) { align_sub8 = 1u; }
+    if (align_ml1 == 0u) { align_ml1 = 1u; }
+    for (uint32_t i = 1u; i < rank; ++i) {
+        uint64_t prod = 0u;
+        if (__builtin_mul_overflow((uint64_t)out_strides[i - 1u], (uint64_t)dims[i - 1u], &prod)) {
+            aspf_write_err_cstr(err, err_cap, "tensor compact stride overflow");
+            return ASPF_M4_ERR_OUT_OF_BOUNDS;
+        }
+        uint64_t align = sub8_or_fp8 ? align_sub8 : (i == 1u ? align_ml1 : 1u);
+        if (align > 1u) {
+            uint64_t rem = prod % align;
+            if (rem != 0u) {
+                if (__builtin_add_overflow(prod, align - rem, &prod)) {
+                    aspf_write_err_cstr(err, err_cap, "tensor aligned stride overflow");
+                    return ASPF_M4_ERR_OUT_OF_BOUNDS;
+                }
+            }
+        }
+        if (prod > (uint64_t)INT64_MAX) {
+            aspf_write_err_cstr(err, err_cap, "tensor compact stride exceeds INT64_MAX");
+            return ASPF_M4_ERR_OUT_OF_BOUNDS;
+        }
+        out_strides[i] = (int64_t)prod;
+    }
+    return ASPF_M4_ERR_OK;
+}
+
+API_AVAILABLE(macos(26.0), ios(26.0))
+static int32_t aspf_build_tensor_desc(
+    const aspf_mtl_tensor_desc_t *desc,
+    const int64_t *dims, uint32_t rank,
+    const int64_t *strides_opt, uint32_t strides_rank,
+    BOOL allow_strides,
+    BOOL synthesize_strides,
+    MTLTensorDescriptor **out_td,
+    uint32_t *out_bits,
+    BOOL *out_is_sub8_or_fp8,
+    char *err, uint32_t err_cap
+) {
+    *out_td = nil;
+    if (desc == NULL || desc->_pad != 0u) {
+        aspf_write_err_cstr(err, err_cap, "null or invalid MTLTensorDescriptor (reserved _pad must be 0)");
+        return ASPF_M4_ERR_INVALID_ARG;
+    }
+    uint32_t bits = 0u;
+    BOOL sub8_or_fp8 = NO;
+    int32_t drc = aspf_tensor_validate_dtype(desc->data_type, NO, &bits, &sub8_or_fp8, err, err_cap);
+    if (drc != ASPF_M4_ERR_OK) {
+        return drc;
+    }
+    if (desc->usage == 0u || (desc->usage & ~0x7u) != 0u) {
+        aspf_write_err_cstr(err, err_cap, "invalid MTLTensorUsage (must be non-zero subset of Compute|Render|MachineLearning)");
+        return ASPF_M4_ERR_INVALID_ARG;
+    }
+    if (aspf_options_storage_mode(desc->resource_options) == MTLStorageModeMemoryless) {
+        aspf_write_err_cstr(err, err_cap, "MTLTensor does not support memoryless storage");
+        return ASPF_M4_ERR_INVALID_ARG;
+    }
+    if (rank > ASPF_MTL_TENSOR_MAX_RANK || (rank > 0u && dims == NULL)) {
+        aspf_write_err_cstr(err, err_cap, "invalid tensor rank (expected 0..=16) or null dims");
+        return ASPF_M4_ERR_INVALID_ARG;
+    }
+    for (uint32_t i = 0u; i < rank; ++i) {
+        if (dims[i] <= 0) {
+            aspf_write_err_cstr(err, err_cap, "all tensor dimensions must be > 0");
+            return ASPF_M4_ERR_INVALID_ARG;
+        }
+    }
+    if (sub8_or_fp8 && (rank == 0u || (dims[0] % 32) != 0)) {
+        aspf_write_err_cstr(err, err_cap, "sub-byte/FP8 tensor requires rank >= 1 and dims[0] multiple of 32");
+        return ASPF_M4_ERR_INVALID_ARG;
+    }
+    BOOL has_strides = (strides_opt != NULL) || (strides_rank > 0u);
+    if (has_strides) {
+        if (!allow_strides) {
+            aspf_write_err_cstr(err, err_cap, "tensor strides are only valid for buffer-backed tensors");
+            return ASPF_M4_ERR_INVALID_ARG;
+        }
+        if (strides_rank != rank || (strides_rank > 0u && strides_opt == NULL)) {
+            aspf_write_err_cstr(err, err_cap, "tensor strides rank must match dims rank");
+            return ASPF_M4_ERR_INVALID_ARG;
+        }
+        for (uint32_t i = 0u; i < rank; ++i) {
+            if (strides_opt[i] <= 0) {
+                aspf_write_err_cstr(err, err_cap, "all tensor strides must be > 0");
+                return ASPF_M4_ERR_INVALID_ARG;
+            }
+        }
+        if (rank > 0u && strides_opt[0] != 1) {
+            aspf_write_err_cstr(err, err_cap, "tensor descriptor strides[0] must be 1");
+            return ASPF_M4_ERR_INVALID_ARG;
+        }
+        if (sub8_or_fp8 && rank > 1u) {
+            for (uint32_t i = 1u; i < rank; ++i) {
+                uint64_t sbits = 0u;
+                if (__builtin_mul_overflow((uint64_t)strides_opt[i], (uint64_t)bits, &sbits) ||
+                    (sbits % (128u * 8u)) != 0u) {
+                    aspf_write_err_cstr(err, err_cap, "sub-byte/FP8 tensor strides[i] (i >= 1) must be a multiple of 128 bytes");
+                    return ASPF_M4_ERR_INVALID_ARG;
+                }
+            }
+        }
+        if ((desc->usage & 0x4u) != 0u && rank > 1u) {
+            uint64_t s1_bits = 0u;
+            if (__builtin_mul_overflow((uint64_t)strides_opt[1], (uint64_t)bits, &s1_bits) ||
+                (s1_bits % (64u * 8u)) != 0u) {
+                aspf_write_err_cstr(err, err_cap, "MachineLearning tensor strides[1] must be a multiple of 64 bytes");
+                return ASPF_M4_ERR_INVALID_ARG;
+            }
+            for (uint32_t i = 2u; i < rank; ++i) {
+                uint64_t expected = 0u;
+                if (__builtin_mul_overflow((uint64_t)strides_opt[i - 1u], (uint64_t)dims[i - 1u], &expected) ||
+                    (uint64_t)strides_opt[i] != expected) {
+                    aspf_write_err_cstr(err, err_cap, "MachineLearning tensor strides[i] (i >= 2) must equal strides[i-1] * dims[i-1]");
+                    return ASPF_M4_ERR_INVALID_ARG;
+                }
+            }
+        }
+    }
+    MTLTensorExtents *dim_ext = aspf_make_tensor_extents(dims, rank);
+    if (dim_ext == nil) {
+        aspf_write_err_cstr(err, err_cap, "MTLTensorExtents allocation failed");
+        return ASPF_M4_ERR_FAILED;
+    }
+    MTLTensorExtents *stride_ext = nil;
+    if (has_strides) {
+        stride_ext = aspf_make_tensor_extents(strides_opt, strides_rank);
+        if (stride_ext == nil) {
+            aspf_write_err_cstr(err, err_cap, "MTLTensorExtents (strides) allocation failed");
+            return ASPF_M4_ERR_FAILED;
+        }
+    } else if (synthesize_strides) {
+        int64_t compact[ASPF_MTL_TENSOR_MAX_RANK];
+        int32_t src = aspf_make_compact_tensor_strides(
+            dims, rank, bits, sub8_or_fp8, desc->usage, compact, err, err_cap);
+        if (src != ASPF_M4_ERR_OK) {
+            return src;
+        }
+        stride_ext = aspf_make_tensor_extents(rank > 0u ? compact : NULL, rank);
+        if (stride_ext == nil) {
+            aspf_write_err_cstr(err, err_cap, "MTLTensorExtents (compact strides) allocation failed");
+            return ASPF_M4_ERR_FAILED;
+        }
+    }
+    MTLTensorDescriptor *td = [MTLTensorDescriptor new];
+    if (td == nil) {
+        aspf_write_err_cstr(err, err_cap, "MTLTensorDescriptor allocation failed");
+        return ASPF_M4_ERR_FAILED;
+    }
+    td.dimensions = dim_ext;
+    td.strides = stride_ext;
+    td.dataType = (MTLTensorDataType)(NSInteger)desc->data_type;
+    td.usage = (MTLTensorUsage)(NSUInteger)desc->usage;
+    td.resourceOptions = (MTLResourceOptions)(NSUInteger)desc->resource_options;
+    *out_td = td;
+    if (out_bits != NULL) { *out_bits = bits; }
+    if (out_is_sub8_or_fp8 != NULL) { *out_is_sub8_or_fp8 = sub8_or_fp8; }
+    return ASPF_M4_ERR_OK;
+}
+
+API_AVAILABLE(macos(26.0), ios(26.0))
+static int32_t aspf_tensor_plane_shape(
+    id<MTLTensor> t, uint32_t plane,
+    uint32_t *out_rank, uint64_t out_dims[ASPF_MTL_TENSOR_MAX_RANK], uint32_t *out_bits
+) {
+    MTLTensorExtents *dims = t.dimensions;
+    if (dims == nil || dims.rank > ASPF_MTL_TENSOR_MAX_RANK) {
+        return ASPF_M4_ERR_FAILED;
+    }
+    uint32_t rank = (uint32_t)dims.rank;
+    if (plane == 0u) {
+        uint32_t bits = aspf_tensor_dtype_bits((uint32_t)t.dataType);
+        if (bits == 0u) {
+            return ASPF_M4_ERR_INVALID_ARG;
+        }
+        for (uint32_t i = 0u; i < rank; ++i) {
+            NSInteger d = [dims extentAtDimensionIndex:i];
+            if (d <= 0) { return ASPF_M4_ERR_FAILED; }
+            out_dims[i] = (uint64_t)d;
+        }
+        *out_rank = rank;
+        *out_bits = bits;
+        return ASPF_M4_ERR_OK;
+    }
+    if (plane == 1u) {
+        if (!aspf_has_mtl27()) {
+            return ASPF_M4_ERR_UNSUPPORTED;
+        }
+        ASPF_MTL_AVAIL_PUSH
+        if (!ASPF_RESPONDS(t, auxiliaryPlanes)) {
+            return ASPF_M4_ERR_UNSUPPORTED;
+        }
+        NSArray<id<MTLTensorAuxiliaryPlane>> *planes = t.auxiliaryPlanes;
+        id<MTLTensorAuxiliaryPlane> found = nil;
+        for (id<MTLTensorAuxiliaryPlane> p in planes) {
+            if (p.planeType == MTLTensorPlaneTypeScales) {
+                found = p;
+                break;
+            }
+        }
+        if (found == nil) {
+            return ASPF_M4_ERR_INVALID_ARG;
+        }
+        uint32_t bits = aspf_tensor_dtype_bits((uint32_t)found.dataType);
+        MTLTensorExtents *bf = found.blockFactors;
+        if (bits == 0u || bf == nil || bf.rank != rank) {
+            return ASPF_M4_ERR_FAILED;
+        }
+        for (uint32_t i = 0u; i < rank; ++i) {
+            NSInteger d = [dims extentAtDimensionIndex:i];
+            NSInteger f = [bf extentAtDimensionIndex:i];
+            if (d <= 0 || f <= 0 || (d % f) != 0) { return ASPF_M4_ERR_FAILED; }
+            out_dims[i] = (uint64_t)(d / f);
+        }
+        *out_rank = rank;
+        *out_bits = bits;
+        return ASPF_M4_ERR_OK;
+        ASPF_MTL_AVAIL_POP
+    }
+    return ASPF_M4_ERR_INVALID_ARG;
+}
+
+static int32_t aspf_tensor_validate_slice(
+    const uint64_t plane_dims[ASPF_MTL_TENSOR_MAX_RANK], uint32_t plane_rank, uint32_t plane_bits,
+    const int64_t *origin, const int64_t *slice_dims, uint32_t rank,
+    uint64_t *out_total_elems
+) {
+    if (rank != plane_rank || rank > ASPF_MTL_TENSOR_MAX_RANK) {
+        return ASPF_M4_ERR_INVALID_ARG;
+    }
+    if (rank > 0u && (origin == NULL || slice_dims == NULL)) {
+        return ASPF_M4_ERR_INVALID_ARG;
+    }
+    uint64_t total = 1u;
+    for (uint32_t i = 0u; i < rank; ++i) {
+        if (origin[i] < 0 || slice_dims[i] <= 0) {
+            return ASPF_M4_ERR_INVALID_ARG;
+        }
+        uint64_t o = (uint64_t)origin[i];
+        uint64_t s = (uint64_t)slice_dims[i];
+        if (o > plane_dims[i] || s > plane_dims[i] - o) {
+            return ASPF_M4_ERR_OUT_OF_BOUNDS;
+        }
+        if (__builtin_mul_overflow(total, s, &total)) {
+            return ASPF_M4_ERR_OUT_OF_BOUNDS;
+        }
+    }
+    if (rank > 0u && plane_bits < 8u) {
+        int64_t epb = (int64_t)(8u / plane_bits);
+        if ((origin[0] % epb) != 0 || (slice_dims[0] % epb) != 0) {
+            return ASPF_M4_ERR_INVALID_ARG;
+        }
+    }
+    if (out_total_elems != NULL) { *out_total_elems = total; }
+    return ASPF_M4_ERR_OK;
+}
+
+static int32_t aspf_tensor_validate_cpu_strides(
+    const int64_t *slice_dims, const int64_t *strides, uint32_t rank,
+    uint32_t plane_bits, uint64_t buf_len
+) {
+    if (rank > 0u && (slice_dims == NULL || strides == NULL)) {
+        return ASPF_M4_ERR_INVALID_ARG;
+    }
+    uint64_t max_elem_idx = 0u;
+    for (uint32_t i = 0u; i < rank; ++i) {
+        if (strides[i] <= 0) {
+            return ASPF_M4_ERR_INVALID_ARG;
+        }
+        if (i == 0u && plane_bits < 8u && strides[0] != 1) {
+            return ASPF_M4_ERR_INVALID_ARG;
+        }
+        if (i > 0u) {
+            uint64_t min_stride = 0u;
+            if (__builtin_mul_overflow((uint64_t)strides[i - 1u], (uint64_t)slice_dims[i - 1u], &min_stride) ||
+                (uint64_t)strides[i] < min_stride) {
+                return ASPF_M4_ERR_INVALID_ARG;
+            }
+            if (plane_bits < 8u) {
+                int64_t epb = (int64_t)(8u / plane_bits);
+                if ((strides[i] % epb) != 0) {
+                    return ASPF_M4_ERR_INVALID_ARG;
+                }
+            }
+        }
+        uint64_t span = 0u;
+        if (__builtin_mul_overflow((uint64_t)(slice_dims[i] - 1), (uint64_t)strides[i], &span) ||
+            __builtin_add_overflow(max_elem_idx, span, &max_elem_idx)) {
+            return ASPF_M4_ERR_OUT_OF_BOUNDS;
+        }
+    }
+    uint64_t spanned_elems = 0u;
+    uint64_t spanned_bits = 0u;
+    if (__builtin_add_overflow(max_elem_idx, 1u, &spanned_elems) ||
+        __builtin_mul_overflow(spanned_elems, (uint64_t)plane_bits, &spanned_bits)) {
+        return ASPF_M4_ERR_OUT_OF_BOUNDS;
+    }
+    uint64_t needed_bytes = (spanned_bits / 8u) + ((spanned_bits % 8u) != 0u ? 1u : 0u);
+    if (buf_len < needed_bytes) {
+        return ASPF_M4_ERR_OUT_OF_BOUNDS;
+    }
+    return ASPF_M4_ERR_OK;
+}
+
+int32_t aspf_mtl_device_tensor_size_align(
+    aspf_mtl_t dev_h, const aspf_mtl_tensor_desc_t *desc,
+    const int64_t *dims, uint32_t rank,
+    const int64_t *strides_opt, uint32_t strides_rank,
+    aspf_mtl_size_align_t *out, char *err, uint32_t err_cap
+) {
+    if (out != NULL) {
+        out->size = 0u;
+        out->align = 0u;
+    }
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
+        id<MTLDevice> dev = (id<MTLDevice>)aspf_unwrap(dev_h);
+        if (dev == nil || out == NULL) {
+            aspf_write_err_cstr(err, err_cap, "null MTLDevice or output SizeAndAlign");
+            return ASPF_M4_ERR_INVALID_ARG;
+        }
+        if (!ASPF_RESPONDS(dev, tensorSizeAndAlignWithDescriptor:)) {
+            aspf_write_err_cstr(err, err_cap, "tensorSizeAndAlignWithDescriptor: unavailable");
+            return ASPF_M4_ERR_UNSUPPORTED;
+        }
+        @autoreleasepool {
+            @try {
+                MTLTensorDescriptor *td = nil;
+                int32_t rc = aspf_build_tensor_desc(
+                    desc, dims, rank, strides_opt, strides_rank, YES, YES, &td, NULL, NULL, err, err_cap);
+                if (rc != ASPF_M4_ERR_OK) {
+                    return rc;
+                }
+                MTLSizeAndAlign sa = [dev tensorSizeAndAlignWithDescriptor:td];
+                out->size = (uint64_t)sa.size;
+                out->align = (uint64_t)sa.align;
+                return ASPF_M4_ERR_OK;
+            } @catch (NSException *ex) {
+                aspf_write_err_ex(err, err_cap, ex, "tensorSizeAndAlignWithDescriptor:");
+                return ASPF_M4_ERR_FAILED;
+            }
+        }
+    ASPF_MTL_AVAIL_POP }
+    aspf_write_err_cstr(err, err_cap, "MTLTensor requires macOS 26.0 / iOS 26.0+");
+    return ASPF_M4_ERR_UNSUPPORTED;
+}
+
+int32_t aspf_mtl_tensor_new(
+    aspf_mtl_t dev_h, const aspf_mtl_tensor_desc_t *desc,
+    const int64_t *dims, uint32_t rank,
+    const char *label, aspf_mtl_t *out_tensor, char *err, uint32_t err_cap
+) {
+    if (out_tensor != NULL) { *out_tensor = 0u; }
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
+        id<MTLDevice> dev = (id<MTLDevice>)aspf_unwrap(dev_h);
+        if (dev == nil || out_tensor == NULL) {
+            aspf_write_err_cstr(err, err_cap, "null MTLDevice or out_tensor");
+            return ASPF_M4_ERR_INVALID_ARG;
+        }
+        if (!ASPF_RESPONDS(dev, newTensorWithDescriptor:error:)) {
+            aspf_write_err_cstr(err, err_cap, "newTensorWithDescriptor:error: unavailable");
+            return ASPF_M4_ERR_UNSUPPORTED;
+        }
+        @autoreleasepool {
+            @try {
+                MTLTensorDescriptor *td = nil;
+                int32_t rc = aspf_build_tensor_desc(
+                    desc, dims, rank, NULL, 0u, NO, NO, &td, NULL, NULL, err, err_cap);
+                if (rc != ASPF_M4_ERR_OK) {
+                    return rc;
+                }
+                NSError *ns_err = nil;
+                id<MTLTensor> t = [dev newTensorWithDescriptor:td error:&ns_err];
+                if (t == nil) {
+                    aspf_write_err_ns(err, err_cap, ns_err, "newTensorWithDescriptor:error: returned nil");
+                    return aspf_tensor_error_rc(ns_err);
+                }
+                NSString *ns_label = aspf_nsstr_opt(label);
+                if (ns_label != nil) { t.label = ns_label; }
+                *out_tensor = aspf_wrap(t);
+                return *out_tensor != 0u ? ASPF_M4_ERR_OK : ASPF_M4_ERR_FAILED;
+            } @catch (NSException *ex) {
+                aspf_write_err_ex(err, err_cap, ex, "newTensorWithDescriptor:error:");
+                return ASPF_M4_ERR_FAILED;
+            }
+        }
+    ASPF_MTL_AVAIL_POP }
+    aspf_write_err_cstr(err, err_cap, "MTLTensor requires macOS 26.0 / iOS 26.0+");
+    return ASPF_M4_ERR_UNSUPPORTED;
+}
+
+int32_t aspf_mtl_buffer_new_tensor(
+    aspf_mtl_t buf_h, const aspf_mtl_tensor_desc_t *desc,
+    const int64_t *dims, uint32_t rank,
+    const int64_t *strides_opt, uint32_t strides_rank,
+    uint64_t offset, const char *label,
+    aspf_mtl_t *out_tensor, char *err, uint32_t err_cap
+) {
+    if (out_tensor != NULL) { *out_tensor = 0u; }
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
+        id<MTLBuffer> buf = (id<MTLBuffer>)aspf_unwrap(buf_h);
+        if (buf == nil || out_tensor == NULL || desc == NULL) {
+            aspf_write_err_cstr(err, err_cap, "null MTLBuffer, desc, or out_tensor");
+            return ASPF_M4_ERR_INVALID_ARG;
+        }
+        if ((desc->usage & 0x4u) != 0u && offset != 0u) {
+            aspf_write_err_cstr(err, err_cap, "buffer tensor offset must be 0 when usage includes MachineLearning");
+            return ASPF_M4_ERR_INVALID_ARG;
+        }
+        if (!ASPF_RESPONDS(buf, newTensorWithDescriptor:offset:error:)) {
+            aspf_write_err_cstr(err, err_cap, "MTLBuffer newTensorWithDescriptor:offset:error: unavailable");
+            return ASPF_M4_ERR_UNSUPPORTED;
+        }
+        @autoreleasepool {
+            @try {
+                MTLTensorDescriptor *td = nil;
+                uint32_t bits = 0u;
+                BOOL sub8_or_fp8 = NO;
+                int32_t rc = aspf_build_tensor_desc(
+                    desc, dims, rank, strides_opt, strides_rank, YES, YES, &td, &bits, &sub8_or_fp8, err, err_cap);
+                if (rc != ASPF_M4_ERR_OK) {
+                    return rc;
+                }
+                uint64_t req_align = sub8_or_fp8 ? 128u : (uint64_t)(bits / 8u);
+                if (req_align > 0u && (offset % req_align) != 0u) {
+                    aspf_write_err_cstr(err, err_cap, "buffer tensor offset is misaligned for data type");
+                    return ASPF_M4_ERR_INVALID_ARG;
+                }
+                uint64_t buf_len = (uint64_t)buf.length;
+                id<MTLDevice> dev = buf.device;
+                if (dev != nil && ASPF_RESPONDS(dev, tensorSizeAndAlignWithDescriptor:)) {
+                    MTLSizeAndAlign sa = [dev tensorSizeAndAlignWithDescriptor:td];
+                    if (offset > buf_len || (uint64_t)sa.size > buf_len - offset) {
+                        aspf_write_err_cstr(err, err_cap, "buffer is too small for tensor at offset");
+                        return ASPF_M4_ERR_OUT_OF_BOUNDS;
+                    }
+                } else if (offset > buf_len) {
+                    aspf_write_err_cstr(err, err_cap, "buffer tensor offset exceeds buffer length");
+                    return ASPF_M4_ERR_OUT_OF_BOUNDS;
+                }
+                NSError *ns_err = nil;
+                id<MTLTensor> t = [buf newTensorWithDescriptor:td offset:(NSUInteger)offset error:&ns_err];
+                if (t == nil) {
+                    aspf_write_err_ns(err, err_cap, ns_err, "MTLBuffer newTensorWithDescriptor:offset:error: returned nil");
+                    return aspf_tensor_error_rc(ns_err);
+                }
+                NSString *ns_label = aspf_nsstr_opt(label);
+                if (ns_label != nil) { t.label = ns_label; }
+                *out_tensor = aspf_wrap(t);
+                return *out_tensor != 0u ? ASPF_M4_ERR_OK : ASPF_M4_ERR_FAILED;
+            } @catch (NSException *ex) {
+                aspf_write_err_ex(err, err_cap, ex, "MTLBuffer newTensorWithDescriptor:offset:error:");
+                return ASPF_M4_ERR_FAILED;
+            }
+        }
+    ASPF_MTL_AVAIL_POP }
+    aspf_write_err_cstr(err, err_cap, "MTLTensor requires macOS 26.0 / iOS 26.0+");
+    return ASPF_M4_ERR_UNSUPPORTED;
+}
+
+int32_t aspf_mtl_tensor_new_with_scales(
+    aspf_mtl_t dev_h, const aspf_mtl_tensor_desc_t *desc,
+    const int64_t *dims, uint32_t rank,
+    const int64_t *strides_opt, uint32_t strides_rank,
+    uint32_t scales_data_type,
+    const int64_t *block_factors_opt, uint32_t block_factors_rank,
+    const aspf_mtl_tensor_scales_attach_t *attachments_opt,
+    const char *label, aspf_mtl_t *out_tensor, char *err, uint32_t err_cap
+) {
+    if (out_tensor != NULL) { *out_tensor = 0u; }
+    if (!aspf_has_mtl27()) {
+        aspf_write_err_cstr(err, err_cap, "MTLTensor auxiliary planes require macOS 27.0 / iOS 27.0+");
+        return ASPF_M4_ERR_UNSUPPORTED;
+    }
+    ASPF_MTL_AVAIL_PUSH
+    id<MTLDevice> dev = (id<MTLDevice>)aspf_unwrap(dev_h);
+    if (dev == nil || out_tensor == NULL || desc == NULL) {
+        aspf_write_err_cstr(err, err_cap, "null MTLDevice, desc, or out_tensor");
+        return ASPF_M4_ERR_INVALID_ARG;
+    }
+    if (rank == 0u) {
+        aspf_write_err_cstr(err, err_cap, "multi-plane tensor does not support rank 0");
+        return ASPF_M4_ERR_INVALID_ARG;
+    }
+    if ((desc->usage & 0x4u) != 0u) {
+        aspf_write_err_cstr(err, err_cap, "multi-plane tensor does not support MachineLearning usage");
+        return ASPF_M4_ERR_INVALID_ARG;
+    }
+    if (scales_data_type != 145u) {
+        aspf_write_err_cstr(err, err_cap, "Scales auxiliary plane requires MetalFloat8UE8M0 (145)");
+        return ASPF_M4_ERR_INVALID_ARG;
+    }
+    if (NSClassFromString(@"MTLTensorAuxiliaryPlaneDescriptor") == Nil ||
+        NSClassFromString(@"MTLTensorAuxiliaryPlaneDescriptorMap") == Nil) {
+        aspf_write_err_cstr(err, err_cap, "MTLTensorAuxiliaryPlaneDescriptor classes unavailable");
+        return ASPF_M4_ERR_UNSUPPORTED;
+    }
+    BOOL has_att = (attachments_opt != NULL);
+    id<MTLBuffer> data_buf = nil;
+    id<MTLBuffer> scales_buf = nil;
+    if (has_att) {
+        data_buf = (id<MTLBuffer>)aspf_unwrap(attachments_opt->data_buf);
+        scales_buf = (id<MTLBuffer>)aspf_unwrap(attachments_opt->scales_buf);
+        if (data_buf == nil || scales_buf == nil) {
+            aspf_write_err_cstr(err, err_cap, "multi-plane tensor attachments require both valid data_buf and scales_buf");
+            return ASPF_M4_ERR_INVALID_ARG;
+        }
+        if ((attachments_opt->scales_offset % 128u) != 0u) {
+            aspf_write_err_cstr(err, err_cap, "Scales auxiliary plane buffer offset must be 128-byte aligned");
+            return ASPF_M4_ERR_INVALID_ARG;
+        }
+        if (NSClassFromString(@"MTLTensorBufferAttachments") == Nil ||
+            !ASPF_RESPONDS(dev, newTensorWithDescriptor:attachments:error:)) {
+            aspf_write_err_cstr(err, err_cap, "newTensorWithDescriptor:attachments:error: unavailable");
+            return ASPF_M4_ERR_UNSUPPORTED;
+        }
+    } else if (!ASPF_RESPONDS(dev, newTensorWithDescriptor:error:)) {
+        aspf_write_err_cstr(err, err_cap, "newTensorWithDescriptor:error: unavailable");
+        return ASPF_M4_ERR_UNSUPPORTED;
+    }
+    @autoreleasepool {
+        @try {
+            MTLTensorDescriptor *td = nil;
+            uint32_t bits = 0u;
+            BOOL sub8_or_fp8 = NO;
+            int32_t rc = aspf_build_tensor_desc(
+                desc, dims, rank, strides_opt, strides_rank, has_att, has_att, &td, &bits, &sub8_or_fp8, err, err_cap);
+            if (rc != ASPF_M4_ERR_OK) {
+                return rc;
+            }
+            if (bits > 8u) {
+                aspf_write_err_cstr(err, err_cap, "multi-plane tensor requires data plane type <= 1 byte");
+                return ASPF_M4_ERR_INVALID_ARG;
+            }
+            int64_t default_bf[ASPF_MTL_TENSOR_MAX_RANK];
+            const int64_t *bf_vals = block_factors_opt;
+            if (block_factors_opt == NULL && block_factors_rank == 0u) {
+                default_bf[0] = 32;
+                for (uint32_t i = 1u; i < rank; ++i) { default_bf[i] = 1; }
+                bf_vals = default_bf;
+            } else if (block_factors_rank != rank || block_factors_opt == NULL) {
+                aspf_write_err_cstr(err, err_cap, "block_factors rank must match tensor rank");
+                return ASPF_M4_ERR_INVALID_ARG;
+            }
+            if (bf_vals[0] != 32) {
+                aspf_write_err_cstr(err, err_cap, "Scales block_factors[0] must be 32");
+                return ASPF_M4_ERR_INVALID_ARG;
+            }
+            for (uint32_t i = 1u; i < rank; ++i) {
+                if (bf_vals[i] != 1) {
+                    aspf_write_err_cstr(err, err_cap, "Scales block_factors[i] (i >= 1) must be 1");
+                    return ASPF_M4_ERR_INVALID_ARG;
+                }
+            }
+            for (uint32_t i = 0u; i < rank; ++i) {
+                if ((dims[i] % bf_vals[i]) != 0) {
+                    aspf_write_err_cstr(err, err_cap, "tensor dims must be divisible by block_factors");
+                    return ASPF_M4_ERR_INVALID_ARG;
+                }
+            }
+            if (has_att) {
+                uint64_t data_align = sub8_or_fp8 ? 128u : (uint64_t)(bits / 8u);
+                if (data_align > 0u && (attachments_opt->data_offset % data_align) != 0u) {
+                    aspf_write_err_cstr(err, err_cap, "data plane buffer offset is misaligned for data type");
+                    return ASPF_M4_ERR_INVALID_ARG;
+                }
+                if (attachments_opt->data_offset >= (uint64_t)data_buf.length ||
+                    attachments_opt->scales_offset >= (uint64_t)scales_buf.length) {
+                    aspf_write_err_cstr(err, err_cap, "plane attachment buffer offset out of bounds");
+                    return ASPF_M4_ERR_OUT_OF_BOUNDS;
+                }
+            }
+            MTLTensorExtents *bf_ext = aspf_make_tensor_extents(bf_vals, rank);
+            MTLTensorAuxiliaryPlaneDescriptor *aux = [MTLTensorAuxiliaryPlaneDescriptor new];
+            MTLTensorAuxiliaryPlaneDescriptorMap *map = [MTLTensorAuxiliaryPlaneDescriptorMap new];
+            if (bf_ext == nil || aux == nil || map == nil) {
+                aspf_write_err_cstr(err, err_cap, "MTLTensorAuxiliaryPlaneDescriptor allocation failed");
+                return ASPF_M4_ERR_FAILED;
+            }
+            aux.dataType = MTLTensorDataTypeMetalFloat8UE8M0;
+            aux.blockFactors = bf_ext;
+            [map setDescriptor:aux forPlane:MTLTensorPlaneTypeScales];
+            td.auxiliaryPlanes = map;
+
+            NSError *ns_err = nil;
+            id<MTLTensor> t = nil;
+            if (has_att) {
+                MTLTensorBufferAttachments *att = [MTLTensorBufferAttachments new];
+                if (att == nil) {
+                    aspf_write_err_cstr(err, err_cap, "MTLTensorBufferAttachments allocation failed");
+                    return ASPF_M4_ERR_FAILED;
+                }
+                [att setBuffer:data_buf offset:(NSUInteger)attachments_opt->data_offset forPlane:MTLTensorPlaneTypeData];
+                [att setBuffer:scales_buf offset:(NSUInteger)attachments_opt->scales_offset forPlane:MTLTensorPlaneTypeScales];
+                t = [dev newTensorWithDescriptor:td attachments:att error:&ns_err];
+            } else {
+                t = [dev newTensorWithDescriptor:td error:&ns_err];
+            }
+            if (t == nil) {
+                aspf_write_err_ns(err, err_cap, ns_err, "multi-plane newTensorWithDescriptor failed");
+                return aspf_tensor_error_rc(ns_err);
+            }
+            NSString *ns_label = aspf_nsstr_opt(label);
+            if (ns_label != nil) { t.label = ns_label; }
+            *out_tensor = aspf_wrap(t);
+            return *out_tensor != 0u ? ASPF_M4_ERR_OK : ASPF_M4_ERR_FAILED;
+        } @catch (NSException *ex) {
+            aspf_write_err_ex(err, err_cap, ex, "aspf_mtl_tensor_new_with_scales");
+            return ASPF_M4_ERR_FAILED;
+        }
+    }
+    ASPF_MTL_AVAIL_POP
+}
+
+uint64_t aspf_mtl_tensor_gpu_resource_id(aspf_mtl_t tensor_h) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
+        id<MTLTensor> t = (id<MTLTensor>)aspf_unwrap(tensor_h);
+        if (t == nil || !ASPF_RESPONDS(t, gpuResourceID)) {
+            return 0u;
+        }
+        @try {
+            return [t gpuResourceID]._impl;
+        } @catch (NSException *ex) {
+            (void)ex;
+            return 0u;
+        }
+    ASPF_MTL_AVAIL_POP }
+    return 0u;
+}
+
+int32_t aspf_mtl_tensor_get_info(aspf_mtl_t tensor_h, aspf_mtl_tensor_info_t *out) {
+    if (out != NULL) {
+        memset(out, 0, sizeof(*out));
+    }
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
+        id<MTLTensor> t = (id<MTLTensor>)aspf_unwrap(tensor_h);
+        if (t == nil || out == NULL) {
+            return ASPF_M4_ERR_INVALID_ARG;
+        }
+        @autoreleasepool {
+            @try {
+                MTLTensorExtents *dims = t.dimensions;
+                out->rank = dims != nil ? (uint32_t)dims.rank : 0u;
+                out->data_type = (uint32_t)t.dataType;
+                out->usage = (uint32_t)t.usage;
+                out->storage_mode = (uint32_t)t.storageMode;
+                out->resource_options = (uint32_t)t.resourceOptions;
+                out->buffer_offset = (uint64_t)t.bufferOffset;
+                uint32_t flags = 0u;
+                if (t.buffer != nil) { flags |= ASPF_MTL_TENSOR_INFO_HAS_BUFFER; }
+                if (t.strides != nil) { flags |= ASPF_MTL_TENSOR_INFO_HAS_STRIDES; }
+                if (aspf_has_mtl27() && ASPF_RESPONDS(t, auxiliaryPlanes)) {
+                    for (id<MTLTensorAuxiliaryPlane> p in t.auxiliaryPlanes) {
+                        if (p.planeType == MTLTensorPlaneTypeScales) {
+                            flags |= ASPF_MTL_TENSOR_INFO_HAS_SCALES_PLANE;
+                            break;
+                        }
+                    }
+                }
+                out->flags = flags;
+                return ASPF_M4_ERR_OK;
+            } @catch (NSException *ex) {
+                (void)ex;
+                return ASPF_M4_ERR_FAILED;
+            }
+        }
+    ASPF_MTL_AVAIL_POP }
+    return ASPF_M4_ERR_UNSUPPORTED;
+}
+
+int32_t aspf_mtl_tensor_get_dims(
+    aspf_mtl_t tensor_h, int64_t *out_dims, uint32_t cap, uint32_t *out_rank
+) {
+    if (out_rank != NULL) { *out_rank = 0u; }
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
+        id<MTLTensor> t = (id<MTLTensor>)aspf_unwrap(tensor_h);
+        if (t == nil || (cap > 0u && out_dims == NULL)) {
+            return ASPF_M4_ERR_INVALID_ARG;
+        }
+        @autoreleasepool {
+            @try {
+                MTLTensorExtents *dims = t.dimensions;
+                uint32_t rank = dims != nil ? (uint32_t)dims.rank : 0u;
+                if (out_rank != NULL) { *out_rank = rank; }
+                uint32_t n = rank < cap ? rank : cap;
+                for (uint32_t i = 0u; i < n; ++i) {
+                    out_dims[i] = (int64_t)[dims extentAtDimensionIndex:i];
+                }
+                return ASPF_M4_ERR_OK;
+            } @catch (NSException *ex) {
+                (void)ex;
+                return ASPF_M4_ERR_FAILED;
+            }
+        }
+    ASPF_MTL_AVAIL_POP }
+    return ASPF_M4_ERR_UNSUPPORTED;
+}
+
+int32_t aspf_mtl_tensor_get_strides(
+    aspf_mtl_t tensor_h, int64_t *out_strides, uint32_t cap,
+    uint32_t *out_rank, uint32_t *out_has_strides
+) {
+    if (out_rank != NULL) { *out_rank = 0u; }
+    if (out_has_strides != NULL) { *out_has_strides = 0u; }
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
+        id<MTLTensor> t = (id<MTLTensor>)aspf_unwrap(tensor_h);
+        if (t == nil || (cap > 0u && out_strides == NULL)) {
+            return ASPF_M4_ERR_INVALID_ARG;
+        }
+        @autoreleasepool {
+            @try {
+                MTLTensorExtents *st = t.strides;
+                if (st == nil) {
+                    return ASPF_M4_ERR_OK;
+                }
+                uint32_t rank = (uint32_t)st.rank;
+                if (out_has_strides != NULL) { *out_has_strides = 1u; }
+                if (out_rank != NULL) { *out_rank = rank; }
+                uint32_t n = rank < cap ? rank : cap;
+                for (uint32_t i = 0u; i < n; ++i) {
+                    out_strides[i] = (int64_t)[st extentAtDimensionIndex:i];
+                }
+                return ASPF_M4_ERR_OK;
+            } @catch (NSException *ex) {
+                (void)ex;
+                return ASPF_M4_ERR_FAILED;
+            }
+        }
+    ASPF_MTL_AVAIL_POP }
+    return ASPF_M4_ERR_UNSUPPORTED;
+}
+
+static int32_t aspf_tensor_cpu_xfer(
+    aspf_mtl_t tensor_h, BOOL is_write, BOOL use_plane_sel, uint32_t plane,
+    const int64_t *origin, const int64_t *slice_dims, uint32_t rank,
+    void *buf, uint64_t buf_len, const int64_t *strides
+) {
+    if (use_plane_sel && !aspf_has_mtl27()) {
+        return ASPF_M4_ERR_UNSUPPORTED;
+    }
+    if (!aspf_has_mtl26()) {
+        return ASPF_M4_ERR_UNSUPPORTED;
+    }
+    ASPF_MTL_AVAIL_PUSH
+    id<MTLTensor> t = (id<MTLTensor>)aspf_unwrap(tensor_h);
+    if (t == nil || buf == NULL || aspf_storage_cpu_inaccessible(t.storageMode)) {
+        return ASPF_M4_ERR_INVALID_ARG;
+    }
+    @autoreleasepool {
+        @try {
+            uint32_t plane_rank = 0u;
+            uint32_t plane_bits = 0u;
+            uint64_t plane_dims[ASPF_MTL_TENSOR_MAX_RANK];
+            int32_t rc = aspf_tensor_plane_shape(t, plane, &plane_rank, plane_dims, &plane_bits);
+            if (rc != ASPF_M4_ERR_OK) { return rc; }
+            rc = aspf_tensor_validate_slice(plane_dims, plane_rank, plane_bits, origin, slice_dims, rank, NULL);
+            if (rc != ASPF_M4_ERR_OK) { return rc; }
+            rc = aspf_tensor_validate_cpu_strides(slice_dims, strides, rank, plane_bits, buf_len);
+            if (rc != ASPF_M4_ERR_OK) { return rc; }
+            MTLTensorExtents *orig_ext = aspf_make_tensor_extents(origin, rank);
+            MTLTensorExtents *dim_ext = aspf_make_tensor_extents(slice_dims, rank);
+            MTLTensorExtents *st_ext = aspf_make_tensor_extents(strides, rank);
+            if (orig_ext == nil || dim_ext == nil || st_ext == nil) {
+                return ASPF_M4_ERR_FAILED;
+            }
+            if (use_plane_sel) {
+                MTLTensorPlaneType pt = (MTLTensorPlaneType)(NSInteger)plane;
+                if (is_write) {
+                    if (!ASPF_RESPONDS(t, replaceSliceOrigin:sliceDimensions:plane:withBytes:strides:)) {
+                        return ASPF_M4_ERR_UNSUPPORTED;
+                    }
+                    [t replaceSliceOrigin:orig_ext sliceDimensions:dim_ext plane:pt withBytes:(const void *)buf strides:st_ext];
+                } else {
+                    if (!ASPF_RESPONDS(t, getBytes:strides:fromSliceOrigin:sliceDimensions:plane:)) {
+                        return ASPF_M4_ERR_UNSUPPORTED;
+                    }
+                    [t getBytes:buf strides:st_ext fromSliceOrigin:orig_ext sliceDimensions:dim_ext plane:pt];
+                }
+            } else {
+                if (is_write) {
+                    [t replaceSliceOrigin:orig_ext sliceDimensions:dim_ext withBytes:(const void *)buf strides:st_ext];
+                } else {
+                    [t getBytes:buf strides:st_ext fromSliceOrigin:orig_ext sliceDimensions:dim_ext];
+                }
+            }
+            return ASPF_M4_ERR_OK;
+        } @catch (NSException *ex) {
+            (void)ex;
+            return ASPF_M4_ERR_FAILED;
+        }
+    }
+    ASPF_MTL_AVAIL_POP
+}
+
+int32_t aspf_mtl_tensor_replace_slice(
+    aspf_mtl_t tensor,
+    const int64_t *origin, const int64_t *slice_dims, uint32_t rank,
+    const uint8_t *bytes, uint64_t bytes_len, const int64_t *strides
+) {
+    return aspf_tensor_cpu_xfer(
+        tensor, YES, NO, 0u, origin, slice_dims, rank, (void *)bytes, bytes_len, strides);
+}
+
+int32_t aspf_mtl_tensor_get_bytes(
+    aspf_mtl_t tensor,
+    uint8_t *dst, uint64_t dst_len, const int64_t *strides,
+    const int64_t *origin, const int64_t *slice_dims, uint32_t rank
+) {
+    return aspf_tensor_cpu_xfer(
+        tensor, NO, NO, 0u, origin, slice_dims, rank, (void *)dst, dst_len, strides);
+}
+
+int32_t aspf_mtl_tensor_replace_slice_plane(
+    aspf_mtl_t tensor, uint32_t plane,
+    const int64_t *origin, const int64_t *slice_dims, uint32_t rank,
+    const uint8_t *bytes, uint64_t bytes_len, const int64_t *strides
+) {
+    return aspf_tensor_cpu_xfer(
+        tensor, YES, YES, plane, origin, slice_dims, rank, (void *)bytes, bytes_len, strides);
+}
+
+int32_t aspf_mtl_tensor_get_bytes_plane(
+    aspf_mtl_t tensor, uint32_t plane,
+    uint8_t *dst, uint64_t dst_len, const int64_t *strides,
+    const int64_t *origin, const int64_t *slice_dims, uint32_t rank
+) {
+    return aspf_tensor_cpu_xfer(
+        tensor, NO, YES, plane, origin, slice_dims, rank, (void *)dst, dst_len, strides);
+}
+
+static int32_t aspf_compute_enc_copy_tensor_impl(
+    aspf_mtl_t enc_h, BOOL use_plane_sel,
+    aspf_mtl_t src_h, uint32_t src_plane,
+    const int64_t *src_origin, const int64_t *src_dims, uint32_t src_rank,
+    aspf_mtl_t dst_h, uint32_t dst_plane,
+    const int64_t *dst_origin, const int64_t *dst_dims, uint32_t dst_rank
+) {
+    if (use_plane_sel && !aspf_has_mtl27()) {
+        return ASPF_M4_ERR_UNSUPPORTED;
+    }
+    if (!aspf_has_mtl26()) {
+        return ASPF_M4_ERR_UNSUPPORTED;
+    }
+    ASPF_MTL_AVAIL_PUSH
+    id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)aspf_unwrap(enc_h);
+    id<MTLTensor> src = (id<MTLTensor>)aspf_unwrap(src_h);
+    id<MTLTensor> dst = (id<MTLTensor>)aspf_unwrap(dst_h);
+    if (enc == nil || src == nil || dst == nil) {
+        return ASPF_M4_ERR_INVALID_ARG;
+    }
+    @autoreleasepool {
+        @try {
+            uint32_t sp_rank = 0u, sp_bits = 0u, dp_rank = 0u, dp_bits = 0u;
+            uint64_t sp_dims[ASPF_MTL_TENSOR_MAX_RANK], dp_dims[ASPF_MTL_TENSOR_MAX_RANK];
+            int32_t rc = aspf_tensor_plane_shape(src, src_plane, &sp_rank, sp_dims, &sp_bits);
+            if (rc != ASPF_M4_ERR_OK) { return rc; }
+            rc = aspf_tensor_plane_shape(dst, dst_plane, &dp_rank, dp_dims, &dp_bits);
+            if (rc != ASPF_M4_ERR_OK) { return rc; }
+            if (sp_bits != dp_bits) {
+                return ASPF_M4_ERR_INVALID_ARG;
+            }
+            uint64_t src_elems = 0u, dst_elems = 0u;
+            rc = aspf_tensor_validate_slice(sp_dims, sp_rank, sp_bits, src_origin, src_dims, src_rank, &src_elems);
+            if (rc != ASPF_M4_ERR_OK) { return rc; }
+            rc = aspf_tensor_validate_slice(dp_dims, dp_rank, dp_bits, dst_origin, dst_dims, dst_rank, &dst_elems);
+            if (rc != ASPF_M4_ERR_OK) { return rc; }
+            if (src_elems != dst_elems) {
+                return ASPF_M4_ERR_INVALID_ARG;
+            }
+            MTLTensorExtents *so = aspf_make_tensor_extents(src_origin, src_rank);
+            MTLTensorExtents *sd = aspf_make_tensor_extents(src_dims, src_rank);
+            MTLTensorExtents *do_ = aspf_make_tensor_extents(dst_origin, dst_rank);
+            MTLTensorExtents *dd = aspf_make_tensor_extents(dst_dims, dst_rank);
+            if (so == nil || sd == nil || do_ == nil || dd == nil) {
+                return ASPF_M4_ERR_FAILED;
+            }
+            if (use_plane_sel) {
+                if (!ASPF_RESPONDS(enc, copyFromTensor:sourceOrigin:sourceDimensions:sourcePlane:toTensor:destinationOrigin:destinationDimensions:destinationPlane:)) {
+                    return ASPF_M4_ERR_UNSUPPORTED;
+                }
+                [enc copyFromTensor:src
+                       sourceOrigin:so
+                   sourceDimensions:sd
+                        sourcePlane:(MTLTensorPlaneType)(NSInteger)src_plane
+                           toTensor:dst
+                  destinationOrigin:do_
+              destinationDimensions:dd
+                   destinationPlane:(MTLTensorPlaneType)(NSInteger)dst_plane];
+            } else {
+                if (!ASPF_RESPONDS(enc, copyFromTensor:sourceOrigin:sourceDimensions:toTensor:destinationOrigin:destinationDimensions:)) {
+                    return ASPF_M4_ERR_UNSUPPORTED;
+                }
+                [enc copyFromTensor:src
+                       sourceOrigin:so
+                   sourceDimensions:sd
+                           toTensor:dst
+                  destinationOrigin:do_
+              destinationDimensions:dd];
+            }
+            return ASPF_M4_ERR_OK;
+        } @catch (NSException *ex) {
+            (void)ex;
+            return ASPF_M4_ERR_FAILED;
+        }
+    }
+    ASPF_MTL_AVAIL_POP
+}
+
+int32_t aspf_mtl4_compute_enc_copy_tensor(
+    aspf_mtl_t enc,
+    aspf_mtl_t src, const int64_t *src_origin, const int64_t *src_dims, uint32_t src_rank,
+    aspf_mtl_t dst, const int64_t *dst_origin, const int64_t *dst_dims, uint32_t dst_rank
+) {
+    return aspf_compute_enc_copy_tensor_impl(
+        enc, NO, src, 0u, src_origin, src_dims, src_rank, dst, 0u, dst_origin, dst_dims, dst_rank);
+}
+
+int32_t aspf_mtl4_compute_enc_copy_tensor_plane(
+    aspf_mtl_t enc,
+    aspf_mtl_t src, uint32_t src_plane,
+    const int64_t *src_origin, const int64_t *src_dims, uint32_t src_rank,
+    aspf_mtl_t dst, uint32_t dst_plane,
+    const int64_t *dst_origin, const int64_t *dst_dims, uint32_t dst_rank
+) {
+    return aspf_compute_enc_copy_tensor_impl(
+        enc, YES, src, src_plane, src_origin, src_dims, src_rank, dst, dst_plane, dst_origin, dst_dims, dst_rank);
+}
+
+int32_t aspf_mtl4_ml_pso_new(
+    aspf_mtl_t compiler_h, aspf_mtl_t fn_desc_h,
+    const aspf_mtl4_ml_input_dims_t *input_dims, uint32_t input_dims_count,
+    const int64_t *all_dims, uint32_t all_dims_len,
+    const char *label, aspf_mtl_t *out_pso, char *err, uint32_t err_cap
+) {
+    if (out_pso != NULL) { *out_pso = 0u; }
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
+        if (out_pso == NULL || !aspf_handle_req_valid(compiler_h) || !aspf_handle_req_valid(fn_desc_h) ||
+            input_dims_count > 1024u || (input_dims_count > 0u && input_dims == NULL) ||
+            (all_dims_len > 0u && all_dims == NULL)) {
+            aspf_write_err_cstr(err, err_cap, "invalid MTL4 ML pipeline arguments");
+            return ASPF_M4_ERR_INVALID_ARG;
+        }
+        id<MTL4Compiler> compiler = (id<MTL4Compiler>)aspf_unwrap(compiler_h);
+        MTL4FunctionDescriptor *fn_desc = aspf_unwrap_fn_desc(fn_desc_h);
+        if (compiler == nil || fn_desc == nil) {
+            aspf_write_err_cstr(err, err_cap, "invalid MTL4Compiler or MTL4FunctionDescriptor");
+            return ASPF_M4_ERR_INVALID_ARG;
+        }
+        if (NSClassFromString(@"MTL4MachineLearningPipelineDescriptor") == Nil ||
+            !ASPF_RESPONDS(compiler, newMachineLearningPipelineStateWithDescriptor:error:)) {
+            aspf_write_err_cstr(err, err_cap, "MTL4MachineLearningPipelineState unavailable");
+            return ASPF_M4_ERR_UNSUPPORTED;
+        }
+        for (uint32_t i = 0u; i < input_dims_count; ++i) {
+            if (input_dims[i]._pad != 0u || input_dims[i].rank > ASPF_MTL_TENSOR_MAX_RANK ||
+                input_dims[i].buffer_index > (1u << 16)) {
+                aspf_write_err_cstr(err, err_cap, "invalid ML input dimension override entry");
+                return ASPF_M4_ERR_INVALID_ARG;
+            }
+            if ((uint64_t)input_dims[i].dims_offset + (uint64_t)input_dims[i].rank > (uint64_t)all_dims_len) {
+                aspf_write_err_cstr(err, err_cap, "ML input dimension override out of bounds");
+                return ASPF_M4_ERR_OUT_OF_BOUNDS;
+            }
+            for (uint32_t d = 0u; d < input_dims[i].rank; ++d) {
+                int64_t v = all_dims[input_dims[i].dims_offset + d];
+                if (v == 0 || v < -1) {
+                    aspf_write_err_cstr(err, err_cap, "ML input dimensions must be > 0 or -1 (dynamic)");
+                    return ASPF_M4_ERR_INVALID_ARG;
+                }
+            }
+        }
+        @autoreleasepool {
+            @try {
+                MTL4MachineLearningPipelineDescriptor *desc = [MTL4MachineLearningPipelineDescriptor new];
+                if (desc == nil) {
+                    aspf_write_err_cstr(err, err_cap, "MTL4MachineLearningPipelineDescriptor allocation failed");
+                    return ASPF_M4_ERR_FAILED;
+                }
+                desc.machineLearningFunctionDescriptor = fn_desc;
+                NSString *ns_label = aspf_nsstr_opt(label);
+                if (ns_label != nil) { desc.label = ns_label; }
+                for (uint32_t i = 0u; i < input_dims_count; ++i) {
+                    uint32_t r = input_dims[i].rank;
+                    const int64_t *vals = r > 0u ? &all_dims[input_dims[i].dims_offset] : NULL;
+                    MTLTensorExtents *ext = aspf_make_tensor_extents(vals, r);
+                    if (ext == nil) {
+                        aspf_write_err_cstr(err, err_cap, "MTLTensorExtents allocation failed for ML input");
+                        return ASPF_M4_ERR_FAILED;
+                    }
+                    [desc setInputDimensions:ext atBufferIndex:(NSInteger)input_dims[i].buffer_index];
+                }
+                NSError *ns_err = nil;
+                id<MTL4MachineLearningPipelineState> pso =
+                    [compiler newMachineLearningPipelineStateWithDescriptor:desc error:&ns_err];
+                if (pso == nil) {
+                    aspf_write_err_ns(err, err_cap, ns_err, "newMachineLearningPipelineStateWithDescriptor:error: returned nil");
+                    return ASPF_M4_ERR_FAILED;
+                }
+                *out_pso = aspf_wrap(pso);
+                return *out_pso != 0u ? ASPF_M4_ERR_OK : ASPF_M4_ERR_FAILED;
+            } @catch (NSException *ex) {
+                aspf_write_err_ex(err, err_cap, ex, "newMachineLearningPipelineStateWithDescriptor:error:");
+                return ASPF_M4_ERR_FAILED;
+            }
+        }
+    ASPF_MTL_AVAIL_POP }
+    aspf_write_err_cstr(err, err_cap, "MTL4MachineLearningPipelineState requires macOS 26.0 / iOS 26.0+");
+    return ASPF_M4_ERR_UNSUPPORTED;
+}
+
+uint64_t aspf_mtl4_ml_pso_intermediates_heap_size(aspf_mtl_t pso_h) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
+        id<MTL4MachineLearningPipelineState> pso = (id<MTL4MachineLearningPipelineState>)aspf_unwrap(pso_h);
+        if (pso == nil || !ASPF_RESPONDS(pso, intermediatesHeapSize)) {
+            return 0u;
+        }
+        @try {
+            return (uint64_t)pso.intermediatesHeapSize;
+        } @catch (NSException *ex) {
+            (void)ex;
+            return 0u;
+        }
+    ASPF_MTL_AVAIL_POP }
+    return 0u;
+}
+
+uint32_t aspf_mtl4_ml_pso_binding_count(aspf_mtl_t pso_h) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
+        id<MTL4MachineLearningPipelineState> pso = (id<MTL4MachineLearningPipelineState>)aspf_unwrap(pso_h);
+        if (pso == nil || !ASPF_RESPONDS(pso, reflection)) {
+            return 0u;
+        }
+        @autoreleasepool {
+            @try {
+                MTL4MachineLearningPipelineReflection *refl = pso.reflection;
+                NSUInteger count = refl != nil ? refl.bindings.count : 0u;
+                return count > UINT32_MAX ? UINT32_MAX : (uint32_t)count;
+            } @catch (NSException *ex) {
+                (void)ex;
+                return 0u;
+            }
+        }
+    ASPF_MTL_AVAIL_POP }
+    return 0u;
+}
+
+int32_t aspf_mtl4_ml_pso_binding_info(
+    aspf_mtl_t pso_h, uint32_t binding_ordinal,
+    aspf_mtl4_ml_binding_info_t *out_info,
+    char *name_buf, uint32_t name_cap,
+    int64_t *dims_out, uint32_t dims_cap
+) {
+    if (out_info != NULL) { memset(out_info, 0, sizeof(*out_info)); }
+    if (name_buf != NULL && name_cap > 0u) { name_buf[0] = '\0'; }
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
+        id<MTL4MachineLearningPipelineState> pso = (id<MTL4MachineLearningPipelineState>)aspf_unwrap(pso_h);
+        if (pso == nil || out_info == NULL || (dims_cap > 0u && dims_out == NULL)) {
+            return ASPF_M4_ERR_INVALID_ARG;
+        }
+        if (!ASPF_RESPONDS(pso, reflection)) {
+            return ASPF_M4_ERR_UNSUPPORTED;
+        }
+        @autoreleasepool {
+            @try {
+                MTL4MachineLearningPipelineReflection *refl = pso.reflection;
+                NSArray<id<MTLBinding>> *bindings = refl != nil ? refl.bindings : nil;
+                if (bindings == nil || (NSUInteger)binding_ordinal >= bindings.count) {
+                    return ASPF_M4_ERR_OUT_OF_BOUNDS;
+                }
+                id<MTLBinding> b = [bindings objectAtIndex:(NSUInteger)binding_ordinal];
+                out_info->binding_type = (uint32_t)b.type;
+                out_info->binding_index = b.index > UINT32_MAX ? UINT32_MAX : (uint32_t)b.index;
+                out_info->access = (uint32_t)b.access;
+                uint32_t flags = 0u;
+                if (b.used) { flags |= ASPF_MTL4_ML_BINDING_USED; }
+                if (b.argument) { flags |= ASPF_MTL4_ML_BINDING_ARGUMENT; }
+                NSString *name = b.name;
+                const char *utf8 = name != nil ? [name UTF8String] : NULL;
+                if (utf8 != NULL) {
+                    size_t len = strlen(utf8);
+                    (void)aspf_copy_utf8_trunc(name_buf, name_cap, utf8, len);
+                    out_info->name_len = len > UINT32_MAX ? UINT32_MAX : (uint32_t)len;
+                }
+                if (b.type == MTLBindingTypeTensor &&
+                    ASPF_RESPONDS(b, tensorDataType) &&
+                    ASPF_RESPONDS(b, dimensions)) {
+                    id<MTLTensorBinding> tb = (id<MTLTensorBinding>)b;
+                    out_info->tensor_data_type = (uint32_t)tb.tensorDataType;
+                    if (ASPF_RESPONDS(tb, indexType)) {
+                        out_info->index_type = (uint32_t)tb.indexType;
+                    }
+                    MTLTensorExtents *dims = tb.dimensions;
+                    if (dims != nil) {
+                        flags |= ASPF_MTL4_ML_BINDING_HAS_DIMENSIONS;
+                        uint32_t r = (uint32_t)dims.rank;
+                        out_info->rank = r;
+                        uint32_t n = r < dims_cap ? r : dims_cap;
+                        for (uint32_t i = 0u; i < n; ++i) {
+                            dims_out[i] = (int64_t)[dims extentAtDimensionIndex:i];
+                        }
+                    }
+                    if (aspf_has_mtl27() && ASPF_RESPONDS(tb, auxiliaryPlanes)) {
+                        if (tb.auxiliaryPlanes.count > 0u) {
+                            flags |= ASPF_MTL4_ML_BINDING_HAS_AUX_PLANES;
+                        }
+                    }
+                }
+                out_info->flags = flags;
+                return ASPF_M4_ERR_OK;
+            } @catch (NSException *ex) {
+                (void)ex;
+                return ASPF_M4_ERR_FAILED;
+            }
+        }
+    ASPF_MTL_AVAIL_POP }
+    return ASPF_M4_ERR_UNSUPPORTED;
+}
+
+int32_t aspf_mtl4_ml_enc_begin(aspf_mtl_t cb_h, aspf_mtl_t *out_enc, char *err, uint32_t err_cap) {
+    if (out_enc != NULL) { *out_enc = 0u; }
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
+        id<MTL4CommandBuffer> cb = (id<MTL4CommandBuffer>)aspf_unwrap(cb_h);
+        if (cb == nil || out_enc == NULL) {
+            aspf_write_err_cstr(err, err_cap, "null MTL4CommandBuffer or out_enc");
+            return ASPF_M4_ERR_INVALID_ARG;
+        }
+        if (!ASPF_RESPONDS(cb, machineLearningCommandEncoder)) {
+            aspf_write_err_cstr(err, err_cap, "machineLearningCommandEncoder unavailable");
+            return ASPF_M4_ERR_UNSUPPORTED;
+        }
+        @autoreleasepool {
+            @try {
+                id<MTL4MachineLearningCommandEncoder> enc = [cb machineLearningCommandEncoder];
+                if (enc == nil) {
+                    aspf_write_err_cstr(err, err_cap, "machineLearningCommandEncoder returned nil");
+                    return ASPF_M4_ERR_FAILED;
+                }
+                *out_enc = aspf_wrap(enc);
+                return *out_enc != 0u ? ASPF_M4_ERR_OK : ASPF_M4_ERR_FAILED;
+            } @catch (NSException *ex) {
+                aspf_write_err_ex(err, err_cap, ex, "machineLearningCommandEncoder");
+                return ASPF_M4_ERR_FAILED;
+            }
+        }
+    ASPF_MTL_AVAIL_POP }
+    aspf_write_err_cstr(err, err_cap, "MTL4MachineLearningCommandEncoder requires macOS 26.0 / iOS 26.0+");
+    return ASPF_M4_ERR_UNSUPPORTED;
+}
+
+int32_t aspf_mtl4_ml_enc_set_pso(aspf_mtl_t enc_h, aspf_mtl_t pso_h) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
+        id<MTL4MachineLearningCommandEncoder> enc = (id<MTL4MachineLearningCommandEncoder>)aspf_unwrap(enc_h);
+        id<MTL4MachineLearningPipelineState> pso = (id<MTL4MachineLearningPipelineState>)aspf_unwrap(pso_h);
+        if (enc == nil || pso == nil) {
+            return ASPF_M4_ERR_INVALID_ARG;
+        }
+        if (!ASPF_RESPONDS(enc, setPipelineState:)) {
+            return ASPF_M4_ERR_UNSUPPORTED;
+        }
+        @try {
+            [enc setPipelineState:pso];
+            return ASPF_M4_ERR_OK;
+        } @catch (NSException *ex) {
+            (void)ex;
+            return ASPF_M4_ERR_FAILED;
+        }
+    ASPF_MTL_AVAIL_POP }
+    return ASPF_M4_ERR_UNSUPPORTED;
+}
+
+int32_t aspf_mtl4_ml_enc_set_arg_table(aspf_mtl_t enc_h, aspf_mtl_t tbl_opt) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
+        id<MTL4MachineLearningCommandEncoder> enc = (id<MTL4MachineLearningCommandEncoder>)aspf_unwrap(enc_h);
+        if (enc == nil || !aspf_handle_opt_valid(tbl_opt)) {
+            return ASPF_M4_ERR_INVALID_ARG;
+        }
+        if (!ASPF_RESPONDS(enc, setArgumentTable:)) {
+            return ASPF_M4_ERR_UNSUPPORTED;
+        }
+        id<MTL4ArgumentTable> tbl = tbl_opt != 0u ? (id<MTL4ArgumentTable>)aspf_unwrap(tbl_opt) : nil;
+        @try {
+            [enc setArgumentTable:tbl];
+            return ASPF_M4_ERR_OK;
+        } @catch (NSException *ex) {
+            (void)ex;
+            return ASPF_M4_ERR_FAILED;
+        }
+    ASPF_MTL_AVAIL_POP }
+    return ASPF_M4_ERR_UNSUPPORTED;
+}
+
+int32_t aspf_mtl4_ml_enc_dispatch(aspf_mtl_t enc_h, aspf_mtl_t heap_h) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
+        id<MTL4MachineLearningCommandEncoder> enc = (id<MTL4MachineLearningCommandEncoder>)aspf_unwrap(enc_h);
+        id<MTLHeap> heap = (id<MTLHeap>)aspf_unwrap(heap_h);
+        if (enc == nil || heap == nil) {
+            return ASPF_M4_ERR_INVALID_ARG;
+        }
+        if (!ASPF_RESPONDS(enc, dispatchNetworkWithIntermediatesHeap:)) {
+            return ASPF_M4_ERR_UNSUPPORTED;
+        }
+        @try {
+            [enc dispatchNetworkWithIntermediatesHeap:heap];
+            return ASPF_M4_ERR_OK;
+        } @catch (NSException *ex) {
+            (void)ex;
+            return ASPF_M4_ERR_FAILED;
+        }
     ASPF_MTL_AVAIL_POP }
     return ASPF_M4_ERR_UNSUPPORTED;
 }

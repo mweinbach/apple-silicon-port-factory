@@ -1557,6 +1557,185 @@ int32_t    aspf_mtl4_queue_copy_buffer_mappings(
     const aspf_mtl4_sparse_buf_copy_t *ops, uint32_t count
 );
 
+// ---------------------------------------------------------------------------
+// v5 Additive Surface — MTLTensor & MTL4MachineLearning (macOS/iOS 26.0+)
+// ---------------------------------------------------------------------------
+
+#define ASPF_MTL_TENSOR_MAX_RANK 16u
+
+// aspf_mtl_tensor_info_t.flags bits
+#define ASPF_MTL_TENSOR_INFO_HAS_BUFFER       (1u << 0)
+#define ASPF_MTL_TENSOR_INFO_HAS_STRIDES      (1u << 1)
+#define ASPF_MTL_TENSOR_INFO_HAS_SCALES_PLANE (1u << 2)
+
+// aspf_mtl4_ml_binding_info_t.flags bits
+#define ASPF_MTL4_ML_BINDING_USED           (1u << 0)
+#define ASPF_MTL4_ML_BINDING_ARGUMENT       (1u << 1)
+#define ASPF_MTL4_ML_BINDING_HAS_DIMENSIONS (1u << 2)
+#define ASPF_MTL4_ML_BINDING_HAS_AUX_PLANES (1u << 3)
+
+// 16 B, align 4 — mirrors scalar properties of MTLTensorDescriptor.
+// Rank-0..=16 extents/strides are passed separately via (const int64_t *, uint32_t rank).
+typedef struct {
+    uint32_t data_type;        // MTLTensorDataType (non-zero; UE8M0 disallowed on data plane)
+    uint32_t usage;            // MTLTensorUsage (non-zero subset of Compute|Render|MachineLearning)
+    uint32_t resource_options; // MTLResourceOptions (storage/cache/hazard; memoryless disallowed)
+    uint32_t _pad;             // reserved; must be 0
+} aspf_mtl_tensor_desc_t;
+
+// 32 B, align 8 — bulk MTLTensor introspection.
+typedef struct {
+    uint32_t rank;
+    uint32_t data_type;
+    uint32_t usage;
+    uint32_t storage_mode;
+    uint32_t resource_options;
+    uint32_t flags;         // ASPF_MTL_TENSOR_INFO_*
+    uint64_t buffer_offset; // 0 when device-owned
+} aspf_mtl_tensor_info_t;
+
+// 32 B, align 8 — per-plane buffer backing for aspf_mtl_tensor_new_with_scales (27.0+).
+// Both data_buf and scales_buf must be valid MTLBuffers when passed as non-NULL attachments_opt.
+typedef struct {
+    aspf_mtl_t data_buf;
+    uint64_t   data_offset;
+    aspf_mtl_t scales_buf;
+    uint64_t   scales_offset;
+} aspf_mtl_tensor_scales_attach_t;
+
+// 16 B, align 4 — one input dimension override for aspf_mtl4_ml_pso_new,
+// indexing `all_dims[dims_offset .. dims_offset + rank]`.
+typedef struct {
+    uint32_t buffer_index;
+    uint32_t rank;
+    uint32_t dims_offset;
+    uint32_t _pad; // reserved; must be 0
+} aspf_mtl4_ml_input_dims_t;
+
+// 32 B, align 4 — metadata for one binding in MTL4MachineLearningPipelineReflection.
+typedef struct {
+    uint32_t binding_type;     // MTLBindingType (37 = Tensor)
+    uint32_t binding_index;    // MTLBinding.index
+    uint32_t access;           // MTLBindingAccess (0=ReadOnly, 1=ReadWrite, 2=WriteOnly)
+    uint32_t tensor_data_type; // MTLTensorDataType (0 when non-tensor)
+    uint32_t index_type;       // MTLTensorBinding.indexType (0 when non-tensor)
+    uint32_t rank;             // dimensions.rank (0 when scalar or undefined; see flags bit 2)
+    uint32_t flags;            // ASPF_MTL4_ML_BINDING_*
+    uint32_t name_len;         // full UTF-8 byte length of binding name excluding NUL
+} aspf_mtl4_ml_binding_info_t;
+
+// --- OS / capability & library function probe helpers ---
+int32_t aspf_mtl_device_supports_tensor(aspf_mtl_t dev);
+int32_t aspf_mtl_device_supports_ml_encoder(aspf_mtl_t dev);
+// Cached once via dispatch_once: macOS/iOS 26.4+ (Int4/UInt4) and 27.0+ (FP8/FP4/Int2/UInt2 & planes).
+int32_t aspf_mtl4_has_os264_support(void);
+int32_t aspf_mtl4_has_os27_support(void);
+// Returns 1 if lib's functionNames contains name, 0 otherwise (does not instantiate MTLFunction).
+int32_t aspf_mtl_library_has_function(aspf_mtl_t lib, const char *name);
+
+// --- MTLTensor (macOS/iOS 26.0+; auxiliary planes macOS/iOS 27.0+) ---
+// When strides_opt == NULL and strides_rank == 0, size/align and buffer-backed
+// creation synthesize canonical compact strides (rounded to 64 B on dim 1 for
+// MachineLearning and 128 B on dims >= 1 for sub-byte/FP8 types).
+int32_t aspf_mtl_device_tensor_size_align(
+    aspf_mtl_t dev, const aspf_mtl_tensor_desc_t *desc,
+    const int64_t *dims, uint32_t rank,
+    const int64_t *strides_opt, uint32_t strides_rank,
+    aspf_mtl_size_align_t *out, char *err, uint32_t err_cap
+);
+int32_t aspf_mtl_tensor_new(
+    aspf_mtl_t dev, const aspf_mtl_tensor_desc_t *desc,
+    const int64_t *dims, uint32_t rank,
+    const char *label, aspf_mtl_t *out_tensor, char *err, uint32_t err_cap
+);
+int32_t aspf_mtl_buffer_new_tensor(
+    aspf_mtl_t buf, const aspf_mtl_tensor_desc_t *desc,
+    const int64_t *dims, uint32_t rank,
+    const int64_t *strides_opt, uint32_t strides_rank,
+    uint64_t offset, const char *label,
+    aspf_mtl_t *out_tensor, char *err, uint32_t err_cap
+);
+// Creates a multi-plane tensor with a Scales auxiliary plane (macOS/iOS 27.0+).
+// When block_factors_opt == NULL and block_factors_rank == 0, defaults to [32, 1, ..., 1].
+// When attachments_opt != NULL, uses newTensorWithDescriptor:attachments:error:.
+int32_t aspf_mtl_tensor_new_with_scales(
+    aspf_mtl_t dev, const aspf_mtl_tensor_desc_t *desc,
+    const int64_t *dims, uint32_t rank,
+    const int64_t *strides_opt, uint32_t strides_rank,
+    uint32_t scales_data_type,
+    const int64_t *block_factors_opt, uint32_t block_factors_rank,
+    const aspf_mtl_tensor_scales_attach_t *attachments_opt,
+    const char *label, aspf_mtl_t *out_tensor, char *err, uint32_t err_cap
+);
+uint64_t aspf_mtl_tensor_gpu_resource_id(aspf_mtl_t tensor);
+int32_t  aspf_mtl_tensor_get_info(aspf_mtl_t tensor, aspf_mtl_tensor_info_t *out);
+int32_t  aspf_mtl_tensor_get_dims(
+    aspf_mtl_t tensor, int64_t *out_dims, uint32_t cap, uint32_t *out_rank
+);
+int32_t  aspf_mtl_tensor_get_strides(
+    aspf_mtl_t tensor, int64_t *out_strides, uint32_t cap,
+    uint32_t *out_rank, uint32_t *out_has_strides
+);
+int32_t  aspf_mtl_tensor_replace_slice(
+    aspf_mtl_t tensor,
+    const int64_t *origin, const int64_t *slice_dims, uint32_t rank,
+    const uint8_t *bytes, uint64_t bytes_len, const int64_t *strides
+);
+int32_t  aspf_mtl_tensor_get_bytes(
+    aspf_mtl_t tensor,
+    uint8_t *dst, uint64_t dst_len, const int64_t *strides,
+    const int64_t *origin, const int64_t *slice_dims, uint32_t rank
+);
+// Plane-qualified CPU slice transfer (macOS/iOS 27.0+; plane: 0=Data, 1=Scales).
+int32_t  aspf_mtl_tensor_replace_slice_plane(
+    aspf_mtl_t tensor, uint32_t plane,
+    const int64_t *origin, const int64_t *slice_dims, uint32_t rank,
+    const uint8_t *bytes, uint64_t bytes_len, const int64_t *strides
+);
+int32_t  aspf_mtl_tensor_get_bytes_plane(
+    aspf_mtl_t tensor, uint32_t plane,
+    uint8_t *dst, uint64_t dst_len, const int64_t *strides,
+    const int64_t *origin, const int64_t *slice_dims, uint32_t rank
+);
+
+// --- MTL4ComputeCommandEncoder tensor copy ---
+int32_t aspf_mtl4_compute_enc_copy_tensor(
+    aspf_mtl_t enc,
+    aspf_mtl_t src, const int64_t *src_origin, const int64_t *src_dims, uint32_t src_rank,
+    aspf_mtl_t dst, const int64_t *dst_origin, const int64_t *dst_dims, uint32_t dst_rank
+);
+// Plane-qualified GPU tensor copy (macOS/iOS 27.0+; plane: 0=Data, 1=Scales).
+int32_t aspf_mtl4_compute_enc_copy_tensor_plane(
+    aspf_mtl_t enc,
+    aspf_mtl_t src, uint32_t src_plane,
+    const int64_t *src_origin, const int64_t *src_dims, uint32_t src_rank,
+    aspf_mtl_t dst, uint32_t dst_plane,
+    const int64_t *dst_origin, const int64_t *dst_dims, uint32_t dst_rank
+);
+
+// --- MTL4MachineLearningPipeline (macOS/iOS 26.0+) ---
+int32_t  aspf_mtl4_ml_pso_new(
+    aspf_mtl_t compiler, aspf_mtl_t fn_desc,
+    const aspf_mtl4_ml_input_dims_t *input_dims, uint32_t input_dims_count,
+    const int64_t *all_dims, uint32_t all_dims_len,
+    const char *label, aspf_mtl_t *out_pso, char *err, uint32_t err_cap
+);
+uint64_t aspf_mtl4_ml_pso_intermediates_heap_size(aspf_mtl_t pso);
+uint32_t aspf_mtl4_ml_pso_binding_count(aspf_mtl_t pso);
+int32_t  aspf_mtl4_ml_pso_binding_info(
+    aspf_mtl_t pso, uint32_t binding_ordinal,
+    aspf_mtl4_ml_binding_info_t *out_info,
+    char *name_buf, uint32_t name_cap,
+    int64_t *dims_out, uint32_t dims_cap
+);
+
+// --- MTL4MachineLearningCommandEncoder (macOS/iOS 26.0+) ---
+// Reuse aspf_mtl4_enc_end, barriers, fences, and debug markers on the returned handle.
+int32_t aspf_mtl4_ml_enc_begin(aspf_mtl_t cb, aspf_mtl_t *out_enc, char *err, uint32_t err_cap);
+int32_t aspf_mtl4_ml_enc_set_pso(aspf_mtl_t enc, aspf_mtl_t pso);
+int32_t aspf_mtl4_ml_enc_set_arg_table(aspf_mtl_t enc, aspf_mtl_t tbl_opt);
+int32_t aspf_mtl4_ml_enc_dispatch(aspf_mtl_t enc, aspf_mtl_t heap);
+
 #ifdef __cplusplus
 }
 #endif

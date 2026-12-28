@@ -1,0 +1,457 @@
+namespace port_metal4
+
+// ---------------------------------------------------------------------------
+// v5 idiomatic Blood wrappers — MTLTensor & MTL4MachineLearning (additive)
+// ---------------------------------------------------------------------------
+
+priv fn check_tensor_rank(len: u64) -> u32 fails { MetalError } {
+    if len > TENSOR_MAX_RANK.to_u64() {
+        fail .InvalidArgument { message: "tensor rank exceeds TENSOR_MAX_RANK (16)" }
+    }
+    len.to_u32()
+}
+
+priv fn check_opt_strides(dims_len: u64, strides: Option<[i64]>) -> (Option<[i64]>, u32) fails { MetalError } {
+    match strides {
+        .None => (.None, 0u32)
+        .Some(s) => {
+            if s.len() != dims_len {
+                fail .InvalidArgument { message: "tensor strides rank must match dims rank" }
+            }
+            let r = check_tensor_rank(s.len())?
+            (opt_slice(s), r)
+        }
+    }
+}
+
+priv fn check_slice_triad(origin: [i64], slice_dims: [i64], strides: [i64]) -> u32 fails { MetalError } {
+    if origin.len() != slice_dims.len() || origin.len() != strides.len() {
+        fail .InvalidArgument { message: "tensor origin, slice_dims, and strides must have matching rank" }
+    }
+    check_tensor_rank(origin.len())?
+}
+
+priv fn check_slice_pair(origin: [i64], dims: [i64]) -> u32 fails { MetalError } {
+    if origin.len() != dims.len() {
+        fail .InvalidArgument { message: "tensor slice origin and dims must have matching rank" }
+    }
+    check_tensor_rank(origin.len())?
+}
+
+priv fn copy_i64_prefix(buf: [i64], count: u32) -> Vec<i64> {
+    let n = count.to_u64()
+    let capped = if n < buf.len() { n } else { buf.len() }
+    let out: Vec<i64> = Vec.with_capacity(capped)
+    for i in 0u64..capped {
+        out.push(buf[i])
+    }
+    out
+}
+
+// --- OS / capability & library function probe helpers ---
+
+/// Return `true` if the host OS satisfies macOS 26.4 / iOS 26.4+ (`Int4`/`UInt4` tensors).
+pub fn has_metal4_os264_support() -> bool needs { Metal4Ffi } {
+    Metal4Ffi.has_os264_support() != 0i32
+}
+
+/// Return `true` if the host OS satisfies macOS 27.0 / iOS 27.0+ (`FP8`/`FP4`/`Int2`/`UInt2` & auxiliary planes).
+pub fn has_metal4_os27_support() -> bool needs { Metal4Ffi } {
+    Metal4Ffi.has_os27_support() != 0i32
+}
+
+/// Return `true` if `dev` supports `MTLTensor` creation on the running OS.
+pub fn Device.supports_tensor(dev: Device) -> bool needs { Metal4Ffi } {
+    Metal4Ffi.device_supports_tensor(dev.raw) != 0i32
+}
+
+/// Return `true` if `dev` supports `MTL4MachineLearningCommandEncoder` and ML pipelines.
+pub fn Device.supports_ml_encoder(dev: Device) -> bool needs { Metal4Ffi } {
+    Metal4Ffi.device_supports_ml_encoder(dev.raw) != 0i32
+}
+
+/// Return `true` if `lib.functionNames` contains `name` without materializing an `MTLFunction`.
+pub fn Library.has_function(lib: Library, name: str) -> bool needs { Metal4Ffi } {
+    if lib.is_null() || name.is_empty() {
+        return false
+    }
+    provide { std.mem.Arena } {
+        let cname = try { std.ffi.CStr.from_str(name)? } catch {
+            std.Malformed { .. } => return false
+        }
+        Metal4Ffi.library_has_function(lib.raw, cname) != 0i32
+    }
+}
+
+// --- MTLTensor ---
+
+/// Query the buffer size and alignment required for a compact data-plane tensor.
+pub fn Device.tensor_size_align(
+    dev: Device, desc: TensorDesc, dims: [i64]
+) -> SizeAndAlign needs { Metal4Ffi } fails { MetalError } {
+    let rank = check_tensor_rank(dims.len())?
+    let out = SizeAndAlign.zero()
+    let err: [u8; 1024] = [0u8; 1024]
+    let rc = Metal4Ffi.device_tensor_size_align(
+        dev.raw, desc, opt_slice(dims), rank, .None, 0u32, mut out, mut err, ERR_BUF_CAP
+    )
+    check_v3_rc_buf(rc, err, "tensorSizeAndAlignWithDescriptor failed")?
+    out
+}
+
+/// Query the buffer size and alignment required for a strided buffer-backed tensor.
+pub fn Device.tensor_size_align_strided(
+    dev: Device, desc: TensorDesc, dims: [i64], strides: [i64]
+) -> SizeAndAlign needs { Metal4Ffi } fails { MetalError } {
+    let rank = check_tensor_rank(dims.len())?
+    if strides.len() != dims.len() {
+        fail .InvalidArgument { message: "tensor strides rank must match dims rank" }
+    }
+    let out = SizeAndAlign.zero()
+    let err: [u8; 1024] = [0u8; 1024]
+    let rc = Metal4Ffi.device_tensor_size_align(
+        dev.raw, desc, opt_slice(dims), rank, opt_slice(strides), rank, mut out, mut err, ERR_BUF_CAP
+    )
+    check_v3_rc_buf(rc, err, "tensorSizeAndAlignWithDescriptor (strided) failed")?
+    out
+}
+
+/// Create a device-owned single-plane `MTLTensor`. Release via `release(t.handle())`.
+pub fn Tensor.new(
+    dev: Device, desc: TensorDesc, dims: [i64], label: str
+) -> Tensor needs { Metal4Ffi } fails { MetalError } {
+    let rank = check_tensor_rank(dims.len())?
+    provide { std.mem.Arena } {
+        let lbl = to_cstr(label)?
+        let out: [u64; 1] = [0u64]
+        let err: [u8; 1024] = [0u8; 1024]
+        let rc = Metal4Ffi.tensor_new(
+            dev.raw, desc, opt_slice(dims), rank, lbl, mut out, mut err, ERR_BUF_CAP
+        )
+        check_v3_rc_buf(rc, err, "newTensorWithDescriptor failed")?
+        Tensor { raw: out[0] }
+    }
+}
+
+/// Create a single-plane `MTLTensor` aliasing `buf` at byte `offset`.
+/// `offset` must be `0` when `desc.usage` includes `TENSOR_USAGE_MACHINE_LEARNING`.
+pub fn Buffer.new_tensor(
+    buf: Buffer, desc: TensorDesc, dims: [i64], strides: Option<[i64]>, offset: u64, label: str
+) -> Tensor needs { Metal4Ffi } fails { MetalError } {
+    let rank = check_tensor_rank(dims.len())?
+    let (s_opt, s_rank) = check_opt_strides(dims.len(), strides)?
+    provide { std.mem.Arena } {
+        let lbl = to_cstr(label)?
+        let out: [u64; 1] = [0u64]
+        let err: [u8; 1024] = [0u8; 1024]
+        let rc = Metal4Ffi.buffer_new_tensor(
+            buf.raw, desc, opt_slice(dims), rank, s_opt, s_rank, offset, lbl, mut out, mut err, ERR_BUF_CAP
+        )
+        check_v3_rc_buf(rc, err, "MTLBuffer.newTensorWithDescriptor failed")?
+        Tensor { raw: out[0] }
+    }
+}
+
+/// Create a multi-plane `MTLTensor` with a `TENSOR_PLANE_SCALES` auxiliary plane (macOS/iOS 27.0+).
+/// Pass empty `block_factors` (`[]`) to default to `[32, 1, ..., 1]`.
+pub fn Tensor.new_with_scales(
+    dev: Device,
+    desc: TensorDesc,
+    dims: [i64],
+    strides: Option<[i64]>,
+    scales_data_type: u32,
+    block_factors: [i64],
+    attachments: Option<TensorScalesAttachments>,
+    label: str,
+) -> Tensor needs { Metal4Ffi } fails { MetalError } {
+    let rank = check_tensor_rank(dims.len())?
+    let (s_opt, s_rank) = check_opt_strides(dims.len(), strides)?
+    let bf_rank = check_tensor_rank(block_factors.len())?
+    let att_vec: Vec<TensorScalesAttachments> = match attachments {
+        .None => []
+        .Some(a) => [a]
+    }
+    provide { std.mem.Arena } {
+        let lbl = to_cstr(label)?
+        let out: [u64; 1] = [0u64]
+        let err: [u8; 1024] = [0u8; 1024]
+        let rc = Metal4Ffi.tensor_new_with_scales(
+            dev.raw, desc, opt_slice(dims), rank, s_opt, s_rank,
+            scales_data_type, opt_slice(block_factors), bf_rank,
+            opt_slice(att_vec), lbl, mut out, mut err, ERR_BUF_CAP
+        )
+        check_v3_rc_buf(rc, err, "Tensor.new_with_scales failed")?
+        Tensor { raw: out[0] }
+    }
+}
+
+/// Return `tensor.gpuResourceID` for binding via `ArgumentTable.set_resource`.
+pub fn Tensor.gpu_resource_id(tensor: Tensor) -> u64 needs { Metal4Ffi } {
+    Metal4Ffi.tensor_gpu_resource_id(tensor.raw)
+}
+
+/// Query bulk metadata (`rank`, `data_type`, `usage`, `storage_mode`, `flags`, `buffer_offset`).
+pub fn Tensor.info(tensor: Tensor) -> TensorInfo needs { Metal4Ffi } fails { MetalError } {
+    let out = TensorInfo.zero()
+    check_v3_rc(Metal4Ffi.tensor_get_info(tensor.raw, mut out), "Tensor.info failed")?
+    out
+}
+
+/// Query the tensor's dimension extents (innermost first; empty for rank-0 scalars).
+pub fn Tensor.dims(tensor: Tensor) -> Vec<i64> needs { Metal4Ffi } fails { MetalError } {
+    let buf: [i64; 16] = [0i64; 16]
+    let rank: [u32; 1] = [0u32]
+    check_v3_rc(Metal4Ffi.tensor_get_dims(tensor.raw, mut buf, TENSOR_MAX_RANK, mut rank), "Tensor.dims failed")?
+    copy_i64_prefix(buf, rank[0])
+}
+
+/// Query the tensor's strides in elements, or `.None` for device-owned tensors.
+pub fn Tensor.strides(tensor: Tensor) -> Option<Vec<i64>> needs { Metal4Ffi } fails { MetalError } {
+    let buf: [i64; 16] = [0i64; 16]
+    let rank: [u32; 1] = [0u32]
+    let has_st: [u32; 1] = [0u32]
+    check_v3_rc(
+        Metal4Ffi.tensor_get_strides(tensor.raw, mut buf, TENSOR_MAX_RANK, mut rank, mut has_st),
+        "Tensor.strides failed",
+    )?
+    if has_st[0] == 0u32 {
+        return .None
+    }
+    .Some(copy_i64_prefix(buf, rank[0]))
+}
+
+/// Copy `bytes` into a slice of a CPU-accessible shared tensor's data plane.
+pub fn Tensor.replace_slice(
+    tensor: Tensor, origin: [i64], slice_dims: [i64], bytes: [u8], strides: [i64]
+) needs { Metal4Ffi } fails { MetalError } {
+    let rank = check_slice_triad(origin, slice_dims, strides)?
+    let rc = if bytes.is_empty() {
+        let dummy: [u8; 1] = [0u8]
+        Metal4Ffi.tensor_replace_slice(tensor.raw, opt_slice(origin), opt_slice(slice_dims), rank, dummy, 0u64, opt_slice(strides))
+    } else {
+        Metal4Ffi.tensor_replace_slice(tensor.raw, opt_slice(origin), opt_slice(slice_dims), rank, bytes, bytes.len(), opt_slice(strides))
+    }
+    check_v3_rc(rc, "Tensor.replace_slice failed")?
+}
+
+/// Copy a slice of a CPU-accessible shared tensor's data plane into `dst`.
+pub fn Tensor.get_bytes(
+    tensor: Tensor, mut dst: [u8], strides: [i64], origin: [i64], slice_dims: [i64]
+) needs { Metal4Ffi } fails { MetalError } {
+    let rank = check_slice_triad(origin, slice_dims, strides)?
+    let rc = if dst.is_empty() {
+        let dummy: [u8; 1] = [0u8]
+        Metal4Ffi.tensor_get_bytes(tensor.raw, mut dummy, 0u64, opt_slice(strides), opt_slice(origin), opt_slice(slice_dims), rank)
+    } else {
+        Metal4Ffi.tensor_get_bytes(tensor.raw, mut dst, dst.len(), opt_slice(strides), opt_slice(origin), opt_slice(slice_dims), rank)
+    }
+    check_v3_rc(rc, "Tensor.get_bytes failed")?
+}
+
+/// Copy `bytes` into a slice of `plane` (`TENSOR_PLANE_DATA` or `TENSOR_PLANE_SCALES`, macOS/iOS 27.0+).
+pub fn Tensor.replace_slice_plane(
+    tensor: Tensor, plane: u32, origin: [i64], slice_dims: [i64], bytes: [u8], strides: [i64]
+) needs { Metal4Ffi } fails { MetalError } {
+    let rank = check_slice_triad(origin, slice_dims, strides)?
+    let rc = if bytes.is_empty() {
+        let dummy: [u8; 1] = [0u8]
+        Metal4Ffi.tensor_replace_slice_plane(tensor.raw, plane, opt_slice(origin), opt_slice(slice_dims), rank, dummy, 0u64, opt_slice(strides))
+    } else {
+        Metal4Ffi.tensor_replace_slice_plane(tensor.raw, plane, opt_slice(origin), opt_slice(slice_dims), rank, bytes, bytes.len(), opt_slice(strides))
+    }
+    check_v3_rc(rc, "Tensor.replace_slice_plane failed")?
+}
+
+/// Copy a slice of `plane` (`TENSOR_PLANE_DATA` or `TENSOR_PLANE_SCALES`, macOS/iOS 27.0+) into `dst`.
+pub fn Tensor.get_bytes_plane(
+    tensor: Tensor, plane: u32, mut dst: [u8], strides: [i64], origin: [i64], slice_dims: [i64]
+) needs { Metal4Ffi } fails { MetalError } {
+    let rank = check_slice_triad(origin, slice_dims, strides)?
+    let rc = if dst.is_empty() {
+        let dummy: [u8; 1] = [0u8]
+        Metal4Ffi.tensor_get_bytes_plane(tensor.raw, plane, mut dummy, 0u64, opt_slice(strides), opt_slice(origin), opt_slice(slice_dims), rank)
+    } else {
+        Metal4Ffi.tensor_get_bytes_plane(tensor.raw, plane, mut dst, dst.len(), opt_slice(strides), opt_slice(origin), opt_slice(slice_dims), rank)
+    }
+    check_v3_rc(rc, "Tensor.get_bytes_plane failed")?
+}
+
+// --- MTL4ComputeCommandEncoder tensor copy ---
+
+/// Encode a GPU copy (and optional reshape when non-aliasable) between tensor data planes.
+pub fn ComputeEncoder.copy_tensor(
+    enc: ComputeEncoder,
+    src: Tensor, src_origin: [i64], src_dims: [i64],
+    dst: Tensor, dst_origin: [i64], dst_dims: [i64],
+) needs { Metal4Ffi } fails { MetalError } {
+    let sr = check_slice_pair(src_origin, src_dims)?
+    let dr = check_slice_pair(dst_origin, dst_dims)?
+    let rc = Metal4Ffi.compute_enc_copy_tensor(
+        enc.raw,
+        src.raw, opt_slice(src_origin), opt_slice(src_dims), sr,
+        dst.raw, opt_slice(dst_origin), opt_slice(dst_dims), dr,
+    )
+    check_v3_rc(rc, "ComputeEncoder.copy_tensor failed")?
+}
+
+/// Encode a plane-qualified GPU copy between tensor planes (macOS/iOS 27.0+).
+pub fn ComputeEncoder.copy_tensor_plane(
+    enc: ComputeEncoder,
+    src: Tensor, src_plane: u32, src_origin: [i64], src_dims: [i64],
+    dst: Tensor, dst_plane: u32, dst_origin: [i64], dst_dims: [i64],
+) needs { Metal4Ffi } fails { MetalError } {
+    let sr = check_slice_pair(src_origin, src_dims)?
+    let dr = check_slice_pair(dst_origin, dst_dims)?
+    let rc = Metal4Ffi.compute_enc_copy_tensor_plane(
+        enc.raw,
+        src.raw, src_plane, opt_slice(src_origin), opt_slice(src_dims), sr,
+        dst.raw, dst_plane, opt_slice(dst_origin), opt_slice(dst_dims), dr,
+    )
+    check_v3_rc(rc, "ComputeEncoder.copy_tensor_plane failed")?
+}
+
+// --- MTL4MachineLearningPipeline ---
+
+/// Compile an `MTL4MachineLearningPipelineState` from an `MTL4FunctionDescriptor`
+/// (typically created via `FunctionDescriptor.library` over a compiled `.metallib`)
+/// and optional per-buffer input dimension overrides. Release via `release(pso.handle())`.
+pub fn Compiler.new_ml_pipeline(
+    compiler: Compiler, fn_desc: FunctionDescriptor, input_dims: [MlInputDims], label: str
+) -> MlPipeline needs { Metal4Ffi } fails { MetalError } {
+    let entry_count = checked_u32_len(input_dims.len())?
+    let entries: Vec<MlInputDimsRaw> = Vec.with_capacity(input_dims.len())
+    let flat: Vec<i64> = []
+    for i in 0u64..input_dims.len() {
+        let r = check_tensor_rank(input_dims[i].dims.len())?
+        let off = checked_u32_len(flat.len())?
+        entries.push(MlInputDimsRaw {
+            buffer_index: input_dims[i].buffer_index
+            rank: r
+            dims_offset: off
+            _pad: 0u32
+        })
+        for d in 0u64..input_dims[i].dims.len() {
+            flat.push(input_dims[i].dims[d])
+        }
+    }
+    let flat_len = checked_u32_len(flat.len())?
+    provide { std.mem.Arena } {
+        let lbl = to_cstr(label)?
+        let out: [u64; 1] = [0u64]
+        let err: [u8; 1024] = [0u8; 1024]
+        let rc = Metal4Ffi.ml_pso_new(
+            compiler.raw, fn_desc.raw,
+            opt_slice(entries), entry_count,
+            opt_slice(flat), flat_len,
+            lbl, mut out, mut err, ERR_BUF_CAP,
+        )
+        check_v3_rc_buf(rc, err, "newMachineLearningPipelineState failed")?
+        MlPipeline { raw: out[0] }
+    }
+}
+
+/// Return the minimum intermediates `MTLHeap` size in bytes required to dispatch `pso`.
+pub fn MlPipeline.intermediates_heap_size(pso: MlPipeline) -> u64 needs { Metal4Ffi } {
+    Metal4Ffi.ml_pso_intermediates_heap_size(pso.raw)
+}
+
+/// Return the number of bindings in `pso.reflection` (`0` if unavailable or null).
+pub fn MlPipeline.binding_count(pso: MlPipeline) -> u32 needs { Metal4Ffi } {
+    Metal4Ffi.ml_pso_binding_count(pso.raw)
+}
+
+/// Return decoded reflection metadata for binding `ordinal` in `pso.reflection`.
+pub fn MlPipeline.binding_info(pso: MlPipeline, ordinal: u32) -> MlBindingInfo needs { Metal4Ffi } fails { MetalError } {
+    let raw = MlBindingInfoRaw.zero()
+    let name_buf: [u8; 256] = [0u8; 256]
+    let dims_buf: [i64; 16] = [0i64; 16]
+    check_v3_rc(
+        Metal4Ffi.ml_pso_binding_info(pso.raw, ordinal, mut raw, mut name_buf, 256u32, mut dims_buf, TENSOR_MAX_RANK),
+        "MlPipeline.binding_info failed",
+    )?
+    let name = if raw.name_len < 256u32 {
+        cbuf_to_str(name_buf, "")
+    } else {
+        let cap64 = raw.name_len.to_u64() + 1u64
+        let cap = if cap64 > MAX_U32_CHUNK { 0xFFFF_FFFFu32 } else { cap64.to_u32() }
+        let big: Vec<u8> = Vec.with_capacity(cap.to_u64())
+        for _ in 0u64..cap.to_u64() { big.push(0u8) }
+        let raw2 = MlBindingInfoRaw.zero()
+        let _ = Metal4Ffi.ml_pso_binding_info(pso.raw, ordinal, mut raw2, mut big, cap, mut dims_buf, TENSOR_MAX_RANK)
+        cbuf_to_str(big, "")
+    }
+    let dimensions: Option<Vec<i64>> = if (raw.flags & ML_BINDING_HAS_DIMENSIONS) != 0u32 {
+        .Some(copy_i64_prefix(dims_buf, raw.rank))
+    } else {
+        .None
+    }
+    MlBindingInfo {
+        name: name
+        binding_type: raw.binding_type
+        binding_index: raw.binding_index
+        access: raw.access
+        tensor_data_type: raw.tensor_data_type
+        index_type: raw.index_type
+        used: (raw.flags & ML_BINDING_USED) != 0u32
+        argument: (raw.flags & ML_BINDING_ARGUMENT) != 0u32
+        has_aux_planes: (raw.flags & ML_BINDING_HAS_AUX_PLANES) != 0u32
+        dimensions: dimensions
+    }
+}
+
+// --- MTL4MachineLearningCommandEncoder ---
+
+/// Begin an `MTL4MachineLearningCommandEncoder` on `cb`. End with `MlEncoder.end`
+/// and release via `release(enc.handle())`.
+pub fn CommandBuffer.ml_encoder(cb: CommandBuffer) -> MlEncoder needs { Metal4Ffi } fails { MetalError } {
+    let out: [u64; 1] = [0u64]
+    let err: [u8; 1024] = [0u8; 1024]
+    let rc = Metal4Ffi.ml_enc_begin(cb.raw, mut out, mut err, ERR_BUF_CAP)
+    check_v3_rc_buf(rc, err, "machineLearningCommandEncoder failed")?
+    MlEncoder { raw: out[0] }
+}
+
+/// Bind `pso` on `enc`.
+pub fn MlEncoder.set_pso(enc: MlEncoder, pso: MlPipeline) needs { Metal4Ffi } fails { MetalError } {
+    check_v3_rc(Metal4Ffi.ml_enc_set_pso(enc.raw, pso.raw), "MlEncoder.set_pso failed")?
+}
+
+/// Bind `tbl` (or `ArgumentTable.null()` to clear) on `enc`.
+pub fn MlEncoder.set_arg_table(enc: MlEncoder, tbl: ArgumentTable) needs { Metal4Ffi } fails { MetalError } {
+    check_v3_rc(Metal4Ffi.ml_enc_set_arg_table(enc.raw, tbl.raw), "MlEncoder.set_arg_table failed")?
+}
+
+/// Dispatch the bound ML pipeline using `intermediates_heap` (must be `>= pso.intermediates_heap_size()`).
+pub fn MlEncoder.dispatch_network(enc: MlEncoder, intermediates_heap: Heap) needs { Metal4Ffi } fails { MetalError } {
+    check_v3_rc(Metal4Ffi.ml_enc_dispatch(enc.raw, intermediates_heap.raw), "MlEncoder.dispatch_network failed")?
+}
+
+/// End encoding on `enc`.
+pub fn MlEncoder.end(enc: MlEncoder) needs { Metal4Ffi } {
+    Metal4Ffi.enc_end(enc.raw)
+}
+
+/// Consumer barrier after prior queue stages before subsequent ML stages.
+pub fn MlEncoder.barrier_after_queue_stages(enc: MlEncoder, after_stages: u64, before_stages: u64, visibility: u32) needs { Metal4Ffi } {
+    Metal4Ffi.enc_barrier_after_queue_stages(enc.raw, after_stages, before_stages, visibility)
+}
+
+/// Producer barrier after ML stages before subsequent queue stages.
+pub fn MlEncoder.barrier_after_stages(enc: MlEncoder, after_stages: u64, before_queue_stages: u64, visibility: u32) needs { Metal4Ffi } {
+    Metal4Ffi.enc_barrier_after_stages(enc.raw, after_stages, before_queue_stages, visibility)
+}
+
+/// Intra-encoder barrier on `enc`.
+pub fn MlEncoder.barrier_after_encoder_stages(enc: MlEncoder, after_stages: u64, before_stages: u64, visibility: u32) needs { Metal4Ffi } {
+    Metal4Ffi.enc_barrier_after_encoder_stages(enc.raw, after_stages, before_stages, visibility)
+}
+
+/// Update `fence` after `after_stages` on `enc`.
+pub fn MlEncoder.update_fence(enc: MlEncoder, fence: Fence, after_stages: u64) needs { Metal4Ffi } {
+    Metal4Ffi.enc_update_fence(enc.raw, fence.raw, after_stages)
+}
+
+/// Wait on `fence` before `before_stages` on `enc`.
+pub fn MlEncoder.wait_fence(enc: MlEncoder, fence: Fence, before_stages: u64) needs { Metal4Ffi } {
+    Metal4Ffi.enc_wait_fence(enc.raw, fence.raw, before_stages)
+}

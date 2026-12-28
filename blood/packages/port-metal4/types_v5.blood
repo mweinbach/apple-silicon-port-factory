@@ -1,0 +1,151 @@
+namespace port_metal4
+
+// ---------------------------------------------------------------------------
+// v5 `@repr(C, nopad)` ABI descriptors mirroring `native/metal4_bridge.h`
+// (All `@derive(Copy)` structs are <= 64 B; rank-0..=16 extents/strides are
+// passed as `[i64]` slices rather than embedded fixed arrays.)
+// ---------------------------------------------------------------------------
+
+/// Scalar fields of `MTLTensorDescriptor` (`aspf_mtl_tensor_desc_t`, 16 B, align 4).
+@repr(C, nopad) @derive(Copy, Eq, Show)
+pub struct TensorDesc {
+    pub data_type: u32
+    pub usage: u32
+    pub resource_options: u32
+    pub _pad: u32
+}
+
+/// Construct a tensor descriptor with explicit `TENSOR_DATA_TYPE_*`, `TENSOR_USAGE_*`,
+/// and `RESOURCE_*` options.
+pub fn TensorDesc.new(data_type: u32, usage: u32, resource_options: u32) -> TensorDesc {
+    TensorDesc {
+        data_type: data_type
+        usage: usage
+        resource_options: resource_options
+        _pad: 0u32
+    }
+}
+
+/// Construct a shared, untracked tensor descriptor.
+pub fn TensorDesc.shared(data_type: u32, usage: u32) -> TensorDesc {
+    TensorDesc.new(data_type, usage, RESOURCE_STORAGE_SHARED | RESOURCE_HAZARD_UNTRACKED)
+}
+
+/// Construct a private, untracked tensor descriptor.
+pub fn TensorDesc.private(data_type: u32, usage: u32) -> TensorDesc {
+    TensorDesc.new(data_type, usage, RESOURCE_STORAGE_PRIVATE | RESOURCE_HAZARD_UNTRACKED)
+}
+
+/// Bulk `MTLTensor` introspection (`aspf_mtl_tensor_info_t`, 32 B, align 8).
+@repr(C, nopad) @derive(Copy, Eq, Show)
+pub struct TensorInfo {
+    pub rank: u32
+    pub data_type: u32
+    pub usage: u32
+    pub storage_mode: u32
+    pub resource_options: u32
+    pub flags: u32
+    pub buffer_offset: u64
+}
+
+pub fn TensorInfo.zero() -> TensorInfo {
+    TensorInfo {
+        rank: 0u32
+        data_type: 0u32
+        usage: 0u32
+        storage_mode: 0u32
+        resource_options: 0u32
+        flags: 0u32
+        buffer_offset: 0u64
+    }
+}
+
+pub fn TensorInfo.has_buffer(info: TensorInfo) -> bool {
+    (info.flags & TENSOR_INFO_HAS_BUFFER) != 0u32
+}
+
+pub fn TensorInfo.has_strides(info: TensorInfo) -> bool {
+    (info.flags & TENSOR_INFO_HAS_STRIDES) != 0u32
+}
+
+pub fn TensorInfo.has_scales_plane(info: TensorInfo) -> bool {
+    (info.flags & TENSOR_INFO_HAS_SCALES_PLANE) != 0u32
+}
+
+/// Per-plane buffer backing for `Tensor.new_with_scales` (macOS/iOS 27.0+;
+/// `aspf_mtl_tensor_scales_attach_t`, 32 B, align 8).
+@repr(C, nopad) @derive(Copy, Eq)
+pub struct TensorScalesAttachments {
+    pub data_buf: Buffer
+    pub data_offset: u64
+    pub scales_buf: Buffer
+    pub scales_offset: u64
+}
+
+/// Raw flattened input dimension override (`aspf_mtl4_ml_input_dims_t`, 16 B, align 4).
+@repr(C, nopad) @derive(Copy, Eq)
+pub struct MlInputDimsRaw {
+    pub buffer_index: u32
+    pub rank: u32
+    pub dims_offset: u32
+    pub _pad: u32
+}
+
+/// Owned input tensor dimension override for `Compiler.new_ml_pipeline` (non-`Copy`).
+/// Entries are ordered innermost-first; `-1` denotes a dynamic dimension.
+@derive(Eq, Show)
+pub struct MlInputDims {
+    pub buffer_index: u32
+    pub dims: Vec<i64>
+}
+
+pub fn MlInputDims.new(buffer_index: u32, move dims: Vec<i64>) -> MlInputDims {
+    MlInputDims {
+        buffer_index: buffer_index
+        dims: move dims
+    }
+}
+
+/// Raw reflection snapshot for one `MTL4MachineLearningPipelineReflection` binding
+/// (`aspf_mtl4_ml_binding_info_t`, 32 B, align 4).
+@repr(C, nopad) @derive(Copy, Eq, Show)
+pub struct MlBindingInfoRaw {
+    pub binding_type: u32
+    pub binding_index: u32
+    pub access: u32
+    pub tensor_data_type: u32
+    pub index_type: u32
+    pub rank: u32
+    pub flags: u32
+    pub name_len: u32
+}
+
+pub fn MlBindingInfoRaw.zero() -> MlBindingInfoRaw {
+    MlBindingInfoRaw {
+        binding_type: 0u32
+        binding_index: 0u32
+        access: 0u32
+        tensor_data_type: 0u32
+        index_type: 0u32
+        rank: 0u32
+        flags: 0u32
+        name_len: 0u32
+    }
+}
+
+/// Decoded metadata for one binding in `MTL4MachineLearningPipelineReflection` (non-`Copy`).
+/// `dimensions` is `.Some([])` for a scalar (rank-0) tensor and `.None` when
+/// the binding is non-tensor or has an undefined shape.
+@derive(Eq, Show)
+pub struct MlBindingInfo {
+    pub name: str
+    pub binding_type: u32
+    pub binding_index: u32
+    pub access: u32
+    pub tensor_data_type: u32
+    pub index_type: u32
+    pub used: bool
+    pub argument: bool
+    pub has_aux_planes: bool
+    pub dimensions: Option<Vec<i64>>
+}
