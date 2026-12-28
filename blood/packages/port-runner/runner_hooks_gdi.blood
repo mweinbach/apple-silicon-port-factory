@@ -127,80 +127,82 @@ priv fn w2d_call_gdi_a(
     }
 }
 
+priv enum W2dSharedClaim<R> {
+    Ok(R)
+    Contended
+    Unavailable
+}
+
+priv fn w2d_with_shared<R>(
+    f: (mut WaveSharedHandleTable) -> R,
+) -> W2dSharedClaim<R> needs { RunnerHostServices, RunnerThreadLocal } {
+    let .Some(ctx) = wave_host_ctx_clone(RunnerThreadLocal.get_wave_ctx()) else { return .Unavailable }
+    defer close_wave_host_ctx(move ctx)
+    let dh = shard_table_direct_handle(ctx.shards)
+    if dh == 0u64 { return .Unavailable }
+    let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return .Contended }
+    defer port_wave_abi.shared_table_release(move sh)
+    sh.with { tbl =>
+        match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, WAVE_SHARED_HANDLES_WAIT_NS) {
+            .Claimed { lease, value } => {
+                let out = f(mut value)
+                tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+                .Ok(move out)
+            }
+            .Contended => .Contended
+            .Reentrant | .Invalid => .Unavailable
+        }
+    }
+}
+
+priv fn w2d_shared_try_set(
+    kind: u64,
+    guest_key: u64,
+    native_val: u64,
+    flags: u64,
+) -> W2dSharedClaim<u8> needs { RunnerHostServices, RunnerThreadLocal } {
+    let key = wave_shared_handle_key(kind, guest_key)
+    w2d_with_shared<u8>({ mut t =>
+        t.entries.insert(key.clone(), WaveSharedHandleEntry { native_val, flags, extra: [] })
+        0u8
+    })
+}
+
 priv fn w2d_shared_set(
     kind: u64,
     guest_key: u64,
     native_val: u64,
     flags: u64,
 ) needs { RunnerHostServices, RunnerThreadLocal } {
-    let .Some(ctx) = wave_host_ctx_clone(RunnerThreadLocal.get_wave_ctx()) else { return }
-    let dh = shard_table_direct_handle(ctx.shards)
-    if dh != 0u64 {
-        if port_wave_abi.shared_table_clone(dh) is .Some(sh) {
-            let key = wave_shared_handle_key(kind, guest_key)
-            sh.with { tbl =>
-                if tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) is .Claimed { lease, value } {
-                    value.entries.insert(key.clone(), WaveSharedHandleEntry { native_val, flags, extra: [] })
-                    tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
-                }
-            }
-            port_wave_abi.shared_table_release(move sh)
-        }
-    }
-    close_wave_host_ctx(move ctx)
+    let _ = w2d_shared_try_set(kind, guest_key, native_val, flags)
 }
 
 priv fn w2d_shared_exists(kind: u64, guest_key: u64) -> bool needs { RunnerHostServices, RunnerThreadLocal } {
-    let .Some(ctx) = wave_host_ctx_clone(RunnerThreadLocal.get_wave_ctx()) else { return false }
-    let dh = shard_table_direct_handle(ctx.shards)
-    let found = if dh != 0u64 {
-        if port_wave_abi.shared_table_clone(dh) is .Some(sh) {
-            let key = wave_shared_handle_key(kind, guest_key)
-            let ok = sh.with { tbl =>
-                match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) {
-                    .Claimed { lease, value } => {
-                        let has = value.entries.contains(key)
-                        tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
-                        has
-                    }
-                    .Reentrant | .Contended | .Invalid => false
-                }
-            }
-            port_wave_abi.shared_table_release(move sh)
-            ok
-        } else { false }
-    } else { false }
-    close_wave_host_ctx(move ctx)
-    found
+    let key = wave_shared_handle_key(kind, guest_key)
+    match w2d_with_shared<bool>({ mut t => t.entries.contains(key) }) {
+        .Ok(has) => has
+        .Contended | .Unavailable => false
+    }
+}
+
+priv fn w2d_shared_try_take(
+    kind: u64,
+    guest_key: u64,
+) -> W2dSharedClaim<Option<(u64, u64, Vec<u8>)>> needs { RunnerHostServices, RunnerThreadLocal } {
+    let key = wave_shared_handle_key(kind, guest_key)
+    w2d_with_shared<Option<(u64, u64, Vec<u8>)>>({ mut t =>
+        if t.entries.remove(key) is .Some(ev) { .Some((ev.native_val, ev.flags, move ev.extra)) } else { .None }
+    })
 }
 
 priv fn w2d_shared_take(
     kind: u64,
     guest_key: u64,
 ) -> Option<(u64, u64, Vec<u8>)> needs { RunnerHostServices, RunnerThreadLocal } {
-    let .Some(ctx) = wave_host_ctx_clone(RunnerThreadLocal.get_wave_ctx()) else { return .None }
-    let dh = shard_table_direct_handle(ctx.shards)
-    let out: Option<(u64, u64, Vec<u8>)> = if dh != 0u64 {
-        if port_wave_abi.shared_table_clone(dh) is .Some(sh) {
-            let key = wave_shared_handle_key(kind, guest_key)
-            let res: Option<(u64, u64, Vec<u8>)> = sh.with { tbl =>
-                match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) {
-                    .Claimed { lease, value } => {
-                        let r: Option<(u64, u64, Vec<u8>)> = if value.entries.remove(key) is .Some(ev) {
-                            .Some((ev.native_val, ev.flags, move ev.extra))
-                        } else { .None }
-                        tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
-                        move r
-                    }
-                    .Reentrant | .Contended | .Invalid => .None
-                }
-            }
-            port_wave_abi.shared_table_release(move sh)
-            move res
-        } else { .None }
-    } else { .None }
-    close_wave_host_ctx(move ctx)
-    move out
+    match w2d_shared_try_take(kind, guest_key) {
+        .Ok(v) => move v
+        .Contended | .Unavailable => .None
+    }
 }
 
 priv fn w2d_is_gdi_a_locked() -> bool needs { RunnerHostServices, RunnerThreadLocal } {
@@ -211,29 +213,13 @@ priv fn w25_shared_get(
     kind: u64,
     guest_key: u64,
 ) -> Option<(u64, u64)> needs { RunnerHostServices, RunnerThreadLocal } {
-    let .Some(ctx) = wave_host_ctx_clone(RunnerThreadLocal.get_wave_ctx()) else { return .None }
-    let dh = shard_table_direct_handle(ctx.shards)
-    let out: Option<(u64, u64)> = if dh != 0u64 {
-        if port_wave_abi.shared_table_clone(dh) is .Some(sh) {
-            let key = wave_shared_handle_key(kind, guest_key)
-            let res: Option<(u64, u64)> = sh.with { tbl =>
-                match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) {
-                    .Claimed { lease, value } => {
-                        let r: Option<(u64, u64)> = if value.entries.get_view(key) is .Some(ev) {
-                            .Some((ev.native_val, ev.flags))
-                        } else { .None }
-                        tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
-                        r
-                    }
-                    .Reentrant | .Contended | .Invalid => .None
-                }
-            }
-            port_wave_abi.shared_table_release(move sh)
-            res
-        } else { .None }
-    } else { .None }
-    close_wave_host_ctx(move ctx)
-    out
+    let key = wave_shared_handle_key(kind, guest_key)
+    match w2d_with_shared<Option<(u64, u64)>>({ mut t =>
+        if t.entries.get_view(key) is .Some(ev) { .Some((ev.native_val, ev.flags)) } else { .None }
+    }) {
+        .Ok(v) => v
+        .Contended | .Unavailable => .None
+    }
 }
 
 priv fn w25_call_u32(
@@ -319,15 +305,57 @@ priv fn w25_has_hook(id_hook: i32, tid: u32) -> bool needs { RunnerHostServices,
     w25_with_t4s<bool>({ mut st => (st.hook_counts.lookup(t4s_hook_key(id_hook, 0u32)) ?? 0u32) > 0u32 || (tid != 0u32 && (st.hook_counts.lookup(t4s_hook_key(id_hook, tid)) ?? 0u32) > 0u32) }) ?? false
 }
 
+priv fn w25_xmsg_requeue_raw(tid: u64, raw: [u8]) -> W2dSharedClaim<u8> needs { RunnerHostServices, RunnerThreadLocal } {
+    if raw.is_empty() { return .Ok(0u8) }
+    let qk = wave_shared_handle_key(W25_SHK_XMSG_QUEUE, tid)
+    w2d_with_shared<u8>({ mut t =>
+        let qb = std.bytes.Bytes.new()
+        qb.push_bytes(raw)
+        if t.entries.remove(qk.clone()) is .Some(qe) { qb.push_bytes(qe.extra.view_of()) }
+        t.entries.insert(qk.clone(), WaveSharedHandleEntry {
+            native_val: 0u64, flags: 0u64, extra: std.bytes.Bytes.into_vec(move qb),
+        })
+        0u8
+    })
+}
+
+priv fn w25_xmsg_requeue_retry(tid: u64, raw: [u8]) needs { RunnerHostServices, RunnerThreadLocal } {
+    if w25_xmsg_requeue_raw(tid, raw) is .Contended {
+        let _ = w25_xmsg_requeue_raw(tid, raw)
+    }
+}
+
 priv fn w25_drain_xthread_send_peek(h: RunnerHandle) needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     let cur_tid = win32_user_gdi_advapi.current_tid()
     if cur_tid == 0u64 { return }
     let .Some((_, _, raw)) = w2d_shared_take(W25_SHK_XMSG_QUEUE, cur_tid) else { return }
-    let .Some(pg) = acquire_burst_page(h) else { return }
+    let .Some(pg) = acquire_burst_page(h) else {
+        w25_xmsg_requeue_retry(cur_tid, raw.view_of())
+        return
+    }
     defer release_burst_page(h, pg)
-    for i in 0u64..(raw.len() / 8u64) {
+    let deferred = std.bytes.Bytes.new()
+    let count = raw.len() / 8u64
+    for i in 0u64..count {
         let req_id = std.bytes.load_u64_le(raw.view_of(), i * 8u64)
-        let .Some((_, sender_tid, pl)) = w2d_shared_take(W25_SHK_XMSG_SLOT, req_id) else { continue }
+        let slot_res = match w2d_shared_try_take(W25_SHK_XMSG_SLOT, req_id) {
+            .Contended => w2d_shared_try_take(W25_SHK_XMSG_SLOT, req_id)
+            other => move other
+        }
+        let (sender_tid, pl): (u64, Vec<u8>) = match move slot_res {
+            .Ok(.Some(entry)) => (entry.1, move entry.2)
+            // Producers insert `XMSG_SLOT` before `XMSG_QUEUE`, so an absent
+            // entry under a claimed table was expired, cancelled, or consumed.
+            .Ok(.None) => continue
+            .Contended => {
+                deferred.push_u64_le(req_id)
+                continue
+            }
+            .Unavailable => {
+                for j in i..count { deferred.push_u64_le(std.bytes.load_u64_le(raw.view_of(), j * 8u64)) }
+                break
+            }
+        }
         if pl.len() < 40u64 { continue }
         let target_hwnd = std.bytes.load_u64_le(pl.view_of(), 0u64)
         port_guest_mem.GuestMemSys.wr_u64(pg.0, cur_tid)
@@ -336,7 +364,12 @@ priv fn w25_drain_xthread_send_peek(h: RunnerHandle) needs { RunnerHostServices,
         let prev_sr = w26_on_xthread_send_enter(sender_tid, target_hwnd)
         let rv = w25_call_u32(28u64, pg.0, 0u64, 0u64, 0u64, 0u64) ?? 0u64
         w26_on_xthread_send_exit(sender_tid, prev_sr)
-        w2d_shared_set(W25_SHK_XMSG_REPLY, req_id, rv, 1u64)
+        if w2d_shared_try_set(W25_SHK_XMSG_REPLY, req_id, rv, 1u64) is .Contended {
+            let _ = w2d_shared_try_set(W25_SHK_XMSG_REPLY, req_id, rv, 1u64)
+        }
+    }
+    if !deferred.is_empty() {
+        w25_xmsg_requeue_retry(cur_tid, deferred.view_of())
     }
 }
 

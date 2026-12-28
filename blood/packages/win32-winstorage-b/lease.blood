@@ -658,26 +658,102 @@ priv fn flt_save_body_unlocked(
     S_OK
 }
 
-/// Dispatch re-entrancy-prone `win32_winstorage_b` COM slots without holding
-/// the `WinstorageBState` slot lease across guest callbacks.
+priv fn scn_autoplay_drive_unlocked(
+    hwnd: u64,
+    wparam: u64,
+    lparam: u64,
+) -> WinstorageBUnlockedResult needs { port_guest_mem.GuestMemSys, WinstorageBHost, WinstorageBStateLease } {
+    let cur_tid = WinstorageBHost.get_current_thread_id()
+    let .Some(st) = WinstorageBStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        WinstorageBStateLease.put(move st)
+        return .Fallback
+    }
+    let owned = match st.scn_workers.get_view(hwnd) {
+        .Some(w) => w.tid != 0u32 && w.tid == cur_tid
+        .None => false
+    }
+    WinstorageBStateLease.put(move st)
+    if !owned {
+        return .Handled(WinstorageBHost.def_window_proc_w(hwnd, WM_SCN_AUTOPLAY_DRIVE, wparam, lparam))
+    }
+    let drive = (wparam & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    if drive < 0i32 || drive >= 26i32 { return .Handled(0u64) }
+
+    let fg = WinstorageBHost.get_foreground_window()
+    if fg != 0u64 && fg != hwnd && WinstorageBHost.is_window(fg) {
+        let cancel_msg = WinstorageBHost.register_window_message_w("QueryCancelAutoPlay")
+        if cancel_msg != 0u32 {
+            if WinstorageBHost.send_message_timeout_w(
+                fg, cancel_msg, drive.cast_unsigned().to_u64(), 0u64, SMTO_ABORTIFHUNG, 1000u32,
+            ) is .Some(reply) {
+                if reply != 0u64 { return .Handled(0u64) }
+            }
+        }
+    }
+
+    let .Ok(clsid_units) = WinstorageBHost.reg_get_value_sz_w(
+        HKLM, AUTOPLAY_SHELLUI_KEY, .None, 128u32,
+    ) else {
+        return .Handled(0u64)
+    }
+    let trimmed: Vec<u16> = []
+    for i in 0u64..clsid_units.len() {
+        if i >= 63u64 || clsid_units[i] == 0u16 { break }
+        trimmed.push(clsid_units[i])
+    }
+    let .Some(st_alloc) = WinstorageBStateLease.take() else { return .StateUnavailable }
+    let alloc_res: Result<u64, i32> = if st_alloc.destroyed {
+        .Err(E_FAIL)
+    } else {
+        alloc_priv_wide_units(mut st_alloc, trimmed.view_of())
+    }
+    WinstorageBStateLease.put(move st_alloc)
+    let .Ok(w_va) = alloc_res else { return .Handled(0u64) }
+    let host_res = WinstorageBHost.clsid_from_string(w_va)
+    wb_priv_free_unlocked(w_va)
+    let clsid_opt: Option<Guid> = match host_res {
+        .Some(.Ok(g)) => .Some(g)
+        .Some(.Err(_)) => .None
+        .None => parse_guid_braced_units(trimmed.view_of())
+    }
+    let .Some(clsid) = clsid_opt else { return .Handled(0u64) }
+    let .Ok(ui) = WinstorageBHost.co_create_instance(clsid, 0u64, CLSCTX_INPROC_SERVER, IID_IAUTOPLAY_UI) else {
+        return .Handled(0u64)
+    }
+    if ui != 0u64 {
+        wb_com_release_unlocked(ui)
+    }
+    .Handled(0u64)
+}
+
+/// Dispatch re-entrancy-prone `win32_winstorage_b` COM and `SCN_WNDPROC_VA`
+/// slots without holding the `WinstorageBState` slot lease across guest callbacks.
 pub fn try_dispatch_unlocked(
     va: u64,
     a: Win64Args,
 ) -> WinstorageBUnlockedResult needs { port_guest_mem.GuestMemSys, WinstorageBHost, WinstorageBStateLease } {
-    if va == SCN_WNDPROC_VA && a.u32(1u64) == 0x0010u32 {
-        let hwnd = a.rcx
-        let cur_tid = WinstorageBHost.get_current_thread_id()
-        let .Some(st) = WinstorageBStateLease.take() else { return .StateUnavailable }
-        let owned = match st.scn_workers.get_view(hwnd) {
-            .Some(w) => w.tid != 0u32 && w.tid == cur_tid
-            .None => false
+    if va == SCN_WNDPROC_VA {
+        let msg = a.u32(1u64)
+        if msg == 0x0010u32 {
+            let hwnd = a.rcx
+            let cur_tid = WinstorageBHost.get_current_thread_id()
+            let .Some(st) = WinstorageBStateLease.take() else { return .StateUnavailable }
+            let owned = match st.scn_workers.get_view(hwnd) {
+                .Some(w) => w.tid != 0u32 && w.tid == cur_tid
+                .None => false
+            }
+            WinstorageBStateLease.put(move st)
+            if owned {
+                let _ = WinstorageBHost.destroy_window(hwnd)
+                return .Handled(0u64)
+            }
+            return .Handled(WinstorageBHost.def_window_proc_w(hwnd, 0x0010u32, a.r8, a.r9))
         }
-        WinstorageBStateLease.put(move st)
-        if owned {
-            let _ = WinstorageBHost.destroy_window(hwnd)
-            return .Handled(0u64)
+        if msg == WM_SCN_AUTOPLAY_DRIVE {
+            return scn_autoplay_drive_unlocked(a.rcx, a.r8, a.r9)
         }
-        return .Handled(WinstorageBHost.def_window_proc_w(hwnd, 0x0010u32, a.r8, a.r9))
+        return .Fallback
     }
     if !is_com_vtable_va(va) { return .Fallback }
     let slot = (va - COM_VTABLE_BASE) / DISPATCH_STRIDE
@@ -687,5 +763,63 @@ pub fn try_dispatch_unlocked(
         x if x == SLOT_FLT_SAVE => flt_save_unlocked(a.rcx, a.rdx, a.i32(2u64))
         x if x == SLOT_VS_END_BATCH_CHANGE => vs_end_batch_change_unlocked(a.rcx)
         _ => .Fallback
+    }
+}
+
+test "winstorage_b_lease_scn_autoplay_unlocked" {
+    provide { port_guest_mem.GuestMemSys } {
+        let cfg_st = WinstorageBState.new()
+        defer cfg_st.destroy()
+        let cfg = t_make_cfg(mut cfg_st)
+        let st = WinstorageBState.new()
+        let slot = std.sync.Shared.new(std.sync.Mutex.new<Vec<WinstorageBState>>([]))
+        let ap_args = Win64Args.from_regs(0x2000u64, WM_SCN_AUTOPLAY_DRIVE.to_u64(), 2u64, 0u64, 0u64)
+        provide { MockHost(cfg), TestWsbLease(slot.share()) } {
+            // Empty slot -> StateUnavailable.
+            assert try_dispatch_unlocked(SCN_WNDPROC_VA, ap_args) is .StateUnavailable
+
+            // Spawn SCN worker (hwnd=0x2000, tid=5678) and install state in lease.
+            t_wr(cfg, 0x90u64, 0u64)
+            t_wr(cfg, 0x98u64, 0x2000u64)
+            t_wr(cfg, 0xA0u64, 5678u64)
+            assert scn_initialize_desktop(mut st) == TRUE_VAL
+            WinstorageBStateLease.put(move st)
+
+            // Wrong thread -> DefWindowProcW (0xCAFE), lease returned.
+            t_wr(cfg, 0x88u64, 1111u64)
+            assert try_dispatch_unlocked(SCN_WNDPROC_VA, ap_args) is .Handled(0xCAFEu64)
+            assert t_rd(cfg, 0x110u64) == 1u64
+
+            // Owning thread, out-of-range drive -> Handled(0) with no autoplay UI.
+            t_wr(cfg, 0x88u64, 5678u64)
+            t_wr(cfg, 0x118u64, 0x4000u64)
+            t_wr(cfg, 0x120u64, 0u64)
+            let bad_drive = Win64Args.from_regs(0x2000u64, WM_SCN_AUTOPLAY_DRIVE.to_u64(), 26u64, 0u64, 0u64)
+            assert try_dispatch_unlocked(SCN_WNDPROC_VA, bad_drive) is .Handled(0u64)
+            assert t_rd(cfg, 0x128u64) == 0u64
+
+            // Foreground cancel -> Handled(0), no CoCreateInstance.
+            t_wr(cfg, 0x120u64, 1u64)
+            assert try_dispatch_unlocked(SCN_WNDPROC_VA, ap_args) is .Handled(0u64)
+            assert t_rd(cfg, 0x128u64) == 0u64
+
+            // Allowed -> SendMessageTimeoutW, RegGetValueW, CLSID, CoCreateInstance, Release.
+            t_wr(cfg, 0x120u64, 0u64)
+            assert try_dispatch_unlocked(SCN_WNDPROC_VA, ap_args) is .Handled(0u64)
+            assert t_rd(cfg, 0x128u64) == 1u64 && t_rd(cfg, 0x130u64) == 1u64
+
+            // Lease was returned cleanly; destroyed state falls back.
+            let .Some(back) = WinstorageBStateLease.take() else {
+                assert false
+                return
+            }
+            back.destroy()
+            WinstorageBStateLease.put(move back)
+            assert try_dispatch_unlocked(SCN_WNDPROC_VA, ap_args) is .Fallback
+        }
+        if slot.with({ m => m.with({ mut v => (try v.pop()).ok() }) }) is .Some(rem) {
+            rem.destroy()
+        }
+        std.sync.Shared.release_mutex(move slot)
     }
 }
