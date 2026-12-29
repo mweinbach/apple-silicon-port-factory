@@ -1,0 +1,2002 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Differential replay comparison primitives, PFCDSP v1 binary snapshot codec,
+/// binding-plan resolver, and structural validator for `d3d12-replay --dispatch`
+/// and `--measure-dispatch`.
+///
+/// Mirrors the clean-room PFCDSP v1 (`"PFCDSP\0\x01"`) wire contract,
+/// little-endian with no native struct padding or machine pointers, using
+/// unaligned-safe `port_bytes.Reader`, bounded no-follow I/O, and the
+/// repository's two-lane XXH64 `shader_types.hash128` checksum.
+namespace d3d12_replay
+
+/// Eight-byte wire magic identifying a PFCDSP v1 snapshot (`"PFCDSP\0\x01"`).
+pub const DISPATCH_MAGIC: [u8; 8] = [
+    0x50u8, 0x46u8, 0x43u8, 0x44u8, 0x53u8, 0x50u8, 0x00u8, 0x01u8,
+]
+
+/// Combined staging budget across all snapshot resources (2 GiB).
+pub const DISPATCH_MAX_STAGING: u64 = 2u64 << 30
+/// Maximum single resource image size (256 MiB).
+pub const DISPATCH_MAX_IMAGE: u64 = 256u64 << 20
+/// Maximum accepted PFCDSP v1 file size (`DISPATCH_MAX_STAGING + 128 MiB`).
+pub const DISPATCH_MAX_FILE: u64 = DISPATCH_MAX_STAGING + (128u64 << 20)
+/// Maximum slots/constants/resources count per snapshot.
+pub const DISPATCH_MAX_SLOTS: u64 = 65536u64
+/// Maximum relocation bindings per snapshot.
+pub const DISPATCH_MAX_BINDINGS: u64 = 2u64 * DISPATCH_MAX_SLOTS
+/// Maximum descriptor heap extent supported in a snapshot.
+pub const DISPATCH_MAX_HEAP_ENTRIES: u32 = 1u32 << 20
+/// Maximum sampler heap entries per D3D12 Tier 1-3 contract.
+pub const DISPATCH_MAX_SAMPLER_ENTRIES: u32 = 2048u32
+/// Maximum candidate `.metallib` file size accepted by `--metallib` (256 MiB).
+pub const DISPATCH_MAX_METALLIB_BYTES: u64 = 256u64 << 20
+/// Size of one runtime `IRDescriptorTableEntry` (24 bytes).
+pub const DISPATCH_ENTRY_SIZE: u64 = dxbc_core.DESCRIPTOR_TABLE_ENTRY_SIZE
+/// Minimum and maximum execution counts accepted by `--repeat`.
+pub const DISPATCH_REPEAT_MIN: u64 = 2u64
+pub const DISPATCH_REPEAT_MAX: u64 = 32u64
+
+/// Eight-byte wire magic identifying an `AW2DTRC\0` call trace.
+priv const AW2DTRC_MAGIC: [u8; 8] = [
+    0x41u8, 0x57u8, 0x32u8, 0x44u8, 0x54u8, 0x52u8, 0x43u8, 0x00u8,
+]
+
+/// Typed error returned by dispatch snapshot loading, validation, comparison, and execution.
+@derive(Eq, Show)
+pub enum DispatchError {
+    Io { path: str, message: str }
+    Invalid { message: str }
+    Unsupported { message: str }
+    Metal { message: str }
+}
+
+/// Format `e` as a concise human-readable diagnostic string.
+pub fn DispatchError.message(e: DispatchError) -> str {
+    match e {
+        .Io { path, message } => "reading $path: $message"
+        .Invalid { message } => message.clone()
+        .Unsupported { message } => message.clone()
+        .Metal { message } => message.clone()
+    }
+}
+
+/// Return `true` when `bytes` begins with the 8-byte PFCDSP v1 magic.
+pub fn is_pfcdsp_bytes(bytes: [u8]) -> bool {
+    bytes.len() >= 8u64 && std.bytes.eq(bytes[0u64..8u64], DISPATCH_MAGIC)
+}
+
+/// Return `true` when `bytes` begins with the 8-byte `AW2DTRC\0` trace magic.
+pub fn is_aw2dtrc_bytes(bytes: [u8]) -> bool {
+    bytes.len() >= 8u64 && std.bytes.eq(bytes[0u64..8u64], AW2DTRC_MAGIC)
+}
+
+priv fn fmt_hex_byte(v: u8) -> str {
+    let out: str = "0x"
+    std.text.push_hex_u64(mut out, v.to_u64(), 2u64)
+    out
+}
+
+// ---- Comparison & drift primitives -------------------------------------------------------------
+
+/// First differing byte between an expected (or initial) buffer and an actual buffer.
+@derive(Copy, Eq, Show)
+pub struct Difference {
+    pub offset: u64
+    pub expected: u8
+    pub actual: u8
+}
+
+/// Small, bounded summary of a non-empty set of byte offsets in one resource.
+/// The half-open interval `[start, end)` may contain gaps; `runs` counts maximal
+/// contiguous ranges (including isolated bytes as one run).
+@derive(Copy, Eq, Show)
+pub struct ByteExtent {
+    pub start: u64
+    pub end: u64
+    pub runs: u64
+}
+
+/// Extend `extent` with `offset` (must be called in strictly increasing order).
+pub fn byte_extent_include(mut extent: Option<ByteExtent>, offset: u64) {
+    match extent {
+        .None => extent = .Some(ByteExtent { start: offset, end: offset + 1u64, runs: 1u64 })
+        .Some(span) => {
+            let extra = if offset != span.end { 1u64 } else { 0u64 }
+            extent = .Some(ByteExtent { start: span.start, end: offset + 1u64, runs: span.runs + extra })
+        }
+    }
+}
+
+/// Exact byte differences between a first execution and a subsequent execution.
+@derive(Copy, Eq, Show)
+pub struct ReadbackDrift {
+    pub count: u64
+    pub extent: ByteExtent
+    pub first: Difference
+}
+
+/// Compare two packed readback images without retaining an auxiliary copy.
+/// `expected` in `first` is the byte from `first_bytes`.
+pub fn readback_drift(first_bytes: [u8], current_bytes: [u8]) -> Option<ReadbackDrift> fails { DispatchError } {
+    if first_bytes.len() != current_bytes.len() {
+        fail .Invalid { message: "readback lengths differ between executions" }
+    }
+    if std.bytes.eq(first_bytes, current_bytes) {
+        return .None
+    }
+    let extent: Option<ByteExtent> = .None
+    let count: u64 = 0u64
+    for i in 0u64..first_bytes.len() {
+        if first_bytes[i] != current_bytes[i] {
+            byte_extent_include(mut extent, i)
+            count += 1u64
+        }
+    }
+    match extent {
+        .None => .None
+        .Some(ext) => {
+            let off = ext.start
+            .Some(ReadbackDrift {
+                count
+                extent: ext
+                first: Difference { offset: off, expected: first_bytes[off], actual: current_bytes[off] }
+            })
+        }
+    }
+}
+
+/// The five disjoint equality patterns across `(input, expected, actual)`.
+@derive(Copy, Eq, Show)
+pub struct ByteOutcomes {
+    pub all_equal: u64
+    pub reproduced_change: u64
+    pub changed_only_in_replay: u64
+    pub retained_input: u64
+    pub all_distinct: u64
+}
+
+/// Per-resource byte-exact comparison summary.
+@derive(Eq, Show)
+pub struct ResourceComparison {
+    pub bytes: u64
+    pub changed_in_capture: u64
+    pub capture_extent: Option<ByteExtent>
+    pub mismatches: u64
+    pub mismatch_extent: Option<ByteExtent>
+    pub mismatches_at_unchanged_bytes: u64
+    pub mismatches_retaining_input: u64
+    pub first: Option<Difference>
+    pub actual_hash: shader_types.Hash128
+}
+
+/// Partition `r.bytes` into the five disjoint `(input, expected, actual)` buckets.
+pub fn ResourceComparison.byte_outcomes(r: ResourceComparison) -> ByteOutcomes {
+    let replay_only = r.mismatches_at_unchanged_bytes
+    let missed = r.mismatches - replay_only
+    ByteOutcomes {
+        all_equal: r.bytes - r.changed_in_capture - replay_only
+        reproduced_change: r.changed_in_capture - missed
+        changed_only_in_replay: replay_only
+        retained_input: r.mismatches_retaining_input
+        all_distinct: missed - r.mismatches_retaining_input
+    }
+}
+
+/// Byte-exact comparison of one resource across `input` (preimage), `expected`
+/// (postimage), and `actual` (readback). All three slices must share a length.
+pub fn compare_bytes(input: [u8], expected: [u8], actual: [u8]) -> ResourceComparison {
+    let n = actual.len()
+    let result = ResourceComparison {
+        bytes: n
+        changed_in_capture: 0u64
+        capture_extent: .None
+        mismatches: 0u64
+        mismatch_extent: .None
+        mismatches_at_unchanged_bytes: 0u64
+        mismatches_retaining_input: 0u64
+        first: .None
+        actual_hash: shader_types.hash128(actual)
+    }
+    if std.bytes.eq(input, expected) && std.bytes.eq(actual, expected) {
+        return result
+    }
+    for i in 0u64..n {
+        let before = input[i]
+        let exp = expected[i]
+        let act = actual[i]
+        if before != exp {
+            result.changed_in_capture += 1u64
+            byte_extent_include(mut result.capture_extent, i)
+        }
+        if exp != act {
+            result.mismatches += 1u64
+            if before == exp {
+                result.mismatches_at_unchanged_bytes += 1u64
+            }
+            if before == act {
+                result.mismatches_retaining_input += 1u64
+            }
+            byte_extent_include(mut result.mismatch_extent, i)
+            if result.first.is_none() {
+                result.first = .Some(Difference { offset: i, expected: exp, actual: act })
+            }
+        }
+    }
+    result
+}
+
+/// Aggregate comparison across all snapshot resources (indexed by resource ID).
+@derive(Eq, Show)
+pub struct Comparison {
+    pub resources: Vec<ResourceComparison>
+}
+
+/// Return `true` when at least one resource exists and every resource has zero mismatches.
+pub fn Comparison.passed(c: Comparison) -> bool {
+    if c.resources.is_empty() {
+        return false
+    }
+    for i in 0u64..c.resources.len() {
+        if c.resources[i].mismatches != 0u64 {
+            return false
+        }
+    }
+    true
+}
+
+/// Format `c` using the canonical legacy `d3d12-replay --dispatch` text layout.
+pub fn Comparison.format(c: Comparison) -> str {
+    let out: str = ""
+    let total_bytes: u64 = 0u64
+    let total_mismatches: u64 = 0u64
+    let any_changed = false
+    for i in 0u64..c.resources.len() {
+        let r = c.resources[i]
+        total_bytes += r.bytes
+        total_mismatches += r.mismatches
+        if r.changed_in_capture > 0u64 {
+            any_changed = true
+        }
+        out.push("resource $i bytes=${r.bytes} changed_in_capture=${r.changed_in_capture} mismatches=${r.mismatches} hash=${r.actual_hash.to_hex()}")
+        if r.first is .Some(d) {
+            out.push(" first_byte=${d.offset} expected=${fmt_hex_byte(d.expected)} actual=${fmt_hex_byte(d.actual)}")
+        }
+        out.push("\n")
+    }
+    if !any_changed {
+        out.push("WARNING: no bytes changed in the capture. A no-op could also match.\n")
+    }
+    out.push("retained_resources=${c.resources.len()} retained_bytes=$total_bytes total_mismatches=$total_mismatches\n")
+    if c.passed() {
+        out.push("MATCH\n")
+    } else {
+        out.push("MISMATCH\n")
+    }
+    out
+}
+
+/// Validate `snapshot` and compare every resource's packed postimage against `actual`.
+pub fn compare_snapshot(snapshot: DispatchSnapshot, actual: [Vec<u8>]) -> Comparison fails { DispatchError } {
+    snapshot.validate()?
+    if actual.len() != snapshot.resources.len() {
+        fail .Invalid { message: "wrong number of readback images" }
+    }
+    let out: Vec<ResourceComparison> = Vec.with_capacity(actual.len())
+    for i in 0u64..actual.len() {
+        let r = snapshot.resources[i]
+        let bytes = actual[i]
+        if r.after.len() != bytes.len() {
+            fail .Invalid { message: "wrong readback size for resource $i" }
+        }
+        out.push(compare_bytes(r.before.view_of(), r.after.view_of(), bytes.view_of()))
+    }
+    Comparison { resources: move out }
+}
+
+// ---- PFCDSP v1 snapshot data model -------------------------------------------------------------
+
+/// Recorded Metal 4 compute library, entry point, threadgroup, and specialization inputs.
+@derive(Eq, Show)
+pub struct DispatchKernel {
+    pub metallib: Vec<u8>
+    pub entry: str
+    pub threads: [u32; 3]
+    pub needs_constants: bool = false
+    pub constants: Vec<shader_types.FunctionConstant> = []
+    pub tbuf_read_mask: u64 = 0u64
+    pub tbuf_write_mask: u64 = 0u64
+}
+
+/// Construct a compatible `DispatchKernel` with no function constants or masks.
+pub fn DispatchKernel.simple(move metallib: Vec<u8>, entry: str, threads: [u32; 3]) -> DispatchKernel {
+    DispatchKernel { metallib: move metallib, entry: entry.clone(), threads }
+}
+
+priv fn is_supported_fc_type(ty: u32) -> bool {
+    (ty >= 3u32 && ty <= 56u32) || (ty >= 81u32 && ty <= 88u32) || (ty >= 121u32 && ty <= 124u32)
+}
+
+priv fn str_has_nul(s: str) -> bool {
+    let raw: [u8] = s
+    for i in 0u64..raw.len() {
+        if raw[i] == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Validate `k`'s `MTLB` magic, entry name, threadgroup bounds, and function constants.
+pub fn DispatchKernel.validate(k: DispatchKernel) fails { DispatchError } {
+    if k.metallib.len() < 4u64 || !std.bytes.eq(k.metallib.view_of()[0u64..4u64], b"MTLB") || k.entry.is_empty() || str_has_nul(k.entry) {
+        fail .Invalid { message: "missing or invalid Metal library/entry" }
+    }
+    let tx = k.threads[0]
+    let ty = k.threads[1]
+    let tz = k.threads[2]
+    if tx == 0u32 || ty == 0u32 || tz == 0u32 || tz > 64u32 || tx.to_u64() * ty.to_u64() * tz.to_u64() > 1024u64 {
+        fail .Invalid { message: "invalid threadgroup [$tx, $ty, $tz]" }
+    }
+    if k.constants.len() > DISPATCH_MAX_SLOTS {
+        fail .Invalid { message: "too many function constants" }
+    }
+    let names: Set<str> = Set.new()
+    for i in 0u64..k.constants.len() {
+        let c = k.constants[i]
+        let is_mask = c.name == d3d12_pipeline.TBUF_READ_MASK_FC_NAME
+            || c.name == d3d12_pipeline.TBUF_WRITE_MASK_FC_NAME
+            || c.name == native_dxil.PF_SPEC_NON_NULL_FC_NAME
+            || c.name == native_dxil.PF_SPEC_NULL_FC_NAME
+        let is_flags = c.name == native_dxil.PF_SPEC_FLAGS_FC_NAME
+        if !is_supported_fc_type(c.ty)
+            || (is_mask && c.ty != 85u32)
+            || (is_flags && c.ty != native_dxil.PF_SPEC_FLAGS_MTL_TYPE)
+            || c.name.is_empty()
+            || str_has_nul(c.name)
+            || !names.insert(c.name.clone())
+        {
+            fail .Invalid { message: "unsupported or duplicate function constant '${c.name}' (type ${c.ty})" }
+        }
+    }
+}
+
+/// Provenance of the captured bound compute PSO.
+@derive(Eq, Show)
+pub struct DispatchIdentity {
+    pub recipe: shader_types.Hash128
+    pub shader: shader_types.Hash128
+    pub device_key: shader_types.Hash128
+    pub device: str
+    pub pin_tg: bool = true
+    pub immutable: bool = false
+    pub scheduling: metal_core.m41.ComputeSchedulingOpts = metal_core.m41.ComputeSchedulingOpts {}
+    pub specialization_generation: u64 = 0u64
+    pub dispatch_index: u64 = 0u64
+}
+
+/// Placement interval inside a capture-local heap (half-open `[start, end)`).
+@derive(Copy, Eq, Ord, Show)
+pub struct DispatchPlacement {
+    pub heap: u32
+    pub start: u64
+    pub end: u64
+}
+
+/// Whole logical resource allocation with tightly packed preimage and postimage.
+@derive(Eq, Show)
+pub struct DispatchResourceImage {
+    pub desc: d3d12_types.ResourceDesc
+    pub placement: Option<DispatchPlacement> = .None
+    pub before: Vec<u8>
+    pub after: Vec<u8>
+}
+
+/// Recorded Metal texture-view parameters.
+@derive(Copy, Eq, Show)
+pub struct DispatchViewKey {
+    pub format: u64
+    pub ty: u64
+    pub mip_start: u32
+    pub mip_count: u32
+    pub slice_start: u32
+    pub slice_count: u32
+    pub swizzle: u32
+    pub min_lod_bits: u32
+}
+
+/// Recorded Metal texture-buffer view parameters.
+@derive(Copy, Eq, Show)
+pub struct DispatchBufferViewKey {
+    pub format: u64
+    pub offset: u64
+    pub elements: u64
+    pub writable: bool
+    pub swizzle: u32
+}
+
+/// Optional texture-buffer view attached to a `Buffer` descriptor (may alias a counter allocation).
+@derive(Copy, Eq, Show)
+pub struct DispatchBufferTexture {
+    pub resource: u32
+    pub view_key: DispatchBufferViewKey
+}
+
+/// Original D3D12 SRV/UAV creation input (ten little-endian words of the union).
+@derive(Copy, Eq, Show)
+pub enum DispatchViewDesc {
+    Default
+    Explicit([u32; 10])
+}
+
+/// Symbolic representation of a single 24-byte `IRDescriptorTableEntry` (tags 0..=13).
+@derive(Copy, Eq, Show)
+pub enum DispatchDescriptor {
+    ZeroFixedSrv { untouched: bool }
+    NullOtherSrv([u32; 10])
+    OmittedTextures(u32)
+    UnwrittenTexture
+    NullTextureSrv([u32; 10])
+    NullFixedTextureSrv([u32; 10])
+    NullTextureUav([u32; 10])
+    UnwrittenRaw
+    NullBufferSrv([u32; 10])
+    Buffer {
+        resource: u32
+        offset: u64
+        metadata: u64
+        texture: Option<DispatchBufferTexture>
+        origin: Option<DispatchViewDesc>
+    }
+    Texture {
+        resource: u32
+        view_key: DispatchViewKey
+        metadata: u64
+        origin: Option<DispatchViewDesc>
+    }
+    Sampler([u32; 13])
+}
+
+/// Return the texture-subset span when `d` is a partial texture-array entry.
+pub fn DispatchDescriptor.texture_subset_span(d: DispatchDescriptor) -> Option<u32> {
+    match d {
+        .OmittedTextures(n) => .Some(n)
+        .UnwrittenTexture | .NullTextureSrv(_) => .Some(1u32)
+        _ => .None
+    }
+}
+
+/// Relocation record in `dispatch_binding_plan` order (tags 0..=2).
+@derive(Copy, Eq, Show)
+pub enum DispatchBinding {
+    Embedded
+    Root { resource: u32, offset: u64 }
+    Table { index: u32, descriptor: DispatchDescriptor }
+}
+
+/// Root-signature location supplying one declared PSV slot.
+@derive(Copy, Eq, Hash, Show)
+pub enum DispatchSource {
+    Constants(u64)
+    Root(u64)
+    Table { parameter: u64, offset: u32 }
+    StaticSampler(u64)
+}
+
+priv fn DispatchSource.advance(src: DispatchSource, n: u32) -> DispatchSource fails { DispatchError } {
+    match src {
+        .Table { parameter, offset } => {
+            if offset.to_u64() + n.to_u64() > std.u32.MAX.to_u64() {
+                fail .Invalid { message: "table offset overflow" }
+            }
+            .Table { parameter, offset: offset + n }
+        }
+        .StaticSampler(i) => .StaticSampler(i + n.to_u64())
+        other => {
+            if n == 0u32 { other } else { fail .Invalid { message: "noncontiguous root mapping for PSV array" } }
+        }
+    }
+}
+
+/// One resolved logical shader slot in PSV0 declaration order.
+@derive(Copy, Eq, Show)
+pub struct DispatchSlot {
+    pub class: dxbc_core.DescriptorRangeType
+    pub space: u32
+    pub register: u32
+    pub first_register: u32
+    pub count: u32
+    pub psv_type: u32
+    pub psv_kind: u32
+    pub source: DispatchSource
+}
+
+priv fn DispatchSlot.is_texture_array(s: DispatchSlot) -> bool {
+    s.count > 1u32 && s.class == .Srv && s.psv_type == 3u32 && s.psv_kind == 2u32 && (s.source is .Table { .. })
+}
+
+/// Complete, self-contained PFCDSP v1 direct compute dispatch snapshot.
+@derive(Eq, Show)
+pub struct DispatchSnapshot {
+    pub identity: DispatchIdentity
+    pub dxil: Vec<u8>
+    pub root_signature: Vec<u8>
+    pub kernel: DispatchKernel
+    pub groups: [u32; 3]
+    pub root: Vec<u8>
+    pub bindings: Vec<DispatchBinding>
+    pub resources: Vec<DispatchResourceImage>
+}
+
+// ---- Packed subresource footprint math ---------------------------------------------------------
+
+/// One mip level's tightly packed layout within a single plane slice.
+@derive(Copy, Eq, Show)
+pub struct DispatchMipLayout {
+    pub offset: u64
+    pub rows: u32
+    pub row_bytes: u64
+    pub block_bytes: u64
+    pub width: u32
+    pub height: u32
+    pub depth: u32
+    pub format: u32
+}
+
+/// Tightly packed layout of one plane (slices vary outside, mips vary inside).
+@derive(Eq, Show)
+pub struct DispatchPlaneLayout {
+    pub offset: u64
+    pub slice_bytes: u64
+    pub mips: Vec<DispatchMipLayout>
+}
+
+/// Tightly packed and staging footprint summary for one `ResourceDesc`.
+@derive(Eq, Show)
+pub struct DispatchFootprint {
+    pub is_buffer: bool
+    pub packed_size: u64
+    pub staging_size: u64
+    pub block_width: u32
+    pub block_height: u32
+    pub array_size: u32
+    pub mip_levels: u32
+    pub planes: Vec<DispatchPlaneLayout>
+}
+
+priv fn checked_add(a: u64, b: u64, what: str) -> u64 fails { DispatchError } {
+    try { port_bytes.checked_add_u64(a, b)? } catch {
+        _ => fail .Invalid { message: "$what overflow" }
+    }
+}
+
+priv fn checked_mul(a: u64, b: u64, what: str) -> u64 fails { DispatchError } {
+    try { port_bytes.checked_mul_u64(a, b)? } catch {
+        _ => fail .Invalid { message: "$what overflow" }
+    }
+}
+
+priv fn align_up_u64(v: u64, align: u64) -> u64 fails { DispatchError } {
+    if align <= 1u64 {
+        return v
+    }
+    let rem = v % align
+    if rem == 0u64 { v } else { checked_add(v, align - rem, "alignment")? }
+}
+
+/// Compute tightly packed and staging byte sizes (plus per-plane mip layout) for `d`.
+pub fn compute_dispatch_footprint(d: d3d12_types.ResourceDesc) -> DispatchFootprint fails { DispatchError } {
+    if d.is_buffer() {
+        if d.width == 0u64 {
+            fail .Invalid { message: "buffer resource width must be non-zero" }
+        }
+        if d.width > DISPATCH_MAX_IMAGE {
+            fail .Invalid { message: "buffer resource exceeds $DISPATCH_MAX_IMAGE byte limit" }
+        }
+        return DispatchFootprint {
+            is_buffer: true
+            packed_size: d.width
+            staging_size: d.width
+            block_width: 1u32
+            block_height: 1u32
+            array_size: 1u32
+            mip_levels: 1u32
+            planes: []
+        }
+    }
+    let info = d3d12_types.format_info(d.format)
+    if info.bytes == 0u32 || info.block_w == 0u32 || info.block_h == 0u32 {
+        fail .Invalid { message: "unsupported resource DXGI format ${d.format}" }
+    }
+    let mips = d.resolved_mip_levels()
+    let slices = d.array_size()
+    let plane_count = std.num.max(info.planes, 1u32)
+    let planes: Vec<DispatchPlaneLayout> = Vec.with_capacity(plane_count.to_u64())
+    let packed_total: u64 = 0u64
+    let staging_total: u64 = 0u64
+    for plane in 0u32..plane_count {
+        let first_u64 = checked_mul(plane.to_u64(), checked_mul(mips.to_u64(), slices.to_u64(), "subresource count")?, "subresource index")?
+        if first_u64 > std.u32.MAX.to_u64() {
+            fail .Invalid { message: "subresource index overflow" }
+        }
+        let (levels, _) = try { d3d12_types.copyable_footprints(d, first_u64.to_u32(), mips, 0u64)? } catch {
+            e => fail .Invalid { message: "invalid subresource footprints: ${e.message()}" }
+        }
+        let mip_rows: Vec<DispatchMipLayout> = Vec.with_capacity(levels.len())
+        let slice_packed: u64 = 0u64
+        let slice_staging: u64 = 0u64
+        for mip in 0u64..levels.len() {
+            let l = levels[mip]
+            let fp = l.footprint
+            let shifted = if mip >= 64u64 { 0u64 } else { d.width >> mip }
+            let mw = std.num.max(shifted, 1u64)
+            let bw = info.block_w.to_u64()
+            let blocks = (mw + bw - 1u64) / bw
+            let block_bytes = if blocks == 0u64 { 0u64 } else { l.row_size / blocks }
+            mip_rows.push(DispatchMipLayout {
+                offset: slice_packed
+                rows: l.num_rows
+                row_bytes: l.row_size
+                block_bytes
+                width: fp.width
+                height: fp.height
+                depth: fp.depth
+                format: fp.format
+            })
+            let plane_mip = checked_mul(checked_mul(l.row_size, l.num_rows.to_u64(), "mip bytes")?, fp.depth.to_u64(), "mip bytes")?
+            slice_packed = checked_add(slice_packed, plane_mip, "slice bytes")?
+            let pitch = align_up_u64(l.row_size, d3d12_types.PITCH_ALIGN)?
+            let stg_mip = checked_mul(checked_mul(pitch, l.num_rows.to_u64(), "staging bytes")?, fp.depth.to_u64(), "staging bytes")?
+            slice_staging = align_up_u64(checked_add(slice_staging, stg_mip, "staging bytes")?, d3d12_types.PLACEMENT_ALIGN)?
+        }
+        planes.push(DispatchPlaneLayout { offset: packed_total, slice_bytes: slice_packed, mips: move mip_rows })
+        packed_total = checked_add(packed_total, checked_mul(slices.to_u64(), slice_packed, "plane bytes")?, "packed bytes")?
+        staging_total = checked_add(staging_total, checked_mul(slices.to_u64(), slice_staging, "plane staging")?, "staging bytes")?
+    }
+    if packed_total > DISPATCH_MAX_IMAGE {
+        fail .Invalid { message: "texture resource exceeds $DISPATCH_MAX_IMAGE byte limit" }
+    }
+    DispatchFootprint {
+        is_buffer: false
+        packed_size: packed_total
+        staging_size: staging_total
+        block_width: info.block_w
+        block_height: info.block_h
+        array_size: slices
+        mip_levels: mips
+        planes: move planes
+    }
+}
+
+// ---- Wire codec (PFCDSP v1, little-endian, trailing hash128) -----------------------------------
+
+priv fn wire_put_bool(mut out: std.bytes.Bytes, v: bool) {
+    out.push_byte(if v { 1u8 } else { 0u8 })
+}
+
+priv fn wire_put_bytes(mut out: std.bytes.Bytes, b: [u8]) {
+    out.push_u64_le(b.len())
+    out.push_bytes(b)
+}
+
+priv fn wire_put_u32_10(mut out: std.bytes.Bytes, w: [u32; 10]) {
+    for i in 0u64..10u64 {
+        out.push_u32_le(w[i])
+    }
+}
+
+priv fn wire_put_u32_13(mut out: std.bytes.Bytes, w: [u32; 13]) {
+    for i in 0u64..13u64 {
+        out.push_u32_le(w[i])
+    }
+}
+
+priv fn wire_put_view_desc(mut out: std.bytes.Bytes, vd: DispatchViewDesc) {
+    match vd {
+        .Default => out.push_byte(0u8)
+        .Explicit(w) => {
+            out.push_byte(1u8)
+            wire_put_u32_10(mut out, w)
+        }
+    }
+}
+
+priv fn wire_put_view_key(mut out: std.bytes.Bytes, vk: DispatchViewKey) {
+    out.push_u64_le(vk.format)
+    out.push_u64_le(vk.ty)
+    out.push_u32_le(vk.mip_start)
+    out.push_u32_le(vk.mip_count)
+    out.push_u32_le(vk.slice_start)
+    out.push_u32_le(vk.slice_count)
+    out.push_u32_le(vk.swizzle)
+    out.push_u32_le(vk.min_lod_bits)
+}
+
+priv fn wire_put_buf_view_key(mut out: std.bytes.Bytes, bk: DispatchBufferViewKey) {
+    out.push_u64_le(bk.format)
+    out.push_u64_le(bk.offset)
+    out.push_u64_le(bk.elements)
+    wire_put_bool(mut out, bk.writable)
+    out.push_u32_le(bk.swizzle)
+}
+
+priv fn wire_put_descriptor(mut out: std.bytes.Bytes, d: DispatchDescriptor) {
+    match d {
+        .Buffer { resource, offset, metadata, texture, origin } => {
+            out.push_byte(if origin.is_some() { 3u8 } else { 0u8 })
+            out.push_u32_le(resource)
+            out.push_u64_le(offset)
+            out.push_u64_le(metadata)
+            match texture {
+                .None => wire_put_bool(mut out, false)
+                .Some(t) => {
+                    wire_put_bool(mut out, true)
+                    out.push_u32_le(t.resource)
+                    wire_put_buf_view_key(mut out, t.view_key)
+                }
+            }
+            if origin is .Some(vd) {
+                wire_put_view_desc(mut out, vd)
+            }
+        }
+        .Texture { resource, view_key, metadata, origin } => {
+            out.push_byte(if origin.is_some() { 4u8 } else { 1u8 })
+            out.push_u32_le(resource)
+            wire_put_view_key(mut out, view_key)
+            out.push_u64_le(metadata)
+            if origin is .Some(vd) {
+                wire_put_view_desc(mut out, vd)
+            }
+        }
+        .Sampler(w) => {
+            out.push_byte(2u8)
+            wire_put_u32_13(mut out, w)
+        }
+        .NullBufferSrv(w) => {
+            out.push_byte(5u8)
+            wire_put_u32_10(mut out, w)
+        }
+        .UnwrittenRaw => out.push_byte(6u8)
+        .OmittedTextures(n) => {
+            out.push_byte(7u8)
+            out.push_u32_le(n)
+        }
+        .UnwrittenTexture => out.push_byte(8u8)
+        .NullTextureSrv(w) => {
+            out.push_byte(9u8)
+            wire_put_u32_10(mut out, w)
+        }
+        .NullFixedTextureSrv(w) => {
+            out.push_byte(10u8)
+            wire_put_u32_10(mut out, w)
+        }
+        .NullTextureUav(w) => {
+            out.push_byte(11u8)
+            wire_put_u32_10(mut out, w)
+        }
+        .ZeroFixedSrv { untouched } => {
+            out.push_byte(12u8)
+            wire_put_bool(mut out, untouched)
+        }
+        .NullOtherSrv(w) => {
+            out.push_byte(13u8)
+            wire_put_u32_10(mut out, w)
+        }
+    }
+}
+
+priv fn wire_put_binding(mut out: std.bytes.Bytes, b: DispatchBinding) {
+    match b {
+        .Embedded => out.push_byte(0u8)
+        .Root { resource, offset } => {
+            out.push_byte(1u8)
+            out.push_u32_le(resource)
+            out.push_u64_le(offset)
+        }
+        .Table { index, descriptor } => {
+            out.push_byte(2u8)
+            out.push_u32_le(index)
+            wire_put_descriptor(mut out, descriptor)
+        }
+    }
+}
+
+priv fn wire_put_resource_desc(mut out: std.bytes.Bytes, d: d3d12_types.ResourceDesc) {
+    out.push_u32_le(d.dimension)
+    out.push_u64_le(d.alignment)
+    out.push_u64_le(d.width)
+    out.push_u32_le(d.height)
+    out.push_u16_le(d.depth_or_array_size)
+    out.push_u16_le(d.mip_levels)
+    out.push_u32_le(d.format)
+    out.push_u32_le(d.sample_count)
+    out.push_u32_le(d.sample_quality)
+    out.push_u32_le(d.layout)
+    out.push_u32_le(d.flags)
+}
+
+priv fn wire_put_scheduling(mut out: std.bytes.Bytes, s: metal_core.m41.ComputeSchedulingOpts) {
+    match s.forward_progress {
+        .None => wire_put_bool(mut out, false)
+        .Some(fp) => {
+            wire_put_bool(mut out, true)
+            out.push_byte(match fp { .Automatic => 0u8, .Weak => 1u8, .SimdGroupParallel => 2u8 })
+        }
+    }
+    match s.contention_relief {
+        .None => wire_put_bool(mut out, false)
+        .Some(cr) => {
+            wire_put_bool(mut out, true)
+            out.push_byte(match cr { .Automatic => 0u8, .None => 1u8 })
+        }
+    }
+    wire_put_bool(mut out, s.optimize_for_persistent_kernel)
+}
+
+/// Validate and serialize `s` to the canonical PFCDSP v1 wire format.
+pub fn DispatchSnapshot.encode(s: DispatchSnapshot) -> Vec<u8> fails { DispatchError } {
+    s.validate()?
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_bytes(DISPATCH_MAGIC)
+    let id = s.identity
+    id.recipe.append_le(mut out)
+    id.shader.append_le(mut out)
+    id.device_key.append_le(mut out)
+    let dev_bytes: [u8] = id.device
+    wire_put_bytes(mut out, dev_bytes)
+    wire_put_bool(mut out, id.pin_tg)
+    wire_put_bool(mut out, id.immutable)
+    wire_put_scheduling(mut out, id.scheduling)
+    out.push_u64_le(id.specialization_generation)
+    out.push_u64_le(id.dispatch_index)
+    wire_put_bytes(mut out, s.dxil.view_of())
+    wire_put_bytes(mut out, s.root_signature.view_of())
+    wire_put_bytes(mut out, s.kernel.metallib.view_of())
+    let entry_bytes: [u8] = s.kernel.entry
+    wire_put_bytes(mut out, entry_bytes)
+    out.push_u32_le(s.kernel.threads[0])
+    out.push_u32_le(s.kernel.threads[1])
+    out.push_u32_le(s.kernel.threads[2])
+    wire_put_bool(mut out, s.kernel.needs_constants)
+    out.push_u64_le(s.kernel.constants.len())
+    for i in 0u64..s.kernel.constants.len() {
+        let c = s.kernel.constants[i]
+        let cn: [u8] = c.name
+        wire_put_bytes(mut out, cn)
+        out.push_u32_le(c.ty)
+    }
+    out.push_u64_le(s.kernel.tbuf_read_mask)
+    out.push_u64_le(s.kernel.tbuf_write_mask)
+    out.push_u32_le(s.groups[0])
+    out.push_u32_le(s.groups[1])
+    out.push_u32_le(s.groups[2])
+    wire_put_bytes(mut out, s.root.view_of())
+    out.push_u64_le(s.bindings.len())
+    for i in 0u64..s.bindings.len() {
+        wire_put_binding(mut out, s.bindings[i])
+    }
+    out.push_u64_le(s.resources.len())
+    for i in 0u64..s.resources.len() {
+        let r = s.resources[i]
+        wire_put_resource_desc(mut out, r.desc)
+        match r.placement {
+            .None => wire_put_bool(mut out, false)
+            .Some(p) => {
+                wire_put_bool(mut out, true)
+                out.push_u32_le(p.heap)
+                out.push_u64_le(p.start)
+                out.push_u64_le(p.end)
+            }
+        }
+        wire_put_bytes(mut out, r.before.view_of())
+        wire_put_bytes(mut out, r.after.view_of())
+    }
+    if out.len() + 16u64 > DISPATCH_MAX_FILE {
+        fail .Invalid { message: "snapshot exceeds file limit" }
+    }
+    let digest = shader_types.hash128(out.view_of())
+    digest.append_le(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn wire_u8(mut r: port_bytes.Reader) -> u8 fails { DispatchError } {
+    try { r.u8()? } catch { _ => fail .Invalid { message: "truncated dispatch snapshot" } }
+}
+
+priv fn wire_u16(mut r: port_bytes.Reader) -> u16 fails { DispatchError } {
+    try { r.u16_le()? } catch { _ => fail .Invalid { message: "truncated dispatch snapshot" } }
+}
+
+priv fn wire_u32(mut r: port_bytes.Reader) -> u32 fails { DispatchError } {
+    try { r.u32_le()? } catch { _ => fail .Invalid { message: "truncated dispatch snapshot" } }
+}
+
+priv fn wire_u64(mut r: port_bytes.Reader) -> u64 fails { DispatchError } {
+    try { r.u64_le()? } catch { _ => fail .Invalid { message: "truncated dispatch snapshot" } }
+}
+
+priv fn wire_h128(mut r: port_bytes.Reader) -> shader_types.Hash128 fails { DispatchError } {
+    try { shader_types.read_hash128_le(mut r)? } catch { _ => fail .Invalid { message: "truncated dispatch snapshot" } }
+}
+
+priv fn wire_bool(mut r: port_bytes.Reader) -> bool fails { DispatchError } {
+    match wire_u8(mut r)? {
+        0u8 => false
+        1u8 => true
+        _ => fail .Invalid { message: "invalid flag" }
+    }
+}
+
+priv fn wire_bytes(mut r: port_bytes.Reader, limit: u64) -> Vec<u8> fails { DispatchError } {
+    let n = wire_u64(mut r)?
+    if n > limit || n > r.remaining() {
+        fail .Invalid { message: if n > limit { "excessive snapshot byte length" } else { "truncated dispatch snapshot" } }
+    }
+    let slice = try { r.take(n)? } catch { _ => fail .Invalid { message: "truncated dispatch snapshot" } }
+    copy_slice_to_vec(slice)
+}
+
+priv fn wire_str(mut r: port_bytes.Reader, limit: u64) -> str fails { DispatchError } {
+    let v = wire_bytes(mut r, limit)?
+    try { std.text.from_utf8(v)? } catch { _ => fail .Invalid { message: "invalid UTF-8" } }
+}
+
+priv fn wire_u32_10(mut r: port_bytes.Reader) -> [u32; 10] fails { DispatchError } {
+    let out: [u32; 10] = [0u32; 10]
+    for i in 0u64..10u64 {
+        out[i] = wire_u32(mut r)?
+    }
+    out
+}
+
+priv fn wire_u32_13(mut r: port_bytes.Reader) -> [u32; 13] fails { DispatchError } {
+    let out: [u32; 13] = [0u32; 13]
+    for i in 0u64..13u64 {
+        out[i] = wire_u32(mut r)?
+    }
+    out
+}
+
+priv fn wire_view_desc(mut r: port_bytes.Reader) -> DispatchViewDesc fails { DispatchError } {
+    match wire_u8(mut r)? {
+        0u8 => .Default
+        1u8 => .Explicit(wire_u32_10(mut r)?)
+        _ => fail .Invalid { message: "unknown view description tag" }
+    }
+}
+
+priv fn wire_view_key(mut r: port_bytes.Reader) -> DispatchViewKey fails { DispatchError } {
+    let format = wire_u64(mut r)?
+    let ty = wire_u64(mut r)?
+    let mip_start = wire_u32(mut r)?
+    let mip_count = wire_u32(mut r)?
+    let slice_start = wire_u32(mut r)?
+    let slice_count = wire_u32(mut r)?
+    let swizzle = wire_u32(mut r)?
+    let min_lod_bits = wire_u32(mut r)?
+    DispatchViewKey { format, ty, mip_start, mip_count, slice_start, slice_count, swizzle, min_lod_bits }
+}
+
+priv fn wire_buf_view_key(mut r: port_bytes.Reader) -> DispatchBufferViewKey fails { DispatchError } {
+    let format = wire_u64(mut r)?
+    let offset = wire_u64(mut r)?
+    let elements = wire_u64(mut r)?
+    let writable = wire_bool(mut r)?
+    let swizzle = wire_u32(mut r)?
+    DispatchBufferViewKey { format, offset, elements, writable, swizzle }
+}
+
+priv fn wire_descriptor(mut r: port_bytes.Reader) -> DispatchDescriptor fails { DispatchError } {
+    let tag = wire_u8(mut r)?
+    match tag {
+        0u8 | 3u8 => {
+            let resource = wire_u32(mut r)?
+            let offset = wire_u64(mut r)?
+            let metadata = wire_u64(mut r)?
+            let has_tex = wire_bool(mut r)?
+            let texture: Option<DispatchBufferTexture> = if has_tex {
+                let tres = wire_u32(mut r)?
+                let vk = wire_buf_view_key(mut r)?
+                .Some(DispatchBufferTexture { resource: tres, view_key: vk })
+            } else {
+                .None
+            }
+            let origin: Option<DispatchViewDesc> = if tag == 3u8 { .Some(wire_view_desc(mut r)?) } else { .None }
+            .Buffer { resource, offset, metadata, texture, origin }
+        }
+        1u8 | 4u8 => {
+            let resource = wire_u32(mut r)?
+            let view_key = wire_view_key(mut r)?
+            let metadata = wire_u64(mut r)?
+            let origin: Option<DispatchViewDesc> = if tag == 4u8 { .Some(wire_view_desc(mut r)?) } else { .None }
+            .Texture { resource, view_key, metadata, origin }
+        }
+        2u8 => .Sampler(wire_u32_13(mut r)?)
+        5u8 => .NullBufferSrv(wire_u32_10(mut r)?)
+        6u8 => .UnwrittenRaw
+        7u8 => .OmittedTextures(wire_u32(mut r)?)
+        8u8 => .UnwrittenTexture
+        9u8 => .NullTextureSrv(wire_u32_10(mut r)?)
+        10u8 => .NullFixedTextureSrv(wire_u32_10(mut r)?)
+        11u8 => .NullTextureUav(wire_u32_10(mut r)?)
+        12u8 => .ZeroFixedSrv { untouched: wire_bool(mut r)? }
+        13u8 => .NullOtherSrv(wire_u32_10(mut r)?)
+        _ => fail .Invalid { message: "unknown descriptor tag $tag" }
+    }
+}
+
+priv fn wire_binding(mut r: port_bytes.Reader) -> DispatchBinding fails { DispatchError } {
+    match wire_u8(mut r)? {
+        0u8 => .Embedded
+        1u8 => {
+            let resource = wire_u32(mut r)?
+            let offset = wire_u64(mut r)?
+            .Root { resource, offset }
+        }
+        2u8 => {
+            let index = wire_u32(mut r)?
+            let descriptor = wire_descriptor(mut r)?
+            .Table { index, descriptor }
+        }
+        _ => fail .Invalid { message: "unknown binding tag" }
+    }
+}
+
+priv fn wire_resource_desc(mut r: port_bytes.Reader) -> d3d12_types.ResourceDesc fails { DispatchError } {
+    let dimension = wire_u32(mut r)?
+    let alignment = wire_u64(mut r)?
+    let width = wire_u64(mut r)?
+    let height = wire_u32(mut r)?
+    let depth_or_array_size = wire_u16(mut r)?
+    let mip_levels = wire_u16(mut r)?
+    let format = wire_u32(mut r)?
+    let sample_count = wire_u32(mut r)?
+    let sample_quality = wire_u32(mut r)?
+    let layout = wire_u32(mut r)?
+    let flags = wire_u32(mut r)?
+    d3d12_types.ResourceDesc {
+        dimension, alignment, width, height, depth_or_array_size,
+        mip_levels, format, sample_count, sample_quality, layout, flags,
+    }
+}
+
+priv fn wire_scheduling(mut r: port_bytes.Reader) -> metal_core.m41.ComputeSchedulingOpts fails { DispatchError } {
+    let fp: Option<metal_core.m41.ForwardProgressUsage> = if wire_bool(mut r)? {
+        .Some(match wire_u8(mut r)? {
+            0u8 => .Automatic
+            1u8 => .Weak
+            2u8 => .SimdGroupParallel
+            _ => fail .Invalid { message: "invalid forward progress setting" }
+        })
+    } else {
+        .None
+    }
+    let cr: Option<metal_core.m41.ContentionRelief> = if wire_bool(mut r)? {
+        .Some(match wire_u8(mut r)? {
+            0u8 => .Automatic
+            1u8 => .None
+            _ => fail .Invalid { message: "invalid contention relief" }
+        })
+    } else {
+        .None
+    }
+    let persist = wire_bool(mut r)?
+    metal_core.m41.ComputeSchedulingOpts {
+        forward_progress: fp
+        contention_relief: cr
+        optimize_for_persistent_kernel: persist
+    }
+}
+
+/// Decode, verify checksum, and validate a PFCDSP v1 snapshot buffer, returning `(snapshot, checksum)`.
+pub fn DispatchSnapshot.decode_with_checksum(bytes: [u8]) -> (DispatchSnapshot, shader_types.Hash128) fails { DispatchError } {
+    if bytes.len() > DISPATCH_MAX_FILE || !is_pfcdsp_bytes(bytes) || bytes.len() < 24u64 {
+        if is_aw2dtrc_bytes(bytes) {
+            fail .Invalid { message: "expected PFCDSP v1 snapshot, got AW2DTRC trace (use: d3d12-replay <trace> --dispatch <index>)" }
+        }
+        fail .Invalid { message: "invalid, oversized or unsupported dispatch snapshot (expected PFCDSP v1)" }
+    }
+    let body_len = bytes.len() - 16u64
+    let body = bytes[0u64..body_len]
+    let checksum = try { shader_types.Hash128.from_le_slice(bytes[body_len..bytes.len()])? } catch {
+        _ => fail .Invalid { message: "truncated dispatch snapshot checksum" }
+    }
+    if shader_types.hash128(body) != checksum {
+        fail .Invalid { message: "dispatch snapshot checksum mismatch" }
+    }
+    let r = port_bytes.Reader.new(bytes[8u64..body_len])
+    let recipe = wire_h128(mut r)?
+    let shader = wire_h128(mut r)?
+    let device_key = wire_h128(mut r)?
+    let device = wire_str(mut r, 4096u64)?
+    let pin_tg = wire_bool(mut r)?
+    let immutable = wire_bool(mut r)?
+    let scheduling = wire_scheduling(mut r)?
+    let spec_gen = wire_u64(mut r)?
+    let disp_idx = wire_u64(mut r)?
+    let dxil = wire_bytes(mut r, DISPATCH_MAX_METALLIB_BYTES)?
+    let root_signature = wire_bytes(mut r, 1024u64 * 1024u64)?
+    let metallib = wire_bytes(mut r, DISPATCH_MAX_METALLIB_BYTES)?
+    let entry = wire_str(mut r, 4096u64)?
+    let tx = wire_u32(mut r)?
+    let ty = wire_u32(mut r)?
+    let tz = wire_u32(mut r)?
+    let needs_constants = wire_bool(mut r)?
+    let fc_len = wire_u64(mut r)?
+    if fc_len > DISPATCH_MAX_SLOTS {
+        fail .Invalid { message: "excessive snapshot count" }
+    }
+    let constants: Vec<shader_types.FunctionConstant> = Vec.with_capacity(std.num.min(fc_len, 256u64))
+    for _ in 0u64..fc_len {
+        let cname = wire_str(mut r, 4096u64)?
+        let cty = wire_u32(mut r)?
+        constants.push(shader_types.FunctionConstant { name: cname, ty: cty })
+    }
+    let tbuf_read_mask = wire_u64(mut r)?
+    let tbuf_write_mask = wire_u64(mut r)?
+    let gx = wire_u32(mut r)?
+    let gy = wire_u32(mut r)?
+    let gz = wire_u32(mut r)?
+    let root = wire_bytes(mut r, 65536u64)?
+    let b_len = wire_u64(mut r)?
+    if b_len > DISPATCH_MAX_BINDINGS {
+        fail .Invalid { message: "excessive snapshot count" }
+    }
+    let bindings: Vec<DispatchBinding> = Vec.with_capacity(std.num.min(b_len, 1024u64))
+    for _ in 0u64..b_len {
+        bindings.push(wire_binding(mut r)?)
+    }
+    let r_len = wire_u64(mut r)?
+    if r_len > DISPATCH_MAX_SLOTS {
+        fail .Invalid { message: "excessive snapshot count" }
+    }
+    let resources: Vec<DispatchResourceImage> = Vec.with_capacity(std.num.min(r_len, 256u64))
+    for _ in 0u64..r_len {
+        let desc = wire_resource_desc(mut r)?
+        let placement: Option<DispatchPlacement> = if wire_bool(mut r)? {
+            let heap = wire_u32(mut r)?
+            let start = wire_u64(mut r)?
+            let end = wire_u64(mut r)?
+            .Some(DispatchPlacement { heap, start, end })
+        } else {
+            .None
+        }
+        let before = wire_bytes(mut r, DISPATCH_MAX_IMAGE)?
+        let after = wire_bytes(mut r, DISPATCH_MAX_IMAGE)?
+        resources.push(DispatchResourceImage { desc, placement, before, after })
+    }
+    if r.remaining() != 0u64 {
+        fail .Invalid { message: "trailing dispatch data" }
+    }
+    let snap = DispatchSnapshot {
+        identity: DispatchIdentity {
+            recipe, shader, device_key, device, pin_tg, immutable, scheduling,
+            specialization_generation: spec_gen, dispatch_index: disp_idx,
+        }
+        dxil, root_signature
+        kernel: DispatchKernel {
+            metallib, entry, threads: [tx, ty, tz], needs_constants, constants,
+            tbuf_read_mask, tbuf_write_mask,
+        }
+        groups: [gx, gy, gz]
+        root, bindings, resources
+    }
+    snap.validate()?
+    (snap, checksum)
+}
+
+/// Load a PFCDSP v1 snapshot from `path` using bounded no-follow I/O (rejecting symlinks/dirs).
+pub fn DispatchSnapshot.load_with_checksum(path: str) -> (DispatchSnapshot, shader_types.Hash128) needs { std.sys.Fs } fails { DispatchError } {
+    let buf = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, DISPATCH_MAX_FILE)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .Io { path: path.clone(), message: io_kind_str(kind) }
+    }
+    DispatchSnapshot.decode_with_checksum(buf.view_of())?
+}
+
+/// Load and validate a PFCDSP v1 snapshot from `path`.
+pub fn DispatchSnapshot.load(path: str) -> DispatchSnapshot needs { std.sys.Fs } fails { DispatchError } {
+    let (s, _) = DispatchSnapshot.load_with_checksum(path)?
+    s
+}
+
+// ---- Binding plan (PSV0 + RTS0 sweep) ----------------------------------------------------------
+
+/// Parse and size-check a raw RTS0 root signature payload.
+pub fn parse_dispatch_root_signature(rts0: [u8]) -> dxbc_core.RootSignatureDesc fails { DispatchError } {
+    let rs = try { dxbc_core.RootSignatureDesc.from_rts0(rts0)? } catch {
+        e => fail .Invalid { message: "decoding captured root signature: ${e.message()}" }
+    }
+    if rs.parameters.len() > 64u64 || rs.static_samplers.len() > 2048u64 {
+        fail .Invalid { message: "invalid root signature size" }
+    }
+    for i in 0u64..rs.parameters.len() {
+        if rs.parameters[i].kind is .Constants { num_32bit_values, .. } {
+            if num_32bit_values == 0u32 || num_32bit_values > 64u32 {
+                fail .Invalid { message: "invalid root signature size" }
+            }
+        }
+    }
+    rs
+}
+
+/// Compute the portable `PsoManifest` compute recipe key (`hash128(encode_recipe(...))`).
+priv fn compute_snapshot_recipe_key(
+    rs: dxbc_core.RootSignatureDesc,
+    dxil: [u8],
+    pin_tg: bool,
+    immutable: bool,
+) -> shader_types.Hash128 fails { DispatchError } {
+    let canon_rts0 = try { rs.to_rts0()? } catch {
+        e => fail .Invalid { message: "encoding canonical RTS0: ${e.message()}" }
+    }
+    let recipe = pso_manifest.PsoRecipe.Compute {
+        rs_hash: shader_types.hash128(canon_rts0.view_of())
+        cs_hash: shader_types.hash128(dxil)
+        pin_tg
+        immut_opt: immutable
+    }
+    let encoded = pso_manifest.encode_recipe(recipe)
+    shader_types.hash128(encoded.view_of())
+}
+
+@derive(Copy, Eq)
+priv struct RootMapping {
+    first: u32
+    last: u32
+    source: Option<DispatchSource>
+}
+
+@derive(Copy, Eq, Hash)
+priv struct SpaceKey {
+    class_tag: u8
+    space: u32
+}
+
+priv fn class_to_tag(c: dxbc_core.DescriptorRangeType) -> u8 {
+    match c { .Srv => 0u8, .Uav => 1u8, .Cbv => 2u8, .Sampler => 3u8 }
+}
+
+priv fn tag_to_class(t: u8) -> dxbc_core.DescriptorRangeType {
+    match t { 0u8 => .Srv, 1u8 => .Uav, 2u8 => .Cbv, _ => .Sampler }
+}
+
+priv struct SpaceGroup {
+    key: SpaceKey
+    declared: Vec<(u64, dxbc_core.PsvResource)>
+    mapped: Vec<RootMapping>
+}
+
+priv fn sort_declared_by_lower(mut xs: Vec<(u64, dxbc_core.PsvResource)>) {
+    let i: u64 = 1u64
+    while i < xs.len() {
+        let cur = xs[i]
+        let j = i
+        while j > 0u64 && xs[j - 1u64].1.lower_bound > cur.1.lower_bound {
+            xs[j] = xs[j - 1u64]
+            j -= 1u64
+        }
+        xs[j] = cur
+        i += 1u64
+    }
+}
+
+priv fn sort_mappings_by_first(mut xs: Vec<RootMapping>) {
+    let i: u64 = 1u64
+    while i < xs.len() {
+        let cur = xs[i]
+        let j = i
+        while j > 0u64 && xs[j - 1u64].first > cur.first {
+            xs[j] = xs[j - 1u64]
+            j -= 1u64
+        }
+        xs[j] = cur
+        i += 1u64
+    }
+}
+
+priv fn sort_indexed_slots(mut xs: Vec<(u64, DispatchSlot)>) {
+    let i: u64 = 1u64
+    while i < xs.len() {
+        let cur = xs[i]
+        let j = i
+        while j > 0u64 && xs[j - 1u64].0 > cur.0 {
+            xs[j] = xs[j - 1u64]
+            j -= 1u64
+        }
+        xs[j] = cur
+        i += 1u64
+    }
+}
+
+priv fn find_or_insert_space(mut groups: Vec<SpaceGroup>, mut index: Map<SpaceKey, u64>, key: SpaceKey) -> u64 {
+    if index.lookup(key) is .Some(pos) {
+        return pos
+    }
+    let pos = groups.len()
+    index.insert(key, pos)
+    groups.push(SpaceGroup { key, declared: [], mapped: [] })
+    pos
+}
+
+priv fn psv_class(res_type: u32, kind: u32) -> Option<dxbc_core.DescriptorRangeType> {
+    if res_type == 1u32 && kind == 14u32 { return .Some(.Sampler) }
+    if res_type == 2u32 && kind == 13u32 { return .Some(.Cbv) }
+    if (res_type == 3u32 && (kind is 1u32 | 2u32 | 4u32 | 5u32 | 6u32 | 7u32 | 9u32 | 10u32))
+        || (res_type == 4u32 && kind == 11u32)
+        || (res_type == 5u32 && kind == 12u32)
+    {
+        return .Some(.Srv)
+    }
+    if (res_type == 6u32 && (kind is 2u32 | 4u32 | 7u32 | 10u32))
+        || (res_type == 7u32 && kind == 11u32)
+        || ((res_type == 8u32 || res_type == 9u32) && kind == 12u32)
+    {
+        return .Some(.Uav)
+    }
+    .None
+}
+
+priv fn dispatch_binding_ranges(dxil: [u8], rts0: [u8]) -> Vec<DispatchSlot> fails { DispatchError } {
+    let c = try { dxbc_core.Container.parse(dxil)? } catch {
+        e => fail .Invalid { message: "invalid DXIL container: ${e.message()}" }
+    }
+    let dxil_fcc = port_bytes.FourCc { bytes: [0x44u8, 0x58u8, 0x49u8, 0x4Cu8] }
+    if c.count_parts(dxil_fcc) > 1u64 || c.count_parts(dxbc_core.FOURCC_SFI0) > 1u64 || c.count_parts(dxbc_core.FOURCC_PSV0) > 1u64 {
+        fail .Invalid { message: "ambiguous duplicate DXIL/SFI0/PSV0 part" }
+    }
+    if c.part(dxil_fcc).is_none() {
+        fail .Invalid { message: "only direct DXIL compute shaders are supported" }
+    }
+    let .Some(prog) = c.program() else {
+        fail .Invalid { message: "only direct DXIL compute shaders are supported" }
+    }
+    if prog.kind != .Compute {
+        fail .Invalid { message: "only direct DXIL compute shaders are supported" }
+    }
+    let .Some(sfi0) = c.part(dxbc_core.FOURCC_SFI0) else {
+        fail .Invalid { message: "missing or malformed DXIL feature flags (SFI0)" }
+    }
+    if sfi0.len() != 8u64 {
+        fail .Invalid { message: "missing or malformed DXIL feature flags (SFI0)" }
+    }
+    let flags = c.feature_flags()
+    if (flags & ((1u64 << 25) | (1u64 << 26) | (1u64 << 28))) != 0u64 {
+        fail .Invalid { message: "direct resource/sampler heap indexing cannot be relocated" }
+    }
+    if (flags & ((1u64 << 20) | (1u64 << 21))) != 0u64 {
+        fail .Invalid { message: "ray tracing and sampler feedback require additional resources" }
+    }
+    if (flags >> 32) != 0u64 {
+        fail .Invalid { message: "unsupported extended DXIL feature flags ${fmt_hex(flags)}" }
+    }
+    let rs = parse_dispatch_root_signature(rts0)?
+    let layout = try { dxbc_core.RootSignatureLayout.compute(rs)? } catch {
+        e => fail .Invalid { message: "invalid root signature layout: ${e.message()}" }
+    }
+    let .Some(resources) = c.psv_resources() else {
+        fail .Invalid { message: "missing or invalid DXIL PSV0 bindings" }
+    }
+    if resources.len() > DISPATCH_MAX_BINDINGS {
+        fail .Invalid { message: "excessive PSV declaration count" }
+    }
+    let groups: Vec<SpaceGroup> = []
+    let group_idx: Map<SpaceKey, u64> = Map.new()
+    let total_count: u64 = 0u64
+    let max_total = DISPATCH_MAX_BINDINGS + DISPATCH_MAX_HEAP_ENTRIES.to_u64()
+    for i in 0u64..resources.len() {
+        let r = resources[i]
+        let .Some(cls) = psv_class(r.res_type, r.kind) else {
+            fail .Invalid { message: "unsupported or unknown PSV resource (type=${r.res_type}, kind=${r.kind})" }
+        }
+        if r.upper_bound == std.u32.MAX {
+            fail .Unsupported { message: "unbounded PSV range without selector proof (space=${r.space}, lower=${r.lower_bound})" }
+        }
+        if r.lower_bound > r.upper_bound {
+            fail .Invalid { message: "invalid PSV range (lower=${r.lower_bound} > upper=${r.upper_bound})" }
+        }
+        total_count += (r.upper_bound - r.lower_bound).to_u64() + 1u64
+        if total_count > max_total {
+            fail .Invalid { message: "oversized PSV ranges" }
+        }
+        let gpos = find_or_insert_space(mut groups, mut group_idx, SpaceKey { class_tag: class_to_tag(cls), space: r.space })
+        groups[gpos].declared.push((i, r))
+    }
+    for i in 0u64..layout.parameters.len() {
+        let p = layout.parameters[i]
+        if p.visibility != 0u32 {
+            continue
+        }
+        match p.kind {
+            .Constants { register_space, shader_register, .. } => {
+                let k = SpaceKey { class_tag: class_to_tag(.Cbv), space: register_space }
+                if group_idx.lookup(k) is .Some(gpos) {
+                    groups[gpos].mapped.push(RootMapping { first: shader_register, last: shader_register, source: .Some(.Constants(i)) })
+                }
+            }
+            .Descriptor { kind, register_space, shader_register } => {
+                let cls: dxbc_core.DescriptorRangeType = match kind { .Cbv => .Cbv, .Srv => .Srv, .Uav => .Uav }
+                let k = SpaceKey { class_tag: class_to_tag(cls), space: register_space }
+                if group_idx.lookup(k) is .Some(gpos) {
+                    groups[gpos].mapped.push(RootMapping { first: shader_register, last: shader_register, source: .Some(.Root(i)) })
+                }
+            }
+            .DescriptorTable { sampler, ranges } => {
+                for ri in 0u64..ranges.len() {
+                    let rg = ranges[ri]
+                    if rg.num_descriptors == .Some(0u32) {
+                        continue
+                    }
+                    let first = rg.base_shader_register
+                    let last = match rg.num_descriptors {
+                        .None => std.u32.MAX
+                        .Some(n) => {
+                            let end64 = first.to_u64() + (n - 1u32).to_u64()
+                            if end64 > std.u32.MAX.to_u64() { std.u32.MAX } else { end64.to_u32() }
+                        }
+                    }
+                    let src: Option<DispatchSource> = if sampler == (rg.range_type == .Sampler) {
+                        .Some(.Table { parameter: i, offset: rg.descriptor_offset })
+                    } else {
+                        .None
+                    }
+                    let k = SpaceKey { class_tag: class_to_tag(rg.range_type), space: rg.register_space }
+                    if group_idx.lookup(k) is .Some(gpos) {
+                        groups[gpos].mapped.push(RootMapping { first, last, source: src })
+                    }
+                }
+            }
+        }
+    }
+    for i in 0u64..rs.static_samplers.len() {
+        let ss = rs.static_samplers[i]
+        if ss.visibility != 0u32 {
+            continue
+        }
+        let k = SpaceKey { class_tag: class_to_tag(.Sampler), space: ss.register_space }
+        if group_idx.lookup(k) is .Some(gpos) {
+            groups[gpos].mapped.push(RootMapping { first: ss.shader_register, last: ss.shader_register, source: .Some(.StaticSampler(i)) })
+        }
+    }
+    let result: Vec<(u64, DispatchSlot)> = Vec.with_capacity(resources.len())
+    let has_uav = false
+    for gi in 0u64..groups.len() {
+        let cls = tag_to_class(groups[gi].key.class_tag)
+        let space = groups[gi].key.space
+        let decl = groups[gi].declared.clone()
+        let mapped = groups[gi].mapped.clone()
+        sort_declared_by_lower(mut decl)
+        sort_mappings_by_first(mut mapped)
+        let prev_upper: Option<u32> = .None
+        let mi: u64 = 0u64
+        let carry: Option<RootMapping> = .None
+        for di in 0u64..decl.len() {
+            let (orig_idx, r) = decl[di]
+            let first = r.lower_bound
+            if prev_upper is .Some(last) && first <= last {
+                fail .Invalid { message: "duplicate DXIL register at space=$space reg=$first" }
+            }
+            prev_upper = .Some(r.upper_bound)
+            let next64 = first.to_u64()
+            let upper64 = r.upper_bound.to_u64()
+            let start_src: Option<DispatchSource> = .None
+            let cur_carry = carry
+            carry = .None
+            loop {
+                let m_opt: Option<RootMapping> = if cur_carry is .Some(cm) {
+                    cur_carry = .None
+                    .Some(cm)
+                } else if mi < mapped.len() && mapped[mi].first.to_u64() <= upper64 {
+                    let cur = mapped[mi]
+                    mi += 1u64
+                    .Some(cur)
+                } else {
+                    .None
+                }
+                let .Some(m) = m_opt else { break }
+                if m.last < first {
+                    continue
+                }
+                let lo = std.num.max(m.first.to_u64(), first.to_u64())
+                let hi = std.num.min(m.last.to_u64(), upper64)
+                if lo < next64 {
+                    fail .Invalid { message: "ambiguous root mapping at space=$space reg=$lo" }
+                }
+                if lo != next64 {
+                    fail .Invalid { message: "no root mapping at space=$space reg=$next64" }
+                }
+                let .Some(base_src) = m.source else {
+                    fail .Invalid { message: "mixed sampler/resource table" }
+                }
+                let src = base_src.advance((lo - m.first.to_u64()).to_u32())?
+                if (src is .Root(_)) && !(r.res_type is 2u32 | 4u32 | 5u32 | 7u32 | 8u32) {
+                    fail .Invalid { message: "unsupported root descriptor for PSV type ${r.res_type}" }
+                }
+                match start_src {
+                    .None => start_src = .Some(src)
+                    .Some(st) => {
+                        if st.advance((lo - first.to_u64()).to_u32())? != src {
+                            fail .Invalid { message: "noncontiguous root mapping for PSV array" }
+                        }
+                    }
+                }
+                let _ = src.advance((hi - lo).to_u32())?
+                next64 = hi + 1u64
+                if m.last.to_u64() > hi {
+                    carry = .Some(m)
+                }
+            }
+            if next64 <= upper64 {
+                fail .Invalid { message: "no root mapping at space=$space reg=$next64" }
+            }
+            let .Some(final_src) = start_src else {
+                fail .Invalid { message: "no root mapping at space=$space reg=$first" }
+            }
+            if cls == .Uav {
+                has_uav = true
+            }
+            result.push((orig_idx, DispatchSlot {
+                class: cls
+                space
+                register: first
+                first_register: first
+                count: (next64 - first.to_u64()).to_u32()
+                psv_type: r.res_type
+                psv_kind: r.kind
+                source: final_src
+            }))
+        }
+    }
+    if !has_uav {
+        fail .Invalid { message: "dispatch has no declared output UAV" }
+    }
+    sort_indexed_slots(mut result)
+    let out: Vec<DispatchSlot> = Vec.with_capacity(result.len())
+    for i in 0u64..result.len() {
+        out.push(result[i].1)
+    }
+    out
+}
+
+/// Resolve one logical `DispatchSlot` per binding in `s`.
+pub fn DispatchSnapshot.slots(s: DispatchSnapshot) -> Vec<DispatchSlot> fails { DispatchError } {
+    let decls = dispatch_binding_ranges(s.dxil.view_of(), s.root_signature.view_of())?
+    let slots: Vec<DispatchSlot> = []
+    let subset_range: Option<(u32, u32)> = .None
+    for di in 0u64..decls.len() {
+        let first = decls[di]
+        let n: u32 = 0u32
+        while n < first.count {
+            if slots.len() >= DISPATCH_MAX_BINDINGS {
+                fail .Invalid { message: "oversized PSV relocation list" }
+            }
+            let slot = DispatchSlot {
+                class: first.class
+                space: first.space
+                register: first.register + n
+                first_register: first.first_register
+                count: first.count
+                psv_type: first.psv_type
+                psv_kind: first.psv_kind
+                source: first.source.advance(n)?
+            }
+            let bi = slots.len()
+            if bi >= s.bindings.len() {
+                fail .Invalid { message: "incomplete capture bindings" }
+            }
+            let span: u32 = match s.bindings[bi] {
+                .Table { descriptor, .. } => match descriptor.texture_subset_span() {
+                    .None => 1u32
+                    .Some(sn) => {
+                        let rg = (slot.space, slot.first_register)
+                        let ok_rg = match subset_range {
+                            .None => {
+                                subset_range = .Some(rg)
+                                true
+                            }
+                            .Some(prev) => prev == rg
+                        }
+                        if !slot.is_texture_array() || !ok_rg {
+                            fail .Invalid { message: "texture subset records require a single Texture2D SRV array" }
+                        }
+                        sn
+                    }
+                }
+                _ => 1u32
+            }
+            if span == 0u32 || span > first.count - n {
+                fail .Invalid { message: "invalid relocation span $span" }
+            }
+            slots.push(slot)
+            n += span
+        }
+    }
+    if slots.len() != s.bindings.len() {
+        fail .Invalid { message: "excess capture bindings" }
+    }
+    slots
+}
+
+// ---- Snapshot inspection counters & validation -------------------------------------------------
+
+/// Count total omitted texture registers across all `OmittedTextures` runs.
+pub fn DispatchSnapshot.omitted_texture_slots(s: DispatchSnapshot) -> u64 {
+    let total: u64 = 0u64
+    for i in 0u64..s.bindings.len() {
+        if s.bindings[i] is .Table { descriptor: .OmittedTextures(n), .. } {
+            total += n.to_u64()
+        }
+    }
+    total
+}
+
+/// Count `UnwrittenTexture` entries.
+pub fn DispatchSnapshot.unwritten_texture_slots(s: DispatchSnapshot) -> u64 {
+    let total: u64 = 0u64
+    for i in 0u64..s.bindings.len() {
+        if s.bindings[i] is .Table { descriptor: .UnwrittenTexture, .. } { total += 1u64 }
+    }
+    total
+}
+
+/// Count `UnwrittenRaw` entries.
+pub fn DispatchSnapshot.unwritten_raw_slots(s: DispatchSnapshot) -> u64 {
+    let total: u64 = 0u64
+    for i in 0u64..s.bindings.len() {
+        if s.bindings[i] is .Table { descriptor: .UnwrittenRaw, .. } { total += 1u64 }
+    }
+    total
+}
+
+/// Count `NullFixedTextureSrv` entries.
+pub fn DispatchSnapshot.fixed_null_texture_slots(s: DispatchSnapshot) -> u64 {
+    let total: u64 = 0u64
+    for i in 0u64..s.bindings.len() {
+        if s.bindings[i] is .Table { descriptor: .NullFixedTextureSrv(_), .. } { total += 1u64 }
+    }
+    total
+}
+
+/// Count `NullTextureSrv` entries.
+pub fn DispatchSnapshot.explicit_null_texture_slots(s: DispatchSnapshot) -> u64 {
+    let total: u64 = 0u64
+    for i in 0u64..s.bindings.len() {
+        if s.bindings[i] is .Table { descriptor: .NullTextureSrv(_), .. } { total += 1u64 }
+    }
+    total
+}
+
+/// Count `NullTextureUav` entries.
+pub fn DispatchSnapshot.null_texture_uavs(s: DispatchSnapshot) -> u64 {
+    let total: u64 = 0u64
+    for i in 0u64..s.bindings.len() {
+        if s.bindings[i] is .Table { descriptor: .NullTextureUav(_), .. } { total += 1u64 }
+    }
+    total
+}
+
+/// Projection/guarded-replay flags derived from `(slots, bindings)`.
+@derive(Copy, Eq, Show)
+pub struct SnapshotGuardFlags {
+    pub cube: bool = false
+    pub cube_array: bool = false
+    pub slice: bool = false
+    pub image: bool = false
+    pub array_uav: bool = false
+}
+
+/// Compute projection mismatch flags across `slots` and `s.bindings`.
+pub fn DispatchSnapshot.projection_flags(s: DispatchSnapshot, slots: [DispatchSlot]) -> SnapshotGuardFlags {
+    let f = SnapshotGuardFlags {}
+    // MTLTextureType: 2=2D, 3=2DArray, 5=Cube, 6=CubeArray.
+    // DXIL PSVResourceKind: 2=Texture2D, 5=TextureCube, 7=Texture2DArray, 9=TextureCubeArray.
+    for i in 0u64..slots.len() {
+        if i >= s.bindings.len() { break }
+        let slot = slots[i]
+        if s.bindings[i] is .Table { descriptor: .Texture { view_key, .. }, .. } {
+            let vty = view_key.ty
+            if slot.class == .Srv {
+                if slot.psv_kind == 5u32 && vty == 6u64 { f.cube = true }
+                if slot.psv_kind == 9u32 && vty == 5u64 { f.cube_array = true }
+                if slot.psv_kind == 2u32 && vty == 3u64 { f.slice = true }
+                if slot.psv_kind == 7u32 && vty == 2u64 { f.image = true }
+            } else if slot.class == .Uav {
+                if (slot.psv_kind == 7u32 && vty == 2u64) || (slot.psv_kind == 2u32 && vty == 3u64) {
+                    f.array_uav = true
+                }
+            }
+        }
+    }
+    f
+}
+
+/// Return `true` when `s` contains any indexed-subset, unwritten-raw, null-UAV,
+/// or view-projection mismatch that requires guarded replay.
+pub fn DispatchSnapshot.requires_guarded_replay(s: DispatchSnapshot) -> bool {
+    for i in 0u64..s.bindings.len() {
+        if s.bindings[i] is .Table { descriptor, .. } {
+            if descriptor.texture_subset_span().is_some()
+                || (descriptor is .UnwrittenRaw)
+                || (descriptor is .NullTextureUav(_))
+            {
+                return true
+            }
+        }
+    }
+    let .Ok(slots) = (try s.slots()) else { return true }
+    let pf = s.projection_flags(slots.view_of())
+    pf.cube || pf.cube_array || pf.slice || pf.image || pf.array_uav
+}
+
+/// Return `true` when at least one resource byte changed between `before` and `after`.
+pub fn DispatchSnapshot.has_observable_writes(s: DispatchSnapshot) -> bool {
+    for i in 0u64..s.resources.len() {
+        if !std.bytes.eq(s.resources[i].before.view_of(), s.resources[i].after.view_of()) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sort_placements(mut xs: Vec<DispatchPlacement>) {
+    let i: u64 = 1u64
+    while i < xs.len() {
+        let cur = xs[i]
+        let j = i
+        while j > 0u64 {
+            let prev = xs[j - 1u64]
+            let gt = prev.heap > cur.heap
+                || (prev.heap == cur.heap && prev.start > cur.start)
+                || (prev.heap == cur.heap && prev.start == cur.start && prev.end > cur.end)
+            if !gt { break }
+            xs[j] = prev
+            j -= 1u64
+        }
+        xs[j] = cur
+        i += 1u64
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct HeapSlotKey {
+    sampler: bool
+    index: u32
+}
+
+/// Fully validate a `DispatchSnapshot` (kernel, groups, identity, recipe, root,
+/// binding plan, resource footprints, staging budget, placements, and table integrity).
+pub fn DispatchSnapshot.validate(s: DispatchSnapshot) fails { DispatchError } {
+    s.kernel.validate()?
+    for i in 0u64..3u64 {
+        let g = s.groups[i]
+        if g == 0u32 || g > 65535u32 {
+            fail .Invalid { message: "invalid direct group counts [${s.groups[0]}, ${s.groups[1]}, ${s.groups[2]}]" }
+        }
+    }
+    let sched = s.identity.scheduling
+    if s.identity.device.is_empty()
+        || (sched.optimize_for_persistent_kernel && sched.forward_progress == .Some(.Weak))
+    {
+        fail .Invalid { message: "missing device or inconsistent scheduling settings" }
+    }
+    let rs = parse_dispatch_root_signature(s.root_signature.view_of())?
+    let expected_recipe = compute_snapshot_recipe_key(rs, s.dxil.view_of(), s.identity.pin_tg, s.identity.immutable)?
+    if expected_recipe != s.identity.recipe {
+        fail .Invalid { message: "portable recipe mismatch, computed ${expected_recipe.to_hex()}" }
+    }
+    let layout = try { dxbc_core.RootSignatureLayout.compute(rs)? } catch {
+        e => fail .Invalid { message: "invalid root signature layout: ${e.message()}" }
+    }
+    let want_root_len = std.num.max(layout.size.to_u64(), 8u64)
+    if s.root.len() != want_root_len {
+        fail .Invalid { message: "wrong top-level argument length (expected $want_root_len, got ${s.root.len()})" }
+    }
+    let const_mask = std.bytes.Bytes.zeroed(want_root_len)
+    let cm = const_mask.slice_mut(0u64, want_root_len)
+    for i in 0u64..layout.parameters.len() {
+        let p = layout.parameters[i]
+        if p.kind is .Constants { .. } {
+            let off = p.offset.to_u64()
+            let sz = p.size.to_u64()
+            if off + sz > want_root_len {
+                fail .Invalid { message: "root constant offset out of bounds" }
+            }
+            for k in 0u64..sz {
+                cm[off + k] = s.root[off + k]
+            }
+        }
+    }
+    if !std.bytes.eq(s.root.view_of(), const_mask.view_of()) {
+        fail .Invalid { message: "unrelocated pointer or padding bytes in top-level root" }
+    }
+    let slots = s.slots()?
+    let c = try { dxbc_core.Container.parse(s.dxil.view_of())? } catch {
+        e => fail .Invalid { message: "invalid DXIL container: ${e.message()}" }
+    }
+    let .Some(psv) = c.part(dxbc_core.FOURCC_PSV0) else {
+        fail .Invalid { message: "missing PSV0" }
+    }
+    if psv.len() >= 4u64 {
+        let info_sz = try { port_bytes.read_u32_le(psv, 0u64)? } catch {
+            _ => fail .Invalid { message: "truncated PSV0 header" }
+        }
+        if info_sz >= 48u32 && psv.len() >= 52u64 {
+            let px = try { port_bytes.read_u32_le(psv, 40u64)? } catch {
+                _ => fail .Invalid { message: "truncated PSV0 threadgroup X" }
+            }
+            let py = try { port_bytes.read_u32_le(psv, 44u64)? } catch {
+                _ => fail .Invalid { message: "truncated PSV0 threadgroup Y" }
+            }
+            let pz = try { port_bytes.read_u32_le(psv, 48u64)? } catch {
+                _ => fail .Invalid { message: "truncated PSV0 threadgroup Z" }
+            }
+            if px != s.kernel.threads[0] || py != s.kernel.threads[1] || pz != s.kernel.threads[2] {
+                fail .Invalid { message: "captured threadgroup differs from DXIL PSV0" }
+            }
+        }
+    }
+    if slots.len() != s.bindings.len() || s.resources.len() > DISPATCH_MAX_SLOTS {
+        fail .Invalid { message: "incomplete or excessive capture bindings/resources" }
+    }
+    let total_staging: u64 = 0u64
+    let placements: Vec<DispatchPlacement> = []
+    for i in 0u64..s.resources.len() {
+        let r = s.resources[i]
+        let fp = compute_dispatch_footprint(r.desc)?
+        let dbl = checked_mul(2u64, fp.staging_size, "staging budget")?
+        total_staging = checked_add(total_staging, dbl, "staging budget")?
+        if total_staging > DISPATCH_MAX_STAGING {
+            fail .Invalid { message: "images exceed $DISPATCH_MAX_STAGING byte staging budget" }
+        }
+        if r.before.len() != fp.packed_size || r.after.len() != fp.packed_size {
+            fail .Invalid { message: "resource $i needs ${fp.packed_size} bytes in each image, got ${r.before.len()} and ${r.after.len()}" }
+        }
+        if r.placement is .Some(p) {
+            if p.start >= p.end || (r.desc.is_buffer() && p.end - p.start < r.desc.width) {
+                fail .Invalid { message: "invalid placed resource extent" }
+            }
+            placements.push(p)
+        }
+    }
+    sort_placements(mut placements)
+    for i in 1u64..placements.len() {
+        let a = placements[i - 1u64]
+        let b = placements[i]
+        if a.heap == b.heap && a.end > b.start {
+            fail .Invalid { message: "overlapping placed allocations cannot be restored independently" }
+        }
+    }
+    let used: Set<u32> = Set.new()
+    let tables: Map<u64, u32> = Map.new()
+    let entries: Map<HeapSlotKey, DispatchDescriptor> = Map.new()
+    let omitted: Vec<(u32, u32)> = []
+    for i in 0u64..slots.len() {
+        let slot = slots[i]
+        let binding = s.bindings[i]
+        match (slot.source, binding) {
+            (.Constants(_) | .StaticSampler(_), .Embedded) => {}
+            (.Root(_), .Root { resource, offset }) => {
+                check_buffer_ref(s.resources.view_of(), resource, offset, 1u64, mut used)?
+            }
+            (.Table { parameter, offset }, .Table { index, descriptor }) => {
+                let is_smp = slot.class == .Sampler
+                if index < offset {
+                    fail .Invalid { message: "invalid table base" }
+                }
+                let base = index - offset
+                if descriptor is .OmittedTextures(n) {
+                    let end64 = index.to_u64() + n.to_u64()
+                    if end64 > DISPATCH_MAX_HEAP_ENTRIES.to_u64() {
+                        fail .Invalid { message: "omitted texture range exceeds heap" }
+                    }
+                    omitted.push((index, end64.to_u32()))
+                }
+                if index >= DISPATCH_MAX_HEAP_ENTRIES || (is_smp && index >= DISPATCH_MAX_SAMPLER_ENTRIES) {
+                    fail .Invalid { message: "oversized heap index $index" }
+                }
+                if tables.lookup(parameter) is .Some(old_base) && old_base != base {
+                    fail .Invalid { message: "inconsistent shared table base for parameter $parameter" }
+                }
+                tables.insert(parameter, base)
+                if !(descriptor is .OmittedTextures(_)) {
+                    let hkey = HeapSlotKey { sampler: is_smp, index }
+                    if entries.lookup(hkey) is .Some(old_desc) && old_desc != descriptor {
+                        fail .Invalid { message: "inconsistent shared table entry at index $index" }
+                    }
+                    entries.insert(hkey, descriptor)
+                }
+                check_descriptor_ref(s.resources.view_of(), slot, descriptor, mut used)?
+            }
+            _ => fail .Invalid { message: "missing or wrong relocation kind at slot $i" }
+        }
+    }
+    let ekeys = entries.keys_view()
+    for i in 0u64..ekeys.len() {
+        let ek = ekeys[i]
+        if !ek.sampler {
+            for oi in 0u64..omitted.len() {
+                let (ostart, oend) = omitted[oi]
+                if ek.index >= ostart && ek.index < oend {
+                    fail .Invalid { message: "omitted texture overlaps a retained heap entry at ${ek.index}" }
+                }
+            }
+        }
+    }
+    if used.len() != s.resources.len() {
+        fail .Invalid { message: "unreferenced resource in snapshot" }
+    }
+}
+
+priv fn check_buffer_ref(
+    resources: [DispatchResourceImage],
+    id: u32,
+    offset: u64,
+    min_size: u64,
+    mut used: Set<u32>,
+) fails { DispatchError } {
+    if id.to_u64() >= resources.len() {
+        fail .Invalid { message: "resource id $id out of range" }
+    }
+    let d = resources[id.to_u64()].desc
+    if !d.is_buffer() {
+        fail .Invalid { message: "resource $id is not a buffer" }
+    }
+    let end = checked_add(offset, min_size, "buffer offset")?
+    if end > d.width {
+        fail .Invalid { message: "buffer resource $id offset $offset out of range (width=${d.width})" }
+    }
+    let _ = used.insert(id)
+}
+
+priv fn check_descriptor_ref(
+    resources: [DispatchResourceImage],
+    slot: DispatchSlot,
+    desc: DispatchDescriptor,
+    mut used: Set<u32>,
+) fails { DispatchError } {
+    match desc {
+        .Sampler(_) => {
+            if slot.class != .Sampler {
+                fail .Invalid { message: "sampler descriptor bound to non-sampler slot" }
+            }
+        }
+        .Buffer { resource, offset, texture, .. } => {
+            if slot.class == .Sampler {
+                fail .Invalid { message: "buffer descriptor bound to sampler slot" }
+            }
+            check_buffer_ref(resources, resource, offset, 0u64, mut used)?
+            if texture is .Some(t) {
+                check_buffer_ref(resources, t.resource, t.view_key.offset, 0u64, mut used)?
+            }
+        }
+        .Texture { resource, view_key, .. } => {
+            if slot.class != .Srv && slot.class != .Uav {
+                fail .Invalid { message: "texture descriptor bound to non-SRV/UAV slot" }
+            }
+            if resource.to_u64() >= resources.len() {
+                fail .Invalid { message: "texture resource id $resource out of range" }
+            }
+            let d = resources[resource.to_u64()].desc
+            if d.is_buffer() {
+                fail .Invalid { message: "texture descriptor references buffer resource $resource" }
+            }
+            if view_key.mip_count == 0u32 || view_key.slice_count == 0u32 {
+                fail .Invalid { message: "texture view must have non-zero mip and slice counts" }
+            }
+            let _ = used.insert(resource)
+        }
+        .ZeroFixedSrv { .. }
+            | .NullOtherSrv(_)
+            | .OmittedTextures(_)
+            | .UnwrittenTexture
+            | .NullTextureSrv(_)
+            | .NullFixedTextureSrv(_)
+            | .NullTextureUav(_)
+            | .UnwrittenRaw
+            | .NullBufferSrv(_) => {
+            if slot.class == .Sampler {
+                fail .Invalid { message: "non-sampler null/omitted descriptor bound to sampler slot" }
+            }
+        }
+    }
+}

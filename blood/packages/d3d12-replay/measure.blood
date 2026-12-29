@@ -1,0 +1,1048 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Paired GPU timing, randomized complete blocks, statistics, and `pfcdsp-measure/v1`
+/// JSON reporting for `d3d12-replay --measure-dispatch`.
+///
+/// Mirrors `archive/legacy-rust:crates/d3d12-replay/src/measure/*` and `MEASUREMENT.md`:
+/// - `MeasureOrder`: SplitMix64 with rejection sampling; each even trial block draws a
+///   Fisher-Yates permutation and the following odd block reverses it.
+/// - `MeasureDistribution`: linear-interpolated `p05`/`p50`/`p95`, unscaled `mad`, and
+///   conservative two-sided binomial sign interval `median_ci95` (`null` for `n < 6`).
+/// - `MeasurePair`: within-block paired differences `saved_ns` and `saved_percent`.
+/// - `measure_snapshot`: measures `recorded`, `recorded_repeat` (A/A), `copy_4_bytes`,
+///   `native_default`, `native_unoptimized`, and (when requested) `linear_msc`.
+/// - `measure_trace_dispatch`: applies the exact same protocol to an isolated `Dispatch`
+///   record extracted from an `AW2DTRC\0` trace.
+namespace d3d12_replay
+
+/// Canonical JSON schema identifier for `--measure-dispatch` reports.
+pub const MEASURE_SCHEMA: str = "pfcdsp-measure/v1"
+priv const MEASURE_SCOPE: str = "isolated_dispatch_only"
+priv const MEASURE_TIMER: str = "MTL4CommitFeedback.GPUStartTime/GPUEndTime, one command per commit, no subtraction"
+
+priv const VAR_RECORDED: str = "recorded"
+priv const VAR_REPEAT: str = "recorded_repeat"
+priv const VAR_DEFAULT: str = "native_default"
+priv const VAR_UNOPTIMIZED: str = "native_unoptimized"
+priv const VAR_LINEAR: str = "linear_msc"
+priv const VAR_CONTROL: str = "copy_4_bytes"
+
+/// Options controlling `measure_snapshot` and `measure_trace_dispatch`.
+@derive(Eq, Show)
+pub struct MeasureOptions {
+    pub warmup: u64 = 3u64
+    pub trials: u64 = 30u64
+    pub seed: u64 = 1u64
+    pub linear_msc: bool = false
+    pub label: Option<str> = .None
+}
+
+/// Deterministic randomized complete-block order generator (SplitMix64 + rejection).
+@derive(Copy, Eq, Show)
+pub struct MeasureOrder {
+    priv state: u64
+}
+
+/// Seed a new `MeasureOrder` from `seed`.
+pub fn MeasureOrder.new(seed: u64) -> MeasureOrder {
+    MeasureOrder { state: seed }
+}
+
+@overflow(wrap)
+priv fn splitmix64_next(mut state: u64) -> u64 {
+    state = state + 0x9e37_79b9_7f4a_7c15u64
+    let x = state
+    x = (x ^ (x >> 30u64)) * 0xbf58_476d_1ce4_e5b9u64
+    x = (x ^ (x >> 27u64)) * 0x94d0_49bb_1331_11ebu64
+    x ^ (x >> 31u64)
+}
+
+@overflow(wrap)
+priv fn neg_mod(bound: u64) -> u64 {
+    (0u64 - bound) % bound
+}
+
+priv fn MeasureOrder.index(mut o: MeasureOrder, bound: u64) -> u64 {
+    let thresh = neg_mod(bound)
+    loop {
+        let x = splitmix64_next(mut o.state)
+        if x >= thresh {
+            return x % bound
+        }
+    }
+}
+
+/// Arrange `order` for 0-based `block`: Fisher-Yates on even blocks, reverse on odd blocks.
+pub fn MeasureOrder.arrange<T: Copy>(mut o: MeasureOrder, block: u64, mut order: [T]) {
+    let n = order.len()
+    if n <= 1u64 {
+        return
+    }
+    if (block & 1u64) == 1u64 {
+        let lo: u64 = 0u64
+        let hi = n - 1u64
+        while lo < hi {
+            let tmp = order[lo]
+            order[lo] = order[hi]
+            order[hi] = tmp
+            lo += 1u64
+            hi -= 1u64
+        }
+    } else {
+        let i = n - 1u64
+        loop {
+            let j = o.index(i + 1u64)
+            let tmp = order[i]
+            order[i] = order[j]
+            order[j] = tmp
+            if i == 1u64 {
+                break
+            }
+            i -= 1u64
+        }
+    }
+}
+
+/// Linear-interpolated quantiles, unscaled MAD, and conservative 95% sign CI for the median.
+@derive(Copy)
+pub struct MeasureDistribution {
+    pub n: u64
+    pub p05: f64
+    pub p50: f64
+    pub p95: f64
+    pub mad: f64
+    pub median_ci95: Option<[f64; 2]>
+}
+
+priv fn f64_total_gt(a: f64, b: f64) -> bool {
+    let an = std.f64.is_nan(a)
+    let bn = std.f64.is_nan(b)
+    if an && bn { return false }
+    if an { return true }
+    if bn { return false }
+    if a == b {
+        // -0.0 sorts before +0.0.
+        let sa = (std.f64.to_bits(a) >> 63u64) != 0u64
+        let sb = (std.f64.to_bits(b) >> 63u64) != 0u64
+        return !sa && sb
+    }
+    a > b
+}
+
+priv fn sort_f64_total(mut xs: Vec<f64>) {
+    let n = xs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key = xs[i]
+        let j = i
+        while j > 0u64 && f64_total_gt(xs[j - 1u64], key) {
+            xs[j] = xs[j - 1u64]
+            j -= 1u64
+        }
+        xs[j] = key
+        i += 1u64
+    }
+}
+
+priv fn interp_quantile(sorted: [f64], p: f64) -> f64 {
+    let n = sorted.len()
+    if n == 0u64 {
+        return 0.0
+    }
+    let at = p * (n - 1u64).to_f64()
+    let fl = std.f64.floor(at)
+    let ce = std.f64.ceil(at)
+    let lo = sorted[fl.to_u64()]
+    let hi = sorted[ce.to_u64()]
+    lo + (at - fl) * (hi - lo)
+}
+
+/// Conservative two-sided binomial sign interval for the population median (`None` if `n < 6`).
+pub fn median_sign_ci95(sorted: [f64]) -> Option<[f64; 2]> {
+    let n = sorted.len()
+    if n < 6u64 {
+        return .None
+    }
+    let log2_p = -(n.to_f64())
+    let tail = 0.0
+    let result: Option<[f64; 2]> = .None
+    let half = n / 2u64
+    for k in 0u64..half {
+        tail += std.f64.exp2(log2_p)
+        if tail > 0.025 {
+            break
+        }
+        result = .Some([sorted[k], sorted[n - k - 1u64]])
+        log2_p += std.f64.log2((n - k).to_f64() / (k + 1u64).to_f64())
+    }
+    result
+}
+
+/// Compute `MeasureDistribution` from raw observations (no outliers dropped).
+pub fn MeasureDistribution.of(values: [f64]) -> MeasureDistribution {
+    let n = values.len()
+    if n == 0u64 {
+        return MeasureDistribution { n: 0u64, p05: 0.0, p50: 0.0, p95: 0.0, mad: 0.0, median_ci95: .None }
+    }
+    let sorted: Vec<f64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        sorted.push(values[i])
+    }
+    sort_f64_total(mut sorted)
+    let p50 = interp_quantile(sorted.view_of(), 0.5)
+    let devs: Vec<f64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        devs.push(std.f64.abs(sorted[i] - p50))
+    }
+    sort_f64_total(mut devs)
+    MeasureDistribution {
+        n
+        p05: interp_quantile(sorted.view_of(), 0.05)
+        p50
+        p95: interp_quantile(sorted.view_of(), 0.95)
+        mad: interp_quantile(devs.view_of(), 0.5)
+        median_ci95: median_sign_ci95(sorted.view_of())
+    }
+}
+
+/// Paired within-block savings (`baseline - candidate`; positive means faster candidate).
+pub struct MeasurePair {
+    pub baseline: str
+    pub candidate: str
+    pub saved_ns: MeasureDistribution
+    pub saved_percent: MeasureDistribution
+    pub same_metallib: bool
+}
+
+/// Compute paired `MeasurePair` from same-length block-ordered timing series `a` and `b`.
+pub fn MeasurePair.new(baseline: str, candidate: str, a: [f64], b: [f64], same_metallib: bool) -> MeasurePair {
+    let n = std.num.min(a.len(), b.len())
+    let diffs: Vec<f64> = Vec.with_capacity(n)
+    let pcts: Vec<f64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let d = a[i] - b[i]
+        diffs.push(d)
+        let pct = if a[i] != 0.0 { 100.0 * d / a[i] } else { 0.0 }
+        pcts.push(pct)
+    }
+    MeasurePair {
+        baseline: baseline.clone()
+        candidate: candidate.clone()
+        saved_ns: MeasureDistribution.of(diffs.view_of())
+        saved_percent: MeasureDistribution.of(pcts.view_of())
+        same_metallib
+    }
+}
+
+/// One chronological raw verified observation.
+@derive(Show)
+pub struct MeasureSample {
+    pub phase: str
+    pub block: u64
+    pub variant: str
+    pub gpu_start_seconds: f64
+    pub gpu_end_seconds: f64
+    pub duration_ns: f64
+}
+
+/// Host conditions captured before and after measurement.
+@derive(Copy, Eq, Show)
+pub struct HostConditions {
+    pub monotonic_ns: u64
+    pub thermal_state: i32
+}
+
+/// Host metadata captured for a measurement report.
+@derive(Eq, Show)
+pub struct HostMetadata {
+    pub device: str
+    pub registry_id: str
+    pub architecture: str
+    pub mtl_debug_layer: Option<str>
+    pub mtl_shader_validation: Option<str>
+    pub before: HostConditions
+    pub after: HostConditions
+}
+
+/// Preflight readback record for one resource.
+@derive(Copy, Eq, Show)
+pub struct PreflightResource {
+    pub actual_hash: shader_types.Hash128
+    pub mismatches: u64
+    pub unchanged_byte_mismatches: u64
+    pub first: Option<Difference>
+}
+
+/// Preflight result for one variant.
+@derive(Eq, Show)
+pub struct PreflightEntry {
+    pub name: str
+    pub matched: bool
+    pub resources: Vec<PreflightResource>
+}
+
+/// Kernel identity & build metadata recorded under `variants.<name>`.
+@derive(Eq, Show)
+pub struct VariantMeta {
+    pub name: str
+    pub layout: str
+    pub library_id: str
+    pub metallib_hash: str
+    pub metallib_bytes: u64
+    pub entry: str
+    pub needs_constants: bool
+    pub constants: Vec<shader_types.FunctionConstant>
+    pub tbuf_read_mask: u64
+    pub tbuf_write_mask: u64
+    pub producer: Option<str>
+    pub key: Option<str>
+    pub route: Option<str>
+    pub namespace_tag: Option<str>
+    pub persisted: Option<bool>
+    pub toolchain: Option<str>
+    pub msl_hash: Option<str>
+}
+
+/// Per-resource capture summary recorded inside `pfcdsp-measure/v1`.
+@derive(Copy, Eq, Show)
+pub struct CaptureResourceMeta {
+    pub resource_id: Option<u64> = .None
+    pub bytes: u64
+    pub before_hash: shader_types.Hash128
+    pub expected_hash: shader_types.Hash128
+    pub changed_bytes: u64
+}
+
+/// Structured capture metadata embedded under `capture` in `pfcdsp-measure/v1`.
+@derive(Eq, Show)
+pub enum MeasureCapture {
+    Snapshot {
+        snapshot_hash: str
+        recipe: str
+        shader: str
+        device_key: str
+        device: str
+        dispatch_index: u64
+        dxil_hash: str
+        root_signature_hash: str
+        groups: [u32; 3]
+        threads: [u32; 3]
+        pin_tg: bool
+        immutable: bool
+        specialization_generation: u64
+        scheduling: metal_core.m41.ComputeSchedulingOpts
+        resources: Vec<CaptureResourceMeta>
+    }
+    Trace {
+        trace_path: str
+        dispatch_index: u64
+        record_index: u64
+        list_id: u64
+        pso_id: u64
+        root_signature_id: u64
+        shader_format: str
+        shader_hash: str
+        groups: [u32; 3]
+        threads: [u32; 3]
+        marker_path: str
+        resources: Vec<CaptureResourceMeta>
+    }
+}
+
+/// Complete or partial `pfcdsp-measure/v1` measurement report.
+pub struct MeasureReport {
+    pub options: MeasureOptions
+    pub host: HostMetadata
+    pub capture: MeasureCapture
+    pub variants: Vec<VariantMeta>
+    pub preflight: Vec<PreflightEntry>
+    pub declines: Vec<(str, str)>
+    pub error: Option<str>
+    pub complete: bool
+    pub samples: Vec<MeasureSample>
+    pub distributions_ns: Vec<(str, MeasureDistribution)>
+    pub pairs: Vec<MeasurePair>
+    pub cautions: Vec<str>
+}
+
+priv fn capture_host_conditions() -> HostConditions needs { port_metal4.Metal4Ffi } {
+    HostConditions {
+        monotonic_ns: std.sync.wait_clock_ns()
+        thermal_state: metal_core.device.thermal_state()
+    }
+}
+
+priv fn capture_host_metadata() -> HostMetadata needs { std.sys.Env, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { DispatchError } {
+    let (dev, mtl, id_str) = open_dispatch_device()?
+    let reg_id = fmt_hex16(mtl.registry_id())
+    dev.destroy()
+    let cond = capture_host_conditions()
+    HostMetadata {
+        device: id_str
+        registry_id: reg_id
+        architecture: "aarch64"
+        mtl_debug_layer: std.sys.Env.var("MTL_DEBUG_LAYER")
+        mtl_shader_validation: std.sys.Env.var("MTL_SHADER_VALIDATION")
+        before: cond
+        after: cond
+    }
+}
+
+priv fn write_opt_str_field(mut w: std.json.Writer, key: str, v: Option<str>) {
+    match v {
+        .Some(s) => w.field_str(key, s)
+        .None => w.field_null(key)
+    }
+}
+
+priv fn write_conditions_json(mut w: std.json.Writer, c: HostConditions) {
+    w.begin_object()
+    w.field_null("unix_ms")
+    w.field_u64("monotonic_ns", c.monotonic_ns)
+    w.field_i64("thermal_state", c.thermal_state.to_i64())
+    w.field_null("low_power_mode")
+    w.end_object()
+}
+
+priv fn write_distribution_json(mut w: std.json.Writer, d: MeasureDistribution) {
+    w.begin_object()
+    w.field_u64("n", d.n)
+    write_json_finite_f64(mut w, "p05", d.p05)
+    write_json_finite_f64(mut w, "p50", d.p50)
+    write_json_finite_f64(mut w, "p95", d.p95)
+    write_json_finite_f64(mut w, "mad", d.mad)
+    match d.median_ci95 {
+        .None => w.field_null("median_ci95")
+        .Some(ci) => {
+            if std.f64.is_finite(ci[0]) && std.f64.is_finite(ci[1]) {
+                w.key("median_ci95")
+                w.begin_array()
+                w.f64(ci[0])
+                w.f64(ci[1])
+                w.end_array()
+            } else {
+                w.field_null("median_ci95")
+            }
+        }
+    }
+    w.end_object()
+}
+
+priv fn write_variant_json(mut w: std.json.Writer, v: VariantMeta) {
+    w.begin_object()
+    w.field_str("layout", v.layout)
+    w.field_str("library_id", v.library_id)
+    w.field_str("metallib_hash", v.metallib_hash)
+    w.field_u64("metallib_bytes", v.metallib_bytes)
+    w.field_str("entry", v.entry)
+    w.field_bool("needs_constants", v.needs_constants)
+    w.key("constants")
+    w.begin_array()
+    for i in 0u64..v.constants.len() {
+        let c = v.constants[i]
+        w.begin_object()
+        w.field_str("name", c.name)
+        w.field_u64("type", c.ty.to_u64())
+        w.end_object()
+    }
+    w.end_array()
+    w.key("tbuf_masks")
+    w.begin_array()
+    w.str(fmt_hex16(v.tbuf_read_mask))
+    w.str(fmt_hex16(v.tbuf_write_mask))
+    w.end_array()
+    if v.producer is .Some(p) { w.field_str("producer", p) }
+    if v.key is .Some(k) { w.field_str("key", k) }
+    if v.route is .Some(rt) {
+        w.key("build")
+        w.begin_object()
+        w.field_str("route", rt)
+        if v.namespace_tag is .Some(ns) { w.field_str("namespace", ns) }
+        if v.persisted is .Some(pe) { w.field_bool("persisted", pe) }
+        if v.toolchain is .Some(tc) { w.field_str("toolchain", tc) }
+        if v.msl_hash is .Some(mh) { w.field_str("msl_hash", mh) }
+        w.end_object()
+    }
+    w.end_object()
+}
+
+priv fn write_u32_3_array(mut w: std.json.Writer, a: [u32; 3]) {
+    w.begin_array()
+    w.u64(a[0].to_u64())
+    w.u64(a[1].to_u64())
+    w.u64(a[2].to_u64())
+    w.end_array()
+}
+
+priv fn write_capture_resources(mut w: std.json.Writer, resources: [CaptureResourceMeta]) {
+    w.key("resources")
+    w.begin_array()
+    for i in 0u64..resources.len() {
+        let r = resources[i]
+        w.begin_object()
+        if r.resource_id is .Some(rid) {
+            w.field_str("resource", fmt_hex(rid))
+        }
+        w.field_u64("bytes", r.bytes)
+        w.field_str("before_hash", r.before_hash.to_hex())
+        w.field_str("expected_hash", r.expected_hash.to_hex())
+        w.field_u64("changed_bytes", r.changed_bytes)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn write_capture_json(mut w: std.json.Writer, cap: MeasureCapture) {
+    w.begin_object()
+    match cap {
+        .Snapshot {
+            snapshot_hash, recipe, shader, device_key, device, dispatch_index,
+            dxil_hash, root_signature_hash, groups, threads, pin_tg, immutable,
+            specialization_generation, scheduling, resources,
+        } => {
+            w.field_str("format", "PFCDSP v1")
+            w.field_str("snapshot_hash", snapshot_hash)
+            w.field_str("recipe", recipe)
+            w.field_str("shader", shader)
+            w.field_str("device_key", device_key)
+            w.field_str("device", device)
+            w.field_u64("dispatch_index", dispatch_index)
+            w.field_str("dxil_hash", dxil_hash)
+            w.field_str("root_signature_hash", root_signature_hash)
+            w.key("groups")
+            write_u32_3_array(mut w, groups)
+            w.key("threads")
+            write_u32_3_array(mut w, threads)
+            w.field_bool("pin_tg", pin_tg)
+            w.field_bool("immutable", immutable)
+            w.field_u64("specialization_generation", specialization_generation)
+            w.key("scheduling")
+            w.begin_object()
+            write_opt_str_field(mut w, "forward_progress", match scheduling.forward_progress {
+                .None => .None
+                .Some(.Automatic) => .Some("Automatic")
+                .Some(.Weak) => .Some("Weak")
+                .Some(.SimdGroupParallel) => .Some("SimdGroupParallel")
+            })
+            write_opt_str_field(mut w, "contention_relief", match scheduling.contention_relief {
+                .None => .None
+                .Some(.Automatic) => .Some("Automatic")
+                .Some(.None) => .Some("None")
+            })
+            w.field_bool("optimize_for_persistent_kernel", scheduling.optimize_for_persistent_kernel)
+            w.end_object()
+            write_capture_resources(mut w, resources.view_of())
+        }
+        .Trace {
+            trace_path, dispatch_index, record_index, list_id, pso_id, root_signature_id,
+            shader_format, shader_hash, groups, threads, marker_path, resources,
+        } => {
+            w.field_str("format", "AW2DTRC v1")
+            w.field_str("trace", trace_path)
+            w.field_u64("dispatch_index", dispatch_index)
+            w.field_u64("record_index", record_index)
+            w.field_str("list", fmt_hex(list_id))
+            w.field_str("pso", fmt_hex(pso_id))
+            w.field_str("root_signature", fmt_hex(root_signature_id))
+            w.field_str("shader_format", shader_format)
+            w.field_str("shader_hash", shader_hash)
+            w.key("groups")
+            write_u32_3_array(mut w, groups)
+            w.key("threads")
+            write_u32_3_array(mut w, threads)
+            w.field_str("marker", marker_path)
+            write_capture_resources(mut w, resources.view_of())
+        }
+    }
+    w.end_object()
+}
+
+/// Serialize `rep` as one compact strict RFC 8259 JSON line (`pfcdsp-measure/v1`).
+pub fn MeasureReport.to_json(rep: MeasureReport) -> str {
+    let w = std.json.Writer.with_capacity(4096u64)
+    w.begin_object()
+    w.field_str("schema", MEASURE_SCHEMA)
+    w.field_str("scope", MEASURE_SCOPE)
+    w.field_str("timer", MEASURE_TIMER)
+    w.key("options")
+    w.begin_object()
+    w.field_u64("warmup", rep.options.warmup)
+    w.field_u64("trials", rep.options.trials)
+    w.field_u64("seed", rep.options.seed)
+    w.field_bool("linear_msc", rep.options.linear_msc)
+    write_opt_str_field(mut w, "label", rep.options.label)
+    w.end_object()
+    w.key("host")
+    w.begin_object()
+    w.field_str("device", rep.host.device)
+    w.field_str("registry_id", rep.host.registry_id)
+    w.field_str("architecture", rep.host.architecture)
+    w.field_null("executable_hash")
+    write_opt_str_field(mut w, "MTL_DEBUG_LAYER", rep.host.mtl_debug_layer)
+    write_opt_str_field(mut w, "MTL_SHADER_VALIDATION", rep.host.mtl_shader_validation)
+    w.key("before")
+    write_conditions_json(mut w, rep.host.before)
+    w.key("after")
+    write_conditions_json(mut w, rep.host.after)
+    w.end_object()
+    w.key("capture")
+    write_capture_json(mut w, rep.capture)
+    w.key("variants")
+    w.begin_object()
+    for i in 0u64..rep.variants.len() {
+        let v = rep.variants[i]
+        w.key(v.name)
+        write_variant_json(mut w, v)
+    }
+    w.end_object()
+    w.key("preflight")
+    w.begin_object()
+    for i in 0u64..rep.preflight.len() {
+        let pf = rep.preflight[i]
+        w.key(pf.name)
+        w.begin_object()
+        w.field_bool("matched", pf.matched)
+        w.key("resources")
+        w.begin_array()
+        for ri in 0u64..pf.resources.len() {
+            let pr = pf.resources[ri]
+            w.begin_object()
+            w.field_str("actual_hash", pr.actual_hash.to_hex())
+            w.field_u64("mismatches", pr.mismatches)
+            w.field_u64("unchanged_byte_mismatches", pr.unchanged_byte_mismatches)
+            match pr.first {
+                .None => w.field_null("first")
+                .Some(d) => {
+                    w.key("first")
+                    w.begin_object()
+                    w.field_u64("offset", d.offset)
+                    w.field_u64("expected", d.expected.to_u64())
+                    w.field_u64("actual", d.actual.to_u64())
+                    w.end_object()
+                }
+            }
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_object()
+    w.key("declines")
+    w.begin_object()
+    for i in 0u64..rep.declines.len() {
+        w.field_str(rep.declines[i].0, rep.declines[i].1)
+    }
+    w.end_object()
+    write_opt_str_field(mut w, "error", rep.error)
+    w.field_bool("complete", rep.complete)
+    w.key("samples")
+    w.begin_array()
+    for i in 0u64..rep.samples.len() {
+        let s = rep.samples[i]
+        w.begin_object()
+        w.field_str("phase", s.phase)
+        w.field_u64("block", s.block)
+        w.field_str("variant", s.variant)
+        write_json_finite_f64(mut w, "gpu_start_seconds", s.gpu_start_seconds)
+        write_json_finite_f64(mut w, "gpu_end_seconds", s.gpu_end_seconds)
+        write_json_finite_f64(mut w, "duration_ns", s.duration_ns)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("distributions_ns")
+    w.begin_object()
+    for i in 0u64..rep.distributions_ns.len() {
+        w.key(rep.distributions_ns[i].0)
+        write_distribution_json(mut w, rep.distributions_ns[i].1)
+    }
+    w.end_object()
+    w.key("pairs")
+    w.begin_array()
+    for i in 0u64..rep.pairs.len() {
+        let p = rep.pairs[i]
+        w.begin_object()
+        w.field_str("baseline", p.baseline)
+        w.field_str("candidate", p.candidate)
+        w.key("saved_ns")
+        write_distribution_json(mut w, p.saved_ns)
+        w.key("saved_percent")
+        write_distribution_json(mut w, p.saved_percent)
+        w.field_bool("same_metallib", p.same_metallib)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("cautions")
+    w.begin_array()
+    for i in 0u64..rep.cautions.len() {
+        w.str(rep.cautions[i])
+    }
+    w.end_array()
+    w.end_object()
+    let out: str = w.finish()
+    out
+}
+
+/// Format a minimal setup/argument error object matching `measure_cli.rs`.
+pub fn format_measure_error_json(msg: str) -> str {
+    let w = std.json.Writer.with_capacity(128u64)
+    w.begin_object()
+    w.field_str("schema", MEASURE_SCHEMA)
+    w.field_bool("complete", false)
+    w.field_str("error", msg)
+    w.end_object()
+    w.finish()
+}
+
+priv fn find_library_id(mut libs: Vec<(Vec<u8>, str)>, bytes: [u8], name: str) -> str {
+    for i in 0u64..libs.len() {
+        if std.bytes.eq(libs[i].0.view_of(), bytes) {
+            return libs[i].1.clone()
+        }
+    }
+    libs.push((copy_slice_to_vec(bytes), name.clone()))
+    name.clone()
+}
+
+priv fn variant_library_id(variants: [VariantMeta], name: str) -> Option<str> {
+    for i in 0u64..variants.len() {
+        if variants[i].name == name {
+            return .Some(variants[i].library_id.clone())
+        }
+    }
+    .None
+}
+
+priv fn lookup_series(times: [(str, Vec<f64>)], name: str) -> Option<u64> {
+    for i in 0u64..times.len() {
+        if times[i].0 == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn push_series_sample(mut times: Vec<(str, Vec<f64>)>, name: str, ns: f64) {
+    if lookup_series(times.view_of(), name) is .Some(idx) {
+        times[idx].1.push(ns)
+    } else {
+        times.push((name.clone(), [ns]))
+    }
+}
+
+priv fn env_var_enabled(v: Option<str>) -> bool {
+    match v {
+        .Some(s) => s != "0" && !s.is_empty()
+        .None => false
+    }
+}
+
+priv fn finalize_measure_summaries(
+    mut rep: MeasureReport,
+    times: Vec<(str, Vec<f64>)>,
+) {
+    let pair_defs: [(str, str); 6] = [
+        (VAR_RECORDED, VAR_REPEAT),
+        (VAR_RECORDED, VAR_DEFAULT),
+        (VAR_RECORDED, VAR_UNOPTIMIZED),
+        (VAR_UNOPTIMIZED, VAR_DEFAULT),
+        (VAR_RECORDED, VAR_LINEAR),
+        (VAR_LINEAR, VAR_DEFAULT),
+    ]
+    for i in 0u64..6u64 {
+        let (a, b) = pair_defs[i]
+        if lookup_series(times.view_of(), a) is .Some(ia) {
+            if lookup_series(times.view_of(), b) is .Some(ib) {
+                let same = if b == VAR_REPEAT {
+                    true
+                } else {
+                    match (variant_library_id(rep.variants.view_of(), a), variant_library_id(rep.variants.view_of(), b)) {
+                        (.Some(la), .Some(lb)) => la == lb
+                        _ => false
+                    }
+                }
+                if same && b != VAR_REPEAT {
+                    rep.cautions.push("$a and $b have byte-identical metallibs")
+                }
+                rep.pairs.push(MeasurePair.new(a, b, times[ia].1.view_of(), times[ib].1.view_of(), same))
+            }
+        }
+    }
+    let ctrl_p95: Option<f64> = .None
+    for i in 0u64..times.len() {
+        let d = MeasureDistribution.of(times[i].1.view_of())
+        if times[i].0 == VAR_CONTROL {
+            ctrl_p95 = .Some(d.p95)
+        }
+        rep.distributions_ns.push((times[i].0.clone(), d))
+    }
+    if rep.options.trials < 10u64 {
+        rep.cautions.push("fewer than ten trial blocks, treat as a smoke test")
+    }
+    if env_var_enabled(rep.host.mtl_debug_layer) {
+        rep.cautions.push("MTL_DEBUG_LAYER set, rerun without validation for performance")
+    }
+    if env_var_enabled(rep.host.mtl_shader_validation) {
+        rep.cautions.push("MTL_SHADER_VALIDATION set, rerun without validation for performance")
+    }
+    if !rep.pairs.is_empty() && rep.pairs[0].candidate == VAR_REPEAT {
+        if rep.pairs[0].saved_ns.median_ci95 is .Some(ci) {
+            if ci[0] > 0.0 || ci[1] < 0.0 {
+                rep.cautions.push("A/A median interval excludes zero")
+            }
+        }
+    }
+    if ctrl_p95 is .Some(cp95) {
+        for i in 0u64..rep.distributions_ns.len() {
+            let (name, d) = rep.distributions_ns[i]
+            if name != VAR_CONTROL && d.p50 <= cp95 {
+                rep.cautions.push("$name median is within the small-copy control's p95")
+            }
+        }
+    }
+}
+
+priv fn build_snapshot_capture_meta(s: DispatchSnapshot) -> MeasureCapture fails { DispatchError } {
+    let encoded = s.encode()?
+    let id = s.identity
+    let resources: Vec<CaptureResourceMeta> = Vec.with_capacity(s.resources.len())
+    for i in 0u64..s.resources.len() {
+        let r = s.resources[i]
+        let changed: u64 = 0u64
+        for bi in 0u64..r.before.len() {
+            if r.before[bi] != r.after[bi] { changed += 1u64 }
+        }
+        resources.push(CaptureResourceMeta {
+            resource_id: .None
+            bytes: r.before.len()
+            before_hash: shader_types.hash128(r.before.view_of())
+            expected_hash: shader_types.hash128(r.after.view_of())
+            changed_bytes: changed
+        })
+    }
+    .Snapshot {
+        snapshot_hash: shader_types.hash128(encoded.view_of()).to_hex()
+        recipe: id.recipe.to_hex()
+        shader: id.shader.to_hex()
+        device_key: id.device_key.to_hex()
+        device: id.device.clone()
+        dispatch_index: id.dispatch_index
+        dxil_hash: shader_types.hash128(s.dxil.view_of()).to_hex()
+        root_signature_hash: shader_types.hash128(s.root_signature.view_of()).to_hex()
+        groups: s.groups
+        threads: s.kernel.threads
+        pin_tg: id.pin_tg
+        immutable: id.immutable
+        specialization_generation: id.specialization_generation
+        scheduling: id.scheduling
+        resources: move resources
+    }
+}
+
+priv fn make_preflight_entry(name: str, comp: Comparison) -> PreflightEntry {
+    let res: Vec<PreflightResource> = Vec.with_capacity(comp.resources.len())
+    for i in 0u64..comp.resources.len() {
+        let rc = comp.resources[i]
+        res.push(PreflightResource {
+            actual_hash: rc.actual_hash
+            mismatches: rc.mismatches
+            unchanged_byte_mismatches: rc.mismatches_at_unchanged_bytes
+            first: rc.first
+        })
+    }
+    PreflightEntry { name: name.clone(), matched: comp.passed(), resources: move res }
+}
+
+priv fn candidate_variant_meta(name: str, layout: str, lib_id: str, c: CompiledCandidate) -> VariantMeta {
+    VariantMeta {
+        name: name.clone()
+        layout: layout.clone()
+        library_id: lib_id.clone()
+        metallib_hash: shader_types.hash128(c.kernel.metallib.view_of()).to_hex()
+        metallib_bytes: c.kernel.metallib.len()
+        entry: c.kernel.entry.clone()
+        needs_constants: c.kernel.needs_constants
+        constants: c.kernel.constants.clone()
+        tbuf_read_mask: c.kernel.tbuf_read_mask
+        tbuf_write_mask: c.kernel.tbuf_write_mask
+        producer: .Some(c.producer.as_str().clone())
+        key: .Some(c.key.to_hex())
+        route: .Some(c.route.clone())
+        namespace_tag: .Some(c.namespace_tag.clone())
+        persisted: .Some(c.persisted)
+        toolchain: .Some(c.toolchain.clone())
+        msl_hash: .Some(c.msl_hash.to_hex())
+    }
+}
+
+/// Paired GPU measurement of one trusted PFCDSP v1 snapshot.
+pub fn measure_snapshot(
+    s: DispatchSnapshot,
+    options: MeasureOptions,
+) -> MeasureReport needs { std.sys.Fs, std.sys.Env, std.sys.Process, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { DispatchError } {
+    if s.requires_guarded_replay() {
+        fail .Unsupported { message: "paired timing needs recorded execution. This snapshot requires guarded native replay" }
+    }
+    if options.warmup == 0u64 || options.trials == 0u64 {
+        fail .Invalid { message: "warmup and trials must both be positive" }
+    }
+    s.validate()?
+    let host = capture_host_metadata()?
+    let capture = build_snapshot_capture_meta(s)?
+    let rep = MeasureReport {
+        options: options.clone()
+        host
+        capture
+        variants: []
+        preflight: []
+        declines: []
+        error: .None
+        complete: false
+        samples: []
+        distributions_ns: []
+        pairs: []
+        cautions: []
+    }
+    let run_res: Result<(), DispatchError> = try {
+        rep.variants.push(VariantMeta {
+            name: VAR_RECORDED
+            layout: "compatible"
+            library_id: VAR_RECORDED
+            metallib_hash: shader_types.hash128(s.kernel.metallib.view_of()).to_hex()
+            metallib_bytes: s.kernel.metallib.len()
+            entry: s.kernel.entry.clone()
+            needs_constants: s.kernel.needs_constants
+            constants: s.kernel.constants.clone()
+            tbuf_read_mask: s.kernel.tbuf_read_mask
+            tbuf_write_mask: s.kernel.tbuf_write_mask
+            producer: .None, key: .None, route: .None, namespace_tag: .None,
+            persisted: .None, toolchain: .None, msl_hash: .None,
+        })
+        if !s.has_observable_writes() {
+            fail .Invalid { message: "no observable writes in capture, a no-op could match" }
+        }
+        let gpu = TimedDispatchReplay.new(s)?
+        defer gpu.destroy()
+        let libs: Vec<(Vec<u8>, str)> = [(copy_slice_to_vec(s.kernel.metallib.view_of()), VAR_RECORDED)]
+        let prepared: Vec<(str, u64)> = []
+
+        // Prepare native_default.
+        match (try compile_snapshot_native(s)) {
+            .Err(e) => rep.declines.push((VAR_DEFAULT, "preparation: ${e.message()}"))
+            .Ok(cand) => {
+                let lid = find_library_id(mut libs, cand.kernel.metallib.view_of(), VAR_DEFAULT)
+                rep.variants.push(candidate_variant_meta(VAR_DEFAULT, "compatible", lid, cand))
+                match (try gpu.prepare_kernel(cand.kernel, cand.reflection)) {
+                    .Ok(idx) => prepared.push((VAR_DEFAULT, idx))
+                    .Err(e) => rep.declines.push((VAR_DEFAULT, "preparation: ${e.message()}"))
+                }
+            }
+        }
+        // Prepare native_unoptimized.
+        match (try compile_snapshot_unoptimized(s)) {
+            .Err(e) => rep.declines.push((VAR_UNOPTIMIZED, "preparation: ${e.message()}"))
+            .Ok(cand) => {
+                let lid = find_library_id(mut libs, cand.kernel.metallib.view_of(), VAR_UNOPTIMIZED)
+                rep.variants.push(candidate_variant_meta(VAR_UNOPTIMIZED, "compatible", lid, cand))
+                match (try gpu.prepare_kernel(cand.kernel, cand.reflection)) {
+                    .Ok(idx) => prepared.push((VAR_UNOPTIMIZED, idx))
+                    .Err(e) => rep.declines.push((VAR_UNOPTIMIZED, "preparation: ${e.message()}"))
+                }
+            }
+        }
+        // Optional linear_msc control (MSC compiler is not shipped in Blood).
+        if options.linear_msc {
+            rep.declines.push((VAR_LINEAR, "preparation: MSC shader compiler is not shipped in Blood"))
+        }
+        libs.clear()
+
+        // Preflight recorded first.
+        let (rec_iv, rec_bytes) = try { gpu.sample(TIMED_VARIANT_RECORDED)? } catch {
+            e => fail .Metal { message: "recorded preflight: ${e.message()}" }
+        }
+        let rec_cmp = compare_snapshot(s, rec_bytes.view_of())?
+        rep.preflight.push(make_preflight_entry(VAR_RECORDED, rec_cmp))
+        if !rec_cmp.passed() {
+            fail .Invalid { message: "recorded preflight: postimage mismatch\n${rec_cmp.format()}" }
+        }
+        rep.samples.push(MeasureSample {
+            phase: "preflight", block: 0u64, variant: VAR_RECORDED,
+            gpu_start_seconds: rec_iv.start_seconds, gpu_end_seconds: rec_iv.end_seconds,
+            duration_ns: rec_iv.duration_ns(),
+        })
+
+        // Slot list: (variant_name, Some(variant_idx) | None for copy_4_bytes).
+        let slot_names: Vec<str> = [VAR_RECORDED, VAR_REPEAT, VAR_CONTROL]
+        let slot_kinds: Vec<Option<u64>> = [.Some(TIMED_VARIANT_RECORDED), .Some(TIMED_VARIANT_RECORDED), .None]
+        for pi in 0u64..prepared.len() {
+            let (vname, vidx) = prepared[pi]
+            match (try gpu.sample(vidx)) {
+                .Err(e) => rep.declines.push((vname.clone(), "preflight: ${e.message()}"))
+                .Ok((iv, bytes)) => {
+                    let cmp = compare_snapshot(s, bytes.view_of())?
+                    rep.preflight.push(make_preflight_entry(vname, cmp))
+                    if cmp.passed() {
+                        rep.samples.push(MeasureSample {
+                            phase: "preflight", block: 0u64, variant: vname.clone(),
+                            gpu_start_seconds: iv.start_seconds, gpu_end_seconds: iv.end_seconds,
+                            duration_ns: iv.duration_ns(),
+                        })
+                        slot_names.push(vname.clone())
+                        slot_kinds.push(.Some(vidx))
+                    } else {
+                        rep.declines.push((vname.clone(), "preflight: postimage mismatch\n${cmp.format()}"))
+                    }
+                }
+            }
+        }
+
+        let expected: Vec<Vec<u8>> = Vec.with_capacity(s.resources.len())
+        for i in 0u64..s.resources.len() {
+            expected.push(copy_slice_to_vec(s.resources[i].after.view_of()))
+        }
+        let perm: Vec<u64> = Vec.with_capacity(slot_names.len())
+        for i in 0u64..slot_names.len() { perm.push(i) }
+        let rng = MeasureOrder.new(options.seed)
+        let times: Vec<(str, Vec<f64>)> = []
+        let phases: [(str, u64); 2] = [("warmup", options.warmup), ("trial", options.trials)]
+        for ph_i in 0u64..2u64 {
+            let (phase, count) = phases[ph_i]
+            for block in 0u64..count {
+                rng.arrange(block, mut perm.items.slice_mut(0u64, perm.len()))
+                for oi in 0u64..perm.len() {
+                    let si = perm[oi]
+                    let vname = slot_names[si]
+                    let iv = match slot_kinds[si] {
+                        .None => try { gpu.control()? } catch {
+                            e => fail .Metal { message: "$phase block $block, $vname: ${e.message()}" }
+                        }
+                        .Some(vi) => match (try gpu.sample_checked(vi, expected.view_of())) {
+                            .Err(e) => fail .Metal { message: "$phase block $block, $vname: ${e.message()}" }
+                            .Ok(.Match(t)) => t
+                            .Ok(.Mismatch(bad)) => {
+                                let cmp = compare_snapshot(s, bad.view_of())?
+                                fail .Invalid { message: "$phase block $block, $vname: postimage mismatch\n${cmp.format()}" }
+                            }
+                        }
+                    }
+                    let ns = iv.duration_ns()
+                    rep.samples.push(MeasureSample {
+                        phase: phase.clone(), block, variant: vname.clone(),
+                        gpu_start_seconds: iv.start_seconds, gpu_end_seconds: iv.end_seconds,
+                        duration_ns: ns,
+                    })
+                    if phase == "trial" {
+                        push_series_sample(mut times, vname, ns)
+                    }
+                }
+            }
+        }
+        finalize_measure_summaries(mut rep, times)
+    }
+    if run_res is .Err(e) {
+        rep.error = .Some(e.message())
+        rep.distributions_ns.clear()
+        rep.pairs.clear()
+    }
+    rep.host.after = capture_host_conditions()
+    rep.complete = rep.error.is_none() && rep.declines.is_empty()
+    rep
+}

@@ -18,6 +18,11 @@ usage: d3d12-replay <trace> [modes] [options]
        d3d12-replay --pipeline-keys <trace|ShaderCache> [--pso-cache <root>]
        d3d12-replay --standalone-keys <trace|ShaderCache> [--target macos|ios|ios-simulator]
        d3d12-replay --compare-standalone <baseline> <candidate> [--target macos|ios|ios-simulator]
+       d3d12-replay --dispatch <snapshot> --inspect [--json]
+       d3d12-replay --dispatch <snapshot> [--root-msc | --linear-msc | --native | --native-unoptimized | --metallib <file> --entry <name>] [--json] [--repeat N]
+       d3d12-replay <trace> --dispatch <index> [--inspect | --dump | --native | --native-unoptimized | --metallib <file> --entry <name>] [--backend null|metal] [--json] [--repeat N]
+       d3d12-replay --measure-dispatch <snapshot> [--linear-msc] [--warmup N] [--trials N] [--seed N] [--label TEXT]
+       d3d12-replay <trace> --measure-dispatch <index> [--linear-msc] [--warmup N] [--trials N] [--seed N] [--label TEXT]
        d3d12-replay --dlss45-inspect [--dll <nvngx_dlss.dll>] [--json]
        d3d12-replay --dlss45-bench [--dll <nvngx_dlss.dll>] [--preset M|L|auto] [--precision auto|fast|half|exact] [--exposure auto|internal|game] [--render WxH] [--out WxH] [--ldr] [--warmup N] [--iters N] [--json]
        d3d12-replay --dlss45-compare [--dll <nvngx_dlss.dll>] [--preset M|L|auto] [--precision auto|fast|half|exact] [--exposure auto|internal|game] [--render WxH] [--out WxH] [--ldr] [--frames N] [--json]
@@ -34,6 +39,8 @@ modes (default: --stats):
   --shaders                 extract unique shader blobs, translate via native DXBC/DXIL, report hashes
   --replay                  ordered replay via --backend (default: null)
   --bench                   benchmark repeatable frame_ms (min/median/p95/max; implies --backend metal)
+  --dispatch <snap|index>   inspect, dump, or isolate-replay one direct compute dispatch (PFCDSP v1 snapshot or 0-based trace index)
+  --measure-dispatch <s|i>  paired Metal 4 GPU timing of one isolated compute dispatch (pfcdsp-measure/v1 JSON; warmup=3, trials=30, seed=1)
   --pipeline-keys           extract 128-bit KeyHasher pipeline keys as JSON
   --standalone-keys         extract 128-bit KeyHasher standalone stage keys as JSON
   --compare-standalone      compare standalone keys between two traces or sealed caches as JSON
@@ -72,14 +79,25 @@ options:
   --golden-frame N          0-based frame index to capture (default: last frame)
   --max-delta N             max per-channel/byte abs diff (0..255) for --golden (default: 0)
   --min-psnr DB             minimum PSNR in dB for --golden image/buffer comparison
-  --json                    emit strict RFC 8259 JSON (audit, passtiming, vendor/DLL audit, dlss45)
+  --json                    emit strict RFC 8259 JSON (audit, passtiming, vendor/DLL audit, dlss45, dispatch)
+  --inspect                 with --dispatch, validate and inspect without GPU execution
+  --native                  with --dispatch, compile and compare strict native DXIL candidate
+  --native-unoptimized      with --dispatch, compile and compare DXIL candidate with optional passes disabled
+  --root-msc                with --dispatch, recompile with captured root signature via MSC (honestly unavailable: MSC not shipped)
+  --linear-msc              with --dispatch/--measure-dispatch, linear-layout MSC control (honestly unavailable/declined: MSC not shipped)
+  --metallib <file>         with --dispatch, compare a candidate .metallib (requires --entry)
+  --entry <name>            with --dispatch --metallib, compute kernel entry point name
+  --repeat N                with --dispatch --json, repeat 2..=32 times and report readback drift (dispatch-repetitions.v1)
+  --trials N                with --measure-dispatch, measured trial block count (default: 30)
+  --seed N                  with --measure-dispatch, SplitMix64 block permutation seed (default: 1)
+  --label TEXT              with --measure-dispatch, optional operator label embedded in JSON
   --until N                 stop after record N (inclusive)
   --max-messages N          failures/warnings listed per category (default: 200)
   -h, --help                show this help text and exit
   -V, --version             show version and exit
 
 unsupported/deferred specialist flags (exits 2):
-  --dispatch, --measure-dispatch, --nr-bench, --nr-parity, --nr-compare
+  --nr-bench, --nr-parity, --nr-compare
 
 """
 
@@ -140,6 +158,8 @@ pub enum CliAction {
         do_json: bool = false
     }
     Dlss45(Dlss45Args)
+    Dispatch(DispatchCliArgs)
+    MeasureDispatch(MeasureCliArgs)
     Run {
         trace_path: str
         do_stats: bool
@@ -268,9 +288,7 @@ priv fn reject_inline(flag: str, inline: Option<str>) fails { CliParseError } {
 
 priv fn is_deferred_flag(flag: str) -> bool {
     match flag {
-        "--dispatch"
-            | "--measure-dispatch"
-            | "--nr-bench"
+        "--nr-bench"
             | "--nr-parity"
             | "--nr-compare" => true
         _ => false
@@ -301,7 +319,15 @@ priv fn flag_takes_value(flag: str) -> bool {
             | "--precision"
             | "--exposure"
             | "--render"
-            | "--frames" => true
+            | "--frames"
+            | "--dispatch"
+            | "--measure-dispatch"
+            | "--metallib"
+            | "--entry"
+            | "--repeat"
+            | "--trials"
+            | "--seed"
+            | "--label" => true
         _ => false
     }
 }
@@ -347,8 +373,54 @@ priv fn path_has_trace_ext(path: str) -> bool {
     ascii_lower_trim(path).ends_with(".trc")
 }
 
+priv fn find_dispatch_or_measure_flag(args: [str]) -> Option<(bool, u64)> fails { CliParseError } {
+    let found: Option<(bool, u64)> = .None
+    let skip_next = false
+    for i in 0u64..args.len() {
+        let arg = args[i]
+        if skip_next {
+            skip_next = false
+            continue
+        }
+        if arg == "--" {
+            break
+        }
+        let (flag, inline) = split_flag_eq(arg)
+        if flag == "--dispatch" || flag == "--measure-dispatch" {
+            if found.is_some() {
+                fail .Usage { message: "cannot specify multiple --dispatch / --measure-dispatch modes" }
+            }
+            found = .Some((flag == "--measure-dispatch", i))
+            if inline.is_none() {
+                skip_next = true
+            }
+            continue
+        }
+        if inline.is_none() && flag_takes_value(flag) {
+            skip_next = true
+        }
+    }
+    found
+}
+
 /// Parse CLI arguments (excluding program name `argv[0]`, matching `std.os.args()`).
 pub fn parse_args(args: [str]) -> CliAction fails { CliParseError } {
+    if !args.is_empty() {
+        let (first_flag, first_inline) = split_flag_eq(args[0])
+        if first_flag == "--dispatch" || first_flag == "--measure-dispatch" {
+            let sub: Vec<str> = Vec.with_capacity(args.len())
+            if first_inline is .Some(v) {
+                sub.push(v)
+            }
+            for i in 1u64..args.len() {
+                sub.push(args[i].clone())
+            }
+            if first_flag == "--measure-dispatch" {
+                return parse_measure_snapshot_args(sub.view_of())?
+            }
+            return parse_dispatch_snapshot_args(sub.view_of())?
+        }
+    }
     if find_dlss45_mode(args)? is .Some((dlss_mode, mode_idx)) {
         let rest: Vec<str> = Vec.with_capacity(if args.len() > 0u64 { args.len() - 1u64 } else { 0u64 })
         for i in 0u64..args.len() {
@@ -357,6 +429,65 @@ pub fn parse_args(args: [str]) -> CliAction fails { CliParseError } {
             }
         }
         return parse_dlss45_args(dlss_mode, rest.view_of())?
+    }
+    if find_dispatch_or_measure_flag(args)? is .Some((is_measure, flag_idx)) {
+        for i in 0u64..args.len() {
+            if args[i] == "-h" || args[i] == "--help" { return .Help }
+            if args[i] == "-V" || args[i] == "--version" { return .Version }
+        }
+        let (flag_name, inline) = split_flag_eq(args[flag_idx])
+        let idx_val: str = ""
+        let val_idx = flag_idx
+        if inline is .Some(v) {
+            idx_val = v
+        } else {
+            if flag_idx + 1u64 >= args.len() {
+                fail .Usage { message: "$flag_name needs a dispatch index or snapshot path" }
+            }
+            val_idx = flag_idx + 1u64
+            idx_val = args[val_idx].clone()
+        }
+        let trace_opt: Option<str> = .None
+        let rest: Vec<str> = []
+        let skip_next = false
+        for i in 0u64..args.len() {
+            if i == flag_idx || i == val_idx {
+                continue
+            }
+            let a = args[i]
+            if skip_next {
+                rest.push(a.clone())
+                skip_next = false
+                continue
+            }
+            if !a.starts_with("-") || a == "-" {
+                if trace_opt.is_some() {
+                    fail .Usage { message: "more than one trace given\n\n$USAGE" }
+                }
+                trace_opt = .Some(a.clone())
+                continue
+            }
+            let (fnm, finl) = split_flag_eq(a)
+            if is_deferred_flag(fnm) {
+                fail .Deferred { flag: fnm }
+            }
+            rest.push(a.clone())
+            if finl.is_none() && flag_takes_value(fnm) {
+                skip_next = true
+            }
+        }
+        match trace_opt {
+            .Some(tp) => return parse_trace_dispatch_or_measure(tp, is_measure, idx_val, rest.view_of())?
+            .None => {
+                let sub: Vec<str> = Vec.with_capacity(rest.len() + 1u64)
+                sub.push(idx_val)
+                for i in 0u64..rest.len() { sub.push(rest[i].clone()) }
+                if is_measure {
+                    return parse_measure_snapshot_args(sub.view_of())?
+                }
+                return parse_dispatch_snapshot_args(sub.view_of())?
+            }
+        }
     }
     let positionals: Vec<str> = []
     let do_stats = false
@@ -883,6 +1014,8 @@ pub fn run_args(
             }
         }
         .Dlss45(dlss_args) => run_dlss45_cli(dlss_args)
+        .Dispatch(disp_args) => run_dispatch_cli(disp_args)
+        .MeasureDispatch(meas_args) => run_measure_cli(meas_args)
         .Run {
             trace_path, do_stats, do_dump, do_audit, do_hazards, do_json, do_shaders,
             compile_metallib, no_compile, do_replay, do_bench, bench_iters, bench_warmup,

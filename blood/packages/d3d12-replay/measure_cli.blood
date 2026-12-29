@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// CLI argument parsing and execution for `d3d12-replay --measure-dispatch`
+/// (both standalone PFCDSP v1 snapshots and `AW2DTRC\0` trace dispatch indices).
+namespace d3d12_replay
+
+/// Target of a `--measure-dispatch` invocation.
+@derive(Eq, Show)
+pub enum MeasureTarget {
+    Snapshot { path: str }
+    Trace {
+        trace_path: str
+        dispatch_index: u64
+        strict: bool = false
+        until: Option<u64> = .None
+        target_resource: Option<u64> = .None
+    }
+}
+
+/// Parsed arguments for `--measure-dispatch`.
+@derive(Eq, Show)
+pub struct MeasureCliArgs {
+    pub target: MeasureTarget
+    pub options: MeasureOptions
+}
+
+priv fn parse_measure_options(
+    args: [str],
+    start: u64,
+    allow_trace_opts: bool,
+) -> (MeasureOptions, bool, Option<u64>, Option<u64>) fails { CliParseError } {
+    let opts = MeasureOptions {}
+    let strict = false
+    let until: Option<u64> = .None
+    let target_resource: Option<u64> = .None
+    let seen: Set<str> = Set.new()
+    let i = start
+    while i < args.len() {
+        let arg = args[i]
+        i += 1u64
+        let (flag, inline) = split_flag_eq(arg)
+        if !seen.insert(flag.clone()) {
+            fail .Usage { message: "repeated measurement option $flag" }
+        }
+        match flag {
+            "--linear-msc" => {
+                reject_inline("--linear-msc", inline)?
+                opts.linear_msc = true
+            }
+            "--warmup" => {
+                let val = take_value("--warmup", inline, args, mut i, "a value")?
+                opts.warmup = parse_u64_flag("--warmup", val)?
+            }
+            "--trials" => {
+                let val = take_value("--trials", inline, args, mut i, "a value")?
+                opts.trials = parse_u64_flag("--trials", val)?
+            }
+            "--seed" => {
+                let val = take_value("--seed", inline, args, mut i, "a value")?
+                opts.seed = parse_u64_flag("--seed", val)?
+            }
+            "--label" => {
+                let val = take_value("--label", inline, args, mut i, "a value")?
+                opts.label = .Some(val)
+            }
+            "--json" if allow_trace_opts => {
+                reject_inline("--json", inline)?
+            }
+            "--strict" if allow_trace_opts => {
+                reject_inline("--strict", inline)?
+                strict = true
+            }
+            "--until" if allow_trace_opts => {
+                let val = take_value("--until", inline, args, mut i, "a record index")?
+                until = .Some(parse_u64_flag("--until", val)?)
+            }
+            "--golden-target" if allow_trace_opts => {
+                let val = take_value("--golden-target", inline, args, mut i, "a resource ID")?
+                target_resource = .Some(parse_u64_hex_or_dec("--golden-target", val)?)
+            }
+            _ => fail .Usage { message: "unknown measurement option $arg" }
+        }
+    }
+    (opts, strict, until, target_resource)
+}
+
+/// Parse standalone `--measure-dispatch <snapshot> [options]` (after stripping `--measure-dispatch`).
+pub fn parse_measure_snapshot_args(args: [str]) -> CliAction fails { CliParseError } {
+    for i in 0u64..args.len() {
+        if args[i] == "-h" || args[i] == "--help" {
+            return .Help
+        }
+        if args[i] == "-V" || args[i] == "--version" {
+            return .Version
+        }
+    }
+    if args.is_empty() || args[0].is_empty() {
+        fail .Usage { message: "--measure-dispatch needs a trusted PFCDSP snapshot" }
+    }
+    let file = args[0].clone()
+    let (opts, _, _, _) = parse_measure_options(args, 1u64, false)?
+    .MeasureDispatch(MeasureCliArgs {
+        target: .Snapshot { path: file }
+        options: opts
+    })
+}
+
+/// Format declines list concisely for the incomplete-measurement stderr line.
+priv fn format_declines_summary(declines: [(str, str)]) -> str {
+    let out: str = "{"
+    for i in 0u64..declines.len() {
+        if i > 0u64 { out.push(", ") }
+        out.push("${declines[i].0}: ${declines[i].1}")
+    }
+    out.push("}")
+    out
+}
+
+/// Execute a parsed `--measure-dispatch` command and return captured stdout/stderr/exit code.
+pub fn run_measure_cli(
+    args: MeasureCliArgs,
+) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let res: Result<MeasureReport, DispatchError> = match args.target {
+        .Snapshot { path } => try {
+            let snap = DispatchSnapshot.load(path)?
+            measure_snapshot(snap, args.options)?
+        }
+        .Trace { trace_path, dispatch_index, strict, until, target_resource } => {
+            try measure_trace_dispatch(trace_path, dispatch_index, args.options, strict, until, target_resource)
+        }
+    }
+    match res {
+        .Err(e) => {
+            let msg = e.message()
+            let json = format_measure_error_json(msg)
+            CliOutput {
+                exit_code: EXIT_RUNTIME_ERROR
+                stdout: "$json\n"
+                stderr: "error: $msg\n"
+            }
+        }
+        .Ok(rep) => {
+            let json = rep.to_json()
+            if rep.error is .Some(err_msg) {
+                CliOutput {
+                    exit_code: EXIT_RUNTIME_ERROR
+                    stdout: "$json\n"
+                    stderr: "error: $err_msg\n"
+                }
+            } else if !rep.complete {
+                CliOutput {
+                    exit_code: EXIT_RUNTIME_ERROR
+                    stdout: "$json\n"
+                    stderr: "error: incomplete measurement, see JSON declines: ${format_declines_summary(rep.declines.view_of())}\n"
+                }
+            } else {
+                CliOutput.ok("$json\n")
+            }
+        }
+    }
+}

@@ -1,0 +1,624 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Unit and live Metal 4 (`MTL_DEBUG_LAYER=1`) regression tests for
+/// `d3d12-replay --dispatch` and `--measure-dispatch` (both PFCDSP v1 snapshots
+/// and `AW2DTRC\0` call traces).
+namespace d3d12_replay
+
+priv fn dm_build_two_dispatch_trace(val_a: f32, val_b: f32) -> Vec<u8> fails { trace_format.TraceError } {
+    let rs_blob = (try gen_cs_rs_blob()).ok() ?? []
+    let cs_blob = (try gen_cs_blob()).ok() ?? []
+    let w = trace_format.Writer.new()
+    let t: u64 = 100
+    let qd = gen_queue_desc(0u32)
+    let sv_hd = gen_desc_heap(d3d12_resources.DESC_HEAP_TYPE_CBV_SRV_UAV, 1u32, d3d12_resources.DESC_HEAP_FLAG_SHADER_VISIBLE)
+    let hp_def = gen_heap_props(d3d12_types.HEAP_TYPE_DEFAULT)
+    let uav_desc = gen_buf_desc(1024u64, d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+    let uav_view = gen_uav_buf_desc(2u32, 0u64, 64u32)
+    let sv_heap: u64 = 0x1710
+    let sv_cpu: u64 = 0x1_0000
+    let sv_gpu: u64 = 0x2_0000
+    let uav_id: u64 = 0x2200
+
+    w.write(.CreateDevice { device: GEN_DEV, feature_level: 0xC100 }, 0, t)?
+    t += 10
+    w.write(.CreateCommandQueue { device: GEN_DEV, queue: GEN_QUEUE, desc: qd.view_of() }, 0, t)?
+    t += 10
+    w.write(.CreateCommandAllocator { device: GEN_DEV, allocator: GEN_ALLOC, list_type: 0 }, 0, t)?
+    t += 10
+    w.write(.CreateRootSignature { device: GEN_DEV, root_signature: GEN_RS, blob: rs_blob.view_of() }, 0, t)?
+    t += 10
+    w.write(.CreateComputePipelineState { device: GEN_DEV, pso: GEN_PSO, root_signature: GEN_RS, cs: cs_blob.view_of(), flags: 0 }, 0, t)?
+    t += 10
+    w.write(.CreateDescriptorHeap { device: GEN_DEV, heap: sv_heap, desc: sv_hd.view_of(), cpu_start: sv_cpu, gpu_start: sv_gpu }, 0, t)?
+    t += 10
+    w.write(.CreateCommittedResource {
+        device: GEN_DEV, resource: uav_id, heap_properties: hp_def.view_of(), heap_flags: 0,
+        desc: uav_desc.view_of(), initial_state: d3d12_resources.STATE_UNORDERED_ACCESS,
+        clear_value: .None, gpu_va: 0xCAFE_0000_1000,
+    }, 0, t)?
+    t += 10
+    w.write(.CreateUnorderedAccessView { resource: uav_id, counter: 0, desc: .Some(uav_view.view_of()), dest: sv_cpu }, 0, t)?
+    t += 10
+    w.write(.CreateCommandList { device: GEN_DEV, list: GEN_LIST, list_type: 0, allocator: GEN_ALLOC, initial_pso: 0 }, 0, t)?
+    t += 10
+    w.write(.Close { list: GEN_LIST }, 0, t)?
+    t += 10
+
+    let heaps_b = trace_format.U64s.encode_slice([sv_heap])
+    let heaps_u = trace_format.U64s.from_bytes(heaps_b.view_of())?
+    let ca_b = trace_format.U32s.encode_slice([std.f32.to_bits(val_a), 0x1122_3344u32, 0x2233_4455u32, 0x3344_5566u32])
+    let ca_u = trace_format.U32s.from_bytes(ca_b.view_of())?
+    let cb_b = trace_format.U32s.encode_slice([std.f32.to_bits(val_b), 0x1122_3344u32, 0x2233_4455u32, 0x3344_5566u32])
+    let cb_u = trace_format.U32s.from_bytes(cb_b.view_of())?
+    let uav_b = gen_uav_barrier(uav_id)
+    let exec_b = trace_format.U64s.encode_slice([GEN_LIST])
+    let exec_u = trace_format.U64s.from_bytes(exec_b.view_of())?
+
+    w.write(.Reset { list: GEN_LIST, allocator: GEN_ALLOC, pso: GEN_PSO }, 0, t)?
+    t += 10
+    w.write(.SetDescriptorHeaps { list: GEN_LIST, heaps: heaps_u }, 0, t)?
+    t += 10
+    w.write(.SetComputeRootSignature { list: GEN_LIST, root_signature: GEN_RS }, 0, t)?
+    t += 10
+    w.write(.SetRootDescriptorTable { list: GEN_LIST, compute: true, param: 1, gpu_handle: sv_gpu }, 0, t)?
+    t += 10
+    w.write(.Marker { list: GEN_LIST, kind: 0, text: "pass_a" }, 0, t)?
+    t += 10
+    w.write(.SetRoot32BitConstants { list: GEN_LIST, compute: true, param: 0, dest_offset: 0, values: ca_u }, 0, t)?
+    t += 10
+    w.write(.Dispatch { list: GEN_LIST, x: 1, y: 1, z: 1 }, 0, t)?
+    t += 10
+    w.write(.Marker { list: GEN_LIST, kind: 1, text: "" }, 0, t)?
+    t += 10
+    w.write(.ResourceBarrier { list: GEN_LIST, barriers: uav_b.view_of() }, 0, t)?
+    t += 10
+    w.write(.Marker { list: GEN_LIST, kind: 0, text: "pass_b" }, 0, t)?
+    t += 10
+    w.write(.SetRoot32BitConstants { list: GEN_LIST, compute: true, param: 0, dest_offset: 0, values: cb_u }, 0, t)?
+    t += 10
+    w.write(.Dispatch { list: GEN_LIST, x: 1, y: 1, z: 1 }, 0, t)?
+    t += 10
+    w.write(.Marker { list: GEN_LIST, kind: 1, text: "" }, 0, t)?
+    t += 10
+    w.write(.Close { list: GEN_LIST }, 0, t)?
+    t += 10
+    w.write(.ExecuteCommandLists { queue: GEN_QUEUE, lists: exec_u }, 0, t)?
+    t += 10
+    w.write(.FrameEnd { frame: 0 }, 0, t)?
+    w.into_vec()
+}
+
+test "dispatch compare_bytes, byte_outcomes, extents, and readback_drift match legacy semantics" {
+    // 1. All 27 triples across [0, 1, 255].
+    let vals: [u8; 3] = [0u8, 1u8, 255u8]
+    let input: Vec<u8> = []
+    let expected: Vec<u8> = []
+    let actual: Vec<u8> = []
+    for ai in 0u64..3u64 {
+        for bi in 0u64..3u64 {
+            for ci in 0u64..3u64 {
+                let a = vals[ai]
+                let b = vals[bi]
+                let c = vals[ci]
+                input.push(a)
+                expected.push(b)
+                actual.push(c)
+                let bo = compare_bytes([a], [b], [c]).byte_outcomes()
+                assert bo.all_equal == (if a == b && b == c { 1u64 } else { 0u64 })
+                assert bo.reproduced_change == (if a != b && b == c { 1u64 } else { 0u64 })
+                assert bo.changed_only_in_replay == (if a == b && b != c { 1u64 } else { 0u64 })
+                assert bo.retained_input == (if a != b && a == c { 1u64 } else { 0u64 })
+                assert bo.all_distinct == (if a != b && a != c && b != c { 1u64 } else { 0u64 })
+            }
+        }
+    }
+    let r = compare_bytes(input.view_of(), expected.view_of(), actual.view_of())
+    assert r.mismatches == 18u64
+    assert r.changed_in_capture == 18u64
+    assert r.first is .Some(d) && d.offset == 1u64
+    assert r.byte_outcomes() == ByteOutcomes {
+        all_equal: 3u64, reproduced_change: 6u64, changed_only_in_replay: 6u64,
+        retained_input: 6u64, all_distinct: 6u64,
+    }
+
+    // 2. Drift detects byte differences even when mismatch counts & extents match.
+    let orig: [u8; 8] = [0u8; 8]
+    let a: [u8; 8] = [1u8, 2u8, 3u8, 0u8, 5u8, 6u8, 0u8, 8u8]
+    let b: [u8; 8] = [3u8, 2u8, 4u8, 0u8, 3u8, 7u8, 0u8, 9u8]
+    let left = compare_bytes(orig, orig, a)
+    let right = compare_bytes(orig, orig, b)
+    assert left.mismatches == right.mismatches
+    assert left.mismatch_extent == right.mismatch_extent
+    let drift_opt = readback_drift(a, b)?
+    assert drift_opt is .Some(dr)
+        && dr.count == 5u64
+        && dr.extent == ByteExtent { start: 0u64, end: 8u64, runs: 4u64 }
+        && dr.first == Difference { offset: 0u64, expected: 1u8, actual: 3u8 }
+    assert readback_drift(a, a)?.is_none()
+    assert readback_drift(b"", b"")?.is_none()
+    assert (try readback_drift(a, b[0u64..7u64])) is .Err(_)
+
+    // 3. compute_drift_summary caps details at 64 without truncating totals.
+    let n = 65u64
+    let fa: Vec<Vec<u8>> = []
+    let fb: Vec<Vec<u8>> = []
+    let crs: Vec<ResourceComparison> = []
+    for _ in 0u64..n {
+        fa.push([0u8])
+        fb.push([1u8])
+        crs.push(compare_bytes([0u8], [0u8], [1u8]))
+    }
+    let cmp = Comparison { resources: move crs }
+    let ds = compute_drift_summary(fa.view_of(), fb.view_of(), cmp)?
+    assert ds.bytes == 65u64 && ds.resources == 65u64
+    assert ds.details.len() == 64u64 && ds.omitted_details == 1u64
+    let txt = cmp.format()
+    assert txt.contains("WARNING: no bytes changed") && txt.contains("MISMATCH")
+}
+
+test "measure order, distribution, median sign CI, pair, and GpuInterval match legacy semantics" {
+    // 1. Deterministic reversed-pair complete blocks.
+    let rng0 = MeasureOrder.new(0u64)
+    let rng0b = MeasureOrder.new(0u64)
+    let rng1 = MeasureOrder.new(1u64)
+    let s0: [u64; 6] = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64]
+    let s0b: [u64; 6] = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64]
+    let s1: [u64; 6] = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64]
+    rng0.arrange(0u64, mut s0)
+    rng0b.arrange(0u64, mut s0b)
+    rng1.arrange(0u64, mut s1)
+    let same_seed = true
+    let diff_seed = false
+    for i in 0u64..6u64 {
+        if s0[i] != s0b[i] { same_seed = false }
+        if s0[i] != s1[i] { diff_seed = true }
+    }
+    assert same_seed && diff_seed
+    let even_copy: [u64; 6] = [s0[0], s0[1], s0[2], s0[3], s0[4], s0[5]]
+    rng0.arrange(1u64, mut s0)
+    for i in 0u64..6u64 {
+        assert s0[i] == even_copy[5u64 - i]
+    }
+
+    // 2. Distribution and exact binomial sign CI.
+    let d = MeasureDistribution.of([10.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 1000.0])
+    assert d.n == 10u64
+    assert std.f64.abs(d.p50 - 6.5) < 1e-12
+    assert std.f64.abs(d.mad - 2.5) < 1e-12
+    assert d.median_ci95 is .Some(ci) && ci[0] == 3.0 && ci[1] == 10.0
+    assert d.p95 > 500.0
+    assert median_sign_ci95([0.0, 0.0, 0.0, 0.0, 0.0]).is_none()
+    assert median_sign_ci95([2.0, 2.0, 2.0, 2.0, 2.0, 2.0]) is .Some(c6) && c6[0] == 2.0 && c6[1] == 2.0
+
+    let big: Vec<f64> = Vec.with_capacity(2000u64)
+    for i in 0u64..2000u64 { big.push(i.to_f64()) }
+    assert median_sign_ci95(big.view_of()) is .Some(cb) && cb[0] == 955.0 && cb[1] == 1044.0
+
+    // 3. Paired savings use paired observations within each block.
+    let pair = MeasurePair.new("a", "b", [1.0, 10.0, 100.0], [9.0, 8.0, 98.0], false)
+    assert std.f64.abs(pair.saved_ns.p50 - 2.0) < 1e-12
+    assert std.f64.abs(pair.saved_percent.p50 - 2.0) < 1e-12
+    assert pair.saved_ns.median_ci95.is_none()
+
+    // 4. Invalid GPU intervals rejected.
+    let bad_ivs: [(f64, f64); 5] = [
+        (0.0, 1.0),
+        (1.0, 1.0),
+        (2.0, 1.0),
+        (0.0 / 0.0, 2.0),
+        (1.0, 1.0 / 0.0),
+    ]
+    for i in 0u64..5u64 {
+        let (s, e) = bad_ivs[i]
+        assert (try (GpuInterval { start_seconds: s, end_seconds: e }).checked()) is .Err(_)
+    }
+    assert (try (GpuInterval { start_seconds: 10.0, end_seconds: 10.001 }).checked()) is .Ok(_)
+}
+
+test "dispatch packed footprint layout matches D32S8 array and BC6H 3D expectations" {
+    let ds = d3d12_types.ResourceDesc {
+        dimension: d3d12_types.DIM_TEXTURE2D
+        width: 7u64
+        height: 5u32
+        depth_or_array_size: 2u16
+        mip_levels: 2u16
+        format: 20u32
+        sample_count: 1u32
+    }
+    let fp_ds = compute_dispatch_footprint(ds)?
+    assert fp_ds.packed_size == 410u64
+    assert fp_ds.planes.len() == 2u64
+    assert fp_ds.planes[0].slice_bytes == 164u64
+    assert fp_ds.planes[0].mips[1].offset == 140u64
+    assert fp_ds.planes[1].offset == 328u64
+    assert fp_ds.planes[1].mips[0].row_bytes == 7u64
+    assert fp_ds.planes[1].mips[1].offset == 35u64
+
+    let vol = d3d12_types.ResourceDesc {
+        dimension: d3d12_types.DIM_TEXTURE3D
+        width: 7u64
+        height: 5u32
+        depth_or_array_size: 3u16
+        mip_levels: 2u16
+        format: 95u32
+        sample_count: 1u32
+    }
+    let fp_v = compute_dispatch_footprint(vol)?
+    assert fp_v.packed_size == 208u64
+    assert fp_v.array_size == 1u32
+    assert fp_v.planes[0].mips[0].row_bytes == 32u64
+    assert fp_v.planes[0].mips[0].rows == 2u32
+    assert fp_v.planes[0].mips[0].depth == 3u32
+    assert fp_v.planes[0].mips[1].offset == 192u64
+    assert fp_v.planes[0].mips[1].block_bytes == 16u64
+    assert fp_v.planes[0].mips[1].depth == 1u32
+}
+
+test "dispatch and measure-dispatch CLI parsing validates options and keeps --nr-* deferred" {
+    // Snapshot mode --dispatch
+    assert (parse_args(["--dispatch", "snap.pfd"])?) is .Dispatch(d0) && d0.mode is .Recorded && !d0.do_json
+    assert (parse_args(["--dispatch", "snap.pfd", "--inspect", "--json"])?) is .Dispatch(d1) && d1.mode is .Inspect && d1.do_json
+    assert (parse_args(["--dispatch", "snap.pfd", "--native", "--json", "--repeat", "4"])?) is .Dispatch(d2) && d2.mode is .Native && d2.repeat == .Some(4u64)
+    assert (parse_args(["--dispatch", "snap.pfd", "--native-unoptimized"])?) is .Dispatch(d3) && d3.mode is .Unoptimized
+    assert (parse_args(["--dispatch", "snap.pfd", "--root-msc"])?) is .Dispatch(d4) && d4.mode is .RootMsc
+    assert (parse_args(["--dispatch", "snap.pfd", "--linear-msc"])?) is .Dispatch(d5) && d5.mode is .LinearMsc
+    assert (parse_args(["--dispatch", "snap.pfd", "--metallib", "a.metallib", "--entry", "cs_main"])?) is .Dispatch(d6) && d6.mode is .Library { .. }
+    assert (parse_args(["--dispatch", "--help"])?) is .Help
+    assert (parse_args(["--dispatch", "-V"])?) is .Version
+
+    // Invalid --dispatch snapshot invocations
+    assert (try parse_args(["--dispatch"])) is .Err(.Usage { .. })
+    assert (try parse_args(["--dispatch", "s", "--repeat", "1", "--json"])) is .Err(.Usage { .. })
+    assert (try parse_args(["--dispatch", "s", "--repeat", "33", "--json"])) is .Err(.Usage { .. })
+    assert (try parse_args(["--dispatch", "s", "--repeat", "2"])) is .Err(.Usage { .. })
+    assert (try parse_args(["--dispatch", "s", "--inspect", "--json", "--repeat", "2"])) is .Err(.Usage { .. })
+    assert (try parse_args(["--dispatch", "s", "--native", "--linear-msc"])) is .Err(.Usage { .. })
+    assert (try parse_args(["--dispatch", "s", "--metallib", "a"])) is .Err(.Usage { .. })
+    assert (try parse_args(["--dispatch", "s", "--entry", "e"])) is .Err(.Usage { .. })
+    assert (try parse_args(["--dispatch", "s", "--native", "--metallib", "a", "--entry", "e"])) is .Err(.Usage { .. })
+    assert (try parse_args(["--dispatch", "s", "--json", "--json"])) is .Err(.Usage { .. })
+    assert (try parse_args(["--dispatch", "s", "--bogus"])) is .Err(.Usage { .. })
+
+    // Trace mode --dispatch
+    assert (parse_args(["a.trc", "--dispatch", "2", "--inspect", "--json"])?) is .Dispatch(dt)
+        && dt.target is .Trace { dispatch_index: 2u64, .. }
+    assert (parse_args(["a.trc", "--dispatch", "0", "--dump"])?) is .Dispatch(dd)
+        && dd.target is .Trace { dump: true, .. }
+    assert (try parse_args(["a.trc", "--dispatch", "abc"])) is .Err(.Usage { .. })
+
+    // Snapshot & trace --measure-dispatch
+    assert (parse_args(["--measure-dispatch", "file", "--trials", "17", "--seed", "0", "--warmup", "2", "--linear-msc", "--label", "busy"])?) is .MeasureDispatch(m0)
+        && m0.options.trials == 17u64 && m0.options.seed == 0u64 && m0.options.warmup == 2u64
+        && m0.options.linear_msc && m0.options.label == .Some("busy")
+    assert (parse_args(["--measure-dispatch", "--help"])?) is .Help
+    assert (parse_args(["a.trc", "--measure-dispatch", "1", "--warmup", "1", "--trials", "2"])?) is .MeasureDispatch(mt)
+        && mt.target is .Trace { dispatch_index: 1u64, .. }
+    assert (try parse_args(["--measure-dispatch"])) is .Err(.Usage { .. })
+    assert (try parse_args(["--measure-dispatch", "file", "--native"])) is .Err(.Usage { .. })
+    assert (try parse_args(["--measure-dispatch", "file", "--seed"])) is .Err(.Usage { .. })
+    assert (try parse_args(["--measure-dispatch", "file", "--trials", "-1"])) is .Err(.Usage { .. })
+    assert (try parse_args(["--measure-dispatch", "file", "--warmup", "1", "--warmup", "2"])) is .Err(.Usage { .. })
+
+    // --nr-* remain deferred
+    assert (try parse_args(["--nr-bench"])) is .Err(.Deferred { flag: "--nr-bench" })
+    assert (try parse_args(["--nr-parity"])) is .Err(.Deferred { flag: "--nr-parity" })
+    assert (try parse_args(["--nr-compare"])) is .Err(.Deferred { flag: "--nr-compare" })
+    assert (try parse_args(["a.trc", "--nr-bench"])) is .Err(.Deferred { flag: "--nr-bench" })
+}
+
+test "dispatch and measure-dispatch reject bad files, symlinks, and checksum errors honestly" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, ReplaySha256Ffi, dlss45_metal.Dlss45Sha256Ffi } {
+        let trc = generate_trace("compute")?
+        std.sys.Fs.write("/compute.trc", trc)?
+        let bogus: Vec<u8> = [0x01u8, 0x02u8, 0x03u8]
+        std.sys.Fs.write("/bad.pfd", bogus)?
+        std.sys.Fs.symlink("/bad.pfd", "/link.pfd")?
+        std.sys.Fs.make_dir_all("/dir.pfd")?
+
+        // Missing file -> exit 1
+        let m1 = run_args(["--dispatch", "/nope.pfd", "--inspect"])
+        assert m1.exit_code == EXIT_RUNTIME_ERROR
+        let m1j = run_args(["--dispatch", "/nope.pfd", "--inspect", "--json"])
+        assert m1j.exit_code == EXIT_RUNTIME_ERROR
+        let doc1 = parse_strict_json(m1j.stdout)?
+        assert doc1.root().get("schema") is .Some(sv) && sv.as_str() == .Some(DISPATCH_INSPECT_SCHEMA)
+        assert doc1.root().get("status") is .Some(st) && st.as_str() == .Some("error")
+
+        // Symlink and dir refused
+        assert run_args(["--dispatch", "/link.pfd", "--inspect"]).exit_code == EXIT_RUNTIME_ERROR
+        assert run_args(["--dispatch", "/dir.pfd", "--inspect"]).exit_code == EXIT_RUNTIME_ERROR
+        assert run_args(["--measure-dispatch", "/link.pfd"]).exit_code == EXIT_RUNTIME_ERROR
+
+        // AW2DTRC passed to standalone --dispatch gives clear hint
+        let hint = run_args(["--dispatch", "/compute.trc", "--inspect"])
+        assert hint.exit_code == EXIT_RUNTIME_ERROR && hint.stderr.contains("AW2DTRC")
+
+        // PFCDSP magic + valid checksum over empty payload -> truncated error
+        let trunc_b = std.bytes.Bytes.new()
+        trunc_b.push_bytes(DISPATCH_MAGIC)
+        shader_types.hash128(trunc_b.view_of()).append_le(mut trunc_b)
+        assert (try DispatchSnapshot.decode_with_checksum(trunc_b.view_of())) is .Err(.Invalid { message }) && message.contains("truncated")
+
+        // Flipped checksum byte -> checksum mismatch
+        let bad_cs = std.bytes.Bytes.into_vec(move trunc_b)
+        bad_cs[bad_cs.len() - 1u64] ^= 0xFFu8
+        assert (try DispatchSnapshot.decode_with_checksum(bad_cs.view_of())) is .Err(.Invalid { message }) && message.contains("checksum mismatch")
+
+        // --measure-dispatch setup error emits JSON envelope with complete=false
+        let me = run_args(["/compute.trc", "--measure-dispatch", "0", "--warmup", "0", "--trials", "1"])
+        assert me.exit_code == EXIT_RUNTIME_ERROR
+        let med = parse_strict_json(me.stdout)?
+        assert med.root().get("schema") is .Some(ms) && ms.as_str() == .Some(MEASURE_SCHEMA)
+        assert med.root().get("complete") is .Some(mc) && mc.as_bool() == .Some(false)
+    }
+}
+
+test "live Metal 4 trace --dispatch inspect, dump, replay, isolation, repeat, and errors" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, ReplaySha256Ffi, dlss45_metal.Dlss45Sha256Ffi } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let tmp = std.r#test.TempDir.with_prefix("d3d12_disp_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let trc_path = "${tmp.path()}/two.trc"
+        let trc_bytes = dm_build_two_dispatch_trace(3.5f32, 9.25f32)?
+        std.sys.Fs.write(trc_path, trc_bytes)?
+
+        // 1. Inspect text & JSON (no GPU)
+        let itxt = run_args([trc_path.clone(), "--dispatch", "1", "--inspect"])
+        assert itxt.exit_code == EXIT_OK
+        assert itxt.stdout.contains("dispatch 1/2") && itxt.stdout.contains("pass_b")
+        let ijs = run_args([trc_path.clone(), "--dispatch", "0", "--inspect", "--json"])
+        assert ijs.exit_code == EXIT_OK
+        let idoc = parse_strict_json(ijs.stdout)?
+        assert idoc.root().get("schema") is .Some(sv) && sv.as_str() == .Some(TRACE_DISPATCH_INSPECT_SCHEMA)
+        assert idoc.root().get("total_dispatches") is .Some(td) && td.as_u64() == .Some(2u64)
+        assert idoc.root().get("marker") is .Some(mk) && mk.as_str() == .Some("pass_a")
+
+        // 2. Dump text & JSON
+        let djs = run_args([trc_path.clone(), "--dispatch", "0", "--dump", "--json"])
+        assert djs.exit_code == EXIT_OK
+        let ddoc = parse_strict_json(djs.stdout)?
+        assert ddoc.root().get("records") is .Some(_)
+
+        // 3. Null backend validation-only isolation
+        let null_out = run_args([trc_path.clone(), "--dispatch", "0", "--backend", "null"])
+        assert null_out.exit_code == EXIT_OK && null_out.stdout.contains("replay (null backend)")
+
+        // 4. Live Metal 4 isolated dispatch 0 vs dispatch 1 (distinct hashes proving isolation!)
+        let r0 = run_args([trc_path.clone(), "--dispatch", "0", "--json"])
+        assert r0.exit_code == EXIT_OK
+        let r0d = parse_strict_json(r0.stdout)?
+        assert r0d.root().get("schema") is .Some(s0) && s0.as_str() == .Some(DISPATCH_COMPARE_SCHEMA)
+        assert r0d.root().get("status") is .Some(st0) && st0.as_str() == .Some("match")
+        let r0_rec = r0d.root().get("recorded")
+        assert r0_rec is .Some(rv0) && rv0.get("changed_in_capture") is .Some(ch0) && (ch0.as_u64() ?? 0u64) > 0u64
+
+        let r1 = run_args([trc_path.clone(), "--dispatch", "1", "--json"])
+        assert r1.exit_code == EXIT_OK
+        let r1d = parse_strict_json(r1.stdout)?
+        assert r1d.root().get("status") is .Some(st1) && st1.as_str() == .Some("match")
+        // Verify dispatch 0 and dispatch 1 produced distinct UAV actual hashes (not overwritten by pass_b in r0).
+        let t0 = run_args([trc_path.clone(), "--dispatch", "0"])
+        assert t0.exit_code == EXIT_OK && t0.stdout.contains("changed=896")
+        let t1 = run_args([trc_path.clone(), "--dispatch", "1"])
+        assert t1.exit_code == EXIT_OK && t1.stdout.contains("changed=128")
+        assert t0.stdout != t1.stdout
+
+        // 5. --repeat 3 --json determinism report
+        let rep = run_args([trc_path.clone(), "--dispatch", "0", "--json", "--repeat", "3"])
+        assert rep.exit_code == EXIT_OK
+        let repd = parse_strict_json(rep.stdout)?
+        assert repd.root().get("schema") is .Some(rs) && rs.as_str() == .Some(DISPATCH_REPEAT_SCHEMA)
+        assert repd.root().get("status") is .Some(rst) && rst.as_str() == .Some("match")
+        assert repd.root().get("repetitions") is .Some(rv)
+            && rv.get("recorded") is .Some(rr)
+            && rr.get("complete") is .Some(cp) && cp.as_bool() == .Some(true)
+            && rr.get("stable") is .Some(stb) && stb.as_bool() == .Some(true)
+
+        // 6. Out-of-range dispatch index and honest unshipped MSC refusal
+        let oob = run_args([trc_path.clone(), "--dispatch", "2"])
+        assert oob.exit_code == EXIT_RUNTIME_ERROR && oob.stderr.contains("out of range")
+        let msc_r = run_args([trc_path.clone(), "--dispatch", "0", "--root-msc"])
+        assert msc_r.exit_code == EXIT_RUNTIME_ERROR && msc_r.stderr.contains("MSC")
+        let msc_l = run_args([trc_path, "--dispatch", "0", "--linear-msc"])
+        assert msc_l.exit_code == EXIT_RUNTIME_ERROR && msc_l.stderr.contains("MSC")
+    }
+}
+
+test "live Metal 4 trace --measure-dispatch emits real pfcdsp-measure/v1 GPU timing and honest MSC decline" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, ReplaySha256Ffi, dlss45_metal.Dlss45Sha256Ffi } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let tmp = std.r#test.TempDir.with_prefix("d3d12_meas_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let trc_path = "${tmp.path()}/compute.trc"
+        let trc_bytes = generate_trace("compute")?
+        std.sys.Fs.write(trc_path, trc_bytes)?
+
+        let out = run_args([trc_path.clone(), "--measure-dispatch", "0", "--warmup", "1", "--trials", "2", "--seed", "42", "--label", "smoke"])
+        assert out.exit_code == EXIT_OK
+        let doc = parse_strict_json(out.stdout)?
+        let root = doc.root()
+        assert root.get("schema") is .Some(sv) && sv.as_str() == .Some(MEASURE_SCHEMA)
+        assert root.get("complete") is .Some(cv) && cv.as_bool() == .Some(true)
+        assert root.get("error") is .Some(ev) && ev.is_null()
+        assert root.get("distributions_ns") is .Some(dists)
+            && dists.get("recorded") is .Some(dr) && dr.get("p50") is .Some(p50r) && (p50r.as_f64() ?? 0.0) > 0.0
+            && dists.get("recorded_repeat") is .Some(_)
+            && dists.get("copy_4_bytes") is .Some(dc) && dc.get("p50") is .Some(p50c) && (p50c.as_f64() ?? 0.0) > 0.0
+
+        // --linear-msc must honestly decline and return exit 1 with complete=false.
+        let msc = run_args([trc_path, "--measure-dispatch", "0", "--warmup", "1", "--trials", "2", "--linear-msc"])
+        assert msc.exit_code == EXIT_RUNTIME_ERROR
+        assert msc.stderr.contains("incomplete measurement")
+        let mdoc = parse_strict_json(msc.stdout)?
+        assert mdoc.root().get("complete") is .Some(mc) && mc.as_bool() == .Some(false)
+        let dec = mdoc.root().get("declines")
+        assert dec is .Some(dv) && dv.get("linear_msc") is .Some(_)
+    }
+}
+
+test "live Metal 4 PFCDSP v1 snapshot encode, inspect, match, mismatch, native, and measure round-trip" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, ReplaySha256Ffi, dlss45_metal.Dlss45Sha256Ffi } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        if discover_metal_toolchain_safe() is .Err(_) {
+            // Host without Xcode metal/metallib cannot compile a fresh DXIL fixture into MTLB.
+            return
+        }
+        let fx_candidates: [str; 3] = [
+            "../tests/fixtures/d3d12-replay/words.cs.dxil",
+            "../../../tests/fixtures/d3d12-replay/words.cs.dxil",
+            "tests/fixtures/d3d12-replay/words.cs.dxil",
+        ]
+        let dxil_opt: Option<Vec<u8>> = .None
+        for i in 0u64..3u64 {
+            if (try std.sys.Fs.read_regular_bounded_nofollow(fx_candidates[i], 1024u64 * 1024u64)) is .Ok(b) {
+                dxil_opt = .Some(std.bytes.Bytes.into_vec(move b))
+                break
+            }
+        }
+        let .Some(dxil) = dxil_opt else { assert false }
+        let rs_desc = dxbc_core.RootSignatureDesc {
+            version: .V1_1
+            flags: 0u32
+            parameters: [
+                dxbc_core.RootParameter {
+                    visibility: d3d12_pipeline.VISIBILITY_ALL
+                    kind: .DescriptorTable([
+                        dxbc_core.DescriptorRange {
+                            range_type: .Uav
+                            num_descriptors: 2u32
+                            base_shader_register: 0u32
+                            register_space: 0u32
+                            flags: 0u32
+                            offset_in_descriptors_from_table_start: 0u32
+                        },
+                    ])
+                },
+            ]
+            static_samplers: []
+        }
+        let rts0 = rs_desc.to_rts0()?
+        let cand = compile_dxil_compute_candidate(dxil.view_of(), rs_desc, false)?
+        let recipe = compute_snapshot_recipe_key(rs_desc, dxil.view_of(), true, false)?
+        let buf_desc = d3d12_types.ResourceDesc {
+            dimension: d3d12_types.DIM_BUFFER
+            width: 64u64
+            height: 1u32
+            depth_or_array_size: 1u16
+            mip_levels: 1u16
+            sample_count: 1u32
+            layout: 1u32
+            flags: d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+        }
+        let before_u0: Vec<u8> = std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(64u64))
+        let before_u1: Vec<u8> = std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(64u64))
+        // Seed placeholder snapshot to capture real GPU output on first run (after == before initially).
+        let base_snap = DispatchSnapshot {
+            identity: DispatchIdentity {
+                recipe
+                shader: shader_types.hash128(cand.kernel.metallib.view_of())
+                device_key: shader_types.Hash128.zero()
+                device: "Apple Silicon"
+                pin_tg: true
+                immutable: false
+            }
+            dxil: copy_slice_to_vec(dxil.view_of())
+            root_signature: copy_slice_to_vec(rts0.view_of())
+            kernel: cand.kernel
+            groups: [1u32, 1u32, 1u32]
+            root: std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(8u64))
+            bindings: [
+                .Table {
+                    index: 0u32
+                    descriptor: .Buffer { resource: 0u32, offset: 0u64, metadata: dxbc_core.buffer_metadata_word_uav(64u64, false), texture: .None, origin: .None }
+                },
+                .Table {
+                    index: 1u32
+                    descriptor: .Buffer { resource: 1u32, offset: 0u64, metadata: dxbc_core.buffer_metadata_word_uav(64u64, true), texture: .None, origin: .None }
+                },
+            ]
+            resources: [
+                DispatchResourceImage { desc: buf_desc, before: copy_slice_to_vec(before_u0.view_of()), after: copy_slice_to_vec(before_u0.view_of()) },
+                DispatchResourceImage { desc: buf_desc, before: copy_slice_to_vec(before_u1.view_of()), after: copy_slice_to_vec(before_u1.view_of()) },
+            ]
+        }
+        // Encode/decode round-trip and inspect JSON.
+        let enc = base_snap.encode()?
+        let (dec, cs) = DispatchSnapshot.decode_with_checksum(enc.view_of())?
+        assert dec == base_snap
+        let tmp = std.r#test.TempDir.with_prefix("d3d12_pfd_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let pfd_path = "${tmp.path()}/snap.pfd"
+        std.sys.Fs.write(pfd_path, enc)?
+        let insp = run_args(["--dispatch", pfd_path.clone(), "--inspect", "--json"])
+        assert insp.exit_code == EXIT_OK
+        let idoc = parse_strict_json(insp.stdout)?
+        assert idoc.root().get("snapshot_checksum") is .Some(sc) && sc.as_str() == .Some(cs.to_hex())
+        assert idoc.root().get("schema") is .Some(sch) && sch.as_str() == .Some(DISPATCH_INSPECT_SCHEMA)
+        let itxt = run_args(["--dispatch", pfd_path, "--inspect"])
+        assert itxt.exit_code == EXIT_OK && itxt.stdout.contains("recipe=${recipe.to_hex()}")
+
+        // Execute live on Metal 4 to populate exact postimages, verify real InterlockedAdd output,
+        // then re-encode and verify MATCH + --repeat + --native + --native-unoptimized + --metallib + --measure-dispatch + MISMATCH.
+        let live_after = execute_snapshot_kernel(base_snap, .None, .None)?
+        assert live_after.len() == 2u64
+        assert port_bytes.read_u32_le(live_after[0].view_of(), 0u64)? == 1u32
+        assert port_bytes.read_u32_le(live_after[0].view_of(), 28u64)? == 8u32
+        base_snap.resources[0].after = copy_slice_to_vec(live_after[0].view_of())
+        base_snap.resources[1].after = copy_slice_to_vec(live_after[1].view_of())
+        let match_path = "${tmp.path()}/match.pfd"
+        std.sys.Fs.write(match_path, base_snap.encode()?)?
+        let m_out = run_args(["--dispatch", match_path.clone(), "--json", "--repeat", "2"])
+        assert m_out.exit_code == EXIT_OK
+        let mdoc = parse_strict_json(m_out.stdout)?
+        assert mdoc.root().get("schema") is .Some(ms) && ms.as_str() == .Some(DISPATCH_REPEAT_SCHEMA)
+        assert mdoc.root().get("status") is .Some(mst) && mst.as_str() == .Some("match")
+
+        // --native and --native-unoptimized match on the same DXIL snapshot.
+        let nat_out = run_args(["--dispatch", match_path.clone(), "--native", "--json"])
+        assert nat_out.exit_code == EXIT_OK
+        let ndoc = parse_strict_json(nat_out.stdout)?
+        assert ndoc.root().get("status") is .Some(nst) && nst.as_str() == .Some("match")
+        assert ndoc.root().get("candidate_artifact") is .Some(nca) && !nca.is_null()
+
+        let unopt_out = run_args(["--dispatch", match_path.clone(), "--native-unoptimized", "--json"])
+        assert unopt_out.exit_code == EXIT_OK
+        let udoc = parse_strict_json(unopt_out.stdout)?
+        assert udoc.root().get("status") is .Some(ust) && ust.as_str() == .Some("match")
+
+        // --metallib + --entry candidate match.
+        let mtlb_path = "${tmp.path()}/cand.metallib"
+        std.sys.Fs.write(mtlb_path, copy_slice_to_vec(base_snap.kernel.metallib.view_of()))?
+        let lib_out = run_args(["--dispatch", match_path.clone(), "--metallib", mtlb_path, "--entry", base_snap.kernel.entry.clone(), "--json"])
+        assert lib_out.exit_code == EXIT_OK
+        let ldoc = parse_strict_json(lib_out.stdout)?
+        assert ldoc.root().get("status") is .Some(lst) && lst.as_str() == .Some("match")
+
+        // --root-msc / --linear-msc honestly fail on unshipped MSC.
+        assert run_args(["--dispatch", match_path.clone(), "--root-msc"]).exit_code == EXIT_RUNTIME_ERROR
+        assert run_args(["--dispatch", match_path.clone(), "--linear-msc"]).exit_code == EXIT_RUNTIME_ERROR
+
+        // --measure-dispatch on PFCDSP v1 snapshot exercises recorded + native_default + native_unoptimized + copy_4_bytes.
+        let ms_out = run_args(["--measure-dispatch", match_path, "--warmup", "1", "--trials", "2", "--seed", "7"])
+        assert ms_out.exit_code == EXIT_OK
+        let msdoc = parse_strict_json(ms_out.stdout)?
+        assert msdoc.root().get("complete") is .Some(msc) && msc.as_bool() == .Some(true)
+        assert msdoc.root().get("distributions_ns") is .Some(md)
+            && md.get("recorded") is .Some(_)
+            && md.get("recorded_repeat") is .Some(_)
+            && md.get("copy_4_bytes") is .Some(_)
+            && md.get("native_default") is .Some(_)
+            && md.get("native_unoptimized") is .Some(_)
+
+        // Flip 1 byte in postimage -> honest MISMATCH exit 1.
+        base_snap.resources[0].after[0] ^= 0x5Au8
+        let bad_path = "${tmp.path()}/mismatch.pfd"
+        std.sys.Fs.write(bad_path, base_snap.encode()?)?
+        let mm_out = run_args(["--dispatch", bad_path, "--json"])
+        assert mm_out.exit_code == EXIT_RUNTIME_ERROR
+        let mmdoc = parse_strict_json(mm_out.stdout)?
+        assert mmdoc.root().get("status") is .Some(mmst) && mmst.as_str() == .Some("mismatch")
+    }
+}

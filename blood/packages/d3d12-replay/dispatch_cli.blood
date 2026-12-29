@@ -1,0 +1,1430 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// CLI parsing, report formatting, and execution for `d3d12-replay --dispatch`
+/// (both standalone PFCDSP v1 snapshots and `AW2DTRC\0` trace dispatch indices).
+///
+/// Mirrors `archive/legacy-rust:crates/d3d12-replay/src/dispatch_cli*`:
+/// - `dispatch-inspection.v1` JSON (and human text) for `--inspect [--json]`
+/// - `dispatch-comparison.v1` JSON (and human text) for recorded / candidate runs
+/// - `dispatch-repetitions.v1` JSON for `--repeat 2..=32 --json`
+/// - Honest failures on guarded snapshots, unshipped MSC (`--root-msc`/`--linear-msc`),
+///   missing files, symlinks, out-of-range dispatch indices, and readback mismatches.
+namespace d3d12_replay
+
+/// Canonical JSON schemas for `--dispatch`.
+pub const DISPATCH_INSPECT_SCHEMA: str = "dispatch-inspection.v1"
+pub const DISPATCH_COMPARE_SCHEMA: str = "dispatch-comparison.v1"
+pub const DISPATCH_REPEAT_SCHEMA: str = "dispatch-repetitions.v1"
+pub const TRACE_DISPATCH_INSPECT_SCHEMA: str = "trace-dispatch-inspection.v1"
+
+priv const MAX_DRIFT_DETAILS: u64 = 64u64
+
+/// Selected `--dispatch` sub-mode.
+@derive(Eq, Show)
+pub enum DispatchMode {
+    Inspect
+    Recorded
+    Native
+    Unoptimized
+    RootMsc
+    LinearMsc
+    Library { path: str, entry: str }
+}
+
+/// Canonical lowercase mode label matching legacy `dispatch_cli.rs`.
+pub fn DispatchMode.name(m: DispatchMode) -> str {
+    match m {
+        .Inspect => "inspect"
+        .Recorded => "recorded"
+        .Native => "native"
+        .Unoptimized => "native-unoptimized"
+        .RootMsc => "root-msc"
+        .LinearMsc => "linear-msc"
+        .Library { .. } => "metallib"
+    }
+}
+
+/// Target of a `--dispatch` invocation.
+@derive(Eq, Show)
+pub enum DispatchTarget {
+    Snapshot { path: str }
+    Trace {
+        trace_path: str
+        dispatch_index: u64
+        dump: bool = false
+        backend: BackendKind = .Metal
+        strict: bool = false
+        until: Option<u64> = .None
+        target_resource: Option<u64> = .None
+    }
+}
+
+/// Parsed arguments for `--dispatch`.
+@derive(Eq, Show)
+pub struct DispatchCliArgs {
+    pub target: DispatchTarget
+    pub mode: DispatchMode
+    pub do_json: bool = false
+    pub repeat: Option<u64> = .None
+}
+
+priv fn parse_dispatch_subopts(
+    args: [str],
+    start: u64,
+    allow_trace_opts: bool,
+) -> (DispatchMode, bool, Option<u64>, bool, BackendKind, bool, Option<u64>, Option<u64>) fails { CliParseError } {
+    let do_json = false
+    let selected: Option<DispatchMode> = .None
+    let repeat: Option<u64> = .None
+    let library: Option<str> = .None
+    let entry: Option<str> = .None
+    let dump = false
+    let backend_opt: Option<BackendKind> = .None
+    let strict = false
+    let until: Option<u64> = .None
+    let target_resource: Option<u64> = .None
+    let i = start
+    while i < args.len() {
+        let arg = args[i]
+        i += 1u64
+        let (flag, inline) = split_flag_eq(arg)
+        match flag {
+            "--json" => {
+                reject_inline("--json", inline)?
+                if do_json { fail .Usage { message: "unknown, conflicting or repeated dispatch option $arg" } }
+                do_json = true
+            }
+            "--repeat" => {
+                if repeat.is_some() { fail .Usage { message: "unknown, conflicting or repeated dispatch option $arg" } }
+                let val = take_value("--repeat", inline, args, mut i, "a count")?
+                let n = parse_u64_flag("--repeat", val)?
+                if n < DISPATCH_REPEAT_MIN || n > DISPATCH_REPEAT_MAX {
+                    fail .Usage { message: "--repeat requires 2 to 32 executions" }
+                }
+                repeat = .Some(n)
+            }
+            "--inspect" => {
+                reject_inline("--inspect", inline)?
+                if selected.is_some() { fail .Usage { message: "unknown, conflicting or repeated dispatch option $arg" } }
+                selected = .Some(.Inspect)
+            }
+            "--linear-msc" => {
+                reject_inline("--linear-msc", inline)?
+                if selected.is_some() { fail .Usage { message: "unknown, conflicting or repeated dispatch option $arg" } }
+                selected = .Some(.LinearMsc)
+            }
+            "--root-msc" => {
+                reject_inline("--root-msc", inline)?
+                if selected.is_some() { fail .Usage { message: "unknown, conflicting or repeated dispatch option $arg" } }
+                selected = .Some(.RootMsc)
+            }
+            "--native" => {
+                reject_inline("--native", inline)?
+                if selected.is_some() { fail .Usage { message: "unknown, conflicting or repeated dispatch option $arg" } }
+                selected = .Some(.Native)
+            }
+            "--native-unoptimized" => {
+                reject_inline("--native-unoptimized", inline)?
+                if selected.is_some() { fail .Usage { message: "unknown, conflicting or repeated dispatch option $arg" } }
+                selected = .Some(.Unoptimized)
+            }
+            "--metallib" => {
+                if library.is_some() { fail .Usage { message: "unknown, conflicting or repeated dispatch option $arg" } }
+                let val = take_value("--metallib", inline, args, mut i, "a file")?
+                if val.is_empty() { fail .Usage { message: "--metallib path must not be empty" } }
+                library = .Some(val)
+            }
+            "--entry" => {
+                if entry.is_some() { fail .Usage { message: "unknown, conflicting or repeated dispatch option $arg" } }
+                let val = take_value("--entry", inline, args, mut i, "a name")?
+                if val.is_empty() { fail .Usage { message: "--entry name must not be empty" } }
+                entry = .Some(val)
+            }
+            "--dump" if allow_trace_opts => {
+                reject_inline("--dump", inline)?
+                dump = true
+            }
+            "--replay" if allow_trace_opts => {
+                reject_inline("--replay", inline)?
+            }
+            "--strict" if allow_trace_opts => {
+                reject_inline("--strict", inline)?
+                strict = true
+            }
+            "--backend" if allow_trace_opts => {
+                if backend_opt.is_some() { fail .Usage { message: "unknown, conflicting or repeated dispatch option $arg" } }
+                let val = take_value("--backend", inline, args, mut i, "null|metal")?
+                match BackendKind.parse(val) {
+                    .Some(k) => backend_opt = .Some(k)
+                    .None => fail .Usage { message: "unknown backend '$val' (expected 'null' or 'metal')" }
+                }
+            }
+            "--until" if allow_trace_opts => {
+                let val = take_value("--until", inline, args, mut i, "a record index")?
+                until = .Some(parse_u64_flag("--until", val)?)
+            }
+            "--golden-target" if allow_trace_opts => {
+                let val = take_value("--golden-target", inline, args, mut i, "a resource ID")?
+                target_resource = .Some(parse_u64_hex_or_dec("--golden-target", val)?)
+            }
+            _ => fail .Usage { message: "unknown, conflicting or repeated dispatch option $arg" }
+        }
+    }
+    let mode: DispatchMode = match (selected, library, entry) {
+        (m_opt, .None, .None) => m_opt ?? .Recorded
+        (.None, .Some(p), .Some(e)) => .Library { path: p, entry: e }
+        _ => fail .Usage { message: "--metallib FILE and --entry NAME must be used together and without other modes" }
+    }
+    if repeat.is_some() {
+        let mode_ok = mode is .Recorded | .Native | .Unoptimized
+        if !do_json || !mode_ok {
+            fail .Usage { message: "--repeat requires --json and recorded, --native or --native-unoptimized replay" }
+        }
+    }
+    let backend = backend_opt ?? .Metal
+    (mode, do_json, repeat, dump, backend, strict, until, target_resource)
+}
+
+/// Parse standalone `--dispatch <snapshot> [options]` (after stripping `--dispatch`).
+pub fn parse_dispatch_snapshot_args(args: [str]) -> CliAction fails { CliParseError } {
+    for i in 0u64..args.len() {
+        if args[i] == "-h" || args[i] == "--help" {
+            return .Help
+        }
+        if args[i] == "-V" || args[i] == "--version" {
+            return .Version
+        }
+    }
+    if args.is_empty() || args[0].is_empty() {
+        fail .Usage { message: "--dispatch needs a snapshot path" }
+    }
+    let file = args[0].clone()
+    let (mode, do_json, repeat, _, _, _, _, _) = parse_dispatch_subopts(args, 1u64, false)?
+    .Dispatch(DispatchCliArgs {
+        target: .Snapshot { path: file }
+        mode
+        do_json
+        repeat
+    })
+}
+
+/// Parse trace-scoped `<trace> --dispatch <index> [options]` or `<trace> --measure-dispatch <index> [options]`.
+pub fn parse_trace_dispatch_or_measure(
+    trace_path: str,
+    is_measure: bool,
+    index_raw: str,
+    rest: [str],
+) -> CliAction fails { CliParseError } {
+    let flag = if is_measure { "--measure-dispatch" } else { "--dispatch" }
+    let idx = parse_u64_flag(flag, index_raw)?
+    if is_measure {
+        let (opts, strict, until, target_resource) = parse_measure_options(rest, 0u64, true)?
+        return .MeasureDispatch(MeasureCliArgs {
+            target: .Trace { trace_path: trace_path.clone(), dispatch_index: idx, strict, until, target_resource }
+            options: opts
+        })
+    }
+    let (mode, do_json, repeat, dump, backend, strict, until, target_resource) = parse_dispatch_subopts(rest, 0u64, true)?
+    .Dispatch(DispatchCliArgs {
+        target: .Trace { trace_path: trace_path.clone(), dispatch_index: idx, dump, backend, strict, until, target_resource }
+        mode
+        do_json
+        repeat
+    })
+}
+
+// ---- JSON writers shared by snapshot and trace reports -----------------------------------------
+
+priv fn write_u32_slice_array(mut w: std.json.Writer, vals: [u32]) {
+    w.begin_array()
+    for i in 0u64..vals.len() {
+        w.u64(vals[i].to_u64())
+    }
+    w.end_array()
+}
+
+priv fn write_extent_opt(mut w: std.json.Writer, key: str, ext: Option<ByteExtent>) {
+    match ext {
+        .None => w.field_null(key)
+        .Some(e) => {
+            w.key(key)
+            w.begin_object()
+            w.field_u64("start", e.start)
+            w.field_u64("end", e.end)
+            w.field_u64("runs", e.runs)
+            w.end_object()
+        }
+    }
+}
+
+priv fn write_diff_opt(mut w: std.json.Writer, key: str, diff: Option<Difference>) {
+    match diff {
+        .None => w.field_null(key)
+        .Some(d) => {
+            w.key(key)
+            w.begin_object()
+            w.field_u64("offset", d.offset)
+            w.field_u64("expected", d.expected.to_u64())
+            w.field_u64("actual", d.actual.to_u64())
+            w.end_object()
+        }
+    }
+}
+
+priv fn write_comparison_json(mut w: std.json.Writer, c: Comparison) {
+    let retained: u64 = 0u64
+    let changed: u64 = 0u64
+    let total_mm: u64 = 0u64
+    for i in 0u64..c.resources.len() {
+        retained += c.resources[i].bytes
+        changed += c.resources[i].changed_in_capture
+        total_mm += c.resources[i].mismatches
+    }
+    w.begin_object()
+    w.field_bool("matched", c.passed())
+    w.field_u64("retained_bytes", retained)
+    w.field_u64("changed_in_capture", changed)
+    w.field_u64("total_mismatches", total_mm)
+    w.key("resources")
+    w.begin_array()
+    for i in 0u64..c.resources.len() {
+        let r = c.resources[i]
+        let bo = r.byte_outcomes()
+        w.begin_object()
+        w.field_u64("id", i)
+        w.field_u64("bytes", r.bytes)
+        w.field_u64("changed_in_capture", r.changed_in_capture)
+        write_extent_opt(mut w, "capture_extent", r.capture_extent)
+        w.field_u64("mismatches", r.mismatches)
+        write_extent_opt(mut w, "mismatch_extent", r.mismatch_extent)
+        w.field_u64("mismatches_at_unchanged_bytes", r.mismatches_at_unchanged_bytes)
+        w.key("byte_outcomes")
+        w.begin_object()
+        w.field_u64("all_equal", bo.all_equal)
+        w.field_u64("reproduced_change", bo.reproduced_change)
+        w.field_u64("changed_only_in_replay", bo.changed_only_in_replay)
+        w.field_u64("retained_input", bo.retained_input)
+        w.field_u64("all_distinct", bo.all_distinct)
+        w.end_object()
+        w.field_str("actual_hash", r.actual_hash.to_hex())
+        write_diff_opt(mut w, "first", r.first)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+/// One resource's drift summary within a repetition run.
+@derive(Eq, Show)
+pub struct DriftDetail {
+    pub id: u64
+    pub bytes: u64
+    pub extent: ByteExtent
+    pub first: Difference
+    pub actual_hash: shader_types.Hash128
+    pub mismatches_vs_capture: u64
+}
+
+/// Aggregate drift from execution 1 for one subsequent execution.
+@derive(Eq, Show)
+pub struct DriftSummary {
+    pub bytes: u64
+    pub resources: u64
+    pub omitted_details: u64
+    pub details: Vec<DriftDetail>
+}
+
+/// Compute bounded drift summary (`MAX_DRIFT_DETAILS = 64`) without truncating totals.
+pub fn compute_drift_summary(
+    first: [Vec<u8>],
+    current: [Vec<u8>],
+    checked: Comparison,
+) -> DriftSummary fails { DispatchError } {
+    if first.len() != current.len() || current.len() != checked.resources.len() {
+        fail .Invalid { message: "wrong resource count between executions" }
+    }
+    let bytes: u64 = 0u64
+    let resources: u64 = 0u64
+    let details: Vec<DriftDetail> = []
+    for i in 0u64..first.len() {
+        let rc = checked.resources[i]
+        if rc.bytes != current[i].len() {
+            fail .Invalid { message: "wrong comparison size for resource $i" }
+        }
+        if readback_drift(first[i].view_of(), current[i].view_of())? is .Some(d) {
+            bytes += d.count
+            resources += 1u64
+            if details.len() < MAX_DRIFT_DETAILS {
+                details.push(DriftDetail {
+                    id: i
+                    bytes: d.count
+                    extent: d.extent
+                    first: d.first
+                    actual_hash: rc.actual_hash
+                    mismatches_vs_capture: rc.mismatches
+                })
+            }
+        }
+    }
+    DriftSummary { bytes, resources, omitted_details: resources - details.len(), details: move details }
+}
+
+/// One run entry inside a repetition series.
+@derive(Eq, Show)
+pub struct RepeatRunEntry {
+    pub index: u64
+    pub matches_capture: bool
+    pub mismatches: u64
+    pub drift_from_first: Option<DriftSummary>
+}
+
+/// Repetition series state for `recorded` or `candidate` in `dispatch-repetitions.v1`.
+@derive(Eq, Show)
+pub struct RepeatSeries {
+    pub complete: bool = false
+    pub stable: Option<bool> = .None
+    pub matches_capture: Option<bool> = .None
+    pub runs: Vec<RepeatRunEntry> = []
+}
+
+priv fn write_repeat_series_json(mut w: std.json.Writer, s: RepeatSeries) {
+    w.begin_object()
+    w.field_bool("complete", s.complete)
+    match s.stable { .Some(b) => w.field_bool("stable", b), .None => w.field_null("stable") }
+    match s.matches_capture { .Some(b) => w.field_bool("matches_capture", b), .None => w.field_null("matches_capture") }
+    w.key("runs")
+    w.begin_array()
+    for i in 0u64..s.runs.len() {
+        let run = s.runs[i]
+        w.begin_object()
+        w.field_u64("index", run.index)
+        w.field_bool("matches_capture", run.matches_capture)
+        w.field_u64("mismatches", run.mismatches)
+        match run.drift_from_first {
+            .None => w.field_null("drift_from_first")
+            .Some(ds) => {
+                w.key("drift_from_first")
+                w.begin_object()
+                w.field_u64("bytes", ds.bytes)
+                w.field_u64("resources", ds.resources)
+                w.field_u64("omitted_details", ds.omitted_details)
+                w.key("details")
+                w.begin_array()
+                for di in 0u64..ds.details.len() {
+                    let dt = ds.details[di]
+                    w.begin_object()
+                    w.field_u64("id", dt.id)
+                    w.field_u64("bytes", dt.bytes)
+                    w.key("extent")
+                    w.begin_object()
+                    w.field_u64("start", dt.extent.start)
+                    w.field_u64("end", dt.extent.end)
+                    w.field_u64("runs", dt.extent.runs)
+                    w.end_object()
+                    w.key("first")
+                    w.begin_object()
+                    w.field_u64("offset", dt.first.offset)
+                    w.field_u64("initial", dt.first.expected.to_u64())
+                    w.field_u64("actual", dt.first.actual.to_u64())
+                    w.end_object()
+                    w.field_str("actual_hash", dt.actual_hash.to_hex())
+                    w.field_u64("mismatches_vs_capture", dt.mismatches_vs_capture)
+                    w.end_object()
+                }
+                w.end_array()
+                w.end_object()
+            }
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+priv struct CandidateArtifactMeta {
+    producer: Option<str>
+    key: Option<shader_types.Hash128>
+    metallib: shader_types.Hash128
+    entry: str
+}
+
+priv struct DispatchReportDoc {
+    mode: str
+    repeat_requested: Option<u64> = .None
+    snapshot_checksum: Option<str> = .None
+    replay_device: Option<str> = .None
+    recorded_skipped: bool = false
+    recorded: Option<Comparison> = .None
+    candidate_artifact: Option<CandidateArtifactMeta> = .None
+    candidate: Option<Comparison> = .None
+    rep_recorded: Option<RepeatSeries> = .None
+    rep_candidate: Option<RepeatSeries> = .None
+    differences: Vec<str> = []
+}
+
+priv fn write_snapshot_capture_summary(
+    mut w: std.json.Writer,
+    s: DispatchSnapshot,
+    slots: [DispatchSlot],
+) {
+    let id = s.identity
+    let pf = s.projection_flags(slots)
+    w.begin_object()
+    w.field_str("recipe", id.recipe.to_hex())
+    w.field_str("shader", id.shader.to_hex())
+    w.field_str("device_key", id.device_key.to_hex())
+    w.field_str("capture_device", id.device)
+    w.field_u64("index", id.dispatch_index)
+    w.field_str("dxil", shader_types.hash128(s.dxil.view_of()).to_hex())
+    w.field_str("root_signature", shader_types.hash128(s.root_signature.view_of()).to_hex())
+    w.field_str("metallib", shader_types.hash128(s.kernel.metallib.view_of()).to_hex())
+    w.field_str("entry", s.kernel.entry)
+    w.key("groups")
+    write_u32_3_array(mut w, s.groups)
+    w.key("threads")
+    write_u32_3_array(mut w, s.kernel.threads)
+    w.field_bool("guarded_native_required", s.requires_guarded_replay())
+    w.field_u64("unwritten_raw_slots", s.unwritten_raw_slots())
+    w.field_u64("fixed_null_texture_slots", s.fixed_null_texture_slots())
+    w.field_u64("omitted_texture_slots", s.omitted_texture_slots())
+    w.field_u64("unwritten_texture_slots", s.unwritten_texture_slots())
+    w.field_u64("explicit_null_texture_slots", s.explicit_null_texture_slots())
+    w.field_u64("explicit_null_texture_uavs", s.null_texture_uavs())
+    w.field_bool("single_cube_projection", pf.cube)
+    w.field_bool("single_cube_array_projection", pf.cube_array)
+    w.field_bool("single_slice_projection", pf.slice)
+    w.field_bool("single_image_projection", pf.image)
+    w.field_bool("array_uav_projection", pf.array_uav)
+    w.end_object()
+}
+
+priv fn write_view_desc_json(mut w: std.json.Writer, key: str, vd: Option<DispatchViewDesc>) {
+    match vd {
+        .None => w.field_null(key)
+        .Some(.Default) => {
+            w.key(key)
+            w.begin_object()
+            w.field_str("kind", "default")
+            w.end_object()
+        }
+        .Some(.Explicit(words)) => {
+            w.key(key)
+            w.begin_object()
+            w.field_str("kind", "explicit")
+            w.key("words")
+            write_u32_slice_array(mut w, words)
+            w.end_object()
+        }
+    }
+}
+
+priv fn write_descriptor_json(mut w: std.json.Writer, d: DispatchDescriptor) {
+    w.begin_object()
+    match d {
+        .ZeroFixedSrv { untouched } => {
+            w.field_str("kind", "zero_fixed_srv")
+            w.field_bool("untouched", untouched)
+        }
+        .NullOtherSrv(words) => {
+            w.field_str("kind", "null_other_srv")
+            w.key("words")
+            write_u32_slice_array(mut w, words)
+        }
+        .OmittedTextures(count) => {
+            w.field_str("kind", "omitted_textures")
+            w.field_u64("count", count.to_u64())
+        }
+        .UnwrittenTexture => w.field_str("kind", "unwritten_texture")
+        .NullTextureSrv(words) => {
+            w.field_str("kind", "null_texture_srv")
+            w.key("words")
+            write_u32_slice_array(mut w, words)
+        }
+        .NullFixedTextureSrv(words) => {
+            w.field_str("kind", "null_fixed_texture_srv")
+            w.key("words")
+            write_u32_slice_array(mut w, words)
+        }
+        .NullTextureUav(words) => {
+            w.field_str("kind", "null_texture_uav")
+            w.key("words")
+            write_u32_slice_array(mut w, words)
+        }
+        .UnwrittenRaw => w.field_str("kind", "unwritten_raw")
+        .NullBufferSrv(words) => {
+            w.field_str("kind", "null_buffer_srv")
+            w.key("words")
+            write_u32_slice_array(mut w, words)
+        }
+        .Sampler(words) => {
+            w.field_str("kind", "sampler")
+            w.key("words")
+            write_u32_slice_array(mut w, words)
+        }
+        .Buffer { resource, offset, metadata, texture, origin } => {
+            w.field_str("kind", "buffer")
+            w.field_u64("resource", resource.to_u64())
+            w.field_u64("offset", offset)
+            w.field_str("metadata", fmt_hex16(metadata))
+            match texture {
+                .None => w.field_null("texture")
+                .Some(t) => {
+                    w.key("texture")
+                    w.begin_object()
+                    w.field_u64("resource", t.resource.to_u64())
+                    w.field_u64("format", t.view_key.format)
+                    w.field_u64("offset", t.view_key.offset)
+                    w.field_u64("elements", t.view_key.elements)
+                    w.field_bool("writable", t.view_key.writable)
+                    w.field_u64("swizzle", t.view_key.swizzle.to_u64())
+                    w.end_object()
+                }
+            }
+            write_view_desc_json(mut w, "origin", origin)
+        }
+        .Texture { resource, view_key, metadata, origin } => {
+            w.field_str("kind", "texture")
+            w.field_u64("resource", resource.to_u64())
+            w.field_str("metadata", fmt_hex16(metadata))
+            write_view_desc_json(mut w, "origin", origin)
+            w.field_u64("metal_format", view_key.format)
+            w.field_u64("metal_texture_type", view_key.ty)
+            w.key("mips")
+            w.begin_array()
+            w.u64(view_key.mip_start.to_u64())
+            w.u64(view_key.mip_count.to_u64())
+            w.end_array()
+            w.key("slices")
+            w.begin_array()
+            w.u64(view_key.slice_start.to_u64())
+            w.u64(view_key.slice_count.to_u64())
+            w.end_array()
+            w.field_u64("swizzle", view_key.swizzle.to_u64())
+            w.field_u64("min_lod_bits", view_key.min_lod_bits.to_u64())
+        }
+    }
+    w.end_object()
+}
+
+priv fn write_packed_layout_json(mut w: std.json.Writer, d: d3d12_types.ResourceDesc) fails { DispatchError } {
+    let fp = compute_dispatch_footprint(d)?
+    w.begin_object()
+    if fp.is_buffer {
+        w.field_str("kind", "buffer")
+    } else {
+        w.field_str("kind", "texture")
+        w.field_u64("block_width", fp.block_width.to_u64())
+        w.field_u64("block_height", fp.block_height.to_u64())
+        w.field_u64("array_size", fp.array_size.to_u64())
+        w.key("planes")
+        w.begin_array()
+        for pi in 0u64..fp.planes.len() {
+            let pl = fp.planes[pi]
+            w.begin_object()
+            w.field_u64("offset", pl.offset)
+            w.field_u64("slice_bytes", pl.slice_bytes)
+            w.key("mips")
+            w.begin_array()
+            for mi in 0u64..pl.mips.len() {
+                let m = pl.mips[mi]
+                w.begin_object()
+                w.field_u64("offset", m.offset)
+                w.field_u64("rows", m.rows.to_u64())
+                w.field_u64("row_bytes", m.row_bytes)
+                w.field_u64("block_bytes", m.block_bytes)
+                w.field_u64("depth", m.depth.to_u64())
+                w.field_u64("format", m.format.to_u64())
+                w.end_object()
+            }
+            w.end_array()
+            w.end_object()
+        }
+        w.end_array()
+    }
+    w.end_object()
+}
+
+/// Format `dispatch-inspection.v1` JSON for a validated snapshot.
+pub fn format_snapshot_inspect_json(
+    s: DispatchSnapshot,
+    checksum: shader_types.Hash128,
+) -> str fails { DispatchError } {
+    let slots = s.slots()?
+    let w = std.json.Writer.with_capacity(2048u64)
+    w.begin_object()
+    w.field_str("schema", DISPATCH_INSPECT_SCHEMA)
+    w.field_str("status", "inspected")
+    w.field_bool("executed", false)
+    w.field_str("snapshot_checksum", checksum.to_hex())
+    w.key("capture")
+    write_snapshot_capture_summary(mut w, s, slots.view_of())
+    w.field_u64("root_bytes", s.root.len())
+    w.field_str("root_hash", shader_types.hash128(s.root.view_of()).to_hex())
+    w.field_u64("specialization_generation", s.identity.specialization_generation)
+    w.field_bool("pin_tg", s.identity.pin_tg)
+    w.field_bool("immutable", s.identity.immutable)
+    w.key("bindings")
+    w.begin_array()
+    for i in 0u64..slots.len() {
+        let slot = slots[i]
+        let b = s.bindings[i]
+        let cls = match slot.class { .Cbv => "cbv", .Srv => "srv", .Uav => "uav", .Sampler => "sampler" }
+        w.begin_object()
+        w.field_u64("id", i)
+        w.field_str("class", cls)
+        w.field_u64("space", slot.space.to_u64())
+        w.field_u64("register", slot.register.to_u64())
+        w.field_u64("first_register", slot.first_register.to_u64())
+        w.field_u64("count", slot.count.to_u64())
+        w.field_u64("psv_type", slot.psv_type.to_u64())
+        w.field_u64("psv_kind", slot.psv_kind.to_u64())
+        w.key("source")
+        w.begin_object()
+        match slot.source {
+            .Root(p) => { w.field_str("kind", "root"); w.field_u64("parameter", p) }
+            .Constants(p) => { w.field_str("kind", "constants"); w.field_u64("parameter", p) }
+            .StaticSampler(si) => { w.field_str("kind", "static_sampler"); w.field_u64("sampler", si) }
+            .Table { parameter, offset } => { w.field_str("kind", "table"); w.field_u64("parameter", parameter); w.field_u64("offset", offset.to_u64()) }
+        }
+        w.end_object()
+        match b {
+            .Embedded => {
+                w.field_null("heap_index")
+                w.key("binding")
+                w.begin_object()
+                w.field_str("kind", "embedded")
+                w.end_object()
+            }
+            .Root { resource, offset } => {
+                w.field_null("heap_index")
+                w.key("binding")
+                w.begin_object()
+                w.field_str("kind", "root")
+                w.field_u64("resource", resource.to_u64())
+                w.field_u64("offset", offset)
+                w.end_object()
+            }
+            .Table { index, descriptor } => {
+                w.field_u64("heap_index", index.to_u64())
+                w.key("binding")
+                write_descriptor_json(mut w, descriptor)
+            }
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.key("resources")
+    w.begin_array()
+    for i in 0u64..s.resources.len() {
+        let r = s.resources[i]
+        let d = r.desc
+        let changed: u64 = 0u64
+        for bi in 0u64..r.before.len() {
+            if r.before[bi] != r.after[bi] { changed += 1u64 }
+        }
+        w.begin_object()
+        w.field_u64("id", i)
+        match r.placement {
+            .None => w.field_null("placement")
+            .Some(p) => {
+                w.key("placement")
+                w.begin_object()
+                w.field_u64("heap", p.heap.to_u64())
+                w.field_u64("start", p.start)
+                w.field_u64("end", p.end)
+                w.end_object()
+            }
+        }
+        w.field_u64("bytes", r.before.len())
+        w.key("packed_layout")
+        write_packed_layout_json(mut w, d)?
+        w.field_str("before_hash", shader_types.hash128(r.before.view_of()).to_hex())
+        w.field_str("after_hash", shader_types.hash128(r.after.view_of()).to_hex())
+        w.field_u64("changed_in_capture", changed)
+        w.key("desc")
+        w.begin_object()
+        w.field_u64("dimension", d.dimension.to_u64())
+        w.field_u64("alignment", d.alignment)
+        w.field_u64("width", d.width)
+        w.field_u64("height", d.height.to_u64())
+        w.field_u64("depth_or_array_size", d.depth_or_array_size.to_u64())
+        w.field_u64("mip_levels", d.mip_levels.to_u64())
+        w.field_u64("format", d.format.to_u64())
+        w.field_u64("sample_count", d.sample_count.to_u64())
+        w.field_u64("sample_quality", d.sample_quality.to_u64())
+        w.field_u64("layout", d.layout.to_u64())
+        w.field_u64("flags", d.flags.to_u64())
+        w.end_object()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn format_snapshot_describe_text(s: DispatchSnapshot, slots: [DispatchSlot]) -> str {
+    let id = s.identity
+    let pf = s.projection_flags(slots)
+    let out = "recipe=${id.recipe.to_hex()} shader=${id.shader.to_hex()} device_key=${id.device_key.to_hex()} capture_device=\"${id.device}\" index=${id.dispatch_index}\n"
+    out.push("dxil=${shader_types.hash128(s.dxil.view_of()).to_hex()} root_signature=${shader_types.hash128(s.root_signature.view_of()).to_hex()} metallib=${shader_types.hash128(s.kernel.metallib.view_of()).to_hex()} entry=${s.kernel.entry} groups=[${s.groups[0]}, ${s.groups[1]}, ${s.groups[2]}] threads=[${s.kernel.threads[0]}, ${s.kernel.threads[1]}, ${s.kernel.threads[2]}]\n")
+    let unwritten = s.unwritten_raw_slots()
+    if unwritten != 0u64 { out.push("unwritten_raw_slots=$unwritten guarded_native_required=true\n") }
+    let fixed_nulls = s.fixed_null_texture_slots()
+    if fixed_nulls != 0u64 { out.push("fixed_null_texture_slots=$fixed_nulls\n") }
+    let omitted = s.omitted_texture_slots()
+    let holes = s.unwritten_texture_slots()
+    let nulls = s.explicit_null_texture_slots()
+    if omitted != 0u64 || holes != 0u64 || nulls != 0u64 {
+        out.push("omitted_texture_slots=$omitted unwritten_texture_slots=$holes explicit_null_texture_slots=$nulls guarded_native_required=true\n")
+    }
+    if pf.cube { out.push("single_cube_projection=true guarded_native_required=true\n") }
+    if pf.cube_array { out.push("single_cube_array_projection=true guarded_native_required=true\n") }
+    if pf.slice { out.push("single_slice_projection=true guarded_native_required=true\n") }
+    if pf.image { out.push("single_image_projection=true guarded_native_required=true\n") }
+    let uavs = s.null_texture_uavs()
+    if uavs != 0u64 { out.push("explicit_null_texture_uavs=$uavs guarded_native_required=true\n") }
+    if pf.array_uav { out.push("array_uav_projection=true guarded_native_required=true\n") }
+    out
+}
+
+priv fn format_dispatch_report_json(
+    doc: DispatchReportDoc,
+    snap_opt: Option<DispatchSnapshot>,
+    slots_opt: Option<Vec<DispatchSlot>>,
+    trace_info_opt: Option<TraceDispatchInfo>,
+    trace_threads: Option<[u32; 3]>,
+    err_opt: Option<str>,
+) -> str {
+    let status = if err_opt.is_some() {
+        "error"
+    } else if doc.differences.is_empty() {
+        "match"
+    } else {
+        "mismatch"
+    }
+    let schema = if doc.repeat_requested.is_some() { DISPATCH_REPEAT_SCHEMA } else { DISPATCH_COMPARE_SCHEMA }
+    let w = std.json.Writer.with_capacity(2048u64)
+    w.begin_object()
+    w.field_str("schema", schema)
+    w.field_str("mode", doc.mode)
+    if doc.snapshot_checksum is .Some(cs) {
+        w.field_str("snapshot_checksum", cs)
+    }
+    w.key("capture")
+    match (snap_opt, slots_opt, trace_info_opt) {
+        (.Some(s), .Some(sl), _) => write_snapshot_capture_summary(mut w, s, sl.view_of())
+        (_, _, .Some(ti)) => {
+            w.begin_object()
+            w.field_str("format", "AW2DTRC v1")
+            w.field_u64("dispatch_index", ti.dispatch_index)
+            w.field_u64("total_dispatches", ti.total_dispatches)
+            w.field_u64("record_index", ti.record_index)
+            w.field_str("list", fmt_hex(ti.list_id))
+            w.field_str("pso", fmt_hex(ti.pso_id))
+            w.field_str("root_signature", fmt_hex(ti.root_signature_id))
+            w.field_str("shader_format", ti.shader_format)
+            w.field_str("shader_hash", ti.shader_hash128)
+            w.key("groups")
+            write_u32_3_array(mut w, ti.groups)
+            if trace_threads is .Some(th) {
+                w.key("threads")
+                write_u32_3_array(mut w, th)
+            }
+            w.end_object()
+        }
+        _ => w.null()
+    }
+    write_opt_str_field(mut w, "replay_device", doc.replay_device)
+    w.field_bool("recorded_skipped", doc.recorded_skipped)
+    w.key("recorded")
+    match doc.recorded { .Some(c) => write_comparison_json(mut w, c), .None => w.null() }
+    w.key("candidate_artifact")
+    match doc.candidate_artifact {
+        .None => w.null()
+        .Some(ca) => {
+            w.begin_object()
+            write_opt_str_field(mut w, "producer", ca.producer)
+            match ca.key { .Some(k) => w.field_str("key", k.to_hex()), .None => w.field_null("key") }
+            w.field_str("metallib", ca.metallib.to_hex())
+            w.field_str("entry", ca.entry)
+            w.end_object()
+        }
+    }
+    w.key("candidate")
+    match doc.candidate { .Some(c) => write_comparison_json(mut w, c), .None => w.null() }
+    if doc.repeat_requested is .Some(req) {
+        w.key("repetitions")
+        w.begin_object()
+        w.field_u64("requested", req)
+        w.key("recorded")
+        match doc.rep_recorded { .Some(s) => write_repeat_series_json(mut w, s), .None => w.null() }
+        w.key("candidate")
+        match doc.rep_candidate { .Some(s) => write_repeat_series_json(mut w, s), .None => w.null() }
+        w.end_object()
+    }
+    w.field_str("status", status)
+    write_opt_str_field(mut w, "error", err_opt)
+    w.end_object()
+    w.finish()
+}
+
+priv fn total_mismatches_of(c: Comparison) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..c.resources.len() { n += c.resources[i].mismatches }
+    n
+}
+
+priv fn join_differences(diffs: [str]) -> str {
+    let out: str = ""
+    for i in 0u64..diffs.len() {
+        if i > 0u64 { out.push(", ") }
+        out.push(diffs[i])
+    }
+    out
+}
+
+// ---- Snapshot runner ---------------------------------------------------------------------------
+
+priv fn run_dispatch_snapshot_cli(
+    file: str,
+    mode: DispatchMode,
+    do_json: bool,
+    repeat: Option<u64>,
+) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if mode is .Inspect && do_json {
+        let res: Result<str, DispatchError> = try {
+            let (s, checksum) = DispatchSnapshot.load_with_checksum(file)?
+            format_snapshot_inspect_json(s, checksum)?
+        }
+        return match res {
+            .Ok(js) => CliOutput.ok("$js\n")
+            .Err(e) => {
+                let msg = "$file: ${e.message()}"
+                let w = std.json.Writer.with_capacity(256u64)
+                w.begin_object()
+                w.field_str("schema", DISPATCH_INSPECT_SCHEMA)
+                w.field_str("status", "error")
+                w.field_str("error", msg)
+                w.field_bool("executed", false)
+                w.field_null("capture")
+                w.end_object()
+                CliOutput { exit_code: EXIT_RUNTIME_ERROR, stdout: "${w.finish()}\n", stderr: "error: $msg\n" }
+            }
+        }
+    }
+    let doc = DispatchReportDoc { mode: mode.name(), repeat_requested: repeat }
+    let text_out: str = ""
+    let snap_opt: Option<DispatchSnapshot> = .None
+    let slots_opt: Option<Vec<DispatchSlot>> = .None
+    let exec_res: Result<(), DispatchError> = try {
+        let (s, checksum) = try { DispatchSnapshot.load_with_checksum(file)? } catch {
+            e => fail DispatchError.Invalid { message: "$file: ${e.message()}" }
+        }
+        let slots = s.slots()?
+        doc.snapshot_checksum = .Some(checksum.to_hex())
+        if !do_json {
+            text_out.push(format_snapshot_describe_text(s, slots.view_of()))
+        }
+        if mode is .Inspect {
+            let id = s.identity
+            text_out.push("pin_tg=${id.pin_tg} immutable=${id.immutable} scheduling=${std.text.show(id.scheduling)} generation=${id.specialization_generation} masks=(${s.kernel.tbuf_read_mask}, ${s.kernel.tbuf_write_mask}) constants=${s.kernel.constants.len()}\n")
+            for i in 0u64..slots.len() {
+                text_out.push("${std.text.show(slots[i])} -> ${std.text.show(s.bindings[i])}\n")
+            }
+            for i in 0u64..s.resources.len() {
+                let r = s.resources[i]
+                text_out.push("resource $i ${std.text.show(r.desc)} placement=${std.text.show(r.placement)} bytes=${r.before.len()} before=${shader_types.hash128(r.before.view_of()).to_hex()} after=${shader_types.hash128(r.after.view_of()).to_hex()}\n")
+            }
+            snap_opt = .Some(move s)
+            slots_opt = .Some(move slots)
+        } else {
+            let is_native = mode is .Native | .Unoptimized
+            if s.requires_guarded_replay() {
+                if !(mode is .Native) {
+                    fail DispatchError.Unsupported { message: "this snapshot requires --native for guarded replay against captured GPU bytes" }
+                }
+                fail DispatchError.Unsupported { message: "this snapshot requires guarded native replay (GPU fault-guard admission is not yet implemented in Blood)" }
+            }
+            let dev_id = replay_device_identity()?
+            doc.replay_device = .Some(dev_id.clone())
+            if !do_json {
+                text_out.push("replay_device=\"$dev_id\"\n")
+            }
+            let rec_matched = true
+            if repeat is .Some(count) {
+                let series = RepeatSeries {}
+                let first: Option<Vec<Vec<u8>>> = .None
+                let stable = true
+                let matches_cap = true
+                for run_idx in 1u64..=count {
+                    let bytes = try { execute_snapshot_kernel(s, .None, .None)? } catch {
+                        e => {
+                            doc.rep_recorded = .Some(move series)
+                            snap_opt = .Some(move s)
+                            slots_opt = .Some(move slots)
+                            fail DispatchError.Metal { message: "recorded library execution $run_idx/$count: ${e.message()}" }
+                        }
+                    }
+                    let c = try { compare_snapshot(s, bytes.view_of())? } catch {
+                        e => {
+                            doc.rep_recorded = .Some(move series)
+                            snap_opt = .Some(move s)
+                            slots_opt = .Some(move slots)
+                            fail DispatchError.Invalid { message: "recorded library execution $run_idx/$count: ${e.message()}" }
+                        }
+                    }
+                    let passed = c.passed()
+                    let mm = total_mismatches_of(c)
+                    let drift_opt: Option<DriftSummary> = match first {
+                        .None => {
+                            doc.recorded = .Some(move c)
+                            matches_cap = passed
+                            if !passed { doc.differences.push("recorded library readback mismatch") }
+                            first = .Some(move bytes)
+                            .None
+                        }
+                        .Some(init) => {
+                            let ds = compute_drift_summary(init.view_of(), bytes.view_of(), c)?
+                            if ds.bytes != 0u64 { stable = false }
+                            if !passed && matches_cap {
+                                doc.differences.push("recorded library readback mismatch on execution $run_idx")
+                            }
+                            if !passed { matches_cap = false }
+                            .Some(move ds)
+                        }
+                    }
+                    series.runs.push(RepeatRunEntry { index: run_idx, matches_capture: passed, mismatches: mm, drift_from_first: drift_opt })
+                }
+                series.complete = true
+                series.stable = .Some(stable)
+                series.matches_capture = .Some(matches_cap)
+                doc.rep_recorded = .Some(move series)
+            } else {
+                let bytes = try { execute_snapshot_kernel(s, .None, .None)? } catch {
+                    e => {
+                        snap_opt = .Some(move s)
+                        slots_opt = .Some(move slots)
+                        fail DispatchError.Metal { message: "recorded library: ${e.message()}" }
+                    }
+                }
+                let c = compare_snapshot(s, bytes.view_of())?
+                rec_matched = c.passed()
+                if !do_json {
+                    text_out.push("recorded library\n${c.format()}")
+                }
+                if !rec_matched {
+                    doc.differences.push("recorded library readback mismatch")
+                }
+                doc.recorded = .Some(move c)
+            }
+            if !rec_matched && !is_native && !(mode is .RootMsc) {
+                snap_opt = .Some(move s)
+                slots_opt = .Some(move slots)
+            } else {
+                match mode {
+                    .Recorded | .Inspect => {}
+                    .RootMsc => fail DispatchError.Unsupported { message: "root MSC control requires MSC, which is not shipped in Blood" }
+                    .LinearMsc => fail DispatchError.Unsupported { message: "linear MSC control requires MSC, which is not shipped in Blood" }
+                    .Native | .Unoptimized => {
+                        let cand = if mode is .Unoptimized {
+                            compile_snapshot_unoptimized(s)?
+                        } else {
+                            compile_snapshot_native(s)?
+                        }
+                        let mhash = shader_types.hash128(cand.kernel.metallib.view_of())
+                        doc.candidate_artifact = .Some(CandidateArtifactMeta {
+                            producer: .Some(cand.producer.as_str().clone())
+                            key: .Some(cand.key)
+                            metallib: mhash
+                            entry: cand.kernel.entry.clone()
+                        })
+                        if !do_json {
+                            text_out.push("producer=${cand.producer.as_str()} key=${cand.key.to_hex()} candidate=${mhash.to_hex()} entry=${cand.kernel.entry}\n")
+                        }
+                        if repeat is .Some(count) {
+                            let series = RepeatSeries {}
+                            let first: Option<Vec<Vec<u8>>> = .None
+                            let stable = true
+                            let matches_cap = true
+                            let cand_k_opt: Option<DispatchKernel> = .Some(cand.kernel)
+                            let cand_r_opt = cand.reflection
+                            for run_idx in 1u64..=count {
+                                let bytes = try { execute_snapshot_kernel(s, cand_k_opt, cand_r_opt)? } catch {
+                                    e => {
+                                        doc.rep_candidate = .Some(move series)
+                                        snap_opt = .Some(move s)
+                                        slots_opt = .Some(move slots)
+                                        fail DispatchError.Metal { message: "native DXIL execution $run_idx/$count: ${e.message()}" }
+                                    }
+                                }
+                                let c = compare_snapshot(s, bytes.view_of())?
+                                let passed = c.passed()
+                                let mm = total_mismatches_of(c)
+                                let drift_opt: Option<DriftSummary> = match first {
+                                    .None => {
+                                        doc.candidate = .Some(move c)
+                                        matches_cap = passed
+                                        if !passed { doc.differences.push("native DXIL readback mismatch") }
+                                        first = .Some(move bytes)
+                                        .None
+                                    }
+                                    .Some(init) => {
+                                        let ds = compute_drift_summary(init.view_of(), bytes.view_of(), c)?
+                                        if ds.bytes != 0u64 { stable = false }
+                                        if !passed && matches_cap {
+                                            doc.differences.push("native DXIL readback mismatch on execution $run_idx")
+                                        }
+                                        if !passed { matches_cap = false }
+                                        .Some(move ds)
+                                    }
+                                }
+                                series.runs.push(RepeatRunEntry { index: run_idx, matches_capture: passed, mismatches: mm, drift_from_first: drift_opt })
+                            }
+                            series.complete = true
+                            series.stable = .Some(stable)
+                            series.matches_capture = .Some(matches_cap)
+                            doc.rep_candidate = .Some(move series)
+                        } else {
+                            let bytes = try { execute_snapshot_kernel(s, .Some(cand.kernel), cand.reflection)? } catch {
+                                e => {
+                                    snap_opt = .Some(move s)
+                                    slots_opt = .Some(move slots)
+                                    fail DispatchError.Metal { message: "native DXIL: ${e.message()}" }
+                                }
+                            }
+                            let c = compare_snapshot(s, bytes.view_of())?
+                            if !do_json {
+                                text_out.push("native DXIL\n${c.format()}")
+                            }
+                            if !c.passed() { doc.differences.push("native DXIL readback mismatch") }
+                            doc.candidate = .Some(move c)
+                        }
+                    }
+                    .Library { path, entry } => {
+                        let lib_bytes = try { read_regular_bounded(path, DISPATCH_MAX_METALLIB_BYTES)? } catch {
+                            e => fail DispatchError.Io { path: path.clone(), message: e.message() }
+                        }
+                        let mhash = shader_types.hash128(lib_bytes.view_of())
+                        doc.candidate_artifact = .Some(CandidateArtifactMeta {
+                            producer: .None, key: .None, metallib: mhash, entry: entry.clone(),
+                        })
+                        if !do_json {
+                            text_out.push("candidate=${mhash.to_hex()} entry=$entry\n")
+                        }
+                        let cand_k = DispatchKernel.simple(move lib_bytes, entry, s.kernel.threads)
+                        let bytes = try { execute_snapshot_kernel(s, .Some(move cand_k), .None)? } catch {
+                            e => {
+                                snap_opt = .Some(move s)
+                                slots_opt = .Some(move slots)
+                                fail DispatchError.Metal { message: "candidate: ${e.message()}" }
+                            }
+                        }
+                        let c = compare_snapshot(s, bytes.view_of())?
+                        if !do_json {
+                            text_out.push("candidate\n${c.format()}")
+                        }
+                        if !c.passed() { doc.differences.push("candidate readback mismatch") }
+                        doc.candidate = .Some(move c)
+                    }
+                }
+                snap_opt = .Some(move s)
+                slots_opt = .Some(move slots)
+            }
+        }
+    }
+    let err_opt: Option<str> = match exec_res { .Ok(_) => .None, .Err(e) => .Some(e.message()) }
+    if do_json {
+        let js = format_dispatch_report_json(doc, snap_opt, slots_opt, .None, .None, err_opt)
+        if err_opt is .Some(em) {
+            return CliOutput { exit_code: EXIT_RUNTIME_ERROR, stdout: "$js\n", stderr: "error: $em\n" }
+        }
+        if !doc.differences.is_empty() {
+            return CliOutput { exit_code: EXIT_RUNTIME_ERROR, stdout: "$js\n", stderr: "error: ${join_differences(doc.differences.view_of())}\n" }
+        }
+        return CliOutput.ok("$js\n")
+    }
+    if err_opt is .Some(em) {
+        return CliOutput { exit_code: EXIT_RUNTIME_ERROR, stdout: text_out, stderr: "error: $em\n" }
+    }
+    if !doc.differences.is_empty() {
+        return CliOutput { exit_code: EXIT_RUNTIME_ERROR, stdout: text_out, stderr: "error: ${join_differences(doc.differences.view_of())}\n" }
+    }
+    CliOutput.ok(text_out)
+}
+
+// ---- Trace dispatch runner ---------------------------------------------------------------------
+
+priv fn format_trace_inspect_json(trace_path: str, info: TraceDispatchInfo, include_dump: bool) -> str {
+    let w = std.json.Writer.with_capacity(1024u64)
+    w.begin_object()
+    w.field_str("schema", TRACE_DISPATCH_INSPECT_SCHEMA)
+    w.field_str("status", "inspected")
+    w.field_bool("executed", false)
+    w.field_str("trace", trace_path)
+    w.field_u64("dispatch_index", info.dispatch_index)
+    w.field_u64("total_dispatches", info.total_dispatches)
+    w.field_u64("record_index", info.record_index)
+    match info.reset_record { .Some(rr) => w.field_u64("reset_record", rr), .None => w.field_null("reset_record") }
+    w.field_u64("thread_id", info.thread_id.to_u64())
+    w.field_u64("timestamp", info.timestamp)
+    w.field_str("list", fmt_hex(info.list_id))
+    match info.queue_id { .Some(q) => w.field_str("queue", fmt_hex(q)), .None => w.field_null("queue") }
+    w.key("groups")
+    write_u32_3_array(mut w, info.groups)
+    w.field_str("pso", fmt_hex(info.pso_id))
+    w.field_str("root_signature", fmt_hex(info.root_signature_id))
+    w.field_str("shader_format", info.shader_format)
+    w.field_str("shader_hash128", info.shader_hash128)
+    w.field_u64("shader_bytes", info.shader_bytes)
+    w.field_str("marker", info.marker_path)
+    w.key("descriptor_heaps")
+    w.begin_array()
+    for i in 0u64..info.descriptor_heaps.len() { w.str(fmt_hex(info.descriptor_heaps[i])) }
+    w.end_array()
+    w.key("root_bindings")
+    w.begin_array()
+    for i in 0u64..info.root_bindings.len() {
+        let rb = info.root_bindings[i]
+        w.begin_object()
+        w.field_u64("param", rb.param.to_u64())
+        w.field_str("kind", rb.kind)
+        w.field_str("detail", rb.detail)
+        w.end_object()
+    }
+    w.end_array()
+    if include_dump {
+        w.key("records")
+        w.begin_array()
+        for i in 0u64..info.dump_lines.len() { w.str(info.dump_lines[i]) }
+        w.end_array()
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn format_trace_inspect_text(trace_path: str, info: TraceDispatchInfo, include_dump: bool) -> str {
+    let out = "dispatch ${info.dispatch_index}/${info.total_dispatches} trace=$trace_path record=#${info.record_index} list=${fmt_hex(info.list_id)} groups=[${info.groups[0]}, ${info.groups[1]}, ${info.groups[2]}]\n"
+    out.push("  pso=${fmt_hex(info.pso_id)} root_signature=${fmt_hex(info.root_signature_id)} shader=[${info.shader_format}] hash=${info.shader_hash128} bytes=${info.shader_bytes}\n")
+    if !info.marker_path.is_empty() {
+        out.push("  marker=${info.marker_path}\n")
+    }
+    if info.queue_id is .Some(q) {
+        out.push("  queue=${fmt_hex(q)}\n")
+    }
+    for i in 0u64..info.root_bindings.len() {
+        let rb = info.root_bindings[i]
+        out.push("  root[${rb.param}] ${rb.kind}: ${rb.detail}\n")
+    }
+    if include_dump {
+        for i in 0u64..info.dump_lines.len() {
+            out.push("  ${info.dump_lines[i]}\n")
+        }
+    }
+    out
+}
+
+priv fn run_dispatch_trace_cli(
+    trace_path: str,
+    dispatch_index: u64,
+    mode: DispatchMode,
+    do_json: bool,
+    repeat: Option<u64>,
+    dump: bool,
+    backend: BackendKind,
+    strict: bool,
+    until: Option<u64>,
+    target_resource: Option<u64>,
+) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let trace = match (try MmapTrace.open_validated(trace_path)) {
+        .Ok(t) => t
+        .Err(e) => {
+            let msg = e.message()
+            if do_json {
+                let doc = DispatchReportDoc { mode: mode.name(), repeat_requested: repeat }
+                let js = format_dispatch_report_json(doc, .None, .None, .None, .None, .Some(msg.clone()))
+                return CliOutput { exit_code: EXIT_RUNTIME_ERROR, stdout: "$js\n", stderr: "error: $msg\n" }
+            }
+            return CliOutput.err(EXIT_RUNTIME_ERROR, "error: $msg\n")
+        }
+    }
+    defer MmapTrace.close(move trace)
+    let data = trace.as_bytes()
+    let want_inspect = (mode is .Inspect) || (dump && (mode is .Recorded) && repeat.is_none() && backend == .Null)
+    let info = match (try scan_trace_dispatch(data, dispatch_index, until, dump)) {
+        .Ok(i) => i
+        .Err(e) => {
+            let msg = e.message()
+            if do_json {
+                let doc = DispatchReportDoc { mode: mode.name(), repeat_requested: repeat }
+                let js = format_dispatch_report_json(doc, .None, .None, .None, .None, .Some(msg.clone()))
+                return CliOutput { exit_code: EXIT_RUNTIME_ERROR, stdout: "$js\n", stderr: "error: $msg\n" }
+            }
+            return CliOutput.err(EXIT_RUNTIME_ERROR, "error: $msg\n")
+        }
+    }
+    if want_inspect || (dump && (mode is .Recorded) && repeat.is_none()) {
+        if do_json {
+            return CliOutput.ok("${format_trace_inspect_json(trace_path, info, dump)}\n")
+        }
+        return CliOutput.ok(format_trace_inspect_text(trace_path, info, dump))
+    }
+    if backend == .Null {
+        let opts = ReplayOptions.default()
+        opts.until = .Some(info.record_index)
+        opts.strict = strict
+        match (try replay_with_kind(data, .Null, opts)) {
+            .Ok(rep) => {
+                if rep.failure_summary(strict) is .Some(msg) {
+                    return CliOutput.err(EXIT_RUNTIME_ERROR, "error: $msg\n")
+                }
+                if do_json {
+                    return CliOutput.ok("${format_trace_inspect_json(trace_path, info, false)}\n")
+                }
+                return CliOutput.ok("${format_trace_inspect_text(trace_path, info, false)}${rep.format()}")
+            }
+            .Err(e) => return CliOutput.err(EXIT_RUNTIME_ERROR, "error: ${e.message()}\n")
+        }
+    }
+    let doc = DispatchReportDoc { mode: mode.name(), repeat_requested: repeat }
+    let text_out = if !do_json { format_trace_inspect_text(trace_path, info, false) } else { "" }
+    let info_copy = info.clone()
+    let threads_opt: Option<[u32; 3]> = .None
+    let exec_res: Result<(), DispatchError> = try {
+        let dev_id = replay_device_identity()?
+        doc.replay_device = .Some(dev_id.clone())
+        if !do_json { text_out.push("replay_device=\"$dev_id\"\n") }
+        let sess = IsolatedTraceDispatch.open(data, move info, strict, target_resource)?
+        defer sess.destroy()
+        threads_opt = .Some(sess.threads)
+        let (base_iv, base_after) = sess.sample(0u64)?
+        let base_cmp = sess.compare_against(base_after.view_of(), base_after.view_of())?
+        if repeat is .Some(count) {
+            let series = RepeatSeries {}
+            series.runs.push(RepeatRunEntry { index: 1u64, matches_capture: true, mismatches: 0u64, drift_from_first: .None })
+            let stable = true
+            for run_idx in 2u64..=count {
+                let (_, bytes) = sess.sample(0u64)?
+                let c = sess.compare_against(base_after.view_of(), bytes.view_of())?
+                let ds = compute_drift_summary(base_after.view_of(), bytes.view_of(), c)?
+                if ds.bytes != 0u64 { stable = false }
+                let passed = c.passed()
+                if !passed { doc.differences.push("recorded dispatch drift on execution $run_idx") }
+                series.runs.push(RepeatRunEntry { index: run_idx, matches_capture: passed, mismatches: total_mismatches_of(c), drift_from_first: .Some(move ds) })
+            }
+            series.complete = true
+            series.stable = .Some(stable)
+            series.matches_capture = .Some(stable)
+            doc.rep_recorded = .Some(move series)
+        } else if !do_json {
+            let gpu_ms = base_iv.duration_ns() / 1_000_000.0
+            text_out.push("recorded dispatch gpu_ms=")
+            push_f64_fixed(mut text_out, gpu_ms, 4u8)
+            text_out.push("\n")
+            for i in 0u64..sess.buffers.len() {
+                let rc = base_cmp.resources[i]
+                text_out.push("  resource ${fmt_hex(sess.buffers[i].rec_id)} bytes=${rc.bytes} changed=${rc.changed_in_capture} before=${shader_types.hash128(sess.buffers[i].before.view_of()).to_hex()} after=${rc.actual_hash.to_hex()}\n")
+            }
+        }
+        doc.recorded = .Some(move base_cmp)
+        match mode {
+            .Recorded | .Inspect => {}
+            .RootMsc => fail DispatchError.Unsupported { message: "root MSC control requires MSC, which is not shipped in Blood" }
+            .LinearMsc => fail DispatchError.Unsupported { message: "linear MSC control requires MSC, which is not shipped in Blood" }
+            .Native | .Unoptimized => {
+                let cand = sess.compile_dxil_variant(mode is .Unoptimized)?
+                let mhash = shader_types.hash128(cand.kernel.metallib.view_of())
+                doc.candidate_artifact = .Some(CandidateArtifactMeta {
+                    producer: .Some(cand.producer.as_str().clone())
+                    key: .Some(cand.key)
+                    metallib: mhash
+                    entry: cand.kernel.entry.clone()
+                })
+                let vidx = sess.prepare_kernel(cand.kernel, cand.reflection)?
+                if repeat is .Some(count) {
+                    let series = RepeatSeries {}
+                    let first: Option<Vec<Vec<u8>>> = .None
+                    let stable = true
+                    let matches_ref = true
+                    for run_idx in 1u64..=count {
+                        let (_, bytes) = sess.sample(vidx)?
+                        let c = sess.compare_against(base_after.view_of(), bytes.view_of())?
+                        let passed = c.passed()
+                        let mm = total_mismatches_of(c)
+                        let drift_opt: Option<DriftSummary> = match first {
+                            .None => {
+                                doc.candidate = .Some(move c)
+                                matches_ref = passed
+                                if !passed { doc.differences.push("native DXIL readback mismatch") }
+                                first = .Some(move bytes)
+                                .None
+                            }
+                            .Some(init) => {
+                                let ds = compute_drift_summary(init.view_of(), bytes.view_of(), c)?
+                                if ds.bytes != 0u64 { stable = false }
+                                if !passed && matches_ref { doc.differences.push("native DXIL readback mismatch on execution $run_idx") }
+                                if !passed { matches_ref = false }
+                                .Some(move ds)
+                            }
+                        }
+                        series.runs.push(RepeatRunEntry { index: run_idx, matches_capture: passed, mismatches: mm, drift_from_first: drift_opt })
+                    }
+                    series.complete = true
+                    series.stable = .Some(stable)
+                    series.matches_capture = .Some(matches_ref)
+                    doc.rep_candidate = .Some(move series)
+                } else {
+                    let (_, bytes) = sess.sample(vidx)?
+                    let c = sess.compare_against(base_after.view_of(), bytes.view_of())?
+                    if !do_json { text_out.push("native DXIL\n${c.format()}") }
+                    if !c.passed() { doc.differences.push("native DXIL readback mismatch") }
+                    doc.candidate = .Some(move c)
+                }
+            }
+            .Library { path, entry } => {
+                let lib_bytes = try { read_regular_bounded(path, DISPATCH_MAX_METALLIB_BYTES)? } catch {
+                    e => fail DispatchError.Io { path: path.clone(), message: e.message() }
+                }
+                let mhash = shader_types.hash128(lib_bytes.view_of())
+                doc.candidate_artifact = .Some(CandidateArtifactMeta {
+                    producer: .None, key: .None, metallib: mhash, entry: entry.clone(),
+                })
+                let cand_k = DispatchKernel.simple(move lib_bytes, entry, sess.threads)
+                let vidx = sess.prepare_kernel(cand_k, .None)?
+                let (_, bytes) = sess.sample(vidx)?
+                let c = sess.compare_against(base_after.view_of(), bytes.view_of())?
+                if !do_json { text_out.push("candidate\n${c.format()}") }
+                if !c.passed() { doc.differences.push("candidate readback mismatch") }
+                doc.candidate = .Some(move c)
+            }
+        }
+    }
+    let err_opt: Option<str> = match exec_res { .Ok(_) => .None, .Err(e) => .Some(e.message()) }
+    if do_json {
+        let js = format_dispatch_report_json(doc, .None, .None, .Some(info_copy), threads_opt, err_opt)
+        if err_opt is .Some(em) {
+            return CliOutput { exit_code: EXIT_RUNTIME_ERROR, stdout: "$js\n", stderr: "error: $em\n" }
+        }
+        if !doc.differences.is_empty() {
+            return CliOutput { exit_code: EXIT_RUNTIME_ERROR, stdout: "$js\n", stderr: "error: ${join_differences(doc.differences.view_of())}\n" }
+        }
+        return CliOutput.ok("$js\n")
+    }
+    if err_opt is .Some(em) {
+        return CliOutput { exit_code: EXIT_RUNTIME_ERROR, stdout: text_out, stderr: "error: $em\n" }
+    }
+    if !doc.differences.is_empty() {
+        return CliOutput { exit_code: EXIT_RUNTIME_ERROR, stdout: text_out, stderr: "error: ${join_differences(doc.differences.view_of())}\n" }
+    }
+    CliOutput.ok(text_out)
+}
+
+/// Execute a parsed `--dispatch` command and return captured stdout/stderr/exit code.
+pub fn run_dispatch_cli(
+    args: DispatchCliArgs,
+) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    match args.target {
+        .Snapshot { path } => run_dispatch_snapshot_cli(path, args.mode, args.do_json, args.repeat)
+        .Trace { trace_path, dispatch_index, dump, backend, strict, until, target_resource } => {
+            run_dispatch_trace_cli(trace_path, dispatch_index, args.mode, args.do_json, args.repeat, dump, backend, strict, until, target_resource)
+        }
+    }
+}

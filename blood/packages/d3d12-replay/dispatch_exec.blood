@@ -1,0 +1,1117 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Isolated single-dispatch Metal 4 execution and `MTL4CommitFeedback` GPU timing
+/// for `d3d12-replay --dispatch` and `--measure-dispatch`.
+///
+/// Uses a dedicated private `MTL4CommandQueue`, one command buffer per commit,
+/// and `port_metal4.CommitFeedback` (`GPUStartTime` / `GPUEndTime`) with no PSO
+/// cache lookup by key or entry name so every candidate executes its own library.
+namespace d3d12_replay
+
+/// Raw `MTL4CommitFeedback` GPU interval in seconds on the host uptime clock.
+@derive(Copy, Eq, Show)
+pub struct GpuInterval {
+    pub start_seconds: f64
+    pub end_seconds: f64
+}
+
+/// Reject missing, non-finite, zero, or reversed GPU intervals honestly.
+pub fn GpuInterval.checked(iv: GpuInterval) -> GpuInterval fails { DispatchError } {
+    if std.f64.is_finite(iv.start_seconds)
+        && std.f64.is_finite(iv.end_seconds)
+        && iv.start_seconds > 0.0
+        && iv.end_seconds > iv.start_seconds
+    {
+        return iv
+    }
+    fail .Metal { message: "missing or invalid Metal GPU interval (start=${iv.start_seconds}, end=${iv.end_seconds})" }
+}
+
+/// Elapsed duration in nanoseconds.
+pub fn GpuInterval.duration_ns(iv: GpuInterval) -> f64 {
+    (iv.end_seconds - iv.start_seconds) * 1_000_000_000.0
+}
+
+/// Result of one byte-checked timed dispatch sample.
+pub enum SampleComparison {
+    Match(GpuInterval)
+    Mismatch(Vec<Vec<u8>>)
+}
+
+/// Compiled native candidate shader plus build metadata (no global cache mutation).
+pub struct CompiledCandidate {
+    pub producer: shader_types.ShaderProducer
+    pub key: shader_types.Hash128
+    pub kernel: DispatchKernel
+    pub msl_hash: shader_types.Hash128
+    pub route: str
+    pub namespace_tag: str
+    pub persisted: bool
+    pub toolchain: str
+    pub opt_stats: Option<dxil_opt.OptStats>
+    pub reflection: Option<shader_types.ShaderReflection>
+}
+
+priv fn dispatch_map_metal(ctx: str, e: port_metal4.MetalError) -> DispatchError {
+    let msg = match e {
+        .Unavailable { message } => message.clone()
+        .InvalidArgument { message } => message.clone()
+        .OutOfBounds => "out of bounds"
+        .Failed { message } => message.clone()
+    }
+    .Metal { message: "$ctx: $msg" }
+}
+
+priv fn dispatch_map_res(ctx: str, e: d3d12_resources.D3d12Error) -> DispatchError {
+    .Metal { message: "$ctx: ${e.message()}" }
+}
+
+priv fn dispatch_map_pipe(ctx: str, e: d3d12_pipeline.PipelineError) -> DispatchError {
+    .Metal { message: "$ctx: ${e.message()}" }
+}
+
+/// Commit a single already-ended `MTL4CommandBuffer` on `queue` via `commit_with_feedback`,
+/// wait on a private semaphore, check async errors, and return the raw `GpuInterval`.
+pub fn submit_cb_with_feedback(
+    dev: d3d12_resources.D3d12Device,
+    queue: port_metal4.CommandQueue,
+    cb: port_metal4.CommandBuffer,
+) -> GpuInterval needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { DispatchError } {
+    try { dev.commit_residency()? } catch { e => fail dispatch_map_res("commit residency", e) }
+    let done_sem = try { port_metal4.Semaphore.create(0i64)? } catch {
+        e => fail dispatch_map_metal("create timing semaphore", e)
+    }
+    defer done_sem.release()
+    let fb = try { port_metal4.CommitFeedback.new()? } catch {
+        e => fail dispatch_map_metal("create commit feedback", e)
+    }
+    defer port_metal4.release(fb.handle())
+    let cbs: [port_metal4.CommandBuffer; 1] = [cb]
+    try {
+        queue.commit_with_feedback(cbs, port_metal4.AtomicSlot.null(), done_sem, fb)?
+    } catch {
+        e => fail dispatch_map_metal("commit_with_feedback", e)
+    }
+    match (try done_sem.wait_ns(std.u64.MAX)) {
+        .Ok(.Signaled) => {}
+        .Ok(.TimedOut) => fail .Metal { message: "GPU execution timed out" }
+        .Err(e) => fail dispatch_map_metal("wait GPU semaphore", e)
+    }
+    let info_opt = try { fb.read()? } catch { e => fail dispatch_map_metal("read commit feedback", e) }
+    let .Some(info) = info_opt else {
+        fail .Metal { message: "missing Metal timing feedback" }
+    }
+    if info.has_error {
+        let msg = if info.error.is_empty() { "MTL4 command buffer execution failed" } else { info.error.clone() }
+        fail .Metal { message: "Metal timing commit failed: $msg" }
+    }
+    GpuInterval { start_seconds: info.gpu_start_time, end_seconds: info.gpu_end_time }
+}
+
+/// Submit a single isolated compute dispatch on `queue` and return its checked `GpuInterval`.
+pub fn submit_isolated_dispatch(
+    dev: d3d12_resources.D3d12Device,
+    mtl: port_metal4.Device,
+    queue: port_metal4.CommandQueue,
+    arg_table: port_metal4.ArgumentTable,
+    pso: port_metal4.ComputePipeline,
+    groups: [u32; 3],
+    threads: [u32; 3],
+) -> GpuInterval needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { DispatchError } {
+    let alloc = try { port_metal4.CommandAllocator.new(mtl)? } catch {
+        e => fail dispatch_map_metal("create replay allocator", e)
+    }
+    defer port_metal4.release(alloc.handle())
+    let cb = try { port_metal4.CommandBuffer.new(mtl)? } catch {
+        e => fail dispatch_map_metal("create replay command buffer", e)
+    }
+    defer port_metal4.release(cb.handle())
+    cb.begin(alloc)
+    let enc_res = try cb.compute_encoder()
+    match enc_res {
+        .Err(e) => {
+            cb.end()
+            fail dispatch_map_metal("create timing encoder", e)
+        }
+        .Ok(ce) => {
+            ce.set_arg_table(arg_table)
+            ce.set_pso(pso)
+            ce.dispatch_threadgroups(groups[0], groups[1], groups[2], threads[0], threads[1], threads[2])
+            ce.end()
+            port_metal4.release(ce.handle())
+        }
+    }
+    cb.end()
+    let iv = submit_cb_with_feedback(dev, queue, cb)?
+    iv.checked()?
+}
+
+/// Minimal nonempty 4-byte GPU copy control on `queue`, verified byte-for-byte.
+pub fn submit_copy_4_bytes_control(
+    dev: d3d12_resources.D3d12Device,
+    mtl: port_metal4.Device,
+    queue: port_metal4.CommandQueue,
+) -> GpuInterval needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { DispatchError } {
+    let pat: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    let zeros: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let src = try { port_metal4.Buffer.new_with_bytes(mtl, pat, port_metal4.RESOURCE_STORAGE_SHARED, "pfcdsp-ctrl-src")? } catch {
+        e => fail dispatch_map_metal("alloc control src", e)
+    }
+    defer port_metal4.release(src.handle())
+    let dst = try { port_metal4.Buffer.new_with_bytes(mtl, zeros, port_metal4.RESOURCE_STORAGE_SHARED, "pfcdsp-ctrl-dst")? } catch {
+        e => fail dispatch_map_metal("alloc control dst", e)
+    }
+    defer port_metal4.release(dst.handle())
+    let rset = try { port_metal4.ResidencySet.new(mtl, 2u32, "pfcdsp-ctrl-res")? } catch {
+        e => fail dispatch_map_metal("create control residency set", e)
+    }
+    defer {
+        rset.end_residency()
+        port_metal4.release(rset.handle())
+    }
+    rset.add(src.handle())
+    rset.add(dst.handle())
+    rset.commit()
+    rset.request_residency()
+    let alloc = try { port_metal4.CommandAllocator.new(mtl)? } catch {
+        e => fail dispatch_map_metal("create control allocator", e)
+    }
+    defer port_metal4.release(alloc.handle())
+    let cb = try { port_metal4.CommandBuffer.new(mtl)? } catch {
+        e => fail dispatch_map_metal("create control cmdbuf", e)
+    }
+    defer port_metal4.release(cb.handle())
+    cb.begin(alloc)
+    cb.use_residency(rset)
+    let ce = match (try cb.compute_encoder()) {
+        .Ok(e) => e
+        .Err(err) => {
+            cb.end()
+            fail dispatch_map_metal("create control encoder", err)
+        }
+    }
+    let copy_res = try ce.copy_buffer(src, 0u64, dst, 0u64, 4u64)
+    ce.end()
+    port_metal4.release(ce.handle())
+    cb.end()
+    if copy_res is .Err(e) {
+        fail dispatch_map_metal("encode control copy", e)
+    }
+    let iv = submit_cb_with_feedback(dev, queue, cb)?
+    let out: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    try { dst.read(0u64, mut out)? } catch { e => fail dispatch_map_metal("read control dst", e) }
+    if !std.bytes.eq(out, pat) {
+        fail .Metal { message: "four-byte timing control readback mismatch" }
+    }
+    iv.checked()?
+}
+
+// ---- Candidate compilation (native DXIL default & unoptimized) ---------------------------------
+
+priv fn compile_dxil_compute_candidate(
+    dxil: [u8],
+    rs_desc: dxbc_core.RootSignatureDesc,
+    unoptimized: bool,
+) -> CompiledCandidate needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { DispatchError } {
+    let tc = match discover_metal_toolchain_safe() {
+        .Ok(t) => t
+        .Err(msg) => fail .Unsupported { message: "Metal toolchain unavailable: $msg" }
+    }
+    let req = native_dxil.CompileRequest.strict(dxil)
+    req.root_signature = .Some(rs_desc.clone())
+    req.synthesize_root_signature = false
+    if unoptimized {
+        req.passes = dxil_opt.Passes.NONE
+    }
+    let tr = try { native_dxil.translate(req)? } catch {
+        native_dxil.Error.Unsupported(msg) => fail .Unsupported { message: "native DXIL: $msg" }
+        native_dxil.Error.Invalid(msg) => fail .Invalid { message: "native DXIL: $msg" }
+    }
+    if tr.stage != .Compute {
+        fail .Invalid { message: "expected compute DXIL shader" }
+    }
+    let msl_bytes: [u8] = tr.msl
+    let msl_hash = shader_types.hash128(msl_bytes)
+    let temp_dir = std.sys.temp_dir()
+    let copts = shader_tools.CompileOptions.default_macos()
+    let metallib = try { shader_tools.compile_msl_to_metallib(tc, msl_bytes, copts, temp_dir)? } catch {
+        e => fail .Metal { message: "compiling MSL to metallib: ${e.message()}" }
+    }
+    let toolchain = "${tc.sdk.sdk_name()}:${tc.metal_bin}"
+    let route = if unoptimized { "translate_unoptimized" } else { "strict_native_pipeline" }
+    let namespace_tag = if unoptimized {
+        "replay-only/no-passes/v1/${msl_hash.to_hex()}"
+    } else {
+        "replay-only/strict-native/v1/${msl_hash.to_hex()}"
+    }
+    let kh = shader_types.KeyHasher.new(namespace_tag)
+    kh.bytes(dxil)
+    kh.hash128(msl_hash)
+    let key = kh.finish()
+    let kernel = DispatchKernel {
+        metallib: move metallib
+        entry: tr.entry_name.clone()
+        threads: tr.numthreads
+        needs_constants: tr.reflection.needs_function_constants
+        constants: tr.reflection.function_constants.clone()
+        tbuf_read_mask: 0u64
+        tbuf_write_mask: 0u64
+    }
+    CompiledCandidate {
+        producer: tr.producer
+        key
+        kernel: move kernel
+        msl_hash
+        route
+        namespace_tag
+        persisted: false
+        toolchain
+        opt_stats: .Some(tr.opt_stats)
+        reflection: .Some(tr.reflection)
+    }
+}
+
+/// Compile the snapshot's DXIL with strict native DXIL passes enabled.
+pub fn compile_snapshot_native(
+    s: DispatchSnapshot,
+) -> CompiledCandidate needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { DispatchError } {
+    let rs = parse_dispatch_root_signature(s.root_signature.view_of())?
+    compile_dxil_compute_candidate(s.dxil.view_of(), rs, false)?
+}
+
+/// Compile the snapshot's DXIL with optional optimization passes disabled (`dxil_opt.Passes.NONE`).
+pub fn compile_snapshot_unoptimized(
+    s: DispatchSnapshot,
+) -> CompiledCandidate needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { DispatchError } {
+    if s.requires_guarded_replay() {
+        fail .Unsupported { message: "guarded replay requires the exact native artifact" }
+    }
+    let rs = parse_dispatch_root_signature(s.root_signature.view_of())?
+    compile_dxil_compute_candidate(s.dxil.view_of(), rs, true)?
+}
+
+// ---- Pipeline construction (no PSO cache lookup) -----------------------------------------------
+
+priv fn build_snapshot_pso(
+    mtl: port_metal4.Device,
+    compiler: port_metal4.Compiler,
+    k: DispatchKernel,
+    expected_threads: [u32; 3],
+    pin_tg: bool,
+    scheduling: metal_core.m41.ComputeSchedulingOpts,
+    reflection: Option<shader_types.ShaderReflection>,
+) -> d3d12_pipeline.ComputePipeline needs { port_metal4.Metal4Ffi } fails { DispatchError } {
+    k.validate()?
+    if k.threads[0] != expected_threads[0] || k.threads[1] != expected_threads[1] || k.threads[2] != expected_threads[2] {
+        fail .Invalid {
+            message: "candidate threadgroup [${k.threads[0]}, ${k.threads[1]}, ${k.threads[2]}] differs from snapshot [${expected_threads[0]}, ${expected_threads[1]}, ${expected_threads[2]}]"
+        }
+    }
+    // Validate the entry exists and is a compute kernel before compiling a pipeline.
+    let lib = try { port_metal4.Library.from_data(mtl, k.metallib.view_of())? } catch {
+        e => fail dispatch_map_metal("loading replay metallib", e)
+    }
+    defer port_metal4.release(lib.handle())
+    let func = try { lib.new_function(k.entry)? } catch {
+        _ => fail .Invalid { message: "missing Metal entry ${k.entry}" }
+    }
+    let fty = func.function_type()
+    port_metal4.release(func.handle())
+    if fty != port_metal4.FUNCTION_TYPE_KERNEL {
+        fail .Invalid { message: "${k.entry} is not a compute kernel" }
+    }
+    let refl = match reflection {
+        .Some(r) => r.clone()
+        .None => shader_types.ShaderReflection {
+            stage: .Compute
+            function_name: k.entry.clone()
+            resources: []
+            needs_function_constants: k.needs_constants
+            function_constants: k.constants.clone()
+            info: .Compute { threadgroup_size: k.threads }
+            json: ""
+        }
+    }
+    let spec = d3d12_pipeline.StageSpecMasks.with_tbuf_masks(k.tbuf_read_mask, k.tbuf_write_mask)
+    let desc = d3d12_pipeline.ComputePipelineDesc {
+        shader: .Metallib { bytes: copy_slice_to_vec(k.metallib.view_of()), entry: k.entry.clone() }
+        root_signature: .None
+        threadgroup_size: .Some(k.threads)
+        pin_threadgroup_size: pin_tg
+        scheduling
+        spec
+        reflection: .Some(refl)
+        label: "pfcdsp-${k.entry}"
+    }
+    try { d3d12_pipeline.ComputePipeline.create(mtl, compiler, desc)? } catch {
+        e => fail dispatch_map_pipe("creating compute PSO", e)
+    }
+}
+
+// ---- Live PFCDSP v1 resource & binding execution -----------------------------------------------
+
+priv struct LiveSnapshotImage {
+    res_id: d3d12_resources.ResourceId
+    upload: port_metal4.Buffer
+    readback: port_metal4.Buffer
+    footprint: DispatchFootprint
+    desc: d3d12_types.ResourceDesc
+    is_depth_stencil: bool
+}
+
+priv fn pack_texture_to_staging(
+    packed: [u8],
+    fp: DispatchFootprint,
+    staging: port_metal4.Buffer,
+) needs { port_metal4.Metal4Ffi } fails { DispatchError } {
+    let dst_off: u64 = 0u64
+    for pi in 0u64..fp.planes.len() {
+        let pl = fp.planes[pi]
+        for sl in 0u32..fp.array_size {
+            let slice_base = pl.offset + sl.to_u64() * pl.slice_bytes
+            for mi in 0u64..pl.mips.len() {
+                let m = pl.mips[mi]
+                let pitch = align_up_u64(m.row_bytes, d3d12_types.PITCH_ALIGN)?
+                let src_mip = slice_base + m.offset
+                for z in 0u32..m.depth {
+                    for y in 0u32..m.rows {
+                        let row_idx = z.to_u64() * m.rows.to_u64() + y.to_u64()
+                        let s0 = src_mip + row_idx * m.row_bytes
+                        let d0 = dst_off + row_idx * pitch
+                        try { staging.write(d0, packed[s0..s0 + m.row_bytes])? } catch {
+                            e => fail dispatch_map_metal("upload texture staging", e)
+                        }
+                    }
+                }
+                let stg_mip = pitch * m.rows.to_u64() * m.depth.to_u64()
+                dst_off = align_up_u64(dst_off + stg_mip, d3d12_types.PLACEMENT_ALIGN)?
+            }
+        }
+    }
+}
+
+priv fn unpack_texture_from_staging(
+    staging: port_metal4.Buffer,
+    fp: DispatchFootprint,
+) -> Vec<u8> needs { port_metal4.Metal4Ffi } fails { DispatchError } {
+    let out = Vec.with_capacity_u8(fp.packed_size)
+    out.resize_u8(fp.packed_size, 0u8)
+    let src_off: u64 = 0u64
+    for pi in 0u64..fp.planes.len() {
+        let pl = fp.planes[pi]
+        for sl in 0u32..fp.array_size {
+            let slice_base = pl.offset + sl.to_u64() * pl.slice_bytes
+            for mi in 0u64..pl.mips.len() {
+                let m = pl.mips[mi]
+                let pitch = align_up_u64(m.row_bytes, d3d12_types.PITCH_ALIGN)?
+                let dst_mip = slice_base + m.offset
+                let row_buf = Vec.with_capacity_u8(m.row_bytes)
+                row_buf.resize_u8(m.row_bytes, 0u8)
+                for z in 0u32..m.depth {
+                    for y in 0u32..m.rows {
+                        let row_idx = z.to_u64() * m.rows.to_u64() + y.to_u64()
+                        let s0 = src_off + row_idx * pitch
+                        let d0 = dst_mip + row_idx * m.row_bytes
+                        try { staging.read(s0, mut row_buf)? } catch {
+                            e => fail dispatch_map_metal("readback texture staging", e)
+                        }
+                        let _ = std.slice.copy_bytes(mut out.items.slice_mut(d0, d0 + m.row_bytes), row_buf.view_of())
+                    }
+                }
+                let stg_mip = pitch * m.rows.to_u64() * m.depth.to_u64()
+                src_off = align_up_u64(src_off + stg_mip, d3d12_types.PLACEMENT_ALIGN)?
+            }
+        }
+    }
+    out
+}
+
+priv fn blit_option_for_plane(is_ds: bool, plane_count: u64, pi: u64) -> u32 {
+    if !is_ds || plane_count < 2u64 {
+        0u32
+    } else if pi == 0u64 {
+        1u32
+    } else {
+        2u32
+    }
+}
+
+priv fn encode_texture_transfer(
+    ce: port_metal4.ComputeEncoder,
+    tex: port_metal4.Texture,
+    staging: port_metal4.Buffer,
+    fp: DispatchFootprint,
+    is_ds: bool,
+    to_texture: bool,
+) needs { port_metal4.Metal4Ffi } fails { DispatchError } {
+    let off: u64 = 0u64
+    let pcnt = fp.planes.len()
+    for pi in 0u64..pcnt {
+        let pl = fp.planes[pi]
+        let bopt = blit_option_for_plane(is_ds, pcnt, pi)
+        for sl in 0u32..fp.array_size {
+            for mi in 0u64..pl.mips.len() {
+                let m = pl.mips[mi]
+                let pitch = align_up_u64(m.row_bytes, d3d12_types.PITCH_ALIGN)?
+                let bpi = pitch * m.rows.to_u64()
+                if to_texture {
+                    try {
+                        ce.copy_buffer_to_texture(
+                            staging, off, pitch, bpi,
+                            m.width, m.height, m.depth,
+                            tex, sl, mi.to_u32(), 0u32, 0u32, 0u32, bopt,
+                        )?
+                    } catch { e => fail dispatch_map_metal("copy_buffer_to_texture", e) }
+                } else {
+                    try {
+                        ce.copy_texture_to_buffer(
+                            tex, sl, mi.to_u32(), 0u32, 0u32, 0u32,
+                            m.width, m.height, m.depth,
+                            staging, off, pitch, bpi, bopt,
+                        )?
+                    } catch { e => fail dispatch_map_metal("copy_texture_to_buffer", e) }
+                }
+                off = align_up_u64(off + bpi * m.depth.to_u64(), d3d12_types.PLACEMENT_ALIGN)?
+            }
+        }
+    }
+}
+
+priv fn sampler_desc_from_words(w: [u32; 13]) -> d3d12_resources.SamplerDesc {
+    d3d12_resources.SamplerDesc {
+        filter: w[0]
+        address_u: w[1]
+        address_v: w[2]
+        address_w: w[3]
+        mip_lod_bias: std.f32.from_bits(w[4])
+        max_anisotropy: w[5]
+        comparison_func: w[6]
+        border_color: [
+            std.f32.from_bits(w[7]),
+            std.f32.from_bits(w[8]),
+            std.f32.from_bits(w[9]),
+            std.f32.from_bits(w[10]),
+        ]
+        min_lod: std.f32.from_bits(w[11])
+        max_lod: std.f32.from_bits(w[12])
+    }
+}
+
+priv fn write_entry_to_buf(buf: port_metal4.Buffer, index: u32, entry: dxbc_core.DescriptorTableEntry) needs { port_metal4.Metal4Ffi } fails { DispatchError } {
+    let raw = entry.to_bytes()
+    let off = index.to_u64() * DISPATCH_ENTRY_SIZE
+    try { buf.write(off, raw)? } catch { e => fail dispatch_map_metal("write descriptor entry", e) }
+}
+
+/// Prepared isolated Metal 4 PFCDSP v1 replay session.
+/// Variant index `0` is always the snapshot's recorded kernel.
+pub struct TimedDispatchReplay {
+    priv groups: [u32; 3]
+    priv threads: [u32; 3]
+    priv pin_tg: bool
+    priv scheduling: metal_core.m41.ComputeSchedulingOpts
+    priv dev: d3d12_resources.D3d12Device
+    priv mtl: port_metal4.Device
+    priv compiler: port_metal4.Compiler
+    priv queue: port_metal4.CommandQueue
+    priv rset: port_metal4.ResidencySet
+    priv rs: Option<d3d12_pipeline.RootSignature>
+    priv images: Vec<LiveSnapshotImage>
+    priv res_heap_buf: port_metal4.Buffer
+    priv smp_heap_buf: port_metal4.Buffer
+    priv root_buf: port_metal4.Buffer
+    priv arg_table: port_metal4.ArgumentTable
+    priv aux_views: Vec<port_metal4.Texture>
+    priv smp_scratch_heap: Option<d3d12_resources.DescHeapId>
+    priv variants: Vec<d3d12_pipeline.ComputePipeline>
+    priv started: bool
+    priv destroyed: bool
+}
+
+/// Reserved variant index for the snapshot's recorded compatible kernel.
+pub const TIMED_VARIANT_RECORDED: u64 = 0u64
+
+priv fn open_dispatch_device() -> (d3d12_resources.D3d12Device, port_metal4.Device, str) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { DispatchError } {
+    let core = try { metal_core.device.Device.open_default()? } catch {
+        e => fail .Metal { message: "no Metal 4 device: ${e.message()}" }
+    }
+    let dev = d3d12_resources.D3d12Device.from_core(move core, true)
+    let mtl = match (try dev.mtl_device()) {
+        .Ok(m) => m
+        .Err(e) => {
+            dev.destroy()
+            fail dispatch_map_res("mtl_device", e)
+        }
+    }
+    let id_str = metal_core.pipeline.device_identity(mtl)
+    (dev, mtl, id_str)
+}
+
+/// Query the live Metal 4 device identity string (`"<name> | <os>"`).
+pub fn replay_device_identity() -> str needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { DispatchError } {
+    let (dev, _, id_str) = open_dispatch_device()?
+    dev.destroy()
+    id_str
+}
+
+/// Allocate and prepare a `TimedDispatchReplay` for `snapshot`.
+/// Rejects guarded-replay snapshots honestly (legacy `native::admit` GPU fault
+/// guards are not yet ported to Blood).
+pub fn TimedDispatchReplay.new(
+    snapshot: DispatchSnapshot,
+) -> TimedDispatchReplay needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { DispatchError } {
+    snapshot.validate()?
+    if snapshot.requires_guarded_replay() {
+        fail .Unsupported { message: "this snapshot requires guarded native replay (GPU fault-guard admission is not yet implemented in Blood)" }
+    }
+    let slots = snapshot.slots()?
+    let rs_desc = parse_dispatch_root_signature(snapshot.root_signature.view_of())?
+    let (dev, mtl, _) = open_dispatch_device()?
+    let compiler = match (try port_metal4.Compiler.new(mtl)) {
+        .Ok(c) => c
+        .Err(e) => {
+            dev.destroy()
+            fail dispatch_map_metal("Compiler.new", e)
+        }
+    }
+    let queue = match (try port_metal4.CommandQueue.new(mtl)) {
+        .Ok(q) => q
+        .Err(e) => {
+            port_metal4.release(compiler.handle())
+            dev.destroy()
+            fail dispatch_map_metal("creating measurement queue", e)
+        }
+    }
+    let rset = match (try port_metal4.ResidencySet.new(mtl, 32u32, "pfcdsp-residency")) {
+        .Ok(r) => r
+        .Err(e) => {
+            port_metal4.release(queue.handle())
+            port_metal4.release(compiler.handle())
+            dev.destroy()
+            fail dispatch_map_metal("ResidencySet.new", e)
+        }
+    }
+    let rs = match (try d3d12_pipeline.RootSignature.create(mtl, rs_desc)) {
+        .Ok(r) => r
+        .Err(e) => {
+            port_metal4.release(rset.handle())
+            port_metal4.release(queue.handle())
+            port_metal4.release(compiler.handle())
+            dev.destroy()
+            fail dispatch_map_pipe("RootSignature.create", e)
+        }
+    }
+    let rec_pso = match (try build_snapshot_pso(
+        mtl, compiler, snapshot.kernel, snapshot.kernel.threads,
+        snapshot.identity.pin_tg, snapshot.identity.scheduling, .None,
+    )) {
+        .Ok(p) => p
+        .Err(e) => {
+            rs.close()
+            port_metal4.release(rset.handle())
+            port_metal4.release(queue.handle())
+            port_metal4.release(compiler.handle())
+            dev.destroy()
+            fail e
+        }
+    }
+    let arg_table = match (try d3d12_pipeline.new_argument_table(mtl, "pfcdsp-args")) {
+        .Ok(t) => t
+        .Err(e) => {
+            rec_pso.close()
+            rs.close()
+            port_metal4.release(rset.handle())
+            port_metal4.release(queue.handle())
+            port_metal4.release(compiler.handle())
+            dev.destroy()
+            fail dispatch_map_pipe("new_argument_table", e)
+        }
+    }
+    let res_count: u32 = 0u32
+    let smp_count: u32 = 0u32
+    for i in 0u64..slots.len() {
+        if snapshot.bindings[i] is .Table { index, descriptor } {
+            let span = descriptor.texture_subset_span() ?? 1u32
+            let end = index + span
+            if slots[i].class == .Sampler {
+                if end > smp_count { smp_count = end }
+            } else {
+                if end > res_count { res_count = end }
+            }
+        }
+    }
+    let res_bytes = std.num.max(res_count.to_u64(), 1u64) * DISPATCH_ENTRY_SIZE
+    let smp_bytes = std.num.max(smp_count.to_u64(), 1u64) * DISPATCH_ENTRY_SIZE
+    let res_heap_buf = match (try port_metal4.Buffer.new(mtl, res_bytes, port_metal4.RESOURCE_STORAGE_SHARED, "pfcdsp-res-heap")) {
+        .Ok(b) => b
+        .Err(e) => {
+            port_metal4.release(arg_table.handle())
+            rec_pso.close()
+            rs.close()
+            port_metal4.release(rset.handle())
+            port_metal4.release(queue.handle())
+            port_metal4.release(compiler.handle())
+            dev.destroy()
+            fail dispatch_map_metal("alloc res heap", e)
+        }
+    }
+    let smp_heap_buf = match (try port_metal4.Buffer.new(mtl, smp_bytes, port_metal4.RESOURCE_STORAGE_SHARED, "pfcdsp-smp-heap")) {
+        .Ok(b) => b
+        .Err(e) => {
+            port_metal4.release(res_heap_buf.handle())
+            port_metal4.release(arg_table.handle())
+            rec_pso.close()
+            rs.close()
+            port_metal4.release(rset.handle())
+            port_metal4.release(queue.handle())
+            port_metal4.release(compiler.handle())
+            dev.destroy()
+            fail dispatch_map_metal("alloc smp heap", e)
+        }
+    }
+    let root_bytes = std.num.max(snapshot.root.len(), 8u64)
+    let root_buf = match (try port_metal4.Buffer.new(mtl, root_bytes, port_metal4.RESOURCE_STORAGE_SHARED, "pfcdsp-root-args")) {
+        .Ok(b) => b
+        .Err(e) => {
+            port_metal4.release(smp_heap_buf.handle())
+            port_metal4.release(res_heap_buf.handle())
+            port_metal4.release(arg_table.handle())
+            rec_pso.close()
+            rs.close()
+            port_metal4.release(rset.handle())
+            port_metal4.release(queue.handle())
+            port_metal4.release(compiler.handle())
+            dev.destroy()
+            fail dispatch_map_metal("alloc root buf", e)
+        }
+    }
+    let replay = TimedDispatchReplay {
+        groups: snapshot.groups
+        threads: snapshot.kernel.threads
+        pin_tg: snapshot.identity.pin_tg
+        scheduling: snapshot.identity.scheduling
+        dev, mtl, compiler, queue, rset, rs: .Some(move rs)
+        images: []
+        res_heap_buf, smp_heap_buf, root_buf, arg_table
+        aux_views: []
+        smp_scratch_heap: .None
+        variants: [rec_pso]
+        started: false
+        destroyed: false
+    }
+    let init_res: Result<(), DispatchError> = try {
+        replay.rset.add(replay.res_heap_buf.handle())
+        replay.rset.add(replay.smp_heap_buf.handle())
+        replay.rset.add(replay.root_buf.handle())
+        if replay.rs is .Some(rs_ref) && !rs_ref.static_sampler_buffer.is_null() {
+            replay.rset.add(rs_ref.static_sampler_buffer.handle())
+        }
+        try { replay.dev.attach_residency(replay.queue)? } catch { e => fail dispatch_map_res("attach_residency", e) }
+        // Allocate live resources + upload/readback staging buffers.
+        for i in 0u64..snapshot.resources.len() {
+            let ri = snapshot.resources[i]
+            let fp = compute_dispatch_footprint(ri.desc)?
+            let is_ds = !ri.desc.is_buffer() && d3d12_types.format_info(ri.desc.format).is_depth_stencil()
+            let rid = try {
+                replay.dev.create_committed_resource(
+                    d3d12_resources.heap_props_default(), 0u32, ri.desc,
+                    d3d12_resources.STATE_COMMON, .None, "pfcdsp-res-$i",
+                )?
+            } catch { e => fail dispatch_map_res("create resource $i", e) }
+            let up = try { port_metal4.Buffer.new(replay.mtl, std.num.max(fp.staging_size, 4u64), port_metal4.RESOURCE_STORAGE_SHARED, "pfcdsp-up-$i")? } catch {
+                e => {
+                    if (try replay.dev.destroy_resource(rid)) is .Ok(_) {}
+                    fail dispatch_map_metal("alloc upload $i", e)
+                }
+            }
+            let rb = try { port_metal4.Buffer.new(replay.mtl, std.num.max(fp.staging_size, 4u64), port_metal4.RESOURCE_STORAGE_SHARED, "pfcdsp-rb-$i")? } catch {
+                e => {
+                    port_metal4.release(up.handle())
+                    if (try replay.dev.destroy_resource(rid)) is .Ok(_) {}
+                    fail dispatch_map_metal("alloc readback $i", e)
+                }
+            }
+            replay.rset.add(up.handle())
+            replay.rset.add(rb.handle())
+            if fp.is_buffer {
+                try { up.write(0u64, ri.before.view_of())? } catch { e => fail dispatch_map_metal("stage buffer $i", e) }
+            } else {
+                pack_texture_to_staging(ri.before.view_of(), fp, up)?
+            }
+            replay.images.push(LiveSnapshotImage {
+                res_id: rid, upload: up, readback: rb, footprint: fp, desc: ri.desc, is_depth_stencil: is_ds,
+            })
+        }
+        // Populate root binding state & descriptor heaps.
+        let rstate = d3d12_pipeline.RootBindingState.new()
+        let .Some(rs_ref) = replay.rs else { fail .Invalid { message: "missing root signature" } }
+        rstate.set_root_signature(rs_ref)
+        for pi in 0u64..rs_ref.layout.parameters.len() {
+            let p = rs_ref.layout.parameters[pi]
+            if p.kind is .Constants { num_32bit_values, .. } {
+                let words: Vec<u32> = Vec.with_capacity(num_32bit_values.to_u64())
+                for wi in 0u64..num_32bit_values.to_u64() {
+                    let off = p.offset.to_u64() + wi * 4u64
+                    let w = try { port_bytes.read_u32_le(snapshot.root.view_of(), off)? } catch {
+                        _ => fail .Invalid { message: "root constant out of bounds" }
+                    }
+                    words.push(w)
+                }
+                try { rstate.set_constants(pi.to_u32(), 0u32, words.view_of())? } catch {
+                    e => fail dispatch_map_pipe("set_constants", e)
+                }
+            }
+        }
+        for si in 0u64..slots.len() {
+            let slot = slots[si]
+            let binding = snapshot.bindings[si]
+            match (slot.source, binding) {
+                (.Constants(_) | .StaticSampler(_), .Embedded) => {}
+                (.Root(param), .Root { resource, offset }) => {
+                    let va = replay.resource_gpu_va(resource)? + offset
+                    try { rstate.set_root_descriptor(param.to_u32(), va)? } catch {
+                        e => fail dispatch_map_pipe("set_root_descriptor", e)
+                    }
+                }
+                (.Table { parameter, offset }, .Table { index, descriptor }) => {
+                    let is_smp = slot.class == .Sampler
+                    let entry = replay.encode_descriptor(descriptor)?
+                    let hbuf = if is_smp { replay.smp_heap_buf } else { replay.res_heap_buf }
+                    write_entry_to_buf(hbuf, index, entry)?
+                    let base_va = hbuf.gpu_address() + (index - offset).to_u64() * DISPATCH_ENTRY_SIZE
+                    try { rstate.set_descriptor_table(parameter.to_u32(), base_va)? } catch {
+                        e => fail dispatch_map_pipe("set_descriptor_table", e)
+                    }
+                }
+                _ => fail .Invalid { message: "inconsistent relocation" }
+            }
+        }
+        let img = rstate.image()
+        if !img.is_empty() {
+            if img.len() > replay.root_buf.length() {
+                fail .Invalid { message: "relocated root image exceeds allocated root buffer" }
+            }
+            try { replay.root_buf.write(0u64, img)? } catch {
+                e => fail dispatch_map_metal("upload root args", e)
+            }
+        }
+        d3d12_pipeline.bind_descriptor_heaps(
+            replay.arg_table,
+            replay.res_heap_buf.gpu_address(),
+            replay.smp_heap_buf.gpu_address(),
+        )
+        d3d12_pipeline.bind_argument_buffer(replay.arg_table, replay.root_buf.gpu_address())
+        replay.rset.commit()
+        replay.rset.request_residency()
+        replay.queue.add_residency(replay.rset)
+        try { replay.dev.commit_residency()? } catch { e => fail dispatch_map_res("commit_residency", e) }
+    }
+    if init_res is .Err(e) {
+        replay.destroy()
+        fail e
+    }
+    replay
+}
+
+priv fn TimedDispatchReplay.resource_gpu_va(r: TimedDispatchReplay, id: u32) -> u64 fails { DispatchError } {
+    let rid = r.images[id.to_u64()].res_id
+    try { r.dev.get_resource(rid)?.gpu_virtual_address() } catch {
+        e => fail dispatch_map_res("get_resource", e)
+    }
+}
+
+priv fn TimedDispatchReplay.encode_descriptor(
+    mut r: TimedDispatchReplay,
+    d: DispatchDescriptor,
+) -> dxbc_core.DescriptorTableEntry needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { DispatchError } {
+    match d {
+        .OmittedTextures(_) | .UnwrittenTexture | .NullTextureSrv(_) => {
+            fail .Unsupported { message: "texture subset requires guarded native replay" }
+        }
+        .UnwrittenRaw => fail .Unsupported { message: "unwritten raw slot requires guarded native replay" }
+        .NullTextureUav(_) => fail .Unsupported { message: "null texture UAV requires guarded native replay" }
+        .ZeroFixedSrv { .. } | .NullOtherSrv(_) | .NullBufferSrv(_) | .NullFixedTextureSrv(_) => {
+            dxbc_core.DescriptorTableEntry.null()
+        }
+        .Sampler(words) => {
+            let hid = match r.smp_scratch_heap {
+                .Some(id) => id
+                .None => {
+                    let hdesc = d3d12_types.DescriptorHeapDesc {
+                        heap_type: d3d12_resources.DESC_HEAP_TYPE_SAMPLER
+                        num_descriptors: 1u32
+                        flags: 0u32
+                        node_mask: 0u32
+                    }
+                    let created = try { r.dev.create_descriptor_heap(hdesc, "pfcdsp-smp-scratch")? } catch {
+                        e => fail dispatch_map_res("create sampler scratch heap", e)
+                    }
+                    r.smp_scratch_heap = .Some(created)
+                    created
+                }
+            }
+            let cpu = try { r.dev.get_desc_heap(hid)?.cpu_descriptor_handle_for_heap_start() } catch {
+                e => fail dispatch_map_res("sampler heap start", e)
+            }
+            let sd = sampler_desc_from_words(words)
+            try { r.dev.create_sampler(sd, cpu)? } catch { e => fail dispatch_map_res("create_sampler", e) }
+            try { r.dev.read_descriptor_entry(cpu)? } catch { e => fail dispatch_map_res("read sampler entry", e) }
+        }
+        .Texture { resource, view_key, metadata, .. } => {
+            let rid = r.images[resource.to_u64()].res_id
+            let tex_opt = try { r.dev.get_resource(rid)?.mtl_texture() } catch {
+                e => fail dispatch_map_res("get texture resource", e)
+            }
+            let .Some(tex) = tex_opt else {
+                fail .Invalid { message: "resource $resource has no Metal texture backing" }
+            }
+            let min_lod = std.f32.from_bits(view_key.min_lod_bits)
+            let tv = try {
+                tex.new_view(
+                    view_key.format.to_u32(),
+                    view_key.ty.to_u32(),
+                    view_key.mip_start,
+                    view_key.mip_count,
+                    view_key.slice_start,
+                    view_key.slice_count,
+                    view_key.swizzle,
+                    min_lod,
+                )?
+            } catch { e => fail dispatch_map_metal("recreate texture view", e) }
+            let vid = tv.gpu_resource_id()
+            r.rset.add(tv.handle())
+            r.aux_views.push(tv)
+            dxbc_core.DescriptorTableEntry { gpu_va: 0u64, texture_view_id: vid, metadata }
+        }
+        .Buffer { resource, offset, metadata, texture, .. } => {
+            let va = r.resource_gpu_va(resource)? + offset
+            let vid: u64 = match texture {
+                .None => 0u64
+                .Some(bt) => {
+                    let trid = r.images[bt.resource.to_u64()].res_id
+                    let buf_opt = try { r.dev.get_resource(trid)?.mtl_buffer() } catch {
+                        e => fail dispatch_map_res("get buffer texture backing", e)
+                    }
+                    let .Some(buf) = buf_opt else {
+                        fail .Invalid { message: "resource ${bt.resource} has no Metal buffer backing" }
+                    }
+                    let vk = bt.view_key
+                    let usage = if vk.writable {
+                        port_metal4.TEXTURE_USAGE_SHADER_READ | port_metal4.TEXTURE_USAGE_SHADER_WRITE
+                    } else {
+                        port_metal4.TEXTURE_USAGE_SHADER_READ
+                    }
+                    let td = port_metal4.TextureDesc {
+                        texture_type: 9u32
+                        pixel_format: vk.format.to_u32()
+                        width: vk.elements.to_u32()
+                        height: 1u32
+                        depth: 1u32
+                        mipmap_level_count: 1u32
+                        sample_count: 1u32
+                        array_length: 1u32
+                        storage_mode: port_metal4.STORAGE_MODE_PRIVATE
+                        usage
+                        hazard_tracking_mode: 0u32
+                        swizzle_rgba_packed: vk.swizzle
+                        has_swizzle: 1u32
+                    }
+                    let tv = try { buf.new_texture(td, vk.offset, 0u64, "pfcdsp-tbuf")? } catch {
+                        e => fail dispatch_map_metal("recreate buffer texture view", e)
+                    }
+                    let id = tv.gpu_resource_id()
+                    r.rset.add(tv.handle())
+                    r.aux_views.push(tv)
+                    id
+                }
+            }
+            dxbc_core.DescriptorTableEntry { gpu_va: va, texture_view_id: vid, metadata }
+        }
+    }
+}
+
+/// Prepare a candidate kernel against the shared restored bindings before sampling.
+pub fn TimedDispatchReplay.prepare_kernel(
+    mut r: TimedDispatchReplay,
+    k: DispatchKernel,
+    reflection: Option<shader_types.ShaderReflection>,
+) -> u64 needs { port_metal4.Metal4Ffi } fails { DispatchError } {
+    if r.started {
+        fail .Invalid { message: "prepare all variants before sampling" }
+    }
+    let pso = build_snapshot_pso(
+        r.mtl, r.compiler, k, r.threads,
+        r.pin_tg, r.scheduling, reflection,
+    )?
+    let idx = r.variants.len()
+    r.variants.push(pso)
+    idx
+}
+
+priv fn TimedDispatchReplay.transfer_all(
+    r: TimedDispatchReplay,
+    to_device: bool,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { DispatchError } {
+    let alloc = try { port_metal4.CommandAllocator.new(r.mtl)? } catch {
+        e => fail dispatch_map_metal("create transfer allocator", e)
+    }
+    defer port_metal4.release(alloc.handle())
+    let cb = try { port_metal4.CommandBuffer.new(r.mtl)? } catch {
+        e => fail dispatch_map_metal("create transfer cmdbuf", e)
+    }
+    defer port_metal4.release(cb.handle())
+    cb.begin(alloc)
+    let ce = match (try cb.compute_encoder()) {
+        .Ok(e) => e
+        .Err(err) => {
+            cb.end()
+            fail dispatch_map_metal("create transfer encoder", err)
+        }
+    }
+    let enc_res: Result<(), DispatchError> = try {
+        for i in 0u64..r.images.len() {
+            let img = r.images[i]
+            let staging = if to_device { img.upload } else { img.readback }
+            let live = try { r.dev.get_resource(img.res_id)? } catch { e => fail dispatch_map_res("get_resource", e) }
+            if img.footprint.is_buffer {
+                let .Some(buf) = live.mtl_buffer() else { fail .Invalid { message: "missing buffer backing" } }
+                if to_device {
+                    try { ce.copy_buffer(staging, 0u64, buf, 0u64, img.footprint.packed_size)? } catch {
+                        e => fail dispatch_map_metal("restore buffer $i", e)
+                    }
+                } else {
+                    try { ce.copy_buffer(buf, 0u64, staging, 0u64, img.footprint.packed_size)? } catch {
+                        e => fail dispatch_map_metal("readback buffer $i", e)
+                    }
+                }
+            } else {
+                let .Some(tex) = live.mtl_texture() else { fail .Invalid { message: "missing texture backing" } }
+                encode_texture_transfer(ce, tex, staging, img.footprint, img.is_depth_stencil, to_device)?
+            }
+        }
+    }
+    ce.end()
+    port_metal4.release(ce.handle())
+    cb.end()
+    enc_res?
+    let _ = submit_cb_with_feedback(r.dev, r.queue, cb)?
+}
+
+/// Restore all preimages, execute variant `variant_idx` once with `commit_with_feedback`,
+/// read back every resource, and return `(interval, packed_images)`.
+pub fn TimedDispatchReplay.sample(
+    mut r: TimedDispatchReplay,
+    variant_idx: u64,
+) -> (GpuInterval, Vec<Vec<u8>>) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { DispatchError } {
+    if variant_idx >= r.variants.len() {
+        fail .Invalid { message: "variant index $variant_idx out of range" }
+    }
+    r.started = true
+    let pool = port_metal4.pool_push()
+    defer port_metal4.pool_pop(pool)
+    r.transfer_all(true)?
+    let pso = r.variants[variant_idx].pso
+    let iv = submit_isolated_dispatch(
+        r.dev, r.mtl, r.queue, r.arg_table, pso,
+        r.groups, r.threads,
+    )?
+    r.transfer_all(false)?
+    let out: Vec<Vec<u8>> = Vec.with_capacity(r.images.len())
+    for i in 0u64..r.images.len() {
+        let img = r.images[i]
+        if img.footprint.is_buffer {
+            let v = Vec.with_capacity_u8(img.footprint.packed_size)
+            v.resize_u8(img.footprint.packed_size, 0u8)
+            try { img.readback.read(0u64, mut v)? } catch { e => fail dispatch_map_metal("read buffer $i", e) }
+            out.push(move v)
+        } else {
+            out.push(unpack_texture_from_staging(img.readback, img.footprint)?)
+        }
+    }
+    (iv, move out)
+}
+
+/// Sample `variant_idx` and verify every logical byte against `expected`.
+pub fn TimedDispatchReplay.sample_checked(
+    mut r: TimedDispatchReplay,
+    variant_idx: u64,
+    expected: [Vec<u8>],
+) -> SampleComparison needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { DispatchError } {
+    let (iv, bytes) = r.sample(variant_idx)?
+    if bytes.len() != expected.len() {
+        return .Mismatch(move bytes)
+    }
+    for i in 0u64..bytes.len() {
+        if !std.bytes.eq(bytes[i].view_of(), expected[i].view_of()) {
+            return .Mismatch(move bytes)
+        }
+    }
+    .Match(iv)
+}
+
+/// Run the verified 4-byte copy control on `r`'s private queue.
+pub fn TimedDispatchReplay.control(
+    r: TimedDispatchReplay,
+) -> GpuInterval needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { DispatchError } {
+    let pool = port_metal4.pool_push()
+    defer port_metal4.pool_pop(pool)
+    submit_copy_4_bytes_control(r.dev, r.mtl, r.queue)?
+}
+
+/// Idempotently release all Metal 4 objects owned by `r` in reverse dependency order.
+pub fn TimedDispatchReplay.destroy(
+    mut r: TimedDispatchReplay,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if r.destroyed {
+        return
+    }
+    r.destroyed = true
+    r.queue.remove_residency(r.rset)
+    r.rset.end_residency()
+    while !r.variants.is_empty() {
+        if (try r.variants.pop()) is .Ok(p) {
+            p.close()
+        }
+    }
+    for i in 0u64..r.aux_views.len() {
+        port_metal4.release(r.aux_views[i].handle())
+    }
+    r.aux_views.clear()
+    for i in 0u64..r.images.len() {
+        port_metal4.release(r.images[i].upload.handle())
+        port_metal4.release(r.images[i].readback.handle())
+        if (try r.dev.destroy_resource(r.images[i].res_id)) is .Ok(_) {}
+    }
+    r.images.clear()
+    if r.smp_scratch_heap is .Some(hid) {
+        if (try r.dev.destroy_descriptor_heap(hid)) is .Ok(_) {}
+        r.smp_scratch_heap = .None
+    }
+    port_metal4.release(r.arg_table.handle())
+    port_metal4.release(r.root_buf.handle())
+    port_metal4.release(r.smp_heap_buf.handle())
+    port_metal4.release(r.res_heap_buf.handle())
+    let empty_rs: Option<d3d12_pipeline.RootSignature> = .None
+    if std.mem.replace(mut r.rs, move empty_rs) is .Some(old_rs) {
+        old_rs.close()
+    }
+    port_metal4.release(r.rset.handle())
+    port_metal4.release(r.queue.handle())
+    port_metal4.release(r.compiler.handle())
+    r.dev.destroy()
+}
+
+/// Execute `s` once on a fresh isolated Metal 4 `TimedDispatchReplay` and return packed readbacks.
+pub fn execute_snapshot_kernel(
+    s: DispatchSnapshot,
+    k: Option<DispatchKernel>,
+    reflection: Option<shader_types.ShaderReflection>,
+) -> Vec<Vec<u8>> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { DispatchError } {
+    let tr = TimedDispatchReplay.new(s)?
+    defer tr.destroy()
+    let idx = match k {
+        .None => TIMED_VARIANT_RECORDED
+        .Some(cand) => tr.prepare_kernel(cand, reflection)?
+    }
+    let (_, bytes) = tr.sample(idx)?
+    bytes
+}

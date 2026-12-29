@@ -1,0 +1,975 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Single-dispatch inspection, dumping, isolated Metal 4 replay/repeat, and
+/// paired GPU measurement against `AW2DTRC\0` call traces
+/// (`d3d12-replay <trace> --dispatch <index>` and `--measure-dispatch <index>`).
+///
+/// Reuses `trace_format.Reader`, `MetalBackend`, `CmdRuntime.snapshot_indirect_bindings`,
+/// `submit_isolated_dispatch`, `submit_copy_4_bytes_control`, `compare_bytes`, and
+/// `readback_drift`. Never fakes dispatch results or timings.
+namespace d3d12_replay
+
+/// One compute root binding recorded on a command list at the target dispatch.
+@derive(Eq, Show)
+pub struct TraceRootBinding {
+    pub param: u32
+    pub kind: str
+    pub detail: str
+}
+
+/// Metadata extracted for the `dispatch_index`-th `Dispatch` record in a trace.
+@derive(Eq, Show)
+pub struct TraceDispatchInfo {
+    pub dispatch_index: u64
+    pub total_dispatches: u64
+    pub record_index: u64
+    pub reset_record: Option<u64>
+    pub thread_id: u32
+    pub timestamp: u64
+    pub list_id: u64
+    pub queue_id: Option<u64>
+    pub groups: [u32; 3]
+    pub pso_id: u64
+    pub root_signature_id: u64
+    pub shader_format: str
+    pub shader_is_dxil: bool
+    pub shader_hash128: str
+    pub shader_bytes: u64
+    pub shader_blob: Vec<u8>
+    pub root_sig_blob: Vec<u8>
+    pub marker_path: str
+    pub descriptor_heaps: Vec<u64>
+    pub root_bindings: Vec<TraceRootBinding>
+    pub dump_lines: Vec<str>
+    pub tracked_uav_ids: Vec<u64>
+    pub preceding_commands_on_list: bool
+}
+
+priv struct ScanListState {
+    reset_record: Option<u64> = .None
+    pso_id: u64 = 0u64
+    compute_rs_id: u64 = 0u64
+    heaps: Vec<u64> = []
+    markers: Vec<str> = []
+    root_map: Map<u32, TraceRootBinding> = Map.new()
+    has_work: bool = false
+}
+
+priv fn join_markers(markers: [str]) -> str {
+    if markers.is_empty() {
+        return ""
+    }
+    let out: str = ""
+    for i in 0u64..markers.len() {
+        if i > 0u64 { out.push(" / ") }
+        out.push(markers[i])
+    }
+    out
+}
+
+priv fn format_u32s_preview(vals: trace_format.U32s) -> str {
+    let n = vals.len()
+    let shown = std.num.min(n, 8u64)
+    let out = "count=$n ["
+    for i in 0u64..shown {
+        if i > 0u64 { out.push(", ") }
+        let v = vals.get(i) ?? 0u32
+        out.push(fmt_hex32(v))
+    }
+    if n > shown { out.push(", ...") }
+    out.push("]")
+    out
+}
+
+priv fn sort_u64_asc(mut xs: Vec<u64>) {
+    let i: u64 = 1u64
+    while i < xs.len() {
+        let key = xs[i]
+        let j = i
+        while j > 0u64 && xs[j - 1u64] > key {
+            xs[j] = xs[j - 1u64]
+            j -= 1u64
+        }
+        xs[j] = key
+        i += 1u64
+    }
+}
+
+priv fn is_work_call(c: trace_format.Call) -> bool {
+    c is .DrawInstanced { .. }
+        | .DrawIndexedInstanced { .. }
+        | .Dispatch { .. }
+        | .DispatchMesh { .. }
+        | .DispatchRays { .. }
+        | .ExecuteIndirect { .. }
+        | .CopyBufferRegion { .. }
+        | .CopyTextureRegion { .. }
+        | .CopyResource { .. }
+        | .ResolveSubresource { .. }
+        | .ClearRenderTargetView { .. }
+        | .ClearDepthStencilView { .. }
+        | .ClearUnorderedAccessViewUint { .. }
+        | .ClearUnorderedAccessViewFloat { .. }
+        | .BuildRaytracingAccelerationStructure { .. }
+        | .CopyRaytracingAccelerationStructure { .. }
+}
+
+/// Scan `data` for all `Dispatch` records and extract full context for `target_index`.
+/// Fails honestly with `DispatchError.Invalid` when `target_index` is out of range or truncated.
+pub fn scan_trace_dispatch(
+    data: [u8],
+    target_index: u64,
+    until: Option<u64>,
+    collect_dump: bool,
+) -> TraceDispatchInfo fails { DispatchError } {
+    let reader = try { trace_format.Reader.new(data)? } catch {
+        e => fail .Invalid { message: e.message() }
+    }
+    let cs_pso_rs: Map<u64, u64> = Map.new()
+    let cs_pso_blobs: Map<u64, Vec<u8>> = Map.new()
+    let rs_blobs: Map<u64, Vec<u8>> = Map.new()
+    let list_states: Map<u64, ScanListState> = Map.new()
+    let uav_set: Set<u64> = Set.new()
+    let all_dump: Vec<str> = []
+    let total_dispatches: u64 = 0u64
+    let found: Option<TraceDispatchInfo> = .None
+    let found_list: u64 = 0u64
+    let found_queue: Option<u64> = .None
+    let stopped_at_until = false
+
+    loop {
+        match (try reader.next()) {
+            .Ok(.None) => break
+            .Err(e) => fail .Invalid { message: e.message() }
+            .Ok(.Some(rec)) => {
+                if until is .Some(u) && rec.index > u {
+                    stopped_at_until = true
+                    break
+                }
+                if collect_dump && found.is_none() {
+                    all_dump.push(trace_format.dump_line(rec))
+                }
+                match rec.call {
+                    .CreateRootSignature { root_signature, blob, .. } => {
+                        if root_signature != 0u64 {
+                            rs_blobs.insert(root_signature, copy_slice_to_vec(blob))
+                        }
+                    }
+                    .CreateComputePipelineState { pso, root_signature, cs, .. } => {
+                        if pso != 0u64 {
+                            cs_pso_rs.insert(pso, root_signature)
+                            cs_pso_blobs.insert(pso, copy_slice_to_vec(cs))
+                        }
+                    }
+                    .CreateCommittedResource { resource, desc, .. }
+                        | .CreatePlacedResource { resource, desc, .. } => {
+                        if resource != 0u64 && found.is_none() && desc.len() >= 52u64 {
+                            let flags = try { port_bytes.read_u32_le(desc, 48u64)? } catch {
+                                _ => fail .Invalid { message: "truncated resource description" }
+                            }
+                            if (flags & d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0u32 {
+                                let _ = uav_set.insert(resource)
+                            }
+                        }
+                    }
+                    .Release { object } => {
+                        if found.is_none() {
+                            let _ = uav_set.remove(object)
+                        }
+                    }
+                    .CreateCommandList { list, initial_pso, .. } => {
+                        if list != 0u64 {
+                            list_states.insert(list, ScanListState {
+                                reset_record: .Some(rec.index)
+                                pso_id: initial_pso
+                            })
+                        }
+                    }
+                    .Reset { list, pso, .. } => {
+                        if list != 0u64 {
+                            list_states.insert(list, ScanListState {
+                                reset_record: .Some(rec.index)
+                                pso_id: pso
+                            })
+                        }
+                    }
+                    .ClearState { list, pso } => {
+                        if list != 0u64 {
+                            let had_work = match list_states.get_view(list) {
+                                .Some(st) => st.has_work
+                                .None => false
+                            }
+                            let rr: Option<u64> = match list_states.get_view(list) {
+                                .Some(st) => st.reset_record
+                                .None => .None
+                            }
+                            list_states.insert(list, ScanListState {
+                                reset_record: rr
+                                pso_id: pso
+                                has_work: had_work
+                            })
+                        }
+                    }
+                    .SetPipelineState { list, pso } => {
+                        if list_states.remove(list) is .Some(st) {
+                            st.pso_id = pso
+                            list_states.insert(list, move st)
+                        }
+                    }
+                    .SetComputeRootSignature { list, root_signature } => {
+                        if list_states.remove(list) is .Some(st) {
+                            st.compute_rs_id = root_signature
+                            st.root_map = Map.new()
+                            list_states.insert(list, move st)
+                        }
+                    }
+                    .SetDescriptorHeaps { list, heaps } => {
+                        if list_states.remove(list) is .Some(st) {
+                            st.heaps.clear()
+                            for i in 0u64..heaps.len() {
+                                st.heaps.push(heaps.get(i) ?? 0u64)
+                            }
+                            list_states.insert(list, move st)
+                        }
+                    }
+                    .SetRoot32BitConstants { list, compute, param, dest_offset, values } if compute => {
+                        if list_states.remove(list) is .Some(st) {
+                            st.root_map.insert(param, TraceRootBinding {
+                                param
+                                kind: "constants"
+                                detail: "dest_offset=$dest_offset ${format_u32s_preview(values)}"
+                            })
+                            list_states.insert(list, move st)
+                        }
+                    }
+                    .SetRootDescriptorTable { list, compute, param, gpu_handle } if compute => {
+                        if list_states.remove(list) is .Some(st) {
+                            st.root_map.insert(param, TraceRootBinding {
+                                param
+                                kind: "descriptor_table"
+                                detail: fmt_hex(gpu_handle)
+                            })
+                            list_states.insert(list, move st)
+                        }
+                    }
+                    .SetRootView { list, compute, kind, param, gpu_va } if compute => {
+                        if list_states.remove(list) is .Some(st) {
+                            let kstr = match kind { 0u8 => "cbv", 1u8 => "srv", 2u8 => "uav", _ => "view" }
+                            st.root_map.insert(param, TraceRootBinding {
+                                param
+                                kind: "root_$kstr"
+                                detail: fmt_hex(gpu_va)
+                            })
+                            list_states.insert(list, move st)
+                        }
+                    }
+                    .Marker { list, kind, text } => {
+                        if list_states.remove(list) is .Some(st) {
+                            if kind == 0u8 {
+                                st.markers.push(text.clone())
+                            } else if kind == 1u8 && !st.markers.is_empty() {
+                                if (try st.markers.pop()) is .Ok(_) {}
+                            }
+                            list_states.insert(list, move st)
+                        }
+                    }
+                    .ExecuteCommandLists { queue, lists } => {
+                        if found.is_some() && found_queue.is_none() && found_list != 0u64 {
+                            for i in 0u64..lists.len() {
+                                if (lists.get(i) ?? 0u64) == found_list {
+                                    found_queue = .Some(queue)
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    .Dispatch { list, x, y, z } => {
+                        let cur_idx = total_dispatches
+                        total_dispatches += 1u64
+                        let st = list_states.remove(list) ?? ScanListState {}
+                        if cur_idx == target_index {
+                            let pso_id = st.pso_id
+                            let rs_id = if st.compute_rs_id != 0u64 {
+                                st.compute_rs_id
+                            } else {
+                                cs_pso_rs.lookup(pso_id) ?? 0u64
+                            }
+                            let sblob: Vec<u8> = match cs_pso_blobs.get_view(pso_id) {
+                                .Some(b) => copy_slice_to_vec(b.view_of())
+                                .None => []
+                            }
+                            let rblob: Vec<u8> = match rs_blobs.get_view(rs_id) {
+                                .Some(b) => copy_slice_to_vec(b.view_of())
+                                .None => []
+                            }
+                            let sfmt = identify_shader_format(sblob.view_of())
+                            let is_dxil = sfmt is .Dxil { .. }
+                            let rbs: Vec<TraceRootBinding> = []
+                            let rkeys: Vec<u32> = []
+                            let rk_view = st.root_map.keys_view()
+                            for ri in 0u64..rk_view.len() {
+                                rkeys.push(rk_view[ri])
+                            }
+                            rkeys.sort()
+                            for ri in 0u64..rkeys.len() {
+                                if st.root_map.get_view(rkeys[ri]) is .Some(rb) {
+                                    rbs.push(TraceRootBinding {
+                                        param: rb.param
+                                        kind: rb.kind.clone()
+                                        detail: rb.detail.clone()
+                                    })
+                                }
+                            }
+                            let uavs: Vec<u64> = []
+                            let ukeys = uav_set.items_view()
+                            for ui in 0u64..ukeys.len() {
+                                uavs.push(ukeys[ui])
+                            }
+                            sort_u64_asc(mut uavs)
+                            let dump_slice: Vec<str> = []
+                            if collect_dump {
+                                let lo = st.reset_record ?? 0u64
+                                for di in lo..all_dump.len() {
+                                    dump_slice.push(all_dump[di].clone())
+                                }
+                            }
+                            found_list = list
+                            found = .Some(TraceDispatchInfo {
+                                dispatch_index: cur_idx
+                                total_dispatches: 0u64
+                                record_index: rec.index
+                                reset_record: st.reset_record
+                                thread_id: rec.thread.to_u32()
+                                timestamp: rec.t_ns
+                                list_id: list
+                                queue_id: .None
+                                groups: [x, y, z]
+                                pso_id
+                                root_signature_id: rs_id
+                                shader_format: sfmt.label()
+                                shader_is_dxil: is_dxil
+                                shader_hash128: if sblob.is_empty() { shader_types.Hash128.zero().to_hex() } else { shader_types.hash128(sblob.view_of()).to_hex() }
+                                shader_bytes: sblob.len()
+                                shader_blob: move sblob
+                                root_sig_blob: move rblob
+                                marker_path: join_markers(st.markers.view_of())
+                                descriptor_heaps: st.heaps.clone()
+                                root_bindings: move rbs
+                                dump_lines: move dump_slice
+                                tracked_uav_ids: move uavs
+                                preceding_commands_on_list: st.has_work
+                            })
+                        }
+                        st.has_work = true
+                        list_states.insert(list, move st)
+                    }
+                    other => {
+                        if is_work_call(other) {
+                            if bench_list_id(other) is .Some(lid) {
+                                if list_states.remove(lid) is .Some(st) {
+                                    st.has_work = true
+                                    list_states.insert(lid, move st)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !stopped_at_until && reader.truncated() {
+        fail .Invalid { message: "trace is truncated" }
+    }
+    let .Some(mut_info) = found else {
+        fail .Invalid { message: "dispatch index $target_index out of range (trace contains $total_dispatches dispatch(es))" }
+    }
+    mut_info.total_dispatches = total_dispatches
+    mut_info.queue_id = found_queue
+    mut_info
+}
+
+// ---- Isolated Metal 4 trace-dispatch session ---------------------------------------------------
+
+priv struct TraceTrackedBuffer {
+    rec_id: u64
+    res_id: d3d12_resources.ResourceId
+    size: u64
+    upload: port_metal4.Buffer
+    readback: port_metal4.Buffer
+    before: Vec<u8>
+}
+
+pub struct IsolatedTraceDispatch {
+    info: TraceDispatchInfo
+    mb: MetalBackend
+    mtl: port_metal4.Device
+    compiler: port_metal4.Compiler
+    queue: port_metal4.CommandQueue
+    rset: port_metal4.ResidencySet
+    arg_table: port_metal4.ArgumentTable
+    root_buf: Option<port_metal4.Buffer>
+    base_pso: port_metal4.ComputePipeline
+    threads: [u32; 3]
+    extra_psos: Vec<d3d12_pipeline.ComputePipeline>
+    buffers: Vec<TraceTrackedBuffer>
+    destroyed: bool
+}
+
+priv fn step_metal_record(
+    mut mb: MetalBackend,
+    objs: Objects,
+    rec: trace_format.Record,
+    strict: bool,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { DispatchError } {
+    match (try mb.call(rec, objs)) {
+        .Ok(.Done) => {}
+        .Ok(.Skipped) | .Ok(.Unsupported) => {
+            if strict {
+                fail .Unsupported { message: "record #${rec.index} ${rec.call.name()} is unsupported" }
+            }
+        }
+        .Err(.Unsupported { reason }) => {
+            if strict {
+                fail .Unsupported { message: "record #${rec.index} ${rec.call.name()}: $reason" }
+            }
+        }
+        .Err(.Failed { message }) => {
+            fail .Metal { message: "record #${rec.index} ${rec.call.name()}: $message" }
+        }
+    }
+}
+
+pub fn IsolatedTraceDispatch.open(
+    data: [u8],
+    move info: TraceDispatchInfo,
+    strict: bool,
+    target_resource: Option<u64>,
+) -> IsolatedTraceDispatch needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { DispatchError } {
+    let mb = try { MetalBackend.open(MetalCaptureConfig {})? } catch {
+        e => fail .Metal { message: e.message() }
+    }
+    let mtl = match (try mb.dev.mtl_device()) {
+        .Ok(m) => m
+        .Err(e) => {
+            mb.destroy()
+            fail dispatch_map_res("mtl_device", e)
+        }
+    }
+    let compiler = match (try port_metal4.Compiler.new(mtl)) {
+        .Ok(c) => c
+        .Err(e) => {
+            mb.destroy()
+            fail dispatch_map_metal("Compiler.new", e)
+        }
+    }
+    let queue = match (try port_metal4.CommandQueue.new(mtl)) {
+        .Ok(q) => q
+        .Err(e) => {
+            port_metal4.release(compiler.handle())
+            mb.destroy()
+            fail dispatch_map_metal("CommandQueue.new", e)
+        }
+    }
+    let rset = match (try port_metal4.ResidencySet.new(mtl, 16u32, "trace-disp-rset")) {
+        .Ok(r) => r
+        .Err(e) => {
+            port_metal4.release(queue.handle())
+            port_metal4.release(compiler.handle())
+            mb.destroy()
+            fail dispatch_map_metal("ResidencySet.new", e)
+        }
+    }
+    let arg_table = match (try d3d12_pipeline.new_argument_table(mtl, "trace-disp-args")) {
+        .Ok(t) => t
+        .Err(e) => {
+            port_metal4.release(rset.handle())
+            port_metal4.release(queue.handle())
+            port_metal4.release(compiler.handle())
+            mb.destroy()
+            fail dispatch_map_pipe("new_argument_table", e)
+        }
+    }
+    let sess = IsolatedTraceDispatch {
+        info
+        mb, mtl, compiler, queue, rset, arg_table
+        root_buf: .None
+        base_pso: port_metal4.ComputePipeline.null()
+        threads: [1u32, 1u32, 1u32]
+        extra_psos: []
+        buffers: []
+        destroyed: false
+    }
+    let setup_res: Result<(), DispatchError> = try {
+        let objs = Objects.new()
+        let reader = try { trace_format.Reader.new(data)? } catch { e => fail .Invalid { message: e.message() } }
+        loop {
+            match (try reader.next()) {
+                .Ok(.None) => break
+                .Err(e) => fail .Invalid { message: e.message() }
+                .Ok(.Some(rec)) => {
+                    if rec.index >= sess.info.record_index {
+                        break
+                    }
+                    step_metal_record(mut sess.mb, objs, rec, strict)?
+                }
+            }
+        }
+        let .Some(lmeta) = sess.mb.lists.lookup(sess.info.list_id) else {
+            fail .Invalid { message: "target command list ${fmt_hex(sess.info.list_id)} is not live" }
+        }
+        // Snapshot the live compute bindings at record_index (before flushing/closing the list).
+        let snap = try { sess.mb.rt.snapshot_indirect_bindings(sess.mb.dev, sess.mb.psos, lmeta.id)? } catch {
+            e => fail .Metal { message: "snapshot_indirect_bindings: ${e.message()}" }
+        }
+        let .Compute(cid) = snap.active_pso else {
+            fail .Invalid { message: "no compute pipeline state bound at dispatch ${sess.info.dispatch_index}" }
+        }
+        let .Some(mtl_pso) = sess.mb.psos.get_compute_handle(cid) else {
+            fail .Invalid { message: "bound compute pipeline handle unavailable" }
+        }
+        let tg = snap.compute_threadgroup_size
+        if tg[0] == 0u32 || tg[1] == 0u32 || tg[2] == 0u32 {
+            fail .Invalid { message: "bound compute pipeline has unspecified threadgroup_size" }
+        }
+        sess.base_pso = mtl_pso
+        sess.threads = tg
+        d3d12_pipeline.bind_descriptor_heaps(sess.arg_table, snap.cbv_srv_uav_heap_va, snap.sampler_heap_va)
+        if !snap.compute_root_args.is_empty() {
+            let rlen = std.num.max(snap.compute_root_args.len(), 8u64)
+            let rb = try { port_metal4.Buffer.new(sess.mtl, rlen, port_metal4.RESOURCE_STORAGE_SHARED, "trace-disp-root")? } catch {
+                e => fail dispatch_map_metal("alloc trace root buf", e)
+            }
+            try { rb.write(0u64, snap.compute_root_args.view_of())? } catch {
+                e => {
+                    port_metal4.release(rb.handle())
+                    fail dispatch_map_metal("write trace root buf", e)
+                }
+            }
+            sess.rset.add(rb.handle())
+            d3d12_pipeline.bind_argument_buffer(sess.arg_table, rb.gpu_address())
+            sess.root_buf = .Some(rb)
+        } else if snap.compute_root_va != 0u64 {
+            d3d12_pipeline.bind_argument_buffer(sess.arg_table, snap.compute_root_va)
+        }
+        // Keep the snapshot's preceding commands executed if any work preceded this dispatch on the same list.
+        if sess.info.preceding_commands_on_list {
+            let qrec = sess.info.queue_id ?? (sess.mb.primary_queue ?? 0u64)
+            let qid_opt: Option<d3d12_cmdlist.QueueId> = if qrec != 0u64 { sess.mb.queues.lookup(qrec) } else { .None }
+            let .Some(qid) = qid_opt else {
+                fail .Invalid { message: "no command queue available to flush preceding commands before dispatch ${sess.info.dispatch_index}" }
+            }
+            try { sess.mb.rt.close_command_list(sess.mb.dev, lmeta.id)? } catch { e => fail .Metal { message: e.message() } }
+            try { sess.mb.rt.execute_command_lists(mut sess.mb.dev, qid, [lmeta.id])? } catch { e => fail .Metal { message: e.message() } }
+            try { sess.mb.rt.queue_wait_idle(sess.mb.dev, qid)? } catch { e => fail .Metal { message: e.message() } }
+        } else {
+            let no_reopen: Vec<u64> = []
+            try { sess.mb.prepare_bench_iteration(no_reopen.view_of())? } catch { e => fail .Metal { message: e.message() } }
+        }
+        try { sess.mb.dev.attach_residency(sess.queue)? } catch { e => fail dispatch_map_res("attach_residency", e) }
+        // Select tracked buffer resources (explicit --golden-target or live UAV buffers).
+        let ids: Vec<u64> = []
+        match target_resource {
+            .Some(tid) => ids.push(tid)
+            .None => {
+                for i in 0u64..sess.info.tracked_uav_ids.len() {
+                    ids.push(sess.info.tracked_uav_ids[i])
+                }
+            }
+        }
+        for i in 0u64..ids.len() {
+            let rec_id = ids[i]
+            let .Some(rid) = sess.mb.resources.lookup(rec_id) else {
+                if target_resource.is_some() {
+                    fail .Invalid { message: "target resource ${fmt_hex(rec_id)} is not live at dispatch ${sess.info.dispatch_index}" }
+                }
+                continue
+            }
+            let rdesc = try { sess.mb.dev.get_resource(rid)?.desc() } catch { e => fail dispatch_map_res("get_resource", e) }
+            if !rdesc.is_buffer() {
+                if target_resource.is_some() {
+                    fail .Unsupported { message: "trace single-dispatch isolation currently tracks buffer resources (got dimension ${rdesc.dimension})" }
+                }
+                continue
+            }
+            if rdesc.width == 0u64 || rdesc.width > DISPATCH_MAX_IMAGE {
+                continue
+            }
+            let up = try { port_metal4.Buffer.new(sess.mtl, rdesc.width, port_metal4.RESOURCE_STORAGE_SHARED, "trace-disp-up")? } catch {
+                e => fail dispatch_map_metal("alloc trace upload", e)
+            }
+            let rb = try { port_metal4.Buffer.new(sess.mtl, rdesc.width, port_metal4.RESOURCE_STORAGE_SHARED, "trace-disp-rb")? } catch {
+                e => {
+                    port_metal4.release(up.handle())
+                    fail dispatch_map_metal("alloc trace readback", e)
+                }
+            }
+            sess.rset.add(up.handle())
+            sess.rset.add(rb.handle())
+            sess.buffers.push(TraceTrackedBuffer {
+                rec_id, res_id: rid, size: rdesc.width, upload: up, readback: rb, before: [],
+            })
+        }
+        sess.rset.commit()
+        sess.rset.request_residency()
+        sess.queue.add_residency(sess.rset)
+        try { sess.mb.dev.commit_residency()? } catch { e => fail dispatch_map_res("commit_residency", e) }
+        // Capture preimages for every tracked buffer.
+        if !sess.buffers.is_empty() {
+            let pre = sess.readback_all()?
+            for i in 0u64..sess.buffers.len() {
+                let bytes = pre[i]
+                try { sess.buffers[i].upload.write(0u64, bytes.view_of())? } catch {
+                    e => fail dispatch_map_metal("stage trace preimage", e)
+                }
+                sess.buffers[i].before = copy_slice_to_vec(bytes.view_of())
+            }
+        }
+    }
+    if setup_res is .Err(e) {
+        sess.destroy()
+        fail e
+    }
+    sess
+}
+
+priv fn IsolatedTraceDispatch.transfer_all(
+    s: IsolatedTraceDispatch,
+    to_device: bool,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { DispatchError } {
+    if s.buffers.is_empty() {
+        return
+    }
+    let alloc = try { port_metal4.CommandAllocator.new(s.mtl)? } catch { e => fail dispatch_map_metal("alloc transfer", e) }
+    defer port_metal4.release(alloc.handle())
+    let cb = try { port_metal4.CommandBuffer.new(s.mtl)? } catch { e => fail dispatch_map_metal("cb transfer", e) }
+    defer port_metal4.release(cb.handle())
+    cb.begin(alloc)
+    let ce = match (try cb.compute_encoder()) {
+        .Ok(e) => e
+        .Err(err) => {
+            cb.end()
+            fail dispatch_map_metal("enc transfer", err)
+        }
+    }
+    let res: Result<(), DispatchError> = try {
+        for i in 0u64..s.buffers.len() {
+            let tb = s.buffers[i]
+            let live = try { s.mb.dev.get_resource(tb.res_id)? } catch { e => fail dispatch_map_res("get_resource", e) }
+            let .Some(buf) = live.mtl_buffer() else { fail .Invalid { message: "missing buffer backing" } }
+            if to_device {
+                try { ce.copy_buffer(tb.upload, 0u64, buf, 0u64, tb.size)? } catch { e => fail dispatch_map_metal("restore", e) }
+            } else {
+                try { ce.copy_buffer(buf, 0u64, tb.readback, 0u64, tb.size)? } catch { e => fail dispatch_map_metal("readback", e) }
+            }
+        }
+    }
+    ce.end()
+    port_metal4.release(ce.handle())
+    cb.end()
+    res?
+    let _ = submit_cb_with_feedback(s.mb.dev, s.queue, cb)?
+}
+
+priv fn IsolatedTraceDispatch.readback_all(
+    s: IsolatedTraceDispatch,
+) -> Vec<Vec<u8>> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { DispatchError } {
+    s.transfer_all(false)?
+    let out: Vec<Vec<u8>> = Vec.with_capacity(s.buffers.len())
+    for i in 0u64..s.buffers.len() {
+        let tb = s.buffers[i]
+        let v = Vec.with_capacity_u8(tb.size)
+        v.resize_u8(tb.size, 0u8)
+        try { tb.readback.read(0u64, mut v)? } catch { e => fail dispatch_map_metal("read", e) }
+        out.push(move v)
+    }
+    out
+}
+
+pub fn IsolatedTraceDispatch.prepare_kernel(
+    mut s: IsolatedTraceDispatch,
+    k: DispatchKernel,
+    reflection: Option<shader_types.ShaderReflection>,
+) -> u64 needs { port_metal4.Metal4Ffi } fails { DispatchError } {
+    let pso = build_snapshot_pso(
+        s.mtl, s.compiler, k, s.threads, true,
+        metal_core.m41.ComputeSchedulingOpts {}, reflection,
+    )?
+    let idx = s.extra_psos.len() + 1u64
+    s.extra_psos.push(pso)
+    idx
+}
+
+pub fn IsolatedTraceDispatch.sample(
+    s: IsolatedTraceDispatch,
+    variant_idx: u64,
+) -> (GpuInterval, Vec<Vec<u8>>) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { DispatchError } {
+    let pool = port_metal4.pool_push()
+    defer port_metal4.pool_pop(pool)
+    s.transfer_all(true)?
+    let pso = if variant_idx == 0u64 {
+        s.base_pso
+    } else {
+        s.extra_psos[variant_idx - 1u64].pso
+    }
+    let iv = submit_isolated_dispatch(
+        s.mb.dev, s.mtl, s.queue, s.arg_table, pso, s.info.groups, s.threads,
+    )?
+    let out = s.readback_all()?
+    (iv, move out)
+}
+
+pub fn IsolatedTraceDispatch.compare_against(
+    s: IsolatedTraceDispatch,
+    expected: [Vec<u8>],
+    actual: [Vec<u8>],
+) -> Comparison fails { DispatchError } {
+    if actual.len() != s.buffers.len() || expected.len() != s.buffers.len() {
+        fail .Invalid { message: "wrong number of readback images" }
+    }
+    let res: Vec<ResourceComparison> = Vec.with_capacity(s.buffers.len())
+    for i in 0u64..s.buffers.len() {
+        res.push(compare_bytes(s.buffers[i].before.view_of(), expected[i].view_of(), actual[i].view_of()))
+    }
+    Comparison { resources: move res }
+}
+
+pub fn IsolatedTraceDispatch.compile_dxil_variant(
+    s: IsolatedTraceDispatch,
+    unoptimized: bool,
+) -> CompiledCandidate needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { DispatchError } {
+    if !s.info.shader_is_dxil {
+        fail .Unsupported { message: "native DXIL variant requires a DXIL compute shader (got ${s.info.shader_format})" }
+    }
+    let rs_desc = if !s.info.root_sig_blob.is_empty() {
+        try { dxbc_core.RootSignatureDesc.from_blob(s.info.root_sig_blob.view_of())? } catch {
+            e => fail .Invalid { message: "decoding trace root signature: ${e.message()}" }
+        }
+    } else {
+        match (try dxbc_core.RootSignatureDesc.from_dxil(s.info.shader_blob.view_of())) {
+            .Ok(.Some(d)) => d
+            .Ok(.None) => fail .Invalid { message: "compute dispatch has no root signature" }
+            .Err(e) => fail .Invalid { message: "decoding embedded root signature: ${e.message()}" }
+        }
+    }
+    compile_dxil_compute_candidate(s.info.shader_blob.view_of(), rs_desc, unoptimized)?
+}
+
+pub fn IsolatedTraceDispatch.destroy(
+    mut s: IsolatedTraceDispatch,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if s.destroyed {
+        return
+    }
+    s.destroyed = true
+    s.queue.remove_residency(s.rset)
+    s.rset.end_residency()
+    while !s.extra_psos.is_empty() {
+        if (try s.extra_psos.pop()) is .Ok(p) {
+            p.close()
+        }
+    }
+    for i in 0u64..s.buffers.len() {
+        port_metal4.release(s.buffers[i].upload.handle())
+        port_metal4.release(s.buffers[i].readback.handle())
+    }
+    s.buffers.clear()
+    if s.root_buf is .Some(rb) {
+        port_metal4.release(rb.handle())
+        s.root_buf = .None
+    }
+    port_metal4.release(s.arg_table.handle())
+    port_metal4.release(s.rset.handle())
+    port_metal4.release(s.queue.handle())
+    port_metal4.release(s.compiler.handle())
+    s.mb.destroy()
+}
+
+/// Measure the `dispatch_index`-th `Dispatch` record in `trace_path` using the
+/// `pfcdsp-measure/v1` paired randomized complete-block protocol.
+pub fn measure_trace_dispatch(
+    trace_path: str,
+    dispatch_index: u64,
+    options: MeasureOptions,
+    strict: bool,
+    until: Option<u64>,
+    target_resource: Option<u64>,
+) -> MeasureReport needs { std.sys.Fs, std.sys.Env, std.sys.Process, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { DispatchError } {
+    if options.warmup == 0u64 || options.trials == 0u64 {
+        fail .Invalid { message: "warmup and trials must both be positive" }
+    }
+    let trace = try { MmapTrace.open_validated(trace_path)? } catch {
+        e => fail .Invalid { message: e.message() }
+    }
+    defer MmapTrace.close(move trace)
+    let data = trace.as_bytes()
+    let info = scan_trace_dispatch(data, dispatch_index, until, false)?
+    let host = capture_host_metadata()?
+    let sess = IsolatedTraceDispatch.open(data, move info, strict, target_resource)?
+    defer sess.destroy()
+    // Run baseline preflight first to establish reference postimages.
+    let (base_iv, base_after) = try { sess.sample(0u64)? } catch {
+        e => fail .Metal { message: "recorded preflight: ${e.message()}" }
+    }
+    let res_meta: Vec<CaptureResourceMeta> = Vec.with_capacity(sess.buffers.len())
+    let any_changed = false
+    for i in 0u64..sess.buffers.len() {
+        let tb = sess.buffers[i]
+        let aft = base_after[i]
+        let changed: u64 = 0u64
+        for bi in 0u64..tb.before.len() {
+            if tb.before[bi] != aft[bi] { changed += 1u64 }
+        }
+        if changed > 0u64 { any_changed = true }
+        res_meta.push(CaptureResourceMeta {
+            resource_id: .Some(tb.rec_id)
+            bytes: tb.size
+            before_hash: shader_types.hash128(tb.before.view_of())
+            expected_hash: shader_types.hash128(aft.view_of())
+            changed_bytes: changed
+        })
+    }
+    let capture = MeasureCapture.Trace {
+        trace_path: trace_path.clone()
+        dispatch_index: sess.info.dispatch_index
+        record_index: sess.info.record_index
+        list_id: sess.info.list_id
+        pso_id: sess.info.pso_id
+        root_signature_id: sess.info.root_signature_id
+        shader_format: sess.info.shader_format.clone()
+        shader_hash: sess.info.shader_hash128.clone()
+        groups: sess.info.groups
+        threads: sess.threads
+        marker_path: sess.info.marker_path.clone()
+        resources: move res_meta
+    }
+    let rep = MeasureReport {
+        options: options.clone()
+        host
+        capture
+        variants: []
+        preflight: []
+        declines: []
+        error: .None
+        complete: false
+        samples: []
+        distributions_ns: []
+        pairs: []
+        cautions: []
+    }
+    let run_res: Result<(), DispatchError> = try {
+        rep.variants.push(VariantMeta {
+            name: VAR_RECORDED
+            layout: "compatible"
+            library_id: VAR_RECORDED
+            metallib_hash: sess.info.shader_hash128.clone()
+            metallib_bytes: sess.info.shader_bytes
+            entry: "main"
+            needs_constants: false
+            constants: []
+            tbuf_read_mask: 0u64
+            tbuf_write_mask: 0u64
+            producer: .Some(sess.info.shader_format.clone())
+            key: .None, route: .Some("trace_bound_pso"), namespace_tag: .None,
+            persisted: .Some(false), toolchain: .None, msl_hash: .None,
+        })
+        if !any_changed {
+            fail .Invalid { message: "no observable writes in tracked buffers, a no-op could match" }
+        }
+        let base_cmp = sess.compare_against(base_after.view_of(), base_after.view_of())?
+        rep.preflight.push(make_preflight_entry(VAR_RECORDED, base_cmp))
+        rep.samples.push(MeasureSample {
+            phase: "preflight", block: 0u64, variant: VAR_RECORDED,
+            gpu_start_seconds: base_iv.start_seconds, gpu_end_seconds: base_iv.end_seconds,
+            duration_ns: base_iv.duration_ns(),
+        })
+        let slot_names: Vec<str> = [VAR_RECORDED, VAR_REPEAT, VAR_CONTROL]
+        let slot_kinds: Vec<Option<u64>> = [.Some(0u64), .Some(0u64), .None]
+        let libs: Vec<(Vec<u8>, str)> = []
+        if sess.info.shader_is_dxil {
+            let vdefs: [(str, bool); 2] = [(VAR_DEFAULT, false), (VAR_UNOPTIMIZED, true)]
+            for vi in 0u64..2u64 {
+                let (vname, unopt) = vdefs[vi]
+                match (try sess.compile_dxil_variant(unopt)) {
+                    .Err(e) => rep.declines.push((vname.clone(), "preparation: ${e.message()}"))
+                    .Ok(cand) => {
+                        let lid = find_library_id(mut libs, cand.kernel.metallib.view_of(), vname)
+                        rep.variants.push(candidate_variant_meta(vname, "compatible", lid, cand))
+                        match (try sess.prepare_kernel(cand.kernel, cand.reflection)) {
+                            .Err(e) => rep.declines.push((vname.clone(), "preparation: ${e.message()}"))
+                            .Ok(idx) => match (try sess.sample(idx)) {
+                                .Err(e) => rep.declines.push((vname.clone(), "preflight: ${e.message()}"))
+                                .Ok((iv, bytes)) => {
+                                    let cmp = sess.compare_against(base_after.view_of(), bytes.view_of())?
+                                    rep.preflight.push(make_preflight_entry(vname, cmp))
+                                    if cmp.passed() {
+                                        rep.samples.push(MeasureSample {
+                                            phase: "preflight", block: 0u64, variant: vname.clone(),
+                                            gpu_start_seconds: iv.start_seconds, gpu_end_seconds: iv.end_seconds,
+                                            duration_ns: iv.duration_ns(),
+                                        })
+                                        slot_names.push(vname.clone())
+                                        slot_kinds.push(.Some(idx))
+                                    } else {
+                                        rep.declines.push((vname.clone(), "preflight: postimage mismatch\n${cmp.format()}"))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            rep.cautions.push("non-DXIL compute shader (${sess.info.shader_format}): native_default/native_unoptimized DXIL controls not applicable")
+        }
+        if options.linear_msc {
+            rep.declines.push((VAR_LINEAR, "preparation: MSC shader compiler is not shipped in Blood"))
+        }
+        let perm: Vec<u64> = Vec.with_capacity(slot_names.len())
+        for i in 0u64..slot_names.len() { perm.push(i) }
+        let rng = MeasureOrder.new(options.seed)
+        let times: Vec<(str, Vec<f64>)> = []
+        let phases: [(str, u64); 2] = [("warmup", options.warmup), ("trial", options.trials)]
+        for ph_i in 0u64..2u64 {
+            let (phase, count) = phases[ph_i]
+            for block in 0u64..count {
+                rng.arrange(block, mut perm.items.slice_mut(0u64, perm.len()))
+                for oi in 0u64..perm.len() {
+                    let si = perm[oi]
+                    let vname = slot_names[si]
+                    let iv = match slot_kinds[si] {
+                        .None => try { submit_copy_4_bytes_control(sess.mb.dev, sess.mtl, sess.queue)? } catch {
+                            e => fail .Metal { message: "$phase block $block, $vname: ${e.message()}" }
+                        }
+                        .Some(vi) => {
+                            let (t, bytes) = try { sess.sample(vi)? } catch {
+                                e => fail .Metal { message: "$phase block $block, $vname: ${e.message()}" }
+                            }
+                            let cmp = sess.compare_against(base_after.view_of(), bytes.view_of())?
+                            if !cmp.passed() {
+                                fail .Invalid { message: "$phase block $block, $vname: postimage mismatch\n${cmp.format()}" }
+                            }
+                            t
+                        }
+                    }
+                    let ns = iv.duration_ns()
+                    rep.samples.push(MeasureSample {
+                        phase: phase.clone(), block, variant: vname.clone(),
+                        gpu_start_seconds: iv.start_seconds, gpu_end_seconds: iv.end_seconds,
+                        duration_ns: ns,
+                    })
+                    if phase == "trial" {
+                        push_series_sample(mut times, vname, ns)
+                    }
+                }
+            }
+        }
+        finalize_measure_summaries(mut rep, times)
+    }
+    if run_res is .Err(e) {
+        rep.error = .Some(e.message())
+        rep.distributions_ns.clear()
+        rep.pairs.clear()
+    }
+    rep.host.after = capture_host_conditions()
+    rep.complete = rep.error.is_none() && rep.declines.is_empty()
+    rep
+}

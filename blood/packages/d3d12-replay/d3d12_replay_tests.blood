@@ -738,10 +738,8 @@ test "cli run_args supports all Tier-1 modes, deferred flags, and usage errors o
         let r0 = run_args(["/sample.trc", "--replay", "--backend", "null", "--max-messages=5"])
         assert r0.exit_code == EXIT_OK && r0.stdout.contains("replay (null backend): 26 records")
 
-        // Still-deferred specialist ML/dispatch flags -> exit 2 + exact message
-        let deferred_cases: [Vec<str>; 5] = [
-            ["/sample.trc", "--dispatch", "0"],
-            ["/sample.trc", "--measure-dispatch", "0"],
+        // Still-deferred specialist OpenDLSS-NR flags -> exit 2 + exact message
+        let deferred_cases: [Vec<str>; 3] = [
             ["/sample.trc", "--nr-bench"],
             ["/sample.trc", "--nr-parity"],
             ["/sample.trc", "--nr-compare"],
@@ -751,6 +749,15 @@ test "cli run_args supports all Tier-1 modes, deferred flags, and usage errors o
             assert out.exit_code == EXIT_DEFERRED
             assert out.stderr.contains(DEFERRED_TIER2_MSG)
         }
+
+        // --dispatch and --measure-dispatch are implemented (no longer exit-2 deferred);
+        // /sample.trc has 0 Dispatch records so index 0 fails honestly with exit 1.
+        let disp_oob = run_args(["/sample.trc", "--dispatch", "0"])
+        assert disp_oob.exit_code == EXIT_RUNTIME_ERROR
+        assert disp_oob.stderr.contains("out of range")
+        let meas_oob = run_args(["/sample.trc", "--measure-dispatch", "0"])
+        assert meas_oob.exit_code == EXIT_RUNTIME_ERROR
+        assert meas_oob.stderr.contains("out of range")
 
         // Clean Tier-1 synthetic trace has empty shader/RS/swapchain blobs -> honest Metal failure.
         let m_clean = run_args(["/sample.trc", "--backend", "metal"])
