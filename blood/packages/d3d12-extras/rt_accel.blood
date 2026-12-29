@@ -14,6 +14,12 @@ const RT_COMPACTED_SLOT_COUNT: u32 = 8192u32
 const RT_SERIALIZED_HEADER_SIZE: u64 = 64u64
 /// Byte size of one `PfSbtIdEntry` passed to `pf_rt_resolve_sbt`.
 const RT_SBT_ID_ENTRY_SIZE: u64 = 48u64
+/// Byte size of `PfIndirectPrepareParams` passed to `pf_rt_prepare_indirect`.
+const RT_INDIRECT_PARAMS_SIZE: u64 = 1256u64
+/// Byte stride between per-command `PfShaderBindingTable` headers (152 B aligned to 256 B).
+const RT_INDIRECT_SBT_STRIDE: u64 = 256u64
+/// Byte stride between per-command `MTLDispatchThreadsIndirectArguments` (24 B aligned to 32 B).
+const RT_INDIRECT_DISPATCH_ARGS_STRIDE: u64 = 32u64
 
 const RT_AS_KERNELS_MSL: str = r#"
 #include <metal_stdlib>
@@ -103,6 +109,109 @@ struct PfOutHitGroupRecord {
     uint local_root_bytes;
     uint reserved;
 };
+struct PfVaRange {
+    ulong start;
+    ulong end;
+};
+struct PfRtPatch {
+    uint src;
+    uint dst;
+    uint dwords;
+    uint kind;
+};
+struct PfOutSbtHeader {
+    ulong rg_vft_id;
+    ulong ms_vft_id;
+    ulong ch_vft_id;
+    ulong ah_vft_id;
+    ulong is_vft_id;
+    ulong cs_vft_id;
+    ulong ift_id;
+    ulong raygen_records;
+    uint raygen_count;
+    uint pad0;
+    ulong miss_records;
+    uint miss_count;
+    uint pad1;
+    ulong hit_group_records;
+    uint hit_group_count;
+    uint pad2;
+    ulong callable_records;
+    uint callable_count;
+    uint max_trace_depth;
+    uint max_call_depth;
+    uint pipeline_flags;
+    ulong global_root;
+    ulong global_resources;
+    ulong global_samplers;
+};
+struct PfIndirectPrepareParams {
+    ulong args_va;
+    ulong count_va;
+    ulong pred_va;
+    ulong va_table_va;
+    ulong id_table_va;
+    ulong status_va;
+    ulong pool_cursors_va;
+    ulong sbt_headers_va;
+    ulong dispatch_args_va;
+    ulong shader_pool_va;
+    ulong hit_pool_va;
+    ulong tlab_in_va;
+    ulong tlab_out_va;
+    ulong rg_vft_id;
+    ulong ms_vft_id;
+    ulong ch_vft_id;
+    ulong ah_vft_id;
+    ulong is_vft_id;
+    ulong cs_vft_id;
+    ulong ift_id;
+    uint stride;
+    uint max_count;
+    uint work_offset;
+    uint pred_op;
+    uint num_va_ranges;
+    uint num_ids;
+    uint shader_pool_cap;
+    uint hit_pool_cap;
+    uint tlab_size;
+    uint tlab_stride;
+    uint npatch;
+    uint exec_width;
+    uint max_tg;
+    uint max_trace_depth;
+    uint max_call_depth;
+    uint pipeline_flags;
+    uint pad0;
+    uint pad1;
+    PfRtPatch patches[64];
+};
+struct PfIndirectShared {
+    ulong cmd_va;
+    ulong rg_start;
+    ulong ms_start;
+    ulong hg_start;
+    ulong cs_start;
+    ulong rg_dst;
+    ulong ms_dst;
+    ulong hg_dst;
+    ulong cs_dst;
+    uint rg_rec;
+    uint ms_cnt;
+    uint ms_step;
+    uint ms_rec;
+    uint hg_cnt;
+    uint hg_step;
+    uint hg_rec;
+    uint cs_cnt;
+    uint cs_step;
+    uint cs_rec;
+    uint width;
+    uint height;
+    uint depth;
+    uint active;
+    uint fault;
+};
 
 static_assert(sizeof(PfAsHeader) == 64, "PfAsHeader ABI");
 static_assert(sizeof(PfD3dInstance) == 64, "PfD3dInstance ABI");
@@ -115,12 +224,23 @@ static_assert(sizeof(PfResolveSbtParams) == 56, "PfResolveSbtParams ABI");
 static_assert(sizeof(PfGuardSbtParams) == 16, "PfGuardSbtParams ABI");
 static_assert(sizeof(PfOutShaderRecord) == 24, "PfOutShaderRecord ABI");
 static_assert(sizeof(PfOutHitGroupRecord) == 32, "PfOutHitGroupRecord ABI");
+static_assert(sizeof(PfVaRange) == 16, "PfVaRange ABI");
+static_assert(sizeof(PfRtPatch) == 16, "PfRtPatch ABI");
+static_assert(sizeof(PfOutSbtHeader) == 152, "PfOutSbtHeader ABI");
+static_assert(sizeof(PfIndirectPrepareParams) == 1256, "PfIndirectPrepareParams ABI");
 
 constant uint PF_NULL_FN = 0xFFFFFFFFu;
+constant uint PF_RT_KIND_RAYGEN = 1u;
+constant uint PF_RT_KIND_MISS = 2u;
+constant uint PF_RT_KIND_CALLABLE = 6u;
+constant uint PF_RT_KIND_HIT_GROUP = 7u;
+constant uint PF_RT_FAULT_SHADER_TABLE_BOUNDS = 0x1u;
 constant uint PF_RT_FAULT_SHADER_ID = 0x2u;
 constant uint PF_RT_FAULT_SHORT_LOCAL_ROOT = 0x4u;
+constant uint PF_RT_FAULT_INDIRECT_SBT_OVERFLOW = 0x400u;
 constant uint PF_SBT_FLAG_HIT_GROUP = 0x1u;
 constant uint PF_SBT_FLAG_ALLOW_NULL = 0x2u;
+constant ulong PF_RT_MAX_THREADS = (1ul << 30);
 
 kernel void pf_rt_instances(
     constant PfConvertParams& p [[buffer(0)]],
@@ -177,11 +297,24 @@ kernel void pf_rt_copy(
     }
 }
 
-kernel void pf_rt_resolve_sbt(
-    constant PfResolveSbtParams& p [[buffer(0)]],
-    uint i [[thread_position_in_grid]]) {
-    if (i >= p.count) return;
-    ulong rec_va = p.src_va + ulong(i) * ulong(p.stride);
+static inline uint pf_rt_rd32(const device uchar* p, uint off) {
+    return *reinterpret_cast<const device uint*>(p + off);
+}
+
+static inline ulong pf_rt_rd64(const device uchar* p, uint off) {
+    return ulong(pf_rt_rd32(p, off)) | (ulong(pf_rt_rd32(p, off + 4u)) << 32ul);
+}
+
+static inline uint pf_rt_resolve_record(
+    ulong rec_va,
+    ulong dst_va,
+    uint dst_index,
+    ulong id_table_va,
+    uint num_ids,
+    uint record_size,
+    uint expect_kind,
+    bool is_hit_group,
+    bool allow_null) {
     const device ulong* idp = reinterpret_cast<const device ulong*>(rec_va);
     ulong w0 = idp[0];
     ulong w1 = idp[1];
@@ -190,9 +323,7 @@ kernel void pf_rt_resolve_sbt(
     uint fn0 = PF_NULL_FN;
     uint fn1 = PF_NULL_FN;
     uint fn2 = PF_NULL_FN;
-    uint local_bytes = p.record_size > 32u ? (p.record_size - 32u) : 0u;
-    bool is_hit_group = (p.flags & PF_SBT_FLAG_HIT_GROUP) != 0u;
-    bool allow_null = (p.flags & PF_SBT_FLAG_ALLOW_NULL) != 0u;
+    uint local_bytes = record_size > 32u ? (record_size - 32u) : 0u;
     uint fault = 0u;
     if ((w0 | w1 | w2 | w3) == 0ul) {
         if (!allow_null) {
@@ -200,14 +331,14 @@ kernel void pf_rt_resolve_sbt(
         }
     } else {
         bool matched = false;
-        if (p.id_table_va != 0ul) {
-            const device PfSbtIdEntry* tbl = reinterpret_cast<const device PfSbtIdEntry*>(p.id_table_va);
-            for (uint k = 0u; k < p.num_ids; ++k) {
+        if (id_table_va != 0ul) {
+            const device PfSbtIdEntry* tbl = reinterpret_cast<const device PfSbtIdEntry*>(id_table_va);
+            for (uint k = 0u; k < num_ids; ++k) {
                 if (tbl[k].id0 == w0 && tbl[k].id1 == w1
                     && tbl[k].id2 == w2 && tbl[k].id3 == w3) {
                     uint kind = tbl[k].kind_req & 0xFFu;
                     uint req = tbl[k].kind_req >> 8;
-                    if (kind != p.expect_kind) {
+                    if (kind != expect_kind) {
                         fault = PF_RT_FAULT_SHADER_ID;
                     } else if (local_bytes < req) {
                         fault = PF_RT_FAULT_SHORT_LOCAL_ROOT;
@@ -225,17 +356,11 @@ kernel void pf_rt_resolve_sbt(
             fault = PF_RT_FAULT_SHADER_ID;
         }
     }
-    if (fault != 0u && p.status_va != 0ul) {
-        atomic_fetch_or_explicit(
-            reinterpret_cast<device atomic_uint*>(p.status_va),
-            fault,
-            memory_order_relaxed);
-    }
     bool has_fn = (fn0 != PF_NULL_FN) || (fn1 != PF_NULL_FN) || (fn2 != PF_NULL_FN);
     ulong local_va = (has_fn && local_bytes > 0u) ? (rec_va + 32ul) : 0ul;
     uint out_local_bytes = has_fn ? local_bytes : 0u;
     if (is_hit_group) {
-        device PfOutHitGroupRecord& out = reinterpret_cast<device PfOutHitGroupRecord*>(p.dst_va)[i];
+        device PfOutHitGroupRecord& out = reinterpret_cast<device PfOutHitGroupRecord*>(dst_va)[dst_index];
         out.closest_hit_index = fn0;
         out.any_hit_index = fn1;
         out.intersection_index = fn2;
@@ -244,12 +369,30 @@ kernel void pf_rt_resolve_sbt(
         out.local_root_bytes = out_local_bytes;
         out.reserved = 0u;
     } else {
-        device PfOutShaderRecord& out = reinterpret_cast<device PfOutShaderRecord*>(p.dst_va)[i];
+        device PfOutShaderRecord& out = reinterpret_cast<device PfOutShaderRecord*>(dst_va)[dst_index];
         out.function_index = fn0;
         out.flags = 0u;
         out.local_root_bytes = out_local_bytes;
         out.reserved = 0u;
         out.local_root_data = local_va;
+    }
+    return fault;
+}
+
+kernel void pf_rt_resolve_sbt(
+    constant PfResolveSbtParams& p [[buffer(0)]],
+    uint i [[thread_position_in_grid]]) {
+    if (i >= p.count) return;
+    ulong rec_va = p.src_va + ulong(i) * ulong(p.stride);
+    uint fault = pf_rt_resolve_record(
+        rec_va, p.dst_va, i, p.id_table_va, p.num_ids, p.record_size,
+        p.expect_kind, (p.flags & PF_SBT_FLAG_HIT_GROUP) != 0u,
+        (p.flags & PF_SBT_FLAG_ALLOW_NULL) != 0u);
+    if (fault != 0u && p.status_va != 0ul) {
+        atomic_fetch_or_explicit(
+            reinterpret_cast<device atomic_uint*>(p.status_va),
+            fault,
+            memory_order_relaxed);
     }
 }
 
@@ -260,6 +403,342 @@ kernel void pf_rt_guard_sbt(constant PfGuardSbtParams& p [[buffer(0)]]) {
             memory_order_relaxed);
         if (bits != 0u) {
             reinterpret_cast<device PfOutShaderRecord*>(p.raygen_dst_va)[0].function_index = PF_NULL_FN;
+        }
+    }
+}
+
+static inline bool pf_rt_va_in_bounds(
+    ulong va_table_va,
+    uint num_ranges,
+    ulong start,
+    ulong size) {
+    if (size == 0ul) return true;
+    if (va_table_va == 0ul || num_ranges == 0u || start == 0ul) return false;
+    if (start > (0xFFFFFFFFFFFFFFFFul - size)) return false;
+    ulong end = start + size;
+    const device PfVaRange* ranges = reinterpret_cast<const device PfVaRange*>(va_table_va);
+    uint lo = 0u;
+    uint hi = num_ranges;
+    while (lo < hi) {
+        uint mid = lo + ((hi - lo) >> 1u);
+        if (ranges[mid].start <= start) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo == 0u) return false;
+    return end <= ranges[lo - 1u].end;
+}
+
+static inline bool pf_rt_validate_sbt_desc(ulong start, ulong size, ulong stride) {
+    if (size == 0ul) return start == 0ul && stride == 0ul;
+    if (start == 0ul || (start & 63ul) != 0ul || size < 32ul) return false;
+    if (start > (0xFFFFFFFFFFFFFFFFul - size)) return false;
+    if (stride != 0ul && (stride < 32ul || (stride & 31ul) != 0ul || size < stride)) return false;
+    return true;
+}
+
+static inline bool pf_rt_check_sbt_live(
+    ulong va_table_va,
+    uint num_ranges,
+    ulong start,
+    ulong size,
+    ulong stride,
+    thread uint& count_out,
+    thread uint& step_out,
+    thread uint& rec_size_out) {
+    if (size == 0ul) {
+        count_out = 0u;
+        step_out = 0u;
+        rec_size_out = 0u;
+        return true;
+    }
+    ulong rec_size = (stride == 0ul) ? size : stride;
+    ulong cnt = (stride == 0ul) ? 1ul : (size / stride);
+    if (rec_size > 4096ul || cnt > 0xFFFFFFFFul) return false;
+    if (!pf_rt_va_in_bounds(va_table_va, num_ranges, start, size)) return false;
+    count_out = uint(cnt);
+    step_out = uint(stride);
+    rec_size_out = uint(rec_size);
+    return true;
+}
+
+static inline bool pf_rt_pool_alloc(
+    device atomic_uint* cursor,
+    uint cap,
+    uint need,
+    thread uint& base_out) {
+    if (need == 0u) {
+        base_out = 0u;
+        return true;
+    }
+    if (need > cap) return false;
+    uint cur = atomic_load_explicit(cursor, memory_order_relaxed);
+    while (cur <= cap - need) {
+        if (atomic_compare_exchange_weak_explicit(
+                cursor, &cur, cur + need, memory_order_relaxed, memory_order_relaxed)) {
+            base_out = cur;
+            return true;
+        }
+    }
+    return false;
+}
+
+static inline uint3 pf_rt_dispatch_tg_size(uint w, uint h, uint d, uint exec_width, uint max_tg) {
+    uint ww = max(w, 1u);
+    uint hh = max(h, 1u);
+    uint dd = max(d, 1u);
+    uint cap = max(max_tg, 1u);
+    uint simd = min(max(exec_width, 1u), cap);
+    if (hh == 1u && dd == 1u) {
+        return uint3(min(ww, simd), 1u, 1u);
+    }
+    if (hh == 1u) {
+        uint tx = min(ww, simd);
+        uint tz = min(min(dd, max(cap / tx, 1u)), 4u);
+        return uint3(tx, 1u, tz);
+    }
+    uint tx = min(min(ww, 8u), cap);
+    uint ty = min(min(hh, max(cap / tx, 1u)), 8u);
+    while (tx * ty < simd && tx * ty * 2u <= cap && (tx < ww || ty < hh)) {
+        if (ww >= hh && tx < ww) {
+            tx = min(tx * 2u, ww);
+        } else if (ty < hh) {
+            ty = min(ty * 2u, hh);
+        } else {
+            break;
+        }
+    }
+    return uint3(tx, ty, 1u);
+}
+
+kernel void pf_rt_prepare_indirect(
+    constant PfIndirectPrepareParams& p [[buffer(0)]],
+    uint i [[threadgroup_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]],
+    uint tg_sz [[threads_per_threadgroup]]) {
+    if (i >= p.max_count) return;
+    threadgroup PfIndirectShared sh;
+    threadgroup atomic_uint tg_fault;
+    if (lid == 0u) {
+        atomic_store_explicit(&tg_fault, 0u, memory_order_relaxed);
+        sh.active = 0u;
+        sh.fault = 0u;
+        device uint* dargs = reinterpret_cast<device uint*>(p.dispatch_args_va + ulong(i) * 32ul);
+        dargs[0] = 0u;
+        dargs[1] = 0u;
+        dargs[2] = 0u;
+        dargs[3] = 1u;
+        dargs[4] = 1u;
+        dargs[5] = 1u;
+        device PfOutSbtHeader& sbt = *reinterpret_cast<device PfOutSbtHeader*>(
+            p.sbt_headers_va + ulong(i) * 256ul);
+        sbt.rg_vft_id = p.rg_vft_id;
+        sbt.ms_vft_id = p.ms_vft_id;
+        sbt.ch_vft_id = p.ch_vft_id;
+        sbt.ah_vft_id = p.ah_vft_id;
+        sbt.is_vft_id = p.is_vft_id;
+        sbt.cs_vft_id = p.cs_vft_id;
+        sbt.ift_id = p.ift_id;
+        sbt.raygen_records = 0ul;
+        sbt.raygen_count = 0u;
+        sbt.pad0 = 0u;
+        sbt.miss_records = 0ul;
+        sbt.miss_count = 0u;
+        sbt.pad1 = 0u;
+        sbt.hit_group_records = 0ul;
+        sbt.hit_group_count = 0u;
+        sbt.pad2 = 0u;
+        sbt.callable_records = 0ul;
+        sbt.callable_count = 0u;
+        sbt.max_trace_depth = p.max_trace_depth;
+        sbt.max_call_depth = p.max_call_depth;
+        sbt.pipeline_flags = p.pipeline_flags;
+        sbt.global_root = 0ul;
+        sbt.global_resources = 0ul;
+        sbt.global_samplers = 0ul;
+
+        uint total = p.count_va != 0ul
+            ? min(pf_rt_rd32(reinterpret_cast<const device uchar*>(p.count_va), 0u), p.max_count)
+            : p.max_count;
+        if (p.pred_va != 0ul) {
+            ulong pv = pf_rt_rd64(reinterpret_cast<const device uchar*>(p.pred_va), 0u);
+            if ((p.pred_op == 0u && pv == 0ul) || (p.pred_op != 0u && pv != 0ul)) {
+                total = 0u;
+            }
+        }
+        if (i < total) {
+            ulong cmd_va = p.args_va + ulong(i) * ulong(p.stride);
+            const device uchar* dr = reinterpret_cast<const device uchar*>(cmd_va + ulong(p.work_offset));
+            ulong rg_start = pf_rt_rd64(dr, 0u);
+            ulong rg_size = pf_rt_rd64(dr, 8u);
+            ulong ms_start = pf_rt_rd64(dr, 16u);
+            ulong ms_size = pf_rt_rd64(dr, 24u);
+            ulong ms_stride = pf_rt_rd64(dr, 32u);
+            ulong hg_start = pf_rt_rd64(dr, 40u);
+            ulong hg_size = pf_rt_rd64(dr, 48u);
+            ulong hg_stride = pf_rt_rd64(dr, 56u);
+            ulong cs_start = pf_rt_rd64(dr, 64u);
+            ulong cs_size = pf_rt_rd64(dr, 72u);
+            ulong cs_stride = pf_rt_rd64(dr, 80u);
+            uint w = pf_rt_rd32(dr, 88u);
+            uint h = pf_rt_rd32(dr, 92u);
+            uint d = pf_rt_rd32(dr, 96u);
+
+            bool desc_ok = rg_size >= 32ul
+                && pf_rt_validate_sbt_desc(rg_start, rg_size, 0ul)
+                && pf_rt_validate_sbt_desc(ms_start, ms_size, ms_stride)
+                && pf_rt_validate_sbt_desc(hg_start, hg_size, hg_stride)
+                && pf_rt_validate_sbt_desc(cs_start, cs_size, cs_stride);
+            if (desc_ok && w != 0u && h != 0u && d != 0u) {
+                ulong xy = ulong(w) * ulong(h);
+                if (xy > PF_RT_MAX_THREADS || (xy * ulong(d)) > PF_RT_MAX_THREADS) {
+                    desc_ok = false;
+                }
+            }
+            if (!desc_ok) {
+                sh.fault = PF_RT_FAULT_SHADER_TABLE_BOUNDS;
+            } else if (w != 0u && h != 0u && d != 0u) {
+                uint rg_cnt = 0u, rg_step = 0u, rg_rec = 0u;
+                uint ms_cnt = 0u, ms_step = 0u, ms_rec = 0u;
+                uint hg_cnt = 0u, hg_step = 0u, hg_rec = 0u;
+                uint cs_cnt = 0u, cs_step = 0u, cs_rec = 0u;
+                bool live_ok = pf_rt_check_sbt_live(
+                        p.va_table_va, p.num_va_ranges, rg_start, rg_size, 0ul, rg_cnt, rg_step, rg_rec)
+                    && pf_rt_check_sbt_live(
+                        p.va_table_va, p.num_va_ranges, ms_start, ms_size, ms_stride, ms_cnt, ms_step, ms_rec)
+                    && pf_rt_check_sbt_live(
+                        p.va_table_va, p.num_va_ranges, hg_start, hg_size, hg_stride, hg_cnt, hg_step, hg_rec)
+                    && pf_rt_check_sbt_live(
+                        p.va_table_va, p.num_va_ranges, cs_start, cs_size, cs_stride, cs_cnt, cs_step, cs_rec);
+                if (!live_ok) {
+                    sh.fault = PF_RT_FAULT_SHADER_TABLE_BOUNDS;
+                } else {
+                    ulong need_shader = ulong(rg_cnt) + ulong(ms_cnt) + ulong(cs_cnt);
+                    ulong need_hit = ulong(hg_cnt);
+                    device atomic_uint* cursors = reinterpret_cast<device atomic_uint*>(p.pool_cursors_va);
+                    uint sh_base = 0u;
+                    uint hg_base = 0u;
+                    bool alloc_ok = need_shader <= ulong(p.shader_pool_cap)
+                        && need_hit <= ulong(p.hit_pool_cap)
+                        && pf_rt_pool_alloc(&cursors[0], p.shader_pool_cap, uint(need_shader), sh_base)
+                        && pf_rt_pool_alloc(&cursors[1], p.hit_pool_cap, uint(need_hit), hg_base);
+                    if (!alloc_ok) {
+                        sh.fault = PF_RT_FAULT_INDIRECT_SBT_OVERFLOW;
+                    } else {
+                        sh.cmd_va = cmd_va;
+                        sh.rg_start = rg_start;
+                        sh.ms_start = ms_start;
+                        sh.hg_start = hg_start;
+                        sh.cs_start = cs_start;
+                        sh.rg_dst = p.shader_pool_va + ulong(sh_base) * 24ul;
+                        sh.ms_dst = ms_cnt > 0u ? (p.shader_pool_va + ulong(sh_base + 1u) * 24ul) : 0ul;
+                        sh.cs_dst = cs_cnt > 0u ? (p.shader_pool_va + ulong(sh_base + 1u + ms_cnt) * 24ul) : 0ul;
+                        sh.hg_dst = hg_cnt > 0u ? (p.hit_pool_va + ulong(hg_base) * 32ul) : 0ul;
+                        sh.rg_rec = rg_rec;
+                        sh.ms_cnt = ms_cnt;
+                        sh.ms_step = ms_step;
+                        sh.ms_rec = ms_rec;
+                        sh.hg_cnt = hg_cnt;
+                        sh.hg_step = hg_step;
+                        sh.hg_rec = hg_rec;
+                        sh.cs_cnt = cs_cnt;
+                        sh.cs_step = cs_step;
+                        sh.cs_rec = cs_rec;
+                        sh.width = w;
+                        sh.height = h;
+                        sh.depth = d;
+                        sh.active = 1u;
+                        sbt.raygen_records = sh.rg_dst;
+                        sbt.raygen_count = 1u;
+                        sbt.miss_records = sh.ms_dst;
+                        sbt.miss_count = ms_cnt;
+                        sbt.hit_group_records = sh.hg_dst;
+                        sbt.hit_group_count = hg_cnt;
+                        sbt.callable_records = sh.cs_dst;
+                        sbt.callable_count = cs_cnt;
+                    }
+                }
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sh.active != 0u) {
+        if (p.tlab_out_va != 0ul && p.tlab_size > 0u) {
+            device uint* dst_w = reinterpret_cast<device uint*>(p.tlab_out_va + ulong(i) * ulong(p.tlab_stride));
+            const device uint* src_w = reinterpret_cast<const device uint*>(p.tlab_in_va);
+            uint words = p.tlab_size >> 2u;
+            for (uint w = lid; w < words; w += tg_sz) {
+                dst_w[w] = src_w[w];
+            }
+        }
+        uint local_fault = 0u;
+        if (lid == 0u) {
+            local_fault |= pf_rt_resolve_record(
+                sh.rg_start, sh.rg_dst, 0u, p.id_table_va, p.num_ids,
+                sh.rg_rec, PF_RT_KIND_RAYGEN, false, false);
+        }
+        for (uint j = lid; j < sh.ms_cnt; j += tg_sz) {
+            local_fault |= pf_rt_resolve_record(
+                sh.ms_start + ulong(j) * ulong(sh.ms_step), sh.ms_dst, j,
+                p.id_table_va, p.num_ids, sh.ms_rec, PF_RT_KIND_MISS, false, true);
+        }
+        for (uint j = lid; j < sh.hg_cnt; j += tg_sz) {
+            local_fault |= pf_rt_resolve_record(
+                sh.hg_start + ulong(j) * ulong(sh.hg_step), sh.hg_dst, j,
+                p.id_table_va, p.num_ids, sh.hg_rec, PF_RT_KIND_HIT_GROUP, true, true);
+        }
+        for (uint j = lid; j < sh.cs_cnt; j += tg_sz) {
+            local_fault |= pf_rt_resolve_record(
+                sh.cs_start + ulong(j) * ulong(sh.cs_step), sh.cs_dst, j,
+                p.id_table_va, p.num_ids, sh.cs_rec, PF_RT_KIND_CALLABLE, false, true);
+        }
+        if (local_fault != 0u) {
+            atomic_fetch_or_explicit(&tg_fault, local_fault, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+
+    if (lid == 0u) {
+        if (sh.active != 0u) {
+            uint f = atomic_load_explicit(&tg_fault, memory_order_relaxed);
+            if (f != 0u) {
+                device PfOutSbtHeader& sbt = *reinterpret_cast<device PfOutSbtHeader*>(
+                    p.sbt_headers_va + ulong(i) * 256ul);
+                sbt.raygen_records = 0ul;
+                sbt.raygen_count = 0u;
+                if (p.status_va != 0ul) {
+                    atomic_fetch_or_explicit(
+                        reinterpret_cast<device atomic_uint*>(p.status_va), f, memory_order_relaxed);
+                }
+            } else {
+                if (p.tlab_out_va != 0ul) {
+                    device uchar* dst = reinterpret_cast<device uchar*>(
+                        p.tlab_out_va + ulong(i) * ulong(p.tlab_stride));
+                    const device uchar* cmd = reinterpret_cast<const device uchar*>(sh.cmd_va);
+                    uint np = min(p.npatch, 64u);
+                    for (uint k = 0u; k < np; ++k) {
+                        PfRtPatch q = p.patches[k];
+                        for (uint kw = 0u; kw < q.dwords; ++kw) {
+                            uint val = (q.kind == 1u) ? i : pf_rt_rd32(cmd, q.src + 4u * kw);
+                            *reinterpret_cast<device uint*>(dst + q.dst + 4u * kw) = val;
+                        }
+                    }
+                }
+                uint3 tg = pf_rt_dispatch_tg_size(sh.width, sh.height, sh.depth, p.exec_width, p.max_tg);
+                device uint* dargs = reinterpret_cast<device uint*>(p.dispatch_args_va + ulong(i) * 32ul);
+                dargs[0] = sh.width;
+                dargs[1] = sh.height;
+                dargs[2] = sh.depth;
+                dargs[3] = tg.x;
+                dargs[4] = tg.y;
+                dargs[5] = tg.z;
+            }
+        } else if (sh.fault != 0u && p.status_va != 0ul) {
+            atomic_fetch_or_explicit(
+                reinterpret_cast<device atomic_uint*>(p.status_va), sh.fault, memory_order_relaxed);
         }
     }
 }
@@ -274,6 +753,7 @@ struct RtKernelCache {
     copy_pso: port_metal4.ComputePipeline
     resolve_sbt_pso: port_metal4.ComputePipeline
     guard_sbt_pso: port_metal4.ComputePipeline
+    prepare_indirect_pso: port_metal4.ComputePipeline
     arg_table: port_metal4.ArgumentTable
 }
 
@@ -285,12 +765,13 @@ fn RtKernelCache.empty() -> RtKernelCache {
         copy_pso: port_metal4.ComputePipeline.null()
         resolve_sbt_pso: port_metal4.ComputePipeline.null()
         guard_sbt_pso: port_metal4.ComputePipeline.null()
+        prepare_indirect_pso: port_metal4.ComputePipeline.null()
         arg_table: port_metal4.ArgumentTable.null()
     }
 }
 
 fn RtKernelCache.is_ready(k: RtKernelCache) -> bool {
-    !k.write_pso.is_null() && !k.arg_table.is_null()
+    !k.write_pso.is_null() && !k.prepare_indirect_pso.is_null() && !k.arg_table.is_null()
 }
 
 fn RtKernelCache.ensure(
@@ -345,6 +826,13 @@ fn RtKernelCache.ensure(
         )?
     } catch { e => fail err_from_metal(e) }
     errdefer port_metal4.release(gs_pso.handle())
+    let pi_pso = try {
+        port_metal4.ComputePipeline.new_v2(
+            comp, port_metal4.Archive.null(), port_metal4.PipelineSerializer.null(),
+            lib, "pf_rt_prepare_indirect", opts, "pf-rt-prepare-indirect",
+        )?
+    } catch { e => fail err_from_metal(e) }
+    errdefer port_metal4.release(pi_pso.handle())
     let tbl = try { port_metal4.ArgumentTable.new(mtl, 1u32, 0u32, 0u32, true)? } catch {
         e => fail err_from_metal(e)
     }
@@ -354,11 +842,13 @@ fn RtKernelCache.ensure(
     k.copy_pso = cp_pso
     k.resolve_sbt_pso = rs_pso
     k.guard_sbt_pso = gs_pso
+    k.prepare_indirect_pso = pi_pso
     k.arg_table = tbl
 }
 
 fn RtKernelCache.destroy(mut k: RtKernelCache) needs { port_metal4.Metal4Ffi } {
     if !k.arg_table.is_null() { port_metal4.release(k.arg_table.handle()) }
+    if !k.prepare_indirect_pso.is_null() { port_metal4.release(k.prepare_indirect_pso.handle()) }
     if !k.guard_sbt_pso.is_null() { port_metal4.release(k.guard_sbt_pso.handle()) }
     if !k.resolve_sbt_pso.is_null() { port_metal4.release(k.resolve_sbt_pso.handle()) }
     if !k.copy_pso.is_null() { port_metal4.release(k.copy_pso.handle()) }
@@ -375,6 +865,7 @@ fn RtKernelCache.push_keep(k: RtKernelCache, mut keep: Vec<port_metal4.MtlHandle
     if !k.copy_pso.is_null() { keep.push(k.copy_pso.handle()) }
     if !k.resolve_sbt_pso.is_null() { keep.push(k.resolve_sbt_pso.handle()) }
     if !k.guard_sbt_pso.is_null() { keep.push(k.guard_sbt_pso.handle()) }
+    if !k.prepare_indirect_pso.is_null() { keep.push(k.prepare_indirect_pso.handle()) }
 }
 
 priv fn dispatch_rt_kernel_on_enc(

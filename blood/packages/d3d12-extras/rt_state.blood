@@ -13,6 +13,18 @@ const RT_PF_SBT_HEADER_SIZE: u64 = 152u64
 /// Sentinel null function index matching `dxil_ray.PF_SBT_NULL_INDEX`.
 const RT_NULL_FN_INDEX: u32 = dxil_ray.PF_SBT_NULL_INDEX
 
+/// Maximum `max_command_count` accepted by GPU-driven `ExecuteIndirect(DispatchRays)`.
+pub const RT_INDIRECT_MAX_COMMANDS: u32 = 4096u32
+/// Maximum normalized live buffer VA ranges uploaded for GPU-side SBT validation.
+pub const RT_INDIRECT_MAX_VA_RANGES: u64 = 65_536u64
+/// Hard cap on resolved `PfShaderRecord`s (raygen + miss + callable) per GPU-indirect call.
+pub const RT_INDIRECT_MAX_SHADER_RECORDS: u32 = 262_144u32
+/// Hard cap on resolved `PfHitGroupRecord`s per GPU-indirect call.
+pub const RT_INDIRECT_MAX_HIT_GROUP_RECORDS: u32 = 262_144u32
+priv const RT_INDIRECT_MIN_POOL_RECORDS: u64 = 4096u64
+priv const RT_INDIRECT_SHADER_RECS_PER_CMD: u64 = 256u64
+priv const RT_INDIRECT_HIT_RECS_PER_CMD: u64 = 1024u64
+
 /// 32-byte shader identifier key (4 little-endian `u64` words, `Copy`).
 @derive(Copy, Eq, Hash, Show)
 struct RtShaderIdKey {
@@ -1082,4 +1094,451 @@ fn rt_dispatch_rays_linked(
             dev, cmd_id, cp.pso, port_metal4.ArgumentTable.null(), dr, staged_sbt_va, keep.view_of(),
         )?
     } catch { e => fail err_from_cmd(e) }
+}
+
+/// Validated GPU-side `ExecuteIndirect(DispatchRays)` argument and optional count buffer handles.
+@derive(Copy, Eq)
+struct GpuIndirectRaysArgs {
+    args_va: u64
+    arg_handle: port_metal4.MtlHandle
+    count_va: u64
+    cnt_handle: port_metal4.MtlHandle
+    max_count: u32
+}
+
+/// Pre-validated CPU-side plan for one GPU-driven `ExecuteIndirect(DispatchRays)` call.
+struct RtIndirectDispatchPlan {
+    stride: u32
+    work_offset: u32
+    max_count: u32
+    has_srv_arg: bool
+    patches: Vec<IcbPatch>
+    tlab_padded: Vec<u8>
+    tlab_size: u32
+    tlab_stride: u32
+    root_static_va: u64
+    res_heap_va: u64
+    smp_heap_va: u64
+    pred_va: u64
+    pred_op: u32
+    pred_handle: port_metal4.MtlHandle
+    va_range_bytes: Vec<u8>
+    va_range_count: u32
+    shader_pool_cap: u32
+    hit_pool_cap: u32
+    exec_width: u32
+    max_tg: u32
+    prepare_tg: u32
+}
+
+priv fn cmp_va_range(a: (u64, u64), b: (u64, u64)) -> Ordering {
+    if a.0 < b.0 { return .Less }
+    if a.0 > b.0 { return .Greater }
+    if a.1 > b.1 { return .Less }
+    if a.1 < b.1 { return .Greater }
+    .Equal
+}
+
+/// Sort `[start, end)` buffer ranges and drop zero/empty or strictly contained
+/// intervals while keeping distinct adjacent ranges separate, yielding strictly
+/// increasing `start` and strictly increasing `end` for GPU binary search.
+fn rt_normalize_va_ranges(raw: [(u64, u64)]) -> Vec<(u64, u64)> {
+    let sorted: Vec<(u64, u64)> = Vec.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let r = raw[i]
+        if r.0 != 0u64 && r.1 > r.0 {
+            sorted.push(r)
+        }
+    }
+    sorted.sort_by({ a, b => cmp_va_range(a, b) })
+    let out: Vec<(u64, u64)> = Vec.with_capacity(sorted.len())
+    for i in 0u64..sorted.len() {
+        let r = sorted[i]
+        if out.is_empty() || r.1 > out[out.len() - 1u64].1 {
+            out.push(r)
+        }
+    }
+    out
+}
+
+priv fn rt_build_va_range_table(
+    dev: d3d12_resources.D3d12Device,
+) -> (Vec<u8>, u32) fails { ExtrasError } {
+    let entries = dev.buffer_va_entries()
+    let raw: Vec<(u64, u64)> = Vec.with_capacity(entries.len())
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        if e.start == 0u64 || e.end <= e.start { continue }
+        let include = match (try dev.get_resource(e.resource)) {
+            .Ok(r) => !r.is_reserved() && r.mtl_buffer().is_some()
+            .Err(_) => false
+        }
+        if include {
+            raw.push((e.start, e.end))
+        }
+    }
+    let norm = rt_normalize_va_ranges(raw.view_of())
+    if norm.len() > RT_INDIRECT_MAX_VA_RANGES {
+        fail .UnsupportedBridge(BRIDGE_DISPATCH_RAYS_INDIRECT)
+    }
+    let buf = std.bytes.Bytes.with_capacity(norm.len() * 16u64)
+    for i in 0u64..norm.len() {
+        buf.push_u64_le(norm[i].0)
+        buf.push_u64_le(norm[i].1)
+    }
+    (std.bytes.Bytes.into_vec(move buf), norm.len().to_u32())
+}
+
+priv fn rt_compute_pool_cap(
+    max_count: u32,
+    per_cmd: u64,
+    hard_max: u32,
+    rec_bytes: u64,
+    max_buf_len: u64,
+) -> u32 fails { ExtrasError } {
+    let scaled = std.num.clamp(max_count.to_u64() * per_cmd, RT_INDIRECT_MIN_POOL_RECORDS, hard_max.to_u64())
+    let cap = if max_buf_len > 0u64 {
+        let by_buf = max_buf_len / rec_bytes
+        if by_buf == 0u64 {
+            fail .OutOfMemory { message: "GPU-indirect DispatchRays SBT record size exceeds device maxBufferLength" }
+        }
+        std.num.min(scaled, by_buf)
+    } else {
+        scaled
+    }
+    cap.to_u32()
+}
+
+/// Validate state-object linkage, GPU limits, compute root patches, and live
+/// buffer VA ranges before allocating a fault slot or emitting GPU commands.
+/// Returns `.None` when CPU-side predication skips the entire indirect call.
+fn rt_prepare_indirect_dispatch_rays(
+    rt: d3d12_cmdlist.CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    psos: d3d12_pipeline.PipelineStore,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    sig: CommandSignature,
+    max_count: u32,
+    so: StateObject,
+) -> Option<RtIndirectDispatchPlan> needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let cp = require_compiled_rt_state(so)?
+    let .Some(link) = so.rt_link else {
+        fail .UnsupportedBridge(BRIDGE_DISPATCH_RAYS_INDIRECT)
+    }
+    if max_count > RT_INDIRECT_MAX_COMMANDS {
+        fail .UnsupportedBridge(BRIDGE_DISPATCH_RAYS_INDIRECT)
+    }
+    if !link.kernels.is_ready() {
+        fail .InvalidCall { message: "DXR indirect utility kernels are not initialized" }
+    }
+    let mtl = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+    if !mtl.supports_raytracing() {
+        fail .Unsupported { message: "device does not support ray tracing" }
+    }
+    let snap = try { rt.snapshot_indirect_bindings(dev, psos, cmd_id)? } catch { e => fail err_from_cmd(e) }
+    if snap.predication.cpu_skip {
+        return .None
+    }
+
+    let patches: Vec<IcbPatch> = []
+    let tlab_padded: Vec<u8> = []
+    let tlab_size: u32 = 0u32
+    let tlab_stride: u32 = 0u32
+    if sig.modifies_root_args {
+        let .Some(plan) = snap.compute_slot_plan else {
+            fail .InvalidCall {
+                message: "ExecuteIndirect DispatchRays requires a bound compute root signature when modifying root arguments"
+            }
+        }
+        let (pbytes, psz) = pad_tlab_bytes(snap.compute_root_args.view_of(), plan.top_level_buffer_bytes)?
+        patches = icb_build_root_patches(sig, plan, psz)?
+        tlab_padded = move pbytes
+        tlab_size = psz
+        tlab_stride = icb_tlab_stride(psz)?
+    } else if !snap.compute_root_args.is_empty() || snap.compute_slot_plan.is_some() {
+        let min_sz = match snap.compute_slot_plan {
+            .Some(plan) => plan.top_level_buffer_bytes
+            .None => 0u32
+        }
+        let (pbytes, psz) = pad_tlab_bytes(snap.compute_root_args.view_of(), min_sz)?
+        tlab_padded = move pbytes
+        tlab_size = psz
+    }
+
+    let max_buf_len = try { dev.max_buffer_length()? } catch { e => fail err_from_resource(e) }
+    let sbt_bytes = checked_mul_u64(max_count.to_u64(), RT_INDIRECT_SBT_STRIDE, "indirect RT SBT headers bytes")?
+    let darg_bytes = checked_mul_u64(max_count.to_u64(), RT_INDIRECT_DISPATCH_ARGS_STRIDE, "indirect RT dispatch args bytes")?
+    if max_buf_len > 0u64 && (sbt_bytes > max_buf_len || darg_bytes > max_buf_len) {
+        fail .OutOfMemory { message: "GPU-indirect DispatchRays scratch exceeds device maxBufferLength" }
+    }
+    if !patches.is_empty() {
+        let tlab_bytes = checked_mul_u64(max_count.to_u64(), tlab_stride.to_u64(), "indirect RT TLAB bytes")?
+        if max_buf_len > 0u64 && tlab_bytes > max_buf_len {
+            fail .OutOfMemory { message: "GPU-indirect DispatchRays TLAB scratch exceeds device maxBufferLength" }
+        }
+    }
+    let shader_pool_cap = rt_compute_pool_cap(
+        max_count, RT_INDIRECT_SHADER_RECS_PER_CMD, RT_INDIRECT_MAX_SHADER_RECORDS,
+        RT_PF_SHADER_RECORD_SIZE, max_buf_len,
+    )?
+    let hit_pool_cap = rt_compute_pool_cap(
+        max_count, RT_INDIRECT_HIT_RECS_PER_CMD, RT_INDIRECT_MAX_HIT_GROUP_RECORDS,
+        RT_PF_HIT_GROUP_RECORD_SIZE, max_buf_len,
+    )?
+    let (va_range_bytes, va_range_count) = rt_build_va_range_table(dev)?
+
+    let has_srv_arg = for a_idx in 0u64..sig.arguments.len() {
+        if sig.arguments[a_idx].kind is .ShaderResourceView { .. } {
+            break true
+        }
+    } else {
+        false
+    }
+    let pred_handle = if snap.predication_va != 0u64 {
+        match snap.predication.buffer {
+            .Some(rid) => match (try dev.get_resource(rid)) {
+                .Ok(r) => match r.mtl_buffer() {
+                    .Some(b) => b.handle()
+                    .None => port_metal4.MtlHandle.null()
+                }
+                .Err(_) => port_metal4.MtlHandle.null()
+            }
+            .None => port_metal4.MtlHandle.null()
+        }
+    } else {
+        port_metal4.MtlHandle.null()
+    }
+    let exec_w = std.num.clamp(cp.pso.thread_execution_width(), 1u64, std.u32.MAX.to_u64()).to_u32()
+    let max_tg = std.num.clamp(cp.pso.max_threads_per_threadgroup(), 1u64, std.u32.MAX.to_u64()).to_u32()
+    let prep_max_tg = std.num.clamp(link.kernels.prepare_indirect_pso.max_threads_per_threadgroup(), 1u64, 64u64).to_u32()
+
+    .Some(RtIndirectDispatchPlan {
+        stride: sig.byte_stride
+        work_offset: sig.terminal_offset
+        max_count
+        has_srv_arg
+        patches
+        tlab_padded
+        tlab_size
+        tlab_stride
+        root_static_va: snap.compute_root_va
+        res_heap_va: snap.cbv_srv_uav_heap_va
+        smp_heap_va: snap.sampler_heap_va
+        pred_va: snap.predication_va
+        pred_op: snap.predication.op
+        pred_handle
+        va_range_bytes
+        va_range_count
+        shader_pool_cap
+        hit_pool_cap
+        exec_width: exec_w
+        max_tg
+        prepare_tg: prep_max_tg
+    })
+}
+
+priv fn rt_push_registry_handles(reg: RtAccelRegistry, mut keep: Vec<port_metal4.MtlHandle>) {
+    let kv = reg.entries.keys_view()
+    for i in 0u64..kv.len() {
+        if reg.entries.get_view(kv[i]) is .Some(e) && !e.is_empty_blas && !e.accel.is_destroyed() {
+            push_non_null_handle(mut keep, e.accel.handle())
+        }
+    }
+    if reg.null_blas is .Some(nb) && !nb.is_destroyed() {
+        push_non_null_handle(mut keep, nb.handle())
+    }
+}
+
+/// Encode `pf_rt_prepare_indirect` followed by `plan.max_count` calls to
+/// `dispatch_threads_indirect` against `so`'s linked `pf_dispatch_rays` PSO.
+/// Sets `encoded = true` once GPU commands referencing `status_va` are emitted.
+fn rt_dispatch_rays_indirect_linked(
+    mut rt: d3d12_cmdlist.CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    so: StateObject,
+    reg: RtAccelRegistry,
+    tlas_va: u64,
+    args: GpuIndirectRaysArgs,
+    plan: RtIndirectDispatchPlan,
+    status_va: u64,
+    status_handle: port_metal4.MtlHandle,
+    mut encoded: bool,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let cp = require_compiled_rt_state(so)?
+    let .Some(link) = so.rt_link else {
+        fail .UnsupportedBridge(BRIDGE_DISPATCH_RAYS_INDIRECT)
+    }
+    let accel = if tlas_va == 0u64 {
+        port_metal4.AccelerationStructure.null()
+    } else {
+        reg.get_mtl(tlas_va) ?? port_metal4.AccelerationStructure.null()
+    }
+    let keep: Vec<port_metal4.MtlHandle> = [cp.pso.handle()]
+    push_non_null_handle(mut keep, link.rg_vft.handle())
+    push_non_null_handle(mut keep, link.ms_vft.handle())
+    push_non_null_handle(mut keep, link.ch_vft.handle())
+    push_non_null_handle(mut keep, link.ah_vft.handle())
+    push_non_null_handle(mut keep, link.is_vft.handle())
+    push_non_null_handle(mut keep, link.cs_vft.handle())
+    push_non_null_handle(mut keep, link.ift.handle())
+    push_non_null_handle(mut keep, accel.handle())
+    if plan.has_srv_arg {
+        rt_push_registry_handles(reg, mut keep)
+    }
+    push_non_null_handle(mut keep, args.arg_handle)
+    push_non_null_handle(mut keep, args.cnt_handle)
+    push_non_null_handle(mut keep, plan.pred_handle)
+    push_non_null_handle(mut keep, status_handle)
+    link.kernels.push_keep(mut keep)
+
+    let id_table_va: u64 = if !link.id_table_bytes.is_empty() {
+        try { rt.stage_upload_bytes(dev, cmd_id, link.id_table_bytes.view_of(), 16u64)? } catch {
+            e => fail err_from_cmd(e)
+        }
+    } else {
+        0u64
+    }
+    let va_table_va: u64 = if plan.va_range_count > 0u32 {
+        try { rt.stage_upload_bytes(dev, cmd_id, plan.va_range_bytes.view_of(), 16u64)? } catch {
+            e => fail err_from_cmd(e)
+        }
+    } else {
+        0u64
+    }
+    let zero_cursors: [u8; 8] = [0u8; 8]
+    let pool_cursors_va = try { rt.stage_upload_bytes(dev, cmd_id, zero_cursors, 16u64)? } catch {
+        e => fail err_from_cmd(e)
+    }
+    let sbt_headers_va = try {
+        rt.alloc_scratch_bytes(dev, cmd_id, plan.max_count.to_u64() * RT_INDIRECT_SBT_STRIDE, 256u64)?
+    } catch { e => fail err_from_cmd(e) }
+    let dispatch_args_va = try {
+        rt.alloc_scratch_bytes(dev, cmd_id, plan.max_count.to_u64() * RT_INDIRECT_DISPATCH_ARGS_STRIDE, 16u64)?
+    } catch { e => fail err_from_cmd(e) }
+    let shader_pool_va = try {
+        rt.alloc_scratch_bytes(dev, cmd_id, plan.shader_pool_cap.to_u64() * RT_PF_SHADER_RECORD_SIZE, 16u64)?
+    } catch { e => fail err_from_cmd(e) }
+    let hit_pool_va = try {
+        rt.alloc_scratch_bytes(dev, cmd_id, plan.hit_pool_cap.to_u64() * RT_PF_HIT_GROUP_RECORD_SIZE, 16u64)?
+    } catch { e => fail err_from_cmd(e) }
+
+    let has_patches = !plan.patches.is_empty()
+    let tlab_in_va: u64 = 0u64
+    let tlab_out_va: u64 = 0u64
+    let root_static_va = plan.root_static_va
+    if has_patches {
+        if !plan.tlab_padded.is_empty() {
+            tlab_in_va = try { rt.stage_upload_bytes(dev, cmd_id, plan.tlab_padded.view_of(), 16u64)? } catch {
+                e => fail err_from_cmd(e)
+            }
+        }
+        tlab_out_va = try {
+            rt.alloc_scratch_bytes(dev, cmd_id, plan.max_count.to_u64() * plan.tlab_stride.to_u64(), 256u64)?
+        } catch { e => fail err_from_cmd(e) }
+    } else if root_static_va == 0u64 && !plan.tlab_padded.is_empty() {
+        root_static_va = try { rt.stage_upload_bytes(dev, cmd_id, plan.tlab_padded.view_of(), 16u64)? } catch {
+            e => fail err_from_cmd(e)
+        }
+    }
+
+    let res_va = plan.res_heap_va
+    let smp_va = plan.smp_heap_va
+    if res_va == 0u64 || smp_va == 0u64 || (!has_patches && root_static_va == 0u64) {
+        let zeros: [u8; 256] = [0u8; 256]
+        let dummy_va = try { rt.stage_upload_bytes(dev, cmd_id, zeros, 16u64)? } catch {
+            e => fail err_from_cmd(e)
+        }
+        if res_va == 0u64 { res_va = dummy_va }
+        if smp_va == 0u64 { smp_va = dummy_va }
+        if !has_patches && root_static_va == 0u64 { root_static_va = dummy_va }
+    }
+
+    let call_depth = std.num.min(std.num.max(so.max_trace_recursion_depth, 1u32), 4u32)
+    let pbuf = make_zero_vec(RT_INDIRECT_PARAMS_SIZE)
+    std.bytes.store_u64_le_slice(mut pbuf, 0u64, args.args_va)
+    std.bytes.store_u64_le_slice(mut pbuf, 8u64, args.count_va)
+    std.bytes.store_u64_le_slice(mut pbuf, 16u64, plan.pred_va)
+    std.bytes.store_u64_le_slice(mut pbuf, 24u64, va_table_va)
+    std.bytes.store_u64_le_slice(mut pbuf, 32u64, id_table_va)
+    std.bytes.store_u64_le_slice(mut pbuf, 40u64, status_va)
+    std.bytes.store_u64_le_slice(mut pbuf, 48u64, pool_cursors_va)
+    std.bytes.store_u64_le_slice(mut pbuf, 56u64, sbt_headers_va)
+    std.bytes.store_u64_le_slice(mut pbuf, 64u64, dispatch_args_va)
+    std.bytes.store_u64_le_slice(mut pbuf, 72u64, shader_pool_va)
+    std.bytes.store_u64_le_slice(mut pbuf, 80u64, hit_pool_va)
+    std.bytes.store_u64_le_slice(mut pbuf, 88u64, tlab_in_va)
+    std.bytes.store_u64_le_slice(mut pbuf, 96u64, tlab_out_va)
+    std.bytes.store_u64_le_slice(mut pbuf, 104u64, link.rg_vft_id)
+    std.bytes.store_u64_le_slice(mut pbuf, 112u64, link.ms_vft_id)
+    std.bytes.store_u64_le_slice(mut pbuf, 120u64, link.ch_vft_id)
+    std.bytes.store_u64_le_slice(mut pbuf, 128u64, link.ah_vft_id)
+    std.bytes.store_u64_le_slice(mut pbuf, 136u64, link.is_vft_id)
+    std.bytes.store_u64_le_slice(mut pbuf, 144u64, link.cs_vft_id)
+    std.bytes.store_u64_le_slice(mut pbuf, 152u64, link.ift_id)
+    std.bytes.store_u32_le_slice(mut pbuf, 160u64, plan.stride)
+    std.bytes.store_u32_le_slice(mut pbuf, 164u64, plan.max_count)
+    std.bytes.store_u32_le_slice(mut pbuf, 168u64, plan.work_offset)
+    std.bytes.store_u32_le_slice(mut pbuf, 172u64, plan.pred_op)
+    std.bytes.store_u32_le_slice(mut pbuf, 176u64, plan.va_range_count)
+    std.bytes.store_u32_le_slice(mut pbuf, 180u64, link.id_table_count)
+    std.bytes.store_u32_le_slice(mut pbuf, 184u64, plan.shader_pool_cap)
+    std.bytes.store_u32_le_slice(mut pbuf, 188u64, plan.hit_pool_cap)
+    std.bytes.store_u32_le_slice(mut pbuf, 192u64, plan.tlab_size)
+    std.bytes.store_u32_le_slice(mut pbuf, 196u64, plan.tlab_stride)
+    std.bytes.store_u32_le_slice(mut pbuf, 200u64, plan.patches.len().to_u32())
+    std.bytes.store_u32_le_slice(mut pbuf, 204u64, plan.exec_width)
+    std.bytes.store_u32_le_slice(mut pbuf, 208u64, plan.max_tg)
+    std.bytes.store_u32_le_slice(mut pbuf, 212u64, so.max_trace_recursion_depth)
+    std.bytes.store_u32_le_slice(mut pbuf, 216u64, call_depth)
+    std.bytes.store_u32_le_slice(mut pbuf, 220u64, so.pipeline_flags)
+    store_icb_patches(mut pbuf, 232u64, plan.patches.view_of())
+    let params_va = try { rt.stage_upload_bytes(dev, cmd_id, pbuf.view_of(), 16u64)? } catch {
+        e => fail err_from_cmd(e)
+    }
+
+    let tbl = try { rt.raw_arg_table(cmd_id, true)? } catch { e => fail err_from_cmd(e) }
+    let ce = try { rt.begin_ext_compute_encoder(dev, cmd_id)? } catch { e => fail err_from_cmd(e) }
+    let enc_res = try {
+        link.kernels.arg_table.set_address(params_va, 0u32)
+        ce.set_pso(link.kernels.prepare_indirect_pso)
+        ce.set_arg_table(link.kernels.arg_table)
+        ce.dispatch_threadgroups(plan.max_count, 1u32, 1u32, plan.prepare_tg, 1u32, 1u32)
+        encoded = true
+        port_metal4.encoder_barrier_after_encoder_stages(
+            ce.handle(),
+            port_metal4.STAGE_DISPATCH,
+            d3d12_cmdlist.STAGE_MASK_COMPUTE,
+            port_metal4.VISIBILITY_DEVICE,
+        )
+        d3d12_pipeline.bind_descriptor_heaps(tbl, res_va, smp_va)
+        if !has_patches {
+            d3d12_pipeline.bind_argument_buffer(tbl, root_static_va)
+        }
+        if !accel.is_null() {
+            try { tbl.set_resource(accel.gpu_resource_id(), 4u32)? } catch { e => fail err_from_metal(e) }
+        }
+        ce.set_pso(cp.pso)
+        for i in 0u32..plan.max_count {
+            if has_patches {
+                tbl.set_address(tlab_out_va + i.to_u64() * plan.tlab_stride.to_u64(), 2u32)
+            }
+            tbl.set_address(sbt_headers_va + i.to_u64() * RT_INDIRECT_SBT_STRIDE, 3u32)
+            ce.set_arg_table(tbl)
+            dispatch_threads_indirect(ce, dispatch_args_va + i.to_u64() * RT_INDIRECT_DISPATCH_ARGS_STRIDE)?
+            if i + 1u32 < plan.max_count {
+                port_metal4.encoder_barrier_after_encoder_stages(
+                    ce.handle(),
+                    port_metal4.STAGE_DISPATCH,
+                    port_metal4.STAGE_DISPATCH,
+                    port_metal4.VISIBILITY_DEVICE,
+                )
+            }
+        }
+    }
+    try { rt.finish_ext_compute_encoder(cmd_id, keep.view_of())? } catch { e => fail err_from_cmd(e) }
+    match enc_res {
+        .Ok(_) => {}
+        .Err(e) => fail e
+    }
 }

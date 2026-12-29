@@ -2474,13 +2474,14 @@ test "execute indirect dispatch rays validation zero dim uncompiled and private 
         assert (try execute_indirect_dispatch_rays(mut rt, dev, psos, d_cmd, sig_plain, 3u32, live_args_id, 0u64, .None, uncompiled_so, reg, 0u64)) is .Err(.OutOfBounds { .. })
         assert (try execute_indirect_dispatch_rays(mut rt, dev, psos, d_cmd, sig_plain, 1u32, live_args_id, 0u64, .Some(IndirectCountBuffer { resource: cnt_id, byte_offset: 12u64 }), uncompiled_so, reg, 0u64)) is .Err(.OutOfBounds { .. })
 
-        // DEFAULT-heap arg/count buffers: 0-count succeeds as no-op; live read reports `BRIDGE_DISPATCH_RAYS_INDIRECT`.
+        // DEFAULT-heap arg/count buffers: 0-count succeeds as no-op; live read enters GPU path and
+        // rejects an uncompiled `StateObject` honestly with `.Unsupported` (matching direct `DispatchRays`).
         let r_z0 = execute_indirect_dispatch_rays(mut rt, dev, psos, d_cmd, sig_plain, 0u32, priv_args, 0u64, .Some(IndirectCountBuffer { resource: priv_cnt, byte_offset: 0u64 }), uncompiled_so, reg, 0u64)?
         assert r_z0.commands_requested == 0u32 && r_z0.commands_executed == 0u32 && r_z0.commands_skipped_empty == 0u32 && r_z0.terminal == .DispatchRays && !r_z0.used_native_indirect
         let r_z1 = execute_indirect_dispatch_rays(mut rt, dev, psos, d_cmd, sig_plain, 2u32, priv_args, 0u64, .Some(IndirectCountBuffer { resource: cnt_id, byte_offset: 0u64 }), uncompiled_so, reg, 0u64)?
         assert r_z1.commands_requested == 0u32
-        assert is_bridge_err(try execute_indirect_dispatch_rays(mut rt, dev, psos, d_cmd, sig_plain, 1u32, priv_args, 0u64, .None, uncompiled_so, reg, 0u64), BRIDGE_DISPATCH_RAYS_INDIRECT)
-        assert is_bridge_err(try execute_indirect_dispatch_rays(mut rt, dev, psos, d_cmd, sig_plain, 1u32, live_args_id, 0u64, .Some(IndirectCountBuffer { resource: priv_cnt, byte_offset: 0u64 }), uncompiled_so, reg, 0u64), BRIDGE_DISPATCH_RAYS_INDIRECT)
+        assert (try execute_indirect_dispatch_rays(mut rt, dev, psos, d_cmd, sig_plain, 1u32, priv_args, 0u64, .None, uncompiled_so, reg, 0u64)) is .Err(.Unsupported { .. })
+        assert (try execute_indirect_dispatch_rays(mut rt, dev, psos, d_cmd, sig_plain, 1u32, live_args_id, 0u64, .Some(IndirectCountBuffer { resource: priv_cnt, byte_offset: 0u64 }), uncompiled_so, reg, 0u64)) is .Err(.Unsupported { .. })
 
         // Pre-validation failure in cmd 1 leaves prior compute root constants untouched and leaks no fault slot.
         try {

@@ -24,11 +24,16 @@
 /// - `DispatchRays` indirect executes via `execute_indirect_dispatch_rays`,
 ///   `execute_indirect_dispatch_rays_tracked`, and
 ///   `execute_indirect_dispatch_rays_from_slice` when the caller supplies the
-///   bound `StateObject` and `RtAccelRegistry` and the argument buffer (plus any
-///   `count_buffer`) is CPU-accessible. Because `MacOSX27.3.sdk` Metal 4 has no
-///   native indirect `dispatchRays` or SBT `MTLIndirectCommandType` command,
-///   non-CPU-accessible (`DEFAULT`-heap) `DispatchRays` argument or count
-///   buffers fail honestly with `UnsupportedBridge(BRIDGE_DISPATCH_RAYS_INDIRECT)`.
+///   bound `StateObject` and `RtAccelRegistry`. CPU-accessible argument and
+///   count buffers expand on the CPU; `DEFAULT`-heap (non-CPU-accessible)
+///   argument and/or count buffers run on the GPU for DXIL-linked pipelines via
+///   `pf_rt_prepare_indirect` (validating descriptors, 64/32-byte SBT
+///   alignment, `RT_MAX_RAY_GENERATION_THREADS`, and live non-reserved buffer
+///   VA ranges, resolving SBT records into a bounded pool, and patching
+///   per-command global root arguments) plus `dispatch_threads_indirect`.
+///   Non-linked `StateObject`s and calls exceeding `RT_INDIRECT_MAX_COMMANDS`
+///   or `RT_INDIRECT_MAX_VA_RANGES` fail honestly with
+///   `UnsupportedBridge(BRIDGE_DISPATCH_RAYS_INDIRECT)`.
 ///   State-object-less entrypoints (`execute_indirect`, `execute_indirect_with_icb`,
 ///   `execute_indirect_cmd_with_icb`) fail honestly with
 ///   `UnsupportedBridge(BRIDGE_CMDLIST_DISPATCH_RAYS)` for `DispatchRays`.
@@ -1495,6 +1500,12 @@ priv fn resolve_tlas_va_from_compute_root(
     .Some(0u64)
 }
 
+priv enum StagedIndirectRays {
+    Empty
+    Cpu { bytes: Vec<u8>, count: u32 }
+    Gpu(GpuIndirectRaysArgs)
+}
+
 priv fn stage_indirect_dispatch_rays_args(
     rt: d3d12_cmdlist.CmdRuntime,
     dev: d3d12_resources.D3d12Device,
@@ -1504,7 +1515,7 @@ priv fn stage_indirect_dispatch_rays_args(
     argument_buffer: d3d12_resources.ResourceId,
     argument_buffer_offset: u64,
     count_buffer: Option<IndirectCountBuffer>,
-) -> (Vec<u8>, u32) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+) -> StagedIndirectRays needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
     if sig.terminal != .DispatchRays {
         fail .InvalidArg { message: "execute_indirect_dispatch_rays requires a DispatchRays CommandSignature" }
     }
@@ -1512,40 +1523,46 @@ priv fn stage_indirect_dispatch_rays_args(
     if (argument_buffer_offset % INDIRECT_ARG_ALIGNMENT) != 0u64 {
         fail .InvalidArg { message: "ExecuteIndirect argument_buffer_offset ($argument_buffer_offset) must be 4-byte aligned" }
     }
-    let (arg_width, arg_cpu) = try {
+    let (arg_width, arg_cpu, arg_base_va, arg_handle) = try {
         let r = dev.get_resource(argument_buffer)?
-        if r.mtl_buffer().is_none() {
+        let .Some(b) = r.mtl_buffer() else {
             fail d3d12_resources.D3d12Error.InvalidArg { message: "ExecuteIndirect argument_buffer must be a buffer" }
         }
-        (r.desc().width, r.is_cpu_accessible())
+        (r.desc().width, r.is_cpu_accessible(), r.gpu_virtual_address(), b.handle())
     } catch { e => fail err_from_resource(e) }
     if argument_buffer_offset > arg_width {
         fail .OutOfBounds { message: "ExecuteIndirect argument_buffer_offset ($argument_buffer_offset) exceeds buffer size ($arg_width)" }
     }
 
     let effective_count = max_command_count
+    let count_va: u64 = 0u64
+    let cnt_handle = port_metal4.MtlHandle.null()
+    let has_gpu_count = false
     if count_buffer is .Some(cb) {
         if (cb.byte_offset % INDIRECT_ARG_ALIGNMENT) != 0u64 {
             fail .InvalidArg { message: "ExecuteIndirect count_buffer offset (${cb.byte_offset}) must be 4-byte aligned" }
         }
-        let (cnt_width, cnt_cpu) = try {
+        let (cnt_width, cnt_cpu, cnt_base_va, ch) = try {
             let r = dev.get_resource(cb.resource)?
-            if r.mtl_buffer().is_none() {
+            let .Some(b) = r.mtl_buffer() else {
                 fail d3d12_resources.D3d12Error.InvalidArg { message: "ExecuteIndirect count_buffer must be a buffer" }
             }
-            (r.desc().width, r.is_cpu_accessible())
+            (r.desc().width, r.is_cpu_accessible(), r.gpu_virtual_address(), b.handle())
         } catch { e => fail err_from_resource(e) }
         let _ = checked_range_u64(cb.byte_offset, 4u64, cnt_width, "ExecuteIndirect count_buffer")?
         if max_command_count > 0u32 {
-            if !cnt_cpu {
-                fail .UnsupportedBridge(BRIDGE_DISPATCH_RAYS_INDIRECT)
+            if cnt_cpu {
+                let cnt_bytes: [u8; 4] = [0u8; 4]
+                try { dev.read_buffer(cb.resource, cb.byte_offset, mut cnt_bytes)? } catch {
+                    e => fail err_from_resource(e)
+                }
+                let raw_cnt = std.bytes.load_u32_le(cnt_bytes, 0u64)
+                effective_count = std.num.min(raw_cnt, max_command_count)
+            } else {
+                count_va = checked_add_u64(cnt_base_va, cb.byte_offset, "ExecuteIndirect count VA")?
+                cnt_handle = ch
+                has_gpu_count = true
             }
-            let cnt_bytes: [u8; 4] = [0u8; 4]
-            try { dev.read_buffer(cb.resource, cb.byte_offset, mut cnt_bytes)? } catch {
-                e => fail err_from_resource(e)
-            }
-            let raw_cnt = std.bytes.load_u32_le(cnt_bytes, 0u64)
-            effective_count = std.num.min(raw_cnt, max_command_count)
         }
     }
 
@@ -1556,16 +1573,23 @@ priv fn stage_indirect_dispatch_rays_args(
     )?
     let _ = checked_range_u64(argument_buffer_offset, total_bytes, arg_width, "ExecuteIndirect argument_buffer")?
     if effective_count == 0u32 {
-        return ([], 0u32)
+        return .Empty
     }
-    if !arg_cpu {
-        fail .UnsupportedBridge(BRIDGE_DISPATCH_RAYS_INDIRECT)
+    if !arg_cpu || has_gpu_count {
+        let args_va = checked_add_u64(arg_base_va, argument_buffer_offset, "ExecuteIndirect arg VA")?
+        return .Gpu(GpuIndirectRaysArgs {
+            args_va
+            arg_handle
+            count_va
+            cnt_handle
+            max_count: effective_count
+        })
     }
     let staged = make_zero_vec(total_bytes)
     try { dev.read_buffer(argument_buffer, argument_buffer_offset, mut staged)? } catch {
         e => fail err_from_resource(e)
     }
-    (staged, effective_count)
+    .Cpu { bytes: move staged, count: effective_count }
 }
 
 priv fn prepare_indirect_dispatch_rays(
@@ -1689,23 +1713,39 @@ priv fn expand_indirect_dispatch_rays(
     }
 }
 
-/// CPU-expanded `ID3D12GraphicsCommandList::ExecuteIndirect` for command
-/// signatures whose terminal is `IndirectTerminal.DispatchRays`.
+priv fn gpu_dispatch_rays_report(max_count: u32, skipped_all: bool) -> IndirectExecutionReport {
+    IndirectExecutionReport {
+        commands_requested: max_count
+        commands_executed: if skipped_all { 0u32 } else { max_count }
+        commands_skipped_empty: if skipped_all { max_count } else { 0u32 }
+        terminal: .DispatchRays
+        used_native_indirect: true
+    }
+}
+
+/// `ID3D12GraphicsCommandList::ExecuteIndirect` for command signatures whose
+/// terminal is `IndirectTerminal.DispatchRays`.
 ///
-/// Decodes each 104-byte `D3D12_DISPATCH_RAYS_DESC` (unaligned-safe via
-/// `port_bytes`), validates 64/32-byte SBT alignment and
-/// `RT_MAX_RAY_GENERATION_THREADS`, treats zero-dimension dispatches as valid
-/// no-ops, applies preceding compute root constants / incrementing constants /
-/// CBV / SRV / UAV entries per command (and resets them to zero afterward), and
-/// invokes `dispatch_rays_state_object_with_registry` (which supports both
-/// `UPLOAD` and `DEFAULT`-heap SBTs).
-///
-/// Both `argument_buffer` and any supplied `count_buffer` must be CPU-accessible
-/// when a command is executed (clamped to `min(max_command_count, *count_buffer)`).
-/// Non-CPU-accessible (`DEFAULT`-heap) buffers fail honestly with
-/// `ExtrasError.UnsupportedBridge(BRIDGE_DISPATCH_RAYS_INDIRECT)` because Metal 4
-/// (`MacOSX27.3.sdk`) defines no native indirect `dispatchRays` selector or SBT
-/// `MTLIndirectCommandType`.
+/// - When both `argument_buffer` and any supplied `count_buffer` are
+///   CPU-accessible, expands on the CPU: decodes each 104-byte
+///   `D3D12_DISPATCH_RAYS_DESC` (unaligned-safe via `port_bytes`), validates
+///   64/32-byte SBT alignment and `RT_MAX_RAY_GENERATION_THREADS`, skips
+///   zero-dimension dispatches, applies preceding compute root arguments per
+///   command (resetting them afterward), and calls
+///   `dispatch_rays_state_object_with_registry`.
+/// - When `argument_buffer` and/or `count_buffer` resides on a non-CPU-accessible
+///   `DEFAULT` heap (with `max_command_count > 0` after any CPU count clamp),
+///   executes on the GPU for DXIL-linked `StateObject`s via
+///   `pf_rt_prepare_indirect` (validating descriptors, 64/32-byte SBT
+///   alignment, `RT_MAX_RAY_GENERATION_THREADS`, GPU count clamping, GPU
+///   predication, and live non-reserved buffer VA ranges; resolving SBT records
+///   into a bounded pool; and patching per-command global root constants,
+///   incrementing constants, and CBV/SRV/UAV descriptors) plus
+///   `dispatch_threads_indirect`. Invalid, empty, or out-of-count commands emit
+///   zero-thread indirect args and never dereference unvalidated GPU pointers.
+///   Non-linked `StateObject`s and calls exceeding `RT_INDIRECT_MAX_COMMANDS`
+///   or `RT_INDIRECT_MAX_VA_RANGES` fail honestly with
+///   `ExtrasError.UnsupportedBridge(BRIDGE_DISPATCH_RAYS_INDIRECT)`.
 pub fn execute_indirect_dispatch_rays(
     mut rt: d3d12_cmdlist.CmdRuntime,
     dev: d3d12_resources.D3d12Device,
@@ -1720,21 +1760,40 @@ pub fn execute_indirect_dispatch_rays(
     reg: RtAccelRegistry,
     tlas_va: u64,
 ) -> IndirectExecutionReport needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
-    let (staged, effective_count) = stage_indirect_dispatch_rays_args(
+    match stage_indirect_dispatch_rays_args(
         rt, dev, cmd_id, sig, max_command_count, argument_buffer, argument_buffer_offset, count_buffer,
-    )?
-    if effective_count == 0u32 {
-        return empty_dispatch_rays_report()
+    )? {
+        .Empty => empty_dispatch_rays_report()
+        .Cpu { bytes, count } => expand_indirect_dispatch_rays(
+            mut rt, dev, psos, cmd_id, sig, bytes.view_of(), count, so, reg, tlas_va,
+        )?
+        .Gpu(g) => {
+            let .Some(plan) = rt_prepare_indirect_dispatch_rays(
+                rt, dev, psos, cmd_id, sig, g.max_count, so,
+            )? else {
+                if sig.modifies_root_args {
+                    reset_indirect_root_args(mut rt, cmd_id, sig)?
+                }
+                return gpu_dispatch_rays_report(g.max_count, true)
+            }
+            let encoded = false
+            rt_dispatch_rays_indirect_linked(
+                mut rt, dev, cmd_id, so, reg, tlas_va, g, plan,
+                0u64, port_metal4.MtlHandle.null(), mut encoded,
+            )?
+            if sig.modifies_root_args {
+                reset_indirect_root_args(mut rt, cmd_id, sig)?
+            }
+            gpu_dispatch_rays_report(g.max_count, false)
+        }
     }
-    expand_indirect_dispatch_rays(
-        mut rt, dev, psos, cmd_id, sig, staged.view_of(), effective_count, so, reg, tlas_va,
-    )?
 }
 
 /// Same as `execute_indirect_dispatch_rays`, attaching or reusing a GPU
-/// fault-status `RtFaultSlot` in `faults` via `dispatch_rays_state_object_tracked`
-/// so execution-time SBT identifier, table-kind, null-raygen, and short-local-root
-/// faults latch onto the returned slot for post-submission collection.
+/// fault-status `RtFaultSlot` in `faults` so execution-time SBT bounds,
+/// identifier, table-kind, null-raygen, short-local-root, and indirect SBT
+/// pool-overflow faults latch onto the returned slot for post-submission
+/// collection.
 pub fn execute_indirect_dispatch_rays_tracked(
     mut rt: d3d12_cmdlist.CmdRuntime,
     dev: d3d12_resources.D3d12Device,
@@ -1751,11 +1810,44 @@ pub fn execute_indirect_dispatch_rays_tracked(
     mut faults: RtFaultTracker,
     slot: RtFaultSlot,
 ) -> (IndirectExecutionReport, RtFaultSlot) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
-    let (staged, effective_count) = stage_indirect_dispatch_rays_args(
+    let staged_res = stage_indirect_dispatch_rays_args(
         rt, dev, cmd_id, sig, max_command_count, argument_buffer, argument_buffer_offset, count_buffer,
     )?
-    if effective_count == 0u32 {
-        return (empty_dispatch_rays_report(), slot)
+    let (staged, effective_count) = match move staged_res {
+        .Empty => return (empty_dispatch_rays_report(), slot)
+        .Gpu(g) => {
+            let .Some(plan) = rt_prepare_indirect_dispatch_rays(
+                rt, dev, psos, cmd_id, sig, g.max_count, so,
+            )? else {
+                if sig.modifies_root_args {
+                    reset_indirect_root_args(mut rt, cmd_id, sig)?
+                }
+                return (gpu_dispatch_rays_report(g.max_count, true), slot)
+            }
+            let allocated_here = slot.is_null()
+            let use_slot = if allocated_here { faults.alloc_slot(dev)? } else { slot }
+            let (status_va, status_handle) = faults.slot_va_and_handle(use_slot)
+            let encoded = false
+            let gpu_res = try {
+                rt_dispatch_rays_indirect_linked(
+                    mut rt, dev, cmd_id, so, reg, tlas_va, g, plan,
+                    status_va, status_handle, mut encoded,
+                )?
+                if sig.modifies_root_args {
+                    reset_indirect_root_args(mut rt, cmd_id, sig)?
+                }
+            }
+            match gpu_res {
+                .Ok(_) => return (gpu_dispatch_rays_report(g.max_count, false), use_slot)
+                .Err(e) => {
+                    if allocated_here && !encoded {
+                        faults.free_slot(use_slot)
+                    }
+                    fail e
+                }
+            }
+        }
+        .Cpu { bytes, count } => (move bytes, count)
     }
     let arg_bytes = staged.view_of()
     let (track_root_tlas, fallback_tlas) = prepare_indirect_dispatch_rays(

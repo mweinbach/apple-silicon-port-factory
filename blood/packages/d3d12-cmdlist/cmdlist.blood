@@ -5599,6 +5599,40 @@ pub fn CmdRuntime.stage_upload_bytes(
     }
 }
 
+/// Allocate `len` uninitialized bytes (aligned to `max(align, 16)`) in
+/// `cmd_id`'s resident scratch ring and return the allocation's GPU VA.
+pub fn CmdRuntime.alloc_scratch_bytes(
+    mut rt: CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    cmd_id: CmdListId,
+    len: u64,
+    align: u64,
+) -> u64 needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
+    let dev_res = try rt.ensure_device(dev)
+    let out_res: Result<u64, CmdError> = try {
+        require_open(rt.cmdlists.slots[idx].value)?
+        match dev_res { .Ok(_) => {}, .Err(e) => fail e }
+        let (buf, off) = alloc_cmd_scratch(mut rt.scratch, mut rt.cmdlists.slots[idx].value, len, align)?
+        let base = if rt.cmdlists.slots[idx].value.enc.cur_upload_gpu_va != 0u64 {
+            rt.cmdlists.slots[idx].value.enc.cur_upload_gpu_va
+        } else {
+            buf.gpu_address()
+        }
+        checked_add_u64(base, off, "command scratch GPU address")?
+    }
+    match out_res {
+        .Ok(va) => va
+        .Err(e) => {
+            if was_open {
+                record_error(mut rt.cmdlists.slots[idx].value, e)
+            }
+            fail e.duplicate()
+        }
+    }
+}
+
 /// Same as `stage_upload_bytes`, copying directly into the cached scratch chunk
 /// `cpu_ptr` via `port_guest_mem.GuestMemSys.write_from` (zero `Metal4Ffi`
 /// calls when the allocation fits inside the current 64 KiB chunk).

@@ -1486,3 +1486,615 @@ priv fn run_dxr_execute_indirect_test() needs { std.sys.Fs, port_metal4.Metal4Ff
     dxr_submit_sync(mut rt, mut dev, q, fcmd)?
     assert faults.read_and_free(fslot) == RT_FAULT_SHADER_IDENTIFIER
 }
+
+test "dxr unit indirect va range normalization and overflow fault formatting" {
+    let raw: [(u64, u64); 10] = [
+        (0u64, 64u64),         // zero start dropped
+        (200u64, 200u64),      // empty dropped
+        (300u64, 250u64),      // inverted dropped
+        (1000u64, 1200u64),    // A
+        (1000u64, 1200u64),    // duplicate A dropped
+        (1000u64, 1100u64),    // prefix of A dropped
+        (1050u64, 1150u64),    // strictly contained in A dropped
+        (1200u64, 1400u64),    // B adjacent to A: MUST stay separate (never merged)
+        (1300u64, 1600u64),    // C overlapping B: kept (strictly increasing start & end)
+        (500u64, 600u64),      // earlier range sorted first
+    ]
+    let norm = rt_normalize_va_ranges(raw)
+    assert norm.len() == 4u64
+    assert norm[0] == (500u64, 600u64)
+    assert norm[1] == (1000u64, 1200u64)
+    assert norm[2] == (1200u64, 1400u64)
+    assert norm[3] == (1300u64, 1600u64)
+    assert RT_FAULT_INDIRECT_SBT_OVERFLOW == (1u32 << 10)
+    assert format_rt_fault_bits(RT_FAULT_INDIRECT_SBT_OVERFLOW) == "native DispatchRays GPU fault 0x400 (indirect SBT record pool overflow)"
+}
+
+priv fn dxr_is_bridge_err(r: Result<IndirectExecutionReport, ExtrasError>, expected: str) -> bool {
+    match r {
+        .Err(.UnsupportedBridge(op)) => op == expected
+        _ => false
+    }
+}
+
+priv fn dxr_copy_to_def_indirect(
+    mut rt: d3d12_cmdlist.CmdRuntime,
+    mut dev: d3d12_resources.D3d12Device,
+    cmd: d3d12_cmdlist.CmdListId,
+    dst: d3d12_resources.ResourceId,
+    src: d3d12_resources.ResourceId,
+    bytes: u64,
+    after_state: u32,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    try {
+        rt.copy_buffer_region(dev, cmd, dst, 0u64, src, 0u64, bytes)?
+        rt.resource_barrier(mut dev, cmd, [
+            d3d12_cmdlist.ResourceBarrier.transition_all(dst, d3d12_resources.STATE_COPY_DEST, after_state),
+        ])?
+    } catch { e => fail err_from_cmd(e) }
+}
+
+priv fn dxr_assert_all_zero(w: [u32], base: u64, count: u64) {
+    for k in 0u64..count {
+        assert w[base + k] == 0u32
+    }
+}
+
+priv fn dxr_upload_one_miss_alt(
+    mut dev: d3d12_resources.D3d12Device,
+    out_va: u64,
+    tlas_va: u64,
+    sbt_va: u64,
+    lbl: str,
+) -> (d3d12_resources.ResourceId, u64) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    let sb = std.bytes.Bytes.with_capacity(144u64)
+    push_indirect_rays_rec(mut sb, 0x00u32, 1u32, out_va, tlas_va, 0u32, dxr_make_indirect_desc(sbt_va, 1u32), 0u32)
+    dxr_upload_buf(mut dev, std.bytes.Bytes.into_vec(move sb).view_of(), lbl)?
+}
+
+priv fn dxr_run_default_fault_case(
+    mut rt: d3d12_cmdlist.CmdRuntime,
+    mut dev: d3d12_resources.D3d12Device,
+    psos: d3d12_pipeline.PipelineStore,
+    q: d3d12_cmdlist.QueueId,
+    rs_id: d3d12_pipeline.RootSigId,
+    sig: CommandSignature,
+    so: StateObject,
+    reg: RtAccelRegistry,
+    mut faults: RtFaultTracker,
+    rays_va: u64,
+    tlas_va: u64,
+    sbt_ok_va: u64,
+    bad_desc: DispatchRaysDesc,
+    single_cmd: bool,
+    expected_fault: u32,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    let uav_flag = d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+    let (zero_up, _) = dxr_upload_buf(mut dev, make_zero_vec(256u64).view_of(), "idf-z")?
+    let (out_bad_id, out_bad_va) = dxr_default_buf(mut dev, 256u64, uav_flag, d3d12_resources.STATE_COPY_DEST, "idf-ob")?
+    let (out_ok_id, out_ok_va) = dxr_default_buf(mut dev, 256u64, uav_flag, d3d12_resources.STATE_COPY_DEST, "idf-oo")?
+    let rb = dxr_readback_buf(mut dev, 512u64, "idf-rb")?
+
+    let n_cmd: u32 = if single_cmd { 1u32 } else { 2u32 }
+    let abuf = std.bytes.Bytes.with_capacity(n_cmd.to_u64() * 144u64)
+    push_indirect_rays_rec(mut abuf, 0xFFu32, 0u32, out_bad_va, tlas_va, 0u32, bad_desc, 0u32)
+    if !single_cmd {
+        push_indirect_rays_rec(mut abuf, 0x00u32, 1u32, out_ok_va, tlas_va, 0u32, dxr_make_indirect_desc(sbt_ok_va, 1u32), 0u32)
+    }
+    let ab_vec = std.bytes.Bytes.into_vec(move abuf)
+    let (args_up, _) = dxr_upload_buf(mut dev, ab_vec.view_of(), "idf-au")?
+    let (args_def, _) = dxr_default_buf(mut dev, ab_vec.len(), d3d12_types.RESOURCE_FLAG_NONE, d3d12_resources.STATE_COPY_DEST, "idf-ad")?
+
+    let (_, cmd) = dxr_new_cmd(mut rt, dev)?
+    dxr_copy_to_def_indirect(mut rt, mut dev, cmd, args_def, args_up, ab_vec.len(), d3d12_resources.STATE_INDIRECT_ARGUMENT)?
+    dxr_copy_to_def_indirect(mut rt, mut dev, cmd, out_bad_id, zero_up, 256u64, d3d12_resources.STATE_UNORDERED_ACCESS)?
+    dxr_copy_to_def_indirect(mut rt, mut dev, cmd, out_ok_id, zero_up, 256u64, d3d12_resources.STATE_UNORDERED_ACCESS)?
+    try {
+        rt.set_compute_root_signature(psos, cmd, rs_id)?
+        rt.set_compute_root_srv(cmd, 2u32, rays_va)?
+        rt.set_compute_root_32bit_constants(cmd, 3u32, [0u32, 0u32, 0u32, 1u32], 0u32)?
+    } catch { e => fail err_from_cmd(e) }
+
+    let (rep, slot) = execute_indirect_dispatch_rays_tracked(
+        mut rt, dev, psos, cmd, sig, n_cmd, args_def, 0u64, .None,
+        so, reg, 0u64, mut faults, RtFaultSlot.null(),
+    )?
+    assert rep.commands_requested == n_cmd && rep.commands_executed == n_cmd && rep.used_native_indirect
+    assert !slot.is_null()
+    try {
+        rt.resource_barrier(mut dev, cmd, [
+            d3d12_cmdlist.ResourceBarrier.transition_all(out_bad_id, d3d12_resources.STATE_UNORDERED_ACCESS, d3d12_resources.STATE_COPY_SOURCE),
+            d3d12_cmdlist.ResourceBarrier.transition_all(out_ok_id, d3d12_resources.STATE_UNORDERED_ACCESS, d3d12_resources.STATE_COPY_SOURCE),
+        ])?
+        rt.copy_buffer_region(dev, cmd, rb, 0u64, out_bad_id, 0u64, 256u64)?
+        rt.copy_buffer_region(dev, cmd, rb, 256u64, out_ok_id, 0u64, 256u64)?
+    } catch { e => fail err_from_cmd(e) }
+    dxr_submit_sync(mut rt, mut dev, q, cmd)?
+
+    let got_fault = faults.read_and_free(slot)
+    assert got_fault == expected_fault
+    let w = dxr_read_u32s(dev, rb, 128u64)?
+    dxr_assert_all_zero(w.view_of(), 0u64, 64u64)
+    if !single_cmd {
+        assert w[64u64] == 0u32 && w[65u64] == 0xDEAD_0002u32 && w[71u64] == 0x2222u32
+    }
+}
+
+priv fn run_dxr_execute_indirect_default_test() needs { std.sys.Fs, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    let pool = port_metal4.pool_push()
+    defer port_metal4.pool_pop(pool)
+    let (dev, psos, rt) = dxr_open_ctx()?
+    let reg = RtAccelRegistry.new()
+    let faults = RtFaultTracker.new()
+    defer {
+        faults.destroy(dev)
+        reg.destroy(dev)
+        rt.destroy()
+        psos.destroy()
+        dev.destroy()
+    }
+    if !device_supports_raytracing(dev)? { return }
+
+    let lib_bytes = dxr_read_fixture("../tests/fixtures/d3d12-metal/dispatch_rays.lib.dxil")?
+    let global_rs = dxr_dispatch_rays_global_rs()
+    let local_rs = dxr_local_constants_rs(0u32, 1u32, 2u32)
+    let so = create_state_object_live(dev, StateObjectDesc {
+        object_type: STATE_OBJECT_TYPE_RAYTRACING_PIPELINE
+        libraries: [DxilLibrarySubobject { bytecode: lib_bytes }]
+        hit_groups: [
+            HitGroupSubobject { export_name: "HG_Main", closest_hit: "ClosestHitMain" }
+            HitGroupSubobject { export_name: "HG_Local", closest_hit: "ClosestHitLocal" }
+            HitGroupSubobject { export_name: "HG_AnyHit", closest_hit: "ClosestHitMain", any_hit: "AnyHitRejectPrim1" }
+        ]
+        shader_config: .Some(ShaderConfigSubobject { max_payload_size_in_bytes: 32u32, max_attribute_size_in_bytes: 8u32 })
+        pipeline_config: .Some(PipelineConfigSubobject { max_trace_recursion_depth: 1u32 })
+        global_root_sig: .Some(global_rs.clone())
+        local_root_sigs: [LocalRootSignatureSubobject { subobject_index: 7u32, root_signature: local_rs }]
+        associations: [SubobjectAssociation { target: .SubobjectIndex(7u32), exports: ["ClosestHitLocal"] }]
+    })?
+    defer so.destroy_with_device(dev)
+    assert so.has_compiled_pipeline()
+    let .Some(id_rg) = so.shader_identifier("RayGenMain") else { fail .Failed { message: "missing RayGenMain" } }
+    let .Some(id_ms0) = so.shader_identifier("MissMain") else { fail .Failed { message: "missing MissMain" } }
+    let .Some(id_ms1) = so.shader_identifier("MissAlt") else { fail .Failed { message: "missing MissAlt" } }
+    let .Some(id_hg0) = so.shader_identifier("HG_Main") else { fail .Failed { message: "missing HG_Main" } }
+    let .Some(id_hg1) = so.shader_identifier("HG_Local") else { fail .Failed { message: "missing HG_Local" } }
+    let .Some(id_hg2) = so.shader_identifier("HG_AnyHit") else { fail .Failed { message: "missing HG_AnyHit" } }
+
+    let verts = dxr_pack_f32s([
+        0.0f32, 0.0f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32, 0.0f32, 1.0f32, 1.0f32,
+        2.0f32, 0.0f32, 1.0f32, 3.0f32, 0.0f32, 1.0f32, 2.0f32, 1.0f32, 1.0f32,
+    ])
+    let (_, vb_va) = dxr_upload_buf(mut dev, verts.view_of(), "idd-vb")?
+    let blas_in = RaytracingBuildInputs.BottomLevel {
+        flags: RT_BUILD_FLAG_NONE
+        geometries: [.Triangles {
+            flags: 0u32
+            desc: RaytracingTrianglesDesc {
+                vertex_format: 6u32
+                vertex_count: 6u32
+                vertex_buffer_start: vb_va
+                vertex_buffer_stride: 12u64
+            }
+        }]
+    }
+    let blas_pre = get_as_prebuild_info(dev, blas_in)?
+    let tlas_pre = get_as_prebuild_info(dev, .TopLevel { flags: RT_BUILD_FLAG_NONE, instance_count: 3u32, instance_descs_va: 0u64, array_of_pointers: false })?
+    let as_state = d3d12_resources.STATE_RAYTRACING_ACCELERATION_STRUCTURE
+    let uav_flag = d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+    let (_, blas_va) = dxr_default_buf(mut dev, blas_pre.result_data_max_size_in_bytes, uav_flag, as_state, "idd-blas")?
+    let (_, tlas_va) = dxr_default_buf(mut dev, tlas_pre.result_data_max_size_in_bytes, uav_flag, as_state, "idd-tlas")?
+    let scr_stride = align_up_u64(std.num.max(blas_pre.scratch_data_size_in_bytes, tlas_pre.scratch_data_size_in_bytes), 256u64, "idd-scr")?
+    let (_, scr_va) = dxr_default_buf(mut dev, scr_stride * 2u64, uav_flag, d3d12_resources.STATE_UNORDERED_ACCESS, "idd-scr")?
+    let ib = std.bytes.Bytes.with_capacity(192u64)
+    dxr_push_instance(mut ib, 0.0f32, 0.0f32, 0.0f32, 0x10u32, 0xFFu8, 0u32, 0u8, blas_va)
+    dxr_push_instance(mut ib, 4.0f32, 0.0f32, 0.0f32, 0x20u32, 0xFFu8, 1u32, 0u8, blas_va)
+    dxr_push_instance(mut ib, 8.0f32, 0.0f32, 0.0f32, 0x30u32, 0xFFu8, 2u32, 0u8, blas_va)
+    let (_, inst_va) = dxr_upload_buf(mut dev, std.bytes.Bytes.into_vec(move ib).view_of(), "idd-inst")?
+
+    let sbt = make_zero_vec(384u64)
+    let sv = sbt.items.slice_mut(0u64, 384u64)
+    dxr_write_id(mut sv, 0u64, id_rg)
+    dxr_write_id(mut sv, 64u64, id_ms0)
+    dxr_write_id(mut sv, 96u64, id_ms1)
+    dxr_write_id(mut sv, 128u64, id_hg0)
+    dxr_write_id(mut sv, 192u64, id_hg1)
+    std.bytes.store_u32_le_slice(mut sv, 224u64, 0xCAFE_1234u32)
+    std.bytes.store_u32_le_slice(mut sv, 228u64, 5u32)
+    dxr_write_id(mut sv, 256u64, id_hg2)
+    let (sbt_up_id, sbt_up_va) = dxr_upload_buf(mut dev, sbt.view_of(), "idd-sbt-up")?
+    let (sbt_def_id, sbt_def_va) = dxr_default_buf(mut dev, 384u64, d3d12_types.RESOURCE_FLAG_NONE, d3d12_resources.STATE_COPY_DEST, "idd-sbt-def")?
+
+    let rays = dxr_pack_f32s([
+        0.25f32, 0.25f32,
+        4.25f32, 0.25f32,
+        8.25f32, 0.25f32,
+        10.25f32, 0.25f32,
+        -5.0f32, 0.0f32,
+    ])
+    let (_, rays_va) = dxr_upload_buf(mut dev, rays.view_of(), "idd-rays")?
+    let (zero_up, _) = dxr_upload_buf(mut dev, make_zero_vec(256u64).view_of(), "idd-zero")?
+    // 14 x 256 B output slots on DEFAULT heap.
+    let outs: Vec<d3d12_resources.ResourceId> = Vec.with_capacity(14u64)
+    let out_vas: Vec<u64> = Vec.with_capacity(14u64)
+    for oi in 0u64..14u64 {
+        let (oid, ova) = dxr_default_buf(mut dev, 256u64, uav_flag, d3d12_resources.STATE_COPY_DEST, "idd-out-$oi")?
+        outs.push(oid)
+        out_vas.push(ova)
+    }
+    let rb = dxr_readback_buf(mut dev, 14u64 * 256u64, "idd-rb")?
+
+    let rs_id = try { psos.create_root_signature(global_rs)? } catch { e => fail err_from_pipeline(e) }
+    let plan = try { d3d12_pipeline.SlotPlan.from_desc(global_rs)? } catch { e => fail err_from_pipeline(e) }
+    let sig = CommandSignature.create_with_store(
+        psos,
+        CommandSignatureDesc {
+            byte_stride: 144u32
+            arguments: [
+                IndirectArgumentDesc.of(.Constant { root_parameter_index: 3u32, dest_offset_in_32bit_values: 1u32, num_32bit_values: 2u32 }),
+                IndirectArgumentDesc.of(.UnorderedAccessView { root_parameter_index: 1u32 }),
+                IndirectArgumentDesc.of(.ShaderResourceView { root_parameter_index: 0u32 }),
+                IndirectArgumentDesc.of(.Constant { root_parameter_index: 3u32, dest_offset_in_32bit_values: 0u32, num_32bit_values: 1u32 }),
+                IndirectArgumentDesc.of(.DispatchRays),
+            ]
+        },
+        .Some(rs_id),
+    )?
+    let sig_inc = CommandSignature.create_with_store(
+        psos,
+        CommandSignatureDesc {
+            byte_stride: 120u32
+            arguments: [
+                IndirectArgumentDesc.of(.IncrementingConstant { root_parameter_index: 3u32, dest_offset_in_32bit_values: 2u32 }),
+                IndirectArgumentDesc.of(.UnorderedAccessView { root_parameter_index: 1u32 }),
+                IndirectArgumentDesc.of(.ShaderResourceView { root_parameter_index: 0u32 }),
+                IndirectArgumentDesc.of(.DispatchRays),
+            ]
+        },
+        .Some(rs_id),
+    )?
+    let sig_plain = CommandSignature.validate(CommandSignatureDesc {
+        byte_stride: 104u32
+        arguments: [IndirectArgumentDesc.of(.DispatchRays)]
+    })?
+
+    // 7 records with 4-byte prefix (`argument_buffer_offset = 4`, non-8-byte aligned).
+    let abuf = std.bytes.Bytes.with_capacity(4u64 + 7u64 * 144u64)
+    abuf.push_u32_le(0xCAFE_BABEu32)
+    // cmd 0: UPLOAD SBT, 5 rays -> out[0].
+    push_indirect_rays_rec(mut abuf, 0xFFu32, 0u32, out_vas[0], tlas_va, 0u32, dxr_make_indirect_desc(sbt_up_va, 5u32), 0x1111u32)
+    // cmd 1: zero-width (0,1,1) with unmapped aligned 0x1000 SBT -> out[1] stays 0, no fault.
+    push_indirect_rays_rec(mut abuf, 0xFFu32, 0u32, out_vas[1], tlas_va, 0u32, DispatchRaysDesc {
+        ray_generation: ShaderRecordRange { start_address: 0x1000u64, size_in_bytes: 32u64 }
+        width: 0u32, height: 1u32, depth: 1u32
+    }, 0u32)
+    // cmd 2: DEFAULT SBT, 5 rays -> out[2].
+    push_indirect_rays_rec(mut abuf, 0xFFu32, 0u32, out_vas[2], tlas_va, 0u32, dxr_make_indirect_desc(sbt_def_va, 5u32), 0x2222u32)
+    // cmd 3: mask=0, missIndex=1 (MissAlt), 1 ray -> out[3].
+    push_indirect_rays_rec(mut abuf, 0x00u32, 1u32, out_vas[3], tlas_va, 0u32, dxr_make_indirect_desc(sbt_up_va, 1u32), 0x3333u32)
+    // cmd 4: zero-height (2,0,1) -> out[1] stays 0, no fault.
+    push_indirect_rays_rec(mut abuf, 0xFFu32, 0u32, out_vas[1], tlas_va, 0u32, DispatchRaysDesc {
+        ray_generation: ShaderRecordRange { start_address: 0x1000u64, size_in_bytes: 32u64 }
+        width: 2u32, height: 0u32, depth: 1u32
+    }, 0u32)
+    // cmd 5: zero-depth (2,2,0) -> out[1] stays 0, no fault.
+    push_indirect_rays_rec(mut abuf, 0xFFu32, 0u32, out_vas[1], tlas_va, 0u32, DispatchRaysDesc {
+        ray_generation: ShaderRecordRange { start_address: 0x1000u64, size_in_bytes: 32u64 }
+        width: 2u32, height: 2u32, depth: 0u32
+    }, 0u32)
+    // cmd 6: misaligned raygen 0x13 -> skipped when DEFAULT count == 6.
+    push_indirect_rays_rec(mut abuf, 0xFFu32, 0u32, out_vas[1], tlas_va, 0u32, DispatchRaysDesc {
+        ray_generation: ShaderRecordRange { start_address: 0x13u64, size_in_bytes: 32u64 }
+        width: 1u32, height: 1u32, depth: 1u32
+    }, 0u32)
+    let ab_vec = std.bytes.Bytes.into_vec(move abuf)
+    let (args_up, _) = dxr_upload_buf(mut dev, ab_vec.view_of(), "idd-args-up")?
+    let (args_def, _) = dxr_default_buf(mut dev, ab_vec.len(), d3d12_types.RESOURCE_FLAG_NONE, d3d12_resources.STATE_COPY_DEST, "idd-args-def")?
+
+    // 2-record buffer for count=1 clamping (cmd 0 -> out[4], cmd 1 -> out[5] must stay 0).
+    let b1 = std.bytes.Bytes.with_capacity(288u64)
+    push_indirect_rays_rec(mut b1, 0x00u32, 1u32, out_vas[4], tlas_va, 0u32, dxr_make_indirect_desc(sbt_def_va, 1u32), 0u32)
+    push_indirect_rays_rec(mut b1, 0x00u32, 0u32, out_vas[5], tlas_va, 0u32, dxr_make_indirect_desc(sbt_def_va, 1u32), 0u32)
+    let b1_vec = std.bytes.Bytes.into_vec(move b1)
+    let (b1_up, _) = dxr_upload_buf(mut dev, b1_vec.view_of(), "idd-b1-up")?
+    let (b1_def, _) = dxr_default_buf(mut dev, b1_vec.len(), d3d12_types.RESOURCE_FLAG_NONE, d3d12_resources.STATE_COPY_DEST, "idd-b1-def")?
+
+    // 1-record buffers for count=99->1 (out[6]), mixed UPLOAD/DEFAULT (out[7]), mixed DEFAULT/UPLOAD (out[8]), compute queue untracked (out[12]).
+    let (s6_up, _) = dxr_upload_one_miss_alt(mut dev, out_vas[6], tlas_va, sbt_def_va, "idd-s6u")?
+    let (s6_def, _) = dxr_default_buf(mut dev, 144u64, d3d12_types.RESOURCE_FLAG_NONE, d3d12_resources.STATE_COPY_DEST, "idd-s6d")?
+    let (s7_up, _) = dxr_upload_one_miss_alt(mut dev, out_vas[7], tlas_va, sbt_def_va, "idd-s7u")?
+    let (s8_up, _) = dxr_upload_one_miss_alt(mut dev, out_vas[8], tlas_va, sbt_def_va, "idd-s8u")?
+    let (s8_def, _) = dxr_default_buf(mut dev, 144u64, d3d12_types.RESOURCE_FLAG_NONE, d3d12_resources.STATE_COPY_DEST, "idd-s8d")?
+    let (s12_up, _) = dxr_upload_one_miss_alt(mut dev, out_vas[12], tlas_va, sbt_def_va, "idd-s12u")?
+    let (s12_def, _) = dxr_default_buf(mut dev, 144u64, d3d12_types.RESOURCE_FLAG_NONE, d3d12_resources.STATE_COPY_DEST, "idd-s12d")?
+
+    // IncrementingConstant records: cmd 0 -> missIndex=0 (out[9]), cmd 1 -> missIndex=1 (out[10]).
+    let ibuf = std.bytes.Bytes.with_capacity(240u64)
+    ibuf.push_u64_le(out_vas[9])
+    ibuf.push_u64_le(tlas_va)
+    ibuf.push_bytes(dxr_make_indirect_desc(sbt_def_va, 1u32).encode())
+    ibuf.push_u64_le(out_vas[10])
+    ibuf.push_u64_le(tlas_va)
+    ibuf.push_bytes(dxr_make_indirect_desc(sbt_def_va, 1u32).encode())
+    let ib_vec = std.bytes.Bytes.into_vec(move ibuf)
+    let (inc_up, _) = dxr_upload_buf(mut dev, ib_vec.view_of(), "idd-inc-u")?
+    let (inc_def, _) = dxr_default_buf(mut dev, ib_vec.len(), d3d12_types.RESOURCE_FLAG_NONE, d3d12_resources.STATE_COPY_DEST, "idd-inc-d")?
+
+    // Plain (no-root-arg) 104-byte DEFAULT record -> out[11].
+    let (pl_up, _) = dxr_upload_buf(mut dev, dxr_make_indirect_desc(sbt_def_va, 1u32).encode(), "idd-pl-u")?
+    let (pl_def, _) = dxr_default_buf(mut dev, 104u64, d3d12_types.RESOURCE_FLAG_NONE, d3d12_resources.STATE_COPY_DEST, "idd-pl-d")?
+
+    // GPU-written DEFAULT count buffer `[0, 1, 2, 6, 99, 0]` (offsets 0, 4, 8, 12, 16) + GPU-written DEFAULT predicate `[0u64]`.
+    let (cnt_def, cnt_def_va) = dxr_default_buf(mut dev, 32u64, uav_flag, d3d12_resources.STATE_UNORDERED_ACCESS, "idd-cnt-def")?
+    let cnt_up_bytes = std.bytes.Bytes.with_capacity(8u64)
+    cnt_up_bytes.push_u32_le(1u32)
+    cnt_up_bytes.push_u32_le(0u32)
+    let (cnt_up, _) = dxr_upload_buf(mut dev, std.bytes.Bytes.into_vec(move cnt_up_bytes).view_of(), "idd-cnt-up")?
+    let (pred_def, pred_def_va) = dxr_default_buf(mut dev, 16u64, uav_flag, d3d12_resources.STATE_UNORDERED_ACCESS, "idd-pred-def")?
+    let (bad_up, _) = dxr_upload_buf(mut dev, make_zero_vec(104u64).view_of(), "idd-bad-u")?
+    let (bad_def, _) = dxr_default_buf(mut dev, 104u64, d3d12_types.RESOURCE_FLAG_NONE, d3d12_resources.STATE_COPY_DEST, "idd-bad-d")?
+    let (big_def, _) = dxr_default_buf(mut dev, (RT_INDIRECT_MAX_COMMANDS.to_u64() + 1u64) * 104u64, d3d12_types.RESOURCE_FLAG_NONE, d3d12_resources.STATE_INDIRECT_ARGUMENT, "idd-big-d")?
+
+    let q = try { rt.create_command_queue(dev, d3d12_types.CommandQueueDesc.default(), "idd-q")? } catch { e => fail err_from_cmd(e) }
+    let (_, cmd) = dxr_new_cmd(mut rt, dev)?
+    try {
+        rt.copy_buffer_region(dev, cmd, sbt_def_id, 0u64, sbt_up_id, 0u64, 384u64)?
+    } catch { e => fail err_from_cmd(e) }
+    for oi in 0u64..14u64 {
+        dxr_copy_to_def_indirect(mut rt, mut dev, cmd, outs[oi], zero_up, 256u64, d3d12_resources.STATE_UNORDERED_ACCESS)?
+    }
+    dxr_copy_to_def_indirect(mut rt, mut dev, cmd, args_def, args_up, ab_vec.len(), d3d12_resources.STATE_INDIRECT_ARGUMENT)?
+    dxr_copy_to_def_indirect(mut rt, mut dev, cmd, b1_def, b1_up, b1_vec.len(), d3d12_resources.STATE_INDIRECT_ARGUMENT)?
+    dxr_copy_to_def_indirect(mut rt, mut dev, cmd, s6_def, s6_up, 144u64, d3d12_resources.STATE_INDIRECT_ARGUMENT)?
+    dxr_copy_to_def_indirect(mut rt, mut dev, cmd, s8_def, s8_up, 144u64, d3d12_resources.STATE_INDIRECT_ARGUMENT)?
+    dxr_copy_to_def_indirect(mut rt, mut dev, cmd, s12_def, s12_up, 144u64, d3d12_resources.STATE_INDIRECT_ARGUMENT)?
+    dxr_copy_to_def_indirect(mut rt, mut dev, cmd, inc_def, inc_up, ib_vec.len(), d3d12_resources.STATE_INDIRECT_ARGUMENT)?
+    dxr_copy_to_def_indirect(mut rt, mut dev, cmd, pl_def, pl_up, 104u64, d3d12_resources.STATE_INDIRECT_ARGUMENT)?
+    dxr_copy_to_def_indirect(mut rt, mut dev, cmd, bad_def, bad_up, 104u64, d3d12_resources.STATE_INDIRECT_ARGUMENT)?
+
+    // Write `cnt_def` and `pred_def` directly on the GPU via `rt_encode_write_qwords`.
+    let .Some(link_ref) = so.rt_link else { fail .Failed { message: "missing rt_link" } }
+    rt_encode_write_qwords(mut rt, dev, cmd, link_ref.kernels, cnt_def_va, [
+        0u64 | (1u64 << 32),   // [0]=0, [4]=1
+        2u64 | (6u64 << 32),   // [8]=2, [12]=6
+        99u64,                 // [16]=99, [20]=0
+    ], [])?
+    rt_encode_write_qwords(mut rt, dev, cmd, link_ref.kernels, pred_def_va, [0u64], [])?
+    try {
+        rt.resource_barrier(mut dev, cmd, [
+            d3d12_cmdlist.ResourceBarrier.transition_all(cnt_def, d3d12_resources.STATE_UNORDERED_ACCESS, d3d12_resources.STATE_INDIRECT_ARGUMENT),
+            d3d12_cmdlist.ResourceBarrier.transition_all(pred_def, d3d12_resources.STATE_UNORDERED_ACCESS, d3d12_resources.STATE_PREDICATION),
+        ])?
+    } catch { e => fail err_from_cmd(e) }
+
+    build_as(mut rt, dev, cmd, mut reg, RaytracingBuildDesc { dest_va: blas_va, inputs: blas_in, scratch_va: scr_va }, [])?
+    build_as(mut rt, dev, cmd, mut reg, RaytracingBuildDesc {
+        dest_va: tlas_va
+        inputs: .TopLevel { flags: RT_BUILD_FLAG_NONE, instance_count: 3u32, instance_descs_va: inst_va, array_of_pointers: false }
+        scratch_va: scr_va + scr_stride
+    }, [])?
+
+    // Missing compute root signature when `sig` modifies root args fails honestly and leaks no fault slot.
+    assert (try execute_indirect_dispatch_rays_tracked(
+        mut rt, dev, psos, cmd, sig, 1u32, s6_def, 0u64, .None, so, reg, 0u64, mut faults, RtFaultSlot.null(),
+    )) is .Err(.InvalidCall { .. })
+    assert faults.active_count() == 0u64
+
+    // `max_command_count > RT_INDIRECT_MAX_COMMANDS` and non-linked `StateObject` return honest `BRIDGE_DISPATCH_RAYS_INDIRECT`.
+    assert dxr_is_bridge_err(try execute_indirect_dispatch_rays(
+        mut rt, dev, psos, cmd, sig_plain, RT_INDIRECT_MAX_COMMANDS + 1u32, big_def, 0u64, .None, so, reg, 0u64,
+    ), BRIDGE_DISPATCH_RAYS_INDIRECT)
+    let manual_so = create_state_object(StateObjectDesc {
+        object_type: STATE_OBJECT_TYPE_RAYTRACING_PIPELINE
+        shader_config: .Some(ShaderConfigSubobject { max_payload_size_in_bytes: 16u32, max_attribute_size_in_bytes: 8u32 })
+        pipeline_config: .Some(PipelineConfigSubobject { max_trace_recursion_depth: 1u32 })
+    })?
+    defer manual_so.destroy()
+    let .Some(cp_ref) = so.compiled else { fail .Failed { message: "missing compiled pipeline" } }
+    manual_so.attach_compiled_pipeline(cp_ref)
+    assert dxr_is_bridge_err(try execute_indirect_dispatch_rays(
+        mut rt, dev, psos, cmd, sig_plain, 1u32, pl_def, 0u64, .None, manual_so, reg, 0u64,
+    ), BRIDGE_DISPATCH_RAYS_INDIRECT)
+
+    try {
+        rt.set_compute_root_signature(psos, cmd, rs_id)?
+        rt.set_compute_root_srv(cmd, 2u32, rays_va)?
+        rt.set_compute_root_32bit_constants(cmd, 3u32, [0x99u32, 0x88u32, 0x77u32, 1u32], 0u32)?
+    } catch { e => fail err_from_cmd(e) }
+
+    // 1. DEFAULT arg + DEFAULT count (= 6 of 7, skipping malformed cmd 6), offset = 4, stride = 144.
+    let (rep, slot) = execute_indirect_dispatch_rays_tracked(
+        mut rt, dev, psos, cmd, sig, 7u32, args_def, 4u64,
+        .Some(IndirectCountBuffer { resource: cnt_def, byte_offset: 12u64 }),
+        so, reg, 0u64, mut faults, RtFaultSlot.null(),
+    )?
+    assert rep.commands_requested == 7u32 && rep.commands_executed == 7u32 && rep.used_native_indirect && !slot.is_null()
+
+    // Modified root args are reset to 0 afterward; dword 3 (= 1) and SRV(2) (`rays_va`) stay intact.
+    let snap = try { rt.snapshot_indirect_bindings(dev, psos, cmd)? } catch { e => fail err_from_cmd(e) }
+    let ra = snap.compute_root_args.view_of()
+    let c3 = plan.params[3].top_level_offset.to_u64()
+    assert std.bytes.load_u32_le(ra, c3) == 0u32
+    assert std.bytes.load_u32_le(ra, c3 + 4u64) == 0u32
+    assert std.bytes.load_u32_le(ra, c3 + 8u64) == 0u32
+    assert std.bytes.load_u32_le(ra, c3 + 12u64) == 1u32
+    assert std.bytes.load_u64_le(ra, plan.params[0].top_level_offset.to_u64()) == 0u64
+    assert std.bytes.load_u64_le(ra, plan.params[1].top_level_offset.to_u64()) == 0u64
+    assert std.bytes.load_u64_le(ra, plan.params[2].top_level_offset.to_u64()) == rays_va
+
+    // 2. DEFAULT count = 0 skips even malformed all-zero descriptor with zero fault.
+    let (_, slot2) = execute_indirect_dispatch_rays_tracked(
+        mut rt, dev, psos, cmd, sig_plain, 1u32, bad_def, 0u64,
+        .Some(IndirectCountBuffer { resource: cnt_def, byte_offset: 0u64 }),
+        so, reg, 0u64, mut faults, slot,
+    )?
+    // 3. DEFAULT count = 1 runs cmd 0 -> out[4], skips cmd 1 -> out[5].
+    let (_, slot3) = execute_indirect_dispatch_rays_tracked(
+        mut rt, dev, psos, cmd, sig, 2u32, b1_def, 0u64,
+        .Some(IndirectCountBuffer { resource: cnt_def, byte_offset: 4u64 }),
+        so, reg, 0u64, mut faults, slot2,
+    )?
+    // 4. DEFAULT count = 99 clamped to max = 1 -> out[6].
+    let (_, slot4) = execute_indirect_dispatch_rays_tracked(
+        mut rt, dev, psos, cmd, sig, 1u32, s6_def, 0u64,
+        .Some(IndirectCountBuffer { resource: cnt_def, byte_offset: 16u64 }),
+        so, reg, 0u64, mut faults, slot3,
+    )?
+    // 5. Mixed UPLOAD arg + DEFAULT count (= 1) -> out[7].
+    let (rep_ud, slot5) = execute_indirect_dispatch_rays_tracked(
+        mut rt, dev, psos, cmd, sig, 1u32, s7_up, 0u64,
+        .Some(IndirectCountBuffer { resource: cnt_def, byte_offset: 4u64 }),
+        so, reg, 0u64, mut faults, slot4,
+    )?
+    assert rep_ud.used_native_indirect
+    // 6. Mixed DEFAULT arg + UPLOAD count (= 1) -> out[8].
+    let (rep_du, slot6) = execute_indirect_dispatch_rays_tracked(
+        mut rt, dev, psos, cmd, sig, 1u32, s8_def, 0u64,
+        .Some(IndirectCountBuffer { resource: cnt_up, byte_offset: 0u64 }),
+        so, reg, 0u64, mut faults, slot5,
+    )?
+    assert rep_du.used_native_indirect
+    // 7. IncrementingConstant (missIndex = 0 -> out[9] MissMain, missIndex = 1 -> out[10] MissAlt).
+    let (_, slot7) = execute_indirect_dispatch_rays_tracked(
+        mut rt, dev, psos, cmd, sig_inc, 2u32, inc_def, 0u64,
+        .Some(IndirectCountBuffer { resource: cnt_def, byte_offset: 8u64 }),
+        so, reg, 0u64, mut faults, slot6,
+    )?
+    // 8. Plain (no-root-arg) DEFAULT record with static compute root bindings -> out[11] MissAlt.
+    try {
+        rt.set_compute_root_srv(cmd, 0u32, tlas_va)?
+        rt.set_compute_root_uav(cmd, 1u32, out_vas[11])?
+        rt.set_compute_root_32bit_constants(cmd, 3u32, [0u32, 0u32, 1u32, 1u32], 0u32)?
+    } catch { e => fail err_from_cmd(e) }
+    let (_, slot8) = execute_indirect_dispatch_rays_tracked(
+        mut rt, dev, psos, cmd, sig_plain, 1u32, pl_def, 0u64, .None,
+        so, reg, tlas_va, mut faults, slot7,
+    )?
+    // 9. GPU predication (DEFAULT pred_def == 0, EQUAL_ZERO) skips bad_def -> out[13] stays 0, zero fault.
+    try {
+        rt.set_compute_root_uav(cmd, 1u32, out_vas[13])?
+        rt.set_predication(dev, cmd, .Some(pred_def), 0u64, d3d12_cmdlist.PREDICATION_OP_EQUAL_ZERO)?
+    } catch { e => fail err_from_cmd(e) }
+    let (_, slot9) = execute_indirect_dispatch_rays_tracked(
+        mut rt, dev, psos, cmd, sig_plain, 1u32, bad_def, 0u64, .None,
+        so, reg, tlas_va, mut faults, slot8,
+    )?
+    try {
+        rt.set_predication(dev, cmd, .None, 0u64, d3d12_cmdlist.PREDICATION_OP_EQUAL_ZERO)?
+    } catch { e => fail err_from_cmd(e) }
+
+    dxr_submit_sync(mut rt, mut dev, q, cmd)?
+    assert faults.read_and_free(slot9) == 0u32
+
+    // 10. Untracked Compute queue with DEFAULT arg + DEFAULT count -> out[12].
+    let cq = try { rt.create_command_queue(dev, d3d12_types.CommandQueueDesc { list_type: d3d12_cmdlist.CMD_LIST_TYPE_COMPUTE }, "idd-cq")? } catch { e => fail err_from_cmd(e) }
+    let calloc = try { rt.create_command_allocator(dev, .Compute)? } catch { e => fail err_from_cmd(e) }
+    let ccmd = try { rt.create_command_list(dev, .Compute, calloc, .None)? } catch { e => fail err_from_cmd(e) }
+    try {
+        rt.set_compute_root_signature(psos, ccmd, rs_id)?
+        rt.set_compute_root_srv(ccmd, 2u32, rays_va)?
+        rt.set_compute_root_32bit_constants(ccmd, 3u32, [0u32, 0u32, 0u32, 1u32], 0u32)?
+    } catch { e => fail err_from_cmd(e) }
+    let rep_c = execute_indirect_dispatch_rays(
+        mut rt, dev, psos, ccmd, sig, 1u32, s12_def, 0u64,
+        .Some(IndirectCountBuffer { resource: cnt_def, byte_offset: 16u64 }),
+        so, reg, 0u64,
+    )?
+    assert rep_c.commands_requested == 1u32 && rep_c.commands_executed == 1u32 && rep_c.used_native_indirect
+    dxr_submit_sync(mut rt, mut dev, cq, ccmd)?
+
+    let (_, rcmd) = dxr_new_cmd(mut rt, dev)?
+    for oi in 0u64..14u64 {
+        try {
+            rt.resource_barrier(mut dev, rcmd, [
+                d3d12_cmdlist.ResourceBarrier.transition_all(outs[oi], d3d12_resources.STATE_UNORDERED_ACCESS, d3d12_resources.STATE_COPY_SOURCE),
+            ])?
+            rt.copy_buffer_region(dev, rcmd, rb, oi * 256u64, outs[oi], 0u64, 256u64)?
+        } catch { e => fail err_from_cmd(e) }
+    }
+    dxr_submit_sync(mut rt, mut dev, q, rcmd)?
+
+    let w = dxr_read_u32s(dev, rb, 14u64 * 64u64)?
+    assert_dxr_five_rays(w.view_of(), 0u64 * 64u64)
+    dxr_assert_all_zero(w.view_of(), 1u64 * 64u64, 64u64)
+    assert_dxr_five_rays(w.view_of(), 2u64 * 64u64)
+    assert w[3u64 * 64u64] == 0u32 && w[3u64 * 64u64 + 1u64] == 0xDEAD_0002u32 && w[3u64 * 64u64 + 7u64] == 0x2222u32
+    assert w[4u64 * 64u64] == 0u32 && w[4u64 * 64u64 + 1u64] == 0xDEAD_0002u32 && w[4u64 * 64u64 + 7u64] == 0x2222u32
+    dxr_assert_all_zero(w.view_of(), 5u64 * 64u64, 64u64)
+    assert w[6u64 * 64u64] == 0u32 && w[6u64 * 64u64 + 1u64] == 0xDEAD_0002u32 && w[6u64 * 64u64 + 7u64] == 0x2222u32
+    assert w[7u64 * 64u64] == 0u32 && w[7u64 * 64u64 + 1u64] == 0xDEAD_0002u32 && w[7u64 * 64u64 + 7u64] == 0x2222u32
+    assert w[8u64 * 64u64] == 0u32 && w[8u64 * 64u64 + 1u64] == 0xDEAD_0002u32 && w[8u64 * 64u64 + 7u64] == 0x2222u32
+    assert w[9u64 * 64u64] == 0u32 && w[9u64 * 64u64 + 1u64] == 0xDEAD_0001u32 && w[9u64 * 64u64 + 7u64] == 0x1111u32
+    assert w[10u64 * 64u64] == 0u32 && w[10u64 * 64u64 + 1u64] == 0xDEAD_0002u32 && w[10u64 * 64u64 + 7u64] == 0x2222u32
+    assert w[11u64 * 64u64] == 0u32 && w[11u64 * 64u64 + 1u64] == 0xDEAD_0002u32 && w[11u64 * 64u64 + 7u64] == 0x2222u32
+    assert w[12u64 * 64u64] == 0u32 && w[12u64 * 64u64 + 1u64] == 0xDEAD_0002u32 && w[12u64 * 64u64 + 7u64] == 0x2222u32
+    dxr_assert_all_zero(w.view_of(), 13u64 * 64u64, 64u64)
+
+    // 11. GPU fault latches on invalid DEFAULT-heap descriptors, unmapped/OOB SBTs, bad IDs, short local root, and pool overflow.
+    let bad_id_buf = make_zero_vec(64u64)
+    bad_id_buf[0] = 0x77u8
+    let (_, bad_id_va) = dxr_upload_buf(mut dev, bad_id_buf.view_of(), "idf-bad-id")?
+    let (_, null_id_va) = dxr_upload_buf(mut dev, make_zero_vec(64u64).view_of(), "idf-null-id")?
+    let short_sbt = make_zero_vec(128u64)
+    let ssv = short_sbt.items.slice_mut(0u64, 128u64)
+    dxr_write_id(mut ssv, 0u64, id_rg)
+    dxr_write_id(mut ssv, 64u64, id_hg1) // HG_Local needs 8 B local root (64 B stride), give 32 B.
+    let (_, short_sbt_va) = dxr_upload_buf(mut dev, short_sbt.view_of(), "idf-short-sbt")?
+    let (_, ovf_sbt_va) = dxr_default_buf(mut dev, 64u64 + 4096u64 * 32u64, d3d12_types.RESOURCE_FLAG_NONE, d3d12_resources.STATE_NON_PIXEL_SHADER_RESOURCE, "idf-ovf-sbt")?
+
+    let ok_rg = ShaderRecordRange { start_address: sbt_def_va, size_in_bytes: 32u64 }
+    // Misaligned raygen (w=1 and w=0), misaligned miss stride, unmapped VA, past-end VA, thread overflow, all-zero desc.
+    dxr_run_default_fault_case(mut rt, mut dev, psos, q, rs_id, sig, so, reg, mut faults, rays_va, tlas_va, sbt_def_va,
+        DispatchRaysDesc { ray_generation: ShaderRecordRange { start_address: 0x1020u64, size_in_bytes: 32u64 }, width: 1u32, height: 1u32, depth: 1u32 },
+        false, RT_FAULT_SHADER_TABLE_BOUNDS)?
+    dxr_run_default_fault_case(mut rt, mut dev, psos, q, rs_id, sig, so, reg, mut faults, rays_va, tlas_va, sbt_def_va,
+        DispatchRaysDesc { ray_generation: ShaderRecordRange { start_address: 0x1020u64, size_in_bytes: 32u64 }, width: 0u32, height: 1u32, depth: 1u32 },
+        false, RT_FAULT_SHADER_TABLE_BOUNDS)?
+    dxr_run_default_fault_case(mut rt, mut dev, psos, q, rs_id, sig, so, reg, mut faults, rays_va, tlas_va, sbt_def_va,
+        DispatchRaysDesc { ray_generation: ok_rg, miss_shader_table: ShaderTableRange { start_address: sbt_def_va + 64u64, size_in_bytes: 48u64, stride_in_bytes: 48u64 }, width: 1u32, height: 1u32, depth: 1u32 },
+        false, RT_FAULT_SHADER_TABLE_BOUNDS)?
+    dxr_run_default_fault_case(mut rt, mut dev, psos, q, rs_id, sig, so, reg, mut faults, rays_va, tlas_va, sbt_def_va,
+        DispatchRaysDesc { ray_generation: ShaderRecordRange { start_address: 0xDEAD_0000_0000u64, size_in_bytes: 32u64 }, width: 1u32, height: 1u32, depth: 1u32 },
+        false, RT_FAULT_SHADER_TABLE_BOUNDS)?
+    dxr_run_default_fault_case(mut rt, mut dev, psos, q, rs_id, sig, so, reg, mut faults, rays_va, tlas_va, sbt_def_va,
+        DispatchRaysDesc { ray_generation: ShaderRecordRange { start_address: sbt_def_va + 320u64, size_in_bytes: 128u64 }, width: 1u32, height: 1u32, depth: 1u32 },
+        false, RT_FAULT_SHADER_TABLE_BOUNDS)?
+    dxr_run_default_fault_case(mut rt, mut dev, psos, q, rs_id, sig, so, reg, mut faults, rays_va, tlas_va, sbt_def_va,
+        DispatchRaysDesc { ray_generation: ok_rg, width: 65536u32, height: 32768u32, depth: 1u32 },
+        false, RT_FAULT_SHADER_TABLE_BOUNDS)?
+    dxr_run_default_fault_case(mut rt, mut dev, psos, q, rs_id, sig, so, reg, mut faults, rays_va, tlas_va, sbt_def_va,
+        DispatchRaysDesc {},
+        false, RT_FAULT_SHADER_TABLE_BOUNDS)?
+    // Unknown ID, wrong stage kind (miss in raygen), null raygen ID, short local root, pool overflow (1 + 4096 > 4096).
+    dxr_run_default_fault_case(mut rt, mut dev, psos, q, rs_id, sig, so, reg, mut faults, rays_va, tlas_va, sbt_def_va,
+        DispatchRaysDesc { ray_generation: ShaderRecordRange { start_address: bad_id_va, size_in_bytes: 32u64 }, width: 1u32, height: 1u32, depth: 1u32 },
+        false, RT_FAULT_SHADER_IDENTIFIER)?
+    dxr_run_default_fault_case(mut rt, mut dev, psos, q, rs_id, sig, so, reg, mut faults, rays_va, tlas_va, sbt_def_va,
+        DispatchRaysDesc { ray_generation: ShaderRecordRange { start_address: sbt_def_va + 64u64, size_in_bytes: 32u64 }, width: 1u32, height: 1u32, depth: 1u32 },
+        false, RT_FAULT_SHADER_IDENTIFIER)?
+    dxr_run_default_fault_case(mut rt, mut dev, psos, q, rs_id, sig, so, reg, mut faults, rays_va, tlas_va, sbt_def_va,
+        DispatchRaysDesc { ray_generation: ShaderRecordRange { start_address: null_id_va, size_in_bytes: 32u64 }, width: 1u32, height: 1u32, depth: 1u32 },
+        false, RT_FAULT_SHADER_IDENTIFIER)?
+    dxr_run_default_fault_case(mut rt, mut dev, psos, q, rs_id, sig, so, reg, mut faults, rays_va, tlas_va, sbt_def_va,
+        DispatchRaysDesc {
+            ray_generation: ShaderRecordRange { start_address: short_sbt_va, size_in_bytes: 32u64 }
+            hit_group_table: ShaderTableRange { start_address: short_sbt_va + 64u64, size_in_bytes: 32u64, stride_in_bytes: 32u64 }
+            width: 1u32, height: 1u32, depth: 1u32
+        },
+        false, RT_FAULT_SHORT_LOCAL_ROOT)?
+    dxr_run_default_fault_case(mut rt, mut dev, psos, q, rs_id, sig, so, reg, mut faults, rays_va, tlas_va, sbt_def_va,
+        DispatchRaysDesc {
+            ray_generation: ShaderRecordRange { start_address: ovf_sbt_va, size_in_bytes: 32u64 }
+            miss_shader_table: ShaderTableRange { start_address: ovf_sbt_va + 64u64, size_in_bytes: 4096u64 * 32u64, stride_in_bytes: 32u64 }
+            width: 1u32, height: 1u32, depth: 1u32
+        },
+        true, RT_FAULT_INDIRECT_SBT_OVERFLOW)?
+}
+
+test "live metal4 execute indirect dispatch rays default heap gpu driven and faults" {
+    provide { std.sys.SystemFs, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        if (try run_dxr_execute_indirect_default_test()) is .Err(e) {
+            std.r#test.fail_msg(e.message())
+        }
+    }
+}
