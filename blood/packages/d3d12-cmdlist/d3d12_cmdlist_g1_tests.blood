@@ -1165,3 +1165,82 @@ test "g1 clear_uav f16 packed textures and sub-32bit typed buffers" {
         }
     }
 }
+
+/// Clear the middle layers of a four-slice resource. Read back every pixel, including both guards.
+priv fn check_rtv_range_clear(volume: bool, partial: bool) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { CmdError } {
+    let (dev, psos, rt) = g1_open()?
+    defer { rt.destroy(); psos.destroy(); dev.destroy() }
+    let flags = d3d12_types.RESOURCE_FLAG_ALLOW_RENDER_TARGET
+    let desc = if volume {
+        d3d12_resources.texture_3d_desc(28u32, 8u32, 8u32, 4u16, 1u16, flags)
+    } else {
+        d3d12_resources.texture_2d_desc(28u32, 8u32, 8u32, 1u16, 4u16, 1u32, flags)
+    }
+    let tex = g1_make_tex(mut dev, desc, d3d12_resources.STATE_RENDER_TARGET, "range-layers")?
+    let heap = try {
+        dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc {
+            heap_type: d3d12_resources.DESC_HEAP_TYPE_RTV
+            num_descriptors: 5u32
+            flags: d3d12_resources.DESC_HEAP_FLAG_NONE
+            node_mask: 0u32
+        }, "range-rtvs")?
+    } catch { e => fail CmdError.from_resource(e) }
+    let q = rt.create_command_queue(dev, d3d12_types.CommandQueueDesc { list_type: CMD_LIST_TYPE_DIRECT }, "range-q")?
+    let alloc = rt.create_command_allocator(dev, .Direct)?
+    let cmd = rt.create_command_list(dev, .Direct, alloc, .None)?
+    let dim = if volume { d3d12_resources.RTV_DIM_TEXTURE3D } else { d3d12_resources.RTV_DIM_TEXTURE2DARRAY }
+    // Seed all four layers separately before issuing a potentially overlapping clear.
+    for slot in 0u32..5u32 {
+        let handle = try { dev.get_desc_heap(heap)?.cpu_handle(slot)? } catch { e => fail CmdError.from_resource(e) }
+        let first = if slot < 4u32 { slot } else { 1u32 }
+        let count = if slot < 4u32 { 1u32 } else { 2u32 }
+        let vd = d3d12_resources.RtvDesc {
+            format: 28u32, view_dimension: dim, mip_slice: 0u32, first_slice: first, slice_count: count,
+        }
+        try { dev.create_rtv(.Some(tex), .Some(vd), handle)? } catch { e => fail CmdError.from_resource(e) }
+        if slot < 4u32 {
+            rt.clear_render_target_view(dev, cmd, handle, [0.0f32, 0.0f32, 1.0f32, 1.0f32], [])?
+        } else {
+            let rects: Vec<d3d12_types.Rect> = []
+            if partial { rects.push(d3d12_types.Rect { left: 2, top: 1, right: 6, bottom: 7 }) }
+            rt.clear_render_target_view(dev, cmd, handle, [1.0f32, 0.0f32, 0.0f32, 1.0f32], rects.view_of())?
+        }
+    }
+    rt.transition_all_to(mut dev, cmd, tex, d3d12_resources.STATE_COPY_SOURCE)?
+    let subs = if volume { 1u32 } else { 4u32 }
+    let readbacks: Vec<(d3d12_resources.ResourceId, u32, u64)> = []
+    for si in 0u32..subs {
+        readbacks.push(g1_stage_sub_readback(mut rt, mut dev, cmd, tex, desc, si)?)
+    }
+    g1_exec_wait(mut rt, mut dev, q, cmd)?
+    for si in 0u64..subs.to_u64() {
+        let (rb, pitch, bytes) = readbacks[si]
+        let raw = g1_read_bytes(dev, rb, bytes)?
+        let planes = if volume { 4u32 } else { 1u32 }
+        for z in 0u32..planes {
+            let layer = si.to_u32() + z
+            for y in 0u32..8u32 {
+                for x in 0u32..8u32 {
+                    let inside = !partial || (x >= 2u32 && x < 6u32 && y >= 1u32 && y < 7u32)
+                    let expected = if inside && (layer == 1u32 || layer == 2u32) {
+                        (255u8, 0u8, 0u8, 255u8)
+                    } else {
+                        (0u8, 0u8, 255u8, 255u8)
+                    }
+                    assert g1_rgba_near(raw.view_of(), pitch, x, y + z * 8u32, expected, 0u32)
+                }
+            }
+        }
+    }
+}
+
+test "rtv range clear covers all requested array slices and 3d planes" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        check_rtv_range_clear(false, false)?
+        check_rtv_range_clear(false, true)?
+        check_rtv_range_clear(true, false)?
+        check_rtv_range_clear(true, true)?
+    }
+}

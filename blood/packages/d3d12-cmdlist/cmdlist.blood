@@ -2771,7 +2771,7 @@ pub fn CmdRuntime.clear_render_target_view(
         } else {
             (0u32, 0u32, 0u32, 1u32, RECT_CLEAR_KIND_FLOAT)
         }
-        if do_full {
+        if do_full && tv.slices == 1u32 {
             if !(rt.cmdlists.slots[idx].value.state.active_encoder is .None) {
                 end_active_encoder_raw(mut rt.cmdlists.slots[idx].value.state, mut rt.cmdlists.slots[idx].value.enc)
             }
@@ -2784,16 +2784,33 @@ pub fn CmdRuntime.clear_render_target_view(
                 a: color[3].to_f64()
             })
         } else {
-            let any_non_empty = for i in 0u64..rects.len() {
+            let has_pixels = do_full || (for i in 0u64..rects.len() {
                 let (_, _, cw, ch) = clip_clear_rect(rects[i], mw, mh)
-                if cw > 0u32 && ch > 0u32 {
-                    break true
+                if cw > 0u32 && ch > 0u32 { break true }
+            } else { false })
+            if has_pixels {
+                // Metal load clears and scissored draws address one attachment
+                // slice (or 3D depth plane). Do not fold a range into a single
+                // load action. Drain earlier, possibly overlapping views first.
+                if tv.slices > 1u32 {
+                    flush_all_pending_clears(dev, mut rt.cmdlists.slots[idx].value)?
                 }
-            } else {
-                false
-            }
-            if any_non_empty {
-                run_partial_rtv_clear(mut rt.scratch, mut rt.rect_clear_cache, dev, mut rt.cmdlists.slots[idx].value, tv, color, rects, mw, mh, mtl_fmt, sample_count, num_kind)?
+                for i in 0u32..tv.slices {
+                    let layer = tv
+                    layer.first_slice += i
+                    layer.slices = 1u32
+                    if do_full {
+                        run_standalone_rtv_clear(dev, mut rt.cmdlists.slots[idx].value, PendingRtvClear {
+                            view: layer
+                            r: color[0].to_f64()
+                            g: color[1].to_f64()
+                            b: color[2].to_f64()
+                            a: color[3].to_f64()
+                        })?
+                    } else {
+                        run_partial_rtv_clear(mut rt.scratch, mut rt.rect_clear_cache, dev, mut rt.cmdlists.slots[idx].value, layer, color, rects, mw, mh, mtl_fmt, sample_count, num_kind)?
+                    }
+                }
             }
         }
     }
